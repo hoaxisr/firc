@@ -4,6 +4,7 @@
 
   import Button from "../../components/ui/Button.svelte";
   import Checkbox from "../../components/ui/Checkbox.svelte";
+  import SearchClear from "../../components/ui/SearchClear.svelte";
   import Select from "../../components/ui/Select.svelte";
   import { autolist, whyLabel } from "../../data/autolist.svelte";
   import {
@@ -34,6 +35,7 @@
   import { fetcher } from "../../utils/fetcher";
   import { pluralForm } from "../../utils/plural";
   import { isValidDomain } from "../../utils/rule-validators";
+  import { namedHosts } from "./journal";
 
   let { active = false }: { active?: boolean } = $props();
 
@@ -41,7 +43,7 @@
   const uid = $props.id();
 
   let query = $state(statsFilter.q);
-  const devices = $derived(statsDevices(hosts.list, statsFilter.seen));
+  const devices = $derived(statsDevices(namedHosts(hosts.list, hosts.peers), statsFilter.seen));
   const device = $derived(devices.find((d) => d.key === statsFilter.device) ?? null);
   const deviceOptions = $derived([
     { value: "", label: t("all devices") },
@@ -271,6 +273,7 @@
           placeholder={t("domain")}
           aria-label={t("domain")}
         />
+        <SearchClear bind:value={query} />
       </label>
       <div class="field sel stats-device">
         <Select

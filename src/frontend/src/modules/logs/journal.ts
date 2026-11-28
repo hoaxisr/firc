@@ -6,6 +6,7 @@ import type {
   LogEvent,
   LogLevel,
 } from "../../data/events.svelte";
+import type { PeerName } from "../../data/hosts.svelte";
 
 import type { Host } from "../../utils/device-picker";
 
@@ -85,7 +86,15 @@ export function matches(e: JournalEvent, f: JournalFilter): boolean {
   return true;
 }
 
-export function deviceNames(list: Host[]): Map<string, string> {
+export type NamedHost = Pick<Host, "mac" | "name" | "ip" | "ip6">;
+
+export function namedHosts(list: NamedHost[], peers: PeerName[]): NamedHost[] {
+  const held = new Set(list.filter((h) => h.name).flatMap((h) => [h.ip, ...h.ip6]));
+  const extra = peers.filter((p) => !held.has(p.ip));
+  return [...list, ...extra.map((p) => ({ mac: "", name: p.name, ip: p.ip, ip6: [] }))];
+}
+
+export function deviceNames(list: NamedHost[]): Map<string, string> {
   const names = new Map<string, string>();
   for (const h of list) {
     if (!h.name) continue;
@@ -99,6 +108,7 @@ export function matchesQuery(
   query: string,
   names: Map<string, string> = new Map(),
   shown?: (e: LogEvent) => string,
+  groups?: GroupNames,
 ): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
@@ -108,11 +118,8 @@ export function matchesQuery(
     return text !== undefined && text !== e.message && text.toLowerCase().includes(q);
   }
   const device = names.get(e.client.toLowerCase()) ?? "";
-  return (
-    e.client.toLowerCase().includes(q) ||
-    e.name.toLowerCase().includes(q) ||
-    device.toLowerCase().includes(q)
-  );
+  const group = e.group ? (groups?.get(e.group.id) ?? e.group.name) : "";
+  return [e.client, e.name, device, group].some((s) => s.toLowerCase().includes(q));
 }
 
 export type GroupNames = ReadonlyMap<string, string>;

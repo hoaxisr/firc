@@ -3,6 +3,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
 
   import Button from "../../components/ui/Button.svelte";
+  import SearchClear from "../../components/ui/SearchClear.svelte";
   import Select from "../../components/ui/Select.svelte";
   import Tooltip from "../../components/ui/Tooltip.svelte";
   import { autolist, AUTOLIST_BUSY_MS, AUTOLIST_REFRESH_MS } from "../../data/autolist.svelte";
@@ -40,6 +41,7 @@
     LEVELS,
     matches,
     matchesQuery,
+    namedHosts,
     sourceCounts,
     SOURCES,
     type Source,
@@ -90,7 +92,7 @@
 
   const filter = $derived({ sources, levels, group });
   const hiding = $derived(filtersHiding(filter));
-  const names = $derived(deviceNames(hosts.list));
+  const names = $derived(deviceNames(namedHosts(hosts.list, hosts.peers)));
   const sinceClear = $derived(cleared !== null && cleared.boot === journal.boot ? cleared : null);
   const held = $derived(
     sinceClear ? journal.events.filter((e) => e.seq > sinceClear.seq) : journal.events,
@@ -99,11 +101,13 @@
   const counts = $derived(sourceCounts(frozen ?? held));
   const shownLog = (e: LogEvent) => describeLog(e, t, groupNames);
   const shown = $derived(
-    held.filter((e) => matches(e, filter) && matchesQuery(e, query, names, shownLog)),
+    held.filter((e) => matches(e, filter) && matchesQuery(e, query, names, shownLog, groupNames)),
   );
   const rendered = $derived(
     frozen
-      ? frozen.filter((e) => matches(e, filter) && matchesQuery(e, query, names, shownLog))
+      ? frozen.filter(
+          (e) => matches(e, filter) && matchesQuery(e, query, names, shownLog, groupNames),
+        )
       : shown,
   );
   const newCount = $derived(
@@ -371,6 +375,7 @@
           placeholder={t("client, name or tunnel")}
           aria-label={t("client, name or tunnel")}
         />
+        <SearchClear bind:value={query} />
       </label>
       <Popover.Root>
         <Popover.Trigger

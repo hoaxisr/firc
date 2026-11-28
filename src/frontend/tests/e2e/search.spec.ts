@@ -64,6 +64,22 @@ test.describe("Groups Search", () => {
     await expect(page.locator(".group-wrapper:visible")).toHaveCount(2);
   });
 
+  // Catches a browser with no cross of its own left without one, or the cross leaving the filter on.
+  test("the cross empties the search, brings the groups back and keeps focus", async ({ page }) => {
+    const input = page.locator("input.search-input");
+    const clear = page.getByRole("button", { name: "Clear search" });
+    await expect(clear).toBeHidden();
+
+    await groupsPage.search("Alpha");
+    await expect(page.locator(".group-wrapper:visible")).toHaveCount(1);
+    await clear.click();
+
+    await expect(input).toHaveValue("");
+    await expect(input).toBeFocused();
+    await expect(page.locator(".group-wrapper:visible")).toHaveCount(2);
+    await expect(clear).toBeHidden();
+  });
+
   test("searches the pattern, never a name the payload carries", async ({ page }) => {
     await page.route("**/groups?with_rules=true", async (route) => {
       await route.fulfill({

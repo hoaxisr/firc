@@ -68,6 +68,23 @@ definitions:
         items:
           $ref: '#/definitions/types.Host'
         type: array
+      peers:
+        description: >-
+          Single addresses (IPv4 /32 and IPv6 /128 allowed-ips) of WireGuard
+          peers that have a name on the router. Read at start and after a request to this route or
+          /system/policies, so a change shows with a later answer.
+        items:
+          $ref: '#/definitions/types.PeerName'
+        type: array
+    type: object
+  types.PeerName:
+    properties:
+      ip:
+        example: 10.9.0.2
+        type: string
+      name:
+        example: Phone
+        type: string
     type: object
   types.Policy:
     properties:

@@ -671,7 +671,7 @@ TEST the_host_list_answers_a_signed_in_caller_and_nobody_else(void) {
 
     char body[1024];
     ASSERT_EQm("signed in: the handler answers", 200, get_hosts(token, body, sizeof(body)));
-    ASSERT_STR_EQ("{\"hosts\":[]}", body);
+    ASSERT_STR_EQ("{\"hosts\":[],\"peers\":[]}", body);
     ASSERT_EQm("no token: the middleware refuses", 401, get_hosts(NULL, body, sizeof(body)));
     harness_stop(h);
     unlink(SHADOW_FIXTURE);
@@ -704,7 +704,7 @@ TEST the_token_header_signs_in_beside_a_proxy_basic_auth(void) {
     char body[1024];
     snprintf(headers, sizeof(headers), "Authorization: Basic YWRtaW46eA==\r\nX-Firc-Token: %s\r\n", token);
     ASSERT_EQm("token header beside basic auth", 200, get_hosts_with(headers, body, sizeof(body)));
-    ASSERT_STR_EQ("{\"hosts\":[]}", body);
+    ASSERT_STR_EQ("{\"hosts\":[],\"peers\":[]}", body);
     ASSERT_EQm("basic auth alone", 401,
                get_hosts_with("Authorization: Basic YWRtaW46eA==\r\n", body, sizeof(body)));
     snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nX-Firc-Token: forged\r\n", token);

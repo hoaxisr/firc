@@ -3,6 +3,7 @@
   import { interfaces } from "../data/interfaces.svelte";
   import { t } from "../data/locale.svelte";
   import { policies } from "../data/policies.svelte";
+  import SearchClear from "./ui/SearchClear.svelte";
   import Switch from "./ui/Switch.svelte";
 
   import { ifaceTitle } from "../data/iface-choices";
@@ -266,6 +267,7 @@
           if (e.key === "Enter") e.preventDefault();
         }}
       />
+      <SearchClear bind:value={query} />
     </label>
     {#if visible.length > 0}
       <ul class="hosts">

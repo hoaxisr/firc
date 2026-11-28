@@ -1475,6 +1475,7 @@ const HOSTS = {
       intercepted: false,
     },
   ],
+  peers: [{ ip: "10.9.0.2", name: "Phone (WireGuard)" }],
 };
 
 app.get(`${API_BASE}/system/policies`, (c) => c.json(POLICIES));

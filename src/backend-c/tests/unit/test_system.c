@@ -835,6 +835,7 @@ TEST the_hosts_route_answers_the_refreshers_table(void) {
     const cJSON *hosts = cJSON_GetObjectItemCaseSensitive(out, "hosts");
     ASSERTm("no resolver (off Keenetic): a list", cJSON_IsArray(hosts));
     ASSERT_EQ_FMT(0, cJSON_GetArraySize(hosts), "%d");
+    ASSERT(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(out, "peers")));
     cJSON_Delete(out);
     harness_stop(h);
 

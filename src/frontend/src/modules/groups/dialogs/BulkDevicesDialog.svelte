@@ -4,6 +4,7 @@
   import DevicePicker from "../../../components/DevicePicker.svelte";
   import Button from "../../../components/ui/Button.svelte";
   import GenericDialog from "../../../components/ui/GenericDialog.svelte";
+  import SearchClear from "../../../components/ui/SearchClear.svelte";
   import { fetchHosts, hosts } from "../../../data/hosts.svelte";
   import { interfaces } from "../../../data/interfaces.svelte";
   import { locale, t } from "../../../data/locale.svelte";
@@ -304,6 +305,7 @@
               if (e.key === "Enter") e.preventDefault();
             }}
           />
+          <SearchClear bind:value={query} />
         </label>
         {#if rows.length > 0}
           <ul class="rows">

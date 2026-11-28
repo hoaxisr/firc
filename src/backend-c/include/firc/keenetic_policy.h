@@ -74,6 +74,9 @@ size_t firc_kn_policy_map_list(const firc_kn_policy_map_t *m, firc_kn_policy_inf
 
 typedef struct firc_kn_policies firc_kn_policies_t;
 
+/* Named single addresses of WireGuard peers as [{ip,name}]; NULL only on allocation failure. Loop thread. */
+cJSON *firc_kn_policies_peers_json(firc_kn_policies_t *p);
+
 firc_kn_policies_t *firc_kn_policies_start(const char *base_url, unsigned refresh_secs);
 /* Runs on the refresher's thread after a changed map; false means the announcement was lost and is retried. */
 typedef bool (*firc_kn_policies_changed_fn)(void *ud);

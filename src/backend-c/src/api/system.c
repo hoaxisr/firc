@@ -280,6 +280,12 @@ static cJSON *hosts_body(firc_system_ctx_t *ctx) {
         cJSON_Delete(out);
         return NULL;
     }
+    cJSON *peers = firc_kn_policies_peers_json(ctx->policies);
+    if (peers == NULL || !cJSON_AddItemToObject(out, "peers", peers)) {
+        cJSON_Delete(peers);
+        cJSON_Delete(out);
+        return NULL;
+    }
     return out;
 }
 

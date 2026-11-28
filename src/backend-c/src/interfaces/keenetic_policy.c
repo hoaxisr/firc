@@ -16,6 +16,7 @@
 #include "firc/logrep.h"
 #include "firc/mark.h"
 #include "firc/rand.h"
+#include "firc/utf8.h"
 
 typedef struct {
     char *policy;
@@ -57,7 +58,16 @@ typedef struct {
     uint32_t host;
 } slot_t;
 
+typedef struct {
+    char ip[INET6_ADDRSTRLEN];
+    char name[64];
+} peer_t;
+
+#define MAX_PEERS 256
+
 struct firc_kn_policy_map {
+    peer_t *peers;
+    size_t n_peers;
     member_t *members;
     size_t n_members, cap_members;
     segment_t *segments;
@@ -324,6 +334,7 @@ void firc_kn_policy_map_free(firc_kn_policy_map_t *m) {
     free(m->hosts);
     free(m->index);
     free(m->owned);
+    free(m->peers);
     for (size_t i = 0; i < m->n_marks; i++) { free(m->marks[i].policy); }
     free(m->marks);
     free(m);
@@ -756,6 +767,10 @@ static bool str_same(const char *a, const char *b) { return strcmp(a, b) == 0; }
 
 /* The index and its seed are not compared (how, not what); marks are. */
 static bool map_same(const firc_kn_policy_map_t *a, const firc_kn_policy_map_t *b) {
+    if (a->n_peers != b->n_peers ||
+        (a->n_peers != 0 && memcmp(a->peers, b->peers, a->n_peers * sizeof(*a->peers)) != 0)) {
+        return false;
+    }
     if (a->n_members != b->n_members || a->n_hosts != b->n_hosts || a->n_aliases != b->n_aliases ||
         a->n_segments != b->n_segments) {
         return false;
@@ -834,6 +849,8 @@ struct firc_kn_policies {
     mark_t *good_marks;
     size_t n_good_marks;
     bool announce_owed;
+    bool peers_tried, peers_wanted;
+    firc_logrep_t peers_failing;
 };
 
 /* Collects a pending map; loop thread only, no lock unless has_pending is set. */
@@ -1013,6 +1030,100 @@ static firc_err_t carry_marks(const firc_kn_policies_t *p, firc_kn_policy_map_t 
     return FIRC_OK;
 }
 
+static const char *string_of(const cJSON *o, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsString(v) ? v->valuestring : "";
+}
+
+static void add_peer(firc_kn_policy_map_t *m, const cJSON *peer) {
+    const char *name = string_of(peer, "comment");
+    const cJSON *allow = cJSON_GetObjectItemCaseSensitive(peer, "allow-ips");
+    const cJSON *a = NULL;
+    if (name[0] == '\0') { return; }
+    cJSON_ArrayForEach(a, allow) {
+        const char *ip = string_of(a, "address"), *mask = string_of(a, "mask");
+        int family = strchr(ip, ':') != NULL ? AF_INET6 : AF_INET;
+        struct in6_addr bin;
+        if (m->n_peers == MAX_PEERS || strcmp(mask, family == AF_INET6 ? "128" : "255.255.255.255") != 0 ||
+            inet_pton(family, ip, &bin) != 1) {
+            continue;
+        }
+        peer_t *to = &m->peers[m->n_peers++];
+        (void)inet_ntop(family, &bin, to->ip, sizeof(to->ip));
+        snprintf(to->name, sizeof(to->name), "%.*s", firc_utf8_clamp(name, (int)sizeof(to->name) - 1), name);
+    }
+}
+
+static firc_err_t read_peers(firc_kn_rci_get_fn get, void *ud, firc_kn_policy_map_t *m, firc_err_t *skipped) {
+    char *body = NULL;
+    firc_err_t err = get(ud, "/rci/show/interface", &body);
+    if (err != FIRC_OK) { return err; }
+    cJSON *ifaces = cJSON_Parse(body);
+    free(body);
+    if (ifaces == NULL) { return FIRC_ERR_PROTO; }
+    m->peers = calloc(MAX_PEERS, sizeof(*m->peers));
+    if (m->peers == NULL) { err = FIRC_ERR_NOMEM; }
+    const cJSON *e = NULL;
+    cJSON_ArrayForEach(e, ifaces) {
+        if (err != FIRC_OK) { break; }
+        const char *id = e->string;
+        if (id == NULL || strcmp(string_of(e, "type"), "Wireguard") != 0 || strchr(id, '/') != NULL) { continue; }
+        char path[128];
+        if ((size_t)snprintf(path, sizeof(path), "/rci/show/rc/interface/%s/wireguard/peer", id) >= sizeof(path)) {
+            continue;
+        }
+        char *doc = NULL;
+        firc_err_t one = get(ud, path, &doc);
+        cJSON *peers = one == FIRC_OK ? cJSON_Parse(doc) : NULL;
+        free(doc);
+        if (peers == NULL) { *skipped = one != FIRC_OK ? one : FIRC_ERR_PROTO; }
+        const cJSON *peer = NULL;
+        cJSON_ArrayForEach(peer, peers) { add_peer(m, peer); }
+        cJSON_Delete(peers);
+    }
+    cJSON_Delete(ifaces);
+    return err;
+}
+
+static bool has_peer(const firc_kn_policy_map_t *m, const char *ip) {
+    for (size_t i = 0; i < m->n_peers; i++) {
+        if (strcmp(m->peers[i].ip, ip) == 0) { return true; }
+    }
+    return false;
+}
+
+static firc_err_t carry_peers(const firc_kn_policy_map_t *last, firc_kn_policy_map_t *m) {
+    if (last == NULL || last->n_peers == 0) { return FIRC_OK; }
+    if (m->peers == NULL) { m->peers = calloc(MAX_PEERS, sizeof(*m->peers)); }
+    if (m->peers == NULL) { return FIRC_ERR_NOMEM; }
+    for (size_t i = 0; i < last->n_peers && m->n_peers < MAX_PEERS; i++) {
+        if (!has_peer(m, last->peers[i].ip)) { m->peers[m->n_peers++] = last->peers[i]; }
+    }
+    return FIRC_OK;
+}
+
+/* The refresher alone frees published maps, so newest stays readable on this thread. */
+static firc_err_t refresh_peers(firc_kn_policies_t *p, firc_kn_rci_get_fn get, void *ud, firc_kn_policy_map_t *m) {
+    pthread_mutex_lock(&p->mu);
+    bool read = p->peers_wanted || !p->peers_tried;
+    p->peers_wanted = false;
+    const firc_kn_policy_map_t *last = p->newest;
+    pthread_mutex_unlock(&p->mu);
+    if (read) {
+        p->peers_tried = true;
+        firc_err_t skipped = FIRC_OK;
+        firc_err_t err = read_peers(get, ud, m, &skipped);
+        if (err == FIRC_OK && skipped == FIRC_OK) {
+            (void)firc_logrep_ok(&p->peers_failing, NULL, "keenetic policies: the WireGuard peer names");
+            return FIRC_OK;
+        }
+        firc_logrep_fail(&p->peers_failing, FIRC_LOG_WARN, NULL,
+                         "keenetic policies: some WireGuard peer names could not be read (%s)",
+                         firc_err_str(err != FIRC_OK ? err : skipped));
+    }
+    return carry_peers(last, m);
+}
+
 static firc_err_t refresh_round(firc_kn_policies_t *p, firc_kn_rci_get_fn get, void *ud, const char **at) {
     firc_kn_policy_map_t *m = NULL;
     firc_err_t merr = FIRC_OK;
@@ -1042,6 +1153,11 @@ static firc_err_t refresh_round(firc_kn_policies_t *p, firc_kn_rci_get_fn get, v
                          firc_err_str(merr));
     } else if (asked) {
         (void)firc_logrep_ok(&p->marks_failing, NULL, "keenetic policies: the policy marks");
+    }
+    err = refresh_peers(p, get, ud, m);
+    if (err != FIRC_OK) {
+        firc_kn_policy_map_free(m);
+        return err;
     }
     (void)firc_kn_policies_offer(p, m);
     return FIRC_OK;
@@ -1257,6 +1373,26 @@ cJSON *firc_kn_policies_hosts_json(firc_kn_policies_t *p) {
     return firc_kn_policy_map_hosts_json(current(p));
 }
 
+cJSON *firc_kn_policies_peers_json(firc_kn_policies_t *p) {
+    cJSON *arr = cJSON_CreateArray();
+    const firc_kn_policy_map_t *m = p != NULL ? current(p) : NULL;
+    if (arr == NULL || m == NULL) { return arr; }
+    for (size_t i = 0; i < m->n_peers; i++) {
+        cJSON *o = cJSON_CreateObject();
+        if (o == NULL || !cJSON_AddItemToArray(arr, o)) {
+            cJSON_Delete(o);
+            cJSON_Delete(arr);
+            return NULL;
+        }
+        if (cJSON_AddStringToObject(o, "ip", m->peers[i].ip) == NULL ||
+            cJSON_AddStringToObject(o, "name", m->peers[i].name) == NULL) {
+            cJSON_Delete(arr);
+            return NULL;
+        }
+    }
+    return arr;
+}
+
 unsigned firc_kn_policies_waiters_for_test(firc_kn_policies_t *p) {
     pthread_mutex_lock(&p->mu);
     unsigned n = p->n_waiters;
@@ -1389,6 +1525,7 @@ firc_err_t firc_kn_policies_policy_nets(const char *policy, bool deny, firc_devs
 uint64_t firc_kn_policies_wake(firc_kn_policies_t *p, unsigned fresh_ms) {
     if (p == NULL) { return 0; }
     pthread_mutex_lock(&p->mu);
+    p->peers_wanted = true;
     uint64_t want = 0;
     uint64_t now = mono_ms();
     if (p->running && !p->stop && (p->rounds == 0 || now - p->round_end_ms > fresh_ms)) {

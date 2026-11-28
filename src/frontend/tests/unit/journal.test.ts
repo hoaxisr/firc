@@ -17,6 +17,7 @@ import {
   groupFilterOptions,
   matches,
   matchesQuery,
+  namedHosts,
   sourceCounts,
   sourceOf,
   SOURCES,
@@ -214,6 +215,18 @@ describe("matchesQuery", () => {
     assert.strictEqual(matchesQuery(log({ message: "netfilter rebuilt" }), "rebuilt"), true);
     assert.strictEqual(matchesQuery(log({ message: "netfilter rebuilt" }), "REBUILT"), true);
     assert.strictEqual(matchesQuery(log({ message: "netfilter rebuilt" }), "youtube"), false);
+  });
+  // Catches a search by group name that finds the log lines but not the group's answers.
+  it("matches a DNS or bypass event by its group's name", () => {
+    assert.strictEqual(matchesQuery(dns({ group: { id: "g1", name: "Реклама" } }), "рекла"), true);
+    assert.strictEqual(matchesQuery(bypass({}), "MEDIA"), true);
+    assert.strictEqual(matchesQuery(dns({ group: undefined }), "media"), false);
+  });
+  // Catches the old name still searched after a rename, while the row shows the new one.
+  it("matches a group by the name the row shows", () => {
+    const groups = new Map([["g1", "video"]]);
+    assert.strictEqual(matchesQuery(dns({}), "video", new Map(), undefined, groups), true);
+    assert.strictEqual(matchesQuery(dns({}), "media", new Map(), undefined, groups), false);
   });
   it("matches everything when the query is empty or blank", () => {
     assert.strictEqual(matchesQuery(dns({}), ""), true);
@@ -729,5 +742,32 @@ describe("the interface check's lines", () => {
     // catches: a pattern loose enough to rewrite another module's line
     const other = line("list Ads: fetch failed: timeout");
     assert.strictEqual(describeLog(other, tr), other.message);
+  });
+});
+
+describe("namedHosts", () => {
+  // Catches a peer left nameless, or taking the name of a device the router lists at that address.
+  it("adds the peers whose address no listed device holds", () => {
+    const tv = { mac: "aa:00:00:00:00:01", name: "TV", ip: "192.168.1.5", ip6: ["FD00::5"] };
+    const nameless = { mac: "aa:00:00:00:00:02", name: "", ip: "10.9.0.3", ip6: [] };
+    const names = deviceNames(
+      namedHosts(
+        [tv, nameless],
+        [
+          { ip: "10.9.0.2", name: "Phone" },
+          { ip: "192.168.1.5", name: "Old peer" },
+          { ip: "10.9.0.3", name: "Laptop" },
+        ],
+      ),
+    );
+    assert.deepStrictEqual(
+      [...names],
+      [
+        ["192.168.1.5", "TV"],
+        ["fd00::5", "TV"],
+        ["10.9.0.2", "Phone"],
+        ["10.9.0.3", "Laptop"],
+      ],
+    );
   });
 });

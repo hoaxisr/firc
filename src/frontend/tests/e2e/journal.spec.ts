@@ -422,6 +422,11 @@ test("typing in the search field filters by client, name or message", async ({ p
   await search.fill("rebuilt");
   await expect(rows).toHaveCount(1);
   await expect(rows.nth(0)).toContainText("netfilter rebuilt");
+
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(rows).toHaveCount(3);
 });
 
 test("clicking a row's name fills the search field", async ({ page }) => {

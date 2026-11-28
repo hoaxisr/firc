@@ -2,6 +2,7 @@
   import { getContext } from "svelte";
 
   import Kbd from "../../../components/ui/Kbd.svelte";
+  import SearchClear from "../../../components/ui/SearchClear.svelte";
   import { t } from "../../../data/locale.svelte";
   import { hide, show } from "../../../lib/tooltip/tooltip.svelte";
   import { GROUPS_STORE_CONTEXT, type GroupsStore } from "../groups.svelte";
@@ -80,6 +81,7 @@
         placeholder={t("Search groups and rules...")}
         bind:value={store.searchValue}
       />
+      <SearchClear bind:value={store.searchValue} />
       <span class="search-keys" aria-hidden="true"><Kbd keys={[MOD, "F"]} /></span>
     </div>
   </div>
@@ -193,7 +195,7 @@
     opacity: 0.6;
   }
 
-  .search-input:not(:placeholder-shown) + .search-keys {
+  .search-input:not(:placeholder-shown) ~ .search-keys {
     display: none;
   }
 
@@ -201,10 +203,6 @@
     .search-keys {
       display: none;
     }
-  }
-
-  .search-input::-webkit-search-cancel-button {
-    cursor: pointer;
   }
 
   .search-container:focus-within .search-input,

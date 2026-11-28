@@ -1,5 +1,6 @@
+import type { NamedHost } from "../modules/logs/journal";
 import type { Group, Rule } from "../types";
-import { entryKey, type Host } from "../utils/device-picker";
+import { entryKey } from "../utils/device-picker";
 import { fetcher } from "../utils/fetcher";
 
 export type DnsStatsOwner = { id: string; name: string; interface: string; blocked: boolean };
@@ -89,7 +90,7 @@ export async function fetchDnsStats(query: StatsQuery): Promise<void> {
   }
 }
 
-export function statsDevices(hosts: Host[], seen: string[]): StatsDevice[] {
+export function statsDevices(hosts: NamedHost[], seen: string[]): StatsDevice[] {
   const out: StatsDevice[] = [];
   const byMac = new Map<string, StatsDevice>();
   const claimed = new Set<string>();

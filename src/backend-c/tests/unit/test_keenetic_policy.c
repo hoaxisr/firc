@@ -2796,6 +2796,125 @@ TEST a_refused_rc_document_is_named_in_the_log(void) {
 
 GREATEST_MAIN_DEFS();
 
+typedef struct {
+    rci_fake_t base;
+    const char *ifaces;
+    const char *peers;
+    int asked;
+    bool fail;
+} peer_fake_t;
+
+static firc_err_t peer_get(void *ud, const char *path, char **body) {
+    peer_fake_t *f = ud;
+    const char *doc = NULL;
+    if (strcmp(path, "/rci/show/rc/interface/Wireguard3/wireguard/peer") == 0) {
+        f->asked++;
+        if (f->fail) { return FIRC_ERR_IO; }
+        doc = f->peers;
+    } else if (strcmp(path, "/rci/show/interface") == 0) {
+        doc = f->ifaces;
+    } else {
+        return fake_get(&f->base, path, body);
+    }
+    *body = strdup(doc);
+    return *body != NULL ? FIRC_OK : FIRC_ERR_NOMEM;
+}
+
+static const char WG_IFACES[] = "{\"Wireguard3\":{\"id\":\"Wireguard3\",\"type\":\"Wireguard\"},"
+                                "\"Bridge0\":{\"id\":\"Bridge0\",\"type\":\"Bridge\"}}";
+#define PEER(comment, allow) "{\"key\":\"k\",\"comment\":\"" comment "\",\"allow-ips\":[" allow "]}"
+#define ALLOW(a, m) "{\"address\":\"" a "\",\"mask\":\"" m "\"}"
+#define HOST32(a) ALLOW(a, "255.255.255.255")
+
+static bool peers_are(firc_kn_policies_t *p, const char *want) {
+    cJSON *got = firc_kn_policies_peers_json(p);
+    char *text = got != NULL ? cJSON_PrintUnformatted(got) : NULL;
+    bool same = text != NULL && strcmp(text, want) == 0;
+    if (!same) { fprintf(stderr, "peers: %s\n", text != NULL ? text : "(null)"); }
+    cJSON_free(text);
+    cJSON_Delete(got);
+    return same;
+}
+
+/* Catches: a peer's name given to a network behind it, or a nameless peer listed. */
+TEST a_wireguard_peer_names_its_own_addresses_only(void) {
+    firc_kn_policies_t *p = firc_kn_policies_start(NULL, 0);
+    ASSERT(p != NULL);
+    peer_fake_t f = {.ifaces = WG_IFACES,
+                     .peers = "[" PEER("Phone", HOST32("10.9.0.2") "," ALLOW("192.168.77.0", "255.255.255.0") ","
+                                       HOST32("10.9.0.3") "," ALLOW("FD00:77::3", "128") ","
+                                       ALLOW("fd00:78::", "64")) ","
+                              PEER("", HOST32("10.9.0.4")) ","
+                              PEER("All", ALLOW("0.0.0.0", "0.0.0.0")) "]"};
+    firc_err_t err = firc_kn_policies_round_for_test(p, peer_get, &f);
+    bool ok = peers_are(p, "[{\"ip\":\"10.9.0.2\",\"name\":\"Phone\"},{\"ip\":\"10.9.0.3\",\"name\":\"Phone\"},"
+                           "{\"ip\":\"fd00:77::3\",\"name\":\"Phone\"}]");
+    firc_kn_policies_stop(p);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT(ok);
+    PASS();
+}
+
+/* Catches: one interface's bad answer hiding the others' peers, or asking again on every refresh. */
+TEST an_interface_whose_peers_cannot_be_read_costs_only_its_own(void) {
+    firc_kn_policies_t *p = firc_kn_policies_start(NULL, 0);
+    ASSERT(p != NULL);
+    peer_fake_t f = {.ifaces = "{\"Wireguard9\":{\"type\":\"Wireguard\"},\"Wireguard3\":{\"type\":\"Wireguard\"}}",
+                     .peers = "[" PEER("Phone", HOST32("10.9.0.2")) "]"};
+    firc_err_t e1 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    firc_err_t e2 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    bool named = peers_are(p, "[{\"ip\":\"10.9.0.2\",\"name\":\"Phone\"}]");
+    firc_kn_policies_stop(p);
+    ASSERT_EQ(FIRC_OK, e1);
+    ASSERT_EQ(FIRC_OK, e2);
+    ASSERT(named);
+    ASSERT_EQ(1, f.asked);
+    PASS();
+}
+
+/* Catches: the peers read on every refresh, dropped by a round that skips them, or a rename never published. */
+TEST wireguard_peers_are_read_again_only_when_asked(void) {
+    firc_kn_policies_t *p = firc_kn_policies_start(NULL, 0);
+    ASSERT(p != NULL);
+    peer_fake_t f = {.ifaces = WG_IFACES, .peers = "[" PEER("Phone", HOST32("10.9.0.2")) "]"};
+    firc_err_t e1 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    f.peers = "[" PEER("Tablet", HOST32("10.9.0.2")) "]";
+    firc_err_t e2 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    int quiet = f.asked;
+    bool kept = peers_are(p, "[{\"ip\":\"10.9.0.2\",\"name\":\"Phone\"}]");
+    (void)firc_kn_policies_wake(p, 0);
+    firc_err_t e3 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    int woken = f.asked;
+    bool renamed = peers_are(p, "[{\"ip\":\"10.9.0.2\",\"name\":\"Tablet\"}]");
+    firc_kn_policies_stop(p);
+    ASSERT_EQ(FIRC_OK, e1);
+    ASSERT_EQ(FIRC_OK, e2);
+    ASSERT_EQ(FIRC_OK, e3);
+    ASSERT_EQ(1, quiet);
+    ASSERT(kept);
+    ASSERT_EQ(2, woken);
+    ASSERT(renamed);
+    PASS();
+}
+
+/* Catches: a failed peer read failing the host round, or clearing the names already known. */
+TEST a_failed_peer_read_keeps_the_names_and_the_round(void) {
+    firc_kn_policies_t *p = firc_kn_policies_start(NULL, 0);
+    ASSERT(p != NULL);
+    peer_fake_t f = {.ifaces = WG_IFACES, .peers = "[" PEER("Phone", HOST32("10.9.0.2")) "]"};
+    firc_err_t e1 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    f.fail = true;
+    (void)firc_kn_policies_wake(p, 0);
+    firc_err_t e2 = firc_kn_policies_round_for_test(p, peer_get, &f);
+    bool kept = peers_are(p, "[{\"ip\":\"10.9.0.2\",\"name\":\"Phone\"}]");
+    firc_kn_policies_stop(p);
+    ASSERT_EQ(FIRC_OK, e1);
+    ASSERT_EQ(FIRC_OK, e2);
+    ASSERT_EQ(2, f.asked);
+    ASSERT(kept);
+    PASS();
+}
+
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(a_host_in_a_policy_is_found_by_internal_name_and_by_description);
@@ -2887,5 +3006,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_wake_during_a_fresh_round_is_served_by_it);
     RUN_TEST(a_stop_with_a_wake_pending_joins);
     RUN_TEST(a_refused_rc_document_is_named_in_the_log);
+    RUN_TEST(a_wireguard_peer_names_its_own_addresses_only);
+    RUN_TEST(an_interface_whose_peers_cannot_be_read_costs_only_its_own);
+    RUN_TEST(wireguard_peers_are_read_again_only_when_asked);
+    RUN_TEST(a_failed_peer_read_keeps_the_names_and_the_round);
     GREATEST_MAIN_END();
 }
