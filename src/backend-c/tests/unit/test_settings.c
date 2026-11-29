@@ -39,7 +39,8 @@ static const char EVERY_FIELD[] =
     "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s}\n"
     "  autolist: {enabled: true, group: 0a0b0c0d, failThreshold: 5, failTime: 2m, retransThreshold: 4,\n"
     "             exclude: [example.com], recheck: true, recheckInterval: 2h,\n"
-    "             checkInterface: ppp0, mode: add}\n";
+    "             checkInterface: ppp0, mode: add}\n"
+    "  speedtest: {host: iperf.example.net, port: 5300}\n";
 
 static char *emit_settings(const firc_app_config_t *app) {
     firc_config_t shell;
@@ -456,6 +457,8 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.autolist.mode", FIRC_APPLY_AUTOLIST},
         {"app.autolist.failTime", FIRC_APPLY_AUTOLIST},
         {"app.autolist.retransThreshold", FIRC_APPLY_AUTOLIST},
+        {"app.speedtest.host", FIRC_APPLY_NONE},
+        {"app.speedtest.port", FIRC_APPLY_NONE},
     };
     size_t n_live = 0;
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) {
@@ -549,6 +552,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.autolist.retransThreshold", autolist.retrans_threshold),
     FIELD("app.autolist.recheck", autolist.recheck),
     FIELD("app.autolist.recheckInterval", autolist.recheck_interval),
+    FIELD("app.speedtest.port", speedtest.port),
 };
 
 static bool is_numeric(firc_setting_kind_t k) {

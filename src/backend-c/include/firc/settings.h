@@ -45,12 +45,16 @@ typedef struct firc_setting {
     firc_setting_apply_t apply; /* FIRC_APPLY_NONE for update.check and every restart row */
 } firc_setting_t;
 
-#define FIRC_SETTINGS_COUNT 39
+#define FIRC_SETTINGS_COUNT 41
 extern const firc_setting_t firc_settings[FIRC_SETTINGS_COUNT];
 
 /* An http or https URL with a name or IPv4 host, no blanks, 512 characters at most; what the check's fetch accepts,
  * without libcurl. An IPv6 literal is refused: the check route is IPv4 only. */
 bool firc_check_url_ok(const char *url);
+
+/* A host name (letters, digits and '-' in dot-separated labels) or an IPv4 address, 253 characters at most: what
+ * app.speedtest.host may hold. Nothing that could read as an option or a second argument. */
+bool firc_iperf_host_ok(const char *host);
 
 const firc_setting_t *firc_setting_find(const char *path); /* NULL if path names no setting */
 

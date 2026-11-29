@@ -68,6 +68,8 @@ const firc_setting_t firc_settings[] = {
     {"app.autolist.recheckInterval", FIRC_SK_SEC, LIVE, AT(autolist.recheck_interval), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.checkInterface", FIRC_SK_STRING, LIVE, AT(autolist.check_iface), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.mode", FIRC_SK_STRING, LIVE, AT(autolist.mode), 0, FIRC_APPLY_AUTOLIST},
+    {"app.speedtest.host", FIRC_SK_STRING, LIVE, AT(speedtest.host), 0, FIRC_APPLY_NONE},
+    {"app.speedtest.port", FIRC_SK_PORT, LIVE, AT(speedtest.port), 0, FIRC_APPLY_NONE},
 };
 _Static_assert(sizeof(firc_settings) / sizeof(firc_settings[0]) == FIRC_SETTINGS_COUNT,
                "FIRC_SETTINGS_COUNT is the number of rows");
@@ -268,6 +270,27 @@ bool firc_check_url_ok(const char *u)
     return true;
 }
 
+bool firc_iperf_host_ok(const char *h)
+{
+    size_t n = h != NULL ? strlen(h) : 0;
+    if (n == 0 || n > 253) { return false; }
+    struct in_addr a4;
+    if (strspn(h, "0123456789.") == n) { return inet_pton(AF_INET, h, &a4) == 1; }
+    size_t label = 0;
+    for (size_t i = 0; i <= n; i++) {
+        char ch = h[i];
+        if (ch == '.' || ch == '\0') {
+            if (label == 0 || label > 63 || h[i - 1] == '-') { return false; }
+            label = 0;
+            continue;
+        }
+        bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+        if (!alnum && (ch != '-' || label == 0)) { return false; }
+        label++;
+    }
+    return true;
+}
+
 firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
                                  const char **why)
 {
@@ -419,6 +442,10 @@ firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
     if (c->autolist.n_exclude > FIRC_AUTOLIST_EXCLUDE_MAX) {
         REFUSE("app.autolist.exclude", "at most 1000 names");
     }
+    if (!firc_iperf_host_ok(c->speedtest.host)) {
+        REFUSE("app.speedtest.host", "a host name or an IPv4 address");
+    }
+    if (c->speedtest.port == 0) { REFUSE("app.speedtest.port", BAD_PORT); }
     for (size_t i = 0; i < c->autolist.n_exclude; i++) {
         if (!firc_autolist_exclude_ok(c->autolist.exclude[i])) {
             REFUSE("app.autolist.exclude",

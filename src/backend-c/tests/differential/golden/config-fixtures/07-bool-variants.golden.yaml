@@ -54,4 +54,7 @@ app:
     recheck: false
     recheckInterval: 6h0m0s
     checkInterface: ""
+  speedtest:
+    host: speedtest.fra1.de.leaseweb.net
+    port: 5201
 groups: []

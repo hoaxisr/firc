@@ -518,6 +518,21 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         GET_OR_FAIL(get_duration(map_get(doc, al, "recheckInterval"), &c->autolist.recheck_interval, &err));
         GET_OR_FAIL(get_string(map_get(doc, al, "checkInterface"), &c->autolist.check_iface, &err));
     }
+    node_t *st = map_get(doc, app, "speedtest");
+    if (st != NULL && !node_is_null(st)) {
+        if (st->type != YAML_MAPPING_NODE) {
+            return FIRC_ERR_INVAL;
+        }
+        GET_OR_FAIL(get_string(map_get(doc, st, "host"), &c->speedtest.host, &err));
+        uint64_t port;
+        getter_res_t r = get_uint64(map_get(doc, st, "port"), UINT16_MAX, &port, &err);
+        if (r == GET_ERR) {
+            return err;
+        }
+        if (r == GET_OK) {
+            c->speedtest.port = (uint16_t)port;
+        }
+    }
     /* runs unconditionally: a later overlay that omits a block must not leave an earlier value unchecked */
     const char *field = NULL, *why = NULL;
     firc_err_t chk = firc_app_config_check(c, &field, &why);

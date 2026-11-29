@@ -467,6 +467,13 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_plain(ctx, "checkInterface");
     emit_string(ctx, a->autolist.check_iface != NULL ? a->autolist.check_iface : "");
     map_end(ctx);
+    emit_plain(ctx, "speedtest");
+    map_start(ctx);
+    emit_plain(ctx, "host");
+    emit_string(ctx, a->speedtest.host != NULL ? a->speedtest.host : "");
+    emit_plain(ctx, "port");
+    emit_u64(ctx, a->speedtest.port);
+    map_end(ctx);
     map_end(ctx); /* app */
 }
 

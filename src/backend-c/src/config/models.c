@@ -744,6 +744,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->autolist.retrans_threshold = 3;
     c->autolist.recheck = false;
     c->autolist.recheck_interval = 6 * 3600 * FIRC_DURATION_SEC;
+    c->speedtest.port = 5201;
 
     firc_err_t err;
     if ((err = firc_strset(&c->http_web.host.address, "[::]")) != FIRC_OK ||
@@ -758,7 +759,8 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
         (err = firc_strset(&c->check.wan_url, "")) != FIRC_OK ||
         (err = firc_strset(&c->autolist.group, "")) != FIRC_OK ||
         (err = firc_strset(&c->autolist.mode, "candidates")) != FIRC_OK ||
-        (err = firc_strset(&c->autolist.check_iface, "")) != FIRC_OK) {
+        (err = firc_strset(&c->autolist.check_iface, "")) != FIRC_OK ||
+        (err = firc_strset(&c->speedtest.host, "speedtest.fra1.de.leaseweb.net")) != FIRC_OK) {
         firc_app_config_clear(c);
         return err;
     }
@@ -803,6 +805,7 @@ void firc_app_config_clear(firc_app_config_t *c)
         free(c->autolist.exclude[i]);
     }
     free(c->autolist.exclude);
+    free(c->speedtest.host);
     memset(c, 0, sizeof(*c));
 }
 
