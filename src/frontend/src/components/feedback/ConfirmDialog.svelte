@@ -4,7 +4,7 @@
   import { t } from "../../data/locale.svelte";
   import { answer, confirmation } from "../../utils/confirm.svelte";
 
-  import { Delete, RotateCcw } from "../ui/icons";
+  import { CloudDownload, Delete, RotateCcw } from "../ui/icons";
 
   const question = $derived(confirmation.current);
   let cancel = $state<HTMLElement | null>(null);
@@ -28,7 +28,11 @@
       {#if question}
         <div class="top">
           <span class="ico">
-            {#if question.tone === "danger"}<Delete size={20} />{:else}<RotateCcw size={20} />{/if}
+            {#if question.icon === "download"}<CloudDownload
+                size={20}
+              />{:else if question.tone === "danger"}<Delete size={20} />{:else}<RotateCcw
+                size={20}
+              />{/if}
           </span>
           <div class="text">
             <AlertDialog.Title class="confirm-title">{question.title}</AlertDialog.Title>

@@ -6,6 +6,7 @@
   import { fetchInterfaces, interfaces } from "../../data/interfaces.svelte";
   import { t } from "../../data/locale.svelte";
   import TunnelCard from "./components/TunnelCard.svelte";
+  import { speedtest } from "./speedtest.svelte";
   import { TunnelsStore } from "./tunnels.svelte";
 
   import { RotateCw } from "../../components/ui/icons";
@@ -20,6 +21,10 @@
 
   $effect(() => {
     void store.setActive(active);
+  });
+
+  $effect(() => {
+    if (active) void speedtest.load();
   });
 
   let interfacesAsked = false;
@@ -48,6 +53,7 @@
   onDestroy(() => {
     window.removeEventListener("keydown", store.handleSaveShortcut);
     store.destroy();
+    speedtest.stop();
   });
 </script>
 

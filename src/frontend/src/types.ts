@@ -323,6 +323,34 @@ export type TunnelPreviewRow = {
   excluded: boolean;
   overCap: boolean;
   skipReason?: string;
+  speed?: TunnelSpeed;
+};
+
+/* A node's last iperf3 speed test, in Mbit/s; a direction that failed is null and says why. */
+export type TunnelSpeed = {
+  down: number | null;
+  up: number | null;
+  downWhy: string;
+  upWhy: string;
+  at: number;
+  server: string;
+};
+
+export type TunnelSpeedPhase = "preparing" | "download" | "upload" | "finishing";
+
+export type TunnelSpeedState = {
+  iperf3: boolean;
+  installing: boolean;
+  installError: string;
+  server: string;
+  running: { tunnel: string; key: string; phase: TunnelSpeedPhase; down?: number } | null;
+  last: {
+    seq: number;
+    tunnel: string;
+    key: string;
+    outcome: "done" | "partial" | "failed" | "cancelled" | "stale";
+    why: string;
+  } | null;
 };
 
 export type TunnelPreview = {

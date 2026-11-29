@@ -5,6 +5,7 @@
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
   import { persistedState } from "../../../utils/persisted-state.svelte";
+  import { speedtest } from "../speedtest.svelte";
   import type { TunnelsStore } from "../tunnels.svelte";
   import NodeRow from "./NodeRow.svelte";
 
@@ -17,7 +18,7 @@
     SortByLatency,
     SortBySource,
   } from "../../../components/ui/icons";
-  import type { Tunnel, TunnelPreview, TunnelProbeRow } from "../../../types";
+  import type { Tunnel, TunnelPreview, TunnelPreviewRow, TunnelProbeRow } from "../../../types";
   import { HttpError } from "../../../utils/fetcher";
   import { inboundPortsByNode } from "../inbounds";
   import {
@@ -64,6 +65,17 @@
   const folds = persistedState<Record<string, boolean>>("nodes_folded", {});
   const folded = $derived(folds.current[foldKey] ?? rows.length > FOLD_FROM);
   const activeNames = $derived(live?.active ?? []);
+  const savedOn = $derived(store.savedOf(tunnel.id)?.enable ?? false);
+
+  function noMeasure(row: TunnelPreviewRow): string {
+    if (tunnel.exclude.includes(row.key)) return t("Excluded nodes are not measured");
+    if (row.overCap) return t("Past the 256-node cap: the tunnel does not use this node");
+    if (!saved) return t("Save the tunnel first");
+    if (!savedOn) return t("The tunnel is off");
+    if (speedtest.state?.installing) return t("iperf3 is being installed");
+    if (speedtest.state?.running) return t("Another speed test is running");
+    return "";
+  }
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
@@ -81,6 +93,16 @@
 
   $effect(() => {
     if (sourcesShape !== probedSources) probes = {};
+  });
+
+  /* A finished speed test of this tunnel: its rows carry the new result. */
+  let seenFinished = speedtest.finished;
+  $effect(() => {
+    const n = speedtest.finished;
+    if (n === seenFinished) return;
+    seenFinished = n;
+    if (untrack(() => speedtest.state?.last?.tunnel) !== tunnel.id) return;
+    void runPreview(JSON.parse(untrack(() => draft)) as Tunnel);
   });
 
   $effect(() => {
@@ -308,6 +330,7 @@
           <span>{t("Source")}</span>
           <span>{t("State")}</span>
           <span class="r">{t("Latency")}</span>
+          <span class="r" title={t("Mbit/s, measured with iperf3")}>{t("Speed ↓/↑")}</span>
           <span class="r">{t("Enabled")}</span>
         </div>
         {#each rows as row (row.key)}
@@ -320,6 +343,11 @@
             checking={probingKey === row.key}
             canCheck={saved && !probing}
             onCheck={() => void probeOne(row.key)}
+            measuring={speedtest.runningOn(tunnel.id, row.key)}
+            noMeasure={noMeasure(row)}
+            kernelTcp={store.savedOf(tunnel.id)?.advanced.kernelTcp ?? false}
+            onMeasure={() => void speedtest.start(tunnel.id, row.key)}
+            onCancelMeasure={() => void speedtest.cancel()}
             {now}
             ports={ports.get(row.key) ?? []}
             onToggle={() => (tunnel.exclude = toggleExclude(tunnel.exclude, row.key))}
@@ -434,7 +462,7 @@
   }
   .head {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.4fr) minmax(0, 2fr) 13rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 13rem 7rem 4rem;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
     color: var(--text-2);

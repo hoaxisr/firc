@@ -17,6 +17,8 @@ export type Control =
   | { kind: "tags" }
   | { kind: "group" }
   | { kind: "iface" }
+  | { kind: "iperf" }
+  | { kind: "with-previous" }
   | { kind: "names"; placeholder?: () => string };
 
 export type Field = { key: string; label: () => string; control: Control };
@@ -463,6 +465,31 @@ export const SECTIONS: Section[] = [
             key: "app.check.timeout",
             label: () => t("Check timeout"),
             control: { kind: "number", unit: () => t("s") },
+          },
+        ],
+      ),
+    ],
+  },
+  {
+    id: "speedtest",
+    title: () => t("Speed test"),
+    rows: [
+      row(
+        () => t("iperf3 server"),
+        () =>
+          t(
+            "Every node's speed test, on the Tunnels tab, runs against this server, so the nodes compare. A public server may be busy or slow a test down: that is not the node's fault",
+          ),
+        [
+          {
+            key: "app.speedtest.host",
+            label: () => t("iperf3 server address"),
+            control: { kind: "iperf" },
+          },
+          {
+            key: "app.speedtest.port",
+            label: () => t("iperf3 server port"),
+            control: { kind: "with-previous" },
           },
         ],
       ),

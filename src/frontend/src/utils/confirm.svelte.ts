@@ -4,6 +4,7 @@ export type Ask = {
   items?: string[];
   confirm: string;
   tone: "danger" | "warn";
+  icon?: "download";
 };
 
 type Pending = Ask & { resolve: (ok: boolean) => void };

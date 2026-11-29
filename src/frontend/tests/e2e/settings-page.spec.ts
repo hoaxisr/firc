@@ -499,7 +499,7 @@ for (const locale of ["ru", "en"]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(page.locator('[data-section="pool"] header .whole')).toBeVisible();
       expect(await lineCounts(page.locator("section.panel header .title"))).toEqual([
-        1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1,
       ]);
       const clear = await page.locator("section.panel header:has(.whole)").evaluateAll((els) =>
         els.map((h) => {
@@ -554,3 +554,38 @@ for (const width of [360, 390]) {
     expect(await lineCounts(marks)).toEqual([1, 1]);
   });
 }
+
+// Catches the speed test server not offered, a listed server saved without its port, or an own server's address
+// and port not saved together.
+test("the iperf3 server is picked from the list or typed in, host and port together", async ({
+  page,
+}) => {
+  const puts: unknown[] = [];
+  await openSettings(page, async (r) => {
+    if (r.request().method() === "PUT") {
+      const body = r.request().postDataJSON();
+      puts.push(body);
+      return r.fulfill({ json: { applied: Object.keys(body.settings), pendingRestart: [] } });
+    }
+    return r.fulfill({ json: answer() });
+  });
+  const section = page.locator('[data-section="speedtest"]');
+  const picker = section.getByRole("button", { name: "iperf3 server", exact: true });
+  await expect(picker).toContainText("Frankfurt, DE (Leaseweb)");
+  await expect(section.getByRole("textbox", { name: "iperf3 server address" })).toHaveCount(0);
+  await picker.click();
+  await page.getByRole("option", { name: /Paris, FR \(MilkyWan\)/ }).click();
+  await expect(page.getByTestId("settings-counter")).toHaveText("2 settings changed");
+  await picker.click();
+  await page.getByRole("option", { name: "Own server" }).click();
+  const host = section.getByRole("textbox", { name: "iperf3 server address" });
+  await expect(host).toHaveValue("speedtest.milkywan.fr");
+  await host.fill("192.168.1.10");
+  await section.getByRole("spinbutton", { name: "iperf3 server port" }).fill("5300");
+  await page.getByRole("button", { name: "Save" }).first().click();
+  const dialog = page.getByRole("dialog");
+  if (await dialog.isVisible()) await dialog.getByRole("button", { name: /Save/ }).first().click();
+  await expect
+    .poll(() => puts)
+    .toEqual([{ settings: { "app.speedtest.host": "192.168.1.10", "app.speedtest.port": 5300 } }]);
+});

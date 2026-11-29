@@ -4,6 +4,7 @@
   import { tabRequest } from "../../data/tab-request.svelte";
   import AutolistGroup from "./AutolistGroup.svelte";
   import IfacePicker from "./IfacePicker.svelte";
+  import IperfServerPicker from "./IperfServerPicker.svelte";
   import LanCoverage from "./LanCoverage.svelte";
   import LanPicker from "./LanPicker.svelte";
   import NamesInput from "./NamesInput.svelte";
@@ -51,7 +52,11 @@
     {#each row.fields as field, i (field.key)}
       {@const c = field.control}
       {#if i > 0 && row.joiner}<span class="joiner">{row.joiner}</span>{/if}
-      {#if c.kind === "switch"}
+      {#if c.kind === "with-previous"}
+        <!-- drawn by the field before it -->
+      {:else if c.kind === "iperf"}
+        <IperfServerPicker />
+      {:else if c.kind === "switch"}
         <span class="switch {changedClass(field.key)}">
           {#if c.caption}<span class="caption">{c.caption}</span>{/if}
           <Switch

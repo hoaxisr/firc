@@ -32,6 +32,8 @@ export const DEFAULTS: Record<string, unknown> = {
   "app.check.wanUrl": "",
   "app.check.interval": 30,
   "app.check.timeout": 5,
+  "app.speedtest.host": "speedtest.fra1.de.leaseweb.net",
+  "app.speedtest.port": 5201,
 };
 
 const LIVE = new Set([
@@ -44,6 +46,8 @@ const LIVE = new Set([
   "app.dnsProxy.disableDropAAAA",
   "app.dnsProxy.unmatchedTtl",
   "app.update.check",
+  "app.speedtest.host",
+  "app.speedtest.port",
 ]);
 
 export const CLASSES: Record<string, string> = Object.fromEntries(

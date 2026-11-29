@@ -1320,6 +1320,9 @@ app.post(`${API_BASE}/tunnels/preview`, async (c) => {
     excluded: (draft.exclude ?? []).includes(row.key),
     overCap: false,
     skipReason: "",
+    ...(SPEEDS.has(`${draft.id}|${row.key}`) && !(draft.exclude ?? []).includes(row.key)
+      ? { speed: SPEEDS.get(`${draft.id}|${row.key}`) }
+      : {}),
   }));
   return c.json({
     total: rows.length,
@@ -1354,6 +1357,106 @@ app.post(`${API_BASE}/tunnels/probe`, async (c) => {
   await new Promise((resolve) => setTimeout(resolve, Math.max(500, rows.length * PROBE_STEP_MS)));
   probeRun = null;
   return c.json({ nodes: rows });
+});
+
+/* The node speed test: one at a time, about 6 s; the third node of each tunnel loses its upload, the fourth fails.
+ * iperf3 starts uninstalled: the first test asks to install it. */
+const SPEEDS = new Map<string, any>();
+const SPEED_SERVER = () => `${SAVED["app.speedtest.host"]}:${SAVED["app.speedtest.port"]}`;
+let speedIperf3 = false;
+let speedInstalling = false;
+let speedSeq = 0;
+let speedLast: any = null;
+let speedRun: { tunnel: string; key: string; k: number; started: number; timer: number } | null =
+  null;
+const SPEED_STEP_MS = 2000;
+const speedPhase = () => {
+  if (!speedRun) return null;
+  const at = Math.floor((Date.now() - speedRun.started) / SPEED_STEP_MS);
+  return (["preparing", "download", "upload"] as const)[Math.min(at, 2)];
+};
+const speedState = () => ({
+  iperf3: speedIperf3,
+  installing: speedInstalling,
+  installError: "",
+  server: SPEED_SERVER(),
+  running: speedRun
+    ? {
+        tunnel: speedRun.tunnel,
+        key: speedRun.key,
+        phase: speedPhase(),
+        ...(speedPhase() === "upload" && speedRun.k % 4 !== 3
+          ? { down: 200 + speedRun.k * 7.3 }
+          : {}),
+      }
+    : null,
+  last: speedLast,
+});
+const speedEnd = (outcome: string) => {
+  if (!speedRun) return;
+  const { tunnel, key, k } = speedRun;
+  clearTimeout(speedRun.timer);
+  speedRun = null;
+  if (outcome !== "cancelled") {
+    const failed = k % 4 === 3;
+    SPEEDS.set(`${tunnel}|${key}`, {
+      down: failed ? null : 200 + k * 7.3,
+      up: failed || k % 4 === 2 ? null : 150 + k * 5.1,
+      downWhy: failed ? "the node does not answer: connection refused" : "",
+      upWhy: failed
+        ? "the node does not answer: connection refused"
+        : k % 4 === 2
+          ? "iperf3: the server is busy running a test. try again later"
+          : "",
+      at: Math.floor(Date.now() / 1000),
+      server: SPEED_SERVER(),
+    });
+  }
+  speedLast = {
+    seq: ++speedSeq,
+    tunnel,
+    key,
+    outcome,
+    why: outcome === "cancelled" ? "cancelled" : "",
+  };
+};
+
+app.get(`${API_BASE}/tunnels/speedtest`, (c) => c.json(speedState()));
+
+app.post(`${API_BASE}/tunnels/speedtest`, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const tn = TUNNELS.find((x: any) => x.id === body?.id);
+  if (typeof body?.id !== "string" || typeof body?.key !== "string")
+    return c.json({ error: "id and key must be strings" }, 400);
+  if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
+  if (speedRun) return c.json({ error: "a speed test is already running" }, 409);
+  if (!speedIperf3) return c.json({ error: "iperf3 is not installed", iperf3: false }, 409);
+  if (!tn.enable) return c.json({ error: "the tunnel is off" }, 409);
+  const k = tunnelNodes(tn).findIndex((row: any) => row.key === body.key);
+  if (k < 0) return c.json({ error: "no node with this key" }, 404);
+  if ((tn.exclude ?? []).includes(body.key)) return c.json({ error: "the node is excluded" }, 409);
+  const timer = setTimeout(
+    () => speedEnd(k % 4 === 3 ? "failed" : k % 4 === 2 ? "partial" : "done"),
+    SPEED_STEP_MS * 3,
+  );
+  speedRun = { tunnel: tn.id, key: body.key, k, started: Date.now(), timer };
+  return c.json(speedState(), 202);
+});
+
+app.delete(`${API_BASE}/tunnels/speedtest`, (c) => {
+  speedEnd("cancelled");
+  return c.json(speedState());
+});
+
+app.post(`${API_BASE}/tunnels/speedtest/install`, (c) => {
+  if (speedIperf3) return c.json({ error: "iperf3 is already installed" }, 409);
+  if (speedInstalling) return c.json({ error: "busy: a test or an install is running" }, 409);
+  speedInstalling = true;
+  setTimeout(() => {
+    speedInstalling = false;
+    speedIperf3 = true;
+  }, 3000);
+  return c.json(speedState(), 202);
 });
 
 app.post(`${API_BASE}/tunnels/:id/refresh`, (c) => {
@@ -1521,6 +1624,8 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.autolist.recheck": false,
   "app.autolist.recheckInterval": 21600,
   "app.autolist.checkInterface": "",
+  "app.speedtest.host": "speedtest.fra1.de.leaseweb.net",
+  "app.speedtest.port": 5201,
 };
 const SETTINGS_LIVE = new Set([
   "app.dnsProxy.upstream.address",
@@ -1543,6 +1648,8 @@ const SETTINGS_LIVE = new Set([
   "app.autolist.recheck",
   "app.autolist.recheckInterval",
   "app.autolist.checkInterface",
+  "app.speedtest.host",
+  "app.speedtest.port",
 ]);
 let SAVED: Record<string, unknown> = structuredClone(SETTINGS_DEFAULTS);
 let RUNNING: Record<string, unknown> = structuredClone(SETTINGS_DEFAULTS);

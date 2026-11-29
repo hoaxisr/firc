@@ -3,10 +3,16 @@
   import Switch from "../../../components/ui/Switch.svelte";
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
+  import { mbpsText, speedSaid, speedText } from "../speedtest.svelte";
 
-  import { Activity, Grip, LoaderCircle } from "../../../components/ui/icons";
+  import { Activity, Gauge, Grip, LoaderCircle, X } from "../../../components/ui/icons";
   import { draggable, droppable } from "../../../lib/dnd";
-  import type { TunnelNodeState, TunnelPreviewRow, TunnelProbeRow } from "../../../types";
+  import type {
+    TunnelNodeState,
+    TunnelPreviewRow,
+    TunnelProbeRow,
+    TunnelSpeedState,
+  } from "../../../types";
   import { agoText, latencyOf, type NodeDnD } from "../tunnel-editor";
 
   type Props = {
@@ -20,6 +26,12 @@
     checking: boolean;
     canCheck: boolean;
     onCheck: () => void;
+    measuring: NonNullable<TunnelSpeedState["running"]> | null;
+    /* why the speed test cannot start for this node; "" when it can */
+    noMeasure: string;
+    kernelTcp: boolean;
+    onMeasure: () => void;
+    onCancelMeasure: () => void;
     onToggle: () => void;
     onDrop: (source: NodeDnD, target: NodeDnD) => void;
   };
@@ -35,11 +47,56 @@
     checking,
     canCheck,
     onCheck,
+    measuring,
+    noMeasure,
+    kernelTcp,
+    onMeasure,
+    onCancelMeasure,
     onToggle,
     onDrop,
   }: Props = $props();
 
   const latency = $derived(latencyOf(probe));
+  const speed = $derived(row.speed);
+  const speedFailed = $derived(Boolean(speed && speed.down === null && speed.up === null));
+  const speedTip = $derived.by(() => {
+    if (!speed) return t("Not measured yet. Mbit/s, measured with iperf3");
+    const dir = (label: string, v: number | null, why: string) =>
+      v !== null
+        ? `${label}: ${v.toFixed(1)} ${t("Mbit/s")}`
+        : `${label}: ${t("not measured")}${why ? ` — ${speedSaid(why)}` : ""}`;
+    const lines =
+      speedFailed && speed.downWhy === speed.upWhy
+        ? [speedSaid(speed.downWhy) || t("not measured")]
+        : [
+            dir(t("↓ Download"), speed.down, speed.downWhy),
+            dir(t("↑ Upload"), speed.up, speed.upWhy),
+          ];
+    lines.push(
+      t("{ago} ago via {server}")
+        .replace("{ago}", () => agoText(now, speed.at, t))
+        .replace("{server}", () => speed.server),
+    );
+    if (kernelTcp)
+      lines.push(t("Measured through the TUN stack: the test does not use kernel TCP"));
+    return lines.join("\n");
+  });
+  const phaseText = $derived(
+    measuring?.phase === "download"
+      ? t("Measuring the download…")
+      : measuring?.phase === "upload"
+        ? t("Measuring the upload…")
+        : measuring?.phase === "finishing"
+          ? t("Stopping the test tunnel…")
+          : t("Starting a tunnel of its own for the node…"),
+  );
+  const phaseShort = $derived(
+    measuring?.phase === "upload"
+      ? `${mbpsText(measuring.down)} / ↑…`
+      : measuring?.phase === "download"
+        ? "↓…"
+        : "…",
+  );
 
   const look = $derived.by(() => {
     if (excluded) return { dot: "", text: t("excluded by hand") };
@@ -126,6 +183,43 @@
       </Tooltip>
     {/if}
   </div>
+  <div class="speed">
+    {#if measuring}
+      <Tooltip value={phaseText}>
+        <span class="phase" role="status" aria-label={phaseText}>
+          <span class="spin"><LoaderCircle size={13} /></span>{phaseShort}
+        </span>
+      </Tooltip>
+      <Tooltip value={t("Cancel the speed test")}>
+        <Button
+          small
+          class="check"
+          aria-label={t("Cancel the speed test")}
+          inactive={measuring.phase === "finishing"}
+          onclick={onCancelMeasure}
+        >
+          <X size={14} />
+        </Button>
+      </Tooltip>
+    {:else}
+      <Tooltip value={speedTip}>
+        <span class="sv" class:fail={speedFailed} class:none={!speed}>{speedText(speed)}</span>
+      </Tooltip>
+      {#if !row.skipReason}
+        <Tooltip value={noMeasure || t("Measure this node's speed with iperf3")}>
+          <Button
+            small
+            class="check"
+            aria-label={t("Measure this node's speed with iperf3")}
+            inactive={noMeasure !== ""}
+            onclick={onMeasure}
+          >
+            <Gauge size={14} />
+          </Button>
+        </Tooltip>
+      {/if}
+    {/if}
+  </div>
   <div class="on">
     <Tooltip value={t(excluded ? "Include the node" : "Exclude the node")}>
       <Switch
@@ -140,7 +234,7 @@
 <style>
   .node {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.4fr) minmax(0, 2fr) 13rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 13rem 7rem 4rem;
     align-items: center;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
@@ -182,6 +276,7 @@
   .ex .name,
   .ex .state,
   .ex .lat,
+  .ex .speed,
   .ex .fb {
     color: var(--text-2);
   }
@@ -228,8 +323,32 @@
     flex-direction: column;
     align-items: flex-end;
   }
-  .lat :global(.check) {
+  .lat :global(.check),
+  .speed :global(.check) {
     padding: 0.2rem;
+  }
+  .speed {
+    font-family: Monaco, monospace;
+    font-size: 0.8rem;
+    color: var(--text);
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.4rem;
+    min-width: 0;
+  }
+  .sv.none {
+    color: var(--text-2);
+  }
+  .sv.fail {
+    color: var(--red);
+  }
+  .phase {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    color: var(--text-2);
   }
   .spin {
     display: inline-flex;
@@ -279,7 +398,11 @@
       grid-template-columns: 1.2rem minmax(0, 1fr) auto auto;
       grid-template-areas:
         "grip nm lat on"
-        "grip src state state";
+        "grip src state state"
+        "grip speed speed speed";
+    }
+    .speed {
+      grid-area: speed;
     }
     .grip {
       grid-area: grip;
