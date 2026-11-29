@@ -6,11 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "firc/inbound_check.h"
 #include "firc/json.h"
 #include "firc/log.h"
+#include "firc/paths.h"
 #include "firc/ruleset.h"
+#include "firc/settings.h"
 #include "groups_internal.h"
 
 #define PROBE_TIMEOUT_S 3
@@ -726,6 +729,8 @@ static void prune_held(firc_tunnels_ctx_t *ctx, firc_tunnels_t *set)
     }
 }
 
+static bool speed_keep(const char *tunnel, void *ud);
+
 static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -777,6 +782,8 @@ static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     if (err != FIRC_OK) {
         FIRC_WARN("tunnels: applied with errors: %s", firc_err_str(err));
     }
+    firc_speedtest_retain(ctx->speed, speed_keep, ctx);
+    firc_speedtest_recheck(ctx->speed);
     const firc_tunnels_t *cur = firc_tunrun_config(ctx->run);
     cJSON *o = cJSON_CreateObject();
     cJSON *restarted = cJSON_CreateArray();
@@ -1346,8 +1353,30 @@ static bool body_cached(const firc_tun_body_t *b, size_t n, const char *url, uin
     return false;
 }
 
-static cJSON *preview_json(const firc_tunnel_t *t, const firc_tun_nodes_t *nodes, const firc_tun_body_t *b,
-                           size_t nb, uint32_t mark)
+static cJSON *speed_json(const firc_st_result_t *r)
+{
+    cJSON *o = cJSON_CreateObject();
+    bool ok = o != NULL &&
+              (r->down.ok ? cJSON_AddNumberToObject(o, "down", r->down.mbps) : cJSON_AddNullToObject(o, "down")) != NULL &&
+              (r->up.ok ? cJSON_AddNumberToObject(o, "up", r->up.mbps) : cJSON_AddNullToObject(o, "up")) != NULL &&
+              cJSON_AddStringToObject(o, "downWhy", r->down.ok ? "" : r->down.why) != NULL &&
+              cJSON_AddStringToObject(o, "upWhy", r->up.ok ? "" : r->up.why) != NULL &&
+              cJSON_AddNumberToObject(o, "at", (double)r->at) != NULL &&
+              cJSON_AddStringToObject(o, "server", r->server) != NULL;
+    if (!ok) {
+        cJSON_Delete(o);
+        return NULL;
+    }
+    return o;
+}
+
+static uint64_t node_fp(const firc_tunnel_t *t, const char *link)
+{
+    return firc_speedtest_fp(link, t->insecure, t->ca, t->fingerprint, (int)t->uplink, t->uplink_ref);
+}
+
+static cJSON *preview_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t, const firc_tun_nodes_t *nodes,
+                           const firc_tun_body_t *b, size_t nb, uint32_t mark)
 {
     cJSON *o = cJSON_CreateObject();
     cJSON *rows = cJSON_CreateArray();
@@ -1362,7 +1391,11 @@ static cJSON *preview_json(const firc_tunnel_t *t, const firc_tun_nodes_t *nodes
              cJSON_AddBoolToObject(x, "isNew", r->is_new) != NULL &&
              cJSON_AddBoolToObject(x, "excluded", r->excluded) != NULL &&
              cJSON_AddBoolToObject(x, "overCap", r->over_cap) != NULL &&
-             cJSON_AddStringToObject(x, "skipReason", r->skip_reason) != NULL && cJSON_AddItemToArray(rows, x);
+             cJSON_AddStringToObject(x, "skipReason", r->skip_reason) != NULL;
+        const firc_st_result_t *sp = ok && r->link != NULL && t->id[0] != 0
+                                         ? firc_speedtest_result(ctx->speed, t->id, r->key, node_fp(t, r->link))
+                                         : NULL;
+        ok = ok && (sp == NULL || put_item(x, "speed", speed_json(sp))) && cJSON_AddItemToArray(rows, x);
         if (!ok) {
             cJSON_Delete(x);
         }
@@ -1424,7 +1457,7 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     size_t nb = firc_tunsubs_held(ctx->subs, saved != NULL ? saved : t, t, b, t->n_src);
     firc_tun_nodes_t nodes;
     firc_err_t err = firc_tun_nodes_build(t, 0, b, nb, &nodes);
-    cJSON *o = err == FIRC_OK ? preview_json(t, &nodes, b, nb, 0) : NULL;
+    cJSON *o = err == FIRC_OK ? preview_json(ctx, t, &nodes, b, nb, 0) : NULL;
     if (err == FIRC_OK) {
         firc_tun_nodes_free(&nodes);
     }
@@ -1737,6 +1770,263 @@ static void handle_probe_rows(firc_http_req_t *req, firc_http_res_t *res, void *
     firc_http_res_write_json(res, 200, o);
 }
 
+static const char *iperf3_bin(const firc_tunnels_ctx_t *ctx)
+{
+    return ctx->iperf3 != NULL ? ctx->iperf3 : FIRC_IPERF3_BIN;
+}
+
+/* 0 with the node's link (malloc'd), else the HTTP status with why: the node of a saved, enabled tunnel that the
+   tunnel itself would use, not excluded, skipped or past the node cap. */
+static int speed_node(firc_tunnels_ctx_t *ctx, const char *id, const char *key, const firc_tunnel_t **out, char **link,
+                      uint32_t *mark, const char **why)
+{
+    *link = NULL;
+    const firc_tunnel_t *t = saved_tunnel(ctx, id);
+    *out = t;
+    if (t == NULL) {
+        *why = "no tunnel with this id";
+        return 404;
+    }
+    if (!t->enable) {
+        *why = "the tunnel is off";
+        return 409;
+    }
+    if (!usable_mark(ctx, t, mark)) {
+        *why = "the tunnel's uplink is not up";
+        return 409;
+    }
+    size_t nb = 0;
+    const firc_tun_body_t *b = bodies_of(ctx, &nb);
+    firc_tun_nodes_t nodes;
+    if (firc_tun_nodes_build(t, *mark, b, nb, &nodes) != FIRC_OK) {
+        *why = "out of memory";
+        return 500;
+    }
+    int status = 404;
+    *why = "no node with this key";
+    for (size_t i = 0; i < nodes.n; i++) {
+        firc_tun_node_t *r = &nodes.v[i];
+        if (strcmp(r->key, key) != 0) {
+            continue;
+        }
+        status = 409;
+        *why = r->excluded ? "the node is excluded" : r->link == NULL ? "the node is not used by the tunnel" : NULL;
+        if (*why == NULL) {
+            *link = r->link;
+            r->link = NULL;
+            status = 0;
+        }
+        break;
+    }
+    firc_tun_nodes_free(&nodes);
+    return status;
+}
+
+static bool speed_valid(const char *tunnel, const char *key, uint64_t fp, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    const firc_tunnel_t *t = NULL;
+    char *link = NULL;
+    uint32_t mark = 0;
+    const char *why = NULL;
+    bool ok = ctx->run != NULL && speed_node(ctx, tunnel, key, &t, &link, &mark, &why) == 0 && node_fp(t, link) == fp;
+    free(link);
+    return ok;
+}
+
+static bool speed_keep(const char *tunnel, void *ud)
+{
+    return saved_tunnel(ud, tunnel) != NULL;
+}
+
+static firc_speedtest_t *speed_of(firc_tunnels_ctx_t *ctx, firc_http_res_t *res)
+{
+    if (ctx->speed == NULL) {
+        ctx->speed = firc_speedtest_new(firc_http_res_loop(res), speed_valid, ctx);
+    }
+    if (ctx->speed == NULL) {
+        firc_http_res_write_error(res, 500, "out of memory");
+    }
+    return ctx->speed;
+}
+
+static const char *const PHASES[] = {"idle", "preparing", "download", "upload", "finishing"};
+static const char *const OUTCOMES[] = {"done", "partial", "failed", "cancelled", "stale"};
+
+static void write_speed_state(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, int status)
+{
+    const char *tunnel = NULL;
+    const char *key = NULL;
+    const char *why = NULL;
+    const char *inst_why = NULL;
+    firc_st_phase_t ph = firc_speedtest_phase(ctx->speed, &tunnel, &key);
+    bool installing = firc_speedtest_installing(ctx->speed, &inst_why);
+    const firc_app_config_t *cfg = ctx->app != NULL ? firc_app_saved_settings(ctx->app) : NULL;
+    char server[264] = "";
+    if (cfg != NULL && cfg->speedtest.host != NULL) {
+        snprintf(server, sizeof server, "%s:%u", cfg->speedtest.host, (unsigned)cfg->speedtest.port);
+    }
+    cJSON *o = cJSON_CreateObject();
+    bool ok = o != NULL && cJSON_AddBoolToObject(o, "iperf3", access(iperf3_bin(ctx), X_OK) == 0) != NULL &&
+              cJSON_AddBoolToObject(o, "installing", installing) != NULL &&
+              cJSON_AddStringToObject(o, "installError", inst_why) != NULL &&
+              cJSON_AddStringToObject(o, "server", server) != NULL;
+    if (ok && ph != FIRC_ST_IDLE) {
+        cJSON *r = cJSON_AddObjectToObject(o, "running");
+        double down = 0;
+        ok = r != NULL && cJSON_AddStringToObject(r, "tunnel", tunnel) != NULL &&
+             cJSON_AddStringToObject(r, "key", key) != NULL && cJSON_AddStringToObject(r, "phase", PHASES[ph]) != NULL &&
+             (!firc_speedtest_down_so_far(ctx->speed, &down) || cJSON_AddNumberToObject(r, "down", down) != NULL);
+    } else if (ok) {
+        ok = cJSON_AddNullToObject(o, "running") != NULL;
+    }
+    firc_st_outcome_t outcome = FIRC_ST_DONE;
+    uint64_t seq = firc_speedtest_last(ctx->speed, &outcome, &tunnel, &key, &why);
+    if (ok && seq > 0) {
+        cJSON *l = cJSON_AddObjectToObject(o, "last");
+        ok = l != NULL && cJSON_AddNumberToObject(l, "seq", (double)seq) != NULL &&
+             cJSON_AddStringToObject(l, "tunnel", tunnel) != NULL && cJSON_AddStringToObject(l, "key", key) != NULL &&
+             cJSON_AddStringToObject(l, "outcome", OUTCOMES[outcome]) != NULL &&
+             cJSON_AddStringToObject(l, "why", why) != NULL;
+    } else if (ok) {
+        ok = cJSON_AddNullToObject(o, "last") != NULL;
+    }
+    if (!ok) {
+        cJSON_Delete(o);
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    firc_http_res_write_json(res, status, o);
+}
+
+static void handle_speed_get(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)req;
+    firc_tunnels_ctx_t *ctx = ud;
+    if (speed_of(ctx, res) != NULL) {
+        write_speed_state(ctx, res, 200);
+    }
+}
+
+static void write_speed_refusal(firc_http_res_t *res, int status, const char *why, bool no_iperf3)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL || cJSON_AddStringToObject(o, "error", why) == NULL ||
+        (no_iperf3 && cJSON_AddBoolToObject(o, "iperf3", false) == NULL)) {
+        cJSON_Delete(o);
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    firc_http_res_write_json(res, status, o);
+}
+
+static void handle_speed_start(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    if (!require_run(ctx, res)) {
+        return;
+    }
+    firc_speedtest_t *st = speed_of(ctx, res);
+    if (st == NULL) {
+        return;
+    }
+    cJSON *body = parse_body_json(req);
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(body, "id");
+    const cJSON *key = cJSON_GetObjectItemCaseSensitive(body, "key");
+    const char *inst_why = NULL;
+    const char *tunnel = NULL;
+    const char *running = NULL;
+    const firc_app_config_t *cfg = ctx->app != NULL ? firc_app_saved_settings(ctx->app) : NULL;
+    const firc_tunnel_t *t = NULL;
+    char *link = NULL;
+    uint32_t mark = 0;
+    const char *why = NULL;
+    int status = 0;
+    if (!cJSON_IsString(id) || !cJSON_IsString(key)) {
+        status = 400;
+        why = "id and key must be strings";
+    } else if (firc_speedtest_installing(st, &inst_why)) {
+        status = 409;
+        why = "iperf3 is being installed";
+    } else if (firc_speedtest_phase(st, &tunnel, &running) != FIRC_ST_IDLE) {
+        status = 409;
+        why = "a speed test is already running";
+    } else if (access(iperf3_bin(ctx), X_OK) != 0) {
+        write_speed_refusal(res, 409, "iperf3 is not installed", true);
+        cJSON_Delete(body);
+        return;
+    } else if (cfg == NULL || !firc_iperf_host_ok(cfg->speedtest.host) || cfg->speedtest.port == 0) {
+        status = 409;
+        why = "no iperf3 server is set";
+    } else {
+        status = speed_node(ctx, id->valuestring, key->valuestring, &t, &link, &mark, &why);
+    }
+    if (status == 0) {
+        firc_st_job_t j = {.tunvless = ctx->binary,
+                           .iperf3 = iperf3_bin(ctx),
+                           .tunnel = t->id,
+                           .key = key->valuestring,
+                           .link = link,
+                           .fp = node_fp(t, link),
+                           .mark = mark,
+                           .insecure = t->insecure,
+                           .ca = t->ca,
+                           .fingerprint = t->fingerprint,
+                           .timeout_s = t->timeout_s,
+                           .host = cfg->speedtest.host,
+                           .port = cfg->speedtest.port};
+        firc_err_t err = firc_speedtest_start(st, &j);
+        status = err == FIRC_OK ? 202 : err == FIRC_ERR_AGAIN ? 429 : err == FIRC_ERR_STATE ? 409 : 500;
+        why = err == FIRC_ERR_AGAIN   ? "wait a moment before the next test"
+              : err == FIRC_ERR_STATE ? "the last test is still stopping"
+                                      : "the speed test did not start";
+        if (err != FIRC_OK && err != FIRC_ERR_AGAIN && err != FIRC_ERR_STATE) {
+            FIRC_WARN("speedtest: not started: %s", firc_err_str(err));
+        }
+    }
+    free(link);
+    cJSON_Delete(body);
+    if (status == 202) {
+        write_speed_state(ctx, res, 202);
+    } else {
+        write_speed_refusal(res, status, why, false);
+    }
+}
+
+static void handle_speed_cancel(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)req;
+    firc_tunnels_ctx_t *ctx = ud;
+    if (speed_of(ctx, res) != NULL) {
+        firc_speedtest_cancel(ctx->speed);
+        write_speed_state(ctx, res, 200);
+    }
+}
+
+static void handle_speed_install(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)req;
+    firc_tunnels_ctx_t *ctx = ud;
+    firc_speedtest_t *st = speed_of(ctx, res);
+    if (st == NULL) {
+        return;
+    }
+    const char *opkg = ctx->opkg != NULL ? ctx->opkg : FIRC_OPKG_BIN;
+    const char *why = NULL;
+    if (access(iperf3_bin(ctx), X_OK) == 0) {
+        why = "iperf3 is already installed";
+    } else if (access(opkg, X_OK) != 0) {
+        why = "opkg is not available: install iperf3 by hand";
+    } else if (firc_speedtest_install(st, opkg, iperf3_bin(ctx)) != FIRC_OK) {
+        why = "busy: a test or an install is running";
+    }
+    if (why != NULL) {
+        write_speed_refusal(res, 409, why, false);
+        return;
+    }
+    write_speed_state(ctx, res, 202);
+}
+
 static void handle_headers(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     (void)req;
@@ -1775,13 +2065,22 @@ void firc_tunnels_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx)
     must_route(h, "POST", "/api/v1/tunnels/preview", handle_preview, ctx);
     must_route(h, "POST", "/api/v1/tunnels/probe", handle_probe, ctx);
     must_route(h, "GET", "/api/v1/tunnels/probe", handle_probe_rows, ctx);
+    must_route(h, "GET", "/api/v1/tunnels/speedtest", handle_speed_get, ctx);
+    must_route(h, "POST", "/api/v1/tunnels/speedtest", handle_speed_start, ctx);
+    must_route(h, "DELETE", "/api/v1/tunnels/speedtest", handle_speed_cancel, ctx);
+    must_route(h, "POST", "/api/v1/tunnels/speedtest/install", handle_speed_install, ctx);
     must_route(h, "POST", "/api/v1/tunnels/{id}/refresh", handle_refresh, ctx);
     must_route(h, "POST", "/api/v1/tunnels/{id}/restart", handle_restart, ctx);
 }
 
 void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->probe == NULL) {
+    if (ctx == NULL) {
+        return;
+    }
+    firc_speedtest_free(ctx->speed);
+    ctx->speed = NULL;
+    if (ctx->probe == NULL) {
         return;
     }
     tun_probe_call_t *c = ctx->probe;

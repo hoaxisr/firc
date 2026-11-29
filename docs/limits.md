@@ -62,6 +62,22 @@ Applies to both the HTTP port and the Unix socket.
 | one log line | `FIRC_LOG_LINE_MAX`, `log.c` | 1 KiB | the line is truncated silently |
 | mark-field hint table | `hints[FIRC_MARK_MAX_GROUPS]`, `rtnl.c` | 255 | same ceiling as the groups |
 
+## The node speed test
+
+One iperf3 test of one node, on demand only; nothing runs while no one asks.
+
+| what | where | value | when it is reached |
+|---|---|---|---|
+| tests at once | `speedtest.c` | 1 | another start is answered 409 until the first test's tunnel has exited |
+| between two tests | `cooldown_ms`, `speedtest.c` | 2 s | 429 |
+| the node's own tunnel coming up | `prep_ms`, `speedtest.c` | 20 s | the test fails as the node's, iperf3 never runs |
+| one direction (10 s of iperf3) | `run_ms`, `speedtest.c` | 25 s | iperf3 is killed; that direction fails, the other still runs |
+| the test tunnel stopping | `stop_ms`, `speedtest.c` | 2 s | SIGKILL |
+| iperf3's output kept | `OUT_MAX`, `speedtest.c` | 256 KiB | the rest is dropped and the direction fails |
+| results kept, in memory only | `RESULTS_MAX`, `speedtest.c` | 32 | the oldest is dropped; all go when fircd stops |
+| one opkg step of the iperf3 install | `INSTALL_MS`, `speedtest.c` | 300 s | opkg is killed and the install fails |
+| opkg's output kept | `TAIL_MAX`, `speedtest.c` | 2 KiB | its last 2 KiB are what the failure is judged by |
+
 ## Subnet rules
 
 | what | where | value | when it is reached |

@@ -136,6 +136,8 @@ definitions:
           app.autolist.recheck: false
           app.autolist.recheckInterval: 21600
           app.autolist.checkInterface: ""
+          app.speedtest.host: speedtest.fra1.de.leaseweb.net
+          app.speedtest.port: 5201
         type: object
       classes:
         additionalProperties:
@@ -2292,6 +2294,104 @@ definitions:
       source:
         example: Provider
         type: string
+      speed:
+        $ref: '#/definitions/types.TunnelSpeed'
+    type: object
+  types.TunnelSpeed:
+    description: >-
+      The node's last iperf3 speed test, kept in memory until fircd restarts; present only while the node's link and
+      the tunnel's dialling options are what was measured
+    properties:
+      at:
+        description: 'When it was measured, unix seconds'
+        example: 1764400000
+        type: integer
+      down:
+        description: 'Download, Mbit/s (iperf3 -R, the receiver''s total); null when it failed'
+        example: 218.4
+        type: number
+      downWhy:
+        example: ""
+        type: string
+      server:
+        example: speedtest.fra1.de.leaseweb.net:5201
+        type: string
+      up:
+        description: 'Upload, Mbit/s (the receiver''s total); null when it failed'
+        example: 184.2
+        type: number
+      upWhy:
+        example: 'iperf3: the server is busy running a test. try again later'
+        type: string
+    type: object
+  types.TunnelSpeedReq:
+    properties:
+      id:
+        example: main
+        type: string
+      key:
+        example: 0000000a:NL-1
+        type: string
+    required:
+    - id
+    - key
+    type: object
+  types.TunnelSpeedState:
+    properties:
+      installError:
+        description: 'Why the last iperf3 install failed; "" when it did not'
+        example: ""
+        type: string
+      installing:
+        example: false
+        type: boolean
+      iperf3:
+        description: 'iperf3 is installed'
+        example: true
+        type: boolean
+      last:
+        description: 'The last finished test; null before the first'
+        properties:
+          key:
+            type: string
+          outcome:
+            enum:
+            - done
+            - partial
+            - failed
+            - cancelled
+            - stale
+            type: string
+          seq:
+            description: 'Raised by every finished test'
+            type: integer
+          tunnel:
+            type: string
+          why:
+            type: string
+        type: object
+      running:
+        description: 'The test in flight; null when none runs'
+        properties:
+          down:
+            description: 'The download in Mbit/s, once measured'
+            type: number
+          key:
+            type: string
+          phase:
+            enum:
+            - preparing
+            - download
+            - upload
+            - finishing
+            type: string
+          tunnel:
+            type: string
+        type: object
+      server:
+        description: 'app.speedtest.host:port'
+        example: speedtest.fra1.de.leaseweb.net:5201
+        type: string
     type: object
   types.TunnelPreviewRes:
     properties:
@@ -4155,6 +4255,94 @@ paths:
           schema:
             $ref: '#/definitions/types.TunnelProbeProgressRes'
       summary: 'Progress of the running probe'
+      tags:
+      - tunnels
+  /api/v1/tunnels/speedtest:
+    get:
+      description: 'Whether iperf3 is installed, the install and test in flight, and the last finished test'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+      summary: 'State of the node speed test'
+      tags:
+      - tunnels
+    post:
+      consumes:
+      - application/json
+      description: >-
+        Measures one node of a saved, enabled tunnel with iperf3 against app.speedtest.host:port: TCP, one stream,
+        10 s download (-R) then 10 s upload. The node gets a tunvless of its own on device fircspeed0 with the
+        tunnel's uplink mark and TLS options and no route, and iperf3 is bound to that device, so the running tunnel,
+        its active node and its routes are not touched, and nothing of the test leaves by another interface. One test
+        runs at a time; answers at once, the result shows on the node's row in /tunnels/preview.
+      parameters:
+      - description: 'Request body'
+        in: body
+        name: json
+        required: true
+        schema:
+          $ref: '#/definitions/types.TunnelSpeedReq'
+      produces:
+      - application/json
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+        "400":
+          description: 'Bad Request -- id or key not a string'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- no saved tunnel with this id, or no node with this key'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: >-
+            Conflict -- a test or an install runs, iperf3 is not installed ("iperf3": false), the tunnel is off or its
+            uplink is down, or the node is excluded or not used
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "429":
+          description: 'Too Many Requests -- within 2 s of the last test'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Measure a node''s speed'
+      tags:
+      - tunnels
+    delete:
+      description: 'Cancels the running test and keeps nothing of it; nothing when none runs'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+      summary: 'Cancel the speed test'
+      tags:
+      - tunnels
+  /api/v1/tunnels/speedtest/install:
+    post:
+      description: >-
+        Runs `opkg update` and then `opkg install iperf3`, nothing else; its end shows in GET /tunnels/speedtest
+        (installing, iperf3, installError).
+      produces:
+      - application/json
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+        "409":
+          description: 'Conflict -- iperf3 is installed, opkg is missing, or a test or an install runs'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Install iperf3'
       tags:
       - tunnels
   /api/v1/tunnels/{id}/refresh:

@@ -2238,6 +2238,221 @@ TEST inbound_rates_are_the_byte_difference_over_the_time_between_polls(void)
     PASS();
 }
 
+#define SPEED_IPERF "tests/unit/fixtures/fake_iperf3.sh"
+#define SPEED_TUNNEL                                                                                   \
+    "tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"                                       \
+    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                             \
+    "      - id: 0000000d\n        link: \"" LINK_B "\"\n"                                             \
+    "    exclude: [\"0000000d:B\"]\n"
+
+/* The speed test's state once it is idle again, within ms; NULL past it. */
+static cJSON *speed_idle(int ms)
+{
+    int64_t end = now_ms() + ms;
+    while (now_ms() < end) {
+        cJSON *ans = NULL;
+        call_api("GET", "/api/v1/tunnels/speedtest", NULL, &ans);
+        if (ans != NULL && cJSON_IsNull(at(ans, "running")) && !cJSON_IsTrue(at(ans, "installing"))) {
+            return ans;
+        }
+        cJSON_Delete(ans);
+        sleep_ms(30);
+    }
+    return NULL;
+}
+
+/* The saved tunnel a as its preview shows it. */
+static cJSON *saved_preview(void)
+{
+    cJSON *all = NULL;
+    call_api("GET", "/api/v1/tunnels", NULL, &all);
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddItemToObject(body, "tunnel", cJSON_Duplicate(cJSON_GetArrayItem(at(all, "tunnels"), 0), true));
+    char *text = cJSON_PrintUnformatted(body);
+    cJSON *ans = NULL;
+    call_api("POST", "/api/v1/tunnels/preview", text, &ans);
+    free(text);
+    cJSON_Delete(body);
+    cJSON_Delete(all);
+    return ans;
+}
+
+static const cJSON *row_of(const cJSON *preview, const char *key)
+{
+    const cJSON *r = NULL;
+    cJSON_ArrayForEach(r, at(preview, "nodes"))
+    {
+        if (strcmp(at(r, "key")->valuestring, key) == 0) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* catches: a test started with no iperf3, or the lack not told apart from other refusals */
+TEST speedtest_without_iperf3_is_refused_as_such(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = "/nonexistent/iperf3";
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"iperf3 is not installed\",\"iperf3\":false}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/speedtest", NULL, &ans));
+    ASSERT(same_json(ans, "{\"iperf3\":false,\"installing\":false,\"installError\":\"\","
+                          "\"server\":\"speedtest.fra1.de.leaseweb.net:5201\",\"running\":null,\"last\":null}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: a result lost on its way to the node row, a link in an answer, the wrong row measured, or an old result
+   shown once the tunnel's dialling options change */
+TEST speedtest_result_shows_on_its_node_row_until_the_node_changes(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(at(ans, "running"), "{\"tunnel\":\"a\",\"key\":\"0000000a:A\",\"phase\":\"preparing\"}"));
+    ASSERT(strstr(g_raw, "vless://") == NULL);
+    cJSON_Delete(ans);
+    ans = speed_idle(8000);
+    ASSERT(ans != NULL);
+    ASSERT(same_json(at(ans, "last"),
+                     "{\"seq\":1,\"tunnel\":\"a\",\"key\":\"0000000a:A\",\"outcome\":\"done\",\"why\":\"\"}"));
+    cJSON_Delete(ans);
+
+    cJSON *pv = saved_preview();
+    const cJSON *a = row_of(pv, "0000000a:A");
+    ASSERT(a != NULL && row_of(pv, "0000000d:B") != NULL);
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000d:B"), "speed"));
+    const cJSON *sp = at(a, "speed");
+    ASSERT(sp != NULL);
+    ASSERT_IN_RANGE(218.4, at(sp, "down")->valuedouble, 0.001);
+    ASSERT_IN_RANGE(184.2, at(sp, "up")->valuedouble, 0.001);
+    ASSERT_STR_EQ("speedtest.fra1.de.leaseweb.net:5201", at(sp, "server")->valuestring);
+    ASSERT(at(sp, "at")->valuedouble > 0);
+    cJSON_Delete(pv);
+
+    ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/preview",
+                            "{\"tunnel\":{\"id\":\"a\",\"device\":\"tunvless0\",\"advanced\":{\"insecure\":true},"
+                            "\"sources\":[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}}",
+                            &pv));
+    ASSERT(row_of(pv, "0000000a:A") != NULL);
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000a:A"), "speed"));
+    cJSON_Delete(pv);
+    PASS();
+}
+
+/* catches: an excluded, unknown or off node measured, or a malformed request started */
+TEST speedtest_refuses_nodes_the_tunnel_does_not_use(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL "  - id: b\n    device: tunvless1\n    enable: false\n    sources:\n"
+                                 "      - id: 0000000b\n        link: \"" LINK_B "\"\n",
+                    0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000d:B\"}", &ans));
+    ASSERT_STR_EQ("the node is excluded", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:Z\"}", NULL));
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"zz\",\"key\":\"0000000a:A\"}", NULL));
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"b\",\"key\":\"0000000b:B\"}", &ans));
+    ASSERT_STR_EQ("the tunnel is off", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":7}", NULL));
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/speedtest", "not json", NULL));
+    ans = speed_idle(1000);
+    ASSERT(ans != NULL && cJSON_IsNull(at(ans, "last")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: two tests at once, a cancel that leaves the test running, or a cancelled test's result kept */
+TEST speedtest_runs_one_at_a_time_and_cancels(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    setenv("FAKE_IPERF_MODE", "hang", 1);
+    ASSERT(wait_for_status("a", "up", 3000));
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT_STR_EQ("a speed test is already running", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("DELETE", "/api/v1/tunnels/speedtest", NULL, NULL));
+    ans = speed_idle(8000);
+    unsetenv("FAKE_IPERF_MODE");
+    ASSERT(ans != NULL);
+    ASSERT_STR_EQ("cancelled", at(at(ans, "last"), "outcome")->valuestring);
+    cJSON_Delete(ans);
+    cJSON *pv = saved_preview();
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000a:A"), "speed"));
+    cJSON_Delete(pv);
+    ASSERT_EQ(429, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", NULL));
+    PASS();
+}
+
+/* catches: a test that goes on after its node was removed, or the removed tunnel's results kept */
+TEST saving_without_the_node_ends_its_test(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    setenv("FAKE_IPERF_MODE", "hang", 1);
+    ASSERT(wait_for_status("a", "up", 3000));
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", NULL));
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"sources\":[{\"id\":\"0000000d\","
+                            "\"kind\":\"link\",\"link\":\"" LINK_B "\"}]}]}",
+                            NULL));
+    cJSON *ans = speed_idle(8000);
+    unsetenv("FAKE_IPERF_MODE");
+    ASSERT(ans != NULL);
+    ASSERT_STR_EQ("stale", at(at(ans, "last"), "outcome")->valuestring);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: an install run twice at once or with iperf3 already there, or its end not seen */
+TEST iperf3_installs_once_through_opkg(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    char path[160];
+    char log[160];
+    snprintf(path, sizeof path, "%s/iperf3", g_hx->dir);
+    snprintf(log, sizeof log, "%s/opkg.log", g_hx->dir);
+    setenv("FAKE_IPERF3_PATH", path, 1);
+    setenv("FAKE_OPKG_LOG", log, 1);
+    unsetenv("FAKE_OPKG_MODE");
+    g_hx->ctx.iperf3 = path;
+    g_hx->ctx.opkg = "/nonexistent/opkg";
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest/install", NULL, &ans));
+    ASSERT_STR_EQ("opkg is not available: install iperf3 by hand", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    g_hx->ctx.opkg = "tests/unit/fixtures/fake_speed_opkg.sh";
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest/install", NULL, &ans));
+    ASSERT(cJSON_IsTrue(at(ans, "installing")));
+    cJSON_Delete(ans);
+    ans = speed_idle(8000);
+    ASSERT(ans != NULL);
+    ASSERT(cJSON_IsTrue(at(ans, "iperf3")));
+    ASSERT_STR_EQ("", at(ans, "installError")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest/install", NULL, &ans));
+    ASSERT_STR_EQ("iperf3 is already installed", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    char buf[128];
+    slurp(log, buf, sizeof buf);
+    ASSERT_STR_EQ("update\ninstall iperf3\n", buf);
+    unlink(path);
+    unlink(log);
+    PASS();
+}
+
 SUITE(tunnels_api)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -2300,6 +2515,12 @@ SUITE(tunnels_api)
     RUN_TEST(inbound_rates_are_the_byte_difference_over_the_time_between_polls);
     RUN_TEST(router_only_for_opkg);
     RUN_TEST(router_policies_are_echoed_shown_and_refused_off_opkg);
+    RUN_TEST(speedtest_without_iperf3_is_refused_as_such);
+    RUN_TEST(speedtest_result_shows_on_its_node_row_until_the_node_changes);
+    RUN_TEST(speedtest_refuses_nodes_the_tunnel_does_not_use);
+    RUN_TEST(speedtest_runs_one_at_a_time_and_cancels);
+    RUN_TEST(saving_without_the_node_ends_its_test);
+    RUN_TEST(iperf3_installs_once_through_opkg);
 }
 
 GREATEST_MAIN_DEFS();

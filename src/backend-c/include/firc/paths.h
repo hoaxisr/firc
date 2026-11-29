@@ -58,6 +58,9 @@
 #ifndef FIRC_OPKG_BIN
 #define FIRC_OPKG_BIN "/opt/bin/opkg"
 #endif
+#ifndef FIRC_IPERF3_BIN
+#define FIRC_IPERF3_BIN "/opt/bin/iperf3"
+#endif
 
 #else
 
@@ -111,6 +114,9 @@
 #endif
 #ifndef FIRC_OPKG_BIN
 #define FIRC_OPKG_BIN "/opt/bin/opkg"
+#endif
+#ifndef FIRC_IPERF3_BIN
+#define FIRC_IPERF3_BIN "/usr/bin/iperf3"
 #endif
 
 #endif

@@ -167,6 +167,7 @@ TUNNELS_SRCS := \
     src/tunnels/tunnodes.c \
     src/tunnels/tunsubs.c \
     src/tunnels/tunprobe.c \
+    src/tunnels/speedtest.c \
     src/tunnels/tunwatch.c
 
 # The tunvless parser, built with tunvless's own flags; its own tests cover it.

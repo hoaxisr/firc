@@ -51,6 +51,7 @@
 #include "firc/netlink_watcher.h"
 #include "firc/opkgtun.h"
 #include "firc/settings.h"
+#include "firc/speedtest.h"
 
 /* Folds a reconnect's burst into one pass; short enough that a gateway change lands before a held answer expires. */
 #define FIRC_IFACE_REFRESH_DELAY_MS 200
@@ -831,6 +832,7 @@ static void on_dnsstat_sweep(firc_loop_t *loop, void *ud)
 static void on_iface_event(void *ud, const char *iface)
 {
     struct daemon *d = ud;
+    if (firc_speedtest_dev(iface)) { return; }
     if (d->ifwatch != NULL) { firc_ifwatch_nudge(d->ifwatch, iface); }
     firc_tunrun_net_event(d->tunrun, iface);
 }
@@ -907,6 +909,7 @@ static void schedule_refresh(struct daemon *d, const char *iface_name)
 static void on_addr_change(const char *iface_name, void *ud)
 {
     struct daemon *d = ud;
+    if (firc_speedtest_dev(iface_name)) { return; }
     FIRC_DEBUG("interface addressing changed: %s", iface_name);
     firc_tunrun_net_event(d->tunrun, iface_name);
     schedule_refresh(d, iface_name);
@@ -961,6 +964,7 @@ static bool on_policies_changed(void *ud)
 static void on_link_up(const char *iface_name, bool up, void *ud)
 {
     struct daemon *d = ud;
+    if (firc_speedtest_dev(iface_name)) { return; }
     FIRC_DEBUG("interface %s: %s", up ? "up" : "down", iface_name);
     if (d->ifwatch != NULL) { firc_ifwatch_link(d->ifwatch, iface_name, up); }
     firc_app_refresh_remap(d->app, iface_name);
