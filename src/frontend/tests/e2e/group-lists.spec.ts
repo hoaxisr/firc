@@ -19,7 +19,7 @@ type ListData = {
   url: string;
   interval: number;
   lastUpdate: number;
-  sync: { state: string; error: string; lastCheck: number };
+  sync: { state: string; error: string; lastCheck: number; cachedAt?: number };
   rules: ListRule[];
 };
 
@@ -304,6 +304,43 @@ test.describe("Groups with a list", () => {
 
     await expect(page.getByText("Saved")).toBeVisible();
     expect(state.savedBody?.groups[0].lists[0].url).toBe("https://new.example/list.txt");
+  });
+
+  // Catches a focused list address still ending in an ellipsis, which leaves its tail unreachable by scrolling or by the cursor.
+  test("a long list address scrolls to its end while focused", async ({ page }) => {
+    const long = `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${"x".repeat(200)}-tail.srs`;
+    await setupGroupLists(page, [makeListGroup("a1b2c3d4", long)]);
+
+    const input = page.locator(".list-url-input").first();
+    const overflow = () => input.evaluate((el) => getComputedStyle(el).textOverflow);
+    const scroll = () => input.evaluate((el) => [el.scrollLeft, el.scrollWidth - el.clientWidth]);
+
+    await expect(input).toHaveValue(long);
+    expect((await scroll())[1]).toBeGreaterThan(0);
+    expect(await overflow()).toBe("ellipsis");
+
+    await input.focus();
+    expect(await overflow()).toBe("clip");
+    await input.press("End");
+    const [atEnd, max] = await scroll();
+    expect(Math.round(atEnd)).toBe(Math.round(max));
+    await input.press("Home");
+    expect(await input.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(0);
+
+    await input.blur();
+    expect(await overflow()).toBe("ellipsis");
+  });
+
+  // Catches a long list address widening the card past a phone screen.
+  test("a long list address does not widen the page on a phone", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    const long = `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${"x".repeat(300)}.srs`;
+    await setupGroupLists(page, [makeListGroup("a1b2c3d4", long)]);
+
+    await page.locator(".list-url-input").first().focus();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      375,
+    );
   });
 
   // Catches a Save sending the list's fetched rules back, which hits the 1 MiB body cap.
@@ -672,6 +709,34 @@ test.describe("Groups with a list", () => {
     await expect(page.getByText("Sync failed: fetch failed: HTTP 404")).toBeVisible();
     await expect(page.locator(".sync-error")).toHaveText("fetch failed: HTTP 404");
     expect(state.pageUrls.length).toBe(pagesBefore);
+  });
+
+  test("a list from the cache says so, a fetched one does not", async ({ page }) => {
+    // Catches: the cache note missing, shown for cachedAt 0, or without the age.
+    const cached = makeListGroup("a1b2c3d4", "https://old.example/list.txt");
+    cached.lists[0].sync = {
+      state: "error",
+      error: "fetch failed: HTTP 404",
+      lastCheck: 1800000000,
+      cachedAt: Math.floor(Date.now() / 1000) - 3 * 3600 - 30,
+    };
+    const fetched = makeListGroup("b1b2c3d4", "https://new.example/list.txt");
+    fetched.lists[0].sync = {
+      state: "error",
+      error: "fetch failed: HTTP 404",
+      lastCheck: 1800000000,
+      cachedAt: 0,
+    };
+    await setupGroupLists(page, [cached, fetched]);
+
+    const headers = page.locator(".list-header");
+    await expect(headers).toHaveCount(2);
+    const note = headers.nth(0).locator(".cache-note");
+    await expect(note).toHaveText("from the cache, 3 h ago");
+    await expect(headers.nth(0).locator(".update-counts")).toContainText("1");
+    await expect(headers.nth(0).locator(".sync-error")).toHaveText("fetch failed: HTTP 404");
+    await expect(headers.nth(1).locator(".sync-error")).toHaveText("fetch failed: HTTP 404");
+    await expect(headers.nth(1).locator(".cache-note")).toHaveCount(0);
   });
 
   test("an edit on page one survives a visit to page two", async ({ page }) => {
