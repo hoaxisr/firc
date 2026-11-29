@@ -1540,6 +1540,41 @@ TEST three_entries_of_a_name_survive_a_restart_with_their_reals(void) {
 
 GREATEST_MAIN_DEFS();
 
+typedef struct {
+    size_t g1, g2, other;
+} per_group_t;
+
+static void per_group(void *ud, const char *group_id, size_t entries) {
+    per_group_t *p = ud;
+    if (strcmp(group_id, "g1") == 0) { p->g1 += entries; } else if (strcmp(group_id, "g2") == 0) { p->g2 += entries; } else { p->other++; }
+}
+
+/* Catches: restored entries or chunks missing from the counts after a restart. */
+TEST usage_survives_a_reload(void) {
+    firc_fakeip_t *f = fresh(64);
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.com", "g1", 1000, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "b.com", "g1", 1000, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "c.com", "g2", 1000, NULL, NULL));
+    const firc_ip_t reals[2] = {{{93, 184, 216, 34}, 4}, {{93, 184, 216, 35}, 4}};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_set_reals(f, "a.com", "g1", TNOW, reals, 2, NULL));
+    size_t restored = 0;
+    firc_err_t err = FIRC_ERR_IO;
+    firc_fakeip_t *g = reloaded(f, 2000, &restored, &err);
+    ASSERT_EQ(FIRC_OK, err);
+    firc_fakeip_usage_t u;
+    firc_fakeip_usage(g, &u);
+    per_group_t p = {0};
+    firc_fakeip_walk_counts(g, per_group, &p);
+    ASSERT_EQ_FMT((size_t)4, u.entries, "%zu");
+    ASSERT_EQ_FMT(2u, u.blocks, "%u");
+    ASSERT_EQ_FMT((size_t)3, p.g1, "%zu");
+    ASSERT_EQ_FMT((size_t)1, p.g2, "%zu");
+    ASSERT_EQ_FMT((size_t)0, p.other, "%zu");
+    firc_fakeip_free(f);
+    firc_fakeip_free(g);
+    PASS();
+}
+
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(a_restored_name_keeps_its_addresses_group_and_reals);
@@ -1593,5 +1628,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_base_claimed_as_cf_and_as_plain_is_refused);
     RUN_TEST(a_cf_chunk_is_abandoned_after_a_crash);
     RUN_TEST(the_cf_mark_names_the_current_cf_chunk_whatever_its_index);
+    RUN_TEST(usage_survives_a_reload);
     GREATEST_MAIN_END();
 }

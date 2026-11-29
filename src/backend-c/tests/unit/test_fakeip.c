@@ -3136,6 +3136,60 @@ TEST a_candidate_name_of_253_bytes_is_taken(void) {
 
 GREATEST_MAIN_DEFS();
 
+typedef struct {
+    char text[128];
+} counts_t;
+
+static void note_count(void *ud, const char *group_id, size_t entries) {
+    counts_t *c = ud;
+    size_t at = strlen(c->text);
+    snprintf(c->text + at, sizeof(c->text) - at, "%s:%zu;", group_id, entries);
+}
+
+static bool counts_are(const firc_fakeip_t *f, const char *a, const char *b) {
+    counts_t c = {{0}};
+    firc_fakeip_walk_counts(f, note_count, &c);
+    size_t want = strlen(a) + (b != NULL ? strlen(b) : 0);
+    bool ok = strlen(c.text) == want && strstr(c.text, a) != NULL && (b == NULL || strstr(c.text, b) != NULL);
+    if (!ok) { fprintf(stderr, "counts: %s\n", c.text); }
+    return ok;
+}
+
+/* Catches: names counted instead of entries, v6 chunks counted, the blackhole chunk in the total, or a dropped group still counted. */
+TEST usage_counts_entries_and_ipv4_blocks(void) {
+    firc_fakeip_cfg_t c = base_cfg();
+    c.v4.pool_cidr = 24;
+    c.v4.chunk_cidr = 28;
+    firc_fakeip_t *f = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &f));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.com", "g1", T0, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "b.com", "g1", T0, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "c.com", "g2", T0, NULL, NULL));
+
+    firc_fakeip_usage_t u;
+    firc_fakeip_usage(f, &u);
+    ASSERT_EQ_FMT((size_t)3, u.entries, "%zu");
+    ASSERT_EQ_FMT((size_t)MANY, u.limit, "%zu");
+    ASSERT_EQ_FMT(2u, u.blocks, "%u");
+    ASSERT_EQ_FMT(15u, u.blocks_total, "%u");
+    ASSERT(counts_are(f, "g1:2;", "g2:1;"));
+
+    const firc_ip_t reals[2] = {{{93, 184, 216, 34}, 4}, {{93, 184, 216, 35}, 4}};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_set_reals(f, "a.com", "g1", T0, reals, 2, NULL));
+    firc_fakeip_usage(f, &u);
+    ASSERT_EQ_FMT((size_t)4, u.entries, "%zu");
+    ASSERT_EQ_FMT(2u, u.blocks, "%u");
+    ASSERT(counts_are(f, "g1:3;", "g2:1;"));
+
+    firc_fakeip_drop_group(f, "g1", T0);
+    firc_fakeip_usage(f, &u);
+    ASSERT_EQ_FMT((size_t)1, u.entries, "%zu");
+    ASSERT_EQ_FMT(1u, u.blocks, "%u");
+    ASSERT(counts_are(f, "g2:1;", NULL));
+    firc_fakeip_free(f);
+    PASS();
+}
+
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(first_issued_addresses_are_the_first_usable_of_the_first_chunks);
@@ -3248,5 +3302,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_new_real_makes_an_entry_before_it_takes_a_cleared_one);
     RUN_TEST(candidates_are_distinct_covered_reals_newest_first);
     RUN_TEST(a_candidate_name_of_253_bytes_is_taken);
+    RUN_TEST(usage_counts_entries_and_ipv4_blocks);
     GREATEST_MAIN_END();
 }

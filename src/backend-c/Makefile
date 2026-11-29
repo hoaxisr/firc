@@ -81,6 +81,7 @@ CORE_SRCS := \
     src/fakeip/addr.c \
     src/fakeip/cfrange.c \
     src/fakeip/pool.c \
+    src/fakeip/poolhist.c \
     src/fakeip/ula.c \
     src/iptables/rule.c \
     src/iptables/engine.c \

@@ -1482,6 +1482,25 @@ app.get(`${API_BASE}/system/policies`, (c) => c.json(POLICIES));
 
 app.get(`${API_BASE}/system/hosts`, (c) => c.json(HOSTS));
 
+app.get(`${API_BASE}/system/pool`, (c) => {
+  const now = Math.floor(Date.now() / 1000);
+  const samples = Array.from({ length: 288 }, (_, i) => ({
+    at: now - (287 - i) * 300,
+    entries: Math.round(900 + i + 200 * Math.sin(i / 25)),
+  }));
+  return c.json({
+    entries: samples[287].entries,
+    limit: 65536,
+    blocks: 9,
+    blocksTotal: 511,
+    now,
+    samples,
+    groups: loadGroups()
+      .groups.slice(0, 5)
+      .map((g: { id: string }, i: number) => ({ id: g.id, entries: Math.round(612 / (i + 1)) })),
+  });
+});
+
 const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.dnsProxy.upstream.address": "127.0.0.1",
   "app.dnsProxy.upstream.port": 53,

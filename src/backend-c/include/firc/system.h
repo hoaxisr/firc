@@ -8,7 +8,9 @@
 #include "firc/app.h"
 #include "firc/dnsstat.h"
 #include "firc/httpd.h"
+#include "firc/fakeip.h"
 #include "firc/ifaddr.h"
+#include "firc/poolhist.h"
 #include "firc/tunnels.h"
 
 typedef struct firc_update firc_update_t;
@@ -34,6 +36,8 @@ typedef struct firc_system_ctx {
     firc_dnsstat_t *dnsstat; /* the day's DNS counts, owned, loop thread only; NULL while the stats are off */
     int64_t dnsstat_since_mono; /* monotonic seconds the counts started */
     struct dnsstat_scratch *dnsstat_scratch; /* the stats route's, owned, freed with the store */
+    const firc_fakeip_t *pool; /* the address pool, read on the loop thread; NULL if none */
+    firc_poolhist_t poolhist; /* its day of entry counts, loop thread only */
 } firc_system_ctx_t;
 
 void firc_system_register_routes(firc_httpd_t *h, firc_system_ctx_t *ctx);

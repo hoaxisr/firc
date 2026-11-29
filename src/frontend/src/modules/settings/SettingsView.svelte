@@ -3,8 +3,10 @@
 
   import Button from "../../components/ui/Button.svelte";
   import Placeholder from "../../components/ui/Placeholder.svelte";
+  import Switch from "../../components/ui/Switch.svelte";
   import Tooltip from "../../components/ui/Tooltip.svelte";
   import { locale, t } from "../../data/locale.svelte";
+  import { poolPrefs } from "../../data/pool-prefs.svelte";
   import SaveDialog from "./SaveDialog.svelte";
   import SettingRow from "./SettingRow.svelte";
   import {
@@ -164,6 +166,24 @@
         </div>
       {/if}
     {/each}
+    <section class="panel" data-section="browser">
+      <header><span class="title">{t("This browser")}</span></header>
+      <div class="browser-row">
+        <div>
+          <div>{t("Pool strip")}</div>
+          <div class="browser-hint">{t("Kept in this browser only")}</div>
+        </div>
+        <Switch bind:checked={poolPrefs.current.strip} aria-label={t("Pool strip")} />
+      </div>
+      <div class="browser-row">
+        <div>{t("Graph on the pool strip")}</div>
+        <Switch
+          bind:checked={poolPrefs.current.graph}
+          disabled={!poolPrefs.current.strip}
+          aria-label={t("Graph on the pool strip")}
+        />
+      </div>
+    </section>
   {/if}
   <SaveDialog
     open={dialogOpen}
@@ -247,5 +267,17 @@
   .subheading {
     padding: 16px 12px 6px;
     border-top: 1px solid var(--bg-light);
+  }
+  .browser-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 12px;
+    border-top: 1px solid var(--bg-light);
+  }
+  .browser-hint {
+    font-size: 0.85rem;
+    color: var(--text-2);
   }
 </style>

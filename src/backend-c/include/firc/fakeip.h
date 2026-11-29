@@ -130,6 +130,16 @@ typedef void (*firc_fakeip_chunk_fn)(void *ud, const char *group_id, unsigned fa
 void firc_fakeip_walk_chunks(const firc_fakeip_t *f, const char *group_id,
                              firc_fakeip_chunk_fn fn, void *ud);
 
+typedef struct firc_fakeip_usage {
+    size_t entries, limit;
+    uint32_t blocks, blocks_total;
+} firc_fakeip_usage_t;
+/* Entries held against their cap, and IPv4 chunks held by groups against all but the blackhole one. */
+void firc_fakeip_usage(const firc_fakeip_t *f, firc_fakeip_usage_t *out);
+typedef void (*firc_fakeip_count_fn)(void *ud, const char *group_id, size_t entries);
+/* Calls fn for every group holding at least one entry; fn must not call the pool. */
+void firc_fakeip_walk_counts(const firc_fakeip_t *f, firc_fakeip_count_fn fn, void *ud);
+
 /* An immutable copy of what netfilter needs; the committer thread must never walk the live pool. */
 typedef struct firc_fakeip_snapshot firc_fakeip_snapshot_t;
 

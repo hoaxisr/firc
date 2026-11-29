@@ -1464,6 +1464,62 @@ static struct dnsstat_scratch *stat_scratch(firc_system_ctx_t *ctx, size_t slots
     return sc;
 }
 
+typedef struct {
+    cJSON *arr;
+    bool failed;
+} pool_groups_t;
+
+static void pool_group(void *ud, const char *group_id, size_t entries) {
+    pool_groups_t *w = ud;
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL || !cJSON_AddItemToArray(w->arr, o)) {
+        cJSON_Delete(o);
+        w->failed = true;
+        return;
+    }
+    if (cJSON_AddStringToObject(o, "id", group_id) == NULL ||
+        cJSON_AddNumberToObject(o, "entries", (double)entries) == NULL) {
+        w->failed = true;
+    }
+}
+
+static void handle_pool(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    const firc_system_ctx_t *ctx = ud;
+    firc_fakeip_usage_t u;
+    firc_fakeip_usage(ctx->pool, &u);
+    int64_t now_mono = mono_s(), now = (int64_t)time(NULL);
+    cJSON *out = cJSON_CreateObject();
+    bool ok = out != NULL && cJSON_AddNumberToObject(out, "entries", (double)u.entries) != NULL &&
+              cJSON_AddNumberToObject(out, "limit", (double)u.limit) != NULL &&
+              cJSON_AddNumberToObject(out, "blocks", (double)u.blocks) != NULL &&
+              cJSON_AddNumberToObject(out, "blocksTotal", (double)u.blocks_total) != NULL &&
+              cJSON_AddNumberToObject(out, "now", (double)now) != NULL;
+    cJSON *samples = ok ? cJSON_AddArrayToObject(out, "samples") : NULL;
+    ok = samples != NULL;
+    for (size_t i = 0; ok && i < firc_poolhist_count(&ctx->poolhist); i++) {
+        firc_poolhist_sample_t s = firc_poolhist_get(&ctx->poolhist, i);
+        int64_t age = now_mono - s.at_mono;
+        if (age > 86400) { continue; }
+        cJSON *o = cJSON_CreateObject();
+        ok = o != NULL && cJSON_AddItemToArray(samples, o);
+        if (!ok) {
+            cJSON_Delete(o);
+            break;
+        }
+        ok = cJSON_AddNumberToObject(o, "at", (double)(now - age)) != NULL &&
+             cJSON_AddNumberToObject(o, "entries", (double)s.entries) != NULL;
+    }
+    pool_groups_t w = {ok ? cJSON_AddArrayToObject(out, "groups") : NULL, false};
+    if (w.arr != NULL) { firc_fakeip_walk_counts(ctx->pool, pool_group, &w); }
+    if (w.arr == NULL || w.failed) {
+        cJSON_Delete(out);
+        firc_http_res_write_error(res, 500, firc_err_str(FIRC_ERR_NOMEM));
+        return;
+    }
+    firc_http_res_write_json(res, 200, out);
+}
+
 static void handle_dnsstats(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_system_ctx_t *ctx = ud;
     stat_walk_t w;
@@ -1578,6 +1634,7 @@ void firc_system_register_routes(firc_httpd_t *h, firc_system_ctx_t *ctx) {
     must_route(h, "GET", "/api/v1/system/dnsstats", handle_dnsstats, ctx);
     must_route(h, "GET", "/api/v1/system/policies", handle_policies, ctx);
     must_route(h, "GET", "/api/v1/system/hosts", handle_hosts, ctx);
+    must_route(h, "GET", "/api/v1/system/pool", handle_pool, ctx);
     must_route(h, "GET", "/api/v1/system/resolvers", handle_resolvers, ctx);
     must_route(h, "GET", "/api/v1/system/netfilter", handle_netfilter, ctx);
     must_route(h, "GET", "/api/v1/system/autolist", handle_autolist, ctx);

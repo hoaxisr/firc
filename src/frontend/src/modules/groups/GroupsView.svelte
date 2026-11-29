@@ -12,6 +12,7 @@
   import { fetchPolicies } from "../../data/policies.svelte";
   import BulkBar from "./components/BulkBar.svelte";
   import GroupPanel from "./components/GroupPanel.svelte";
+  import PoolStrip from "./components/PoolStrip.svelte";
   import Search from "./components/Search.svelte";
   import GroupDialog from "./dialogs/GroupDialog.svelte";
   import ImportConfigDialog from "./dialogs/ImportConfigDialog.svelte";
@@ -286,6 +287,7 @@
     ? `padding-bottom: calc(${bulkBarHeight}px + 2.5rem + env(safe-area-inset-bottom))`
     : ""}
 >
+  <PoolStrip names={new Map(store.data.map((g) => [g.id, g.name]))} />
   <PageControls
     actionsClass="group-controls-actions"
     controlsClass="group-controls"

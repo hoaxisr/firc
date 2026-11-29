@@ -19,6 +19,8 @@
 #include "firc/app.h"
 #include "firc/dnsstat.h"
 #include "firc/events.h"
+#include "firc/fakeip.h"
+#include "firc/poolhist.h"
 #include "firc/ifaddr.h"
 #include "firc/keenetic_policy.h"
 #include "firc/keenetic_rci.h"
@@ -822,6 +824,81 @@ TEST only_loopback_ezcfg_and_radio_names_are_hidden(void) {
     for (size_t i = 0; i < sizeof shown / sizeof shown[0]; i++) {
         ASSERTm(shown[i], firc_iface_listed_for_test(shown[i]));
     }
+    PASS();
+}
+
+static firc_fakeip_t *g_route_pool;
+
+static int64_t mono_secs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec;
+}
+
+static void give_pool(harness_t *h) {
+    h->ctx.pool = g_route_pool;
+    int64_t m = mono_secs();
+    firc_poolhist_note(&h->ctx.poolhist, m - 90000, 7);
+    firc_poolhist_note(&h->ctx.poolhist, m - 600, 2);
+}
+
+/* Catches: the route missing, a day-old sample kept, a monotonic time answered as a date, or counts from the wrong pool. */
+TEST the_pool_route_answers_counts_and_history(void) {
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/pool", NULL, &out));
+    ASSERT_EQ(0, cJSON_GetObjectItemCaseSensitive(out, "entries")->valueint);
+    ASSERT_EQ(0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "samples")));
+    ASSERT_EQ(0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "groups")));
+    cJSON_Delete(out);
+    harness_stop(h);
+
+    firc_fakeip_cfg_t c;
+    memset(&c, 0, sizeof(c));
+    c.v4.base = (firc_ip_t){{198, 18}, 4};
+    c.v4.pool_cidr = 15;
+    c.v4.chunk_cidr = 24;
+    c.v6.base = (firc_ip_t){{0xfd, 0x37}, 16};
+    c.v6.pool_cidr = 48;
+    c.v6.chunk_cidr = 64;
+    c.max_names = 64;
+    c.idle_secs = 86400;
+    c.clamp_secs = 300;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &g_route_pool));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(g_route_pool, "a.com", "0a1b2c3d", 1000, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(g_route_pool, "b.com", "0a1b2c3d", 1000, NULL, NULL));
+    g_before_loop = give_pool;
+    h = harness_start(false);
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/pool", NULL, &out));
+    char *text = cJSON_PrintUnformatted(out);
+    int entries = cJSON_GetObjectItemCaseSensitive(out, "entries")->valueint;
+    int limit = cJSON_GetObjectItemCaseSensitive(out, "limit")->valueint;
+    int blocks = cJSON_GetObjectItemCaseSensitive(out, "blocks")->valueint;
+    int total = cJSON_GetObjectItemCaseSensitive(out, "blocksTotal")->valueint;
+    double now = cJSON_GetObjectItemCaseSensitive(out, "now")->valuedouble;
+    const cJSON *samples = cJSON_GetObjectItemCaseSensitive(out, "samples");
+    int n = cJSON_GetArraySize(samples);
+    const cJSON *s0 = cJSON_GetArrayItem(samples, 0);
+    int s_entries = s0 != NULL ? cJSON_GetObjectItemCaseSensitive(s0, "entries")->valueint : -1;
+    double age = s0 != NULL ? now - cJSON_GetObjectItemCaseSensitive(s0, "at")->valuedouble : -1;
+    bool groups = text != NULL && strstr(text, "\"groups\":[{\"id\":\"0a1b2c3d\",\"entries\":2}]") != NULL;
+    double skew = now - (double)time(NULL);
+    cJSON_free(text);
+    cJSON_Delete(out);
+    harness_stop(h);
+    firc_fakeip_free(g_route_pool);
+    g_route_pool = NULL;
+    ASSERT_EQ(2, entries);
+    ASSERT_EQ(64, limit);
+    ASSERT_EQ(1, blocks);
+    ASSERT_EQ(511, total);
+    ASSERT_EQ(1, n);
+    ASSERT_EQ(2, s_entries);
+    ASSERT(age >= 600 && age <= 602);
+    ASSERT(skew >= -2 && skew <= 0);
+    ASSERT(groups);
     PASS();
 }
 
@@ -2254,6 +2331,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_bypass_event_without_a_last_answer_has_no_last);
     RUN_TEST(only_loopback_ezcfg_and_radio_names_are_hidden);
     RUN_TEST(the_hosts_route_answers_the_refreshers_table);
+    RUN_TEST(the_pool_route_answers_counts_and_history);
     RUN_TEST(a_stale_host_list_is_read_again_before_the_answer);
     RUN_TEST(the_policies_wait_for_a_first_round_under_way);
     RUN_TEST(a_round_that_does_not_end_still_gets_an_answer_in_two_seconds);

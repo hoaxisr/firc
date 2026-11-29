@@ -86,6 +86,48 @@ definitions:
         example: Phone
         type: string
     type: object
+  types.PoolRes:
+    properties:
+      entries:
+        type: integer
+      limit:
+        type: integer
+      blocks:
+        description: 'IPv4 blocks held by groups'
+        type: integer
+      blocksTotal:
+        description: 'IPv4 blocks of the pool, the reserved one left out'
+        type: integer
+      now:
+        description: 'Unix seconds of this answer'
+        type: integer
+      samples:
+        description: 'Oldest first, none older than a day'
+        items:
+          $ref: '#/definitions/types.PoolSample'
+        type: array
+      groups:
+        description: 'Groups holding at least one entry'
+        items:
+          $ref: '#/definitions/types.PoolGroup'
+        type: array
+    type: object
+  types.PoolSample:
+    properties:
+      at:
+        description: 'Unix seconds'
+        type: integer
+      entries:
+        type: integer
+    type: object
+  types.PoolGroup:
+    properties:
+      id:
+        example: 0a1b2c3d
+        type: string
+      entries:
+        type: integer
+    type: object
   types.Policy:
     properties:
       description:
@@ -3548,6 +3590,24 @@ paths:
           schema:
             $ref: '#/definitions/types.HostsRes'
       summary: 'Router devices'
+      tags:
+      - system
+  /api/v1/system/pool:
+    get:
+      description: >-
+        How full the fake address pool is: entries held (one fake address pair
+        each, so a name with several real addresses counts several) against
+        their cap, IPv4 blocks held by groups, entries per group, and the entry
+        count sampled every 5 minutes over the last day. The history is in
+        memory and starts empty after a restart.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.PoolRes'
+      summary: 'Address pool usage'
       tags:
       - system
   /api/v1/system/policies:

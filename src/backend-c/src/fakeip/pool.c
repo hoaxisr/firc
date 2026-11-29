@@ -1032,6 +1032,36 @@ void firc_fakeip_walk_chunks(const firc_fakeip_t *f, const char *group_id,
     }
 }
 
+static uint32_t v4_chunks(const group_t *g, size_t *entries) {
+    uint32_t chunks = 0;
+    for (unsigned k = 0; k < N_KIND; k++) {
+        for (const chunk_node_t *c = list_of_c(g, k, FAM_V4)->chunks; c != NULL; c = c->next) {
+            chunks++;
+            *entries += c->n_mapped;
+        }
+    }
+    return chunks;
+}
+
+void firc_fakeip_usage(const firc_fakeip_t *f, firc_fakeip_usage_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (f == NULL) { return; }
+    out->entries = f->n_names;
+    out->limit = f->max_names;
+    out->blocks_total = f->fam[FAM_V4].n_chunks - 1;
+    size_t unused = 0;
+    for (const group_t *g = f->groups; g != NULL; g = g->next) { out->blocks += v4_chunks(g, &unused); }
+}
+
+void firc_fakeip_walk_counts(const firc_fakeip_t *f, firc_fakeip_count_fn fn, void *ud) {
+    if (f == NULL || fn == NULL) { return; }
+    for (const group_t *g = f->groups; g != NULL; g = g->next) {
+        size_t entries = 0;
+        (void)v4_chunks(g, &entries);
+        if (entries != 0) { fn(ud, g->id, entries); }
+    }
+}
+
 static chunk_node_t *chunk_of(const family_t *fam, group_fam_t *gf, const firc_ip_t *addr, uint64_t *off) {
     uint32_t idx = 0;
     if (!addr_split(fam, addr, &idx, off)) { return NULL; }

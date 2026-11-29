@@ -705,6 +705,16 @@ static void on_cf_tick(firc_loop_t *loop, void *ud)
     firc_app_cf_tick(d->app);
 }
 
+static int64_t mono_s(void);
+
+static void note_pool_usage(struct daemon *d)
+{
+    if (d->pool == NULL || d->system_ctx == NULL) { return; }
+    firc_fakeip_usage_t u;
+    firc_fakeip_usage(d->pool, &u);
+    firc_poolhist_note(&d->system_ctx->poolhist, mono_s(), (uint32_t)u.entries);
+}
+
 static void on_pool_sweep_timer(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -717,6 +727,7 @@ static void on_pool_sweep_timer(firc_loop_t *loop, void *ud)
         firc_fakeip_reclaim(d->pool, now_unix());
         if (firc_fakeip_gen(d->pool) != before) { firc_app_pool_changed(d->app); }
     }
+    note_pool_usage(d);
     /* The file is megabytes at the cap: save at most every five minutes, not every tick. */
     if (++d->sweep_ticks % FIRC_POOL_SAVE_EVERY_TICKS == 0 && firc_fakeip_dirty_since_save(d->pool)) {
         save_pool(d, false);
@@ -1759,6 +1770,8 @@ int main(int argc, char **argv)
 #endif
     d.groups_ctx = &groups_ctx;
     d.system_ctx = &system_ctx;
+    system_ctx.pool = d.pool;
+    note_pool_usage(&d);
     (void)firc_system_dnsstats_start(&system_ctx);
     firc_tunnels_ctx_t tunnels_ctx = {
         .run = d.tunrun,
