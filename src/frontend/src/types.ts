@@ -150,6 +150,8 @@ export const GroupSchema = object({
   resolver: optional(GroupResolverSchema),
   cloudflare: fallback(boolean(), false),
   block: optional(fallback(picklist(BLOCK_ANSWERS), "null")),
+  /* a Qure catalog name, as the daemon's firc_group_icon_ok takes it; a bad one is dropped, not the group */
+  icon: fallback(optional(pipe(string(), regex(/^[A-Za-z0-9._+&!-]{1,64}$/))), undefined),
 });
 export type Group = InferOutput<typeof GroupSchema>;
 

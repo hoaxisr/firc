@@ -17,6 +17,7 @@
   import { listKey } from "../lists.svelte";
   import BlockAnswer from "./BlockAnswer.svelte";
   import GroupDuplicateMenu from "./GroupDuplicateMenu.svelte";
+  import GroupIcon from "./GroupIcon.svelte";
   import IfacePicker from "./IfacePicker.svelte";
   import ListHeader from "./ListHeader.svelte";
   import ListRuleRow from "./ListRuleRow.svelte";
@@ -407,6 +408,8 @@
           >
 
           <LiveStatus {group} />
+
+          <GroupIcon name={group.icon} />
 
           <div class="group-name-wrap">
             <div class="group-name-row">

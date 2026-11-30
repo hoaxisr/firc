@@ -11,6 +11,7 @@
   import { locale, t } from "../../../data/locale.svelte";
   import { policies } from "../../../data/policies.svelte";
   import { fetchResolvers, resolvers } from "../../../data/resolvers.svelte";
+  import GroupIcon from "../components/GroupIcon.svelte";
   import IfacePicker from "../components/IfacePicker.svelte";
   import {
     isValidListUrl,
@@ -19,6 +20,7 @@
     type GroupDialogPayload,
   } from "../groups.svelte";
   import { presetChoices } from "../preset-sources.svelte";
+  import IconPickerDialog from "./IconPickerDialog.svelte";
 
   import { Eye, Globe, Link, LoaderCircle, Type, X } from "../../../components/ui/icons";
   import { BLOCK, DNS, isSink } from "../../../data/iface-choices";
@@ -65,6 +67,8 @@
   const dispatch = createEventDispatcher();
 
   let name = $state("");
+  let icon = $state<string | undefined>(undefined);
+  let iconPickerOpen = $state(false);
   let draft = $state<{ interface: string | string[] }>({ interface: "" });
   let selectedInterface = $derived(ifaceList(draft)[0]);
   type Row = { key: string; id?: string; url: string };
@@ -254,6 +258,7 @@
     if (seededFor === key) return;
 
     name = group?.name ?? "";
+    icon = group?.icon;
     draft = {
       interface: group ? ifaceValue(ifaceList(group)) : (interfaces.list[0]?.id ?? ""),
     };
@@ -402,6 +407,7 @@
     if (url.trim() !== "") addRow(url);
     const payload: GroupDialogPayload = {
       name: name.trim(),
+      icon,
       interface: ifaceValue(ifaceList(draft)),
       devices: devicesTarget.devices,
       lists: rows.map((row) => ({
@@ -513,7 +519,17 @@
       <div class="field">
         <label for="gd-name">{t("Name")}</label>
         <div class="group-dialog-input-wrapper">
-          <span class="icon"><Type size={18} /></span>
+          <button
+            type="button"
+            class="icon icon-pick"
+            aria-label={icon
+              ? t("Group icon: {name}").replace("{name}", () => icon ?? "")
+              : t("Choose a group icon")}
+            title={t("Group icon")}
+            onclick={() => (iconPickerOpen = true)}
+          >
+            {#if icon}<GroupIcon name={icon} size={18} />{:else}<Type size={18} />{/if}
+          </button>
           <!-- svelte-ignore a11y_autofocus -->
           <input id="gd-name" class="group-name-input" type="text" bind:value={name} autofocus />
         </div>
@@ -784,6 +800,13 @@
   </div>
 </GenericDialog>
 
+<IconPickerDialog
+  open={iconPickerOpen}
+  value={icon}
+  onapply={(next) => (icon = next)}
+  onclose={() => (iconPickerOpen = false)}
+/>
+
 <DevicesDialog
   open={devicesDialogOpen}
   target={devicesTarget}
@@ -843,6 +866,22 @@
     display: flex;
     align-items: center;
     pointer-events: none;
+  }
+
+  .icon-pick {
+    left: 0.5rem;
+    padding: 0.25rem;
+    border: 0;
+    border-radius: 0.35rem;
+    background: none;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  .icon-pick:hover,
+  .icon-pick:focus-visible {
+    color: var(--text);
+    background-color: var(--bg-light);
   }
 
   input,
