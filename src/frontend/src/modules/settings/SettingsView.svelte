@@ -7,6 +7,7 @@
   import Tooltip from "../../components/ui/Tooltip.svelte";
   import { locale, t } from "../../data/locale.svelte";
   import { poolPrefs } from "../../data/pool-prefs.svelte";
+  import { presetChoices, setProviderOn } from "../groups/preset-sources.svelte";
   import SaveDialog from "./SaveDialog.svelte";
   import SettingRow from "./SettingRow.svelte";
   import {
@@ -20,6 +21,13 @@
 
   import { CircleCheck, RotateCw, Save, Undo2 } from "../../components/ui/icons";
   import { counted as countedIn } from "../../utils/plural";
+  import {
+    loadCatalog,
+    loadedCatalog,
+    presetProviders,
+    providerOn,
+    type PresetProvider,
+  } from "../groups/list-catalog";
   import { SECTIONS, type Row, type Section } from "./catalogue";
   import { autolistTtlWarning, changedKeys, groupChanges } from "./settings";
   import { running } from "./update";
@@ -60,6 +68,25 @@
   const rowsOf = (section: Section, klass: "live" | "restart") =>
     section.rows.filter((r) => rowClass(r) === klass);
   const wholeRestart = (section: Section) => rowsOf(section, "live").length === 0;
+
+  let presets = $state<PresetProvider[] | null>(null);
+  let presetsLoading = $state(false);
+  let presetsError = $state<string | null>(null);
+  $effect(() => {
+    if (!active || presets !== null) return;
+    const index = loadedCatalog();
+    if (index) presets = presetProviders(index);
+  });
+
+  function showSources() {
+    presetsLoading = true;
+    presetsError = null;
+    void loadCatalog().then((r) => {
+      presetsLoading = false;
+      if (r.ok) presets = presetProviders(r.data);
+      else presetsError = r.error;
+    });
+  }
 
   let dialogOpen = $state(false);
   const installing = $derived(update.installing || running(update.res));
@@ -183,6 +210,40 @@
           aria-label={t("Graph on the pool strip")}
         />
       </div>
+      <div class="browser-row" data-presets>
+        <div>
+          <div>{t("Preset sources")}</div>
+          <div class="browser-hint" role="status">
+            {presetsLoading
+              ? t("loading the catalog…")
+              : presetsError !== null
+                ? presetsError || t("Catalog unavailable")
+                : t("Kept in this browser only")}
+          </div>
+        </div>
+        {#if presets === null}
+          <Button small inactive={presetsLoading} onclick={showSources}>
+            {t("Show sources")}
+          </Button>
+        {/if}
+      </div>
+      {#each presets ?? [] as p (p.id)}
+        <div class="browser-row" data-provider={p.id}>
+          <div>
+            <div>{p.name}</div>
+            <div class="browser-hint">
+              {p.builtin
+                ? t("Comes with the catalog")
+                : t("Downloaded to the router once turned on")}
+            </div>
+          </div>
+          <Switch
+            aria-label={p.name}
+            checked={providerOn(presetChoices(), p)}
+            onCheckedChange={(v: boolean) => setProviderOn(p, v)}
+          />
+        </div>
+      {/each}
     </section>
   {/if}
   <SaveDialog

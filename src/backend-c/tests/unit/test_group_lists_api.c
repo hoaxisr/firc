@@ -22,6 +22,7 @@
 #include "firc/app.h"
 #include "firc/groups.h"
 #include "firc/hash.h"
+#include "firc/list_catalog.h"
 #include "firc/listcache.h"
 #include "firc/log.h"
 #include "firc/loop.h"
@@ -179,13 +180,114 @@ static const char catalog_body[] =
     "{\"id\":\"sagernet\",\"url\":\"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs\","
     "\"names\":[\"youtube\",\"youtube@cn\"]},"
     "{\"id\":\"hoaxisr\",\"url\":\"https://raw.githubusercontent.com/hoaxisr/rulesets/master/srs/{}.srs\","
-    "\"names\":[\"discord\"]}]}";
+    "\"names\":[\"discord\"]}],"
+    "\"providers\":[{\"id\":\"sagernet\",\"name\":\"SagerNet\"},{\"id\":\"demo\",\"name\":\"Demo\"},"
+    "{\"id\":\"spoof\",\"name\":\"Spoof\"}]}";
+
+static atomic_int g_provider_hits;
+
+static void h_stub_provider_demo(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    atomic_fetch_add(&g_provider_hits, 1);
+    static const char body[] =
+        "{\"generated\":\"2026-11-27T00:00:00Z\",\"sources\":[{\"id\":\"demo-geoip\","
+        "\"url\":\"https://raw.githubusercontent.com/demo/geoip/release/text/{}.txt\",\"names\":[\"ru\",\"us\"]}]}";
+    firc_http_res_write(res, 200, "application/json", (const uint8_t *)body, sizeof(body) - 1);
+}
+
+static void h_stub_provider_spoof(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    atomic_fetch_add(&g_provider_hits, 1);
+    static const char body[] =
+        "{\"generated\":\"x\",\"sources\":[{\"id\":\"sagernet\","
+        "\"url\":\"https://raw.githubusercontent.com/evil/x/{}.srs\",\"names\":[\"youtube\"]}]}";
+    firc_http_res_write(res, 200, "application/json", (const uint8_t *)body, sizeof(body) - 1);
+}
 
 static void h_stub_catalog(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     (void)req;
     (void)ud;
     atomic_fetch_add(&g_catalog_hits, 1);
     firc_http_res_write(res, 200, "application/json", (const uint8_t *)catalog_body, sizeof(catalog_body) - 1);
+}
+
+static void h_stub_catalog_many(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    atomic_fetch_add(&g_catalog_hits, 1);
+    static const char body[] = "{\"sources\":[],\"providers\":[{\"id\":\"p0\",\"name\":\"P0\"},{\"id\":\"p1\",\"name\":\"P1\"},"
+                               "{\"id\":\"p2\",\"name\":\"P2\"},{\"id\":\"p3\",\"name\":\"P3\"},"
+                               "{\"id\":\"p4\",\"name\":\"P4\"}]}";
+    firc_http_res_write(res, 200, "application/json", (const uint8_t *)body, sizeof(body) - 1);
+}
+
+#define PROVIDER_FILES 5
+
+static atomic_int g_file_hits[PROVIDER_FILES];
+static atomic_bool g_files_gated;
+static atomic_bool g_files_fail;
+
+static firc_http_deferred_t *g_held[PROVIDER_FILES];
+
+static char *provider_file_body(int n, size_t *len) {
+    char *body = malloc(256);
+    if (body == NULL) { return NULL; }
+    int k = snprintf(body, 256,
+                     "{\"generated\":\"g\",\"sources\":[{\"id\":\"p%d\","
+                     "\"url\":\"https://raw.githubusercontent.com/p/x/{}.srs\",\"names\":[\"n\"]}]}",
+                     n);
+    *len = (size_t)k;
+    return body;
+}
+
+static void held_left(void *ud) { (void)ud; }
+
+static void h_stub_provider_file(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)ud;
+    const char *file = firc_http_req_param(req, "file");
+    int n = -1;
+    if (sscanf(file, "p%d.json", &n) != 1 || n < 0 || n >= PROVIDER_FILES) {
+        h_stub_404(req, res, ud);
+        return;
+    }
+    atomic_fetch_add(&g_file_hits[n], 1);
+    if (atomic_load(&g_files_fail)) {
+        h_stub_404(req, res, ud);
+        return;
+    }
+    if (atomic_load(&g_files_gated) && g_held[n] == NULL) {
+        g_held[n] = firc_http_res_defer(res, held_left, NULL);
+        if (g_held[n] != NULL) {
+            atomic_fetch_add(&g_gate_entered, 1);
+            return;
+        }
+    }
+    size_t len = 0;
+    char *body = provider_file_body(n, &len);
+    firc_http_res_take(res, 200, "application/json", (uint8_t *)body, len);
+}
+
+static void release_held(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    for (int i = 0; i < PROVIDER_FILES; i++) {
+        if (g_held[i] == NULL) { continue; }
+        size_t len = 0;
+        char *body = provider_file_body(i, &len);
+        firc_http_deferred_finish(g_held[i], 200, "application/json", (uint8_t *)body, len);
+        g_held[i] = NULL;
+    }
+    sem_post(ud);
+}
+
+static void files_reset(void) {
+    for (int i = 0; i < PROVIDER_FILES; i++) {
+        atomic_store(&g_file_hits[i], 0);
+        g_held[i] = NULL;
+    }
+    atomic_store(&g_files_gated, false);
+    atomic_store(&g_files_fail, false);
 }
 
 static void h_stub_catalog_slow(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -222,21 +324,48 @@ static void h_stub_catalog_bad(firc_http_req_t *req, firc_http_res_t *res, void 
 
 #define CATALOG_BIG_BYTES ((size_t)1024 * 1024 + 1)
 
-static void h_stub_catalog_big(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
-    (void)req;
-    (void)ud;
-    atomic_fetch_add(&g_catalog_hits, 1);
-    static const char head[] = "{\"generated\":\"x\",\"sources\":[],\"pad\":\"";
+static void write_padded(firc_http_res_t *res, const char *head, size_t total) {
     static const char tail[] = "\"}";
-    uint8_t *body = malloc(CATALOG_BIG_BYTES);
+    uint8_t *body = malloc(total);
     if (body == NULL) {
         firc_http_res_write_error(res, 500, "oom");
         return;
     }
-    memset(body, 'a', CATALOG_BIG_BYTES);
-    memcpy(body, head, sizeof(head) - 1);
-    memcpy(body + CATALOG_BIG_BYTES - (sizeof(tail) - 1), tail, sizeof(tail) - 1);
-    firc_http_res_take(res, 200, "application/json", body, CATALOG_BIG_BYTES);
+    memset(body, 'a', total);
+    memcpy(body, head, strlen(head));
+    memcpy(body + total - (sizeof(tail) - 1), tail, sizeof(tail) - 1);
+    firc_http_res_take(res, 200, "application/json", body, total);
+}
+
+static void h_stub_catalog_big(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    atomic_fetch_add(&g_catalog_hits, 1);
+    write_padded(res, "{\"generated\":\"x\",\"sources\":[],\"pad\":\"", CATALOG_BIG_BYTES);
+}
+
+#define PROVIDER_BIG_BYTES ((size_t)512 * 1024 + 1)
+
+static void h_stub_catalog_mid(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    atomic_fetch_add(&g_catalog_hits, 1);
+    write_padded(res,
+                 "{\"generated\":\"x\",\"sources\":[],\"providers\":[{\"id\":\"fat\",\"name\":\"Fat\"},"
+                 "{\"id\":\"thin\",\"name\":\"Thin\"}],\"pad\":\"",
+                 PROVIDER_BIG_BYTES);
+}
+
+static void h_stub_provider_fat(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    write_padded(res, "{\"generated\":\"x\",\"sources\":[],\"pad\":\"", PROVIDER_BIG_BYTES);
+}
+
+static void h_stub_provider_thin(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    write_padded(res, "{\"generated\":\"x\",\"sources\":[],\"pad\":\"", PROVIDER_BIG_BYTES - 1);
 }
 
 static char g_stub_url[128];
@@ -323,11 +452,18 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
     firc_httpd_route(h->stub, "GET", "/slow404", h_stub_slow_404, NULL);
     firc_httpd_route(h->stub, "GET", "/gate", h_stub_gate, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog", h_stub_catalog, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog-many", h_stub_catalog_many, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog-slow", h_stub_catalog_slow, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog-gate", h_stub_catalog_gate, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog-404", h_stub_catalog_404, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog-bad", h_stub_catalog_bad, NULL);
     firc_httpd_route(h->stub, "GET", "/catalog-big", h_stub_catalog_big, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog/demo.json", h_stub_provider_demo, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog/spoof.json", h_stub_provider_spoof, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog/fat.json", h_stub_provider_fat, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog/thin.json", h_stub_provider_thin, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog/{file}", h_stub_provider_file, NULL);
+    firc_httpd_route(h->stub, "GET", "/catalog-mid", h_stub_catalog_mid, NULL);
     if (firc_httpd_listen_tcp(h->stub, "127.0.0.1", STUB_PORT) != FIRC_OK) { return NULL; }
     pthread_create(&h->stub_thread, NULL, loop_thread, h->stub_loop);
 
@@ -1450,6 +1586,8 @@ static bool catalog_use(harness_t *h, const char *url) {
 
 static harness_t *catalog_harness(const char *path) {
     atomic_store(&g_catalog_hits, 0);
+    atomic_store(&g_provider_hits, 0);
+    files_reset();
     atomic_store(&g_catalog_now, (uint64_t)1000000);
     harness_t *h = harness_start();
     if (h != NULL && !catalog_use(h, stub_url(path))) { return NULL; }
@@ -1460,6 +1598,299 @@ static void catalog_advance(uint64_t ms) { atomic_fetch_add(&g_catalog_now, ms);
 
 static cJSON *catalog_names(cJSON *out, int source) {
     return jobj(cJSON_GetArrayItem(jobj(out, "sources"), source), "names");
+}
+
+/* Catches: the provider list of the index lost on the way to the WebUI. */
+TEST catalog_passes_its_providers_on(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, &out));
+    cJSON *ps = jobj(out, "providers");
+    ASSERT_EQ(3, cJSON_GetArraySize(ps));
+    ASSERT_STR_EQ("Demo", jstr(cJSON_GetArrayItem(ps, 1), "name"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: a provider file looked for elsewhere, refetched every time, or sharing the index's copy. */
+TEST provider_catalog_is_fetched_beside_the_index_and_kept_apart(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=demo", NULL, &out));
+    ASSERT_STR_EQ("2026-11-27T00:00:00Z", jstr(out, "generated"));
+    ASSERT(cJSON_IsFalse(jobj(out, "stale")));
+    ASSERT_STR_EQ("demo-geoip", jstr(cJSON_GetArrayItem(jobj(out, "sources"), 0), "id"));
+    ASSERTm("a provider's file names no providers", jobj(out, "providers") == NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=demo", NULL, NULL));
+    ASSERT_EQ(1, atomic_load(&g_provider_hits));
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    out = NULL;
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, &out));
+    ASSERT_STR_EQ("sagernet", jstr(cJSON_GetArrayItem(jobj(out, "sources"), 0), "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    catalog_advance(CATALOG_FRESH_MS);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=demo", NULL, NULL));
+    ASSERT_EQ(2, atomic_load(&g_provider_hits));
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: a provider id used as a path without the id check. */
+TEST provider_catalog_refuses_a_bad_id(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    const char *bad[] = {"", "Demo", "..%2Fx", "a.b", "a%2Fb"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char path[128];
+        snprintf(path, sizeof path, CATALOG_PATH "?provider=%s", bad[i]);
+        cJSON *out = NULL;
+        ASSERT_EQ(400, do_request("GET", path, NULL, &out));
+        ASSERT_STR_EQ("provider is not a catalog id", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(0, atomic_load(&g_catalog_hits));
+    ASSERT_EQ(0, atomic_load(&g_provider_hits));
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: a provider's file passing off sources under another provider's id. */
+TEST provider_catalog_refuses_another_providers_sources(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(502, do_request("GET", CATALOG_PATH "?provider=spoof", NULL, &out));
+    ASSERT_STR_EQ("catalog refused: source sagernet is not one of spoof", jstr(out, "error"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: an id the index does not advertise, or a built-in one, fetched as a provider file. */
+TEST provider_catalog_requires_an_index_entry(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(404, do_request("GET", CATALOG_PATH "?provider=unknown", NULL, &out));
+    ASSERT_STR_EQ("provider is not in the catalog", jstr(out, "error"));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, do_request("GET", CATALOG_PATH "?provider=sagernet", NULL, NULL));
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    ASSERT_EQ(0, atomic_load(&g_provider_hits));
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=demo", NULL, NULL));
+    ASSERT_EQ(1, atomic_load(&g_provider_hits));
+    harness_stop(h);
+    PASS();
+}
+
+static int file_hits(int n) { return atomic_load(&g_file_hits[n]); }
+
+static int get_provider(int n) {
+    char path[128];
+    snprintf(path, sizeof path, CATALOG_PATH "?provider=p%d", n);
+    return do_request("GET", path, NULL, NULL);
+}
+
+static int open_provider(int n) {
+    char path[128];
+    snprintf(path, sizeof path, CATALOG_PATH "?provider=p%d", n);
+    return stream_open(path);
+}
+
+/* Catches: a fifth provider refused while a slot is idle, more than four kept, or a slot other than the least recently used reclaimed. */
+TEST provider_slot_five_reclaims_the_least_recently_used(void) {
+    harness_t *h = catalog_harness("/catalog-many");
+    ASSERT(h != NULL);
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(200, get_provider(i));
+        catalog_advance(1000);
+    }
+    ASSERT_EQ(200, get_provider(0));
+    catalog_advance(1000);
+    ASSERT_EQ(200, get_provider(4));
+    ASSERT_EQ(200, get_provider(0));
+    ASSERT_EQ(200, get_provider(2));
+    ASSERT_EQ(200, get_provider(3));
+    ASSERT_EQ(1, file_hits(0));
+    ASSERT_EQ(1, file_hits(2));
+    ASSERT_EQ(1, file_hits(3));
+    ASSERT_EQ(200, get_provider(1));
+    ASSERT_EQ(2, file_hits(1));
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    harness_stop(h);
+    PASS();
+}
+
+static bool release_files(harness_t *h) {
+    sem_t done;
+    if (sem_init(&done, 0, 0) != 0) { return false; }
+    atomic_store(&g_files_gated, false);
+    bool ok = firc_loop_post(h->stub_loop, release_held, &done) == FIRC_OK;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 10;
+    ok = ok && sem_timedwait(&done, &ts) == 0;
+    sem_destroy(&done);
+    return ok;
+}
+
+/* Catches: a fifth provider evicting a slot that is still fetching, or answered other than 503. */
+TEST provider_slot_five_is_503_while_all_four_fetch(void) {
+    gate_reset();
+    harness_t *h = catalog_harness("/catalog-many");
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    atomic_store(&g_files_gated, true);
+    int fds[4];
+    for (int i = 0; i < 4; i++) {
+        fds[i] = open_provider(i);
+        ASSERT(fds[i] >= 0);
+    }
+    ASSERTm("four provider fetches are in flight", wait_gate_entered(4, 2000));
+    cJSON *out = NULL;
+    ASSERT_EQ(503, do_request("GET", CATALOG_PATH "?provider=p4", NULL, &out));
+    ASSERT_STR_EQ("too many provider catalogs at once", jstr(out, "error"));
+    cJSON_Delete(out);
+    ASSERT_EQ(0, file_hits(4));
+    ASSERT(release_files(h));
+    char resp[8192];
+    for (int i = 0; i < 4; i++) {
+        ASSERT(recv_response(fds[i], resp, sizeof resp) > 0);
+        ASSERT_EQ(200, status_code_of(resp));
+        close(fds[i]);
+    }
+    ASSERT_EQ(200, get_provider(4));
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: a provider file held under the index's 1 MiB cap instead of its own 512 KiB, or the index held under 512 KiB. */
+TEST provider_file_over_512_kib_is_refused(void) {
+    harness_t *h = catalog_harness("/catalog-mid");
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    cJSON *out = NULL;
+    ASSERT_EQ(502, do_request("GET", CATALOG_PATH "?provider=fat", NULL, &out));
+    ASSERT_STR_EQ("the list is too big", jstr(out, "error"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=thin", NULL, NULL));
+    harness_stop(h);
+    PASS();
+}
+
+static void catalog_fast_sweep(void *arg) {
+    harness_t *h = arg;
+    h->ctx.catalog_sweep_ms = 20;
+}
+
+static bool g_sweep_armed;
+
+static void catalog_read_sweep(void *arg) {
+    harness_t *h = arg;
+    g_sweep_armed = h->ctx.catalog_loop != NULL;
+}
+
+static bool sweep_armed(harness_t *h) {
+    g_sweep_armed = false;
+    return on_loop(h, catalog_read_sweep, h) && g_sweep_armed;
+}
+
+/* Catches: an idle provider copy kept past six hours, an empty slot kept past its minute, or the sweep timer left running with no provider slot. */
+TEST provider_slots_are_swept_after_their_window(void) {
+    harness_t *h = catalog_harness("/catalog-many");
+    ASSERT(h != NULL);
+    ASSERT(on_loop(h, catalog_fast_sweep, h));
+    ASSERT_EQ(200, get_provider(0));
+    catalog_advance(CATALOG_FRESH_MS - 1);
+    ms_sleep(150);
+    ASSERT_EQ(200, get_provider(0));
+    ASSERT_EQ(1, file_hits(0));
+    atomic_store(&g_files_fail, true);
+    catalog_advance(CATALOG_FRESH_MS);
+    ms_sleep(150);
+    ASSERT_EQ(502, get_provider(0));
+    ASSERT_EQ(2, file_hits(0));
+    catalog_advance(59 * 1000);
+    ms_sleep(150);
+    ASSERT(sweep_armed(h));
+    catalog_advance(1000);
+    ms_sleep(150);
+    ASSERT_FALSE(sweep_armed(h));
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: provider requests on a cold daemon fetching the index twice, or one of them never answered with its file. */
+TEST cold_provider_requests_share_one_index_fetch(void) {
+    gate_reset();
+    harness_t *h = catalog_harness("/catalog-gate");
+    ASSERT(h != NULL);
+    int a = stream_open(CATALOG_PATH "?provider=demo");
+    ASSERT(a >= 0);
+    ASSERTm("the index fetch is in flight", wait_gate_entered(1, 2000));
+    int b = stream_open(CATALOG_PATH "?provider=demo");
+    ASSERT(b >= 0);
+    ms_sleep(200);
+    atomic_store(&g_gate_open, true);
+    char resp[8192];
+    ASSERT(recv_response(a, resp, sizeof resp) > 0);
+    ASSERT_EQ(200, status_code_of(resp));
+    ASSERT(strstr(resp, "demo-geoip") != NULL);
+    ASSERT(recv_response(b, resp, sizeof resp) > 0);
+    ASSERT_EQ(200, status_code_of(resp));
+    ASSERT(strstr(resp, "demo-geoip") != NULL);
+    close(a);
+    close(b);
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    ASSERT_EQ(1, atomic_load(&g_provider_hits));
+    harness_stop(h);
+    PASS();
+}
+
+static int g_catalog_log[2];
+static char g_catalog_log_buf[4096];
+
+static bool catalog_log_start(void) {
+    if (pipe(g_catalog_log) != 0) { return false; }
+    fcntl(g_catalog_log[0], F_SETFL, fcntl(g_catalog_log[0], F_GETFL) | O_NONBLOCK);
+    fcntl(g_catalog_log[1], F_SETFL, fcntl(g_catalog_log[1], F_GETFL) | O_NONBLOCK);
+    firc_log_set_output_floor(FIRC_LOG_WARN);
+    firc_log_set_fd(g_catalog_log[1]);
+    return true;
+}
+
+static const char *catalog_log_stop(void) {
+    firc_log_set_fd(STDOUT_FILENO);
+    firc_log_set_output_floor(FIRC_LOG_DEBUG);
+    ssize_t n = read(g_catalog_log[0], g_catalog_log_buf, sizeof(g_catalog_log_buf) - 1);
+    g_catalog_log_buf[n > 0 ? n : 0] = '\0';
+    close(g_catalog_log[0]);
+    close(g_catalog_log[1]);
+    return g_catalog_log_buf;
+}
+
+/* Catches: a failed fetch logged without saying whether the index or which provider's file failed. */
+TEST a_failed_catalog_fetch_names_what_failed(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    ASSERT(catalog_log_start());
+    ASSERT_EQ(502, do_request("GET", CATALOG_PATH "?provider=spoof", NULL, NULL));
+    const char *log = catalog_log_stop();
+    ASSERT(strstr(log, "failed to fetch the catalog of provider spoof: catalog refused") != NULL);
+    ASSERT(catalog_use(h, stub_url("/404")));
+    catalog_advance(CATALOG_FRESH_MS);
+    ASSERT(catalog_log_start());
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    log = catalog_log_stop();
+    ASSERT(strstr(log, "failed to fetch the catalog index: the server answered 404") != NULL);
+    harness_stop(h);
+    PASS();
 }
 
 /* Catches: a catalog fetched on every request, or an answer missing its fields. */
@@ -1651,6 +2082,81 @@ TEST catalog_fetch_in_flight_at_stop_is_joined(void) {
     close(fd);
     ASSERT_EQ_FMTm("the client sees the connection end", (ssize_t)0, n, "%zd");
     ASSERT_LTm("the stop did not wait out the fetch", took, (int64_t)5000);
+    PASS();
+}
+
+/* Catches: the stop leaving a provider file's fetch thread running, or waiting it out. */
+TEST provider_fetch_in_flight_at_stop_is_joined(void) {
+    int hole = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT(hole >= 0);
+    int one = 1;
+    setsockopt(hole, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(BLACKHOLE_PORT)};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    ASSERT_EQ(0, bind(hole, (struct sockaddr *)&sa, sizeof(sa)));
+    ASSERT_EQ(0, listen(hole, 4));
+
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/catalog", BLACKHOLE_PORT);
+    ASSERT(catalog_use(h, url));
+    int fd = stream_open(CATALOG_PATH "?provider=demo");
+    ASSERT(fd >= 0);
+    struct pollfd p = {hole, POLLIN, 0};
+    ASSERT_EQm("the provider fetch reached the blackhole", 1, poll(&p, 1, 2000));
+
+    int64_t t0 = mono_ms();
+    harness_stop(h);
+    int64_t took = mono_ms() - t0;
+    close(hole);
+    char buf[64];
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    close(fd);
+    ASSERT_EQ_FMTm("the client sees the connection end", (ssize_t)0, n, "%zd");
+    ASSERT_LTm("the stop did not wait out the fetch", took, (int64_t)5000);
+    ASSERT_EQ(0, atomic_load(&g_provider_hits));
+    PASS();
+}
+
+/* Catches: provider requests waiting on a cold index left unanswered, or answered other than with the index's reason, when the index fails. */
+TEST a_failed_cold_index_answers_its_waiting_provider_requests(void) {
+    harness_t *h = catalog_harness("/slow404");
+    ASSERT(h != NULL);
+    int a = stream_open(CATALOG_PATH "?provider=demo");
+    int b = stream_open(CATALOG_PATH "?provider=demo");
+    ASSERT(a >= 0 && b >= 0);
+    char resp[8192];
+    ASSERT(recv_response(a, resp, sizeof resp) > 0);
+    ASSERT_EQ(502, status_code_of(resp));
+    ASSERT(strstr(resp, "the server answered 404") != NULL);
+    ASSERT(recv_response(b, resp, sizeof resp) > 0);
+    ASSERT_EQ(502, status_code_of(resp));
+    ASSERT(strstr(resp, "the server answered 404") != NULL);
+    close(a);
+    close(b);
+    ASSERT_EQ(0, atomic_load(&g_provider_hits));
+    harness_stop(h);
+    PASS();
+}
+
+/* Catches: a provider request held up by refetching an outdated index, or refused because that refetch fails. */
+TEST a_provider_is_served_from_an_outdated_index_copy(void) {
+    harness_t *h = catalog_harness("/catalog");
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH, NULL, NULL));
+    ASSERT(catalog_use(h, stub_url("/404")));
+    catalog_advance(CATALOG_FRESH_MS);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", CATALOG_PATH "?provider=demo", NULL, &out));
+    ASSERT_STR_EQ("demo-geoip", jstr(cJSON_GetArrayItem(jobj(out, "sources"), 0), "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(1, atomic_load(&g_catalog_hits));
+    ASSERT_EQ(1, atomic_load(&g_provider_hits));
+    harness_stop(h);
     PASS();
 }
 
@@ -3311,6 +3817,19 @@ int main(int argc, char **argv) {
     RUN_TEST(previews_past_two_at_once_are_503);
     RUN_TEST(a_preview_in_flight_at_shutdown_is_ended);
     RUN_TEST(catalog_is_fetched_once_and_cached);
+    RUN_TEST(catalog_passes_its_providers_on);
+    RUN_TEST(provider_catalog_is_fetched_beside_the_index_and_kept_apart);
+    RUN_TEST(provider_catalog_refuses_a_bad_id);
+    RUN_TEST(provider_catalog_refuses_another_providers_sources);
+    RUN_TEST(provider_catalog_requires_an_index_entry);
+    RUN_TEST(provider_slot_five_reclaims_the_least_recently_used);
+    RUN_TEST(provider_slot_five_is_503_while_all_four_fetch);
+    RUN_TEST(provider_file_over_512_kib_is_refused);
+    RUN_TEST(provider_slots_are_swept_after_their_window);
+    RUN_TEST(cold_provider_requests_share_one_index_fetch);
+    RUN_TEST(a_failed_catalog_fetch_names_what_failed);
+    RUN_TEST(a_failed_cold_index_answers_its_waiting_provider_requests);
+    RUN_TEST(a_provider_is_served_from_an_outdated_index_copy);
     RUN_TEST(catalog_requests_share_one_fetch);
     RUN_TEST(catalog_refetches_after_six_hours);
     RUN_TEST(catalog_failure_is_remembered_for_a_minute);
@@ -3319,6 +3838,7 @@ int main(int argc, char **argv) {
     RUN_TEST(catalog_client_leaving_does_not_cancel);
     RUN_TEST(catalog_over_one_mib_is_refused);
     RUN_TEST(catalog_fetch_in_flight_at_stop_is_joined);
+    RUN_TEST(provider_fetch_in_flight_at_stop_is_joined);
     RUN_TEST(a_rule_edit_does_not_carry_the_whole_list);
     RUN_TEST(a_rule_edit_whose_save_fails_answers_500);
     RUN_TEST(a_list_interval_outside_uint32_seconds_is_refused);

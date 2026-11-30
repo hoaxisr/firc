@@ -4,7 +4,8 @@ export function persistedState<T>(key: string, defaults: T) {
   let value = { value: defaults };
   if (stored) {
     try {
-      value = JSON.parse(stored);
+      const parsed = JSON.parse(stored);
+      if (parsed !== null && typeof parsed === "object") value = parsed;
     } catch {}
   }
 

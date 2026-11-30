@@ -259,6 +259,10 @@ const CATALOG = {
     { id: "sagernet", url: SAGERNET, names: ["google", "youtube", "youtube@cn", "telegram"] },
     { id: "hoaxisr", url: HOAXISR, names: ["youtube", "discord"] },
   ],
+  providers: [
+    { id: "sagernet", name: "SagerNet" },
+    { id: "hoaxisr", name: "hoaxisr" },
+  ],
 };
 
 type CatalogAnswer = { status: number; json: unknown };

@@ -19,7 +19,10 @@ typedef struct firc_groups_ctx {
     size_t n_previews;
     const char *catalog_url;
     uint64_t (*catalog_now_ms)(void);
+    uint64_t catalog_sweep_ms;
     list_catalog_t *catalog;
+    firc_loop_t *catalog_loop;
+    int catalog_timer;
 } firc_groups_ctx_t;
 
 void firc_groups_register_routes(firc_httpd_t *h, firc_groups_ctx_t *ctx);
