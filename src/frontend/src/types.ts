@@ -150,6 +150,7 @@ export const GroupSchema = object({
   resolver: optional(GroupResolverSchema),
   cloudflare: fallback(boolean(), false),
   block: optional(fallback(picklist(BLOCK_ANSWERS), "null")),
+  icon: fallback(optional(pipe(string(), regex(/^[A-Za-z0-9._+&!-]{1,64}$/))), undefined),
 });
 export type Group = InferOutput<typeof GroupSchema>;
 

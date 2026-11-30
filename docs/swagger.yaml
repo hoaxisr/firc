@@ -944,6 +944,14 @@ definitions:
         example: 0a1b2c3d
         type: string
     type: object
+  types.GroupIconReq:
+    properties:
+      icon:
+        description: 'As icon in types.GroupReq; the key must be present.'
+        type: string
+    required:
+    - icon
+    type: object
   types.GroupInterface:
     properties:
       name:
@@ -1013,6 +1021,9 @@ definitions:
     type: object
   types.GroupReq:
     properties:
+      icon:
+        description: 'A name from the WebUI icon catalog, shown beside the group and never used for routing: 1 to 64 characters of A-Z, a-z, 0-9 and . _ + & ! -. Absent on PUT keeps the current icon; null or "" means none; anything else is a 400 with field icon.'
+        type: string
       cloudflare:
         default: false
         description: 'Cloudflare names of this group share one DNAT target. Absent on PUT keeps the current value; anything but a boolean is a 400 with field cloudflare; true on a group whose interface is block or dns is a 400 with field cloudflare.'
@@ -1057,6 +1068,9 @@ definitions:
     type: object
   types.GroupRes:
     properties:
+      icon:
+        description: 'The group''s icon name; absent when it has none.'
+        type: string
       cloudflare:
         default: false
         description: Whether the group's Cloudflare names share one DNAT target.
@@ -2703,6 +2717,50 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Update a group'
+      tags:
+      - groups
+  /api/v1/groups/{groupID}/icon:
+    put:
+      description: >-
+        Sets or clears the group's icon alone and answers the group record
+        without its rules. The group is not taken down or rebuilt: nothing
+        routes by its icon.
+      parameters:
+      - description: 'Group ID'
+        in: path
+        name: groupID
+        required: true
+        type: string
+      - description: 'Save the change to groups.yaml. A write that fails leaves the change applied and answers 500 "applied, but groups.yaml was not saved: <error>"'
+        in: query
+        name: save
+        type: boolean
+      - description: '{"icon": "<name>"} sets it; {"icon": null} or {"icon": ""} clears it'
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/types.GroupIconReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.GroupRes'
+        "400":
+          description: 'Bad Request -- no icon key, or "icon is not a catalog name" with field icon'
+          schema:
+            $ref: '#/definitions/types.GroupErrorRes'
+        "404":
+          description: 'Not Found -- "group not exist"'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Set the group icon'
       tags:
       - groups
   /api/v1/groups/{groupID}/move-up:

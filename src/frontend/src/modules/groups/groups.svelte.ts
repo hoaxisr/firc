@@ -130,6 +130,7 @@ export function groupRefusal(error: unknown): GroupFieldError | null {
 
 export type GroupDialogPayload = {
   name: string;
+  icon?: string;
   interface: string | string[];
   devices: DeviceSelector;
   lists?: { id?: string; url: string; interval: number }[];
@@ -294,6 +295,21 @@ export function mergeOutside(current: Group[], base: Group[], daemon: Group[]): 
       mergeFields(m, w, n),
     ),
   }));
+}
+
+export function iconOnlyChanges(
+  body: Group[],
+  daemon: Group[],
+): Map<string, string | undefined> | null {
+  if (body.length !== daemon.length) return null;
+  const out = new Map<string, string | undefined>();
+  for (let i = 0; i < body.length; i++) {
+    const { icon: mine, ...a } = bodyShape(body[i]);
+    const { icon: theirs, ...b } = bodyShape(daemon[i]);
+    if (a.id !== b.id || !same(a, b)) return null;
+    if (mine !== theirs) out.set(a.id, mine);
+  }
+  return out.size > 0 ? out : null;
 }
 
 export class GroupsStore {
@@ -1254,8 +1270,10 @@ export class GroupsStore {
 
     let current = $state.snapshot(this.data) as Group[];
     let bodyGroups: Group[];
+    let daemon: Group[];
     try {
-      bodyGroups = mergeOutside(current, this.tracker.baseline, await this.#daemonGroups());
+      daemon = await this.#daemonGroups();
+      bodyGroups = mergeOutside(current, this.tracker.baseline, daemon);
     } catch (error) {
       console.error(error);
       overlay.hide();
@@ -1289,10 +1307,23 @@ export class GroupsStore {
     let landed = 0;
     try {
       const putTicket = this.#liveTicket();
-      const answer = await fetcher.put<{ groups?: any[] }>(`/groups${save(edits.length === 0)}`, {
-        groups: bodyGroups,
-      });
-      landed++;
+      const icons = edits.length === 0 ? iconOnlyChanges(bodyGroups, daemon) : null;
+      let answer: { groups?: any[] };
+      if (icons) {
+        let left = icons.size;
+        for (const [id, icon] of icons) {
+          await fetcher.put(`/groups/${id}/icon${save(--left === 0)}`, { icon: icon ?? null });
+          landed++;
+        }
+        answer = {
+          groups: daemon.map((g) => ({ ...g, icon: icons.has(g.id) ? icons.get(g.id) : g.icon })),
+        };
+      } else {
+        answer = await fetcher.put<{ groups?: any[] }>(`/groups${save(edits.length === 0)}`, {
+          groups: bodyGroups.map((g) => ({ ...g, icon: g.icon ?? null })),
+        });
+        landed++;
+      }
       if (answer?.groups) this.#takeLive(answer.groups, putTicket);
 
       const replaced = new Set<string>();
@@ -1831,6 +1862,7 @@ export class GroupsStore {
     const group: Group = {
       id: randomId(),
       name: payload.name,
+      ...(payload.icon ? { icon: payload.icon } : {}),
       interface: payload.interface,
       enable: true,
       devices: payload.devices,
@@ -1895,6 +1927,11 @@ export class GroupsStore {
 
     if (group.name !== payload.name) {
       group.name = payload.name;
+      changed = true;
+    }
+    if (group.icon !== payload.icon) {
+      if (payload.icon) group.icon = payload.icon;
+      else delete group.icon;
       changed = true;
     }
     if (JSON.stringify(group.interface) !== JSON.stringify(payload.interface)) {

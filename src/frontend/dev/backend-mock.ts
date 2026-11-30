@@ -782,6 +782,9 @@ app.put(`${API_BASE}/groups`, async (c) => {
     const { lists: _requestedLists, resolver: _requestedResolver, ...rest } = group;
     const applied = applyListsFromReq(existing, group);
     const merged: any = { ...rest };
+    const icon = rest.icon === undefined ? existing?.icon : rest.icon;
+    if (icon) merged.icon = icon;
+    else delete merged.icon;
     if (rest.interface !== "block") delete merged.block;
     if (rest.interface !== "dns" && merged.resolve) delete merged.resolve.fallback;
     else if (rest.block === undefined) merged.block = existing?.block ?? "null";
@@ -955,6 +958,20 @@ app.get(`${API_BASE}/groups/list/preview`, (c) => {
     dropped,
     unconstrained,
   });
+});
+
+app.put(`${API_BASE}/groups/:id/icon`, async (c) => {
+  const group: any = DATA.groups.find((g: any) => g.id === c.req.param("id"));
+  if (!group) return c.json({ error: "group not exist" }, 404);
+  const body = await c.req.json().catch(() => null);
+  const icon = body?.icon;
+  if (body === null || !("icon" in body)) return c.json({ error: "no icon in request" }, 400);
+  if (icon !== null && (typeof icon !== "string" || !/^[A-Za-z0-9._+&!-]{0,64}$/.test(icon))) {
+    return c.json({ error: "icon is not a catalog name", field: "icon", group: group.id }, 400);
+  }
+  if (icon) group.icon = icon;
+  else delete group.icon;
+  return c.json(groupRes(group));
 });
 
 app.post(`${API_BASE}/groups/:id/move-up`, (c) => {

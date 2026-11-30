@@ -70,7 +70,12 @@ typedef struct firc_group {
     bool cloudflare;
     firc_group_list_t **lists; /* n_lists == 0: a manual group */
     size_t n_lists;
+    char *icon;
 } firc_group_t;
+
+#define FIRC_GROUP_ICON_MAX 64
+/* Whether s can be a group's icon: 1..64 bytes of A-Z a-z 0-9 and . _ + & ! - */
+bool firc_group_icon_ok(const char *s);
 
 #define FIRC_GROUP_LISTS_MAX 16
 

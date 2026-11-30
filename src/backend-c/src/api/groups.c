@@ -439,6 +439,25 @@ static firc_err_t cloudflare_from_req(const cJSON *req, const firc_group_t *exis
     return FIRC_OK;
 }
 
+static const char *icon_of(const cJSON *j, bool *bad) {
+    const char *icon = cJSON_IsString(j) && j->valuestring[0] != '\0' ? j->valuestring : NULL;
+    *bad = !(cJSON_IsNull(j) || cJSON_IsString(j)) || (icon != NULL && !firc_group_icon_ok(icon));
+    return icon;
+}
+
+static firc_err_t icon_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t *group,
+                                const char **err_msg, const char **err_field) {
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(req, "icon");
+    bool bad = false;
+    const char *icon = j != NULL ? icon_of(j, &bad) : existing != NULL ? existing->icon : NULL;
+    if (bad) {
+        *err_msg = "icon is not a catalog name";
+        *err_field = "icon";
+        return FIRC_ERR_INVAL;
+    }
+    return firc_strset(&group->icon, icon);
+}
+
 /* group_id is "" for a POST with no "id": a dialog for an id the client was never given would be wrong to mark */
 static void write_group_error(firc_http_res_t *res, const char *msg, const char *field, const char *group_id) {
     if (field == NULL) {
@@ -557,6 +576,7 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     err = resolve_from_req(req, existing, group, pool, &group->resolve, err_msg, err_field, msgbuf, msgbuf_len);
     if (err == FIRC_OK) { err = block_from_req(req, existing, group, err_msg, err_field); }
     if (err == FIRC_OK) { err = cloudflare_from_req(req, existing, group, err_msg, err_field); }
+    if (err == FIRC_OK) { err = icon_from_req(req, existing, group, err_msg, err_field); }
     if (err != FIRC_OK) {
         firc_group_free(group);
         return err;
@@ -732,6 +752,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
     if (obj == NULL) { return NULL; }
     cJSON_AddStringToObject(obj, "id", id_buf);
     cJSON_AddStringToObject(obj, "name", g->name ? g->name : "");
+    if (g->icon != NULL && g->icon[0] != '\0') { cJSON_AddStringToObject(obj, "icon", g->icon); }
     cJSON *ifs = ifaces_json(g);
     if (ifs == NULL || !cJSON_AddItemToObject(obj, "interface", ifs)) {
         cJSON_Delete(ifs);
@@ -1065,6 +1086,34 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
     firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, live, true));
 }
 
+static void handle_put_icon(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    firc_groups_ctx_t *ctx = ud;
+    firc_ruleset_t *rs;
+    if (!firc_groups_resolve(ctx, req, res, &rs)) { return; }
+    cJSON *json = parse_body_json(req);
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(json, "icon");
+    bool bad = j == NULL;
+    const char *icon = j != NULL ? icon_of(j, &bad) : NULL;
+    firc_group_t *live = firc_ruleset_group_mut(rs);
+    char *copy = NULL;
+    firc_err_t err = bad ? FIRC_ERR_INVAL : firc_strset(&copy, icon);
+    cJSON_Delete(json);
+    if (err != FIRC_OK) {
+        char id_buf[FIRC_ID_STR_LEN];
+        firc_id_format(live->id, id_buf);
+        if (err == FIRC_ERR_INVAL) {
+            write_group_error(res, "icon is not a catalog name", "icon", id_buf);
+        } else {
+            firc_http_res_write_error(res, 500, firc_err_str(err));
+        }
+        return;
+    }
+    free(live->icon);
+    live->icon = copy;
+    if (!firc_groups_maybe_save(ctx, req, res)) { return; }
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, live, false));
+}
+
 static void handle_delete_group(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_groups_ctx_t *ctx = ud;
     firc_ruleset_t *rs;
@@ -1312,6 +1361,7 @@ void firc_groups_register_routes(firc_httpd_t *h, firc_groups_ctx_t *ctx) {
     must_route(h, "GET", "/api/v1/groups/{groupID}", handle_get_group, ctx);
     must_route(h, "PUT", "/api/v1/groups/{groupID}", handle_put_group, ctx);
     must_route(h, "DELETE", "/api/v1/groups/{groupID}", handle_delete_group, ctx);
+    must_route(h, "PUT", "/api/v1/groups/{groupID}/icon", handle_put_icon, ctx);
     must_route(h, "POST", "/api/v1/groups/{groupID}/move-up", handle_move_up, ctx);
     must_route(h, "GET", "/api/v1/groups/{groupID}/rules", handle_get_rules, ctx);
     must_route(h, "PUT", "/api/v1/groups/{groupID}/rules", handle_put_rules, ctx);

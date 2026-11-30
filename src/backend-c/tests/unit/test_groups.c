@@ -3156,6 +3156,163 @@ TEST cloudflare_on_a_block_group_is_a_400_naming_block(void) {
     PASS();
 }
 
+static bool has_icon(cJSON *o, const char *want) {
+    const char *got = jstr(o, "icon");
+    return want == NULL ? cJSON_GetObjectItemCaseSensitive(o, "icon") == NULL : got != NULL && strcmp(got, want) == 0;
+}
+
+TEST a_groups_icon_is_stored_kept_and_cleared_by_the_api(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"plain\",\"interface\":\"nwg0\"}", &out));
+    ASSERTm("a new group has no icon and no key", has_icon(out, NULL));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"g\",\"interface\":\"nwg0\",\"icon\":\"YouTube\"}",
+                              &out));
+    ASSERT(has_icon(out, "YouTube"));
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/groups/%s", jstr(out, "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\",\"interface\":\"nwg0\"}", &out));
+    ASSERTm("a PUT without the key keeps it", has_icon(out, "YouTube"));
+    cJSON_Delete(out);
+    static const char *const bad[] = {"\"../x\"", "\"a b\"", "5", "true", "[\"YouTube\"]",
+                                      "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char body[192];
+        snprintf(body, sizeof(body), "{\"name\":\"renamed\",\"interface\":\"nwg0\",\"icon\":%s}", bad[i]);
+        ASSERT_EQm(bad[i], 400, do_request("PUT", path, body, &out));
+        ASSERT_STR_EQm(bad[i], "icon", jstr(out, "field"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERTm("a refused PUT left it", has_icon(out, "YouTube"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\",\"interface\":\"nwg0\",\"icon\":\"\"}", &out));
+    ASSERT(has_icon(out, NULL));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\",\"interface\":\"nwg0\",\"icon\":\"Netflix\"}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\",\"interface\":\"nwg0\",\"icon\":null}", &out));
+    ASSERT(has_icon(out, NULL));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", "{\"groups\":[{\"name\":\"k\",\"interface\":\"nwg0\","
+                                                       "\"icon\":\"Telegram\"}]}", &out));
+    cJSON *group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT(has_icon(group, "Telegram"));
+    char id[9];
+    snprintf(id, sizeof(id), "%s", jstr(group, "id"));
+    cJSON_Delete(out);
+
+    char body[192];
+    snprintf(body, sizeof(body),
+             "{\"groups\":[{\"id\":\"%s\",\"name\":\"keep\",\"interface\":\"nwg0\"}]}", id);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", body, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERTm("a full PUT without the key keeps the icon", has_icon(group, "Telegram"));
+    cJSON_Delete(out);
+
+    snprintf(body, sizeof(body),
+             "{\"groups\":[{\"id\":\"%s\",\"name\":\"clear\",\"interface\":\"nwg0\",\"icon\":null}]}", id);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", body, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT_STR_EQ("clear", jstr(group, "name"));
+    ASSERT(has_icon(group, NULL));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_icon_route_sets_and_clears_it_without_touching_the_kernel(void) {
+    harness_t *h = harness_start_with_kernels(true);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"g\",\"interface\":\"lo\"}", &out));
+    char path[96], icon[112];
+    snprintf(path, sizeof(path), "/api/v1/groups/%s", jstr(out, "id"));
+    snprintf(icon, sizeof(icon), "%s/icon", path);
+    cJSON_Delete(out);
+    uint32_t mark = installed_group_mark(h);
+    ASSERTm("the group got a mark", mark != 0);
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {198, 18, 0, 5}, reply[4] = {198, 18, 0, 5};
+    fake_ct_add(h->ctk, AF_INET, src, dst, reply, mark | FIRC_MARK_HANDLED);
+    size_t msgs = fake_rtnl_messages(h->kernel, NULL, 0);
+
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"YouTube\"}", &out));
+    ASSERT(has_icon(out, "YouTube"));
+    ASSERT_STR_EQ("g", jstr(out, "name"));
+    cJSON_Delete(out);
+    ASSERT_STR_EQ("YouTube", firc_ruleset_group(only_group(h))->icon);
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":null}", &out));
+    ASSERT(has_icon(out, NULL));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"Netflix\"}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"\"}", &out));
+    ASSERT(has_icon(out, NULL));
+    cJSON_Delete(out);
+    ASSERT(firc_ruleset_group(only_group(h))->icon == NULL);
+
+    static const char *const bad[] = {"{}", "{\"icon\":5}", "{\"icon\":\"a/b\"}", "[]"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQm(bad[i], 400, do_request("PUT", icon, bad[i], &out));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(400, do_request("PUT", icon, NULL, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, do_request("PUT", "/api/v1/groups/0badc0de/icon", "{\"icon\":\"YouTube\"}", &out));
+    cJSON_Delete(out);
+
+    ASSERT_EQ_FMTm("the kernel was told nothing", msgs, fake_rtnl_messages(h->kernel, NULL, 0), "%zu");
+    ASSERT_EQ_FMTm("no flow dropped", (size_t)0, fake_ct_deletes(h->ctk), "%zu");
+    ASSERT_EQ_FMT(mark, installed_group_mark(h), "%u");
+    ASSERT(firc_ruleset_routed(only_group(h)));
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g\",\"interface\":\"lo\",\"icon\":\"YouTube\"}", &out));
+    cJSON_Delete(out);
+    ASSERTm("a full PUT tells the kernel", fake_rtnl_messages(h->kernel, NULL, 0) > msgs);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_icon_route_saves_when_asked(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    char dir[] = "/tmp/firc-icon-XXXXXX";
+    ASSERT(mkdtemp(dir) != NULL);
+    char conf[64], yaml[80];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
+    h->ctx.config_path = conf;
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"g\",\"interface\":\"nwg0\"}", &out));
+    char icon[112];
+    snprintf(icon, sizeof(icon), "/api/v1/groups/%s/icon?save=true", jstr(out, "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"YouTube\"}", &out));
+    cJSON_Delete(out);
+    FILE *f = fopen(yaml, "r");
+    ASSERT(f != NULL);
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    ASSERTm(buf, strstr(buf, "icon: YouTube\n") != NULL);
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":null}", &out));
+    cJSON_Delete(out);
+    f = fopen(yaml, "r");
+    ASSERT(f != NULL);
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    ASSERTm(buf, strstr(buf, "icon:") == NULL);
+    h->ctx.config_path = NULL;
+    unlink(yaml);
+    rmdir(dir);
+    harness_stop(h);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -3171,6 +3328,9 @@ int main(int argc, char **argv) {
     RUN_TEST(cloudflare_is_stored_shown_and_kept_by_a_put_without_the_key);
     RUN_TEST(cloudflare_of_the_wrong_type_is_a_400);
     RUN_TEST(cloudflare_on_a_block_group_is_a_400_naming_block);
+    RUN_TEST(a_groups_icon_is_stored_kept_and_cleared_by_the_api);
+    RUN_TEST(the_icon_route_sets_and_clears_it_without_touching_the_kernel);
+    RUN_TEST(the_icon_route_saves_when_asked);
     RUN_TEST(the_api_refuses_a_bad_block_answer_and_block_in_a_list);
     RUN_TEST(a_list_group_answers_its_active_entry_and_entry_states);
     RUN_TEST(a_group_moved_to_its_second_entry_answers_it_as_active);

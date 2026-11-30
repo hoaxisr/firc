@@ -1075,5 +1075,13 @@
   "Comes with the catalog": "Входит в каталог",
   "Downloaded to the router once turned on": "Загружается на роутер после включения",
   "Catalog unavailable: {names}": "Каталог недоступен: {names}",
-  "Show sources": "Показать источники"
+  "Show sources": "Показать источники",
+  "Group icon": "Иконка группы",
+  "Group icon: {name}": "Иконка группы: {name}",
+  "Choose a group icon": "Выбрать иконку группы",
+  "No icon": "Без иконки",
+  "Search icons...": "Поиск иконок...",
+  "Icons": "Иконки",
+  "No icons found": "Иконки не найдены",
+  "Icons:": "Иконки:"
 }

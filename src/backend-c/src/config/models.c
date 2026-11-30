@@ -206,7 +206,22 @@ void firc_group_free(firc_group_t *g)
     free(g->name);
     free(g->iface);
     for (size_t i = 0; i < g->n_iface_rest; i++) { free(g->iface_rest[i]); }
+    free(g->icon);
     free(g);
+}
+
+bool firc_group_icon_ok(const char *s)
+{
+    size_t n = 0;
+    for (; s != NULL && s[n] != '\0'; n++) {
+        char c = s[n];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  strchr("._+&!-", c) != NULL;
+        if (!ok || n == FIRC_GROUP_ICON_MAX) {
+            return false;
+        }
+    }
+    return n > 0;
 }
 
 static firc_err_t grow_array(void ***arr, size_t n)
