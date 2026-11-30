@@ -856,6 +856,14 @@ static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
         return err;
     }
 
+    GET_OR_FAIL(get_string(map_get(doc, n, "icon"), &g->icon, &err));
+    if (g->icon != NULL && !firc_group_icon_ok(g->icon)) {
+        /* WARNed, not refused: a picture is no reason to keep the daemon from starting */
+        FIRC_WARN("config: group \"%s\": icon is not a catalog name; it is dropped", g->name);
+        free(g->icon);
+        g->icon = NULL;
+    }
+
     node_t *rules = map_get(doc, n, "rules");
     if (rules != NULL && !node_is_null(rules)) {
         if (rules->type != YAML_SEQUENCE_NODE) {

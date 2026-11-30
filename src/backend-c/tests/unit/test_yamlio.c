@@ -1364,6 +1364,84 @@ TEST a_rules_comment_round_trips_through_yaml(void)
     PASS();
 }
 
+/* Catches: an icon lost on save, written for a group without one, or an old file without the key not loading. */
+TEST a_groups_icon_round_trips_and_none_is_not_written(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    const char *doc =
+        "groups:\n"
+        "  - id: d663876a\n"
+        "    name: YouTube\n"
+        "    icon: YouTube\n"
+        "    interface: nwg0\n"
+        "    enable: true\n"
+        "  - id: d663876b\n"
+        "    name: old\n"
+        "    interface: nwg0\n"
+        "    enable: true\n";
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    ASSERT_STR_EQ("YouTube", or_none(cfg.groups[0]->icon));
+    ASSERT(cfg.groups[1]->icon == NULL);
+
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT(strstr(out, "icon: YouTube\n") != NULL);
+    ASSERTm("written once, for the group that has one", strstr(strstr(out, "icon:") + 1, "icon:") == NULL);
+
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    ASSERT_STR_EQ("YouTube", or_none(back.groups[0]->icon));
+    ASSERT(back.groups[1]->icon == NULL);
+    char *again = NULL;
+    size_t again_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&back, "0.99.0", FIRC_CFG_GROUPS, &again, &again_len));
+    ASSERT_EQ_FMT(out_len, again_len, "%zu");
+    ASSERT_MEM_EQ(out, again, out_len);
+    free(again);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+/* Catches: an icon that is no catalog name failing the load, taking its group along, or kept. */
+TEST a_bad_icon_in_the_file_is_dropped_with_a_warning(void)
+{
+    static const char *const bad[] = {"../etc/passwd", "a b", "\"\"", "https://x.example/a.png",
+                                      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char doc[512];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n"
+                 "  - id: d663876a\n"
+                 "    name: g\n"
+                 "    icon: '%s'\n"
+                 "    interface: nwg0\n"
+                 "    enable: true\n"
+                 "    rules:\n"
+                 "      - id: 6f34ee91\n"
+                 "        type: domain\n"
+                 "        rule: example.com\n"
+                 "        enable: true\n",
+                 bad[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQ_FMTm(bad[i], FIRC_OK, load_str(&cfg, doc), "%d");
+        ASSERTm(bad[i], cfg.groups[0]->icon == NULL);
+        ASSERT_EQ_FMTm(bad[i], (size_t)1, cfg.groups[0]->n_rules, "%zu");
+        firc_config_clear(&cfg);
+    }
+    ASSERT(firc_group_icon_ok("Streaming!CN"));
+    ASSERT(firc_group_icon_ok("iQIYI&bilibili"));
+    ASSERT(firc_group_icon_ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    ASSERT_FALSE(firc_group_icon_ok(""));
+    ASSERT_FALSE(firc_group_icon_ok(NULL));
+    PASS();
+}
+
 /* Catches: a bad comment in the file failing the load or taking its rule along, kept unsaid, or padding kept. */
 TEST a_bad_comment_in_the_file_is_dropped_with_a_warning(void)
 {
@@ -2785,6 +2863,8 @@ int main(int argc, char **argv)
     RUN_TEST(an_override_type_unusable_with_its_own_proto_is_dropped);
     RUN_TEST(a_hand_rule_unusable_for_its_ports_is_said_at_load);
     RUN_TEST(a_rules_comment_round_trips_through_yaml);
+    RUN_TEST(a_groups_icon_round_trips_and_none_is_not_written);
+    RUN_TEST(a_bad_icon_in_the_file_is_dropped_with_a_warning);
     RUN_TEST(a_bad_comment_in_the_file_is_dropped_with_a_warning);
     RUN_TEST(an_override_that_was_only_a_bad_type_is_dropped);
     RUN_TEST(an_override_with_no_type_writes_no_type_key);

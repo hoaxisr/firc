@@ -1998,6 +1998,8 @@ static void group_move_into(firc_app_t *app, firc_group_t *into, firc_group_t *f
     into->resolve = from->resolve;
     into->block = from->block;
     into->cloudflare = from->cloudflare;
+    free(into->icon);
+    into->icon = from->icon;
     hand_over_lists(app, into, from);
     for (size_t i = 0; i < into->n_lists; i++) { firc_group_list_free(into->lists[i]); }
     free(into->lists);

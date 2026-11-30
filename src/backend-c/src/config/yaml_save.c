@@ -295,6 +295,10 @@ static void emit_group(emitter_ctx_t *ctx, const firc_group_t *g)
     emit_id(ctx, g->id);
     emit_plain(ctx, "name");
     emit_string(ctx, g->name != NULL ? g->name : "");
+    if (g->icon != NULL && g->icon[0] != '\0') {
+        emit_plain(ctx, "icon");
+        emit_string(ctx, g->icon);
+    }
     emit_plain(ctx, "interface");
     if (g->n_iface_rest == 0) {
         emit_string(ctx, g->iface != NULL ? g->iface : "");
