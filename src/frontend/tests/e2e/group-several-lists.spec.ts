@@ -291,6 +291,28 @@ test.describe("A group with several lists", () => {
     expect(await overflow()).toBe("ellipsis");
   });
 
+  // Catches the reported bug: a trackpad scrolls an unfocused address too, and its ellipsis then hid the text it scrolled to.
+  test("a long list address scrolls under the pointer without focus", async ({ page }) => {
+    const long = `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${"x".repeat(160)}-tail.srs`;
+    await setup(page, [makeGroup([makeList(1, long)])]);
+    const dialog = await openSettings(page);
+    const input = dialog.locator(".gd-list-url");
+    await expect(input).toHaveValue(long);
+    const overflow = () => input.evaluate((el) => getComputedStyle(el).textOverflow);
+    const scrollLeft = () => input.evaluate((el) => el.scrollLeft);
+
+    const box = (await input.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(input).not.toBeFocused();
+    expect(await overflow()).toBe("clip");
+    await page.mouse.wheel(200, 0);
+    await expect.poll(scrollLeft).toBeGreaterThan(0);
+
+    await page.mouse.move(0, 0);
+    expect(await overflow()).toBe("ellipsis");
+    expect(await scrollLeft()).toBe(0);
+  });
+
   // Catches the clipped, focused address being edited or saved wrongly.
   test("a long list address can be edited and saved", async ({ page }) => {
     const long = `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${"x".repeat(160)}.srs`;

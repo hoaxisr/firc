@@ -74,6 +74,9 @@
       placeholder="https://example.com/list.txt"
       aria-label={t("URL")}
       title={list.url}
+      onpointerleave={(e) => {
+        if (document.activeElement !== e.currentTarget) e.currentTarget.scrollLeft = 0;
+      }}
     />
     {#if several}
       <Tooltip value={t(saved ? "Sync this list" : "Save the group to sync its list")}>
@@ -173,6 +176,7 @@
     text-overflow: ellipsis;
   }
 
+  .list-url-input:hover,
   .list-url-input:focus {
     text-overflow: clip;
   }

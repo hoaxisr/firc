@@ -331,6 +331,27 @@ test.describe("Groups with a list", () => {
     expect(await overflow()).toBe("ellipsis");
   });
 
+  // Catches the reported bug: a trackpad scrolls an unfocused address too, and its ellipsis then hid the text it scrolled to.
+  test("a long list address scrolls under the pointer without focus", async ({ page }) => {
+    const long = `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${"x".repeat(200)}-tail.srs`;
+    await setupGroupLists(page, [makeListGroup("a1b2c3d4", long)]);
+    const input = page.locator(".list-url-input").first();
+    await expect(input).toHaveValue(long);
+    const overflow = () => input.evaluate((el) => getComputedStyle(el).textOverflow);
+    const scrollLeft = () => input.evaluate((el) => el.scrollLeft);
+
+    const box = (await input.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(input).not.toBeFocused();
+    expect(await overflow()).toBe("clip");
+    await page.mouse.wheel(200, 0);
+    await expect.poll(scrollLeft).toBeGreaterThan(0);
+
+    await page.mouse.move(0, 0);
+    expect(await overflow()).toBe("ellipsis");
+    expect(await scrollLeft()).toBe(0);
+  });
+
   // Catches a long list address widening the card past a phone screen.
   test("a long list address does not widen the page on a phone", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });

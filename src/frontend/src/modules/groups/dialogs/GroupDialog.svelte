@@ -560,6 +560,10 @@
                     aria-label={t("List address")}
                     aria-invalid={problem !== null}
                     title={row.url}
+                    onpointerleave={(e) => {
+                      if (document.activeElement !== e.currentTarget)
+                        e.currentTarget.scrollLeft = 0;
+                    }}
                   />
                 </div>
                 <Button
@@ -939,6 +943,7 @@
     text-overflow: ellipsis;
   }
 
+  .gd-list-url:hover,
   .gd-list-url:focus {
     text-overflow: clip;
   }
