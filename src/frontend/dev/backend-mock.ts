@@ -782,6 +782,9 @@ app.put(`${API_BASE}/groups`, async (c) => {
     const { lists: _requestedLists, resolver: _requestedResolver, ...rest } = group;
     const applied = applyListsFromReq(existing, group);
     const merged: any = { ...rest };
+    const icon = rest.icon === undefined ? existing?.icon : rest.icon;
+    if (icon) merged.icon = icon;
+    else delete merged.icon;
     if (rest.interface !== "block") delete merged.block;
     if (rest.interface !== "dns" && merged.resolve) delete merged.resolve.fallback;
     else if (rest.block === undefined) merged.block = existing?.block ?? "null";

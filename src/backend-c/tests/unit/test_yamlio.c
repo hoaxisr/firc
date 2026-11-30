@@ -1434,6 +1434,24 @@ TEST a_bad_icon_in_the_file_is_dropped_with_a_warning(void)
         ASSERT_EQ_FMTm(bad[i], (size_t)1, cfg.groups[0]->n_rules, "%zu");
         firc_config_clear(&cfg);
     }
+    static const char *const shapes[] = {"[YouTube]", "{name: YouTube}", "\n      - YouTube"};
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        char doc[512];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n"
+                 "  - id: d663876a\n"
+                 "    name: g\n"
+                 "    icon: %s\n"
+                 "    interface: nwg0\n"
+                 "    enable: true\n",
+                 shapes[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQ_FMTm(shapes[i], FIRC_OK, load_str(&cfg, doc), "%d");
+        ASSERT_EQ_FMTm(shapes[i], (size_t)1, cfg.n_groups, "%zu");
+        ASSERTm(shapes[i], cfg.groups[0]->icon == NULL);
+        firc_config_clear(&cfg);
+    }
     ASSERT(firc_group_icon_ok("Streaming!CN"));
     ASSERT(firc_group_icon_ok("iQIYI&bilibili"));
     ASSERT(firc_group_icon_ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));

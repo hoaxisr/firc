@@ -1322,7 +1322,8 @@ export class GroupsStore {
         };
       } else {
         answer = await fetcher.put<{ groups?: any[] }>(`/groups${save(edits.length === 0)}`, {
-          groups: bodyGroups,
+          /* Clearing an icon requires null because an omitted icon preserves the daemon's value. */
+          groups: bodyGroups.map((g) => ({ ...g, icon: g.icon ?? null })),
         });
         landed++;
       }

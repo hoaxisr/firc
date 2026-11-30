@@ -124,6 +124,64 @@ test("an icon-only change is saved without a PUT of all groups", async ({ page }
   await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
 });
 
+async function resetIcon(page: Page, card: number, was: string) {
+  await page.getByRole("button", { name: "Group Settings" }).nth(card).click();
+  await page.getByRole("button", { name: `Group icon: ${was}` }).click();
+  const picker = page.getByRole("dialog", { name: "Group icon" });
+  await picker.getByRole("button", { name: "No icon" }).click();
+  await picker.getByRole("button", { name: "Done" }).click();
+}
+
+// Catches: several icon changes saved partly, or saved to disk before the last one lands.
+test("several icon changes are all set, the last one saving", async ({ page }) => {
+  await open(page, [
+    { id: "aaaaaaa0", name: "Video" },
+    { id: "aaaaaaa1", name: "Chat", icon: "Telegram" },
+  ]);
+  const calls: { url: string; body: any }[] = [];
+  await page.route(/\/groups(\/[0-9a-f]{8}\/icon)?(\?.*)?$/, async (route) => {
+    const req = route.request();
+    if (req.method() !== "PUT") return route.fallback();
+    calls.push({ url: req.url(), body: req.postDataJSON() });
+    await route.fulfill({ json: {} });
+  });
+
+  await page.getByRole("button", { name: "Group Settings" }).first().click();
+  const picker = await iconPicker(page);
+  await picker.getByRole("button", { name: "YouTube", exact: true }).click();
+  await picker.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await resetIcon(page, 1, "Telegram");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.locator("#save-changes").click();
+  await expect(page.getByText("Saved")).toBeVisible();
+
+  expect(calls).toEqual([
+    { url: expect.stringMatching(/\/groups\/aaaaaaa0\/icon$/), body: { icon: "YouTube" } },
+    { url: expect.stringMatching(/\/groups\/aaaaaaa1\/icon\?save=true$/), body: { icon: null } },
+  ]);
+});
+
+// Catches: a reset riding a full PUT without the key, which the daemon reads as "keep the icon".
+test("an icon reset with another change sends icon null", async ({ page }) => {
+  await open(page, [{ id: "aaaaaaa0", name: "Chat", icon: "Telegram" }]);
+  let body: any = null;
+  await page.route(/\/groups(\?.*)?$/, async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    body = route.request().postDataJSON();
+    await route.fulfill({ json: { groups: body.groups } });
+  });
+
+  await resetIcon(page, 0, "Telegram");
+  await page.getByRole("dialog", { name: "Group Settings" }).locator("#gd-name").fill("Messages");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.locator("#save-changes").click();
+  await expect(page.getByText("Saved")).toBeVisible();
+
+  expect(body.groups[0].name).toBe("Messages");
+  expect(body.groups[0]).toHaveProperty("icon", null);
+});
+
 // Catches: a CDN out of reach showing a broken-image glyph or letting the name move.
 test("with the CDN out of reach the slot stays empty and in place", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });

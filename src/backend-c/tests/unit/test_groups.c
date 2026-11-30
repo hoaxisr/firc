@@ -3200,7 +3200,26 @@ TEST a_groups_icon_is_stored_kept_and_cleared_by_the_api(void) {
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", "{\"groups\":[{\"name\":\"k\",\"interface\":\"nwg0\","
                                                        "\"icon\":\"Telegram\"}]}", &out));
-    ASSERT(has_icon(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0), "Telegram"));
+    cJSON *group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT(has_icon(group, "Telegram"));
+    char id[9];
+    snprintf(id, sizeof(id), "%s", jstr(group, "id"));
+    cJSON_Delete(out);
+
+    char body[192];
+    snprintf(body, sizeof(body),
+             "{\"groups\":[{\"id\":\"%s\",\"name\":\"keep\",\"interface\":\"nwg0\"}]}", id);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", body, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERTm("a full PUT without the key keeps the icon", has_icon(group, "Telegram"));
+    cJSON_Delete(out);
+
+    snprintf(body, sizeof(body),
+             "{\"groups\":[{\"id\":\"%s\",\"name\":\"clear\",\"interface\":\"nwg0\",\"icon\":null}]}", id);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", body, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT_STR_EQ("clear", jstr(group, "name"));
+    ASSERT(has_icon(group, NULL));
     cJSON_Delete(out);
     harness_stop(h);
     PASS();
