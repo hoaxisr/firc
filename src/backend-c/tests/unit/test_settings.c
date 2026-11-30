@@ -39,7 +39,8 @@ static const char EVERY_FIELD[] =
     "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s}\n"
     "  autolist: {enabled: true, group: 0a0b0c0d, failThreshold: 5, failTime: 2m, retransThreshold: 4,\n"
     "             exclude: [example.com], recheck: true, recheckInterval: 2h,\n"
-    "             checkInterface: ppp0, mode: add}\n";
+    "             checkInterface: ppp0, mode: add}\n"
+    "  speedtest: {host: iperf.example.net, ports: 5300-5310}\n";
 
 static char *emit_settings(const firc_app_config_t *app) {
     firc_config_t shell;
@@ -241,6 +242,16 @@ TEST wan_url_defaults_empty(void) {
     free(y);
     firc_config_clear(&d);
     firc_config_clear(&back);
+    PASS();
+}
+
+/* Catches: an empty or bad iperf3 server in firc.conf stopping the whole config from loading. */
+TEST a_bad_iperf3_server_does_not_stop_the_load(void) {
+    static const char y[] = "app:\n  speedtest: {host: '', ports: ''}\n";
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&c, y, strlen(y)));
+    firc_config_clear(&c);
     PASS();
 }
 
@@ -456,6 +467,8 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.autolist.mode", FIRC_APPLY_AUTOLIST},
         {"app.autolist.failTime", FIRC_APPLY_AUTOLIST},
         {"app.autolist.retransThreshold", FIRC_APPLY_AUTOLIST},
+        {"app.speedtest.host", FIRC_APPLY_NONE},
+        {"app.speedtest.ports", FIRC_APPLY_NONE},
     };
     size_t n_live = 0;
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) {
@@ -597,6 +610,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_check_names_the_field_that_broke);
     RUN_TEST(the_check_passes_what_the_daemon_accepts);
     RUN_TEST(wan_url_defaults_empty);
+    RUN_TEST(a_bad_iperf3_server_does_not_stop_the_load);
     RUN_TEST(wan_url_takes_a_url_or_empty);
     RUN_TEST(the_check_settings_default_to_the_spec_and_are_live);
     RUN_TEST(a_disabled_webui_host_is_not_checked);

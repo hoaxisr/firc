@@ -773,7 +773,9 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
         (err = firc_strset(&c->check.wan_url, "")) != FIRC_OK ||
         (err = firc_strset(&c->autolist.group, "")) != FIRC_OK ||
         (err = firc_strset(&c->autolist.mode, "candidates")) != FIRC_OK ||
-        (err = firc_strset(&c->autolist.check_iface, "")) != FIRC_OK) {
+        (err = firc_strset(&c->autolist.check_iface, "")) != FIRC_OK ||
+        (err = firc_strset(&c->speedtest.host, "iperf3-vie-at.alwyzon.net")) != FIRC_OK ||
+        (err = firc_strset(&c->speedtest.ports, "5201-5210")) != FIRC_OK) {
         firc_app_config_clear(c);
         return err;
     }
@@ -818,6 +820,8 @@ void firc_app_config_clear(firc_app_config_t *c)
         free(c->autolist.exclude[i]);
     }
     free(c->autolist.exclude);
+    free(c->speedtest.host);
+    free(c->speedtest.ports);
     memset(c, 0, sizeof(*c));
 }
 

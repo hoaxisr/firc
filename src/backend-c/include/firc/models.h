@@ -265,6 +265,10 @@ typedef struct firc_app_config {
         char *check_iface;
         char *mode;
     } autolist;
+    struct {
+        char *host;
+        char *ports;
+    } speedtest;
 } firc_app_config_t;
 
 /* Whole-application state produced by config load (defaults + overlay). */

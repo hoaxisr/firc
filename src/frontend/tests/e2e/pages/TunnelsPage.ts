@@ -80,6 +80,15 @@ export type Daemon = {
   previewAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
   nodes: Json[];
   headers: Json[];
+  speed: Json;
+  speedStarts: Json[];
+  speedCancels: number;
+  speedAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
+};
+
+export const SPEED_IDLE = {
+  iperf3: true,
+  running: null,
 };
 
 export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promise<Daemon> {
@@ -103,6 +112,10 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
     previewAnswer: null,
     nodes: NODES,
     headers: HEADERS,
+    speed: SPEED_IDLE,
+    speedStarts: [],
+    speedCancels: 0,
+    speedAnswer: null,
     ...init,
   };
   await signedIn(page);
@@ -185,6 +198,7 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
         isNew: false,
         overCap: false,
         skipReason: "",
+        ...(n.speed ? { speed: n.speed } : {}),
       }));
     return route.fulfill({
       json: { matched: known.length, total: daemon.nodes.length, nodes: rows, subscriptions: [] },
@@ -196,6 +210,17 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
     daemon.probes.push(body);
     if (daemon.probeAnswer) return daemon.probeAnswer(body, route);
     return route.fulfill({ json: { nodes: [] } });
+  });
+  await page.route("**/tunnels/speedtest", async (route) => {
+    const method = route.request().method();
+    if (method === "POST") {
+      const body = route.request().postDataJSON();
+      daemon.speedStarts.push(body);
+      if (daemon.speedAnswer) return daemon.speedAnswer(body, route);
+      return route.fulfill({ status: 202, json: daemon.speed });
+    }
+    if (method === "DELETE") daemon.speedCancels++;
+    return route.fulfill({ json: daemon.speed });
   });
   return daemon;
 }

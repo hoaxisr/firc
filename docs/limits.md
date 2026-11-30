@@ -62,6 +62,10 @@ Applies to both the HTTP port and the Unix socket.
 | one log line | `FIRC_LOG_LINE_MAX`, `log.c` | 1 KiB | the line is truncated silently |
 | mark-field hint table | `hints[FIRC_MARK_MAX_GROUPS]`, `rtnl.c` | 255 | same ceiling as the groups |
 
+## The node speed test
+
+One iperf3 test at a time (`speedtest.c`): 20 s for the node's own tunnel to come up, 25 s per direction, iperf3's output capped at 256 KiB, the last 32 results kept in memory only.
+
 ## Subnet rules
 
 | what | where | value | when it is reached |

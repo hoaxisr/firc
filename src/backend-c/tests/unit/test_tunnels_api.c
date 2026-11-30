@@ -246,6 +246,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     firc_config_init_defaults(&h->cfg);
     free(h->cfg.app.link[0]);
     h->cfg.app.link[0] = strdup("lo");
+    firc_strset(&h->cfg.app.speedtest.host, "192.0.2.10");
     firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop};
     h->app = firc_app_create(&deps);
     if (h->app == NULL) {
@@ -2238,6 +2239,166 @@ TEST inbound_rates_are_the_byte_difference_over_the_time_between_polls(void)
     PASS();
 }
 
+#define SPEED_IPERF "tests/unit/fixtures/fake_iperf3.sh"
+#define LONG_NAME "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+#define SPEED_TUNNEL                                                                                   \
+    "tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"                                       \
+    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                             \
+    "      - id: 0000000d\n        link: \"" LINK_B "\"\n"                                             \
+    "    exclude: [\"0000000d:B\"]\n"
+
+static cJSON *speed_idle(int ms)
+{
+    int64_t end = now_ms() + ms;
+    while (now_ms() < end) {
+        cJSON *ans = NULL;
+        call_api("GET", "/api/v1/tunnels/speedtest", NULL, &ans);
+        if (ans != NULL && cJSON_IsNull(at(ans, "running"))) {
+            return ans;
+        }
+        cJSON_Delete(ans);
+        sleep_ms(30);
+    }
+    return NULL;
+}
+
+static cJSON *saved_preview(void)
+{
+    cJSON *all = NULL;
+    call_api("GET", "/api/v1/tunnels", NULL, &all);
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddItemToObject(body, "tunnel", cJSON_Duplicate(cJSON_GetArrayItem(at(all, "tunnels"), 0), true));
+    char *text = cJSON_PrintUnformatted(body);
+    cJSON *ans = NULL;
+    call_api("POST", "/api/v1/tunnels/preview", text, &ans);
+    free(text);
+    cJSON_Delete(body);
+    cJSON_Delete(all);
+    return ans;
+}
+
+static const cJSON *row_of(const cJSON *preview, const char *key)
+{
+    const cJSON *r = NULL;
+    cJSON_ArrayForEach(r, at(preview, "nodes"))
+    {
+        if (strcmp(at(r, "key")->valuestring, key) == 0) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* catches: a test started with no iperf3, or the lack not told apart from other refusals */
+TEST speedtest_without_iperf3_is_refused_as_such(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = "/nonexistent/iperf3";
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"iperf3 not found\",\"iperf3\":false}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/speedtest", NULL, &ans));
+    ASSERT(same_json(ans, "{\"iperf3\":false,\"running\":null}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: a result missing from its node row, a link in an answer, or an old result shown for a changed node */
+TEST speedtest_result_shows_on_its_node_row_until_the_node_changes(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(at(ans, "running"), "{\"tunnel\":\"a\",\"key\":\"0000000a:A\",\"phase\":\"preparing\"}"));
+    ASSERT(strstr(g_raw, "vless://") == NULL);
+    cJSON_Delete(ans);
+    ans = speed_idle(8000);
+    ASSERT(ans != NULL);
+    cJSON_Delete(ans);
+
+    cJSON *pv = saved_preview();
+    const cJSON *a = row_of(pv, "0000000a:A");
+    ASSERT(a != NULL && row_of(pv, "0000000d:B") != NULL);
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000d:B"), "speed"));
+    const cJSON *sp = at(a, "speed");
+    ASSERT(sp != NULL);
+    ASSERT_IN_RANGE(218.4, at(sp, "down")->valuedouble, 0.001);
+    ASSERT_IN_RANGE(184.2, at(sp, "up")->valuedouble, 0.001);
+    ASSERT_STR_EQ("192.0.2.10:5201", at(sp, "server")->valuestring);
+    ASSERT_STR_EQ("5201-5210", at(sp, "ports")->valuestring);
+    ASSERT(at(sp, "at")->valuedouble > 0);
+    cJSON_Delete(pv);
+
+    ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/preview",
+                            "{\"tunnel\":{\"id\":\"a\",\"device\":\"tunvless0\",\"advanced\":{\"insecure\":true},"
+                            "\"sources\":[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}}",
+                            &pv));
+    ASSERT(row_of(pv, "0000000a:A") != NULL);
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000a:A"), "speed"));
+    cJSON_Delete(pv);
+    PASS();
+}
+
+/* catches: a key longer than any node's answered as anything but a bad request */
+TEST speedtest_with_an_over_long_key_is_a_bad_request(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    ASSERT(wait_for_status("a", "up", 3000));
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:" LONG_NAME "\"}",
+                            NULL));
+    PASS();
+}
+
+/* catches: an excluded, unknown or off node measured, or a malformed request started */
+TEST speedtest_refuses_nodes_the_tunnel_does_not_use(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL "  - id: b\n    device: tunvless1\n    enable: false\n    sources:\n"
+                                 "      - id: 0000000b\n        link: \"" LINK_B "\"\n",
+                    0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000d:B\"}", &ans));
+    ASSERT_STR_EQ("the node is excluded", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:Z\"}", NULL));
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"zz\",\"key\":\"0000000a:A\"}", NULL));
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"b\",\"key\":\"0000000b:B\"}", &ans));
+    ASSERT_STR_EQ("the tunnel is off", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":7}", NULL));
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/speedtest", "not json", NULL));
+    PASS();
+}
+
+/* catches: two tests at once, a cancel that leaves the test running, or a cancelled test's result kept */
+TEST speedtest_runs_one_at_a_time_and_cancels(void)
+{
+    ASSERT(hx_start(SPEED_TUNNEL, 0) != NULL);
+    g_hx->ctx.iperf3 = SPEED_IPERF;
+    setenv("FAKE_IPERF_MODE", "hang", 1);
+    ASSERT(wait_for_status("a", "up", 3000));
+    ASSERT_EQ(202, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"a\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT_STR_EQ("a speed test is already running", at(ans, "error")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("DELETE", "/api/v1/tunnels/speedtest", NULL, NULL));
+    ans = speed_idle(8000);
+    unsetenv("FAKE_IPERF_MODE");
+    ASSERT(ans != NULL);
+    cJSON_Delete(ans);
+    cJSON *pv = saved_preview();
+    ASSERT_EQ(NULL, at(row_of(pv, "0000000a:A"), "speed"));
+    cJSON_Delete(pv);
+    PASS();
+}
+
 SUITE(tunnels_api)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -2300,6 +2461,11 @@ SUITE(tunnels_api)
     RUN_TEST(inbound_rates_are_the_byte_difference_over_the_time_between_polls);
     RUN_TEST(router_only_for_opkg);
     RUN_TEST(router_policies_are_echoed_shown_and_refused_off_opkg);
+    RUN_TEST(speedtest_without_iperf3_is_refused_as_such);
+    RUN_TEST(speedtest_result_shows_on_its_node_row_until_the_node_changes);
+    RUN_TEST(speedtest_refuses_nodes_the_tunnel_does_not_use);
+    RUN_TEST(speedtest_with_an_over_long_key_is_a_bad_request);
+    RUN_TEST(speedtest_runs_one_at_a_time_and_cancels);
 }
 
 GREATEST_MAIN_DEFS();

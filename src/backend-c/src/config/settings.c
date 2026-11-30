@@ -68,6 +68,8 @@ const firc_setting_t firc_settings[] = {
     {"app.autolist.recheckInterval", FIRC_SK_SEC, LIVE, AT(autolist.recheck_interval), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.checkInterface", FIRC_SK_STRING, LIVE, AT(autolist.check_iface), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.mode", FIRC_SK_STRING, LIVE, AT(autolist.mode), 0, FIRC_APPLY_AUTOLIST},
+    {"app.speedtest.host", FIRC_SK_STRING, LIVE, AT(speedtest.host), 0, FIRC_APPLY_NONE},
+    {"app.speedtest.ports", FIRC_SK_STRING, LIVE, AT(speedtest.ports), 0, FIRC_APPLY_NONE},
 };
 _Static_assert(sizeof(firc_settings) / sizeof(firc_settings[0]) == FIRC_SETTINGS_COUNT,
                "FIRC_SETTINGS_COUNT is the number of rows");
@@ -266,6 +268,59 @@ bool firc_check_url_ok(const char *u)
         if (*p <= 0x20 || *p == 0x7f) { return false; }
     }
     return true;
+}
+
+bool firc_iperf_host_ok(const char *h)
+{
+    size_t n = h != NULL ? strlen(h) : 0;
+    if (n == 0 || n > 253) { return false; }
+    struct in_addr a4;
+    if (strspn(h, "0123456789.") == n) { return inet_pton(AF_INET, h, &a4) == 1; }
+    size_t label = 0;
+    for (size_t i = 0; i <= n; i++) {
+        char ch = h[i];
+        if (ch == '.' || ch == '\0') {
+            if (label == 0 || label > 63 || h[i - 1] == '-') { return false; }
+            label = 0;
+            continue;
+        }
+        bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+        if (!alnum && (ch != '-' || label == 0)) { return false; }
+        label++;
+    }
+    return true;
+}
+
+static bool parse_port(const char **p, uint16_t *out)
+{
+    const char *s = *p;
+    unsigned long v = 0;
+    while (*s >= '0' && *s <= '9' && v <= 65535) {
+        v = v * 10 + (unsigned long)(*s - '0');
+        s++;
+    }
+    if (s == *p || v == 0 || v > 65535) {
+        return false;
+    }
+    *out = (uint16_t)v;
+    *p = s;
+    return true;
+}
+
+bool firc_iperf_ports_parse(const char *text, uint16_t *first, uint16_t *last)
+{
+    const char *s = text;
+    if (s == NULL || !parse_port(&s, first)) {
+        return false;
+    }
+    *last = *first;
+    if (*s == '-') {
+        s++;
+        if (!parse_port(&s, last)) {
+            return false;
+        }
+    }
+    return *s == 0 && *first <= *last && *last - *first < 64;
 }
 
 firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,

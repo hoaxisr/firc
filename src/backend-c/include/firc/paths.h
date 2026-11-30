@@ -115,6 +115,9 @@
 
 #endif
 
+#ifndef FIRC_IPERF3_BINS
+#define FIRC_IPERF3_BINS "/opt/bin/iperf3", "/usr/bin/iperf3"
+#endif
 #ifndef FIRC_CONFIG_PATH
 #define FIRC_CONFIG_PATH FIRC_APP_CONF_DIR "/firc.conf"
 #endif

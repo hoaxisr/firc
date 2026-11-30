@@ -45,7 +45,14 @@
       {row.label()}
       {#if pending}<span class="pending">{t("waits for a restart")}</span>{/if}
     </div>
-    <div class="hint">{hint}</div>
+    <div class="hint">
+      {hint}
+      {#if row.fields[0].key === "app.speedtest.host"}
+        <a href="https://iperf3serverlist.net" target="_blank" rel="noreferrer"
+          >iperf3serverlist.net</a
+        >
+      {/if}
+    </div>
   </div>
   <div class="controls">
     {#each row.fields as field, i (field.key)}

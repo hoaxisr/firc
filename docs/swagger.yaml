@@ -195,6 +195,8 @@ definitions:
           app.autolist.recheck: false
           app.autolist.recheckInterval: 21600
           app.autolist.checkInterface: ""
+          app.speedtest.host: iperf3-vie-at.alwyzon.net
+          app.speedtest.ports: 5201-5210
         type: object
       classes:
         additionalProperties:
@@ -2381,6 +2383,72 @@ definitions:
       source:
         example: Provider
         type: string
+      speed:
+        $ref: '#/definitions/types.TunnelSpeed'
+    type: object
+  types.TunnelSpeed:
+    description: 'The node''s last iperf3 test, in memory only (the last 32); shown while the node''s link and the tunnel''s dialling options are as measured'
+    properties:
+      at:
+        example: 1764400000
+        type: integer
+      down:
+        description: 'Mbit/s; null when it failed'
+        example: 218.4
+        type: number
+      downWhy:
+        description: 'Why the download failed; "busy" when every port was busy'
+        example: ""
+        type: string
+      ports:
+        description: 'The ports tried, app.speedtest.ports'
+        example: 5201-5210
+        type: string
+      server:
+        description: 'host:port, the port that answered'
+        example: iperf3-vie-at.alwyzon.net:5203
+        type: string
+      up:
+        description: 'Mbit/s; null when it failed'
+        example: 184.2
+        type: number
+      upWhy:
+        example: busy
+        type: string
+    type: object
+  types.TunnelSpeedReq:
+    properties:
+      id:
+        example: main
+        type: string
+      key:
+        example: 0000000a:NL-1
+        type: string
+    required:
+    - id
+    - key
+    type: object
+  types.TunnelSpeedState:
+    properties:
+      iperf3:
+        description: 'iperf3 was found in /opt/bin or /usr/bin'
+        example: true
+        type: boolean
+      running:
+        description: 'The test in flight; null when none runs'
+        properties:
+          key:
+            type: string
+          phase:
+            enum:
+            - preparing
+            - download
+            - upload
+            - finishing
+            type: string
+          tunnel:
+            type: string
+        type: object
     type: object
   types.TunnelPreviewRes:
     properties:
@@ -4323,6 +4391,79 @@ paths:
           schema:
             $ref: '#/definitions/types.TunnelProbeProgressRes'
       summary: 'Progress of the running probe'
+      tags:
+      - tunnels
+  /api/v1/tunnels/speedtest:
+    get:
+      description: 'Whether iperf3 is found, and the test in flight'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+      summary: 'State of the node speed test'
+      tags:
+      - tunnels
+    post:
+      consumes:
+      - application/json
+      description: >-
+        Measures one node with iperf3 against app.speedtest.host, 10 s download then 10 s upload, a busy port moving on
+        to the next of app.speedtest.ports, through a
+        tunvless of its own on fircspeed0 that iperf3 is bound to; a server name is resolved through the node (DNS over
+        TCP to 1.1.1.1, then 8.8.8.8); one test at a time; the result shows on the node's row in /tunnels/preview.
+      parameters:
+      - description: 'Request body'
+        in: body
+        name: json
+        required: true
+        schema:
+          $ref: '#/definitions/types.TunnelSpeedReq'
+      produces:
+      - application/json
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+        "400":
+          description: 'Bad Request -- id or key not a string, or the key over 191 bytes'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- no saved tunnel with this id, or no node with this key'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: >-
+            Conflict -- a test runs or the last one is still stopping, iperf3 is not found ("iperf3": false),
+            app.speedtest.host and ports name no server, the tunnel is off or its uplink down, or the node is excluded
+            or not used
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- out of memory, or the test tunnel did not start'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Measure a node''s speed'
+      tags:
+      - tunnels
+    delete:
+      description: 'Cancels the running test and keeps nothing of it; nothing when none runs'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.TunnelSpeedState'
+      summary: 'Cancel the speed test'
       tags:
       - tunnels
   /api/v1/tunnels/{id}/refresh:

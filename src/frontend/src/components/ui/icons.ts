@@ -77,6 +77,7 @@ export { default as ArrowDownUp } from "@lucide/svelte/icons/arrow-down-up";
 export { default as Calendar } from "@lucide/svelte/icons/calendar-clock";
 export { default as RotateCcw } from "@lucide/svelte/icons/rotate-ccw";
 export { default as Activity } from "@lucide/svelte/icons/activity";
+export { default as Gauge } from "@lucide/svelte/icons/gauge";
 export { default as SortByLatency } from "@lucide/svelte/icons/arrow-down-wide-narrow";
 export { default as SortBySource } from "@lucide/svelte/icons/list-restart";
 export { default as SinkExcluded } from "@lucide/svelte/icons/list-end";

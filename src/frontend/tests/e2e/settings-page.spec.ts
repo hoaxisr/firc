@@ -499,7 +499,7 @@ for (const locale of ["ru", "en"]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(page.locator('[data-section="pool"] header .whole')).toBeVisible();
       expect(await lineCounts(page.locator("section.panel header .title"))).toEqual([
-        1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
       ]);
       const clear = await page.locator("section.panel header:has(.whole)").evaluateAll((els) =>
         els.map((h) => {
@@ -554,3 +554,36 @@ for (const width of [360, 390]) {
     expect(await lineCounts(marks)).toEqual([1, 1]);
   });
 }
+
+// Catches the iperf3 server row missing, host and ports split or not saved together, or no server list link.
+test("the iperf3 server is typed in as host and port, next to a server list", async ({ page }) => {
+  const puts: unknown[] = [];
+  await openSettings(page, async (r) => {
+    if (r.request().method() === "PUT") {
+      const body = r.request().postDataJSON();
+      puts.push(body);
+      return r.fulfill({ json: { applied: Object.keys(body.settings), pendingRestart: [] } });
+    }
+    return r.fulfill({ json: answer() });
+  });
+  const section = page.locator('[data-section="speedtest"]');
+  await expect(section.getByRole("link", { name: "iperf3serverlist.net" })).toHaveAttribute(
+    "href",
+    "https://iperf3serverlist.net",
+  );
+  await expect(section).toContainText("5201-5210");
+  const host = section.getByRole("textbox", { name: "iperf3 server", exact: true });
+  await expect(host).toHaveValue("iperf3-vie-at.alwyzon.net");
+  const ports = section.getByRole("textbox", { name: "iperf3 server ports" });
+  expect((await host.boundingBox())!.y).toBe((await ports.boundingBox())!.y);
+  await host.fill("192.168.1.10");
+  await ports.fill("5300-5310");
+  await page.getByRole("button", { name: "Save" }).first().click();
+  const dialog = page.getByRole("dialog");
+  if (await dialog.isVisible()) await dialog.getByRole("button", { name: /Save/ }).first().click();
+  await expect
+    .poll(() => puts)
+    .toEqual([
+      { settings: { "app.speedtest.host": "192.168.1.10", "app.speedtest.ports": "5300-5310" } },
+    ]);
+});

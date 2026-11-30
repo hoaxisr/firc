@@ -324,6 +324,24 @@ export type TunnelPreviewRow = {
   excluded: boolean;
   overCap: boolean;
   skipReason?: string;
+  speed?: TunnelSpeed;
+};
+
+export type TunnelSpeed = {
+  down: number | null;
+  up: number | null;
+  downWhy: string;
+  upWhy: string;
+  at: number;
+  server: string;
+  ports: string;
+};
+
+export type TunnelSpeedPhase = "preparing" | "download" | "upload" | "finishing";
+
+export type TunnelSpeedState = {
+  iperf3: boolean;
+  running: { tunnel: string; key: string; phase: TunnelSpeedPhase } | null;
 };
 
 export type TunnelPreview = {

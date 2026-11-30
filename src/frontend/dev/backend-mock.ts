@@ -1387,6 +1387,9 @@ app.post(`${API_BASE}/tunnels/preview`, async (c) => {
     excluded: (draft.exclude ?? []).includes(row.key),
     overCap: false,
     skipReason: "",
+    ...(SPEEDS.has(`${draft.id}|${row.key}`)
+      ? { speed: SPEEDS.get(`${draft.id}|${row.key}`) }
+      : {}),
   }));
   return c.json({
     total: rows.length,
@@ -1421,6 +1424,43 @@ app.post(`${API_BASE}/tunnels/probe`, async (c) => {
   await new Promise((resolve) => setTimeout(resolve, Math.max(500, rows.length * PROBE_STEP_MS)));
   probeRun = null;
   return c.json({ nodes: rows });
+});
+
+const SPEEDS = new Map<string, unknown>();
+let speedRun: { tunnel: string; key: string; started: number } | null = null;
+const speedState = () => {
+  const ms = speedRun ? Date.now() - speedRun.started : 0;
+  if (speedRun && ms > 6000) {
+    SPEEDS.set(`${speedRun.tunnel}|${speedRun.key}`, {
+      down: 218.4,
+      up: 184.2,
+      downWhy: "",
+      upWhy: "",
+      at: Math.floor(Date.now() / 1000),
+      server: `${SAVED["app.speedtest.host"]}:5201`,
+      ports: SAVED["app.speedtest.ports"],
+    });
+    speedRun = null;
+  }
+  const phase = (["preparing", "download", "upload"] as const)[Math.min(2, Math.floor(ms / 2000))];
+  return {
+    iperf3: true,
+    running: speedRun ? { tunnel: speedRun.tunnel, key: speedRun.key, phase } : null,
+  };
+};
+
+app.get(`${API_BASE}/tunnels/speedtest`, (c) => c.json(speedState()));
+
+app.post(`${API_BASE}/tunnels/speedtest`, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (speedState().running) return c.json({ error: "a speed test is already running" }, 409);
+  speedRun = { tunnel: String(body?.id), key: String(body?.key), started: Date.now() };
+  return c.json(speedState(), 202);
+});
+
+app.delete(`${API_BASE}/tunnels/speedtest`, (c) => {
+  speedRun = null;
+  return c.json(speedState());
 });
 
 app.post(`${API_BASE}/tunnels/:id/refresh`, (c) => {
@@ -1608,6 +1648,8 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.autolist.recheck": false,
   "app.autolist.recheckInterval": 21600,
   "app.autolist.checkInterface": "",
+  "app.speedtest.host": "iperf3-vie-at.alwyzon.net",
+  "app.speedtest.ports": "5201-5210",
 };
 const SETTINGS_LIVE = new Set([
   "app.dnsProxy.upstream.address",
@@ -1630,6 +1672,8 @@ const SETTINGS_LIVE = new Set([
   "app.autolist.recheck",
   "app.autolist.recheckInterval",
   "app.autolist.checkInterface",
+  "app.speedtest.host",
+  "app.speedtest.ports",
 ]);
 let SAVED: Record<string, unknown> = structuredClone(SETTINGS_DEFAULTS);
 let RUNNING: Record<string, unknown> = structuredClone(SETTINGS_DEFAULTS);

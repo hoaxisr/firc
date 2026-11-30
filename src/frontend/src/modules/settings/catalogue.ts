@@ -469,6 +469,31 @@ export const SECTIONS: Section[] = [
     ],
   },
   {
+    id: "speedtest",
+    title: () => t("Speed test"),
+    rows: [
+      row(
+        () => t("iperf3 server"),
+        () =>
+          t(
+            "Every node's speed test on the Tunnels tab runs against this server, on a port or a range like 5201-5210. Pick one near you:",
+          ),
+        [
+          {
+            key: "app.speedtest.host",
+            label: () => t("iperf3 server"),
+            control: { kind: "text", width: "12rem" },
+          },
+          {
+            key: "app.speedtest.ports",
+            label: () => t("iperf3 server ports"),
+            control: { kind: "text", width: "7rem" },
+          },
+        ],
+      ),
+    ],
+  },
+  {
     id: "webui",
     title: () => t("WebUI"),
     rows: [
