@@ -472,6 +472,128 @@ static int ff_p256_redraws_a_refused_scalar(void) {
     return bad;
 }
 
+static int chrome_sigalgs_lead_with_grease_and_mldsa(void) {
+    static const unsigned want[] = { 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401,
+                                     0x0503, 0x0805, 0x0501, 0x0806, 0x0601 };
+    int bad = 0, apart = 0;
+    for (uint64_t seed = 1; seed <= 256; seed++) {
+        unsigned char h[4096];
+        size_t n = build_seeded(&CFG_PQ, "aes", seed, h, sizeof h);
+        struct extv e = n ? find_ext(h, n, 0x000D) : (struct extv){ NULL, 0, 0 };
+        struct extv g = n ? find_ext(h, n, 0x000A) : (struct extv){ NULL, 0, 0 };
+        if (e.count != 1 || e.n != 2 + 2 * 12 || e.p[0] != 0 || e.p[1] != 24 || g.n < 4) { bad++; continue; }
+        unsigned lead = (unsigned)e.p[2] << 8 | e.p[3];
+        bad += !is_grease(lead);
+        for (size_t i = 0; i < 11; i++) bad += ((unsigned)e.p[4 + 2 * i] << 8 | e.p[5 + 2 * i]) != want[i];
+        apart += lead != ((unsigned)g.p[2] << 8 | g.p[3]);
+    }
+    return verdict(!bad && apart > 128, "Chrome signature_algorithms: own GREASE, ML-DSA, then eight");
+}
+
+static int chrome_ech_grease_sizes_as_chrome(void) {
+    int seen[4] = { 0 }, bad = 0;
+    for (uint64_t seed = 1; seed <= 256; seed++) {
+        unsigned char h[4096];
+        size_t n = build_seeded(&CFG_PQ, "aes", seed, h, sizeof h);
+        struct extv e = n ? find_ext(h, n, 0xFE0D) : (struct extv){ NULL, 0, 0 };
+        if (e.count != 1 || e.n < 42) { bad++; continue; }
+        size_t pl = (size_t)e.p[40] << 8 | e.p[41];
+        if (e.n != 42 + pl || pl < 144 || pl > 240 || (pl - 144) % 32) { bad++; continue; }
+        seen[(pl - 144) / 32]++;
+    }
+    return verdict(!bad && seen[0] && seen[1] && seen[2] && seen[3],
+                   "Chrome ECH GREASE payload: 144, 176, 208 or 240 bytes");
+}
+
+static int chrome_ech_grease_aead_and_key_as_boringssl(void) {
+    int bad = 0;
+    for (uint64_t seed = 1; seed <= 256; seed++) {
+        for (int k = 0; k < 2; k++) {
+            unsigned char h[4096];
+            size_t n = build_seeded(&CFG_PQ, k ? "chacha" : "aes", seed, h, sizeof h);
+            struct extv e = n ? find_ext(h, n, 0xFE0D) : (struct extv){ NULL, 0, 0 };
+            if (e.count != 1 || e.n < 42) { bad++; continue; }
+            unsigned aead = (unsigned)e.p[3] << 8 | e.p[4];
+            bad += aead != (k ? 0x0003u : 0x0001u);
+            bad += (e.p[8 + 31] & 0x80) != 0;
+        }
+    }
+    return verdict(!bad, "Chrome ECH GREASE: AEAD by AES hardware, enc an X25519 key");
+}
+
+static int cmp_u16(const void *a, const void *b) {
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void ja4_hash(const unsigned *v, size_t n, const unsigned *tail, size_t tn, char out[13]) {
+    char text[1024];
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) k += (size_t)snprintf(text + k, sizeof text - k, "%s%04x", i ? "," : "", v[i]);
+    if (tail) {
+        k += (size_t)snprintf(text + k, sizeof text - k, "_");
+        for (size_t i = 0; i < tn; i++) k += (size_t)snprintf(text + k, sizeof text - k, "%s%04x", i ? "," : "", tail[i]);
+    }
+    unsigned char d[32];
+    sc_hash(SC_SHA256, text, k, d);
+    for (int i = 0; i < 6; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
+}
+
+static void ja4_of(const unsigned char *h, size_t n, char out[40]) {
+    unsigned c[64], e[64], sg[64], all[64];
+    size_t cn = 0, en = 0, sn = 0, an = suites_of(h, all, 64);
+    for (size_t i = 0; i < an; i++) if (!is_grease(all[i])) c[cn++] = all[i];
+    unsigned t[64];
+    size_t tk = ext_types(h, n, t, 64), ecount = 0;
+    int sni = 0;
+    for (size_t i = 0; i < tk; i++) {
+        if (is_grease(t[i])) continue;
+        ecount++;
+        if (t[i] == 0x0000) sni = 1;
+        if (t[i] != 0x0000 && t[i] != 0x0010) e[en++] = t[i];
+    }
+    struct extv s = find_ext(h, n, 0x000D);
+    for (size_t i = 2; s.count == 1 && i + 1 < s.n; i += 2) {
+        unsigned v = (unsigned)s.p[i] << 8 | s.p[i + 1];
+        if (!is_grease(v)) sg[sn++] = v;
+    }
+    struct extv a = find_ext(h, n, 0x0010);
+    char al[3] = "00";
+    if (a.count == 1 && a.n > 3 && a.p[2]) { al[0] = (char)a.p[3]; al[1] = (char)a.p[3 + a.p[2] - 1]; }
+    qsort(c, cn, sizeof c[0], cmp_u16);
+    qsort(e, en, sizeof e[0], cmp_u16);
+    char hb[13], hc[13];
+    ja4_hash(c, cn, NULL, 0, hb);
+    ja4_hash(e, en, sg, sn, hc);
+    snprintf(out, 40, "t13%c%02zu%02zu%s_%s_%s", sni ? 'd' : 'i', cn, ecount, al, hb, hc);
+}
+
+static int chrome_ja4_is_the_references(void) {
+    int bad = 0;
+    for (uint64_t seed = 1; seed <= 64; seed++) {
+        unsigned char h[4096];
+        char j[40] = "";
+        size_t n = build_seeded(&CFG_PQ, "aes", seed, h, sizeof h);
+        if (n) ja4_of(h, n, j);
+        bad += strcmp(j, "t13d1517h2_8daaf6152771_cb7bf5808d99") != 0;
+    }
+    return verdict(!bad, "Chrome JA4 t13d1517h2_8daaf6152771_cb7bf5808d99");
+}
+
+static int chrome_offers_trust_anchors_as_captured(void) {
+    static const char want[] =
+        "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582"
+        "df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a"
+        "648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d"
+        "011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d67909"
+        "0804d679090a04d679090b04d679090c04d679090d04d679090f";
+    unsigned char h[4096], f[4096];
+    size_t n = build_cfg(&CFG_PQ, "aes", h, sizeof h);
+    size_t fn = build_cfg(&CFG_FF, "aes", f, sizeof f);
+    return verdict(n && body_is(find_ext(h, n, 0xCA34), want) && fn && find_ext(f, fn, 0xCA34).count == 0,
+                   "Chrome trust_anchors as captured, Firefox none");
+}
+
 static void emit(const char *name, const unsigned char *b, size_t n) {
     printf("static const char %s[] =\n    \"", name);
     for (size_t i = 0; i < n; i++) {
@@ -501,7 +623,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "--raw-pq")) {           /* for tests/hello-diff.py (uTLS) */
-        size_t n = build_cfg(&CFG_PQ, "aes", a, sizeof(a));
+        size_t n = argc > 3 ? build_seeded(&CFG_PQ, "aes", strtoull(argv[3], NULL, 10), a, sizeof(a))
+                            : build_cfg(&CFG_PQ, "aes", a, sizeof(a));
         FILE *f = fopen(argv[2], "wb");
         if (!n || !f) return 2;
         fwrite(a, 1, n, f);
@@ -619,6 +742,11 @@ int main(int argc, char **argv) {
     fails += fp_of_reads_firefox_in_any_case();
     fails += ff_carrier_offers_http11_alone();
     fails += ff_p256_redraws_a_refused_scalar();
+    fails += chrome_offers_trust_anchors_as_captured();
+    fails += chrome_sigalgs_lead_with_grease_and_mldsa();
+    fails += chrome_ech_grease_sizes_as_chrome();
+    fails += chrome_ech_grease_aead_and_key_as_boringssl();
+    fails += chrome_ja4_is_the_references();
     printf("\n%s\n", fails ? "SOME CHECKS FAILED" : "all checks passed");
     return fails ? 1 : 0;
 }

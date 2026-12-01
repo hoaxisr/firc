@@ -149,6 +149,7 @@ struct plan {
     int no_cv;            /* send Certificate and NO CertificateVerify */
     int cv_bad_sig;       /* corrupt a signature byte */
     int cv_bad_alg;       /* sign with a scheme we did not offer (rsa_pkcs1_sha256) */
+    int cv_mldsa;
     /* reality_ok: a Reality temporary certificate with a real HMAC-SHA512 signature over the
      * authkey (the only way to a SUCCESSFUL Reality in this test). upg: after the handshake the
      * server carries data too: traffic keys, the Upgrade request, a 101 answer with the first
@@ -554,7 +555,7 @@ static size_t cv_msg(const struct leaf *l, const unsigned char thash[HLEN],
     /* 0x0403 is ecdsa_secp256r1_sha256, which our signature_algorithms lists. 0x0401 is
      * rsa_pkcs1_sha256, which TLS 1.3 forbids for CertificateVerify, and we do not offer it: a
      * server choosing it must get its own reason, not "bad signature". */
-    out[n++] = 0x04; out[n++] = pl->cv_bad_alg ? 0x01 : 0x03;
+    out[n++] = pl->cv_mldsa ? 0x09 : 0x04; out[n++] = pl->cv_mldsa ? 0x05 : pl->cv_bad_alg ? 0x01 : 0x03;
     out[n++] = (unsigned char)(sig_n >> 8);
     out[n++] = (unsigned char)sig_n;
     memcpy(out + n, sig, sig_n); n += sig_n;
@@ -3074,17 +3075,19 @@ int main(void) {
             { .name = "tls: the compressed certificate sent twice refused", .chain = LEAF_OK, .compress = 2, .cert_twice = 1 },
             /* Catches a second CertificateVerify skipped in silence. */
             { .name = "tls: CertificateVerify sent twice refused", .chain = LEAF_OK, .cv_twice = 1 },
+            { .name = "tls: an ML-DSA signature refused by name", .chain = LEAF_OK, .cv_mldsa = 1 },
         };
         /* The ALPN case MUST NOT run on tcp. tcp asks for no ALPN at all (transport.c: tr_tcp
          * has alpn = NULL), so the "server did not choose h2" check is not made there, and on tcp
          * this case would silently pass as a success. */
-        static const char *tls_type[] = { "tcp", "grpc", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp" };
+        static const char *tls_type[] = { "tcp", "grpc", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp", "tcp" };
         static const int tls_want[] = {
             0, TR_ENOH2, TLS13_ECERT, TLS13_ECERT,
             TLS13_ECERT, TLS13_ECERT, TLS13_ECERT,
             0, TLS13_ECERT, TLS13_ECERT, TLS13_ECERT, TLS13_ECERT,
             0, 0, TLS13_ECERT,
             TLS13_ECERT, TLS13_ECERT, TLS13_ECERT, TLS13_ECERT, TLS13_ECERT, TLS13_ECERT,
+            TLS13_ECERT,
         };
         /* Each needle is the END of its reason in certverify.c or tls13.c, so a reason cut short
          * (g_verify_reason in tls13.c is 96 bytes) fails the check. */
@@ -3108,6 +3111,7 @@ int main(void) {
             "the server sent its certificate twice",
             "the server sent its certificate twice",
             "the server sent CertificateVerify twice",
+            "ML-DSA, which this client offers but cannot verify",
         };
         for (size_t i = 0; i < sizeof(tls_plans) / sizeof(*tls_plans); i++) {
             struct vless_node tn;

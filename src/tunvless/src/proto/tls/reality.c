@@ -217,13 +217,14 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
      *
      * Values are 0x0a0a + n*0x1010, sixteen of them from 0x0a0a to 0xfafa. The two extension
      * types must differ: equal ones would repeat an extension, which TLS forbids. */
-    unsigned char gr[5];
+    unsigned char gr[6];
     if (fill_random(gr, sizeof(gr)) != 0) return REALITY_ECRYPTO;
     unsigned g_cipher  = 0x0A0Au + (unsigned)(gr[0] & 15) * 0x1010u;
     unsigned g_group   = 0x0A0Au + (unsigned)(gr[1] & 15) * 0x1010u;
     unsigned g_version = 0x0A0Au + (unsigned)(gr[2] & 15) * 0x1010u;
     unsigned g_ext_a   = 0x0A0Au + (unsigned)(gr[3] & 15) * 0x1010u;
     unsigned g_ext_b   = 0x0A0Au + (unsigned)((gr[4] & 15) ^ (((gr[4] & 15) == (gr[3] & 15)) ? 1 : 0)) * 0x1010u;
+    unsigned g_sigs    = 0x0A0Au + (unsigned)(gr[5] & 15) * 0x1010u;
 
     /* Chrome's cipher suites in Chrome's order, GREASE first; checked against a capture. The
      * server picks: Go's crypto/tls takes the first suite of ITS preference order
@@ -278,8 +279,8 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
     size_t pn = 0;
 
     unsigned char b_pq[REALITY_MLKEM_SHARE];
-    unsigned char b_sni[300], b_alpn[16], b_cc[1 + 2 * 32], b_ech[220], b_alps[8], b_reneg[1];
-    unsigned char b_ocsp[5], b_vers[8], b_sigs[20], b_grp[12], b_pskm[2];
+    unsigned char b_sni[300], b_alpn[16], b_cc[1 + 2 * 32], b_ech[282], b_alps[8], b_reneg[1];
+    unsigned char b_ocsp[5], b_vers[8], b_sigs[26], b_grp[12], b_pskm[2];
     unsigned char b_ks[64 + REALITY_MLKEM_SHARE];
     unsigned char b_ecpf[2], b_last[1];
 
@@ -310,36 +311,32 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
      *
      * Chrome without an ECH config sends exactly this: a well-formed extension filled with
      * random bytes (GREASE-ECH in uTLS). Real ECH has nothing to negotiate here; what matters
-     * is the same shape and size, or the Hello stands out by one missing 218-byte extension.
+     * is the same shape and size, or the Hello stands out by one missing extension.
      * (Real ECH for security=tls wraps the finished Hello instead, see ech.h.)
      *
-     * Layout: type(1)=0 outer, kdf(2)=HKDF-SHA256, aead(2)=AES-128-GCM, config id(1),
-     * enc length(2)=32 and enc, payload length(2)=176 and payload:
-     * 1+2+2+1+2+32+2+176 = 218 bytes, as in the reference. */
+     * Layout: type(1)=0 outer, kdf(2)=HKDF-SHA256, aead(2), config id(1),
+     * enc length(2)=32 and enc, payload length(2) and payload. */
     {
-        unsigned char noise[209];
+        unsigned char noise[1 + 240 + 1], epriv[32], epub[32];
         if (fill_random(noise, sizeof(noise)) != 0) return REALITY_ECRYPTO;
-        /* A carrier fills exactly the 176 bytes that become the ECH payload. It does so HERE,
-         * not after assembly: the padding is part of the bytes session_id later signs, and
-         * `noise + 33` is literally the future payload, not an offset computed by hand. */
-        if (car && car->fill_ech &&
-            car->fill_ech(car->ctx, noise + 33, 176, st->shared) != 0)
-            return REALITY_ECRYPTO;
+        int krc = x25519_keypair(epriv, epub);
+        sc_wipe(epriv, sizeof epriv);
+        if (krc != 0) return REALITY_ECRYPTO;
+        unsigned pay = 144 + 32u * (noise[sizeof(noise) - 1] & 3);
         struct buf eb = { b_ech, 0, sizeof(b_ech) };
         put8(&eb, 0x00);
         put16(&eb, 0x0001);
-        put16(&eb, 0x0001);
+        put16(&eb, cpu_has_aes() ? 0x0001 : 0x0003);
         put8(&eb, noise[0]);
         put16(&eb, 32);
-        put(&eb, noise + 1, 32);
-        put16(&eb, 176);
-        put(&eb, noise + 33, 176);
+        put(&eb, epub, 32);
+        put16(&eb, pay);
+        put(&eb, noise + 1, pay);
         px[pn].type = 0xFE0D; px[pn].body = b_ech; px[pn].n = eb.len; pn++;
     }
 
     /* application_settings (ALPS), new codepoint 0x44cd: a list of one "h2". */
-    if (!(car && car->no_alps)) {           /* no_alps: see reality.h */
-      struct buf ab = { b_alps, 0, sizeof(b_alps) };
+    { struct buf ab = { b_alps, 0, sizeof(b_alps) };
       put16(&ab, 3); put8(&ab, 2); put(&ab, "h2", 2);
       px[pn].type = 0x44CD; px[pn].body = b_alps; px[pn].n = ab.len; pn++; }
 
@@ -365,23 +362,19 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
 
     px[pn].type = 0x0012; px[pn].body = NULL; px[pn].n = 0; pn++;   /* signed_cert_timestamp */
 
-    /* signature_algorithms: eight, in Chrome's order. */
-    { static const unsigned sigs[] = { 0x0403, 0x0804, 0x0401, 0x0503,
-                                       0x0805, 0x0501, 0x0806, 0x0601 };
+    { static const unsigned sigs[] = { 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401,
+                                       0x0503, 0x0805, 0x0501, 0x0806, 0x0601 };
       struct buf sb = { b_sigs, 0, sizeof(b_sigs) };
-      put16(&sb, (unsigned)(sizeof(sigs) / sizeof(sigs[0])) * 2);
+      put16(&sb, (unsigned)(sizeof(sigs) / sizeof(sigs[0]) + 1) * 2);
+      put16(&sb, g_sigs);
       for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) put16(&sb, sigs[i]);
       px[pn].type = 0x000D; px[pn].body = b_sigs; px[pn].n = sb.len; pn++; }
 
     /* key_share: a GREASE group with one zero byte, then (as in current Chrome) the
      * post-quantum share, then our X25519 half. The GREASE group is the same as in
-     * supported_groups, as the browser does.
-     *
-     * With car->pq alone the post-quantum share is RANDOM bytes: no exchange runs on it, and
-     * the peer ignores it. To an observer it is indistinguishable from a real key (which looks
-     * like noise too), and it gives the Hello a browser's size (see pq in reality.h). */
+     * supported_groups, as the browser does. */
     { struct buf kb = { b_ks, 0, sizeof(b_ks) };
-      int want_pq = (car && car->pq) || cfg->pq;
+      int want_pq = cfg->pq;
       unsigned body = 2 + 2 + 1;                       /* GREASE */
       if (want_pq) body += 2 + 2 + REALITY_MLKEM_SHARE;
       body += 2 + 2 + 32;                              /* x25519 */
@@ -389,7 +382,7 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
       put16(&kb, g_group); put16(&kb, 1); put8(&kb, 0);
       if (want_pq) {
           put16(&kb, REALITY_GROUP_MLKEM); put16(&kb, REALITY_MLKEM_SHARE);
-          if (cfg->pq) {
+          {
               /* The real hybrid: an ML-KEM-768 key (1184) and the same X25519 half as the
                * separate X25519 share below (BoringSSL and Go use one ephemeral key for both).
                * Field order per draft-ietf-tls-ecdhe-mlkem: ML-KEM first. The seed (d‖z) comes
@@ -402,7 +395,7 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
               if (krc) return REALITY_ECRYPTO;
               memcpy(b_pq + SC_MLKEM768_EK, st->pub, 32);
               st->pq = 1;
-          } else if (fill_random(b_pq, REALITY_MLKEM_SHARE) != 0) return REALITY_ECRYPTO;
+          }
           put(&kb, b_pq, REALITY_MLKEM_SHARE);
       }
       put16(&kb, 0x001D); put16(&kb, 32); put(&kb, st->pub, 32);
@@ -411,7 +404,7 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
     /* supported_groups: GREASE, post-quantum (if offered), X25519, secp256r1, secp384r1: exactly
      * Chrome's set. Browsers offer no FFDHE groups (0x0100..0x0104). */
     { struct buf gb = { b_grp, 0, sizeof(b_grp) };
-      int want_pq = (car && car->pq) || cfg->pq;
+      int want_pq = cfg->pq;
       put16(&gb, want_pq ? 10 : 8);
       put16(&gb, g_group);
       if (want_pq) put16(&gb, REALITY_GROUP_MLKEM);
@@ -423,6 +416,26 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
 
     b_ecpf[0] = 1; b_ecpf[1] = 0;
     px[pn].type = 0x000B; px[pn].body = b_ecpf; px[pn].n = 2; pn++;  /* ec_point_formats */
+
+    static const unsigned char tanch[] = {
+        0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13,
+        0x02, 0x06, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13,
+        0x02, 0x0e, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f, 0x05, 0x82, 0xdf, 0x13,
+        0x02, 0x12, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x13, 0x05, 0x82, 0xdf, 0x13,
+        0x02, 0x14, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07, 0x08,
+        0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08, 0x08, 0x83, 0x9a, 0x64,
+        0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d,
+        0x01, 0x0a, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08,
+        0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64,
+        0x8c, 0x9b, 0x2d, 0x01, 0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d,
+        0x01, 0x12, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13, 0x04,
+        0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09, 0x04, 0x04, 0xd6, 0x79,
+        0x09, 0x05, 0x04, 0xd6, 0x79, 0x09, 0x06, 0x04, 0xd6, 0x79, 0x09, 0x07,
+        0x04, 0xd6, 0x79, 0x09, 0x08, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6,
+        0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c, 0x04, 0xd6, 0x79, 0x09,
+        0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
+    };
+    px[pn].type = 0xCA34; px[pn].body = tanch; px[pn].n = sizeof(tanch); pn++;
 
     /* Last: the second GREASE extension, with one zero byte. */
     b_last[0] = 0;
@@ -515,8 +528,6 @@ static int firefox_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg
     ext(b, 0x001B, cc, cert_algs_body(cc, sizeof cc, REALITY_FP_FIREFOX));
     {
         if (fill_random(noise, sizeof noise) != 0) return REALITY_ECRYPTO;
-        if (car && car->fill_ech && car->fill_ech(car->ctx, noise + 33, 239, st->shared) != 0)
-            return REALITY_ECRYPTO;
         struct buf eb = { ech, 0, sizeof ech };
         put8(&eb, 0x00);
         put16(&eb, 0x0001);
@@ -550,12 +561,8 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     }
 
     st->pq = 0;
-    if (car && car->priv) {
-        memcpy(st->priv, car->priv, 32);
-        memcpy(st->pub, car->pub, 32);
-    } else if (x25519_keypair(st->priv, st->pub) != 0) return REALITY_ECRYPTO;
-    /* The secret shared with the server's STATIC key serves only the authenticator (or a
-     * carrier's callbacks). Plain TLS has none: there is only the ephemeral exchange with the
+    if (x25519_keypair(st->priv, st->pub) != 0) return REALITY_ECRYPTO;
+    /* The secret shared with the server's STATIC key serves only the authenticator. Plain TLS has none: there is only the ephemeral exchange with the
      * server's key_share, which tls13.c computes from ServerHello. */
     if (!cfg->plain && x25519_shared(st->priv, pbk, st->shared) != 0) return REALITY_ECRYPTO;
 
@@ -666,16 +673,6 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         if (aad_n > sizeof(aad)) return REALITY_ETOOBIG;
         memcpy(aad, raw, aad_n);
         memset(aad + (4 + 2 + 32 + 1), 0, 32);
-
-        /* A carrier signs the same bytes its own way: the handshake message with session_id
-         * zeroed, exactly what the peer checks against. The Reality authenticator is then not
-         * computed at all: its place is taken. */
-        if (car && car->fill_sid) {
-            if (car->fill_sid(car->ctx, sid_at, aad, aad_n, st->shared) != 0)
-                return REALITY_ECRYPTO;
-            memcpy(st->session_id, sid_at, 32);
-            return 0;
-        }
 
         /* The key goes to st rather than a local: the server signs its certificate with it,
          * and checking that signature is the only way it proves itself to us (tls13.c). */

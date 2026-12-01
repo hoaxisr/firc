@@ -60,6 +60,60 @@ def describe(exts):
             out['%s#%d' % (t, i)] = (len(d), x)
     return out
 
+def on_x25519(u):
+    p = 2**255 - 19
+    u = int.from_bytes(u, 'little')
+    if u >= p: return False
+    r = (u * u * u + 486662 * u * u + u) % p
+    return r == 0 or pow(r, (p - 1) // 2, p) == 1
+
+def gmask(d, start, step):
+    o = bytearray(d)
+    for k in range(start, len(d) - 1, step):
+        if grease(struct.unpack('>H', d[k:k+2])[0]): o[k:k+2] = b'GG'
+    return bytes(o)
+
+def body_key(t, d):
+    if t in ('000a', '000d'): return gmask(d, 2, 2)
+    if t == '002b': return gmask(d, 1, 2)
+    if t == '0033':
+        q, ks = 2, []
+        while q < len(d):
+            g, l = struct.unpack('>HH', d[q:q+4]); ks.append('%s:%d' % (norm(g), l)); q += 4 + l
+        return ' '.join(ks).encode()
+    if t == 'fe0d': return d[:5] + d[6:8]
+    if t == 'GREASE': return b''
+    return d
+
+def bodies(refs, ours):
+    seen, ech, bad = {}, {}, 0
+    for side, files in (('reference', refs), ('ours', ours)):
+        for f in files:
+            _, exts, order = parse(open(f, 'rb').read())
+            if order[0] != 'GREASE' or order[-1] != 'GREASE':
+                print('%s %s: GREASE not first and last' % (side, f)); bad = 1
+            for t, lst in exts.items():
+                for d in lst:
+                    seen.setdefault(t, {}).setdefault(side, set()).add(body_key(t, d))
+                    if t == 'fe0d':
+                        ech.setdefault(side, set()).add(struct.unpack('>H', d[40:42])[0])
+                        if not on_x25519(d[8:40]):
+                            print('%s %s: ECH enc is not an X25519 key' % (side, f)); bad = 1
+    for t in sorted(seen):
+        r, o = seen[t].get('reference', set()), seen[t].get('ours', set())
+        if r != o:
+            print('BODY %s: reference %d form(s), ours %d form(s), shared %d' % (t, len(r), len(o), len(r & o))); bad = 1
+    for side in ('reference', 'ours'):
+        print('ECH payload sizes %s: %s' % (side, sorted(ech.get(side, ()))))
+    if ech.get('reference') != ech.get('ours'):
+        print('ECH payload sizes DIFFER'); bad = 1
+    print('extension bodies match the reference' if not bad else 'extension bodies DIFFER')
+    return bad
+
+if sys.argv[1] == '--bodies':
+    cut = sys.argv.index('--')
+    sys.exit(bodies(sys.argv[2:cut], sys.argv[cut+1:]))
+
 a = parse(open(sys.argv[1], 'rb').read()); b = parse(open(sys.argv[2], 'rb').read())
 bad = 0
 if a[0] != b[0]: print('cipher suites DIFFER:\n ', a[0], '\n ', b[0]); bad = 1

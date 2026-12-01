@@ -209,8 +209,8 @@ static void test_path(void) {
 
 /* ---- 2. Upgrade request ------------------------------------------------------------ */
 
-#define UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
-#define CH "\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\""
+#define UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+#define CH "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""
 
 static void node0(struct tr_node *n, const char *type) {
     memset(n, 0, sizeof(*n));
@@ -337,10 +337,10 @@ static void test_request(void) {
           "Sec-Fetch-Site: same-origin\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
           "Sec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n\r\n" },
         { "edge",
-          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: " UA "Edg/149.0.0.0\r\nAccept: */*\r\n"
+          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: " UA "Edg/157.0.0.0\r\nAccept: */*\r\n"
           "Accept-Language: en-US,en;q=0.9\r\nCache-Control: no-cache\r\nConnection: Upgrade\r\n"
-          "DNT: 1\r\nPragma: no-cache\r\nSec-CH-UA: \"Microsoft Edge\";v=\"149\", \"Chromium\";v=\"149\", "
-          "\"Not)A;Brand\";v=\"24\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\n"
+          "DNT: 1\r\nPragma: no-cache\r\nSec-CH-UA: \"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"157\", "
+          "\"Chromium\";v=\"157\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\n"
           "Sec-Fetch-Dest: empty\r\nSec-Fetch-Mode: websocket\r\nSec-Fetch-Site: same-origin\r\n"
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
           "Upgrade: websocket\r\n\r\n" },

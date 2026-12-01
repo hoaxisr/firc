@@ -16,6 +16,7 @@
 #define CERTV_ECHAIN   (-72)   /* the chain does not reach a root, or the name does not match */
 #define CERTV_ESIG     (-73)   /* bad CertificateVerify signature */
 #define CERTV_EALG     (-74)   /* a CertificateVerify scheme we do not accept */
+#define CERTV_EMLDSA   (-78)
 
 /* The root store used when the caller passes NULL or "". The path is a parameter, not
  * hardcoded: trsec.c passes what roots.c picked (--ca, or the tests' bundle via g_cert_roots). */

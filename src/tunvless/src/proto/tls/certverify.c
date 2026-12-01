@@ -142,6 +142,7 @@ static int sig_alg(unsigned code, enum sc_hash *md, enum sc_sig_alg *alg) {
         case 0x0809: *md = SC_SHA256; *alg = SC_SIG_RSA_PSS; return 0;  /* rsa_pss_pss */
         case 0x080A: *md = SC_SHA384; *alg = SC_SIG_RSA_PSS; return 0;
         case 0x080B: *md = SC_SHA512; *alg = SC_SIG_RSA_PSS; return 0;
+        case 0x0904: case 0x0905: case 0x0906: return CERTV_EMLDSA;
         default: return CERTV_EALG;
     }
 }
@@ -675,6 +676,7 @@ const char *cert_verify_strerror(int rc) {
         case CERTV_ESIG:     return "bad server signature";
         case CERTV_EPIN:     return "certificate matches no pinned fingerprint (pcs/pks)";
         case CERTV_EALG:     return "server signed with an algorithm we did not offer";
+        case CERTV_EMLDSA:   return "server signed with ML-DSA, which this client offers but cannot verify";
         /* About the key, not the server: the node is alive and answers, it just did not
          * recognise us. Almost always mismatched pbk/sid or someone else's subscription. */
         case CERTV_ENOTREALITY: return "node did not accept the key (the camouflage site answered)";

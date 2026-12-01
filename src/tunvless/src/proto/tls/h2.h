@@ -98,17 +98,17 @@ struct h2 {
  * would then claim a browser from the future or from years ago, which stands out more than a
  * slightly old version. Update them with the rest of the fingerprint when the ClientHello is
  * updated. */
-#define UA_CHROME_MAJOR "149"
+#define UA_CHROME_MAJOR "157"
 #define UA_CHROME \
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
     "Chrome/" UA_CHROME_MAJOR ".0.0.0 Safari/537.36"
 #define UA_CH_CHROME \
-    "\"Google Chrome\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Not)A;Brand\";v=\"24\""
+    "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"" UA_CHROME_MAJOR \
+    "\", \"Chromium\";v=\"" UA_CHROME_MAJOR "\""
 #define UA_EDGE UA_CHROME "Edg/" UA_CHROME_MAJOR ".0.0.0"
 #define UA_CH_EDGE \
-    "\"Microsoft Edge\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Not)A;Brand\";v=\"24\""
+    "\"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"" UA_CHROME_MAJOR \
+    "\", \"Chromium\";v=\"" UA_CHROME_MAJOR "\""
 #define UA_FIREFOX \
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
 #define UA_SAFARI \

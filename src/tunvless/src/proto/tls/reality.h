@@ -94,25 +94,8 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
  * Reality server silently answering with its camouflage site.
  *
  * The Hello with car == NULL is pinned byte for byte by tests/hellofreeze.c; a field left at
- * zero does not change it.
- *
- * Callback order matters to both sides: fill_ech first (the padding is part of the signed
- * bytes), then fill_sid (it signs the whole Hello with session_id zeroed). The peer checks in
- * the same order. */
+ * zero does not change it. */
 struct reality_carrier {
-    /* A ready ephemeral pair instead of a generated one, for a caller that needs the shared
-     * secret BEFORE the Hello is built (to seal data into the ECH padding). */
-    const unsigned char *priv;      /* 32 bytes, or NULL */
-    const unsigned char *pub;       /* 32 bytes, required with priv */
-    /* Offer X25519MLKEM768 in key_share, filled with random noise instead of a key.
-     *
-     * Current Chrome's ClientHello is about 1760 bytes and goes out in TWO segments because of
-     * the 1216-byte post-quantum share. A Hello of about 540 bytes in one segment stands out by
-     * size, by segment count and by supported_groups: "Chrome that offers no post-quantum
-     * exchange" is an outdated Chrome.
-     *
-     * Only for a peer that never picks the hybrid; the VLESS client uses reality_cfg.pq. */
-    int pq;
     /* Offer ONLY http/1.1 in ALPN instead of the usual "h2, http/1.1"; used by ws and
      * httpupgrade, as Xray does (its UConn.WebsocketHandshakeContext over uTLS).
      *
@@ -121,25 +104,6 @@ struct reality_carrier {
      * closed the connection. WebSocket over HTTP/2 exists (RFC 8441), but it is a separate
      * protocol for the same result. */
     int alpn_http11;
-    /* Do not send application_settings (ALPS, 0x44cd).
-     *
-     * The extension says the client is ready to send application settings. A server that picks
-     * h2 and accepts ALPS (Google's, e.g. dns.google) then expects the client's own
-     * EncryptedExtensions with its ALPS block before the client Finished. A browser sends it,
-     * tls13.c does not, so a completed handshake ended in a fatal unexpected_message alert (10)
-     * on the first read, before any HTTP/2 frame. Cloudflare and Quad9 do not accept ALPS.
-     * Without the extension the server expects nothing. */
-    int no_alps;
-    /* Fill the ECH padding (176 bytes). NULL leaves random noise, as a browser without an ECH
-     * config sends. */
-    int (*fill_ech)(void *ctx, unsigned char *ech, size_t ech_n,
-                    const unsigned char shared[32]);
-    /* Fill the 32 bytes of session_id instead of the Reality authenticator. hs is the handshake
-     * message with session_id ALREADY ZEROED: exactly the bytes the peer can rebuild. */
-    int (*fill_sid)(void *ctx, unsigned char sid[32],
-                    const unsigned char *hs, size_t hs_n,
-                    const unsigned char shared[32]);
-    void *ctx;
 };
 
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,

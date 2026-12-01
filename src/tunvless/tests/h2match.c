@@ -370,13 +370,13 @@ static void t_go_fields_look(void) {
     check("go look: accept-encoding last", 0, strcmp(g_blk.f[18].name, "accept-encoding"));
     check("go look: gzip", 0, strcmp(g_blk.f[18].value, "gzip"));
     check("go look: sec-ch-ua", 1, gis("sec-ch-ua",
-          "\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\""));
+          "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""));
     check("go look: sec-ch-ua-mobile", 1, gis("sec-ch-ua-mobile", "?0"));
     check("go look: sec-ch-ua-platform", 1, gis("sec-ch-ua-platform", "\"Windows\""));
     check("go look: dnt", 1, gis("dnt", "1"));
     check("go look: user-agent", 1, gis("user-agent",
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/149.0.0.0 Safari/537.36"));
+          "Chrome/157.0.0.0 Safari/537.36"));
     check("go look: accept", 1, gis("accept", "*/*"));
     check("go look: sec-fetch-site", 1, gis("sec-fetch-site", "same-origin"));
     check("go look: sec-fetch-mode", 1, gis("sec-fetch-mode", "cors"));
@@ -440,12 +440,12 @@ static void t_go_default_ua(void) {
     go_req(&r);
     check("default ua: chrome look's user-agent once", 1, gis("user-agent",
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/149.0.0.0 Safari/537.36"));
+          "Chrome/157.0.0.0 Safari/537.36"));
     check("default ua: chrome, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
 }
 
 #define T_CHROME_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
-    "Chrome/149.0.0.0 Safari/537.36"
+    "Chrome/157.0.0.0 Safari/537.36"
 #define T_FIREFOX_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
 #define T_SAFARI_UA "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " \
     "(KHTML, like Gecko) Version/26.6 Safari/605.1.15"
@@ -462,9 +462,9 @@ static void t_go_fields_edge(void) {
     look_req(H2L_EDGE, NULL, 0);
     check("edge: 4 pseudo, 13 look, accept-encoding", 18, (int)g_blk.n);
     check("edge: accept-encoding last", 1, g_blk.n == 18 && !strcmp(g_blk.f[17].name, "accept-encoding"));
-    check("edge: user-agent", 1, gis("user-agent", T_CHROME_UA "Edg/149.0.0.0"));
+    check("edge: user-agent", 1, gis("user-agent", T_CHROME_UA "Edg/157.0.0.0"));
     check("edge: sec-ch-ua", 1, gis("sec-ch-ua",
-          "\"Microsoft Edge\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\""));
+          "\"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"157\", \"Chromium\";v=\"157\""));
     check("edge: sec-ch-ua-mobile", 1, gis("sec-ch-ua-mobile", "?0"));
     check("edge: sec-ch-ua-platform", 1, gis("sec-ch-ua-platform", "\"Windows\""));
     check("edge: dnt", 1, gis("dnt", "1"));
@@ -552,7 +552,7 @@ static void t_look_exact_keys(void) {
     check("exact keys chrome: dnt 0 and 1", 1, has_value("dnt", "0") && has_value("dnt", "1"));
     check("exact keys chrome: two sec-ch-ua", 2, count_named(&g_blk, "sec-ch-ua"));
     check("exact keys chrome: sec-ch-ua x and Chrome's", 1, has_value("sec-ch-ua", "x") &&
-          has_value("sec-ch-ua", "\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\""));
+          has_value("sec-ch-ua", "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""));
     check("exact keys chrome: two sec-ch-ua-platform", 2, count_named(&g_blk, "sec-ch-ua-platform"));
     check("exact keys chrome: platform Linux and Windows", 1, has_value("sec-ch-ua-platform", "\"Linux\"") &&
           has_value("sec-ch-ua-platform", "\"Windows\""));
