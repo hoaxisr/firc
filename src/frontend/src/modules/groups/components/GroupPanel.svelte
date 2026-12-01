@@ -1126,6 +1126,19 @@
   }
 
   @media (min-width: 701px) {
+    .group-header {
+      flex-wrap: wrap;
+      row-gap: 0.4rem;
+    }
+
+    .group-left {
+      flex-basis: 18rem;
+    }
+
+    .group-actions {
+      margin-left: auto;
+    }
+
     .iface-stack {
       align-items: flex-end;
       flex: 0 0 auto;
