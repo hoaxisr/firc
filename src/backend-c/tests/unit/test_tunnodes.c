@@ -115,6 +115,25 @@ TEST a_base64_list_gives_its_nodes_in_order(void)
     PASS();
 }
 
+TEST a_body_with_a_tt_node_gives_a_skipped_row(void)
+{
+    const firc_tunnel_t *t = tunnel(SUB_A, "");
+    static const char body[] = "vless://u@h.example:443?security=none#v\n"
+                               "tt://?AAECARN2cG4uZXhhbXBsZS5pbnZhbGlkBQRkZW1vBglwYXNzOndvcmQCDzE5Mi4wLjIuMTA6ODQ0MwhBezCCAXcwggEdoAMCAQICFGIfe_r_sBn-dfTXCocoofHDhbn0MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3Zwbi5leGFtcGxlLmludmFsaWQwHhcNMjYxMjAxMDAwMDAwWhcNMjcxMjAxMDAwMDAwWjAeMRwwGgYDVQQDDBN2cG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtYotayiyhTNLOcmqKNlFmbHmJH3J0i3hzamDIiHZq3ejjK3vlTmOpFiVH6sc6doy_4fcAX5mmZo098DAF6zbJaM5MDcwNQYDVR0RBC4wLIITdnBuLmV4YW1wbGUuaW52YWxpZIIVKi52cG4uZXhhbXBsZS5pbnZhbGlkMAoGCCqGSM49BAMCA0gAMEUCIEzYaoMEShLHrlUJjii2l1iJYcLKIeuTORpBn41utQOJAiEA4xcl_Mur46jE6K0cW8M_nWmeGcdozZqlQbiCxWN8hbI\n";
+    firc_tun_body_t b = {"https://a.example", 0, body, sizeof body - 1, 0};
+    ASSERT_EQ(FIRC_OK, build(t, 0, &b, 1));
+    ASSERT_EQ(1u, sendable());
+    size_t found = 0;
+    for (size_t i = 0; i < g_nodes.n; i++) {
+        if (strcmp(g_nodes.v[i].name, "TrustTunnel (vpn.example.invalid)") == 0) {
+            ASSERT_STR_EQ("TrustTunnel: not carried yet", g_nodes.v[i].skip_reason);
+            found++;
+        }
+    }
+    ASSERT_EQ(1u, found);
+    PASS();
+}
+
 TEST a_body_of_hysteria2_nodes_gives_rows(void)
 {
     const firc_tunnel_t *t = tunnel(SUB_A, "");
@@ -930,6 +949,7 @@ int main(int argc, char **argv)
     GREATEST_SET_TEARDOWN_CB(cleanup, NULL);
     RUN_TEST(a_base64_list_gives_its_nodes_in_order);
     RUN_TEST(a_body_of_hysteria2_nodes_gives_rows);
+    RUN_TEST(a_body_with_a_tt_node_gives_a_skipped_row);
     RUN_TEST(an_xray_hop_node_keeps_its_mode);
     RUN_TEST(a_clash_body_gives_its_two_nodes);
     RUN_TEST(order_pins_its_keys_first);

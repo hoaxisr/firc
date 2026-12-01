@@ -1206,7 +1206,7 @@ const tunnelRefusal = (tunnels: any[]) => {
     for (const [i, src] of (tn.sources ?? []).entries()) {
       if (src.kind === "link" && !/^(vless|hysteria2|hy2):\/\//.test(String(src.link ?? ""))) {
         return {
-          error: "link must be a vless://, hysteria2:// or hy2:// link",
+          error: "link must be a vless://, hysteria2://, hy2:// or tt:// link",
           field: `sources[${i}].link`,
           tunnel: tn.id,
         };

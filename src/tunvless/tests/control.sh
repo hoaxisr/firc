@@ -115,7 +115,7 @@ check "probe from stdin: no link in stderr" 0 "$(grep -c "vless://\|$UUID" "$W/p
 printf 'garbage-%s@host:1\nvless://%s@%s:%s?security=none&type=tcp#A\n\n' "$UUID" "$UUID" "$A" "$PORT" \
   | HX "$BIN" --list - > "$W/list.out" 2> "$W/list.err"
 check "list from stdin: the link line listed" 1 "$(grep -c "^0${TAB}A${TAB}" "$W/list.out")"
-check "list from stdin: malformed line named by number" 1 "$(grep -c 'line 1: not a vless:// or hysteria2:// link' "$W/list.err")"
+check "list from stdin: malformed line named by number" 1 "$(grep -c 'line 1: not a vless://, hysteria2:// or tt:// link' "$W/list.err")"
 check "list from stdin: no uuid on either stream" 0 "$(cat "$W/list.out" "$W/list.err" | grep -c "$UUID")"
 EVIL='A%0A5%09X%09ok%09handshake%201%20ms,%20first%20byte%201%20ms'
 printf 'vless://%s@%s:%s?security=none&type=tcp#%s\n\n' "$UUID" "$A" "$PORT" "$EVIL" \
@@ -177,7 +177,7 @@ check "A takes over again" '{"type":"active","nodes":["A"],"index":[0],"v6":[tru
 node_up B; sleep 1
 printf 'garbage-%s@host:1\n\n' "$UUID" | HX "$BIN" --control -d tvc1 > /dev/null 2> "$W/bad.log"
 check "malformed line: no uuid in stderr" 0 "$(grep -c "$UUID" "$W/bad.log")"
-check "malformed line named by number" 1 "$(grep -c 'line 1: not a vless:// or hysteria2:// link' "$W/bad.log")"
+check "malformed line named by number" 1 "$(grep -c 'line 1: not a vless://, hysteria2:// or tt:// link' "$W/bad.log")"
 HX "$BIN" --control -d tvc2 "vless://$UUID@$A:$PORT#x" < /dev/null > /dev/null 2> "$W/argv.err"
 check "--control with a link on argv exits 2" 2 "$?"
 # catches: a refused --control invocation told as a warning, so it never reaches an error-only log
@@ -317,8 +317,8 @@ check "swap: two commands acknowledged" 2 "$(grep -c '"type":"nodes"' "$W/ev2")"
 check "swap: A comes back under its first index" '{"type":"active","nodes":["A"],"index":[0],"v6":[true]}' "$(grep '"active"' "$W/ev2" | tail -1)"
 check "swap: new connections go to A again" 1048576 "$(fetch a1)"
 check "swap: every added node's name resolves" 0 "$(grep -c 'does not resolve' "$W/tun2.log")"
-check "swap: malformed line named, not shown" 1 "$(grep -c 'line 2: not a vless:// or hysteria2:// link' "$W/tun2.log")"
-check "swap: a trojan line named by number" 1 "$(grep -c 'nodes line 1: not a vless:// or hysteria2:// link' "$W/tun2.log")"
+check "swap: malformed line named, not shown" 1 "$(grep -c 'line 2: not a vless://, hysteria2:// or tt:// link' "$W/tun2.log")"
+check "swap: a trojan line named by number" 1 "$(grep -c 'nodes line 1: not a vless://, hysteria2:// or tt:// link' "$W/tun2.log")"
 check "swap: no link in stderr" 0 "$(grep -c "$UUID" "$W/tun2.log")"
 check "swap: no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/ev2")"
 exec 8>&-

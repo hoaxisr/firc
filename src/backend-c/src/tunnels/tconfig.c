@@ -386,7 +386,7 @@ static firc_err_t parse_source(ctx_t *c, node_t *item, size_t ti, size_t i, firc
         return parse_sub(c, sub, ti, i, &src->sub);
     }
     if (!is_scalar(link) || !link_ok(text(link))) {
-        return fail(c, "must be one vless://, hysteria2:// or hy2:// link without whitespace", "tunnels[%zu].sources[%zu]", ti, i);
+        return fail(c, "must be one vless://, hysteria2://, hy2:// or tt:// link without whitespace", "tunnels[%zu].sources[%zu]", ti, i);
     }
     src->kind = FIRC_TUN_SRC_LINK;
     src->link = strdup(text(link));

@@ -494,7 +494,7 @@
   "Nodes": "Узлы",
   "Not saved yet": "Ещё не сохранён",
   "Off only for a server with a self-signed certificate you trust": "Выключайте только для сервера с самоподписанным сертификатом, которому доверяете",
-  "One vless://, hysteria2:// or hy2:// link": "Одна ссылка vless://, hysteria2:// или hy2://",
+  "One vless://, hysteria2://, hy2:// or tt:// link": "Одна ссылка vless://, hysteria2://, hy2:// или tt://",
   "Own CA": "Свой CA",
   "TCP through the kernel": "TCP через ядро",
   "Faster for TCP: the kernel accepts the connection and hands it to tunvless without TUN. IPv4 only; UDP and IPv6 go as before": "Быстрее для TCP: соединение принимает ядро и передаёт tunvless без TUN. Только IPv4; UDP и IPv6 идут как раньше",

@@ -498,7 +498,21 @@ TEST a_subscription_alone_is_a_source(void) {
 /* catches: a non-vless link handed to tunvless */
 TEST a_link_that_is_not_vless_is_refused(void) {
     ASSERT(refused_one("a1", "tunvless0", "auto", "1", "site", "      - link: \"vmess://abc\"\n",
-                       "tunnels[0].sources[0]", "must be one vless://, hysteria2:// or hy2:// link without whitespace"));
+                       "tunnels[0].sources[0]", "must be one vless://, hysteria2://, hy2:// or tt:// link without whitespace"));
+    PASS();
+}
+
+TEST a_tt_link_is_a_source(void) {
+    char doc[4096] = "tunnels:\n";
+    tun_text(doc + strlen(doc), sizeof doc - strlen(doc), "a1", "tunvless0", "auto", "1", "site",
+             "      - link: \"tt://?AAECARN2cG4uZXhhbXBsZS5pbnZhbGlkBQRkZW1vBglwYXNzOndvcmQCDzE5Mi4wLjIuMTA6ODQ0MwhBezCCAXcwggEdoAMCAQICFGIfe_r_sBn-dfTXCocoofHDhbn0MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3Zwbi5leGFtcGxlLmludmFsaWQwHhcNMjYxMjAxMDAwMDAwWhcNMjcxMjAxMDAwMDAwWjAeMRwwGgYDVQQDDBN2cG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtYotayiyhTNLOcmqKNlFmbHmJH3J0i3hzamDIiHZq3ejjK3vlTmOpFiVH6sc6doy_4fcAX5mmZo098DAF6zbJaM5MDcwNQYDVR0RBC4wLIITdnBuLmV4YW1wbGUuaW52YWxpZIIVKi52cG4uZXhhbXBsZS5pbnZhbGlkMAoGCCqGSM49BAMCA0gAMEUCIEzYaoMEShLHrlUJjii2l1iJYcLKIeuTORpBn41utQOJAiEA4xcl_Mur46jE6K0cW8M_nWmeGcdozZqlQbiCxWN8hbI\"\n");
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    ASSERT(firc_tunnels_load_buffer(&t, doc, strlen(doc), &e) == FIRC_OK);
+    ASSERT_STR_EQ("tt://?AAECARN2cG4uZXhhbXBsZS5pbnZhbGlkBQRkZW1vBglwYXNzOndvcmQCDzE5Mi4wLjIuMTA6ODQ0MwhBezCCAXcwggEdoAMCAQICFGIfe_r_sBn-dfTXCocoofHDhbn0MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3Zwbi5leGFtcGxlLmludmFsaWQwHhcNMjYxMjAxMDAwMDAwWhcNMjcxMjAxMDAwMDAwWjAeMRwwGgYDVQQDDBN2cG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtYotayiyhTNLOcmqKNlFmbHmJH3J0i3hzamDIiHZq3ejjK3vlTmOpFiVH6sc6doy_4fcAX5mmZo098DAF6zbJaM5MDcwNQYDVR0RBC4wLIITdnBuLmV4YW1wbGUuaW52YWxpZIIVKi52cG4uZXhhbXBsZS5pbnZhbGlkMAoGCCqGSM49BAMCA0gAMEUCIEzYaoMEShLHrlUJjii2l1iJYcLKIeuTORpBn41utQOJAiEA4xcl_Mur46jE6K0cW8M_nWmeGcdozZqlQbiCxWN8hbI", t.t[0].src[0].link);
+    firc_tunnels_free(&t);
+    ASSERT(refused_one("a1", "tunvless0", "auto", "1", "site", "      - link: \"tt://\"\n",
+                       "tunnels[0].sources[0]", "must be one vless://, hysteria2://, hy2:// or tt:// link without whitespace"));
     PASS();
 }
 
@@ -514,9 +528,9 @@ TEST a_hysteria2_link_is_a_source(void) {
     ASSERT_STR_EQ("hy2://pw@h#A", t.t[0].src[1].link);
     firc_tunnels_free(&t);
     ASSERT(refused_one("a1", "tunvless0", "auto", "1", "site", "      - link: \"hysteria2://\"\n",
-                       "tunnels[0].sources[0]", "must be one vless://, hysteria2:// or hy2:// link without whitespace"));
+                       "tunnels[0].sources[0]", "must be one vless://, hysteria2://, hy2:// or tt:// link without whitespace"));
     ASSERT(refused_one("a1", "tunvless0", "auto", "1", "site", "      - link: \"hysteria2://p w@h\"\n",
-                       "tunnels[0].sources[0]", "must be one vless://, hysteria2:// or hy2:// link without whitespace"));
+                       "tunnels[0].sources[0]", "must be one vless://, hysteria2://, hy2:// or tt:// link without whitespace"));
     PASS();
 }
 
@@ -1400,6 +1414,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_link_that_is_not_vless_is_refused);
     RUN_TEST(a_hysteria2_link_is_a_source);
     RUN_TEST(a_hysteria2_link_is_a_source);
+    RUN_TEST(a_tt_link_is_a_source);
     RUN_TEST(a_link_with_a_newline_is_refused);
     RUN_TEST(a_filter_that_does_not_compile_is_refused);
     RUN_TEST(a_long_order_or_exclude_key_is_refused);

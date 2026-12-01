@@ -11,6 +11,7 @@
 
 #define VLESS_PROTO_VLESS 0
 #define VLESS_PROTO_HY2 1
+#define VLESS_PROTO_TT 2
 
 #define HY2_RANGES_MAX 32
 #define HY2_PORTS_CAP (HY2_RANGES_MAX * 12)
@@ -101,6 +102,9 @@ struct vless_node {
     uint16_t hop_from, hop_to;
     uint8_t hop_mode;
     const char *qp;
+    const char *tt_addrs, *tt_ca, *tt_crp, *tt_crk;
+    uint16_t tt_ulen;
+    uint8_t tt_prof, tt_name_set, tt_sni_set, tt_v6, tt_antidpi;
 };
 
 size_t b64_decode(const char *in, size_t n, char *out, size_t out_n);

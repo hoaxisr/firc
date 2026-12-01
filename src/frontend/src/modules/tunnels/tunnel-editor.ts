@@ -241,7 +241,49 @@ export function descriptionProblem(text: string, t: T): string | null {
   return null;
 }
 
+function ttField(bytes: Uint8Array, want: number): string | null {
+  let off = 0;
+  let found: string | null = null;
+  const varint = (): number | null => {
+    if (off >= bytes.length) return null;
+    const len = 1 << (bytes[off] >> 6);
+    if (off + len > bytes.length) return null;
+    let v = bytes[off] & 0x3f;
+    for (let i = 1; i < len; i++) v = v * 256 + bytes[off + i];
+    off += len;
+    return v;
+  };
+  while (off < bytes.length) {
+    const tag = varint();
+    const len = varint();
+    if (tag === null || len === null || len > bytes.length - off) return null;
+    if (tag === want) {
+      found = new TextDecoder().decode(bytes.subarray(off, off + len));
+    }
+    off += len;
+  }
+  return found;
+}
+
+function ttLinkName(link: string): string {
+  const payload = link.replace(/^tt:\/\/\??/, "");
+  let bytes: Uint8Array;
+  try {
+    const std = payload.replace(/-/g, "+").replace(/_/g, "/");
+    bytes = Uint8Array.from(atob(std + "=".repeat((4 - (std.length % 4)) % 4)), (c) =>
+      c.charCodeAt(0),
+    );
+  } catch {
+    return "TrustTunnel";
+  }
+  const name = ttField(bytes, 0x0c);
+  if (name) return name;
+  const host = ttField(bytes, 0x01);
+  return host ? `TrustTunnel (${host})` : "TrustTunnel";
+}
+
 export function linkName(link: string): string {
+  if (link.startsWith("tt://")) return ttLinkName(link);
   const hash = link.indexOf("#");
   if (hash >= 0 && hash < link.length - 1) {
     const raw = link.slice(hash + 1);
@@ -311,9 +353,9 @@ export function subscriptionProblem(
 }
 
 export function linkProblem(link: string, t: T): string | null {
-  return /^(vless|hysteria2|hy2):\/\/\S+$/.test(link)
+  return /^(vless|hysteria2|hy2):\/\/\S+$/.test(link) || /^tt:\/\/\??[A-Za-z0-9_-]+$/.test(link)
     ? null
-    : t("One vless://, hysteria2:// or hy2:// link");
+    : t("One vless://, hysteria2://, hy2:// or tt:// link");
 }
 
 export function uniqueByKey<R extends { key: string }>(rows: R[]): R[] {

@@ -91,7 +91,7 @@ static size_t g_sel_n;
 
 static void usage(FILE *f) {
     fprintf(f,
-"Usage: tunvless [options] <vless://link | hysteria2://link | file | ->...\n"
+"Usage: tunvless [options] <vless://link | hysteria2://link | tt://link | file | ->...\n"
 "       tunvless --control [options]    nodes on stdin (one link per line, an empty line\n"
 "                                       ends them), events as JSON lines on stdout\n"
 "                                       then \"nodes\", links and an empty line replace\n"
@@ -102,8 +102,8 @@ static void usage(FILE *f) {
 "or to Hysteria2 servers (QUIC; Salamander).\n"
 "\n"
 "The nodes (every source adds its nodes, numbered from 0 in order, as --list shows):\n"
-"  vless://...            a VLESS link; hysteria2://... or hy2://... a Hysteria2 link\n"
-"  file                   vless://, hysteria2:// or hy2:// links (plain or base64), or an Xray, sing-box or\n"
+"  vless://...            a VLESS link; hysteria2://... or hy2://... a Hysteria2 link; tt://... a TrustTunnel link\n"
+"  file                   vless://, hysteria2://, hy2:// or tt:// links (plain or base64), or an Xray, sing-box or\n"
 "                         Clash config with VLESS or Hysteria2 outbounds\n"
 "  -                      links on stdin, one per line (an empty line ends them)\n"
 "  -n, --node N[,N...]    candidates, in order of preference; repeatable; default: every\n"
@@ -363,7 +363,7 @@ static int load_link(const char *src) {
     memset(&n, 0, sizeof(n));
     int r = vless_parse_url(src, &n);
     if (r < 0) {
-        fprintf(stderr, "tunvless: not a vless:// or hysteria2:// link: %.64s\n", src);
+        fprintf(stderr, "tunvless: not a vless://, hysteria2:// or tt:// link: %.64s\n", src);
         return 2;
     }
     if (r > 0) {
@@ -411,7 +411,7 @@ static int load_stdin_nodes(void) {
         memset(&n, 0, sizeof(n));
         int r = vless_parse_url(line, &n);
         if (r < 0) {
-            fprintf(stderr, LOG_W "line %zu: not a vless:// or hysteria2:// link\n", lineno);
+            fprintf(stderr, LOG_W "line %zu: not a vless://, hysteria2:// or tt:// link\n", lineno);
             continue;
         }
         if (r > 0) {

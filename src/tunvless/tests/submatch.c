@@ -20,6 +20,8 @@
 /* vless_proto.c holds the UUID derivation: a panel link must both pass the usability check in
  * sub.c and give the 16 bytes that go into the request header. */
 #include "../src/proto/vless/vless_proto.c"
+#include "ttlink.h"
+#include "ttlink-vectors.h"
 
 static int g_pass, g_fail;
 
@@ -2194,6 +2196,89 @@ static void t_hy2_clash(void) {
     check_n("hysteria_v1_in_clash_is_foreign: foreign", 1, (long)st.foreign);
 }
 
+static char *tt_cat(const char *a, const char *b, const char *c) {
+    size_t n = strlen(a) + strlen(b) + strlen(c) + 1;
+    char *o = malloc(n);
+    snprintf(o, n, "%s%s%s", a, b, c);
+    return o;
+}
+
+static char *tt_b64(const char *in) {
+    static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strlen(in), k = 0;
+    char *o = malloc((n + 2) / 3 * 4 + 1);
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned x = (unsigned char)in[i] << 16 | (i + 1 < n ? (unsigned char)in[i + 1] << 8 : 0) |
+                     (i + 2 < n ? (unsigned char)in[i + 2] : 0);
+        o[k++] = a[x >> 18 & 63];
+        o[k++] = a[x >> 12 & 63];
+        o[k++] = i + 1 < n ? a[x >> 6 & 63] : '=';
+        o[k++] = i + 2 < n ? a[x & 63] : '=';
+    }
+    o[k] = 0;
+    return o;
+}
+
+static void t_tt_links(void) {
+    struct vless_node n, nodes[4];
+    struct vless_sub_stats st;
+    const char *link = TTV[0].link;
+    vless_set_insecure(0);
+
+    check_n("a_tt_link_is_trusttunnel_not_carried_yet: rc", 1, vless_parse_url(link, &n));
+    check_n("a_tt_link_is_trusttunnel_not_carried_yet: proto", VLESS_PROTO_TT, n.proto);
+    check("a_tt_link_is_trusttunnel_not_carried_yet: reason", TT_STAGE, n.skip_reason);
+    check("a_tt_link_is_trusttunnel_not_carried_yet: host", "192.0.2.10", n.host);
+
+    const char *skip = NULL;
+    for (size_t i = 0; i < sizeof TTV / sizeof TTV[0] && !skip; i++)
+        if (TTV[i].ok && TTV[i].skip && TTV[i].upstream == 1 && !TTV[i].sub) skip = TTV[i].link;
+    check_n("a_tt_link_skipping_verification_needs_insecure_first: found", 1, skip != NULL);
+    vless_parse_url(skip, &n);
+    check("a_tt_link_skipping_verification_needs_insecure_first: reason", "allowInsecure: needs --insecure",
+          n.skip_reason);
+    vless_set_insecure(1);
+    vless_parse_url(skip, &n);
+    check("a_tt_link_skipping_verification_with_insecure_is_not_carried_yet", TT_STAGE, n.skip_reason);
+    vless_set_insecure(0);
+
+    char *list = tt_cat("vless://u@h.example:443?security=none#a\n", link, "\n");
+    size_t got = hs_parse(list, nodes, &st);
+    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: usable", 1, (long)got);
+    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: skipped", 1, (long)st.skipped);
+    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: foreign", 0, (long)st.foreign);
+    check("a_tt_link_in_a_list_is_skipped_not_foreign: reason", TT_STAGE, hs_reason(&st));
+    char *b = tt_b64(list);
+    char dec[4096];
+    got = hs_parse(vless_sub_text(b, strlen(b), dec, sizeof dec), nodes, &st);
+    check_n("a_tt_link_in_a_base64_list_is_skipped: usable", 1, (long)got);
+    check_n("a_tt_link_in_a_base64_list_is_skipped: skipped", 1, (long)st.skipped);
+    free(b);
+    free(list);
+
+    char *glued = tt_cat("vless://u@h.example:443?security=none#Seattle", link, "\n");
+    got = hs_parse(glued, nodes, &st);
+    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: usable", 1, (long)got);
+    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: skipped", 1, (long)st.skipped);
+    check("a_tt_link_glued_after_a_name_splits_by_scheme: first name", "Seattle", nodes[0].name);
+    free(glued);
+
+    got = hs_parse("vless://u@h.example:443?security=none#https://t.me/x\n", nodes, &st);
+    check_n("an_https_url_in_a_name_is_not_a_glued_tt_link: usable", 1, (long)got);
+    check_n("an_https_url_in_a_name_is_not_a_glued_tt_link: skipped", 0, (long)st.skipped);
+
+    check_n("tt_links_are_counted_anywhere", 2, (long)vless_sub_count("x tt://?AA ytt://BB"));
+
+    char *longl = malloc(9100);
+    memcpy(longl, "tt://?", 6);
+    memset(longl + 6, 'A', 9000);
+    memcpy(longl + 9006, "\n", 2);
+    got = hs_parse(longl, nodes, &st);
+    check_n("a_too_long_tt_link_is_skipped: skipped", 1, (long)st.skipped);
+    check("a_too_long_tt_link_shows_only_its_length", "9006 bytes", st.reasons[0].example);
+    free(longl);
+}
+
 static void t_hy2_list(void) {
     struct vless_node nodes[4];
     struct vless_sub_stats st;
@@ -3812,6 +3897,7 @@ int main(void) {
     t_xmux_all();
     t_fm_all();
     t_hy2_all();
+    t_tt_links();
     t_hy2_sub_all();
     t_qp_all();
     t_qp_node();

@@ -1,0 +1,9 @@
+[package]
+name = "ttharness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+trusttunnel-deeplink = { git = "https://github.com/TrustTunnel/TrustTunnel", rev = "3c3753c9dfeddc4d1522e22dffc228dd1c4f948c" }
+serde_json = "1"

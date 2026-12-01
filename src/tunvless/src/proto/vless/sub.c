@@ -23,6 +23,7 @@
  * cryptography. */
 #include "vencp.h"
 #include "hy2link.h"
+#include "ttlink.h"
 
 /* Link strings, transport and security parameters, long values and certificate checks are in
  * sublink.c. Here: whole subscriptions and the VLESS fields (flow, encryption, the id). */
@@ -58,14 +59,18 @@ size_t vless_link_scheme(const char *s) {
     if (!strncmp(s, "vless://", 8)) return 8;
     if (!strncmp(s, "hysteria2://", 12)) return 12;
     if (!strncmp(s, "hy2://", 6)) return 6;
+    if (!strncmp(s, "tt://", 5)) return 5;
     return 0;
 }
 
 /* vless://UUID@host:port?params#name. An unusable node is not an error of the subscription: the
  * server may offer a transport the client does not support, and only that node is skipped. */
 int vless_parse_url(const char *url, struct vless_node *n) {
-    size_t scheme = vless_link_scheme(url);
-    if (scheme && scheme != 8) return hy2_link_parse(url, n);
+    if (!strncmp(url, "tt://", 5)) {
+        int rc = tt_link_parse(url, n);
+        return rc ? rc : node_usable(n);
+    }
+    if (!strncmp(url, "hysteria2://", 12) || !strncmp(url, "hy2://", 6)) return hy2_link_parse(url, n);
     /* Omitted fields default to type=tcp and security=none (sl_link_parse, node_usable).
      * security=none is plain VLESS over TCP, without TLS: supported, and sensible inside a
      * trusted network or over an already protected channel. */
@@ -80,6 +85,11 @@ int vless_parse_url(const char *url, struct vless_node *n) {
  * unusable in another. */
 static int node_usable(struct vless_node *n) {
     if (n->proto == VLESS_PROTO_HY2) return n->skip_reason[0] ? 1 : hy2_node_usable(n);
+    if (n->proto == VLESS_PROTO_TT) {
+        if (n->skip_reason[0] || sl_link_usable_pre(n)) return 1;
+        snprintf(n->skip_reason, sizeof n->skip_reason, TT_STAGE);
+        return 1;
+    }
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
 
     /* flow=xtls-rprx-vision-udp443 is Vision with UDP to port 443 allowed: without the suffix
@@ -2360,7 +2370,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                  * splits right: only the bytes before "://" are compared. */
                 static const char *const schemes[] = {
                     "hysteria2", "wireguard", "hysteria", "trojan", "vmess",
-                    "vless", "tuic", "hy2", "ssr", "ss"
+                    "vless", "tuic", "hy2", "ssr", "ss", "tt"
                 };
                 const char *s2 = NULL;
                 for (size_t si = 0; si < sizeof(schemes) / sizeof(*schemes); si++) {
@@ -2399,8 +2409,9 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                 size_t rest = (size_t)(e - from);
                 struct vless_node t;
                 memset(&t, 0, sizeof t);
-                snprintf(t.name, sizeof t.name, "%zu bytes: %s%.*s", len, at ? "…@" : "",
-                         (int)(rest < 32 ? rest : 32), from);
+                if (!strncmp(p, "tt://", 5)) snprintf(t.name, sizeof t.name, "%zu bytes", len);
+                else snprintf(t.name, sizeof t.name, "%zu bytes: %s%.*s", len, at ? "…@" : "",
+                              (int)(rest < 32 ? rest : 32), from);
                 sl_skip_note(st, &t, why);
             }
             /* A long link of another protocol is counted in foreign, like a short one, so
@@ -2462,6 +2473,7 @@ size_t vless_sub_count(const char *text) {
     for (const char *q = text; *q; q++) {
         if ((*q == 'v' || *q == 'V') && !strncasecmp(q, "vless", 5)) n++;
         else if ((*q == 'h' || *q == 'H') && (!strncasecmp(q, "hysteria", 8) || !strncasecmp(q, "hy2", 3))) n++;
+        else if (*q == 't' && !strncmp(q, "tt://", 5)) n++;
     }
     return n;
 }

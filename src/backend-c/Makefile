@@ -176,6 +176,7 @@ TUNVLESS_PARSER_SRCS := \
     $(TUNVLESS_DIR)/src/proto/vless/sub.c \
     $(TUNVLESS_DIR)/src/proto/vless/sublink.c \
     $(TUNVLESS_DIR)/src/proto/vless/hy2link.c \
+    $(TUNVLESS_DIR)/src/proto/vless/ttlink.c \
     $(TUNVLESS_DIR)/src/proto/vless/vless_proto.c \
     $(TUNVLESS_DIR)/src/proto/vless/vlink.c \
     $(TUNVLESS_DIR)/src/proto/transport/trpath.c \
@@ -486,6 +487,12 @@ $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c sr
 	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/update/release.c src/api/json.c $(CORE_SRCS) \
 	    $(CONFIG_SRCS) $(DEP_LIBS)
+
+$(BUILDDIR)/fuzz/fuzz_ttlink: tests/fuzz/fuzz_ttlink.c $(TUNVLESS_PARSER_SRCS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/lib -I$(TUNVLESS_DIR)/src/tunnel \
+	    -I$(TUNVLESS_DIR)/src/proto/vless -I$(TUNVLESS_DIR)/src/proto/transport -I$(TUNVLESS_DIR)/src/proto/tls \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_PARSER_SRCS)
 
 $(BUILDDIR)/fuzz/fuzz_fmask: tests/fuzz/fuzz_fmask.c $(TUNVLESS_DIR)/src/proto/transport/fmask.c
 	@mkdir -p $(dir $@)
