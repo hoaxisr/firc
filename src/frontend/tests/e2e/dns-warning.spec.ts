@@ -13,7 +13,7 @@ const free = { listening: true, port: 3553, proto: "", error: "", holder: null }
 
 async function open(page: Page, answers: () => unknown) {
   await signedIn(page);
-  await page.clock.install();
+  await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
   await page.route("**/groups?with_rules=true", (route) => route.fulfill({ json: { groups: [] } }));
   await page.route("**/interfaces", (route) => route.fulfill({ json: { interfaces: [] } }));
   await page.route("**/system/dnsproxy", (route) => route.fulfill({ json: answers() }));

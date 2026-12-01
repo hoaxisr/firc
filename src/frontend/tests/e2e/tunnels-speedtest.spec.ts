@@ -189,7 +189,7 @@ test.describe("Node speed test", () => {
 
   // Catches a poll that gives up with the test still shown running, or never picks up the daemon again.
   test("after a daemon restart the poll slows down, then refreshes the row", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const { daemon, tunnels } = await open(page, NODES, {
       speed: running("0000000a:A", "download"),
     });
