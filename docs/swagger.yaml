@@ -1088,6 +1088,10 @@ definitions:
         description: 'The entry of the interface list the group routes through now. With every entry dead it is the last one chosen, and liveReason is no-interface.'
         example: nwg1
         type: string
+      mark:
+        description: 'The packet and conntrack mark the group writes: the handled bit 0x40000000 with the group field in 0x00ff0000. Present only while the group holds a field (it is enabled and routed); a connection belongs to the group when its mark masked with 0x40ff0000 equals this value.'
+        example: 1074069504
+        type: integer
       devices:
         $ref: '#/definitions/types.DeviceSelector'
       enable:

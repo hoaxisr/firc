@@ -10,6 +10,7 @@
 #include "firc/id.h"
 #include "firc/ifacename.h"
 #include "firc/log.h"
+#include "firc/mark.h"
 #include "firc/json.h"
 #include "firc/utf8.h"
 #include "firc/resolve_check.h"
@@ -769,6 +770,10 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         if (!live) { cJSON_AddStringToObject(obj, "liveReason", reason); }
         firc_ruleset_t *rs = firc_app_find_group_by_id(app, g->id);
         cJSON_AddStringToObject(obj, "active", rs != NULL ? firc_ruleset_active_iface(rs) : firc_group_iface_at(g, 0));
+        uint32_t mark = 0;
+        if (rs != NULL && firc_mark_for_field(firc_ruleset_mark_field(rs) >> FIRC_MARK_GROUP_SHIFT, &mark)) {
+            cJSON_AddNumberToObject(obj, "mark", (double)mark);
+        }
         if (firc_group_n_ifaces(g) > 1 && !add_iface_states(app, g, obj)) {
             cJSON_Delete(obj);
             return NULL;

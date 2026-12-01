@@ -4,6 +4,7 @@
 #include "fake_rtnl.h"
 #include "firc/netfilter_cleaner.h"
 #include "firc/ruleset.h"
+#include "firc/mark.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -2742,6 +2743,35 @@ static unsigned listed_links(const char *name) {
     return 0;
 }
 
+TEST a_group_answers_its_mark_and_a_disabled_one_none(void) {
+    harness_t *h = harness_start_with_kernels(true);
+    ASSERT(h != NULL);
+    firc_rtnl_set_nametoindex_for_test(listed_links);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"g\",\"interface\":\"up0\"}", &out));
+    firc_id_t id;
+    ASSERT_EQ(FIRC_OK, firc_id_parse(jstr(out, "id"), &id));
+    cJSON_Delete(out);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(h->app, id);
+    ASSERT(rs != NULL);
+    uint32_t value = firc_ruleset_mark_field(rs);
+    ASSERT(value != 0);
+    uint32_t want = 0;
+    ASSERT(firc_mark_for_field(value >> FIRC_MARK_GROUP_SHIFT, &want));
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups", NULL, &out));
+    cJSON *g = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    cJSON *mark = cJSON_GetObjectItemCaseSensitive(g, "mark");
+    ASSERT(cJSON_IsNumber(mark));
+    ASSERT_EQ((double)want, mark->valuedouble);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"off\",\"interface\":\"up1\",\"enable\":false}", &out));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(out, "mark"));
+    cJSON_Delete(out);
+    firc_rtnl_set_nametoindex_for_test(NULL);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_group_moved_to_its_second_entry_answers_it_as_active(void) {
     harness_t *h = harness_start_with_kernels(true);
     ASSERT(h != NULL);
@@ -3333,6 +3363,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_icon_route_saves_when_asked);
     RUN_TEST(the_api_refuses_a_bad_block_answer_and_block_in_a_list);
     RUN_TEST(a_list_group_answers_its_active_entry_and_entry_states);
+    RUN_TEST(a_group_answers_its_mark_and_a_disabled_one_none);
     RUN_TEST(a_group_moved_to_its_second_entry_answers_it_as_active);
     RUN_TEST(move_up_asks_the_watcher_for_the_group_and_names_each_refusal);
     RUN_TEST(create_group_defaults_enable);
