@@ -1633,7 +1633,7 @@ TEST a_tunnel_group_with_a_port_gets_its_redirect(void) {
     ASSERT(add_tun_group(&r, 3, "lo", "c.example", NULL, &f3));
     set_port(&r, 3, 3603);
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
-    ASSERT_EQ_FMT((size_t)1, rule_count(r.fake, "nat", "FIRC_REDIR"), "%zu");
+    ASSERT_EQ_FMT((size_t)3, rule_count(r.fake, "nat", "FIRC_REDIR"), "%zu");
     ASSERT_EQ_FMT((size_t)1, redirects_of(&r, 1, 3603), "%zu");
     ASSERT_EQ_FMT((size_t)1, redir_jumps(&r), "%zu");
     ASSERT(dnat_of(&r, &f1) && dnat_of(&r, &f2) && dnat_of(&r, &f3));
@@ -1675,7 +1675,7 @@ TEST a_left_out_group_gets_no_redirect(void) {
     firc_fake_ipt_refuse_rules_containing(r.fake, "10.66.0.0/16");
     ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
-    ASSERT_EQ_FMT((size_t)1, rule_count(r.fake, "nat", "FIRC_REDIR"), "%zu");
+    ASSERT_EQ_FMT((size_t)3, rule_count(r.fake, "nat", "FIRC_REDIR"), "%zu");
     ASSERT_EQ_FMT((size_t)1, redirects_of(&r, 1, 3603), "%zu");
     const firc_ktcp_image_t *im = firc_app_ktcp_image(r.app);
     ASSERT_EQ_FMT((size_t)1, im->n, "%zu");
@@ -1785,9 +1785,12 @@ TEST denying_segments_keep_the_tun_path(void) {
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0;
     ASSERT(firc_fake_ipt_get_rules(r.fake, "nat", "FIRC_REDIR", &rules, &n));
-    ASSERT_EQ_FMT((size_t)3, n, "%zu");
+    ASSERT_EQ_FMT((size_t)5, n, "%zu");
     ASSERT_STR_EQ("RETURN", rules[0]->parts[3]);
     ASSERT_STR_EQ("RETURN", rules[1]->parts[3]);
+    ASSERT_STR_EQ("xfrms1", rules[2]->parts[1]);
+    ASSERT_STR_EQ("xfrms2", rules[3]->parts[1]);
+    ASSERT_STR_EQ("REDIRECT", rules[4]->parts[7]);
     const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app);
     ASSERT_EQ_FMT((size_t)2, sk->n, "%zu");
     ASSERT_STR_EQ("ppp0", sk->iface[0]);

@@ -63,13 +63,29 @@ TEST redir_holds_one_redirect_per_group(void) {
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0;
     ASSERT(firc_fake_ipt_get_rules(r.fake, "nat", "FIRC_REDIR", &rules, &n));
-    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ_FMT((size_t)4, n, "%zu");
     static const char *const first[] = {"-p", "tcp", "-m", "mark", "--mark", "0x40050000/0x40ff0000",
                                         "-j", "REDIRECT", "--to-ports", "3603"};
     static const char *const second[] = {"-p", "tcp", "-m", "mark", "--mark", "0x40060000/0x40ff0000",
                                          "-j", "REDIRECT", "--to-ports", "3600"};
-    ASSERT(parts_are(rules[0], first, 10));
-    ASSERT(parts_are(rules[1], second, 10));
+    ASSERT(parts_are(rules[2], first, 10));
+    ASSERT(parts_are(rules[3], second, 10));
+    rig_down(&r);
+    PASS();
+}
+
+TEST addressless_ipsec_servers_return_before_every_redirect(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT_EQ(FIRC_OK, write_groups(&r, k_two, 2));
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    ASSERT(firc_fake_ipt_get_rules(r.fake, "nat", "FIRC_REDIR", &rules, &n));
+    ASSERT_EQ_FMT((size_t)4, n, "%zu");
+    static const char *const ikev1[] = {"-i", "xfrms1", "-j", "RETURN"};
+    static const char *const ikev2[] = {"-i", "xfrms2", "-j", "RETURN"};
+    ASSERT(parts_are(rules[0], ikev1, 4));
+    ASSERT(parts_are(rules[1], ikev2, 4));
     rig_down(&r);
     PASS();
 }
@@ -150,13 +166,15 @@ TEST skipped_interfaces_return_ahead_of_every_redirect(void) {
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0;
     ASSERT(firc_fake_ipt_get_rules(r.fake, "nat", "FIRC_REDIR", &rules, &n));
-    ASSERT_EQ_FMT((size_t)4, n, "%zu");
+    ASSERT_EQ_FMT((size_t)6, n, "%zu");
     static const char *const ret0[] = {"-i", "ppp0", "-j", "RETURN"};
     static const char *const ret1[] = {"-i", "br1", "-j", "RETURN"};
     ASSERT(parts_are(rules[0], ret0, 4));
     ASSERT(parts_are(rules[1], ret1, 4));
-    ASSERT_STR_EQ("REDIRECT", rules[2]->parts[7]);
-    ASSERT_STR_EQ("REDIRECT", rules[3]->parts[7]);
+    ASSERT_STR_EQ("xfrms1", rules[2]->parts[1]);
+    ASSERT_STR_EQ("xfrms2", rules[3]->parts[1]);
+    ASSERT_STR_EQ("REDIRECT", rules[4]->parts[7]);
+    ASSERT_STR_EQ("REDIRECT", rules[5]->parts[7]);
     rig_down(&r);
     PASS();
 }
@@ -178,6 +196,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(redir_holds_one_redirect_per_group);
+    RUN_TEST(addressless_ipsec_servers_return_before_every_redirect);
     RUN_TEST(no_group_stages_no_chain);
     RUN_TEST(the_jump_is_inserted_at_1_and_tcp_only);
     RUN_TEST(the_jump_excludes_local_destinations);
