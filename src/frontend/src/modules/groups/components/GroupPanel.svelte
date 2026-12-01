@@ -1132,7 +1132,7 @@
     }
 
     .group-left {
-      flex-basis: 18rem;
+      flex-basis: 24rem;
     }
 
     .group-actions {
