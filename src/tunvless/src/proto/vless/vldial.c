@@ -679,7 +679,7 @@ int vless_tunnel_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_
      * mean a tunnel that is up but closes everything. */
     const struct vless_node *node = pc->node(pc->first);
     unsigned char id[16];
-    if (node->proto != VLESS_PROTO_HY2 && vless_uuid_parse(node->uuid, id) != 0) {
+    if (node->proto == VLESS_PROTO_VLESS && vless_uuid_parse(node->uuid, id) != 0) {
         fprintf(stderr, "tunvless[error]: the UUID of node %s does not parse — %s is not brought up; "
                         "check the node's link\n", node->name, tc->dev);
         return 1;

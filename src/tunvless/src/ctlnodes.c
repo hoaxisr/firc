@@ -54,22 +54,40 @@ static int superseded(void *ud) {
     return r;
 }
 
+static void any_pinned(void *ud, const char *host, uint16_t port) {
+    (void)port;
+    *(int *)ud |= transport_pin_count(host) > 0;
+}
+
 static int node_pinned(const struct vless_node *n) {
     const struct vless_node *d = vless_dl(n);
-    return transport_pin_count(n->host) > 0 && (!d || transport_pin_count(d->host) > 0);
+    int any = 0;
+    if (n->tt_addrs) vless_node_hosts(n, any_pinned, &any);
+    else any = transport_pin_count(n->host) > 0;
+    return any && (!d || transport_pin_count(d->host) > 0);
+}
+
+struct host_is { const char *host; int hit; };
+
+static void host_is(void *ud, const char *host, uint16_t port) {
+    (void)port;
+    struct host_is *m = ud;
+    m->hit |= !strcmp(m->host, host);
 }
 
 static void pinned(void *ud, const char *host, int ok) {
     struct ctln_job *j = ud;
     int more = 0, full = ok == TR_EPINFULL;
     for (size_t k = 0; k < j->n; k++) {
-        const struct vless_node *n = vnode(j->idx[k]), *d = vless_dl(n);
-        if (strcmp(n->host, host) && (!d || strcmp(d->host, host))) continue;
+        const struct vless_node *n = vnode(j->idx[k]);
+        struct host_is m = { host, 0 };
+        vless_node_hosts(n, host_is, &m);
+        if (!m.hit) continue;
         if (ok > 0) {
             if (node_pinned(n)) { j->ok[k] = 1; more = 1; }
         } else if (full) fprintf(stderr, LOG_W "node %s: the pin table is full — left out\n", n->name);
-        else fprintf(stderr, LOG_W "node %s: %s does not resolve — left out of the candidates\n",
-                     n->name, host);
+        else fprintf(stderr, LOG_W "node %s: %s does not resolve%s\n", n->name, host,
+                     n->tt_addrs ? "" : " — left out of the candidates");
     }
     if (full) {
         pthread_mutex_lock(&g_cn.mu);
@@ -84,29 +102,36 @@ static void pinned(void *ud, const char *host, int ok) {
     if (more) publish(j);
 }
 
-static void want_pin(const char **hosts, size_t *nh, const char *h) {
-    if (transport_pin_count(h) > 0) return;
-    for (size_t i = 0; i < *nh; i++)
-        if (!strcmp(hosts[i], h)) return;
-    hosts[(*nh)++] = h;
+void ctln_want_pin(void *ud, const char *host, uint16_t port) {
+    (void)port;
+    struct ctln_hosts *s = ud;
+    if (transport_pin_count(host) > 0) return;
+    for (size_t i = 0; i < s->n; i++)
+        if (!strcmp(s->h[i], host)) return;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? 2 * s->cap : 16;
+        char **h = realloc(s->h, cap * sizeof *h);
+        if (!h) return;
+        s->h = h;
+        s->cap = cap;
+    }
+    if ((s->h[s->n] = strdup(host))) s->n++;
 }
 
 static void apply(struct ctln_job *j) {
-    const char **hosts = calloc(j->n ? 2 * j->n : 1, sizeof(*hosts));
-    if (!hosts) return;
-    size_t nh = 0;
+    struct ctln_hosts s = { 0 };
     for (size_t k = 0; k < j->n; k++) {
-        const struct vless_node *n = vnode(j->idx[k]), *d = vless_dl(n);
+        const struct vless_node *n = vnode(j->idx[k]);
         if (node_pinned(n)) { j->ok[k] = 1; continue; }
-        want_pin(hosts, &nh, n->host);
-        if (d) want_pin(hosts, &nh, d->host);
+        vless_node_hosts(n, ctln_want_pin, &s);
     }
     int any = 0;
     for (size_t k = 0; k < j->n; k++) any |= j->ok[k];
-    if (any || !nh) publish(j);
-    if (nh) transport_pin_hosts(hosts, nh, g_cn.h.resolve_ms, pinned, superseded, j);
+    if (any || !s.n) publish(j);
+    if (s.n) transport_pin_hosts((const char *const *)s.h, s.n, g_cn.h.resolve_ms, pinned, superseded, j);
     if (!j->published) publish(j);
-    free(hosts);
+    for (size_t i = 0; i < s.n; i++) free(s.h[i]);
+    free(s.h);
 }
 
 static void pinned_extra(void *ud, const char *host, int ok) {

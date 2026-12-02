@@ -81,6 +81,7 @@ enum dialer_cap {
      * ACKs. */
     DC_ACK_PACED = 1 << 2,
     DC_REACH = 1 << 3,
+    DC_NO_UDP = 1 << 4,
 };
 
 /* Hand the stack payload: a piece of the TCP stream or a whole UDP datagram. Returns 0 when taken;
@@ -100,7 +101,8 @@ enum { MUXP_EARLY = 0, MUXP_LATE = 1, MUXP_EXIT = 2 };
 
 #define XC_MAX 64
 #define MUX_HY2_LINKS 32
-#define MUX_IDX_MAX (XC_MAX + MUX_HY2_LINKS)
+#define MUX_TT_LINKS 32
+#define MUX_IDX_MAX (XC_MAX + MUX_HY2_LINKS + MUX_TT_LINKS)
 #define DIAL_NOSPARE 1
 
 struct xc_ref { const void *node; int slot; unsigned gen; };

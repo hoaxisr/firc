@@ -1860,7 +1860,7 @@ static void t_h2mux_start_no_scratch(void) {
 
 static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
-static const struct h2m_conf TT_CONF = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1 };
+static const struct h2m_conf TT_CONF = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 0 };
 
 static char g_tf[256];
 static size_t g_tf_n;

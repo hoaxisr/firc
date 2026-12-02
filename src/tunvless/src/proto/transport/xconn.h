@@ -134,6 +134,7 @@ int  xs_send(const struct xs *s, const unsigned char *d, size_t n, int end);
 int  xs_send_q(const struct xs *s, struct xc_q *q, size_t n, int end);
 int  xs_read(const struct xs *s, unsigned char *out, size_t cap, size_t *got);
 int  xs_status(const struct xs *s);
+int  xs_end(const struct xs *s);
 int  xs_ready(const struct xs *s);
 int  xs_failed(const struct xs *s);
 void xs_close(struct xs *s);

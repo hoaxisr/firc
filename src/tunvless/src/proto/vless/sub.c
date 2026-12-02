@@ -87,8 +87,11 @@ static int node_usable(struct vless_node *n) {
     if (n->proto == VLESS_PROTO_HY2) return n->skip_reason[0] ? 1 : hy2_node_usable(n);
     if (n->proto == VLESS_PROTO_TT) {
         if (n->skip_reason[0] || sl_link_usable_pre(n)) return 1;
-        snprintf(n->skip_reason, sizeof n->skip_reason, TT_STAGE);
-        return 1;
+        if ((n->tt_crp && n->tt_crp[0]) || (n->tt_crk && n->tt_crk[0])) {
+            snprintf(n->skip_reason, sizeof n->skip_reason, TT_CR);
+            return 1;
+        }
+        return 0;
     }
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
 

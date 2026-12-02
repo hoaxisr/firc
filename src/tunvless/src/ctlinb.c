@@ -97,7 +97,7 @@ static int endpoint(const char *s, size_t n, struct ib_cfg *c) {
     return 0;
 }
 
-static int parse_line(char *l, struct ib_cfg *c, char **host, char **dl_host) {
+static int parse_line(char *l, struct ib_cfg *c) {
     char *f[4];
     size_t len[4];
     char *p = l;
@@ -113,8 +113,6 @@ static int parse_line(char *l, struct ib_cfg *c, char **host, char **dl_host) {
     memset(c, 0, sizeof(*c));
     if (endpoint(f[0], len[0], c) != 0) return -1;
     if (field(f[1], len[1], c->user) != 0 || field(f[2], len[2], c->pass) != 0) return -1;
-    *host = NULL;
-    *dl_host = NULL;
     if (len[3] == 1 && f[3][0] == '-') {
         c->node = -1;
         return 0;
@@ -130,15 +128,13 @@ static int parse_line(char *l, struct ib_cfg *c, char **host, char **dl_host) {
     int i = nodes_add(&nd, f[3]);
     if (i < 0) return -3;
     c->node = i;
-    *host = strdup(nd.host);
-    if (vless_dl(&nd)) *dl_host = strdup(vless_dl(&nd)->host);
     return 0;
 }
 
 int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
     struct ib_cfg buf[IB_MAX];
-    char *hosts[2 * IB_MAX];
-    size_t n = 0, nh = 0, lineno = 0;
+    struct ctln_hosts hs = { 0 };
+    size_t n = 0, lineno = 0;
     int ended = 0;
     ssize_t len;
     while ((len = getline(line, cap, in)) > 0) {
@@ -149,25 +145,18 @@ int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
             fprintf(stderr, LOG_W "inbounds line %zu: more than %d inbounds — left out\n", lineno, IB_MAX);
             continue;
         }
-        char *got[2];
-        int r = parse_line(*line, &buf[n], &got[0], &got[1]);
+        int r = parse_line(*line, &buf[n]);
         if (r == -2) fprintf(stderr, LOG_W "inbounds line %zu: not a usable node link\n", lineno);
         else if (r == -3) fprintf(stderr, LOG_W "inbounds line %zu: no room for another node\n", lineno);
         else if (r != 0) fprintf(stderr, LOG_W "inbounds line %zu: malformed line\n", lineno);
         if (r != 0) continue;
+        if (buf[n].node >= 0) vless_node_hosts(node_at(buf[n].node), ctln_want_pin, &hs);
         n++;
-        for (int h = 0; h < 2; h++) {
-            char *host = got[h];
-            if (!host) continue;
-            int dup = 0;
-            for (size_t k = 0; k < nh && !dup; k++) dup = !strcmp(hosts[k], host);
-            if (dup) free(host);
-            else hosts[nh++] = host;
-        }
     }
     if (!ended) {
         fprintf(stderr, LOG_W "stdin closed in the middle of an inbounds command — it is dropped\n");
-        for (size_t k = 0; k < nh; k++) free(hosts[k]);
+        for (size_t k = 0; k < hs.n; k++) free(hs.h[k]);
+        free(hs.h);
         return -1;
     }
     if (lineno > IB_LINES)
@@ -183,7 +172,8 @@ int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
         (void)w;
     }
     pthread_mutex_unlock(&g.mu);
-    if (nh) ctln_pin_extra(hosts, nh);
+    if (hs.n) ctln_pin_extra(hs.h, hs.n);
+    free(hs.h);
     ctl_emit_inbounds((long)n);
     return (int)n;
 }

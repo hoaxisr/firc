@@ -6,6 +6,7 @@
 #include "../src/control.h"
 #include "nodes.h"
 #include "vless.h"
+#include "ttlink.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -189,6 +190,27 @@ int main(void) {
     }
     /* catches: an inbound's download host left to a live lookup */
     check("an inbound's download host is pinned", 1, dlin);
+
+    struct vless_node tv;
+    memset(&tv, 0, sizeof tv);
+    tv.proto = VLESS_PROTO_TT;
+    tv.auth = "u:p";
+    tv.tt_ulen = 1;
+    snprintf(tv.sni, sizeof tv.sni, "%s", "vpn.example.invalid");
+    tv.vcn = "vpn.example.invalid";
+    tv.tt_addrs = "ttone:443\ntttwo:443";
+    tv.tt_prof = 0xFF;
+    tv.tt_v6 = 1;
+    char *tl = tt_link_build(&tv), tline[512];
+    snprintf(tline, sizeof tline, "192.168.1.1:1084 - - %s\n\n", tl ? tl : "");
+    free(tl);
+    feed(tline);
+    int two = 0;
+    for (int i = 0; i < 20 && !two; i++) {
+        nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+        two = transport_pin_count("ttone") > 0 && transport_pin_count("tttwo") > 0;
+    }
+    check("every address of an inbound TrustTunnel node is pinned", 1, two);
 
     int fd = ctlinb_wake_fd();
     check("a wake fd exists", 1, fd >= 0);

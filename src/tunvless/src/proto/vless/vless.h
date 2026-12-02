@@ -164,6 +164,8 @@ static inline const struct vless_node *vless_dl(const struct vless_node *n) {
     return n->dl && n->dl != &SL_DL_FULL ? n->dl : NULL;
 }
 
+void vless_node_hosts(const struct vless_node *n, void (*fn)(void *ud, const char *host, uint16_t port), void *ud);
+
 /* Turn a subscription file as read into text for vless_parse_sub: a JSON or YAML config and a
  * list of links are returned as is, base64 is decoded into dec. Details in sub.c. */
 const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n);

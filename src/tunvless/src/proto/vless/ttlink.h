@@ -14,7 +14,7 @@
 #define TT_NUL "TrustTunnel: NUL byte in a string"
 #define TT_CERT "TrustTunnel: certificate chain too long"
 #define TT_FULL "too many distinct keys"
-#define TT_STAGE "TrustTunnel: not carried yet"
+#define TT_CR "TrustTunnel: client_random not carried yet"
 #define TT_CERT_MAX 16
 #define TT_CERT_BYTES 16384
 

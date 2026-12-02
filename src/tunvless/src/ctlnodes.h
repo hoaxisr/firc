@@ -1,6 +1,7 @@
 #ifndef TUNVLESS_CTLNODES_H
 #define TUNVLESS_CTLNODES_H
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 struct ctln_hooks {
@@ -15,5 +16,7 @@ struct ctln_hooks {
 int ctln_start(const struct ctln_hooks *h);
 void ctln_read(FILE *in);
 void ctln_pin_extra(char **hosts, size_t n);
+struct ctln_hosts { char **h; size_t n, cap; };
+void ctln_want_pin(void *ud, const char *host, uint16_t port);
 
 #endif

@@ -2225,10 +2225,18 @@ static void t_tt_links(void) {
     const char *link = TTV[0].link;
     vless_set_insecure(0);
 
-    check_n("a_tt_link_is_trusttunnel_not_carried_yet: rc", 1, vless_parse_url(link, &n));
-    check_n("a_tt_link_is_trusttunnel_not_carried_yet: proto", VLESS_PROTO_TT, n.proto);
-    check("a_tt_link_is_trusttunnel_not_carried_yet: reason", TT_STAGE, n.skip_reason);
-    check("a_tt_link_is_trusttunnel_not_carried_yet: host", "192.0.2.10", n.host);
+    check_n("a_tt_link_is_a_usable_trusttunnel_node: rc", 0, vless_parse_url(link, &n));
+    check_n("a_tt_link_is_a_usable_trusttunnel_node: proto", VLESS_PROTO_TT, n.proto);
+    check("a_tt_link_is_a_usable_trusttunnel_node: reason", "", n.skip_reason);
+    check("a_tt_link_is_a_usable_trusttunnel_node: host", "192.0.2.10", n.host);
+    const char *cr = NULL;
+    for (size_t i = 0; i < sizeof TTV / sizeof TTV[0] && !cr; i++)
+        if (TTV[i].ok && TTV[i].crp && TTV[i].crp[0] && !TTV[i].skip && TTV[i].upstream == 1 && !TTV[i].sub &&
+            !TTV[i].nul)
+            cr = TTV[i].link;
+    check_n("a_tt_link_with_client_random_is_not_carried_yet: found", 1, cr != NULL);
+    check_n("a_tt_link_with_client_random_is_not_carried_yet: rc", 1, cr ? vless_parse_url(cr, &n) : -9);
+    check("a_tt_link_with_client_random_is_not_carried_yet: reason", TT_CR, n.skip_reason);
 
     const char *skip = NULL;
     for (size_t i = 0; i < sizeof TTV / sizeof TTV[0] && !skip; i++)
@@ -2239,27 +2247,27 @@ static void t_tt_links(void) {
           n.skip_reason);
     vless_set_insecure(1);
     vless_parse_url(skip, &n);
-    check("a_tt_link_skipping_verification_with_insecure_is_not_carried_yet", TT_STAGE, n.skip_reason);
+    check("a_tt_link_skipping_verification_with_insecure_is_usable", "", n.skip_reason);
     vless_set_insecure(0);
 
     char *list = tt_cat("vless://u@h.example:443?security=none#a\n", link, "\n");
     size_t got = hs_parse(list, nodes, &st);
-    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: usable", 1, (long)got);
-    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: skipped", 1, (long)st.skipped);
-    check_n("a_tt_link_in_a_list_is_skipped_not_foreign: foreign", 0, (long)st.foreign);
-    check("a_tt_link_in_a_list_is_skipped_not_foreign: reason", TT_STAGE, hs_reason(&st));
+    check_n("a_tt_link_in_a_list_is_a_node: usable", 2, (long)got);
+    check_n("a_tt_link_in_a_list_is_a_node: skipped", 0, (long)st.skipped);
+    check_n("a_tt_link_in_a_list_is_a_node: foreign", 0, (long)st.foreign);
+    check_n("a_tt_link_in_a_list_is_a_node: proto", VLESS_PROTO_TT, nodes[1].proto);
     char *b = tt_b64(list);
     char dec[4096];
     got = hs_parse(vless_sub_text(b, strlen(b), dec, sizeof dec), nodes, &st);
-    check_n("a_tt_link_in_a_base64_list_is_skipped: usable", 1, (long)got);
-    check_n("a_tt_link_in_a_base64_list_is_skipped: skipped", 1, (long)st.skipped);
+    check_n("a_tt_link_in_a_base64_list_is_a_node: usable", 2, (long)got);
+    check_n("a_tt_link_in_a_base64_list_is_a_node: skipped", 0, (long)st.skipped);
     free(b);
     free(list);
 
     char *glued = tt_cat("vless://u@h.example:443?security=none#Seattle", link, "\n");
     got = hs_parse(glued, nodes, &st);
-    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: usable", 1, (long)got);
-    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: skipped", 1, (long)st.skipped);
+    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: usable", 2, (long)got);
+    check_n("a_tt_link_glued_after_a_name_splits_by_scheme: skipped", 0, (long)st.skipped);
     check("a_tt_link_glued_after_a_name_splits_by_scheme: first name", "Seattle", nodes[0].name);
     free(glued);
 

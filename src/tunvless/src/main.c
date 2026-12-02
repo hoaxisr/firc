@@ -30,6 +30,7 @@
 #include "hy2check.h"
 #include "hy2dial.h"
 #include "hy2node.h"
+#include "ttdial.h"
 #include "vldial.h"
 #include "stack.h"
 #include "pool.h"
@@ -479,7 +480,8 @@ static int cmd_list(void) {
         char nm[sizeof n->name], h[sizeof n->host], t[sizeof n->type], sc[sizeof n->security];
         int hy2 = n->proto == VLESS_PROTO_HY2;
         printf("%d\t%s\t%s:%u\t%s/%s%s%s%s\n", i, field(n->name, nm, sizeof nm), field(n->host, h, sizeof h), n->port,
-               hy2 ? "hysteria2" : field(n->type, t, sizeof t), field(n->security, sc, sizeof sc),
+               hy2 ? "hysteria2" : n->proto == VLESS_PROTO_TT ? "trusttunnel" : field(n->type, t, sizeof t),
+               field(n->security, sc, sizeof sc),
                n->flow[0] ? " vision" : "", n->encryption ? " encryption" : "",
                hy2 && !strcmp(n->obfs, "salamander") ? " salamander" : "");
     }
@@ -488,11 +490,13 @@ static int cmd_list(void) {
 
 static int node_probe(const struct vless_node *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
+    if (v->proto == VLESS_PROTO_TT) return tt_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
     return vless_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
 }
 
 static int node_probe6(const struct vless_node *v, int timeout_s, char *why, size_t why_n) {
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe6(v, timeout_s, why, why_n);
+    if (v->proto == VLESS_PROTO_TT) return tt_probe6(v, timeout_s, why, why_n);
     return vless_probe6(v, timeout_s, why, why_n);
 }
 
@@ -564,6 +568,12 @@ static int named(void) {
 /* Resolve every candidate's names once, before any route points into the device (trdial.c says
  * why). A candidate whose name or download name does not resolve is left out: the pool could not reach it later
  * without a DNS query that may itself go into the tunnel. -1 — none resolves. */
+static void pin_any(void *ud, const char *host, uint16_t port) {
+    (void)port;
+    int *rc = ud, r = transport_pin_host(host);
+    if (r > 0 ? *rc <= 0 : r == TR_EPINFULL && *rc == TR_EDNS) *rc = r;
+}
+
 static int pin_candidates(void) {
     unsigned step = 5;
     char *ok = calloc(g_sel_n, 1);
@@ -579,7 +589,9 @@ static int pin_candidates(void) {
         for (size_t k = 0; k < g_sel_n; k++) {
             const struct vless_node *n = vnode(g_sel[k]), *d = vless_dl(n);
             const char *h = n->host;
-            int rc = transport_pin_host(h);
+            int rc = TR_EDNS;
+            if (n->tt_addrs) vless_node_hosts(n, pin_any, &rc);
+            else rc = transport_pin_host(h);
             if (rc > 0 && d) {
                 h = d->host;
                 rc = transport_pin_host(h);
@@ -621,20 +633,58 @@ static int pin_candidates(void) {
     }
 }
 
+struct reach_ent { char host[128]; uint16_t port; size_t node; };
+struct reachset { struct reach_ent *e; size_t n, cap, node; };
+
+static void reach_add(void *ud, const char *host, uint16_t port) {
+    struct reachset *s = ud;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 16;
+        struct reach_ent *e = realloc(s->e, cap * sizeof *e);
+        if (!e) return;
+        s->e = e;
+        s->cap = cap;
+    }
+    struct reach_ent *e = &s->e[s->n++];
+    snprintf(e->host, sizeof e->host, "%s", host);
+    e->port = port;
+    e->node = s->node;
+}
+
 static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err) {
-    const char **h = malloc((n ? n : 1) * sizeof(*h));
-    uint16_t *p = malloc((n ? n : 1) * sizeof(*p));
+    struct reachset s = { 0 };
+    for (size_t k = 0; k < n; k++) {
+        const struct vless_node *v = nodes[k];
+        s.node = k;
+        if (v->tt_addrs) vless_node_hosts(v, reach_add, &s);
+        else reach_add(&s, v->host, v->port);
+    }
+    size_t m = s.n ? s.n : 1;
+    const char **h = malloc(m * sizeof *h);
+    uint16_t *p = malloc(m * sizeof *p);
+    char *eok = malloc(m);
+    int *eerr = malloc(m * sizeof *eerr);
     int rc = -1;
-    if (h && p) {
-        for (size_t k = 0; k < n; k++) {
-            const struct vless_node *v = nodes[k];
-            h[k] = v->host;
-            p[k] = v->port;
+    if (h && p && eok && eerr) {
+        for (size_t i = 0; i < s.n; i++) { h[i] = s.e[i].host; p[i] = s.e[i].port; }
+        rc = tr_reach(h, p, s.n, timeout_ms, eok, eerr);
+        memset(ok, 0, n);
+        for (size_t k = 0; k < n; k++) err[k] = TR_EDNS;
+        for (size_t i = s.n; i-- > 0;) {
+            size_t k = s.e[i].node;
+            if (eok[i]) { ok[k] = 1; err[k] = 0; }
+            else if (!ok[k]) err[k] = eerr[i];
         }
-        rc = tr_reach(h, p, n, timeout_ms, ok, err);
+        if (rc >= 0) {
+            rc = 0;
+            for (size_t k = 0; k < n; k++) rc += ok[k];
+        }
     }
     free(h);
     free(p);
+    free(eok);
+    free(eerr);
+    free(s.e);
     return rc;
 }
 
@@ -649,11 +699,12 @@ static const char *pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;
 }
 static unsigned node_kind(const void *node) {
-    return ((const struct vless_node *)node)->proto == VLESS_PROTO_HY2;
+    uint8_t p = ((const struct vless_node *)node)->proto;
+    return p == VLESS_PROTO_HY2 ? 1 : p == VLESS_PROTO_TT ? 2 : 0;
 }
 
 static const struct pool_proto g_proto = {
-    .ops = &vless_dialer, .alt = {&hy2_dialer}, .kind = node_kind,
+    .ops = &vless_dialer, .alt = {&hy2_dialer, &tt_dialer}, .kind = node_kind,
     .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .name = pool_name,
 };
 
@@ -729,30 +780,34 @@ static int covered(uint32_t a, const struct route *r) {
     return (a & mask) == (r->dst & mask);
 }
 
+struct addrset { uint32_t *a; int n, cap; };
+
+static void add_server(void *ud, const char *host, uint16_t port) {
+    (void)port;
+    struct addrset *s = ud;
+    uint32_t a[16];
+    int an = transport_pinned_addrs(host, a, 16);
+    for (int i = 0; i < an; i++) {
+        int dup = 0;
+        for (int j = 0; j < s->n && !dup; j++) dup = s->a[j] == a[i];
+        if (dup) continue;
+        if (s->n == s->cap) {
+            int cap = s->cap ? s->cap * 2 : 16;
+            uint32_t *p = realloc(s->a, (size_t)cap * sizeof(*p));
+            if (!p) return;
+            s->a = p;
+            s->cap = cap;
+        }
+        s->a[s->n++] = a[i];
+    }
+}
+
 /* Server addresses of every candidate, each once: the pool may move to any of them. */
 static int server_addrs(uint32_t **out) {
-    int n = 0, cap = 0;
-    uint32_t *all = NULL;
-    for (size_t k = 0; k < g_sel_n; k++) {
-        const struct vless_node *nd = vnode(g_sel[k]), *d = vless_dl(nd);
-        uint32_t a[32];
-        int an = transport_pinned_addrs(nd->host, a, 16);
-        if (d) an += transport_pinned_addrs(d->host, a + an, 16);
-        for (int i = 0; i < an; i++) {
-            int dup = 0;
-            for (int j = 0; j < n && !dup; j++) dup = all[j] == a[i];
-            if (dup) continue;
-            if (n == cap) {
-                cap = cap ? cap * 2 : 16;
-                uint32_t *p = realloc(all, (size_t)cap * sizeof(*p));
-                if (!p) { *out = all; return n; }
-                all = p;
-            }
-            all[n++] = a[i];
-        }
-    }
-    *out = all;
-    return n;
+    struct addrset s = { 0 };
+    for (size_t k = 0; k < g_sel_n; k++) vless_node_hosts(vnode(g_sel[k]), add_server, &s);
+    *out = s.a;
+    return s.n;
 }
 
 /* Add a host route and record it, under one lock: a stop in between would otherwise leave it. */

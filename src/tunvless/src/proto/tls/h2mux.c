@@ -23,7 +23,7 @@
 
 static const uint16_t GO_ID[4] = { 0x02, 0x04, 0x05, 0x06 };
 static const uint32_t GO_VAL[4] = { 0, H2M_STREAM_WIN, H2M_FRAME_IN, H2M_HDR_LIST };
-const struct h2m_conf H2M_GO = { GO_ID, GO_VAL, 4, H2M_CONN_INC, H2M_STREAM_WIN, 0, 0, 0 };
+const struct h2m_conf H2M_GO = { GO_ID, GO_VAL, 4, H2M_CONN_INC, H2M_STREAM_WIN, 0, 0, 0, 0 };
 
 static struct h2mux_scratch *scratch(void) {
     return ts_get(TS_H2MUX, sizeof(struct h2mux_scratch));

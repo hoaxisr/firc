@@ -572,6 +572,8 @@ static void x_status(void *ctx, uint16_t slot, int status) {
     e->seen = 1;
     e->status = status;
     if (x->h2c->end_data) {
+        if (status == 200 && x->h2c->stream_max > x->h2c->stream_win)
+            h2m_raise(&x->h2, slot, (uint32_t)(x->h2c->stream_max - x->h2c->stream_win));
         wake(x, e, XW_DONE, status == 200 ? 0 : H2_ESTATUS);
         if (status != 200) ent_end(x, e, H2_ESTATUS);
         return;
@@ -1442,6 +1444,11 @@ size_t xc_q_skip(struct xc_q *q, size_t n) {
         got += k;
     }
     return got;
+}
+
+int xs_end(const struct xs *s) {
+    struct xc_st *e = ent(s);
+    return e && e->ended ? e->code : 0;
 }
 
 int xs_status(const struct xs *s) {

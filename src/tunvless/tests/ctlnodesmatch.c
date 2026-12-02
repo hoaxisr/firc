@@ -7,6 +7,7 @@
 #include "nodes.h"
 #include "vless.h"
 #include "vlink.h"
+#include "ttlink.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>
@@ -181,6 +182,22 @@ static int idx_of(const char *host) {
     return nodes_find(l);
 }
 
+static void tt_link_of(char *out, size_t n, const char *addrs) {
+    struct vless_node v;
+    memset(&v, 0, sizeof v);
+    v.proto = VLESS_PROTO_TT;
+    v.auth = "u:p";
+    v.tt_ulen = 1;
+    snprintf(v.sni, sizeof v.sni, "%s", "vpn.example.invalid");
+    v.vcn = "vpn.example.invalid";
+    v.tt_addrs = addrs;
+    v.tt_prof = 0xFF;
+    v.tt_v6 = 1;
+    char *l = tt_link_build(&v);
+    snprintf(out, n, "%s", l ? l : "");
+    free(l);
+}
+
 static int pub_is(int k, int n, const int *c) {
     pthread_mutex_lock(&g_mu);
     int ok = k < g_pub_n && g_pub[k].n == n;
@@ -246,6 +263,18 @@ int main(void) {
     /* catches: a resolved host not republished, or the order taken from resolution */
     check("each resolved host republishes, in command order", 1,
           pub_is(3, 2, (int[]){ p1, h3 }) && pub_is(4, 3, (int[]){ p1, h2, h3 }));
+
+    char tl[512], tb[600];
+    tt_link_of(tl, sizeof tl, "bad6:443\nhold7:443");
+    snprintf(tb, sizeof tb, "nodes\n%s\n\n", tl);
+    int tpubs = g_pub_n;
+    put(tb);
+    wait_for(&g_holding[7], 1, 1000);
+    check("a TrustTunnel node's second address is pinned too", 1, g_holding[7]);
+    release(7);
+    wait_for(&g_pub_n, tpubs + 1, 2000);
+    int ti = nodes_find(tl);
+    check("a TrustTunnel node is published once any of its addresses resolves", 1, ti >= 0 && pub_is(tpubs, 1, &ti));
 
     int pubs = g_pub_n, acks = g_ack_n;
     int64_t t0 = ms_now();

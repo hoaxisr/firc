@@ -44,6 +44,7 @@ struct h2m_conf {
     int32_t stream_win;
     uint32_t table;
     uint8_t end_data, no_ping;
+    int32_t stream_max;
 };
 
 extern const struct h2m_conf H2M_GO;

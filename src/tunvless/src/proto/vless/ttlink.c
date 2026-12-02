@@ -421,3 +421,17 @@ char *tt_link_build(const struct vless_node *n) {
     free(e);
     return out;
 }
+
+void vless_node_hosts(const struct vless_node *n, void (*fn)(void *ud, const char *host, uint16_t port), void *ud) {
+    const struct vless_node *d = vless_dl(n);
+    if (!n->tt_addrs) fn(ud, n->host, n->port);
+    if (d) fn(ud, d->host, d->port);
+    for (const char *p = n->tt_addrs; p && *p;) {
+        size_t k = strcspn(p, "\n");
+        struct span a = { (const unsigned char *)p, k, 1 };
+        char h[sizeof n->host];
+        uint16_t port;
+        if (addr_split(&a, h, sizeof h, &port)) fn(ud, h, port);
+        p += k + (p[k] != 0);
+    }
+}

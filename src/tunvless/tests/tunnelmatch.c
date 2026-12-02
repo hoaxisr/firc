@@ -7674,11 +7674,11 @@ static void t_k_fd_table(void) {
     struct rlimit save, rl;
     getrlimit(RLIMIT_NOFILE, &save);
     rl = save;
-    rl.rlim_cur = 940;
+    rl.rlim_cur = FD_RESERVE + 100;
     setrlimit(RLIMIT_NOFILE, &rl);
     park_cap_init();
     int cap100 = park_cap();
-    rl.rlim_cur = 840;
+    rl.rlim_cur = FD_RESERVE;
     setrlimit(RLIMIT_NOFILE, &rl);
     park_cap_init();
     int cap0 = park_cap();
@@ -10960,8 +10960,9 @@ static void t_hopping_links_take_their_fds_from_the_parked_cap(void) {
     setrlimit(RLIMIT_NOFILE, &save);
     park_cap_init();
     check(carried, "fd_extra reaches both kinds' hosts, the pool's copy carries the stack's");
-    check(none == 184 && two == 180 && back == 184 && park_cap() == PARK_MAX,
-          "at 1024 fds the parked cap is 184, 180 with two hopping links, 184 again after them");
+    check(none == 1024 - FD_RESERVE && two == 1024 - FD_RESERVE - 4 && back == 1024 - FD_RESERVE &&
+              park_cap() == PARK_MAX,
+          "at 1024 fds the parked cap is what FD_RESERVE leaves, 4 less with two hopping links, back after them");
     k_reset();
 }
 
@@ -11300,6 +11301,24 @@ static void t_a_third_kind_has_its_own_table(void) {
           "  a kind with no table beside it opens as kind 0");
     g_pl_ops.close(buf);
     g_pl_ops.clear(buf);
+    g_d1_ops.caps = DC_REACH | DC_NO_UDP;
+    g_pl.slot[1].node = 1;
+    g_pl.slot[1].up = 1;
+    int udp2 = 0, tcp2 = 0;
+    for (int i = 0; i < 64; i++) {
+        struct flow_key kk = cli_key();
+        kk.dst.b[3] = (uint8_t)i;
+        kk.proto = IPPROTO_UDP;
+        if (g_pl_ops.flow_open(&g_pl, buf, &kk, 1) == 0 && ps->kind == 2) udp2++;
+        g_pl_ops.close(buf);
+        g_pl_ops.clear(buf);
+        kk.proto = IPPROTO_TCP;
+        if (g_pl_ops.flow_open(&g_pl, buf, &kk, 0) == 0 && ps->kind == 2) tcp2++;
+        g_pl_ops.close(buf);
+        g_pl_ops.clear(buf);
+    }
+    check(tcp2 > 0 && udp2 == 0, "  UDP to a mixed pool never lands on a table without UDP, TCP does");
+    g_d1_ops.caps = DC_REACH;
     free(buf);
     static struct xconn x2, x0;
     x2.ref = (struct xc_ref){ &g_fn[1], -1, 0 };
