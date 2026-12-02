@@ -5192,10 +5192,33 @@ static void hfl_put(void *arg, const unsigned char *name, size_t nl, const unsig
 
 static int ttd_headers(size_t n, uint32_t sid, struct hfl *h) {
     static struct hpd_scratch sc;
+    struct hfl skip;
     memset(h, 0, sizeof *h);
-    struct fr_at f = frame_in(g_pb, n, FR_HEADERS, sid, 0);
-    if (!f.found) return -1;
-    return hpd_block(&g_tthd, &sc, g_pb + f.body, f.len, hfl_put, h);
+    int rc = -1;
+    for (size_t p = 0; p + 9 <= n;) {
+        uint32_t len = (uint32_t)g_pb[p] << 16 | (uint32_t)g_pb[p + 1] << 8 | g_pb[p + 2];
+        uint32_t id = ((uint32_t)g_pb[p + 5] << 24 | (uint32_t)g_pb[p + 6] << 16 | (uint32_t)g_pb[p + 7] << 8 | g_pb[p + 8]) & 0x7fffffffu;
+        if (p + 9 + len > n) break;
+        if (g_pb[p + 3] == FR_HEADERS) {
+            memset(&skip, 0, sizeof skip);
+            int r = hpd_block(&g_tthd, &sc, g_pb + p + 9, len, hfl_put, id == sid ? h : &skip);
+            if (id == sid) rc = r;
+        }
+        p += 9 + len;
+    }
+    return rc;
+}
+
+static int wake_has(uint16_t owner, unsigned bit) {
+    for (int i = 0; i < g_wk_n; i++)
+        if (g_wk[i].owner == owner && (g_wk[i].what & bit)) return 1;
+    return 0;
+}
+
+static int wake_rc_has(uint16_t owner, unsigned bit) {
+    for (int i = 0; i < g_wk_n; i++)
+        if (g_wk[i].owner == owner && (g_wk[i].what & bit)) return g_wk[i].rc;
+    return 12345;
 }
 
 static int ttd_count(size_t n, unsigned type) {
@@ -5254,7 +5277,7 @@ static void t_ttd_request(void) {
     tt_mux.pass(t.now, MUXP_LATE);
     n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
     check("ttd: on the same session", 1, g_ttsub_n);
-    check("ttd: decodes", 0, ttd_headers(n, 3, &h));
+    check("ttd: decodes", 0, ttd_headers(n, 5, &h));
     check_str("ttd: the name", ":authority: example.com:443", h.f[1]);
     ttd_done(&t);
 }
@@ -5305,7 +5328,7 @@ static void t_ttd_deadline_and_death(void) {
     check("ttd: and its stream is cancelled", 1, frame_in(g_pb, n, FR_RST_STREAM, 1, 0).found);
     g_wk_n = 0;
     ttd_flow(&t, 2, NULL);
-    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 3, ST200, 1);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 5, ST200, 1);
     ttd_turn(&t);
     check("ttd: the next flow opens", 0, wake_rc(2, XW_DONE));
     close(t.pfd);
@@ -5315,36 +5338,89 @@ static void t_ttd_deadline_and_death(void) {
     ttd_done(&t);
 }
 
+static int ttd_dial_k(struct ttd *t, int k) {
+    if (k >= g_ttsub_n) return -1;
+    tt_mux.dial(&t->n, g_ttsub[k], 3);
+    int fd = accept(t->lfd, NULL, NULL);
+    unsigned char pre[128];
+    if (fd >= 0) peer_drain(fd, pre, sizeof pre, 30);
+    __atomic_store_n(g_ttdone[k], 1, __ATOMIC_RELEASE);
+    g_ttdialed[k] = 1;
+    tt_mux.pass(t->now, MUXP_EARLY);
+    return fd;
+}
+
+static void t_ttd_sessions(void) {
+    struct ttd t;
+    ttd_node(&t);
+    for (int i = 0; i < 8; i++) ttd_flow(&t, i, NULL);
+    check("ttd: 8 flows on one session", 1, g_ttsub_n);
+    ttd_flow(&t, 8, NULL);
+    check("ttd: the 9th opens a second session", 2, g_ttsub_n);
+    for (int i = 9; i < 24; i++) ttd_flow(&t, i, NULL);
+    check("ttd: 24 flows on 3 sessions", 3, g_ttsub_n);
+    ttd_flow(&t, 24, NULL);
+    check("ttd: no 4th session", 3, g_ttsub_n);
+    check("ttd: the 25th goes to the least loaded", 1, g_tts[24].li == g_tts[0].li);
+    check("ttd: each session its own", 1, g_tts[0].li != g_tts[8].li && g_tts[8].li != g_tts[16].li);
+    ttd_done(&t);
+}
+
 static void t_ttd_stream_limit(void) {
     struct ttd t;
     ttd_node(&t);
-    for (int i = 0; i < 101; i++) ttd_flow(&t, i, NULL);
-    check("ttd: 101 flows share one session", 1, g_ttsub_n);
-    ttd_dial(&t);
+    for (int i = 0; i < 128; i++) ttd_flow(&t, i, NULL);
+    for (int i = 0; i < 173; i++) {
+        struct flow_key k;
+        memset(&k, 0, sizeof k);
+        k.dst.b[0] = 1;
+        k.dport = 443;
+        static struct tt_sess more[173];
+        tt_dialer.clear(&more[i]);
+        tt_dialer.flow_open(&t.n, &more[i], &k, 0);
+        struct xc_ref r = { &t.n, 0, 0 };
+        tt_mux.attach(&t.n, &more[i], (uint16_t)(128 + i), &r);
+    }
+    check("ttd: 301 flows on 3 sessions", 3, g_ttsub_n);
+    int fd[3], ok = 1, total = 0, big = -1;
+    for (int k = 0; k < 3; k++) fd[k] = ttd_dial_k(&t, k);
     tt_mux.pass(t.now, MUXP_LATE);
-    size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 100);
-    check("ttd: 100 open before the server's SETTINGS", 100, ttd_count(n, FR_HEADERS));
+    for (int k = 0; k < 3; k++) {
+        size_t n = peer_drain(fd[k], g_pb, sizeof g_pb, 100);
+        int c = ttd_count(n, FR_HEADERS);
+        ok &= c <= 100;
+        total += c;
+        if (c == 100 && big < 0 && frame_in(g_pb, n, FR_HEADERS, 199, 0).found) big = k;
+    }
+    check("ttd: no session opens over 100 before the server's SETTINGS", 1, ok);
+    check("ttd: 300 open, one waits", 300, total);
     static const unsigned char set[6] = { 0x00, 0x03, 0x00, 0x00, 0x03, 0xe8 };
-    pw(t.pfd, FR_SETTINGS, 0, 0, set, 6);
-    ttd_turn(&t);
+    for (int k = 0; k < 3; k++) pw(fd[k], FR_SETTINGS, 0, 0, set, 6);
+    for (unsigned i = 0; i < 3; i++) tt_mux.event(i, EPOLLIN);
     tt_mux.pass(t.now, MUXP_LATE);
-    n = peer_drain(t.pfd, g_pb, sizeof g_pb, 100);
-    check("ttd: the last one opens on the server's SETTINGS", 1, frame_in(g_pb, n, FR_HEADERS, 201, 0).found);
+    int opened = 0;
+    for (int k = 0; k < 3; k++) {
+        size_t n = peer_drain(fd[k], g_pb, sizeof g_pb, 100);
+        opened += ttd_count(n, FR_HEADERS);
+    }
+    check("ttd: on the server's SETTINGS the waiting flow and each deferred _check open", 4, opened);
+    for (int k = 0; k < 3; k++) if (fd[k] >= 0) close(fd[k]);
     ttd_done(&t);
 }
 
 static void t_ttd_goaway_and_udp(void) {
     struct ttd t;
     ttd_node(&t);
-    for (int i = 0; i < 101; i++) ttd_flow(&t, i, NULL);
+    ttd_flow(&t, 1, NULL);
     ttd_dial(&t);
     tt_mux.pass(t.now, MUXP_LATE);
     peer_drain(t.pfd, g_pb, sizeof g_pb, 100);
     unsigned char ga[8] = { 0, 0, 0, 0, 0, 0, 0, 0x64 };
     pw(t.pfd, FR_GOAWAY, 0, 0, ga, 8);
     ttd_turn(&t);
-    check("ttd: GOAWAY 0x64 ends a waiting flow as authentication", TT_EAUTH, wake_rc(100, XW_DONE));
-    check("ttd: and reaches the node's health", TT_EAUTH, g_ttseen_rc);
+    check("ttd: GOAWAY 0x64 reaches the node's health as authentication", TT_EAUTH, g_ttseen_rc);
+    ttd_flow(&t, 2, NULL);
+    check("ttd: and the next flow gets a new session", 2, g_ttsub_n);
     ttd_done(&t);
 }
 
@@ -5576,9 +5652,9 @@ static void t_ttdu_refused_and_death(void) {
     check("ttdu: the next UDP flow is ready", XA_READY, ttd_uflow(&t, 2, 7001, 0, 53));
     tt_mux.pass(t.now, MUXP_LATE);
     size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
-    check("ttdu: on a new _udp2", 1, frame_in(g_pb, n, FR_HEADERS, 3, 0).found);
+    check("ttdu: on a new _udp2", 1, frame_in(g_pb, n, FR_HEADERS, 5, 0).found);
     static const unsigned char st407[] = { 0x08, 0x03, '4', '0', '7' };
-    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 3, st407, sizeof st407);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 5, st407, sizeof st407);
     ttd_turn(&t);
     check("ttdu: 407 on _udp2 is authentication", TT_EAUTH, g_tts[2].why_rc);
     check("ttdu: and reaches the node's health", TT_EAUTH, g_ttseen_rc);
@@ -5592,6 +5668,134 @@ static void t_ttdu_refused_and_death(void) {
     ttd_turn(&t);
     check("ttdu: session death ends the UDP flows", -1, ttd_uread(1, got, sizeof got));
     check("ttdu: as a lost node", 1, tt_mux.cut(&g_tts[1]));
+    ttd_done(&t);
+}
+
+
+static void t_ttd_check(void) {
+    struct ttd t;
+    ttd_node(&t);
+    ttd_flow(&t, 1, NULL);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    struct hfl h;
+    check("ttd check: a new session sends _check", 0, ttd_headers(n, 3, &h));
+    check_str("ttd check: :authority _check", ":authority: _check", h.f[1]);
+    check_str("ttd check: user-agent Linux unknown", "user-agent: Linux unknown", h.f[2]);
+    char why[128];
+    check("ttd check: before its answer the probe dials", 1, g_ttsub_n == 1);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, ST200, 1);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    ttd_turn(&t);
+    check("ttd check: 200 with END_STREAM passes, the flow lives", 0, wake_rc(1, XW_DONE));
+    check("ttd check: the probe answers from the live session", 0, tt_probe_timed(&t.n, 2, why, sizeof why, NULL, NULL));
+    check_str("ttd check: without a connection", "live session", why);
+    char why2[128] = "";
+    check("ttd check: the pool's ping answers from it too", 0, tt_probe_ping(&t.n, 0, 2, why2, sizeof why2));
+    check_str("ttd check: also without a connection", "live session", why2);
+    t.now += 31000;
+    tt_mux.pass(t.now, MUXP_LATE);
+    n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    check("ttd check: a session with flows is checked every 30 s", 1, frame_in(g_pb, n, FR_HEADERS, 5, 0).found);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 5, ST200, 1);
+    ttd_turn(&t);
+    t.now += 31000;
+    tt_mux.pass(t.now, MUXP_LATE);
+    n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    check("ttd check: the next one", 1, frame_in(g_pb, n, FR_HEADERS, 7, 0).found);
+    t.now += 3000;
+    pw(t.pfd, FR_DATA, 0, 1, "in", 2);
+    ttd_turn(&t);
+    t.now += 5000;
+    tt_mux.pass(t.now, MUXP_LATE);
+    check("ttd check: inbound bytes cancel a late check", 0, tt_mux.cut(&g_tts[1]));
+    t.now += 31000;
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    t.now += 7000;
+    tt_mux.pass(t.now, MUXP_LATE);
+    tt_mux.pass(t.now, MUXP_LATE);
+    check("ttd check: 7 s without an answer ends the session", 1, tt_mux.cut(&g_tts[1]));
+    ttd_done(&t);
+    ttd_node(&t);
+    ttd_flow(&t, 1, NULL);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    static const unsigned char st403[] = { 0x08, 0x03, '4', '0', '3' };
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 3, st403, sizeof st403);
+    ttd_turn(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    check("ttd check: a non-200 check ends the session, the flow cut", TT_ECHECK, wake_rc_has(1, XW_DONE));
+    ttd_done(&t);
+}
+
+static void t_ttd_fatal_all(void) {
+    struct ttd t;
+    ttd_node(&t);
+    for (int i = 0; i < 9; i++) ttd_flow(&t, i, NULL);
+    int f0 = ttd_dial_k(&t, 0), f1 = ttd_dial_k(&t, 1);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(f0, g_pb, sizeof g_pb, 50);
+    peer_drain(f1, g_pb, sizeof g_pb, 50);
+    static const unsigned char st407[] = { 0x08, 0x03, '4', '0', '7' };
+    pw(f0, FR_HEADERS, FLAG_END_HEADERS, 1, st407, sizeof st407);
+    tt_mux.event(0, EPOLLIN);
+    tt_mux.pass(t.now, MUXP_LATE);
+    tt_mux.pass(t.now, MUXP_LATE);
+    check("ttd fatal: 407 on one session", TT_EAUTH, g_ttseen_rc);
+    check("ttd fatal: ends the node's other session too", TT_EAUTH, wake_rc_has(8, XW_DONE));
+    if (f0 >= 0) close(f0);
+    if (f1 >= 0) close(f1);
+    ttd_done(&t);
+}
+
+
+static void t_ttd_backoff(void) {
+    struct ttd t;
+    ttd_node(&t);
+    ttd_flow(&t, 1, NULL);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    close(t.pfd);
+    t.pfd = -1;
+    ttd_turn(&t);
+    tt_dialer.close(&g_tts[1]);
+    check("ttd back: a session dead before its check holds new ones", TT_EBACK, ttd_flow(&t, 2, NULL));
+    check("ttd back: no dial", 1, g_ttsub_n);
+    t.now += 1000;
+    tt_mux.pass(t.now, MUXP_EARLY);
+    check("ttd back: after 1 s a flow opens a new session", XA_WAIT, ttd_flow(&t, 3, NULL));
+    check("ttd back: dialled", 2, g_ttsub_n);
+    ttd_done(&t);
+}
+
+struct ttping { int lfd; unsigned char got[512]; size_t n; };
+
+static void *ttping_run(void *a) {
+    struct ttping *p = a;
+    int fd = accept(p->lfd, NULL, NULL);
+    if (fd < 0) return NULL;
+    p->n = peer_drain(fd, p->got, sizeof p->got, 300);
+    close(fd);
+    return NULL;
+}
+
+static void t_ttd_ping(void) {
+    struct ttd t;
+    ttd_node(&t);
+    struct ttping p = { t.lfd, { 0 }, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, ttping_run, &p);
+    char why[128];
+    int rc = tt_probe_ping(&t.n, 0, 2, why, sizeof why);
+    pthread_join(th, NULL);
+    check("ttd ping: TLS and HTTP/2 up pass", 0, rc);
+    check("ttd ping: no request the server would count", 0,
+          p.n > 24 ? frame_in(p.got + 24, p.n - 24, FR_HEADERS, 1, 0).found : 1);
+    t.n.tt_v6 = 0;
+    check("ttd ping: IPv6 only when the link says so", 1, tt_probe_ping(&t.n, 1, 2, why, sizeof why) != 0);
     ttd_done(&t);
 }
 
@@ -5619,6 +5823,7 @@ int main(void) {
     t_ttd_request();
     t_ttd_statuses();
     t_ttd_deadline_and_death();
+    t_ttd_sessions();
     t_ttd_stream_limit();
     t_ttd_goaway_and_udp();
     t_ttd_dropped();
@@ -5626,6 +5831,10 @@ int main(void) {
     t_ttdu_frames();
     t_ttdu_ports_and_queue();
     t_ttdu_refused_and_death();
+    t_ttd_fatal_all();
+    t_ttd_backoff();
+    t_ttd_ping();
+    t_ttd_check();
     t_seal_is_write();
     t_ramp_small_records();
     t_ramp_one_write();

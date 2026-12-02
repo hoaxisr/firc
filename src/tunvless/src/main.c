@@ -693,9 +693,13 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
 
 /* The pool's view of a node. */
 static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
+    const struct vless_node *v = node;
+    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 0, timeout_s, why, why_n);
     return node_probe(node, timeout_s, why, why_n, NULL, NULL);
 }
 static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n) {
+    const struct vless_node *v = node;
+    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n);
     return node_probe6(node, timeout_s, why, why_n);
 }
 static const char *pool_name(const void *node) {

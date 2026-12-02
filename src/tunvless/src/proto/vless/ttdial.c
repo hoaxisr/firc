@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -16,6 +17,16 @@
 #define TT_AUTH_MAX 768
 #define NO_LINK 0xFF
 #define TT_UOWNER 0xFFFE
+#define TT_COWNER 0xFFFD
+#define TT_SESS 3
+#define TT_SESS_CONNS 8
+#define TT_CHECK_MS 30000
+#define TT_CHECK_TMO 7000
+#define TT_ALIVE_MS 5000
+#define TT_ALIVE_N 64
+#define TT_BACK_N 8
+#define TT_BACK_MS 1000
+#define TT_BACK_MAX 10000
 #define TT_UHDR 40u
 #define TT_UMAX ((65535u - 8) + 40 - 4)
 #define TT_QN 64
@@ -34,10 +45,10 @@ struct tl {
     struct xconn *x;
     const struct vless_node *node;
     struct tt_sess *head;
-    struct xs u;
-    uint64_t used_ms;
+    struct xs u, chk;
+    uint64_t used_ms, chk_at, chk_last, chk_rx;
     uint32_t gen, uleft;
-    uint8_t used, dialing, watched, in, out, gone, auth, uh_n, ukeep;
+    uint8_t used, dialing, watched, in, out, gone, auth, uh_n, ukeep, chk_ok, active;
     unsigned char uh[TT_UHDR];
     struct tt_sess *uto;
     uint16_t upay_n;
@@ -49,7 +60,64 @@ static __thread struct mux_host g_h;
 static __thread uint64_t g_now, g_tick;
 static __thread uint8_t g_ticked;
 static __thread char g_why[160];
+static __thread struct { const void *node; uint64_t until, step; } g_back[TT_BACK_N];
+
+static unsigned back_at(const void *node) {
+    unsigned k = 0;
+    for (unsigned i = 0; i < TT_BACK_N; i++) {
+        if (g_back[i].node == node) return i;
+        if (g_back[i].until < g_back[k].until) k = i;
+    }
+    if (g_back[k].node != node) {
+        g_back[k].node = node;
+        g_back[k].until = g_back[k].step = 0;
+    }
+    return k;
+}
+
+static void back_fail(const void *node) {
+    unsigned k = back_at(node);
+    uint64_t st = g_back[k].step ? g_back[k].step * 13 / 10 : TT_BACK_MS;
+    g_back[k].step = st > TT_BACK_MAX ? TT_BACK_MAX : st;
+    g_back[k].until = g_now + g_back[k].step;
+}
+
+static void back_ok(const void *node) {
+    unsigned k = back_at(node);
+    g_back[k].until = g_back[k].step = 0;
+}
+
+static int back_on(const void *node) {
+    for (unsigned i = 0; i < TT_BACK_N; i++)
+        if (g_back[i].node == node) return g_now < g_back[i].until;
+    return 0;
+}
 static unsigned char g_src4[16], g_src6[16];
+static pthread_mutex_t g_alive_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { const void *node; uint64_t at; } g_alive[TT_ALIVE_N];
+
+static void alive_put(const void *node) {
+    uint64_t now = tr_mono_ms();
+    pthread_mutex_lock(&g_alive_mu);
+    unsigned k = 0;
+    for (unsigned i = 0; i < TT_ALIVE_N; i++) {
+        if (g_alive[i].node == node) { k = i; break; }
+        if (g_alive[i].at < g_alive[k].at) k = i;
+    }
+    g_alive[k].node = node;
+    g_alive[k].at = now;
+    pthread_mutex_unlock(&g_alive_mu);
+}
+
+static int alive_fresh(const void *node) {
+    uint64_t now = tr_mono_ms();
+    int ok = 0;
+    pthread_mutex_lock(&g_alive_mu);
+    for (unsigned i = 0; i < TT_ALIVE_N && !ok; i++)
+        ok = g_alive[i].node == node && now - g_alive[i].at < TT_ALIVE_MS;
+    pthread_mutex_unlock(&g_alive_mu);
+    return ok;
+}
 
 void tt_udp_source(uint32_t v4_be, const unsigned char v6[16]) {
     memcpy(g_src4, &v4_be, 4);
@@ -323,22 +391,74 @@ static void serve(struct tl *l) {
 }
 
 static void link_dead(struct tl *l, int rc) {
+    if (!l->chk_ok && !l->gone) back_fail(l->node);
     unwatch(l);
     fail_waiting(l, rc);
     udp_end(l, rc);
+    for (struct tt_sess *s = l->head; s; s = s->next)
+        if (!s->udp && s->st == S_STREAM && s->s.x) {
+            s->why_rc = rc;
+            wake(s, xs_status(&s->s) ? XW_READ : XW_DONE, rc);
+        }
     l->gone = 1;
     link_check(l);
 }
 
 static void auth_check(struct tl *l) {
     if (l->auth) return;
-    int bad = l->x->goaway_code == 0x64 || (l->u.x && xs_status(&l->u) == 407);
+    int bad = l->x->goaway_code == 0x64 || (l->u.x && xs_status(&l->u) == 407) ||
+              (l->chk.x && xs_status(&l->chk) == 407);
     for (struct tt_sess *s = l->head; s && !bad; s = s->next)
         bad = s->st == S_STREAM && s->s.x && xs_status(&s->s) == 407;
     if (!bad) return;
     l->auth = 1;
     l->x->retired = 1;
     if (g_h.seen) g_h.seen(&l->x->ref, TT_EAUTH, 0);
+    for (unsigned i = 0; i < MUX_TT_LINKS; i++) {
+        struct tl *o = &g_l[i];
+        if (o == l || !o->used || o->node != l->node || o->auth) continue;
+        o->auth = 1;
+        if (o->dialing) continue;
+        o->x->retired = 1;
+        if (o->x->state == XC_LIVE) xconn_fail(o->x, TT_EAUTH);
+    }
+}
+
+static void check_send(struct tl *l) {
+    if (l->chk.x || !usable(l)) return;
+    if (fields_open(l->x, l->node, "_check", "Linux unknown", TT_COWNER, &l->chk)) return;
+    l->chk_at = g_now;
+    l->chk_rx = l->x->last_rx_ms;
+    l->active = 0;
+    xconn_flush(l->x);
+}
+
+static void check_done(struct tl *l) {
+    if (!l->chk.x) return;
+    int st = xs_status(&l->chk), end = xs_end(&l->chk);
+    if (st == 200) {
+        xs_close(&l->chk);
+        l->chk_ok = 1;
+        l->chk_last = g_now;
+        alive_put(l->node);
+        back_ok(l->node);
+        return;
+    }
+    int bad = (st && st != 200) || (end && end != H2_ERESET);
+    if (!bad && g_now - l->chk_at >= TT_CHECK_TMO) {
+        if (l->x->last_rx_ms > l->chk_rx) {
+            xs_close(&l->chk);
+            l->chk_ok = 1;
+            l->chk_last = g_now;
+            alive_put(l->node);
+            return;
+        }
+        bad = 1;
+    }
+    if (!bad) return;
+    xs_close(&l->chk);
+    l->chk_ok = 0;
+    if (!l->auth) xconn_fail(l->x, TT_ECHECK);
 }
 
 static void after(struct tl *l) {
@@ -350,11 +470,17 @@ static void after(struct tl *l) {
     }
     if (x->state != XC_LIVE) return;
     udp_drain(l);
+    check_done(l);
+    if (x->state != XC_LIVE) {
+        link_dead(l, x->rc ? x->rc : TT_ECHECK);
+        return;
+    }
     if (x->retired || x->h2.goaway) {
         fail_waiting(l, l->auth ? TT_EAUTH : XC_EGOAWAY);
         l->gone = 1;
     }
     serve(l);
+    if (!l->chk_last && !l->chk.x) check_send(l);
     if (!l->head && l->gone) {
         link_free(l);
         return;
@@ -385,14 +511,14 @@ static struct tl *slot_for_link(void) {
 
 static int stale(const struct tl *l) { return g_h.stale && g_h.stale(&l->x->ref); }
 
-static struct tl *find(const struct vless_node *n) {
-    for (unsigned i = 0; i < MUX_TT_LINKS; i++) {
-        struct tl *l = &g_l[i];
-        if (l->used && l->node == n && !l->gone && !l->auth && l->x->state != XC_DEAD && !l->x->retired &&
-            !stale(l))
-            return l;
-    }
-    return NULL;
+static int fits(const struct tl *l, const struct vless_node *n) {
+    return l->used && l->node == n && !l->gone && !l->auth && l->x->state != XC_DEAD && !l->x->retired && !stale(l);
+}
+
+static unsigned conns(const struct tl *l) {
+    unsigned c = 0;
+    for (const struct tt_sess *s = l->head; s; s = s->next) c++;
+    return c;
 }
 
 static struct tl *link_new(const struct vless_node *n, const struct xc_ref *ref) {
@@ -433,8 +559,22 @@ static int m_attach(const void *ctx, void *sess, uint16_t owner, const struct xc
     struct tt_sess *s = sess;
     s->owner = owner;
     s->until = g_now + (g_h.wait_ms ? g_h.wait_ms : TT_WAIT_MS);
-    struct tl *l = find(ctx);
-    if (!l) l = link_new(ctx, ref);
+    struct tl *l = NULL, *least = NULL;
+    unsigned k = 0, lc = 0;
+    for (unsigned i = 0; i < MUX_TT_LINKS && !l; i++) {
+        struct tl *o = &g_l[i];
+        if (!fits(o, ctx)) continue;
+        k++;
+        unsigned c = conns(o);
+        if (c < TT_SESS_CONNS) l = o;
+        else if (!least || c < lc) {
+            least = o;
+            lc = c;
+        }
+    }
+    if (!l && !least && back_on(ctx)) return TT_EBACK;
+    if (!l && k < TT_SESS) l = link_new(ctx, ref);
+    if (!l) l = least;
     if (!l) return TT_ELINKS;
     list_add(l, s);
     s->st = S_WAIT;
@@ -503,6 +643,9 @@ static void tick(uint64_t now) {
             continue;
         }
         if (stale(l)) l->x->retired = 1;
+        if ((l->active || l->head) && !l->chk.x && now - l->chk_last >= TT_CHECK_MS) check_send(l);
+        if (l->chk_ok && !l->auth && (now - l->chk_last < TT_CHECK_MS + TT_CHECK_TMO || now - l->x->last_rx_ms < TT_CHECK_MS))
+            alive_put(l->node);
         after(l);
     }
 }
@@ -514,6 +657,7 @@ static void teardown(void) {
         link_free(l);
     }
     g_ticked = 0;
+    memset(g_back, 0, sizeof g_back);
 }
 
 static int m_pass(uint64_t now, int phase) {
@@ -596,6 +740,8 @@ static const char *d_strerror(int rc) {
     case TT_ELINKS: return "no room for another TrustTunnel session on this loop";
     case TT_EUDP: return "the node refused UDP";
     case TT_ETIME: return "the node did not answer the CONNECT in time";
+    case TT_ECHECK: return "the session failed its health check";
+    case TT_EBACK: return "the node's last session failed; a new one opens shortly";
     case XC_EGOAWAY: return "the node closed the session";
     case H2_ESTATUS: return "the node refused the CONNECT";
     case TR_ENONODE: return "no live node";
@@ -686,6 +832,8 @@ static int d_send(const void *ctx, void *sess, const struct flow_key *k, int udp
     (void)ctx;
     (void)k;
     struct tt_sess *s = sess;
+    struct tl *al = link_of(s);
+    if (al) al->active = 1;
     if (udp) {
         struct tl *l = link_of(s);
         if (!l || s->st != S_STREAM || s->uend || !l->u.x) return SEND_FATAL;
@@ -755,6 +903,8 @@ static int d_deliver(const void *ctx, void *sess, int udp, const unsigned char *
                      void *arg) {
     (void)ctx;
     struct tt_sess *s = sess;
+    struct tl *al = link_of(s);
+    if (al && n) al->active = 1;
     if (!udp) return n && emit(arg, d, n) ? -1 : 0;
     if (!s->qh) return 0;
     int rc = emit(arg, d, n) ? -1 : 0;
@@ -861,10 +1011,41 @@ int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t 
     if (hs) *hs = -1;
     if (ttfb) *ttfb = -1;
     if (why_n) why[0] = 0;
+    if (alive_fresh(n)) {
+        snprintf(why, why_n, "ok, a live session passed its check");
+        return 0;
+    }
     return probe_set(n, timeout_s, why, why_n, hs, ttfb, PROBE_TARGETS);
 }
 
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
     if (why_n) why[0] = 0;
+    if (n->tt_v6 && alive_fresh(n)) {
+        snprintf(why, why_n, "ok, a live session passed its check");
+        return 0;
+    }
     return probe_set(n, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS);
+}
+
+int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n) {
+    if (why_n) why[0] = 0;
+    if (v6 && !n->tt_v6) {
+        snprintf(why, why_n, "the link says the node has no IPv6");
+        return TT_EUDP;
+    }
+    if (alive_fresh(n)) {
+        snprintf(why, why_n, "ok, a live session passed its check");
+        return 0;
+    }
+    struct tr_node tn;
+    sl_tr_node(n, &tn);
+    struct xconn *x = xconn_new_conf(&tn, -1, 0, &TT_H2);
+    if (!x) {
+        snprintf(why, why_n, "out of memory");
+        return TR_EIO;
+    }
+    int rc = xconn_dial(x, timeout_s);
+    snprintf(why, why_n, "%s", rc ? d_strerror(rc) : "ok, TLS and HTTP/2 up");
+    xconn_free(x);
+    return rc;
 }

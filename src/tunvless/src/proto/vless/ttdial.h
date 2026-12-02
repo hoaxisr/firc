@@ -9,6 +9,8 @@
 #define TT_ELINKS (-84)
 #define TT_EUDP   (-85)
 #define TT_ETIME  (-86)
+#define TT_ECHECK (-87)
+#define TT_EBACK  (-88)
 
 struct tt_dg;
 
@@ -32,5 +34,6 @@ struct vless_node;
 void tt_udp_source(uint32_t v4_be, const unsigned char v6[16]);
 int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n);
+int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n);
 
 #endif

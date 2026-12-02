@@ -162,11 +162,28 @@ TV=$!
 for i in $(seq 1 30); do ip route get 10.99.1.1 2>/dev/null | grep -q tt0 && break; sleep 0.2; done
 k=0
 for i in $(seq 1 10); do [ "$(curl -s -m 10 http://10.99.1.1:8080/)" = "hello through trusttunnel" ] && k=$((k + 1)); done
-echo "tt-tun: info max_http2_conns = 1: $k of 10 requests answered, sessions $(S ss -Htn state established "( sport = :8443 )" | wc -l)"
+check "max_http2_conns = 1: every request answered, the probe uses the live session" 10 "$k"
 kill "$TV"; wait "$TV" 2>/dev/null
 
 ep_stop
-conf 5 ""
+conf 600 'max_http2_conns = 3'
+ep_start
+"$TUNVLESS" -d tt0 -r 10.99.1.0/24 --no-probe "$LINK" > tun4.log 2>&1 &
+TV=$!
+for i in $(seq 1 30); do ip route get 10.99.1.1 2>/dev/null | grep -q tt0 && break; sleep 0.2; done
+pids=
+for i in $(seq 1 30); do curl -s -m 20 -o "m3$i" http://10.99.1.1:8080/ & pids="$pids $!"; done
+wait $pids
+k=0
+for i in $(seq 1 30); do [ "$(cat "m3$i" 2>/dev/null)" = "hello through trusttunnel" ] && k=$((k + 1)); done
+check "max_http2_conns = 3: 30 parallel flows answered" 30 "$k"
+n=$(S ss -Htn state established "( sport = :8443 )" | wc -l)
+check "max_http2_conns = 3: at most 3 sessions" 1 "$([ "$n" -ge 1 ] && [ "$n" -le 3 ] && echo 1 || echo 0)"
+echo "tt-tun: info sessions for 30 flows: $n"
+kill "$TV"; wait "$TV" 2>/dev/null
+
+ep_stop
+conf 40 ""
 ep_start
 "$TUNVLESS" -d tt0 -r 10.99.1.0/24 --no-probe "$LINK" > tun3.log 2>&1 &
 TV=$!
@@ -174,13 +191,13 @@ for i in $(seq 1 30); do ip route get 10.99.1.1 2>/dev/null | grep -q tt0 && bre
 r=$(python3 - <<'EOF'
 import socket, time
 try:
-    s = socket.create_connection(("10.99.1.1", 7), 5); s.sendall(b"a"); a = s.recv(1); time.sleep(8); s.sendall(b"b")
+    s = socket.create_connection(("10.99.1.1", 7), 5); s.sendall(b"a"); a = s.recv(1); time.sleep(50); s.sendall(b"b")
     s.settimeout(5); print((a + s.recv(1)).decode() or "closed")
 except Exception as e:
     print(type(e).__name__)
 EOF
 )
-echo "tt-tun: info an idle flow past a 5 s client_listener_timeout: $r"
+check "an idle flow held 50 s past a 40 s client_listener_timeout (the session's _check keeps it)" "ab" "$r"
 check "a new page after the session timeout" "hello through trusttunnel" "$(curl -s -m 10 http://10.99.1.1:8080/)"
 kill "$TV"; wait "$TV" 2>/dev/null
 
@@ -193,7 +210,7 @@ ep_stop
 
 kill "$PY" "$SRV" 2>/dev/null
 if [ "$fails" -ne 0 ]; then
-    for f in tun.log tun2.log tun3.log ep.log; do echo "== $f"; tail -n 30 "$f"; done
+    for f in tun.log tun2.log tun3.log tun4.log ep.log; do echo "== $f"; tail -n 30 "$f"; done
     echo "tt-tun: FAIL ($fails)"
     exit 1
 fi
