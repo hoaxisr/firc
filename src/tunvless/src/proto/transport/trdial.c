@@ -53,7 +53,7 @@ static int ip_eq(const struct tr_ip *a, const struct tr_ip *b) {
 /* The winning address per name, per thread: no lock is needed, and each thread learning on its
  * own costs one extra search per thread at startup. */
 #define GOOD_MAX 24
-static __thread struct { uint64_t key; struct tr_ip ip; } g_good[GOOD_MAX];
+static __thread struct good { uint64_t key; struct tr_ip ip; uint16_t port; } g_good[GOOD_MAX];
 static __thread unsigned g_good_n, g_good_next;
 
 static uint64_t good_key(const char *host, uint16_t port) {
@@ -63,19 +63,24 @@ static uint64_t good_key(const char *host, uint16_t port) {
     return (h ^ (port & 0xff)) * 1099511628211ull;
 }
 
-static struct tr_ip *good_get(const char *host, uint16_t port) {
-    uint64_t k = good_key(host, port);
+static struct good *good_at(uint64_t k) {
     for (unsigned i = 0; i < g_good_n; i++)
-        if (g_good[i].key == k) return &g_good[i].ip;
+        if (g_good[i].key == k) return &g_good[i];
     return NULL;
 }
 
+static void good_set(uint64_t k, struct tr_ip ip, uint16_t port) {
+    struct good *g = good_at(k);
+    if (!g) {
+        g = &g_good[g_good_n < GOOD_MAX ? g_good_n++ : g_good_next++ % GOOD_MAX];
+        g->key = k;
+    }
+    g->ip = ip;
+    g->port = port;
+}
+
 static void good_put(const char *host, uint16_t port, struct tr_ip ip) {
-    struct tr_ip *p = good_get(host, port);
-    if (p) { *p = ip; return; }
-    unsigned i = g_good_n < GOOD_MAX ? g_good_n++ : g_good_next++ % GOOD_MAX;
-    g_good[i].key = good_key(host, port);
-    g_good[i].ip = ip;
+    good_set(good_key(host, port), ip, port);
 }
 
 static int64_t now_ms(void) {
@@ -511,25 +516,22 @@ int tr_reach(const char *const *hosts, const uint16_t *ports, size_t n, int time
     return c;
 }
 
-static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
-    struct tr_ip addr[ADDR_MAX];
-    unsigned an = pinned(host, addr);
-    if (an == 0) an = resolve(host, addr);
-    if (an == 0) return TR_EDNS;
+struct cand { struct tr_ip ip; uint16_t port; };
 
+static int dial_any(struct cand *addr, unsigned an, uint64_t key, const char *host, uint16_t port, int timeout_s) {
     /* The last winner goes first: in steady state one connect takes one round trip instead of
      * going through the dead addresses again each time. */
-    struct tr_ip *g = good_get(host, port);
+    struct good *g = good_at(key);
     if (g) for (unsigned i = 1; i < an; i++)
-        if (ip_eq(&addr[i], g)) {
-            struct tr_ip t = addr[i];
+        if (ip_eq(&addr[i].ip, &g->ip) && addr[i].port == g->port) {
+            struct cand t = addr[i];
             memmove(&addr[1], &addr[0], i * sizeof addr[0]);
             addr[0] = t;
             break;
         }
 
     int fd[ATTEMPT_MAX];
-    struct tr_ip fa[ATTEMPT_MAX];
+    struct cand fa[ATTEMPT_MAX];
     unsigned nf = 0;     /* attempts in flight */
     unsigned next = 0;   /* next address to start */
     unsigned dead = 0;   /* addresses that failed */
@@ -547,8 +549,8 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
          * live first address (the usual case) no second socket is opened at all. */
         while (nf < ATTEMPT_MAX && next < an && t >= stagger_at) {
             int d = 0;
-            struct tr_ip ip = addr[next++];
-            int s = attempt_start(&ip, port, &d);
+            struct cand ip = addr[next++];
+            int s = attempt_start(&ip.ip, ip.port, &d);
             if (s < 0) {
                 int e = errno;
                 dead++;
@@ -559,7 +561,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
             if (d) {   /* connected at once: usually an address on the local network */
                 for (unsigned j = 0; j < nf; j++) close(fd[j]);
                 nf = 0;
-                good_put(host, port, ip);
+                good_set(key, ip.ip, ip.port);
                 win = s;
                 break;
             }
@@ -591,7 +593,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
             getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &el);
             if (err == 0 && !(pv[i].revents & (POLLERR | POLLHUP))) {
                 win = fd[i];
-                good_put(host, port, fa[i]);
+                good_set(key, fa[i].ip, fa[i].port);
                 for (unsigned j = 0; j < nf; j++) if (j != i) close(fd[j]);
                 nf = 0;
                 break;
@@ -626,6 +628,34 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     return win;
 }
 
+static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
+    struct tr_ip ip[ADDR_MAX];
+    unsigned an = pinned(host, ip);
+    if (an == 0) an = resolve(host, ip);
+    if (an == 0) return TR_EDNS;
+    struct cand c[ADDR_MAX];
+    for (unsigned i = 0; i < an; i++) c[i] = (struct cand){ ip[i], port };
+    return dial_any(c, an, good_key(host, port), host, port, timeout_s);
+}
+
+const char *tr_addr_next(const char *p, char *host, size_t cap, uint16_t *port) {
+    if (!p || !*p) return NULL;
+    size_t n = strcspn(p, "\n");
+    const char *c = p + n;
+    while (c > p && c[-1] != ':') c--;
+    if (c == p || p + n - c > 5) return NULL;
+    unsigned v = 0;
+    for (const char *d = c; d < p + n; d++) v = v * 10 + (unsigned)(*d - '0');
+    const char *h = p, *he = c - 1;
+    if (*h == '[' && he > h && he[-1] == ']') { h++; he--; }
+    if ((size_t)(he - h) >= cap) return NULL;
+    memcpy(host, h, (size_t)(he - h));
+    host[he - h] = '\0';
+    *port = (uint16_t)v;
+    return p[n] ? p + n + 1 : p + n;
+}
+
+
 int tr_link_nonblock(struct tr_link *l) {
     int fl = fcntl(l->fd, F_GETFL, 0);
     if (fl < 0 || fcntl(l->fd, F_SETFL, fl | O_NONBLOCK) < 0) return TR_ESOCK;
@@ -644,4 +674,41 @@ static int (*g_tcp_dial)(const char *host, uint16_t port, int timeout_s);
 int tr_dial(const char *host, uint16_t port, int timeout_s) {
     if (g_tcp_dial) return g_tcp_dial(host, port, timeout_s);
     return tcp_connect(host, port, timeout_s);
+}
+
+int tr_dial_list(const char *addrs, int timeout_s) {
+    unsigned cap = 0, an = 0;
+    char h[128], first[128] = "";
+    uint16_t port, first_port = 0;
+    if (g_tcp_dial) return tr_addr_next(addrs, h, sizeof h, &port) ? g_tcp_dial(h, port, timeout_s) : TR_EDNS;
+    int any = 0;
+    for (const char *p = addrs; (p = tr_addr_next(p, h, sizeof h, &port));) {
+        cap += ADDR_MAX;
+        any |= pin_find(h) != NULL;
+    }
+    struct cand *c = malloc((cap ? cap : 1) * sizeof *c), *c6 = malloc((cap ? cap : 1) * sizeof *c6);
+    unsigned an6 = 0;
+    if (!c || !c6) {
+        free(c);
+        free(c6);
+        return TR_EIO;
+    }
+    for (const char *p = addrs; (p = tr_addr_next(p, h, sizeof h, &port));) {
+        struct tr_ip ip[ADDR_MAX];
+        unsigned n = any ? pinned(h, ip) : g_resolve(h, ip);
+        if (!first[0]) {
+            snprintf(first, sizeof first, "%s", h);
+            first_port = port;
+        }
+        for (unsigned i = 0; i < n; i++) {
+            if (ip[i].v6) c6[an6++] = (struct cand){ ip[i], port };
+            else c[an++] = (struct cand){ ip[i], port };
+        }
+    }
+    memcpy(c + an, c6, an6 * sizeof *c6);
+    an += an6;
+    free(c6);
+    int rc = an ? dial_any(c, an, good_key(addrs, 0), first, first_port, timeout_s) : TR_EDNS;
+    free(c);
+    return rc;
 }

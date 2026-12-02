@@ -101,6 +101,7 @@ struct tr_node {
     int insecure;
     const char *ca;
     int peer_name;
+    const char *addrs;
     /* security=tls: ECHConfigList in base64 (Xray echConfigList, `ech=` in the link), or NULL. */
     const char *ech;
     /* VLESS encryption: the node's `encryption` string as is (mlkem768x25519plus...), or NULL for
@@ -532,6 +533,8 @@ int tr_ws_parse(struct ws_rx *r, const unsigned char *in, size_t n,
 
 /* TCP to the node over every address of its name (trdial.c). A descriptor or a negative TR_*. */
 int tr_dial(const char *host, uint16_t port, int timeout_s);
+const char *tr_addr_next(const char *p, char *host, size_t cap, uint16_t *port);
+int tr_dial_list(const char *addrs, int timeout_s);
 int tr_reach(const char *const *hosts, const uint16_t *ports, size_t n, int timeout_ms, char *ok, int *err);
 
 /* Security by the link field: none, tls, otherwise reality (trsec.c). */

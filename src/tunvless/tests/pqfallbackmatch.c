@@ -22,6 +22,11 @@ static char g_fd_host[1024][64];
 static int g_peer[4] = { -1, -1, -1, -1 };
 static unsigned g_peer_at;
 
+int tr_dial_list(const char *addrs, int timeout_s) {
+    (void)addrs; (void)timeout_s;
+    return TR_ECONNECT;
+}
+
 int tr_dial(const char *host, uint16_t port, int timeout_s) {
     (void)port; (void)timeout_s;
     g_dials++;

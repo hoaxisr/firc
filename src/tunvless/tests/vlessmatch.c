@@ -1086,8 +1086,11 @@ static int g_give_fd = -1;
 static int g_fm_relay;
 static struct fmrelay g_relay;
 
+static char g_fake_host[64];
+
 static int fake_dial(const char *host, uint16_t port, int timeout_s) {
-    (void)host; (void)port;
+    (void)port;
+    snprintf(g_fake_host, sizeof g_fake_host, "%s", host);
     int fd = g_give_fd;
     g_give_fd = -1;
     if (fd < 0) return TR_ECONNECT;
@@ -1642,6 +1645,17 @@ static void t_tt_store_dates(void) {
     cc_reset();
 }
 
+static void t_tt_dials_its_list(void) {
+    struct plan ok = { .name = "tt list", .chain = LEAF_OK };
+    struct vless_node tn;
+    node_tls(&tn, "tcp");
+    tn.proto = VLESS_PROTO_TT;
+    tn.tt_addrs = "list.invalid:443\nsecond.invalid:443";
+    g_fake_host[0] = 0;
+    check("tt list: the handshake over the listed address", 0, run_case(&ok, &tn, NULL, 0, NULL));
+    check_str("tt list: the list is dialled, not the node host", "list.invalid", g_fake_host);
+}
+
 static void t_pin_non_ca_mid(void) {
     char h[65], why[256] = "";
     cc_hex(g_leaf[LEAF_MID].der, g_leaf[LEAF_MID].der_n, h);
@@ -1683,6 +1697,7 @@ static void cc_tests(void) {
     t_tt_store_cache();
     t_tt_dialled_ip();
     t_tt_store_dates();
+    t_tt_dials_its_list();
     t_pin_non_ca_mid();
     cc_reset();
 }

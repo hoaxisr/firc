@@ -344,7 +344,7 @@ static int link_hello(struct tr_link *l, const struct tr_node *n, const char *al
     struct fm_link *fm;
     int rc = link_chain(n, &fm);
     if (rc) return rc;
-    int fd = tr_dial(n->host, n->port, timeout_s);
+    int fd = n->addrs ? tr_dial_list(n->addrs, timeout_s) : tr_dial(n->host, n->port, timeout_s);
     if (fd < 0) {
         fm_link_free(fm);
         return fd;

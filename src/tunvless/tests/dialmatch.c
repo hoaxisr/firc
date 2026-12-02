@@ -7,6 +7,11 @@
 
 static char g_err[4096];
 
+static struct tr_ip *good_get(const char *host, uint16_t port) {
+    struct good *g = good_at(good_key(host, port));
+    return g ? &g->ip : NULL;
+}
+
 static void put4(struct tr_ip *ip, uint32_t a) {
     memset(ip, 0, sizeof *ip);
     ip->b[0] = (unsigned char)(a >> 24);
@@ -65,6 +70,8 @@ static unsigned two_addrs(const char *host, struct tr_ip out[ADDR_MAX]) {
     if (!strcmp(host, "refnr")) { put4(&out[0], 0x7f000001u); put6(&out[1], "2001:db8::1"); return 2; }
     if (!strcmp(host, "refused6")) { put6(&out[0], "::1"); return 1; }
     if (!strcmp(host, "six")) { put6(&out[0], "2001:db8::1"); return 1; }
+    if (!strncmp(host, "tt4", 3)) { put4(&out[0], 0x7f000001u); return 1; }
+    if (!strncmp(host, "tt6", 3)) { put6(&out[0], "::1"); return 1; }
     put4(&out[0], 0x7f000002u);
     put4(&out[1], 0x7f000001u);
     return 2;
@@ -647,6 +654,77 @@ static void t_reach_cache_keeps_the_round(void) {
     close(dead);
 }
 
+static int peer_port(int fd) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return -1;
+    return ntohs(ss.ss_family == AF_INET ? ((struct sockaddr_in *)&ss)->sin_port
+                                         : ((struct sockaddr_in6 *)&ss)->sin6_port);
+}
+
+static void t_addr_next(void) {
+    char h[128];
+    uint16_t p = 0;
+    const char *q = tr_addr_next("a.example:443\n[2001:db8::1]:8443\n1.2.3.4:80", h, sizeof h, &p);
+    check_str("address list: a name", "a.example", q ? h : "");
+    check("address list: its port", 443, p);
+    q = q ? tr_addr_next(q, h, sizeof h, &p) : NULL;
+    check_str("address list: IPv6 without brackets", "2001:db8::1", q ? h : "");
+    check("address list: IPv6 port", 8443, p);
+    q = q ? tr_addr_next(q, h, sizeof h, &p) : NULL;
+    check_str("address list: the last entry", "1.2.3.4", q ? h : "");
+    check("address list: the last port", 80, p);
+    check("address list: the end", 1, q && !tr_addr_next(q, h, sizeof h, &p));
+}
+
+static void t_dial_list(void) {
+    char list[256];
+    uint16_t pb = 0, pb2 = 0, pl = 0, p6 = 0;
+    int filler = -1, filler2 = -1, bh = full_listener(AF_INET, &pb, &filler);
+    int bh2 = full_listener(AF_INET, &pb2, &filler2), live = listener(&pl);
+    check("list: two black holes and a listener", 1, bh >= 0 && bh2 >= 0 && live >= 0);
+    check("list: tt4a pinned", 1, transport_pin_host("tt4a"));
+    check("list: tt4b pinned", 1, transport_pin_host("tt4b"));
+    check("list: tt4c pinned", 1, transport_pin_host("tt4c"));
+    snprintf(list, sizeof list, "tt4a:%u\ntt4c:%u\ntt4b:%u", pb, pb2, pl);
+    int64_t t0 = now_ms();
+    int fd = tr_dial_list(list, 2);
+    int64_t el = now_ms() - t0;
+    check("list: a dead first address skipped", 1, fd >= 0 && peer_port(fd) == pl);
+    check("list: within one deadline", 1, el < 1000);
+    if (fd >= 0) close(fd);
+    t0 = now_ms();
+    fd = tr_dial_list(list, 2);
+    el = now_ms() - t0;
+    check("list: the winner goes first", 1, fd >= 0 && peer_port(fd) == pl && el < STAGGER_MS);
+    if (fd >= 0) close(fd);
+    close(filler);
+    close(bh);
+    close(filler2);
+    close(bh2);
+    unsigned calls = g_stub_calls;
+    snprintf(list, sizeof list, "tt4unpinned:%u\ntt4b:%u", pl, pl);
+    fd = tr_dial_list(list, 2);
+    check("list: beside a pinned name an unpinned one is not resolved", (long)calls, g_stub_calls);
+    if (fd >= 0) close(fd);
+    snprintf(list, sizeof list, "tt4never:%u", pl);
+    fd = tr_dial_list(list, 2);
+    check("list: a list with no pinned name is resolved, as before any pin", 1, fd >= 0 && g_stub_calls == calls + 1);
+    if (fd >= 0) close(fd);
+    int l6 = listen_on(AF_INET6, &p6, 4);
+    check("list: tt6a pinned", 1, transport_pin_host("tt6a"));
+    snprintf(list, sizeof list, "tt6a:%u\ntt4b:%u", p6, pl);
+    fd = tr_dial_list(list, 2);
+    check("list: IPv4 first over the whole list", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    snprintf(list, sizeof list, "tt6a:%u", p6);
+    fd = tr_dial_list(list, 2);
+    check("list: an IPv6 address alone", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    if (l6 >= 0) close(l6);
+    close(live);
+}
+
 int main(void) {
     if (!have_lo6()) {
         printf("dialmatch: SKIPPED the IPv6 loopback checks (no ::1)\n");
@@ -657,6 +735,8 @@ int main(void) {
     the_helper_refuses_an_unbindable_socket();
     node_ip_writes_literals_in_turn();
     an_unpinned_name_is_resolved_once();
+    t_addr_next();
+    t_dial_list();
     uint16_t port = 0;
     int ls = listener(&port);
     check("a listener on 127.0.0.1", 1, ls >= 0);
