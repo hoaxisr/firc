@@ -31,6 +31,7 @@ STOPPED="$INITDIR/.stopped"
 FIRSTRUN="$INITDIR/.first-run"
 # Seconds from launch to answering on the socket; a younger daemon without one is still starting.
 START_BUDGET=60
+DISABLED=/opt/etc/firc/disabled
 
 ACTION=$1
 
@@ -228,6 +229,10 @@ startup_loop() {
   BACKOFF=$STEP
   ATTEMPT=0
   while :; do
+    if [ -e "$DISABLED" ]; then
+      [ "`loop_pid`" = "$SELF" ] && rm -f "$LOOPPID"
+      return 0
+    fi
     if ! in_boot_window; then
       [ "`loop_pid`" = "$SELF" ] || return 0
       break
@@ -302,6 +307,7 @@ spawn_loop() {
 }
 
 start() {
+  [ -e "$DISABLED" ] && { echo "$DESC is disabled: remove $DISABLED to start"; return 0; }
   [ "$ENABLED" != "yes" ] && return 8
   echo -e -n "$ansi_white Starting $DESC... $ansi_std"
   rm -f "$STOPPED"

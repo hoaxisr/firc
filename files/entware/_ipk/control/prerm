@@ -2,6 +2,7 @@
 
 # A daemon left running from an unlinked binary keeps its rules until reboot, so refuse if it will not stop.
 ACTION="${1:-}"
+DISABLED="${FIRC_DISABLED:-/opt/etc/firc/disabled}"
 if [ -x /opt/etc/init.d/S99firc ]; then
   /opt/etc/init.d/S99firc stop || {
     if [ "$ACTION" = upgrade ]; then
@@ -35,6 +36,7 @@ case "$ACTION" in
     rm -f /opt/var/lib/firc/rci-token
     rm -f /opt/var/lib/firc/opkgtun
     rmdir /opt/var/lib/firc 2>/dev/null
+    rm -f "$DISABLED"
     ;;
   upgrade) ;;
   *) logger -t firc "prerm: action '$ACTION' unknown; the pool's routes and barrier are left for the next daemon" 2>/dev/null ;;

@@ -335,6 +335,7 @@ migrate_groups() {
 
 CONF=$${FIRC_CONF:-/opt/etc/firc/firc.conf}
 SOCK=$${FIRC_SOCK:-/tmp/firc/firc.sock}
+DISABLED=$${FIRC_DISABLED:-/opt/etc/firc/disabled}
 
 conf_web_port() {
     awk '/^  httpWeb:/ { w = 1; next } /^  [^ ]/ { w = 0 } w && /^ +port:/ { p = $$2; exit } END { print (p == "" ? 666 : p) }' "$$CONF" 2>/dev/null
@@ -396,6 +397,11 @@ migrate_groups "$$GROUPS" || {
     exit 1
 }
 
+if [ -e "$$DISABLED" ]; then
+    echo "firc: installed, disabled by $$DISABLED; not started"
+    exit 0
+fi
+
 report_web
 exit 0
 endef
@@ -406,6 +412,7 @@ define Package/firc/prerm
 
 # A daemon left running from an unlinked binary keeps its rules until reboot, so refuse if it will not stop.
 ACTION="$${1:-}"
+DISABLED="$${FIRC_DISABLED:-/opt/etc/firc/disabled}"
 if [ -x /opt/etc/init.d/S99firc ]; then
   /opt/etc/init.d/S99firc stop || {
     if [ "$$ACTION" = upgrade ]; then
@@ -439,6 +446,7 @@ case "$$ACTION" in
     rm -f /opt/var/lib/firc/rci-token
     rm -f /opt/var/lib/firc/opkgtun
     rmdir /opt/var/lib/firc 2>/dev/null
+    rm -f "$$DISABLED"
     ;;
   upgrade) ;;
   *) logger -t firc "prerm: action '$$ACTION' unknown; the pool's routes and barrier are left for the next daemon" 2>/dev/null ;;

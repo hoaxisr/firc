@@ -279,6 +279,7 @@ migrate_groups() {
 
 CONF=${FIRC_CONF:-/opt/etc/firc/firc.conf}
 SOCK=${FIRC_SOCK:-/tmp/firc/firc.sock}
+DISABLED=${FIRC_DISABLED:-/opt/etc/firc/disabled}
 
 conf_web_port() {
     awk '/^  httpWeb:/ { w = 1; next } /^  [^ ]/ { w = 0 } w && /^ +port:/ { p = $2; exit } END { print (p == "" ? 666 : p) }' "$CONF" 2>/dev/null
@@ -339,6 +340,11 @@ migrate_groups "$GROUPS" || {
     echo "firc: the daemon did not start; the line above says why, and the system log has it under fircd" >&2
     exit 1
 }
+
+if [ -e "$DISABLED" ]; then
+    echo "firc: installed, disabled by $DISABLED; not started"
+    exit 0
+fi
 
 report_web
 exit 0
