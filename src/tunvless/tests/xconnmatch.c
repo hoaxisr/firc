@@ -4928,6 +4928,158 @@ static void t_sd_window_floor(void) {
     sd_close(&p, &q);
 }
 
+
+static const uint16_t TT_XID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
+static const uint32_t TT_XVAL[5] = { 65536, 0, 1000, 131072, 16384 };
+static const struct h2m_conf TT_X = { TT_XID, TT_XVAL, 5, 8388608 - 65535, 131072, 65536, 1, 1 };
+static const struct h2_field TT_XREQ[2] = { { ":method", "CONNECT" }, { ":authority", "example.com:443" } };
+
+static int open_tt(struct pl *p, unsigned char *pre) {
+    p->x = NULL;
+    p->pfd = -1;
+    int l = listen_lo(0);
+    if (l < 0) return -1;
+    struct tr_node n = plain_node(g_port);
+    p->x = xconn_new_conf(&n, -1, 1, &TT_X);
+    if (!p->x) {
+        close(l);
+        return -1;
+    }
+    int rc = xconn_dial(p->x, 3);
+    p->pfd = accept(l, NULL, NULL);
+    close(l);
+    p->pre_n = p->pfd >= 0 ? peer_drain(p->pfd, pre, 128, 30) : 0;
+    if (!rc) rc = xconn_adopt(p->x, 0);
+    return rc;
+}
+
+struct fr_at { int found; unsigned flags; uint32_t len; size_t body; };
+
+static struct fr_at frame_in(const unsigned char *b, size_t n, unsigned type, uint32_t sid, int nth) {
+    struct fr_at r = { 0, 0, 0, 0 };
+    size_t p = 0;
+    while (p + 9 <= n) {
+        uint32_t len = ((uint32_t)b[p] << 16) | ((uint32_t)b[p + 1] << 8) | b[p + 2];
+        uint32_t fsid = ((uint32_t)(b[p + 5] & 0x7f) << 24) | ((uint32_t)b[p + 6] << 16) | ((uint32_t)b[p + 7] << 8) |
+                        b[p + 8];
+        if (b[p + 3] == type && fsid == sid && nth-- == 0) {
+            r = (struct fr_at){ 1, b[p + 4], len, p + 9 };
+            return r;
+        }
+        p += 9 + len;
+    }
+    return r;
+}
+
+static void t_tt_link(void) {
+    struct pl p;
+    unsigned char pre[128];
+    check("tt link: opened", 0, open_tt(&p, pre));
+    check("tt link: a 76-byte preface", 76, (long)p.pre_n);
+    check("tt link: SETTINGS of 30 bytes", 30, (long)((pre[24] << 16) | (pre[25] << 8) | pre[26]));
+    struct xs s;
+    check("tt link: a stream from a field list", 0, xs_open_fields(p.x, TT_XREQ, 2, 7, &s));
+    xconn_flush(p.x);
+    size_t n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    struct fr_at h = frame_in(g_pb, n, FR_HEADERS, 1, 0);
+    check("tt link: HEADERS with END_HEADERS only", 1, h.found && h.flags == FLAG_END_HEADERS);
+    g_wk_n = 0;
+    pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    io_in(p.x, 0);
+    check("tt link: 200 wakes the flow as done", 1, wakes(7, XW_DONE));
+    check("tt link: with 0", 0, wake_rc(7, XW_DONE));
+    static const unsigned char st403[] = { 0x08, 0x03, '4', '0', '3', 0x40, 0x09, 'x', '-', 'w', 'a', 'r', 'n', 'i',
+                                           'n', 'g', 0x03, '3', '0', '2' };
+    struct xs t;
+    xs_open_fields(p.x, TT_XREQ, 2, 9, &t);
+    xconn_flush(p.x);
+    peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    g_wk_n = 0;
+    pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 3, st403, sizeof st403);
+    io_in(p.x, 0);
+    xconn_flush(p.x);
+    n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    check("tt link: 403 wakes the flow as done with the status error", H2_ESTATUS, wake_rc(9, XW_DONE));
+    check("tt link: and no RST_STREAM of ours", 0, frame_in(g_pb, n, FR_RST_STREAM, 3, 0).found);
+    check("tt link: its x-warning is kept", 302, xs_warn(&t));
+    xs_close(&t);
+    pw(p.pfd, FR_DATA, FLAG_END_STREAM, 1, "hi", 2);
+    io_in(p.x, 0);
+    xconn_flush(p.x);
+    n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    struct fr_at d = frame_in(g_pb, n, FR_DATA, 1, 0);
+    check("tt link: a server end is answered with an empty END_STREAM", 1,
+          d.found && d.flags == FLAG_END_STREAM && d.len == 0);
+    check("tt link: not with RST_STREAM", 0, frame_in(g_pb, n, FR_RST_STREAM, 1, 0).found);
+    int end;
+    unsigned char b[16];
+    check("tt link: the data before the end is read", 2, (long)read_all_of(&s, b, sizeof b, &end));
+    check("tt link: then the end", H2_ERESET, end);
+    xs_close(&s);
+    struct xs u;
+    xs_open_fields(p.x, TT_XREQ, 2, 11, &u);
+    xconn_flush(p.x);
+    peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    xs_close_code(&u, 0);
+    xconn_flush(p.x);
+    n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    struct fr_at r = frame_in(g_pb, n, FR_RST_STREAM, 5, 0);
+    check("tt link: a graceful close is RST_STREAM NO_ERROR", 1, r.found && g_pb[r.body + 3] == 0);
+    unsigned char ga[8] = { 0, 0, 0, 0, 0, 0, 0, 0x64 };
+    pw(p.pfd, FR_GOAWAY, 0, 0, ga, 8);
+    io_in(p.x, 0);
+    check("tt link: the GOAWAY code is kept", 0x64, (long)p.x->goaway_code);
+    close_plain(&p);
+}
+
+static void t_tt_end_behind_queue(void) {
+    struct pl p;
+    unsigned char pre[128];
+    open_tt(&p, pre);
+    unsigned char st[6] = { 0x00, 0x04, 0, 0, 0, 4 };
+    pw(p.pfd, FR_SETTINGS, 0, 0, st, 6);
+    io_in(p.x, 0);
+    struct xs s;
+    xs_open_fields(p.x, TT_XREQ, 2, 7, &s);
+    pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    io_in(p.x, 0);
+    check("tt queue: ten bytes into a four-byte window", 0, xs_send(&s, (const unsigned char *)"0123456789", 10, 0));
+    xconn_flush(p.x);
+    peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    pw(p.pfd, FR_DATA, FLAG_END_STREAM, 1, NULL, 0);
+    io_in(p.x, 0);
+    xconn_flush(p.x);
+    size_t n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    check("tt queue: no end while our data waits", 0, frame_in(g_pb, n, FR_DATA, 1, 0).found);
+    pw_u32(p.pfd, FR_WINDOW_UPDATE, 1, 100);
+    io_in(p.x, 0);
+    xconn_flush(p.x);
+    n = peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    struct fr_at d = frame_in(g_pb, n, FR_DATA, 1, 0);
+    check("tt queue: the rest goes, and carries the end", 1, d.found && d.len == 6 && d.flags == FLAG_END_STREAM);
+    check("tt queue: nothing after it", 0, frame_in(g_pb, n, FR_DATA, 1, 1).found);
+    check("tt queue: the stream is gone from the link", 0, (long)h2m_open_n(&p.x->h2));
+    xs_close(&s);
+    close_plain(&p);
+}
+
+static void t_tt_reset_before_status(void) {
+    struct pl p;
+    unsigned char pre[128];
+    open_tt(&p, pre);
+    struct xs s;
+    xs_open_fields(p.x, TT_XREQ, 2, 7, &s);
+    xconn_flush(p.x);
+    peer_drain(p.pfd, g_pb, sizeof g_pb, 30);
+    g_wk_n = 0;
+    pw_u32(p.pfd, FR_RST_STREAM, 1, 7);
+    io_in(p.x, 0);
+    check("tt reset: a reset before any status wakes the flow as done", 1, wakes(7, XW_DONE | XW_READ));
+    check("tt reset: with its error", XC_EREFUSED, wake_rc(7, XW_DONE | XW_READ));
+    xs_close(&s);
+    close_plain(&p);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -4935,6 +5087,9 @@ int main(void) {
     if (xc_x25519_keypair(g_rs_priv, g_rs_pub) != 0) return 1;
     b64url(g_rs_pub, 32, g_pbk);
 
+    t_tt_link();
+    t_tt_end_behind_queue();
+    t_tt_reset_before_status();
     t_seal_is_write();
     t_ramp_small_records();
     t_ramp_one_write();

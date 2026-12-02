@@ -7,6 +7,7 @@
 #define ST_LIVE      0x01
 #define ST_LOCAL_END 0x02
 #define ST_STATUS    0x04
+#define ST_REMOTE_END 0x08
 
 #define NO_SLOT  UINT16_MAX
 #define WIN_MAX  0x7FFFFFFF
@@ -16,8 +17,13 @@
 #define E_FLOW_CONTROL 3
 #define E_NO_ERROR     0
 #define E_CANCEL       8
+#define E_COMPRESSION  9
 
 #define FRAME_MAX 16777215
+
+static const uint16_t GO_ID[4] = { 0x02, 0x04, 0x05, 0x06 };
+static const uint32_t GO_VAL[4] = { 0, H2M_STREAM_WIN, H2M_FRAME_IN, H2M_HDR_LIST };
+const struct h2m_conf H2M_GO = { GO_ID, GO_VAL, 4, H2M_CONN_INC, H2M_STREAM_WIN, 0, 0, 0 };
 
 static struct h2mux_scratch *scratch(void) {
     return ts_get(TS_H2MUX, sizeof(struct h2mux_scratch));
@@ -122,6 +128,12 @@ static int flow_reset(struct h2m *m, uint16_t slot) {
 
 static int remote_end(struct h2m *m, uint16_t slot) {
     int rc = 0;
+    if (m->conf->end_data && !(m->st[slot].state & ST_LOCAL_END)) {
+        m->st[slot].state |= ST_REMOTE_END;
+        struct h2m_in in = m->st[slot].in;
+        m->cb.end(m->cb.ctx, slot, 0, &in);
+        return 0;
+    }
     if (!(m->st[slot].state & ST_LOCAL_END))
         rc = emit_u32(m, FR_RST_STREAM, m->st[slot].sid, E_NO_ERROR);
     end_stream(m, slot, 0);
@@ -140,22 +152,36 @@ static int grow(struct h2m *m) {
 }
 
 int h2m_start(struct h2m *m, const struct h2m_cb *cb, uint64_t seed) {
+    return h2m_start_conf(m, cb, &H2M_GO, seed);
+}
+
+int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c, uint64_t seed) {
     memset(m, 0, sizeof(*m));
     struct h2mux_scratch *s = scratch();
     if (!s) return H2_EIO;
     m->cb = *cb;
+    m->conf = c;
+    if (c->table) {
+        m->dec = malloc(sizeof *m->dec);
+        if (!m->dec) return H2_EIO;
+        hpd_init(m->dec, c->table);
+    }
     m->rng = seed;
     m->peer_max_frame = DEFAULT_MAX_FRAME;
     hpe_init(&m->enc);
     m->st = calloc(ST_FIRST, sizeof(*m->st));
-    if (!m->st) return H2_EIO;
+    if (!m->st) {
+        free(m->dec);
+        m->dec = NULL;
+        return H2_EIO;
+    }
     m->st_cap = ST_FIRST;
     m->next_sid = 1;
     m->send_win_conn = 65535;
     m->peer_init_win = 65535;
-    m->in_conn.avail = 65535 + H2M_CONN_INC;
+    m->in_conn.avail = 65535 + (int32_t)c->conn_inc;
     m->f_slot = NO_SLOT;
-    size_t n = h2w_go_preface(s->frame, sizeof s->frame);
+    size_t n = h2w_settings_preface(s->frame, sizeof s->frame, c->set_id, c->set_val, c->set_n, c->conn_inc);
     int rc = m->cb.out(m->cb.ctx, s->frame, n, H2M_END);
     return rc ? die(m, rc) : 0;
 }
@@ -163,6 +189,11 @@ int h2m_start(struct h2m *m, const struct h2m_cb *cb, uint64_t seed) {
 void h2m_free(struct h2m *m) {
     free(m->st);
     m->st = NULL;
+    free(m->dec);
+    m->dec = NULL;
+    free(m->blk);
+    m->blk = NULL;
+    m->blk_cap = 0;
     m->st_cap = 0;
     m->open_n = 0;
 }
@@ -198,33 +229,62 @@ static int headers_out(struct h2m *m, const unsigned char *block, size_t bn, int
     return 0;
 }
 
-int h2m_open(struct h2m *m, const struct h2_req *r, uint16_t *slot) {
+static int open_slot(struct h2m *m, uint16_t *s) {
     if (m->dead) return m->dead;
     if (m->goaway || m->next_sid > WIN_MAX) return H2_ERESET;
     if (m->open_n >= h2m_cap(m)) return H2_EFULL;
-    uint16_t s = 0;
-    while (s < m->st_cap && (m->st[s].state & ST_LIVE)) s++;
-    if (s == m->st_cap && grow(m)) return H2_EFULL;
+    *s = 0;
+    while (*s < m->st_cap && (m->st[*s].state & ST_LIVE)) (*s)++;
+    if (*s == m->st_cap && grow(m)) return H2_EFULL;
+    return scratch() ? 0 : H2_EIO;
+}
+
+static int open_block(struct h2m *m, uint16_t s, const struct h2_field *f, size_t n, int end, uint16_t *slot) {
     struct h2mux_scratch *x = scratch();
-    if (!x) return H2_EIO;
-    uint64_t rng = m->rng;
-    int rc = h2w_go_fields(r, &rng, &x->list);
-    if (rc) return rc;
-    if (hpe_bound(x->list.f, x->list.n) > H2M_BLOCK_MAX) return H2_ETOOBIG;
-    size_t bn = hpe_block(&m->enc, x->list.f, x->list.n, x->block, sizeof x->block);
+    if (hpe_bound(f, n) > H2M_BLOCK_MAX) return H2_ETOOBIG;
+    size_t bn = hpe_block(&m->enc, f, n, x->block, sizeof x->block);
     if (!bn || bn > sizeof x->block) return H2_ETOOBIG;
-    m->rng = rng;
-    rc = headers_out(m, x->block, bn, r->end_stream);
+    int rc = headers_out(m, x->block, bn, end);
     if (rc) return rc;
     struct h2m_stream *st = &m->st[s];
     st->sid = m->next_sid;
     st->send_win = m->peer_init_win;
-    st->in = (struct h2m_in){ m->next_sid, H2M_STREAM_WIN, 0, 0 };
-    st->state = (uint8_t)(ST_LIVE | (r->end_stream ? ST_LOCAL_END : 0));
+    st->in = (struct h2m_in){ m->next_sid, m->conf->stream_win, 0, 0 };
+    st->state = (uint8_t)(ST_LIVE | (end ? ST_LOCAL_END : 0));
     m->next_sid += 2;
     m->open_n++;
     *slot = s;
     return 0;
+}
+
+int h2m_open(struct h2m *m, const struct h2_req *r, uint16_t *slot) {
+    uint16_t s;
+    int rc = open_slot(m, &s);
+    if (rc) return rc;
+    struct h2mux_scratch *x = scratch();
+    uint64_t rng = m->rng;
+    rc = h2w_go_fields(r, &rng, &x->list);
+    if (rc) return rc;
+    if (hpe_bound(x->list.f, x->list.n) > H2M_BLOCK_MAX) return H2_ETOOBIG;
+    m->rng = rng;
+    return open_block(m, s, x->list.f, x->list.n, r->end_stream, slot);
+}
+
+int h2m_open_fields(struct h2m *m, const struct h2_field *f, size_t n, uint16_t *slot) {
+    uint16_t s;
+    int rc = open_slot(m, &s);
+    return rc ? rc : open_block(m, s, f, n, 0, slot);
+}
+
+int h2m_raise(struct h2m *m, uint16_t slot, uint32_t inc) {
+    if (m->dead) return m->dead;
+    if (!live(m, slot)) return H2_ERESET;
+    struct h2m_in *f = &m->st[slot].in;
+    if ((int64_t)f->avail + f->unsent + inc > WIN_MAX) inc = (uint32_t)(WIN_MAX - f->avail - f->unsent);
+    if (!inc) return 0;
+    f->avail += (int32_t)inc;
+    credit_out(m, 0, f->sid, inc);
+    return m->dead;
 }
 
 long h2m_room(const struct h2m *m, uint16_t slot) {
@@ -251,7 +311,10 @@ int h2m_send_begin(struct h2m *m, uint16_t slot, size_t n, int end) {
     m->up_left = (uint32_t)n;
     m->up_frame = 0;
     m->up_end = end ? 1 : 0;
-    return !n && end ? emit_data(m, FLAG_END_STREAM, s->sid, NULL, 0) : 0;
+    if (n || !end) return 0;
+    int rc = emit_data(m, FLAG_END_STREAM, s->sid, NULL, 0);
+    if (s->state & ST_REMOTE_END) free_slot(m, slot);
+    return rc;
 }
 
 int h2m_send_put(struct h2m *m, const unsigned char *d, size_t k) {
@@ -275,6 +338,10 @@ int h2m_send_put(struct h2m *m, const unsigned char *d, size_t k) {
         d += c;
         k -= c;
     }
+    if (!m->up_left && m->up_end) {
+        uint16_t s = slot_of(m, m->up_sid);
+        if (s != NO_SLOT && (m->st[s].state & ST_REMOTE_END)) free_slot(m, s);
+    }
     return 0;
 }
 
@@ -288,7 +355,7 @@ int h2m_reset(struct h2m *m, uint16_t slot, uint32_t code) {
     if (!live(m, slot)) return H2_ERESET;
     uint32_t sid = m->st[slot].sid;
     int ping = 0;
-    if (code == E_CANCEL && !m->goaway && m->read_before_sid <= sid && !m->rst_ping_block)
+    if (code == E_CANCEL && !m->conf->no_ping && !m->goaway && m->read_before_sid <= sid && !m->rst_ping_block)
         ping = !m->resets_pending++;
     unsigned char b[30];
     h2w_frame_hdr(b, 4, FR_RST_STREAM, 0, sid);
@@ -455,6 +522,7 @@ static int frame_begin(struct h2m *m) {
             if ((int64_t)m->f_len > m->in_conn.avail) return H2_EFLOW;
             m->in_conn.avail -= (int32_t)m->f_len;
             m->f_slot = slot_of(m, m->f_sid);
+            if (m->f_slot != NO_SLOT && (m->st[m->f_slot].state & ST_REMOTE_END)) m->f_slot = NO_SLOT;
             if (m->f_slot != NO_SLOT && (int64_t)m->f_len > m->st[m->f_slot].in.avail) {
                 uint16_t s = m->f_slot;
                 m->f_slot = NO_SLOT;
@@ -473,7 +541,9 @@ static int frame_begin(struct h2m *m) {
             m->skip_left = (m->f_flags & FLAG_PRIORITY) ? 5 : 0;
             if (m->pad_wait + m->skip_left > m->f_len) return H2_EPROTO;
             m->f_slot = slot_of(m, m->f_sid);
-            m->peek = m->f_slot != NO_SLOT && !(m->st[m->f_slot].state & ST_STATUS);
+            m->peek = !m->dec && m->f_slot != NO_SLOT && !(m->st[m->f_slot].state & ST_STATUS);
+            m->blk_n = 0;
+            m->blk_sid = m->f_sid;
             if (!(m->f_flags & FLAG_END_HEADERS)) {
                 m->cont = 1;
                 m->cont_sid = m->f_sid;
@@ -501,6 +571,53 @@ static void refund(struct h2m *m, uint16_t s) {
     credit_out(m, c, f ? f->sid : 0, k);
 }
 
+static int comp_fail(struct h2m *m) {
+    unsigned char b[8] = { 0, 0, 0, 0, 0, 0, 0, E_COMPRESSION };
+    emit(m, FR_GOAWAY, 0, 0, b, 8);
+    return H2_EPROTO;
+}
+
+struct blk_ctx { struct h2m *m; uint16_t slot; };
+
+static void blk_field(void *arg, const unsigned char *name, size_t nl, const unsigned char *v, size_t vl) {
+    struct blk_ctx *c = arg;
+    if (nl == 7 && !memcmp(name, ":status", 7) && vl == 3 && v[0] >= '1' && v[0] <= '9' && v[1] >= '0' &&
+        v[1] <= '9' && v[2] >= '0' && v[2] <= '9' && !c->m->blk_status)
+        c->m->blk_status = (v[0] - '0') * 100 + (v[1] - '0') * 10 + (v[2] - '0');
+    if (c->slot != NO_SLOT && c->m->cb.field) c->m->cb.field(c->m->cb.ctx, c->slot, name, nl, v, vl);
+}
+
+static int block_done(struct h2m *m) {
+    struct hpd_scratch *hs = ts_get(TS_HPD, sizeof(struct hpd_scratch));
+    if (!hs) return H2_EIO;
+    uint16_t s = slot_of(m, m->blk_sid);
+    if (s != NO_SLOT && (m->st[s].state & (ST_STATUS | ST_REMOTE_END))) s = NO_SLOT;
+    struct blk_ctx c = { m, s };
+    m->blk_status = 0;
+    if (hpd_block(m->dec, hs, m->blk, m->blk_n, blk_field, &c)) return comp_fail(m);
+    m->blk_n = 0;
+    if (s == NO_SLOT || !live(m, s)) return 0;
+    m->st[s].state |= ST_STATUS;
+    m->cb.status(m->cb.ctx, s, m->blk_status ? m->blk_status : -1);
+    return 0;
+}
+
+static int blk_put(struct h2m *m, const unsigned char *d, size_t n) {
+    if (n > HPD_MAX - m->blk_n) return comp_fail(m);
+    if (m->blk_n + n > m->blk_cap) {
+        uint32_t cap = m->blk_cap ? m->blk_cap : 256;
+        while (cap < m->blk_n + n) cap *= 2;
+        if (cap > HPD_MAX) cap = HPD_MAX;
+        unsigned char *b = realloc(m->blk, cap);
+        if (!b) return H2_EIO;
+        m->blk = b;
+        m->blk_cap = cap;
+    }
+    memcpy(m->blk + m->blk_n, d, n);
+    m->blk_n += (uint32_t)n;
+    return 0;
+}
+
 static int frame_end(struct h2m *m) {
     uint16_t s = m->f_slot;
     switch (m->f_type) {
@@ -510,6 +627,11 @@ static int frame_end(struct h2m *m) {
             if ((m->f_flags & FLAG_END_STREAM) && s != NO_SLOT) return remote_end(m, s);
             return 0;
         case FR_HEADERS:
+            if (m->dec && (m->f_flags & FLAG_END_HEADERS)) {
+                int rc = block_done(m);
+                if (rc) return rc;
+                s = m->f_slot;
+            }
             if (m->peek && s != NO_SLOT) {
                 m->st[s].state |= ST_STATUS;
                 int st = h2w_status(m->ctl, m->ctl_n);
@@ -523,6 +645,11 @@ static int frame_end(struct h2m *m) {
         case FR_CONTINUATION:
             if (!(m->f_flags & FLAG_END_HEADERS)) return 0;
             m->cont = 0;
+            if (m->dec) {
+                int rc = block_done(m);
+                if (rc) return rc;
+                s = m->f_slot;
+            }
             if (m->cont_end && s != NO_SLOT) return remote_end(m, s);
             return 0;
         case FR_SETTINGS:
@@ -561,6 +688,7 @@ static int content(struct h2m *m, const unsigned char *d, size_t n) {
         if (m->f_slot != NO_SLOT) m->cb.data(m->cb.ctx, m->f_slot, d, n);
         return 0;
     }
+    if (m->dec && (m->f_type == FR_HEADERS || m->f_type == FR_CONTINUATION)) return blk_put(m, d, n);
     if (m->f_type == FR_HEADERS) {
         if (!m->peek) return 0;
     } else if (m->f_type == FR_SETTINGS) {

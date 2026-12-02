@@ -131,7 +131,7 @@ static void r_clear(struct rec *r) {
 static int start(struct h2m *m, struct rec *r) {
     memset(r, 0, sizeof *r);
     r->m = m;
-    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room };
+    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
     return h2m_start(m, &cb, 1);
 }
 
@@ -1495,7 +1495,7 @@ static void big_start(int mfs) {
     static unsigned char in[64];
     memset(&g_b, 0, sizeof g_b);
     g_b.r.m = &g_m;
-    struct h2m_cb cb = { &g_b, b_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room };
+    struct h2m_cb cb = { &g_b, b_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
     h2m_start(&g_m, &cb, 1);
     g_b.hn = g_b.left = g_b.torn = 0;
     unsigned char st[12] = { 0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00, 0x04, 0x7f, 0xff, 0xff, 0xff };
@@ -1709,7 +1709,7 @@ static void tw_op(int k, int i, unsigned char op[8]) {
 
 static void *tw_run(void *a) {
     struct tw *w = a;
-    struct h2m_cb cb = { w, tw_out, tw_data, tw_status, tw_end, tw_goaway, tw_ping_ack, tw_room };
+    struct h2m_cb cb = { w, tw_out, tw_data, tw_status, tw_end, tw_goaway, tw_ping_ack, tw_room, NULL };
     w->rc = h2m_start(&w->m, &cb, (uint64_t)w->k + 7);
     for (int i = 0; i < TW_N && !w->rc; i++) {
         char path[24];
@@ -1857,6 +1857,176 @@ static void t_h2mux_start_no_scratch(void) {
     check("start no scratch: with the preface in one call", 1, g_st_outs[1]);
 }
 
+
+static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
+static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
+static const struct h2m_conf TT_CONF = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1 };
+
+static char g_tf[256];
+static size_t g_tf_n;
+static void r_field(void *ctx, uint16_t slot, const unsigned char *name, size_t nl, const unsigned char *v,
+                    size_t vl) {
+    (void)ctx;
+    int k = snprintf(g_tf + g_tf_n, sizeof g_tf - g_tf_n, "F%u:%.*s=%.*s ", slot, (int)nl, (const char *)name,
+                     (int)vl, (const char *)v);
+    if (k > 0 && (size_t)k < sizeof g_tf - g_tf_n) g_tf_n += (size_t)k;
+}
+
+static int tt_start(struct h2m *m, struct rec *r) {
+    memset(r, 0, sizeof *r);
+    r->m = m;
+    g_tf_n = 0;
+    g_tf[0] = 0;
+    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, r_field };
+    return h2m_start_conf(m, &cb, &TT_CONF, 1);
+}
+
+static const struct h2_field TT_REQ[4] = { { ":method", "CONNECT" }, { ":authority", "example.com:443" },
+                                           { "user-agent", "Linux trusttunnel_client" },
+                                           { "proxy-authorization", "Basic dTpw" } };
+
+static uint16_t tt_open(struct h2m *m) {
+    uint16_t slot = UINT16_MAX;
+    int rc = h2m_open_fields(m, TT_REQ, 4, &slot);
+    if (rc) printf("     open failed: %d\n", rc);
+    return slot;
+}
+
+static void t_tt_preface(void) {
+    static const unsigned char want[76] = {
+        'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2', '.', '0', '\r', '\n', '\r', '\n',
+        'S', 'M', '\r', '\n', '\r', '\n',
+        0x00, 0x00, 0x1e, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x03, 0xe8,
+        0x00, 0x04, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x05, 0x00, 0x00, 0x40, 0x00,
+        0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x7f, 0x00, 0x01,
+    };
+    check("tt preface: started", 0, tt_start(&g_m, &g_r));
+    check("tt preface: 76 B", 76, (long)g_r.sent_n);
+    check_mem("tt preface: SETTINGS in the reference's order, connection window 8 MiB", want, g_r.sent, 76);
+    check("tt preface: connection inflow 8 MiB", 8388608, (long)g_m.in_conn.avail);
+    uint16_t a = tt_open(&g_m);
+    check("tt preface: stream inflow 131072", 131072, (long)g_m.st[a].in.avail);
+    h2m_free(&g_m);
+}
+
+static void t_tt_request(void) {
+    struct hr_block b;
+    tt_start(&g_m, &g_r);
+    r_clear(&g_r);
+    uint16_t a = tt_open(&g_m);
+    check("tt request: opened on slot 0", 0, (long)a);
+    check("tt request: END_HEADERS only", 0x04, hr_nth_headers_flags(g_r.sent, g_r.sent_n, 0));
+    check("tt request: decodes", 0, hr_first_headers(g_r.sent, g_r.sent_n, &b));
+    int order = b.n == 4;
+    for (size_t i = 0; order && i < 4; i++)
+        order = !strcmp(b.f[i].name, TT_REQ[i].name) && !strcmp(b.f[i].value, TT_REQ[i].value);
+    check("tt request: the caller's fields, in order, nothing added", 1, order);
+    h2m_free(&g_m);
+}
+
+static void t_tt_raise(void) {
+    size_t at = 0;
+    tt_start(&g_m, &g_r);
+    uint16_t a = tt_open(&g_m);
+    r_clear(&g_r);
+    check("tt raise: taken", 0, h2m_raise(&g_m, a, 4194304 - 131072));
+    check("tt raise: a stream WINDOW_UPDATE", 1, find_frame(&g_r, 0x08, 1, &at));
+    check("tt raise: by the difference to 4 MiB", 4194304 - 131072,
+          (long)(((uint32_t)g_r.sent[at + 9] << 24) | ((uint32_t)g_r.sent[at + 10] << 16) |
+                 ((uint32_t)g_r.sent[at + 11] << 8) | g_r.sent[at + 12]));
+    check("tt raise: the stream inflow is 4 MiB", 4194304, (long)g_m.st[a].in.avail);
+    h2m_free(&g_m);
+}
+
+static void t_tt_remote_end(void) {
+    unsigned char in[64];
+    size_t at = 0;
+    tt_start(&g_m, &g_r);
+    uint16_t a = tt_open(&g_m);
+    r_clear(&g_r);
+    feed(&g_m, in, fr(in, 2, 0x00, 0x01, 1, "hi"));
+    check("tt remote end: no RST_STREAM", 0, find_frame(&g_r, 0x03, 1, &at));
+    check_str("tt remote end: data, then the end", "D0:2 E0:0 ", g_r.log);
+    check("tt remote end: the stream stays open for our end", 1, (long)h2m_open_n(&g_m));
+    r_clear(&g_r);
+    feed(&g_m, in, fr(in, 2, 0x00, 0, 1, "zz"));
+    check_str("tt remote end: data after the end is not delivered", "", g_r.log);
+    check("tt remote end: our end goes", 0, h2m_send(&g_m, a, (const unsigned char *)"up", 2, 1));
+    check("tt remote end: as DATA with END_STREAM", 1, find_frame(&g_r, 0x00, 1, &at) && g_r.sent[at + 4] == 0x01);
+    check("tt remote end: then the stream is gone", 0, (long)h2m_open_n(&g_m));
+    a = tt_open(&g_m);
+    feed(&g_m, in, fr(in, 0, 0x00, 0x01, 3, NULL));
+    r_clear(&g_r);
+    check("tt remote end: an empty end of ours", 0, h2m_send(&g_m, a, NULL, 0, 1));
+    check("tt remote end: an empty DATA with END_STREAM", 1,
+          find_frame(&g_r, 0x00, 3, &at) && g_r.sent[at + 4] == 0x01 && g_r.sent[at + 2] == 0);
+    check("tt remote end: and the stream is gone", 0, (long)h2m_open_n(&g_m));
+    h2m_free(&g_m);
+}
+
+static void t_tt_no_ping(void) {
+    size_t at = 0;
+    tt_start(&g_m, &g_r);
+    uint16_t a = tt_open(&g_m);
+    r_clear(&g_r);
+    h2m_reset(&g_m, a, 8);
+    check("tt reset: RST_STREAM CANCEL", 1, find_frame(&g_r, 0x03, 1, &at));
+    check("tt reset: no PING of ours", 0, find_frame(&g_r, 0x06, 0, &at));
+    h2m_free(&g_m);
+}
+
+static void t_tt_status_decoded(void) {
+    unsigned char in[256];
+    size_t n;
+    tt_start(&g_m, &g_r);
+    tt_open(&g_m);
+    tt_open(&g_m);
+    static const unsigned char part1[] = { 0x48, 0x03 };
+    static const unsigned char part2[] = { '2', '0', '0' };
+    r_clear(&g_r);
+    n = fr(in, 2, 0x01, 0, 1, part1);
+    n += fr(in + n, 3, 0x09, 0x04, 1, part2);
+    feed(&g_m, in, n);
+    check_str("tt status: from a CONTINUATION", "S0:200 ", g_r.log);
+    static const unsigned char other[] = { 0x40, 0x09, 'x', '-', 'w', 'a', 'r', 'n', 'i', 'n', 'g', 0x03, '3', '0',
+                                           '1' };
+    n = fr(in, sizeof other, 0x01, 0x04, 99, other);
+    static const unsigned char use[] = { 0x08, 0x03, '5', '0', '2', 0xbe };
+    n += fr(in + n, sizeof use, 0x01, 0x04, 3, use);
+    r_clear(&g_r);
+    g_tf_n = 0;
+    g_tf[0] = 0;
+    check("tt status: a slotless block and ours", 0, feed(&g_m, in, n));
+    check_str("tt status: the table follows the slotless block", "S1:502 ", g_r.log);
+    check_str("tt status: its fields reach the caller", "F1::status=502 F1:x-warning=301 ", g_tf);
+    h2m_free(&g_m);
+}
+
+static void t_tt_block_errors(void) {
+    unsigned char in[64];
+    size_t at = 0;
+    tt_start(&g_m, &g_r);
+    tt_open(&g_m);
+    r_clear(&g_r);
+    static const unsigned char bad[] = { 0x80 };
+    check("tt block: a bad block kills the connection", 1, feed(&g_m, in, fr(in, 1, 0x01, 0x04, 1, bad)) != 0);
+    check("tt block: with GOAWAY COMPRESSION_ERROR", 1, find_frame(&g_r, 0x07, 0, &at) && g_r.sent[at + 16] == 9);
+    h2m_free(&g_m);
+    tt_start(&g_m, &g_r);
+    tt_open(&g_m);
+    static unsigned char big[16384 + 9];
+    int rc = 0;
+    for (int i = 0; i < 4 && !rc; i++) rc = feed(&g_m, big, fr(big, 16384, i ? 0x09 : 0x01, 0, 1, NULL));
+    if (!rc) rc = feed(&g_m, big, fr(big, 1, 0x09, 0x04, 1, NULL));
+    check("tt block: past 64 KiB kills the connection", 1, rc != 0);
+    h2m_free(&g_m);
+}
+
 int main(void) {
     t_preface_go();
     t_preface_bytes();
@@ -1908,5 +2078,12 @@ int main(void) {
     t_h2mux_two_threads();
     t_h2mux_open_no_scratch();
     t_h2mux_start_no_scratch();
+    t_tt_preface();
+    t_tt_request();
+    t_tt_raise();
+    t_tt_remote_end();
+    t_tt_no_ping();
+    t_tt_status_decoded();
+    t_tt_block_errors();
     return unit_done("h2muxmatch");
 }

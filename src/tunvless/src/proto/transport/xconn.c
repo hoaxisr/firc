@@ -235,6 +235,7 @@ static void unmap(struct xconn *x, struct xc_st *e) {
 }
 
 static int check_dead(struct xconn *x, int rc);
+static void ent_free(struct xconn *x, struct xc_st *e);
 
 static void pend_drop(struct xconn *x, struct xc_st *e) {
     size_t n = e->pend.n;
@@ -318,7 +319,13 @@ static int pend_flush(struct xconn *x) {
         }
         staged = 1;
         if (k) x->pend_at = (uint16_t)((i + 1) % n);
-        if (last) e->pend_end = 0;
+        if (last) {
+            e->pend_end = 0;
+            if (e->ended) {
+                unmap(x, e);
+                if (e->owner == XS_NOWNER && !e->disc) ent_free(x, e);
+            }
+        }
     }
     return staged;
 }
@@ -347,6 +354,20 @@ static void ent_end(struct xconn *x, struct xc_st *e, int code) {
     e->ended = 1;
     e->code = code;
     if (e->owner == XS_NOWNER && !e->disc) ent_free(x, e);
+    else if (e->owner != XS_NOWNER) wake(x, e, x->h2c->end_data && !e->seen ? XW_DONE | XW_READ : XW_READ, code);
+}
+
+static void ent_remote_end(struct xconn *x, struct xc_st *e) {
+    e->ended = 1;
+    e->code = H2_ERESET;
+    if (!e->local_end && e->pend.n) {
+        e->pend_end = 1;
+    } else {
+        if (!e->local_end) h2m_send(&x->h2, e->h2slot, NULL, 0, 1);
+        unmap(x, e);
+    }
+    e->local_end = 1;
+    if (e->owner == XS_NOWNER && !e->disc && e->h2slot == XC_NONE) ent_free(x, e);
     else if (e->owner != XS_NOWNER) wake(x, e, XW_READ, 0);
 }
 
@@ -550,6 +571,11 @@ static void x_status(void *ctx, uint16_t slot, int status) {
     if (!e) return;
     e->seen = 1;
     e->status = status;
+    if (x->h2c->end_data) {
+        wake(x, e, XW_DONE, status == 200 ? 0 : H2_ESTATUS);
+        if (status != 200) ent_end(x, e, H2_ESTATUS);
+        return;
+    }
     if (status == 200) return;
     h2m_reset(&x->h2, slot, XC_CANCEL);
     ent_end(x, e, H2_ESTATUS);
@@ -558,8 +584,16 @@ static void x_status(void *ctx, uint16_t slot, int status) {
 static void x_end(void *ctx, uint16_t slot, int code, const struct h2m_in *in) {
     struct xconn *x = ctx;
     struct xc_st *e = by_slot(x, slot);
-    if (!e) return;
+    int remote = !code && x->h2c->end_data;
+    if (!e) {
+        if (remote) h2m_send(&x->h2, slot, NULL, 0, 1);
+        return;
+    }
     e->in = *in;
+    if (remote) {
+        ent_remote_end(x, e);
+        return;
+    }
     int c = H2_ERESET;
     e->reset = code != 0;
     if (code == H2_EFLOW) c = H2_EFLOW;
@@ -571,8 +605,21 @@ static void x_end(void *ctx, uint16_t slot, int code, const struct h2m_in *in) {
 
 static void x_goaway(void *ctx, uint32_t last, uint32_t code) {
     (void)last;
-    (void)code;
-    ((struct xconn *)ctx)->retired = 1;
+    struct xconn *x = ctx;
+    x->goaway_code = code;
+    x->retired = 1;
+}
+
+static void x_field(void *ctx, uint16_t slot, const unsigned char *name, size_t nl, const unsigned char *v,
+                    size_t vl) {
+    struct xc_st *e = by_slot(ctx, slot);
+    if (!e || nl != 9 || memcmp(name, "x-warning", 9) || vl < 3) return;
+    int w = 0;
+    for (int i = 0; i < 3; i++) {
+        if (v[i] < '0' || v[i] > '9') return;
+        w = w * 10 + (v[i] - '0');
+    }
+    e->warn = w;
 }
 
 static void x_ping_ack(void *ctx) { (void)ctx; }
@@ -597,7 +644,7 @@ static void x_room(void *ctx, uint16_t slot) {
     }
 }
 
-static const struct h2m_cb XC_CB = { NULL, x_out, x_data, x_status, x_end, x_goaway, x_ping_ack, x_room };
+static const struct h2m_cb XC_CB = { NULL, x_out, x_data, x_status, x_end, x_goaway, x_ping_ack, x_room, x_field };
 
 static void list_add(struct xconn *x) {
     if (!x->shared || x->listed) return;
@@ -658,9 +705,14 @@ static void budget(void) {
 }
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared) {
+    return xconn_new_conf(n, keepalive_s, shared, &H2M_GO);
+}
+
+struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c) {
     if (!scratch()) return NULL;
     struct xconn *x = calloc(1, sizeof *x);
     if (!x) return NULL;
+    x->h2c = c;
     x->node = *n;
     x->link.fd = -1;
     x->state = XC_DIALING;
@@ -685,7 +737,7 @@ int xconn_start(struct xconn *x) {
         if (os_rand_seed(sb, sizeof sb)) memset(sb, 0x5a, sizeof sb);
         uint64_t seed = 0;
         for (size_t i = 0; i < sizeof sb; i++) seed = seed << 8 | sb[i];
-        rc = h2m_start(&x->h2, &cb, seed);
+        rc = h2m_start_conf(&x->h2, &cb, x->h2c, seed);
         x->in_dial = 0;
         if (!rc) rc = tr_link_write(&x->link, x->pre, x->pre_n);
         if (rc) {
@@ -1148,7 +1200,8 @@ static int ent_new(struct xconn *x, uint16_t *idx) {
     return 0;
 }
 
-int xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *s) {
+static int open_any(struct xconn *x, const struct h2_req *r, const struct h2_field *f, size_t n, uint16_t owner,
+                    struct xs *s) {
     s->x = NULL;
     if (x->state == XC_DEAD) return x->rc;
     if (x->state != XC_LIVE) return H2_EPROTO;
@@ -1157,7 +1210,7 @@ int xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *
     int rc = ent_new(x, &idx);
     if (rc) return rc;
     uint16_t hs = XC_NONE;
-    rc = h2m_open(&x->h2, r, &hs);
+    rc = r ? h2m_open(&x->h2, r, &hs) : h2m_open_fields(&x->h2, f, n, &hs);
     if (rc) return check_dead(x, rc);
     struct xc_st *e = &x->st[idx];
     memset(e, 0, sizeof *e);
@@ -1165,8 +1218,8 @@ int xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *
     e->owner = owner;
     e->h2slot = hs;
     e->sid = x->h2.st[hs].sid;
-    e->local_end = r->end_stream ? 1 : 0;
-    e->post = !e->local_end;
+    e->local_end = r && r->end_stream ? 1 : 0;
+    e->post = r && !e->local_end;
     e->half_at = x->now_ms;
     x->map[hs] = idx;
     x->nstreams++;
@@ -1175,6 +1228,19 @@ int xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *
     s->sid = e->sid;
     if (!x->shared) return flush_wake(x);
     return 0;
+}
+
+int xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *s) {
+    return open_any(x, r, NULL, 0, owner, s);
+}
+
+int xs_open_fields(struct xconn *x, const struct h2_field *f, size_t n, uint16_t owner, struct xs *s) {
+    return open_any(x, NULL, f, n, owner, s);
+}
+
+int xs_warn(const struct xs *s) {
+    struct xc_st *e = ent(s);
+    return e ? e->warn : 0;
 }
 
 static unsigned uploaders(const struct xconn *x, uint16_t owner) {
@@ -1393,7 +1459,9 @@ int xs_failed(const struct xs *s) {
     return !e || (e->ended && (e->reset || e->status != 200 || e->code != H2_ERESET));
 }
 
-void xs_close(struct xs *s) {
+void xs_close(struct xs *s) { xs_close_code(s, XC_CANCEL); }
+
+void xs_close_code(struct xs *s, uint32_t code) {
     struct xc_st *e = ent(s);
     struct xconn *x = s->x;
     s->x = NULL;
@@ -1405,7 +1473,7 @@ void xs_close(struct xs *s) {
             e->owner = XS_NOWNER;
             keep = 1;
         } else {
-            h2m_reset(&x->h2, e->h2slot, XC_CANCEL);
+            h2m_reset(&x->h2, e->h2slot, code);
             unmap(x, e);
         }
     }

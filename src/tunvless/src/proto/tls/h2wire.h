@@ -112,5 +112,7 @@ size_t h2w_list_size(const struct h2_req *r, int browser);
 int h2w_status(const unsigned char *block, size_t n);
 size_t h2w_preface(unsigned char *out, size_t cap, int conn_update);
 size_t h2w_go_preface(unsigned char *out, size_t cap);
+size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, const uint32_t *val, size_t n,
+                             uint32_t inc);
 
 #endif

@@ -59,6 +59,7 @@ struct xc_st {
     int status;
     uint16_t owner, h2slot;
     uint8_t used, ended, local_end, seen, post, starved, win_wait, up_cur, up_last, reset, pend_end, withheld;
+    int warn;
     uint32_t disc;
     uint64_t wu_at, read_ms;
     struct h2m_in in;
@@ -71,6 +72,8 @@ struct xconn {
     struct tr_node node;
     struct tr_link link;
     struct h2m h2;
+    const struct h2m_conf *h2c;
+    uint32_t goaway_code;
     uint64_t last_rx_ms, ping_at_ms, idle_since_ms;
     int64_t keepalive_ms;
 
@@ -103,6 +106,7 @@ size_t xc_queued(void);
 unsigned xc_free_n(void);
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared);
+struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c);
 void xconn_discard(struct xconn *x);
 int  xconn_dial(struct xconn *x, int timeout_s);
 int  xconn_dial2(struct xconn *a, struct xconn *b, int timeout_s);
@@ -119,6 +123,9 @@ unsigned xconn_streams(const struct xconn *x);
 void xconn_free(struct xconn *x);
 
 int  xs_open(struct xconn *x, const struct h2_req *r, uint16_t owner, struct xs *s);
+int  xs_open_fields(struct xconn *x, const struct h2_field *f, size_t n, uint16_t owner, struct xs *s);
+int  xs_warn(const struct xs *s);
+void xs_close_code(struct xs *s, uint32_t code);
 long xs_room(const struct xs *s);
 long xc_post_room(const struct xconn *x, size_t n);
 int  xc_slot_free(const struct xconn *x);

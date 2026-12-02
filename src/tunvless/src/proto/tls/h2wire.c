@@ -428,19 +428,25 @@ size_t h2w_preface(unsigned char *out, size_t cap, int conn_update) {
     return b.n > b.cap ? 0 : b.n;
 }
 
-size_t h2w_go_preface(unsigned char *out, size_t cap) {
-    static const uint16_t id[4] = { 0x02, 0x04, 0x05, 0x06 };
-    static const uint32_t val[4] = { 0, H2M_STREAM_WIN, H2M_FRAME_IN, H2M_HDR_LIST };
-    if (cap < H2W_GO_PREFACE_LEN) return 0;
+size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, const uint32_t *val, size_t n,
+                             uint32_t inc) {
+    size_t len = 24 + 9 + 6 * n + 13;
+    if (cap < len) return 0;
     memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
-    h2w_frame_hdr(out + 24, 24, FR_SETTINGS, 0, 0);
-    for (int i = 0; i < 4; i++) {
+    h2w_frame_hdr(out + 24, (uint32_t)(6 * n), FR_SETTINGS, 0, 0);
+    for (size_t i = 0; i < n; i++) {
         unsigned char *e = out + 33 + 6 * i;
         e[0] = (unsigned char)(id[i] >> 8);
         e[1] = (unsigned char)id[i];
         put32(e + 2, val[i]);
     }
-    h2w_frame_hdr(out + 57, 4, FR_WINDOW_UPDATE, 0, 0);
-    put32(out + 66, H2M_CONN_INC);
-    return H2W_GO_PREFACE_LEN;
+    h2w_frame_hdr(out + 33 + 6 * n, 4, FR_WINDOW_UPDATE, 0, 0);
+    put32(out + 42 + 6 * n, inc);
+    return len;
+}
+
+size_t h2w_go_preface(unsigned char *out, size_t cap) {
+    static const uint16_t id[4] = { 0x02, 0x04, 0x05, 0x06 };
+    static const uint32_t val[4] = { 0, H2M_STREAM_WIN, H2M_FRAME_IN, H2M_HDR_LIST };
+    return h2w_settings_preface(out, cap, id, val, 4, H2M_CONN_INC);
 }

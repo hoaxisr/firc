@@ -32,7 +32,21 @@ struct h2m_cb {
     void (*goaway)(void *ctx, uint32_t last_sid, uint32_t code);
     void (*ping_ack)(void *ctx);
     void (*room)(void *ctx, uint16_t slot);
+    void (*field)(void *ctx, uint16_t slot, const unsigned char *name, size_t nl, const unsigned char *v,
+                  size_t vl);
 };
+
+struct h2m_conf {
+    const uint16_t *set_id;
+    const uint32_t *set_val;
+    uint8_t set_n;
+    uint32_t conn_inc;
+    int32_t stream_win;
+    uint32_t table;
+    uint8_t end_data, no_ping;
+};
+
+extern const struct h2m_conf H2M_GO;
 
 struct h2m_stream {
     uint32_t sid;
@@ -81,10 +95,18 @@ struct h2m {
     uint8_t rst_ping_block, up_end;
     uint32_t up_sid, up_left, up_frame;
     struct hpe enc;
+    const struct h2m_conf *conf;
+    struct hpd *dec;
+    unsigned char *blk;
+    uint32_t blk_n, blk_cap, blk_sid;
+    int blk_status;
 };
 
 uint32_t h2m_in_add(struct h2m_in *f, uint32_t n);
 int  h2m_start(struct h2m *m, const struct h2m_cb *cb, uint64_t seed);
+int  h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c, uint64_t seed);
+int  h2m_open_fields(struct h2m *m, const struct h2_field *f, size_t n, uint16_t *slot);
+int  h2m_raise(struct h2m *m, uint16_t slot, uint32_t inc);
 int  h2m_feed(struct h2m *m, const unsigned char *d, size_t n);
 int  h2m_open(struct h2m *m, const struct h2_req *r, uint16_t *slot);
 long h2m_room(const struct h2m *m, uint16_t slot);
