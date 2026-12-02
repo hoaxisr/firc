@@ -39,6 +39,7 @@ connection_establishment_timeout_secs = 10
 tcp_connections_timeout_secs = 604800
 udp_connections_timeout_secs = 300
 credentials_file = "credentials.toml"
+rules_file = "rules.toml"
 
 [listen_protocols]
 
@@ -101,6 +102,7 @@ nsenter -t "$SRV" -n --preserve-credentials python3 srv.py &
 PY=$!
 for i in $(seq 1 100); do [ "$(S ss -Hltn | grep -cE '10.99.1.1:(8080|7) |1.1.1.1:80 |8.8.8.8:80 ')" = 4 ] && S ss -Hlun | grep -q '10.99.1.1:5353 ' && break; sleep 0.2; done
 
+: > rules.toml
 conf 600 ""
 ep_start
 LINK=$(S "$TTENDPOINT" vpn.toml hosts.toml -c demo -a 10.99.0.1:8443 2>/dev/null | head -1)
@@ -202,6 +204,26 @@ check "a new page after the session timeout" "hello through trusttunnel" "$(curl
 kill "$TV"; wait "$TV" 2>/dev/null
 
 ep_stop
+conf 600 ""
+printf '[[rule]]\nclient_random_prefix = "deadbeef"\naction = "allow"\n\n[[rule]]\ncidr = "0.0.0.0/0"\naction = "deny"\n' > rules.toml
+ep_start
+CRP=$(S "$TTENDPOINT" vpn.toml hosts.toml -c demo -a 10.99.0.1:8443 -r deadbeef 2>/dev/null | head -1)
+P=$("$TUNVLESS" --probe "$CRP" 2>&1 | tail -1)
+case "$P" in *"	ok	"*) ok "client_random prefix: a prefix link is let in";; *) bad "prefix link: $P";; esac
+P=$("$TUNVLESS" --probe "$LINK" 2>&1 | tail -1)
+case "$P" in *"	ok	"*) bad "client_random prefix: a link without it was let in";; *) ok "client_random prefix: a link without it is dropped";; esac
+ep_stop
+KEY=00112233445566778899aabbccddeeff
+printf '[[rule]]\nclient_random_auth_key = "%s"\naction = "allow"\n\n[[rule]]\ncidr = "0.0.0.0/0"\naction = "deny"\n' "$KEY" > rules.toml
+ep_start
+CRK=$(S "$TTENDPOINT" vpn.toml hosts.toml -c demo -a 10.99.0.1:8443 --client-random-auth-key "$KEY" 2>/dev/null | head -1)
+P=$("$TUNVLESS" --probe "$CRK" 2>&1 | tail -1)
+case "$P" in *"	ok	"*) ok "client_random key: a key link is let in";; *) bad "key link: $P";; esac
+CRK2=$(S "$TTENDPOINT" vpn.toml hosts.toml -c demo -a 10.99.0.1:8443 --client-random-auth-key ffeeddccbbaa99887766554433221100 2>/dev/null | head -1)
+P=$("$TUNVLESS" --probe "$CRK2" 2>&1 | tail -1)
+case "$P" in *"	ok	"*) bad "client_random key: a wrong key was let in";; *) ok "client_random key: a wrong key is dropped";; esac
+ep_stop
+: > rules.toml
 sed -i 's/password = "pass:word"/password = "other"/' credentials.toml
 ep_start
 P=$("$TUNVLESS" --probe "$LINK" 2>&1 | tail -1)

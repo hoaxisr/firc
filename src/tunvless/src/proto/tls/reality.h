@@ -51,6 +51,7 @@ struct reality_cfg {
      * An explicit flag rather than "pbk is empty": a typo in the key must not silently turn
      * Reality into plain TLS, a downgrade that looks like a working node. */
     int plain;
+    const unsigned char *random;
 
     /* A REAL X25519MLKEM768 exchange, like uTLS HelloChrome_131 and later and Go 1.24+ (which
      * Xray-core uses).

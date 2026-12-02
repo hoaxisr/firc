@@ -2234,9 +2234,9 @@ static void t_tt_links(void) {
         if (TTV[i].ok && TTV[i].crp && TTV[i].crp[0] && !TTV[i].skip && TTV[i].upstream == 1 && !TTV[i].sub &&
             !TTV[i].nul)
             cr = TTV[i].link;
-    check_n("a_tt_link_with_client_random_is_not_carried_yet: found", 1, cr != NULL);
-    check_n("a_tt_link_with_client_random_is_not_carried_yet: rc", 1, cr ? vless_parse_url(cr, &n) : -9);
-    check("a_tt_link_with_client_random_is_not_carried_yet: reason", TT_CR, n.skip_reason);
+    check_n("a_tt_link_with_client_random_is_usable: found", 1, cr != NULL);
+    check_n("a_tt_link_with_client_random_is_usable: rc", 0, cr ? vless_parse_url(cr, &n) : -9);
+    check("a_tt_link_with_client_random_is_usable: reason", "", n.skip_reason);
 
     const char *skip = NULL;
     for (size_t i = 0; i < sizeof TTV / sizeof TTV[0] && !skip; i++)

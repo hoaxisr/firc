@@ -593,7 +593,9 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     /* ---- the Hello itself ---- */
     struct buf b = { out, 0, out_n };
     unsigned char rnd[32];
-    if (fill_random(rnd, sizeof(rnd)) != 0) return REALITY_ECRYPTO;
+    if (cfg->random && !cfg->plain) return REALITY_EBADKEY;
+    if (cfg->random) memcpy(rnd, cfg->random, sizeof rnd);
+    else if (fill_random(rnd, sizeof(rnd)) != 0) return REALITY_ECRYPTO;
 
     /* The record header is filled in at the end, when the length is known. */
     size_t rec_at = b.len;

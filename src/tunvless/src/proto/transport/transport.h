@@ -102,6 +102,7 @@ struct tr_node {
     const char *ca;
     int peer_name;
     const char *addrs;
+    const char *crp, *crk;
     /* security=tls: ECHConfigList in base64 (Xray echConfigList, `ech=` in the link), or NULL. */
     const char *ech;
     /* VLESS encryption: the node's `encryption` string as is (mlkem768x25519plus...), or NULL for

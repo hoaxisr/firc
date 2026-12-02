@@ -342,6 +342,7 @@ struct leaf {
 };
 
 static int64_t g_time_shift;
+static unsigned char g_crand[32];
 time_t __real_time(time_t *t);
 time_t __wrap_time(time_t *t) {
     time_t now = __real_time(NULL) + (time_t)g_time_shift;
@@ -837,6 +838,7 @@ static void *server_half(void *arg) {
 
     s->rc = -1;
     if (rd_rec(s->fd, &type, ch, sizeof(ch), &ch_n) || type != 0x16) return NULL;
+    if (ch_n >= 38) memcpy(g_crand, ch + 6, 32);
     if (pl->hold) s->overlap = hello_meet();
     if (pl->after_peer) s->overlap = peer_wait();
     if (pl->hangup) { s->rc = 0; close(s->fd); s->fd = -1; return NULL; }
@@ -1645,6 +1647,45 @@ static void t_tt_store_dates(void) {
     cc_reset();
 }
 
+
+static void t_tt_client_random(void) {
+    static const unsigned char want[32] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+                                            0x0d, 0x0e, 0x0f, 0x10, 0xcf, 0x85, 0x6b, 0x23, 0xee, 0xd5, 0xad, 0x96,
+                                            0x31, 0x17, 0x17, 0xf1, 0xd2, 0xaf, 0xce, 0x5f };
+    unsigned char salt[16], r[32];
+    for (int i = 0; i < 16; i++) salt[i] = (unsigned char)(i + 1);
+    check("tt crand: the key form matches an independent vector", 1,
+          !cr_key("00112233445566778899aabbccddeeff", "vpn.test.invalid", salt, r) && !memcmp(r, want, 32));
+    check("tt crand: the key form needs an SNI", -1, cr_key("0011", "", salt, r));
+    memset(r, 0x55, sizeof r);
+    check("tt crand: a prefix without a mask", 1, !cr_prefix("abcd", r) && r[0] == 0xab && r[1] == 0xcd && r[2] == 0x55);
+    memset(r, 0x55, sizeof r);
+    check("tt crand: a mask keeps its bits, the rest random", 1,
+          !cr_prefix("abcd/f0", r) && r[0] == 0xa5 && r[1] == 0xcd && r[2] == 0x55);
+    char big[80];
+    memset(big, 'a', 66);
+    big[66] = 0;
+    check("tt crand: a prefix over 32 bytes is refused", -1, cr_prefix(big, r));
+    struct plan ok = { .name = "tt crand", .chain = LEAF_OK };
+    struct vless_node tn;
+    node_tls(&tn, "tcp");
+    tn.proto = VLESS_PROTO_TT;
+    tn.tt_crp = "deadbeef";
+    memset(g_crand, 0, sizeof g_crand);
+    check("tt crand: a prefix node handshakes", 0, run_case(&ok, &tn, NULL, 0, NULL));
+    check("tt crand: its ClientHello random starts with the prefix", 1,
+          g_crand[0] == 0xde && g_crand[1] == 0xad && g_crand[2] == 0xbe && g_crand[3] == 0xef);
+    tn.tt_crp = NULL;
+    tn.tt_crk = "00112233445566778899aabbccddeeff";
+    check("tt crand: a key node handshakes", 0, run_case(&ok, &tn, NULL, 0, NULL));
+    unsigned char k16[16], h[32], ct[16], key[16];
+    for (int i = 0; i < 16; i++) key[i] = (unsigned char)(i * 0x11);
+    sc_hkdf(SC_SHA256, g_crand, 16, key, 16, "tls13 encryption context", 24, k16, 16);
+    sc_hash(SC_SHA256, TLS_SNI, strlen(TLS_SNI), h);
+    sc_aes_block(k16, 16, 0, h, ct);
+    check("tt crand: its random passes the server's check", 1, !memcmp(ct, g_crand + 16, 16));
+}
+
 static void t_tt_dials_its_list(void) {
     struct plan ok = { .name = "tt list", .chain = LEAF_OK };
     struct vless_node tn;
@@ -1698,6 +1739,7 @@ static void cc_tests(void) {
     t_tt_dialled_ip();
     t_tt_store_dates();
     t_tt_dials_its_list();
+    t_tt_client_random();
     t_pin_non_ca_mid();
     cc_reset();
 }

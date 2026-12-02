@@ -250,6 +250,11 @@ static char *b64enc(const unsigned char *p, size_t n, int url) {
     return o;
 }
 
+static size_t crp_head(const struct span *c) {
+    const unsigned char *sl = memchr(c->p, '/', c->n);
+    return sl ? (size_t)(sl - c->p) : c->n;
+}
+
 static int fill(struct vless_node *n, const struct tt_in *in) {
     char *host = dupz(&in->host);
     if (!host) return refuse(n, TT_FULL);
@@ -282,6 +287,7 @@ static int fill(struct vless_node *n, const struct tt_in *in) {
              has_nul(&in->name) || has_nul(&in->crp) || has_nul(&in->crk))
         rc = refuse(n, TT_NUL);
     else if (in->crp.set && in->crp.n && in->crp.p[in->crp.n - 1] == '/') rc = refuse(n, TT_MASK);
+    else if (in->crp.set && crp_head(&in->crp) > 64) rc = refuse(n, TT_CRLONG);
     else if (bar && csni) rc = refuse(n, TT_PIPE);
     else if (strlen(sni) > 127 || vl > 127) rc = refuse(n, TT_LONG);
     else if (strchr(vcn, ',') || vcn[0] == ' ' || vcn[0] == '\t' || (vl && (vcn[vl - 1] == ' ' || vcn[vl - 1] == '\t')))

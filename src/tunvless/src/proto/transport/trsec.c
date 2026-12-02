@@ -23,6 +23,7 @@
 #include "transport.h"
 #include "reality.h"
 #include "scrypto.h"
+#include "osrand.h"
 #include "roots.h"
 #include "certverify.h"
 #include "ech.h"
@@ -84,6 +85,54 @@ static void pend_drop(struct sec_pend *p) {
  *
  * The Reality state (our ephemeral key and the authenticator key) lives in struct sec_pend, not
  * in the connection, and is wiped by pend_drop: nothing needs it after the handshake. */
+static size_t unhex(const char *s, size_t n, unsigned char *out, size_t cap) {
+    if (n % 2 || n / 2 > cap) return (size_t)-1;
+    for (size_t i = 0; i < n; i += 2) {
+        int v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = s[i + j];
+            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0) return (size_t)-1;
+            v = v << 4 | d;
+        }
+        out[i / 2] = (unsigned char)v;
+    }
+    return n / 2;
+}
+
+static int cr_key(const char *key, const char *sni, const unsigned char salt[16], unsigned char r[32]) {
+    unsigned char k[256], k16[16], h[32];
+    size_t kn = unhex(key, strlen(key), k, sizeof k);
+    if (kn == (size_t)-1 || !kn || !sni || !sni[0]) return -1;
+    memcpy(r, salt, 16);
+    if (sc_hkdf(SC_SHA256, salt, 16, k, kn, "tls13 encryption context", 24, k16, 16)) return -1;
+    if (sc_hash(SC_SHA256, sni, strlen(sni), h)) return -1;
+    return sc_aes_block(k16, 16, 0, h, r + 16) ? -1 : 0;
+}
+
+static int cr_prefix(const char *prefix, unsigned char r[32]) {
+    const char *slash = strchr(prefix, '/');
+    size_t pl = slash ? (size_t)(slash - prefix) : strlen(prefix);
+    unsigned char p[32], m[32];
+    size_t pn = unhex(prefix, pl, p, sizeof p), mn = slash ? unhex(slash + 1, strlen(slash + 1), m, sizeof m) : 0;
+    if (pn == (size_t)-1 || mn == (size_t)-1) return -1;
+    for (size_t i = 0; i < pn; i++) {
+        unsigned char k = i < mn ? m[i] : 0xff;
+        r[i] = (unsigned char)((p[i] & k) | (r[i] & ~k));
+    }
+    return 0;
+}
+
+static int client_random(const struct tr_node *n, const char *sni, unsigned char r[32]) {
+    if (os_rand_seed(r, 32)) return -1;
+    if (n->crk && n->crk[0]) {
+        unsigned char salt[16];
+        memcpy(salt, r, 16);
+        return cr_key(n->crk, sni, salt, r);
+    }
+    return cr_prefix(n->crp, r);
+}
+
 static int sec_tls_hello(struct tr_link *l, const struct tr_node *n, const char *alpn, int is_tls,
                          struct sec_pend *p) {
     struct reality_state *rst = &p->rst;
@@ -107,6 +156,11 @@ static int sec_tls_hello(struct tr_link *l, const struct tr_node *n, const char 
     /* pqv: an ML-DSA-65 key, base64url. Decoded BEFORE the Hello is sent: a broken key fails the
      * node rather than letting the handshake go on without checking the signature. The
      * subscription parser (sublink.c) already rejects such keys; this is the second line. */
+    unsigned char cr[32];
+    if (is_tls && ((n->crk && n->crk[0]) || (n->crp && n->crp[0]))) {
+        if ((n->ech && n->ech[0]) || client_random(n, cfg.sni, cr)) return REALITY_EBADKEY;
+        cfg.random = cr;
+    }
     p->have_pqv = !is_tls && n->pqv && n->pqv[0];
     if (p->have_pqv && xc_b64url_decode(n->pqv, p->pqv, sizeof p->pqv) != SC_MLDSA65_PK)
         return REALITY_EBADKEY;
