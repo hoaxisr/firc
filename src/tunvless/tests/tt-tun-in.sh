@@ -110,6 +110,13 @@ case "$LINK" in tt://*) ok "the endpoint exports a link";; *) bad "the endpoint 
 
 P=$("$TUNVLESS" --probe "$LINK" 2>&1 | tail -1)
 case "$P" in *"	ok	"*) ok "the probe passes through the official endpoint";; *) bad "probe: $P";; esac
+ADPI=$(python3 -c '
+import base64, sys
+l = sys.argv[1].split("?", 1)[1]
+b = base64.urlsafe_b64decode(l + "=" * (-len(l) % 4)) + bytes([0x0A, 1, 1])
+print("tt://?" + base64.urlsafe_b64encode(b).decode().rstrip("="))' "$LINK")
+P=$("$TUNVLESS" --probe "$ADPI" 2>&1 | tail -1)
+case "$P" in *"	ok	"*) ok "an anti_dpi link (first byte alone, the rest after 25 ms) passes";; *) bad "anti_dpi probe: $P";; esac
 
 "$TUNVLESS" -d tt0 -r 10.99.1.0/24 --no-probe "$LINK" > tun.log 2>&1 &
 TV=$!

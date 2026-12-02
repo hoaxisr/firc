@@ -207,12 +207,16 @@ static int sec_tls_hello(struct tr_link *l, const struct tr_node *n, const char 
 
     size_t sent = 0;
     while (sent < send_n) {
-        ssize_t w = tr_lk_send(l, send_hello + sent, send_n - sent);
+        ssize_t w = tr_lk_send(l, send_hello + sent, n->antidpi && !sent ? 1 : send_n - sent);
         if (w <= 0) {
             if (w == -1 && errno == EINTR) continue;
             return w < -1 ? (int)w : TR_EIO;
         }
         sent += (size_t)w;
+        if (n->antidpi && sent == 1) {
+            struct timespec d = { 0, 25 * 1000 * 1000 };
+            while (nanosleep(&d, &d) == -1 && errno == EINTR) {}
+        }
     }
     p->sent = send_hello;
     p->sent_n = send_n;

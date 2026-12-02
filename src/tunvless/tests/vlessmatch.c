@@ -175,6 +175,7 @@ struct plan {
     int after_peer;
     int tell_peer;
     int send_root;
+    int peek_split;
 };
 
 struct srv {
@@ -343,6 +344,7 @@ struct leaf {
 
 static int64_t g_time_shift;
 static unsigned char g_crand[32];
+static long g_split_first, g_split_gap_ms;
 time_t __real_time(time_t *t);
 time_t __wrap_time(time_t *t) {
     time_t now = __real_time(NULL) + (time_t)g_time_shift;
@@ -837,6 +839,22 @@ static void *server_half(void *arg) {
     size_t ch_n = 0;
 
     s->rc = -1;
+    if (pl->peek_split) {
+        struct pollfd pf = { .fd = s->fd, .events = POLLIN };
+        unsigned char pk[64];
+        poll(&pf, 1, 3000);
+        struct timespec a, b, w = { 0, 5 * 1000 * 1000 };
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        nanosleep(&w, NULL);
+        g_split_first = recv(s->fd, pk, sizeof pk, MSG_PEEK);
+        long got = g_split_first;
+        for (int i = 0; i < 300 && got <= 1; i++) {
+            nanosleep(&w, NULL);
+            got = recv(s->fd, pk, sizeof pk, MSG_PEEK);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        g_split_gap_ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    }
     if (rd_rec(s->fd, &type, ch, sizeof(ch), &ch_n) || type != 0x16) return NULL;
     if (ch_n >= 38) memcpy(g_crand, ch + 6, 32);
     if (pl->hold) s->overlap = hello_meet();
@@ -1686,6 +1704,21 @@ static void t_tt_client_random(void) {
     check("tt crand: its random passes the server's check", 1, !memcmp(ct, g_crand + 16, 16));
 }
 
+
+static void t_tt_antidpi(void) {
+    struct plan sp = { .name = "tt antidpi", .chain = LEAF_OK, .peek_split = 1 };
+    struct vless_node tn;
+    node_tls(&tn, "tcp");
+    tn.proto = VLESS_PROTO_TT;
+    tn.tt_antidpi = 1;
+    check("tt antidpi: the node handshakes", 0, run_case(&sp, &tn, NULL, 0, NULL));
+    check("tt antidpi: the first write is one byte", 1, g_split_first);
+    check("tt antidpi: the rest at least 25 ms later", 1, g_split_gap_ms >= 20);
+    tn.tt_antidpi = 0;
+    check("tt antidpi: without the flag", 0, run_case(&sp, &tn, NULL, 0, NULL));
+    check("tt antidpi: one write", 1, g_split_first > 1);
+}
+
 static void t_tt_dials_its_list(void) {
     struct plan ok = { .name = "tt list", .chain = LEAF_OK };
     struct vless_node tn;
@@ -1740,6 +1773,7 @@ static void cc_tests(void) {
     t_tt_store_dates();
     t_tt_dials_its_list();
     t_tt_client_random();
+    t_tt_antidpi();
     t_pin_non_ca_mid();
     cc_reset();
 }

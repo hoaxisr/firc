@@ -142,6 +142,7 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->addrs = n->proto == VLESS_PROTO_TT ? n->tt_addrs : NULL;
     t->crp = n->proto == VLESS_PROTO_TT ? n->tt_crp : NULL;
     t->crk = n->proto == VLESS_PROTO_TT ? n->tt_crk : NULL;
+    t->antidpi = n->proto == VLESS_PROTO_TT && n->tt_antidpi;
     t->encryption = n->encryption;
     t->xhx = n->xhx;
     t->fm = n->fm;
