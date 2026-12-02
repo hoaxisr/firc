@@ -433,6 +433,184 @@ static void t_huffman_decode(void) {
     }
 }
 
+
+struct hd_got { char f[16][2][128]; size_t n; };
+static struct hpd g_hd;
+static struct hpd_scratch g_hs;
+
+static void hd_take(void *arg, const unsigned char *name, size_t nl, const unsigned char *value, size_t vl) {
+    struct hd_got *g = arg;
+    if (g->n >= 16 || nl >= 128 || vl >= 128) return;
+    memcpy(g->f[g->n][0], name, nl);
+    g->f[g->n][0][nl] = 0;
+    memcpy(g->f[g->n][1], value, vl);
+    g->f[g->n][1][vl] = 0;
+    g->n++;
+}
+
+static int hd_run(const char *hex, struct hd_got *g) {
+    static unsigned char in[1024];
+    size_t n = unhex(hex, in);
+    memset(g, 0, sizeof *g);
+    return hpd_block(&g_hd, &g_hs, in, n, hd_take, g);
+}
+
+static int hd_fields(const struct hd_got *g, const char *const *want, size_t n) {
+    if (g->n != n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(g->f[i][0], want[2 * i]) || strcmp(g->f[i][1], want[2 * i + 1])) return 0;
+    return 1;
+}
+
+static int hd_table(const char *const *want, size_t n, uint32_t size) {
+    if (g_hd.n != n || g_hd.size != size) return 0;
+    for (size_t i = 0; i < n; i++) {
+        const struct hpe_ent *e = &g_hd.ent[g_hd.n - 1 - i];
+        size_t nl = strlen(want[2 * i]), vl = strlen(want[2 * i + 1]);
+        if (e->nl != nl || e->vl != vl || memcmp(g_hd.data + e->off, want[2 * i], nl) ||
+            memcmp(g_hd.data + e->off + nl, want[2 * i + 1], vl))
+            return 0;
+    }
+    return 1;
+}
+
+static void hd_series(const char *what, uint32_t max, const char *const *hex, const char *const *const *fields,
+                      const size_t *fn, const char *const *const *table, const size_t *tn, const uint32_t *size) {
+    hpd_init(&g_hd, max);
+    for (int i = 0; i < 3; i++) {
+        struct hd_got g;
+        char w[96];
+        snprintf(w, sizeof w, "%s.%d: decodes", what, i + 1);
+        check(w, 0, hd_run(hex[i], &g));
+        snprintf(w, sizeof w, "%s.%d: fields", what, i + 1);
+        check(w, 1, hd_fields(&g, fields[i], fn[i]));
+        snprintf(w, sizeof w, "%s.%d: table", what, i + 1);
+        check(w, 1, hd_table(table[i], tn[i], size[i]));
+    }
+}
+
+static const char *const g_req1[] = { ":method", "GET", ":scheme", "http", ":path", "/", ":authority",
+                                      "www.example.com" };
+static const char *const g_req2[] = { ":method", "GET", ":scheme", "http", ":path", "/", ":authority",
+                                      "www.example.com", "cache-control", "no-cache" };
+static const char *const g_req3[] = { ":method", "GET", ":scheme", "https", ":path", "/index.html", ":authority",
+                                      "www.example.com", "custom-key", "custom-value" };
+static const char *const g_reqt1[] = { ":authority", "www.example.com" };
+static const char *const g_reqt2[] = { "cache-control", "no-cache", ":authority", "www.example.com" };
+static const char *const g_reqt3[] = { "custom-key", "custom-value", "cache-control", "no-cache", ":authority",
+                                       "www.example.com" };
+static const char *const g_rsp1[] = { ":status", "302", "cache-control", "private", "date",
+                                      "Mon, 21 Oct 2013 20:13:21 GMT", "location", "https://www.example.com" };
+static const char *const g_rsp2[] = { ":status", "307", "cache-control", "private", "date",
+                                      "Mon, 21 Oct 2013 20:13:21 GMT", "location", "https://www.example.com" };
+static const char *const g_rsp3[] = { ":status", "200", "cache-control", "private", "date",
+                                      "Mon, 21 Oct 2013 20:13:22 GMT", "location", "https://www.example.com",
+                                      "content-encoding", "gzip", "set-cookie",
+                                      "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1" };
+static const char *const g_rspt1[] = { "location", "https://www.example.com", "date", "Mon, 21 Oct 2013 20:13:21 GMT",
+                                       "cache-control", "private", ":status", "302" };
+static const char *const g_rspt2[] = { ":status", "307", "location", "https://www.example.com", "date",
+                                       "Mon, 21 Oct 2013 20:13:21 GMT", "cache-control", "private" };
+static const char *const g_rspt3[] = { "set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+                                       "content-encoding", "gzip", "date", "Mon, 21 Oct 2013 20:13:22 GMT" };
+
+static void t_hpd_rfc(void) {
+    static const char *const *const req[3] = { g_req1, g_req2, g_req3 };
+    static const char *const *const reqt[3] = { g_reqt1, g_reqt2, g_reqt3 };
+    static const size_t reqn[3] = { 4, 5, 5 }, reqtn[3] = { 1, 2, 3 };
+    static const uint32_t reqs[3] = { 57, 110, 164 };
+    static const char *const c3[3] = { "8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d",
+                                       "8286 84be 5808 6e6f 2d63 6163 6865",
+                                       "8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65" };
+    static const char *const c4[3] = { "8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff", "8286 84be 5886 a8eb 1064 9cbf",
+                                       "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf" };
+    hd_series("hpd C.3", 4096, c3, req, reqn, reqt, reqtn, reqs);
+    hd_series("hpd C.4", 4096, c4, req, reqn, reqt, reqtn, reqs);
+    static const char *const *const rsp[3] = { g_rsp1, g_rsp2, g_rsp3 };
+    static const char *const *const rspt[3] = { g_rspt1, g_rspt2, g_rspt3 };
+    static const size_t rspn[3] = { 4, 4, 6 }, rsptn[3] = { 4, 4, 3 };
+    static const uint32_t rsps[3] = { 222, 222, 215 };
+    static const char *const c5[3] = {
+        "4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3120 "
+        "474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d",
+        "4803 3330 37c1 c0bf",
+        "88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d 54c0 5a04 677a 6970 7738 "
+        "666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 "
+        "3630 303b 2076 6572 7369 6f6e 3d31" };
+    static const char *const c6[3] = {
+        "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 "
+        "63c7 8f0b 97c8 e9ae 82ae 43d3",
+        "4883 640e ffc1 c0bf",
+        "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 "
+        "b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07" };
+    hd_series("hpd C.5", 256, c5, rsp, rspn, rspt, rsptn, rsps);
+    hd_series("hpd C.6", 256, c6, rsp, rspn, rspt, rsptn, rsps);
+}
+
+static void t_hpd_refusals(void) {
+    struct hd_got g;
+    hpd_init(&g_hd, 4096);
+    check("hpd: index 0 refused", -1, hd_run("80", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: an index past the table refused", -1, hd_run("be", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a literal name index past the table refused", -1, hd_run("7f00 0161", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a size update above the limit refused", -1, hd_run("3fe2 1f", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a size update at the limit taken", 0, hd_run("3fe1 1f82", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a size update after a field refused", -1, hd_run("8220", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: an integer past 32 bits refused", -1, hd_run("ffff ffff ffff 7f", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: an integer cut short refused", -1, hd_run("ff80", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a string longer than the block refused", -1, hd_run("4005 6162", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: a Huffman string with bad padding refused", -1, hd_run("0081 0081 00", &g));
+    hpd_init(&g_hd, 4096);
+    check("hpd: an empty block decodes to nothing", 0, hd_run("", &g));
+    check("hpd: an empty block, no field", 0, (long)g.n);
+}
+
+static void t_hpd_table(void) {
+    struct hd_got g;
+    hpd_init(&g_hd, 4096);
+    check("hpd: an entry into the table", 0, hd_run("4001 6101 62", &g));
+    check("hpd: a size update to 0 empties the table", 0, hd_run("2082", &g));
+    check("hpd: the table is empty after it", 1, g_hd.n == 0 && g_hd.size == 0);
+    check("hpd: the old entry is gone", -1, hd_run("be", &g));
+    hpd_init(&g_hd, 64);
+    check("hpd: an entry larger than the table", 0,
+          hd_run("4001 6120 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262 6262", &g));
+    check("hpd: it empties the table and is not kept, but it is a field", 1,
+          g_hd.n == 0 && g_hd.size == 0 && g.n == 1 && strlen(g.f[0][1]) == 32);
+    hpd_init(&g_hd, 60);
+    check("hpd: one entry of 34 bytes", 0, hd_run("4001 6101 62", &g));
+    check("hpd: a new entry named by the old one, which it evicts", 0, hd_run("7e01 63", &g));
+    check("hpd: the name survives its own eviction", 1,
+          g.n == 1 && !strcmp(g.f[0][0], "a") && !strcmp(g.f[0][1], "c") && g_hd.n == 1 && g_hd.size == 34);
+    hpd_init(&g_hd, 4096);
+    static unsigned char big[HPD_STR + 8];
+    big[0] = 0x00;
+    big[1] = 0x01;
+    big[2] = 'a';
+    big[3] = 0x7f;
+    size_t len = HPD_STR + 1 - 127, at = 4;
+    while (len >= 128) {
+        big[at++] = (unsigned char)(0x80 | (len & 0x7f));
+        len >>= 7;
+    }
+    big[at++] = (unsigned char)len;
+    unsigned char *in = malloc(at + HPD_STR + 1);
+    if (!in) return;
+    memcpy(in, big, at);
+    memset(in + at, 'x', HPD_STR + 1);
+    check("hpd: a string past HPD_STR refused", -1, hpd_block(&g_hd, &g_hs, in, at + HPD_STR + 1, hd_take, &g));
+    free(in);
+}
+
 int main(void) {
     t_huffman_decode();
     t_rfc_c4();
@@ -444,5 +622,8 @@ int main(void) {
     t_bound_refuses_untouched();
     t_decoder_rfc();
     t_empty_refused();
+    t_hpd_rfc();
+    t_hpd_refusals();
+    t_hpd_table();
     return unit_done("hpackmatch");
 }

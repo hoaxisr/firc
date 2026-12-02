@@ -494,6 +494,11 @@ $(BUILDDIR)/fuzz/fuzz_ttlink: tests/fuzz/fuzz_ttlink.c $(TUNVLESS_PARSER_SRCS)
 	    -I$(TUNVLESS_DIR)/src/proto/vless -I$(TUNVLESS_DIR)/src/proto/transport -I$(TUNVLESS_DIR)/src/proto/tls \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_PARSER_SRCS)
 
+$(BUILDDIR)/fuzz/fuzz_hpack: tests/fuzz/fuzz_hpack.c $(TUNVLESS_DIR)/src/proto/tls/hpack.c
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/proto/tls \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DIR)/src/proto/tls/hpack.c
+
 $(BUILDDIR)/fuzz/fuzz_fmask: tests/fuzz/fuzz_fmask.c $(TUNVLESS_DIR)/src/proto/transport/fmask.c
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/proto/transport \

@@ -301,3 +301,129 @@ int hpack_huff_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
     if (len > 7 || acc != (((uint32_t)1 << len) - 1)) return -1;
     return (int)o;
 }
+
+void hpd_init(struct hpd *d, uint32_t max) {
+    d->max = d->cap = max < HPD_MAX ? max : HPD_MAX;
+    d->size = 0;
+    d->n = 0;
+}
+
+static void hpd_evict(struct hpd *d, uint32_t limit) {
+    uint16_t k = 0;
+    size_t bytes = 0;
+    while (k < d->n && d->size > limit) {
+        d->size -= (uint32_t)d->ent[k].nl + d->ent[k].vl + 32;
+        bytes += (size_t)d->ent[k].nl + d->ent[k].vl;
+        k++;
+    }
+    if (!k) return;
+    size_t used = d->n > k ? (size_t)d->ent[d->n - 1].off + d->ent[d->n - 1].nl + d->ent[d->n - 1].vl : bytes;
+    memmove(d->data, d->data + bytes, used - bytes);
+    for (uint16_t i = k; i < d->n; i++) {
+        d->ent[i - k] = d->ent[i];
+        d->ent[i - k].off = (uint16_t)(d->ent[i].off - bytes);
+    }
+    d->n = (uint16_t)(d->n - k);
+}
+
+static void hpd_add(struct hpd *d, const unsigned char *name, size_t nl, const unsigned char *value, size_t vl) {
+    uint32_t need = (uint32_t)(nl + vl + 32);
+    if (need > d->cap) {
+        hpd_evict(d, 0);
+        return;
+    }
+    hpd_evict(d, d->cap - need);
+    size_t off = d->n ? (size_t)d->ent[d->n - 1].off + d->ent[d->n - 1].nl + d->ent[d->n - 1].vl : 0;
+    memcpy(d->data + off, name, nl);
+    memcpy(d->data + off + nl, value, vl);
+    d->ent[d->n++] = (struct hpe_ent){ (uint16_t)off, (uint16_t)nl, (uint16_t)vl };
+    d->size += need;
+}
+
+static int hpd_int(const unsigned char *in, size_t n, size_t *p, unsigned bits, uint32_t *out) {
+    if (*p >= n) return -1;
+    uint32_t mask = (1u << bits) - 1, v = in[(*p)++] & mask;
+    if (v < mask) {
+        *out = v;
+        return 0;
+    }
+    for (unsigned shift = 0; shift <= 28; shift += 7) {
+        if (*p >= n) return -1;
+        unsigned char b = in[(*p)++];
+        uint64_t add = (uint64_t)(b & 0x7f) << shift;
+        if ((uint64_t)v + add > UINT32_MAX) return -1;
+        v += (uint32_t)add;
+        if (!(b & 0x80)) {
+            *out = v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int hpd_str(const unsigned char *in, size_t n, size_t *p, unsigned char *out, size_t *len) {
+    if (*p >= n) return -1;
+    int huff = in[*p] & 0x80;
+    uint32_t l;
+    if (hpd_int(in, n, p, 7, &l) || l > n - *p) return -1;
+    if (huff) {
+        int r = hpack_huff_decode(in + *p, l, out, HPD_STR);
+        if (r < 0) return -1;
+        *len = (size_t)r;
+    } else {
+        if (l > HPD_STR) return -1;
+        memcpy(out, in + *p, l);
+        *len = l;
+    }
+    *p += l;
+    return 0;
+}
+
+static int hpd_at(const struct hpd *d, uint32_t i, unsigned char *name, size_t *nl, unsigned char *value,
+                  size_t *vl) {
+    if (i == 0) return -1;
+    if (i < 62) {
+        *nl = strlen(stable[i][0]);
+        memcpy(name, stable[i][0], *nl);
+        if (value) {
+            *vl = strlen(stable[i][1]);
+            memcpy(value, stable[i][1], *vl);
+        }
+        return 0;
+    }
+    if (i - 62 >= d->n) return -1;
+    const struct hpe_ent *e = &d->ent[d->n - 1 - (i - 62)];
+    *nl = e->nl;
+    memcpy(name, d->data + e->off, e->nl);
+    if (value) {
+        *vl = e->vl;
+        memcpy(value, d->data + e->off + e->nl, e->vl);
+    }
+    return 0;
+}
+
+int hpd_block(struct hpd *d, struct hpd_scratch *s, const unsigned char *in, size_t n, hpd_fn fn, void *arg) {
+    size_t p = 0, nl = 0, vl = 0;
+    int fields = 0;
+    while (p < n) {
+        unsigned char b = in[p];
+        uint32_t v;
+        if (b & 0x80) {
+            if (hpd_int(in, n, &p, 7, &v) || hpd_at(d, v, s->name, &nl, s->value, &vl)) return -1;
+        } else if ((b & 0xe0) == 0x20) {
+            if (fields || hpd_int(in, n, &p, 5, &v) || v > d->max) return -1;
+            d->cap = v;
+            hpd_evict(d, v);
+            continue;
+        } else {
+            unsigned bits = (b & 0x40) ? 6 : 4;
+            if (hpd_int(in, n, &p, bits, &v)) return -1;
+            if (v ? hpd_at(d, v, s->name, &nl, NULL, NULL) : hpd_str(in, n, &p, s->name, &nl)) return -1;
+            if (hpd_str(in, n, &p, s->value, &vl)) return -1;
+            if (b & 0x40) hpd_add(d, s->name, nl, s->value, vl);
+        }
+        fields = 1;
+        fn(arg, s->name, nl, s->value, vl);
+    }
+    return 0;
+}
