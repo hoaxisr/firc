@@ -14,6 +14,8 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <time.h>
 #include <pthread.h>
 #include <poll.h>
@@ -163,6 +165,18 @@ static int sec_tls_hello(struct tr_link *l, const struct tr_node *n, const char 
     return 0;
 }
 
+static const char *with_peer(int fd, const char *base, char *out, size_t cap) {
+    struct sockaddr_storage a;
+    socklen_t al = sizeof a;
+    char ip[INET6_ADDRSTRLEN];
+    if (getpeername(fd, (struct sockaddr *)&a, &al) != 0) return base;
+    const void *at = a.ss_family == AF_INET    ? (const void *)&((struct sockaddr_in *)&a)->sin_addr
+                     : a.ss_family == AF_INET6 ? (const void *)&((struct sockaddr_in6 *)&a)->sin6_addr
+                                               : NULL;
+    if (!at || !inet_ntop(a.ss_family, at, ip, sizeof ip)) return base;
+    return (size_t)snprintf(out, cap, "%s,%s", base, ip) < cap ? out : base;
+}
+
 static int sec_tls_finish(struct tr_link *l, const struct tr_node *n, struct sec_pend *p) {
     struct reality_state *rst = &p->rst;
     const int is_tls = p->is_tls;
@@ -178,17 +192,30 @@ static int sec_tls_finish(struct tr_link *l, const struct tr_node *n, struct sec
      * (certverify.h). Without them the pointer stays NULL and verification is the default:
      * the chain up to the roots, and SNI. */
     struct cert_policy pol = { .pcs = n->pcs, .pks = n->pks, .vcn = n->vcn, .insecure = n->insecure };
+    unsigned char *ca = NULL;
+    char names[256];
+    if (is_tls && n->ca && n->ca[0]) {
+        size_t cap = strlen(n->ca) / 4 * 3 + 3;
+        if (!(ca = malloc(cap))) return TR_EIO;
+        int cn = xc_b64url_decode(n->ca, ca, cap);
+        pol.ca = ca;
+        pol.ca_n = cn > 0 ? (size_t)cn : 0;
+    }
+    if (is_tls && n->peer_name)
+        pol.vcn = with_peer(l->fd, n->vcn && n->vcn[0] ? n->vcn : verify_host, names, sizeof names);
     if (is_tls) {
         auth.host = verify_host;
         auth.roots = tls_cert_roots();
         auth.cert_algs = reality_cert_algs(reality_fp_of(n->fp));
-        if (pol.pcs || pol.pks || pol.vcn || pol.insecure) auth.policy = &pol;
+        if (pol.pcs || pol.pks || pol.vcn || pol.insecure || pol.ca) auth.policy = &pol;
     } else auth.reality_key = rst->authkey;
     if (rst->pq) auth.mlkem_dk = rst->mlkem_dk;
     auth.mldsa_pk = p->have_pqv ? p->pqv : NULL;
 
     if (p->eh) auth.ech = &p->te;
-    return tls13_handshake_auth(&l->tls, l->fd, p->sent, p->sent_n, rst->priv, &auth);
+    int rc = tls13_handshake_auth(&l->tls, l->fd, p->sent, p->sent_n, rst->priv, &auth);
+    free(ca);
+    return rc;
 }
 
 static int sec_tls(struct tr_link *l, const struct tr_node *n, const char *alpn, struct sec_pend *p) {

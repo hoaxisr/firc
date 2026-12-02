@@ -99,6 +99,8 @@ struct tr_node {
      * NULL when absent. insecure comes from --insecure, not from the subscription. */
     const char *pcs, *pks, *vcn;
     int insecure;
+    const char *ca;
+    int peer_name;
     /* security=tls: ECHConfigList in base64 (Xray echConfigList, `ech=` in the link), or NULL. */
     const char *ech;
     /* VLESS encryption: the node's `encryption` string as is (mlkem768x25519plus...), or NULL for

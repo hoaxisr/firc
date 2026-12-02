@@ -694,11 +694,11 @@ int sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n) {
     return 0;
 }
 
-/* A store of ONE DER certificate: a CA pinned by fingerprint (Xray's pinnedPeerCertSha256, when
- * the fingerprint matches an intermediate or the root of the chain). Unlike sc_roots_load, the
- * entry must parse: a certificate that cannot be a CA (no CA flag, an algorithm not in the
- * build) fails with SC_EPARSE, and the caller treats it as "the fingerprint found no CA", just
- * as Xray does (its verifyChain pins only when cert.IsCA). */
+/* A store of one DER certificate. wolfSSL loads any certificate that parses and is valid now,
+ * with or without the CA flag: a self-signed leaf becomes the anchor for itself. A pinned
+ * intermediate must be a CA, and certverify.c checks that with sc_cert_is_ca. An entry that
+ * does not parse, has an algorithm not in the build or is outside its dates fails with
+ * SC_EPARSE. */
 int sc_roots_load_der(struct sc_roots **out, const unsigned char *der, size_t n) {
     *out = NULL;
     if (!der || !n || n > INT32_MAX) return SC_EINVAL;
@@ -709,10 +709,27 @@ int sc_roots_load_der(struct sc_roots **out, const unsigned char *der, size_t n)
     r->store = wolfSSL_X509_STORE_new();
     if (!r->store) { free(r); return SC_ENOMEM; }
     pthread_mutex_init(&r->mu, NULL);
-    int rc = wolfSSL_CertManagerLoadCABuffer(r->store->cm, der, (long)n, WOLFSSL_FILETYPE_ASN1);
-    if (rc != WOLFSSL_SUCCESS) { sc_roots_free(r); return SC_EPARSE; }
+    int rc = sc_roots_add_der(r, der, n);
+    if (rc) { sc_roots_free(r); return rc; }
     *out = r;
     return 0;
+}
+
+int sc_roots_add_der(struct sc_roots *r, const unsigned char *der, size_t n) {
+    if (!r || !der || !n || n > INT32_MAX) return SC_EINVAL;
+    return wolfSSL_CertManagerLoadCABuffer(r->store->cm, der, (long)n, WOLFSSL_FILETYPE_ASN1) == WOLFSSL_SUCCESS
+               ? 0 : SC_EPARSE;
+}
+
+int sc_cert_is_ca(const unsigned char *der, size_t n) {
+    if (!der || !n || n > INT32_MAX) return 0;
+    pthread_once(&g_init_once, lib_init);
+    if (g_init_rc != 0) return 0;
+    WOLFSSL_X509 *x = wolfSSL_X509_d2i(NULL, der, (int)n);
+    if (!x) return 0;
+    int ca = wolfSSL_X509_get_isCA(x) == 1;
+    wolfSSL_X509_free(x);
+    return ca;
 }
 
 void sc_roots_free(struct sc_roots *r) {

@@ -17,6 +17,7 @@
 #define CERTV_ESIG     (-73)   /* bad CertificateVerify signature */
 #define CERTV_EALG     (-74)   /* a CertificateVerify scheme we do not accept */
 #define CERTV_EMLDSA   (-78)
+#define CERTV_ELINKCA  (-79)
 
 /* The root store used when the caller passes NULL or "". The path is a parameter, not
  * hardcoded: trsec.c passes what roots.c picked (--ca, or the tests' bundle via g_cert_roots). */
@@ -64,6 +65,8 @@ int cert_verify_server(const unsigned char *cert_body, size_t cert_n,
 struct cert_policy {
     const char *pcs, *pks, *vcn;
     int insecure;
+    const unsigned char *ca;
+    size_t ca_n;
 };
 
 /* cert_verify_server with node rules; pol == NULL — same as cert_verify_server. */

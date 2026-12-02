@@ -327,6 +327,9 @@ static int rd_rec(int fd, unsigned char *type, unsigned char *body, size_t cap, 
 #define LEAF_SELF 3
 #define LEAF_LATE 4
 #define LEAF_EARLY 5
+#define LEAF_IP 6
+#define LEAF_MID 7
+#define LEAF_SUB 8
 
 /* The name the good leaf is issued for, also the node's SNI: the certificate is checked against
  * sni, not host (trsec.c, verify_host). */
@@ -354,7 +357,7 @@ time_t __wrap___time64(time_t *t) {
 }
 #endif
 
-static struct leaf g_leaf[6];        /* [0] unused: indexes match LEAF_* */
+static struct leaf g_leaf[9];        /* [0] unused: indexes match LEAF_* */
 static unsigned char g_root_der[2048];
 static size_t g_root_n;
 static char g_roots_file[64];
@@ -399,6 +402,14 @@ static int chain_build(void) {
         if (rc != 0) { tcg_key_free(root_key); return -1; }
     }
     tcg_key_free(root_key);
+    static const unsigned char lo[4] = { 127, 0, 0, 1 };
+    struct leaf *ip = &g_leaf[LEAF_IP], *mid = &g_leaf[LEAF_MID], *sub = &g_leaf[LEAF_SUB];
+    if (!(ip->key = tcg_key_new()) || !(mid->key = tcg_key_new()) || !(sub->key = tcg_key_new()) ||
+        tcg_issue_ip4(ip->key, "ip.invalid", lo, NULL, NULL, 0, ip->der, sizeof ip->der, &ip->der_n) != 0 ||
+        tcg_issue(mid->key, "mid.invalid", NULL, 0, NULL, NULL, 0, mid->der, sizeof mid->der, &mid->der_n) != 0 ||
+        tcg_issue(sub->key, TLS_SNI, NULL, 0, mid->key, mid->der, mid->der_n, sub->der, sizeof sub->der,
+                  &sub->der_n) != 0)
+        return -1;
 
     snprintf(g_roots_file, sizeof(g_roots_file), "%s", "/tmp/vlessmatch-roots-XXXXXX");
     int fd = mkstemp(g_roots_file);
@@ -412,7 +423,7 @@ static int chain_build(void) {
 }
 
 static void chain_free(void) {
-    for (int i = 1; i <= LEAF_EARLY; i++) { tcg_key_free(g_leaf[i].key); g_leaf[i].key = NULL; }
+    for (int i = 1; i <= LEAF_SUB; i++) { tcg_key_free(g_leaf[i].key); g_leaf[i].key = NULL; }
     if (g_roots_file[0]) unlink(g_roots_file);
 }
 
@@ -424,7 +435,9 @@ static size_t cert_msg(const struct leaf *l, int dc, int send_root, unsigned cha
     static const unsigned char dcx[] = { 0x00, 0x0C, 0x00, 0x22, 0x00, 0x08, 0x00, 0x01, 0x51, 0x80,
                                          0x04, 0x03, 0x00, 0x00 };
     size_t xn = dc ? sizeof dcx : 2;
-    size_t rn = send_root ? 3 + g_root_n + 2 : 0;
+    const unsigned char *rd = send_root == 2 ? g_leaf[LEAF_MID].der : g_root_der;
+    size_t rdn = send_root == 2 ? g_leaf[LEAF_MID].der_n : g_root_n;
+    size_t rn = send_root ? 3 + rdn + 2 : 0;
     size_t body = 1 + 3 + 3 + l->der_n + xn + rn;
     if (4 + body > cap) return 0;
     size_t n = 0;
@@ -444,10 +457,10 @@ static size_t cert_msg(const struct leaf *l, int dc, int send_root, unsigned cha
     if (dc) { memcpy(out + n, dcx, sizeof dcx); n += sizeof dcx; }
     else { out[n++] = 0x00; out[n++] = 0x00; }
     if (send_root) {
-        out[n++] = (unsigned char)(g_root_n >> 16);
-        out[n++] = (unsigned char)(g_root_n >> 8);
-        out[n++] = (unsigned char)g_root_n;
-        memcpy(out + n, g_root_der, g_root_n); n += g_root_n;
+        out[n++] = (unsigned char)(rdn >> 16);
+        out[n++] = (unsigned char)(rdn >> 8);
+        out[n++] = (unsigned char)rdn;
+        memcpy(out + n, rd, rdn); n += rdn;
         out[n++] = 0x00; out[n++] = 0x00;
     }
     return n;
@@ -1142,10 +1155,26 @@ static void node_tls(struct vless_node *n, const char *type) {
  * closes with a plain close(fd), which is safe only while tls13.c expands the traffic contexts
  * as its last step, after all its failure exits. Nothing else guards this link between the two
  * files; the check fails the day the order in tls13.c changes. */
+static int g_tcp_loop;
+
+static int tcp_pair(int sv[2]) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof a;
+    int l = socket(AF_INET, SOCK_STREAM, 0), rc = -1;
+    if (l < 0) return -1;
+    if (!bind(l, (struct sockaddr *)&a, sizeof a) && !listen(l, 1) && !getsockname(l, (struct sockaddr *)&a, &al) &&
+        (sv[0] = socket(AF_INET, SOCK_STREAM, 0)) >= 0) {
+        if (!connect(sv[0], (struct sockaddr *)&a, sizeof a) && (sv[1] = accept(l, NULL, NULL)) >= 0) rc = 0;
+        else close(sv[0]);
+    }
+    close(l);
+    return rc;
+}
+
 static int run_case(const struct plan *pl, struct vless_node *n, char *reason, size_t rn,
                     int *ctx_left) {
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -100;
+    if (g_tcp_loop ? tcp_pair(sv) != 0 : socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -100;
 
     struct srv s;
     memset(&s, 0, sizeof(s));
@@ -1326,6 +1355,12 @@ static void t_cc_key_binds_inputs(void) {
     rc = cc_key(0, "ab", &pc, d, dn, 2, k0);
     rc |= cc_key(0, "a", &pbc, d, dn, 2, k1);
     check("cache key: names and pcs framed apart", 1, !rc && memcmp(k0, k1, 32));
+    struct cert_policy ca = { .ca = b, .ca_n = g_root_n }, cb = { .ca = b, .ca_n = g_root_n - 1 };
+    rc = cc_key(0, "n", &ca, d, dn, 2, k0);
+    rc |= cc_key(0, "n", &none, d, dn, 2, k1);
+    check("cache key: the node's store differs from the process roots", 1, !rc && memcmp(k0, k1, 32));
+    rc = cc_key(0, "n", &cb, d, dn, 2, k1);
+    check("cache key: another store differs", 1, !rc && memcmp(k0, k1, 32));
 }
 
 static void t_cc_key_too_long_falls_back(void) {
@@ -1499,6 +1534,124 @@ static void t_cc_pinned_ca_expires(void) {
     cc_reset();
 }
 
+static void b64s(const unsigned char *d, size_t n, char *out) {
+    static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)d[i] << 16 | (i + 1 < n ? (unsigned)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+        out[o++] = A[v >> 18 & 63];
+        out[o++] = A[v >> 12 & 63];
+        out[o++] = i + 1 < n ? A[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < n ? A[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+static int tt_hs(const struct plan *pl, const struct leaf *a, const struct leaf *b, int tt, const char *vcn,
+                 char *why, size_t wn) {
+    static unsigned char cat[4096];
+    static char text[6000];
+    size_t n = 0;
+    if (a) { memcpy(cat, a->der, a->der_n); n = a->der_n; }
+    if (b) { memcpy(cat + n, b->der, b->der_n); n += b->der_n; }
+    b64s(cat, n, text);
+    struct vless_node tn;
+    node_tls(&tn, "tcp");
+    if (tt) tn.proto = VLESS_PROTO_TT;
+    tn.tt_ca = n ? text : NULL;
+    tn.vcn = vcn;
+    return run_case(pl, &tn, why, wn, NULL);
+}
+
+static void t_tt_store(void) {
+    struct leaf root = { .der_n = g_root_n };
+    memcpy(root.der, g_root_der, g_root_n);
+    const struct leaf *self = &g_leaf[LEAF_SELF];
+    struct plan ok = { .name = "tt ok", .chain = LEAF_OK }, sp = { .name = "tt self", .chain = LEAF_SELF };
+    char why[256] = "";
+    cc_reset();
+    check("tt store: a CA in the link verifies a leaf it issued", 0, tt_hs(&ok, &root, NULL, 1, NULL, NULL, 0));
+    check("tt store: the self-signed leaf verifies on its name", 0, tt_hs(&sp, self, NULL, 1, NULL, NULL, 0));
+    check("tt store: the self-signed leaf refused on another name", TLS13_ECERT,
+          tt_hs(&sp, self, NULL, 1, "other.invalid", NULL, 0));
+    check("tt store: another key under the same name refused", TLS13_ECERT,
+          tt_hs(&ok, self, NULL, 1, NULL, why, sizeof why));
+    check_str("tt store: another key reason", "does not chain", why);
+    check("tt store: two certificates in the link load", 0, tt_hs(&ok, self, &root, 1, NULL, NULL, 0));
+    struct leaf junk = *self;
+    junk.der[junk.der_n++] = 0;
+    check("tt store: a byte past the last certificate refused", TLS13_ECERT, tt_hs(&sp, &junk, NULL, 1, NULL, NULL, 0));
+    check("tt store guard: the self-signed leaf refused on the process roots", TLS13_ECERT,
+          tt_hs(&sp, NULL, NULL, 1, NULL, NULL, 0));
+    struct vless_node tn;
+    node_tls(&tn, "tcp");
+    tn.tt_ca = "AAAA";
+    char why2[256] = "", why3[256] = "";
+    check("tt store: bytes that are no certificate refused", TLS13_ECERT, run_case(&ok, &tn, why2, sizeof why2, NULL));
+    check_str("tt store: no certificate reason", "certificate in the link is not valid", why2);
+    tn.tt_ca = "!!!!";
+    check("tt store: text that is no base64 refused", TLS13_ECERT, run_case(&ok, &tn, why3, sizeof why3, NULL));
+    check_str("tt store: no base64 reason", "certificate in the link is not valid", why3);
+    cc_reset();
+}
+
+static void t_tt_store_cache(void) {
+    struct leaf root = { .der_n = g_root_n };
+    memcpy(root.der, g_root_der, g_root_n);
+    struct plan ok = { .name = "tt ok", .chain = LEAF_OK };
+    cc_reset();
+    check("tt cache: the node's store verifies", 0, tt_hs(&ok, &root, NULL, 1, NULL, NULL, 0));
+    check("tt cache: the node's store checked", 1, (long)g_cc_checked);
+    check("tt cache: the process roots verify", 0, tt_hs(&ok, NULL, NULL, 1, NULL, NULL, 0));
+    check("tt cache: the process roots are another entry", 2, (long)g_cc_checked);
+    check("tt cache: the node's store again verifies", 0, tt_hs(&ok, &root, NULL, 1, NULL, NULL, 0));
+    check("tt cache: the node's store again is a hit", 2, (long)g_cc_checked);
+    check("tt cache: a store of two verifies", 0, tt_hs(&ok, &g_leaf[LEAF_SELF], &root, 1, NULL, NULL, 0));
+    check("tt cache: a store of two is another entry", 3, (long)g_cc_checked);
+    cc_reset();
+}
+
+static void t_tt_dialled_ip(void) {
+    const struct leaf *ip = &g_leaf[LEAF_IP];
+    struct plan pip = { .name = "tt ip", .chain = LEAF_IP };
+    cc_reset();
+    g_tcp_loop = 1;
+    check("tt ip: the leaf verifies on the dialled address", 0, tt_hs(&pip, ip, NULL, 1, NULL, NULL, 0));
+    check("tt ip: not a TrustTunnel node, the address is no name", TLS13_ECERT,
+          tt_hs(&pip, ip, NULL, 0, NULL, NULL, 0));
+    g_tcp_loop = 0;
+    check("tt ip: over a socket with no address, refused", TLS13_ECERT, tt_hs(&pip, ip, NULL, 1, NULL, NULL, 0));
+    cc_reset();
+}
+
+static void t_tt_store_dates(void) {
+    const struct leaf *self = &g_leaf[LEAF_SELF];
+    struct plan sp = { .name = "tt self", .chain = LEAF_SELF };
+    char why[256] = "", why2[256] = "";
+    cc_reset();
+    g_time_shift = 1825 * 86400LL + 43200;
+    check("tt dates: an expired certificate in the link refused", TLS13_ECERT,
+          tt_hs(&sp, self, NULL, 1, NULL, why, sizeof why));
+    check_str("tt dates: expired reason", "certificate in the link is not valid", why);
+    g_time_shift = -172800;
+    check("tt dates: a certificate not yet valid refused", TLS13_ECERT,
+          tt_hs(&sp, self, NULL, 1, NULL, why2, sizeof why2));
+    check_str("tt dates: not yet valid reason", "certificate in the link is not valid", why2);
+    g_time_shift = 0;
+    check("tt dates: verifies once the clock passes notBefore", 0, tt_hs(&sp, self, NULL, 1, NULL, NULL, 0));
+    cc_reset();
+}
+
+static void t_pin_non_ca_mid(void) {
+    char h[65], why[256] = "";
+    cc_hex(g_leaf[LEAF_MID].der, g_leaf[LEAF_MID].der_n, h);
+    struct plan sub = { .name = "pin mid", .chain = LEAF_SUB, .send_root = 2 };
+    cc_reset();
+    check("pin: a non-CA intermediate anchors nothing", TLS13_ECERT, cc_hs(&sub, NULL, h, why, sizeof why));
+    check_str("pin: non-CA intermediate reason", "matches no pinned fingerprint", why);
+    cc_reset();
+}
+
 static void t_cc_compressed_same_entry(void) {
     /* catches: a key over the raw message instead of the decompressed pieces */
     cc_reset();
@@ -1526,6 +1679,11 @@ static void cc_tests(void) {
     t_cc_cold_burst_verifies_once();
     t_cc_compressed_same_entry();
     t_cc_pinned_ca_expires();
+    t_tt_store();
+    t_tt_store_cache();
+    t_tt_dialled_ip();
+    t_tt_store_dates();
+    t_pin_non_ca_mid();
     cc_reset();
 }
 #endif

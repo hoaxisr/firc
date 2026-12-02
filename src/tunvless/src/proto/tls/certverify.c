@@ -302,6 +302,13 @@ static int cc_str(struct sc_hash_ctx *h, const char *s) {
     return n && sc_hash_update(h, s, n) != 0 ? -1 : 0;
 }
 
+static int cc_bytes(struct sc_hash_ctx *h, const unsigned char *p, size_t n) {
+    if (n > 0xffffff) return -1;
+    unsigned char l[3] = { (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+    if (sc_hash_update(h, l, 3) != 0) return -1;
+    return n && sc_hash_update(h, p, n) != 0 ? -1 : 0;
+}
+
 static int cc_key(int anchor, const char *names, const struct cert_policy *pol, const unsigned char *const *der,
                   const size_t *der_n, size_t count, unsigned char out[32]) {
     static const char label[] = "tunvless chain cache 1";
@@ -310,7 +317,8 @@ static int cc_key(int anchor, const char *names, const struct cert_policy *pol, 
     unsigned char a = (unsigned char)(anchor ? 1 : 0), c = (unsigned char)count;
     int rc = sc_hash_update(&h, label, sizeof label) != 0 || sc_hash_update(&h, &a, 1) != 0 ||
              cc_str(&h, names) != 0 || cc_str(&h, pol ? pol->pcs : NULL) != 0 ||
-             cc_str(&h, pol ? pol->pks : NULL) != 0 || sc_hash_update(&h, &c, 1) != 0;
+             cc_str(&h, pol ? pol->pks : NULL) != 0 || cc_bytes(&h, pol ? pol->ca : NULL, pol ? pol->ca_n : 0) != 0 ||
+             sc_hash_update(&h, &c, 1) != 0;
     for (size_t i = 0; !rc && i < count; i++) {
         if (der_n[i] > 0xffffff) { rc = 1; break; }
         unsigned char l[3] = { (unsigned char)(der_n[i] >> 16), (unsigned char)(der_n[i] >> 8),
@@ -371,6 +379,10 @@ static void cc_trace(const char *names, int rc, int hit, int cached, int64_t na)
 
 static int pin_listed(const char *list, const unsigned char h[32]);
 
+static int pin_ca(struct sc_roots **ca, const unsigned char *der, size_t n) {
+    return sc_cert_is_ca(der, n) && sc_roots_load_der(ca, der, n) == 0;
+}
+
 static int cc_check(struct sc_roots *store, const unsigned char *pinned_der, size_t pinned_n,
                     const unsigned char *const *der, const size_t *der_n, size_t count, const char *names,
                     const struct cert_policy *pol, int64_t *nb, int64_t *na) {
@@ -378,13 +390,13 @@ static int cc_check(struct sc_roots *store, const unsigned char *pinned_der, siz
     const unsigned char *ca_der = pinned_der;
     size_t ca_n = pinned_n;
     if (pinned_der) {
-        if (sc_roots_load_der(&ca, pinned_der, pinned_n) != 0) ca = NULL;
+        if (!pin_ca(&ca, pinned_der, pinned_n)) ca = NULL;
         int after = 0;
         for (size_t i = 1; i < count && !ca; i++) {
             unsigned char h[32];
             if (!after) { after = der[i] == pinned_der; continue; }
             if (sc_hash(SC_SHA256, der[i], der_n[i], h) == 0 && pin_listed(pol ? pol->pcs : NULL, h)) {
-                if (sc_roots_load_der(&ca, der[i], der_n[i]) == 0) { ca_der = der[i]; ca_n = der_n[i]; }
+                if (pin_ca(&ca, der[i], der_n[i])) { ca_der = der[i]; ca_n = der_n[i]; }
                 else ca = NULL;
             }
         }
@@ -442,6 +454,22 @@ static int cc_chain(struct sc_roots *store_or_null, const unsigned char *pinned_
     return rc;
 }
 
+static int link_store(const unsigned char *p, size_t n, struct sc_roots **out) {
+    struct sc_roots *r = NULL;
+    const unsigned char *q = p, *end = p + n;
+    for (int k = 0; q < end && k < CHAIN_MAX; k++) {
+        const unsigned char *at = q, *v;
+        unsigned char tag;
+        size_t vn;
+        if (der_next(&q, end, &tag, &v, &vn) != 0 || tag != 0x30) break;
+        if (r ? sc_roots_add_der(r, at, (size_t)(q - at)) != 0 : sc_roots_load_der(&r, at, (size_t)(q - at)) != 0)
+            break;
+    }
+    if (q != end || !r) { sc_roots_free(r); return -1; }
+    *out = r;
+    return 0;
+}
+
 int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
                           const unsigned char *cv_body, size_t cv_n,
                           const unsigned char *transcript, size_t thash_n,
@@ -475,7 +503,7 @@ int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
         }
         if (!leaf_pinned) {
             /* An intermediate or a root: Xray uses it as the root store if it is a CA
-             * (verifyChain). A non-CA does not load into the store: same as no match. */
+             * (verifyChain). A non-CA is refused in cc_check by its flag: same as no match. */
             for (size_t i = 1; i < count && !pinned; i++)
                 if (sc_hash(SC_SHA256, der[i], der_n[i], h) == 0 && pin_listed(pol->pcs, h)) pinned = i;
             if (!pinned) return CERTV_EPIN;
@@ -485,8 +513,11 @@ int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
     if (!leaf_pinned) {
         /* The name is checked HERE, with the chain: a separate check would be a second SAN
          * parser, and it would drift from the library's. */
-        rc = cc_chain(NULL, pinned ? der[pinned] : NULL, pinned ? der_n[pinned] : 0, der, der_n, count, names,
+        struct sc_roots *own = NULL;
+        if (pol && pol->ca && link_store(pol->ca, pol->ca_n, &own) != 0) return CERTV_ELINKCA;
+        rc = cc_chain(own, pinned ? der[pinned] : NULL, pinned ? der_n[pinned] : 0, der, der_n, count, names,
                       pol, roots);
+        sc_roots_free(own);
         if (rc) return rc;
     }
     return check_signature(der[0], der_n[0], cv_body, cv_n, transcript, thash_n);
@@ -677,6 +708,7 @@ const char *cert_verify_strerror(int rc) {
         case CERTV_EPIN:     return "certificate matches no pinned fingerprint (pcs/pks)";
         case CERTV_EALG:     return "server signed with an algorithm we did not offer";
         case CERTV_EMLDSA:   return "server signed with ML-DSA, which this client offers but cannot verify";
+        case CERTV_ELINKCA:  return "certificate in the link is not valid";
         /* About the key, not the server: the node is alive and answers, it just did not
          * recognise us. Almost always mismatched pbk/sid or someone else's subscription. */
         case CERTV_ENOTREALITY: return "node did not accept the key (the camouflage site answered)";

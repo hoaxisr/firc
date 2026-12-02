@@ -137,6 +137,8 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->vcn = tls ? n->vcn : NULL;
     t->ech = tls ? n->ech : NULL;
     t->insecure = tls && n->insecure;
+    t->ca = tls ? n->tt_ca : NULL;
+    t->peer_name = tls && n->proto == VLESS_PROTO_TT;
     t->encryption = n->encryption;
     t->xhx = n->xhx;
     t->fm = n->fm;

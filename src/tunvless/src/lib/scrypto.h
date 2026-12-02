@@ -230,8 +230,12 @@ int sc_cert_verify_sig(const unsigned char *cert_der, size_t cert_n,
  * perfect parse would lose every root over one exotic entry. No root at all: SC_EPARSE. */
 struct sc_roots;
 int  sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n);
-/* A store of one DER certificate (a pinned CA); SC_EPARSE if it cannot serve as a CA. */
+/* A store of one DER certificate, CA or not (scrypto.c); SC_EPARSE if it does not load.
+ * sc_roots_add_der adds one more to a store. sc_cert_is_ca: 1 if the certificate parses and has
+ * the CA flag. */
 int  sc_roots_load_der(struct sc_roots **out, const unsigned char *der, size_t n);
+int  sc_roots_add_der(struct sc_roots *r, const unsigned char *der, size_t n);
+int  sc_cert_is_ca(const unsigned char *der, size_t n);
 void sc_roots_free(struct sc_roots *r);
 
 /* Verifies the server's chain: der[0] is the leaf, then intermediates in any order, extra ones
