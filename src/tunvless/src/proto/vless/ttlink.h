@@ -19,5 +19,6 @@
 #define TT_CERT_BYTES 16384
 
 int tt_link_parse(const char *url, struct vless_node *n);
+char *tt_link_build(const struct vless_node *n);
 
 #endif

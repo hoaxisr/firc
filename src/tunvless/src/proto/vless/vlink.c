@@ -4,6 +4,7 @@
 #include "vlink.h"
 #include "sublink.h"
 #include "hy2link.h"
+#include "ttlink.h"
 
 struct wbuf { char *p; size_t cap, n, need; int over, q, bad; };
 
@@ -288,9 +289,21 @@ static int hy2_link_build(const struct vless_node *n, struct wbuf *w0) {
     return w.bad ? -1 : 0;
 }
 
+static int tt_link_put(const struct vless_node *n, struct wbuf *w0) {
+    char *s = tt_link_build(n);
+    if (!s) return -1;
+    struct wbuf w = *w0;
+    if (w.p) w.p[0] = '\0';
+    puts_(&w, s);
+    free(s);
+    *w0 = w;
+    return 0;
+}
+
 static int link_build(const struct vless_node *n, struct wbuf *w0) {
     if (n->skip_reason[0] || !n->port || !n->host[0]) return -1;
     if (n->proto == VLESS_PROTO_HY2) return hy2_link_build(n, w0);
+    if (n->proto == VLESS_PROTO_TT) return tt_link_put(n, w0);
     int v6 = strchr(n->host, ':') != NULL;
     if (!clean(n->uuid, "@") || !clean(n->host, v6 ? "?#[]@/%" : "?#[]@/:")) return -1;
     if (v6 && strspn(n->host, "0123456789abcdefABCDEF:.") != strlen(n->host)) return -1;

@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "vlink.h"
 #include <string.h>
 
 #include "unit.h"
@@ -141,6 +142,36 @@ static void one(size_t i, const struct ttv *v) {
     check_str("decoded: client_random prefix", or_empty(v->crp), or_empty(n.tt_crp));
     check_str("decoded: client_random key", or_empty(v->crk), or_empty(n.tt_crk));
     check_str("decoded: skip reason", "", n.skip_reason);
+    char *b = tt_link_build(&n);
+    char lk[VLESS_LINK_MAX];
+    snprintf(what, sizeof what, "vector %zu: the node's link is the TrustTunnel link", i);
+    check_str(what, b ? b : "(none)", vless_node_link(&n, lk, sizeof lk) && b && !strcmp(lk, b) ? b : lk);
+    if (v->enc) {
+        snprintf(what, sizeof what, "vector %zu: encodes as the official encoder", i);
+        check_str(what, v->enc, b && !strcmp(b, v->enc) ? v->enc : or_empty(b));
+    }
+    struct vless_node r;
+    memset(&r, 0x5A, sizeof r);
+    snprintf(what, sizeof what, "vector %zu: the built link parses back", i);
+    check(what, 0, b ? tt_link_parse(b, &r) : -9);
+    free(b);
+    check_str("round trip: host", n.host, r.host);
+    check("round trip: port", n.port, r.port);
+    check_str("round trip: addresses", or_empty(n.tt_addrs), or_empty(r.tt_addrs));
+    check_str("round trip: sni", n.sni, r.sni);
+    check("round trip: custom sni present", n.tt_sni_set, r.tt_sni_set);
+    check_str("round trip: verification name", or_empty(n.vcn), or_empty(r.vcn));
+    check_str("round trip: name", n.name, r.name);
+    check("round trip: name present", n.tt_name_set, r.tt_name_set);
+    check_str("round trip: auth", or_empty(n.auth), or_empty(r.auth));
+    check("round trip: username length", n.tt_ulen, r.tt_ulen);
+    check("round trip: tls_profile", n.tt_prof, r.tt_prof);
+    check("round trip: skip_verification", n.allow_insecure, r.allow_insecure);
+    check("round trip: has_ipv6", n.tt_v6, r.tt_v6);
+    check("round trip: anti_dpi", n.tt_antidpi, r.tt_antidpi);
+    check_str("round trip: certificate", or_empty(n.tt_ca), or_empty(r.tt_ca));
+    check_str("round trip: client_random prefix", or_empty(n.tt_crp), or_empty(r.tt_crp));
+    check_str("round trip: client_random key", or_empty(n.tt_crk), or_empty(r.tt_crk));
 }
 
 int main(void) {

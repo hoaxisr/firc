@@ -231,8 +231,9 @@ static const char *intern_span(const unsigned char *p, size_t n) {
     return sl_intern((const char *)p, n);
 }
 
-static char *b64std(const unsigned char *p, size_t n) {
-    static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static char *b64enc(const unsigned char *p, size_t n, int url) {
+    const char *a = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                        : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     char *o = malloc((n + 2) / 3 * 4 + 1);
     if (!o) return NULL;
     size_t k = 0;
@@ -240,8 +241,10 @@ static char *b64std(const unsigned char *p, size_t n) {
         uint32_t x = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
         o[k++] = a[x >> 18 & 63];
         o[k++] = a[x >> 12 & 63];
-        o[k++] = i + 1 < n ? a[x >> 6 & 63] : '=';
-        o[k++] = i + 2 < n ? a[x & 63] : '=';
+        if (i + 1 < n) o[k++] = a[x >> 6 & 63];
+        else if (!url) o[k++] = '=';
+        if (i + 2 < n) o[k++] = a[x & 63];
+        else if (!url) o[k++] = '=';
     }
     o[k] = '\0';
     return o;
@@ -311,7 +314,7 @@ static int fill(struct vless_node *n, const struct tt_in *in) {
     n->tt_v6 = in->v6;
     n->tt_antidpi = in->antidpi;
     if (in->cert.set) {
-        char *c = b64std(in->cert.p, in->cert.n);
+        char *c = b64enc(in->cert.p, in->cert.n, 0);
         n->tt_ca = c ? sl_intern(c, strlen(c)) : SL_FULL;
         free(c);
     }
@@ -359,4 +362,62 @@ int tt_link_parse(const char *url, struct vless_node *n) {
     }
     free(raw);
     return rc;
+}
+
+static size_t tt_var(unsigned char *o, size_t v) {
+    if (v < 64) { o[0] = (unsigned char)v; return 1; }
+    if (v < 16384) { o[0] = (unsigned char)(0x40 | v >> 8); o[1] = (unsigned char)v; return 2; }
+    o[0] = (unsigned char)(0x80 | v >> 24);
+    o[1] = (unsigned char)(v >> 16);
+    o[2] = (unsigned char)(v >> 8);
+    o[3] = (unsigned char)v;
+    return 4;
+}
+
+static size_t tt_tlv(unsigned char *o, unsigned tag, const void *v, size_t n) {
+    size_t k = tt_var(o, tag);
+    k += tt_var(o + k, n);
+    memcpy(o + k, v, n);
+    return k + n;
+}
+
+char *tt_link_build(const struct vless_node *n) {
+    if (n->proto != VLESS_PROTO_TT || !n->auth || !n->tt_addrs || !n->vcn || n->tt_ulen > strlen(n->auth))
+        return NULL;
+    size_t cn = n->tt_ca ? strlen(n->tt_ca) : 0;
+    size_t cap = 64 + 3 * sizeof n->sni + strlen(n->auth) + 2 * strlen(n->tt_addrs) + 8 * TT_ADDRS_MAX +
+                 sizeof n->name + (n->tt_crp ? strlen(n->tt_crp) : 0) + (n->tt_crk ? strlen(n->tt_crk) : 0) + cn;
+    unsigned char *b = malloc(cap);
+    char *cert = cn ? malloc(cn) : NULL;
+    if (!b || (cn && !cert)) { free(b); free(cert); return NULL; }
+    static const unsigned char ver = 2, no = 0, yes = 1;
+    char host[2 * sizeof n->sni + 2];
+    if (n->tt_sni_set || !strcmp(n->sni, n->vcn)) snprintf(host, sizeof host, "%s", n->vcn);
+    else snprintf(host, sizeof host, "%s|%s", n->sni, n->vcn);
+    size_t k = tt_tlv(b, 0x00, &ver, 1);
+    k += tt_tlv(b + k, 0x01, host, strlen(host));
+    k += tt_tlv(b + k, 0x05, n->auth, n->tt_ulen);
+    k += tt_tlv(b + k, 0x06, n->auth + n->tt_ulen + 1, strlen(n->auth + n->tt_ulen + 1));
+    for (const char *a = n->tt_addrs; *a;) {
+        size_t l = strcspn(a, "\n");
+        k += tt_tlv(b + k, 0x02, a, l);
+        a += l + (a[l] != 0);
+    }
+    if (n->tt_crp && n->tt_crp[0]) k += tt_tlv(b + k, 0x0B, n->tt_crp, strlen(n->tt_crp));
+    if (n->tt_crk && n->tt_crk[0]) k += tt_tlv(b + k, 0x0F, n->tt_crk, strlen(n->tt_crk));
+    if (n->tt_prof != 0xFF) k += tt_tlv(b + k, 0x10, &n->tt_prof, 1);
+    if (n->tt_sni_set) k += tt_tlv(b + k, 0x03, n->sni, strlen(n->sni));
+    if (!n->tt_v6) k += tt_tlv(b + k, 0x04, &no, 1);
+    if (n->allow_insecure) k += tt_tlv(b + k, 0x07, &yes, 1);
+    if (n->tt_antidpi) k += tt_tlv(b + k, 0x0A, &yes, 1);
+    if (cn) k += tt_tlv(b + k, 0x08, cert, b64_decode(n->tt_ca, cn, cert, cn));
+    if (n->tt_name_set) k += tt_tlv(b + k, 0x0C, n->name, strlen(n->name));
+    free(cert);
+    char *e = b64enc(b, k, 1);
+    free(b);
+    if (!e) return NULL;
+    char *out = malloc(strlen(e) + 7);
+    if (out) { memcpy(out, "tt://?", 6); memcpy(out + 6, e, strlen(e) + 1); }
+    free(e);
+    return out;
 }
