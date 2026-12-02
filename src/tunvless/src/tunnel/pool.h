@@ -19,9 +19,11 @@ int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
 
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
+#define POOL_KINDS 3
+
 struct pool_proto {
     const struct dialer_ops *ops;
-    const struct dialer_ops *alt;
+    const struct dialer_ops *alt[POOL_KINDS - 1];
     unsigned (*kind)(const void *node);
     /* The same check that chose the node at startup: 0 — alive, otherwise why says what failed. */
     int (*probe)(const void *node, int timeout_s, char *why, size_t why_n);

@@ -993,7 +993,7 @@ static void *connector(void *arg) {
             int rc = g_dl->ops->mux->dial(g_dl->ctx, j.link, CONNECT_TIMEOUT_S);
             __atomic_store_n(&g_conn_busy_ms[me], 0, __ATOMIC_RELAXED);
             __atomic_store_n(j.done, 1, __ATOMIC_RELEASE);
-            spare_note(rc == 0);
+            if (rc != DIAL_NOSPARE) spare_note(rc == 0);
             efd_wake(j.efd);
             __atomic_store_n(&g_cq_efd[me], -1, __ATOMIC_RELEASE);
             continue;

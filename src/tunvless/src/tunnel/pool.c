@@ -95,7 +95,7 @@ struct pl_sess {
 _Static_assert(sizeof(struct pl_sess) <= PL_HDR, "pool session header larger than PL_HDR");
 #define INNER(s) ((void *)((unsigned char *)(s) + PL_HDR))
 #define CINNER(s) ((const void *)((const unsigned char *)(s) + PL_HDR))
-#define PL_K(s) ((s)->kind == 1)
+#define PL_K(s) ((s)->kind < POOL_KINDS && g_pl.in[(s)->kind] ? (s)->kind : 0)
 
 struct pl_slot {
     int node;                   /* node index; -1 — empty */
@@ -127,7 +127,7 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     struct pool_cfg cf;
-    const struct dialer_ops *in[2];
+    const struct dialer_ops *in[POOL_KINDS];
     unsigned (*kind)(const void *node);
     struct pl_slot *slot;
     struct pl_sel *sel;
@@ -240,13 +240,17 @@ static void pl_bind(struct pl_sess *s, int slot) {
     s->gen = slot >= 0 ? g_pl.slot[slot].gen : 0;
 }
 
-static uint8_t pl_kind_of(const void *node) { return node && g_pl.kind && g_pl.kind(node) ? 1 : 0; }
+static uint8_t pl_kind_of(const void *node) {
+    unsigned k = node && g_pl.kind ? g_pl.kind(node) : 0;
+    return k < POOL_KINDS && g_pl.in[k] ? (uint8_t)k : 0;
+}
 
 static const struct dialer_ops *pl_ops_of(const void *node) { return g_pl.in[pl_kind_of(node)]; }
 
 static void pl_leave(struct pl_sess *s) {
-    g_pl.in[1]->clear(INNER(s));
-    memset(INNER(s), 0, g_pl.in[1]->sess_size);
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    o->clear(INNER(s));
+    memset(INNER(s), 0, o->sess_size);
     g_pl.in[0]->clear(INNER(s));
     s->kind = 0;
 }
@@ -255,13 +259,11 @@ static void pl_enter(struct pl_sess *s) {
     uint8_t k = pl_kind_of(s->node);
     s->kind = PL_K(s);
     if (k == s->kind) return;
-    if (!k) {
-        pl_leave(s);
-        return;
-    }
-    memset(INNER(s), 0, g_pl.in[1]->sess_size);
-    g_pl.in[1]->clear(INNER(s));
-    s->kind = 1;
+    if (s->kind) pl_leave(s);
+    if (!k) return;
+    memset(INNER(s), 0, g_pl.in[k]->sess_size);
+    g_pl.in[k]->clear(INNER(s));
+    s->kind = k;
 }
 
 /* ---- health: state in the log ----------------------------------------------------------- */
@@ -952,9 +954,9 @@ static int pl_slot_dead(int slot) {
 }
 
 static int pl_mux_shares(const void *node) {
-    if (pl_kind_of(node)) return 1;
-    const struct dialer_mux *m = g_pl.in[0]->mux;
-    return m && m->shares && m->shares(node);
+    const struct dialer_ops *o = g_pl.in[pl_kind_of(node)];
+    if (!(o->caps & DC_PRECONNECT)) return 1;
+    return o->mux && o->mux->shares && o->mux->shares(node);
 }
 
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
@@ -1192,7 +1194,8 @@ int pool_reach_some(const struct pool_proto *p, const void *const *nodes, size_t
         for (size_t k = 0; k < n; k++) {
             ok[k] = 1;
             err[k] = 0;
-            if (p->kind(nodes[k])) continue;
+            unsigned kd = p->kind(nodes[k]);
+            if (kd && !(kd < POOL_KINDS && p->alt[kd - 1] && (p->alt[kd - 1]->caps & DC_REACH))) continue;
             sub[m] = nodes[k];
             at[m++] = k;
         }
@@ -1216,7 +1219,7 @@ static int pl_mux_attach(const void *ctx, void *sess, uint16_t owner, const stru
     struct pl_sess *s = sess;
     const struct dialer_mux *m = g_pl.in[PL_K(s)]->mux;
     if (!m) return XA_NONE;
-    if (PL_K(s) && pl_slot_dead(s->slot)) return TR_ENONODE;
+    if (!m->dial && pl_slot_dead(s->slot)) return TR_ENONODE;
     struct xc_ref r = { s->node, s->slot, s->gen };
     return m->attach(s->node, INNER(s), owner, &r);
 }
@@ -1224,11 +1227,20 @@ static int pl_mux_attach(const void *ctx, void *sess, uint16_t owner, const stru
 static int pl_mux_dial(const void *ctx, void *link, int timeout_s) {
     (void)ctx;
     struct xc_ref r = ((const struct xconn *)link)->ref;
-    if (pl_slot_dead(r.slot)) return TR_ENONODE;
-    uint64_t started = pl_now_ms();
-    int rc = g_pl.in[0]->mux->dial(r.node, link, timeout_s);
-    pl_seen(r.slot, r.gen, rc, started);
-    return rc;
+    uint8_t k = pl_kind_of(r.node);
+    const struct dialer_ops *o = g_pl.in[k];
+    int rc = TR_ENONODE;
+    if (!pl_slot_dead(r.slot)) {
+        uint64_t started = pl_now_ms();
+        rc = o->mux->dial(r.node, link, timeout_s);
+        pl_seen(r.slot, r.gen, rc, started);
+    }
+    return !k || (o->caps & DC_PRECONNECT) ? rc : DIAL_NOSPARE;
+}
+
+static void pl_mux_dropped(void *link) {
+    const struct dialer_mux *m = g_pl.in[pl_kind_of(((const struct xconn *)link)->ref.node)]->mux;
+    if (m->dropped) m->dropped(link);
 }
 
 static int pl_mux_cut(const void *sess) {
@@ -1236,40 +1248,60 @@ static int pl_mux_cut(const void *sess) {
     return g_pl.in[PL_K(s)]->mux->cut(CINNER(s));
 }
 
+static const unsigned g_mux_base[POOL_KINDS + 1] = { 0, XC_MAX, XC_MAX + MUX_HY2_LINKS, MUX_IDX_MAX };
+
+static const struct dialer_mux *pl_mux_of(unsigned k) { return g_pl.in[k] ? g_pl.in[k]->mux : NULL; }
+
 static void pl_mux_host(const struct mux_host *h) {
-    const struct dialer_mux *a = g_pl.in[0]->mux;
-    if (a) a->host(h);
-    struct mux_host c = *h;
-    c.submit = NULL;
-    c.idx_base = XC_MAX;
-    c.seen = pl_ref_seen;
-    c.stale = pool_ref_stale;
-    g_pl.in[1]->mux->host(&c);
+    for (unsigned k = 0; k < POOL_KINDS; k++) {
+        const struct dialer_mux *m = pl_mux_of(k);
+        if (!m) continue;
+        if (!k) {
+            m->host(h);
+            continue;
+        }
+        struct mux_host c = *h;
+        if (!m->dial) c.submit = NULL;
+        c.idx_base = g_mux_base[k];
+        c.seen = pl_ref_seen;
+        c.stale = pool_ref_stale;
+        m->host(&c);
+    }
 }
 
 static int pl_mux_event(unsigned idx, uint32_t ev) {
-    const struct dialer_mux *a = g_pl.in[0]->mux;
-    if (idx >= XC_MAX) return g_pl.in[1]->mux->event(idx - XC_MAX, ev);
-    return a ? a->event(idx, ev) : 0;
+    for (unsigned k = POOL_KINDS; k-- > 0;) {
+        if (idx < g_mux_base[k]) continue;
+        const struct dialer_mux *m = pl_mux_of(k);
+        return m ? m->event(idx - g_mux_base[k], ev) : 0;
+    }
+    return 0;
 }
 
 static int pl_mux_pass(uint64_t now_ms, int phase) {
-    const struct dialer_mux *a = g_pl.in[0]->mux;
-    int x = a ? a->pass(now_ms, phase) : 0;
-    int y = g_pl.in[1]->mux->pass(now_ms, phase);
-    if (x > 0 && (y <= 0 || x < y)) return x;
-    return y > 0 ? y : 0;
+    int best = 0;
+    for (unsigned k = 0; k < POOL_KINDS; k++) {
+        const struct dialer_mux *m = pl_mux_of(k);
+        int x = m ? m->pass(now_ms, phase) : 0;
+        if (x > 0 && (best <= 0 || x < best)) best = x;
+    }
+    return best;
 }
 
 static int pl_mux_busy(void) {
-    const struct dialer_mux *a = g_pl.in[0]->mux, *b = g_pl.in[1]->mux;
-    return (a && a->busy ? a->busy() : 0) + (b->busy ? b->busy() : 0);
+    int n = 0;
+    for (unsigned k = 0; k < POOL_KINDS; k++) {
+        const struct dialer_mux *m = pl_mux_of(k);
+        if (m && m->busy) n += m->busy();
+    }
+    return n;
 }
 
 static void pl_mux_stop(void) {
-    const struct dialer_mux *a = g_pl.in[0]->mux, *b = g_pl.in[1]->mux;
-    if (a && a->stop) a->stop();
-    if (b->stop) b->stop();
+    for (unsigned k = 0; k < POOL_KINDS; k++) {
+        const struct dialer_mux *m = pl_mux_of(k);
+        if (m && m->stop) m->stop();
+    }
 }
 
 static struct dialer_mux g_pl_mux;
@@ -1323,10 +1355,30 @@ static struct pl_sel *pl_sel_new(const int *c, size_t n) {
 /* Slots and the pool's dialer for configuration pc. Separate from pool_run
  * for the tests, which set the pool up without a device. */
 static const struct dialer *pool_setup(const struct pool_cfg *pc) {
-    const struct dialer_ops *in0 = pc->proto->ops, *in1 = pc->proto->alt;
-    if (!in0->has_data || (in1 && !in1->has_data)) {
-        fprintf(stderr, PL_LOG_E "dialer %s has no has_data\n", !in0->has_data ? in0->name : in1->name);
-        return NULL;
+    const struct dialer_ops *in0 = pc->proto->ops;
+    const struct dialer_ops *in[POOL_KINDS] = { in0 };
+    for (unsigned k = 1; k < POOL_KINDS; k++) in[k] = pc->proto->alt[k - 1];
+    size_t sz = 0;
+    unsigned any_why = 0, any_finish = 0, any_due = 0, any_up = 0, any_host = 0;
+    unsigned alt_mux = 0, any_dial = 0, any_drop = 0;
+    for (unsigned k = 0; k < POOL_KINDS; k++) {
+        const struct dialer_ops *o = in[k];
+        if (!o) continue;
+        if (!o->has_data) {
+            fprintf(stderr, PL_LOG_E "dialer %s has no has_data\n", o->name);
+            return NULL;
+        }
+        if (o->sess_size > sz) sz = o->sess_size;
+        any_why |= k || o->why;
+        any_finish |= !!o->finish;
+        any_due |= !!o->due;
+        any_up |= !!o->up_write;
+        any_host |= !!o->set_host;
+        if (o->mux) {
+            alt_mux |= k > 0;
+            any_dial |= !!o->mux->dial;
+            any_drop |= !!o->mux->dropped;
+        }
     }
     /* CLOCK_MONOTONIC: deadlines must not move with the wall clock (NTP steps it after boot). */
     pthread_condattr_t ca;
@@ -1335,9 +1387,8 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
-    g_pl.in[0] = in0;
-    g_pl.in[1] = in1;
-    g_pl.kind = in1 ? pc->proto->kind : NULL;
+    memcpy(g_pl.in, in, sizeof g_pl.in);
+    g_pl.kind = pc->proto->kind;
     if (g_pl.cf.interval_s <= 0) g_pl.cf.interval_s = POOL_INTERVAL_S;
     if (g_pl.cf.active < 1) g_pl.cf.active = 1;
     g_pl.n = g_pl.cf.active;
@@ -1369,11 +1420,11 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl.slot[0].due = pc->checked ? now + (uint64_t)g_pl.cf.interval_s * 1000ull : now;
 
     g_pl_ops = *in0;
-    g_pl_ops.sess_size = PL_HDR + (in1 && in1->sess_size > in0->sess_size ? in1->sess_size : in0->sess_size);
+    g_pl_ops.sess_size = PL_HDR + sz;
     g_pl_ops.peer = pl_peer;
     g_pl_ops.describe = pl_describe;
     g_pl_ops.strerror = pl_strerror;
-    g_pl_ops.why = in0->why || in1 ? pl_why : NULL;
+    g_pl_ops.why = any_why ? pl_why : NULL;
     g_pl_ops.connect = pl_connect;
     g_pl_ops.take = pl_take;
     g_pl_ops.close = pl_close;
@@ -1383,9 +1434,9 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.flow_open = pl_flow_open;
     g_pl_ops.send = pl_send;
     g_pl_ops.room = pl_room;
-    g_pl_ops.finish = in0->finish || (in1 && in1->finish) ? pl_finish : NULL;
-    g_pl_ops.due = in0->due || (in1 && in1->due) ? pl_due : NULL;
-    g_pl_ops.up_write = in0->up_write || (in1 && in1->up_write) ? pl_up_write : NULL;
+    g_pl_ops.finish = any_finish ? pl_finish : NULL;
+    g_pl_ops.due = any_due ? pl_due : NULL;
+    g_pl_ops.up_write = any_up ? pl_up_write : NULL;
     g_pl_ops.dgram_frame = pl_dgram_frame;
     g_pl_ops.read = pl_read;
     g_pl_ops.deliver = pl_deliver;
@@ -1393,24 +1444,21 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.match = pl_match;
     g_pl_ops.stale = pl_stale;
     g_pl_ops.lost = pl_lost;
-    g_pl_ops.set_host = in0->set_host || (in1 && in1->set_host) ? pl_set_host : NULL;
+    g_pl_ops.set_host = any_host ? pl_set_host : NULL;
     g_pl_ops.flow_open_on = pool_flow_open_on;
-    if (in1 && in1->mux) {
+    if (alt_mux) {
         g_pl_mux = (struct dialer_mux){
             .host = pl_mux_host, .attach = pl_mux_attach, .event = pl_mux_event, .pass = pl_mux_pass,
             .cut = pl_mux_cut, .busy = pl_mux_busy, .shares = pl_mux_shares, .stop = pl_mux_stop,
+            .dial = any_dial ? pl_mux_dial : NULL, .dropped = any_drop ? pl_mux_dropped : NULL,
         };
-        if (in0->mux) {
-            g_pl_mux.dial = pl_mux_dial;
-            g_pl_mux.dropped = in0->mux->dropped;
-        }
     } else if (in0->mux) {
         g_pl_mux = *in0->mux;
         g_pl_mux.attach = pl_mux_attach;
         g_pl_mux.dial = pl_mux_dial;
         g_pl_mux.cut = pl_mux_cut;
     }
-    g_pl_ops.mux = in0->mux || (in1 && in1->mux) ? &g_pl_mux : NULL;
+    g_pl_ops.mux = in0->mux || alt_mux ? &g_pl_mux : NULL;
 
     /* The stack keeps the pointer until the process ends. */
     static struct dialer d;

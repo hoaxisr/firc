@@ -80,6 +80,7 @@ enum dialer_cap {
      * megabytes), so such a dialer sets rcv_wnd_max below. No effect on UDP: datagrams have no
      * ACKs. */
     DC_ACK_PACED = 1 << 2,
+    DC_REACH = 1 << 3,
 };
 
 /* Hand the stack payload: a piece of the TCP stream or a whole UDP datagram. Returns 0 when taken;

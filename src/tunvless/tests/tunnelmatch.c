@@ -7243,7 +7243,7 @@ static void t_pool_passes_a_client_fin(void) {
     static struct dialer_ops fo;
     fo = f_ops;
     fo.finish = t_pf;
-    static const struct pool_proto mp = { .ops = &f_ops, .alt = &fo, .kind = t_pf_kind, .probe = f_probe,
+    static const struct pool_proto mp = { .ops = &f_ops, .alt = {&fo}, .kind = t_pf_kind, .probe = f_probe,
                                           .name = f_name };
     static const struct pool_proto np = { .ops = &f_ops, .probe = f_probe, .name = f_name };
     struct pool_cfg pc = { .proto = &np, .node = f_at, .sel = g_cand, .sel_n = 3, .first = 0, .checked = 1,
@@ -10037,6 +10037,32 @@ static void t_mux_release_waits(void) {
           "  the queued job is dropped and its waiting flow gets RST");
 }
 
+static void t_a_dial_with_no_spare_news_leaves_the_pause(void) {
+    m_new();
+    __atomic_store_n(&g_m_release, 1, __ATOMIC_SEQ_CST);
+    g_spare_fail_n = 3;
+    g_spare_fail_ns = spare_now();
+    int rcs[2] = { DIAL_NOSPARE, 0 };
+    unsigned left[2];
+    for (int i = 0; i < 2; i++) {
+        g_m_dial_rc = rcs[i];
+        g_m_link_owner[i] = UINT16_MAX;
+        g_m_link_n = i + 1;
+        __atomic_store_n(&g_m_link[i].done, 0, __ATOMIC_SEQ_CST);
+        if (g_mh->submit(&g_m_link[i], &g_m_link[i].done) != 0) break;
+        for (int w = 0; w < 2000 && !__atomic_load_n(&g_m_link[i].done, __ATOMIC_ACQUIRE); w++) usleep(1000);
+        usleep(2000);
+        pthread_mutex_lock(&g_spare_mu);
+        left[i] = g_spare_fail_n;
+        pthread_mutex_unlock(&g_spare_mu);
+    }
+    check(left[0] == 3 && left[1] == 0,
+          "spares: a link dial that answers DIAL_NOSPARE leaves the pause; a good one clears it");
+    g_spare_fail_n = 0;
+    g_spare_fail_ns = 0;
+    m_zero();
+}
+
 /* catches: a dial to a slot gone down, or a stale ref read as live */
 static void t_pool_ref_dead_slot(void) {
     k_reset();
@@ -10170,6 +10196,7 @@ static void mux_part(void) {
     t_mux_release_waits();
     t_mux_release_waits_efd();
     t_pool_ref_dead_slot();
+    t_a_dial_with_no_spare_news_leaves_the_pause();
     t_spares_skip_shared_nodes();
 }
 
@@ -10714,7 +10741,7 @@ static unsigned k_kind(const void *node) { return g_kind[(const struct fnode *)n
 static void k_pool(int active, int by, int ncand) {
     srv_reset();
     all_alive();
-    g_kp = (struct pool_proto){ .ops = &g_d0_ops, .alt = &g_d1_ops, .kind = k_kind, .probe = f_probe,
+    g_kp = (struct pool_proto){ .ops = &g_d0_ops, .alt = {&g_d1_ops}, .kind = k_kind, .probe = f_probe,
                                 .name = f_name };
     g_pproto = &g_kp;
     pool_new(active, by, ncand);
@@ -10796,7 +10823,7 @@ static unsigned k2_kind(const void *n) { return n != (const void *)&g_node; }
 static void t_a_slot_after_a_hysteria_flow_is_a_clean_vless_session(void) {
     k_tables(0);
     static struct pool_proto p;
-    p = (struct pool_proto){ .ops = &vless_dialer, .alt = &g_d1_ops, .kind = k2_kind, .probe = f_probe,
+    p = (struct pool_proto){ .ops = &vless_dialer, .alt = {&g_d1_ops}, .kind = k2_kind, .probe = f_probe,
                              .name = f_name };
     struct pool_cfg pc = { .proto = &p, .node = k2_at, .sel = g_cand, .sel_n = 1, .first = 3, .checked = 1,
                            .active = 1, .by = POOL_BY_CONNECTION, .interval_s = 60 };
@@ -11022,7 +11049,7 @@ static void t_reach_tests_only_kind_zero_nodes(void) {
     k_tables(0);
     memset(g_kind, 0, sizeof g_kind);
     g_kind[1] = 1;
-    struct pool_proto p = { .ops = &g_d0_ops, .alt = &g_d1_ops, .kind = k_kind, .probe = f_probe,
+    struct pool_proto p = { .ops = &g_d0_ops, .alt = {&g_d1_ops}, .kind = k_kind, .probe = f_probe,
                             .reach = f_reach, .name = f_name };
     memset(g_reach_ok, 0, sizeof g_reach_ok);
     const void *nd[3] = { &g_fn[0], &g_fn[1], &g_fn[2] };
@@ -11221,6 +11248,84 @@ static void t_a_kind_without_a_second_table_stays_kind_zero(void) {
     free(buf);
 }
 
+static int g_d0_dial_n, g_d2_dial_n, g_d2_dropped_n, g_d2_dial_rc;
+static int d0_dial(const void *n, void *link, int t) {
+    (void)n; (void)link; (void)t;
+    g_d0_dial_n++;
+    return TR_ECONNREFUSED;
+}
+static int d2_dial(const void *n, void *link, int t) {
+    (void)n; (void)link; (void)t;
+    g_d2_dial_n++;
+    return g_d2_dial_rc;
+}
+static void d2_dropped(void *link) {
+    (void)link;
+    g_d2_dropped_n++;
+}
+
+static void t_a_third_kind_has_its_own_table(void) {
+    k_tables(1);
+    g_d0_mux.dial = d0_dial;
+    g_d1_mux.dial = d2_dial;
+    g_d1_mux.dropped = d2_dropped;
+    g_d1_ops.caps = DC_REACH;
+    memset(g_kind, 0, sizeof g_kind);
+    g_kind[1] = 2;
+    g_kind[2] = 1;
+    k_reset();
+    srv_reset();
+    all_alive();
+    static struct pool_proto p;
+    p = (struct pool_proto){ .ops = &g_d0_ops, .alt = { NULL, &g_d1_ops }, .kind = k_kind, .probe = f_probe,
+                             .reach = f_reach, .name = f_name };
+    g_pproto = &p;
+    pool_new(2, POOL_BY_SITE, 3);
+    g_pproto = &f_proto;
+    k_zero();
+    unsigned char *buf = calloc(1, g_pl_ops.sess_size);
+    if (!buf) return;
+    ((struct fsess *)(buf + PL_HDR))->fd = -1;
+    g_pl_ops.clear(buf);
+    struct pl_sess *ps = (struct pl_sess *)buf;
+    struct flow_key k = cli_key();
+    int o2 = pool_flow_open_on(buf, 1, &k, 0, NULL);
+    check(o2 == 0 && ps->kind == 2 && g_d1.flow_open == 1 && g_d0.flow_open == 0,
+          "a kind-2 node opens through the third table");
+    g_pl_ops.close(buf);
+    g_pl_ops.clear(buf);
+    k_zero();
+    int o1 = pool_flow_open_on(buf, 2, &k, 0, NULL);
+    check(o1 == 0 && ps->kind == 0 && g_d0.flow_open == 1 && g_d1.flow_open == 0,
+          "  a kind with no table beside it opens as kind 0");
+    g_pl_ops.close(buf);
+    g_pl_ops.clear(buf);
+    free(buf);
+    static struct xconn x2, x0;
+    x2.ref = (struct xc_ref){ &g_fn[1], -1, 0 };
+    x0.ref = (struct xc_ref){ &g_fn[0], -1, 0 };
+    g_d0_dial_n = g_d2_dial_n = g_d2_dropped_n = 0;
+    g_d2_dial_rc = TR_ECONNREFUSED;
+    int r2 = g_pl_ops.mux->dial(&g_pl, &x2, 1);
+    int r0 = g_pl_ops.mux->dial(&g_pl, &x0, 1);
+    check(g_d2_dial_n == 1 && g_d0_dial_n == 1 && r2 == DIAL_NOSPARE && r0 == TR_ECONNREFUSED,
+          "  a link dial goes to its node's table; a table without spares answers DIAL_NOSPARE");
+    g_pl_ops.mux->dropped(&x2);
+    g_pl_ops.mux->dropped(&x0);
+    check(g_d2_dropped_n == 1, "  a dropped link goes to its node's table");
+    const void *nd[3] = { &g_fn[0], &g_fn[1], &g_fn[2] };
+    char ok[3];
+    int err[3];
+    memset(g_reach_ok, 0, sizeof g_reach_ok);
+    g_reach_calls = 0;
+    pool_reach_some(&p, nd, 3, 100, ok, err);
+    static const int want[2] = { 0, 1 };
+    check(g_reach_calls == 1 && reach_at_are(want, 2) && ok[2] == 1,
+          "  reach tries a kind whose table says DC_REACH, and still skips a kind with no table");
+    k_tables(0);
+    k_reset();
+}
+
 static void t_a_hysteria_flow_moves_to_a_vless_spare(void) {
     k_tables(0);
     memset(g_kind, 0, sizeof g_kind);
@@ -11301,6 +11406,7 @@ static void kind_part(void) {
     t_a_dead_slot_refuses_a_hysteria_flow_at_once();
     t_every_session_call_follows_the_flows_kind();
     t_a_kind_without_a_second_table_stays_kind_zero();
+    t_a_third_kind_has_its_own_table();
     t_a_hysteria_flow_moves_to_a_vless_spare();
     t_a_hysteria_flow_without_a_link_ends_with_its_connect_error();
     k_reset();

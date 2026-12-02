@@ -653,7 +653,7 @@ static unsigned node_kind(const void *node) {
 }
 
 static const struct pool_proto g_proto = {
-    .ops = &vless_dialer, .alt = &hy2_dialer, .kind = node_kind,
+    .ops = &vless_dialer, .alt = {&hy2_dialer}, .kind = node_kind,
     .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .name = pool_name,
 };
 
