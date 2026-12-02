@@ -88,13 +88,18 @@ def echo():
         c, _ = s.accept()
         threading.Thread(target=lambda c=c: [c.sendall(b) for b in iter(lambda: c.recv(4096), b"")], daemon=True).start()
 threading.Thread(target=echo, daemon=True).start()
+def uecho():
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("10.99.1.1", 5353))
+    while True:
+        d, a = u.recvfrom(65535); u.sendto(d, a)
+threading.Thread(target=uecho, daemon=True).start()
 for a in ("1.1.1.1", "8.8.8.8"):
     threading.Thread(target=ThreadingHTTPServer((a, 80), H).serve_forever, daemon=True).start()
 ThreadingHTTPServer(("10.99.1.1", 8080), H).serve_forever()
 EOF
 nsenter -t "$SRV" -n --preserve-credentials python3 srv.py &
 PY=$!
-for i in $(seq 1 100); do [ "$(S ss -Hltn | grep -cE '10.99.1.1:(8080|7) |1.1.1.1:80 |8.8.8.8:80 ')" = 4 ] && break; sleep 0.2; done
+for i in $(seq 1 100); do [ "$(S ss -Hltn | grep -cE '10.99.1.1:(8080|7) |1.1.1.1:80 |8.8.8.8:80 ')" = 4 ] && S ss -Hlun | grep -q '10.99.1.1:5353 ' && break; sleep 0.2; done
 
 conf 600 ""
 ep_start
@@ -132,6 +137,21 @@ s = socket.create_connection(("10.99.1.1", 7), 5); s.sendall(b"a"); a = s.recv(1
 EOF
 )
 check "an echo flow, a pause, more data" "ab" "$r"
+r=$(python3 - <<'PY'
+import os, socket
+def one(n, k=3):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    d = os.urandom(n)
+    for _ in range(k):
+        s.sendto(d, ("10.99.1.1", 5353))
+        try:
+            if s.recvfrom(65535)[0] == d: return 1
+        except socket.timeout: pass
+    return 0
+print(one(32), one(1400), one(4000), sum(one(64) for _ in range(20)))
+PY
+)
+check "UDP through the tunnel: 32, 1400 and 4000 bytes echoed, 20 flows" "1 1 1 20" "$r"
 kill "$TV"; wait "$TV" 2>/dev/null
 
 ep_stop
@@ -177,4 +197,4 @@ if [ "$fails" -ne 0 ]; then
     echo "tt-tun: FAIL ($fails)"
     exit 1
 fi
-echo "tt-tun: ok — tunvless carries TCP through the official TrustTunnel endpoint"
+echo "tt-tun: ok — tunvless carries TCP and UDP through the official TrustTunnel endpoint"

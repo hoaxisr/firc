@@ -340,6 +340,9 @@ static int parse_args(int argc, char **argv) {
         fprintf(stderr, LOG_E "--addr %s is not an IPv4 address\n", addr);
         return 2;
     }
+    unsigned char a6[16];
+    ifcfg_addr6_of(g.tc.addr, a6);
+    tt_udp_source(g.tc.addr, a6);
     return 0;
 bad:
     fprintf(stderr, LOG_E "bad option value: %s\n", optarg);

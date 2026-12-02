@@ -11301,24 +11301,6 @@ static void t_a_third_kind_has_its_own_table(void) {
           "  a kind with no table beside it opens as kind 0");
     g_pl_ops.close(buf);
     g_pl_ops.clear(buf);
-    g_d1_ops.caps = DC_REACH | DC_NO_UDP;
-    g_pl.slot[1].node = 1;
-    g_pl.slot[1].up = 1;
-    int udp2 = 0, tcp2 = 0;
-    for (int i = 0; i < 64; i++) {
-        struct flow_key kk = cli_key();
-        kk.dst.b[3] = (uint8_t)i;
-        kk.proto = IPPROTO_UDP;
-        if (g_pl_ops.flow_open(&g_pl, buf, &kk, 1) == 0 && ps->kind == 2) udp2++;
-        g_pl_ops.close(buf);
-        g_pl_ops.clear(buf);
-        kk.proto = IPPROTO_TCP;
-        if (g_pl_ops.flow_open(&g_pl, buf, &kk, 0) == 0 && ps->kind == 2) tcp2++;
-        g_pl_ops.close(buf);
-        g_pl_ops.clear(buf);
-    }
-    check(tcp2 > 0 && udp2 == 0, "  UDP to a mixed pool never lands on a table without UDP, TCP does");
-    g_d1_ops.caps = DC_REACH;
     free(buf);
     static struct xconn x2, x0;
     x2.ref = (struct xc_ref){ &g_fn[1], -1, 0 };

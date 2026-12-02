@@ -10,14 +10,18 @@
 #define TT_EUDP   (-85)
 #define TT_ETIME  (-86)
 
+struct tt_dg;
+
 struct tt_sess {
     struct tt_sess *prev, *next;
     struct xs s;
+    struct tt_dg *qh, *qt;
     uint64_t until;
-    uint32_t lgen;
+    uint32_t lgen, qbytes;
     int32_t why_rc;
-    uint16_t owner, port;
-    uint8_t st, li, udp, fin;
+    uint16_t owner, port, sport, wport, qn;
+    uint8_t st, li, udp, fin, v6, uend;
+    uint8_t dst[16];
     char host[256];
 };
 
@@ -25,6 +29,7 @@ extern const struct dialer_ops tt_dialer;
 extern const struct dialer_mux tt_mux;
 
 struct vless_node;
+void tt_udp_source(uint32_t v4_be, const unsigned char v6[16]);
 int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n);
 

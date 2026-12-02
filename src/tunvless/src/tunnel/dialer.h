@@ -81,7 +81,6 @@ enum dialer_cap {
      * ACKs. */
     DC_ACK_PACED = 1 << 2,
     DC_REACH = 1 << 3,
-    DC_NO_UDP = 1 << 4,
 };
 
 /* Hand the stack payload: a piece of the TCP stream or a whole UDP datagram. Returns 0 when taken;

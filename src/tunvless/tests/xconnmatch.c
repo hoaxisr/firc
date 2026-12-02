@@ -5138,6 +5138,8 @@ static void ttd_node(struct ttd *t) {
     g_wk_n = 0;
     hpd_init(&g_tthd, 65536);
     tt_mux.host(&TTH);
+    static const unsigned char a6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 203, 0, 113, 9 };
+    tt_udp_source(htonl(0xcb007109u), a6);
 }
 
 static int ttd_flow(struct ttd *t, int i, const char *host) {
@@ -5334,10 +5336,6 @@ static void t_ttd_stream_limit(void) {
 static void t_ttd_goaway_and_udp(void) {
     struct ttd t;
     ttd_node(&t);
-    struct flow_key k;
-    memset(&k, 0, sizeof k);
-    tt_dialer.clear(&g_tts[0]);
-    check("ttd: UDP is refused", -1, tt_dialer.flow_open(&t.n, &g_tts[0], &k, 1));
     for (int i = 0; i < 101; i++) ttd_flow(&t, i, NULL);
     ttd_dial(&t);
     tt_mux.pass(t.now, MUXP_LATE);
@@ -5396,6 +5394,207 @@ static void t_ttd_probe(void) {
     check_str("ttd probe: with the reason", "authentication or connection limit", why);
 }
 
+
+static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dport) {
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    if (v6) {
+        static const unsigned char d6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        memcpy(k.dst.b, d6, 16);
+        k.v6 = 1;
+    } else {
+        k.dst.b[0] = 1;
+        k.dst.b[1] = 2;
+        k.dst.b[2] = 3;
+        k.dst.b[3] = 4;
+    }
+    k.sport = sport;
+    k.dport = dport;
+    k.proto = 17;
+    tt_dialer.clear(&g_tts[i]);
+    if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 1)) return -1;
+    struct xc_ref r = { &t->n, 0, 0 };
+    return tt_mux.attach(&t->n, &g_tts[i], (uint16_t)i, &r);
+}
+
+static size_t ttd_sframe(unsigned char *o, uint16_t sport, uint16_t dport, const void *pay, size_t n, uint32_t len) {
+    if (!len) len = (uint32_t)(36 + n);
+    o[0] = (unsigned char)(len >> 24);
+    o[1] = (unsigned char)(len >> 16);
+    o[2] = (unsigned char)(len >> 8);
+    o[3] = (unsigned char)len;
+    memset(o + 4, 0, 36);
+    o[16] = 1;
+    o[17] = 2;
+    o[18] = 3;
+    o[19] = 4;
+    o[20] = (unsigned char)(sport >> 8);
+    o[21] = (unsigned char)sport;
+    o[34] = 203;
+    o[35] = 0;
+    o[36] = 113;
+    o[37] = 9;
+    o[38] = (unsigned char)(dport >> 8);
+    o[39] = (unsigned char)dport;
+    if (n) memcpy(o + 40, pay, n);
+    return 40 + n;
+}
+
+static char g_ttgot[8192];
+static size_t g_ttgot_n;
+
+static int ttd_emit(void *arg, const unsigned char *p, size_t n) {
+    (void)arg;
+    if (n > sizeof g_ttgot) return -1;
+    memcpy(g_ttgot, p, n);
+    g_ttgot_n = n;
+    return 0;
+}
+
+static int ttd_uread(int i, char *out, size_t cap) {
+    unsigned char b[64];
+    const unsigned char *at = NULL;
+    size_t got = 0;
+    int rc = tt_dialer.read(&g_tts[i], b, sizeof b, &at, &got);
+    if (rc) return -1;
+    if (!got && !g_tts[i].qh) return 0;
+    g_ttgot_n = 0;
+    tt_dialer.deliver(NULL, &g_tts[i], 1, at, got, ttd_emit, NULL);
+    snprintf(out, cap, "%.*s", (int)g_ttgot_n, g_ttgot);
+    return 1;
+}
+
+static void t_ttdu_frames(void) {
+    struct ttd t;
+    ttd_node(&t);
+    check("ttdu: a UDP flow waits for its session", XA_WAIT, ttd_uflow(&t, 1, 5000, 0, 53));
+    ttd_dial(&t);
+    check("ttdu: woken with 0 when the session comes up", 0, wake_rc(1, XW_DONE));
+    tt_mux.pass(t.now, MUXP_LATE);
+    size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    struct hfl h;
+    check("ttdu: the _udp2 request decodes", 0, ttd_headers(n, 1, &h));
+    check_str("ttdu: :authority _udp2", ":authority: _udp2", h.f[1]);
+    check_str("ttdu: user-agent Linux _udp2", "user-agent: Linux _udp2", h.f[2]);
+    check_str("ttdu: credentials", "proxy-authorization: Basic dTpw", h.f[3]);
+    unsigned char fb[256];
+    size_t fn = tt_dialer.dgram_frame(&t.n, &g_tts[1], (const unsigned char *)"hey", 3, fb, sizeof fb);
+    static const unsigned char want4[] = { 0, 0, 0, 58, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 203, 0, 113, 9, 0x13, 0x88,
+                                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 53, 18,
+                                           't', 'r', 'u', 's', 't', 't', 'u', 'n', 'n', 'e', 'l', '_', 'c', 'l', 'i', 'e',
+                                           'n', 't', 'h', 'e', 'y' };
+    check("ttdu: an IPv4 frame byte for byte", 1, fn == sizeof want4 && !memcmp(fb, want4, fn));
+    check("ttdu: a datagram goes out before any status", SEND_OK, tt_dialer.send(&t.n, &g_tts[1], NULL, 1, fb, fn));
+    tt_mux.pass(t.now, MUXP_LATE);
+    n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    struct fr_at d = frame_in(g_pb, n, FR_DATA, 1, 0);
+    check("ttdu: as DATA on _udp2", 1, d.found && d.len == fn && !memcmp(g_pb + d.body, fb, fn));
+    check("ttdu: a second flow is ready at once", XA_READY, ttd_uflow(&t, 2, 5001, 0, 53));
+    check("ttdu: a v6 flow too", XA_READY, ttd_uflow(&t, 3, 5002, 1, 53));
+    tt_mux.pass(t.now, MUXP_LATE);
+    n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    check("ttdu: on the same _udp2", 0, frame_in(g_pb, n, FR_HEADERS, 3, 0).found);
+    fn = tt_dialer.dgram_frame(&t.n, &g_tts[3], (const unsigned char *)"v6", 2, fb, sizeof fb);
+    static const unsigned char src6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 203, 0, 113, 9 };
+    static const unsigned char dst6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    check("ttdu: an IPv6 frame carries both addresses whole", 1,
+          fn == 41 + 18 + 2 && !memcmp(fb + 4, src6, 16) && !memcmp(fb + 22, dst6, 16));
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    unsigned char sf[9000];
+    size_t a = ttd_sframe(sf, 53, 5000, "ans1", 4, 0);
+    pw(t.pfd, FR_DATA, 0, 1, sf, 10);
+    pw(t.pfd, FR_DATA, 0, 1, sf + 10, 25);
+    pw(t.pfd, FR_DATA, 0, 1, sf + 35, (uint32_t)(a - 35));
+    size_t b = ttd_sframe(sf, 53, 5001, "ans2", 4, 0);
+    b += ttd_sframe(sf + b, 53, 5000, "ans3", 4, 0);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)b);
+    ttd_turn(&t);
+    char got[64] = "";
+    check("ttdu: a frame split over three DATA frames reaches its flow", 1, ttd_uread(1, got, sizeof got));
+    check_str("ttdu: whole", "ans1", got);
+    check("ttdu: two frames in one DATA frame", 1, ttd_uread(1, got, sizeof got));
+    check_str("ttdu: each to its flow", "ans3", got);
+    check("ttdu: the other flow's", 1, ttd_uread(2, got, sizeof got) == 1 && !strcmp(got, "ans2"));
+    size_t c = ttd_sframe(sf, 53, 5000, NULL, 0, 20);
+    c += ttd_sframe(sf + c, 53, 9999, "lost", 4, 0);
+    static unsigned char big[5000];
+    c += ttd_sframe(sf + c, 53, 5000, big, sizeof big, 0);
+    c += ttd_sframe(sf + c, 53, 5000, "after", 5, 0);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("ttdu: a short length, an unknown pair and a datagram over 4096 are dropped", 1,
+          ttd_uread(1, got, sizeof got) == 1 && !strcmp(got, "after") && !g_tts[1].qh);
+    ttd_done(&t);
+}
+
+static void t_ttdu_ports_and_queue(void) {
+    struct ttd t;
+    ttd_node(&t);
+    ttd_uflow(&t, 1, 6000, 0, 53);
+    ttd_dial(&t);
+    check("ttdu: the same port to the same destination", XA_READY, ttd_uflow(&t, 2, 6000, 0, 53));
+    unsigned char fb[128];
+    tt_dialer.dgram_frame(&t.n, &g_tts[2], (const unsigned char *)"x", 1, fb, sizeof fb);
+    check("ttdu: takes the next port", 6001, fb[20] << 8 | fb[21]);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    unsigned char sf[4096];
+    size_t a = ttd_sframe(sf, 53, 6001, "two", 3, 0);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)a);
+    ttd_turn(&t);
+    char got[16] = "";
+    check("ttdu: and the reply to it finds its flow", 1, ttd_uread(2, got, sizeof got) == 1 && !strcmp(got, "two"));
+    check("ttdu: not the other", 0, ttd_uread(1, got, sizeof got));
+    for (int i = 0; i < 70; i++) {
+        a = ttd_sframe(sf, 53, 6000, "q", 1, 0);
+        pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)a);
+    }
+    ttd_turn(&t);
+    check("ttdu: a flow queues at most 64 datagrams", 64, g_tts[1].qn);
+    tt_dialer.close(&g_tts[1]);
+    tt_dialer.close(&g_tts[2]);
+    tt_mux.pass(t.now, MUXP_LATE);
+    size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    check("ttdu: the last UDP flow gone, _udp2 is reset", 1, frame_in(g_pb, n, FR_RST_STREAM, 1, 0).found);
+    ttd_done(&t);
+}
+
+static void t_ttdu_refused_and_death(void) {
+    struct ttd t;
+    ttd_node(&t);
+    ttd_uflow(&t, 1, 7000, 0, 53);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    static const unsigned char st403[] = { 0x08, 0x03, '4', '0', '3' };
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, st403, sizeof st403);
+    ttd_turn(&t);
+    char got[16];
+    check("ttdu: a non-200 on _udp2 ends the UDP flows", -1, ttd_uread(1, got, sizeof got));
+    check_str("ttdu: as a refusal", "refused UDP", tt_dialer.why(&g_tts[1], g_tts[1].why_rc));
+    check("ttdu: not as a lost node", 0, tt_mux.cut(&g_tts[1]));
+    check("ttdu: the next UDP flow is ready", XA_READY, ttd_uflow(&t, 2, 7001, 0, 53));
+    tt_mux.pass(t.now, MUXP_LATE);
+    size_t n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    check("ttdu: on a new _udp2", 1, frame_in(g_pb, n, FR_HEADERS, 3, 0).found);
+    static const unsigned char st407[] = { 0x08, 0x03, '4', '0', '7' };
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 3, st407, sizeof st407);
+    ttd_turn(&t);
+    check("ttdu: 407 on _udp2 is authentication", TT_EAUTH, g_tts[2].why_rc);
+    check("ttdu: and reaches the node's health", TT_EAUTH, g_ttseen_rc);
+    ttd_done(&t);
+    ttd_node(&t);
+    ttd_uflow(&t, 1, 7100, 0, 53);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    close(t.pfd);
+    t.pfd = -1;
+    ttd_turn(&t);
+    check("ttdu: session death ends the UDP flows", -1, ttd_uread(1, got, sizeof got));
+    check("ttdu: as a lost node", 1, tt_mux.cut(&g_tts[1]));
+    ttd_done(&t);
+}
+
 static void t_ttd_dropped(void) {
     struct ttd t;
     ttd_node(&t);
@@ -5424,6 +5623,9 @@ int main(void) {
     t_ttd_goaway_and_udp();
     t_ttd_dropped();
     t_ttd_probe();
+    t_ttdu_frames();
+    t_ttdu_ports_and_queue();
+    t_ttdu_refused_and_death();
     t_seal_is_write();
     t_ramp_small_records();
     t_ramp_one_write();

@@ -15,6 +15,12 @@
 #define TT_WAIT_MS 10000
 #define TT_AUTH_MAX 768
 #define NO_LINK 0xFF
+#define TT_UOWNER 0xFFFE
+#define TT_UHDR 40u
+#define TT_UMAX ((65535u - 8) + 40 - 4)
+#define TT_QN 64
+#define TT_QBYTES (64u * 1024)
+#define TT_APP "trusttunnel_client"
 
 enum { S_NONE, S_OPEN, S_WAIT, S_STREAM, S_END };
 
@@ -22,13 +28,20 @@ static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
 static const struct h2m_conf TT_H2 = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 4194304 };
 
+struct tt_dg { struct tt_dg *next; uint16_t n; unsigned char d[]; };
+
 struct tl {
     struct xconn *x;
     const struct vless_node *node;
     struct tt_sess *head;
+    struct xs u;
     uint64_t used_ms;
-    uint32_t gen;
-    uint8_t used, dialing, watched, in, out, gone, auth;
+    uint32_t gen, uleft;
+    uint8_t used, dialing, watched, in, out, gone, auth, uh_n, ukeep;
+    unsigned char uh[TT_UHDR];
+    struct tt_sess *uto;
+    uint16_t upay_n;
+    unsigned char *upay;
 };
 
 static __thread struct tl g_l[MUX_TT_LINKS];
@@ -36,6 +49,12 @@ static __thread struct mux_host g_h;
 static __thread uint64_t g_now, g_tick;
 static __thread uint8_t g_ticked;
 static __thread char g_why[160];
+static unsigned char g_src4[16], g_src6[16];
+
+void tt_udp_source(uint32_t v4_be, const unsigned char v6[16]) {
+    memcpy(g_src4, &v4_be, 4);
+    memcpy(g_src6, v6, 16);
+}
 
 static unsigned idx(const struct tl *l) { return (unsigned)(l - g_l); }
 
@@ -84,6 +103,7 @@ static void link_free(struct tl *l) {
         s = n;
     }
     xconn_free(l->x);
+    free(l->upay);
     uint32_t gen = l->gen + 1;
     memset(l, 0, sizeof *l);
     l->gen = gen;
@@ -126,22 +146,28 @@ static size_t b64(const unsigned char *p, size_t n, char *o) {
     return k;
 }
 
-static int stream_open(struct xconn *x, const struct vless_node *node, struct tt_sess *s) {
-    char authority[sizeof s->host + 10], auth[TT_AUTH_MAX];
+static int fields_open(struct xconn *x, const struct vless_node *node, const char *authority, const char *ua,
+                       uint16_t owner, struct xs *out) {
+    char auth[TT_AUTH_MAX];
     const char *cred = node->auth ? node->auth : "";
     size_t cn = strlen(cred);
     if (cn > (sizeof auth - 7) / 4 * 3) return TT_EAUTH;
     memcpy(auth, "Basic ", 6);
     b64((const unsigned char *)cred, cn, auth + 6);
-    int v6 = strchr(s->host, ':') != NULL;
-    snprintf(authority, sizeof authority, "%s%s%s:%u", v6 ? "[" : "", s->host, v6 ? "]" : "", s->port);
     const struct h2_field f[4] = {
         { ":method", "CONNECT" },
         { ":authority", authority },
-        { "user-agent", "Linux trusttunnel_client" },
+        { "user-agent", ua },
         { "proxy-authorization", auth },
     };
-    return xs_open_fields(x, f, 4, s->owner, &s->s);
+    return xs_open_fields(x, f, 4, owner, out);
+}
+
+static int stream_open(struct xconn *x, const struct vless_node *node, struct tt_sess *s) {
+    char authority[sizeof s->host + 10];
+    int v6 = strchr(s->host, ':') != NULL;
+    snprintf(authority, sizeof authority, "%s%s%s:%u", v6 ? "[" : "", s->host, v6 ? "]" : "", s->port);
+    return fields_open(x, node, authority, "Linux " TT_APP, s->owner, &s->s);
 }
 
 static int open_stream(struct tl *l, struct tt_sess *s) {
@@ -153,10 +179,141 @@ static int open_stream(struct tl *l, struct tt_sess *s) {
     return rc;
 }
 
+static void q_drop(struct tt_sess *s) {
+    while (s->qh) {
+        struct tt_dg *d = s->qh;
+        s->qh = d->next;
+        free(d);
+    }
+    s->qt = NULL;
+    s->qn = 0;
+    s->qbytes = 0;
+}
+
+static void q_put(struct tt_sess *s, const unsigned char *d, size_t n) {
+    if (s->qn >= TT_QN || s->qbytes + n > TT_QBYTES) return;
+    struct tt_dg *g = malloc(sizeof *g + n);
+    if (!g) return;
+    g->next = NULL;
+    g->n = (uint16_t)n;
+    memcpy(g->d, d, n);
+    if (s->qt) s->qt->next = g;
+    else s->qh = g;
+    s->qt = g;
+    s->qn++;
+    s->qbytes += (uint32_t)n;
+    if (s->qn == 1) wake(s, XW_READ, 0);
+}
+
+static void udp_end(struct tl *l, int rc) {
+    for (struct tt_sess *s = l->head; s; s = s->next)
+        if (s->udp && s->st == S_STREAM && !s->uend) {
+            s->uend = 1;
+            s->why_rc = rc;
+            wake(s, XW_READ, 0);
+        }
+    if (l->u.x) xs_close(&l->u);
+    l->uh_n = 0;
+    l->uleft = 0;
+}
+
+static int udp_open(struct tl *l) {
+    if (l->u.x) return 0;
+    if (!l->upay && !(l->upay = malloc(UDP_DGRAM_MAX))) return TR_EIO;
+    l->uh_n = 0;
+    l->uleft = 0;
+    return fields_open(l->x, l->node, "_udp2", "Linux _udp2", TT_UOWNER, &l->u);
+}
+
+static void put_addr(unsigned char *o, const unsigned char *a, int v6) {
+    if (v6) memcpy(o, a, 16);
+    else {
+        memset(o, 0, 12);
+        memcpy(o + 12, a, 4);
+    }
+}
+
+static struct tt_sess *udp_flow(struct tl *l, const unsigned char *h) {
+    int v4 = 1;
+    for (int i = 0; i < 12; i++) v4 &= h[4 + i] == 0;
+    uint16_t sp = (uint16_t)(h[20] << 8 | h[21]), dp = (uint16_t)(h[38] << 8 | h[39]);
+    unsigned char me[16];
+    put_addr(me, v4 ? g_src4 : g_src6, !v4);
+    if (memcmp(h + 22, me, 16)) return NULL;
+    for (struct tt_sess *s = l->head; s; s = s->next) {
+        unsigned char a[16];
+        put_addr(a, s->dst, s->v6);
+        if (s->udp && s->st == S_STREAM && !s->uend && s->v6 == !v4 && s->port == sp && s->wport == dp &&
+            !memcmp(a, h + 4, 16))
+            return s;
+    }
+    return NULL;
+}
+
+static void udp_feed(struct tl *l, const unsigned char *p, size_t n) {
+    while (n) {
+        if (l->uh_n < TT_UHDR) {
+            size_t k = TT_UHDR - l->uh_n < n ? TT_UHDR - l->uh_n : n;
+            memcpy(l->uh + l->uh_n, p, k);
+            l->uh_n = (uint8_t)(l->uh_n + k);
+            p += k;
+            n -= k;
+            if (l->uh_n < TT_UHDR) return;
+            uint32_t len = (uint32_t)l->uh[0] << 24 | (uint32_t)l->uh[1] << 16 | (uint32_t)l->uh[2] << 8 | l->uh[3];
+            l->uleft = len >= TT_UHDR - 4 && len <= TT_UMAX ? len - (TT_UHDR - 4) : 0;
+            l->uto = len >= TT_UHDR - 4 && len <= TT_UMAX ? udp_flow(l, l->uh) : NULL;
+            l->ukeep = l->uto && l->uleft <= UDP_DGRAM_MAX;
+            l->upay_n = 0;
+            if (l->uleft) continue;
+            if (l->uto && l->ukeep && len == TT_UHDR - 4) q_put(l->uto, l->upay, 0);
+            l->uh_n = 0;
+            continue;
+        }
+        size_t k = l->uleft < n ? l->uleft : n;
+        if (l->ukeep) memcpy(l->upay + l->upay_n, p, k);
+        l->upay_n = (uint16_t)(l->upay_n + (l->ukeep ? k : 0));
+        l->uleft -= (uint32_t)k;
+        p += k;
+        n -= k;
+        if (l->uleft) continue;
+        if (l->ukeep && l->uto) q_put(l->uto, l->upay, l->upay_n);
+        l->uh_n = 0;
+    }
+}
+
+static void udp_drain(struct tl *l) {
+    if (!l->u.x) return;
+    unsigned char b[XC_CHUNK];
+    for (;;) {
+        size_t got = 0;
+        int rc = xs_read(&l->u, b, sizeof b, &got);
+        if (got) udp_feed(l, b, got);
+        int st = xs_status(&l->u);
+        if (rc || (st && st != 200)) {
+            udp_end(l, l->auth ? TT_EAUTH : st && st != 200 ? TT_EUDP : rc);
+            return;
+        }
+        if (!got) return;
+    }
+}
+
+static int udp_go(struct tl *l, struct tt_sess *s) {
+    int rc = udp_open(l);
+    if (rc) return rc;
+    s->st = S_STREAM;
+    l->used_ms = g_now;
+    return 0;
+}
+
 static void serve(struct tl *l) {
     for (struct tt_sess *s = l->head; s && usable(l);) {
         struct tt_sess *n = s->next;
-        if (s->st == S_WAIT) {
+        if (s->st == S_WAIT && s->udp) {
+            int rc = udp_go(l, s);
+            if (rc == H2_EFULL) return;
+            if (rc) end_wait(l, s, rc);
+            else wake(s, XW_DONE, 0);
+        } else if (s->st == S_WAIT) {
             int rc = open_stream(l, s);
             if (rc == H2_EFULL) return;
             if (rc) end_wait(l, s, rc);
@@ -168,13 +325,14 @@ static void serve(struct tl *l) {
 static void link_dead(struct tl *l, int rc) {
     unwatch(l);
     fail_waiting(l, rc);
+    udp_end(l, rc);
     l->gone = 1;
     link_check(l);
 }
 
 static void auth_check(struct tl *l) {
     if (l->auth) return;
-    int bad = l->x->goaway_code == 0x64;
+    int bad = l->x->goaway_code == 0x64 || (l->u.x && xs_status(&l->u) == 407);
     for (struct tt_sess *s = l->head; s && !bad; s = s->next)
         bad = s->st == S_STREAM && s->s.x && xs_status(&s->s) == 407;
     if (!bad) return;
@@ -191,6 +349,7 @@ static void after(struct tl *l) {
         return;
     }
     if (x->state != XC_LIVE) return;
+    udp_drain(l);
     if (x->retired || x->h2.goaway) {
         fail_waiting(l, l->auth ? TT_EAUTH : XC_EGOAWAY);
         l->gone = 1;
@@ -258,9 +417,20 @@ static struct tl *link_new(const struct vless_node *n, const struct xc_ref *ref)
     return l;
 }
 
+static void wport_pick(struct tl *l, struct tt_sess *s) {
+    s->wport = s->sport;
+    for (unsigned tries = 0; tries < 65536; tries++) {
+        int clash = 0;
+        for (struct tt_sess *o = l->head; o && !clash; o = o->next)
+            clash = o != s && o->udp && o->v6 == s->v6 && o->port == s->port && o->wport == s->wport &&
+                    !memcmp(o->dst, s->dst, 16);
+        if (!clash) return;
+        s->wport = (uint16_t)(s->wport + 1 ? s->wport + 1 : 1);
+    }
+}
+
 static int m_attach(const void *ctx, void *sess, uint16_t owner, const struct xc_ref *ref) {
     struct tt_sess *s = sess;
-    if (s->udp) return TT_EUDP;
     s->owner = owner;
     s->until = g_now + (g_h.wait_ms ? g_h.wait_ms : TT_WAIT_MS);
     struct tl *l = find(ctx);
@@ -268,7 +438,9 @@ static int m_attach(const void *ctx, void *sess, uint16_t owner, const struct xc
     if (!l) return TT_ELINKS;
     list_add(l, s);
     s->st = S_WAIT;
+    if (s->udp) wport_pick(l, s);
     if (usable(l)) serve(l);
+    if (s->udp && s->st == S_STREAM) return XA_READY;
     return s->st == S_END ? s->why_rc : XA_WAIT;
 }
 
@@ -383,8 +555,8 @@ static int m_pass(uint64_t now, int phase) {
 
 static int m_cut(const void *sess) {
     const struct tt_sess *s = sess;
-    int e = s->st == S_STREAM && s->s.x ? xs_end(&s->s) : s->st == S_END ? s->why_rc : 0;
-    if (!e || e == H2_ERESET || e == H2_ESTATUS) return 0;
+    int e = s->udp ? (s->uend ? s->why_rc : 0) : s->st == S_STREAM && s->s.x ? xs_end(&s->s) : s->st == S_END ? s->why_rc : 0;
+    if (!e || e == H2_ERESET || e == H2_ESTATUS || e == TT_EUDP) return 0;
     return e == XC_EGOAWAY || e == XC_EREFUSED ? 2 : 1;
 }
 
@@ -422,7 +594,7 @@ static const char *d_strerror(int rc) {
     switch (rc) {
     case TT_EAUTH: return "authentication or connection limit (the node answered 407)";
     case TT_ELINKS: return "no room for another TrustTunnel session on this loop";
-    case TT_EUDP: return "TrustTunnel carries no UDP yet";
+    case TT_EUDP: return "the node refused UDP";
     case TT_ETIME: return "the node did not answer the CONNECT in time";
     case XC_EGOAWAY: return "the node closed the session";
     case H2_ESTATUS: return "the node refused the CONNECT";
@@ -459,8 +631,12 @@ static void d_close(void *sess) {
     struct tt_sess *s = sess;
     struct tl *l = link_of(s);
     if (s->s.x) xs_close(&s->s);
+    q_drop(s);
     if (l) {
         list_del(l, s);
+        int udp = 0;
+        for (struct tt_sess *o = l->head; o && !udp; o = o->next) udp = o->udp;
+        if (!udp && l->u.x) udp_end(l, 0);
         link_check(l);
     }
     s->li = NO_LINK;
@@ -481,6 +657,7 @@ static int d_fd(const void *sess) {
 
 static int d_has_data(const void *sess) {
     const struct tt_sess *s = sess;
+    if (s->udp) return s->qh || s->uend;
     return s->fin || (s->st == S_STREAM && s->s.x && xs_ready(&s->s));
 }
 
@@ -488,7 +665,10 @@ static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, in
     (void)ctx;
     struct tt_sess *s = sess;
     d_clear(s);
-    if (udp) return -1;
+    s->udp = (uint8_t)(udp != 0);
+    s->v6 = k->v6;
+    memcpy(s->dst, k->dst.b, 16);
+    s->sport = k->sport;
     s->st = S_OPEN;
     s->port = k->dport;
     return inet_ntop(k->v6 ? AF_INET6 : AF_INET, k->dst.b, s->host, sizeof s->host) ? 0 : -1;
@@ -506,7 +686,13 @@ static int d_send(const void *ctx, void *sess, const struct flow_key *k, int udp
     (void)ctx;
     (void)k;
     struct tt_sess *s = sess;
-    if (udp || s->fin || s->st != S_STREAM || !s->s.x) return SEND_FATAL;
+    if (udp) {
+        struct tl *l = link_of(s);
+        if (!l || s->st != S_STREAM || s->uend || !l->u.x) return SEND_FATAL;
+        int rc = xs_send(&l->u, d, n, 0);
+        return rc == 0 ? SEND_OK : rc == H2_EWINDOW ? SEND_AGAIN : SEND_FATAL;
+    }
+    if (s->fin || s->st != S_STREAM || !s->s.x) return SEND_FATAL;
     if (!n) return SEND_OK;
     int rc = xs_send(&s->s, d, n, 0);
     return rc == 0 ? SEND_OK : rc == H2_EWINDOW ? SEND_AGAIN : SEND_FATAL;
@@ -521,6 +707,7 @@ static long d_room(const void *ctx, void *sess) {
 static int d_finish(const void *ctx, void *sess) {
     (void)ctx;
     struct tt_sess *s = sess;
+    if (s->udp) return SEND_OK;
     if (s->st == S_STREAM && s->s.x) xs_close_code(&s->s, 0);
     s->fin = 1;
     return SEND_OK;
@@ -529,18 +716,36 @@ static int d_finish(const void *ctx, void *sess) {
 static size_t d_frame(const void *ctx, const void *sess, const unsigned char *p, size_t n, unsigned char *out,
                       size_t cap) {
     (void)ctx;
-    (void)sess;
-    (void)p;
-    (void)n;
-    (void)out;
-    (void)cap;
-    return 0;
+    const struct tt_sess *s = sess;
+    size_t an = sizeof TT_APP - 1, fn = TT_UHDR + 1 + an + n;
+    if (fn > cap || n > UDP_DGRAM_MAX) return 0;
+    uint32_t len = (uint32_t)(fn - 4);
+    out[0] = (unsigned char)(len >> 24);
+    out[1] = (unsigned char)(len >> 16);
+    out[2] = (unsigned char)(len >> 8);
+    out[3] = (unsigned char)len;
+    put_addr(out + 4, s->v6 ? g_src6 : g_src4, s->v6);
+    out[20] = (unsigned char)(s->wport >> 8);
+    out[21] = (unsigned char)s->wport;
+    put_addr(out + 22, s->dst, s->v6);
+    out[38] = (unsigned char)(s->port >> 8);
+    out[39] = (unsigned char)s->port;
+    out[40] = (unsigned char)an;
+    memcpy(out + 41, TT_APP, an);
+    if (n) memcpy(out + 41 + an, p, n);
+    return fn;
 }
 
 static int d_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data, size_t *got) {
     struct tt_sess *s = sess;
     *data = buf;
     *got = 0;
+    if (s->udp) {
+        if (!s->qh) return s->uend || s->st != S_STREAM ? 1 : 0;
+        *data = s->qh->d;
+        *got = s->qh->n;
+        return 0;
+    }
     if (s->fin || s->st != S_STREAM || !s->s.x) return 1;
     int rc = xs_read(&s->s, buf, cap, got);
     return *got ? 0 : rc ? 1 : 0;
@@ -549,9 +754,17 @@ static int d_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
 static int d_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n, dialer_emit_fn emit,
                      void *arg) {
     (void)ctx;
-    (void)sess;
-    (void)udp;
-    return n && emit(arg, d, n) ? -1 : 0;
+    struct tt_sess *s = sess;
+    if (!udp) return n && emit(arg, d, n) ? -1 : 0;
+    if (!s->qh) return 0;
+    int rc = emit(arg, d, n) ? -1 : 0;
+    struct tt_dg *g = s->qh;
+    s->qh = g->next;
+    if (!s->qh) s->qt = NULL;
+    s->qn--;
+    s->qbytes -= g->n;
+    free(g);
+    return rc;
 }
 
 const struct dialer_mux tt_mux = {
@@ -561,7 +774,7 @@ const struct dialer_mux tt_mux = {
 
 const struct dialer_ops tt_dialer = {
     .name = "trusttunnel",
-    .caps = DC_REACH | DC_NO_UDP,
+    .caps = DC_REACH,
     .sess_size = sizeof(struct tt_sess),
     .peer = d_peer,
     .describe = d_describe,

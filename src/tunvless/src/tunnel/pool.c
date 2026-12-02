@@ -40,7 +40,6 @@
  *     the same way.
  */
 #define _GNU_SOURCE
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -211,17 +210,11 @@ static int pl_fits(const struct pl_slot *sl, int v6) {
 /* The slot for a new connection. Under the lock. -1 — no slot has a node. With no live slot, a
  * dead one that has a node: the connection fails fast (RST). An IPv6 connection takes only a live
  * slot whose node carries IPv6, and no dead one: -1 without such a slot. */
-static uint8_t pl_kind_of(const void *node);
-
-static int pl_udp_bars(const struct pl_slot *sl, int udp) {
-    return udp && (g_pl.in[pl_kind_of(pl_node(sl->node))]->caps & DC_NO_UDP);
-}
-
 static int pl_pick(const struct flow_key *k) {
-    int v6 = k && k->v6, udp = k && k->proto == IPPROTO_UDP;
+    int v6 = k && k->v6;
     int live[64], nl = 0, any = -1;
     for (int i = 0; i < g_pl.n; i++) {
-        if (g_pl.slot[i].node < 0 || pl_udp_bars(&g_pl.slot[i], udp)) continue;
+        if (g_pl.slot[i].node < 0) continue;
         if (any < 0 && !v6) any = i;
         if (pl_fits(&g_pl.slot[i], v6) && nl < (int)(sizeof live / sizeof live[0])) live[nl++] = i;
     }
@@ -237,8 +230,7 @@ static int pl_pick(const struct flow_key *k) {
     }
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     for (int d = 0; d < g_pl.n; d++)
-        if (pl_fits(&g_pl.slot[(at + d) % g_pl.n], v6) && !pl_udp_bars(&g_pl.slot[(at + d) % g_pl.n], udp))
-            return (at + d) % g_pl.n;
+        if (pl_fits(&g_pl.slot[(at + d) % g_pl.n], v6)) return (at + d) % g_pl.n;
     return any;
 }
 
