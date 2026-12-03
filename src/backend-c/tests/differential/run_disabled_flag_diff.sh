@@ -121,6 +121,12 @@ fi
 
 fresh
 init start
+# The loop claims its pid file from the background: give it a moment.
+n=0
+while [ ! -e "$INIT/startup_loop.pid" ] && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n + 1))
+done
 if [ -e "$INIT/startup_loop.pid" ]; then
     touch "$FLAG"
     kill "$(cat "$WORK/fircd.pid")"
