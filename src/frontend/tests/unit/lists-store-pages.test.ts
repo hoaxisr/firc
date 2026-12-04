@@ -1397,3 +1397,191 @@ describe("two lists of one group with a rule id in common", () => {
     }
   });
 });
+
+describe("the switch over all of a list's rules", () => {
+  const full = (id: string, q = "") =>
+    `/groups/${id}/lists/${LID}/rules?offset=0&limit=500${q ? `&q=${q}` : ""}`;
+  const offPage = (rules: ListRule[]) => rules.filter((r) => Number(r.id.slice(4)) >= 50);
+
+  // Catches the switch reading only the shown page, or a click missing the rules off that page.
+  it("reads every rule, then turns them all off and on as edits for the next Save", async () => {
+    const id = "f0110001";
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: rulesPage(0, 50),
+      [full(id)]: rulesPage(0, 500),
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, 120)]);
+      await store.lists.loadRules(id, LID, 0);
+      assert.deepStrictEqual(store.lists.listSwitchState(id, LID), {
+        state: "none",
+        reason: "loading",
+      });
+      await store.lists.ensureFullList(id, LID, "sig-1");
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "on");
+
+      store.lists.pageState[K(id)].rules[3].enable = false;
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "mixed");
+
+      assert.strictEqual(store.lists.setListEnabled(id, LID, false), true);
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "off");
+      const edits = store.lists.ruleEdits(id, LID);
+      assert.strictEqual(edits.length, 120);
+      assert.ok(edits.every((e) => e.enable === false));
+      assert.ok(store.lists.pageState[K(id)].rules.every((r) => !r.enable));
+
+      store.lists.setListEnabled(id, LID, true);
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "on");
+      assert.deepStrictEqual(store.lists.ruleEdits(id, LID), []);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // Catches an off-page edit lost on paging, or the saved state read from the old server values.
+  it("edits off the page survive paging, and a Save makes them the new state", async () => {
+    const id = "f0110002";
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: rulesPage(0, 50),
+      [`/groups/${id}/lists/${LID}/rules?offset=50&limit=50`]: rulesPage(50, 50),
+      [full(id)]: rulesPage(0, 500),
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, 120)]);
+      await store.lists.loadRules(id, LID, 0);
+      await store.lists.ensureFullList(id, LID, "sig-1");
+      store.lists.setListEnabled(id, LID, false);
+      await store.lists.loadRules(id, LID, 50);
+      assert.ok(store.lists.pageState[K(id)].rules.every((r) => !r.enable));
+      assert.strictEqual(store.lists.ruleEdits(id, LID).length, 120);
+      assert.strictEqual(offPage(ALL_RULES).length, 70, "fixture");
+
+      store.lists.acknowledgeAllSaved();
+      assert.deepStrictEqual(store.lists.ruleEdits(id, LID), []);
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "off");
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // Catches a huge list read page by page into the browser, or a click that edits it anyway.
+  it("a list over the limit is not read and its switch stays off-limits", async () => {
+    const id = "f0110003";
+    const stub = installFetchStub({});
+    try {
+      const { LIST_SWITCH_MAX } = await import("../../src/modules/groups/lists.svelte");
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, LIST_SWITCH_MAX + 1)]);
+      await store.lists.ensureFullList(id, LID, "sig-1");
+      assert.deepStrictEqual(store.lists.listSwitchState(id, LID), {
+        state: "none",
+        reason: "too-many",
+      });
+      assert.strictEqual(store.lists.setListEnabled(id, LID, false), false);
+      assert.deepStrictEqual(stub.calls, []);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // Catches the switch under a search turning off rules the search hides.
+  it("under a search it reads and switches only the matches", async () => {
+    const id = "f0110004";
+    const stub = installFetchStub({
+      [full(id, "11")]: rulesPage(0, 500, "11"),
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, 120)]);
+      store.searchValue = "11";
+      await store.lists.ensureFullList(id, LID, "sig-q");
+      store.lists.setListEnabled(id, LID, false);
+      const edits = store.lists.ruleEdits(id, LID);
+      const matches = ALL_RULES.filter((r) => r.rule.includes("11"));
+      assert.deepStrictEqual(edits.map((e) => e.id).sort(), matches.map((r) => r.id).sort());
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // Catches a stale read kept after the list changed (a sync, a new url, a new search).
+  it("a new signature reads the list again, the same one does not", async () => {
+    const id = "f0110005";
+    let reads = 0;
+    const stub = installFetchStub({
+      [full(id)]: () => {
+        reads++;
+        return rulesPage(0, 500);
+      },
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, 120)]);
+      await store.lists.ensureFullList(id, LID, "a");
+      await store.lists.ensureFullList(id, LID, "a");
+      assert.strictEqual(reads, 1);
+      await store.lists.ensureFullList(id, LID, "b");
+      assert.strictEqual(reads, 2);
+    } finally {
+      stub.restore();
+    }
+  });
+  // Catches a list that fits on its page costing a second request, or its switch missing the page edits.
+  it("a list that fits on one page is switched there, with no request of its own", async () => {
+    const id = "f0110006";
+    const small = makeRules(30);
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: {
+        total: 30,
+        matched: 30,
+        offset: 0,
+        rules: small,
+      },
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id, 30)]);
+      await store.lists.loadRules(id, LID, 0);
+      await store.lists.ensureFullList(id, LID, "sig-1");
+      assert.strictEqual(stub.calls.length, 1);
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "on");
+      store.lists.pageState[K(id)].rules[0].enable = false;
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "mixed");
+      store.lists.setListEnabled(id, LID, false);
+      assert.strictEqual(store.lists.listSwitchState(id, LID).state, "off");
+      assert.strictEqual(store.lists.ruleEdits(id, LID).length, 30);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // Catches a failed read retried on every render, or a failure that never reaches the switch.
+  it("a failed read is not retried under the same signature and says so", async () => {
+    const id = "f0110007";
+    let reads = 0;
+    const stub = installFetchStub({
+      [full(id)]: () => {
+        reads++;
+        throw new Error("boom");
+      },
+    });
+    try {
+      await withWindowStub(async (toasts) => {
+        const store = new GroupsStore();
+        seed(store, [makeGroup(id, 120)]);
+        await store.lists.ensureFullList(id, LID, "a");
+        await store.lists.ensureFullList(id, LID, "a");
+        assert.strictEqual(reads, 1);
+        assert.deepStrictEqual(store.lists.listSwitchState(id, LID), {
+          state: "none",
+          reason: "failed",
+        });
+        assert.deepStrictEqual(toasts, []);
+      });
+    } finally {
+      stub.restore();
+    }
+  });
+});

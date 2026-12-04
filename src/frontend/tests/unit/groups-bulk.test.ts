@@ -382,6 +382,52 @@ describe("GroupsStore bulk actions", () => {
     );
   });
 
+  // Catches the rubber band keeping ids of deleted groups, losing page order, or moving the anchor unasked.
+  it("the rubber band sets the selection in page order and moves the anchor only when told", () => {
+    const store = seeded(["a", "b", "c", "d"].map((id) => makeGroup(id)));
+    store.toggleSelected("b");
+    store.setSelection(["d", "gone", "a"]);
+    assert.deepStrictEqual(store.selection, ["a", "d"]);
+    assert.strictEqual(store.anchorId, "b");
+    store.setSelection(store.selection, "d");
+    assert.strictEqual(store.anchorId, "d");
+    store.selectRange("b", true);
+    assert.deepStrictEqual(store.selection, ["a", "b", "c", "d"]);
+    assert.strictEqual(store.canSave, false);
+  });
+
+  // Catches the switch over a group's rules missing a rule, touching hidden rules or another group, or not being an edit.
+  it("turns a group's rules on or off together, or only the ones a search shows", () => {
+    const group = makeGroup("a");
+    group.rules = [
+      { id: "r1", enable: true, rule: "one.example.com", type: "domain" },
+      { id: "r2", enable: false, rule: "two.example.com", type: "domain" },
+      { id: "r3", enable: false, rule: "three.example.com", type: "domain" },
+    ];
+    const store = seeded([group, makeGroup("b")]);
+    store.setRulesEnabled(0, null, true);
+    assert.deepStrictEqual(
+      store.data[0].rules.map((r) => r.enable),
+      [true, true, true],
+    );
+    assert.strictEqual(store.canSave, true);
+    store.setRulesEnabled(0, [0, 2], false);
+    assert.deepStrictEqual(
+      store.data[0].rules.map((r) => r.enable),
+      [false, true, false],
+    );
+    assert.deepStrictEqual(
+      store.data[1].rules.map((r) => r.enable),
+      [true],
+    );
+    store.setRulesEnabled(9, null, false);
+    store.setRulesEnabled(0, [0, 7], true);
+    assert.deepStrictEqual(
+      store.data[0].rules.map((r) => r.enable),
+      [true, true, false],
+    );
+  });
+
   // Catches bulk devices skipping a selected group, touching another, or bypassing the tracker.
   it("sets the devices of every selected group as an edit", () => {
     const store = seeded([makeGroup("a"), makeGroup("b"), makeGroup("c")]);

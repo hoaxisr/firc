@@ -490,6 +490,28 @@ export class GroupsStore {
     this.anchorId = null;
   }
 
+  /* The rubber band hands over the whole selection; the anchor moves only when it names a group. */
+  setSelection(ids: readonly string[], anchor?: string | null) {
+    this.selectedIds = selectedInOrder(ids, this.data);
+    if (anchor !== undefined) this.anchorId = anchor;
+  }
+
+  /* `indices` are the rules the three-position switch covers: every rule, or the ones a search shows. */
+  setRulesEnabled(group_index: number, indices: readonly number[] | null, enable: boolean) {
+    const group = this.data[group_index];
+    if (!group) return;
+    let changed = false;
+    const each = indices ?? group.rules.map((_, i) => i);
+    for (const i of each) {
+      const rule = group.rules[i];
+      if (rule && rule.enable !== enable) {
+        rule.enable = enable;
+        changed = true;
+      }
+    }
+    if (changed) this.markDataRevision();
+  }
+
   async selectAll() {
     if (this.searchActive) await this.#searchSettled();
     this.selectedIds = selectableIds(this.data, this.searchActive, this.visibilityMap);

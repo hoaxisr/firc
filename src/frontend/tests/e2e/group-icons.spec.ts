@@ -216,10 +216,12 @@ for (const [label, width] of [
       .locator(".group-header")
       .evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)));
     expect(new Set(heights).size).toBe(1);
+    /* The desk card keeps the name in .group-name-wrap; the phone card in .m-name on its top row. */
     const order = await page
-      .locator(".group-left")
+      .locator(".group-left, .m-top")
       .first()
       .evaluate((left) => Array.from(left.children).map((el) => el.className.split(" ")[0]));
-    expect(order.indexOf("group-icon")).toBe(order.indexOf("group-name-wrap") - 1);
+    const nameSlot = order.includes("group-name-wrap") ? "group-name-wrap" : "m-name";
+    expect(order.indexOf("group-icon")).toBe(order.indexOf(nameSlot) - 1);
   });
 }
