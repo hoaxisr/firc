@@ -12,7 +12,6 @@
   import type { Group, GroupList } from "../../../types";
   import { listName } from "../list-name";
 
-  /* `short`: the phone card, one tight line; `tail` goes at the end of that line. */
   type Props = { group: Group; list: GroupList; short?: boolean; tail?: Snippet };
   let { group, list, short = false, tail }: Props = $props();
 
@@ -286,14 +285,12 @@
     padding: 0.15rem;
   }
 
-  /* Phone card: no left offset, tighter gaps; the separator dots sit closer. */
   .list-header.short {
     margin-left: 0;
     gap: 0.15rem;
     font-size: 0.78rem;
   }
 
-  /* Clip only sideways: the interval select reaches above and below its line to be 32px to tap. */
   .list-header.short,
   .list-header.short .update-line {
     overflow-x: clip;

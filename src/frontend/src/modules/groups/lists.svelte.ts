@@ -73,7 +73,6 @@ export type RuleEdit = { id: string; type?: string; enable?: boolean };
 
 type PagePayload = { total: number; matched: number; offset: number; rules: ListRule[] };
 
-/* Every rule of a list (or of its search matches), read so one switch can turn them all on or off. */
 type FullList = {
   sig: string;
   loading: boolean;
@@ -82,7 +81,6 @@ type FullList = {
   rules: { id: string; type: string; enable: boolean }[];
 };
 
-/* The daemon has no "all rules of a list" edit: each rule is a PATCH entry and an edit in groups.yaml. */
 export const LIST_SWITCH_MAX = 10000;
 const FULL_PAGE = 500;
 
@@ -109,7 +107,6 @@ export class ListsController {
 
   fullLists = $state<Record<string, FullList>>({});
 
-  /* pendingEdits is a plain Map; this tells the switch's derived state that it moved. */
   editsVersion = $state(0);
 
   #fullSeq = new Map<string, number>();
@@ -216,7 +213,6 @@ export class ListsController {
   }
 
   get hasPendingEdits(): boolean {
-    /* Save reads this reactively: edits off the shown page live only in the plain pendingEdits Map. */
     void this.editsVersion;
     for (const key of this.#editedKeys()) {
       if (this.ruleEdits(groupOfKey(key), listOfKey(key)).length > 0) return true;
@@ -531,7 +527,6 @@ export class ListsController {
     return Array.from(merged.entries()).map(([id, edit]) => ({ id, ...edit }));
   }
 
-  /* What the list would be after a Save: the shown page first, then pending edits, then the server. */
   #effective(key: string, rule: { id: string; type: string; enable: boolean }) {
     const shown = this.pageState[key]?.rules.find((item) => item.id === rule.id);
     if (shown) return { type: shown.type, enable: shown.enable };
@@ -539,13 +534,10 @@ export class ListsController {
     return { type: edit?.type ?? rule.type, enable: edit?.enable ?? rule.enable };
   }
 
-  /* A list that fits on one page is switched on that page: no request beyond the page itself. */
   #fitsOnePage(groupId: string, listId: string): boolean {
     return (this.#list(groupId, listId)?.rulesTotal ?? 0) <= this.pageSize;
   }
 
-  /* `sig` names what the full read stands for (url, last fetch, size, search): a new one reads again.
-     A failed read is not retried under the same sig: the switch says so instead. */
   async ensureFullList(groupId: string, listId: string, sig: string): Promise<void> {
     const list = this.#list(groupId, listId);
     if (!list || !this.#isSaved(groupId, listId) || this.#fitsOnePage(groupId, listId)) return;
@@ -623,7 +615,6 @@ export class ListsController {
     };
   }
 
-  /* Turns every rule the full read holds on or off, as edits the next Save sends. */
   setListEnabled(groupId: string, listId: string, enable: boolean): boolean {
     const key = listKey(groupId, listId);
     if (this.#fitsOnePage(groupId, listId)) {

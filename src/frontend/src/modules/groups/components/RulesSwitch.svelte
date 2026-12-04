@@ -10,7 +10,6 @@
   let { state, label, onclick }: Props = $props();
 </script>
 
-<!-- A three-position switch: red all off, green all on, orange in the middle when the rules differ. -->
 <button
   type="button"
   role="checkbox"

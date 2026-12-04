@@ -41,7 +41,6 @@ const ORANGE = "rgb(253, 151, 31)";
 test.describe("The switch over all of a group's rules", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  // Catches a mixed group shown as on, a click from the middle turning rules off, or colours swapped.
   test("orange when mixed, green when all on, red when all off; the rows follow", async ({
     page,
   }) => {
@@ -73,7 +72,6 @@ test.describe("The switch over all of a group's rules", () => {
     expect(saved[1].rules.map((r: { enable: boolean }) => r.enable)).toEqual([true]);
   });
 
-  // Catches the switch turning on rules the search hides.
   test("under a search it covers only the rules shown", async ({ page }) => {
     await openGroups(page, groups());
     await expand(page);
@@ -92,7 +90,6 @@ test.describe("The switch over all of a group's rules", () => {
   });
 
   for (const width of [1440, 900, 390]) {
-    // Catches the header switch drifting off the column of the rules' switches.
     test(`sits right above the rules' switches at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await openGroups(page, groups());
@@ -147,7 +144,6 @@ const listSwitches = (page: Page) => panel(page).locator(".list-rule [data-switc
 test.describe("The switch over all of a list's rules", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  // Catches the list switch missing, touching the group's own rules, or its edits never reaching the daemon.
   test("a second switch covers only the list's rules and its edits are sent on Save", async ({
     page,
   }) => {
@@ -180,7 +176,6 @@ test.describe("The switch over all of a list's rules", () => {
     ]);
   });
 
-  // Catches the header switch off the column of the list rows' switches.
   for (const width of [1440, 390]) {
     test(`sits right above the list rules' switches at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
@@ -194,7 +189,6 @@ test.describe("The switch over all of a list's rules", () => {
     });
   }
 
-  // Catches a huge list read into the page whole, or a switch that pretends to work on it.
   test("a list too large to switch at once shows the switch disabled", async ({ page }) => {
     await withList(page, 20000);
     await panel(page).locator("[data-collapsible-trigger]").click();
@@ -206,7 +200,6 @@ test.describe("The switch over all of a list's rules", () => {
 test.describe("The list switch on a list longer than a page", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  // Catches Save staying inactive when every edit the switch makes is off the shown page.
   test("edits only off the shown page still enable Save and reach the daemon", async ({ page }) => {
     const OFF = new Set([70, 101, 118]);
     const rules = Array.from({ length: 120 }, (_, i) => ({

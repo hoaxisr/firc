@@ -216,7 +216,6 @@ for (const [label, width] of [
       .locator(".group-header")
       .evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)));
     expect(new Set(heights).size).toBe(1);
-    /* The desk card keeps the name in .group-name-wrap; the phone card in .m-name on its top row. */
     const order = await page
       .locator(".group-left, .m-top")
       .first()

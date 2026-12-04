@@ -1403,7 +1403,6 @@ describe("the switch over all of a list's rules", () => {
     `/groups/${id}/lists/${LID}/rules?offset=0&limit=500${q ? `&q=${q}` : ""}`;
   const offPage = (rules: ListRule[]) => rules.filter((r) => Number(r.id.slice(4)) >= 50);
 
-  // Catches the switch reading only the shown page, or a click missing the rules off that page.
   it("reads every rule, then turns them all off and on as edits for the next Save", async () => {
     const id = "f0110001";
     const stub = installFetchStub({
@@ -1439,7 +1438,6 @@ describe("the switch over all of a list's rules", () => {
     }
   });
 
-  // Catches an off-page edit lost on paging, or the saved state read from the old server values.
   it("edits off the page survive paging, and a Save makes them the new state", async () => {
     const id = "f0110002";
     const stub = installFetchStub({
@@ -1466,7 +1464,6 @@ describe("the switch over all of a list's rules", () => {
     }
   });
 
-  // Catches a huge list read page by page into the browser, or a click that edits it anyway.
   it("a list over the limit is not read and its switch stays off-limits", async () => {
     const id = "f0110003";
     const stub = installFetchStub({});
@@ -1486,7 +1483,6 @@ describe("the switch over all of a list's rules", () => {
     }
   });
 
-  // Catches the switch under a search turning off rules the search hides.
   it("under a search it reads and switches only the matches", async () => {
     const id = "f0110004";
     const stub = installFetchStub({
@@ -1506,7 +1502,6 @@ describe("the switch over all of a list's rules", () => {
     }
   });
 
-  // Catches a stale read kept after the list changed (a sync, a new url, a new search).
   it("a new signature reads the list again, the same one does not", async () => {
     const id = "f0110005";
     let reads = 0;
@@ -1528,7 +1523,6 @@ describe("the switch over all of a list's rules", () => {
       stub.restore();
     }
   });
-  // Catches a list that fits on its page costing a second request, or its switch missing the page edits.
   it("a list that fits on one page is switched there, with no request of its own", async () => {
     const id = "f0110006";
     const small = makeRules(30);
@@ -1557,7 +1551,6 @@ describe("the switch over all of a list's rules", () => {
     }
   });
 
-  // Catches a failed read retried on every render, or a failure that never reaches the switch.
   it("a failed read is not retried under the same signature and says so", async () => {
     const id = "f0110007";
     let reads = 0;

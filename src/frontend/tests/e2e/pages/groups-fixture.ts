@@ -29,7 +29,6 @@ export function fixtureGroup(id: string, name: string, extra: Record<string, unk
   };
 }
 
-/* Mocks the daemon around a set of groups; `puts` collects every saved config. */
 export async function openGroups(page: Page, groups: ReturnType<typeof fixtureGroup>[]) {
   const daemon = { puts: [] as any[] };
   await signedIn(page);

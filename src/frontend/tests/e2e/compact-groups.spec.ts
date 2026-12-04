@@ -14,7 +14,6 @@ const compactSwitch = (page: Page) =>
 const listed = (page: Page) => page.locator(".group").first();
 
 async function withListedGroups(page: Page) {
-  /* A reload on the /groups page path is the page itself, not the API. */
   await page.route(/\/groups(\?.*)?$/, (r) =>
     r.request().resourceType() === "document"
       ? r.fallback()
@@ -25,7 +24,6 @@ async function withListedGroups(page: Page) {
   );
 }
 
-// Catches the setting hiding nothing, hiding the list badge too, counting as a daemon setting, or forgetting itself.
 test("compact groups hide the list details on the Groups page only", async ({ page }) => {
   await openSettings(page, (r) => r.fulfill({ json: answer() }));
   await withListedGroups(page);
@@ -64,7 +62,6 @@ test("compact groups hide the list details on the Groups page only", async ({ pa
   await expect(listed(page).locator(".list-header")).toBeVisible();
 });
 
-// Catches a stored value from another build (or garbage) breaking the page instead of falling back.
 test("an unknown stored value falls back to the full view", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("groups_view", "not json"));
   await openSettings(page, (r) => r.fulfill({ json: answer() }));

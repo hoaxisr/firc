@@ -382,7 +382,6 @@ describe("GroupsStore bulk actions", () => {
     );
   });
 
-  // Catches the rubber band keeping ids of deleted groups, losing page order, or moving the anchor unasked.
   it("the rubber band sets the selection in page order and moves the anchor only when told", () => {
     const store = seeded(["a", "b", "c", "d"].map((id) => makeGroup(id)));
     store.toggleSelected("b");
@@ -396,7 +395,6 @@ describe("GroupsStore bulk actions", () => {
     assert.strictEqual(store.canSave, false);
   });
 
-  // Catches the switch over a group's rules missing a rule, touching hidden rules or another group, or not being an edit.
   it("turns a group's rules on or off together, or only the ones a search shows", () => {
     const group = makeGroup("a");
     group.rules = [

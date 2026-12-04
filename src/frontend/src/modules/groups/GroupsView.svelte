@@ -277,7 +277,6 @@
     };
   });
 
-  /* Rubber-band selection, mouse only: touch keeps tapping the number, which toggles like Ctrl does. */
   const INTERACTIVE =
     "input, textarea, select, button, a[href], label, progress, [contenteditable]:not([contenteditable='false']), " +
     "[role='button'], [role='switch'], [role='checkbox'], [role='combobox'], [role='slider'], [role='tab'], " +
@@ -296,7 +295,6 @@
   };
 
   let band: Band | null = null;
-  /* Cards in page coordinates, measured once when the band starts: scrolling does not move them. */
   let bandCards: {
     id: string;
     box: { left: number; top: number; right: number; bottom: number };
@@ -314,10 +312,8 @@
     if (target === document.body) return true;
     const main = groupList.closest("main");
     if (!main?.contains(target) || target.closest(NEVER)) return false;
-    /* The focusable tab panel around the page is no control: only what sits inside the list counts. */
     const control = target.closest(INTERACTIVE);
     if (!control || control.contains(groupList)) return true;
-    /* A modified press on a header control is already claimed for selection, so it may grow a band too. */
     return modified && Boolean(target.closest(".group-header"));
   }
 
@@ -343,12 +339,10 @@
     window.addEventListener("blur", cancelBand);
   }
 
-  /* No native text selection under a possible band: on a long page it alone froze the UI for half a second. */
   function holdSelection(e: MouseEvent) {
     window.removeEventListener("mousedown", holdSelection, true);
     if (!band || band.active || e.button !== 0) return;
     e.preventDefault();
-    /* What the press would have done itself: take focus away from a field being edited. */
     const active = document.activeElement as HTMLElement | null;
     if (
       active &&
@@ -367,7 +361,6 @@
       if (!travelled(band.start, pageOf(e))) return;
       band.active = true;
       measureCards();
-      /* No user-select class here: Chrome inherits it, so toggling it on the root restyles the whole page. */
       document.addEventListener("selectstart", preventSelect, true);
       window.getSelection()?.removeAllRanges();
       bandFrame = requestAnimationFrame(bandTick);
@@ -437,7 +430,6 @@
     band = null;
   }
 
-  /* The click that ends a band is not a click on whatever sits under the pointer. */
   function swallowClick(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();

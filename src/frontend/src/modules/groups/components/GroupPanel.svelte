@@ -71,7 +71,6 @@
   let currentPage = $state(1);
 
   let client_width = $state<number>(Infinity);
-  /* One threshold with the stylesheet: at 700px and below the card takes its phone layout. */
   let is_mobile = $derived(client_width <= 700);
 
   let group = $derived(store.data[group_index]);
@@ -149,7 +148,6 @@
     }
   });
 
-  /* The list switch needs every rule of the list; read once the group opens, again when the list changes. */
   $effect(() => {
     if (!group || !effectiveOpen) return;
     for (const list of group.lists ?? []) {
@@ -264,7 +262,6 @@
 
   let usePagination = $derived(totalRulesCount > PAGE_SIZE);
 
-  /* The switch covers the rules the table counts: every rule, or only the ones a search shows. */
   let switchIndices = $derived(
     searchActive && Array.isArray(visibleRuleIndices) ? visibleRuleIndices : null,
   );
@@ -720,7 +717,6 @@
         }}
       >
         {#if is_mobile}
-          <!-- Phone: name and switch on top, tags under them, the interface and menu at the bottom. -->
           <div class="m-top">
             {@render grip()}
             {@render placeButton()}
@@ -1122,7 +1118,6 @@
     color: var(--text-2);
   }
 
-  /* On the desk the wrapper is not there for layout; the phone card lets it shrink. */
   .health-wrap {
     display: contents;
   }
@@ -1309,7 +1304,6 @@
       flex: 0 0 auto;
     }
 
-    /* Wide enough for a name like "[AWG 3.1] Proton USA-East"; the list line on the left gives way. */
     .iface-stack :global(.iface-select) {
       display: flex;
       justify-content: flex-end;
@@ -1478,7 +1472,6 @@
       padding-left: 0.1rem;
     }
 
-    /* Mirrors a rule row's actions, so the switch sits right above the rules' switches. */
     &.enabled {
       justify-content: end;
       gap: 0.5rem;
@@ -1490,7 +1483,6 @@
     }
   }
 
-  /* A small Button's box, the delete button that follows each rule's switch. */
   .rules-switch-spacer {
     flex: 0 0 auto;
     width: calc(20px + 0.8rem + 2px);
@@ -1535,7 +1527,6 @@
     }
   }
 
-  /* The phone card: name and switch on top, tags under them, the interface and menu at the bottom. */
   .group-header.mobile {
     display: flex;
     flex-direction: column;
@@ -1591,7 +1582,6 @@
     overflow: hidden;
   }
 
-  /* Both long tags give way together, each keeping enough to be read. */
   .group-header.mobile .resolver-badge,
   .group-header.mobile .health-wrap {
     flex: 0 1 auto;
@@ -1632,7 +1622,6 @@
     outline: none;
   }
 
-  /* The pill stays small; the finger gets 32px around it. */
   .badge-sync::after {
     content: "";
     position: absolute;
@@ -1664,7 +1653,6 @@
     opacity: 0.7;
   }
 
-  /* 32px to tap, as every small control on a phone, while the line itself stays one text line tall. */
   .m-lists .update-interval :global([data-select-trigger]) {
     min-height: 2rem;
     margin-block: -0.35rem;
@@ -1693,7 +1681,6 @@
   }
 
   @media (max-width: 700px) {
-    /* Only the switch stays, over the rules' switches: a row's padding and actions gap on the right. */
     .group-rules-header {
       display: flex;
       justify-content: flex-end;
@@ -1707,7 +1694,6 @@
       }
     }
 
-    /* Only the switch stays, over the list rules' switches (a list row ends 0.85rem from the edge). */
     .list-rules-header {
       display: flex;
       justify-content: flex-end;
