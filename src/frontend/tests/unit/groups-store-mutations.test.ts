@@ -466,7 +466,14 @@ describe("mergeOutside", () => {
     const first = { id: "00000001", url: "https://a.example/l", interval: 86400 };
     const second = { id: "00000002", url: "https://b.example/l", interval: 86400 };
     const [group] = merge(
-      [g("a", [], { lists: [{ ...first, interval: 3600 }, { ...second, downloadInterface: "" }] })],
+      [
+        g("a", [], {
+          lists: [
+            { ...first, interval: 3600 },
+            { ...second, downloadInterface: "" },
+          ],
+        }),
+      ],
       [g("a", [], { lists: [first, { ...second, downloadInterface: "ppp0" }] })],
       [
         g("a", [], {

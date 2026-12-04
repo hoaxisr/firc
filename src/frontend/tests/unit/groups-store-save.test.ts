@@ -620,7 +620,10 @@ describe("updateGroupFromDialog, the settings button on an existing group", () =
   });
 
   it("saves a changed download interface, including clearing it", async () => {
-    for (const [before, after] of [["", "tunvless0"], ["tunvless0", ""]]) {
+    for (const [before, after] of [
+      ["", "tunvless0"],
+      ["tunvless0", ""],
+    ]) {
       const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
       try {
         const store = new GroupsStore();

@@ -1,7 +1,6 @@
 #ifndef FIRC_SUB_WORKER_H
 #define FIRC_SUB_WORKER_H
 
-#include <net/if.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,7 +19,7 @@ typedef struct firc_sub_job {
     firc_id_t group_id;
     firc_id_t list_id;
     char *url;
-    char download_interface[IF_NAMESIZE];
+    char download_interface[16];
     bool has_hash;
     uint8_t expected_hash[FIRC_SHA256_DIGEST_LEN];
     uint64_t seq;

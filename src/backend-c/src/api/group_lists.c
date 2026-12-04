@@ -1,7 +1,6 @@
 #include "firc/groups.h"
 
 #include <ctype.h>
-#include <net/if.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -108,7 +107,7 @@ struct list_preview {
     firc_loop_t *loop;
     pthread_t thread;
     char *url;
-    char download_interface[IF_NAMESIZE];
+    char download_interface[16];
     firc_http_deferred_t *pending; /* loop thread only; NULL once released or on a failed defer */
     atomic_bool abort_fetch; /* set when the client leaves or the daemon stops; read by the progress callback */
     atomic_bool stopping; /* set only by the stop: the thread then gives up retrying a refused post */

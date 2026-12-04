@@ -345,7 +345,10 @@ export class GroupsStore {
     query: () => this.searchValue.trim().toLowerCase(),
     isSaved: (groupId, listId) => this.listSaved(groupId, listId),
     hasUnsavedDownloadInterface: (groupId, listId) =>
-      this.hasUnsavedDownloadInterface(this.data.find((group) => group.id === groupId), listId),
+      this.hasUnsavedDownloadInterface(
+        this.data.find((group) => group.id === groupId),
+        listId,
+      ),
     pageLoaded: () => this.refreshDuplicateRuleIds(),
     acknowledgeListSaved: (groupId, listId) => {
       const list = this.data.find((g) => g.id === groupId)?.lists?.find((l) => l.id === listId);
