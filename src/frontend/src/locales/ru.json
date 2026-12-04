@@ -1069,6 +1069,7 @@
   "if the group's DNS does not answer, the common DNS answers": "если DNS группы не ответит, ответит общий DNS",
   "The daemon resolves the group's names through its own DNS; nothing is routed.": "Демон резолвит имена группы через её DNS, ничего не маршрутизируется.",
   "Lists by URL": "Списки по URL",
+  "Download interface": "Интерфейс загрузки",
   "optional: without them the group is manual": "необязательно: без них группа ручная",
   "Add list": "Добавить список",
   "Remove list": "Убрать список",

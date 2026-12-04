@@ -111,7 +111,9 @@
     ),
   );
   let listSaved = $derived(
-    group ? (group.lists ?? []).every((list) => store.listSaved(group.id, list.id)) : false,
+    group != null &&
+      !store.hasUnsavedDownloadInterface(group) &&
+      (group.lists ?? []).every((list) => store.listSaved(group.id, list.id)),
   );
   let ownRulesCount = $derived(group?.rules.length ?? 0);
   let listCount = $derived(group?.lists?.length ?? 0);

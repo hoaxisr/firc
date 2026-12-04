@@ -973,6 +973,10 @@ definitions:
   types.GroupList:
     description: 'A list a group takes rules from in addition to its own. The rules themselves are not here -- they are read a page at a time through GET /api/v1/groups/{groupID}/lists/{listID}/rules.'
     properties:
+      downloadInterface:
+        description: 'Outgoing network interface for list downloads. Absent in responses when normal system routing is used. Send an empty string to reset to normal routing. When omitted in a request, a matching existing list keeps its setting.'
+        example: ppp0
+        type: string
       id:
         description: 'The list''s id within its group, 8 hex characters. In a request it names the live list this item is: absent, the live list with the same url is meant (unless another item names that list''s id), else a new list with an id of its own; an id no live list has is a new list keeping that id. Not 8 hex is 400 "invalid list id".'
         example: 0a1b2c3d
@@ -3143,6 +3147,10 @@ paths:
         name: url
         required: true
         type: string
+      - description: 'Outgoing network interface for the preview download'
+        in: query
+        name: interface
+        type: string
       produces:
       - application/json
       responses:
@@ -3151,7 +3159,7 @@ paths:
           schema:
             $ref: '#/definitions/types.SubPreviewRes'
         "400":
-          description: 'Bad Request -- no `url`'
+          description: 'Bad Request -- no `url` or invalid interface name'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":

@@ -402,6 +402,39 @@ TEST first_sync_fetches_and_marks_changed(void) {
     PASS();
 }
 
+TEST sync_and_scheduled_refresh_use_the_list_download_interface(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_group_t *sub = make_list_group("/a");
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    firc_id_t id = sub->id;
+    firc_id_t list_id = list0(h->app, id);
+    bool changed = false;
+    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list_id, 1000, NULL, &changed));
+    ASSERT(changed);
+
+    firc_group_t *replacement = make_list_group("/a");
+    replacement->lists[0]->id = list_id;
+    replacement->lists[0]->interval = 60;
+    strcpy(replacement->lists[0]->download_interface, "firc-no-such-if");
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(h->app, id, replacement));
+    int hits_before = atomic_load(&g_hits_a);
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_sync_list_now(h->app, id, list_id, 2000, NULL, &changed));
+    ASSERT_FALSE(changed);
+
+    sweep_call_t s = {.now = 2061, .n = 1, .ids = {id}};
+    ASSERT(on_loop(h, request_due_fn, &s));
+    ASSERT_EQ(FIRC_SUB_SYNC_QUEUED, s.states[0]);
+    ASSERT(wait_settled(h, id, 5000));
+    sub_view_t result = sub_view(h, id);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, result.state);
+    ASSERT_EQ(2u, result.rules_n);
+    ASSERT_EQ(hits_before, atomic_load(&g_hits_a));
+
+    harness_stop(h);
+    PASS();
+}
+
 TEST resync_same_content_is_unchanged_but_bumps_last_check(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -2369,6 +2402,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_stop_ends_a_worker_waiting_on_a_full_loop_queue);
     RUN_TEST(a_due_sweep_leaves_the_list_being_fetched_alone);
     RUN_TEST(first_sync_fetches_and_marks_changed);
+    RUN_TEST(sync_and_scheduled_refresh_use_the_list_download_interface);
     RUN_TEST(a_sync_applies_the_overrides_to_what_it_fetched);
     RUN_TEST(the_scheduled_sync_applies_the_overrides_too);
     RUN_TEST(a_daemon_that_has_not_checked_is_due);

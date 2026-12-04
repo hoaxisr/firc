@@ -364,11 +364,12 @@ describe("GroupsStore.saveChanges, with a list in the array", () => {
     }
   });
 
-  it("duplicating a list group keeps its url and interval and nothing fetched", () => {
+  it("duplicating a list group keeps its configuration and nothing fetched", () => {
     const store = new GroupsStore();
     const source = makeGroup("5a5e0006", true) as any;
     source.lists[0].rulesTotal = 12345;
     source.lists[0].lastUpdate = 1700000000;
+    source.lists[0].downloadInterface = "tunvless0";
     source.lists[0].sync = { state: "idle", error: "", lastCheck: 1700000000 };
 
     const cloned = store.cloneGroupWithNewIds(source);
@@ -382,6 +383,7 @@ describe("GroupsStore.saveChanges, with a list in the array", () => {
     );
     assert.strictEqual(cloned.lists[0].url, source.lists[0].url);
     assert.strictEqual(cloned.lists[0].interval, source.lists[0].interval);
+    assert.strictEqual(cloned.lists[0].downloadInterface, "tunvless0");
     assert.strictEqual(cloned.lists[0].rulesTotal, 0, "nothing has been fetched for the copy yet");
     assert.strictEqual(cloned.lists[0].lastUpdate, 0);
     assert.deepStrictEqual(cloned.lists[0].sync, {
@@ -580,6 +582,78 @@ describe("a list's url/interval, edited from the header or the dialog", () => {
 });
 
 describe("updateGroupFromDialog, the settings button on an existing group", () => {
+  it("treats a cleared download interface as the original omitted default", () => {
+    const store = new GroupsStore();
+    const group = makeGroup("5a5e000c", true) as any;
+    group.cloudflare = false;
+    seed(store, [group]);
+    for (const downloadInterface of ["tunvless0", ""]) {
+      store.updateGroupFromDialog(0, {
+        name: group.name,
+        interface: group.interface,
+        devices: group.devices,
+        resolve: group.resolve,
+        cloudflare: group.cloudflare,
+        lists: [{ ...group.lists[0], downloadInterface }],
+      });
+    }
+
+    assert.strictEqual(store.listMetaDirty(group.id, LID), false);
+    assert.strictEqual(store.groupDirty(store.data[0]), false);
+    assert.strictEqual(store.canSave, false);
+  });
+
+  it("blocks list and group sync while a download interface edit is unsaved", async () => {
+    const stub = installFetchStub({});
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup("5a5e000c", true) as any;
+      seed(store, [group]);
+      store.data[0].lists[0].downloadInterface = "tunvless0";
+
+      await store.lists.syncList(group.id, LID);
+      await store.lists.syncGroup(group.id);
+      assert.deepStrictEqual(stub.requests, []);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("saves a changed download interface, including clearing it", async () => {
+    for (const [before, after] of [
+      ["", "tunvless0"],
+      ["tunvless0", ""],
+    ]) {
+      const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
+      try {
+        const store = new GroupsStore();
+        const group = makeGroup("5a5e000c", true) as any;
+        group.cloudflare = false;
+        group.lists[0].downloadInterface = before;
+        seed(store, [group]);
+
+        store.updateGroupFromDialog(0, {
+          name: group.name,
+          interface: group.interface,
+          devices: group.devices,
+          resolve: group.resolve,
+          cloudflare: group.cloudflare,
+          lists: [{ ...group.lists[0], downloadInterface: after }],
+        });
+
+        assert.strictEqual(store.listMetaDirty(group.id, LID), true);
+        assert.strictEqual(store.canSave, true);
+        await withWindowStub(() => store.saveChanges());
+        const sent = stub.requests.find((r) => r.path === "/groups?save=true")?.body as any;
+        assert.strictEqual(sent.groups[0].lists[0].downloadInterface, after);
+        assert.strictEqual(store.data[0].lists[0].downloadInterface, after);
+        assert.strictEqual(store.listMetaDirty(group.id, LID), false);
+      } finally {
+        stub.restore();
+      }
+    }
+  });
+
   it("a Save with nothing changed in the dialog leaves the group clean", () => {
     const id = "5a5e000c";
     const store = new GroupsStore();

@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 #include "firc/fakeip.h"
+#include "firc/ifacename.h"
 #include "firc/regdomain.h"
 #include "firc/resolver_addr.h"
 #include "firc/settings.h"
@@ -669,6 +670,17 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
         FIRC_ERROR("config: group \"%s\" has a list with no url, which is nothing to fetch",
                    group_name != NULL ? group_name : "");
         return FIRC_ERR_INVAL;
+    }
+    node_t *iface = map_get(doc, n, "downloadInterface");
+    if (iface != NULL && !node_is_null(iface)) {
+        if (iface->type != YAML_SCALAR_NODE ||
+            strlen(scalar_text(iface)) != iface->data.scalar.length ||
+            (iface->data.scalar.length != 0 && !firc_is_interface_name(scalar_text(iface)))) {
+            FIRC_ERROR("config: group \"%s\" has an invalid list downloadInterface",
+                       group_name != NULL ? group_name : "");
+            return FIRC_ERR_INVAL;
+        }
+        memcpy(l->download_interface, scalar_text(iface), iface->data.scalar.length + 1);
     }
     uint64_t v;
     getter_res_t r = get_uint64(map_get(doc, n, "interval"), UINT32_MAX, &v, &err);

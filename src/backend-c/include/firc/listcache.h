@@ -16,6 +16,7 @@ extern firc_listcache_room_fn firc_listcache_room_hook_for_test;
 
 /* out = first 16 hex digits of SHA-256(url), NUL-terminated. */
 void firc_listcache_key(const char *url, char out[17]);
+void firc_listcache_key_for_interface(const char *url, const char *interface, char out[17]);
 
 /* True when a file of size bytes fits the cache's share of a filesystem. */
 bool firc_listcache_room(uint64_t fs_total, uint64_t fs_free, uint64_t held, uint64_t size);

@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 import { array, parse } from "valibot";
 
+import { groupsFromFile, toConfigPayload } from "../../src/modules/groups/groups-data";
 import { GroupSchema } from "../../src/types";
 
 const record = (over: Record<string, unknown> = {}) => ({
@@ -24,6 +25,24 @@ const record = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("a group's list, from the daemon", () => {
+  it("preserves download interfaces through config export and restore", () => {
+    const parsed = parse(
+      GroupSchema,
+      record({
+        lists: [
+          { id: "0a0a0a0a", url: "https://a.example/l", downloadInterface: "tunvless0" },
+          { id: "0b0b0b0b", url: "https://b.example/l", downloadInterface: "" },
+          { id: "0c0c0c0c", url: "https://c.example/l" },
+        ],
+      }),
+    );
+    const [restored] = groupsFromFile("config.firc", JSON.stringify(toConfigPayload([parsed])));
+    assert.deepStrictEqual(
+      restored.lists.map((list) => list.downloadInterface),
+      ["tunvless0", "", undefined],
+    );
+  });
+
   // Catches a fallback id drawn once at load, so every unusable id becomes the same one.
   it("gives two unusable ids two different ones", () => {
     const [first, second] = parse(array(GroupSchema), [

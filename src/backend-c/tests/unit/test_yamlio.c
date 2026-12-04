@@ -2229,6 +2229,7 @@ TEST lists_round_trip_three(void)
                                 "    lists:\n"
                                 "      - id: 0c0c0c03\n"
                                 "        url: 'https://c.example/c.txt'\n"
+                                "        downloadInterface: abcdefghijklmno\n"
                                 "        interval: 300\n"
                                 "        last_update: 1700000003\n"
                                 "      - id: 0a0a0a01\n"
@@ -2241,8 +2242,10 @@ TEST lists_round_trip_three(void)
                                 "            enable: false\n"
                                 "      - id: 0b0b0b02\n"
                                 "        url: 'https://b.example/b.txt'\n"
+                                "        downloadInterface: ''\n"
                                 "        interval: 200\n"));
     ASSERT_EQ(3, (int)cfg.groups[0]->n_lists);
+    ASSERT_STR_EQ("abcdefghijklmno", cfg.groups[0]->lists[0]->download_interface);
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
@@ -2262,6 +2265,9 @@ TEST lists_round_trip_three(void)
         ASSERT_STR_EQ(urls[i], l->url);
         ASSERT_EQ_FMT(ivals[i], l->interval, "%u");
     }
+    ASSERT_STR_EQ("abcdefghijklmno", back.groups[0]->lists[0]->download_interface);
+    ASSERT_STR_EQ("", back.groups[0]->lists[1]->download_interface);
+    ASSERT_STR_EQ("", back.groups[0]->lists[2]->download_interface);
     ASSERT_EQ_FMT((uint32_t)1700000001, back.groups[0]->lists[1]->last_update, "%u");
     ASSERT_EQ(1, (int)back.groups[0]->lists[1]->n_overrides);
     ASSERT_FALSE(back.groups[0]->lists[1]->overrides[0]->enable);
@@ -2269,6 +2275,22 @@ TEST lists_round_trip_three(void)
     free(out);
     firc_config_clear(&back);
     firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST invalid_list_download_interfaces_refuse_the_file(void)
+{
+    static const char *const values[] = {"[wan0]", "wan/0", "..", "abcdefghijklmnop", "\"wan0\\0extra\""};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char doc[512];
+        snprintf(doc, sizeof(doc), LISTS_HEAD "    lists:\n"
+                 "      - url: https://a.example/list\n"
+                 "        downloadInterface: %s\n", values[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQm(values[i], FIRC_ERR_INVAL, load_str(&cfg, doc));
+        firc_config_clear(&cfg);
+    }
     PASS();
 }
 
@@ -2905,6 +2927,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_group_list_without_a_url_fails_the_load);
     RUN_TEST(a_null_lists_is_no_lists);
     RUN_TEST(lists_round_trip_three);
+    RUN_TEST(invalid_list_download_interfaces_refuse_the_file);
     RUN_TEST(a_list_without_an_id_gets_one);
     RUN_TEST(seventeen_lists_refuse_the_file);
     RUN_TEST(a_duplicate_list_url_refuses_the_file);

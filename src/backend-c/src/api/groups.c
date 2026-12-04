@@ -41,6 +41,18 @@ static const char *comment_from_req(const cJSON *req, const char **why) {
     return item->valuestring;
 }
 
+static cJSON *parse_group_request(firc_http_req_t *req) {
+    size_t len;
+    const uint8_t *body = firc_http_req_body(req, &len);
+    if (len == 0 || memchr(body, '\0', len) != NULL) { return NULL; }
+    for (size_t i = 0; i + 5 < len; i++) {
+        if (body[i] != '\\') { continue; }
+        if (memcmp(body + i + 1, "u0000", 5) == 0) { return NULL; }
+        i++;
+    }
+    return cJSON_ParseWithLength((const char *)body, len);
+}
+
 /* absent lists keep the group's own, as an absent devices/rules does; NULL on OOM */
 static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
     firc_group_list_t *list = firc_group_list_new();
@@ -50,6 +62,7 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
         return NULL;
     }
     list->id = src->id;
+    memcpy(list->download_interface, src->download_interface, sizeof(list->download_interface));
     list->interval = src->interval;
     list->last_update = src->last_update;
     for (size_t i = 0; i < src->n_overrides; i++) {
@@ -86,7 +99,7 @@ static const firc_group_list_t *paired_live_list(const firc_group_t *existing, c
 }
 
 static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const firc_group_t *existing,
-                               firc_group_list_t **out, const char **err_msg) {
+                               firc_group_list_t **out, const char **err_msg, const char **err_field) {
     if (!cJSON_IsObject(list_j)) {
         *err_msg = "invalid list";
         return FIRC_ERR_INVAL;
@@ -103,8 +116,19 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
         return FIRC_ERR_INVAL;
     }
     const firc_group_list_t *paired = paired_live_list(existing, lists_j, id, url);
+    const cJSON *iface_j = cJSON_GetObjectItemCaseSensitive(list_j, "downloadInterface");
+    const char *iface = paired != NULL ? paired->download_interface : "";
+    if (iface_j != NULL) {
+        iface = cJSON_GetStringValue(iface_j);
+        if (iface == NULL || (iface[0] != '\0' && !firc_is_interface_name(iface))) {
+            *err_msg = "downloadInterface must be an interface name or an empty string";
+            *err_field = "lists.downloadInterface";
+            return FIRC_ERR_INVAL;
+        }
+    }
     firc_group_list_t *list = firc_group_list_new();
     if (list == NULL) { return FIRC_ERR_NOMEM; }
+    memcpy(list->download_interface, iface, strlen(iface) + 1);
     firc_err_t err = firc_strset(&list->url, url);
     if (paired != NULL) {
         list->id = paired->id;
@@ -158,7 +182,7 @@ static firc_err_t add_req_list(firc_group_t *group, firc_group_list_t *list, con
 }
 
 static firc_err_t lists_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t *group,
-                                 const char **err_msg) {
+                                 const char **err_msg, const char **err_field) {
     cJSON *lists_j = cJSON_GetObjectItemCaseSensitive(req, "lists");
     if (lists_j == NULL) {
         for (size_t i = 0; existing != NULL && i < existing->n_lists; i++) {
@@ -176,7 +200,7 @@ static firc_err_t lists_from_req(const cJSON *req, const firc_group_t *existing,
     const cJSON *item;
     cJSON_ArrayForEach(item, lists_j) {
         firc_group_list_t *made = NULL;
-        firc_err_t err = list_from_req(item, lists_j, existing, &made, err_msg);
+        firc_err_t err = list_from_req(item, lists_j, existing, &made, err_msg, err_field);
         if (err == FIRC_OK) { err = add_req_list(group, made, err_msg); }
         if (err != FIRC_OK) { return err; }
     }
@@ -583,7 +607,7 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
         return err;
     }
 
-    err = lists_from_req(req, existing, group, err_msg);
+    err = lists_from_req(req, existing, group, err_msg, err_field);
     if (err != FIRC_OK) {
         firc_group_free(group);
         return err;
@@ -835,8 +859,12 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         return NULL;
     }
     for (size_t i = 0; i < g->n_lists; i++) {
-        cJSON *list = firc_groups_list_json(g->lists[i]);
-        if (list == NULL || !cJSON_AddItemToArray(lists, list)) {
+        const firc_group_list_t *l = g->lists[i];
+        cJSON *list = firc_groups_list_json(l);
+        if (list == NULL ||
+            (l->download_interface[0] != '\0' &&
+             cJSON_AddStringToObject(list, "downloadInterface", l->download_interface) == NULL) ||
+            !cJSON_AddItemToArray(lists, list)) {
             cJSON_Delete(list);
             cJSON_Delete(obj);
             return NULL;
@@ -934,7 +962,7 @@ static void handle_get_groups(firc_http_req_t *req, firc_http_res_t *res, void *
 
 static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_groups_ctx_t *ctx = ud;
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_group_request(req);
     if (!json) {
         firc_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -1010,7 +1038,7 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
 
 static void handle_create_group(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_groups_ctx_t *ctx = ud;
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_group_request(req);
     if (!json) {
         firc_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -1056,7 +1084,7 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
     firc_ruleset_t *rs;
     if (!firc_groups_resolve(ctx, req, res, &rs)) { return; }
 
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_group_request(req);
     if (!json) {
         firc_http_res_write_error(res, 400, "failed to parse request");
         return;

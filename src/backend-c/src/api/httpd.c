@@ -150,7 +150,8 @@ static size_t percent_decode(const char *in, size_t in_len, char *out, size_t ou
     for (size_t i = 0; i < in_len && o + 1 < out_cap; i++) {
         char c = in[i];
         if (c == '%' && i + 2 < in_len && isxdigit((unsigned char)in[i + 1]) &&
-            isxdigit((unsigned char)in[i + 2])) {
+            isxdigit((unsigned char)in[i + 2]) &&
+            (!plus_as_space || in[i + 1] != '0' || in[i + 2] != '0')) {
             char hex[3] = {in[i + 1], in[i + 2], '\0'};
             out[o++] = (char)strtol(hex, NULL, 16);
             i += 2;

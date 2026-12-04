@@ -226,6 +226,26 @@ test.describe("A group with several lists", () => {
     await expect.poll(() => state.syncs).toEqual([`${GID}/sync`, `${GID}/lists/${listId(2)}/sync`]);
   });
 
+  test("an unsaved download interface blocks its list and group sync", async ({ page }) => {
+    const first = { ...makeList(1), downloadInterface: "gone0" };
+    await setup(page, [makeGroup([first, makeList(2)])]);
+    await expect(page.getByRole("button", { name: "Sync all lists" })).toBeEnabled();
+
+    const dialog = await openSettings(page);
+    const select = dialog.getByRole("button", { name: "Download interface" }).first();
+    await expect(select).toHaveText("gone0");
+    await select.click();
+    await page.getByRole("option", { name: "default", exact: true }).click();
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog).toBeHidden();
+
+    const blocked = page.getByRole("button", { name: "Save the group to sync its list" });
+    await expect(blocked).toHaveCount(2);
+    await expect(blocked.first()).toBeDisabled();
+    await expect(page.locator(".list-sync").first()).toBeDisabled();
+    await expect(page.locator(".list-sync").nth(1)).toBeEnabled();
+  });
+
   // Catches the dialog's interval reaching only some of the group's lists.
   test("the dialog's interval goes to every list", async ({ page }) => {
     const state = await setup(page, [makeGroup([makeList(1), makeList(2)])]);

@@ -174,6 +174,7 @@ const char *firc_sub_sync_state_name(firc_sub_sync_state_t s);
 typedef struct firc_group_list {
     firc_id_t id;
     char *url;
+    char download_interface[16];
     uint32_t interval;
     uint32_t last_update;
     uint32_t last_check; /* runtime only, never serialized */

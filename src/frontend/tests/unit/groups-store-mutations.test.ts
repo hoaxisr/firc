@@ -462,6 +462,45 @@ describe("mergeOutside", () => {
     mergeOutside(structuredClone(current), structuredClone(base), structuredClone(daemon));
   const ids = (groups: any[]) => groups.map((x) => [x.id, x.rules.map((y: any) => y.id)]);
 
+  it("merges download interfaces by list id while keeping local list edits", () => {
+    const first = { id: "00000001", url: "https://a.example/l", interval: 86400 };
+    const second = { id: "00000002", url: "https://b.example/l", interval: 86400 };
+    const [group] = merge(
+      [
+        g("a", [], {
+          lists: [
+            { ...first, interval: 3600 },
+            { ...second, downloadInterface: "" },
+          ],
+        }),
+      ],
+      [g("a", [], { lists: [first, { ...second, downloadInterface: "ppp0" }] })],
+      [
+        g("a", [], {
+          lists: [
+            { ...second, downloadInterface: "opkgtun0" },
+            { ...first, downloadInterface: "tunvless0" },
+          ],
+        }),
+      ],
+    );
+    assert.deepStrictEqual(group.lists, [
+      { ...first, interval: 3600, downloadInterface: "tunvless0" },
+      { ...second, downloadInterface: "" },
+    ]);
+  });
+
+  it("writes an explicit clear when the daemon omits a previous download interface", () => {
+    const list = { id: "00000001", url: "https://a.example/l", interval: 86400 };
+    const base = [{ ...list, downloadInterface: "ppp0" }];
+    const [group] = merge(
+      [g("a", [], { lists: [{ ...base[0], interval: 3600 }] })],
+      [g("a", [], { lists: base })],
+      [g("a", [], { lists: [list] })],
+    );
+    assert.deepStrictEqual(group.lists, [{ ...list, interval: 3600, downloadInterface: "" }]);
+  });
+
   /* catches: a save putting back a rule the daemon added or removed since the load */
   it("rules: daemon additions and removals in, the operator's own kept", () => {
     const base = [g("a", [r("r1"), r("r2"), r("r3")])];
