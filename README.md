@@ -50,9 +50,12 @@ firc перехватывает DNS-запросы клиентов. Домен�
 
 Проще всего — из репозитория [repo.hoaxisr.ru](https://repo.hoaxisr.ru): подключите его для своей архитектуры (`aarch64-k3.10` — Keenetic на ARM, `mipsel-k3.4` — MT7621/MT7628, `mips-k3.4` — MIPS big-endian; в примере mipsel) и поставьте пакет:
 
+
+
 ```shell
+mkdir -p /opt/etc/opkg
 grep -qs repo.hoaxisr.ru /opt/etc/opkg.conf /opt/etc/opkg/*.conf ||
-  echo "src/gz hoaxisr http://repo.hoaxisr.ru/mipsel-k3.4" > /opt/etc/opkg/hoaxisr.conf
+  echo "src/gz hoaxisr http://repo.hoaxisr.ru/$(opkg print-architecture | awk '$2 ~ /-/ {print $2; exit}')" > /opt/etc/opkg/hoaxisr.conf
 opkg update && opkg install firc
 ```
 
