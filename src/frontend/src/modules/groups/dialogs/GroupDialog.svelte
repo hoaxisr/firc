@@ -23,7 +23,7 @@
   import IconPickerDialog from "./IconPickerDialog.svelte";
 
   import { Eye, Globe, Link, LoaderCircle, Type, X } from "../../../components/ui/icons";
-  import { BLOCK, DNS, isSink } from "../../../data/iface-choices";
+  import { BLOCK, DNS, ifaceTitle, isSink, isSynthetic } from "../../../data/iface-choices";
   import { RULE_TYPES, type DeviceSelector, type Group, type ListRule } from "../../../types";
   import { coverageLabel } from "../../../utils/device-picker";
   import { fetcher, HttpError } from "../../../utils/fetcher";
@@ -71,7 +71,7 @@
   let iconPickerOpen = $state(false);
   let draft = $state<{ interface: string | string[] }>({ interface: "" });
   let selectedInterface = $derived(ifaceList(draft)[0]);
-  type Row = { key: string; id?: string; url: string };
+  type Row = { key: string; id?: string; url: string; downloadInterface?: string };
   let rows = $state<Row[]>([]);
   let rowSeq = 0;
   let url = $state("");
@@ -99,6 +99,7 @@
   let previewRules = $state<ListRule[]>([]);
   let previewedUrl = $state<string | null>(null);
   let previewKey = $state<string | null>(null);
+  let previewRequest: symbol | null = null;
 
   let catalog = $state<Catalog | null>(null);
   let catalogError = $state<string | null>(null);
@@ -141,6 +142,20 @@
   let rowUrls = $derived(rows.map((row) => normalizeListUrl(row.url)));
   let urlTaken = $derived(isValidListUrl(url) && rowUrls.includes(normalizeListUrl(url)));
   let canAdd = $derived(!full && isValidListUrl(url) && !urlTaken);
+  const downloadOptions = $derived.by(() => {
+    const usable = interfaces.list.filter((i) => !isSynthetic(i.id));
+    const ordered = [
+      ...usable.filter((i) => i.role === "tunnel"),
+      ...usable.filter((i) => i.role !== "tunnel"),
+    ];
+    return [
+      { value: "", label: t("default") },
+      ...ordered.map((i) => {
+        const { title, sub } = ifaceTitle(i);
+        return { value: i.id, label: title, description: sub, mono: true };
+      }),
+    ];
+  });
 
   function rowProblem(i: number): string | null {
     if (!isValidListUrl(rowUrls[i])) return t("Invalid URL");
@@ -236,6 +251,7 @@
   }
 
   function resetPreview() {
+    previewRequest = null;
     previewLoading = false;
     previewError = null;
     previewTotal = 0;
@@ -266,7 +282,12 @@
       id: group?.id ?? "draft",
       devices: group?.devices ? { ...group.devices } : { allow: [], deny: [] },
     };
-    rows = (group?.lists ?? []).map((list) => ({ key: list.id, id: list.id, url: list.url }));
+    rows = (group?.lists ?? []).map(({ id, url, downloadInterface }) => ({
+      key: id,
+      id,
+      url,
+      downloadInterface,
+    }));
     url = "";
     interval = group?.lists?.[0]?.interval ?? 86400;
     resetPreview();
@@ -321,12 +342,17 @@
   let canSubmit = $derived(isUrlValid && serverProblem === null);
 
   function handleClose() {
+    resetPreview();
     dispatch("close");
   }
 
   async function runPreview(row: Row) {
     const target = normalizeListUrl(row.url);
     if (!target) return;
+    const query = new URLSearchParams({ url: target });
+    if (row.downloadInterface) query.set("interface", row.downloadInterface);
+    const request = Symbol();
+    previewRequest = request;
     previewKey = row.key;
     previewLoading = true;
     previewError = null;
@@ -337,8 +363,8 @@
         byType?: Record<string, number>;
         dropped?: number;
         unconstrained?: number;
-      }>(`/groups/list/preview?url=${encodeURIComponent(target)}`, { quiet: true });
-      if (previewKey !== row.key) return;
+      }>(`/groups/list/preview?${query}`, { quiet: true });
+      if (previewRequest !== request) return;
       previewRules = res.rules ?? [];
       previewTotal = res.total ?? previewRules.length;
       previewByType = res.byType ?? {};
@@ -346,7 +372,7 @@
       previewUnconstrained = res.unconstrained ?? 0;
       previewedUrl = target;
     } catch (e) {
-      if (previewKey !== row.key) return;
+      if (previewRequest !== request) return;
       previewRules = [];
       previewTotal = 0;
       previewByType = {};
@@ -364,7 +390,7 @@
       }
       previewError = message;
     } finally {
-      if (previewKey === row.key) previewLoading = false;
+      if (previewRequest === request) previewLoading = false;
     }
   }
 
@@ -414,6 +440,7 @@
         ...(row.id ? { id: row.id } : {}),
         url: normalizeListUrl(row.url),
         interval,
+        downloadInterface: row.downloadInterface,
       })),
       resolve: submittedResolve(selectedInterface, group?.resolve, dnsMode, dnsServer, fallbackOn),
       cloudflare: selectedInterface !== BLOCK && selectedInterface !== DNS && cloudflare,
@@ -556,7 +583,7 @@
           onValueChange={(v: string) => (dnsMode = v as DnsMode)}
           disabled={isSinkChoice}
           ariaLabel={t("DNS")}
-          class="dns-select"
+          class="dns-select group-dialog-select"
         />
       {/if}
       {#if isDnsChoice}
@@ -657,6 +684,20 @@
               {#if problem !== null}
                 <span class="field-error">{problem}</span>
               {/if}
+              <div class="field">
+                <span class="lbl">{t("Download interface")}</span>
+                <Select
+                  options={downloadOptions}
+                  selected={row.downloadInterface ?? ""}
+                  onValueChange={(value) => {
+                    row.downloadInterface = value;
+                    if (previewKey === row.key) resetPreview();
+                  }}
+                  disabled={previewLoading && previewKey === row.key}
+                  ariaLabel={t("Download interface")}
+                  class="group-dialog-select"
+                />
+              </div>
               {#if previewKey === row.key}
                 {@render previewResult()}
               {/if}
@@ -888,7 +929,7 @@
   .devices-button,
   :global(.interface-select [data-select-trigger]),
   :global(.interval-select [data-select-trigger]),
-  :global(.dns-select [data-select-trigger]) {
+  :global(.group-dialog-select [data-select-trigger]) {
     background-color: var(--bg-dark-extra) !important;
     border: 1px solid var(--bg-light-extra) !important;
     color: var(--text) !important;
@@ -905,24 +946,24 @@
 
   :global(.interface-select),
   :global(.interval-select),
-  :global(.dns-select) {
+  :global(.group-dialog-select) {
     width: 100% !important;
     max-width: 100% !important;
   }
   :global(.interface-select [data-select-trigger] > .selected),
   :global(.interval-select [data-select-trigger] > .selected),
-  :global(.dns-select [data-select-trigger] > .selected) {
+  :global(.group-dialog-select [data-select-trigger] > .selected) {
     width: 100%;
     justify-content: space-between;
   }
   :global(.interface-select .selected-text),
   :global(.interval-select .selected-text),
-  :global(.dns-select .selected-text) {
+  :global(.group-dialog-select .selected-text) {
     align-items: start;
   }
   :global(.interface-select .selected-value),
   :global(.interval-select .selected-value),
-  :global(.dns-select .selected-value),
+  :global(.group-dialog-select .selected-value),
   :global(.interface-select .selected-description),
   :global(.interval-select .selected-description) {
     padding-left: 0;
@@ -939,7 +980,7 @@
   input:focus,
   :global(.interface-select [data-select-trigger]:focus),
   :global(.interval-select [data-select-trigger]:focus),
-  :global(.dns-select [data-select-trigger]:focus) {
+  :global(.group-dialog-select [data-select-trigger]:focus) {
     border-color: var(--accent) !important;
   }
 

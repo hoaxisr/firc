@@ -4,7 +4,6 @@ import { signedIn } from "./pages/session";
 
 async function openDialog(page: Page) {
   await signedIn(page);
-  await page.route("**/interfaces", (route) => route.fulfill({ json: { interfaces: ["eth0"] } }));
   await page.route("**/groups?with_rules=true", (route) => route.fulfill({ json: { groups: [] } }));
 
   await page.goto("/");
@@ -24,6 +23,85 @@ async function preview(page: Page, body: Record<string, unknown>) {
 }
 
 test.describe("Group dialog: list preview", () => {
+  test("uses the selected download interface and can return to default", async ({ page }) => {
+    await page.route("**/system/interfaces", (route) =>
+      route.fulfill({
+        json: {
+          interfaces: [
+            { id: "ppp0", role: "wan", name: "Broadband" },
+            { id: "br0", role: "lan", name: "Home" },
+            { id: "blackhole", name: "Blackhole" },
+          ],
+        },
+      }),
+    );
+    await page.route("**/groups/list/preview?*", (route) =>
+      route.fulfill({ json: { rules: [], total: 0 } }),
+    );
+    const dialog = await openDialog(page);
+    const select = dialog.getByRole("button", { name: "Download interface" });
+    const button = dialog.getByRole("button", { name: "Preview", exact: true });
+
+    async function expectPreview(iface: string | null) {
+      const request = page.waitForRequest((req) => req.url().includes("/groups/list/preview?"));
+      await button.click();
+      const query = new URL((await request).url()).searchParams;
+      expect(query.get("url")).toBe("https://example.com/list.txt");
+      expect(query.get("interface")).toBe(iface);
+      await expect(button).toBeEnabled();
+    }
+
+    await expect(select).toHaveText("default");
+    await expectPreview(null);
+    await select.click();
+    await expect(page.getByRole("option", { name: /Home/ })).toBeVisible();
+    await expect(page.getByRole("option", { name: "Blackhole" })).toHaveCount(0);
+    await page.getByRole("option", { name: /Broadband/ }).click();
+    await expect(select).toContainText("Broadband");
+    await expectPreview("ppp0");
+    await select.click();
+    await page.getByRole("option", { name: "default", exact: true }).click();
+    await expect(select).toHaveText("default");
+    await expectPreview(null);
+  });
+
+  test("ignores an earlier preview after reopening the same group", async ({ page }) => {
+    const create = await openDialog(page);
+    await create.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(create).toBeHidden();
+
+    let releaseFirst = () => {};
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    let requests = 0;
+    await page.route("**/groups/list/preview?*", async (route) => {
+      const request = ++requests;
+      if (request === 1) await first;
+      await route.fulfill({ json: { rules: [], total: request === 1 ? 123 : 456 } });
+    });
+
+    const settings = page.getByRole("button", { name: "Group Settings" }).first();
+    const dialog = page.getByRole("dialog");
+    const previewButton = dialog.getByRole("button", { name: "Preview", exact: true });
+    const isPreview = (url: string) => url.includes("/groups/list/preview?");
+    await settings.click();
+    await Promise.all([page.waitForRequest((req) => isPreview(req.url())), previewButton.click()]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+
+    await settings.click();
+    await previewButton.click();
+    const counts = dialog.locator(".preview-counts");
+    await expect(counts).toContainText("456");
+
+    const response = page.waitForResponse((res) => isPreview(res.url()));
+    releaseFirst();
+    await (await response).finished();
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))),
+    );
+    await expect(counts).toContainText("456");
+  });
+
   test("a list that yields nothing says why", async ({ page }) => {
     const dialog = await preview(page, { rules: [], total: 0, byType: {}, dropped: 5000 });
     await expect(dialog).toContainText("5000");

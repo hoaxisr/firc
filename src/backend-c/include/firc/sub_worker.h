@@ -1,6 +1,7 @@
 #ifndef FIRC_SUB_WORKER_H
 #define FIRC_SUB_WORKER_H
 
+#include <net/if.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +20,7 @@ typedef struct firc_sub_job {
     firc_id_t group_id;
     firc_id_t list_id;
     char *url;
+    char download_interface[IF_NAMESIZE];
     bool has_hash;
     uint8_t expected_hash[FIRC_SHA256_DIGEST_LEN];
     uint64_t seq;
@@ -91,6 +93,7 @@ void firc_sub_worker_free(firc_sub_worker_t *w);
 
 /* Takes ownership of job->url even on error; folds by group_id (waiting replaced, running gets a follow-up). */
 firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job);
+void firc_sub_worker_cancel_list(firc_sub_worker_t *w, firc_id_t group_id, firc_id_t list_id);
 
 /* How many jobs are waiting to start (waiting + follow-up); tests only. */
 size_t firc_sub_worker_waiting_for_test(firc_sub_worker_t *w);

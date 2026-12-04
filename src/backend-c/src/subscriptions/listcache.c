@@ -66,11 +66,24 @@ static bool of_key(const char *name, const char *key)
     return strncmp(name, key, HEX_LEN) == 0 && name[HEX_LEN] == '-';
 }
 
-void firc_listcache_key(const char *url, char out[17])
+void firc_listcache_key_for_interface(const char *url, const char *interface, char out[17])
 {
     uint8_t h[FIRC_SHA256_DIGEST_LEN];
-    firc_sha256((const uint8_t *)url, strlen(url), h);
+    firc_sha256_ctx_t ctx;
+    firc_sha256_init(&ctx);
+    firc_sha256_update(&ctx, (const uint8_t *)url, strlen(url));
+    if (interface != NULL && interface[0] != '\0') {
+        const uint8_t separator = 0;
+        firc_sha256_update(&ctx, &separator, 1);
+        firc_sha256_update(&ctx, (const uint8_t *)interface, strlen(interface));
+    }
+    firc_sha256_final(&ctx, h);
     hex8(h, out);
+}
+
+void firc_listcache_key(const char *url, char out[17])
+{
+    firc_listcache_key_for_interface(url, NULL, out);
 }
 
 bool firc_listcache_room(uint64_t fs_total, uint64_t fs_free, uint64_t held, uint64_t size)

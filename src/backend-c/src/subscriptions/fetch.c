@@ -338,7 +338,15 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
         free(hop);
         if (sent != NULL) { curl_easy_setopt(curl, CURLOPT_HTTPHEADER, sent); }
         if (pin != NULL) { curl_easy_setopt(curl, CURLOPT_RESOLVE, pin); }
-        if (iface_opt[0] != '\0') { curl_easy_setopt(curl, CURLOPT_INTERFACE, iface_opt); }
+        if (iface_opt[0] != '\0') {
+            CURLcode rc = curl_easy_setopt(curl, CURLOPT_INTERFACE, iface_opt);
+            if (rc != CURLE_OK) {
+                set_err(o, curl_easy_strerror(rc));
+                curl_easy_cleanup(curl);
+                result = rc == CURLE_OUT_OF_MEMORY ? FIRC_ERR_NOMEM : FIRC_ERR_IO;
+                break;
+            }
+        }
         if (o->on_header != NULL) {
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
             curl_easy_setopt(curl, CURLOPT_HEADERDATA, &x);
@@ -450,7 +458,8 @@ static bool mem_sink_write(void *ud, const uint8_t *data, size_t n) {
 
 static firc_err_t fetch(const char *url, uint32_t mark, const char *const *headers, size_t max, char **out_body,
                         size_t *out_len, firc_sub_fetch_progress_fn progress, void *ud, long *out_http_status,
-                        char *errbuf, size_t errbuf_cap, firc_sub_fetch_header_fn on_header, void *header_ud) {
+                        char *errbuf, size_t errbuf_cap, firc_sub_fetch_header_fn on_header, void *header_ud,
+                        const char *interface) {
     *out_body = NULL;
     *out_len = 0;
     firc_sub_fetch_opts_t o = {.mark = mark,
@@ -460,7 +469,8 @@ static firc_err_t fetch(const char *url, uint32_t mark, const char *const *heade
                                .progress = progress,
                                .progress_ud = ud,
                                .errbuf = errbuf,
-                               .errbuf_cap = errbuf_cap};
+                               .errbuf_cap = errbuf_cap,
+                               .interface = interface};
     mem_sink_t m = {.max = max};
     firc_err_t err = firc_sub_fetch_to(url, &o, mem_sink_write, &m, out_http_status);
     if (err == FIRC_ERR_CANCELED && m.over_cap) { err = FIRC_ERR_LIMIT; }
@@ -494,13 +504,14 @@ firc_err_t firc_sub_fetch_list(const char *url, char **out_body, size_t *out_len
 firc_err_t firc_sub_fetch_list_ex(const char *url, char **out_body, size_t *out_len,
                                   firc_sub_fetch_progress_fn progress, void *ud, long *out_http_status) {
     return firc_sub_fetch_list_opts(url, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud,
-                                    out_http_status, NULL, 0);
+                                    out_http_status, NULL, 0, NULL);
 }
 
 firc_err_t firc_sub_fetch_list_opts(const char *url, size_t cap, char **out_body, size_t *out_len,
                                     firc_sub_fetch_progress_fn progress, void *ud, long *out_status, char *errbuf,
-                                    size_t errbuf_cap) {
-    return fetch(url, 0, NULL, cap, out_body, out_len, progress, ud, out_status, errbuf, errbuf_cap, NULL, NULL);
+                                    size_t errbuf_cap, const char *interface) {
+    return fetch(url, 0, NULL, cap, out_body, out_len, progress, ud, out_status, errbuf, errbuf_cap, NULL, NULL,
+                 interface);
 }
 
 void firc_sub_fetch_reason(firc_err_t err, long http_status, const char *errbuf, char *out, size_t cap) {
@@ -533,7 +544,7 @@ firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, uint32_t mark, const ch
                                         firc_sub_fetch_header_fn on_header, void *header_ud) {
     long status = 0;
     firc_err_t err = fetch(url, mark, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
-                           NULL, 0, on_header, header_ud);
+                           NULL, 0, on_header, header_ud, NULL);
     if (out_http_status != NULL) { *out_http_status = (int)status; }
     return err;
 }

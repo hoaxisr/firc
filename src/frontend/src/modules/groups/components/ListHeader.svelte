@@ -54,7 +54,9 @@
 
   let listCount = $derived(list.rulesTotal ?? 0);
   let several = $derived((group.lists?.length ?? 0) > 1);
-  let saved = $derived(store.listSaved(group.id, list.id));
+  let canSync = $derived(
+    store.listSaved(group.id, list.id) && !store.hasUnsavedDownloadInterface(group, list.id),
+  );
 </script>
 
 <div class="list-header">
@@ -79,12 +81,12 @@
       }}
     />
     {#if several}
-      <Tooltip value={t(saved ? "Sync this list" : "Save the group to sync its list")}>
+      <Tooltip value={t(canSync ? "Sync this list" : "Save the group to sync its list")}>
         <Button
           small
           class="list-sync"
-          inactive={!saved}
-          aria-disabled={!saved}
+          inactive={!canSync}
+          aria-disabled={!canSync}
           onclick={() => store.lists.syncList(group.id, list.id)}
         >
           <Refresh size={16} />

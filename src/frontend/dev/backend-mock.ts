@@ -307,9 +307,10 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
 const isRunning = (list: any) => list.sync?.state === "queued" || list.sync?.state === "fetching";
 
 function listRes(list: any) {
-  const { rules, syncProgress: _syncProgress, sync, ...meta } = list;
+  const { rules, syncProgress: _syncProgress, sync, downloadInterface, ...meta } = list;
   return {
     ...meta,
+    ...(downloadInterface ? { downloadInterface } : {}),
     rulesTotal: rules?.length ?? 0,
     sync: { ...sync, progress: isRunning(list) ? syncStage(list) : null },
   };
@@ -718,10 +719,11 @@ function applyListsFromReq(
     const match = byId ?? byUrl;
     if (match) used.add(match);
     const interval = item.interval !== undefined ? item.interval : (match?.interval ?? 86400);
+    const downloadInterface = item.downloadInterface ?? match?.downloadInterface;
 
     if (match && match.url === item.url) {
       /* In place: a running sync writes its state onto this very object. */
-      Object.assign(match, { interval });
+      Object.assign(match, { interval, downloadInterface });
       return match;
     }
 
@@ -729,6 +731,7 @@ function applyListsFromReq(
       id: item.id ?? newListId({ lists: [...live, ...body.lists] }),
       url: item.url,
       interval,
+      downloadInterface,
       lastUpdate: 0,
       sync: { state: "queued", error: "", lastCheck: match?.sync?.lastCheck ?? 0, cachedAt: 0 },
       syncProgress: null,

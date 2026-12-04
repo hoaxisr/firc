@@ -51,6 +51,7 @@ export function cloneGroupWithNewIds(group: Group): Group {
       id: randomId(),
       url: list.url,
       interval: list.interval,
+      downloadInterface: list.downloadInterface,
       lastUpdate: 0,
       rulesTotal: 0,
       sync: syncIdle(),

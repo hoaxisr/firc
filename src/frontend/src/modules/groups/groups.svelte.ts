@@ -133,7 +133,7 @@ export type GroupDialogPayload = {
   icon?: string;
   interface: string | string[];
   devices: DeviceSelector;
-  lists?: { id?: string; url: string; interval: number }[];
+  lists?: (Pick<GroupList, "url" | "downloadInterface"> & { id?: string; interval: number })[];
   resolve: GroupResolve;
   cloudflare: boolean;
   position?: "start" | "end";
@@ -141,13 +141,17 @@ export type GroupDialogPayload = {
 
 export const LISTS_MAX = 16;
 
-function newList(taken: GroupList[], item: { url: string; interval: number }): GroupList {
+function newList(
+  taken: GroupList[],
+  item: NonNullable<GroupDialogPayload["lists"]>[number],
+): GroupList {
   let id = randomId();
   while (taken.some((list) => list.id === id)) id = randomId();
   return {
     id,
     url: item.url,
     interval: item.interval,
+    downloadInterface: item.downloadInterface,
     lastUpdate: 0,
     rulesTotal: 0,
     sync: syncIdle(),
@@ -221,7 +225,7 @@ type GroupsStoreOptions = {
 const OUTSIDE_WRITE =
   /^\/groups(\?|$|\/[0-9a-f]{8}(\?|$|\/rules))|^\/system\/autolist\/candidates\/[^/]+\/add/;
 
-const LIST_UNTRACKED = ["rulesTotal", "lastUpdate", "sync", "url", "interval"];
+const LIST_UNTRACKED = ["rulesTotal", "lastUpdate", "sync", "url", "interval", "downloadInterface"];
 
 const DAEMON_ONLY = ["live", "liveReason", "active", "interfaces"];
 
@@ -283,18 +287,34 @@ function bodyShape(group: any): Group {
       id: list.id,
       url: list.url,
       interval: list.interval,
+      downloadInterface: list.downloadInterface,
     })),
   } as Group;
 }
 
 export function mergeOutside(current: Group[], base: Group[], daemon: Group[]): Group[] {
   const [mine, was, now] = [current, base, daemon].map((side) => side.map(bodyShape));
-  return mergeById(mine, was, now, (mine, was, now) => ({
-    ...mergeFields(mine, was, now, ["rules"]),
-    rules: mergeById(mine.rules ?? [], was.rules ?? [], now.rules ?? [], (m, w, n) =>
+  return mergeById(mine, was, now, (mine, was, now) => {
+    const merged = mergeFields(mine, was, now, ["rules"]);
+    merged.rules = mergeById(mine.rules ?? [], was.rules ?? [], now.rules ?? [], (m, w, n) =>
       mergeFields(m, w, n),
-    ),
-  }));
+    );
+    merged.lists = merged.lists.map((list) => {
+      const local = mine.lists.find((item) => item.id === list.id);
+      const before = was.lists.find((item) => item.id === list.id);
+      const remote = now.lists.find((item) => item.id === list.id);
+      if (!local || !before || !remote) return list;
+      const downloadInterface =
+        (local.downloadInterface ?? "") === (before.downloadInterface ?? "")
+          ? remote.downloadInterface
+          : local.downloadInterface;
+      return {
+        ...list,
+        downloadInterface: downloadInterface ?? (before.downloadInterface ? "" : undefined),
+      };
+    });
+    return merged;
+  });
 }
 
 export function iconOnlyChanges(
@@ -324,6 +344,8 @@ export class GroupsStore {
     isOpen: (id) => Boolean(this.open_state[id]),
     query: () => this.searchValue.trim().toLowerCase(),
     isSaved: (groupId, listId) => this.listSaved(groupId, listId),
+    hasUnsavedDownloadInterface: (groupId, listId) =>
+      this.hasUnsavedDownloadInterface(this.data.find((group) => group.id === groupId), listId),
     pageLoaded: () => this.refreshDuplicateRuleIds(),
     acknowledgeListSaved: (groupId, listId) => {
       const list = this.data.find((g) => g.id === groupId)?.lists?.find((l) => l.id === listId);
@@ -333,11 +355,15 @@ export class GroupsStore {
       this.#listMetaBaseline.set(key, {
         url: list.url,
         interval: previous?.interval ?? list.interval ?? 86400,
+        downloadInterface: previous?.downloadInterface ?? "",
       });
     },
   });
 
-  #listMetaBaseline = new Map<string, { url: string; interval: number }>();
+  #listMetaBaseline = new Map<
+    string,
+    { url: string; interval: number; downloadInterface: string }
+  >();
 
   resetListMetaBaseline(groups: Group[]) {
     this.#listMetaBaseline.clear();
@@ -346,6 +372,7 @@ export class GroupsStore {
         this.#listMetaBaseline.set(listKey(group.id, list.id), {
           url: list.url,
           interval: list.interval ?? 86400,
+          downloadInterface: list.downloadInterface ?? "",
         });
       }
     }
@@ -366,13 +393,28 @@ export class GroupsStore {
       if (listId !== undefined && list.id !== listId) continue;
       const baseline = this.#listMetaBaseline.get(listKey(groupId, list.id));
       if (!baseline) return true;
-      if (list.url !== baseline.url || (list.interval ?? 86400) !== baseline.interval) return true;
+      if (
+        list.url !== baseline.url ||
+        (list.interval ?? 86400) !== baseline.interval ||
+        (list.downloadInterface ?? "") !== baseline.downloadInterface
+      ) {
+        return true;
+      }
     }
     return false;
   }
 
   listSaved(groupId: string, listId: string): boolean {
     return this.#listMetaBaseline.has(listKey(groupId, listId));
+  }
+
+  hasUnsavedDownloadInterface(group: Group | undefined, listId?: string): boolean {
+    if (!group) return false;
+    return (group.lists ?? []).some((list) => {
+      if (listId !== undefined && list.id !== listId) return false;
+      const saved = this.#listMetaBaseline.get(listKey(group.id, list.id));
+      return (list.downloadInterface ?? "") !== (saved?.downloadInterface ?? "");
+    });
   }
 
   get hasListMetaEdits(): boolean {
@@ -1240,7 +1282,11 @@ export class GroupsStore {
   #saves = 0;
 
   #hasEdits() {
-    return this.tracker.isDirty || this.lists.hasPendingEdits;
+    return (
+      this.tracker.isDirty ||
+      this.lists.hasPendingEdits ||
+      this.data.some((group) => this.hasUnsavedDownloadInterface(group))
+    );
   }
 
   #outsideWrite = (_method: string, url: string) => {
@@ -1371,6 +1417,7 @@ export class GroupsStore {
               id: list.id,
               url: list.url,
               interval: list.interval,
+              downloadInterface: list.downloadInterface,
               rulesTotal: now?.rulesTotal ?? list.rulesTotal,
               lastUpdate: now?.lastUpdate ?? list.lastUpdate,
               sync: now?.sync ?? list.sync,
@@ -1972,6 +2019,13 @@ export class GroupsStore {
         }
         if (live.interval !== item.interval) {
           live.interval = item.interval;
+          changed = true;
+        }
+        if (
+          item.downloadInterface !== undefined &&
+          (live.downloadInterface ?? "") !== item.downloadInterface
+        ) {
+          live.downloadInterface = item.downloadInterface;
           changed = true;
         }
         next.push(live);

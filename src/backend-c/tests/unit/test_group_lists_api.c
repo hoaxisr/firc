@@ -1358,6 +1358,22 @@ TEST the_preview_requires_a_url(void) {
     PASS();
 }
 
+TEST the_preview_uses_the_requested_interface(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&interface=lo", stub_url("/list"));
+    ASSERT_EQ(200, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&interface=firc-no-such-if", stub_url("/list"));
+    ASSERT_EQ(502, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&interface=bad/name", stub_url("/list"));
+    ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&interface=lo%%00extra", stub_url("/list"));
+    ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
+    harness_stop(h);
+    PASS();
+}
+
 TEST the_preview_returns_the_parsed_rules(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -3809,6 +3825,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_preview_of_an_html_page_says_so);
     RUN_TEST(the_preview_of_a_sing_box_list_shows_spec_and_counts);
     RUN_TEST(the_preview_requires_a_url);
+    RUN_TEST(the_preview_uses_the_requested_interface);
     RUN_TEST(the_preview_returns_the_parsed_rules);
     RUN_TEST(the_preview_fetch_failure_is_502);
     RUN_TEST(the_preview_fetch_failure_says_why);

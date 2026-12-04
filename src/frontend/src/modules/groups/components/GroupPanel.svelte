@@ -106,8 +106,10 @@
       group?.interface === DNS && group.resolve.fallback === false,
     ),
   );
-  let listSaved = $derived(
-    group ? (group.lists ?? []).every((list) => store.listSaved(group.id, list.id)) : false,
+  let canSyncLists = $derived(
+    group &&
+      !store.hasUnsavedDownloadInterface(group) &&
+      (group.lists ?? []).every((list) => store.listSaved(group.id, list.id)),
   );
   let ownRulesCount = $derived(group?.rules.length ?? 0);
   let listCount = $derived(group?.lists?.length ?? 0);
@@ -552,7 +554,7 @@
           {#if hasList}
             <Tooltip
               value={t(
-                !listSaved
+                !canSyncLists
                   ? "Save the group to sync its list"
                   : listCount > 1
                     ? "Sync all lists"
@@ -561,8 +563,8 @@
             >
               <Button
                 small
-                inactive={!listSaved}
-                aria-disabled={!listSaved}
+                inactive={!canSyncLists}
+                aria-disabled={!canSyncLists}
                 onclick={() =>
                   group.lists.length === 1
                     ? store.lists.syncList(group.id, group.lists[0].id)

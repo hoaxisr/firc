@@ -1,6 +1,7 @@
 #include "firc/groups.h"
 
 #include <ctype.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #include <curl/curl.h>
 
 #include "firc/bytebuf.h"
+#include "firc/ifacename.h"
 #include "firc/json.h"
 #include "firc/sub_fetch.h"
 #include "firc/subparse.h"
@@ -106,6 +108,7 @@ struct list_preview {
     firc_loop_t *loop;
     pthread_t thread;
     char *url;
+    char download_interface[IF_NAMESIZE];
     firc_http_deferred_t *pending; /* loop thread only; NULL once released or on a failed defer */
     atomic_bool abort_fetch; /* set when the client leaves or the daemon stops; read by the progress callback */
     atomic_bool stopping; /* set only by the stop: the thread then gives up retrying a refused post */
@@ -167,7 +170,8 @@ static void *preview_thread(void *arg) {
     long status = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     p->fetch_err = firc_sub_fetch_list_opts(p->url, FIRC_SUB_FETCH_MAX_BODY_BYTES, &body, &body_len,
-                                            preview_progress, p, &status, errbuf, sizeof errbuf);
+                                            preview_progress, p, &status, errbuf, sizeof errbuf,
+                                            p->download_interface);
     p->parse_err = FIRC_OK;
     if (p->fetch_err != FIRC_OK) {
         char why[CURL_ERROR_SIZE + 32];
@@ -244,6 +248,11 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         firc_http_res_write_error(res, 400, "list url is required");
         return;
     }
+    const char *interface = firc_http_req_query(req, "interface");
+    if (interface != NULL && !firc_is_interface_name(interface)) {
+        firc_http_res_write_error(res, 400, "invalid download interface");
+        return;
+    }
     if (ctx->n_previews >= FIRC_LIST_PREVIEW_MAX) {
         firc_http_res_write_error(res, 503, "too many list previews at once");
         return;
@@ -256,6 +265,7 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         return;
     }
     p->ctx = ctx;
+    if (interface != NULL) { snprintf(p->download_interface, sizeof(p->download_interface), "%s", interface); }
     p->loop = firc_http_res_loop(res);
     atomic_init(&p->abort_fetch, false);
     atomic_init(&p->stopping, false);

@@ -107,6 +107,7 @@ export class ListsController {
 
   #acknowledgeListSaved: (groupId: string, listId: string) => void;
   #isSaved: (groupId: string, listId: string) => boolean;
+  #hasUnsavedDownloadInterface: (groupId: string, listId?: string) => boolean;
   #pageLoaded: () => void;
 
   constructor(
@@ -117,6 +118,7 @@ export class ListsController {
       query: () => string;
       acknowledgeListSaved: (groupId: string, listId: string) => void;
       isSaved: (groupId: string, listId: string) => boolean;
+      hasUnsavedDownloadInterface: (groupId: string, listId?: string) => boolean;
       pageLoaded: () => void;
     },
   ) {
@@ -126,6 +128,7 @@ export class ListsController {
     this.#query = deps.query;
     this.#acknowledgeListSaved = deps.acknowledgeListSaved;
     this.#isSaved = deps.isSaved;
+    this.#hasUnsavedDownloadInterface = deps.hasUnsavedDownloadInterface;
     this.#pageLoaded = deps.pageLoaded;
   }
 
@@ -527,7 +530,7 @@ export class ListsController {
 
   async syncList(groupId: string, listId: string, url?: string): Promise<void> {
     const list = this.#list(groupId, listId);
-    if (!list) return;
+    if (!list || this.#hasUnsavedDownloadInterface(groupId, listId)) return;
 
     const target = url ?? list.url;
 
@@ -558,7 +561,7 @@ export class ListsController {
 
   async syncGroup(groupId: string): Promise<void> {
     const group = this.#getGroup(groupId);
-    if (!group?.lists?.length) return;
+    if (!group?.lists?.length || this.#hasUnsavedDownloadInterface(groupId)) return;
 
     if (!(await this.#confirmDiscard(groupId))) return;
 

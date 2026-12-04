@@ -205,7 +205,7 @@ static cache_outcome_t cache_load(run_ctx_t *c, const char *dir, const char *key
 static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set_t *ws,
                     firc_cancel_t *cancel, firc_sub_event_fn emit, void *ud)
 {
-    if (job == NULL || emit == NULL) {
+    if (job == NULL || emit == NULL || firc_cancel_raised(cancel)) {
         return;
     }
     run_ctx_t c = {.job = job, .cancel = cancel, .emit = emit, .ud = ud, .last_ms = 0};
@@ -223,13 +223,17 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
         started->kind = FIRC_SUB_EV_STARTED;
         post(&c, started);
     }
+    if (firc_cancel_raised(cancel)) {
+        firc_sub_event_free(res);
+        return;
+    }
 
     char key[17] = {0};
     if (cache_dir != NULL && job->url == NULL) {
         cache_dir = NULL;
     }
     if (cache_dir != NULL) {
-        firc_listcache_key(job->url, key);
+        firc_listcache_key_for_interface(job->url, job->download_interface, key);
         if (job->cache_first) {
             cache_outcome_t got = cache_load(&c, cache_dir, key, res);
             if (got == CACHE_CANCELED) {
@@ -244,7 +248,8 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     char *body = NULL;
     size_t len = 0;
     long status = 0;
-    firc_err_t ferr = firc_sub_fetch_list_ex(job->url, &body, &len, fetch_progress, &c, &status);
+    firc_err_t ferr = firc_sub_fetch_list_opts(job->url, FIRC_SUB_FETCH_MAX_BODY_BYTES, &body, &len, fetch_progress, &c,
+                                              &status, NULL, 0, job->download_interface);
     if (ferr == FIRC_ERR_CANCELED) {
         firc_sub_event_free(res);
         return;
@@ -401,6 +406,27 @@ static bool same_list(const firc_sub_job_t *a, const firc_sub_job_t *b)
     return firc_id_equal(a->group_id, b->group_id) && firc_id_equal(a->list_id, b->list_id);
 }
 
+void firc_sub_worker_cancel_list(firc_sub_worker_t *w, firc_id_t group_id, firc_id_t list_id)
+{
+    if (w == NULL) { return; }
+    firc_sub_job_t target = {.group_id = group_id, .list_id = list_id};
+    pthread_mutex_lock(&w->mu);
+    if (w->has_running && same_list(&w->running, &target)) { firc_cancel_raise(w->cancel); }
+    if (w->has_follow_up && same_list(&w->follow_up, &target)) {
+        free(w->follow_up.url);
+        memset(&w->follow_up, 0, sizeof(w->follow_up));
+        w->has_follow_up = false;
+    }
+    for (size_t i = 0; i < w->n_waiting; i++) {
+        if (!same_list(&w->waiting[i], &target)) { continue; }
+        free(w->waiting[i].url);
+        w->n_waiting--;
+        memmove(&w->waiting[i], &w->waiting[i + 1], (w->n_waiting - i) * sizeof(w->waiting[0]));
+        break;
+    }
+    pthread_mutex_unlock(&w->mu);
+}
+
 firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job)
 {
     if (w == NULL || job == NULL || job->url == NULL) {
@@ -471,6 +497,7 @@ static void *worker_main(void *arg)
         }
         w->running = w->waiting[0];
         w->has_running = true;
+        firc_cancel_clear(w->cancel);
         w->n_waiting--;
         if (w->n_waiting > 0) {
             memmove(&w->waiting[0], &w->waiting[1], w->n_waiting * sizeof(w->waiting[0]));
@@ -524,11 +551,9 @@ void firc_sub_worker_free(firc_sub_worker_t *w)
 
     pthread_mutex_lock(&w->mu);
     w->stopping = true;
+    firc_cancel_raise(w->cancel);
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
-
-    /* Ends the transfer in flight and stops anything more being emitted. */
-    firc_cancel_raise(w->cancel);
 
     if (w->started) {
         pthread_join(w->thread, NULL);
