@@ -104,6 +104,21 @@ static int on_wake(const int *idx, size_t n) {
     return 0;
 }
 
+static char g_epochs[8][32];
+static int g_epoch_n, g_clear_n;
+
+static void on_epoch(const char *token) {
+    pthread_mutex_lock(&g_mu);
+    if (g_epoch_n < 8) snprintf(g_epochs[g_epoch_n++], sizeof g_epochs[0], "%s", token);
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void on_clear(void) {
+    pthread_mutex_lock(&g_mu);
+    g_clear_n++;
+    pthread_mutex_unlock(&g_mu);
+}
+
 static void on_full(void) {
     pthread_mutex_lock(&g_mu);
     g_full++;
@@ -214,7 +229,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -236,6 +251,15 @@ int main(void) {
           ctlmap_lookup(htonl(0xc6120003u), &real) == CM_REAL);
     check("close posted, not acked", 1,
           ctlmap_take_closes(cb, cl, 2, NULL) == 1 && cb[0] == htonl(0xc6120000u) && cl[0] == 24);
+    put("epoch eth3\nepoch a/b\nepoch \xc3\xa9th\nepoch e\x01h\nepoch abcdefghijklmno\n"
+        "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nmap\n198.18.0.4 1.2.3.4\n\n");
+    check("verbs read in order before the next map", 3, wait_for(&g_map_ack_n, 3, 1000));
+    pthread_mutex_lock(&g_mu);
+    check("epoch verb: two tokens passed", 2, g_epoch_n);
+    check_str("epoch verb: a plain token", "eth3", g_epochs[0]);
+    check_str("epoch verb: 15 bytes accepted", "abcdefghijklmno", g_epochs[1]);
+    check("clear verb: exactly one clear", 1, g_clear_n);
+    pthread_mutex_unlock(&g_mu);
     settle();
     /* catches: an empty or partial set published before any of its nodes resolves */
     check("nothing pinned yet: nothing published", 0, g_pub_n);

@@ -9,6 +9,8 @@
 #include "firc/rulesnap.h"
 #include "firc/utf8.h"
 
+static const char k_desync_doh[] = "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query";
+
 struct firc_resolve_router {
     firc_dns_pipeline_t *pipeline;
     firc_resolve_table_t table;
@@ -21,6 +23,7 @@ const char *firc_resolve_source_name(firc_resolve_source_t s)
     case FIRC_RESOLVE_SOURCE_NONE: return "none";
     case FIRC_RESOLVE_SOURCE_GROUP: return "group";
     case FIRC_RESOLVE_SOURCE_FIRMWARE: return "firmware";
+    case FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT: return "desync-default";
     }
     return "none";
 }
@@ -106,6 +109,11 @@ static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r)
     } else if (r->dns_only) {
         r->source = FIRC_RESOLVE_SOURCE_GROUP;
         return;
+    } else if (in->desync && firc_resolver_list_parse(k_desync_doh, &own, NULL, 0) == FIRC_RESOLVER_LIST_OK) {
+        r->source = FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT;
+        src = own.servers;
+        n = own.n;
+        have_own = true;
     } else if (in->n_firmware > 0) {
         r->source = FIRC_RESOLVE_SOURCE_FIRMWARE;
         src = in->firmware;
@@ -201,6 +209,8 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
     char from[48];
     if (r->source == FIRC_RESOLVE_SOURCE_GROUP) {
         snprintf(from, sizeof(from), "resolve.server");
+    } else if (r->source == FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT) {
+        snprintf(from, sizeof(from), "firc's DoH default for a desync tunnel");
     } else {
         snprintf(from, sizeof(from), "the firmware's for %s", r->iface);
     }
@@ -216,6 +226,8 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
         w = snprintf(buf, cap, "uses the common upstream: a blackhole group has no tunnel");
     } else if (r->source == FIRC_RESOLVE_SOURCE_NONE) {
         w = snprintf(buf, cap, "uses the common upstream: the firmware binds no resolver to %s", r->iface);
+    } else if (r->n_servers == 0 && r->source == FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT) {
+        w = snprintf(buf, cap, "uses the common upstream: %s has no DoH client", from);
     } else if (r->n_servers == 0) {
         if (r->source == FIRC_RESOLVE_SOURCE_GROUP) {
             w = snprintf(buf, cap,

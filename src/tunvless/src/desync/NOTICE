@@ -1,0 +1,40 @@
+firc is released under the GNU General Public License version 3.
+
+The Golden profile rows come from igareck/anti-dpi-for-russia (GPL-3),
+revision fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf, linux/data/catalogue.json.
+
+The packet-stage algorithms and the default TLS template come from
+bol-van/zapret2 (MIT), reproduced below.
+
+The embedded Igareck Golden/Silver catalogue is from:
+https://github.com/igareck/anti-dpi-for-russia
+Revision: fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf
+File: linux/data/catalogue.json
+Author: igareck. Distributed under GNU GPL version 3, as is this repository.
+The repository root LICENSE contains the applicable license terms.
+
+Packet-stage algorithms and the default TLS template are ported from
+bol-van/zapret2 (nfq2/protocol.c, nfq2/params.c and lua/zapret-antidpi.lua).
+The upstream Zapret2 license follows.
+
+MIT License
+
+Copyright (c) 2016-2026 bol-van
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

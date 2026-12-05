@@ -3,6 +3,7 @@ import { t } from "../../data/locale.svelte";
 import { settings } from "../settings/settings.svelte";
 
 import type {
+  DesyncKey,
   Tunnel,
   TunnelHeader,
   TunnelHeadersRes,
@@ -17,6 +18,7 @@ import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
 import { deviceProblem, restartingDevices } from "./tunnel-editor";
 import {
+  defaultDesyncTunnel,
   defaultTunnel,
   fieldRefusal,
   MAX_TUNNELS,
@@ -29,7 +31,7 @@ import {
   type TunnelFieldError,
 } from "./tunnels-data";
 
-const STATE_POLL_MS = 2000 as const;
+export const STATE_POLL_MS = 2000 as const;
 const STATE_TIMEOUT_MS = 4000 as const;
 
 export class TunnelsStore {
@@ -43,7 +45,10 @@ export class TunnelsStore {
   headerDefaults = $state<TunnelHeader[]>([]);
   polling = $state(false);
   nodeRows = $state<Record<string, TunnelPreviewRow[]>>({});
+  desyncRows = $state<Record<string, DesyncKey[]>>({});
+  desyncStale = $state<Record<string, boolean>>({});
 
+  #desyncBusy = new Set<string>();
   #dispose: (() => void) | null = null;
   #active = false;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -176,6 +181,63 @@ export class TunnelsStore {
       ...($state.snapshot(this.data) as Tunnel[]),
     ];
     this.data.push(withKey(defaultTunnel(taken)));
+  }
+
+  addDesyncTunnel() {
+    if (!this.canAdd) return;
+    const taken = [
+      ...(JSON.parse(this.#baseline) as Tunnel[]),
+      ...($state.snapshot(this.data) as Tunnel[]),
+    ];
+    this.data.push(withKey(defaultDesyncTunnel(taken)));
+  }
+
+  async loadDesync(id: string): Promise<void> {
+    if (this.#desyncBusy.has(id)) return;
+    this.#desyncBusy.add(id);
+    try {
+      const answer = await fetcher.get<{ keys?: DesyncKey[] }>(
+        `/tunnels/${encodeURIComponent(id)}/desync`,
+        { quiet: true, signal: AbortSignal.timeout(STATE_TIMEOUT_MS) },
+      );
+      this.desyncRows[id] = answer?.keys ?? [];
+      this.desyncStale[id] = false;
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
+        this.desyncRows[id] = [];
+      }
+      this.desyncStale[id] = true;
+      console.error(
+        "Failed to load the desync memory:",
+        error instanceof Error ? error.name : "error",
+      );
+    } finally {
+      this.#desyncBusy.delete(id);
+    }
+  }
+
+  async clearDesync(id: string): Promise<boolean> {
+    try {
+      await fetcher.post(`/tunnels/${encodeURIComponent(id)}/desync/clear`, {}, { quiet: true });
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 503) {
+        const busy = error.message.includes("starting or stopping");
+        toast.warning(
+          t(
+            busy
+              ? "The tunnel is starting or stopping, try again"
+              : "Tunnels are not running, try again later",
+          ),
+        );
+      } else if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
+        toast.warning(t("This tunnel is no longer a desync tunnel"));
+      } else {
+        toast.error(t("Request failed"));
+      }
+      return false;
+    }
+    this.desyncRows[id] = [];
+    return true;
   }
 
   removeTunnel(id: string) {

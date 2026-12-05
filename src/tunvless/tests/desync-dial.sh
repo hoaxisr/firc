@@ -1,0 +1,1413 @@
+#!/bin/sh
+set -u
+skip() { echo "desync-dial: $1 — cannot run"; exit 77; }
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BIN="${TUNVLESS:-$HERE/../out/tunvless}"
+[ -x "$BIN" ] || skip "no binary $BIN"
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+PRE="${DSYMEMPRE:-$HERE/../out/tests/dsymempre}"
+[ -x "$PRE" ] || skip "no preload tool $PRE (make out/tests/dsymempre)"
+PRE="$(cd "$(dirname "$PRE")" && pwd)/$(basename "$PRE")"
+
+for t in ip python3 unshare mount iptables openssl; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
+
+if [ "${DSY_INNER:-}" != 1 ]; then
+    NS=-mn
+    [ "$(id -u)" = 0 ] || NS=-Urmn
+    unshare $NS true 2>/dev/null || skip "unshare $NS unavailable"
+    DSY_INNER=1 TUNVLESS="$BIN" DSYMEMPRE="$PRE" exec unshare $NS sh "$0" "$@"
+fi
+mount -t tmpfs none /run 2>/dev/null || skip "cannot mount tmpfs on /run"
+ip link set lo up 2>/dev/null
+
+tmp="$(mktemp -d)"
+pass=0 fail=0
+PP="" TP=""
+cleanup() {
+    exec 7>&- 2>/dev/null
+    [ -n "$TP" ] && kill "$TP" 2>/dev/null
+    [ -n "$PP" ] && kill "$PP" 2>/dev/null
+    [ -n "$PP2" ] && kill "$PP2" 2>/dev/null
+    ip netns del dsd-c 2>/dev/null
+    ip netns del dsd-r 2>/dev/null
+    ip netns del dsd-s 2>/dev/null
+    if [ "$fail" != 0 ]; then echo "--- tunvless log"; tail -n 40 "$tmp/tun.log" 2>/dev/null; fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+check() {
+    if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   $1"; else
+        fail=$((fail + 1)); printf 'FAIL %s\n  expected: %s\n  actual:   %s\n' "$1" "$2" "$3"
+    fi
+}
+wait_in() {
+    i=0
+    while [ $i -lt 50 ] && ! grep -qF "$2" "$1" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+}
+
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" -days 2 -subj /CN=dsd.test >/dev/null 2>&1 \
+    || skip "openssl cert"
+
+for n in c r s; do ip netns add dsd-$n || skip "netns add"; done
+ip link add vc type veth peer name vr1
+ip link add vs type veth peer name vr2
+ip link set vc netns dsd-c; ip link set vr1 netns dsd-r
+ip link set vs netns dsd-s; ip link set vr2 netns dsd-r
+ip netns exec dsd-c ip addr add 10.77.0.1/24 dev vc
+ip netns exec dsd-c ip link set vc up
+ip netns exec dsd-c ip link set lo up
+ip netns exec dsd-c ip route add 198.18.0.0/15 via 10.77.0.2
+ip netns exec dsd-r ip addr add 10.77.0.2/24 dev vr1
+ip netns exec dsd-r ip addr add 10.78.0.1/24 dev vr2
+ip netns exec dsd-r ip link set vr1 up
+ip netns exec dsd-r ip link set vr2 up
+ip netns exec dsd-r ip link set lo up
+ip netns exec dsd-r sysctl -qw net.ipv4.ip_forward=1
+ip netns exec dsd-s ip addr add 10.78.0.2/24 dev vs
+ip netns exec dsd-s ip addr add 10.78.0.3/24 dev vs
+ip netns exec dsd-s ip link set vs up
+ip netns exec dsd-s ip link set lo up
+ip netns exec dsd-r ip -6 addr add fd00:78::1/64 dev vr2 nodad 2>/dev/null
+ip netns exec dsd-s ip -6 addr add fd00:78::2/64 dev vs nodad 2>/dev/null
+ip netns exec dsd-r iptables -t nat -A PREROUTING -i vr1 -p tcp --dport 443 -j REDIRECT --to-ports 3600 \
+    || skip "iptables REDIRECT"
+
+mkfifo "$tmp/in"
+EV="$tmp/ev"
+
+start_peer() {
+    [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""; }
+    rm -f "$tmp/peer.out"
+    ip netns exec dsd-s python3 -I "$HERE/desync-dpi-peer.py" "${2:-10.78.0.2}" 443 "$tmp/c.pem" "$tmp/k.pem" \
+        "$1" vs 10.78.0.1 >"$tmp/peer.out" 2>"$tmp/peer.err" &
+    PP=$!
+    wait_in "$tmp/peer.out" READY
+}
+
+push_map() {
+    before="$(grep -c '"type":"map"' "$EV" 2>/dev/null)"
+    printf 'map\n%s\n\n' "$1" >&7
+    i=0
+    while [ $i -lt 30 ] && [ "$(grep -c '"type":"map"' "$EV" 2>/dev/null)" -le "$before" ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
+stop_tun() {
+    [ -n "$TP" ] && { kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null; TP=""; }
+}
+
+start_tun() {
+    [ -n "$TP" ] && { kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null; TP=""; }
+    : >"$EV"
+    ip netns exec dsd-r "$BIN" --desync --desync-mem "$1" --control -d dsd0 -m "${2:-4660}" \
+        --tcp-port 3600 --tcp-pool 198.18.0.0/15 <"$tmp/in" >"$EV" 2>>"$tmp/tun.log" &
+    TP=$!
+    wait_in "$EV" '"ready"'
+    ip netns exec dsd-r ip route replace 198.18.0.0/15 dev dsd0 2>/dev/null
+    printf 'map\n198.18.0.5 10.78.0.2\n\n' >&7
+    wait_in "$EV" '"type":"map"'
+}
+
+exec 7<>"$tmp/in"
+
+start_tun "$tmp/mem.bin"
+check "nodeless desync tunnel reports ready" '{"type":"ready","dev":"dsd0","tcpPort":3600}' "$(grep '"ready"' "$EV" | head -1)"
+check "the memory file is created at start" yes "$([ -s "$tmp/mem.bin" ] && echo yes || echo no)"
+check "a map command is acknowledged" '{"type":"map","count":1}' "$(grep '"type":"map"' "$EV" | head -1)"
+
+CLIENT='
+import socket, ssl, sys
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 8)
+t = ctx.wrap_socket(s, server_hostname="dsd.test")
+msg = bytes(range(256)) * 800
+t.sendall(msg)
+got = b""
+while len(got) < len(msg):
+    d = t.recv(65536)
+    if not d:
+        break
+    got += d
+t.sendall(b"bye")
+tail = t.recv(16)
+print("OK" if got == msg and tail == b"bye" else "BAD %d %r" % (len(got), tail))
+'
+start_peer echo
+check "a TLS flow through the redirect relays both ways" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT" 2>&1 | tail -n 1)"
+check "a second flow also relays" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT" 2>&1 | tail -n 1)"
+
+CLIENT_RAW='
+import socket
+s = socket.create_connection(("198.18.0.5", 443), 8)
+msg = b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n"
+s.sendall(msg)
+got = b""
+while len(got) < len(msg):
+    d = s.recv(4096)
+    if not d:
+        break
+    got += d
+print("OK" if got == msg else "BAD %r" % got)
+'
+start_peer plain
+check "passthrough_non_tls reaches the server verbatim" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_RAW" 2>&1 | tail -n 1)"
+
+CLIENT_NOSNI='
+import socket, struct
+body = b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x00\x2f" + b"\x01\x00" + b"\x00\x00"
+hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+rec = b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+s = socket.create_connection(("198.18.0.5", 443), 8)
+s.sendall(rec)
+got = b""
+while len(got) < len(rec):
+    d = s.recv(4096)
+    if not d:
+        break
+    got += d
+print("OK" if got == rec else "BAD %r" % got)
+'
+start_peer plain
+check "passthrough_no_sni reaches the server verbatim" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_NOSNI" 2>&1 | tail -n 1)"
+
+CLIENT_SLOW='
+import socket, time
+s = socket.create_connection(("198.18.0.5", 443), 8)
+s.sendall(b"\x16\x03\x01\x02\x00")
+got = s.recv(64)
+s.sendall(b"more")
+echo = b""
+deadline = time.time() + 3
+while b"more" not in echo and time.time() < deadline:
+    d = s.recv(64)
+    if not d:
+        break
+    echo += d
+print("OK" if got.startswith(b"HELLO") and b"more" in echo else "BAD %r %r" % (got, echo))
+'
+start_peer greet
+check "passthrough_slow_hello (server speaks first) relays" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_SLOW" 2>&1 | tail -n 1)"
+
+check "no profile is recorded for the passthrough flows" 0 \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/mem.bin" dsd.test total 2>/dev/null)"
+
+"$PRE" "$tmp/memb.bin" dsd.test 6 || skip "preload memb"
+start_tun "$tmp/memb.bin"
+start_peer dpi
+CLIENT_DPI='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 10)
+t = ctx.wrap_socket(s, server_hostname="dsd.test")
+t.sendall(b"ping")
+got = t.recv(16)
+print("OK" if got == b"ping" else "BAD %r" % got)
+'
+check "opens_through_reset_dpi_one_attempt gets a server response" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+check "the DPI case makes exactly one upstream connection" 1 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+check "dsymem records exactly one win on the winning profile" "6 2 2" \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/memb.bin" dsd.test win 2>/dev/null)"
+
+"$PRE" "$tmp/memc.bin" dsd.test 6 || skip "preload memc"
+start_tun "$tmp/memc.bin"
+start_peer alert
+CLIENT_ALERT='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 10)
+try:
+    ctx.wrap_socket(s, server_hostname="dsd.test")
+    print("NOALERT")
+except ssl.SSLError as e:
+    print("ALERT" if "alert" in str(e).lower() else "SSLERR")
+except Exception as e:
+    print("ERR %r" % e)
+'
+check "alert_passed_not_retried delivers the alert to the client" ALERT \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_ALERT" 2>&1 | tail -n 1)"
+sleep 0.5
+check "the alert case makes exactly one upstream connection" 1 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+check "dsymem records the alert as a failure" "6 1 2" \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/memc.bin" dsd.test fail 2>/dev/null)"
+
+"$PRE" "$tmp/memv.bin" dsd.test 6 || skip "preload memv"
+start_tun "$tmp/memv.bin"
+start_peer echo fd00:78::2
+push_map "198.18.0.6 fd00:78::2"
+CLIENT_V6='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.6", 443), 10)
+t = ctx.wrap_socket(s, server_hostname="dsd.test")
+t.sendall(b"v6ping")
+got = t.recv(16)
+print("OK" if got == b"v6ping" else "BAD %r" % got)
+'
+check "a v6-key TLS flow relays untouched even with a ranked profile" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_V6" 2>&1 | tail -n 1)"
+sleep 0.5
+check "the v6 flow is never played and records nothing" "6 1 1" \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/memv.bin" dsd.test win 2>/dev/null)"
+
+rm -f "$tmp/mem1.bin"
+start_tun "$tmp/mem1.bin"
+start_peer dpi
+check "opens_through_reset_dpi (cold) gets a server response after a replay" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A1="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "the cold DPI flow makes a second connection (replay in the capture)" yes \
+    "$([ "${A1:-0}" -ge 2 ] && echo yes || echo no)"
+stop_tun
+check "dsymem records the pass-through loss and one win after the cold replay" "1 2" \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/mem1.bin" dsd.test sum 2>/dev/null)"
+
+CLIENT_EXH='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 10)
+try:
+    t = ctx.wrap_socket(s, server_hostname="dsd.test")
+    t.sendall(b"ping")
+    print("OK" if t.recv(16) == b"ping" else "BAD")
+except Exception:
+    print("RESET")
+'
+
+rm -f "$tmp/mem2.bin"
+start_tun "$tmp/mem2.bin"
+start_peer dpi
+check "learns_then_reuses: the first flow opens (replay)" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+B2="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+R2="$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A2="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "learns_then_reuses: the second flow also opens" OK "$R2"
+check "learns_then_reuses: the second flow opens in one attempt (no replay)" 1 "$((A2 - B2))"
+stop_tun
+
+rm -f "$tmp/mem6.bin"
+start_tun "$tmp/mem6.bin"
+start_peer dpi
+check "save_and_reload: a cold flow learns a winner" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+stop_tun
+start_tun "$tmp/mem6.bin"
+B6="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+R6="$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A6="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "save_and_reload: the flow after reload opens" OK "$R6"
+check "save_and_reload: the reloaded winner opens in one attempt" 1 "$((A6 - B6))"
+stop_tun
+
+rm -f "$tmp/mem3.bin"
+start_tun "$tmp/mem3.bin"
+start_peer rstall
+check "exhaustion_resets_client: the client is reset, not hung" RESET \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_EXH" 2>&1 | tail -n 1)"
+sleep 0.5
+check "exhaustion makes max_attempts upstream connections" 3 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+check "exhaustion records the losses, the pass-through one too" "0 3" \
+    "$(python3 -I "$HERE/dsymemdump.py" "$tmp/mem3.bin" dsd.test sum 2>/dev/null)"
+
+rm -f "$tmp/mem3b.bin"
+start_tun "$tmp/mem3b.bin"
+start_peer rstall
+cpids=""
+for i in 1 2 3; do
+    ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_EXH" >"$tmp/c$i.out" 2>&1 &
+    cpids="$cpids $!"
+done
+for p in $cpids; do wait "$p"; done
+sleep 0.5
+check "exhaustion: a non-probe flow (slots full) stops after one attempt" 7 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+"$PRE" "$tmp/mem5.bin" dsd.test 6 || skip "preload mem5"
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p tcp --syn -m mark --mark 4660 -m comment --comment msyn \
+    || skip "iptables mangle mark"
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p tcp ! --syn -m mark --mark 4660 -m comment --comment mdat
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p tcp --syn -m mark --mark 0 -m comment --comment usyn
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p tcp ! --syn -m mark --mark 0 -m comment --comment udat
+mcount() { ip netns exec dsd-r iptables -t mangle -L OUTPUT -nvx 2>/dev/null | awk -v c="$1" 'index($0, c){print $1; exit}'; }
+
+ip netns exec dsd-r iptables -t mangle -Z OUTPUT
+start_tun "$tmp/mem5.bin" 4660
+start_peer dpi
+check "fakes_share_mark: the marked flow opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+stop_tun
+ms="$(mcount msyn)"; md="$(mcount mdat)"; us="$(mcount usyn)"
+check "fakes_share_mark: the real SYN carries the process mark" yes \
+    "$([ "${ms:-0}" -ge 1 ] && echo yes || echo no)"
+check "fakes_share_mark: the injected fakes carry the process mark" yes \
+    "$([ "${md:-0}" -ge 2 ] && echo yes || echo no)"
+check "fakes_share_mark: the marked flow sends nothing unmarked" 0 "${us:-x}"
+
+ip netns exec dsd-r iptables -t mangle -Z OUTPUT
+start_tun "$tmp/mem5.bin" 0
+start_peer dpi
+check "fakes_share_mark: the unmarked flow opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+stop_tun
+us2="$(mcount usyn)"; ud2="$(mcount udat)"; ms2="$(mcount msyn)"
+check "fakes_share_mark: the default flow leaves its SYN unmarked" yes \
+    "$([ "${us2:-0}" -ge 1 ] && echo yes || echo no)"
+check "fakes_share_mark: the default flow leaves its fakes unmarked" yes \
+    "$([ "${ud2:-0}" -ge 2 ] && echo yes || echo no)"
+check "fakes_share_mark: the default flow carries no process mark" 0 "${ms2:-x}"
+
+CLIENT_B='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.7", 443), 5)
+t = ctx.wrap_socket(s, server_hostname="dsd.test")
+t.sendall(b"bflow")
+print("OK" if t.recv(16) == b"bflow" else "BAD")
+'
+rm -f "$tmp/mem4.bin"
+start_tun "$tmp/mem4.bin"
+push_map "198.18.0.7 10.78.0.3"
+start_peer rstall
+rm -f "$tmp/peerB.out"
+ip netns exec dsd-s python3 -I "$HERE/desync-dpi-peer.py" 10.78.0.3 443 "$tmp/c.pem" "$tmp/k.pem" echo vs 10.78.0.1 \
+    >"$tmp/peerB.out" 2>"$tmp/peerB.err" &
+PP2=$!
+wait_in "$tmp/peerB.out" READY
+ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_EXH" >"$tmp/a.out" 2>&1 &
+APID=$!
+wait_in "$tmp/peer.out" "ACCEPT 1"
+ip netns exec dsd-r iptables -A OUTPUT -d 10.78.0.2 -p tcp --syn -j DROP
+t0="$(date +%s.%N)"
+RB="$(ip netns exec dsd-c timeout 10 python3 -I -c "$CLIENT_B" 2>&1 | tail -n 1)"
+t1="$(date +%s.%N)"
+sleep 1.5
+AOUT="$(cat "$tmp/a.out" 2>/dev/null)"
+AACC="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+kill "$APID" 2>/dev/null
+ip netns exec dsd-r iptables -D OUTPUT -d 10.78.0.2 -p tcp --syn -j DROP 2>/dev/null
+check "retry_does_not_block_loop: flow B relays while A's retry hangs" OK "$RB"
+check "retry_does_not_block_loop: flow B is not blocked by A" yes \
+    "$(awk -v a="$t0" -v b="$t1" 'BEGIN{print (b-a < 2.0) ? "yes" : "no"}')"
+check "retry_does_not_block_loop: A connected once then its retry is blackholed" 1 "${AACC:-x}"
+check "retry_does_not_block_loop: A is still hung on its retry, not failed" "" "$AOUT"
+stop_tun
+
+"$PRE" "$tmp/memf.bin" dsd.test 6 0:f || skip "preload memf"
+ip netns exec dsd-r sysctl -qw net.ipv4.tcp_timestamps=0
+start_tun "$tmp/memf.bin"
+start_peer rstcap
+check "fail_closed_after_attempt: the client is reset, not relayed" RESET \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_EXH" 2>&1 | tail -n 1)"
+sleep 2
+check "fail_closed_after_attempt: no plaintext hello reaches the server" 0 \
+    "$(grep -c '^PLAIN1' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+ip netns exec dsd-r sysctl -qw net.ipv4.tcp_timestamps=1
+
+CLIENT_FIN='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+b = ctx.wrap_bio(inb, outb, server_hostname="dsd.test")
+try:
+    b.do_handshake()
+except ssl.SSLWantReadError:
+    pass
+hello = outb.read()
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.sendall(hello)
+s.settimeout(20)
+try:
+    d = s.recv(64)
+    print("FIN" if d == b"" else "DATA %r" % d)
+except ConnectionResetError:
+    print("RESET")
+except Exception as e:
+    print("OTHER %r" % e)
+'
+rm -f "$tmp/memfin.bin"
+start_tun "$tmp/memfin.bin"
+start_peer finclose
+check "fail_closed_on_fin: a graceful upstream FIN still resets the client" RESET \
+    "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_FIN" 2>&1 | tail -n 1)"
+sleep 0.5
+check "fail_closed_on_fin makes max_attempts upstream connections" 3 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+CLIENT_HOLDFIN='
+import socket
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.sendall(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03")
+s.settimeout(20)
+try:
+    d = s.recv(64)
+    print("FIN" if d == b"" else "DATA %r" % d)
+except ConnectionResetError:
+    print("RESET")
+except Exception as e:
+    print("OTHER %r" % e)
+'
+rm -f "$tmp/memhold.bin"
+start_tun "$tmp/memhold.bin"
+start_peer holdfin
+check "fail_closed_on_hold_fin: a FIN during hold still resets the client" RESET \
+    "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_HOLDFIN" 2>&1 | tail -n 1)"
+stop_tun
+
+CLIENT_POST='
+import socket, ssl, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+b = ctx.wrap_bio(inb, outb, server_hostname="dsd.test")
+try:
+    b.do_handshake()
+except ssl.SSLWantReadError:
+    pass
+hello = outb.read()
+extra = b"post-hello-chunk-after-the-verdict"
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.sendall(hello)
+time.sleep(0.4)
+s.sendall(extra)
+want = hello + extra
+got = b""
+s.settimeout(12)
+try:
+    while len(got) < len(want):
+        d = s.recv(65536)
+        if not d:
+            break
+        got += d
+except Exception:
+    pass
+print("OK" if got == want else "BAD %d/%d" % (len(got), len(want)))
+'
+rm -f "$tmp/mempost.bin"
+start_tun "$tmp/mempost.bin"
+start_peer rst1echo
+check "post_hello_bytes_survive_retry: winner gets hello+extra in order" OK \
+    "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_POST" 2>&1 | tail -n 1)"
+sleep 0.5
+check "post_hello_bytes_survive_retry: the flow replayed" yes \
+    "$([ "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)" -ge 2 ] && echo yes || echo no)"
+stop_tun
+
+DUMP() { python3 -I "$HERE/dsymemdump.py" "$@" 2>/dev/null; }
+dsy_of() { grep -F '"type":"dsy","key":"'"$1"'"' "$EV" 2>/dev/null; }
+dsy_n() { dsy_of "$1" | grep -c .; }
+dsy_won() { dsy_of "$1" | grep -c '"wins":[1-9]'; }
+dsy_last_won() { dsy_of "$1" | grep '"wins":[1-9]' | tail -n 1; }
+dsy_last() { dsy_of "$1" | tail -n 1 | sed 's/,"at":[0-9]*,"keys":[0-9]*}$//; s/^{"type":"dsy","key":"[^"]*",//'; }
+dsy_keys() { dsy_of "$1" | tail -n 1 | sed 's/.*,"keys":\([0-9]*\)}$/\1/'; }
+dsy_at() { dsy_of "$1" | tail -n 1 | sed 's/.*"at":\([0-9]*\),"keys":[0-9]*}$/\1/'; }
+resets() { grep -cE '^\{"type":"dsy","reset":true,"keys":[0-9]+\}$' "$EV" 2>/dev/null; }
+last_reset() { grep -F '"reset":true' "$EV" 2>/dev/null | tail -n 1; }
+wait_count() {
+    i=0
+    while [ $i -lt 40 ] && [ "$(eval "$1")" -lt "$2" ]; do sleep 0.2; i=$((i + 1)); done
+}
+DSY_RE='^{"type":"dsy","key":"[a-z0-9.-]*","id":[0-9]*,"wins":[0-9]*,"losses":[0-9]*,"at":[0-9]*,"keys":[0-9]*}$'
+
+rm -f "$tmp/mems.bin"
+start_tun "$tmp/mems.bin"
+start_peer dpi
+check "dsy_on_best_change: no dsy line before any flow" 0 "$(grep -c '"type":"dsy"' "$EV")"
+t0="$(date +%s)"
+check "dsy_on_best_change: a cold flow learns" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+wait_count 'dsy_won dsd.test' 1
+t1="$(date +%s)"
+check "dsy_on_best_change: one dsy line with a win for the learned host" 1 "$(dsy_won dsd.test)"
+check "dsy_on_best_change: the line has the event shape" yes \
+    "$([ "$(dsy_n dsd.test)" -ge 1 ] && ! dsy_of dsd.test | grep -vqx "$DSY_RE" && echo yes || echo no)"
+AT="$(dsy_last_won dsd.test | sed 's/.*"at":\([0-9]*\),"keys":[0-9]*}$/\1/')"
+check "dsy_on_best_change: at is the time of the switch" yes \
+    "$([ "${AT:-0}" -ge "$t0" ] && [ "${AT:-0}" -le "$t1" ] && echo yes || echo no)"
+check "dsy_on_best_change: the line counts one name" 1 "$(dsy_keys dsd.test)"
+W1="$(dsy_last_won dsd.test | sed 's/.*"wins":\([0-9]*\),.*/\1/')"
+check "dsy_on_use: a reused winner flows" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+wait_count 'dsy_won dsd.test' 2
+sleep 1.5
+check "dsy_on_use: the reuse is emitted again" 2 "$(dsy_won dsd.test)"
+check "dsy_on_use: its wins grew by one" "$((W1 + 1))" "$(dsy_last dsd.test | sed 's/.*"wins":\([0-9]*\),.*/\1/')"
+check "dsy_on_use: at stays the switch time" "$AT" "$(dsy_at dsd.test)"
+LAST="$(dsy_last dsd.test)"
+stop_tun
+check "dsy_on_use: the last line is the saved top with its counts" "$(DUMP "$tmp/mems.bin" dsd.test top)" "$LAST"
+
+INO0="$(stat -c %i "$tmp/mems.bin")"
+start_tun "$tmp/mems.bin"
+check "restart_dumps_snapshot: an unchanged memory is not rewritten at start" "$INO0" "$(stat -c %i "$tmp/mems.bin")"
+check "restart_dumps_snapshot: ready comes first" yes "$(head -n 1 "$EV" | grep -qF '"ready"' && echo yes || echo no)"
+check "restart_dumps_snapshot: the learned host is dumped at ready" 1 "$(dsy_n dsd.test)"
+check "restart_dumps_snapshot: the dump is the saved top" "$(DUMP "$tmp/mems.bin" dsd.test top)" "$(dsy_last dsd.test)"
+check "restart_dumps_snapshot: the dump keeps the switch time" "$AT" "$(dsy_at dsd.test)"
+check "restart_dumps_snapshot: the dump counts one name" 1 "$(dsy_keys dsd.test)"
+check "restart_dumps_snapshot: the dump sits right after ready" yes \
+    "$(sed -n 2p "$EV" | grep -qF '"key":"dsd.test"' && echo yes || echo no)"
+stop_tun
+
+DSY_AT=$(($(date +%s) + 1000000)) "$PRE" "$tmp/memf.bin" dsd.test 7 || skip "preload memf"
+INO0="$(stat -c %i "$tmp/memf.bin")"
+start_tun "$tmp/memf.bin"
+check "boot_clock_keeps_memory: stamps ahead of the clock are dumped" '"id":7,"wins":1,"losses":0' "$(dsy_last dsd.test)"
+check "boot_clock_keeps_memory: the file is not rewritten at start" "$INO0" "$(stat -c %i "$tmp/memf.bin")"
+stop_tun
+check "boot_clock_keeps_memory: the stop keeps the entries" 2 "$(DUMP "$tmp/memf.bin" x entries)"
+
+"$PRE" "$tmp/memk.bin" other.test 3 || skip "preload memk"
+"$PRE" "$tmp/memk.bin" dsd.test 7 || skip "preload memk"
+start_tun "$tmp/memk.bin"
+check "keys_counts_every_name: the dump counts both names" "2 2" "$(dsy_keys other.test) $(dsy_keys dsd.test)"
+start_peer dpi
+check "keys_counts_every_name: a flow for one name" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+wait_count 'dsy_n dsd.test' 2
+check "keys_counts_every_name: a line for one name still counts both" 2 "$(dsy_keys dsd.test)"
+stop_tun
+
+"$PRE" "$tmp/memt.bin" dsd.test 0:f 0:f 0:f 7 8 || skip "preload memt"
+start_tun "$tmp/memt.bin"
+check "dsy_trailing_change_flushed: the preload dumps its top" '"id":7,"wins":1,"losses":0' "$(dsy_last dsd.test)"
+start_peer rst2echo
+check "dsy_trailing_change_flushed: a flow opens on its third attempt" OK \
+    "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_POST" 2>&1 | tail -n 1)"
+check "dsy_trailing_change_flushed: three upstream attempts" 3 "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+sleep 2.5
+TLAST="$(dsy_last dsd.test)"
+TN="$(dsy_n dsd.test)"
+stop_tun
+TTOP="$(DUMP "$tmp/memt.bin" dsd.test top)"
+check "dsy_trailing_change_flushed: the top moved past both preloaded ids" yes \
+    "$(case "$TTOP" in '"id":7,'*|'"id":8,'*|none) echo no;; *) echo yes;; esac)"
+check "dsy_trailing_change_flushed: the last line is the final top" "$TTOP" "$TLAST"
+check "dsy_trailing_change_flushed: the dump plus one to three switch lines" yes \
+    "$([ "${TN:-0}" -ge 2 ] && [ "${TN:-0}" -le 4 ] && echo yes || echo no)"
+
+start_tun "$tmp/mems.bin"
+check "reset_after_clear: memory loaded before the clear" 1 "$(dsy_n dsd.test)"
+printf 'clear\n' >&7
+wait_count resets 1
+check "reset_after_clear: a reset line follows the clear" 1 "$(resets)"
+check "reset_after_clear: the reset counts no names" '{"type":"dsy","reset":true,"keys":0}' "$(last_reset)"
+sleep 0.5
+check "reset_after_clear: the file is rewritten empty at once" 0 "$(DUMP "$tmp/mems.bin" x entries)"
+start_peer dpi
+B="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_clear: a flow after the clear still opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_clear: the cleared winner is relearned by a replay" yes \
+    "$([ $((A - B)) -ge 2 ] && echo yes || echo no)"
+wait_count 'dsy_n dsd.test' 2
+check "reset_after_clear: the relearned host is emitted again" yes "$([ "$(dsy_n dsd.test)" -ge 2 ] && echo yes || echo no)"
+check "reset_after_clear: the process lives on" yes "$(kill -0 "$TP" 2>/dev/null && echo yes || echo no)"
+stop_tun
+
+rm -f "$tmp/meme.bin"
+start_tun "$tmp/meme.bin"
+printf 'epoch eth3\n' >&7
+wait_count resets 1
+check "reset_after_new_epoch: the first token bumps" 1 "$(resets)"
+check "epoch_logged: the first token is logged at info" 1 "$(grep -cxF 'tunvless[info]: desync epoch: route token (none) -> eth3' "$tmp/tun.log")"
+start_peer dpi
+check "reset_after_new_epoch: a flow learns under eth3" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+wait_count 'dsy_n dsd.test' 1
+printf 'epoch eth3\n' >&7
+sleep 1
+check "reset_after_new_epoch: the same token is no reset" 1 "$(resets)"
+check "epoch_logged: the same token is logged at debug" 1 "$(grep -cxF 'tunvless[debug]: desync epoch: route token eth3 unchanged' "$tmp/tun.log")"
+check "attempt_logged: the pass-through attempt is logged as a loss" yes \
+    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy 0 loss \([a-z]+\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
+check "attempt_logged: the winning attempt is logged with its strategy" yes \
+    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy [1-9][0-9]* win \(ok\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
+printf 'epoch toolongtoken0123\nepoch\nepoch a b\n' >&7
+sleep 1
+check "reset_after_new_epoch: malformed tokens are ignored" 1 "$(resets)"
+check "reset_after_new_epoch: the file holds the token at once" eth3 "$(DUMP "$tmp/meme.bin" x token)"
+B="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_new_epoch: a flow on the same token opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_new_epoch: memory kept on the same token (one attempt)" 1 "$((A - B))"
+printf 'epoch ppp0\n' >&7
+wait_count resets 2
+check "reset_after_new_epoch: a new token resets" 2 "$(resets)"
+check "epoch_logged: a new token is logged with the old one" 1 "$(grep -cxF 'tunvless[info]: desync epoch: route token eth3 -> ppp0' "$tmp/tun.log")"
+check "reset_after_new_epoch: an unknown route counts no names" '{"type":"dsy","reset":true,"keys":0}' "$(last_reset)"
+sleep 0.5
+check "reset_after_new_epoch: the new token is saved at once" ppp0 "$(DUMP "$tmp/meme.bin" x token)"
+check "reset_after_new_epoch: the old route stays in the file" yes \
+    "$(case "$(DUMP "$tmp/meme.bin" dsd.test top eth3)" in none|'') echo no;; *) echo yes;; esac)"
+B="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_new_epoch: a flow on the new token opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "reset_after_new_epoch: the new epoch relearns by a replay" yes "$([ $((A - B)) -ge 2 ] && echo yes || echo no)"
+wait_count 'dsy_n dsd.test' 2
+N0="$(grep -c . "$EV")"
+printf 'epoch eth3\n' >&7
+wait_count resets 3
+sleep 0.5
+check "token_return_revives: going back resets" 3 "$(resets)"
+check "token_return_revives: the reset counts the old route's name" '{"type":"dsy","reset":true,"keys":1}' "$(last_reset)"
+check "token_return_revives: the reset is followed by the old route's dump" yes \
+    "$(sed -n "$((N0 + 2))p" "$EV" | grep -qF '"key":"dsd.test"' && echo yes || echo no)"
+B="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "token_return_revives: a flow back on eth3 opens" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "token_return_revives: the old route's winner is used at once (one attempt)" 1 "$((A - B))"
+stop_tun
+start_tun "$tmp/meme.bin"
+check "reset_after_new_epoch: the restart dumps only the current route" 1 "$(grep -c '"type":"dsy"' "$EV")"
+printf 'epoch eth3\n' >&7
+sleep 1
+check "reset_after_new_epoch: a restart on the same token is no reset" 0 "$(resets)"
+stop_tun
+
+HELLO_SNI='
+import socket, struct, sys, time
+name = bytes.fromhex(sys.argv[1])
+sni = struct.pack(">BH", 0, len(name)) + name
+sni = struct.pack(">H", len(sni)) + sni
+ext = struct.pack(">HH", 0, len(sni)) + sni
+body = b"\x03\x03" + b"\x11" * 32 + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + struct.pack(">H", len(ext)) + ext
+hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+rec = b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.sendall(rec)
+s.settimeout(12)
+got = b""
+try:
+    while len(got) < len(rec):
+        d = s.recv(65536)
+        if not d:
+            break
+        got += d
+except Exception:
+    pass
+print("OK" if got == rec else "BAD %d" % len(got))
+'
+sni_case() {
+    rm -f "$tmp/memh.bin"
+    start_tun "$tmp/memh.bin"
+    start_peer rst1echo
+    R="$(ip netns exec dsd-c timeout 25 python3 -I -c "$HELLO_SNI" "$1" 2>&1 | tail -n 1)"
+    sleep 2.5
+    N="$(grep '"type":"dsy"' "$EV" | grep -c '"wins":[1-9]')"
+    stop_tun
+    check "dsy_rejects_non_hostname_sni: the $2 flow opens after a replay" OK "$R"
+    check "dsy_rejects_non_hostname_sni: the $2 flow learned a win after a pass-through loss" "1 2" \
+        "$(DUMP "$tmp/memh.bin" "$(printf "$3")" sum)"
+    check "dsy_rejects_non_hostname_sni: dsy lines for the $2 name" "$4" "$N"
+    start_tun "$tmp/memh.bin"
+    check "dsy_rejects_non_hostname_sni: dump lines for the $2 name" "$4" "$(grep -c '"type":"dsy"' "$EV")"
+    stop_tun
+}
+sni_case 63746c2e74657374 hostname 'ctl.test' 1
+sni_case 7122782e74657374 quote 'q"x.test' 0
+sni_case 6301782e74657374 control-byte 'c\001x.test' 0
+sni_case 68c3a92e74657374 high-byte 'h\303\251.test' 0
+
+rm -f "$tmp/memi.bin"
+start_tun "$tmp/memi.bin"
+start_peer dpi
+ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_DPI" >"$tmp/inflight.out" 2>&1 &
+IPID=$!
+wait_in "$tmp/peer.out" "ACCEPT 1"
+printf 'clear\n' >&7
+wait_count resets 1
+wait "$IPID"
+check "clear_while_flow_in_flight: the reset came while the flow was open" 1 "$(resets)"
+check "clear_while_flow_in_flight: the flow completes" OK "$(tail -n 1 "$tmp/inflight.out")"
+check "clear_while_flow_in_flight: its verdict lands after the clear" yes \
+    "$([ "$(grep -c '^ACCEPT' "$tmp/peer.out")" -ge 2 ] && echo yes || echo no)"
+B="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "clear_while_flow_in_flight: the next flow reuses that winner" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_DPI" 2>&1 | tail -n 1)"
+sleep 0.5
+A="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+check "clear_while_flow_in_flight: in one attempt" 1 "$((A - B))"
+stop_tun
+
+ip netns exec dsd-c ip route add 10.78.0.0/24 via 10.77.0.2
+ip netns exec dsd-r sysctl -qw net.ipv4.conf.all.rp_filter=0
+ip netns exec dsd-r sysctl -qw net.ipv4.conf.default.rp_filter=0
+ip netns exec dsd-r ip rule add iif vr1 lookup 100 priority 100
+ip netns exec dsd-r iptables -t nat -I PREROUTING 1 -i vr1 -d 10.78.0.2 -p tcp --dport 443 -j RETURN
+CLIENT_TUN='
+import socket, ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("10.78.0.2", 443), 10)
+t = ctx.wrap_socket(s, server_hostname="tun.test")
+t.sendall(b"tunping")
+got = t.recv(16)
+print("OK" if got == b"tunping" else "BAD %r" % got)
+'
+tun_case() {
+    rm -f "$tmp/$1.bin"
+    start_tun "$tmp/$1.bin" "$2"
+    ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0
+    ip netns exec dsd-r ip route replace 10.78.0.0/24 dev dsd0 table 100
+    start_peer dpi
+    rx0="$(ip netns exec dsd-r cat /sys/class/net/dsd0/statistics/rx_packets)"
+    R="$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_TUN" 2>&1 | tail -n 1)"
+    sleep 0.5
+    rx1="$(ip netns exec dsd-r cat /sys/class/net/dsd0/statistics/rx_packets)"
+    ACC="$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+    stop_tun
+    check "$3: the flow through the TUN device opens past the DPI" OK "$R"
+    check "$3: the client's packets entered the TUN device" yes \
+        "$([ $((rx1 - rx0)) -ge 3 ] && echo yes || echo no)"
+    check "$3: the flow was desynced (a replay after the plain hello was reset)" yes \
+        "$([ "${ACC:-0}" -ge 2 ] && echo yes || echo no)"
+    check "$3: the memory learned one win after a pass-through loss" "1 2" "$(DUMP "$tmp/$1.bin" tun.test sum)"
+}
+tun_case memtun 4660 tun_path_flow_desynced_and_learns
+tun_case memtun0 0 tun_path_mark0
+
+: >"$tmp/tun.log"
+start_tun "$tmp/nodir/mem.bin"
+warns() { grep -c "desync memory not saved to $tmp/nodir/mem.bin" "$tmp/tun.log" 2>/dev/null; }
+check "failed_save_warns: the start's save failure is logged" 1 "$(warns)"
+printf 'clear\n' >&7
+wait_count resets 1
+wait_count warns 2
+check "failed_save_warns: the clear's save failure is logged" 2 "$(warns)"
+check "failed_save_warns: the process lives on" yes "$(kill -0 "$TP" 2>/dev/null && echo yes || echo no)"
+stop_tun
+
+UDPCAP='
+import socket, struct, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+s.bind(("dsd0", 0))
+s.settimeout(0.3)
+open(sys.argv[1], "w").write("READY\n")
+end = time.time() + float(sys.argv[2])
+stop = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+got = 0
+out = open(sys.argv[1], "a")
+while time.time() < end:
+    try:
+        p = s.recv(2048)
+    except socket.timeout:
+        continue
+    if len(p) < 28 or p[0] >> 4 != 4 or p[9] != 1:
+        continue
+    ihl = (p[0] & 15) * 4
+    t, c = p[ihl], p[ihl + 1]
+    q = p[ihl + 8:]
+    qi = (q[0] & 15) * 4
+    out.write("%d %d proto=%d dst=%s dport=%d len=%d\n" % (
+        t, c, q[9], socket.inet_ntoa(q[16:20]), struct.unpack(">H", q[qi + 2:qi + 4])[0], len(p)))
+    out.flush()
+    got += 1
+    if stop and got >= stop:
+        break
+'
+UDPSEND='
+import socket, sys
+n = int(sys.argv[1])
+d = bytes.fromhex(open(sys.argv[2]).read().strip())
+if len(sys.argv) > 3:
+    for i in range(n):
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.bind(("10.77.0.1", 41000 + i))
+        u.sendto(d, ("198.18.0.5", 443))
+        u.close()
+    print("SENT")
+    sys.exit(0)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.77.0.1", 40990))
+s.settimeout(1)
+s.connect(("198.18.0.5", 443))
+for i in range(n):
+    s.send(d)
+try:
+    s.recv(100)
+    print("ANSWER")
+except ConnectionRefusedError:
+    print("REFUSED")
+except socket.timeout:
+    print("TIMEOUT")
+'
+UDPPKT='
+import socket, struct, sys
+s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+s.bind(("dsd0", 0x0800))
+def csum(b):
+    t = sum(struct.unpack(">%dH" % (len(b) // 2), b))
+    while t >> 16:
+        t = (t & 0xFFFF) + (t >> 16)
+    return ~t & 0xFFFF
+d = bytes.fromhex(open(sys.argv[1]).read().strip())
+for src in sys.argv[2:]:
+    udp = struct.pack(">HHHH", 40000, 443, 8 + len(d), 0) + d
+    h = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, socket.inet_aton(src), socket.inet_aton("198.18.0.5"))
+    h = h[:10] + struct.pack(">H", csum(h)) + h[12:]
+    s.send(h + udp)
+'
+UDPRAW='
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+d = bytes.fromhex(open(sys.argv[1]).read().strip())
+for src in sys.argv[2:]:
+    udp = struct.pack(">HHHH", 40000, 443, 8 + len(d), 0) + d
+    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, socket.inet_aton(src), socket.inet_aton("198.18.0.5"))
+    s.sendto(ip + udp, ("198.18.0.5", 0))
+'
+if ! python3 -I -c 'import cryptography' 2>/dev/null; then
+    if [ -n "${CI:-}" ]; then
+        check "quic_cases_run_on_ci: python3 cryptography is installed for the QUIC and UDP cases" yes no
+    else
+        echo "desync-dial: no python3 cryptography — QUIC and UDP cases not run"
+    fi
+else
+QI="$HERE/quicinit.py"
+check "quic_helper_matches_rfc9001_a2: the helper seals the RFC client Initial byte-exact" OK \
+    "$(python3 -I "$QI" selftest "$HERE/qinit-rfc.h" 2>&1)"
+python3 -I "$QI" gen q.test single >"$tmp/q.hex"
+python3 -I "$QI" gen pq.test pq >"$tmp/pq.hex"
+python3 -I "$QI" gen r.test single 1250 >"$tmp/r.hex"
+python3 -I "$QI" gen rt.test single >"$tmp/rt.hex"
+python3 -I "$QI" gen c.test single >"$tmp/c.hex"
+python3 -I "$QI" gen ex.test single >"$tmp/ex.hex"
+head -n 1 "$tmp/pq.hex" >"$tmp/pq1.hex"
+python3 -I "$QI" gen p5.test pq 1200 300 >"$tmp/p5.hex"
+python3 -I "$QI" gen m.test single >"$tmp/m.hex"
+python3 -I "$QI" gen ic.test single >"$tmp/ic.hex"
+printf 'not-a-quic-initial' | od -An -tx1 | tr -d ' \n' >"$tmp/raw.hex"
+check "quic_split_hello_holds_two: the PQ hello spans two Initials" 2 "$(grep -c . "$tmp/pq.hex")"
+QCLIENT='
+import hashlib, socket, sys, time
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+wait = float(sys.argv[2])
+port = int(sys.argv[3]) if len(sys.argv) > 3 else 443
+later = sys.argv[4].encode() if len(sys.argv) > 4 else None
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("198.18.0.5", port))
+s.settimeout(wait)
+for l in lines:
+    d = bytes.fromhex(l)
+    print("SENT h=%s t=%.6f" % (hashlib.sha256(d).hexdigest()[:16], time.time()))
+    s.send(d)
+def answer():
+    try:
+        r = s.recv(2048)
+        return "RETRY" if r[0] & 0xF0 == 0xF0 else "REPLY %s" % r.decode("latin-1")
+    except ConnectionRefusedError:
+        return "REFUSED"
+    except socket.timeout:
+        return "TIMEOUT"
+print(answer())
+if later is not None:
+    print("SENT h=%s t=%.6f" % (hashlib.sha256(later).hexdigest()[:16], time.time()))
+    s.send(later)
+    print(answer())
+'
+qpeer() {
+    [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""; }
+    rm -f "$tmp/peer.out"
+    ip netns exec dsd-s python3 -I "$HERE/desync-dpi-peer.py" --udp 10.78.0.2 443 "$@" >"$tmp/peer.out" 2>"$tmp/peer.err" &
+    PP=$!
+    wait_in "$tmp/peer.out" READY
+}
+qtun() {
+    start_tun "$1" "${2:-4660}"
+    ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0
+    ip netns exec dsd-r ip route replace 10.78.0.0/24 dev dsd0 table 100
+}
+qrun() { ip netns exec dsd-c timeout 20 python3 -I -c "$QCLIENT" "$@" 2>&1; }
+qlog() { grep -cE "^tunvless\[debug\]: desync $1: quic strategy $2 $3 \(${4:-[a-z]+}\) in [0-9]+ ms$" "$tmp/tun.log"; }
+ip netns exec dsd-r iptables -t nat -A PREROUTING -i vr1 -d 198.18.0.5 -p udp -j DNAT --to-destination 10.78.0.2 \
+    || skip "iptables udp DNAT"
+ip netns exec dsd-s iptables -A INPUT -p udp --dport 443 -m ttl --ttl-lt 4 -m comment --comment qfake \
+    || skip "iptables ttl match"
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p udp --dport 443 -m mark --mark 4660 -m comment --comment qmark
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p udp --dport 443 -m mark --mark 0 -m comment --comment qumark
+qfakes() { ip netns exec dsd-s iptables -L INPUT -nvx 2>/dev/null | awk 'index($0, "qfake"){print $1; exit}'; }
+
+rm -f "$tmp/mq1.bin"
+qtun "$tmp/mq1.bin"
+qpeer
+check "quic_plain_server_wins_on_none: the client gets the server's answer" "REPLY srv:q.test" \
+    "$(qrun "$tmp/q.hex" 3 | tail -n 1)"
+check "quic_plain_server_wins_on_none: the first attempt is logged as a win on none" 1 "$(qlog 'q\.test' 0 win)"
+stop_tun
+check "quic_plain_server_wins_on_none: the memory records one QUIC win on id 0" "0 1 1" "$(DUMP --quic "$tmp/mq1.bin" q.test win)"
+check "quic_plain_server_wins_on_none: nothing is recorded for TCP" 0 "$(DUMP "$tmp/mq1.bin" q.test total)"
+
+rm -f "$tmp/mq2.bin"
+ip netns exec dsd-s iptables -Z INPUT
+ip netns exec dsd-r iptables -t mangle -Z OUTPUT
+qtun "$tmp/mq2.bin"
+qpeer --quic-dpi q.test
+check "quic_dpi_opens_with_a_fake_row: the blocked name opens" "REPLY srv:q.test" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "quic_dpi_opens_with_a_fake_row: the plain Initial was dropped by the DPI" yes \
+    "$(grep -q '^DROP' "$tmp/peer.out" && echo yes || echo no)"
+check "quic_dpi_opens_with_a_fake_row: the silent attempt is logged as a loss" 1 "$(qlog 'q\.test' 0 loss)"
+QF="$(qfakes)"
+check "quic_dpi_opens_with_a_fake_row: TTL-3 fakes reached the server host" yes "$([ "${QF:-0}" -gt 0 ] && echo yes || echo no)"
+check "quic_dpi_opens_with_a_fake_row: the fakes and the Initials carry the process mark" yes \
+    "$(m="$(mcount qmark)"; [ "${m:-0}" -ge 3 ] && echo yes || echo no)"
+check "quic_dpi_opens_with_a_fake_row: nothing leaves unmarked" 0 "$(mcount qumark)"
+L2="$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
+W2="$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
+check "quic_second_flow_uses_memory_first_attempt: a second flow opens" "REPLY srv:q.test" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "quic_second_flow_uses_memory_first_attempt: no loss before its win" "$L2" "$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
+check "quic_second_flow_uses_memory_first_attempt: one more win" "$((W2 + 1))" "$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
+stop_tun
+QTOP="$(DUMP --quic "$tmp/mq2.bin" q.test top)"
+check "quic_dpi_opens_with_a_fake_row: the memory's QUIC top is a row with a generated fake" yes \
+    "$(case "$QTOP" in '"id":'[1-7]',"wins":2,'*|'"id":2'[0-2]',"wins":2,'*) echo yes;; *) echo "no $QTOP";; esac)"
+
+rm -f "$tmp/mq3.bin"
+qtun "$tmp/mq3.bin"
+qpeer
+check "quic_split_hello_holds_two: the split hello is answered" "REPLY srv:pq.test" "$(qrun "$tmp/pq.hex" 3 | tail -n 1)"
+check "quic_split_hello_holds_two: both Initials reached the server" 2 "$(grep -c '^INIT' "$tmp/peer.out")"
+stop_tun
+check "quic_split_hello_holds_two: the name from the second Initial is learned" "0 1 1" "$(DUMP --quic "$tmp/mq3.bin" pq.test win)"
+
+rm -f "$tmp/mq4.bin"
+qtun "$tmp/mq4.bin"
+qpeer
+QO="$(qrun "$tmp/pq1.hex" 1.5)"
+sleep 0.3
+stop_tun
+SH="$(echo "$QO" | sed -n 's/^SENT h=\([0-9a-f]*\) t=\([0-9.]*\)$/\1 \2/p')"
+RH="$(sed -n 's/^INIT [0-9]* len=1200 ttl=[0-9]* frames=[0-9]* h=\([0-9a-f]*\) t=\([0-9.]*\)$/\1 \2/p' "$tmp/peer.out")"
+check "quic_lone_first_initial_passes_after_50ms: the held Initial reaches the server byte-exact" "${SH% *}" "${RH% *}"
+check "quic_lone_first_initial_passes_after_50ms: it is held at least 50 ms, then released" yes \
+    "$(awk -v a="${SH#* }" -v b="${RH#* }" 'BEGIN{d=b-a; print (d >= 0.045 && d < 0.28) ? "yes" : "no " d}')"
+check "quic_lone_first_initial_passes_after_50ms: nothing is recorded" 0 "$(DUMP "$tmp/mq4.bin" x entries)"
+
+rm -f "$tmp/mq5.bin"
+"$PRE" "$tmp/mq5.bin" r.test quic 13 || skip "preload mq5"
+qtun "$tmp/mq5.bin"
+qpeer
+check "rewritten_initial_is_at_least_1200: the split row opens" "REPLY srv:r.test" "$(qrun "$tmp/r.hex" 3 | tail -n 1)"
+stop_tun
+check "rewritten_initial_is_at_least_1200: the Initial was rewritten into more CRYPTO frames" yes \
+    "$(grep '^INIT' "$tmp/peer.out" | grep -q 'frames=[2-9]' && echo yes || echo no)"
+check "rewritten_initial_is_at_least_1200: every Initial the server opened keeps the client's 1250 bytes" yes \
+    "$([ "$(grep -c '^INIT' "$tmp/peer.out")" -ge 1 ] && ! grep '^INIT' "$tmp/peer.out" | grep -qv ' len=1250 ' && echo yes || echo no)"
+check "rewritten_initial_is_at_least_1200: the win lands on the split row" "13 2 2" "$(DUMP --quic "$tmp/mq5.bin" r.test win)"
+
+rm -f "$tmp/mq6.bin"
+qtun "$tmp/mq6.bin"
+qpeer --retry
+check "server_retry_counts_as_reply: the client gets the Retry" RETRY "$(qrun "$tmp/rt.hex" 3 | tail -n 1)"
+stop_tun
+check "server_retry_counts_as_reply: the Retry is a win" "0 1 1" "$(DUMP --quic "$tmp/mq6.bin" rt.test win)"
+
+rm -f "$tmp/mq7.bin"
+"$PRE" "$tmp/mq7.bin" c.test quic 0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f 18:f \
+    19:f 20:f 21:f 22:f 23:f 24:f || skip "preload mq7"
+qtun "$tmp/mq7.bin"
+qpeer
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/qicmp.cap" 3 &
+CP=$!
+wait_in "$tmp/qicmp.cap" READY
+check "quic_closed_gets_icmp_and_no_wan_packet: the client sees a refusal" REFUSED "$(qrun "$tmp/c.hex" 2 | tail -n 1)"
+wait "$CP" 2>/dev/null
+check "quic_closed_gets_icmp_and_no_wan_packet: type 3 code 3 quoting the flow" \
+    "3 3 proto=17 dst=10.78.0.2 dport=443 len=56" "$(grep -v READY "$tmp/qicmp.cap" | head -1)"
+check "quic_closed_gets_icmp_and_no_wan_packet: the server host sees no datagram" 0 "$(grep -cE '^(RAW|INIT|FAKE)' "$tmp/peer.out")"
+stop_tun
+
+rm -f "$tmp/mq8.bin"
+qtun "$tmp/mq8.bin"
+qpeer --silent
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/qicmp2.cap" 4 &
+CP=$!
+wait_in "$tmp/qicmp2.cap" READY
+QO="$(qrun "$tmp/ex.hex" 1.5 443 later-datagram-after-exhaustion)"
+wait "$CP" 2>/dev/null
+stop_tun
+check "quic_exhausted_flow_passes_without_icmp: the client gets silence, not a refusal" "TIMEOUT TIMEOUT" \
+    "$(echo "$QO" | grep -v '^SENT' | tr '\n' ' ' | sed 's/ $//')"
+check "quic_exhausted_flow_passes_without_icmp: no ICMP to the client" 0 "$(grep -vc READY "$tmp/qicmp2.cap")"
+check "quic_exhausted_flow_passes_without_icmp: every attempt was silent" 3 "$(qlog 'ex\.test' '[0-9]+' loss silent)"
+check "quic_window_is_250ms: consecutive attempts reach the server 0.2-0.38 s apart" "yes yes" \
+    "$(grep '^INIT' "$tmp/peer.out" | sed 's/.* t=//' | awk 'NR>1{d=$1-p; printf "%s%s", (NR>2?" ":""), (d>=0.2 && d<=0.38) ? "yes" : "no " d} {p=$1}')"
+check "quic_exhausted_flow_passes_without_icmp: the later datagram reaches the server as is" \
+    "$(echo "$QO" | sed -n 's/^SENT h=\([0-9a-f]*\) .*/\1/p' | tail -n 1)" \
+    "$(sed -n 's/^RAW [0-9]* len=[0-9]* ttl=[0-9]* h=\([0-9a-f]*\) .*/\1/p' "$tmp/peer.out" | tail -n 1)"
+check "quic_exhausted_flow_passes_without_icmp: the losses are recorded" "0 3" "$(DUMP --quic "$tmp/mq8.bin" ex.test sum)"
+
+rm -f "$tmp/mq9.bin"
+qtun "$tmp/mq9.bin"
+ip netns exec dsd-s python3 -I -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.78.0.2", 53))
+print("READY", flush=True)
+while True:
+    d, a = s.recvfrom(4096)
+    s.sendto(d, a)
+' >"$tmp/echo53.out" 2>&1 &
+EP=$!
+wait_in "$tmp/echo53.out" READY
+check "non_quic_udp_passes_through: a UDP/53 datagram is echoed" "REPLY dns-query-bytes" \
+    "$(ip netns exec dsd-c timeout 10 python3 -I -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("198.18.0.5", 53))
+s.settimeout(3)
+s.send(b"dns-query-bytes")
+try:
+    print("REPLY %s" % s.recv(100).decode())
+except Exception as e:
+    print("ERR %r" % e)
+' 2>&1 | tail -n 1)"
+kill "$EP" 2>/dev/null
+wait "$EP" 2>/dev/null
+stop_tun
+rm -f "$tmp/mq10.bin"
+qtun "$tmp/mq10.bin"
+qpeer
+QO="$(qrun "$tmp/p5.hex" 2)"
+sleep 0.3
+stop_tun
+check "quic_hold_caps_at_four: the hello really needs five Initials" 5 "$(grep -c . "$tmp/p5.hex")"
+check "quic_hold_caps_at_four: all five reach the server byte-exact, in order" \
+    "$(echo "$QO" | sed -n 's/^SENT h=\([0-9a-f]*\) .*/\1/p' | tr '\n' ' ')" \
+    "$(sed -n 's/^INIT .* h=\([0-9a-f]*\) .*/\1/p' "$tmp/peer.out" | tr '\n' ' ')"
+check "quic_hold_caps_at_four: the fourth is released at once, not after the hold timer" yes \
+    "$(awk -v a="$(echo "$QO" | sed -n 's/^SENT .* t=//p' | sed -n 4p)" -v b="$(sed -n 's/^INIT .* t=//p' "$tmp/peer.out" | sed -n 4p)" \
+        'BEGIN{d=b-a; print (b != "" && d < 0.04) ? "yes" : "no " d}')"
+check "quic_hold_caps_at_four: nothing is decided or recorded" "0 0" \
+    "$(grep -c 'desync p5\.test: quic' "$tmp/tun.log") $(DUMP "$tmp/mq10.bin" x entries)"
+
+rm -f "$tmp/mq11.bin"
+qtun "$tmp/mq11.bin"
+qpeer
+QO="$(qrun "$tmp/raw.hex" 0.5)"
+sleep 0.2
+stop_tun
+check "quic_non_initial_first_passes_at_once: the datagram reaches the server within 40 ms" yes \
+    "$(awk -v a="$(echo "$QO" | sed -n 's/^SENT .* t=//p')" -v b="$(sed -n 's/^RAW .* t=//p' "$tmp/peer.out" | head -n 1)" \
+        'BEGIN{d=b-a; print (b != "" && d < 0.04) ? "yes" : "no " d}')"
+
+rm -f "$tmp/mq12.bin"
+"$PRE" "$tmp/mq12.bin" m.test quic 12 || skip "preload mq12"
+ip netns exec dsd-r ip route replace 10.78.0.2/32 dev vr2 mtu 1300
+qtun "$tmp/mq12.bin"
+qpeer
+check "quic_resize_follows_path_mtu: the resized row opens" "REPLY srv:m.test" "$(qrun "$tmp/m.hex" 3 | tail -n 1)"
+stop_tun
+ip netns exec dsd-r ip route del 10.78.0.2/32 dev vr2 mtu 1300
+check "quic_resize_follows_path_mtu: the Initial grows only to the path MTU less 28" 1272 \
+    "$(sed -n 's/^INIT [0-9]* len=\([0-9]*\) .*/\1/p' "$tmp/peer.out" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+check "quic_resize_follows_path_mtu: the win lands on the resize row" "12 2 2" "$(DUMP --quic "$tmp/mq12.bin" m.test win)"
+
+rm -f "$tmp/mq13.bin"
+qtun "$tmp/mq13.bin"
+qpeer --icmp-once
+check "quic_icmp_in_window_moves_on: the flow opens on the next row" "REPLY srv:ic.test" "$(qrun "$tmp/ic.hex" 3 | tail -n 1)"
+check "quic_icmp_in_window_moves_on: the server sent its unreachable" 1 "$(grep -c '^ICMP' "$tmp/peer.out")"
+check "quic_icmp_in_window_moves_on: the refused attempt is a loss with reason icmp" 1 "$(qlog 'ic\.test' 0 loss icmp)"
+stop_tun
+check "quic_icmp_in_window_moves_on: one loss then one win" "1 2" "$(DUMP --quic "$tmp/mq13.bin" ic.test sum)"
+ip netns exec dsd-r iptables -t nat -D PREROUTING -i vr1 -d 198.18.0.5 -p udp -j DNAT --to-destination 10.78.0.2
+
+ip netns exec dsd-r iptables -A OUTPUT -o dsd0 -p udp -m mark --mark 4660 -j DROP
+"$PRE" "$tmp/udp-mem.bin" c.test quic 0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f \
+    18:f 19:f 20:f 21:f 22:f 23:f 24:f || skip "preload udp-mem"
+: >"$tmp/tun.log"
+start_tun "$tmp/udp-mem.bin"
+ip netns exec dsd-r ip addr add 10.99.0.1/24 dev dsd0
+ip netns exec dsd-r ip route replace 239.0.0.0/8 dev dsd0
+ip netns exec dsd-r ip route replace 255.255.255.255/32 dev dsd0
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/mc.cap" 2 &
+CP=$!
+wait_in "$tmp/mc.cap" READY
+ip netns exec dsd-r python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.99.0.1", 0))
+d = bytes.fromhex(open(sys.argv[1]).read().strip())
+s.sendto(d, ("239.1.1.1", 443))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.sendto(d, ("239.255.255.250", 443))
+s.sendto(d, ("255.255.255.255", 443))
+' "$tmp/c.hex" 2>&1
+wait "$CP" 2>/dev/null
+check "udp_multicast_gets_no_icmp: no ICMP error for a multicast destination" 0 "$(grep -vc READY "$tmp/mc.cap")"
+check "udp_multicast_gets_no_icmp: the datagram is still refused and logged" 1 "$(grep -c 'desync refuses UDP' "$tmp/tun.log")"
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/src.cap" 2 &
+CP=$!
+wait_in "$tmp/src.cap" READY
+ip netns exec dsd-r python3 -I -c "$UDPRAW" "$tmp/c.hex" 255.255.255.255 224.0.0.1 2>&1
+wait "$CP" 2>/dev/null
+check "udp_non_unicast_source_gets_no_icmp: no ICMP error to broadcast or multicast sources" 0 "$(grep -vc READY "$tmp/src.cap")"
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/src2.cap" 2 &
+CP=$!
+wait_in "$tmp/src2.cap" READY
+ip netns exec dsd-r python3 -I -c "$UDPRAW" "$tmp/c.hex" 10.77.0.1 2>&1
+wait "$CP" 2>/dev/null
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/src3.cap" 2 &
+CP=$!
+wait_in "$tmp/src3.cap" READY
+ip netns exec dsd-r python3 -I -c "$UDPPKT" "$tmp/c.hex" 0.0.0.0 2>&1
+wait "$CP" 2>/dev/null
+check "udp_zero_source_gets_no_icmp: a datagram injected into the TUN from 0.0.0.0 gets no ICMP" 0 "$(grep -vc READY "$tmp/src3.cap")"
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/src4.cap" 2 &
+CP=$!
+wait_in "$tmp/src4.cap" READY
+ip netns exec dsd-r python3 -I -c "$UDPPKT" "$tmp/c.hex" 10.77.0.1 2>&1
+wait "$CP" 2>/dev/null
+check "udp_zero_source_gets_no_icmp: the same injection from a client address gets one" 1 "$(grep -vc READY "$tmp/src4.cap")"
+check "udp_non_unicast_source_gets_no_icmp: a unicast source of the same kind is answered" 1 "$(grep -vc READY "$tmp/src2.cap")"
+stop_tun
+
+: >"$tmp/tun.log"
+start_tun "$tmp/udp-mem.bin"
+ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/icmp.cap" 10 41 &
+CP=$!
+wait_in "$tmp/icmp.cap" READY
+ip netns exec dsd-c python3 -I -c "$UDPSEND" 1 "$tmp/c.hex" >"$tmp/udp1.out" 2>&1
+ip netns exec dsd-c python3 -I -c "$UDPSEND" 40 "$tmp/c.hex" u >"$tmp/udp40.out" 2>&1
+wait "$CP" 2>/dev/null
+check "udp_into_desync_gets_icmp_unreachable: the client sees a refusal" REFUSED "$(cat "$tmp/udp1.out")"
+check "udp_into_desync_gets_icmp_unreachable: type 3 code 3 quoting the datagram" \
+    "3 3 proto=17 dst=198.18.0.5 dport=443 len=56" "$(grep -v READY "$tmp/icmp.cap" | head -1)"
+check "udp_into_desync_gets_icmp_unreachable: every datagram of a burst is answered, not only the first" 41 "$(grep -vc READY "$tmp/icmp.cap")"
+check "udp_refusal_log_rate_limited: the burst of 40 datagrams was sent whole" SENT "$(cat "$tmp/udp40.out")"
+check "udp_refusal_log_rate_limited: 41 refusals make one log line" 1 "$(grep -c 'desync refuses UDP' "$tmp/tun.log")"
+stop_tun
+
+fi
+
+UDP6CAP='
+import socket, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+s.bind(("dsd0", 0))
+s.settimeout(0.3)
+open(sys.argv[1], "w").write("READY\n")
+end = time.time() + float(sys.argv[2])
+out = open(sys.argv[1], "a")
+while time.time() < end:
+    try:
+        p = s.recv(2048)
+    except socket.timeout:
+        continue
+    if len(p) < 48 or p[0] >> 4 != 6 or p[6] != 58:
+        continue
+    q = p[48:]
+    out.write("%d %d nh=%d dst=%s dport=%d len=%d t=%.6f\n" % (
+        p[40], p[41], q[6], socket.inet_ntop(socket.AF_INET6, q[24:40]), q[42] << 8 | q[43], len(p), time.monotonic()))
+    out.flush()
+'
+UDP6SEND='
+import socket, sys, time
+d = b"x" * 32
+if sys.argv[1] == "burst":
+    u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    u.bind(("fd00:77::1", 40992))
+    t0 = time.monotonic()
+    for i in range(int(sys.argv[2])):
+        u.sendto(d, ("fd00:78::2", 443))
+    print("SENT %.6f" % (time.monotonic() - t0))
+    sys.exit(0)
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind(("fd00:77::1", 40991))
+s.settimeout(1)
+s.connect(("fd00:78::2", 443))
+s.send(d)
+try:
+    s.recv(100)
+    print("ANSWER")
+except ConnectionRefusedError:
+    print("REFUSED")
+except socket.timeout:
+    print("TIMEOUT")
+'
+ip netns exec dsd-c ip -6 addr add fd00:77::1/64 dev vc nodad
+ip netns exec dsd-c ip -6 route add fd00:78::/64 via fd00:77::2
+ip netns exec dsd-r ip -6 addr add fd00:77::2/64 dev vr1 nodad
+ip netns exec dsd-r sysctl -qw net.ipv6.conf.all.forwarding=1
+ip netns exec dsd-r ip -6 rule add iif vr1 table 106
+start_tun6() {
+    start_tun "$tmp/u6-mem.bin"
+    ip netns exec dsd-r ip -6 route replace fd00:78::/64 dev dsd0 table 106
+}
+: >"$tmp/tun.log"
+start_tun6
+ip netns exec dsd-r python3 -I -c "$UDP6CAP" "$tmp/u6.cap" 3 &
+CP=$!
+wait_in "$tmp/u6.cap" READY
+u6="$(ip netns exec dsd-c timeout 10 python3 -I -c "$UDP6SEND" one 2>&1 | tail -n 1)"
+wait "$CP" 2>/dev/null
+check "udp6_gets_icmp6_port_unreachable: the client sees a refusal" REFUSED "$u6"
+check "udp6_gets_icmp6_port_unreachable: type 1 code 4 quoting the datagram" \
+    "1 4 nh=17 dst=fd00:78::2 dport=443 len=128" "$(grep -v READY "$tmp/u6.cap" | head -1 | sed 's/ t=.*//')"
+check "udp6_gets_icmp6_port_unreachable: the refusal is logged" 1 "$(grep -c 'desync refuses UDP' "$tmp/tun.log")"
+start_tun6
+ip netns exec dsd-r python3 -I -c "$UDP6CAP" "$tmp/u6r.cap" 4 &
+CP=$!
+wait_in "$tmp/u6r.cap" READY
+u6r="$(ip netns exec dsd-c timeout 10 python3 -I -c "$UDP6SEND" burst 200 2>&1 | tail -n 1)"
+wait "$CP" 2>/dev/null
+rate6="$(grep -v READY "$tmp/u6r.cap" | python3 -I -c '
+import math, sys
+ts = [float(l.rsplit("t=", 1)[1]) for l in sys.stdin if l.startswith("1 4 ")]
+sent = sys.argv[1].split()
+dur = float(sent[1]) if len(sent) == 2 and sent[0] == "SENT" else -1
+span = ts[-1] - ts[0] if ts else 0
+top = 50 + math.ceil(100 * max(span, dur)) + 5
+n = len(ts)
+print("yes" if dur >= 0 and 50 <= n <= top and n < 200 else "no n=%d span=%.3f send=%s top=%d" % (n, span, sent, top))
+' "$u6r")"
+check "icmp6_rate_is_limited: 200 datagrams get between 50 and 50 + 100/s of the burst's time" yes "$rate6"
+stop_tun
+
+CLIENT_TO='
+import socket, ssl, sys
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection((sys.argv[1], 443), 5)
+s.settimeout(30)
+try:
+    ctx.wrap_socket(s, server_hostname=sys.argv[2])
+    print("OPEN")
+except Exception:
+    print("RESET")
+'
+lossms() { sed -n "s/^tunvless\[debug\]: desync $1: strategy $2 loss ($3) in \([0-9]*\) ms\$/\1/p" "$tmp/tun.log" | tail -n 1; }
+export DSY_GATE="$tmp/gate"
+[ -n "$PP2" ] && { kill "$PP2" 2>/dev/null; wait "$PP2" 2>/dev/null; PP2=""; }
+ip netns exec dsd-s iptables -N DSYK 2>/dev/null
+ip netns exec dsd-s iptables -A INPUT -d 10.78.0.3 -p tcp --dport 443 -j DSYK || skip "iptables in dsd-s"
+
+rm -f "$tmp/memk.bin"
+start_tun "$tmp/memk.bin"
+push_map "198.18.0.8 10.78.0.3"
+start_peer echo
+check "tcp_blackholed_host_is_listed: a flow before it opens on the same tunnel" OPEN \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_TO" 198.18.0.5 dsd.test 2>&1 | tail -n 1)"
+ip netns exec dsd-s iptables -A DSYK -p tcp --syn -j DROP
+KL0="$(wc -l <"$tmp/tun.log")"
+check "tcp_blackholed_host_is_listed: the client is reset after the connect timeout" RESET \
+    "$(ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_TO" 198.18.0.8 Dead.Example 2>&1 | tail -n 1)"
+wait_count 'dsy_n dead.example' 1
+check "tcp_blackholed_host_is_listed: the card lists the host, wins 0, losses 1" '"id":0,"wins":0,"losses":1' \
+    "$(dsy_last dead.example)"
+KMS="$(lossms 'dead\.example' 0 timeout)"
+check "tcp_blackholed_host_is_listed: the loss is logged as a timeout after the connect wait" yes \
+    "$([ -n "$KMS" ] && [ "$KMS" -ge 7000 ] && echo yes || echo "no ($KMS)")"
+check "tcp_blackholed_host_is_listed: a first dial is not logged as a retry dial" 0 \
+    "$(tail -n +"$((KL0 + 1))" "$tmp/tun.log" | grep -c ': dial failed (')"
+ip netns exec dsd-s iptables -F DSYK
+check "tcp_blackholed_host_is_listed: a new host after it opens" OPEN \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_TO" 198.18.0.5 fresh.example 2>&1 | tail -n 1)"
+check "tcp_blackholed_host_is_listed: a new host still tries strategy 0 first" 0 \
+    "$(sed -n 's/^tunvless\[debug\]: desync fresh\.example: strategy \([0-9]*\) .*/\1/p' "$tmp/tun.log" | head -n 1)"
+stop_tun
+check "tcp_blackholed_host_is_listed: the loss is saved" "0 1" "$(DUMP "$tmp/memk.bin" dead.example sum)"
+ip netns exec dsd-s iptables -F DSYK
+
+rm -f "$tmp/memr.bin" "$tmp/gate"
+start_tun "$tmp/memr.bin"
+push_map "198.18.0.8 10.78.0.3"
+start_peer rstgate 10.78.0.3
+ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_TO" 198.18.0.8 retry.example >"$tmp/r.out" 2>&1 &
+RPID=$!
+wait_in "$tmp/peer.out" DATA
+ip netns exec dsd-s iptables -A DSYK -p tcp --syn -j DROP
+touch "$tmp/gate"
+wait "$RPID"
+check "tcp_retry_dial_failure_charges_no_strategy: the client is reset" RESET "$(tail -n 1 "$tmp/r.out")"
+check "tcp_retry_dial_failure_charges_no_strategy: only the first SYN reached the peer" 1 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+RMS="$(sed -n 's/^tunvless\[debug\]: desync retry\.example: dial failed (timeout) in \([0-9]*\) ms$/\1/p' "$tmp/tun.log" | tail -n 1)"
+check "tcp_retry_dial_failure_charges_no_strategy: the retry's dial is logged as a timeout of its own length" yes \
+    "$([ -n "$RMS" ] && [ "$RMS" -ge 7000 ] && [ "$RMS" -lt 10000 ] && echo yes || echo "no ($RMS)")"
+check "tcp_retry_dial_failure_charges_no_strategy: the dial failure charges no strategy" 0 \
+    "$(grep -cE '^tunvless\[debug\]: desync retry\.example: strategy [0-9]+ loss \((timeout|connect)\)' "$tmp/tun.log")"
+stop_tun
+check "tcp_retry_dial_failure_charges_no_strategy: only the triggering loss is saved" "0 1" \
+    "$(DUMP "$tmp/memr.bin" retry.example sum)"
+ip netns exec dsd-s iptables -F DSYK
+
+rm -f "$tmp/memq.bin" "$tmp/gate"
+start_tun "$tmp/memq.bin"
+push_map "198.18.0.8 10.78.0.3"
+start_peer rstgate 10.78.0.3
+ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_TO" 198.18.0.8 slot.example >"$tmp/q.out" 2>&1 &
+RPID=$!
+wait_in "$tmp/peer.out" DATA
+ip netns exec dsd-s iptables -A DSYK -p tcp --syn -j REJECT --reject-with tcp-reset
+touch "$tmp/gate"
+wait "$RPID"
+check "tcp_retry_refused_charges_no_strategy: the client is reset" RESET "$(tail -n 1 "$tmp/q.out")"
+check "tcp_retry_refused_charges_no_strategy: the refused dial is logged as a connect failure" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync slot\.example: dial failed \(connect\) in [0-9]+ ms$' "$tmp/tun.log")"
+ip netns exec dsd-s iptables -F DSYK
+start_peer rstall 10.78.0.3
+cpids=""
+for i in 1 2 3; do
+    ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_TO" 198.18.0.8 slot.example >"$tmp/s$i.out" 2>&1 &
+    cpids="$cpids $!"
+done
+for p in $cpids; do wait "$p"; done
+check "tcp_retry_refused_charges_no_strategy: the failed flow gave its probe slot back" 7 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+echo "desync-dial: $pass passed, $fail failed"
+[ "$fail" = 0 ] && echo "desync-dial: all checks passed"
+[ "$fail" = 0 ]

@@ -195,7 +195,7 @@ try:
             unreach += 1
 except BlockingIOError:
     pass
-check("no ICMP unreachable for UDP", unreach == 0, "got %d" % unreach)
+check("vless_udp_unchanged: a UDP flow opens and gets no ICMP unreachable", unreach == 0, "got %d" % unreach)
 
 # 7. What the node saw: one stream per address-port pair, each asking for that address and
 #    port. The server logs a stream as it opens it, before the first echo.

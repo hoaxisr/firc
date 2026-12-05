@@ -15,6 +15,9 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
+static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, 12); }
+static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, 1); }
+static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, 1); }
 static void active_v6(void) {
     static const char *const nm[2] = { "A", "B" };
     static const int ix[2] = { 4, 7 }, v6[2] = { 1, 0 };
@@ -105,6 +108,15 @@ int main(void) {
     check_str("miss", "{\"type\":\"miss\",\"fake\":\"198.18.0.1\"}\n", (capture(ev, sizeof ev, miss1), ev));
     /* catches: a bytes event with a signed or 64-bit printf (wrong text at the top of the range) or a missing key */
     check_str("bytes event", "{\"type\":\"bytes\",\"rx\":4294967295,\"tx\":0}\n", (capture(ev, sizeof ev, bytes_max), ev));
+    check_str("dsy tcp row has no proto or closed",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              (capture(ev, sizeof ev, dsy_tcp), ev));
+    check_str("dsy quic row says quic",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"keys\":1}\n",
+              (capture(ev, sizeof ev, dsy_quic), ev));
+    check_str("dsy closed quic row says closed",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
+              (capture(ev, sizeof ev, dsy_closed), ev));
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
     /* catches: a descriptor inherited from fircd's parent kept open by a tunnel for its lifetime */

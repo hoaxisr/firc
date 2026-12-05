@@ -1241,6 +1241,101 @@ TEST a_routed_owner_without_a_usable_route_is_still_declined(void)
 
 GREATEST_MAIN_DEFS();
 
+#define DESYNC_DOH1 "https://1.1.1.1/dns-query"
+#define DESYNC_DOH2 "https://8.8.8.8/dns-query"
+
+TEST a_desync_group_without_a_server_asks_the_default_doh(void)
+{
+    intern_reset(DESYNC_DOH1, DESYNC_DOH2);
+    firc_group_t *g = group("d", "tunvless3", 1);
+    firc_resolver_addr_t fw[1] = {addr("9.9.9.9")};
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .desync = true, .firmware = fw, .n_firmware = 1,
+                               .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    const firc_resolve_route_t *r = &t.items[0];
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, r->source);
+    ASSERT_STR_EQ("desync-default", firc_resolve_source_name(r->source));
+    ASSERT_EQ((size_t)2, r->n_servers);
+    ASSERT(r->servers[0].doh);
+    ASSERT(r->servers[1].doh);
+    ASSERT_STR_EQ(DESYNC_DOH1, r->urls[0]);
+    ASSERT_STR_EQ(DESYNC_DOH2, r->urls[1]);
+    ASSERT_EQ((uint16_t)1, r->url_ids[0]);
+    ASSERT_EQ((uint16_t)2, r->url_ids[1]);
+    ASSERT_EQ(MARK1, r->mark);
+    ASSERT_FALSE(r->no_fallback);
+    ASSERT(firc_resolve_route_usable(r));
+    char buf[256];
+    firc_resolve_route_describe(r, buf, sizeof(buf));
+    ASSERT_STR_EQ("resolves through tunvless3: " DESYNC_DOH1 ", " DESYNC_DOH2 " (firc's DoH default for a desync tunnel)",
+                  buf);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_desync_groups_own_server_wins_over_the_default(void)
+{
+    intern_reset(DESYNC_DOH1, DESYNC_DOH2);
+    firc_group_t *g = group("d", "tunvless3", 1);
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .desync = true, .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_GROUP, t.items[0].source);
+    ASSERT_EQ((size_t)1, t.items[0].n_servers);
+    ASSERT_FALSE(t.items[0].servers[0].doh);
+    ASSERT_EQ(9, t.items[0].servers[0].ip.b[0]);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST the_desync_default_needs_the_tunnel_flag_and_a_route(void)
+{
+    intern_reset(DESYNC_DOH1, DESYNC_DOH2);
+    firc_group_t *g = group("d", "tunvless3", 1);
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_NONE, t.items[0].source);
+    ASSERT_EQ((size_t)0, t.items[0].n_servers);
+    firc_resolve_table_free(&t);
+
+    in.desync = true;
+    g->resolve.tunnel = false;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_OFF, t.items[0].source);
+    ASSERT_EQ((size_t)0, t.items[0].n_servers);
+    firc_resolve_table_free(&t);
+
+    g->resolve.tunnel = true;
+    in.blackhole = true;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_NONE, t.items[0].source);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_desync_default_refused_by_the_doh_client_says_so(void)
+{
+    intern_reset(NULL, NULL);
+    firc_group_t *g = group("d", "tunvless3", 1);
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .desync = true, .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, t.items[0].source);
+    ASSERT_EQ((size_t)0, t.items[0].n_servers);
+    char buf[256];
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("uses the common upstream: firc's DoH default for a desync tunnel has no DoH client", buf);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -1282,5 +1377,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_dns_owner_before_the_table_is_published_is_still_claimed);
     RUN_TEST(a_routed_owner_carries_its_doh_id_and_its_mark);
     RUN_TEST(a_routed_owner_without_a_usable_route_is_still_declined);
+    RUN_TEST(a_desync_group_without_a_server_asks_the_default_doh);
+    RUN_TEST(a_desync_groups_own_server_wins_over_the_default);
+    RUN_TEST(the_desync_default_needs_the_tunnel_flag_and_a_route);
+    RUN_TEST(a_desync_default_refused_by_the_doh_client_says_so);
     GREATEST_MAIN_END();
 }

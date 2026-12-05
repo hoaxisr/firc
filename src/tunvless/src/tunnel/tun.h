@@ -239,6 +239,16 @@ int udp_write_to_client(const struct tun_dev *d, uint32_t src, uint32_t dst,
  * answer yet" and wait. Details in tun.c. */
 size_t icmp_unreach_build(unsigned char *out, size_t cap,
                           const unsigned char *orig, size_t orig_n);
+size_t icmp_unreach_from_key(uint8_t *out, size_t cap, const struct flow_key *k, size_t udp_len);
+size_t icmp6_unreach_build(uint8_t *out, size_t cap, const uint8_t *orig, size_t orig_n);
+
+int icmp6_unreach_ok(const uint8_t *orig, size_t orig_n);
+
+struct icmp6_rate {
+    uint64_t last_ns;
+    uint64_t credit_ns;
+};
+int icmp6_rate_take(struct icmp6_rate *r, uint64_t now_ns);
 
 /* mss != 0 adds the MSS option, wscale >= 0 the window scale option. Both belong only in SYN and
  * SYN-ACK. */

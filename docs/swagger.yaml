@@ -1159,7 +1159,10 @@ definitions:
           blanks around each ignored, none twice, at most four entries in
           all; kept in the written order (preferred first), IPv4 first.
           Empty -- the DNS servers the firmware bound to the group's
-          interface; a dns group needs a server, empty is a 400. Not
+          interface; while the group's active interface is a desync tunnel,
+          firc's DoH default instead (https://1.1.1.1/dns-query,
+          https://8.8.8.8/dns-query, through the tunnel); a dns group needs
+          a server, empty is a 400. Not
           0.0.0.0, ::, 127.0.0.0/8, ::1, or an address from firc's pool.
           On a routed group the query goes through the group's tunnel, so a
           DNS server on the local network will not work this way. On a dns
@@ -1180,7 +1183,7 @@ definitions:
         description: >-
           The group's DNS servers, in query order: IPv4 addresses, IPv6
           addresses, then DoH URLs (an entry may be a URL). An empty list
-          with source "group" or "firmware" does not mean the group has no
+          with source "group", "firmware" or "desync-default" does not mean the group has no
           DNS: it means none is usable right now (the group is off or not yet
           in the kernel, or the group has only an IPv6 address and no IPv6
           route). Its names then go to the common upstream; on a dns group
@@ -1191,12 +1194,15 @@ definitions:
       source:
         description: >-
           Where the group's DNS comes from: group -- resolve.server, firmware
-          -- those the firmware bound to the interface, none -- there are none
+          -- those the firmware bound to the interface, desync-default --
+          firc's DoH default for a group whose active interface is a desync
+          tunnel and that sets no resolve.server, none -- there are none
           (or the group is a blackhole) and the common upstream is asked, off
           -- resolve.tunnel is off
         enum:
         - group
         - firmware
+        - desync-default
         - none
         - off
         type: string
@@ -2020,6 +2026,11 @@ definitions:
         description: 'Free text shown next to the device, up to 63 bytes of UTF-8, no control characters; empty for none'
         example: PRAW-1
         type: string
+      desync:
+        default: false
+        description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; tunvless<N> only, never an uplink'
+        example: false
+        type: boolean
       device:
         description: 'tunvless<N> with N 0..99, or opkgtun<N> with N 0..16 (the router''s limit for OpkgTun); N
           unique across both prefixes. An opkgtun<N> tunnel runs on the router''s own OpkgTun<N> interface, which
@@ -2214,6 +2225,10 @@ definitions:
       device:
         example: tunvless0
         type: string
+      desyncKeys:
+        description: 'Desync tunnels only: the number of names a strategy is learned for on the current route, as the tunnel last reported it; 0 while it has no process'
+        example: 12
+        type: integer
       enable:
         description: 'The tunnel is switched on; a switch of its OpkgTun made in the router changes it'
         example: true
@@ -2532,6 +2547,44 @@ definitions:
         items:
           $ref: '#/definitions/types.TunnelProbeRow'
         type: array
+    type: object
+  types.DesyncMemoryRes:
+    properties:
+      keys:
+        items:
+          $ref: '#/definitions/types.DesyncMemoryRow'
+        type: array
+    type: object
+  types.DesyncMemoryRow:
+    properties:
+      at:
+        description: 'Unix seconds of the last change of the leading strategy, or of the last attempt for a row with no win'
+        example: 1791300000
+        type: integer
+      closed:
+        description: 'QUIC only: every QUIC strategy failed, the name goes over TCP until the memory expires; false once at is more than 24 hours past'
+        example: false
+        type: boolean
+      id:
+        description: 'Leading strategy, 0 to 45 for tcp, 0 to 24 for quic; with wins 0 the most tried one'
+        example: 7
+        type: integer
+      key:
+        example: example.org
+        type: string
+      losses:
+        example: 1
+        type: integer
+      proto:
+        enum:
+        - tcp
+        - quic
+        example: tcp
+        type: string
+      wins:
+        description: '0 when no strategy has worked for the name yet'
+        example: 3
+        type: integer
     type: object
   types.QueuedRes:
     properties:
@@ -4332,6 +4385,10 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/types.TunnelErrorRes'
+        "409":
+          description: 'Conflict -- the draft is a desync tunnel ("a desync tunnel has no nodes")'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
         "503":
           description: 'Service Unavailable -- tunnels are not running'
           schema:
@@ -4375,7 +4432,7 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "409":
-          description: 'Conflict -- a probe is running, or the uplink needs the tunnel saved and running first ("save first")'
+          description: 'Conflict -- a probe is running, the tunnel is a desync tunnel ("a desync tunnel has no nodes"), or the uplink needs the tunnel saved and running first ("save first")'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":
@@ -4442,7 +4499,7 @@ paths:
             $ref: '#/definitions/types.ErrorRes'
         "409":
           description: >-
-            Conflict -- a test runs or the last one is still stopping, iperf3 is not found ("iperf3": false),
+            Conflict -- the tunnel is a desync tunnel ("a desync tunnel has no nodes"), a test runs or the last one is still stopping, iperf3 is not found ("iperf3": false),
             app.speedtest.host and ports name no server, the tunnel is off or its uplink down, or the node is excluded
             or not used
           schema:
@@ -4490,6 +4547,10 @@ paths:
           description: 'Not Found -- no such tunnel'
           schema:
             $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- the tunnel is a desync tunnel ("a desync tunnel has no nodes")'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
       summary: 'Refresh a tunnel''s subscriptions'
       tags:
       - tunnels
@@ -4518,6 +4579,70 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Restart a tunnel'
+      tags:
+      - tunnels
+  /api/v1/tunnels/{id}/desync:
+    get:
+      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win) after the rest; an empty list while the tunnel has no process'
+      parameters:
+      - description: 'Tunnel ID'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.DesyncMemoryRes'
+        "404":
+          description: 'Not Found -- no such tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- not a desync tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Get a desync tunnel''s learned strategies'
+      tags:
+      - tunnels
+  /api/v1/tunnels/{id}/desync/clear:
+    post:
+      description: 'Makes the desync tunnel forget every learned strategy; with no process, removes its saved memory'
+      parameters:
+      - description: 'Tunnel ID'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "404":
+          description: 'Not Found -- no such tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- not a desync tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- the saved memory cannot be removed, or the clear could not be sent to the tunnel''s process'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running, the tunnel is not running yet, or its process is starting or stopping ("the tunnel is starting or stopping, try again")'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Clear a desync tunnel''s learned strategies'
       tags:
       - tunnels
 securityDefinitions:

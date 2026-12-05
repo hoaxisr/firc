@@ -3,13 +3,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -766,6 +769,43 @@ static bool is_key_name(const char *name)
     return n == 16;
 }
 
+static bool desync_kept(const firc_tunnels_t *all, const char *id, size_t len)
+{
+    for (size_t i = 0; i < all->n; i++) {
+        const firc_tunnel_t *tun = &all->t[i];
+        if (tun->desync && strlen(tun->id) == len && strncmp(tun->id, id, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pid_alive(const char *digits)
+{
+    char *end = NULL;
+    errno = 0;
+    long pid = strtol(digits, &end, 10);
+    if (end == digits || errno != 0 || pid <= 0 || pid > INT_MAX || (*end != 0 && *end != '.')) {
+        return false;
+    }
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+}
+
+static bool desync_stale(const firc_tunnels_t *all, const char *name)
+{
+    static const char mark[] = ".desync.tmp.";
+    const char *tmp = strstr(name, mark);
+    if (tmp != NULL) {
+        return tmp == name || !pid_alive(tmp + sizeof mark - 1);
+    }
+    size_t n = strlen(name);
+    static const char ext[] = ".desync";
+    if (n <= sizeof ext - 1 || strcmp(name + n - (sizeof ext - 1), ext) != 0) {
+        return false;
+    }
+    return !desync_kept(all, name, n - (sizeof ext - 1));
+}
+
 static bool key_kept(const firc_tunnels_t *all, const char *name)
 {
     for (size_t i = 0; i < all->n; i++) {
@@ -795,6 +835,14 @@ void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
     }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
+        if (desync_stale(all, de->d_name)) {
+            char dpath[sizeof s->dir + sizeof de->d_name + 1];
+            snprintf(dpath, sizeof dpath, "%s/%s", s->dir, de->d_name);
+            if (unlink(dpath) == 0) {
+                FIRC_INFO("tunnel subscriptions: cache file %s no longer used, removed", de->d_name);
+            }
+            continue;
+        }
         char key[sizeof de->d_name];
         snprintf(key, sizeof key, "%s", de->d_name);
         char *dot = strchr(key, '.');

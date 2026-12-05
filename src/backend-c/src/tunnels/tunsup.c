@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -41,6 +42,8 @@ extern char **environ;
 
 static const char k_inb_verb[] = "inbounds\n";
 static const char k_wake_verb[] = "wake\n";
+static const char k_epoch_verb[] = "epoch ";
+static const char k_clear_verb[] = "clear\n";
 
 typedef struct slot {
     firc_tunsup_t *s;
@@ -98,6 +101,9 @@ typedef struct slot {
     bool nudging;
     bool demand;
     bool owed;
+    firc_dsy_entry_t dsy[FIRC_TUN_DSY_KEEP];
+    size_t n_dsy;
+    uint32_t n_keys;
 } slot_t;
 
 struct firc_tunsup {
@@ -120,6 +126,8 @@ struct firc_tunsup {
     uint8_t tcp_pool_len;
     int settle_timer;
     int owed_timer;
+    void (*on_settle)(void *ud);
+    void *settle_ud;
 };
 
 static void spawn(slot_t *sl);
@@ -252,6 +260,8 @@ static void release_io(slot_t *sl)
     sl->inb_sent = -1;
     sl->inb_warned = false;
     sl->ready = false;
+    sl->n_dsy = 0;
+    sl->n_keys = 0;
     memset(&sl->out_lines, 0, sizeof sl->out_lines);
     memset(&sl->err_lines, 0, sizeof sl->err_lines);
 }
@@ -621,6 +631,62 @@ static void arm_ack(slot_t *sl)
     }
 }
 
+static size_t dsy_find(const slot_t *sl, const char *key, bool quic)
+{
+    for (size_t i = 0; i < sl->n_dsy; i++) {
+        if (sl->dsy[i].quic == quic && strcmp(sl->dsy[i].key, key) == 0) {
+            return i;
+        }
+    }
+    return sl->n_dsy;
+}
+
+static bool dsy_none(int id, uint32_t wins)
+{
+    return id == 0 && wins > 0;
+}
+
+static size_t dsy_oldest_none(const slot_t *sl)
+{
+    for (size_t i = 0; i < sl->n_dsy; i++) {
+        if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins)) {
+            return i;
+        }
+    }
+    return sl->n_dsy;
+}
+
+static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
+{
+    sl->n_keys = ev->dsy_keys;
+    if (ev->dsy_reset) {
+        sl->n_dsy = 0;
+        return;
+    }
+    size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
+    if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
+        at = dsy_oldest_none(sl);
+        if (at == sl->n_dsy) {
+            if (dsy_none(ev->dsy_id, ev->wins)) {
+                return;
+            }
+            at = 0;
+        }
+    }
+    if (at < sl->n_dsy) {
+        memmove(&sl->dsy[at], &sl->dsy[at + 1], (sl->n_dsy - at - 1) * sizeof sl->dsy[0]);
+        sl->n_dsy--;
+    }
+    firc_dsy_entry_t *e = &sl->dsy[sl->n_dsy++];
+    memcpy(e->key, ev->key, sizeof e->key);
+    e->id = ev->dsy_id;
+    e->wins = ev->wins;
+    e->losses = ev->losses;
+    e->at = ev->at;
+    e->quic = ev->dsy_quic;
+    e->closed = ev->dsy_closed;
+}
+
 static void on_out_line(const char *line, size_t len, void *ud)
 {
     slot_t *sl = ud;
@@ -637,6 +703,9 @@ static void on_out_line(const char *line, size_t len, void *ud)
             return;
         }
         sl->ready = true;
+        if (sl->cfg.desync) {
+            put_status(sl, FIRC_TUN_ST_UP);
+        }
         arm_ack(sl);
         break;
     case FIRC_TEV_NODES:
@@ -668,6 +737,11 @@ static void on_out_line(const char *line, size_t len, void *ud)
             }
         }
         break;
+    case FIRC_TEV_DSY:
+        if (sl->cfg.desync) {
+            keep_dsy(sl, &ev);
+        }
+        return;
     case FIRC_TEV_PINS_FULL:
         if (!sl->terminating) {
             firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "pin table full, restarting");
@@ -1040,6 +1114,15 @@ static void spawn_past(slot_t *sl, bool open)
     char mark[16];
     char tcp_port[8];
     char tcp_pool[24];
+    char mem[PATH_MAX];
+    if (t->desync) {
+        if (!firc_tunnel_desync_path(t->id, mem, sizeof mem)) {
+            firc_log_from(FIRC_LOG_ERROR, t->device, "the desync memory path is too long, not started");
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+            return;
+        }
+    }
     snprintf(tcp_port, sizeof tcp_port, "%u", (unsigned)firc_tunnel_tcp_port(t));
     snprintf(tcp_pool, sizeof tcp_pool, "%u.%u.%u.%u/%u", s->tcp_pool[0], s->tcp_pool[1], s->tcp_pool[2],
              s->tcp_pool[3], s->tcp_pool_len);
@@ -1056,31 +1139,33 @@ static void spawn_past(slot_t *sl, bool open)
     argv[a++] = t->device;
     argv[a++] = "-a";
     argv[a++] = addr;
-    argv[a++] = "-A";
-    argv[a++] = active;
-    argv[a++] = "--by";
-    argv[a++] = t->by;
-    argv[a++] = "--interval";
-    argv[a++] = interval;
-    argv[a++] = "--silence";
-    argv[a++] = silence;
-    if (t->failback) {
-        argv[a++] = "--failback";
+    if (!t->desync) {
+        argv[a++] = "-A";
+        argv[a++] = active;
+        argv[a++] = "--by";
+        argv[a++] = t->by;
+        argv[a++] = "--interval";
+        argv[a++] = interval;
+        argv[a++] = "--silence";
+        argv[a++] = silence;
+        if (t->failback) {
+            argv[a++] = "--failback";
+        }
+        argv[a++] = "-t";
+        argv[a++] = timeout;
     }
-    argv[a++] = "-t";
-    argv[a++] = timeout;
     if (sl->mark != 0) {
         argv[a++] = "-m";
         argv[a++] = mark;
     }
-    if (t->insecure) {
+    if (!t->desync && t->insecure) {
         argv[a++] = "--insecure";
     }
-    if (t->ca[0] != 0) {
+    if (!t->desync && t->ca[0] != 0) {
         argv[a++] = "--ca";
         argv[a++] = t->ca;
     }
-    if (t->fingerprint[0] != 0) {
+    if (!t->desync && t->fingerprint[0] != 0) {
         argv[a++] = "--fp";
         argv[a++] = t->fingerprint;
     }
@@ -1091,6 +1176,11 @@ static void spawn_past(slot_t *sl, bool open)
             argv[a++] = "--tcp-pool";
             argv[a++] = tcp_pool;
         }
+    }
+    if (t->desync) {
+        argv[a++] = "--desync";
+        argv[a++] = "--desync-mem";
+        argv[a++] = mem;
     }
     argv[a] = NULL;
 
@@ -1592,6 +1682,16 @@ void firc_tunsup_set_uplink_ok(firc_tunsup_t *s, const char *id, bool ok)
     }
 }
 
+bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id)
+{
+    for (size_t i = 0; i < s->n; i++) {
+        if (s->v[i]->pid > 0 && strcmp(s->v[i]->cfg.id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark)
 {
     for (size_t i = 0; i < s->n; i++) {
@@ -1689,6 +1789,9 @@ static void settle_cb(firc_loop_t *loop, void *ud)
     firc_tunsup_t *s = ud;
     s->settle_timer = 0;
     (void)pass(s, true);
+    if (s->on_settle != NULL) {
+        s->on_settle(s->settle_ud);
+    }
 }
 
 static void owed_cb(firc_loop_t *loop, void *ud)
@@ -1781,6 +1884,42 @@ static firc_err_t keep_tail(slot_t *sl, const char *tail, size_t len)
     return FIRC_OK;
 }
 
+static bool token_ok(const char *t, size_t len)
+{
+    if (t == NULL || len == 0 || len > 15) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (c <= ' ' || c > '~' || c == '/') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static firc_err_t desync_line(const slot_t *sl, firc_tun_cmd_t kind, const char *text, size_t len, char *line,
+                              size_t *n)
+{
+    if (!sl->cfg.desync) {
+        return FIRC_ERR_STATE;
+    }
+    if (kind == FIRC_TUN_CMD_CLEAR) {
+        *n = sizeof k_clear_verb - 1;
+        memcpy(line, k_clear_verb, *n);
+        return FIRC_OK;
+    }
+    if (!token_ok(text, len)) {
+        return FIRC_ERR_INVAL;
+    }
+    *n = sizeof k_epoch_verb - 1;
+    memcpy(line, k_epoch_verb, *n);
+    memcpy(line + *n, text, len);
+    *n += len;
+    line[(*n)++] = '\n';
+    return FIRC_OK;
+}
+
 firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t kind, const char *text, size_t len,
                                const size_t *expect, size_t n_expect)
 {
@@ -1788,6 +1927,16 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
     slot_t *sl = find_slot(s, id);
     if (!live(sl)) {
         return FIRC_ERR_STATE;
+    }
+    char verb_line[sizeof k_epoch_verb + 16];
+    if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR) {
+        size_t vn = 0;
+        firc_err_t verr = desync_line(sl, kind, text, len, verb_line, &vn);
+        if (verr != FIRC_OK) {
+            return verr;
+        }
+        text = verb_line;
+        len = vn;
     }
     if (kind == FIRC_TUN_CMD_MAP && n_expect > 0) {
         size_t *grown = realloc(sl->map_want, (sl->n_map_want + n_expect) * sizeof *grown);
@@ -1845,4 +1994,38 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
 bool firc_tunsup_ready(const firc_tunsup_t *s, const char *id)
 {
     return live(find_slot(s, id));
+}
+
+size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,
+                                   int64_t now_s)
+{
+    const slot_t *sl = find_slot(s, id);
+    if (sl == NULL) {
+        return 0;
+    }
+    size_t n = 0;
+    for (int none = 0; none < 2; none++) {
+        for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
+            if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
+                out[n] = sl->dsy[i];
+                if (out[n].at > 0 && now_s - out[n].at > 86400) {
+                    out[n].closed = false;
+                }
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id)
+{
+    const slot_t *sl = find_slot(s, id);
+    return sl != NULL ? sl->n_keys : 0;
+}
+
+void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud)
+{
+    s->on_settle = fn;
+    s->settle_ud = ud;
 }

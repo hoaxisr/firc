@@ -306,6 +306,16 @@ static int wake(FILE *in, char **line, size_t *cap) {
     return -1;
 }
 
+static int token_ok(const char *t) {
+    size_t n = strlen(t);
+    if (n == 0 || n > 15) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (c <= ' ' || c > '~' || c == '/') return 0;
+    }
+    return 1;
+}
+
 void ctln_read(FILE *in) {
     sl_set_interner(nodes_intern);
     char *line = NULL;
@@ -326,6 +336,12 @@ void ctln_read(FILE *in) {
             r = wake(in, &line, &cap);
         } else if (!strcmp(line, "close")) {
             r = ctlmap_read_close(in, &line, &cap);
+        } else if (!strncmp(line, "epoch ", 6) && token_ok(line + 6)) {
+            if (g_cn.h.epoch) g_cn.h.epoch(line + 6);
+            continue;
+        } else if (!strcmp(line, "clear")) {
+            if (g_cn.h.clear) g_cn.h.clear();
+            continue;
         } else {
             fprintf(stderr, LOG_W "stdin: unknown command — ignored\n");
             continue;

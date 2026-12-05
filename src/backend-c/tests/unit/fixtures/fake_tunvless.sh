@@ -34,6 +34,7 @@ answer() {
     first=1
     ib=0
     while IFS= read -r l; do
+        case "$l" in 'epoch '* | clear) printf '%s\n' "$l" >> "$IN"; continue ;; esac
         case "$l" in nodes | map | mapall | close | inbounds | wake) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0
@@ -79,6 +80,20 @@ ktcp)
     done
     printf '{"type":"ready","dev":"%s","tcpPort":%s}\n{"type":"active","nodes":["A"]}\n' "$3" "${FAKE_TCPPORT:-$port}"
     answer ;;
+desync)
+    port=0
+    prev=
+    for a in "$@"; do
+        [ "$prev" = --tcp-port ] && port=$a
+        prev=$a
+    done
+    printf '{"type":"ready","dev":"%s","tcpPort":%s}\n' "$3" "${FAKE_TCPPORT:-$port}"
+    [ -z "${FAKE_EVENTS:-}" ] || printf '%s\n' "$FAKE_EVENTS"
+    answer ;;
+desyncsave)
+    printf '{"type":"ready","dev":"%s","tcpPort":0}\n' "$3"
+    trap 'printf x > "$FAKE_TERM_TOUCH" && printf x > "$FAKE_TERM_MARK"; exit 0' TERM
+    while :; do sleep 0.1; done ;;
 closeafter) exec 0<&-; printf '{"type":"ready","dev":"%s"}\n' "$3"; exec sleep 3600 ;;
 pins)
     printf '{"type":"ready","dev":"%s"}\n' "$3"

@@ -1,0 +1,12 @@
+#ifndef STEER_DSYFLOW_H
+#define STEER_DSYFLOW_H
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dsygolden.h"
+
+#define DSY_ENOTS (-3)
+
+int dsy_play(int fd, uint32_t mark, const uint8_t *flight, size_t n, const struct dsy_profile *p);
+
+#endif

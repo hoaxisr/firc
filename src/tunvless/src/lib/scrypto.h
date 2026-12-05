@@ -134,7 +134,7 @@ void sc_aesctr_free(struct sc_aesctr *c);
 /* One AES-128 or AES-256 block (key_n 16 or 32), encrypted or decrypted, for protocols that
  * hide a short header in one block. No context: the key is expanded on each call, which is
  * cheap at one block per connection or datagram, while storage per connection would cost a
- * kilobyte. Nothing in src uses it, only tests/scryptomatch.c. */
+ * kilobyte. */
 int sc_aes_block(const unsigned char *key, size_t key_n, int decrypt,
                  const unsigned char in[16], unsigned char out[16]);
 

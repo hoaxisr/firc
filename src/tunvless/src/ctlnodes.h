@@ -11,6 +11,8 @@ struct ctln_hooks {
     int resolve_ms;
     void (*map_ack)(int count);
     int (*wake)(const int *idx, size_t n);
+    void (*epoch)(const char *token);
+    void (*clear)(void);
 };
 
 int ctln_start(const struct ctln_hooks *h);

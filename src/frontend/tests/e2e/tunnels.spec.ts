@@ -173,6 +173,7 @@ test.describe("Tunnels page", () => {
             interval: 60,
             silence: 20,
             failback: true,
+            desync: false,
             filter: "",
             order: [],
             exclude: [],

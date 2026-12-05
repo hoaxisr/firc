@@ -78,6 +78,23 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
     return real(req, rem);
 }
 
+#include <sys/epoll.h>
+
+struct epctl_rec { int op; int fd; int rc; };
+static struct epctl_rec g_epctl[4096];
+static int g_epctl_n;
+static int g_epctl_on;
+extern int __real_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev);
+int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
+    int rc = __real_epoll_ctl(epfd, op, fd, ev);
+    if (__atomic_load_n(&g_epctl_on, __ATOMIC_ACQUIRE) && g_epctl_n < 4096) {
+        g_epctl[g_epctl_n].op = op;
+        g_epctl[g_epctl_n].fd = fd;
+        g_epctl[g_epctl_n++].rc = rc;
+    }
+    return rc;
+}
+
 #include "../src/tunnel/stack.c"
 #include "vldial.h"
 #include "trxmux.h"
@@ -2059,6 +2076,33 @@ static void t_bad_uuid(void) {
     check(said && g_run_rc == 1, "startup names the bad UUID before the device comes up");
 }
 
+static void t_from_key_quotes_addresses_and_ports(void) {
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    const unsigned char src[4] = {10, 77, 0, 1}, dst[4] = {10, 78, 0, 2};
+    memcpy(k.src.b, src, 4);
+    memcpy(k.dst.b, dst, 4);
+    k.sport = 40000;
+    k.dport = 443;
+    k.proto = 17;
+    const unsigned char quote[28] = {0x45, 0x00, 0x04, 0xcc, 0, 0, 0, 0, 0x40, 0x11, 0x61, 0x84, 10, 77, 0, 1,
+                                     10, 78, 0, 2, 0x9c, 0x40, 0x01, 0xbb, 0x04, 0xb8, 0, 0};
+    unsigned char o[80];
+    size_t n = icmp_unreach_from_key(o, sizeof o, &k, 1208);
+    check(n == 56, "from_key: a 56-byte ICMP error");
+    check(o[9] == 1 && o[20] == 3 && o[21] == 3, "from_key: ICMP destination unreachable, port unreachable");
+    check(memcmp(o + 12, dst, 4) == 0 && memcmp(o + 16, src, 4) == 0, "from_key: from the flow's destination to its source");
+    check(memcmp(o + 28, quote, sizeof quote) == 0, "from_key: quotes the rebuilt IPv4 and UDP headers");
+    uint32_t sum = 0;
+    for (size_t i = 20; i + 1 < 56; i += 2) sum += (uint32_t)o[i] << 8 | o[i + 1];
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    check(sum == 0xFFFF, "from_key: the ICMP checksum covers the quote");
+    check(icmp_unreach_from_key(o, 55, &k, 1208) == 0, "from_key: no room, no packet");
+    check(icmp_unreach_from_key(o, sizeof o, &k, 7) == 0, "from_key: a UDP length under its header is refused");
+    k.v6 = 1;
+    check(icmp_unreach_from_key(o, sizeof o, &k, 1208) == 0, "from_key: an IPv6 key gets no IPv4 error");
+}
+
 static void send_refused(void *arg) {
     (void)arg;
     const unsigned char d[] = "GET / HTTP/1.1\r\n";
@@ -2103,6 +2147,229 @@ static int es_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     g_es_n++;
     return SEND_OK;
 }
+static int g_rf_n, g_rf_at;
+static int rf_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
+    (void)ctx; (void)sess; (void)k; (void)udp; (void)d; (void)n;
+    return ++g_rf_n == g_rf_at ? SEND_REFUSE : SEND_OK;
+}
+static void rf_close(void *sess) { (void)sess; }
+static long rf_icmp_udp_len(int *pkts) {
+    unsigned char p[2048];
+    long len = -1;
+    *pkts = 0;
+    for (;;) {
+        ssize_t r = recv(g_dev_peer, p, sizeof p, MSG_DONTWAIT);
+        if (r <= 0) break;
+        (*pkts)++;
+        if (r == 56 && p[9] == 1 && p[20] == 3 && p[21] == 3 && p[28 + 9] == 17) len = p[52] << 8 | p[53];
+    }
+    return len;
+}
+static struct conn *rf_conn(int pending) {
+    struct conn *c = conn_new(&g_tun);
+    memset(c, 0, sizeof(*c));
+    c->used = 1;
+    c->fd = -1;
+    c->key = cli_key();
+    c->key.proto = 17;
+    c->key.sport = 30002;
+    c->is_udp = 1;
+    c->pending = (uint8_t)pending;
+    conn_link(c);
+    return c;
+}
+static void t_udp_refuse_answers_icmp(void) {
+    static const struct dialer_ops rf_ops = { .name = "refuse", .dgram_frame = es_frame, .send = rf_send,
+                                              .close = rf_close, .clear = rf_close };
+    static const struct dialer rf_dl = { &rf_ops, NULL, 0 };
+    const struct dialer *save = g_dl;
+    g_dl = &rf_dl;
+    static unsigned char d[400];
+    memset(d, 0x33, sizeof d);
+    dev_drain(NULL);
+    struct conn *c = rf_conn(1);
+    g_rf_n = 0;
+    g_rf_at = 2;
+    int held = udp_send_dgram(c, d, 100) == SEND_OK && udp_send_dgram(c, d, 200) == SEND_OK;
+    c->pending = 0;
+    int fr = early_flush(c, &g_tun);
+    int pkts;
+    long ul = rf_icmp_udp_len(&pkts);
+    check(held && fr < 0 && pkts == 1 && ul == 208, "refused held datagram: one ICMP quoting its UDP length 208");
+    conn_drop(c);
+    struct flow_key k = cli_key();
+    k.proto = 17;
+    k.sport = 30002;
+    c = rf_conn(0);
+    g_rf_n = 0;
+    g_rf_at = 1;
+    int sent = udp_out(c, &g_tun, d, 300);
+    ul = rf_icmp_udp_len(&pkts);
+    check(sent == 0 && pkts == 1 && ul == 308 && !conn_find(&k), "refused fresh datagram: one ICMP, the flow closed");
+    c = rf_conn(0);
+    g_rf_n = 0;
+    g_rf_at = 1;
+    udp_out(c, NULL, d, 300);
+    rf_icmp_udp_len(&pkts);
+    check(pkts == 0 && !conn_find(&k), "refused datagram of a flow with no device: closed, nothing written");
+    g_dl = save;
+    dev_drain(NULL);
+}
+
+static const unsigned char g_udp6_orig[60] = {
+    0x60, 0x00, 0x00, 0x00, 0x00, 0x14, 0x11, 0x40,
+    0xfd, 0x00, 0x00, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    0xfd, 0x00, 0x00, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
+    0x9c, 0x40, 0x01, 0xbb, 0x00, 0x14, 0x12, 0x34,
+    'h', 'e', 'l', 'l', 'o', ' ', 'q', 'u', 'i', 'c', '!', '!'};
+
+static int icmp6_sum_ok(const unsigned char *p, size_t n) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 2) sum += (uint32_t)p[8 + i] << 8 | p[8 + i + 1];
+    sum += (uint32_t)(n - 40) + 58;
+    for (size_t i = 40; i + 1 < n; i += 2) sum += (uint32_t)p[i] << 8 | p[i + 1];
+    if ((n - 40) & 1) sum += (uint32_t)p[n - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return sum == 0xFFFF;
+}
+
+static void t_icmp6_unreach_matches_hand_built(void) {
+    unsigned char want[108] = {
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x44, 0x3a, 0x40,
+        0xfd, 0x00, 0x00, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
+        0xfd, 0x00, 0x00, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        0x01, 0x04, 0xa7, 0x11, 0, 0, 0, 0};
+    memcpy(want + 48, g_udp6_orig, sizeof g_udp6_orig);
+    unsigned char o[256];
+    memset(o, 0xee, sizeof o);
+    size_t n = icmp6_unreach_build(o, sizeof o, g_udp6_orig, sizeof g_udp6_orig);
+    check(n == 108 && memcmp(o, want, sizeof want) == 0, "icmp6 unreachable: the hand-built 108 bytes, checksum 0xa711");
+    check(icmp6_unreach_build(o, 107, g_udp6_orig, sizeof g_udp6_orig) == 0, "icmp6 unreachable: no room, no packet");
+    check(icmp6_unreach_build(o, sizeof o, g_udp6_orig, 39) == 0, "icmp6 unreachable: under an IPv6 header, nothing");
+    unsigned char v4[60];
+    memcpy(v4, g_udp6_orig, sizeof v4);
+    v4[0] = 0x45;
+    check(icmp6_unreach_build(o, sizeof o, v4, sizeof v4) == 0, "icmp6 unreachable: an IPv4 packet gets no ICMPv6");
+}
+
+static void t_icmp6_skips_multicast_and_unspecified(void) {
+    unsigned char p[60], o[256];
+    memcpy(p, g_udp6_orig, sizeof p);
+    p[24] = 0xff; p[25] = 0x02;
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 0, "icmp6 unreachable: none to a multicast destination");
+    memcpy(p, g_udp6_orig, sizeof p);
+    memset(p + 8, 0, 16);
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 0, "icmp6 unreachable: none to an unspecified source");
+    memcpy(p, g_udp6_orig, sizeof p);
+    p[8] = 0xff; p[9] = 0x02;
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 0, "icmp6 unreachable: none to a multicast source");
+    memcpy(p, g_udp6_orig, sizeof p);
+    memset(p + 8, 0, 10);
+    p[18] = 0xff; p[19] = 0xff; p[20] = 10; p[21] = 77; p[22] = 0; p[23] = 1;
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 0, "icmp6 unreachable: none to a v4-mapped source");
+    memcpy(p, g_udp6_orig, sizeof p);
+    memset(p + 24, 0, 10);
+    p[34] = 0xff; p[35] = 0xff; p[36] = 10; p[37] = 78; p[38] = 0; p[39] = 2;
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 0, "icmp6 unreachable: none from a v4-mapped destination");
+    memcpy(p, g_udp6_orig, sizeof p);
+    p[24] = 0xfe;
+    check(icmp6_unreach_build(o, sizeof o, p, sizeof p) == 108, "icmp6 unreachable: a unicast fe00:: destination is answered");
+}
+
+static void t_icmp6_caps_reply_at_1280(void) {
+    static unsigned char p[1500], o[2048];
+    for (size_t i = 0; i < sizeof p; i++) p[i] = (unsigned char)(i * 7 + 3);
+    memcpy(p, g_udp6_orig, 48);
+    p[4] = (1460 >> 8) & 0xFF;
+    p[5] = 1460 & 0xFF;
+    size_t n = icmp6_unreach_build(o, sizeof o, p, sizeof p);
+    check(n == 1280, "icmp6 unreachable: a 1500-byte packet is quoted into a 1280-byte reply");
+    check(o[4] == 0x04 && o[5] == 0xd8 && memcmp(o + 48, p, 1232) == 0 && icmp6_sum_ok(o, 1280),
+          "icmp6 unreachable: payload 1240, the first 1232 bytes quoted, checksum over them");
+    check(icmp6_unreach_build(o, 1279, p, sizeof p) == 0, "icmp6 unreachable: 1279 bytes of room are too few");
+}
+
+static void t_icmp6_rate_bucket(void) {
+    struct icmp6_rate r;
+    memset(&r, 0, sizeof r);
+    uint64_t t0 = 5000000000ull;
+    int n = 0;
+    for (int i = 0; i < 80; i++) n += icmp6_rate_take(&r, t0);
+    check(n == 50, "icmp6 rate: a burst of 50 at once");
+    check(!icmp6_rate_take(&r, t0 + 9999999ull), "icmp6 rate: nothing 1 ns short of 10 ms");
+    check(icmp6_rate_take(&r, t0 + 10000000ull) && !icmp6_rate_take(&r, t0 + 10000000ull),
+          "icmp6 rate: one more after 10 ms, then empty");
+    n = 0;
+    for (int i = 0; i < 200; i++) n += icmp6_rate_take(&r, t0 + 10000000000ull);
+    check(n == 50, "icmp6 rate: 10 s idle refills to 50, not more");
+    n = 0;
+    for (int i = 1; i <= 100; i++) n += icmp6_rate_take(&r, t0 + 10000000000ull + (uint64_t)i * 10000000ull);
+    check(n == 100, "icmp6 rate: 100 a second once the burst is spent");
+    check(!icmp6_rate_take(&r, t0), "icmp6 rate: a clock behind the last take gives nothing");
+}
+
+static const struct dialer_ops g_nu6_ops = { .name = "nou6", .caps = DC_NO_UDP6 };
+static const struct dialer g_nu6_dl = { &g_nu6_ops, NULL, 0 };
+
+static void t_udp6_refused_by_cap(void) {
+    const struct dialer *save = g_dl;
+    g_dl = &g_nu6_dl;
+    dev_drain(NULL);
+    unsigned char p[60], r[2048];
+    memcpy(p, g_udp6_orig, sizeof p);
+    handle_packet(&g_tun, p, sizeof p);
+    ssize_t got = recv(g_dev_peer, r, sizeof r, MSG_DONTWAIT);
+    struct flow_key k;
+    size_t off;
+    int parsed = ip_parse(p, sizeof p, &k, &off) == 0;
+    check(got == 108 && r[6] == 58 && r[40] == 1 && r[41] == 4 && memcmp(r + 48, p, 60) == 0,
+          "udp6 with DC_NO_UDP6: one ICMPv6 port unreachable quoting the datagram");
+    check(parsed && !conn_find(&k), "udp6 with DC_NO_UDP6: no flow is kept");
+    check(recv(g_dev_peer, r, sizeof r, MSG_DONTWAIT) < 0, "udp6 with DC_NO_UDP6: nothing else written");
+    g_dl = save;
+    dev_drain(NULL);
+}
+
+static void t_udp6_refused_by_address_costs_no_token(void) {
+    const struct dialer *save = g_dl;
+    uint64_t now_save = g_now_ns;
+    g_dl = &g_nu6_dl;
+    g_now_ns = 7000000000ull;
+    memset(&g_icmp6_rate, 0, sizeof g_icmp6_rate);
+    dev_drain(NULL);
+    unsigned char p[60], r[2048];
+    memcpy(p, g_udp6_orig, sizeof p);
+    p[24] = 0xff;
+    p[25] = 0x02;
+    for (int i = 0; i < 60; i++) handle_packet(&g_tun, p, sizeof p);
+    int quiet = recv(g_dev_peer, r, sizeof r, MSG_DONTWAIT) < 0;
+    memcpy(p, g_udp6_orig, sizeof p);
+    handle_packet(&g_tun, p, sizeof p);
+    ssize_t got = recv(g_dev_peer, r, sizeof r, MSG_DONTWAIT);
+    check(quiet && got == 108, "udp6 to multicast: 60 refusals burn no token, the next unicast is answered");
+    g_now_ns = now_save;
+    g_dl = save;
+    dev_drain(NULL);
+}
+
+static void t_v6_non_udp_gets_no_v4_icmp(void) {
+    dev_drain(NULL);
+    unsigned char p[48];
+    memcpy(p, g_udp6_orig, 40);
+    p[0] = 0x65;
+    p[1] = 0x00;
+    p[5] = 8;
+    p[6] = 58;
+    memset(p + 40, 0, 8);
+    p[40] = 128;
+    p[45] = 1;
+    p[47] = 1;
+    handle_packet(&g_tun, p, sizeof p);
+    unsigned char r[256];
+    check(recv(g_dev_peer, r, sizeof r, MSG_DONTWAIT) < 0, "an ICMPv6 echo with traffic class 0x50 gets no reply");
+    check(icmp_unreach_build(r, sizeof r, p, sizeof p) == 0, "the IPv4 unreachable builder refuses an IPv6 packet");
+}
+
 static void t_udp_early_bounds(void) {
     static const struct dialer_ops es_ops = { .name = "bounds", .dgram_frame = es_frame,
                                               .send = es_send };
@@ -2126,7 +2393,7 @@ static void t_udp_early_bounds(void) {
              udp_send_dgram(c, d, 3000) == SEND_OK;
     check(ok && g_es_n == 0, "UDP before the flow is ready: three datagrams held");
     c->pending = 0;
-    int fr = early_flush(c);
+    int fr = early_flush(c, &g_tun);
     check(fr == 0 && g_es_n == 3 && g_es_len[0] == 1000 && g_es_len[1] == 2300 && g_es_len[2] == 3000,
           "UDP once ready: held datagrams sent one by one: 1000, 2300, 3000");
     if (fr != 0 || g_es_n != 3)
@@ -6816,6 +7083,137 @@ static void mss_part(void) {
     t_mss_trace();
 }
 
+static int g_rd_connects;
+static int g_rd_fd_first = -1;
+static int g_rd_fd_second = -1;
+static int g_rd_redial;
+static int g_rd_hold;
+static int g_rd_in_connect;
+
+static int rd_connect(const void *ctx, void *sess, int t) {
+    (void)t;
+    const struct fnode *n = ctx;
+    struct fsess *s = sess;
+    if (!n->alive) return TR_ECONNECT;
+    __atomic_store_n(&g_rd_in_connect, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_rd_hold, __ATOMIC_ACQUIRE)) {
+        struct timespec tick = { 0, 1000000L };
+        nanosleep(&tick, NULL);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(g_lport) };
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        if (fd >= 0) close(fd);
+        return TR_ECONNECT;
+    }
+    int a = accept(g_lfd, NULL, NULL);
+    pthread_mutex_lock(&g_srv_mu);
+    g_srv_node[g_srv_n] = n;
+    g_srv[g_srv_n++] = a;
+    pthread_mutex_unlock(&g_srv_mu);
+    if (s->fd >= 0 && s->fd != fd && dup2(fd, s->fd) == s->fd) {
+        close(fd);
+        fd = s->fd;
+    }
+    s->fd = fd;
+    int k = __atomic_add_fetch(&g_rd_connects, 1, __ATOMIC_SEQ_CST);
+    if (k == 1) g_rd_fd_first = fd;
+    else if (k == 2) g_rd_fd_second = fd;
+    return 0;
+}
+
+static int rd_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data, size_t *got) {
+    struct fsess *s = sess;
+    *got = 0;
+    if (__atomic_exchange_n(&g_rd_redial, 0, __ATOMIC_ACQ_REL)) return SEND_REDIAL;
+    ssize_t r = recv(s->fd, buf, cap, MSG_DONTWAIT);
+    if (r > 0) { *data = buf; *got = (size_t)r; return 0; }
+    return -1;
+}
+
+static const struct dialer_ops rd_ops = {
+    .name = "redial", .caps = DC_PRECONNECT, .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = rd_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = f_send, .dgram_frame = f_dgram_frame, .read = rd_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host,
+};
+
+static void t_rotated_fd_rearm(void) {
+    static struct dialer rd = { .ops = &rd_ops, .ctx = &g_fn[0], .silence_s = 20 };
+    while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
+    g_spare_want = 0;
+    g_rd_connects = 0;
+    g_rd_fd_first = g_rd_fd_second = -1;
+    __atomic_store_n(&g_rd_redial, 0, __ATOMIC_RELEASE);
+    stack_setup(&rd);
+
+    struct conn *c = pm_open(50040, 0x0a0a0a0du);
+    if (!c) {
+        check(0, "rotated fd: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    struct loop L;
+    if (loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "rotated fd: fixture loop");
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        stack_setup(&g_dial);
+        return;
+    }
+    loop_turn(&L, 0);
+    int fd0 = c->fd;
+
+    g_epctl_n = 0;
+    __atomic_store_n(&g_epctl_on, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rd_in_connect, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rd_hold, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rd_redial, 1, __ATOMIC_RELEASE);
+    drain_conn(c, &g_tun);
+    check(c->pending && c->fd < 0,
+          "rotated fd: a read that asks to re-dial re-submits the conn (pending, fd cleared)");
+
+    for (int i = 0; i < 2000 && !__atomic_load_n(&g_rd_in_connect, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    check(__atomic_load_n(&g_rd_in_connect, __ATOMIC_ACQUIRE),
+          "rotated fd: the connector picked up the re-dial job");
+    for (int i = 0; i < 60; i++) loop_turn(&L, 1);
+    check(c->pending && c->fd < 0 && g_rd_connects == 1,
+          "rotated fd: conn_ready waits for the re-connect to finish, not a stale done");
+
+    __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3000 && c->pending; i++) loop_turn(&L, 1);
+    check(!c->pending, "rotated fd: the re-dial completed");
+    loop_turn(&L, 0);
+    __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
+
+    int fd1 = c->fd;
+    check(g_rd_connects == 2, "rotated fd: the dialer was asked to connect a second time");
+    check(fd0 >= 0 && fd1 == fd0, "rotated fd: the re-dial reused the same fd number");
+
+    int add = 0, badmod = 0;
+    for (int i = 0; i < g_epctl_n; i++) {
+        if (g_epctl[i].fd != fd1) continue;
+        if (g_epctl[i].op == EPOLL_CTL_ADD && g_epctl[i].rc == 0) add = 1;
+        if (g_epctl[i].op == EPOLL_CTL_MOD) badmod = 1;
+    }
+    check(add && !badmod,
+          "rotated fd: the reused fd is re-armed with a fresh EPOLL_CTL_ADD, not a stale MOD");
+
+    unsigned uto = 0;
+    socklen_t l = sizeof uto;
+    getsockopt(c->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, &l);
+    check(uto == 20000, "rotated fd: silence re-applied on the fresh fd");
+
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    loop_close(&L);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
 static int stack_part(void) {
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < FN_N; i++) {
@@ -6847,6 +7245,7 @@ static int stack_part(void) {
     t6_end();
     t6_same_low_bytes();
     t6_end();
+    t_rotated_fd_rearm();
     mss_part();
     pool_part();
     return 0;
@@ -11444,6 +11843,7 @@ int main(void) {
     t_release_last_sleep();
     t_bad_uuid();
     t_send_refused();
+    t_from_key_quotes_addresses_and_ports();
     t_dns_evict();
     t_spare_slot();
     t_spare_churn();
@@ -11457,6 +11857,14 @@ int main(void) {
     t_host_needs_set_host();
     t_pool_passes_a_client_fin();
     t_udp_early_bounds();
+    t_udp_refuse_answers_icmp();
+    t_icmp6_unreach_matches_hand_built();
+    t_icmp6_skips_multicast_and_unspecified();
+    t_icmp6_caps_reply_at_1280();
+    t_icmp6_rate_bucket();
+    t_udp6_refused_by_cap();
+    t_udp6_refused_by_address_costs_no_token();
+    t_v6_non_udp_gets_no_v4_icmp();
     t_server_first();
     t_server_first_from_ready();
     t_server_first_early_twin();

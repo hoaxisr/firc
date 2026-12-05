@@ -547,7 +547,12 @@ typedef struct {
     int *oifs;
     size_t cap;
     size_t n;
+    bool routed;
 } defaults_ctx_t;
+
+bool firc_rtnl_default_counts(uint8_t rtm_type, uint8_t protocol) {
+    return rtm_type == RTN_UNICAST && protocol != FIRC_RTPROT;
+}
 
 static void default_oif(defaults_ctx_t *ctx, int oif) {
     if (ctx->n < ctx->cap) { ctx->oifs[ctx->n] = oif; }
@@ -559,6 +564,7 @@ static void defaults_cb(const struct nlmsghdr *h, void *ud) {
     if (h->nlmsg_type != RTM_NEWROUTE || !payload_at_least(h, sizeof(struct rtmsg))) { return; }
     const struct rtmsg *rtm = mnl_nlmsg_get_payload(h);
     if (rtm->rtm_family != AF_INET || rtm->rtm_dst_len != 0) { return; }
+    if (ctx->routed && !firc_rtnl_default_counts(rtm->rtm_type, rtm->rtm_protocol)) { return; }
     uint32_t table = rtm->rtm_table;
     int oif = 0;
     const struct nlattr *multi = NULL;
@@ -593,11 +599,19 @@ static void defaults_begin(void *ud, bool retry) {
     if (retry) { ((defaults_ctx_t *)ud)->n = 0; }
 }
 
-firc_err_t firc_rtnl_main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n) {
-    defaults_ctx_t ctx = {oifs, cap, 0};
+static firc_err_t main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n, bool routed) {
+    defaults_ctx_t ctx = {oifs, cap, 0, routed};
     firc_err_t err = dump_family(r, RTM_GETROUTE, AF_INET, defaults_cb, &ctx, defaults_begin);
     *n = err == FIRC_OK ? ctx.n : 0;
     return err;
+}
+
+firc_err_t firc_rtnl_main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n) {
+    return main_defaults(r, oifs, cap, n, false);
+}
+
+firc_err_t firc_rtnl_main_routed_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n) {
+    return main_defaults(r, oifs, cap, n, true);
 }
 
 typedef struct gw_ctx {

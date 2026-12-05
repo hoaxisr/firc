@@ -1563,7 +1563,8 @@ static void set_port(tun_rig_t *r, int dev, uint16_t port) {
     r->ports[dev] = port;
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { snprintf(names[d], sizeof names[d], "tunvless%d", d); }
-    firc_app_set_tunnels(r->app, r->ports, (const char(*)[FIRC_KTCP_NAME_CAP])names);
+    static const bool none[FIRC_KTCP_DEVICES] = {false};
+    firc_app_set_tunnels(r->app, r->ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
 }
 
 static size_t redirects_of(tun_rig_t *r, uint8_t tag, uint16_t port) {

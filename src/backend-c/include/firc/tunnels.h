@@ -68,6 +68,7 @@ typedef struct {
     bool insecure;
     bool kernel_tcp;
     bool failback;
+    bool desync;
     char ca[256];
     char fingerprint[8];
     firc_tun_inbound_t inb[FIRC_TUN_MAX_INBOUNDS];
@@ -113,8 +114,11 @@ void firc_tunnels_names(const firc_tunnels_t *ts, char names[FIRC_KTCP_DEVICES][
 /* The tunnel of ts whose device is exactly dev; NULL when none is, or ts or dev is NULL. */
 const firc_tunnel_t *firc_tunnels_by_device(const firc_tunnels_t *ts, const char *dev);
 
-/* FIRC_TUNNEL_TCP_PORT_BASE plus the device number of t when t is enabled with kernelTcp, else 0. */
+/* FIRC_TUNNEL_TCP_PORT_BASE plus the device number of t when t is enabled, with kernelTcp or desync, else 0. */
 uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t);
+
+const char *firc_tunnels_cache_dir(void);
+bool firc_tunnel_desync_path(const char *id, char *out, size_t cap);
 
 /* True when a and b give tunvless the same nodes: source kinds, links and URLs in order. */
 bool firc_tunnel_same_nodes(const firc_tunnel_t *a, const firc_tunnel_t *b);

@@ -272,6 +272,7 @@ struct firc_app {
 
     bool pass_refused;
     uint16_t ktcp_ports[FIRC_KTCP_DEVICES];
+    bool desync[FIRC_KTCP_DEVICES];
     char tun_names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     firc_ktcp_image_t pass_image;
     firc_ktcp_image_t last_image;
@@ -549,6 +550,11 @@ static int group_tunnel(const firc_app_t *app, const firc_ruleset_t *rs) {
 }
 
 static bool tunnel_dev_of(void *ud, const char *iface) { return tun_dev(ud, iface) >= 0; }
+
+static bool group_on_desync(const firc_app_t *app, const firc_ruleset_t *rs) {
+    int dev = group_tunnel(app, rs);
+    return dev >= 0 && app->desync[dev];
+}
 
 static void close_capture(const firc_app_t *app, const firc_ruleset_t *rs, firc_nf_prefixes_t *out) {
     out->v = NULL;
@@ -1106,7 +1112,7 @@ static size_t drop_pool_addrs(firc_resolver_addr_t *arr, size_t n, const firc_fa
 static bool cf_eligible(const firc_app_t *app, const firc_ruleset_t *rs) {
     const firc_group_t *g = firc_ruleset_group(rs);
     return g->cloudflare && !firc_group_is_block(g) && !firc_group_is_dns(g) && firc_ruleset_routed(rs) &&
-           !ktcp_redirected(app, group_tunnel(app, rs));
+           !ktcp_redirected(app, group_tunnel(app, rs)) && !group_on_desync(app, rs);
 }
 
 static bool cf_key_moved(const cf_group_t *e, const firc_ruleset_t *rs) {
@@ -1240,7 +1246,8 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         bool blocked = false;
         (void)firc_ruleset_active(rs, &blocked);
         in[i].blackhole = blocked || firc_iface_is_sink(active);
-        in[i].v6_route = firc_group_is_dns(g) || firc_ruleset_has_iface_route(rs, AF_INET6);
+        in[i].desync = group_on_desync(app, rs);
+        in[i].v6_route = firc_group_is_dns(g) || (firc_ruleset_has_iface_route(rs, AF_INET6) && !in[i].desync);
         in[i].ktcp = ktcp_redirected(app, group_tunnel(app, rs)) && app->last_off == FIRC_KTCP_OFF_NONE;
         in[i].firmware = fw[i];
         in[i].n_firmware = firc_kn_resolvers_for(app->resolvers, active, fw[i], FIRC_RESOLVE_MAX_SERVERS);
@@ -5810,14 +5817,17 @@ firc_err_t firc_app_force_commit_iptables(firc_app_t *app) {
 }
 
 void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES],
-                          const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP]) {
-    if (app == NULL || ports == NULL || names == NULL ||
+                          const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
+                          const bool desync[FIRC_KTCP_DEVICES]) {
+    if (app == NULL || ports == NULL || names == NULL || desync == NULL ||
         (memcmp(app->ktcp_ports, ports, sizeof(app->ktcp_ports)) == 0 &&
+         memcmp(app->desync, desync, sizeof(app->desync)) == 0 &&
          memcmp(app->tun_names, names, sizeof(app->tun_names)) == 0)) {
         return;
     }
     app_nf_enter(app);
     memcpy(app->ktcp_ports, ports, sizeof(app->ktcp_ports));
+    memcpy(app->desync, desync, sizeof(app->desync));
     memcpy(app->tun_names, names, sizeof(app->tun_names));
     app_request_more_locked(app);
     firc_app_republish_resolve_routes(app);

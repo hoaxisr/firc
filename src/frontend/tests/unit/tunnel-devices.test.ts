@@ -38,10 +38,10 @@ describe("the tunnel devices the LAN picker hides", () => {
     assert.deepStrictEqual(tunnelDevices.list, []);
     answers = [() => ({ tunnels: [{ id: "t0", device: "tunvless0" }] })];
     await loadTunnelDevices();
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0" }]);
+    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0", desync: false }]);
     answers = [() => ({ __status: 500 })];
     await loadTunnelDevices();
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0" }]);
+    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0", desync: false }]);
     assert.strictEqual(calls, 3);
   });
 
@@ -50,6 +50,6 @@ describe("the tunnel devices the LAN picker hides", () => {
     answers = [() => ({ tunnels: [{ id: "t1", device: "opkgtun1" }] })];
     await Promise.all([loadTunnelDevices(), loadTunnelDevices()]);
     assert.strictEqual(calls, 1);
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "opkgtun1" }]);
+    assert.deepStrictEqual(tunnelDevices.list, [{ device: "opkgtun1", desync: false }]);
   });
 });

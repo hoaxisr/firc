@@ -125,7 +125,7 @@ const NO_HEALTH = (): GroupResolverHealth => ({
 });
 
 export const GroupResolverSchema = object({
-  source: fallback(picklist(["group", "firmware", "none", "off"]), "none"),
+  source: fallback(picklist(["group", "firmware", "desync-default", "none", "off"]), "none"),
   servers: fallback(array(string()), []),
   health: fallback(GroupResolverHealthSchema, NO_HEALTH),
 });
@@ -230,6 +230,7 @@ export type Tunnel = {
   interval: number;
   silence: number;
   failback: boolean;
+  desync: boolean;
   filter: string;
   order: string[];
   exclude: string[];
@@ -237,6 +238,16 @@ export type Tunnel = {
   uplink: TunnelUplink;
   advanced: TunnelAdvanced;
   inbounds: TunnelInbound[];
+};
+
+export type DesyncKey = {
+  key: string;
+  id: number;
+  wins: number;
+  losses: number;
+  at: number;
+  proto: "tcp" | "quic";
+  closed: boolean;
 };
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };
@@ -312,6 +323,7 @@ export type TunnelState = {
   rxBps: number;
   txBps: number;
   inbounds: TunnelInboundState[];
+  desyncKeys?: number;
   why?: string;
   router?: TunnelRouter;
 };

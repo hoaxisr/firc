@@ -1,0 +1,119 @@
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "dsy-hello.h"
+#include "../src/desync/dsyflow.h"
+#include "../src/desync/dsygolden.h"
+
+static size_t build_long(uint8_t *out, size_t cap) {
+    size_t base = sizeof dsy_hello_rutracker;
+    size_t pad = 1541;
+    size_t total = base + 4 + pad;
+    if (total > cap) return 0;
+    memcpy(out, dsy_hello_rutracker, base);
+    size_t o = base;
+    out[o++] = 0x00;
+    out[o++] = 0x15;
+    out[o++] = (uint8_t)(pad >> 8);
+    out[o++] = (uint8_t)(pad & 0xff);
+    memset(out + o, 0, pad);
+    o += pad;
+    size_t rec = total - 5;
+    out[3] = (uint8_t)(rec >> 8);
+    out[4] = (uint8_t)(rec & 0xff);
+    size_t hs = total - 9;
+    out[6] = (uint8_t)(hs >> 16);
+    out[7] = (uint8_t)(hs >> 8);
+    out[8] = (uint8_t)(hs & 0xff);
+    uint16_t ev = (uint16_t)(((out[98] << 8) | out[99]) + 4 + pad);
+    out[98] = (uint8_t)(ev >> 8);
+    out[99] = (uint8_t)(ev & 0xff);
+    return o;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: dsyplay <ip> <port> <profile> <long 0|1> [mark]\n");
+        return 2;
+    }
+    const char *ip = argv[1];
+    int port = atoi(argv[2]);
+    int number = atoi(argv[3]);
+    int lng = atoi(argv[4]);
+    uint32_t mark = argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0;
+
+    struct dsy_profile p;
+    memset(&p, 0, sizeof p);
+    if (number != 0 && dsy_golden(number, &p) != 0) {
+        fprintf(stderr, "bad profile %d\n", number);
+        return 2;
+    }
+
+    uint8_t longbuf[2048];
+    const uint8_t *flight = dsy_hello_rutracker;
+    size_t n = sizeof dsy_hello_rutracker;
+    if (lng) {
+        n = build_long(longbuf, sizeof longbuf);
+        if (!n) return 2;
+        flight = longbuf;
+    }
+
+    const char *dump = getenv("DSY_FLIGHT_OUT");
+    if (dump) {
+        FILE *df = fopen(dump, "wb");
+        if (df) { fwrite(flight, 1, n, df); fclose(df); }
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        printf("connect-fail %d\n", errno);
+        return 1;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, ip, &sa.sin_addr);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        printf("connect-fail %d\n", errno);
+        return 1;
+    }
+
+    int rc;
+    if (number == 0) {
+        size_t off = 0;
+        rc = 0;
+        while (off < n) {
+            ssize_t k = write(fd, flight + off, n - off);
+            if (k <= 0) { rc = -1; break; }
+            off += (size_t)k;
+        }
+    } else {
+        rc = dsy_play(fd, mark, flight, n, &p);
+    }
+    printf("rc=%d\n", rc);
+    fflush(stdout);
+
+    if (rc == 0) {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, 6000);
+        if (pr > 0) {
+            uint8_t rbuf[64];
+            ssize_t r = read(fd, rbuf, sizeof rbuf);
+            printf("reply=%zd\n", r);
+        } else {
+            printf("reply=-1\n");
+        }
+    }
+    fflush(stdout);
+    close(fd);
+    return 0;
+}

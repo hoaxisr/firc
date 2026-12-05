@@ -188,3 +188,21 @@ void ctl_emit_no_node(int retry_s) {
     int n = snprintf(l, sizeof l, "{\"type\":\"no_node\",\"retry\":%d}\n", retry_s);
     emit(l, (size_t)n);
 }
+
+void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
+                  size_t keys) {
+    char k[300], l[512];
+    if (!ctl_json_str(k, sizeof k, host)) return;
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"dsy\",\"key\":%s,\"id\":%u,\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
+                     ",\"at\":%" PRIu64 "%s%s,\"keys\":%zu}\n",
+                     k, id, wins, losses, at, quic ? ",\"proto\":\"quic\"" : "",
+                     quic && closed ? ",\"closed\":true" : "", keys);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_dsy_reset(size_t keys) {
+    char l[64];
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"reset\":true,\"keys\":%zu}\n", keys);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}

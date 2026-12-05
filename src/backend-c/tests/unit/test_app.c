@@ -3136,6 +3136,184 @@ TEST a_blackhole_group_answers_aaaa_with_nodata(void) {
     PASS();
 }
 
+static void set_desync_dev(firc_app_t *app, int n, const char *name, bool desync) {
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[n], sizeof names[n], "%s", name);
+    flags[n] = desync;
+    firc_app_set_tunnels(app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+}
+
+static bool v6_rig_up(locked_app_t *l) {
+    if (!locked_app_up(l)) { return false; }
+    firc_dns_pipeline_set_pool(l->pipeline, l->pool, 300);
+    firc_dns_pipeline_set_v6_fn(l->pipeline, firc_resolve_router_carries_v6, l->router);
+    fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
+    fake_rtnl_add_addr(l->kernel, AF_INET6, 1, RT_SCOPE_UNIVERSE, 0);
+    firc_app_set_running(l->app, true);
+    return true;
+}
+
+static firc_group_t *v6_group(const char *label, const char *iface) {
+    firc_group_t *g = make_group(label, true);
+    firc_strset(&g->iface, iface);
+    char rule[64];
+    snprintf(rule, sizeof rule, "%s.net", label);
+    firc_group_add_rule(g, edit_rule(FIRC_RULE_DOMAIN, rule));
+    return g;
+}
+
+TEST a_group_on_a_desync_tunnel_answers_aaaa_with_nodata(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, v6_group("dual", "tunvless3")));
+    ASSERT_EQ_FMT((size_t)0, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_group_on_a_nodes_tunnel_keeps_its_aaaa(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", false);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, v6_group("dual", "tunvless3")));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_desync_flag_change_alone_republishes_the_route(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", false);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, v6_group("dual", "tunvless3")));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    ASSERT_EQ_FMT((size_t)0, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    set_desync_dev(l.app, 3, "tunvless3", false);
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_checker_move_onto_a_desync_entry_drops_aaaa_and_back(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[2], sizeof names[2], "tunvless2");
+    snprintf(names[3], sizeof names[3], "tunvless3");
+    flags[3] = true;
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_group_t *g = v6_group("dual", "tunvless2");
+    static const char *const entries[] = {"tunvless2", "tunvless3"};
+    firc_group_set_ifaces(g, entries, 2);
+    firc_id_t gid = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, gid, 1, false));
+    ASSERT_EQ_FMT((size_t)0, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, gid, 0, false));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_checker_move_onto_a_desync_entry_takes_the_doh_default_and_back(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[2], sizeof names[2], "tunvless2");
+    snprintf(names[3], sizeof names[3], "tunvless3");
+    flags[3] = true;
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_group_t *g = v6_group("dual", "tunvless2");
+    static const char *const entries[] = {"tunvless2", "tunvless3"};
+    firc_group_set_ifaces(g, entries, 2);
+    firc_id_t gid = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    const firc_group_t *cur = firc_ruleset_group(firc_app_find_group_by_id(l.app, gid));
+    firc_app_resolver_info_t info;
+    firc_app_group_resolver(l.app, cur, &info);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_NONE, info.source);
+    ASSERT_EQ_FMT((size_t)0, info.n_servers, "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, gid, 1, false));
+    firc_app_group_resolver(l.app, cur, &info);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, info.source);
+    ASSERT_EQ_FMT((size_t)2, info.n_servers, "%zu");
+    ASSERT_STR_EQ("https://1.1.1.1/dns-query", info.urls[0]);
+    ASSERT_STR_EQ("https://8.8.8.8/dns-query", info.urls[1]);
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, gid, 0, false));
+    firc_app_group_resolver(l.app, cur, &info);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_NONE, info.source);
+    ASSERT_EQ_FMT((size_t)0, info.n_servers, "%zu");
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    PASS();
+}
+
+TEST a_desync_group_with_its_own_server_keeps_it(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    firc_group_t *g = v6_group("dual", "tunvless3");
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    firc_id_t gid = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    firc_app_resolver_info_t info;
+    firc_app_group_resolver(l.app, firc_ruleset_group(firc_app_find_group_by_id(l.app, gid)), &info);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_GROUP, info.source);
+    ASSERT_EQ_FMT((size_t)1, info.n_servers, "%zu");
+    ASSERT_FALSE(info.servers[0].doh);
+    ASSERT_EQ(9, info.servers[0].ip.b[0]);
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    PASS();
+}
+
+TEST a_group_moved_onto_a_desync_tunnel_drops_aaaa(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    firc_group_t *g = v6_group("dual", "lo");
+    firc_id_t gid = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    firc_group_t *to = v6_group("dual", "tunvless3");
+    to->id = gid;
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, to));
+    ASSERT_EQ_FMT((size_t)0, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_group_moved_off_a_desync_tunnel_gets_aaaa_back(void) {
+    locked_app_t l;
+    ASSERT(v6_rig_up(&l));
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    firc_group_t *g = v6_group("dual", "tunvless3");
+    firc_id_t gid = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT_EQ_FMT((size_t)0, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    firc_group_t *to = v6_group("dual", "lo");
+    to->id = gid;
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, to));
+    ASSERT_EQ_FMT((size_t)1, aaaa_answers_for(l.pipeline, "dual"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
 /* Catches: a neutral update republishing the route mid-update with mark 0, bumping its generation. */
 TEST an_update_of_a_running_group_does_not_bounce_its_route(void) {
     locked_app_t l;
@@ -7572,14 +7750,16 @@ TEST the_clean_writes_nothing_left_staged_before_it(void) {
 
 static void set_ports(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES]) {
     static char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
+    static const bool none[FIRC_KTCP_DEVICES] = {false};
     for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { snprintf(names[d], sizeof names[d], "tunvless%d", d); }
-    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names);
+    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
 }
 
 static void name_one(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES], int n, const char *name) {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    static const bool none[FIRC_KTCP_DEVICES] = {false};
     snprintf(names[n], sizeof names[n], "%s", name);
-    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names);
+    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
 }
 
 typedef struct {
@@ -11173,6 +11353,82 @@ TEST a_moved_group_holds_cf_answers_until_a_new_target(void) {
     PASS();
 }
 
+TEST a_desync_group_gets_no_target(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    cf_reset();
+    firc_app_set_cfprobe_for_test(l.app, cf_fast_probe, NULL);
+    set_desync_dev(l.app, 3, "tunvless3", true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, cf_group(tunnel_group(1, "a.example", "tunvless3"))));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, cf_group(activation_group(2, "b.example", NULL, NULL))));
+    ASSERT(cf_live(&l, loop, 1));
+    firc_ip_t fa = {{0}, 0}, fb = {{0}, 0};
+    ASSERT(issue_cf(&l, "a.example", 1, &k_cf_a, &fa));
+    ASSERT(cf_ready(&l, loop, 2, "b.example", &fb));
+    ASSERT_EQ(0, atomic_load(&g_cf_a_calls));
+    ASSERT_FALSE(cf_has(&l, 1));
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_checker_move_onto_a_desync_entry_withdraws_the_cf_target(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    cf_reset();
+    firc_app_set_cfprobe_for_test(l.app, cf_fast_probe, NULL);
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[2], sizeof names[2], "tunvless2");
+    snprintf(names[3], sizeof names[3], "tunvless3");
+    flags[3] = true;
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_group_t *g = cf_group(tunnel_group(1, "a.example", "tunvless2"));
+    static const char *const entries[] = {"tunvless2", "tunvless3"};
+    firc_group_set_ifaces(g, entries, 2);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT(cf_live(&l, loop, 1));
+    firc_ip_t fa = {{0}, 0};
+    ASSERT(cf_ready(&l, loop, 1, "a.example", &fa));
+    ASSERT(cf_has(&l, 1));
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, (firc_id_t){{1, 1, 1, 1}}, 1, false));
+    firc_app_cf_tick(l.app);
+    ASSERT(cf_settled(&l, loop));
+    ASSERT_FALSE(cf_has(&l, 1));
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_nodes_tunnel_group_still_gets_a_target(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    cf_reset();
+    firc_app_set_cfprobe_for_test(l.app, cf_fast_probe, NULL);
+    set_desync_dev(l.app, 3, "tunvless3", false);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, cf_group(tunnel_group(1, "a.example", "tunvless3"))));
+    ASSERT(cf_live(&l, loop, 1));
+    firc_ip_t fa = {{0}, 0};
+    ASSERT(cf_ready(&l, loop, 1, "a.example", &fa));
+    ASSERT(cf_has(&l, 1));
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
 TEST a_ktcp_group_gets_no_target(void) {
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
@@ -11206,7 +11462,8 @@ TEST a_ktcp_group_gets_no_target(void) {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
     snprintf(names[0], sizeof names[0], "lo");
     snprintf(names[3], sizeof names[3], "tunvless3");
-    firc_app_set_tunnels(l.app, lo_ports, (const char(*)[FIRC_KTCP_NAME_CAP])names);
+    static const bool none[FIRC_KTCP_DEVICES] = {false};
+    firc_app_set_tunnels(l.app, lo_ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
     bool b_has = cf_target(&l, 2, FIRC_FAM_V4, NULL);
     firc_app_cf_tick(l.app);
     bool b_again = cf_target(&l, 2, FIRC_FAM_V4, NULL);
@@ -11559,6 +11816,14 @@ int main(int argc, char **argv) {
     RUN_TEST(a_firmware_resolver_inside_the_pool_is_dropped);
     RUN_TEST(a_running_group_s_route_carries_its_real_mark_and_v6_route);
     RUN_TEST(a_blackhole_group_answers_aaaa_with_nodata);
+    RUN_TEST(a_group_on_a_desync_tunnel_answers_aaaa_with_nodata);
+    RUN_TEST(a_group_on_a_nodes_tunnel_keeps_its_aaaa);
+    RUN_TEST(a_desync_flag_change_alone_republishes_the_route);
+    RUN_TEST(a_checker_move_onto_a_desync_entry_takes_the_doh_default_and_back);
+    RUN_TEST(a_desync_group_with_its_own_server_keeps_it);
+    RUN_TEST(a_checker_move_onto_a_desync_entry_drops_aaaa_and_back);
+    RUN_TEST(a_group_moved_onto_a_desync_tunnel_drops_aaaa);
+    RUN_TEST(a_group_moved_off_a_desync_tunnel_gets_aaaa_back);
     RUN_TEST(an_update_of_a_running_group_does_not_bounce_its_route);
     RUN_TEST(a_domain_rule_edit_asks_for_no_pass_but_a_subnet_rule_does);
     RUN_TEST(a_removed_group_leaves_with_the_next_pass_of_either_kind);
@@ -11831,6 +12096,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_kernel_without_ip_set_arms_no_retry);
     RUN_TEST(switching_cloudflare_off_holds_the_next_cf_answer_before_any_pass);
     RUN_TEST(a_moved_group_holds_cf_answers_until_a_new_target);
+    RUN_TEST(a_desync_group_gets_no_target);
+    RUN_TEST(a_checker_move_onto_a_desync_entry_withdraws_the_cf_target);
+    RUN_TEST(a_nodes_tunnel_group_still_gets_a_target);
     RUN_TEST(a_ktcp_group_gets_no_target);
     RUN_TEST(a_result_for_a_deleted_group_sets_nothing);
     RUN_TEST(a_check_started_before_a_move_sets_nothing);

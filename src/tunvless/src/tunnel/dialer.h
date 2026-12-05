@@ -49,6 +49,8 @@
 #define SEND_OK    0
 #define SEND_AGAIN 1
 #define SEND_FATAL (-1)
+#define SEND_REDIAL 3
+#define SEND_REFUSE 4
 
 enum dialer_cap {
     /* The link to the node can be set up BEFORE the destination is known: VLESS sends the address
@@ -81,6 +83,7 @@ enum dialer_cap {
      * ACKs. */
     DC_ACK_PACED = 1 << 2,
     DC_REACH = 1 << 3,
+    DC_NO_UDP6 = 1 << 4,
 };
 
 /* Hand the stack payload: a piece of the TCP stream or a whole UDP datagram. Returns 0 when taken;
@@ -151,6 +154,7 @@ struct dialer_ops {
     /* Connect (in a connector thread: blocks for up to timeout_s). Returns 0 when ready. On
      * failure the session keeps no descriptor and no keys. */
     int  (*connect)(const void *ctx, void *sess, int timeout_s);
+    void (*connect_failed)(const void *ctx, void *sess, int cfd, int rc);
     /* Move the established link from spare session src into connection session dst: the link in
      * dst is replaced, the flow state in dst (flow_open) is kept. Afterwards src no longer owns the
      * link and is not closed. */
@@ -195,6 +199,7 @@ struct dialer_ops {
      * *next_ms == -2: nothing will ever be held back on this session; the stack stops asking.
      * OPTIONAL: NULL means nothing is ever held back. */
     int  (*due)(void *sess, uint64_t now_ms, int *next_ms);
+    void (*tick)(uint64_t now_ms);
     size_t (*up_write)(const void *ctx, void *sess);
     /* Frame a client datagram into stream bytes for the node. Returns the length, or 0 if it does
      * not fit. */

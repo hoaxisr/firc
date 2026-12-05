@@ -43,6 +43,7 @@
 #include "ctlnodes.h"
 #include "ctlmap.h"
 #include "tstack.h"
+#include "dsydial.h"
 
 #ifndef TUNVLESS_VERSION
 #define TUNVLESS_VERSION "dev"
@@ -67,7 +68,8 @@ static struct {
     int *want;                  /* --node: candidates in order of preference */
     size_t want_n, want_cap;
     int active, by, interval_s;
-    int list, probe, no_probe, no_retry, insecure, control, jobs;
+    int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
+    const char *desync_mem;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -126,6 +128,8 @@ static void usage(FILE *f) {
 "                         \"default\" means 0.0.0.0/1 and 128.0.0.0/1\n"
 "  -T, --table N          routing table for --route (default main)\n"
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
+"      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
+"      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
 "\n"
@@ -217,7 +221,7 @@ static void raise_nofile(void) {
 }
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
-       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK };
+       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -245,6 +249,8 @@ static int parse_args(int argc, char **argv) {
         { "control",  no_argument,       NULL, OPT_CONTROL },
         { "tcp-port", required_argument, NULL, OPT_TCP_PORT },
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
+        { "desync",   no_argument,       NULL, OPT_DESYNC },
+        { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -308,6 +314,8 @@ static int parse_args(int argc, char **argv) {
             g.interval_s = (int)v;
             break;
         case OPT_CONTROL: g.control = 1; break;
+        case OPT_DESYNC: g.desync = 1; break;
+        case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
             g.tc.tcp_port = (int)v;
@@ -320,7 +328,12 @@ static int parse_args(int argc, char **argv) {
         default: usage(stderr); return 2;
         }
     }
-    if (g.control) {
+    if (g.desync) {
+        if (optind < argc || g.want_n || g.list || g.probe) {
+            fprintf(stderr, LOG_E "--desync takes no nodes\n");
+            return 2;
+        }
+    } else if (g.control) {
         if (optind < argc) {
             fprintf(stderr, LOG_E "--control takes nodes on stdin, not as arguments\n");
             return 2;
@@ -886,6 +899,29 @@ static void ctl_start(void) {
     if (err) fprintf(stderr, LOG_W "no stdin thread (%s) — nodes cannot be replaced\n", strerror(err));
 }
 
+static int noop_select(const int *sel, size_t n) {
+    (void)sel;
+    (void)n;
+    return 0;
+}
+
+static void noop_ack(int count) { (void)count; }
+
+static void ctl_start_map(void) {
+    static const struct ctln_hooks h = {
+        .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
+        .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear,
+    };
+    int err = ctln_start(&h);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (!err) err = pthread_create(&t, &a, ctl_thread, NULL);
+    pthread_attr_destroy(&a);
+    if (err) fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err));
+}
+
 static void on_ready(void *arg, const char *dev) {
     (void)arg;
     if (g.routes_n && !g.mark && !g.bind_dev) keep_server_out();
@@ -929,12 +965,15 @@ static int on_v6(int on) {
  * routes into it go with the process. */
 static sigset_t g_stop_set;
 
+static void (*g_stop_hook)(void);
+
 static void *stop_waiter(void *arg) {
     (void)arg;
     int sig = 0;
     if (sigwait(&g_stop_set, &sig) != 0) return NULL;
     fprintf(stderr, LOG_I "signal %d: stopping\n", sig);
     stack_stop(200);
+    if (g_stop_hook) g_stop_hook();
     kept_remove();
     _exit(0);
 }
@@ -952,6 +991,22 @@ static void stop_on_signals(void) {
         /* No thread to take them: leave the signals to their default action. */
         pthread_sigmask(SIG_UNBLOCK, &g_stop_set, NULL);
     }
+}
+
+static void desync_ready(void *arg, const char *dev) {
+    (void)arg;
+    ctl_emit_ready(dev, stack_tcp_port());
+    desync_tunnel_snapshot();
+    if (g.control) ctl_start_map();
+}
+
+static int run_desync(void) {
+    g_stop_hook = desync_tunnel_save;
+    stop_on_signals();
+    fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
+    int rc = desync_tunnel_run(&g.tc, g.mark, g.desync_mem, desync_ready, NULL);
+    kept_remove();
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -983,6 +1038,7 @@ int main(int argc, char **argv) {
     char budgets[200];
     hy2_budget_init("/proc/meminfo", budgets, sizeof budgets);
 
+    if (g.desync) return run_desync();
     rc = load_nodes();
     if (rc) return rc;
     if (g.list) return cmd_list();

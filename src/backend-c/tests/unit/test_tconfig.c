@@ -1026,6 +1026,196 @@ TEST failback_defaults_on_loads_saves_and_refuses_a_non_bool(void) {
     PASS();
 }
 
+#define DESYNC_DOC "tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n"
+#define DESYNC_OFF_DOC "tunnels:\n  - id: d1\n    device: tunvless0\n    enable: false\n    desync: true\n"
+
+static int saved_text(firc_tunnels_t *t, char *file, size_t cap)
+{
+    char path[] = "/tmp/tconfig-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        return 0;
+    }
+    int ok = close(fd) == 0 && firc_tunnels_save_file(t, path) == FIRC_OK;
+    FILE *f = fopen(path, "r");
+    if (ok && f != NULL) {
+        size_t n = fread(file, 1, cap - 1, f);
+        file[n] = '\0';
+    } else {
+        ok = 0;
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    unlink(path);
+    return ok;
+}
+
+TEST desync_parses_and_emits(void) {
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, DESYNC_DOC, sizeof DESYNC_DOC - 1, &e));
+    ASSERT(a.t[0].desync);
+    ASSERT_EQ(0u, a.t[0].n_src);
+    ASSERT(saved_text(&a, file, sizeof file));
+    ASSERT(strstr(file, "\n  desync: true\n") != NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, file, strlen(file), &e));
+    ASSERT(b.t[0].desync);
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    PASS();
+}
+
+TEST desync_default_false_emitted(void) {
+    firc_tunnels_t a = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, SAME_LINK, strlen(SAME_LINK), &e));
+    ASSERT(!a.t[0].desync);
+    ASSERT(saved_text(&a, file, sizeof file));
+    ASSERT(strstr(file, "\n  desync: false\n") != NULL);
+    ASSERT(strstr(file, "desync: true") == NULL);
+    firc_tunnels_free(&a);
+    PASS();
+}
+
+TEST desync_must_be_a_bool(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: yes\n", "tunnels[0].desync", "true or false"));
+    PASS();
+}
+
+TEST desync_rejects_sources(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    sources:\n" LINK,
+                   "tunnels[0].sources", "a desync tunnel has no sources"));
+    PASS();
+}
+
+TEST desync_rejects_inbounds(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    inbounds:\n"
+                   "      - { port: 1080, listen: br0, node: \"0000000a:A\" }\n",
+                   "tunnels[0].inbounds", "a desync tunnel has no inbounds"));
+    PASS();
+}
+
+TEST desync_rejects_opkgtun_device(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: opkgtun0\n    desync: true\n", "tunnels[0].device",
+                   "a desync tunnel needs a tunvless<N> device"));
+    PASS();
+}
+
+TEST desync_rejects_own_tunnel_uplink(void) {
+    ASSERT(refused("tunnels:\n  - id: s1\n    device: tunvless1\n    sources:\n" LINK
+                   "  - id: d1\n    device: tunvless0\n    desync: true\n    uplink: tunnel:s1\n",
+                   "tunnels[1].uplink", "a desync tunnel cannot use a tunnel as its uplink"));
+    PASS();
+}
+
+TEST desync_rejects_as_other_uplink(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n"
+                   "  - id: s1\n    device: tunvless1\n    uplink: tunnel:d1\n    sources:\n" LINK,
+                   "tunnels[1].uplink", "a desync tunnel cannot be an uplink"));
+    PASS();
+}
+
+TEST desync_with_an_interface_uplink_loads_and_round_trips(void) {
+    static const char doc[] = "tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    uplink: iface:ppp0\n";
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, sizeof doc - 1, &e));
+    ASSERT(a.t[0].desync && a.t[0].enable);
+    ASSERT_EQ(FIRC_UPLINK_IFACE, a.t[0].uplink);
+    ASSERT_STR_EQ("ppp0", a.t[0].uplink_ref);
+    ASSERT(saved_text(&a, file, sizeof file));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, file, strlen(file), &e));
+    ASSERT(b.t[0].desync && b.t[0].uplink == FIRC_UPLINK_IFACE && strcmp(b.t[0].uplink_ref, "ppp0") == 0);
+    ASSERT(firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    PASS();
+}
+
+TEST an_interface_uplink_naming_a_desync_device_is_refused(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n"
+                   "  - id: s1\n    device: tunvless1\n    uplink: iface:tunvless0\n    sources:\n" LINK,
+                   "tunnels[1].uplink", "use tunnel:<id> to chain tunnels"));
+    PASS();
+}
+
+static int read_whole(const char *path, char *out, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = '\0';
+    fclose(f);
+    return 1;
+}
+
+TEST fixtures_gain_only_desync_false(void) {
+    static const char *const names[] = {"tunnels-01-full", "tunnels-02-defaults", "tunnels-03-empty", "tunnels-04-bad-url",
+                                        "tunnels-05-cycle", "tunnels-06-headers", "tunnels-07-header-host",
+                                        "tunnels-08-inbounds"};
+    size_t loaded = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        static char in[256], gold[256], golden[16384], emitted[16384];
+        snprintf(in, sizeof in, "tests/differential/fixtures/tunnels/%s.yaml", names[i]);
+        snprintf(gold, sizeof gold, "tests/differential/golden/tunnels-fixtures/%s.golden.yaml", names[i]);
+        ASSERTm(gold, read_whole(gold, golden, sizeof golden));
+        firc_tunnels_t t = {0};
+        firc_tun_err_t e = {0};
+        if (firc_tunnels_load_file(&t, in, &e) != FIRC_OK) {
+            ASSERTm(names[i], strstr(golden, "desync") == NULL);
+            firc_tunnels_free(&t);
+            continue;
+        }
+        loaded++;
+        ASSERTm(names[i], saved_text(&t, emitted, sizeof emitted));
+        ASSERT_STR_EQm(names[i], golden, emitted);
+        size_t lines = 0;
+        for (const char *p = golden; (p = strstr(p, "desync")) != NULL; p++) {
+            ASSERTm(names[i], p - golden >= 2 && strncmp(p - 2, "  desync: false\n", 16) == 0);
+            lines++;
+        }
+        ASSERT_EQm(names[i], t.n, lines);
+        firc_tunnels_free(&t);
+    }
+    ASSERT(loaded >= 5);
+    PASS();
+}
+
+TEST desync_flip_changes_argv(void) {
+    ASSERT_EQ(3, same_after_in(DESYNC_OFF_DOC, "desync: true", "desync: true"));
+    ASSERT_EQ(2, same_after_in(DESYNC_OFF_DOC, "desync: true", "desync: false"));
+    PASS();
+}
+
+#define DESYNC_ON_DOC "tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n"
+
+TEST a_desync_tunnel_ignores_node_settings(void) {
+    static const char *const extra[] = {
+        "desync: true\n    active: 3",
+        "desync: true\n    by: site",
+        "desync: true\n    interval: 90s",
+        "desync: true\n    silence: 40s",
+        "desync: true\n    failback: true",
+        "desync: true\n    filter: \"x\"",
+        "desync: true\n    advanced: { timeout: 9s }",
+        "desync: true\n    advanced: { insecure: true }",
+        "desync: true\n    advanced: { ca: \"/tmp/ca.pem\" }",
+        "desync: true\n    advanced: { fingerprint: firefox }",
+    };
+    for (size_t i = 0; i < sizeof extra / sizeof extra[0]; i++) {
+        ASSERT_EQ_FMTm(extra[i], 3, same_after_in(DESYNC_ON_DOC, "desync: true", extra[i]), "%d");
+    }
+    ASSERT_EQ(2, same_after_in(DESYNC_ON_DOC, "desync: true", "desync: true\n    uplink: iface:ppp0"));
+    ASSERT_EQ(2, same_after_in(DESYNC_ON_DOC, "desync: true", "desync: true\n    advanced: { kernelTcp: true }"));
+    PASS();
+}
+
 /* catches: same_argv ignoring failback, so a toggle does not restart the child */
 TEST failback_is_argv_affecting(void) {
     ASSERT_EQ(2, same_after("active: 1", "active: 1\n    failback: false"));
@@ -1386,6 +1576,18 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(loads_every_field);
+    RUN_TEST(desync_parses_and_emits);
+    RUN_TEST(desync_default_false_emitted);
+    RUN_TEST(desync_must_be_a_bool);
+    RUN_TEST(desync_rejects_sources);
+    RUN_TEST(desync_rejects_inbounds);
+    RUN_TEST(desync_rejects_opkgtun_device);
+    RUN_TEST(desync_rejects_own_tunnel_uplink);
+    RUN_TEST(desync_rejects_as_other_uplink);
+    RUN_TEST(desync_flip_changes_argv);
+    RUN_TEST(desync_with_an_interface_uplink_loads_and_round_trips);
+    RUN_TEST(an_interface_uplink_naming_a_desync_device_is_refused);
+    RUN_TEST(fixtures_gain_only_desync_false);
     RUN_TEST(save_then_load_is_the_same_tunnel);
     RUN_TEST(a_file_others_can_read_is_warned_about_once);
     RUN_TEST(a_missing_file_is_no_tunnels);
@@ -1457,6 +1659,7 @@ int main(int argc, char **argv) {
     RUN_TEST(kernel_tcp_is_argv_affecting);
     RUN_TEST(failback_defaults_on_loads_saves_and_refuses_a_non_bool);
     RUN_TEST(failback_is_argv_affecting);
+    RUN_TEST(a_desync_tunnel_ignores_node_settings);
     RUN_TEST(fingerprint_loads_saves_and_defaults_empty);
     RUN_TEST(fingerprint_safari_is_refused);
     RUN_TEST(a_fingerprint_change_restarts);

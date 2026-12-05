@@ -1,9 +1,12 @@
 import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
+import { parse } from "valibot";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
 import {
+  autoEffectiveLine,
   autoEffectiveServers,
+  desyncHintText,
   firmwareServersFor,
   healthTag,
   isSavedAutoUnchanged,
@@ -15,6 +18,7 @@ import {
   sharedResolve,
   submittedResolve,
 } from "../../src/modules/groups/resolve-choice.ts";
+import { GroupResolverSchema } from "../../src/types.ts";
 
 const BENCH = [
   { interface: "nwg0", servers: ["9.9.9.9", "1.0.0.1"] },
@@ -338,5 +342,128 @@ describe("the bulk DNS choice", () => {
       "8.8.8.8 is written twice",
     );
     assert.strictEqual(serverProblemText(null, "1.1.1.1", en), "");
+  });
+});
+
+describe("the DoH default of a desync group", () => {
+  const firmwareServers = ["9.9.9.9"];
+  const DEFAULT = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
+  const t = (s: string) => s;
+
+  it("shows the default DoH for a desync interface with no server of its own", () => {
+    assert.deepStrictEqual(
+      autoEffectiveServers({
+        isEditingSavedAuto: false,
+        resolver: undefined,
+        firmwareServers,
+        desync: true,
+      }),
+      DEFAULT,
+    );
+  });
+
+  it("keeps the firmware's servers for an interface that is not desync", () => {
+    assert.deepStrictEqual(
+      autoEffectiveServers({
+        isEditingSavedAuto: false,
+        resolver: undefined,
+        firmwareServers,
+        desync: false,
+      }),
+      firmwareServers,
+    );
+  });
+
+  const IDLE = "the DoH default is not in use right now — common upstream";
+  const NO_FIRMWARE = "the firmware has no DNS for this interface — common upstream";
+
+  it("says the DoH default is idle when the daemon reports it with no servers", () => {
+    const params = {
+      isEditingSavedAuto: true,
+      resolver: { source: "desync-default" as const, servers: [], health: CALM },
+      firmwareServers,
+      desync: true,
+    };
+    assert.deepStrictEqual(autoEffectiveServers(params), []);
+    assert.strictEqual(autoEffectiveLine(params, t), IDLE);
+  });
+
+  it("says the DoH default is idle for a list group whose first entry is not desync", () => {
+    assert.strictEqual(
+      autoEffectiveLine(
+        {
+          isEditingSavedAuto: true,
+          resolver: { source: "desync-default", servers: [], health: CALM },
+          firmwareServers,
+          desync: false,
+        },
+        t,
+      ),
+      IDLE,
+    );
+  });
+
+  it("lists the default servers on the line for a desync first entry", () => {
+    assert.strictEqual(
+      autoEffectiveLine(
+        { isEditingSavedAuto: false, resolver: undefined, firmwareServers: [], desync: true },
+        t,
+      ),
+      DEFAULT.join(", "),
+    );
+  });
+
+  it("keeps the firmware line for an interface that is not desync", () => {
+    assert.strictEqual(
+      autoEffectiveLine(
+        {
+          isEditingSavedAuto: true,
+          resolver: { source: "firmware", servers: [], health: CALM },
+          firmwareServers,
+          desync: false,
+        },
+        t,
+      ),
+      NO_FIRMWARE,
+    );
+    assert.strictEqual(
+      autoEffectiveLine(
+        { isEditingSavedAuto: false, resolver: undefined, firmwareServers: [], desync: false },
+        t,
+      ),
+      NO_FIRMWARE,
+    );
+  });
+
+  it("has the idle line in Russian", () => {
+    assert.ok(typeof (ru as Record<string, string>)[IDLE] === "string");
+  });
+
+  it("reads the desync-default source from the daemon instead of falling back to none", () => {
+    assert.strictEqual(
+      parse(GroupResolverSchema, { source: "desync-default", servers: [] }).source,
+      "desync-default",
+    );
+  });
+
+  it("says the default DoH is used unless a server is set, and that a plain resolver may return a block page", () => {
+    const text = desyncHintText("auto", t);
+    assert.ok(text.includes("1.1.1.1"));
+    assert.ok(text.includes("8.8.8.8"));
+    assert.ok(text.includes("unless"));
+    assert.ok(text.includes("block page"));
+    assert.strictEqual(desyncHintText("own", t), text);
+  });
+
+  it("says the default DoH is skipped while the group's DNS does not go through the tunnel", () => {
+    const text = desyncHintText("off", t);
+    assert.ok(text.includes("block page"));
+    assert.ok(!text.includes("unless"));
+  });
+
+  it("has both hints in Russian", () => {
+    const ruT = (s: string) => (ru as Record<string, string>)[s] ?? "";
+    assert.notStrictEqual(desyncHintText("auto", ruT), "");
+    assert.notStrictEqual(desyncHintText("off", ruT), "");
   });
 });

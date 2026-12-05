@@ -1273,6 +1273,8 @@ static int conn_submit(struct conn *c) {
     return connq_push(&j);
 }
 
+static int conn_redial(struct conn *c);
+
 static int mux_submit(void *link, int *done) {
     struct connjob j = { .sess = g_conns, .efd = g_conn_efd, .link = link, .done = done };
     return connq_push(&j);
@@ -1574,7 +1576,9 @@ static long conn_room(const struct conn *c) {
 static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (c->no_due || !g_dl->ops->due) return 0;
-    if (g_dl->ops->due(SESS(c), now_ms, next_ms) != SEND_OK) return -1;
+    int dr = g_dl->ops->due(SESS(c), now_ms, next_ms);
+    if (dr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
+    if (dr != SEND_OK) return -1;
     if (*next_ms == -2) {
         c->no_due = 1;
         *next_ms = -1;
@@ -1585,9 +1589,14 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
 
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);
+    if (sr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : SEND_FATAL;
     if (sr == SEND_OK) c->sent_any = 1;
     int next;
-    if (sr == SEND_OK && conn_due(c, g_now_ns / 1000000, &next)) return SEND_FATAL;
+    if (sr == SEND_OK) {
+        int dr = conn_due(c, g_now_ns / 1000000, &next);
+        if (dr == SEND_REDIAL) return SEND_REDIAL;
+        if (dr) return SEND_FATAL;
+    }
     return sr;
 }
 
@@ -1642,11 +1651,46 @@ static int conn_node_lost(struct conn *c) {
     return 1;
 }
 
+static void udp_refuse_said(void) {
+    static struct ratelog said;
+    unsigned held;
+    char more[48];
+    if (ratelog_take(&said, ratelog_now(), 10, &held))
+        fprintf(stderr, LOG_I "desync refuses UDP%s\n",
+                ratelog_more(more, sizeof more, held));
+}
+
+static pthread_mutex_t g_icmp6_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct icmp6_rate g_icmp6_rate;
+
+static void udp6_refuse(const struct tun_dev *tun, const unsigned char *pkt, size_t n) {
+    udp_refuse_said();
+    if (!icmp6_unreach_ok(pkt, n)) return;
+    pthread_mutex_lock(&g_icmp6_mu);
+    int ok = icmp6_rate_take(&g_icmp6_rate, g_now_ns);
+    pthread_mutex_unlock(&g_icmp6_mu);
+    if (!ok) return;
+    unsigned char un[1280];
+    size_t ul = icmp6_unreach_build(un, sizeof un, pkt, n);
+    if (ul) tun_write_ctl(tun, un, ul);
+}
+
+static void udp_refuse(const struct tun_dev *tun, const struct flow_key *k, size_t udp_len) {
+    udp_refuse_said();
+    if (!tun) return;
+    const unsigned char *s = k->src.b, *d = k->dst.b;
+    if ((d[0] & 0xF0) == 0xE0 || (d[0] & d[1] & d[2] & d[3]) == 0xFF) return;
+    if ((s[0] & 0xF0) == 0xE0 || (s[0] & s[1] & s[2] & s[3]) == 0xFF || !(s[0] | s[1] | s[2] | s[3])) return;
+    unsigned char un[64];
+    size_t ul = icmp_unreach_from_key(un, sizeof un, k, udp_len);
+    if (ul) tun_write_ctl(tun, un, ul);
+}
+
 /* Send the early data to the server. 0 — the buffer is empty and freed; 1 — a tail is left (the
  * HTTP/2 window is closed, it goes later); -1 — the flow is broken, the connection is over. Until
  * the tail is sent no fresh client data goes to the server: the bytes would swap places, and a
  * TCP stream does not forgive that. */
-static int early_flush(struct conn *c) {
+static int early_flush(struct conn *c, const struct tun_dev *tun) {
     while (c->early_off < c->early_n) {
         if (c->is_udp) {
             /* Datagrams one at a time, a call each (each has its length in front, see
@@ -1656,6 +1700,11 @@ static int early_flush(struct conn *c) {
             memcpy(&dl, c->early + c->early_off, sizeof(dl));
             if (dl > c->early_n - c->early_off - sizeof(dl)) return -1;
             int sr = upstream_send(c, c->early + c->early_off + sizeof(dl), dl);
+            if (sr == SEND_REDIAL) return SEND_REDIAL;
+            if (sr == SEND_REFUSE) {
+                udp_refuse(c->ib_udp ? NULL : tun, &c->key, 8 + dl);
+                return -1;
+            }
             if (sr == SEND_AGAIN) return 1;
             if (sr != SEND_OK) return -1;
             c->early_off += (uint32_t)sizeof(dl) + dl;
@@ -1666,6 +1715,7 @@ static int early_flush(struct conn *c) {
          * assembles them in one TUNNEL_BUF buffer, and a full-size chunk would not fit. */
         if (chunk > TUNNEL_BUF - 2048) chunk = TUNNEL_BUF - 2048;
         int sr = upstream_send(c, c->early + c->early_off, chunk);
+        if (sr == SEND_REDIAL) return SEND_REDIAL;
         if (sr == SEND_AGAIN) return 1;
         if (sr != SEND_OK) return -1;
         c->early_off += (uint32_t)chunk;
@@ -1919,6 +1969,7 @@ static int conn_can_take(struct conn *c) {
  * node per pass (DRAIN_MAX_BYTES) and time spent reading (STEER_TUN_STATS), and those numbers
  * must not depend on what parsing the protocol costs. */
 #define PUMP_DUE (-1000)
+#define PUMP_REDIAL (-1001)
 
 static int downstream_pump(struct conn *c, const struct tun_dev *tun) {
     unsigned char *buf = g_ls->pump;
@@ -1931,13 +1982,16 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun) {
     if (g_stats) g_st.recv_ns += now_ns() - r0;
     g_rx_total += got;
     if (g_stats) { g_st.recs++; g_st.rec_bytes += got; }
+    if (rc == SEND_REDIAL) return conn_redial(c) == 0 ? PUMP_REDIAL : -1;
     if (rc) { TR("read from server: rc=%d\n", rc); return rc; }
     int next;
     /* Zero bytes is legitimate: an HTTP/2 control frame arrived and no data yet. Taking it for
      * the end of the stream would break the connection on the first SETTINGS. */
     if (!got) {
         TR("control frame, no data\n");
-        return conn_due(c, g_now_ns / 1000000, &next) ? PUMP_DUE : 0;
+        int dr = conn_due(c, g_now_ns / 1000000, &next);
+        if (dr == SEND_REDIAL) return PUMP_REDIAL;
+        return dr ? PUMP_DUE : 0;
     }
     TR("%zu bytes from server\n", got);
 
@@ -1949,7 +2003,9 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun) {
                            c->is_udp ? (c->ib_udp ? emit_ib_dgram : emit_dgram) : c->sock ? emit_sock : emit_stream,
                            &e) != 0)
         return -1;
-    if (conn_due(c, g_now_ns / 1000000, &next)) return PUMP_DUE;
+    int dr = conn_due(c, g_now_ns / 1000000, &next);
+    if (dr == SEND_REDIAL) return PUMP_REDIAL;
+    if (dr) return PUMP_DUE;
     if (c->is_udp) return 0;
 
     if (!e.total) { TR("no data after parsing\n"); return 0; }
@@ -2064,7 +2120,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
  *
  * "A session per flow" is the stack's rule, not only VLESS's: the dialer gets one whole flow; a
  * dialer with mux may put that flow on a stream of a shared link (see dialer.h). */
-static int udp_out(struct conn *c, const unsigned char *p, size_t dn);
+static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned char *p, size_t dn);
 
 static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct flow_key *k,
                        const unsigned char *pkt, size_t n, size_t off) {
@@ -2075,6 +2131,10 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
     if (k->frag || !dn || dn > UDP_DGRAM_MAX) return;
 
     if (!c) {
+        if (k->v6 && (g_dl->ops->caps & DC_NO_UDP6)) {
+            udp6_refuse(tun, pkt, n);
+            return;
+        }
         c = conn_new(tun);
         if (!c) return;                             /* nothing to evict: the datagram is lost */
         memset(c, 0, sizeof(*c));
@@ -2112,10 +2172,10 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
     }
 
     c->last = g_now_s;
-    udp_out(c, pkt + off, dn);
+    udp_out(c, tun, pkt + off, dn);
 }
 
-static int udp_out(struct conn *c, const unsigned char *p, size_t dn) {
+static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned char *p, size_t dn) {
     /* The tail of early datagrams that did not fit the HTTP/2 window when the flow became ready
      * must go FIRST. A fresh datagram ahead of it is not "reordered datagrams", which QUIC
      * survives, but a frame cut in half: towards the node the datagrams travel as one byte
@@ -2123,7 +2183,8 @@ static int udp_out(struct conn *c, const unsigned char *p, size_t dn) {
      * raw tcp transport never does this (a send is whole or fails), but on grpc and xhttp the
      * window does close. */
     if (!c->pending && c->early) {
-        int fr = early_flush(c);
+        int fr = early_flush(c, tun);
+        if (fr == SEND_REDIAL) return 0;
         if (fr < 0) { conn_drop(c); return 0; }
         if (fr > 0) {
             if (g_stats) g_st.udp_drops++;
@@ -2133,6 +2194,12 @@ static int udp_out(struct conn *c, const unsigned char *p, size_t dn) {
     }
 
     int sr = udp_send_dgram(c, p, dn);
+    if (sr == SEND_REDIAL) return 0;
+    if (sr == SEND_REFUSE) {
+        udp_refuse(tun, &c->key, 8 + dn);
+        conn_drop(c);
+        return 0;
+    }
     if (sr == SEND_OK) {
         TR("client datagram %zu bytes -> server\n", dn);
         return 1;
@@ -2232,6 +2299,7 @@ static int send_or_wait(struct conn *c, const struct tun_dev *tun, const unsigne
         poll(&sp, 1, 5) > 0 && (sp.revents & POLLIN)) {
         drain_conn(c, tun);
         if (c->srv_closed) return SEND_CLOSED;
+        if (c->pending) return SEND_REDIAL;
         sr = upstream_send(c, d, n);
     }
     return sr;
@@ -2265,6 +2333,7 @@ static void up_flush(const struct tun_dev *tun) {
         if (!cut) cut = g_ls->up.n;
         size_t n = g_ls->up.n - off < cut ? g_ls->up.n - off : cut;
         int sr = send_or_wait(c, tun, g_ls->up.buf + off, n);
+        if (sr == SEND_REDIAL) return;
         if (sr == SEND_CLOSED) return;
         if (sr == SEND_AGAIN) {
             TR("window closed, %u gathered bytes not acknowledged — the client will resend\n",
@@ -2561,7 +2630,8 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
      * ready): fresh data must not go ahead of it, or bytes swap places. Do not acknowledge, the
      * client retransmits; the same trick as SEND_AGAIN below. */
     if (c->early) {
-        int fr = early_flush(c);
+        int fr = early_flush(c, tun);
+        if (fr == SEND_REDIAL) return;
         if (fr < 0) { conn_reset(c, tun); return; }
         if (fr > 0) return;
     }
@@ -2575,6 +2645,7 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
 
     TR("client data %zu bytes -> server%s\n", data_n, fin ? " (and FIN)" : "");
     int sr = data_n ? send_or_wait(c, tun, pkt + off, data_n) : SEND_OK;
+    if (sr == SEND_REDIAL) return;
     if (sr == SEND_CLOSED) return;                  /* the packet did not go and never will */
     if (sr == SEND_AGAIN) {
         /* Still not possible: do not acknowledge and do not move the counter, as if the packet
@@ -2683,6 +2754,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
     c->rx_ready = 0;
     for (;;) {
         int pr = downstream_pump(c, tun);
+        if (pr == PUMP_REDIAL) return;
         if (pr != 0) {
             /* The server closed. Do NOT close the connection until the client acknowledges
              * everything: unacknowledged data in the ring must still be resent, and closing would
@@ -2738,6 +2810,7 @@ static int sock_read(struct conn *c, const struct tun_dev *tun) {
         }
         kb_add(c, 0, (uint64_t)n);
         int sr = upstream_send(c, buf, (size_t)n);
+        if (sr == SEND_REDIAL) return 0;
         if (sr == SEND_AGAIN) {
             if (early_hold(c, buf, (size_t)n) == 0) return 0;
             conn_reset(c, tun);
@@ -2797,6 +2870,8 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
             ib_refuse(c, IBHS_END_DIAL);
             return 1;
         }
+        if (c->sock && !c->ib && c->cfd >= 0 && d->connect_failed)
+            d->connect_failed(g_dl->ctx, SESS(c), c->cfd, c->rc);
         /* RST, not silence: otherwise the client waits for its timeout. With silence a video
          * page stopped opening at all: a browser handles a fast refusal better than a wait. */
         conn_reset(c, tun);
@@ -2820,9 +2895,13 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
     }
     /* Early data the client sent during the handshake goes to the server first, before any
      * fresh packets. */
-    if (c->early && early_flush(c) < 0) {
-        conn_reset(c, tun);
-        return 1;
+    if (c->early) {
+        int ef = early_flush(c, tun);
+        if (ef == SEND_REDIAL) return 0;
+        if (ef < 0) {
+            conn_reset(c, tun);
+            return 1;
+        }
     }
     if (c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
     c->last = g_now_s;
@@ -2867,9 +2946,13 @@ static int64_t first_wait_left(const struct conn *c, uint64_t now) {
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     /* The early data tail that did not fit the HTTP/2 window when the flow became ready: send it.
      * There may be no new client data to push it out. */
-    if (c->early && early_flush(c) < 0) {
-        conn_reset(c, tun);
-        return 1;
+    if (c->early) {
+        int ef = early_flush(c, tun);
+        if (ef == SEND_REDIAL) return 0;
+        if (ef < 0) {
+            conn_reset(c, tun);
+            return 1;
+        }
     }
 
     /* A client silent since the handshake and the ready link: open the flow without data, so a server that speaks
@@ -2878,6 +2961,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (first_wait_left(c, now) == 0) {
         c->fw_again = 0;
         int sr = upstream_send(c, NULL, 0);
+        if (sr == SEND_REDIAL) return 0;
         if (sr == SEND_FATAL) {
             conn_reset(c, tun);
             return 1;
@@ -3284,7 +3368,7 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
     }
     a->last_ms[k] = g_now_ns / 1000000;
     c->last = g_now_s;
-    if (udp_out(c, p, n)) kb_add(c, 0, n);
+    if (udp_out(c, NULL, p, n)) kb_add(c, 0, n);
 }
 
 static void ib_udp_event(struct loop *L, struct ib_assoc *a) {
@@ -3780,6 +3864,19 @@ static int mux_watch(unsigned idx, int fd, unsigned ev) {
     return errno == ENOENT && epoll_ctl(g_loop->ep, EPOLL_CTL_ADD, fd, &e) == 0 ? 0 : -1;
 }
 
+static int conn_redial(struct conn *c) {
+    if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
+    c->armed = 0;
+    c->fd = -1;
+    __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
+    c->pending = 1;
+    if (conn_submit(c) != 0) {
+        c->pending = 0;
+        return -1;
+    }
+    return 0;
+}
+
 static void mux_wake(void *arg, uint16_t owner, unsigned what, int rc) {
     (void)arg;
     if (owner >= MAX_CONNS) return;
@@ -3923,7 +4020,9 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
         if (c->fm_wait) {
             int next;
-            if (conn_due(c, now / 1000000, &next)) {
+            int dr = conn_due(c, now / 1000000, &next);
+            if (dr == SEND_REDIAL) continue;
+            if (dr) {
                 conn_node_lost(c);
                 conn_reset(c, tun);
                 li--;
@@ -4182,6 +4281,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         miss_report(now);
         bytes_report(now);
         ib_deadlines(now);
+        if (g_dl->ops->tick) g_dl->ops->tick(now / 1000000);
     }
     for (int li = 0; li < g_live_n; ) {
         struct conn *c = &g_conns[g_live[li]];

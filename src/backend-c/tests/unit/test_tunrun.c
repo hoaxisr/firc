@@ -182,6 +182,7 @@ static void teardown(void *ud)
     fr_close();
     firc_tun_addr_set_ifaddrs_for_test(NULL, 0);
     firc_rtnl_set_nametoindex_for_test(NULL);
+    firc_tunrun_set_indextoname_for_test(NULL);
     g_watch_pid = 0;
     g_watch_pid2 = 0;
     unsetenv("FAKE_STUBBORN_DEV");
@@ -1789,6 +1790,7 @@ TEST a_removed_tunnel_is_not_down_while_its_child_ends(void)
 typedef struct {
     uint16_t ports[FIRC_KTCP_DEVICES];
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
+    bool desync[FIRC_KTCP_DEVICES];
     int n_ports;
     const firc_ktcp_image_t *cur;
     firc_ktcp_image_t im[3];
@@ -1809,9 +1811,10 @@ static void kx_reset(void)
 }
 
 static void kx_ports(const uint16_t ports[FIRC_KTCP_DEVICES], const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                     void *ud)
+                     const bool desync[FIRC_KTCP_DEVICES], void *ud)
 {
     (void)ud;
+    memcpy(g_kx.desync, desync, sizeof g_kx.desync);
     memcpy(g_kx.ports, ports, sizeof g_kx.ports);
     memcpy(g_kx.names, names, sizeof g_kx.names);
     g_kx.n_ports++;
@@ -1988,6 +1991,309 @@ static bool run_until_port(fx_t *f, uint16_t dev, uint16_t port, int ms)
 {
     uint16_t want[2] = {dev, port};
     return run_until(f, port_is, want, ms);
+}
+
+#define DS_TUN(id, n, extra) "  - id: " id "\n    device: tunvless" n "\n    desync: true\n" extra
+
+TEST desync_spawns_without_sources(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    run_ms(&f, 200);
+    ASSERT_EQ(FIRC_TUN_ST_UP, status_of(&f, "d"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_kernel_tcp_off_publishes_port_and_flag(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    kx_attach(&f);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "2", "    advanced: { kernelTcp: false }\n"));
+    ASSERT(run_until_port(&f, 2, 3602, 3000));
+    ASSERT_EQ(3602, tcp_port_of(&f, "d"));
+    ASSERT(g_kx.desync[2]);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_nodes_tunnel_publishes_no_desync_flag(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    kx_attach(&f);
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "1", KT_ON));
+    ASSERT(run_until_port(&f, 1, 3601, 3000));
+    ASSERT_FALSE(g_kx.desync[1]);
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_flag_is_published_before_the_child_is_ready(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    kx_attach(&f);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "2", ""));
+    ASSERT(g_kx.desync[2]);
+    ASSERT_EQ(0, g_kx.ports[2]);
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_ready_is_up_and_the_device_not_down(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    kx_attach(&f);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "2", ""));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    ASSERT(!firc_tunrun_device_down(f.run, "tunvless2"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_mapall_sent_at_ready(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    setenv("FAKE_MODE", "desync", 1);
+    kx_attach(&f);
+    pair(&g_kx.im[0], 0, "198.18.0.2", "192.0.2.2");
+    pair(&g_kx.im[0], 0, "198.18.0.1", "192.0.2.1");
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT(run_until_tail(&f, "tunvless0", "mapall\n198.18.0.1 192.0.2.1\n198.18.0.2 192.0.2.2\n\n", 3000));
+    ASSERT_STR_EQ("\n" "mapall\n198.18.0.1 192.0.2.1\n198.18.0.2 192.0.2.2\n\n", stdin_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST an_apply_sweeps_desync_files(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    subs_up(&f);
+    setenv("FAKE_MODE", "desync", 1);
+    char keep[128], gone[128];
+    snprintf(keep, sizeof keep, "%s/cache/d.desync", f.dir);
+    snprintf(gone, sizeof gone, "%s/cache/x.desync", f.dir);
+    FILE *fp = fopen(keep, "we");
+    ASSERT(fp != NULL);
+    fclose(fp);
+    fp = fopen(gone, "we");
+    ASSERT(fp != NULL);
+    fclose(fp);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT_EQ(0, access(keep, F_OK));
+    ASSERT_EQ(-1, access(gone, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_removed_desync_tunnels_last_save_is_swept(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    subs_up(&f);
+    setenv("FAKE_MODE", "desyncsave", 1);
+    char mem[128], mark[128];
+    snprintf(mem, sizeof mem, "%s/cache/d.desync", f.dir);
+    snprintf(mark, sizeof mark, "%s/term-saved", f.dir);
+    setenv("FAKE_TERM_TOUCH", mem, 1);
+    setenv("FAKE_TERM_MARK", mark, 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    apply_yaml(&f, "tunnels: []\n");
+    run_ms(&f, 1500);
+    ASSERT_EQ(0, access(mark, F_OK));
+    ASSERT_EQ(-1, access(mem, F_OK));
+    unlink(mark);
+    unsetenv("FAKE_TERM_TOUCH");
+    unsetenv("FAKE_TERM_MARK");
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_with_a_down_uplink_is_not_started(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EPERM);
+    setenv("FAKE_MODE", "desync", 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", "    uplink: \"iface:lo\"\n"));
+    run_ms(&f, 500);
+    ASSERT_EQ(0, starts_of(&f, "tunvless0"));
+    ASSERT_EQ(FIRC_TUN_ST_UPLINK_DOWN, status_of(&f, "d"));
+    ASSERT(firc_tunrun_device_down(f.run, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_with_an_up_uplink_runs_with_its_mark(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    setenv("FAKE_MODE", "desync", 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", "    uplink: \"iface:lo\"\n"));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    ASSERT(argv_has(&f, "-m"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    fx_down(&f);
+    PASS();
+}
+
+TEST desync_with_auto_uplink_runs_without_a_mark(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    ASSERT(!argv_has(&f, "-m"));
+    ASSERT(argv_has(&f, "--desync"));
+    fx_down(&f);
+    PASS();
+}
+
+static char *ds_indextoname(unsigned index, char *name)
+{
+    const char *n = index == 5 ? "ppp0" : index == 7 ? "eth3" : index == 9 ? "tunvless0" : NULL;
+    if (n == NULL) {
+        return NULL;
+    }
+    snprintf(name, 16, "%s", n);
+    return name;
+}
+
+static void ds_default(fx_t *f, uint32_t oif)
+{
+    static const uint8_t any[4] = {0};
+    fake_rtnl_add_route(f->kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f->kernel, oif, NULL, 0);
+}
+
+static void ds_env(fx_t *f)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_STDIN_DIR", f->dir, 1);
+    firc_tunrun_set_indextoname_for_test(ds_indextoname);
+}
+
+TEST epoch_token_sent_at_ready_and_settle(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ds_env(&f);
+    ds_default(&f, 5);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch ppp0\n", 3000));
+    fake_rtnl_clear_routes(f.kernel);
+    ds_default(&f, 7);
+    firc_tunrun_net_event(f.run, "eth3");
+    run_ms(&f, 1000);
+    ASSERT_EQ(0, occurrences(stdin_of(&f, "tunvless0"), "epoch eth3\n"));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch eth3\n", 3000));
+    ASSERT_STR_EQ("\nmapall\n\nepoch ppp0\nepoch eth3\n", stdin_of(&f, "tunvless0"));
+    fx_down(&f);
+
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    ds_env(&f);
+    ds_default(&f, 5);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", "    uplink: \"iface:lo\"\n"));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch lo\n", 3000));
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 2600);
+    ASSERT_STR_EQ("\nmapall\n\nepoch lo\nepoch lo\n", stdin_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST reconnect_same_wan_same_token(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ds_env(&f);
+    ds_default(&f, 5);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch ppp0\n", 3000));
+    fake_rtnl_clear_routes(f.kernel);
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 300);
+    ds_default(&f, 5);
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 2600);
+    const char *in = stdin_of(&f, "tunvless0");
+    ASSERT_EQ(2, occurrences(in, "epoch "));
+    ASSERT_STR_EQ("\nmapall\n\nepoch ppp0\nepoch ppp0\n", in);
+    fx_down(&f);
+    PASS();
+}
+
+TEST epoch_token_skips_own_firc_and_non_unicast_defaults(void)
+{
+    static fx_t f;
+    static const uint8_t any[4] = {0};
+    ASSERT(fx_up(&f, 0));
+    ds_env(&f);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, FIRC_RTPROT, any, 0, 1);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_LOCAL, RTPROT_BOOT, any, 0, 2);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 3);
+    fake_rtnl_route_via(f.kernel, 9, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 4);
+    fake_rtnl_route_via(f.kernel, 5, NULL, 0);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch ppp0\n", 3000));
+    ASSERT_STR_EQ("\nmapall\n\nepoch ppp0\n", stdin_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST epoch_and_settle_are_logged_at_debug(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    firc_event_reset_for_test();
+    ds_env(&f);
+    ds_default(&f, 5);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT(run_until_tail(&f, "tunvless0", "epoch ppp0\n", 3000));
+    ASSERT_EQ(1, journal_level_count(FIRC_LOG_DEBUG, "tunvless0", "desync epoch sent: tunnel d, route token ppp0"));
+    ASSERT_EQ(0, journal_level_count(FIRC_LOG_DEBUG, "", "network change settled"));
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 2600);
+    ASSERT_EQ(1, journal_level_count(FIRC_LOG_DEBUG, "", "network change settled"));
+    ASSERT_EQ(2, journal_level_count(FIRC_LOG_DEBUG, "tunvless0", "desync epoch sent: tunnel d, route token ppp0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST epoch_not_sent_without_a_default_route(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ds_env(&f);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 2600);
+    ASSERT_STR_EQ("\nmapall\n\n", stdin_of(&f, "tunvless0"));
+    ds_default(&f, 6);
+    firc_tunrun_net_event(f.run, "ppp0");
+    run_ms(&f, 2600);
+    ASSERT_STR_EQ("\nmapall\n\n", stdin_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
 }
 
 /* catches: no map pushed on ready, a plain map that leaves stale entries of a previous child, or another device's pairs */
@@ -3330,6 +3636,22 @@ SUITE(tunrun)
     RUN_TEST(a_save_during_a_refresh_takes_the_new_config);
     RUN_TEST(a_body_change_updates_only_the_tunnel_using_it);
     RUN_TEST(an_apply_sweeps_unused_cache_files);
+    RUN_TEST(desync_spawns_without_sources);
+    RUN_TEST(desync_kernel_tcp_off_publishes_port_and_flag);
+    RUN_TEST(a_nodes_tunnel_publishes_no_desync_flag);
+    RUN_TEST(desync_flag_is_published_before_the_child_is_ready);
+    RUN_TEST(desync_ready_is_up_and_the_device_not_down);
+    RUN_TEST(desync_mapall_sent_at_ready);
+    RUN_TEST(a_removed_desync_tunnels_last_save_is_swept);
+    RUN_TEST(desync_with_a_down_uplink_is_not_started);
+    RUN_TEST(desync_with_an_up_uplink_runs_with_its_mark);
+    RUN_TEST(desync_with_auto_uplink_runs_without_a_mark);
+    RUN_TEST(an_apply_sweeps_desync_files);
+    RUN_TEST(epoch_token_sent_at_ready_and_settle);
+    RUN_TEST(reconnect_same_wan_same_token);
+    RUN_TEST(epoch_not_sent_without_a_default_route);
+    RUN_TEST(epoch_and_settle_are_logged_at_debug);
+    RUN_TEST(epoch_token_skips_own_firc_and_non_unicast_defaults);
     RUN_TEST(every_configured_tunnel_has_a_state);
     RUN_TEST(a_restart_starts_an_unchanged_child_again);
     RUN_TEST(the_start_counter_names_what_an_apply_started);

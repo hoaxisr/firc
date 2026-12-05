@@ -126,8 +126,7 @@ size_t firc_nl_watcher_default_route_oifs(const struct nlmsghdr *h, int *out, si
     if (h->nlmsg_type != RTM_NEWROUTE && h->nlmsg_type != RTM_DELROUTE) { return 0; }
     if (mnl_nlmsg_get_payload_len(h) < sizeof(struct rtmsg)) { return 0; }
     const struct rtmsg *rtm = mnl_nlmsg_get_payload(h);
-    if (rtm->rtm_dst_len != 0 || rtm->rtm_type != RTN_UNICAST) { return 0; }
-    if (rtm->rtm_protocol == FIRC_RTPROT) { return 0; }
+    if (rtm->rtm_dst_len != 0 || !firc_rtnl_default_counts(rtm->rtm_type, rtm->rtm_protocol)) { return 0; }
 
     firc_nlattr_iter_t it;
     const struct nlattr *a;

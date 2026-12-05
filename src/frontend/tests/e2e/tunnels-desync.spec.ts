@@ -1,0 +1,785 @@
+import { expect, test, type Page } from "@playwright/test";
+
+import { answerConfirm } from "./pages/confirm";
+import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
+
+const AT = Math.floor(Date.now() / 1000);
+
+const ROWS = [
+  { key: "youtube.com", id: 7, wins: 14, losses: 1, at: AT - 3600, proto: "tcp", closed: false },
+  { key: "discord.com", id: 0, wins: 5, losses: 0, at: AT - 600, proto: "tcp", closed: false },
+];
+
+const desyncTunnel = (id: string, device: string, extra: Record<string, unknown> = {}) =>
+  tunnel(id, device, { desync: true, ...extra });
+
+type Memory = { rows: Record<string, unknown>[]; gets: number; clears: number };
+
+async function memory(page: Page, rows: Record<string, unknown>[] = ROWS): Promise<Memory> {
+  const seen: Memory = { rows, gets: 0, clears: 0 };
+  await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
+    seen.gets++;
+    return route.fulfill({ json: { keys: seen.rows } });
+  });
+  await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
+    seen.clears++;
+    seen.rows = [];
+    return route.fulfill({ status: 204, body: "" });
+  });
+  return seen;
+}
+
+async function open(page: Page, id: string) {
+  const tunnels = new TunnelsPage(page);
+  await tunnels.open();
+  await tunnels.card(id).getByRole("button", { name: "Expand", exact: true }).click();
+  await tunnels.stillAfterAnimation(id);
+  return tunnels;
+}
+
+const section = (tunnels: TunnelsPage, id: string, name: string) =>
+  tunnels.card(id).locator("section.sec", { hasText: name });
+
+test.describe("Desync tunnels", () => {
+  test("add desync tunnel creates a nodeless card and saves it as desync", async ({ page }) => {
+    const daemon = await stubDaemon(page, { tunnels: [], states: [] });
+    await memory(page);
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await page
+      .locator('[data-tabs-content][data-state="active"]')
+      .getByRole("button", { name: "Add desync tunnel", exact: true })
+      .click();
+    const card = tunnels.card("tunnel1");
+    await expect(card).toBeVisible();
+    await expect(card.locator("[data-desync-badge]")).toHaveText("desync");
+    await expect(card.getByRole("textbox", { name: "Device number" })).toHaveValue("0");
+    await card.getByRole("textbox", { name: "Description" }).fill("YouTube");
+    await tunnels.save.click();
+    await expect(page.getByText("Saved")).toBeVisible();
+    const saved = daemon.puts[0].tunnels[0];
+    expect(saved.desync).toBe(true);
+    expect(saved.sources).toEqual([]);
+    expect(saved.inbounds).toEqual([]);
+    expect(saved.device).toBe("tunvless0");
+  });
+
+  test("add tunnel still adds an ordinary tunnel", async ({ page }) => {
+    const daemon = await stubDaemon(page, { tunnels: [], states: [] });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.addTunnel();
+    await expect(tunnels.card("tunnel1").locator("[data-desync-badge]")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect(page.getByText("Saved")).toBeVisible();
+    expect(daemon.puts[0].tunnels[0].desync).toBe(false);
+  });
+
+  test("desync card hides sources, nodes, failover, inbounds and node buttons", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0"), tunnel("a", "tunvless1")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 }), state("a", "tunvless1")],
+    });
+    await memory(page);
+    const tunnels = await open(page, "d");
+    for (const name of ["Sources", "Nodes", "Failover", "Inbound ports"]) {
+      await expect(section(tunnels, "d", name)).toHaveCount(0);
+    }
+    await expect(section(tunnels, "d", "Strategy memory")).toBeVisible();
+    await expect(
+      tunnels.card("d").getByRole("button", { name: "Refresh subscriptions" }),
+    ).toHaveCount(0);
+    await expect(tunnels.card("d").getByRole("button", { name: "Restart" })).toBeVisible();
+    await expect(
+      tunnels.card("a").getByRole("button", { name: "Refresh subscriptions" }),
+    ).toHaveCount(1);
+  });
+
+  test("desync card head shows status and key count", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [
+        desyncTunnel("d", "tunvless0"),
+        desyncTunnel("e", "tunvless1"),
+        desyncTunnel("f", "tunvless2"),
+      ],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 3 }),
+        state("e", "tunvless1", { desyncKeys: 1 }),
+        state("f", "tunvless2", { status: "off", desyncKeys: 0 }),
+      ],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await expect(tunnels.card("d")).toContainText("Running");
+    await expect(tunnels.card("d").locator("[data-desync-keys]")).toHaveText("3 names remembered");
+    await expect(tunnels.card("e").locator("[data-desync-keys]")).toHaveText("1 name remembered");
+    await expect(tunnels.card("f")).toContainText("Off");
+    await expect(tunnels.card("f").locator("[data-desync-keys]")).toHaveText("0 names remembered");
+  });
+
+  const row = (key: string, id: number, wins: number, losses: number, extra = {}) => ({
+    key,
+    id,
+    wins,
+    losses,
+    at: AT - 60,
+    proto: "tcp",
+    closed: false,
+    ...extra,
+  });
+
+  async function openRows(page: Page, rows: Record<string, unknown>[]) {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: rows.length })],
+    });
+    await memory(page, rows);
+    const tunnels = await open(page, "d");
+    return tunnels.card("d").locator("[data-desync-row]");
+  }
+
+  test("card shows QUIC and TCP rows of one name", async ({ page }) => {
+    const rows = await openRows(page, [
+      row("youtube.com", 3, 6, 2, { proto: "quic" }),
+      row("youtube.com", 7, 14, 1),
+    ]);
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toHaveAttribute("data-desync-proto", "quic");
+    await expect(rows.nth(0).locator("[data-desync-quic]")).toHaveText("QUIC");
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("QUIC #3");
+    await expect(rows.nth(0)).toContainText("6");
+    await expect(rows.nth(1)).toHaveAttribute("data-desync-proto", "tcp");
+    await expect(rows.nth(1).locator("[data-desync-quic]")).toHaveCount(0);
+    await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveText("Golden #7");
+    await expect(rows.nth(1)).toContainText("14");
+  });
+
+  test("closed row says via TCP", async ({ page }) => {
+    const rows = await openRows(page, [
+      row("rutracker.org", 0, 0, 25, { proto: "quic", closed: true }),
+    ]);
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("closed, via TCP");
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveClass(/\boff\b/);
+    await expect(rows.nth(0).locator("[data-desync-quic]")).toHaveText("QUIC");
+    await expect(rows.nth(0)).toContainText("25");
+  });
+
+  test("row without a win says did not open", async ({ page }) => {
+    const rows = await openRows(page, [
+      row("a.example", 30, 0, 4),
+      row("b.example", 0, 0, 2),
+      row("c.example", 0, 3, 0),
+    ]);
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("did not open");
+    await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveText("did not open");
+    await expect(rows.nth(2).locator("[data-desync-verdict]")).toHaveText("none");
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveClass(/\boff\b/);
+    await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveClass(/\boff\b/);
+    await expect(rows.nth(2).locator("[data-desync-verdict]")).not.toHaveClass(/\boff\b/);
+  });
+
+  test("desync card shows the memory table and polls while open", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    await page.clock.install();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    expect(seen.gets).toBe(0);
+    await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText("youtube.com");
+    await expect(rows.nth(0)).toContainText("Golden #7");
+    await expect(rows.nth(0)).toContainText("14");
+    await expect(rows.nth(0)).toContainText("1 h ago");
+    await expect(rows.nth(1)).toContainText("none");
+    await expect(rows.nth(1)).toContainText("10 min ago");
+
+    const before = seen.gets;
+    seen.rows = [
+      ...ROWS,
+      { key: "instagram.com", id: 45, wins: 1, losses: 2, at: AT, proto: "tcp", closed: false },
+    ];
+    await page.clock.runFor(2100);
+    await expect(rows).toHaveCount(3);
+    await expect(rows.nth(2)).toContainText("Golden #45");
+    expect(seen.gets).toBeGreaterThan(before);
+
+    await tunnels.card("d").getByRole("button", { name: "Collapse", exact: true }).click();
+    await page.clock.runFor(1000);
+    await expect(rows).toHaveCount(0);
+    const stopped = seen.gets;
+    await page.clock.runFor(5000);
+    expect(seen.gets).toBe(stopped);
+  });
+
+  test("the memory poll stops on another tab and resumes on return", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    await page.clock.install();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    await expect(tunnels.card("d").locator("[data-desync-row]")).toHaveCount(2);
+    await tunnels.tab("Groups").click();
+    await page.clock.runFor(1000);
+    const away = seen.gets;
+    await page.clock.runFor(6500);
+    expect(seen.gets).toBe(away);
+    await tunnels.tab("Tunnels").click();
+    await page.clock.runFor(2500);
+    await expect.poll(() => seen.gets).toBeGreaterThan(away);
+  });
+
+  test("a poll that fails shows a stale marker until the next one answers", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    let failing = false;
+    await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
+      seen.gets++;
+      return failing
+        ? route.fulfill({ status: 500, json: { error: "x" } })
+        : route.fulfill({ json: { keys: seen.rows } });
+    });
+    await page.clock.install();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    const stale = tunnels.card("d").locator("[data-desync-stale]");
+    await expect(rows).toHaveCount(2);
+    await expect(stale).toHaveCount(0);
+    failing = true;
+    await page.clock.runFor(2100);
+    await expect(stale).toHaveText("Could not refresh");
+    await expect(rows).toHaveCount(2);
+    failing = false;
+    await page.clock.runFor(2100);
+    await expect(stale).toHaveCount(0);
+  });
+
+  test("reopening after a failed poll shows no stale marker before the first answer", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    let mode: "ok" | "fail" | "hold" = "ok";
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    await page.route(/\/tunnels\/[^/]+\/desync$/, async (route) => {
+      seen.gets++;
+      if (mode === "fail") return route.fulfill({ status: 500, json: { error: "x" } });
+      if (mode === "hold") await gate;
+      return route.fulfill({ json: { keys: seen.rows } });
+    });
+    await page.clock.install();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("d");
+    const stale = card.locator("[data-desync-stale]");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    mode = "fail";
+    await page.clock.runFor(2100);
+    await expect(stale).toBeVisible();
+    await card.getByRole("button", { name: "Collapse", exact: true }).click();
+    await page.clock.runFor(1000);
+    mode = "hold";
+    const before = seen.gets;
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    await expect.poll(() => seen.gets).toBeGreaterThan(before);
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(stale).toHaveCount(0);
+    release();
+  });
+
+  test("a poll for a tunnel that stopped being desync empties the table", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    let gone = false;
+    await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
+      seen.gets++;
+      return gone
+        ? route.fulfill({ status: 409, json: { error: "not a desync tunnel" } })
+        : route.fulfill({ json: { keys: seen.rows } });
+    });
+    await page.clock.install();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    await expect(rows).toHaveCount(2);
+    gone = true;
+    await page.clock.runFor(2100);
+    await expect(rows).toHaveCount(0);
+    await expect(tunnels.card("d").locator("[data-desync-stale]")).toBeVisible();
+  });
+
+  for (const status of [404, 409]) {
+    test(`clear on a tunnel that is no longer desync says so (${status})`, async ({ page }) => {
+      await stubDaemon(page, {
+        tunnels: [desyncTunnel("d", "tunvless0")],
+        states: [state("d", "tunvless0", { desyncKeys: 2 })],
+      });
+      const seen = await memory(page);
+      await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
+        seen.clears++;
+        return route.fulfill({ status, json: { error: "not a desync tunnel" } });
+      });
+      const tunnels = await open(page, "d");
+      await expect(tunnels.card("d").locator("[data-desync-row]")).toHaveCount(2);
+      await tunnels.card("d").getByRole("button", { name: "Clear the memory" }).click();
+      await answerConfirm(page, true);
+      await expect.poll(() => seen.clears).toBe(1);
+      await expect(page.getByText("This tunnel is no longer a desync tunnel")).toBeVisible();
+    });
+  }
+
+  test("desync memory shows nothing learned for an empty answer", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 0 })],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    await expect(tunnels.card("d").locator("[data-desync-empty]")).toHaveText(
+      "Nothing learned yet",
+    );
+    const clear = tunnels.card("d").getByRole("button", { name: "Clear the memory" });
+    await expect(clear).not.toHaveClass(/inactive/);
+  });
+
+  test("clear stays usable with nothing shown: a saved file may still exist", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { enable: false })],
+      states: [state("d", "tunvless0", { status: "off", desyncKeys: 0 })],
+    });
+    const seen = await memory(page, []);
+    const tunnels = await open(page, "d");
+    await expect(tunnels.card("d").locator("[data-desync-empty]")).toBeVisible();
+    await tunnels.card("d").getByRole("button", { name: "Clear the memory" }).click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(1);
+  });
+
+  test("clear memory asks first and empties the table", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    const tunnels = await open(page, "d");
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    await expect(rows).toHaveCount(2);
+    const clear = tunnels.card("d").getByRole("button", { name: "Clear the memory" });
+
+    await clear.click();
+    expect(await answerConfirm(page, false)).toBe("Clear the memory of tunvless0?");
+    expect(seen.clears).toBe(0);
+    await expect(rows).toHaveCount(2);
+
+    await clear.click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(1);
+    await expect(rows).toHaveCount(0);
+    await expect(tunnels.card("d").locator("[data-desync-empty]")).toBeVisible();
+  });
+
+  for (const [error, text] of [
+    [
+      "the tunnel is starting or stopping, try again",
+      "The tunnel is starting or stopping, try again",
+    ],
+    ["tunnels are not running", "Tunnels are not running, try again later"],
+  ]) {
+    test(`clear memory answered 503 keeps the rows and says why: ${error}`, async ({ page }) => {
+      await stubDaemon(page, {
+        tunnels: [desyncTunnel("d", "tunvless0")],
+        states: [state("d", "tunvless0", { desyncKeys: 2 })],
+      });
+      const seen = await memory(page);
+      await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
+        seen.clears++;
+        return route.fulfill({ status: 503, json: { error } });
+      });
+      const tunnels = await open(page, "d");
+      const rows = tunnels.card("d").locator("[data-desync-row]");
+      await expect(rows).toHaveCount(2);
+      await tunnels.card("d").getByRole("button", { name: "Clear the memory" }).click();
+      await answerConfirm(page, true);
+      await expect.poll(() => seen.clears).toBe(1);
+      await expect(page.getByText(text)).toBeVisible();
+      await expect(rows).toHaveCount(2);
+    });
+  }
+
+  test("desync advanced keeps uplink, hides node settings, shows tcpOff", async ({ page }) => {
+    await stubDaemon(page, {
+      interfaces: ["wg0"],
+      tunnels: [
+        desyncTunnel("d", "tunvless0", { uplink: { kind: "iface", ref: "wg0" } }),
+        tunnel("a", "tunvless1"),
+      ],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 0, tcpOff: "kernel" }),
+        state("a", "tunvless1"),
+      ],
+    });
+    await memory(page);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await expect(card.getByRole("button", { name: "Way out to the internet" })).toContainText(
+      "wg0",
+    );
+    for (const name of [
+      "Connect timeout",
+      "Certificate check",
+      "ClientHello fingerprint",
+      "Own CA",
+    ]) {
+      await expect(card.getByText(name, { exact: true })).toHaveCount(0);
+    }
+    await expect(card.getByText("TCP through the kernel", { exact: true })).toBeVisible();
+    await expect(card.getByRole("switch", { name: "TCP through the kernel" })).toHaveCount(0);
+    await expect(card).toContainText(
+      "a name it cannot open is refused, so the browser falls back to TCP",
+    );
+    await expect(card).not.toContainText("UDP and IPv6 go through the TUN");
+    await expect(card).toContainText(
+      "Not working now: the kernel lacks REDIRECT or addrtype, TCP goes through the TUN",
+    );
+  });
+
+  test("desync advanced shows the port and the slow segments", async ({ page }) => {
+    await stubDaemon(page, {
+      interfaces: ["wg0", "br1"],
+      names: { br1: "Guests" },
+      roles: { br1: "lan" },
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 0, tcpPort: 3600, tcpSkipped: ["br1"] })],
+    });
+    await memory(page);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await expect(card).toContainText("Now: tunvless listens on port 3600");
+    await expect(card).toContainText("Not used for: Guests (access list denies)");
+  });
+
+  test("an ordinary tunnel with kernel TCP off shows no kernel notes", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0")],
+      states: [state("a", "tunvless0", { tcpPort: 3600, tcpOff: "kernel" })],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    await tunnels.more("a");
+    await expect(
+      tunnels.card("a").getByRole("switch", { name: "TCP through the kernel" }),
+    ).toBeVisible();
+    await expect(tunnels.card("a")).not.toContainText("Not working now");
+    await expect(tunnels.card("a")).not.toContainText("tunvless listens on port");
+  });
+
+  test("desync uplink offers no tunnel: choices and no one offers a desync tunnel", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      interfaces: ["wg0", "tunvless0", "tunvless1", "tunvless2"],
+      tunnels: [desyncTunnel("d", "tunvless0"), tunnel("b", "tunvless1"), tunnel("c", "tunvless2")],
+      states: [],
+    });
+    await memory(page);
+    const tunnels = await open(page, "d");
+    const item = (value: string) => page.locator(`[data-select-item][data-value="${value}"]`);
+    await tunnels.card("d").getByRole("button", { name: "Way out to the internet" }).click();
+    await expect(item("auto")).toBeVisible();
+    await expect(item("iface:wg0")).toBeVisible();
+    await expect(page.locator('[data-select-item][data-value^="tunnel:"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+
+    await tunnels.expand("b");
+    await tunnels.card("b").getByRole("button", { name: "Way out to the internet" }).click();
+    await expect(item("tunnel:c")).toBeVisible();
+    await expect(item("tunnel:d")).toHaveCount(0);
+  });
+
+  test("the card speaks Russian", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    await memory(page);
+    const tunnels = new TunnelsPage(page);
+    await page.goto("/");
+    await page.getByRole("tab", { name: "Туннели" }).click();
+    await tunnels.card("d").getByRole("button", { name: "Развернуть", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    await expect(tunnels.card("d")).toContainText("Память стратегий");
+    await expect(tunnels.card("d")).toContainText("Golden №7");
+    await expect(tunnels.card("d")).toContainText("запомнено имён: 2");
+    await expect(tunnels.card("d")).toContainText("1 ч назад");
+  });
+});
+
+const groupBase = {
+  enable: true,
+  devices: { allow: [], deny: [] },
+  resolve: { tunnel: true, server: "" },
+  rules: [],
+  live: true,
+};
+
+async function groupsPage(
+  page: Page,
+  interfaces: (string | string[])[],
+  tunnels: Record<string, unknown>[],
+) {
+  await stubDaemon(page, {
+    interfaces: ["tunvless0", "tunvless1", "tunvless2", "wg0"],
+    tunnels,
+    groups: interfaces.map((iface, i) => ({
+      ...groupBase,
+      id: `0a00001${i}`,
+      name: `G${i}`,
+      interface: iface,
+    })) as Daemon["groups"],
+  });
+  await page.goto("/");
+  await expect(page.locator(".group")).toHaveCount(interfaces.length);
+}
+
+async function openGroup(page: Page, n: number) {
+  await page.getByRole("button", { name: "Group Settings" }).nth(n).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+test.describe("Desync hints in the group dialog", () => {
+  const TUNNELS = [
+    desyncTunnel("d", "tunvless0"),
+    tunnel("v", "tunvless1"),
+    tunnel("w", "tunvless2"),
+  ];
+
+  test("group dialog shows the DoH default for a desync interface and not for VLESS", async ({
+    page,
+  }) => {
+    await groupsPage(page, ["tunvless0", "tunvless1"], TUNNELS);
+    const hint = (dialog: ReturnType<Page["getByRole"]>) =>
+      dialog.locator("[data-desync-doh-hint]");
+    const first = await openGroup(page, 0);
+    await expect(first.locator(".dns-effective")).toHaveText(
+      "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query",
+    );
+    await expect(hint(first)).toBeVisible();
+    await expect(hint(first)).toContainText(
+      "asked of the default DoH (https://1.1.1.1/dns-query, https://8.8.8.8/dns-query) through the tunnel unless you set a server of your own",
+    );
+    await expect(hint(first)).toContainText("may return the provider's block page");
+    await first.getByRole("button", { name: "DNS", exact: true }).click();
+    await page.getByRole("option", { name: "Through the tunnel — own server" }).click();
+    await expect(first.locator("#gd-dns-server")).toHaveAttribute(
+      "placeholder",
+      "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query",
+    );
+    await page.keyboard.press("Escape");
+    await expect(first).toBeHidden();
+    const second = await openGroup(page, 1);
+    await expect(second.locator("#gd-dns")).toBeVisible();
+    await expect(second.locator(".dns-effective")).not.toContainText("dns-query");
+    await expect(hint(second)).toHaveCount(0);
+    await second.getByRole("button", { name: "DNS", exact: true }).click();
+    await page.getByRole("option", { name: "Through the tunnel — own server" }).click();
+    await expect(second.locator("#gd-dns-server")).toHaveAttribute(
+      "placeholder",
+      "9.9.9.9, 1.1.1.1",
+    );
+  });
+
+  test("the DoH hint stays when the group's DNS does not go through the tunnel", async ({
+    page,
+  }) => {
+    await groupsPage(page, ["tunvless0"], TUNNELS);
+    const dialog = await openGroup(page, 0);
+    await expect(dialog.locator("[data-desync-doh-hint]")).toBeVisible();
+    await dialog.getByRole("button", { name: "DNS", exact: true }).click();
+    await page.getByRole("option", { name: "Not through the tunnel" }).click();
+    await expect(dialog.locator("[data-desync-doh-hint]")).toHaveText(
+      "The group's names go to the common DNS, not to the default DoH: the provider's resolver may answer blocked names with its block page.",
+    );
+  });
+
+  test("the Cloudflare switch says it is ignored for a desync tunnel", async ({ page }) => {
+    await groupsPage(page, ["tunvless0", "tunvless1", ["tunvless1", "tunvless0"]], TUNNELS);
+    const first = await openGroup(page, 0);
+    await expect(first.locator("[data-desync-cf-hint]")).toHaveText(
+      "Ignored while the group goes through a desync tunnel",
+    );
+    await page.keyboard.press("Escape");
+    await expect(first).toBeHidden();
+    const second = await openGroup(page, 1);
+    await expect(second.locator('[aria-label="One Cloudflare address"]')).toBeVisible();
+    await expect(second.locator("[data-desync-cf-hint]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(second).toBeHidden();
+    const third = await openGroup(page, 2);
+    await expect(third.locator("[data-desync-cf-hint]")).toBeVisible();
+  });
+
+  test("the DoH hint is not shown when the group's own DNS is already DoH", async ({ page }) => {
+    await groupsPage(page, ["tunvless0", "tunvless0", "tunvless0"], TUNNELS);
+    await page.unroute("**/groups?with_rules=true");
+    const own = (server: string) => ({ tunnel: true, server });
+    await page.route("**/groups?with_rules=true", (route) =>
+      route.fulfill({
+        json: {
+          groups: [
+            {
+              ...groupBase,
+              id: "0a000010",
+              name: "G0",
+              interface: "tunvless0",
+              resolve: own("https://dns.example/dns-query"),
+            },
+            {
+              ...groupBase,
+              id: "0a000011",
+              name: "G1",
+              interface: "tunvless0",
+              resolve: own("9.9.9.9"),
+            },
+            {
+              ...groupBase,
+              id: "0a000012",
+              name: "G2",
+              interface: "tunvless0",
+              resolve: own("https://dns.example/dns-query, 9.9.9.9"),
+            },
+          ],
+        },
+      }),
+    );
+    await page.reload();
+    await expect(page.locator(".group")).toHaveCount(3);
+    const hint = (d: Awaited<ReturnType<typeof openGroup>>) => d.locator("[data-desync-doh-hint]");
+    const g0 = await openGroup(page, 0);
+    await expect(g0.locator("#gd-dns-server")).toHaveValue("https://dns.example/dns-query");
+    await expect(hint(g0)).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(g0).toBeHidden();
+    const g1 = await openGroup(page, 1);
+    await expect(g1.locator("#gd-dns-server")).toHaveValue("9.9.9.9");
+    await expect(hint(g1)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(g1).toBeHidden();
+    const g2 = await openGroup(page, 2);
+    await expect(g2.locator("#gd-dns-server")).toHaveValue(/9\.9\.9\.9/);
+    await expect(hint(g2)).toBeVisible();
+  });
+
+  test("an idle DoH default says so instead of the firmware line", async ({ page }) => {
+    await groupsPage(page, ["tunvless0", ["tunvless1", "tunvless0"]], TUNNELS);
+    await page.unroute("**/groups?with_rules=true");
+    const idle = { source: "desync-default", servers: [], health: {} };
+    await page.route("**/groups?with_rules=true", (route) =>
+      route.fulfill({
+        json: {
+          groups: [
+            {
+              ...groupBase,
+              id: "0a000010",
+              name: "G0",
+              interface: "tunvless0",
+              enable: false,
+              resolver: idle,
+            },
+            {
+              ...groupBase,
+              id: "0a000011",
+              name: "G1",
+              interface: ["tunvless1", "tunvless0"],
+              active: "tunvless0",
+              resolver: idle,
+            },
+          ],
+        },
+      }),
+    );
+    await page.reload();
+    await expect(page.locator(".group")).toHaveCount(2);
+    const line = "the DoH default is not in use right now — common upstream";
+    const g0 = await openGroup(page, 0);
+    await expect(g0.locator(".dns-effective")).toHaveText(line);
+    await page.keyboard.press("Escape");
+    await expect(g0).toBeHidden();
+    const g1 = await openGroup(page, 1);
+    await expect(g1.locator(".dns-effective")).toHaveText(line);
+  });
+
+  test("interface list hints a desync entry belongs last", async ({ page }) => {
+    await groupsPage(
+      page,
+      [
+        ["tunvless0", "tunvless1"],
+        ["tunvless1", "tunvless0"],
+        "tunvless0",
+        ["tunvless1", "tunvless0", "tunvless2"],
+      ],
+      TUNNELS,
+    );
+    const first = await openGroup(page, 0);
+    await expect(first.locator("[data-desync-order-hint]")).toContainText("Put it last");
+    await page.keyboard.press("Escape");
+    await expect(first).toBeHidden();
+    const second = await openGroup(page, 1);
+    await expect(second.locator("#gd-dns")).toBeVisible();
+    await expect(second.locator("[data-desync-order-hint]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(second).toBeHidden();
+    const third = await openGroup(page, 2);
+    await expect(third.locator("#gd-dns")).toBeVisible();
+    await expect(third.locator("[data-desync-order-hint]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(third).toBeHidden();
+    const fourth = await openGroup(page, 3);
+    await expect(fourth.locator("[data-desync-order-hint]")).toContainText("Put it last");
+  });
+
+  test("the hints speak Russian", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await groupsPage(page, [["tunvless0", "tunvless1"]], TUNNELS);
+    await page.getByRole("button", { name: "Настройки группы" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.locator("[data-desync-doh-hint]")).toContainText(
+      "DoH по умолчанию (https://1.1.1.1/dns-query, https://8.8.8.8/dns-query)",
+    );
+    await expect(dialog.locator("[data-desync-order-hint]")).toContainText("последним");
+    await expect(dialog.locator("[data-desync-cf-hint]")).toContainText("десинк-туннель");
+  });
+});

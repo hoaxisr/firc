@@ -11,6 +11,7 @@
   import { locale, t } from "../../../data/locale.svelte";
   import { policies } from "../../../data/policies.svelte";
   import { fetchResolvers, resolvers } from "../../../data/resolvers.svelte";
+  import { loadTunnelDevices, tunnelDevices } from "../../../data/tunnel-devices.svelte";
   import GroupIcon from "../components/GroupIcon.svelte";
   import IfacePicker from "../components/IfacePicker.svelte";
   import {
@@ -45,7 +46,9 @@
   import { listName } from "../list-name";
   import type { GroupLive } from "../live-state";
   import {
-    autoEffectiveServers,
+    autoEffectiveLine,
+    DESYNC_DOH,
+    desyncHintText,
     firmwareServersFor,
     isSavedAutoUnchanged,
     modeOf,
@@ -278,6 +281,7 @@
     fallbackOn = group?.resolve?.fallback !== false;
     serverErrorShown = serverError;
     void fetchResolvers();
+    void loadTunnelDevices();
     seededFor = key;
   });
 
@@ -290,14 +294,37 @@
   );
   let isSinkChoice = $derived(isSink(selectedInterface));
   let isDnsChoice = $derived(selectedInterface === DNS);
+  let desyncDevices = $derived(
+    new Set(tunnelDevices.list.filter((d) => d.desync).map((d) => d.device)),
+  );
+  let usesDesync = $derived(ifaceList(draft).some((id) => desyncDevices.has(id)));
+  let onDesync = $derived(desyncDevices.has(selectedInterface));
+  let ownDoh = $derived(
+    dnsMode === "own" &&
+      dnsServer
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .every((x) => x.startsWith("https://")) &&
+      dnsServer.trim() !== "",
+  );
+  let desyncNotLast = $derived(
+    ifaceList(draft)
+      .slice(0, -1)
+      .some((id) => desyncDevices.has(id)),
+  );
   let firmwareServers = $derived(firmwareServersFor(resolvers.list, selectedInterface));
   let isEditingSavedAuto = $derived(isSavedAutoUnchanged(group, mode, selectedInterface, dnsMode));
-  let autoServers = $derived(
-    autoEffectiveServers({
-      isEditingSavedAuto,
-      resolver: group?.resolver,
-      firmwareServers,
-    }),
+  let autoLine = $derived(
+    autoEffectiveLine(
+      {
+        isEditingSavedAuto,
+        resolver: group?.resolver,
+        firmwareServers,
+        desync: onDesync,
+      },
+      t,
+    ),
   );
   let serverCheck = $derived(
     isDnsChoice
@@ -480,7 +507,11 @@
         id="gd-dns-server"
         type="text"
         list="gd-dns-servers"
-        placeholder={dns ? "https://dns.comss.one/dns-query, 9.9.9.9" : "9.9.9.9, 1.1.1.1"}
+        placeholder={dns
+          ? "https://dns.comss.one/dns-query, 9.9.9.9"
+          : onDesync
+            ? DESYNC_DOH.join(", ")
+            : "9.9.9.9, 1.1.1.1"}
         bind:value={dnsServer}
         oninput={() => (serverErrorShown = null)}
         class:invalid={dnsServerHasError}
@@ -539,6 +570,13 @@
         <IfacePicker bind:value={draft.interface} {live} closed="chain" class="interface-select" />
       </div>
     </div>
+    {#if desyncNotLast}
+      <span class="dns-hint" data-desync-order-hint>
+        {t(
+          "A desync tunnel counts as up whenever it runs, so the interfaces after it are rarely used. Put it last",
+        )}
+      </span>
+    {/if}
 
     <div class="field">
       <span class="lbl">{t("Devices")}</span>
@@ -575,13 +613,12 @@
           {t("A blackhole group has no tunnel: its names go to the common upstream.")}
         </span>
       {:else if dnsMode === "auto"}
-        <span class="dns-effective">
-          {autoServers.length > 0
-            ? autoServers.join(", ")
-            : t("the firmware has no DNS for this interface — common upstream")}
-        </span>
+        <span class="dns-effective">{autoLine}</span>
       {:else if dnsMode === "own"}
         {@render serverField(false)}
+      {/if}
+      {#if usesDesync && !isDnsChoice && !isSinkChoice && !ownDoh}
+        <span class="dns-hint" data-desync-doh-hint>{desyncHintText(dnsMode, t)}</span>
       {/if}
     </div>
 
@@ -594,6 +631,11 @@
             "This group's web traffic to Cloudflare sites goes through one checked Cloudflare address.",
           )}</span
         >
+        {#if usesDesync}
+          <span class="dns-hint" data-desync-cf-hint>
+            {t("Ignored while the group goes through a desync tunnel")}
+          </span>
+        {/if}
       </div>
     {/if}
 

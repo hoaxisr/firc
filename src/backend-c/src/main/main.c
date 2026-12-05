@@ -205,9 +205,10 @@ static bool tunnel_down(void *ud, const char *iface)
 }
 
 static void ktcp_tunnels(const uint16_t ports[FIRC_KTCP_DEVICES],
-                         const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP], void *ud)
+                         const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
+                         const bool desync[FIRC_KTCP_DEVICES], void *ud)
 {
-    firc_app_set_tunnels(ud, ports, names);
+    firc_app_set_tunnels(ud, ports, names, desync);
 }
 
 static const firc_ktcp_image_t *ktcp_image(void *ud)
@@ -1680,9 +1681,7 @@ int main(int argc, char **argv)
             firc_config_clear(&cfg);
             return 1;
         }
-        const char *cache = getenv("FIRC_TUNNELS_CACHE_DIR");
-        d.tunsubs = firc_tunsubs_new(d.loop, cache != NULL && cache[0] != 0 ? cache : FIRC_TUNNELS_CACHE_DIR,
-                                     firc_tunrun_bodies_changed, d.tunrun);
+        d.tunsubs = firc_tunsubs_new(d.loop, firc_tunnels_cache_dir(), firc_tunrun_bodies_changed, d.tunrun);
         if (d.tunsubs == NULL) {
             FIRC_WARN("tunnels: subscriptions cannot be fetched (no worker thread); links still work");
         }

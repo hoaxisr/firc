@@ -90,6 +90,9 @@ firc_err_t firc_rtnl_gateway_for_iface2(firc_rtnl_t *r, int family, int ifindex,
    metric, each next hop of a multipath route too; *n counts them all, at most cap are written. */
 firc_err_t firc_rtnl_main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n);
 
+bool firc_rtnl_default_counts(uint8_t rtm_type, uint8_t protocol);
+firc_err_t firc_rtnl_main_routed_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n);
+
 /* Whether the interface carries IPv6: a usable global-scope address on it, or a v6 default through it. */
 firc_err_t firc_rtnl_iface_carries_v6(firc_rtnl_t *r, int ifindex, bool *carries);
 

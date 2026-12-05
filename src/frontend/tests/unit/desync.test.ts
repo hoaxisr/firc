@@ -1,0 +1,274 @@
+import assert from "node:assert";
+import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
+
+import ru from "../../src/locales/ru.json" with { type: "json" };
+import { rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
+import { uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
+import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
+
+installSvelteRunesMocks();
+const memory = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  value: {
+    getItem: (k: string) => (memory.has(k) ? memory.get(k)! : null),
+    setItem: (k: string, v: string) => void memory.set(k, String(v)),
+    removeItem: (k: string) => void memory.delete(k),
+    clear: () => memory.clear(),
+    key: (i: number) => Array.from(memory.keys())[i] ?? null,
+    get length() {
+      return memory.size;
+    },
+  },
+  configurable: true,
+  writable: true,
+});
+(globalThis as any).window = {
+  dispatchEvent: () => true,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+if (!("CustomEvent" in globalThis)) {
+  (globalThis as any).CustomEvent = class {
+    constructor(
+      public type: string,
+      public init?: unknown,
+    ) {}
+  };
+}
+const { TunnelsStore } = await import("../../src/modules/tunnels/tunnels.svelte.ts");
+const { defaultDesyncTunnel, defaultTunnel, normalizeTunnel } =
+  await import("../../src/modules/tunnels/tunnels-data.ts");
+const { loadTunnelDevices, tunnelDevices } = await import("../../src/data/tunnel-devices.svelte");
+
+const t = (key: string) => key;
+
+describe("desync tunnel data", () => {
+  it("strategyLabel(0) is none and strategyLabel(7) is Golden #7", () => {
+    assert.strictEqual(strategyLabel(0, t), "none");
+    assert.strictEqual(strategyLabel(7, t), "Golden #7");
+    assert.strictEqual(strategyLabel(45, t), "Golden #45");
+  });
+
+  it("strategyLabel goes through the translation for the none word and the Golden word", () => {
+    const tr = (key: string) =>
+      key === "none" ? "нет" : key === "Golden #{n}" ? "Golden №{n}" : key;
+    assert.strictEqual(strategyLabel(0, tr), "нет");
+    assert.strictEqual(strategyLabel(12, tr), "Golden №12");
+  });
+
+  it("labels quic and closed rows", () => {
+    const row = (extra: Record<string, unknown>) => ({
+      key: "a.example",
+      id: 9,
+      wins: 3,
+      losses: 1,
+      at: 1,
+      proto: "tcp" as const,
+      closed: false,
+      ...extra,
+    });
+    assert.strictEqual(rowVerdict(row({}), t), "Golden #9");
+    assert.strictEqual(rowVerdict(row({ proto: "quic" }), t), "QUIC #9");
+    assert.strictEqual(rowVerdict(row({ proto: "quic", id: 0 }), t), "none");
+    assert.strictEqual(rowVerdict(row({ id: 0 }), t), "none");
+    assert.strictEqual(rowVerdict(row({ wins: 0 }), t), "did not open");
+    assert.strictEqual(rowVerdict(row({ wins: 0, id: 0 }), t), "did not open");
+    assert.strictEqual(rowVerdict(row({ proto: "quic", wins: 0 }), t), "did not open");
+    assert.strictEqual(
+      rowVerdict(row({ proto: "quic", id: 0, wins: 0, losses: 25, closed: true }), t),
+      "closed, via TCP",
+    );
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    assert.strictEqual(rowVerdict(row({ proto: "quic", id: 4 }), tr), "QUIC №4");
+    assert.strictEqual(rowVerdict(row({ wins: 0 }), tr), "не открылся");
+    assert.strictEqual(
+      rowVerdict(row({ proto: "quic", id: 0, wins: 0, losses: 25, closed: true }), tr),
+      "закрыт, через TCP",
+    );
+  });
+
+  it("every desync word has a Russian text", () => {
+    for (const key of ["none", "Golden #{n}", "QUIC #{n}", "did not open", "closed, via TCP"]) {
+      assert.ok((ru as Record<string, string>)[key], key);
+    }
+  });
+
+  it("normalizeTunnel keeps desync and defaults it to false", () => {
+    assert.strictEqual(
+      normalizeTunnel({ id: "a", device: "tunvless0", desync: true }).desync,
+      true,
+    );
+    assert.strictEqual(normalizeTunnel({ id: "a", device: "tunvless0" }).desync, false);
+    assert.strictEqual(defaultTunnel([]).desync, false);
+  });
+
+  it("defaultDesyncTunnel is a desync tunnel with no sources and no inbounds on a free device", () => {
+    const first = defaultTunnel([]);
+    const d = defaultDesyncTunnel([first]);
+    assert.strictEqual(d.desync, true);
+    assert.deepStrictEqual(d.sources, []);
+    assert.deepStrictEqual(d.inbounds, []);
+    assert.strictEqual(d.id, "tunnel2");
+    assert.strictEqual(d.device, "tunvless1");
+    assert.strictEqual(d.enable, true);
+  });
+});
+
+describe("the uplink choices around a desync tunnel", () => {
+  const base = (id: string, device: string, extra: Record<string, unknown> = {}) =>
+    normalizeTunnel({ id, device, ...extra });
+
+  it("a desync tunnel is offered no tunnel: choice", () => {
+    const self = base("a", "tunvless0", { desync: true });
+    const other = base("b", "tunvless1");
+    const values = uplinkOptions(self, [self, other], [], t).map((o) => o.value);
+    assert.ok(values.includes("auto"));
+    assert.ok(!values.some((v) => v.startsWith("tunnel:")), values.join());
+  });
+
+  it("an ordinary tunnel is not offered a desync tunnel as its way out", () => {
+    const self = base("a", "tunvless0");
+    const desync = base("b", "tunvless1", { desync: true });
+    const plain = base("c", "tunvless2");
+    const values = uplinkOptions(self, [self, desync, plain], [], t).map((o) => o.value);
+    assert.ok(!values.includes("tunnel:b"));
+    assert.ok(values.includes("tunnel:c"));
+  });
+});
+
+describe("the tunnel devices keep the desync flag", () => {
+  const original = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = original;
+  });
+
+  it("keeps desync per device and reads a missing flag as false", async () => {
+    (globalThis as any).fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tunnels: [
+          { id: "a", device: "tunvless0", desync: true },
+          { id: "b", device: "tunvless1" },
+        ],
+      }),
+    });
+    await loadTunnelDevices();
+    assert.deepStrictEqual(tunnelDevices.list, [
+      { device: "tunvless0", desync: true },
+      { device: "tunvless1", desync: false },
+    ]);
+  });
+});
+
+describe("the desync memory in the store", () => {
+  const original = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = original;
+  });
+
+  const answer = (status: number, body: unknown) => async () =>
+    ({
+      ok: status >= 200 && status < 300,
+      status,
+      body: status === 204 ? null : true,
+      statusText: "x",
+      text: async () => JSON.stringify(body),
+      json: async () => {
+        if (status === 204) throw new SyntaxError("Unexpected end of JSON input");
+        return body;
+      },
+    }) as any;
+
+  it("loadDesync keeps the rows of the tunnel it asked for", async () => {
+    const rows = [{ key: "youtube.com", id: 7, wins: 3, losses: 1, at: 1790000000 }];
+    const asked: string[] = [];
+    (globalThis as any).fetch = async (input: string) => {
+      asked.push(String(input));
+      return answer(200, { keys: rows })();
+    };
+    const store = new TunnelsStore();
+    await store.loadDesync("tunnel1");
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.deepStrictEqual(store.desyncRows["tunnel2"], undefined);
+    assert.ok(asked[0].endsWith("/tunnels/tunnel1/desync"), asked[0]);
+  });
+
+  it("clearDesync empties the rows when the daemon answers 204", async () => {
+    (globalThis as any).fetch = answer(204, null);
+    const store = new TunnelsStore();
+    store.desyncRows["tunnel1"] = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    assert.strictEqual(await store.clearDesync("tunnel1"), true);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], []);
+  });
+
+  it("clearDesync keeps the rows when the tunnel is not live", async () => {
+    (globalThis as any).fetch = answer(503, { error: "the tunnel has no process to clear" });
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+  });
+
+  it("loadDesync starts no second request while one is pending", async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    (globalThis as any).fetch = async () => {
+      calls++;
+      await gate;
+      return answer(200, { keys: [] })();
+    };
+    const store = new TunnelsStore();
+    const first = store.loadDesync("tunnel1");
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(calls, 1);
+    release();
+    await first;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      return answer(200, { keys: [] })();
+    };
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(calls, 2);
+  });
+
+  it("a failed poll keeps the rows and marks them stale until the next success", async () => {
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    const store = new TunnelsStore();
+    (globalThis as any).fetch = answer(200, { keys: rows });
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(store.desyncStale["tunnel1"], false);
+    (globalThis as any).fetch = answer(500, { error: "x" });
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(store.desyncStale["tunnel1"], true);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    (globalThis as any).fetch = answer(200, { keys: rows });
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(store.desyncStale["tunnel1"], false);
+  });
+
+  it("a 404 or 409 poll empties the rows", async () => {
+    for (const status of [404, 409]) {
+      const store = new TunnelsStore();
+      store.desyncRows["tunnel1"] = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+      (globalThis as any).fetch = answer(status, { error: "x" });
+      await store.loadDesync("tunnel1");
+      assert.deepStrictEqual(store.desyncRows["tunnel1"], [], String(status));
+      assert.strictEqual(store.desyncStale["tunnel1"], true);
+    }
+  });
+
+  it("addDesyncTunnel adds a desync tunnel only after the list has loaded", async () => {
+    (globalThis as any).fetch = answer(200, { tunnels: [] });
+    const store = new TunnelsStore();
+    store.addDesyncTunnel();
+    assert.strictEqual(store.data.length, 0);
+    await store.load();
+    store.addDesyncTunnel();
+    assert.strictEqual(store.data.length, 1);
+    assert.strictEqual(store.data[0].desync, true);
+    assert.strictEqual(store.dirty, true);
+  });
+});

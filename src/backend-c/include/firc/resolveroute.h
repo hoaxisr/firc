@@ -17,6 +17,7 @@ typedef enum firc_resolve_source {
     FIRC_RESOLVE_SOURCE_NONE,
     FIRC_RESOLVE_SOURCE_GROUP,
     FIRC_RESOLVE_SOURCE_FIRMWARE,
+    FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT,
 } firc_resolve_source_t;
 
 const char *firc_resolve_source_name(firc_resolve_source_t s);
@@ -48,6 +49,7 @@ typedef struct firc_resolve_input {
     bool blackhole;
     bool v6_route;
     bool ktcp;
+    bool desync;
     const firc_resolver_addr_t *firmware;
     size_t n_firmware;
     uint16_t (*intern)(void *ud, const char *url);

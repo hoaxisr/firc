@@ -1,0 +1,19 @@
+#ifndef STEER_DSYHELLO_H
+#define STEER_DSYHELLO_H
+#include <stddef.h>
+#include <stdint.h>
+
+struct dsy_hello {
+    const uint8_t *b;
+    size_t n;
+    size_t end;
+    size_t host, host_end, sniext, extlen, mid;
+    int has_host;
+};
+
+int dsy_hello_parse(const uint8_t *b, size_t n, struct dsy_hello *h);
+int dsy_hello_parse_hs(const uint8_t *hs, size_t n, struct dsy_hello *out);
+int dsy_pos(const struct dsy_hello *h, const char *token, size_t *out);
+size_t dsy_cuts(const struct dsy_hello *h, const char *spec, size_t *cuts, size_t max);
+
+#endif

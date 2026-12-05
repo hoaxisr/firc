@@ -18,6 +18,7 @@ tunnels:
   interval: 60s
   silence: 20s
   failback: true
+  desync: false
   advanced:
     timeout: 8s
     insecure: false

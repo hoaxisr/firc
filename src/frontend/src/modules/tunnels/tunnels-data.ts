@@ -43,6 +43,7 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     interval: raw.interval ?? 60,
     silence: raw.silence ?? 20,
     failback: raw.failback ?? true,
+    desync: raw.desync ?? false,
     filter: raw.filter ?? "",
     order: [...(raw.order ?? [])],
     exclude: [...(raw.exclude ?? [])],
@@ -82,6 +83,14 @@ export function freeId(tunnels: { id: string }[]): string {
 
 export function defaultTunnel(existing: Tunnel[]): Tunnel {
   return normalizeTunnel({ id: freeId(existing), device: freeDevice(existing) });
+}
+
+export function defaultDesyncTunnel(existing: Tunnel[]): Tunnel {
+  return normalizeTunnel({
+    id: freeId(existing),
+    device: freeDevice(existing),
+    desync: true,
+  });
 }
 
 export function savedNotApplied(error: unknown): boolean {

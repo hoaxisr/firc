@@ -76,7 +76,7 @@ typedef char vnet_hdr_size_check[sizeof(struct vnet_hdr) == VNET_HDR_LEN ? 1 : -
 static int g_open_errno;
 static int g_open_stage;      /* 1 — the TUN clone device did not open, 2 — TUNSETIFF failed,
                                  3 — the kernel created the device under another name */
-static char g_open_got[IFNAMSIZ];   /* the name the kernel returned, for stage 3 */
+static char g_open_got[IFNAMSIZ];   /* the name the kernel returned when it renamed the device */
 
 static int queue_open(const char *name, short flags) {
     int fd = open(TUN_DEV, O_RDWR);
@@ -799,7 +799,7 @@ void tun_gro_push(const struct tun_dev *d, struct tun_gro *g, unsigned char *pkt
  * its data, by which the client finds which of its connections was refused. */
 size_t icmp_unreach_build(unsigned char *out, size_t cap,
                           const unsigned char *orig, size_t orig_n) {
-    if (orig_n < 20) return 0;
+    if (orig_n < 20 || (orig[0] >> 4) != 4) return 0;
     size_t ihl = (size_t)(orig[0] & 0x0F) * 4;
     if (ihl < 20 || ihl > orig_n) return 0;
     size_t quote = ihl + 8 > orig_n ? orig_n : ihl + 8;   /* header + 8 bytes of data */
@@ -827,6 +827,79 @@ size_t icmp_unreach_build(unsigned char *out, size_t cap,
     out[22] = (unsigned char)(ic >> 8);
     out[23] = (unsigned char)ic;
     return total;
+}
+
+size_t icmp_unreach_from_key(uint8_t *out, size_t cap, const struct flow_key *k, size_t udp_len) {
+    if (k->v6 || udp_len < 8 || udp_len > 65535 - 20) return 0;
+    unsigned char q[28];
+    memset(q, 0, sizeof q);
+    q[0] = 0x45;
+    q[2] = (unsigned char)((20 + udp_len) >> 8);
+    q[3] = (unsigned char)(20 + udp_len);
+    q[8] = 64;
+    q[9] = 17;
+    memcpy(q + 12, k->src.b, 4);
+    memcpy(q + 16, k->dst.b, 4);
+    uint16_t c = csum_fin(csum_add(q, 20, 0));
+    q[10] = (unsigned char)(c >> 8);
+    q[11] = (unsigned char)c;
+    q[20] = (unsigned char)(k->sport >> 8);
+    q[21] = (unsigned char)k->sport;
+    q[22] = (unsigned char)(k->dport >> 8);
+    q[23] = (unsigned char)k->dport;
+    q[24] = (unsigned char)(udp_len >> 8);
+    q[25] = (unsigned char)udp_len;
+    return icmp_unreach_build(out, cap, q, sizeof q);
+}
+
+static int ip6_v4mapped(const uint8_t *a) {
+    static const uint8_t pre[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return memcmp(a, pre, sizeof pre) == 0;
+}
+
+static int ip6_unspecified(const uint8_t *a) {
+    static const uint8_t zero[16];
+    return memcmp(a, zero, sizeof zero) == 0;
+}
+
+static void ip6_hdr(unsigned char *out, size_t plen, unsigned char nh,
+                    const unsigned char src[16], const unsigned char dst[16]);
+static uint32_t pseudo6_sum(const unsigned char src[16], const unsigned char dst[16],
+                            size_t len, unsigned char nh);
+
+int icmp6_unreach_ok(const uint8_t *orig, size_t orig_n) {
+    if (orig_n < 40 || (orig[0] >> 4) != 6) return 0;
+    const uint8_t *src = orig + 8, *dst = orig + 24;
+    return !(dst[0] == 0xff || src[0] == 0xff || ip6_unspecified(src) || ip6_v4mapped(src) || ip6_v4mapped(dst));
+}
+
+size_t icmp6_unreach_build(uint8_t *out, size_t cap, const uint8_t *orig, size_t orig_n) {
+    if (!icmp6_unreach_ok(orig, orig_n)) return 0;
+    const uint8_t *src = orig + 8, *dst = orig + 24;
+    size_t quote = orig_n > 1280 - 48 ? 1280 - 48 : orig_n;
+    size_t total = 48 + quote;
+    if (cap < total) return 0;
+    ip6_hdr(out, 8 + quote, 58, dst, src);
+    out[40] = 1;
+    out[41] = 4;
+    memset(out + 42, 0, 6);
+    memcpy(out + 48, orig, quote);
+    uint16_t ck = csum_fin(csum_add(out + 40, 8 + quote, pseudo6_sum(dst, src, 8 + quote, 58)));
+    out[42] = (uint8_t)(ck >> 8);
+    out[43] = (uint8_t)ck;
+    return total;
+}
+
+int icmp6_rate_take(struct icmp6_rate *r, uint64_t now_ns) {
+    const uint64_t cost = 10000000ull, cap = 50 * cost;
+    if (now_ns > r->last_ns) {
+        uint64_t add = now_ns - r->last_ns;
+        r->credit_ns = add >= cap - r->credit_ns ? cap : r->credit_ns + add;
+        r->last_ns = now_ns;
+    }
+    if (r->credit_ns < cost) return 0;
+    r->credit_ns -= cost;
+    return 1;
 }
 
 size_t tcp_build(unsigned char *out, size_t cap,

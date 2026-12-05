@@ -1,12 +1,16 @@
 #include "firc/tunrun.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "firc/events.h"
 #include "firc/logrep.h"
@@ -133,6 +137,7 @@ struct firc_tunrun {
     firc_tunrun_ktcp_t k;
     uint16_t ports[FIRC_KTCP_DEVICES];
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
+    bool desync[FIRC_KTCP_DEVICES];
     uint8_t drifts[FIRC_KTCP_DEVICES];
     uint64_t kb_rx[FIRC_KTCP_DEVICES], kb_tx[FIRC_KTCP_DEVICES];
     bool ktcp_unusable;
@@ -343,7 +348,7 @@ static int ktcp_dev(const firc_tunnel_t *tun)
 static void publish(const firc_tunrun_t *t)
 {
     if (t->has_k && t->k.tunnels != NULL) {
-        t->k.tunnels(t->ports, (const char(*)[FIRC_KTCP_NAME_CAP])t->names, t->k.ud);
+        t->k.tunnels(t->ports, (const char(*)[FIRC_KTCP_NAME_CAP])t->names, t->desync, t->k.ud);
     }
 }
 
@@ -720,6 +725,45 @@ static void inbound_event(firc_tunrun_t *t, const firc_tun_state_t *st, const fi
     set_ib(s, ev->istate, ev->why);
 }
 
+static char *(*g_indextoname)(unsigned index, char *name) = if_indextoname;
+static bool own_device(const firc_tunrun_t *t, const char *iface);
+
+static void send_epoch(firc_tunrun_t *t, const firc_tunnel_t *tun)
+{
+    char name[IF_NAMESIZE] = {0};
+    const char *token = NULL;
+    if (tun->uplink == FIRC_UPLINK_AUTO) {
+        int oifs[GUARD_OIFS];
+        size_t n = 0;
+        if (firc_rtnl_main_routed_defaults(t->r, oifs, GUARD_OIFS, &n) != FIRC_OK) {
+            n = 0;
+        }
+        for (size_t i = 0; i < n && i < GUARD_OIFS && token == NULL; i++) {
+            if (oifs[i] > 0 && g_indextoname((unsigned)oifs[i], name) != NULL && !own_device(t, name)) {
+                token = name;
+            }
+        }
+    } else {
+        token = firc_tunnet_uplink_device(tun, &t->cur);
+    }
+    if (token != NULL &&
+        firc_tunsup_command(t->sup, tun->id, FIRC_TUN_CMD_EPOCH, token, strnlen(token, IF_NAMESIZE), NULL, 0) == FIRC_OK) {
+        firc_log_from(FIRC_LOG_DEBUG, tun->device, "desync epoch sent: tunnel %s, route token %s", tun->id, token);
+    }
+}
+
+static void settled(void *ud)
+{
+    firc_tunrun_t *t = ud;
+    FIRC_DEBUG("network change settled");
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (tun->desync && firc_tunsup_ready(t->sup, tun->id)) {
+            send_epoch(t, tun);
+        }
+    }
+}
+
 static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
 {
     firc_tunrun_t *t = ud;
@@ -743,6 +787,9 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     inbound_event(t, st, ev);
     if (ev == NULL || ev->kind != FIRC_TEV_READY) {
         return;
+    }
+    if (at >= 0 && t->cur.t[at].desync) {
+        send_epoch(t, &t->cur.t[at]);
     }
     for (size_t i = 0; i < t->cur.n; i++) {
         if (t->cur.t[i].uplink == FIRC_UPLINK_TUNNEL && strcmp(t->cur.t[i].uplink_ref, st->id) == 0) {
@@ -854,6 +901,10 @@ static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
 {
     (void)pid;
     firc_tunrun_t *t = ud;
+    ssize_t c = find(&t->cur, id);
+    if (c < 0 || !t->cur.t[c].desync) {
+        firc_tunsubs_sweep(t->subs, &t->cur);
+    }
     ssize_t d = find_drain(t, id);
     if (d >= 0 && !firc_tunsup_holds(t->sup, id, t->drains[d].u.mark)) {
         release(t, (size_t)d);
@@ -1290,6 +1341,7 @@ firc_tunrun_t *firc_tunrun_new(firc_loop_t *loop, firc_rtnl_t *r, uint32_t start
     }
     firc_tunsup_set_on_reap(t->sup, on_reap, t);
     firc_tunsup_set_gate(t->sup, gate, t);
+    firc_tunsup_set_on_settle(t->sup, settled, t);
     if (firc_loop_add_timer(loop, WATCH_MS, WATCH_MS, on_watch, t, &t->watch_timer) != FIRC_OK) {
         t->watch_timer = 0;
         FIRC_WARN("tunnels: a tunnel with no working node will not be reported");
@@ -1503,7 +1555,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
             prune(&t->ext[i].acts, &t->sent[i]);
             prune(&t->ext[i].v6s, &t->sent[i]);
         }
-        if (tun->enable && t->sent[i].n == 0) {
+        if (tun->enable && !tun->desync && t->sent[i].n == 0) {
             if (!t->waiting[i]) {
                 firc_log_from(FIRC_LOG_INFO, tun->device, "no nodes to use yet");
                 t->waiting[i] = true;
@@ -1556,8 +1608,16 @@ static void sync_tunnels(firc_tunrun_t *t)
 {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     firc_tunnels_names(&t->cur, names);
-    bool changed = memcmp(names, t->names, sizeof names) != 0;
+    bool desync[FIRC_KTCP_DEVICES] = {false};
+    for (size_t i = 0; i < t->cur.n; i++) {
+        int n = firc_tunnel_index(&t->cur.t[i]);
+        if (n >= 0 && n < FIRC_KTCP_DEVICES) {
+            desync[n] = t->cur.t[i].desync;
+        }
+    }
+    bool changed = memcmp(names, t->names, sizeof names) != 0 || memcmp(desync, t->desync, sizeof desync) != 0;
     memcpy(t->names, names, sizeof names);
+    memcpy(t->desync, desync, sizeof desync);
     for (int dev = 0; dev < FIRC_KTCP_DEVICES; dev++) {
         bool kept = false;
         for (size_t i = 0; i < t->cur.n && t->ports[dev] != 0 && !kept; i++) {
@@ -2055,6 +2115,31 @@ firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id)
     return err == FIRC_ERR_NOENT ? FIRC_ERR_STATE : err;
 }
 
+size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap)
+{
+    return firc_tunsup_desync_snapshot(t->sup, id, out, cap, (int64_t)time(NULL));
+}
+
+size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id)
+{
+    return firc_tunsup_desync_count(t->sup, id);
+}
+
+firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
+{
+    if (t->stopped || find(&t->cur, id) < 0) {
+        return FIRC_ERR_NOENT;
+    }
+    if (firc_tunsup_has_child(t->sup, id)) {
+        return firc_tunsup_command(t->sup, id, FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0);
+    }
+    char mem[PATH_MAX];
+    if (!firc_tunnel_desync_path(id, mem, sizeof mem) || (unlink(mem) != 0 && errno != ENOENT)) {
+        return FIRC_ERR_SYS;
+    }
+    return FIRC_OK;
+}
+
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t)
 {
     return firc_tunsup_start_seq(t->sup);
@@ -2350,4 +2435,9 @@ bool firc_tunrun_ktcp_bytes(const firc_tunrun_t *t, const char *device, uint64_t
 void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, uint32_t rx, uint32_t tx)
 {
     add_bytes(t, configured_index(t, device), rx, tx);
+}
+
+void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name))
+{
+    g_indextoname = fn != NULL ? fn : if_indextoname;
 }

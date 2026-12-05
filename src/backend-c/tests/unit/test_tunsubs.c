@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -901,6 +902,141 @@ TEST the_sweep_removes_only_unused_cache_files(void)
     PASS();
 }
 
+#define DESYNC_TUN(id, dev) "  - id: " id "\n    device: tunvless" dev "\n    desync: true\n"
+
+TEST sweep_keeps_configured_desync_file(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    char keep[160];
+    snprintf(keep, sizeof keep, "%s/d.desync", f.cache);
+    ASSERT(write_padded(keep, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(0, access(keep, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_orphan_desync_file(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    char gone[160], other[160];
+    snprintf(gone, sizeof gone, "%s/gone.desync", f.cache);
+    snprintf(other, sizeof other, "%s/d.desync.bak", f.cache);
+    ASSERT(write_padded(gone, 40));
+    ASSERT(write_padded(other, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(gone, F_OK));
+    ASSERT_EQ(0, access(other, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_a_desync_file_of_a_nodes_tunnel(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s")));
+    char file[160];
+    snprintf(file, sizeof file, "%s/t0.desync", f.cache);
+    ASSERT(write_padded(file, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(file, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_desync_tmp(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    char t1[160], t2[160], t3[160];
+    snprintf(t1, sizeof t1, "%s/d.desync.tmp.notapid.1", f.cache);
+    snprintf(t2, sizeof t2, "%s/gone.desync.tmp.", f.cache);
+    snprintf(t3, sizeof t3, "%s/d.desync.tmp.0.1", f.cache);
+    ASSERT(write_padded(t1, 40));
+    ASSERT(write_padded(t2, 40));
+    ASSERT(write_padded(t3, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(t1, F_OK));
+    ASSERT_EQ(-1, access(t2, F_OK));
+    ASSERT_EQ(-1, access(t3, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_tmp_of_a_group_or_wrapped_pid(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    char neg[160], wrap[160];
+    snprintf(neg, sizeof neg, "%s/d.desync.tmp.-%ld.1", f.cache, (long)getpgrp());
+    snprintf(wrap, sizeof wrap, "%s/d.desync.tmp.4294967297.1", f.cache);
+    ASSERT(write_padded(neg, 40));
+    ASSERT(write_padded(wrap, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(neg, F_OK));
+    ASSERT_EQ(-1, access(wrap, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_keeps_tmp_of_live_pid(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    char live[160];
+    snprintf(live, sizeof live, "%s/d.desync.tmp.%ld.77", f.cache, (long)getpid());
+    ASSERT(write_padded(live, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(0, access(live, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_tmp_of_dead_pid(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "0")));
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (child == 0) {
+        _exit(0);
+    }
+    ASSERT_EQ(child, waitpid(child, NULL, 0));
+    char dead[160];
+    snprintf(dead, sizeof dead, "%s/d.desync.tmp.%ld.77", f.cache, (long)child);
+    ASSERT(write_padded(dead, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(dead, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST the_sweep_keeps_subscription_caches_beside_desync_files(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") DESYNC_TUN("d", "1")));
+    char kept1[160], keep[160];
+    ASSERT(cache_path(&f, URL, "auto", kept1, sizeof kept1));
+    snprintf(keep, sizeof keep, "%s/d.desync", f.cache);
+    ASSERT(write_padded(kept1, strlen(BODY_AB)));
+    ASSERT(write_padded(keep, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(0, access(kept1, F_OK));
+    ASSERT_EQ(0, access(keep, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: a disabled tunnel's body dropped from memory, fetched, handed to the running build, or held under another uplink */
 TEST a_disabled_tunnel_keeps_its_body_unfetched_for_display(void)
 {
@@ -1568,6 +1704,14 @@ SUITE(tunsubs)
     RUN_TEST(an_open_cache_dir_is_made_private);
     RUN_TEST(a_symlinked_cache_file_is_refused);
     RUN_TEST(the_sweep_removes_only_unused_cache_files);
+    RUN_TEST(sweep_keeps_configured_desync_file);
+    RUN_TEST(sweep_removes_orphan_desync_file);
+    RUN_TEST(sweep_removes_a_desync_file_of_a_nodes_tunnel);
+    RUN_TEST(sweep_removes_desync_tmp);
+    RUN_TEST(sweep_removes_tmp_of_a_group_or_wrapped_pid);
+    RUN_TEST(sweep_keeps_tmp_of_live_pid);
+    RUN_TEST(sweep_removes_tmp_of_dead_pid);
+    RUN_TEST(the_sweep_keeps_subscription_caches_beside_desync_files);
     RUN_TEST(one_mark_fetches_once_for_two_tunnels);
     RUN_TEST(a_disabled_tunnel_keeps_its_body_unfetched_for_display);
     RUN_TEST(the_shortest_interval_wins_and_zero_is_by_hand);

@@ -183,7 +183,8 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddStringToObject(o, "by", t->by) != NULL &&
          cJSON_AddNumberToObject(o, "interval", t->interval_s) != NULL &&
          cJSON_AddNumberToObject(o, "silence", t->silence_s) != NULL &&
-         cJSON_AddBoolToObject(o, "failback", t->failback) != NULL;
+         cJSON_AddBoolToObject(o, "failback", t->failback) != NULL &&
+         cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
     if (ok) {
         ok = put_item(o, "advanced", adv);
         adv = NULL;
@@ -472,7 +473,7 @@ typedef struct {
 static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
     {"sources", T_ARR}, {"filter", T_STR},  {"order", T_ARR},    {"exclude", T_ARR},
-    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL},
+    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
 };
 static const jkey_t INBOUND_KEYS[] = {
@@ -1152,6 +1153,9 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
          cJSON_AddStringToObject(o, "device", t->device) != NULL && cJSON_AddBoolToObject(o, "enable", t->enable) != NULL &&
          cJSON_AddStringToObject(o, "status", status_name(st->status)) != NULL &&
          cJSON_AddStringToObject(o, "why", st->why) != NULL && put_router(o, ctx, t);
+    if (ok && t->desync) {
+        ok = cJSON_AddNumberToObject(o, "desyncKeys", (double)firc_tunrun_desync_count(ctx->run, t->id)) != NULL;
+    }
     if (ok) {
         ok = put_item(o, "active", active);
         active = NULL;
@@ -1217,6 +1221,97 @@ static void handle_state(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     firc_http_res_write_json(res, 200, o);
 }
 
+static bool refuse_desync(firc_http_res_t *res, const firc_tunnel_t *t)
+{
+    if (t == NULL || !t->desync) {
+        return false;
+    }
+    firc_http_res_write_error(res, 409, "a desync tunnel has no nodes");
+    return true;
+}
+
+static const firc_tunnel_t *desync_target(firc_tunnels_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res)
+{
+    if (!require_run(ctx, res)) {
+        return NULL;
+    }
+    const firc_tunnel_t *saved = saved_tunnel(ctx, firc_http_req_param(req, "id"));
+    if (saved == NULL) {
+        firc_http_res_write_error(res, 404, "no tunnel with this id");
+        return NULL;
+    }
+    if (!saved->desync) {
+        firc_http_res_write_error(res, 409, "not a desync tunnel");
+        return NULL;
+    }
+    return saved;
+}
+
+static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    const firc_tunnel_t *t = desync_target(ctx, req, res);
+    if (t == NULL) {
+        return;
+    }
+    firc_dsy_entry_t rows[FIRC_TUN_DSY_KEEP];
+    size_t n = firc_tunrun_desync_snapshot(ctx->run, t->id, rows, FIRC_TUN_DSY_KEEP);
+    cJSON *o = cJSON_CreateObject();
+    cJSON *a = cJSON_CreateArray();
+    bool ok = o != NULL && a != NULL;
+    for (size_t i = 0; ok && i < n; i++) {
+        cJSON *e = cJSON_CreateObject();
+        ok = e != NULL && cJSON_AddStringToObject(e, "key", rows[i].key) != NULL &&
+             cJSON_AddNumberToObject(e, "id", rows[i].id) != NULL &&
+             cJSON_AddNumberToObject(e, "wins", (double)rows[i].wins) != NULL &&
+             cJSON_AddNumberToObject(e, "losses", (double)rows[i].losses) != NULL &&
+             cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&
+             cJSON_AddStringToObject(e, "proto", rows[i].quic ? "quic" : "tcp") != NULL &&
+             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && cJSON_AddItemToArray(a, e);
+        if (!ok) {
+            cJSON_Delete(e);
+        }
+    }
+    if (ok) {
+        ok = put_item(o, "keys", a);
+        a = NULL;
+    }
+    cJSON_Delete(a);
+    if (!ok) {
+        cJSON_Delete(o);
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    firc_http_res_write_json(res, 200, o);
+}
+
+static void handle_desync_clear(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    const firc_tunnel_t *t = desync_target(ctx, req, res);
+    if (t == NULL) {
+        return;
+    }
+    firc_err_t rc = firc_tunrun_desync_clear(ctx->run, t->id);
+    if (rc == FIRC_ERR_STATE) {
+        firc_http_res_write_error(res, 503, "the tunnel is starting or stopping, try again");
+        return;
+    }
+    if (rc == FIRC_ERR_NOENT) {
+        firc_http_res_write_error(res, 503, "the tunnel is not running yet, try again");
+        return;
+    }
+    if (rc == FIRC_ERR_SYS) {
+        firc_http_res_write_error(res, 500, "the memory file cannot be removed");
+        return;
+    }
+    if (rc != FIRC_OK) {
+        firc_http_res_write_error(res, 500, "the clear could not be sent to the tunnel");
+        return;
+    }
+    firc_http_res_write(res, 204, NULL, NULL, 0);
+}
+
 static void handle_refresh(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -1224,8 +1319,12 @@ static void handle_refresh(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         return;
     }
     const char *id = firc_http_req_param(req, "id");
-    if (saved_tunnel(ctx, id) == NULL) {
+    const firc_tunnel_t *saved = saved_tunnel(ctx, id);
+    if (saved == NULL) {
         firc_http_res_write_error(res, 404, "no tunnel with this id");
+        return;
+    }
+    if (refuse_desync(res, saved)) {
         return;
     }
     bool queued = ctx->subs != NULL && firc_tunsubs_refresh(ctx->subs, id) == FIRC_OK;
@@ -1444,6 +1543,10 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         return;
     }
     const firc_tunnel_t *t = &set.t[at];
+    if (refuse_desync(res, t)) {
+        firc_tunnels_free(&set);
+        return;
+    }
     const firc_tunnel_t *saved = saved_tunnel(ctx, t->id);
     firc_tun_body_t *b = t->n_src > 0 ? calloc(t->n_src, sizeof *b) : NULL;
     if (t->n_src > 0 && b == NULL) {
@@ -1727,7 +1830,7 @@ static void handle_probe(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     }
     firc_tunnels_t set = {0};
     const firc_tunnel_t *t = NULL;
-    bool ok = probe_target(ctx, body, res, &set, &t);
+    bool ok = probe_target(ctx, body, res, &set, &t) && !refuse_desync(res, t);
     if (ok) {
         uint32_t mark = 0;
         if (!usable_mark(ctx, t, &mark)) {
@@ -1908,6 +2011,9 @@ static void handle_speed_start(firc_http_req_t *req, firc_http_res_t *res, void 
     if (!cJSON_IsString(id) || !cJSON_IsString(key) || strlen(key->valuestring) >= sizeof ((firc_st_result_t *)NULL)->key) {
         status = 400;
         why = "id and key must be strings, the key at most 191 bytes";
+    } else if (refuse_desync(res, saved_tunnel(ctx, id->valuestring))) {
+        cJSON_Delete(body);
+        return;
     } else if (firc_speedtest_phase(st, &tunnel, &running) != FIRC_ST_IDLE) {
         status = 409;
         why = "a speed test is already running";
@@ -2006,6 +2112,8 @@ void firc_tunnels_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx)
     must_route(h, "DELETE", "/api/v1/tunnels/speedtest", handle_speed_cancel, ctx);
     must_route(h, "POST", "/api/v1/tunnels/{id}/refresh", handle_refresh, ctx);
     must_route(h, "POST", "/api/v1/tunnels/{id}/restart", handle_restart, ctx);
+    must_route(h, "GET", "/api/v1/tunnels/{id}/desync", handle_desync_snapshot, ctx);
+    must_route(h, "POST", "/api/v1/tunnels/{id}/desync/clear", handle_desync_clear, ctx);
 }
 
 void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx)

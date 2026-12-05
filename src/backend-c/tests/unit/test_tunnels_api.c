@@ -342,6 +342,7 @@ static void teardown(void *ud)
         g_wake_dir[0] = 0;
     }
     setenv("FAKE_MODE", "ok", 1);
+    unsetenv("FAKE_EVENTS");
     if (g_rt.open) {
         close(g_rt.p[0]);
         close(g_rt.p[1]);
@@ -546,12 +547,12 @@ TEST get_answers_every_tunnel_in_the_agreed_shape(void)
                      "{\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
                      "\"interval\":3600}],"
                      "\"filter\":\"^(A|B)$\",\"order\":[\"0000000b:B\"],\"exclude\":[\"0000000b:C\"],\"inbounds\":[],"
-                     "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,"
+                     "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,\"desync\":false,"
                      "\"advanced\":{\"timeout\":5,\"insecure\":true,\"ca\":\"/etc/ca.pem\",\"fingerprint\":\"\",\"kernelTcp\":false}},"
                      "{\"id\":\"b\",\"device\":\"tunvless1\",\"description\":\"\",\"enable\":false,\"routerPolicies\":false,"
                      "\"uplink\":{\"kind\":\"iface\",\"ref\":\"eth9\"},\"sources\":[],"
                      "\"filter\":\"\",\"order\":[],\"exclude\":[],\"inbounds\":[],"
-                     "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,"
+                     "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,\"desync\":false,"
                      "\"advanced\":{\"timeout\":8,\"insecure\":false,\"ca\":\"\",\"fingerprint\":\"\",\"kernelTcp\":false}}]}"));
     cJSON_Delete(ans);
     PASS();
@@ -1488,7 +1489,345 @@ TEST put_failback_round_trips_and_must_be_a_bool(void)
     PASS();
 }
 
-/* catches: a fingerprint dropped on the way from a PUT to the file, or missing from the GET answer */
+#define DESYNC_PUT "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"enable\":false,\"desync\":true}]}"
+
+TEST put_desync_tunnel_roundtrips(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", DESYNC_PUT, &ans));
+    ASSERT(cJSON_IsTrue(at(tunnel_named(ans, "d"), "desync")));
+    cJSON_Delete(ans);
+    firc_tunnels_t saved = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
+    ASSERT(saved.t[0].desync);
+    firc_tunnels_free(&saved);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT(cJSON_IsTrue(at(tunnel_named(ans, "d"), "desync")));
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, put_field_error("{\"id\":\"e\",\"device\":\"tunvless1\",\"enable\":false,\"desync\":\"true\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be true or false\",\"field\":\"desync\",\"tunnel\":\"e\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST put_desync_with_sources_400(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"enable\":false,\"desync\":true,"
+                                   "\"sources\":[{\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}",
+                                   &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no sources\",\"field\":\"sources\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    PASS();
+}
+
+TEST probe_on_desync_409(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", DESYNC_PUT, NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/probe", "{\"id\":\"d\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no nodes\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/probe",
+                            "{\"tunnel\":{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no nodes\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST speedtest_on_desync_409(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", DESYNC_PUT, NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/speedtest", "{\"id\":\"d\",\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no nodes\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST refresh_on_desync_409(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", DESYNC_PUT, NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/d/refresh", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no nodes\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST preview_on_desync_409(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/preview",
+                            "{\"tunnel\":{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a desync tunnel has no nodes\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+#define DSY_LIVE "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n  - id: a\n    device: tunvless1\n    sources:\n      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+#define DSY_EVENTS                                                                                      \
+    "{\"type\":\"dsy\",\"key\":\"one.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000001,\"keys\":40}\n" \
+    "{\"type\":\"dsy\",\"key\":\"two.example\",\"id\":45,\"wins\":9,\"losses\":0,\"at\":1700000002,\"keys\":41}"
+
+static bool wait_desync_keys(const char *id, int want, int ms)
+{
+    int64_t end = now_ms() + ms;
+    while (now_ms() < end) {
+        cJSON *ans = NULL;
+        call_api("GET", "/api/v1/tunnels/state", NULL, &ans);
+        const cJSON *t = tunnel_named(ans, id);
+        const cJSON *k = t != NULL ? at(t, "desyncKeys") : NULL;
+        bool hit = cJSON_IsNumber(k) && (int)k->valuedouble == want;
+        cJSON_Delete(ans);
+        if (hit) {
+            return true;
+        }
+        sleep_ms(30);
+    }
+    return false;
+}
+
+static void start_live_desync(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_EVENTS", DSY_EVENTS, 1);
+}
+
+static firc_err_t g_clear_err = FIRC_OK;
+
+firc_err_t __real_firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
+firc_err_t __wrap_firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
+
+firc_err_t __wrap_firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
+{
+    return g_clear_err != FIRC_OK ? g_clear_err : __real_firc_tunrun_desync_clear(t, id);
+}
+
+TEST desync_snapshot_200(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(ans, "{\"keys\":[{\"key\":\"two.example\",\"id\":45,\"wins\":9,\"losses\":0,\"at\":1700000002,"
+                          "\"proto\":\"tcp\",\"closed\":false},"
+                          "{\"key\":\"one.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000001,"
+                          "\"proto\":\"tcp\",\"closed\":false}]}"));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+TEST snapshot_carries_proto_and_closed(void)
+{
+    long fresh = (long)time(NULL) - 60;
+    char ev[1024];
+    snprintf(ev, sizeof ev,
+             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":4,\"wins\":2,\"losses\":1,\"at\":1700000001,\"keys\":3}\n"
+             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\","
+             "\"closed\":true,\"keys\":3}\n"
+             "{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\","
+             "\"closed\":true,\"keys\":4}\n"
+             "{\"type\":\"dsy\",\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\","
+             "\"keys\":77}",
+             fresh);
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_EVENTS", ev, 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 77, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    char want[1024];
+    snprintf(want, sizeof want,
+             "{\"keys\":["
+             "{\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\",\"closed\":false},"
+             "{\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\",\"closed\":true},"
+             "{\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\",\"closed\":false},"
+             "{\"key\":\"q.example\",\"id\":4,\"wins\":2,\"losses\":1,\"at\":1700000001,\"proto\":\"tcp\",\"closed\":false}]}",
+             fresh);
+    ASSERT(same_json(ans, want));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+TEST desync_snapshot_empty_when_not_live(void)
+{
+    ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(ans, "{\"keys\":[]}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST desync_snapshot_404(void)
+{
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(404, call_api("GET", "/api/v1/tunnels/zz/desync", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"no tunnel with this id\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST desync_snapshot_409_nodes_tunnel(void)
+{
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("GET", "/api/v1/tunnels/a/desync", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"not a desync tunnel\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST clear_route_204_sends_clear(void)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunwake_XXXXXX");
+    ASSERT(mkdtemp(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    char in_d[128], in_a[128];
+    snprintf(in_d, sizeof in_d, "%s/tunvless0", g_wake_dir);
+    snprintf(in_a, sizeof in_a, "%s/tunvless1", g_wake_dir);
+    ASSERT_EQ(0, lines_of(in_d, "clear"));
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    int64_t end = now_ms() + 3000;
+    while (lines_of(in_d, "clear") < 1 && now_ms() < end) {
+        sleep_ms(20);
+    }
+    ASSERT_EQ(1, lines_of(in_d, "clear"));
+    ASSERT_EQ(0, lines_of(in_a, "clear"));
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+TEST clear_route_without_a_process_removes_the_file(void)
+{
+    hx_t *h = hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0);
+    ASSERT(h != NULL);
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    char mem[160], other[160];
+    snprintf(mem, sizeof mem, "%s/d.desync", h->cache);
+    snprintf(other, sizeof other, "%s/e.desync", h->cache);
+    write_file(mem, "DSYM");
+    write_file(other, "DSYM");
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    ASSERT_EQ(-1, access(mem, F_OK));
+    ASSERT_EQ(0, access(other, F_OK));
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    PASS();
+}
+
+TEST clear_route_503_while_starting(void)
+{
+    setenv("FAKE_MODE", "noread", 1);
+    hx_t *h = hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n", 0);
+    ASSERT(h != NULL);
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    char mem[160];
+    snprintf(mem, sizeof mem, "%s/d.desync", h->cache);
+    write_file(mem, "DSYM");
+    ASSERT(wait_for_status("d", "starting", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(503, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel is starting or stopping, try again\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(0, access(mem, F_OK));
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    PASS();
+}
+
+TEST clear_route_500_when_the_file_cannot_be_removed(void)
+{
+    hx_t *h = hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0);
+    ASSERT(h != NULL);
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    char mem[160], inner[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", h->cache);
+    snprintf(inner, sizeof inner, "%s/x", mem);
+    ASSERT_EQ(0, mkdir(mem, 0700));
+    write_file(inner, "x");
+    cJSON *ans = NULL;
+    ASSERT_EQ(500, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the memory file cannot be removed\"}"));
+    cJSON_Delete(ans);
+    unlink(inner);
+    rmdir(mem);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    PASS();
+}
+
+TEST clear_route_500_when_the_tunnel_cannot_read_it(void)
+{
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    g_clear_err = FIRC_ERR_IO;
+    cJSON *ans = NULL;
+    int code = call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans);
+    g_clear_err = FIRC_OK;
+    ASSERT_EQ(500, code);
+    ASSERT(same_json(ans, "{\"error\":\"the clear could not be sent to the tunnel\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST clear_route_404_and_409(void)
+{
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/zz/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"no tunnel with this id\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/a/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"not a desync tunnel\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST state_has_desync_keys(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+TEST state_nodes_tunnel_has_no_desync_keys(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(at(tunnel_named(ans, "a"), "desyncKeys") == NULL);
+    ASSERT(at(tunnel_named(ans, "d"), "desyncKeys") != NULL);
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
 TEST put_fingerprint_round_trips(void)
 {
     ASSERT(hx_start(NULL, 0) != NULL);
@@ -2435,6 +2774,25 @@ SUITE(tunnels_api)
     RUN_TEST(kernel_tcp_must_be_a_bool);
     RUN_TEST(get_put_get_keeps_kernel_tcp);
     RUN_TEST(put_failback_round_trips_and_must_be_a_bool);
+    RUN_TEST(put_desync_tunnel_roundtrips);
+    RUN_TEST(put_desync_with_sources_400);
+    RUN_TEST(probe_on_desync_409);
+    RUN_TEST(speedtest_on_desync_409);
+    RUN_TEST(refresh_on_desync_409);
+    RUN_TEST(preview_on_desync_409);
+    RUN_TEST(desync_snapshot_200);
+    RUN_TEST(snapshot_carries_proto_and_closed);
+    RUN_TEST(desync_snapshot_empty_when_not_live);
+    RUN_TEST(desync_snapshot_404);
+    RUN_TEST(desync_snapshot_409_nodes_tunnel);
+    RUN_TEST(clear_route_204_sends_clear);
+    RUN_TEST(clear_route_without_a_process_removes_the_file);
+    RUN_TEST(clear_route_503_while_starting);
+    RUN_TEST(clear_route_500_when_the_file_cannot_be_removed);
+    RUN_TEST(clear_route_500_when_the_tunnel_cannot_read_it);
+    RUN_TEST(clear_route_404_and_409);
+    RUN_TEST(state_has_desync_keys);
+    RUN_TEST(state_nodes_tunnel_has_no_desync_keys);
     RUN_TEST(put_fingerprint_round_trips);
     RUN_TEST(put_fingerprint_safari_is_400);
     RUN_TEST(state_reports_tcp_port);

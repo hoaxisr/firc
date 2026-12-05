@@ -1,4 +1,5 @@
 #include "firc/tunnels.h"
+#include "firc/paths.h"
 #include "vless.h"
 
 #include <arpa/inet.h>
@@ -768,6 +769,10 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!parse_bool(v, &t->failback)) {
                 return fail(c, "must be true or false", "tunnels[%zu].failback", ti);
             }
+        } else if (strcmp(key, "desync") == 0) {
+            if (!parse_bool(v, &t->desync)) {
+                return fail(c, "must be true or false", "tunnels[%zu].desync", ti);
+            }
         } else if (strcmp(key, "advanced") == 0) {
             r = parse_advanced(c, v, ti, t);
         } else if (strcmp(key, "inbounds") == 0) {
@@ -790,7 +795,7 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
     }
     drop_orphan_keys(t, t->order, &t->n_order);
     drop_orphan_keys(t, t->exclude, &t->n_exclude);
-    if (t->enable && t->n_src == 0) {
+    if (t->enable && t->n_src == 0 && !t->desync) {
         return fail(c, "needs at least one source", "tunnels[%zu].sources", ti);
     }
     return FIRC_OK;
@@ -885,6 +890,9 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         if (t->router_policies && !firc_tundev_is_opkg(t->device)) {
             return fail(c, "routerPolicies needs an opkgtun<N> device", "tunnels[%zu].routerPolicies", i);
         }
+        if (t->desync && firc_tundev_is_opkg(t->device)) {
+            return fail(c, "a desync tunnel needs a tunvless<N> device", "tunnels[%zu].device", i);
+        }
         for (size_t j = 0; j < i; j++) {
             if (firc_tunnel_index(&ts->t[j]) == firc_tunnel_index(t)) {
                 return fail(c, "device used twice", "tunnels[%zu].device", i);
@@ -893,6 +901,15 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
     }
     for (size_t i = 0; i < ts->n; i++) {
         const firc_tunnel_t *t = &ts->t[i];
+        if (t->desync && t->n_src > 0) {
+            return fail(c, "a desync tunnel has no sources", "tunnels[%zu].sources", i);
+        }
+        if (t->desync && t->n_inb > 0) {
+            return fail(c, "a desync tunnel has no inbounds", "tunnels[%zu].inbounds", i);
+        }
+        if (t->desync && t->uplink == FIRC_UPLINK_TUNNEL) {
+            return fail(c, "a desync tunnel cannot use a tunnel as its uplink", "tunnels[%zu].uplink", i);
+        }
         if (t->uplink == FIRC_UPLINK_IFACE && firc_tunnels_by_device(ts, t->uplink_ref) != NULL) {
             return fail(c, "use tunnel:<id> to chain tunnels", "tunnels[%zu].uplink", i);
         }
@@ -903,6 +920,9 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
             const firc_tunnel_t *cur = find_id(ts, t->uplink_ref);
             if (cur == NULL) {
                 return fail(c, "no tunnel with this id", "tunnels[%zu].uplink", i);
+            }
+            if (cur->desync) {
+                return fail(c, "a desync tunnel cannot be an uplink", "tunnels[%zu].uplink", i);
             }
             bool latest = true;
             for (size_t step = 0; step < ts->n && cur != NULL && cur->uplink == FIRC_UPLINK_TUNNEL; step++) {
@@ -1245,6 +1265,7 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     kv_secs(e, "interval", t->interval_s);
     kv_secs(e, "silence", t->silence_s);
     kv(e, "failback", t->failback ? "true" : "false", false);
+    kv(e, "desync", t->desync ? "true" : "false", false);
     str(e, "advanced", false);
     map_start(e);
     kv_secs(e, "timeout", t->timeout_s);
@@ -1325,15 +1346,18 @@ static bool str_eq(const char *a, const char *b)
     return (a == NULL || b == NULL) ? a == b : strcmp(a, b) == 0;
 }
 
+static bool same_node_args(const firc_tunnel_t *a, const firc_tunnel_t *b)
+{
+    return a->active == b->active && strcmp(a->by, b->by) == 0 && a->interval_s == b->interval_s &&
+           a->silence_s == b->silence_s && a->failback == b->failback && a->timeout_s == b->timeout_s &&
+           a->insecure == b->insecure && strcmp(a->ca, b->ca) == 0 && strcmp(a->fingerprint, b->fingerprint) == 0;
+}
+
 bool firc_tunnel_same_argv(const firc_tunnel_t *a, const firc_tunnel_t *b)
 {
     return strcmp(a->id, b->id) == 0 && strcmp(a->device, b->device) == 0 && a->enable == b->enable &&
-           a->uplink == b->uplink && strcmp(a->uplink_ref, b->uplink_ref) == 0 && a->active == b->active &&
-           strcmp(a->by, b->by) == 0 && a->interval_s == b->interval_s && a->silence_s == b->silence_s &&
-           a->failback == b->failback &&
-           a->timeout_s == b->timeout_s && a->insecure == b->insecure && strcmp(a->ca, b->ca) == 0 &&
-           strcmp(a->fingerprint, b->fingerprint) == 0 &&
-           a->kernel_tcp == b->kernel_tcp;
+           a->uplink == b->uplink && strcmp(a->uplink_ref, b->uplink_ref) == 0 && a->desync == b->desync &&
+           (a->desync || same_node_args(a, b)) && a->kernel_tcp == b->kernel_tcp;
 }
 
 bool firc_tunnel_same_nodes(const firc_tunnel_t *a, const firc_tunnel_t *b)
@@ -1377,10 +1401,22 @@ const firc_tunnel_t *firc_tunnels_by_device(const firc_tunnels_t *ts, const char
     return NULL;
 }
 
+const char *firc_tunnels_cache_dir(void)
+{
+    const char *cache = getenv("FIRC_TUNNELS_CACHE_DIR");
+    return cache != NULL && cache[0] != 0 ? cache : FIRC_TUNNELS_CACHE_DIR;
+}
+
+bool firc_tunnel_desync_path(const char *id, char *out, size_t cap)
+{
+    int need = snprintf(out, cap, "%s/%s.desync", firc_tunnels_cache_dir(), id);
+    return need >= 0 && (size_t)need < cap;
+}
+
 uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t)
 {
     int n = firc_tunnel_index(t);
-    if (!t->enable || !t->kernel_tcp || n < 0) {
+    if (!t->enable || !(t->kernel_tcp || t->desync) || n < 0) {
         return 0;
     }
     return (uint16_t)(FIRC_TUNNEL_TCP_PORT_BASE + n);

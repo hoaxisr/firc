@@ -451,6 +451,148 @@ TEST inbounds_ack_has_count(void)
     PASS();
 }
 
+TEST tunproto_parses_dsy(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"www.example.com\",\"id\":45,\"wins\":7,\"losses\":2,\"at\":1764806400,\"keys\":12}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_FALSE(e.dsy_reset);
+    ASSERT_STR_EQ("www.example.com", e.key);
+    ASSERT_EQ(45, e.dsy_id);
+    ASSERT_EQ(7u, e.wins);
+    ASSERT_EQ(2u, e.losses);
+    ASSERT_EQ(1764806400, e.at);
+    ASSERT_EQ(12u, e.dsy_keys);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a-0.b\",\"id\":0,\"wins\":0,\"losses\":4294967295,\"at\":0,\"keys\":4294967295}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_STR_EQ("a-0.b", e.key);
+    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_EQ(0u, e.wins);
+    ASSERT_EQ(4294967295u, e.losses);
+    ASSERT_EQ(0, e.at);
+    ASSERT_EQ(4294967295u, e.dsy_keys);
+    char line[600];
+    char key[254];
+    memset(key, 'a', 253);
+    key[253] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
+    e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_STR_EQ(key, e.key);
+    PASS();
+}
+
+TEST parse_dsy_reads_proto_and_closed(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_STR_EQ("q.example", e.key);
+    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_EQ(0u, e.wins);
+    ASSERT_EQ(25u, e.losses);
+    ASSERT(e.dsy_quic);
+    ASSERT(e.dsy_closed);
+    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"quic\",\"closed\":false,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"tcp\",\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_FALSE(e.dsy_quic);
+    static const char *const bad[] = {
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"udp\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"QUIC\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":null,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"closed\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"tcp\",\"closed\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":\"true\",\"keys\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        e = parse(bad[i]);
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, e.kind, "%d");
+        ASSERT_FALSEm(bad[i], e.dsy_quic);
+        ASSERT_FALSEm(bad[i], e.dsy_closed);
+    }
+    PASS();
+}
+
+TEST parse_dsy_defaults_tcp_open(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"t.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+    e = parse("{\"type\":\"dsy\",\"reset\":true,\"keys\":0}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+    PASS();
+}
+
+TEST tunproto_parses_dsy_reset(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"reset\":true,\"keys\":7}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT(e.dsy_reset);
+    ASSERT_STR_EQ("", e.key);
+    ASSERT_EQ(7u, e.dsy_keys);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"reset\":false,\"keys\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"reset\":1,\"keys\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"reset\":true}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"reset\":true,\"keys\":-1}").kind);
+    PASS();
+}
+
+TEST tunproto_rejects_bad_dsy(void)
+{
+    static const char *const bad[] = {
+        "{\"type\":\"dsy\"}",
+        "{\"type\":\"dsy\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":5,\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":46,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":-1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1.5,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":-1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":4294967296,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0.5,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":-1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":\"5\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"A.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\\"b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0001b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\nb\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"caf\xc3\xa9\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a_b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a:b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0000B\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":-1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1.5}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":4294967296}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0000b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        firc_tev_t e = parse(bad[i]);
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, e.kind, "%d");
+        ASSERT_STR_EQm(bad[i], "", e.key);
+    }
+    char line[600];
+    char key[255];
+    memset(key, 'a', 254);
+    key[254] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+    PASS();
+}
+
 TEST miss_needs_a_dotted_quad_fake(void)
 {
     /* catches: the fake key misspelt, its bytes reversed, or an IPv6, short or garbage fake accepted */
@@ -574,6 +716,11 @@ int main(int argc, char **argv)
     RUN_TEST(ibytes_parse_like_bytes);
     RUN_TEST(inbounds_ack_has_count);
     RUN_TEST(miss_needs_a_dotted_quad_fake);
+    RUN_TEST(tunproto_parses_dsy);
+    RUN_TEST(tunproto_parses_dsy_reset);
+    RUN_TEST(parse_dsy_reads_proto_and_closed);
+    RUN_TEST(parse_dsy_defaults_tcp_open);
+    RUN_TEST(tunproto_rejects_bad_dsy);
     RUN_TEST(each_tag_gives_its_level_and_is_cut);
     RUN_TEST(anything_but_a_whole_tag_is_info_and_kept);
     RUN_TEST(the_tag_is_read_within_len);

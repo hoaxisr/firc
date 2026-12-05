@@ -8,6 +8,8 @@
 #include "firc/log.h"
 
 #define FIRC_TUN_LINE_MAX 1024
+#define FIRC_DSY_KEY_MAX 253
+#define FIRC_DSY_ID_MAX 45
 
 typedef struct {
     char buf[FIRC_TUN_LINE_MAX];
@@ -39,6 +41,7 @@ typedef enum {
     FIRC_TEV_INBOUND,
     FIRC_TEV_IBYTES,
     FIRC_TEV_INBOUNDS,
+    FIRC_TEV_DSY,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -66,6 +69,14 @@ typedef struct {
     uint8_t fake[4];
     int expect;
     bool drift;
+    bool dsy_reset;
+    bool dsy_quic;
+    bool dsy_closed;
+    int dsy_id;
+    uint32_t dsy_keys;
+    uint32_t wins, losses;
+    int64_t at;
+    char key[FIRC_DSY_KEY_MAX + 1];
 } firc_tev_t;
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */

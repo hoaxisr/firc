@@ -403,6 +403,13 @@ $(BUILDDIR)/tests/test_system: tests/unit/test_system.c $(LIB_OBJS) $(TEST_SUPPO
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(SYSTEM_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
+TUNNELS_API_WRAP := -Wl,--wrap=firc_tunrun_desync_clear
+
+$(BUILDDIR)/tests/test_tunnels_api: tests/unit/test_tunnels_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TUNNELS_API_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
 LISTCACHE_WRAP := -Wl,--wrap=malloc,--wrap=realloc,--wrap=read,--wrap=__read_chk,--wrap=statvfs
 
 $(BUILDDIR)/tests/test_listcache: tests/unit/test_listcache.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)

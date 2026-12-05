@@ -356,7 +356,8 @@ void firc_app_refresh_remap(firc_app_t *app, const char *iface);
 /* The ports each tunnel's tunvless reported and the devices tunnels.yaml names, by N (0 or "": none); only a device
    named here is a tunnel's; a change asks for a pass. Loop thread. */
 void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES],
-                          const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP]);
+                          const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
+                          const bool desync[FIRC_KTCP_DEVICES]);
 
 typedef struct {
     void (*pushed)(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next, void *ud);

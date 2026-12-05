@@ -183,6 +183,10 @@ def run_tunnel_sequence(t, conn):
     t.step("POST", "/api/v1/tunnels/t2/restart")
     t.step("POST", "/api/v1/tunnels/zz/restart")
     t.step("POST", "/api/v1/tunnels/t1/restart")
+    t.step("GET", "/api/v1/tunnels/t1/desync")
+    t.step("GET", "/api/v1/tunnels/zz/desync")
+    t.step("POST", "/api/v1/tunnels/t1/desync/clear")
+    t.step("POST", "/api/v1/tunnels/zz/desync/clear")
     with_inbound = json.loads(json.dumps(tunnels))
     with_inbound["tunnels"][0]["inbounds"] = [
         {"port": 18096, "listen": "lo", "node": "0000000a:A", "user": "u", "password": "p"},
@@ -194,6 +198,9 @@ def run_tunnel_sequence(t, conn):
     refused = json.loads(json.dumps(with_inbound))
     refused["tunnels"][0]["inbounds"][1]["listen"] = "eth9"
     t.step("PUT", "/api/v1/tunnels", json.dumps(refused))
+    t.step("PUT", "/api/v1/tunnels", json.dumps({"tunnels": [{"id": "d1", "device": "tunvless0", "enable": False, "desync": True}]}))
+    t.step("GET", "/api/v1/tunnels/d1/desync")
+    t.step("POST", "/api/v1/tunnels/d1/desync/clear")
     t.step("PUT", "/api/v1/tunnels", json.dumps({"tunnels": []}))
     t.step("GET", "/api/v1/tunnels/state")
     t.step("GET", "/api/v1/tunnels/headers")

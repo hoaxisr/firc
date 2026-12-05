@@ -88,7 +88,14 @@ bool firc_tunsup_holds_device(const firc_tunsup_t *s, const char *device);
 /* Sets the pool base and prefix length passed as --tcp-pool to kernel-TCP tunnels; len 0 passes none. */
 void firc_tunsup_set_tcp_pool(firc_tunsup_t *s, const uint8_t base[4], uint8_t len);
 
-typedef enum { FIRC_TUN_CMD_MAP, FIRC_TUN_CMD_CLOSE, FIRC_TUN_CMD_INBOUNDS, FIRC_TUN_CMD_WAKE } firc_tun_cmd_t;
+typedef enum {
+    FIRC_TUN_CMD_MAP,
+    FIRC_TUN_CMD_CLOSE,
+    FIRC_TUN_CMD_INBOUNDS,
+    FIRC_TUN_CMD_WAKE,
+    FIRC_TUN_CMD_EPOCH,
+    FIRC_TUN_CMD_CLEAR
+} firc_tun_cmd_t;
 
 /* Queues text for tunnel id's ready child, written at once when nothing is pending; expect holds the ack
    count of each MAP command (checked), ignored for CLOSE. INBOUNDS and WAKE take the lines only: the verb
@@ -101,6 +108,8 @@ bool firc_tunsup_ready(const firc_tunsup_t *s, const char *id);
 
 /* Sets the uplink_ok the states of tunnel id report. */
 void firc_tunsup_set_uplink_ok(firc_tunsup_t *s, const char *id, bool ok);
+
+bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id);
 
 /* True while a child of tunnel id started with mark is not reaped, retired tunnels included. */
 bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark);
@@ -122,6 +131,23 @@ void firc_tunsup_net_changed(firc_tunsup_t *s);
 uint64_t firc_tunsup_start_seq(const firc_tunsup_t *s);
 uint64_t firc_tunsup_started(const firc_tunsup_t *s, const char *id);
 uint64_t firc_tunsup_updated(const firc_tunsup_t *s, const char *id);
+
+#define FIRC_TUN_DSY_KEEP 32
+
+typedef struct {
+    char key[FIRC_DSY_KEY_MAX + 1];
+    int id;
+    uint32_t wins, losses;
+    int64_t at;
+    bool quic;
+    bool closed;
+} firc_dsy_entry_t;
+
+size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,
+                                   int64_t now_s);
+size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
+
+void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud);
 
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms); /* test seam: length of a backoff second */
 

@@ -153,7 +153,7 @@ export function uplinkOptions(
     options.push({ value: `iface:${self.uplink.ref}`, label: self.uplink.ref });
   }
   for (const other of tunnels) {
-    if (other.id === self.id) continue;
+    if (other.id === self.id || other.desync || self.desync) continue;
     const cycle = wouldCycle(tunnels, self.id, other.id);
     options.push({
       value: `tunnel:${other.id}`,

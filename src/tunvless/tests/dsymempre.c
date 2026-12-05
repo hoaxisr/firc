@@ -1,0 +1,42 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../src/desync/dsymem.h"
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 2;
+    const char *path = argv[1];
+    const char *sni = argv[2];
+    const char *at = getenv("DSY_AT");
+    uint64_t now = at ? strtoull(at, NULL, 10) : (uint64_t)time(NULL);
+    struct dsy_mem *m = dsymem_new(1024);
+    if (!m) return 1;
+    dsymem_load(m, path, now);
+    enum dsy_proto proto = DSY_TCP;
+    int first = 3;
+    if (strcmp(argv[3], "quic") == 0 || strcmp(argv[3], "tcp") == 0) {
+        proto = argv[3][0] == 'q' ? DSY_QUIC : DSY_TCP;
+        first = 4;
+    }
+    for (int i = first; i < argc; i++) {
+        char spec[32];
+        snprintf(spec, sizeof spec, "%s", argv[i]);
+        char *sep = strchr(spec, ':');
+        int success = 1;
+        if (sep) {
+            *sep = 0;
+            success = sep[1] != 'f';
+        }
+        int id = atoi(spec);
+        dsymem_record(m, proto, sni, (uint8_t)id, success, 5, success ? "seed" : "seedf", now);
+    }
+    if (dsymem_save_due(m, path, 1, now, 1) != 0) {
+        dsymem_free(m);
+        return 1;
+    }
+    dsymem_free(m);
+    return 0;
+}

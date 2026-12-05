@@ -98,6 +98,10 @@ const firc_tunnels_t *firc_tunrun_config(const firc_tunrun_t *t);
 /* Restarts the child of tunnel id even when nothing changed; FIRC_ERR_NOENT unknown, FIRC_ERR_STATE no child. */
 firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);
 
+size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap);
+size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id);
+firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
+
 /* See firc_tunsup_start_seq, firc_tunsup_started and firc_tunsup_updated. */
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t);
 uint64_t firc_tunrun_started(const firc_tunrun_t *t, const char *id);
@@ -138,7 +142,7 @@ void firc_tunrun_free(firc_tunrun_t *t);
 
 typedef struct firc_tunrun_ktcp {
     void (*tunnels)(const uint16_t ports[FIRC_KTCP_DEVICES], const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                    void *ud);
+                    const bool desync[FIRC_KTCP_DEVICES], void *ud);
     const firc_ktcp_image_t *(*image)(void *ud);
     bool (*real_of)(uint8_t dev, const uint8_t fake[4], firc_ip_t *real, void *ud);
     void *ud;
@@ -166,6 +170,8 @@ void firc_tunrun_set_ktcp_usable(firc_tunrun_t *t, bool usable);
 /* Redirected bytes tunvless reported for device since fircd started, summed across child restarts. */
 bool firc_tunrun_ktcp_bytes(const firc_tunrun_t *t, const char *device, uint64_t *rx, uint64_t *tx);
 void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, uint32_t rx, uint32_t tx); /* test seam */
+
+void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name));
 
 void firc_tunrun_set_list_max_for_test(firc_tunrun_t *t, size_t bytes); /* test seam: tunvless's stdin limit */
 /* Test seam: one pass of the main-default guard now, on the clock firc_tunrun_set_watch_for_test sets. */

@@ -1,0 +1,1600 @@
+#include <math.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/syscall.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "unit.h"
+#include "../src/desync/dsymem.h"
+#include "../src/desync/dsyqgold.h"
+#include "dsymem-stage3.h"
+
+static void checkf(const char *what, double want, double got) {
+    check(what, 1, fabs(want - got) < 1e-9);
+    if (fabs(want - got) >= 1e-9) printf("     want %.9f got %.9f\n", want, got);
+}
+
+static void feed(struct dsy_mem *m, const char *sni, int id, int ok, uint32_t lat, uint64_t t) {
+    dsymem_record(m, DSY_TCP, sni, (uint8_t)id, ok, lat, ok ? "ok" : "reset", t);
+}
+
+static void qfeed(struct dsy_mem *m, const char *sni, int id, int ok, uint64_t t) {
+    dsymem_record(m, DSY_QUIC, sni, (uint8_t)id, ok, 0, ok ? "ok" : "silent", t);
+}
+
+static void first_qualifying_level_wins(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 40; i++) {
+        snprintf(sni, sizeof sni, "www.h%d.com", i);
+        feed(m, sni, 23, 1, 0, 100 + i);
+    }
+    feed(m, "rutracker.org", 23, 0, 0, 200);
+    feed(m, "rutracker.org", 23, 0, 0, 201);
+    double sc = 0;
+    check("peek rutracker id 23 ok", 0, dsymem_peek(m, DSY_TCP, "rutracker.org", 23, &sc, 0));
+    checkf("host level wins: 1/4", 0.25, sc);
+    uint8_t order[DSY_MEM_MAX];
+    int n = dsymem_rank(m, DSY_TCP, "rutracker.org", order, DSY_MEM_MAX, 0);
+    check("rank count", DSY_MEM_MAX, n);
+    check("id 23 ranked last", 23, order[n - 1]);
+    check("id 0 first", 0, order[0]);
+    check("id 1 second", 1, order[1]);
+    check("id 22 before 24", 22, order[22]);
+    n = dsymem_rank(m, DSY_TCP, "other.example", order, DSY_MEM_MAX, 0);
+    check("other sni sees global winner first", 23, order[0]);
+    dsymem_free(m);
+}
+
+static double gate_case(int hosts, int succ) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < succ; i++) {
+        snprintf(sni, sizeof sni, "h%d.example.com", i % hosts);
+        feed(m, sni, 6, 1, 0, 10 + i);
+    }
+    double sc = -1;
+    dsymem_peek(m, DSY_TCP, "b.example.com", 6, &sc, 0);
+    dsymem_free(m);
+    return sc;
+}
+
+static void host_gate_level_via_peek(void) {
+    checkf("3 hosts 8 ok: parent open", 0.87, gate_case(3, 8));
+    checkf("3 hosts 7 ok: parent gated", 8.0 / 9 - 0.06, gate_case(3, 7));
+    checkf("2 hosts 8 ok: parent gated", 0.84, gate_case(2, 8));
+    checkf("2 hosts 5 ok: parent gated", 6.0 / 7 - 0.06, gate_case(2, 5));
+}
+
+static void unknown_half_in_id_order(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t order[DSY_MEM_MAX];
+    int n = dsymem_rank(m, DSY_TCP, "fresh.com", order, DSY_MEM_MAX, 0);
+    check("fresh count", DSY_MEM_MAX, n);
+    int ok = 1;
+    for (int i = 0; i < n; i++) if (order[i] != i) ok = 0;
+    check("fresh order is 0..45", 1, ok);
+    double sc = 0;
+    check("peek unknown ok", 0, dsymem_peek(m, DSY_TCP, "fresh.com", 9, &sc, 0));
+    checkf("unknown is 0.5", 0.5, sc);
+    check("peek null sni", -1, dsymem_peek(m, DSY_TCP, NULL, 9, &sc, 0));
+    check("peek id out of range", -1, dsymem_peek(m, DSY_TCP, "fresh.com", DSY_MEM_MAX, &sc, 0));
+    n = dsymem_rank(m, DSY_TCP, "fresh.com", order, 5, 0);
+    check("cap respected", 5, n);
+    dsymem_free(m);
+}
+
+static void ewma_latency(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "x.com", 1, 1, 100, 1);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("first latency taken as is", 2.0 / 3 - 100.0 / 1e7, sc);
+    feed(m, "x.com", 1, 1, 600, 2);
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("ewma 0.8/0.2 gives 200", 0.75 - 200.0 / 1e7, sc);
+    dsymem_free(m);
+}
+
+static void epoch_hides_old(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_mem *f = dsymem_new(0);
+    for (int i = 0; i < 3; i++) feed(m, "x.com", 1, 1, 0, 1 + i);
+    uint8_t a[DSY_MEM_MAX], b[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "x.com", a, DSY_MEM_MAX, 0);
+    check("winner first before bump", 1, a[0]);
+    dsymem_epoch_token(m, "wan1");
+    dsymem_rank(m, DSY_TCP, "x.com", a, DSY_MEM_MAX, 0);
+    dsymem_rank(f, DSY_TCP, "x.com", b, DSY_MEM_MAX, 0);
+    check_mem("after bump equals fresh", b, a, DSY_MEM_MAX);
+    feed(m, "x.com", 1, 1, 0, 9);
+    dsymem_rank(m, DSY_TCP, "x.com", a, DSY_MEM_MAX, 0);
+    check("one new win puts id 1 first", 1, a[0]);
+    dsymem_free(m);
+    dsymem_free(f);
+}
+
+static void bounded_by_max_entries(void) {
+    struct dsy_mem *m = dsymem_new(5);
+    feed(m, "a.s1.com", 3, 1, 0, 10);
+    feed(m, "a.s2.com", 3, 1, 0, 20);
+    check("five entries held", 5, (long)dsymem_count(m));
+    feed(m, "a.s3.com", 3, 1, 0, 30);
+    check("still bounded", 5, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "a.s1.com", 3, &sc, 0);
+    checkf("oldest host and parent evicted, global left", 4.0 / 5 - 0.06, sc);
+    dsymem_peek(m, DSY_TCP, "a.s2.com", 3, &sc, 0);
+    checkf("middle host kept", 2.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "a.s3.com", 3, &sc, 0);
+    checkf("newest host kept", 2.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void eviction_keeps_the_global_entries(void) {
+    struct dsy_mem *m = dsymem_new(6);
+    feed(m, "w.org", 3, 1, 0, 10);
+    qfeed(m, "w.org", 4, 1, 10);
+    char sni[64];
+    for (int i = 0; i < 10; i++) {
+        snprintf(sni, sizeof sni, "lose%d.org", i);
+        feed(m, sni, 5, 0, 0, 20 + i);
+    }
+    check("still bounded", 6, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "fresh.org", 3, &sc, 30);
+    checkf("tcp global kept", 2.0 / 3 - 0.03, sc);
+    dsymem_peek(m, DSY_QUIC, "fresh.org", 4, &sc, 30);
+    checkf("quic global kept", 2.0 / 3 - 0.03, sc);
+    dsymem_peek(m, DSY_TCP, "w.org", 3, &sc, 30);
+    checkf("the old winner host was evicted", 2.0 / 3 - 0.03, sc);
+    dsymem_peek(m, DSY_TCP, "lose9.org", 5, &sc, 30);
+    checkf("the newest loser kept", 1.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void eviction_takes_an_old_routes_global(void) {
+    struct dsy_mem *m = dsymem_new(4);
+    dsymem_epoch_token(m, "a");
+    feed(m, "w.org", 3, 1, 0, 10);
+    dsymem_epoch_token(m, "b");
+    char sni[64];
+    for (int i = 0; i < 6; i++) {
+        snprintf(sni, sizeof sni, "lose%d.org", i);
+        feed(m, sni, 5, 0, 0, 20 + i);
+    }
+    dsymem_epoch_token(m, "a");
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "fresh.org", 3, &sc, 30);
+    checkf("an old route's global is evictable", 0.5, sc);
+    dsymem_free(m);
+}
+
+static void eviction_takes_a_one_letter_host(void) {
+    struct dsy_mem *m = dsymem_new(4);
+    feed(m, "x", 5, 0, 0, 10);
+    char sni[64];
+    for (int i = 0; i < 4; i++) {
+        snprintf(sni, sizeof sni, "lose%d.org", i);
+        feed(m, sni, 5, 0, 0, 20 + i);
+    }
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x", 5, &sc, 30);
+    checkf("the oldest one-letter host was evicted", 0.5, sc);
+    dsymem_peek(m, DSY_TCP, "lose0.org", 5, &sc, 30);
+    checkf("the next oldest kept", 1.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void apex_has_no_parent_key(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 5; i++) {
+        snprintf(sni, sizeof sni, "www.o%d.com", i);
+        feed(m, sni, 7, 1, 0, 10 + i);
+    }
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "newsite.com", 7, &sc, 0);
+    checkf("apex global at index 1", 6.0 / 7 - 0.03, sc);
+    dsymem_peek(m, DSY_TCP, "www.newsite.com", 7, &sc, 0);
+    checkf("non-apex global at index 2", 6.0 / 7 - 0.06, sc);
+    dsymem_free(m);
+}
+
+static void first_latency_zero_reseeds(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "x.com", 1, 1, 0, 1);
+    feed(m, "x.com", 1, 1, 600, 2);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("zero ewma reseeds to 600", 0.75 - 600.0 / 1e7, sc);
+    dsymem_free(m);
+}
+
+static char tpath[64];
+
+static void tmp_path(void) {
+    snprintf(tpath, sizeof tpath, "/tmp/dsymemtest.%d.bin", (int)getpid());
+    unlink(tpath);
+}
+
+static uint32_t tcrc(const uint8_t *p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+static void put_crc(uint8_t *b, size_t n) {
+    uint32_t c = tcrc(b, n - 4);
+    for (int i = 0; i < 4; i++) b[n - 4 + i] = (uint8_t)(c >> (8 * i));
+}
+
+static uint8_t *slurp_file(size_t *n) {
+    FILE *f = fopen(tpath, "rb");
+    if (!f) return NULL;
+    uint8_t *b = malloc(1 << 20);
+    *n = fread(b, 1, 1 << 20, f);
+    fclose(f);
+    return b;
+}
+
+static void spew(const uint8_t *b, size_t n) {
+    FILE *f = fopen(tpath, "wb");
+    fwrite(b, 1, n, f);
+    fclose(f);
+}
+
+static int file_exists(void) {
+    return access(tpath, F_OK) == 0;
+}
+
+static void ranks_all_half(const char *what, struct dsy_mem *m) {
+    uint8_t o[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "x.com", o, DSY_MEM_MAX, 0);
+    int ok = 1;
+    for (int i = 0; i < DSY_MEM_MAX; i++) if (o[i] != i) ok = 0;
+    check(what, 1, ok);
+    check("store empty", 0, (long)dsymem_count(m));
+}
+
+static size_t one_record_file(uint8_t *b) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.com", 3, 1, 0, 50);
+    dsymem_save_due(m, tpath, 0, 0, 1);
+    dsymem_free(m);
+    size_t n = 0;
+    uint8_t *f = slurp_file(&n);
+    memcpy(b, f, n);
+    free(f);
+    return n;
+}
+
+static void roundtrip_preserves_rank_ewma_epoch_hosts(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    dsymem_epoch_token(a, "wan1");
+    feed(a, "x.com", 1, 1, 100, 1000);
+    feed(a, "x.com", 1, 1, 600, 1001);
+    feed(a, "x.com", 5, 0, 0, 1002);
+    char sni[64];
+    for (int i = 0; i < 8; i++) {
+        snprintf(sni, sizeof sni, "h%d.example.com", i % 3);
+        feed(a, sni, 6, 1, 0, 1010 + i);
+    }
+    check("save", 0, dsymem_save_due(a, tpath, 5, 0, 1));
+    struct dsy_mem *b = dsymem_new(0);
+    check("load", 0, dsymem_load(b, tpath, 2000));
+    check("count equal", (long)dsymem_count(a), (long)dsymem_count(b));
+    double sc = 0;
+    dsymem_peek(b, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("ewma and gen restored", 0.75 - 200.0 / 1e7, sc);
+    dsymem_peek(b, DSY_TCP, "x.com", 5, &sc, 0);
+    checkf("failure restored", 1.0 / 3, sc);
+    dsymem_peek(b, DSY_TCP, "b.example.com", 6, &sc, 0);
+    checkf("parent gate still open after reload", 0.87, sc);
+    const char *snis[] = {"x.com", "b.example.com", "h1.example.com", "zzz.org"};
+    for (int i = 0; i < 4; i++) {
+        uint8_t oa[DSY_MEM_MAX], ob[DSY_MEM_MAX];
+        dsymem_rank(a, DSY_TCP, snis[i], oa, DSY_MEM_MAX, 0);
+        dsymem_rank(b, DSY_TCP, snis[i], ob, DSY_MEM_MAX, 0);
+        check_mem("rank order equal", oa, ob, DSY_MEM_MAX);
+    }
+    dsymem_free(a);
+    dsymem_free(b);
+    unlink(tpath);
+}
+
+static void truncated_loads_empty(void) {
+    tmp_path();
+    uint8_t b[512];
+    size_t n = one_record_file(b);
+    for (size_t cut = 0; cut < n; cut += 17) {
+        spew(b, cut);
+        struct dsy_mem *m = dsymem_new(0);
+        check("truncated load rc", 0, dsymem_load(m, tpath, 100));
+        ranks_all_half("truncated empty", m);
+        dsymem_free(m);
+    }
+    unlink(tpath);
+    struct dsy_mem *m = dsymem_new(0);
+    check("missing load rc", 0, dsymem_load(m, tpath, 100));
+    ranks_all_half("missing empty", m);
+    check("null path", -1, dsymem_load(m, NULL, 100));
+    dsymem_free(m);
+}
+
+static void garbage_loads_empty(void) {
+    tmp_path();
+    uint8_t g[300];
+    for (size_t i = 0; i < sizeof g; i++) g[i] = (uint8_t)(i * 37 + 11);
+    spew(g, sizeof g);
+    struct dsy_mem *m = dsymem_new(0);
+    check("garbage rc", 0, dsymem_load(m, tpath, 100));
+    ranks_all_half("garbage empty", m);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void bad_magic_loads_empty(void) {
+    tmp_path();
+    uint8_t b[512];
+    size_t n = one_record_file(b);
+    b[0] = 'X';
+    put_crc(b, n);
+    spew(b, n);
+    struct dsy_mem *m = dsymem_new(0);
+    check("bad magic rc", 0, dsymem_load(m, tpath, 100));
+    ranks_all_half("bad magic empty", m);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void good_file_loads_control(void) {
+    tmp_path();
+    uint8_t b[512];
+    size_t n = one_record_file(b);
+    spew(b, n);
+    struct dsy_mem *m = dsymem_new(0);
+    check("good rc", 0, dsymem_load(m, tpath, 100));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "a.com", 3, &sc, 0);
+    checkf("good file visible", 2.0 / 3, sc);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void stale_crc_rejected(void) {
+    tmp_path();
+    uint8_t b[512];
+    size_t n = one_record_file(b);
+    b[30] ^= 0x01;
+    spew(b, n);
+    struct dsy_mem *m = dsymem_new(0);
+    check("crc rc", 0, dsymem_load(m, tpath, 100));
+    ranks_all_half("crc empty", m);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static size_t craft(uint8_t *b, uint32_t id, uint32_t s, uint32_t nn) {
+    const char *key = "global|route:";
+    size_t o = 0;
+    memcpy(b + o, "DSYM", 4); o += 4;
+    b[o++] = 3; b[o++] = 0;
+    b[o++] = 0;
+    put32(b + o, 1); o += 4;
+    b[o++] = (uint8_t)strlen(key); b[o++] = 0;
+    memcpy(b + o, key, strlen(key)); o += strlen(key);
+    put32(b + o, 50); put32(b + o + 4, 0); o += 8;
+    put32(b + o, 40); put32(b + o + 4, 0); o += 8;
+    b[o++] = 0;
+    b[o++] = 1;
+    b[o++] = (uint8_t)id;
+    put32(b + o, s); o += 4;
+    put32(b + o, nn); o += 4;
+    put32(b + o, 0); o += 4;
+    b[o++] = 0;
+    o += 4;
+    put_crc(b, o);
+    return o;
+}
+
+static void bad_field_rejected(void) {
+    uint32_t cases[3][3] = {{3, 1, 2}, {46, 1, 2}, {3, 3, 2}};
+    double want[3] = {2.0 / 4 - 0.03, 0.5, 0.5};
+    for (int c = 0; c < 3; c++) {
+        tmp_path();
+        uint8_t b[256];
+        size_t n = craft(b, cases[c][0], cases[c][1], cases[c][2]);
+        spew(b, n);
+        struct dsy_mem *m = dsymem_new(0);
+        check("crafted rc", 0, dsymem_load(m, tpath, 100));
+        double sc = 0;
+        dsymem_peek(m, DSY_TCP, "a.com", 3, &sc, 0);
+        checkf("crafted outcome", want[c], sc);
+        check("crafted count", c == 0 ? 1 : 0, (long)dsymem_count(m));
+        dsymem_free(m);
+        unlink(tpath);
+    }
+}
+
+struct tent {
+    const char *key;
+    uint64_t updated;
+    int nh;
+    const char *hosts[9];
+    int ns;
+    uint8_t sid[4];
+    uint32_t ss[4];
+    uint32_t sn[4];
+};
+
+static size_t build_file(uint8_t *b, uint16_t ver, uint32_t gen, uint32_t cnt,
+                         const struct tent *es, int ne, size_t trailing) {
+    size_t o = 0;
+    memcpy(b + o, "DSYM", 4);
+    o += 4;
+    b[o++] = (uint8_t)ver;
+    b[o++] = (uint8_t)(ver >> 8);
+    if (ver < 3) {
+        put32(b + o, gen);
+        o += 4;
+    }
+    if (ver >= 2) b[o++] = 0;
+    put32(b + o, cnt);
+    o += 4;
+    for (int i = 0; i < ne; i++) {
+        const struct tent *e = &es[i];
+        size_t kl = strlen(e->key);
+        b[o++] = (uint8_t)kl;
+        b[o++] = (uint8_t)(kl >> 8);
+        memcpy(b + o, e->key, kl);
+        o += kl;
+        put32(b + o, (uint32_t)e->updated);
+        put32(b + o + 4, (uint32_t)(e->updated >> 32));
+        o += 8;
+        if (ver >= 2) {
+            put32(b + o, (uint32_t)e->updated);
+            put32(b + o + 4, (uint32_t)(e->updated >> 32));
+            o += 8;
+        }
+        b[o++] = (uint8_t)e->nh;
+        for (int h = 0; h < e->nh; h++) {
+            size_t hl = strlen(e->hosts[h]);
+            b[o++] = (uint8_t)hl;
+            memcpy(b + o, e->hosts[h], hl);
+            o += hl;
+        }
+        b[o++] = (uint8_t)e->ns;
+        for (int k = 0; k < e->ns; k++) {
+            b[o++] = e->sid[k];
+            put32(b + o, e->ss[k]);
+            o += 4;
+            put32(b + o, e->sn[k]);
+            o += 4;
+            put32(b + o, 0);
+            o += 4;
+            b[o++] = 0;
+        }
+    }
+    for (size_t t = 0; t < trailing; t++) b[o++] = 0xAB;
+    o += 4;
+    put_crc(b, o);
+    return o;
+}
+
+static long load_count_now(uint8_t *b, size_t n, size_t cap, uint64_t now) {
+    spew(b, n);
+    struct dsy_mem *m = dsymem_new(cap);
+    dsymem_load(m, tpath, now);
+    long c = (long)dsymem_count(m);
+    dsymem_free(m);
+    return c;
+}
+
+static void loader_rejections(void) {
+    uint8_t b[2048];
+    struct tent ok1 = {"global|route:0", 50, 0, {0}, 1, {3}, {1}, {2}};
+
+    tmp_path();
+    size_t n = build_file(b, 4, 0, 1, &ok1, 1, 0);
+    check("version mismatch rejected", 0, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    n = build_file(b, 3, 0, 1, &ok1, 1, 0);
+    check("current version control loads", 1, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    n = build_file(b, 3, 0, 1, &ok1, 1, 3);
+    check("trailing bytes rejected", 0, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    struct tent dup2[2] = {ok1, ok1};
+    n = build_file(b, 3, 0, 2, dup2, 2, 0);
+    check("duplicate key rejected", 0, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    struct tent dupid = {"global|route:0", 50, 0, {0}, 2, {3, 3}, {1, 1}, {2, 2}};
+    n = build_file(b, 3, 0, 1, &dupid, 1, 0);
+    check("duplicate id rejected", 0, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    struct tent nzero = {"global|route:0", 50, 0, {0}, 1, {3}, {0}, {0}};
+    n = build_file(b, 3, 0, 1, &nzero, 1, 0);
+    check("slot n==0 rejected", 0, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    struct tent three[3] = {
+        {"global|route:0", 50, 0, {0}, 1, {3}, {1}, {2}},
+        {"host:a.com|route:0", 50, 0, {0}, 1, {3}, {1}, {2}},
+        {"host:b.com|route:0", 50, 0, {0}, 1, {3}, {1}, {2}},
+    };
+    n = build_file(b, 3, 0, 3, three, 3, 0);
+    check("cnt over max rejected", 0, load_count_now(b, n, 2, 100));
+
+    tmp_path();
+    struct tent nh9 = {"global|route:0", 50, 9,
+                       {"h:0", "h:1", "h:2", "h:3", "h:4", "h:5", "h:6", "h:7", "h:8"},
+                       1, {3}, {1}, {2}};
+    n = build_file(b, 3, 0, 1, &nh9, 1, 0);
+    check("nhosts over max rejected", 0, load_count_now(b, n, 0, 100));
+
+    uint64_t now = 1000 + DSYMEM_TTL_S + 10;
+    tmp_path();
+    struct tent twostale[2] = {
+        {"host:fresh.com|route:0", now, 0, {0}, 1, {3}, {1}, {2}},
+        {"host:stale.com|route:0", 1, 0, {0}, 1, {3}, {1}, {2}},
+    };
+    n = build_file(b, 3, 0, 2, twostale, 2, 0);
+    check("stale entry skipped on load", 1, load_count_now(b, n, 0, now));
+    unlink(tpath);
+}
+
+static void failed_write_preserves_file(void) {
+    if (geteuid() == 0) return;
+    char dir[96], p[160];
+    snprintf(dir, sizeof dir, "/tmp/dsymemdir.%d", (int)getpid());
+    mkdir(dir, 0700);
+    snprintf(p, sizeof p, "%s/mem.bin", dir);
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.com", 3, 1, 0, 50);
+    check("good save for preserve test", 0, dsymem_save_due(m, p, 0, 0, 1));
+    feed(m, "a.com", 4, 1, 0, 60);
+    chmod(dir, 0500);
+    check("forced save into read-only dir fails", -1, dsymem_save_due(m, p, 1, 0, 1));
+    chmod(dir, 0700);
+    struct dsy_mem *r = dsymem_new(0);
+    check("old file still loads after failed write", 0, dsymem_load(r, p, 100));
+    double sc = 0;
+    dsymem_peek(r, DSY_TCP, "a.com", 3, &sc, 0);
+    checkf("old record preserved", 2.0 / 3, sc);
+    dsymem_peek(r, DSY_TCP, "a.com", 4, &sc, 0);
+    checkf("failed write did not land", 0.5, sc);
+    dsymem_free(r);
+    dsymem_free(m);
+    unlink(p);
+    rmdir(dir);
+}
+
+static void ttl_drops_stale(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    feed(a, "a.com", 4, 1, 0, 1000);
+    feed(a, "b.com", 4, 1, 0, 1000 + DSYMEM_TTL_S);
+    dsymem_save_due(a, tpath, 0, 0, 1);
+    dsymem_free(a);
+    struct dsy_mem *m = dsymem_new(0);
+    check("ttl rc", 0, dsymem_load(m, tpath, 1000 + DSYMEM_TTL_S + 10));
+    check("stale host dropped", 2, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "a.com", 4, &sc, 0);
+    checkf("a falls to global", 3.0 / 4 - 0.03, sc);
+    dsymem_peek(m, DSY_TCP, "b.com", 4, &sc, 0);
+    checkf("b host kept", 2.0 / 3, sc);
+    check("boot clock rc", 0, dsymem_load(m, tpath, 500));
+    check("a clock behind the stamps keeps every entry", 3, (long)dsymem_count(m));
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void throttle_and_force(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    check("clean store writes nothing", 0, dsymem_save_due(m, tpath, 1000, 0, 0));
+    check("no file for clean", 0, file_exists());
+    feed(m, "a.com", 3, 1, 0, 50);
+    check("first save", 0, dsymem_save_due(m, tpath, 1000, 0, 0));
+    check("written", 1, file_exists());
+    struct stat st;
+    stat(tpath, &st);
+    check("mode 0600", 0600, (int)(st.st_mode & 0777));
+    check("size by hand 139", 139, (int)st.st_size);
+    unlink(tpath);
+    feed(m, "a.com", 3, 1, 0, 51);
+    check("throttled", 0, dsymem_save_due(m, tpath, 1300, 0, 0));
+    check("not written within 600s", 0, file_exists());
+    check("due after 600s", 0, dsymem_save_due(m, tpath, 1600, 0, 0));
+    check("written after 600s", 1, file_exists());
+    unlink(tpath);
+    check("unchanged not rewritten", 0, dsymem_save_due(m, tpath, 9000, 0, 0));
+    check("no rewrite", 0, file_exists());
+    check("force", 0, dsymem_save_due(m, tpath, 9001, 0, 1));
+    check("forced write", 1, file_exists());
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void clear_empties_and_saves(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "wan1");
+    feed(m, "x.com", 3, 1, 0, 50);
+    feed(m, "y.com", 4, 1, 0, 51);
+    check("saved before clear", 0, dsymem_save_due(m, tpath, 0, 0, 1));
+    dsymem_clear(m);
+    ranks_all_half("cleared ranks 0.5", m);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 3, &sc, 0);
+    checkf("cleared peek 0.5", 0.5, sc);
+    unlink(tpath);
+    check("cleared store saves unforced past the throttle", 0, dsymem_save_due(m, tpath, 600, 0, 0));
+    check("the unforced save wrote", 1, file_exists());
+    struct stat st;
+    stat(tpath, &st);
+    check("file rewritten empty: header with token wan1", 4 + 2 + 1 + 4 + 4 + 4, (int)st.st_size);
+    struct dsy_mem *r = dsymem_new(0);
+    check("cleared file loads", 0, dsymem_load(r, tpath, 100));
+    check("cleared file has no entries", 0, (long)dsymem_count(r));
+    check("cleared file keeps the token", 0, dsymem_epoch_token(r, "wan1"));
+    check("clear keeps the token", 0, dsymem_epoch_token(m, "wan1"));
+    struct dsy_top t[4];
+    check("cleared lists nothing", 0, (long)dsymem_recent(m, t, 4, 0));
+    check("cleared has no pending change", 0, (long)dsymem_take_changed(m, t, 4, 0));
+    dsymem_free(r);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void clear_keeps_probe_slots(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    check("first probe slot", 1, dsymem_acquire(m, DSY_TCP, "a.com"));
+    check("second probe slot", 1, dsymem_acquire(m, DSY_TCP, "a.com"));
+    check("third refused", 0, dsymem_acquire(m, DSY_TCP, "a.com"));
+    dsymem_clear(m);
+    check("clear does not free a held slot", 0, dsymem_acquire(m, DSY_TCP, "a.com"));
+    dsymem_release(m, DSY_TCP, "a.com");
+    check("a release after clear frees exactly one slot", 1, dsymem_acquire(m, DSY_TCP, "a.com"));
+    check("then the host is full again", 0, dsymem_acquire(m, DSY_TCP, "a.com"));
+    dsymem_release(m, DSY_TCP, "a.com");
+    dsymem_release(m, DSY_TCP, "a.com");
+    check("both released: a new flow probes", 1, dsymem_acquire(m, DSY_TCP, "a.com"));
+    dsymem_free(m);
+}
+
+static void epoch_same_token_keeps_memory(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    check("first token differs from none", 1, dsymem_epoch_token(m, "eth3"));
+    feed(m, "x.com", 1, 1, 0, 10);
+    check("same token does not bump", 0, dsymem_epoch_token(m, "eth3"));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("learned score kept", 2.0 / 3, sc);
+    struct dsy_top t[4];
+    check("learned host still listed", 1, (long)dsymem_recent(m, t, 4, 0));
+    check("empty token refused", 0, dsymem_epoch_token(m, ""));
+    check("16-byte token refused", 0, dsymem_epoch_token(m, "abcdefghijklmnop"));
+    check("null token refused", 0, dsymem_epoch_token(m, NULL));
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("refused tokens keep memory", 2.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void epoch_new_token_bumps(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "eth3");
+    feed(m, "x.com", 1, 1, 0, 10);
+    check("new token bumps", 1, dsymem_epoch_token(m, "ppp0"));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("old epoch no longer counts", 0.5, sc);
+    struct dsy_top t[4];
+    check("old epoch not listed", 0, (long)dsymem_recent(m, t, 4, 0));
+    check("old epoch has no pending change", 0, (long)dsymem_take_changed(m, t, 4, 0));
+    check("15-byte token accepted", 1, dsymem_epoch_token(m, "abcdefghijklmno"));
+    check("back to the first token bumps again", 1, dsymem_epoch_token(m, "eth3"));
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("returning to a token revives its memory", 2.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void token_persisted_across_load(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    dsymem_epoch_token(a, "eth3");
+    feed(a, "x.com", 1, 1, 0, 10);
+    dsymem_save_due(a, tpath, 0, 0, 1);
+    dsymem_free(a);
+    struct dsy_mem *b = dsymem_new(0);
+    dsymem_load(b, tpath, 100);
+    check("reloaded same token does not bump", 0, dsymem_epoch_token(b, "eth3"));
+    double sc = 0;
+    dsymem_peek(b, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("reloaded memory kept on same token", 2.0 / 3, sc);
+    check("reloaded new token bumps", 1, dsymem_epoch_token(b, "eth4"));
+    dsymem_peek(b, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("reloaded memory hidden on new token", 0.5, sc);
+    dsymem_free(b);
+    unlink(tpath);
+}
+
+static void switched_persisted(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    feed(a, "x.com", 5, 1, 0, 100);
+    feed(a, "x.com", 5, 1, 0, 160);
+    dsymem_save_due(a, tpath, 0, 0, 1);
+    dsymem_free(a);
+    struct dsy_mem *b = dsymem_new(0);
+    dsymem_load(b, tpath, 200);
+    struct dsy_top t[4];
+    check("one host listed after reload", 1, (long)dsymem_recent(b, t, 4, 0));
+    check_str("host", "x.com", t[0].host);
+    check("id", 5, t[0].id);
+    check("wins", 2, (long)t[0].wins);
+    check("losses", 0, (long)t[0].losses);
+    check("at is the switch, not the last update", 100, (long)t[0].at);
+    dsymem_free(b);
+    unlink(tpath);
+}
+
+static void old_version_file_loads_empty(void) {
+    uint8_t b[2048];
+    struct tent ok1 = {"host:a.com|route:0", 50, 0, {0}, 1, {3}, {1}, {2}};
+    tmp_path();
+    size_t n = build_file(b, 1, 0, 1, &ok1, 1, 0);
+    check("version 1 file loads empty", 0, load_count_now(b, n, 0, 100));
+    tmp_path();
+    n = build_file(b, 2, 0, 1, &ok1, 1, 0);
+    check("version 2 file loads empty", 0, load_count_now(b, n, 0, 100));
+    unlink(tpath);
+}
+
+static void every_record_marks_pending(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_top t[8];
+    feed(m, "x.com", 5, 1, 0, 10);
+    check("first win is pending", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check_str("changed host", "x.com", t[0].host);
+    check("changed id", 5, t[0].id);
+    check("changed at", 10, (long)t[0].at);
+    check("taken once", 0, (long)dsymem_take_changed(m, t, 8, 0));
+    feed(m, "x.com", 5, 1, 0, 11);
+    check("a reuse of the same top is pending", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check("its wins counted", 2, (long)t[0].wins);
+    check("at stays the switch", 10, (long)t[0].at);
+    feed(m, "x.com", 9, 1, 0, 12);
+    feed(m, "x.com", 9, 1, 0, 13);
+    check("records of another id give one line", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check("a tie keeps the lower id", 5, t[0].id);
+    feed(m, "x.com", 9, 1, 0, 14);
+    feed(m, "x.com", 9, 0, 0, 15);
+    check("two switches before a take give one line", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check("the last state wins", 5, t[0].id);
+    check("its wins", 2, (long)t[0].wins);
+    check("at the last switch", 15, (long)t[0].at);
+    feed(m, "y.com", 4, 0, 0, 20);
+    check("a host with no win is pending too", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check_str("the loser", "y.com", t[0].host);
+    check("listed with no wins", 0, (long)t[0].wins);
+    check("both are listed", 2, (long)dsymem_recent(m, t, 8, 0));
+    feed(m, "y.com", 6, 1, 0, 21);
+    feed(m, "z.com", 7, 1, 0, 22);
+    check("cap leaves the rest pending", 1, (long)dsymem_take_changed(m, t, 1, 0));
+    check("the rest come next", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    feed(m, "w.com", 3, 1, 0, 30);
+    dsymem_take_changed(m, t, 8, 0);
+    feed(m, "w.com", 3, 0, 0, 31);
+    check("a loss is pending too", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    check_str("the loss host", "w.com", t[0].host);
+    check("its losses", 1, (long)t[0].losses);
+    dsymem_free(m);
+}
+
+static void recent_lists_newest_oldest_first(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 40; i++) {
+        snprintf(sni, sizeof sni, "h%d.com", i);
+        feed(m, sni, 2, 1, 0, 1000 + (uint64_t)((i * 7) % 40));
+    }
+    struct dsy_top t[40];
+    check("capped at 32", 32, (long)dsymem_recent(m, t, 32, 0));
+    int ok = 1;
+    for (int i = 0; i < 32; i++)
+        if (t[i].at != 1008 + (uint64_t)i) ok = 0;
+    check("the 32 newest, oldest first", 1, ok);
+    snprintf(sni, sizeof sni, "h%d.com", 24);
+    check_str("1008 is h24", sni, t[0].host);
+    dsymem_free(m);
+}
+
+static void non_hostname_not_listed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_top t[8];
+    feed(m, "a\"b.com", 3, 1, 0, 10);
+    feed(m, "a\x01" "b.com", 3, 1, 0, 11);
+    feed(m, "\xc3\xa9t\xc3\xa9.com", 3, 1, 0, 12);
+    feed(m, "a_b.com", 3, 1, 0, 13);
+    check("no change for non-hostname names", 0, (long)dsymem_take_changed(m, t, 8, 0));
+    check("none listed", 0, (long)dsymem_recent(m, t, 8, 0));
+    feed(m, "Ok-1.Example.com", 3, 1, 0, 14);
+    check("a hostname is listed", 1, (long)dsymem_recent(m, t, 8, 0));
+    check_str("lowercased", "ok-1.example.com", t[0].host);
+    check("and changed", 1, (long)dsymem_take_changed(m, t, 8, 0));
+    dsymem_free(m);
+}
+
+static void boot_clock_load_is_not_rewritten(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    dsymem_epoch_token(a, "eth3");
+    feed(a, "x.com", 4, 1, 0, 1700000000);
+    dsymem_save_due(a, tpath, 0, 0, 1);
+    dsymem_free(a);
+    struct dsy_mem *m = dsymem_new(0);
+    check("boot clock load rc", 0, dsymem_load(m, tpath, 30));
+    check("host and global survive a clock at 30", 2, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 4, &sc, 0);
+    checkf("learned score survives", 2.0 / 3, sc);
+    unlink(tpath);
+    check("unforced save after an unchanged load", 0, dsymem_save_due(m, tpath, 0, 0, 0));
+    check("an unchanged load is not rewritten", 0, file_exists());
+    feed(m, "x.com", 4, 1, 0, 40);
+    dsymem_save_due(m, tpath, 0, 0, 1);
+    dsymem_free(m);
+    struct dsy_mem *r = dsymem_new(0);
+    dsymem_load(r, tpath, 1700000000 + DSYMEM_TTL_S - 5);
+    dsymem_peek(r, DSY_TCP, "x.com", 4, &sc, 0);
+    checkf("a use on a boot clock keeps the later stamp", 3.0 / 4, sc);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void load_that_drops_or_misses_is_saved(void) {
+    tmp_path();
+    struct dsy_mem *a = dsymem_new(0);
+    feed(a, "a.com", 4, 1, 0, 1000);
+    feed(a, "b.com", 4, 1, 0, 1000 + DSYMEM_TTL_S);
+    dsymem_save_due(a, tpath, 0, 0, 1);
+    dsymem_free(a);
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_load(m, tpath, 1000 + DSYMEM_TTL_S + 10);
+    unlink(tpath);
+    check("unforced save after a dropping load", 0, dsymem_save_due(m, tpath, 0, 0, 0));
+    check("a load that dropped an entry is saved", 1, file_exists());
+    dsymem_free(m);
+    unlink(tpath);
+    struct dsy_mem *z = dsymem_new(0);
+    dsymem_load(z, tpath, 100);
+    check("unforced save after a missing file", 0, dsymem_save_due(z, tpath, 0, 0, 0));
+    check("a missing file is written", 1, file_exists());
+    dsymem_free(z);
+    unlink(tpath);
+    uint8_t b[16] = "DSYMgarbage....";
+    spew(b, sizeof b);
+    struct dsy_mem *g = dsymem_new(0);
+    dsymem_load(g, tpath, 100);
+    unlink(tpath);
+    dsymem_save_due(g, tpath, 0, 0, 0);
+    check("a bad file is rewritten", 1, file_exists());
+    dsymem_free(g);
+    unlink(tpath);
+}
+
+static void token_return_revives_and_persists(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    double sc = 0;
+    dsymem_epoch_token(m, "eth3");
+    feed(m, "x.com", 1, 1, 0, 10);
+    dsymem_epoch_token(m, "ppp0");
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("B starts empty", 0.5, sc);
+    feed(m, "x.com", 2, 1, 0, 11);
+    feed(m, "x.com", 2, 1, 0, 12);
+    struct dsy_top t[4];
+    check("B lists its own learn", 1, (long)dsymem_recent(m, t, 4, 0));
+    check("B's top", 2, t[0].id);
+    check("back to A", 1, dsymem_epoch_token(m, "eth3"));
+    dsymem_peek(m, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("A's strategy back", 2.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "x.com", 2, &sc, 0);
+    checkf("B's learn not in A", 0.5, sc);
+    check("A lists its own top", 1, (long)dsymem_recent(m, t, 4, 0));
+    check("A's top", 1, t[0].id);
+    dsymem_save_due(m, tpath, 0, 0, 1);
+    dsymem_free(m);
+    struct dsy_mem *r = dsymem_new(0);
+    dsymem_load(r, tpath, 100);
+    check("both routes persisted", 4, (long)dsymem_count(r));
+    dsymem_peek(r, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("A after load", 2.0 / 3, sc);
+    check("B after load", 1, dsymem_epoch_token(r, "ppp0"));
+    dsymem_peek(r, DSY_TCP, "x.com", 2, &sc, 0);
+    checkf("B's strategy after load", 3.0 / 4, sc);
+    dsymem_peek(r, DSY_TCP, "x.com", 1, &sc, 0);
+    checkf("A's strategy hidden in B", 0.5, sc);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void keys_counts_current_names(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "eth3");
+    check("empty has no keys", 0, (long)dsymem_keys(m, 0));
+    feed(m, "a.com", 3, 1, 0, 10);
+    feed(m, "b.a.com", 3, 1, 0, 11);
+    feed(m, "c.com", 3, 0, 0, 12);
+    feed(m, "a_b.com", 3, 1, 0, 13);
+    check("three names, losers too", 3, (long)dsymem_keys(m, 0));
+    dsymem_epoch_token(m, "ppp0");
+    check("another route has none", 0, (long)dsymem_keys(m, 0));
+    feed(m, "d.com", 3, 1, 0, 14);
+    check("one on the new route", 1, (long)dsymem_keys(m, 0));
+    dsymem_epoch_token(m, "eth3");
+    check("the old route counts again", 3, (long)dsymem_keys(m, 0));
+    dsymem_free(m);
+}
+
+static void token_bar_does_not_fake_a_host(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "a|b");
+    feed(m, "x.com", 3, 1, 0, 10);
+    feed(m, "evil.com|route:a", 3, 1, 0, 11);
+    struct dsy_top t[4];
+    check("only the real host is listed", 1, (long)dsymem_recent(m, t, 4, 0));
+    check_str("its name", "x.com", t[0].host);
+    dsymem_free(m);
+}
+
+static void record_keeps_the_host_it_just_added(void) {
+    struct dsy_mem *m = dsymem_new(2);
+    feed(m, "a.example.com", 3, 1, 0, 100);
+    check("the host survives its own parent and global keys", 1, (long)dsymem_keys(m, 0));
+    struct dsy_top t[4];
+    check("it is listed", 1, (long)dsymem_recent(m, t, 4, 0));
+    check_str("its name", "a.example.com", t[0].host);
+    check("the table stays at its bound", 2, (long)dsymem_count(m));
+    dsymem_free(m);
+}
+
+static void save_drops_expired_entries(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "old.com", 3, 1, 0, 100);
+    feed(m, "new.com", 3, 1, 0, 100 + DSYMEM_TTL_S + 1);
+    check("three entries before the save", 3, (long)dsymem_count(m));
+    dsymem_save_due(m, tpath, 0, 100 + DSYMEM_TTL_S + 1, 1);
+    check("the expired host is gone from memory", 2, (long)dsymem_count(m));
+    struct dsy_top t[4];
+    check("one name listed", 1, (long)dsymem_recent(m, t, 4, 0));
+    check_str("the fresh one", "new.com", t[0].host);
+    dsymem_free(m);
+    struct dsy_mem *r = dsymem_new(0);
+    dsymem_load(r, tpath, 1);
+    check("the file lacks the expired host", 2, (long)dsymem_count(r));
+    feed(r, "z.com", 3, 1, 0, 2);
+    dsymem_save_due(r, tpath, 0, 2, 1);
+    check("stamps ahead of the clock are not expired", 3, (long)dsymem_count(r));
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+struct slow_save {
+    struct dsy_mem *m;
+    char fifo[128];
+    atomic_int armed;
+    atomic_int done;
+};
+
+static void *slow_saver(void *arg) {
+    struct slow_save *s = arg;
+    snprintf(s->fifo, sizeof s->fifo, "%s.tmp.%ld.%ld", tpath, (long)getpid(), (long)syscall(SYS_gettid));
+    mkfifo(s->fifo, 0600);
+    atomic_store(&s->armed, 1);
+    dsymem_save_due(s->m, tpath, 0, 0, 1);
+    atomic_store(&s->done, 1);
+    return NULL;
+}
+
+static void *idle_tick(void *arg) {
+    struct slow_save *s = arg;
+    dsymem_save_due(s->m, tpath, 1, 0, 0);
+    atomic_store(&s->done, 1);
+    return NULL;
+}
+
+static int wait_flag(atomic_int *f, int ms) {
+    for (int i = 0; i < ms && !atomic_load(f); i++) {
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(f);
+}
+
+static void clean_tick_not_blocked_by_a_save(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.com", 3, 1, 0, 50);
+    dsymem_save_due(m, tpath, 0, 0, 1);
+    struct slow_save a = {.m = m}, b = {.m = m};
+    pthread_t ta, tb;
+    pthread_create(&ta, NULL, slow_saver, &a);
+    wait_flag(&a.armed, 2000);
+    struct timespec ts = {0, 200000000};
+    nanosleep(&ts, NULL);
+    check("the forced save is held in its write", 0, atomic_load(&a.done));
+    pthread_create(&tb, NULL, idle_tick, &b);
+    check("a clean tick returns while a save is held", 1, wait_flag(&b.done, 500));
+    int rd = open(a.fifo, O_RDONLY | O_NONBLOCK);
+    check("the held save finishes once read", 1, wait_flag(&a.done, 5000));
+    if (rd >= 0) close(rd);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    unlink(a.fifo);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void expired_entries_do_not_rank(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "x.com", 5, 1, 0, 100);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "x.com", 5, &sc, 100 + DSYMEM_TTL_S);
+    checkf("at the TTL the win still counts", 2.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "x.com", 5, &sc, 101 + DSYMEM_TTL_S);
+    checkf("past the TTL the strategy is unknown again", 0.5, sc);
+    dsymem_peek(m, DSY_TCP, "x.com", 5, &sc, 50);
+    checkf("a clock behind the stamp keeps it", 2.0 / 3, sc);
+    uint8_t o[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "x.com", o, DSY_MEM_MAX, 100 + DSYMEM_TTL_S);
+    check("the winner ranks first at the TTL", 5, o[0]);
+    dsymem_rank(m, DSY_TCP, "x.com", o, DSY_MEM_MAX, 101 + DSYMEM_TTL_S);
+    check("past the TTL id 0 leads again", 0, o[0]);
+    check("and id 5 is back in id order", 5, o[5]);
+    dsymem_free(m);
+}
+
+static void save_keeps_what_follows_a_clock_correction(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "future.com", 3, 1, 0, 4000000000ull);
+    feed(m, "now.com", 3, 1, 0, 1000);
+    dsymem_save_due(m, tpath, 0, 1005, 1);
+    struct dsy_top t[4];
+    check("both names stay in memory", 2, (long)dsymem_recent(m, t, 4, 0));
+    dsymem_free(m);
+    struct dsy_mem *r = dsymem_new(0);
+    dsymem_load(r, tpath, 1005);
+    check("both names are in the file", 2, (long)dsymem_recent(r, t, 4, 0));
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void expired_hosts_are_not_listed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "x.com", 5, 1, 0, 100);
+    struct dsy_top t[4];
+    check("listed at the TTL", 1, (long)dsymem_recent(m, t, 4, 100 + DSYMEM_TTL_S));
+    check("counted at the TTL", 1, (long)dsymem_keys(m, 100 + DSYMEM_TTL_S));
+    check("not listed past the TTL", 0, (long)dsymem_recent(m, t, 4, 101 + DSYMEM_TTL_S));
+    check("not counted past the TTL", 0, (long)dsymem_keys(m, 101 + DSYMEM_TTL_S));
+    check("listed with a clock behind the stamp", 1, (long)dsymem_recent(m, t, 4, 50));
+    check("counted with a clock behind the stamp", 1, (long)dsymem_keys(m, 50));
+    check("a pending change past the TTL is not emitted", 0, (long)dsymem_take_changed(m, t, 4, 101 + DSYMEM_TTL_S));
+    feed(m, "x.com", 5, 1, 0, 200);
+    check("a pending change at the TTL is emitted", 1, (long)dsymem_take_changed(m, t, 4, 200 + DSYMEM_TTL_S));
+    dsymem_free(m);
+}
+
+static void fill(uint8_t *want, int *k, int from, int to) {
+    for (int id = from; id <= to; id++) want[(*k)++] = (uint8_t)id;
+}
+
+static void a_closing_host_leaves_id0_first_for_the_next(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "blocked-a.org", id, 0, 10);
+    qfeed(m, "blocked-a.org", 0, 0, 11);
+    qfeed(m, "blocked-a.org", 1, 0, 11);
+    uint8_t order[DSY_MEM_MAX], want[DSY_MEM_MAX];
+    int k = 0;
+    fill(want, &k, 0, DSY_MEM_MAX - 1);
+    check("rank count", DSY_MEM_MAX, dsymem_rank(m, DSY_QUIC, "open-b.org", order, DSY_MEM_MAX, 12));
+    check("an unseen host tries id 0 first", 0, order[0]);
+    check_mem("an unseen host ranks in id order", want, order, DSY_MEM_MAX);
+    double sc = 0;
+    dsymem_peek(m, DSY_QUIC, "open-b.org", 2, &sc, 12);
+    checkf("global id 2 untouched", 0.5, sc);
+    check("only the loser's own entry exists", 1, (long)dsymem_count(m));
+    dsymem_free(m);
+}
+
+static void a_never_won_loss_stays_on_its_host(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "www.lose.example", 4, 0, 0, 10);
+    qfeed(m, "www.lose.example", 4, 0, 10);
+    check("tcp and quic host entries only", 2, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "www.lose.example", 4, &sc, 10);
+    checkf("tcp loss on its own entry", 1.0 / 3, sc);
+    dsymem_peek(m, DSY_QUIC, "www.lose.example", 4, &sc, 10);
+    checkf("quic loss on its own entry", 1.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "mail.lose.example", 4, &sc, 10);
+    checkf("a tcp sibling sees no loss", 0.5, sc);
+    dsymem_peek(m, DSY_QUIC, "other.org", 4, &sc, 10);
+    checkf("an unseen quic host sees no loss", 0.5, sc);
+    struct dsy_top t[2];
+    check("both rows listed", 2, (long)dsymem_recent(m, t, 2, 10));
+    check("tcp row loss", 1, (long)t[0].losses);
+    check("quic row loss", 1, (long)t[1].losses);
+    dsymem_free(m);
+}
+
+static void a_won_hosts_loss_reaches_global(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "www.won.example", 5, 1, 0, 10);
+    feed(m, "www.won.example", 5, 0, 0, 11);
+    feed(m, "www.won.example", 3, 0, 0, 11);
+    check("host parent global", 3, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "fresh.org", 3, &sc, 11);
+    checkf("an unseen host sees the loss on global", 1.0 / 3 - 0.03, sc);
+    dsymem_peek(m, DSY_TCP, "fresh.org", 5, &sc, 11);
+    checkf("and the winner's loss too", 2.0 / 4 - 0.03, sc);
+    qfeed(m, "www.won.example", 6, 1, 12);
+    qfeed(m, "www.won.example", 2, 0, 12);
+    dsymem_peek(m, DSY_QUIC, "fresh.org", 2, &sc, 12);
+    checkf("quic: a won host's loss on global", 1.0 / 3 - 0.03, sc);
+    dsymem_free(m);
+}
+
+static void an_expired_win_does_not_share_losses(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "old.org", 5, 1, 0, 10);
+    feed(m, "old.org", 3, 0, 0, 11 + DSYMEM_TTL_S);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "fresh.org", 3, &sc, 11 + DSYMEM_TTL_S);
+    checkf("an expired win shares no loss", 0.5, sc);
+    dsymem_free(m);
+}
+
+static void an_expired_closed_host_starts_afresh(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "shut.example", id, 0, 100);
+    check("closed before expiry", 1, dsymem_closed(m, "shut.example", DSY_QCAT_MAX, 100));
+    qfeed(m, "shut.example", 3, 0, 101 + DSYMEM_TTL_S);
+    check("one new loss does not close it again", 0, dsymem_closed(m, "shut.example", DSY_QCAT_MAX, 101 + DSYMEM_TTL_S));
+    struct dsy_top t[2];
+    memset(t, 0xff, sizeof t);
+    check("listed", 1, (long)dsymem_recent(m, t, 2, 101 + DSYMEM_TTL_S));
+    check("its new id", 3, t[0].id);
+    check("no wins", 0, (long)t[0].wins);
+    check("only the new loss", 1, (long)t[0].losses);
+    check("not closed", 0, t[0].closed);
+    dsymem_free(m);
+}
+
+static void an_expired_win_does_not_revive(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "old.org", 5, 1, 0, 10);
+    feed(m, "old.org", 3, 0, 0, 11 + DSYMEM_TTL_S);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "old.org", 5, &sc, 11 + DSYMEM_TTL_S);
+    checkf("the old win is gone from the host", 0.5, sc);
+    struct dsy_top t[2];
+    dsymem_recent(m, t, 2, 11 + DSYMEM_TTL_S);
+    check("the row is the new loss", 3, t[0].id);
+    check("with no wins", 0, (long)t[0].wins);
+    check("and one loss", 1, (long)t[0].losses);
+    feed(m, "a.org", 5, 1, 0, 10);
+    feed(m, "b.org", 7, 1, 0, 11 + DSYMEM_TTL_S);
+    dsymem_peek(m, DSY_TCP, "c.org", 5, &sc, 11 + DSYMEM_TTL_S);
+    checkf("an expired global win is gone too", 0.5, sc);
+    dsymem_free(m);
+}
+
+static void an_expired_parent_forgets_its_hosts(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 3; i++) {
+        snprintf(sni, sizeof sni, "h%d.wide.com", i);
+        feed(m, sni, 8, 1, 0, 10);
+    }
+    for (int i = 0; i < 8; i++) feed(m, "h0.wide.com", 8, 1, 0, 11 + DSYMEM_TTL_S);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "new.wide.com", 8, &sc, 11 + DSYMEM_TTL_S);
+    checkf("one host since expiry: parent gated", 9.0 / 10 - 0.06, sc);
+    dsymem_free(m);
+}
+
+static void a_live_entry_keeps_accumulating(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "live.org", 5, 1, 0, 10);
+    feed(m, "live.org", 5, 0, 0, 10 + DSYMEM_TTL_S);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "live.org", 5, &sc, 10 + DSYMEM_TTL_S);
+    checkf("win and loss at the TTL", 2.0 / 4, sc);
+    feed(m, "live.org", 5, 1, 0, 5);
+    dsymem_peek(m, DSY_TCP, "live.org", 5, &sc, 5);
+    checkf("a clock behind the stamp keeps counting", 3.0 / 5, sc);
+    dsymem_free(m);
+}
+
+static void quic_untried_ids_lead_a_hosts_losses(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    qfeed(m, "blocked-a.org", DSY_QCAT_MAX, 1, 9);
+    for (int id = 0; id < DSY_QCAT_MAX; id++) qfeed(m, "blocked-a.org", id, 0, 10);
+    uint8_t order[DSY_MEM_MAX], want[DSY_MEM_MAX];
+    int k = 0;
+    fill(want, &k, DSY_QCAT_MAX, DSY_MEM_MAX - 1);
+    fill(want, &k, 0, DSY_QCAT_MAX - 1);
+    dsymem_rank(m, DSY_QUIC, "blocked-b.org", order, DSY_MEM_MAX, 11);
+    check_mem("b before its own tries: a's win, unknown, then a's losses", want, order, DSY_MEM_MAX);
+    for (int id = 0; id < 3; id++) qfeed(m, "blocked-b.org", id, 0, 12);
+    k = 0;
+    fill(want, &k, DSY_QCAT_MAX, DSY_MEM_MAX - 1);
+    fill(want, &k, 3, DSY_QCAT_MAX - 1);
+    fill(want, &k, 0, 2);
+    dsymem_rank(m, DSY_QUIC, "blocked-b.org", order, DSY_MEM_MAX, 13);
+    check_mem("b tries a's lower-scored losses before its own lost 0 1 2", want, order, DSY_MEM_MAX);
+    dsymem_free(m);
+}
+
+static void tcp_untried_ids_lead_a_hosts_losses(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "blocked-a.org", 40, 1, 30, 9);
+    for (int id = 0; id <= 5; id++) feed(m, "blocked-a.org", id, 0, 0, 10);
+    for (int id = 6; id <= 8; id++) feed(m, "blocked-b.org", id, 0, 0, 11);
+    uint8_t order[DSY_MEM_MAX], want[DSY_MEM_MAX];
+    int k = 0;
+    want[k++] = 40;
+    fill(want, &k, 9, 39);
+    fill(want, &k, 41, DSY_MEM_MAX - 1);
+    fill(want, &k, 0, 5);
+    fill(want, &k, 6, 8);
+    dsymem_rank(m, DSY_TCP, "blocked-b.org", order, DSY_MEM_MAX, 12);
+    check_mem("a's win, unknown, a's losses, then b's own", want, order, DSY_MEM_MAX);
+    feed(m, "blocked-b.org", 30, 1, 30, 13);
+    dsymem_rank(m, DSY_TCP, "blocked-b.org", order, DSY_MEM_MAX, 14);
+    check("a host's win leads", 30, order[0]);
+    check_mem("its losses still trail", want + DSY_MEM_MAX - 3, order + DSY_MEM_MAX - 3, 3);
+    dsymem_free(m);
+}
+
+static void every_id_tried_orders_losses_by_host_score(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "other-d.org", 9, 1, 0, 10);
+    for (int i = 0; i < 4; i++) feed(m, "other-d.org", 5, 0, 0, 10);
+    for (int id = 0; id < DSY_MEM_MAX; id++) feed(m, "blocked-c.org", id, 0, 0, 11);
+    feed(m, "blocked-c.org", 10, 0, 0, 12);
+    for (int i = 0; i < 2; i++) feed(m, "blocked-c.org", 20, 0, 0, 12);
+    uint8_t order[DSY_MEM_MAX], want[DSY_MEM_MAX];
+    int k = 0;
+    fill(want, &k, 0, 9);
+    fill(want, &k, 11, 19);
+    fill(want, &k, 21, DSY_MEM_MAX - 1);
+    want[k++] = 10;
+    want[k++] = 20;
+    dsymem_rank(m, DSY_TCP, "blocked-c.org", order, DSY_MEM_MAX, 13);
+    check_mem("1/3 in id order, then 1/4, then 1/5", want, order, DSY_MEM_MAX);
+    dsymem_free(m);
+}
+
+static void expired_host_losses_rank_as_unknown(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "x.com", 3, 0, 0, 100);
+    uint8_t o[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "x.com", o, DSY_MEM_MAX, 100 + DSYMEM_TTL_S);
+    check("a fresh loss trails", 3, o[DSY_MEM_MAX - 1]);
+    dsymem_rank(m, DSY_TCP, "x.com", o, DSY_MEM_MAX, 101 + DSYMEM_TTL_S);
+    check("an expired loss is back in id order", 3, o[3]);
+    dsymem_free(m);
+}
+
+static void host_winner_with_losses_stays_in_the_first_tier(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "mixed.org", 7, 1, 0, 10);
+    for (int i = 0; i < 4; i++) feed(m, "mixed.org", 7, 0, 0, 11);
+    feed(m, "mixed.org", 6, 0, 0, 12);
+    uint8_t o[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "mixed.org", o, DSY_MEM_MAX, 13);
+    check("a winner at 2/7 follows the unknowns", 7, o[DSY_MEM_MAX - 2]);
+    check("a pure loss at 1/3 goes after it", 6, o[DSY_MEM_MAX - 1]);
+    dsymem_free(m);
+}
+
+static void quic_and_tcp_keys_are_separate(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.example", 5, 1, 0, 10);
+    qfeed(m, "a.example", 6, 1, 10);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "a.example", 5, &sc, 10);
+    checkf("tcp win on 5 scores", 2.0 / 3, sc);
+    dsymem_peek(m, DSY_QUIC, "a.example", 5, &sc, 10);
+    checkf("quic 5 is unknown", 0.5, sc);
+    dsymem_peek(m, DSY_QUIC, "a.example", 6, &sc, 10);
+    checkf("quic win on 6 scores", 2.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "a.example", 6, &sc, 10);
+    checkf("tcp 6 is unknown", 0.5, sc);
+    uint8_t order[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_QUIC, "a.example", order, DSY_MEM_MAX, 10);
+    check("quic ranks its own win first", 6, order[0]);
+    dsymem_rank(m, DSY_TCP, "a.example", order, DSY_MEM_MAX, 10);
+    check("tcp ranks its own win first", 5, order[0]);
+    check("one host row per protocol", 2, (long)dsymem_keys(m, 10));
+    dsymem_free(m);
+}
+
+static void quic_probe_slots_are_their_own(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int i = 0; i < DSYMEM_MAX_CONCURRENT; i++) check("tcp slot", 1, dsymem_acquire(m, DSY_TCP, "s.example"));
+    check("tcp full", 0, dsymem_acquire(m, DSY_TCP, "s.example"));
+    check("quic slot of the same host", 1, dsymem_acquire(m, DSY_QUIC, "s.example"));
+    dsymem_release(m, DSY_QUIC, "s.example");
+    check("a quic release frees no tcp slot", 0, dsymem_acquire(m, DSY_TCP, "s.example"));
+    for (int i = 0; i < DSYMEM_MAX_CONCURRENT; i++) dsymem_release(m, DSY_TCP, "s.example");
+    dsymem_free(m);
+}
+
+static void closed_when_every_quic_id_failed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id < DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
+    check("id 24 untried: open", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 100));
+    qfeed(m, "c.example", DSY_QCAT_MAX, 0, 100);
+    check("every id failed: closed", 1, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 100));
+    check("case folded", 1, dsymem_closed(m, "C.Example", DSY_QCAT_MAX, 100));
+    for (int id = 1; id <= DSY_QCAT_MAX; id++) qfeed(m, "z.example", id, 0, 100);
+    check("id 0 untried: open", 0, dsymem_closed(m, "z.example", DSY_QCAT_MAX, 100));
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) feed(m, "t.example", id, 0, 0, 100);
+    check("tcp losses never close", 0, dsymem_closed(m, "t.example", DSY_QCAT_MAX, 100));
+    struct dsy_top t[8];
+    size_t n = dsymem_recent(m, t, 8, 100);
+    int tcp_closed = -1;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(t[i].host, "t.example") == 0) tcp_closed = t[i].closed;
+    check("a tcp row with every id lost is not closed", 0, tcp_closed);
+    check("unknown host open", 0, dsymem_closed(m, "u.example", DSY_QCAT_MAX, 100));
+    for (int id = 0; id < DSY_MEM_MAX; id++) qfeed(m, "w.example", id, 0, 100);
+    check("every slot failed: closed over the whole table", 1, dsymem_closed(m, "w.example", DSY_MEM_MAX - 1, 100));
+    check("ncat past the table is refused", 0, dsymem_closed(m, "w.example", DSY_MEM_MAX, 100));
+    check("negative ncat is refused", 0, dsymem_closed(m, "w.example", -1, 100));
+    qfeed(m, "c.example", 7, 1, 101);
+    check("one win reopens", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 101));
+    dsymem_free(m);
+}
+
+static void closed_expires_by_real_clock(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "e.example", id, 0, 100);
+    check("closed at the TTL", 1, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 100 + DSYMEM_TTL_S));
+    check("open past the TTL", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 101 + DSYMEM_TTL_S));
+    check("closed with a clock behind the stamp", 1, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 50));
+    dsymem_free(m);
+}
+
+static void host_without_win_is_listed_with_losses(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "l.example", 1, 0, 0, 10);
+    feed(m, "l.example", 3, 0, 0, 11);
+    feed(m, "l.example", 3, 0, 0, 12);
+    struct dsy_top t[4];
+    memset(t, 0xff, sizeof t);
+    check("a loser is listed", 1, (long)dsymem_recent(m, t, 4, 12));
+    check_str("its host", "l.example", t[0].host);
+    check("the most tried id", 3, t[0].id);
+    check("no wins", 0, (long)t[0].wins);
+    check("its losses count every slot", 3, (long)t[0].losses);
+    check("at is its last attempt", 12, (long)t[0].at);
+    check("tcp row", DSY_TCP, t[0].proto);
+    check("tcp is never closed", 0, t[0].closed);
+    check("its change is emitted", 1, (long)dsymem_take_changed(m, t, 4, 12));
+    check("emitted with no wins", 0, (long)t[0].wins);
+    feed(m, "l.example", 2, 1, 0, 13);
+    dsymem_recent(m, t, 4, 13);
+    check("a win takes the row", 2, t[0].id);
+    check("with its win", 1, (long)t[0].wins);
+    check("a winner counts only its own losses", 0, (long)t[0].losses);
+    check("at is the switch to it", 13, (long)t[0].at);
+    dsymem_free(m);
+}
+
+static void connect_failure_does_not_demote_id0_elsewhere(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_record_host(m, DSY_TCP, "dead.example", 0, 0, 0, "timeout", 10);
+    uint8_t order[DSY_MEM_MAX];
+    check("rank count", DSY_MEM_MAX, dsymem_rank(m, DSY_TCP, "fresh.org", order, DSY_MEM_MAX, 10));
+    check("a new host still tries id 0 first", 0, order[0]);
+    check("a sibling still tries id 0 first", DSY_MEM_MAX, dsymem_rank(m, DSY_TCP, "www.dead.example", order, DSY_MEM_MAX, 10));
+    check("sibling id 0 first", 0, order[0]);
+    dsymem_rank(m, DSY_TCP, "dead.example", order, DSY_MEM_MAX, 10);
+    check("the failing host moves id 0 back", 1, order[0]);
+    struct dsy_top t[2];
+    memset(t, 0xff, sizeof t);
+    check("the failing host is listed", 1, (long)dsymem_recent(m, t, 2, 10));
+    check_str("its host", "dead.example", t[0].host);
+    check("its id 0", 0, t[0].id);
+    check("no wins", 0, (long)t[0].wins);
+    check("its loss", 1, (long)t[0].losses);
+    check("at its attempt", 10, (long)t[0].at);
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "dead.example", 0, &sc, 10);
+    checkf("its own score holds the loss", 1.0 / 3, sc);
+    dsymem_free(m);
+}
+
+static void closed_quic_host_is_listed_closed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id < DSY_QCAT_MAX; id++) qfeed(m, "q.example", id, 0, 100);
+    struct dsy_top t[4];
+    memset(t, 0xff, sizeof t);
+    check("listed before the last id", 1, (long)dsymem_recent(m, t, 4, 100));
+    check("open while id 24 is untried", 0, t[0].closed);
+    check("a tie lists the lowest id", 0, t[0].id);
+    dsymem_take_changed(m, t, 4, 100);
+    qfeed(m, "q.example", DSY_QCAT_MAX, 0, 100);
+    memset(t, 0, sizeof t);
+    check("the closing loss is emitted", 1, (long)dsymem_take_changed(m, t, 4, 100));
+    check("emitted as quic", DSY_QUIC, t[0].proto);
+    check("emitted closed", 1, t[0].closed);
+    check("the tie still lists the lowest id", 0, t[0].id);
+    check("the closing row counts all 25 losses", 25, (long)t[0].losses);
+    check("the closing row has no win", 0, (long)t[0].wins);
+    qfeed(m, "q.example", 9, 0, 100);
+    memset(t, 0, sizeof t);
+    check("listed", 1, (long)dsymem_recent(m, t, 4, 100));
+    check_str("host without the prefix", "q.example", t[0].host);
+    check("quic row", DSY_QUIC, t[0].proto);
+    check("closed", 1, t[0].closed);
+    check("most tried", 9, t[0].id);
+    check("losses", 26, (long)t[0].losses);
+    qfeed(m, "o.example", 4, 0, 101);
+    memset(t, 0, sizeof t);
+    dsymem_recent(m, t, 4, 101);
+    check_str("newest last", "o.example", t[1].host);
+    check("open quic loser not closed", 0, t[1].closed);
+    check("open quic loser is quic", DSY_QUIC, t[1].proto);
+    check("not listed past its TTL", 0, (long)dsymem_recent(m, t, 4, 102 + DSYMEM_TTL_S));
+    dsymem_free(m);
+}
+
+static void stage3_file_loads_unchanged(void) {
+    tmp_path();
+    spew(dsymem_stage3, dsymem_stage3_len);
+    struct dsy_mem *m = dsymem_new(0);
+    check("load rc", 0, dsymem_load(m, tpath, 1700000010));
+    check("all four entries", 4, (long)dsymem_count(m));
+    double sc = 0;
+    dsymem_peek(m, DSY_TCP, "a.example.com", 5, &sc, 1700000010);
+    checkf("a 5 two wins", 3.0 / 4 - 5.0 / 1e7, sc);
+    dsymem_peek(m, DSY_TCP, "a.example.com", 7, &sc, 1700000010);
+    checkf("a 7 one loss", 1.0 / 3, sc);
+    dsymem_peek(m, DSY_TCP, "b.example.com", 3, &sc, 1700000010);
+    checkf("b 3 one win", 2.0 / 3 - 5.0 / 1e7, sc);
+    dsymem_peek(m, DSY_QUIC, "a.example.com", 5, &sc, 1700000010);
+    checkf("no quic from a tcp file", 0.5, sc);
+    struct dsy_top t[4];
+    check("two hosts listed", 2, (long)dsymem_recent(m, t, 4, 1700000010));
+    check("as tcp", DSY_TCP, t[0].proto + t[1].proto);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void longest_quic_key_fits(void) {
+    char host[DSYMEM_HOST_MAX + 1];
+    memset(host, 'a', DSYMEM_HOST_MAX);
+    host[DSYMEM_HOST_MAX] = 0;
+    for (int i = 63; i < DSYMEM_HOST_MAX; i += 64) host[i] = '.';
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "abcdefghijklmno");
+    qfeed(m, host, 2, 1, 10);
+    struct dsy_top t[2];
+    check("listed", 1, (long)dsymem_recent(m, t, 2, 10));
+    check_str("whole host", host, t[0].host);
+    check("quic", DSY_QUIC, t[0].proto);
+    tmp_path();
+    check("saved", 0, dsymem_save_due(m, tpath, 0, 10, 1));
+    dsymem_free(m);
+    m = dsymem_new(0);
+    dsymem_load(m, tpath, 10);
+    check("listed after load", 1, (long)dsymem_recent(m, t, 2, 10));
+    check_str("whole host after load", host, t[0].host);
+    double sc = 0;
+    dsymem_peek(m, DSY_QUIC, host, 2, &sc, 10);
+    checkf("its win after load", 2.0 / 3, sc);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+int main(void) {
+    first_qualifying_level_wins();
+    host_gate_level_via_peek();
+    unknown_half_in_id_order();
+    ewma_latency();
+    epoch_hides_old();
+    bounded_by_max_entries();
+    eviction_keeps_the_global_entries();
+    eviction_takes_an_old_routes_global();
+    eviction_takes_a_one_letter_host();
+    apex_has_no_parent_key();
+    first_latency_zero_reseeds();
+    roundtrip_preserves_rank_ewma_epoch_hosts();
+    truncated_loads_empty();
+    garbage_loads_empty();
+    bad_magic_loads_empty();
+    good_file_loads_control();
+    stale_crc_rejected();
+    bad_field_rejected();
+    loader_rejections();
+    failed_write_preserves_file();
+    ttl_drops_stale();
+    throttle_and_force();
+    clear_empties_and_saves();
+    clear_keeps_probe_slots();
+    epoch_same_token_keeps_memory();
+    epoch_new_token_bumps();
+    token_persisted_across_load();
+    switched_persisted();
+    old_version_file_loads_empty();
+    every_record_marks_pending();
+    recent_lists_newest_oldest_first();
+    non_hostname_not_listed();
+    boot_clock_load_is_not_rewritten();
+    load_that_drops_or_misses_is_saved();
+    token_return_revives_and_persists();
+    keys_counts_current_names();
+    token_bar_does_not_fake_a_host();
+    clean_tick_not_blocked_by_a_save();
+    record_keeps_the_host_it_just_added();
+    save_drops_expired_entries();
+    expired_entries_do_not_rank();
+    save_keeps_what_follows_a_clock_correction();
+    expired_hosts_are_not_listed();
+    quic_and_tcp_keys_are_separate();
+    quic_untried_ids_lead_a_hosts_losses();
+    tcp_untried_ids_lead_a_hosts_losses();
+    every_id_tried_orders_losses_by_host_score();
+    expired_host_losses_rank_as_unknown();
+    host_winner_with_losses_stays_in_the_first_tier();
+    quic_probe_slots_are_their_own();
+    closed_when_every_quic_id_failed();
+    closed_expires_by_real_clock();
+    host_without_win_is_listed_with_losses();
+    closed_quic_host_is_listed_closed();
+    connect_failure_does_not_demote_id0_elsewhere();
+    a_closing_host_leaves_id0_first_for_the_next();
+    a_never_won_loss_stays_on_its_host();
+    a_won_hosts_loss_reaches_global();
+    an_expired_win_does_not_share_losses();
+    an_expired_closed_host_starts_afresh();
+    an_expired_win_does_not_revive();
+    an_expired_parent_forgets_its_hosts();
+    a_live_entry_keeps_accumulating();
+    stage3_file_loads_unchanged();
+    longest_quic_key_fits();
+    return unit_done("dsymemmatch");
+}

@@ -55,6 +55,12 @@ function resolverOf(group: any, active: string) {
   }
   if (resolve.server)
     return { source: "group", servers: live(serverEntries(resolve.server)), health };
+  if (TUNNELS.some((tn) => tn.desync && tn.device === active))
+    return {
+      source: "desync-default",
+      servers: live(["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]),
+      health,
+    };
   const fw = RESOLVERS.resolvers.find((r) => r.interface === active)?.servers ?? [];
   return fw.length
     ? { source: "firmware", servers: live(fw), health }
@@ -1239,6 +1245,57 @@ const tunnelStatus = (tn: any) =>
     ? "off"
     : TUNNEL_STATUS_CYCLE[Math.floor(TUNNEL_TICK / 3) % TUNNEL_STATUS_CYCLE.length];
 
+const DESYNC_MEMORY = new Map<string, any[]>();
+
+const desyncRows = (tn: any): any[] => {
+  if (tn.enable === false) return [];
+  if (!DESYNC_MEMORY.has(tn.id)) {
+    const at = Math.floor(Date.now() / 1000);
+    DESYNC_MEMORY.set(tn.id, [
+      { key: "youtube.com", id: 3, wins: 6, losses: 2, at: at - 20, proto: "quic", closed: false },
+      {
+        key: "instagram.com",
+        id: 45,
+        wins: 2,
+        losses: 3,
+        at: at - 30,
+        proto: "tcp",
+        closed: false,
+      },
+      {
+        key: "rutracker.org",
+        id: 0,
+        wins: 0,
+        losses: 25,
+        at: at - 120,
+        proto: "quic",
+        closed: true,
+      },
+      {
+        key: "rutracker.org",
+        id: 30,
+        wins: 0,
+        losses: 4,
+        at: at - 300,
+        proto: "tcp",
+        closed: false,
+      },
+      { key: "discord.com", id: 22, wins: 5, losses: 0, at: at - 600, proto: "tcp", closed: false },
+      {
+        key: "youtube.com",
+        id: 7,
+        wins: 14,
+        losses: 1,
+        at: at - 3600,
+        proto: "tcp",
+        closed: false,
+      },
+      { key: "example.org", id: 0, wins: 3, losses: 0, at: at - 7200, proto: "tcp", closed: false },
+    ]);
+  }
+  return DESYNC_MEMORY.get(tn.id) as any[];
+};
+
 const tunnelState = (tn: any) => {
   const router = tunnelRouter(tn);
   const status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
@@ -1269,6 +1326,7 @@ const tunnelState = (tn: any) => {
     tcpOff: "",
     why: status === "router" ? "waiting for the router" : "",
     ...(router ? { router } : {}),
+    ...(tn.desync ? { desyncKeys: desyncRows(tn).length } : {}),
     active: nodes.filter((n: any) => n.state === "active").map((n: any) => n.name),
     groups: [],
     nodes,
@@ -1475,6 +1533,21 @@ app.post(`${API_BASE}/tunnels/:id/restart`, (c) => {
   if (!tn) return c.json({ error: "no such tunnel" }, 404);
   if (!tn.enable) return c.json({ error: "the tunnel is off" }, 409);
   return c.json({ queued: true }, 202);
+});
+
+app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
+  const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
+  if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
+  if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
+  return c.json({ keys: desyncRows(tn) });
+});
+
+app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {
+  const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
+  if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
+  if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
+  DESYNC_MEMORY.set(tn.id, []);
+  return c.body(null, 204);
 });
 
 app.get(`${API_BASE}/system/interfaces`, (c) =>
