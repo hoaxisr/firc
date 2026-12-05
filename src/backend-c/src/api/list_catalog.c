@@ -290,7 +290,7 @@ static void *fetch_thread(void *arg) {
     char errbuf[CURL_ERROR_SIZE] = "";
     size_t cap = f->provider[0] != '\0' ? FIRC_LIST_CATALOG_PROVIDER_MAX_BYTES : FIRC_LIST_CATALOG_MAX_BYTES;
     f->err = firc_sub_fetch_list_opts(f->url, cap, &body, &len, fetch_progress, f, &status,
-                                      errbuf, sizeof errbuf);
+                                      errbuf, sizeof errbuf, NULL);
     if (f->err != FIRC_OK) {
         firc_sub_fetch_reason(f->err, status, errbuf, f->reason, sizeof f->reason);
     } else {

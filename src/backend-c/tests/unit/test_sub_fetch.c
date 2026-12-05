@@ -996,10 +996,10 @@ TEST a_fetch_with_its_own_cap_is_limit_past_it(void) {
     long status = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_sub_fetch_list_opts(url_for("/big300k"), 1024, &body, &len, NULL, NULL, &status,
-                                                       errbuf, sizeof errbuf));
+                                                       errbuf, sizeof errbuf, NULL));
     ASSERT_EQ(NULL, body);
     ASSERT_EQ(FIRC_OK, firc_sub_fetch_list_opts(url_for("/list"), 1024, &body, &len, NULL, NULL, &status, errbuf,
-                                                sizeof errbuf));
+                                                sizeof errbuf, NULL));
     free(body);
     harness_stop(h);
     PASS();
@@ -1011,7 +1011,7 @@ TEST a_fetch_with_its_own_cap_fills_the_errbuf_on_a_transport_failure(void) {
     size_t len = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     ASSERT_EQ(FIRC_ERR_IO, firc_sub_fetch_list_opts("http://127.0.0.1:1/list", 1024, &body, &len, NULL, NULL, NULL,
-                                                    errbuf, sizeof errbuf));
+                                                    errbuf, sizeof errbuf, NULL));
     ASSERT(errbuf[0] != '\0');
     PASS();
 }

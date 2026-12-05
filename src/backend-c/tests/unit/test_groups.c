@@ -260,6 +260,75 @@ static bool jbool(cJSON *obj, const char *key) {
     return cJSON_IsTrue(v);
 }
 
+static const char *list_download_interface(cJSON *group, int index) {
+    cJSON *lists = cJSON_GetObjectItemCaseSensitive(group, "lists");
+    const cJSON *list = cJSON_GetArrayItem(lists, index);
+    return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(list, "downloadInterface"));
+}
+
+TEST list_download_interface_round_trips_through_group_crud(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    const char *path = "/api/v1/groups/0a1b2c3d";
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                             "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                             "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\","
+                             "\"downloadInterface\":\"abcdefghijklmno\"},"
+                             "{\"url\":\"https://b.example/list\"}]}", &out));
+    ASSERT_STR_EQ("abcdefghijklmno", list_download_interface(out, 0));
+    ASSERT_EQ(NULL, list_download_interface(out, 1));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\"}", &out));
+    ASSERT_STR_EQ("abcdefghijklmno", list_download_interface(out, 0));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", path,
+                             "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://c.example/list\"}]}", &out));
+    ASSERT_STR_EQ("abcdefghijklmno", list_download_interface(out, 0));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups",
+                             "{\"groups\":[{\"id\":\"0a1b2c3d\","
+                             "\"lists\":[{\"url\":\"https://c.example/list\"}]}]}", &out));
+    cJSON *groups = cJSON_GetObjectItemCaseSensitive(out, "groups");
+    ASSERT_STR_EQ("abcdefghijklmno", list_download_interface(cJSON_GetArrayItem(groups, 0), 0));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", path,
+                             "{\"lists\":[{\"url\":\"https://c.example/list\",\"downloadInterface\":\"\"}]}", &out));
+    ASSERT_EQ(NULL, list_download_interface(out, 0));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_EQ(NULL, list_download_interface(out, 0));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST group_crud_rejects_invalid_list_download_interfaces(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static const char *const values[] = {
+        "null", "7", "false", "{}", "[]", "\"wan/0\"", "\"..\"", "\"abcdefghijklmnop\"",
+    };
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char body[256];
+        snprintf(body, sizeof(body), "{\"name\":\"g\",\"interface\":\"eth0\","
+                 "\"lists\":[{\"url\":\"https://a.example/list\",\"downloadInterface\":%s}]}", values[i]);
+        cJSON *out = NULL;
+        ASSERT_EQm(values[i], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQ("lists.downloadInterface", jstr(out, "field"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                             "{\"name\":\"g\",\"interface\":\"eth0\",\"lists\":[{\"url\":\"https://a.example/list\","
+                             "\"downloadInterface\":\"wan0\\u0000extra\"}]}", NULL));
+    harness_stop(h);
+    PASS();
+}
+
 TEST get_groups_starts_empty(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -3349,6 +3418,8 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(stop_live_harness, NULL);
     RUN_TEST(get_groups_starts_empty);
+    RUN_TEST(list_download_interface_round_trips_through_group_crud);
+    RUN_TEST(group_crud_rejects_invalid_list_download_interfaces);
     RUN_TEST(the_api_takes_and_answers_an_interface_list);
     RUN_TEST(a_put_moves_a_live_group_between_list_lengths_both_ways);
     RUN_TEST(the_api_refuses_a_bad_interface_list_naming_the_field);

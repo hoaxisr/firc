@@ -899,12 +899,26 @@ TEST the_keys_old_file_counts_as_free_space(void)
     PASS();
 }
 
+TEST download_interfaces_have_distinct_cache_keys(void)
+{
+    char normal[17], empty[17], wan[17], tunnel[17];
+    firc_listcache_key("https://example.test/list", normal);
+    firc_listcache_key_for_interface("https://example.test/list", "", empty);
+    firc_listcache_key_for_interface("https://example.test/list", "ppp0", wan);
+    firc_listcache_key_for_interface("https://example.test/list", "tunvless0", tunnel);
+    ASSERT_STR_EQ(normal, empty);
+    ASSERT(strcmp(normal, wan) != 0);
+    ASSERT(strcmp(wan, tunnel) != 0);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(key_is_the_first_16_hex_of_the_url_sha256);
+    RUN_TEST(download_interfaces_have_distinct_cache_keys);
     RUN_TEST(room_the_8mib_reserve_decides_on_a_small_partition);
     RUN_TEST(room_the_tenth_reserve_decides_on_a_large_filesystem);
     RUN_TEST(room_the_half_rule_decides_when_the_cache_holds_much);

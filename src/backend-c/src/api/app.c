@@ -1876,6 +1876,12 @@ static void hand_over_lists(firc_app_t *app, firc_group_t *live, firc_group_t *a
         firc_group_list_t *a = firc_group_find_list(arrival, l->id);
         if (a == NULL) {
             sync_end_for_removed_list(app, live->id, l, "list removed");
+        } else if (strcmp(a->download_interface, l->download_interface) != 0) {
+            firc_sub_worker_cancel_list(app->sub_worker, live->id, l->id);
+            if (list_syncing(l)) {
+                l->last_check = 0;
+                sync_end_for_removed_list(app, live->id, l, "list download interface changed");
+            }
         } else if (!same_url(a, l) && list_syncing(l)) {
             sync_end_for_removed_list(app, live->id, l, "list url changed");
         }
@@ -1883,7 +1889,15 @@ static void hand_over_lists(firc_app_t *app, firc_group_t *live, firc_group_t *a
     for (size_t j = 0; j < live->n_lists; j++) {
         firc_group_list_t *l = live->lists[j];
         firc_group_list_t *a = firc_group_find_list(arrival, l->id);
-        if (a != NULL && same_url(a, l)) { carry_list(a, l); }
+        if (a != NULL && same_url(a, l)) {
+            carry_list(a, l);
+            if (strcmp(a->download_interface, l->download_interface) != 0) {
+                a->sync_seq = 0;
+                a->sync_state = FIRC_SUB_SYNC_IDLE;
+                a->sync_error[0] = '\0';
+                memset(&a->sync_progress, 0, sizeof(a->sync_progress));
+            }
+        }
     }
 }
 
@@ -2691,6 +2705,7 @@ static firc_err_t firc_app_request_sync_unlocked(firc_app_t *app, firc_id_t id, 
     job.group_id = id;
     job.list_id = l->id;
     if (firc_strset(&job.url, l->url) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    memcpy(job.download_interface, l->download_interface, sizeof(job.download_interface));
     job.has_hash = l->has_body_hash;
     job.cache_first = !l->has_body_hash;
     memcpy(job.expected_hash, l->body_hash, sizeof(job.expected_hash));
@@ -2839,6 +2854,7 @@ static firc_err_t firc_app_sync_list_now_unlocked(firc_app_t *app, firc_id_t id,
     job.group_id = id;
     job.list_id = list->id;
     if (firc_strset(&job.url, fetch_url) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    memcpy(job.download_interface, list->download_interface, sizeof(job.download_interface));
     job.has_hash = list->has_body_hash;
     memcpy(job.expected_hash, list->body_hash, sizeof(job.expected_hash));
     job.seq = ++app->sync_seq_counter;
@@ -3136,7 +3152,7 @@ void firc_app_sweep_list_cache(firc_app_t *app) {
         for (size_t j = 0; j < g->n_lists; j++) {
             const char *url = g->lists[j]->url;
             if (url == NULL || url[0] == '\0') { continue; }
-            firc_listcache_key(url, keys[k]);
+            firc_listcache_key_for_interface(url, g->lists[j]->download_interface, keys[k]);
             ptrs[k] = keys[k];
             k++;
         }

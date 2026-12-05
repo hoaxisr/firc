@@ -668,6 +668,40 @@ TEST a_follow_up_enqueued_while_running_runs_once_after(void) {
     PASS();
 }
 
+TEST canceling_a_list_discards_its_running_and_queued_work(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+
+    firc_sub_worker_t *w = worker_new(FIRC_SUB_WORKER_CAPACITY, sink_emit, &s);
+    ASSERT(w != NULL);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_start(w));
+    firc_sub_job_t running = job_for(0xD4, "/slow", 1);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &running));
+    ASSERT(wait_events(&s, FIRC_SUB_EV_STARTED, 1, 2000));
+
+    firc_sub_job_t follow_up = job_for(0xD4, "/a", 2);
+    firc_sub_job_t queued = job_for(0xD5, "/a", 3);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &follow_up));
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &queued));
+    firc_sub_worker_cancel_list(w, queued.group_id, queued.list_id);
+    ASSERT_EQ(1u, firc_sub_worker_waiting_for_test(w));
+    firc_sub_worker_cancel_list(w, running.group_id, running.list_id);
+    ASSERT_EQ(0u, firc_sub_worker_waiting_for_test(w));
+
+    firc_sub_job_t next = job_for(0xD4, "/b", 4);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &next));
+    ASSERT(wait_events(&s, FIRC_SUB_EV_RESULT, 1, 5000));
+    worker_free(w);
+
+    ASSERT_EQ(1u, sink_count(&s, FIRC_SUB_EV_RESULT));
+    ASSERT_EQ((uint64_t)4, sink_nth(&s, FIRC_SUB_EV_RESULT, 0)->seq);
+    sink_free(&s);
+    harness_stop(h);
+    PASS();
+}
+
 static firc_sub_job_t job_for_list(uint8_t group_byte, uint32_t list_no, const char *path,
                                    uint64_t seq) {
     firc_sub_job_t j = job_for(group_byte, path, seq);
@@ -1491,6 +1525,7 @@ int main(int argc, char **argv) {
     RUN_TEST(cancel_mid_fetch_posts_no_result);
     RUN_TEST(enqueue_folds_by_id_while_waiting);
     RUN_TEST(a_follow_up_enqueued_while_running_runs_once_after);
+    RUN_TEST(canceling_a_list_discards_its_running_and_queued_work);
     RUN_TEST(a_follow_up_is_never_dropped_by_a_full_queue);
     RUN_TEST(a_queued_follow_up_counts_against_the_capacity);
     RUN_TEST(two_lists_of_one_group_wait_in_two_slots);
