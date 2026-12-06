@@ -82,7 +82,9 @@ export function freeId(tunnels: { id: string }[]): string {
 }
 
 export function defaultTunnel(existing: Tunnel[]): Tunnel {
-  return normalizeTunnel({ id: freeId(existing), device: freeDevice(existing) });
+  const tunnel = normalizeTunnel({ id: freeId(existing), device: freeDevice(existing) });
+  tunnel.advanced.kernelTcp = true;
+  return tunnel;
 }
 
 export function defaultDesyncTunnel(existing: Tunnel[]): Tunnel {

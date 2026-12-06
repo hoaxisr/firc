@@ -1946,7 +1946,7 @@ definitions:
         example: false
         type: boolean
       kernelTcp:
-        description: 'The kernel terminates the TCP of groups routed into this tunnel and hands it to tunvless'
+        description: 'The kernel terminates IPv4 TCP from groups routed into this tunnel and hands it to tunvless. The WebUI enables this for new regular tunnels. Omitted values remain false in the API and saved configuration.'
         example: false
         type: boolean
       timeout:
