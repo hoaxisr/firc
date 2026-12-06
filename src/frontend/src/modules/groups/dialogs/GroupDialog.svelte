@@ -23,7 +23,7 @@
   import { presetChoices } from "../preset-sources.svelte";
   import IconPickerDialog from "./IconPickerDialog.svelte";
 
-  import { Eye, Globe, Link, LoaderCircle, Type, X } from "../../../components/ui/icons";
+  import { Eye, EyeOff, Globe, Link, LoaderCircle, Type, X } from "../../../components/ui/icons";
   import { BLOCK, DNS, isSink } from "../../../data/iface-choices";
   import { RULE_TYPES, type DeviceSelector, type Group, type ListRule } from "../../../types";
   import { coverageLabel } from "../../../utils/device-picker";
@@ -649,6 +649,9 @@
         <div class="gd-list-rows">
           {#each rows as row, i (row.key)}
             {@const problem = rowProblem(i)}
+            {@const previewPending = previewKey === row.key && previewLoading}
+            {@const previewExpanded = previewKey === row.key && !previewLoading}
+            {@const previewLabel = t(previewExpanded ? "Hide preview" : "Preview")}
             <div class="gd-list-row">
               {#if problem === null}
                 <span class="gd-list-name">{listName(rowUrls[i])}</span>
@@ -674,13 +677,16 @@
                   type="button"
                   small
                   class="gd-list-preview"
-                  aria-label={t("Preview")}
-                  title={t("Preview")}
-                  onclick={() => runPreview(row)}
-                  disabled={problem !== null || (previewLoading && previewKey === row.key)}
+                  aria-label={previewLabel}
+                  aria-expanded={previewExpanded}
+                  title={previewLabel}
+                  onclick={() => (previewExpanded ? resetPreview() : runPreview(row))}
+                  disabled={previewPending || (problem !== null && !previewExpanded)}
                 >
-                  {#if previewLoading && previewKey === row.key}
+                  {#if previewPending}
                     <LoaderCircle class="spin" size={18} />
+                  {:else if previewExpanded}
+                    <EyeOff size={18} />
                   {:else}
                     <Eye size={18} />
                   {/if}
