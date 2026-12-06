@@ -6,7 +6,7 @@
 
 extern const struct dialer_ops desync_dialer;
 
-int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, const char *mem_path,
+int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback_mark, const char *mem_path,
                       stack_ready_fn ready, void *arg);
 
 void desync_tunnel_save(void);

@@ -51,13 +51,13 @@ static int expand_label(const uint8_t *secret, const char *label, uint8_t *out, 
     return sc_hkdf_expand(SC_SHA256, secret, 32, info, i, out, out_n);
 }
 
-static int derive(struct dsy_qinit *q) {
+static int derive(struct dsy_qinit *q, int server) {
     const uint8_t *salt = q->version == DSYQ_V2 ? salt_v2 : q->version == DSYQ_D29 ? salt_d29 : salt_v1;
     int v2 = q->version == DSYQ_V2;
     uint8_t initial[32], client[32];
     int r = -1;
     if (sc_hkdf_extract(SC_SHA256, salt, sizeof salt_v1, q->dcid, q->dcid_len, initial) == 0 &&
-        expand_label(initial, "client in", client, 32) == 0 &&
+        expand_label(initial, server ? "server in" : "client in", client, 32) == 0 &&
         expand_label(client, v2 ? "quicv2 key" : "quic key", q->key, 16) == 0 &&
         expand_label(client, v2 ? "quicv2 iv" : "quic iv", q->iv, 12) == 0 &&
         expand_label(client, v2 ? "quicv2 hp" : "quic hp", q->hp, 16) == 0)
@@ -94,7 +94,7 @@ int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out) {
     out->token = tok ? token : NULL;
     out->token_len = (size_t)tok;
     out->pkt_len = p + (size_t)len;
-    if (derive(out) != 0) {
+    if (derive(out, 0) != 0) {
         memset(out, 0, sizeof *out);
         return -1;
     }
@@ -239,4 +239,27 @@ int dsyq_crypto_add(struct dsy_qcrypto *c, const uint8_t *plain, size_t n) {
     c->ch_len = (uint32_t)c->buf[1] << 16 | (uint32_t)c->buf[2] << 8 | c->buf[3];
     if (4 + (size_t)c->ch_len > sizeof c->buf) return -1;
     return c->have >= 4 + (size_t)c->ch_len ? 1 : 0;
+}
+
+
+int dsyq_rekey(struct dsy_qinit *q, const uint8_t *dcid) {
+    memcpy(q->dcid, dcid, q->dcid_len);
+    q->token = NULL;
+    q->token_len = 0;
+    return derive(q, 0);
+}
+
+int dsyq_server_reply(const struct dsy_qinit *client, const uint8_t *d, size_t n, struct dsy_qcrypto *c) {
+    struct dsy_qinit q;
+    if (dsyq_parse(d, n, &q) != 0 || q.version != client->version ||
+        q.dcid_len != client->scid_len || memcmp(q.dcid, client->scid, q.dcid_len) != 0) return 0;
+    memcpy(q.dcid, client->dcid, client->dcid_len);
+    q.dcid_len = client->dcid_len;
+    if (derive(&q, 1) != 0) return 0;
+    uint8_t plain[4096];
+    size_t len;
+    uint64_t pn;
+    if (dsyq_open(&q, d, n, plain, sizeof plain, &len, &pn) != 0) return 0;
+    if (crypto_pass(c, plain, len) != 0) return 0;
+    return c->have >= 4 && c->buf[0] == 0x02;
 }

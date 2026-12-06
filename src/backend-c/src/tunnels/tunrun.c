@@ -70,6 +70,12 @@ typedef struct {
 } drain_t;
 
 typedef struct {
+    char id[16];
+    bool wanted;
+    firc_tunnet_uplink_t u;
+} fallback_t;
+
+typedef struct {
     firc_tun_src_t *src;
     size_t *row_of;
     size_t n;
@@ -122,6 +128,8 @@ struct firc_tunrun {
     ext_t *ext;
     drain_t *drains;
     size_t n_drains;
+    fallback_t *fallback;
+    size_t n_fallback;
     firc_tunsubs_t *subs;
     const char *path;
     size_t list_max;
@@ -218,6 +226,83 @@ static void refresh(firc_tunrun_t *t, size_t i)
 }
 
 static ssize_t find(const firc_tunnels_t *all, const char *id);
+
+static fallback_t *fallback_find(firc_tunrun_t *t, const char *id)
+{
+    for (size_t i = 0; i < t->n_fallback; i++) {
+        if (strcmp(t->fallback[i].id, id) == 0) {
+            return &t->fallback[i];
+        }
+    }
+    return NULL;
+}
+
+static void fallback_refresh(firc_tunrun_t *t, fallback_t *f)
+{
+    const char *dev = NULL;
+    ssize_t i = find(&t->cur, f->id);
+    if (f->wanted && i >= 0 && t->cur.t[i].enable && !t->cur.t[i].desync &&
+        firc_tunsup_ready(t->sup, f->id)) {
+        dev = t->cur.t[i].device;
+    }
+    firc_err_t err = firc_tunnet_fallback_refresh(t->r, dev, &f->u);
+    if (err != FIRC_OK) {
+        FIRC_WARN("desync fallback %s: route not rewritten: %s", f->id, firc_err_str(err));
+    }
+}
+
+static void fallback_sweep(firc_tunrun_t *t)
+{
+    for (size_t i = 0; i < t->n_fallback;) {
+        fallback_t *f = &t->fallback[i];
+        if (f->wanted || firc_tunsup_holds_fallback(t->sup, f->u.mark)) {
+            i++;
+            continue;
+        }
+        firc_err_t err = firc_tunnet_uplink_remove(t->r, &f->u);
+        if (err != FIRC_OK) {
+            FIRC_WARN("desync fallback %s: route not removed: %s", f->id, firc_err_str(err));
+            i++;
+            continue;
+        }
+        *f = t->fallback[--t->n_fallback];
+    }
+}
+
+static void fallback_sync(firc_tunrun_t *t)
+{
+    for (size_t i = 0; i < t->n_fallback; i++) {
+        t->fallback[i].wanted = false;
+    }
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (!tun->enable || !tun->desync || tun->desync_fallback[0] == 0) {
+            continue;
+        }
+        fallback_t *f = fallback_find(t, tun->desync_fallback);
+        if (f == NULL) {
+            fallback_t *grown = realloc(t->fallback, (t->n_fallback + 1) * sizeof *grown);
+            if (grown == NULL) {
+                continue;
+            }
+            t->fallback = grown;
+            f = &grown[t->n_fallback];
+            memset(f, 0, sizeof *f);
+            firc_err_t err = firc_tunnet_fallback_apply(t->r, t->start, NULL, &f->u);
+            if (err != FIRC_OK) {
+                FIRC_WARN("desync fallback %s: route not set up: %s", tun->desync_fallback, firc_err_str(err));
+                continue;
+            }
+            snprintf(f->id, sizeof f->id, "%s", tun->desync_fallback);
+            t->n_fallback++;
+        }
+        f->wanted = true;
+    }
+    for (size_t i = 0; i < t->n_fallback; i++) {
+        fallback_refresh(t, &t->fallback[i]);
+    }
+    fallback_sweep(t);
+}
 
 static const down_t *key_find(const keys_t *k, const char *key)
 {
@@ -785,6 +870,12 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     }
     watch(t);
     inbound_event(t, st, ev);
+    if (ev == NULL || ev->kind == FIRC_TEV_READY) {
+        fallback_t *f = fallback_find(t, st->id);
+        if (f != NULL) {
+            fallback_refresh(t, f);
+        }
+    }
     if (ev == NULL || ev->kind != FIRC_TEV_READY) {
         return;
     }
@@ -905,6 +996,7 @@ static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
     if (c < 0 || !t->cur.t[c].desync) {
         firc_tunsubs_sweep(t->subs, &t->cur);
     }
+    fallback_sweep(t);
     ssize_t d = find_drain(t, id);
     if (d >= 0 && !firc_tunsup_holds(t->sup, id, t->drains[d].u.mark)) {
         release(t, (size_t)d);
@@ -1535,6 +1627,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     if (want && t->subs != NULL) {
         want_subs(t);
     }
+    fallback_sync(t);
     size_t n_bodies = 0;
     const firc_tun_body_t *bodies = firc_tunsubs_bodies(t->subs, &n_bodies);
     size_t k = 0;
@@ -1564,6 +1657,14 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
         }
         t->waiting[i] = false;
         run[k] = *tun;
+        if (tun->enable && tun->desync_fallback[0] != 0) {
+            fallback_t *f = fallback_find(t, tun->desync_fallback);
+            if (f == NULL) {
+                firc_log_from(FIRC_LOG_ERROR, tun->device, "not started, its desync fallback route could not be set up");
+                continue;
+            }
+            run[k].desync_fallback_mark = f->u.mark;
+        }
         run[k].src = t->sent[i].src;
         run[k].n_src = t->sent[i].n;
         marks[k] = mark;
@@ -1573,6 +1674,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     t->pushing = true;
     firc_err_t rc = firc_tunsup_apply(t->sup, &sel, marks);
     t->pushing = false;
+    fallback_sweep(t);
     if (rc != FIRC_OK) {
         FIRC_ERROR("tunnels: not every tunnel could be started: %s", firc_err_str(rc));
     }
@@ -2241,6 +2343,9 @@ void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname)
     if (t == NULL || t->stopped) {
         return;
     }
+    for (size_t i = 0; i < t->n_fallback; i++) {
+        fallback_refresh(t, &t->fallback[i]);
+    }
     for (size_t i = 0; i < t->cur.n; i++) {
         const char *dev = firc_tunnet_uplink_device(&t->cur.t[i], &t->cur);
         if (t->up[i].mark != 0 && dev != NULL && (ifname == NULL || strcmp(dev, ifname) == 0)) {
@@ -2285,6 +2390,10 @@ void firc_tunrun_stop(firc_tunrun_t *t, int grace_ms)
         t->guard_timer = 0;
     }
     firc_tunsup_stop(t->sup, grace_ms);
+    for (size_t i = 0; i < t->n_fallback; i++) {
+        t->fallback[i].wanted = false;
+    }
+    fallback_sweep(t);
     while (t->n_drains > 0) {
         release(t, t->n_drains - 1);
     }
@@ -2308,6 +2417,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free(t->ok);
     free(t->waiting);
     free(t->drains);
+    free(t->fallback);
     free_lan(t);
     free(t);
 }

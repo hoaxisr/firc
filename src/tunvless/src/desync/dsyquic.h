@@ -29,5 +29,7 @@ int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out);
 int dsyq_open(const struct dsy_qinit *q, const uint8_t *d, size_t n, uint8_t *plain, size_t cap, size_t *plain_len, uint64_t *pn);
 int dsyq_seal(const struct dsy_qinit *q, uint64_t pn, const uint8_t *plain, size_t plain_len, size_t pad_to, uint8_t *out, size_t cap, size_t *out_len);
 int dsyq_crypto_add(struct dsy_qcrypto *c, const uint8_t *plain, size_t n);
+int dsyq_rekey(struct dsy_qinit *q, const uint8_t *dcid);
+int dsyq_server_reply(const struct dsy_qinit *client, const uint8_t *d, size_t n, struct dsy_qcrypto *c);
 
 #endif

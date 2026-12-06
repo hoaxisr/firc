@@ -773,6 +773,11 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!parse_bool(v, &t->desync)) {
                 return fail(c, "must be true or false", "tunnels[%zu].desync", ti);
             }
+        } else if (strcmp(key, "desyncFallback") == 0) {
+            if (!copy_str(v, t->desync_fallback, sizeof t->desync_fallback) ||
+                (t->desync_fallback[0] != 0 && !id_ok(t->desync_fallback))) {
+                return fail(c, "a tunnel id or empty", "tunnels[%zu].desyncFallback", ti);
+            }
         } else if (strcmp(key, "advanced") == 0) {
             r = parse_advanced(c, v, ti, t);
         } else if (strcmp(key, "inbounds") == 0) {
@@ -901,6 +906,12 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
     }
     for (size_t i = 0; i < ts->n; i++) {
         const firc_tunnel_t *t = &ts->t[i];
+        if (t->desync_fallback[0] != 0) {
+            const firc_tunnel_t *fallback = find_id(ts, t->desync_fallback);
+            if (!t->desync || fallback == NULL || fallback->desync || fallback == t) {
+                return fail(c, "a desync fallback must name an ordinary tunnel", "tunnels[%zu].desyncFallback", i);
+            }
+        }
         if (t->desync && t->n_src > 0) {
             return fail(c, "a desync tunnel has no sources", "tunnels[%zu].sources", i);
         }
@@ -1266,6 +1277,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     kv_secs(e, "silence", t->silence_s);
     kv(e, "failback", t->failback ? "true" : "false", false);
     kv(e, "desync", t->desync ? "true" : "false", false);
+    if (t->desync_fallback[0] != 0) {
+        kv(e, "desyncFallback", t->desync_fallback, true);
+    }
     str(e, "advanced", false);
     map_start(e);
     kv_secs(e, "timeout", t->timeout_s);
@@ -1357,6 +1371,8 @@ bool firc_tunnel_same_argv(const firc_tunnel_t *a, const firc_tunnel_t *b)
 {
     return strcmp(a->id, b->id) == 0 && strcmp(a->device, b->device) == 0 && a->enable == b->enable &&
            a->uplink == b->uplink && strcmp(a->uplink_ref, b->uplink_ref) == 0 && a->desync == b->desync &&
+           strcmp(a->desync_fallback, b->desync_fallback) == 0 &&
+           a->desync_fallback_mark == b->desync_fallback_mark &&
            (a->desync || same_node_args(a, b)) && a->kernel_tcp == b->kernel_tcp;
 }
 

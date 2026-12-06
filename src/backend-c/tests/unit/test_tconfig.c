@@ -1067,6 +1067,35 @@ TEST desync_parses_and_emits(void) {
     PASS();
 }
 
+TEST desync_fallback_round_trips(void) {
+    static const char doc[] =
+        "tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: s1\n"
+        "  - id: s1\n    device: tunvless1\n    sources:\n" LINK;
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, sizeof doc - 1, &e));
+    ASSERT_STR_EQ("s1", a.t[0].desync_fallback);
+    ASSERT(saved_text(&a, file, sizeof file));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, file, strlen(file), &e));
+    ASSERT_STR_EQ("s1", b.t[0].desync_fallback);
+    ASSERT(firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    b.t[0].desync_fallback_mark = 1;
+    ASSERT(!firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    PASS();
+}
+
+TEST desync_fallback_rejects_missing_or_desync_target(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: missing\n",
+                   "tunnels[0].desyncFallback", "ordinary tunnel"));
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: d2\n"
+                   "  - id: d2\n    device: tunvless1\n    desync: true\n",
+                   "tunnels[0].desyncFallback", "ordinary tunnel"));
+    PASS();
+}
+
 TEST desync_default_false_emitted(void) {
     firc_tunnels_t a = {0};
     firc_tun_err_t e = {0};
@@ -1577,6 +1606,8 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(loads_every_field);
     RUN_TEST(desync_parses_and_emits);
+    RUN_TEST(desync_fallback_round_trips);
+    RUN_TEST(desync_fallback_rejects_missing_or_desync_target);
     RUN_TEST(desync_default_false_emitted);
     RUN_TEST(desync_must_be_a_bool);
     RUN_TEST(desync_rejects_sources);

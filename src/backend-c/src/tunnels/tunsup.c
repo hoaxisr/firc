@@ -77,6 +77,7 @@ typedef struct slot {
     bool deferred;
     pid_t stop_pid;
     uint32_t run_mark;
+    uint32_t run_fallback_mark;
     char run_dev[16];
     uint64_t start_seq;
     uint64_t update_seq;
@@ -1115,6 +1116,7 @@ static void spawn_past(slot_t *sl, bool open)
     char tcp_port[8];
     char tcp_pool[24];
     char mem[PATH_MAX];
+    char fallback_mark[16];
     if (t->desync) {
         if (!firc_tunnel_desync_path(t->id, mem, sizeof mem)) {
             firc_log_from(FIRC_LOG_ERROR, t->device, "the desync memory path is too long, not started");
@@ -1181,6 +1183,11 @@ static void spawn_past(slot_t *sl, bool open)
         argv[a++] = "--desync";
         argv[a++] = "--desync-mem";
         argv[a++] = mem;
+        if (t->desync_fallback_mark != 0) {
+            snprintf(fallback_mark, sizeof fallback_mark, "0x%x", (unsigned)t->desync_fallback_mark);
+            argv[a++] = "--desync-fallback-mark";
+            argv[a++] = fallback_mark;
+        }
     }
     argv[a] = NULL;
 
@@ -1213,6 +1220,7 @@ static void spawn_past(slot_t *sl, bool open)
     sl->started_ms = now_ms();
     snprintf(sl->run_dev, sizeof sl->run_dev, "%s", t->device);
     sl->run_mark = sl->mark;
+    sl->run_fallback_mark = t->desync_fallback_mark;
     if (firc_loop_add_fd(s->loop, sl->out_fd, EPOLLIN, out_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->err_fd, EPOLLIN, err_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->in_fd, EPOLLOUT, in_cb, sl) != FIRC_OK) {
@@ -1686,6 +1694,17 @@ bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id)
 {
     for (size_t i = 0; i < s->n; i++) {
         if (s->v[i]->pid > 0 && strcmp(s->v[i]->cfg.id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool firc_tunsup_holds_fallback(const firc_tunsup_t *s, uint32_t mark)
+{
+    for (size_t i = 0; i < s->n; i++) {
+        const slot_t *sl = s->v[i];
+        if (sl->pid > 0 && sl->run_fallback_mark == mark) {
             return true;
         }
     }

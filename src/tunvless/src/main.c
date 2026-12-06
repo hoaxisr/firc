@@ -70,6 +70,7 @@ static struct {
     int active, by, interval_s;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
+    uint32_t desync_fallback_mark;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -130,6 +131,7 @@ static void usage(FILE *f) {
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
+"      --desync-fallback-mark MARK  use this route while learning a strategy\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
 "\n"
@@ -221,7 +223,7 @@ static void raise_nofile(void) {
 }
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
-       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM };
+       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_FALLBACK_MARK };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -251,6 +253,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -316,6 +319,9 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_DESYNC_FALLBACK_MARK:
+            if (parse_uint(optarg, &g.desync_fallback_mark) != 0 || !g.desync_fallback_mark) goto bad;
+            break;
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
             g.tc.tcp_port = (int)v;
@@ -328,6 +334,7 @@ static int parse_args(int argc, char **argv) {
         default: usage(stderr); return 2;
         }
     }
+    if (!g.desync && g.desync_fallback_mark) goto bad;
     if (g.desync) {
         if (optind < argc || g.want_n || g.list || g.probe) {
             fprintf(stderr, LOG_E "--desync takes no nodes\n");
@@ -1004,7 +1011,7 @@ static int run_desync(void) {
     g_stop_hook = desync_tunnel_save;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
-    int rc = desync_tunnel_run(&g.tc, g.mark, g.desync_mem, desync_ready, NULL);
+    int rc = desync_tunnel_run(&g.tc, g.mark, g.desync_fallback_mark, g.desync_mem, desync_ready, NULL);
     kept_remove();
     return rc;
 }

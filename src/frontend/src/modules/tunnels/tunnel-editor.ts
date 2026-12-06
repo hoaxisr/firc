@@ -174,6 +174,7 @@ const RUN_FIELDS = [
   "silence",
   "failback",
   "uplink",
+  "desyncFallback",
   "advanced",
 ] as const;
 

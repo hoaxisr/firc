@@ -49,6 +49,7 @@ struct dsy_mem {
     char token[DSYMEM_TOKEN_MAX + 1];
     int dirty;
     unsigned dirty_gen;
+    uint64_t epoch;
     int saved;
     uint64_t last_save;
     size_t nbuckets;
@@ -107,6 +108,7 @@ bool dsymem_epoch_token(struct dsy_mem *m, const char *token) {
     pthread_mutex_lock(&m->mu);
     if (strcmp(m->token, token) != 0) {
         memcpy(m->token, token, n + 1);
+        m->epoch++;
         m->dirty = 1;
         m->dirty_gen++;
         bump = true;
@@ -131,6 +133,7 @@ void dsymem_clear(struct dsy_mem *m) {
         m->ent[i] = NULL;
     }
     m->count = 0;
+    m->epoch++;
     for (size_t i = 0; i < m->nbuckets; i++) m->buckets[i] = -1;
     m->dirty = 1;
     m->dirty_gen++;
@@ -276,12 +279,16 @@ static void afresh(struct entry *e) {
 }
 
 static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
-                   uint32_t latency_ms, const char *reason, uint64_t now_s, int levels) {
+                   uint32_t latency_ms, const char *reason, uint64_t now_s, int levels, uint64_t epoch) {
     char host[SNI_MAX + 1];
     if (!m || id >= DSY_MEM_MAX || normalize(sni, host) < 0) return;
     struct keys ks;
     int named = host_ok(host);
     pthread_mutex_lock(&m->mu);
+    if (epoch != UINT64_MAX && epoch != m->epoch) {
+        pthread_mutex_unlock(&m->mu);
+        return;
+    }
     build_keys(m, p, host, &ks);
     if (!success && levels > 1 && !has_win(find(m, ks.k[0], fnv(ks.k[0])), now_s)) levels = 1;
     if (levels < ks.n) ks.n = levels;
@@ -312,12 +319,72 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
 
 void dsymem_record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                    uint32_t latency_ms, const char *reason, uint64_t now_s) {
-    record(m, p, sni, id, success, latency_ms, reason, now_s, LEVELS);
+    record(m, p, sni, id, success, latency_ms, reason, now_s, LEVELS, UINT64_MAX);
 }
 
 void dsymem_record_host(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                         uint32_t latency_ms, const char *reason, uint64_t now_s) {
-    record(m, p, sni, id, success, latency_ms, reason, now_s, 1);
+    record(m, p, sni, id, success, latency_ms, reason, now_s, 1, UINT64_MAX);
+}
+
+uint64_t dsymem_epoch(struct dsy_mem *m) {
+    pthread_mutex_lock(&m->mu);
+    uint64_t epoch = m->epoch;
+    pthread_mutex_unlock(&m->mu);
+    return epoch;
+}
+
+void dsymem_record_epoch(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
+                         uint32_t latency_ms, const char *reason, uint64_t now_s, uint64_t epoch) {
+    record(m, p, sni, id, success, latency_ms, reason, now_s, LEVELS, epoch);
+}
+
+int dsymem_proven(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return -1;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, p, host, &ks);
+    const struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+    int best = -1;
+    double score = 0;
+    int max = p == DSY_QUIC ? DSY_QCAT_MAX + 1 : DSY_MEM_MAX;
+    if (e && !expired(e, now_s)) {
+        for (int id = 0; id < max; id++) {
+            const struct slot *sl = &e->slot[id];
+            if (!sl->s || (sl->s != sl->n && strcmp(sl->reason, "ok") != 0)) continue;
+            double sc = ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
+            if (best < 0 || sc > score) {
+                best = id;
+                score = sc;
+            }
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+    return best;
+}
+
+int dsymem_untried(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *order, int cap,
+                   uint64_t now_s, uint64_t epoch) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0 || !host_ok(host)) return 0;
+    struct keys ks;
+    uint8_t ranked[DSY_MEM_MAX];
+    int n = dsymem_rank(m, p, host, ranked, DSY_MEM_MAX, now_s);
+    int count = 0;
+    pthread_mutex_lock(&m->mu);
+    if (m->epoch == epoch) {
+        build_keys(m, p, host, &ks);
+        const struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+        if (e && expired(e, now_s)) e = NULL;
+        for (int i = 0; i < n && count < cap; i++) {
+            uint8_t id = ranked[i];
+            if (p == DSY_QUIC && id > DSY_QCAT_MAX) continue;
+            if (!e || !e->slot[id].n) order[count++] = id;
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+    return count;
 }
 
 static int expired(const struct entry *e, uint64_t now_s) {

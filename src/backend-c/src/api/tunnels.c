@@ -184,7 +184,8 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddNumberToObject(o, "interval", t->interval_s) != NULL &&
          cJSON_AddNumberToObject(o, "silence", t->silence_s) != NULL &&
          cJSON_AddBoolToObject(o, "failback", t->failback) != NULL &&
-         cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
+         cJSON_AddBoolToObject(o, "desync", t->desync) != NULL &&
+         (t->desync_fallback[0] == 0 || cJSON_AddStringToObject(o, "desyncFallback", t->desync_fallback) != NULL);
     if (ok) {
         ok = put_item(o, "advanced", adv);
         adv = NULL;
@@ -475,6 +476,7 @@ static const jkey_t TUNNEL_KEYS[] = {
     {"sources", T_ARR}, {"filter", T_STR},  {"order", T_ARR},    {"exclude", T_ARR},
     {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
+    {"desyncFallback", T_STR},
 };
 static const jkey_t INBOUND_KEYS[] = {
     {"port", T_NUM}, {"listen", T_STR}, {"node", T_STR}, {"user", T_STR}, {"password", T_STR}};

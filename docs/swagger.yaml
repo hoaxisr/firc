@@ -2026,6 +2026,9 @@ definitions:
         description: 'Free text shown next to the device, up to 63 bytes of UTF-8, no control characters; empty for none'
         example: PRAW-1
         type: string
+      desyncFallback:
+        description: ID of an ordinary tunnel used while no working desync strategy is known; empty for none
+        type: string
       desync:
         default: false
         description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; tunvless<N> only, never an uplink'

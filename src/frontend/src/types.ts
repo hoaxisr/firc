@@ -231,6 +231,7 @@ export type Tunnel = {
   silence: number;
   failback: boolean;
   desync: boolean;
+  desyncFallback?: string;
   filter: string;
   order: string[];
   exclude: string[];

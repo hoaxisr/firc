@@ -113,6 +113,7 @@ bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id);
 
 /* True while a child of tunnel id started with mark is not reaped, retired tunnels included. */
 bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark);
+bool firc_tunsup_holds_fallback(const firc_tunsup_t *s, uint32_t mark);
 
 /* Restarts the child of tunnel id even when nothing changed; FIRC_ERR_NOENT unknown, FIRC_ERR_STATE disabled. */
 firc_err_t firc_tunsup_restart(firc_tunsup_t *s, const char *id);

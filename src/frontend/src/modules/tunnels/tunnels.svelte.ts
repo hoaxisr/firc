@@ -243,6 +243,9 @@ export class TunnelsStore {
   removeTunnel(id: string) {
     const index = this.data.findIndex((tunnel) => tunnel.id === id);
     if (index >= 0) this.data.splice(index, 1);
+    for (const tn of this.data) {
+      if (tn.desyncFallback === id) tn.desyncFallback = undefined;
+    }
   }
 
   async saveChanges(): Promise<void> {

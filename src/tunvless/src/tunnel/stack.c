@@ -1577,7 +1577,7 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (c->no_due || !g_dl->ops->due) return 0;
     int dr = g_dl->ops->due(SESS(c), now_ms, next_ms);
-    if (dr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
+    if (dr == SEND_REDIAL || dr == SEND_REDIAL_TAKEN) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
     if (dr != SEND_OK) return -1;
     if (*next_ms == -2) {
         c->no_due = 1;
@@ -1589,12 +1589,16 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
 
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);
+    if (sr == SEND_REDIAL_TAKEN) {
+        c->sent_any = 1;
+        return conn_redial(c) == 0 ? SEND_REDIAL_TAKEN : SEND_FATAL;
+    }
     if (sr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : SEND_FATAL;
     if (sr == SEND_OK) c->sent_any = 1;
     int next;
     if (sr == SEND_OK) {
         int dr = conn_due(c, g_now_ns / 1000000, &next);
-        if (dr == SEND_REDIAL) return SEND_REDIAL;
+        if (dr == SEND_REDIAL) return SEND_REDIAL_TAKEN;
         if (dr) return SEND_FATAL;
     }
     return sr;
@@ -1700,6 +1704,10 @@ static int early_flush(struct conn *c, const struct tun_dev *tun) {
             memcpy(&dl, c->early + c->early_off, sizeof(dl));
             if (dl > c->early_n - c->early_off - sizeof(dl)) return -1;
             int sr = upstream_send(c, c->early + c->early_off + sizeof(dl), dl);
+            if (sr == SEND_REDIAL_TAKEN) {
+                c->early_off += (uint32_t)sizeof(dl) + dl;
+                return SEND_REDIAL;
+            }
             if (sr == SEND_REDIAL) return SEND_REDIAL;
             if (sr == SEND_REFUSE) {
                 udp_refuse(c->ib_udp ? NULL : tun, &c->key, 8 + dl);
@@ -1715,6 +1723,10 @@ static int early_flush(struct conn *c, const struct tun_dev *tun) {
          * assembles them in one TUNNEL_BUF buffer, and a full-size chunk would not fit. */
         if (chunk > TUNNEL_BUF - 2048) chunk = TUNNEL_BUF - 2048;
         int sr = upstream_send(c, c->early + c->early_off, chunk);
+        if (sr == SEND_REDIAL_TAKEN) {
+            c->early_off += (uint32_t)chunk;
+            return SEND_REDIAL;
+        }
         if (sr == SEND_REDIAL) return SEND_REDIAL;
         if (sr == SEND_AGAIN) return 1;
         if (sr != SEND_OK) return -1;
@@ -2194,6 +2206,7 @@ static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned cha
     }
 
     int sr = udp_send_dgram(c, p, dn);
+    if (sr == SEND_REDIAL_TAKEN) return 1;
     if (sr == SEND_REDIAL) return 0;
     if (sr == SEND_REFUSE) {
         udp_refuse(tun, &c->key, 8 + dn);
@@ -2333,6 +2346,11 @@ static void up_flush(const struct tun_dev *tun) {
         if (!cut) cut = g_ls->up.n;
         size_t n = g_ls->up.n - off < cut ? g_ls->up.n - off : cut;
         int sr = send_or_wait(c, tun, g_ls->up.buf + off, n);
+        if (sr == SEND_REDIAL_TAKEN) {
+            c->client_seq += (uint32_t)n;
+            c->ack_due = 1;
+            return;
+        }
         if (sr == SEND_REDIAL) return;
         if (sr == SEND_CLOSED) return;
         if (sr == SEND_AGAIN) {
@@ -2645,6 +2663,12 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
 
     TR("client data %zu bytes -> server%s\n", data_n, fin ? " (and FIN)" : "");
     int sr = data_n ? send_or_wait(c, tun, pkt + off, data_n) : SEND_OK;
+    if (sr == SEND_REDIAL_TAKEN) {
+        c->client_seq += (uint32_t)data_n;
+        if (fin) { c->client_seq += 1; c->client_fin = 1; }
+        c->ack_due = 1;
+        return;
+    }
     if (sr == SEND_REDIAL) return;
     if (sr == SEND_CLOSED) return;                  /* the packet did not go and never will */
     if (sr == SEND_AGAIN) {
@@ -2810,7 +2834,7 @@ static int sock_read(struct conn *c, const struct tun_dev *tun) {
         }
         kb_add(c, 0, (uint64_t)n);
         int sr = upstream_send(c, buf, (size_t)n);
-        if (sr == SEND_REDIAL) return 0;
+        if (sr == SEND_REDIAL || sr == SEND_REDIAL_TAKEN) return 0;
         if (sr == SEND_AGAIN) {
             if (early_hold(c, buf, (size_t)n) == 0) return 0;
             conn_reset(c, tun);
@@ -2961,7 +2985,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (first_wait_left(c, now) == 0) {
         c->fw_again = 0;
         int sr = upstream_send(c, NULL, 0);
-        if (sr == SEND_REDIAL) return 0;
+        if (sr == SEND_REDIAL || sr == SEND_REDIAL_TAKEN) return 0;
         if (sr == SEND_FATAL) {
             conn_reset(c, tun);
             return 1;
@@ -3868,6 +3892,8 @@ static int conn_redial(struct conn *c) {
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
     c->fd = -1;
+    c->fm_wait = 1;
+    c->no_due = 0;
     __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
     c->pending = 1;
     if (conn_submit(c) != 0) {
@@ -4062,7 +4088,7 @@ static int loop_turn(struct loop *L, int max_ms) {
          * EPOLLOUT on a writable descriptor would wake the loop on every turn for nothing. */
         if (c->ack_hold && !c->ack_due) c->ack_hold = 0;
         unsigned arm = (want ? ARM_IN : 0u) | (c->ack_hold || c->fm_wait == 2 ? ARM_OUT : 0u);
-        if (!c->mux && arm != c->armed) {
+        if (!c->mux && c->fd >= 0 && arm != c->armed) {
             struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) |
                                                (arm & ARM_OUT ? EPOLLOUT : 0u),
                                      .data = { .u32 = (uint32_t)(c - g_conns) } };

@@ -1530,7 +1530,36 @@ static void longest_quic_key_fits(void) {
     unlink(tpath);
 }
 
+static void fallback_requires_a_live_host_win(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t order[DSY_MEM_MAX];
+    uint64_t epoch = dsymem_epoch(m);
+    check("fresh host needs fallback", -1, dsymem_proven(m, DSY_TCP, "a.example.com", 100));
+    feed(m, "b.example.com", 3, 1, 10, 100);
+    check("another host does not prove a strategy", -1, dsymem_proven(m, DSY_TCP, "a.example.com", 100));
+    qfeed(m, "a.example.com", 4, 1, 100);
+    check("quic win is independent", -1, dsymem_proven(m, DSY_TCP, "a.example.com", 100));
+    check("quic winner", 4, dsymem_proven(m, DSY_QUIC, "a.example.com", 100));
+    dsymem_record_epoch(m, DSY_TCP, "a.example.com", 7, 1, 10, "ok", 101, epoch);
+    check("background win enables desync", 7, dsymem_proven(m, DSY_TCP, "a.example.com", 101));
+    dsymem_record_epoch(m, DSY_TCP, "a.example.com", 7, 0, 0, "reset", 102, epoch);
+    check("lost winner uses fallback again", -1, dsymem_proven(m, DSY_TCP, "a.example.com", 102));
+    for (int i = 0; i < DSY_MEM_MAX; i++) feed(m, "exhausted.example.com", i, 0, 0, 103);
+    check("no untried TCP strategies", 0,
+          dsymem_untried(m, DSY_TCP, "exhausted.example.com", order, DSY_MEM_MAX, 103, epoch));
+    check("exhausted host stays on fallback", -1, dsymem_proven(m, DSY_TCP, "exhausted.example.com", 103));
+    check("QUIC catalog independent", DSY_QCAT_MAX + 1,
+          dsymem_untried(m, DSY_QUIC, "exhausted.example.com", order, DSY_MEM_MAX, 103, epoch));
+    dsymem_clear(m);
+    dsymem_record_epoch(m, DSY_TCP, "a.example.com", 8, 1, 1, "ok", 104, epoch);
+    check("cleared epoch ignores late probe", -1, dsymem_proven(m, DSY_TCP, "a.example.com", 104));
+    check("cleared epoch has no further jobs", 0,
+          dsymem_untried(m, DSY_TCP, "a.example.com", order, DSY_MEM_MAX, 104, epoch));
+    dsymem_free(m);
+}
+
 int main(void) {
+    fallback_requires_a_live_host_win();
     first_qualifying_level_wins();
     host_gate_level_via_peek();
     unknown_half_in_id_order();
