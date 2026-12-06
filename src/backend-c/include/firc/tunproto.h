@@ -72,6 +72,7 @@ typedef struct {
     bool dsy_reset;
     bool dsy_quic;
     bool dsy_closed;
+    bool dsy_fallback;
     int dsy_id;
     uint32_t dsy_keys;
     uint32_t wins, losses;

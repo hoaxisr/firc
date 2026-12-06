@@ -1269,7 +1269,8 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
              cJSON_AddNumberToObject(e, "losses", (double)rows[i].losses) != NULL &&
              cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&
              cJSON_AddStringToObject(e, "proto", rows[i].quic ? "quic" : "tcp") != NULL &&
-             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && cJSON_AddItemToArray(a, e);
+             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL &&
+             (!rows[i].fallback || cJSON_AddBoolToObject(e, "fallback", true) != NULL) && cJSON_AddItemToArray(a, e);
         if (!ok) {
             cJSON_Delete(e);
         }

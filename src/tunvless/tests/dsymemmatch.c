@@ -1558,7 +1558,30 @@ static void fallback_requires_a_live_host_win(void) {
     dsymem_free(m);
 }
 
+static void fallback_rows_follow_proven_strategies(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_set_fallback(m, true);
+    struct dsy_top t[2];
+    dsymem_note_fallback(m, DSY_TCP, "a.example.com", 100);
+    check("fallback listed before first attempt", 1, (long)dsymem_take_changed(m, t, 2, 100));
+    check("fallback flag", 1, t[0].fallback);
+    check("no attempts yet", 0, t[0].losses);
+    feed(m, "a.example.com", 7, 1, 10, 101);
+    check("learned row changed", 1, (long)dsymem_take_changed(m, t, 2, 101));
+    check("winner clears fallback", 0, t[0].fallback);
+    check("winner shown", 7, t[0].id);
+    feed(m, "a.example.com", 7, 0, 0, 102);
+    check("lost row changed", 1, (long)dsymem_take_changed(m, t, 2, 102));
+    check("lost winner uses fallback again", 1, t[0].fallback);
+    dsymem_note_fallback(m, DSY_QUIC, "a.example.com", 103);
+    check("quic fallback listed", 1, (long)dsymem_take_changed(m, t, 2, 103));
+    check("quic fallback flag", 1, t[0].fallback);
+    check("quic not closed", 0, t[0].closed);
+    dsymem_free(m);
+}
+
 int main(void) {
+    fallback_rows_follow_proven_strategies();
     fallback_requires_a_live_host_win();
     first_qualifying_level_wins();
     host_gate_level_via_peek();

@@ -642,15 +642,15 @@ static size_t dsy_find(const slot_t *sl, const char *key, bool quic)
     return sl->n_dsy;
 }
 
-static bool dsy_none(int id, uint32_t wins)
+static bool dsy_none(int id, uint32_t wins, bool fallback)
 {
-    return id == 0 && wins > 0;
+    return !fallback && id == 0 && wins > 0;
 }
 
 static size_t dsy_oldest_none(const slot_t *sl)
 {
     for (size_t i = 0; i < sl->n_dsy; i++) {
-        if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins)) {
+        if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins, sl->dsy[i].fallback)) {
             return i;
         }
     }
@@ -668,7 +668,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
         at = dsy_oldest_none(sl);
         if (at == sl->n_dsy) {
-            if (dsy_none(ev->dsy_id, ev->wins)) {
+            if (dsy_none(ev->dsy_id, ev->wins, ev->dsy_fallback)) {
                 return;
             }
             at = 0;
@@ -686,6 +686,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->at = ev->at;
     e->quic = ev->dsy_quic;
     e->closed = ev->dsy_closed;
+    e->fallback = ev->dsy_fallback;
 }
 
 static void on_out_line(const char *line, size_t len, void *ud)
@@ -2025,7 +2026,7 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
     size_t n = 0;
     for (int none = 0; none < 2; none++) {
         for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
-            if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
+            if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins, sl->dsy[i].fallback) == (none == 1)) {
                 out[n] = sl->dsy[i];
                 if (out[n].at > 0 && now_s - out[n].at > 86400) {
                     out[n].closed = false;

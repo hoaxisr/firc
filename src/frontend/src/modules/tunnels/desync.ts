@@ -7,6 +7,7 @@ export function strategyLabel(id: number, t: (key: string) => string, proto = "t
 }
 
 export function rowVerdict(row: DesyncKey, t: (key: string) => string): string {
+  if (row.fallback) return t("via fallback");
   if (row.closed) return t("closed, via TCP");
   if (row.wins === 0) return t("did not open");
   return strategyLabel(row.id, t, row.proto);

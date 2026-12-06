@@ -638,6 +638,7 @@ static int dsy_qdecide(struct dsy_sess *s) {
             held[n] = q->held[i];
             len[n++] = q->held_n[i];
         }
+        dsymem_note_fallback(g_mem, DSY_QUIC, sni, dsy_now_s());
         dsylearn_submit(DSY_QUIC, sni, s->addr, s->port, held, len, n);
         return dsy_qpass(s);
     }
@@ -761,6 +762,7 @@ static int dsy_run_play(struct dsy_sess *s, const struct dsy_hello *h) {
         }
         const uint8_t *data = s->flight;
         size_t len = h->end;
+        dsymem_note_fallback(g_mem, DSY_TCP, sni, dsy_now_s());
         dsylearn_submit(DSY_TCP, sni, s->addr, s->port, &data, &len, 1);
         return dsy_passthru(s);
     }
@@ -888,7 +890,7 @@ static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
     size_t keys = n ? dsymem_keys(g_mem, dsy_now_s()) : 0;
     for (size_t i = 0; i < n; i++)
         ctl_emit_dsy(t[i].host, t[i].id, t[i].wins, t[i].losses, t[i].at, t[i].proto == DSY_QUIC, t[i].closed,
-                     keys);
+                     t[i].fallback, keys);
 }
 
 static void dsy_tick(uint64_t now_ms) {
@@ -1031,6 +1033,7 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
     g_fallback_mark = fallback_mark;
     g_mem = dsymem_new(DSY_MEM_ENTRIES);
     if (!g_mem) return 1;
+    dsymem_set_fallback(g_mem, fallback_mark != 0);
     g_mem_path[0] = 0;
     if (mem_path && *mem_path) {
         snprintf(g_mem_path, sizeof g_mem_path, "%s", mem_path);

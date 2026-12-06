@@ -249,6 +249,7 @@ export type DesyncKey = {
   at: number;
   proto: "tcp" | "quic";
   closed: boolean;
+  fallback?: boolean;
 };
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };

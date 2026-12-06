@@ -2568,6 +2568,10 @@ definitions:
         description: 'QUIC only: every QUIC strategy failed, the name goes over TCP until the memory expires; false once at is more than 24 hours past'
         example: false
         type: boolean
+      fallback:
+        description: New connections use the fallback tunnel because no strategy is currently proven
+        example: false
+        type: boolean
       id:
         description: 'Leading strategy, 0 to 45 for tcp, 0 to 24 for quic; with wins 0 the most tried one'
         example: 7

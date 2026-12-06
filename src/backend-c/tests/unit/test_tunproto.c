@@ -518,6 +518,16 @@ TEST parse_dsy_reads_proto_and_closed(void)
     PASS();
 }
 
+TEST parse_dsy_fallback(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"fallback\":true,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT(e.dsy_fallback);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"fallback\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    PASS();
+}
+
 TEST parse_dsy_defaults_tcp_open(void)
 {
     firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"t.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
@@ -720,6 +730,7 @@ int main(int argc, char **argv)
     RUN_TEST(tunproto_parses_dsy_reset);
     RUN_TEST(parse_dsy_reads_proto_and_closed);
     RUN_TEST(parse_dsy_defaults_tcp_open);
+    RUN_TEST(parse_dsy_fallback);
     RUN_TEST(tunproto_rejects_bad_dsy);
     RUN_TEST(each_tag_gives_its_level_and_is_cut);
     RUN_TEST(anything_but_a_whole_tag_is_info_and_kept);

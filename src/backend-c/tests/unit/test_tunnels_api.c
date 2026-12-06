@@ -1636,7 +1636,7 @@ TEST snapshot_carries_proto_and_closed(void)
              "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\","
              "\"closed\":true,\"keys\":3}\n"
              "{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\","
-             "\"closed\":true,\"keys\":4}\n"
+             "\"closed\":true,\"fallback\":true,\"keys\":4}\n"
              "{\"type\":\"dsy\",\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\","
              "\"keys\":77}",
              fresh);
@@ -1650,7 +1650,7 @@ TEST snapshot_carries_proto_and_closed(void)
     snprintf(want, sizeof want,
              "{\"keys\":["
              "{\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\",\"closed\":false},"
-             "{\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\",\"closed\":true},"
+             "{\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\",\"closed\":true,\"fallback\":true},"
              "{\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\",\"closed\":false},"
              "{\"key\":\"q.example\",\"id\":4,\"wins\":2,\"losses\":1,\"at\":1700000001,\"proto\":\"tcp\",\"closed\":false}]}",
              fresh);

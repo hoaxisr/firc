@@ -223,6 +223,12 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
             return false;
         out->dsy_closed = cJSON_IsTrue(closed);
     }
+    const cJSON *fallback = cJSON_GetObjectItemCaseSensitive(root, "fallback");
+    if (fallback != NULL) {
+        if (!cJSON_IsBool(fallback))
+            return false;
+        out->dsy_fallback = cJSON_IsTrue(fallback);
+    }
     out->dsy_id = (int)id;
     out->at = at;
     return true;

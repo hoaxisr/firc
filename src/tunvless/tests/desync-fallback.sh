@@ -59,7 +59,7 @@ ctx.load_cert_chain(sys.argv[1], sys.argv[2])
 def serve(c, addr):
     try:
         if addr[0] == "10.78.0.1":
-            time.sleep(1.5)
+            time.sleep(2.5)
         with ctx.wrap_socket(c, server_side=True) as tls:
             if tls.recv(100) == b"hello":
                 tls.sendall(addr[0].encode())
@@ -114,4 +114,8 @@ third="$(client exhausted.test)"
 echo "exhausted flow: $third"
 [ "$third" = 10.79.0.1 ]
 ! grep -q 'desync exhausted.test: background strategy' "$tmp/tun.log"
+grep -q '"key":"dsf.test".*"fallback":true' "$tmp/ev"
+grep '"key":"dsf.test"' "$tmp/ev" | tail -1 | grep -q '"wins":[1-9]'
+! grep '"key":"dsf.test"' "$tmp/ev" | tail -1 | grep -q '"fallback":true'
+grep -q '"key":"exhausted.test".*"fallback":true' "$tmp/ev"
 echo "desync fallback: passed"

@@ -142,6 +142,7 @@ typedef struct {
     int64_t at;
     bool quic;
     bool closed;
+    bool fallback;
 } firc_dsy_entry_t;
 
 size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,

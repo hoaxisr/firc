@@ -22,6 +22,7 @@ struct dsy_top {
     uint64_t at;
     uint8_t proto;
     bool closed;
+    bool fallback;
 };
 
 struct dsy_mem *dsymem_new(size_t max_entries);
@@ -48,6 +49,8 @@ bool dsymem_closed(struct dsy_mem *m, const char *sni, int ncat, uint64_t now_s)
 uint64_t dsymem_epoch(struct dsy_mem *m);
 void dsymem_record_epoch(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                          uint32_t latency_ms, const char *reason, uint64_t now_s, uint64_t epoch);
+void dsymem_set_fallback(struct dsy_mem *m, bool enabled);
+void dsymem_note_fallback(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s);
 int dsymem_proven(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s);
 int dsymem_untried(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *order, int cap,
                    uint64_t now_s, uint64_t epoch);

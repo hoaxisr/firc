@@ -72,6 +72,8 @@ describe("desync tunnel data", () => {
     assert.strictEqual(rowVerdict(row({ proto: "quic", id: 0 }), t), "none");
     assert.strictEqual(rowVerdict(row({ id: 0 }), t), "none");
     assert.strictEqual(rowVerdict(row({ wins: 0 }), t), "did not open");
+    assert.strictEqual(rowVerdict(row({ wins: 0, fallback: true }), t), "via fallback");
+    assert.strictEqual(rowVerdict(row({ fallback: true, closed: true }), t), "via fallback");
     assert.strictEqual(rowVerdict(row({ wins: 0, id: 0 }), t), "did not open");
     assert.strictEqual(rowVerdict(row({ proto: "quic", wins: 0 }), t), "did not open");
     assert.strictEqual(
@@ -81,6 +83,7 @@ describe("desync tunnel data", () => {
     const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
     assert.strictEqual(rowVerdict(row({ proto: "quic", id: 4 }), tr), "QUIC №4");
     assert.strictEqual(rowVerdict(row({ wins: 0 }), tr), "не открылся");
+    assert.strictEqual(rowVerdict(row({ fallback: true }), tr), "через резерв");
     assert.strictEqual(
       rowVerdict(row({ proto: "quic", id: 0, wins: 0, losses: 25, closed: true }), tr),
       "закрыт, через TCP",

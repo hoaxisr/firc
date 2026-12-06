@@ -50,6 +50,7 @@ struct dsy_mem {
     int dirty;
     unsigned dirty_gen;
     uint64_t epoch;
+    bool fallback;
     int saved;
     uint64_t last_save;
     size_t nbuckets;
@@ -339,13 +340,7 @@ void dsymem_record_epoch(struct dsy_mem *m, enum dsy_proto p, const char *sni, u
     record(m, p, sni, id, success, latency_ms, reason, now_s, LEVELS, epoch);
 }
 
-int dsymem_proven(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s) {
-    char host[SNI_MAX + 1];
-    if (!m || normalize(sni, host) < 0) return -1;
-    struct keys ks;
-    pthread_mutex_lock(&m->mu);
-    build_keys(m, p, host, &ks);
-    const struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+static int proven(const struct entry *e, enum dsy_proto p, uint64_t now_s) {
     int best = -1;
     double score = 0;
     int max = p == DSY_QUIC ? DSY_QCAT_MAX + 1 : DSY_MEM_MAX;
@@ -360,6 +355,39 @@ int dsymem_proven(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t
             }
         }
     }
+    return best;
+}
+
+void dsymem_set_fallback(struct dsy_mem *m, bool enabled) {
+    m->fallback = enabled;
+}
+
+void dsymem_note_fallback(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0 || !host_ok(host)) return;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, p, host, &ks);
+    struct entry *e = get_or_add(m, ks.k[0], now_s, NULL, 0);
+    if (e) {
+        if (expired(e, now_s)) {
+            afresh(e);
+            e->updated = now_s;
+            m->dirty = 1;
+            m->dirty_gen++;
+        }
+        e->pending = 1;
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
+int dsymem_proven(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return -1;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, p, host, &ks);
+    int best = proven(find(m, ks.k[0], fnv(ks.k[0])), p, now_s);
     pthread_mutex_unlock(&m->mu);
     return best;
 }
@@ -936,17 +964,20 @@ static int listed(const struct dsy_mem *m, const struct entry *e, struct dsy_top
     char host[DSYMEM_HOST_MAX + 1];
     memcpy(host, e->key + pl + 5, hl);
     host[hl] = 0;
-    int id = top_of(e);
+    int id = m->fallback ? proven(e, p, now_s) : top_of(e);
+    bool fallback = m->fallback && id < 0;
     if (id < 0) id = most_tried(e);
-    if (id < 0 || !host_ok(host)) return 0;
+    if ((id < 0 && !fallback) || !host_ok(host)) return 0;
+    if (id < 0) id = 0;
     if (out) {
         memcpy(out->host, host, hl + 1);
         out->id = (uint8_t)id;
         out->wins = e->slot[id].s;
         out->losses = e->slot[id].s ? e->slot[id].n - e->slot[id].s : all_losses(e);
-        out->at = e->slot[id].s ? e->switched : e->updated;
+        out->at = !fallback && e->slot[id].s ? e->switched : e->updated;
         out->proto = (uint8_t)p;
-        out->closed = p == DSY_QUIC && closed_entry(e, DSY_QCAT_MAX, now_s);
+        out->closed = !fallback && p == DSY_QUIC && closed_entry(e, DSY_QCAT_MAX, now_s);
+        out->fallback = fallback;
     }
     return 1;
 }

@@ -94,7 +94,7 @@
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
                   >{/if}</td
               >
-              <td class:off={row.closed || row.wins === 0} data-desync-verdict
+              <td class:off={!row.fallback && (row.closed || row.wins === 0)} data-desync-verdict
                 >{rowVerdict(row, t)}</td
               >
               <td class="num" data-label={t("Worked")}>{row.wins}</td>
