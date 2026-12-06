@@ -1129,6 +1129,7 @@
   "QUIC #{n}": "QUIC №{n}",
   "did not open": "не открылся",
   "via fallback": "через резерв",
+  "Other domains": "Другие домены",
   "closed, via TCP": "закрыт, через TCP",
   "Add desync tunnel": "Добавить десинк-туннель",
   "desync": "десинк",

@@ -8,9 +8,9 @@
   import AdvancedSection from "./AdvancedSection.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
-  import { Clear } from "../../../components/ui/icons";
-  import type { Tunnel } from "../../../types";
-  import { rowVerdict } from "../desync";
+  import { ChevronRight, Clear } from "../../../components/ui/icons";
+  import type { DesyncKey, Tunnel } from "../../../types";
+  import { groupedRows, rowVerdict } from "../desync";
   import { agoText } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
@@ -18,6 +18,9 @@
 
   const saved = $derived(store.isSaved(tunnel.id));
   const rows = $derived(store.desyncRows[tunnel.id] ?? []);
+  const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
+  const sections = $derived(groupedRows(groups, rows));
+  let expanded = $state<Record<string, boolean>>({});
   const tunnels = $derived(plain(store.data as Tunnel[]));
   const fallbackOptions = $derived([
     { value: "@none", label: t("No fallback") },
@@ -56,6 +59,42 @@
   }
 </script>
 
+{#snippet memoryTable(entries: DesyncKey[])}
+  {#if entries.length === 0}
+    <div class="empty">{t("Nothing learned yet")}</div>
+  {:else}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>{t("Name")}</th>
+            <th>{t("Strategy")}</th>
+            <th class="num">{t("Worked")}</th>
+            <th class="num">{t("Failed")}</th>
+            <th>{t("Changed")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each entries as row (row.proto + row.key)}
+            <tr data-desync-row={row.key} data-desync-proto={row.proto}>
+              <td class="key"
+                >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
+                  >{/if}</td
+              >
+              <td class:off={!row.fallback && (row.closed || row.wins === 0)} data-desync-verdict
+                >{rowVerdict(row, t)}</td
+              >
+              <td class="num" data-label={t("Worked")}>{row.wins}</td>
+              <td class="num" data-label={t("Failed")}>{row.losses}</td>
+              <td class="ago">{t("{ago} ago").replace("{ago}", () => agoText(now, row.at, t))}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+{/snippet}
+
 <section class="sec" data-desync-memory>
   <div class="sec-h">
     <span>{t("Strategy memory")}</span>
@@ -73,38 +112,28 @@
   <div class="hint intro">
     {t("The tunnel tries ways to get past blocking and keeps the one that worked for each name")}
   </div>
-  {#if rows.length === 0}
+  {#if groups.length > 1}
+    {#each sections as group (group.id)}
+      <div class="memory-group" data-desync-group={group.id}>
+        <button
+          type="button"
+          class="group-toggle"
+          aria-expanded={expanded[group.id] ?? false}
+          onclick={() => (expanded[group.id] = !expanded[group.id])}
+        >
+          <span class="chev" class:open={expanded[group.id]}><ChevronRight size={16} /></span>
+          <span>{group.id ? group.name.trim() || t("untitled") : t("Other domains")}</span>
+          <span class="count">{group.rows.length}</span>
+        </button>
+        {#if expanded[group.id]}
+          {@render memoryTable(group.rows)}
+        {/if}
+      </div>
+    {/each}
+  {:else if rows.length === 0}
     <div class="empty" data-desync-empty>{t("Nothing learned yet")}</div>
   {:else}
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>{t("Name")}</th>
-            <th>{t("Strategy")}</th>
-            <th class="num">{t("Worked")}</th>
-            <th class="num">{t("Failed")}</th>
-            <th>{t("Changed")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each rows as row (row.proto + row.key)}
-            <tr data-desync-row={row.key} data-desync-proto={row.proto}>
-              <td class="key"
-                >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
-                  >{/if}</td
-              >
-              <td class:off={!row.fallback && (row.closed || row.wins === 0)} data-desync-verdict
-                >{rowVerdict(row, t)}</td
-              >
-              <td class="num" data-label={t("Worked")}>{row.wins}</td>
-              <td class="num" data-label={t("Failed")}>{row.losses}</td>
-              <td class="ago">{t("{ago} ago").replace("{ago}", () => agoText(now, row.at, t))}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+    {@render memoryTable(rows)}
   {/if}
 </section>
 
@@ -175,6 +204,31 @@
     color: var(--orange);
     font-size: 0.8rem;
     font-weight: 400;
+  }
+  .memory-group {
+    border-top: 1px solid var(--bg-light);
+  }
+  .group-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 14px;
+    background: none;
+    border: 0;
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+  .chev {
+    display: inline-flex;
+    color: var(--text-2);
+    transition: transform 0.15s;
+  }
+  .chev.open {
+    transform: rotate(90deg);
   }
   .table-wrap {
     overflow-x: auto;

@@ -241,6 +241,8 @@ export type Tunnel = {
   inbounds: TunnelInbound[];
 };
 
+export type DesyncGroup = { id: string; name: string; keys: string[] };
+
 export type DesyncKey = {
   key: string;
   id: number;

@@ -1323,6 +1323,10 @@ static firc_err_t republish_dns_matching_only(firc_app_t *app) {
     return FIRC_OK;
 }
 
+const firc_ruleset_snapshot_t *firc_app_dns_snapshot(const firc_app_t *app) {
+    return app != NULL && app->pipeline != NULL ? firc_dns_pipeline_snapshot(app->pipeline) : NULL;
+}
+
 /* resolve routes read the kernel's marks, not the snapshot: a just-enabled group needs its route either way */
 firc_err_t firc_app_republish_dns_snapshot(firc_app_t *app) {
     firc_err_t err = republish_dns_matching_only(app);

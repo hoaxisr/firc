@@ -2551,8 +2551,24 @@ definitions:
           $ref: '#/definitions/types.TunnelProbeRow'
         type: array
     type: object
+  types.DesyncMemoryGroup:
+    properties:
+      id:
+        type: string
+      name:
+        type: string
+      keys:
+        description: Remembered names matching this group's current DNS rules
+        items:
+          type: string
+        type: array
+    type: object
   types.DesyncMemoryRes:
     properties:
+      groups:
+        items:
+          $ref: '#/definitions/types.DesyncMemoryGroup'
+        type: array
       keys:
         items:
           $ref: '#/definitions/types.DesyncMemoryRow'
