@@ -57,7 +57,10 @@ static uint64_t wall_s(void) { return (uint64_t)time(NULL); }
 static int dial(const struct job *j) {
     int fd = socket(AF_INET, (j->proto == DSY_TCP ? SOCK_STREAM : SOCK_DGRAM) | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(j->port) };
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(j->port);
     memcpy(&a.sin_addr, j->addr, 4);
     struct timeval tv = { .tv_sec = LEARN_TCP_MS / 1000 };
     int one = 1;
