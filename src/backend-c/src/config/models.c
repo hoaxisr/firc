@@ -909,6 +909,15 @@ const char *firc_group_dns_check(const firc_group_t *g, const char **field)
     return NULL;
 }
 
+const char *firc_group_via_check(const firc_group_t *g)
+{
+    if (!firc_group_is_block(g) && !firc_group_is_dns(g)) { return NULL; }
+    for (size_t i = 0; i < g->n_lists; i++) {
+        if (g->lists[i]->via_group) { return "viaGroup is not for a list of a group whose interface is block or dns"; }
+    }
+    return NULL;
+}
+
 const char *firc_block_answer_name(firc_block_answer_t a)
 {
     return a == FIRC_BLOCK_NXDOMAIN ? "nxdomain" : a == FIRC_BLOCK_REFUSED ? "refused" : "null";

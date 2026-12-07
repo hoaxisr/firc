@@ -50,6 +50,7 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
         return NULL;
     }
     list->id = src->id;
+    list->via_group = src->via_group;
     list->interval = src->interval;
     list->last_update = src->last_update;
     for (size_t i = 0; i < src->n_overrides; i++) {
@@ -86,7 +87,7 @@ static const firc_group_list_t *paired_live_list(const firc_group_t *existing, c
 }
 
 static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const firc_group_t *existing,
-                               firc_group_list_t **out, const char **err_msg) {
+                               firc_group_list_t **out, const char **err_msg, const char **err_field) {
     if (!cJSON_IsObject(list_j)) {
         *err_msg = "invalid list";
         return FIRC_ERR_INVAL;
@@ -102,9 +103,16 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
         *err_msg = "invalid list";
         return FIRC_ERR_INVAL;
     }
+    const cJSON *via_j = cJSON_GetObjectItemCaseSensitive(list_j, "viaGroup");
+    if (via_j != NULL && !cJSON_IsBool(via_j)) {
+        *err_msg = "viaGroup must be true or false";
+        *err_field = "lists.viaGroup";
+        return FIRC_ERR_INVAL;
+    }
     const firc_group_list_t *paired = paired_live_list(existing, lists_j, id, url);
     firc_group_list_t *list = firc_group_list_new();
     if (list == NULL) { return FIRC_ERR_NOMEM; }
+    list->via_group = cJSON_IsTrue(via_j);
     firc_err_t err = firc_strset(&list->url, url);
     if (paired != NULL) {
         list->id = paired->id;
@@ -158,7 +166,7 @@ static firc_err_t add_req_list(firc_group_t *group, firc_group_list_t *list, con
 }
 
 static firc_err_t lists_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t *group,
-                                 const char **err_msg) {
+                                 const char **err_msg, const char **err_field) {
     cJSON *lists_j = cJSON_GetObjectItemCaseSensitive(req, "lists");
     if (lists_j == NULL) {
         for (size_t i = 0; existing != NULL && i < existing->n_lists; i++) {
@@ -176,7 +184,7 @@ static firc_err_t lists_from_req(const cJSON *req, const firc_group_t *existing,
     const cJSON *item;
     cJSON_ArrayForEach(item, lists_j) {
         firc_group_list_t *made = NULL;
-        firc_err_t err = list_from_req(item, lists_j, existing, &made, err_msg);
+        firc_err_t err = list_from_req(item, lists_j, existing, &made, err_msg, err_field);
         if (err == FIRC_OK) { err = add_req_list(group, made, err_msg); }
         if (err != FIRC_OK) { return err; }
     }
@@ -583,7 +591,13 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
         return err;
     }
 
-    err = lists_from_req(req, existing, group, err_msg);
+    err = lists_from_req(req, existing, group, err_msg, err_field);
+    const char *via_why = err == FIRC_OK ? firc_group_via_check(group) : NULL;
+    if (via_why != NULL) {
+        *err_msg = via_why;
+        *err_field = "lists.viaGroup";
+        err = FIRC_ERR_INVAL;
+    }
     if (err != FIRC_OK) {
         firc_group_free(group);
         return err;
@@ -702,7 +716,8 @@ cJSON *firc_groups_list_json(const firc_group_list_t *l) {
         cJSON_AddStringToObject(obj, "url", l->url ? l->url : "") == NULL ||
         cJSON_AddNumberToObject(obj, "interval", l->interval) == NULL ||
         cJSON_AddNumberToObject(obj, "lastUpdate", l->last_update) == NULL ||
-        cJSON_AddNumberToObject(obj, "rulesTotal", (double)l->rules.n) == NULL) {
+        cJSON_AddNumberToObject(obj, "rulesTotal", (double)l->rules.n) == NULL ||
+        (l->via_group && cJSON_AddTrueToObject(obj, "viaGroup") == NULL)) {
         cJSON_Delete(obj);
         return NULL;
     }

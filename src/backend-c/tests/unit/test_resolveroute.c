@@ -1239,6 +1239,42 @@ TEST a_routed_owner_without_a_usable_route_is_still_declined(void)
     PASS();
 }
 
+TEST a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers(void)
+{
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "9.9.9.9, 1.0.0.1");
+    firc_group_t *off = group("off", "nwg0", 2);
+    off->resolve.tunnel = false;
+    firc_group_t *cold = group("cold", "nwg0", 3);
+    firc_strset(&cold->resolve.server, "9.9.9.9");
+    firc_resolve_router_t *router = firc_resolve_router_new(NULL);
+    firc_resolve_input_t in[3] = {{.group = g, .mark = MARK1}, {.group = off, .mark = MARK1}, {.group = cold, .mark = 0}};
+    firc_resolve_table_t t;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(in, 3, NULL, &t));
+    firc_resolve_router_publish(router, &t);
+    firc_dnsproxy_route_t r;
+    memset(&r, 0xff, sizeof(r));
+    ASSERT(firc_resolve_router_group_route(router, g->id, &r));
+    ASSERT_EQ(MARK1, r.mark);
+    ASSERT(firc_id_equal(g->id, r.group_id));
+    ASSERT_EQ((size_t)2, r.n_servers);
+    struct sockaddr_in *s0 = (struct sockaddr_in *)&r.servers[0];
+    ASSERT_EQ(AF_INET, s0->sin_family);
+    ASSERT_EQ(htonl(0x09090909u), s0->sin_addr.s_addr);
+    ASSERT_EQ(htons(53), s0->sin_port);
+    ASSERT_FALSE(r.dns_only);
+    ASSERT_FALSE(r.blocked);
+    ASSERT_FALSE(firc_resolve_router_group_route(router, off->id, &r));
+    ASSERT_FALSE(firc_resolve_router_group_route(router, cold->id, &r));
+    firc_id_t none = {{9, 9, 9, 9}};
+    ASSERT_FALSE(firc_resolve_router_group_route(router, none, &r));
+    firc_resolve_router_free(router);
+    firc_group_free(g);
+    firc_group_free(off);
+    firc_group_free(cold);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 #define DESYNC_DOH1 "https://1.1.1.1/dns-query"
@@ -1377,6 +1413,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_dns_owner_before_the_table_is_published_is_still_claimed);
     RUN_TEST(a_routed_owner_carries_its_doh_id_and_its_mark);
     RUN_TEST(a_routed_owner_without_a_usable_route_is_still_declined);
+    RUN_TEST(a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers);
     RUN_TEST(a_desync_group_without_a_server_asks_the_default_doh);
     RUN_TEST(a_desync_groups_own_server_wins_over_the_default);
     RUN_TEST(the_desync_default_needs_the_tunnel_flag_and_a_route);

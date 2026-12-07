@@ -5408,6 +5408,265 @@ TEST health_counts_by_id_across_generations(void) {
     PASS();
 }
 
+typedef struct {
+    firc_dnsproxy_t *proxy;
+    firc_dnsproxy_route_t rt;
+    bool has_rt;
+    const char *name;
+    uint16_t qtype;
+    firc_err_t err;
+    _Atomic int calls;
+    _Atomic int done;
+    int octet;
+    bool none;
+    bool had_aaaa;
+} lk_t;
+
+static void lk_done(void *ud, const firc_dns_msg_t *m) {
+    lk_t *lk = ud;
+    lk->none = m == NULL;
+    lk->octet = -1;
+    for (size_t i = 0; m != NULL && i < m->n_answers; i++) {
+        if (m->answers[i].rtype == FIRC_DNS_TYPE_A && m->answers[i].rdata_len == 4) { lk->octet = m->answers[i].rdata[3]; }
+        if (m->answers[i].rtype == FIRC_DNS_TYPE_AAAA) { lk->had_aaaa = true; }
+    }
+    atomic_fetch_add(&lk->calls, 1);
+    atomic_store(&lk->done, 1);
+}
+
+static void lk_start(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    lk_t *lk = ud;
+    lk->err = firc_dnsproxy_lookup(lk->proxy, lk->has_rt ? &lk->rt : NULL, lk->name, lk->qtype, lk_done, lk);
+    if (lk->err != FIRC_OK) { atomic_store(&lk->done, 1); }
+}
+
+static bool lookup_on(live_t *lv, lk_t *lk, const char *name, bool group) {
+    lk->proxy = lv->proxy;
+    lk->name = name;
+    lk->qtype = lk->qtype != 0 ? lk->qtype : FIRC_DNS_TYPE_A;
+    lk->has_rt = group;
+    if (group) { (void)test_route(&g_troute, NULL, NULL, &lk->rt); }
+    if (firc_loop_post(lv->loop, lk_start, lk) != FIRC_OK) { return false; }
+    for (int i = 0; i < 500 && !atomic_load(&lk->done); i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(&lk->done) != 0;
+}
+
+TEST a_lookup_through_a_group_asks_its_resolver_on_its_mark_and_tells_no_one(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", true));
+    ASSERT_EQ(FIRC_OK, lk.err);
+    ASSERT_EQ(1, atomic_load(&lk.calls));
+    ASSERT_FALSE(lk.none);
+    ASSERT_EQ(2, lk.octet);
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0x40010000u, atomic_load(&g_rec.last_mark));
+    ASSERT_EQ(1, atomic_load(&g_rec.connects_marked));
+    ASSERT_EQ(0, atomic_load(&g_live_hook_calls));
+    ASSERT_EQ(0, atomic_load(&g_tally_n));
+    ASSERT_EQ(0, (int)firc_dnsproxy_inflight(lv.proxy));
+    live_stop(&lv);
+    PASS();
+}
+
+typedef struct {
+    int lfd;
+    pthread_t th;
+    _Atomic int served;
+} tcp_answer_stub_t;
+
+static void *tcp_answer_serve(void *arg) {
+    tcp_answer_stub_t *s = arg;
+    int c = accept(s->lfd, NULL, NULL);
+    if (c < 0) { return NULL; }
+    struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hdr[2], q[512], a[STUB_BUF + 2];
+    size_t qlen = 0;
+    if (recv(c, hdr, 2, MSG_WAITALL) == 2) { qlen = ((size_t)hdr[0] << 8) | hdr[1]; }
+    if (qlen > 12 && qlen <= sizeof(q) && recv(c, q, qlen, MSG_WAITALL) == (ssize_t)qlen) {
+        size_t alen = build_answer(q, qlen, a + 2);
+        a[2 + STUB_A_LAST_OCTET] = 77;
+        a[0] = (uint8_t)(alen >> 8);
+        a[1] = (uint8_t)alen;
+        (void)send(c, a, alen + 2, MSG_NOSIGNAL);
+        atomic_fetch_add(&s->served, 1);
+    }
+    close(c);
+    return NULL;
+}
+
+static bool tcp_answer_start(tcp_answer_stub_t *s, uint16_t port) {
+    memset(s, 0, sizeof(*s));
+    s->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(s->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (s->lfd < 0 || !bind_loopback(s->lfd, port, NULL) || listen(s->lfd, 1) != 0 ||
+        pthread_create(&s->th, NULL, tcp_answer_serve, s) != 0) {
+        if (s->lfd >= 0) { close(s->lfd); }
+        return false;
+    }
+    return true;
+}
+
+static void tcp_answer_stop(tcp_answer_stub_t *s) {
+    shutdown(s->lfd, SHUT_RDWR);
+    pthread_join(s->th, NULL);
+    close(s->lfd);
+}
+
+TEST a_truncated_lookup_answer_is_asked_again_over_tcp_on_the_groups_mark(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    atomic_store(&lv.b.tc, 1);
+    tcp_answer_stub_t t;
+    ASSERT(tcp_answer_start(&t, lv.b.port));
+    lk_t lk = {0};
+    bool done = lookup_on(&lv, &lk, "a.example.com", true);
+    int streams = atomic_load(&g_rec.stream_opens);
+    int marked = atomic_load(&g_rec.connects_marked);
+    uint32_t mark = atomic_load(&g_rec.last_mark);
+    live_stop(&lv);
+    tcp_answer_stop(&t);
+    ASSERT(done);
+    ASSERT_EQ(1, atomic_load(&lk.calls));
+    ASSERT_EQ(77, lk.octet);
+    ASSERT_EQ(1, atomic_load(&t.served));
+    ASSERT_EQ(1, streams);
+    ASSERT_EQ(2, marked);
+    ASSERT_EQ(0x40010000u, mark);
+    PASS();
+}
+
+TEST a_lookup_whose_group_leg_fails_falls_back_to_the_common_upstream(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = closed_udp_port();
+    ASSERT(g_troute.ports[0] != 0);
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", true));
+    ASSERT_EQ(1, atomic_load(&lk.calls));
+    ASSERT_EQ(1, lk.octet);
+    ASSERT_EQ(1, atomic_load(&g_rec.connects_marked));
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_lookup_with_no_group_route_asks_the_common_upstream_unmarked(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", false));
+    ASSERT_EQ(1, lk.octet);
+    ASSERT_EQ(0, atomic_load(&g_rec.marks));
+    ASSERT_EQ(0, atomic_load(&lv.b.received));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_lookup_answer_loses_its_aaaa_while_drop_aaaa_is_on(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", true));
+    ASSERT_EQ(2, lk.octet);
+    ASSERT_FALSE(lk.had_aaaa);
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_lookup_is_answered_from_the_groups_cache(void) {
+    live_t lv;
+    tunnel_setup(0);
+    g_live_cache = true;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    ASSERT_EQ(2, ask_for(lv.proxy_port, 0xa601, 0, 'a'));
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", true));
+    ASSERT_EQ(2, lk.octet);
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_lookup_nobody_answers_ends_once_with_none(void) {
+    live_t lv;
+    tunnel_setup(0);
+    g_live_upstream_port = closed_udp_port();
+    ASSERT(g_live_upstream_port != 0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = closed_udp_port();
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "a.example.com", true));
+    ASSERT_EQ(FIRC_OK, lk.err);
+    ASSERT(lk.none);
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 100 * 1000000L};
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(1, atomic_load(&lk.calls));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_lookup_in_flight_at_destroy_ends_once_with_none(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    atomic_store(&lv.a.hold, 1);
+    lk_t lk = {.proxy = lv.proxy, .name = "a.example.com", .qtype = FIRC_DNS_TYPE_A};
+    ASSERT_EQ(FIRC_OK, firc_loop_post(lv.loop, lk_start, &lk));
+    for (int i = 0; i < 300 && atomic_load(&lv.a.received) == 0; i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&lk.calls));
+    atomic_store(&lv.a.go, 1);
+    firc_loop_stop(lv.loop);
+    pthread_join(lv.th, NULL);
+    firc_dnsproxy_destroy(lv.proxy);
+    lv.proxy = NULL;
+    ASSERT_EQ(1, atomic_load(&lk.calls));
+    ASSERT(lk.none);
+    stub_stop(&lv.c);
+    stub_stop(&lv.b);
+    stub_stop(&lv.a);
+    firc_loop_destroy(lv.loop);
+    g_live_ops = NULL;
+    g_live_route = NULL;
+    PASS();
+}
+
+TEST a_lookup_of_a_name_that_is_not_one_is_refused(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    lk_t lk = {0};
+    ASSERT(lookup_on(&lv, &lk, "bad..name", false));
+    ASSERT_EQ(FIRC_ERR_INVAL, lk.err);
+    ASSERT_EQ(0, atomic_load(&lk.calls));
+    live_stop(&lv);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 static bool tally_route(void *ud, const firc_dns_msg_t *q, const firc_ip_t *client, firc_dnsproxy_route_t *out) {
@@ -6453,6 +6712,15 @@ int main(int argc, char **argv)
     RUN_TEST(an_upstream_that_does_not_parse_changes_nothing);
     RUN_TEST(the_proxy_keeps_its_own_copy_of_the_upstream);
     RUN_TEST(an_owned_covered_query_goes_through_the_tunnel);
+    RUN_TEST(a_lookup_through_a_group_asks_its_resolver_on_its_mark_and_tells_no_one);
+    RUN_TEST(a_truncated_lookup_answer_is_asked_again_over_tcp_on_the_groups_mark);
+    RUN_TEST(a_lookup_whose_group_leg_fails_falls_back_to_the_common_upstream);
+    RUN_TEST(a_lookup_with_no_group_route_asks_the_common_upstream_unmarked);
+    RUN_TEST(a_lookup_answer_loses_its_aaaa_while_drop_aaaa_is_on);
+    RUN_TEST(a_lookup_is_answered_from_the_groups_cache);
+    RUN_TEST(a_lookup_nobody_answers_ends_once_with_none);
+    RUN_TEST(a_lookup_in_flight_at_destroy_ends_once_with_none);
+    RUN_TEST(a_lookup_of_a_name_that_is_not_one_is_refused);
     RUN_TEST(a_tunnel_datagram_that_answers_another_query_is_ignored);
     RUN_TEST(a_common_datagram_that_answers_another_query_is_ignored);
     RUN_TEST(a_query_the_router_declines_goes_to_the_common_upstream);

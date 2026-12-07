@@ -2272,6 +2272,77 @@ TEST lists_round_trip_three(void)
     PASS();
 }
 
+TEST via_group_round_trips_and_is_written_only_when_true(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, LISTS_HEAD
+                                "    lists:\n"
+                                "      - id: 0a0a0a01\n"
+                                "        url: 'https://a.example/a.txt'\n"
+                                "        viaGroup: true\n"
+                                "      - id: 0b0b0b02\n"
+                                "        url: 'https://b.example/b.txt'\n"
+                                "        viaGroup: false\n"
+                                "      - id: 0c0c0c03\n"
+                                "        url: 'https://c.example/c.txt'\n"));
+    ASSERT(cfg.groups[0]->lists[0]->via_group);
+    ASSERT_FALSE(cfg.groups[0]->lists[1]->via_group);
+    ASSERT_FALSE(cfg.groups[0]->lists[2]->via_group);
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    const char *first = strstr(out, "viaGroup: true\n");
+    ASSERTm(out, first != NULL);
+    ASSERTm(out, strstr(first + 1, "viaGroup") == NULL);
+    ASSERTm(out, strstr(out, "viaGroup") == first);
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    ASSERT(back.groups[0]->lists[0]->via_group);
+    ASSERT_FALSE(back.groups[0]->lists[1]->via_group);
+    ASSERT_FALSE(back.groups[0]->lists[2]->via_group);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST via_group_on_a_block_or_dns_group_refuses_the_file(void)
+{
+    static const char *const heads[] = {
+        "groups:\n  - id: 0000af01\n    name: B\n    interface: block\n",
+        "groups:\n  - id: 0000af02\n    name: D\n    interface: dns\n    resolve:\n      server: 9.9.9.9\n",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char doc[512];
+        firc_config_t cfg;
+        snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        viaGroup: false\n",
+                 heads[i]);
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQm(heads[i], FIRC_OK, load_str(&cfg, doc));
+        firc_config_clear(&cfg);
+        snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        viaGroup: true\n",
+                 heads[i]);
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQm(heads[i], FIRC_ERR_INVAL, load_str(&cfg, doc));
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
+TEST a_via_group_that_is_not_a_bool_refuses_the_file(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, LISTS_HEAD
+                                       "    lists:\n"
+                                       "      - url: 'https://a.example/a.txt'\n"
+                                       "        viaGroup: nwg0\n"));
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 /* Catches: a list with no id loading with the zero id, or the id it got not being saved. */
 TEST a_list_without_an_id_gets_one(void)
 {
@@ -2905,6 +2976,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_group_list_without_a_url_fails_the_load);
     RUN_TEST(a_null_lists_is_no_lists);
     RUN_TEST(lists_round_trip_three);
+    RUN_TEST(via_group_round_trips_and_is_written_only_when_true);
+    RUN_TEST(via_group_on_a_block_or_dns_group_refuses_the_file);
+    RUN_TEST(a_via_group_that_is_not_a_bool_refuses_the_file);
     RUN_TEST(a_list_without_an_id_gets_one);
     RUN_TEST(seventeen_lists_refuse_the_file);
     RUN_TEST(a_duplicate_list_url_refuses_the_file);

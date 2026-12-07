@@ -130,4 +130,29 @@ describe("Groups data API", () => {
     assert.deepStrictEqual(payload.groups[1].resolve, { tunnel: true, server: "9.9.9.9" });
     assert.strictEqual(moved.resolve.fallback, false);
   });
+
+  it("sends no viaGroup and no cloudflare for a group on block or dns", () => {
+    const lists = [
+      { id: "l1", url: "https://a.example/l", interval: 3600, viaGroup: true },
+      { id: "l2", url: "https://b.example/l", interval: 3600 },
+    ];
+    const on = (id: string, iface: string | string[]) =>
+      ({ ...makeGroup(id, []), interface: iface, cloudflare: true, lists }) as unknown as Group;
+    const payload = toConfigPayload([
+      on("g1", "block"),
+      on("g2", ["dns"]),
+      on("g3", ["block", "nwg0"]),
+    ]);
+    for (const g of payload.groups.slice(0, 2) as any[]) {
+      assert.strictEqual("cloudflare" in g, false);
+      assert.deepStrictEqual(g.lists, [
+        { id: "l1", url: "https://a.example/l", interval: 3600 },
+        { id: "l2", url: "https://b.example/l", interval: 3600 },
+      ]);
+    }
+    const kept = payload.groups[2] as any;
+    assert.strictEqual(kept.cloudflare, true);
+    assert.strictEqual(kept.lists[0].viaGroup, true);
+    assert.strictEqual(lists[0].viaGroup, true);
+  });
 });

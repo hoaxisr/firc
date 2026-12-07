@@ -134,6 +134,7 @@ NETFILTER_SRCS := \
     src/netfilter/dnat.c \
     src/netfilter/redir.c \
     src/netfilter/mss.c \
+    src/netfilter/localmark.c \
     src/netfilter/checkroute.c \
     src/netlink/rtnl.c \
     src/netlink/watcher.c
@@ -468,6 +469,7 @@ routing: $(ROUTECHECK)
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_shared_name_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_barrier_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_egress_routing.sh
+	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_local_rst_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_xt_nat.sh v4
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_xt_nat.sh v6
 

@@ -145,6 +145,20 @@ firc_err_t firc_app_add_group_why(firc_app_t *app, firc_group_t *group, char *wh
  * in that order, or NULL when live; before firc_app_set_running every enabled group reads not-enabled */
 bool firc_app_group_live(const firc_app_t *app, firc_id_t id, const char **reason);
 
+bool firc_app_group_fetch_mark(const firc_app_t *app, firc_id_t id, uint32_t *mark);
+typedef bool (*firc_app_fetch_mark_fn)(void *ud, firc_id_t id, uint32_t *mark);
+void firc_app_set_fetch_mark_for_test(firc_app_t *app, firc_app_fetch_mark_fn fn, void *ud);
+
+#define FIRC_APP_RESOLVE_BUDGET_MS 5000
+bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, char *addrs,
+                                size_t cap);
+typedef bool (*firc_app_host_resolve_fn)(void *ud, firc_id_t id, const char *host, char *addrs, size_t cap);
+void firc_app_set_host_resolve_for_test(firc_app_t *app, firc_app_host_resolve_fn fn, void *ud);
+void firc_app_set_resolve_budget_for_test(firc_app_t *app, unsigned ms);
+bool firc_app_group_still_routed(firc_app_t *app, firc_id_t id, uint32_t mark);
+typedef void (*firc_app_route_listener_fn)(void *ud);
+void firc_app_set_route_listener(firc_app_t *app, firc_app_route_listener_fn fn, void *ud);
+
 /* the DNS proxy is not listening: no group is live; going up arms the port remap and asks for a full pass */
 void firc_app_set_dns_down(firc_app_t *app, bool down);
 bool firc_app_dns_down_for_test(const firc_app_t *app);
@@ -278,11 +292,6 @@ void firc_app_on_sync_event(firc_app_t *app, firc_sub_event_t *ev, int64_t now_u
  * FIRC_ERR_NOENT; an ERROR result returns the worker's own error. */
 firc_err_t firc_app_apply_sync_result(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix,
                                       bool *out_changed);
-
-/* runs a sync on the calling thread, no worker/queue; a test seam and the CLI path, never called by the daemon.
- * Listener-silent. url_override replaces the list's url for this run only, restored on failure. */
-firc_err_t firc_app_sync_list_now(firc_app_t *app, firc_id_t id, firc_id_t list_id, int64_t now_unix,
-                                  const char *url_override, bool *out_changed);
 
 /* told after every sync event for owner; done means the job finished; list must not be kept past the call */
 typedef void (*firc_app_sync_listener_fn)(void *ud, firc_id_t owner, const firc_group_list_t *list,

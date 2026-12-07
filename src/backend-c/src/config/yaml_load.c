@@ -670,6 +670,7 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
                    group_name != NULL ? group_name : "");
         return FIRC_ERR_INVAL;
     }
+    GET_OR_FAIL(get_bool(map_get(doc, n, "viaGroup"), &l->via_group, &err));
     uint64_t v;
     getter_res_t r = get_uint64(map_get(doc, n, "interval"), UINT32_MAX, &v, &err);
     if (r == GET_ERR) {
@@ -823,6 +824,11 @@ static firc_err_t load_group_lists(yaml_document_t *doc, node_t *seq, firc_group
             firc_group_list_free(l);
             return err;
         }
+    }
+    const char *why = firc_group_via_check(g);
+    if (why != NULL) {
+        FIRC_ERROR("config: group \"%s\": %s", g->name != NULL ? g->name : "", why);
+        return FIRC_ERR_INVAL;
     }
     return FIRC_OK;
 }

@@ -142,6 +142,13 @@ typedef void (*firc_dnsproxy_tally_fn)(void *ud, const firc_dns_msg_t *query, co
 /* NULL tells no one. Loop thread, or before start. */
 void firc_dnsproxy_set_tally(firc_dnsproxy_t *p, firc_dnsproxy_tally_fn fn, void *ud);
 
+typedef void (*firc_dnsproxy_lookup_fn)(void *ud, const firc_dns_msg_t *answer);
+
+uint32_t firc_dnsproxy_timeout_ms(const firc_dnsproxy_t *p);
+
+firc_err_t firc_dnsproxy_lookup(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *rt, const char *name, uint16_t qtype,
+                                firc_dnsproxy_lookup_fn done, void *ud);
+
 /* A tunnel answer inside these is a sink. Copied; NULL = none. Before start. */
 void firc_dnsproxy_set_pool_prefixes(firc_dnsproxy_t *p, const firc_ip_t *v4, uint8_t v4_len,
                                      const firc_ip_t *v6, uint8_t v6_len);

@@ -1,0 +1,9 @@
+*mangle
+:FIRC_LOCAL - [0:0]
+-A FIRC_LOCAL -m mark --mark 0x40000000/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m mark --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_LOCAL -m mark ! --mark 0x0/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m connmark --mark 0x40000000/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m conntrack --ctdir ORIGINAL -m connmark --mark 0x40000000/0x40000000 -j CONNMARK --restore-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-I OUTPUT 1 -j FIRC_LOCAL
+COMMIT

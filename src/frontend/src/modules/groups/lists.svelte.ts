@@ -1001,3 +1001,14 @@ export class ListsController {
     this.#dropKey(listKey(groupId, listId));
   }
 }
+
+const DNS_FAILED = "the group's DNS did not resolve ";
+
+export function listErrorText(error: string): string {
+  if (error === "the group's interface is not up") return t("the group's interface is not up");
+  if (error.startsWith(DNS_FAILED)) {
+    const host = error.slice(DNS_FAILED.length);
+    return t("the group's DNS did not resolve {host}").replace("{host}", () => host);
+  }
+  return error;
+}

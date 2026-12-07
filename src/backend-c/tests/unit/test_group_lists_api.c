@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
 #include "test_ids.h"
 
@@ -420,7 +421,9 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
                             .loop = h->loop,
                             .config_path = with_config ? h->cfg_path : NULL,
                             .config_version = with_config ? "0.7.0" : NULL,
-                            .lists_cache_dir = with_config ? h->lists_dir : NULL};
+                            .lists_cache_dir = with_config ? h->lists_dir : NULL,
+                            .wall_s = lists_wall_s};
+    g_lists_wall_s = 0;
     h->app = firc_app_create(&deps);
     if (h->app == NULL) { return NULL; }
     if (with_worker && firc_app_start_list_worker(h->app) != FIRC_OK) { return NULL; }
@@ -1370,6 +1373,205 @@ TEST the_preview_returns_the_parsed_rules(void) {
     ASSERT_STR_EQ("one.example", jstr(cJSON_GetArrayItem(rules, 0), "rule"));
     ASSERT_STR_EQ("two.example", jstr(cJSON_GetArrayItem(rules, 1), "rule"));
     cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+#define PREVIEW_MARK 0x40060000u
+
+static int g_preview_marks;
+static uint32_t g_preview_mark_seen;
+static bool g_preview_routed;
+
+static int record_preview_mark(int fd, int level, int name, const void *val, socklen_t len) {
+    if (level == SOL_SOCKET && name == SO_MARK) {
+        memcpy(&g_preview_mark_seen, val, sizeof(g_preview_mark_seen));
+        g_preview_marks++;
+        return 0;
+    }
+    return setsockopt(fd, level, name, val, len);
+}
+
+static bool preview_mark(void *ud, firc_id_t id, uint32_t *mark) {
+    (void)ud;
+    firc_id_t want;
+    if (!g_preview_routed || firc_id_parse("0a1b2c3d", &want) != FIRC_OK || !firc_id_equal(id, want)) { return false; }
+    *mark = PREVIEW_MARK;
+    return true;
+}
+
+static int g_preview_resolves;
+static bool g_preview_resolve_ok;
+
+static bool preview_resolve(void *ud, firc_id_t id, const char *host, char *addrs, size_t cap) {
+    (void)ud;
+    firc_id_t want;
+    g_preview_resolves++;
+    if (!g_preview_resolve_ok || firc_id_parse("0a1b2c3d", &want) != FIRC_OK || !firc_id_equal(id, want) ||
+        strcmp(host, "list.firc.invalid") != 0) {
+        return false;
+    }
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+static const char *named_url(const char *path) {
+    snprintf(g_stub_url, sizeof(g_stub_url), "http://list.firc.invalid:%d%s", STUB_PORT, path);
+    return g_stub_url;
+}
+
+TEST the_preview_through_a_group_resolves_its_host_through_the_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    firc_app_set_host_resolve_for_test(h->app, preview_resolve, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_routed = true;
+    g_preview_resolve_ok = true;
+    g_preview_resolves = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", named_url("/list"));
+    int via = do_request("GET", path, NULL, NULL);
+    int via_resolves = g_preview_resolves;
+    g_preview_resolve_ok = false;
+    cJSON *out = NULL;
+    int refused = do_request("GET", path, NULL, &out);
+    g_preview_resolves = 0;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=http://localhost:%d/list", STUB_PORT);
+    int plain = do_request("GET", path, NULL, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(200, via);
+    ASSERT_EQ(1, via_resolves);
+    ASSERT_EQ(502, refused);
+    ASSERT_STR_EQ("the group's DNS did not resolve list.firc.invalid", jstr(out, "error"));
+    ASSERT_EQ(200, plain);
+    ASSERT_EQ(0, g_preview_resolves);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct {
+    char path[256];
+    int status;
+    char error[128];
+    _Atomic int done;
+} preview_call_t;
+
+static void *preview_call(void *ud) {
+    preview_call_t *c = ud;
+    cJSON *out = NULL;
+    c->status = do_request("GET", c->path, NULL, &out);
+    const char *e = out != NULL ? jstr(out, "error") : NULL;
+    snprintf(c->error, sizeof c->error, "%s", e != NULL ? e : "");
+    cJSON_Delete(out);
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static void republish_fn(void *ud) { firc_app_republish_resolve_routes(ud); }
+
+TEST a_preview_whose_group_stops_being_routed_is_cut(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_routed = true;
+    gate_reset();
+    preview_call_t c = {0};
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/gate"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
+    for (int i = 0; i < 300 && atomic_load(&g_gate_entered) == 0; i++) {
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    bool entered = atomic_load(&g_gate_entered) > 0;
+    g_preview_routed = false;
+    bool posted = on_loop(h, republish_fn, h->app);
+    for (int i = 0; i < 300 && !atomic_load(&c.done); i++) {
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    bool early = atomic_load(&c.done) != 0;
+    atomic_store(&g_gate_open, true);
+    pthread_join(th, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT(entered);
+    ASSERT(posted);
+    ASSERT(early);
+    ASSERT_EQ(502, c.status);
+    ASSERT_STR_EQ("the group's interface is not up", c.error);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_preview_through_a_group_fetches_on_its_mark(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_routed = true;
+    g_preview_marks = 0;
+    g_preview_mark_seen = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/list"));
+    int via = do_request("GET", path, NULL, NULL);
+    int via_marks = g_preview_marks;
+    uint32_t via_seen = g_preview_mark_seen;
+    g_preview_marks = 0;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s", stub_url("/list"));
+    int plain = do_request("GET", path, NULL, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(200, via);
+    ASSERT(via_marks >= 1);
+    ASSERT_EQ_FMT(PREVIEW_MARK, via_seen, "%x");
+    ASSERT_EQ(200, plain);
+    ASSERT_EQ(0, g_preview_marks);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_preview_through_a_group_not_routed_fails_without_a_fetch(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_routed = false;
+    g_preview_marks = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(502, status);
+    ASSERT_STR_EQ("the group's interface is not up", jstr(out, "error"));
+    ASSERT_EQ(0, g_preview_marks);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_preview_refuses_a_group_it_cannot_fetch_through(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3e\",\"name\":\"b\",\"interface\":\"block\"}", NULL));
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3f\",\"name\":\"d\",\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"}}",
+                              NULL));
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3e", stub_url("/list"));
+    ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3f", stub_url("/list"));
+    ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0f0f0f0f", stub_url("/list"));
+    ASSERT_EQ(404, do_request("GET", path, NULL, NULL));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=nothex", stub_url("/list"));
+    ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
     harness_stop(h);
     PASS();
 }
@@ -2490,6 +2692,21 @@ TEST agreeing_with_the_guess_leaves_the_rule_alone(void) {
     PASS();
 }
 
+static bool add_unfetched(harness_t *h, firc_group_t *g) {
+    free(g->lists[0]->url);
+    g->lists[0]->url = strdup("");
+    return g->lists[0]->url != NULL && add_on_loop(h, g);
+}
+
+static bool add_then_sync(harness_t *h, firc_group_t *g, const char *url) {
+    char held[256];
+    snprintf(held, sizeof held, "%s", url);
+    firc_id_t id = g->id;
+    if (!add_unfetched(h, g)) { return false; }
+    bool changed = false;
+    return lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, held, &changed) == FIRC_OK && changed;
+}
+
 #define SINGBOX_GROUP "0d0d0d0d"
 #define SINGBOX_RULES "/api/v1/groups/" SINGBOX_GROUP "/lists/" L0 "/rules"
 
@@ -2501,17 +2718,12 @@ static bool add_singbox_group(harness_t *h) {
         return false;
     }
     g->lists[0]->has_body_hash = false;
-    firc_id_t id = g->id;
-    if (!add_on_loop(h, g)) {
-        return false;
-    }
-    bool changed = false;
-    return firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed) == FIRC_OK && changed;
+    return add_then_sync(h, g, stub_url("/singbox"));
 }
 
 /* Catches: a type edit measured against a fresh guess instead of the list's own type. */
 TEST patching_a_singbox_rule_measures_against_the_lists_type(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_group(h));
     char id[16];
@@ -2551,7 +2763,7 @@ TEST patching_a_singbox_rule_measures_against_the_lists_type(void) {
 
 /* Catches: a rule with a proto spec moved to a type that cannot carry one. */
 TEST patching_a_singbox_rule_with_a_spec_to_an_unusable_type_is_400(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_group(h));
     char id[16];
@@ -2575,7 +2787,7 @@ TEST patching_a_singbox_rule_with_a_spec_to_an_unusable_type_is_400(void) {
 
 /* Catches: a PATCH accepting a `proto` or `ports` edit, which only the list may set. */
 TEST a_rule_edit_naming_proto_or_ports_is_refused(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_group(h));
     char id[16];
@@ -2612,7 +2824,7 @@ TEST a_rule_edit_naming_proto_or_ports_is_refused(void) {
 
 /* Catches: a PATCH carrying a `comment` answered 200 while the comment is silently dropped. */
 TEST a_rule_edit_naming_a_comment_is_refused(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_group(h));
     char id[16];
@@ -2641,10 +2853,7 @@ static bool add_singbox_twins_group(harness_t *h) {
         return false;
     }
     g->lists[0]->has_body_hash = false;
-    firc_id_t id = g->id;
-    if (!add_on_loop(h, g)) { return false; }
-    bool changed = false;
-    return firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed) == FIRC_OK && changed;
+    return add_then_sync(h, g, stub_url("/singbox-twins"));
 }
 
 /* Catches: a line list's override keyed by list_type, lost once the type is guessed differently. */
@@ -2674,7 +2883,7 @@ TEST a_line_list_override_carries_no_list_type(void) {
 
 /* Catches: an override for one sing-box twin keyed without list_type, reaching both twins. */
 TEST a_singbox_twins_override_carries_list_type_and_only_that_twin(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_twins_group(h));
     char id[16];
@@ -2731,7 +2940,7 @@ static void reapply_probe_fn(void *arg) {
 
 /* Catches: a rule that lost its twin keying its next edit without list_type, missing its override. */
 TEST a_rule_that_loses_its_twin_still_finds_its_typed_override(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     ASSERT(add_singbox_twins_group(h));
 
@@ -2755,7 +2964,8 @@ TEST a_rule_that_loses_its_twin_still_finds_its_typed_override(void) {
     ASSERT_EQ(FIRC_OK, firc_id_parse(TWINS_GROUP, &gid));
     bool changed = false;
     ASSERT_EQ(FIRC_OK,
-             firc_app_sync_list_now(h->app, gid, list0(h->app, gid), 1000, stub_url("/singbox-twin-gone"), &changed));
+             lists_sync_by_request(h->app, h->loop, gid, list0(h->app, gid), 2000, stub_url("/singbox-twin-gone"),
+                                   &changed));
     ASSERT(changed);
     char after_id[16];
     ASSERT(nth_rule_id(TWINS_GROUP, 0, after_id, sizeof(after_id)));
@@ -2779,7 +2989,7 @@ TEST a_rule_that_loses_its_twin_still_finds_its_typed_override(void) {
 
 static int g_warn_pipe[2];
 
-static const char *warn_log_capture_sync(harness_t *h, firc_id_t id) {
+static const char *warn_log_capture_sync(harness_t *h, firc_id_t id, const char *url) {
     static char buf[4096];
     if (pipe(g_warn_pipe) != 0) { return ""; }
     fcntl(g_warn_pipe[0], F_SETFL, fcntl(g_warn_pipe[0], F_GETFL) | O_NONBLOCK);
@@ -2787,7 +2997,7 @@ static const char *warn_log_capture_sync(harness_t *h, firc_id_t id) {
     firc_log_set_output_floor(FIRC_LOG_WARN);
     firc_log_set_fd(g_warn_pipe[1]);
     bool changed = false;
-    firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed);
+    lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, url, &changed);
     firc_log_set_fd(STDOUT_FILENO);
     firc_log_set_output_floor(FIRC_LOG_DEBUG);
     ssize_t n = read(g_warn_pipe[0], buf, sizeof(buf) - 1);
@@ -2801,26 +3011,28 @@ typedef struct warn_capture_args {
     harness_t *h;
     firc_id_t id;
     const char *out;
+    char url[256];
     sem_t done;
 } warn_capture_args_t;
 
 static void *warn_capture_thread(void *arg) {
     warn_capture_args_t *a = arg;
-    a->out = warn_log_capture_sync(a->h, a->id);
+    a->out = warn_log_capture_sync(a->h, a->id, a->url);
     sem_post(&a->done);
     return NULL;
 }
 
 /* Catches: a blocking read on the capture pipe hanging the suite when no WARN is logged. */
 TEST the_warn_capture_does_not_hang_when_nothing_is_dropped(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     firc_group_t *g = list_group(stub_url("/list"), 0);
     ASSERT(g != NULL);
     firc_id_t id = g->id;
-    ASSERT(add_on_loop(h, g));
+    ASSERT(add_unfetched(h, g));
 
     warn_capture_args_t a = {.h = h, .id = id, .out = NULL};
+    snprintf(a.url, sizeof a.url, "%s", stub_url("/list"));
     ASSERT_EQ(0, sem_init(&a.done, 0, 0));
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, NULL, warn_capture_thread, &a));
@@ -2843,14 +3055,16 @@ TEST the_warn_capture_does_not_hang_when_nothing_is_dropped(void) {
 
 /* Catches: a dropped-count WARN worded for lines only, wrong for sing-box objects and values. */
 TEST the_dropped_count_warn_says_entries_not_lines(void) {
-    harness_t *h = harness_start();
+    harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
     firc_group_t *g = list_group(stub_url("/junk"), 0);
     ASSERT(g != NULL);
     firc_id_t id = g->id;
-    ASSERT(add_on_loop(h, g));
+    ASSERT(add_unfetched(h, g));
 
-    const char *log = warn_log_capture_sync(h, id);
+    char url[256];
+    snprintf(url, sizeof url, "%s", stub_url("/junk"));
+    const char *log = warn_log_capture_sync(h, id, url);
     ASSERTm("the dropped-count WARN fired", strstr(log, "dropped") != NULL);
     ASSERTm("wording true for a line list too: \"entr\", not \"line(s)\"",
             strstr(log, "entr") != NULL);
@@ -3810,6 +4024,11 @@ int main(int argc, char **argv) {
     RUN_TEST(the_preview_of_a_sing_box_list_shows_spec_and_counts);
     RUN_TEST(the_preview_requires_a_url);
     RUN_TEST(the_preview_returns_the_parsed_rules);
+    RUN_TEST(the_preview_through_a_group_fetches_on_its_mark);
+    RUN_TEST(a_preview_whose_group_stops_being_routed_is_cut);
+    RUN_TEST(the_preview_through_a_group_resolves_its_host_through_the_group);
+    RUN_TEST(the_preview_through_a_group_not_routed_fails_without_a_fetch);
+    RUN_TEST(the_preview_refuses_a_group_it_cannot_fetch_through);
     RUN_TEST(the_preview_fetch_failure_is_502);
     RUN_TEST(the_preview_fetch_failure_says_why);
     RUN_TEST(a_preview_in_flight_leaves_the_loop_serving);

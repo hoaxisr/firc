@@ -19,7 +19,7 @@ const firc_test_xt_fixture_t firc_test_xt_all[] = {
     {"empty", "nat"}, {"firmware", "nat"}, {"firmware-firc", "nat"}, {"firmware-firc-remove", "nat"},
     {"sweep", "nat"}, {"dedupe-seed", "nat"}, {"dedupe", "nat"}, {"kept-seed", "nat"}, {"dnat2000-mark", "nat"},
     {"tiny", "nat"}, {"dnat-mark", "nat"}, {"redir-mark", "nat"}, {"f-empty", "filter"}, {"f-firmware", "filter"}, {"f-firc", "filter"},
-    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"}, {"m-fall", "mangle"},
+    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"}, {"m-fall", "mangle"}, {"m-local", "mangle"},
 };
 const size_t firc_test_xt_n_all = sizeof(firc_test_xt_all) / sizeof(firc_test_xt_all[0]);
 
@@ -562,8 +562,9 @@ static bool say_target(out_t *o, bool v6, const char *tname, uint8_t rev, const 
     } else if (strcmp(tname, "CONNMARK") == 0 && rev == 1) {
         xt_connmark_tginfo1_t c;
         memcpy(&c, p, sizeof(c));
-        if (c.mode != XT_CONNMARK_MODE_SAVE) { return false; }
-        say(o, " -j CONNMARK --save-mark --nfmask 0x%x --ctmask 0x%x", c.nfmask, c.ctmask);
+        if (c.mode != XT_CONNMARK_MODE_SAVE && c.mode != XT_CONNMARK_MODE_RESTORE) { return false; }
+        say(o, " -j CONNMARK --%s-mark --nfmask 0x%x --ctmask 0x%x",
+            c.mode == XT_CONNMARK_MODE_SAVE ? "save" : "restore", c.nfmask, c.ctmask);
     } else if (!v6 && strcmp(tname, "REDIRECT") == 0 && rev == 0) {
         xt_nat_ipv4_compat_t c;
         memcpy(&c, p, sizeof(c));

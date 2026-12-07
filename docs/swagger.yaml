@@ -1020,6 +1020,10 @@ definitions:
       url:
         example: https://example.com/list.txt
         type: string
+      viaGroup:
+        default: false
+        description: 'Download the list through the group''s own route: its sockets carry the group''s mark, so the fetch leaves by the group''s active interface, and every host it connects to, redirects included, is resolved by the group''s DNS (A, plus AAAA when the group carries IPv6; within 5 s, never the system resolver); while the group is not routed the fetch fails ("the group''s interface is not up"), a host its DNS does not resolve fails it ("the group''s DNS did not resolve <host>"), a group that stops being routed mid-download cuts the transfer, and the list keeps its rules. Answered only when true. Absent in a request is false; anything but a boolean is 400 with field lists.viaGroup; true on a group whose interface is block or dns is 400 with field lists.viaGroup. A change re-queues the list''s fetch.'
+        type: boolean
     type: object
   types.GroupReq:
     properties:
@@ -3196,6 +3200,10 @@ paths:
         name: url
         required: true
         type: string
+      - description: 'A group id: the list is downloaded through that group''s route and its host resolved by that group''s DNS, as a list with viaGroup is'
+        in: query
+        name: group
+        type: string
       produces:
       - application/json
       responses:
@@ -3204,7 +3212,11 @@ paths:
           schema:
             $ref: '#/definitions/types.SubPreviewRes'
         "400":
-          description: 'Bad Request -- no `url`'
+          description: 'Bad Request -- no `url`, `invalid group id`, or a group whose interface is block or dns'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- `group not exist`'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":
@@ -3212,7 +3224,7 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "502":
-          description: 'Bad Gateway -- the list did not download'
+          description: 'Bad Gateway -- the list did not download, `the group''s interface is not up`, or `the group''s DNS did not resolve <host>` (nothing was fetched)'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "503":

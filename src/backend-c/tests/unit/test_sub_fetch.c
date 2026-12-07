@@ -316,6 +316,8 @@ static harness_t *harness_start(void) {
     firc_httpd_route(h->srv, "GET", "/big_refusal", h_big_refusal, NULL);
     firc_httpd_route(h->srv, "GET", "/big_redirect", h_big_redirect, NULL);
     add_redirect(h, "/to_target", 302, "/target");
+    add_redirect_to(h, "/to_other_host", "http://other.firc.invalid:18100/list");
+    add_redirect_to(h, "/to_dotted_host", "http://other.firc.invalid.:18100/list");
     add_redirect(h, "/redirect_accept", 302, "/accept");
 
     add_redirect(h, "/redirect301", 301, "/list");
@@ -952,6 +954,180 @@ TEST a_pinned_address_takes_a_name_no_resolver_knows(void) {
     PASS();
 }
 
+typedef struct host_log {
+    char hosts[4][64];
+    int n;
+    const char *refuse;
+    const char *answer;
+} host_log_t;
+
+static bool log_host(void *ud, const char *host, char *addrs, size_t cap) {
+    host_log_t *l = ud;
+    if (l->n < 4) { snprintf(l->hosts[l->n], sizeof(l->hosts[0]), "%s", host); }
+    l->n++;
+    if (l->refuse != NULL && strcmp(host, l->refuse) == 0) { return false; }
+    snprintf(addrs, cap, "%s", l->answer != NULL ? l->answer : "127.0.0.1");
+    return true;
+}
+
+TEST every_hop_of_a_resolved_fetch_is_pinned_to_the_resolvers_answer(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {0};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    collect_t c = {0};
+    long status = 0;
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/to_other_host", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, collect_sink, &c, &status);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(200L, status);
+    ASSERT_STR_EQ("example.com\nexample.org", c.data);
+    ASSERT_EQ(2, l.n);
+    ASSERT_STR_EQ("first.firc.invalid", l.hosts[0]);
+    ASSERT_STR_EQ("other.firc.invalid", l.hosts[1]);
+    PASS();
+}
+
+TEST a_host_the_resolver_cannot_resolve_is_never_fetched(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    g_hits_counted = 0;
+    host_log_t l = {.refuse = "first.firc.invalid"};
+    char err_text[128] = "";
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l, .errbuf = err_text,
+                               .errbuf_cap = sizeof(err_text)};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/counted", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, err);
+    ASSERT_EQ(0, g_hits_counted);
+    ASSERT_STR_EQ("the group's DNS did not resolve first.firc.invalid", err_text);
+    PASS();
+}
+
+TEST a_redirect_to_a_host_the_resolver_refuses_is_never_followed(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {.refuse = "other.firc.invalid"};
+    char err_text[128] = "";
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l, .errbuf = err_text,
+                               .errbuf_cap = sizeof(err_text)};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/to_other_host", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, err);
+    ASSERT_STR_EQ("the group's DNS did not resolve other.firc.invalid", err_text);
+    PASS();
+}
+
+TEST an_address_literal_is_fetched_without_asking_the_resolver(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {0};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    long status = 0;
+    firc_err_t err = firc_sub_fetch_to(url_for("/list"), &o, discard, NULL, &status);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(0, l.n);
+    PASS();
+}
+
+TEST a_pin_of_several_addresses_with_a_bracketed_v6_one_is_taken(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {.answer = "[::1],127.0.0.1"};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    long status = 0;
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/list", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, &status);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(200L, status);
+    PASS();
+}
+
+TEST a_host_ending_in_a_dot_is_resolved_without_it_and_pinned(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {0};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    long status = 0;
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid.:%d/to_dotted_host", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, &status);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(200L, status);
+    ASSERT_EQ(2, l.n);
+    ASSERT_STR_EQ("first.firc.invalid", l.hosts[0]);
+    ASSERT_STR_EQ("other.firc.invalid", l.hosts[1]);
+    PASS();
+}
+
+TEST a_dotted_host_never_reaches_an_address_the_resolver_did_not_give(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    g_hits_counted = 0;
+    host_log_t l = {.answer = "127.0.0.2"};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    char url[96];
+    snprintf(url, sizeof(url), "http://localhost.:%d/counted", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_IO, err);
+    ASSERT_EQ(0, g_hits_counted);
+    ASSERT_EQ(1, l.n);
+    ASSERT_STR_EQ("localhost", l.hosts[0]);
+    PASS();
+}
+
+static bool slow_host(void *ud, const char *host, char *addrs, size_t cap) {
+    (void)ud;
+    (void)host;
+    struct timespec ts = {0, 700 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+TEST the_resolve_counts_against_the_whole_fetch_timeout(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_opts_t o = {.timeout_s = 1, .resolve_host = slow_host};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/never", TEST_PORT);
+    double t0 = now_s();
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+    double took = now_s() - t0;
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_IO, err);
+    ASSERT(took < 1.4);
+    PASS();
+}
+
+TEST a_resolved_fetch_ignores_the_environments_proxy(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    setenv("http_proxy", "http://127.0.0.1:1", 1);
+    host_log_t l = {0};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l};
+    long status = 0;
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/list", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, &status);
+    unsetenv("http_proxy");
+    harness_stop(h);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(200L, status);
+    PASS();
+}
+
 TEST a_url_whose_authority_is_missing_is_refused(void) {
     ASSERT_FALSE(firc_sub_url_is_supported("http:///x"));
     ASSERT_FALSE(firc_sub_url_is_supported("http:/x"));
@@ -996,10 +1172,10 @@ TEST a_fetch_with_its_own_cap_is_limit_past_it(void) {
     long status = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_sub_fetch_list_opts(url_for("/big300k"), 1024, &body, &len, NULL, NULL, &status,
-                                                       errbuf, sizeof errbuf));
+                                                       errbuf, sizeof errbuf, NULL));
     ASSERT_EQ(NULL, body);
     ASSERT_EQ(FIRC_OK, firc_sub_fetch_list_opts(url_for("/list"), 1024, &body, &len, NULL, NULL, &status, errbuf,
-                                                sizeof errbuf));
+                                                sizeof errbuf, NULL));
     free(body);
     harness_stop(h);
     PASS();
@@ -1011,7 +1187,7 @@ TEST a_fetch_with_its_own_cap_fills_the_errbuf_on_a_transport_failure(void) {
     size_t len = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     ASSERT_EQ(FIRC_ERR_IO, firc_sub_fetch_list_opts("http://127.0.0.1:1/list", 1024, &body, &len, NULL, NULL, NULL,
-                                                    errbuf, sizeof errbuf));
+                                                    errbuf, sizeof errbuf, NULL));
     ASSERT(errbuf[0] != '\0');
     PASS();
 }
@@ -1236,6 +1412,15 @@ int main(int argc, char **argv) {
     RUN_TEST(a_refusal_or_redirect_body_past_the_cap_is_limit);
     RUN_TEST(a_fetch_told_not_to_follow_answers_the_redirect);
     RUN_TEST(a_pinned_address_takes_a_name_no_resolver_knows);
+    RUN_TEST(every_hop_of_a_resolved_fetch_is_pinned_to_the_resolvers_answer);
+    RUN_TEST(a_host_the_resolver_cannot_resolve_is_never_fetched);
+    RUN_TEST(a_redirect_to_a_host_the_resolver_refuses_is_never_followed);
+    RUN_TEST(an_address_literal_is_fetched_without_asking_the_resolver);
+    RUN_TEST(a_pin_of_several_addresses_with_a_bracketed_v6_one_is_taken);
+    RUN_TEST(a_host_ending_in_a_dot_is_resolved_without_it_and_pinned);
+    RUN_TEST(a_dotted_host_never_reaches_an_address_the_resolver_did_not_give);
+    RUN_TEST(the_resolve_counts_against_the_whole_fetch_timeout);
+    RUN_TEST(a_resolved_fetch_ignores_the_environments_proxy);
     RUN_TEST(a_url_whose_authority_is_missing_is_refused);
     RUN_TEST(a_fetch_reason_says_what_went_wrong);
     RUN_TEST(a_fetch_with_its_own_cap_is_limit_past_it);

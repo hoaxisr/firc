@@ -1,7 +1,10 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
 
 #define TNOW INT64_C(1000)
 #include "test_ids.h"
+#include "firc/sub_fetch.h"
+#include <sys/socket.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -47,6 +50,7 @@
 #include <net/if.h>
 #include <sys/eventfd.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include "test_group_lists_util.h"
@@ -2586,18 +2590,21 @@ typedef struct {
     uint16_t port;
     _Atomic int received;
     _Atomic int stop;
+    _Atomic int delay_ms;
+    _Atomic int shape;
     pthread_t th;
 } resolver_stub_t;
 
 static void *resolver_stub_serve(void *arg) {
     resolver_stub_t *s = arg;
-    uint8_t q[512], a[600];
+    uint8_t q[512], a[700];
     while (!atomic_load(&s->stop)) {
         struct sockaddr_storage from;
         socklen_t fl = sizeof(from);
         ssize_t n = recvfrom(s->fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
         if (n < 12) { continue; }
         atomic_fetch_add(&s->received, 1);
+        if (atomic_load(&s->delay_ms) > 0) { sleep_ms(atomic_load(&s->delay_ms)); }
         size_t qd_end = 12;
         while (qd_end < (size_t)n && q[qd_end] != 0) { qd_end += 1u + q[qd_end]; }
         qd_end += 5;
@@ -2606,8 +2613,22 @@ static void *resolver_stub_serve(void *arg) {
         a[2] = 0x81; a[3] = 0x80;
         a[6] = 0; a[7] = 1; a[8] = 0; a[9] = 0; a[10] = 0; a[11] = 0;
         static const uint8_t rr[] = {0xc0, 0x0c, 0, FIRC_DNS_TYPE_A, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 93, 184, 216, 34};
-        memcpy(a + qd_end, rr, sizeof(rr));
-        sendto(s->fd, a, qd_end + sizeof(rr), 0, (struct sockaddr *)&from, fl);
+        static const uint8_t stray[] = {5, 'o', 't', 'h', 'e', 'r', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+                                        0, FIRC_DNS_TYPE_A, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 6, 6, 6, 6,
+                                        0xc0, 0x0c, 0, FIRC_DNS_TYPE_A, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 93, 184, 216, 34};
+        static const uint8_t chain[] = {4, 'e', 'd', 'g', 'e', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+                                        0, FIRC_DNS_TYPE_A, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 1, 2, 3, 4,
+                                        3, 'c', 'd', 'n', 7, 'E', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+                                        0, FIRC_DNS_TYPE_CNAME, 0, 1, 0, 0, 0x01, 0x2c, 0, 14,
+                                        4, 'e', 'd', 'g', 'e', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+                                        0xc0, 0x0c, 0, FIRC_DNS_TYPE_CNAME, 0, 1, 0, 0, 0x01, 0x2c, 0, 13,
+                                        3, 'c', 'd', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+        int shape = atomic_load(&s->shape);
+        const uint8_t *body = shape == 1 ? stray : shape == 2 ? chain : rr;
+        size_t blen = shape == 1 ? sizeof stray : shape == 2 ? sizeof chain : sizeof rr;
+        if (shape != 0) { a[7] = (uint8_t)(shape == 2 ? 3 : 2); }
+        memcpy(a + qd_end, body, blen);
+        sendto(s->fd, a, qd_end + blen, 0, (struct sockaddr *)&from, fl);
     }
     return NULL;
 }
@@ -3944,6 +3965,52 @@ static const char *live_reason(locked_app_t *l, uint8_t tag) {
     return live ? (reason == NULL ? "live" : "live-with-a-reason") : (reason != NULL ? reason : "null");
 }
 
+static bool fetch_mark_of(locked_app_t *l, uint8_t tag, uint32_t *mark) {
+    *mark = 0xdeadbeefu;
+    return firc_app_group_fetch_mark(l->app, (firc_id_t){{tag, tag, tag, tag}}, mark);
+}
+
+TEST a_list_fetches_on_the_mark_of_a_live_group_and_on_none_otherwise(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)));
+    firc_group_t *off = activation_group(2, "b.example", NULL, NULL);
+    off->enable = false;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, off));
+    firc_group_t *hole = activation_group(3, "c.example", NULL, NULL);
+    free(hole->iface);
+    hole->iface = strdup("blackhole");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, hole));
+    ASSERT(wait_written_after(&l, started));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+
+    firc_app_nf_enter(l.app);
+    uint32_t field = firc_ruleset_mark_field(firc_app_find_group_by_id(l.app, (firc_id_t){{1, 1, 1, 1}}));
+    firc_app_nf_leave(l.app);
+    ASSERT(field != 0);
+    ASSERT_EQ_FMT(0u, field & ~FIRC_MARK_GROUP_MASK, "0x%x");
+
+    uint32_t mark = 0;
+    ASSERT(fetch_mark_of(&l, 1, &mark));
+    ASSERT_EQ_FMT(FIRC_MARK_HANDLED | field, mark, "0x%x");
+    ASSERT_FALSE(fetch_mark_of(&l, 2, &mark));
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+    ASSERT_FALSE(fetch_mark_of(&l, 3, &mark));
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+    ASSERT_FALSE(fetch_mark_of(&l, 9, &mark));
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+
+    fake_rtnl_set_link_flags(l.kernel, 0);
+    ASSERT_STR_EQ("no-interface", live_reason(&l, 1));
+    ASSERT_FALSE(fetch_mark_of(&l, 1, &mark));
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+    locked_app_down(&l);
+    PASS();
+}
+
 /* Catches: a Save that fails, or drops groups, when its second group fails to come up. */
 TEST a_save_whose_second_group_fails_keeps_all_three(void) {
     locked_app_t l;
@@ -4481,6 +4548,39 @@ TEST live_reads_the_tunnel_behind_the_interface(void) {
     PASS();
 }
 
+TEST a_list_fetches_on_the_mark_of_a_tunnel_group_while_its_tunnel_carries(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_tunnel_down(l.app, fake_tunnel_down, NULL);
+    g_tun_down_iface = NULL;
+    firc_app_set_running(l.app, true);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    free(g->iface);
+    g->iface = strdup("tunvless0");
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT(wait_written_after(&l, started));
+    firc_app_nf_enter(l.app);
+    uint32_t field = firc_ruleset_mark_field(firc_app_find_group_by_id(l.app, (firc_id_t){{1, 1, 1, 1}}));
+    firc_app_nf_leave(l.app);
+    ASSERT(field != 0);
+
+    uint32_t mark = 0;
+    bool carrying = firc_app_group_fetch_mark(l.app, (firc_id_t){{1, 1, 1, 1}}, &mark);
+    uint32_t carrying_mark = mark;
+    g_tun_down_iface = "tunvless0";
+    bool down = firc_app_group_fetch_mark(l.app, (firc_id_t){{1, 1, 1, 1}}, &mark);
+    g_tun_down_iface = NULL;
+    firc_app_set_tunnel_down(l.app, NULL, NULL);
+    ASSERT(carrying);
+    ASSERT_EQ_FMT(FIRC_MARK_HANDLED | field, carrying_mark, "0x%x");
+    ASSERT_FALSE(down);
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+    locked_app_down(&l);
+    PASS();
+}
+
 static firc_sub_event_t *sync_event(firc_app_t *app, uint8_t tag, firc_sub_event_kind_t kind) {
     firc_sub_event_t *ev = calloc(1, sizeof(*ev));
     if (ev == NULL) { return NULL; }
@@ -4600,6 +4700,1020 @@ TEST request_sync_group_tries_every_list_before_its_error(void) {
     PASS();
 }
 
+
+static _Atomic uint32_t g_fetch_mark_seen;
+
+static int record_fetch_mark(int fd, int level, int name, const void *val, socklen_t len) {
+    if (level == SOL_SOCKET && name == SO_MARK) {
+        uint32_t m = 0;
+        memcpy(&m, val, sizeof(m));
+        atomic_store(&g_fetch_mark_seen, m);
+        return 0;
+    }
+    return setsockopt(fd, level, name, val, len);
+}
+
+TEST a_via_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
+    locked_app_t l;
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    ASSERT_EQ(FIRC_OK, firc_app_start_list_worker(l.app));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)));
+    ASSERT(wait_written_after(&l, started));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    firc_app_nf_enter(l.app);
+    uint32_t field = firc_ruleset_mark_field(firc_app_find_group_by_id(l.app, gid));
+    firc_app_nf_leave(l.app);
+
+    atomic_store(&g_fetch_mark_seen, 0);
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, "http://127.0.0.1:1/v");
+    ASSERT(list != NULL);
+    list->via_group = true;
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
+    uint32_t seen = 0;
+    for (int waited = 0; waited < 5000 && seen == 0; waited += 10) {
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        seen = atomic_load(&g_fetch_mark_seen);
+    }
+    firc_loop_stop(loop);
+    pthread_join(th, NULL);
+    firc_app_stop_list_worker(l.app);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ_FMT(FIRC_MARK_HANDLED | field, seen, "0x%x");
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+typedef struct {
+    _Atomic uint32_t last;
+    _Atomic int marked;
+    _Atomic int marked_fd;
+    _Atomic int marked_dead;
+} mark_log_t;
+
+static mark_log_t g_lookup_marks;
+
+static int logged_set_mark(void *ud, int fd, uint32_t mark) {
+    (void)ud;
+    (void)fd;
+    atomic_store(&g_lookup_marks.last, mark);
+    if (mark != 0) {
+        atomic_fetch_add(&g_lookup_marks.marked, 1);
+        atomic_store(&g_lookup_marks.marked_fd, fd);
+    }
+    return 0;
+}
+
+static int open_unmarked(void *ud, int family, int type) {
+    int fd = firc_dnsproxy_sock_ops_real.open(ud, family, type);
+    int was = fd;
+    if (fd >= 0) { atomic_compare_exchange_strong(&g_lookup_marks.marked_fd, &was, -1); }
+    return fd;
+}
+
+static int connect_marked_nowhere(void *ud, int fd, const struct sockaddr *sa, socklen_t len) {
+    if (fd != atomic_load(&g_lookup_marks.marked_fd)) { return connect_to_stub(ud, fd, sa, len); }
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)atomic_load(&g_lookup_marks.marked_dead)),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    return connect(fd, (const struct sockaddr *)&to, sizeof(to));
+}
+
+typedef struct {
+    resolver_stub_t stub;
+    firc_loop_t *loop;
+    firc_dnsproxy_t *proxy;
+    locked_app_t l;
+    app_dns_t ctx;
+} lookup_rig_t;
+
+static uint32_t g_rig_timeout_ms;
+
+static bool lookup_rig_up(lookup_rig_t *r, bool silent) {
+    memset(r, 0, sizeof(*r));
+    if (!resolver_stub_start(&r->stub)) { return false; }
+    if (silent) { atomic_store(&r->stub.stop, 1); }
+    if (firc_loop_create(&r->loop) != FIRC_OK) { return false; }
+    firc_dnsproxy_config_t pcfg;
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.listen_addr = "127.0.0.1";
+    pcfg.listen_port = free_port();
+    pcfg.upstream_addr = "127.0.0.1";
+    pcfg.upstream_port = free_port();
+    pcfg.timeout_ms = g_rig_timeout_ms != 0 ? g_rig_timeout_ms : 3000;
+    pcfg.max_concurrent = 16;
+    pcfg.max_idle_conns = 2;
+    pcfg.hold_ms = 5000;
+    if (firc_dnsproxy_create(&pcfg, r->loop, app_on_response, &r->ctx, &r->proxy) != FIRC_OK) { return false; }
+    firc_dnsproxy_sock_ops_t ops = firc_dnsproxy_sock_ops_real;
+    ops.set_mark = logged_set_mark;
+    ops.open = open_unmarked;
+    ops.connect = atomic_load(&g_lookup_marks.marked_dead) != 0 ? connect_marked_nowhere : connect_to_stub;
+    ops.ud = &r->stub;
+    firc_dnsproxy_set_sock_ops(r->proxy, &ops);
+    g_app_proxy = r->proxy;
+    if (!locked_app_up_with_loop(&r->l, r->loop)) { return false; }
+    r->ctx.app = r->l.app;
+    r->ctx.pipeline = r->l.pipeline;
+    firc_dnsproxy_set_router(r->proxy, firc_resolve_router_decide, r->l.router);
+    fake_rtnl_set_link_flags(r->l.kernel, 0x1 | 0x10);
+    firc_app_set_running(r->l.app, true);
+    atomic_store(&g_lookup_marks.last, 0);
+    atomic_store(&g_lookup_marks.marked, 0);
+    atomic_store(&g_lookup_marks.marked_fd, -1);
+    return true;
+}
+
+static firc_id_t lookup_rig_group(lookup_rig_t *r, bool tunnel) {
+    firc_group_t *g = make_group("media", true);
+    firc_id_t id = g->id;
+    firc_strset(&g->iface, "lo");
+    firc_strset(&g->resolve.server, "192.0.2.53:53");
+    g->resolve.tunnel = tunnel;
+    firc_group_add_rule(g, make_rule());
+    if (firc_app_add_group(r->l.app, g) != FIRC_OK) { return (firc_id_t){{0}}; }
+    (void)wait_written_after(&r->l, 0);
+    return id;
+}
+
+static void lookup_rig_down(lookup_rig_t *r) {
+    locked_app_down(&r->l);
+    firc_dnsproxy_destroy(r->proxy);
+    firc_loop_destroy(r->loop);
+    resolver_stub_stop(&r->stub);
+}
+
+typedef struct {
+    lookup_rig_t *r;
+    firc_id_t id;
+    char addrs[256];
+    bool ok;
+    long took_ms;
+    firc_cancel_t *cancel;
+} lookup_call_t;
+
+static void *lookup_call(void *ud) {
+    lookup_call_t *c = ud;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    c->ok = firc_app_resolve_via_group(c->r->l.app, c->id, "list.example.com", c->cancel, c->addrs, sizeof c->addrs);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    c->took_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    while (firc_loop_post(c->r->loop, stop_the_loop, NULL) != FIRC_OK) { sched_yield(); }
+    return NULL;
+}
+
+static bool lookup_run(lookup_rig_t *r, lookup_call_t *c) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, lookup_call, c) != 0) { return false; }
+    int guard = 0;
+    (void)firc_loop_add_timer(r->loop, 15000, 0, stop_the_loop, r->loop, &guard);
+    firc_err_t err = firc_loop_run(r->loop);
+    pthread_join(th, NULL);
+    return err == FIRC_OK;
+}
+
+static size_t dns_events_named(uint64_t since, const char *name) {
+    size_t n = journal(since), c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (g_events[i].kind == FIRC_EVENT_DNS && strcmp(g_events[i].u.dns.name, name) == 0) { c++; }
+    }
+    return c;
+}
+
+TEST a_list_host_is_resolved_through_the_groups_resolver_on_its_mark(void) {
+    lookup_rig_t r;
+    ASSERT(lookup_rig_up(&r, false));
+    firc_id_t id = lookup_rig_group(&r, true);
+    firc_app_nf_enter(r.l.app);
+    uint32_t mark = 0;
+    bool routed = firc_app_group_fetch_mark(r.l.app, id, &mark);
+    firc_app_nf_leave(r.l.app);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    uint64_t since = journal_mark();
+    lookup_call_t c = {.r = &r, .id = id};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    uint32_t seen = atomic_load(&g_lookup_marks.last);
+    size_t events = dns_events_named(since, "list.example.com");
+    lookup_rig_down(&r);
+    ASSERT(routed);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("93.184.216.34", c.addrs);
+    ASSERT_EQ(1, asked);
+    ASSERT_EQ_FMT(mark, seen, "0x%x");
+    ASSERT_EQ((size_t)0, events);
+    PASS();
+}
+
+TEST a_list_host_of_a_group_kept_on_the_common_upstream_is_asked_unmarked(void) {
+    lookup_rig_t r;
+    ASSERT(lookup_rig_up(&r, false));
+    firc_id_t id = lookup_rig_group(&r, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .id = id};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    int marked = atomic_load(&g_lookup_marks.marked);
+    lookup_rig_down(&r);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("93.184.216.34", c.addrs);
+    ASSERT_EQ(1, asked);
+    ASSERT_EQ(0, marked);
+    PASS();
+}
+
+static bool lookup_shaped(int shape, char *addrs, size_t cap) {
+    lookup_rig_t r;
+    if (!lookup_rig_up(&r, false)) { return false; }
+    firc_id_t id = lookup_rig_group(&r, true);
+    atomic_store(&r.stub.shape, shape);
+    if (firc_dnsproxy_start(r.proxy) != FIRC_OK) { return false; }
+    lookup_call_t c = {.r = &r, .id = id};
+    bool ran = lookup_run(&r, &c);
+    lookup_rig_down(&r);
+    snprintf(addrs, cap, "%s", c.ok ? c.addrs : "");
+    return ran;
+}
+
+TEST an_address_owned_by_another_name_in_the_answer_is_not_taken(void) {
+    char addrs[256];
+    ASSERT(lookup_shaped(1, addrs, sizeof addrs));
+    ASSERT_STR_EQ("93.184.216.34", addrs);
+    PASS();
+}
+
+TEST an_address_at_the_end_of_the_cname_chain_is_taken(void) {
+    char addrs[256];
+    ASSERT(lookup_shaped(2, addrs, sizeof addrs));
+    ASSERT_STR_EQ("1.2.3.4", addrs);
+    PASS();
+}
+
+TEST a_late_fallback_inside_a_raised_proxy_timeout_still_resolves(void) {
+    lookup_rig_t r;
+    g_rig_timeout_ms = 7000;
+    int silent = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t sl = sizeof(sa);
+    ASSERT(silent >= 0 && bind(silent, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+           getsockname(silent, (struct sockaddr *)&sa, &sl) == 0);
+    atomic_store(&g_lookup_marks.marked_dead, ntohs(sa.sin_port));
+    bool up = lookup_rig_up(&r, false);
+    g_rig_timeout_ms = 0;
+    atomic_store(&g_lookup_marks.marked_dead, 0);
+    ASSERT(up);
+    firc_id_t id = lookup_rig_group(&r, true);
+    atomic_store(&r.stub.delay_ms, 5300);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .id = id};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    close(silent);
+    ASSERT_EQ(1, asked);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("93.184.216.34", c.addrs);
+    ASSERT(c.took_ms > 5000);
+    PASS();
+}
+
+static void *raise_later(void *ud) {
+    sleep_ms(200);
+    firc_cancel_raise(ud);
+    return NULL;
+}
+
+TEST a_cancel_ends_the_resolve_wait_before_the_budget(void) {
+    lookup_rig_t r;
+    ASSERT(lookup_rig_up(&r, true));
+    firc_id_t id = lookup_rig_group(&r, true);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    firc_cancel_t *cancel = firc_cancel_new();
+    ASSERT(cancel != NULL);
+    lookup_call_t c = {.r = &r, .id = id, .cancel = cancel};
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, raise_later, cancel));
+    ASSERT(lookup_run(&r, &c));
+    pthread_join(th, NULL);
+    lookup_rig_down(&r);
+    firc_cancel_free(cancel);
+    ASSERT_FALSE(c.ok);
+    ASSERT(c.took_ms >= 150);
+    ASSERT_LT(c.took_ms, 1500L);
+    PASS();
+}
+
+TEST a_list_host_nobody_answers_gives_up_at_the_budget(void) {
+    lookup_rig_t r;
+    ASSERT(lookup_rig_up(&r, true));
+    firc_id_t id = lookup_rig_group(&r, true);
+    firc_app_set_resolve_budget_for_test(r.l.app, 300);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .id = id};
+    ASSERT(lookup_run(&r, &c));
+    lookup_rig_down(&r);
+    ASSERT_FALSE(c.ok);
+    ASSERT_STR_EQ("", c.addrs);
+    ASSERT(c.took_ms >= 250);
+    ASSERT_LT(c.took_ms, 1500L);
+    PASS();
+}
+
+typedef struct {
+    int fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int release;
+    _Atomic int sent_part;
+    _Atomic int peer_closed;
+    _Atomic int accepted;
+} stall_srv_t;
+
+static void *stall_serve(void *ud) {
+    stall_srv_t *st = ud;
+    int c = accept(st->fd, NULL, NULL);
+    if (c < 0) { return NULL; }
+    atomic_store(&st->accepted, 1);
+    char buf[2048];
+    size_t got = 0;
+    while (got < sizeof buf - 1) {
+        ssize_t n = recv(c, buf + got, sizeof buf - 1 - got, 0);
+        if (n <= 0) { break; }
+        got += (size_t)n;
+        buf[got] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL) { break; }
+    }
+    static const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\none.example\n";
+    (void)send(c, head, sizeof head - 1, MSG_NOSIGNAL);
+    atomic_store(&st->sent_part, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&st->release); i++) {
+        char b;
+        if (recv(c, &b, 1, MSG_DONTWAIT) == 0) {
+            atomic_store(&st->peer_closed, 1);
+            break;
+        }
+        sleep_ms(10);
+    }
+    close(c);
+    return NULL;
+}
+
+static bool stall_start(stall_srv_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (st->fd < 0) { return false; }
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    if (bind(st->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(st->fd, 1) != 0 ||
+        getsockname(st->fd, (struct sockaddr *)&a, &al) != 0) {
+        close(st->fd);
+        return false;
+    }
+    st->port = ntohs(a.sin_port);
+    return pthread_create(&st->th, NULL, stall_serve, st) == 0;
+}
+
+static void stall_stop(stall_srv_t *st) {
+    atomic_store(&st->release, 1);
+    shutdown(st->fd, SHUT_RDWR);
+    pthread_join(st->th, NULL);
+    close(st->fd);
+}
+
+typedef struct {
+    firc_app_t *app;
+    firc_group_t *g;
+} group_edit_t;
+
+static void apply_group_edit(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    group_edit_t *e = ud;
+    (void)firc_app_update_group(e->app, e->g->id, e->g);
+}
+
+typedef struct {
+    firc_loop_t *loop;
+    firc_app_t *app;
+    firc_group_t *edit;
+    sem_t done;
+} routed_hook_t;
+
+static void hook_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    routed_hook_t *k = ud;
+    if (k->edit != NULL) {
+        (void)firc_app_update_group(k->app, k->edit->id, k->edit);
+    } else {
+        firc_app_republish_resolve_routes(k->app);
+    }
+    sem_post(&k->done);
+}
+
+static void run_hook(void *ud) {
+    routed_hook_t *k = ud;
+    if (firc_loop_post(k->loop, hook_on_loop, k) != FIRC_OK) { return; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    (void)sem_timedwait(&k->done, &ts);
+}
+
+static bool group_change_between_route_and_fetch(bool disable, int *accepted, char *err_text, size_t cap) {
+    stall_srv_t st;
+    if (!stall_start(&st)) { return false; }
+    locked_app_t l;
+    firc_loop_t *loop = NULL;
+    if (firc_loop_create(&loop) != FIRC_OK || !locked_app_up_with_loop(&l, loop)) { return false; }
+    if (firc_app_start_list_worker(l.app) != FIRC_OK) { return false; }
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    if (firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)) != FIRC_OK ||
+        !wait_written_after(&l, started)) {
+        return false;
+    }
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
+    routed_hook_t k = {.loop = loop, .app = l.app};
+    sem_init(&k.done, 0, 0);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, url);
+    list->via_group = true;
+    if (disable) {
+        k.edit = activation_group(1, "a.example", NULL, NULL);
+        firc_group_list_t *kl = test_group_add_list_at(k.edit, url);
+        kl->via_group = true;
+        kl->id = list->id;
+        k.edit->enable = false;
+    }
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    firc_sub_worker_set_routed_hook_for_test(run_hook, &k);
+    if (firc_app_update_group(l.app, gid, g) != FIRC_OK) { return false; }
+    pthread_t th;
+    pthread_create(&th, NULL, drain_loop, loop);
+    for (int i = 0; i < 150 && !atomic_load(&st.accepted); i++) { sleep_ms(10); }
+    sleep_ms(300);
+    firc_loop_stop(loop);
+    pthread_join(th, NULL);
+    firc_app_stop_list_worker(l.app);
+    firc_sub_worker_set_routed_hook_for_test(NULL, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    *accepted = atomic_load(&st.accepted);
+    stall_stop(&st);
+    const firc_group_t *now = firc_ruleset_group(firc_app_find_group_by_id(l.app, gid));
+    snprintf(err_text, cap, "%s", now->lists[0]->sync_error);
+    sem_destroy(&k.done);
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    return true;
+}
+
+TEST a_group_turned_off_between_its_route_and_the_fetch_gets_no_connection(void) {
+    int accepted = -1;
+    char err_text[256];
+    ASSERT(group_change_between_route_and_fetch(true, &accepted, err_text, sizeof err_text));
+    ASSERT_EQ(0, accepted);
+    ASSERT_STR_EQ("the group's interface is not up", err_text);
+    PASS();
+}
+
+TEST a_routed_group_republished_between_its_route_and_the_fetch_still_fetches(void) {
+    int accepted = -1;
+    char err_text[256];
+    ASSERT(group_change_between_route_and_fetch(false, &accepted, err_text, sizeof err_text));
+    ASSERT_EQ(1, accepted);
+    PASS();
+}
+
+TEST a_group_turned_off_mid_download_cuts_its_list_transfer(void) {
+    stall_srv_t st;
+    ASSERT(stall_start(&st));
+    locked_app_t l;
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    ASSERT_EQ(FIRC_OK, firc_app_start_list_worker(l.app));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)));
+    ASSERT(wait_written_after(&l, started));
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, url);
+    ASSERT(list != NULL);
+    list->via_group = true;
+    firc_id_t list_id = list->id;
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
+    for (int i = 0; i < 500 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    int part = atomic_load(&st.sent_part);
+    sleep_ms(100);
+    firc_group_t *off = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *off_list = test_group_add_list_at(off, url);
+    off_list->via_group = true;
+    off_list->id = list_id;
+    off->enable = false;
+    group_edit_t e = {.app = l.app, .g = off};
+    while (firc_loop_post(loop, apply_group_edit, &e) != FIRC_OK) { sched_yield(); }
+    for (int i = 0; i < 300 && !atomic_load(&st.peer_closed); i++) { sleep_ms(10); }
+    int closed = atomic_load(&st.peer_closed);
+    sleep_ms(200);
+    firc_loop_stop(loop);
+    pthread_join(th, NULL);
+    firc_app_stop_list_worker(l.app);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    stall_stop(&st);
+    const firc_group_t *now = firc_ruleset_group(firc_app_find_group_by_id(l.app, gid));
+    firc_sub_sync_state_t state = now->lists[0]->sync_state;
+    char err_text[sizeof(((firc_group_list_t *)0)->sync_error)];
+    snprintf(err_text, sizeof err_text, "%s", now->lists[0]->sync_error);
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    ASSERT(part);
+    ASSERT(closed);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, state);
+    ASSERT_STR_EQ("the group's interface is not up", err_text);
+    PASS();
+}
+
+typedef struct {
+    stall_srv_t st;
+    locked_app_t l;
+    firc_loop_t *loop;
+    pthread_t th;
+    char url[64];
+    firc_id_t list_id;
+    int part;
+} stalled_rig_t;
+
+static bool stalled_up(stalled_rig_t *r, bool via) {
+    memset(r, 0, sizeof(*r));
+    if (!stall_start(&r->st) || firc_loop_create(&r->loop) != FIRC_OK || !locked_app_up_with_loop(&r->l, r->loop) ||
+        firc_app_start_list_worker(r->l.app) != FIRC_OK) {
+        return false;
+    }
+    fake_rtnl_set_link_flags(r->l.kernel, 0x1 | 0x10);
+    firc_app_set_running(r->l.app, true);
+    uint64_t started = firc_app_nf_passes_for_test(r->l.app);
+    if (firc_app_add_group(r->l.app, activation_group(1, "a.example", NULL, NULL)) != FIRC_OK ||
+        !wait_written_after(&r->l, started)) {
+        return false;
+    }
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    snprintf(r->url, sizeof r->url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, r->url);
+    list->via_group = via;
+    r->list_id = list->id;
+    firc_id_t gid = {{1, 1, 1, 1}};
+    if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
+    if (pthread_create(&r->th, NULL, drain_loop, r->loop) != 0) { return false; }
+    for (int i = 0; i < 500 && !atomic_load(&r->st.sent_part); i++) { sleep_ms(10); }
+    r->part = atomic_load(&r->st.sent_part);
+    sleep_ms(100);
+    return true;
+}
+
+static const firc_group_list_t *stalled_stop(stalled_rig_t *r) {
+    firc_loop_stop(r->loop);
+    pthread_join(r->th, NULL);
+    firc_app_stop_list_worker(r->l.app);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    stall_stop(&r->st);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    return firc_ruleset_group(firc_app_find_group_by_id(r->l.app, gid))->lists[0];
+}
+
+static void stalled_down(stalled_rig_t *r) {
+    locked_app_down(&r->l);
+    firc_loop_destroy(r->loop);
+}
+
+static void republish_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    firc_app_republish_resolve_routes(ud);
+}
+
+TEST a_tunnel_going_down_mid_download_does_not_cut_the_list(void) {
+    stalled_rig_t r;
+    ASSERT(stalled_up(&r, true));
+    g_tun_down_iface = "*";
+    firc_app_set_tunnel_down(r.l.app, fake_tunnel_down, NULL);
+    while (firc_loop_post(r.loop, republish_on_loop, r.l.app) != FIRC_OK) { sched_yield(); }
+    sleep_ms(1500);
+    int closed = atomic_load(&r.st.peer_closed);
+    (void)stalled_stop(&r);
+    firc_app_set_tunnel_down(r.l.app, NULL, NULL);
+    g_tun_down_iface = NULL;
+    stalled_down(&r);
+    ASSERT(r.part);
+    ASSERT_EQ(0, closed);
+    PASS();
+}
+
+TEST a_group_turned_off_leaves_its_plain_list_download_alone(void) {
+    stalled_rig_t r;
+    ASSERT(stalled_up(&r, false));
+    firc_group_t *off = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *off_list = test_group_add_list_at(off, r.url);
+    off_list->id = r.list_id;
+    off->enable = false;
+    group_edit_t e = {.app = r.l.app, .g = off};
+    while (firc_loop_post(r.loop, apply_group_edit, &e) != FIRC_OK) { sched_yield(); }
+    sleep_ms(1500);
+    int closed = atomic_load(&r.st.peer_closed);
+    (void)stalled_stop(&r);
+    stalled_down(&r);
+    ASSERT(r.part);
+    ASSERT_EQ(0, closed);
+    PASS();
+}
+
+static _Atomic int g_requeue_routed;
+static _Atomic int g_requeue_down_calls;
+static _Atomic uint32_t g_requeue_field = 0x10000u;
+
+static bool requeue_fetch_mark(void *ud, firc_id_t id, uint32_t *mark) {
+    (void)ud;
+    (void)id;
+    bool down = false;
+    for (int n = atomic_load(&g_requeue_down_calls); n > 0 && !down;) {
+        down = atomic_compare_exchange_weak(&g_requeue_down_calls, &n, n - 1);
+    }
+    *mark = !down && atomic_load(&g_requeue_routed) ? (FIRC_MARK_HANDLED | atomic_load(&g_requeue_field)) : 0;
+    return *mark != 0;
+}
+
+typedef struct {
+    firc_app_t *app;
+    firc_id_t list_id;
+    bool sync;
+    firc_sub_sync_state_t state;
+    char error[256];
+    sem_t done;
+} list_probe_t;
+
+static void list_probe_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    list_probe_t *p = ud;
+    firc_id_t gid = {{1, 1, 1, 1}};
+    if (p->sync) {
+        (void)firc_app_request_sync(p->app, gid, p->list_id);
+    } else {
+        const firc_group_list_t *l = firc_ruleset_group(firc_app_find_group_by_id(p->app, gid))->lists[0];
+        p->state = l->sync_state;
+        snprintf(p->error, sizeof p->error, "%s", l->sync_error);
+    }
+    sem_post(&p->done);
+}
+
+static bool list_probe_run(firc_loop_t *loop, list_probe_t *p, bool sync) {
+    p->sync = sync;
+    if (firc_loop_post(loop, list_probe_on_loop, p) != FIRC_OK) { return false; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    return sem_timedwait(&p->done, &ts) == 0;
+}
+
+TEST a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again(void) {
+    stall_srv_t st;
+    ASSERT(stall_start(&st));
+    locked_app_t l;
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    ASSERT(locked_app_up_with_loop(&l, loop));
+    ASSERT_EQ(FIRC_OK, firc_app_start_list_worker(l.app));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)));
+    ASSERT(wait_written_after(&l, started));
+    atomic_store(&g_requeue_routed, 0);
+    firc_app_set_fetch_mark_for_test(l.app, requeue_fetch_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, url);
+    list->via_group = true;
+    list->has_body_hash = true;
+    list->interval = 86400;
+    list_probe_t p = {.app = l.app, .list_id = list->id};
+    sem_init(&p.done, 0, 0);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
+    bool asked = list_probe_run(loop, &p, true);
+    for (int i = 0; i < 300 && p.state != FIRC_SUB_SYNC_ERROR; i++) {
+        sleep_ms(10);
+        (void)list_probe_run(loop, &p, false);
+    }
+    firc_sub_sync_state_t down_state = p.state;
+    char down_error[256];
+    snprintf(down_error, sizeof down_error, "%s", p.error);
+    int early = atomic_load(&st.accepted);
+    atomic_store(&g_requeue_routed, 1);
+    while (firc_loop_post(loop, republish_on_loop, l.app) != FIRC_OK) { sched_yield(); }
+    for (int i = 0; i < 300 && !atomic_load(&st.accepted); i++) { sleep_ms(10); }
+    int accepted = atomic_load(&st.accepted);
+    firc_loop_stop(loop);
+    pthread_join(th, NULL);
+    firc_app_stop_list_worker(l.app);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    stall_stop(&st);
+    sem_destroy(&p.done);
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    ASSERT(asked);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, down_state);
+    ASSERT_STR_EQ("the group's interface is not up", down_error);
+    ASSERT_EQ(0, early);
+    ASSERT_EQ(1, accepted);
+    PASS();
+}
+
+typedef struct {
+    int fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int release;
+    _Atomic int accepts;
+    _Atomic int sent_part;
+    int held[16];
+} count_srv_t;
+
+static void *count_serve(void *ud) {
+    count_srv_t *st = ud;
+    for (;;) {
+        int c = accept(st->fd, NULL, NULL);
+        if (c < 0) { return NULL; }
+        int n = atomic_fetch_add(&st->accepts, 1);
+        char buf[2048];
+        (void)recv(c, buf, sizeof buf, 0);
+        static const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\none.example\n";
+        (void)send(c, head, sizeof head - 1, MSG_NOSIGNAL);
+        atomic_store(&st->sent_part, 1);
+        if (n < 16) {
+            st->held[n] = c;
+        } else {
+            close(c);
+        }
+    }
+}
+
+static bool count_start(count_srv_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (st->fd < 0) { return false; }
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    if (bind(st->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(st->fd, 4) != 0 ||
+        getsockname(st->fd, (struct sockaddr *)&a, &al) != 0) {
+        close(st->fd);
+        return false;
+    }
+    st->port = ntohs(a.sin_port);
+    return pthread_create(&st->th, NULL, count_serve, st) == 0;
+}
+
+static void count_stop(count_srv_t *st) {
+    atomic_store(&st->release, 1);
+    shutdown(st->fd, SHUT_RDWR);
+    pthread_join(st->th, NULL);
+    close(st->fd);
+    int n = atomic_load(&st->accepts);
+    for (int i = 0; i < n && i < 16; i++) { close(st->held[i]); }
+}
+
+static void flap_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    atomic_store(&g_requeue_down_calls, 2);
+    firc_app_republish_resolve_routes(ud);
+}
+
+typedef struct {
+    count_srv_t st;
+    locked_app_t l;
+    firc_loop_t *loop;
+    pthread_t th;
+} late_rig_t;
+
+static bool late_up(late_rig_t *r) {
+    memset(r, 0, sizeof(*r));
+    if (!count_start(&r->st) || firc_loop_create(&r->loop) != FIRC_OK || !locked_app_up_with_loop(&r->l, r->loop) ||
+        firc_app_start_list_worker(r->l.app) != FIRC_OK) {
+        return false;
+    }
+    fake_rtnl_set_link_flags(r->l.kernel, 0x1 | 0x10);
+    firc_app_set_running(r->l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    uint64_t started = firc_app_nf_passes_for_test(r->l.app);
+    if (firc_app_add_group(r->l.app, activation_group(1, "a.example", NULL, NULL)) != FIRC_OK ||
+        !wait_written_after(&r->l, started)) {
+        return false;
+    }
+    atomic_store(&g_requeue_routed, 1);
+    atomic_store(&g_requeue_down_calls, 0);
+    atomic_store(&g_requeue_field, 0x10000u);
+    firc_app_set_fetch_mark_for_test(r->l.app, requeue_fetch_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_fetch_mark);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *list = test_group_add_list_at(g, url);
+    list->via_group = true;
+    list->interval = 86400;
+    list->failed_fetches = 1;
+    if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
+    return pthread_create(&r->th, NULL, drain_loop, r->loop) == 0;
+}
+
+static int late_wait_accepts(late_rig_t *r, int want) {
+    for (int i = 0; i < 300 && atomic_load(&r->st.accepts) < want; i++) { sleep_ms(10); }
+    sleep_ms(100);
+    return atomic_load(&r->st.accepts);
+}
+
+static void late_down(late_rig_t *r) {
+    firc_loop_stop(r->loop);
+    pthread_join(r->th, NULL);
+    firc_app_stop_list_worker(r->l.app);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    count_stop(&r->st);
+    locked_app_down(&r->l);
+    firc_loop_destroy(r->loop);
+}
+
+static int late_flap(late_rig_t *r, int want) {
+    while (firc_loop_post(r->loop, flap_on_loop, r->l.app) != FIRC_OK) { sched_yield(); }
+    return late_wait_accepts(r, want);
+}
+
+TEST a_not_up_error_landing_after_the_group_is_back_is_fetched_again(void) {
+    late_rig_t r;
+    ASSERT(late_up(&r));
+    int first = late_wait_accepts(&r, 1);
+    int after = late_flap(&r, 2);
+    late_down(&r);
+    ASSERT_EQ(1, first);
+    ASSERT_EQ(2, after);
+    PASS();
+}
+
+TEST a_second_outage_after_the_late_requeue_is_fetched_again(void) {
+    late_rig_t r;
+    ASSERT(late_up(&r));
+    int first = late_wait_accepts(&r, 1);
+    int once = late_flap(&r, 2);
+    int twice = late_flap(&r, 3);
+    late_down(&r);
+    ASSERT_EQ(1, first);
+    ASSERT_EQ(2, once);
+    ASSERT_EQ(3, twice);
+    PASS();
+}
+
+TEST a_not_up_error_on_a_routed_group_is_requeued_only_once(void) {
+    late_rig_t r;
+    ASSERT(late_up(&r));
+    int seen = 0;
+    for (int round = 0; round < 6; round++) {
+        int now = late_wait_accepts(&r, seen + 1);
+        if (now == seen) { break; }
+        seen = now;
+        atomic_store(&g_requeue_field, atomic_load(&g_requeue_field) == 0x10000u ? 0x20000u : 0x10000u);
+        while (firc_loop_post(r.loop, republish_on_loop, r.l.app) != FIRC_OK) { sched_yield(); }
+    }
+    late_down(&r);
+    ASSERT_EQ(2, seen);
+    PASS();
+}
+
+typedef struct {
+    firc_app_t *app;
+    size_t at;
+    bool via;
+    const char *error;
+    uint64_t seq;
+    firc_sub_sync_state_t state;
+    sem_t done;
+} list_set_t;
+
+static void list_set_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    list_set_t *p = ud;
+    firc_group_list_t *l = firc_ruleset_group(firc_app_find_group_by_id(p->app, (firc_id_t){{1, 1, 1, 1}}))->lists[p->at];
+    if (p->error != NULL) {
+        l->via_group = p->via;
+        l->sync_state = FIRC_SUB_SYNC_ERROR;
+        snprintf(l->sync_error, sizeof l->sync_error, "%s", p->error);
+    }
+    p->seq = l->sync_seq;
+    p->state = l->sync_state;
+    sem_post(&p->done);
+}
+
+static bool list_set_run(firc_loop_t *loop, list_set_t *p) {
+    if (firc_loop_post(loop, list_set_on_loop, p) != FIRC_OK) { return false; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    return sem_timedwait(&p->done, &ts) == 0;
+}
+
+static void republish_and_settle(firc_loop_t *loop, firc_app_t *app) {
+    while (firc_loop_post(loop, republish_on_loop, app) != FIRC_OK) { sched_yield(); }
+    sleep_ms(300);
+}
+
+TEST a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group(void) {
+    locked_app_t l;
+    firc_loop_t *loop = NULL;
+    ASSERT(two_list_worker_up(&l, &loop, "http://127.0.0.1:1/a"));
+    atomic_store(&g_requeue_routed, 1);
+    firc_app_set_fetch_mark_for_test(l.app, requeue_fetch_mark, NULL);
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
+    list_set_t a = {.app = l.app, .at = 0, .via = true, .error = "couldn't connect to server"};
+    list_set_t b = {.app = l.app, .at = 1, .via = false, .error = "the group's interface is not up"};
+    sem_init(&a.done, 0, 0);
+    sem_init(&b.done, 0, 0);
+    bool ok = list_set_run(loop, &a) && list_set_run(loop, &b);
+    uint64_t a0 = a.seq, b0 = b.seq;
+    republish_and_settle(loop, l.app);
+    a.error = NULL;
+    b.error = NULL;
+    ok = ok && list_set_run(loop, &a) && list_set_run(loop, &b);
+    uint64_t a_other = a.seq, b_plain = b.seq;
+    firc_sub_sync_state_t a_state = a.state, b_state = b.state;
+    a.error = "the group's interface is not up";
+    atomic_store(&g_requeue_routed, 0);
+    ok = ok && list_set_run(loop, &a);
+    republish_and_settle(loop, l.app);
+    a.error = NULL;
+    ok = ok && list_set_run(loop, &a);
+    uint64_t a_down = a.seq;
+    atomic_store(&g_requeue_routed, 1);
+    republish_and_settle(loop, l.app);
+    ok = ok && list_set_run(loop, &a);
+    uint64_t a_back = a.seq;
+    firc_loop_stop(loop);
+    pthread_join(th, NULL);
+    firc_app_stop_list_worker(l.app);
+    sem_destroy(&a.done);
+    sem_destroy(&b.done);
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    ASSERT(ok);
+    ASSERT_EQ_FMT((unsigned long long)a0, (unsigned long long)a_other, "%llu");
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, a_state);
+    ASSERT_EQ_FMT((unsigned long long)b0, (unsigned long long)b_plain, "%llu");
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, b_state);
+    ASSERT_EQ_FMT((unsigned long long)a0, (unsigned long long)a_down, "%llu");
+    ASSERT_NEQ(a0, a_back);
+    PASS();
+}
+
+TEST turning_via_group_on_mid_download_queues_the_list_again(void) {
+    stalled_rig_t r;
+    ASSERT(stalled_up(&r, false));
+    firc_group_t *flip = activation_group(1, "a.example", NULL, NULL);
+    firc_group_list_t *flip_list = test_group_add_list_at(flip, r.url);
+    flip_list->id = r.list_id;
+    flip_list->via_group = true;
+    group_edit_t e = {.app = r.l.app, .g = flip};
+    while (firc_loop_post(r.loop, apply_group_edit, &e) != FIRC_OK) { sched_yield(); }
+    sleep_ms(300);
+    const firc_group_list_t *now = stalled_stop(&r);
+    uint64_t seq = now->sync_seq;
+    firc_sub_sync_state_t state = now->sync_state;
+    bool via = now->via_group;
+    stalled_down(&r);
+    ASSERT(r.part);
+    ASSERT(via);
+    ASSERT_EQ(2u, seq);
+    ASSERT_EQ(FIRC_SUB_SYNC_QUEUED, state);
+    PASS();
+}
 
 static size_t journal_count_at(uint64_t since, firc_log_level_t level, const char *needle) {
     size_t n = journal(since), c = 0;
@@ -8302,6 +9416,39 @@ TEST the_clamp_leaves_with_the_last_tunvless_group(void) {
     PASS();
 }
 
+static bool local_keep_is(locked_app_t *l, firc_fake_ipt_t *fake, bool want) {
+    static const char *const jump[] = {"-j", "FIRC_LOCAL"};
+    firc_app_nf_enter(l->app);
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    bool chain = firc_fake_ipt_get_rules(fake, "mangle", "FIRC_LOCAL", &rules, &n) && n == 5;
+    firc_ipt_rule_t *const *out = NULL;
+    size_t n_out = 0;
+    bool jumped = firc_fake_ipt_get_rules(fake, "mangle", "OUTPUT", &out, &n_out) && n_out > 0 &&
+                  mss_parts_are(out[0], jump, 2);
+    bool exists = firc_fake_ipt_chain_exists(fake, "mangle", "FIRC_LOCAL");
+    firc_app_nf_leave(l->app);
+    return want ? chain && jumped : !exists && !jumped;
+}
+
+TEST the_local_mark_keep_stays_while_a_group_is_staged(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tunnel_group(1, "a.example", "tunvless1")));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_keep_is(&l, l.fake, true));
+    ASSERT(local_keep_is(&l, l.fake6, true));
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    mss_down(&l);
+    PASS();
+}
+
 static const char *const k_clamp_opkgtun2[] = {"-o", "opkgtun2", "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST",
                                                "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"};
 
@@ -8447,6 +9594,98 @@ TEST a_refused_mss_chain_costs_only_itself(void) {
                   "%zu");
     ASSERT_FALSE(journal_says(mark, "is left out of netfilter"));
     ASSERT_FALSE(journal_says(mark, "the kernel refused the kernel TCP redirect"));
+    ASSERT(local_keep_is(&l, l.fake, true));
+    ASSERT(local_keep_is(&l, l.fake6, true));
+    ASSERT_FALSE(journal_says(mark, "the kernel refused the local connection mark"));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_refused_local_mark_keep_costs_only_itself(void) {
+    static const char *const *const want[] = {k_clamp_tunvless1, k_clamp_tunvless2};
+    locked_app_t l;
+    ASSERT(two_redirected_tunnels_up(&l));
+    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    uint64_t mark = journal_mark();
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    ASSERT_STR_EQ("live", live_reason(&l, 2));
+    ASSERT(firc_fake_ipt_chain_exists(l.fake, "nat", "FIRC_REDIR"));
+    ASSERT(clamps_are(&l, l.fake, want, 2));
+    ASSERT(clamps_are(&l, l.fake6, want, 2));
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    ASSERT_EQ_FMT((size_t)1,
+                  journal_count_at(mark, FIRC_LOG_ERROR,
+                                   "the kernel refused the local connection mark; the router's own resets leave by main"),
+                  "%zu");
+    ASSERT_FALSE(journal_says(mark, "is left out of netfilter"));
+    ASSERT_FALSE(journal_says(mark, "the kernel refused the TCP MSS clamp"));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_local_mark_refused_in_both_families_costs_no_retry(void) {
+    locked_app_t l;
+    ASSERT(two_redirected_tunnels_up(&l));
+    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    size_t before = firc_fake_ipt_attempts(l.fake) + firc_fake_ipt_attempts(l.fake6);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    size_t spent = firc_fake_ipt_attempts(l.fake) + firc_fake_ipt_attempts(l.fake6) - before;
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    mss_down(&l);
+    ASSERT_EQ_FMT((size_t)2, spent, "%zu");
+    PASS();
+}
+
+typedef struct {
+    firc_fake_ipt_t *fake;
+    bool armed;
+} again_once_t;
+
+static void again_on_bare_mangle(void *ud) {
+    again_once_t *a = ud;
+    char *text = firc_fake_ipt_print(a->fake, "mangle");
+    bool grouped = text != NULL && strstr(text, "FIRC_01010101") != NULL;
+    free(text);
+    if (a->armed || !grouped || firc_fake_ipt_chain_exists(a->fake, "mangle", "FIRC_MSS") ||
+        firc_fake_ipt_chain_exists(a->fake, "mangle", "FIRC_LOCAL")) {
+        return;
+    }
+    a->armed = true;
+    firc_fake_ipt_fail_next_write(a->fake, FIRC_ERR_AGAIN);
+}
+
+TEST a_retryable_error_putting_a_piece_back_is_not_a_refusal(void) {
+    locked_app_t l;
+    ASSERT(two_redirected_tunnels_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_keep_is(&l, l.fake, true));
+    again_once_t a = {.fake = l.fake};
+    firc_fake_ipt_on_write(l.fake, again_on_bare_mangle, &a);
+    firc_app_nf_enter(l.app);
+    firc_fake_ipt_reset(l.fake);
+    firc_app_nf_leave(l.app);
+    firc_fake_ipt_refuse_rules_containing(l.fake, "-j TCPMSS");
+    uint64_t mark = journal_mark();
+    firc_err_t first = firc_app_rebuild_netfilter_kind(l.app, NULL, true);
+    firc_fake_ipt_on_write(l.fake, NULL, NULL);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(a.armed);
+    ASSERT(first != FIRC_OK);
+    ASSERT(local_keep_is(&l, l.fake, true));
+    ASSERT(local_keep_is(&l, l.fake6, true));
+    ASSERT(no_clamp(&l, l.fake));
+    ASSERT_FALSE(journal_says(mark, "the kernel refused the local connection mark"));
+    ASSERT_EQ_FMT((size_t)1,
+                  journal_count_at(mark, FIRC_LOG_ERROR,
+                                   "the kernel refused the TCP MSS clamp; TCP into tunvless keeps the client's MSS"),
+                  "%zu");
     mss_down(&l);
     PASS();
 }
@@ -10766,7 +12005,7 @@ TEST a_left_out_group_s_flush_waits_for_a_written_pass(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, bare_group(2, "two", two, 1)));
     firc_ip_t fake = {{0}, 0};
     ASSERT(issue_unwritten(&l, "t1.example", 1, &fake));
-    firc_fake_ipt_fail_next_write(l.fake, FIRC_ERR_IO);
+    firc_fake_ipt_fail_next_write(l.fake, FIRC_ERR_AGAIN);
     ASSERTm("fixture: the pass fails", sets_pass(&l) != FIRC_OK);
     ASSERT_FALSEm("nothing owed while the old tables stand",
                   firc_ruleset_take_flush(firc_app_find_group_by_id(l.app, tag_id(2))));
@@ -11808,6 +13047,13 @@ int main(int argc, char **argv) {
     RUN_TEST(a_removed_group_is_forgotten_by_the_pool);
     RUN_TEST(a_held_answer_waits_only_for_the_families_it_carries);
     RUN_TEST(a_cached_answer_for_a_committed_address_is_not_held);
+    RUN_TEST(a_list_host_is_resolved_through_the_groups_resolver_on_its_mark);
+    RUN_TEST(a_list_host_of_a_group_kept_on_the_common_upstream_is_asked_unmarked);
+    RUN_TEST(a_late_fallback_inside_a_raised_proxy_timeout_still_resolves);
+    RUN_TEST(an_address_owned_by_another_name_in_the_answer_is_not_taken);
+    RUN_TEST(an_address_at_the_end_of_the_cname_chain_is_taken);
+    RUN_TEST(a_list_host_nobody_answers_gives_up_at_the_budget);
+    RUN_TEST(a_cancel_ends_the_resolve_wait_before_the_budget);
     RUN_TEST(remove_by_id_and_by_index);
     RUN_TEST(the_list_never_holds_the_loopback);
     RUN_TEST(save_config_round_trips);
@@ -11846,6 +13092,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_deleted_and_added_back_before_the_pass_keeps_its_chain);
     RUN_TEST(a_save_of_the_same_groups_keeps_every_chain);
     RUN_TEST(a_delete_whose_teardown_failed_still_removes_the_group);
+    RUN_TEST(a_list_fetches_on_the_mark_of_a_live_group_and_on_none_otherwise);
     RUN_TEST(a_save_whose_second_group_fails_keeps_all_three);
     RUN_TEST(a_new_group_that_fails_to_come_up_says_which_step);
     RUN_TEST(a_new_group_names_the_mark_field_and_the_pool_reject_route_steps);
@@ -11865,6 +13112,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_moved_to_blackhole_flushes_its_flows);
     RUN_TEST(live_follows_the_interface_link);
     RUN_TEST(live_reads_the_tunnel_behind_the_interface);
+    RUN_TEST(a_list_fetches_on_the_mark_of_a_tunnel_group_while_its_tunnel_carries);
     RUN_TEST(a_dns_proxy_down_holds_every_group_and_its_return_stages_the_redirect);
     RUN_TEST(a_committer_that_keeps_failing_says_not_written);
     RUN_TEST(a_save_before_its_pass_still_reads_live);
@@ -11888,10 +13136,14 @@ int main(int argc, char **argv) {
     RUN_TEST(a_kernel_without_tcpmss_writes_the_pass_without_the_clamp);
     RUN_TEST(a_rewrite_of_mangle_brings_the_clamp_back);
     RUN_TEST(a_refused_mss_chain_costs_only_itself);
+    RUN_TEST(a_refused_local_mark_keep_costs_only_itself);
+    RUN_TEST(a_local_mark_refused_in_both_families_costs_no_retry);
+    RUN_TEST(a_retryable_error_putting_a_piece_back_is_not_a_refusal);
     RUN_TEST(a_refused_clamp_without_redir_leaves_no_group_out);
     RUN_TEST(a_refused_redir_keeps_the_clamp);
     RUN_TEST(a_refused_clamp_and_redir_in_one_pass_drop_both);
     RUN_TEST(a_foreign_opkgtun_gets_no_clamp);
+    RUN_TEST(the_local_mark_keep_stays_while_a_group_is_staged);
     RUN_TEST(the_clamp_names_the_configured_device);
     RUN_TEST(a_name_change_restages_the_clamp);
     RUN_TEST(a_refused_v6_clamp_keeps_the_v4_clamp_and_redir);
@@ -11952,6 +13204,18 @@ int main(int argc, char **argv) {
     RUN_TEST(a_syncs_progress_does_not_interrupt_the_pass);
     RUN_TEST(a_lists_bookkeeping_does_not_interrupt_the_pass);
     RUN_TEST(request_sync_group_queues_every_list);
+    RUN_TEST(a_via_group_list_saved_into_a_live_group_fetches_on_its_mark);
+    RUN_TEST(a_group_turned_off_mid_download_cuts_its_list_transfer);
+    RUN_TEST(a_group_turned_off_between_its_route_and_the_fetch_gets_no_connection);
+    RUN_TEST(a_tunnel_going_down_mid_download_does_not_cut_the_list);
+    RUN_TEST(a_group_turned_off_leaves_its_plain_list_download_alone);
+    RUN_TEST(turning_via_group_on_mid_download_queues_the_list_again);
+    RUN_TEST(a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again);
+    RUN_TEST(a_not_up_error_landing_after_the_group_is_back_is_fetched_again);
+    RUN_TEST(a_second_outage_after_the_late_requeue_is_fetched_again);
+    RUN_TEST(a_not_up_error_on_a_routed_group_is_requeued_only_once);
+    RUN_TEST(a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group);
+    RUN_TEST(a_routed_group_republished_between_its_route_and_the_fetch_still_fetches);
     RUN_TEST(request_sync_group_tries_every_list_before_its_error);
     RUN_TEST(in_view_routed_and_the_chain_name_say_what_the_kernel_has);
     RUN_TEST(a_delete_outlives_a_failed_pass);

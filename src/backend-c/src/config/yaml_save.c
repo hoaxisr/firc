@@ -275,6 +275,10 @@ static void emit_group_list(emitter_ctx_t *ctx, const firc_group_list_t *l)
     emit_id(ctx, l->id);
     emit_plain(ctx, "url");
     emit_string(ctx, l->url != NULL ? l->url : "");
+    if (l->via_group) {
+        emit_plain(ctx, "viaGroup");
+        emit_bool(ctx, true);
+    }
     emit_plain(ctx, "interval");
     emit_u64(ctx, l->interval);
     emit_plain(ctx, "last_update");

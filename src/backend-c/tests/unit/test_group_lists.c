@@ -669,15 +669,18 @@ static bool httpsync_up(httpsync_fixture_t *h) {
     pthread_create(&h->thread, NULL, httpsync_loop_thread, h);
     h->pipeline = firc_dns_pipeline_create();
     if (h->pipeline == NULL) { return false; }
-    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline};
+    g_lists_wall_s = 0;
+    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline, .wall_s = lists_wall_s};
     h->app = firc_app_create(&deps);
     if (h->app == NULL) { return false; }
+    if (firc_app_start_list_worker(h->app) != FIRC_OK) { return false; }
     g_hsx_open = true;
     return true;
 }
 
 static void httpsync_down(httpsync_fixture_t *h) {
     g_hsx_open = false;
+    firc_app_stop_list_worker(h->app);
     firc_loop_stop(h->loop);
     pthread_join(h->thread, NULL);
     firc_httpd_destroy(h->srv);
@@ -697,7 +700,7 @@ TEST first_sync_fetches_and_marks_changed(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, group_with_list(1, httpsync_url("/a"), 3600)));
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
     ASSERT(changed);
 
     firc_group_t *cur = live_in(g_hsx.app, id_of(1));
@@ -718,11 +721,11 @@ TEST resync_same_content_is_unchanged_but_bumps_last_check(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, group_with_list(1, httpsync_url("/a"), 3600)));
 
     bool changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
     ASSERT(changed);
 
     changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 2000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 2000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     firc_group_t *cur = live_in(g_hsx.app, id_of(1));
@@ -745,7 +748,7 @@ TEST a_sync_applies_the_overrides_to_what_it_fetched(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, g));
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
     ASSERT(changed);
 
     firc_group_t *cur = live_in(g_hsx.app, id_of(1));
@@ -768,7 +771,7 @@ TEST a_result_with_a_stale_seq_is_dropped(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, group_with_list(1, httpsync_url("/a"), 3600)));
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
     ASSERT(changed);
     firc_group_t *before = live_in(g_hsx.app, id_of(1));
     ASSERT(before != NULL);
@@ -799,7 +802,7 @@ TEST a_result_for_a_deleted_group_is_dropped(void) {
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, group_with_list(1, httpsync_url("/a"), 3600)));
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(g_hsx.app, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(g_hsx.app, g_hsx.loop, id_of(1), list0(g_hsx.app, id_of(1)), 1000, NULL, &changed));
     uint64_t seq = (live_in(g_hsx.app, id_of(1)))->lists[0]->sync_seq;
 
     ASSERT(firc_app_remove_group_by_id(g_hsx.app, id_of(1)));

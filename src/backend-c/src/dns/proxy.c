@@ -127,6 +127,8 @@ struct firc_dnsproxy {
     size_t n_held;
     struct exchange *prefetch_head;
     size_t n_prefetch;
+    struct exchange *lookup_head;
+    uint16_t lookup_seq;
 };
 
 static void pool_init(sock_pool_t *p, size_t cap)
@@ -321,6 +323,10 @@ typedef struct exchange {
     uint8_t cross_resolver;
     struct exchange *held_next;
     struct exchange *prefetch_next;
+    firc_dnsproxy_lookup_fn lookup_fn;
+    void *lookup_ud;
+    bool lookup;
+    struct exchange *lookup_next;
 } exchange_t;
 
 static uint64_t mono_ms(void)
@@ -706,6 +712,22 @@ static void legs_release(firc_dnsproxy_t *p, exchange_t *ex, bool reuse)
     }
 }
 
+static void lookup_end(firc_dnsproxy_t *p, exchange_t *ex, const firc_dns_msg_t *answer)
+{
+    if (ex->lookup_fn != NULL) {
+        firc_dnsproxy_lookup_fn fn = ex->lookup_fn;
+        ex->lookup_fn = NULL;
+        fn(ex->lookup_ud, answer);
+    }
+    for (exchange_t **link = &p->lookup_head; *link != NULL; link = &(*link)->lookup_next) {
+        if (*link == ex) {
+            *link = ex->lookup_next;
+            break;
+        }
+    }
+    ex->lookup = false;
+}
+
 static void exchange_finish(exchange_t *ex, bool pool_upstream)
 {
     firc_dnsproxy_t *p = ex->p;
@@ -731,6 +753,7 @@ static void exchange_finish(exchange_t *ex, bool pool_upstream)
         firc_anscache_prefetch_done(p->cache, &ex->ckey);
     }
     if (ex->counted) { atomic_fetch_sub(&p->inflight, 1); }
+    if (ex->lookup) { lookup_end(p, ex, NULL); }
     exchange_free(ex);
 }
 
@@ -967,12 +990,27 @@ static void stray_answer(exchange_t *ex)
     if (ex->is_tcp || ex->resolver == FIRC_DNS_RESOLVER_CACHE) { leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_SERVFAIL); }
 }
 
+static bool lookup_again_over_tcp(firc_dnsproxy_t *p, exchange_t *ex);
+
 static void deliver_parsed(exchange_t *ex, firc_dns_msg_t *msg, const uint8_t *resp, size_t resp_len)
 {
     firc_dnsproxy_t *p = ex->p;
     const char *network = ex->is_tcp ? "tcp" : "udp";
     firc_dns_verdict_t verdict = FIRC_DNS_PASS;
     if (ex->prefetch) {
+        firc_dns_msg_free(msg);
+        exchange_finish(ex, true);
+        return;
+    }
+    if (ex->lookup && msg != NULL && !ex->is_tcp && (msg->flags & FIRC_DNS_FLAG_TC) != 0 &&
+        lookup_again_over_tcp(p, ex)) {
+        firc_dns_msg_free(msg);
+        exchange_finish(ex, true);
+        return;
+    }
+    if (ex->lookup) {
+        if (msg != NULL && !p->cfg.disable_drop_aaaa) { (void)firc_dns_msg_strip_aaaa(msg); }
+        lookup_end(p, ex, msg);
         firc_dns_msg_free(msg);
         exchange_finish(ex, true);
         return;
@@ -1869,6 +1907,119 @@ static void tally(firc_dnsproxy_t *p, const firc_dns_msg_t *query, const firc_ip
     if (p->tally_fn != NULL && client != NULL) { p->tally_fn(p->tally_ud, query, client, owner, blocked); }
 }
 
+static bool exchange_route(firc_dnsproxy_t *p, exchange_t *ex, const firc_dns_msg_t *req_msg,
+                           const firc_dnsproxy_route_t *rt)
+{
+    bool group = rt->n_servers > 0 && rt->mark != 0;
+    if (rt->n_servers <= FIRC_RESOLVE_MAX_SERVERS && (group || rt->dns_only)) { ex->route = *rt; }
+    if (rt->n_servers == 0 || rt->n_servers > FIRC_RESOLVE_MAX_SERVERS || (rt->mark == 0 && !rt->dns_only)) {
+        return false;
+    }
+    ex->cacheable = firc_anscache_key_of(req_msg, rt->group_id, rt->gen, &ex->ckey);
+    firc_anscache_hit_t hit;
+    if (ex->cacheable && firc_anscache_get(p->cache, &ex->ckey, ex->req, ex->req_len, p->cache_now(), &hit)) {
+        if (ex->is_tcp || hit.len <= ex->udp_max) {
+            ex->cached = hit.wire;
+            ex->cached_len = hit.len;
+            ex->want_prefetch = hit.prefetch;
+            ex->resolver = FIRC_DNS_RESOLVER_CACHE;
+            return true;
+        }
+        if (hit.prefetch) { firc_anscache_prefetch_done(p->cache, &ex->ckey); }
+        free(hit.wire);
+    }
+    group_health_t *h = health_for(p, rt->group_id, rt->gen);
+    uint64_t now = health_now(p);
+    bool resting = h != NULL && h->rest_until_ms != 0 && (now < h->rest_until_ms || h->probing);
+    if (resting) {
+        ex->resolver = FIRC_DNS_RESOLVER_HEALTH_SKIP;
+        health_fell_back(h, now, FIRC_DNS_RESOLVER_HEALTH_SKIP);
+    } else {
+        if (h != NULL && h->rest_until_ms != 0) {
+            h->probing = true;
+            ex->probe = true;
+        }
+        ex->tunnel = true;
+        ex->server = h != NULL ? h->preferred % rt->n_servers : 0;
+        ex->resolver = FIRC_DNS_RESOLVER_GROUP;
+    }
+    return false;
+}
+
+uint32_t firc_dnsproxy_timeout_ms(const firc_dnsproxy_t *p) { return p->cfg.timeout_ms; }
+
+static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *rt, const uint8_t *wire, size_t wlen,
+                               uint16_t qtype, bool tcp, firc_dnsproxy_lookup_fn done, void *ud)
+{
+    size_t len = FIRC_DNS_HEADER_LEN + wlen + 4u;
+    exchange_t *ex = calloc(1, sizeof(*ex));
+    uint8_t *req = ex != NULL ? calloc(1, len) : NULL;
+    if (req == NULL) {
+        free(ex);
+        return FIRC_ERR_NOMEM;
+    }
+    uint16_t id = (uint16_t)(++p->lookup_seq * 40503u);
+    req[0] = (uint8_t)(id >> 8);
+    req[1] = (uint8_t)id;
+    req[2] = 0x01;
+    req[5] = 1;
+    memcpy(req + FIRC_DNS_HEADER_LEN, wire, wlen);
+    req[FIRC_DNS_HEADER_LEN + wlen] = (uint8_t)(qtype >> 8);
+    req[FIRC_DNS_HEADER_LEN + wlen + 1] = (uint8_t)qtype;
+    req[FIRC_DNS_HEADER_LEN + wlen + 3] = FIRC_DNS_CLASS_IN;
+    firc_dns_msg_t *msg = NULL;
+    if (firc_dns_msg_parse(req, len, &msg) != FIRC_OK) {
+        free(req);
+        free(ex);
+        return FIRC_ERR_INVAL;
+    }
+    ex->p = p;
+    ex->upstream_fd = -1;
+    ex->client_fd = -1;
+    ex->req = req;
+    ex->req_len = len;
+    ex->udp_max = UINT16_MAX;
+    ex->qid = id;
+    ex->n_q = 1;
+    ex->q = msg->questions[0];
+    ex->deadline_ms = mono_ms() + p->cfg.timeout_ms;
+    ex->resolver = FIRC_DNS_RESOLVER_UPSTREAM;
+    ex->is_tcp = tcp;
+    ex->lookup = true;
+    ex->lookup_fn = done;
+    ex->lookup_ud = ud;
+    ex->lookup_next = p->lookup_head;
+    p->lookup_head = ex;
+    if (rt != NULL) { (void)exchange_route(p, ex, msg, rt); }
+    firc_dns_msg_free(msg);
+    exchange_begin(p, ex);
+    return FIRC_OK;
+}
+
+firc_err_t firc_dnsproxy_lookup(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *rt, const char *name, uint16_t qtype,
+                                firc_dnsproxy_lookup_fn done, void *ud)
+{
+    uint8_t wire[FIRC_DNS_MAX_NAME + 1];
+    size_t wlen = 0;
+    if (p == NULL || name == NULL || done == NULL || !firc_dns_name_from_text(name, wire, &wlen)) {
+        return FIRC_ERR_INVAL;
+    }
+    return lookup_start(p, rt, wire, wlen, qtype, false, done, ud);
+}
+
+static bool lookup_again_over_tcp(firc_dnsproxy_t *p, exchange_t *ex)
+{
+    firc_dnsproxy_route_t rt = ex->route;
+    firc_dnsproxy_lookup_fn fn = ex->lookup_fn;
+    if (fn == NULL || lookup_start(p, rt.n_servers > 0 ? &rt : NULL, ex->q.name, ex->q.name_len, ex->q.qtype, true, fn,
+                                   ex->lookup_ud) != FIRC_OK) {
+        return false;
+    }
+    ex->lookup_fn = NULL;
+    lookup_end(p, ex, NULL);
+    return true;
+}
+
 static request_disp_t handle_request_common(firc_dnsproxy_t *p, exchange_t *ex)
 {
     firc_dns_msg_t *req_msg = NULL;
@@ -1907,40 +2058,10 @@ static request_disp_t handle_request_common(firc_dnsproxy_t *p, exchange_t *ex)
             firc_dns_msg_free(req_msg);
             return disp;
         }
-        bool group = rt.n_servers > 0 && rt.mark != 0;
-        if (routed && rt.n_servers <= FIRC_RESOLVE_MAX_SERVERS && (group || rt.dns_only)) { ex->route = rt; }
-        if (routed && rt.n_servers > 0 && rt.n_servers <= FIRC_RESOLVE_MAX_SERVERS && (rt.mark != 0 || rt.dns_only)) {
-            ex->cacheable = firc_anscache_key_of(req_msg, rt.group_id, rt.gen, &ex->ckey);
-            firc_anscache_hit_t hit;
-            if (ex->cacheable &&
-                firc_anscache_get(p->cache, &ex->ckey, ex->req, ex->req_len, p->cache_now(), &hit)) {
-                if (ex->is_tcp || hit.len <= ex->udp_max) {
-                    ex->cached = hit.wire;
-                    ex->cached_len = hit.len;
-                    ex->want_prefetch = hit.prefetch;
-                    ex->resolver = FIRC_DNS_RESOLVER_CACHE;
-                    tally(p, req_msg, cp, owner, false);
-                    firc_dns_msg_free(req_msg);
-                    return REQ_FORWARD;
-                }
-                if (hit.prefetch) { firc_anscache_prefetch_done(p->cache, &ex->ckey); }
-                free(hit.wire);
-            }
-            group_health_t *h = health_for(p, rt.group_id, rt.gen);
-            uint64_t now = health_now(p);
-            bool resting = h != NULL && h->rest_until_ms != 0 && (now < h->rest_until_ms || h->probing);
-            if (resting) {
-                ex->resolver = FIRC_DNS_RESOLVER_HEALTH_SKIP;
-                health_fell_back(h, now, FIRC_DNS_RESOLVER_HEALTH_SKIP);
-            } else {
-                if (h != NULL && h->rest_until_ms != 0) {
-                    h->probing = true;
-                    ex->probe = true;
-                }
-                ex->tunnel = true;
-                ex->server = h != NULL ? h->preferred % rt.n_servers : 0;
-                ex->resolver = FIRC_DNS_RESOLVER_GROUP;
-            }
+        if (routed && exchange_route(p, ex, req_msg, &rt)) {
+            tally(p, req_msg, cp, owner, false);
+            firc_dns_msg_free(req_msg);
+            return REQ_FORWARD;
         }
     }
     tally(p, req_msg, cp, owner, false);
@@ -2318,6 +2439,14 @@ void firc_dnsproxy_destroy(firc_dnsproxy_t *p)
         exchange_free(ex);
     }
     p->n_prefetch = 0;
+    while (p->lookup_head != NULL) {
+        exchange_t *ex = p->lookup_head;
+        if (ex->timer_id > 0) { firc_loop_del_timer(p->loop, ex->timer_id); }
+        legs_release(p, ex, false);
+        upstream_release(p, ex, false);
+        lookup_end(p, ex, NULL);
+        exchange_free(ex);
+    }
     if (p->udp_fd >= 0) {
         firc_loop_del_fd(p->loop, p->udp_fd);
         close(p->udp_fd);

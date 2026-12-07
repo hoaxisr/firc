@@ -313,9 +313,10 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
 const isRunning = (list: any) => list.sync?.state === "queued" || list.sync?.state === "fetching";
 
 function listRes(list: any) {
-  const { rules, syncProgress: _syncProgress, sync, ...meta } = list;
+  const { rules, syncProgress: _syncProgress, sync, viaGroup, ...meta } = list;
   return {
     ...meta,
+    ...(viaGroup ? { viaGroup: true } : {}),
     rulesTotal: rules?.length ?? 0,
     sync: { ...sync, progress: isRunning(list) ? syncStage(list) : null },
   };
@@ -706,6 +707,20 @@ function applyListsFromReq(
     if (seenUrls.has(item.url)) {
       return { lists: existing?.lists, toSync: [], refusal: "duplicate list url" };
     }
+    if (item.viaGroup !== undefined && typeof item.viaGroup !== "boolean") {
+      return { lists: existing?.lists, toSync: [], refusal: "viaGroup must be true or false" };
+    }
+    const only =
+      Array.isArray(body.interface) && body.interface.length === 1
+        ? body.interface[0]
+        : body.interface;
+    if (item.viaGroup === true && (only === "block" || only === "dns")) {
+      return {
+        lists: existing?.lists,
+        toSync: [],
+        refusal: "viaGroup is not for a list of a group whose interface is block or dns",
+      };
+    }
     seenUrls.add(item.url);
     if (item.id !== undefined) {
       if (seenIds.has(item.id)) {
@@ -724,10 +739,16 @@ function applyListsFromReq(
     const match = byId ?? byUrl;
     if (match) used.add(match);
     const interval = item.interval !== undefined ? item.interval : (match?.interval ?? 86400);
+    const viaGroup = item.viaGroup === true;
 
     if (match && match.url === item.url) {
+      const flipped = Boolean(match.viaGroup) !== viaGroup;
       /* In place: a running sync writes its state onto this very object. */
-      Object.assign(match, { interval });
+      Object.assign(match, { interval, viaGroup });
+      if (flipped) {
+        match.sync = { ...match.sync, state: "queued", error: "" };
+        toSync.push(match);
+      }
       return match;
     }
 
@@ -735,6 +756,7 @@ function applyListsFromReq(
       id: item.id ?? newListId({ lists: [...live, ...body.lists] }),
       url: item.url,
       interval,
+      viaGroup,
       lastUpdate: 0,
       sync: { state: "queued", error: "", lastCheck: match?.sync?.lastCheck ?? 0, cachedAt: 0 },
       syncProgress: null,
@@ -779,7 +801,12 @@ app.put(`${API_BASE}/groups`, async (c) => {
   /* Validated in a pass of its own: applyListsFromReq mutates lists in place. */
   for (const group of body?.groups ?? []) {
     const { refusal } = applyListsFromReq({ lists: [] }, group);
-    if (refusal) return c.json({ error: refusal }, 400);
+    if (refusal) {
+      const field = refusal.startsWith("viaGroup")
+        ? { field: "lists.viaGroup", group: group.id }
+        : {};
+      return c.json({ error: refusal, ...field }, 400);
+    }
   }
 
   const toSync: any[] = [];
@@ -930,6 +957,15 @@ app.get(`${API_BASE}/groups/list/catalog`, (c) => {
 app.get(`${API_BASE}/groups/list/preview`, (c) => {
   const url = c.req.query("url");
   if (!url) return c.json({ error: "list url is required" }, 400);
+  const groupId = c.req.query("group");
+  if (groupId !== undefined) {
+    if (!/^[0-9a-f]{8}$/.test(groupId)) return c.json({ error: "invalid group id" }, 400);
+    const group: any = DATA.groups.find((g: any) => g.id === groupId);
+    if (!group) return c.json({ error: "group not exist" }, 404);
+    if (group.interface === "block" || group.interface === "dns") {
+      return c.json({ error: "a block or dns group downloads no list through itself" }, 400);
+    }
+  }
   if (Math.random() < 0.5) {
     return c.json({ error: "the server answered 404" }, 502);
   }

@@ -1,0 +1,20 @@
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:FIRC_LOCAL - [0:0]
+:_NDM_HOTSPOT_PRERT - [0:0]
+:_NDM_QOS - [0:0]
+-A PREROUTING -j _NDM_HOTSPOT_PRERT
+-A FORWARD -j _NDM_QOS
+-A OUTPUT -j FIRC_LOCAL
+-A FIRC_LOCAL -m mark --mark 0x40000000/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m mark --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_LOCAL -m mark ! --mark 0x0/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m connmark --mark 0x40000000/0x40ff0000 -j RETURN
+-A FIRC_LOCAL -m conntrack --ctdir ORIGINAL -m connmark --mark 0x40000000/0x40000000 -j CONNMARK --restore-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A _NDM_HOTSPOT_PRERT -i br0 -m mark --mark 0x0/0xfffffff -j MARK --set-xmark 0xffffaaa/0xffffffff
+-A _NDM_QOS -o ppp0 -j RETURN
+COMMIT

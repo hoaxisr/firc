@@ -25,6 +25,8 @@ typedef bool (*firc_sub_fetch_progress_fn)(void *ud, size_t bytes, size_t total)
 typedef bool (*firc_sub_fetch_sink_fn)(void *ud, const uint8_t *data, size_t len);
 typedef bool (*firc_sub_fetch_url_fn)(void *ud, const char *url);
 typedef void (*firc_sub_fetch_header_fn)(void *ud, const char *name, const char *value);
+typedef bool (*firc_sub_fetch_resolve_fn)(void *ud, const char *host, char *addrs, size_t cap);
+typedef bool (*firc_sub_fetch_connect_fn)(void *ud);
 
 /* What the last hop got to: a TCP connect, a finished TLS handshake, a reset by the peer, the call's timeout,
  * a refused or unroutable connect. */
@@ -54,6 +56,9 @@ typedef struct firc_sub_fetch_opts {
     size_t errbuf_cap;
     bool no_redirects;
     const char *resolve;
+    firc_sub_fetch_resolve_fn resolve_host;
+    firc_sub_fetch_connect_fn connect_ok;
+    void *resolve_ud;
     const char *interface;
     firc_sub_fetch_info_t *info;
 } firc_sub_fetch_opts_t;
@@ -74,10 +79,17 @@ bool firc_sub_fetch_is_redirect(long status);
 firc_err_t firc_sub_fetch_list_ex(const char *url, char **out_body, size_t *out_len,
                                   firc_sub_fetch_progress_fn progress, void *ud, long *out_http_status);
 
+typedef struct firc_sub_fetch_route {
+    uint32_t mark;
+    firc_sub_fetch_resolve_fn resolve_host;
+    firc_sub_fetch_connect_fn connect_ok;
+    void *resolve_ud;
+} firc_sub_fetch_route_t;
+
 /* firc_sub_fetch_list_ex with its own body cap and a buffer for libcurl's words on an IO failure. */
 firc_err_t firc_sub_fetch_list_opts(const char *url, size_t cap, char **out_body, size_t *out_len,
                                     firc_sub_fetch_progress_fn progress, void *ud, long *out_status, char *errbuf,
-                                    size_t errbuf_cap);
+                                    size_t errbuf_cap, const firc_sub_fetch_route_t *route);
 
 /* Writes a human reason for a failed fetch into out: the status for PROTO, errbuf for IO, a size verdict for LIMIT. */
 void firc_sub_fetch_reason(firc_err_t err, long http_status, const char *errbuf, char *out, size_t cap);

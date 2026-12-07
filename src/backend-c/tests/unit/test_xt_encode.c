@@ -70,6 +70,23 @@ static const rule_case_t k_mss_rules[] = {
     {"FORWARD", 0, "-j FIRC_MSS", "-j FIRC_MSS", 0},
 };
 
+static const rule_case_t k_local_rules[] = {
+    {"FIRC_LOCAL", 0, "-m mark --mark 0x40000000/0x40ff0000 -j RETURN", "-m mark --mark 0x40000000/0x40ff0000 -j RETURN",
+     FIRC_XT_EXT_MARK},
+    {"FIRC_LOCAL", 1, "-m mark --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000",
+     "-m mark --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000",
+     FIRC_XT_EXT_MARK | FIRC_XT_EXT_CONNMARK},
+    {"FIRC_LOCAL", 2, "-m mark ! --mark 0x0/0x40ff0000 -j RETURN", "-m mark ! --mark 0x0/0x40ff0000 -j RETURN",
+     FIRC_XT_EXT_MARK},
+    {"FIRC_LOCAL", 3, "-m connmark --mark 0x40000000/0x40ff0000 -j RETURN",
+     "-m connmark --mark 0x40000000/0x40ff0000 -j RETURN", FIRC_XT_EXT_CONNMARK_MATCH},
+    {"FIRC_LOCAL", 4,
+     "-m conntrack --ctdir ORIGINAL -m connmark --mark 0x40000000/0x40000000 -j CONNMARK --restore-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000",
+     "-m conntrack --ctdir ORIGINAL -m connmark --mark 0x40000000/0x40000000 -j CONNMARK --restore-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000",
+     FIRC_XT_EXT_CONNTRACK | FIRC_XT_EXT_CONNMARK_MATCH | FIRC_XT_EXT_CONNMARK},
+    {"OUTPUT", 0, "-j FIRC_LOCAL", "-j FIRC_LOCAL", 0},
+};
+
 static enum greatest_test_res rules_encode_as_golden(const char *fixture, firc_ipt_proto_t fam, const rule_case_t *rules,
                                                      size_t n) {
     firc_xt_info_t info;
@@ -111,6 +128,13 @@ TEST every_builder_rule_encodes_as_iptables_restore_wrote_it(void) {
 TEST the_mss_clamp_encodes_as_iptables_restore_wrote_it(void) {
     for (size_t f = 0; f < 2; f++) {
         CHECK_CALL(rules_encode_as_golden("m-mss", k_fams[f], k_mss_rules, sizeof(k_mss_rules) / sizeof(k_mss_rules[0])));
+    }
+    PASS();
+}
+
+TEST the_local_mark_keep_encodes_as_iptables_restore_wrote_it(void) {
+    for (size_t f = 0; f < 2; f++) {
+        CHECK_CALL(rules_encode_as_golden("m-local", k_fams[f], k_local_rules, sizeof(k_local_rules) / sizeof(k_local_rules[0])));
     }
     PASS();
 }
@@ -563,7 +587,8 @@ TEST the_mangle_and_filter_refusals(void) {
         {4, "-j MARK --set-mark 7"},
         {4, "-j MARK"},
         {4, "-j MARK --set-xmark 0x1/0x2 --set-xmark 0x3"},
-        {4, "-j CONNMARK --restore-mark"},
+        {4, "-j CONNMARK --restore-mark --save-mark"},
+        {4, "-j CONNMARK --save-mark --restore-mark"},
         {4, "-j CONNMARK --nfmask 0x1 --ctmask 0x1"},
         {4, "-j CONNMARK --save-mark --nfmask 0x1 --nfmask 0x2"},
         {4, "-m conntrack --ctdir BOTH -j RETURN"},
@@ -766,6 +791,18 @@ TEST the_filter_and_mangle_values(void) {
     memcpy(&cm, target_of(FIRC_IPT_PROTO_IPV6, &e), sizeof(cm));
     ASSERT_EQ_FMT(0x40ff0000u, cm.ctmask, "%x");
     ASSERT_EQ_FMT(0xffffffffu, cm.nfmask, "%x");
+    firc_xt_entry_clear(&e);
+    ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-j CONNMARK --restore-mark", &e, &exts), "%d");
+    memcpy(&cm, target_of(FIRC_IPT_PROTO_IPV4, &e), sizeof(cm));
+    ASSERT_EQ_FMT(2u, (unsigned)cm.mode, "%u");
+    ASSERT_EQ_FMT(0xffffffffu, cm.ctmask, "%x");
+    ASSERT_EQ_FMT(0xffffffffu, cm.nfmask, "%x");
+    firc_xt_entry_clear(&e);
+    ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV6, "-j CONNMARK --restore-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000", &e, &exts), "%d");
+    memcpy(&cm, target_of(FIRC_IPT_PROTO_IPV6, &e), sizeof(cm));
+    ASSERT_EQ_FMT(2u, (unsigned)cm.mode, "%u");
+    ASSERT_EQ_FMT(0x40ff0000u, cm.ctmask, "%x");
+    ASSERT_EQ_FMT(0x40ff0000u, cm.nfmask, "%x");
     firc_xt_entry_clear(&e);
     xt_mark_tginfo2_t mk;
     ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-j MARK --set-xmark 0x5", &e, &exts), "%d");
@@ -1083,6 +1120,7 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(every_builder_rule_encodes_as_iptables_restore_wrote_it);
     RUN_TEST(the_mss_clamp_encodes_as_iptables_restore_wrote_it);
+    RUN_TEST(the_local_mark_keep_encodes_as_iptables_restore_wrote_it);
     RUN_TEST(the_mss_clamp_needs_a_syn_match);
     RUN_TEST(redirect_needs_a_protocol_and_a_valid_range);
     RUN_TEST(addrtype_takes_only_the_local_destination);

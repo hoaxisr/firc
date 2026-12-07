@@ -170,6 +170,7 @@ typedef struct firc_xt_nat_range {
 #define XT_REJECT_V6_ADDR_UNREACH 3u
 #define XT_REJECT_V6_TCP_RESET 6u
 #define XT_CONNMARK_MODE_SAVE 1u
+#define XT_CONNMARK_MODE_RESTORE 2u
 #define XT_CT_STATE 0x0001u
 #define XT_CT_ORIGDST 0x0008u
 #define XT_CT_DIRECTION 0x1000u

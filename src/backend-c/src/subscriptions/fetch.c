@@ -1,6 +1,7 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "firc/sub_fetch.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -256,6 +257,122 @@ static void fill_info(CURL *curl, CURLcode rc, firc_sub_fetch_info_t *info) {
     info->unreachable = rc == CURLE_COULDNT_CONNECT && (os_errno == ENETUNREACH || os_errno == EHOSTUNREACH);
 }
 
+#define HOP_PINS_MAX 32
+
+typedef struct hop_guard {
+    const firc_sub_fetch_opts_t *o;
+    struct sockaddr_storage pins[HOP_PINS_MAX];
+    size_t n_pins;
+    bool pinned;
+    bool refused;
+    bool cut;
+} hop_guard_t;
+
+static void guard_add(hop_guard_t *g, const char *text) {
+    char addr[INET6_ADDRSTRLEN + 2];
+    size_t n = strlen(text);
+    if (n >= 2 && text[0] == '[' && text[n - 1] == ']') {
+        text++;
+        n -= 2;
+    }
+    if (n >= sizeof(addr) || g->n_pins >= HOP_PINS_MAX) { return; }
+    memcpy(addr, text, n);
+    addr[n] = '\0';
+    struct sockaddr_storage *ss = &g->pins[g->n_pins];
+    memset(ss, 0, sizeof(*ss));
+    struct sockaddr_in *v4 = (struct sockaddr_in *)ss;
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)ss;
+    if (inet_pton(AF_INET, addr, &v4->sin_addr) == 1) {
+        v4->sin_family = AF_INET;
+        g->n_pins++;
+    } else if (inet_pton(AF_INET6, addr, &v6->sin6_addr) == 1) {
+        v6->sin6_family = AF_INET6;
+        g->n_pins++;
+    }
+}
+
+static bool guard_holds(const hop_guard_t *g, const struct sockaddr *sa) {
+    for (size_t i = 0; i < g->n_pins; i++) {
+        const struct sockaddr_storage *p = &g->pins[i];
+        if (p->ss_family != sa->sa_family) { continue; }
+        if (sa->sa_family == AF_INET &&
+            memcmp(&((const struct sockaddr_in *)p)->sin_addr, &((const struct sockaddr_in *)sa)->sin_addr,
+                   sizeof(struct in_addr)) == 0) {
+            return true;
+        }
+        if (sa->sa_family == AF_INET6 &&
+            memcmp(&((const struct sockaddr_in6 *)p)->sin6_addr, &((const struct sockaddr_in6 *)sa)->sin6_addr,
+                   sizeof(struct in6_addr)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static curl_socket_t guard_open(void *ud, curlsocktype purpose, struct curl_sockaddr *a) {
+    hop_guard_t *g = ud;
+    if (purpose != CURLSOCKTYPE_IPCXN) { return CURL_SOCKET_BAD; }
+    if (g->o->connect_ok != NULL && !g->o->connect_ok(g->o->resolve_ud)) {
+        g->cut = true;
+        return CURL_SOCKET_BAD;
+    }
+    if (g->pinned && !guard_holds(g, &a->addr)) {
+        g->refused = true;
+        return CURL_SOCKET_BAD;
+    }
+    return socket(a->family, a->socktype, a->protocol);
+}
+
+static firc_err_t hop_pin(const firc_sub_fetch_opts_t *o, const char *url, struct curl_slist **pins, hop_guard_t *g) {
+    CURLU *cu = curl_url();
+    if (cu == NULL) { return FIRC_ERR_NOMEM; }
+    char *host = NULL, *port = NULL;
+    firc_err_t err = FIRC_ERR_INVAL;
+    if (curl_url_set(cu, CURLUPART_URL, url, 0) == CURLUE_OK &&
+        curl_url_get(cu, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+        curl_url_get(cu, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK) {
+        unsigned char v4[4];
+        err = FIRC_OK;
+        size_t hl = strlen(host);
+        if (hl > 1 && host[hl - 1] == '.') { host[--hl] = '\0'; }
+        if (host[0] != '[' && inet_pton(AF_INET, host, v4) != 1) {
+            char addrs[512] = "";
+            if (!o->resolve_host(o->resolve_ud, host, addrs, sizeof(addrs)) || addrs[0] == '\0') {
+                char msg[320];
+                snprintf(msg, sizeof(msg), "the group's DNS did not resolve %s", host);
+                set_err(o, msg);
+                err = FIRC_ERR_UPSTREAM;
+            } else {
+                g->pinned = true;
+                char *save = NULL;
+                char list[sizeof(addrs)];
+                memcpy(list, addrs, sizeof(list));
+                for (char *t = strtok_r(list, ",", &save); t != NULL; t = strtok_r(NULL, ",", &save)) {
+                    guard_add(g, t);
+                }
+                char entry[1024];
+                snprintf(entry, sizeof(entry), "%s:%s:%s", host, port, addrs);
+                struct curl_slist *a = curl_slist_append(*pins, entry);
+                if (a != NULL) { *pins = a; }
+                snprintf(entry, sizeof(entry), "%s.:%s:%s", host, port, addrs);
+                struct curl_slist *b = a != NULL ? curl_slist_append(*pins, entry) : NULL;
+                if (b != NULL) { *pins = b; }
+                if (a == NULL || b == NULL) { err = FIRC_ERR_NOMEM; }
+            }
+        }
+    }
+    curl_free(host);
+    curl_free(port);
+    curl_url_cleanup(cu);
+    return err;
+}
+
+static long left_of(const struct timespec *start, long budget_ms) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return budget_ms - ((long)(now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000);
+}
+
 bool firc_sub_fetch_is_redirect(long status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
@@ -278,15 +395,12 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
     visited_set_t visited = {.urls = calloc((size_t)max_redirects + 1, sizeof(char *)),
                              .cap = (size_t)max_redirects + 1};
     char *current = strdup(url);
-    struct curl_slist *pin = o->resolve != NULL ? curl_slist_append(NULL, o->resolve) : NULL;
     char iface_opt[IF_NAMESIZE + 4] = "";
     if (o->interface != NULL && o->interface[0] != '\0') {
         snprintf(iface_opt, sizeof(iface_opt), "if!%s", o->interface);
     }
-    bool alloc_ok = headers_ok && stripped_ok && oerr != FIRC_ERR_NOMEM && visited.urls != NULL && current != NULL &&
-                    (o->resolve == NULL || pin != NULL);
+    bool alloc_ok = headers_ok && stripped_ok && oerr != FIRC_ERR_NOMEM && visited.urls != NULL && current != NULL;
     if (!alloc_ok || oerr != FIRC_OK) {
-        curl_slist_free_all(pin);
         curl_slist_free_all(headers);
         curl_slist_free_all(stripped);
         free(origin);
@@ -301,10 +415,7 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
     firc_err_t result = FIRC_ERR_SYS;
     int redirects = 0;
     for (;;) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long left_ms = budget_ms - ((long)(now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000);
-        if (left_ms <= 0) {
+        if (left_of(&start, budget_ms) <= 0) {
             set_err(o, "timed out following redirects");
             result = FIRC_ERR_IO;
             break;
@@ -315,8 +426,33 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
             break;
         }
 
+        struct curl_slist *hop_pins = NULL;
+        hop_guard_t guard = {.o = o};
+        if (o->resolve != NULL) {
+            hop_pins = curl_slist_append(NULL, o->resolve);
+            if (hop_pins == NULL) {
+                result = FIRC_ERR_NOMEM;
+                break;
+            }
+        }
+        if (o->resolve_host != NULL) {
+            firc_err_t perr = hop_pin(o, current, &hop_pins, &guard);
+            if (perr != FIRC_OK) {
+                curl_slist_free_all(hop_pins);
+                result = perr;
+                break;
+            }
+        }
+        long left_ms = left_of(&start, budget_ms);
+        if (left_ms <= 0) {
+            curl_slist_free_all(hop_pins);
+            set_err(o, "timed out following redirects");
+            result = FIRC_ERR_IO;
+            break;
+        }
         CURL *curl = curl_easy_init();
         if (!curl) {
+            curl_slist_free_all(hop_pins);
             result = FIRC_ERR_NOMEM;
             break;
         }
@@ -337,7 +473,12 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
         struct curl_slist *sent = hop != NULL && strcmp(hop, origin) == 0 ? headers : stripped;
         free(hop);
         if (sent != NULL) { curl_easy_setopt(curl, CURLOPT_HTTPHEADER, sent); }
-        if (pin != NULL) { curl_easy_setopt(curl, CURLOPT_RESOLVE, pin); }
+        if (hop_pins != NULL) { curl_easy_setopt(curl, CURLOPT_RESOLVE, hop_pins); }
+        if (o->resolve_host != NULL) { curl_easy_setopt(curl, CURLOPT_PROXY, ""); }
+        if (o->resolve_host != NULL || o->connect_ok != NULL) {
+            curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, guard_open);
+            curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &guard);
+        }
         if (iface_opt[0] != '\0') { curl_easy_setopt(curl, CURLOPT_INTERFACE, iface_opt); }
         if (o->on_header != NULL) {
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
@@ -353,13 +494,19 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, o->progress ? 0L : 1L);
 
         CURLcode rc = curl_easy_perform(curl);
+        curl_slist_free_all(hop_pins);
         fill_info(curl, rc, o->info);
         long status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
         if (out_status) { *out_status = status; }
         if (rc != CURLE_OK) {
             curl_easy_cleanup(curl);
-            if (sock.mark_refused) {
+            if (guard.cut) {
+                result = FIRC_ERR_CANCELED;
+            } else if (guard.refused) {
+                set_err(o, "the connection left the addresses the group's DNS gave");
+                result = FIRC_ERR_IO;
+            } else if (sock.mark_refused) {
                 result = FIRC_ERR_SYS;
             } else if (x.drain_over_cap) {
                 result = FIRC_ERR_LIMIT;
@@ -412,7 +559,6 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
     curl_slist_free_all(headers);
     curl_slist_free_all(stripped);
     free(origin);
-    curl_slist_free_all(pin);
     return result;
 }
 
@@ -448,12 +594,16 @@ static bool mem_sink_write(void *ud, const uint8_t *data, size_t n) {
     return true;
 }
 
-static firc_err_t fetch(const char *url, uint32_t mark, const char *const *headers, size_t max, char **out_body,
-                        size_t *out_len, firc_sub_fetch_progress_fn progress, void *ud, long *out_http_status,
-                        char *errbuf, size_t errbuf_cap, firc_sub_fetch_header_fn on_header, void *header_ud) {
+static firc_err_t fetch(const char *url, const firc_sub_fetch_route_t *route, const char *const *headers, size_t max,
+                        char **out_body, size_t *out_len, firc_sub_fetch_progress_fn progress, void *ud,
+                        long *out_http_status, char *errbuf, size_t errbuf_cap, firc_sub_fetch_header_fn on_header,
+                        void *header_ud) {
     *out_body = NULL;
     *out_len = 0;
-    firc_sub_fetch_opts_t o = {.mark = mark,
+    firc_sub_fetch_opts_t o = {.mark = route->mark,
+                               .resolve_host = route->resolve_host,
+                               .connect_ok = route->connect_ok,
+                               .resolve_ud = route->resolve_ud,
                                .headers = headers,
                                .on_header = on_header,
                                .header_ud = header_ud,
@@ -494,13 +644,15 @@ firc_err_t firc_sub_fetch_list(const char *url, char **out_body, size_t *out_len
 firc_err_t firc_sub_fetch_list_ex(const char *url, char **out_body, size_t *out_len,
                                   firc_sub_fetch_progress_fn progress, void *ud, long *out_http_status) {
     return firc_sub_fetch_list_opts(url, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud,
-                                    out_http_status, NULL, 0);
+                                    out_http_status, NULL, 0, NULL);
 }
 
 firc_err_t firc_sub_fetch_list_opts(const char *url, size_t cap, char **out_body, size_t *out_len,
                                     firc_sub_fetch_progress_fn progress, void *ud, long *out_status, char *errbuf,
-                                    size_t errbuf_cap) {
-    return fetch(url, 0, NULL, cap, out_body, out_len, progress, ud, out_status, errbuf, errbuf_cap, NULL, NULL);
+                                    size_t errbuf_cap, const firc_sub_fetch_route_t *route) {
+    static const firc_sub_fetch_route_t none = {0};
+    return fetch(url, route != NULL ? route : &none, NULL, cap, out_body, out_len, progress, ud, out_status, errbuf,
+                 errbuf_cap, NULL, NULL);
 }
 
 void firc_sub_fetch_reason(firc_err_t err, long http_status, const char *errbuf, char *out, size_t cap) {
@@ -509,6 +661,8 @@ void firc_sub_fetch_reason(firc_err_t err, long http_status, const char *errbuf,
         snprintf(out, cap, "the list is not text");
     } else if (err == FIRC_ERR_PROTO && http_status > 0) {
         snprintf(out, cap, "the server answered %ld", http_status);
+    } else if (err == FIRC_ERR_UPSTREAM && errbuf != NULL && errbuf[0] != '\0') {
+        snprintf(out, cap, "%s", errbuf);
     } else if (err == FIRC_ERR_IO) {
         snprintf(out, cap, "%s", errbuf != NULL && errbuf[0] != '\0' ? errbuf : firc_err_str(FIRC_ERR_IO));
     } else if (err == FIRC_ERR_LIMIT && firc_sub_fetch_is_redirect(http_status)) {
@@ -532,7 +686,8 @@ firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, uint32_t mark, const ch
                                         firc_sub_fetch_progress_fn progress, void *ud,
                                         firc_sub_fetch_header_fn on_header, void *header_ud) {
     long status = 0;
-    firc_err_t err = fetch(url, mark, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
+    firc_sub_fetch_route_t route = {.mark = mark};
+    firc_err_t err = fetch(url, &route, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
                            NULL, 0, on_header, header_ud);
     if (out_http_status != NULL) { *out_http_status = (int)status; }
     return err;

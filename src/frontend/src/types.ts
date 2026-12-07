@@ -88,6 +88,7 @@ export const GroupListSchema = object({
   id: fallback(pipe(string(), length(8), regex(/^[0-9a-f]{8}/)), () => randomId()),
   url: fallback(string(), ""),
   interval: fallback(optional(number()), 86400),
+  viaGroup: optional(boolean()),
   lastUpdate: fallback(optional(number()), 0),
   rulesTotal: fallback(number(), 0),
   sync: fallback(SyncStateSchema, syncIdle),

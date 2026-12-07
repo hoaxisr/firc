@@ -839,9 +839,10 @@ static int mark_target_option(ext_t *t, const char *opt, char *const *a, size_t 
 static int connmark_option(ext_t *t, const char *opt, char *const *a, size_t na) {
     xt_connmark_tginfo1_t c;
     memcpy(&c, t->p, sizeof(c));
-    if (strcmp(opt, "--save-mark") == 0) {
+    bool save = strcmp(opt, "--save-mark") == 0;
+    if (save || strcmp(opt, "--restore-mark") == 0) {
         if (t->seen != 0) { return BAD; }
-        c.mode = XT_CONNMARK_MODE_SAVE;
+        c.mode = save ? XT_CONNMARK_MODE_SAVE : XT_CONNMARK_MODE_RESTORE;
         c.ctmask = 0xffffffffu;
         c.nfmask = 0xffffffffu;
         t->seen = 1;

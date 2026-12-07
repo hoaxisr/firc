@@ -445,6 +445,30 @@ test.describe("Group bulk actions", () => {
     await expect(bar(page).getByRole("status")).toHaveText("2 groups selected");
   });
 
+  test("a bulk Block by DNS over a group with a viaGroup list saves", async ({ page }) => {
+    const daemon = await setup(page, {
+      Unavailable: { cloudflare: true, lists: [{ ...LIST, viaGroup: true }] },
+    });
+    await page.route("**/system/interfaces", (route) =>
+      route.fulfill({
+        json: {
+          interfaces: [{ id: "wg0", name: "WireGuard Interface", role: "tunnel" }, { id: "block" }],
+        },
+      }),
+    );
+    await page.reload();
+    await expect(page.locator(".group")).toHaveCount(NAMES.length);
+    await numberOf(page, "Unavailable").click();
+    await bar(page).getByRole("button", { name: "Interface" }).click();
+    await page.getByRole("menu").locator('[data-iface="block"]').click();
+    await page.locator("#save-changes").click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    const sent = daemon.puts[0].groups.find((g: any) => g.name === "Unavailable");
+    expect(sent.interface).toBe("block");
+    expect("cloudflare" in sent).toBe(false);
+    expect(sent.lists.map((l: any) => "viaGroup" in l)).toEqual([false]);
+  });
+
   // Catches a circle that closes the menu, numbers out of order, or a chain missing a selected group.
   test("the interface menu builds a chain with backups for every selected group", async ({
     page,

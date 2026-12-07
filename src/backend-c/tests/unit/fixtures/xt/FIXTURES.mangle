@@ -5,3 +5,4 @@ m-tap m-firmware
 m-firc2 m-firmware
 m-mss m-firmware
 m-fall m-firmware m-firc
+m-local m-firmware

@@ -14,11 +14,22 @@
 /* one waiting slot per (group id, list id); jobs fold by that pair, so syncing one list repeatedly fills one slot */
 #define FIRC_SUB_WORKER_CAPACITY 4096
 
+#define FIRC_SUB_WHY_GROUP_DOWN "the group's interface is not up"
+
+typedef bool (*firc_sub_route_fn)(void *ud, firc_id_t group_id, firc_cancel_t *cancel, uint32_t *mark);
+typedef bool (*firc_sub_resolve_fn)(void *ud, firc_id_t group_id, firc_cancel_t *cancel, const char *host,
+                                    char *addrs, size_t cap);
+
 /* every field is a copy taken at enqueue time; url is owned by the job */
 typedef struct firc_sub_job {
     firc_id_t group_id;
     firc_id_t list_id;
     char *url;
+    bool via_group;
+    uint32_t mark;
+    firc_sub_route_fn route;
+    firc_sub_resolve_fn resolve;
+    void *route_ud;
     bool has_hash;
     uint8_t expected_hash[FIRC_SHA256_DIGEST_LEN];
     uint64_t seq;
@@ -59,6 +70,7 @@ typedef struct firc_sub_event {
     size_t dropped;                       /* PARSED: lines, or sing-box objects/values, nothing was made of */
     size_t unconstrained;                 /* PARSED: names taken without their object's network/port */
     const char *why; /* ERROR from the parse: static text, or NULL */
+    char why_text[192];
     bool from_cache;
     int64_t cached_at;
     struct firc_sub_event *next;
@@ -91,6 +103,12 @@ void firc_sub_worker_free(firc_sub_worker_t *w);
 
 /* Takes ownership of job->url even on error; folds by group_id (waiting replaced, running gets a follow-up). */
 firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job);
+
+void firc_sub_worker_cut_group(firc_sub_worker_t *w, firc_id_t group_id);
+
+bool firc_sub_worker_running_via(firc_sub_worker_t *w, firc_id_t *group_id, uint32_t *mark);
+
+void firc_sub_worker_set_routed_hook_for_test(void (*fn)(void *ud), void *ud);
 
 /* How many jobs are waiting to start (waiting + follow-up); tests only. */
 size_t firc_sub_worker_waiting_for_test(firc_sub_worker_t *w);

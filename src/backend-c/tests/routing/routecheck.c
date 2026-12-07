@@ -13,6 +13,7 @@
 #include "firc/dnsproxy.h"
 #include "firc/fakeip.h"
 #include "firc/ipset_to_link.h"
+#include "firc/localmark.h"
 #include "firc/log.h"
 #include "firc/mark.h"
 #include "firc/match.h"
@@ -748,6 +749,74 @@ static bool index_namer(void *ud, uint16_t index, char *out)
     return true;
 }
 
+static int do_localmark(const char *fam_text) {
+    firc_log_set_fd(STDERR_FILENO);
+    bool v6 = strcmp(fam_text, "v6") == 0;
+    if (!v6 && strcmp(fam_text, "v4") != 0) { return 64; }
+    firc_xt_t *xt = firc_xt_real_new(v6 ? FIRC_IPT_PROTO_IPV6 : FIRC_IPT_PROTO_IPV4);
+    if (xt == NULL) {
+        perror("x_tables raw socket");
+        return 3;
+    }
+    firc_ipt_t *ipt = firc_ipt_new(xt, "FIRC_");
+    if (ipt == NULL) { return 3; }
+    firc_err_t err = firc_xt_probe(xt);
+    if (err == FIRC_OK) { err = firc_netfilter_register_base_chains(v6 ? NULL : ipt, v6 ? ipt : NULL); }
+    if (err == FIRC_OK) { err = firc_localmark_build_rules(ipt, "FIRC_"); }
+    if (err == FIRC_OK) { err = firc_ipt_commit(ipt); }
+    firc_ipt_free(ipt);
+    if (err != FIRC_OK) {
+        fprintf(stderr, "localmark: %s\n", firc_err_str(err));
+        return 5;
+    }
+    return 0;
+}
+
+static int do_tcpserve(const char *ip, const char *port) {
+    struct sockaddr_storage at;
+    socklen_t al = 0;
+    if (addr_of(ip, port, &at, &al) != 0) { return 3; }
+    int one = 1;
+    int fd = socket(at.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 ||
+        bind(fd, (struct sockaddr *)&at, al) != 0 || listen(fd, 1) != 0) {
+        perror("listen");
+        return 3;
+    }
+    printf("listening\n");
+    fflush(stdout);
+    int c = accept(fd, NULL, NULL);
+    if (c < 0) { return 3; }
+    usleep(300 * 1000);
+    for (int i = 0; i < 8; i++) {
+        (void)send(c, "firc", 4, MSG_NOSIGNAL);
+        usleep(200 * 1000);
+    }
+    close(c);
+    close(fd);
+    return 0;
+}
+
+static int do_tcpreset(const char *ip, const char *port, const char *mark_hex) {
+    struct sockaddr_storage dst;
+    socklen_t dl = 0;
+    if (addr_of(ip, port, &dst, &dl) != 0) { return 3; }
+    uint32_t mark = (uint32_t)strtoul(mark_hex, NULL, 16);
+    int fd = socket(dst.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
+        perror("mark");
+        return 3;
+    }
+    if (connect(fd, (struct sockaddr *)&dst, dl) != 0) {
+        perror("connect");
+        return 4;
+    }
+    struct linger lg = {.l_onoff = 1, .l_linger = 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) { return 3; }
+    close(fd);
+    return 0;
+}
+
 static int do_xtdump(const char *table, const char *fam_text) {
     bool v6 = strcmp(fam_text, "v6") == 0;
     if (!v6 && strcmp(fam_text, "v4") != 0) { return 64; }
@@ -870,6 +939,9 @@ int main(int argc, char **argv)
         return do_inject(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
     if (argc == 4 && strcmp(argv[1], "egress") == 0) { return do_egress(argv[2], argv[3]); }
+    if (argc == 3 && strcmp(argv[1], "localmark") == 0) { return do_localmark(argv[2]); }
+    if (argc == 4 && strcmp(argv[1], "tcpserve") == 0) { return do_tcpserve(argv[2], argv[3]); }
+    if (argc == 5 && strcmp(argv[1], "tcpreset") == 0) { return do_tcpreset(argv[2], argv[3], argv[4]); }
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "serve") == 0) {
         return do_serve(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
     }

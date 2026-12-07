@@ -1,6 +1,8 @@
 #include "firc/sub_worker.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,8 +39,14 @@ void firc_sub_event_free(firc_sub_event_t *ev)
     free(ev);
 }
 
+typedef struct job_state {
+    firc_cancel_t *cut;
+    _Atomic uint32_t mark;
+} job_state_t;
+
 typedef struct run_ctx {
     const firc_sub_job_t *job;
+    job_state_t *st;
     firc_cancel_t *cancel;
     firc_sub_event_fn emit;
     void *ud;
@@ -89,6 +97,7 @@ static bool fetch_progress(void *ud, size_t bytes, size_t total)
     if (firc_cancel_raised(c->cancel)) {
         return false; /* aborts the transfer: FIRC_ERR_CANCELED */
     }
+    if (c->st != NULL && firc_cancel_raised(c->st->cut)) { return false; }
     uint64_t now = mono_ms();
     /* both ends are always reported; "0 of 0" is NOT the last callback (a stall would else flood events) */
     bool finished = total > 0 && bytes == total;
@@ -202,13 +211,42 @@ static cache_outcome_t cache_load(run_ctx_t *c, const char *dir, const char *key
     return CACHE_POSTED;
 }
 
-static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set_t *ws,
+static bool job_cut(const run_ctx_t *c) { return c->st != NULL && firc_cancel_raised(c->st->cut); }
+
+static bool job_resolve_host(void *ud, const char *host, char *addrs, size_t cap)
+{
+    run_ctx_t *c = ud;
+    if (job_cut(c)) { return false; }
+    return c->job->resolve(c->job->route_ud, c->job->group_id, c->st != NULL ? c->st->cut : c->cancel, host, addrs,
+                           cap);
+}
+
+static bool job_connect_ok(void *ud) { return !job_cut(ud); }
+
+static void (*g_routed_hook)(void *ud);
+static void *g_routed_hook_ud;
+
+void firc_sub_worker_set_routed_hook_for_test(void (*fn)(void *ud), void *ud)
+{
+    g_routed_hook = fn;
+    g_routed_hook_ud = ud;
+}
+
+static void job_down(run_ctx_t *c, firc_sub_event_t *res)
+{
+    res->result = FIRC_SUB_RESULT_ERROR;
+    res->err = FIRC_ERR_STATE;
+    res->why = FIRC_SUB_WHY_GROUP_DOWN;
+    post(c, res);
+}
+
+static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set_t *ws, job_state_t *js,
                     firc_cancel_t *cancel, firc_sub_event_fn emit, void *ud)
 {
     if (job == NULL || emit == NULL) {
         return;
     }
-    run_ctx_t c = {.job = job, .cancel = cancel, .emit = emit, .ud = ud, .last_ms = 0};
+    run_ctx_t c = {.job = job, .st = js, .cancel = cancel, .emit = emit, .ud = ud, .last_ms = 0};
 
     /* result allocated before STARTED is sent, so a STARTED is always followed by a RESULT (cancellation aside) */
     firc_sub_event_t *res = calloc(1, sizeof(*res));
@@ -241,13 +279,40 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
         }
     }
 
+    uint32_t mark = job->mark;
+    if (job->via_group && job->route != NULL && !job->route(job->route_ud, job->group_id, cancel, &mark)) {
+        mark = 0;
+    }
+    if ((job->via_group && mark == 0) || job_cut(&c)) {
+        job_down(&c, res);
+        return;
+    }
+    if (job->via_group && g_routed_hook != NULL) { g_routed_hook(g_routed_hook_ud); }
+    if (js != NULL) { atomic_store(&js->mark, mark); }
+    firc_sub_fetch_route_t route = {.mark = mark};
+    if (job->via_group) {
+        route.connect_ok = job_connect_ok;
+        route.resolve_ud = &c;
+    }
+    if (job->via_group && job->resolve != NULL) { route.resolve_host = job_resolve_host; }
     char *body = NULL;
     size_t len = 0;
     long status = 0;
-    firc_err_t ferr = firc_sub_fetch_list_ex(job->url, &body, &len, fetch_progress, &c, &status);
+    char errbuf[sizeof(res->why_text)] = "";
+    firc_err_t ferr = firc_sub_fetch_list_opts(job->url, FIRC_SUB_FETCH_MAX_BODY_BYTES, &body, &len, fetch_progress, &c,
+                                              &status, errbuf, sizeof errbuf, &route);
+    if (ferr != FIRC_OK && job_cut(&c)) {
+        free(body);
+        job_down(&c, res);
+        return;
+    }
     if (ferr == FIRC_ERR_CANCELED) {
         firc_sub_event_free(res);
         return;
+    }
+    if (ferr == FIRC_ERR_UPSTREAM && errbuf[0] != '\0') {
+        snprintf(res->why_text, sizeof(res->why_text), "%s", errbuf);
+        res->why = res->why_text;
     }
     if (ferr != FIRC_OK) {
         res->result = FIRC_SUB_RESULT_ERROR;
@@ -301,7 +366,7 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
 void firc_sub_job_run(const firc_sub_job_t *job, const char *cache_dir, firc_cancel_t *cancel,
                       firc_sub_event_fn emit, void *ud)
 {
-    job_run(job, cache_dir, NULL, cancel, emit, ud);
+    job_run(job, cache_dir, NULL, NULL, cancel, emit, ud);
 }
 
 struct firc_sub_worker {
@@ -329,6 +394,7 @@ struct firc_sub_worker {
 
     char *cache_dir;
     warned_set_t warned;
+    job_state_t st;
 };
 
 firc_sub_worker_t *firc_sub_worker_new(size_t capacity, firc_sub_event_fn emit, void *ud,
@@ -348,13 +414,17 @@ firc_sub_worker_t *firc_sub_worker_new(size_t capacity, firc_sub_event_fn emit, 
         return NULL;
     }
     w->cancel = firc_cancel_new();
-    if (w->cancel == NULL) {
+    w->st.cut = firc_cancel_new();
+    if (w->cancel == NULL || w->st.cut == NULL) {
+        firc_cancel_free(w->cancel);
+        firc_cancel_free(w->st.cut);
         free(w->waiting);
         free(w);
         return NULL;
     }
     if (pthread_mutex_init(&w->mu, NULL) != 0) {
         firc_cancel_free(w->cancel);
+        firc_cancel_free(w->st.cut);
         free(w->waiting);
         free(w);
         return NULL;
@@ -362,6 +432,7 @@ firc_sub_worker_t *firc_sub_worker_new(size_t capacity, firc_sub_event_fn emit, 
     if (pthread_cond_init(&w->cv, NULL) != 0) {
         pthread_mutex_destroy(&w->mu);
         firc_cancel_free(w->cancel);
+        firc_cancel_free(w->st.cut);
         free(w->waiting);
         free(w);
         return NULL;
@@ -372,6 +443,7 @@ firc_sub_worker_t *firc_sub_worker_new(size_t capacity, firc_sub_event_fn emit, 
             pthread_cond_destroy(&w->cv);
             pthread_mutex_destroy(&w->mu);
             firc_cancel_free(w->cancel);
+            firc_cancel_free(w->st.cut);
             free(w->waiting);
             free(w);
             return NULL;
@@ -475,9 +547,11 @@ static void *worker_main(void *arg)
         if (w->n_waiting > 0) {
             memmove(&w->waiting[0], &w->waiting[1], w->n_waiting * sizeof(w->waiting[0]));
         }
+        firc_cancel_clear(w->st.cut);
+        atomic_store(&w->st.mark, 0);
         pthread_mutex_unlock(&w->mu);
 
-        job_run(&w->running, w->cache_dir, &w->warned, w->cancel, w->emit, w->ud);
+        job_run(&w->running, w->cache_dir, &w->warned, &w->st, w->cancel, w->emit, w->ud);
 
         pthread_mutex_lock(&w->mu);
         free(w->running.url);
@@ -499,6 +573,29 @@ static void *worker_main(void *arg)
     }
 
     return NULL;
+}
+
+void firc_sub_worker_cut_group(firc_sub_worker_t *w, firc_id_t group_id)
+{
+    if (w == NULL) { return; }
+    pthread_mutex_lock(&w->mu);
+    if (w->has_running && w->running.via_group && firc_id_equal(w->running.group_id, group_id)) {
+        firc_cancel_raise(w->st.cut);
+    }
+    pthread_mutex_unlock(&w->mu);
+}
+
+bool firc_sub_worker_running_via(firc_sub_worker_t *w, firc_id_t *group_id, uint32_t *mark)
+{
+    if (w == NULL) { return false; }
+    pthread_mutex_lock(&w->mu);
+    bool via = w->has_running && w->running.via_group;
+    if (via) {
+        *group_id = w->running.group_id;
+        *mark = atomic_load(&w->st.mark);
+    }
+    pthread_mutex_unlock(&w->mu);
+    return via;
 }
 
 firc_err_t firc_sub_worker_start(firc_sub_worker_t *w)
@@ -529,6 +626,7 @@ void firc_sub_worker_free(firc_sub_worker_t *w)
 
     /* Ends the transfer in flight and stops anything more being emitted. */
     firc_cancel_raise(w->cancel);
+    firc_cancel_raise(w->st.cut);
 
     if (w->started) {
         pthread_join(w->thread, NULL);
@@ -548,6 +646,7 @@ void firc_sub_worker_free(firc_sub_worker_t *w)
     pthread_cond_destroy(&w->cv);
     pthread_mutex_destroy(&w->mu);
     firc_cancel_free(w->cancel);
+    firc_cancel_free(w->st.cut);
     free(w->cache_dir);
     free(w);
 }

@@ -309,6 +309,29 @@ bool firc_resolve_router_cross_v6(void *ud, firc_id_t group_id)
     return rt != NULL && rt->v6 && rt->ktcp;
 }
 
+static void route_servers_out(const firc_resolve_route_t *rt, firc_dnsproxy_route_t *out)
+{
+    out->mark = rt->mark;
+    out->gen = rt->gen;
+    out->n_servers = rt->n_servers;
+    for (size_t i = 0; i < rt->n_servers; i++) {
+        out->url_ids[i] = rt->url_ids[i];
+        if (!rt->servers[i].doh) { firc_resolver_addr_sockaddr(&rt->servers[i], &out->servers[i], &out->server_lens[i]); }
+    }
+}
+
+bool firc_resolve_router_group_route(const firc_resolve_router_t *r, firc_id_t id, firc_dnsproxy_route_t *out)
+{
+    const firc_resolve_route_t *rt = r != NULL ? firc_resolve_table_find(&r->table, id) : NULL;
+    if (rt == NULL || rt->dns_only || !firc_resolve_route_usable(rt)) { return false; }
+    memset(out, 0, sizeof(*out));
+    out->group_id = id;
+    out->owner = id;
+    snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name);
+    route_servers_out(rt, out);
+    return true;
+}
+
 bool firc_resolve_router_decide(void *ud, const firc_dns_msg_t *query, const firc_ip_t *client,
                                 firc_dnsproxy_route_t *out)
 {
@@ -339,12 +362,6 @@ bool firc_resolve_router_decide(void *ud, const firc_dns_msg_t *query, const fir
     }
     if (rt == NULL) { return true; }
     if (!owner->dns_only) { snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name); }
-    out->mark = rt->mark;
-    out->gen = rt->gen;
-    out->n_servers = rt->n_servers;
-    for (size_t i = 0; i < rt->n_servers; i++) {
-        out->url_ids[i] = rt->url_ids[i];
-        if (!rt->servers[i].doh) { firc_resolver_addr_sockaddr(&rt->servers[i], &out->servers[i], &out->server_lens[i]); }
-    }
+    route_servers_out(rt, out);
     return true;
 }

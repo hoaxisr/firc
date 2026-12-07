@@ -91,6 +91,7 @@ static inline const char *firc_group_iface_at(const firc_group_t *g, size_t i)
 bool firc_group_is_block(const firc_group_t *g);
 bool firc_group_is_dns(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
+const char *firc_group_via_check(const firc_group_t *g);
 /* "null", "nxdomain" or "refused". */
 const char *firc_block_answer_name(firc_block_answer_t a);
 /* Reads one of those three names into *out; false for anything else. */
@@ -174,6 +175,9 @@ const char *firc_sub_sync_state_name(firc_sub_sync_state_t s);
 typedef struct firc_group_list {
     firc_id_t id;
     char *url;
+    bool via_group;
+    bool refetch;
+    bool down_requeued;
     uint32_t interval;
     uint32_t last_update;
     uint32_t last_check; /* runtime only, never serialized */

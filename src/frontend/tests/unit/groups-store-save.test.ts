@@ -391,6 +391,12 @@ describe("GroupsStore.saveChanges, with a list in the array", () => {
       cachedAt: 0,
     });
   });
+  it("duplicating a list group keeps its viaGroup switch", () => {
+    const store = new GroupsStore();
+    const source = makeGroup("5a5e0021", true) as any;
+    source.lists[0].viaGroup = true;
+    assert.strictEqual(store.cloneGroupWithNewIds(source).lists[0].viaGroup, true);
+  });
 });
 
 describe("a group's device selector", () => {
@@ -580,6 +586,44 @@ describe("a list's url/interval, edited from the header or the dialog", () => {
 });
 
 describe("updateGroupFromDialog, the settings button on an existing group", () => {
+  it("a viaGroup flip dirties the list, reaches the PUT, and is absent once off", async () => {
+    const id = "5a5e0020";
+    const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup(id, true) as any;
+      seed(store, [group]);
+      const dialog = (viaGroup: boolean) => ({
+        name: group.name,
+        interface: group.interface,
+        devices: group.devices,
+        lists: [{ id: LID, url: group.lists[0].url, interval: group.lists[0].interval, viaGroup }],
+        resolve: { tunnel: true, server: "" },
+      });
+
+      store.updateGroupFromDialog(0, dialog(false));
+      assert.strictEqual(store.canSave, false, "off on a plain list changes nothing");
+
+      store.updateGroupFromDialog(0, dialog(true));
+      assert.strictEqual(store.canSave, true, "the flip must make Save reachable");
+      assert.strictEqual(store.data[0].lists[0].viaGroup, true);
+      await withWindowStub(() => store.saveChanges());
+      const on = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
+      assert.strictEqual((on!.body as any).groups[0].lists[0].viaGroup, true);
+      assert.strictEqual(store.canSave, false, "clean again once saved");
+
+      store.updateGroupFromDialog(0, dialog(false));
+      assert.strictEqual(store.canSave, true, "the flip back must make Save reachable");
+      await withWindowStub(() => store.saveChanges());
+      const off = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
+      assert.notStrictEqual(off, on);
+      assert.strictEqual("viaGroup" in (off!.body as any).groups[0].lists[0], false);
+      assert.strictEqual(store.canSave, false);
+    } finally {
+      stub.restore();
+    }
+  });
+
   it("a Save with nothing changed in the dialog leaves the group clean", () => {
     const id = "5a5e000c";
     const store = new GroupsStore();

@@ -1,12 +1,17 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
 
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -1262,6 +1267,387 @@ TEST a_parsed_fetch_is_written_to_the_cache(void) {
     PASS();
 }
 
+static int g_marks;
+static uint32_t g_mark_seen;
+
+static int record_mark(int fd, int level, int name, const void *val, socklen_t len) {
+    if (level == SOL_SOCKET && name == SO_MARK) {
+        memcpy(&g_mark_seen, val, sizeof(g_mark_seen));
+        g_marks++;
+        return 0;
+    }
+    return setsockopt(fd, level, name, val, len);
+}
+
+static size_t cdir_entries(void) {
+    size_t n = 0;
+    DIR *d = opendir(g_cdir);
+    if (d == NULL) { return 0; }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) { n++; }
+    }
+    closedir(d);
+    return n;
+}
+
+TEST a_via_group_job_fetches_on_the_group_mark_and_a_plain_one_on_none(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    g_marks = 0;
+    g_mark_seen = 0;
+    firc_sub_job_t job = job_for(0xE1, "/a", 1);
+    job.via_group = true;
+    job.mark = 0x40050000u;
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    free(job.url);
+    int via_marks = g_marks;
+    uint32_t via_seen = g_mark_seen;
+    g_marks = 0;
+    firc_sub_job_t plain = job_for(0xE2, "/a", 2);
+    firc_sub_job_run(&plain, NULL, NULL, sink_emit, &s);
+    free(plain.url);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT_EQ(2u, sink_count(&s, FIRC_SUB_EV_RESULT));
+    ASSERT_EQ(FIRC_SUB_RESULT_PARSED, sink_nth(&s, FIRC_SUB_EV_RESULT, 0)->result);
+    ASSERT_EQ(FIRC_SUB_RESULT_PARSED, sink_nth(&s, FIRC_SUB_EV_RESULT, 1)->result);
+    ASSERT(via_marks >= 1);
+    ASSERT_EQ_FMT(0x40050000u, via_seen, "%x");
+    ASSERT_EQ(0, g_marks);
+    sink_free(&s);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_via_group_job_without_a_mark_fails_and_fetches_nothing(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    g_marks = 0;
+    firc_sub_job_t job = job_for(0xE3, "/a", 1);
+    job.via_group = true;
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    free(job.url);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT_EQ(1u, sink_count(&s, FIRC_SUB_EV_RESULT));
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT_EQ(FIRC_SUB_RESULT_ERROR, r->result);
+    ASSERT_EQ(FIRC_ERR_STATE, r->err);
+    ASSERT(r->why != NULL);
+    ASSERT_STR_EQ("the group's interface is not up", r->why);
+    ASSERT_EQ(0u, s.n_fetch);
+    ASSERT_EQ(0, g_marks);
+    sink_free(&s);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_via_group_job_without_a_mark_still_reads_its_cached_body(void) {
+    ASSERT(cdir_make());
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_job_t job = job_for(0xE4, "/a", 1);
+    job.via_group = true;
+    job.cache_first = true;
+    ASSERT(cache_put(job.url, g_body_a, g_hash_a));
+    firc_sub_job_run(&job, g_cdir, NULL, sink_emit, &s);
+    free(job.url);
+
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL);
+    ASSERT_EQ(FIRC_SUB_RESULT_PARSED, r->result);
+    ASSERT(r->from_cache);
+    ASSERT_EQ(2u, r->rules.n);
+    sink_free(&s);
+    cdir_remove();
+    PASS();
+}
+
+TEST a_via_group_fetch_is_cached_under_the_url_key(void) {
+    ASSERT(cdir_make());
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_sub_job_t job = job_for(0xE5, "/a", 1);
+    job.via_group = true;
+    job.mark = 0x40070000u;
+    char path[256];
+    cache_path(job.url, "67c9271d2a37e156", path, sizeof path);
+    firc_sub_job_run(&job, g_cdir, NULL, sink_emit, &s);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL);
+    ASSERT_EQ(FIRC_SUB_RESULT_PARSED, r->result);
+    ASSERT(path_exists(path));
+    ASSERT_EQ(1u, cdir_entries());
+    free(job.url);
+    sink_free(&s);
+    harness_stop(h);
+    cdir_remove();
+    PASS();
+}
+
+static char g_resolved_host[64];
+static int g_resolves;
+
+static bool route_on(void *ud, firc_id_t group_id, firc_cancel_t *cancel, uint32_t *mark) {
+    (void)ud;
+    (void)group_id;
+    (void)cancel;
+    *mark = 0x40050000u;
+    return true;
+}
+
+static bool resolve_loopback(void *ud, firc_id_t group_id, firc_cancel_t *cancel, const char *host, char *addrs,
+                             size_t cap) {
+    (void)ud;
+    (void)group_id;
+    (void)cancel;
+    g_resolves++;
+    snprintf(g_resolved_host, sizeof g_resolved_host, "%s", host);
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+static bool resolve_nothing(void *ud, firc_id_t group_id, firc_cancel_t *cancel, const char *host, char *addrs,
+                            size_t cap) {
+    (void)ud;
+    (void)group_id;
+    (void)cancel;
+    (void)addrs;
+    (void)cap;
+    g_resolves++;
+    snprintf(g_resolved_host, sizeof g_resolved_host, "%s", host);
+    return false;
+}
+
+static firc_sub_job_t named_via_job(uint8_t id_byte, firc_sub_resolve_fn resolve) {
+    firc_sub_job_t j;
+    memset(&j, 0, sizeof(j));
+    j.group_id = id_of(id_byte);
+    char url[96];
+    snprintf(url, sizeof url, "http://list.firc.invalid:%d/a", TEST_PORT);
+    j.url = strdup(url);
+    j.seq = 1;
+    j.via_group = true;
+    j.route = route_on;
+    j.resolve = resolve;
+    return j;
+}
+
+TEST a_via_group_job_resolves_its_host_through_the_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    g_resolves = 0;
+    g_resolved_host[0] = '\0';
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    g_marks = 0;
+    firc_sub_job_t job = named_via_job(0xE6, resolve_loopback);
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    free(job.url);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL);
+    ASSERT_EQ(FIRC_SUB_RESULT_PARSED, r->result);
+    ASSERT_EQ(2u, r->rules.n);
+    ASSERT_EQ(1, g_resolves);
+    ASSERT_STR_EQ("list.firc.invalid", g_resolved_host);
+    ASSERT_EQ_FMT(0x40050000u, g_mark_seen, "%x");
+    sink_free(&s);
+    PASS();
+}
+
+TEST a_via_group_job_whose_host_does_not_resolve_fails_with_the_dns_error(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    g_resolves = 0;
+    firc_sub_job_t job = named_via_job(0xE7, resolve_nothing);
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    free(job.url);
+    harness_stop(h);
+
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL);
+    ASSERT_EQ(FIRC_SUB_RESULT_ERROR, r->result);
+    ASSERT(r->why != NULL);
+    ASSERT_STR_EQ("the group's DNS did not resolve list.firc.invalid", r->why);
+    ASSERT_EQ(1, g_resolves);
+    ASSERT_EQ(0u, s.n_fetch);
+    sink_free(&s);
+    PASS();
+}
+
+static _Atomic int g_wait_entered;
+static _Atomic int g_wait_cut;
+
+static bool resolve_until_cancelled(void *ud, firc_id_t group_id, firc_cancel_t *cancel, const char *host,
+                                    char *addrs, size_t cap) {
+    (void)ud;
+    (void)group_id;
+    (void)host;
+    (void)addrs;
+    (void)cap;
+    atomic_store(&g_wait_entered, 1);
+    for (int i = 0; i < 300; i++) {
+        if (firc_cancel_raised(cancel)) {
+            atomic_store(&g_wait_cut, 1);
+            return false;
+        }
+        sleep_ms(10);
+    }
+    return false;
+}
+
+TEST a_group_cut_during_the_resolve_wait_ends_it(void) {
+    static sink_t s;
+    sink_init(&s);
+    atomic_store(&g_wait_entered, 0);
+    atomic_store(&g_wait_cut, 0);
+    firc_sub_worker_t *w = worker_new(FIRC_SUB_WORKER_CAPACITY, sink_emit, &s);
+    ASSERT(w != NULL);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_start(w));
+    firc_sub_job_t job = named_via_job(0xEA, resolve_until_cancelled);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &job));
+    for (int i = 0; i < 300 && !atomic_load(&g_wait_entered); i++) { sleep_ms(10); }
+    uint64_t t0 = mono_ms();
+    firc_sub_worker_cut_group(w, id_of(0xEA));
+    bool ended = wait_events(&s, FIRC_SUB_EV_RESULT, 1, 2500);
+    uint64_t took = mono_ms() - t0;
+    worker_free(w);
+
+    ASSERT(ended);
+    ASSERT(atomic_load(&g_wait_cut));
+    ASSERT_LT(took, 1000);
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT_EQ(FIRC_SUB_RESULT_ERROR, r->result);
+    ASSERT(r->why != NULL);
+    ASSERT_STR_EQ("the group's interface is not up", r->why);
+    sink_free(&s);
+    PASS();
+}
+
+typedef struct stall_srv {
+    int fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int release;
+    _Atomic int sent_part;
+    _Atomic int sent_rest;
+} stall_srv_t;
+
+static void *stall_serve(void *ud) {
+    stall_srv_t *st = ud;
+    int c = accept(st->fd, NULL, NULL);
+    if (c < 0) { return NULL; }
+    char buf[2048];
+    size_t got = 0;
+    while (got < sizeof buf - 1) {
+        ssize_t n = recv(c, buf + got, sizeof buf - 1 - got, 0);
+        if (n <= 0) { break; }
+        got += (size_t)n;
+        buf[got] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL) { break; }
+    }
+    static const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\none.example\n";
+    (void)send(c, head, sizeof head - 1, MSG_NOSIGNAL);
+    atomic_store(&st->sent_part, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&st->release); i++) { sleep_ms(10); }
+    static const char rest[] = "two.example\nthree.example\nfour.ex\n";
+    if (send(c, rest, sizeof rest - 1, MSG_NOSIGNAL) > 0) { atomic_store(&st->sent_rest, 1); }
+    close(c);
+    return NULL;
+}
+
+static bool stall_start(stall_srv_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (st->fd < 0) { return false; }
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    if (bind(st->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(st->fd, 1) != 0 ||
+        getsockname(st->fd, (struct sockaddr *)&a, &al) != 0) {
+        close(st->fd);
+        return false;
+    }
+    st->port = ntohs(a.sin_port);
+    return pthread_create(&st->th, NULL, stall_serve, st) == 0;
+}
+
+static void stall_stop(stall_srv_t *st) {
+    atomic_store(&st->release, 1);
+    shutdown(st->fd, SHUT_RDWR);
+    pthread_join(st->th, NULL);
+    close(st->fd);
+}
+
+TEST a_group_cut_mid_transfer_ends_the_fetch_before_more_bytes_arrive(void) {
+    stall_srv_t st;
+    ASSERT(stall_start(&st));
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_worker_t *w = worker_new(FIRC_SUB_WORKER_CAPACITY, sink_emit, &s);
+    ASSERT(w != NULL);
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_start(w));
+    firc_sub_job_t job;
+    memset(&job, 0, sizeof job);
+    job.group_id = id_of(0xE8);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
+    job.url = strdup(url);
+    job.seq = 1;
+    job.via_group = true;
+    job.route = route_on;
+    ASSERT_EQ(FIRC_OK, firc_sub_worker_enqueue(w, &job));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    sleep_ms(100);
+    firc_id_t running = {{0}};
+    uint32_t mark = 0;
+    bool via = firc_sub_worker_running_via(w, &running, &mark);
+    firc_sub_worker_cut_group(w, id_of(0xE9));
+    sleep_ms(1500);
+    size_t after_other = sink_count(&s, FIRC_SUB_EV_RESULT);
+    uint64_t t0 = mono_ms();
+    firc_sub_worker_cut_group(w, id_of(0xE8));
+    bool ended = wait_events(&s, FIRC_SUB_EV_RESULT, 1, 3000);
+    uint64_t took = mono_ms() - t0;
+    int rest_sent = atomic_load(&st.sent_rest);
+    worker_free(w);
+    stall_stop(&st);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT(atomic_load(&st.sent_part));
+    ASSERT(via);
+    ASSERT(firc_id_equal(id_of(0xE8), running));
+    ASSERT_EQ_FMT(0x40050000u, mark, "%x");
+    ASSERT_EQ(0u, after_other);
+    ASSERT(ended);
+    ASSERT_LT(took, 2000);
+    ASSERT_EQ(0, rest_sent);
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT_EQ(FIRC_SUB_RESULT_ERROR, r->result);
+    ASSERT(r->why != NULL);
+    ASSERT_STR_EQ("the group's interface is not up", r->why);
+    sink_free(&s);
+    PASS();
+}
+
 /* Catches: an unchanged body left unwritten for a key that has no file (a url change). */
 TEST an_unchanged_fetch_writes_a_missing_file(void) {
     ASSERT(cdir_make());
@@ -1507,6 +1893,14 @@ int main(int argc, char **argv) {
     RUN_TEST(cache_first_with_an_unparsable_file_fetches);
     RUN_TEST(without_cache_first_the_file_is_not_read);
     RUN_TEST(a_parsed_fetch_is_written_to_the_cache);
+    RUN_TEST(a_via_group_job_fetches_on_the_group_mark_and_a_plain_one_on_none);
+    RUN_TEST(a_via_group_job_without_a_mark_fails_and_fetches_nothing);
+    RUN_TEST(a_via_group_job_without_a_mark_still_reads_its_cached_body);
+    RUN_TEST(a_via_group_fetch_is_cached_under_the_url_key);
+    RUN_TEST(a_via_group_job_resolves_its_host_through_the_group);
+    RUN_TEST(a_via_group_job_whose_host_does_not_resolve_fails_with_the_dns_error);
+    RUN_TEST(a_group_cut_mid_transfer_ends_the_fetch_before_more_bytes_arrive);
+    RUN_TEST(a_group_cut_during_the_resolve_wait_ends_it);
     RUN_TEST(an_unparsable_cached_body_is_removed);
     RUN_TEST(an_unparsable_fetch_is_not_written);
     RUN_TEST(cancel_during_a_cache_parse_posts_no_result);

@@ -20,6 +20,7 @@
     normalizeListUrl,
     type GroupDialogPayload,
   } from "../groups.svelte";
+  import { listErrorText } from "../lists.svelte";
   import { presetChoices } from "../preset-sources.svelte";
   import IconPickerDialog from "./IconPickerDialog.svelte";
 
@@ -74,7 +75,7 @@
   let iconPickerOpen = $state(false);
   let draft = $state<{ interface: string | string[] }>({ interface: "" });
   let selectedInterface = $derived(ifaceList(draft)[0]);
-  type Row = { key: string; id?: string; url: string };
+  type Row = { key: string; id?: string; url: string; viaGroup: boolean };
   let rows = $state<Row[]>([]);
   let rowSeq = 0;
   let url = $state("");
@@ -102,6 +103,8 @@
   let previewRules = $state<ListRule[]>([]);
   let previewedUrl = $state<string | null>(null);
   let previewKey = $state<string | null>(null);
+  let previewRequest: symbol | null = null;
+  let previewByWan = $state(false);
 
   let catalog = $state<Catalog | null>(null);
   let catalogError = $state<string | null>(null);
@@ -154,7 +157,7 @@
   function addRow(target: string) {
     const next = normalizeListUrl(target);
     if (full || !isValidListUrl(next) || rowUrls.includes(next)) return false;
-    rows.push({ key: `new-${rowSeq++}`, url: next });
+    rows.push({ key: `new-${rowSeq++}`, url: next, viaGroup: false });
     url = "";
     return true;
   }
@@ -239,6 +242,7 @@
   }
 
   function resetPreview() {
+    previewRequest = null;
     previewLoading = false;
     previewError = null;
     previewTotal = 0;
@@ -248,6 +252,7 @@
     previewRules = [];
     previewedUrl = null;
     previewKey = null;
+    previewByWan = false;
   }
 
   $effect(() => {
@@ -269,7 +274,12 @@
       id: group?.id ?? "draft",
       devices: group?.devices ? { ...group.devices } : { allow: [], deny: [] },
     };
-    rows = (group?.lists ?? []).map((list) => ({ key: list.id, id: list.id, url: list.url }));
+    rows = (group?.lists ?? []).map((list) => ({
+      key: list.id,
+      id: list.id,
+      url: list.url,
+      viaGroup: Boolean(list.viaGroup),
+    }));
     url = "";
     interval = group?.lists?.[0]?.interval ?? 86400;
     resetPreview();
@@ -294,6 +304,12 @@
   );
   let isSinkChoice = $derived(isSink(selectedInterface));
   let isDnsChoice = $derived(selectedInterface === DNS);
+  let viaOffered = $derived(selectedInterface !== BLOCK && !isDnsChoice);
+  let previewThroughGroup = $derived(
+    live !== undefined &&
+      group !== null &&
+      JSON.stringify(ifaceList(draft)) === JSON.stringify(ifaceList(group)),
+  );
   let desyncDevices = $derived(
     new Set(tunnelDevices.list.filter((d) => d.desync).map((d) => d.device)),
   );
@@ -348,15 +364,22 @@
   let canSubmit = $derived(isUrlValid && serverProblem === null);
 
   function handleClose() {
+    resetPreview();
     dispatch("close");
   }
 
   async function runPreview(row: Row) {
     const target = normalizeListUrl(row.url);
     if (!target) return;
+    const query = new URLSearchParams({ url: target });
+    const through = viaOffered && row.viaGroup && previewThroughGroup;
+    if (through && group) query.set("group", group.id);
+    const request = Symbol();
+    previewRequest = request;
     previewKey = row.key;
     previewLoading = true;
     previewError = null;
+    previewByWan = viaOffered && row.viaGroup && !through;
     try {
       const res = await fetcher.get<{
         rules: ListRule[];
@@ -364,8 +387,8 @@
         byType?: Record<string, number>;
         dropped?: number;
         unconstrained?: number;
-      }>(`/groups/list/preview?url=${encodeURIComponent(target)}`, { quiet: true });
-      if (previewKey !== row.key) return;
+      }>(`/groups/list/preview?${query}`, { quiet: true });
+      if (previewRequest !== request) return;
       previewRules = res.rules ?? [];
       previewTotal = res.total ?? previewRules.length;
       previewByType = res.byType ?? {};
@@ -373,7 +396,7 @@
       previewUnconstrained = res.unconstrained ?? 0;
       previewedUrl = target;
     } catch (e) {
-      if (previewKey !== row.key) return;
+      if (previewRequest !== request) return;
       previewRules = [];
       previewTotal = 0;
       previewByType = {};
@@ -384,14 +407,14 @@
       if (e instanceof HttpError) {
         try {
           const body = JSON.parse(e.message);
-          if (body?.error) message = body.error;
+          if (body?.error) message = listErrorText(body.error);
         } catch {
           /* not JSON -- keep the generic message */
         }
       }
       previewError = message;
     } finally {
-      if (previewKey === row.key) previewLoading = false;
+      if (previewRequest === request) previewLoading = false;
     }
   }
 
@@ -441,6 +464,7 @@
         ...(row.id ? { id: row.id } : {}),
         url: normalizeListUrl(row.url),
         interval,
+        viaGroup: viaOffered && row.viaGroup,
       })),
       resolve: submittedResolve(selectedInterface, group?.resolve, dnsMode, dnsServer, fallbackOn),
       cloudflare: selectedInterface !== BLOCK && selectedInterface !== DNS && cloudflare,
@@ -456,6 +480,11 @@
     <p class="preview-error">{previewError}</p>
   {:else if previewedUrl}
     <div class="preview-result">
+      {#if previewByWan}
+        <div class="preview-note gd-preview-wan">
+          {t("Fetched by the WAN: the group's interface is used once the group is saved")}
+        </div>
+      {/if}
       <div class="preview-counts">
         <span class="count">
           <b>{previewTotal}</b><span class="count-label">{t("total")}</span>
@@ -704,6 +733,20 @@
               </div>
               {#if problem !== null}
                 <span class="field-error">{problem}</span>
+              {/if}
+              {#if viaOffered}
+                <div class="list-toggle gd-list-via">
+                  <Switch
+                    checked={row.viaGroup}
+                    onCheckedChange={(on: boolean) => {
+                      row.viaGroup = on;
+                      if (previewKey === row.key) resetPreview();
+                    }}
+                    aria-label={t("Download through the group's interface")}
+                  />
+                  <span class="list-toggle-hint">{t("Download through the group's interface")}</span
+                  >
+                </div>
               {/if}
               {#if previewKey === row.key}
                 {@render previewResult()}

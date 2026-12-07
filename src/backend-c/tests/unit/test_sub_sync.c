@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
 #include "test_ids.h"
 
@@ -165,7 +166,8 @@ static harness_t *harness_start(void) {
 
     h->pipeline = firc_dns_pipeline_create();
     if (h->pipeline == NULL) { return NULL; }
-    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline};
+    g_lists_wall_s = 0;
+    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline, .wall_s = lists_wall_s};
     h->app = firc_app_create(&deps);
     if (h->app == NULL) { return NULL; }
     if (firc_app_start_list_worker(h->app) != FIRC_OK) { return NULL; }
@@ -386,7 +388,7 @@ TEST first_sync_fetches_and_marks_changed(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -402,6 +404,259 @@ TEST first_sync_fetches_and_marks_changed(void) {
     PASS();
 }
 
+#define GROUP_MARK 0x40090000u
+
+static int g_marks;
+static uint32_t g_mark_seen;
+
+static int record_mark(int fd, int level, int name, const void *val, socklen_t len) {
+    if (level == SOL_SOCKET && name == SO_MARK) {
+        memcpy(&g_mark_seen, val, sizeof(g_mark_seen));
+        g_marks++;
+        return 0;
+    }
+    return setsockopt(fd, level, name, val, len);
+}
+
+static bool routed_mark(void *ud, firc_id_t id, uint32_t *mark) {
+    (void)ud;
+    (void)id;
+    *mark = GROUP_MARK;
+    return true;
+}
+
+typedef struct path_marks {
+    int missing, manual, due;
+    uint32_t seen[3];
+    int resolved[3];
+} path_marks_t;
+
+static _Atomic int g_host_resolves;
+static char g_host_asked[64];
+
+static bool resolve_to_loopback(void *ud, firc_id_t id, const char *host, char *addrs, size_t cap) {
+    (void)ud;
+    (void)id;
+    atomic_fetch_add(&g_host_resolves, 1);
+    snprintf(g_host_asked, sizeof g_host_asked, "%s", host);
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+static void reset_marks(void) {
+    g_marks = 0;
+    g_mark_seen = 0;
+    atomic_store(&g_host_resolves, 0);
+}
+
+static void set_list_host(firc_group_t *g, const char *host, const char *path) {
+    char url[96];
+    snprintf(url, sizeof url, "http://%s:%d%s", host, TEST_PORT, path);
+    firc_strset(&g->lists[0]->url, url);
+}
+
+static bool run_every_path(harness_t *h, firc_id_t id, path_marks_t *pm) {
+    sweep_call_t sweep = {.n = 1, .ids = {id}};
+    reset_marks();
+    if (!on_loop(h, request_missing_fn, &sweep) || !wait_settled(h, id, 5000)) { return false; }
+    pm->missing = g_marks;
+    pm->seen[0] = g_mark_seen;
+    pm->resolved[0] = atomic_load(&g_host_resolves);
+    reset_marks();
+    request_call_t r = {.id = id};
+    if (!on_loop(h, request_sync_fn, &r) || r.err != FIRC_OK || !wait_settled(h, id, 5000)) { return false; }
+    pm->manual = g_marks;
+    pm->seen[1] = g_mark_seen;
+    pm->resolved[1] = atomic_load(&g_host_resolves);
+    reset_marks();
+    sweep.now = (int64_t)time(NULL) + 1000000;
+    if (!on_loop(h, request_due_fn, &sweep) || sweep.states[0] != FIRC_SUB_SYNC_QUEUED ||
+        !wait_settled(h, id, 5000)) {
+        return false;
+    }
+    pm->due = g_marks;
+    pm->seen[2] = g_mark_seen;
+    pm->resolved[2] = atomic_load(&g_host_resolves);
+    return true;
+}
+
+TEST every_fetch_path_carries_the_group_mark_for_a_via_group_list_only(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_app_set_fetch_mark_for_test(h->app, routed_mark, NULL);
+    firc_app_set_host_resolve_for_test(h->app, resolve_to_loopback, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_group_t *via = make_list_group("/a");
+    set_list_host(via, "list.firc.invalid", "/a");
+    via->lists[0]->via_group = true;
+    via->lists[0]->interval = 60;
+    firc_group_t *plain = make_list_group("/b");
+    set_list_host(plain, "localhost", "/b");
+    plain->lists[0]->interval = 60;
+    firc_id_t via_id = via->id, plain_id = plain->id;
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, via));
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, plain));
+
+    path_marks_t v = {0}, p = {0};
+    bool via_ran = run_every_path(h, via_id, &v);
+    bool removed = on_loop(h, remove_group_fn, &via_id);
+    bool plain_ran = run_every_path(h, plain_id, &p);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT(via_ran);
+    ASSERT(removed);
+    ASSERT(plain_ran);
+
+    ASSERT(v.missing >= 1);
+    ASSERT(v.manual >= 1);
+    ASSERT(v.due >= 1);
+    for (size_t i = 0; i < 3; i++) {
+        ASSERT_EQ_FMT(GROUP_MARK, v.seen[i], "%x");
+        ASSERT_EQ(1, v.resolved[i]);
+        ASSERT_EQ(0, p.resolved[i]);
+    }
+    ASSERT_STR_EQ("list.firc.invalid", g_host_asked);
+    ASSERT_EQ(0, p.missing);
+    ASSERT_EQ(0, p.manual);
+    ASSERT_EQ(0, p.due);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_via_group_list_of_a_group_not_routed_fails_without_a_fetch(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    reset_marks();
+    firc_group_t *sub = make_list_group("/a");
+    sub->lists[0]->via_group = true;
+    firc_id_t id = sub->id;
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    int hits_before = atomic_load(&g_hits_a);
+
+    request_call_t r = {.id = id};
+    bool requested = on_loop(h, request_sync_fn, &r);
+    bool settled = wait_settled(h, id, 5000);
+    sub_view_t after_manual = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT(requested);
+    ASSERT_EQ(FIRC_OK, r.err);
+    ASSERT(settled);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, after_manual.state);
+    ASSERT_STR_EQ("the group's interface is not up", after_manual.error);
+    ASSERT_EQ(hits_before, atomic_load(&g_hits_a));
+    ASSERT_EQ(0, g_marks);
+    harness_stop(h);
+    PASS();
+}
+
+static _Atomic bool g_routed;
+
+static bool gated_mark(void *ud, firc_id_t id, uint32_t *mark) {
+    (void)ud;
+    (void)id;
+    if (!atomic_load(&g_routed)) { return false; }
+    *mark = GROUP_MARK;
+    return true;
+}
+
+static void request_then_down_fn(harness_t *h, void *arg) {
+    request_call_t *r = arg;
+    r->err = firc_app_request_sync(h->app, r->id, list0(h->app, r->id));
+    atomic_store(&g_routed, false);
+}
+
+TEST a_group_that_goes_down_before_the_fetch_starts_gets_no_fetch(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    atomic_store(&g_routed, false);
+    firc_app_set_fetch_mark_for_test(h->app, gated_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_group_t *sub = make_list_group("/a");
+    sub->lists[0]->via_group = true;
+    firc_id_t id = sub->id;
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    bool first_settled = wait_settled(h, id, 5000);
+    int hits = atomic_load(&g_hits_a);
+    reset_marks();
+
+    atomic_store(&g_routed, true);
+    request_call_t r = {.id = id};
+    bool requested = on_loop(h, request_then_down_fn, &r);
+    bool settled = wait_settled(h, id, 5000);
+    sub_view_t after = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT(first_settled);
+    ASSERT(requested);
+    ASSERT_EQ(FIRC_OK, r.err);
+    ASSERT(settled);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, after.state);
+    ASSERT_STR_EQ("the group's interface is not up", after.error);
+    ASSERT_EQ(hits, atomic_load(&g_hits_a));
+    ASSERT_EQ(0, g_marks);
+    harness_stop(h);
+    PASS();
+}
+
+static firc_group_t *same_list_group(firc_id_t id, firc_id_t list_id, const char *path, bool via) {
+    firc_group_t *g = make_list_group(path);
+    g->id = id;
+    g->lists[0]->id = list_id;
+    g->lists[0]->via_group = via;
+    return g;
+}
+
+TEST flipping_via_group_on_an_idle_list_fetches_it_again(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_app_set_fetch_mark_for_test(h->app, routed_mark, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_group_t *sub = make_list_group("/a");
+    firc_id_t id = sub->id;
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    firc_id_t list_id = list0(h->app, id);
+    bool changed = false;
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list_id, 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_SUB_SYNC_IDLE, sub_view(h, id).state);
+
+    int hits = atomic_load(&g_hits_a);
+    reset_marks();
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(h->app, id, same_list_group(id, list_id, "/a", true)));
+    bool on_settled = wait_settled(h, id, 5000);
+    int hits_on = atomic_load(&g_hits_a);
+    int marks_on = g_marks;
+    uint32_t seen_on = g_mark_seen;
+
+    reset_marks();
+    firc_group_t **arr = calloc(1, sizeof(*arr));
+    ASSERT(arr != NULL);
+    arr[0] = same_list_group(id, list_id, "/a", false);
+    ASSERT_EQ(FIRC_OK, firc_app_replace_groups(h->app, arr, 1));
+    bool off_settled = wait_settled(h, id, 5000);
+    int hits_off = atomic_load(&g_hits_a);
+    int marks_off = g_marks;
+
+    reset_marks();
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(h->app, id, same_list_group(id, list_id, "/a", false)));
+    bool same_settled = wait_settled(h, id, 5000);
+    int hits_same = atomic_load(&g_hits_a);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT(on_settled);
+    ASSERT_EQ(hits + 1, hits_on);
+    ASSERT(marks_on >= 1);
+    ASSERT_EQ_FMT(GROUP_MARK, seen_on, "%x");
+    ASSERT(off_settled);
+    ASSERT_EQ(hits_on + 1, hits_off);
+    ASSERT_EQ(0, marks_off);
+    ASSERT(same_settled);
+    ASSERT_EQ(hits_off, hits_same);
+    ASSERT_EQ(FIRC_SUB_SYNC_IDLE, sub_view(h, id).state);
+    harness_stop(h);
+    PASS();
+}
+
 TEST resync_same_content_is_unchanged_but_bumps_last_check(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -410,11 +665,11 @@ TEST resync_same_content_is_unchanged_but_bumps_last_check(void) {
     firc_id_t id = sub->id;
 
     bool changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 2000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 2000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -455,11 +710,11 @@ TEST the_same_body_is_not_parsed_twice(void) {
     firc_event_reset_for_test();
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
     ASSERT_FALSE(ring_says("not parsed"));
 
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 2000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 2000, NULL, &changed));
     ASSERT_FALSE(changed);
     ASSERT(ring_says("not parsed"));
     const firc_group_t *cur = find_group(h->app, id);
@@ -468,23 +723,23 @@ TEST the_same_body_is_not_parsed_twice(void) {
 
     firc_event_reset_for_test();
     ASSERT_EQ(FIRC_OK,
-              firc_app_sync_list_now(h->app, id, list0(h->app, id), 2500, url_for("/a-twin"), &changed));
+              lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 2500, url_for("/a-twin"), &changed));
     ASSERT(ring_says("not parsed"));
     firc_event_reset_for_test();
     ASSERT_EQ(FIRC_OK,
-              firc_app_sync_list_now(h->app, id, list0(h->app, id), 2600, url_for("/a-len"), &changed));
+              lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 2600, url_for("/a-len"), &changed));
     ASSERTm("same length, other bytes: a change", changed);
     ASSERT_FALSE(ring_says("not parsed"));
     cur = find_group(h->app, id);
     ASSERT_STR_EQ("uno.example", firc_sub_rules_text(&cur->lists[0]->rules, 0));
 
     firc_event_reset_for_test();
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 3000, url_for("/b"), &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 3000, url_for("/b"), &changed));
     ASSERT(changed);
     ASSERT_FALSE(ring_says("not parsed"));
     cur = find_group(h->app, id);
     ASSERT_EQ(1u, cur->lists[0]->rules.n);
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 4000, url_for("/b"), &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 4000, url_for("/b"), &changed));
     ASSERT_FALSE(changed);
     ASSERT(ring_says("not parsed"));
 
@@ -541,7 +796,7 @@ TEST a_scheduled_change_is_one_the_manual_sync_knows_about(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), base - 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), base - 1000, NULL, &changed));
     ASSERT(changed);
     ASSERT_EQ(2u, (find_group(h->app, id))->lists[0]->rules.n);
 
@@ -553,7 +808,7 @@ TEST a_scheduled_change_is_one_the_manual_sync_knows_about(void) {
     ASSERT_EQ(FIRC_SUB_SYNC_IDLE, v.state);
     ASSERT_EQ(1u, v.rules_n);
 
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), base, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), base + 100, NULL, &changed));
     ASSERTm("back to A is a change, not the bytes the manual sync last saw", changed);
     ASSERT_EQ(2u, (find_group(h->app, id))->lists[0]->rules.n);
 
@@ -569,11 +824,11 @@ TEST resync_different_content_updates_rules_and_last_update(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 2000, url_for("/b"), &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 2000, url_for("/b"), &changed));
     ASSERT(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -592,7 +847,7 @@ TEST unknown_id_is_noent(void) {
     ASSERT(h != NULL);
     bool changed = false;
     firc_id_t bogus = test_random_id();
-    ASSERT_EQ(FIRC_ERR_NOENT, firc_app_sync_list_now(h->app, bogus, list0(h->app, bogus), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_NOENT, lists_sync_by_request(h->app, h->loop, bogus, list0(h->app, bogus), 1000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     request_call_t r = {.id = bogus};
@@ -611,7 +866,7 @@ TEST empty_url_and_no_override_is_inval(void) {
     firc_id_t id = sub->id;
 
     bool changed = true;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_INVAL, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     request_call_t r = {.id = id};
@@ -631,7 +886,7 @@ TEST fetch_failure_is_upstream_error(void) {
     firc_id_t id = sub->id;
 
     bool changed = true;
-    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -651,7 +906,7 @@ TEST a_fetch_error_is_the_list_state(void) {
     firc_id_t id = sub->id;
 
     bool changed = true;
-    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT_FALSE(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -687,7 +942,7 @@ static const firc_group_list_t *list_of(harness_t *h, firc_id_t id, size_t at) {
 
 static firc_err_t sync_at(harness_t *h, firc_id_t id, size_t at, int64_t now) {
     bool changed = false;
-    return firc_app_sync_list_now(h->app, id, list_at(h->app, id, at), now, NULL, &changed);
+    return lists_sync_by_request(h->app, h->loop, id, list_at(h->app, id, at), now, NULL, &changed);
 }
 
 TEST a_url_another_list_of_the_group_holds_is_refused(void) {
@@ -1022,7 +1277,7 @@ TEST due_but_unchanged_bumps_last_check_without_touching_the_rules(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), base - 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), base - 1000, NULL, &changed));
     ASSERT(changed);
 
     sweep_call_t s = {.now = base - 980, .n = 1, .ids = {id}};
@@ -1106,7 +1361,7 @@ TEST a_sync_applies_the_overrides_to_what_it_fetched(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -1285,12 +1540,12 @@ TEST failed_fetches_are_counted_and_survive_a_save(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     const firc_group_t *cur = find_group(h->app, id);
     ASSERT_FALSE(firc_sub_is_due(cur->enable, cur->lists[0], 1059));
     ASSERT(firc_sub_is_due(cur->enable, cur->lists[0], 1060));
 
-    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1060, NULL, &changed));
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1060, NULL, &changed));
 
     firc_group_t **arr = calloc(1, sizeof(*arr));
     arr[0] = make_list_group("/404");
@@ -1322,7 +1577,7 @@ TEST a_replace_with_the_same_id_and_url_keeps_the_list(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     firc_group_t *nw = make_replacement(h->app, id, "/a");
@@ -1352,7 +1607,7 @@ TEST a_replace_with_a_changed_url_starts_empty(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     firc_group_t *nw = make_replacement(h->app, id, "/b");
@@ -1378,7 +1633,7 @@ TEST overrides_from_the_new_file_apply_to_the_carried_list(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     firc_group_t *nw = make_replacement(h->app, id, "/a");
@@ -1427,7 +1682,7 @@ TEST an_equal_first_list_clears_provisional(void) {
                    snapshot_provisional(h), "%d");
 
     bool changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT_FALSEm("nothing routable in it: the arena did not move", changed);
 
     const firc_group_t *cur = find_group(h->app, id);
@@ -1485,7 +1740,7 @@ TEST a_metadata_put_mid_sync_keeps_the_running_job(void) {
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     ASSERT_EQ(FIRC_OK, firc_app_set_list_url(h->app, id, list0(h->app, id), url_for("/b")));
@@ -1570,7 +1825,7 @@ TEST an_unchanged_answer_to_a_list_the_daemon_no_longer_holds_is_parsed_again(vo
     firc_id_t id = sub->id;
 
     bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_sync_list_now(h->app, id, list0(h->app, id), 1000, NULL, &changed));
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, id, list0(h->app, id), 1000, NULL, &changed));
     ASSERT(changed);
 
     unchanged_after_put_t n = {.id = id};
@@ -2369,6 +2624,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_stop_ends_a_worker_waiting_on_a_full_loop_queue);
     RUN_TEST(a_due_sweep_leaves_the_list_being_fetched_alone);
     RUN_TEST(first_sync_fetches_and_marks_changed);
+    RUN_TEST(every_fetch_path_carries_the_group_mark_for_a_via_group_list_only);
+    RUN_TEST(a_group_that_goes_down_before_the_fetch_starts_gets_no_fetch);
+    RUN_TEST(a_via_group_list_of_a_group_not_routed_fails_without_a_fetch);
+    RUN_TEST(flipping_via_group_on_an_idle_list_fetches_it_again);
     RUN_TEST(a_sync_applies_the_overrides_to_what_it_fetched);
     RUN_TEST(the_scheduled_sync_applies_the_overrides_too);
     RUN_TEST(a_daemon_that_has_not_checked_is_due);

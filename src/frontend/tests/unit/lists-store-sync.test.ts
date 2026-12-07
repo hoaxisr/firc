@@ -58,7 +58,7 @@ if (processObj) {
   });
 }
 const { GroupsStore } = await import("../../src/modules/groups/groups.svelte");
-const { syncProgressLabel } = await import("../../src/modules/groups/lists.svelte");
+const { syncProgressLabel, listErrorText } = await import("../../src/modules/groups/lists.svelte");
 if (processObj) {
   if (originalProcessEnvDescriptor) {
     Object.defineProperty(processObj, "env", originalProcessEnvDescriptor);
@@ -1536,6 +1536,15 @@ describe("what the progress bar says", () => {
     assert.strictEqual(
       syncProgressLabel({ stage: "apply", bytes: 0, total: 0, lines: 0 }),
       "applying",
+    );
+  });
+});
+
+describe("a list error", () => {
+  it("keeps a host with a dollar pattern as it came", () => {
+    assert.strictEqual(
+      listErrorText("the group's DNS did not resolve a$&b.example"),
+      "the group's DNS did not resolve a$&b.example",
     );
   });
 });

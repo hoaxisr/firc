@@ -260,6 +260,99 @@ static bool jbool(cJSON *obj, const char *key) {
     return cJSON_IsTrue(v);
 }
 
+static cJSON *list_at(cJSON *group, int index) {
+    return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(group, "lists"), index);
+}
+
+static const char *via_group_of(cJSON *group, int index) {
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(list_at(group, index), "viaGroup");
+    return v == NULL ? "absent" : cJSON_IsTrue(v) ? "true" : cJSON_IsFalse(v) ? "false" : "other";
+}
+
+TEST via_group_round_trips_through_group_crud(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    const char *path = "/api/v1/groups/0a1b2c3d";
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"viaGroup\":true},"
+                              "{\"url\":\"https://b.example/list\",\"viaGroup\":false},"
+                              "{\"url\":\"https://c.example/list\"}]}",
+                              &out));
+    ASSERT_STR_EQ("true", via_group_of(out, 0));
+    ASSERT_STR_EQ("absent", via_group_of(out, 1));
+    ASSERT_STR_EQ("absent", via_group_of(out, 2));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\"}", &out));
+    ASSERT_STR_EQ("true", via_group_of(out, 0));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_STR_EQ("true", via_group_of(out, 0));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("PUT", path, "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\"}]}",
+                              &out));
+    ASSERT_STR_EQ("absent", via_group_of(out, 0));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST via_group_is_refused_on_a_block_or_dns_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static const char *const heads[] = {
+        "\"interface\":\"block\"",
+        "\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"}",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char body[512];
+        cJSON *out = NULL;
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":true}]}", heads[i]);
+        ASSERT_EQm(heads[i], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+        cJSON_Delete(out);
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":false}]}", heads[i]);
+        ASSERT_EQm(heads[i], 200, do_request("POST", "/api/v1/groups", body, NULL));
+    }
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_move_to_block_keeping_a_via_group_list_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":true}]}",
+                              NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"block\"}", &out));
+    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_via_group_that_is_not_a_bool_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"eth0\","
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":\"yes\"}]}",
+                              &out));
+    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST get_groups_starts_empty(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -3349,6 +3442,10 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(stop_live_harness, NULL);
     RUN_TEST(get_groups_starts_empty);
+    RUN_TEST(via_group_round_trips_through_group_crud);
+    RUN_TEST(via_group_is_refused_on_a_block_or_dns_group);
+    RUN_TEST(a_move_to_block_keeping_a_via_group_list_is_refused);
+    RUN_TEST(a_via_group_that_is_not_a_bool_is_refused);
     RUN_TEST(the_api_takes_and_answers_an_interface_list);
     RUN_TEST(a_put_moves_a_live_group_between_list_lengths_both_ways);
     RUN_TEST(the_api_refuses_a_bad_interface_list_naming_the_field);
