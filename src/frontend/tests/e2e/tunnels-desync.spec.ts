@@ -302,6 +302,7 @@ test.describe("Desync tunnels", () => {
     await expect(stale).toBeVisible();
     await card.getByRole("button", { name: "Collapse", exact: true }).click();
     await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
     mode = "hold";
     const before = seen.gets;
     await card.getByRole("button", { name: "Expand", exact: true }).click();
