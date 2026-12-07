@@ -20,6 +20,16 @@
   const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
   const sections = $derived(groupedRows(groups, rows));
   let expanded = $state<Record<string, boolean>>({});
+  const columns = $derived([
+    { key: "key", label: t("Name") },
+    { key: "strategy", label: t("Strategy") },
+    { key: "wins", label: t("Worked") },
+    { key: "losses", label: t("Failed") },
+    { key: "at", label: t("Changed") },
+  ] as const);
+  type SortKey = (typeof columns)[number]["key"];
+  type Sort = { key: SortKey; direction: "asc" | "desc" };
+  let sorts = $state<Partial<Record<string, Sort>>>({});
   const tunnels = $derived(plain(store.data as Tunnel[]));
   let now = $state(Date.now() / 1000);
 
@@ -37,6 +47,28 @@
     };
   });
 
+  function toggleSort(id: string, key: SortKey) {
+    const current = sorts[id];
+    sorts[id] = {
+      key,
+      direction: current?.key === key && current.direction === "asc" ? "desc" : "asc",
+    };
+  }
+
+  function sortRows(entries: DesyncKey[], sort: Sort | undefined) {
+    if (!sort) return entries;
+    const { key, direction } = sort;
+    return [...entries].sort((a, b) => {
+      const cmp =
+        key === "strategy"
+          ? rowVerdict(a, t).localeCompare(rowVerdict(b, t), undefined, { numeric: true })
+          : key === "key"
+            ? a.key.localeCompare(b.key)
+            : a[key] - b[key];
+      return direction === "asc" ? cmp : -cmp;
+    });
+  }
+
   async function clear() {
     const ok = await ask({
       tone: "warn",
@@ -48,7 +80,7 @@
   }
 </script>
 
-{#snippet memoryTable(entries: DesyncKey[])}
+{#snippet memoryTable(entries: DesyncKey[], id: string)}
   {#if entries.length === 0}
     <div class="empty">{t("Nothing learned yet")}</div>
   {:else}
@@ -56,15 +88,30 @@
       <table>
         <thead>
           <tr>
-            <th>{t("Name")}</th>
-            <th>{t("Strategy")}</th>
-            <th class="num">{t("Worked")}</th>
-            <th class="num">{t("Failed")}</th>
-            <th>{t("Changed")}</th>
+            {#each columns as column (column.key)}
+              {@const sort = sorts[id]}
+              <th
+                class:num={column.key === "wins" || column.key === "losses"}
+                aria-sort={sort?.key === column.key
+                  ? sort.direction === "asc"
+                    ? "ascending"
+                    : "descending"
+                  : undefined}
+              >
+                <button type="button" class="sort" onclick={() => toggleSort(id, column.key)}>
+                  {column.label}
+                  {#if sort?.key === column.key}
+                    <span class="sort-dir" class:desc={sort.direction === "desc"}>
+                      <ChevronRight size={12} />
+                    </span>
+                  {/if}
+                </button>
+              </th>
+            {/each}
           </tr>
         </thead>
         <tbody>
-          {#each entries as row (row.proto + row.key)}
+          {#each sortRows(entries, sorts[id]) as row (row.proto + row.key)}
             <tr data-desync-row={row.key} data-desync-proto={row.proto}>
               <td class="key"
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
@@ -115,14 +162,14 @@
           <span class="count">{group.rows.length}</span>
         </button>
         {#if expanded[group.id]}
-          {@render memoryTable(group.rows)}
+          {@render memoryTable(group.rows, group.id)}
         {/if}
       </div>
     {/each}
   {:else if rows.length === 0}
     <div class="empty" data-desync-empty>{t("Nothing learned yet")}</div>
   {:else}
-    {@render memoryTable(rows)}
+    {@render memoryTable(rows, "")}
   {/if}
 </section>
 
@@ -229,6 +276,28 @@
     font-weight: 600;
     font-size: 0.8rem;
   }
+  .sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .sort:hover,
+  .sort-dir {
+    color: var(--text);
+  }
+  .sort-dir {
+    display: inline-flex;
+    transform: rotate(-90deg);
+  }
+  .sort-dir.desc {
+    transform: rotate(90deg);
+  }
   tbody tr {
     border-top: 1px solid var(--bg-light);
   }
@@ -285,7 +354,16 @@
   }
   @media (max-width: 700px) {
     thead {
-      display: none;
+      display: block;
+    }
+    thead tr {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      padding: 6px 14px;
+    }
+    th {
+      padding: 0;
     }
     tbody tr {
       display: grid;
