@@ -1087,6 +1087,31 @@ TEST desync_fallback_round_trips(void) {
     PASS();
 }
 
+TEST desync_fallback_interface_round_trips(void) {
+    static const char doc[] =
+        "tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: iface:nwg0\n";
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, sizeof doc - 1, &e));
+    ASSERT_STR_EQ("iface:nwg0", a.t[0].desync_fallback);
+    ASSERT(saved_text(&a, file, sizeof file));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, file, strlen(file), &e));
+    ASSERT_STR_EQ("iface:nwg0", b.t[0].desync_fallback);
+    ASSERT(firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    PASS();
+}
+
+TEST desync_fallback_interface_rejects_managed_device(void) {
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: iface:tunvless0\n",
+                   "tunnels[0].desyncFallback", "managed fallback"));
+    ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: iface:../wg0\n",
+                   "tunnels[0].desyncFallback", "iface:<name>"));
+    PASS();
+}
+
 TEST desync_fallback_rejects_missing_or_desync_target(void) {
     ASSERT(refused("tunnels:\n  - id: d1\n    device: tunvless0\n    desync: true\n    desyncFallback: missing\n",
                    "tunnels[0].desyncFallback", "ordinary tunnel"));
@@ -1607,6 +1632,8 @@ int main(int argc, char **argv) {
     RUN_TEST(loads_every_field);
     RUN_TEST(desync_parses_and_emits);
     RUN_TEST(desync_fallback_round_trips);
+    RUN_TEST(desync_fallback_interface_round_trips);
+    RUN_TEST(desync_fallback_interface_rejects_managed_device);
     RUN_TEST(desync_fallback_rejects_missing_or_desync_target);
     RUN_TEST(desync_default_false_emitted);
     RUN_TEST(desync_must_be_a_bool);

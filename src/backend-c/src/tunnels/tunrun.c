@@ -70,7 +70,7 @@ typedef struct {
 } drain_t;
 
 typedef struct {
-    char id[16];
+    char id[sizeof(((firc_tunnel_t *)0)->desync_fallback)];
     bool wanted;
     firc_tunnet_uplink_t u;
 } fallback_t;
@@ -240,10 +240,20 @@ static fallback_t *fallback_find(firc_tunrun_t *t, const char *id)
 static void fallback_refresh(firc_tunrun_t *t, fallback_t *f)
 {
     const char *dev = NULL;
-    ssize_t i = find(&t->cur, f->id);
-    if (f->wanted && i >= 0 && t->cur.t[i].enable && !t->cur.t[i].desync &&
-        firc_tunsup_ready(t->sup, f->id)) {
-        dev = t->cur.t[i].device;
+    if (f->wanted && strncmp(f->id, "iface:", 6) == 0) {
+        firc_link_info_t li;
+        bool found = false;
+        const char *name = f->id + 6;
+        if (firc_tunnels_by_device(&t->cur, name) == NULL &&
+            firc_rtnl_link_by_name(t->r, name, &li, &found) == FIRC_OK && found && li.up) {
+            dev = name;
+        }
+    } else {
+        ssize_t i = find(&t->cur, f->id);
+        if (f->wanted && i >= 0 && t->cur.t[i].enable && !t->cur.t[i].desync &&
+            firc_tunsup_ready(t->sup, f->id)) {
+            dev = t->cur.t[i].device;
+        }
     }
     firc_err_t err = firc_tunnet_fallback_refresh(t->r, dev, &f->u);
     if (err != FIRC_OK) {

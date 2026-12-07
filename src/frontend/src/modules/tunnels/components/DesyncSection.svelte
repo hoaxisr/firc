@@ -1,6 +1,5 @@
 <script lang="ts">
   import Button from "../../../components/ui/Button.svelte";
-  import Select from "../../../components/ui/Select.svelte";
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
   import { ask } from "../../../utils/confirm.svelte";
@@ -22,16 +21,6 @@
   const sections = $derived(groupedRows(groups, rows));
   let expanded = $state<Record<string, boolean>>({});
   const tunnels = $derived(plain(store.data as Tunnel[]));
-  const fallbackOptions = $derived([
-    { value: "@none", label: t("No fallback") },
-    ...tunnels
-      .filter((tn) => tn.id !== tunnel.id && !tn.desync)
-      .map((tn) => ({
-        value: tn.id,
-        label: tn.device,
-        description: tn.description,
-      })),
-  ]);
   let now = $state(Date.now() / 1000);
 
   $effect(() => {
@@ -156,18 +145,7 @@
       <div class="hint">{t("Use another tunnel while a working strategy is not known")}</div>
     </div>
     <div class="controls">
-      <span class="field">
-        <Select
-          ariaLabel={t("Fallback tunnel")}
-          options={fallbackOptions}
-          bind:selected={
-            () => tunnel.desyncFallback || "@none",
-            (v: string) => {
-              tunnel.desyncFallback = v === "@none" ? undefined : v;
-            }
-          }
-        />
-      </span>
+      <span class="field"><UplinkSelect bind:tunnel {tunnels} fallback /></span>
     </div>
   </div>
   <AdvancedSection {store} bind:tunnel />

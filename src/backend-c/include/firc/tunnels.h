@@ -69,7 +69,7 @@ typedef struct {
     bool kernel_tcp;
     bool failback;
     bool desync;
-    char desync_fallback[16];
+    char desync_fallback[22];
     uint32_t desync_fallback_mark;
     char ca[256];
     char fingerprint[8];

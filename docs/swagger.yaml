@@ -2027,7 +2027,7 @@ definitions:
         example: PRAW-1
         type: string
       desyncFallback:
-        description: ID of an ordinary tunnel used while no working desync strategy is known; empty for none
+        description: 'ID of an ordinary tunnel or iface:<name> used while no working desync strategy is known; empty for none'
         type: string
       desync:
         default: false

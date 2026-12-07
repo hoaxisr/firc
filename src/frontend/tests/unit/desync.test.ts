@@ -157,6 +157,33 @@ describe("the uplink choices around a desync tunnel", () => {
     assert.ok(!values.some((v) => v.startsWith("tunnel:")), values.join());
   });
 
+  it("fallback offers named external interfaces and ordinary tunnels", () => {
+    const self = base("a", "tunvless0", { desync: true });
+    const other = base("b", "tunvless1", { description: "My proxy" });
+    const desync = base("c", "tunvless2", { desync: true });
+    const options = uplinkOptions(
+      self,
+      [self, other, desync],
+      [
+        { id: "nwg0", name: "My VPN", role: "tunnel" },
+        { id: "ppp0", ndmsName: "Provider", role: "wan" },
+        { id: "tunvless1", role: "tunnel" },
+        { id: "tunvless2", role: "tunnel" },
+        { id: "blackhole" },
+      ],
+      t,
+      { fallback: true },
+    );
+    assert.deepStrictEqual(
+      options.map((o) => o.value),
+      ["@none", "iface:nwg0", "iface:ppp0", "b"],
+    );
+    assert.strictEqual(options.find((o) => o.value === "iface:nwg0")?.label, "My VPN");
+    assert.strictEqual(options.find((o) => o.value === "iface:ppp0")?.label, "Provider");
+    assert.strictEqual(options.find((o) => o.value === "b")?.label, "My proxy");
+    assert.strictEqual(options.find((o) => o.value === "b")?.description, "tunvless1");
+  });
+
   it("an ordinary tunnel is not offered a desync tunnel as its way out", () => {
     const self = base("a", "tunvless0");
     const desync = base("b", "tunvless1", { desync: true });

@@ -124,18 +124,27 @@ export function uplinkOptions(
   tunnels: Tunnel[],
   ifaces: IfaceItem[],
   t: T,
-  more: { opened?: boolean | null; onToggle?: () => void; locale?: string } = {},
+  more: {
+    opened?: boolean | null;
+    onToggle?: () => void;
+    locale?: string;
+    fallback?: boolean;
+  } = {},
 ): UplinkOption[] {
+  const fallback = more.fallback === true;
+  const uplink = fallback ? parseUplink(self.desyncFallback ?? "") : self.uplink;
   const usable = ifaces.filter((i) => !isSynthetic(i.id) && !isTunnelDevice(i.id, tunnels));
   const head = usable.filter((i) => i.role === "wan" || i.role === "tunnel");
   const rest = usable.filter((i) => i.role !== "wan" && i.role !== "tunnel");
   const expanded =
-    more.opened ?? (self.uplink.kind === "iface" && rest.some((i) => i.id === self.uplink.ref));
+    more.opened ?? (uplink.kind === "iface" && rest.some((i) => i.id === uplink.ref));
   const option = (i: IfaceItem, extra: Partial<UplinkOption> = {}): UplinkOption => {
     const { title, sub } = ifaceTitle(i);
     return { value: `iface:${i.id}`, label: title, description: sub, mono: true, ...extra };
   };
-  const options: UplinkOption[] = [{ value: "auto", label: t("Auto") }];
+  const options: UplinkOption[] = [
+    fallback ? { value: "@none", label: t("No fallback") } : { value: "auto", label: t("Auto") },
+  ];
   for (const i of head) {
     options.push(option(i, { tag: i.role === "wan" ? t("provider") : undefined }));
   }
@@ -149,12 +158,29 @@ export function uplinkOptions(
     });
     for (const i of rest) options.push(option(i, { hidden: !expanded }));
   }
-  if (self.uplink.kind === "iface" && !usable.some((i) => i.id === self.uplink.ref)) {
-    options.push({ value: `iface:${self.uplink.ref}`, label: self.uplink.ref });
+  if (uplink.kind === "iface" && !usable.some((i) => i.id === uplink.ref)) {
+    options.push({
+      value: "iface:" + uplink.ref,
+      label: uplink.ref,
+      disabled: fallback && isTunnelDevice(uplink.ref, tunnels),
+    });
   }
   for (const other of tunnels) {
-    if (other.id === self.id || other.desync || self.desync) continue;
+    if (other.id === self.id || other.desync || (!fallback && self.desync)) continue;
     const cycle = wouldCycle(tunnels, self.id, other.id);
+    if (fallback) {
+      const iface = ifaces.find((i) => i.id === other.device);
+      const title = other.description || (iface ? ifaceTitle(iface).title : other.device);
+      options.push({
+        value: other.id,
+        label: title || other.id,
+        description: title !== other.device ? other.device : undefined,
+        mono: true,
+        disabled: cycle,
+        hint: cycle ? t("This tunnel already goes out through this one: a loop") : undefined,
+      });
+      continue;
+    }
     options.push({
       value: `tunnel:${other.id}`,
       label: t("Through tunnel {name}").replace("{name}", () => other.device || other.id),

@@ -775,8 +775,11 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             }
         } else if (strcmp(key, "desyncFallback") == 0) {
             if (!copy_str(v, t->desync_fallback, sizeof t->desync_fallback) ||
-                (t->desync_fallback[0] != 0 && !id_ok(t->desync_fallback))) {
-                return fail(c, "a tunnel id or empty", "tunnels[%zu].desyncFallback", ti);
+                (t->desync_fallback[0] != 0 &&
+                 !(strncmp(t->desync_fallback, "iface:", 6) == 0
+                       ? firc_is_interface_name(t->desync_fallback + 6)
+                       : id_ok(t->desync_fallback) && strlen(t->desync_fallback) < sizeof t->id))) {
+                return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu].desyncFallback", ti);
             }
         } else if (strcmp(key, "advanced") == 0) {
             r = parse_advanced(c, v, ti, t);
@@ -907,9 +910,15 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
     for (size_t i = 0; i < ts->n; i++) {
         const firc_tunnel_t *t = &ts->t[i];
         if (t->desync_fallback[0] != 0) {
-            const firc_tunnel_t *fallback = find_id(ts, t->desync_fallback);
-            if (!t->desync || fallback == NULL || fallback->desync || fallback == t) {
-                return fail(c, "a desync fallback must name an ordinary tunnel", "tunnels[%zu].desyncFallback", i);
+            if (t->desync && strncmp(t->desync_fallback, "iface:", 6) == 0) {
+                if (firc_tunnels_by_device(ts, t->desync_fallback + 6) != NULL) {
+                    return fail(c, "use a tunnel id for a managed fallback", "tunnels[%zu].desyncFallback", i);
+                }
+            } else {
+                const firc_tunnel_t *fallback = find_id(ts, t->desync_fallback);
+                if (!t->desync || fallback == NULL || fallback->desync || fallback == t) {
+                    return fail(c, "a desync fallback must name an ordinary tunnel", "tunnels[%zu].desyncFallback", i);
+                }
             }
         }
         if (t->desync && t->n_src > 0) {

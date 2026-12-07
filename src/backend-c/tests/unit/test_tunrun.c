@@ -2151,6 +2151,25 @@ TEST desync_with_an_up_uplink_runs_with_its_mark(void)
     PASS();
 }
 
+TEST desync_with_an_interface_fallback_runs_with_its_mark(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    setenv("FAKE_MODE", "desync", 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", "    desyncFallback: \"iface:lo\"\n"));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    ASSERT(argv_has(&f, "--desync-fallback-mark"));
+    ASSERT(!argv_has(&f, "-m"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    fake_rtnl_set_link_flags(f.kernel, 0);
+    firc_tunrun_refresh_uplinks(f.run, "lo");
+    fake_rtnl_set_link_flags(f.kernel, IFF_UP | IFF_POINTOPOINT);
+    firc_tunrun_refresh_uplinks(f.run, "lo");
+    ASSERT_EQ(1, starts_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
 TEST desync_with_auto_uplink_runs_without_a_mark(void)
 {
     static fx_t f;
@@ -3645,6 +3664,7 @@ SUITE(tunrun)
     RUN_TEST(a_removed_desync_tunnels_last_save_is_swept);
     RUN_TEST(desync_with_a_down_uplink_is_not_started);
     RUN_TEST(desync_with_an_up_uplink_runs_with_its_mark);
+    RUN_TEST(desync_with_an_interface_fallback_runs_with_its_mark);
     RUN_TEST(desync_with_auto_uplink_runs_without_a_mark);
     RUN_TEST(an_apply_sweeps_desync_files);
     RUN_TEST(epoch_token_sent_at_ready_and_settle);
