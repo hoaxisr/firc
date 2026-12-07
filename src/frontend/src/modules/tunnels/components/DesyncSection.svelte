@@ -30,7 +30,7 @@
     }, STATE_POLL_MS);
     return () => {
       clearInterval(timer);
-      store.desyncStale[id] = false;
+      store.stopDesync(id);
     };
   });
 

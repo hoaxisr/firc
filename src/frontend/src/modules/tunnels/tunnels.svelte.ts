@@ -48,7 +48,7 @@ export class TunnelsStore {
   desyncRows = $state<Record<string, DesyncKey[]>>({});
   desyncStale = $state<Record<string, boolean>>({});
 
-  #desyncBusy = new Set<string>();
+  #desyncBusy = new Map<string, symbol>();
   #dispose: (() => void) | null = null;
   #active = false;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -194,15 +194,18 @@ export class TunnelsStore {
 
   async loadDesync(id: string): Promise<void> {
     if (this.#desyncBusy.has(id)) return;
-    this.#desyncBusy.add(id);
+    const token = Symbol(id);
+    this.#desyncBusy.set(id, token);
     try {
       const answer = await fetcher.get<{ keys?: DesyncKey[] }>(
         `/tunnels/${encodeURIComponent(id)}/desync`,
         { quiet: true, signal: AbortSignal.timeout(STATE_TIMEOUT_MS) },
       );
+      if (this.#desyncBusy.get(id) !== token) return;
       this.desyncRows[id] = answer?.keys ?? [];
       this.desyncStale[id] = false;
     } catch (error) {
+      if (this.#desyncBusy.get(id) !== token) return;
       if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
         this.desyncRows[id] = [];
       }
@@ -212,8 +215,13 @@ export class TunnelsStore {
         error instanceof Error ? error.name : "error",
       );
     } finally {
-      this.#desyncBusy.delete(id);
+      if (this.#desyncBusy.get(id) === token) this.#desyncBusy.delete(id);
     }
+  }
+
+  stopDesync(id: string): void {
+    this.#desyncBusy.delete(id);
+    this.desyncStale[id] = false;
   }
 
   async clearDesync(id: string): Promise<boolean> {

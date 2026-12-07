@@ -234,6 +234,35 @@ describe("the desync memory in the store", () => {
     assert.strictEqual(calls, 2);
   });
 
+  it("a poll that fails after the section stopped marks nothing and blocks no new poll", async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    (globalThis as any).fetch = async () => {
+      calls++;
+      await gate;
+      return answer(500, { error: "x" })();
+    };
+    const store = new TunnelsStore();
+    const late = store.loadDesync("tunnel1");
+    store.stopDesync("tunnel1");
+    let held: () => void = () => {};
+    const second = new Promise<void>((r) => (held = r));
+    (globalThis as any).fetch = async () => {
+      calls++;
+      await second;
+      return answer(200, { keys: [] })();
+    };
+    const fresh = store.loadDesync("tunnel1");
+    assert.strictEqual(calls, 2);
+    release();
+    await late;
+    assert.strictEqual(store.desyncStale["tunnel1"], false);
+    held();
+    await fresh;
+    assert.strictEqual(store.desyncStale["tunnel1"], false);
+  });
+
   it("a failed poll keeps the rows and marks them stale until the next success", async () => {
     const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
     const store = new TunnelsStore();
