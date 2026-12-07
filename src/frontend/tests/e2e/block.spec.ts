@@ -231,15 +231,22 @@ test.describe("A group blocked by DNS", () => {
 
     await page.setViewportSize({ width: 360, height: 700 });
     for (const n of [0, 1]) {
-      const label = await card(page, n)
-        .locator(".iface-select [data-select-trigger]")
-        .evaluate((el) => el.getBoundingClientRect().right);
-      const toggle = await card(page, n)
-        .locator(".enable-group")
-        .evaluate((el) => el.getBoundingClientRect().left);
-      expect(label, `phone card ${n}`).toBeLessThanOrEqual(toggle);
+      await expect
+        .poll(
+          async () => {
+            const label = await card(page, n)
+              .locator(".iface-select [data-select-trigger]")
+              .evaluate((el) => el.getBoundingClientRect().right);
+            const toggle = await card(page, n)
+              .locator(".enable-group")
+              .evaluate((el) => el.getBoundingClientRect().left);
+            return label <= toggle;
+          },
+          { message: `phone card ${n}` },
+        )
+        .toBe(true);
     }
-    expect(await long.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
-    expect(await block.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect.poll(() => long.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    await expect.poll(() => block.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   });
 });
