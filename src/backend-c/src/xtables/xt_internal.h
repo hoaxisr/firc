@@ -17,6 +17,7 @@ typedef struct firc_xt_entry {
     int32_t old_index;
     uint32_t old_off;
     uint32_t points_at;
+    bool fallthrough;
     char jump[FIRC_XT_NAME_LEN];
     bool staged;
     bool owned;

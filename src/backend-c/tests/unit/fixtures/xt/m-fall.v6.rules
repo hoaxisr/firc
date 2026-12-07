@@ -1,0 +1,3 @@
+*mangle
+-I PREROUTING 2 -p tcp
+COMMIT

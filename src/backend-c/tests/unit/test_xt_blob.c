@@ -262,23 +262,24 @@ TEST a_jump_into_a_chain_moves_with_its_entry(void) {
     uint8_t *blob = NULL, *nb = NULL;
     int32_t *oi = NULL;
     ASSERT(firc_test_xt_read("firmware", FIRC_IPT_PROTO_IPV4, &info, &blob));
-    put32(blob + 152 + 112 + 32, info.underflow[0]);
+    ASSERT_EQ_FMT(304u, info.underflow[0], "%u");
+    put32(blob + 112 + 32, info.underflow[0]);
     firc_xt_table_t t;
     const char *why = NULL;
     char w[256];
     ASSERT_EQ_FMT(FIRC_OK, firc_xt_parse(FIRC_IPT_PROTO_IPV4, &info, blob, &t, &why), "%d");
     firc_xt_chain_t *pre = firc_xt_find_chain(&t, "PREROUTING");
     ASSERT(pre != NULL && pre->n_rules == 2);
-    ASSERT_STR_EQ("", pre->rules[1].jump);
-    ASSERT_EQ_FMT(info.underflow[0], pre->rules[1].points_at, "%u");
+    ASSERT_STR_EQ("", pre->rules[0].jump);
+    ASSERT_EQ_FMT(info.underflow[0], pre->rules[0].points_at, "%u");
     firc_xt_entry_t *grown = realloc(pre->rules, 3 * sizeof(*grown));
     ASSERT(grown != NULL);
     pre->rules = grown;
     pre->cap_rules = 3;
     memmove(&pre->rules[1], &pre->rules[0], 2 * sizeof(*grown));
-    firc_xt_entry_t fresh = pre->rules[1];
+    firc_xt_entry_t fresh = pre->rules[2];
     fresh.bytes = malloc(fresh.len);
-    memcpy(fresh.bytes, pre->rules[1].bytes, fresh.len);
+    memcpy(fresh.bytes, pre->rules[2].bytes, fresh.len);
     fresh.owned = true;
     fresh.old_index = -1;
     fresh.old_off = FIRC_XT_NONE;
@@ -286,14 +287,61 @@ TEST a_jump_into_a_chain_moves_with_its_entry(void) {
     pre->n_rules = 3;
     ASSERT_EQ_FMT(FIRC_OK, firc_xt_serialise(&t, &nb, &ni, &oi, w, sizeof(w)), "%d");
     ASSERT_EQ_FMT(info.underflow[0] + 152u, ni.underflow[0], "%u");
-    ASSERT_EQ_FMT(info.underflow[0] + 152u, get32(nb + 2 * 152 + 112 + 32), "%u");
+    ASSERT_EQ_FMT(info.underflow[0] + 152u, get32(nb + 152 + 112 + 32), "%u");
     free(nb);
     free(oi);
-    pre->rules[2].points_at = 8;
+    pre->rules[1].points_at = 8;
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_serialise(&t, &nb, &ni, &oi, w, sizeof(w)), "%d");
     ASSERT(strstr(w, "PREROUTING") != NULL);
     firc_xt_table_clear(&t);
     free(blob);
+    PASS();
+}
+
+static firc_xt_entry_t owned_copy(const firc_xt_entry_t *from) {
+    firc_xt_entry_t e = *from;
+    e.bytes = malloc(e.len);
+    if (e.bytes == NULL) { abort(); }
+    memcpy(e.bytes, from->bytes, e.len);
+    e.owned = true;
+    e.old_index = -1;
+    e.old_off = FIRC_XT_NONE;
+    return e;
+}
+
+TEST a_fallthrough_lands_on_a_rule_put_between_it_and_the_policy(void) {
+    static const uint32_t entry[] = {152, 208}, toff[] = {112, 168};
+    for (size_t f = 0; f < 2; f++) {
+        firc_xt_info_t info, ni;
+        uint8_t *blob = NULL, *nb = NULL;
+        int32_t *oi = NULL;
+        ASSERT(firc_test_xt_read("firmware", k_fams[f], &info, &blob));
+        ASSERT_EQ_FMT(2 * entry[f], info.underflow[0], "%u");
+        put32(blob + entry[f] + toff[f] + 32, info.underflow[0]);
+        firc_xt_table_t t;
+        const char *why = NULL;
+        char w[256];
+        ASSERT_EQ_FMT(FIRC_OK, firc_xt_parse(k_fams[f], &info, blob, &t, &why), "%d");
+        firc_xt_chain_t *pre = firc_xt_find_chain(&t, "PREROUTING");
+        ASSERT(pre != NULL && pre->n_rules == 2);
+        firc_xt_entry_t *grown = realloc(pre->rules, 4 * sizeof(*grown));
+        ASSERT(grown != NULL);
+        pre->rules = grown;
+        pre->cap_rules = 4;
+        firc_xt_entry_t r0 = pre->rules[0], r1 = pre->rules[1];
+        pre->rules[0] = owned_copy(&r0);
+        pre->rules[1] = r0;
+        pre->rules[2] = r1;
+        pre->rules[3] = owned_copy(&r0);
+        pre->n_rules = 4;
+        ASSERT_EQ_FMT(FIRC_OK, firc_xt_serialise(&t, &nb, &ni, &oi, w, sizeof(w)), "%d");
+        ASSERT_EQ_FMT(4 * entry[f], ni.underflow[0], "%u");
+        ASSERT_EQ_FMT(3 * entry[f], get32(nb + 2 * entry[f] + toff[f] + 32), "%u");
+        firc_xt_table_clear(&t);
+        free(nb);
+        free(oi);
+        free(blob);
+    }
     PASS();
 }
 
@@ -434,6 +482,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_malformed_table_is_refused);
     RUN_TEST(a_rule_added_to_prerouting_moves_what_follows_it);
     RUN_TEST(a_jump_into_a_chain_moves_with_its_entry);
+    RUN_TEST(a_fallthrough_lands_on_a_rule_put_between_it_and_the_policy);
     RUN_TEST(a_new_chain_lands_where_libiptc_puts_it);
     RUN_TEST(the_view_points_into_the_read);
     RUN_TEST(a_table_with_jumps_serialises_back_to_its_read);

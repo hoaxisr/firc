@@ -23,6 +23,10 @@ fail() {
     exit 1
 }
 
+IPT=${IPT_LEGACY:-iptables-legacy}
+command -v "$IPT" >/dev/null || fail "$IPT is not installed"
+mount -t tmpfs tmpfs /run
+
 sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
 sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
 
@@ -74,4 +78,19 @@ check "the handled bit alone routes nothing" 9.9.9.9 0x40000000 "src=10.98.0.1 r
 check "a fake address with the handled bit is rewritten" 198.18.0.1 0x40010000 "src=10.99.0.1 reply=yes"
 check "a fake address without the handled bit is not rewritten" 198.18.0.1 0x10000 "src=10.99.0.1 reply=no"
 check "an unmarked fake address is not rewritten" 198.18.0.1 0 "src=10.98.0.1 reply=no"
+
+"$IPT" -t nat -I OUTPUT 1 -d 198.18.0.1/32 || fail "the foreign rule could not be inserted"
+w=$("$HELPER" xtnat full v4 2>&1) || fail "a write over a foreign rule without a target failed: $(printf '%s\n' "$w" | tail -n 3)"
+"$IPT-save" -t nat | grep -A1 -xF -- '-A OUTPUT -d 198.18.0.1/32' | tail -n 1 | grep -qxF -- '-A OUTPUT -d 198.18.0.0/15 -j FIRC_DNAT' ||
+    fail "the foreign rule lost its place before our jump: $("$IPT-save" -t nat | grep -- '-A OUTPUT')"
+pkts() {
+    n=$("$IPT-save" -c -t nat | sed -n 's|^\[\([0-9]*\):[0-9]*\] -A OUTPUT -d 198\.18\.0\.1/32$|\1|p')
+    case $n in '' | *[!0-9]*) fail "no single counter for the foreign rule: \"$n\"" ;; esac
+    echo "$n"
+}
+before=$(pkts)
+check "a fake address behind a foreign rule without a target is rewritten" 198.18.0.1 0x40010000 "src=10.99.0.1 reply=yes"
+after=$(pkts)
+[ "$after" -gt "$before" ] || fail "the foreign rule counted $before packets before and $after after"
+echo "ok: the foreign rule still counts ($before -> $after)"
 echo "PASS: mark routing"

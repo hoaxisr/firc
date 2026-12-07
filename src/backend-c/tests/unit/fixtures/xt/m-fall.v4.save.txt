@@ -1,0 +1,39 @@
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:FIRC_g1 - [0:0]
+:FIRC_g2 - [0:0]
+:FIRC_g2D - [0:0]
+:_NDM_HOTSPOT_PRERT - [0:0]
+:_NDM_QOS - [0:0]
+-A PREROUTING -j _NDM_HOTSPOT_PRERT
+-A PREROUTING -p tcp
+-A PREROUTING -j FIRC_g1
+-A PREROUTING -j FIRC_g2
+-A FORWARD -j _NDM_QOS
+-A FIRC_g1 -m conntrack --ctdir REPLY -j RETURN
+-A FIRC_g1 -d 198.18.0.0/24 -j MARK --set-xmark 0x40010000/0x40ff0000
+-A FIRC_g1 -d 198.18.0.0/24 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_g1 -d 198.18.5.0/24 -j MARK --set-xmark 0x40010000/0x40ff0000
+-A FIRC_g1 -d 198.18.5.0/24 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_g1 -d 10.20.0.0/16 -p tcp -m conntrack --ctdir ORIGINAL -m mark ! --mark 0x40000000/0x40000000 -m tcp --dport 443 -j MARK --set-xmark 0x40010000/0x40ff0000
+-A FIRC_g1 -d 10.20.0.0/16 -p tcp -m conntrack --ctdir ORIGINAL -m tcp --dport 443 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_g1 -d 10.30.0.0/16 -p udp -m conntrack --ctdir ORIGINAL -m mark ! --mark 0x40000000/0x40000000 -m multiport --dports 53,1000:2000,5353 -j MARK --set-xmark 0x40010000/0x40ff0000
+-A FIRC_g1 -d 10.30.0.0/16 -p udp -m conntrack --ctdir ORIGINAL -m multiport --dports 53,1000:2000,5353 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_g1 -m conntrack --ctdir ORIGINAL -m mark ! --mark 0x40000000/0x40000000 -j MARK --set-xmark 0x40010000/0x40ff0000
+-A FIRC_g1 -m conntrack --ctdir ORIGINAL -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A FIRC_g2 -m conntrack --ctdir REPLY -j RETURN
+-A FIRC_g2 -d 198.18.1.0/24 -j FIRC_g2D
+-A FIRC_g2 -d 10.40.0.0/16 -p udp -m conntrack --ctdir ORIGINAL -m mark ! --mark 0x40000000/0x40000000 -m udp --dport 5000:5100 -j FIRC_g2D
+-A FIRC_g2D -s 192.168.1.50/32 -j RETURN
+-A FIRC_g2D -m mac --mac-source 02:00:00:00:00:0A -j RETURN
+-A FIRC_g2D -m mac --mac-source 02:00:00:00:00:0B -j MARK --set-xmark 0x40020000/0x40ff0000
+-A FIRC_g2D -m mark --mark 0xf00faaa/0xbf00ffff -j MARK --set-xmark 0x40020000/0x40ff0000
+-A FIRC_g2D -s 192.168.1.0/24 -j MARK --set-xmark 0x40020000/0x40ff0000
+-A FIRC_g2D -m mark --mark 0x40020000/0x40ff0000 -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000
+-A _NDM_HOTSPOT_PRERT -i br0 -m mark --mark 0x0/0xfffffff -j MARK --set-xmark 0xffffaaa/0xffffffff
+-A _NDM_QOS -o ppp0 -j RETURN
+COMMIT

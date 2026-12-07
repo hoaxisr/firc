@@ -1,6 +1,7 @@
 #include "xt_internal.h"
 
 static bool standard_permit(const firc_xt_entry_t *e) {
+    if (e->fallthrough) { return true; }
     const uint8_t *tg = e->bytes + firc_xt_rd16(e->bytes + firc_xt_at_toff(FIRC_IPT_PROTO_IPV4));
     if (tg[2] != '\0') { return false; }
     int32_t v = (int32_t)firc_xt_rd32(tg + 32);

@@ -190,6 +190,44 @@ TEST a_jump_that_cannot_be_judged_denies(void) {
     PASS();
 }
 
+static void fall_through(firc_fake_xt_t *f, const char *chain, size_t rule) {
+    firc_xt_info_t info;
+    uint8_t *blob = NULL;
+    if (!firc_fake_xt_blob(f, "filter", &info, &blob)) { abort(); }
+    firc_xt_table_t t;
+    const char *why = NULL;
+    if (firc_xt_parse(FIRC_IPT_PROTO_IPV4, &info, blob, &t, &why) != FIRC_OK) { abort(); }
+    firc_xt_chain_t *c = firc_xt_find_chain(&t, chain);
+    if (c == NULL || rule >= c->n_rules) { abort(); }
+    firc_xt_entry_t *e = &c->rules[rule];
+    uint16_t toff;
+    memcpy(&toff, e->bytes + offsetof(xt_ipt_entry_t, target_offset), 2);
+    uint32_t next = e->old_off + e->len;
+    memcpy(e->bytes + toff + 32, &next, 4);
+    firc_xt_table_clear(&t);
+    if (!firc_fake_xt_load(f, "filter", &info, blob)) { abort(); }
+    free(blob);
+}
+
+TEST a_rule_without_a_target_decides_nothing(void) {
+    static const char *const counted[] = {"-s 10.0.0.0/8 -j DROP", "-j ACCEPT"};
+    static const char *const acl[] = {"-p tcp -j DROP", "-i br0 -j @Counted", "-i ppp0 -j DROP"};
+    const seed_t s[] = {{"@Counted", counted, 2}, {"_NDM_ACL_IN", acl, 3}};
+    firc_fake_xt_t *f = filter_with(s, 2);
+    firc_xt_acl_t out;
+    ASSERT_EQ(FIRC_OK, read_acl(f, &out));
+    ASSERT(out.all);
+    ASSERT_EQ_FMT((size_t)2, out.n, "%zu");
+    fall_through(f, "_NDM_ACL_IN", 0);
+    fall_through(f, "@Counted", 0);
+    ASSERT_EQ(FIRC_OK, read_acl(f, &out));
+    ASSERT_FALSE(out.all);
+    ASSERT_EQ_FMT((size_t)1, out.n, "%zu");
+    ASSERT_STR_EQ("ppp0", out.iface[0]);
+    firc_fake_xt_free(f);
+    PASS();
+}
+
 /* Catches: no _NDM_ACL_IN (a firmware without lists) read as an error, which would turn kernel TCP off everywhere. */
 TEST a_table_without_the_chain_is_an_empty_list(void) {
     static const char *const other[] = {"-i br0 -j DROP"};
@@ -350,6 +388,7 @@ int main(int argc, char **argv) {
     RUN_TEST(no_iface_inverted_or_wildcard_deny_sets_all);
     RUN_TEST(a_wildcard_deny_sets_all);
     RUN_TEST(a_jump_that_cannot_be_judged_denies);
+    RUN_TEST(a_rule_without_a_target_decides_nothing);
     RUN_TEST(a_table_without_the_chain_is_an_empty_list);
     RUN_TEST(more_than_32_denying_interfaces_is_limit);
     RUN_TEST(a_v6_handle_is_refused);

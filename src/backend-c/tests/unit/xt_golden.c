@@ -19,7 +19,7 @@ const firc_test_xt_fixture_t firc_test_xt_all[] = {
     {"empty", "nat"}, {"firmware", "nat"}, {"firmware-firc", "nat"}, {"firmware-firc-remove", "nat"},
     {"sweep", "nat"}, {"dedupe-seed", "nat"}, {"dedupe", "nat"}, {"kept-seed", "nat"}, {"dnat2000-mark", "nat"},
     {"tiny", "nat"}, {"dnat-mark", "nat"}, {"redir-mark", "nat"}, {"f-empty", "filter"}, {"f-firmware", "filter"}, {"f-firc", "filter"},
-    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"},
+    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"}, {"m-fall", "mangle"},
 };
 const size_t firc_test_xt_n_all = sizeof(firc_test_xt_all) / sizeof(firc_test_xt_all[0]);
 
@@ -634,6 +634,7 @@ static bool say_rule(out_t *o, const view_t *v, uint32_t off) {
         if (verdict == XT_VERDICT_ACCEPT) { say(o, " -j ACCEPT"); }
         else if (verdict == XT_VERDICT_DROP) { say(o, " -j DROP"); }
         else if (verdict == XT_VERDICT_RETURN) { say(o, " -j RETURN"); }
+        else if (verdict >= 0 && (uint32_t)verdict == off + rd16(e + v->at_t + 2)) { }
         else if (verdict >= 0) {
             const pchain_t *c = chain_starting_at(v, (uint32_t)verdict);
             if (c == NULL) { return false; }

@@ -647,7 +647,8 @@ static int do_xtnat(const char *what, const char *fam_text) {
     static const char *const j1_6[] = {"-d", "fd37:9a00::/48", "-j", "FIRC_DNAT"};
     static const char *const m1[] = {"-o", "tun0", "-m", "mark", "--mark", "0x10000/0xff0000", "-j", "MASQUERADE"};
     static const char *const j2[] = {"-j", "FIRC_g1"};
-    bool out = strcmp(what, "output") == 0;
+    bool full = strcmp(what, "full") == 0;
+    bool out = full || strcmp(what, "output") == 0;
     firc_ipt_proto_t fam = v6 ? FIRC_IPT_PROTO_IPV6 : FIRC_IPT_PROTO_IPV4;
     uint8_t fake[2][16] = {{198, 18, 0, 1}, {198, 18, 0, 2}}, real[2][16] = {{9, 9, 9, 9}, {9, 9, 9, 8}};
     if (v6) {
@@ -672,7 +673,7 @@ static int do_xtnat(const char *what, const char *fam_text) {
         {"POSTROUTING", FIRC_XT_STAGE_PATCH, NULL, 0, &post, 1, NULL},
     };
     bool sweep = strcmp(what, "sweep") == 0;
-    firc_xt_stage_t stage = {chains, sweep ? 0 : out ? 2 : 4, sweep ? "FIRC_" : NULL, false};
+    firc_xt_stage_t stage = {chains, sweep ? 0 : out ? 2 : 4, sweep || full ? "FIRC_" : NULL, full};
     if (err == FIRC_OK) {
         err = sweep || out || strcmp(what, "write") == 0 ? firc_xt_commit(xt, "nat", &stage, NULL) : FIRC_ERR_INVAL;
     }

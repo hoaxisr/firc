@@ -101,6 +101,7 @@ static void view_entry(firc_ipt_proto_t fam, uint8_t *blob, const uint32_t *offs
     out->old_index = (int32_t)i;
     out->old_off = offs[i];
     out->points_at = FIRC_XT_NONE;
+    out->fallthrough = false;
     out->jump[0] = '\0';
     out->staged = false;
     out->set = 0;
@@ -120,6 +121,10 @@ static void resolve(firc_ipt_proto_t fam, firc_xt_table_t *t, firc_xt_entry_t *e
             snprintf(e->jump, sizeof(e->jump), "%s", t->chains[i].name);
             return;
         }
+    }
+    if ((uint32_t)v == e->old_off + e->len) {
+        e->fallthrough = true;
+        return;
     }
     e->points_at = (uint32_t)v;
 }
@@ -349,9 +354,11 @@ firc_err_t firc_xt_serialise_room(const firc_xt_table_t *t, size_t room, uint8_t
     err = FIRC_ERR_IO;
     for (size_t i = 0; i < n; i++) {
         const firc_xt_entry_t *e = slots[i].e;
-        if (e->jump[0] == '\0' && e->points_at == FIRC_XT_NONE) { continue; }
+        if (e->jump[0] == '\0' && e->points_at == FIRC_XT_NONE && !e->fallthrough) { continue; }
         uint32_t v = 0;
-        if (e->jump[0] != '\0') {
+        if (e->fallthrough) {
+            v = slots[i].off + e->len;
+        } else if (e->jump[0] != '\0') {
             size_t c = 0;
             while (c < nc && strcmp(t->chains[c].name, e->jump) != 0) { c++; }
             if (c == nc) {

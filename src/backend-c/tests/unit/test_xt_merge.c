@@ -691,11 +691,88 @@ TEST relocation_needs_a_sweep_prefix(void) {
     PASS();
 }
 
+static firc_err_t fall_run(firc_ipt_proto_t fam, uint8_t *base, const firc_xt_info_t *bi, bool first, firc_xt_info_t *ni,
+                           uint8_t **nb, char *why, size_t why_len) {
+    int32_t *oi = NULL;
+    firc_test_stage_t *s = firc_test_stage_new();
+    firc_test_stage_rules_file(s, "m-firc", fam);
+    s->stage.sweep_prefix = "FIRC_";
+    s->stage.relocate_jumps = true;
+    if (first) {
+        if (!firc_test_rule_contains(s->ops[0].rule, "FIRC_g1")) { abort(); }
+        s->ops[0].option = FIRC_IPT_OP_INSERT;
+        s->ops[0].rule_num = 1;
+    }
+    firc_err_t err = run(fam, bi, base, &s->stage, ni, nb, &oi, why, why_len);
+    firc_test_stage_free(s);
+    free(oi);
+    return err;
+}
+
+TEST a_foreign_rule_without_a_target_keeps_falling_through_to_our_rewritten_jump(void) {
+    for (size_t f = 0; f < 2; f++) {
+        firc_xt_info_t bi, ni;
+        uint8_t *base = NULL, *read = NULL, *nb = NULL;
+        char why[256];
+        ASSERT(firc_test_xt_read("m-fall", k_fams[f], &bi, &base));
+        ASSERT(firc_test_xt_read("m-fall", k_fams[f], &bi, &read));
+        ASSERT_EQ_FMTm(why, FIRC_OK, fall_run(k_fams[f], base, &bi, false, &ni, &nb, why, sizeof(why)), "%d");
+        ASSERT(firc_test_xt_same(k_fams[f], &bi, read, &ni, nb));
+        free(base);
+        free(read);
+        free(nb);
+    }
+    PASS();
+}
+
+TEST a_foreign_fallthrough_lands_on_whatever_follows_it_after_a_move(void) {
+    static const uint32_t entry[] = {152, 208};
+    for (size_t f = 0; f < 2; f++) {
+        firc_xt_info_t bi, ni;
+        uint8_t *base = NULL, *nb = NULL;
+        char why[256];
+        ASSERT(firc_test_xt_read("m-fall", k_fams[f], &bi, &base));
+        ASSERT_EQ_FMTm(why, FIRC_OK, fall_run(k_fams[f], base, &bi, true, &ni, &nb, why, sizeof(why)), "%d");
+        char *text = firc_test_xt_print(k_fams[f], "mangle", &ni, nb);
+        ASSERT(text != NULL);
+        char *pre = lines_of(text, "PREROUTING");
+        ASSERT_STR_EQ("-A PREROUTING -j FIRC_g1\n-A PREROUTING -j _NDM_HOTSPOT_PRERT\n-A PREROUTING -p tcp\n-A PREROUTING -j FIRC_g2\n", pre);
+        uint32_t at = 2 * entry[f];
+        uint32_t toff = get16(nb + at + (f == 0 ? 88 : 140));
+        ASSERT_EQ_FMT(3 * entry[f], get32(nb + at + toff + 32), "%u");
+        free(pre);
+        free(text);
+        free(base);
+        free(nb);
+    }
+    PASS();
+}
+
+TEST a_foreign_jump_past_its_successor_into_a_changed_chain_is_still_refused(void) {
+    static const uint32_t entry[] = {152, 208};
+    for (size_t f = 0; f < 2; f++) {
+        firc_xt_info_t bi, ni;
+        uint8_t *base = NULL, *nb = NULL;
+        char why[256];
+        ASSERT(firc_test_xt_read("m-fall", k_fams[f], &bi, &base));
+        uint32_t toff = get16(base + entry[f] + (f == 0 ? 88 : 140));
+        ASSERT_EQ_FMT(2 * entry[f], get32(base + entry[f] + toff + 32), "%u");
+        put32(base + entry[f] + toff + 32, 3 * entry[f]);
+        ASSERT_EQ_FMT(FIRC_ERR_IO, fall_run(k_fams[f], base, &bi, false, &ni, &nb, why, sizeof(why)), "%d");
+        ASSERT_STR_EQ("a rule in PREROUTING jumps into the middle of a chain this write changed", why);
+        free(base);
+    }
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(each_fixture_merges_as_iptables_restore_did);
+    RUN_TEST(a_foreign_rule_without_a_target_keeps_falling_through_to_our_rewritten_jump);
+    RUN_TEST(a_foreign_fallthrough_lands_on_whatever_follows_it_after_a_move);
+    RUN_TEST(a_foreign_jump_past_its_successor_into_a_changed_chain_is_still_refused);
     RUN_TEST(filter_and_mangle_fixtures_merge_as_iptables_restore_did);
     RUN_TEST(the_capture_fixture_merges_as_iptables_restore_did);
     RUN_TEST(an_unchanged_capture_chain_with_kernel_bytes_is_not_written);
