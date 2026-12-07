@@ -50,6 +50,46 @@ test.describe("Group dialog: list preview", () => {
     await expect(dialog).not.toContainText("format firc does not route");
   });
 
+  test("the eye closes the list preview and can open it again", async ({ page }) => {
+    let calls = 0;
+    await page.route("**/groups/list/preview*", (route) =>
+      route.fulfill({
+        json: {
+          rules: [
+            {
+              enable: true,
+              id: "11111111",
+              rule: `rule-${++calls}.example.com`,
+              type: "namespace",
+            },
+          ],
+        },
+      }),
+    );
+    const dialog = await openDialog(page);
+    const show = dialog.getByRole("button", { name: "Preview", exact: true });
+    const hide = dialog.getByRole("button", { name: "Hide preview", exact: true });
+    const result = dialog.locator(".preview-result");
+
+    await expect(show).toHaveAttribute("aria-expanded", "false");
+    await expect(show).toHaveAttribute("title", "Preview");
+    await expect(show.locator(".lucide-eye")).toBeVisible();
+    await show.click();
+    await expect(result).toContainText("rule-1.example.com");
+    await expect(hide).toHaveAttribute("aria-expanded", "true");
+    await expect(hide).toHaveAttribute("title", "Hide preview");
+    await expect(hide.locator(".lucide-eye-off")).toBeVisible();
+
+    await hide.click();
+    await expect(result).toHaveCount(0);
+    await expect(show).toHaveAttribute("aria-expanded", "false");
+    expect(calls).toBe(1);
+
+    await show.click();
+    await expect(result).toContainText("rule-2.example.com");
+    await expect(hide).toHaveAttribute("aria-expanded", "true");
+  });
+
   // Catches the preview not counting names that came without their protocol limit.
   test("the preview says how many names came without their protocol limit", async ({ page }) => {
     const dialog = await preview(page, {
@@ -74,13 +114,16 @@ test.describe("Group dialog: list preview", () => {
     await expect(dialog).toContainText("list url is required");
   });
 
-  test("the daemon's 502 is shown verbatim", async ({ page }) => {
+  test("the daemon's 502 is shown verbatim and can be collapsed", async ({ page }) => {
     await page.route("**/groups/list/preview*", (route) =>
       route.fulfill({ status: 502, json: { error: "the server answered 404" } }),
     );
     const dialog = await openDialog(page);
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(dialog).toContainText("the server answered 404");
+    await dialog.getByRole("button", { name: "Hide preview", exact: true }).click();
+    await expect(dialog.locator(".preview-error")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Preview", exact: true })).toBeEnabled();
   });
 });
 
