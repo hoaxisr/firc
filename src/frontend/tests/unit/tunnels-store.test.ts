@@ -787,6 +787,21 @@ describe("TunnelsStore editor actions", () => {
 });
 
 describe("TunnelsStore keys and new tunnels", () => {
+  it("enables kernel TCP only for newly added tunnels", async () => {
+    stub({
+      "/tunnels": {
+        tunnels: [tunnel("off"), tunnel("legacy", { device: "tunvless1", advanced: undefined })],
+      },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    store.addTunnel();
+    assert.deepStrictEqual(
+      store.data.map((tunnel) => tunnel.advanced.kernelTcp),
+      [false, false, true],
+    );
+  });
+
   // Catches a new tunnel reusing a just-deleted saved tunnel's id or device, so it shows the old daemon tunnel's state.
   it("a tunnel added after deleting a saved one takes neither its id nor its device", async () => {
     stub({ "/tunnels": { tunnels: [tunnel("tunnel1", { device: "tunvless0" })] } });
