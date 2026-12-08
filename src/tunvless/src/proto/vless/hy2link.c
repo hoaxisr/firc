@@ -104,6 +104,31 @@ const char *hy2_qp_intern(const char *json, size_t n) {
     return r;
 }
 
+static void hy2_fm(struct vless_node *n, const char *json) {
+    struct hy2_in in;
+    hy2_in_finalmask(json, &in);
+    if (in.why[0]) note(n, in.why);
+    if (in.obfs[0]) {
+        snprintf(n->obfs, sizeof n->obfs, "%s", in.obfs);
+        n->obfs_pw = in.obfs_pw[0] ? sl_intern(in.obfs_pw, strlen(in.obfs_pw)) : NULL;
+    }
+    if (in.hop_mode) {
+        n->hop_mode = (uint8_t)(in.hop_mode | HY2_HOP_EXPLICIT);
+        n->hop_from = in.hop_from;
+        n->hop_to = in.hop_to;
+    }
+    if (in.first) {
+        memcpy(n->ports, in.ports, sizeof n->ports);
+        n->port = in.first;
+    }
+    if (in.qp && in.qp_n) {
+        n->qp = hy2_qp_intern(in.qp, in.qp_n);
+        n->up_mbps = in.up_mbps;
+        n->down_mbps = in.down_mbps;
+    }
+    if (n->qp && n->qp != HY2_BAD_QP && !strcmp(n->qp, "{}")) n->qp = NULL;
+}
+
 static int hy2_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if ((klen == 4 && !strncmp(k, "type", 4)) || (klen == 8 && !strncmp(k, "security", 8))) return 1;
     if (klen == 4 && !strncmp(k, "obfs", 4)) {
@@ -171,6 +196,15 @@ static int hy2_own(struct vless_node *n, const char *k, size_t klen, const char 
             }
             else note(n, r > 0 ? "port list too long" : "mport: not a port list");
         } else if (!d) note(n, "mport: not a port list");
+        free(d);
+    } else if (klen == 2 && !strncmp(k, "fm", 2)) {
+        char *d = sl_param_dup(v, vlen);
+        if (has_nul(v, vlen)) note(n, HY2_NUL);
+        if (!d) n->fm = SL_FULL;
+        else {
+            sl_set_fm(n, d[0] ? d : "null", d[0] ? strlen(d) : 4);
+            hy2_fm(n, d);
+        }
         free(d);
     } else if (klen == 2 && !strncmp(k, "qp", 2)) {
         char *d = has_nul(v, vlen) ? NULL : sl_param_dup(v, vlen);

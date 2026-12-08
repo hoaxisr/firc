@@ -54,6 +54,7 @@ void hy2_in_fail(struct hy2_in *h, const char *why);
 void hy2_in_secret(struct hy2_in *h, char *dst, const char *v, size_t n, int nul);
 void hy2_in_ports(struct hy2_in *h, const char *spec, size_t n, const char *what);
 void hy2_apply(struct vless_node *n, const struct hy2_in *h);
+void hy2_in_finalmask(const char *json, struct hy2_in *in);
 
 int hy2_link_parse(const char *url, struct vless_node *n);
 int hy2_node_usable(struct vless_node *n);

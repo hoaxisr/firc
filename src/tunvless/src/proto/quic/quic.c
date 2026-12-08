@@ -170,7 +170,7 @@ struct qc {
     int close_reason, close_app;
     uint64_t close_code;
     const char *close_why;
-    char why_buf[96];
+    char why_buf[192];
     int in_cb;
     int pend_err;
     int close_req;
@@ -1114,11 +1114,21 @@ static void fail_close(struct qc *q, int err) {
     closed(q, reason, 0, ce.error_code, why);
 }
 
+void qc_peer_why(char *buf, size_t n, int app, uint64_t code, const uint8_t *reason, size_t reason_n) {
+    int w = snprintf(buf, n, "peer closed with %s code 0x%llx", app ? "application" : "transport",
+                     (unsigned long long)code);
+    size_t o = w < 0 ? 0 : (size_t)w;
+    if (!reason_n || o + 3 >= n) return;
+    buf[o++] = ':';
+    buf[o++] = ' ';
+    for (size_t i = 0; i < reason_n && o + 1 < n; i++) buf[o++] = reason[i] < 0x20 || reason[i] == 0x7f ? '?' : (char)reason[i];
+    buf[o] = '\0';
+}
+
 static void peer_closed(struct qc *q) {
     const ngtcp2_ccerr *ce = ngtcp2_conn_get_ccerr2(q->conn);
     int app = ce->type == NGTCP2_CCERR_TYPE_APPLICATION;
-    snprintf(q->why_buf, sizeof q->why_buf, "peer closed with %s code 0x%llx", app ? "application" : "transport",
-             (unsigned long long)ce->error_code);
+    qc_peer_why(q->why_buf, sizeof q->why_buf, app, ce->error_code, ce->reason, ce->reasonlen);
     closed(q, q->hs_done ? QC_CLOSE_PEER : QC_CLOSE_HANDSHAKE, app, ce->error_code, q->why_buf);
 }
 

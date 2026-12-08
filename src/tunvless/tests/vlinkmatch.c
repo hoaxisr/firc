@@ -534,6 +534,38 @@ static void hop_link_row(const char *url, unsigned want_mode, const char *want_l
     check_str(w, "ok", why ? why : "ok");
 }
 
+static void t_hy2_fm_link(void) {
+    static const struct { const char *name, *fm, *plain; } c[] = {
+        { "a_hysteria2_link_takes_salamander_from_fm",
+          "%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22secret12%22%7D%7D%5D%7D",
+          "hysteria2://pw@h.example:443/?sni=s&obfs=salamander&obfs-password=secret12" },
+        { "a_hysteria2_link_takes_udphop_from_fm",
+          "%7B%22udp%22%3A%5B%7B%22type%22%3A%22udphop%22%2C%22settings%22%3A%7B%22mode%22%3A%22intervalRemote%22%2C"
+          "%22interval%22%3A%225-10%22%2C%22remotePorts%22%3A%225000-6000%22%7D%7D%5D%7D",
+          "hysteria2://pw@h.example:5000-6000/?sni=s&hop=5-10&hopmode=remote" },
+        { "a_hysteria2_link_takes_quic_params_from_fm",
+          "%7B%22quicParams%22%3A%7B%22initStreamReceiveWindow%22%3A8388608%7D%7D",
+          "hysteria2://pw@h.example:443/?sni=s&qp=%7B%22initStreamReceiveWindow%22%3A8388608%7D" },
+        { "a_hysteria2_link_takes_brutal_bandwidth_from_fm",
+          "%7B%22quicParams%22%3A%7B%22brutalUp%22%3A%22100%20mbps%22%2C%22brutalDown%22%3A%22200%20mbps%22%7D%7D",
+          "hysteria2://pw@h.example:443/?sni=s&upmbps=104&downmbps=209"
+          "&qp=%7B%22brutalUp%22%3A%22100%20mbps%22%2C%22brutalDown%22%3A%22200%20mbps%22%7D" },
+    };
+    char url[1024];
+    struct vless_node n, m;
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        snprintf(url, sizeof url, "hysteria2://pw@h.example:443/?sni=s&fm=%s", c[i].fm);
+        const char *why = vless_parse_url(url, &n) ? n.skip_reason : NULL;
+        if (!why && vless_parse_url(c[i].plain, &m)) why = "plain form does not parse";
+        if (!why) why = hy2_diff(&n, &m);
+        check_str(c[i].name, "ok", why ? why : "ok");
+    }
+    snprintf(url, sizeof url, "hysteria2://pw@h.example:443/?sni=s&fm=%s",
+             "%7B%22udp%22%3A%5B%7B%22type%22%3A%22noise%22%7D%5D%7D");
+    check("a_hysteria2_link_refuses_an_unknown_udp_mask_in_fm: refused", 1, vless_parse_url(url, &n) ? 1 : 0);
+    check_str("a_hysteria2_link_refuses_an_unknown_udp_mask_in_fm", "finalmask udp noise is not supported", n.skip_reason);
+}
+
 static void t_hop_mode_round_trips(void) {
     hop_row("intervalRemote", HOPX("{\"mode\":\"intervalRemote\",\"remotePorts\":\"20000-20010\",\"interval\":\"10-30\"}"),
             "hysteria2://pw@h.example:20000-20010?sni=s.example&hop=10-30&hopmode=remote#x", HY2_HOP_REMOTE);
@@ -1430,6 +1462,7 @@ int main(void) {
 
     t_fm_roundtrip();
     t_hy2_links();
+    t_hy2_fm_link();
     t_hop_mode_round_trips();
 
     for (size_t i = 0; i < NFIELDS; i++) {

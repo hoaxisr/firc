@@ -114,6 +114,7 @@ void qc_tls_free(struct qc_tls *t);
 
 int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
 void qc_close(struct qc *q, uint64_t app_err);
+void qc_peer_why(char *buf, size_t n, int app, uint64_t code, const uint8_t *reason, size_t reason_n);
 void qc_free(struct qc *q);
 
 int  qc_fd(const struct qc *q);

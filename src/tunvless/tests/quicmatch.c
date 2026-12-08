@@ -4307,6 +4307,19 @@ static void a_slow_controller_is_counted_as_the_window(void) {
     pair_free(&p);
 }
 
+static void a_peer_close_names_its_reason(void) {
+    char b[192], big[300];
+    qc_peer_why(b, sizeof b, 0, 8, (const uint8_t *)"invalid value", 13);
+    check_str("a_peer_close_names_its_reason", "peer closed with transport code 0x8: invalid value", b);
+    qc_peer_why(b, sizeof b, 1, 0x100, NULL, 0);
+    check_str("a_peer_close_names_its_reason: none given", "peer closed with application code 0x100", b);
+    qc_peer_why(b, sizeof b, 0, 8, (const uint8_t *)"a\nb\x7f" "c\x01", 6);
+    check_str("a_peer_close_names_its_reason: control bytes", "peer closed with transport code 0x8: a?b?c?", b);
+    memset(big, 'x', sizeof big);
+    qc_peer_why(b, sizeof b, 0, 8, (const uint8_t *)big, sizeof big);
+    check("a_peer_close_names_its_reason: cut to the buffer", (long)sizeof b - 1, (long)strlen(b));
+}
+
 int main(void) {
     g_pat = malloc(PAT_N);
     for (size_t i = 0; i < PAT_N; i++) g_pat[i] = pat(i);
@@ -4336,6 +4349,7 @@ int main(void) {
     a_pin_decides_alone();
     chain_and_name_are_checked_without_a_pin();
     an_idle_connection_closes_at_the_idle_limit();
+    a_peer_close_names_its_reason();
     keepalive_can_be_switched_at_run_time();
     keepalive_is_clamped_to_the_idle_and_floored();
     stop_and_reset_reach_the_peer_with_their_codes();

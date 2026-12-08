@@ -1045,6 +1045,13 @@ static void hx_finalmask(const char *p, struct hx *h) {
     }
 }
 
+void hy2_in_finalmask(const char *json, struct hy2_in *in) {
+    struct hx h;
+    memset(&h, 0, sizeof h);
+    hx_finalmask(json, &h);
+    *in = h.in;
+}
+
 static unsigned long hx_version(struct sj *j) {
     char v[16];
     return hx_tok(j, v, sizeof v) ? 0 : hy2_digits(v, strlen(v), 1000000);
