@@ -23,7 +23,7 @@ void ctl_emit_inbounds(long count);
 void ctl_emit_pins_full(void);
 void ctl_emit_no_node(int retry_s);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
-                  size_t keys);
+                  const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);
 
 size_t ctl_json_str(char *out, size_t cap, const char *s);

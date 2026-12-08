@@ -33,9 +33,9 @@ def hkdf_expand_label(secret, label, length):
     return out[:length]
 
 
-def keys(version, dcid):
+def keys(version, dcid, label="client in"):
     initial = hkdf_extract(SALTS[version], dcid)
-    client = hkdf_expand_label(initial, "client in", 32)
+    client = hkdf_expand_label(initial, label, 32)
     p = "quicv2 " if version == V2 else "quic "
     return (hkdf_expand_label(client, p + "key", 16), hkdf_expand_label(client, p + "iv", 12),
             hkdf_expand_label(client, p + "hp", 16))
@@ -70,8 +70,8 @@ def initial_type(version):
     return 1 if version == V2 else 0
 
 
-def seal(version, dcid, scid, token, pn, plain, pad_to=0):
-    key, iv, hp = keys(version, dcid)
+def seal(version, dcid, scid, token, pn, plain, pad_to=0, kdcid=None, label="client in"):
+    key, iv, hp = keys(version, dcid if kdcid is None else kdcid, label)
     first = 0xC0 | initial_type(version) << 4 | 3
     head = bytes([first]) + struct.pack(">I", version) + bytes([len(dcid)]) + dcid + bytes([len(scid)]) + scid
     head += varint(len(token)) + token
@@ -104,6 +104,7 @@ def open_initial(d):
         dcid = d[p + 1:p + 1 + dl]
         p += 1 + dl
         sl = d[p]
+        scid = d[p + 1:p + 1 + sl]
         p += 1 + sl
         tl, p = read_varint(d, p)
         p += tl
@@ -122,7 +123,8 @@ def open_initial(d):
             pn = pn << 8 | hdr[p + i]
         nonce = bytes(a ^ b for a, b in zip(iv, (b"\x00" * 4 + struct.pack(">Q", pn))))
         plain = AESGCM(key).decrypt(nonce, d[p + pnl:p + length], bytes(hdr))
-        return {"version": version, "dcid": dcid, "pn": pn, "plain": plain, "len": p + length}
+        return {"version": version, "dcid": dcid, "scid": scid, "token_len": tl, "pn": pn, "plain": plain,
+                "len": p + length}
     except Exception:
         return None
 
@@ -207,13 +209,22 @@ DCID = bytes.fromhex("5a0e1f7c33a1d2b9")
 SCID = bytes.fromhex("c4d1e2f3a5b6c7d8")
 
 
-def initials(sni, pq=False, size=1200, chunk=1100, dcid=DCID):
+def server_initial(version, odcid, dcid, scid, plain, label="server in"):
+    return seal(version, dcid, scid, b"", 0, plain, 0, odcid, label)
+
+
+def server_hello_plain():
+    sh = b"\x02\x00\x00\x26\x03\x03" + bytes(range(0xA0, 0xC0)) + b"\x00\x13\x01\x00\x00\x00"
+    return b"\x02\x00\x00\x00\x00" + b"\x06\x00" + varint(len(sh)) + sh
+
+
+def initials(sni, pq=False, size=1200, chunk=1100, dcid=DCID, token=b""):
     hs = client_hello(sni, pq)
     out, off, pn = [], 0, 0
     while off < len(hs):
         part = hs[off:off + chunk]
         frame = b"\x06" + varint(off) + varint(len(part)) + part
-        out.append(seal(V1, dcid, SCID, b"", pn, frame, size))
+        out.append(seal(V1, dcid, SCID, token, pn, frame, size))
         off += len(part)
         pn += 1
     return out

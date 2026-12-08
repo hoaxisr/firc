@@ -191,6 +191,37 @@ static bool host_key(const cJSON *root, char *dst)
     return true;
 }
 
+static bool parse_via(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *via = cJSON_GetObjectItemCaseSensitive(root, "via");
+    if (via != NULL) {
+        if (!cJSON_IsString(via) || via->valuestring == NULL)
+            return false;
+        if (strcmp(via->valuestring, "desync") == 0)
+            out->dsy_via = FIRC_DSY_VIA_DESYNC;
+        else if (strcmp(via->valuestring, "fallback") == 0)
+            out->dsy_via = FIRC_DSY_VIA_FALLBACK;
+        else
+            return false;
+    }
+    const cJSON *learning = cJSON_GetObjectItemCaseSensitive(root, "learning");
+    const cJSON *retry = cJSON_GetObjectItemCaseSensitive(root, "retryAt");
+    if ((learning != NULL || retry != NULL) && out->dsy_via != FIRC_DSY_VIA_FALLBACK)
+        return false;
+    if (learning != NULL) {
+        if (!cJSON_IsBool(learning))
+            return false;
+        out->dsy_learning = cJSON_IsTrue(learning);
+    }
+    if (retry != NULL) {
+        uint32_t at = 0;
+        if (!u32_of(retry, &at))
+            return false;
+        out->retry_at = at;
+    }
+    return true;
+}
+
 static bool parse_dsy(const cJSON *root, firc_tev_t *out)
 {
     if (!u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
@@ -223,6 +254,8 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
             return false;
         out->dsy_closed = cJSON_IsTrue(closed);
     }
+    if (!parse_via(root, out))
+        return false;
     out->dsy_id = (int)id;
     out->at = at;
     return true;

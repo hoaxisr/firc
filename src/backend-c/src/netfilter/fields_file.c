@@ -60,9 +60,12 @@ static bool group_owner(const char *s, size_t n) {
     return true;
 }
 
+_Static_assert(sizeof FIRC_MARK_TUNNEL_OWNER == sizeof FIRC_MARK_DFB_OWNER, "");
+
 static bool tunnel_owner(const char *s, size_t n) {
     size_t pl = sizeof(FIRC_MARK_TUNNEL_OWNER) - 1;
-    if (n <= pl || n >= FIRC_FIELDS_OWNER_LEN || memcmp(s, FIRC_MARK_TUNNEL_OWNER, pl) != 0) { return false; }
+    if (n <= pl || n >= FIRC_FIELDS_OWNER_LEN) { return false; }
+    if (memcmp(s, FIRC_MARK_TUNNEL_OWNER, pl) != 0 && memcmp(s, FIRC_MARK_DFB_OWNER, pl) != 0) { return false; }
     for (size_t i = pl; i < n; i++) {
         char c = s[i];
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) {

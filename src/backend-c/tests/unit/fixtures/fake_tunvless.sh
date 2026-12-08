@@ -1,6 +1,7 @@
 #!/bin/sh
 printf '%s\n' "$@" > "${FAKE_ARGV_OUT:-/dev/null}"
 [ -n "${FAKE_STARTS_OUT:-}" ] && printf '%s %s\n' "$3" "$$" >> "$FAKE_STARTS_OUT"
+[ -n "${FAKE_PID_DIR:-}" ] && printf '%s\n' "$$" > "$FAKE_PID_DIR/$3.pid"
 [ "$3" = "${FAKE_STUBBORN_DEV:-}" ] && trap '' TERM
 [ "$1" = "--probe" ] && [ "${FAKE_MODE:-ok}" = ok ] && FAKE_MODE=probe
 case "${FAKE_MODE:-ok}" in
@@ -34,7 +35,7 @@ answer() {
     first=1
     ib=0
     while IFS= read -r l; do
-        case "$l" in 'epoch '* | clear) printf '%s\n' "$l" >> "$IN"; continue ;; esac
+        case "$l" in 'epoch '* | clear | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
         case "$l" in nodes | map | mapall | close | inbounds | wake) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0
@@ -105,7 +106,7 @@ pins)
     answer ;;
 runs)
     k=$(($(wc -l < "$FAKE_STARTS_OUT")))
-    ev=
+    eval "ev=\${FAKE_DEV_$3:-}"
     while [ "$k" -gt 0 ] && [ -z "$ev" ]; do
         eval "ev=\${FAKE_RUN_$k:-}"
         k=$((k - 1))

@@ -22,6 +22,7 @@ export type UplinkOption = {
   hidden?: boolean;
   separator?: boolean;
   expanded?: boolean;
+  missing?: boolean;
   toggle?: () => void;
 };
 
@@ -201,6 +202,39 @@ export function uplinkOptions(
   return options;
 }
 
+export function fallbackOptions(
+  self: Tunnel,
+  tunnels: Tunnel[],
+  ifaces: IfaceItem[],
+  t: T,
+): UplinkOption[] {
+  const options: UplinkOption[] = [{ value: "", label: t("None") }];
+  for (const other of tunnels) {
+    if (other.id === self.id || other.desync) continue;
+    options.push({ value: other.id, label: other.device || other.id });
+  }
+  const usable = ifaces.filter(
+    (i) =>
+      !isSynthetic(i.id) &&
+      !isTunnelDevice(i.id, tunnels) &&
+      !(self.uplink.kind === "iface" && self.uplink.ref === i.id),
+  );
+  for (const i of usable) {
+    const { title, sub } = ifaceTitle(i);
+    options.push({ value: `iface:${i.id}`, label: title, description: sub, mono: true });
+  }
+  const saved = self.desyncFallback;
+  if (saved && !options.some((o) => o.value === saved)) {
+    options.push({
+      value: saved,
+      label: saved.replace(/^iface:/, ""),
+      missing: true,
+      tag: t("not on the router"),
+    });
+  }
+  return options;
+}
+
 const RUN_FIELDS = [
   "device",
   "enable",
@@ -214,7 +248,10 @@ const RUN_FIELDS = [
 ] as const;
 
 function runShape(tunnel: Tunnel): string {
-  return JSON.stringify(RUN_FIELDS.map((field) => tunnel[field]));
+  return JSON.stringify([
+    ...RUN_FIELDS.map((field) => tunnel[field]),
+    Boolean(tunnel.desyncFallback),
+  ]);
 }
 
 export function restartingDevices(before: Tunnel[], after: Tunnel[]): string[] {

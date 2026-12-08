@@ -1649,6 +1649,7 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);
     if (sr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : SEND_FATAL;
+    if (sr == SEND_REDIAL_TAKEN) return conn_redial(c) == 0 ? SEND_REDIAL_TAKEN : SEND_FATAL;
     if (sr == SEND_OK) c->sent_any = 1;
     int next;
     if (sr == SEND_OK) {
@@ -4161,7 +4162,7 @@ static int loop_turn(struct loop *L, int max_ms) {
          * EPOLLOUT on a writable descriptor would wake the loop on every turn for nothing. */
         if (c->ack_hold && !c->ack_due) c->ack_hold = 0;
         unsigned arm = (want ? ARM_IN : 0u) | (c->ack_hold || c->fm_wait == 2 ? ARM_OUT : 0u);
-        if (!c->mux && arm != c->armed) {
+        if (!c->mux && c->fd >= 0 && arm != c->armed) {
             struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) |
                                                (arm & ARM_OUT ? EPOLLOUT : 0u),
                                      .data = { .u32 = (uint32_t)(c - g_conns) } };

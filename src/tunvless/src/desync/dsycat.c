@@ -68,3 +68,14 @@ const char *dsycat_dial_reason(int err) {
         return NULL;
     }
 }
+
+void dsycat_front(struct dsy_cat *c, uint8_t id) {
+    int at = 0;
+    while (at < c->n && c->order[at] != id) at++;
+    if (at == c->n) {
+        if (c->n < DSY_MEM_MAX) c->n++;
+        at = c->n - 1;
+    }
+    memmove(c->order + 1, c->order, (size_t)at);
+    c->order[0] = id;
+}

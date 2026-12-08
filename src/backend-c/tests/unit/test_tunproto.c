@@ -518,6 +518,67 @@ TEST parse_dsy_reads_proto_and_closed(void)
     PASS();
 }
 
+TEST parse_dsy_reads_via_learning_retry_at(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"via\":\"desync\",\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_VIA_DESYNC, e.dsy_via);
+    ASSERT_FALSE(e.dsy_learning);
+    ASSERT_EQ(0, e.retry_at);
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
+    ASSERT(e.dsy_learning);
+    ASSERT_EQ(0, e.retry_at);
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,"
+              "\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
+    ASSERT_FALSE(e.dsy_learning);
+    ASSERT_EQ(4294967295LL, e.retry_at);
+    ASSERT(e.dsy_closed);
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":false,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
+    ASSERT_FALSE(e.dsy_learning);
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_VIA_NONE, e.dsy_via);
+    static const char *const bad[] = {
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"wan\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"Desync\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":null,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":\"true\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":-1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":4294967296,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":1.5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":\"9\",\"keys\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        e = parse(bad[i]);
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, e.kind, "%d");
+    }
+    PASS();
+}
+
+TEST parse_dsy_refuses_learning_without_fallback(void)
+{
+    static const char *const bad[] = {
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"learning\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"retryAt\":9,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"learning\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"retryAt\":9,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"learning\":false,\"keys\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        firc_tev_t e = parse(bad[i]);
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, e.kind, "%d");
+    }
+    PASS();
+}
+
 TEST parse_dsy_defaults_tcp_open(void)
 {
     firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"t.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
@@ -778,6 +839,8 @@ int main(int argc, char **argv)
     RUN_TEST(tunproto_parses_dsy_reset);
     RUN_TEST(parse_dsy_reads_proto_and_closed);
     RUN_TEST(parse_dsy_defaults_tcp_open);
+    RUN_TEST(parse_dsy_reads_via_learning_retry_at);
+    RUN_TEST(parse_dsy_refuses_learning_without_fallback);
     RUN_TEST(tunproto_rejects_bad_dsy);
     RUN_TEST(each_tag_gives_its_level_and_is_cut);
     RUN_TEST(anything_but_a_whole_tag_is_info_and_kept);

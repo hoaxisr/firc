@@ -393,6 +393,19 @@ describe("which tunnels a save restarts", () => {
     assert.deepStrictEqual(restartingDevices(base(), on), ["tunvless0"]);
     assert.deepStrictEqual(restartingDevices(on, base()), ["tunvless0"]);
   });
+
+  it("names no restart for a fallback moved from one target to another", () => {
+    const before = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:PPPoE0" })];
+    const after = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:Wireguard0" })];
+    assert.deepStrictEqual(restartingDevices(before, after), []);
+  });
+
+  it("names a restart for a fallback set or unset", () => {
+    const none = [tn("a", "tunvless0", { desync: true, desyncFallback: "" })];
+    const set = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:PPPoE0" })];
+    assert.deepStrictEqual(restartingDevices(none, set), ["tunvless0"]);
+    assert.deepStrictEqual(restartingDevices(set, none), ["tunvless0"]);
+  });
 });
 
 describe("device names", () => {

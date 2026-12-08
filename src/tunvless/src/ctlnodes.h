@@ -13,6 +13,7 @@ struct ctln_hooks {
     int (*wake)(const int *idx, size_t n);
     void (*epoch)(const char *token);
     void (*clear)(void);
+    void (*fallback)(int up);
 };
 
 int ctln_start(const struct ctln_hooks *h);

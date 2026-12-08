@@ -15,9 +15,15 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
-static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, 12); }
-static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, 1); }
-static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, 1); }
+static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, NULL, false, 0, 12); }
+static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, NULL, false, 0, 1); }
+static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, NULL, false, 0, 1); }
+static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, false, NULL, true, 1700001800, 12); }
+static void dsy_via_desync(void) { ctl_emit_dsy("a.example", 7, 3, 1, 9, false, false, "desync", true, 1700001800, 2); }
+static void dsy_via_learning(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", true, 1700001800, 2); }
+static void dsy_via_retry(void) { ctl_emit_dsy("a.example", 3, 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
+static void dsy_via_plain(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", false, 0, 2); }
+static void dsy_via_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
 static void check_ok(void) { ctl_emit_check("A", 4, 1, 120, 340, ""); }
 static void check_fail(void) { ctl_emit_check("A\"q", 5, 0, -1, -1, "timed out"); }
 static void check_note(void) { ctl_emit_check("B", 0, 1, 7, -1, "u failed (x), 1.1.1.1 answered"); }
@@ -120,6 +126,24 @@ int main(void) {
     check_str("dsy closed quic row says closed",
               "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_closed), ev));
+    check_str("dsy_line_without_via_is_unchanged",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              (capture(ev, sizeof ev, dsy_novia_learning), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: desync carries neither",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":9,\"via\":\"desync\",\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_desync), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: learning wins over retryAt",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_learning), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: retryAt",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":3,\"wins\":0,\"losses\":46,\"at\":9,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_retry), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: fallback alone",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_plain), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_closed), ev));
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
     check_str("check ok has timings and no why",

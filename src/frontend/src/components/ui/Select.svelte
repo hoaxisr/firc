@@ -32,6 +32,7 @@
     onValueChange?: (v: string) => void;
     onItemPointerUp?: (v: string) => void;
     ariaLabel?: string;
+    describedby?: string;
     disabled?: boolean;
     showSelectedDescription?: boolean;
     lead?: Snippet<[Option]>;
@@ -49,6 +50,7 @@
     onValueChange,
     onItemPointerUp,
     ariaLabel = "Select",
+    describedby,
     disabled = false,
     showSelectedDescription = true,
     lead,
@@ -151,7 +153,7 @@
     bind:value={selected}
     {disabled}
   >
-    <Select.Trigger aria-label={ariaLabel}>
+    <Select.Trigger aria-label={ariaLabel} aria-describedby={describedby}>
       <div class="selected" class:has-description={selected_description}>
         <div class="selected-text">
           <div class="selected-value">

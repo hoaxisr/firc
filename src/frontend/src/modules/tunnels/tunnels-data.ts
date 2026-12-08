@@ -44,6 +44,7 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     silence: raw.silence ?? 20,
     failback: raw.failback ?? true,
     desync: raw.desync ?? false,
+    ...(raw.desyncFallback ? { desyncFallback: raw.desyncFallback } : {}),
     filter: raw.filter ?? "",
     order: [...(raw.order ?? [])],
     exclude: [...(raw.exclude ?? [])],

@@ -3,7 +3,7 @@ import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
 import { rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
-import { uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
+import { fallbackOptions, uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
 installSvelteRunesMocks();
@@ -299,5 +299,95 @@ describe("the desync memory in the store", () => {
     assert.strictEqual(store.data.length, 1);
     assert.strictEqual(store.data[0].desync, true);
     assert.strictEqual(store.dirty, true);
+  });
+});
+
+describe("the desync fallback", () => {
+  const base = (id: string, device: string, extra: Record<string, unknown> = {}) =>
+    normalizeTunnel({ id, device, ...extra });
+  const iface = (id: string, role = "wan") => ({ id, role }) as any;
+
+  it("fallback_options_exclude_self_desync_devices_and_uplink", () => {
+    const self = base("d", "tunvless0", {
+      desync: true,
+      uplink: { kind: "iface", ref: "ppp0" },
+    });
+    const other = base("e", "tunvless1", { desync: true });
+    const plain = base("v", "tunvless2");
+    const off = base("w", "tunvless3", { enable: false });
+    const ifaces = [
+      iface("ppp0"),
+      iface("eth3"),
+      iface("tunvless2", "tunnel"),
+      iface("blackhole", "other"),
+      iface("br0", "lan"),
+    ];
+    const values = fallbackOptions(self, [self, other, plain, off], ifaces, t).map((o) => o.value);
+    assert.deepStrictEqual(values, ["", "v", "w", "iface:eth3", "iface:br0"]);
+    assert.strictEqual(fallbackOptions(self, [self], [], t)[0].label, "None");
+  });
+
+  it("fallback_options_keep_a_saved_missing_target", () => {
+    const gone = base("d", "tunvless0", { desync: true, desyncFallback: "old" });
+    const values = fallbackOptions(gone, [gone], [], t).map((o) => o.value);
+    assert.deepStrictEqual(values, ["", "old"]);
+    const missing = fallbackOptions(gone, [gone], [], t).find((o) => o.value === "old");
+    assert.strictEqual(missing?.missing, true);
+    assert.strictEqual(missing?.tag, "not on the router");
+    assert.ok(!fallbackOptions(gone, [gone], [], t)[0].missing);
+    const ifc = base("d", "tunvless0", { desync: true, desyncFallback: "iface:eth9" });
+    const kept = fallbackOptions(ifc, [ifc], [iface("eth3")], t).map((o) => o.value);
+    assert.deepStrictEqual(kept, ["", "iface:eth3", "iface:eth9"]);
+    const here = base("d", "tunvless0", { desync: true, desyncFallback: "v" });
+    const v = base("v", "tunvless1");
+    const once = fallbackOptions(here, [here, v], [], t).filter((o) => o.value === "v");
+    assert.strictEqual(once.length, 1);
+  });
+
+  it("row_verdict_fallback_learning_and_no_strategy", () => {
+    const row = (extra: Record<string, unknown>) => ({
+      key: "a.example",
+      id: 0,
+      wins: 0,
+      losses: 0,
+      at: 1,
+      proto: "tcp" as const,
+      closed: false,
+      ...extra,
+    });
+    assert.strictEqual(
+      rowVerdict(row({ via: "fallback", learning: true }), t),
+      "learning, via fallback",
+    );
+    assert.strictEqual(
+      rowVerdict(row({ via: "fallback", learning: false, retryAt: 1790000000 }), t),
+      "no strategy",
+    );
+    assert.strictEqual(rowVerdict(row({ via: "desync", id: 7, wins: 2 }), t), "Golden #7");
+    assert.strictEqual(rowVerdict(row({ id: 7, wins: 2 }), t), "Golden #7");
+    assert.strictEqual(rowVerdict(row({ wins: 0 }), t), "did not open");
+  });
+
+  it("ru_has_every_new_string", () => {
+    for (const key of [
+      "None",
+      "Fallback",
+      "Where flows go when no strategy opens them",
+      "Fallback: {target} — up",
+      "Fallback: {target} — down",
+      "learning, via fallback",
+      "no strategy",
+    ]) {
+      assert.ok((ru as Record<string, string>)[key], key);
+    }
+  });
+
+  it("normalizeTunnel keeps a fallback and adds none when there is none", () => {
+    assert.strictEqual(
+      normalizeTunnel({ id: "d", device: "tunvless0", desync: true, desyncFallback: "v" })
+        .desyncFallback,
+      "v",
+    );
+    assert.ok(!("desyncFallback" in normalizeTunnel({ id: "d", device: "tunvless0" })));
   });
 });

@@ -233,6 +233,7 @@ export type Tunnel = {
   silence: number;
   failback: boolean;
   desync: boolean;
+  desyncFallback?: string;
   filter: string;
   order: string[];
   exclude: string[];
@@ -250,6 +251,9 @@ export type DesyncKey = {
   at: number;
   proto: "tcp" | "quic";
   closed: boolean;
+  via?: "desync" | "fallback";
+  learning?: boolean;
+  retryAt?: number;
 };
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };
@@ -336,6 +340,7 @@ export type TunnelState = {
   txBps: number;
   inbounds: TunnelInboundState[];
   desyncKeys?: number;
+  fallback?: { target: string; up: boolean };
   why?: string;
   router?: TunnelRouter;
 };

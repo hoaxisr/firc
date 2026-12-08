@@ -204,14 +204,21 @@ void ctl_emit_no_node(int retry_s) {
 }
 
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
-                  size_t keys) {
-    char k[300], l[512];
+                  const char *via, bool learning, uint64_t retry_at, size_t keys) {
+    char k[300], l[600], v[64] = "";
     if (!ctl_json_str(k, sizeof k, host)) return;
+    bool fb = via && strcmp(via, "fallback") == 0;
+    if (fb && learning)
+        snprintf(v, sizeof v, ",\"via\":\"fallback\",\"learning\":true");
+    else if (fb && retry_at)
+        snprintf(v, sizeof v, ",\"via\":\"fallback\",\"retryAt\":%" PRIu64, retry_at);
+    else if (via)
+        snprintf(v, sizeof v, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
     int n = snprintf(l, sizeof l,
                      "{\"type\":\"dsy\",\"key\":%s,\"id\":%u,\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
-                     ",\"at\":%" PRIu64 "%s%s,\"keys\":%zu}\n",
+                     ",\"at\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
                      k, id, wins, losses, at, quic ? ",\"proto\":\"quic\"" : "",
-                     quic && closed ? ",\"closed\":true" : "", keys);
+                     quic && closed ? ",\"closed\":true" : "", v, keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 

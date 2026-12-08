@@ -2042,6 +2042,10 @@ definitions:
         description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; tunvless<N> only, never an uplink'
         example: false
         type: boolean
+      desyncFallback:
+        description: 'Only on a desync tunnel; absent or empty for none. The id of an ordinary tunnel, or iface:<name> of a non-tunnel interface (not a firc tunnel device and not the tunnel''s own uplink), that carries the flows desync cannot open. A tunnel named here cannot be deleted while the desync tunnel names it'
+        example: v
+        type: string
       device:
         description: 'tunvless<N> with N 0..99, or opkgtun<N> with N 0..16 (the router''s limit for OpkgTun); N
           unique across both prefixes. An opkgtun<N> tunnel runs on the router''s own OpkgTun<N> interface, which
@@ -2282,6 +2286,16 @@ definitions:
         description: 'The tunnel is switched on; a switch of its OpkgTun made in the router changes it'
         example: true
         type: boolean
+      fallback:
+        description: 'Desync tunnels with a desyncFallback only: target is the desyncFallback, up says the fallback carries flows now'
+        properties:
+          target:
+            example: v
+            type: string
+          up:
+            example: true
+            type: boolean
+        type: object
       groups:
         description: 'Names of the groups routed through the device'
         items:
@@ -2621,6 +2635,10 @@ definitions:
       key:
         example: example.org
         type: string
+      learning:
+        description: 'Only with via: the learner is trying strategies for the name now or has it queued'
+        example: false
+        type: boolean
       losses:
         example: 1
         type: integer
@@ -2629,6 +2647,17 @@ definitions:
         - tcp
         - quic
         example: tcp
+        type: string
+      retryAt:
+        description: 'Only with via: Unix seconds when the learner may try the name again after finding no strategy; 0 when it does not wait'
+        example: 0
+        type: integer
+      via:
+        description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback'
+        enum:
+        - desync
+        - fallback
+        example: desync
         type: string
       wins:
         description: '0 when no strategy has worked for the name yet'
@@ -4640,7 +4669,7 @@ paths:
       - tunnels
   /api/v1/tunnels/{id}/desync:
     get:
-      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win) after the rest; an empty list while the tunnel has no process'
+      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process'
       parameters:
       - description: 'Tunnel ID'
         in: path

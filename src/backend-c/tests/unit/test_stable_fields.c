@@ -155,6 +155,25 @@ TEST a_tunnel_entry_is_seeded_unflushed_and_no_group_takes_it(void) {
     PASS();
 }
 
+TEST a_dfb_entry_is_seeded_unflushed(void) {
+    fx_t f;
+    ASSERT(up(&f, "0000000a", true));
+    const uint8_t s1[4] = {192, 168, 1, 10}, d1[4] = {10, 1, 2, 3};
+    fake_ct_add(f.ctk, AF_INET, s1, d1, d1, 0x40010000u);
+    firc_fields_entry_t map[1] = {{"dfb:a", 1}};
+    size_t n = 1;
+
+    firc_stable_fields_adoption_t r = firc_stable_fields_adopt(f.rtnl, f.ct, &f.cfg, true, map, &n);
+    ASSERT_EQ_FMT((size_t)0, r.freed, "%zu");
+    ASSERT_EQ_FMT((size_t)1, r.tunnels, "%zu");
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT_STR_EQ("dfb:a", map[0].owner);
+    ASSERT_EQ_FMT((size_t)0, fake_ct_deletes(f.ctk), "%zu");
+    ASSERT_EQ_FMT(1u, alloc(&f, "dfb:a"), "%u");
+    down(&f);
+    PASS();
+}
+
 /* Catches: a disabled group treated as gone, its flows flushed and its field given away. */
 TEST a_disabled_group_s_entry_is_seeded_not_flushed(void) {
     fx_t f;
@@ -335,6 +354,7 @@ int main(int argc, char **argv) {
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_gone_owner_s_flows_are_flushed_and_its_field_is_free);
     RUN_TEST(a_tunnel_entry_is_seeded_unflushed_and_no_group_takes_it);
+    RUN_TEST(a_dfb_entry_is_seeded_unflushed);
     RUN_TEST(a_dns_group_s_entry_is_freed_at_the_start);
     RUN_TEST(a_disabled_group_s_entry_is_seeded_not_flushed);
     RUN_TEST(without_conntrack_a_dead_entry_is_still_dropped);

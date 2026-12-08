@@ -55,7 +55,8 @@ typedef void (*firc_tun_event_fn)(const firc_tun_state_t *st, const firc_tev_t *
 firc_tunsup_t *firc_tunsup_new(firc_loop_t *loop, const char *binary, firc_tun_event_fn on_event, void *ud);
 
 /* Starts, restarts and stops children to match want; marks[i] is the socket mark of want->t[i], 0 for none. */
-firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const uint32_t *marks);
+firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const uint32_t *marks,
+                            const uint32_t *dfb_marks);
 
 /* Copies up to cap states of the configured tunnels; returns how many there are. */
 size_t firc_tunsup_states(const firc_tunsup_t *s, firc_tun_state_t *out, size_t cap);
@@ -96,7 +97,8 @@ typedef enum {
     FIRC_TUN_CMD_INBOUNDS,
     FIRC_TUN_CMD_WAKE,
     FIRC_TUN_CMD_EPOCH,
-    FIRC_TUN_CMD_CLEAR
+    FIRC_TUN_CMD_CLEAR,
+    FIRC_TUN_CMD_FALLBACK
 } firc_tun_cmd_t;
 
 /* Queues text for tunnel id's ready child, written at once when nothing is pending; expect holds the ack
@@ -115,6 +117,8 @@ bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id);
 
 /* True while a child of tunnel id started with mark is not reaped, retired tunnels included. */
 bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark);
+
+bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark);
 
 /* Restarts the child of tunnel id even when nothing changed; FIRC_ERR_NOENT unknown, FIRC_ERR_STATE disabled. */
 firc_err_t firc_tunsup_restart(firc_tunsup_t *s, const char *id);
@@ -143,6 +147,9 @@ typedef struct {
     int64_t at;
     bool quic;
     bool closed;
+    uint8_t via;
+    bool learning;
+    int64_t retry_at;
 } firc_dsy_entry_t;
 
 size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,

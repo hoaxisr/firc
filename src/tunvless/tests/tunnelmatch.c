@@ -7630,6 +7630,108 @@ static void t_server_first_send_at_a_redial_stops_the_deadlines(void) {
     dev_drain(NULL);
 }
 
+static int g_df_connects;
+static size_t g_df_seen;
+
+static int df_connect(const void *ctx, void *sess, int t) {
+    struct fsess *s = sess;
+    if (!__atomic_load_n(&g_tk_fired, __ATOMIC_ACQUIRE)) {
+        s->fd = -1;
+        __atomic_add_fetch(&g_df_connects, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    __atomic_store_n(&g_df_seen, g_tk_n, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_df_connects, 1, __ATOMIC_SEQ_CST);
+    return rd_connect(ctx, sess, t);
+}
+
+static int df_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d,
+                   size_t n) {
+    struct fsess *s = sess;
+    if (s->fd >= 0 || !n) return tk_send(ctx, sess, k, udp, d, n);
+    tk_send(ctx, sess, k, udp, d, n);
+    if (g_tk_n < 100) return SEND_OK;
+    __atomic_store_n(&g_tk_fired, 1, __ATOMIC_RELEASE);
+    return SEND_REDIAL_TAKEN;
+}
+
+static const struct dialer_ops df_ops = {
+    .name = "deferred", .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = df_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = df_send, .dgram_frame = f_dgram_frame, .read = f_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host,
+};
+static struct dialer g_df_dl = { .ops = &df_ops, .ctx = &g_fn[0], .silence_s = 20 };
+
+static void df_arm(void) {
+    tk_arm(0);
+    g_df_connects = 0;
+    g_df_seen = 0;
+    stack_setup(&g_df_dl);
+}
+
+static int df_epctl_bad(void) {
+    int bad = 0;
+    for (int i = 0; i < g_epctl_n; i++) bad += g_epctl[i].fd < 0;
+    return bad;
+}
+
+static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
+    const uint16_t sport = 50070;
+    const uint32_t dst = 0x0a0a0a2au;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    df_arm();
+    struct conn *c = pm_open(sport, dst);
+    struct loop L;
+    if (!c || loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "deferred: fixture connection did not open");
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    g_epctl_n = 0;
+    __atomic_store_n(&g_epctl_on, 1, __ATOMIC_RELEASE);
+    loop_turn(&L, 0);
+    loop_turn(&L, 0);
+    int deferred = c->fd < 0 && !c->pending && g_df_connects == 1;
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 60);
+    loop_turn(&L, 0);
+    int held = !c->pending && g_tk_n == 60 && !g_tk_fired;
+    pm_send(sport, dst, 1061, 2, TCP_ACK | TCP_PSH, msg + 60, 40);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 100;
+    pm_send(sport, dst, 1101, 2, TCP_ACK | TCP_PSH, msg + 100, 50);
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    dev_drain(&last);
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, TCP_ACK | TCP_PSH, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    for (int i = 0; i < 5; i++) loop_turn(&L, 0);
+    flush_acks(&g_tun);
+    struct flow_key fin;
+    memset(&fin, 0, sizeof fin);
+    dev_drain(&fin);
+    __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
+    int bad = df_epctl_bad();
+    struct flow_key k = pm_key(sport, dst);
+    check(deferred && held && redialed && ready && conn_find(&k) == c && !c->pending && c->fd >= 0 &&
+              g_df_connects == 2 && g_df_seen == 100 && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) &&
+              (fin.ack == 1151 || last.ack == 1151) && !(last.tcp_flags & TCP_RST) && !(fin.tcp_flags & TCP_RST) &&
+              bad == 0,
+          "a deferred session takes the hello before its socket: ACKed, one redial, its connect sees 100 bytes once");
+    if (bad || g_tk_n != 150 || g_df_seen != 100)
+        fprintf(stderr, "  epoll_ctl on fd -1: %d, dialer bytes %zu, seen at connect %zu, connects %d\n", bad, g_tk_n,
+                g_df_seen, g_df_connects);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    loop_close(&L);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
 static int stack_part(void) {
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < FN_N; i++) {
@@ -7668,6 +7770,7 @@ static int stack_part(void) {
     t_server_first_send_at_a_redial_stops_the_deadlines();
     t_a_taken_redial_stops_the_gathered_pieces();
     t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow();
+    t_a_deferred_session_takes_bytes_before_its_socket();
     mss_part();
     pool_part();
     return 0;
@@ -8324,6 +8427,43 @@ static void t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket(void
               g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
           "a socket: a redial asked right after the dialer took X keeps the client, 150 bytes once");
     if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
+}
+
+static void t_a_deferred_sock_session_takes_bytes_before_its_socket(void) {
+    k_reset();
+    df_arm();
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    g_epctl_n = 0;
+    __atomic_store_n(&g_epctl_on, 1, __ATOMIC_RELEASE);
+    int fd = k_dial(ip4(93, 184, 216, 42), 443, 1);
+    struct conn *c = NULL;
+    for (int i = 0; fd >= 0 && i < 200 && !c; i++) {
+        loop_turn(&g_L, 10);
+        struct conn *x = k_conn_of(fd);
+        if (x && !x->pending) c = x;
+    }
+    spin(3);
+    int deferred = c && c->fd < 0 && g_df_connects == 1;
+    int sent = c && send(fd, msg, 60, MSG_NOSIGNAL) == 60;
+    for (int i = 0; sent && i < 200 && g_tk_n < 60; i++) loop_turn(&g_L, 10);
+    int held = sent && g_tk_n == 60 && !g_tk_fired && !c->pending;
+    sent = held && send(fd, msg + 60, 40, MSG_NOSIGNAL) == 40;
+    for (int i = 0; sent && i < 200 && !g_tk_fired; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_fired && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    for (int i = 0; sent && i < 300 && !(g_tk_n == 150 && !c->pending); i++) loop_turn(&g_L, 10);
+    spin(5);
+    __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
+    int bad = df_epctl_bad();
+    check(deferred && held && sent && g_df_connects == 2 && g_df_seen == 100 && k_conn_of(fd) == c && !c->pending &&
+              c->fd >= 0 && k_seen(fd) == 'W' && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && bad == 0,
+          "a deferred socket session takes the hello before its socket: one redial, its connect sees 100 bytes once");
+    if (bad || g_tk_n != 150 || g_df_seen != 100)
+        fprintf(stderr, "  epoll_ctl on fd -1: %d, dialer bytes %zu, seen at connect %zu, connects %d\n", bad, g_tk_n,
+                g_df_seen, g_df_connects);
     if (fd >= 0) close(fd);
     k_reset();
     stack_setup(&g_dial);
@@ -11592,6 +11732,7 @@ static void sock_part(void) {
     t_k_evict();
     t_k_half_close();
     t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket();
+    t_a_deferred_sock_session_takes_bytes_before_its_socket();
     t_k_ask_once(&a, &b);
     t_k_answer(a, b);
     t_k_dash();

@@ -1530,6 +1530,480 @@ static void longest_quic_key_fits(void) {
     unlink(tpath);
 }
 
+static void learn(struct dsy_mem *m, const char *sni, int id, int ok, uint64_t t) {
+    dsymem_record_learn(m, DSY_TCP, sni, (uint8_t)id, ok, 0, ok ? "ok" : "silent", t, 0);
+}
+
+static int span(uint8_t *w, int n, int lo, int hi, uint64_t skip) {
+    for (int id = lo; id <= hi; id++)
+        if (!(skip >> id & 1)) w[n++] = (uint8_t)id;
+    return n;
+}
+
+static void check_sweep(const char *what, struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
+                        const uint8_t *want, int nw, uint64_t now) {
+    uint8_t got[DSY_MEM_MAX];
+    memset(got, 0xff, sizeof got);
+    int n = dsymem_sweep(m, p, sni, ncat, got, DSY_MEM_MAX, now);
+    int eq = n == nw && memcmp(want, got, (size_t)nw) == 0;
+    check(what, 1, eq);
+    if (eq) return;
+    printf("     want(%d):", nw);
+    for (int i = 0; i < nw; i++) printf(" %d", want[i]);
+    printf("\n     got(%d): ", n);
+    for (int i = 0; i < n && i < DSY_MEM_MAX; i++) printf(" %d", got[i]);
+    printf("\n");
+}
+
+static void learned_is_the_last_verdict_win(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t id = 99;
+    check("fresh name not learned", 0, dsymem_learned(m, DSY_TCP, "a.com", 10, &id));
+    feed(m, "a.com", 7, 1, 0, 10);
+    check("a win learns", 1, dsymem_learned(m, DSY_TCP, "a.com", 10, &id));
+    check("learned id 7", 7, id);
+    feed(m, "a.com", 3, 0, 0, 11);
+    id = 99;
+    check("another id's loss keeps it", 1, dsymem_learned(m, DSY_TCP, "a.com", 11, &id));
+    check("still id 7", 7, id);
+    feed(m, "a.com", 7, 0, 0, 12);
+    check("its loss unlearns", 0, dsymem_learned(m, DSY_TCP, "a.com", 12, &id));
+    feed(m, "a.com", 7, 1, 0, 13);
+    id = 99;
+    check("a new win learns again", 1, dsymem_learned(m, DSY_TCP, "a.com", 13, &id));
+    check("id 7 again", 7, id);
+    check("tcp win is not quic", 0, dsymem_learned(m, DSY_QUIC, "a.com", 13, &id));
+    dsymem_free(m);
+}
+
+static void learned_ignores_seed_reason_and_expired_entries(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "r1");
+    uint8_t id = 99;
+    dsymem_record(m, DSY_TCP, "s.com", 4, 1, 0, "seed", 10);
+    check("a seed win is not learned", 0, dsymem_learned(m, DSY_TCP, "s.com", 10, &id));
+    dsymem_record(m, DSY_TCP, "e.com", 4, 1, 0, "ok", 100);
+    check("learned at the TTL", 1, dsymem_learned(m, DSY_TCP, "e.com", 100 + DSYMEM_TTL_S, &id));
+    check("id 4", 4, id);
+    check("expired past the TTL", 0, dsymem_learned(m, DSY_TCP, "e.com", 101 + DSYMEM_TTL_S, &id));
+    dsymem_epoch_token(m, "r2");
+    check("another route not learned", 0, dsymem_learned(m, DSY_TCP, "e.com", 100, &id));
+    dsymem_free(m);
+}
+
+static void learned_picks_best_score_lower_id_on_tie(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t id = 99;
+    feed(m, "b.com", 9, 1, 0, 10);
+    feed(m, "b.com", 4, 1, 0, 10);
+    check("tie learned", 1, dsymem_learned(m, DSY_TCP, "b.com", 10, &id));
+    check("tie goes to the lower id", 4, id);
+    feed(m, "b.com", 12, 1, 0, 11);
+    feed(m, "b.com", 12, 1, 0, 11);
+    dsymem_learned(m, DSY_TCP, "b.com", 11, &id);
+    check("better score wins", 12, id);
+    for (int i = 0; i < 9; i++) feed(m, "b.com", 20, 1, 0, 12);
+    feed(m, "b.com", 20, 0, 0, 12);
+    dsymem_learned(m, DSY_TCP, "b.com", 12, &id);
+    check("a higher score whose last verdict lost is not learned", 12, id);
+    feed(m, "c.com", 5, 1, 300, 10);
+    feed(m, "c.com", 8, 1, 100, 10);
+    dsymem_learned(m, DSY_TCP, "c.com", 10, &id);
+    check("latency breaks the tie", 8, id);
+    dsymem_free(m);
+}
+
+static void sweep_of_a_new_name_starts_with_plain_then_rank(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 40; i++) {
+        snprintf(sni, sizeof sni, "www.h%d.com", i);
+        feed(m, sni, 23, 1, 0, 10);
+    }
+    feed(m, "w.com", 5, 1, 0, 10);
+    feed(m, "w.com", 5, 0, 0, 11);
+    feed(m, "w.com", 5, 0, 0, 11);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 0;
+    want[n++] = 23;
+    n = span(want, n, 1, 45, 1ull << 5 | 1ull << 23);
+    want[n++] = 5;
+    check_sweep("new name: plain, global winner, untried, global loser", m, DSY_TCP, "new.com", 45, want, n, 11);
+    n = span(want, 0, 0, 10, 1ull << 5);
+    want[n++] = 5;
+    check_sweep("ncat 10 keeps ids 0..10", m, DSY_TCP, "new.com", 10, want, n, 11);
+    dsymem_free(m);
+}
+
+static void sweep_one_live_loss_keeps_last_loser_first(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    learn(m, "s.com", 6, 1, 10);
+    learn(m, "s.com", 9, 1, 10);
+    feed(m, "s.com", 6, 0, 0, 11);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 6;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("last loser 6 before 9", m, DSY_TCP, "s.com", 45, want, n, 11);
+    feed(m, "s.com", 6, 0, 0, 12);
+    check_sweep("a loss after a loss does not run on", m, DSY_TCP, "s.com", 45, want, n, 12);
+    dsymem_free(m);
+}
+
+static void sweep_two_live_losses_send_the_id_to_lost_tier(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    learn(m, "d.com", 9, 1, 10);
+    learn(m, "d.com", 6, 1, 10);
+    feed(m, "d.com", 6, 0, 0, 11);
+    learn(m, "d.com", 6, 1, 12);
+    feed(m, "d.com", 6, 0, 0, 13);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    want[n++] = 6;
+    check_sweep("6 after every untried id", m, DSY_TCP, "d.com", 45, want, n, 13);
+    dsymem_free(m);
+}
+
+static void live_win_resets_the_loser_run(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    learn(m, "d.com", 9, 1, 10);
+    learn(m, "d.com", 9, 1, 10);
+    learn(m, "d.com", 6, 1, 10);
+    feed(m, "d.com", 6, 0, 0, 11);
+    feed(m, "d.com", 6, 1, 0, 12);
+    feed(m, "d.com", 6, 0, 0, 13);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 6;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("a live win between losses keeps 6 first", m, DSY_TCP, "d.com", 45, want, n, 13);
+    dsymem_free(m);
+}
+
+static void sweep_skips_plain_first_when_the_host_lost_it_and_never_won(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "p.com", 0, 0, 0, 10);
+    uint8_t want[DSY_MEM_MAX];
+    int n = span(want, 0, 1, 45, 0);
+    want[n++] = 0;
+    check_sweep("plain lost, never won: last", m, DSY_TCP, "p.com", 45, want, n, 10);
+    feed(m, "q.com", 0, 1, 0, 10);
+    feed(m, "q.com", 0, 0, 0, 11);
+    n = span(want, 0, 0, 45, 0);
+    check_sweep("plain won once: first", m, DSY_TCP, "q.com", 45, want, n, 11);
+    learn(m, "r.com", 0, 1, 10);
+    feed(m, "r.com", 0, 0, 0, 11);
+    learn(m, "r.com", 0, 1, 12);
+    feed(m, "r.com", 0, 0, 0, 13);
+    n = span(want, 0, 1, 45, 0);
+    want[n++] = 0;
+    check_sweep("plain lost two live flows: last", m, DSY_TCP, "r.com", 45, want, n, 13);
+    dsymem_free(m);
+}
+
+static void sweep_keeps_losers_last_not_excluded(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "k.com", 0, 0, 0, 10);
+    feed(m, "k.com", 2, 0, 0, 10);
+    feed(m, "k.com", 2, 0, 0, 10);
+    feed(m, "k.com", 5, 0, 0, 10);
+    uint8_t want[DSY_MEM_MAX];
+    int n = span(want, 0, 1, 45, 1ull << 2 | 1ull << 5);
+    want[n++] = 0;
+    want[n++] = 5;
+    want[n++] = 2;
+    check_sweep("losers last by host score", m, DSY_TCP, "k.com", 45, want, n, 10);
+    dsymem_free(m);
+}
+
+static void sweep_quic_has_25_ids(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    char sni[64];
+    for (int i = 0; i < 5; i++) {
+        snprintf(sni, sizeof sni, "h%d.net", i);
+        qfeed(m, sni, 7, 1, 10);
+    }
+    qfeed(m, "q.com", 30, 1, 10);
+    qfeed(m, "q.com", 30, 1, 10);
+    qfeed(m, "q.com", 3, 1, 10);
+    uint8_t id = 99;
+    check("quic learned", 1, dsymem_learned(m, DSY_QUIC, "q.com", 10, &id));
+    check("quic learned id within the quic catalogue", 3, id);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 3;
+    want[n++] = 0;
+    want[n++] = 7;
+    n = span(want, n, 1, 24, 1ull << 3 | 1ull << 7);
+    check("25 quic ids", 25, n);
+    check_sweep("quic host sweep", m, DSY_QUIC, "q.com", DSY_QCAT_MAX, want, n, 10);
+    n = 0;
+    want[n++] = 0;
+    want[n++] = 7;
+    want[n++] = 3;
+    n = span(want, n, 1, 24, 1ull << 3 | 1ull << 7);
+    check_sweep("quic new name sweep", m, DSY_QUIC, "n.com", DSY_QCAT_MAX, want, n, 10);
+    dsymem_free(m);
+}
+
+static void learn_records_leave_last_loser_alone(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    learn(m, "e.com", 9, 1, 10);
+    learn(m, "e.com", 6, 1, 10);
+    learn(m, "e.com", 6, 0, 11);
+    learn(m, "e.com", 6, 1, 12);
+    learn(m, "e.com", 6, 0, 13);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 9;
+    want[n++] = 6;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("learner losses neither lead nor demote", m, DSY_TCP, "e.com", 45, want, n, 13);
+    dsymem_free(m);
+}
+
+static void last_loser_not_saved(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    learn(m, "s.com", 6, 1, 10);
+    learn(m, "s.com", 9, 1, 10);
+    feed(m, "s.com", 6, 0, 0, 10);
+    learn(m, "d.com", 9, 1, 10);
+    learn(m, "d.com", 6, 1, 10);
+    feed(m, "d.com", 6, 0, 0, 10);
+    learn(m, "d.com", 6, 1, 10);
+    feed(m, "d.com", 6, 0, 0, 10);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 6;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("before save: 6 leads", m, DSY_TCP, "s.com", 45, want, n, 10);
+    n = 0;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    want[n++] = 6;
+    check_sweep("before save: 6 demoted", m, DSY_TCP, "d.com", 45, want, n, 10);
+    tmp_path();
+    check("saved", 0, dsymem_save_due(m, tpath, 0, 10, 1));
+    dsymem_free(m);
+    m = dsymem_new(0);
+    check("loaded", 0, dsymem_load(m, tpath, 10));
+    n = 0;
+    want[n++] = 9;
+    want[n++] = 6;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("after load: no lead", m, DSY_TCP, "s.com", 45, want, n, 10);
+    check_sweep("after load: no demotion", m, DSY_TCP, "d.com", 45, want, n, 10);
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void two_live_losses(struct dsy_mem *m, const char *sni, uint64_t t) {
+    learn(m, sni, 9, 1, t);
+    learn(m, sni, 6, 1, t);
+    feed(m, sni, 6, 0, 0, t);
+    learn(m, sni, 6, 1, t);
+    feed(m, sni, 6, 0, 0, t);
+}
+
+static void one_live_loss_after_9(struct dsy_mem *m, const char *sni, uint64_t t) {
+    learn(m, sni, 9, 1, t);
+    learn(m, sni, 9, 1, t);
+    learn(m, sni, 6, 1, t);
+    feed(m, sni, 6, 0, 0, t);
+}
+
+static void clear_and_afresh_forget_last_loser(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t want[DSY_MEM_MAX];
+    int n = 0;
+    want[n++] = 6;
+    want[n++] = 9;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    two_live_losses(m, "d.com", 10);
+    dsymem_clear(m);
+    one_live_loss_after_9(m, "d.com", 11);
+    check_sweep("after clear: one loss, 6 leads", m, DSY_TCP, "d.com", 45, want, n, 11);
+    uint64_t later = 101 + DSYMEM_TTL_S;
+    two_live_losses(m, "f.com", 100);
+    one_live_loss_after_9(m, "f.com", later);
+    check_sweep("after expiry: one loss, 6 leads", m, DSY_TCP, "f.com", 45, want, n, later);
+    learn(m, "g.com", 6, 1, 100);
+    feed(m, "g.com", 6, 0, 0, 100);
+    learn(m, "g.com", 9, 1, later);
+    learn(m, "g.com", 9, 1, later);
+    learn(m, "g.com", 6, 1, later);
+    n = 0;
+    want[n++] = 9;
+    want[n++] = 6;
+    n = span(want, n, 0, 45, 1ull << 6 | 1ull << 9);
+    check_sweep("after expiry: the old loser does not lead", m, DSY_TCP, "g.com", 45, want, n, later);
+    dsymem_free(m);
+}
+
+static void fb_silent_closes_until_a_win_epoch_or_clear(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "a");
+    check("open before", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 100));
+    dsymem_fb_silent(m, "S.Example", 100);
+    check("closed by the flag", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 100));
+    check("another name stays open", 0, dsymem_closed(m, "www.s.example", DSY_QCAT_MAX, 100));
+    check("a slotless entry is not listed", 0, (int)dsymem_keys(m, 100));
+    qfeed(m, "s.example", 3, 0, 101);
+    check("a quic loss keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    feed(m, "s.example", 0, 1, 5, 101);
+    check("a tcp win keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    dsymem_record_learn(m, DSY_QUIC, "s.example", 4, 0, 0, "silent", 101, 1);
+    check("a learner loss keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    qfeed(m, "s.example", 3, 1, 102);
+    check("a live quic win lifts it", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 102));
+    dsymem_fb_silent(m, "s.example", 103);
+    check("closed again", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 103));
+    dsymem_record_learn(m, DSY_QUIC, "s.example", 5, 1, 0, "ok", 103, 0);
+    check("a learner quic win lifts it", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 103));
+    dsymem_fb_silent(m, "e.example", 104);
+    dsymem_epoch_token(m, "b");
+    check("hidden by the new route", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 104));
+    dsymem_epoch_token(m, "a");
+    check("an epoch change lifts it for good", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 104));
+    dsymem_fb_silent(m, "c.example", 105);
+    dsymem_clear(m);
+    check("a clear lifts it", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 105));
+    dsymem_fb_silent(m, "r1.example", 106);
+    qfeed(m, "r2.example", 2, 0, 106);
+    dsymem_fb_silent(m, "r2.example", 106);
+    dsymem_fb_silent_reset(m);
+    check("a reset lifts the first", 0, dsymem_closed(m, "r1.example", DSY_QCAT_MAX, 106));
+    check("a reset lifts the second", 0, dsymem_closed(m, "r2.example", DSY_QCAT_MAX, 106));
+    check("the second keeps its slots", 1, (int)dsymem_keys(m, 106));
+    dsymem_free(m);
+}
+
+static void fb_silent_is_not_saved(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "a");
+    qfeed(m, "kept.example", 2, 0, 100);
+    dsymem_fb_silent(m, "kept.example", 100);
+    dsymem_fb_silent(m, "bare.example", 100);
+    check("both closed", 2, dsymem_closed(m, "kept.example", DSY_QCAT_MAX, 100) +
+                               dsymem_closed(m, "bare.example", DSY_QCAT_MAX, 100));
+    check("only the entry with slots is listed", 1, (int)dsymem_keys(m, 100));
+    tmp_path();
+    check("saved", 0, dsymem_save_due(m, tpath, 0, 100, 1));
+    dsymem_free(m);
+    m = dsymem_new(0);
+    check("loaded", 0, dsymem_load(m, tpath, 100));
+    check("one entry came back", 1, (int)dsymem_count(m));
+    check("its flag did not", 0, dsymem_closed(m, "kept.example", DSY_QCAT_MAX, 100));
+    check("the bare name is open", 0, dsymem_closed(m, "bare.example", DSY_QCAT_MAX, 100));
+    dsymem_free(m);
+    unlink(tpath);
+}
+
+static void same_row(const char *what, const struct dsy_top *a, const struct dsy_top *b) {
+    char w[96];
+    snprintf(w, sizeof w, "%s: host", what);
+    check_str(w, a->host, b->host);
+    snprintf(w, sizeof w, "%s: id wins losses at proto closed", what);
+    check(w, 1, a->id == b->id && a->wins == b->wins && a->losses == b->losses && a->at == b->at &&
+                    a->proto == b->proto && a->closed == b->closed);
+}
+
+static void top_of_one_host_matches_the_listing(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "a");
+    feed(m, "l.example", 1, 0, 0, 10);
+    feed(m, "l.example", 3, 0, 0, 11);
+    feed(m, "l.example", 3, 0, 0, 12);
+    feed(m, "other.example", 5, 1, 0, 9);
+    struct dsy_top r[4], t;
+    memset(r, 0, sizeof r);
+    memset(&t, 0xff, sizeof t);
+    check("top: two listed", 2, (long)dsymem_recent(m, r, 4, 12));
+    check("top: a loser is listed", 1, dsymem_top(m, DSY_TCP, "L.Example", &t, 12));
+    same_row("top: the loser", &r[1], &t);
+    check("top: its most tried id", 3, t.id);
+    check("top: its losses", 3, (long)t.losses);
+    check("top: at its last attempt", 12, (long)t.at);
+    feed(m, "l.example", 2, 1, 0, 13);
+    dsymem_recent(m, r, 4, 13);
+    check("top: after a win", 1, dsymem_top(m, DSY_TCP, "l.example", &t, 13));
+    same_row("top: the winner", &r[1], &t);
+    check("top: the winning id", 2, t.id);
+    check("top: at the switch", 13, (long)t.at);
+    memset(&t, 0xff, sizeof t);
+    check("top: an unknown name has no listing", 0, dsymem_top(m, DSY_TCP, "new.example", &t, 20));
+    check_str("top: its host", "new.example", t.host);
+    check("top: id 0, no wins, no losses, at now", 1, t.id == 0 && t.wins == 0 && t.losses == 0 && t.at == 20);
+    check("top: tcp, open", 1, t.proto == DSY_TCP && !t.closed);
+    memset(&t, 0xff, sizeof t);
+    check("top: quic is its own row", 0, dsymem_top(m, DSY_QUIC, "l.example", &t, 21));
+    check("top: a quic row with no listing", 1, t.id == 0 && t.wins == 0 && t.losses == 0 && t.at == 21 && t.proto == DSY_QUIC);
+    check("top: an empty name", -1, dsymem_top(m, DSY_TCP, "", &t, 21));
+    check("top: a name that is never listed", -1, dsymem_top(m, DSY_TCP, "a_b.example", &t, 21));
+    dsymem_epoch_token(m, "b");
+    check("top: another route has no listing", 0, dsymem_top(m, DSY_TCP, "l.example", &t, 22));
+    check("top: at now there", 22, (long)t.at);
+    dsymem_epoch_token(m, "a");
+    check("top: past its TTL there is no listing", 0, dsymem_top(m, DSY_TCP, "l.example", &t, 14 + DSYMEM_TTL_S));
+    check("top: and no wins", 0, (long)t.wins);
+    dsymem_free(m);
+}
+
+static void fb_silent_name_is_listed_closed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "a");
+    qfeed(m, "k.example", 2, 0, 100);
+    struct dsy_top t[4];
+    dsymem_take_changed(m, t, 4, 100);
+    memset(t, 0, sizeof t);
+    check("fb_silent card: open before", 1, (long)dsymem_recent(m, t, 4, 100));
+    check("fb_silent card: not closed", 0, t[0].closed);
+    dsymem_fb_silent(m, "k.example", 101);
+    memset(t, 0, sizeof t);
+    check("fb_silent card: the flag is a change", 1, (long)dsymem_take_changed(m, t, 4, 101));
+    check("fb_silent card: emitted closed", 1, t[0].closed);
+    check("fb_silent card: as quic", DSY_QUIC, t[0].proto);
+    memset(t, 0, sizeof t);
+    dsymem_recent(m, t, 4, 101);
+    check("fb_silent card: listed closed", 1, t[0].closed);
+    struct dsy_top one;
+    check("fb_silent card: its top", 1, dsymem_top(m, DSY_QUIC, "k.example", &one, 101));
+    check("fb_silent card: its top closed", 1, one.closed);
+    check("fb_silent card: tcp of the name stays open", 0,
+          dsymem_top(m, DSY_TCP, "k.example", &one, 101) != 0 || one.closed);
+    dsymem_fb_silent(m, "bare.example", 101);
+    check("fb_silent card: a slotless name has no listing", 0, dsymem_top(m, DSY_QUIC, "bare.example", &one, 102));
+    check("fb_silent card: yet shows closed", 1, one.closed);
+    dsymem_fb_silent_reset(m);
+    memset(t, 0, sizeof t);
+    check("fb_silent card: the reset is a change", 1, (long)dsymem_take_changed(m, t, 4, 102));
+    check("fb_silent card: emitted open", 0, t[0].closed);
+    check("fb_silent card: a reset name has no closed top", 0,
+          dsymem_top(m, DSY_QUIC, "bare.example", &one, 102) != 0 || one.closed);
+    dsymem_free(m);
+}
+
+static void fb_silent_never_evicts(void) {
+    struct dsy_mem *m = dsymem_new(2);
+    dsymem_epoch_token(m, "a");
+    uint8_t id = 0;
+    qfeed(m, "a.example", 3, 1, 100);
+    check("the table is full", 2, (long)dsymem_count(m));
+    dsymem_fb_silent(m, "b.example", 200);
+    check("the learned name is kept", 1, dsymem_learned(m, DSY_QUIC, "a.example", 200, &id));
+    check("with its id", 3, id);
+    check("the new name got no room", 0, dsymem_closed(m, "b.example", DSY_QCAT_MAX, 200));
+    dsymem_fb_silent(m, "a.example", 201);
+    check("a held name still takes the flag", 1, dsymem_closed(m, "a.example", DSY_QCAT_MAX, 201));
+    dsymem_free(m);
+}
+
 int main(void) {
     first_qualifying_level_wins();
     host_gate_level_via_peek();
@@ -1596,5 +2070,23 @@ int main(void) {
     a_live_entry_keeps_accumulating();
     stage3_file_loads_unchanged();
     longest_quic_key_fits();
+    learned_is_the_last_verdict_win();
+    learned_ignores_seed_reason_and_expired_entries();
+    learned_picks_best_score_lower_id_on_tie();
+    sweep_of_a_new_name_starts_with_plain_then_rank();
+    sweep_one_live_loss_keeps_last_loser_first();
+    sweep_two_live_losses_send_the_id_to_lost_tier();
+    live_win_resets_the_loser_run();
+    sweep_skips_plain_first_when_the_host_lost_it_and_never_won();
+    sweep_keeps_losers_last_not_excluded();
+    sweep_quic_has_25_ids();
+    learn_records_leave_last_loser_alone();
+    last_loser_not_saved();
+    clear_and_afresh_forget_last_loser();
+    fb_silent_closes_until_a_win_epoch_or_clear();
+    fb_silent_is_not_saved();
+    fb_silent_never_evicts();
+    top_of_one_host_matches_the_listing();
+    fb_silent_name_is_listed_closed();
     return unit_done("dsymemmatch");
 }

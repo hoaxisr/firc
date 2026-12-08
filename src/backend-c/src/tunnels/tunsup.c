@@ -46,11 +46,13 @@ static const char k_inb_verb[] = "inbounds\n";
 static const char k_wake_verb[] = "wake\n";
 static const char k_epoch_verb[] = "epoch ";
 static const char k_clear_verb[] = "clear\n";
+static const char k_fallback_verb[] = "fallback ";
 
 typedef struct slot {
     firc_tunsup_t *s;
     firc_tunnel_t cfg;
     uint32_t mark;
+    uint32_t dfb_mark;
     firc_tun_state_t st;
     pid_t pid;
     int in_fd;
@@ -79,6 +81,7 @@ typedef struct slot {
     bool deferred;
     pid_t stop_pid;
     uint32_t run_mark;
+    uint32_t run_dfb_mark;
     char run_dev[16];
     uint64_t start_seq;
     uint64_t update_seq;
@@ -669,15 +672,15 @@ static size_t dsy_find(const slot_t *sl, const char *key, bool quic)
     return sl->n_dsy;
 }
 
-static bool dsy_none(int id, uint32_t wins)
+static bool dsy_none(uint8_t via, int id, uint32_t wins)
 {
-    return id == 0 && wins > 0;
+    return via != FIRC_DSY_VIA_FALLBACK && id == 0 && wins > 0;
 }
 
 static size_t dsy_oldest_none(const slot_t *sl)
 {
     for (size_t i = 0; i < sl->n_dsy; i++) {
-        if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins)) {
+        if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins)) {
             return i;
         }
     }
@@ -695,7 +698,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
         at = dsy_oldest_none(sl);
         if (at == sl->n_dsy) {
-            if (dsy_none(ev->dsy_id, ev->wins)) {
+            if (dsy_none(ev->dsy_via, ev->dsy_id, ev->wins)) {
                 return;
             }
             at = 0;
@@ -713,6 +716,9 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->at = ev->at;
     e->quic = ev->dsy_quic;
     e->closed = ev->dsy_closed;
+    e->via = ev->dsy_via;
+    e->learning = ev->dsy_learning;
+    e->retry_at = ev->retry_at;
 }
 
 static void on_out_line(const char *line, size_t len, void *ud)
@@ -1141,6 +1147,7 @@ static void spawn_past(slot_t *sl, bool open)
     char silence[16];
     char timeout[16];
     char mark[16];
+    char dfb_mark[16];
     char tcp_port[8];
     char tcp_pool[24];
     char mem[PATH_MAX];
@@ -1160,6 +1167,7 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(silence, sizeof silence, "%d", t->silence_s);
     snprintf(timeout, sizeof timeout, "%d", t->timeout_s);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)sl->mark);
+    snprintf(dfb_mark, sizeof dfb_mark, "0x%x", (unsigned)sl->dfb_mark);
     const char *argv[32];
     size_t a = 0;
     argv[a++] = s->binary;
@@ -1214,6 +1222,10 @@ static void spawn_past(slot_t *sl, bool open)
         argv[a++] = "--desync";
         argv[a++] = "--desync-mem";
         argv[a++] = mem;
+        if (sl->dfb_mark != 0) {
+            argv[a++] = "--desync-fallback-mark";
+            argv[a++] = dfb_mark;
+        }
     }
     argv[a] = NULL;
 
@@ -1246,6 +1258,7 @@ static void spawn_past(slot_t *sl, bool open)
     sl->started_ms = now_ms();
     snprintf(sl->run_dev, sizeof sl->run_dev, "%s", t->device);
     sl->run_mark = sl->mark;
+    sl->run_dfb_mark = t->desync ? sl->dfb_mark : 0;
     if (firc_loop_add_fd(s->loop, sl->out_fd, EPOLLIN, out_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->err_fd, EPOLLIN, err_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->in_fd, EPOLLOUT, in_cb, sl) != FIRC_OK) {
@@ -1305,7 +1318,7 @@ static slot_t *find_slot(const firc_tunsup_t *s, const char *id)
     return NULL;
 }
 
-static slot_t *slot_new(firc_tunsup_t *s, const firc_tunnel_t *t, uint32_t mark)
+static slot_t *slot_new(firc_tunsup_t *s, const firc_tunnel_t *t, uint32_t mark, uint32_t dfb_mark)
 {
     slot_t *sl = calloc(1, sizeof *sl);
     if (sl == NULL) {
@@ -1317,6 +1330,7 @@ static slot_t *slot_new(firc_tunsup_t *s, const firc_tunnel_t *t, uint32_t mark)
     }
     sl->s = s;
     sl->mark = mark;
+    sl->dfb_mark = dfb_mark;
     sl->in_fd = -1;
     sl->out_fd = -1;
     sl->err_fd = -1;
@@ -1386,13 +1400,14 @@ static void retire(firc_tunsup_t *s, slot_t *sl)
     slot_remove(s, sl);
 }
 
-static void reconfigure(slot_t *sl, const firc_tunnel_t *t, uint32_t mark)
+static void reconfigure(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint32_t dfb_mark)
 {
     if (copy_cfg(&sl->cfg, t) != FIRC_OK) {
         firc_log_from(FIRC_LOG_WARN, t->device, "out of memory, left as it was");
         return;
     }
     sl->mark = mark;
+    sl->dfb_mark = dfb_mark;
     snprintf(sl->st.device, sizeof sl->st.device, "%s", t->device);
     sl->next_backoff_s = BACKOFF_BASE_S;
     sl->deferred = false;
@@ -1422,13 +1437,13 @@ static void restart_child(slot_t *sl)
     }
 }
 
-static void update_nodes(slot_t *sl, const firc_tunnel_t *t, uint32_t mark)
+static void update_nodes(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint32_t dfb_mark)
 {
     if (sl->pid <= 0 || sl->terminating) {
         if (sl->pid <= 0 && t->enable) {
             sl->start_seq = ++sl->s->seq;
         }
-        reconfigure(sl, t, mark);
+        reconfigure(sl, t, mark, dfb_mark);
         return;
     }
     if (copy_cfg(&sl->cfg, t) != FIRC_OK) {
@@ -1481,7 +1496,8 @@ static void sort_like(firc_tunsup_t *s, const firc_tunnels_t *want)
     free(v);
 }
 
-firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const uint32_t *marks)
+firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const uint32_t *marks,
+                            const uint32_t *dfb_marks)
 {
     assert(pthread_equal(s->loop_thread, pthread_self()));
     if (!pthread_equal(s->loop_thread, pthread_self()) || s->stopped) {
@@ -1523,9 +1539,10 @@ firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const
         size_t i = order[k];
         const firc_tunnel_t *t = &want->t[i];
         uint32_t mark = marks != NULL ? marks[i] : 0;
+        uint32_t dfb_mark = dfb_marks != NULL ? dfb_marks[i] : 0;
         slot_t *sl = find_slot(s, t->id);
         if (sl == NULL) {
-            sl = slot_new(s, t, mark);
+            sl = slot_new(s, t, mark, dfb_mark);
             if (sl == NULL) {
                 rc = FIRC_ERR_NOMEM;
                 continue;
@@ -1537,13 +1554,13 @@ firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const
             } else {
                 notify(sl, NULL);
             }
-        } else if (!firc_tunnel_same_argv(&sl->cfg, t) || sl->mark != mark) {
+        } else if (!firc_tunnel_same_argv(&sl->cfg, t) || sl->mark != mark || sl->dfb_mark != dfb_mark) {
             if (t->enable) {
                 sl->start_seq = ++s->seq;
             }
-            reconfigure(sl, t, mark);
+            reconfigure(sl, t, mark, dfb_mark);
         } else if (!firc_tunnel_same_nodes(&sl->cfg, t)) {
-            update_nodes(sl, t, mark);
+            update_nodes(sl, t, mark, dfb_mark);
         }
     }
     free(order);
@@ -1737,6 +1754,17 @@ bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark)
     for (size_t i = 0; i < s->n; i++) {
         const slot_t *sl = s->v[i];
         if (sl->pid > 0 && sl->run_mark == mark && strcmp(sl->cfg.id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark)
+{
+    for (size_t i = 0; i < s->n; i++) {
+        const slot_t *sl = s->v[i];
+        if (sl->pid > 0 && sl->run_dfb_mark == mark && strcmp(sl->cfg.id, id) == 0) {
             return true;
         }
     }
@@ -1972,6 +2000,22 @@ static firc_err_t desync_line(const slot_t *sl, firc_tun_cmd_t kind, const char 
         memcpy(line, k_clear_verb, *n);
         return FIRC_OK;
     }
+    if (kind == FIRC_TUN_CMD_FALLBACK) {
+        if (sl->run_dfb_mark == 0) {
+            return FIRC_ERR_STATE;
+        }
+        bool up = text != NULL && len == 2 && memcmp(text, "up", 2) == 0;
+        bool down = text != NULL && len == 4 && memcmp(text, "down", 4) == 0;
+        if (!up && !down) {
+            return FIRC_ERR_INVAL;
+        }
+        *n = sizeof k_fallback_verb - 1;
+        memcpy(line, k_fallback_verb, *n);
+        memcpy(line + *n, text, len);
+        *n += len;
+        line[(*n)++] = '\n';
+        return FIRC_OK;
+    }
     if (!token_ok(text, len)) {
         return FIRC_ERR_INVAL;
     }
@@ -1992,7 +2036,7 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         return FIRC_ERR_STATE;
     }
     char verb_line[sizeof k_epoch_verb + 16];
-    if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR) {
+    if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_FALLBACK) {
         size_t vn = 0;
         firc_err_t verr = desync_line(sl, kind, text, len, verb_line, &vn);
         if (verr != FIRC_OK) {
@@ -2069,7 +2113,7 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
     size_t n = 0;
     for (int none = 0; none < 2; none++) {
         for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
-            if (dsy_none(sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
+            if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
                 out[n] = sl->dsy[i];
                 if (out[n].at > 0 && now_s - out[n].at > 86400) {
                     out[n].closed = false;

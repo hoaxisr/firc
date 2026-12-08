@@ -26,12 +26,14 @@ int main(int argc, char **argv) {
         snprintf(spec, sizeof spec, "%s", argv[i]);
         char *sep = strchr(spec, ':');
         int success = 1;
+        const char *reason = "seed";
         if (sep) {
             *sep = 0;
             success = sep[1] != 'f';
+            reason = sep[1] == 'w' ? "ok" : success ? "seed" : "seedf";
         }
         int id = atoi(spec);
-        dsymem_record(m, proto, sni, (uint8_t)id, success, 5, success ? "seed" : "seedf", now);
+        dsymem_record(m, proto, sni, (uint8_t)id, success, 5, reason, now);
     }
     if (dsymem_save_due(m, path, 1, now, 1) != 0) {
         dsymem_free(m);

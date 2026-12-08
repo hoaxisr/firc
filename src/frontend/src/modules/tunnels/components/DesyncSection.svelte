@@ -1,6 +1,8 @@
 <script lang="ts">
   import Button from "../../../components/ui/Button.svelte";
+  import Select from "../../../components/ui/Select.svelte";
   import Tooltip from "../../../components/ui/Tooltip.svelte";
+  import { interfaces } from "../../../data/interfaces.svelte";
   import { t } from "../../../data/locale.svelte";
   import { ask } from "../../../utils/confirm.svelte";
   import { STATE_POLL_MS, type TunnelsStore } from "../tunnels.svelte";
@@ -10,7 +12,7 @@
   import { Clear } from "../../../components/ui/icons";
   import type { Tunnel } from "../../../types";
   import { rowVerdict } from "../desync";
-  import { agoText } from "../tunnel-editor";
+  import { agoText, fallbackOptions } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
@@ -18,6 +20,13 @@
   const saved = $derived(store.isSaved(tunnel.id));
   const rows = $derived(store.desyncRows[tunnel.id] ?? []);
   const tunnels = $derived(plain(store.data as Tunnel[]));
+  const fallbackState = $derived(store.stateOf(tunnel.id)?.fallback);
+  const fallbackChoices = $derived(fallbackOptions(tunnel, tunnels, interfaces.list, t));
+  const fallbackName = $derived(
+    fallbackChoices.find((o) => o.value === fallbackState?.target)?.label ??
+      fallbackState?.target ??
+      "",
+  );
   let now = $state(Date.now() / 1000);
 
   $effect(() => {
@@ -33,6 +42,12 @@
       store.stopDesync(id);
     };
   });
+
+  function pickFallback(value: string) {
+    if (value === (tunnel.desyncFallback ?? "")) return;
+    if (value === "") delete tunnel.desyncFallback;
+    else tunnel.desyncFallback = value;
+  }
 
   async function clear() {
     const ok = await ask({
@@ -83,8 +98,14 @@
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
                   >{/if}</td
               >
-              <td class:off={row.closed || row.wins === 0} data-desync-verdict
-                >{rowVerdict(row, t)}</td
+              <td
+                class:off={row.via !== "fallback" && (row.closed || row.wins === 0)}
+                data-desync-verdict
+                >{#if row.via === "fallback"}<span
+                    class="badge via"
+                    class:quiet={!row.learning}
+                    data-desync-via={row.learning ? "learning" : "none"}>{rowVerdict(row, t)}</span
+                  >{:else}{rowVerdict(row, t)}{/if}</td
               >
               <td class="num" data-label={t("Worked")}>{row.wins}</td>
               <td class="num" data-label={t("Failed")}>{row.losses}</td>
@@ -108,6 +129,35 @@
     </div>
     <div class="controls">
       <span class="field"><UplinkSelect bind:tunnel {tunnels} /></span>
+    </div>
+  </div>
+  <div class="row">
+    <div class="label">
+      <div class="name">{t("Fallback")}</div>
+      <div class="hint">{t("Where flows go when no strategy opens them")}</div>
+      {#if fallbackState}
+        <div
+          class="hint"
+          class:bad={!fallbackState.up}
+          id="desync-fallback-state-{tunnel.id}"
+          data-desync-fallback-state
+        >
+          {t(fallbackState.up ? "Fallback: {target} — up" : "Fallback: {target} — down").replace(
+            "{target}",
+            () => fallbackName,
+          )}
+        </div>
+      {/if}
+    </div>
+    <div class="controls">
+      <span class="field">
+        <Select
+          ariaLabel={t("Fallback")}
+          describedby={fallbackState ? `desync-fallback-state-${tunnel.id}` : undefined}
+          options={fallbackChoices}
+          bind:selected={() => tunnel.desyncFallback ?? "", pickFallback}
+        />
+      </span>
     </div>
   </div>
   <AdvancedSection {store} bind:tunnel />
@@ -193,6 +243,15 @@
     font-weight: 600;
     white-space: nowrap;
     vertical-align: 1px;
+  }
+  .via {
+    margin-left: 0;
+    vertical-align: baseline;
+    font-size: 0.8rem;
+  }
+  .via.quiet {
+    background: var(--bg-light);
+    color: var(--text-2);
   }
   .sec :global(.row) {
     display: grid;

@@ -10,6 +10,9 @@
 #define FIRC_TUN_LINE_MAX 1024
 #define FIRC_DSY_KEY_MAX 253
 #define FIRC_DSY_ID_MAX 45
+#define FIRC_DSY_VIA_NONE 0
+#define FIRC_DSY_VIA_DESYNC 1
+#define FIRC_DSY_VIA_FALLBACK 2
 
 typedef struct {
     char buf[FIRC_TUN_LINE_MAX];
@@ -78,6 +81,9 @@ typedef struct {
     bool dsy_closed;
     int dsy_id;
     uint32_t dsy_keys;
+    uint8_t dsy_via;
+    bool dsy_learning;
+    int64_t retry_at;
     uint32_t wins, losses;
     int64_t at;
     char key[FIRC_DSY_KEY_MAX + 1];

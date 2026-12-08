@@ -773,6 +773,15 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!parse_bool(v, &t->desync)) {
                 return fail(c, "must be true or false", "tunnels[%zu].desync", ti);
             }
+        } else if (strcmp(key, "desyncFallback") == 0) {
+            char buf[sizeof t->desync_fallback];
+            bool named = copy_str(v, buf, sizeof buf) &&
+                         (buf[0] == '\0' || (id_ok(buf) && strlen(buf) < sizeof t->id) ||
+                          (strncmp(buf, "iface:", 6) == 0 && firc_is_interface_name(buf + 6)));
+            if (!named) {
+                return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu].desyncFallback", ti);
+            }
+            strcpy(t->desync_fallback, buf);
         } else if (strcmp(key, "advanced") == 0) {
             r = parse_advanced(c, v, ti, t);
         } else if (strcmp(key, "inbounds") == 0) {
@@ -874,8 +883,37 @@ static firc_err_t validate_inbounds(ctx_t *c, const firc_tunnels_t *ts, size_t t
     return FIRC_OK;
 }
 
+static firc_err_t validate_fallback(ctx_t *c, const firc_tunnels_t *ts, size_t i)
+{
+    const firc_tunnel_t *t = &ts->t[i];
+    const char *fb = t->desync_fallback;
+    if (!t->desync) {
+        return fail(c, "only a desync tunnel has a fallback", "tunnels[%zu].desyncFallback", i);
+    }
+    if (strncmp(fb, "iface:", 6) == 0) {
+        if (firc_tunnels_by_device(ts, fb + 6) != NULL) {
+            return fail(c, "use the tunnel id, not its device", "tunnels[%zu].desyncFallback", i);
+        }
+        if (t->uplink == FIRC_UPLINK_IFACE && strcmp(t->uplink_ref, fb + 6) == 0) {
+            return fail(c, "the fallback cannot be the tunnel's own uplink", "tunnels[%zu].desyncFallback", i);
+        }
+        return FIRC_OK;
+    }
+    const firc_tunnel_t *target = find_id(ts, fb);
+    if (target == NULL) {
+        char why[96];
+        snprintf(why, sizeof why, "tunnel %s is the fallback of desync tunnel %s", fb, t->id);
+        return fail(c, why, "tunnels[%zu].desyncFallback", i);
+    }
+    if (target == t || target->desync) {
+        return fail(c, "a desync fallback must be an ordinary tunnel", "tunnels[%zu].desyncFallback", i);
+    }
+    return FIRC_OK;
+}
+
 static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
 {
+    firc_err_t r;
     for (size_t i = 0; i < ts->n; i++) {
         const firc_tunnel_t *t = &ts->t[i];
         for (size_t j = 0; j < i; j++) {
@@ -901,6 +939,12 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
     }
     for (size_t i = 0; i < ts->n; i++) {
         const firc_tunnel_t *t = &ts->t[i];
+        if (t->desync_fallback[0] != '\0') {
+            r = validate_fallback(c, ts, i);
+            if (r != FIRC_OK) {
+                return r;
+            }
+        }
         if (t->desync && t->n_src > 0) {
             return fail(c, "a desync tunnel has no sources", "tunnels[%zu].sources", i);
         }
@@ -944,7 +988,7 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         if (strcmp(t->by, "connection") != 0 && strcmp(t->by, "site") != 0 && strcmp(t->by, "site-client") != 0) {
             return fail(c, "must be connection, site or site-client", "tunnels[%zu].by", i);
         }
-        firc_err_t r = validate_inbounds(c, ts, i);
+        r = validate_inbounds(c, ts, i);
         if (r != FIRC_OK) {
             return r;
         }
@@ -1266,6 +1310,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     kv_secs(e, "silence", t->silence_s);
     kv(e, "failback", t->failback ? "true" : "false", false);
     kv(e, "desync", t->desync ? "true" : "false", false);
+    if (t->desync_fallback[0] != '\0') {
+        kv(e, "desyncFallback", t->desync_fallback, true);
+    }
     str(e, "advanced", false);
     map_start(e);
     kv_secs(e, "timeout", t->timeout_s);

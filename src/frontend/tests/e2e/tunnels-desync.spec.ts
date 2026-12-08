@@ -785,3 +785,178 @@ test.describe("Desync hints in the group dialog", () => {
     await expect(dialog.locator("[data-desync-cf-hint]")).toContainText("десинк-туннель");
   });
 });
+
+test.describe("Desync fallback", () => {
+  const fallbackRow = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    id: 0,
+    wins: 0,
+    losses: 0,
+    at: AT - 60,
+    proto: "tcp",
+    closed: false,
+    via: "fallback",
+    learning: true,
+    retryAt: 0,
+    ...extra,
+  });
+
+  test("desync card picks a fallback and saves desyncFallback", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [
+        desyncTunnel("d", "tunvless0"),
+        desyncTunnel("e", "tunvless1"),
+        tunnel("v", "tunvless2"),
+      ],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 0 }),
+        state("e", "tunvless1", { desyncKeys: 0 }),
+        state("v", "tunvless2"),
+      ],
+      interfaces: ["wg0", "ppp0", "eth3", "tunvless2"],
+      roles: { ppp0: "wan", eth3: "wan" },
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const item = (value: string) => page.locator(`[data-select-item][data-value="${value}"]`);
+    await tunnels.card("d").getByRole("button", { name: "Fallback", exact: true }).click();
+    await expect(item("")).toContainText("None");
+    await expect(item("v")).toBeVisible();
+    await expect(item("e")).toHaveCount(0);
+    await expect(item("d")).toHaveCount(0);
+    await expect(item("iface:ppp0")).toBeVisible();
+    await expect(item("iface:tunvless2")).toHaveCount(0);
+    await item("v").click();
+    await tunnels.save.click();
+    await expect(page.getByText("Saved")).toBeVisible();
+    const saved = daemon.puts[0].tunnels;
+    expect(saved.find((tn: any) => tn.id === "d").desyncFallback).toBe("v");
+    expect(saved.find((tn: any) => tn.id === "v").desyncFallback).toBeUndefined();
+
+    await tunnels.card("d").getByRole("button", { name: "Fallback", exact: true }).click();
+    await item("").click();
+    await tunnels.save.click();
+    await expect(page.getByText("Saved").first()).toBeVisible();
+    expect(daemon.puts[1].tunnels.find((tn: any) => tn.id === "d").desyncFallback).toBeUndefined();
+  });
+
+  test("fallback row shows learning, then the strategy", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { desyncFallback: "v" }), tunnel("v", "tunvless1")],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 1, fallback: { target: "v", up: true } }),
+        state("v", "tunvless1"),
+      ],
+    });
+    const seen = await memory(page, [fallbackRow("a.example")]);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
+    await page.clock.runFor(1000);
+    const verdict = tunnels.card("d").locator("[data-desync-verdict]");
+    await expect(verdict).toHaveText("learning, via fallback");
+    await expect(verdict.locator("[data-desync-via]")).toHaveAttribute(
+      "data-desync-via",
+      "learning",
+    );
+    seen.rows = [
+      fallbackRow("a.example", { via: "desync", learning: false, id: 7, wins: 1, at: AT }),
+    ];
+    await page.clock.runFor(2100);
+    await expect(verdict).toHaveText("Golden #7");
+    await expect(verdict.locator("[data-desync-via]")).toHaveCount(0);
+  });
+
+  test("no strategy row keeps retryAt out of the text", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { desyncFallback: "v" }), tunnel("v", "tunvless1")],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 2, fallback: { target: "v", up: true } }),
+        state("v", "tunvless1"),
+      ],
+    });
+    await memory(page, [
+      fallbackRow("a.example", { learning: false, retryAt: AT + 4321 }),
+      { key: "b.example", id: 0, wins: 0, losses: 2, at: AT - 60, proto: "tcp", closed: false },
+    ]);
+    const tunnels = await open(page, "d");
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("no strategy");
+    await expect(rows.nth(0).locator("[data-desync-via]")).toHaveAttribute(
+      "data-desync-via",
+      "none",
+    );
+    await expect(rows.nth(0)).not.toContainText(String(AT + 4321));
+    await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveText("did not open");
+    await expect(rows.nth(1).locator("[data-desync-via]")).toHaveCount(0);
+  });
+
+  test("fallback line shows up and down", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [
+        desyncTunnel("d", "tunvless0", { desyncFallback: "v" }),
+        desyncTunnel("e", "tunvless1", { desyncFallback: "iface:ppp0" }),
+        desyncTunnel("f", "tunvless2"),
+        tunnel("v", "tunvless3"),
+      ],
+      states: [
+        state("d", "tunvless0", { fallback: { target: "v", up: true } }),
+        state("e", "tunvless1", { fallback: { target: "iface:ppp0", up: false } }),
+        state("f", "tunvless2"),
+        state("v", "tunvless3"),
+      ],
+      interfaces: ["wg0", "ppp0"],
+      roles: { ppp0: "wan" },
+      names: { ppp0: "Broadband connection" },
+    });
+    await memory(page, []);
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    for (const id of ["d", "e", "f"]) {
+      await tunnels.card(id).getByRole("button", { name: "Expand", exact: true }).click();
+      await tunnels.stillAfterAnimation(id);
+    }
+    const line = (id: string) => tunnels.card(id).locator("[data-desync-fallback-state]");
+    await expect(line("d")).toHaveText("Fallback: tunvless3 — up");
+    await expect(line("e")).toHaveText("Fallback: Broadband connection — down");
+    await expect(line("e")).not.toContainText("iface:");
+    await expect(
+      tunnels.card("d").getByRole("button", { name: "Fallback", exact: true }),
+    ).toHaveText("tunvless3");
+    await expect(
+      tunnels.card("e").getByRole("button", { name: "Fallback", exact: true }),
+    ).toContainText("Broadband connection");
+    await expect(line("f")).toHaveCount(0);
+    const trigger = (id: string) =>
+      tunnels.card(id).getByRole("button", { name: "Fallback", exact: true });
+    await expect(line("d")).toHaveAttribute("id", "desync-fallback-state-d");
+    await expect(trigger("d")).toHaveAttribute("aria-describedby", "desync-fallback-state-d");
+    await expect(trigger("f")).not.toHaveAttribute("aria-describedby");
+  });
+
+  test("the fallback speaks Russian", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { desyncFallback: "v" }), tunnel("v", "tunvless1")],
+      states: [
+        state("d", "tunvless0", { desyncKeys: 2, fallback: { target: "v", up: false } }),
+        state("v", "tunvless1"),
+      ],
+    });
+    await memory(page, [fallbackRow("a.example"), fallbackRow("b.example", { learning: false })]);
+    const tunnels = new TunnelsPage(page);
+    await page.goto("/");
+    await page.getByRole("tab", { name: "Туннели" }).click();
+    await tunnels.card("d").getByRole("button", { name: "Развернуть", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    const card = tunnels.card("d");
+    await expect(card.locator("[data-desync-fallback-state]")).toHaveText(
+      "Запасной путь: tunvless1 — не работает",
+    );
+    const verdicts = card.locator("[data-desync-verdict]");
+    await expect(verdicts.nth(0)).toHaveText("изучается, через запасной путь");
+    await expect(verdicts.nth(1)).toHaveText("нет стратегии");
+    await expect(card.getByRole("button", { name: "Запасной путь", exact: true })).toBeVisible();
+  });
+});

@@ -105,6 +105,10 @@ struct reality_carrier {
      * closed the connection. WebSocket over HTTP/2 exists (RFC 8441), but it is a separate
      * protocol for the same result. */
     int alpn_http11;
+    int alpn_h3;
+    int empty_session_id;
+    const unsigned char *quic_tp;
+    size_t quic_tp_n;
 };
 
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,

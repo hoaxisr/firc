@@ -45,6 +45,7 @@ static inline uint32_t firc_mark_group_value(uint32_t field) {
 
 /* Owner of a tunnel uplink's field in the shared allocator: this + the tunnel id. */
 #define FIRC_MARK_TUNNEL_OWNER "tun:"
+#define FIRC_MARK_DFB_OWNER "dfb:"
 
 /* A tunnel's own sockets, ahead of every group rule. */
 #define FIRC_RULE_PRIORITY_TUNNEL 48u

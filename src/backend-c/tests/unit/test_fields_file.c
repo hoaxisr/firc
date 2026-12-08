@@ -76,6 +76,47 @@ TEST a_tunnel_owner_loads_back_beside_groups(void) {
     PASS();
 }
 
+TEST a_dfb_owner_loads_back_beside_tunnels(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const firc_rtnl_field_t v[2] = {{"dfb:d", 7}, {"tun:d", 6}};
+    ASSERT_EQ(FIRC_OK, firc_fields_file_save(f.path, v, 2));
+    firc_fields_entry_t *out = NULL;
+    size_t n = 0;
+    ASSERT_EQ(FIRC_OK, firc_fields_file_load(f.path, &out, &n));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_STR_EQ("dfb:d", out[0].owner);
+    ASSERT_EQ_FMT(7u, out[0].field, "%u");
+    ASSERT_STR_EQ("tun:d", out[1].owner);
+    ASSERT_EQ_FMT(6u, out[1].field, "%u");
+    free(out);
+    PASS();
+}
+
+TEST a_dfb_owner_of_19_chars_loads(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    ASSERT(write_text(f.path, "firc-fields\nfield dfb:abcdefghijklmno 5\nend\n"));
+    firc_fields_entry_t *out = NULL;
+    size_t n = 0;
+    ASSERT_EQ(FIRC_OK, firc_fields_file_load(f.path, &out, &n));
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT_STR_EQ("dfb:abcdefghijklmno", out[0].owner);
+    free(out);
+    PASS();
+}
+
+TEST a_dfb_owner_of_20_chars_refuses_the_file(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    ASSERT(write_text(f.path, "firc-fields\nfield dfb:abcdefghijklmnop 5\nend\n"));
+    firc_fields_entry_t *out = (firc_fields_entry_t *)&f;
+    size_t n = 99;
+    ASSERT_EQ((int)FIRC_ERR_INVAL, (int)firc_fields_file_load(f.path, &out, &n));
+    ASSERT(out == NULL);
+    PASS();
+}
+
 /* Catches: a format drift that the writer and the loader of one build share, the line separator included. */
 TEST the_bytes_are_the_documented_format(void) {
     fx_t f;
@@ -179,6 +220,9 @@ int main(int argc, char **argv) {
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_saved_map_loads_back_identically);
     RUN_TEST(a_tunnel_owner_loads_back_beside_groups);
+    RUN_TEST(a_dfb_owner_loads_back_beside_tunnels);
+    RUN_TEST(a_dfb_owner_of_19_chars_loads);
+    RUN_TEST(a_dfb_owner_of_20_chars_refuses_the_file);
     RUN_TEST(the_bytes_are_the_documented_format);
     RUN_TEST(the_file_is_replaced_not_overwritten);
     RUN_TEST(anything_the_writer_could_not_have_produced_refuses_the_whole_file);
