@@ -563,7 +563,7 @@ test.describe("DNS stats", () => {
 
   // Catches the stats polled while another tab is open, or never refreshed while open.
   test("the stats refresh every 10 s only while the tab is open", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const daemon = await setup(page, [ADS_GROUP]);
     const asked = daemon.stats.length;
     await page.clock.runFor(10_500);

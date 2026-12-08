@@ -506,7 +506,7 @@ test.describe("Tunnels page", () => {
 
   // Catches the poll running for a tab the user left, or for a hidden document, or not resuming.
   test("state polling stops off the tab and while the document is hidden", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const daemon = await stubDaemon(page, {
       tunnels: [tunnel("a", "tunvless0")],
       states: [state("a", "tunvless0")],
@@ -547,9 +547,9 @@ test.describe("Tunnels page", () => {
   test("an opened card asks for its nodes at once", async ({ page }) => {
     await stubDaemon(page, { tunnels: [tunnel("a", "tunvless0")], states: [] });
     const tunnels = new TunnelsPage(page);
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     await tunnels.open();
-    await page.clock.pauseAt(Date.now() + 60_000);
+    await page.clock.pauseAt(new Date("2026-06-01T12:01:00Z"));
     const asked = page.waitForRequest("**/tunnels/preview", { timeout: 2000 });
     await tunnels.card("a").getByRole("button", { name: "Expand", exact: true }).click();
     await asked;

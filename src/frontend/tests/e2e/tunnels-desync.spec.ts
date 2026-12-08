@@ -3,7 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { answerConfirm } from "./pages/confirm";
 import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
 
-const AT = Math.floor(Date.now() / 1000);
+const AT = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
 
 const ROWS = [
   { key: "youtube.com", id: 7, wins: 14, losses: 1, at: AT - 3600, proto: "tcp", closed: false },
@@ -186,7 +186,7 @@ test.describe("Desync tunnels", () => {
       states: [state("d", "tunvless0", { desyncKeys: 2 })],
     });
     const seen = await memory(page);
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const tunnels = new TunnelsPage(page);
     await tunnels.open();
     expect(seen.gets).toBe(0);
@@ -225,7 +225,7 @@ test.describe("Desync tunnels", () => {
       states: [state("d", "tunvless0", { desyncKeys: 2 })],
     });
     const seen = await memory(page);
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const tunnels = new TunnelsPage(page);
     await tunnels.open();
     await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
@@ -254,7 +254,7 @@ test.describe("Desync tunnels", () => {
         ? route.fulfill({ status: 500, json: { error: "x" } })
         : route.fulfill({ json: { keys: seen.rows } });
     });
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const tunnels = new TunnelsPage(page);
     await tunnels.open();
     await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
@@ -289,7 +289,7 @@ test.describe("Desync tunnels", () => {
       if (mode === "hold") await gate;
       return route.fulfill({ json: { keys: seen.rows } });
     });
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const tunnels = new TunnelsPage(page);
     await tunnels.open();
     const card = tunnels.card("d");
@@ -326,7 +326,7 @@ test.describe("Desync tunnels", () => {
         ? route.fulfill({ status: 409, json: { error: "not a desync tunnel" } })
         : route.fulfill({ json: { keys: seen.rows } });
     });
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const tunnels = new TunnelsPage(page);
     await tunnels.open();
     await tunnels.card("d").getByRole("button", { name: "Expand", exact: true }).click();
@@ -529,6 +529,7 @@ test.describe("Desync tunnels", () => {
   });
 
   test("the card speaks Russian", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
     await stubDaemon(page, {
       tunnels: [desyncTunnel("d", "tunvless0")],

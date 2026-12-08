@@ -223,7 +223,7 @@ test.describe("Tunnel editor", () => {
   test("typing a filter asks for one preview after the debounce and shows the count", async ({
     page,
   }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const { daemon, tunnels } = await saved(page);
     await expect(tunnels.card("a")).toContainText("3 of 3 match");
     const before = daemon.previews.length;

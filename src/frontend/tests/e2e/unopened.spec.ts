@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { signedIn } from "./pages/session";
 
-const NOW = Math.floor(Date.now() / 1000);
+const NOW = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
 
 const HOSTS = [
   host("aa:00:00:00:00:51", "iPad", "192.168.1.51"),
@@ -934,7 +934,7 @@ const autolistReads = (fake: Fake) =>
 test("the stats view with the list off reads it once", async ({ page }) => {
   const fake = statsFake();
   fake.off = true;
-  await page.clock.install();
+  await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
   await statsShell(page, fake);
   await openStats(page);
   await expect.poll(() => autolistReads(fake)).toBe(1);
@@ -946,7 +946,7 @@ test("the stats view with the list off reads it once", async ({ page }) => {
 test("a pending stats probe reads every 2 s and slows down after its result", async ({ page }) => {
   const fake = statsFake();
   fake.queueOnly = true;
-  await page.clock.install();
+  await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
   await statsShell(page, fake);
   await openStats(page);
   const row = page.locator(".stats-row", { hasText: "tiny-api.io" });

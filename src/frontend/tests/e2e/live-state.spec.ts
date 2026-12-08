@@ -215,7 +215,7 @@ test.describe("A group's live state", () => {
 
   // Catches stale green icons staying up while the daemon is silent, or not recovering.
   test("a daemon that stops answering greys every icon until it answers", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const daemon = await setup(page);
     const telegram = await statusOf(page, "Telegram");
     await expect(telegram).toHaveAttribute("data-kind", "live");

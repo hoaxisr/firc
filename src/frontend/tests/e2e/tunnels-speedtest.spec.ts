@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import { NODES, SPEED_IDLE, state, stubDaemon, tunnel, TunnelsPage } from "./pages/TunnelsPage";
 
 const SERVER = "iperf3-vie-at.alwyzon.net:5201";
-const at = () => Math.floor(Date.now() / 1000) - 120;
+const at = () => Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000) - 120;
 const measured = (down: number | null, up: number | null, why = "") => ({
   down,
   up,
@@ -241,7 +241,7 @@ test.describe("Node speed test", () => {
 
   // Catches a poll that keeps running behind a hidden page or another tab.
   test("the poll stops while the page is hidden or another tab is open", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const { tunnels } = await open(page, NODES, { speed: running("0000000a:A", "download") });
     await expect(speedCell(tunnels, "0000000a:A").getByRole("status")).toBeVisible();
     let gets = 0;

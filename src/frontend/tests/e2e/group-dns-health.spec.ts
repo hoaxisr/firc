@@ -108,7 +108,7 @@ test.describe("The DNS health tag follows the poll", () => {
   test("an amber tag goes once a poll reports a clean window, keeping an unsaved edit", async ({
     page,
   }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const seen = await setup(
       page,
       [
@@ -133,7 +133,7 @@ test.describe("The DNS health tag follows the poll", () => {
 
   // Catches a resolver that stops answering after load never lighting the card.
   test("a calm card turns red once a poll reports the group resting", async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     const seen = await setup(page, [group("0a000023", "Calm", { total: 50 })], "en", [
       group("0a000023", "Calm", { total: 12, fallbacks: 12, resting: true, since: SINCE }),
     ]);
