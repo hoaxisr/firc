@@ -3932,15 +3932,19 @@ static void ctl_pass(struct loop *L) {
     }
 }
 
-static void sock_arm(struct loop *L, struct conn *c) {
-    long room = conn_room(c);
-    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 ? ARM_IN : 0u) |
-                   (c->rtx.len ? ARM_OUT : 0u);
+static void sock_set(struct loop *L, struct conn *c, unsigned arm) {
     if (arm == c->carmed) return;
     struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) | (arm & ARM_OUT ? EPOLLOUT : 0u),
                              .data = { .u32 = CFD_BASE + (uint32_t)(c - g_conns) } };
     int op = !c->carmed ? EPOLL_CTL_ADD : !arm ? EPOLL_CTL_DEL : EPOLL_CTL_MOD;
     if (epoll_ctl(L->ep, op, c->cfd, &e) == 0 || !arm) c->carmed = (uint8_t)arm;
+}
+
+static void sock_arm(struct loop *L, struct conn *c) {
+    long room = conn_room(c);
+    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 ? ARM_IN : 0u) |
+                   (c->rtx.len ? ARM_OUT : 0u);
+    sock_set(L, c, arm);
 }
 
 static void sock_event(struct conn *c, uint32_t events, const struct tun_dev *tun) {
@@ -4111,6 +4115,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         struct conn *c = &g_conns[g_live[li]];
         if (c->pending) {
             pend++;
+            if (c->sock) sock_set(L, c, 0);
             if (c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }

@@ -7632,6 +7632,7 @@ static void t_server_first_send_at_a_redial_stops_the_deadlines(void) {
 
 static int g_df_connects;
 static size_t g_df_seen;
+static int g_df_slow_ms;
 
 static int df_connect(const void *ctx, void *sess, int t) {
     struct fsess *s = sess;
@@ -7642,6 +7643,8 @@ static int df_connect(const void *ctx, void *sess, int t) {
     }
     __atomic_store_n(&g_df_seen, g_tk_n, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_df_connects, 1, __ATOMIC_SEQ_CST);
+    int slow = __atomic_load_n(&g_df_slow_ms, __ATOMIC_ACQUIRE);
+    if (slow) usleep((useconds_t)slow * 1000);
     return rd_connect(ctx, sess, t);
 }
 
@@ -7668,6 +7671,7 @@ static void df_arm(void) {
     tk_arm(0);
     g_df_connects = 0;
     g_df_seen = 0;
+    g_df_slow_ms = 0;
     stack_setup(&g_df_dl);
 }
 
@@ -8464,6 +8468,41 @@ static void t_a_deferred_sock_session_takes_bytes_before_its_socket(void) {
     if (bad || g_tk_n != 150 || g_df_seen != 100)
         fprintf(stderr, "  epoll_ctl on fd -1: %d, dialer bytes %zu, seen at connect %zu, connects %d\n", bad, g_tk_n,
                 g_df_seen, g_df_connects);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
+}
+
+static void t_a_held_hello_does_not_spin_the_loop_while_its_redial_connects(void) {
+    k_reset();
+    df_arm();
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    int fd = k_dial(ip4(93, 184, 216, 43), 443, 1);
+    struct conn *c = NULL;
+    for (int i = 0; fd >= 0 && i < 200 && !c; i++) {
+        loop_turn(&g_L, 10);
+        struct conn *x = k_conn_of(fd);
+        if (x && !x->pending) c = x;
+    }
+    spin(3);
+    int sent = c && c->fd < 0 && send(fd, msg, 60, MSG_NOSIGNAL) == 60;
+    for (int i = 0; sent && i < 200 && g_tk_n < 60; i++) loop_turn(&g_L, 10);
+    __atomic_store_n(&g_df_slow_ms, 200, __ATOMIC_RELEASE);
+    sent = sent && g_tk_n == 60 && send(fd, msg + 60, 40, MSG_NOSIGNAL) == 40;
+    for (int i = 0; sent && i < 200 && !g_tk_fired; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_fired && c->pending && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    int turns = 0;
+    uint64_t end = now_ns() + 3000000000ull;
+    while (sent && now_ns() < end && c->pending) {
+        loop_turn(&g_L, 10);
+        turns++;
+    }
+    for (int i = 0; sent && i < 300 && g_tk_n != 150; i++) loop_turn(&g_L, 10);
+    spin(5);
+    check(sent && turns > 0 && turns < 100 && !c->pending && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "a held hello does not spin the loop while its redial connects, the bytes go after it once");
+    if (!(turns > 0 && turns < 100)) fprintf(stderr, "  turns while connecting: %d\n", turns);
     if (fd >= 0) close(fd);
     k_reset();
     stack_setup(&g_dial);
@@ -11733,6 +11772,7 @@ static void sock_part(void) {
     t_k_half_close();
     t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket();
     t_a_deferred_sock_session_takes_bytes_before_its_socket();
+    t_a_held_hello_does_not_spin_the_loop_while_its_redial_connects();
     t_k_ask_once(&a, &b);
     t_k_answer(a, b);
     t_k_dash();
