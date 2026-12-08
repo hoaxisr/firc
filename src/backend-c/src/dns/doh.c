@@ -735,7 +735,6 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
     *c = (cmd_t){
         .kind = CMD_QUERY,
         .ticket = d->next_ticket,
-        .url = (const char *)c->body + len,
         .mark = mark,
         .deadline_ms = now + (timeout_ms < FIRC_DOH_DETACH_MS ? timeout_ms : FIRC_DOH_DETACH_MS),
         .cap_ms = now + FIRC_DOH_DETACH_MS,
@@ -744,6 +743,7 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
     };
     memcpy(c->body, query, len);
     memcpy(c->body + len, url, url_len);
+    c->url = (const char *)c->body + len;
     c->body[0] = 0;
     c->body[1] = 0;
     c->spare = result_new(d, c->ticket, NULL, 0, FIRC_DOH_FAILED);

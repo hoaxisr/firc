@@ -488,7 +488,6 @@ TEST stamp_is_the_newest_files_time_and_reads_no_body(void)
     char sub[128];
     snprintf(sub, sizeof sub, "%s/none", g_dir);
     ASSERT_EQ(FIRC_ERR_NOENT, firc_listcache_stamp(sub, KEY_A, &at));
-    remove_dir(g_dir);
     PASS();
 }
 
