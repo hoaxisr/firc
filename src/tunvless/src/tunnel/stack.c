@@ -36,6 +36,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <malloc.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -86,8 +87,8 @@
  *
  * The loop walks the connections several times per turn (epoll set, pending jobs, deferred ACKs,
  * deadlines). With the session (TLS record buffers, cipher contexts, HTTP/2 state) in the same
- * record, the hot fields of each connection sat on pages kilobytes apart: 320 records of 19 KB is
- * 5.8 MB, against a 32 KB L1 and no L2 on a MIPS 24Kc. Measured on x86_64 with 8 of 320 slots
+ * record, the hot fields of each connection sat on pages kilobytes apart: 1024 records of 25 KB is
+ * 26 MB, against a 32 KB L1 and no L2 on a MIPS 24Kc. Measured on x86_64 with 8 of 320 slots
  * busy: 3.4 us per turn for the walks against 0.15 us over a compact live list; on the 24Kc the
  * walks alone capped the loop near 1500 turns per second, invisible in every other counter.
  *
@@ -558,12 +559,18 @@ static __thread int g_live_n;
 /* Free slots; without them finding a slot would scan the table on every SYN. */
 static __thread uint16_t *g_freelist;
 static __thread int g_free_n;
+static int g_conn_cap = MAX_CONNS;
+static unsigned g_loops = 1;
+
+static int conn_free_n(void) { return g_free_n - (MAX_CONNS - g_conn_cap); }
+
+static int ib_reserve_for(int cap) { return cap / 4 < 64 ? cap / 4 : 64; }
 
 /* Flow -> slot hash. Separate chaining, not probing: removal leaves no tombstones, which with
- * 320 slots and tens of thousands of connections an hour would turn the table into a linear scan.
- * 512 buckets for 320 slots: load 0.63, chains under 1.5 on average, 1 KB that fits in L1.
+ * 1024 slots and tens of thousands of connections an hour would turn the table into a linear scan.
+ * 2048 buckets for 1024 slots: load 0.5, chains under 1.5 on average, 4 KB.
  * conn_find runs on EVERY packet from TUN, up to seven thousand per second. */
-#define CONN_BUCKETS 512
+#define CONN_BUCKETS 2048
 static __thread int16_t *g_bucket;
 
 /* The process's dialer: protocol table and node. Set in stack_run before the threads start and
@@ -668,6 +675,7 @@ struct conn_tables {
     struct loop_scratch ls;
 };
 _Static_assert(offsetof(struct conn_tables, conns) == 0, "conn_table_free unmaps from g_conns");
+_Static_assert(MAX_CONNS <= INT16_MAX && CONN_BUCKETS <= INT16_MAX, "slot indexes fit livepos, hnext and the buckets");
 /* Sessions start on a cache line boundary, and the stride keeps them there. */
 #define SESS_ALIGN 64
 #define TABLES_HEAD (((sizeof(struct conn_tables)) + SESS_ALIGN - 1) & ~(size_t)(SESS_ALIGN - 1))
@@ -1307,11 +1315,57 @@ static int flow_link(struct conn *c, int spare_ok) {
     return 1;
 }
 
+static __thread int g_trim_due, g_peak;
+static __thread uint64_t g_trim_at_ms;
+
+#define TRIM_GAP_MS 10000
+#define TRIM_PEAK_MIN 16
+
+static void heap_trim(void) { malloc_trim(0); }
+
+static void sess_release(void *p, size_t n) { madvise(p, n, MADV_DONTNEED); }
+
+static void (*g_heap_trim)(void) = heap_trim;
+static void (*g_sess_release)(void *, size_t) = sess_release;
+
+static void live_put(struct conn *c) {
+    c->livepos = (int16_t)g_live_n;
+    g_live[g_live_n++] = (uint16_t)(c - g_conns);
+    if (g_live_n > g_peak) g_peak = g_live_n;
+}
+
+static void sess_release_free(void) {
+    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < MAX_CONNS;) {
+        if (g_conns[i].used) {
+            i++;
+            continue;
+        }
+        int j = i;
+        while (j < MAX_CONNS && !g_conns[j].used) j++;
+        uintptr_t a = ((uintptr_t)g_sess + (size_t)i * g_sess_stride + pg - 1) & ~(pg - 1);
+        uintptr_t e = ((uintptr_t)g_sess + (size_t)j * g_sess_stride) & ~(pg - 1);
+        if (e > a) g_sess_release((void *)a, e - a);
+        i = j;
+    }
+}
+
+static int trim_tick(uint64_t now_ms) {
+    if (g_peak > g_live_n && (!g_live_n || (g_peak >= TRIM_PEAK_MIN && g_live_n * 4 <= g_peak))) g_trim_due = 1;
+    if (!g_trim_due) return -1;
+    if (g_trim_at_ms && now_ms < g_trim_at_ms + TRIM_GAP_MS) return (int)(g_trim_at_ms + TRIM_GAP_MS - now_ms);
+    sess_release_free();
+    g_heap_trim();
+    g_trim_due = 0;
+    g_peak = g_live_n;
+    g_trim_at_ms = now_ms ? now_ms : 1;
+    return -1;
+}
+
 /* Set up the table, once per thread: all slots free, buckets empty. 0 — ready, -1 — no memory.
  *
- * One mmap rather than malloc: the size is about ten megabytes, and what is wanted is fresh zero
- * pages that the kernel provides on first touch. Only the hot table and the first bytes of each
- * session (dialer_ops.clear) are touched here: one page per slot. */
+ * One mmap rather than malloc: the size is about 26 megabytes, and what is wanted is fresh zero
+ * pages that the kernel provides on first touch. Only the hot table is touched here. */
 static int conn_table_init(void) {
     if (!g_conns) {
         size_t len = TABLES_HEAD + (size_t)MAX_CONNS * g_sess_stride;
@@ -1328,11 +1382,11 @@ static int conn_table_init(void) {
     }
     g_live_n = 0;
     g_free_n = 0;
+    g_trim_due = g_peak = 0;
     for (int i = MAX_CONNS - 1; i >= 0; i--) {
         g_conns[i].livepos = -1;
         g_conns[i].hnext = -1;
         g_conns[i].fd = -1;
-        g_dl->ops->clear(SESS(&g_conns[i]));
         g_freelist[g_free_n++] = (uint16_t)i;
     }
     for (int i = 0; i < CONN_BUCKETS; i++) g_bucket[i] = -1;
@@ -1367,8 +1421,7 @@ static struct conn *conn_find(const struct flow_key *k) {
 /* Add the slot to the live list and the hash; its key must already be set. */
 static void conn_link(struct conn *c) {
     int16_t idx = (int16_t)(c - g_conns);
-    c->livepos = (int16_t)g_live_n;
-    g_live[g_live_n++] = (uint16_t)idx;
+    live_put(c);
     unsigned b = flow_hash(&c->key);
     c->hnext = g_bucket[b];
     g_bucket[b] = idx;
@@ -1454,8 +1507,16 @@ static int seg_write(const struct tun_dev *tun, const struct conn *c, uint32_t s
  * reconnects; silence would leave it waiting for an answer that never comes.
  *
  * Returns NULL only when there is nothing to evict: all connections are fresh. */
+static struct ratelog g_full_said;
+
+static struct conn *conn_take(void) {
+    struct conn *c = &g_conns[g_freelist[--g_free_n]];
+    g_dl->ops->clear(SESS(c));
+    return c;
+}
+
 static struct conn *conn_new(const struct tun_dev *tun) {
-    if (g_free_n) return &g_conns[g_freelist[--g_free_n]];
+    if (conn_free_n() > 0) return conn_take();
 
     time_t now = g_now_s;
     struct conn *old = NULL;
@@ -1484,12 +1545,11 @@ static struct conn *conn_new(const struct tun_dev *tun) {
             old = c;
     }
     if (!old) {
-        static struct ratelog said;
         unsigned held;
         char more[48];
-        if (ratelog_take(&said, (unsigned)now, 10, &held))
+        if (ratelog_take(&g_full_said, (unsigned)now, 10, &held))
             fprintf(stderr, LOG_W "all %d connection slots hold active connections, new ones "
-                            "are refused — too much is routed into the tunnel%s\n", MAX_CONNS,
+                            "are refused — too much is routed into the tunnel%s\n", g_conn_cap,
                     ratelog_more(more, sizeof more, held));
         return NULL;
     }
@@ -1507,12 +1567,12 @@ static struct conn *conn_new(const struct tun_dev *tun) {
     if (ratelog_take(&said_evict, (unsigned)now, 10, &held))
         fprintf(stderr, LOG_W "table full (%d), evicting open connections "
                         "(this one idle %lu s) — too much is routed into the tunnel%s\n",
-                MAX_CONNS, (unsigned long)(now - old->last), ratelog_more(more, sizeof more, held));
+                g_conn_cap, (unsigned long)(now - old->last), ratelog_more(more, sizeof more, held));
     conn_drop(old);
     /* conn_drop put the slot back in the free list: take it from there, not by the old pointer.
      * Otherwise the slot would be both ours and in the list, and the next SYN would get a BUSY
      * record — one record for two connections, and mixed-up data. */
-    return &g_conns[g_freelist[--g_free_n]];
+    return conn_take();
 }
 
 /* Free the slot. close() removes the descriptor from epoll by itself: no epoll_ctl is needed,
@@ -1555,13 +1615,12 @@ static void conn_drop(struct conn *c) {
     free(c->early);
     /* The bulky half is NOT wiped whole: tens of kilobytes of memset per close would push zeros
      * through the cache that the next connect overwrites anyway. The dialer prepares the session
-     * for the next connection (clear), touching only its start. */
+     * for the next connection (clear, in conn_take), touching only its start. */
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     c->cfd = -1;
     c->livepos = -1;
     c->hnext = -1;
-    g_dl->ops->clear(SESS(c));
 }
 
 /* Send the client's data to the node. Its form — request header, wrappers, transport framing —
@@ -3091,7 +3150,6 @@ struct worker {
 #define IB_HS_MAX 64
 #define IB_HS_MS 5000
 #define IB_CONNS_MAX 128
-#define IB_RESERVE 64
 #define IB_LST_BASE (CFD_BASE + (uint32_t)MAX_CONNS)
 #define IB_HS_BASE (IB_LST_BASE + (uint32_t)IB_MAX)
 #define IB_CTL_BASE (IB_HS_BASE + (uint32_t)IB_HS_MAX)
@@ -3110,7 +3168,11 @@ _Static_assert(IB_LST_BASE >= CFD_BASE + MAX_CONNS && IB_HS_BASE >= IB_LST_BASE 
 #define PARK_MAX 256
 #define PARK_ROOM_MAX (1 << 20)
 #define PARK_MS 300
-#define FD_RESERVE (2 * MAX_CONNS + SPARE_MAX + CONNECTORS * CONNECTOR_FDS + 32 + MUX_IDX_MAX)
+#define IB_FDS (IB_MAX + IB_HS_MAX + 2 * IB_ASSOC_MAX)
+#define FD_FIXED (SPARE_MAX + CONNECTORS * CONNECTOR_FDS + 32 + IB_FDS)
+#define FD_LOOP(cap) (2 * (rlim_t)(cap) + MUX_IDX_MAX)
+#define FD_RESERVE (FD_FIXED + FD_LOOP(MAX_CONNS))
+#define PARK_MIN 64
 #define MISS_WINDOW_NS 60000000000ull
 
 struct loop {
@@ -3199,7 +3261,7 @@ static void ib_connect(struct loop *L, struct ib_hs *s) {
         ib_hs_end(s, IBHS_END_GONE);
         return;
     }
-    if (ib_live() >= IB_CONNS_MAX || g_free_n < IB_RESERVE) {
+    if (ib_live() >= IB_CONNS_MAX || conn_free_n() < ib_reserve_for(g_conn_cap)) {
         ib_hs_end(s, IBHS_END_FULL);
         return;
     }
@@ -3224,8 +3286,7 @@ static void ib_connect(struct loop *L, struct ib_hs *s) {
     c->key.proto = 6;
     c->ib = s->ib;
     c->ib_reply = s->h.http ? 2 : 1;
-    c->livepos = (int16_t)g_live_n;
-    g_live[g_live_n++] = (uint16_t)(c - g_conns);
+    live_put(c);
     c->last = g_now_s;
     c->estab_ns = g_now_ns ? g_now_ns : 1;
     s->fd = -1;
@@ -3344,7 +3405,7 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
     if (k < 0) return;
     if (!c) {
         int node = ib_node_of(a->ib);
-        if (node == -1 || ib_live() >= IB_CONNS_MAX || g_free_n < IB_RESERVE || !(c = conn_new(&L->tun))) return;
+        if (node == -1 || ib_live() >= IB_CONNS_MAX || conn_free_n() < ib_reserve_for(g_conn_cap) || !(c = conn_new(&L->tun))) return;
         memset(c, 0, sizeof(*c));
         c->used = 1;
         c->is_udp = 1;
@@ -3358,8 +3419,7 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
         c->key.proto = 17;
         c->ib = a->ib;
         c->ib_udp = (uint8_t)(a - g_assoc + 1);
-        c->livepos = (int16_t)g_live_n;
-        g_live[g_live_n++] = (uint16_t)(c - g_conns);
+        live_put(c);
         a->dst_conn[k] = (int)(c - g_conns);
         if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 1, NULL) != 0 || flow_link(c, 0) < 0) {
             conn_drop(c);
@@ -3614,14 +3674,39 @@ static int lst_open(int port) {
     return 0;
 }
 
-static void park_cap_init(void) {
+static rlim_t fd_need(unsigned loops) { return (rlim_t)FD_FIXED + FD_LOOP(MAX_CONNS) * loops + PARK_MAX; }
+
+static int conn_cap_for(rlim_t lim, unsigned loops) {
+    rlim_t floor = (rlim_t)FD_FIXED + PARK_MIN + (rlim_t)MUX_IDX_MAX * loops;
+    rlim_t cap = lim > floor ? (lim - floor) / (2 * (rlim_t)loops) : 0;
+    return cap >= MAX_CONNS ? MAX_CONNS : cap < 1 ? 1 : (int)cap;
+}
+
+static int park_room_for(rlim_t lim, int cap, unsigned loops) {
+    rlim_t used = (rlim_t)FD_FIXED + FD_LOOP(cap) * loops;
+    if (lim >= used + PARK_ROOM_MAX) return PARK_ROOM_MAX;
+    return lim > used ? (int)(lim - used) : 0;
+}
+
+static void fd_limits_init(void) {
     struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur >= (rlim_t)(FD_RESERVE + PARK_ROOM_MAX))
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
         g_park_room = PARK_ROOM_MAX;
-    else if (rl.rlim_cur <= (rlim_t)FD_RESERVE)
-        g_park_room = 0;
-    else
-        g_park_room = (int)(rl.rlim_cur - FD_RESERVE);
+        return;
+    }
+    rlim_t need = fd_need(g_loops);
+    if (rl.rlim_cur < need) {
+        struct rlimit up = { need, rl.rlim_max > need ? rl.rlim_max : need };
+        struct rlimit top = { rl.rlim_max, rl.rlim_max };
+        if (setrlimit(RLIMIT_NOFILE, &up) == 0) rl = up;
+        else if (rl.rlim_cur < rl.rlim_max && setrlimit(RLIMIT_NOFILE, &top) == 0) rl = top;
+    }
+    g_conn_cap = conn_cap_for(rl.rlim_cur, g_loops);
+    g_park_room = park_room_for(rl.rlim_cur, g_conn_cap, g_loops);
+    if (g_conn_cap < MAX_CONNS)
+        fprintf(stderr, LOG_W "the open file limit is %lu, below the %lu needed: %d connection slots per "
+                        "thread instead of %d\n", (unsigned long)rl.rlim_cur, (unsigned long)need, g_conn_cap,
+                MAX_CONNS);
 }
 
 static int park_cap(void) {
@@ -3653,8 +3738,7 @@ static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t
     c->key.dport = oport;
     c->key.proto = 6;
     c->odst = od;
-    c->livepos = (int16_t)g_live_n;
-    g_live[g_live_n++] = (uint16_t)(c - g_conns);
+    live_put(c);
     c->last = g_now_s;
     c->estab_ns = g_now_ns ? g_now_ns : 1;
     int one = 1;
@@ -3854,7 +3938,6 @@ static void sock_event(struct conn *c, uint32_t events, const struct tun_dev *tu
 
 static __thread struct loop *g_loop;
 static __thread unsigned g_mux_woke;
-static unsigned g_loops = 1;
 
 static int mux_watch(unsigned idx, int fd, unsigned ev) {
     if (!g_loop || idx >= MUX_IDX_MAX) return -1;
@@ -3914,8 +3997,8 @@ static void mux_pass(int phase) {
     if (phase == MUXP_LATE) g_mux_due = due;
 }
 
-/* epoll, not poll. poll takes the whole descriptor LIST on every call: with 320 live
- * connections and two thousand turns a second that is 640 thousand descriptor checks a
+/* epoll, not poll. poll takes the whole descriptor LIST on every call: with 1024 live
+ * connections and two thousand turns a second that is two million descriptor checks a
  * second, of which a few matter, and on a router one poll over 320 descriptors costs hundreds
  * of microseconds — the loop hit it before the crypto. epoll keeps the set in the kernel and
  * returns ONLY what is ready; in exchange the set must be maintained, which is what the armed
@@ -4010,6 +4093,8 @@ static int loop_turn(struct loop *L, int max_ms) {
      * after the last segment is lost nothing wakes it — exactly the case the timer is for.
      * The same holds for the bytes a link keeps back for a mask delay (fm_wait). */
     int wait_ms = max_ms;
+    int trim_in = trim_tick(now / 1000000);
+    if (trim_in >= 0 && trim_in < wait_ms) wait_ms = trim_in;
     for (int li = 0; li < g_live_n; li++) {
         struct conn *c = &g_conns[g_live[li]];
         if (c->pending) {
@@ -4435,7 +4520,7 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
         workers[i].id = i;
     }
     ifcfg_bring_up(dev, tc->addr, tc->prefix);
-    park_cap_init();
+    fd_limits_init();
     if (tc->tcp_port) lst_open(tc->tcp_port);
 
     /* The device is up and has its address: the caller adds its routes into it now (tunvless:

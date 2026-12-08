@@ -78,7 +78,7 @@ struct flow_key {
 /* The largest datagram we carry.
  *
  * Not 65535: an incomplete datagram needs a buffer PER FLOW (reassembly spans reads), and 64 KB per
- * flow at 320 flows is 20 MB on a router with 240 MB. 4 KB covers real traffic: QUIC and game
+ * flow at 1024 flows is 64 MB on a router with 240 MB. 4 KB covers real traffic: QUIC and game
  * traffic keep within the MTU, and the largest legitimate case is a DNS answer with EDNS0, where
  * clients advertise a 4096-byte buffer. A larger datagram from the node is skipped whole WITHOUT
  * losing the stream's framing; otherwise one such datagram would break the flow for good. */

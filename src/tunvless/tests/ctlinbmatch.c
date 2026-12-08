@@ -91,7 +91,7 @@ int main(void) {
     nodes_init(sizeof(struct vless_node));
     ctl_init(1);
     ctlinb_init();
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, NULL, NULL };
+    static const struct ctln_hooks h = { .select = on_select, .ack = on_ack, .pins_full = on_full, .resolve_ms = 2000 };
     check("resolver thread started", 0, ctln_start(&h));
     struct ib_cfg c[20];
     unsigned gen0, gen;

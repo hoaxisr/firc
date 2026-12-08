@@ -476,7 +476,7 @@ jobs:
         run: make -C src/tunvless fetch
 
       - name: Unit tests
-        run: make -C src/tunvless test
+        run: make -C src/tunvless CFLAGS_EXTRA=-Werror test
 
       - name: Interop probes build
         run: make -C src/tunvless out/tests/vencprobe out/tests/xudpprobe out/tests/h2tap out/tests/hy2probe out/tunvless
@@ -520,7 +520,7 @@ jobs:
 
       - name: Build
         run: |
-          make -C src/tunvless -j"$(nproc)" O=out-${{ matrix.arch }} \
+          make -C src/tunvless -j"$(nproc)" O=out-${{ matrix.arch }} CFLAGS_EXTRA=-Werror \
             CC=${{ matrix.arch }}-linux-gnu-gcc AR=${{ matrix.arch }}-linux-gnu-ar all
           file src/tunvless/out-${{ matrix.arch }}/tunvless
 
@@ -549,7 +549,7 @@ jobs:
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac
             run="$run $t"
           done
-          make -j"$(nproc)" O=out-$ARCH CC=$ARCH-linux-gnu-gcc AR=$ARCH-linux-gnu-ar \
+          make -j"$(nproc)" O=out-$ARCH CFLAGS_EXTRA=-Werror CC=$ARCH-linux-gnu-gcc AR=$ARCH-linux-gnu-ar \
             $(for t in $run; do printf ' out-%s/tests/%s' "$ARCH" "$t"; done)
           qemu-$ARCH -L /usr/$ARCH-linux-gnu out-$ARCH/tunvless --version
           for t in $run; do

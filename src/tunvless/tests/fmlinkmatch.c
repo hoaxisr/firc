@@ -1902,14 +1902,18 @@ static void t_hc_metadata(void) {
     close(c);
     close(s);
 
-    check("hc meta: v6 connection", 0, tcp_conn(AF_INET6, "::1", "::1", &c, &s, &sp, &cp));
-    l = hc_open(j4);
-    check("hc meta v6: hs fails", -65, fm_link_hs(l, c, 0));
-    check_str("hc meta v6: why", "header-custom: unknown metadata: remote_ip4_u32", fm_why(l));
-    check("hc meta v6: nothing written", -1, (long)recv(s, got, sizeof got, MSG_DONTWAIT));
-    fm_link_free(l);
-    close(c);
-    close(s);
+    if (!unit_have_lo6()) {
+        printf("hc meta v6: SKIPPED (no IPv6 loopback)\n");
+    } else {
+        check("hc meta: v6 connection", 0, tcp_conn(AF_INET6, "::1", "::1", &c, &s, &sp, &cp));
+        l = hc_open(j4);
+        check("hc meta v6: hs fails", -65, fm_link_hs(l, c, 0));
+        check_str("hc meta v6: why", "header-custom: unknown metadata: remote_ip4_u32", fm_why(l));
+        check("hc meta v6: nothing written", -1, (long)recv(s, got, sizeof got, MSG_DONTWAIT));
+        fm_link_free(l);
+        close(c);
+        close(s);
+    }
 #undef MD
 }
 

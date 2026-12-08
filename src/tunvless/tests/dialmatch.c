@@ -258,6 +258,8 @@ static int have_lo6(void) {
     return 1;
 }
 
+static int g_lo6;
+
 static int g_mark_fail, g_mark_calls, g_bind_fail, g_bind_calls;
 int __real_setsockopt(int fd, int level, int name, const void *val, socklen_t len);
 
@@ -450,7 +452,7 @@ static void t_reach_parallel(void) {
     check("reach: the unroutable host does not", 0, ok[2]);
     check("reach: the reached host has no error", 0, err[0]);
     check("reach: the refused host told as refused", TR_ECONNREFUSED, err[1]);
-    check("reach: the unroutable host told as unreachable", TR_EUNREACH, err[2]);
+    if (g_lo6) check("reach: the unroutable host told as unreachable", TR_EUNREACH, err[2]);
     check("reach: one host reached", 1, rc);
     check("reach: nothing pending, no wait for the deadline", 1, el < 1000);
     check("reach: no fd left open", before, after);
@@ -711,6 +713,10 @@ static void t_dial_list(void) {
     fd = tr_dial_list(list, 2);
     check("list: a list with no pinned name is resolved, as before any pin", 1, fd >= 0 && g_stub_calls == calls + 1);
     if (fd >= 0) close(fd);
+    if (!g_lo6) {
+        close(live);
+        return;
+    }
     int l6 = listen_on(AF_INET6, &p6, 4);
     check("list: tt6a pinned", 1, transport_pin_host("tt6a"));
     snprintf(list, sizeof list, "tt6a:%u\ntt4b:%u", p6, pl);
@@ -726,10 +732,8 @@ static void t_dial_list(void) {
 }
 
 int main(void) {
-    if (!have_lo6()) {
-        printf("dialmatch: SKIPPED the IPv6 loopback checks (no ::1)\n");
-        return 2;
-    }
+    g_lo6 = have_lo6();
+    if (!g_lo6) printf("dialmatch: IPv6 checks SKIPPED (no IPv6 loopback)\n");
     g_resolve = two_addrs;
     the_helper_refuses_an_unmarkable_socket();
     the_helper_refuses_an_unbindable_socket();
@@ -822,138 +826,142 @@ int main(void) {
     check("resolve 127.0.0.1: one IPv4", 1, n == 1 && is4(&got[0], 0x7f000001u));
 
     int l4 = -1, l6 = -1;
-    for (int tries = 0; tries < 50 && l6 < 0; tries++) {
-        l4 = listener(&port);
-        if (l4 < 0) break;
-        l6 = listener6(port);
-        if (l6 < 0) { close(l4); l4 = -1; }
-    }
-    check("listeners on 127.0.0.1 and ::1, one port", 1, l4 >= 0 && l6 >= 0);
-    check("dual pinned", 2, transport_pin_host("dual"));
-    fd = dial_logged("dual", port);
-    check("dual: connected", 1, fd >= 0);
-    check("dual: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
-    check("dual: IPv6 not dialled", 0, pending(l6));
-    if (fd >= 0) close(fd);
-
-    check("::1 pinned", 2, transport_pin_host("::1"));
-    fd = dial_logged("::1", port);
-    snprintf(want, sizeof want, "tunvless[info]: [::1]:%u — connected after 1 of 2 addresses failed\n", port);
-    check("v4 refused, v6 listens: connected", 1, fd >= 0);
-    check("v4 refused, v6 listens: over IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
-    check_str("v4 refused, v6 listens: bracketed host in the info line", want, g_err);
-    if (fd >= 0) close(fd);
-
-    check("w pinned", 2, transport_pin_host("w"));
-    fd = dial_logged("w", port);
-    snprintf(want, sizeof want, "tunvless[info]: w:%u — connected after 1 of 2 addresses failed\n", port);
-    check_str("winner cache: first dial passes the dead IPv4", want, g_err);
-    if (fd >= 0) close(fd);
-    fd = dial_logged("w", port);
-    check("winner cache: second dial connected", 1, fd >= 0);
-    check_str("winner cache: second dial starts with the IPv6 winner", "", g_err);
-    if (fd >= 0) close(fd);
-    check("w3 pinned", 3, transport_pin_host("w3"));
-    fd = dial_logged("w3", port);
-    snprintf(want, sizeof want, "tunvless[info]: w3:%u — connected after 2 of 3 addresses failed\n", port);
-    check_str("winner cache: first dial passes both dead addresses", want, g_err);
-    if (fd >= 0) close(fd);
-    fd = dial_logged("w3", port);
-    check_str("winner cache: the winner told apart by all 16 bytes", "", g_err);
-    if (fd >= 0) close(fd);
-    check("w4 pinned", 3, transport_pin_host("w4"));
-    fd = dial_logged("w4", port);
-    check("winner cache: an IPv4 winner behind a look-alike IPv6", 1, fd >= 0);
-    if (fd >= 0) close(fd);
-    fd = dial_logged("w4", port);
-    check_str("winner cache: the winner told apart by its family", "", g_err);
-    if (fd >= 0) close(fd);
-    close(l4);
-    close(l6);
-
-    l6 = listener6(0);
-    struct sockaddr_in6 a6;
-    socklen_t a6l = sizeof a6;
-    getsockname(l6, (struct sockaddr *)&a6, &a6l);
-    uint16_t p6 = ntohs(a6.sin6_port);
-    close(l6);
-    check("refused6 pinned", 1, transport_pin_host("refused6"));
-    check("IPv6 closed port: refused", TR_ECONNREFUSED, dial_logged("refused6", p6));
-
-    uint16_t ps = 0;
+    uint16_t p6 = 0, ps = 0;
     int filler = -1;
-    l4 = l6 = -1;
-    for (int tries = 0; tries < 50 && l6 < 0; tries++) {
+    if (g_lo6) {
+        for (int tries = 0; tries < 50 && l6 < 0; tries++) {
+            l4 = listener(&port);
+            if (l4 < 0) break;
+            l6 = listener6(port);
+            if (l6 < 0) { close(l4); l4 = -1; }
+        }
+        check("listeners on 127.0.0.1 and ::1, one port", 1, l4 >= 0 && l6 >= 0);
+        check("dual pinned", 2, transport_pin_host("dual"));
+        fd = dial_logged("dual", port);
+        check("dual: connected", 1, fd >= 0);
+        check("dual: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+        check("dual: IPv6 not dialled", 0, pending(l6));
+        if (fd >= 0) close(fd);
+
+        check("::1 pinned", 2, transport_pin_host("::1"));
+        fd = dial_logged("::1", port);
+        snprintf(want, sizeof want, "tunvless[info]: [::1]:%u — connected after 1 of 2 addresses failed\n", port);
+        check("v4 refused, v6 listens: connected", 1, fd >= 0);
+        check("v4 refused, v6 listens: over IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
+        check_str("v4 refused, v6 listens: bracketed host in the info line", want, g_err);
+        if (fd >= 0) close(fd);
+
+        check("w pinned", 2, transport_pin_host("w"));
+        fd = dial_logged("w", port);
+        snprintf(want, sizeof want, "tunvless[info]: w:%u — connected after 1 of 2 addresses failed\n", port);
+        check_str("winner cache: first dial passes the dead IPv4", want, g_err);
+        if (fd >= 0) close(fd);
+        fd = dial_logged("w", port);
+        check("winner cache: second dial connected", 1, fd >= 0);
+        check_str("winner cache: second dial starts with the IPv6 winner", "", g_err);
+        if (fd >= 0) close(fd);
+        check("w3 pinned", 3, transport_pin_host("w3"));
+        fd = dial_logged("w3", port);
+        snprintf(want, sizeof want, "tunvless[info]: w3:%u — connected after 2 of 3 addresses failed\n", port);
+        check_str("winner cache: first dial passes both dead addresses", want, g_err);
+        if (fd >= 0) close(fd);
+        fd = dial_logged("w3", port);
+        check_str("winner cache: the winner told apart by all 16 bytes", "", g_err);
+        if (fd >= 0) close(fd);
+        check("w4 pinned", 3, transport_pin_host("w4"));
+        fd = dial_logged("w4", port);
+        check("winner cache: an IPv4 winner behind a look-alike IPv6", 1, fd >= 0);
+        if (fd >= 0) close(fd);
+        fd = dial_logged("w4", port);
+        check_str("winner cache: the winner told apart by its family", "", g_err);
+        if (fd >= 0) close(fd);
+        close(l4);
+        close(l6);
+
+        l6 = listener6(0);
+        struct sockaddr_in6 a6;
+        socklen_t a6l = sizeof a6;
+        getsockname(l6, (struct sockaddr *)&a6, &a6l);
+        p6 = ntohs(a6.sin6_port);
+        close(l6);
+        check("refused6 pinned", 1, transport_pin_host("refused6"));
+        check("IPv6 closed port: refused", TR_ECONNREFUSED, dial_logged("refused6", p6));
+
+        ps = 0;
+        filler = -1;
+        l4 = l6 = -1;
+        for (int tries = 0; tries < 50 && l6 < 0; tries++) {
+            ps = 0;
+            l4 = full_listener(AF_INET, &ps, &filler);
+            if (l4 < 0) break;
+            l6 = listener6(ps);
+            if (l6 < 0) { close(filler); close(l4); l4 = -1; }
+        }
+        check("a full listener on 127.0.0.1 and one on ::1, one port", 1, l4 >= 0 && l6 >= 0);
+        check("bh pinned", 2, transport_pin_host("bh"));
+        fd = dial_logged("bh", ps);
+        /* catches: IPv6 held back while a black-holed IPv4 attempt waits out the deadline */
+        check("IPv4 black hole, IPv6 listens: connected", 1, fd >= 0);
+        check("IPv4 black hole, IPv6 listens: over IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
+        check_str("IPv4 black hole, IPv6 listens: nothing failed", "", g_err);
+        if (fd >= 0) close(fd);
+        close(filler);
+        close(l4);
+        close(l6);
+
+        l6 = listen_on(AF_INET6, &ps, 4);
+        check("a listener on ::1", 1, l6 >= 0);
+        check("quiet pinned", 3, transport_pin_host("quiet"));
+        fd = dial_logged("quiet", ps);
+        snprintf(want, sizeof want, "tunvless[info]: quiet:%u — connected after 1 of 2 addresses failed\n", ps);
+        /* catches: an address refused for want of a route counted as one that failed or as one tried */
+        check("unrouted IPv6 left out of the count: connected", 1, fd >= 0);
+        check_str("unrouted IPv6 left out of the count", want, g_err);
+        if (fd >= 0) close(fd);
+        if (l6 >= 0) close(l6);
+
+        pthread_t th;
+        int th_ok;
         ps = 0;
         l4 = full_listener(AF_INET, &ps, &filler);
-        if (l4 < 0) break;
-        l6 = listener6(ps);
-        if (l6 < 0) { close(filler); close(l4); l4 = -1; }
-    }
-    check("a full listener on 127.0.0.1 and one on ::1, one port", 1, l4 >= 0 && l6 >= 0);
-    check("bh pinned", 2, transport_pin_host("bh"));
-    fd = dial_logged("bh", ps);
-    /* catches: IPv6 held back while a black-holed IPv4 attempt waits out the deadline */
-    check("IPv4 black hole, IPv6 listens: connected", 1, fd >= 0);
-    check("IPv4 black hole, IPv6 listens: over IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
-    check_str("IPv4 black hole, IPv6 listens: nothing failed", "", g_err);
-    if (fd >= 0) close(fd);
-    close(filler);
-    close(l4);
-    close(l6);
+        check("a full listener on 127.0.0.1", 1, l4 >= 0);
+        th_ok = l4 >= 0 && pthread_create(&th, NULL, accept_late, &l4) == 0;
+        check("slowx pinned", 2, transport_pin_host("slowx"));
+        fd = dial_logged("slowx", ps);
+        if (th_ok) pthread_join(th, NULL);
+        /* catches: an IPv6 address without a route tried and logged as failed while IPv4 was still connecting */
+        check("IPv4 slow, IPv6 without a route: connected", 1, fd >= 0);
+        check("IPv4 slow, IPv6 without a route: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+        check_str("IPv4 slow, IPv6 without a route: no failed address told", "", g_err);
+        if (fd >= 0) close(fd);
+        if (l4 >= 0) { close(filler); close(l4); }
 
-    l6 = listen_on(AF_INET6, &ps, 4);
-    check("a listener on ::1", 1, l6 >= 0);
-    check("quiet pinned", 3, transport_pin_host("quiet"));
-    fd = dial_logged("quiet", ps);
-    snprintf(want, sizeof want, "tunvless[info]: quiet:%u — connected after 1 of 2 addresses failed\n", ps);
-    /* catches: an address refused for want of a route counted as one that failed or as one tried */
-    check("unrouted IPv6 left out of the count: connected", 1, fd >= 0);
-    check_str("unrouted IPv6 left out of the count", want, g_err);
-    if (fd >= 0) close(fd);
-    if (l6 >= 0) close(l6);
-
-    pthread_t th;
-    int th_ok;
-    ps = 0;
-    l4 = full_listener(AF_INET, &ps, &filler);
-    check("a full listener on 127.0.0.1", 1, l4 >= 0);
-    th_ok = l4 >= 0 && pthread_create(&th, NULL, accept_late, &l4) == 0;
-    check("slowx pinned", 2, transport_pin_host("slowx"));
-    fd = dial_logged("slowx", ps);
-    if (th_ok) pthread_join(th, NULL);
-    /* catches: an IPv6 address without a route tried and logged as failed while IPv4 was still connecting */
-    check("IPv4 slow, IPv6 without a route: connected", 1, fd >= 0);
-    check("IPv4 slow, IPv6 without a route: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
-    check_str("IPv4 slow, IPv6 without a route: no failed address told", "", g_err);
-    if (fd >= 0) close(fd);
-    if (l4 >= 0) { close(filler); close(l4); }
-
-    uint16_t pb = 0;
-    l4 = l6 = -1;
-    for (int tries = 0; tries < 50 && l6 < 0; tries++) {
-        pb = 0;
+        uint16_t pb = 0;
+        l4 = l6 = -1;
+        for (int tries = 0; tries < 50 && l6 < 0; tries++) {
+            pb = 0;
+            l4 = listen_on(AF_INET, &pb, 4);
+            if (l4 < 0) break;
+            l6 = listen_on(AF_INET6, &pb, 4);
+            close(l4);
+        }
+        check("back pinned", 2, transport_pin_host("back"));
+        fd = dial_logged("back", pb);
+        check("back: the IPv6 winner", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
+        if (fd >= 0) close(fd);
+        if (l6 >= 0) close(l6);
+        int f6 = -1;
+        l6 = full_listener(AF_INET6, &pb, &f6);
         l4 = listen_on(AF_INET, &pb, 4);
-        if (l4 < 0) break;
-        l6 = listen_on(AF_INET6, &pb, 4);
-        close(l4);
+        check("back: a full listener on ::1 and one on 127.0.0.1, the same port", 1, l6 >= 0 && l4 >= 0);
+        fd = dial_logged("back", pb);
+        /* catches: IPv4 held back behind an IPv6 winner that stopped answering, so every dial times out */
+        check("IPv6 winner silent: connected", 1, fd >= 0);
+        check("IPv6 winner silent: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+        if (fd >= 0) close(fd);
+        if (l6 >= 0) { close(f6); close(l6); }
+        if (l4 >= 0) close(l4);
     }
-    check("back pinned", 2, transport_pin_host("back"));
-    fd = dial_logged("back", pb);
-    check("back: the IPv6 winner", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
-    if (fd >= 0) close(fd);
-    if (l6 >= 0) close(l6);
-    int f6 = -1;
-    l6 = full_listener(AF_INET6, &pb, &f6);
-    l4 = listen_on(AF_INET, &pb, 4);
-    check("back: a full listener on ::1 and one on 127.0.0.1, the same port", 1, l6 >= 0 && l4 >= 0);
-    fd = dial_logged("back", pb);
-    /* catches: IPv4 held back behind an IPv6 winner that stopped answering, so every dial times out */
-    check("IPv6 winner silent: connected", 1, fd >= 0);
-    check("IPv6 winner silent: over IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
-    if (fd >= 0) close(fd);
-    if (l6 >= 0) { close(f6); close(l6); }
-    if (l4 >= 0) close(l4);
 
     uint16_t pr = 0;
     l4 = listen_on(AF_INET, &pr, 1);
@@ -963,88 +971,92 @@ int main(void) {
     /* catches: an IPv6 address without a route hiding that the node's IPv4 refused */
     check("IPv4 refused, IPv6 without a route: refused", TR_ECONNREFUSED, dial_logged("refnr", pr));
 
-    uint16_t po = 0;
-    int lo3 = -1, lo4 = -1;
-    l6 = -1;
-    for (int tries = 0; tries < 50 && lo4 < 0; tries++) {
-        po = 0;
-        l6 = listen_on(AF_INET6, &po, 4);
-        if (l6 < 0) break;
+    if (g_lo6) {
+        uint16_t po = 0;
+        int lo3 = -1, lo4 = -1;
+        l6 = -1;
+        for (int tries = 0; tries < 50 && lo4 < 0; tries++) {
+            po = 0;
+            l6 = listen_on(AF_INET6, &po, 4);
+            if (l6 < 0) break;
+            lo3 = listen4_at(0x7f000003u, po);
+            lo4 = lo3 >= 0 ? listen4_at(0x7f000004u, po) : -1;
+            if (lo4 < 0) { if (lo3 >= 0) close(lo3); close(l6); lo3 = -1; l6 = -1; }
+        }
+        check("listeners on ::1, 127.0.0.3 and 127.0.0.4, one port", 1, l6 >= 0 && lo3 >= 0 && lo4 >= 0);
+        if (lo3 >= 0) close(lo3);
+        if (lo4 >= 0) close(lo4);
+        check("order pinned", 4, transport_pin_host("order"));
+        fd = dial_logged("order", po);
+        check("order: the IPv6 winner", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
+        if (fd >= 0) close(fd);
+        if (l6 >= 0) close(l6);
+        int fo = -1;
+        l6 = full_listener(AF_INET6, &po, &fo);
         lo3 = listen4_at(0x7f000003u, po);
-        lo4 = lo3 >= 0 ? listen4_at(0x7f000004u, po) : -1;
-        if (lo4 < 0) { if (lo3 >= 0) close(lo3); close(l6); lo3 = -1; l6 = -1; }
+        lo4 = listen4_at(0x7f000004u, po);
+        check("order: a full listener on ::1, listeners on 127.0.0.3 and 127.0.0.4", 1, l6 >= 0 && lo3 >= 0 && lo4 >= 0);
+        fd = dial_logged("order", po);
+        struct sockaddr_in pa = { 0 };
+        socklen_t pal = sizeof pa;
+        if (fd >= 0) getpeername(fd, (struct sockaddr *)&pa, &pal);
+        /* catches: the winner swapped into place, so a later IPv6 address jumps ahead of the first IPv4 */
+        check("IPv6 winner silent: the first IPv4 next", 0x7f000003L, pa.sin_family == AF_INET ? (long)ntohl(pa.sin_addr.s_addr) : -1);
+        if (fd >= 0) close(fd);
+        if (l6 >= 0) { close(fo); close(l6); }
+        if (lo3 >= 0) close(lo3);
+        if (lo4 >= 0) close(lo4);
     }
-    check("listeners on ::1, 127.0.0.3 and 127.0.0.4, one port", 1, l6 >= 0 && lo3 >= 0 && lo4 >= 0);
-    if (lo3 >= 0) close(lo3);
-    if (lo4 >= 0) close(lo4);
-    check("order pinned", 4, transport_pin_host("order"));
-    fd = dial_logged("order", po);
-    check("order: the IPv6 winner", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
-    if (fd >= 0) close(fd);
-    if (l6 >= 0) close(l6);
-    int fo = -1;
-    l6 = full_listener(AF_INET6, &po, &fo);
-    lo3 = listen4_at(0x7f000003u, po);
-    lo4 = listen4_at(0x7f000004u, po);
-    check("order: a full listener on ::1, listeners on 127.0.0.3 and 127.0.0.4", 1, l6 >= 0 && lo3 >= 0 && lo4 >= 0);
-    fd = dial_logged("order", po);
-    struct sockaddr_in pa = { 0 };
-    socklen_t pal = sizeof pa;
-    if (fd >= 0) getpeername(fd, (struct sockaddr *)&pa, &pal);
-    /* catches: the winner swapped into place, so a later IPv6 address jumps ahead of the first IPv4 */
-    check("IPv6 winner silent: the first IPv4 next", 0x7f000003L, pa.sin_family == AF_INET ? (long)ntohl(pa.sin_addr.s_addr) : -1);
-    if (fd >= 0) close(fd);
-    if (l6 >= 0) { close(fo); close(l6); }
-    if (lo3 >= 0) close(lo3);
-    if (lo4 >= 0) close(lo4);
 
     check("six: pinned", 1, transport_pin_host("six"));
     check("six: counted", 1, transport_pin_count("six"));
     /* catches: a connect refused at once for want of a route told as a timeout */
-    check("six: no route", TR_EUNREACH, dial_logged("six", 443));
+    if (g_lo6) check("six: no route", TR_EUNREACH, dial_logged("six", 443));
     uint32_t a4[4];
     check("six: no IPv4 route address", 0, transport_pinned_addrs("six", a4, 4));
     check("not pinned: counted 0", 0, transport_pin_count("nobody"));
     check("two: counted", 2, transport_pin_count("two"));
 
-    struct tr_ip lo6;
-    put6(&lo6, "::1");
-    transport_set_bind_dev("lo");
-    g_bind_told = 0;
-    fd = attempt_logged(&lo6, p6);
-    char dev[IFNAMSIZ] = "";
-    socklen_t dl = sizeof dev;
-    if (fd < 0) {
-        const char *pre = "tunvless[warn]: cannot bind a socket for the node to lo";
-        check("IPv6 socket without its device is not used", 1, !strncmp(g_err, pre, strlen(pre)));
-    } else if (getenv("TUNVLESS_NO_SOCKOPT_READ")) {
-        printf("dialmatch: the device of a socket cannot be read here (qemu-user), not checked\n");
-    } else {
-        getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dl);
-        check_str("IPv6 socket bound to the device", "lo", dev);
-    }
-    if (fd >= 0) close(fd);
-    transport_set_bind_dev(NULL);
+    if (g_lo6) {
+        struct tr_ip lo6;
+        put6(&lo6, "::1");
+        transport_set_bind_dev("lo");
+        g_bind_told = 0;
+        fd = attempt_logged(&lo6, p6);
+        char dev[IFNAMSIZ] = "";
+        socklen_t dl = sizeof dev;
+        if (fd < 0) {
+            const char *pre = "tunvless[warn]: cannot bind a socket for the node to lo";
+            check("IPv6 socket without its device is not used", 1, !strncmp(g_err, pre, strlen(pre)));
+        } else if (getenv("TUNVLESS_NO_SOCKOPT_READ")) {
+            printf("dialmatch: the device of a socket cannot be read here (qemu-user), not checked\n");
+        } else {
+            getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dl);
+            check_str("IPv6 socket bound to the device", "lo", dev);
+        }
+        if (fd >= 0) close(fd);
+        transport_set_bind_dev(NULL);
 
-    transport_set_sock_mark(0x10000);
-    g_mark_told = 0;
-    fd = attempt_logged(&lo6, p6);
-    if (fd >= 0) {
-        uint32_t mk = 0;
-        socklen_t ml = sizeof mk;
-        getsockopt(fd, SOL_SOCKET, SO_MARK, &mk, &ml);
-        check("IPv6 socket carries the mark", 0x10000, mk);
-        close(fd);
-    } else {
-        const char *pre = "tunvless[warn]: cannot set mark 0x00010000 on a socket to the node";
-        check("IPv6 socket without its mark is not used", 1, !strncmp(g_err, pre, strlen(pre)));
+        transport_set_sock_mark(0x10000);
+        g_mark_told = 0;
+        fd = attempt_logged(&lo6, p6);
+        if (fd >= 0) {
+            uint32_t mk = 0;
+            socklen_t ml = sizeof mk;
+            getsockopt(fd, SOL_SOCKET, SO_MARK, &mk, &ml);
+            check("IPv6 socket carries the mark", 0x10000, mk);
+            close(fd);
+        } else {
+            const char *pre = "tunvless[warn]: cannot set mark 0x00010000 on a socket to the node";
+            check("IPv6 socket without its mark is not used", 1, !strncmp(g_err, pre, strlen(pre)));
+        }
+        transport_set_sock_mark(0);
     }
-    transport_set_sock_mark(0);
     t_reach_parallel();
     t_reach_mark_refused();
     t_reach_deadline();
     t_reach_no_fd();
-    t_reach_v4_first();
+    if (g_lo6) t_reach_v4_first();
     t_reach_cache_keeps_the_round();
     return unit_done("dialmatch");
 }

@@ -14,6 +14,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 static int unit_pass, unit_fail;
 
@@ -51,6 +54,15 @@ static inline void check_hex(const char *what, const char *want, const uint8_t *
     if (strcmp(want, got) == 0) { unit_pass++; return; }
     unit_fail++;
     printf("     want: %s\n     got:  %s\n", want, got);
+}
+
+static inline int unit_have_lo6(void) {
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (s < 0) return 0;
+    int ok = bind(s, (struct sockaddr *)&a, sizeof a) == 0;
+    close(s);
+    return ok;
 }
 
 static inline int unit_done(const char *name) {

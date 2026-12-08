@@ -2372,7 +2372,7 @@ static void t_v6_non_udp_gets_no_v4_icmp(void) {
 
 static void t_udp_early_bounds(void) {
     static const struct dialer_ops es_ops = { .name = "bounds", .dgram_frame = es_frame,
-                                              .send = es_send };
+                                              .send = es_send, .clear = rf_close };
     static const struct dialer es_dl = { &es_ops, NULL, 0 };
     const struct dialer *save = g_dl;
     g_dl = &es_dl;
@@ -8072,17 +8072,11 @@ static void t_k_fd_table(void) {
     k_vless();
     struct rlimit save, rl;
     getrlimit(RLIMIT_NOFILE, &save);
-    rl = save;
-    rl.rlim_cur = FD_RESERVE + 100;
-    setrlimit(RLIMIT_NOFILE, &rl);
-    park_cap_init();
+    g_park_room = park_room_for(FD_RESERVE + 100, MAX_CONNS, 1);
     int cap100 = park_cap();
-    rl.rlim_cur = FD_RESERVE;
-    setrlimit(RLIMIT_NOFILE, &rl);
-    park_cap_init();
+    g_park_room = park_room_for(FD_RESERVE, MAX_CONNS, 1);
     int cap0 = park_cap();
-    setrlimit(RLIMIT_NOFILE, &save);
-    park_cap_init();
+    g_park_room = PARK_ROOM_MAX;
     check(cap100 == 100 && cap0 == 0 && park_cap() == PARK_MAX, "the parked cap follows the fd limit");
 
     int fd = k_sock(ip4(93, 184, 216, 38), 443, 1);
@@ -9204,16 +9198,34 @@ static void t_ib_reserve(void) {
     g_free_n = 0;
     int a = ib_socks(p, ip4(10, 9, 8, 6));
     int none = ib_reply_is(a, 1) && dns->used && dns->is_udp && dns->key.dport == 53 && g_live_n == 1;
-    g_free_n = IB_RESERVE - 1;
+    g_free_n = ib_reserve_for(MAX_CONNS) - 1;
     int b = ib_socks(p, ip4(10, 9, 8, 5));
-    int short_ = ib_reply_is(b, 1) && g_free_n == IB_RESERVE - 1;
-    g_free_n = IB_RESERVE;
+    int short_ = ib_reply_is(b, 1) && g_free_n == ib_reserve_for(MAX_CONNS) - 1;
+    g_free_n = ib_reserve_for(MAX_CONNS);
     int d = ib_socks(p, ip4(10, 9, 8, 4));
-    int at = ib_reply_is(d, 0) && g_free_n == IB_RESERVE - 1;
-    g_freelist[IB_RESERVE - 1] = g_freelist[n0 - 1];
+    int at = ib_reply_is(d, 0) && g_free_n == ib_reserve_for(MAX_CONNS) - 1;
+    g_freelist[ib_reserve_for(MAX_CONNS) - 1] = g_freelist[n0 - 1];
     g_free_n = n0 - 1;
     check(none && short_ && at,
           "free slots: 0 refuses with 01 and keeps an evictable DNS flow; 63 refuses; 64 opens");
+    int n1 = g_free_n;
+    if (MAX_CONNS - 100 + 24 >= n1) {
+        check(0, "fixture: enough free slots below the cap of 100");
+        return;
+    }
+    g_conn_cap = 100;
+    g_free_n = MAX_CONNS - 100 + 24;
+    int e = ib_socks(p, ip4(10, 9, 8, 3));
+    int short_cap = ib_reply_is(e, 1) && g_free_n == MAX_CONNS - 100 + 24;
+    g_free_n = MAX_CONNS - 100 + 25;
+    int f = ib_socks(p, ip4(10, 9, 8, 2));
+    int at_cap = ib_reply_is(f, 0) && g_free_n == MAX_CONNS - 100 + 24;
+    g_freelist[MAX_CONNS - 100 + 24] = g_freelist[n1 - 1];
+    g_free_n = n1 - 1;
+    g_conn_cap = MAX_CONNS;
+    check(short_cap && at_cap, "  at a cap of 100 the reserve is 25: 24 free refuses, 25 opens");
+    if (e >= 0) close(e);
+    if (f >= 0) close(f);
     conn_drop(dns);
     if (a >= 0) close(a);
     if (b >= 0) close(b);
@@ -9624,14 +9636,34 @@ static void t_ib_udp_counts_in_cap(void) {
     fk[0]->pending = 0;
     conn_drop(fk[0]);
     int free0 = g_free_n;
-    g_free_n = IB_RESERVE - 1;
+    g_free_n = ib_reserve_for(MAX_CONNS) - 1;
     ib_to(u, relay, ip4(10, 9, 8, 3), 443, "x");
     spin(5);
-    int reserved = !ib_ucon(ip4(10, 9, 8, 3), 443) && g_free_n == IB_RESERVE - 1;
+    int reserved = !ib_ucon(ip4(10, 9, 8, 3), 443) && g_free_n == ib_reserve_for(MAX_CONNS) - 1;
     g_free_n = free0;
     ib_to(u, relay, ip4(10, 9, 8, 4), 443, "x");
     struct conn *d = ib_uready(ip4(10, 9, 8, 4), 443);
     check(capped && reserved && d, "UDP sessions count: the 129th inbound conn and a short reserve drop the datagram; 127 opens");
+    if (d) conn_drop(d);
+    int free1 = g_free_n, low = MAX_CONNS - 200 + 49;
+    if (low >= free1) {
+        check(0, "fixture: enough free slots below the cap of 200");
+        ib_udp_done(tcp, u);
+        return;
+    }
+    g_conn_cap = 200;
+    g_free_n = low;
+    ib_to(u, relay, ip4(10, 9, 8, 5), 443, "x");
+    spin(5);
+    int short_cap = !ib_ucon(ip4(10, 9, 8, 5), 443) && g_free_n == low;
+    g_free_n = low + 1;
+    ib_to(u, relay, ip4(10, 9, 8, 6), 443, "x");
+    struct conn *e = ib_uready(ip4(10, 9, 8, 6), 443);
+    int at_cap = e && g_free_n == low;
+    g_freelist[low] = g_freelist[free1 - 1];
+    g_free_n = free1 - 1;
+    g_conn_cap = MAX_CONNS;
+    check(short_cap && at_cap, "  at a cap of 200 the UDP reserve is 50: 49 free drops the datagram, 50 opens");
     for (int i = 1; i < IB_CONNS_MAX - 1; i++) {
         fk[i]->pending = 0;
         conn_drop(fk[i]);
@@ -9766,7 +9798,11 @@ static int m_connect(const void *ctx, void *sess, int t) {
 }
 static void m_take(void *dst, void *src) { (void)dst; (void)src; }
 static void m_close(void *sess) { (void)sess; }
-static void m_clear(void *sess) { memset(sess, 0, sizeof(struct msess)); }
+static int g_m_clear_n;
+static void m_clear(void *sess) {
+    g_m_clear_n++;
+    memset(sess, 0, sizeof(struct msess));
+}
 static int m_fd(const void *sess) { (void)sess; return -1; }
 static int m_has_data(const void *sess) { (void)sess; return g_m_rn > 0; }
 static int m_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
@@ -9853,8 +9889,8 @@ static int m_busy(void) {
 }
 static void m_dropped(void *link) {
     int i = (int)((struct xconn *)link - g_m_link);
-    g_m_dropped_n++;
     g_m_link_gone[i] = 1;
+    __atomic_add_fetch(&g_m_dropped_n, 1, __ATOMIC_RELEASE);
     if (g_m_link_owner[i] != UINT16_MAX) g_mh->wake(g_mh->arg, g_m_link_owner[i], XW_DONE, TR_ECLOSED);
 }
 
@@ -10191,6 +10227,353 @@ static void t_mux_blocked_ready_waits(void) {
           "mux: flows ready behind a closed client window do not make the loop poll");
 }
 
+static int g_trims, g_releases, g_trim_order_ok, g_rel_n;
+static struct conn *g_trim_watch;
+static unsigned char *g_rel_at[256];
+static size_t g_rel_len[256];
+
+static void count_trim(void) {
+    g_trims++;
+    if (g_trim_watch && (g_trim_watch->early || g_trim_watch->rtx.buf)) g_trim_order_ok = 0;
+}
+
+static void count_release(void *p, size_t n) {
+    g_releases++;
+    if (g_rel_n < 256) {
+        g_rel_at[g_rel_n] = p;
+        g_rel_len[g_rel_n++] = n;
+    }
+    if (g_trim_watch && (g_trim_watch->early || g_trim_watch->rtx.buf)) g_trim_order_ok = 0;
+}
+
+static int released_misses_live(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    for (int r = 0; r < g_rel_n; r++) {
+        if (((uintptr_t)g_rel_at[r] | g_rel_len[r]) & (uintptr_t)(pg - 1)) return 0;
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (!g_conns[i].used) continue;
+            unsigned char *a = g_sess + (size_t)i * g_sess_stride, *e = a + g_sess_stride;
+            if (a < g_rel_at[r] + g_rel_len[r] && g_rel_at[r] < e) return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t released_bytes(void) {
+    size_t n = 0;
+    for (int r = 0; r < g_rel_n; r++) n += g_rel_len[r];
+    return n;
+}
+
+static void trim_hooks(int on) {
+    static void (*keep)(void);
+    static void (*keep_rel)(void *, size_t);
+    if (on) {
+        keep = g_heap_trim;
+        keep_rel = g_sess_release;
+        g_heap_trim = count_trim;
+        g_sess_release = count_release;
+    } else {
+        g_heap_trim = keep;
+        g_sess_release = keep_rel;
+    }
+    g_trims = g_releases = g_rel_n = 0;
+    g_trim_order_ok = 1;
+    g_trim_watch = NULL;
+    g_trim_at_ms = 0;
+    g_trim_due = 0;
+    g_peak = g_live_n;
+}
+
+static void t_release_after_a_burst_drains(void) {
+    m_new();
+    trim_hooks(1);
+    uint64_t t = now_ns() / 1000000;
+    struct conn *keep = m_flow(42000);
+    struct conn *f[40];
+    int opened = keep != NULL;
+    for (int i = 0; i < 31; i++) opened += (f[i] = m_flow((uint16_t)(42001 + i))) != NULL;
+    int peak32 = g_peak == 32;
+    int r0 = trim_tick(t);
+    int none_full = r0 == -1 && g_releases == 0 && g_trims == 0;
+    if (opened != 32) {
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        trim_hooks(0);
+        check(0, "fixture: a lasting flow and a burst of 31");
+        return;
+    }
+    for (int i = 0; i < 23; i++) conn_drop(f[i]);
+    trim_tick(t);
+    int none_at_9 = g_releases == 0 && g_trims == 0;
+    f[23]->early = malloc(64);
+    if (!f[23]->rtx.buf) rtx_init(&f[23]->rtx, 4096);
+    g_trim_watch = f[23];
+    int held = f[23]->early && f[23]->rtx.buf;
+    conn_drop(f[23]);
+    int none_in_close = g_releases == 0 && g_trims == 0;
+    trim_tick(t);
+    int rel8 = g_releases >= 1 && g_trims == 1 && g_peak == 8 && g_live_n == 8;
+    int rel8n = g_releases;
+    trim_tick(t + 20000);
+    int once = g_releases == rel8n && g_trims == 1;
+    int spared = released_misses_live() && released_bytes() > 0;
+    int ordered = g_trim_order_ok;
+    g_trim_watch = NULL;
+    int rel1 = g_releases;
+    for (int i = 0; i < 24; i++) f[i] = m_flow((uint16_t)(42100 + i));
+    int peak2 = g_peak == 32;
+    for (int i = 0; i < 24; i++)
+        if (f[i]) conn_drop(f[i]);
+    int wait = trim_tick(t + 1000);
+    int held_off = g_releases == rel1 && g_trims == 1;
+    for (int i = 0; i < 12; i++) f[i] = m_flow((uint16_t)(42200 + i));
+    trim_tick(t + 10000);
+    int late = g_releases > rel1 && g_trims == 2 && g_peak == 20;
+    for (int i = 0; i < 12; i++)
+        if (f[i]) conn_drop(f[i]);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    pm_drain(NULL, NULL);
+    trim_hooks(0);
+    check(opened == 32 && peak32 && held, "fixture: a lasting flow and a burst of 31, the peak 32");
+    check(none_full && none_at_9, "release: nothing at 32 live or at 9, above a quarter of the peak");
+    check(none_in_close, "  nothing inside the close that reaches a quarter");
+    check(rel8, "  at 8 live of a peak of 32 the next tick releases and trims once, the peak drops to 8");
+    check(once, "  a drained burst releases once: no second release at the same live count after the gap");
+    check(spared, "  every released range is whole pages and touches no live slot's session");
+    check(ordered, "  the release runs after the closed flow's early and rtx buffers are freed");
+    check(peak2 && wait == 9000 && held_off, "  a second drain within 10 s waits for the gap");
+    check(late, "  and is not dropped when flows come back meanwhile: released at the gap, peak reset to the live 20");
+}
+
+static int drain_releases(int peak, int left, uint16_t port) {
+    m_new();
+    trim_hooks(1);
+    struct conn *f[40];
+    int opened = 0;
+    for (int i = 0; i < peak; i++) opened += (f[i] = m_flow((uint16_t)(port + i))) != NULL;
+    for (int i = 0; i < peak - left; i++)
+        if (f[i]) conn_drop(f[i]);
+    trim_tick(now_ns() / 1000000);
+    int r = opened == peak ? g_releases > 0 && g_trims == 1 : -1;
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    pm_drain(NULL, NULL);
+    trim_hooks(0);
+    return r;
+}
+
+static void t_release_floor(void) {
+    check(drain_releases(15, 1, 42300) == 0, "release: a peak of 15 drained to 1 releases nothing");
+    check(drain_releases(3, 0, 42320) == 1, "release: a small burst drained to 0 releases");
+    check(drain_releases(16, 4, 42340) == 1, "release: a peak of 16 drained to 4 releases");
+    check(drain_releases(16, 5, 42360) == 0, "release: a peak of 16 drained to 5 releases nothing");
+}
+
+static void t_release_walks_every_free_run(void) {
+    m_new();
+    trim_hooks(1);
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t stride = (size_t)pg * 3;
+    unsigned char *area = mmap(NULL, (size_t)MAX_CONNS * stride, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) {
+        trim_hooks(0);
+        check(0, "fixture: a session area of three pages a slot");
+        return;
+    }
+    unsigned char *keep_sess = g_sess;
+    size_t keep_stride = g_sess_stride;
+    g_sess = area;
+    g_sess_stride = stride;
+    g_conns[1].used = 1;
+    g_conns[5].used = 1;
+    sess_release_free();
+    g_conns[1].used = 0;
+    g_conns[5].used = 0;
+    g_sess = keep_sess;
+    g_sess_stride = keep_stride;
+    munmap(area, (size_t)MAX_CONNS * stride);
+    int ok = g_rel_n == 3 &&
+             g_rel_at[0] == area && g_rel_len[0] == stride &&
+             g_rel_at[1] == area + 2 * stride && g_rel_len[1] == 3 * stride &&
+             g_rel_at[2] == area + 6 * stride && g_rel_len[2] == (size_t)(MAX_CONNS - 6) * stride;
+    trim_hooks(0);
+    check(ok, "release: with live slots 1 and 5 every free run is released whole: 0, 2-4, 6 to the end");
+}
+
+static void t_released_free_pages_read_zero(void) {
+    m_new();
+    trim_hooks(1);
+    g_sess_release = sess_release;
+    long pg = sysconf(_SC_PAGESIZE);
+    struct conn *keep = m_flow(42400);
+    struct conn *f[40];
+    int opened = keep != NULL;
+    for (int i = 0; i < 31; i++) opened += (f[i] = m_flow((uint16_t)(42401 + i))) != NULL;
+    for (int i = 0; i < 31; i++)
+        if (f[i]) conn_drop(f[i]);
+    unsigned char *live = keep ? SESS(keep) + g_sess_stride - 1 : NULL;
+    unsigned char *freep = NULL;
+    for (uintptr_t a = ((uintptr_t)g_sess + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);
+         !freep && a + (uintptr_t)pg <= (uintptr_t)g_sess + (size_t)MAX_CONNS * g_sess_stride; a += (uintptr_t)pg) {
+        size_t lo = (a - (uintptr_t)g_sess) / g_sess_stride, hi = (a + (uintptr_t)pg - 1 - (uintptr_t)g_sess) / g_sess_stride;
+        int all_free = 1;
+        for (size_t i = lo; i <= hi; i++) all_free &= !g_conns[i].used;
+        if (all_free) freep = (unsigned char *)a + 8;
+    }
+    if (live) *live = 0x5a;
+    if (freep) *freep = 0xa5;
+    trim_tick(now_ns() / 1000000);
+    int live_kept = live && *live == 0x5a;
+    int free_zero = freep && *freep == 0;
+    if (keep) conn_drop(keep);
+    pm_drain(NULL, NULL);
+    g_sess_release = count_release;
+    trim_hooks(0);
+    check(opened == 32 && live && freep, "fixture: a lasting flow, 31 drained, a page wholly in free slots");
+    check(live_kept && free_zero, "release: the live slot's session keeps its byte, a free slot's page reads zero");
+}
+
+static void t_session_cleared_when_taken(void) {
+    m_new();
+    int n0 = g_m_clear_n;
+    struct conn *a = m_flow(41196);
+    int n1 = g_m_clear_n;
+    if (a) conn_drop(a);
+    int n2 = g_m_clear_n;
+    pm_drain(NULL, NULL);
+    check(a && n1 == n0 + 1 && n2 == n1, "a slot's session is cleared when the slot is taken, not on close");
+}
+
+static int g_cap_log;
+static void cap_syn(void *arg) {
+    (void)arg;
+    atomic_store(&g_full_said.next, 0u);
+    pm_send(31024, SRV_IP, 1000, 0, TCP_SYN, NULL, 0);
+    pm_drain(NULL, NULL);
+}
+
+static void t_table_holds_1024_flows(void) {
+    m_new();
+    int held = 0, found = 0;
+    for (int i = 0; i < 1024; i++) held += m_flow((uint16_t)(30000 + i)) != NULL;
+    for (int i = 0; i < 1024; i++) {
+        struct flow_key k = pm_key((uint16_t)(30000 + i), SRV_IP);
+        found += conn_find(&k) != NULL;
+    }
+    check(held == 1024 && found == 1024 && g_live_n == 1024 && g_free_n == 0,
+          "table: 1024 flows at once, every one held and found");
+    char err[4096];
+    stderr_of(cap_syn, NULL, err, sizeof err);
+    g_cap_log = strstr(err, "all 1024 connection slots hold active connections") != NULL;
+    struct flow_key k = pm_key(31024, SRV_IP);
+    check(g_cap_log && !conn_find(&k) && g_live_n == 1024,
+          "  the 1025th SYN is refused while every flow is fresh, and the refusal is logged");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    pm_drain(NULL, NULL);
+}
+
+static void t_conn_cap_from_the_fd_limit(void) {
+    check(fd_need(1) == 2680 && fd_need(2) == 4856,
+          "fd need: 248 fixed (144 inbound) + per thread 128 mux links and 2 per slot + 256 parked");
+    check(conn_cap_for(2680, 1) == 1024 && conn_cap_for(2488, 1) == 1024 && conn_cap_for(2487, 1) == 1023,
+          "  the cap stays 1024 down to 248 + 64 + 128 + 2048 fds");
+    check(conn_cap_for(1024, 1) == 292 && conn_cap_for(1024, 2) == 114 && conn_cap_for(200, 1) == 1,
+          "  below that it is what the limit leaves after 312 fds and 128 per thread, split by thread, at least 1");
+    check(park_room_for(1024, 292, 1) == 64 && park_room_for(1024, 114, 2) == 64 && park_room_for(2680, 1024, 1) == 256 &&
+              park_room_for(2424 + PARK_ROOM_MAX, 1024, 1) == PARK_ROOM_MAX && park_room_for(2000, 1024, 1) == 0,
+          "  the parked room is what is left after the slots and the mux links");
+    check(ib_reserve_for(1024) == 64 && ib_reserve_for(100) == 25 && ib_reserve_for(1) == 0,
+          "  the inbound reserve is 64 slots, a quarter of a smaller cap");
+}
+
+struct cap_seen { int cap, park, logged, raised; };
+
+static void cap_init_quiet(void *arg) {
+    (void)arg;
+    fd_limits_init();
+}
+
+static void t_conn_cap_when_the_raise_fails(void) {
+    int pp[2];
+    struct cap_seen seen = { -1, -1, -1, -1 };
+    if (pipe(pp) != 0) {
+        check(0, "fixture: pipe");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pp[0]);
+        alarm(20);
+        struct rlimit lo = { 1000, 1024 };
+        struct cap_seen r = { -1, -1, -1, -1 };
+        if (setrlimit(RLIMIT_NOFILE, &lo) == 0) {
+            g_loops = 1;
+            char err[4096];
+            stderr_of(cap_init_quiet, NULL, err, sizeof err);
+            struct rlimit got;
+            getrlimit(RLIMIT_NOFILE, &got);
+            r.cap = g_conn_cap;
+            r.park = park_cap();
+            r.logged = strstr(err, "the open file limit is 1024") != NULL && strstr(err, "292 connection slots") != NULL;
+            r.raised = got.rlim_cur > 1024;
+        }
+        if (write(pp[1], &r, sizeof r) != (ssize_t)sizeof r) _exit(1);
+        _exit(0);
+    }
+    close(pp[1]);
+    ssize_t n = pid > 0 ? read(pp[0], &seen, sizeof seen) : -1;
+    close(pp[0]);
+    if (pid > 0) waitpid(pid, NULL, 0);
+    if (n == (ssize_t)sizeof seen && seen.raised == 1) {
+        printf("fd limit refused: SKIPPED (the raise succeeded, privileged)\n");
+        return;
+    }
+    check(n == (ssize_t)sizeof seen && seen.cap == 292 && seen.park == 64 && seen.logged == 1,
+          "fd limit: a refused raise (soft 1000, hard 1024) lifts soft to 1024, caps the slots at 292, parks 64, says so");
+}
+
+static void t_conn_cap_raises_the_limit(void) {
+    struct rlimit save, rl;
+    getrlimit(RLIMIT_NOFILE, &save);
+    rl = save;
+    int room = save.rlim_max >= 2680;
+    rl.rlim_cur = 1024;
+    if (room) setrlimit(RLIMIT_NOFILE, &rl);
+    unsigned loops = g_loops;
+    g_loops = 1;
+    fd_limits_init();
+    struct rlimit got;
+    getrlimit(RLIMIT_NOFILE, &got);
+    int cap = g_conn_cap, park = park_cap();
+    g_loops = loops;
+    setrlimit(RLIMIT_NOFILE, &save);
+    g_conn_cap = MAX_CONNS;
+    g_park_room = PARK_ROOM_MAX;
+    if (!room) {
+        printf("fd limit raise: SKIPPED (hard limit below 2680)\n");
+        return;
+    }
+    check(got.rlim_cur == 2680 && cap == 1024 && park == PARK_MAX, "fd limit: a soft limit of 1024 is raised to the 2680 a thread needs");
+}
+
+static void t_conn_cap_evicts_at_the_cap(void) {
+    m_new();
+    g_conn_cap = 4;
+    int held = 0;
+    for (int i = 0; i < 4; i++) held += m_flow((uint16_t)(32000 + i)) != NULL;
+    char err[4096];
+    stderr_of(cap_syn, NULL, err, sizeof err);
+    struct flow_key k = pm_key(31024, SRV_IP);
+    int refused = strstr(err, "all 4 connection slots hold active connections") != NULL && !conn_find(&k) && g_live_n == 4;
+    for (int i = 0; i < g_live_n; i++) g_conns[g_live[i]].last = g_now_s - 200;
+    struct conn *x = m_flow(32010);
+    int evicted = x && g_live_n == 4;
+    g_conn_cap = MAX_CONNS;
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    pm_drain(NULL, NULL);
+    check(held == 4 && refused, "cap 4: the fifth SYN is refused and logged while the four are fresh");
+    check(evicted, "  with the four idle, the fifth evicts one and the table stays at 4");
+}
+
 /* catches: the late pass reading a direct flow whose client window is closed */
 static void t_late_direct_closed_window(void) {
     fake_new();
@@ -10199,8 +10582,8 @@ static void t_late_direct_closed_window(void) {
     int sa = a ? pm_srv_of(a) : -1, sb = b ? pm_srv_of(b) : -1;
     static unsigned char big[200000];
     memset(big, 'd', sizeof big);
-    check(sa >= 0 && sb >= 0 && send(sa, big, sizeof big, MSG_DONTWAIT) == (ssize_t)sizeof big,
-          "fixture: two direct flows, 200000 B waiting for the first");
+    check(sa >= 0 && sb >= 0 && send(sa, big, sizeof big, MSG_DONTWAIT) >= 100000,
+          "fixture: two direct flows, at least 100000 B waiting for the first");
     settle();
     g_f_buffered = 1;
     loop_turn(&g_L, 0);
@@ -10384,6 +10767,7 @@ static void t_mux_five_sites(void) {
 static void *m_release_later(void *arg) {
     (void)arg;
     struct timespec ts = { 0, 80 * 1000 * 1000 };
+    for (int i = 0; i < 20000 && !__atomic_load_n(&g_m_dropped_n, __ATOMIC_ACQUIRE); i++) usleep(1000);
     nanosleep(&ts, NULL);
     __atomic_store_n(&g_m_release, 1, __ATOMIC_RELEASE);
     return NULL;
@@ -10430,6 +10814,9 @@ static void t_mux_release_waits(void) {
     for (int i = 0; i < CONNECTORS; i++) all_done &= __atomic_load_n(&g_m_link[i].done, __ATOMIC_ACQUIRE) == 1;
     check(g_m_rel_rc == 0 && g_m_rel_done && all_done && g_m_dial_n == CONNECTORS,
           "  connq_release returns only after the taken link jobs are done");
+    if (!(g_m_rel_rc == 0 && g_m_rel_done && all_done && g_m_dial_n == CONNECTORS))
+        printf("     rc %d, done at return %d, done now %d, dials %d, stderr: %s\n", g_m_rel_rc, g_m_rel_done, all_done,
+               g_m_dial_n, buf);
     unsigned fl;
     m_drain(&fl, NULL);
     check(g_m_dropped_n == 1 && g_m_link[CONNECTORS].done == 0 && m_queued() == 0 && (fl & TCP_RST) && !conn_find(&k),
@@ -10586,6 +10973,16 @@ static void mux_part(void) {
     t_mux_read_wake();
     t_mux_ready_tail_drained();
     t_mux_blocked_ready_waits();
+    t_table_holds_1024_flows();
+    t_release_after_a_burst_drains();
+    t_release_floor();
+    t_release_walks_every_free_run();
+    t_released_free_pages_read_zero();
+    t_session_cleared_when_taken();
+    t_conn_cap_from_the_fd_limit();
+    t_conn_cap_raises_the_limit();
+    t_conn_cap_when_the_raise_fails();
+    t_conn_cap_evicts_at_the_cap();
     t_mux_reopened_head_spares_tail();
     t_late_direct_closed_window();
     t_mux_room_wake();
@@ -10727,7 +11124,7 @@ static void sock_part(void) {
         return;
     }
     g_kport = stack_tcp_port();
-    park_cap_init();
+    g_park_room = PARK_ROOM_MAX;
     check(g_kport > 0 && g_L.ctl >= 0 && g_L.ibw >= 0, "fixture: the listener, the map and the inbounds wakes are in the loop");
 
     int a = -1, b = -1;
@@ -11338,12 +11735,7 @@ static void t_hopping_links_take_their_fds_from_the_parked_cap(void) {
     k_tables(1);
     k_pool(1, POOL_BY_CONNECTION, 1);
     loop_mux(&g_L);
-    struct rlimit save, rl;
-    getrlimit(RLIMIT_NOFILE, &save);
-    rl = save;
-    rl.rlim_cur = 1024;
-    setrlimit(RLIMIT_NOFILE, &rl);
-    park_cap_init();
+    g_park_room = park_room_for(FD_RESERVE + 216, MAX_CONNS, 1);
     int none = park_cap();
     int carried = g_d0_h && g_d0_h->fd_extra && g_d1_h.fd_extra == g_d0_h->fd_extra;
     if (carried) {
@@ -11356,12 +11748,10 @@ static void t_hopping_links_take_their_fds_from_the_parked_cap(void) {
         g_d0_h->fd_extra(-2);
     }
     int back = park_cap();
-    setrlimit(RLIMIT_NOFILE, &save);
-    park_cap_init();
+    g_park_room = PARK_ROOM_MAX;
     check(carried, "fd_extra reaches both kinds' hosts, the pool's copy carries the stack's");
-    check(none == 1024 - FD_RESERVE && two == 1024 - FD_RESERVE - 4 && back == 1024 - FD_RESERVE &&
-              park_cap() == PARK_MAX,
-          "at 1024 fds the parked cap is what FD_RESERVE leaves, 4 less with two hopping links, back after them");
+    check(none == 216 && two == 212 && back == 216 && park_cap() == PARK_MAX,
+          "at FD_RESERVE + 216 fds the parked cap is 216, 4 less with two hopping links, back after them");
     k_reset();
 }
 

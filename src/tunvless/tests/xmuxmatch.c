@@ -508,9 +508,19 @@ static void p_write(int fd, unsigned type, unsigned flags, uint32_t sid, const v
     if (len) memcpy(f + 9, body, len);
     size_t n = 9 + len, off = 0;
     while (off < n) {
-        ssize_t w = send(fd, f + off, n - off, MSG_NOSIGNAL);
-        if (w <= 0) return;
-        off += (size_t)w;
+        ssize_t w = send(fd, f + off, n - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !__atomic_load_n(&g_p.stop, __ATOMIC_ACQUIRE)) {
+            struct pollfd pw = { .fd = fd, .events = POLLOUT };
+            pthread_mutex_unlock(&g_p.mu);
+            poll(&pw, 1, 10);
+            pthread_mutex_lock(&g_p.mu);
+            continue;
+        }
+        return;
     }
 }
 
@@ -730,7 +740,7 @@ static void *p_run(void *arg) {
         struct pollfd pf[PC_MAX + 2];
         int n = 0;
         pthread_mutex_lock(&g_p.mu);
-        if (g_p.stop) {
+        if (__atomic_load_n(&g_p.stop, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&g_p.mu);
             return NULL;
         }
@@ -842,7 +852,7 @@ static void p_start(int mcs) {
     memset(g_p.c, 0, sizeof g_p.c);
     g_p.n = 0;
     g_p.mcs = mcs;
-    g_p.stop = 0;
+    __atomic_store_n(&g_p.stop, 0, __ATOMIC_RELEASE);
     g_p.refuse = g_p.split = g_p.hold = g_p.refuse_post = g_p.post_status = g_p.nowu = g_p.get_ci = 0;
     g_p.shut = g_p.shut2 = g_p.refuse_get = g_p.post_body = 0;
     g_p.pad_post = 0;
@@ -856,9 +866,7 @@ static void p_start(int mcs) {
 }
 
 static void p_stop(void) {
-    pthread_mutex_lock(&g_p.mu);
-    g_p.stop = 1;
-    pthread_mutex_unlock(&g_p.mu);
+    __atomic_store_n(&g_p.stop, 1, __ATOMIC_RELEASE);
     pthread_join(g_p.th, NULL);
     for (int i = 0; i < g_p.n; i++)
         if (g_p.c[i].fd >= 0) close(g_p.c[i].fd);

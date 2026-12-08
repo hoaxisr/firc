@@ -32,7 +32,7 @@ static uint64_t hp_ms(void) { return ms_now(); }
 #include "hy2peer.h"
 
 #define MIB 1048576
-#define NS 330
+#define NS 1034
 #define NP 3
 #define NN 40
 #define TOK_PEER 100
@@ -690,8 +690,12 @@ static void a_dead_link_is_freed_outside_callbacks_and_redialed(void) {
     end();
 }
 
-#define LIVE_F 1000000000000000ull
-#define LIVE_MS(n) (LIVE_F + (uint64_t)(n) * 1000000ull)
+static uint64_t live_f(void) {
+    static uint64_t f;
+    if (!f) f = ms_now() * 1000000ull + 1000000000000000ull;
+    return f;
+}
+#define LIVE_MS(n) (live_f() + (uint64_t)(n) * 1000000ull)
 
 static void a_silence_cut_is_reported_as_a_failed_dial(void) {
     begin();
@@ -2170,20 +2174,20 @@ static void udp_limits_are_named(void) {
     node_make(&n, "127.0.0.1", port);
     check("udp limit: first flow ready", 0, ready_flow(0, &n, "1.2.0.0", 53, 1));
     int ok = 1;
-    for (int i = 1; i < 320; i++) {
+    for (int i = 1; i < 1024; i++) {
         char ip[32];
         snprintf(ip, sizeof ip, "1.2.%d.%d", i / 250, i % 250);
         fl_open(i, &n, ip, 53, 1);
         ok += fl_attach(i, 0) == XA_READY;
     }
-    check("udp limit: 320 flows hold a session each", 320, ok);
-    fl_open(320, &n, "1.3.0.0", 53, 1);
-    check("udp limit: the 321st is refused at attach", HY2_ENOUDP, fl_attach(320, 0));
-    check("udp limit: why says full", 1, why_has(320, HY2_ENOUDP, "UDP sessions full"));
+    check("udp limit: 1024 flows hold a session each", 1024, ok);
+    fl_open(1024, &n, "1.3.0.0", 53, 1);
+    check("udp limit: the 1025th is refused at attach", HY2_ENOUDP, fl_attach(1024, 0));
+    check("udp limit: why says full", 1, why_has(1024, HY2_ENOUDP, "UDP sessions full"));
     fl_close(5);
-    fl_open(320, &n, "1.3.0.0", 53, 1);
-    check("udp limit: a freed session lets the next one in", XA_READY, fl_attach(320, 0));
-    check("udp limit: and it sends", SEND_OK, fl_dgram(320, g_pat, 10));
+    fl_open(1024, &n, "1.3.0.0", 53, 1);
+    check("udp limit: a freed session lets the next one in", XA_READY, fl_attach(1024, 0));
+    check("udp limit: and it sends", SEND_OK, fl_dgram(1024, g_pat, 10));
     end();
 
     begin();

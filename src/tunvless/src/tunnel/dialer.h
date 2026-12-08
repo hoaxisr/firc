@@ -99,7 +99,7 @@ enum { MUXP_EARLY = 0, MUXP_LATE = 1, MUXP_EXIT = 2 };
  * of routes into the tunnel, two open sites filled a table of 64. An idle slot costs little (see
  * the connection table in stack.c and RTX_START). When the table is full, conn_new evicts an idle
  * connection or refuses the SYN and logs it, rather than growing until the OOM killer comes. */
-#define MAX_CONNS 320
+#define MAX_CONNS 1024
 
 #define XC_MAX 64
 #define MUX_HY2_LINKS 32

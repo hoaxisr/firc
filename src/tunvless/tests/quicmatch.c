@@ -28,6 +28,7 @@
 #endif
 
 #define MIB 1048576
+#define PAT_N (4 * MIB)
 #define MAXST 1024
 #define MAXOUT 1024
 
@@ -1744,6 +1745,10 @@ static void dont_fragment_is_set_on_both_families(void) {
         struct qc *q = NULL;
         struct end e;
         char nm[128];
+        if (level[i] == IPPROTO_IPV6 && !unit_have_lo6()) {
+            printf("df %s: SKIPPED (no IPv6 loopback)\n", host[i]);
+            continue;
+        }
         memset(&e, 0, sizeof e);
         cli_cfg(&cc, "h3");
         cc.host = host[i];
@@ -1833,6 +1838,13 @@ static void credit_needs_no_flush_from_the_owner(void) {
     credit_round_no_flush(1);
 }
 
+static int c_cli_acked(struct pair *p, void *a) {
+    (void)a;
+    struct qc_stats st;
+    qc_stats_get(p->c.q, &st);
+    return st.in_flight == 0 && qc_send_held(p->c.q) == 0 && st.cwnd >= 2 * 65536;
+}
+
 static unsigned long burst_calls(int defer) {
     struct pair p;
     struct qc_cfg cc;
@@ -1845,25 +1857,32 @@ static unsigned long burst_calls(int defer) {
     p.s.consume_in_cb = 1;
     pump_until(&p, c_both_hs, NULL, 10000);
     open_stream(&p, &warm);
-    out_static(&p.c, warm, g_pat, MIB, 0);
-    struct want w = { &p.s, warm, MIB };
-    pump_until(&p, c_got, &w, 10000);
     open_stream(&p, &sid);
-    pump_for(&p, 300);
+    struct want w = { &p.s, warm, 0 };
+    while (w.n + MIB <= PAT_N && !c_cli_acked(&p, NULL)) {
+        w.n += MIB;
+        out_static(&p.c, warm, g_pat, w.n, 0);
+        pump_until(&p, c_got, &w, 10000);
+        pump_until(&p, c_cli_acked, NULL, 2000);
+    }
+    char nm[128];
+    snprintf(nm, sizeof nm, "64 sends of 1 KiB, defer %d: fixture: window open before the burst", defer);
+    check(nm, 1, c_cli_acked(&p, NULL));
     struct qc_stats a, b;
     qc_stats_get(p.c.q, &a);
     int took = 0;
     for (int i = 0; i < 64; i++) took += qc_stream_send(p.c.q, sid, g_pat + (size_t)i * 1024, 1024, 0) == 1024;
     qc_flush(p.c.q);
     qc_stats_get(p.c.q, &b);
-    char nm[128];
     snprintf(nm, sizeof nm, "64 sends of 1 KiB, defer %d: all taken", defer);
     check(nm, 64, took);
     struct want w2 = { &p.s, sid, 65536 };
     snprintf(nm, sizeof nm, "64 sends of 1 KiB, defer %d: the peer gets them", defer);
     check(nm, 1, pump_until(&p, c_got, &w2, 10000) && strm_get(&p.s, sid)->bad == 0);
     pair_free(&p);
-    printf("     defer %d: %llu send calls\n", defer, (unsigned long long)(b.tx_calls - a.tx_calls));
+    printf("     defer %d: %llu send calls, cwnd %llu, in flight %llu, %llu packets\n", defer,
+           (unsigned long long)(b.tx_calls - a.tx_calls), (unsigned long long)a.cwnd, (unsigned long long)a.in_flight,
+           (unsigned long long)(b.pkt_sent - a.pkt_sent));
     return (unsigned long)(b.tx_calls - a.tx_calls);
 }
 
@@ -4289,8 +4308,8 @@ static void a_slow_controller_is_counted_as_the_window(void) {
 }
 
 int main(void) {
-    g_pat = malloc(4 * MIB);
-    for (size_t i = 0; i < 4 * MIB; i++) g_pat[i] = pat(i);
+    g_pat = malloc(PAT_N);
+    for (size_t i = 0; i < PAT_N; i++) g_pat[i] = pat(i);
     check("wolfSSL is built for strict alignment", 1, tcg_wolfssl_aligned());
     check("certificates issued", 0, certs_make());
     const char *tx = getenv("QC_TEST_TIME_X");

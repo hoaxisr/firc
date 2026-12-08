@@ -14,14 +14,14 @@
  * kernel reports the name it chose, and there is no way to fake it. Without them the test says it
  * is skipped and exits 0; a silent skip would read as a pass. The device is not persistent (no
  * TUNSETPERSIST) and disappears when its descriptors close, so there is nothing to clean up, but
- * whether it exists is checked in /sys/class/net.
+ * whether it exists is asked of the kernel (SIOCGIFINDEX) in the test's own network namespace.
  */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
@@ -47,10 +47,14 @@ static void check(const char *what, long want, long got) {
 }
 
 static int dev_exists(const char *name) {
-    char path[128];
-    struct stat st;
-    snprintf(path, sizeof(path), "/sys/class/net/%s", name);
-    return stat(path, &st) == 0;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", name);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return 0;
+    int ok = ioctl(s, SIOCGIFINDEX, &ifr) == 0;
+    close(s);
+    return ok;
 }
 
 static void close_all(struct tun_dev *q, int n) {

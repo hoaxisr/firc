@@ -37,6 +37,7 @@
 
 #define XS_NOWNER UINT16_MAX
 #define XC_MARKS  1024
+_Static_assert(MAX_CONNS <= XC_MARKS, "every slot index has an uploader mark");
 
 struct xc_wake { uint16_t owner; uint8_t what; int rc; };
 

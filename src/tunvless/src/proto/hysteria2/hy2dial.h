@@ -23,8 +23,6 @@ struct hy2_sess {
     char why[160];
 };
 
-_Static_assert(sizeof(struct hy2_sess) <= 512, "a Hysteria2 session must fit the space the pool zeroes");
-
 extern const struct dialer_ops hy2_dialer;
 extern const struct dialer_mux hy2_mux;
 

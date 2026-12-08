@@ -24,7 +24,8 @@ ZSTD_SRC    ?= third_party/zstd
 NGTCP2_SRC  ?= third_party/ngtcp2
 
 INC      := -I../backend-c/include -Isrc/lib -Isrc/tunnel -Isrc/proto/vless -Isrc/proto/transport -Isrc/proto/tls -Isrc/desync
-WARN     := -Wall -Wextra
+CFLAGS_EXTRA ?=
+WARN     := -Wall -Wextra $(CFLAGS_EXTRA)
 PREFIXMAP := -ffile-prefix-map=$(CURDIR)/=
 ALL_CFLAGS = $(CFLAGS) $(WARN) $(INC) $(PREFIXMAP) -ffunction-sections -fdata-sections
 DEFS     := -DTUNVLESS_VERSION='"$(VERSION)"'
