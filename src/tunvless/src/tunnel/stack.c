@@ -4117,7 +4117,10 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (c->fm_wait) {
             int next;
             int dr = conn_due(c, now / 1000000, &next);
-            if (dr == SEND_REDIAL) continue;
+            if (dr == SEND_REDIAL) {
+                pend++;
+                continue;
+            }
             if (dr) {
                 conn_node_lost(c);
                 conn_reset(c, tun);
