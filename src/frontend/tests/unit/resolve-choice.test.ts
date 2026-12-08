@@ -160,6 +160,33 @@ describe("the panel's resolver tag", () => {
     assert.strictEqual(resolverTag({ interface: "nwg0" }, id), null);
   });
 
+  it("previews pending own, auto and off settings without replacing the daemon's report", () => {
+    const group = {
+      interface: "nwg0",
+      resolve: { tunnel: true, server: "1.1.1.1,9.9.9.9" },
+      resolver: { source: "firmware" as const, servers: ["8.8.8.8"], health: CALM },
+    };
+    assert.strictEqual(resolverTag(group, id, true), "DNS 1.1.1.1, 9.9.9.9");
+    assert.strictEqual(resolverTag(group, id), "DNS 8.8.8.8");
+    assert.strictEqual(
+      resolverTag({ ...group, resolve: resolveOf("auto", "") }, id, true),
+      "DNS: Through the tunnel — automatic",
+    );
+    assert.strictEqual(
+      resolverTag({ ...group, resolve: resolveOf("off", "") }, id, true),
+      "DNS: not through the tunnel",
+    );
+    assert.strictEqual(
+      resolverTag({ ...group, interface: "dns" }, id, true),
+      "DNS 1.1.1.1, 9.9.9.9",
+    );
+    assert.strictEqual(
+      resolverTag({ ...group, interface: "block" }, id, true),
+      "DNS: blocking · 0.0.0.0",
+    );
+    assert.strictEqual(resolverTag({ ...group, interface: "blackhole" }, id, true), "DNS 8.8.8.8");
+  });
+
   // Catches a block group tagged with its resolver, the code not named, an unset code not read as 0.0.0.0, or a blackhole group tagged as blocking.
   it("a_block_group_has_the_blocking_badge", () => {
     const none = { source: "none" as const, servers: [], health: CALM };
