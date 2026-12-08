@@ -7363,6 +7363,273 @@ static void t_rotated_fd_rearm(void) {
     dev_drain(NULL);
 }
 
+static unsigned char g_tk_log[512];
+static size_t g_tk_n;
+static int g_tk_sends;
+static int g_tk_at;
+static int g_tk_fired;
+static int g_tk_armed;
+static int g_tk_empty;
+static int g_tk_fin;
+
+static int tk_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d,
+                   size_t n) {
+    (void)ctx;
+    (void)sess;
+    (void)k;
+    (void)udp;
+    if (!n) {
+        if (g_tk_empty && !g_tk_fired) g_tk_armed = 1;
+        return SEND_OK;
+    }
+    if (g_tk_n + n <= sizeof g_tk_log) memcpy(g_tk_log + g_tk_n, d, n);
+    g_tk_n += n;
+    g_tk_sends++;
+    if (!g_tk_fired && g_tk_sends == g_tk_at) g_tk_armed = 1;
+    return SEND_OK;
+}
+
+static int tk_finish(const void *ctx, void *sess) {
+    (void)ctx;
+    (void)sess;
+    g_tk_fin++;
+    return SEND_OK;
+}
+
+static int tk_due(void *sess, uint64_t now, int *next_ms) {
+    (void)sess;
+    (void)now;
+    *next_ms = -1;
+    if (!g_tk_armed) return SEND_OK;
+    g_tk_armed = 0;
+    g_tk_fired = 1;
+    return SEND_REDIAL;
+}
+
+static const struct dialer_ops tk_ops = {
+    .name = "taken", .caps = DC_PRECONNECT, .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = rd_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = tk_send, .due = tk_due, .dgram_frame = f_dgram_frame, .read = f_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host, .finish = tk_finish,
+};
+static struct dialer g_tk_dl = { .ops = &tk_ops, .ctx = &g_fn[0], .silence_s = 20 };
+
+static void tk_arm(int at) {
+    while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
+    g_spare_want = 0;
+    g_rd_connects = 0;
+    g_rd_fd_first = g_rd_fd_second = -1;
+    __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
+    g_tk_n = 0;
+    g_tk_sends = 0;
+    g_tk_at = at;
+    g_tk_fired = 0;
+    g_tk_armed = 0;
+    g_tk_empty = 0;
+    g_tk_fin = 0;
+    memset(g_tk_log, 0, sizeof g_tk_log);
+    stack_setup(&g_tk_dl);
+}
+
+static int tk_ready(struct conn *c) {
+    for (int i = 0; i < 3000 && !__atomic_load_n(&c->done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return __atomic_load_n(&c->done, __ATOMIC_ACQUIRE) && conn_ready(c, &g_tun) == 0;
+}
+
+static void tk_msg(unsigned char *m, size_t n) {
+    for (size_t i = 0; i < n; i++) m[i] = (unsigned char)(i < 100 ? 'h' + i % 7 : 'X' + i % 3);
+}
+
+static void tk_tun_case(int fin) {
+    const uint16_t sport = (uint16_t)(fin ? 50061 : 50060);
+    const uint32_t dst = 0x0a0a0a1du;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(2);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "taken once: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    unsigned char xf = (unsigned char)(TCP_ACK | TCP_PSH | (fin ? TCP_FIN : 0));
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 100);
+    pm_send(sport, dst, 1101, 2, xf, msg + 100, 50);
+    int redialed = c->pending && g_tk_fired;
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    int n = dev_drain(&last);
+    uint32_t want = 1151u + (fin ? 1u : 0u);
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, xf, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    struct flow_key k = pm_key(sport, dst);
+    int alive = conn_find(&k) == c && !c->pending;
+    char what[160];
+    snprintf(what, sizeof what,
+             "a redial asked right after the dialer took X%s: ACK %u covers it, the dialer holds 150 bytes once",
+             fin ? " with FIN" : "", (unsigned)want);
+    check(redialed && n == 1 && last.ack == want && !(last.tcp_flags & TCP_RST) && ready && alive &&
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && g_rd_connects == 2,
+          what);
+    if (last.ack != want || g_tk_n != 150)
+        fprintf(stderr, "  ack %u (want %u), dialer bytes %zu, connects %d\n", (unsigned)last.ack, (unsigned)want,
+                g_tk_n, g_rd_connects);
+    if (fin && alive) {
+        g_now_ns = now_ns();
+        int gone = conn_deadlines(c, &g_tun, g_now_ns);
+        if (!gone) gone = conn_deadlines(c, &g_tun, g_now_ns);
+        check(!gone && g_tk_fin == 1 && c->fin_up, "  the FIN taken with X reaches the dialer once the redial is done");
+    }
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_post_hello_bytes_at_trial_deadline_are_taken_once(void) {
+    tk_tun_case(0);
+    tk_tun_case(1);
+}
+
+static void t_early_bytes_at_trial_deadline_are_taken_once(void) {
+    const uint16_t sport = 50062;
+    const uint32_t dst = 0x0a0a0a1eu;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(1);
+    pm_send(sport, dst, 1000, 0, TCP_SYN, NULL, 0);
+    struct flow_key k = pm_key(sport, dst);
+    struct conn *c = conn_find(&k);
+    if (!c || !c->pending) {
+        check(0, "early taken once: fixture connection did not start");
+        stack_setup(&g_dial);
+        return;
+    }
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 100);
+    int held = c->early_n == 100 && c->client_seq == 1101;
+    int first = tk_ready(c);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 100;
+    int second = tk_ready(c);
+    check(held && first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 100 &&
+              !memcmp(g_tk_log, msg, 100) && g_rd_connects == 2,
+          "early data the dialer took before asking a redial is not sent again after it");
+    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow(void) {
+    tk_arm(1);
+    u6_send(CLI6, 52061, 53, "ping");
+    struct flow_key k = key6(CLI6, SRV6, 52061);
+    k.dport = 53;
+    k.proto = 17;
+    struct conn *c = conn_find(&k);
+    if (!c || !c->pending) {
+        check(0, "datagrams taken once: fixture flow did not start");
+        stack_setup(&g_dial);
+        return;
+    }
+    int first = tk_ready(c);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 6;
+    int second = tk_ready(c);
+    static const unsigned char ping[6] = { 0, 4, 'p', 'i', 'n', 'g' };
+    check(first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 6 &&
+              !memcmp(g_tk_log, ping, 6),
+          "a held datagram the dialer took before asking a redial is not sent again after it");
+    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    g_tk_n = 0;
+    g_tk_sends = 0;
+    g_tk_at = 1;
+    g_tk_fired = 0;
+    g_tk_armed = 0;
+    u6_send(CLI6, 52061, 53, "pong");
+    static const unsigned char pong[6] = { 0, 4, 'p', 'o', 'n', 'g' };
+    int kept = conn_find(&k) == c && c->pending;
+    check(g_tk_fired && kept && g_tk_n == 6 && !memcmp(g_tk_log, pong, 6),
+          "a fresh datagram the dialer took before asking a redial keeps the flow, redialing");
+    int again = tk_ready(c);
+    check(again && conn_find(&k) == c && !c->pending && g_tk_n == 6 && !memcmp(g_tk_log, pong, 6),
+          "  and the fresh datagram is not sent again after the redial");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static size_t tk_up_write(const void *ctx, void *sess) {
+    (void)ctx;
+    (void)sess;
+    return 50;
+}
+
+static void t_a_taken_redial_stops_the_gathered_pieces(void) {
+    static struct dialer_ops ops;
+    ops = tk_ops;
+    ops.up_write = tk_up_write;
+    static struct dialer dl = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
+    const uint16_t sport = 50064;
+    const uint32_t dst = 0x0a0a0a21u;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(1);
+    stack_setup(&dl);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "gathered pieces: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 150);
+    int sends = g_tk_sends, pend = c->pending;
+    uint32_t seq = c->client_seq;
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    int n = dev_drain(&last);
+    check(g_tk_fired && sends == 1 && pend && seq == 1051 && n == 1 && last.ack == 1051 && g_tk_n == 50 &&
+              !memcmp(g_tk_log, msg, 50),
+          "a redial asked at the first 50-byte piece: only that piece is acknowledged, the other 100 bytes wait");
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, TCP_ACK | TCP_PSH, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    check(ready && !c->pending && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "  the client's resend of the other 100 bytes reaches the dialer after the redial, once");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_server_first_send_at_a_redial_stops_the_deadlines(void) {
+    const uint16_t sport = 50063;
+    const uint32_t dst = 0x0a0a0a20u;
+    tk_arm(0);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "server first redial: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_FIN, NULL, 0);
+    g_tk_empty = 1;
+    int fixture = c->client_fin && !c->sent_any && !c->early && c->estab_ns;
+    uint64_t at = c->estab_ns + (SERVER_FIRST_MS + 1) * 1000000ull;
+    int gone = conn_deadlines(c, &g_tun, at);
+    check(fixture && !gone && g_tk_fired && c->pending && !c->fw_again && g_tk_fin == 0 && g_tk_n == 0,
+          "a redial asked after the server-first empty send ends the deadline pass: no retry flag, no FIN to the dialer");
+    tk_ready(c);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
 static int stack_part(void) {
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < FN_N; i++) {
@@ -7396,6 +7663,11 @@ static int stack_part(void) {
     t6_same_low_bytes();
     t6_end();
     t_rotated_fd_rearm();
+    t_post_hello_bytes_at_trial_deadline_are_taken_once();
+    t_early_bytes_at_trial_deadline_are_taken_once();
+    t_server_first_send_at_a_redial_stops_the_deadlines();
+    t_a_taken_redial_stops_the_gathered_pieces();
+    t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow();
     mss_part();
     pool_part();
     return 0;
@@ -8034,6 +8306,27 @@ static void t_k_half_close(void) {
     check(c && k_conn_of(fd) == c && c->client_fin && !(c->carmed & ARM_IN) && ms >= 40,
           "a client half-close stops reading it, the connection stays");
     if (fd >= 0) close(fd);
+}
+
+static void t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket(void) {
+    k_reset();
+    tk_arm(2);
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    int fd = k_dial(ip4(93, 184, 216, 41), 443, 1);
+    struct conn *c = k_ready(fd, 200);
+    int sent = c && send(fd, msg, 100, MSG_NOSIGNAL) == 100;
+    for (int i = 0; sent && i < 200 && g_tk_n < 100; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    for (int i = 0; sent && i < 300 && !(g_tk_fired && g_rd_connects == 2 && !c->pending); i++) loop_turn(&g_L, 10);
+    spin(5);
+    check(sent && g_tk_fired && g_rd_connects == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "a socket: a redial asked right after the dialer took X keeps the client, 150 bytes once");
+    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
 }
 
 /* Catches the prototype's handshake per flow (+110 ms): a ready spare is taken at accept. */
@@ -11298,6 +11591,7 @@ static void sock_part(void) {
     t_k_held_data();
     t_k_evict();
     t_k_half_close();
+    t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket();
     t_k_ask_once(&a, &b);
     t_k_answer(a, b);
     t_k_dash();

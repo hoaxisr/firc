@@ -51,6 +51,7 @@
 #define SEND_FATAL (-1)
 #define SEND_REDIAL 3
 #define SEND_REFUSE 4
+#define SEND_REDIAL_TAKEN 5
 #define READ_CLOSED (-34)
 
 enum dialer_cap {

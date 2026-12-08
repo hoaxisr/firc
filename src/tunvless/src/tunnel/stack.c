@@ -1653,7 +1653,7 @@ static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     int next;
     if (sr == SEND_OK) {
         int dr = conn_due(c, g_now_ns / 1000000, &next);
-        if (dr == SEND_REDIAL) return SEND_REDIAL;
+        if (dr == SEND_REDIAL) return SEND_REDIAL_TAKEN;
         if (dr) return SEND_FATAL;
     }
     return sr;
@@ -1759,6 +1759,10 @@ static int early_flush(struct conn *c, const struct tun_dev *tun) {
             memcpy(&dl, c->early + c->early_off, sizeof(dl));
             if (dl > c->early_n - c->early_off - sizeof(dl)) return -1;
             int sr = upstream_send(c, c->early + c->early_off + sizeof(dl), dl);
+            if (sr == SEND_REDIAL_TAKEN) {
+                c->early_off += (uint32_t)sizeof(dl) + dl;
+                return SEND_REDIAL;
+            }
             if (sr == SEND_REDIAL) return SEND_REDIAL;
             if (sr == SEND_REFUSE) {
                 udp_refuse(c->ib_udp ? NULL : tun, &c->key, 8 + dl);
@@ -1774,6 +1778,10 @@ static int early_flush(struct conn *c, const struct tun_dev *tun) {
          * assembles them in one TUNNEL_BUF buffer, and a full-size chunk would not fit. */
         if (chunk > TUNNEL_BUF - 2048) chunk = TUNNEL_BUF - 2048;
         int sr = upstream_send(c, c->early + c->early_off, chunk);
+        if (sr == SEND_REDIAL_TAKEN) {
+            c->early_off += (uint32_t)chunk;
+            return SEND_REDIAL;
+        }
         if (sr == SEND_REDIAL) return SEND_REDIAL;
         if (sr == SEND_AGAIN) return 1;
         if (sr != SEND_OK) return -1;
@@ -2253,6 +2261,7 @@ static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned cha
     }
 
     int sr = udp_send_dgram(c, p, dn);
+    if (sr == SEND_REDIAL_TAKEN) return 1;
     if (sr == SEND_REDIAL) return 0;
     if (sr == SEND_REFUSE) {
         udp_refuse(tun, &c->key, 8 + dn);
@@ -2392,6 +2401,13 @@ static void up_flush(const struct tun_dev *tun) {
         if (!cut) cut = g_ls->up.n;
         size_t n = g_ls->up.n - off < cut ? g_ls->up.n - off : cut;
         int sr = send_or_wait(c, tun, g_ls->up.buf + off, n);
+        if (sr == SEND_OK || sr == SEND_REDIAL_TAKEN) {
+            c->client_seq += (uint32_t)n;
+            c->ack_due = 1;
+            if (sr == SEND_REDIAL_TAKEN) return;
+            off += n;
+            continue;
+        }
         if (sr == SEND_REDIAL) return;
         if (sr == SEND_CLOSED) return;
         if (sr == SEND_AGAIN) {
@@ -2399,14 +2415,9 @@ static void up_flush(const struct tun_dev *tun) {
                (unsigned)(g_ls->up.n - off));
             return;
         }
-        if (sr != SEND_OK) {
-            conn_node_lost(c);
-            conn_reset(c, tun);
-            return;
-        }
-        c->client_seq += (uint32_t)n;
-        c->ack_due = 1;
-        off += n;
+        conn_node_lost(c);
+        conn_reset(c, tun);
+        return;
     }
 }
 
@@ -2713,7 +2724,7 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         TR("window closed, packet not acknowledged — the client will resend\n");
         return;
     }
-    if (sr != SEND_OK) {
+    if (sr != SEND_OK && sr != SEND_REDIAL_TAKEN) {
         /* RST, not silence: otherwise the application waits on a connection that is gone. */
         TR("send to server failed\n");
         conn_node_lost(c);
@@ -2869,7 +2880,7 @@ static int sock_read(struct conn *c, const struct tun_dev *tun) {
         }
         kb_add(c, 0, (uint64_t)n);
         int sr = upstream_send(c, buf, (size_t)n);
-        if (sr == SEND_REDIAL) return 0;
+        if (sr == SEND_REDIAL || sr == SEND_REDIAL_TAKEN) return 0;
         if (sr == SEND_AGAIN) {
             if (early_hold(c, buf, (size_t)n) == 0) return 0;
             conn_reset(c, tun);
@@ -3020,7 +3031,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (first_wait_left(c, now) == 0) {
         c->fw_again = 0;
         int sr = upstream_send(c, NULL, 0);
-        if (sr == SEND_REDIAL) return 0;
+        if (sr == SEND_REDIAL || sr == SEND_REDIAL_TAKEN) return 0;
         if (sr == SEND_FATAL) {
             conn_reset(c, tun);
             return 1;
