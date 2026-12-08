@@ -1997,6 +1997,77 @@ TEST a_node_table_past_its_cap_restarts_instead(void)
     PASS();
 }
 
+static int dead_nodes_run(int before, char **now, size_t n_now, char *log, size_t cap, char *starts, size_t scap)
+{
+    env_setup("nodes");
+    log_to_file();
+    static char text[400][48];
+    static char *old[400];
+    for (int i = 0; i < before; i++) {
+        snprintf(text[i], sizeof text[i], "vless://u@h%d:1#n%d", i, i);
+        old[i] = text[i];
+    }
+    two_lists(old, (size_t)before, now, n_now);
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 50);
+    int rc = firc_tunsup_apply(r.s, &g_set1, NULL);
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
+    run_ms(&r, 1500);
+    int updated = firc_tunsup_updated(r.s, "a") > r.seq_before;
+    read_file(g_starts, starts, scap);
+    rec_close(&r);
+    log_done();
+    read_file(g_log, log, cap);
+    int clean = no_children();
+    env_teardown();
+    return rc == FIRC_OK && clean ? updated : -1;
+}
+
+static char *g_fresh[] = {"vless://u@f0:1#f0"};
+
+TEST removed_nodes_past_the_limit_restart_the_child(void)
+{
+    char log[8192], starts[512];
+    ASSERT_EQ(0, dead_nodes_run(300, g_fresh, 1, log, sizeof log, starts, sizeof starts));
+    ASSERT_EQ(2, count_starts(starts, "tunvless0"));
+    ASSERT_EQ(1, count_of(log, "INF tunvless0: the node table holds 300 removed nodes, restarting to free them\n"));
+    PASS();
+}
+
+TEST removed_nodes_under_the_limit_go_down_the_open_stdin(void)
+{
+    char log[8192], starts[512];
+    ASSERT_EQ(1, dead_nodes_run(200, g_fresh, 1, log, sizeof log, starts, sizeof starts));
+    ASSERT_EQ(1, count_starts(starts, "tunvless0"));
+    ASSERT_EQ(0, count_of(log, "removed nodes"));
+    PASS();
+}
+
+TEST removed_nodes_under_four_per_live_node_go_down_the_open_stdin(void)
+{
+    char log[8192], starts[512];
+    static char ftext[100][48];
+    static char *fresh[100];
+    for (int i = 0; i < 100; i++) {
+        snprintf(ftext[i], sizeof ftext[i], "vless://u@f%d:1#f%d", i, i);
+        fresh[i] = ftext[i];
+    }
+    ASSERT_EQ(1, dead_nodes_run(300, fresh, 100, log, sizeof log, starts, sizeof starts));
+    ASSERT_EQ(1, count_starts(starts, "tunvless0"));
+    PASS();
+}
+
+TEST kept_and_repeated_links_are_not_counted_as_removed(void)
+{
+    char log[8192], starts[512];
+    static char *now[] = {"vless://u@h0:1#n0", "vless://u@h1:1#n1", "vless://u@f0:1#f0", "vless://u@f0:1#f0"};
+    ASSERT_EQ(1, dead_nodes_run(258, now, 4, log, sizeof log, starts, sizeof starts));
+    ASSERT_EQ(1, count_starts(starts, "tunvless0"));
+    PASS();
+}
+
 TEST the_index_map_starts_again_with_each_child(void)
 {
     /* catches: a restarted child's node numbers read against the table of the child before it */
@@ -5288,6 +5359,10 @@ int main(int argc, char **argv)
     RUN_TEST(indexes_name_positions_in_the_list_last_sent);
     RUN_TEST(an_empty_active_list_means_no_live_node);
     RUN_TEST(a_node_table_past_its_cap_restarts_instead);
+    RUN_TEST(removed_nodes_past_the_limit_restart_the_child);
+    RUN_TEST(removed_nodes_under_the_limit_go_down_the_open_stdin);
+    RUN_TEST(removed_nodes_under_four_per_live_node_go_down_the_open_stdin);
+    RUN_TEST(kept_and_repeated_links_are_not_counted_as_removed);
     RUN_TEST(the_index_map_starts_again_with_each_child);
     RUN_TEST(a_short_ack_stops_trusting_node_numbers);
     RUN_TEST(a_terminating_child_has_no_ack_clock);

@@ -34,6 +34,8 @@ extern char **environ;
 #define TERM_GRACE_S 5
 #define ACK_S 10
 #define INDEX_MAX 4096
+#define REMOVED_MIN 256
+#define REMOVED_PER_LIVE 4
 #define RECOVERY_FLOOR_S 600
 #define NUDGE_FLOOR_S 30
 #define NUDGE_FLOOR_MAX_S 300
@@ -441,12 +443,20 @@ static uint64_t link_hash(const char *link)
     return link_hash_n(link, strlen(link));
 }
 
-static bool ix_add(slot_t *sl, uint64_t h)
+static bool ix_has(const slot_t *sl, uint64_t h)
 {
     for (size_t k = 0; k < sl->n_ix; k++) {
         if (sl->ix[k] == h) {
             return true;
         }
+    }
+    return false;
+}
+
+static bool ix_add(slot_t *sl, uint64_t h)
+{
+    if (ix_has(sl, h)) {
+        return true;
     }
     if (sl->n_ix >= INDEX_MAX) {
         return false;
@@ -503,6 +513,23 @@ static size_t distinct_links(const slot_t *sl)
         n += seen ? 0 : 1;
     }
     return n;
+}
+
+static size_t removed_after(const slot_t *sl)
+{
+    size_t total = sl->n_ix, live = distinct_links(sl);
+    for (size_t i = 0; i < sl->cfg.n_src; i++) {
+        const firc_tun_src_t *src = &sl->cfg.src[i];
+        if (src->kind != FIRC_TUN_SRC_LINK || ix_has(sl, link_hash(src->link))) {
+            continue;
+        }
+        bool seen = false;
+        for (size_t k = 0; k < i && !seen; k++) {
+            seen = sl->cfg.src[k].kind == FIRC_TUN_SRC_LINK && strcmp(sl->cfg.src[k].link, src->link) == 0;
+        }
+        total += seen ? 0 : 1;
+    }
+    return total > live ? total - live : 0;
 }
 
 static void took(slot_t *sl, int count)
@@ -1400,6 +1427,12 @@ static void update_nodes(slot_t *sl, const firc_tunnel_t *t, uint32_t mark)
     }
     if (copy_cfg(&sl->cfg, t) != FIRC_OK) {
         firc_log_from(FIRC_LOG_WARN, t->device, "out of memory, left as it was");
+        return;
+    }
+    size_t removed = removed_after(sl), live = distinct_links(sl);
+    if (removed > REMOVED_MIN && removed > REMOVED_PER_LIVE * live) {
+        firc_log_from(FIRC_LOG_INFO, t->device, "the node table holds %zu removed nodes, restarting to free them", removed);
+        restart_child(sl);
         return;
     }
     if (queue_nodes(sl)) {
