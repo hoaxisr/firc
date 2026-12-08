@@ -90,6 +90,7 @@ static inline const char *firc_group_iface_at(const firc_group_t *g, size_t i)
 /* Whether g's interface is exactly block, alone. */
 bool firc_group_is_block(const firc_group_t *g);
 bool firc_group_is_dns(const firc_group_t *g);
+bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
 const char *firc_group_via_check(const firc_group_t *g);
 /* "null", "nxdomain" or "refused". */

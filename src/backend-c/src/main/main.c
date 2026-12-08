@@ -736,38 +736,6 @@ static void on_pool_sweep_timer(firc_loop_t *loop, void *ud)
     }
 }
 
-typedef struct {
-    const firc_config_t *cfg;
-    char (*ids)[FIRC_ID_STR_LEN];
-    size_t n, cap;
-} unknown_groups_t;
-
-static void collect_unknown_group(void *ud, const char *group_id, unsigned family, const firc_ip_t *base,
-                                  uint8_t prefix)
-{
-    (void)family; (void)base; (void)prefix;
-    unknown_groups_t *u = ud;
-    for (size_t i = 0; i < u->cfg->n_groups; i++) {
-        char id[FIRC_ID_STR_LEN];
-        firc_id_format(u->cfg->groups[i]->id, id);
-        if (strcmp(id, group_id) == 0) { return; }
-    }
-    for (size_t i = 0; i < u->n; i++) { if (strcmp(u->ids[i], group_id) == 0) { return; } }
-    if (u->n < u->cap) { snprintf(u->ids[u->n++], FIRC_ID_STR_LEN, "%s", group_id); }
-}
-
-static void forget_groups_not_in_config(firc_fakeip_t *pool, const firc_config_t *cfg, int64_t now)
-{
-    char ids[64][FIRC_ID_STR_LEN];
-    unknown_groups_t u = {.cfg = cfg, .ids = ids, .n = 0, .cap = 64};
-    firc_fakeip_walk_chunks(pool, NULL, collect_unknown_group, &u);
-    for (size_t i = 0; i < u.n; i++) {
-        FIRC_INFO("pool: group %s is no longer configured, releasing its names", ids[i]);
-        firc_fakeip_drop_group(pool, ids[i], now);
-    }
-    if (u.n == u.cap) { FIRC_WARN("pool: more than %zu groups vanished from the config; the rest stay until they idle out", u.cap); }
-}
-
 static int64_t mono_ms(void)
 {
     struct timespec ts;
@@ -1413,7 +1381,7 @@ int main(int argc, char **argv)
         firc_fakeip_set_on_chunk(d.pool, on_chunk_taken, &d);
         if (lerr == FIRC_OK) {
             FIRC_INFO("pool: %zu entries restored from %s", restored, FIRC_POOL_STATE_PATH);
-            forget_groups_not_in_config(d.pool, &cfg, now_unix());
+            firc_fakeip_drop_unrouted_groups(d.pool, &cfg, now_unix());
             d.pool_restored = restored;
             d.pool_file_ok = true;
             /* Only after a successful load: an empty pool cannot tell a gone group from one never known. */
@@ -1531,6 +1499,7 @@ int main(int argc, char **argv)
         return 1;
     }
     firc_dnsproxy_set_router(d.proxy, firc_resolve_router_decide, d.router);
+    firc_dnsproxy_set_route_mark(d.proxy, firc_resolve_router_mark, d.router);
     firc_dnsproxy_set_blocked(d.proxy, on_blocked, &d);
     firc_dnsproxy_set_tally(d.proxy, on_tally, &d);
     {

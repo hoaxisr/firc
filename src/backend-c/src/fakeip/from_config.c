@@ -1,9 +1,11 @@
 #include "firc/fakeip_from_config.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "firc/duration.h"
 #include "firc/fakeip_ula.h"
+#include "firc/log.h"
 
 int64_t firc_fakeip_idle_for_clamp(int64_t clamp_secs) { return clamp_secs * 2 > 3600 ? clamp_secs * 2 : 3600; }
 
@@ -55,4 +57,55 @@ firc_err_t firc_fakeip_cfg_from_app(const firc_app_config_t *app, const char *ul
 
     *out = cfg;
     return FIRC_OK;
+}
+
+typedef struct {
+    const firc_config_t *cfg;
+    char (*ids)[FIRC_ID_STR_LEN];
+    bool *gone;
+    size_t n, cap;
+} unrouted_groups_t;
+
+static void collect_unrouted_group(void *ud, const char *group_id, unsigned family, const firc_ip_t *base,
+                                   uint8_t prefix) {
+    (void)family;
+    (void)base;
+    (void)prefix;
+    unrouted_groups_t *u = ud;
+    bool gone = true;
+    for (size_t i = 0; i < u->cfg->n_groups && gone; i++) {
+        char id[FIRC_ID_STR_LEN];
+        firc_id_format(u->cfg->groups[i]->id, id);
+        if (strcmp(id, group_id) == 0) {
+            if (!firc_group_without_pool(u->cfg->groups[i])) { return; }
+            gone = false;
+        }
+    }
+    for (size_t i = 0; i < u->n; i++) {
+        if (strcmp(u->ids[i], group_id) == 0) { return; }
+    }
+    if (u->n < u->cap) {
+        u->gone[u->n] = gone;
+        snprintf(u->ids[u->n++], FIRC_ID_STR_LEN, "%s", group_id);
+    }
+}
+
+void firc_fakeip_drop_unrouted_groups(firc_fakeip_t *pool, const firc_config_t *cfg, int64_t now) {
+    char ids[64][FIRC_ID_STR_LEN];
+    bool gone[64];
+    unrouted_groups_t u = {.cfg = cfg, .ids = ids, .gone = gone, .n = 0, .cap = 64};
+    firc_fakeip_walk_chunks(pool, NULL, collect_unrouted_group, &u);
+    for (size_t i = 0; i < u.n; i++) {
+        if (gone[i]) {
+            FIRC_INFO("pool: group %s is no longer configured, releasing its names", ids[i]);
+        } else {
+            FIRC_INFO("pool: group %s issues no fake addresses now, releasing its names", ids[i]);
+        }
+        firc_fakeip_drop_group(pool, ids[i], now);
+    }
+    if (u.n == u.cap) {
+        FIRC_WARN("pool: more than %zu groups are gone from the config or issue no fake addresses; the rest stay until they "
+                  "idle out",
+                  u.cap);
+    }
 }

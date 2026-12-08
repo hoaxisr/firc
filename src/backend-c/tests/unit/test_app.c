@@ -29,6 +29,7 @@
 #include "firc/ruleset.h"
 
 #include "firc/app.h"
+#include "firc/doh.h"
 #include "firc/resolveroute.h"
 #include "firc/conntrack.h"
 #include "firc/fakeip.h"
@@ -304,8 +305,6 @@ void __wrap_firc_dnsproxy_forget_group(firc_dnsproxy_t *p, firc_id_t group_id) {
     __real_firc_dnsproxy_forget_group(p, group_id);
 }
 
-static char g_doh_sentinel_byte;
-#define DOH_SENTINEL ((firc_doh_t *)(void *)&g_doh_sentinel_byte)
 static firc_doh_t *g_app_doh;
 static uint32_t g_forgot_marks[32];
 static size_t g_n_forgot_marks;
@@ -320,11 +319,8 @@ void __real_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark);
 void __wrap_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark);
 
 void __wrap_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark) {
-    if (d == DOH_SENTINEL) {
-        if (g_n_forgot_marks < sizeof(g_forgot_marks) / sizeof(g_forgot_marks[0])) {
-            g_forgot_marks[g_n_forgot_marks++] = mark;
-        }
-        return;
+    if (g_n_forgot_marks < sizeof(g_forgot_marks) / sizeof(g_forgot_marks[0])) {
+        g_forgot_marks[g_n_forgot_marks++] = mark;
     }
     __real_firc_doh_forget_mark(d, mark);
 }
@@ -1977,6 +1973,69 @@ TEST a_replacement_keeps_the_pool_state_of_groups_that_persist(void) {
     firc_app_destroy(app);
     firc_config_clear(&cfg);
     firc_fakeip_free(pool);
+    PASS();
+}
+
+static firc_group_t *as_dns(firc_group_t *g) {
+    firc_strset(&g->iface, "dns");
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    return g;
+}
+
+static firc_group_t *as_block(firc_group_t *g) {
+    firc_strset(&g->iface, FIRC_IFACE_BLOCK);
+    return g;
+}
+
+TEST a_group_moved_to_dns_or_block_gives_up_its_pool_state(void) {
+    for (int run = 0; run < 4; run++) {
+        int replace = run & 1;
+        bool block = run >= 2;
+        firc_fakeip_cfg_t c = {0};
+        c.v4.base.len = 4; c.v4.base.b[0] = 198; c.v4.base.b[1] = 18; c.v4.pool_cidr = 15; c.v4.chunk_cidr = 24;
+        c.v6.base.len = 16; c.v6.base.b[0] = 0xfd; c.v6.base.b[1] = 0x37; c.v6.pool_cidr = 48; c.v6.chunk_cidr = 64;
+        c.max_names = 64; c.idle_secs = 86400; c.clamp_secs = 300;
+        firc_fakeip_t *pool = NULL;
+        ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &pool));
+        firc_config_t cfg;
+        firc_config_init_defaults(&cfg);
+        firc_app_deps_t deps = {.cfg = &cfg, .pool = pool};
+        firc_app_t *app = firc_app_create(&deps);
+        firc_group_t *g = make_group("g", false);
+        firc_id_t gid = g->id;
+        char id[FIRC_ID_STR_LEN];
+        firc_id_format(gid, id);
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(app, g));
+        firc_ip_t v4 = {{0}, 0};
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "a.example.com", id, 1000, &v4, NULL));
+
+        firc_group_t *renamed = make_group("g2", false);
+        renamed->id = gid;
+        ASSERT_EQ(FIRC_OK, firc_app_update_group(app, gid, renamed));
+        int chunks = 0;
+        firc_fakeip_walk_chunks(pool, id, count_chunk, &chunks);
+        ASSERT_EQ_FMTm("a routed edit keeps them", 2, chunks, "%d");
+
+        firc_group_t *moved = block ? as_block(make_group("g2", false)) : as_dns(make_group("g2", false));
+        moved->id = gid;
+        if (replace) {
+            firc_group_t **fresh = calloc(1, sizeof(*fresh));
+            fresh[0] = moved;
+            ASSERT_EQ(FIRC_OK, firc_app_replace_groups(app, fresh, 1));
+        } else {
+            ASSERT_EQ(FIRC_OK, firc_app_update_group(app, gid, moved));
+        }
+        chunks = 0;
+        firc_fakeip_walk_chunks(pool, id, count_chunk, &chunks);
+        const char *how = block ? (replace ? "replace to block" : "update to block")
+                                : (replace ? "replace to dns" : "update to dns");
+        ASSERT_EQ_FMTm(how, 0, chunks, "%d");
+        ASSERTm(how, firc_fakeip_name_of(pool, &v4) == NULL);
+
+        firc_app_destroy(app);
+        firc_config_clear(&cfg);
+        firc_fakeip_free(pool);
+    }
     PASS();
 }
 
@@ -7167,6 +7226,131 @@ TEST a_dns_group_is_live_without_a_link(void) {
     PASS();
 }
 
+TEST an_https_only_dns_group_without_a_doh_client_is_not_live(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, dns_group(1, "a.example", "https://9.9.9.9/dns-query")));
+    ASSERT(first_pass_done(&l));
+    ASSERT_STR_EQ("not-enabled", live_reason(&l, 1));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, dns_group(2, "b.example", "https://9.9.9.9/dns-query, 1.1.1.1")));
+    ASSERT_STR_EQ("live", live_reason(&l, 2));
+    locked_app_down(&l);
+    PASS();
+}
+
+typedef enum greatest_test_res (*doh_app_body_fn)(locked_app_t *l, firc_doh_t *doh);
+
+static enum greatest_test_res with_doh_app(doh_app_body_fn body) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    if (!locked_app_up(&l)) {
+        firc_doh_free(doh);
+        FAILm("the app did not come up");
+    }
+    enum greatest_test_res res = body(&l, doh);
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    return res;
+}
+
+static uint16_t route_url_id(const locked_app_t *l, uint8_t tag, size_t k) {
+    firc_resolve_route_t r;
+    firc_id_t id = {{tag, tag, tag, tag}};
+    if (!firc_resolve_router_route(l->router, id, &r) || k >= r.n_servers) { return 0; }
+    return r.url_ids[k];
+}
+
+static enum greatest_test_res past_the_cap_body(locked_app_t *l, firc_doh_t *doh) {
+    firc_app_set_running(l->app, true);
+    char servers[256];
+    uint8_t tag = 1;
+    for (; tag <= FIRC_DOH_MAX_URLS / 4; tag++) {
+        snprintf(servers, sizeof(servers), "https://10.0.%u.1/q, https://10.0.%u.2/q, https://10.0.%u.3/q, https://10.0.%u.4/q",
+                 tag, tag, tag, tag);
+        char rule[32];
+        snprintf(rule, sizeof(rule), "g%u.example", tag);
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, dns_group(tag, rule, servers)));
+    }
+    ASSERT(first_pass_done(l));
+    ASSERT_STR_EQ("live", live_reason(l, 1));
+    ASSERT_STR_EQ("live", live_reason(l, FIRC_DOH_MAX_URLS / 4));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, dns_group(tag, "over.example", "https://10.9.9.9/q")));
+    ASSERT_STR_EQ("not-enabled", live_reason(l, tag));
+    uint16_t freed = route_url_id(l, 1, 3);
+    ASSERT(freed != 0);
+    ASSERT(firc_doh_url(doh, freed) != NULL);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l->app, (firc_id_t){{1, 1, 1, 1}}, dns_group(1, "g1.example", "1.1.1.1")));
+    ASSERT_STR_EQ("live", live_reason(l, tag));
+    ASSERTm("a URL no group uses gives up its id", firc_doh_url(doh, freed) == NULL);
+    PASS();
+}
+
+TEST a_dns_group_past_the_doh_url_cap_is_not_live(void) { return with_doh_app(past_the_cap_body); }
+
+static enum greatest_test_res failed_replace_body(locked_app_t *l, firc_doh_t *doh) {
+    firc_app_set_running(l->app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, dns_group(1, "a.example", "https://10.0.1.1/q")));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, dns_group(2, "b.example", "https://10.0.2.1/q")));
+    ASSERT(first_pass_done(l));
+    uint16_t gone = route_url_id(l, 1, 0);
+    ASSERT(gone != 0);
+    ASSERT_STR_EQ("https://10.0.1.1/q", firc_doh_url(doh, gone));
+    firc_group_t **fresh = calloc(2, sizeof(*fresh));
+    ASSERT(fresh != NULL);
+    fresh[0] = dns_group(2, "b.example", "https://10.0.2.1/q");
+    fresh[1] = dns_group(2, "c.example", "https://10.0.2.2/q");
+    ASSERT(firc_app_replace_groups(l->app, fresh, 2) != FIRC_OK);
+    firc_resolve_route_t r;
+    ASSERTm("the deleted group has no route", !firc_resolve_router_route(l->router, (firc_id_t){{1, 1, 1, 1}}, &r));
+    ASSERTm("its URL no longer resolves", firc_doh_url(doh, gone) == NULL);
+    ASSERT(route_url_id(l, 2, 0) != 0);
+    PASS();
+}
+
+TEST a_replace_failing_at_its_second_group_still_republishes(void) { return with_doh_app(failed_replace_body); }
+
+static enum greatest_test_res full_table_body(locked_app_t *l, firc_doh_t *doh) {
+    firc_app_set_running(l->app, true);
+    enum { GROUPS = FIRC_DOH_MAX_URLS / 4 + 1 };
+    char servers[GROUPS + 1][256];
+    char rules[GROUPS + 1][32];
+    for (uint8_t tag = 1; tag <= GROUPS; tag++) {
+        if (tag == 1) {
+            snprintf(servers[tag], sizeof servers[tag], "https://10.0.1.1/q, https://10.0.1.2/q, https://10.0.1.3/q");
+        } else if (tag == GROUPS) {
+            snprintf(servers[tag], sizeof servers[tag], "https://10.0.%u.1/q", tag);
+        } else {
+            snprintf(servers[tag], sizeof servers[tag],
+                     "https://10.0.%u.1/q, https://10.0.%u.2/q, https://10.0.%u.3/q, https://10.0.%u.4/q", tag, tag, tag, tag);
+        }
+        snprintf(rules[tag], sizeof rules[tag], "g%u.example", tag);
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, dns_group(tag, rules[tag], servers[tag])));
+    }
+    ASSERT(first_pass_done(l));
+    uint16_t before[GROUPS + 1][4];
+    for (uint8_t tag = 1; tag < GROUPS; tag++) {
+        for (size_t k = 0; k < 4; k++) { before[tag][k] = route_url_id(l, tag, k); }
+    }
+    ASSERTm("fixture: the table is full", firc_doh_intern(doh, "https://10.9.9.8/q") == 0);
+    firc_group_t **fresh = calloc(GROUPS, sizeof(*fresh));
+    ASSERT(fresh != NULL);
+    fresh[0] = dns_group(1, rules[1], "https://10.9.9.9/q, https://10.0.1.1/q, https://10.0.1.2/q, https://10.0.1.3/q");
+    for (uint8_t tag = 2; tag < GROUPS; tag++) { fresh[tag - 1] = dns_group(tag, rules[tag], servers[tag]); }
+    fresh[GROUPS - 1] = dns_group(GROUPS, rules[GROUPS], "1.1.1.1");
+    ASSERT_EQ(FIRC_OK, firc_app_replace_groups(l->app, fresh, GROUPS));
+    ASSERT(route_url_id(l, 1, 0) != 0);
+    for (size_t k = 0; k < 3; k++) { ASSERT_EQ_FMT(before[1][k], route_url_id(l, 1, k + 1), "%u"); }
+    for (uint8_t tag = 2; tag < GROUPS; tag++) {
+        for (size_t k = 0; k < 4; k++) { ASSERT_EQ_FMT(before[tag][k], route_url_id(l, tag, k), "%u"); }
+    }
+    PASS();
+}
+
+TEST a_url_added_to_a_full_table_moves_no_other_urls_id(void) { return with_doh_app(full_table_body); }
+
 TEST a_group_moved_from_a_tunnel_to_dns_loses_its_netfilter_state(void) {
     locked_app_t l;
     ASSERT(locked_app_up(&l));
@@ -7216,39 +7400,40 @@ TEST a_group_moved_from_dns_to_a_tunnel_gets_it(void) {
     PASS();
 }
 
-TEST a_route_change_forgets_the_old_marks_doh_connections(void) {
-    g_app_doh = DOH_SENTINEL;
-    g_n_forgot_marks = 0;
-    locked_app_t l;
-    ASSERT(locked_app_up(&l));
-    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
-    firc_app_set_running(l.app, true);
+static enum greatest_test_res route_change_body(locked_app_t *l, firc_doh_t *doh) {
+    (void)doh;
+    fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
+    firc_app_set_running(l->app, true);
     firc_id_t gid = {{1, 1, 1, 1}};
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_strset(&g->resolve.server, "9.9.9.9");
-    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
-    ASSERT(first_pass_done(&l));
-    uint32_t mark = field_of(&l, 1) | FIRC_MARK_HANDLED;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l->app, g));
+    ASSERT(first_pass_done(l));
+    uint32_t mark = field_of(l, 1) | FIRC_MARK_HANDLED;
     ASSERTm("fixture: a mark", mark != FIRC_MARK_HANDLED);
     size_t at_start = forgot_mark_count(mark);
 
-    firc_app_nf_enter(l.app);
-    firc_app_republish_resolve_routes(l.app);
-    firc_app_nf_leave(l.app);
+    firc_app_nf_enter(l->app);
+    firc_app_republish_resolve_routes(l->app);
+    firc_app_nf_leave(l->app);
     ASSERT_EQ_FMTm("an unchanged route keeps them", at_start, forgot_mark_count(mark), "%zu");
 
     firc_group_t *other = activation_group(1, "a.example", NULL, NULL);
     firc_strset(&other->resolve.server, "1.1.1.1");
-    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, other));
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l->app, gid, other));
     ASSERT_EQ_FMTm("a new server list is a new route", at_start + 1, forgot_mark_count(mark), "%zu");
 
-    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, dns_group(1, "a.example", "1.1.1.1")));
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l->app, gid, dns_group(1, "a.example", "1.1.1.1")));
     ASSERT_EQ_FMTm("a move to dns leaves the mark", at_start + 2, forgot_mark_count(mark), "%zu");
 
-    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, dns_group(1, "a.example", "9.9.9.9")));
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l->app, gid, dns_group(1, "a.example", "https://9.9.9.9/dns-query")));
     ASSERT_EQ_FMTm("the unmarked connections are shared by every dns group", (size_t)0, forgot_mark_count(0), "%zu");
-    locked_app_down(&l);
     PASS();
+}
+
+TEST a_route_change_forgets_the_old_marks_doh_connections(void) {
+    g_n_forgot_marks = 0;
+    return with_doh_app(route_change_body);
 }
 
 TEST a_dns_groups_list_subnets_stage_nothing(void) {
@@ -7267,7 +7452,9 @@ TEST a_dns_groups_list_subnets_stage_nothing(void) {
     size_t rules = fake_rtnl_count(l.kernel, RTM_NEWRULE, 0);
     ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
     ASSERT(first_pass_done(&l));
-    sleep_ms(300);
+    uint64_t started = firc_app_nf_last_completed_pass_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_force_commit_iptables(l.app));
+    ASSERT(wait_written_after(&l, started));
     ASSERTm("the list's names are served", view_owner(&l, "example.com") != NULL);
     char id[FIRC_ID_STR_LEN], s4[64], s6[64];
     firc_id_format(gid, id);
@@ -13030,6 +13217,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pool_change_does_not_take_the_interrupting_lock_and_asks_for_a_pass);
     RUN_TEST(a_pool_change_gets_its_pass_after_the_short_settle);
     RUN_TEST(a_replacement_keeps_the_pool_state_of_groups_that_persist);
+    RUN_TEST(a_group_moved_to_dns_or_block_gives_up_its_pool_state);
     RUN_TEST(outside_a_pass_the_rules_read_the_current_snapshot);
     RUN_TEST(replace_groups_takes_the_netfilter_lock_once);
     RUN_TEST(replace_groups_while_running_keeps_the_groups_that_did_not_come_up);
@@ -13105,6 +13293,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_moved_to_block_flushes_its_flows);
     RUN_TEST(a_dns_group_takes_no_mark_field);
     RUN_TEST(a_dns_group_is_live_without_a_link);
+    RUN_TEST(an_https_only_dns_group_without_a_doh_client_is_not_live);
+    RUN_TEST(a_dns_group_past_the_doh_url_cap_is_not_live);
+    RUN_TEST(a_url_added_to_a_full_table_moves_no_other_urls_id);
+    RUN_TEST(a_replace_failing_at_its_second_group_still_republishes);
     RUN_TEST(a_group_moved_from_a_tunnel_to_dns_loses_its_netfilter_state);
     RUN_TEST(a_group_moved_from_dns_to_a_tunnel_gets_it);
     RUN_TEST(a_route_change_forgets_the_old_marks_doh_connections);

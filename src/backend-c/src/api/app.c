@@ -320,6 +320,7 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
                              const firc_xt_acl_t *skip, firc_ktcp_off_t off, bool sets_failed);
 static const firc_fakeip_snapshot_t *rules_snapshot(void *ud);
 static void pool_forget_group_id(firc_app_t *app, firc_id_t gid);
+static void pool_drop_group_id(firc_app_t *app, firc_id_t gid);
 static void firc_app_request_sync_missing_unlocked(firc_app_t *app); /* needed from inside app_nf_enter below */
 
 firc_err_t firc_app_refresh_pool_snapshot(firc_app_t *app) {
@@ -1222,6 +1223,8 @@ static cf_group_t *cf_group_add(firc_app_t *app, const firc_ruleset_t *rs) {
 
 static uint16_t doh_intern(void *ud, const char *url) { return firc_doh_intern(ud, url); }
 
+static void doh_keep(void *ud, const char *url) { firc_doh_intern_keep(ud, url); }
+
 static uint32_t group_mark(const firc_ruleset_t *rs) {
     uint32_t field = firc_ruleset_mark_field(rs);
     return (field != 0 && firc_ruleset_runtime_enabled(rs) && firc_ruleset_group(rs)->enable) ? (field | FIRC_MARK_HANDLED)
@@ -1320,12 +1323,15 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         in[i].n_firmware = firc_kn_resolvers_for(app->resolvers, active, fw[i], FIRC_RESOLVE_MAX_SERVERS);
         in[i].n_firmware = drop_pool_addrs(fw[i], in[i].n_firmware, app->pool);
         in[i].intern = app->doh != NULL ? doh_intern : NULL;
+        in[i].keep = app->doh != NULL ? doh_keep : NULL;
         in[i].intern_ud = app->doh;
     }
     firc_resolve_table_t t;
+    firc_doh_intern_begin(app->doh);
     firc_err_t err = firc_resolve_table_build(in, n, firc_resolve_router_table(app->router), &t);
     free(in);
     free(fw);
+    if (err == FIRC_OK) { firc_doh_intern_end(app->doh); }
     if (err != FIRC_OK) {
         FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err));
         return;
@@ -1668,6 +1674,11 @@ static bool dns_servers_parse(const firc_group_t *g) {
     return g->resolve.server != NULL && firc_resolver_list_parse(g->resolve.server, &list, NULL, 0) == FIRC_RESOLVER_LIST_OK;
 }
 
+static bool dns_route_has_servers(const firc_app_t *app, firc_id_t id) {
+    firc_resolve_route_t r;
+    return !firc_resolve_router_route(app->router, id, &r) || r.n_servers > 0;
+}
+
 bool firc_app_group_live(const firc_app_t *app, firc_id_t id, const char **reason) {
     firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
     const char *why = NULL;
@@ -1684,7 +1695,7 @@ bool firc_app_group_live(const firc_app_t *app, firc_id_t id, const char **reaso
     } else if (app->dns_down) {
         why = "dns-down";
     } else if (firc_group_is_dns(firc_ruleset_group(rs))) {
-        if (!dns_servers_parse(firc_ruleset_group(rs))) { why = "not-enabled"; }
+        if (!dns_servers_parse(firc_ruleset_group(rs)) || !dns_route_has_servers(app, id)) { why = "not-enabled"; }
     } else if (!firc_ruleset_routed(rs)) {
         why = "no-interface";
     } else if (blocked) {
@@ -1899,15 +1910,26 @@ static bool id_among(firc_id_t id, firc_group_t *const *keep, size_t n_keep) {
     return false;
 }
 
+static bool loses_its_pool(firc_id_t id, firc_group_t *const *keep, size_t n_keep) {
+    for (size_t i = 0; i < n_keep; i++) {
+        if (keep[i] != NULL && firc_id_equal(keep[i]->id, id)) { return firc_group_without_pool(keep[i]); }
+    }
+    return false;
+}
+
 /* keep: groups about to be re-added under the same ids, whose mappings must survive the replace */
-static void clear_groups_keeping(firc_app_t *app, firc_group_t *const *keep, size_t n_keep) {
+static void clear_groups_keeping(firc_app_t *app, firc_group_t *const *keep, size_t n_keep, bool republish) {
     release_dns_snapshot(app); /* the snapshot borrows the lists freed below */
     /* forgetting a group may rebuild tables on the spot, walking the ruleset list, so the list is emptied first */
-    size_t n_gone = 0;
-    firc_id_t *gone = app->n_rulesets ? calloc(app->n_rulesets, sizeof(*gone)) : NULL;
+    size_t n_gone = 0, n_poolless = 0;
+    firc_id_t *gone = app->n_rulesets ? calloc(2 * app->n_rulesets, sizeof(*gone)) : NULL;
+    firc_id_t *poolless = gone != NULL ? gone + app->n_rulesets : NULL;
     for (size_t i = 0; i < app->n_rulesets; i++) {
         const firc_group_t *g = firc_ruleset_group(app->rulesets[i]);
         (void)app_group_down(app, app->rulesets[i]);
+        if (poolless != NULL && !firc_group_without_pool(g) && loses_its_pool(g->id, keep, n_keep)) {
+            poolless[n_poolless++] = g->id;
+        }
         if (!id_among(g->id, keep, n_keep)) {
             for (size_t j = 0; j < g->n_lists; j++) {
                 sync_end_for_removed_list(app, g->id, g->lists[j], "group removed");
@@ -1919,13 +1941,14 @@ static void clear_groups_keeping(firc_app_t *app, firc_group_t *const *keep, siz
     app->n_rulesets = 0;
     firc_config_clear_groups(app->cfg);
     for (size_t i = 0; i < n_gone; i++) { pool_forget_group_id(app, gone[i]); }
+    for (size_t i = 0; i < n_poolless; i++) { pool_drop_group_id(app, poolless[i]); }
     free(gone);
-    republish_or_log(app);
+    if (republish) { republish_or_log(app); }
     retry_rearm(app);
 }
 
 static void firc_app_clear_groups_unlocked(firc_app_t *app) {
-    clear_groups_keeping(app, NULL, 0);
+    clear_groups_keeping(app, NULL, 0, true);
 }
 
 
@@ -2034,7 +2057,7 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
             }
         }
     }
-    clear_groups_keeping(app, groups, n);
+    clear_groups_keeping(app, groups, n, false);
     firc_err_t err = FIRC_OK;
     size_t i = 0;
     for (; i < n; i++) {
@@ -2122,6 +2145,7 @@ firc_err_t firc_app_update_group(firc_app_t *app, firc_id_t id, firc_group_t *bu
     }
     firc_group_t *live = firc_ruleset_group_mut(rs);
     bool was_routed = firc_ruleset_routed(rs);
+    bool to_poolless = !firc_group_without_pool(live) && firc_group_without_pool(built);
     bool narrowed = was_routed && firc_devsel_spec_narrows(&live->devices, &built->devices); /* read before the move takes the old selector away */
     devices_before_t before = devices_before(rs);
     subnets_before_t sub_before = subnets_before(rs);
@@ -2130,6 +2154,7 @@ firc_err_t firc_app_update_group(firc_app_t *app, firc_id_t id, firc_group_t *bu
     }
     release_dns_snapshot(app); /* it borrows the list freed by the move */
     group_move_into(app, live, built);
+    if (to_poolless) { pool_drop_group_id(app, id); }
     /* runs whenever the daemon runs, not only when it was before; the move stands whether this enable fails or not */
     if (app->running && app_group_up(app, rs, NULL, 0) == FIRC_OK) {
         hold_if_newly_routed(app, rs, was_routed);
@@ -2278,14 +2303,20 @@ uint64_t firc_app_nf_change_for_test(const firc_app_t *app) { return app->nf_cha
 void firc_app_pay_flushes_for_test(firc_app_t *app, uint64_t ticket) { pay_flushes(app, ticket); }
 
 /* forgets a group that is gone: its mappings, its chunks (parked for the quarantine window) */
+static void pool_drop_group_id(firc_app_t *app, firc_id_t gid) {
+    if (app->pool == NULL) { return; }
+    char id[FIRC_ID_STR_LEN];
+    firc_id_format(gid, id);
+    firc_fakeip_drop_group(app->pool, id, (int64_t)time(NULL));
+    firc_app_pool_changed(app);
+}
+
 static void pool_forget_group_id(firc_app_t *app, firc_id_t gid) {
     char id[FIRC_ID_STR_LEN];
     firc_id_format(gid, id);
     /* the mark field goes back too, but not while a flush of its flows is still queued: pay_flushes forgets it then */
     if (!flush_queued_for(app, gid)) { firc_rtnl_forget_mark_field(app->rtnl, id); }
-    if (app->pool == NULL) { return; }
-    firc_fakeip_drop_group(app->pool, id, (int64_t)time(NULL));
-    firc_app_pool_changed(app);
+    pool_drop_group_id(app, gid);
 }
 
 

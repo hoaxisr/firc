@@ -77,6 +77,8 @@ static bool free_ports(uint16_t *a_out, uint16_t *b_out) {
     return found == 2;
 }
 
+static bool g_query_do;
+
 static size_t build_query_for(uint8_t *buf, uint16_t id, uint16_t edns_size, char first) {
     size_t p = 0;
     buf[p++] = (uint8_t)(id >> 8);
@@ -102,7 +104,7 @@ static size_t build_query_for(uint8_t *buf, uint16_t id, uint16_t edns_size, cha
         buf[p++] = 0;
         buf[p++] = 0x00; buf[p++] = FIRC_DNS_TYPE_OPT;
         buf[p++] = (uint8_t)(edns_size >> 8); buf[p++] = (uint8_t)edns_size;
-        buf[p++] = 0; buf[p++] = 0; buf[p++] = 0; buf[p++] = 0;
+        buf[p++] = 0; buf[p++] = 0; buf[p++] = g_query_do ? 0x80 : 0; buf[p++] = 0;
         buf[p++] = 0; buf[p++] = 0;
     }
     return p;
@@ -1122,7 +1124,9 @@ typedef struct {
     pthread_t th;
 } live_t;
 
-enum { DOH_GOOD = 0, DOH_SERVFAIL, DOH_SINK, DOH_FAIL, DOH_SILENT, DOH_BIG, DOH_REFUSE };
+enum { DOH_GOOD = 0, DOH_SERVFAIL, DOH_SINK, DOH_FAIL, DOH_SILENT, DOH_BIG, DOH_REFUSE, DOH_TIMEOUT, DOH_MARK_REFUSED, DOH_LATE_TIMEOUT };
+
+#define DOH_LATE_MS 200
 
 #define DOH_ANSWER_OCTET 9
 #define DOH_CALLS 32
@@ -1142,6 +1146,8 @@ typedef struct {
 
 typedef struct fdoh {
     firc_loop_t *loop;
+    firc_dnsproxy_t *proxy;
+    _Atomic int64_t inflight_after_fire;
     _Atomic int mode;
     _Atomic int queries, cancels, delivered;
     _Atomic int last_url, last_id, last_len;
@@ -1153,13 +1159,26 @@ typedef struct fdoh {
 
 static fdoh_t g_fdoh;
 static bool g_live_doh;
+static _Atomic bool g_live_route_mark_on;
+static _Atomic bool g_live_route_known;
+static _Atomic uint32_t g_live_route_mark;
+static bool g_live_router_mark;
+
+static bool live_route_mark(void *ud, firc_id_t group_id, uint32_t *mark) {
+    (void)ud;
+    (void)group_id;
+    *mark = atomic_load(&g_live_route_mark);
+    return atomic_load(&g_live_route_known);
+}
 
 static void fdoh_fire(fdoh_call_t *c) {
     if (!c->live) { return; }
     c->live = false;
     atomic_fetch_add(&c->d->delivered, 1);
-    if (c->mode == DOH_FAIL) {
-        c->fn(c->ud, NULL, 0, false);
+    if (c->mode == DOH_FAIL || c->mode == DOH_TIMEOUT || c->mode == DOH_MARK_REFUSED || c->mode == DOH_LATE_TIMEOUT) {
+        c->fn(c->ud, NULL, 0,
+              c->mode == DOH_FAIL ? FIRC_DOH_FAILED : c->mode == DOH_MARK_REFUSED ? FIRC_DOH_MARK_REFUSED : FIRC_DOH_TIMEOUT);
+        if (c->d->proxy != NULL) { atomic_store(&c->d->inflight_after_fire, (int64_t)firc_dnsproxy_inflight(c->d->proxy)); }
         return;
     }
     uint8_t a[STUB_BUF];
@@ -1170,7 +1189,7 @@ static void fdoh_fire(fdoh_call_t *c) {
     if (c->mode != DOH_BIG) { a[STUB_A_LAST_OCTET] = DOH_ANSWER_OCTET; }
     if (c->mode == DOH_SERVFAIL) { a[3] = (uint8_t)((a[3] & 0xf0) | 2); }
     if (c->mode == DOH_SINK) { memset(a + STUB_A_LAST_OCTET - 3, 0, 4); }
-    c->fn(c->ud, a, n, true);
+    c->fn(c->ud, a, n, FIRC_DOH_OK);
 }
 
 static void fdoh_on_timer(firc_loop_t *loop, void *ud) {
@@ -1213,7 +1232,9 @@ static firc_err_t fdoh_query(void *ud, uint16_t url_id, uint32_t mark, const uin
     *ticket = c->ticket;
     atomic_store(&d->last_ticket, c->ticket);
     int tid = 0;
-    if (mode != DOH_SILENT) { (void)firc_loop_add_timer(d->loop, 0, 0, fdoh_on_timer, c, &tid); }
+    if (mode != DOH_SILENT) {
+        (void)firc_loop_add_timer(d->loop, mode == DOH_LATE_TIMEOUT ? DOH_LATE_MS : 0, 0, fdoh_on_timer, c, &tid);
+    }
     return FIRC_OK;
 }
 
@@ -1350,6 +1371,8 @@ static bool live_start(live_t *lv) {
     if (g_live_route != NULL) { firc_dnsproxy_set_router(lv->proxy, test_route, g_live_route); }
     if (g_live_router != NULL) { firc_dnsproxy_set_router(lv->proxy, firc_resolve_router_decide, g_live_router); }
     if (g_live_route_fn != NULL) { firc_dnsproxy_set_router(lv->proxy, g_live_route_fn, NULL); }
+    if (atomic_load(&g_live_route_mark_on)) { firc_dnsproxy_set_route_mark(lv->proxy, live_route_mark, NULL); }
+    if (g_live_router_mark) { firc_dnsproxy_set_route_mark(lv->proxy, firc_resolve_router_mark, g_live_router); }
     if (g_live_clamp != 0 || g_live_pool != NULL) {
         firc_dnsproxy_set_pool(lv->proxy, g_live_pool, g_live_clamp != 0 ? g_live_clamp : 300);
     }
@@ -1366,6 +1389,7 @@ static bool live_start(live_t *lv) {
     if (g_live_doh) {
         g_fdoh.loop = lv->loop;
         firc_dnsproxy_set_doh(lv->proxy, (firc_doh_ops_t){.query = fdoh_query, .cancel = fdoh_cancel, .ud = &g_fdoh});
+        g_fdoh.proxy = lv->proxy;
     }
     if (g_live_health_clock) { firc_dnsproxy_set_health_clock_for_test(lv->proxy, health_clock); }
     if (firc_dnsproxy_start(lv->proxy) != FIRC_OK) {
@@ -1402,6 +1426,9 @@ static void live_stop(live_t *lv) {
     g_live_health_clock = false;
     g_live_cross = false;
     g_live_doh = false;
+    g_fdoh.proxy = NULL;
+    atomic_store(&g_live_route_mark_on, false);
+    g_live_router_mark = false;
     atomic_store(&g_cache_skew_ms, 0);
 }
 
@@ -2386,6 +2413,8 @@ static void tunnel_setup(uint16_t port) {
     g_troute.ports[0] = port;
     g_live_ops = &REC_OPS;
     g_live_route = &g_troute;
+    atomic_store(&g_live_route_mark_on, false);
+    g_live_router_mark = false;
 }
 
 /* Catches: a routed query sent to the common upstream, unmarked, marked wrongly, or marked after connect. */
@@ -6289,6 +6318,173 @@ TEST a_doh_server_answers_as_a_leg(void) {
     PASS();
 }
 
+TEST a_route_copy_whose_mark_was_replaced_asks_no_doh(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    atomic_store(&g_live_route_mark_on, true);
+    atomic_store(&g_live_route_known, true);
+    atomic_store(&g_live_route_mark, DOH_MARK + 0x10000u);
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd131));
+    ASSERT_EQ(0, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    atomic_store(&g_live_route_known, false);
+    atomic_store(&g_live_route_mark, DOH_MARK);
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd133));
+    ASSERT_EQ(0, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(2, atomic_load(&lv.a.received));
+    atomic_store(&g_live_route_known, true);
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd132));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_route_copy_with_a_new_generation_but_the_same_mark_asks_its_doh(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    g_troute.gen = 4;
+    atomic_store(&g_live_route_mark_on, true);
+    atomic_store(&g_live_route_known, true);
+    atomic_store(&g_live_route_mark, DOH_MARK);
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd134));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
+static uint16_t doh_url_intern(void *ud, const char *url) {
+    (void)ud;
+    return strcmp(url, "https://doh.example/q") == 0 ? DOH_URL : 0;
+}
+
+static bool routed_doh_fx_up(blockfx_t *fx) {
+    memset(fx, 0, sizeof(*fx));
+    if (firc_config_init_defaults(&fx->cfg) != FIRC_OK) { return false; }
+    firc_group_t *g = firc_group_new();
+    firc_strset(&g->name, "nl");
+    firc_strset(&g->iface, "nwg0");
+    firc_strset(&g->resolve.server, "https://doh.example/q");
+    g->enable = true;
+    g->id.b[3] = 7;
+    firc_rule_t *r = firc_rule_new();
+    r->id.b[3] = 1;
+    firc_strset(&r->type, "namespace");
+    firc_strset(&r->rule, "example.com");
+    r->enable = true;
+    firc_group_add_rule(g, r);
+    firc_config_add_group(&fx->cfg, g);
+    fx->pl = firc_dns_pipeline_create();
+    fx->router = firc_resolve_router_new(fx->pl);
+    if (fx->pl == NULL || fx->router == NULL) { return false; }
+    firc_dns_pipeline_set_snapshot(fx->pl, firc_ruleset_snapshot_build(&fx->cfg));
+    firc_resolve_input_t in = {.group = g, .mark = DOH_MARK, .intern = doh_url_intern};
+    firc_resolve_table_t t;
+    if (firc_resolve_table_build(&in, 1, NULL, &t) != FIRC_OK) { return false; }
+    firc_resolve_router_publish(fx->router, &t);
+    return true;
+}
+
+TEST a_marked_doh_leg_on_the_published_route_is_asked(void) {
+    blockfx_t fx;
+    tunnel_setup(0);
+    fdoh_setup(DOH_GOOD);
+    ASSERT(routed_doh_fx_up(&fx));
+    g_live_route = NULL;
+    g_live_router = fx.router;
+    g_live_router_mark = true;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd135));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(DOH_MARK, atomic_load(&g_fdoh.last_mark));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    blockfx_down(&fx);
+    PASS();
+}
+
+TEST a_stale_dns_route_copy_still_asks_its_doh(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, 0, true, true);
+    g_troute.url_ids[0] = DOH_URL;
+    atomic_store(&g_live_route_mark_on, true);
+    atomic_store(&g_live_route_known, true);
+    atomic_store(&g_live_route_mark, DOH_MARK);
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd141));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_doh_leg_that_timed_out_is_journalled_as_a_timeout(void) {
+    live_t lv;
+    doh_setup(DOH_TIMEOUT, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd111));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    ASSERT_EQ(FIRC_DNS_RESOLVER_FALLBACK_TIMEOUT, atomic_load(&g_live_resolver));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_refused_mark_on_a_doh_leg_is_said_and_so_is_its_recovery(void) {
+    live_t lv;
+    doh_setup(DOH_MARK_REFUSED, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    firc_event_reset_for_test();
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd121));
+    ASSERT_EQ(FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE, atomic_load(&g_live_resolver));
+    atomic_store(&g_fdoh.mode, DOH_GOOD);
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd122));
+    live_stop(&lv);
+    ASSERT_EQ_FMT(1, journal_at(FIRC_LOG_WARN, "group resolver: SO_MARK refused on a DoH connection"), "%d");
+    ASSERT_EQ_FMT(1, journal_at(FIRC_LOG_INFO, "group resolver: SO_MARK on DoH: recovered after 1 failure"), "%d");
+    PASS();
+}
+
+TEST a_doh_leg_that_failed_or_timed_out_is_no_mark_recovery(void) {
+    live_t lv;
+    doh_setup(DOH_MARK_REFUSED, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    firc_event_reset_for_test();
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd123));
+    atomic_store(&g_fdoh.mode, DOH_FAIL);
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd124));
+    atomic_store(&g_fdoh.mode, DOH_TIMEOUT);
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd125));
+    ASSERT_EQ(3, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ_FMT(0, journal_at(FIRC_LOG_INFO, "recovered"), "%d");
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_marked_udp_leg_does_not_end_a_doh_mark_refusal(void) {
+    live_t lv;
+    doh_setup(DOH_MARK_REFUSED, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    firc_event_reset_for_test();
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd126));
+    g_troute.url_ids[0] = 0;
+    g_troute.ports[0] = lv.b.port;
+    ASSERT_EQ(2, ask(lv.proxy_port, 0xd127));
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    live_stop(&lv);
+    ASSERT_EQ_FMT(1, journal_at(FIRC_LOG_WARN, "group resolver: SO_MARK refused on a DoH connection"), "%d");
+    ASSERT_EQ_FMT(0, journal_at(FIRC_LOG_INFO, "recovered"), "%d");
+    PASS();
+}
+
 TEST a_doh_leg_losing_the_race_is_cancelled(void) {
     live_t lv;
     doh_setup(DOH_SILENT, DOH_MARK, false, false);
@@ -6336,7 +6532,7 @@ TEST a_dns_route_sets_no_mark(void) {
     PASS();
 }
 
-TEST a_dns_routes_aaaa_is_stripped_when_drop_aaaa_is_on(void) {
+TEST a_passed_answer_on_a_dns_route_loses_aaaa_under_drop_aaaa(void) {
     xopts_t o;
     memset(&o, 0, sizeof(o));
     o.tunnel = true;
@@ -6353,7 +6549,7 @@ TEST a_dns_routes_aaaa_is_stripped_when_drop_aaaa_is_on(void) {
     PASS();
 }
 
-TEST a_dns_routes_aaaa_passes_when_drop_aaaa_is_off(void) {
+TEST a_passed_answer_on_a_dns_route_keeps_aaaa_without_drop_aaaa(void) {
     xopts_t o;
     memset(&o, 0, sizeof(o));
     o.tunnel = true;
@@ -6543,6 +6739,69 @@ TEST a_doh_answer_is_cached(void) {
     PASS();
 }
 
+TEST a_failed_refresh_without_fallback_asks_no_upstream_and_keeps_the_entry(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, 0, true, true);
+    g_troute.url_ids[0] = DOH_URL;
+    g_live_cache = true;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xdd01));
+    atomic_store(&g_cache_skew_ms, 271000);
+    atomic_store(&g_fdoh.mode, DOH_FAIL);
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xdd02));
+    ASSERT(await_no_prefetch(&lv));
+    ASSERT_EQ(2, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xdd03));
+    ASSERT_EQ(FIRC_DNS_RESOLVER_CACHE, atomic_load(&g_live_resolver));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0u, live_fallbacks(&lv));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST without_fallback_a_servfail_waits_out_a_doh_leg_that_times_out(void) {
+    live_t lv;
+    doh_setup(DOH_LATE_TIMEOUT, 0, true, true);
+    g_troute.n = 2;
+    g_troute.url_ids[1] = DOH_URL;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    atomic_store(&lv.b.rcode, 2);
+    atomic_store(&g_fdoh.inflight_after_fire, -1);
+    long t0 = ms_now();
+    got_t g;
+    ASSERT(ask_got(lv.proxy_port, 0xdd11, &g));
+    long took = ms_now() - t0;
+    ASSERT_EQ(2, g.rcode);
+    ASSERT_EQ(2, g.last);
+    ASSERT_EQ(FIRC_DNS_RESOLVER_GROUP, atomic_load(&g_live_resolver));
+    ASSERT_GTE(took, (long)DOH_LATE_MS - 20);
+    ASSERT_EQ(1, atomic_load(&g_fdoh.delivered));
+    ASSERT_EQ_FMTm("the answer left with the leg's own callback", 0LL, (long long)atomic_load(&g_fdoh.inflight_after_fire), "%lld");
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST an_oversized_answer_on_a_dns_route_is_truncated_for_udp(void) {
+    live_t lv;
+    tunnel_setup(0);
+    g_troute.mark = 0;
+    g_troute.dns_only = true;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    g_big_a = BIG_A_OVER_512;
+    got_t g = {0};
+    bool asked = ask_got(lv.proxy_port, 0xdd21, &g);
+    g_big_a = 0;
+    live_stop(&lv);
+    ASSERT(asked);
+    ASSERT(g.tc);
+    ASSERT_EQ(-1, g.last);
+    ASSERT_EQ(FIRC_DNS_RESOLVER_GROUP, atomic_load(&g_live_resolver));
+    PASS();
+}
+
 TEST an_oversized_doh_answer_is_truncated_for_udp(void) {
     live_t lv;
     doh_setup(DOH_BIG, DOH_MARK, false, false);
@@ -6592,6 +6851,65 @@ TEST without_fallback_no_server_is_servfail_not_upstream(void) {
     PASS();
 }
 
+static int servfail_opt(uint16_t port, uint16_t id, uint16_t edns, uint32_t *ttl) {
+    int c = ask_send_for(port, id, edns, 'a');
+    if (c < 0) { return -2; }
+    uint8_t r[2048];
+    ssize_t n = recv(c, r, sizeof(r), 0);
+    close(c);
+    firc_dns_msg_t *msg = NULL;
+    if (n <= 0 || firc_dns_msg_parse(r, (size_t)n, &msg) != FIRC_OK) { return -2; }
+    int cls = (msg->flags & 0x0fu) == 2 && msg->id == id && msg->n_questions == 1 ? -1 : -3;
+    for (size_t i = 0; cls == -1 && i < msg->n_additional; i++) {
+        if (msg->additional[i].rtype == FIRC_DNS_TYPE_OPT) {
+            cls = msg->additional[i].rclass;
+            *ttl = msg->additional[i].ttl;
+        }
+    }
+    if (cls != -3 && msg->n_additional > 1) { cls = -4; }
+    firc_dns_msg_free(msg);
+    return cls;
+}
+
+static int servfail_opt_class(uint16_t port, uint16_t id, uint16_t edns) {
+    uint32_t ttl = 0;
+    return servfail_opt(port, id, edns, &ttl);
+}
+
+TEST a_local_servfail_echoes_the_do_bit(void) {
+    live_t lv;
+    doh_setup(DOH_FAIL, 0, true, true);
+    g_troute.url_ids[0] = DOH_URL;
+    ASSERT(live_start(&lv));
+    uint32_t ttl = 7;
+    g_query_do = true;
+    int with_do = servfail_opt(lv.proxy_port, 0xdf44, 1232, &ttl);
+    uint32_t ttl_do = ttl;
+    g_query_do = false;
+    ttl = 7;
+    int without_do = servfail_opt(lv.proxy_port, 0xdf45, 1232, &ttl);
+    live_stop(&lv);
+    ASSERT_EQ(1232, with_do);
+    ASSERT_EQ_FMT(0x8000u, ttl_do, "%x");
+    ASSERT_EQ(1232, without_do);
+    ASSERT_EQ_FMT(0u, ttl, "%x");
+    PASS();
+}
+
+TEST a_local_servfail_to_an_edns_query_carries_an_opt(void) {
+    live_t lv;
+    doh_setup(DOH_FAIL, 0, true, true);
+    g_troute.url_ids[0] = DOH_URL;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(1232, servfail_opt_class(lv.proxy_port, 0xdf41, 4096));
+    ASSERT_EQ(1232, servfail_opt_class(lv.proxy_port, 0xdf42, 512));
+    ASSERT_EQ(-1, servfail_opt_class(lv.proxy_port, 0xdf43, 0));
+    ASSERT_EQ(FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_live_resolver));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
 TEST without_fallback_tcp_never_reaches_upstream(void) {
     int modes[2] = {DOH_FAIL, DOH_REFUSE};
     for (int m = 0; m < 2; m++) {
@@ -6628,14 +6946,18 @@ TEST without_fallback_tcp_never_reaches_upstream(void) {
     PASS();
 }
 
-static void dns_owner_batch(live_t *lv, int drop, uint16_t id) {
+static bool dns_owner_batch(live_t *lv, int drop, uint16_t id, int upstream_total) {
     int fds[8];
     atomic_store(&lv->a.drop, drop);
     for (int i = 0; i < 8; i++) { fds[i] = ask_send_for(lv->proxy_port, (uint16_t)(id + i), 0, (char)('c' + i)); }
-    pause_ms(700);
+    long until = ms_now() + 5000;
+    while (ms_now() < until && (atomic_load(&lv->a.received) < upstream_total || firc_dnsproxy_inflight(lv->proxy) != 0)) {
+        pause_ms(5);
+    }
     for (int i = 0; i < 8; i++) {
         if (fds[i] >= 0) { close(fds[i]); }
     }
+    return atomic_load(&lv->a.received) >= upstream_total && firc_dnsproxy_inflight(lv->proxy) == 0;
 }
 
 TEST a_dns_owner_is_never_counted_by_the_upstream_outage_detector(void) {
@@ -6650,10 +6972,10 @@ TEST a_dns_owner_is_never_counted_by_the_upstream_outage_detector(void) {
     ASSERT(live_start(&lv));
     g_troute.ports[0] = closed_udp_port();
     ASSERT(g_troute.ports[0] != 0);
-    dns_owner_batch(&lv, 8, 0x6a00);
+    ASSERT(dns_owner_batch(&lv, 8, 0x6a00, 8));
     int dns_missed = journal_at(FIRC_LOG_WARN, "the common upstream does not answer");
     g_troute.take = false;
-    dns_owner_batch(&lv, 8, 0x6a10);
+    ASSERT(dns_owner_batch(&lv, 8, 0x6a10, 16));
     int warned = journal_at(FIRC_LOG_WARN, "the common upstream does not answer");
     g_troute.take = true;
     ASSERT_EQ(1, ask(lv.proxy_port, 0x6a20));
@@ -6682,8 +7004,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_rewritten_answer_reaches_the_client_when_stripping_too);
     RUN_TEST(a_retimed_answer_is_still_stripped_by_the_aaaa_default);
     RUN_TEST(a_retimed_answer_keeps_its_aaaa_and_ttl_when_stripping_is_off);
-    RUN_TEST(a_dns_routes_aaaa_is_stripped_when_drop_aaaa_is_on);
-    RUN_TEST(a_dns_routes_aaaa_passes_when_drop_aaaa_is_off);
+    RUN_TEST(a_passed_answer_on_a_dns_route_loses_aaaa_under_drop_aaaa);
+    RUN_TEST(a_passed_answer_on_a_dns_route_keeps_aaaa_without_drop_aaaa);
     RUN_TEST(an_untouched_answer_is_forwarded_as_it_arrived);
     RUN_TEST(an_unreported_change_is_not_forwarded);
     RUN_TEST(a_rewritten_answer_reaches_a_tcp_client);
@@ -6845,6 +7167,14 @@ int main(int argc, char **argv)
     RUN_TEST(a_fallen_back_a_asks_aaaa_of_the_common_upstream);
     RUN_TEST(a_common_follow_up_that_servfails_sends_the_first_nodata);
     RUN_TEST(a_doh_server_answers_as_a_leg);
+    RUN_TEST(a_route_copy_whose_mark_was_replaced_asks_no_doh);
+    RUN_TEST(a_route_copy_with_a_new_generation_but_the_same_mark_asks_its_doh);
+    RUN_TEST(a_marked_doh_leg_on_the_published_route_is_asked);
+    RUN_TEST(a_stale_dns_route_copy_still_asks_its_doh);
+    RUN_TEST(a_doh_leg_that_timed_out_is_journalled_as_a_timeout);
+    RUN_TEST(a_refused_mark_on_a_doh_leg_is_said_and_so_is_its_recovery);
+    RUN_TEST(a_doh_leg_that_failed_or_timed_out_is_no_mark_recovery);
+    RUN_TEST(a_marked_udp_leg_does_not_end_a_doh_mark_refusal);
     RUN_TEST(a_doh_leg_losing_the_race_is_cancelled);
     RUN_TEST(a_dns_route_sets_no_mark);
     RUN_TEST(without_fallback_a_servfail_reaches_the_client);
@@ -6855,9 +7185,14 @@ int main(int argc, char **argv)
     RUN_TEST(with_fallback_a_dns_route_falls_back_as_any_group);
     RUN_TEST(a_tcp_client_is_answered_over_doh);
     RUN_TEST(a_doh_answer_is_cached);
+    RUN_TEST(a_failed_refresh_without_fallback_asks_no_upstream_and_keeps_the_entry);
+    RUN_TEST(without_fallback_a_servfail_waits_out_a_doh_leg_that_times_out);
+    RUN_TEST(an_oversized_answer_on_a_dns_route_is_truncated_for_udp);
     RUN_TEST(an_oversized_doh_answer_is_truncated_for_udp);
     RUN_TEST(without_fallback_servfails_from_the_server_do_not_rest_the_group);
     RUN_TEST(without_fallback_no_server_is_servfail_not_upstream);
+    RUN_TEST(a_local_servfail_to_an_edns_query_carries_an_opt);
+    RUN_TEST(a_local_servfail_echoes_the_do_bit);
     RUN_TEST(without_fallback_tcp_never_reaches_upstream);
     RUN_TEST(a_dns_owner_is_never_counted_by_the_upstream_outage_detector);
     GREATEST_MAIN_END();

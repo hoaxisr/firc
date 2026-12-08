@@ -18,6 +18,10 @@
 #define DOH_BUSY_WAIT_MS 1000
 #define DOH_REPOST_WAIT_MS 50
 #define DOH_CTYPE "application/dns-message"
+#define DOH_SLOT_BITS 6u
+#define DOH_GEN_MAX 1023u
+
+_Static_assert(FIRC_DOH_MAX_URLS == 1u << DOH_SLOT_BITS, "a URL id is a slot and a generation");
 
 typedef struct live {
     uint64_t ticket;
@@ -35,16 +39,17 @@ typedef struct result {
     struct result *next;
     tickets_t *t;
     uint64_t ticket;
-    bool ok;
+    firc_doh_status_t st;
     size_t len;
     uint8_t data[];
 } result_t;
 
-typedef enum { CMD_QUERY, CMD_FORGET } cmd_kind_t;
+typedef enum { CMD_QUERY, CMD_FORGET, CMD_FORGET_URL } cmd_kind_t;
 
 typedef struct cmd {
     struct cmd *next;
     cmd_kind_t kind;
+    result_t *spare;
     uint64_t ticket;
     const char *url;
     uint32_t mark;
@@ -58,7 +63,7 @@ typedef struct cmd {
 typedef struct share {
     struct share *next;
     uint32_t mark;
-    const char *url;
+    char *url;
     CURLSH *sh;
     size_t users;
     bool retired;
@@ -76,14 +81,20 @@ typedef struct xfer {
     uint8_t *buf;
 } xfer_t;
 
+typedef struct url_slot {
+    char *url;
+    uint16_t gen;
+    bool kept;
+} url_slot_t;
+
 struct firc_doh {
     firc_loop_t *loop;
     CURLM *multi;
     struct curl_slist *hdrs;
     tickets_t *live;
     uint64_t next_ticket;
-    char *urls[FIRC_DOH_MAX_URLS];
-    uint16_t n_urls;
+    url_slot_t urls[FIRC_DOH_MAX_URLS];
+    bool round;
     pthread_t thread;
     bool started;
     pthread_mutex_t mu;
@@ -161,12 +172,13 @@ static void on_result(firc_loop_t *loop, void *ud)
     if (i != SIZE_MAX) {
         live_t l = r->t->v[i];
         tickets_erase(r->t, i);
-        l.fn(l.ud, r->ok ? r->data : NULL, r->ok ? r->len : 0, r->ok);
+        bool ok = r->st == FIRC_DOH_OK;
+        l.fn(l.ud, ok ? r->data : NULL, ok ? r->len : 0, r->st);
     }
     result_free(r);
 }
 
-static result_t *result_new(firc_doh_t *d, uint64_t ticket, const uint8_t *data, size_t len)
+static result_t *result_new(firc_doh_t *d, uint64_t ticket, const uint8_t *data, size_t len, firc_doh_status_t st)
 {
     result_t *r = malloc(sizeof *r + len);
     if (r == NULL) {
@@ -176,7 +188,7 @@ static result_t *result_new(firc_doh_t *d, uint64_t ticket, const uint8_t *data,
     r->t = d->live;
     atomic_fetch_add(&r->t->refs, 1);
     r->ticket = ticket;
-    r->ok = data != NULL;
+    r->st = st;
     r->len = len;
     if (len > 0) {
         memcpy(r->data, data, len);
@@ -199,20 +211,38 @@ static void flush_pend(firc_doh_t *d)
     }
 }
 
-static void report(firc_doh_t *d, xfer_t *x, const uint8_t *data, size_t len)
+static void cmd_free(cmd_t *c)
 {
-    x->reported = true;
-    result_t *r = result_new(d, x->cmd->ticket, data, data != NULL ? len : 0);
-    if (r == NULL && data != NULL) {
-        r = result_new(d, x->cmd->ticket, NULL, 0);
+    if (c->spare != NULL) {
+        result_free(c->spare);
     }
+    free(c);
+}
+
+static void report_cmd(firc_doh_t *d, cmd_t *c, const uint8_t *data, size_t len, firc_doh_status_t st)
+{
+    result_t *r = data != NULL ? result_new(d, c->ticket, data, len, st) : NULL;
     if (r == NULL) {
-        firc_log(FIRC_LOG_WARN, "doh: out of memory, a DoH answer was lost");
-        return;
+        if (data != NULL) {
+            firc_log(FIRC_LOG_WARN, "doh: out of memory, a DoH answer is reported as a failure");
+            st = FIRC_DOH_FAILED;
+        }
+        r = c->spare;
+        c->spare = NULL;
+        if (r == NULL) {
+            return;
+        }
+        r->st = st;
     }
     *d->pend_tail = r;
     d->pend_tail = &r->next;
     flush_pend(d);
+}
+
+static void report(firc_doh_t *d, xfer_t *x, const uint8_t *data, size_t len, firc_doh_status_t st)
+{
+    x->reported = true;
+    report_cmd(d, x->cmd, data, len, st);
 }
 
 static void share_destroy(firc_doh_t *d, share_t *s)
@@ -224,13 +254,14 @@ static void share_destroy(firc_doh_t *d, share_t *s)
         }
     }
     curl_share_cleanup(s->sh);
+    free(s->url);
     free(s);
 }
 
 static share_t *share_for(firc_doh_t *d, uint32_t mark, const char *url)
 {
     for (share_t *s = d->shares; s != NULL; s = s->next) {
-        if (s->mark == mark && s->url == url && !s->retired) {
+        if (s->mark == mark && strcmp(s->url, url) == 0 && !s->retired) {
             return s;
         }
     }
@@ -238,25 +269,27 @@ static share_t *share_for(firc_doh_t *d, uint32_t mark, const char *url)
     if (s == NULL) {
         return NULL;
     }
-    s->sh = curl_share_init();
+    s->url = strdup(url);
+    s->sh = s->url != NULL ? curl_share_init() : NULL;
     if (s->sh == NULL || curl_share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT) != CURLSHE_OK) {
         curl_share_cleanup(s->sh);
+        free(s->url);
         free(s);
         return NULL;
     }
     s->mark = mark;
-    s->url = url;
     s->next = d->shares;
     d->shares = s;
     return s;
 }
 
-static void retire_mark(firc_doh_t *d, uint32_t mark)
+static void retire(firc_doh_t *d, const cmd_t *c)
 {
     share_t *s = d->shares;
     while (s != NULL) {
         share_t *next = s->next;
-        if (s->mark == mark && !s->retired) {
+        bool hit = c->kind == CMD_FORGET ? s->mark == c->mark : strcmp(s->url, c->url) == 0;
+        if (hit && !s->retired) {
             s->retired = true;
             if (s->users == 0) {
                 share_destroy(d, s);
@@ -313,7 +346,7 @@ static void xfer_free(firc_doh_t *d, xfer_t *x)
         }
     }
     free(x->buf);
-    free(x->cmd);
+    cmd_free(x->cmd);
     free(x);
 }
 
@@ -335,7 +368,7 @@ static bool start_xfer(firc_doh_t *d, cmd_t *c, uint64_t now)
     }
     x->easy = x->share != NULL ? curl_easy_init() : NULL;
     if (x->easy == NULL) {
-        report(d, x, NULL, 0);
+        report(d, x, NULL, 0, FIRC_DOH_FAILED);
         xfer_free(d, x);
         return true;
     }
@@ -358,7 +391,7 @@ static bool start_xfer(firc_doh_t *d, cmd_t *c, uint64_t now)
     if (curl_multi_add_handle(d->multi, e) != CURLM_OK) {
         curl_easy_cleanup(e);
         x->easy = NULL;
-        report(d, x, NULL, 0);
+        report(d, x, NULL, 0, FIRC_DOH_FAILED);
         xfer_free(d, x);
     }
     return true;
@@ -388,9 +421,11 @@ static void finish(firc_doh_t *d, xfer_t *x, CURLcode rc)
         if (answer_ok(x, rc)) {
             x->buf[0] = x->cmd->id[0];
             x->buf[1] = x->cmd->id[1];
-            report(d, x, x->buf, x->len);
+            report(d, x, x->buf, x->len, FIRC_DOH_OK);
+        } else if (x->sock.mark_refused) {
+            report(d, x, NULL, 0, FIRC_DOH_MARK_REFUSED);
         } else {
-            report(d, x, NULL, 0);
+            report(d, x, NULL, 0, rc == CURLE_OPERATION_TIMEDOUT ? FIRC_DOH_TIMEOUT : FIRC_DOH_FAILED);
         }
     }
     xfer_free(d, x);
@@ -420,7 +455,7 @@ static int expire(firc_doh_t *d, uint64_t now)
             continue;
         }
         if (now >= x->cmd->deadline_ms) {
-            report(d, x, NULL, 0);
+            report(d, x, NULL, 0, FIRC_DOH_TIMEOUT);
         } else if (x->cmd->deadline_ms - now < wait) {
             wait = x->cmd->deadline_ms - now;
         }
@@ -433,12 +468,13 @@ static void apply(firc_doh_t *d, cmd_t *c, uint64_t now)
     while (c != NULL) {
         cmd_t *next = c->next;
         c->next = NULL;
-        if (c->kind == CMD_FORGET) {
-            retire_mark(d, c->mark);
-            free(c);
+        if (c->kind != CMD_QUERY) {
+            retire(d, c);
+            cmd_free(c);
         } else if (!start_xfer(d, c, now)) {
-            firc_log(FIRC_LOG_WARN, "doh: out of memory, a DoH query was lost");
-            free(c);
+            firc_log(FIRC_LOG_WARN, "doh: out of memory, a DoH query failed");
+            report_cmd(d, c, NULL, 0, FIRC_DOH_FAILED);
+            cmd_free(c);
         }
         c = next;
     }
@@ -448,7 +484,7 @@ static void free_cmds(cmd_t *c)
 {
     while (c != NULL) {
         cmd_t *next = c->next;
-        free(c);
+        cmd_free(c);
         c = next;
     }
 }
@@ -573,11 +609,70 @@ void firc_doh_free(firc_doh_t *d)
         curl_multi_cleanup(d->multi);
     }
     curl_slist_free_all(d->hdrs);
-    for (uint16_t i = 0; i < d->n_urls; i++) {
-        free(d->urls[i]);
+    for (size_t i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        free(d->urls[i].url);
     }
     pthread_mutex_destroy(&d->mu);
     free(d);
+}
+
+static uint16_t slot_id(const firc_doh_t *d, size_t i)
+{
+    return (uint16_t)((unsigned)d->urls[i].gen << DOH_SLOT_BITS | (unsigned)i);
+}
+
+static void slot_release(firc_doh_t *d, size_t i)
+{
+    size_t n = strlen(d->urls[i].url) + 1;
+    cmd_t *c = calloc(1, sizeof *c + n);
+    if (c != NULL) {
+        c->kind = CMD_FORGET_URL;
+        memcpy(c->body, d->urls[i].url, n);
+        c->url = (const char *)c->body;
+        enqueue(d, c);
+    } else {
+        firc_log(FIRC_LOG_WARN, "doh: out of memory, %s keeps its DoH connections", d->urls[i].url);
+    }
+    free(d->urls[i].url);
+    d->urls[i].url = NULL;
+    d->urls[i].kept = false;
+}
+
+void firc_doh_intern_begin(firc_doh_t *d)
+{
+    if (d == NULL) {
+        return;
+    }
+    d->round = true;
+    for (size_t i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        d->urls[i].kept = false;
+    }
+}
+
+void firc_doh_intern_end(firc_doh_t *d)
+{
+    if (d == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        if (d->urls[i].url != NULL && !d->urls[i].kept) {
+            slot_release(d, i);
+        }
+    }
+    d->round = false;
+}
+
+void firc_doh_intern_keep(firc_doh_t *d, const char *url)
+{
+    if (d == NULL || url == NULL || !d->round) {
+        return;
+    }
+    for (size_t i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        if (d->urls[i].url != NULL && strcmp(d->urls[i].url, url) == 0) {
+            d->urls[i].kept = true;
+            return;
+        }
+    }
 }
 
 uint16_t firc_doh_intern(firc_doh_t *d, const char *url)
@@ -585,28 +680,42 @@ uint16_t firc_doh_intern(firc_doh_t *d, const char *url)
     if (d == NULL || url == NULL) {
         return 0;
     }
-    for (uint16_t i = 0; i < d->n_urls; i++) {
-        if (strcmp(d->urls[i], url) == 0) {
-            return (uint16_t)(i + 1);
+    size_t free_at = FIRC_DOH_MAX_URLS, stale_at = FIRC_DOH_MAX_URLS;
+    for (size_t i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        url_slot_t *u = &d->urls[i];
+        if (u->url == NULL) {
+            free_at = free_at < i ? free_at : i;
+        } else if (strcmp(u->url, url) == 0) {
+            u->kept = true;
+            return slot_id(d, i);
+        } else if (d->round && !u->kept && stale_at == FIRC_DOH_MAX_URLS) {
+            stale_at = i;
         }
     }
-    if (d->n_urls == FIRC_DOH_MAX_URLS) {
+    size_t at = free_at < FIRC_DOH_MAX_URLS ? free_at : stale_at;
+    if (at == FIRC_DOH_MAX_URLS) {
         return 0;
     }
     char *copy = strdup(url);
     if (copy == NULL) {
         return 0;
     }
-    d->urls[d->n_urls++] = copy;
-    return d->n_urls;
+    if (d->urls[at].url != NULL) {
+        slot_release(d, at);
+    }
+    d->urls[at].url = copy;
+    d->urls[at].gen = (uint16_t)(d->urls[at].gen % DOH_GEN_MAX + 1u);
+    d->urls[at].kept = true;
+    return slot_id(d, at);
 }
 
 const char *firc_doh_url(const firc_doh_t *d, uint16_t id)
 {
-    if (d == NULL || id == 0 || id > d->n_urls) {
+    size_t i = id & (FIRC_DOH_MAX_URLS - 1u);
+    if (d == NULL || d->urls[i].url == NULL || d->urls[i].gen != id >> DOH_SLOT_BITS) {
         return NULL;
     }
-    return d->urls[id - 1];
+    return d->urls[i].url;
 }
 
 firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const uint8_t *query, size_t len,
@@ -617,7 +726,8 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
         timeout_ms == 0) {
         return FIRC_ERR_INVAL;
     }
-    cmd_t *c = malloc(sizeof *c + len);
+    size_t url_len = strlen(url) + 1;
+    cmd_t *c = malloc(sizeof *c + len + url_len);
     if (c == NULL) {
         return FIRC_ERR_NOMEM;
     }
@@ -625,7 +735,7 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
     *c = (cmd_t){
         .kind = CMD_QUERY,
         .ticket = d->next_ticket,
-        .url = url,
+        .url = (const char *)c->body + len,
         .mark = mark,
         .deadline_ms = now + (timeout_ms < FIRC_DOH_DETACH_MS ? timeout_ms : FIRC_DOH_DETACH_MS),
         .cap_ms = now + FIRC_DOH_DETACH_MS,
@@ -633,10 +743,12 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
         .len = len,
     };
     memcpy(c->body, query, len);
+    memcpy(c->body + len, url, url_len);
     c->body[0] = 0;
     c->body[1] = 0;
-    if (tickets_add(d->live, c->ticket, fn, ud) != FIRC_OK) {
-        free(c);
+    c->spare = result_new(d, c->ticket, NULL, 0, FIRC_DOH_FAILED);
+    if (c->spare == NULL || tickets_add(d->live, c->ticket, fn, ud) != FIRC_OK) {
+        cmd_free(c);
         return FIRC_ERR_NOMEM;
     }
     d->next_ticket++;

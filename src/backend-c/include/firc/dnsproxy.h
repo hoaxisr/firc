@@ -125,6 +125,10 @@ typedef bool (*firc_dnsproxy_route_fn)(void *ud, const firc_dns_msg_t *query, co
 /* NULL sends everything to the common upstream. Loop thread, or before start. */
 void firc_dnsproxy_set_router(firc_dnsproxy_t *p, firc_dnsproxy_route_fn fn, void *ud);
 
+typedef bool (*firc_dnsproxy_route_mark_fn)(void *ud, firc_id_t group_id, uint32_t *mark);
+
+void firc_dnsproxy_set_route_mark(firc_dnsproxy_t *p, firc_dnsproxy_route_mark_fn fn, void *ud);
+
 void firc_dnsproxy_set_doh(firc_dnsproxy_t *p, firc_doh_ops_t ops);
 
 /* Told of every query the proxy answered with a block answer, before the reply. */

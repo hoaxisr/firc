@@ -37,6 +37,7 @@ typedef struct firc_resolve_route {
     char urls[FIRC_RESOLVE_MAX_SERVERS][FIRC_RESOLVER_URL_MAX + 1];
     bool dns_only;
     bool no_fallback;
+    bool doh_dropped;
     uint64_t gen;
 } firc_resolve_route_t;
 
@@ -53,6 +54,7 @@ typedef struct firc_resolve_input {
     const firc_resolver_addr_t *firmware;
     size_t n_firmware;
     uint16_t (*intern)(void *ud, const char *url);
+    void (*keep)(void *ud, const char *url);
     void *intern_ud;
 } firc_resolve_input_t;
 
@@ -92,6 +94,8 @@ bool firc_resolve_router_group_route(const firc_resolve_router_t *r, firc_id_t i
 
 /* A firc_dns_v6_fn; `ud` is the router. False for a group the table lacks. Loop thread. */
 bool firc_resolve_router_carries_v6(void *ud, firc_id_t group_id);
+
+bool firc_resolve_router_mark(void *ud, firc_id_t group_id, uint32_t *mark);
 
 /* A firc_dns_cross_fn; `ud` is the router. True when the route carries v6 and is kernel-TCP redirected. Loop thread. */
 bool firc_resolve_router_cross_v6(void *ud, firc_id_t group_id);

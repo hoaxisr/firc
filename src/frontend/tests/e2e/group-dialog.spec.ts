@@ -717,7 +717,7 @@ test.describe("Group dialog: DNS only", () => {
     expect(saved[0].groups[0].resolve.fallback).toBe(false);
     await toggle();
     await expect.poll(() => saved.length).toBe(2);
-    expect(saved[1].groups[0].resolve.fallback).not.toBe(false);
+    expect(saved[1].groups[0].resolve.fallback).toBe(true);
   });
 });
 

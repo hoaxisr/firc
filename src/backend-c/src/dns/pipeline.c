@@ -572,7 +572,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
         }
         return FIRC_DNS_PASS;
     }
-    if (rcode != 0) {
+    if (rcode != 0 || (owner != NULL && owner->block >= 0)) {
         if (ev != NULL) {
             journal_begin(ev, now, client, qname, msg, rcode, resolver);
             journal_group(ev, owner);

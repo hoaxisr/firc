@@ -889,6 +889,11 @@ bool firc_group_is_dns(const firc_group_t *g)
     return g->n_iface_rest == 0 && g->iface != NULL && strcmp(g->iface, FIRC_IFACE_DNS) == 0;
 }
 
+bool firc_group_without_pool(const firc_group_t *g)
+{
+    return firc_group_is_dns(g) || firc_group_is_block(g);
+}
+
 const char *firc_group_dns_check(const firc_group_t *g, const char **field)
 {
     *field = "resolve.fallback";

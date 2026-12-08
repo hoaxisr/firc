@@ -57,13 +57,19 @@ static void add_family(firc_resolve_route_t *r, const firc_resolver_addr_t *src,
     }
 }
 
-static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, const firc_resolve_input_t *in)
+static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, const firc_resolve_input_t *in,
+                    bool keep_only)
 {
     for (size_t i = 0; i < own->n && r->n_servers < FIRC_RESOLVE_MAX_SERVERS; i++) {
         if (!own->servers[i].doh) { continue; }
+        if (keep_only) {
+            in->keep(in->intern_ud, own->urls[i]);
+            continue;
+        }
         uint16_t id = in->intern != NULL ? in->intern(in->intern_ud, own->urls[i]) : 0;
         if (id == 0) {
             FIRC_WARN("group \"%s\": DoH server %s dropped, no room or no DoH client", r->group_name, own->urls[i]);
+            r->doh_dropped = true;
             continue;
         }
         size_t k = r->n_servers++;
@@ -73,7 +79,7 @@ static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, co
     }
 }
 
-static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r)
+static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r, bool keep_only)
 {
     memset(r, 0, sizeof(*r));
     const firc_group_t *g = in->group;
@@ -124,7 +130,7 @@ static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r)
     }
     add_family(r, src, n, 4);
     if (in->v6_route) { add_family(r, src, n, 16); }
-    if (have_own) { add_doh(r, &own, in); }
+    if (have_own) { add_doh(r, &own, in, keep_only); }
 }
 
 firc_err_t firc_resolve_table_build(const firc_resolve_input_t *in, size_t n, const firc_resolve_table_t *prev,
@@ -136,8 +142,11 @@ firc_err_t firc_resolve_table_build(const firc_resolve_input_t *in, size_t n, co
     out->items = calloc(n, sizeof(*out->items));
     if (out->items == NULL) { return FIRC_ERR_NOMEM; }
     for (size_t i = 0; i < n; i++) {
+        if (in[i].keep != NULL) { route_fill(&in[i], &out->items[i], true); }
+    }
+    for (size_t i = 0; i < n; i++) {
         firc_resolve_route_t *r = &out->items[i];
-        route_fill(&in[i], r);
+        route_fill(&in[i], r, false);
         const firc_resolve_route_t *was = firc_resolve_table_find(prev, r->group_id);
         r->gen = (was != NULL && same_wiring(was, r)) ? was->gen : ++out->last_gen;
     }
@@ -228,6 +237,8 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
         w = snprintf(buf, cap, "uses the common upstream: the firmware binds no resolver to %s", r->iface);
     } else if (r->n_servers == 0 && r->source == FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT) {
         w = snprintf(buf, cap, "uses the common upstream: %s has no DoH client", from);
+    } else if (r->n_servers == 0 && r->doh_dropped) {
+        w = snprintf(buf, cap, "uses the common upstream: %s's DoH servers found no room or no DoH client", from);
     } else if (r->n_servers == 0) {
         if (r->source == FIRC_RESOLVE_SOURCE_GROUP) {
             w = snprintf(buf, cap,
@@ -300,6 +311,15 @@ bool firc_resolve_router_carries_v6(void *ud, firc_id_t group_id)
     const firc_resolve_router_t *r = ud;
     const firc_resolve_route_t *rt = r != NULL ? firc_resolve_table_find(&r->table, group_id) : NULL;
     return rt != NULL && rt->v6;
+}
+
+bool firc_resolve_router_mark(void *ud, firc_id_t group_id, uint32_t *mark)
+{
+    const firc_resolve_router_t *r = ud;
+    const firc_resolve_route_t *rt = r != NULL ? firc_resolve_table_find(&r->table, group_id) : NULL;
+    if (rt == NULL) { return false; }
+    *mark = rt->mark;
+    return true;
 }
 
 bool firc_resolve_router_cross_v6(void *ud, firc_id_t group_id)

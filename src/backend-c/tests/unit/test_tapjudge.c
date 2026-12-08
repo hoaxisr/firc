@@ -202,10 +202,12 @@ TEST a_flow_to_a_dns_groups_name_is_no_bypass(void) {
     static const gspec_t GEO[] = {{1, "geo", "example.com", NULL}};
     rig_t r;
     ASSERT(rig_up(&r, GEO, 1));
-    r.ctx.snap->groups[0]->dns_only = true;
     firc_ip_t real = v4(104, 21, 0, 5), client = v4(192, 168, 1, 42);
     firc_recall_real(r.recall, &real, "video.example.com", "01000000", 100);
     firc_tap_find_t f;
+    ASSERT(firc_tap_judge_addr(&r.ctx, &client, &real, &f));
+    ASSERT(firc_tap_judge_sni(&r.ctx, &client, &real, "video.example.com", &f));
+    r.ctx.snap->groups[0]->dns_only = true;
     ASSERT_FALSE(firc_tap_judge_addr(&r.ctx, &client, &real, &f));
     ASSERT_EQ(NULL, f.group);
     ASSERT_FALSE(firc_tap_judge_sni(&r.ctx, &client, &real, "video.example.com", &f));

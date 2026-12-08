@@ -199,6 +199,61 @@ TEST an_idle_window_in_an_old_file_is_ignored(void) {
     PASS();
 }
 
+static firc_group_t *sweep_group(uint8_t tag, const char *iface) {
+    firc_group_t *g = firc_group_new();
+    if (g == NULL) { return NULL; }
+    g->id = (firc_id_t){{tag, tag, tag, tag}};
+    free(g->iface);
+    g->iface = strdup(iface);
+    return g;
+}
+
+static void count_group_chunk(void *ud, const char *group_id, unsigned family, const firc_ip_t *base, uint8_t prefix) {
+    (void)group_id;
+    (void)family;
+    (void)base;
+    (void)prefix;
+    (*(int *)ud)++;
+}
+
+static int chunks_of(const firc_fakeip_t *pool, uint8_t tag) {
+    char id[FIRC_ID_STR_LEN];
+    firc_id_format((firc_id_t){{tag, tag, tag, tag}}, id);
+    int n = 0;
+    firc_fakeip_walk_chunks(pool, id, count_group_chunk, &n);
+    return n;
+}
+
+TEST the_start_sweep_drops_gone_dns_and_block_groups_and_keeps_routed_ones(void) {
+    ula_path("fromcfg_sweep");
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    firc_fakeip_cfg_t pc;
+    memset(&pc, 0, sizeof(pc));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_cfg_from_app(&cfg.app, g_ula, &pc));
+    firc_fakeip_t *pool = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&pc, &pool));
+    ASSERT_EQ(FIRC_OK, firc_config_add_group(&cfg, sweep_group(1, "nwg0")));
+    ASSERT_EQ(FIRC_OK, firc_config_add_group(&cfg, sweep_group(2, "dns")));
+    ASSERT_EQ(FIRC_OK, firc_config_add_group(&cfg, sweep_group(4, FIRC_IFACE_BLOCK)));
+    for (uint8_t tag = 1; tag <= 4; tag++) {
+        char id[FIRC_ID_STR_LEN];
+        firc_id_format((firc_id_t){{tag, tag, tag, tag}}, id);
+        firc_ip_t v4, v6;
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "a.example", id, 1000, &v4, &v6));
+        ASSERT(chunks_of(pool, tag) > 0);
+    }
+    firc_fakeip_drop_unrouted_groups(pool, &cfg, 1000);
+    ASSERTm("a routed group keeps its chunks", chunks_of(pool, 1) > 0);
+    ASSERT_EQ_FMTm("a dns group gives them up", 0, chunks_of(pool, 2), "%d");
+    ASSERT_EQ_FMTm("a gone group gives them up", 0, chunks_of(pool, 3), "%d");
+    ASSERT_EQ_FMTm("a block group gives them up", 0, chunks_of(pool, 4), "%d");
+    firc_fakeip_free(pool);
+    firc_config_clear(&cfg);
+    unlink(g_ula);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -211,5 +266,6 @@ int main(int argc, char **argv)
     RUN_TEST(windows_that_do_not_convert_cleanly_are_refused);
     RUN_TEST(the_idle_window_is_twice_the_clamp_never_under_an_hour);
     RUN_TEST(an_idle_window_in_an_old_file_is_ignored);
+    RUN_TEST(the_start_sweep_drops_gone_dns_and_block_groups_and_keeps_routed_ones);
     GREATEST_MAIN_END();
 }

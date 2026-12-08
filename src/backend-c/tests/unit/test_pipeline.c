@@ -2378,6 +2378,34 @@ TEST a_notify_for_a_block_owner_is_not_blocked(void) {
     PASS();
 }
 
+TEST a_non_blockable_answer_for_a_block_owner_issues_no_fake(void) {
+    for (int ch = 0; ch < 2; ch++) {
+        firc_event_reset_for_test();
+        firc_config_t cfg = make_cfg();
+        block_group(&cfg, FIRC_BLOCK_NULL);
+        rw_fixture_t f;
+        rw_up_cfg(&f, cfg, 64);
+        firc_ip_t client = {{192, 168, 1, 42}, 4};
+        firc_dns_msg_t *msg = chain_answer();
+        if (ch) {
+            msg->questions[0].qclass = 3;
+        } else {
+            msg->flags = (uint16_t)(msg->flags | (4u << 11));
+        }
+        ASSERT_FALSE(firc_dns_blockable(msg));
+        bool changed = false;
+        int rc = (int)firc_dns_pipeline_handle_message_from(f.p, msg, 1000, &client, FIRC_DNS_RESOLVER_UPSTREAM,
+                                                            &changed);
+        seen_t seen;
+        seen_from(f.pool, &seen);
+        ASSERT_EQ_FMTm(ch ? "class CH" : "NOTIFY", (size_t)0, seen.n, "%zu");
+        ASSERT_EQ((int)FIRC_DNS_PASS, rc);
+        firc_dns_msg_free(msg);
+        rw_down(&f);
+    }
+    PASS();
+}
+
 /* Catches: a log line written per answer beside the answer's own event. */
 TEST an_answer_is_journalled_as_its_event_only(void) {
     firc_event_reset_for_test();
@@ -3353,6 +3381,7 @@ int main(int argc, char **argv)
     RUN_TEST(servfails_for_a_dns_owner_never_count_as_an_upstream_outage);
     RUN_TEST(an_upstream_answer_for_a_block_owner_is_blocked_not_issued);
     RUN_TEST(a_notify_for_a_block_owner_is_not_blocked);
+    RUN_TEST(a_non_blockable_answer_for_a_block_owner_issues_no_fake);
     RUN_TEST(an_answer_is_journalled_as_its_event_only);
     RUN_TEST(a_failed_answer_names_a_group_only_for_a_client_it_covers);
     RUN_TEST(a_failed_answer_names_the_first_group_that_admits_the_client);

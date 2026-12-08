@@ -89,6 +89,8 @@ struct firc_dnsproxy {
     firc_doh_ops_t doh;
     firc_dnsproxy_route_fn route_fn;
     void *route_ud;
+    firc_dnsproxy_route_mark_fn route_mark_fn;
+    void *route_mark_ud;
     firc_dnsproxy_blocked_cb blocked_fn;
     void *blocked_ud;
     firc_dnsproxy_tally_fn tally_fn;
@@ -119,6 +121,7 @@ struct firc_dnsproxy {
     uint64_t drop_warn_ms;
     uint64_t drop_warn_base;
     firc_logrep_t mark_refused;
+    firc_logrep_t doh_mark_refused;
     firc_logrep_t silent;
     uint64_t misses;
     bool drop_warned;
@@ -221,6 +224,12 @@ void firc_dnsproxy_set_router(firc_dnsproxy_t *p, firc_dnsproxy_route_fn fn, voi
     p->route_ud = ud;
 }
 
+void firc_dnsproxy_set_route_mark(firc_dnsproxy_t *p, firc_dnsproxy_route_mark_fn fn, void *ud)
+{
+    p->route_mark_fn = fn;
+    p->route_mark_ud = ud;
+}
+
 void firc_dnsproxy_set_doh(firc_dnsproxy_t *p, firc_doh_ops_t ops)
 {
     p->doh = ops;
@@ -269,6 +278,8 @@ typedef struct exchange {
     size_t req_len;
     size_t req_sent;
     uint16_t udp_max;
+    bool edns;
+    bool edns_do;
 
     struct sockaddr_storage client;
     socklen_t client_len;
@@ -365,6 +376,13 @@ static void mark_refused(firc_dnsproxy_t *p)
     firc_logrep_fail_for_quiet(&p->mark_refused, UINT64_MAX, NULL,
                                "group resolver: SO_MARK refused (%s); the group's names go to the common upstream",
                                strerror(errno));
+}
+
+static void doh_mark_refused(firc_dnsproxy_t *p)
+{
+    firc_logrep_fail_for_quiet(&p->doh_mark_refused, UINT64_MAX, NULL,
+                               "group resolver: SO_MARK refused on a DoH connection; the group's names go to the "
+                               "common upstream");
 }
 
 static void note_drop(firc_dnsproxy_t *p)
@@ -1343,12 +1361,22 @@ static void deliver_leg(leg_t *leg, const uint8_t *resp, size_t resp_len)
     deliver_parsed(ex, msg, resp, resp_len);
 }
 
-static void on_doh_done(void *ud, const uint8_t *resp, size_t len, bool ok)
+static void on_doh_done(void *ud, const uint8_t *resp, size_t len, firc_doh_status_t st)
 {
     leg_t *leg = ud;
     leg->ticket_open = false;
     if (leg->done) { return; }
-    if (!ok) {
+    firc_dnsproxy_t *p = leg->ex->p;
+    if (st == FIRC_DOH_MARK_REFUSED) {
+        doh_mark_refused(p);
+    } else if (leg->ex->route.mark != 0 && st == FIRC_DOH_OK) {
+        (void)firc_logrep_ok(&p->doh_mark_refused, NULL, "group resolver: SO_MARK on DoH");
+    }
+    if (st == FIRC_DOH_TIMEOUT) {
+        leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_TIMEOUT, false);
+        return;
+    }
+    if (st != FIRC_DOH_OK) {
         leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE, false);
         return;
     }
@@ -1377,6 +1405,11 @@ static bool doh_leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
 {
     leg->doh = true;
     if (p->doh.query == NULL) { return false; }
+    uint32_t now_mark = 0;
+    if (ex->route.mark != 0 && p->route_mark_fn != NULL &&
+        (!p->route_mark_fn(p->route_mark_ud, ex->route.group_id, &now_mark) || now_mark != ex->route.mark)) {
+        return false;
+    }
     size_t off = ex->framed ? 2u : 0u;
     if (p->doh.query(p->doh.ud, ex->route.url_ids[leg->server], ex->route.mark, ex->req + off, ex->req_len - off,
                      leg_timeout_ms(ex), on_doh_done, leg, &leg->ticket) != FIRC_OK) {
@@ -1536,18 +1569,25 @@ static void answer_servfail(exchange_t *ex)
     size_t qlen = ex->req_len - off;
     size_t at = 0;
     bool one = ex->n_q == 1 && qtype_offset(q, qlen, &at);
-    size_t len = one ? at + 4u : FIRC_DNS_HEADER_LEN;
+    size_t head = one ? at + 4u : FIRC_DNS_HEADER_LEN;
+    const uint8_t opt[11] = {0, 0, FIRC_DNS_TYPE_OPT, (uint8_t)(FIRC_DNS_EDNS_SIZE >> 8), (uint8_t)FIRC_DNS_EDNS_SIZE,
+                             0, 0, ex->edns_do ? 0x80u : 0u, 0, 0, 0};
+    size_t len = head + (ex->edns ? sizeof(opt) : 0u);
     uint8_t *wire = malloc(len);
     if (wire == NULL) {
         exchange_finish(ex, false);
         return;
     }
-    memcpy(wire, q, len);
+    memcpy(wire, q, head);
     wire[2] = (uint8_t)(0x80u | (q[2] & 0x79u));
     wire[3] = 0x82u;
     wire[4] = 0;
     wire[5] = one ? 1u : 0u;
     memset(wire + 6, 0, 6);
+    if (ex->edns) {
+        wire[11] = 1;
+        memcpy(wire + head, opt, sizeof(opt));
+    }
     ex->resolver = FIRC_DNS_RESOLVER_LOCAL;
     firc_dns_msg_t *msg = NULL;
     if (!answer_now(ex)) {
@@ -2027,6 +2067,12 @@ static request_disp_t handle_request_common(firc_dnsproxy_t *p, exchange_t *ex)
         return REQ_DROP;
     }
     ex->udp_max = firc_dns_msg_udp_payload_size(req_msg);
+    for (size_t i = 0; i < req_msg->n_additional; i++) {
+        if (req_msg->additional[i].rtype == FIRC_DNS_TYPE_OPT) {
+            ex->edns = true;
+            ex->edns_do = (req_msg->additional[i].ttl & 0x8000u) != 0;
+        }
+    }
     ex->qid = req_msg->id;
     ex->n_q = req_msg->n_questions;
     if (ex->n_q > 0) { ex->q = req_msg->questions[0]; }

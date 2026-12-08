@@ -1000,6 +1000,82 @@ TEST a_change_of_url_is_a_new_generation(void)
     PASS();
 }
 
+TEST the_router_mark_is_the_published_routes_whatever_its_generation(void)
+{
+    firc_resolve_router_t *r = firc_resolve_router_new(NULL);
+    ASSERT(r != NULL);
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "1.1.1.1");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1};
+    uint32_t mark = 7;
+    ASSERT_FALSE(firc_resolve_router_mark(r, g->id, &mark));
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, firc_resolve_router_table(r), &t));
+    firc_resolve_router_publish(r, &t);
+    uint64_t gen1 = firc_resolve_router_table(r)->items[0].gen;
+    ASSERT(firc_resolve_router_mark(r, g->id, &mark));
+    ASSERT_EQ_FMT(MARK1, mark, "%x");
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, firc_resolve_router_table(r), &t));
+    firc_resolve_router_publish(r, &t);
+    ASSERT(firc_resolve_router_table(r)->items[0].gen != gen1);
+    ASSERT(firc_resolve_router_mark(r, g->id, &mark));
+    ASSERT_EQ_FMT(MARK1, mark, "%x");
+    in.mark = MARK1 + 0x10000u;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, firc_resolve_router_table(r), &t));
+    firc_resolve_router_publish(r, &t);
+    ASSERT(firc_resolve_router_mark(r, g->id, &mark));
+    ASSERT_EQ_FMT(MARK1 + 0x10000u, mark, "%x");
+    firc_id_t other = g->id;
+    other.b[3] = 2;
+    ASSERT_FALSE(firc_resolve_router_mark(r, other, &mark));
+    firc_resolve_router_free(r);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_fallback_flip_alone_is_a_new_generation(void)
+{
+    firc_group_t *g = group("d", "dns", 1);
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    firc_resolve_input_t in = {.group = g};
+    firc_resolve_table_t t1 = {0}, t2 = {0}, t3 = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t1));
+    g->resolve.fallback = false;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &t1, &t2));
+    ASSERT(t2.items[0].gen != t1.items[0].gen);
+    g->resolve.fallback = true;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &t2, &t3));
+    ASSERT(t3.items[0].gen != t2.items[0].gen);
+    firc_resolve_table_free(&t1);
+    firc_resolve_table_free(&t2);
+    firc_resolve_table_free(&t3);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST without_a_v6_route_a_v6_literal_drops_and_the_doh_stays(void)
+{
+    intern_reset("https://a.example/d", NULL);
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "2001:db8::1, https://a.example/d");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)1, t.items[0].n_servers);
+    ASSERT(t.items[0].servers[0].doh);
+    ASSERT_EQ((uint16_t)1, t.items[0].url_ids[0]);
+    firc_resolve_table_free(&t);
+    in.v6_route = true;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)2, t.items[0].n_servers);
+    ASSERT_FALSE(t.items[0].servers[0].doh);
+    ASSERT(t.items[0].servers[1].doh);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
 TEST a_dns_route_says_where_its_names_go(void)
 {
     intern_reset("https://dns.example:8443/dns-query", NULL);
@@ -1372,6 +1448,23 @@ TEST a_desync_default_refused_by_the_doh_client_says_so(void)
     PASS();
 }
 
+TEST a_group_whose_doh_servers_found_no_room_says_so(void)
+{
+    intern_reset(NULL, NULL);
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "https://a.example/d");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .intern = fake_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)0, t.items[0].n_servers);
+    char buf[256];
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("uses the common upstream: resolve.server's DoH servers found no room or no DoH client", buf);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -1418,5 +1511,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_desync_groups_own_server_wins_over_the_default);
     RUN_TEST(the_desync_default_needs_the_tunnel_flag_and_a_route);
     RUN_TEST(a_desync_default_refused_by_the_doh_client_says_so);
+    RUN_TEST(a_group_whose_doh_servers_found_no_room_says_so);
+    RUN_TEST(a_fallback_flip_alone_is_a_new_generation);
+    RUN_TEST(the_router_mark_is_the_published_routes_whatever_its_generation);
+    RUN_TEST(without_a_v6_route_a_v6_literal_drops_and_the_doh_stays);
     GREATEST_MAIN_END();
 }

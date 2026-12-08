@@ -3,12 +3,14 @@
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -33,6 +35,7 @@ typedef struct srv {
     pthread_t acceptor;
     _Atomic bool stop;
     _Atomic int accepts;
+    _Atomic int closes;
     _Atomic int replies;
     _Atomic bool h2;
     _Atomic int swallow;
@@ -185,6 +188,7 @@ static void *conn_main(void *ud)
         char *end;
         while ((end = memmem(buf, len, "\r\n\r\n", 4)) == NULL) {
             if (len == sizeof buf - 1 || !read_some(s, c->fd, buf, &len, sizeof buf - 1)) {
+                atomic_fetch_add(&s->closes, 1);
                 return NULL;
             }
         }
@@ -332,17 +336,19 @@ static void run_for(firc_loop_t *loop, int ms) { (void)run_until(loop, NULL, NUL
 typedef struct got {
     int calls;
     bool ok;
+    firc_doh_status_t st;
     uint8_t resp[512];
     size_t len;
     int replies_at_call;
     srv_t *s;
 } got_t;
 
-static void on_done(void *ud, const uint8_t *resp, size_t len, bool ok)
+static void on_done(void *ud, const uint8_t *resp, size_t len, firc_doh_status_t st)
 {
     got_t *g = ud;
     g->calls++;
-    g->ok = ok;
+    g->st = st;
+    g->ok = st == FIRC_DOH_OK;
     g->len = len < sizeof g->resp ? len : sizeof g->resp;
     if (resp != NULL) {
         memcpy(g->resp, resp, g->len);
@@ -362,6 +368,8 @@ static bool both_called(void *ud)
     return p->a->calls > 0 && p->b->calls > 0;
 }
 
+static bool accepted(void *ud) { return atomic_load(&((srv_t *)ud)->accepts) >= 1; }
+
 static bool replied_once(void *ud) { return atomic_load(&((srv_t *)ud)->replies) >= 1; }
 
 static bool wait_replied(srv_t *s, int ms)
@@ -379,6 +387,32 @@ CURLcode __real_curl_easy_setopt(CURL *e, CURLoption opt, ...);
 CURLcode __wrap_curl_easy_setopt(CURL *e, CURLoption opt, ...);
 CURLMcode __real_curl_multi_poll(CURLM *m, struct curl_waitfd fds[], unsigned n, int ms, int *ret);
 CURLMcode __wrap_curl_multi_poll(CURLM *m, struct curl_waitfd fds[], unsigned n, int ms, int *ret);
+
+void *__real_malloc(size_t n);
+void *__wrap_malloc(size_t n);
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size);
+
+static _Atomic int g_starve_workers;
+static pthread_t g_main_thread;
+
+static bool starved(void)
+{
+    if (pthread_equal(pthread_self(), g_main_thread)) {
+        return false;
+    }
+    int n = atomic_load(&g_starve_workers);
+    while (n > 0) {
+        if (atomic_compare_exchange_weak(&g_starve_workers, &n, n - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void *__wrap_malloc(size_t n) { return starved() ? NULL : __real_malloc(n); }
+
+void *__wrap_calloc(size_t n, size_t size) { return starved() ? NULL : __real_calloc(n, size); }
 
 static _Atomic bool g_h2c;
 static _Atomic long g_cap_ms;
@@ -493,7 +527,7 @@ TEST a_non_200_is_a_failure(void)
     ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &g, NULL));
     ASSERT(run_until(e.loop, called, &g, 5000));
     ASSERT_EQ(1, g.calls);
-    ASSERT_FALSE(g.ok);
+    ASSERT_EQ(FIRC_DOH_FAILED, g.st);
     env_down(&e);
     PASS();
 }
@@ -519,7 +553,7 @@ TEST a_slow_server_times_out(void)
     ASSERT_EQ(FIRC_OK, ask(&e, 0, 200, &g, NULL));
     ASSERT(run_until(e.loop, called, &g, 5000));
     ASSERT_EQ(1, g.calls);
-    ASSERT_FALSE(g.ok);
+    ASSERT_EQ(FIRC_DOH_TIMEOUT, g.st);
     ASSERT_EQ(0, g.replies_at_call);
     ASSERT(run_until(e.loop, replied_once, &e.s, 5000));
     run_for(e.loop, 200);
@@ -640,6 +674,33 @@ TEST different_marks_never_share_a_connection(void)
     PASS();
 }
 
+static int refuse_mark(int fd, int level, int name, const void *val, socklen_t len)
+{
+    if (level == SOL_SOCKET && name == SO_MARK) {
+        errno = EPERM;
+        return -1;
+    }
+    return setsockopt(fd, level, name, val, len);
+}
+
+TEST a_refused_mark_is_reported_as_refused(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(refuse_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    got_t a = {0}, b = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 2000, &a, NULL));
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT_EQ(FIRC_DOH_MARK_REFUSED, a.st);
+    ASSERT_EQ(0, atomic_load(&e.s.accepts));
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &b, NULL));
+    ASSERT(run_until(e.loop, called, &b, 5000));
+    ASSERT_EQ(FIRC_DOH_OK, b.st);
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
 TEST a_forgotten_mark_opens_a_new_connection(void)
 {
     firc_sub_fetch_set_setsockopt_for_test(record_mark);
@@ -676,6 +737,25 @@ TEST a_mark_forgotten_mid_transfer_drops_its_share_after(void)
     ASSERT(run_until(e.loop, called, &b, 5000));
     ASSERT(b.ok);
     ASSERT_EQ(2, atomic_load(&e.s.accepts));
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+static bool closed_once(void *ud) { return atomic_load(&((srv_t *)ud)->closes) >= 1; }
+
+TEST a_share_retired_mid_transfer_closes_its_connection_after(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 300, 0));
+    got_t a = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT(run_until(e.loop, accepted, &e.s, 3000));
+    firc_doh_forget_mark(e.d, 7);
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT(a.ok);
+    ASSERT(run_until(e.loop, closed_once, &e.s, 3000));
     env_down(&e);
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     PASS();
@@ -729,7 +809,7 @@ TEST a_silent_connection_is_left_after_a_timeout(void)
     atomic_store(&g_cap_ms, 300);
     ASSERT_EQ(FIRC_OK, ask(&e, 0, 3000, &b, NULL));
     ASSERT(run_until(e.loop, called, &b, 5000));
-    ASSERT_FALSE(b.ok);
+    ASSERT_EQ(FIRC_DOH_TIMEOUT, b.st);
     ASSERT_EQ(1, atomic_load(&e.s.accepts));
     atomic_store(&g_cap_ms, 0);
     ASSERT_EQ(FIRC_OK, ask(&e, 0, 3000, &c, NULL));
@@ -875,6 +955,162 @@ TEST the_same_url_interns_to_one_id(void)
     PASS();
 }
 
+TEST a_worker_out_of_memory_still_calls_back(void)
+{
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    g_main_thread = pthread_self();
+    got_t g = {0};
+    atomic_store(&g_starve_workers, 1);
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &g, NULL));
+    bool back = run_until(e.loop, called, &g, 3000);
+    atomic_store(&g_starve_workers, 0);
+    ASSERT(back);
+    ASSERT_EQ(1, g.calls);
+    ASSERT_EQ(FIRC_DOH_FAILED, g.st);
+    env_down(&e);
+    PASS();
+}
+
+TEST an_answer_without_memory_to_carry_it_is_a_failure(void)
+{
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 300, 0));
+    g_main_thread = pthread_self();
+    got_t g = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 3000, &g, NULL));
+    ASSERT(run_until(e.loop, accepted, &e.s, 3000));
+    atomic_store(&g_starve_workers, 1);
+    bool back = run_until(e.loop, called, &g, 3000);
+    atomic_store(&g_starve_workers, 0);
+    ASSERT(back);
+    ASSERT_EQ(1, g.calls);
+    ASSERT_EQ(FIRC_DOH_FAILED, g.st);
+    env_down(&e);
+    PASS();
+}
+
+TEST a_url_no_route_keeps_gives_up_its_id(void)
+{
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    firc_doh_t *d = firc_doh_new(loop);
+    ASSERT(d != NULL);
+    char url[64];
+    uint16_t first[FIRC_DOH_MAX_URLS];
+    firc_doh_intern_begin(d);
+    for (int i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        snprintf(url, sizeof url, "https://old%d.example/q", i);
+        first[i] = firc_doh_intern(d, url);
+        ASSERT(first[i] != 0);
+    }
+    firc_doh_intern_end(d);
+    firc_doh_intern_begin(d);
+    ASSERT_EQ(first[5], firc_doh_intern(d, "https://old5.example/q"));
+    for (int i = 1; i < FIRC_DOH_MAX_URLS; i++) {
+        snprintf(url, sizeof url, "https://new%d.example/q", i);
+        uint16_t id = firc_doh_intern(d, url);
+        ASSERT(id != 0);
+        ASSERT_STR_EQ(url, firc_doh_url(d, id));
+    }
+    ASSERT_EQ(0, firc_doh_intern(d, "https://one-too-many.example/q"));
+    firc_doh_intern_end(d);
+    for (int i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        if (i != 5) {
+            ASSERT_EQ(NULL, firc_doh_url(d, first[i]));
+        }
+    }
+    ASSERT_STR_EQ("https://old5.example/q", firc_doh_url(d, first[5]));
+    firc_doh_free(d);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_reused_slot_never_answers_for_its_old_id(void)
+{
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    firc_doh_t *d = firc_doh_new(loop);
+    ASSERT(d != NULL);
+    firc_doh_intern_begin(d);
+    uint16_t x = firc_doh_intern(d, "https://x.example/q");
+    firc_doh_intern_end(d);
+    firc_doh_intern_begin(d);
+    firc_doh_intern_end(d);
+    firc_doh_intern_begin(d);
+    uint16_t y = firc_doh_intern(d, "https://y.example/q");
+    firc_doh_intern_end(d);
+    ASSERT(x != 0 && y != 0);
+    ASSERT(x != y);
+    ASSERT_EQ(x & (FIRC_DOH_MAX_URLS - 1), y & (FIRC_DOH_MAX_URLS - 1));
+    ASSERT_EQ(NULL, firc_doh_url(d, x));
+    ASSERT_STR_EQ("https://y.example/q", firc_doh_url(d, y));
+    got_t g = {0};
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_doh_query(d, x, 0, k_query, sizeof k_query, 1000, on_done, &g, NULL));
+    firc_doh_free(d);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_full_table_makes_room_from_urls_not_yet_kept(void)
+{
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    firc_doh_t *d = firc_doh_new(loop);
+    ASSERT(d != NULL);
+    char url[64];
+    uint16_t first[FIRC_DOH_MAX_URLS];
+    firc_doh_intern_begin(d);
+    for (int i = 0; i < FIRC_DOH_MAX_URLS; i++) {
+        snprintf(url, sizeof url, "https://old%d.example/q", i);
+        first[i] = firc_doh_intern(d, url);
+        ASSERT(first[i] != 0);
+    }
+    firc_doh_intern_end(d);
+    firc_doh_intern_begin(d);
+    uint16_t kept = firc_doh_intern(d, "https://old0.example/q");
+    firc_doh_intern_keep(d, "https://old1.example/q");
+    uint16_t z = firc_doh_intern(d, "https://z.example/q");
+    ASSERT(z != 0);
+    ASSERT_STR_EQ("https://z.example/q", firc_doh_url(d, z));
+    ASSERT_STR_EQ("https://old0.example/q", firc_doh_url(d, kept));
+    ASSERT_EQ(kept, firc_doh_intern(d, "https://old0.example/q"));
+    ASSERT_EQ(first[1], firc_doh_intern(d, "https://old1.example/q"));
+    firc_doh_intern_end(d);
+    ASSERT_STR_EQ("https://old1.example/q", firc_doh_url(d, first[1]));
+    firc_doh_free(d);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_released_url_drops_its_connection(void)
+{
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/dns-query", e.s.port);
+    got_t a = {0}, b = {0}, c = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &a, NULL));
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    firc_doh_intern_begin(e.d);
+    ASSERT_EQ(e.id, firc_doh_intern(e.d, url));
+    firc_doh_intern_end(e.d);
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &b, NULL));
+    ASSERT(run_until(e.loop, called, &b, 5000));
+    ASSERT_EQ(1, atomic_load(&e.s.accepts));
+    firc_doh_intern_begin(e.d);
+    firc_doh_intern_end(e.d);
+    firc_doh_intern_begin(e.d);
+    e.id = firc_doh_intern(e.d, url);
+    firc_doh_intern_end(e.d);
+    ASSERT_EQ(FIRC_OK, ask(&e, 0, 2000, &c, NULL));
+    ASSERT(run_until(e.loop, called, &c, 5000));
+    ASSERT(a.ok && b.ok && c.ok);
+    ASSERT_EQ(2, atomic_load(&e.s.accepts));
+    env_down(&e);
+    PASS();
+}
+
 TEST free_with_a_query_in_flight_calls_nothing(void)
 {
     env_t e;
@@ -951,8 +1187,10 @@ SUITE(doh)
     RUN_TEST(a_cancelled_query_never_calls_back);
     RUN_TEST(a_cancelled_transfer_still_warms_its_connection);
     RUN_TEST(different_marks_never_share_a_connection);
+    RUN_TEST(a_refused_mark_is_reported_as_refused);
     RUN_TEST(a_forgotten_mark_opens_a_new_connection);
     RUN_TEST(a_mark_forgotten_mid_transfer_drops_its_share_after);
+    RUN_TEST(a_share_retired_mid_transfer_closes_its_connection_after);
     RUN_TEST(a_forgotten_mark_drops_every_server_of_it);
     RUN_TEST(a_silent_connection_is_left_after_a_timeout);
     RUN_TEST(a_timeout_leaves_another_server_its_connection);
@@ -960,6 +1198,12 @@ SUITE(doh)
     RUN_TEST(an_idle_client_does_not_wake);
     RUN_TEST(a_full_loop_queue_delays_the_answer_not_loses_it);
     RUN_TEST(the_same_url_interns_to_one_id);
+    RUN_TEST(a_worker_out_of_memory_still_calls_back);
+    RUN_TEST(an_answer_without_memory_to_carry_it_is_a_failure);
+    RUN_TEST(a_url_no_route_keeps_gives_up_its_id);
+    RUN_TEST(a_reused_slot_never_answers_for_its_old_id);
+    RUN_TEST(a_full_table_makes_room_from_urls_not_yet_kept);
+    RUN_TEST(a_released_url_drops_its_connection);
     RUN_TEST(free_with_a_query_in_flight_calls_nothing);
     RUN_TEST(free_with_a_result_queued_calls_nothing);
     RUN_TEST(a_result_queued_at_loop_destroy_is_dropped);
