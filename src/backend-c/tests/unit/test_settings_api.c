@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -67,7 +68,7 @@ static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, co
     firc_log_set_output_floor(FIRC_LOG_INFO);
     firc_config_init_defaults(&h->cfg);
     snprintf(h->dir, sizeof(h->dir), "/tmp/firc_settings_api_XXXXXX");
-    if (mkdtemp(h->dir) == NULL) { return NULL; }
+    if (tmpdirs_make(h->dir) == NULL) { return NULL; }
     snprintf(h->conf, sizeof(h->conf), "%s/firc.conf", h->dir);
     snprintf(h->groups, sizeof(h->groups), "%s/groups.yaml", h->dir);
     if (firc_loop_create(&h->loop) != FIRC_OK) { return NULL; }
@@ -120,9 +121,6 @@ static void harness_stop(harness_t *h) {
     firc_dnsproxy_destroy(h->proxy);
     firc_loop_destroy(h->loop);
     firc_config_clear(&h->cfg);
-    unlink(h->conf);
-    unlink(h->groups);
-    rmdir(h->dir);
     firc_log_set_output_floor(FIRC_LOG_INFO);
     free(h);
 }
@@ -883,8 +881,6 @@ TEST restart_answers_202_then_runs_the_script(void) {
     ASSERT(text != NULL);
     ASSERT_STR_EQ("restart\n", text);
     free(text);
-    unlink(marker);
-    unlink(script);
     harness_stop(h);
     PASS();
 }
@@ -902,8 +898,6 @@ TEST a_second_restart_is_refused_while_one_is_under_way(void) {
         struct timespec ts = {0, 10 * 1000000L};
         nanosleep(&ts, NULL);
     }
-    unlink(marker);
-    unlink(script);
     harness_stop(h);
     PASS();
 }
@@ -940,7 +934,6 @@ TEST a_restart_that_did_not_stop_the_daemon_lapses(void) {
     nanosleep(&ts, NULL);
     ASSERT_EQm("past it", 202, do_request("POST", "/api/v1/system/restart", NULL, NULL));
     harness_stop(h);
-    unlink(script);
     PASS();
 }
 
@@ -995,9 +988,6 @@ TEST a_restart_is_refused_while_an_update_installs(void) {
     harness_join(h);
     firc_update_free(h->ctx.update);
     h->ctx.update = NULL;
-    unlink(marker);
-    unlink(script);
-    rmdir(udir);
     harness_stop(h);
     ASSERT_EQ(409, status);
     ASSERT(said);
@@ -1030,7 +1020,6 @@ TEST get_says_a_restart_is_under_way_after_the_post(void) {
     ASSERT(cJSON_IsTrue(item(out, "restarting")));
     cJSON_Delete(out);
     harness_stop(h);
-    unlink(script);
     PASS();
 }
 
@@ -1069,7 +1058,6 @@ TEST get_drops_restart_pending_when_the_timeout_lapses(void) {
     ASSERT(cJSON_IsFalse(item(out, "restarting")));
     cJSON_Delete(out);
     harness_stop(h);
-    unlink(script);
     PASS();
 }
 
@@ -1233,6 +1221,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(get_answers_every_setting_typed);
     RUN_TEST(web_ports_start_with_the_configured_one_and_skip_the_dns_port);
     RUN_TEST(a_busy_web_port_moves_to_the_next_and_is_saved);

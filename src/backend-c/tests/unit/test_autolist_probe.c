@@ -147,16 +147,17 @@ TEST reset_after_tls_is_unknown(void) {
 typedef struct {
     int lfd;
     const char *reply;
+    int stop_fd;
 } wan_srv_t;
 
 static void *wan_serve(void *ud) {
     wan_srv_t *w = ud;
-    struct pollfd pf = {.fd = w->lfd, .events = POLLIN};
-    if (poll(&pf, 1, 3000) != 1) { return NULL; }
+    struct pollfd both[2] = {{.fd = w->lfd, .events = POLLIN}, {.fd = w->stop_fd, .events = POLLIN}};
+    if (poll(both, 2, 60000) < 1 || !(both[0].revents & POLLIN)) { return NULL; }
     int fd = accept(w->lfd, NULL, NULL);
     if (fd < 0) { return NULL; }
     char buf[1024];
-    pf.fd = fd;
+    struct pollfd pf = {.fd = fd, .events = POLLIN};
     if (poll(&pf, 1, 3000) == 1) { (void)recv(fd, buf, sizeof(buf), 0); }
     (void)send(fd, w->reply, strlen(w->reply), 0);
     pf.events = POLLIN;
@@ -181,9 +182,19 @@ static bool wan_said(const char *reply, bool expects_204, double *secs, char *sa
     struct sockaddr_in sa;
     int lfd = wan_listen(&sa);
     if (lfd < 0) { return false; }
-    wan_srv_t w = {lfd, reply};
+    int stop[2];
+    if (pipe(stop) != 0) {
+        close(lfd);
+        return false;
+    }
+    wan_srv_t w = {lfd, reply, stop[0]};
     pthread_t t;
-    pthread_create(&t, NULL, wan_serve, &w);
+    if (pthread_create(&t, NULL, wan_serve, &w) != 0) {
+        close(stop[0]);
+        close(stop[1]);
+        close(lfd);
+        return false;
+    }
     firc_autolist_check_opts_t o = {0};
     snprintf(o.wan_url, sizeof(o.wan_url), "http://127.0.0.1:%u/", (unsigned)ntohs(sa.sin_port));
     o.wan_expects_204 = expects_204;
@@ -193,7 +204,10 @@ static bool wan_said(const char *reply, bool expects_204, double *secs, char *sa
     bool ok = firc_autolist_wan_check(&o, NULL, &unreachable, said, cap);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (secs != NULL) { *secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9; }
+    (void)!write(stop[1], "x", 1);
     pthread_join(t, NULL);
+    close(stop[0]);
+    close(stop[1]);
     close(lfd);
     return ok && !unreachable;
 }
@@ -363,7 +377,8 @@ TEST wan_says_the_status_it_got(void) {
 TEST wan_says_curl_s_error_without_a_status(void) {
     firc_autolist_check_opts_t o = {0};
     snprintf(o.wan_url, sizeof(o.wan_url), "http://127.0.0.1:1/");
-    char said[128] = "";
+    static char said[128];
+    said[0] = '\0';
     ASSERT_FALSE(firc_autolist_wan_check(&o, NULL, NULL, said, sizeof(said)));
     ASSERT_EQ(0, strncmp(said, "wan 127.0.0.1: ", 15));
     ASSERTm(said, strstr(said, "onnect") != NULL);
@@ -415,7 +430,12 @@ static void probe_timed_out_with(const char *reply, bool expects_204, firc_autol
     int lfd = wan_listen(&sa);
     memset(r, 0, sizeof(*r));
     if (lfd < 0) { return; }
-    wan_srv_t w = {lfd, reply};
+    int stop[2] = {-1, -1};
+    if (pipe(stop) != 0) {
+        close(lfd);
+        return;
+    }
+    wan_srv_t w = {lfd, reply, stop[0]};
     pthread_t t;
     bool served = reply != NULL && pthread_create(&t, NULL, wan_serve, &w) == 0;
     firc_autolist_check_opts_t o = {0};
@@ -423,13 +443,16 @@ static void probe_timed_out_with(const char *reply, bool expects_204, firc_autol
     o.wan_expects_204 = expects_204;
     o.timeout_s = 1;
     firc_autolist_probe_once("192.0.2.1", &o, NULL, r);
+    (void)!write(stop[1], "x", 1);
     if (served) { pthread_join(t, NULL); }
+    close(stop[0]);
+    close(stop[1]);
     close(lfd);
 }
 
 TEST a_probe_that_ran_the_wan_check_says_its_outcome(void) {
     if (!connect_stays_pending()) { SKIPm("the network completes or refuses connects to 192.0.2.1"); }
-    firc_autolist_result_t r;
+    static firc_autolist_result_t r;
     probe_timed_out_with("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true, &r);
     ASSERT_EQ(FIRC_AUTOLIST_UNKNOWN, r.verdict);
     ASSERTm(r.error, ends_with(r.error, " \xc2\xb7 wan 127.0.0.1: 200"));
@@ -438,7 +461,7 @@ TEST a_probe_that_ran_the_wan_check_says_its_outcome(void) {
 
 TEST a_probe_without_a_wan_url_says_so(void) {
     if (!connect_stays_pending()) { SKIPm("the network completes or refuses connects to 192.0.2.1"); }
-    firc_autolist_result_t r;
+    static firc_autolist_result_t r;
     probe_timed_out_with(NULL, true, &r);
     ASSERT_EQ(FIRC_AUTOLIST_UNKNOWN, r.verdict);
     ASSERTm(r.error, ends_with(r.error, " \xc2\xb7 no wan check url"));

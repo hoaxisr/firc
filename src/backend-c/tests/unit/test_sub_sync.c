@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "test_ids.h"
 
 #include <netinet/in.h>
@@ -108,6 +109,7 @@ static void stop_open_harness(void *unused) {
         g_open_harness = NULL;
         harness_stop(h);
     }
+    tmpdirs_sweep();
 }
 
 typedef void (*loop_fn_t)(harness_t *h, void *arg);
@@ -1895,20 +1897,8 @@ static void orphan_fixture_stop(orphan_fixture_t *f) {
         f->stub_loop = NULL;
     }
     firc_config_clear(&f->cfg);
-    if (f->cache[0] != '\0') {
-        static const char *const none[1] = {NULL};
-        (void)firc_listcache_sweep(f->cache, NULL, 0);
-        (void)firc_listcache_sweep(f->cache, none, 0);
-        rmdir(f->cache);
-        f->cache[0] = '\0';
-    }
-    if (f->dir[0] != '\0') {
-        char groups[160];
-        snprintf(groups, sizeof(groups), "%s/groups.yaml", f->dir);
-        unlink(groups);
-        rmdir(f->dir);
-        f->dir[0] = '\0';
-    }
+    f->cache[0] = '\0';
+    f->dir[0] = '\0';
 }
 
 static orphan_fixture_t g_orphan;
@@ -2001,7 +1991,7 @@ static bool idle_loop_fixture_start_ex(orphan_fixture_t *f, bool with_conf, bool
     if (firc_loop_create(&f->app_loop) != FIRC_OK) { return false; }
     if (with_conf) {
         snprintf(f->dir, sizeof(f->dir), "/tmp/firc-subsync-XXXXXX");
-        if (mkdtemp(f->dir) == NULL) {
+        if (tmpdirs_make(f->dir) == NULL) {
             f->dir[0] = '\0';
             return false;
         }

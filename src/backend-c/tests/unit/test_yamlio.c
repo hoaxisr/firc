@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "test_ids.h"
 
 #include <stdio.h>
@@ -839,7 +840,7 @@ TEST windows_past_the_ceiling_are_refused(void)
 TEST a_clamp_past_182_days_is_refused_naming_its_key(void)
 {
     char path[] = "/tmp/firc_clamp_log_XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     ASSERT(fd >= 0);
     firc_log_set_fd(fd);
     firc_config_t cfg;
@@ -850,7 +851,6 @@ TEST a_clamp_past_182_days_is_refused_naming_its_key(void)
     char buf[512] = {0};
     ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
     close(fd);
-    unlink(path);
     ASSERT_EQ(FIRC_ERR_INVAL, got);
     ASSERT(n > 0);
     ASSERT(strstr(buf, "app.addressPool.ttlClamp") != NULL);
@@ -2922,6 +2922,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_group_list_in_the_new_shape_loads_quietly);
     RUN_TEST(a_saved_group_list_carries_edits_not_rules);
     RUN_TEST(a_group_list_with_no_edits_writes_an_empty_list);

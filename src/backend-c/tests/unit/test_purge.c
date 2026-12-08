@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <linux/rtnetlink.h>
@@ -75,7 +76,7 @@ static bool up(fx_t *f) {
     fake_rtnl_add_route(f->kernel, AF_INET, 100, RTN_UNICAST, RTPROT_BOOT, k_other4, 0, 0);
     fake_rtnl_add_rule(f->kernel, AF_INET, 0x989, 0x989, 989, 90);
     snprintf(f->dir, sizeof(f->dir), "/tmp/firc-purge-XXXXXX");
-    if (mkdtemp(f->dir) == NULL) { return false; }
+    if (tmpdirs_make(f->dir) == NULL) { return false; }
     snprintf(f->pool, sizeof(f->pool), "%s/pool.state", f->dir);
     snprintf(f->tmp, sizeof(f->tmp), "%s/pool.state.tmp", f->dir);
     snprintf(f->sock, sizeof(f->sock), "%s/firc.sock", f->dir);
@@ -97,13 +98,6 @@ static void down(fx_t *f) {
     fake_rtnl_stop(f->kernel);
     firc_ipt_free(f->ipt4);
     firc_ipt_free(f->ipt6);
-    unlink(f->pool);
-    unlink(f->tmp);
-    unlink(f->sock);
-    unlink(f->lock);
-    unlink(f->fields);
-    unlink(f->fields_tmp);
-    rmdir(f->dir);
 }
 
 static firc_purge_paths_t paths_of(const fx_t *f) {
@@ -268,7 +262,7 @@ TEST a_file_that_cannot_be_removed_fails_the_purge(void) {
     fx_t f;
     ASSERT(up(&f));
     char keep_dir[64] = "/tmp/firc-purge-keep-XXXXXX";
-    ASSERT(mkdtemp(keep_dir) != NULL);
+    ASSERT(tmpdirs_make(keep_dir) != NULL);
     char kept[128];
     snprintf(kept, sizeof(kept), "%s/firc.sock", keep_dir);
     FILE *fp = fopen(kept, "w");
@@ -283,8 +277,6 @@ TEST a_file_that_cannot_be_removed_fails_the_purge(void) {
     struct stat st;
     ASSERTm("the run dir itself went", stat(f.dir, &st) != 0);
     chmod(keep_dir, 0700);
-    unlink(kept);
-    rmdir(keep_dir);
     down(&f);
     PASS();
 }
@@ -568,7 +560,7 @@ static firc_opkgtun_io_t pio_up(const char *list_fx, bool dirty) {
     g_p.now = 1000;
     g_p.list = list_fx != NULL ? slurp_fx(list_fx) : NULL;
     snprintf(g_p.dir, sizeof g_p.dir, "/tmp/firc_purge_opkg_XXXXXX");
-    if (mkdtemp(g_p.dir) == NULL) { abort(); }
+    if (tmpdirs_make(g_p.dir) == NULL) { abort(); }
     snprintf(g_p.intent, sizeof g_p.intent, "%s/opkgtun", g_p.dir);
     if (dirty) {
         FILE *fp = fopen(g_p.intent, "w");
@@ -582,11 +574,6 @@ static firc_opkgtun_io_t pio_up(const char *list_fx, bool dirty) {
 }
 
 static void pio_down(void) {
-    unlink(g_p.intent);
-    char tmp[160];
-    snprintf(tmp, sizeof tmp, "%s/opkgtun.tmp", g_p.dir);
-    unlink(tmp);
-    rmdir(g_p.dir);
     free(g_p.list);
     g_p.list = NULL;
 }
@@ -785,6 +772,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched);
     RUN_TEST(a_raced_iptables_write_is_retried);
     RUN_TEST(a_route_the_kernel_will_not_delete_is_reported_not_hidden);

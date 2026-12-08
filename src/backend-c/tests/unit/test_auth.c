@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -128,7 +129,7 @@ TEST an_account_only_in_passwd_is_found_past_a_shadow_that_exists(void) {
 
 static char *mkdtemp_dup(const char *tmpl) {
     char *path = strdup(tmpl);
-    return mkdtemp(path);
+    return tmpdirs_make(path);
 }
 
 TEST authenticate_and_verify_round_trip(void) {
@@ -777,9 +778,6 @@ TEST the_config_directory_is_not_left_to_the_umask(void) {
     ASSERT_EQ_FMTm("and the secret in it is nobody else's", 0600u,
                    (unsigned)(st.st_mode & 07777), "%o");
 
-    unlink(sp);
-    rmdir(dir);
-    rmdir(parent);
     free(parent);
     PASS();
 }
@@ -803,8 +801,6 @@ TEST a_secret_file_longer_than_any_secret_is_refused(void) {
     firc_err_t err = firc_auth_load_secret(dir, secret, &n);
     firc_auth_forget_secret_for_test();
 
-    unlink(sp);
-    rmdir(dir);
     free(dir);
     ASSERT_EQ_FMT(FIRC_ERR_INVAL, err, "%d");
     PASS();
@@ -824,8 +820,6 @@ static firc_err_t load_secret_text_into(const char *text, uint8_t *secret, size_
     firc_err_t err = firc_auth_load_secret(dir, secret, n);
     firc_auth_forget_secret_for_test();
 
-    unlink(sp);
-    rmdir(dir);
     free(dir);
     return err;
 }
@@ -873,10 +867,11 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     snprintf(g_fixture_dir, sizeof(g_fixture_dir), "/tmp/firc_test_auth_XXXXXX");
-    if (mkdtemp(g_fixture_dir) == NULL) { return 1; }
+    if (tmpdirs_make_for_run(g_fixture_dir) == NULL) { return 1; }
     snprintf(g_shadow_fixture, sizeof(g_shadow_fixture), "%s/shadow", g_fixture_dir);
     snprintf(g_passwd_fixture, sizeof(g_passwd_fixture), "%s/passwd", g_fixture_dir);
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(add_years_matches_go);
     RUN_TEST(load_password_hash_cases);
     RUN_TEST(load_password_hash_falls_back_to_passwd);
@@ -903,8 +898,5 @@ int main(int argc, char **argv) {
     RUN_TEST(the_token_header_signs_in_beside_a_proxy_basic_auth);
     RUN_TEST(auth_path_itself_is_exempt_even_when_enabled);
     RUN_TEST(bare_lf_request_line_endings_are_accepted);
-    unlink(g_shadow_fixture);
-    unlink(g_passwd_fixture);
-    rmdir(g_fixture_dir);
     GREATEST_MAIN_END();
 }

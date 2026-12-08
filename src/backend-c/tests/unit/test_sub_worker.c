@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -238,6 +239,7 @@ static void stop_open_harness(void *unused) {
         harness_stop(h);
     }
     if (g_open_sink != NULL) { sink_free(g_open_sink); }
+    tmpdirs_sweep();
 }
 
 /* firc_sub_worker_new, recorded so a failed test's worker is still freed. */
@@ -1062,22 +1064,7 @@ static char g_cdir[64];
 
 static bool cdir_make(void) {
     snprintf(g_cdir, sizeof g_cdir, "/tmp/firc_sw_XXXXXX");
-    return mkdtemp(g_cdir) != NULL;
-}
-
-static void cdir_remove(void) {
-    DIR *d = opendir(g_cdir);
-    if (d != NULL) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) { continue; }
-            char p[512];
-            snprintf(p, sizeof p, "%s/%s", g_cdir, e->d_name);
-            unlink(p);
-        }
-        closedir(d);
-    }
-    rmdir(g_cdir);
+    return tmpdirs_make(g_cdir) != NULL;
 }
 
 static void cache_path(const char *url, const char *hash16, char *out, size_t cap) {
@@ -1148,7 +1135,6 @@ TEST cache_first_with_a_file_parses_it_and_fetches_nothing(void) {
     ASSERT_EQm("no stub listens, so any fetch would have reported", 0u, s.n_fetch);
 
     sink_free(&s);
-    cdir_remove();
     PASS();
 }
 
@@ -1176,7 +1162,6 @@ TEST cache_first_without_a_file_fetches(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1207,7 +1192,6 @@ TEST cache_first_with_an_unparsable_file_fetches(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1237,7 +1221,6 @@ TEST without_cache_first_the_file_is_not_read(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1263,7 +1246,6 @@ TEST a_parsed_fetch_is_written_to_the_cache(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1366,7 +1348,6 @@ TEST a_via_group_job_without_a_mark_still_reads_its_cached_body(void) {
     ASSERT(r->from_cache);
     ASSERT_EQ(2u, r->rules.n);
     sink_free(&s);
-    cdir_remove();
     PASS();
 }
 
@@ -1393,7 +1374,6 @@ TEST a_via_group_fetch_is_cached_under_the_url_key(void) {
     free(job.url);
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1672,7 +1652,6 @@ TEST an_unchanged_fetch_writes_a_missing_file(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1733,7 +1712,6 @@ TEST a_refused_write_warns_once_and_still_parses(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1759,7 +1737,6 @@ TEST a_new_worker_removes_temp_files_only(void) {
     ASSERT_FALSE(path_exists(tmp));
     ASSERT(path_exists(kept));
     sink_free(&s);
-    cdir_remove();
     PASS();
 }
 
@@ -1789,7 +1766,6 @@ TEST an_unparsable_cached_body_is_removed(void) {
     ASSERT_FALSE(path_exists(path));
 
     sink_free(&s);
-    cdir_remove();
     PASS();
 }
 
@@ -1821,7 +1797,6 @@ TEST an_unparsable_fetch_is_not_written(void) {
 
     sink_free(&s);
     harness_stop(h);
-    cdir_remove();
     PASS();
 }
 
@@ -1851,7 +1826,6 @@ TEST cancel_during_a_cache_parse_posts_no_result(void) {
 
     firc_cancel_free(cancel);
     sink_free(&s);
-    cdir_remove();
     PASS();
 }
 

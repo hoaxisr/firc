@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ static bool up(fx_t *f, const char *group_id, bool enabled) {
         f->cfg.n_groups = 1;
     }
     snprintf(f->dir, sizeof(f->dir), "/tmp/firc-stable-XXXXXX");
-    if (mkdtemp(f->dir) == NULL) { return false; }
+    if (tmpdirs_make(f->dir) == NULL) { return false; }
     snprintf(f->path, sizeof(f->path), "%s/fields.state", f->dir);
     return true;
 }
@@ -51,9 +52,6 @@ static void down(fx_t *f) {
     fake_rtnl_stop(f->kernel);
     char tmp[136];
     snprintf(tmp, sizeof(tmp), "%s.tmp", f->path);
-    unlink(tmp);
-    unlink(f->path);
-    rmdir(f->dir);
 }
 
 static uint32_t alloc(fx_t *f, const char *owner) {
@@ -334,6 +332,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_gone_owner_s_flows_are_flushed_and_its_field_is_free);
     RUN_TEST(a_tunnel_entry_is_seeded_unflushed_and_no_group_takes_it);
     RUN_TEST(a_dns_group_s_entry_is_freed_at_the_start);

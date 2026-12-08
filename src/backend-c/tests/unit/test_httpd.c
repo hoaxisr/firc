@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1163,9 +1164,10 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     snprintf(g_unix_dir, sizeof(g_unix_dir), "/tmp/firc_httpd_test_XXXXXX");
-    if (mkdtemp(g_unix_dir) == NULL) { return 1; }
+    if (tmpdirs_make_for_run(g_unix_dir) == NULL) { return 1; }
     snprintf(g_unix_path, sizeof(g_unix_path), "%s/httpd.sock", g_unix_dir);
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(get_with_query_param);
     RUN_TEST(path_param_extraction);
     RUN_TEST(post_body_roundtrip);
@@ -1194,7 +1196,5 @@ int main(int argc, char **argv) {
     RUN_TEST(after_sent_runs_when_the_client_leaves_first);
     RUN_TEST(after_sent_does_not_run_when_the_server_goes_away);
     RUN_TEST(an_answer_with_after_sent_closes_its_connection);
-    unlink(g_unix_path);
-    rmdir(g_unix_dir);
     GREATEST_MAIN_END();
 }

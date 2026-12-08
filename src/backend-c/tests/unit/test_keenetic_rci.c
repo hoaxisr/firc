@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -492,7 +493,7 @@ TEST a_failed_call_names_the_curl_code(void)
     close(s.fd);
     char base[64], logpath[] = "/tmp/firc_rci_log_XXXXXX", text[2048] = "";
     snprintf(base, sizeof base, "http://127.0.0.1:%d", s.port);
-    int fd = mkstemp(logpath);
+    int fd = tmpdirs_mkstemp(logpath);
     ASSERT(fd >= 0);
     firc_log_set_output_floor(FIRC_LOG_DEBUG);
     firc_log_set_fd(fd);
@@ -501,7 +502,6 @@ TEST a_failed_call_names_the_curl_code(void)
     firc_log_set_fd(1);
     ssize_t n = pread(fd, text, sizeof text - 1, 0);
     close(fd);
-    unlink(logpath);
     text[n > 0 ? n : 0] = '\0';
     ASSERT_EQ(FIRC_ERR_UPSTREAM, err);
     ASSERT(strstr(text, "/rci/show/version failed:") != NULL);
@@ -595,6 +595,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(parse_interface_list_reads_both_label_fields);
     RUN_TEST(parse_interface_list_skips_non_object_entries);
     RUN_TEST(parse_interface_list_rejects_malformed);

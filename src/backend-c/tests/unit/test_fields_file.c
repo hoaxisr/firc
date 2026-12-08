@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,17 +17,10 @@ typedef struct {
 
 static bool up(fx_t *f) {
     snprintf(f->dir, sizeof(f->dir), "/tmp/firc-fields-XXXXXX");
-    if (mkdtemp(f->dir) == NULL) { return false; }
+    if (tmpdirs_make(f->dir) == NULL) { return false; }
     snprintf(f->path, sizeof(f->path), "%s/fields.state", f->dir);
     snprintf(f->tmp, sizeof(f->tmp), "%s.tmp", f->path);
     return true;
-}
-
-static void down(fx_t *f) {
-    unlink(f->path);
-    unlink(f->tmp);
-    rmdir(f->tmp);
-    rmdir(f->dir);
 }
 
 static bool write_text(const char *path, const char *text) {
@@ -60,7 +54,6 @@ TEST a_saved_map_loads_back_identically(void) {
     ASSERT_STR_EQ("bbbbbbbb", out[1].owner);
     ASSERT_EQ_FMT(1u, out[1].field, "%u");
     free(out);
-    down(&f);
     PASS();
 }
 
@@ -80,7 +73,6 @@ TEST a_tunnel_owner_loads_back_beside_groups(void) {
     ASSERT_STR_EQ("tun:Office_2-b01234", out[2].owner);
     ASSERT_EQ_FMT(9u, out[2].field, "%u");
     free(out);
-    down(&f);
     PASS();
 }
 
@@ -96,7 +88,6 @@ TEST the_bytes_are_the_documented_format(void) {
     struct stat st;
     ASSERT_EQ(0, stat(f.path, &st));
     ASSERT_EQ_FMT(0600u, (unsigned)(st.st_mode & 0777), "%o");
-    down(&f);
     PASS();
 }
 
@@ -132,7 +123,6 @@ TEST the_file_is_replaced_not_overwritten(void) {
     ASSERT_EQ(0, mkdir(f.tmp, 0700));
     ASSERT(firc_fields_file_save(f.path, one, 1) != FIRC_OK);
     ASSERT(access(f.path, F_OK) != 0);
-    down(&f);
     PASS();
 }
 
@@ -179,7 +169,6 @@ TEST anything_the_writer_could_not_have_produced_refuses_the_whole_file(void) {
     unlink(f.path);
     ASSERT_EQ(FIRC_ERR_NOENT, firc_fields_file_load(f.path, &out, &n));
     ASSERT_EQ_FMT((size_t)0, n, "%zu");
-    down(&f);
     PASS();
 }
 
@@ -187,6 +176,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_saved_map_loads_back_identically);
     RUN_TEST(a_tunnel_owner_loads_back_beside_groups);
     RUN_TEST(the_bytes_are_the_documented_format);

@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -237,7 +238,7 @@ static bool write_text(const char *path, const char *text, mode_t mode)
 static bool bench_make(bench_t *b, const char *generate_out)
 {
     snprintf(b->dir, sizeof b->dir, "/tmp/firc_tkn_XXXXXX");
-    if (mkdtemp(b->dir) == NULL) { return false; }
+    if (tmpdirs_make(b->dir) == NULL) { return false; }
     snprintf(b->ndmc, sizeof b->ndmc, "%s/ndmc", b->dir);
     snprintf(b->token, sizeof b->token, "%s/lib/rci-token", b->dir);
     snprintf(b->calls, sizeof b->calls, "%s/calls", b->dir);
@@ -274,10 +275,7 @@ static void slurp(const char *path, char *out, size_t cap)
 
 static void bench_drop(bench_t *b)
 {
-    char cmd[160];
-    snprintf(cmd, sizeof cmd, "rm -rf %s", b->dir);
-    int rc = system(cmd);
-    (void)rc;
+    (void)b;
     firc_kn_token_setup("", "");
 }
 
@@ -871,6 +869,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(only_5_02_and_later_get_a_token);
     RUN_TEST(a_stop_during_a_token_issue_returns_within_a_second);
     RUN_TEST(a_stop_while_another_thread_issues_a_token_returns_at_once);

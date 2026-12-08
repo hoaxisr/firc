@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -93,27 +94,9 @@ static char g_dir[64];
 static void make_dir(void)
 {
     snprintf(g_dir, sizeof g_dir, "/tmp/firc_lc_XXXXXX");
-    if (mkdtemp(g_dir) == NULL) {
+    if (tmpdirs_make(g_dir) == NULL) {
         g_dir[0] = 0;
     }
-}
-
-static void remove_dir(const char *dir)
-{
-    DIR *d = opendir(dir);
-    if (d != NULL) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
-                continue;
-            }
-            char p[512];
-            snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-            unlink(p);
-        }
-        closedir(d);
-    }
-    rmdir(dir);
 }
 
 static void hex16(const uint8_t *h, char out[17])
@@ -284,7 +267,6 @@ TEST text_round_trip_is_stored_gzipped(void)
     ASSERT_MEM_EQ(want, h, 32);
     ASSERT_EQ(st.st_mtime, mtime);
     free(body);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -315,7 +297,6 @@ TEST srs_round_trip_is_stored_raw(void)
     ASSERT_EQ(sizeof SRS1, len);
     ASSERT_MEM_EQ(SRS1, body, len);
     free(body);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -339,7 +320,6 @@ TEST the_same_body_twice_keeps_the_same_inode(void)
     ASSERT_EQ(0, stat(p, &b));
     ASSERT_EQ(a.st_ino, b.st_ino);
     ASSERT_EQ(1, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -362,7 +342,6 @@ TEST a_new_body_replaces_only_its_own_keys_file(void)
     ASSERT_EQ(0, stat(new_a, &st));
     ASSERT_EQ(0, stat(b, &st));
     ASSERT_EQ(2, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -383,7 +362,6 @@ TEST a_refusal_keeps_the_old_file_and_writes_nothing(void)
     struct stat st;
     ASSERT_EQ(0, stat(old_a, &st));
     ASSERT_EQ(1, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -415,7 +393,6 @@ TEST held_counts_other_keys_files_only(void)
     struct statvfs vfs;
     ASSERT_EQ(0, statvfs(g_dir, &vfs));
     ASSERT_EQ((uint64_t)vfs.f_blocks * vfs.f_frsize, g_seen_total);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -433,8 +410,6 @@ TEST write_creates_the_directory_private(void)
     ASSERT_EQ(0, stat(sub, &st));
     ASSERT_EQ(0700, (int)(st.st_mode & 0777));
     ASSERT_EQ(1, entries(sub));
-    remove_dir(sub);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -488,7 +463,6 @@ TEST read_takes_the_newest_file_and_removes_the_rest(void)
     ASSERT(g_dir[0] != 0);
     ASSERT_EQ(0, read_newest_case(SRS1, sizeof SRS1, SRS2, sizeof SRS2));
     ASSERT_EQ(0, read_newest_case(SRS2, sizeof SRS2, SRS1, sizeof SRS1));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -509,7 +483,6 @@ TEST a_write_of_a_present_body_removes_the_keys_other_file(void)
     ASSERT(stat(p1, &st) != 0);
     ASSERT_EQ(0, stat(p2, &st));
     ASSERT_EQ(2, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -532,7 +505,6 @@ TEST a_truncated_gzip_is_removed(void)
     ASSERT(body == NULL);
     ASSERT(stat(p, &st) != 0);
     ASSERT_EQ(0, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -553,7 +525,6 @@ TEST a_truncated_srs_is_removed(void)
     ASSERT(body == NULL);
     struct stat st;
     ASSERT(stat(p, &st) != 0);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -573,7 +544,6 @@ TEST a_missing_key_is_noent(void)
     char sub[128];
     snprintf(sub, sizeof sub, "%s/none", g_dir);
     ASSERT_EQ(FIRC_ERR_NOENT, firc_listcache_read(sub, KEY_A, &body, &len, h, &mtime));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -612,7 +582,6 @@ TEST sweep_keeps_listed_keys_and_foreign_names(void)
     ASSERT(exists(g_dir, NAME_NEAR));
     ASSERT(exists(g_dir, NAME_UPPER));
     ASSERT_EQ(6, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -631,7 +600,6 @@ TEST sweep_without_keys_removes_temp_files_only(void)
     char sub[128];
     snprintf(sub, sizeof sub, "%s/none", g_dir);
     ASSERT_EQ(FIRC_OK, firc_listcache_sweep(sub, NULL, 0));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -646,7 +614,6 @@ TEST a_keyed_sweep_leaves_a_write_in_flight(void)
     ASSERT(exists(g_dir, NAME_TMP));
     ASSERT_EQ(FIRC_OK, firc_listcache_sweep(g_dir, NULL, 0));
     ASSERT_FALSE(exists(g_dir, NAME_TMP));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -674,7 +641,6 @@ TEST a_failed_file_allocation_keeps_the_file(void)
     file_of(g_dir, KEY_A, SRS1, sizeof SRS1, p, sizeof p);
     struct stat st;
     ASSERT_EQ(0, stat(p, &st));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -695,7 +661,6 @@ TEST a_failed_inflate_allocation_keeps_the_file(void)
     file_of(g_dir, KEY_A, (const uint8_t *)TEXT, sizeof TEXT - 1, p, sizeof p);
     struct stat st;
     ASSERT_EQ(0, stat(p, &st));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -720,7 +685,6 @@ TEST a_failed_inflate_growth_keeps_the_file(void)
     ASSERT(body == NULL);
     struct stat st;
     ASSERT_EQ(0, stat(p, &st));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -741,7 +705,6 @@ TEST a_read_error_keeps_the_file(void)
     file_of(g_dir, KEY_A, SRS1, sizeof SRS1, p, sizeof p);
     struct stat st;
     ASSERT_EQ(0, stat(p, &st));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -769,7 +732,6 @@ TEST a_damaged_newest_file_falls_back_to_the_older_one(void)
     ASSERT(stat(new_p, &st) != 0);
     ASSERT_EQ(0, stat(old_p, &st));
     ASSERT_EQ(1, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -816,7 +778,6 @@ TEST a_gzip_body_over_the_cap_is_removed(void)
     ASSERT_EQ(FIRC_ERR_NOENT, read_key(KEY_A, &body, &len));
     ASSERT(body == NULL);
     ASSERT_EQ(0, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -839,7 +800,6 @@ TEST a_raw_body_over_the_cap_is_removed(void)
     ASSERT_EQ(FIRC_ERR_NOENT, read_key(KEY_A, &body, &len));
     ASSERT(body == NULL);
     ASSERT_EQ(0, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -855,7 +815,6 @@ TEST a_write_over_the_cap_is_refused(void)
     free(zeros);
     ASSERT_EQ(FIRC_ERR_INVAL, rc);
     ASSERT_EQ(0, entries(g_dir));
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -895,7 +854,6 @@ TEST the_keys_old_file_counts_as_free_space(void)
     ASSERT_EQ((uint64_t)512 * MIB + 4 * MIB, g_seen_free);
     ASSERT_EQ((uint64_t)5, g_seen_held);
     ASSERT_EQ((uint64_t)sizeof SRS2, g_seen_size);
-    remove_dir(g_dir);
     PASS();
 }
 
@@ -904,6 +862,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(key_is_the_first_16_hex_of_the_url_sha256);
     RUN_TEST(room_the_8mib_reserve_decides_on_a_small_partition);
     RUN_TEST(room_the_tenth_reserve_decides_on_a_large_filesystem);

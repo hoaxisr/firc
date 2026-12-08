@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "firc/log.h"
 #include "firc/tunnels.h"
 #include <stdio.h>
@@ -130,19 +131,19 @@ TEST loads_every_field(void) {
 TEST save_then_load_is_the_same_tunnel(void) {
     firc_tunnels_t a = {0}, b = {0}; firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path); close(fd);
+    int fd = tmpdirs_mkstemp(path); close(fd);
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, ONE, sizeof ONE - 1, &e));
     ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&b, path, &e));
     ASSERT(firc_tunnel_same_argv(&a.t[0], &b.t[0]) && firc_tunnel_same_nodes(&a.t[0], &b.t[0]));
-    unlink(path); firc_tunnels_free(&a); firc_tunnels_free(&b);
+    firc_tunnels_free(&a); firc_tunnels_free(&b);
     PASS();
 }
 
 static int warnings_loading(const char *path, mode_t mode, char *log, size_t cap) {
     chmod(path, mode);
     char logpath[] = "/tmp/tconfig-log-XXXXXX";
-    int fd = mkstemp(logpath);
+    int fd = tmpdirs_mkstemp(logpath);
     firc_log_set_fd(fd);
     firc_tunnels_t t = {0}; firc_tun_err_t e = {0};
     firc_err_t r = firc_tunnels_load_file(&t, path, &e);
@@ -151,7 +152,6 @@ static int warnings_loading(const char *path, mode_t mode, char *log, size_t cap
     ssize_t n = pread(fd, log, cap - 1, 0);
     log[n > 0 ? n : 0] = 0;
     close(fd);
-    unlink(logpath);
     if (r != FIRC_OK) { return -1; }
     int c = 0;
     for (const char *p = strstr(log, "chmod 600"); p != NULL; p = strstr(p + 1, "chmod 600")) { c++; }
@@ -162,7 +162,7 @@ static int warnings_loading(const char *path, mode_t mode, char *log, size_t cap
 TEST a_file_others_can_read_is_warned_about_once(void) {
     firc_tunnels_t a = {0}; firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path); close(fd);
+    int fd = tmpdirs_mkstemp(path); close(fd);
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, ONE, sizeof ONE - 1, &e));
     ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
     firc_tunnels_free(&a);
@@ -173,7 +173,6 @@ TEST a_file_others_can_read_is_warned_about_once(void) {
     ASSERT_EQ(1, warnings_loading(path, 0640, log, sizeof log));
     ASSERT_EQ(0, warnings_loading(path, 0600, log, sizeof log));
     ASSERT_STR_EQ("", log);
-    unlink(path);
     PASS();
 }
 
@@ -189,13 +188,13 @@ TEST a_missing_file_is_no_tunnels(void) {
 TEST the_saved_file_is_mode_0600(void) {
     firc_tunnels_t a = {0}; firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path); fchmod(fd, 0644); close(fd);
+    int fd = tmpdirs_mkstemp(path); fchmod(fd, 0644); close(fd);
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, ONE, sizeof ONE - 1, &e));
     ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
     struct stat st;
     ASSERT_EQ(0, stat(path, &st));
     ASSERT_EQ(0600, st.st_mode & 0777);
-    unlink(path); firc_tunnels_free(&a);
+    firc_tunnels_free(&a);
     PASS();
 }
 
@@ -209,12 +208,12 @@ TEST a_link_with_yaml_syntax_survives_save_and_load(void) {
         "      - link: \"vless://u@h:443?a=b&c=d#n:\\\"x\\\"#y\"\n";
     firc_tunnels_t a = {0}, b = {0}; firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path); close(fd);
+    int fd = tmpdirs_mkstemp(path); close(fd);
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, sizeof doc - 1, &e));
     ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&b, path, &e));
     ASSERT_STR_EQ("vless://u@h:443?a=b&c=d#n:\"x\"#y", b.t[0].src[0].link);
-    unlink(path); firc_tunnels_free(&a); firc_tunnels_free(&b);
+    firc_tunnels_free(&a); firc_tunnels_free(&b);
     PASS();
 }
 
@@ -322,13 +321,13 @@ static int check_full(const firc_tunnel_t *t)
 TEST subscriptions_filter_order_exclude_survive_save_and_load(void) {
     firc_tunnels_t a = {0}, b = {0}; firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path); close(fd);
+    int fd = tmpdirs_mkstemp(path); close(fd);
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, FULL, sizeof FULL - 1, &e));
     ASSERT(check_full(&a.t[0]));
     ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&b, path, &e));
     ASSERT(check_full(&b.t[0]));
-    unlink(path); firc_tunnels_free(&a); firc_tunnels_free(&b);
+    firc_tunnels_free(&a); firc_tunnels_free(&b);
     PASS();
 }
 
@@ -595,7 +594,7 @@ static int save_and_reload(const char *doc, firc_tunnels_t *b, char *file, size_
     firc_tunnels_t a = {0};
     firc_tun_err_t e = {0};
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     close(fd);
     int ok = firc_tunnels_load_buffer(&a, doc, strlen(doc), &e) == FIRC_OK && firc_tunnels_save_file(&a, path) == FIRC_OK &&
              firc_tunnels_load_file(b, path, &e) == FIRC_OK;
@@ -605,7 +604,6 @@ static int save_and_reload(const char *doc, firc_tunnels_t *b, char *file, size_
     if (f != NULL) {
         fclose(f);
     }
-    unlink(path);
     firc_tunnels_free(&a);
     return ok;
 }
@@ -1032,7 +1030,7 @@ TEST failback_defaults_on_loads_saves_and_refuses_a_non_bool(void) {
 static int saved_text(firc_tunnels_t *t, char *file, size_t cap)
 {
     char path[] = "/tmp/tconfig-XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     if (fd < 0) {
         return 0;
     }
@@ -1047,7 +1045,6 @@ static int saved_text(firc_tunnels_t *t, char *file, size_t cap)
     if (f != NULL) {
         fclose(f);
     }
-    unlink(path);
     return ok;
 }
 
@@ -1575,6 +1572,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(loads_every_field);
     RUN_TEST(desync_parses_and_emits);
     RUN_TEST(desync_default_false_emitted);
@@ -1614,7 +1612,6 @@ int main(int argc, char **argv) {
     RUN_TEST(an_unknown_source_kind_or_subscription_key_is_refused);
     RUN_TEST(a_subscription_alone_is_a_source);
     RUN_TEST(a_link_that_is_not_vless_is_refused);
-    RUN_TEST(a_hysteria2_link_is_a_source);
     RUN_TEST(a_hysteria2_link_is_a_source);
     RUN_TEST(a_tt_link_is_a_source);
     RUN_TEST(a_link_with_a_newline_is_refused);

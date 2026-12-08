@@ -88,6 +88,11 @@ static void next_socket(void) {
     g_tcp_port = (uint16_t)(18199 + nth);
 }
 
+static void drop_socket(void *ud) {
+    (void)ud;
+    unlink(SOCK_PATH);
+}
+
 static firc_nflog_t *tap_open_refused(uint16_t group, uint16_t copy_range) {
     (void)group;
     (void)copy_range;
@@ -613,6 +618,7 @@ TEST a_finished_capture_is_answered_as_last(void) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(drop_socket, NULL);
     RUN_TEST(a_capture_starts_and_answers_its_token);
     RUN_TEST(a_second_start_is_refused_while_one_runs);
     RUN_TEST(a_capture_is_five_minutes);

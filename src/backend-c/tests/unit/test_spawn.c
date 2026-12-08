@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <limits.h>
@@ -103,7 +104,7 @@ static void write_report_and_exit(const char *dir) {
 
 TEST a_detached_child_is_on_its_own(void) {
     char dir[] = "/tmp/firc_spawn_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char seen[160];
     snprintf(seen, sizeof(seen), "%s/seen", dir);
     ASSERT_EQ(0, setenv("FIRC_SPAWN_TEST_DIR", dir, 1));
@@ -149,8 +150,6 @@ TEST a_detached_child_is_on_its_own(void) {
     ASSERT(strstr(text, "stdout=/dev/null\n") != NULL);
     ASSERT(strstr(text, " 200 ") == NULL);
 
-    unlink(seen);
-    rmdir(dir);
     PASS();
 }
 
@@ -162,7 +161,7 @@ TEST a_script_that_cannot_run_is_an_error(void) {
 TEST every_argument_reaches_the_program_in_order(void) {
     /* Catches argv shifted, cut after two, or $0 lost. */
     char dir[] = "/tmp/firc_spawn_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char *const argv[] = {"/bin/sh", "-c", "printf \"%s|%s|%s|%s\" \"$0\" \"$1\" \"$2\" \"$3\" > \"$1/args\"",
                           "firc-update", dir, "b", "c", NULL};
     ASSERT_EQ(FIRC_OK, firc_spawn_argv("/bin/sh", argv));
@@ -171,15 +170,13 @@ TEST every_argument_reaches_the_program_in_order(void) {
     ASSERT(wait_file(path, text, sizeof(text)));
     snprintf(want, sizeof(want), "firc-update|%s|b|c", dir);
     ASSERT_STR_EQ(want, text);
-    unlink(path);
-    rmdir(dir);
     PASS();
 }
 
 TEST seventeen_arguments_are_refused_before_anything_runs(void) {
     /* Catches an off-by-one cap or a child started before the count check. */
     char dir[] = "/tmp/firc_spawn_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char mark[160];
     snprintf(mark, sizeof(mark), "touch %s/ran", dir);
     char *argv[18] = {"/bin/sh", "-c", mark};
@@ -194,8 +191,6 @@ TEST seventeen_arguments_are_refused_before_anything_runs(void) {
     argv[16] = NULL;
     ASSERT_EQ(FIRC_OK, firc_spawn_argv("/bin/sh", argv));
     ASSERT(wait_file(ran, mark, sizeof(mark)));
-    unlink(ran);
-    rmdir(dir);
     PASS();
 }
 
@@ -207,6 +202,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_detached_child_is_on_its_own);
     RUN_TEST(a_script_that_cannot_run_is_an_error);
     RUN_TEST(every_argument_reaches_the_program_in_order);

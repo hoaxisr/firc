@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -99,7 +100,7 @@ static bool fx_up(fx_t *f, unsigned link_flags)
 {
     memset(f, 0, sizeof *f);
     snprintf(f->dir, sizeof f->dir, "/tmp/firc_tunrun_XXXXXX");
-    if (mkdtemp(f->dir) == NULL) {
+    if (tmpdirs_make(f->dir) == NULL) {
         return false;
     }
     snprintf(f->starts, sizeof f->starts, "%s/starts", f->dir);
@@ -137,10 +138,6 @@ static void fx_down(fx_t *f)
         firc_tunrun_set_subs(f->run, NULL);
         firc_tunsubs_free(g_subs);
         g_subs = NULL;
-        char cmd[128];
-        snprintf(cmd, sizeof cmd, "rm -rf '%s/cache'", f->dir);
-        if (system(cmd) != 0) {
-        }
     }
     if (f->run != NULL) {
         firc_tunrun_free(f->run);
@@ -159,14 +156,6 @@ static void fx_down(fx_t *f)
         f->kernel = NULL;
     }
     if (f->dir[0] != 0) {
-        for (int i = 0; i < 4; i++) {
-            char dev[96];
-            snprintf(dev, sizeof dev, "%s/tunvless%d", f->dir, i);
-            unlink(dev);
-        }
-        unlink(f->starts);
-        unlink(f->argv);
-        rmdir(f->dir);
         f->dir[0] = 0;
     }
     g_fx = NULL;
@@ -191,6 +180,7 @@ static void teardown(void *ud)
     }
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
+    tmpdirs_sweep();
 }
 
 static void apply(fx_t *f, const spec_t *s, size_t n)

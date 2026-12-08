@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -163,7 +164,7 @@ TEST a_multipath_default_names_every_one_of_its_legs(void) {
 static void log_of(void (*body)(void), char *out, size_t cap) {
     out[0] = '\0';
     char path[] = "/tmp/firc-watcher-log.XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     if (fd < 0) { return; }
     firc_log_set_fd(fd);
     body();
@@ -172,7 +173,6 @@ static void log_of(void (*body)(void), char *out, size_t cap) {
     ssize_t n = read(fd, out, cap - 1);
     out[n > 0 ? (size_t)n : 0] = '\0';
     close(fd);
-    unlink(path);
 }
 
 /* How many interfaces come back from one ECMP default with `legs` devices. */
@@ -412,9 +412,8 @@ TEST a_dead_socket_is_reopened_until_it_works_and_the_listener_told(void) {
     int fds_before = open_fds();
 
     char logpath[] = "/tmp/firc_watcher_log_XXXXXX";
-    int logfd = mkstemp(logpath);
+    int logfd = tmpdirs_mkstemp(logpath);
     ASSERT(logfd >= 0);
-    unlink(logpath);
     firc_log_set_output_floor(FIRC_LOG_INFO);
     firc_log_set_fd(logfd);
     g_rep_ms = 1000;
@@ -672,6 +671,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_default_route_names_its_interface);
     RUN_TEST(an_address_added_or_removed_names_its_interface);
     RUN_TEST(a_link_without_iff_up_or_deleted_is_reported_down);

@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -348,7 +349,7 @@ TEST an_accepted_probe_writes_nothing_that_stays(void) {
 TEST the_loader_names_each_module_the_kernel_refuses(void) {
     char dir[64];
     snprintf(dir, sizeof(dir), "/tmp/firc-probe-XXXXXX");
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     const char *names[] = {"nfnetlink_log.ko", "xt_string.ko"};
     for (size_t i = 0; i < 2; i++) {
         char path[128];
@@ -374,13 +375,6 @@ TEST the_loader_names_each_module_the_kernel_refuses(void) {
     size_t n = fread(log, 1, sizeof(log) - 1, f);
     log[n] = '\0';
     fclose(f);
-    for (size_t i = 0; i < 2; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
-        unlink(path);
-    }
-    unlink(logpath);
-    rmdir(dir);
     ASSERTm("the first refusal is named", strstr(log, "nfnetlink_log") != NULL);
     ASSERTm("and the loader went on to the next", strstr(log, "xt_string") != NULL);
     ASSERTm("a module with no file is not mentioned", strstr(log, "xt_NFLOG") == NULL);
@@ -391,6 +385,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(the_preflight_asks_about_the_rules_that_get_installed);
     RUN_TEST(the_capture_rules_go_in_a_chain_of_our_own);
     RUN_TEST(each_lan_interface_gets_its_own_pair_in_the_chain);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -43,7 +44,7 @@ static void setup(void *ud)
     (void)ud;
     memset(&g_fx, 0, sizeof g_fx);
     snprintf(g_fx.dir, sizeof g_fx.dir, "/tmp/firc_speedtest_XXXXXX");
-    if (mkdtemp(g_fx.dir) == NULL || firc_loop_create(&g_fx.loop) != FIRC_OK) {
+    if (tmpdirs_make(g_fx.dir) == NULL || firc_loop_create(&g_fx.loop) != FIRC_OK) {
         abort();
     }
 #define AT(f, name) snprintf(g_fx.f, sizeof g_fx.f, "%s/" name, g_fx.dir)
@@ -74,13 +75,9 @@ static void teardown(void *ud)
     (void)ud;
     firc_speedtest_free(g_fx.st);
     firc_loop_destroy(g_fx.loop);
-    const char *files[] = {g_fx.tv_argv, g_fx.tv_pid, g_fx.tv_in, g_fx.ip_argv, g_fx.ip_pids};
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        unlink(files[i]);
-    }
-    rmdir(g_fx.dir);
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
+    tmpdirs_sweep();
 }
 
 typedef bool (*pred_fn)(void);

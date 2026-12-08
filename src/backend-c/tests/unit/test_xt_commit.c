@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -426,7 +427,7 @@ static void at_unlock(void *ud) {
 /* Catches: the refused blob written while the xtables lock is held, stretching the window other writers wait on. */
 TEST a_refused_blob_is_dumped_after_the_lock_is_released(void) {
     char dir[] = "/tmp/firc-xt-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char path[128];
     snprintf(path, sizeof(path), "%s/refused-ipv4-nat.bin", dir);
     firc_fake_xt_t *f = fake_with("firmware", FIRC_IPT_PROTO_IPV4);
@@ -444,8 +445,6 @@ TEST a_refused_blob_is_dumped_after_the_lock_is_released(void) {
     ASSERT_EQ_FMT(1, seen.calls, "%d");
     ASSERT_FALSE(seen.dumped_before);
     ASSERT_EQ(0, stat(path, &st));
-    unlink(path);
-    rmdir(dir);
     firc_test_stage_free(s);
     firc_xt_free(xt);
     firc_fake_xt_free(f);
@@ -557,7 +556,7 @@ TEST a_revision_the_kernel_does_not_support_is_missing(void) {
 /* Catches: the refused blob written without a dump dir (run dir litter) or never written with one. */
 TEST a_refused_blob_is_kept_only_with_a_dump_dir(void) {
     char dir[] = "/tmp/firc-xt-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char path[128];
     snprintf(path, sizeof(path), "%s/refused-ipv4-nat.bin", dir);
     firc_fake_xt_t *f = fake_with("firmware", FIRC_IPT_PROTO_IPV4);
@@ -575,8 +574,6 @@ TEST a_refused_blob_is_kept_only_with_a_dump_dir(void) {
     free(log_stop());
     ASSERT_EQ(0, stat(path, &st));
     ASSERT_EQ_FMT((long)(96 + 5712), (long)st.st_size, "%ld");
-    unlink(path);
-    rmdir(dir);
     firc_test_stage_free(s);
     firc_xt_free(xt);
     firc_fake_xt_free(f);
@@ -586,7 +583,7 @@ TEST a_refused_blob_is_kept_only_with_a_dump_dir(void) {
 /* Catches: the dump tied to an output floor again, so a router run by the init script (floor error) keeps none. */
 TEST a_refused_blob_is_kept_at_the_init_scripts_floor(void) {
     char dir[] = "/tmp/firc-xt-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char path[128];
     snprintf(path, sizeof(path), "%s/refused-ipv4-nat.bin", dir);
     firc_fake_xt_t *f = fake_with("firmware", FIRC_IPT_PROTO_IPV4);
@@ -600,8 +597,6 @@ TEST a_refused_blob_is_kept_at_the_init_scripts_floor(void) {
     free(log_stop());
     struct stat st;
     ASSERT_EQ(0, stat(path, &st));
-    unlink(path);
-    rmdir(dir);
     firc_test_stage_free(s);
     firc_xt_free(xt);
     firc_fake_xt_free(f);
@@ -1466,6 +1461,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_staging_is_written_as_iptables_restore_wrote_it);
     RUN_TEST(an_unchanged_table_is_read_but_not_written);
     RUN_TEST(counters_of_carried_entries_survive_a_write);

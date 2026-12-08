@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -325,7 +326,7 @@ static bool daemon_up_with(daemon_t *d, const char *api, const char *prefix, con
     memset(d, 0, sizeof *d);
     g_d = d;
     snprintf(d->dir, sizeof d->dir, "/tmp/firc_update_api_XXXXXX");
-    if (mkdtemp(d->dir) == NULL) { return false; }
+    if (tmpdirs_make(d->dir) == NULL) { return false; }
     snprintf(d->sock, sizeof d->sock, "%s/api.sock", d->dir);
     snprintf(d->udir, sizeof d->udir, "%s/update", d->dir);
     snprintf(d->hold, sizeof d->hold, "%s/hold", d->dir);
@@ -399,12 +400,6 @@ static void clear_update_dir(daemon_t *d) {
         }
         closedir(dir);
     }
-    rmdir(d->udir);
-    unlink(d->hold);
-    unlink(d->script);
-    char ran[128];
-    snprintf(ran, sizeof ran, "%s/restarted", d->dir);
-    unlink(ran);
     unsetenv("FAKE_OPKG_HOLD");
     unsetenv("FAKE_OPKG_RC");
 }
@@ -413,7 +408,7 @@ static bool daemon_up_without_checker(daemon_t *d) {
     memset(d, 0, sizeof *d);
     g_d = d;
     snprintf(d->dir, sizeof d->dir, "/tmp/firc_update_api_XXXXXX");
-    if (mkdtemp(d->dir) == NULL) { return false; }
+    if (tmpdirs_make(d->dir) == NULL) { return false; }
     snprintf(d->sock, sizeof d->sock, "%s/api.sock", d->dir);
     if (firc_loop_create(&d->loop) != FIRC_OK || firc_httpd_create(d->loop, &d->http) != FIRC_OK) { return false; }
     firc_update_register_routes(d->http, &d->ctx);
@@ -437,8 +432,6 @@ static void daemon_down(daemon_t *d) {
     if (d->loop != NULL) { firc_loop_destroy(d->loop); }
     d->loop = NULL;
     clear_update_dir(d);
-    unlink(d->sock);
-    rmdir(d->dir);
     g_d = NULL;
 }
 
@@ -525,6 +518,7 @@ static void teardown(void *ud) {
     if (g_d != NULL) { daemon_down(g_d); }
     stub_stop();
     set_holds(false, false);
+    tmpdirs_sweep();
 }
 
 /* Catches revision or target hard-coded, or canInstall true without a target. */

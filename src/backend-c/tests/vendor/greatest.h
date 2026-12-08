@@ -296,6 +296,18 @@ struct greatest_report_t {
  * Initialized by GREATEST_MAIN_DEFS(). */
 extern greatest_run_info greatest_info;
 
+static inline const char *greatest_keep_msg(const char *msg) {
+    static char kept[1024];
+    if (msg == NULL) { return NULL; }
+    size_t n = 0;
+    while (msg[n] != '\0' && n < sizeof kept - 1) {
+        kept[n] = msg[n];
+        n++;
+    }
+    kept[n] = '\0';
+    return kept;
+}
+
 /* Type for ASSERT_ENUM_EQ's ENUM_STR argument. */
 typedef const char *greatest_enum_str_fun(int value);
 
@@ -598,7 +610,7 @@ typedef enum greatest_test_res {
 /* Pass. */
 #define GREATEST_PASSm(MSG)                                             \
     do {                                                                \
-        greatest_info.msg = MSG;                                        \
+        greatest_info.msg = greatest_keep_msg(MSG);                     \
         return GREATEST_TEST_RES_PASS;                                  \
     } while (0)
 
@@ -607,7 +619,7 @@ typedef enum greatest_test_res {
     do {                                                                \
         greatest_info.fail_file = __FILE__;                             \
         greatest_info.fail_line = __LINE__;                             \
-        greatest_info.msg = MSG;                                        \
+        greatest_info.msg = greatest_keep_msg(MSG);                     \
         if (GREATEST_ABORT_ON_FAIL()) { abort(); }                      \
         return GREATEST_TEST_RES_FAIL;                                  \
     } while (0)
@@ -619,7 +631,7 @@ typedef enum greatest_test_res {
     do {                                                                \
         greatest_info.fail_file = __FILE__;                             \
         greatest_info.fail_line = __LINE__;                             \
-        greatest_info.msg = MSG;                                        \
+        greatest_info.msg = greatest_keep_msg(MSG);                     \
         longjmp(greatest_info.jump_dest, GREATEST_TEST_RES_FAIL);       \
     } while (0)
 #endif
@@ -627,7 +639,7 @@ typedef enum greatest_test_res {
 /* Skip the current test. */
 #define GREATEST_SKIPm(MSG)                                             \
     do {                                                                \
-        greatest_info.msg = MSG;                                        \
+        greatest_info.msg = greatest_keep_msg(MSG);                     \
         return GREATEST_TEST_RES_SKIP;                                  \
     } while (0)
 

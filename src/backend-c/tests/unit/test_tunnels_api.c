@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "test_ids.h"
 
 #include <arpa/inet.h>
@@ -219,7 +220,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
 {
     hx_t *h = calloc(1, sizeof *h);
     snprintf(h->dir, sizeof h->dir, "/tmp/firc_tunapi_XXXXXX");
-    if (mkdtemp(h->dir) == NULL) {
+    if (tmpdirs_make(h->dir) == NULL) {
         return NULL;
     }
     snprintf(h->path, sizeof h->path, "%s/tunnels.yaml", h->dir);
@@ -307,10 +308,6 @@ static void hx_stop(hx_t *h)
     firc_loop_destroy(h->loop);
     firc_rtnl_close(h->rtnl);
     fake_rtnl_stop(h->kernel);
-    char cmd[128];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", h->dir);
-    if (system(cmd) != 0) {
-    }
     free(h);
     g_hx = NULL;
     while (waitpid(-1, NULL, WNOHANG) > 0) {
@@ -335,10 +332,6 @@ static void teardown(void *ud)
     unsetenv("FAKE_STDIN_DIR");
     g_sub_body = SUB_BODY;
     if (g_wake_dir[0] != 0) {
-        char cmd[128];
-        snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_wake_dir);
-        if (system(cmd) != 0) {
-        }
         g_wake_dir[0] = 0;
     }
     setenv("FAKE_MODE", "ok", 1);
@@ -348,6 +341,7 @@ static void teardown(void *ud)
         close(g_rt.p[1]);
         g_rt.open = false;
     }
+    tmpdirs_sweep();
 }
 
 static int connect_api(void)
@@ -1030,7 +1024,7 @@ static bool wake_of_line(const char *path, const char *host)
 TEST a_saved_probe_wakes_the_child_with_the_answered_links(void)
 {
     snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunwake_XXXXXX");
-    ASSERT(mkdtemp(g_wake_dir) != NULL);
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
     const char *dir = g_wake_dir;
     setenv("FAKE_STDIN_DIR", dir, 1);
     ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"
@@ -1693,7 +1687,7 @@ TEST desync_snapshot_409_nodes_tunnel(void)
 TEST clear_route_204_sends_clear(void)
 {
     snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunwake_XXXXXX");
-    ASSERT(mkdtemp(g_wake_dir) != NULL);
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
     setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
     start_live_desync();
     ASSERT(hx_start(DSY_LIVE, 0) != NULL);

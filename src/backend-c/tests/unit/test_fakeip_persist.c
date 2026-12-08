@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #define TNOW INT64_C(1000)
 
@@ -544,7 +545,7 @@ TEST a_names_two_mappings_survive_a_restart_with_their_reals(void) {
 TEST the_file_is_replaced_not_overwritten(void) {
     if (geteuid() == 0) { SKIPm("root can write a read-only file"); }
     char dir[] = "/tmp/firc-pool-dir-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char path[128];
     snprintf(path, sizeof(path), "%s/pool.state", dir);
     FILE *old = fopen(path, "w");
@@ -563,8 +564,6 @@ TEST the_file_is_replaced_not_overwritten(void) {
     struct stat st;
     ASSERT_EQ(0, stat(path, &st));
     ASSERT_EQ_FMTm("every name the LAN resolved: the owner's eyes only", 0600u, (unsigned)(st.st_mode & 0777), "%o");
-    unlink(path);
-    rmdir(dir);
     firc_fakeip_free(f);
     firc_fakeip_free(g);
     PASS();
@@ -1007,7 +1006,7 @@ TEST a_distrusted_pool_never_walks_an_address_twice(void) {
 /* Catches: a pool state that cannot be saved said below ERROR, said at every save, or its next good save not said. */
 TEST a_state_that_cannot_be_saved_is_an_error_until_a_save_works(void) {
     char dir[] = "/tmp/firc-pool-err-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char target[600], inner[700];
     snprintf(target, sizeof(target), "%s/pool.state", dir);
     snprintf(inner, sizeof(inner), "%s/keep", target);
@@ -1030,8 +1029,6 @@ TEST a_state_that_cannot_be_saved_is_an_error_until_a_save_works(void) {
     firc_event_t ev[8];
     uint64_t next = 0, dropped = 0;
     size_t n = firc_event_read(0, ev, 8, &next, &dropped);
-    unlink(target);
-    rmdir(dir);
     firc_fakeip_free(f);
     ASSERT_EQ_FMT((size_t)3, n, "%zu");
     ASSERT_EQ(FIRC_LOG_ERROR, ev[0].u.log.level);
@@ -1045,7 +1042,7 @@ TEST a_state_that_cannot_be_saved_is_an_error_until_a_save_works(void) {
 /* Catches: a save whose rename failed clearing the dirty flag. */
 TEST a_save_that_fails_after_writing_leaves_the_pool_dirty(void) {
     char dir[] = "/tmp/firc-pool-dir-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char target[600], inner[700];
     snprintf(target, sizeof(target), "%s/pool.state", dir);
     snprintf(inner, sizeof(inner), "%s/keep", target);
@@ -1058,12 +1055,6 @@ TEST a_save_that_fails_after_writing_leaves_the_pool_dirty(void) {
     ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.example.com", "g1", 1000, &a4, NULL));
     ASSERT(firc_fakeip_save_file(f, target, false) != FIRC_OK);
     ASSERTm("nothing reached the disk, so the pool still wants saving", firc_fakeip_dirty_since_save(f));
-    unlink(inner);
-    rmdir(target);
-    char tmp[700];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", target);
-    unlink(tmp);
-    rmdir(dir);
     firc_fakeip_free(f);
     PASS();
 }
@@ -1333,7 +1324,7 @@ TEST a_refused_park_or_qchunk_line_makes_the_file_not_exact(void) {
 /* Catches: the file save and load not round-tripping, or a missing file not reported as NOENT. */
 TEST the_file_round_trip_and_a_missing_file(void) {
     char path[] = "/tmp/firc-pool-XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     ASSERT(fd >= 0);
     close(fd);
     firc_fakeip_t *f = fresh(64);
@@ -1577,6 +1568,7 @@ TEST usage_survives_a_reload(void) {
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_restored_name_keeps_its_addresses_group_and_reals);
     RUN_TEST(new_names_after_a_restart_avoid_restored_and_recently_freed_addresses);
     RUN_TEST(a_file_from_another_geometry_is_refused);

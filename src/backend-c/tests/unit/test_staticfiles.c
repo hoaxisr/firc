@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -135,7 +136,7 @@ static int do_get(const char *path, char *resp, size_t cap) {
 
 static char *make_skin_fixture(void) {
     char *dir = strdup(g_skin_fixture_dir);
-    if (!mkdtemp(dir)) { return NULL; }
+    if (!tmpdirs_make(dir)) { return NULL; }
     char path[512];
     snprintf(path, sizeof(path), "%s/default", dir);
     mkdir(path, 0755);
@@ -235,7 +236,7 @@ TEST missing_file_is_404_json(void) {
 
 TEST missing_skin_at_root_is_html_placeholder(void) {
     char dir[] = "/tmp/firc_staticfiles_empty_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     harness_t *h = harness_start(dir);
     ASSERT(h != NULL);
     char resp[4096];
@@ -281,6 +282,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(serves_index_at_root);
     RUN_TEST(serves_file_by_extension_content_type);
     RUN_TEST(serves_index_for_subdirectory);

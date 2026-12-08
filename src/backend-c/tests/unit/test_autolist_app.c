@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <cjson/cJSON.h>
@@ -1635,25 +1636,6 @@ static char *saved_groups(const char *dir) {
     return at;
 }
 
-static void remove_tree(const char *path) {
-    struct stat sb;
-    if (lstat(path, &sb) != 0) { return; }
-    if (S_ISDIR(sb.st_mode)) {
-        DIR *d = opendir(path);
-        struct dirent *e;
-        while (d != NULL && (e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) { continue; }
-            char sub[1024];
-            snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
-            remove_tree(sub);
-        }
-        if (d != NULL) { closedir(d); }
-        rmdir(path);
-        return;
-    }
-    unlink(path);
-}
-
 static enum greatest_test_res short_after_domain_listing_in(const char *dir) {
     char conf[512];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
@@ -1688,11 +1670,8 @@ static enum greatest_test_res short_after_domain_listing_in(const char *dir) {
 
 TEST short_after_domain_listing_keeps_rule(void) {
     char dir[] = "/tmp/firc_al_app_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     enum greatest_test_res res = short_after_domain_listing_in(dir);
-    remove_tree(dir);
-    struct stat sb;
-    ASSERTm("the temporary directory is gone", lstat(dir, &sb) != 0);
     return res;
 }
 
@@ -2678,6 +2657,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(candidates_mode_adds_nothing);
     RUN_TEST(add_mode_adds_through_the_helper);
     RUN_TEST(candidate_add_route_adds_once);

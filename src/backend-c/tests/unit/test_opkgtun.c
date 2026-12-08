@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -337,7 +338,7 @@ static fake_t *fake_new(void)
     pthread_mutex_init(&f->mu, NULL);
     f->limit_ms = 200000;
     snprintf(f->dir, sizeof f->dir, "/tmp/firc_opkg_XXXXXX");
-    if (mkdtemp(f->dir) == NULL) { abort(); }
+    if (tmpdirs_make(f->dir) == NULL) { abort(); }
     snprintf(f->path, sizeof f->path, "%s/opkgtun", f->dir);
     return f;
 }
@@ -407,10 +408,6 @@ static void fake_end(fake_t *f)
     free_answers(f->posts, f->n_posts);
     free_answers(f->ns, f->n_ns);
     free_answers(f->routes, f->n_routes);
-    char cmd[96];
-    snprintf(cmd, sizeof cmd, "rm -rf %s", f->dir);
-    int rc = system(cmd);
-    (void)rc;
     pthread_mutex_destroy(&f->mu);
     free(f);
 }
@@ -1728,7 +1725,7 @@ TEST a_half_made_record_is_claimed_when_wanted(void)
 TEST the_sweep_warns_about_a_half_made_record_and_keeps_it(void)
 {
     char logpath[] = "/tmp/firc_opkg_log_XXXXXX";
-    int fd = mkstemp(logpath);
+    int fd = tmpdirs_mkstemp(logpath);
     ASSERT(fd >= 0);
     firc_log_set_output_floor(FIRC_LOG_WARN);
     firc_log_set_fd(fd);
@@ -1744,7 +1741,6 @@ TEST the_sweep_warns_about_a_half_made_record_and_keeps_it(void)
     char text[4096] = "";
     ssize_t n = pread(fd, text, sizeof text - 1, 0);
     close(fd);
-    unlink(logpath);
     text[n > 0 ? n : 0] = '\0';
     ASSERT(settled);
     static const char *const want[] = {"L", NULL};
@@ -2009,7 +2005,7 @@ TEST a_failed_thread_start_leaves_the_callers_flag(void)
 TEST a_refused_name_server_removal_is_warned(void)
 {
     char logpath[] = "/tmp/firc_opkg_log_XXXXXX";
-    int fd = mkstemp(logpath);
+    int fd = tmpdirs_mkstemp(logpath);
     ASSERT(fd >= 0);
     firc_log_set_output_floor(FIRC_LOG_WARN);
     firc_log_set_fd(fd);
@@ -2028,7 +2024,6 @@ TEST a_refused_name_server_removal_is_warned(void)
     char text[4096] = "";
     ssize_t n = pread(fd, text, sizeof text - 1, 0);
     close(fd);
-    unlink(logpath);
     text[n > 0 ? n : 0] = '\0';
     ASSERT(settled);
     ASSERT_EQ(1, count(f, DELETE3));
@@ -2199,7 +2194,7 @@ TEST a_description_the_router_rewrites_is_sent_once(void)
 static int sweep_waits_said(const char *intent)
 {
     char logpath[] = "/tmp/firc_opkg_log_XXXXXX";
-    int fd = mkstemp(logpath);
+    int fd = tmpdirs_mkstemp(logpath);
     if (fd < 0) { return -1; }
     firc_log_set_output_floor(FIRC_LOG_WARN);
     firc_log_set_fd(fd);
@@ -2218,7 +2213,6 @@ static int sweep_waits_said(const char *intent)
     char text[4096] = "";
     ssize_t n = pread(fd, text, sizeof text - 1, 0);
     close(fd);
-    unlink(logpath);
     text[n > 0 ? n : 0] = '\0';
     if (!settled || lists != 4) { return -1; }
     int said = 0;
@@ -3135,6 +3129,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     firc_log_set_output_floor(FIRC_LOG_ERROR);
     firc_opkgtun_reach_for_test(true);
     RUN_TEST(classify_reads_the_captures);

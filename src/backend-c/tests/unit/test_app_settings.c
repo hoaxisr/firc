@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,7 +124,7 @@ TEST a_put_writes_firc_conf_and_not_groups_yaml(void) {
     rig_t r;
     ASSERT(rig_up(&r));
     char dir[] = "/tmp/firc_app_settings_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[128], groups[128];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
@@ -140,8 +141,6 @@ TEST a_put_writes_firc_conf_and_not_groups_yaml(void) {
     ASSERT_FALSE(strstr(text, "groups:") != NULL);
     ASSERTm("groups.yaml is not written", access(groups, F_OK) != 0);
     free(text);
-    unlink(conf);
-    rmdir(dir);
     rig_down(&r);
     PASS();
 }
@@ -174,7 +173,7 @@ TEST a_put_that_changes_nothing_writes_nothing(void) {
     rig_t r;
     ASSERT(rig_up(&r));
     char dir[] = "/tmp/firc_app_settings_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[128];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     firc_app_config_t next;
@@ -185,7 +184,6 @@ TEST a_put_that_changes_nothing_writes_nothing(void) {
     firc_app_config_clear(&next);
     ASSERT(access(conf, F_OK) != 0);
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) { ASSERT_FALSE(applied[i]); }
-    rmdir(dir);
     rig_down(&r);
     PASS();
 }
@@ -243,7 +241,7 @@ TEST save_config_writes_the_saved_settings(void) {
     rig_t r;
     ASSERT(rig_up(&r));
     char dir[] = "/tmp/firc_app_settings_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[128], groups[128];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
@@ -257,9 +255,6 @@ TEST save_config_writes_the_saved_settings(void) {
     ASSERT(text != NULL);
     ASSERT(strstr(text, "maxNames: 4096\n") != NULL);
     free(text);
-    unlink(conf);
-    unlink(groups);
-    rmdir(dir);
     rig_down(&r);
     PASS();
 }
@@ -430,6 +425,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_put_applies_the_live_settings_and_holds_the_rest);
     RUN_TEST(turning_the_update_check_on_reaches_the_running_copy);
     RUN_TEST(a_put_writes_firc_conf_and_not_groups_yaml);

@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -12,7 +13,7 @@
 static bool read_log_after_netfilter_load(const char *const *files, size_t n, char *log, size_t cap, size_t *loaded) {
     char dir[64];
     snprintf(dir, sizeof(dir), "/tmp/firc-kmod-XXXXXX");
-    if (mkdtemp(dir) == NULL) { return false; }
+    if (tmpdirs_make(dir) == NULL) { return false; }
     for (size_t i = 0; i < n; i++) {
         char path[128];
         snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
@@ -34,13 +35,6 @@ static bool read_log_after_netfilter_load(const char *const *files, size_t n, ch
     size_t got = fread(log, 1, cap - 1, f);
     log[got] = '\0';
     fclose(f);
-    unlink(logpath);
-    for (size_t i = 0; i < n; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
-        unlink(path);
-    }
-    rmdir(dir);
     return true;
 }
 
@@ -86,6 +80,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(the_netfilter_loader_tries_multiport_and_addrtype);
     RUN_TEST(a_module_without_a_file_is_not_mentioned);
     RUN_TEST(the_netfilter_loader_tries_the_set_modules_in_order);

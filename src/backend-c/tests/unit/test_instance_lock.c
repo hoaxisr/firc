@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -11,16 +12,8 @@
 
 static void temp_path(char *buf, size_t n) {
     char dir[] = "/tmp/firc-lock-XXXXXX";
-    if (mkdtemp(dir) == NULL) { abort(); }
+    if (tmpdirs_make(dir) == NULL) { abort(); }
     snprintf(buf, n, "%s/fircd.lock", dir);
-}
-
-static void drop(const char *path) {
-    char dir[256];
-    snprintf(dir, sizeof(dir), "%s", path);
-    *strrchr(dir, '/') = '\0';
-    unlink(path);
-    rmdir(dir);
 }
 
 TEST a_second_holder_is_refused_until_the_first_lets_go(void) {
@@ -34,7 +27,6 @@ TEST a_second_holder_is_refused_until_the_first_lets_go(void) {
     firc_instance_unlock(first);
     ASSERT_EQ(FIRC_OK, firc_instance_lock(path, &second));
     firc_instance_unlock(second);
-    drop(path);
     PASS();
 }
 
@@ -63,7 +55,6 @@ TEST another_process_is_refused_while_this_one_holds_it(void) {
     }
     ASSERT_EQ(pid, waitpid(pid, &status, 0));
     ASSERT_EQ_FMTm("released: the child takes it", 5, WEXITSTATUS(status), "%d");
-    drop(path);
     PASS();
 }
 
@@ -88,7 +79,6 @@ TEST a_lock_file_that_cannot_be_opened_for_writing_is_taken_read_only(void) {
     firc_instance_unlock(first);
     chmod(dir, 0700);
     chmod(path, 0600);
-    drop(path);
     PASS();
 }
 
@@ -103,6 +93,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(a_second_holder_is_refused_until_the_first_lets_go);
     RUN_TEST(another_process_is_refused_while_this_one_holds_it);
     RUN_TEST(a_lock_file_that_cannot_be_opened_for_writing_is_taken_read_only);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier): pipe2() */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -98,7 +99,7 @@ static int64_t now_ms(void)
 static void env_setup(const char *mode)
 {
     snprintf(g_dir, sizeof g_dir, "/tmp/firc_tunsup_XXXXXX");
-    if (mkdtemp(g_dir) == NULL) {
+    if (tmpdirs_make(g_dir) == NULL) {
         abort();
     }
     snprintf(g_argv, sizeof g_argv, "%s/argv", g_dir);
@@ -136,12 +137,6 @@ static void env_teardown(void)
     if (g_dir[0] == 0) {
         return;
     }
-    unlink(g_fds);
-    unlink(g_argv);
-    unlink(g_stdin);
-    unlink(g_starts);
-    unlink(g_log);
-    rmdir(g_dir);
     g_dir[0] = 0;
 }
 
@@ -425,6 +420,7 @@ static void teardown(void *ud)
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
     env_teardown();
+    tmpdirs_sweep();
 }
 
 static void log_to_file(void)
@@ -4904,8 +4900,6 @@ TEST real_tunvless_runs_a_desync_slot(void)
     rec_close(&r);
     ASSERT(no_children());
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
-    snprintf(cmd, sizeof cmd, "rm -rf %s", cache);
-    ASSERT_EQ(0, system(cmd));
     env_teardown();
     PASS();
 }

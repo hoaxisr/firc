@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #define TNOW INT64_C(1000)
 #include "test_ids.h"
@@ -1520,9 +1521,11 @@ static bool g_ll_open = false;
 
 static void close_open_list_app(void *unused) {
     (void)unused;
-    if (!g_ll_open) { return; }
-    g_ll_open = false;
-    locked_app_down(&g_ll);
+    if (g_ll_open) {
+        g_ll_open = false;
+        locked_app_down(&g_ll);
+    }
+    tmpdirs_sweep();
 }
 
 /* A running list group holding `specs` (text, type pairs), once the passes its add asked for settle. */
@@ -2981,7 +2984,7 @@ TEST save_config_round_trips(void) {
     firc_app_add_group(app, make_group("saved-group", false));
 
     char dir[] = "/tmp/firc_app_test_config_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[256], groups[256];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
@@ -3008,8 +3011,6 @@ TEST save_config_round_trips(void) {
     ASSERT_EQ(FIRC_OK, firc_config_load_file(&after, groups));
     ASSERT_EQ_FMTm("and both groups are in the groups file", 2u, (unsigned)after.n_groups, "%u");
 
-    unlink(groups);
-    rmdir(dir);
     firc_config_clear(&after);
     firc_config_clear(&reloaded);
     firc_app_destroy(app);
@@ -4095,7 +4096,7 @@ TEST a_save_whose_second_group_fails_keeps_all_three(void) {
     ASSERT_STR_EQ("live", live_reason(&l, 3));
 
     char dir[] = "/tmp/firc-save-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[64], groups[64];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
@@ -4109,9 +4110,6 @@ TEST a_save_whose_second_group_fails_keeps_all_three(void) {
     ASSERTm("group 1 saved", strstr(body, "01010101") != NULL);
     ASSERTm("group 2 saved, although it did not come up", strstr(body, "02020202") != NULL);
     ASSERTm("group 3 saved", strstr(body, "03030303") != NULL);
-    unlink(groups);
-    unlink(conf);
-    rmdir(dir);
     locked_app_down(&l);
     PASS();
 }
@@ -12504,7 +12502,8 @@ typedef struct {
 static bool retry_spacing_done(void *ud) {
     spacing_t *s = ud;
     set_retry_log_t *g = &g_set_retry_log;
-    if (!s->edited && g->n == 8 && !firc_app_set_retry_armed_for_test(s->l->app) && set_has(s->l, 1, 3)) {
+    if (!s->edited && g->n == 8 && !firc_app_set_retry_armed_for_test(s->l->app) &&
+        firc_app_set_retry_backoff_for_test(s->l->app) == 0 && set_has(s->l, 1, 3)) {
         s->edited = true;
         fake_setnl_fail_add_at(s->l->setk, 1, ENOMEM);
         (void)add_subnet(s->l, 1, "10.4.0.0/16");

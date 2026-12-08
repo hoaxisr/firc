@@ -1751,6 +1751,8 @@ static bool retry_due(const firc_app_t *app, firc_ruleset_t *rs, const char *ifa
 
 bool firc_app_set_retry_armed_for_test(const firc_app_t *app) { return app->set_retry_timer != 0; }
 
+uint32_t firc_app_set_retry_backoff_for_test(const firc_app_t *app) { return app->set_retry_ms; }
+
 bool firc_app_retry_timer_for_test(const firc_app_t *app, uint64_t *delay_ms) {
     if (delay_ms != NULL) { *delay_ms = app->retry_timer != 0 ? app->retry_timer_delay : 0; }
     return app->retry_timer != 0;

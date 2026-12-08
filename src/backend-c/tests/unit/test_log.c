@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <time.h>
 
@@ -310,14 +311,13 @@ TEST only_pipes_and_sockets_are_made_non_blocking(void)
     close(sv[0]);
     close(sv[1]);
     char path[] = "/tmp/firc-log-XXXXXX";
-    int fd = mkstemp(path);
+    int fd = tmpdirs_mkstemp(path);
     ASSERT(fd >= 0);
     firc_log_set_fd(fd);
     firc_log_nonblocking();
     ASSERT_FALSEm("a regular file is left alone", fcntl(fd, F_GETFL) & O_NONBLOCK);
     firc_log_set_fd(STDOUT_FILENO);
     close(fd);
-    unlink(path);
     PASS();
 }
 
@@ -349,6 +349,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(the_journal_records_every_level);
     RUN_TEST(a_line_from_a_tunnel_carries_its_device);
     RUN_TEST(the_ring_keeps_what_the_daemon_said);

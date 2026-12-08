@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "fake_conntrack.h"
 #include "fake_iptables.h"
 #include "fake_rtnl.h"
@@ -2647,6 +2648,7 @@ TEST a_save_that_cannot_be_written_answers_500(void) {
 static void stop_live_harness(void *ud) {
     (void)ud;
     if (live_harness != NULL) { harness_stop(live_harness); }
+    tmpdirs_sweep();
 }
 
 TEST the_api_takes_and_answers_an_interface_list(void) {
@@ -3054,7 +3056,7 @@ TEST a_failed_sync_puts_the_old_rules_back_everywhere(void) {
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, made_rule("subnet", "10.2.0.0/16")));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, made_rule("domain", "new.example")));
     char dir[] = "/tmp/firc-hr-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[64], yaml[80];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
@@ -3069,7 +3071,6 @@ TEST a_failed_sync_puts_the_old_rules_back_everywhere(void) {
     ASSERT(name_matched(h, "old.example"));
     ASSERT_FALSE(name_matched(h, "new.example"));
     ASSERT_FALSE(file_exists(yaml));
-    rmdir(dir);
     harness_stop(h);
     PASS();
 }
@@ -3088,7 +3089,7 @@ TEST a_good_sync_takes_the_new_rules_and_saves(void) {
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, kept));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, added));
     char dir[] = "/tmp/firc-hr-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[64], yaml[80];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
@@ -3102,8 +3103,6 @@ TEST a_good_sync_takes_the_new_rules_and_saves(void) {
     ASSERT(name_matched(h, "new.example"));
     ASSERT(name_matched(h, "old.example"));
     ASSERT(file_exists(yaml));
-    unlink(yaml);
-    rmdir(dir);
     harness_stop(h);
     PASS();
 }
@@ -3402,7 +3401,7 @@ TEST the_icon_route_saves_when_asked(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     char dir[] = "/tmp/firc-icon-XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    ASSERT(tmpdirs_make(dir) != NULL);
     char conf[64], yaml[80];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
@@ -3430,8 +3429,6 @@ TEST the_icon_route_saves_when_asked(void) {
     fclose(f);
     ASSERTm(buf, strstr(buf, "icon:") == NULL);
     h->ctx.config_path = NULL;
-    unlink(yaml);
-    rmdir(dir);
     harness_stop(h);
     PASS();
 }

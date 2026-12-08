@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -52,15 +53,7 @@ static char g_dir[64];
 static bool make_dir(void)
 {
     snprintf(g_dir, sizeof g_dir, "/tmp/firc_rid_XXXXXX");
-    return mkdtemp(g_dir) != NULL;
-}
-
-static void remove_dir(void)
-{
-    char cmd[160];
-    snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s'; rm -rf '%s'", g_dir, g_dir);
-    if (system(cmd) != 0) {
-    }
+    return tmpdirs_make(g_dir) != NULL;
 }
 
 static bool is_id(const char *s)
@@ -117,7 +110,6 @@ TEST without_rci_the_stored_id_is_made_once(void)
     firc_router_id_t b = {0};
     firc_router_id_settle(&b, path, true);
     ASSERT_STR_EQ(a.hwid, b.hwid);
-    remove_dir();
     PASS();
 }
 
@@ -136,7 +128,6 @@ TEST the_first_serial_answer_is_stored(void)
     struct stat st;
     ASSERT_EQ(0, stat(path, &st));
     ASSERT_EQ_FMT(0600u, (unsigned)(st.st_mode & 0777), "%o");
-    remove_dir();
     PASS();
 }
 
@@ -153,7 +144,6 @@ TEST a_stored_id_wins_over_the_serial(void)
     ASSERT_STR_EQ("0123456789abcdef", id.hwid);
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("0123456789abcdef\n", text);
-    remove_dir();
     PASS();
 }
 
@@ -178,7 +168,6 @@ TEST a_file_without_an_id_is_replaced(void)
     char want[32];
     snprintf(want, sizeof want, "%s\n", id.hwid);
     ASSERT_STR_EQ(want, line);
-    remove_dir();
     PASS();
 }
 
@@ -196,7 +185,6 @@ TEST an_id_that_cannot_be_stored_still_names_this_run(void)
     firc_router_id_settle(&id, path, true);
     ASSERT(is_id(id.hwid));
     ASSERT_EQ(-1, access(path, F_OK));
-    remove_dir();
     PASS();
 }
 
@@ -226,7 +214,6 @@ TEST a_serial_id_that_cannot_be_stored_is_used_and_said_once(void)
     ASSERT(at != NULL);
     ASSERT_EQ(NULL, strstr(at + 1, "not written"));
     ASSERT_EQ(NULL, strstr(text, "6e58d9776d738a31"));
-    remove_dir();
     PASS();
 }
 
@@ -463,7 +450,6 @@ TEST a_silent_rci_start_sends_no_id_until_the_retry_gives_up(void)
     read_file(path, text, sizeof text);
     snprintf(want, sizeof want, "%s\n", id.hwid);
     ASSERT_STR_EQ(want, text);
-    remove_dir();
     PASS();
 }
 
@@ -487,7 +473,6 @@ TEST a_late_rci_answer_after_a_silent_start_stores_the_serial(void)
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("ca4eb400f26f6aeb\n", text);
     ASSERT_FALSE(firc_router_id_next(&r, path, &id));
-    remove_dir();
     PASS();
 }
 
@@ -510,7 +495,6 @@ TEST a_stored_id_is_sent_at_once_and_kept_over_a_late_serial(void)
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("0123456789abcdef\n", text);
     ASSERT_EQ(0, atomic_load(&b.defaults));
-    remove_dir();
     PASS();
 }
 
@@ -538,7 +522,6 @@ TEST the_start_asks_the_version_and_the_retry_brings_the_serial(void)
     ASSERT_STR_EQ("Ultra (KN-1810)", id.model);
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("6e58d9776d738a31\n", text);
-    remove_dir();
     PASS();
 }
 
@@ -556,7 +539,6 @@ TEST with_a_stored_id_show_defaults_is_never_asked(void)
     ASSERT_EQ(1, atomic_load(&f.calls));
     ASSERT_STR_EQ("0123456789abcdef", id.hwid);
     ASSERT_STR_EQ("r", id.release);
-    remove_dir();
     PASS();
 }
 
@@ -576,7 +558,6 @@ TEST a_missing_field_stays_empty(void)
     ASSERT_STR_EQ("", id.model);
     ASSERT(is_id(id.hwid));
     ASSERT(strcmp(id.hwid, "6e58d9776d738a31") != 0);
-    remove_dir();
     PASS();
 }
 
@@ -590,7 +571,6 @@ TEST without_rci_the_start_has_its_id_at_once(void)
     ASSERT_EQ(NULL, firc_router_id_begin(NULL, NULL, 30, 2000, path, &id));
     ASSERT(is_id(id.hwid));
     ASSERT_EQ(0, access(path, F_OK));
-    remove_dir();
     PASS();
 }
 
@@ -634,7 +614,6 @@ TEST a_slow_show_defaults_still_gives_the_serial_without_holding_the_start(void)
     ASSERT_STR_EQ("ca4eb400f26f6aeb", id.hwid);
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("ca4eb400f26f6aeb\n", text);
-    remove_dir();
     PASS();
 }
 
@@ -689,7 +668,6 @@ TEST a_start_with_the_version_only_waits_for_the_serial(void)
     ASSERT_STR_EQ("ca4eb400f26f6aeb", id.hwid);
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("ca4eb400f26f6aeb\n", text);
-    remove_dir();
     PASS();
 }
 
@@ -714,7 +692,6 @@ TEST a_retry_round_with_the_version_only_keeps_asking(void)
     ASSERT_STR_EQ("Ultra (KN-1810)", id.model);
     read_file(path, text, sizeof text);
     ASSERT_STR_EQ("ca4eb400f26f6aeb\n", text);
-    remove_dir();
     PASS();
 }
 
@@ -740,7 +717,6 @@ TEST without_a_serial_until_the_give_up_a_random_id_is_stored(void)
     read_file(path, text, sizeof text);
     snprintf(want, sizeof want, "%s\n", id.hwid);
     ASSERT_STR_EQ(want, text);
-    remove_dir();
     PASS();
 }
 
@@ -749,6 +725,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(the_id_is_the_hash_of_the_serial);
     RUN_TEST(without_rci_the_stored_id_is_made_once);
     RUN_TEST(the_first_serial_answer_is_stored);

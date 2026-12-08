@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -201,7 +202,7 @@ static bool fx_up(fx_t *f)
     reset_server();
     firc_sub_fetch_set_setsockopt_for_test(record_sockopt);
     snprintf(f->dir, sizeof f->dir, "/tmp/firc_tunsubs_XXXXXX");
-    if (mkdtemp(f->dir) == NULL) {
+    if (tmpdirs_make(f->dir) == NULL) {
         return false;
     }
     snprintf(f->cache, sizeof f->cache, "%s/c/tunnels", f->dir);
@@ -222,13 +223,7 @@ static void fx_down(fx_t *f)
         f->loop = NULL;
     }
     firc_tunnels_free(&f->cfg);
-    if (f->dir[0] != 0) {
-        char cmd[128];
-        snprintf(cmd, sizeof cmd, "rm -rf '%s'", f->dir);
-        if (system(cmd) != 0) {
-        }
-        f->dir[0] = 0;
-    }
+    f->dir[0] = 0;
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     g_fx = NULL;
 }
@@ -242,6 +237,7 @@ static void teardown(void *ud)
     server_stop();
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     firc_log_set_fd(1);
+    tmpdirs_sweep();
 }
 
 static bool load(fx_t *f, const char *tunnels)

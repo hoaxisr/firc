@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -78,7 +79,7 @@ static void write_text(const char *path, const char *text) {
 static bool env_setup(env_t *e) {
     memset(e, 0, sizeof(*e));
     snprintf(e->base, sizeof(e->base), "/tmp/firc_handoff_XXXXXX");
-    if (mkdtemp(e->base) == NULL) { return false; }
+    if (tmpdirs_make(e->base) == NULL) { return false; }
     snprintf(e->dir, sizeof(e->dir), "%s/update", e->base);
     snprintf(e->ipk, sizeof(e->ipk), "%s/%s", e->dir, IPK);
     snprintf(e->marker, sizeof(e->marker), "%s/installing", e->dir);
@@ -114,26 +115,6 @@ static bool env_setup(env_t *e) {
 }
 
 static void env_teardown(const env_t *e) {
-    char path[160];
-    const char *names[] = {"result", "result.part", "installing", "opkg.log", IPK};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        snprintf(path, sizeof(path), "%s/%s", e->dir, names[i]);
-        unlink(path);
-    }
-    rmdir(e->dir);
-    unlink(e->log);
-    unlink(e->hold);
-    unlink(e->daemon);
-    unlink(e->logger_log);
-    unlink(e->date_hold);
-    unlink(e->date_reached);
-    const char *tools[] = {"sed", "cut", "date", "mv", "rm", "cat", "wc", "sleep"};
-    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
-        snprintf(path, sizeof(path), "%s/%s", e->bin, tools[i]);
-        unlink(path);
-    }
-    rmdir(e->bin);
-    rmdir(e->base);
     setenv("PATH", e->path, 1);
     unsetenv("FAKE_LOGGER_LOG");
     unsetenv("FAKE_OPKG_KILL_PARENT");
@@ -229,7 +210,6 @@ TEST the_installer_runs_under_the_given_shell(void) {
     ASSERT(read_text(e.result, text, sizeof(text)));
     ASSERT_EQ(0, strncmp(text, "0.3.0 0 ", 8));
     unsetenv("FAKE_SH_LOG");
-    unlink(log);
     env_teardown(&e);
     PASS();
 }
@@ -676,6 +656,7 @@ int main(int argc, char **argv) {
     const char *path = getenv("PATH");
     snprintf(g_path, sizeof(g_path), "%s", path != NULL ? path : "/usr/bin:/bin");
     GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(the_installer_runs_under_the_given_shell);
     RUN_TEST(the_result_carries_opkgs_exit_not_the_loggers);
     RUN_TEST(opkg_gets_install_and_the_package_only);

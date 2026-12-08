@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -303,6 +304,7 @@ static void teardown(void *ud) {
     if (g_fx != NULL) { fx_down(g_fx); }
     if (g_env != NULL) { env_down(g_env); }
     server_stop();
+    tmpdirs_sweep();
 }
 
 static bool check_once(fx_t *f) {
@@ -925,7 +927,7 @@ static void unset_fakes(void) {
 static bool env_up(ienv_t *e) {
     memset(e, 0, sizeof *e);
     snprintf(e->base, sizeof e->base, "/tmp/firc_update_XXXXXX");
-    if (mkdtemp(e->base) == NULL) { return false; }
+    if (tmpdirs_make(e->base) == NULL) { return false; }
     g_env = e;
     snprintf(e->dir, sizeof e->dir, "%s/update", e->base);
     snprintf(e->part, sizeof e->part, "%s/%s.part", e->dir, IPK_NAME);
@@ -960,11 +962,6 @@ static void env_down(ienv_t *e) {
         }
         sleep_ms(10);
     }
-    const char *paths[] = {e->part,  e->ipk, e->marker, e->result,  e->result_part,
-                           e->log,   e->hold, e->file,  e->old_ipk, e->old_part};
-    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) { unlink(paths[i]); }
-    rmdir(e->dir);
-    rmdir(e->base);
     setenv("PATH", g_path, 1);
     unsetenv("FAKE_OPKG_LOG");
     unset_fakes();

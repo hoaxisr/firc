@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 #include "test_ids.h"
 
 #include <arpa/inet.h>
@@ -411,8 +412,8 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
     firc_config_init_defaults(&h->cfg);
     if (firc_loop_create(&h->loop) != FIRC_OK) { return NULL; }
     if (with_config) {
-        snprintf(h->cfg_dir, sizeof(h->cfg_dir), "/tmp/firc-glists-api-%d", (int)getpid());
-        if (mkdir(h->cfg_dir, 0700) != 0 && errno != EEXIST) { return NULL; }
+        snprintf(h->cfg_dir, sizeof(h->cfg_dir), "/tmp/firc-glists-api-XXXXXX");
+        if (tmpdirs_make(h->cfg_dir) == NULL) { return NULL; }
         snprintf(h->cfg_path, sizeof(h->cfg_path), "%s/firc.conf", h->cfg_dir);
         snprintf(h->lists_dir, sizeof(h->lists_dir), "%s/lists", h->cfg_dir);
         if (mkdir(h->lists_dir, 0700) != 0 && errno != EEXIST) { return NULL; }
@@ -495,17 +496,6 @@ static void harness_stop(harness_t *h) {
 
     firc_app_destroy(h->app);
     firc_config_clear(&h->cfg);
-    if (h->cfg_dir[0] != '\0') {
-        char groups[160];
-        snprintf(groups, sizeof(groups), "%s/groups.yaml", h->cfg_dir);
-        unlink(groups);
-        unlink(h->cfg_path);
-        static const char *const none[1] = {NULL};
-        (void)firc_listcache_sweep(h->lists_dir, NULL, 0);
-        (void)firc_listcache_sweep(h->lists_dir, none, 0);
-        rmdir(h->lists_dir);
-        rmdir(h->cfg_dir);
-    }
     free(h);
 }
 
@@ -3994,6 +3984,7 @@ static void stop_live_harness(void *ud) {
     (void)ud;
     atomic_store(&g_gate_open, true);
     if (live_harness != NULL) { harness_stop(live_harness); }
+    tmpdirs_sweep();
 }
 
 GREATEST_MAIN_DEFS();

@@ -195,6 +195,7 @@ firc_err_t firc_app_move_group(firc_app_t *app, firc_id_t id, size_t to, bool bl
 bool firc_app_retry_groups(firc_app_t *app, const char *iface);
 bool firc_app_retry_timer_for_test(const firc_app_t *app, uint64_t *delay_ms); /* test seam */
 bool firc_app_set_retry_armed_for_test(const firc_app_t *app); /* test seam */
+uint32_t firc_app_set_retry_backoff_for_test(const firc_app_t *app);
 #define FIRC_APP_RETRY_MIN_MS 1000u
 #define FIRC_APP_RETRY_MAX_MS 60000u
 

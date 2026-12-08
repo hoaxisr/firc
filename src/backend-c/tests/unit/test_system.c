@@ -1,4 +1,5 @@
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <arpa/inet.h>
 #include <inttypes.h>
@@ -118,6 +119,7 @@ static void reset_stubs(void *ud) {
     g_kn_delay_ms = 0;
     atomic_store(&g_kn_calls, 0);
     if (g_harness != NULL) { harness_stop(g_harness); }
+    tmpdirs_sweep();
     firc_dnsstat_free(g_dnsstat);
     g_dnsstat = NULL;
     g_dnsstat_since = 0;
@@ -169,9 +171,8 @@ static harness_t *harness_start(bool with_config_path) {
     h->ctx.app = h->app;
     h->ctx.policies = g_policies;
     if (with_config_path) {
-        snprintf(h->config_path, sizeof(h->config_path), "/tmp/firc_system_test_XXXXXX");
-        int fd = mkstemp(h->config_path);
-        if (fd >= 0) { close(fd); }
+        char dir[] = "/tmp/firc_system_test_XXXXXX";
+        if (tmpdirs_make(dir) != NULL) { snprintf(h->config_path, sizeof(h->config_path), "%s/firc.conf", dir); }
         h->ctx.config_path = h->config_path;
         h->ctx.config_version = "0.1";
     }
@@ -199,7 +200,6 @@ static void harness_stop(harness_t *h) {
     firc_loop_destroy(h->loop);
     firc_app_destroy(h->app);
     firc_config_clear(&h->cfg);
-    if (h->config_path[0]) { unlink(h->config_path); }
     free(h);
 }
 

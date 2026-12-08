@@ -1,5 +1,6 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
+#include "tmpdirs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -44,7 +45,7 @@ static void setup(void *ud)
     (void)ud;
     memset(&g_fx, 0, sizeof g_fx);
     snprintf(g_fx.dir, sizeof g_fx.dir, "/tmp/firc_tunprobe_XXXXXX");
-    if (mkdtemp(g_fx.dir) == NULL) {
+    if (tmpdirs_make(g_fx.dir) == NULL) {
         abort();
     }
     snprintf(g_fx.argv, sizeof g_fx.argv, "%s/argv", g_fx.dir);
@@ -65,13 +66,9 @@ static void teardown(void *ud)
 {
     (void)ud;
     firc_loop_destroy(g_fx.loop);
-    unlink(g_fx.argv);
-    unlink(g_fx.in);
-    unlink(g_fx.starts);
-    unlink(g_fx.fds);
-    rmdir(g_fx.dir);
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
+    tmpdirs_sweep();
 }
 
 static void on_done(const firc_tunprobe_row_t *rows, size_t n, void *ud)
