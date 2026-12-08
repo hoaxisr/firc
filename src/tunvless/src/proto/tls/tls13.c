@@ -964,7 +964,7 @@ static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n)
      * skipped, not treated as errors: resumption is not supported, and failing on them would
      * kill connections soon after they open. */
     if (inner == 0x16) return 0;
-    if (inner == 0x15) return TLS13_ECLOSED;   /* alert */
+    if (inner == 0x15) return pt == 2 && rec[1] == 0 ? TLS13_ENOTIFY : TLS13_ECLOSED;   /* alert */
     if (inner != 0x17) return 0;
     if (pt == 0) return 0;                     /* empty record: legitimate Vision padding */
 

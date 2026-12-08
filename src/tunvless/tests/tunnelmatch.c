@@ -2581,12 +2581,13 @@ static size_t f_dgram_frame(const void *ctx, const void *sess, const unsigned ch
     memcpy(out + 2, p, n);
     return n + 2;
 }
+static int g_f_eclosed;
 static int f_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data, size_t *got) {
     struct fsess *s = sess;
     *got = 0;
     ssize_t r = recv(s->fd, buf, cap, MSG_DONTWAIT);
     if (r > 0) { *data = buf; *got = (size_t)r; return 0; }
-    return -1;
+    return g_f_eclosed && r == 0 ? TR_ECLOSED : -1;
 }
 static int f_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
                      dialer_emit_fn emit, void *arg) {
@@ -6030,6 +6031,31 @@ static void t_stack_abort(void) {
     check((fl & TCP_RST) && !conn_find(&k), "failed send to node: client gets RST, not silence");
 }
 
+static void t_stack_clean_close_then_rst(void) {
+    fake_new();
+    struct flow_key k = pm_key(50021, 0x0a0a0a0bu);
+    struct conn *c = pm_open(50021, 0x0a0a0a0bu);
+    if (!c) { check(0, "clean close then RST: fixture connection did not open"); return; }
+    g_lost = 0;
+    int s = pm_srv_of(c);
+    if (send(s, "abc", 3, 0) != 3) check(0, "clean close then RST: fixture server send failed");
+    shutdown(s, SHUT_WR);
+    pm_srv_rst(s);
+    g_f_eclosed = 1;
+    drain_conn(c, &g_tun);
+    g_f_eclosed = 0;
+    check(c->srv_closed && !c->aborted && g_lost == 0,
+          "clean close then RST: a stream the transport ended cleanly is closed, not cut");
+    pm_drain(NULL, NULL);
+    pm_send(50021, 0x0a0a0a0bu, 1001, c->our_seq, TCP_ACK, NULL, 0);
+    pm_sweep();
+    unsigned fl;
+    pm_drain(&fl, NULL);
+    check((fl & TCP_FIN) && !(fl & TCP_RST), "clean close then RST: the client gets FIN after the whole reply");
+    if ((c = conn_find(&k))) conn_drop(c);
+    dev_drain(NULL);
+}
+
 /* A fake dialer with a bounded queue (DC_ACK_PACED): the link is a SOCK_SEQPACKET pair, and its
  * other end g_hpeer is the "multiplexer", which the test drains by hand. The queue is small (16 KiB
  * send buffer, writable while at most a quarter full) so a few packets fill it. The test checks
@@ -7230,6 +7256,7 @@ static int stack_part(void) {
     g_lport = ntohs(sa.sin_port);
     dev_drain(NULL);
     t_stack_abort();
+    t_stack_clean_close_then_rst();
     t_bytes_tun();
     t_ack_paced();
     t6_tcp_flow();
@@ -10693,6 +10720,16 @@ static void t_mux_cut_rst(void) {
     k = pm_key(41152, SRV_IP);
     check(c && (fl & TCP_RST) && !(fl & TCP_FIN) && !conn_find(&k) && g_m_lost == 1,
           "  a refused stream: RST to the client, no lost");
+    g_m_read_rc = 0;
+    c = m_flow(41153);
+    g_m_read_rc = READ_CLOSED;
+    g_m_cut = 1;
+    g_m_wake_what = XW_READ;
+    loop_turn(&g_L, 0);
+    m_drain(&fl, NULL);
+    k = pm_key(41153, SRV_IP);
+    check(c && (fl & TCP_RST) && !(fl & TCP_FIN) && !conn_find(&k) && g_m_lost == 2,
+          "  a shared link closed under the stream: RST to the client, lost told");
 }
 
 /* catches: poll(-1, 5 ms) per refused send */

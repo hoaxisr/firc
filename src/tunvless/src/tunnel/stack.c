@@ -2821,7 +2821,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             c->srv_closed = 1;
             c->closed_at = g_now_ns;
             /* Cut, not closed: the client gets RST from the common pass (the aborted field). */
-            if ((conn_node_lost(c) || pr == PUMP_DUE) && !c->is_udp) c->aborted = 1;
+            if ((((c->mux || pr != READ_CLOSED) && conn_node_lost(c)) || pr == PUMP_DUE) && !c->is_udp) c->aborted = 1;
             TR("server closed conn#%ld, waiting for ACK of %u bytes\n",
                (long)(c - g_conns), c->rtx.len);
             return;

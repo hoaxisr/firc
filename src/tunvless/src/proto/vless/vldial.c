@@ -34,6 +34,7 @@
  * Vision padding. TUNNEL_BUF (dialer.h) is a plain number; it is checked here. */
 _Static_assert(TUNNEL_BUF >= VLESS_MIN_RECV_CAP + 2048,
                "TUNNEL_BUF is smaller than a transport record plus room for VLESS and Vision");
+_Static_assert(READ_CLOSED == TR_ECLOSED, "READ_CLOSED differs from TR_ECLOSED");
 
 static int g_trace;
 #define TR(...) do { if (g_trace) fprintf(stderr, "tunvless[debug] tun: " __VA_ARGS__); } while (0)

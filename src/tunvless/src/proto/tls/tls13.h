@@ -48,6 +48,7 @@
 #define TLS13_EECH         (-23)
 #define TLS13_EGROUP       (-24)
 #define TLS13_EHRR         (-25)
+#define TLS13_ENOTIFY      (-34)
 
 enum tls13_aead { TLS13_AEAD_AES128, TLS13_AEAD_AES256, TLS13_AEAD_CHACHA };
 

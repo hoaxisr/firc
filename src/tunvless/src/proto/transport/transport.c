@@ -37,6 +37,8 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
     return tls13_write(&l->tls, d, n);
 }
 
+_Static_assert(TLS13_ENOTIFY == TR_ECLOSED, "TLS13_ENOTIFY differs from TR_ECLOSED");
+
 int tr_link_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
     struct tr_link *l = ctx;
     /* Direct copy: the server stopped encrypting towards us, and the socket carries the target

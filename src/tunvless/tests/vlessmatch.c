@@ -3431,6 +3431,45 @@ int main(void) {
             for (size_t i = 0; i < sizeof t.rd.iv; i++) left += (t.rd.iv[i] != 0) + (t.wr.iv[i] != 0);
             check("tls13_free: keys and IVs of both directions zero", 0, (long)left);
         }
+        {
+            int sv[2];
+            check("alert: socket pair", 0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+            struct tr_link l;
+            memset(&l, 0, sizeof l);
+            l.fd = l.tls.fd = sv[0];
+            l.tls.ready = 1;
+            l.tls.rd.aead = TLS13_AEAD_AES128;
+            l.tls.rd.key_n = 16;
+            memset(l.tls.rd.key, 0xA5, sizeof l.tls.rd.key); memset(l.tls.rd.iv, 0xA5, sizeof l.tls.rd.iv);
+            struct tls13_keys w;
+            memset(&w, 0, sizeof w);
+            w.aead = TLS13_AEAD_AES128;
+            w.key_n = 16;
+            memset(w.key, 0xA5, sizeof w.key); memset(w.iv, 0xA5, sizeof w.iv);
+            check("alert: read keys", 0, tls13_keys_setup(&l.tls.rd));
+            check("alert: write keys", 0, tls13_keys_setup(&w));
+            static const struct { unsigned char b[3]; size_t n; int want; const char *what; } A[] = {
+                { { 1, 0 }, 2, TR_ECLOSED, "alert: close_notify is a clean close" },
+                { { 2, 40 }, 2, TLS13_ECLOSED, "alert: a fatal alert is not a clean close" },
+                { { 1, 90 }, 2, TLS13_ECLOSED, "alert: another warning is not a clean close" },
+                { { 1, 0, 5 }, 3, TLS13_ECLOSED, "alert: a three-byte alert is not a clean close" },
+            };
+            for (size_t i = 0; i < sizeof A / sizeof A[0]; i++) {
+                unsigned char r[5 + 4 + 16] = { 0x17, 0x03, 0x03, 0, (unsigned char)(A[i].n + 17) };
+                memcpy(r + 5, A[i].b, A[i].n);
+                r[5 + A[i].n] = 0x15;
+                tls13_aead_seal(&w, (uint64_t)i, r, 5, r + 5, A[i].n + 1, r + 5 + A[i].n + 1);
+                size_t len = 5 + A[i].n + 17;
+                check("alert: record written", (long)len, (long)write(sv[1], r, len));
+                unsigned char out[64];
+                size_t n = 0;
+                check(A[i].what, A[i].want, tr_link_read(&l, out, sizeof out, &n));
+            }
+            tls13_keys_free(&w);
+            tls13_free(&l.tls);
+            close(sv[0]);
+            close(sv[1]);
+        }
         /* Pins and an explicit opt-out of verification (Xray pinnedPeerCertSha256 /
          * verifyPeerCertByName). The expectations match what a test against an Xray-core 26.9.9
          * server showed: a pinned leaf is accepted WITHOUT chain or name (here a self-signed
