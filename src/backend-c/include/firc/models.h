@@ -176,6 +176,7 @@ const char *firc_sub_sync_state_name(firc_sub_sync_state_t s);
 typedef struct firc_group_list {
     firc_id_t id;
     char *url;
+    char *saved_url;
     bool via_group;
     bool refetch;
     bool down_requeued;

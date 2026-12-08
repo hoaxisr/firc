@@ -982,9 +982,13 @@ definitions:
         example: 86400
         type: integer
       lastUpdate:
-        description: 'When the list last changed (unix time). The daemon sets this itself; it is never read from a request body.'
+        description: 'When the list last changed (unix time): set by a fetch that changed its rules, and by the time of the cached body its rules were loaded from (0 before either). Never read from a request body, never written to groups.yaml.'
         example: 1700000000
         type: integer
+      savedUrl:
+        description: 'The url groups.yaml holds for this list: set when the daemon loads the file and by every save of the groups; empty for a list not saved yet. It differs from url after a url set by the list sync route or a PUT without save. Never read from a request body.'
+        example: https://example.com/list.txt
+        type: string
       rulesTotal:
         description: 'How many rules the list has now. rulesTotal: 0 with sync.state "fetching" means "no rules yet", not "an empty list".'
         example: 313000
@@ -3336,13 +3340,12 @@ paths:
         the group record, where that list's `sync.state` is `queued` and the
         other lists are untouched. The result arrives as events on GET
         /api/v1/groups/{groupID}/sync/events or shows in the list's `sync`
-        field. The body is optional; `{"url": "..."}` is saved on the list
-        BEFORE queueing (and written to the file if the address really
-        changed); the body hash is kept -- it is the list's hash, not the
-        address's. An address the daemon cannot fetch is 400 `list url is not
-        supported`; an address another list of the group holds is 400
-        `duplicate list url`. There is no `save` parameter: the file is
-        written when the list changed.
+        field. The body is optional; `{"url": "..."}` is set on the list
+        BEFORE queueing, in memory only; the body hash is kept -- it is the
+        list's hash, not the address's. An address the daemon cannot fetch is
+        400 `list url is not supported`; an address another list of the group
+        holds is 400 `duplicate list url`. Neither the url nor the sync writes
+        groups.yaml: the url reaches it with the next save of the groups.
       parameters:
       - description: 'Group ID'
         in: path
@@ -3909,7 +3912,8 @@ paths:
         failure. A host that fails failThreshold times in a row becomes a
         candidate under its registrable domain (cdn.example.com ->
         example.com); in mode add the domain is also added to the group as a
-        namespace rule, at most 30 an hour, and groups.yaml is saved. A host
+        namespace rule, at most 30 an hour, and written to groups.yaml over
+        the groups as last saved: other unsaved changes stay unsaved. A host
         whose connections stall twice is queued for a probe from the router;
         a blocked probe makes it a candidate (or adds it). Candidates,
         probe results and the counts live in memory only and are empty after

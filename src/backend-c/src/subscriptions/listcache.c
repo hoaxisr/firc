@@ -372,7 +372,7 @@ static firc_err_t read_one(const char *path, const char *name, uint8_t **body, s
 
 #define READ_TRIES 8
 
-static size_t newest_names(DIR *d, const char *key, char names[READ_TRIES][NAME_LEN + 1])
+static size_t newest_names(DIR *d, const char *key, char names[READ_TRIES][NAME_LEN + 1], time_t *newest)
 {
     int dfd = dirfd(d);
     time_t when[READ_TRIES];
@@ -402,6 +402,9 @@ static size_t newest_names(DIR *d, const char *key, char names[READ_TRIES][NAME_
             n++;
         }
     }
+    if (n > 0 && newest != NULL) {
+        *newest = when[0];
+    }
     return n;
 }
 
@@ -419,7 +422,7 @@ firc_err_t firc_listcache_read(const char *dir, const char *key, uint8_t **body,
         return errno == ENOENT ? FIRC_ERR_NOENT : firc_err_from_errno(errno);
     }
     char names[READ_TRIES][NAME_LEN + 1];
-    size_t n = newest_names(d, key, names);
+    size_t n = newest_names(d, key, names, NULL);
     closedir(d);
     for (size_t i = 0; i < n; i++) {
         char path[PATH_CAP];
@@ -443,6 +446,26 @@ firc_err_t firc_listcache_read(const char *dir, const char *key, uint8_t **body,
         }
     }
     return FIRC_ERR_NOENT;
+}
+
+firc_err_t firc_listcache_stamp(const char *dir, const char *key, time_t *mtime)
+{
+    if (dir == NULL || key == NULL || mtime == NULL || strlen(key) != HEX_LEN) {
+        return FIRC_ERR_INVAL;
+    }
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return errno == ENOENT ? FIRC_ERR_NOENT : firc_err_from_errno(errno);
+    }
+    char names[READ_TRIES][NAME_LEN + 1];
+    time_t newest = 0;
+    size_t n = newest_names(d, key, names, &newest);
+    closedir(d);
+    if (n == 0) {
+        return FIRC_ERR_NOENT;
+    }
+    *mtime = newest;
+    return FIRC_OK;
 }
 
 firc_err_t firc_listcache_remove(const char *dir, const char *key, const uint8_t hash[32])

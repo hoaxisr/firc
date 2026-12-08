@@ -256,6 +256,8 @@ void firc_app_sync_event_counts_for_test(size_t *out_posted, size_t *out_results
 
 /* Removes cached list bodies whose url no list of any group holds; loop thread. */
 void firc_app_sweep_list_cache(firc_app_t *app);
+firc_err_t firc_app_mark_groups_saved(firc_app_t *app);
+firc_err_t firc_app_reload_groups(firc_app_t *app, firc_group_t **groups, size_t n);
 
 /* test seam: DNS-matching snapshots built and groups-file saves since create; either out-pointer may be NULL */
 void firc_app_publish_counts_for_test(const firc_app_t *app, uint64_t *out_snapshots, uint64_t *out_saves);
@@ -272,9 +274,8 @@ firc_err_t firc_app_request_sync_group(firc_app_t *app, firc_id_t id, size_t *qu
 /* true while some list of g is QUEUED or FETCHING */
 bool firc_app_group_syncing(const firc_group_t *g);
 
-/* stores url on list list_id and, if changed, writes the groups file under the lock. FIRC_ERR_NOENT unknown
- * id/list, FIRC_ERR_INVAL unsupported url or one another list of the group holds; a failed file write is
- * logged, not returned. */
+/* stores url on list list_id in memory. FIRC_ERR_NOENT unknown id/list, FIRC_ERR_INVAL unsupported url
+ * or one another list of the group holds. */
 firc_err_t firc_app_set_list_url(firc_app_t *app, firc_id_t id, firc_id_t list_id, const char *url);
 
 /* requests every enabled list with a url but no body yet; not a re-fetch of everything the ticker already owns */
@@ -285,11 +286,11 @@ void firc_app_request_sync_missing(firc_app_t *app);
 void firc_app_request_sync_due(firc_app_t *app, int64_t now_unix);
 
 /* consumes one worker event (frees it and any rules it carries); STARTED/PROGRESS move state, RESULT applies it.
- * The worker's events reach the loop as a batch through the same path: one resync per group, one snapshot, one save */
+ * The worker's events reach the loop as a batch through the same path: one resync per group, one snapshot */
 void firc_app_on_sync_event(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix);
 
 /* the apply half of a sync under the lock: inherit ids, apply overrides, compare, and on a real change swap the
- * arena, resync, republish, save. Does not free ev. Stale seq is FIRC_OK, *out_changed false; gone group/list is
+ * arena, resync, republish. Does not free ev. Stale seq is FIRC_OK, *out_changed false; gone group/list is
  * FIRC_ERR_NOENT; an ERROR result returns the worker's own error. */
 firc_err_t firc_app_apply_sync_result(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix,
                                       bool *out_changed);

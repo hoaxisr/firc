@@ -527,7 +527,7 @@ static void reload_config(struct daemon *d)
 #endif
         reload_cfg.groups = NULL;
         reload_cfg.n_groups = 0;
-        firc_err_t gerr = firc_app_replace_groups(d->app, groups, n_groups);
+        firc_err_t gerr = firc_app_reload_groups(d->app, groups, n_groups);
         if (gerr != FIRC_OK) { FIRC_ERROR("failed to reload groups: %s", firc_err_str(gerr)); }
     }
 
@@ -1587,7 +1587,7 @@ int main(int argc, char **argv)
         .router = d.router,
         .resolvers = d.resolvers,
         .start_idx = cfg.app.netfilter.start_mark_table_index,
-        /* The one file the app writes on its own: a sync that changed a group's list. */
+        /* The one file the app writes on its own: the automatic list's rule changes, over the last saved groups. */
         .config_path = d.config_path,
         .config_version = FIRC_VERSION,
         .lists_cache_dir = FIRC_LISTS_CACHE_DIR,

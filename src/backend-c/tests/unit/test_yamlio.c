@@ -2078,7 +2078,8 @@ TEST a_group_list_round_trips(void)
     ASSERT(cfg.groups[0]->n_lists != 0);
     ASSERT_STR_EQ("https://example.invalid/l.txt", cfg.groups[0]->lists[0]->url);
     ASSERT_EQ_FMT((uint32_t)86400, cfg.groups[0]->lists[0]->interval, "%u");
-    ASSERT_EQ_FMT((uint32_t)1700000000, cfg.groups[0]->lists[0]->last_update, "%u");
+    ASSERT_EQ_FMTm("an old file's last_update loads and is not read", (uint32_t)0,
+                   cfg.groups[0]->lists[0]->last_update, "%u");
     const firc_sub_override_t *o =
         firc_group_list_find_override(cfg.groups[0]->lists[0],
                                       &(firc_sub_rule_key_t){.text = "ads.example.com"});
@@ -2109,6 +2110,12 @@ TEST a_group_list_round_trips(void)
     ASSERT_FALSEm("the list's own rule is not written",
                   strstr(out, "must-not-be-written.example.com") != NULL);
     ASSERT_FALSEm("no list rules key is written", strstr(list_pos, "rules:") != NULL);
+    cfg.groups[0]->lists[0]->last_update = 1700000000;
+    char *again = NULL;
+    size_t again_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &again, &again_len));
+    ASSERT_FALSEm("last_update is not written", strstr(again, "last_update") != NULL);
+    free(again);
 
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
@@ -2117,7 +2124,6 @@ TEST a_group_list_round_trips(void)
     ASSERT(back.groups[0]->n_lists != 0);
     ASSERT_STR_EQ("https://example.invalid/l.txt", back.groups[0]->lists[0]->url);
     ASSERT_EQ_FMT((uint32_t)86400, back.groups[0]->lists[0]->interval, "%u");
-    ASSERT_EQ_FMT((uint32_t)1700000000, back.groups[0]->lists[0]->last_update, "%u");
     ASSERT(firc_group_list_find_override(back.groups[0]->lists[0],
                                          &(firc_sub_rule_key_t){.text = "ads.example.com"}) != NULL);
     ASSERT(firc_group_list_find_override(back.groups[0]->lists[0],
@@ -2262,7 +2268,6 @@ TEST lists_round_trip_three(void)
         ASSERT_STR_EQ(urls[i], l->url);
         ASSERT_EQ_FMT(ivals[i], l->interval, "%u");
     }
-    ASSERT_EQ_FMT((uint32_t)1700000001, back.groups[0]->lists[1]->last_update, "%u");
     ASSERT_EQ(1, (int)back.groups[0]->lists[1]->n_overrides);
     ASSERT_FALSE(back.groups[0]->lists[1]->overrides[0]->enable);
     ASSERT_EQ(0, (int)back.groups[0]->lists[0]->n_overrides);

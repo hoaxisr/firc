@@ -8,7 +8,6 @@ groups:
   - id: RANDOM
     url: https://example.com/one.txt
     interval: 86400
-    last_update: 1700000000
     overrides:
     - rule: off.example
       enable: false

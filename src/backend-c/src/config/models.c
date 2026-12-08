@@ -422,6 +422,7 @@ void firc_group_list_free(firc_group_list_t *l)
     }
     free(l->overrides);
     free(l->url);
+    free(l->saved_url);
     free(l);
 }
 

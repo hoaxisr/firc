@@ -3,6 +3,7 @@
 #include "tmpdirs.h"
 #include "test_ids.h"
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -2119,7 +2120,7 @@ TEST a_result_reaches_the_list_when_the_loop_queue_is_full(void) {
     PASS();
 }
 
-TEST results_of_one_iteration_build_and_save_once(void) {
+TEST results_of_one_iteration_build_once_and_save_nothing(void) {
     orphan_fixture_t *f = &g_orphan;
     g_two[0] = (status_ud_t){200, "a.com"};
     g_two[1] = (status_ud_t){200, "b.com"};
@@ -2148,7 +2149,7 @@ TEST results_of_one_iteration_build_and_save_once(void) {
     uint64_t snaps = 0, saves = 0;
     firc_app_publish_counts_for_test(f->app, &snaps, &saves);
     ASSERT_EQ_FMT((unsigned long long)snaps_before + 1, (unsigned long long)snaps, "%llu");
-    ASSERT_EQ_FMT((unsigned long long)saves_before + 1, (unsigned long long)saves, "%llu");
+    ASSERT_EQ_FMT((unsigned long long)saves_before, (unsigned long long)saves, "%llu");
     const firc_group_t *g = find_group(f->app, id);
     ASSERT(g != NULL && g->n_lists == 2);
     for (size_t i = 0; i < 2; i++) {
@@ -2237,7 +2238,7 @@ TEST a_cached_body_routes_at_once_and_its_fetch_expects_its_hash(void) {
     ASSERT_EQ_FMT((long long)1700000000, (long long)l->cached_at, "%lld");
     ASSERT_EQm("a fetch is owed", FIRC_SUB_SYNC_QUEUED, l->sync_state);
     ASSERT(l->sync_seq > seq0);
-    ASSERT_EQ_FMTm("an old body is not an update", 0u, l->last_update, "%u");
+    ASSERT_EQ_FMTm("the cached body's time, not now", 1700000000u, l->last_update, "%u");
     ASSERT_EQ_FMTm("nothing to save", (unsigned long long)saves0, (unsigned long long)saves_of(f), "%llu");
 
     ASSERT(wait_results(results0 + 1));
@@ -2298,7 +2299,7 @@ TEST a_cached_list_keeps_its_rules_through_errors_until_a_fetch_lands(void) {
     ASSERT_EQ_FMT((long long)0, (long long)l->cached_at, "%lld");
     ASSERT_EQ_FMT(0, (int)l->failed_fetches, "%d");
     ASSERT_EQ_FMT(1800000500u, l->last_update, "%u");
-    ASSERT_EQ_FMTm("a body from the net is saved", (unsigned long long)saves0 + 1, (unsigned long long)saves_of(f), "%llu");
+    ASSERT_EQ_FMTm("a body from the net saves nothing either", (unsigned long long)saves0, (unsigned long long)saves_of(f), "%llu");
 
     g_orphan_open = false;
     orphan_fixture_stop(f);
@@ -2371,6 +2372,95 @@ TEST a_list_with_no_body_starts_from_its_cached_file(void) {
     g_orphan_open = false;
     orphan_fixture_stop(f);
     close(silent);
+    PASS();
+}
+
+static bool cache_with_mtime(const char *dir, const char *url, const char *body, time_t at) {
+    uint8_t hash[FIRC_SHA256_DIGEST_LEN];
+    firc_sha256((const uint8_t *)body, strlen(body), hash);
+    char key[17];
+    firc_listcache_key(url, key);
+    if (firc_listcache_write(dir, key, (const uint8_t *)body, strlen(body), hash) != FIRC_OK) { return false; }
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s-", dir, key);
+    for (int i = 0; i < 8; i++) { n += snprintf(path + n, sizeof(path) - (size_t)n, "%02x", hash[i]); }
+    struct timespec times[2] = {{.tv_sec = at}, {.tv_sec = at}};
+    return utimensat(AT_FDCWD, path, times, 0) == 0;
+}
+
+TEST a_list_loaded_from_its_cache_takes_last_update_from_the_file(void) {
+    int silent = silent_listener();
+    ASSERT(silent >= 0);
+    orphan_fixture_t *f = &g_orphan;
+    ASSERT(idle_loop_fixture_start_ex(f, true, true));
+    ASSERT(cache_with_mtime(f->cache, silent_url(), "a.example\n", (time_t)1600000000));
+
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    g->id = test_random_id();
+    firc_strset(&g->name, "g");
+    firc_strset(&g->iface, "eth0");
+    g->enable = true;
+    ASSERT(test_group_set_list(g) != NULL);
+    firc_strset(&g->lists[0]->url, "");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(f->app, g));
+    ASSERT_EQ(FIRC_OK, firc_app_set_list_url(f->app, id, list0(f->app, id), silent_url()));
+    ASSERT_EQ_FMT(0u, (unsigned)live_list0(f, id)->last_update, "%u");
+    size_t results0 = 0;
+    firc_app_sync_event_counts_for_test(NULL, &results0, NULL);
+    firc_app_request_sync_missing(f->app);
+    ASSERT(wait_results(results0 + 1));
+    run_posted(f);
+
+    firc_group_list_t *l = live_list0(f, id);
+    ASSERT(l != NULL);
+    ASSERT_EQ_FMT((size_t)1, l->rules.n, "%zu");
+    ASSERT_EQ_FMT(1600000000u, (unsigned)l->last_update, "%u");
+
+    g_orphan_open = false;
+    orphan_fixture_stop(f);
+    close(silent);
+    PASS();
+}
+
+TEST a_disabled_group_s_list_takes_last_update_from_its_cache_file(void) {
+    orphan_fixture_t *f = &g_orphan;
+    memset(f, 0, sizeof(*f));
+    firc_config_init_defaults(&f->cfg);
+    g_orphan_open = true;
+    snprintf(f->dir, sizeof(f->dir), "/tmp/firc-subsync-XXXXXX");
+    ASSERT(mkdtemp(f->dir) != NULL);
+    ASSERT(snprintf(f->cache, sizeof(f->cache), "%s/lists", f->dir) < (int)sizeof(f->cache));
+    ASSERT_EQ(0, mkdir(f->cache, 0700));
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&f->app_loop));
+    firc_app_deps_t deps = {.cfg = &f->cfg, .loop = f->app_loop, .lists_cache_dir = f->cache};
+    f->app = firc_app_create(&deps);
+    ASSERT(f->app != NULL);
+
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    g->id = test_random_id();
+    firc_strset(&g->name, "off");
+    firc_strset(&g->iface, "eth0");
+    g->enable = false;
+    ASSERT(test_group_set_list(g) != NULL);
+    firc_strset(&g->lists[0]->url, "http://127.0.0.1:1/kept.txt");
+    ASSERT(test_group_add_list_at(g, "http://127.0.0.1:1/uncached.txt") != NULL);
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(f->app, g));
+    ASSERT(cache_with_mtime(f->cache, "http://127.0.0.1:1/kept.txt", "a.example\n", (time_t)1600000000));
+
+    ASSERT_EQ(FIRC_OK, firc_app_start_list_worker(f->app));
+    const firc_group_t *live = find_group(f->app, id);
+    ASSERT(live != NULL && live->n_lists == 2);
+    ASSERT_EQ_FMT(1600000000u, (unsigned)live->lists[0]->last_update, "%u");
+    ASSERT_EQ_FMTm("its rules are not loaded", (size_t)0, live->lists[0]->rules.n, "%zu");
+    ASSERT_FALSE(live->lists[0]->has_body_hash);
+    ASSERT_EQ_FMTm("no file, no date", 0u, (unsigned)live->lists[1]->last_update, "%u");
+
+    g_orphan_open = false;
+    orphan_fixture_stop(f);
     PASS();
 }
 
@@ -2602,12 +2692,14 @@ int main(int argc, char **argv) {
     GREATEST_SET_TEARDOWN_CB(stop_open_harness, NULL);
     RUN_TEST(a_result_the_loop_never_read_gives_its_rules_back);
     RUN_TEST(a_result_reaches_the_list_when_the_loop_queue_is_full);
-    RUN_TEST(results_of_one_iteration_build_and_save_once);
+    RUN_TEST(results_of_one_iteration_build_once_and_save_nothing);
     RUN_TEST(a_batch_ends_the_group_stream_at_its_last_result);
     RUN_TEST(a_cached_body_routes_at_once_and_its_fetch_expects_its_hash);
     RUN_TEST(a_cached_list_keeps_its_rules_through_errors_until_a_fetch_lands);
     RUN_TEST(a_cached_body_equal_to_the_held_rules_still_owes_a_fetch);
     RUN_TEST(a_list_with_no_body_starts_from_its_cached_file);
+    RUN_TEST(a_list_loaded_from_its_cache_takes_last_update_from_the_file);
+    RUN_TEST(a_disabled_group_s_list_takes_last_update_from_its_cache_file);
     RUN_TEST(a_list_running_from_the_cache_backs_off_like_one_with_no_body);
     RUN_TEST(a_replace_keeps_the_cache_date_of_a_carried_list);
     RUN_TEST(progress_waiting_for_the_loop_is_kept_once_per_job);

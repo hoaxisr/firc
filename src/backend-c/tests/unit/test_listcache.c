@@ -466,6 +466,32 @@ TEST read_takes_the_newest_file_and_removes_the_rest(void)
     PASS();
 }
 
+TEST stamp_is_the_newest_files_time_and_reads_no_body(void)
+{
+    make_dir();
+    ASSERT(g_dir[0] != 0);
+    char old_p[512];
+    char new_p[512];
+    file_of(g_dir, KEY_A, SRS1, sizeof SRS1, old_p, sizeof old_p);
+    file_of(g_dir, KEY_A, SRS2, sizeof SRS2, new_p, sizeof new_p);
+    ASSERT_EQ(0, put_body(old_p, SRS1, sizeof SRS1, 1000000000));
+    ASSERT_EQ(0, put_body(new_p, SRS2, sizeof SRS2, 2000000000));
+    ASSERT_EQ(0, chmod(new_p, 0));
+    ASSERT_EQ(FIRC_OK, store(KEY_B, SRS1, sizeof SRS1));
+    time_t at = 0;
+    ASSERT_EQ(FIRC_OK, firc_listcache_stamp(g_dir, KEY_A, &at));
+    ASSERT_EQ(2000000000, (long long)at);
+    ASSERT_EQ(3, entries(g_dir));
+    at = 7;
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_listcache_stamp(g_dir, "00000000000000cc", &at));
+    ASSERT_EQ(7, (long long)at);
+    char sub[128];
+    snprintf(sub, sizeof sub, "%s/none", g_dir);
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_listcache_stamp(sub, KEY_A, &at));
+    remove_dir(g_dir);
+    PASS();
+}
+
 /* Catches: a write of a body already on disk that leaves a second file of the same key behind. */
 TEST a_write_of_a_present_body_removes_the_keys_other_file(void)
 {
@@ -875,6 +901,7 @@ int main(int argc, char **argv)
     RUN_TEST(held_counts_other_keys_files_only);
     RUN_TEST(write_creates_the_directory_private);
     RUN_TEST(read_takes_the_newest_file_and_removes_the_rest);
+    RUN_TEST(stamp_is_the_newest_files_time_and_reads_no_body);
     RUN_TEST(a_write_of_a_present_body_removes_the_keys_other_file);
     RUN_TEST(a_truncated_gzip_is_removed);
     RUN_TEST(a_truncated_srs_is_removed);

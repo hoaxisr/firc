@@ -633,7 +633,7 @@ test.describe("Groups with a list", () => {
     await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
   });
 
-  test("syncs with the edited unsaved list URL", async ({ page }) => {
+  test("syncs with the edited list URL and leaves it for the Save", async ({ page }) => {
     const state = await setupGroupLists(page, [
       makeListGroup("a1b2c3d4", "https://old.example/list.txt"),
     ]);
@@ -646,7 +646,7 @@ test.describe("Groups with a list", () => {
     await expect(page.locator(".list-url-input").first()).toHaveValue(
       "https://new.example/list.txt",
     );
-    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
+    await expect(page.locator("#save-changes")).not.toHaveClass(/inactive/);
 
     await expect(page.locator(".list-rule")).toContainText("synced.example.com");
   });

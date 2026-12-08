@@ -1636,6 +1636,17 @@ static char *saved_groups(const char *dir) {
     return at;
 }
 
+static bool saved_enable_is(const char *groups, const char *rule, bool enable) {
+    char key[128];
+    snprintf(key, sizeof(key), "rule: %s\n", rule);
+    const char *at = strstr(groups, key);
+    if (at == NULL) { return false; }
+    const char *end = strstr(at, "- id:");
+    const char *flag = strstr(at, "enable: ");
+    if (flag == NULL || (end != NULL && flag > end)) { return false; }
+    return strncmp(flag + 8, enable ? "true" : "false", enable ? 4 : 5) == 0;
+}
+
 static enum greatest_test_res short_after_domain_listing_in(const char *dir) {
     char conf[512];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
@@ -1666,6 +1677,248 @@ static enum greatest_test_res short_after_domain_listing_in(const char *dir) {
     ASSERTm("a short page still clears a host listing", !rule_of(r.app, "down.example")->enable);
     rig_down(&r);
     PASS();
+}
+
+typedef struct {
+    firc_app_t *app;
+    firc_err_t err;
+    _Atomic bool done;
+} unsaved_job_t;
+
+static void unsaved_edits_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    unsaved_job_t *j = ud;
+    j->err = FIRC_ERR_NOMEM;
+    firc_group_t *scratch = firc_group_new();
+    if (scratch != NULL && firc_id_parse("0e0e0e0e", &scratch->id) == FIRC_OK &&
+        firc_strset(&scratch->name, "Scratch") == FIRC_OK && firc_strset(&scratch->iface, "nwg9") == FIRC_OK) {
+        j->err = firc_app_add_group(j->app, scratch);
+    } else {
+        firc_group_free(scratch);
+    }
+    firc_id_t gid;
+    firc_ruleset_t *rs = firc_id_parse("0a0b0c0d", &gid) == FIRC_OK ? firc_app_find_group_by_id(j->app, gid) : NULL;
+    if (j->err == FIRC_OK && rs != NULL) {
+        const firc_group_t *g = firc_ruleset_group(rs);
+        firc_group_t next = {0};
+        for (size_t i = 0; i < g->n_rules && j->err == FIRC_OK; i++) {
+            if (strcmp(g->rules[i]->rule, "hand.example") == 0) { continue; }
+            firc_rule_t *put = g->rules[i];
+            if (strcmp(put->rule, "down.example") == 0) {
+                j->err = firc_rule_dup(g->rules[i], &put);
+                if (j->err == FIRC_OK) { put->enable = false; }
+            }
+            if (j->err == FIRC_OK) { j->err = firc_group_add_rule(&next, put); }
+        }
+        bool unsaved = false;
+        if (j->err == FIRC_OK) { j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, NULL, &unsaved); }
+    }
+    atomic_store(&j->done, true);
+}
+
+static enum greatest_test_res an_add_writes_only_its_rule_in(const char *dir) {
+    char conf[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    rig_t r;
+    setup_t su = {.mode = "add", .conf_path = conf};
+    ASSERT(rig_up_with(&r, &su));
+    unsaved_job_t j = {.app = r.app};
+    atomic_init(&j.done, false);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(r.loop, unsaved_edits_on_loop, &j));
+    for (int i = 0; i < 2000 && !atomic_load(&j.done); i++) { nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    ASSERT(atomic_load(&j.done));
+    ASSERT_EQ(FIRC_OK, j.err);
+    ASSERT(fail_twice(&r, "blocked.example.com", 50001));
+    cand_want_t want = {"example.com", "added"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    rig_stop_loop(&r);
+    ASSERTm("the unsaved removal is live", rule_of(r.app, "hand.example") == NULL);
+    ASSERTm("the unsaved switch is live", !rule_of(r.app, "down.example")->enable);
+    rig_down(&r);
+    const char *groups = saved_groups(dir);
+    ASSERT(groups != NULL);
+    ASSERTm(groups, strstr(groups, "rule: example.com") != NULL);
+    ASSERTm(groups, strstr(groups, "Scratch") == NULL);
+    ASSERTm(groups, strstr(groups, "rule: hand.example") != NULL);
+    ASSERTm(groups, strstr(groups, "rule: up.example") != NULL);
+    ASSERTm(groups, saved_enable_is(groups, "down.example", true));
+    PASS();
+}
+
+TEST an_add_writes_its_rule_over_the_saved_groups_only(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    enum greatest_test_res res = an_add_writes_only_its_rule_in(dir);
+    return res;
+}
+
+TEST an_automatic_add_logs_no_config_warning(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char conf[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    rig_t r;
+    setup_t su = {.mode = "add",
+                  .conf_path = conf,
+                  .groups = "groups:\n"
+                            "  - id: 0a0b0c0d\n"
+                            "    name: Autolist\n"
+                            "    interface: nwg9\n"
+                            "    enable: true\n"
+                            "    rules:\n"
+                            "      - {id: 00000003, type: domain, rule: \"12:30:45\", enable: true}\n"};
+    bool up = rig_up_with(&r, &su);
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+    firc_log_set_output_floor(FIRC_LOG_INFO);
+    firc_log_set_fd(fds[1]);
+    bool failed = up && fail_twice(&r, "blocked.example.com", 50001);
+    cand_want_t want = {"example.com", "added"};
+    if (failed) { cJSON_Delete(wait_status(has_candidate, &want)); }
+    if (up) { rig_stop_loop(&r); }
+    firc_log_set_fd(STDOUT_FILENO);
+    firc_log_set_output_floor(FIRC_LOG_DEBUG);
+    static char log[1 << 16];
+    ssize_t n = read(fds[0], log, sizeof(log) - 1);
+    log[n > 0 ? n : 0] = '\0';
+    close(fds[0]);
+    close(fds[1]);
+    if (up) { rig_down(&r); }
+    char *groups = saved_groups(dir);
+    bool written = groups != NULL && strstr(groups, "rule: example.com") != NULL;
+    ASSERT(up && failed);
+    ASSERTm(log, strstr(log, "autolist: example.com added to group \"Autolist\"") != NULL);
+    ASSERTm("the add reached the file", written);
+    ASSERTm(log, strstr(log, "config: ") == NULL);
+    PASS();
+}
+
+static void unsaved_group_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    unsaved_job_t *j = ud;
+    j->err = FIRC_ERR_NOMEM;
+    firc_group_t *g = firc_group_new();
+    if (g != NULL && firc_id_parse("0a0b0c0d", &g->id) == FIRC_OK && firc_strset(&g->name, "Autolist") == FIRC_OK &&
+        firc_strset(&g->iface, "nwg9") == FIRC_OK) {
+        g->enable = true;
+        j->err = firc_app_add_group(j->app, g);
+    } else {
+        firc_group_free(g);
+    }
+    atomic_store(&j->done, true);
+}
+
+TEST an_add_into_a_group_never_saved_warns_and_writes_nothing(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char conf[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    rig_t r;
+    setup_t su = {.mode = "add",
+                  .conf_path = conf,
+                  .groups = "groups:\n"
+                            "  - id: 01010101\n"
+                            "    name: Other\n"
+                            "    interface: nwg9\n"
+                            "    enable: true\n"};
+    bool up = rig_up_with(&r, &su);
+    unsaved_job_t j = {.app = r.app};
+    atomic_init(&j.done, false);
+    bool posted = up && firc_loop_post(r.loop, unsaved_group_on_loop, &j) == FIRC_OK;
+    for (int i = 0; posted && i < 2000 && !atomic_load(&j.done); i++) {
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    }
+    bool created = posted && atomic_load(&j.done) && j.err == FIRC_OK;
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+    firc_log_set_output_floor(FIRC_LOG_INFO);
+    firc_log_set_fd(fds[1]);
+    bool failed = created && fail_twice(&r, "blocked.example.com", 50001);
+    cand_want_t want = {"example.com", "added"};
+    if (failed) { cJSON_Delete(wait_status(has_candidate, &want)); }
+    if (up) { rig_stop_loop(&r); }
+    firc_log_set_fd(STDOUT_FILENO);
+    firc_log_set_output_floor(FIRC_LOG_DEBUG);
+    static char log[1 << 16];
+    ssize_t n = read(fds[0], log, sizeof(log) - 1);
+    log[n > 0 ? n : 0] = '\0';
+    close(fds[0]);
+    close(fds[1]);
+    bool live = up && rule_of(r.app, "example.com") != NULL;
+    if (up) { rig_down(&r); }
+    bool unwritten = saved_groups(dir) == NULL;
+    ASSERT(up && created && failed);
+    ASSERTm("the add is live", live);
+    ASSERTm(log, strstr(log, "autolist: group \"Autolist\" is not in the saved groups.yaml, so its change was not "
+                             "written") != NULL);
+    ASSERTm("no file was written", unwritten);
+    PASS();
+}
+
+static void unsaved_marked_rule_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    unsaved_job_t *j = ud;
+    firc_id_t gid;
+    firc_ruleset_t *rs = firc_id_parse("0a0b0c0d", &gid) == FIRC_OK ? firc_app_find_group_by_id(j->app, gid) : NULL;
+    j->err = rs != NULL ? FIRC_OK : FIRC_ERR_NOENT;
+    firc_rule_t *r = j->err == FIRC_OK ? firc_rule_new() : NULL;
+    if (j->err == FIRC_OK && r == NULL) { j->err = FIRC_ERR_NOMEM; }
+    if (j->err == FIRC_OK) { j->err = firc_id_parse("0000abcd", &r->id); }
+    if (j->err == FIRC_OK) { j->err = firc_strset(&r->type, "namespace"); }
+    if (j->err == FIRC_OK) { j->err = firc_strset(&r->rule, "mem.example"); }
+    if (j->err == FIRC_OK) { j->err = firc_strset(&r->autolist, "mem.example"); }
+    firc_group_t next = {0};
+    if (j->err == FIRC_OK) {
+        r->enable = true;
+        j->err = firc_group_rules_with(firc_ruleset_group(rs), SIZE_MAX, NULL, r, &next);
+    }
+    bool unsaved = false;
+    if (j->err == FIRC_OK) {
+        j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, NULL, &unsaved);
+    } else {
+        firc_rule_free(r);
+    }
+    atomic_store(&j->done, true);
+}
+
+static enum greatest_test_res a_switch_off_reaches_the_file_in(const char *dir) {
+    char conf[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    rig_t r;
+    setup_t su = {.mode = "add", .conf_path = conf};
+    ASSERT(rig_up_with(&r, &su));
+    unsaved_job_t j = {.app = r.app};
+    atomic_init(&j.done, false);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(r.loop, unsaved_marked_rule_on_loop, &j));
+    for (int i = 0; i < 2000 && !atomic_load(&j.done); i++) { nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    ASSERT(atomic_load(&j.done));
+    ASSERT_EQ(FIRC_OK, j.err);
+    plan("mem.example", FIRC_AUTOLIST_REACHABLE, 0, false, 40000);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/check", g_buf, sizeof(g_buf)));
+    cJSON *st = wait_status(check_done, NULL);
+    ASSERT_EQ(2, (int)num_of(st, "switchedOff"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    ASSERT_FALSE(rule_of(r.app, "up.example")->enable);
+    ASSERT_FALSE(rule_of(r.app, "mem.example")->enable);
+    rig_down(&r);
+    const char *groups = saved_groups(dir);
+    ASSERT(groups != NULL);
+    ASSERTm(groups, saved_enable_is(groups, "up.example", false));
+    ASSERTm(groups, saved_enable_is(groups, "down.example", true));
+    ASSERTm(groups, strstr(groups, "mem.example") == NULL);
+    PASS();
+}
+
+TEST a_switch_off_reaches_the_file_and_skips_an_unsaved_rule(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    enum greatest_test_res res = a_switch_off_reaches_the_file_in(dir);
+    return res;
 }
 
 TEST short_after_domain_listing_keeps_rule(void) {
@@ -2699,6 +2952,10 @@ int main(int argc, char **argv) {
     RUN_TEST(no_connect_probe_adds_in_add_mode);
     RUN_TEST(domain_listing_marks_most_failed_host);
     RUN_TEST(short_after_domain_listing_keeps_rule);
+    RUN_TEST(an_add_writes_its_rule_over_the_saved_groups_only);
+    RUN_TEST(an_automatic_add_logs_no_config_warning);
+    RUN_TEST(an_add_into_a_group_never_saved_warns_and_writes_nothing);
+    RUN_TEST(a_switch_off_reaches_the_file_and_skips_an_unsaved_rule);
     RUN_TEST(syn_domain_nomination_lists_by_domain);
     RUN_TEST(wan_unreachable_warns_until_a_check_passes);
     RUN_TEST(status_counts_ambiguous_flows);

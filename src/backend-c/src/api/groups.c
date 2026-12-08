@@ -49,6 +49,10 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
         firc_group_list_free(list);
         return NULL;
     }
+    if (src->saved_url != NULL && firc_strset(&list->saved_url, src->saved_url) != FIRC_OK) {
+        firc_group_list_free(list);
+        return NULL;
+    }
     list->id = src->id;
     list->via_group = src->via_group;
     list->interval = src->interval;
@@ -138,6 +142,10 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
     }
     if (paired != NULL) {
         list->last_update = paired->last_update;
+        if (paired->saved_url != NULL && firc_strset(&list->saved_url, paired->saved_url) != FIRC_OK) {
+            firc_group_list_free(list);
+            return FIRC_ERR_NOMEM;
+        }
         for (size_t i = 0; i < paired->n_overrides; i++) {
             const firc_sub_override_t *o = paired->overrides[i];
             firc_sub_rule_key_t key = {o->rule, o->list_type, o->proto, o->ports};
@@ -714,6 +722,7 @@ cJSON *firc_groups_list_json(const firc_group_list_t *l) {
     firc_id_format(l->id, id_buf);
     if (cJSON_AddStringToObject(obj, "id", id_buf) == NULL ||
         cJSON_AddStringToObject(obj, "url", l->url ? l->url : "") == NULL ||
+        cJSON_AddStringToObject(obj, "savedUrl", l->saved_url ? l->saved_url : "") == NULL ||
         cJSON_AddNumberToObject(obj, "interval", l->interval) == NULL ||
         cJSON_AddNumberToObject(obj, "lastUpdate", l->last_update) == NULL ||
         cJSON_AddNumberToObject(obj, "rulesTotal", (double)l->rules.n) == NULL ||

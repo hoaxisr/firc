@@ -16,5 +16,4 @@ groups:
   - id: RANDOM
     url: https://example.com/five.txt
     interval: 86400
-    last_update: 1700000000
     overrides: []

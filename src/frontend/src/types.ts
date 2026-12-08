@@ -87,6 +87,7 @@ export const syncIdle = (): SyncState => ({ state: "idle", error: "", lastCheck:
 export const GroupListSchema = object({
   id: fallback(pipe(string(), length(8), regex(/^[0-9a-f]{8}/)), () => randomId()),
   url: fallback(string(), ""),
+  savedUrl: optional(string()),
   interval: fallback(optional(number()), 86400),
   viaGroup: optional(boolean()),
   lastUpdate: fallback(optional(number()), 0),

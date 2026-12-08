@@ -330,6 +330,150 @@ describe("a group's list, synced over its event stream", () => {
     }
   });
 
+  it("a sync of an edited url leaves the url for the Save to write", async () => {
+    const id = "a1b2c3e5";
+    const next = `https://example.com/${id}-next.txt`;
+    const streams = syncStreams();
+    const queued = listRecord(id, "queued");
+    queued.lists[0].url = next;
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/sync`]: { status: 202, json: queued },
+      [`/groups/${id}/sync/events`]: (init) => ({ body: streams.body(init.signal) }),
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: { json: rulesPage(2) },
+    });
+
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id)]);
+      store.open_state[id] = true;
+      store.setListUrl(id, LID, next);
+
+      await withWindowStub(async () => {
+        const pending = store.lists.syncList(id, LID);
+        const source = await streams.open(1);
+        source.emit("done", listEvent(id, "idle", 2, { url: next }));
+        source.close();
+        await pending;
+
+        assert.strictEqual(store.data[0].lists[0].url, next);
+        assert.strictEqual(store.listMetaDirty(id, LID), true, "the new url is not on disk yet");
+        assert.strictEqual(store.canSave, true);
+      });
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a list synced to a url the file does not hold is still unsaved after a remount", async () => {
+    const id = "a1b2c3e6";
+    const saved = `https://example.com/${id}.txt`;
+    const next = `https://example.com/${id}-next.txt`;
+    const streams = syncStreams();
+    const queued = listRecord(id, "queued");
+    Object.assign(queued.lists[0], { url: next, savedUrl: saved });
+    const remounted = {
+      ...makeGroup(id),
+      lists: [{ ...makeGroup(id).lists[0], url: next, savedUrl: saved }],
+    };
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/sync`]: { status: 202, json: queued },
+      [`/groups/${id}/sync/events`]: (init) => ({ body: streams.body(init.signal) }),
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: { json: rulesPage(2) },
+      "/groups?with_rules=true": { json: { groups: [remounted] } },
+    });
+
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id)]);
+      store.open_state[id] = true;
+      store.setListUrl(id, LID, next);
+
+      await withWindowStub(async () => {
+        const pending = store.lists.syncList(id, LID);
+        const source = await streams.open(1);
+        source.emit("done", listEvent(id, "idle", 2, { url: next, savedUrl: saved }));
+        source.close();
+        await pending;
+
+        await store.mount();
+        assert.strictEqual(store.data[0].lists[0].url, next);
+        assert.strictEqual(store.listMetaDirty(id, LID), true, "the file still holds the old url");
+        assert.strictEqual(store.canSave, true);
+      });
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("typing the old url back while the daemon holds the synced one still offers a Save", async () => {
+    const id = "a1b2c3e7";
+    const saved = `https://example.com/${id}.txt`;
+    const next = `https://example.com/${id}-next.txt`;
+    const streams = syncStreams();
+    const queued = listRecord(id, "queued");
+    Object.assign(queued.lists[0], { url: next, savedUrl: saved });
+    const stub = installFetchStub({
+      [`/groups/${id}/lists/${LID}/sync`]: { status: 202, json: queued },
+      [`/groups/${id}/sync/events`]: (init) => ({ body: streams.body(init.signal) }),
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: { json: rulesPage(2) },
+    });
+
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id)]);
+      store.open_state[id] = true;
+      store.setListUrl(id, LID, next);
+
+      await withWindowStub(async () => {
+        const pending = store.lists.syncList(id, LID);
+        const source = await streams.open(1);
+        source.emit("done", listEvent(id, "idle", 2, { url: next, savedUrl: saved }));
+        source.close();
+        await pending;
+      });
+
+      store.setListUrl(id, LID, saved);
+      assert.strictEqual(store.data[0].lists[0].url, saved);
+      assert.strictEqual(store.listMetaDirty(id, LID), true, "the daemon routes by the other url");
+      assert.strictEqual(store.canSave, true);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a url synced elsewhere and typed back here still offers a Save", async () => {
+    const id = "a1b2c3e8";
+    const saved = `https://example.com/${id}.txt`;
+    const next = `https://example.com/${id}-next.txt`;
+    const streams = syncStreams();
+    const stub = installFetchStub({
+      [`/groups/${id}/sync/events`]: (init) => ({ body: streams.body(init.signal) }),
+      [`/groups/${id}/lists/${LID}/rules?offset=0&limit=50`]: { json: rulesPage(2) },
+    });
+
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup(id);
+      group.lists[0] = { ...group.lists[0], url: saved, savedUrl: saved };
+      seed(store, [group]);
+      store.data[0].lists[0].sync = { state: "fetching", error: "", lastCheck: 0 };
+
+      await withWindowStub(async () => {
+        const follow = store.lists.followSync(id);
+        const source = await streams.open(1);
+        source.emit("done", listEvent(id, "idle", 2, { url: next, savedUrl: saved }));
+        source.close();
+        await follow;
+      });
+
+      assert.strictEqual(store.data[0].lists[0].url, next);
+      store.setListUrl(id, LID, saved);
+      assert.strictEqual(store.listMetaDirty(id, LID), true, "the daemon routes by the other url");
+    } finally {
+      stub.restore();
+    }
+  });
+
   it("progress events are visible while the stream is open", async () => {
     const id = "b2c3d4e5";
     const streams = syncStreams();
@@ -1007,6 +1151,34 @@ describe("a Save that starts a sync", () => {
     }
   });
 
+  it("a Save of a re-pointed list leaves nothing to save", async () => {
+    const id = "5a0e0009";
+    const saved = `https://example.com/${id}.txt`;
+    const next = `https://example.com/${id}-next.txt`;
+    const stub = installFetchStub({
+      "/groups?save=true": { json: { status: "ok" } },
+    });
+
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup(id);
+      group.lists[0] = { ...group.lists[0], url: saved, savedUrl: saved };
+      seed(store, [group]);
+      store.setListUrl(id, LID, next);
+      assert.strictEqual(store.listMetaDirty(id, LID), true, "fixture: the edit is unsaved");
+
+      await withWindowStub(async () => {
+        await store.saveChanges();
+      });
+
+      assert.strictEqual(store.data[0].lists[0].url, next);
+      assert.strictEqual(store.listMetaDirty(id, LID), false);
+      assert.strictEqual(store.canSave, false);
+    } finally {
+      stub.restore();
+    }
+  });
+
   // Catches the Save's own superseded sync being toasted as "Sync failed: list url changed".
   it("the old url's sync ended by the Save is not reported as failed", async () => {
     const id = "5a0e0002";
@@ -1189,6 +1361,50 @@ describe("a Save that starts a sync", () => {
         source.close();
         await settle();
       });
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a failed Save keeps the url the daemon took as the one it holds", async () => {
+    const id = "5a0e000a";
+    const other = "5a0e000b";
+    const saved = `https://example.com/${id}.txt`;
+    const next = `https://example.com/${id}-next.txt`;
+    const streams = syncStreams();
+    const stub = installFetchStub({
+      [`/groups/${other}/lists/${LID}/rules?offset=0&limit=50`]: { json: rulesPage(3) },
+      "/groups": { json: { groups: [queuedRecord(id, next), makeGroup(other, 3)] } },
+      [`/groups/${other}/lists/${LID}/rules?save=true`]: {
+        status: 500,
+        json: { error: "disk full" },
+      },
+      "/system/config/save": { json: { status: "ok" } },
+      [`/groups/${id}/sync/events`]: (init) => ({ body: streams.body(init.signal) }),
+    });
+
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup(id);
+      group.lists[0] = { ...group.lists[0], url: saved, savedUrl: saved };
+      seed(store, [group, makeGroup(other, 3)]);
+      store.open_state[other] = true;
+      await store.lists.loadRules(other, LID, 0);
+      store.lists.pageState[K(other)].rules[0].enable = false;
+      store.setListUrl(id, LID, next);
+
+      await withWindowStub(async (toasts) => {
+        await store.saveChanges();
+        assert.ok(!toasts.some((t) => t.content === "Saved"), "fixture: the Save failed");
+        const source = await streams.open(1);
+        source.emit("done", failedEvent(id, "stopped"));
+        source.close();
+        await settle();
+      });
+
+      assert.strictEqual(store.data[0].lists[0].url, next);
+      store.setListUrl(id, LID, saved);
+      assert.strictEqual(store.listMetaDirty(id, LID), true, "the daemon routes by the other url");
     } finally {
       stub.restore();
     }

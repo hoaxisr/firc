@@ -679,13 +679,6 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
     if (r == GET_OK) {
         l->interval = (uint32_t)v;
     }
-    r = get_uint64(map_get(doc, n, "last_update"), UINT32_MAX, &v, &err);
-    if (r == GET_ERR) {
-        return err;
-    }
-    if (r == GET_OK) {
-        l->last_update = (uint32_t)v;
-    }
 
     /* keyed by the rule's text, the type the list gave it, and its proto/ports */
     node_t *ovr = map_get(doc, n, "overrides");

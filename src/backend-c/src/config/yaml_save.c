@@ -281,8 +281,6 @@ static void emit_group_list(emitter_ctx_t *ctx, const firc_group_list_t *l)
     }
     emit_plain(ctx, "interval");
     emit_u64(ctx, l->interval);
-    emit_plain(ctx, "last_update");
-    emit_u64(ctx, l->last_update);
     emit_plain(ctx, "overrides");
     seq_start(ctx, l->n_overrides == 0);
     for (size_t i = 0; i < l->n_overrides; i++) {

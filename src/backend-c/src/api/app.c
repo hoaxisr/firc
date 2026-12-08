@@ -21,6 +21,8 @@
 #include "firc/json.h"
 #include "firc/utf8.h"
 #include "firc/hash.h"
+#include "firc/atomic_write.h"
+#include "firc/yamlio.h"
 #include "firc/listcache.h"
 #include "firc/log.h"
 #include "firc/logrep.h"
@@ -203,6 +205,8 @@ struct firc_app {
     const char *config_path; /* borrowed; NULL means an applied sync writes no file */
     const char *config_version;
     const char *lists_cache_dir;
+    char *saved_groups;
+    size_t saved_groups_len;
     /* _Atomic/relaxed: committer reads it per pass while the loop writes it; a plain bool here is a data race */
     _Atomic bool tap_open;
     int64_t tap_ends_at;
@@ -1456,7 +1460,8 @@ firc_app_t *firc_app_create(const firc_app_deps_t *deps) {
             return NULL;
         }
     }
-    if (firc_app_config_copy(&app->saved, &app->cfg->app) != FIRC_OK) {
+    if (firc_app_config_copy(&app->saved, &app->cfg->app) != FIRC_OK ||
+        firc_app_mark_groups_saved(app) != FIRC_OK) {
         firc_app_destroy(app);
         return NULL;
     }
@@ -1550,6 +1555,7 @@ void firc_app_destroy(firc_app_t *app) {
     pthread_mutex_destroy(&app->snap_mu);
     pthread_mutex_destroy(&app->sync_mu);
     firc_app_config_clear(&app->saved);
+    free(app->saved_groups);
     free(app);
 }
 
@@ -2428,6 +2434,7 @@ static void sync_landed(firc_app_t *app, firc_group_list_t *list, const firc_sub
         return;
     }
     list->cached_at = ev->cached_at;
+    list->last_update = ev->cached_at > 0 && ev->cached_at <= (int64_t)UINT32_MAX ? (uint32_t)ev->cached_at : 0;
     firc_err_t qerr = firc_app_request_sync_unlocked(app, ev->group_id, ev->list_id);
     if (qerr != FIRC_OK) {
         FIRC_WARN("\"%s\": could not ask for the fetch its cached list is owed: %s", name, firc_err_str(qerr));
@@ -2452,7 +2459,7 @@ typedef struct sync_item {
     firc_sub_rules_t prev_rules;
     uint32_t prev_last_check;
     uint32_t prev_last_update;
-    uint64_t refresh_ms, compare_ms, rebuild_ms, snapshot_ms, save_ms;
+    uint64_t refresh_ms, compare_ms, rebuild_ms, snapshot_ms;
 } sync_item_t;
 
 typedef struct sync_batch {
@@ -2617,7 +2624,6 @@ static void flush_sync_batch(firc_app_t *app, sync_batch_t *b) {
 
     release_dns_snapshot(app); /* before anything new is built: holding both was the transition the router could not survive. Old rules stay until the resync succeeds, for the rollback. */
     sync_item_t *last = NULL;
-    bool save = false;
     for (size_t i = 0; i < b->n; i++) {
         if (!b->items[i].staged) { continue; }
         firc_id_t gid = b->items[i].ev->group_id;
@@ -2637,7 +2643,6 @@ static void flush_sync_batch(firc_app_t *app, sync_batch_t *b) {
             }
             keep_staged(app, o);
             first_load = first_load || o->first_load;
-            save = save || !o->ev->from_cache;
         }
         if (err != FIRC_OK) {
             firc_err_t rollback_err = group_rs != NULL ? sync_group_ruleset_locked(app, group_rs) : FIRC_ERR_NOENT;
@@ -2656,16 +2661,6 @@ static void flush_sync_batch(firc_app_t *app, sync_batch_t *b) {
         if (b->items[i].sweep_after) { sweep_after_first_load(app, b->items[i].ev->group_id); }
     }
 
-    /* written here and nowhere else now: the sync route has no save parameter to gate it on */
-    if (save && app->config_path != NULL) {
-        uint64_t t4 = sync_mono_ms();
-        firc_err_t serr = firc_app_save_groups(app, app->config_path,
-                                               app->config_version != NULL ? app->config_version : "");
-        if (serr != FIRC_OK) {
-            FIRC_ERROR("failed to save the groups file: %s", firc_err_str(serr));
-        }
-        last->save_ms = sync_mono_ms() - t4;
-    }
 }
 
 static void finish_sync_item(const sync_item_t *it) {
@@ -2673,10 +2668,10 @@ static void finish_sync_item(const sync_item_t *it) {
     it->list->sync_progress.applying = false;
     if (it->ev->result == FIRC_SUB_RESULT_PARSED) { /* tools/bench/run_sub_cost.sh sums this format */
         FIRC_DEBUG("%s: sync applied: refresh %llu ms, compare %llu ms, "
-                   "rebuild %llu ms, snapshot %llu ms, save %llu ms, rules %zu",
+                   "rebuild %llu ms, snapshot %llu ms, rules %zu",
                    it->name, (unsigned long long)it->refresh_ms, (unsigned long long)it->compare_ms,
                    (unsigned long long)it->rebuild_ms, (unsigned long long)it->snapshot_ms,
-                   (unsigned long long)it->save_ms, it->list->rules.n);
+                   it->list->rules.n);
     }
 }
 
@@ -3155,14 +3150,6 @@ firc_err_t firc_app_set_list_url(firc_app_t *app, firc_id_t id, firc_id_t list_i
         return FIRC_ERR_NOMEM;
     }
     /* the body hash is kept deliberately: it hashes the list, not the address */
-    if (app->config_path != NULL) {
-        firc_err_t serr = firc_app_save_groups(app, app->config_path,
-                                               app->config_version != NULL ? app->config_version
-                                                                           : "");
-        if (serr != FIRC_OK) {
-            FIRC_ERROR("failed to save the groups file: %s", firc_err_str(serr));
-        }
-    }
     return FIRC_OK;
 }
 
@@ -3276,9 +3263,29 @@ static bool sync_worker_emit(void *ud, firc_sub_event_t *ev) {
     return true;
 }
 
+static uint32_t cached_time_of(const char *dir, const char *url) {
+    if (dir == NULL || url == NULL || url[0] == '\0') { return 0; }
+    char key[17];
+    firc_listcache_key(url, key);
+    time_t at = 0;
+    firc_err_t err = firc_listcache_stamp(dir, key, &at);
+    return err == FIRC_OK && at > 0 && (uint64_t)at <= UINT32_MAX ? (uint32_t)at : 0;
+}
+
+static void date_disabled_lists(firc_app_t *app) {
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        firc_group_t *g = app->cfg->groups[i];
+        if (g->enable) { continue; }
+        for (size_t j = 0; j < g->n_lists; j++) {
+            g->lists[j]->last_update = cached_time_of(app->lists_cache_dir, g->lists[j]->url);
+        }
+    }
+}
+
 firc_err_t firc_app_start_list_worker(firc_app_t *app) {
     if (app->sub_worker != NULL) { return FIRC_ERR_STATE; }
     if (app->loop == NULL) { return FIRC_ERR_STATE; } /* a worker that can fetch but not report is worse than none */
+    date_disabled_lists(app);
 
     app->sub_worker = firc_sub_worker_new(FIRC_SUB_WORKER_CAPACITY, sync_worker_emit, app, app->lists_cache_dir);
     if (app->sub_worker == NULL) { return FIRC_ERR_NOMEM; }
@@ -3418,15 +3425,94 @@ firc_err_t firc_app_list_interfaces(const firc_kn_aliases_t *aliases, const firc
     return FIRC_OK;
 }
 
+static void free_urls(char **urls, size_t n) {
+    for (size_t i = 0; urls != NULL && i < n; i++) { free(urls[i]); }
+    free(urls);
+}
+
+static firc_err_t copy_saved_urls(const firc_app_t *app, char ***out, size_t *out_n) {
+    size_t n = 0;
+    for (size_t i = 0; i < app->cfg->n_groups; i++) { n += app->cfg->groups[i]->n_lists; }
+    char **urls = calloc(n + 1, sizeof(*urls));
+    if (urls == NULL) { return FIRC_ERR_NOMEM; }
+    size_t k = 0;
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        const firc_group_t *g = app->cfg->groups[i];
+        for (size_t j = 0; j < g->n_lists; j++, k++) {
+            urls[k] = strdup(g->lists[j]->url != NULL ? g->lists[j]->url : "");
+            if (urls[k] == NULL) {
+                free_urls(urls, k);
+                return FIRC_ERR_NOMEM;
+            }
+        }
+    }
+    *out = urls;
+    *out_n = n;
+    return FIRC_OK;
+}
+
+static void take_saved_groups(firc_app_t *app, char **urls, char *data, size_t len) {
+    size_t k = 0;
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        firc_group_t *g = app->cfg->groups[i];
+        for (size_t j = 0; j < g->n_lists; j++, k++) {
+            free(g->lists[j]->saved_url);
+            g->lists[j]->saved_url = urls[k];
+        }
+    }
+    free(urls);
+    free(app->saved_groups);
+    app->saved_groups = data;
+    app->saved_groups_len = len;
+}
+
+firc_err_t firc_app_mark_groups_saved(firc_app_t *app) {
+    char *data = NULL;
+    size_t len = 0;
+    firc_err_t err = firc_config_save_buffer_part(app->cfg, app->config_version != NULL ? app->config_version : "",
+                                                  FIRC_CFG_GROUPS, &data, &len);
+    char **urls = NULL;
+    size_t n = 0;
+    if (err == FIRC_OK) { err = copy_saved_urls(app, &urls, &n); }
+    if (err != FIRC_OK) {
+        free(data);
+        return err;
+    }
+    take_saved_groups(app, urls, data, len);
+    return FIRC_OK;
+}
+
+firc_err_t firc_app_reload_groups(firc_app_t *app, firc_group_t **groups, size_t n) {
+    firc_err_t err = firc_app_replace_groups(app, groups, n);
+    if (err != FIRC_OK) { return err; }
+    err = firc_app_mark_groups_saved(app);
+    if (err != FIRC_OK) {
+        FIRC_ERROR("groups reloaded, but their saved copy was not kept: %s", firc_err_str(err));
+    }
+    return FIRC_OK;
+}
+
 firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path, const char *version) {
     /* derived here rather than carried alongside conf_path, so the two paths cannot drift apart */
     char groups_path[4096];
     firc_err_t err = firc_config_groups_path(conf_path, groups_path, sizeof(groups_path));
     if (err != FIRC_OK) { return err; }
     app->groups_saves++;
-    err = firc_config_save_part_file(app->cfg, version, FIRC_CFG_GROUPS, groups_path);
-    if (err == FIRC_OK) { firc_app_sweep_list_cache(app); }
-    return err;
+    char *data = NULL;
+    size_t len = 0;
+    char **urls = NULL;
+    size_t n = 0;
+    err = firc_config_save_buffer_part(app->cfg, version, FIRC_CFG_GROUPS, &data, &len);
+    if (err == FIRC_OK) { err = copy_saved_urls(app, &urls, &n); }
+    if (err == FIRC_OK) { err = firc_atomic_write(groups_path, data, len); }
+    if (err != FIRC_OK) {
+        free_urls(urls, n);
+        free(data);
+        return err;
+    }
+    take_saved_groups(app, urls, data, len);
+    firc_app_sweep_list_cache(app);
+    return FIRC_OK;
 }
 
 void firc_app_sweep_list_cache(firc_app_t *app) {
@@ -4634,11 +4720,96 @@ static void autolist_count_add(firc_app_t *app, int64_t now) {
     app->al_added_at = (app->al_added_at + 1) % AL_ADDS_PER_HOUR;
 }
 
+static size_t rule_index_by_id(const firc_group_t *g, firc_id_t id) {
+    for (size_t i = 0; i < g->n_rules; i++) {
+        if (firc_id_equal(g->rules[i]->id, id)) { return i; }
+    }
+    return SIZE_MAX;
+}
+
+static firc_err_t put_saved_rule(firc_group_t *g, const firc_rule_t *rule, bool is_new) {
+    size_t at = rule_index_by_id(g, rule->id);
+    if (at == SIZE_MAX && !is_new) { return FIRC_OK; }
+    firc_rule_t *copy = NULL;
+    firc_err_t err = firc_rule_dup(rule, &copy);
+    if (err != FIRC_OK) { return err; }
+    if (at == SIZE_MAX) {
+        err = firc_group_add_rule(g, copy);
+        if (err != FIRC_OK) { firc_rule_free(copy); }
+        return err;
+    }
+    firc_rule_free(g->rules[at]);
+    g->rules[at] = copy;
+    return FIRC_OK;
+}
+
+static firc_err_t autolist_save_change(firc_app_t *app, const firc_group_t *live, firc_rule_t *const *fresh,
+                                       const bool *is_new, size_t n) {
+    firc_id_t gid = live->id;
+    if (app->config_path == NULL || app->saved_groups == NULL || n == 0) { return FIRC_OK; }
+    char groups_path[4096];
+    firc_err_t err = firc_config_groups_path(app->config_path, groups_path, sizeof(groups_path));
+    if (err != FIRC_OK) { return err; }
+    firc_config_t disk;
+    err = firc_config_init_defaults(&disk);
+    if (err != FIRC_OK) { return err; }
+    firc_log_mute_thread(true);
+    err = firc_config_load_buffer(&disk, app->saved_groups, app->saved_groups_len);
+    firc_log_mute_thread(false);
+    firc_group_t *dg = NULL;
+    for (size_t i = 0; err == FIRC_OK && dg == NULL && i < disk.n_groups; i++) {
+        if (firc_id_equal(disk.groups[i]->id, gid)) { dg = disk.groups[i]; }
+    }
+    if (err != FIRC_OK || dg == NULL) {
+        firc_config_clear(&disk);
+        if (err == FIRC_OK) {
+            FIRC_WARN("autolist: group \"%s\" is not in the saved groups.yaml, so its change was not written and "
+                      "lasts until a restart",
+                      live->name != NULL ? live->name : "");
+        }
+        return err;
+    }
+    for (size_t i = 0; err == FIRC_OK && i < n; i++) { err = put_saved_rule(dg, fresh[i], is_new[i]); }
+    char *data = NULL;
+    size_t len = 0;
+    const char *version = app->config_version != NULL ? app->config_version : "";
+    if (err == FIRC_OK) { err = firc_config_save_buffer_part(&disk, version, FIRC_CFG_GROUPS, &data, &len); }
+    firc_config_clear(&disk);
+    if (err == FIRC_OK) { err = firc_atomic_write(groups_path, data, len); }
+    if (err != FIRC_OK) {
+        free(data);
+        return err;
+    }
+    free(app->saved_groups);
+    app->saved_groups = data;
+    app->saved_groups_len = len;
+    return FIRC_OK;
+}
+
 static firc_err_t autolist_set_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next) {
-    bool unsaved = false;
-    firc_err_t err = firc_app_set_hand_rules(app, rs, next, app->config_path, app->config_version, &unsaved);
-    if (err == FIRC_OK) { return FIRC_OK; }
     const firc_group_t *g = firc_ruleset_group(rs);
+    firc_rule_t **fresh = calloc(next->n_rules + 1, sizeof(*fresh));
+    bool *is_new = calloc(next->n_rules + 1, sizeof(*is_new));
+    size_t n = 0;
+    for (size_t i = 0; fresh != NULL && is_new != NULL && i < next->n_rules; i++) {
+        bool kept = false;
+        for (size_t k = 0; !kept && k < g->n_rules; k++) { kept = g->rules[k] == next->rules[i]; }
+        if (kept) { continue; }
+        fresh[n] = next->rules[i];
+        is_new[n] = rule_index_by_id(g, next->rules[i]->id) == SIZE_MAX;
+        n++;
+    }
+    bool unsaved = false;
+    firc_err_t err = fresh == NULL || is_new == NULL ? FIRC_ERR_NOMEM : FIRC_OK;
+    if (err == FIRC_OK) { err = firc_app_set_hand_rules(app, rs, next, NULL, NULL, &unsaved); }
+    if (err == FIRC_OK) {
+        unsaved = true;
+        err = autolist_save_change(app, firc_ruleset_group(rs), fresh, is_new, n);
+    }
+    free(fresh);
+    free(is_new);
+    if (err == FIRC_OK) { return FIRC_OK; }
+    g = firc_ruleset_group(rs);
     const char *name = g->name != NULL ? g->name : "";
     if (unsaved) {
         FIRC_ERROR("autolist: group \"%s\" changed, but groups.yaml not saved: %s", name, firc_err_str(err));

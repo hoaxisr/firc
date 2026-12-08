@@ -29,6 +29,8 @@ firc_err_t firc_listcache_write(const char *dir, const char *key, const uint8_t 
 firc_err_t firc_listcache_read(const char *dir, const char *key, uint8_t **body, size_t *len,
                                uint8_t hash[32], time_t *mtime);
 
+firc_err_t firc_listcache_stamp(const char *dir, const char *key, time_t *mtime);
+
 /* Removes dir/<key>-<hash16>; a missing file is FIRC_OK. */
 firc_err_t firc_listcache_remove(const char *dir, const char *key, const uint8_t hash[32]);
 

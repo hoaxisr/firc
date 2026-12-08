@@ -70,8 +70,18 @@ static const char *level_tag(firc_log_level_t level)
     return "ERR";
 }
 
+static _Thread_local bool g_muted;
+
+void firc_log_mute_thread(bool on)
+{
+    g_muted = on;
+}
+
 FIRC_PRINTF(3, 0) static void vlog(firc_log_level_t level, const char *source, const char *fmt, va_list ap)
 {
+    if (g_muted) {
+        return;
+    }
     char buf[FIRC_LOG_LINE_MAX];
     struct timespec ts;
     struct tm tm;

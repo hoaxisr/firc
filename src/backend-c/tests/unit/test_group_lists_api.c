@@ -3186,30 +3186,176 @@ TEST sync_with_body_url_stores_the_url_before_queuing(void) {
     PASS();
 }
 
-/* Catches: a url change kept only in memory when the sync finds the list unchanged. */
-TEST a_url_only_change_is_persisted(void) {
+static bool read_groups_file(const harness_t *h, char *out, size_t cap) {
+    char groups[160];
+    snprintf(groups, sizeof(groups), "%s/groups.yaml", h->cfg_dir);
+    FILE *f = fopen(groups, "r");
+    if (f == NULL) { return false; }
+    size_t got = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[got] = '\0';
+    return true;
+}
+
+TEST a_list_sync_does_not_write_a_group_created_without_save(void) {
     harness_t *h = harness_start_saving();
     ASSERT(h != NULL);
     ASSERT_EQ(200, create_stub_group("/list"));
     ASSERT(wait_settled(GID, 5000));
-    char body[256];
-    snprintf(body, sizeof(body), "{\"url\":\"%s\"}", stub_url("/list2"));
-    ASSERT_EQ(202, do_request("POST", "/api/v1/groups/" GID "/lists/" L0 "/sync", body, NULL));
-    ASSERT(wait_settled(GID, 5000));
-
-    char groups[160];
-    snprintf(groups, sizeof(groups), "%s/groups.yaml", h->cfg_dir);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" GID, NULL, &out));
+    ASSERT_EQ_FMT(2.0, jnum(list0_of(out), "rulesTotal"), "%f");
+    cJSON_Delete(out);
     char file[8192] = {0};
-    FILE *f = fopen(groups, "r");
-    ASSERTm("the daemon wrote a groups file", f != NULL);
-    size_t got = fread(file, 1, sizeof(file) - 1, f);
-    fclose(f);
-    file[got] = '\0';
-    ASSERTm("the new url is on disk", strstr(file, stub_url("/list2")) != NULL);
+    bool written = read_groups_file(h, file, sizeof(file));
+    ASSERTm("the unsaved group is not on disk", !written || strstr(file, GID) == NULL);
     harness_stop(h);
     PASS();
 }
 
+TEST a_url_change_without_save_leaves_the_groups_file_unchanged(void) {
+    harness_t *h = harness_start_saving();
+    ASSERT(h != NULL);
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list"));
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
+    ASSERT(wait_settled(GID, 5000));
+    char before[8192] = {0};
+    ASSERT(read_groups_file(h, before, sizeof(before)));
+    ASSERT(strstr(before, stub_url("/list")) != NULL);
+
+    snprintf(body, sizeof(body), "{\"url\":\"%s\"}", stub_url("/list2"));
+    ASSERT_EQ(202, do_request("POST", "/api/v1/groups/" GID "/lists/" L0 "/sync", body, NULL));
+    ASSERT(wait_settled(GID, 5000));
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" GID, NULL, &out));
+    ASSERT_STR_EQ(stub_url("/list2"), jstr(list0_of(out), "url"));
+    cJSON_Delete(out);
+
+    char after[8192] = {0};
+    ASSERT(read_groups_file(h, after, sizeof(after)));
+    ASSERT_STR_EQ(before, after);
+    harness_stop(h);
+    PASS();
+}
+
+
+static const char *saved_url_of(cJSON *out) {
+    const char *v = jstr(list0_of(out), "savedUrl");
+    return v != NULL ? v : "(absent)";
+}
+
+TEST the_saved_url_survives_a_sync_and_moves_with_a_save(void) {
+    harness_t *h = harness_start_saving();
+    ASSERT(h != NULL);
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list"));
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", body, &out));
+    ASSERT_STR_EQm("never saved", "", saved_url_of(out));
+    cJSON_Delete(out);
+    out = NULL;
+    snprintf(body, sizeof(body),
+             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list"));
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID "?save=true", body, &out));
+    ASSERT_STR_EQ(stub_url("/list"), saved_url_of(out));
+    cJSON_Delete(out);
+    out = NULL;
+    ASSERT(wait_settled(GID, 5000));
+
+    snprintf(body, sizeof(body), "{\"url\":\"%s\"}", stub_url("/list2"));
+    ASSERT_EQ(202, do_request("POST", "/api/v1/groups/" GID "/lists/" L0 "/sync", body, NULL));
+    ASSERT(wait_settled(GID, 5000));
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" GID, NULL, &out));
+    ASSERT_STR_EQ(stub_url("/list2"), jstr(list0_of(out), "url"));
+    ASSERT_STR_EQm("the file still has the old url", stub_url("/list"), saved_url_of(out));
+    cJSON_Delete(out);
+    out = NULL;
+
+    snprintf(body, sizeof(body),
+             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list2"));
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID, body, &out));
+    ASSERT_STR_EQm("a PUT without save keeps it", stub_url("/list"), saved_url_of(out));
+    cJSON_Delete(out);
+    out = NULL;
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID "?save=true", body, &out));
+    ASSERT_STR_EQ(stub_url("/list2"), saved_url_of(out));
+    cJSON_Delete(out);
+    ASSERT(wait_settled(GID, 5000));
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct reload_job {
+    firc_app_t *app;
+    const char *doc;
+    firc_err_t err;
+} reload_job_t;
+
+static void reload_on_loop(void *arg) {
+    reload_job_t *j = arg;
+    firc_config_t c;
+    j->err = firc_config_init_defaults(&c);
+    if (j->err == FIRC_OK) { j->err = firc_config_load_buffer(&c, j->doc, strlen(j->doc)); }
+    if (j->err == FIRC_OK) {
+        firc_group_t **groups = c.groups;
+        size_t n = c.n_groups;
+        c.groups = NULL;
+        c.n_groups = 0;
+        j->err = firc_app_reload_groups(j->app, groups, n);
+    }
+    firc_config_clear(&c);
+}
+
+TEST a_reload_marks_the_reloaded_urls_saved(void) {
+    harness_t *h = harness_start_saving();
+    ASSERT(h != NULL);
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list"));
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
+    ASSERT(wait_settled(GID, 5000));
+    char doc[512];
+    snprintf(doc, sizeof(doc),
+             "groups:\n  - id: " GID "\n    name: g\n    interface: lo\n    lists:\n      - id: " L0 "\n        url: %s\n",
+             stub_url("/list2"));
+    reload_job_t j = {.app = h->app, .doc = doc, .err = FIRC_ERR_INVAL};
+    ASSERT(on_loop(h, reload_on_loop, &j));
+    ASSERT_EQ(FIRC_OK, j.err);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" GID, NULL, &out));
+    ASSERT_STR_EQ(stub_url("/list2"), jstr(list0_of(out), "url"));
+    ASSERT_STR_EQ(stub_url("/list2"), saved_url_of(out));
+    cJSON_Delete(out);
+    ASSERT(wait_settled(GID, 5000));
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_put_without_lists_keeps_the_saved_url(void) {
+    harness_t *h = harness_start_saving();
+    ASSERT(h != NULL);
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             stub_url("/list"));
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
+    ASSERT(wait_settled(GID, 5000));
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID, "{\"name\":\"renamed\",\"interface\":\"lo\"}", &out));
+    ASSERT_STR_EQ("renamed", jstr(out, "name"));
+    ASSERT_STR_EQ(stub_url("/list"), saved_url_of(out));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
 
 static bool cache_file_of(const harness_t *h, const char *url, char *out, size_t cap) {
     static const char body[] = "kept.example\n";
@@ -4073,7 +4219,11 @@ int main(int argc, char **argv) {
     RUN_TEST(sync_answers_202_with_the_record_at_queued);
     RUN_TEST(sync_without_body_uses_the_lists_url);
     RUN_TEST(sync_with_body_url_stores_the_url_before_queuing);
-    RUN_TEST(a_url_only_change_is_persisted);
+    RUN_TEST(a_list_sync_does_not_write_a_group_created_without_save);
+    RUN_TEST(a_url_change_without_save_leaves_the_groups_file_unchanged);
+    RUN_TEST(the_saved_url_survives_a_sync_and_moves_with_a_save);
+    RUN_TEST(a_reload_marks_the_reloaded_urls_saved);
+    RUN_TEST(a_put_without_lists_keeps_the_saved_url);
     RUN_TEST(a_saved_delete_of_a_list_removes_its_cached_body);
     RUN_TEST(sync_without_a_worker_is_unavailable);
     RUN_TEST(a_sync_for_an_unknown_id_is_404_whatever_url_it_names);

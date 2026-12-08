@@ -8,5 +8,4 @@ groups:
   - id: RANDOM
     url: https://example.com/crlf.txt
     interval: 86400
-    last_update: 0
     overrides: []

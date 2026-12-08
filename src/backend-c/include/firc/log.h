@@ -21,6 +21,7 @@ void firc_log_set_fd(int fd);
 void firc_log_set_output_floor(firc_log_level_t floor);
 /* Makes a pipe or socket fd non-blocking: a stalled reader drops lines instead of stalling the loop. */
 void firc_log_nonblocking(void);
+void firc_log_mute_thread(bool on);
 
 #if defined(__GNUC__) || defined(__clang__)
 #define FIRC_PRINTF(fmt_idx, arg_idx) \

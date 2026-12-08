@@ -247,6 +247,13 @@ if (!DATA.groups.some((g: any) => g.id === "7ac7e125")) {
   });
 }
 
+function markSaved() {
+  for (const group of DATA.groups) {
+    for (const list of group.lists ?? []) list.savedUrl = list.url;
+  }
+}
+markSaved();
+
 const LIVE_REASONS: Record<string, string> = {};
 let NETFILTER: Record<string, unknown> = { ok: true };
 let DNS_HOLDER: { name: string; pid: number } | null | undefined;
@@ -755,6 +762,7 @@ function applyListsFromReq(
     const list = {
       id: item.id ?? newListId({ lists: [...live, ...body.lists] }),
       url: item.url,
+      savedUrl: match?.savedUrl ?? "",
       interval,
       viaGroup,
       lastUpdate: 0,
@@ -828,6 +836,7 @@ app.put(`${API_BASE}/groups`, async (c) => {
   });
 
   DATA.groups = next;
+  if (c.req.query("save") === "true") markSaved();
   for (const list of toSync) runSync(list);
   return c.json({ groups: DATA.groups.map((g: any) => groupRes(g, true)) });
 });
@@ -881,6 +890,7 @@ app.patch(`${API_BASE}/groups/:id/lists/:lid/rules`, async (c) => {
     if (edit.type !== undefined) rule.type = edit.type;
     if (edit.enable !== undefined) rule.enable = edit.enable;
   }
+  if (c.req.query("save") === "true") markSaved();
   return c.json({ status: "ok" });
 });
 
@@ -1013,6 +1023,7 @@ app.put(`${API_BASE}/groups/:id/icon`, async (c) => {
   }
   if (icon) group.icon = icon;
   else delete group.icon;
+  if (c.req.query("save") === "true") markSaved();
   return c.json(groupRes(group));
 });
 
@@ -2517,6 +2528,7 @@ app.delete(`${API_BASE}/groups/:id/rules/:ruleId`, (c) => {
   const at = group?.rules.findIndex((r: any) => r.id === c.req.param("ruleId")) ?? -1;
   if (!group || at < 0) return c.json({ error: "not found" }, 404);
   group.rules.splice(at, 1);
+  if (c.req.query("save") === "true") markSaved();
   return c.json({});
 });
 
