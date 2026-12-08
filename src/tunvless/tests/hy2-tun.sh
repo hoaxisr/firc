@@ -29,7 +29,7 @@ ALL_CASES="hy2-tun-probe hy2-tun-tcp hy2-tun-ktcp hy2-tun-udp hy2-tun-socks hy2-
            hy2-tun-node-death hy2-tun-mixed hy2-tun-obfs-wrong hy2-tun-rss hy2-tun-many hy2-tun-streams
            hy2-tun-slow hy2-tun-threads hy2-tun-silent hy2-tun-halfclose hy2-tun-concurrent hy2-tun-first16k hy2-tun-slowdial
            hy2-tun-hop hy2-tun-hop-delay hy2-tun-hop-remote hy2-tun-hop-local hy2-tun-hop-dead hy2-tun-hop-newport hy2-tun-hop-nofd
-           hy2-tun-hop-cost"
+           hy2-tun-hop-cost hy2-tun-checkurl"
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 CASES="${*:-${CASES:-$ALL_CASES}}"
 
@@ -60,7 +60,7 @@ NSC="h2tc$$"; NSS="h2ts$$"
 S_IP=10.95.0.1; C_IP=10.95.0.2; TARGET=203.0.113.9
 rnd() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 SNI=hy2.test; PW="pw-$(rnd 8)"; OBFS="ob-$(rnd 8)"
-P_BASE=18443; P_OBFS=18444; P_D1=18446; P_D2=18447; P_STR=18448; P_SIL=18449; P_V=18450
+P_BASE=18443; P_OBFS=18444; P_D1=18446; P_D2=18447; P_STR=18448; P_SIL=18449; P_V=18450; P_VV=18451
 UUID=$(cat /proc/sys/kernel/random/uuid); SID=$(rnd 8); MASK=mask.hy2.test
 W="$(mktemp -d)"
 TPID=""
@@ -613,12 +613,59 @@ PY
 
 bg_in "$NSS" "$W/targets.log" python3 "$W/targets.py" "$TARGET"
 bg_in "$NSS" "$W/load-target.log" python3 tests/grpc-target.py "$TARGET" 8080
-bg_in "$NSS" "$W/probe1.log" python3 tests/grpc-target.py 1.1.1.1 80
-bg_in "$NSS" "$W/probe2.log" python3 tests/grpc-target.py 8.8.8.8 80
+probes_up() {
+    bg_in "$NSS" "$W/probe1.log" python3 tests/grpc-target.py 1.1.1.1 80
+    P1PID=$!
+    bg_in "$NSS" "$W/probe2.log" python3 tests/grpc-target.py 8.8.8.8 80
+    P2PID=$!
+}
+probes_up
+cat > "$W/chk.py" <<'PY'
+import socket, ssl, sys, threading
+def http(c):
+    try:
+        b = b''
+        while b'\r\n\r\n' not in b:
+            d = c.recv(4096)
+            if not d:
+                return
+            b += d
+            if b[:1] == b'\x16':
+                c.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+                return
+        path = b.split(b' ', 2)[1]
+        c.sendall(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n' if path == b'/gen_204'
+                  else b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
+    except OSError:
+        pass
+    c.close()
+def tls(ctx):
+    def f(c):
+        try:
+            t = ctx.wrap_socket(c, server_side=True)
+            t.recv(4096)
+            t.close()
+        except (OSError, ssl.SSLError):
+            c.close()
+    return f
+def serve(ip, port, fn):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((ip, port))
+    s.listen(64)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=fn, args=(c,), daemon=True).start()
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+threading.Thread(target=serve, args=(sys.argv[1], 8204, http), daemon=True).start()
+serve(sys.argv[1], 8205, tls(ctx))
+PY
+bg_in "$NSS" "$W/chk.log" python3 "$W/chk.py" "$TARGET" "$W/mask.pem" "$W/mask.key"
 bg_in "$NSS" "$W/mask.log" openssl s_server -accept "$S_IP:8443" -cert "$W/mask.pem" -key "$W/mask.key" \
     -tls1_3 -alpn h2,http/1.1 -www -quiet
 wait_ss "$NSS" -ltn ":7006" && wait_ss "$NSS" -lun "$TARGET:7000" && wait_ss "$NSS" -ltn "$TARGET:8080" &&
-    wait_ss "$NSS" -ltn "8.8.8.8:80" && wait_ss "$NSS" -ltn "$S_IP:8443" ||
+    wait_ss "$NSS" -ltn "8.8.8.8:80" && wait_ss "$NSS" -ltn "$S_IP:8443" && wait_ss "$NSS" -ltn "$TARGET:8205" ||
     { echo "hy2-tun: the targets did not start:"; cat "$W/targets.log"; exit 1; }
 
 TLS="\"security\":\"tls\",\"tlsSettings\":{\"certificates\":[{\"certificateFile\":\"$W/leaf.pem\",\"keyFile\":\"$W/leaf.key\"}]}"
@@ -627,13 +674,15 @@ inb() {
     printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"hysteria","settings":{"version":2,"clients":[{"auth":"%s"}]},"streamSettings":{"network":"hysteria",%s,%s%s}}' \
         "$1" "$S_IP" "$2" "$PW" "$TLS" "$HS" "${3:+,$3}"
 }
-OUTB='"routing":{"rules":[{"inboundTag":["b","o","s","v"],"outboundTag":"direct"}]},"outbounds":[{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["203.0.113.0/24","1.1.1.1/32","8.8.8.8/32","127.0.0.1/32","::1/128"]}]}}]'
+FRULES='"finalRules":[{"action":"allow","ip":["203.0.113.0/24","1.1.1.1/32","8.8.8.8/32","127.0.0.1/32","::1/128"]}]'
+OUTB='"dns":{"hosts":{"check.test":"203.0.113.9"}},"routing":{"rules":[{"domain":["full:check.test"],"outboundTag":"chk"},{"inboundTag":["b","o","s","v","vv"],"outboundTag":"direct"}]},"outbounds":[{"tag":"direct","protocol":"freedom","settings":{'"$FRULES"'}},{"tag":"chk","protocol":"freedom","settings":{"domainStrategy":"UseIPv4",'"$FRULES"'}}]'
 VIN="{\"tag\":\"v\",\"listen\":\"$S_IP\",\"port\":$P_V,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\"}],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"show\":false,\"dest\":\"$S_IP:8443\",\"xver\":0,\"serverNames\":[\"$MASK\"],\"privateKey\":\"$PRIV\",\"shortIds\":[\"$SID\"]}}}"
+VVIN="{\"tag\":\"vv\",\"listen\":\"$S_IP\",\"port\":$P_VV,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\",\"flow\":\"xtls-rprx-vision\"}],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"show\":false,\"dest\":\"$S_IP:8443\",\"xver\":0,\"serverNames\":[\"$MASK\"],\"privateKey\":\"$PRIV\",\"shortIds\":[\"$SID\"]}}}"
 cat > "$W/xray.json" <<JSON
 {"log":{"loglevel":"warning","access":"$W/access.log"},
  "inbounds":[$(inb b $P_BASE),
    $(inb o $P_OBFS "\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$OBFS\"}}]}"),
-   $(inb s $P_STR "\"finalmask\":{\"quicParams\":{\"maxIncomingStreams\":8}}"),$VIN],
+   $(inb s $P_STR "\"finalmask\":{\"quicParams\":{\"maxIncomingStreams\":8}}"),$VIN,$VVIN],
  $OUTB}
 JSON
 for d in 1 2; do
@@ -648,7 +697,8 @@ XPID=$!
 for l in "$S_IP:$P_BASE " "$S_IP:$P_OBFS " "$S_IP:$P_STR "; do
     wait_ss "$NSS" -lun "$l" || { echo "hy2-tun: Xray did not start ($l):"; tail -5 "$W/xray.log"; exit 1; }
 done
-wait_ss "$NSS" -ltn "$S_IP:$P_V " || { echo "hy2-tun: Xray did not start (VLESS):"; tail -5 "$W/xray.log"; exit 1; }
+wait_ss "$NSS" -ltn "$S_IP:$P_V " && wait_ss "$NSS" -ltn "$S_IP:$P_VV " ||
+    { echo "hy2-tun: Xray did not start (VLESS):"; tail -5 "$W/xray.log"; exit 1; }
 DPID1=""; DPID2=""
 d_up() {
     bg_in "$NSS" "$W/xray-d$1.log" "$XRAY" run -c "$W/xray-d$1.json"
@@ -663,6 +713,65 @@ L_BASE=$(hy $P_BASE B)
 L_OBFS=$(hy $P_OBFS O "&obfs=salamander&obfs-password=$OBFS")
 L_BAD=$(hy $P_OBFS X "&obfs=salamander&obfs-password=not-$OBFS")
 L_V="vless://$UUID@$S_IP:$P_V?encryption=none&type=tcp&security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=chrome#V"
+L_VV="vless://$UUID@$S_IP:$P_VV?encryption=none&type=tcp&flow=xtls-rprx-vision&security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=chrome#VV"
+chk_probe() {
+    ip netns exec "$NSC" timeout -k 2 60 "$BIN" --probe -j 3 --timeout 6 --ca "$W/ca.pem" --check-url "$1" \
+        "$L_BASE" "$L_V" "$L_VV" > "$W/chk.out" 2>&1 || true
+    echo "    --check-url $1"
+    sed 's/^/      /' "$W/chk.out"
+}
+chk_count() { grep -cE "$1" "$W/chk.out" || true; }
+chk_want() {
+    n=$(chk_count "$2")
+    [ "$n" -eq 3 ] || { echo "    FAIL: $1 — $n of 3 nodes"; CR=1; }
+}
+chk_same() {
+    n=0
+    for nm in B V VV; do
+        want=$(awk -F '\t' -v m="$nm" '$2 == m { print $3 }' "$W/plain.out")
+        got=$(awk -F '\t' -v m="$nm" '$2 == m { print $3 }' "$W/chk.out")
+        line=$(awk -F '\t' -v m="$nm" '$2 == m' "$W/chk.out")
+        [ -n "$want" ] && [ "$want" = "$got" ] || continue
+        if [ "$got" = failed ]; then printf '%s\n' "$line" | grep -qE "$2" || continue
+        else printf '%s\n' "$line" | grep -qE "$OKL; .* answered\$" || continue; fi
+        n=$((n + 1))
+    done
+    [ "$n" -eq 3 ] || { echo "    FAIL: $1 — $n of 3 nodes"; CR=1; }
+}
+checkurl_body() {
+    CR=0
+    OKL='	ok	handshake [0-9]+ ms, first byte [0-9]+ ms'
+    for _ in $(seq 12); do
+        ip netns exec "$NSC" timeout -k 2 30 "$BIN" --probe -j 2 --timeout 6 --ca "$W/ca.pem" "$L_V" "$L_VV" > "$W/chk.out" 2>&1 || true
+        [ "$(chk_count "	ok	")" -eq 2 ] && break
+        sleep 1
+    done
+    [ "$(chk_count "	ok	")" -eq 2 ] || { echo "    the VLESS nodes did not answer a plain probe:"; sed 's/^/      /' "$W/chk.out"; return 1; }
+    chk_probe "http://check.test:8204/gen_204"
+    chk_want "a 204 from a named URL passes clean" "$OKL\$"
+    chk_probe "https://$TARGET:8205/"
+    chk_want "a TLS answer passes clean" "$OKL\$"
+    chk_probe "http://check.test:8204/ok"
+    chk_want "a 200 with the built-ins open passes with the warning" "$OKL; http://check.test:8204/ok failed \\(the check URL answered 200, not 204\\), 1\\.1\\.1\\.1 answered\$"
+    chk_probe "http://$TARGET:8299/gen_204"
+    chk_want "a URL host that is down, built-ins open: the nodes stay up" "$OKL; http://$TARGET:8299/gen_204 failed \\("
+    kill "$P1PID" "$P2PID" 2>/dev/null || true
+    wait "$P1PID" "$P2PID" 2>/dev/null || true
+    ip netns exec "$NSC" timeout -k 2 60 "$BIN" --probe -j 3 --timeout 6 --ca "$W/ca.pem" \
+        "$L_BASE" "$L_V" "$L_VV" > "$W/plain.out" 2>&1 || true
+    echo "    without a URL"
+    sed 's/^/      /' "$W/plain.out"
+    [ "$(grep -c '	failed	' "$W/plain.out")" -ge 1 ] || { echo "    FAIL: no node fails with the built-ins down"; CR=1; }
+    chk_probe "http://check.test:8204/ok"
+    chk_same "a 200 with the built-ins down: each node as without a URL, a failure names the status" "	failed	.*answered 200, not 204"
+    chk_probe "https://$TARGET:8204/"
+    chk_same "https to a plain port with the built-ins down: as without a URL" "	failed	.*did not answer TLS"
+    chk_probe "http://$TARGET:8299/gen_204"
+    chk_same "a URL host that is down with the built-ins down: as without a URL" "	failed	"
+    probes_up
+    wait_ss "$NSS" -ltn "1.1.1.1:80" && wait_ss "$NSS" -ltn "8.8.8.8:80" || { echo "    the built-in targets did not restart"; CR=1; }
+    return $CR
+}
 
 cli() { ip netns exec "$NSC" timeout -k 2 "$1" python3 "$W/cli.py" "$2" "$TARGET" "$3" ${4:+"$4"} ${5:+"$5"}; }
 qconns() { ip netns exec "$NSC" ss -Hun state established "( dport = :${1:-$P_BASE} )" 2>/dev/null | wc -l; }
@@ -930,6 +1039,7 @@ run_case() {
         ip netns exec "$NSC" timeout -k 2 30 "$BIN" --probe --ca "$W/ca.pem" "$L_BASE" "$L_OBFS" > "$W/probe.out" 2>&1 || true
         sed 's/^/    /' "$W/probe.out"
         [ "$(grep -cE '	ok	handshake [0-9]+ ms, first byte [0-9]+ ms$' "$W/probe.out")" -eq 2 ] ;;
+    hy2-tun-checkurl) checkurl_body ;;
     hy2-tun-tcp) tcp_body ;;
     hy2-tun-ktcp)
         TARGS="--tcp-port 3600 --tcp-pool 198.18.0.0/15"; tun_up "$L_BASE" || return 1

@@ -1169,7 +1169,7 @@ TEST probe_answers_per_node_key_without_links(void)
     cJSON_Delete(ans);
     char argv[256];
     slurp(g_hx->argv, argv, sizeof argv);
-    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n-\n", argv);
+    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n--check-url\nhttp://cp.cloudflare.com/generate_204\n-\n", argv);
     ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/probe",
                             "{\"tunnel\":{\"id\":\"new\",\"device\":\"tunvless5\",\"sources\":[{\"id\":\"0000000f\","
                             "\"kind\":\"link\",\"link\":\"" LINK_B "\"}]}}",
@@ -1277,7 +1277,7 @@ TEST a_probe_carries_the_tunnels_fingerprint(void)
     cJSON_Delete(ans);
     char argv[256];
     slurp(g_hx->argv, argv, sizeof argv);
-    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n--fp\nfirefox\n-\n", argv);
+    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n--fp\nfirefox\n--check-url\nhttp://cp.cloudflare.com/generate_204\n-\n", argv);
     PASS();
 }
 
@@ -2665,6 +2665,10 @@ TEST speedtest_result_shows_on_its_node_row_until_the_node_changes(void)
     ASSERT_STR_EQ("5201-5210", at(sp, "ports")->valuestring);
     ASSERT(at(sp, "at")->valuedouble > 0);
     cJSON_Delete(pv);
+    char argv[512];
+    slurp(g_hx->argv, argv, sizeof argv);
+    ASSERT(strstr(argv, "--no-retry\n") != NULL);
+    ASSERT(strstr(argv, "--check-url\nhttp://cp.cloudflare.com/generate_204\n") != NULL);
 
     ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/preview",
                             "{\"tunnel\":{\"id\":\"a\",\"device\":\"tunvless0\",\"advanced\":{\"insecure\":true},"

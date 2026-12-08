@@ -157,6 +157,21 @@ class Handler(socketserver.BaseRequestHandler):
                     pass
             except OSError:
                 pass
+
+        if select.select([sock], [], [], 0.2)[0]:
+            try:
+                line = sock.recv(512, socket.MSG_PEEK).split(b"\r\n", 1)[0].split(b" ")
+            except OSError:
+                line = []
+            if len(line) == 3 and line[0] == b"GET" and line[1].split(b"?", 1)[0].endswith(b"_204"):
+                sock.sendall(b"\x00\x00")
+                try:
+                    sock.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    return
+                drain()
+                return
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
 

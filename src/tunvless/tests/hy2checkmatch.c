@@ -693,6 +693,90 @@ static void refusals_and_ends_move_to_the_second_target(void) {
     }
 }
 
+static int url_round(const char *url, const char *ans_addr, const char *ans, size_t ans_n, const char *m0,
+                     const char *m1, char *why, size_t wn, const char *tg[4], int *nt, struct hp_st **first) {
+    uint16_t port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.answer_addr = ans_addr;
+    g_srv.p.answer = (const uint8_t *)ans;
+    g_srv.p.answer_n = ans_n;
+    g_srv.p.mute[0] = m0;
+    g_srv.p.mute[1] = m1;
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    char e[128];
+    probe_url_reset();
+    probe_url_set(url, e, sizeof e);
+    why[0] = 0;
+    int rc = hy2_probe_timed(&n, 6, why, wn, NULL, NULL);
+    probe_url_reset();
+    srv_end(&g_srv);
+    printf("     why: %s\n", why);
+    *nt = targets_of(&g_srv.p, tg);
+    *first = target_st(&g_srv.p, 0);
+    return rc;
+}
+
+static void check_has(const char *what, const char *want, const char *got) {
+    check(what, 1, strstr(got, want) != NULL);
+    if (!strstr(got, want)) printf("     want substring: %s\n", want);
+}
+
+static void the_check_url_is_asked_and_judged(void) {
+    static const char ok204[] = "HTTP/1.1 204 No Content\r\n\r\n";
+    static const char ok200[] = "HTTP/1.1 200 OK\r\n\r\n";
+    static const char tls[] = "\x16\x03\x03\x00\x02\x02\x28";
+    static const char get[] = "GET /gen_204 HTTP/1.1\r\nHost: check.test:8080\r\nConnection: close\r\n\r\n";
+    static const char url[] = "http://check.test:8080/gen_204";
+    char why[384];
+    const char *tg[4];
+    int nt;
+    struct hp_st *s;
+
+    int rc = url_round(url, "check.test:8080", ok204, sizeof ok204 - 1, NULL, NULL, why, sizeof why, tg, &nt, &s);
+    check("url 204: passes", 0, rc);
+    check("url 204: one target asked", 1, nt);
+    check_str("url 204: the URL's host and port", "check.test:8080", nt > 0 ? tg[0] : "");
+    check("url 204: the request asks the path", 1, s && s->seen.n == strlen(get) && !memcmp(s->seen.p, get, s->seen.n));
+    check_has("url 204: the reason", "ok, check.test answered", why);
+    srv_free(&g_srv);
+
+    rc = url_round(url, "check.test:8080", ok200, sizeof ok200 - 1, NULL, NULL, why, sizeof why, tg, &nt, &s);
+    check("url 200, 1.1.1.1 answers: passes", 0, rc);
+    check("url 200, 1.1.1.1 answers: two targets", 2, nt);
+    check_str("url 200, 1.1.1.1 answers: then 1.1.1.1", "1.1.1.1:80", nt > 1 ? tg[1] : "");
+    check_has("url 200, 1.1.1.1 answers: the reason",
+              "http://check.test:8080/gen_204 failed (the check URL answered 200, not 204), 1.1.1.1 answered", why);
+    srv_free(&g_srv);
+
+    rc = url_round(url, "check.test:8080", ok200, sizeof ok200 - 1, "1.1.1.1:80", "8.8.8.8:80", why, sizeof why, tg,
+                   &nt, &s);
+    check("url 200, built-ins silent: fails as a check", HY2_ECHECK, rc);
+    check("url 200, built-ins silent: three targets", 3, nt);
+    check_has("url 200, built-ins silent: names the URL's answer", "answered 200, not 204", why);
+    srv_free(&g_srv);
+
+    uint64_t t0 = ms_now();
+    rc = url_round(url, NULL, NULL, 0, "check.test:8080", NULL, why, sizeof why, tg, &nt, &s);
+    uint64_t el = ms_now() - t0;
+    check("url silent, 1.1.1.1 answers: passes", 0, rc);
+    check_has("url silent, 1.1.1.1 answers: the reason", "failed (the node relayed no data from check.test)", why);
+    check("url silent: the URL gets half the budget", 1, el >= 2800 && el <= 4500u * g_tx);
+    srv_free(&g_srv);
+
+    rc = url_round("https://check.test/", "check.test:443", tls, sizeof tls - 1, NULL, NULL, why, sizeof why, tg, &nt,
+                   &s);
+    check("https url, a TLS answer: passes", 0, rc);
+    check_str("https url: port 443", "check.test:443", nt > 0 ? tg[0] : "");
+    check("https url: a TLS record went out", 1, s && s->seen.n > 5 && s->seen.p[0] == 0x16 && s->seen.p[1] == 0x03);
+    srv_free(&g_srv);
+
+    rc = url_round("https://check.test/", "check.test:443", ok200, sizeof ok200 - 1, "1.1.1.1:80", "8.8.8.8:80", why,
+                   sizeof why, tg, &nt, &s);
+    check("https url, an HTTP answer: fails as a check", HY2_ECHECK, rc);
+    check_has("https url, an HTTP answer: the reason", "check.test did not answer TLS", why);
+    srv_free(&g_srv);
+}
+
 static unsigned fd_count(void) {
     unsigned n = 0;
     DIR *d = opendir("/proc/self/fd");
@@ -1345,6 +1429,7 @@ int main(void) {
     one_tls_context_per_process();
     a_refusal_text_cannot_break_the_line();
     refusals_and_ends_move_to_the_second_target();
+    the_check_url_is_asked_and_judged();
     probes_leave_no_descriptors();
     two_silent_addresses_share_one_budget();
     the_budget_counts_from_the_start_not_the_handshake();

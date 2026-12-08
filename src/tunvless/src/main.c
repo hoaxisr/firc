@@ -120,6 +120,8 @@ static void usage(FILE *f) {
 "      --ca FILE          trusted roots (PEM) for security=tls\n"
 "      --fp NAME          chrome or firefox: the browser every node's TLS Hello\n"
 "                         imitates (default: the link's fp, firefox there, else chrome)\n"
+"      --check-url URL    check nodes by asking this http:// or https:// URL through them\n"
+"                         (a 204 for http, a TLS answer for https; default: 1.1.1.1, 8.8.8.8)\n"
 "\n"
 "The device:\n"
 "  -d, --dev NAME         device name (default tunvless0)\n"
@@ -221,7 +223,8 @@ static void raise_nofile(void) {
 }
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
-       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM };
+       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
+       OPT_CHECK_URL };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -251,6 +254,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -316,6 +320,14 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_CHECK_URL: {
+            char why[96];
+            if (probe_url_set(optarg, why, sizeof why) != 0) {
+                fprintf(stderr, LOG_E "--check-url: %s\n", why);
+                return 2;
+            }
+            break;
+        }
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
             g.tc.tcp_port = (int)v;
@@ -331,6 +343,10 @@ static int parse_args(int argc, char **argv) {
     if (g.desync) {
         if (optind < argc || g.want_n || g.list || g.probe) {
             fprintf(stderr, LOG_E "--desync takes no nodes\n");
+            return 2;
+        }
+        if (probe_url()) {
+            fprintf(stderr, LOG_E "--desync has no nodes to check: --check-url does not apply\n");
             return 2;
         }
     } else if (g.control) {
@@ -505,6 +521,7 @@ static int cmd_list(void) {
 }
 
 static int node_probe(const struct vless_node *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    probe_fell_back_clear();
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
     if (v->proto == VLESS_PROTO_TT) return tt_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
     return vless_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
@@ -530,7 +547,9 @@ static void probe_one(size_t k) {
     pthread_mutex_lock(&g_probe_mu);
     if (rc == 0) {
         g_probe_found = 1;
-        printf("%d\t%s\tok\thandshake %d ms, first byte %d ms\n", i, nm, hs, ttfb);
+        if (probe_fell_back())
+            printf("%d\t%s\tok\thandshake %d ms, first byte %d ms; %s\n", i, nm, hs, ttfb, field(why, wy, sizeof wy));
+        else printf("%d\t%s\tok\thandshake %d ms, first byte %d ms\n", i, nm, hs, ttfb);
     } else {
         printf("%d\t%s\tfailed\t%s\n", i, nm, field(why, wy, sizeof wy));
     }
@@ -708,7 +727,10 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
 static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
     const struct vless_node *v = node;
     if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 0, timeout_s, why, why_n);
-    return node_probe(node, timeout_s, why, why_n, NULL, NULL);
+    int rc = node_probe(node, timeout_s, why, why_n, NULL, NULL);
+    if (rc == 0 && probe_url() && probe_warn_due(v->name, probe_fell_back()))
+        fprintf(stderr, LOG_W "node %s: %s\n", v->name, why);
+    return rc;
 }
 static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n) {
     const struct vless_node *v = node;

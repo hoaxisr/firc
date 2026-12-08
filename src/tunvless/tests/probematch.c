@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <time.h>
 
 #include "../src/proto/transport/trdial.c"
 #include "client.h"
@@ -12,7 +13,7 @@
 
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
-enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD };
+enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD, A_204, A_200, A_204_SPLIT, A_TLS, A_V204, A_V200, A_VBAD, A_REJECT, A_MUTE };
 
 struct srv {
     pthread_t th;
@@ -20,11 +21,25 @@ struct srv {
     enum act act;
     unsigned char addr[16];
     size_t addr_n;
+    int atyp;
+    char domain[256];
+    unsigned port;
+    unsigned char pay[64];
+    size_t pay_n;
 };
 
 static struct srv g_srv[4];
 static const enum act *g_plan;
-static int g_dials;
+static int g_dials, g_attempts;
+static long g_dial_ms[4];
+
+static long mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static const unsigned char VUUID[16] = { 0x8f, 0x7d, 0x3b, 0x1a, 0x2c, 0x4e, 0x4f, 0x60,
+                                         0x9a, 0x81, 0xb5, 0xd7, 0xe6, 0xc3, 0x01, 0x24 };
 
 static void put(int fd, const void *b, size_t n) {
     ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
@@ -33,8 +48,10 @@ static void put(int fd, const void *b, size_t n) {
 
 static void *srv_run(void *arg) {
     struct srv *s = arg;
-    unsigned char req[1024];
+    unsigned char req[4096];
     size_t n = 0;
+    struct timeval tv = { 0, 300000 };
+    setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     while (n < sizeof(req)) {
         ssize_t r = read(s->fd, req + n, sizeof(req) - n);
         if (r <= 0) break;
@@ -44,8 +61,22 @@ static void *srv_run(void *arg) {
     if (n > 18) {
         size_t off = 18 + req[17];
         if (n > off + 4) {
-            s->addr_n = req[off + 3] == 3 ? 16 : 4;
-            if (n >= off + 4 + s->addr_n) memcpy(s->addr, req + off + 4, s->addr_n);
+            s->atyp = req[off + 3];
+            s->port = (unsigned)req[off + 1] << 8 | req[off + 2];
+            size_t end = off + 4;
+            if (s->atyp == 2 && n > off + 4) {
+                size_t dl = req[off + 4];
+                if (n >= off + 5 + dl) memcpy(s->domain, req + off + 5, dl);
+                end = off + 5 + dl;
+            } else {
+                s->addr_n = s->atyp == 3 ? 16 : 4;
+                if (n >= off + 4 + s->addr_n) memcpy(s->addr, req + off + 4, s->addr_n);
+                end = off + 4 + s->addr_n;
+            }
+            if (n > end) {
+                s->pay_n = n - end < sizeof s->pay ? n - end : sizeof s->pay;
+                memcpy(s->pay, req + end, s->pay_n);
+            }
         }
     }
     static const unsigned char head[2] = { 0, 0 };
@@ -72,10 +103,75 @@ static void *srv_run(void *arg) {
         usleep(300000);
         put(s->fd, data, sizeof(data) - 1);
         break;
-    case A_HOLD: {
-        put(s->fd, head, 2);
+    case A_MUTE: {
+        struct timeval none = { 0, 0 };
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
         unsigned char b;
         while (read(s->fd, &b, 1) > 0) {}
+        break;
+    }
+    case A_HOLD: {
+        put(s->fd, head, 2);
+        struct timeval none = { 0, 0 };
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+        unsigned char b;
+        while (read(s->fd, &b, 1) > 0) {}
+        break;
+    }
+    case A_204:
+    case A_200: {
+        const char *a = s->act == A_204 ? "HTTP/1.1 204 No Content\r\n\r\n" : "HTTP/1.1 200 OK\r\n\r\n";
+        unsigned char both[64];
+        memcpy(both, head, 2);
+        memcpy(both + 2, a, strlen(a));
+        put(s->fd, both, 2 + strlen(a));
+        break;
+    }
+    case A_204_SPLIT:
+        put(s->fd, head, 2);
+        put(s->fd, "HTTP/1.1 2", 10);
+        usleep(300000);
+        put(s->fd, "04 No Content\r\n\r\n", 18);
+        break;
+    case A_TLS: {
+        static const unsigned char tls[] = { 0, 0, 0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00 };
+        put(s->fd, tls, sizeof tls);
+        break;
+    }
+    case A_VBAD: {
+        unsigned char f[2 + 16 + 5] = { 0, 0 };
+        memcpy(f + 2, VUUID, 16);
+        f[18] = 9;
+        put(s->fd, f, sizeof f);
+        break;
+    }
+    case A_REJECT:
+        put(s->fd, "HTTP/1.1 400 Bad\r\n\r\n", 20);
+        break;
+    case A_V204:
+    case A_V200: {
+        const char *a = s->act == A_V204 ? "HTTP/1.1 204 No Content\r\n\r\n" : "HTTP/1.1 200 OK\r\n\r\n";
+        size_t an = strlen(a);
+        unsigned char f[128];
+        size_t k = 0;
+        f[k++] = 0;
+        f[k++] = 0;
+        memcpy(f + k, VUUID, 16);
+        k += 16;
+        f[k++] = 1;
+        f[k++] = 0;
+        f[k++] = (unsigned char)an;
+        f[k++] = 0;
+        f[k++] = 3;
+        memcpy(f + k, a, an);
+        k += an;
+        memset(f + k, 0xee, 3);
+        k += 3;
+        put(s->fd, f, 12);
+        usleep(200000);
+        put(s->fd, f + 12, 20);
+        usleep(200000);
+        put(s->fd, f + 32, k - 32);
         break;
     }
     }
@@ -85,9 +181,11 @@ static void *srv_run(void *arg) {
 
 static int fake_dial(const char *host, uint16_t port, int timeout_s) {
     (void)host; (void)port;
+    g_attempts++;
     if (g_dials >= 4 || g_plan[g_dials] == A_END) return TR_ECONNECT;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return TR_ESOCK;
+    g_dial_ms[g_dials] = mono_ms();
     struct srv *s = &g_srv[g_dials++];
     memset(s, 0, sizeof(*s));
     s->fd = sv[1];
@@ -117,6 +215,156 @@ static int run(int v6, const enum act *plan, int timeout_s, char *why, size_t wh
     g_tcp_dial = NULL;
     for (int i = 0; i < g_dials; i++) pthread_join(g_srv[i].th, NULL);
     return rc;
+}
+
+static void check_sub(const char *what, const char *want, const char *got);
+
+static int run_url(const char *url, const char *flow, const enum act *plan, int timeout_s, char *why, size_t why_n) {
+    struct vless_node n;
+    node_plain(&n);
+    if (flow) snprintf(n.flow, sizeof n.flow, "%s", flow);
+    char e[128];
+    probe_url_reset();
+    if (url && probe_url_set(url, e, sizeof e) != 0) return -999;
+    g_plan = plan;
+    g_dials = 0;
+    g_attempts = 0;
+    g_tcp_dial = fake_dial;
+    why[0] = 0;
+    int rc = vless_probe(&n, timeout_s, why, why_n);
+    g_tcp_dial = NULL;
+    for (int i = 0; i < g_dials; i++) pthread_join(g_srv[i].th, NULL);
+    probe_url_reset();
+    return rc;
+}
+
+static const char CHECK[] = "http://check.test:8080/gen_204";
+
+static void url_cases(char *why, size_t wn) {
+    static const unsigned char one[4] = { 1, 1, 1, 1 };
+    {
+        static const enum act p[] = { A_204, A_END };
+        int rc = run_url(CHECK, NULL, p, 3, why, wn);
+        check("url 204: passes", 0, rc);
+        check("url 204: one dial", 1, g_dials);
+        check("url 204: the target is a domain", 2, g_srv[0].atyp);
+        check_str("url 204: the domain", "check.test", g_srv[0].domain);
+        check("url 204: the port", 8080, (long)g_srv[0].port);
+        static const char get[] = "GET /gen_204 HTTP/1.1\r\nHost: check.test:8080\r\n";
+        check_mem("url 204: the request asks the path", get, g_srv[0].pay, sizeof get - 1);
+    }
+    {
+        static const enum act p[] = { A_204_SPLIT, A_END };
+        check("url 204 split after the status digits: passes", 0, run_url(CHECK, NULL, p, 3, why, wn));
+    }
+    {
+        static const enum act p[] = { A_200, A_WITH_DATA, A_END };
+        int rc = run_url(CHECK, NULL, p, 3, why, wn);
+        check("url 200, 1.1.1.1 answers: passes", 0, rc);
+        check("url 200, 1.1.1.1 answers: two dials", 2, g_dials);
+        check("url 200, 1.1.1.1 answers: the second is a literal", 1, g_srv[1].atyp);
+        check_mem("url 200, 1.1.1.1 answers: 1.1.1.1", one, g_srv[1].addr, 4);
+        check("url 200, 1.1.1.1 answers: port 80", 80, (long)g_srv[1].port);
+        check_sub("url 200, 1.1.1.1 answers: the reason",
+                  "http://check.test:8080/gen_204 failed (the check URL answered 200, not 204), 1.1.1.1 answered", why);
+        check("url 200, 1.1.1.1 answers: seen as a fallback", 1, probe_fell_back());
+    }
+    {
+        static const enum act p[] = { A_204, A_END };
+        check("url 204 after a fallback: passes", 0, run_url(CHECK, NULL, p, 3, why, wn));
+        check("url 204 after a fallback: not a fallback", 0, probe_fell_back());
+    }
+    {
+        char lurl[300];
+        snprintf(lurl, sizeof lurl, "http://check.test/%0238d", 0);
+        check("long url: 256 characters", 256, (long)strlen(lurl));
+        static const enum act p[] = { A_200, A_WITH_DATA, A_END };
+        char w[256];
+        check("long url 200, 1.1.1.1 answers: passes", 0, run_url(lurl, NULL, p, 3, w, sizeof w));
+        check("long url 200, 1.1.1.1 answers: seen as a fallback", 1, probe_fell_back());
+    }
+    {
+        static const enum act p[] = { A_200, A_CLOSE, A_END };
+        int rc = run_url(CHECK, NULL, p, 3, why, wn);
+        check("url 200, 1.1.1.1 sends only the VLESS response: passes as without a URL", 0, rc);
+        check("url 200, 1.1.1.1 sends only the VLESS response: two dials", 2, g_dials);
+        check("url 200, 1.1.1.1 sends only the VLESS response: a fallback", 1, probe_fell_back());
+    }
+    {
+        static const enum act p[] = { A_200, A_END };
+        int rc = run_url(CHECK, NULL, p, 3, why, wn);
+        check("url 200, built-ins unreachable: fails", TR_EIO, rc);
+        check_sub("url 200, built-ins unreachable: names the URL's answer", "answered 200, not 204 (built-in targets: ", why);
+        check("url 200, built-ins unreachable: not a fallback pass", 0, probe_fell_back());
+    }
+    {
+        static const enum act p[] = { A_HOLD, A_MUTE, A_MUTE, A_END };
+        long a = mono_ms();
+        int rc = run_url(CHECK, NULL, p, 2, why, wn);
+        long ms = mono_ms() - a;
+        check("url and built-ins silent: fails", 1, rc != 0);
+        check("url and built-ins silent: all three asked", 3, g_dials);
+        check("url and built-ins silent: within the timeout", 1, ms < 2600);
+        long second = g_dial_ms[1] - g_dial_ms[0], third = g_dial_ms[2] - g_dial_ms[0];
+        check("url and built-ins silent: the URL gets half", 1, second >= 900 && second < 1300);
+        check("url and built-ins silent: the built-ins share the rest", 1, third >= 1350 && third < 1800);
+
+    }
+    {
+        static const enum act p[] = { A_HOLD, A_WITH_DATA, A_END };
+        int rc = run_url(CHECK, NULL, p, 1, why, wn);
+        check("url silent, 1.1.1.1 answers: passes", 0, rc);
+        check_sub("url silent, 1.1.1.1 answers: the reason", "failed (the target sent no data", why);
+    }
+    {
+        static const enum act p[] = { A_END };
+        int rc = run_url(CHECK, NULL, p, 1, why, wn);
+        check("url, node unreachable: fails", 1, rc != 0);
+        check("url, node unreachable: no built-in tried", 1, g_attempts);
+    }
+    {
+        static const enum act p[] = { A_TLS, A_END };
+        int rc = run_url("https://check.test/", NULL, p, 3, why, wn);
+        check("https url, TLS answer: passes", 0, rc);
+        check("https url: port 443", 443, (long)g_srv[0].port);
+        check("https url: a TLS record goes out", 1, g_srv[0].pay_n >= 2 && g_srv[0].pay[0] == 0x16 && g_srv[0].pay[1] == 0x03);
+    }
+    {
+        static const enum act p[] = { A_200, A_END };
+        int rc = run_url("https://check.test/", NULL, p, 3, why, wn);
+        check("https url, HTTP answer: fails", TR_EIO, rc);
+        check_sub("https url, HTTP answer: the reason", "check.test did not answer TLS", why);
+    }
+    {
+        static const enum act p[] = { A_204, A_END };
+        check("literal url: passes", 0, run_url("http://192.0.2.7/204", NULL, p, 3, why, wn));
+        static const unsigned char lit[4] = { 192, 0, 2, 7 };
+        check("literal url: an IPv4 target", 1, g_srv[0].atyp);
+        check_mem("literal url: the address", lit, g_srv[0].addr, 4);
+    }
+    {
+        static const enum act p[] = { A_V204, A_END };
+        int rc = run_url(CHECK, "xtls-rprx-vision", p, 3, why, wn);
+        check("vision url 204 over three reads: passes", 0, rc);
+    }
+    {
+        static const enum act p[] = { A_VBAD, A_END };
+        int rc = run_url(CHECK, "xtls-rprx-vision", p, 3, why, wn);
+        check("vision url, a bad frame: fails", TR_EIO, rc);
+        check_sub("vision url, a bad frame: the reason", "invalid Vision frame", why);
+    }
+    {
+        static const enum act p[] = { A_REJECT, A_WITH_DATA, A_END };
+        int rc = run_url(CHECK, NULL, p, 3, why, wn);
+        check("url, key rejected: fails as a rejection", VLESS_CONN_EREJECTED, rc);
+        check("url, key rejected: no built-in tried", 1, g_dials);
+    }
+    {
+        static const enum act p[] = { A_V200, A_END };
+        int rc = run_url(CHECK, "xtls-rprx-vision", p, 3, why, wn);
+        check("vision url 200: fails", TR_EIO, rc);
+        check_sub("vision url 200: the unwrapped status", "answered 200, not 204", why);
+    }
 }
 
 static const unsigned char CF6[16] = { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 };
@@ -194,6 +442,8 @@ int main(void) {
         int rc = run(0, p, 3, why, sizeof why);
         check("v4 header split over reads: passes", 0, rc);
     }
+
+    url_cases(why, sizeof why);
 
     return unit_done("probematch");
 }

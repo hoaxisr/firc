@@ -256,7 +256,7 @@ static bool chain_prefix_ok(const char *s)
         return FIRC_ERR_INVAL; \
     } while (0)
 
-bool firc_check_url_ok(const char *u)
+bool firc_wan_url_ok(const char *u)
 {
     if (u == NULL || strlen(u) > 512) { return false; }
     size_t skip = strncasecmp(u, "http://", 7) == 0 ? 7 : strncasecmp(u, "https://", 8) == 0 ? 8 : 0;
@@ -268,6 +268,31 @@ bool firc_check_url_ok(const char *u)
         if (*p <= 0x20 || *p == 0x7f) { return false; }
     }
     return true;
+}
+
+bool firc_check_url_ok(const char *u)
+{
+    if (u == NULL || strlen(u) > 256) { return false; }
+    for (const unsigned char *p = (const unsigned char *)u; *p != '\0'; p++) {
+        if (*p <= 0x20 || *p >= 0x7f) { return false; }
+    }
+    size_t skip = strncasecmp(u, "http://", 7) == 0 ? 7 : strncasecmp(u, "https://", 8) == 0 ? 8 : 0;
+    if (skip == 0) { return false; }
+    const char *h = u + skip;
+    size_t auth = strcspn(h, "/?#");
+    size_t hl = strcspn(h, ":/?#");
+    if (hl == 0) { return false; }
+    for (size_t i = 0; i < hl; i++) {
+        char c = h[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                  c == '-' || c == '_';
+        if (!ok) { return false; }
+    }
+    if (hl == auth) { return true; }
+    size_t pl = auth - hl - 1;
+    if (pl == 0 || pl > 5 || strspn(h + hl + 1, "0123456789") < pl) { return false; }
+    unsigned long port = strtoul(h + hl + 1, NULL, 10);
+    return port >= 1 && port <= 65535;
 }
 
 bool firc_iperf_host_ok(const char *h)
@@ -428,7 +453,7 @@ firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
         }
     }
     if (!firc_check_url_ok(c->check.url)) { REFUSE("app.check.url", "an http:// or https:// URL with a name or IPv4 host"); }
-    if (c->check.wan_url != NULL && c->check.wan_url[0] != '\0' && !firc_check_url_ok(c->check.wan_url)) {
+    if (c->check.wan_url != NULL && c->check.wan_url[0] != '\0' && !firc_wan_url_ok(c->check.wan_url)) {
         REFUSE("app.check.wanUrl", "empty, or an http:// or https:// URL with a name or IPv4 host");
     }
     if (c->check.interval < 10 * FIRC_DURATION_SEC || c->check.interval > 3600 * FIRC_DURATION_SEC) {

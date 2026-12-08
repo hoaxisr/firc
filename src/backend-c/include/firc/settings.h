@@ -51,6 +51,7 @@ extern const firc_setting_t firc_settings[FIRC_SETTINGS_COUNT];
 /* An http or https URL with a name or IPv4 host, no blanks, 512 characters at most; what the check's fetch accepts,
  * without libcurl. An IPv6 literal is refused: the check route is IPv4 only. */
 bool firc_check_url_ok(const char *url);
+bool firc_wan_url_ok(const char *url);
 
 /* A host name (letters, digits and '-' in dot-separated labels) or an IPv4 address, 253 characters at most: what
  * app.speedtest.host may hold. Nothing that could read as an option or a second argument. */

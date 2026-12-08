@@ -16,13 +16,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <pthread.h>
 #include <time.h>
+#include <strings.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "vless.h"
 #include "vless_proto.h"
 #include "vision.h"
 #include "client.h"
 #include "sublink.h"
+#include "reality.h"
 
 int vless_connect(const struct vless_node *node, struct transport *conn, int timeout_s) {
     struct tr_node tn, td;
@@ -43,62 +49,277 @@ static int64_t now_ms(void) {
  * and talk to the real site; that connection works and a page loads, so without this check the
  * node would look healthy. The answer also measures latency over the path real traffic takes.
  *
- * Two targets, not one: a node may not pass a given address (the server's provider blocks it,
- * the hoster runs its own DNS on it, a rule on the server), and with a single target such a
- * node would be rejected as a whole. The second target is tried only when the target may be
- * to blame: the server connection came up but no data came back. A handshake failure or a
- * Reality rejection belongs to the node, and retrying it would double the probe time of every
- * dead node. */
+ * The target is the check URL when one is set (--check-url), else two fixed addresses. The next
+ * target (the fixed ones after the URL, the second after the first) is tried only when the target
+ * may be to blame: the server connection came up but no data or a wrong answer came back. A
+ * handshake failure or a Reality rejection belongs to the node, and retrying it would double the
+ * probe time of every dead node. */
 const struct probe_target PROBE_TARGETS[2] = {
-    { { 1, 1, 1, 1 }, 4, "1.1.1.1" },
-    { { 8, 8, 8, 8 }, 4, "8.8.8.8" },
+    { { 1, 1, 1, 1 }, 4, "1.1.1.1", 80, "/", 0, 0 },
+    { { 8, 8, 8, 8 }, 4, "8.8.8.8", 80, "/", 0, 0 },
 };
 const struct probe_target PROBE6_TARGETS[2] = {
-    { { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 }, 16, "[2606:4700:4700::1111]" },
-    { { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 }, 16, "[2001:4860:4860::8888]" },
+    { { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 }, 16, "[2606:4700:4700::1111]", 80, "/", 0, 0 },
+    { { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 }, 16, "[2001:4860:4860::8888]", 80, "/", 0, 0 },
 };
 
-size_t probe_get(const struct probe_target *tg, char *out, size_t cap) {
-    int n = snprintf(out, cap, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tg->host);
-    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+static char g_url[PROBE_URL_MAX + 1];
+static char g_url_host[PROBE_URL_MAX + 1];
+static char g_url_path[PROBE_URL_MAX + 2];
+static struct probe_target g_url_t;
+static int g_url_on;
+static _Thread_local int g_fell;
+static pthread_mutex_t g_warn_mu = PTHREAD_MUTEX_INITIALIZER;
+static char (*g_warned)[128];
+static size_t g_warned_n, g_warned_cap;
+
+static int refuse(char *why, size_t why_n, const char *what) {
+    if (why_n) snprintf(why, why_n, "%s", what);
+    return -1;
 }
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int host_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+           c == '_';
+}
+
+int probe_url_set(const char *url, char *why, size_t why_n) {
+    if (!url) return refuse(why, why_n, "no check URL");
+    size_t len = strlen(url);
+    if (len > PROBE_URL_MAX) return refuse(why, why_n, "the check URL is longer than 256 characters");
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)url[i] <= 0x20 || (unsigned char)url[i] >= 0x7f)
+            return refuse(why, why_n, "the check URL has a space or a non-ASCII character");
+    int tls;
+    size_t at;
+    if (!strncasecmp(url, "http://", 7)) { tls = 0; at = 7; }
+    else if (!strncasecmp(url, "https://", 8)) { tls = 1; at = 8; }
+    else return refuse(why, why_n, "the check URL is not http:// or https://");
+    size_t auth = strcspn(url + at, "/?#");
+    size_t hl = strcspn(url + at, ":/?#");
+    if (!hl) return refuse(why, why_n, "the check URL has no host");
+    for (size_t i = 0; i < hl; i++)
+        if (!host_char((unsigned char)url[at + i])) return refuse(why, why_n, "the check URL host is not a name");
+    unsigned long port = tls ? 443 : 80;
+    if (hl < auth) {
+        size_t pl = auth - hl - 1;
+        if (!pl || pl > 5) return refuse(why, why_n, "the check URL port is not 1..65535");
+        port = 0;
+        for (size_t i = 0; i < pl; i++) {
+            char c = url[at + hl + 1 + i];
+            if (c < '0' || c > '9') return refuse(why, why_n, "the check URL port is not 1..65535");
+            port = port * 10 + (unsigned long)(c - '0');
+        }
+        if (!port || port > 65535) return refuse(why, why_n, "the check URL port is not 1..65535");
+    }
+    const char *rest = url + at + auth;
+    size_t rl = strcspn(rest, "#");
+    memcpy(g_url, url, len + 1);
+    memcpy(g_url_host, url + at, hl);
+    g_url_host[hl] = 0;
+    size_t pp = 0;
+    if (rl == 0 || rest[0] != '/') g_url_path[pp++] = '/';
+    memcpy(g_url_path + pp, rest, rl);
+    g_url_path[pp + rl] = 0;
+    memset(&g_url_t, 0, sizeof g_url_t);
+    if (inet_pton(AF_INET, g_url_host, g_url_t.ip) == 1) g_url_t.ip_len = 4;
+    g_url_t.host = g_url_host;
+    g_url_t.port = (uint16_t)port;
+    g_url_t.path = g_url_path;
+    g_url_t.tls = tls;
+    g_url_t.url = 1;
+    g_url_on = 1;
+    return 0;
+}
+
+void probe_url_reset(void) {
+    g_url_on = 0;
+    g_url[0] = 0;
+    pthread_mutex_lock(&g_warn_mu);
+    g_warned_n = 0;
+    pthread_mutex_unlock(&g_warn_mu);
+}
+
+const char *probe_url(void) { return g_url_on ? g_url : NULL; }
+
+const struct probe_target *probe_v4_targets(size_t *n) {
+    if (g_url_on) {
+        *n = 1;
+        return &g_url_t;
+    }
+    *n = sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0];
+    return PROBE_TARGETS;
+}
+
+size_t probe_request(const struct probe_target *t, const char *fp, uint8_t *out, size_t cap) {
+    if (t->tls) {
+        struct reality_cfg cfg = { .sni = t->ip_len ? "" : t->host, .fp = fp, .plain = 1 };
+        struct reality_state st;
+        size_t n = 0;
+        int rc = reality_build_hello(&cfg, &st, out, cap, &n);
+        memset(&st, 0, sizeof st);
+        return rc ? 0 : n;
+    }
+    char port[8] = "";
+    if (t->port != 80) snprintf(port, sizeof port, ":%u", (unsigned)t->port);
+    char tmp[PROBE_REQ_CAP];
+    int n = snprintf(tmp, sizeof tmp, "GET %s HTTP/1.1\r\nHost: %s%s\r\nConnection: close\r\n\r\n",
+                     t->path ? t->path : "/", t->host, port);
+    if (n <= 0 || (size_t)n >= sizeof tmp || (size_t)n > cap) return 0;
+    memcpy(out, tmp, (size_t)n);
+    return (size_t)n;
+}
+
+size_t probe_verdict_min(const struct probe_target *t) {
+    if (!t->url) return 1;
+    return t->tls ? 2 : 13;
+}
+
+int probe_verdict(const struct probe_target *t, const uint8_t *b, size_t n, char *why, size_t why_n) {
+    if (!t->url) {
+        if (n) return 0;
+        return refuse(why, why_n, "the target sent no data");
+    }
+    if (t->tls) {
+        if (n >= 2 && b[0] == 0x16 && b[1] == 0x03) return 0;
+        if (why_n) snprintf(why, why_n, "%s did not answer TLS", t->host);
+        return -1;
+    }
+    if (n < 13 || (memcmp(b, "HTTP/1.0 ", 9) && memcmp(b, "HTTP/1.1 ", 9)) ||
+        b[9] < '0' || b[9] > '9' || b[10] < '0' || b[10] > '9' || b[11] < '0' || b[11] > '9' ||
+        (b[12] != ' ' && b[12] != '\r'))
+        return refuse(why, why_n, "not an HTTP answer");
+    if (!memcmp(b + 9, "204", 3)) return 0;
+    if (why_n) snprintf(why, why_n, "the check URL answered %.3s, not 204", (const char *)b + 9);
+    return -1;
+}
+
+static int probe_once(const struct vless_node *node, int64_t until, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
                       const struct probe_target *tg, int need_data, int *connected);
+
+static int64_t probe_until(int timeout_s) {
+    return now_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
+}
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
     return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
 }
 
-static int probe_targets(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_targets(const struct vless_node *node, int64_t until, char *why, size_t why_n,
                          int *handshake_ms, int *ttfb_ms, const struct probe_target *tg, size_t tg_n,
-                         int need_data) {
+                         int need_data, size_t *which, int *connected) {
     int rc = TR_EIO;
+    *connected = 0;
     for (size_t i = 0; i < tg_n; i++) {
-        int connected = 0;
-        rc = probe_once(node, timeout_s, why, why_n, handshake_ms, ttfb_ms, &tg[i], need_data,
-                        &connected);
+        int64_t now = now_ms(), end = until > now ? now + (until - now) / (int64_t)(tg_n - i) : now;
+        rc = probe_once(node, end, why, why_n, handshake_ms, ttfb_ms, &tg[i], need_data, connected);
+        *which = i;
         if (rc == 0) return 0;
-        /* The server was not reached or did not accept us: not the target's fault. */
-        if (!connected || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID)
+        if (!*connected || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID)
             return rc;
     }
     return rc;
 }
 
+int probe_fallback(int rc, int ours, char *why, size_t why_n,
+                   int (*builtin)(void *u, char *why, size_t why_n, size_t *which), void *u) {
+    g_fell = 0;
+    if (!rc || !ours || !probe_url()) return rc;
+    char first[160], second[160];
+    snprintf(first, sizeof first, "%s", why);
+    size_t which = 0;
+    if (builtin(u, second, sizeof second, &which) == 0) {
+        snprintf(why, why_n, "%s failed (%s), %s answered", probe_url(), first, PROBE_TARGETS[which].host);
+        g_fell = 1;
+        return 0;
+    }
+    snprintf(why, why_n, "%s (built-in targets: %s)", first, second);
+    return rc;
+}
+
+int probe_warn_due(const char *node, int fell_back) {
+    pthread_mutex_lock(&g_warn_mu);
+    size_t i = 0;
+    while (i < g_warned_n && strcmp(g_warned[i], node)) i++;
+    int due = 0;
+    if (!fell_back && i < g_warned_n) {
+        memmove(g_warned[i], g_warned[g_warned_n - 1], sizeof g_warned[0]);
+        g_warned_n--;
+    } else if (fell_back && i == g_warned_n) {
+        due = 1;
+        if (g_warned_n == g_warned_cap) {
+            size_t cap = g_warned_cap ? g_warned_cap * 2 : 16;
+            char (*w)[128] = realloc(g_warned, cap * sizeof *w);
+            if (w) {
+                g_warned = w;
+                g_warned_cap = cap;
+            }
+        }
+        if (g_warned_n < g_warned_cap) snprintf(g_warned[g_warned_n++], sizeof g_warned[0], "%s", node);
+    }
+    pthread_mutex_unlock(&g_warn_mu);
+    return due;
+}
+
+int probe_fell_back(void) { return g_fell; }
+
+void probe_fell_back_clear(void) { g_fell = 0; }
+
+struct vfb { const struct vless_node *node; int64_t until; int *hs, *ttfb; };
+
+static int vless_builtin(void *u, char *why, size_t why_n, size_t *which) {
+    struct vfb *f = u;
+    int connected;
+    return probe_targets(f->node, f->until, why, why_n, f->hs, f->ttfb, PROBE_TARGETS,
+                         sizeof(PROBE_TARGETS) / sizeof(PROBE_TARGETS[0]), 0, which, &connected);
+}
+
 int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms) {
-    return probe_targets(node, timeout_s, why, why_n, handshake_ms, ttfb_ms, PROBE_TARGETS,
-                         sizeof(PROBE_TARGETS) / sizeof(PROBE_TARGETS[0]), 0);
+    size_t n, which;
+    int connected;
+    g_fell = 0;
+    const struct probe_target *tg = probe_v4_targets(&n);
+    int64_t until = probe_until(timeout_s), now = now_ms();
+    int rc = probe_targets(node, tg[0].url ? now + (until - now) / 2 : until, why, why_n, handshake_ms, ttfb_ms,
+                           tg, n, tg[0].url, &which, &connected);
+    if (!tg[0].url) return rc;
+    struct vfb f = { node, until, handshake_ms, ttfb_ms };
+    int ours = connected && rc != VLESS_CONN_EREJECTED && rc != VLESS_CONN_EBADUUID;
+    return probe_fallback(rc, ours, why, why_n, vless_builtin, &f);
 }
 
 int vless_probe6(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
-    return probe_targets(node, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS,
-                         sizeof(PROBE6_TARGETS) / sizeof(PROBE6_TARGETS[0]), 1);
+    size_t which;
+    int connected;
+    return probe_targets(node, probe_until(timeout_s), why, why_n, NULL, NULL, PROBE6_TARGETS,
+                         sizeof(PROBE6_TARGETS) / sizeof(PROBE6_TARGETS[0]), 1, &which, &connected);
 }
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_take(struct vision *v, const unsigned char *b, size_t n, unsigned char *body, size_t cap,
+               size_t *body_n) {
+    while (n) {
+        if (!v) {
+            size_t k = n < cap - *body_n ? n : cap - *body_n;
+            memcpy(body + *body_n, b, k);
+            *body_n += k;
+            return 0;
+        }
+        size_t used = 0, pl_n = 0;
+        const unsigned char *pl = NULL;
+        if (vision_unwrap(v, b, n, &used, &pl, &pl_n) != 0) return -1;
+        if (!used && !pl_n) return 0;
+        size_t k = pl_n < cap - *body_n ? pl_n : cap - *body_n;
+        if (k) memcpy(body + *body_n, pl, k);
+        *body_n += k;
+        b += used;
+        n -= used;
+    }
+    return 0;
+}
+
+static int probe_once(const struct vless_node *node, int64_t until, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
                       const struct probe_target *tg, int need_data, int *connected) {
     if (handshake_ms) *handshake_ms = -1;
@@ -107,7 +328,8 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
 
     struct transport c;
     int64_t t0 = now_ms();
-    int rc = vless_connect(node, &c, timeout_s);
+    int64_t left_ms = until > t0 ? until - t0 : 0;
+    int rc = vless_connect(node, &c, left_ms > 1000 ? (int)((left_ms + 999) / 1000) : 1);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
         return rc;
@@ -122,23 +344,19 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
         return VLESS_CONN_EBADUUID;
     }
 
-    unsigned char req[512];
-    size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, NULL, tg->ip, tg->ip_len, 80,
-                                       node->flow, req, sizeof(req));
+    unsigned char req[512 + PROBE_REQ_CAP];
+    size_t req_n = tg->ip_len
+                       ? vless_build_request(uuid, VLESS_CMD_TCP, NULL, tg->ip, (int)tg->ip_len, tg->port,
+                                             node->flow, req, 512)
+                       : vless_build_request(uuid, VLESS_CMD_TCP, tg->host, NULL, 0, tg->port, node->flow, req,
+                                             512);
     if (!req_n) { transport_close(&c); snprintf(why, why_n, "cannot build the request header"); return TR_EIO; }
 
     /* A minimal HTTP request goes with the header: the server does not answer until it has
      * data to forward, and without it the probe would wait for the timeout. */
-    char http[128];
-    size_t http_n = probe_get(tg, http, sizeof(http));
-    /* How much data actually follows the header. Vision below subtracts exactly this to split
-     * the VLESS header from the data, and the HTTP request may not have fit. */
-    size_t http_used = 0;
-    if (http_n > 0 && req_n + http_n <= sizeof(req)) {
-        memcpy(req + req_n, http, http_n);
-        req_n += http_n;
-        http_used = http_n;
-    }
+    size_t http_used = probe_request(tg, node->fp, req + req_n, sizeof(req) - req_n);
+    if (!http_used) { transport_close(&c); snprintf(why, why_n, "the check request does not fit"); return TR_EIO; }
+    req_n += http_used;
 
     /* With Vision the VLESS header goes raw, immediately followed by the first Vision frame
      * with the data; the header is not inside the frame. In Xray's XtlsPadding the wrapping
@@ -149,7 +367,6 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * like a key rejection. */
     if (node->flow[0]) {
         struct vision vis;
-        vless_uuid_parse(node->uuid, uuid);
         vision_init(&vis, uuid);
         unsigned char framed[8192];
         size_t header_n = req_n - http_used;
@@ -172,28 +389,41 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * and a smaller buffer would fail on a legal frame. */
     unsigned char buf[VLESS_MIN_RECV_CAP];
     unsigned char head[2 + 255];
-    size_t head_n = 0, total = 0, skip = 0;
-    int pr = VLESS_EAGAIN;
+    unsigned char body[16];
+    size_t head_n = 0, total = 0, skip = 0, body_n = 0;
+    size_t need = need_data ? probe_verdict_min(tg) : 0;
+    int pr = VLESS_EAGAIN, vbad = 0;
+    struct vision vrx;
+    if (node->flow[0]) vision_init(&vrx, uuid);
     /* Wait for data by the clock, not by a number of attempts. A read of zero bytes means
      * "nothing yet": an HTTP/2 control frame (SETTINGS, WINDOW_UPDATE) or a record not fully
      * arrived. Reads are non-blocking (the tunnel runs one loop for all connections), so a
      * fixed number of attempts passes in microseconds, before the answer can arrive, and fails
      * a working node. Wait on the socket, not in a busy loop. */
-    int64_t rx_deadline = now_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
+    int64_t rx_deadline = until;
     for (;;) {
         size_t got = 0;
+        int64_t left = rx_deadline - now_ms();
+        if (left < 1) left = 1;
+        struct timeval rtv = { .tv_sec = (time_t)(left / 1000), .tv_usec = (suseconds_t)(left % 1000) * 1000 };
+        setsockopt(transport_fd(&c), SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
         rc = transport_read(&c, buf, sizeof(buf), &got);
         if (rc) break;
         if (got) {
             /* Timed before parsing: parsing waits for nothing, and counting it would measure
              * our own work. */
             if (!total && ttfb_ms) *ttfb_ms = (int)(now_ms() - t_sent);
+            size_t before = total;
             total += got;
             size_t take = got < sizeof(head) - head_n ? got : sizeof(head) - head_n;
             memcpy(head + head_n, buf, take);
             head_n += take;
             if (pr == VLESS_EAGAIN) pr = vless_parse_response(head, head_n, &skip);
-            if (pr == VLESS_EPROTO || (pr == 0 && (!need_data || total > skip))) break;
+            if (pr == 0 && total > skip) {
+                size_t from = skip > before ? skip - before : 0;
+                vbad = probe_take(node->flow[0] ? &vrx : NULL, buf + from, got - from, body, sizeof body, &body_n);
+            }
+            if (pr == VLESS_EPROTO || vbad || (pr == 0 && body_n >= need)) break;
             continue;
         }
         if (now_ms() >= rx_deadline) break;
@@ -210,10 +440,15 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
                  "(check pbk, sid and sni)");
         return VLESS_CONN_EREJECTED;
     }
-    if (pr == 0 && need_data && total <= skip) {
+    if (pr == 0 && vbad) {
+        snprintf(why, why_n, "an invalid Vision frame after the VLESS response");
+        return TR_EIO;
+    }
+    if (pr == 0 && need_data && !body_n) {
         snprintf(why, why_n, "the target sent no data after the VLESS response");
         return TR_EIO;
     }
+    if (pr == 0 && need_data && probe_verdict(tg, body, body_n, why, why_n)) return TR_EIO;
     if (pr == 0) {
         snprintf(why, why_n, "ok, VLESS response (%zu bytes)", total);
         return 0;

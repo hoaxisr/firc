@@ -126,6 +126,7 @@ struct firc_tunsup {
     uint32_t gate_seq;
     uint8_t tcp_pool[4];
     uint8_t tcp_pool_len;
+    char *check_url;
     int settle_timer;
     int owed_timer;
     void (*on_settle)(void *ud);
@@ -1204,6 +1205,10 @@ static void spawn_past(slot_t *sl, bool open)
             argv[a++] = tcp_pool;
         }
     }
+    if (!t->desync && s->check_url != NULL) {
+        argv[a++] = "--check-url";
+        argv[a++] = s->check_url;
+    }
     if (t->desync) {
         argv[a++] = "--desync";
         argv[a++] = "--desync-mem";
@@ -1672,6 +1677,7 @@ void firc_tunsup_free(firc_tunsup_t *s)
     }
     free(s->v);
     free(s->binary);
+    free(s->check_url);
     free(s);
 }
 
@@ -1859,6 +1865,29 @@ uint64_t firc_tunsup_updated(const firc_tunsup_t *s, const char *id)
 {
     const slot_t *sl = find_slot(s, id);
     return sl != NULL ? sl->update_seq : 0;
+}
+
+void firc_tunsup_set_check_url(firc_tunsup_t *s, const char *url)
+{
+    const char *want = url != NULL && url[0] != 0 ? url : NULL;
+    if (want == NULL ? s->check_url == NULL : s->check_url != NULL && strcmp(s->check_url, want) == 0) {
+        return;
+    }
+    char *copy = want != NULL ? strdup(want) : NULL;
+    if (want != NULL && copy == NULL) {
+        firc_log_from(FIRC_LOG_WARN, "tunnels", "out of memory, the check URL stays as it was");
+        return;
+    }
+    free(s->check_url);
+    s->check_url = copy;
+    for (size_t i = 0; i < s->n; i++) {
+        slot_t *sl = s->v[i];
+        if (s->stopped || sl->gone || sl->cfg.desync || sl->pid <= 0 || sl->terminating) {
+            continue;
+        }
+        firc_log_from(FIRC_LOG_INFO, sl->cfg.device, "the check URL changed, restarting");
+        restart_child(sl);
+    }
 }
 
 void firc_tunsup_set_tcp_pool(firc_tunsup_t *s, const uint8_t base[4], uint8_t len)

@@ -51,6 +51,9 @@ struct hy2peer {
     int echo;
     const char *mute[2];
     const char *refuse_addr, *fin_addr;
+    const char *answer_addr;
+    const uint8_t *answer;
+    size_t answer_n;
     const uint8_t *refuse_raw;
     size_t refuse_raw_n;
     int keep;
@@ -244,6 +247,12 @@ static void hp_answer(struct hy2peer *p, struct hp_st *s) {
     hp_put(&s->out, r, k);
     if (no) {
         if (p->refuse_tail) hp_put(&s->out, p->pat, p->refuse_tail);
+        s->out.fin = 1;
+        return;
+    }
+    if (p->answer_addr && !strcmp(p->answer_addr, s->addr)) {
+        hp_put(&s->out, p->answer, p->answer_n);
+        hp_buf_free(&s->held);
         s->out.fin = 1;
         return;
     }

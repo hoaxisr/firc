@@ -1728,6 +1728,11 @@ static bool collect_probe_links(tun_probe_call_t *c, firc_tun_nodes_t *nodes, co
     return ok;
 }
 
+static const char *check_url(const firc_tunnels_ctx_t *ctx)
+{
+    return ctx->app != NULL ? firc_app_running_settings(ctx->app)->check.url : NULL;
+}
+
 static void start_probe(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const firc_tunnel_t *t, uint32_t mark,
                         bool saved, const cJSON *keys)
 {
@@ -1779,6 +1784,7 @@ static void start_probe(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const fir
                               .insecure = t->insecure,
                               .ca = t->ca,
                               .fingerprint = t->fingerprint,
+                              .check_url = check_url(ctx),
                               .timeout_s = PROBE_TIMEOUT_S,
                               .jobs = PROBE_JOBS,
                               .kill_after_ms = firc_tunprobe_deadline_ms(c->n, PROBE_JOBS)};
@@ -2039,6 +2045,7 @@ static void handle_speed_start(firc_http_req_t *req, firc_http_res_t *res, void 
                            .insecure = t->insecure,
                            .ca = t->ca,
                            .fingerprint = t->fingerprint,
+                           .check_url = check_url(ctx),
                            .timeout_s = t->timeout_s,
                            .host = cfg->speedtest.host,
                            .port = first,

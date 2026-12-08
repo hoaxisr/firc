@@ -11,7 +11,10 @@
 struct pr {
     struct hy2c *c;
     const struct probe_target *tg;
+    const char *fp;
     int ready, closed, open, ended, refused, got;
+    uint8_t rx[16];
+    size_t rx_n;
     int64_t sid;
     uint64_t t_ready, t_sent, t_byte;
     char why[160], msg[128];
@@ -35,11 +38,13 @@ static void p_ready(void *u, uint64_t rx, int udp) {
 
 static void p_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct pr *p = u;
-    (void)d;
     (void)fin;
-    if (!p->open || sid != p->sid || !n || p->got) return;
+    if (!p->open || sid != p->sid || !n) return;
+    if (!p->got) p->t_byte = now_ns();
     p->got = 1;
-    p->t_byte = now_ns();
+    size_t k = n < sizeof p->rx - p->rx_n ? n : sizeof p->rx - p->rx_n;
+    memcpy(p->rx + p->rx_n, d, k);
+    p->rx_n += k;
 }
 
 static void p_sid(void *u, int64_t sid) { (void)u; (void)sid; }
@@ -92,47 +97,69 @@ static int heard(struct hy2c *c) {
 static int target_step(void *u) {
     struct pr *p = u;
     if (!p->open) {
-        int rc = hy2c_tcp_open(p->c, p->tg->host, 80, &p->sid);
+        int rc = hy2c_tcp_open(p->c, p->tg->host, p->tg->port, &p->sid);
         if (rc == QC_EAGAIN) return 0;
         if (rc != 0) return 2;
         p->open = 1;
-        char get[128];
-        size_t n = probe_get(p->tg, get, sizeof get);
-        ssize_t w = hy2c_tcp_send(p->c, p->sid, (const uint8_t *)get, n);
+        uint8_t get[PROBE_REQ_CAP];
+        size_t n = probe_request(p->tg, p->fp, get, sizeof get);
+        if (!n) return 3;
+        ssize_t w = hy2c_tcp_send(p->c, p->sid, get, n);
         p->t_sent = now_ns();
-        if (!n || w != (ssize_t)n) return 2;
+        if (w != (ssize_t)n) return 2;
     }
-    if (p->got) return 1;
-    return p->ended || p->refused ? 2 : 0;
+    if (p->rx_n >= probe_verdict_min(p->tg)) return 1;
+    if (p->ended || p->refused) return p->rx_n ? 1 : 2;
+    return 0;
 }
 
-static int targets(struct pr *p, const struct probe_target *tg, uint64_t end, char *why, size_t why_n, int *ttfb_ms) {
-    for (int k = 0; k < 2; k++) {
+static int targets(struct pr *p, const struct probe_target *tg, size_t count, uint64_t end, char *why,
+                   size_t why_n, int *ttfb_ms, size_t *which) {
+    int rc = HY2_RUN_TIMEOUT;
+    for (size_t k = 0; k < count; k++) {
         uint64_t now = now_ns();
-        uint64_t until = k == 0 && end > now ? now + (end - now) / 2 : end;
+        uint64_t until = k + 1 < count && end > now ? now + (end - now) / 2 : end;
         p->tg = &tg[k];
         p->open = p->ended = p->refused = p->got = 0;
+        p->rx_n = 0;
+        *which = k;
         int r = target_step(p);
         if (r == 0) r = hy2_run(p->c, until, target_step, p, NULL);
-        if (r == 1) {
+        if (r == 3) {
+            snprintf(why, why_n, "the check request does not fit");
+            rc = HY2_ECHECK;
+        } else if (r == 1 || (p->rx_n && !p->closed)) {
             if (ttfb_ms) *ttfb_ms = ms_of(p->t_byte - p->t_sent);
-            snprintf(why, why_n, "ok, %s answered", tg[k].host);
-            return 0;
+            if (probe_verdict(&tg[k], p->rx, p->rx_n, why, why_n) == 0) {
+                snprintf(why, why_n, "ok, %s answered", tg[k].host);
+                return 0;
+            }
+            rc = HY2_ECHECK;
         }
         if (p->open && !p->ended && !p->closed) hy2c_tcp_close(p->c, p->sid);
         if (p->closed) {
             snprintf(why, why_n, "%s", p->why);
             return HY2_RUN_CLOSED;
         }
+        if (rc == HY2_ECHECK && (r == 3 || p->rx_n)) continue;
+        rc = HY2_RUN_TIMEOUT;
         if (p->refused) snprintf(why, why_n, "%s refused: %s", tg[k].host, p->msg);
         else if (p->ended) snprintf(why, why_n, "%s ended the stream with no data", tg[k].host);
         else snprintf(why, why_n, "the node relayed no data from %s", tg[k].host);
     }
-    return HY2_RUN_TIMEOUT;
+    return rc;
+}
+
+struct hfb { struct pr *p; uint64_t end; int *ttfb_ms; };
+
+static int hy2_builtin(void *u, char *why, size_t why_n, size_t *which) {
+    struct hfb *f = u;
+    return targets(f->p, PROBE_TARGETS, sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0], f->end, why, why_n,
+                   f->ttfb_ms, which);
 }
 
 static int probe(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *handshake_ms, int *ttfb_ms,
-                 const struct probe_target *tg) {
+                 const struct probe_target *tg, size_t tg_n) {
     if (handshake_ms) *handshake_ms = -1;
     if (ttfb_ms) *ttfb_ms = -1;
     uint64_t t0 = now_ns(), end = t0 + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000000000u;
@@ -149,6 +176,7 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
         cfg.c.qc.hop_mode = 0;
         struct pr p;
         memset(&p, 0, sizeof p);
+        p.fp = n->fp;
         uint64_t hear = now_ns() + (uint64_t)HY2_ANSWER_MS * 1000000u;
         int rc = hy2c_open(&cfg.c, &g_ops, &p, &p.c);
         if (rc == 0) {
@@ -161,7 +189,13 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
         } else snprintf(p.why, sizeof p.why, "cannot open a socket to %s (%d)", cfg.ip, rc);
         if (p.ready) {
             if (handshake_ms) *handshake_ms = ms_of(p.t_ready - t0);
-            rc = targets(&p, tg, end, why, why_n, ttfb_ms);
+            size_t which;
+            uint64_t now = now_ns(), mid = tg[0].url && end > now ? now + (end - now) / 2 : end;
+            rc = targets(&p, tg, tg_n, mid, why, why_n, ttfb_ms, &which);
+            if (tg[0].url && rc != HY2_RUN_CLOSED) {
+                struct hfb f = { &p, end, ttfb_ms };
+                rc = probe_fallback(rc, 1, why, why_n, hy2_builtin, &f);
+            }
             hy2c_close(p.c);
             hy2c_free(p.c);
             return rc;
@@ -177,9 +211,11 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
 }
 
 int hy2_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *handshake_ms, int *ttfb_ms) {
-    return probe(n, timeout_s, why, why_n, handshake_ms, ttfb_ms, PROBE_TARGETS);
+    size_t count;
+    const struct probe_target *tg = probe_v4_targets(&count);
+    return probe(n, timeout_s, why, why_n, handshake_ms, ttfb_ms, tg, count);
 }
 
 int hy2_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
-    return probe(n, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS);
+    return probe(n, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS, sizeof PROBE6_TARGETS / sizeof PROBE6_TARGETS[0]);
 }

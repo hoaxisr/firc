@@ -36,9 +36,31 @@ int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, s
 
 int vless_probe6(const struct vless_node *node, int timeout_s, char *why, size_t why_n);
 
-struct probe_target { unsigned char ip[16]; size_t ip_len; const char *host; };
+#define PROBE_URL_MAX 256
+#define PROBE_REQ_CAP 2560
+
+struct probe_target {
+    unsigned char ip[16];
+    size_t ip_len;
+    const char *host;
+    uint16_t port;
+    const char *path;
+    int tls;
+    int url;
+};
 extern const struct probe_target PROBE_TARGETS[2], PROBE6_TARGETS[2];
-size_t probe_get(const struct probe_target *tg, char *out, size_t cap);
+int probe_url_set(const char *url, char *why, size_t why_n);
+void probe_url_reset(void);
+const char *probe_url(void);
+const struct probe_target *probe_v4_targets(size_t *n);
+size_t probe_request(const struct probe_target *t, const char *fp, uint8_t *out, size_t cap);
+size_t probe_verdict_min(const struct probe_target *t);
+int probe_verdict(const struct probe_target *t, const uint8_t *b, size_t n, char *why, size_t why_n);
+int probe_fallback(int rc, int ours, char *why, size_t why_n,
+                   int (*builtin)(void *u, char *why, size_t why_n, size_t *which), void *u);
+int probe_fell_back(void);
+void probe_fell_back_clear(void);
+int probe_warn_due(const char *node, int fell_back);
 
 /* The reason text for a VLESS or transport code. */
 const char *vless_strerror(int rc);

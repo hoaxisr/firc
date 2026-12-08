@@ -11379,9 +11379,11 @@ TEST without_a_committer_a_move_off_a_redirected_tunnel_closes_at_once(void) {
 static int g_hooked;
 static int64_t g_hooked_interval;
 static int64_t g_hooked_timeout;
+static char g_hooked_url[300];
 static void record_settings(void *ud, const firc_app_config_t *run) {
     (void)ud;
     g_hooked++;
+    snprintf(g_hooked_url, sizeof g_hooked_url, "%s", run->check.url != NULL ? run->check.url : "");
     g_hooked_interval = run->check.interval;
     g_hooked_timeout = run->check.timeout;
 }
@@ -11419,6 +11421,19 @@ TEST a_live_check_setting_reaches_the_watcher(void) {
     next.dns_proxy.unmatched_ttl = next.dns_proxy.unmatched_ttl + FIRC_DURATION_SEC;
     ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
     ASSERT_EQm("a setting the check does not read leaves it alone", 3, g_hooked);
+    memset(&next, 0, sizeof(next));
+    ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(l.app)));
+    firc_strset(&next.check.url, "http://saved.test/gen_204");
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
+    ASSERT_EQ(4, g_hooked);
+    ASSERT_STR_EQ("http://saved.test/gen_204", g_hooked_url);
+    memset(&file, 0, sizeof(file));
+    ASSERT_EQ(FIRC_OK, firc_app_config_copy(&file, firc_app_saved_settings(l.app)));
+    firc_strset(&file.check.url, "https://reloaded.test/");
+    ASSERT_EQ(FIRC_OK, firc_app_reload_settings(l.app, &file, applied));
+    firc_app_config_clear(&file);
+    ASSERT_EQ(5, g_hooked);
+    ASSERT_STR_EQ("https://reloaded.test/", g_hooked_url);
     firc_app_set_ifaces(l.app, NULL);
     locked_app_down(&l);
     PASS();

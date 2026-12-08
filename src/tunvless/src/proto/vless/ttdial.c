@@ -947,8 +947,9 @@ const struct dialer_ops tt_dialer = {
     .mux = &tt_mux,
 };
 
-static int probe_once(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb,
-                      const struct probe_target *tg) {
+static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t why_n, int *hs, int *ttfb,
+                      const struct probe_target *tg, int *ours) {
+    *ours = 0;
     struct tr_node tn;
     sl_tr_node(n, &tn);
     struct xconn *x = xconn_new_conf(&tn, -1, 0, &TT_H2);
@@ -956,14 +957,15 @@ static int probe_once(const struct vless_node *n, int timeout_s, char *why, size
         snprintf(why, why_n, "out of memory");
         return TR_EIO;
     }
-    uint64_t t0 = tr_mono_ms(), dl = t0 + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
-    int rc = xconn_dial(x, timeout_s);
+    uint64_t t0 = tr_mono_ms(), left = dl > t0 ? dl - t0 : 0;
+    int rc = xconn_dial(x, left > 1000 ? (int)((left + 999) / 1000) : 1);
     struct tt_sess s;
     memset(&s, 0, sizeof s);
     if (!rc) {
         if (hs) *hs = (int)(tr_mono_ms() - t0);
-        s.port = 80;
-        inet_ntop(tg->ip_len == 16 ? AF_INET6 : AF_INET, tg->ip, s.host, sizeof s.host);
+        s.port = tg->port;
+        if (tg->url) snprintf(s.host, sizeof s.host, "%s", tg->host);
+        else inet_ntop(tg->ip_len == 16 ? AF_INET6 : AF_INET, tg->ip, s.host, sizeof s.host);
         rc = stream_open(x, n, &s);
     }
     while (!rc && !xs_status(&s.s) && !xs_failed(&s.s) && tr_mono_ms() < dl) xs_wait(&s.s, 200);
@@ -972,22 +974,33 @@ static int probe_once(const struct vless_node *n, int timeout_s, char *why, size
         int st = xs_status(&s.s);
         rc = st == 407 ? TT_EAUTH : st ? H2_ESTATUS : xs_failed(&s.s) ? (x->rc ? x->rc : H2_ERESET) : TT_ETIME;
         snprintf(why, why_n, "%s", d_why(&s, rc));
+        *ours = rc == H2_ESTATUS || rc == TT_ETIME;
     }
-    char get[128];
-    size_t gn = probe_get(tg, get, sizeof get);
-    if (!rc) {
+    uint8_t get[PROBE_REQ_CAP];
+    size_t gn = rc ? 0 : probe_request(tg, n->fp, get, sizeof get);
+    if (!rc && !gn) {
+        rc = H2_EIO;
+        snprintf(why, why_n, "the check request does not fit");
+    } else if (!rc) {
+        *ours = 1;
         uint64_t t1 = tr_mono_ms();
-        rc = xs_send(&s.s, (const unsigned char *)get, gn, 0);
-        unsigned char b[512];
-        size_t got = 0;
-        while (!rc && !got && tr_mono_ms() < dl) {
+        rc = xs_send(&s.s, get, gn, 0);
+        unsigned char b[512], body[16];
+        size_t bn = 0, need = probe_verdict_min(tg);
+        while (!rc && bn < need && tr_mono_ms() < dl) {
+            size_t got = 0;
             rc = xs_read(&s.s, b, sizeof b, &got);
+            if (got && !bn && ttfb) *ttfb = (int)(tr_mono_ms() - t1);
+            size_t k = got < sizeof body - bn ? got : sizeof body - bn;
+            memcpy(body + bn, b, k);
+            bn += k;
             if (!rc && !got) xs_wait(&s.s, 200);
         }
-        if (got && ttfb) *ttfb = (int)(tr_mono_ms() - t1);
-        if (!got) {
+        if (!bn) {
             if (!rc) rc = TT_ETIME;
             snprintf(why, why_n, "the target sent no data through the node");
+        } else if (probe_verdict(tg, body, bn, why, why_n)) {
+            rc = H2_EIO;
         } else {
             rc = 0;
             snprintf(why, why_n, "ok");
@@ -1000,11 +1013,32 @@ static int probe_once(const struct vless_node *n, int timeout_s, char *why, size
     return rc;
 }
 
-static int probe_set(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb,
-                     const struct probe_target *tg) {
-    int rc = probe_once(n, timeout_s, why, why_n, hs, ttfb, &tg[0]);
-    if (rc == TT_ETIME || rc == H2_ESTATUS) rc = probe_once(n, timeout_s, why, why_n, hs, ttfb, &tg[1]);
+static uint64_t probe_half(uint64_t until) {
+    uint64_t now = tr_mono_ms();
+    return until > now ? now + (until - now) / 2 : now;
+}
+
+static int probe_set(const struct vless_node *n, uint64_t until, char *why, size_t why_n, int *hs, int *ttfb,
+                     const struct probe_target *tg, size_t count, size_t *which, int *ours) {
+    *which = 0;
+    int rc = probe_once(n, count > 1 ? probe_half(until) : until, why, why_n, hs, ttfb, &tg[0], ours);
+    if (count > 1 && (rc == TT_ETIME || rc == H2_ESTATUS)) {
+        *which = 1;
+        rc = probe_once(n, until, why, why_n, hs, ttfb, &tg[1], ours);
+    }
     return rc;
+}
+
+static uint64_t probe_until(int timeout_s) { return tr_mono_ms() + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000; }
+
+struct tfb { const struct vless_node *n; uint64_t until; int *hs, *ttfb; };
+
+static int tt_builtin(void *u, char *why, size_t why_n, size_t *which) {
+    struct tfb *f = u;
+    int ours;
+    if (why_n) why[0] = 0;
+    return probe_set(f->n, f->until, why, why_n, f->hs, f->ttfb, PROBE_TARGETS,
+                     sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0], which, &ours);
 }
 
 int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
@@ -1015,7 +1049,14 @@ int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t 
         snprintf(why, why_n, "ok, a live session passed its check");
         return 0;
     }
-    return probe_set(n, timeout_s, why, why_n, hs, ttfb, PROBE_TARGETS);
+    size_t count, which;
+    int ours;
+    const struct probe_target *tg = probe_v4_targets(&count);
+    uint64_t until = probe_until(timeout_s);
+    int rc = probe_set(n, tg[0].url ? probe_half(until) : until, why, why_n, hs, ttfb, tg, count, &which, &ours);
+    if (!tg[0].url) return rc;
+    struct tfb f = { n, until, hs, ttfb };
+    return probe_fallback(rc, ours, why, why_n, tt_builtin, &f);
 }
 
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
@@ -1024,7 +1065,10 @@ int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n
         snprintf(why, why_n, "ok, a live session passed its check");
         return 0;
     }
-    return probe_set(n, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS);
+    size_t which;
+    int ours;
+    return probe_set(n, probe_until(timeout_s), why, why_n, NULL, NULL, PROBE6_TARGETS,
+                     sizeof PROBE6_TARGETS / sizeof PROBE6_TARGETS[0], &which, &ours);
 }
 
 int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n) {

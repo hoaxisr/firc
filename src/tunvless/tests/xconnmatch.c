@@ -5471,6 +5471,117 @@ static void t_ttd_probe(void) {
 }
 
 
+struct ttq { int lfd, n, accepted, hold, timeout_s; int status[3]; const char *answer[3]; unsigned char got[3][4096]; size_t got_n[3]; };
+
+static void *ttq_run(void *a) {
+    struct ttq *p = a;
+    for (int i = 0; i < p->n; i++) {
+        struct pollfd pl = { .fd = p->lfd, .events = POLLIN };
+        if (poll(&pl, 1, 4000) <= 0) return NULL;
+        int fd = accept(p->lfd, NULL, NULL);
+        if (fd < 0) return NULL;
+        p->accepted++;
+        p->got_n[i] = peer_drain(fd, p->got[i], sizeof p->got[i], 300);
+        pw(fd, FR_SETTINGS, 0, 0, NULL, 0);
+        char st[6] = { 0x08, 0x03 };
+        if (p->status[i] == 200) pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+        else {
+            snprintf(st + 2, 4, "%d", p->status[i]);
+            pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, st, 5);
+        }
+        if (p->status[i] == 200) {
+            size_t n = peer_drain(fd, p->got[i] + p->got_n[i], sizeof p->got[i] - p->got_n[i], 500);
+            p->got_n[i] += n;
+            if (p->answer[i]) pw(fd, FR_DATA, 0, 1, p->answer[i], (uint32_t)strlen(p->answer[i]));
+        }
+        peer_drain(fd, p->got[i] + p->got_n[i], sizeof p->got[i] - p->got_n[i], p->hold ? 5000 : 300);
+        close(fd);
+    }
+    return NULL;
+}
+
+static int ttq_probe(const char *url, struct ttq *p, char *why, size_t wn) {
+    struct ttd t;
+    ttd_node(&t);
+    p->lfd = t.lfd;
+    p->accepted = 0;
+    char e[128];
+    probe_url_reset();
+    probe_url_set(url, e, sizeof e);
+    pthread_t th;
+    pthread_create(&th, NULL, ttq_run, p);
+    int rc = tt_probe_timed(&t.n, p->timeout_s ? p->timeout_s : 4, why, wn, NULL, NULL);
+    pthread_join(th, NULL);
+    probe_url_reset();
+    ttd_done(&t);
+    printf("     why: %s\n", why);
+    return rc;
+}
+
+static void t_ttd_probe_url(void) {
+    static const char url[] = "http://check.test:8080/gen_204";
+    static const char get[] = "GET /gen_204 HTTP/1.1\r\nHost: check.test:8080\r\n";
+    char why[384];
+    struct ttq p;
+
+    memset(&p, 0, sizeof p);
+    p.n = 1;
+    p.status[0] = 200;
+    p.answer[0] = "HTTP/1.1 204 No Content\r\n\r\n";
+    check("ttd url 204: passes", 0, ttq_probe(url, &p, why, sizeof why));
+    check("ttd url 204: one connection", 1, p.accepted);
+    check("ttd url 204: the request asks the URL", 1, memmem(p.got[0], p.got_n[0], get, sizeof get - 1) != NULL);
+
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.status[0] = p.status[1] = 200;
+    p.answer[0] = "HTTP/1.1 200 OK\r\n\r\n";
+    p.answer[1] = "HTTP/1.1 301";
+    check("ttd url 200, 1.1.1.1 answers: passes", 0, ttq_probe(url, &p, why, sizeof why));
+    check("ttd url 200, 1.1.1.1 answers: two connections", 2, p.accepted);
+    check("ttd url 200, 1.1.1.1 answers: the reason", 1,
+          strstr(why, "gen_204 failed (the check URL answered 200, not 204), 1.1.1.1 answered") != NULL);
+    check("ttd url 200, 1.1.1.1 answers: the second asks 1.1.1.1", 1,
+          memmem(p.got[1], p.got_n[1], "Host: 1.1.1.1\r\n", 15) != NULL);
+
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.status[0] = 502;
+    p.status[1] = 200;
+    p.answer[1] = "HTTP/1.1 301";
+    check("ttd url host unreachable, 1.1.1.1 answers: passes", 0, ttq_probe(url, &p, why, sizeof why));
+    check("ttd url host unreachable: the reason names the URL", 1, strstr(why, "gen_204 failed (") != NULL);
+
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.status[0] = 407;
+    check("ttd url 407: fails as authentication", TT_EAUTH, ttq_probe(url, &p, why, sizeof why));
+    check("ttd url 407: no built-in tried", 1, p.accepted);
+
+    memset(&p, 0, sizeof p);
+    p.n = 3;
+    p.status[0] = 200;
+    p.answer[0] = "HTTP/1.1 200 OK\r\n\r\n";
+    p.status[1] = p.status[2] = 502;
+    check("ttd url 200, built-ins refused: fails as I/O", H2_EIO, ttq_probe(url, &p, why, sizeof why));
+    check("ttd url 200, built-ins refused: three connections", 3, p.accepted);
+    check("ttd url 200, built-ins refused: names the URL's answer", 1, strstr(why, "answered 200, not 204") != NULL);
+
+    memset(&p, 0, sizeof p);
+    p.n = 3;
+    p.hold = 1;
+    p.timeout_s = 2;
+    p.status[0] = p.status[1] = p.status[2] = 200;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int src = ttq_probe(url, &p, why, sizeof why);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    check("ttd url and built-ins silent: fails", 1, src != 0);
+    check("ttd url and built-ins silent: three connections", 3, p.accepted);
+    check("ttd url and built-ins silent: within the timeout", 1, ms < 2600);
+}
+
 static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dport) {
     struct flow_key k;
     memset(&k, 0, sizeof k);
@@ -5828,6 +5939,7 @@ int main(void) {
     t_ttd_goaway_and_udp();
     t_ttd_dropped();
     t_ttd_probe();
+    t_ttd_probe_url();
     t_ttdu_frames();
     t_ttdu_ports_and_queue();
     t_ttdu_refused_and_death();

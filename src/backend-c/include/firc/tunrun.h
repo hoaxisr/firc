@@ -160,6 +160,8 @@ void firc_tunrun_map_pushed(firc_tunrun_t *t, const firc_ktcp_image_t *prev, con
 /* Passes base/len as --tcp-pool to kernel-TCP tunnels from their next start; len 0 passes none. */
 void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t len);
 
+void firc_tunrun_set_check_url(firc_tunrun_t *t, const char *url);
+
 /* Sends the v4 prefixes of p as close to tunvless<dev> when it is ready with a port; dropped otherwise. Returns the
    commands sent, each acked by one closed() call; 0 when dropped. */
 int firc_tunrun_close(firc_tunrun_t *t, uint8_t dev, const firc_nf_prefix_t *p, size_t n);

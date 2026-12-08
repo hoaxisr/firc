@@ -300,6 +300,7 @@ static void iw_settings(void *ud, const firc_app_config_t *run) {
     firc_ifcheck_settings_t s;
     firc_ifcheck_settings_from(run, &s);
     firc_ifcheck_configure(d->ifcheck, &s);
+    if (d->tunrun != NULL) { firc_tunrun_set_check_url(d->tunrun, run->check.url); }
 }
 
 static void daemon_teardown(struct daemon *d)
@@ -1681,6 +1682,7 @@ int main(int argc, char **argv)
                                                  firc_opkgtun_fd(d.opkg), &d, opkg_trip};
             firc_tunrun_set_router(d.tunrun, &router);
         }
+        firc_tunrun_set_check_url(d.tunrun, running->check.url);
         (void)firc_tunrun_start(d.tunrun, tunnels_ok ? &tunnels : NULL);
         firc_tunnels_free(&tunnels);
     }

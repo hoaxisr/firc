@@ -175,7 +175,10 @@ definitions:
           probe goes through checkInterface ("" is the default route), one at
           a time and at most 30 an hour. A rule whose host opens is switched
           off with its marker kept, and switched on again when its host is
-          blocked again.
+          blocked again. app.check.url (live) is an http:// or https:// URL
+          with a name or IPv4 host, at most 256 characters; it checks the
+          interfaces of a list and, through each node, the nodes of a
+          tunnel, which restart when it changes.
         example:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53

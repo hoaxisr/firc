@@ -45,6 +45,7 @@ typedef struct {
     uint32_t mark;
     bool insecure;
     const char *ca, *fingerprint;
+    const char *check_url;
     int timeout_s;
     const char *host;
     uint16_t port, port_last;

@@ -2390,6 +2390,11 @@ void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t l
     firc_tunsup_set_tcp_pool(t->sup, base, len);
 }
 
+void firc_tunrun_set_check_url(firc_tunrun_t *t, const char *url)
+{
+    firc_tunsup_set_check_url(t->sup, url);
+}
+
 int firc_tunrun_close(firc_tunrun_t *t, uint8_t dev, const firc_nf_prefix_t *p, size_t n)
 {
     const firc_tunnel_t *tun = t->stopped || dev >= FIRC_KTCP_DEVICES ? NULL : live_with_port(t, dev);

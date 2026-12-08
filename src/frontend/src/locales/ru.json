@@ -667,7 +667,7 @@
   "Cloudflare": "Cloudflare",
   "Check interval": "Интервал проверки",
   "Check timeout": "Таймаут проверки",
-  "A GET through each interface of a list; only a 204 answer counts as alive": "GET-запрос через каждый интерфейс списка; рабочим считается только ответ 204",
+  "A GET through each interface of a list and each tunnel node; only a 204 answer counts as alive": "GET-запрос через каждый интерфейс списка и каждый узел туннеля; рабочим считается только ответ 204",
   "Seconds between two checks of one interface, 10 to 3600": "Секунд между проверками одного интерфейса, от 10 до 3600",
   "Seconds a check may take, 1 to 30": "Сколько секунд может идти одна проверка, от 1 до 30",
   "1 — first, 2–4 — backups in order": "1 — основной, 2–4 — резервные по порядку",

@@ -215,6 +215,31 @@ TEST the_command_line_carries_fp_only_when_set(void)
     PASS();
 }
 
+TEST the_command_line_carries_the_check_url_only_when_set(void)
+{
+    char *links[] = {"vless://" U "@a.example.invalid:443?security=none#A"};
+    firc_tunprobe_opts_t o = opts(0x2a0000, true, "/etc/ca.pem", 5000);
+    o.fingerprint = "firefox";
+    o.jobs = 8;
+    o.check_url = "https://check.test:8443/x?y";
+    firc_tunprobe_t *p = NULL;
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p));
+    run_until(5000, answered);
+    char buf[512];
+    slurp(g_fx.argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n-m\n0x2a0000\n--insecure\n--ca\n/etc/ca.pem\n--fp\nfirefox\n"
+                  "--check-url\nhttps://check.test:8443/x?y\n-\n",
+                  buf);
+    g_fx.calls = 0;
+    o = opts(0, false, NULL, 5000);
+    o.check_url = "";
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p));
+    run_until(5000, answered);
+    slurp(g_fx.argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--probe\n-t\n3\n-\n", buf);
+    PASS();
+}
+
 /* catches: a stdin write that stops at the pipe buffer, losing the rows of later links */
 TEST links_beyond_a_pipe_buffer_all_reach_the_child(void)
 {
@@ -370,6 +395,7 @@ SUITE(tunprobe)
     RUN_TEST(each_link_gets_the_row_the_child_printed_for_its_index);
     RUN_TEST(the_command_line_carries_mark_insecure_and_ca_only_when_set);
     RUN_TEST(the_command_line_carries_fp_only_when_set);
+    RUN_TEST(the_command_line_carries_the_check_url_only_when_set);
     RUN_TEST(links_beyond_a_pipe_buffer_all_reach_the_child);
     RUN_TEST(a_hung_child_is_killed_at_the_deadline);
     RUN_TEST(a_cancel_kills_the_child_and_never_answers);

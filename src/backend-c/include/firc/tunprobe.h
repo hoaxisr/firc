@@ -22,6 +22,7 @@ typedef struct {
     bool insecure;
     const char *ca;
     const char *fingerprint;
+    const char *check_url;
     int timeout_s;
     int jobs;
     int64_t kill_after_ms;

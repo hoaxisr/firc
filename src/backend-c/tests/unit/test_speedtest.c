@@ -245,6 +245,21 @@ TEST the_receiver_total_of_the_asked_direction_is_the_speed(void)
     PASS();
 }
 
+TEST a_test_tunnel_carries_the_check_url(void)
+{
+    firc_st_job_t j = job();
+    j.check_url = "http://check.test/gen_204";
+    ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
+    run_until(8000, idle);
+    ASSERT(idle());
+    char buf[2048];
+    slurp(g_fx.tv_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n--no-retry\n-d\nfircspeed0\n-a\n203.0.113.254/32\n-A\n1\n-t\n7\n-m\n0x1234\n"
+                  "--insecure\n--ca\n/opt/etc/ca.pem\n--fp\nfirefox\n--check-url\nhttp://check.test/gen_204\n",
+                  buf);
+    PASS();
+}
+
 /* catches: the link on the command line, tunnel options dropped, iperf3 unbound, directions swapped, children left */
 TEST a_test_measures_download_then_upload_through_its_own_tunnel(void)
 {
@@ -675,6 +690,7 @@ SUITE(speedtest)
     RUN_TEST(only_names_and_ipv4_reach_iperf3_as_its_server);
     RUN_TEST(the_receiver_total_of_the_asked_direction_is_the_speed);
     RUN_TEST(a_test_measures_download_then_upload_through_its_own_tunnel);
+    RUN_TEST(a_test_tunnel_carries_the_check_url);
     RUN_TEST(a_node_that_does_not_answer_fails_before_iperf3_runs);
     RUN_TEST(a_node_that_goes_down_mid_test_ends_it_at_once);
     RUN_TEST(a_tunnel_that_dies_mid_test_stops_iperf3_and_fails_closed);

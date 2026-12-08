@@ -625,6 +625,183 @@ TEST argv_minimal_without_options(void)
     PASS();
 }
 
+typedef struct {
+    rec_t *r;
+    const char *url;
+    const firc_tunnels_t *next;
+} url_at_t;
+
+static void url_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    url_at_t *u = ud;
+    if (u->next != NULL) {
+        u->r->apply_rc = firc_tunsup_apply(u->r->s, u->next, NULL);
+    }
+    firc_tunsup_set_check_url(u->r->s, u->url);
+}
+
+TEST a_nodes_tunnel_is_spawned_with_the_check_url(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://secret@h1:443#one"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_check_url(r.s, "http://check.test/gen_204");
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n-t\n5\n--check-url\nhttp://check.test/gen_204\n",
+                  buf);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_check_url(r.s, "http://check.test/gen_204");
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
+                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n",
+                  buf);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_new_check_url_restarts_each_nodes_child_once(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "a", 0, links, 1);
+    tun_init(&t[1], "d", 1, NULL, 0);
+    t[1].desync = true;
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_check_url(r.s, "http://one.test/gen_204");
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    url_at_t u1 = {&r, "http://two.test/gen_204", NULL};
+    url_at_t u2 = {&r, "http://two.test/gen_204", NULL};
+    firc_loop_add_timer(r.loop, 500, 0, url_cb, &u1, NULL);
+    firc_loop_add_timer(r.loop, 1200, 0, url_cb, &u2, NULL);
+    firc_loop_add_timer(r.loop, 1900, 0, snap_cb, &r, NULL);
+    run_ms(&r, 2000);
+    ASSERT_EQ(2, count_starts(r.snap_starts, "tunvless0"));
+    ASSERT_EQ(1, count_starts(r.snap_starts, "tunvless1"));
+    ASSERT(gone(nth_pid(r.snap_starts, "tunvless0", 0)));
+    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless0", 1), 0));
+    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless1", 0), 0));
+    ASSERT(journal_has(FIRC_LOG_INFO, "tunvless0", "the check URL changed, restarting"));
+    ASSERT_FALSE(journal_has(FIRC_LOG_INFO, "tunvless1", "the check URL changed, restarting"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_new_check_url_reaches_the_restarted_child(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    url_at_t u = {&r, "https://new.test/", NULL};
+    firc_loop_add_timer(r.loop, 500, 0, url_cb, &u, NULL);
+    firc_loop_add_timer(r.loop, 1300, 0, snap_cb, &r, NULL);
+    run_ms(&r, 1400);
+    ASSERT_EQ(2, count_starts(r.snap_starts, "tunvless0"));
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--check-url\nhttps://new.test/\n") != NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_disabled_or_backing_off_tunnel_is_not_spawned_by_a_new_check_url(void)
+{
+    env_setup("crash");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "a", 0, links, 1);
+    tun_init(&t[1], "b", 1, links, 1);
+    t[1].enable = false;
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    run_until_backoffs(&r, 1, 2000);
+    ASSERT_EQ(1, r.n_backoffs);
+    url_at_t u = {&r, "http://two.test/gen_204", NULL};
+    firc_loop_add_timer(r.loop, 10, 0, url_cb, &u, NULL);
+    firc_loop_add_timer(r.loop, 600, 0, snap_cb, &r, NULL);
+    run_ms(&r, 700);
+    ASSERT_EQ(1, count_starts(r.snap_starts, "tunvless0"));
+    ASSERT_EQ(0, count_starts(r.snap_starts, "tunvless1"));
+    ASSERT_EQ(FIRC_TUN_ST_BACKOFF, state_of(r.s, "a").status);
+    ASSERT_EQ(FIRC_TUN_ST_OFF, state_of(r.s, "b").status);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_terminating_child_respawns_once_with_the_new_check_url(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t, t2;
+    tun_init(&t, "a", 0, links, 1);
+    tun_init(&t2, "a", 0, links, 1);
+    t2.active = 2;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    firc_tunnels_t set2 = {.t = &t2, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    url_at_t u = {&r, "http://two.test/gen_204", &set2};
+    firc_loop_add_timer(r.loop, 500, 0, url_cb, &u, NULL);
+    firc_loop_add_timer(r.loop, 1500, 0, snap_cb, &r, NULL);
+    run_ms(&r, 1600);
+    ASSERT_EQ(FIRC_OK, r.apply_rc);
+    ASSERT_EQ(2, count_starts(r.snap_starts, "tunvless0"));
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "-A\n2\n") != NULL);
+    ASSERT(strstr(buf, "--check-url\nhttp://two.test/gen_204\n") != NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 TEST a_desync_tunnel_is_spawned_with_its_memory_file(void)
 {
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
@@ -5300,6 +5477,12 @@ int main(int argc, char **argv)
     RUN_TEST(argv_failback_only_when_on);
     RUN_TEST(argv_full_and_no_link);
     RUN_TEST(argv_with_every_option_set);
+    RUN_TEST(a_nodes_tunnel_is_spawned_with_the_check_url);
+    RUN_TEST(a_desync_tunnel_is_spawned_without_the_check_url);
+    RUN_TEST(a_new_check_url_restarts_each_nodes_child_once);
+    RUN_TEST(a_new_check_url_reaches_the_restarted_child);
+    RUN_TEST(a_disabled_or_backing_off_tunnel_is_not_spawned_by_a_new_check_url);
+    RUN_TEST(a_terminating_child_respawns_once_with_the_new_check_url);
     RUN_TEST(argv_minimal_without_options);
     RUN_TEST(a_desync_tunnel_is_spawned_with_its_memory_file);
     RUN_TEST(a_desync_tunnel_takes_no_node_settings);

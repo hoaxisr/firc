@@ -906,6 +906,10 @@ firc_err_t firc_speedtest_start(firc_speedtest_t *s, const firc_st_job_t *j)
         argv[a++] = "--fp";
         argv[a++] = j->fingerprint;
     }
+    if (j->check_url != NULL && j->check_url[0] != 0) {
+        argv[a++] = "--check-url";
+        argv[a++] = j->check_url;
+    }
     argv[a] = NULL;
     memset(&s->lines, 0, sizeof s->lines);
     s->ready = s->up = s->cancelled = s->node_down = false;

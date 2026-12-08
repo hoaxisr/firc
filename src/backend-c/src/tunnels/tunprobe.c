@@ -253,6 +253,10 @@ static int spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, in
         argv[a++] = "--fp";
         argv[a++] = o->fingerprint;
     }
+    if (o->check_url != NULL && o->check_url[0] != 0) {
+        argv[a++] = "--check-url";
+        argv[a++] = o->check_url;
+    }
     argv[a++] = "-";
     argv[a] = NULL;
 

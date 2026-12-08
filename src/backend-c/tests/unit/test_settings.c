@@ -7,6 +7,7 @@
 
 #include "firc/settings.h"
 #include "firc/yamlio.h"
+#include "checkurl_vectors.h"
 
 static const char EVERY_FIELD[] =
     "configVersion: 0.7.0\n"
@@ -274,6 +275,25 @@ TEST wan_url_takes_a_url_or_empty(void) {
     PASS();
 }
 
+TEST a_wan_url_keeps_what_a_node_check_url_may_not_have(void) {
+    firc_app_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_app_config_init_defaults(&c));
+    const char *field = NULL, *why = NULL;
+    static const char *const wan_only[] = {"http://user:pw@w.test/204", "http://w.test:0/", "HTTP://w.test:99999/",
+                                           "http://w.test/" CUV_X247 CUV_X8};
+    for (size_t i = 0; i < sizeof(wan_only) / sizeof(wan_only[0]); i++) {
+        ASSERT_EQ(FIRC_OK, firc_strset(&c.check.wan_url, wan_only[i]));
+        ASSERT_EQm(wan_only[i], FIRC_OK, firc_app_config_check(&c, &field, &why));
+        ASSERT_EQ(FIRC_OK, firc_strset(&c.check.wan_url, ""));
+        ASSERT_EQ(FIRC_OK, firc_strset(&c.check.url, wan_only[i]));
+        ASSERT_EQm(wan_only[i], FIRC_ERR_INVAL, firc_app_config_check(&c, &field, &why));
+        ASSERT_STR_EQ("app.check.url", field);
+        ASSERT_EQ(FIRC_OK, firc_strset(&c.check.url, "http://cp.cloudflare.com/generate_204"));
+    }
+    firc_app_config_clear(&c);
+    PASS();
+}
+
 TEST the_check_settings_default_to_the_spec_and_are_live(void) {
     firc_app_config_t c;
     ASSERT_EQ(FIRC_OK, firc_app_config_init_defaults(&c));
@@ -333,6 +353,13 @@ TEST the_check_passes_what_the_daemon_accepts(void) {
 }
 
 /* Catches: the WebUI host checked while the WebUI is off. */
+TEST the_check_url_takes_what_a_node_check_can_ask(void) {
+    for (size_t i = 0; i < sizeof(CHECK_URL_VECTORS) / sizeof(CHECK_URL_VECTORS[0]); i++) {
+        ASSERT_EQm(CHECK_URL_VECTORS[i].url, CHECK_URL_VECTORS[i].ok != 0, firc_check_url_ok(CHECK_URL_VECTORS[i].url));
+    }
+    PASS();
+}
+
 TEST a_disabled_webui_host_is_not_checked(void) {
     firc_config_t cfg;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
@@ -612,7 +639,9 @@ int main(int argc, char **argv) {
     RUN_TEST(wan_url_defaults_empty);
     RUN_TEST(a_bad_iperf3_server_does_not_stop_the_load);
     RUN_TEST(wan_url_takes_a_url_or_empty);
+    RUN_TEST(a_wan_url_keeps_what_a_node_check_url_may_not_have);
     RUN_TEST(the_check_settings_default_to_the_spec_and_are_live);
+    RUN_TEST(the_check_url_takes_what_a_node_check_can_ask);
     RUN_TEST(a_disabled_webui_host_is_not_checked);
     RUN_TEST(mode_defaults_to_candidates);
     RUN_TEST(mode_other_than_two_refused);

@@ -89,6 +89,8 @@ app:
     iptables:
       chainPrefix: FIRC_
   link: []
+  check:
+    url: "http://check.e2e.test/gen_204"
 EOF
 tunnels() {
     cat > /etc/firc/tunnels.yaml <<EOF
@@ -202,6 +204,10 @@ check "the journal names tunvless0's active node" 0 "$?"
 wait_ev "\"source\":\"tunvless1\",\"message\":\"active B" 15
 check "tunvless1 runs beside it" 0 "$?"
 
+check "tunvless0 runs with the check URL" 1 "$(ours | awk -v p="$(tpid tunvless0)" '$1 == p' | grep -c -- '--check-url http://check.e2e.test/gen_204 ')"
+journal
+check "a 204 on the check path passes without the built-in targets" 0 "$(grep -c 'answered 200, not 204\|built-in targets' "$W/ev")"
+
 # catches: a tunnel uplink written without its rule, or more than one
 check "one uplink rule at priority 48" 1 "$(rule48 | wc -l)"
 MARK=$(rule48 | sed -n 's/.*fwmark \(0x[0-9a-f]*\)\/0xff0000.*/\1/p')
@@ -268,6 +274,20 @@ sleep 1
 check "the unchanged tunnel keeps its process" "$P1" "$(tpid tunvless1)"
 # catches: a restart that loses the new setting
 check "the restarted tunvless0 runs with -A 2" 1 "$(ours | awk -v p="$NP0" '$1 == p' | grep -c -- '-A 2 ')"
+
+P0=$(tpid tunvless0)
+P1=$(tpid tunvless1)
+sed -i 's#http://check.e2e.test/gen_204#http://check2.e2e.test/gen_204#' /etc/firc/firc.conf
+kill -HUP "$FP"
+NP0=$(wait_new_pid tunvless0 "$P0" 10)
+check "a new check URL restarts tunvless0 on SIGHUP" 0 "$?"
+NP1=$(wait_new_pid tunvless1 "$P1" 10)
+check "a new check URL restarts tunvless1 on SIGHUP" 0 "$?"
+check "both run with the new check URL" "1 1" \
+    "$(ours | awk -v p="$NP0" '$1 == p' | grep -c -- '--check-url http://check2.e2e.test/gen_204 ') $(ours | awk -v p="$NP1" '$1 == p' | grep -c -- '--check-url http://check2.e2e.test/gen_204 ')"
+kill -HUP "$FP"
+sleep 2
+check "the same URL again keeps both processes" "$NP0 $NP1" "$(tpid tunvless0) $(tpid tunvless1)"
 
 P2=$(wait_pid tunvless2 15)
 kill -STOP "$P2"
