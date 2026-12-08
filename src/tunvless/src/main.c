@@ -724,17 +724,23 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
 }
 
 /* The pool's view of a node. */
-static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
+static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     const struct vless_node *v = node;
-    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 0, timeout_s, why, why_n);
-    int rc = node_probe(node, timeout_s, why, why_n, NULL, NULL);
-    if (rc == 0 && probe_url() && probe_warn_due(v->name, probe_fell_back()))
+    if (v->proto == VLESS_PROTO_TT) {
+        int rc = tt_probe_ping(v, 0, timeout_s, why, why_n, hs);
+        if (rc == 0 && why_n) why[0] = 0;
+        return rc;
+    }
+    int rc = node_probe(node, timeout_s, why, why_n, hs, ttfb);
+    int fell = rc == 0 && probe_fell_back();
+    if (rc == 0 && probe_url() && probe_warn_due(v->name, fell))
         fprintf(stderr, LOG_W "node %s: %s\n", v->name, why);
+    if (rc == 0 && !fell && why_n) why[0] = 0;
     return rc;
 }
 static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n) {
     const struct vless_node *v = node;
-    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n);
+    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n, NULL);
     return node_probe6(node, timeout_s, why, why_n);
 }
 static const char *pool_name(const void *node) {
@@ -762,11 +768,15 @@ static int probe_walk(const int *c, size_t n) {
             pool_note(c[k], 0);
             const char *t = tr_dial_strerror(err[k]);
             fprintf(stderr, LOG_I "%s — %s\n", v->name, t ? t : "no TCP answer");
+            ctl_emit_check(v->name, c[k], 0, -1, -1, t ? t : "no TCP answer");
             continue;
         }
         char why[256] = "";
-        int rc = node_probe(v, g.timeout_s, why, sizeof(why), NULL, NULL);
+        int hs = -1, ttfb = -1;
+        int rc = node_probe(v, g.timeout_s, why, sizeof(why), &hs, &ttfb);
         pool_note(c[k], rc == 0);
+        ctl_emit_check(v->name, c[k], rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1,
+                       rc != 0 || probe_fell_back() ? why : "");
         if (rc == 0) {
             fprintf(stderr, LOG_I "chose %s (%s)\n", v->name, why);
             return c[k];

@@ -280,6 +280,15 @@ export type TunnelRouter = {
   policies?: TunnelRouterPolicies;
 };
 
+export type TunnelNodeCheck = {
+  ok: boolean;
+  handshakeMs: number | null;
+  firstByteMs: number | null;
+  at: number;
+  ageS: number;
+  why?: string;
+};
+
 export type TunnelNodeState = {
   key: string;
   name: string;
@@ -287,6 +296,7 @@ export type TunnelNodeState = {
   state: "active" | "down" | "reserve" | "excluded" | "skipped";
   since: number;
   skipReason?: string;
+  check?: TunnelNodeCheck | null;
   v6?: boolean;
 };
 

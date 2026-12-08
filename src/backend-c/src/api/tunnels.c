@@ -916,6 +916,30 @@ static void rates_of(firc_tunnels_ctx_t *ctx, const char *dev, uint64_t *rx_bps,
     rate_of_key(ctx, dev, rx + krx, tx + ktx, rx_bps, tx_bps);
 }
 
+static cJSON *ms_or_null(int ms)
+{
+    return ms >= 0 ? cJSON_CreateNumber((double)ms) : cJSON_CreateNull();
+}
+
+static cJSON *check_json(firc_tunnels_ctx_t *ctx, const char *id, const char *key)
+{
+    firc_tun_check_t c;
+    if (!firc_tunrun_node_check(ctx->run, id, key, &c)) {
+        return cJSON_CreateNull();
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL || cJSON_AddBoolToObject(o, "ok", c.ok) == NULL ||
+        !cJSON_AddItemToObject(o, "handshakeMs", ms_or_null(c.hs_ms)) ||
+        !cJSON_AddItemToObject(o, "firstByteMs", ms_or_null(c.ttfb_ms)) ||
+        cJSON_AddNumberToObject(o, "at", (double)wall_s_of(c.at_ms)) == NULL ||
+        cJSON_AddNumberToObject(o, "ageS", (double)((mono_ms() - c.at_ms) / 1000)) == NULL ||
+        (c.why[0] != 0 && cJSON_AddStringToObject(o, "why", c.why) == NULL)) {
+        cJSON_Delete(o);
+        return NULL;
+    }
+    return o;
+}
+
 static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *st, const firc_tun_node_t *row)
 {
     const char *state = "reserve";
@@ -939,7 +963,9 @@ static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *s
         cJSON_AddStringToObject(o, "source", row->source) == NULL ||
         cJSON_AddStringToObject(o, "state", state) == NULL ||
         cJSON_AddNumberToObject(o, "since", (double)wall_s_of(since)) == NULL ||
-        cJSON_AddStringToObject(o, "skipReason", skip) == NULL || (v6 && cJSON_AddTrueToObject(o, "v6") == NULL)) {
+        cJSON_AddStringToObject(o, "skipReason", skip) == NULL ||
+        !cJSON_AddItemToObject(o, "check", check_json(ctx, st->id, row->key)) ||
+        (v6 && cJSON_AddTrueToObject(o, "v6") == NULL)) {
         cJSON_Delete(o);
         return NULL;
     }

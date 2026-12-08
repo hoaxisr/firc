@@ -1343,6 +1343,29 @@ const desyncRows = (tn: any): any[] => {
   return DESYNC_MEMORY.get(tn.id) as any[];
 };
 
+const mockCheck = (tn: any, k: number, status: string) => {
+  if (!tn.enable || status === "off") return null;
+  const ageS = 20 + k * 75;
+  const at = Math.floor(Date.now() / 1000) - ageS;
+  switch (k % 4) {
+    case 0:
+      return { ok: true, handshakeMs: 42 + k, firstByteMs: 96 + k, at, ageS };
+    case 1:
+      return { ok: true, handshakeMs: 230, firstByteMs: null, at, ageS };
+    case 2:
+      return {
+        ok: false,
+        handshakeMs: null,
+        firstByteMs: null,
+        at,
+        ageS,
+        why: "node refused the TCP connection (nothing listens on that port)",
+      };
+    default:
+      return null;
+  }
+};
+
 const tunnelState = (tn: any) => {
   const router = tunnelRouter(tn);
   const status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
@@ -1356,6 +1379,7 @@ const tunnelState = (tn: any) => {
         ? "active"
         : "reserve",
     since: 0,
+    check: mockCheck(tn, k, status),
   }));
   const first = nodes[0];
   if (TUNNELS[0]?.id === tn.id && first?.state === "active") first.v6 = true;

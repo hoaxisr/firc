@@ -42,6 +42,7 @@ typedef enum {
     FIRC_TEV_IBYTES,
     FIRC_TEV_INBOUNDS,
     FIRC_TEV_DSY,
+    FIRC_TEV_CHECK,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -69,6 +70,9 @@ typedef struct {
     uint8_t fake[4];
     int expect;
     bool drift;
+    bool check_ok;
+    int hs_ms;
+    int ttfb_ms;
     bool dsy_reset;
     bool dsy_quic;
     bool dsy_closed;

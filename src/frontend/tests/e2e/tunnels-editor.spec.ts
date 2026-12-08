@@ -302,6 +302,110 @@ test.describe("Tunnel editor", () => {
     expect(daemon.puts[0].tunnels[0].order).toEqual(["0000000a:C", "0000000a:A", "0000000a:B"]);
   });
 
+  test("each node shows its last automatic check, a manual check wins until a newer one", async ({
+    page,
+  }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const node = (key: string, name: string, st: string, check: unknown) => ({
+      key,
+      name,
+      source: "Provider",
+      state: st,
+      since: 0,
+      skipReason: "",
+      check,
+    });
+    const nodes = (aCheck: unknown) => [
+      node("0000000a:A", "A", "active", aCheck),
+      node("0000000a:B", "B", "reserve", {
+        ok: false,
+        handshakeMs: null,
+        firstByteMs: null,
+        at: now - 75,
+        ageS: 75,
+        why: "refused",
+      }),
+      node("0000000a:C", "C", "down", {
+        ok: true,
+        handshakeMs: 5,
+        firstByteMs: 6,
+        at: now - 10,
+        ageS: 10,
+      }),
+    ];
+    const { daemon, tunnels } = await saved(page, {}, 3);
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: nodes({ ok: true, handshakeMs: 18, firstByteMs: 1400, at: now - 10800, ageS: 150 }),
+      }),
+    ];
+    const vals = (i: number) => tunnels.nodeRows("a").nth(i).locator(".vals");
+    await expect(vals(0)).toHaveText(/^1418 ms\s*checked 2 min ago$/);
+    await expect(vals(1)).toHaveText(/^—\s*checked 1 min ago$/);
+    await expect(vals(2)).toHaveText("");
+    await vals(1).getByText("—").hover();
+    await expect(page.locator("#global-tooltip")).toContainText("refused");
+
+    daemon.probeAnswer = (_body, route) =>
+      route.fulfill({
+        json: {
+          nodes: [{ key: "0000000a:A", ok: true, handshakeMs: 50, firstByteMs: 60, why: "" }],
+        },
+      });
+    await tunnels.card("a").locator("button", { hasText: "Check nodes" }).click();
+    await expect(vals(0)).toHaveText(/^110 ms\s*connect 50 · reply 60 ms$/);
+    await page.waitForTimeout(2500);
+    await expect(vals(0)).toHaveText(/^110 ms\s*connect 50 · reply 60 ms$/);
+
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: nodes({ ok: true, handshakeMs: 30, firstByteMs: 70, at: now - 10790, ageS: 3 }),
+      }),
+    ];
+    await expect(vals(0)).toHaveText(/^100 ms\s*checked 3 s ago$/);
+  });
+
+  test("a check without a reply time shows connect, one without times shows ok", async ({
+    page,
+  }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const { daemon, tunnels } = await saved(page, {}, 3);
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: [
+          {
+            key: "0000000a:A",
+            name: "A",
+            source: "Provider",
+            state: "active",
+            since: 0,
+            check: { ok: true, handshakeMs: 230, firstByteMs: null, at: now - 5, ageS: 5 },
+          },
+          {
+            key: "0000000a:B",
+            name: "B",
+            source: "Provider",
+            state: "reserve",
+            since: 0,
+            check: { ok: true, handshakeMs: null, firstByteMs: null, at: now + 7200, ageS: 5 },
+          },
+          {
+            key: "0000000a:C",
+            name: "C",
+            source: "Provider",
+            state: "reserve",
+            since: 0,
+            check: null,
+          },
+        ],
+      }),
+    ];
+    const vals = (i: number) => tunnels.nodeRows("a").nth(i).locator(".vals");
+    await expect(vals(0)).toHaveText(/^connect 230 ms\s*checked 5 s ago$/);
+    await expect(vals(1)).toHaveText(/^ok\s*checked 5 s ago$/);
+    await expect(vals(2)).toHaveText("");
+  });
+
   // Catches a running check with no count on its button or no latency until it ends.
   test("a running check counts on its button and fills the column as it goes", async ({ page }) => {
     const { daemon, tunnels } = await saved(page);

@@ -131,6 +131,20 @@ void ctl_emit_node_down(const char *node, int index, const char *why) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
+void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why) {
+    char a[300], b[300], w[310] = "", l[1024];
+    ctl_json_str_trunc(a, sizeof a, node);
+    if (!ok || (why && why[0])) {
+        ctl_json_str_trunc(b, sizeof b, why ? why : "");
+        snprintf(w, sizeof w, ",\"why\":%s", b);
+    }
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"check\",\"node\":%s,\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,"
+                     "\"first_byte_ms\":%d%s}\n",
+                     a, index, ok ? "true" : "false", hs, ttfb, w);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
 void ctl_emit_active(const char *const *names, const int *index, const int *v6, size_t cnt) {
     char l[1024], v[300], ix[192];
     if (cnt > 8) cnt = 8;

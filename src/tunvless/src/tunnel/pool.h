@@ -26,7 +26,7 @@ struct pool_proto {
     const struct dialer_ops *alt[POOL_KINDS - 1];
     unsigned (*kind)(const void *node);
     /* The same check that chose the node at startup: 0 — alive, otherwise why says what failed. */
-    int (*probe)(const void *node, int timeout_s, char *why, size_t why_n);
+    int (*probe)(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
     int (*probe6)(const void *node, int timeout_s, char *why, size_t why_n);
     int (*reach)(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
     const char *(*name)(const void *node);

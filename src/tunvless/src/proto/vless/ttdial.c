@@ -1071,7 +1071,8 @@ int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n
                      sizeof PROBE6_TARGETS / sizeof PROBE6_TARGETS[0], &which, &ours);
 }
 
-int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n) {
+int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n, int *hs) {
+    if (hs) *hs = -1;
     if (why_n) why[0] = 0;
     if (v6 && !n->tt_v6) {
         snprintf(why, why_n, "the link says the node has no IPv6");
@@ -1088,7 +1089,9 @@ int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, 
         snprintf(why, why_n, "out of memory");
         return TR_EIO;
     }
+    uint64_t t0 = tr_mono_ms();
     int rc = xconn_dial(x, timeout_s);
+    if (!rc && hs) *hs = (int)(tr_mono_ms() - t0);
     snprintf(why, why_n, "%s", rc ? d_strerror(rc) : "ok, TLS and HTTP/2 up");
     xconn_free(x);
     return rc;

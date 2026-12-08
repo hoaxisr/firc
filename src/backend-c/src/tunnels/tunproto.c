@@ -228,6 +228,30 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool opt_ms(const cJSON *root, const char *key, int *out)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    *out = -1;
+    if (v == NULL)
+        return true;
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= -1) || v->valuedouble > 3600000 ||
+        v->valuedouble != (double)(int)v->valuedouble)
+        return false;
+    *out = (int)v->valuedouble;
+    return true;
+}
+
+static bool parse_check(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
+    if (!copy_str(root, "node", out->node, sizeof(out->node)) || !cJSON_IsBool(ok) || !opt_index(root, &out->index) ||
+        !opt_ms(root, "handshake_ms", &out->hs_ms) || !opt_ms(root, "first_byte_ms", &out->ttfb_ms))
+        return false;
+    out->check_ok = cJSON_IsTrue(ok);
+    return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -246,6 +270,10 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     if (strcmp(type, "node_up") == 0) {
         out->kind = FIRC_TEV_NODE_UP;
         return copy_str(root, "node", out->node, sizeof(out->node)) && opt_index(root, &out->index);
+    }
+    if (strcmp(type, "check") == 0) {
+        out->kind = FIRC_TEV_CHECK;
+        return parse_check(root, out);
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;

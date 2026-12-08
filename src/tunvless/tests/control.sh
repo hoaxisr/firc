@@ -161,11 +161,18 @@ HX "$BIN" --control -d tvc0 -A 1 --interval 5 < "$W/nodes" > "$W/ev" 2> "$W/tun.
 sleep 4
 check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0}' "$(grep '"ready"' "$W/ev" | head -1)"
 check "first active" '{"type":"active","nodes":["A"],"index":[0],"v6":[false]}' "$(grep '"active"' "$W/ev" | head -1)"
+check "start pass: the first check is A passing with its timings" 1 \
+    "$(grep '"type":"check"' "$W/ev" | head -1 | grep -cE '^\{"type":"check","node":"A","index":0,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$')"
+check "start pass: the check comes before ready" 1 "$(grep -m1 -n '"type":"' "$W/ev" | grep -c '"type":"check"')"
 TV=$(tv_pid)
 check "inherited fd 9 closed" "${TV:-none} no" "${TV:-none} $([ "$(readlink "/proc/$TV/fd/9" 2>/dev/null)" = "$W/nodes" ] && echo yes || echo no)"
 check "tunvless found" 1 "$([ -n "$TV" ] && echo 1 || echo 0)"
 kill "$SRV_A"; sleep 12
 check "A down reported" 1 "$(grep -c '"node_down","node":"A"' "$W/ev")"
+check "A failing: its check says so with a reason" 1 \
+    "$([ "$(grep -cE '^\{"type":"check","node":"A","index":0,"ok":false,"handshake_ms":-1,"first_byte_ms":-1,"why":"[^"]+"\}$' "$W/ev")" -ge 2 ] && echo 1 || echo 0)"
+check "B checked under its own index" 1 \
+    "$([ "$(grep -cE '^\{"type":"check","node":"B","index":1,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$' "$W/ev")" -ge 1 ] && echo 1 || echo 0)"
 check "B takes over" '{"type":"active","nodes":["B"],"index":[1],"v6":[true]}' "$(grep '"active"' "$W/ev" | tail -1)"
 check "no link in stderr" 0 "$(grep -c "vless://\|$UUID" "$W/tun.log")"
 check "no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/ev")"

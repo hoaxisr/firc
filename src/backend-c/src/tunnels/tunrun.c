@@ -19,6 +19,7 @@
 #include "firc/tunnodes.h"
 #include "firc/tunvless_name.h"
 #include "firc/tunwatch.h"
+#include "firc/utf8.h"
 #include "vlink.h"
 
 #define WATCH_MS 15000
@@ -87,6 +88,16 @@ typedef struct {
     size_t n;
 } keys_t;
 
+typedef struct {
+    char key[FIRC_TUN_KEY_MAX + 1];
+    firc_tun_check_t c;
+} chk_t;
+
+typedef struct {
+    chk_t *v;
+    size_t n;
+} checks_t;
+
 typedef enum { IB_OK, IB_GONE, IB_NOT_LAN, IB_NO_ADDR } ib_verdict_t;
 
 typedef struct {
@@ -103,6 +114,7 @@ typedef struct {
     keys_t downs;
     keys_t acts;
     keys_t v6s;
+    checks_t checks;
     firc_tunwatch_t watch;
     firc_logrep_t no_node;
     ib_t ib[FIRC_TUN_MAX_INBOUNDS];
@@ -260,20 +272,90 @@ static void key_del(keys_t *k, const char *key)
     }
 }
 
-static void each_key(const sent_t *x, int pos, const char *name, keys_t *k, void (*fn)(keys_t *, const char *))
+static void key_add_to(void *k, const char *key)
+{
+    key_add(k, key);
+}
+
+static void key_del_from(void *k, const char *key)
+{
+    key_del(k, key);
+}
+
+typedef struct {
+    checks_t *k;
+    const firc_tev_t *ev;
+    int64_t at;
+} check_put_t;
+
+static void check_put(void *ud, const char *key)
+{
+    check_put_t *p = ud;
+    checks_t *k = p->k;
+    chk_t *e = NULL;
+    for (size_t i = 0; i < k->n && e == NULL; i++) {
+        if (strcmp(k->v[i].key, key) == 0) {
+            e = &k->v[i];
+        }
+    }
+    if (e == NULL) {
+        if (k->n >= FIRC_TUN_MAX_NODES) {
+            return;
+        }
+        chk_t *g = realloc(k->v, (k->n + 1) * sizeof *g);
+        if (g == NULL) {
+            return;
+        }
+        k->v = g;
+        e = &g[k->n++];
+        snprintf(e->key, sizeof e->key, "%s", key);
+    }
+    e->c.ok = p->ev->check_ok;
+    e->c.hs_ms = p->ev->hs_ms;
+    e->c.ttfb_ms = p->ev->ttfb_ms;
+    e->c.at_ms = p->at;
+    int n = firc_utf8_clamp(p->ev->why, (int)sizeof e->c.why - 1);
+    memcpy(e->c.why, p->ev->why, (size_t)n);
+    e->c.why[n] = 0;
+}
+
+static void each_key(const sent_t *x, int pos, const char *name, void (*fn)(void *, const char *), void *ud)
 {
     if (pos >= 0 && (size_t)pos < x->n && x->row_of != NULL) {
         const firc_tun_node_t *row = &x->rows.v[x->row_of[pos]];
         if (strncmp(row->name, name, strlen(name)) == 0) {
-            fn(k, row->key);
+            fn(ud, row->key);
             return;
         }
     }
     for (size_t r = 0; r < x->rows.n; r++) {
         if (strcmp(x->rows.v[r].name, name) == 0) {
-            fn(k, x->rows.v[r].key);
+            fn(ud, x->rows.v[r].key);
         }
     }
+}
+
+static const char *check_row(const sent_t *x, int pos, const char *name)
+{
+    size_t n = strlen(name);
+    if (pos >= 0 && (size_t)pos < x->n && x->row_of != NULL) {
+        const firc_tun_node_t *row = &x->rows.v[x->row_of[pos]];
+        if (strcmp(row->name, name) == 0 ||
+            (n >= VLESS_CTL_NAME_MAX - 3 && strncmp(row->name, name, n) == 0)) {
+            return row->key;
+        }
+    }
+    const char *one = NULL;
+    for (size_t p = 0; p < x->n && x->row_of != NULL; p++) {
+        const firc_tun_node_t *row = &x->rows.v[x->row_of[p]];
+        if (strcmp(row->name, name) == 0) {
+            if (one != NULL) {
+                return NULL;
+            }
+            one = row->key;
+        }
+    }
+    return one;
 }
 
 static bool sent_key(const sent_t *x, const char *key)
@@ -297,6 +379,18 @@ static void prune(keys_t *k, const sent_t *x)
     }
 }
 
+static void prune_checks(checks_t *k, const sent_t *x)
+{
+    for (size_t i = 0; i < k->n;) {
+        if (sent_key(x, k->v[i].key)) {
+            i++;
+        } else {
+            memmove(&k->v[i], &k->v[i + 1], (k->n - i - 1) * sizeof *k->v);
+            k->n--;
+        }
+    }
+}
+
 static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev)
 {
     ssize_t i = find(&t->cur, st->id);
@@ -311,22 +405,33 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
         if (st->status == FIRC_TUN_ST_STARTING || st->status == FIRC_TUN_ST_OFF) {
             x->downs.n = 0;
         }
+        if (st->status == FIRC_TUN_ST_OFF) {
+            x->checks.n = 0;
+        }
         return;
     }
     switch (ev->kind) {
     case FIRC_TEV_NODE_DOWN:
-        each_key(sent, ev->pos, ev->node, &x->downs, key_add);
+        each_key(sent, ev->pos, ev->node, key_add_to, &x->downs);
         break;
     case FIRC_TEV_NODE_UP:
-        each_key(sent, ev->pos, ev->node, &x->downs, key_del);
+        each_key(sent, ev->pos, ev->node, key_del_from, &x->downs);
         break;
+    case FIRC_TEV_CHECK: {
+        const char *key = check_row(sent, ev->pos, ev->node);
+        if (key != NULL) {
+            check_put_t p = {&x->checks, ev, mono_ms()};
+            check_put(&p, key);
+        }
+        break;
+    }
     case FIRC_TEV_ACTIVE:
         x->acts.n = 0;
         x->v6s.n = 0;
         for (size_t k = 0; k < ev->n_active && k < 8; k++) {
-            each_key(sent, ev->active_pos[k], ev->active[k], &x->acts, key_add);
+            each_key(sent, ev->active_pos[k], ev->active[k], key_add_to, &x->acts);
             if (ev->active_v6[k]) {
-                each_key(sent, ev->active_pos[k], ev->active[k], &x->v6s, key_add);
+                each_key(sent, ev->active_pos[k], ev->active[k], key_add_to, &x->v6s);
             }
         }
         break;
@@ -1554,6 +1659,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
             prune(&t->ext[i].downs, &t->sent[i]);
             prune(&t->ext[i].acts, &t->sent[i]);
             prune(&t->ext[i].v6s, &t->sent[i]);
+            prune_checks(&t->ext[i].checks, &t->sent[i]);
         }
         if (tun->enable && !tun->desync && t->sent[i].n == 0) {
             if (!t->waiting[i]) {
@@ -1599,6 +1705,7 @@ static void free_ext(ext_t *v, size_t n)
         free(v[i].downs.v);
         free(v[i].acts.v);
         free(v[i].v6s.v);
+        free(v[i].checks.v);
         free(v[i].sent_in);
     }
     free(v);
@@ -2215,6 +2322,22 @@ bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char 
 {
     ssize_t i = find(&t->cur, id);
     return i >= 0 && key_find(&t->ext[i].acts, key) != NULL;
+}
+
+bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || t->ext == NULL) {
+        return false;
+    }
+    const checks_t *k = &t->ext[i].checks;
+    for (size_t j = 0; j < k->n; j++) {
+        if (strcmp(k->v[j].key, key) == 0) {
+            *out = k->v[j].c;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool firc_tunrun_node_v6(const firc_tunrun_t *t, const char *id, const char *key)

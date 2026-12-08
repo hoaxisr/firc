@@ -1477,6 +1477,277 @@ TEST a_node_that_leaves_the_list_forgets_its_down(void)
     PASS();
 }
 
+#define CHK_A_OK "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":12,\"first_byte_ms\":34}"
+#define CHK_B_FAIL \
+    "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"refused\"}"
+
+TEST a_check_is_kept_per_node_key_with_its_verdict(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    firc_event_reset_for_test();
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\n" CHK_A_OK "\n" CHK_B_FAIL, 1);
+    int64_t before = now_ms();
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT(c.ok);
+    ASSERT_EQ(12, c.hs_ms);
+    ASSERT_EQ(34, c.ttfb_ms);
+    ASSERT_STR_EQ("", c.why);
+    ASSERT(c.at_ms >= before && c.at_ms <= now_ms());
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT_FALSE(c.ok);
+    ASSERT_EQ(-1, c.hs_ms);
+    ASSERT_EQ(-1, c.ttfb_ms);
+    ASSERT_STR_EQ("refused", c.why);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "zz", "0000000a:A", &c));
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000c:C", &c));
+    ASSERT_EQ(0, journal_count("tunvless0", "refused"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_later_check_replaces_the_earlier_one(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           CHK_A_OK "\n{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                    "\"first_byte_ms\":-1,\"why\":\"timed out\"}",
+           1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT_FALSE(c.ok);
+    ASSERT_EQ(-1, c.hs_ms);
+    ASSERT_STR_EQ("timed out", c.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_follows_the_index_then_the_name(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"check\",\"node\":\"n\",\"index\":1,\"ok\":true,\"handshake_ms\":5}", 1);
+    apply_yaml(&f, SAME_NAME);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:n", &c));
+    ASSERT_EQ(5, c.hs_ms);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:n", &c));
+    fx_down(&f);
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"check\",\"node\":\"B\",\"index\":0,\"ok\":true,\"handshake_ms\":6}\n"
+           "{\"type\":\"check\",\"node\":\"q\",\"index\":9,\"ok\":true,\"handshake_ms\":7}",
+           1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT_EQ(6, c.hs_ms);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_by_name_is_kept_only_when_one_row_has_that_name(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"check\",\"node\":\"n\",\"ok\":true,\"handshake_ms\":8}", 1);
+    apply_yaml(&f, SAME_NAME);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:n", &c));
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000b:n", &c));
+    fx_down(&f);
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"check\",\"node\":\"B\",\"ok\":true,\"handshake_ms\":9}", 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT_EQ(9, c.hs_ms);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    fx_down(&f);
+    PASS();
+}
+
+#define HK_LINKS                                                                            \
+    "tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"                            \
+    "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#HK-2\"\n" \
+    "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#HK\"\n"
+
+TEST a_check_index_needs_the_whole_name(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"check\",\"node\":\"HK\",\"index\":0,\"ok\":true,\"handshake_ms\":4}", 1);
+    apply_yaml(&f, HK_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:HK-2", &c));
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:HK", &c));
+    ASSERT_EQ(4, c.hs_ms);
+    fx_down(&f);
+    PASS();
+}
+
+static void long_check_case(fx_t *f, size_t event_len, int hs)
+{
+    char name[101];
+    memset(name, 'x', 100);
+    name[100] = 0;
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml,
+             "tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"
+             "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#%s\"\n"
+             "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#B\"\n",
+             name);
+    char ev[512];
+    snprintf(ev, sizeof ev, "{\"type\":\"check\",\"node\":\"%.*s\",\"index\":0,\"ok\":true,\"handshake_ms\":%d}",
+             (int)event_len, name, hs);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", ev, 1);
+    apply_yaml(f, yaml);
+}
+
+TEST a_check_name_cut_at_the_control_limit_still_matches_its_index(void)
+{
+    static fx_t f;
+    char key[128];
+    memset(key, 'x', sizeof key);
+    memcpy(key, "0000000a:", 9);
+    key[109] = 0;
+    firc_tun_check_t c;
+    ASSERT(fx_up(&f, 0));
+    long_check_case(&f, 97, 6);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    ASSERT(firc_tunrun_node_check(f.run, "a", key, &c));
+    ASSERT_EQ(6, c.hs_ms);
+    fx_down(&f);
+    ASSERT(fx_up(&f, 0));
+    long_check_case(&f, 96, 7);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", key, &c));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_from_a_terminating_child_is_dropped_and_off_stays_cleared(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "runs", 1);
+    setenv("FAKE_STUBBORN_DEV", "tunvless0", 1);
+    setenv("FAKE_RUN_1",
+           "{\"type\":\"ready\",\"dev\":\"tunvless0\"}\n{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\n"
+           "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":11}\nsleep 1\n"
+           "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":99}",
+           1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT_EQ(11, c.hs_ms);
+    apply_yaml(&f, AB_LINKS "    enable: false\n");
+    run_ms(&f, 1500);
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT_EQ(11, c.hs_ms);
+    run_ms(&f, 5000);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_before_ready_is_kept(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "early", 1);
+    setenv("FAKE_EVENTS", CHK_B_FAIL, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT_STR_EQ("refused", c.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_outlives_a_restart_and_ends_with_the_tunnel_or_the_row(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", CHK_A_OK "\n" CHK_B_FAIL, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    setenv("FAKE_MODE", "ok", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_EQ(2, run_until_starts(&f, "tunvless0", 2, 3000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT_EQ(34, c.ttfb_ms);
+    apply_yaml(&f, AB_LINKS "    exclude: [\"0000000b:B\"]\n");
+    run_ms(&f, 200);
+    apply_yaml(&f, AB_LINKS);
+    run_ms(&f, 200);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    apply_yaml(&f, AB_LINKS "    enable: false\n");
+    run_ms(&f, 300);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_check_reason_is_cut_whole_characters_within_96_bytes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    char ev[512];
+    char why[128] = "";
+    for (int i = 0; i < 50; i++) {
+        strcat(why, "\xd1\x8f");
+    }
+    snprintf(ev, sizeof ev, "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":false,\"why\":\"%s\"}", why);
+    setenv("FAKE_EVENTS", ev, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT_EQ_FMT((size_t)94, strlen(c.why), "%zu");
+    ASSERT_EQ(0, memcmp(c.why, why, 94));
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: node rows kept with their links, or not kept for the API at all */
 TEST the_built_rows_are_kept_without_links(void)
 {
@@ -3646,6 +3917,16 @@ SUITE(tunrun)
     RUN_TEST(a_restart_starts_an_unchanged_child_again);
     RUN_TEST(the_start_counter_names_what_an_apply_started);
     RUN_TEST(node_down_lasts_until_the_child_restarts);
+    RUN_TEST(a_check_is_kept_per_node_key_with_its_verdict);
+    RUN_TEST(a_later_check_replaces_the_earlier_one);
+    RUN_TEST(a_check_follows_the_index_then_the_name);
+    RUN_TEST(a_check_by_name_is_kept_only_when_one_row_has_that_name);
+    RUN_TEST(a_check_index_needs_the_whole_name);
+    RUN_TEST(a_check_name_cut_at_the_control_limit_still_matches_its_index);
+    RUN_TEST(a_check_from_a_terminating_child_is_dropped_and_off_stays_cleared);
+    RUN_TEST(a_check_before_ready_is_kept);
+    RUN_TEST(a_check_outlives_a_restart_and_ends_with_the_tunnel_or_the_row);
+    RUN_TEST(a_check_reason_is_cut_whole_characters_within_96_bytes);
     RUN_TEST(node_states_follow_the_index_not_the_name);
     RUN_TEST(an_index_naming_another_node_falls_back_to_the_name);
     RUN_TEST(a_node_that_leaves_the_list_forgets_its_down);

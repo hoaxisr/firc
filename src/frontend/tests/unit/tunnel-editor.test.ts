@@ -4,6 +4,7 @@ import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 import type { IfaceItem } from "../../src/data/iface-choices.ts";
 import {
   agoText,
+  checkView,
   descriptionProblem,
   deviceProblem,
   excludedLast,
@@ -17,6 +18,7 @@ import {
   orderByLatency,
   parseUplink,
   policiesLeaving,
+  probeWins,
   restartingDevices,
   routerName,
   routerWrite,
@@ -520,6 +522,60 @@ describe("the card's numbers", () => {
     );
     assert.strictEqual(latencyOf(probe("a", null)), null);
     assert.strictEqual(latencyOf(undefined), null);
+  });
+});
+
+describe("the node's last check", () => {
+  it("shows connect plus reply as one number with its age", () => {
+    const v = checkView({ ok: true, handshakeMs: 18, firstByteMs: 1400, at: 1, ageS: 148 }, 2, t);
+    assert.deepStrictEqual(v, {
+      main: "1418 ms",
+      sub: "checked 2 min ago",
+      tip: "connect 18 · reply 1400 ms",
+      fail: false,
+    });
+  });
+
+  it("shows a connect-only check as connect and a timeless one as ok", () => {
+    assert.strictEqual(
+      checkView({ ok: true, handshakeMs: 230, firstByteMs: null, at: 990, ageS: 3 }, 0, t).main,
+      "connect 230 ms",
+    );
+    const bare = checkView(
+      { ok: true, handshakeMs: null, firstByteMs: null, at: 1e9, ageS: 10 },
+      -5,
+      t,
+    );
+    assert.strictEqual(bare.main, "ok");
+    assert.strictEqual(bare.sub, "checked 10 s ago");
+  });
+
+  it("shows a failed check as a dash with its reason and a note under a passing one", () => {
+    assert.deepStrictEqual(
+      checkView(
+        { ok: false, handshakeMs: null, firstByteMs: null, at: 958, ageS: 40, why: "refused" },
+        2,
+        t,
+      ),
+      { main: "—", sub: "checked 42 s ago", tip: "refused", fail: true },
+    );
+    assert.strictEqual(
+      checkView(
+        { ok: true, handshakeMs: 7, firstByteMs: 3, at: 999, ageS: 1, why: "fell back" },
+        0,
+        t,
+      ).tip,
+      "connect 7 · reply 3 ms\nfell back",
+    );
+  });
+
+  it("lets a manual probe win until a later check arrives", () => {
+    const p = { key: "a", ok: true, why: "", handshakeMs: 1, firstByteMs: 2, after: 500 };
+    const c = (at: number) => ({ ok: true, handshakeMs: 3, firstByteMs: 4, at, ageS: 0 });
+    assert.strictEqual(probeWins(p, null), true);
+    assert.strictEqual(probeWins(p, c(500)), true);
+    assert.strictEqual(probeWins(p, c(501)), false);
+    assert.strictEqual(probeWins(undefined, c(1)), false);
   });
 });
 

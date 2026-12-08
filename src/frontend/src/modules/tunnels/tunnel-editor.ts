@@ -6,7 +6,7 @@ import {
   splitDevice,
   type IfaceItem,
 } from "../../data/iface-choices";
-import type { Tunnel, TunnelProbeRow, TunnelUplink } from "../../types";
+import type { Tunnel, TunnelNodeCheck, TunnelProbeRow, TunnelUplink } from "../../types";
 import { intervalLabel } from "../groups/intervals";
 
 type T = (key: string) => string;
@@ -52,6 +52,42 @@ export function latencyOf(row: TunnelProbeRow | undefined): number | null {
   return row && row.ok && row.firstByteMs !== null
     ? (row.handshakeMs ?? 0) + row.firstByteMs
     : null;
+}
+
+export type ProbeSeen = TunnelProbeRow & { after: number };
+
+export function probeWins(
+  probe: ProbeSeen | undefined,
+  check: TunnelNodeCheck | null | undefined,
+): boolean {
+  return probe !== undefined && (!check || check.at <= probe.after);
+}
+
+export type CheckView = { main: string; sub: string; tip: string; fail: boolean };
+
+export function checkView(check: TunnelNodeCheck, sinceAnswer: number, t: T): CheckView {
+  const age = check.ageS + Math.max(0, sinceAnswer);
+  const sub = t("checked {ago} ago").replace("{ago}", () => agoText(age, 0, t));
+  const why = check.why ?? "";
+  if (!check.ok) return { main: "—", sub, tip: why || t("did not answer"), fail: true };
+  const note = why ? `\n${why}` : "";
+  if (check.firstByteMs !== null) {
+    const hs = check.handshakeMs ?? 0;
+    return {
+      main: `${hs + check.firstByteMs} ${t("ms")}`,
+      sub,
+      tip:
+        t("connect {c} · reply {r} ms")
+          .replace("{c}", String(hs))
+          .replace("{r}", String(check.firstByteMs)) + note,
+      fail: false,
+    };
+  }
+  if (check.handshakeMs !== null) {
+    const main = t("connect {c} ms").replace("{c}", String(check.handshakeMs));
+    return { main, sub, tip: main + note, fail: false };
+  }
+  return { main: t("ok"), sub, tip: t("passed, not timed") + note, fail: false };
 }
 
 export function orderByLatency(

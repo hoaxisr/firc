@@ -2034,8 +2034,8 @@ static void syn_bad(void *arg) {
     g_dial.ctx = &g_node;
 }
 
-static int bad_probe(const void *node, int t, char *why, size_t n) {
-    (void)node; (void)t; snprintf(why, n, "stub"); return -1;
+static int bad_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
+    (void)node; (void)t; (void)hs; (void)ttfb; snprintf(why, n, "stub"); return -1;
 }
 static const char *bad_name(const void *node) { return ((const struct vless_node *)node)->name; }
 static const struct pool_proto bad_proto = { .ops = &vless_dialer, .probe = bad_probe,
@@ -2717,7 +2717,8 @@ static int g_hook_wake_node = -1;
 static int g_hook_wake_idx[1];
 static int g_hook_slow_node = -1;
 static uint64_t g_hook_slow_ms;
-static int f_probe(const void *node, int t, char *why, size_t n) {
+static int g_f_hs = -1, g_f_ttfb = -1;
+static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
     (void)t;
     g_probes[(const struct fnode *)node - g_fn]++;
     if ((const struct fnode *)node - g_fn == g_hook_slow_node) {
@@ -2732,6 +2733,8 @@ static int f_probe(const void *node, int t, char *why, size_t n) {
         g_hook_wake_node = -1;
         pool_wake(g_hook_wake_idx, 1);
     }
+    *hs = g_f_hs;
+    *ttfb = g_f_ttfb;
     if (((const struct fnode *)node)->alive) return 0;
     snprintf(why, n, "test node is silent");
     return -1;
@@ -3236,6 +3239,33 @@ static int stdout_has(void (*f)(void *), void *arg, const char *needle) {
     buf[r > 0 ? r : 0] = 0;
     return strstr(buf, needle) != NULL;
 }
+
+static void ev_cap(void (*f)(void *), void *arg, char *buf, size_t cap) {
+    int p[2];
+    buf[0] = 0;
+    if (pipe(p) != 0) return;
+    int save = dup(1);
+    dup2(p[1], 1);
+    ctl_init(1);
+    f(arg);
+    ctl_init(0);
+    dup2(save, 1);
+    close(save);
+    close(p[1]);
+    ssize_t r = read(p[0], buf, cap - 1);
+    close(p[0]);
+    buf[r > 0 ? r : 0] = 0;
+}
+
+static int count_in(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *q = hay; (q = strstr(q, needle)) != NULL; q += strlen(needle)) n++;
+    return n;
+}
+
+static void ev_check_slot(void *arg) { pl_check(*(const int *)arg); }
+static void ev_fb_probe(void *arg) { pl_fb_probe(*(const int *)arg); }
+static void ev_fb_move(void *arg) { pl_fb_move(*(const int *)arg); }
 
 static struct pl_sess *g_up_sess;
 static void unproven_streak(void *arg) {
@@ -5399,6 +5429,95 @@ static void t_pool_fb_wake_barred(void) {
     fb_done();
 }
 
+static void t_pool_check_event_passing(void) {
+    all_alive();
+    g_f_hs = 12;
+    g_f_ttfb = 34;
+    pool_new(1, POOL_BY_CONNECTION, 2);
+    char ev[4096];
+    int s0 = 0;
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,\"handshake_ms\":12,"
+                      "\"first_byte_ms\":34}\n"),
+          "check event: a passing slot check sends one line with the probe's timings");
+    g_f_hs = g_f_ttfb = -1;
+}
+
+static void t_pool_check_event_failing_and_replacement(void) {
+    all_alive();
+    g_f_hs = 5;
+    g_f_ttfb = 9;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_fn[0].alive = 0;
+    char ev[4096];
+    int s0 = 0;
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"test node is silent\"}\n"),
+          "check event: a failing check sends ok false with the reason and no timings");
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    const char *down = strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,");
+    const char *rep = strstr(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":true,\"handshake_ms\":5,"
+                                 "\"first_byte_ms\":9}\n");
+    check(down && rep && down < rep && count_in(ev, "\"type\":\"check\"") == 2,
+          "check event: the dying node's check, then the replacement's under its own index");
+    g_f_hs = g_f_ttfb = -1;
+    all_alive();
+}
+
+static void t_pool_check_event_prepass(void) {
+    all_alive();
+    memset(g_reach_ok, 1, sizeof g_reach_ok);
+    g_reach_ok[1] = 0;
+    g_pproto = &fr_proto;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_fn[0].alive = 0;
+    char ev[4096];
+    int s0 = 0;
+    pl_check(0);
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(strstr(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                     "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
+                     "port)\"}\n") != NULL &&
+              strstr(ev, "\"node\":\"n2\",\"index\":2,\"ok\":true") != NULL,
+          "check event: a candidate the pre-pass could not connect is reported failed with the connect's reason");
+    int c = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
+                      "port)\"}\n"),
+          "check event: a failback probe stopped by the pre-pass is reported failed");
+    c = 0;
+    g_fn[0].alive = 1;
+    g_reach_ok[0] = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,\"handshake_ms\":-1,"
+                     "\"first_byte_ms\":-1}\n") != NULL && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: a failback probe that passes is reported once");
+    g_pproto = &f_proto;
+    all_alive();
+}
+
+static void t_pool_check_event_not_for_v6(void) {
+    all_alive();
+    g_v6ok[0] = g_v6ok[1] = 1;
+    g_pproto = &f6_proto;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    char ev[4096];
+    int s0 = 0;
+    int p6 = g_probes6[0];
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(g_probes6[0] == p6 + 1 && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: the IPv6 check after a passing one sends nothing");
+    int c = 1;
+    p6 = g_probes6[1];
+    ev_cap(ev_fb_move, &c, ev, sizeof ev);
+    check(g_probes6[1] == p6 + 1 && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: the move's inline IPv6 check sends nothing");
+    g_v6ok[0] = g_v6ok[1] = 0;
+    g_pproto = &f_proto;
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -5420,6 +5539,10 @@ static void pool_part(void) {
     t_pool_walk_down_old_records();
     t_pool_prepass();
     t_pool_prepass_none_reached();
+    t_pool_check_event_passing();
+    t_pool_check_event_failing_and_replacement();
+    t_pool_check_event_prepass();
+    t_pool_check_event_not_for_v6();
     t_pool_wake_extra();
     t_pool_wake_down_first();
     t_pool_wake_mid_round();

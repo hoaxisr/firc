@@ -2144,8 +2144,46 @@ definitions:
         example: chained
         type: string
     type: object
+  types.TunnelNodeCheck:
+    properties:
+      ok:
+        description: 'The check passed'
+        example: true
+        type: boolean
+      handshakeMs:
+        description: 'Time to the node''s handshake; null when not measured or the check failed'
+        example: 120
+        type: integer
+        x-nullable: true
+      firstByteMs:
+        description: 'Time from the request to the first byte; null when not measured or the check failed'
+        example: 340
+        type: integer
+        x-nullable: true
+      at:
+        description: >-
+          Unix seconds of the check, as fircd received it, on the router's wall clock;
+          for ordering only, judge the age by ageS
+        example: 1765200000
+        type: integer
+      ageS:
+        description: 'Seconds since fircd received the check, on the router''s monotonic clock'
+        example: 12
+        type: integer
+      why:
+        description: 'Present when not empty: the failure, or the note of a check that passed on the built-in targets'
+        example: node refused the TCP connection (nothing listens on that port)
+        type: string
+    type: object
   types.TunnelNodeState:
     properties:
+      check:
+        allOf:
+        - $ref: '#/definitions/types.TunnelNodeCheck'
+        description: >-
+          The last check tunvless made of the node since the tunnel was turned on;
+          null when none was made (reserve nodes are rarely checked)
+        x-nullable: true
       key:
         example: 0000000a:NL-1
         type: string

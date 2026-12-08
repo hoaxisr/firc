@@ -70,6 +70,10 @@ nodes)
     printf '{"type":"ready","dev":"%s"}\n' "$3"
     if [ -n "${FAKE_EVENTS:-}" ]; then printf '%s\n' "$FAKE_EVENTS"; else printf '{"type":"active","nodes":["A"]}\n'; fi
     answer ;;
+early)
+    printf '%s\n' "$FAKE_EVENTS"
+    printf '{"type":"ready","dev":"%s"}\n{"type":"active","nodes":["A"]}\n' "$3"
+    answer ;;
 ktcp)
     sleep "${FAKE_SLEEP:-0}"
     port=0

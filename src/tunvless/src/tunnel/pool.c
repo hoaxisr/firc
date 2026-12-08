@@ -316,8 +316,16 @@ static void pl_publish(void) {
 
 /* ---- health: checks --------------------------------------------------------------------- */
 
+static void pl_checked(int node, int ok, int hs, int ttfb, const char *why) {
+    ctl_emit_check(g_pl.cf.proto->name(pl_node(node)), node, ok, hs, ttfb, why);
+}
+
 static int pl_probe(int node, char *why, size_t n) {
-    return g_pl.cf.proto->probe(pl_node(node), PL_TIMEOUT_S, why, n);
+    int hs = -1, ttfb = -1;
+    why[0] = 0;
+    int rc = g_pl.cf.proto->probe(pl_node(node), PL_TIMEOUT_S, why, n, &hs, &ttfb);
+    pl_checked(node, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1, why);
+    return rc;
 }
 
 static void pl_probe6(int i, int node, unsigned gen) {
@@ -575,8 +583,9 @@ static int pl_refill(int i, int own) {
             pthread_mutex_lock(&g_pl.mu);
             pl_note(c, 0, now);
             pthread_mutex_unlock(&g_pl.mu);
+            const char *t = tr_dial_strerror(err[k]);
+            pl_checked(c, 0, -1, -1, t ? t : "no TCP answer");
             if (!g_pl.why[0]) {
-                const char *t = tr_dial_strerror(err[k]);
                 snprintf(g_pl.why, sizeof g_pl.why, "%s", t ? t : "no TCP answer");
                 pl_publish();
             }
@@ -810,6 +819,8 @@ static void pl_fb_probe(int c) {
         char ok[1] = { 1 };
         int err[1] = { 0 };
         if (pool_reach_some(g_pl.cf.proto, nd, 1, POOL_REACH_MS, ok, err) >= 0 && !ok[0]) {
+            const char *t = tr_dial_strerror(err[0]);
+            pl_checked(c, 0, -1, -1, t ? t : "no TCP answer");
             pthread_mutex_lock(&g_pl.mu);
             pl_note(c, 0, now);
             pthread_mutex_unlock(&g_pl.mu);

@@ -5803,8 +5803,10 @@ static void t_ttd_check(void) {
     check("ttd check: the probe answers from the live session", 0, tt_probe_timed(&t.n, 2, why, sizeof why, NULL, NULL));
     check_str("ttd check: without a connection", "live session", why);
     char why2[128] = "";
-    check("ttd check: the pool's ping answers from it too", 0, tt_probe_ping(&t.n, 0, 2, why2, sizeof why2));
+    int hs_live = 77;
+    check("ttd check: the pool's ping answers from it too", 0, tt_probe_ping(&t.n, 0, 2, why2, sizeof why2, &hs_live));
     check_str("ttd check: also without a connection", "live session", why2);
+    check("ttd check: a ping from the live session has no dial time", -1, hs_live);
     t.now += 31000;
     tt_mux.pass(t.now, MUXP_LATE);
     n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
@@ -5900,13 +5902,15 @@ static void t_ttd_ping(void) {
     pthread_t th;
     pthread_create(&th, NULL, ttping_run, &p);
     char why[128];
-    int rc = tt_probe_ping(&t.n, 0, 2, why, sizeof why);
+    int hs = -9;
+    int rc = tt_probe_ping(&t.n, 0, 2, why, sizeof why, &hs);
     pthread_join(th, NULL);
     check("ttd ping: TLS and HTTP/2 up pass", 0, rc);
+    check("ttd ping: a dial reports its time", 1, hs >= 0 && hs < 2000);
     check("ttd ping: no request the server would count", 0,
           p.n > 24 ? frame_in(p.got + 24, p.n - 24, FR_HEADERS, 1, 0).found : 1);
     t.n.tt_v6 = 0;
-    check("ttd ping: IPv6 only when the link says so", 1, tt_probe_ping(&t.n, 1, 2, why, sizeof why) != 0);
+    check("ttd ping: IPv6 only when the link says so", 1, tt_probe_ping(&t.n, 1, 2, why, sizeof why, NULL) != 0);
     ttd_done(&t);
 }
 

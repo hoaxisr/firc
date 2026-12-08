@@ -63,6 +63,12 @@ typedef struct rec {
     const firc_tunnels_t *next2;
     int down_pos[16];
     int n_down;
+    int check_pos[8];
+    bool check_ok[8];
+    int check_hs[8];
+    int check_ttfb[8];
+    char check_why[8][160];
+    int n_check;
     int act_pos[8];
     size_t n_act;
     firc_err_t cmd_rc;
@@ -261,6 +267,14 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
         r->n_nup += ev->kind == FIRC_TEV_NODE_UP ? 1 : 0;
         if (ev->kind == FIRC_TEV_NODE_DOWN && r->n_down < 16) {
             r->down_pos[r->n_down++] = ev->pos;
+        }
+        if (ev->kind == FIRC_TEV_CHECK && r->n_check < 8) {
+            r->check_pos[r->n_check] = ev->pos;
+            r->check_ok[r->n_check] = ev->check_ok;
+            r->check_hs[r->n_check] = ev->hs_ms;
+            r->check_ttfb[r->n_check] = ev->ttfb_ms;
+            snprintf(r->check_why[r->n_check], sizeof r->check_why[0], "%s", ev->why);
+            r->n_check++;
         }
         if (ev->kind == FIRC_TEV_MAP && r->n_map < 8) {
             r->map_count[r->n_map] = ev->count;
@@ -2074,6 +2088,39 @@ TEST a_full_pin_table_restarts_the_child_once(void)
     char log[4096];
     read_file(g_log, log, sizeof log);
     ASSERT_EQ(1, count_of(log, "WRN tunvless0: pin table full, restarting\n"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST check_events_before_ready_reach_the_list_positions(void)
+{
+    env_setup("early");
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"check\",\"node\":\"y\",\"index\":1,\"ok\":true,\"handshake_ms\":11,\"first_byte_ms\":22}\n"
+           "{\"type\":\"check\",\"node\":\"x\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"refused\"}\n"
+           "{\"type\":\"check\",\"node\":\"q\",\"index\":9,\"ok\":true}\n"
+           "{\"type\":\"check\",\"node\":\"\",\"index\":0,\"ok\":true}",
+           1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(3, r.n_check);
+    ASSERT_EQ(2, r.check_pos[0]);
+    ASSERT(r.check_ok[0]);
+    ASSERT_EQ(11, r.check_hs[0]);
+    ASSERT_EQ(22, r.check_ttfb[0]);
+    ASSERT_EQ(0, r.check_pos[1]);
+    ASSERT_FALSE(r.check_ok[1]);
+    ASSERT_EQ(-1, r.check_hs[1]);
+    ASSERT_STR_EQ("refused", r.check_why[1]);
+    ASSERT_EQ(-1, r.check_pos[2]);
+    ASSERT_EQ(1, r.n_ready);
+    rec_close(&r);
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -5539,6 +5586,7 @@ int main(int argc, char **argv)
     RUN_TEST(the_ack_clock_starts_once_the_child_is_ready);
     RUN_TEST(a_child_that_closed_stdin_is_restarted_for_new_nodes);
     RUN_TEST(a_full_pin_table_restarts_the_child_once);
+    RUN_TEST(check_events_before_ready_reach_the_list_positions);
     RUN_TEST(indexes_name_positions_in_the_list_last_sent);
     RUN_TEST(an_empty_active_list_means_no_live_node);
     RUN_TEST(a_node_table_past_its_cap_restarts_instead);

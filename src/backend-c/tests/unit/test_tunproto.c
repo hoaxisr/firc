@@ -680,6 +680,60 @@ TEST the_tag_is_read_within_len(void)
     PASS();
 }
 
+TEST a_check_event_carries_verdict_timings_and_index(void)
+{
+    firc_tev_t e = parse("{\"type\":\"check\",\"node\":\"NL-3\",\"index\":5,\"ok\":true,\"handshake_ms\":120,"
+                         "\"first_byte_ms\":340}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_STR_EQ("NL-3", e.node);
+    ASSERT_EQ(5, e.index);
+    ASSERT_EQ(-1, e.pos);
+    ASSERT(e.check_ok);
+    ASSERT_EQ(120, e.hs_ms);
+    ASSERT_EQ(340, e.ttfb_ms);
+    ASSERT_STR_EQ("", e.why);
+    PASS();
+}
+
+TEST a_failed_check_keeps_its_reason_and_unmeasured_timings(void)
+{
+    firc_tev_t e = parse("{\"type\":\"check\",\"node\":\"N\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                         "\"first_byte_ms\":-1,\"why\":\"timed out\"}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_FALSE(e.check_ok);
+    ASSERT_EQ(-1, e.hs_ms);
+    ASSERT_EQ(-1, e.ttfb_ms);
+    ASSERT_STR_EQ("timed out", e.why);
+    PASS();
+}
+
+TEST a_check_without_timings_or_index_reads_them_unset(void)
+{
+    firc_tev_t e = parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"later\":[1,2]}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_EQ(-1, e.index);
+    ASSERT_EQ(-1, e.hs_ms);
+    ASSERT_EQ(-1, e.ttfb_ms);
+    ASSERT(e.check_ok);
+    PASS();
+}
+
+TEST a_malformed_check_is_bad(void)
+{
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"handshake_ms\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"ok\":true}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"handshake_ms\":-2}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"first_byte_ms\":1.5}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"handshake_ms\":\"3\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD,
+              parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"handshake_ms\":3600001}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":false,\"why\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_CHECK,
+              parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"handshake_ms\":3600000}").kind);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -703,6 +757,10 @@ int main(int argc, char **argv)
     RUN_TEST(embedded_nul_does_not_read_past_len);
     RUN_TEST(parse_nodes_ack_and_pins_full);
     RUN_TEST(parse_index_next_to_names);
+    RUN_TEST(a_check_event_carries_verdict_timings_and_index);
+    RUN_TEST(a_failed_check_keeps_its_reason_and_unmeasured_timings);
+    RUN_TEST(a_check_without_timings_or_index_reads_them_unset);
+    RUN_TEST(a_malformed_check_is_bad);
     RUN_TEST(active_v6_flags_stay_aligned_with_the_names);
     RUN_TEST(a_v6_array_of_another_length_is_ignored_whole);
     RUN_TEST(an_empty_active_list_is_no_live_node);

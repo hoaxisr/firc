@@ -42,6 +42,7 @@ export class TunnelsStore {
   saving = $state(false);
   fieldError = $state<TunnelFieldError | null>(null);
   states = $state<TunnelState[]>([]);
+  statesAt = $state(0);
   headerDefaults = $state<TunnelHeader[]>([]);
   polling = $state(false);
   nodeRows = $state<Record<string, TunnelPreviewRow[]>>({});
@@ -395,6 +396,7 @@ export class TunnelsStore {
       if (seq <= this.#taken) return;
       this.#taken = seq;
       this.states = answer?.tunnels ?? [];
+      this.statesAt = performance.now();
       this.#followSwitches();
       if (this.#pollFailing) console.info("Tunnel state polls answer again");
       this.#pollFailing = false;

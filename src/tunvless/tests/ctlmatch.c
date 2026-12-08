@@ -18,6 +18,9 @@ static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
 static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, 12); }
 static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, 1); }
 static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, 1); }
+static void check_ok(void) { ctl_emit_check("A", 4, 1, 120, 340, ""); }
+static void check_fail(void) { ctl_emit_check("A\"q", 5, 0, -1, -1, "timed out"); }
+static void check_note(void) { ctl_emit_check("B", 0, 1, 7, -1, "u failed (x), 1.1.1.1 answered"); }
 static void active_v6(void) {
     static const char *const nm[2] = { "A", "B" };
     static const int ix[2] = { 4, 7 }, v6[2] = { 1, 0 };
@@ -119,6 +122,15 @@ int main(void) {
               (capture(ev, sizeof ev, dsy_closed), ev));
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
+    check_str("check ok has timings and no why",
+              "{\"type\":\"check\",\"node\":\"A\",\"index\":4,\"ok\":true,\"handshake_ms\":120,\"first_byte_ms\":340}\n",
+              (capture(ev, sizeof ev, check_ok), ev));
+    check_str("check failed carries why and escapes the name",
+              "{\"type\":\"check\",\"node\":\"A\\\"q\",\"index\":5,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"timed out\"}\n",
+              (capture(ev, sizeof ev, check_fail), ev));
+    check_str("check ok keeps a non-empty why",
+              "{\"type\":\"check\",\"node\":\"B\",\"index\":0,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,\"why\":\"u failed (x), 1.1.1.1 answered\"}\n",
+              (capture(ev, sizeof ev, check_note), ev));
     /* catches: a descriptor inherited from fircd's parent kept open by a tunnel for its lifetime */
     int high = dup2(0, 200);
     int many = 0;

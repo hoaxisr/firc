@@ -7,21 +7,24 @@
 
   import { Activity, Gauge, Grip, LoaderCircle, X } from "../../../components/ui/icons";
   import { draggable, droppable } from "../../../lib/dnd";
-  import type {
-    TunnelNodeState,
-    TunnelPreviewRow,
-    TunnelProbeRow,
-    TunnelSpeedState,
-  } from "../../../types";
-  import { agoText, latencyOf, type NodeDnD } from "../tunnel-editor";
+  import type { TunnelNodeState, TunnelPreviewRow, TunnelSpeedState } from "../../../types";
+  import {
+    agoText,
+    checkView,
+    latencyOf,
+    probeWins,
+    type NodeDnD,
+    type ProbeSeen,
+  } from "../tunnel-editor";
 
   type Props = {
     row: TunnelPreviewRow;
     scope: string;
     excluded: boolean;
     live: TunnelNodeState | undefined;
-    probe: TunnelProbeRow | undefined;
+    probe: ProbeSeen | undefined;
     now: number;
+    stateAge: number;
     ports: number[];
     checking: boolean;
     canCheck: boolean;
@@ -41,6 +44,7 @@
     live,
     probe,
     now,
+    stateAge,
     ports,
     checking,
     canCheck,
@@ -53,7 +57,11 @@
     onDrop,
   }: Props = $props();
 
-  const latency = $derived(latencyOf(probe));
+  const useProbe = $derived(probeWins(probe, live?.check));
+  const latency = $derived(useProbe ? latencyOf(probe) : null);
+  const shown = $derived(
+    !useProbe && live?.check && live.state !== "down" ? checkView(live.check, stateAge, t) : null,
+  );
   const speed = $derived(row.speed);
   const speedFailed = $derived(Boolean(speed && speed.down === null && speed.up === null));
   const busyAll = $derived(speed?.downWhy === "busy" && speed.upWhy === "busy");
@@ -152,8 +160,13 @@
             </span>
           </Tooltip>
         {/if}
-      {:else if probe}
+      {:else if useProbe && probe}
         <Tooltip value={probe.why || t("did not answer")}><span class="fail">—</span></Tooltip>
+      {:else if shown}
+        <Tooltip value={shown.tip}>
+          <span class="fb auto" class:fail={shown.fail}>{shown.main}</span>
+        </Tooltip>
+        <span class="hs ago">{shown.sub}</span>
       {/if}
     </div>
     {#if !row.skipReason}
@@ -370,7 +383,8 @@
     font-size: 0.7rem;
     opacity: 0.75;
   }
-  .fail {
+  .fail,
+  .fb.fail {
     color: var(--red);
   }
   .on {
@@ -426,6 +440,10 @@
     .hs {
       white-space: normal;
       max-width: 6.5rem;
+    }
+    .hs.ago {
+      white-space: nowrap;
+      max-width: none;
     }
     .on {
       grid-area: on;

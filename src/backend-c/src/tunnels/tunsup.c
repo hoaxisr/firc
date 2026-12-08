@@ -721,7 +721,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
     firc_tev_t ev;
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
-                            ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN)) {
+                            ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK)) {
         return;
     }
     switch (ev.kind) {
@@ -811,6 +811,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
         break;
     case FIRC_TEV_NODE_DOWN:
     case FIRC_TEV_NODE_UP:
+    case FIRC_TEV_CHECK:
         if (ev.node[0] == 0) {
             warn_bad_once(sl);
             return;
