@@ -2430,7 +2430,7 @@ TEST a_disabled_group_s_list_takes_last_update_from_its_cache_file(void) {
     firc_config_init_defaults(&f->cfg);
     g_orphan_open = true;
     snprintf(f->dir, sizeof(f->dir), "/tmp/firc-subsync-XXXXXX");
-    ASSERT(mkdtemp(f->dir) != NULL);
+    ASSERT(tmpdirs_make(f->dir) != NULL);
     ASSERT(snprintf(f->cache, sizeof(f->cache), "%s/lists", f->dir) < (int)sizeof(f->cache));
     ASSERT_EQ(0, mkdir(f->cache, 0700));
     ASSERT_EQ(FIRC_OK, firc_loop_create(&f->app_loop));
