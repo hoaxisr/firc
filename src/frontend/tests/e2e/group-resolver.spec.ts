@@ -210,6 +210,46 @@ test.describe("A group's DNS", () => {
     await expect(page.locator(".health-badge")).toHaveCount(0);
   });
 
+  test("the panel previews edited DNS before the global save", async ({ page }) => {
+    const saved = await setup(
+      page,
+      [
+        existing(
+          { tunnel: true, server: "" },
+          { source: "firmware", servers: ["8.8.8.8"], health: CALM },
+        ),
+      ],
+      (body) => ({
+        status: 200,
+        json: {
+          groups: body.groups.map((group: any) => ({
+            ...group,
+            resolver: { source: "group", servers: ["1.1.1.1", "9.9.9.9"], health: CALM },
+          })),
+        },
+      }),
+    );
+    const tag = page.locator(".resolver-badge");
+    await expect(tag).toHaveText("DNS 8.8.8.8");
+
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await chooseDns(page, "Through the tunnel — own server");
+    await dialog.locator("#gd-dns-server").fill("1.1.1.1,9.9.9.9");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+
+    await expect(tag).toHaveText("DNS 1.1.1.1, 9.9.9.9");
+    await expect(tag).toHaveClass(/unsaved/);
+    expect(saved).toHaveLength(0);
+
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "1.1.1.1,9.9.9.9" });
+    await expect(tag).toHaveText("DNS 1.1.1.1, 9.9.9.9");
+    await expect(tag).not.toHaveClass(/unsaved/);
+  });
+
   // Catches a hidden, invalid typed server riding the PUT instead of the group's own resolve.
   test("switching to blackhole discards a typed invalid server and saves the group's own resolve", async ({
     page,
