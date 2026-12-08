@@ -4320,7 +4320,7 @@ TEST dfb_sync_ignores_other_events(void)
     apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") FB_D("v"));
     ASSERT(run_until_tail(&f, "tunvless0", "fallback up\n", 3000));
     size_t written = dfb_routes(&f, RTM_NEWROUTE, 21);
-    char before[1024];
+    char before[sizeof g_in];
     snprintf(before, sizeof before, "%s", stdin_of(&f, "tunvless0"));
     uint64_t rx = 7;
     ASSERT(run_until(&f, bytes_rx_is, &rx, 3000));

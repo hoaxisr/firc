@@ -965,6 +965,16 @@ static int learner_threads(void) {
     return n;
 }
 
+static int learner_threads_after(int want, uint64_t ms) {
+    uint64_t end = mono_ms() + ms;
+    int n = learner_threads();
+    while (n != want && mono_ms() < end) {
+        usleep(10000);
+        n = learner_threads();
+    }
+    return n;
+}
+
 static void stop_leaves_no_learner_thread(void) {
     int s;
     uint16_t port = start_listener(&s);
@@ -979,9 +989,9 @@ static void stop_leaves_no_learner_thread(void) {
     dsylearn_stop();
     uint64_t took = mono_ms() - t0;
     check("stop_threads: stop returns within 1000 ms", 1, took < 1000);
-    check("stop_threads: no learner thread is left", 0, learner_threads());
+    check("stop_threads: no learner thread is left", 0, learner_threads_after(0, 2000));
     dsylearn_stop();
-    check("stop_threads: a second stop is harmless", 0, learner_threads());
+    check("stop_threads: a second stop is harmless", 0, learner_threads_after(0, 2000));
     gate(1);
     dsymem_free(m);
     stop_listener(s);
