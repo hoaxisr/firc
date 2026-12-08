@@ -135,9 +135,17 @@ export function resolverTag(
       }
     | undefined,
   t: (s: string) => string,
+  pending = false,
 ): string | null {
   if (group?.interface === BLOCK) {
     return t("DNS: blocking · {code}").replace("{code}", blockCode(group.block));
+  }
+  // A local edit has not reached the daemon yet: show the requested DNS, not its old report.
+  if (pending && group?.resolve && !ifaceList(group).some(isSink)) {
+    const mode = modeOf(group.resolve);
+    if (mode === "off") return t("DNS: not through the tunnel");
+    if (mode === "auto") return `${t("DNS")}: ${t("Through the tunnel — automatic")}`;
+    return `${t("DNS")} ${group.resolve.server.split(",").map((s) => s.trim()).join(", ")}`;
   }
   const r = group?.resolver;
   if (group?.interface === DNS) {
