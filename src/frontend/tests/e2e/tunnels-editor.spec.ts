@@ -912,6 +912,28 @@ test.describe("Tunnel editor", () => {
     });
   });
 
+  test("a client preset replaces the headers but keeps X-HWID", async ({ page }) => {
+    const { daemon, tunnels } = await saved(page, {
+      sources: [{ ...SUB, headers: { Authorization: "Bearer x" } }, LINK],
+    });
+    await tunnels.sourceRow("a", "Provider").getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("combobox", { name: "Client preset" }).selectOption("happ");
+    await expect(dialog.getByRole("combobox", { name: "Client preset" })).toHaveValue("");
+    await dialog.getByRole("button", { name: "Apply" }).click();
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    const headers = daemon.puts[0].tunnels[0].sources[0].headers;
+    expect(headers["User-Agent"]).toMatch(/^Happ\/4\.6\.0\/ios\/\d+$/);
+    expect(headers).toMatchObject({
+      "X-Device-OS": "iOS",
+      "X-Device-Locale": "ru",
+      "X-App-Version": "4.6.0",
+    });
+    expect(Object.keys(headers)).not.toContain("X-HWID");
+    expect(Object.keys(headers)).not.toContain("Authorization");
+  });
+
   // Catches Reset to defaults leaving an empty headers object in the save, or the badge staying.
   test("Reset to defaults drops the subscription's own headers", async ({ page }) => {
     const { daemon, tunnels } = await saved(page, {

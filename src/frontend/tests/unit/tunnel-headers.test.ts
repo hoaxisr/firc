@@ -7,6 +7,7 @@ import {
   headerRows,
   headersProblem,
   overridesOf,
+  PRESETS,
   removed,
   restored,
   withName,
@@ -170,5 +171,35 @@ describe("header rows", () => {
     assert.strictEqual(headersProblem(rows, t), "");
     addOne(16);
     assert.strictEqual(headersProblem(rows, t), "At most 16 own headers");
+  });
+});
+
+describe("header presets", () => {
+  const preset = (id: string) => PRESETS.find((p) => p.id === id)!.headers(1765280000);
+
+  it("happ dresses the request as Happ on iOS and keeps the router's X-HWID", () => {
+    assert.deepStrictEqual(headerRows(DEFAULTS, preset("happ")), [
+      { name: "User-Agent", value: "Happ/4.6.0/ios/1765280000", kind: "changed" },
+      { name: "X-HWID", value: "6e58d9776d738a31", kind: "default" },
+      { name: "X-Device-OS", value: "iOS", kind: "changed" },
+      { name: "X-Ver-OS", value: "18.1", kind: "added" },
+      { name: "X-Device-Model", value: "iPhone 15 Pro", kind: "added" },
+      { name: "X-Device-Locale", value: "ru", kind: "added" },
+      { name: "X-App-Version", value: "4.6.0", kind: "added" },
+    ]);
+  });
+
+  it("v2rayN and clash change only the User-Agent", () => {
+    assert.deepStrictEqual(overridesOf(headerRows(DEFAULTS, preset("v2rayn"))), {
+      "User-Agent": "v2rayN/6.42 (Windows NT 10.0; Win64; x64)",
+    });
+    assert.deepStrictEqual(overridesOf(headerRows(DEFAULTS, preset("clash"))), {
+      "User-Agent": "Clash-Verge/1.7.0 (Clash.Meta)",
+    });
+  });
+
+  it("no preset names X-HWID", () => {
+    for (const p of PRESETS)
+      assert.ok(!Object.keys(p.headers(0)).some((n) => n.toLowerCase() === "x-hwid"), p.id);
   });
 });
