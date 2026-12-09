@@ -214,9 +214,41 @@ static void post(int *idx, size_t n) {
     pthread_mutex_unlock(&g_cn.mu);
 }
 
+int ctln_take(const char *line, int keyed, int over, struct ctln_ref *r) {
+    if (over) {
+        r->code = "too_long";
+        snprintf(r->why, sizeof r->why, "past the node list's %zu bytes", VLESS_CTL_NODES_MAX);
+        return -1;
+    }
+    struct vless_node nd;
+    memset(&nd, 0, sizeof(nd));
+    int rc = vless_parse_url(line, &nd);
+    if (rc < 0) {
+        r->code = "parse";
+        snprintf(r->why, sizeof r->why, "not a vless://, hysteria2:// or tt:// link");
+        return -1;
+    }
+    if (rc > 0) {
+        r->code = "unusable";
+        snprintf(r->why, sizeof r->why, "%s", nd.skip_reason);
+        return -1;
+    }
+    if (keyed) vless_name_cut(nd.name);
+    int i = nodes_add(&nd, keyed ? line : NULL);
+    if (i < 0) {
+        r->code = "no_room";
+        snprintf(r->why, sizeof r->why, "no room for another node");
+    }
+    return i;
+}
+
+static void refuse(size_t *refused, size_t lineno, const struct ctln_ref *r) {
+    if ((*refused)++ < CTLN_REFUSED_MAX && g_cn.h.refused) g_cn.h.refused(lineno, r->code, r->why);
+}
+
 static int command(FILE *in, char **line, size_t *cap) {
     int *idx = NULL;
-    size_t n = 0, icap = 0, total = 0, lineno = 0;
+    size_t n = 0, icap = 0, total = 0, lineno = 0, refused = 0;
     int over = 0, ended = 0;
     ssize_t len;
     while ((len = getline(line, cap, in)) > 0) {
@@ -224,38 +256,28 @@ static int command(FILE *in, char **line, size_t *cap) {
         while (len > 0 && ((*line)[len - 1] == '\n' || (*line)[len - 1] == '\r')) (*line)[--len] = 0;
         if (len == 0) { ended = 1; break; }
         lineno++;
-        if (over || total > VLESS_CTL_NODES_MAX) { over = 1; continue; }
-        struct vless_node nd;
-        memset(&nd, 0, sizeof(nd));
-        int r = vless_parse_url(*line, &nd);
-        if (r < 0) {
-            fprintf(stderr, LOG_W "nodes line %zu: not a vless://, hysteria2:// or tt:// link\n", lineno);
-            continue;
-        }
-        if (r > 0) {
-            fprintf(stderr, LOG_W "nodes line %zu: link cannot be used: %s\n", lineno, nd.skip_reason);
-            continue;
-        }
-        vless_name_cut(nd.name);
-        int i = nodes_add(&nd, *line);
-        if (i < 0) {
-            fprintf(stderr, LOG_W "nodes line %zu: no room for another node\n", lineno);
-            continue;
-        }
-        int dup = 0;
-        for (size_t k = 0; k < n && !dup; k++) dup = idx[k] == i;
-        if (dup) continue;
-        if (n == icap) {
+        if (total > VLESS_CTL_NODES_MAX) over = 1;
+        struct ctln_ref r;
+        if (!over && n == icap) {
             size_t nc = icap ? icap * 2 : 16;
             int *p = realloc(idx, nc * sizeof(*p));
             if (!p) {
-                fprintf(stderr, LOG_W "nodes line %zu: no memory — node %s left out\n", lineno, nd.name);
+                r.code = "no_room";
+                snprintf(r.why, sizeof r.why, "no room for another node");
+                refuse(&refused, lineno, &r);
                 continue;
             }
             idx = p;
             icap = nc;
         }
-        idx[n++] = i;
+        int i = ctln_take(*line, 1, over, &r);
+        if (i < 0) {
+            refuse(&refused, lineno, &r);
+            continue;
+        }
+        int dup = 0;
+        for (size_t k = 0; k < n && !dup; k++) dup = idx[k] == i;
+        if (!dup) idx[n++] = i;
     }
     if (!ended) {
         fprintf(stderr, LOG_W "stdin closed in the middle of a nodes command — it is dropped\n");
@@ -264,7 +286,7 @@ static int command(FILE *in, char **line, size_t *cap) {
     }
     if (over)
         fprintf(stderr, LOG_W "nodes over %zu bytes — the lines after that are left out\n", VLESS_CTL_NODES_MAX);
-    g_cn.h.ack((int)n);
+    g_cn.h.ack(&(struct ctln_ack){ lineno, n, refused, nodes_count() });
     post(idx, n);
     return 0;
 }

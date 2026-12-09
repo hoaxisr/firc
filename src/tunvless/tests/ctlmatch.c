@@ -7,7 +7,12 @@
 
 static void up_a(void) { ctl_emit_node_up("A", 4); }
 static void down_a(void) { ctl_emit_node_down("A", 4, "x"); }
-static void ack2(void) { ctl_emit_nodes(2); }
+static void ack_nodes(void) { ctl_emit_nodes(&(struct ctln_ack){ 5, 3, 1, 7 }); }
+static void ack_inbounds(void) { ctl_emit_inbounds(&(struct ctln_ack){ 4, 2, 2, 8 }); }
+static void refused_plain(void) { ctl_emit_refused(2, "unusable", "transport kcp is not supported"); }
+static void refused_odd(void) { ctl_emit_refused(1, "parse", "a\"b\\c\x01"); }
+static char g_long_why[401];
+static void refused_long(void) { ctl_emit_refused(4096, "parse", g_long_why); }
 static void full(void) { ctl_emit_pins_full(); }
 static void ready0(void) { ctl_emit_ready("tv0", 0); }
 static void ready_odd(void) { ctl_emit_ready("t\"v\\0", 1); }
@@ -105,8 +110,28 @@ int main(void) {
               (capture(ev, sizeof ev, up_a), ev));
     check_str("node_down with index", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\"}\n",
               (capture(ev, sizeof ev, down_a), ev));
-    /* catches: a nodes command not acknowledged with its count */
-    check_str("nodes ack", "{\"type\":\"nodes\",\"count\":2}\n", (capture(ev, sizeof ev, ack2), ev));
+    check_str("nodes ack carries lines, count, refused and next",
+              "{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":1,\"next\":7}\n",
+              (capture(ev, sizeof ev, ack_nodes), ev));
+    check_str("inbounds ack carries lines, count, refused and next",
+              "{\"type\":\"inbounds\",\"lines\":4,\"count\":2,\"refused\":2,\"next\":8}\n",
+              (capture(ev, sizeof ev, ack_inbounds), ev));
+    check_str("refused line with its code and why",
+              "{\"type\":\"refused\",\"line\":2,\"code\":\"unusable\",\"why\":\"transport kcp is not supported\"}\n",
+              (capture(ev, sizeof ev, refused_plain), ev));
+    check_str("refused why escaped",
+              "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"a\\\"b\\\\c\\u0001\"}\n",
+              (capture(ev, sizeof ev, refused_odd), ev));
+    {
+        for (int i = 0; i < 200; i++) memcpy(g_long_why + 2 * i, "\xc3\xa9", 2);
+        g_long_why[400] = 0;
+        char want[600] = "{\"type\":\"refused\",\"line\":4096,\"code\":\"parse\",\"why\":\"";
+        for (int i = 0; i < 127; i++) strcat(want, "\xc3\xa9");
+        strcat(want, "\"}\n");
+        char got[1024];
+        check_str("refused why of 400 bytes cut to 254 on a letter boundary", want,
+                  (capture(got, sizeof got, refused_long), got));
+    }
     /* catches: a full pin table with no event fircd can act on */
     check_str("pins full", "{\"type\":\"pins_full\"}\n", (capture(ev, sizeof ev, full), ev));
     /* catches: a ready without the port fircd stages the redirect for, or a port 0 left out */

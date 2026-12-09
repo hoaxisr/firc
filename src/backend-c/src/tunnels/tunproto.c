@@ -83,6 +83,23 @@ static bool count_of(const cJSON *v, int *out)
     return true;
 }
 
+static bool whole_of(const cJSON *v, int *out)
+{
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= 0) || v->valuedouble > 1e9 ||
+        v->valuedouble != (double)(int)v->valuedouble)
+        return false;
+    *out = (int)v->valuedouble;
+    return true;
+}
+
+static bool parse_ack(const cJSON *root, firc_tev_t *out)
+{
+    return whole_of(cJSON_GetObjectItemCaseSensitive(root, "lines"), &out->lines) &&
+           whole_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count) &&
+           whole_of(cJSON_GetObjectItemCaseSensitive(root, "refused"), &out->refused) &&
+           whole_of(cJSON_GetObjectItemCaseSensitive(root, "next"), &out->next);
+}
+
 static bool opt_index(const cJSON *root, int *out)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "index");
@@ -314,6 +331,21 @@ static bool parse_check(const cJSON *root, firc_tev_t *out)
     return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
 }
 
+static bool parse_refused(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
+    if (!whole_of(cJSON_GetObjectItemCaseSensitive(root, "line"), &out->line) || out->line < 1 || c == NULL ||
+        !cJSON_IsString(w) || w->valuestring == NULL)
+        return false;
+    snprintf(out->code, sizeof out->code, "%s",
+             cJSON_IsString(c) && c->valuestring != NULL && firc_tun_code_ok(c->valuestring) ? c->valuestring : "other");
+    int n = firc_utf8_clamp(w->valuestring, 95);
+    memcpy(out->why, w->valuestring, (size_t)n);
+    out->why[n] = 0;
+    return true;
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -339,7 +371,11 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;
-        return count_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
+        return parse_ack(root, out);
+    }
+    if (strcmp(type, "refused") == 0) {
+        out->kind = FIRC_TEV_REFUSED;
+        return parse_refused(root, out);
     }
     if (strcmp(type, "map") == 0 || strcmp(type, "close") == 0) {
         out->kind = type[0] == 'm' ? FIRC_TEV_MAP : FIRC_TEV_CLOSE;
@@ -366,7 +402,7 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     }
     if (strcmp(type, "inbounds") == 0) {
         out->kind = FIRC_TEV_INBOUNDS;
-        return count_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
+        return parse_ack(root, out);
     }
     if (strcmp(type, "dsy") == 0) {
         out->kind = FIRC_TEV_DSY;

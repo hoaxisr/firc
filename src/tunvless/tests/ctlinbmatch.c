@@ -37,10 +37,10 @@ static int on_select(const int *sel, size_t n) {
     __atomic_add_fetch(&g_sel, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
-static void on_ack(int c) { (void)c; }
+static void on_ack(const struct ctln_ack *a) { (void)a; }
 static void on_full(void) {}
 
-static char g_err[8192], g_out[8192];
+static char g_err[8192], g_out[1 << 19];
 
 static int slurp(int fd, char *buf, size_t cap) {
     ssize_t k = pread(fd, buf, cap - 1, 0);
@@ -78,9 +78,9 @@ static int feed(const char *body) {
     return n;
 }
 
-static int warns(void) {
+static int refusals(void) {
     int k = 0;
-    for (const char *p = g_err; (p = strstr(p, "tunvless[warn]")) != NULL; p++) k++;
+    for (const char *p = g_out; (p = strstr(p, "{\"type\":\"refused\"")) != NULL; p++) k++;
     return k;
 }
 
@@ -100,7 +100,7 @@ int main(void) {
     int n = feed("192.168.1.1:1081 - - " LA "\n192.168.1.1:1082 alice s%20t " LB "\n\n");
     /* catches: a line dropped, or the count not the lines taken */
     check("two lines taken", 2, n);
-    check("ack printed", 0, strcmp(g_out, "{\"type\":\"inbounds\",\"count\":2}\n"));
+    check_str("ack printed", "{\"type\":\"inbounds\",\"lines\":2,\"count\":2,\"refused\":0,\"next\":2}\n", g_out);
     check("take returns both", 2, (int)ctlinb_take(c, 20, &gen));
     /* catches: the generation not moving on a command */
     check("generation grew by one", (int)gen0 + 1, (int)gen);
@@ -142,7 +142,7 @@ int main(void) {
              "\n1.2.3.4:1090 - - http://x\n1.2.3.4:1091 - - " LA "\n\n");
     /* catches: a bad address, port or link taken, or a bad line left without its warning */
     check("bad lines: only the good one taken", 1, n);
-    check("bad lines: one warning each", 4, warns());
+    check("bad lines: one refusal each", 4, refusals());
     ctlinb_take(c, 20, &gen);
     check("bad lines: the good one is published", 1091, c[0].port);
 
@@ -156,7 +156,9 @@ int main(void) {
     n = feed(big);
     /* catches: the cap ignored, or the 17th line dropped without a warning */
     check("17 lines: 16 taken", 16, n);
-    check("17 lines: one warning", 1, warns());
+    check("17 lines: one refusal", 1, refusals());
+    check("17 lines: the 17th is refused as past the limit", 1,
+          strstr(g_out, "{\"type\":\"refused\",\"line\":17,\"code\":\"limit\",\"why\":\"more than 16 inbounds\"}\n") != NULL);
     check("17 lines: 16 published", 16, (int)ctlinb_take(c, 20, &gen));
     check("17 lines: the 17th is the one left out", 2015, c[15].port);
 
@@ -167,9 +169,59 @@ int main(void) {
 
     feed("192.168.1.1:1081 bob hunter2%zz " LA "\n\n");
     /* catches: the line, with its password, echoed in the warning */
-    check("a bad escape is skipped", 1, warns());
-    check("the warning names the line number", 1, strstr(g_err, "line 1") != NULL);
-    check("the password is not in the warning", 1, strstr(g_err, "hunter2") == NULL);
+    check("a bad escape is skipped", 1, refusals());
+    check("the refusal names the line number", 1, strstr(g_out, "\"line\":1,") != NULL);
+    check("the password is not in the refusal", 1, strstr(g_out, "hunter2") == NULL && strstr(g_err, "hunter2") == NULL);
+
+    int n0 = nodes_count();
+    n = feed("malformed\n1.2.3.4:5 - - garbage\n1.2.3.4:6 - - -\n1.2.3.4:7 - - *\n1.2.3.4:8 - - "
+             "vless://" UUID "@hc:443?security=none&type=tcp#C\n\n");
+    check("refused_inbound_lines_are_told_before_the_ack: three taken", 3, n);
+    char want[512];
+    snprintf(want, sizeof want,
+             "{\"type\":\"refused\",\"line\":1,\"code\":\"malformed\",\"why\":\"malformed line\"}\n"
+             "{\"type\":\"refused\",\"line\":2,\"code\":\"parse\",\"why\":\"not a vless://, hysteria2:// or tt:// link\"}\n"
+             "{\"type\":\"inbounds\",\"lines\":5,\"count\":3,\"refused\":2,\"next\":%d}\n",
+             n0 + 1);
+    check_str("refused_inbound_lines_are_told_before_the_ack: a malformed line, a bad link, then the ack", want, g_out);
+    check("refused_inbound_lines_are_told_before_the_ack: nothing on stderr", 0, (int)strlen(g_err));
+
+    n0 = nodes_count();
+    feed("0.0.0.0:1081 - - vless://" UUID "@hbadep:443?security=none&type=tcp#E\n\n");
+    check("a_refused_inbound_line_numbers_no_new_link: a bad endpoint adds no node", n0, nodes_count());
+    snprintf(want, sizeof want, "\"type\":\"inbounds\",\"lines\":1,\"count\":0,\"refused\":1,\"next\":%d}\n", n0);
+    check("a_refused_inbound_line_numbers_no_new_link: next is unchanged", 1, strstr(g_out, want) != NULL);
+
+    {
+        char lim[4096] = "";
+        for (int i = 0; i < 16; i++) {
+            char l[128];
+            snprintf(l, sizeof l, "192.168.1.1:%d - - -\n", 3000 + i);
+            strcat(lim, l);
+        }
+        strcat(lim, "192.168.1.1:3016 - - vless://" UUID "@hlimit:443?security=none&type=tcp#M\n\n");
+        feed(lim);
+        check("a_refused_inbound_line_numbers_no_new_link: the 17th line adds no node", n0, nodes_count());
+        snprintf(want, sizeof want, "\"type\":\"inbounds\",\"lines\":17,\"count\":16,\"refused\":1,\"next\":%d}\n", n0);
+        check("a_refused_inbound_line_numbers_no_new_link: the limit ack keeps next", 1, strstr(g_out, want) != NULL);
+    }
+
+    {
+        size_t tcap = 4100 * 24 + 8;
+        char *tb = malloc(tcap);
+        size_t to = 0;
+        for (int i = 0; i < 4097; i++) to += (size_t)snprintf(tb + to, tcap - to, "1.2.3.4:5 - - -\n");
+        snprintf(tb + to, tcap - to, "\n");
+        n = feed(tb);
+        free(tb);
+        check("inbound_lines_past_4096_are_too_long: 16 taken", 16, n);
+        check("inbound_lines_past_4096_are_too_long: line 4097 is too_long", 1,
+              strstr(g_out, "{\"type\":\"refused\",\"line\":4097,\"code\":\"too_long\",\"why\":\"past 4096 inbound lines\"}\n") != NULL);
+        check("inbound_lines_past_4096_are_too_long: line 4096 is a limit", 1,
+              strstr(g_out, "{\"type\":\"refused\",\"line\":4096,\"code\":\"limit\",") != NULL);
+        snprintf(want, sizeof want, "{\"type\":\"inbounds\",\"lines\":4097,\"count\":16,\"refused\":4081,\"next\":%d}\n", n0);
+        check("inbound_lines_past_4096_are_too_long: the ack", 1, strstr(g_out, want) != NULL);
+    }
 
     int sel = g_sel;
     feed("192.168.1.1:1081 - - vless://" UUID "@newhost:443?security=none&type=tcp#N\n\n");

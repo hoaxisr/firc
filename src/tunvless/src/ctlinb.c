@@ -97,13 +97,19 @@ static int endpoint(const char *s, size_t n, struct ib_cfg *c) {
     return 0;
 }
 
-static int parse_line(char *l, struct ib_cfg *c) {
+static int malformed(struct ctln_ref *r) {
+    r->code = "malformed";
+    snprintf(r->why, sizeof r->why, "malformed line");
+    return -1;
+}
+
+static int parse_line(char *l, struct ib_cfg *c, struct ctln_ref *r) {
     char *f[4];
     size_t len[4];
     char *p = l;
     for (int i = 0; i < 3; i++) {
         char *sp = strchr(p, ' ');
-        if (!sp) return -1;
+        if (!sp) return malformed(r);
         f[i] = p;
         len[i] = (size_t)(sp - p);
         p = sp + 1;
@@ -111,8 +117,8 @@ static int parse_line(char *l, struct ib_cfg *c) {
     f[3] = p;
     len[3] = strlen(p);
     memset(c, 0, sizeof(*c));
-    if (endpoint(f[0], len[0], c) != 0) return -1;
-    if (field(f[1], len[1], c->user) != 0 || field(f[2], len[2], c->pass) != 0) return -1;
+    if (endpoint(f[0], len[0], c) != 0) return malformed(r);
+    if (field(f[1], len[1], c->user) != 0 || field(f[2], len[2], c->pass) != 0) return malformed(r);
     if (len[3] == 1 && f[3][0] == '-') {
         c->node = -1;
         return 0;
@@ -121,12 +127,8 @@ static int parse_line(char *l, struct ib_cfg *c) {
         c->node = IB_NODE_POOL;
         return 0;
     }
-    struct vless_node nd;
-    memset(&nd, 0, sizeof(nd));
-    if (vless_parse_url(f[3], &nd) != 0) return -2;
-    vless_name_cut(nd.name);
-    int i = nodes_add(&nd, f[3]);
-    if (i < 0) return -3;
+    int i = ctln_take(f[3], 1, 0, r);
+    if (i < 0) return -1;
     c->node = i;
     return 0;
 }
@@ -134,24 +136,25 @@ static int parse_line(char *l, struct ib_cfg *c) {
 int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
     struct ib_cfg buf[IB_MAX];
     struct ctln_hosts hs = { 0 };
-    size_t n = 0, lineno = 0;
+    size_t n = 0, lineno = 0, refused = 0;
     int ended = 0;
     ssize_t len;
     while ((len = getline(line, cap, in)) > 0) {
         while (len > 0 && ((*line)[len - 1] == '\n' || (*line)[len - 1] == '\r')) (*line)[--len] = 0;
         if (len == 0) { ended = 1; break; }
-        if (++lineno > IB_LINES) continue;
-        if (n == IB_MAX) {
-            fprintf(stderr, LOG_W "inbounds line %zu: more than %d inbounds — left out\n", lineno, IB_MAX);
+        struct ctln_ref r;
+        if (++lineno > IB_LINES) {
+            r.code = "too_long";
+            snprintf(r.why, sizeof r.why, "past %d inbound lines", IB_LINES);
+        } else if (n == IB_MAX) {
+            r.code = "limit";
+            snprintf(r.why, sizeof r.why, "more than %d inbounds", IB_MAX);
+        } else if (parse_line(*line, &buf[n], &r) == 0) {
+            if (buf[n].node >= 0) vless_node_hosts(node_at(buf[n].node), ctln_want_pin, &hs);
+            n++;
             continue;
         }
-        int r = parse_line(*line, &buf[n]);
-        if (r == -2) fprintf(stderr, LOG_W "inbounds line %zu: not a usable node link\n", lineno);
-        else if (r == -3) fprintf(stderr, LOG_W "inbounds line %zu: no room for another node\n", lineno);
-        else if (r != 0) fprintf(stderr, LOG_W "inbounds line %zu: malformed line\n", lineno);
-        if (r != 0) continue;
-        if (buf[n].node >= 0) vless_node_hosts(node_at(buf[n].node), ctln_want_pin, &hs);
-        n++;
+        if (refused++ < CTLN_REFUSED_MAX) ctl_emit_refused(lineno, r.code, r.why);
     }
     if (!ended) {
         fprintf(stderr, LOG_W "stdin closed in the middle of an inbounds command — it is dropped\n");
@@ -159,9 +162,7 @@ int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
         free(hs.h);
         return -1;
     }
-    if (lineno > IB_LINES)
-        fprintf(stderr, LOG_W "an inbounds command over %d lines — the lines after that are left out\n",
-                IB_LINES);
+    ctl_emit_inbounds(&(struct ctln_ack){ lineno, n, refused, nodes_count() });
     pthread_mutex_lock(&g.mu);
     memcpy(g.set, buf, n * sizeof(buf[0]));
     g.n = n;
@@ -174,6 +175,5 @@ int ctlinb_read_cmd(FILE *in, char **line, size_t *cap) {
     pthread_mutex_unlock(&g.mu);
     if (hs.n) ctln_pin_extra(hs.h, hs.n);
     free(hs.h);
-    ctl_emit_inbounds((long)n);
     return (int)n;
 }

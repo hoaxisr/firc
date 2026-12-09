@@ -121,11 +121,14 @@ static void env_setup(const char *mode)
     setenv("FAKE_STARTS_OUT", g_starts, 1);
     setenv("FAKE_MODE", mode, 1);
     unsetenv("FAKE_SLEEP");
-    unsetenv("FAKE_INBOUNDS_COUNT");
+    unsetenv("FAKE_REFUSE");
+    unsetenv("FAKE_ACK_NEXT");
+    unsetenv("FAKE_REFUSE_SILENT_LINE");
+    unsetenv("FAKE_ACK_LINES");
+    unsetenv("FAKE_REFUSE_AT");
     unsetenv("FAKE_NOACK");
     unsetenv("FAKE_EVENTS");
     unsetenv("FAKE_AFTER");
-    unsetenv("FAKE_ACK_COUNT");
     unsetenv("FAKE_MAPCOUNT");
     unsetenv("FAKE_MISS");
     unsetenv("FAKE_CLOSED");
@@ -1712,7 +1715,7 @@ TEST empty_dev_or_node_ignored_once_logged(void)
     ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
     ASSERT_EQ(1, st.n_active);
     ASSERT_STR_EQ("A", st.active[0]);
-    ASSERT_EQ(1, r.n_ev);
+    ASSERT_EQ(2, r.n_ev);
     rec_close(&r);
     log_done();
     char buf[8192];
@@ -2319,12 +2322,110 @@ TEST the_index_map_starts_again_with_each_child(void)
     PASS();
 }
 
-TEST a_short_ack_stops_trusting_node_numbers(void)
+TEST a_refused_line_keeps_later_indexes_exact(void)
 {
-    /* catches: node numbers trusted after tunvless took fewer nodes than were sent, or the drift logged each time */
     env_setup("nodes");
     log_to_file();
-    setenv("FAKE_ACK_COUNT", "1", 1);
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@bad:1#bad", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(2, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused node bad: unusable: fake\n"));
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT_EQ(0, count_of(log, "unreadable event"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_refused_line_without_a_name_is_told_by_number(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE", "bad", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@bad2:1", "vless://u@bad3:1#"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused line 2: unusable: fake\n"));
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused line 3: unusable: fake\n"));
+    ASSERT_EQ(2, count_of(log, "tunvless refused"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_refused_name_is_decoded_and_cut(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE", "bad", 1);
+    static char link[400];
+    char *p = link + snprintf(link, sizeof link, "vless://u@bad:1#a%%20b");
+    for (int i = 0; i < 60; i++) {
+        p += snprintf(p, (size_t)(link + sizeof link - p), "%%D1%%8F");
+    }
+    char *l1[] = {link, "vless://u@h0:1#x"};
+    two_lists(l1, 2, l1, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    rec_close(&r);
+    log_done();
+    char log[4096], want[256] = "WRN tunvless0: tunvless refused node a b";
+    for (int i = 0; i < 48; i++) {
+        strcat(want, "\xd1\x8f");
+    }
+    strcat(want, ": unusable: fake\n");
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, want));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST the_first_list_ack_maps_events_before_ready(void)
+{
+    env_setup("early");
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"check\",\"node\":\"x\",\"index\":0,\"ok\":true}", 1);
+    char *l1[] = {"vless://u@bad:1#bad", "vless://u@h0:1#x"};
+    two_lists(l1, 2, l1, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(1, r.n_check);
+    ASSERT_EQ(1, r.check_pos[0]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_numbering_disagreement_goes_by_name_once(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_ACK_NEXT", "99", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
     setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
     char *l1[] = {"vless://u@h0:1#x"};
     char *l2[] = {"vless://u@h1:1#y", "vless://u@h0:1#x"};
@@ -2341,9 +2442,10 @@ TEST a_short_ack_stops_trusting_node_numbers(void)
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 600, 0, apply2_cb, &r, NULL);
     run_ms(&r, 900);
-    ASSERT_EQ(2, r.n_down);
+    ASSERT_EQ(3, r.n_down);
     ASSERT_EQ(-1, r.down_pos[0]);
     ASSERT_EQ(-1, r.down_pos[1]);
+    ASSERT_EQ(-1, r.down_pos[2]);
     char buf[512];
     read_file(g_starts, buf, sizeof buf);
     ASSERT_EQ(1, count_starts(buf, "tunvless0"));
@@ -2351,7 +2453,142 @@ TEST a_short_ack_stops_trusting_node_numbers(void)
     log_done();
     char log[4096];
     read_file(g_log, log, sizeof log);
-    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless took 1 of 2 nodes, node states go by name until it restarts\n"));
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless numbered 99 nodes, fircd counted 1, node states go by name until it restarts\n"));
+    ASSERT_EQ(1, count_of(log, "node states go by name"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_refusal_told_short_goes_by_name(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE_SILENT_LINE", "3", 1);
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h1:1#y"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h1:1#y", "vless://u@h0:1#x"};
+    two_lists(l1, 2, l2, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
+    run_ms(&r, 600);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless numbered 2 nodes, fircd counted 2, node states go by name until it restarts\n"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_ack_for_other_lines_goes_by_name(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_ACK_LINES", "7", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    two_lists(l1, 1, l1, 1);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "node states go by name until it restarts\n"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_unasked_ack_and_refusal_change_nothing(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"w\"}\n"
+           "{\"type\":\"nodes\",\"lines\":1,\"count\":0,\"refused\":1,\"next\":5}\n"
+           "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}",
+           1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 2, l1, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT_EQ(0, count_of(log, "tunvless refused"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_stray_refusal_is_not_counted_for_the_next_list(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_EVENTS", "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"w\"}", 1);
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 1, l2, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
+    run_ms(&r, 600);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT_EQ(0, count_of(log, "tunvless refused"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_refusal_past_the_list_goes_by_name(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_REFUSE_AT", "99", 1);
+    setenv("FAKE_ACK_NEXT", "3", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@bad:1#bad", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "node states go by name until it restarts\n"));
+    ASSERT_EQ(0, count_of(log, "tunvless refused"));
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -2663,6 +2900,31 @@ TEST an_unanswered_map_restarts_the_child_after_10_s(void)
 
 static const char k_inb_line[] = "127.0.0.1:1081 - - -\n";
 
+static const char *g_inb_text;
+
+static void inbounds_text_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_INBOUNDS, g_inb_text, strlen(g_inb_text), NULL, 0);
+}
+
+static void enough_downs_cb(firc_loop_t *loop, void *ud)
+{
+    if (((rec_t *)ud)->n_down >= ((rec_t *)ud)->want_k) {
+        firc_loop_stop(loop);
+    }
+}
+
+static void run_until_downs(rec_t *r, int n, uint64_t deadline_ms)
+{
+    r->want_k = n;
+    int id = 0;
+    firc_loop_add_timer(r->loop, 10, 10, enough_downs_cb, r, &id);
+    run_ms(r, deadline_ms);
+    firc_loop_del_timer(r->loop, id);
+}
+
 static void inbounds_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -2763,66 +3025,11 @@ TEST an_empty_inbounds_command_is_the_verb_and_the_empty_line(void)
     PASS();
 }
 
-TEST an_inbounds_ack_count_mismatch_is_warned_once(void)
-{
-    /* catches: a short ack unnoticed, or the warning repeated on every ack */
-    env_setup("ktcp");
-    setenv("FAKE_INBOUNDS_COUNT", "0", 1);
-    log_to_file();
-    char *l1[] = {"vless://u@h1:1#x"};
-    two_lists(l1, 1, l1, 1);
-    static rec_t r;
-    rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
-    ASSERT(run_until_ready(&r, 2000));
-    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
-    firc_loop_add_timer(r.loop, 150, 0, inbounds_cb, &r, NULL);
-    run_ms(&r, 500);
-    rec_close(&r);
-    log_done();
-    char log[4096];
-    read_file(g_log, log, sizeof log);
-    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless took 0 inbound lines of 1 sent\n"));
-    ASSERT(no_children());
-    env_teardown();
-    PASS();
-}
-
 static void restart_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
     rec_t *r = ud;
     r->cmd_rc2 = firc_tunsup_restart(r->s, "a");
-}
-
-TEST a_restarted_child_s_inbounds_mismatch_is_warned_again(void)
-{
-    /* catches: the warned flag or the sent count kept across a child restart */
-    env_setup("ktcp");
-    setenv("FAKE_INBOUNDS_COUNT", "0", 1);
-    log_to_file();
-    char *l1[] = {"vless://u@h1:1#x"};
-    two_lists(l1, 1, l1, 1);
-    static rec_t r;
-    rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
-    ASSERT(run_until_ready(&r, 2000));
-    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
-    run_ms(&r, 300);
-    firc_loop_add_timer(r.loop, 10, 0, restart_cb, &r, NULL);
-    run_ms(&r, 100);
-    ASSERT_EQ(FIRC_OK, r.cmd_rc2);
-    ASSERT(run_until_ready(&r, 2000));
-    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
-    run_ms(&r, 300);
-    rec_close(&r);
-    log_done();
-    char log[8192];
-    read_file(g_log, log, sizeof log);
-    ASSERT_EQ(2, count_of(log, "WRN tunvless0: tunvless took 0 inbound lines of 1 sent\n"));
-    ASSERT(no_children());
-    env_teardown();
-    PASS();
 }
 
 static firc_tun_ifaddr_t ifa4(const char *name, uint8_t a, uint8_t b, uint8_t c, uint8_t d)
@@ -2977,32 +3184,305 @@ TEST an_unreadable_address_list_warns_once_and_starts(void)
     PASS();
 }
 
-TEST an_inbounds_ack_count_mismatch_stops_trusting_node_numbers(void)
+TEST a_refused_inbound_line_keeps_node_numbers(void)
 {
-    /* catches: node numbers still mapped to list positions after tunvless refused an inbound line */
     env_setup("nodes");
-    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
+    log_to_file();
+    setenv("FAKE_REFUSE", "h9", 1);
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"z\",\"index\":1,\"why\":\"t\"}", 1);
     char *l1[] = {"vless://u@h0:1#x"};
-    two_lists(l1, 1, l1, 1);
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h2:1#z"};
+    two_lists(l1, 1, l2, 2);
     static rec_t r;
     rec_open(&r);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
-    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
+    g_inb_text = "127.0.0.1:1081 - - vless://u@h9:1#e\n127.0.0.1:1082 - - vless://u@h2:1#z\n";
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_text_cb, &r, NULL);
     run_ms(&r, 200);
     ASSERT_EQ(FIRC_OK, r.cmd_rc);
-    setenv("FAKE_INBOUNDS_COUNT", "0", 1);
-    firc_loop_add_timer(r.loop, 10, 0, restart_cb, &r, NULL);
-    run_ms(&r, 100);
-    ASSERT_EQ(FIRC_OK, r.cmd_rc2);
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 10, 0, apply_cb, &r, NULL);
+    run_ms(&r, 300);
+    ASSERT_EQ(2, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    ASSERT_EQ(1, r.down_pos[1]);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused inbound line 1: unusable: fake\n"));
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_pool_inbound_numbers_nothing(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 1, l2, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
-    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
+    g_inb_text = "127.0.0.1:1081 - - *\n";
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_text_cb, &r, NULL);
     run_ms(&r, 200);
     ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 10, 0, apply_cb, &r, NULL);
+    run_ms(&r, 300);
+    ASSERT_EQ(2, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    ASSERT_EQ(1, r.down_pos[1]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_inbound_numbered_link_keeps_its_index_in_a_later_list(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_AFTER",
+           "{\"type\":\"node_down\",\"node\":\"L\",\"index\":1,\"why\":\"t\"}\n"
+           "{\"type\":\"node_down\",\"node\":\"z\",\"index\":2,\"why\":\"t\"}",
+           1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h5:1#L", "vless://u@h2:1#z"};
+    two_lists(l1, 1, l2, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    g_inb_text = "127.0.0.1:1081 - - vless://u@h5:1#L\n";
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_text_cb, &r, NULL);
+    run_ms(&r, 200);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 10, 0, apply_cb, &r, NULL);
+    run_ms(&r, 300);
+    ASSERT_EQ(4, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    ASSERT_EQ(-1, r.down_pos[1]);
+    ASSERT_EQ(1, r.down_pos[2]);
+    ASSERT_EQ(2, r.down_pos[3]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_lost_inbounds_ack_pops_and_drifts(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_NOACK", "inbounds", 1);
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":1,\"why\":\"t\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 1, l2, 2);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    g_inb_text = "127.0.0.1:1081 - - -\n127.0.0.1:1082 - - vless://u@h1:1#y\n";
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_text_cb, &r, NULL);
+    run_ms(&r, 200);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    r.next = &g_set2;
+    firc_loop_add_timer(r.loop, 10, 0, apply_cb, &r, NULL);
+    run_ms(&r, 300);
+    ASSERT_EQ(2, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    ASSERT_EQ(-1, r.down_pos[1]);
+    char buf[512];
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(1, count_starts(buf, "tunvless0"));
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "node states go by name until it restarts\n"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_link_refused_again_is_warned_once(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE", "bad", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@bad1:1#bad1"};
+    char *l2[] = {"vless://u@h0:1#x", "vless://u@bad1:1#bad1", "vless://u@bad2:1#bad2"};
+    char *l3[] = {"vless://u@bad2:1#bad2", "vless://u@h0:1#x", "vless://u@bad1:1#bad1"};
+    two_lists(l1, 2, l2, 3);
+    static firc_tunnel_t t3;
+    tun_init(&t3, "a", 0, l3, 3);
+    static firc_tunnels_t set3 = {.t = &t3, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    r.next = &g_set2;
+    r.next2 = &set3;
+    firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
+    firc_loop_add_timer(r.loop, 600, 0, apply2_cb, &r, NULL);
+    run_ms(&r, 900);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused node bad1: unusable: fake\n"));
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless refused node bad2: unusable: fake\n"));
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST refusals_past_4096_go_by_name_once(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"y\",\"index\":0,\"why\":\"t\"}", 1);
+    static char store[4098][32];
+    static char *l1[4098];
+    for (int i = 0; i < 4097; i++) {
+        snprintf(store[i], sizeof store[i], "vless://u@bad%d:1#b%d", i, i);
+        l1[i] = store[i];
+    }
+    l1[4097] = "vless://u@h0:1#y";
+    two_lists(l1, 4098, l1, 4098);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_until_downs(&r, 1, 20000);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    rec_close(&r);
+    log_done();
+    size_t cap = 1 << 20;
+    char *log = malloc(cap);
+    ASSERT(log != NULL);
+    read_file(g_log, log, cap);
+    int drift = count_of(log, "WRN tunvless0: tunvless numbered 1 nodes, fircd counted 2, node states go by name until it restarts\n");
+    int all = count_of(log, "node states go by name");
+    int told = count_of(log, "tunvless refused node");
+    free(log);
+    ASSERT_EQ(1, drift);
+    ASSERT_EQ(1, all);
+    ASSERT_EQ(4096, told);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static void restart_after_inbounds_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_INBOUNDS, g_inb_text, strlen(g_inb_text), NULL, 0);
+}
+
+TEST a_restarted_child_starts_with_no_pending_list(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_NOACK", "inbounds", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
+    setenv("FAKE_AFTER", "{\"type\":\"pins_full\"}", 1);
+    char *l1[] = {"vless://u@h0:1#x"};
+    two_lists(l1, 1, l1, 1);
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 50);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    g_inb_text = "127.0.0.1:1081 - - vless://u@h9:1#L\n";
+    firc_loop_add_timer(r.loop, 10, 0, restart_after_inbounds_cb, &r, NULL);
+    run_until_downs(&r, 2, 3000);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    char sb[512];
+    read_file(g_starts, sb, sizeof sb);
+    ASSERT_EQ(2, count_starts(sb, "tunvless0"));
     ASSERT_EQ(2, r.n_down);
     ASSERT_EQ(0, r.down_pos[0]);
-    ASSERT_EQ(-1, r.down_pos[1]);
+    ASSERT_EQ(0, r.down_pos[1]);
     rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static void nodes_then_inbounds_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->apply_rc = firc_tunsup_apply(r->s, r->next, NULL, NULL);
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_INBOUNDS, g_inb_text, strlen(g_inb_text), NULL, 0);
+}
+
+TEST an_inbounds_command_behind_an_unsent_list_acks_in_order(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"L\",\"index\":400,\"why\":\"t\"}", 1);
+    static char store[401][300];
+    static char *l2[401];
+    char pad[201];
+    memset(pad, 'p', 200);
+    pad[200] = 0;
+    snprintf(store[0], sizeof store[0], "vless://u@h0:1#x");
+    l2[0] = store[0];
+    size_t bytes = 0;
+    for (int i = 1; i < 400; i++) {
+        snprintf(store[i], sizeof store[i], "vless://u@h%d:1?p=%s#n%d", i, pad, i);
+        l2[i] = store[i];
+        bytes += strlen(store[i]) + 1;
+    }
+    ASSERT(bytes > 65536);
+    char *l1[] = {"vless://u@h0:1#x"};
+    two_lists(l1, 1, l2, 400);
+    snprintf(store[400], sizeof store[400], "vless://u@h9:1#L");
+    l2[400] = store[400];
+    static firc_tunnel_t t3;
+    tun_init(&t3, "a", 0, l2, 401);
+    static firc_tunnels_t set3 = {.t = &t3, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    g_inb_text = "127.0.0.1:1081 - - vless://u@h9:1#L\n";
+    r.next = &g_set2;
+    r.next2 = &set3;
+    firc_loop_add_timer(r.loop, 10, 0, nodes_then_inbounds_cb, &r, NULL);
+    run_until_downs(&r, 2, 10000);
+    ASSERT_EQ(FIRC_OK, r.apply_rc);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    firc_loop_add_timer(r.loop, 10, 0, apply2_cb, &r, NULL);
+    run_until_downs(&r, 3, 5000);
+    ASSERT_EQ(3, r.n_down);
+    ASSERT_EQ(-1, r.down_pos[0]);
+    ASSERT_EQ(-1, r.down_pos[1]);
+    ASSERT_EQ(400, r.down_pos[2]);
+    char buf[512];
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(1, count_starts(buf, "tunvless0"));
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -3055,16 +3535,16 @@ static void inbounds_many_cb(firc_loop_t *loop, void *ud)
     r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_INBOUNDS, g_many, g_many_len, NULL, 0);
 }
 
-TEST a_full_node_index_from_inbounds_is_warned_once(void)
+TEST inbound_links_past_the_index_cap_keep_node_numbers(void)
 {
-    /* catches: inbound links past the index cap dropped silently, so later node numbers are trusted although shifted */
     env_setup("nodes");
     log_to_file();
+    setenv("FAKE_AFTER", "{\"type\":\"node_down\",\"node\":\"x\",\"index\":0,\"why\":\"t\"}", 1);
     g_many = malloc(4200 * 64);
     ASSERT(g_many != NULL);
     g_many_len = 0;
     for (int i = 0; i < 4200; i++) {
-        g_many_len += (size_t)snprintf(g_many + g_many_len, 64, "127.0.0.1:1081 - - vless://u@h%d:1#n\n", i);
+        g_many_len += (size_t)snprintf(g_many + g_many_len, 64, "127.0.0.1:1081 - - vless://u@h%d:1#n\n", i + 1);
     }
     char *l1[] = {"vless://u@h0:1#x"};
     two_lists(l1, 1, l1, 1);
@@ -3073,16 +3553,18 @@ TEST a_full_node_index_from_inbounds_is_warned_once(void)
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_many_cb, &r, NULL);
-    firc_loop_add_timer(r.loop, 300, 0, inbounds_many_cb, &r, NULL);
-    run_ms(&r, 1500);
+    run_until_downs(&r, 1, 20000);
     ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    ASSERT_EQ(1, r.n_down);
+    ASSERT_EQ(0, r.down_pos[0]);
     rec_close(&r);
     log_done();
     free(g_many);
     g_many = NULL;
     char log[8192];
     read_file(g_log, log, sizeof log);
-    ASSERT_EQ(1, count_of(log, "WRN tunvless0: node index full, node states go by name until it restarts\n"));
+    ASSERT_EQ(0, count_of(log, "node states go by name"));
+    ASSERT_EQ(0, count_of(log, "out of memory"));
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -3897,6 +4379,74 @@ static void run_until_starved_on_start(rec_t *r, int n, uint64_t deadline_ms)
     firc_loop_add_timer(r->loop, 5, 5, until_starved_cb, r, &id);
     run_ms(r, deadline_ms);
     firc_loop_del_timer(r->loop, id);
+}
+
+TEST a_refused_head_link_is_not_part_of_the_head(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_EVENTS", EV_NN "\n" EV_A, 1);
+    static char *links[] = {"vless://u@h0:1#A", "vless://u@bad:1#bad"};
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, links_open(&r, links, 2, 2, 1000));
+    run_until_up_on_start(&r, 1, 3000);
+    run_ms(&r, 300);
+    ASSERT_EQ(1, starts_now());
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST refusals_of_an_older_list_still_exclude_by_hash(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_NOACK", "1", 1);
+    setenv("FAKE_EVENTS", EV_NN, 1);
+    setenv("FAKE_AFTER", EV_A, 1);
+    static char *links[] = {"vless://u@bad:1#bad", "vless://u@h0:1#A"};
+    static char *next[] = {"vless://u@h0:1#A", "vless://u@bad:1#bad", "vless://u@h1:1#B"};
+    static firc_tunnel_t t2;
+    tun_init(&t2, "a", 0, next, 3);
+    static firc_tunnels_t set2 = {.t = &t2, .n = 1};
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, links_open(&r, links, 2, 1, 1000));
+    run_until_starved_on_start(&r, 1, 3000);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "a").status);
+    r.next = &set2;
+    firc_loop_add_timer(r.loop, 10, 0, apply_cb, &r, NULL);
+    run_ms(&r, 600);
+    ASSERT_EQ(FIRC_OK, r.apply_rc);
+    ASSERT_EQ(1, starts_now());
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_inbounds_ack_keeps_the_node_refusals(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_REFUSE", "bad", 1);
+    setenv("FAKE_EVENTS", EV_NN, 1);
+    setenv("FAKE_AFTER", EV_A, 1);
+    static char *links[] = {"vless://u@h0:1#A", "vless://u@bad:1#bad"};
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, links_open(&r, links, 2, 2, 1000));
+    run_until_starved_on_start(&r, 1, 3000);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "a").status);
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
+    run_ms(&r, 600);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    ASSERT_EQ(1, starts_now());
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
 }
 
 TEST a_starved_child_is_restarted_on_demand(void)
@@ -5789,7 +6339,16 @@ int main(int argc, char **argv)
     RUN_TEST(removed_nodes_under_four_per_live_node_go_down_the_open_stdin);
     RUN_TEST(kept_and_repeated_links_are_not_counted_as_removed);
     RUN_TEST(the_index_map_starts_again_with_each_child);
-    RUN_TEST(a_short_ack_stops_trusting_node_numbers);
+    RUN_TEST(a_refused_line_keeps_later_indexes_exact);
+    RUN_TEST(a_refused_line_without_a_name_is_told_by_number);
+    RUN_TEST(a_refused_name_is_decoded_and_cut);
+    RUN_TEST(the_first_list_ack_maps_events_before_ready);
+    RUN_TEST(a_numbering_disagreement_goes_by_name_once);
+    RUN_TEST(a_refusal_told_short_goes_by_name);
+    RUN_TEST(an_ack_for_other_lines_goes_by_name);
+    RUN_TEST(an_unasked_ack_and_refusal_change_nothing);
+    RUN_TEST(a_stray_refusal_is_not_counted_for_the_next_list);
+    RUN_TEST(a_refusal_past_the_list_goes_by_name);
     RUN_TEST(a_terminating_child_has_no_ack_clock);
     RUN_TEST(a_command_to_an_idle_child_is_written_before_the_loop_turns);
     RUN_TEST(a_partial_write_keeps_the_tail_in_order);
@@ -5800,13 +6359,18 @@ int main(int argc, char **argv)
     RUN_TEST(inbounds_command_reaches_the_child);
     RUN_TEST(wake_command_is_the_verb_the_links_and_the_empty_line);
     RUN_TEST(an_empty_inbounds_command_is_the_verb_and_the_empty_line);
-    RUN_TEST(an_inbounds_ack_count_mismatch_is_warned_once);
-    RUN_TEST(an_inbounds_ack_count_mismatch_stops_trusting_node_numbers);
     RUN_TEST(inbounds_before_ready_is_refused);
-    RUN_TEST(a_restarted_child_s_inbounds_mismatch_is_warned_again);
     RUN_TEST(a_null_inbounds_text_is_the_empty_command);
     RUN_TEST(an_inbound_link_takes_a_node_number);
-    RUN_TEST(a_full_node_index_from_inbounds_is_warned_once);
+    RUN_TEST(a_refused_inbound_line_keeps_node_numbers);
+    RUN_TEST(a_pool_inbound_numbers_nothing);
+    RUN_TEST(an_inbound_numbered_link_keeps_its_index_in_a_later_list);
+    RUN_TEST(a_lost_inbounds_ack_pops_and_drifts);
+    RUN_TEST(inbound_links_past_the_index_cap_keep_node_numbers);
+    RUN_TEST(a_link_refused_again_is_warned_once);
+    RUN_TEST(refusals_past_4096_go_by_name_once);
+    RUN_TEST(a_restarted_child_starts_with_no_pending_list);
+    RUN_TEST(an_inbounds_command_behind_an_unsent_list_acks_in_order);
     RUN_TEST(a_starved_child_that_found_a_later_node_is_restarted_once);
     RUN_TEST(a_failover_without_no_node_is_not_restarted);
     RUN_TEST(a_starved_child_back_on_the_head_is_not_restarted);
@@ -5819,6 +6383,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_tunnel_with_fewer_links_than_slots_is_not_restarted);
     RUN_TEST(duplicate_links_do_not_hide_the_head);
     RUN_TEST(an_unnumbered_node_is_not_the_head);
+    RUN_TEST(a_refused_head_link_is_not_part_of_the_head);
+    RUN_TEST(refusals_of_an_older_list_still_exclude_by_hash);
+    RUN_TEST(an_inbounds_ack_keeps_the_node_refusals);
     RUN_TEST(a_starved_child_is_restarted_on_demand);
     RUN_TEST(a_child_with_a_node_is_not_restarted_on_demand);
     RUN_TEST(a_child_that_has_not_starved_is_not_restarted_on_demand);

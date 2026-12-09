@@ -4,9 +4,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "control.h"
+
 struct ctln_hooks {
     int (*select)(const int *sel, size_t n);
-    void (*ack)(int count);
+    void (*ack)(const struct ctln_ack *a);
     void (*pins_full)(void);
     int resolve_ms;
     void (*map_ack)(int count);
@@ -14,8 +16,14 @@ struct ctln_hooks {
     void (*epoch)(const char *token);
     void (*clear)(void);
     void (*fallback)(int up);
+    void (*refused)(size_t line, const char *code, const char *why);
 };
 
+#define CTLN_REFUSED_MAX 4096
+
+struct ctln_ref { const char *code; char why[128]; };
+
+int ctln_take(const char *line, int keyed, int over, struct ctln_ref *r);
 int ctln_start(const struct ctln_hooks *h);
 void ctln_read(FILE *in);
 void ctln_pin_extra(char **hosts, size_t n);

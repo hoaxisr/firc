@@ -58,8 +58,8 @@ static void release(int k) {
 
 struct pub { int n; int c[8]; };
 static struct pub g_pub[32];
-static int g_pub_n, g_acks[16], g_ack_n, g_full, g_map_acks[4], g_map_ack_n;
-static int64_t g_ack_ms[16];
+static int g_pub_n, g_acks[32], g_ack_n, g_full, g_map_acks[4], g_map_ack_n;
+static int64_t g_ack_ms[32];
 
 static int64_t ms_now(void) {
     struct timespec t;
@@ -79,11 +79,40 @@ static int on_select(const int *sel, size_t n) {
     return 0;
 }
 
-static void on_ack(int count) {
+static struct ctln_ack g_ack_full[32];
+static int g_seq, g_ack_seq[32];
+
+static void on_ack(const struct ctln_ack *a) {
     pthread_mutex_lock(&g_mu);
-    if (g_ack_n < 16) { g_ack_ms[g_ack_n] = ms_now(); g_acks[g_ack_n++] = count; }
+    if (g_ack_n < 32) {
+        g_ack_ms[g_ack_n] = ms_now();
+        g_ack_full[g_ack_n] = *a;
+        g_ack_seq[g_ack_n] = ++g_seq;
+        g_acks[g_ack_n++] = (int)a->count;
+    }
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
+}
+
+static size_t g_ref_line[16];
+static char g_ref_code[16][16], g_ref_why[16][128];
+static int g_ref_seq[16], g_ref_n;
+
+static void on_refused(size_t line, const char *code, const char *why) {
+    pthread_mutex_lock(&g_mu);
+    if (g_ref_n < 16) {
+        g_ref_line[g_ref_n] = line;
+        snprintf(g_ref_code[g_ref_n], sizeof g_ref_code[0], "%s", code);
+        snprintf(g_ref_why[g_ref_n], sizeof g_ref_why[0], "%s", why);
+        g_ref_seq[g_ref_n] = ++g_seq;
+    }
+    g_ref_n++;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int ref_is(int k, size_t line, const char *code, const char *why) {
+    return k < 16 && g_ref_line[k] == line && !strcmp(g_ref_code[k], code) && !strcmp(g_ref_why[k], why);
 }
 
 static void on_map_ack(int count) {
@@ -244,7 +273,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -430,6 +459,80 @@ int main(void) {
     /* catches: the nodes command still cut at 1 MiB */
     check("nodes_with_two_pqv_fit: 256 lines over 1 MiB, all taken", 1,
           bo > (1u << 20) && g_ack_n == acks + 1 && g_acks[acks] == 256 && g_pub_n == pubs + 1 && g_pub[pubs].n == 256);
+
+    acks = g_ack_n;
+    int refs = g_ref_n, n0 = nodes_count();
+    {
+        char ra[256], rc[256], rbuf[2048];
+        link_of(ra, sizeof ra, "pinned1", "rfa");
+        link_of(rc, sizeof rc, "pinned2", "rfc");
+        snprintf(rbuf, sizeof rbuf, "nodes\n%sgarbage-line\n%svless://" UUID "@pinned1:443?security=none&type=kcp#rfu\n%s\n",
+                 ra, ra, rc);
+        put(rbuf);
+    }
+    wait_for(&g_ack_n, acks + 1, 2000);
+    pthread_mutex_lock(&g_mu);
+    check("refused_lines_are_told_before_the_ack: two refusals", refs + 2, g_ref_n);
+    check("refused_lines_are_told_before_the_ack: a garbage line is parse on line 2", 1,
+          ref_is(refs, 2, "parse", "not a vless://, hysteria2:// or tt:// link"));
+    check("refused_lines_are_told_before_the_ack: an unusable link is line 4 with its reason", 1,
+          ref_is(refs + 1, 4, "unusable", "transport kcp is not supported"));
+    check("refused_lines_are_told_before_the_ack: the ack counts lines, links, refusals and the table", 1,
+          g_ack_n == acks + 1 && g_ack_full[acks].lines == 5 && g_ack_full[acks].count == 2 &&
+              g_ack_full[acks].refused == 2 && g_ack_full[acks].next == n0 + 2);
+    check("refused_lines_are_told_before_the_ack: both refusals before the ack", 1,
+          g_ref_n == refs + 2 && g_ref_seq[refs + 1] < g_ack_seq[acks] && g_ref_seq[refs] < g_ref_seq[refs + 1]);
+    pthread_mutex_unlock(&g_mu);
+    settle();
+
+    acks = g_ack_n;
+    refs = g_ref_n;
+    n0 = nodes_count();
+    {
+        char tl[256];
+        link_of(tl, sizeof tl, "pinned1", "toolong");
+        size_t len = strlen(tl), fit = VLESS_CTL_NODES_MAX / len, lines = fit + 3;
+        size_t tcap = len * lines + 16;
+        char *tb = malloc(tcap);
+        size_t to = (size_t)snprintf(tb, tcap, "nodes\n");
+        for (size_t i = 0; i < lines; i++) to += (size_t)snprintf(tb + to, tcap - to, "%s", tl);
+        snprintf(tb + to, tcap - to, "\n");
+        put(tb);
+        free(tb);
+        wait_for(&g_ack_n, acks + 1, 20000);
+        pthread_mutex_lock(&g_mu);
+        check("lines_past_the_cap_are_too_long: one refusal per line past the cap", refs + 3, g_ref_n);
+        check("lines_past_the_cap_are_too_long: numbered from the first line past it", 1,
+              ref_is(refs, fit + 1, "too_long", "past the node list's 4194304 bytes") &&
+                  ref_is(refs + 1, fit + 2, "too_long", "past the node list's 4194304 bytes") &&
+                  ref_is(refs + 2, fit + 3, "too_long", "past the node list's 4194304 bytes"));
+        check("lines_past_the_cap_are_too_long: the ack", 1,
+              g_ack_n == acks + 1 && g_ack_full[acks].lines == lines && g_ack_full[acks].count == 1 &&
+                  g_ack_full[acks].refused == 3 && g_ack_full[acks].next == n0 + 1);
+        pthread_mutex_unlock(&g_mu);
+    }
+    settle();
+
+    acks = g_ack_n;
+    refs = g_ref_n;
+    n0 = nodes_count();
+    {
+        size_t gcap = 6 + 4100 * 2 + 2;
+        char *gb = malloc(gcap);
+        size_t go = (size_t)snprintf(gb, gcap, "nodes\n");
+        for (int i = 0; i < 4100; i++) go += (size_t)snprintf(gb + go, gcap - go, "x\n");
+        snprintf(gb + go, gcap - go, "\n");
+        put(gb);
+        free(gb);
+        wait_for(&g_ack_n, acks + 1, 20000);
+        pthread_mutex_lock(&g_mu);
+        check("refusals_past_4096_are_counted_not_told: 4096 events", refs + 4096, g_ref_n);
+        check("refusals_past_4096_are_counted_not_told: the ack counts all 4100", 1,
+              g_ack_n == acks + 1 && g_ack_full[acks].lines == 4100 && g_ack_full[acks].count == 0 &&
+                  g_ack_full[acks].refused == 4100 && g_ack_full[acks].next == n0);
+        pthread_mutex_unlock(&g_mu);
+    }
+    settle();
 
     acks = g_ack_n;
     char w0[256], w1[256], wx[256], wbuf[2048];

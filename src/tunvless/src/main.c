@@ -57,7 +57,6 @@
 #define RETRY_MAX_S 60
 #define ACTIVE_MAX 64
 #define CTL_ACTIVE_MAX 8
-#define CTL_STDIN_MAX (1u << 20)
 #define CTL_RESOLVE_MS 5000
 
 struct route { uint32_t dst; int prefix; };
@@ -445,33 +444,26 @@ static int load_file(const char *src) {
 
 static int load_stdin_nodes(void) {
     char *line = NULL;
-    size_t cap = 0, total = 0, lineno = 0;
+    size_t cap = 0, total = 0, lineno = 0, refused = 0;
+    int n0 = nodes_count();
     ssize_t len;
     while ((len = getline(&line, &cap, stdin)) > 0) {
         total += (size_t)len;
-        if (total > CTL_STDIN_MAX) {
-            fprintf(stderr, LOG_E "nodes on stdin exceed %u bytes\n", CTL_STDIN_MAX);
-            free(line);
-            return 2;
-        }
-        lineno++;
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
         if (len == 0) break;
-        struct vless_node n;
-        memset(&n, 0, sizeof(n));
-        int r = vless_parse_url(line, &n);
-        if (r < 0) {
-            fprintf(stderr, LOG_W "line %zu: not a vless://, hysteria2:// or tt:// link\n", lineno);
-            continue;
+        lineno++;
+        struct ctln_ref r;
+        if (ctln_take(line, g.control, total > VLESS_CTL_NODES_MAX, &r) >= 0) continue;
+        if (g.control) {
+            if (refused++ < CTLN_REFUSED_MAX) ctl_emit_refused(lineno, r.code, r.why);
+        } else if (!strcmp(r.code, "unusable")) {
+            fprintf(stderr, LOG_W "line %zu: link cannot be used: %s\n", lineno, r.why);
+        } else {
+            fprintf(stderr, LOG_W "line %zu: %s\n", lineno, r.why);
         }
-        if (r > 0) {
-            fprintf(stderr, LOG_W "line %zu: link cannot be used: %s\n", lineno, n.skip_reason);
-            continue;
-        }
-        if (g.control) vless_name_cut(n.name);
-        if (append_nodes(&n, 1, g.control ? line : NULL) != 0) { free(line); return 1; }
     }
     free(line);
+    if (g.control) ctl_emit_nodes(&(struct ctln_ack){ lineno, (size_t)(nodes_count() - n0), refused, nodes_count() });
     return 0;
 }
 
@@ -945,7 +937,7 @@ static void *ctl_thread(void *arg) {
 static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
-        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake,
+        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .refused = ctl_emit_refused,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -963,7 +955,7 @@ static int noop_select(const int *sel, size_t n) {
     return 0;
 }
 
-static void noop_ack(int count) { (void)count; }
+static void noop_ack(const struct ctln_ack *a) { (void)a; }
 
 static void ctl_start_map(void) {
     static const struct ctln_hooks h = {

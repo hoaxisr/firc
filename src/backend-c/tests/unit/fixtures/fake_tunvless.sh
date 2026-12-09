@@ -28,13 +28,52 @@ probe | probeslow)
     done
     exit 0 ;;
 esac
+nl='
+'
+SEEN=$nl
+NEXT=0
+desync=
+for a in "$@"; do [ "$a" = --desync ] && desync=1; done
+begin() { lines=0; refused=0; count=0; CMD=$nl; }
+refuse() {
+    [ -n "${FAKE_REFUSE:-}" ] || return 1
+    case "$1" in *"$FAKE_REFUSE"*) ;; *) return 1 ;; esac
+    refused=$((refused + 1))
+    [ "$refused" -le 4096 ] || return 0
+    printf '{"type":"refused","line":%d,"code":"unusable","why":"fake"}\n' "${FAKE_REFUSE_AT:-$lines}"
+}
+number() {
+    case "$SEEN" in *"$nl$1$nl"*) return ;; esac
+    SEEN=$SEEN$1$nl
+    NEXT=$((NEXT + 1))
+}
+node_line() {
+    lines=$((lines + 1))
+    [ "$lines" != "${FAKE_REFUSE_SILENT_LINE:-0}" ] || { refused=$((refused + 1)); return; }
+    refuse "$1" && return
+    number "$1"
+    case "$CMD" in *"$nl$1$nl"*) return ;; esac
+    CMD=$CMD$1$nl
+    count=$((count + 1))
+}
+inbound_line() {
+    lines=$((lines + 1))
+    refuse "$1" && return
+    count=$((count + 1))
+    link=${1#* * * }
+    case "$link" in - | '*') ;; *) number "$link" ;; esac
+}
+ack() { printf '{"type":"%s","lines":%d,"count":%d,"refused":%d,"next":%d}\n' "$1" "${FAKE_ACK_LINES:-$lines}" "$count" "$refused" "${FAKE_ACK_NEXT:-$NEXT}"; }
 IN=${FAKE_STDIN_OUT:-/dev/null}
 [ -n "${FAKE_STDIN_DIR:-}" ] && IN=$FAKE_STDIN_DIR/$3
 : > "$IN"
+begin
 while IFS= read -r l; do
     printf '%s\n' "$l" >> "$IN"
     [ -z "$l" ] && break
+    [ -n "$desync" ] || node_line "$l"
 done
+[ -n "$desync" ] || ack nodes
 answer() {
     first=1
     ib=0
@@ -43,16 +82,19 @@ answer() {
         case "$l" in nodes | map | mapall | close | inbounds | wake) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0
+        begin
         while IFS= read -r x; do
             printf '%s\n' "$x" >> "$IN"
             [ -z "$x" ] && break
             n=$((n + 1))
+            case "$l" in nodes) node_line "$x" ;; inbounds) inbound_line "$x" ;; esac
         done
         [ "$l" != wake ] || continue
-        if [ -z "${FAKE_NOACK:-}" ]; then
+        case "${FAKE_NOACK:-}" in '') noack= ;; inbounds) noack=; [ "$l" != inbounds ] || noack=1 ;; *) noack=1 ;; esac
+        if [ -z "$noack" ]; then
             case "$l" in
-            nodes) printf '{"type":"nodes","count":%d}\n' "${FAKE_ACK_COUNT:-$n}" ;;
-            inbounds) printf '{"type":"inbounds","count":%d}\n' "${FAKE_INBOUNDS_COUNT:-$n}" ;;
+            nodes) ack nodes ;;
+            inbounds) ack inbounds ;;
             close) printf '{"type":"close","count":%d}\n' "${FAKE_CLOSED:-$n}" ;;
             *) printf '{"type":"map","count":%d}\n' "${FAKE_MAPCOUNT:-$n}" ;;
             esac

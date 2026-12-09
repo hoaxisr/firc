@@ -43,10 +43,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-"$BIN" --control -d tvc0 < /dev/null 2> "$W/empty.err"
+"$BIN" --control -d tvc0 < /dev/null > "$W/empty.ev" 2> "$W/empty.err"
 # catches: a tunvless that has no node to carry and says so untagged, so fircd keeps it at info
 check "no node on stdin: exits 2" 2 "$?"
 check "no node on stdin: an error line" "tunvless[error]: no usable node" "$(cat "$W/empty.err")"
+check "no node on stdin: an empty ack" '{"type":"nodes","lines":0,"count":0,"refused":0,"next":0}' "$(cat "$W/empty.ev")"
 "$BIN" --control -d tvc0 -A 0 < /dev/null 2> "$W/opt.err"
 # catches: a refused option told untagged
 check "a bad option value: an error line" "tunvless[error]: bad option value: 0" "$(cat "$W/opt.err")"
@@ -57,10 +58,26 @@ check "a bad --addr: an error line" "tunvless[error]: --addr 300.1.1.1 is not an
 # catches: a refused device name told untagged
 check "a long device name: an error line" "tunvless[error]: device name must be 1..15 characters" "$(cat "$W/dev.err")"
 
-head -c 1100000 /dev/zero | tr '\0' x | "$BIN" --control -d tvc0 > /dev/null 2> "$W/big.err"
-check "stdin over the limit exits 2" 2 "$?"
-# catches: a node list too big to read told as a warning, though the tunnel never starts
-check "stdin over the limit: an error line" "tunvless[error]: nodes on stdin exceed 1048576 bytes" "$(cat "$W/big.err")"
+head -c 1100000 /dev/zero | tr '\0' x | "$BIN" --control -d tvc0 > "$W/big.ev" 2> "$W/big.err"
+check "a 1.1 MB garbage line exits 2" 2 "$?"
+check "a 1.1 MB garbage line: refused as parse, then the ack" \
+    '{"type":"refused","line":1,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"} {"type":"nodes","lines":1,"count":0,"refused":1,"next":0} ' \
+    "$(tr '\n' ' ' < "$W/big.ev")"
+check "a 1.1 MB garbage line: an error line" "tunvless[error]: no usable node" "$(cat "$W/big.err")"
+{ head -c 4194300 /dev/zero | tr '\0' x; printf '\nvless://%s@192.0.2.1:1?security=none&type=tcp#X\n\n' "$UUID"; } \
+  | "$BIN" --control -d tvc0 > "$W/over.ev" 2> "$W/over.err"
+check "a first list past 4 MiB exits 2" 2 "$?"
+check "a first list past 4 MiB: the line past the cap is too_long" \
+    '{"type":"refused","line":1,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"} {"type":"refused","line":2,"code":"too_long","why":"past the node list'"'"'s 4194304 bytes"} {"type":"nodes","lines":2,"count":0,"refused":2,"next":0} ' \
+    "$(tr '\n' ' ' < "$W/over.ev")"
+PAD=$(head -c 960 /dev/zero | tr '\0' x)
+awk -v u="$UUID" -v p="$PAD" 'BEGIN { for (i = 0; i < 1600; i++) printf "vless://%s@192.0.2.1:1?security=none&type=tcp#n%d-%s\n", u, i, p; print "" }' > "$W/mid.list"
+check "a first list between 1 and 4 MiB" 1 "$([ "$(wc -c < "$W/mid.list")" -gt 1572864 ] && [ "$(wc -c < "$W/mid.list")" -lt 4194304 ] && echo 1 || echo 0)"
+timeout 3 "$BIN" --control --no-retry -t 1 -d tvc0 < "$W/mid.list" > "$W/mid.ev" 2> /dev/null
+check "a first list of 1.5 MiB is taken whole" '{"type":"nodes","lines":1600,"count":1600,"refused":0,"next":1600}' "$(head -n 1 "$W/mid.ev")"
+printf 'vless://%s@192.0.2.1:1?security=none&type=tcp#d1\nvless://%s@192.0.2.1:1?security=none&type=tcp#d1\nvless://%s@192.0.2.1:1?security=none&type=tcp#d2\n\n' "$UUID" "$UUID" "$UUID" > "$W/dup.list"
+timeout 3 "$BIN" --control --no-retry -t 1 -d tvc0 < "$W/dup.list" > "$W/dup.ev" 2> /dev/null
+check "a duplicate in the first list is neither counted nor refused" '{"type":"nodes","lines":3,"count":2,"refused":0,"next":2}' "$(head -n 1 "$W/dup.ev")"
 printf 'vless://%s@nohost.invalid:443?security=none&type=tcp#X\n\n' "$UUID" \
   | "$BIN" --control --no-retry -d tvc0 > /dev/null 2> "$W/dns.err"
 check "no name resolves, no retry: exits 1" 1 "$?"
@@ -101,8 +118,8 @@ node_up A
 node_up B
 sleep 1
 
-printf 'vless://%s@%s:%s?security=none&type=tcp#A\nvless://%s@%s:%s?security=none&type=tcp#B\n\n' \
-  "$UUID" "$A" "$PORT" "$UUID" "$B" "$PORT" > "$W/nodes"
+printf 'vless://%s@%s:%s?security=none&type=tcp#A\ngarbage-%s@host:1\nvless://%s@%s:%s?security=none&type=tcp#B\n\n' \
+  "$UUID" "$A" "$PORT" "$UUID" "$UUID" "$B" "$PORT" > "$W/nodes"
 TAB=$(printf '\t')
 printf 'vless://%s@%s:%s?security=none&type=tcp#A\nvless://%s@%s:%s?security=none&type=tcp#B\n\n' \
   "$UUID" "$A" "$PORT" "$UUID" "$B" "$PORT" | HX "$BIN" --probe -t 3 - > "$W/probe.out" 2> "$W/probe.err"
@@ -168,7 +185,11 @@ check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0}' "$(grep '"ready"'
 check "first active" '{"type":"active","nodes":["A"],"index":[0],"v6":[false]}' "$(grep '"active"' "$W/ev" | head -1)"
 check "start pass: the first check is A passing with its timings" 1 \
     "$(grep '"type":"check"' "$W/ev" | head -1 | grep -cE '^\{"type":"check","node":"A","index":0,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$')"
-check "start pass: the check comes before ready" 1 "$(grep -m1 -n '"type":"' "$W/ev" | grep -c '"type":"check"')"
+check "first list: the refused line, then the ack" \
+    '{"type":"refused","line":2,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"} {"type":"nodes","lines":3,"count":2,"refused":1,"next":2}' \
+    "$(sed -n 1,2p "$W/ev" | tr '\n' ' ' | sed 's/ $//')"
+check "start pass: the check comes after the ack and before ready" 1 "$(sed -n 3p "$W/ev" | grep -c '^{"type":"check"')"
+check "first list: no refusal on stderr" 0 "$(grep -c 'not a vless://' "$W/tun.log")"
 TV=$(tv_pid)
 check "inherited fd 9 closed" "${TV:-none} no" "${TV:-none} $([ "$(readlink "/proc/$TV/fd/9" 2>/dev/null)" = "$W/nodes" ] && echo yes || echo no)"
 check "tunvless found" 1 "$([ -n "$TV" ] && echo 1 || echo 0)"
@@ -180,16 +201,20 @@ check "B checked under its own index" 1 \
     "$([ "$(grep -cE '^\{"type":"check","node":"B","index":1,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$' "$W/ev")" -ge 1 ] && echo 1 || echo 0)"
 check "B takes over" '{"type":"active","nodes":["B"],"index":[1],"v6":[true]}' "$(grep '"active"' "$W/ev" | tail -1)"
 check "no link in stderr" 0 "$(grep -c "vless://\|$UUID" "$W/tun.log")"
-check "no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/ev")"
+check "no link in stdout" 0 "$(grep -c "vless://[^,]\|$UUID" "$W/ev")"
 node_up A; sleep 1
 kill "$SRV_B"; sleep 12
 # catches: a node once reported down and taken back by a replacement round, never reported up
 check "A answers again: reported up" 1 "$(grep -c '"type":"node_up","node":"A"' "$W/ev")"
 check "A takes over again" '{"type":"active","nodes":["A"],"index":[0],"v6":[true]}' "$(grep '"active"' "$W/ev" | tail -1)"
 node_up B; sleep 1
-printf 'garbage-%s@host:1\n\n' "$UUID" | HX "$BIN" --control -d tvc1 > /dev/null 2> "$W/bad.log"
+printf 'garbage-%s@host:1\nvless://%s@h:443?security=none&type=kcp#K\n\n' "$UUID" "$UUID" | HX "$BIN" --control -d tvc1 > "$W/bad.ev" 2> "$W/bad.log"
+check "an all-garbage first list: exits 2" 2 "$?"
 check "malformed line: no uuid in stderr" 0 "$(grep -c "$UUID" "$W/bad.log")"
-check "malformed line named by number" 1 "$(grep -c 'line 1: not a vless://, hysteria2:// or tt:// link' "$W/bad.log")"
+check "an all-garbage first list: two refusals, the ack, nothing else" \
+    '{"type":"refused","line":1,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"} {"type":"refused","line":2,"code":"unusable","why":"transport kcp is not supported"} {"type":"nodes","lines":2,"count":0,"refused":2,"next":0} ' \
+    "$(tr '\n' ' ' < "$W/bad.ev")"
+check "an all-garbage first list: an error line only" "tunvless[error]: no usable node" "$(cat "$W/bad.log")"
 HX "$BIN" --control -d tvc2 "vless://$UUID@$A:$PORT#x" < /dev/null > /dev/null 2> "$W/argv.err"
 check "--control with a link on argv exits 2" 2 "$?"
 # catches: a refused --control invocation told as a warning, so it never reaches an error-only log
@@ -310,8 +335,8 @@ check "swap: without -a the device holds 203.0.113.1/32" 203.0.113.1/32 "$(HX ip
 ( fetch long > "$W/long.size" ) & LONG=$!
 wait_in "$W/req-A" ' 203.0.113.7:80'
 { echo nodes; lnk B; echo "garbage-$UUID"; lnk C; echo; } >&8
-wait_ev '"type":"nodes"' 2
-check "swap: acknowledged with the usable count" '{"type":"nodes","count":2}' "$(grep '"type":"nodes"' "$W/ev2" | head -1)"
+wait_more '"type":"nodes"' 1 2
+check "swap: acknowledged after the first list's ack" '{"type":"nodes","lines":3,"count":2,"refused":1,"next":3}' "$(grep '"type":"nodes"' "$W/ev2" | sed -n 2p)"
 wait_ev '"index":[1],"v6":[true]' 10
 check "swap: B active" '{"type":"active","nodes":["B"],"index":[1],"v6":[true]}' "$(grep '"active"' "$W/ev2" | tail -1)"
 wait "$LONG"; LONG=""
@@ -325,14 +350,16 @@ A6='"nodes":["A"],"index":[0],"v6":[true]'
 A6N=$(grep -cF "$A6" "$W/ev2")
 { echo nodes; echo trojan://x@h:1; lnk A; lnk C; echo; } >&8
 wait_more "$A6" "$A6N" 10
-check "swap: two commands acknowledged" 2 "$(grep -c '"type":"nodes"' "$W/ev2")"
+check "swap: two commands acknowledged" 3 "$(grep -c '"type":"nodes"' "$W/ev2")"
+check "swap: the second command's ack" '{"type":"nodes","lines":3,"count":2,"refused":1,"next":3}' "$(grep '"type":"nodes"' "$W/ev2" | sed -n 3p)"
 check "swap: A comes back under its first index" '{"type":"active","nodes":["A"],"index":[0],"v6":[true]}' "$(grep '"active"' "$W/ev2" | tail -1)"
 check "swap: new connections go to A again" 1048576 "$(fetch a1)"
 check "swap: every added node's name resolves" 0 "$(grep -c 'does not resolve' "$W/tun2.log")"
-check "swap: malformed line named, not shown" 1 "$(grep -c 'line 2: not a vless://, hysteria2:// or tt:// link' "$W/tun2.log")"
-check "swap: a trojan line named by number" 1 "$(grep -c 'nodes line 1: not a vless://, hysteria2:// or tt:// link' "$W/tun2.log")"
+check "swap: malformed line named, not shown" 1 "$(grep -cxF '{"type":"refused","line":2,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"}' "$W/ev2")"
+check "swap: a trojan line named by number" 1 "$(grep -cxF '{"type":"refused","line":1,"code":"parse","why":"not a vless://, hysteria2:// or tt:// link"}' "$W/ev2")"
+check "swap: refusals only as events" 0 "$(grep -c 'not a vless://' "$W/tun2.log")"
 check "swap: no link in stderr" 0 "$(grep -c "$UUID" "$W/tun2.log")"
-check "swap: no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/ev2")"
+check "swap: no link in stdout" 0 "$(grep -c "vless://[^,]\|$UUID" "$W/ev2")"
 exec 8>&-
 sleep 1
 check "swap: stdin closed, the tunnel keeps running" yes "$(kill -0 "$TS" 2>/dev/null && echo yes || echo no)"
@@ -365,7 +392,10 @@ printf '%s\n%s\n\n' "$LA" "$LB" >&6
 wait_in "$W/evi" '"ready"'
 printf 'inbounds\n%s:1081 - - %s\n%s:1082 alice pw %s\n%s:1083 - - %s\n%s:1084 - - *\n\n' "$IP" "$LB" "$IP" "$LB" "$IP" "$LB" "$IP" >&6
 wait_in "$W/evi" '"type":"inbounds"'
-check "inbounds: acknowledged with the line count" '{"type":"inbounds","count":4}' "$(grep '"type":"inbounds"' "$W/evi" | head -1)"
+check "inbounds: acknowledged with the line count" '{"type":"inbounds","lines":4,"count":4,"refused":0,"next":2}' "$(grep '"type":"inbounds"' "$W/evi" | head -1)"
+wait_in "$W/evi" '"port":1084,"state"'
+wait_in "$W/evi" '"port":1083,"state"'
+check "inbounds: the ack comes before the inbound events" 1 "$([ "$(grep -n '"type":"inbounds"' "$W/evi" | head -1 | cut -d: -f1)" -lt "$(grep -n '"type":"inbound",' "$W/evi" | head -1 | cut -d: -f1)" ] && echo 1 || echo 0)"
 check "inbounds: the free port is up" 1 "$(grep -c '"type":"inbound","port":1081,"state":"up"' "$W/evi")"
 check "inbounds: the whole-pool port is up" 1 "$(grep -c '"type":"inbound","port":1084,"state":"up"' "$W/evi")"
 # catches: a port someone else holds reported as up, or not reported at all

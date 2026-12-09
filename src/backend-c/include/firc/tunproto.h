@@ -46,6 +46,7 @@ typedef enum {
     FIRC_TEV_INBOUNDS,
     FIRC_TEV_DSY,
     FIRC_TEV_CHECK,
+    FIRC_TEV_REFUSED,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -59,6 +60,10 @@ typedef struct {
     char why[160];
     int retry_s;
     int count;
+    int lines;
+    int refused;
+    int next;
+    int line;
     int index;
     int pos;
     char active[8][128];

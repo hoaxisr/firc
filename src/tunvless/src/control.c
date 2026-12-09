@@ -176,7 +176,22 @@ void ctl_emit_active(const char *const *names, const int *index, const int *v6, 
     emit(l, o + xo);
 }
 
-void ctl_emit_nodes(int count) { emit_count("nodes", count); }
+static void emit_ack(const char *type, const struct ctln_ack *a) {
+    char l[160];
+    int n = snprintf(l, sizeof l, "{\"type\":\"%s\",\"lines\":%zu,\"count\":%zu,\"refused\":%zu,\"next\":%d}\n", type,
+                     a->lines, a->count, a->refused, a->next);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_nodes(const struct ctln_ack *a) { emit_ack("nodes", a); }
+
+void ctl_emit_refused(size_t line, const char *code, const char *why) {
+    char c[64], w[300], l[1024];
+    if (!ctl_json_str(c, sizeof c, code)) return;
+    ctl_json_str_trunc(w, sizeof w, why);
+    int n = snprintf(l, sizeof l, "{\"type\":\"refused\",\"line\":%zu,\"code\":%s,\"why\":%s}\n", line, c, w);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
 
 void ctl_emit_inbound(unsigned port, const char *state, const char *why) {
     char a[300], b[300], l[1024];
@@ -193,11 +208,7 @@ void ctl_emit_ibytes(unsigned port, uint32_t rx, uint32_t tx) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
-void ctl_emit_inbounds(long count) {
-    char l[64];
-    int n = snprintf(l, sizeof l, "{\"type\":\"inbounds\",\"count\":%ld}\n", count);
-    emit(l, (size_t)n);
-}
+void ctl_emit_inbounds(const struct ctln_ack *a) { emit_ack("inbounds", a); }
 
 void ctl_emit_pins_full(void) {
     static const char l[] = "{\"type\":\"pins_full\"}\n";

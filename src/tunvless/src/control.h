@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct ctln_ack { size_t lines, count, refused; int next; };
+
 void ctl_init(int enabled);
 void ctl_close_inherited_fds(void);
 void ctl_emit_ready(const char *dev, int tcp_port);
@@ -17,10 +19,11 @@ void ctl_emit_node_down(const char *node, int index, const char *why);
 void ctl_emit_node_up(const char *node, int index);
 struct ck;
 void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck);
-void ctl_emit_nodes(int count);
+void ctl_emit_nodes(const struct ctln_ack *a);
+void ctl_emit_refused(size_t line, const char *code, const char *why);
 void ctl_emit_inbound(unsigned port, const char *state, const char *why);
 void ctl_emit_ibytes(unsigned port, uint32_t rx, uint32_t tx);
-void ctl_emit_inbounds(long count);
+void ctl_emit_inbounds(const struct ctln_ack *a);
 void ctl_emit_pins_full(void);
 void ctl_emit_no_node(int retry_s);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,

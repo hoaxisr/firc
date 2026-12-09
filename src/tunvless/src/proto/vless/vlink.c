@@ -365,3 +365,8 @@ void vless_name_cut(char *name) {
     name[VLESS_CTL_NAME_MAX] = '\0';
     sl_utf8_trim_tail(name);
 }
+
+void vless_fragment_name(char *dst, size_t n, const char *frag) {
+    sl_set_name(dst, n, frag);
+    vless_name_cut(dst);
+}

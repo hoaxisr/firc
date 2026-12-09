@@ -226,15 +226,80 @@ TEST nine_active_names_is_bad_eight_ok(void)
 
 TEST parse_nodes_ack_and_pins_full(void)
 {
-    /* catches: the nodes ack or pins_full read as malformed, or the count not read */
-    firc_tev_t e = parse("{\"type\":\"nodes\",\"count\":3}");
+    firc_tev_t e = parse("{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":1,\"next\":7}");
     ASSERT_EQ(FIRC_TEV_NODES, e.kind);
+    ASSERT_EQ(5, e.lines);
     ASSERT_EQ(3, e.count);
-    ASSERT_EQ(FIRC_TEV_NODES, parse("{\"type\":\"nodes\",\"count\":0}").kind);
+    ASSERT_EQ(1, e.refused);
+    ASSERT_EQ(7, e.next);
+    ASSERT_EQ(FIRC_TEV_NODES, parse("{\"type\":\"nodes\",\"lines\":0,\"count\":0,\"refused\":0,\"next\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"count\":3}").kind);
     ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\"}").kind);
-    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"count\":-1}").kind);
-    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"count\":\"3\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"count\":3,\"refused\":1,\"next\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"refused\":1,\"next\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"next\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"count\":-1,\"refused\":1,\"next\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":1,\"next\":-1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5.5,\"count\":3,\"refused\":1,\"next\":7}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":\"1\",\"next\":7}").kind);
     ASSERT_EQ(FIRC_TEV_PINS_FULL, parse("{\"type\":\"pins_full\"}").kind);
+    PASS();
+}
+
+TEST a_refused_line_carries_its_number_code_and_why(void)
+{
+    firc_tev_t e = parse("{\"type\":\"refused\",\"line\":2,\"code\":\"unusable\",\"why\":\"transport kcp is not supported\"}");
+    ASSERT_EQ(FIRC_TEV_REFUSED, e.kind);
+    ASSERT_EQ(2, e.line);
+    ASSERT_STR_EQ("unusable", e.code);
+    ASSERT_STR_EQ("transport kcp is not supported", e.why);
+    PASS();
+}
+
+TEST a_refused_line_needs_a_line_from_one_a_code_and_a_why(void)
+{
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":0,\"code\":\"parse\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"code\":\"parse\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":1.5,\"code\":\"parse\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":\"1\",\"code\":\"parse\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":1,\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":1,\"code\":\"parse\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":3}").kind);
+    firc_tev_t e = parse("{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"\"}");
+    ASSERT_EQ(FIRC_TEV_REFUSED, e.kind);
+    ASSERT_EQ(1, e.line);
+    PASS();
+}
+
+TEST a_bad_refusal_code_is_other(void)
+{
+    firc_tev_t e = parse("{\"type\":\"refused\",\"line\":3,\"code\":\"Too-Long\",\"why\":\"x\"}");
+    ASSERT_EQ(FIRC_TEV_REFUSED, e.kind);
+    ASSERT_STR_EQ("other", e.code);
+    e = parse("{\"type\":\"refused\",\"line\":3,\"code\":\"abcdefghijklmnopqrstuvwx\",\"why\":\"x\"}");
+    ASSERT_STR_EQ("other", e.code);
+    e = parse("{\"type\":\"refused\",\"line\":3,\"code\":\"abcdefghijklmnopqrstuvw\",\"why\":\"x\"}");
+    ASSERT_STR_EQ("abcdefghijklmnopqrstuvw", e.code);
+    PASS();
+}
+
+TEST a_long_refusal_why_is_cut_on_a_letter(void)
+{
+    char line[600], why[300] = "a";
+    for (int i = 0; i < 60; i++)
+        strcat(why, "\xd1\x8f");
+    snprintf(line, sizeof line, "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"%s\"}", why);
+    firc_tev_t e = parse(line);
+    ASSERT_EQ(FIRC_TEV_REFUSED, e.kind);
+    ASSERT_EQ(95u, strlen(e.why));
+    ASSERT_EQ(0, memcmp(why, e.why, 95));
+    why[1] = 0;
+    for (int i = 0; i < 60; i++)
+        strcat(why, "\xd1\x8f" "b");
+    snprintf(line, sizeof line, "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"%s\"}", why);
+    e = parse(line);
+    ASSERT_EQ(94u, strlen(e.why));
     PASS();
 }
 
@@ -442,12 +507,15 @@ TEST ibytes_parse_like_bytes(void)
 
 TEST inbounds_ack_has_count(void)
 {
-    /* catches: the inbounds ack unrecognised, its count not read, or a missing or negative count accepted */
-    firc_tev_t e = parse("{\"type\":\"inbounds\",\"count\":3}");
+    firc_tev_t e = parse("{\"type\":\"inbounds\",\"lines\":4,\"count\":2,\"refused\":2,\"next\":8}");
     ASSERT_EQ(FIRC_TEV_INBOUNDS, e.kind);
-    ASSERT_EQ(3, e.count);
+    ASSERT_EQ(4, e.lines);
+    ASSERT_EQ(2, e.count);
+    ASSERT_EQ(2, e.refused);
+    ASSERT_EQ(8, e.next);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"inbounds\",\"count\":3}").kind);
     ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"inbounds\"}").kind);
-    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"inbounds\",\"count\":-1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"inbounds\",\"lines\":-1,\"count\":2,\"refused\":2,\"next\":8}").kind);
     PASS();
 }
 
@@ -883,6 +951,10 @@ int main(int argc, char **argv)
     RUN_TEST(nine_active_names_is_bad_eight_ok);
     RUN_TEST(embedded_nul_does_not_read_past_len);
     RUN_TEST(parse_nodes_ack_and_pins_full);
+    RUN_TEST(a_refused_line_carries_its_number_code_and_why);
+    RUN_TEST(a_refused_line_needs_a_line_from_one_a_code_and_a_why);
+    RUN_TEST(a_bad_refusal_code_is_other);
+    RUN_TEST(a_long_refusal_why_is_cut_on_a_letter);
     RUN_TEST(parse_index_next_to_names);
     RUN_TEST(a_check_event_carries_verdict_timings_and_index);
     RUN_TEST(a_failed_check_keeps_its_reason_and_unmeasured_timings);

@@ -23,6 +23,7 @@
 #include "firc/logrep.h"
 #include "firc/tunaddr.h"
 #include "firc/tunvless_name.h"
+#include "vlink.h"
 
 extern char **environ;
 
@@ -48,6 +49,18 @@ static const char k_epoch_verb[] = "epoch ";
 static const char k_clear_verb[] = "clear\n";
 static const char k_fallback_verb[] = "fallback ";
 
+typedef struct {
+    bool inb;
+    size_t n;
+    uint64_t *h;
+} pend_t;
+
+typedef struct {
+    size_t line;
+    char code[24];
+    char why[96];
+} ref_t;
+
 typedef struct slot {
     firc_tunsup_t *s;
     firc_tunnel_t cfg;
@@ -60,8 +73,6 @@ typedef struct slot {
     int err_fd;
     char *in_buf;
     size_t in_len;
-    int inb_sent;
-    bool inb_warned;
     size_t in_off;
     firc_tun_lines_t out_lines;
     firc_tun_lines_t err_lines;
@@ -91,8 +102,12 @@ typedef struct slot {
     int ack_timer;
     bool ready;
     bool drift;
-    size_t *want;
-    size_t n_want;
+    pend_t *pend;
+    size_t n_pend;
+    ref_t *refs;
+    size_t n_refs;
+    uint64_t *refused_h;
+    size_t n_refused_h;
     size_t *map_want;
     size_t n_map_want;
     bool gated;
@@ -252,6 +267,22 @@ static void close_in(slot_t *sl)
     sl->in_off = 0;
 }
 
+static void pend_drop(slot_t *sl)
+{
+    for (size_t i = 0; i < sl->n_pend; i++) {
+        free(sl->pend[i].h);
+    }
+    free(sl->pend);
+    sl->pend = NULL;
+    sl->n_pend = 0;
+    free(sl->refs);
+    sl->refs = NULL;
+    sl->n_refs = 0;
+    free(sl->refused_h);
+    sl->refused_h = NULL;
+    sl->n_refused_h = 0;
+}
+
 static void release_io(slot_t *sl)
 {
     close_in(sl);
@@ -261,10 +292,8 @@ static void release_io(slot_t *sl)
     drop_timer(sl->s, &sl->kill_timer);
     drop_timer(sl->s, &sl->ack_timer);
     sl->acks = 0;
-    sl->n_want = 0;
+    pend_drop(sl);
     sl->n_map_want = 0;
-    sl->inb_sent = -1;
-    sl->inb_warned = false;
     sl->ready = false;
     sl->n_dsy = 0;
     sl->n_keys = 0;
@@ -278,7 +307,6 @@ static void slot_free(slot_t *sl)
     drop_timer(sl->s, &sl->restart_timer);
     free_src(sl->cfg.src, sl->cfg.n_src);
     free(sl->ix);
-    free(sl->want);
     free(sl->map_want);
     free(sl);
 }
@@ -447,60 +475,19 @@ static uint64_t link_hash(const char *link)
     return link_hash_n(link, strlen(link));
 }
 
-static bool ix_has(const slot_t *sl, uint64_t h)
+static bool has_hash(const uint64_t *v, size_t n, uint64_t h)
 {
-    for (size_t k = 0; k < sl->n_ix; k++) {
-        if (sl->ix[k] == h) {
+    for (size_t k = 0; k < n; k++) {
+        if (v[k] == h) {
             return true;
         }
     }
     return false;
 }
 
-static bool ix_add(slot_t *sl, uint64_t h)
+static bool ix_has(const slot_t *sl, uint64_t h)
 {
-    if (ix_has(sl, h)) {
-        return true;
-    }
-    if (sl->n_ix >= INDEX_MAX) {
-        return false;
-    }
-    uint64_t *grown = realloc(sl->ix, (sl->n_ix + 1) * sizeof *grown);
-    if (grown == NULL) {
-        return false;
-    }
-    sl->ix = grown;
-    sl->ix[sl->n_ix++] = h;
-    return true;
-}
-
-static bool index_add(slot_t *sl)
-{
-    for (size_t i = 0; i < sl->cfg.n_src; i++) {
-        if (sl->cfg.src[i].kind == FIRC_TUN_SRC_LINK && !ix_add(sl, link_hash(sl->cfg.src[i].link))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void index_inbound_links(slot_t *sl, const char *text, size_t len)
-{
-    for (size_t at = 0; at < len;) {
-        const char *end = memchr(text + at, '\n', len - at);
-        size_t stop = end != NULL ? (size_t)(end - text) : len;
-        size_t from = at;
-        for (int f = 0; f < 3 && from < stop; f++) {
-            const char *sp = memchr(text + from, ' ', stop - from);
-            from = sp != NULL ? (size_t)(sp - text) + 1 : stop;
-        }
-        bool dash = stop - from == 1 && text[from] == '-';
-        if (from < stop && !dash && !ix_add(sl, link_hash_n(text + from, stop - from)) && !sl->drift) {
-            sl->drift = true;
-            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "node index full, node states go by name until it restarts");
-        }
-        at = stop + 1;
-    }
+    return has_hash(sl->ix, sl->n_ix, h);
 }
 
 static size_t distinct_links(const slot_t *sl)
@@ -519,36 +506,246 @@ static size_t distinct_links(const slot_t *sl)
     return n;
 }
 
-static size_t removed_after(const slot_t *sl)
+static size_t would_hold(const slot_t *sl)
 {
-    size_t total = sl->n_ix, live = distinct_links(sl);
+    size_t cap = 0;
+    for (size_t i = 0; i < sl->n_pend; i++) {
+        cap += sl->pend[i].inb ? 0 : sl->pend[i].n;
+    }
     for (size_t i = 0; i < sl->cfg.n_src; i++) {
-        const firc_tun_src_t *src = &sl->cfg.src[i];
-        if (src->kind != FIRC_TUN_SRC_LINK || ix_has(sl, link_hash(src->link))) {
+        cap += sl->cfg.src[i].kind == FIRC_TUN_SRC_LINK ? 1 : 0;
+    }
+    uint64_t *v = malloc((cap > 0 ? cap : 1) * sizeof *v);
+    size_t n = 0;
+    for (size_t i = 0; i <= sl->n_pend; i++) {
+        bool cfg = i == sl->n_pend;
+        size_t m = cfg ? sl->cfg.n_src : sl->pend[i].n;
+        if (!cfg && sl->pend[i].inb) {
             continue;
         }
-        bool seen = false;
-        for (size_t k = 0; k < i && !seen; k++) {
-            seen = sl->cfg.src[k].kind == FIRC_TUN_SRC_LINK && strcmp(sl->cfg.src[k].link, src->link) == 0;
+        for (size_t k = 0; k < m; k++) {
+            if (cfg && sl->cfg.src[k].kind != FIRC_TUN_SRC_LINK) {
+                continue;
+            }
+            uint64_t h = cfg ? link_hash(sl->cfg.src[k].link) : sl->pend[i].h[k];
+            if (h == 0 || ix_has(sl, h) || (v != NULL && has_hash(v, n, h))) {
+                continue;
+            }
+            if (v != NULL) {
+                v[n] = h;
+            }
+            n++;
         }
-        total += seen ? 0 : 1;
     }
+    free(v);
+    return sl->n_ix + n;
+}
+
+static size_t removed_after(const slot_t *sl)
+{
+    size_t total = would_hold(sl), live = distinct_links(sl);
     return total > live ? total - live : 0;
 }
 
-static void took(slot_t *sl, int count)
+static uint64_t *node_hashes(const firc_tunnel_t *t, size_t *n)
 {
-    if (sl->n_want == 0) {
+    uint64_t *h = malloc((t->n_src > 0 ? t->n_src : 1) * sizeof *h);
+    *n = 0;
+    if (h == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < t->n_src; i++) {
+        if (t->src[i].kind == FIRC_TUN_SRC_LINK) {
+            h[(*n)++] = link_hash(t->src[i].link);
+        }
+    }
+    return h;
+}
+
+static uint64_t *inbound_hashes(const char *text, size_t len, size_t *n)
+{
+    size_t cap = 1;
+    for (size_t i = 0; i < len; i++) {
+        cap += text[i] == '\n' ? 1 : 0;
+    }
+    uint64_t *v = malloc(cap * sizeof *v);
+    *n = 0;
+    if (v == NULL) {
+        return NULL;
+    }
+    for (size_t at = 0; at < len;) {
+        const char *end = memchr(text + at, '\n', len - at);
+        size_t stop = end != NULL ? (size_t)(end - text) : len;
+        size_t from = at;
+        int spaces = 0;
+        for (; spaces < 3 && from < stop; spaces++) {
+            const char *sp = memchr(text + from, ' ', stop - from);
+            if (sp == NULL) {
+                break;
+            }
+            from = (size_t)(sp - text) + 1;
+        }
+        bool none = spaces < 3 || from >= stop || (stop - from == 1 && (text[from] == '-' || text[from] == '*'));
+        v[(*n)++] = none ? 0 : link_hash_n(text + from, stop - from);
+        at = stop + 1;
+    }
+    return v;
+}
+
+static bool pend_room(slot_t *sl)
+{
+    pend_t *grown = realloc(sl->pend, (sl->n_pend + 1) * sizeof *grown);
+    if (grown == NULL) {
+        return false;
+    }
+    sl->pend = grown;
+    return true;
+}
+
+static void pend_push(slot_t *sl, bool inb, uint64_t *h, size_t n)
+{
+    sl->pend[sl->n_pend++] = (pend_t){.inb = inb, .n = n, .h = h};
+}
+
+static void drifted(slot_t *sl, int next)
+{
+    if (!sl->drift) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device,
+                      "tunvless numbered %d nodes, fircd counted %zu, node states go by name until it restarts", next,
+                      sl->n_ix);
+    }
+    sl->drift = true;
+}
+
+static void index_oom(slot_t *sl)
+{
+    if (!sl->drift) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device,
+                      "out of memory for the node index, node states go by name until it restarts");
+    }
+    sl->drift = true;
+}
+
+static void keep_ref(slot_t *sl, const firc_tev_t *ev)
+{
+    if (sl->n_pend == 0) {
         return;
     }
-    size_t want = sl->want[0];
-    memmove(&sl->want[0], &sl->want[1], (sl->n_want - 1) * sizeof *sl->want);
-    sl->n_want--;
-    if ((size_t)count != want && !sl->drift) {
-        sl->drift = true;
-        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless took %d of %zu nodes, node states go by name until it restarts",
-                  count, want);
+    size_t cap = sl->pend[0].n;
+    if (ev->line < 1 || (size_t)ev->line > cap || sl->n_refs >= cap) {
+        return;
     }
+    ref_t *grown = realloc(sl->refs, (sl->n_refs + 1) * sizeof *grown);
+    if (grown == NULL) {
+        return;
+    }
+    sl->refs = grown;
+    ref_t *r = &sl->refs[sl->n_refs++];
+    r->line = (size_t)ev->line;
+    snprintf(r->code, sizeof r->code, "%s", ev->code);
+    snprintf(r->why, sizeof r->why, "%.95s", ev->why);
+}
+
+static bool refused_line(const slot_t *sl, size_t line)
+{
+    for (size_t k = 0; k < sl->n_refs; k++) {
+        if (sl->refs[k].line == line) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool name_of(const slot_t *sl, uint64_t h, char *name, size_t cap)
+{
+    for (size_t i = 0; i < sl->cfg.n_src; i++) {
+        const char *link = sl->cfg.src[i].link;
+        if (sl->cfg.src[i].kind != FIRC_TUN_SRC_LINK || link_hash(link) != h) {
+            continue;
+        }
+        const char *frag = strchr(link, '#');
+        if (frag == NULL || frag[1] == 0) {
+            return false;
+        }
+        vless_fragment_name(name, cap, frag + 1);
+        return name[0] != 0;
+    }
+    return false;
+}
+
+static void tell_refused(const slot_t *sl, const pend_t *head)
+{
+    for (size_t k = 0; k < sl->n_refs; k++) {
+        const ref_t *r = &sl->refs[k];
+        char name[101];
+        if (head->inb) {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless refused inbound line %zu: %s: %s", r->line, r->code,
+                          r->why);
+        } else if (has_hash(sl->refused_h, sl->n_refused_h, head->h[r->line - 1])) {
+            continue;
+        } else if (name_of(sl, head->h[r->line - 1], name, sizeof name)) {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless refused node %s: %s: %s", name, r->code, r->why);
+        } else {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless refused line %zu: %s: %s", r->line, r->code, r->why);
+        }
+    }
+}
+
+static void keep_refused(slot_t *sl, const pend_t *head)
+{
+    free(sl->refused_h);
+    sl->refused_h = NULL;
+    sl->n_refused_h = 0;
+    if (sl->n_refs == 0 || (sl->refused_h = malloc(sl->n_refs * sizeof *sl->refused_h)) == NULL) {
+        return;
+    }
+    for (size_t k = 0; k < sl->n_refs; k++) {
+        sl->refused_h[sl->n_refused_h++] = head->h[sl->refs[k].line - 1];
+    }
+}
+
+static void replay(slot_t *sl, const pend_t *head)
+{
+    for (size_t i = 0; i < head->n && !sl->drift; i++) {
+        uint64_t h = head->h[i];
+        if (h == 0 || refused_line(sl, i + 1) || ix_has(sl, h)) {
+            continue;
+        }
+        uint64_t *grown = realloc(sl->ix, (sl->n_ix + 1) * sizeof *grown);
+        if (grown == NULL) {
+            index_oom(sl);
+            return;
+        }
+        sl->ix = grown;
+        sl->ix[sl->n_ix++] = h;
+    }
+}
+
+static void took(slot_t *sl, const firc_tev_t *ev)
+{
+    if (sl->n_pend == 0) {
+        free(sl->refs);
+        sl->refs = NULL;
+        sl->n_refs = 0;
+            return;
+    }
+    pend_t head = sl->pend[0];
+    memmove(&sl->pend[0], &sl->pend[1], (sl->n_pend - 1) * sizeof *sl->pend);
+    sl->n_pend--;
+    bool inb = ev->kind == FIRC_TEV_INBOUNDS;
+    replay(sl, &head);
+    if (head.inb != inb || (size_t)ev->lines != head.n || sl->n_refs != (size_t)ev->refused ||
+        (size_t)ev->next != sl->n_ix) {
+        drifted(sl, ev->next);
+    }
+    tell_refused(sl, &head);
+    if (!inb && !head.inb) {
+        keep_refused(sl, &head);
+    }
+    free(head.h);
+    free(sl->refs);
+    sl->refs = NULL;
+    sl->n_refs = 0;
 }
 
 static void took_map(slot_t *sl, firc_tev_t *ev)
@@ -617,6 +814,9 @@ static bool complete_head(const slot_t *sl, const firc_tev_t *ev, bool part)
         }
         const char *link = sl->cfg.src[i].link;
         uint64_t h = link_hash(link);
+        if (has_hash(sl->refused_h, sl->n_refused_h, h)) {
+            continue;
+        }
         bool seen = false;
         for (size_t k = 0; k < n && !seen; k++) {
             seen = hash[k] == h && strcmp(sl->cfg.src[head[k]].link, link) == 0;
@@ -746,10 +946,13 @@ static void on_out_line(const char *line, size_t len, void *ud)
         if (sl->acks > 0) {
             sl->acks--;
         }
-        took(sl, ev.count);
+        took(sl, &ev);
         drop_timer(sl->s, &sl->ack_timer);
         arm_ack(sl);
         break;
+    case FIRC_TEV_REFUSED:
+        keep_ref(sl, &ev);
+        return;
     case FIRC_TEV_MAP:
         took_map(sl, &ev);
         drop_timer(sl->s, &sl->ack_timer);
@@ -762,14 +965,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
     case FIRC_TEV_IBYTES:
         break;
     case FIRC_TEV_INBOUNDS:
-        if (sl->inb_sent >= 0 && ev.count != sl->inb_sent) {
-            sl->drift = true;
-            if (!sl->inb_warned) {
-                sl->inb_warned = true;
-                firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless took %d inbound lines of %d sent", ev.count,
-                              sl->inb_sent);
-            }
-        }
+        took(sl, &ev);
         break;
     case FIRC_TEV_DSY:
         if (sl->cfg.desync) {
@@ -925,16 +1121,19 @@ static char *node_list(const firc_tunnel_t *t, size_t *len);
 
 static bool queue_nodes(slot_t *sl)
 {
-    if (sl->in_fd < 0 || !index_add(sl)) {
+    if (sl->in_fd < 0 || would_hold(sl) > INDEX_MAX) {
         return false;
     }
+    size_t nh = 0;
+    uint64_t *h = node_hashes(&sl->cfg, &nh);
     static const char cmd[] = "nodes\n";
     size_t ln = 0;
     char *list = node_list(&sl->cfg, &ln);
     size_t pend = sl->in_len - sl->in_off;
-    char *buf = list == NULL ? NULL : malloc(pend + sizeof cmd - 1 + ln);
+    char *buf = list == NULL || h == NULL || !pend_room(sl) ? NULL : malloc(pend + sizeof cmd - 1 + ln);
     if (buf == NULL) {
         free(list);
+        free(h);
         return false;
     }
     if (pend > 0) {
@@ -947,15 +1146,11 @@ static bool queue_nodes(slot_t *sl)
     sl->in_buf = buf;
     sl->in_len = pend + sizeof cmd - 1 + ln;
     sl->in_off = 0;
-    size_t *grown = realloc(sl->want, (sl->n_want + 1) * sizeof *grown);
-    if (grown == NULL || firc_loop_mod_fd(sl->s->loop, sl->in_fd, EPOLLOUT) != FIRC_OK) {
-        if (grown != NULL) {
-            sl->want = grown;
-        }
+    if (firc_loop_mod_fd(sl->s->loop, sl->in_fd, EPOLLOUT) != FIRC_OK) {
+        free(h);
         return false;
     }
-    sl->want = grown;
-    sl->want[sl->n_want++] = distinct_links(sl);
+    pend_push(sl, false, h, nh);
     sl->acks++;
     arm_ack(sl);
     return true;
@@ -1236,13 +1431,25 @@ static void spawn_past(slot_t *sl, bool open)
     sl->started_ms = 0;
     sl->n_ix = 0;
     sl->drift = false;
+    pend_drop(sl);
+    sl->acks = 0;
     sl->starved = sl->nudging;
     sl->demand = sl->nudging;
     sl->nudging = false;
     sl->owed = false;
     sl->held_ms = 0;
     sl->pause_end_ms = 0;
-    (void)index_add(sl);
+    if (!t->desync) {
+        size_t nh = 0;
+        uint64_t *h = node_hashes(t, &nh);
+        if (h != NULL && pend_room(sl)) {
+            pend_push(sl, false, h, nh);
+            sl->acks = 1;
+        } else {
+            free(h);
+            index_oom(sl);
+        }
+    }
     sl->in_buf = node_list(t, &sl->in_len);
     sl->in_off = 0;
     int rc = sl->in_buf == NULL ? ENOMEM : start_child(s, argv, &sl->pid, &sl->in_fd, &sl->out_fd, &sl->err_fd);
@@ -1334,7 +1541,6 @@ static slot_t *slot_new(firc_tunsup_t *s, const firc_tunnel_t *t, uint32_t mark,
     sl->in_fd = -1;
     sl->out_fd = -1;
     sl->err_fd = -1;
-    sl->inb_sent = -1;
     sl->next_backoff_s = BACKOFF_BASE_S;
     snprintf(sl->st.id, sizeof sl->st.id, "%s", t->id);
     snprintf(sl->st.device, sizeof sl->st.device, "%s", t->device);
@@ -2052,12 +2258,22 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         }
         sl->map_want = grown;
     }
+    uint64_t *ih = NULL;
+    size_t in_n = 0;
+    if (kind == FIRC_TUN_CMD_INBOUNDS) {
+        ih = inbound_hashes(text, len, &in_n);
+        if (ih == NULL || !pend_room(sl)) {
+            free(ih);
+            return FIRC_ERR_NOMEM;
+        }
+    }
     char *framed = NULL;
     if (kind == FIRC_TUN_CMD_INBOUNDS || kind == FIRC_TUN_CMD_WAKE) {
         const char *verb = kind == FIRC_TUN_CMD_WAKE ? k_wake_verb : k_inb_verb;
         size_t vl = strlen(verb);
         framed = malloc(vl + len + 1);
         if (framed == NULL) {
+            free(ih);
             return FIRC_ERR_NOMEM;
         }
         memcpy(framed, verb, vl);
@@ -2068,21 +2284,16 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         text = framed;
         len += vl + 1;
     }
-    if (kind == FIRC_TUN_CMD_INBOUNDS) {
-        sl->inb_sent = 0;
-        for (size_t i = 0; i < len; i++) {
-            sl->inb_sent += text[i] == '\n';
-        }
-        sl->inb_sent -= 2;
-    }
     size_t done = 0;
     firc_err_t err = write_out(sl, text, len, &done);
     if (err == FIRC_OK && done < len) {
         err = keep_tail(sl, text + done, len - done);
     }
     if (err == FIRC_OK && kind == FIRC_TUN_CMD_INBOUNDS) {
-        index_inbound_links(sl, framed + sizeof k_inb_verb - 1, len - sizeof k_inb_verb);
+        pend_push(sl, true, ih, in_n);
+        ih = NULL;
     }
+    free(ih);
     free(framed);
     if (err != FIRC_OK) {
         if (err != FIRC_ERR_IO && done > 0) {

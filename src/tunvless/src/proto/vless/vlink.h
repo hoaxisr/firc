@@ -10,5 +10,6 @@ size_t vless_node_link_len(const struct vless_node *n);
 #define VLESS_CTL_NAME_MAX 100
 #define VLESS_CTL_NODES_MAX ((size_t)4 << 20)
 void vless_name_cut(char *name);
+void vless_fragment_name(char *dst, size_t n, const char *frag);
 
 #endif
