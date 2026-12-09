@@ -55,7 +55,7 @@ firc перехватывает DNS-запросы клиентов. Домен�
 ```shell
 mkdir -p /opt/etc/opkg
 grep -qs repo.hoaxisr.ru /opt/etc/opkg.conf /opt/etc/opkg/*.conf ||
-  echo "src/gz hoaxisr http://repo.hoaxisr.ru/$(opkg print-architecture | awk '$2 ~ /-/ {print $2; exit}')" > /opt/etc/opkg/hoaxisr.conf
+  echo "src/gz hoaxisr http://repo.hoaxisr.ru/$(opkg print-architecture | awk '$2 ~ /_kn$/ {sub(/_kn$/, "", $2); sub(/-/, "-k", $2); print $2; exit}')" > /opt/etc/opkg/hoaxisr.conf
 opkg update && opkg install firc
 ```
 
