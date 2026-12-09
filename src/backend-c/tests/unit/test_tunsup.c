@@ -2107,7 +2107,7 @@ TEST check_events_before_ready_reach_the_list_positions(void)
     two_lists(l1, 3, l1, 3);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     run_ms(&r, 500);
     ASSERT_EQ(3, r.n_check);
     ASSERT_EQ(2, r.check_pos[0]);
