@@ -165,6 +165,11 @@ static void sj_ws(struct sj *j) {
  * refusal: a name may contain anything. */
 static int sj_str(struct sj *j, char *buf, size_t n) {
     sj_ws(j);
+    if (!strncmp(j->p, "null", 4)) {
+        j->p += 4;
+        if (n) buf[0] = '\0';
+        return 0;
+    }
     if (*j->p != '"') return -1;
     j->p++;
     size_t i = 0;

@@ -3268,6 +3268,29 @@ int main(void) {
         check_n("Xray config: freedom and blackhole not counted as foreign", 0, (long)st.foreign);
     }
     {
+        struct vless_node nodes[16];
+        struct vless_sub_stats st;
+        const char *cfg =
+            "[{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"us\","
+            "   \"settings\":{\"vnext\":[{\"address\":\"us.example.org\",\"port\":443,"
+            "     \"users\":[{\"id\":\"11111111-2222-3333-4444-555555555555\"}]}]},"
+            "   \"streamSettings\":{\"network\":\"grpc\","
+            "     \"grpcSettings\":{\"serviceName\":null,\"authority\":\"\",\"mode\":false},"
+            "     \"security\":\"reality\","
+            "     \"realitySettings\":{\"serverName\":\"us.example.org\",\"publicKey\":\"PBK789\"}}}]},"
+            " {\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"lt\","
+            "   \"settings\":{\"vnext\":[{\"address\":\"lt.example.org\",\"port\":443,"
+            "     \"users\":[{\"id\":\"11111111-2222-3333-4444-555555555555\"}]}]},"
+            "   \"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\","
+            "     \"realitySettings\":{\"serverName\":\"lt.example.org\",\"publicKey\":\"PBK000\"}}}]}]";
+        size_t n = vless_parse_sub(cfg, nodes, 16, &st);
+        check_n("Xray null serviceName: both configs read", 2, (long)n);
+        check("Xray null serviceName: security after it", "reality", nodes[0].security);
+        check("Xray null serviceName: pbk after it", "PBK789", nodes[0].pbk);
+        check("Xray null serviceName: empty service", "", nodes[0].service);
+        check("Xray null serviceName: next config", "lt", n > 1 ? nodes[1].name : "");
+    }
+    {
         /* A single config, not an array: panels serve this too. */
         struct vless_node nodes[16];
         struct vless_sub_stats st;
