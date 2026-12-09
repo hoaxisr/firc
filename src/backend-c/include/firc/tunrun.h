@@ -125,8 +125,22 @@ bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char 
 /* True while the node with this key of tunnel id is active and tunvless reports IPv6 through it. */
 bool firc_tunrun_node_v6(const firc_tunrun_t *t, const char *id, const char *key);
 
+typedef struct {
+    bool ok;
+    int hs_ms;
+    int ttfb_ms;
+    int64_t at_ms;
+    char why[96];
+    char code[24];
+    char arg[64];
+} firc_tun_check_t;
+
+bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out);
+
 /* False when id is not configured; mark is its uplink mark (0 for auto), held while a child runs with it. */
 bool firc_tunrun_mark_of(const firc_tunrun_t *t, const char *id, uint32_t *mark, bool *held);
+
+bool firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id);
 
 /* Rewrites the default route of every tunnel leaving through ifname, of every tunnel with an uplink when NULL. */
 void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname);

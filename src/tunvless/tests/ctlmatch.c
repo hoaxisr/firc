@@ -1,5 +1,6 @@
 #include "unit.h"
 #include "../src/control.h"
+#include "ckcode.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -15,9 +16,23 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
-static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, 12); }
-static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, 1); }
-static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, 1); }
+static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, NULL, false, 0, 12); }
+static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, NULL, false, 0, 1); }
+static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, NULL, false, 0, 1); }
+static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, false, NULL, true, 1700001800, 12); }
+static void dsy_via_desync(void) { ctl_emit_dsy("a.example", 7, 3, 1, 9, false, false, "desync", true, 1700001800, 2); }
+static void dsy_via_learning(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", true, 1700001800, 2); }
+static void dsy_via_retry(void) { ctl_emit_dsy("a.example", 3, 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
+static void dsy_via_plain(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", false, 0, 2); }
+static void dsy_via_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
+static struct ck g_k;
+static char g_node[301], g_why[301];
+static void check_ok(void) { ctl_emit_check("A", 4, 1, 120, 340, "", NULL); }
+static void check_ok_code(void) { ctl_emit_check("A", 4, 1, 120, 340, "", &g_k); }
+static void check_fail(void) { ctl_emit_check("A\"q", 5, 0, -1, -1, "timed out", NULL); }
+static void check_note(void) { ctl_emit_check("B", 0, 1, 7, -1, "u failed (x), 1.1.1.1 answered", NULL); }
+static void check_code(void) { ctl_emit_check("n", 3, 0, -1, -1, "the check URL answered 403, not 204", &g_k); }
+static void check_big(void) { ctl_emit_check(g_node, 1, 0, -1, -1, g_why, &g_k); }
 static void active_v6(void) {
     static const char *const nm[2] = { "A", "B" };
     static const int ix[2] = { 4, 7 }, v6[2] = { 1, 0 };
@@ -117,8 +132,91 @@ int main(void) {
     check_str("dsy closed quic row says closed",
               "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_closed), ev));
+    check_str("dsy_line_without_via_is_unchanged",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              (capture(ev, sizeof ev, dsy_novia_learning), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: desync carries neither",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":9,\"via\":\"desync\",\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_desync), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: learning wins over retryAt",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_learning), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: retryAt",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":3,\"wins\":0,\"losses\":46,\"at\":9,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_retry), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: fallback alone",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_plain), ev));
+    check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
+              (capture(ev, sizeof ev, dsy_via_closed), ev));
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
+    check_str("check ok has timings and no why",
+              "{\"type\":\"check\",\"node\":\"A\",\"index\":4,\"ok\":true,\"handshake_ms\":120,\"first_byte_ms\":340}\n",
+              (capture(ev, sizeof ev, check_ok), ev));
+    ck_fill(&g_k, CK_CHECK_URL, "403");
+    check_str("check failed carries code then arg",
+              "{\"type\":\"check\",\"node\":\"n\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}\n",
+              (capture(ev, sizeof ev, check_code), ev));
+    check_str("check ok carries no code",
+              "{\"type\":\"check\",\"node\":\"A\",\"index\":4,\"ok\":true,\"handshake_ms\":120,\"first_byte_ms\":340}\n",
+              (capture(ev, sizeof ev, check_ok_code), ev));
+    ck_fill(&g_k, CK_TCP_REFUSED, NULL);
+    check_str("check failed without an arg has no arg key",
+              "{\"type\":\"check\",\"node\":\"n\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"the check URL answered 403, not 204\",\"code\":\"tcp_refused\"}\n",
+              (capture(ev, sizeof ev, check_code), ev));
+    check_str("check failed carries why, escapes the name and is other without a ck",
+              "{\"type\":\"check\",\"node\":\"A\\\"q\",\"index\":5,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"timed out\",\"code\":\"other\"}\n",
+              (capture(ev, sizeof ev, check_fail), ev));
+    memset(g_node, 'n', 300);
+    g_node[300] = 0;
+    memset(g_why, 'w', 300);
+    g_why[300] = 0;
+    char q63[64];
+    memset(q63, '"', 63);
+    q63[63] = 0;
+    ck_fill(&g_k, CK_TT_CONNECT_TIMEOUT, q63);
+    {
+        char big[2048];
+        capture(big, sizeof big, check_big);
+        size_t bl = strlen(big);
+        check("worst check line: one line", 1, bl > 0 && big[bl - 1] == '\n' && memchr(big, '\n', bl - 1) == NULL);
+        check("worst check line: under 1024 bytes", 1, bl > 0 && bl < 1024);
+        const char *a = strstr(big, ",\"arg\":\"");
+        char want[128] = ",\"arg\":\"";
+        for (int i = 0; i < 48; i++) strcat(want, "\\\"");
+        strcat(want, "\"}\n");
+        check_str("worst check line: the arg cut at a whole escaped quote", want, a ? a : "");
+        check("worst check line: the code before the arg", 1, strstr(big, ",\"code\":\"tt_connect_timeout\",\"arg\":") != NULL);
+    }
+    {
+        char mix[51];
+        memset(mix, '"', 48);
+        memcpy(mix + 48, "\xd1\x8f", 2);
+        mix[50] = 0;
+        ck_fill(&g_k, CK_QUIC_CLOSED, mix);
+        char big[2048], want[128] = ",\"arg\":\"";
+        capture(big, sizeof big, check_big);
+        for (int i = 0; i < 48; i++) strcat(want, "\\\"");
+        strcat(want, "\"}\n");
+        const char *a = strstr(big, ",\"arg\":");
+        check_str("an arg cut drops a whole letter, not half", want, a ? a : "");
+    }
+    {
+        char ya[63];
+        for (int i = 0; i < 31; i++) memcpy(ya + 2 * i, "\xd1\x8f", 2);
+        ya[62] = 0;
+        ck_fill(&g_k, CK_QUIC_CLOSED, ya);
+        char big[2048], want[80];
+        capture(big, sizeof big, check_big);
+        snprintf(want, sizeof want, ",\"arg\":\"%s\"}\n", ya);
+        const char *a = strstr(big, ",\"arg\":");
+        check_str("an arg of 62 bytes of ya is kept whole", want, a ? a : "");
+    }
+    check_str("check ok keeps a non-empty why",
+              "{\"type\":\"check\",\"node\":\"B\",\"index\":0,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,\"why\":\"u failed (x), 1.1.1.1 answered\"}\n",
+              (capture(ev, sizeof ev, check_note), ev));
     /* catches: a descriptor inherited from fircd's parent kept open by a tunnel for its lifetime */
     int high = dup2(0, 200);
     int many = 0;

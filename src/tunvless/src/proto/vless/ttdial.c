@@ -761,6 +761,20 @@ static const char *d_why(const void *sess, int rc) {
     return g_why;
 }
 
+static void d_ck(const struct tt_sess *s, int rc, const struct vless_node *n) {
+    struct ck k;
+    int st = rc == H2_ESTATUS && s && s->st == S_STREAM && s->s.x ? xs_status(&s->s) : 0;
+    int w = st ? xs_warn(&s->s) : 0;
+    if (rc == TT_EAUTH || st == 407) ck_fill(&k, CK_TT_AUTH, NULL);
+    else if (st == 502 && (w == 301 || w == 302)) ck_fill(&k, CK_TARGET_UNREACHABLE, NULL);
+    else if (rc == H2_ESTATUS) ck_fill_int(&k, CK_H2_STATUS, st);
+    else if (rc == TT_ETIME) ck_fill(&k, CK_TT_CONNECT_TIMEOUT, NULL);
+    else if (rc == XC_EGOAWAY) ck_fill(&k, CK_CLOSED, NULL);
+    else if (rc == TT_ELINKS) ck_fill(&k, CK_LOCAL, NULL);
+    else transport_ck(rc, n, &k);
+    ck_set(k.code, k.arg);
+}
+
 static int d_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     (void)sess;
@@ -955,6 +969,7 @@ static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t
     struct xconn *x = xconn_new_conf(&tn, -1, 0, &TT_H2);
     if (!x) {
         snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
         return TR_EIO;
     }
     uint64_t t0 = tr_mono_ms(), left = dl > t0 ? dl - t0 : 0;
@@ -974,6 +989,7 @@ static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t
         int st = xs_status(&s.s);
         rc = st == 407 ? TT_EAUTH : st ? H2_ESTATUS : xs_failed(&s.s) ? (x->rc ? x->rc : H2_ERESET) : TT_ETIME;
         snprintf(why, why_n, "%s", d_why(&s, rc));
+        d_ck(&s, rc, n);
         *ours = rc == H2_ESTATUS || rc == TT_ETIME;
     }
     uint8_t get[PROBE_REQ_CAP];
@@ -981,6 +997,7 @@ static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t
     if (!rc && !gn) {
         rc = H2_EIO;
         snprintf(why, why_n, "the check request does not fit");
+        ck_set(CK_LOCAL, NULL);
     } else if (!rc) {
         *ours = 1;
         uint64_t t1 = tr_mono_ms();
@@ -996,9 +1013,13 @@ static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t
             bn += k;
             if (!rc && !got) xs_wait(&s.s, 200);
         }
-        if (!bn) {
-            if (!rc) rc = TT_ETIME;
+        if (!bn && rc && rc != TT_ETIME) {
+            snprintf(why, why_n, "%s", d_why(&s, rc));
+            d_ck(&s, rc, n);
+        } else if (!bn) {
+            rc = TT_ETIME;
             snprintf(why, why_n, "the target sent no data through the node");
+            ck_set(CK_TARGET_NO_DATA, NULL);
         } else if (probe_verdict(tg, body, bn, why, why_n)) {
             rc = H2_EIO;
         } else {
@@ -1007,6 +1028,7 @@ static int probe_once(const struct vless_node *n, uint64_t dl, char *why, size_t
         }
     } else if (!why[0] || rc != H2_ESTATUS) {
         snprintf(why, why_n, "%s", d_strerror(rc));
+        d_ck(NULL, rc, n);
     }
     if (s.s.x) xs_close(&s.s);
     xconn_free(x);
@@ -1071,7 +1093,8 @@ int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n
                      sizeof PROBE6_TARGETS / sizeof PROBE6_TARGETS[0], &which, &ours);
 }
 
-int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n) {
+int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, size_t why_n, int *hs) {
+    if (hs) *hs = -1;
     if (why_n) why[0] = 0;
     if (v6 && !n->tt_v6) {
         snprintf(why, why_n, "the link says the node has no IPv6");
@@ -1086,10 +1109,14 @@ int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, 
     struct xconn *x = xconn_new_conf(&tn, -1, 0, &TT_H2);
     if (!x) {
         snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
         return TR_EIO;
     }
+    uint64_t t0 = tr_mono_ms();
     int rc = xconn_dial(x, timeout_s);
+    if (!rc && hs) *hs = (int)(tr_mono_ms() - t0);
     snprintf(why, why_n, "%s", rc ? d_strerror(rc) : "ok, TLS and HTTP/2 up");
+    if (rc) d_ck(NULL, rc, n);
     xconn_free(x);
     return rc;
 }

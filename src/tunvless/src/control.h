@@ -15,6 +15,8 @@ void ctl_emit_bytes(uint32_t rx, uint32_t tx);
 void ctl_emit_active(const char *const *names, const int *index, const int *v6, size_t n);
 void ctl_emit_node_down(const char *node, int index, const char *why);
 void ctl_emit_node_up(const char *node, int index);
+struct ck;
+void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck);
 void ctl_emit_nodes(int count);
 void ctl_emit_inbound(unsigned port, const char *state, const char *why);
 void ctl_emit_ibytes(unsigned port, uint32_t rx, uint32_t tx);
@@ -22,7 +24,7 @@ void ctl_emit_inbounds(long count);
 void ctl_emit_pins_full(void);
 void ctl_emit_no_node(int retry_s);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
-                  size_t keys);
+                  const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);
 
 size_t ctl_json_str(char *out, size_t cap, const char *s);

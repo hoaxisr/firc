@@ -527,6 +527,116 @@ TEST the_start_sweep_leaves_group_tables_alone(void) {
     PASS();
 }
 
+TEST dfb_apply_writes_rule_and_blackhole_and_no_default(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &u));
+    ASSERT_EQ_FMT(0x10000u, u.mark, "%#x");
+    ASSERT(u.table >= START);
+    ASSERT_FALSE(u.routed);
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWRULE, 0, u.table, 48, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWRULE, 0, u.table, 48, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_BLACKHOLE, u.table, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNREACHABLE, u.table, 20, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)0, fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_UNICAST), "%zu");
+    down(&f);
+    PASS();
+}
+
+static unsigned two_links(const char *name) {
+    return strcmp(name, "lo") == 0 ? 1u : strcmp(name, "dfb2") == 0 ? 2u : 0u;
+}
+
+TEST dfb_route_moves_the_default_and_null_removes_it(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP | IFF_POINTOPOINT));
+    firc_rtnl_set_nametoindex_for_test(two_links);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 1, RT_SCOPE_UNIVERSE, 0);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 2, RT_SCOPE_UNIVERSE, 0);
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "lo", &u));
+    ASSERT(u.routed);
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 1, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 1, AF_INET6), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "dfb2", &u));
+    ASSERT(u.routed);
+    ASSERT_STR_EQ("dfb2", u.dev);
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 2, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 2, AF_INET6), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, NULL, &u));
+    ASSERT_FALSE(u.routed);
+    ASSERT_EQ_FMT('\0', u.dev[0], "%d");
+    ASSERT_FALSE(u.route6.present);
+    ASSERT_EQ_FMT((size_t)2, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)2, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)0, count(&f, RTM_DELROUTE, RTN_BLACKHOLE, u.table, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)0, count(&f, RTM_DELRULE, 0, u.table, 48, 0, AF_INET), "%zu");
+    firc_rtnl_set_nametoindex_for_test(NULL);
+    down(&f);
+    PASS();
+}
+
+TEST dfb_and_tun_owners_get_different_fields(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    uplink(&f, FIRC_UPLINK_IFACE, "lo");
+    firc_tunnet_uplink_t tun, dfb;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_apply(f.rtnl, START, &f.t[0], &f.all, &tun));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &dfb));
+    ASSERT_EQ_FMT(0x10000u, tun.mark, "%#x");
+    ASSERT_EQ_FMT(0x20000u, dfb.mark, "%#x");
+    ASSERT(tun.table != dfb.table);
+    ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_remove(f.rtnl, &dfb));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_remove(f.rtnl, &tun));
+    uint32_t field = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_alloc_mark_field_for(f.rtnl, "g1", &field));
+    ASSERT_EQ_FMT(3u, field, "%u");
+    ASSERT_EQ(FIRC_OK, firc_rtnl_alloc_mark_field_for(f.rtnl, FIRC_MARK_DFB_OWNER "a", &field));
+    ASSERT_EQ_FMT(2u, field, "%u");
+    ASSERT_EQ(FIRC_OK, firc_rtnl_alloc_mark_field_for(f.rtnl, FIRC_MARK_TUNNEL_OWNER "a", &field));
+    ASSERT_EQ_FMT(1u, field, "%u");
+    down(&f);
+    PASS();
+}
+
+TEST remove_deletes_exactly_what_dfb_apply_wrote(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    const uint8_t gw[4] = {10, 0, 0, 1};
+    fake_rtnl_set_gateway(f.kernel, 1, gw, 4);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 1, RT_SCOPE_UNIVERSE, 0);
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "lo", &u));
+    size_t applied = fake_rtnl_messages(f.kernel, NULL, 0);
+    ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_remove(f.rtnl, &u));
+
+    fake_rtnl_msg_t m[64];
+    size_t n = fake_rtnl_messages(f.kernel, m, 64), adds = 0, dels = 0;
+    ASSERT(n <= 64);
+    for (size_t i = 0; i < applied; i++) {
+        uint16_t want = m[i].type == RTM_NEWRULE ? RTM_DELRULE : m[i].type == RTM_NEWROUTE ? RTM_DELROUTE : 0;
+        if (want == 0) { continue; }
+        adds++;
+        size_t matched = 0;
+        for (size_t j = applied; j < n; j++) {
+            if (m[j].type == want && same_key(&m[i], &m[j])) { matched++; }
+        }
+        ASSERT_EQ_FMT((size_t)1, matched, "%zu");
+    }
+    for (size_t j = applied; j < n; j++) {
+        if ((m[j].type == RTM_DELRULE || m[j].type == RTM_DELROUTE)) { dels++; }
+    }
+    ASSERT_EQ_FMT((size_t)6, adds, "%zu");
+    ASSERT_EQ_FMT(adds, dels, "%zu");
+    down(&f);
+    PASS();
+}
+
 SUITE(tunnet) {
     RUN_TEST(an_iface_uplink_writes_the_rule_the_default_and_the_blackhole);
     RUN_TEST(auto_writes_nothing);
@@ -547,6 +657,10 @@ SUITE(tunnet) {
     RUN_TEST(the_start_sweep_flushes_a_left_tunnel_table);
     RUN_TEST(the_start_sweep_flushes_a_left_v6_tunnel_table);
     RUN_TEST(the_start_sweep_leaves_group_tables_alone);
+    RUN_TEST(dfb_apply_writes_rule_and_blackhole_and_no_default);
+    RUN_TEST(dfb_route_moves_the_default_and_null_removes_it);
+    RUN_TEST(dfb_and_tun_owners_get_different_fields);
+    RUN_TEST(remove_deletes_exactly_what_dfb_apply_wrote);
 }
 
 GREATEST_MAIN_DEFS();

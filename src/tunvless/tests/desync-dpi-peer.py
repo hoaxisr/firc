@@ -25,6 +25,26 @@ def udp_main(args):
     s.bind((ip, port))
     print("READY", flush=True)
     bad, crypto, refused = {}, {}, set()
+    exempt = os.environ.get("DSY_EXEMPT", "")
+    rules = dict(r.split("=", 1) for r in os.environ.get("DSY_NAMES", "").split(",") if "=" in r)
+    probe_rule = os.environ.get("DSY_PROBE", "")
+    qhello = os.environ.get("DSY_QHELLO", "")
+    seen = {}
+
+    def qverdict(name, src, probe):
+        if src == exempt:
+            return "answer"
+        if probe_rule and probe:
+            return probe_rule
+        rule = rules.get(name)
+        if rule is None:
+            return "answer"
+        if rule in ("silent-all", "junk"):
+            return "silent" if rule == "silent-all" else "junk"
+        seen[name] = seen.get(name, 0) + 1
+        if rule.startswith("silent-first:"):
+            return "silent" if seen[name] <= int(rule.split(":", 1)[1]) else "answer"
+        return "answer"
 
     def unreach(addr, n):
         inner = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + 8 + n, 0, 0, 64, 17, 0, socket.inet_aton(addr[0]),
@@ -45,6 +65,7 @@ def udp_main(args):
             if lvl == socket.IPPROTO_IP and typ == socket.IP_TTL:
                 ttl = struct.unpack("i", val[:4])[0]
         h = hashlib.sha256(data).hexdigest()[:16]
+        print("SEEN %s %d h=%s" % (addr[0], addr[1], h), flush=True)
         o = qi.open_initial(data)
         if o is None:
             bad[addr] = t
@@ -62,9 +83,30 @@ def udp_main(args):
         n = 0
         while n in buf:
             n += 1
-        sni = qi.hello_sni(bytes(buf[i] for i in range(n)))
+        hs = bytes(buf[i] for i in range(n))
+        sni = qi.hello_sni(hs)
         if sni is None:
             continue
+        probe = len(hs) >= 38 and hs[6:38] != bytes(range(0x40, 0x60))
+        if probe:
+            print("PROBE %d tok=%d len=%d" % (addr[1], o["token_len"], len(data)), flush=True)
+        elif o["token_len"]:
+            print("TOKEN %d tok=%d src=%s" % (addr[1], o["token_len"], addr[0]), flush=True)
+        if rules or exempt or probe_rule:
+            v = qverdict(sni, addr[0], probe)
+            if v == "silent":
+                print("SILENT %d sni=%s" % (addr[1], sni), flush=True)
+                continue
+            if v == "icmp":
+                unreach(addr, len(data))
+                print("ICMP %d sni=%s" % (addr[1], sni), flush=True)
+                continue
+            if v == "junk":
+                s.sendto(("srv:%s from %s" % (sni, addr[0])).encode(), addr)
+                s.sendto(qi.server_initial(o["version"], o["dcid"], o["scid"], bytes(8), qi.server_hello_plain(),
+                                           "client in"), addr)
+                print("JUNK %d sni=%s" % (addr[1], sni), flush=True)
+                continue
         if dpi_sni is not None and sni == dpi_sni and not (addr in bad and t - bad[addr] <= 0.1):
             print("DROP %d sni=%s" % (addr[1], sni), flush=True)
             continue
@@ -78,8 +120,10 @@ def udp_main(args):
         if mode == "retry":
             reply = b"\xf0" + struct.pack(">I", qi.V1) + b"\x08" + bytes(8) + b"\x08" + bytes(8) + b"retry-token" + bytes(16)
         else:
-            reply = b"srv:" + sni.encode()
+            reply = ("srv:%s from %s" % (sni, addr[0])).encode()
         s.sendto(reply, addr)
+        if qhello and mode != "retry":
+            s.sendto(qi.server_initial(o["version"], o["dcid"], o["scid"], bytes(8), qi.server_hello_plain()), addr)
         print("ANSWER %d sni=%s" % (addr[1], sni), flush=True)
 
 
@@ -95,8 +139,129 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 
 segs = {}
+isn = {}
+pays = {}
 seg_lock = threading.Lock()
 stop = threading.Event()
+exempt = os.environ.get("DSY_EXEMPT", "")
+rules = dict(r.split("=", 1) for r in os.environ.get("DSY_NAMES", "").split(",") if "=" in r)
+seen = {}
+
+
+def covered(got, need):
+    have = bytearray(need)
+    for r, b in got:
+        for i in range(max(r, 0), min(r + len(b), need)):
+            have[i] = 1
+    return all(have)
+
+
+def alpn(hs):
+    if len(hs) < 39 or hs[0] != 1:
+        return []
+    p = 38
+    p += 1 + hs[p]
+    if p + 2 > len(hs):
+        return []
+    p += 2 + struct.unpack("!H", hs[p:p + 2])[0]
+    if p + 1 > len(hs):
+        return []
+    p += 1 + hs[p]
+    if p + 2 > len(hs):
+        return []
+    end = min(len(hs), p + 2 + struct.unpack("!H", hs[p:p + 2])[0])
+    p += 2
+    while p + 4 <= end:
+        t, ln = struct.unpack("!HH", hs[p:p + 4])
+        body = hs[p + 4:p + 4 + ln]
+        p += 4 + ln
+        if t != 0x0010 or len(body) < 2:
+            continue
+        out, q = [], 2
+        while q < len(body):
+            n = body[q]
+            out.append(body[q + 1:q + 1 + n])
+            q += 1 + n
+        return out
+    return []
+
+
+def is_probe(hs):
+    return b"h2" in alpn(hs)
+
+
+def wire_verdict(name, rule, cport, need):
+    end = time.time() + 2
+    while True:
+        with seg_lock:
+            got = list(pays.get(cport, ()))
+        if covered(got, need) or time.time() >= end:
+            break
+        time.sleep(0.01)
+    if rule == "sni-dpi":
+        return "rst" if any(name.encode() in b for _r, b in got) else "answer"
+    fake = rule.split(":", 1)[1].encode()
+    return "answer" if any(r > 100000 and fake in b for r, b in got) else "rst"
+
+
+def verdict(name, src, hs=b"", cport=0, need=0):
+    rule = rules.get(name)
+    if rule is not None and rule.startswith("fb-delay:"):
+        return "delay" if src == exempt else "answer"
+    if src == exempt:
+        return "answer"
+    if os.environ.get("DSY_PROBE") and is_probe(hs):
+        return os.environ["DSY_PROBE"]
+    if rule is None:
+        return "answer"
+    if rule == "probe-only":
+        return "answer" if is_probe(hs) else "rst"
+    if rule == "sni-dpi" or rule.startswith("fakeseq:"):
+        return wire_verdict(name, rule, cport, need)
+    if rule.startswith("wan-delay:"):
+        return "delay"
+    with seg_lock:
+        n = seen[name] = seen.get(name, 0) + 1
+    if rule == "silent-all":
+        return "silent"
+    if rule == "rst-all":
+        return "rst"
+    if rule.startswith("silent-first:"):
+        return "silent" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule.startswith("rst-then-silent:"):
+        return "rst" if n <= int(rule.split(":", 1)[1]) else "silent"
+    return "answer"
+
+
+def peek_hello(c):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import quicinit
+    c.settimeout(5)
+    end = time.time() + 5
+    while time.time() < end:
+        data = c.recv(65536, socket.MSG_PEEK)
+        if not data or data[0] != 0x16:
+            return "", b"", data or b""
+        hs, p = b"", 0
+        while p + 5 <= len(data) and data[p] == 0x16:
+            ln = struct.unpack("!H", data[p + 3:p + 5])[0]
+            hs += data[p + 5:p + 5 + ln]
+            p += 5 + ln
+        if len(hs) >= 4 and len(hs) >= 4 + int.from_bytes(hs[1:4], "big"):
+            return quicinit.hello_sni(hs) or "", hs, data
+        time.sleep(0.01)
+    return "", b"", b""
+
+
+def hello_end(data):
+    p = 0
+    while p + 5 <= len(data) and data[p] == 0x16:
+        p += 5 + struct.unpack("!H", data[p + 3:p + 5])[0]
+    return min(p, len(data))
+
+
+def peek_sni(c):
+    return peek_hello(c)[0]
 
 
 def capture():
@@ -120,9 +285,16 @@ def capture():
         if len(tcp) < doff:
             continue
         sport = struct.unpack("!H", tcp[0:2])[0]
+        seq = struct.unpack("!I", tcp[4:8])[0]
+        if tcp[13] & 0x12 == 0x02:
+            with seg_lock:
+                isn[sport] = seq
+                pays.pop(sport, None)
         if len(tcp) - doff > 0:
             with seg_lock:
                 segs[sport] = segs.get(sport, 0) + 1
+                if sport in isn:
+                    pays.setdefault(sport, []).append(((seq - isn[sport] - 1) & 0xFFFFFFFF, bytes(tcp[doff:])))
     s.close()
 
 
@@ -267,6 +439,42 @@ def rstgate(c):
     reset(c)
 
 
+def srv(c):
+    src, cport = c.getpeername()[0], c.getpeername()[1]
+    try:
+        name, hs, data = peek_hello(c)
+    except Exception:
+        name, hs, data = "", b"", b""
+    if os.environ.get("DSY_DUMP"):
+        print("HELLO %s %s" % (src, data.hex()), flush=True)
+    v = verdict(name, src, hs, cport, hello_end(data))
+    print("NAME %s from %s %s" % (name, src, v), flush=True)
+    if v == "rst":
+        reset(c)
+        return
+    if v == "silent":
+        c.settimeout(30)
+        try:
+            while c.recv(65536):
+                pass
+        except Exception:
+            pass
+        return
+    if v == "delay":
+        time.sleep(float(rules[name].split(":", 1)[1]))
+    try:
+        c.settimeout(None)
+        t = ctx.wrap_socket(c, server_side=True)
+        t.sendall(("srv:%s from %s\n" % (name, src)).encode())
+        while True:
+            d = t.recv(65536)
+            if not d:
+                break
+            t.sendall(d)
+    except Exception:
+        pass
+
+
 def handle(c, n):
     print("ACCEPT %d" % n, flush=True)
     try:
@@ -288,6 +496,8 @@ def handle(c, n):
             rstgate(c)
         elif mode == "alert":
             send_alert(c)
+        elif mode == "srv":
+            srv(c)
         elif mode == "greet":
             greet_plain(c)
         elif mode == "plain":
@@ -302,7 +512,8 @@ def handle(c, n):
 
 
 def main():
-    if mode in ("dpi", "rstcap"):
+    wire = any(r == "sni-dpi" or r.startswith("fakeseq:") for r in rules.values())
+    if mode in ("dpi", "rstcap") or (mode == "srv" and wire):
         threading.Thread(target=capture, daemon=True).start()
         time.sleep(0.2)
     fam = socket.AF_INET6 if ":" in ip else socket.AF_INET

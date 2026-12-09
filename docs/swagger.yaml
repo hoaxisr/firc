@@ -2042,6 +2042,10 @@ definitions:
         description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; tunvless<N> only, never an uplink'
         example: false
         type: boolean
+      desyncFallback:
+        description: 'Only on a desync tunnel; absent or empty for none. The id of an ordinary tunnel, or iface:<name> of a non-tunnel interface (not a firc tunnel device and not the tunnel''s own uplink), that carries the flows desync cannot open. A tunnel named here cannot be deleted while the desync tunnel names it'
+        example: v
+        type: string
       device:
         description: 'tunvless<N> with N 0..99, or opkgtun<N> with N 0..16 (the router''s limit for OpkgTun); N
           unique across both prefixes. An opkgtun<N> tunnel runs on the router''s own OpkgTun<N> interface, which
@@ -2144,8 +2148,64 @@ definitions:
         example: chained
         type: string
     type: object
+  types.TunnelNodeCheck:
+    properties:
+      ok:
+        description: 'The check passed'
+        example: true
+        type: boolean
+      handshakeMs:
+        description: 'Time to the node''s handshake; null when not measured or the check failed'
+        example: 120
+        type: integer
+        x-nullable: true
+      firstByteMs:
+        description: 'Time from the request to the first byte; null when not measured or the check failed'
+        example: 340
+        type: integer
+        x-nullable: true
+      at:
+        description: >-
+          Unix seconds of the check, as fircd received it, on the router's wall clock;
+          for ordering only, judge the age by ageS
+        example: 1765200000
+        type: integer
+      ageS:
+        description: 'Seconds since fircd received the check, on the router''s monotonic clock'
+        example: 12
+        type: integer
+      why:
+        description: 'Present when not empty: the failure, or the note of a check that passed on the built-in targets'
+        example: node refused the TCP connection (nothing listens on that port)
+        type: string
+      code:
+        description: >-
+          Present only when ok is false: why the check failed. The codes documented now are
+          other, dns, tcp_refused, tcp_unreachable, tcp_timeout, tls_timeout, tls_closed, cert_chain,
+          cert_pin, decoy, upgrade_status, upgrade_timeout, upgrade, h2_refused, h2_status, venc_keys,
+          vless_no_data, hy2_no_answer, hy2_auth, hy2_auth_timeout, quic_closed, tt_auth, tt_connect_timeout,
+          target_unreachable, target_no_data, check_url, check_url_not_http, check_url_no_tls, closed,
+          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local.
+          other means the why says it. A newer tunvless may send a code not in this list:
+          a client shows the why for a code it does not know.
+        example: tcp_refused
+        type: string
+      arg:
+        description: >-
+          Present only when ok is false and the code has one: the number, port, field
+          or phrase it names (the HTTP status, the port, pbk/sid, the peer's reason)
+        example: "403"
+        type: string
+    type: object
   types.TunnelNodeState:
     properties:
+      check:
+        allOf:
+        - $ref: '#/definitions/types.TunnelNodeCheck'
+        description: >-
+          The last check tunvless made of the node since the tunnel was turned on;
+          null when none was made (reserve nodes are rarely checked)
+        x-nullable: true
       key:
         example: 0000000a:NL-1
         type: string
@@ -2244,6 +2304,16 @@ definitions:
         description: 'The tunnel is switched on; a switch of its OpkgTun made in the router changes it'
         example: true
         type: boolean
+      fallback:
+        description: 'Desync tunnels with a desyncFallback only: target is the desyncFallback, up says the fallback carries flows now'
+        properties:
+          target:
+            example: v
+            type: string
+          up:
+            example: true
+            type: boolean
+        type: object
       groups:
         description: 'Names of the groups routed through the device'
         items:
@@ -2540,6 +2610,24 @@ definitions:
       why:
         example: ""
         type: string
+      code:
+        description: >-
+          Present only when ok is false: why the check failed. The codes documented now are
+          other, dns, tcp_refused, tcp_unreachable, tcp_timeout, tls_timeout, tls_closed, cert_chain,
+          cert_pin, decoy, upgrade_status, upgrade_timeout, upgrade, h2_refused, h2_status, venc_keys,
+          vless_no_data, hy2_no_answer, hy2_auth, hy2_auth_timeout, quic_closed, tt_auth, tt_connect_timeout,
+          target_unreachable, target_no_data, check_url, check_url_not_http, check_url_no_tls, closed,
+          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local.
+          other means the why says it. A newer tunvless may send a code not in this list:
+          a client shows the why for a code it does not know.
+        example: tcp_refused
+        type: string
+      arg:
+        description: >-
+          Present only when ok is false and the code has one: the number, port, field
+          or phrase it names (the HTTP status, the port, pbk/sid, the peer's reason)
+        example: "403"
+        type: string
     type: object
   types.TunnelProbeRes:
     properties:
@@ -2583,6 +2671,10 @@ definitions:
       key:
         example: example.org
         type: string
+      learning:
+        description: 'Only with via: the learner is trying strategies for the name now or has it queued'
+        example: false
+        type: boolean
       losses:
         example: 1
         type: integer
@@ -2591,6 +2683,17 @@ definitions:
         - tcp
         - quic
         example: tcp
+        type: string
+      retryAt:
+        description: 'Only with via: Unix seconds when the learner may try the name again after finding no strategy; 0 when it does not wait'
+        example: 0
+        type: integer
+      via:
+        description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback'
+        enum:
+        - desync
+        - fallback
+        example: desync
         type: string
       wins:
         description: '0 when no strategy has worked for the name yet'
@@ -4608,7 +4711,7 @@ paths:
       - tunnels
   /api/v1/tunnels/{id}/desync:
     get:
-      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win) after the rest; an empty list while the tunnel has no process'
+      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process'
       parameters:
       - description: 'Tunnel ID'
         in: path

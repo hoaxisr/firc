@@ -280,7 +280,14 @@ test.describe("Tunnel editor", () => {
         json: {
           nodes: [
             { key: "0000000a:A", ok: true, handshakeMs: 18, firstByteMs: 1400, why: "" },
-            { key: "0000000a:B", ok: false, handshakeMs: null, firstByteMs: null, why: "timeout" },
+            {
+              key: "0000000a:B",
+              ok: false,
+              handshakeMs: null,
+              firstByteMs: null,
+              why: "node refused the TCP connection (nothing listens on that port)",
+              code: "tcp_refused",
+            },
             { key: "0000000a:C", ok: true, handshakeMs: 113, firstByteMs: 300, why: "" },
           ],
         },
@@ -293,6 +300,9 @@ test.describe("Tunnel editor", () => {
     await expect(tunnels.nodeRows("a").nth(2).locator(".vals")).toHaveText(
       /^413 ms\s*connect 113 · reply 300 ms$/,
     );
+    await expect(tunnels.nodeRows("a").nth(1).locator(".vals")).toHaveText(
+      /^—\s*the node refused the TCP connection: nothing listens on the port$/,
+    );
     expect(daemon.probes[0]).toEqual({ id: "a" });
 
     await card.locator("button", { hasText: "By latency" }).click();
@@ -300,6 +310,185 @@ test.describe("Tunnel editor", () => {
     await tunnels.save.click();
     await expect(page.getByText("Saved")).toBeVisible();
     expect(daemon.puts[0].tunnels[0].order).toEqual(["0000000a:C", "0000000a:A", "0000000a:B"]);
+  });
+
+  test("each node shows its last automatic check, a manual check wins until a newer one", async ({
+    page,
+  }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const node = (key: string, name: string, st: string, check: unknown) => ({
+      key,
+      name,
+      source: "Provider",
+      state: st,
+      since: 0,
+      skipReason: "",
+      check,
+    });
+    const nodes = (aCheck: unknown) => [
+      node("0000000a:A", "A", "active", aCheck),
+      node("0000000a:B", "B", "reserve", {
+        ok: false,
+        handshakeMs: null,
+        firstByteMs: null,
+        at: now - 75,
+        ageS: 75,
+        why: "refused",
+      }),
+      node("0000000a:C", "C", "down", {
+        ok: true,
+        handshakeMs: 5,
+        firstByteMs: 6,
+        at: now - 10,
+        ageS: 10,
+      }),
+    ];
+    const { daemon, tunnels } = await saved(page, {}, 3);
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: nodes({ ok: true, handshakeMs: 18, firstByteMs: 1400, at: now - 10800, ageS: 150 }),
+      }),
+    ];
+    const vals = (i: number) => tunnels.nodeRows("a").nth(i).locator(".vals");
+    await expect(vals(0)).toHaveText(/^1418 ms\s*checked 2 min ago$/);
+    await expect(vals(1)).toHaveText(/^—\s*refused\s*checked 1 min ago$/);
+    await expect(vals(2)).toHaveText("");
+    await vals(1).getByText("—").hover();
+    await expect(page.locator("#global-tooltip")).toContainText("refused");
+
+    daemon.probeAnswer = (_body, route) =>
+      route.fulfill({
+        json: {
+          nodes: [{ key: "0000000a:A", ok: true, handshakeMs: 50, firstByteMs: 60, why: "" }],
+        },
+      });
+    await tunnels.card("a").locator("button", { hasText: "Check nodes" }).click();
+    await expect(vals(0)).toHaveText(/^110 ms\s*connect 50 · reply 60 ms$/);
+    await page.waitForTimeout(2500);
+    await expect(vals(0)).toHaveText(/^110 ms\s*connect 50 · reply 60 ms$/);
+
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: nodes({ ok: true, handshakeMs: 30, firstByteMs: 70, at: now - 10790, ageS: 3 }),
+      }),
+    ];
+    await expect(vals(0)).toHaveText(/^100 ms\s*checked 3 s ago$/);
+  });
+
+  test("in Russian a failed check shows its reason, a down node its reason and age", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    const now = Math.floor(Date.now() / 1000);
+    const fail = (ageS: number, why: string, code: string, arg: string) => ({
+      ok: false,
+      handshakeMs: null,
+      firstByteMs: null,
+      at: now - ageS,
+      ageS,
+      why,
+      code,
+      arg,
+    });
+    const node = (key: string, name: string, st: string, check: unknown) => ({
+      key,
+      name,
+      source: "Provider",
+      state: st,
+      since: 0,
+      skipReason: "",
+      check,
+    });
+    const tunnels = new TunnelsPage(page);
+    await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK] })],
+      states: [
+        state("a", "tunvless0", {
+          nodes: [
+            node("0000000a:A", "A", "active", null),
+            node(
+              "0000000a:B",
+              "B",
+              "reserve",
+              fail(75, "the check URL answered 403, not 204", "check_url", "403"),
+            ),
+            node(
+              "0000000a:C",
+              "C",
+              "down",
+              fail(
+                10,
+                "the check passes but connections do not open (4 failed connects in a row)",
+                "unproven",
+                "4",
+              ),
+            ),
+          ],
+        }),
+      ],
+    });
+    await page.goto("/");
+    await tunnels.tab("Туннели").click();
+    await tunnels.card("a").getByRole("button", { name: "Развернуть", exact: true }).click();
+    await expect(tunnels.nodeRows("a")).toHaveCount(3);
+    const vals = (i: number) => tunnels.nodeRows("a").nth(i).locator(".vals");
+    await expect(vals(1)).toContainText("проверочный адрес ответил 403, а не 204");
+    await expect(vals(1)).toContainText(/^—/);
+    await expect(vals(2)).toHaveText(
+      /^проверка проходит, но соединения не открываются \(4 подряд\)\s*проверен 10 с назад$/,
+    );
+    const reason = vals(2).locator(".why");
+    await expect(reason).toBeVisible();
+    expect(
+      await reason.evaluate(
+        (el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1,
+      ),
+    ).toBe(true);
+    await vals(1).getByText("проверочный адрес ответил 403, а не 204").hover();
+    await expect(page.locator("#global-tooltip")).toContainText(
+      "the check URL answered 403, not 204",
+    );
+  });
+
+  test("a check without a reply time shows connect, one without times shows ok", async ({
+    page,
+  }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const { daemon, tunnels } = await saved(page, {}, 3);
+    daemon.states = [
+      state("a", "tunvless0", {
+        nodes: [
+          {
+            key: "0000000a:A",
+            name: "A",
+            source: "Provider",
+            state: "active",
+            since: 0,
+            check: { ok: true, handshakeMs: 230, firstByteMs: null, at: now - 5, ageS: 5 },
+          },
+          {
+            key: "0000000a:B",
+            name: "B",
+            source: "Provider",
+            state: "reserve",
+            since: 0,
+            check: { ok: true, handshakeMs: null, firstByteMs: null, at: now + 7200, ageS: 5 },
+          },
+          {
+            key: "0000000a:C",
+            name: "C",
+            source: "Provider",
+            state: "reserve",
+            since: 0,
+            check: null,
+          },
+        ],
+      }),
+    ];
+    const vals = (i: number) => tunnels.nodeRows("a").nth(i).locator(".vals");
+    await expect(vals(0)).toHaveText(/^connect 230 ms\s*checked 5 s ago$/);
+    await expect(vals(1)).toHaveText(/^ok\s*checked 5 s ago$/);
+    await expect(vals(2)).toHaveText("");
   });
 
   // Catches a running check with no count on its button or no latency until it ends.

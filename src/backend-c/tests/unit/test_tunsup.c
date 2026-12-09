@@ -63,6 +63,12 @@ typedef struct rec {
     const firc_tunnels_t *next2;
     int down_pos[16];
     int n_down;
+    int check_pos[8];
+    bool check_ok[8];
+    int check_hs[8];
+    int check_ttfb[8];
+    char check_why[8][160];
+    int n_check;
     int act_pos[8];
     size_t n_act;
     firc_err_t cmd_rc;
@@ -262,6 +268,14 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
         if (ev->kind == FIRC_TEV_NODE_DOWN && r->n_down < 16) {
             r->down_pos[r->n_down++] = ev->pos;
         }
+        if (ev->kind == FIRC_TEV_CHECK && r->n_check < 8) {
+            r->check_pos[r->n_check] = ev->pos;
+            r->check_ok[r->n_check] = ev->check_ok;
+            r->check_hs[r->n_check] = ev->hs_ms;
+            r->check_ttfb[r->n_check] = ev->ttfb_ms;
+            snprintf(r->check_why[r->n_check], sizeof r->check_why[0], "%s", ev->why);
+            r->n_check++;
+        }
         if (ev->kind == FIRC_TEV_MAP && r->n_map < 8) {
             r->map_count[r->n_map] = ev->count;
             r->map_expect[r->n_map] = ev->expect;
@@ -308,14 +322,14 @@ static void apply_cb(firc_loop_t *loop, void *ud)
     (void)loop;
     rec_t *r = ud;
     r->seq_before = firc_tunsup_start_seq(r->s);
-    r->apply_rc = firc_tunsup_apply(r->s, r->next, r->next_marks);
+    r->apply_rc = firc_tunsup_apply(r->s, r->next, r->next_marks, NULL);
 }
 
 static void apply2_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
     rec_t *r = ud;
-    r->apply_rc = firc_tunsup_apply(r->s, r->next2, NULL);
+    r->apply_rc = firc_tunsup_apply(r->s, r->next2, NULL, NULL);
     r->started_after = firc_tunsup_started(r->s, "a");
 }
 
@@ -491,7 +505,7 @@ TEST ok_child_up_links_on_stdin(void)
     static rec_t r;
     rec_open(&r);
     ASSERT(r.s != NULL);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 1000);
     firc_tun_state_t st = state_of(r.s, "a");
     ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
@@ -524,7 +538,7 @@ TEST argv_failback_only_when_on(void)
     uint32_t fm[] = {0x1a};
     static rec_t fr;
     rec_open(&fr);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(fr.s, &fset, fm));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(fr.s, &fset, fm, NULL));
     run_ms(&fr, 700);
     char fb[512];
     read_file(g_argv, fb, sizeof fb);
@@ -555,7 +569,7 @@ TEST argv_full_and_no_link(void)
     uint32_t marks[] = {0x1a};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -587,7 +601,7 @@ TEST argv_with_every_option_set(void)
     rec_open(&r);
     const uint8_t pool[4] = {198, 18, 0, 0};
     firc_tunsup_set_tcp_pool(r.s, pool, 15);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -612,7 +626,7 @@ TEST argv_minimal_without_options(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -636,7 +650,7 @@ static void url_cb(firc_loop_t *loop, void *ud)
     (void)loop;
     url_at_t *u = ud;
     if (u->next != NULL) {
-        u->r->apply_rc = firc_tunsup_apply(u->r->s, u->next, NULL);
+        u->r->apply_rc = firc_tunsup_apply(u->r->s, u->next, NULL, NULL);
     }
     firc_tunsup_set_check_url(u->r->s, u->url);
 }
@@ -651,7 +665,7 @@ TEST a_nodes_tunnel_is_spawned_with_the_check_url(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_check_url(r.s, "http://check.test/gen_204");
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -675,7 +689,7 @@ TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_check_url(r.s, "http://check.test/gen_204");
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -701,7 +715,7 @@ TEST a_new_check_url_restarts_each_nodes_child_once(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_check_url(r.s, "http://one.test/gen_204");
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     url_at_t u1 = {&r, "http://two.test/gen_204", NULL};
     url_at_t u2 = {&r, "http://two.test/gen_204", NULL};
     firc_loop_add_timer(r.loop, 500, 0, url_cb, &u1, NULL);
@@ -730,7 +744,7 @@ TEST a_new_check_url_reaches_the_restarted_child(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     url_at_t u = {&r, "https://new.test/", NULL};
     firc_loop_add_timer(r.loop, 500, 0, url_cb, &u, NULL);
     firc_loop_add_timer(r.loop, 1300, 0, snap_cb, &r, NULL);
@@ -756,7 +770,7 @@ TEST a_disabled_or_backing_off_tunnel_is_not_spawned_by_a_new_check_url(void)
     firc_tunnels_t set = {.t = t, .n = 2};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_backoffs(&r, 1, 2000);
     ASSERT_EQ(1, r.n_backoffs);
     url_at_t u = {&r, "http://two.test/gen_204", NULL};
@@ -785,7 +799,7 @@ TEST a_terminating_child_respawns_once_with_the_new_check_url(void)
     firc_tunnels_t set2 = {.t = &t2, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     url_at_t u = {&r, "http://two.test/gen_204", &set2};
     firc_loop_add_timer(r.loop, 500, 0, url_cb, &u, NULL);
     firc_loop_add_timer(r.loop, 1500, 0, snap_cb, &r, NULL);
@@ -813,7 +827,7 @@ TEST a_desync_tunnel_is_spawned_with_its_memory_file(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -836,7 +850,7 @@ TEST a_desync_tunnel_takes_no_node_settings(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     t.active = 3;
     snprintf(t.by, sizeof t.by, "site");
@@ -847,7 +861,7 @@ TEST a_desync_tunnel_takes_no_node_settings(void)
     t.insecure = true;
     snprintf(t.ca, sizeof t.ca, "/tmp/ca.pem");
     snprintf(t.fingerprint, sizeof t.fingerprint, "firefox");
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[1024];
     read_file(g_starts, buf, sizeof buf);
@@ -858,7 +872,7 @@ TEST a_desync_tunnel_takes_no_node_settings(void)
            strstr(buf, "--insecure") == NULL && strstr(buf, "--ca") == NULL && strstr(buf, "--fp") == NULL);
     t.uplink = FIRC_UPLINK_IFACE;
     snprintf(t.uplink_ref, sizeof t.uplink_ref, "lo");
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     read_file(g_starts, buf, sizeof buf);
     ASSERT_EQ(2, count_starts(buf, "tunvless4"));
@@ -881,7 +895,7 @@ TEST a_desync_tunnel_with_a_mark_carries_it(void)
     uint32_t marks[] = {0x1a};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -902,7 +916,7 @@ TEST a_desync_tunnel_with_no_mark_has_no_m_option(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -928,7 +942,7 @@ TEST a_desync_memory_path_too_long_is_not_spawned(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 500);
     ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "d").status);
     ASSERT_EQ(-1, access(g_starts, F_OK));
@@ -949,7 +963,7 @@ TEST a_nodes_tunnel_argv_has_no_desync_option(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -971,7 +985,7 @@ TEST a_desync_child_is_up_on_ready_and_stays_up(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 600);
     ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
     run_ms(&r, 1500);
@@ -992,7 +1006,7 @@ TEST a_nodes_child_is_not_up_on_ready_alone(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 600);
     ASSERT(state_of(r.s, "a").status != FIRC_TUN_ST_UP);
     rec_close(&r);
@@ -1015,7 +1029,7 @@ TEST a_kernel_tcp_tunnel_is_spawned_with_its_port_and_pool(void)
     rec_open(&r);
     const uint8_t pool[4] = {198, 18, 0, 0};
     firc_tunsup_set_tcp_pool(r.s, pool, 15);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -1040,7 +1054,7 @@ TEST a_kernel_tcp_tunnel_without_a_pool_gets_only_its_port(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
@@ -1065,12 +1079,12 @@ TEST stderr_logged_by_level_without_links(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
     rec_close(&r);
     setenv("FAKE_MODE", "badconf", 1);
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
     rec_close(&r);
     log_done();
@@ -1095,7 +1109,7 @@ TEST crash_restarts_with_growing_backoff(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 4000);
     char buf[256];
     read_file(g_starts, buf, sizeof buf);
@@ -1141,7 +1155,7 @@ TEST twenty_restarts_leave_one_warning(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 1);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     char buf[4096];
     for (int i = 0; i < 100; i++) {
         run_ms(&r, 50);
@@ -1168,7 +1182,7 @@ TEST backoff_doubles_up_to_sixty(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 10);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_backoffs(&r, 8, 10000);
     ASSERT(r.n_backoffs >= 8);
     const int want[] = {3, 6, 12, 24, 48, 60, 60, 60};
@@ -1193,7 +1207,7 @@ TEST backoff_resets_after_stable_run(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 10);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_backoffs(&r, 3, 10000);
     unsetenv("FAKE_RESET");
     ASSERT(r.n_backoffs >= 3);
@@ -1218,7 +1232,7 @@ TEST badconf_not_restarted(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 10);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 1000);
     char buf[256];
     read_file(g_starts, buf, sizeof buf);
@@ -1243,7 +1257,7 @@ TEST flood_line_dropped_loop_responsive(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     firc_loop_add_timer(r.loop, 10, 10, tick_cb, &r, NULL);
     run_ms(&r, 1000);
     ASSERT(r.ticks >= 50);
@@ -1268,7 +1282,7 @@ TEST noread_child_never_blocks_loop(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     firc_loop_add_timer(r.loop, 10, 10, tick_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 1000, 0, stop_sup_cb, &r, NULL);
     firc_loop_run(r.loop);
@@ -1292,7 +1306,7 @@ TEST closed_stdin_counts_as_failed_start(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 1000);
     char buf[256];
     read_file(g_starts, buf, sizeof buf);
@@ -1319,7 +1333,7 @@ TEST stop_kills_child_ignoring_term(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 500);
     int64_t t0 = now_ms();
     firc_tunsup_stop(r.s, 300);
@@ -1346,7 +1360,7 @@ TEST apply_unchanged_keeps_child(void)
     firc_tunnels_t set2 = {.t = &t2, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     firc_loop_add_timer(r.loop, 500, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 1000, 0, snap_cb, &r, NULL);
@@ -1377,7 +1391,7 @@ TEST apply_changed_restarts_only_that(void)
     firc_tunnels_t set2 = {.t = t2, .n = 2};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     firc_loop_add_timer(r.loop, 500, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 1500, 0, snap_cb, &r, NULL);
@@ -1410,7 +1424,7 @@ TEST apply_disabled_and_absent_stopped(void)
     firc_tunnels_t set2 = {.t = &t2, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     firc_loop_add_timer(r.loop, 500, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 1000, 0, snap_cb, &r, NULL);
@@ -1433,7 +1447,7 @@ static void disable_cb(firc_loop_t *loop, void *ud)
     (void)loop;
     rec_t *r = ud;
     r->seen[0] = state_of(r->s, "a").status;
-    r->apply_rc = firc_tunsup_apply(r->s, r->off, NULL);
+    r->apply_rc = firc_tunsup_apply(r->s, r->off, NULL, NULL);
     r->seen[1] = state_of(r->s, "a").status;
 }
 
@@ -1459,7 +1473,7 @@ TEST bad_config_waits_for_a_changed_apply(void)
     firc_tunnels_t set_on = {.t = &on, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.off = &set_off;
     r.next = &set_on;
     firc_loop_add_timer(r.loop, 400, 0, disable_cb, &r, NULL);
@@ -1494,7 +1508,7 @@ TEST uplink_tunnel_started_after_its_uplink(void)
     firc_tunnels_t set = {.t = t, .n = 3};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     ASSERT_EQ(3, r.n_starting);
     ASSERT_STR_EQ("tunvless2", r.starting[0]);
     ASSERT_STR_EQ("tunvless0", r.starting[1]);
@@ -1628,7 +1642,7 @@ TEST child_inherits_no_helper_pipe(void)
     rec_open(&r);
     open_fds(during);
     ASSERT(fresh_pipes(before, during) > 0);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
     pthread_join(th, NULL);
     setenv("PATH", g_path, 1);
@@ -1658,7 +1672,7 @@ TEST each_tag_is_relayed_at_its_level_without_it(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 500);
     rec_close(&r);
     firc_log_set_output_floor(FIRC_LOG_DEBUG);
@@ -1692,7 +1706,7 @@ TEST empty_dev_or_node_ignored_once_logged(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 500);
     firc_tun_state_t st = state_of(r.s, "a");
     ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
@@ -1721,7 +1735,7 @@ TEST oversize_lines_warned_per_stream(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 500);
     rec_close(&r);
     log_done();
@@ -1750,7 +1764,7 @@ TEST device_swap_waits_for_the_old_holder(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 100);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     firc_loop_add_timer(r.loop, 400, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 750, 0, snap_cb, &r, NULL);
@@ -1789,7 +1803,7 @@ TEST a_swap_across_stems_waits_for_the_old_child(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 100);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     firc_loop_add_timer(r.loop, 400, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 750, 0, snap_cb, &r, NULL);
@@ -1813,7 +1827,7 @@ static void apply_again_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
     rec_t *r = ud;
-    r->apply_rc = firc_tunsup_apply(r->s, r->off, NULL);
+    r->apply_rc = firc_tunsup_apply(r->s, r->off, NULL, NULL);
 }
 
 TEST repeated_apply_keeps_the_kill_deadline(void)
@@ -1833,7 +1847,7 @@ TEST repeated_apply_keeps_the_kill_deadline(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 100);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     r.next = &set2;
     r.off = &set3;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
@@ -1887,7 +1901,7 @@ TEST reap_hook_names_each_child_once_reaped(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_on_reap(r.s, on_reap_rec, NULL);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &both, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &both, NULL, NULL));
     r.next = &only_b;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     run_ms(&r, 1000);
@@ -1940,7 +1954,7 @@ TEST a_node_change_goes_down_the_open_stdin_without_a_restart(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 1300, 0, snap_cb, &r, NULL);
@@ -1972,7 +1986,7 @@ TEST an_unanswered_node_list_restarts_the_child(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 700, 0, snap_cb, &r, NULL);
@@ -2007,7 +2021,7 @@ TEST the_ack_clock_starts_once_the_child_is_ready(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 100, 0, apply_cb, &r, NULL);
     run_ms(&r, 1700);
@@ -2032,7 +2046,7 @@ TEST a_child_that_closed_stdin_is_restarted_for_new_nodes(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     run_ms(&r, 300);
     double c0 = cpu_s();
     run_ms(&r, 500);
@@ -2062,7 +2076,7 @@ TEST a_full_pin_table_restarts_the_child_once(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     run_ms(&r, 1200);
     char buf[512];
     read_file(g_starts, buf, sizeof buf);
@@ -2074,6 +2088,39 @@ TEST a_full_pin_table_restarts_the_child_once(void)
     char log[4096];
     read_file(g_log, log, sizeof log);
     ASSERT_EQ(1, count_of(log, "WRN tunvless0: pin table full, restarting\n"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST check_events_before_ready_reach_the_list_positions(void)
+{
+    env_setup("early");
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"check\",\"node\":\"y\",\"index\":1,\"ok\":true,\"handshake_ms\":11,\"first_byte_ms\":22}\n"
+           "{\"type\":\"check\",\"node\":\"x\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"refused\"}\n"
+           "{\"type\":\"check\",\"node\":\"q\",\"index\":9,\"ok\":true}\n"
+           "{\"type\":\"check\",\"node\":\"\",\"index\":0,\"ok\":true}",
+           1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(3, r.n_check);
+    ASSERT_EQ(2, r.check_pos[0]);
+    ASSERT(r.check_ok[0]);
+    ASSERT_EQ(11, r.check_hs[0]);
+    ASSERT_EQ(22, r.check_ttfb[0]);
+    ASSERT_EQ(0, r.check_pos[1]);
+    ASSERT_FALSE(r.check_ok[1]);
+    ASSERT_EQ(-1, r.check_hs[1]);
+    ASSERT_STR_EQ("refused", r.check_why[1]);
+    ASSERT_EQ(-1, r.check_pos[2]);
+    ASSERT_EQ(1, r.n_ready);
+    rec_close(&r);
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -2098,7 +2145,7 @@ TEST indexes_name_positions_in_the_list_last_sent(void)
     two_lists(l1, 3, l2, 3);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 400, 0, apply_cb, &r, NULL);
     run_ms(&r, 900);
@@ -2127,7 +2174,7 @@ TEST an_empty_active_list_means_no_live_node(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     run_ms(&r, 600);
     firc_tun_state_t st = state_of(r.s, "a");
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, st.status);
@@ -2158,7 +2205,7 @@ TEST a_node_table_past_its_cap_restarts_instead(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     run_until_starts(&r, 2, 10000);
@@ -2188,7 +2235,7 @@ static int dead_nodes_run(int before, char **now, size_t n_now, char *log, size_
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    int rc = firc_tunsup_apply(r.s, &g_set1, NULL);
+    int rc = firc_tunsup_apply(r.s, &g_set1, NULL, NULL);
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     run_ms(&r, 1500);
@@ -2257,7 +2304,7 @@ TEST the_index_map_starts_again_with_each_child(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
     run_ms(&r, 1400);
@@ -2288,7 +2335,7 @@ TEST a_short_ack_stops_trusting_node_numbers(void)
     static firc_tunnels_t set3 = {.t = &t3, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     r.next2 = &set3;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
@@ -2327,7 +2374,7 @@ TEST a_terminating_child_has_no_ack_clock(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     r.next = &g_set2;
     r.next2 = &set3;
     firc_loop_add_timer(r.loop, 300, 0, apply_cb, &r, NULL);
@@ -2401,7 +2448,7 @@ TEST a_command_to_an_idle_child_is_written_before_the_loop_turns(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, command_now_cb, &r, NULL);
     run_ms(&r, 50);
@@ -2453,7 +2500,7 @@ TEST a_partial_write_keeps_the_tail_in_order(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, partial_cb, &r, NULL);
     run_ms(&r, 50);
@@ -2499,7 +2546,7 @@ TEST map_acks_do_not_consume_nodes_acks(void)
     two_lists(l1, 1, l2, 2);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     r.next = &g_set2;
     firc_loop_add_timer(r.loop, 10, 0, map_then_nodes_cb, &r, NULL);
@@ -2547,7 +2594,7 @@ TEST a_short_map_ack_is_flagged_as_drift(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, short_map_cb, &r, NULL);
     run_ms(&r, 1200);
@@ -2584,7 +2631,7 @@ TEST an_unanswered_map_restarts_the_child_after_10_s(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 50);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, one_map_cb, &r, NULL);
     run_ms(&r, 350);
@@ -2631,7 +2678,7 @@ TEST inbounds_command_reaches_the_child(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
     run_ms(&r, 300);
@@ -2662,7 +2709,7 @@ TEST wake_command_is_the_verb_the_links_and_the_empty_line(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_then_wake_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 200, 0, inbounds_cb, &r, NULL);
@@ -2698,7 +2745,7 @@ TEST an_empty_inbounds_command_is_the_verb_and_the_empty_line(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_empty_cb, &r, NULL);
     run_ms(&r, 300);
@@ -2726,7 +2773,7 @@ TEST an_inbounds_ack_count_mismatch_is_warned_once(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 150, 0, inbounds_cb, &r, NULL);
@@ -2758,7 +2805,7 @@ TEST a_restarted_child_s_inbounds_mismatch_is_warned_again(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
     run_ms(&r, 300);
@@ -2807,9 +2854,9 @@ TEST an_address_held_elsewhere_stops_the_spawn(void)
     firc_tunnels_t set2 = {.t = &t2, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     run_ms(&r, 300);
     char buf[256];
     read_file(g_starts, buf, sizeof buf);
@@ -2839,7 +2886,7 @@ TEST a_restart_request_rechecks_bad_config(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 200);
     ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "a").status);
     firc_tun_addr_set_ifaddrs_for_test(freed, 1);
@@ -2884,7 +2931,7 @@ TEST a_v6_holder_is_named_by_its_v6(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "a").status);
     rec_close(&r);
@@ -2912,9 +2959,9 @@ TEST an_unreadable_address_list_warns_once_and_starts(void)
     firc_tunnels_t set2 = {.t = &t2, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     run_ms(&r, 1200);
     char buf[256];
     read_file(g_starts, buf, sizeof buf);
@@ -2939,7 +2986,7 @@ TEST an_inbounds_ack_count_mismatch_stops_trusting_node_numbers(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_cb, &r, NULL);
     run_ms(&r, 200);
@@ -2981,7 +3028,7 @@ TEST an_inbound_link_takes_a_node_number(void)
     two_lists(l1, 1, l2, 2);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_extra_cb, &r, NULL);
     run_ms(&r, 200);
@@ -3023,7 +3070,7 @@ TEST a_full_node_index_from_inbounds_is_warned_once(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_many_cb, &r, NULL);
     firc_loop_add_timer(r.loop, 300, 0, inbounds_many_cb, &r, NULL);
@@ -3056,7 +3103,7 @@ TEST a_null_inbounds_text_is_the_empty_command(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, inbounds_null_cb, &r, NULL);
     run_ms(&r, 300);
@@ -3086,7 +3133,7 @@ TEST inbounds_before_ready_is_refused(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     firc_loop_add_timer(r.loop, 100, 0, inbounds_early_cb, &r, NULL);
     run_ms(&r, 200);
     ASSERT_EQ(FIRC_ERR_STATE, r.cmd_rc);
@@ -3115,7 +3162,7 @@ TEST a_command_before_ready_is_refused(void)
     two_lists(l1, 1, l1, 1);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
     firc_loop_add_timer(r.loop, 100, 0, early_cb, &r, NULL);
     run_ms(&r, 200);
     ASSERT_FALSE(r.in_turn);
@@ -3179,7 +3226,7 @@ TEST the_gate_holds_a_first_spawn(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(0, starts_of("tunvless3"));
     ASSERT_EQ(1, g_gate.calls);
@@ -3208,7 +3255,7 @@ TEST the_gate_holds_a_backoff_restart(void)
     firc_tunsup_set_second_ms_for_test(r.s, 100);
     gate_up(&r);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_backoffs(&r, 1, 2000);
     ASSERT_EQ(1, starts_of("tunvless0"));
     g_gate.answer = FIRC_TUN_GATE_WAIT;
@@ -3236,11 +3283,11 @@ TEST the_gate_holds_a_reconfigure_restart(void)
     rec_open(&r);
     gate_up(&r);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(1, starts_of("tunvless0"));
     g_gate.answer = FIRC_TUN_GATE_WAIT;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     run_ms(&r, 600);
     ASSERT_EQ(1, starts_of("tunvless0"));
     ASSERT_EQ(2, g_gate.calls);
@@ -3267,10 +3314,10 @@ TEST the_gate_holds_a_deferred_holder_s_successor(void)
     firc_tunsup_set_second_ms_for_test(r.s, 100);
     gate_up(&r);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(1, starts_of("tunvless1"));
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     ASSERT_EQ(1, g_gate.calls);
     g_gate.answer = FIRC_TUN_GATE_WAIT;
     run_ms(&r, 1200);
@@ -3299,11 +3346,11 @@ TEST the_gate_holds_an_edit_of_a_tunnel_without_a_child(void)
     rec_open(&r);
     gate_up(&r);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_backoffs(&r, 1, 2000);
     ASSERT_EQ(FIRC_TUN_ST_BACKOFF, state_of(r.s, "a").status);
     g_gate.answer = FIRC_TUN_GATE_WAIT;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(1, starts_of("tunvless0"));
     ASSERT_EQ(2, g_gate.calls);
@@ -3325,7 +3372,7 @@ TEST the_gate_holds_a_restart_request_without_a_child(void)
     rec_open(&r);
     gate_up(&r);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 400);
     ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "a").status);
     g_gate.answer = FIRC_TUN_GATE_WAIT;
@@ -3353,9 +3400,9 @@ TEST an_open_after_a_disable_spawns_nothing(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     uint32_t gen = g_gate.gen;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set_off, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set_off, NULL, NULL));
     firc_tunsup_gate_open(r.s, "a", gen);
     run_ms(&r, 300);
     ASSERT_EQ(0, starts_of("tunvless0"));
@@ -3380,9 +3427,9 @@ TEST an_open_after_an_edit_spawns_nothing(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     uint32_t old = g_gate.gen;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     uint32_t now = g_gate.gen;
     ASSERT_EQ(2, g_gate.calls);
     ASSERT(now != old);
@@ -3411,7 +3458,7 @@ TEST an_open_after_a_stop_spawns_nothing(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     uint32_t gen = g_gate.gen;
     firc_tunsup_stop(r.s, 1000);
     firc_tunsup_gate_open(r.s, "a", gen);
@@ -3434,7 +3481,7 @@ TEST an_open_after_a_restart_already_spawned_spawns_nothing(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     uint32_t gen = g_gate.gen;
     g_gate.answer = FIRC_TUN_GATE_GO;
     ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "a"));
@@ -3462,7 +3509,7 @@ TEST an_open_bypasses_the_gate_once(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     ASSERT_EQ(1, g_gate.calls);
     firc_tunsup_gate_open(r.s, "a", g_gate.gen);
     run_ms(&r, 300);
@@ -3489,10 +3536,10 @@ TEST an_open_for_a_retired_slot_spawns_nothing_in_its_successor(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     uint32_t old = g_gate.gen;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &none, NULL));
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &none, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
     ASSERT_EQ(2, g_gate.calls);
     firc_tunsup_gate_open(r.s, "a", old);
     run_ms(&r, 300);
@@ -3519,11 +3566,11 @@ TEST a_deferred_open_drops_the_router_wait(void)
     static rec_t r;
     rec_open(&r);
     gate_up(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &only_b, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &only_b, NULL, NULL));
     uint32_t gen = g_gate.gen;
     ASSERT_STR_EQ("waiting for the router", state_of(r.s, "b").why);
     g_gate.answer = FIRC_TUN_GATE_GO;
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &both, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &both, NULL, NULL));
     run_ms(&r, 300);
     ASSERT_EQ(1, starts_of("tunvless1"));
     firc_tunsup_gate_open(r.s, "b", gen);
@@ -3561,7 +3608,7 @@ static firc_err_t links_open(rec_t *r, char **links, size_t n, int active, int s
     g_abc_set.n = 1;
     rec_open(r);
     firc_tunsup_set_second_ms_for_test(r->s, second_ms);
-    return firc_tunsup_apply(r->s, &g_abc_set, NULL);
+    return firc_tunsup_apply(r->s, &g_abc_set, NULL, NULL);
 }
 
 static firc_err_t abc_open(rec_t *r, int active, int second_ms)
@@ -4283,7 +4330,7 @@ TEST two_starved_tunnels_are_both_restarted(void)
     firc_tunnels_t set = {.t = t, .n = 2};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_both_starved(&r, 1, 3000);
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "a").status);
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "b").status);
@@ -4310,7 +4357,7 @@ TEST a_retired_starved_tunnel_is_not_restarted(void)
     run_until_starved_on_start(&r, 1, 3000);
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "a").status);
     firc_tunnels_t none = {.t = NULL, .n = 0};
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &none, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &none, NULL, NULL));
     run_ms(&r, 100);
     char buf[512];
     read_file(g_starts, buf, sizeof buf);
@@ -4439,13 +4486,13 @@ static firc_err_t ab_open(rec_t *r, int second_ms)
     firc_tunnels_t one = {.t = g_ab_t, .n = 1};
     rec_open(r);
     firc_tunsup_set_second_ms_for_test(r->s, second_ms);
-    return firc_tunsup_apply(r->s, &one, NULL);
+    return firc_tunsup_apply(r->s, &one, NULL, NULL);
 }
 
 static firc_err_t ab_add_b(rec_t *r)
 {
     firc_tunnels_t two = {.t = g_ab_t, .n = 2};
-    return firc_tunsup_apply(r->s, &two, NULL);
+    return firc_tunsup_apply(r->s, &two, NULL, NULL);
 }
 
 TEST one_change_does_not_keep_two_dead_tunnels_restarting(void)
@@ -4807,7 +4854,7 @@ TEST snapshot_keeps_last_32(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 32, "k32.example", 3000);
     static firc_dsy_entry_t e[40];
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
@@ -4850,7 +4897,7 @@ TEST snapshot_update_moves_the_key_to_the_end(void)
     desync_one(&t0, &set0);
     static rec_t r0;
     rec_open(&r0);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r0.s, &set0, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r0.s, &set0, NULL, NULL));
     run_until_dsy(&r0, 2, "k0.example", 3000);
     firc_dsy_entry_t two[4];
     ASSERT_EQ(2, firc_tunsup_desync_snapshot(r0.s, "a", two, 4, DSY_NOW));
@@ -4877,7 +4924,7 @@ TEST snapshot_update_moves_the_key_to_the_end(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 32, "k32.example", 3000);
     static firc_dsy_entry_t e[40];
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
@@ -4914,7 +4961,7 @@ TEST dsy_table_keeps_tcp_and_quic_rows(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 3, "k0.example", 3000);
     firc_dsy_entry_t e[4];
     ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
@@ -4940,6 +4987,102 @@ TEST dsy_table_keeps_tcp_and_quic_rows(void)
     PASS();
 }
 
+TEST a_fallback_row_is_never_none(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":0,\"wins\":3,\"losses\":0,\"at\":50,\"via\":\"desync\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":100,\"via\":\"fallback\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":200,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":5,\"wins\":1,\"losses\":0,\"at\":300,\"keys\":4}");
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t0;
+    firc_tunnels_t set0;
+    desync_one(&t0, &set0);
+    static rec_t r0;
+    rec_open(&r0);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r0.s, &set0, NULL, NULL));
+    run_until_dsy(&r0, 4, "c.example", 3000);
+    firc_dsy_entry_t four[4];
+    ASSERT_EQ(4, firc_tunsup_desync_snapshot(r0.s, "a", four, 4, DSY_NOW));
+    ASSERT_STR_EQ("c.example", four[0].key);
+    ASSERT_STR_EQ("b.example", four[1].key);
+    ASSERT_STR_EQ("a.example", four[2].key);
+    ASSERT_STR_EQ("d.example", four[3].key);
+    rec_close(&r0);
+    ASSERT(no_children());
+    env_teardown();
+
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    for (int i = 0; i < 32; i++) {
+        dsy_line(i, 1, 1, 0, 100);
+    }
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"none.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":150,\"keys\":99}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"fb.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":200,\"via\":\"fallback\",\"keys\":99}");
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 32, "fb.example", 3000);
+    static firc_dsy_entry_t e[40];
+    ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
+    ASSERT_STR_EQ("fb.example", e[0].key);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e[0].via);
+    for (int i = 0; i < 32; i++) {
+        ASSERT(strcmp(e[i].key, "none.example") != 0);
+        ASSERT(strcmp(e[i].key, "k0.example") != 0);
+    }
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST snapshot_keeps_via_and_retry_at(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"w.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":100,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":200,\"via\":\"desync\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"y.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":300,\"via\":\"fallback\",\"learning\":true,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"z.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":400,\"proto\":\"quic\",\"closed\":true,"
+            "\"via\":\"fallback\",\"retryAt\":1800001234,\"keys\":4}");
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 4, "z.example", 3000);
+    firc_dsy_entry_t e[4];
+    ASSERT_EQ(4, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
+    ASSERT_STR_EQ("z.example", e[0].key);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e[0].via);
+    ASSERT_FALSE(e[0].learning);
+    ASSERT_EQ(1800001234LL, e[0].retry_at);
+    ASSERT(e[0].closed);
+    ASSERT_STR_EQ("y.example", e[1].key);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e[1].via);
+    ASSERT(e[1].learning);
+    ASSERT_EQ(0, e[1].retry_at);
+    ASSERT_STR_EQ("x.example", e[2].key);
+    ASSERT_EQ(FIRC_DSY_VIA_DESYNC, e[2].via);
+    ASSERT_FALSE(e[2].learning);
+    ASSERT_STR_EQ("w.example", e[3].key);
+    ASSERT_EQ(FIRC_DSY_VIA_NONE, e[3].via);
+    ASSERT_FALSE(e[3].learning);
+    ASSERT_EQ(0, e[3].retry_at);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 TEST snapshot_opens_a_closed_row_a_day_old(void)
 {
     env_setup("desync");
@@ -4953,7 +5096,7 @@ TEST snapshot_opens_a_closed_row_a_day_old(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 3, "late.example", 3000);
     firc_dsy_entry_t e[4];
     ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 4, 300 + 86400));
@@ -4985,7 +5128,7 @@ static void dsy_run(rec_t *r, size_t n, const char *last_key)
     static firc_tunnels_t set;
     desync_one(&t, &set);
     rec_open(r);
-    firc_tunsup_apply(r->s, &set, NULL);
+    firc_tunsup_apply(r->s, &set, NULL, NULL);
     run_until_dsy(r, n, last_key, 3000);
 }
 
@@ -5128,7 +5271,7 @@ TEST real_tunvless_runs_a_desync_slot(void)
     r.s = firc_tunsup_new(r.loop, REAL_TUNVLESS, on_event, &r);
     g_open = &r;
     uint32_t marks[] = {0};
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_until_dsy(&r, 1, "dsd.test", 5000);
     ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
     firc_dsy_entry_t e[4];
@@ -5164,7 +5307,7 @@ TEST desync_count_is_the_childs_key_count(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 2, "b.example", 3000);
     ASSERT_EQ(41, firc_tunsup_desync_count(r.s, "a"));
     rec_close(&r);
@@ -5179,7 +5322,7 @@ TEST desync_count_is_the_childs_key_count(void)
     desync_one(&t, &set);
     static rec_t r2;
     rec_open(&r2);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r2.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r2.s, &set, NULL, NULL));
     run_ms(&r2, 1000);
     ASSERT_EQ(3, firc_tunsup_desync_count(r2.s, "a"));
     rec_close(&r2);
@@ -5202,7 +5345,7 @@ TEST full_table_evicts_a_none_row_first(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 32, "k32.example", 3000);
     static firc_dsy_entry_t e[40];
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
@@ -5238,7 +5381,7 @@ TEST full_table_of_named_rows_drops_a_new_none_row(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 32, "k1.example", 3000);
     static firc_dsy_entry_t e[40];
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
@@ -5270,7 +5413,7 @@ TEST reset_and_exit_drop_table(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 1, "k3.example", 3000);
     firc_dsy_entry_t e[4];
     ASSERT_EQ(1, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
@@ -5290,7 +5433,7 @@ TEST reset_and_exit_drop_table(void)
     desync_one(&t, &set);
     rec_open(&r);
     firc_tunsup_set_second_ms_for_test(r.s, 1000);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_until_dsy(&r, 1, "x.example", 3000);
     ASSERT_EQ(1, firc_tunsup_desync_count(r.s, "a"));
     run_until_backoffs(&r, 1, 3000);
@@ -5319,7 +5462,7 @@ TEST clear_command_written_when_live(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, clear_cb, &r, NULL);
@@ -5362,7 +5505,7 @@ TEST epoch_command_framed_and_bad_tokens_refused(void)
     desync_one(&t, &set);
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_EPOCH, "ppp0", 4, NULL, 0));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, epoch_cb, &r, NULL);
@@ -5398,7 +5541,7 @@ TEST desync_commands_refused_on_a_nodes_slot(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     ASSERT(run_until_ready(&r, 2000));
     firc_loop_add_timer(r.loop, 10, 0, off_desync_cb, &r, NULL);
     run_ms(&r, 300);
@@ -5409,6 +5552,100 @@ TEST desync_commands_refused_on_a_nodes_slot(void)
     read_file(g_stdin, buf, sizeof buf);
     ASSERT(strstr(buf, "clear") == NULL);
     ASSERT(strstr(buf, "epoch") == NULL);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_desync_tunnel_with_a_fallback_carries_its_mark(void)
+{
+    env_setup("desync");
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    uint32_t marks[] = {0};
+    uint32_t dfb[] = {0x20000};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, dfb));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-mem\n"
+                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-fallback-mark\n0x20000\n",
+                  buf);
+    ASSERT(firc_tunsup_holds_dfb(r.s, "d", 0x20000));
+    ASSERT_FALSE(firc_tunsup_holds_dfb(r.s, "d", 0x30000));
+    ASSERT_FALSE(firc_tunsup_holds(r.s, "d", 0x20000));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, dfb));
+    run_ms(&r, 300);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(1, count_starts(buf, "tunvless4"));
+    dfb[0] = 0x30000;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, dfb));
+    run_ms(&r, 1200);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(2, count_starts(buf, "tunvless4"));
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--desync-fallback-mark\n0x30000\n") != NULL);
+    ASSERT(firc_tunsup_holds_dfb(r.s, "d", 0x30000));
+    dfb[0] = 0;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, dfb));
+    run_ms(&r, 1200);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(3, count_starts(buf, "tunvless4"));
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--desync-fallback-mark") == NULL);
+    ASSERT_FALSE(firc_tunsup_holds_dfb(r.s, "d", 0x30000));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST fallback_command_framed_and_refused_without_fallback(void)
+{
+    env_setup("desync");
+    setenv("FAKE_STDIN_DIR", g_dir, 1);
+    char *links[] = {"vless://u@h1:1#x"};
+    firc_tunnel_t t[3];
+    tun_init(&t[0], "a", 4, NULL, 0);
+    t[0].desync = true;
+    tun_init(&t[1], "b", 5, NULL, 0);
+    t[1].desync = true;
+    tun_init(&t[2], "c", 6, links, 1);
+    firc_tunnels_t set = {.t = t, .n = 3};
+    uint32_t marks[] = {0, 0, 0};
+    uint32_t dfb[] = {0x20000, 0, 0x40000};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, dfb));
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "up", 2, NULL, 0));
+    for (int i = 0; i < 100 && !(firc_tunsup_ready(r.s, "a") && firc_tunsup_ready(r.s, "b") &&
+                                 firc_tunsup_ready(r.s, "c")); i++) {
+        run_ms(&r, 20);
+    }
+    ASSERT(firc_tunsup_ready(r.s, "a") && firc_tunsup_ready(r.s, "b") && firc_tunsup_ready(r.s, "c"));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "up", 2, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "sideways", 8, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "", 0, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "upx", 3, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "u", 1, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, NULL, 0, NULL, 0));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_FALLBACK, "down", 4, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "b", FIRC_TUN_CMD_FALLBACK, "up", 2, NULL, 0));
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "c", FIRC_TUN_CMD_FALLBACK, "up", 2, NULL, 0));
+    run_ms(&r, 300);
+    rec_close(&r);
+    char path[160], buf[512];
+    snprintf(path, sizeof path, "%s/tunvless4", g_dir);
+    read_file(path, buf, sizeof buf);
+    ASSERT_STR_EQ("\nfallback up\nfallback down\n", buf);
+    snprintf(path, sizeof path, "%s/tunvless5", g_dir);
+    read_file(path, buf, sizeof buf);
+    ASSERT_STR_EQ("\n", buf);
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -5426,7 +5663,7 @@ TEST dsy_events_on_a_nodes_slot_keep_no_table(void)
     firc_tunnels_t set = {.t = &t, .n = 1};
     static rec_t r;
     rec_open(&r);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 800);
     ASSERT_EQ(1, r.n_nup);
     ASSERT_EQ(0, firc_tunsup_desync_count(r.s, "a"));
@@ -5498,6 +5735,8 @@ int main(int argc, char **argv)
     RUN_TEST(full_table_evicts_a_none_row_before_a_failing_one);
     RUN_TEST(full_table_keeps_a_closed_quic_row);
     RUN_TEST(snapshot_opens_a_closed_row_a_day_old);
+    RUN_TEST(a_fallback_row_is_never_none);
+    RUN_TEST(snapshot_keeps_via_and_retry_at);
     RUN_TEST(full_table_keeps_a_failing_nonzero_id_row);
     RUN_TEST(reset_and_exit_drop_table);
     RUN_TEST(real_tunvless_runs_a_desync_slot);
@@ -5506,6 +5745,8 @@ int main(int argc, char **argv)
     RUN_TEST(full_table_of_named_rows_drops_a_new_none_row);
     RUN_TEST(clear_command_written_when_live);
     RUN_TEST(epoch_command_framed_and_bad_tokens_refused);
+    RUN_TEST(a_desync_tunnel_with_a_fallback_carries_its_mark);
+    RUN_TEST(fallback_command_framed_and_refused_without_fallback);
     RUN_TEST(desync_commands_refused_on_a_nodes_slot);
     RUN_TEST(dsy_events_on_a_nodes_slot_keep_no_table);
     RUN_TEST(settle_hook_runs_once_after_a_burst);
@@ -5539,6 +5780,7 @@ int main(int argc, char **argv)
     RUN_TEST(the_ack_clock_starts_once_the_child_is_ready);
     RUN_TEST(a_child_that_closed_stdin_is_restarted_for_new_nodes);
     RUN_TEST(a_full_pin_table_restarts_the_child_once);
+    RUN_TEST(check_events_before_ready_reach_the_list_positions);
     RUN_TEST(indexes_name_positions_in_the_list_last_sent);
     RUN_TEST(an_empty_active_list_means_no_live_node);
     RUN_TEST(a_node_table_past_its_cap_restarts_instead);

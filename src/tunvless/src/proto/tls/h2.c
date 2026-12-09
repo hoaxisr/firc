@@ -34,6 +34,10 @@
 /* How the server last ended a stream, for h2_strerror. Per thread, like g_last_status. */
 static __thread char g_reset_why[64];
 
+/* The last non-200 status, to name it in the error. Per thread: several threads run
+ * connections at once, and a shared one would be overwritten. */
+static __thread int g_last_status;
+
 struct wbuf { unsigned char *p; size_t n, cap; };
 
 #define H2_MAX_BLOCK DEFAULT_MAX_FRAME
@@ -91,6 +95,7 @@ static int put_headers(struct h2 *h, struct wbuf *b, const struct h2_req *r) {
 
 static int h2_start_req(struct h2 *h, const struct h2_io *io, const struct h2_req *r) {
     memset(h, 0, sizeof(*h));
+    g_last_status = 0;
     h->io = *io;
     h->sid = 1;                          /* a client's first stream: the first odd id */
     h->send_win = 65535;                 /* the default until the server's SETTINGS */
@@ -243,10 +248,6 @@ static int ctl_handle(struct h2 *h) {
     }
     return 0;
 }
-
-/* The last non-200 status, to name it in the error. Per thread: several threads run
- * connections at once, and a shared one would be overwritten. */
-static __thread int g_last_status;
 
 static void status_peek(struct h2 *h, const unsigned char *p, size_t n) {
     int s = h2w_status(p, n);
@@ -457,6 +458,8 @@ long h2_room(const struct h2 *h) {
     int32_t w = h->send_win < h->send_win_conn ? h->send_win : h->send_win_conn;
     return w > 0 ? w : 0;
 }
+
+int h2_last_status(void) { return g_last_status; }
 
 void h2_note_end(int rc, int status) {
     if (rc == H2_ESTATUS) g_last_status = status;

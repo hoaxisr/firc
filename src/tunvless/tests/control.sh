@@ -110,6 +110,11 @@ check "probe from stdin exits 0" 0 "$?"
 check "probe from stdin: two lines" 2 "$(wc -l < "$W/probe.out")"
 check "probe from stdin: A answers" 1 "$(grep -c "^0${TAB}A${TAB}ok${TAB}" "$W/probe.out")"
 check "probe from stdin: B second" 1 "$(grep -c "^1${TAB}B${TAB}" "$W/probe.out")"
+printf 'vless://%s@%s:%s?security=none&type=tcp#C\n\n' "$UUID" "$A" "$((PORT + 1))" \
+  | HX "$BIN" --probe -t 3 - > "$W/closed.out" 2> /dev/null
+check "probe: a closed port gives its code, an empty arg and the reason" \
+    "0${TAB}C${TAB}failed${TAB}tcp_refused${TAB}${TAB}node refused the TCP connection (nothing listens on that port)" \
+    "$(cat "$W/closed.out")"
 check "probe from stdin: no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/probe.out")"
 check "probe from stdin: no link in stderr" 0 "$(grep -c "vless://\|$UUID" "$W/probe.err")"
 printf 'garbage-%s@host:1\nvless://%s@%s:%s?security=none&type=tcp#A\n\n' "$UUID" "$UUID" "$A" "$PORT" \
@@ -161,11 +166,18 @@ HX "$BIN" --control -d tvc0 -A 1 --interval 5 < "$W/nodes" > "$W/ev" 2> "$W/tun.
 sleep 4
 check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0}' "$(grep '"ready"' "$W/ev" | head -1)"
 check "first active" '{"type":"active","nodes":["A"],"index":[0],"v6":[false]}' "$(grep '"active"' "$W/ev" | head -1)"
+check "start pass: the first check is A passing with its timings" 1 \
+    "$(grep '"type":"check"' "$W/ev" | head -1 | grep -cE '^\{"type":"check","node":"A","index":0,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$')"
+check "start pass: the check comes before ready" 1 "$(grep -m1 -n '"type":"' "$W/ev" | grep -c '"type":"check"')"
 TV=$(tv_pid)
 check "inherited fd 9 closed" "${TV:-none} no" "${TV:-none} $([ "$(readlink "/proc/$TV/fd/9" 2>/dev/null)" = "$W/nodes" ] && echo yes || echo no)"
 check "tunvless found" 1 "$([ -n "$TV" ] && echo 1 || echo 0)"
 kill "$SRV_A"; sleep 12
 check "A down reported" 1 "$(grep -c '"node_down","node":"A"' "$W/ev")"
+check "A failing: its check says so with a reason" 1 \
+    "$([ "$(grep -cE '^\{"type":"check","node":"A","index":0,"ok":false,"handshake_ms":-1,"first_byte_ms":-1,"why":"[^"]+","code":"[a-z0-9_]+"(,"arg":"[^"]*")?\}$' "$W/ev")" -ge 2 ] && echo 1 || echo 0)"
+check "B checked under its own index" 1 \
+    "$([ "$(grep -cE '^\{"type":"check","node":"B","index":1,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$' "$W/ev")" -ge 1 ] && echo 1 || echo 0)"
 check "B takes over" '{"type":"active","nodes":["B"],"index":[1],"v6":[true]}' "$(grep '"active"' "$W/ev" | tail -1)"
 check "no link in stderr" 0 "$(grep -c "vless://\|$UUID" "$W/tun.log")"
 check "no link in stdout" 0 "$(grep -c "vless://\|$UUID" "$W/ev")"

@@ -69,6 +69,7 @@ typedef struct {
     bool kernel_tcp;
     bool failback;
     bool desync;
+    char desync_fallback[22];
     char ca[256];
     char fingerprint[8];
     firc_tun_inbound_t inb[FIRC_TUN_MAX_INBOUNDS];

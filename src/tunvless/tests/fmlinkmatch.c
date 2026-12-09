@@ -1970,7 +1970,7 @@ static void t_hc_deadline(void) {
     int rc = fm_link_hs(l, sv[0], 200);
     el = mono_ms() - t0;
     pthread_join(th, NULL);
-    check("hc deadline silent: -56", -56, rc);
+    check("hc deadline silent: TR_EMASK", TR_EMASK, rc);
     check("hc deadline silent: not before 190 ms", 1, el >= 190);
     check("hc deadline silent: not past 600 ms", 1, el <= 600);
     check_str("hc deadline silent: why", nans, fm_why(l));
@@ -1983,7 +1983,7 @@ static void t_hc_deadline(void) {
     static const struct hcstep none[] = { { 'm', 1, NULL }, { 'w', 1300, NULL } };
     struct hcpeer hn = { .fd = sv[1], .st = none, .ns = 2 };
     g_hc_ms = 0;
-    check("hc no deadline, socket timeout: -56", -56, hc_run(js, sv[0], &hn, &l));
+    check("hc no deadline, socket timeout: TR_EMASK", TR_EMASK, hc_run(js, sv[0], &hn, &l));
     check_str("hc no deadline, socket timeout: why", nans, fm_why(l));
     fm_link_free(l);
     close(sv[0]);
@@ -2001,7 +2001,7 @@ static void t_hc_deadline(void) {
     rc = fm_link_hs(l, sv[0], 350);
     el = mono_ms() - t0;
     pthread_join(th, NULL);
-    check("hc deadline trickle: -56", -56, rc);
+    check("hc deadline trickle: TR_EMASK", TR_EMASK, rc);
     check("hc deadline trickle: not past 600 ms", 1, el <= 600);
     check_str("hc deadline trickle: why", nans, fm_why(l));
     fm_link_free(l);
@@ -2013,7 +2013,7 @@ static void t_hc_deadline(void) {
     for (int i = 0; i < 3; i++) {
         l = hc_open(dl[i]);
         t0 = mono_ms();
-        check("hc deadline delay: refused", -56, fm_link_hs(l, sv[0], 300));
+        check("hc deadline delay: refused", TR_EMASK, fm_link_hs(l, sv[0], 300));
         check("hc deadline delay: at once", 1, mono_ms() - t0 < 200);
         check_str("hc deadline delay: why", ndel, fm_why(l));
         fm_link_free(l);
@@ -2463,8 +2463,8 @@ static void t_sd_hs_zero_yield(void) {
         snprintf(what, sizeof what, "%s: the peer got the header", nm);
         check(what, 1, h.head > 0);
         if (silent) {
-            snprintf(what, sizeof what, "%s: TR_ECONNTIMEOUT", nm);
-            check(what, TR_ECONNTIMEOUT, rc);
+            snprintf(what, sizeof what, "%s: TR_EMASK", nm);
+            check(what, TR_EMASK, rc);
             snprintf(what, sizeof what, "%s: not before 290 ms", nm);
             check(what, 1, el >= 290);
             snprintf(what, sizeof what, "%s: not past 400 ms", nm);

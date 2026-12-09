@@ -73,6 +73,12 @@ static pthread_mutex_t g_warn_mu = PTHREAD_MUTEX_INITIALIZER;
 static char (*g_warned)[128];
 static size_t g_warned_n, g_warned_cap;
 
+static void set_tr(int rc, const struct vless_node *node) {
+    struct ck k;
+    transport_ck(rc, node, &k);
+    ck_set(k.code, k.arg);
+}
+
 static int refuse(char *why, size_t why_n, const char *what) {
     if (why_n) snprintf(why, why_n, "%s", what);
     return -1;
@@ -178,19 +184,25 @@ size_t probe_verdict_min(const struct probe_target *t) {
 int probe_verdict(const struct probe_target *t, const uint8_t *b, size_t n, char *why, size_t why_n) {
     if (!t->url) {
         if (n) return 0;
+        ck_set(CK_TARGET_NO_DATA, NULL);
         return refuse(why, why_n, "the target sent no data");
     }
     if (t->tls) {
         if (n >= 2 && b[0] == 0x16 && b[1] == 0x03) return 0;
+        ck_set(CK_CHECK_URL_NO_TLS, NULL);
         if (why_n) snprintf(why, why_n, "%s did not answer TLS", t->host);
         return -1;
     }
     if (n < 13 || (memcmp(b, "HTTP/1.0 ", 9) && memcmp(b, "HTTP/1.1 ", 9)) ||
         b[9] < '0' || b[9] > '9' || b[10] < '0' || b[10] > '9' || b[11] < '0' || b[11] > '9' ||
-        (b[12] != ' ' && b[12] != '\r'))
+        (b[12] != ' ' && b[12] != '\r')) {
+        ck_set(CK_CHECK_URL_NOT_HTTP, NULL);
         return refuse(why, why_n, "not an HTTP answer");
+    }
     if (!memcmp(b + 9, "204", 3)) return 0;
-    if (why_n) snprintf(why, why_n, "the check URL answered %.3s, not 204", (const char *)b + 9);
+    char st[4] = { (char)b[9], (char)b[10], (char)b[11], 0 };
+    ck_set(CK_CHECK_URL, st);
+    if (why_n) snprintf(why, why_n, "the check URL answered %s, not 204", st);
     return -1;
 }
 
@@ -228,6 +240,8 @@ int probe_fallback(int rc, int ours, char *why, size_t why_n,
     if (!rc || !ours || !probe_url()) return rc;
     char first[160], second[160];
     snprintf(first, sizeof first, "%s", why);
+    struct ck fk;
+    ck_get(&fk);
     size_t which = 0;
     if (builtin(u, second, sizeof second, &which) == 0) {
         snprintf(why, why_n, "%s failed (%s), %s answered", probe_url(), first, PROBE_TARGETS[which].host);
@@ -235,6 +249,7 @@ int probe_fallback(int rc, int ours, char *why, size_t why_n,
         return 0;
     }
     snprintf(why, why_n, "%s (built-in targets: %s)", first, second);
+    ck_set(fk.code, fk.arg);
     return rc;
 }
 
@@ -332,6 +347,7 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
     int rc = vless_connect(node, &c, left_ms > 1000 ? (int)((left_ms + 999) / 1000) : 1);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
+        set_tr(rc, node);
         return rc;
     }
     if (handshake_ms) *handshake_ms = (int)(now_ms() - t0);
@@ -341,6 +357,7 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
     if (vless_uuid_parse(node->uuid, uuid) != 0) {
         transport_close(&c);
         snprintf(why, why_n, "bad UUID");
+        ck_set(CK_BAD_LINK, "uuid");
         return VLESS_CONN_EBADUUID;
     }
 
@@ -350,12 +367,12 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
                                              node->flow, req, 512)
                        : vless_build_request(uuid, VLESS_CMD_TCP, tg->host, NULL, 0, tg->port, node->flow, req,
                                              512);
-    if (!req_n) { transport_close(&c); snprintf(why, why_n, "cannot build the request header"); return TR_EIO; }
+    if (!req_n) { transport_close(&c); snprintf(why, why_n, "cannot build the request header"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
 
     /* A minimal HTTP request goes with the header: the server does not answer until it has
      * data to forward, and without it the probe would wait for the timeout. */
     size_t http_used = probe_request(tg, node->fp, req + req_n, sizeof(req) - req_n);
-    if (!http_used) { transport_close(&c); snprintf(why, why_n, "the check request does not fit"); return TR_EIO; }
+    if (!http_used) { transport_close(&c); snprintf(why, why_n, "the check request does not fit"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
     req_n += http_used;
 
     /* With Vision the VLESS header goes raw, immediately followed by the first Vision frame
@@ -371,18 +388,23 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
         unsigned char framed[8192];
         size_t header_n = req_n - http_used;
         size_t fn = 0;
-        if (vision_wrap(&vis, req + header_n, req_n - header_n, 0, framed, sizeof(framed), &fn)) { transport_close(&c); snprintf(why, why_n, "cannot build the Vision frame"); return TR_EIO; }
+        if (vision_wrap(&vis, req + header_n, req_n - header_n, 0, framed, sizeof(framed), &fn)) { transport_close(&c); snprintf(why, why_n, "cannot build the Vision frame"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
         /* One write: the header and the frame must leave together, or their split across
          * records becomes a recognisable feature itself. */
         unsigned char together[8704];
-        if (header_n + fn > sizeof(together)) { transport_close(&c); snprintf(why, why_n, "request too large"); return TR_EIO; }
+        if (header_n + fn > sizeof(together)) { transport_close(&c); snprintf(why, why_n, "request too large"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
         memcpy(together, req, header_n);
         memcpy(together + header_n, framed, fn);
         rc = transport_write(&c, together, header_n + fn);
     } else {
         rc = transport_write(&c, req, req_n);
     }
-    if (rc) { transport_close(&c); snprintf(why, why_n, "request not sent: %s", vless_strerror(rc)); return rc; }
+    if (rc) {
+        transport_close(&c);
+        snprintf(why, why_n, "request not sent: %s", vless_strerror(rc));
+        set_tr(rc, node);
+        return rc;
+    }
     int64_t t_sent = now_ms();
 
     /* Sized by the transport's minimum: over HTTP/2 one read returns up to a whole TLS record,
@@ -438,14 +460,17 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
         snprintf(why, why_n,
                  "server did not accept the key — the cover site answers, not the tunnel "
                  "(check pbk, sid and sni)");
+        ck_set(!strcmp(node->security, "reality") ? CK_DECOY : CK_OTHER, NULL);
         return VLESS_CONN_EREJECTED;
     }
     if (pr == 0 && vbad) {
         snprintf(why, why_n, "an invalid Vision frame after the VLESS response");
+        ck_set(CK_OTHER, NULL);
         return TR_EIO;
     }
     if (pr == 0 && need_data && !body_n) {
         snprintf(why, why_n, "the target sent no data after the VLESS response");
+        ck_set(CK_TARGET_NO_DATA, NULL);
         return TR_EIO;
     }
     if (pr == 0 && need_data && probe_verdict(tg, body, body_n, why, why_n)) return TR_EIO;
@@ -453,7 +478,12 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
         snprintf(why, why_n, "ok, VLESS response (%zu bytes)", total);
         return 0;
     }
-    if (rc) { snprintf(why, why_n, "no response: %s", vless_strerror(rc)); return rc; }
+    if (rc) {
+        snprintf(why, why_n, "no response: %s", vless_strerror(rc));
+        set_tr(rc, node);
+        return rc;
+    }
+    ck_set(CK_VLESS_NO_DATA, NULL);
     if (!total) { snprintf(why, why_n, "server sent no data"); return TR_EIO; }
     snprintf(why, why_n, "response too short (%zu bytes)", total);
     return TR_EIO;

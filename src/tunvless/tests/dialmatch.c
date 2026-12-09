@@ -532,6 +532,22 @@ static void t_reach_no_fd(void) {
     check("reach: out of descriptors, the probe decides", 1, ok[0]);
 }
 
+static void a_dial_out_of_descriptors_is_no_socket(void) {
+    uint16_t shut_p = 0;
+    int ls = listener(&shut_p);
+    close(ls);
+    struct rlimit rl, low;
+    getrlimit(RLIMIT_NOFILE, &rl);
+    int fd = dup(0);
+    close(fd);
+    low = rl;
+    low.rlim_cur = (rlim_t)fd;
+    setrlimit(RLIMIT_NOFILE, &low);
+    int rc = tcp_connect("127.0.0.1", shut_p, 1);
+    setrlimit(RLIMIT_NOFILE, &rl);
+    check("dial out of descriptors: no socket", TR_ESOCK, rc);
+}
+
 struct late { int ls, filler; };
 
 static void *close_late(void *arg) {
@@ -766,7 +782,16 @@ int main(void) {
     check("host unreachable", TR_EUNREACH, dial_fail(0, EHOSTUNREACH));
     check("network unreachable", TR_EUNREACH, dial_fail(0, ENETUNREACH));
     /* catches: an unexpected errno mapped onto a specific cause it is not */
-    check("other errno: generic", TR_ECONNECT, dial_fail(0, EACCES));
+    check("other errno: generic", TR_ECONNECT, dial_fail(0, EPROTO));
+    check("EACCES: a failed connect", TR_ECONNECT, dial_fail(0, EACCES));
+    check("EPERM: a failed connect", TR_ECONNECT, dial_fail(0, EPERM));
+    check("EMFILE: no socket", TR_ESOCK, dial_fail(0, EMFILE));
+    check("ENFILE: no socket", TR_ESOCK, dial_fail(0, ENFILE));
+    check("ENOBUFS: no socket", TR_ESOCK, dial_fail(0, ENOBUFS));
+    check("ENOMEM: no socket", TR_ESOCK, dial_fail(0, ENOMEM));
+    check("EADDRNOTAVAIL: no socket", TR_ESOCK, dial_fail(0, EADDRNOTAVAIL));
+    check("in flight with EMFILE: timeout", TR_ECONNTIMEOUT, dial_fail(1, EMFILE));
+    check_str("no socket has text", "no socket", tr_dial_strerror(TR_ESOCK) ? tr_dial_strerror(TR_ESOCK) : "");
     /* catches: a connect code left without its own text, so the log falls back to a bare number */
     check("timeout has text", 1, tr_dial_strerror(TR_ECONNTIMEOUT) != NULL);
     check("unreachable has text", 1, tr_dial_strerror(TR_EUNREACH) != NULL);
@@ -1058,5 +1083,6 @@ int main(void) {
     t_reach_no_fd();
     if (g_lo6) t_reach_v4_first();
     t_reach_cache_keeps_the_round();
+    a_dial_out_of_descriptors_is_no_socket();
     return unit_done("dialmatch");
 }

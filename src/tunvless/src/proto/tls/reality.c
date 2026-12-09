@@ -189,7 +189,10 @@ static size_t sni_body(unsigned char *o, size_t cap, const char *sni) {
 
 static size_t alpn_body(unsigned char *o, size_t cap, const struct reality_carrier *car) {
     struct buf ab = { o, 0, cap };
-    if (car && car->alpn_http11) {
+    if (car && car->alpn_h3) {
+        put16(&ab, 3);
+        put8(&ab, 2); put(&ab, "h3", 2);
+    } else if (car && car->alpn_http11) {
         put16(&ab, 9);
         put8(&ab, 8); put(&ab, "http/1.1", 8);
     } else {
@@ -337,7 +340,7 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
 
     /* application_settings (ALPS), new codepoint 0x44cd: a list of one "h2". */
     { struct buf ab = { b_alps, 0, sizeof(b_alps) };
-      put16(&ab, 3); put8(&ab, 2); put(&ab, "h2", 2);
+      put16(&ab, 3); put8(&ab, 2); put(&ab, car && car->alpn_h3 ? "h3" : "h2", 2);
       px[pn].type = 0x44CD; px[pn].body = b_alps; px[pn].n = ab.len; pn++; }
 
     b_reneg[0] = 0;
@@ -357,7 +360,11 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
      * Reality is strictly 1.3; should a server pick 1.2, ServerHello has no key_share and the
      * handshake fails with ENOKEYSHARE, an error rather than silence. */
     { struct buf vb = { b_vers, 0, sizeof(b_vers) };
-      put8(&vb, 6); put16(&vb, g_version); put16(&vb, 0x0304); put16(&vb, 0x0303);
+      if (car && car->quic_tp) {
+          put8(&vb, 4); put16(&vb, g_version); put16(&vb, 0x0304);
+      } else {
+          put8(&vb, 6); put16(&vb, g_version); put16(&vb, 0x0304); put16(&vb, 0x0303);
+      }
       px[pn].type = 0x002B; px[pn].body = b_vers; px[pn].n = vb.len; pn++; }
 
     px[pn].type = 0x0012; px[pn].body = NULL; px[pn].n = 0; pn++;   /* signed_cert_timestamp */
@@ -436,6 +443,10 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
         0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
     };
     px[pn].type = 0xCA34; px[pn].body = tanch; px[pn].n = sizeof(tanch); pn++;
+
+    if (car && car->quic_tp) {
+        px[pn].type = 0x0039; px[pn].body = car->quic_tp; px[pn].n = car->quic_tp_n; pn++;
+    }
 
     /* Last: the second GREASE extension, with one zero byte. */
     b_last[0] = 0;
@@ -553,6 +564,9 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
                               unsigned char *out, size_t out_n, size_t *out_len) {
     unsigned char pbk[32], sid[16];
     int sid_n = 0;
+    int no_sid = car && car->empty_session_id;
+    if (no_sid && !cfg->plain) return REALITY_EBADKEY;
+    if (car && car->quic_tp && reality_fp_of(cfg->fp) == REALITY_FP_FIREFOX) return REALITY_EBADKEY;
     if (!cfg->plain) {
         int pbk_n = b64url_decode(cfg->pbk, pbk, sizeof(pbk));
         if (pbk_n != 32) return REALITY_EBADKEY;
@@ -613,8 +627,8 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
 
     put16(&b, 0x0303);         /* legacy_version TLS 1.2, as TLS 1.3 requires */
     put(&b, rnd, 32);
-    put8(&b, 32);
-    put(&b, st->session_id, 32);
+    put8(&b, no_sid ? 0 : 32);
+    if (!no_sid) put(&b, st->session_id, 32);
 
     size_t exts_len_at = 0;
     int brc = reality_fp_of(cfg->fp) == REALITY_FP_FIREFOX

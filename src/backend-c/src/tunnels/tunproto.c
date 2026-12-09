@@ -1,4 +1,5 @@
 #include "firc/tunproto.h"
+#include "firc/utf8.h"
 
 #include <arpa/inet.h>
 #include <cjson/cJSON.h>
@@ -191,6 +192,37 @@ static bool host_key(const cJSON *root, char *dst)
     return true;
 }
 
+static bool parse_via(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *via = cJSON_GetObjectItemCaseSensitive(root, "via");
+    if (via != NULL) {
+        if (!cJSON_IsString(via) || via->valuestring == NULL)
+            return false;
+        if (strcmp(via->valuestring, "desync") == 0)
+            out->dsy_via = FIRC_DSY_VIA_DESYNC;
+        else if (strcmp(via->valuestring, "fallback") == 0)
+            out->dsy_via = FIRC_DSY_VIA_FALLBACK;
+        else
+            return false;
+    }
+    const cJSON *learning = cJSON_GetObjectItemCaseSensitive(root, "learning");
+    const cJSON *retry = cJSON_GetObjectItemCaseSensitive(root, "retryAt");
+    if ((learning != NULL || retry != NULL) && out->dsy_via != FIRC_DSY_VIA_FALLBACK)
+        return false;
+    if (learning != NULL) {
+        if (!cJSON_IsBool(learning))
+            return false;
+        out->dsy_learning = cJSON_IsTrue(learning);
+    }
+    if (retry != NULL) {
+        uint32_t at = 0;
+        if (!u32_of(retry, &at))
+            return false;
+        out->retry_at = at;
+    }
+    return true;
+}
+
 static bool parse_dsy(const cJSON *root, firc_tev_t *out)
 {
     if (!u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
@@ -223,9 +255,63 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
             return false;
         out->dsy_closed = cJSON_IsTrue(closed);
     }
+    if (!parse_via(root, out))
+        return false;
     out->dsy_id = (int)id;
     out->at = at;
     return true;
+}
+
+static bool opt_ms(const cJSON *root, const char *key, int *out)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    *out = -1;
+    if (v == NULL)
+        return true;
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= -1) || v->valuedouble > 3600000 ||
+        v->valuedouble != (double)(int)v->valuedouble)
+        return false;
+    *out = (int)v->valuedouble;
+    return true;
+}
+
+bool firc_tun_code_ok(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n >= sizeof(((firc_tev_t *)0)->code))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
+            return false;
+    }
+    return true;
+}
+
+static void check_code(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+    if (c != NULL)
+        snprintf(out->code, sizeof out->code, "%s",
+                 cJSON_IsString(c) && c->valuestring != NULL && firc_tun_code_ok(c->valuestring) ? c->valuestring
+                                                                                                  : "other");
+    const cJSON *a = cJSON_GetObjectItemCaseSensitive(root, "arg");
+    if (cJSON_IsString(a) && a->valuestring != NULL) {
+        int n = firc_utf8_clamp(a->valuestring, (int)sizeof(out->arg) - 1);
+        memcpy(out->arg, a->valuestring, (size_t)n);
+        out->arg[n] = 0;
+    }
+}
+
+static bool parse_check(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
+    if (!copy_str(root, "node", out->node, sizeof(out->node)) || !cJSON_IsBool(ok) || !opt_index(root, &out->index) ||
+        !opt_ms(root, "handshake_ms", &out->hs_ms) || !opt_ms(root, "first_byte_ms", &out->ttfb_ms))
+        return false;
+    out->check_ok = cJSON_IsTrue(ok);
+    check_code(root, out);
+    return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
 }
 
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
@@ -246,6 +332,10 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     if (strcmp(type, "node_up") == 0) {
         out->kind = FIRC_TEV_NODE_UP;
         return copy_str(root, "node", out->node, sizeof(out->node)) && opt_index(root, &out->index);
+    }
+    if (strcmp(type, "check") == 0) {
+        out->kind = FIRC_TEV_CHECK;
+        return parse_check(root, out);
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;

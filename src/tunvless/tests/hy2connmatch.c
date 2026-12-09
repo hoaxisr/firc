@@ -344,6 +344,8 @@ static void auth_is_xrays_request(void) {
     check("auth: on_ready", 1, PUMP_UNTIL(&x, x.c.ready));
     check("auth: peer rx from the response", 13107200, (long)x.c.peer_rx);
     check("auth: hy2c_ready", 1, hy2c_ready(x.c.c));
+    struct ck ok_k;
+    check("auth: no failed auth", 0, hy2c_fail_ck(x.c.c, &ok_k));
     check("auth: udp 1 with datagrams and hysteria-udp true", 1, x.c.udp);
     pump_for(&x, 300);
     static const char *const want[10][2] = {
@@ -452,7 +454,7 @@ static void a_wrong_password_reports_the_status_and_closes_with_0x101(void) {
     pair_free(&x);
 }
 
-static void broken_round(int mode, unsigned hs_ms, const char *why) {
+static void broken_round(int mode, unsigned hs_ms, const char *why, int code) {
     static struct pair x;
     struct hy2c_cfg cc;
     struct qc_srv_cfg sc;
@@ -472,6 +474,13 @@ static void broken_round(int mode, unsigned hs_ms, const char *why) {
     check(b, 1, PUMP_UNTIL(&x, x.p.closed) && x.p.app == 1 && x.p.code == 0x101);
     snprintf(b, sizeof b, "%s: on_ready never", why);
     check(b, 0, x.c.ready);
+    struct ck k;
+    snprintf(b, sizeof b, "%s: a failed auth", why);
+    check(b, 1, hy2c_fail_ck(x.c.c, &k));
+    snprintf(b, sizeof b, "%s: its code", why);
+    check(b, code, k.code);
+    snprintf(b, sizeof b, "%s: no arg", why);
+    check_str(b, "", k.arg);
     if (mode == HP_AUTH_SILENT) {
         long dt = (long)(x.c.closed_ms - x.p.hs_ms);
         snprintf(b, sizeof b, "%s: 400..3000 ms after the handshake (%ld)", why, dt);
@@ -481,9 +490,9 @@ static void broken_round(int mode, unsigned hs_ms, const char *why) {
 }
 
 static void a_broken_auth_exchange_closes_with_0x101(void) {
-    broken_round(HP_AUTH_FIN, 0, "auth stream ended");
-    broken_round(HP_AUTH_JUNK, 0, "auth response malformed");
-    broken_round(HP_AUTH_SILENT, 500, "auth timed out");
+    broken_round(HP_AUTH_FIN, 0, "auth stream ended", CK_CLOSED);
+    broken_round(HP_AUTH_JUNK, 0, "auth response malformed", CK_QUIC);
+    broken_round(HP_AUTH_SILENT, 500, "auth timed out", CK_HY2_AUTH_TIMEOUT);
 }
 
 static void early_payload_round(const char *tag, const char *cpass, const char *ppass);

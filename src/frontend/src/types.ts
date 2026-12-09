@@ -233,6 +233,7 @@ export type Tunnel = {
   silence: number;
   failback: boolean;
   desync: boolean;
+  desyncFallback?: string;
   filter: string;
   order: string[];
   exclude: string[];
@@ -250,6 +251,9 @@ export type DesyncKey = {
   at: number;
   proto: "tcp" | "quic";
   closed: boolean;
+  via?: "desync" | "fallback";
+  learning?: boolean;
+  retryAt?: number;
 };
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };
@@ -280,6 +284,57 @@ export type TunnelRouter = {
   policies?: TunnelRouterPolicies;
 };
 
+export type NodeFailCode =
+  | "dns"
+  | "tcp_refused"
+  | "tcp_unreachable"
+  | "tcp_timeout"
+  | "tls_timeout"
+  | "tls_closed"
+  | "cert_chain"
+  | "cert_pin"
+  | "decoy"
+  | "upgrade_status"
+  | "upgrade_timeout"
+  | "upgrade"
+  | "h2_refused"
+  | "h2_status"
+  | "venc_keys"
+  | "vless_no_data"
+  | "hy2_no_answer"
+  | "hy2_auth"
+  | "hy2_auth_timeout"
+  | "quic_closed"
+  | "tt_auth"
+  | "tt_connect_timeout"
+  | "target_unreachable"
+  | "target_no_data"
+  | "check_url"
+  | "check_url_not_http"
+  | "check_url_no_tls"
+  | "closed"
+  | "bad_link"
+  | "unproven"
+  | "probe_timeout"
+  | "tls"
+  | "h2"
+  | "finalmask"
+  | "venc"
+  | "quic"
+  | "local"
+  | "other";
+
+export type TunnelNodeCheck = {
+  ok: boolean;
+  handshakeMs: number | null;
+  firstByteMs: number | null;
+  at: number;
+  ageS: number;
+  why?: string;
+  code?: NodeFailCode | string;
+  arg?: string;
+};
+
 export type TunnelNodeState = {
   key: string;
   name: string;
@@ -287,6 +342,7 @@ export type TunnelNodeState = {
   state: "active" | "down" | "reserve" | "excluded" | "skipped";
   since: number;
   skipReason?: string;
+  check?: TunnelNodeCheck | null;
   v6?: boolean;
 };
 
@@ -326,6 +382,7 @@ export type TunnelState = {
   txBps: number;
   inbounds: TunnelInboundState[];
   desyncKeys?: number;
+  fallback?: { target: string; up: boolean };
   why?: string;
   router?: TunnelRouter;
 };
@@ -371,6 +428,8 @@ export type TunnelProbeRow = {
   why: string;
   handshakeMs: number | null;
   firstByteMs: number | null;
+  code?: NodeFailCode | string;
+  arg?: string;
 };
 
 export type AutolistWhy = "no-answer" | "reset" | "freeze" | "no-connect";

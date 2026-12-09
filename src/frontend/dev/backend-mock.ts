@@ -1256,6 +1256,24 @@ const tunnelRefusal = (tunnels: any[]) => {
       };
     }
     devices.add(tn.device);
+    const fb = String(tn.desyncFallback ?? "");
+    if (fb !== "") {
+      const target = tunnels.find((x: any) => x.id === fb);
+      const problem = !tn.desync
+        ? "only a desync tunnel has a fallback"
+        : fb.startsWith("iface:") && tunnels.some((x: any) => x.device === fb.slice(6))
+          ? "use the tunnel id, not its device"
+          : fb.startsWith("iface:")
+            ? tn.uplink?.kind === "iface" && fb.slice(6) === tn.uplink.ref
+              ? "the fallback cannot be the tunnel's own uplink"
+              : ""
+            : !target
+              ? `tunnel ${fb} is the fallback of desync tunnel ${tn.id}`
+              : target === tn || target.desync
+                ? "a desync fallback must be an ordinary tunnel"
+                : "";
+      if (problem) return { error: problem, field: "desyncFallback", tunnel: tn.id };
+    }
     for (const [i, src] of (tn.sources ?? []).entries()) {
       if (src.kind === "link" && !/^(vless|hysteria2|hy2):\/\//.test(String(src.link ?? ""))) {
         return {
@@ -1338,9 +1356,73 @@ const desyncRows = (tn: any): any[] => {
         closed: false,
       },
       { key: "example.org", id: 0, wins: 3, losses: 0, at: at - 7200, proto: "tcp", closed: false },
+      {
+        key: "blocked.example",
+        id: 0,
+        wins: 0,
+        losses: 3,
+        at: at - 40,
+        proto: "tcp",
+        closed: false,
+      },
     ]);
   }
   return DESYNC_MEMORY.get(tn.id) as any[];
+};
+
+const mockCheck = (tn: any, k: number, status: string) => {
+  if (!tn.enable || status === "off") return null;
+  const ageS = 20 + k * 75;
+  const at = Math.floor(Date.now() / 1000) - ageS;
+  const failed = (why: string, code: string, arg?: string) => ({
+    ok: false,
+    handshakeMs: null,
+    firstByteMs: null,
+    at,
+    ageS,
+    why,
+    code,
+    ...(arg ? { arg } : {}),
+  });
+  switch (k % 6) {
+    case 0:
+      return { ok: true, handshakeMs: 42 + k, firstByteMs: 96 + k, at, ageS };
+    case 1:
+      return { ok: true, handshakeMs: 230, firstByteMs: null, at, ageS };
+    case 2:
+      return failed("the check URL answered 403, not 204", "check_url", "403");
+    case 3:
+      return failed("corrupt TLS record", "tls");
+    case 4:
+      return failed(
+        "the check passes but connections do not open (4 failed connects in a row)",
+        "unproven",
+        "4",
+      );
+    default:
+      return null;
+  }
+};
+
+const fallbackUp = (tn: any) => {
+  const target = String(tn.desyncFallback ?? "");
+  if (target === "") return false;
+  const other = TUNNELS.find((x: any) => x.id === target);
+  return other ? tunnelStatus(other) === "up" : true;
+};
+
+const desyncView = (tn: any): any[] => {
+  const rows = desyncRows(tn);
+  if (!tn.desyncFallback) return rows;
+  const up = fallbackUp(tn);
+  const now = Math.floor(Date.now() / 1000);
+  let n = 0;
+  return rows.map((row: any) => {
+    if (row.closed || row.wins > 0) return { ...row, via: "desync", learning: false, retryAt: 0 };
+    if (!up) return row;
+    const learning = n++ % 2 === 0;
+    return { ...row, via: "fallback", learning, retryAt: learning ? 0 : now + 1200 };
+  });
 };
 
 const tunnelState = (tn: any) => {
@@ -1354,8 +1436,11 @@ const tunnelState = (tn: any) => {
       ? "excluded"
       : k === 0 && status === "up"
         ? "active"
-        : "reserve",
+        : k % 6 === 4
+          ? "down"
+          : "reserve",
     since: 0,
+    check: mockCheck(tn, k, status),
   }));
   const first = nodes[0];
   if (TUNNELS[0]?.id === tn.id && first?.state === "active") first.v6 = true;
@@ -1374,6 +1459,9 @@ const tunnelState = (tn: any) => {
     why: status === "router" ? "waiting for the router" : "",
     ...(router ? { router } : {}),
     ...(tn.desync ? { desyncKeys: desyncRows(tn).length } : {}),
+    ...(tn.desync && tn.desyncFallback
+      ? { fallback: { target: tn.desyncFallback, up: fallbackUp(tn) } }
+      : {}),
     active: nodes.filter((n: any) => n.state === "active").map((n: any) => n.name),
     groups: [],
     nodes,
@@ -1428,6 +1516,7 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       tn.failback,
       tn.uplink,
       tn.advanced,
+      Boolean(tn.desyncFallback),
     ]);
   const before = new Map(TUNNELS.map((tn: any) => [tn.id, tn]));
   for (const tn of tunnels) {
@@ -1507,9 +1596,25 @@ app.post(`${API_BASE}/tunnels/preview`, async (c) => {
 });
 
 const probeRow = (row: any, k: number) =>
-  k % 3 === 2
-    ? { key: row.key, ok: false, why: "timeout", handshakeMs: null, firstByteMs: null }
-    : { key: row.key, ok: true, why: "", handshakeMs: 40 + k, firstByteMs: 60 + k };
+  k % 6 === 2
+    ? {
+        key: row.key,
+        ok: false,
+        why: "node refused the TCP connection (nothing listens on that port)",
+        code: "tcp_refused",
+        handshakeMs: null,
+        firstByteMs: null,
+      }
+    : k % 6 === 5
+      ? {
+          key: row.key,
+          ok: false,
+          why: "no answer",
+          code: "probe_timeout",
+          handshakeMs: null,
+          firstByteMs: null,
+        }
+      : { key: row.key, ok: true, why: "", handshakeMs: 40 + k, firstByteMs: 60 + k };
 let probeRun: { rows: any[]; started: number } | null = null;
 const PROBE_STEP_MS = 400;
 
@@ -1586,7 +1691,7 @@ app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
-  return c.json({ keys: desyncRows(tn) });
+  return c.json({ keys: desyncView(tn) });
 });
 
 app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {

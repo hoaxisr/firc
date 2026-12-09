@@ -867,9 +867,9 @@ TEST state_lists_every_tunnel_with_its_nodes_groups_and_subscriptions(void)
     ASSERT_STR_EQ("up", at(a, "status")->valuestring);
     ASSERT(same_json(at(a, "active"), "[\"A\"]"));
     ASSERT(same_json(at(a, "nodes"), "[{\"key\":\"0000000a:A\",\"name\":\"A\",\"source\":\"link\",\"state\":\"active\","
-                                     "\"since\":0,\"skipReason\":\"\"},"
+                                     "\"since\":0,\"skipReason\":\"\",\"check\":null},"
                                      "{\"key\":\"0000000c:B\",\"name\":\"B\",\"source\":\"link\","
-                                     "\"state\":\"excluded\",\"since\":0,\"skipReason\":\"\"}]"));
+                                     "\"state\":\"excluded\",\"since\":0,\"skipReason\":\"\",\"check\":null}]"));
     ASSERT(same_json(at(a, "groups"), "[\"via-tunnel\",\"second-entry\"]"));
     ASSERT(same_json(at(a, "subscriptions"), "[]"));
     ASSERT(cJSON_IsTrue(at(a, "uplinkOk")));
@@ -928,9 +928,70 @@ TEST only_an_active_v6_node_carries_v6_true(void)
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     ASSERT(same_json(at(tunnel_named(ans, "a"), "nodes"),
                      "[{\"key\":\"0000000a:A\",\"name\":\"A\",\"source\":\"link\",\"state\":\"active\","
-                     "\"since\":0,\"skipReason\":\"\",\"v6\":true},"
+                     "\"since\":0,\"skipReason\":\"\",\"check\":null,\"v6\":true},"
                      "{\"key\":\"0000000c:B\",\"name\":\"B\",\"source\":\"link\",\"state\":\"active\","
-                     "\"since\":0,\"skipReason\":\"\"}]"));
+                     "\"since\":0,\"skipReason\":\"\",\"check\":null}]"));
+    unsetenv("FAKE_EVENTS");
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST each_node_row_carries_its_last_check(void)
+{
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\n"
+           "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":12,\"first_byte_ms\":34}\n"
+           "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"refused\"}\n"
+           "{\"type\":\"check\",\"node\":\"C\",\"index\":2,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,"
+           "\"why\":\"u failed, 1.1.1.1 answered\"}\n"
+           "{\"type\":\"check\",\"node\":\"D\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}\n"
+           "{\"type\":\"check\",\"node\":\"E\",\"index\":4,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"no route\",\"code\":\"tcp_unreachable\"}",
+           1);
+    ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    active: 1\n    sources:\n"
+                    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+                    "      - id: 0000000c\n        link: \"" LINK_B "\"\n"
+                    "      - id: 0000000e\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n"
+                    "      - id: 0000000f\n        link: \"vless://" U "@d.example.invalid:443?security=none#D\"\n"
+                    "      - id: 00000010\n        link: \"vless://" U "@e.example.invalid:443?security=none#E\"\n",
+                    0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    sleep_ms(200);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    cJSON *nodes = cJSON_GetObjectItemCaseSensitive(tunnel_named(ans, "a"), "nodes");
+    ASSERT_EQ(5, cJSON_GetArraySize(nodes));
+    double now = (double)time(NULL);
+    for (int i = 0; i < 5; i++) {
+        cJSON *c = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(nodes, i), "check");
+        ASSERT(cJSON_IsNumber(at(c, "at")) && at(c, "at")->valuedouble > now - 30 && at(c, "at")->valuedouble <= now + 1);
+        ASSERT(cJSON_IsNumber(at(c, "ageS")) && at(c, "ageS")->valuedouble >= 0 && at(c, "ageS")->valuedouble < 2);
+        cJSON_DeleteItemFromObjectCaseSensitive(c, "at");
+        cJSON_DeleteItemFromObjectCaseSensitive(c, "ageS");
+    }
+    ASSERT(same_json(nodes,
+                     "[{\"key\":\"0000000a:A\",\"name\":\"A\",\"source\":\"link\",\"state\":\"active\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":34}},"
+                     "{\"key\":\"0000000c:B\",\"name\":\"B\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                     "\"why\":\"refused\",\"code\":\"other\"}},"
+                     "{\"key\":\"0000000e:C\",\"name\":\"C\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":true,\"handshakeMs\":7,\"firstByteMs\":null,"
+                     "\"why\":\"u failed, 1.1.1.1 answered\"}},"
+                     "{\"key\":\"0000000f:D\",\"name\":\"D\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                     "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}},"
+                     "{\"key\":\"00000010:E\",\"name\":\"E\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                     "\"why\":\"no route\",\"code\":\"tcp_unreachable\"}}]"));
+    cJSON_Delete(ans);
+    sleep_ms(1300);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *later = at(cJSON_GetArrayItem(at(tunnel_named(ans, "a"), "nodes"), 0), "check");
+    ASSERT(at(later, "ageS")->valuedouble >= 1 && at(later, "ageS")->valuedouble < 4);
     unsetenv("FAKE_EVENTS");
     cJSON_Delete(ans);
     PASS();
@@ -1153,6 +1214,7 @@ TEST probe_answers_per_node_key_without_links(void)
                     "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
                     "      - id: 0000000c\n        link: \"vless://" U "@fail.example.invalid:443?security=none#F\"\n"
                     "      - id: 0000000d\n        link: \"" LINK_B "\"\n"
+                    "      - id: 0000000e\n        link: \"vless://" U "@url403.example.invalid:443?security=none#G\"\n"
                     "    exclude: [\"0000000d:B\"]\n",
                     0) != NULL);
     ASSERT(wait_for_status("a", "up", 3000));
@@ -1164,8 +1226,10 @@ TEST probe_answers_per_node_key_without_links(void)
     ASSERT(same_json(ans, "{\"nodes\":["
                           "{\"key\":\"0000000a:A\",\"ok\":true,\"handshakeMs\":10,\"firstByteMs\":20,\"why\":\"\"},"
                           "{\"key\":\"0000000c:F\",\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
-                          "\"why\":\"connection refused\"},"
-                          "{\"key\":\"0000000d:B\",\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":22,\"why\":\"\"}]}"));
+                          "\"why\":\"connection refused\",\"code\":\"tcp_refused\"},"
+                          "{\"key\":\"0000000d:B\",\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":22,\"why\":\"\"},"
+                          "{\"key\":\"0000000e:G\",\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                          "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}]}"));
     cJSON_Delete(ans);
     char argv[256];
     slurp(g_hx->argv, argv, sizeof argv);
@@ -1505,6 +1569,55 @@ TEST put_desync_tunnel_roundtrips(void)
     PASS();
 }
 
+#define FB_PUT_D "{\"id\":\"d\",\"device\":\"tunvless0\",\"enable\":false,\"desync\":true,\"desyncFallback\":\"v\"}"
+#define FB_PUT_V(on) "{\"id\":\"v\",\"device\":\"tunvless1\",\"enable\":" on ",\"sources\":[{\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}"
+
+TEST put_desync_fallback_roundtrips(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[" FB_PUT_D "," FB_PUT_V("false") "]}", &ans));
+    ASSERT_STR_EQ("v", at(tunnel_named(ans, "d"), "desyncFallback")->valuestring);
+    ASSERT(at(tunnel_named(ans, "v"), "desyncFallback") == NULL);
+    cJSON_Delete(ans);
+    firc_tunnels_t saved = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
+    ASSERT_STR_EQ("v", saved.t[0].desync_fallback);
+    firc_tunnels_free(&saved);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT_STR_EQ("v", at(tunnel_named(ans, "d"), "desyncFallback")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, put_field_error("{\"id\":\"e\",\"device\":\"tunvless2\",\"enable\":false,\"desync\":true,"
+                                   "\"desyncFallback\":5}",
+                                   &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a string\",\"field\":\"desyncFallback\",\"tunnel\":\"e\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST put_deleting_a_fallback_target_400_names_both(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[" FB_PUT_D "," FB_PUT_V("false") "]}", NULL));
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[" FB_PUT_D "]}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"tunnel v is the fallback of desync tunnel d\",\"field\":\"desyncFallback\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT(tunnel_named(ans, "v") != NULL);
+    ASSERT_STR_EQ("v", at(tunnel_named(ans, "d"), "desyncFallback")->valuestring);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST put_disabling_a_fallback_target_200(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[" FB_PUT_D "," FB_PUT_V("true") "]}", NULL));
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[" FB_PUT_D "," FB_PUT_V("false") "]}", NULL));
+    PASS();
+}
+
 TEST put_desync_with_sources_400(void)
 {
     ASSERT(hx_start(NULL, 0) != NULL);
@@ -1651,6 +1764,77 @@ TEST snapshot_carries_proto_and_closed(void)
     ASSERT(same_json(ans, want));
     cJSON_Delete(ans);
     unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+TEST desync_snapshot_reports_via_rows(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"dsy\",\"key\":\"p.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":1700000001,\"keys\":5}\n"
+           "{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":3,\"wins\":2,\"losses\":1,\"at\":1700000002,\"via\":\"desync\",\"keys\":5}\n"
+           "{\"type\":\"dsy\",\"key\":\"l.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":1700000003,\"via\":\"fallback\","
+           "\"learning\":true,\"keys\":5}\n"
+           "{\"type\":\"dsy\",\"key\":\"r.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":1700000004,\"via\":\"fallback\","
+           "\"retryAt\":1700001804,\"keys\":66}",
+           1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 66, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(ans, "{\"keys\":["
+                          "{\"key\":\"r.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":1700000004,\"proto\":\"tcp\","
+                          "\"closed\":false,\"via\":\"fallback\",\"learning\":false,\"retryAt\":1700001804},"
+                          "{\"key\":\"l.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":1700000003,\"proto\":\"tcp\","
+                          "\"closed\":false,\"via\":\"fallback\",\"learning\":true,\"retryAt\":0},"
+                          "{\"key\":\"d.example\",\"id\":3,\"wins\":2,\"losses\":1,\"at\":1700000002,\"proto\":\"tcp\","
+                          "\"closed\":false,\"via\":\"desync\",\"learning\":false,\"retryAt\":0},"
+                          "{\"key\":\"p.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":1700000001,\"proto\":\"tcp\","
+                          "\"closed\":false}]}"));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+static int g_fb_up = -1;
+static char g_fb_asked[32];
+
+bool __real_firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id);
+bool __wrap_firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id);
+
+bool __wrap_firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id)
+{
+    snprintf(g_fb_asked, sizeof g_fb_asked, "%s", id);
+    return g_fb_up >= 0 ? g_fb_up == 1 : __real_firc_tunrun_fallback_up(t, id);
+}
+
+#define DSY_FB_LIVE                                                                                                   \
+    "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n    desyncFallback: a\n  - id: a\n    device: tunvless1\n" \
+    "    sources:\n      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+
+TEST state_reports_fallback_target_and_up(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(tunnel_named(ans, "d") != NULL);
+    ASSERT(at(tunnel_named(ans, "d"), "fallback") == NULL);
+    ASSERT(at(tunnel_named(ans, "a"), "fallback") == NULL);
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+    ASSERT(hx_start(DSY_FB_LIVE, 0) != NULL);
+    g_fb_asked[0] = 0;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(same_json(at(tunnel_named(ans, "d"), "fallback"), "{\"target\":\"a\",\"up\":false}"));
+    ASSERT(at(tunnel_named(ans, "a"), "fallback") == NULL);
+    ASSERT_STR_EQ("d", g_fb_asked);
+    cJSON_Delete(ans);
+    g_fb_up = 1;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(same_json(at(tunnel_named(ans, "d"), "fallback"), "{\"target\":\"a\",\"up\":true}"));
+    cJSON_Delete(ans);
+    g_fb_up = -1;
     PASS();
 }
 
@@ -2751,6 +2935,7 @@ SUITE(tunnels_api)
     RUN_TEST(state_lists_every_tunnel_with_its_nodes_groups_and_subscriptions);
     RUN_TEST(a_node_down_shows_as_down_with_its_since);
     RUN_TEST(only_an_active_v6_node_carries_v6_true);
+    RUN_TEST(each_node_row_carries_its_last_check);
     RUN_TEST(a_later_active_event_without_v6_clears_the_tag);
     RUN_TEST(rates_are_the_counter_difference_over_the_time_between_polls);
     RUN_TEST(redirected_bytes_add_to_the_sysfs_rates);
@@ -2773,6 +2958,9 @@ SUITE(tunnels_api)
     RUN_TEST(get_put_get_keeps_kernel_tcp);
     RUN_TEST(put_failback_round_trips_and_must_be_a_bool);
     RUN_TEST(put_desync_tunnel_roundtrips);
+    RUN_TEST(put_desync_fallback_roundtrips);
+    RUN_TEST(put_deleting_a_fallback_target_400_names_both);
+    RUN_TEST(put_disabling_a_fallback_target_200);
     RUN_TEST(put_desync_with_sources_400);
     RUN_TEST(probe_on_desync_409);
     RUN_TEST(speedtest_on_desync_409);
@@ -2780,6 +2968,8 @@ SUITE(tunnels_api)
     RUN_TEST(preview_on_desync_409);
     RUN_TEST(desync_snapshot_200);
     RUN_TEST(snapshot_carries_proto_and_closed);
+    RUN_TEST(desync_snapshot_reports_via_rows);
+    RUN_TEST(state_reports_fallback_target_and_up);
     RUN_TEST(desync_snapshot_empty_when_not_live);
     RUN_TEST(desync_snapshot_404);
     RUN_TEST(desync_snapshot_409_nodes_tunnel);

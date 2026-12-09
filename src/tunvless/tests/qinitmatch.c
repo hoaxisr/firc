@@ -704,6 +704,307 @@ static void token_survives_seal_and_parse(void) {
     check("no token parses to null", 1, q.token == NULL && q.token_len == 0);
 }
 
+static const uint8_t rfc_server_initial[135] = {
+    0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x00,
+    0x40, 0x75, 0xc0, 0xd9, 0x5a, 0x48, 0x2c, 0xd0, 0x99, 0x1c, 0xd2, 0x5b, 0x0a, 0xac, 0x40, 0x6a,
+    0x58, 0x16, 0xb6, 0x39, 0x41, 0x00, 0xf3, 0x7a, 0x1c, 0x69, 0x79, 0x75, 0x54, 0x78, 0x0b, 0xb3,
+    0x8c, 0xc5, 0xa9, 0x9f, 0x5e, 0xde, 0x4c, 0xf7, 0x3c, 0x3e, 0xc2, 0x49, 0x3a, 0x18, 0x39, 0xb3,
+    0xdb, 0xcb, 0xa3, 0xf6, 0xea, 0x46, 0xc5, 0xb7, 0x68, 0x4d, 0xf3, 0x54, 0x8e, 0x7d, 0xde, 0xb9,
+    0xc3, 0xbf, 0x9c, 0x73, 0xcc, 0x3f, 0x3b, 0xde, 0xd7, 0x4b, 0x56, 0x2b, 0xfb, 0x19, 0xfb, 0x84,
+    0x02, 0x2f, 0x8e, 0xf4, 0xcd, 0xd9, 0x37, 0x95, 0xd7, 0x7d, 0x06, 0xed, 0xbb, 0x7a, 0xaf, 0x2f,
+    0x58, 0x89, 0x18, 0x50, 0xab, 0xbd, 0xca, 0x3d, 0x20, 0x39, 0x8c, 0x27, 0x64, 0x56, 0xcb, 0xc4,
+    0x21, 0x58, 0x40, 0x7d, 0xd0, 0x74, 0xee,
+};
+
+static const uint8_t rfc_retry[36] = {
+    0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x74,
+    0x6f, 0x6b, 0x65, 0x6e, 0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d, 0x82, 0x90, 0x58, 0xfb, 0x3f,
+    0x0f, 0x24, 0x96, 0xba,
+};
+
+static const uint8_t probe_scid[8] = {0x5c, 0x1d, 0x2e, 0x3f, 0x40, 0x51, 0x62, 0x73};
+static const uint8_t server_scid[8] = {0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8};
+
+static void hex_to(const char *h, uint8_t *out) {
+    for (size_t i = 0; h[2 * i]; i++) {
+        unsigned v;
+        sscanf(h + 2 * i, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static void rfc_server_q(struct dsy_qinit *s, const uint8_t *to, uint8_t to_len) {
+    memset(s, 0, sizeof *s);
+    s->version = DSYQ_V1;
+    memcpy(s->dcid, to, to_len);
+    s->dcid_len = to_len;
+    memcpy(s->scid, server_scid, sizeof server_scid);
+    s->scid_len = sizeof server_scid;
+    hex_to("cf3a5331653c364c88f0f379b6067e37", s->key);
+    hex_to("0ac1493ca1905853b0bba03e", s->iv);
+    hex_to("c206b8d9b9f0f37644430b490eeaa314", s->hp);
+}
+
+static size_t seal_server(const struct dsy_qinit *s, const uint8_t *plain, size_t n, uint8_t *out, size_t cap) {
+    size_t len = 0;
+    check("seal_server seals", 0, dsyq_seal(s, 0, plain, n, 0, out, cap, &len));
+    return len;
+}
+
+static void client_keys_match_rfc9001_a1(void) {
+    struct dsy_qinit q;
+    memset(&q, 0xa5, sizeof q);
+    check("client_keys: v1 builds", 0, dsyq_client_keys(&q, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    check_hex("client_keys: key", "1f369613dd76d5467730efcbe3b1a22d", q.key, 16);
+    check_hex("client_keys: iv", "fa044b2f42a3fd3b46fb255c", q.iv, 12);
+    check_hex("client_keys: hp", "9f50449e04a0e810283a1e9933adedd2", q.hp, 16);
+    check("client_keys: version", (long)DSYQ_V1, (long)q.version);
+    check("client_keys: dcid_len", 8, q.dcid_len);
+    check_mem("client_keys: dcid", rfc_dcid, q.dcid, 8);
+    check("client_keys: scid_len", 8, q.scid_len);
+    check_mem("client_keys: scid", probe_scid, q.scid, 8);
+    check("client_keys: no token", 1, q.token == NULL && q.token_len == 0);
+    uint8_t big[21] = {0};
+    check("client_keys: a dcid of 21 refused", -1, dsyq_client_keys(&q, DSYQ_V1, big, 21, probe_scid, 8));
+    check("client_keys: a scid of 21 refused", -1, dsyq_client_keys(&q, DSYQ_V1, rfc_dcid, 8, big, 21));
+    check("client_keys: an empty scid builds", 0, dsyq_client_keys(&q, DSYQ_V1, rfc_dcid, 8, NULL, 0));
+    check("client_keys: empty scid_len", 0, q.scid_len);
+    check_hex("client_keys: key with empty scid", "1f369613dd76d5467730efcbe3b1a22d", q.key, 16);
+    check("client_keys: an empty dcid builds", 0, dsyq_client_keys(&q, DSYQ_V1, NULL, 0, probe_scid, 8));
+    check("client_keys: empty dcid_len", 0, q.dcid_len);
+}
+
+static void server_initial_with_serverhello_is_an_answer(void) {
+    struct dsy_qinit probe;
+    check("sh_answer: probe keys", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, NULL, 0));
+    check("sh_answer: rfc server initial is an answer", 1,
+          dsyq_server_answer(&probe, rfc_server_initial, sizeof rfc_server_initial));
+    uint8_t tail[sizeof rfc_server_initial + 40];
+    memcpy(tail, rfc_server_initial, sizeof rfc_server_initial);
+    memset(tail + sizeof rfc_server_initial, 0x5a, 40);
+    check("sh_answer: a coalesced tail still answers", 1, dsyq_server_answer(&probe, tail, sizeof tail));
+    check("sh_answer: one byte short is not", 0,
+          dsyq_server_answer(&probe, rfc_server_initial, sizeof rfc_server_initial - 1));
+
+    check("sh_answer: probe with an 8-byte scid", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    struct dsy_qinit s;
+    rfc_server_q(&s, probe_scid, 8);
+    static const uint8_t ack_sh[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x04, 0x02, 0x00, 0x00, 0x56};
+    uint8_t pkt[256];
+    size_t n = seal_server(&s, ack_sh, sizeof ack_sh, pkt, sizeof pkt);
+    check("sh_answer: ack then serverhello is an answer", 1, dsyq_server_answer(&probe, pkt, n));
+    static const uint8_t pad_sh[] = {0x00, 0x00, 0x01, 0x06, 0x00, 0x04, 0x02, 0x00, 0x00, 0x56, 0x00, 0x00};
+    n = seal_server(&s, pad_sh, sizeof pad_sh, pkt, sizeof pkt);
+    check("sh_answer: padding and ping then serverhello is an answer", 1, dsyq_server_answer(&probe, pkt, n));
+}
+
+static void server_initial_without_serverhello_is_not_a_win(void) {
+    struct dsy_qinit probe, s;
+    check("no_sh: probe keys", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    rfc_server_q(&s, probe_scid, 8);
+    uint8_t pkt[256];
+    static const uint8_t close_tp[] = {0x1c, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    size_t n = seal_server(&s, close_tp, sizeof close_tp, pkt, sizeof pkt);
+    check("no_sh: connection_close is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+    static const uint8_t ack_close[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x0a, 0x06, 0x00, 0x00, 0x00, 0x00};
+    n = seal_server(&s, ack_close, sizeof ack_close, pkt, sizeof pkt);
+    check("no_sh: ack then connection_close is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+    static const uint8_t ack_only[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    n = seal_server(&s, ack_only, sizeof ack_only, pkt, sizeof pkt);
+    check("no_sh: an ack alone is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+    static const uint8_t late_sh[] = {0x06, 0x0a, 0x04, 0x02, 0x00, 0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00};
+    n = seal_server(&s, late_sh, sizeof late_sh, pkt, sizeof pkt);
+    check("no_sh: a serverhello byte past offset 0 is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+    static const uint8_t other_hs[] = {0x06, 0x00, 0x04, 0x08, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00};
+    n = seal_server(&s, other_hs, sizeof other_hs, pkt, sizeof pkt);
+    check("no_sh: another handshake message is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+    struct dsy_qinit c = probe;
+    memcpy(c.dcid, probe_scid, 8);
+    c.dcid_len = 8;
+    memcpy(c.scid, server_scid, 8);
+    static const uint8_t sh[] = {0x06, 0x00, 0x04, 0x02, 0x00, 0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00};
+    n = seal_server(&c, sh, sizeof sh, pkt, sizeof pkt);
+    check("no_sh: sealed with the client keys is not a win", 0, dsyq_server_answer(&probe, pkt, n));
+}
+
+static const uint8_t v1_retry[42] = {
+    0xf5, 0x00, 0x00, 0x00, 0x01, 0x08, 0x5c, 0x1d, 0x2e, 0x3f, 0x40, 0x51, 0x62, 0x73, 0x08, 0xe1,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0x74, 0x6f, 0x6b, 0xc2, 0x5e, 0x33, 0x11, 0x93, 0x79,
+    0xa3, 0x88, 0x9f, 0x5b, 0xef, 0x32, 0x91, 0xc1, 0xf3, 0x20,
+};
+
+static const uint8_t v2_retry[42] = {
+    0xc5, 0x6b, 0x33, 0x43, 0xcf, 0x08, 0x5c, 0x1d, 0x2e, 0x3f, 0x40, 0x51, 0x62, 0x73, 0x08, 0xe1,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0x74, 0x6f, 0x6b, 0x21, 0xab, 0x03, 0xea, 0xf5, 0xb9,
+    0x90, 0x07, 0x49, 0x5a, 0xf6, 0xaf, 0xa8, 0x39, 0x58, 0x64,
+};
+
+static const uint8_t v1_retry_no_token[39] = {
+    0xf5, 0x00, 0x00, 0x00, 0x01, 0x08, 0x5c, 0x1d, 0x2e, 0x3f, 0x40, 0x51, 0x62, 0x73, 0x08, 0xe1,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0x35, 0xaa, 0x6e, 0x24, 0xe6, 0x3f, 0x63, 0x29, 0xe3,
+    0x10, 0x6c, 0x9f, 0x80, 0x1a, 0x9f, 0x57,
+};
+
+static size_t vn_full(uint8_t *b, const uint8_t *dcid, uint8_t dl, const uint8_t *echo, const uint8_t *vers, size_t vn) {
+    size_t i = 0;
+    b[i++] = 0xaa;
+    b[i++] = 0;
+    b[i++] = 0;
+    b[i++] = 0;
+    b[i++] = 0;
+    b[i++] = dl;
+    if (dl) memcpy(b + i, dcid, dl);
+    i += dl;
+    b[i++] = 8;
+    memcpy(b + i, echo, 8);
+    i += 8;
+    memcpy(b + i, vers, vn);
+    return i + vn;
+}
+
+static const uint8_t vers_v2[] = {0x6b, 0x33, 0x43, 0xcf};
+
+static size_t vn_to(uint8_t *b, const uint8_t *dcid, uint8_t dl) {
+    return vn_full(b, dcid, dl, rfc_dcid, vers_v2, sizeof vers_v2);
+}
+
+static void retry_and_vn_to_the_scid_are_answers(void) {
+    struct dsy_qinit probe;
+    check("retry_vn: probe with an empty scid", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, NULL, 0));
+    check("retry_vn: rfc retry is an answer", 1, dsyq_server_answer(&probe, rfc_retry, sizeof rfc_retry));
+    uint8_t vn[64];
+    size_t n = vn_to(vn, NULL, 0);
+    check("retry_vn: vn to the empty scid is an answer", 1, dsyq_server_answer(&probe, vn, n));
+    check("retry_vn: probe with an 8-byte scid", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    n = vn_to(vn, probe_scid, 8);
+    check("retry_vn: vn to the scid is an answer", 1, dsyq_server_answer(&probe, vn, n));
+    check("retry_vn: retry to the scid is an answer", 1, dsyq_server_answer(&probe, v1_retry, sizeof v1_retry));
+    uint8_t rt[sizeof v1_retry];
+    memcpy(rt, v1_retry, sizeof rt);
+    memcpy(rt + 1, "\x1a\x2a\x3a\x4a", 4);
+    check("retry_vn: a retry of an unknown version is not", 0, dsyq_server_answer(&probe, rt, sizeof rt));
+    check("retry_vn: a v2 retry to a v1 probe is not", 0, dsyq_server_answer(&probe, v2_retry, sizeof v2_retry));
+}
+
+static void retry_tags_and_vn_lists_are_checked(void) {
+    struct dsy_qinit probe;
+    check("retry_tag: probe with an 8-byte scid", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    uint8_t rt[sizeof v1_retry];
+    memcpy(rt, v1_retry, sizeof rt);
+    rt[sizeof rt - 1] ^= 1;
+    check("retry_tag: a bad tag is not an answer", 0, dsyq_server_answer(&probe, rt, sizeof rt));
+    memcpy(rt, v1_retry, sizeof rt);
+    rt[24] ^= 1;
+    check("retry_tag: a changed token is not an answer", 0, dsyq_server_answer(&probe, rt, sizeof rt));
+    check("retry_tag: an empty token is not an answer", 0,
+          dsyq_server_answer(&probe, v1_retry_no_token, sizeof v1_retry_no_token));
+    check("retry_tag: a retry shorter than its tag is not", 0, dsyq_server_answer(&probe, v1_retry, 30));
+    struct dsy_qinit other;
+    check("retry_tag: probe of another dcid", 0, dsyq_client_keys(&other, DSYQ_V1, my_dcid, 8, probe_scid, 8));
+    check("retry_tag: a tag over another dcid is not an answer", 0,
+          dsyq_server_answer(&other, v1_retry, sizeof v1_retry));
+    struct dsy_qinit p2;
+    check("retry_tag: v2 probe", 0, dsyq_client_keys(&p2, DSYQ_V2, rfc_dcid, 8, probe_scid, 8));
+    check("retry_tag: a v2 retry to a v2 probe is an answer", 1, dsyq_server_answer(&p2, v2_retry, sizeof v2_retry));
+    memcpy(rt, v1_retry, sizeof rt);
+    memcpy(rt + 1, "\x6b\x33\x43\xcf", 4);
+    rt[0] = 0xc5;
+    check("retry_tag: a v1 tag on a v2 retry is not an answer", 0, dsyq_server_answer(&p2, rt, sizeof rt));
+
+    uint8_t vn[64];
+    static const uint8_t vers_v1[] = {0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00, 0x00, 0x01};
+    size_t n = vn_full(vn, probe_scid, 8, rfc_dcid, vers_v1, sizeof vers_v1);
+    check("vn_list: a vn listing v1 is not an answer", 0, dsyq_server_answer(&probe, vn, n));
+    n = vn_full(vn, probe_scid, 8, rfc_dcid, vers_v1, 0);
+    check("vn_list: an empty list is not an answer", 0, dsyq_server_answer(&probe, vn, n));
+    memset(vn, 0xee, sizeof vn);
+    n = vn_full(vn, probe_scid, 8, rfc_dcid, vers_v1, 6);
+    check("vn_list: a list cut inside a version is not an answer", 0, dsyq_server_answer(&probe, vn, n));
+    n = vn_full(vn, probe_scid, 8, my_dcid, vers_v2, sizeof vers_v2);
+    check("vn_list: a vn echoing another dcid is not an answer", 0, dsyq_server_answer(&probe, vn, n));
+    static const uint8_t vers_two[] = {0x6b, 0x33, 0x43, 0xcf, 0xff, 0x00, 0x00, 0x1d};
+    n = vn_full(vn, probe_scid, 8, rfc_dcid, vers_two, sizeof vers_two);
+    check("vn_list: a vn listing v2 and draft-29 is an answer", 1, dsyq_server_answer(&probe, vn, n));
+    n = vn_full(vn, probe_scid, 8, rfc_dcid, vers_v1 + 4, 4);
+    check("vn_list: a v2 probe takes a vn listing v1", 1, dsyq_server_answer(&p2, vn, n));
+}
+
+static void coalesced_initials_are_walked(void) {
+    struct dsy_qinit probe, s;
+    check("coalesced: probe keys", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    rfc_server_q(&s, probe_scid, 8);
+    static const uint8_t ack_only[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t sh[] = {0x06, 0x00, 0x04, 0x02, 0x00, 0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t close_tp[] = {0x1c, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t dg[512];
+    size_t a = seal_server(&s, ack_only, sizeof ack_only, dg, sizeof dg);
+    size_t b = seal_server(&s, sh, sizeof sh, dg + a, sizeof dg - a);
+    check("coalesced: ack initial then serverhello initial is an answer", 1, dsyq_server_answer(&probe, dg, a + b));
+    b = seal_server(&s, close_tp, sizeof close_tp, dg + a, sizeof dg - a);
+    check("coalesced: ack initial then close initial is not", 0, dsyq_server_answer(&probe, dg, a + b));
+    memset(dg + a, 0x5a, 60);
+    check("coalesced: ack initial then junk is not", 0, dsyq_server_answer(&probe, dg, a + 60));
+    uint8_t other[8];
+    memcpy(other, probe_scid, 8);
+    other[7] ^= 1;
+    struct dsy_qinit s2;
+    rfc_server_q(&s2, other, 8);
+    b = seal_server(&s2, sh, sizeof sh, dg + a, sizeof dg - a);
+    check("coalesced: a second initial to another scid is not", 0, dsyq_server_answer(&probe, dg, a + b));
+}
+
+static void junk_and_other_scid_are_not(void) {
+    struct dsy_qinit probe;
+    check("junk: probe with an 8-byte scid", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
+    check("junk: rfc server initial to another scid", 0,
+          dsyq_server_answer(&probe, rfc_server_initial, sizeof rfc_server_initial));
+    check("junk: rfc retry to another scid", 0, dsyq_server_answer(&probe, rfc_retry, sizeof rfc_retry));
+    uint8_t vn[64];
+    uint8_t other[8];
+    memcpy(other, probe_scid, 8);
+    other[7] ^= 1;
+    size_t n = vn_to(vn, other, 8);
+    check("junk: vn to another scid", 0, dsyq_server_answer(&probe, vn, n));
+    n = vn_to(vn, probe_scid, 7);
+    check("junk: vn to a shorter scid", 0, dsyq_server_answer(&probe, vn, n));
+    n = vn_to(vn, probe_scid, 8);
+    check("junk: vn cut inside its dcid", 0, dsyq_server_answer(&probe, vn, 10));
+    uint8_t junk[1200];
+    for (size_t i = 0; i < sizeof junk; i++) junk[i] = (uint8_t)(i * 37 + 11);
+    junk[0] = 0xc3;
+    memcpy(junk + 1, "\x00\x00\x00\x01", 4);
+    junk[5] = 8;
+    memcpy(junk + 6, probe_scid, 8);
+    junk[14] = 0;
+    junk[15] = 0;
+    junk[16] = 0x44;
+    junk[17] = 0x90;
+    check("junk: an injected initial to the scid does not open", 0, dsyq_server_answer(&probe, junk, sizeof junk));
+    struct dsy_qinit s;
+    rfc_server_q(&s, probe_scid, 8);
+    static const uint8_t sh[] = {0x06, 0x00, 0x04, 0x02, 0x00, 0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t pkt[256];
+    n = seal_server(&s, sh, sizeof sh, pkt, sizeof pkt);
+    check("junk: control, a sealed serverhello answers", 1, dsyq_server_answer(&probe, pkt, n));
+    pkt[0] = (uint8_t)((pkt[0] & 0xcf) | 0x20);
+    check("junk: the same as a handshake packet is not", 0, dsyq_server_answer(&probe, pkt, n));
+    n = seal_server(&s, sh, sizeof sh, pkt, sizeof pkt);
+    pkt[0] &= 0x7f;
+    check("junk: a short header is not", 0, dsyq_server_answer(&probe, pkt, n));
+    n = seal_server(&s, sh, sizeof sh, pkt, sizeof pkt);
+    memcpy(pkt + 1, "\x1a\x2a\x3a\x4a", 4);
+    check("junk: an unknown version is not", 0, dsyq_server_answer(&probe, pkt, n));
+    n = seal_server(&s, sh, sizeof sh, pkt, sizeof pkt);
+    pkt[n - 1] ^= 1;
+    check("junk: a flipped tag is not", 0, dsyq_server_answer(&probe, pkt, n));
+    struct dsy_qinit wrong;
+    check("junk: probe of another dcid", 0, dsyq_client_keys(&wrong, DSYQ_V1, my_dcid, 8, NULL, 0));
+    check("junk: rfc server initial under another dcid", 0,
+          dsyq_server_answer(&wrong, rfc_server_initial, sizeof rfc_server_initial));
+    check("junk: nothing", 0, dsyq_server_answer(&probe, rfc_server_initial, 0));
+    check("junk: six bytes", 0, dsyq_server_answer(&probe, rfc_server_initial, 6));
+}
+
 int main(void) {
     v1_client_initial_keys_match_rfc9001();
     v2_client_initial_keys_match_rfc9369();
@@ -726,5 +1027,12 @@ int main(void) {
     seal_rejects_oversized_plain();
     open_refuses_a_sample_past_the_packet();
     token_survives_seal_and_parse();
+    client_keys_match_rfc9001_a1();
+    server_initial_with_serverhello_is_an_answer();
+    server_initial_without_serverhello_is_not_a_win();
+    retry_and_vn_to_the_scid_are_answers();
+    junk_and_other_scid_are_not();
+    retry_tags_and_vn_lists_are_checked();
+    coalesced_initials_are_walked();
     return unit_done("qinitmatch");
 }

@@ -404,7 +404,7 @@ $(BUILDDIR)/tests/test_system: tests/unit/test_system.c $(LIB_OBJS) $(TEST_SUPPO
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(SYSTEM_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
-TUNNELS_API_WRAP := -Wl,--wrap=firc_tunrun_desync_clear
+TUNNELS_API_WRAP := -Wl,--wrap=firc_tunrun_desync_clear,--wrap=firc_tunrun_fallback_up
 
 $(BUILDDIR)/tests/test_tunnels_api: tests/unit/test_tunnels_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)

@@ -1178,9 +1178,96 @@ TEST fixtures_gain_only_desync_false(void) {
             lines++;
         }
         ASSERT_EQm(names[i], t.n, lines);
+        ASSERTm(names[i], strstr(emitted, "desyncFallback") == NULL);
         firc_tunnels_free(&t);
     }
     ASSERT(loaded >= 5);
+    PASS();
+}
+
+#define FB_D "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+#define FB_V "  - id: v\n    device: tunvless1\n    enable: false\n"
+#define FB_W "  - id: w\n    device: tunvless2\n    enable: false\n"
+
+static int fallback_roundtrip(const char *doc, const char *want)
+{
+    firc_tunnels_t t = {0}, again = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    int ok = firc_tunnels_load_buffer(&t, doc, strlen(doc), &e) == FIRC_OK && strcmp(t.t[0].desync_fallback, want) == 0 &&
+             saved_text(&t, emitted, sizeof emitted) && strstr(emitted, "desyncFallback") != NULL &&
+             firc_tunnels_load_buffer(&again, emitted, strlen(emitted), &e) == FIRC_OK &&
+             strcmp(again.t[0].desync_fallback, want) == 0;
+    firc_tunnels_free(&t);
+    firc_tunnels_free(&again);
+    return ok;
+}
+
+TEST desync_fallback_parses_and_emits_both_forms(void) {
+    ASSERT(fallback_roundtrip(FB_D "    desyncFallback: v\n" FB_V, "v"));
+    ASSERT(fallback_roundtrip(FB_D "    desyncFallback: \"iface:eth3\"\n" FB_V, "iface:eth3"));
+    PASS();
+}
+
+TEST desync_fallback_absent_emits_nothing(void) {
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, FB_D FB_V, sizeof FB_D FB_V - 1, &e));
+    ASSERT_STR_EQ("", t.t[0].desync_fallback);
+    ASSERT(saved_text(&t, emitted, sizeof emitted));
+    ASSERT(strstr(emitted, "desyncFallback") == NULL);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
+TEST desync_fallback_on_an_ordinary_tunnel_is_refused(void) {
+    ASSERT(refused("tunnels:\n  - id: v\n    device: tunvless1\n    enable: false\n    desyncFallback: w\n" FB_W,
+                   "tunnels[0].desyncFallback", "only a desync tunnel has a fallback"));
+    PASS();
+}
+
+TEST a_malformed_desync_fallback_is_refused(void) {
+    ASSERT(refused(FB_D "    desyncFallback: \"x:y\"\n" FB_V, "tunnels[0].desyncFallback",
+                   "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(FB_D "    desyncFallback: \"iface:\"\n" FB_V, "tunnels[0].desyncFallback",
+                   "a tunnel id, iface:<name> or empty"));
+    PASS();
+}
+
+TEST a_desync_fallback_must_be_an_ordinary_tunnel(void) {
+    ASSERT(refused(FB_D "    desyncFallback: d\n" FB_V, "tunnels[0].desyncFallback",
+                   "a desync fallback must be an ordinary tunnel"));
+    ASSERT(refused(FB_D "    desyncFallback: e\n  - id: e\n    device: tunvless1\n    enable: false\n    desync: true\n",
+                   "tunnels[0].desyncFallback", "a desync fallback must be an ordinary tunnel"));
+    PASS();
+}
+
+TEST a_desync_fallback_naming_no_tunnel_is_refused(void) {
+    ASSERT(refused(FB_D "    desyncFallback: zz\n" FB_V, "tunnels[0].desyncFallback",
+                   "tunnel zz is the fallback of desync tunnel d"));
+    PASS();
+}
+
+TEST a_desync_fallback_on_a_tunnel_device_is_refused(void) {
+    ASSERT(refused(FB_D "    desyncFallback: \"iface:tunvless1\"\n" FB_V, "tunnels[0].desyncFallback",
+                   "use the tunnel id, not its device"));
+    PASS();
+}
+
+TEST a_desync_fallback_cannot_be_the_tunnels_own_uplink(void) {
+    ASSERT(refused(FB_D "    uplink: \"iface:eth3\"\n    desyncFallback: \"iface:eth3\"\n" FB_V,
+                   "tunnels[0].desyncFallback", "the fallback cannot be the tunnel's own uplink"));
+    PASS();
+}
+
+TEST a_desync_fallback_iface_is_not_confused_with_a_non_iface_uplink(void) {
+    ASSERT(fallback_roundtrip(FB_D "    uplink: auto\n    desyncFallback: \"iface:eth3\"\n" FB_V, "iface:eth3"));
+    PASS();
+}
+
+TEST desync_fallback_target_change_keeps_argv(void) {
+    ASSERT_EQ(3, same_after_in(FB_D "    desyncFallback: v\n" FB_V FB_W, "desyncFallback: v", "desyncFallback: w"));
     PASS();
 }
 
@@ -1586,6 +1673,16 @@ int main(int argc, char **argv) {
     RUN_TEST(desync_with_an_interface_uplink_loads_and_round_trips);
     RUN_TEST(an_interface_uplink_naming_a_desync_device_is_refused);
     RUN_TEST(fixtures_gain_only_desync_false);
+    RUN_TEST(desync_fallback_parses_and_emits_both_forms);
+    RUN_TEST(desync_fallback_absent_emits_nothing);
+    RUN_TEST(desync_fallback_on_an_ordinary_tunnel_is_refused);
+    RUN_TEST(a_malformed_desync_fallback_is_refused);
+    RUN_TEST(a_desync_fallback_must_be_an_ordinary_tunnel);
+    RUN_TEST(a_desync_fallback_naming_no_tunnel_is_refused);
+    RUN_TEST(a_desync_fallback_on_a_tunnel_device_is_refused);
+    RUN_TEST(a_desync_fallback_cannot_be_the_tunnels_own_uplink);
+    RUN_TEST(a_desync_fallback_iface_is_not_confused_with_a_non_iface_uplink);
+    RUN_TEST(desync_fallback_target_change_keeps_argv);
     RUN_TEST(save_then_load_is_the_same_tunnel);
     RUN_TEST(a_file_others_can_read_is_warned_about_once);
     RUN_TEST(a_missing_file_is_no_tunnels);

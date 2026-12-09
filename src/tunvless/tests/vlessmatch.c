@@ -3083,6 +3083,13 @@ int main(void) {
             check_str(what, why_want[i], why);
         }
 
+        {
+            static const char *code_want[] = { "tls", "tls", "decoy", "tls", "tls", "tls_closed", "tls", "tls" };
+            struct ck k;
+            transport_ck(rc, &node, &k);
+            snprintf(what, sizeof(what), "%s: check code", plans[i].name);
+            check_str(what, code_want[i], ck_name(k.code));
+        }
         /* catches: a group the client cannot finish or a HelloRetryRequest told as a bad share or record */
         if (text_want[i][0]) {
             snprintf(what, sizeof(what), "%s: error text", plans[i].name);
@@ -3400,6 +3407,29 @@ int main(void) {
 
             snprintf(what, sizeof(what), "%s: nothing left on the heap", tls_plans[i].name);
             check(what, 0, LEAK_CHECK());
+        }
+        {
+            struct plan name = { .name = "ck name", .chain = LEAF_NAME };
+            struct plan twice = { .name = "ck twice", .chain = LEAF_OK, .cert_twice = 1 };
+            struct vless_node tn;
+            node_tls(&tn, "tcp");
+            struct ck k;
+            check("codes: a leaf for another name fails", TLS13_ECERT, run_case(&name, &tn, NULL, 0, NULL));
+            transport_ck(TLS13_ECERT, &tn, &k);
+            check_str("codes: a leaf for another name is cert_chain", "cert_chain", ck_name(k.code));
+            check("codes: the certificate twice fails", TLS13_ECERT, run_case(&twice, &tn, NULL, 0, NULL));
+            transport_ck(TLS13_ECERT, &tn, &k);
+            check_str("codes: the certificate twice after a chain failure is tls", "tls", ck_name(k.code));
+            check("codes: a chain failure again", TLS13_ECERT, run_case(&name, &tn, NULL, 0, NULL));
+            struct tls13 t;
+            memset(&t, 0, sizeof t);
+            struct tls13_auth a;
+            memset(&a, 0, sizeof a);
+            a.host = "";
+            check("codes: an empty name returns early", TLS13_ECERT, tls13_handshake_auth(&t, -1, NULL, 0, NULL, &a));
+            transport_ck(TLS13_ECERT, &tn, &k);
+            check_str("codes: the early return after a chain failure is tls", "tls", ck_name(k.code));
+            check_str("codes: the early return leaves no old reason", "", tls13_verify_reason());
         }
         /* Catches the key schedule (handshake secret, both handshake traffic secrets, the server's handshake key) left on the stack after a handshake, whole or failed. */
         {

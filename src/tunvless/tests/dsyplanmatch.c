@@ -1,4 +1,17 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sched.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +21,7 @@
 #include "../src/desync/dsyblob.h"
 #include "../src/desync/dsygolden.h"
 #include "../src/desync/dsyplan.h"
+#include "../src/desync/dsyflow.h"
 
 #define F ((long)dsy_fake_default_tls_len)
 
@@ -459,6 +473,105 @@ static void packet_bound(void) {
     check("80 packets refused leaves no packets", 0, pl.n);
 }
 
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int lo_up(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    snprintf(r.ifr_name, sizeof r.ifr_name, "lo");
+    int rc = ioctl(fd, SIOCGIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP;
+    if (rc == 0) rc = ioctl(fd, SIOCSIFFLAGS, &r);
+    close(fd);
+    return rc;
+}
+
+static size_t long_hello(uint8_t *out) {
+    size_t base = sizeof dsy_hello_rutracker, pad = 1541, total = base + 4 + pad;
+    memcpy(out, dsy_hello_rutracker, base);
+    size_t o = base;
+    out[o++] = 0x00;
+    out[o++] = 0x15;
+    out[o++] = (uint8_t)(pad >> 8);
+    out[o++] = (uint8_t)(pad & 0xff);
+    memset(out + o, 0, pad);
+    o += pad;
+    out[3] = (uint8_t)((total - 5) >> 8);
+    out[4] = (uint8_t)((total - 5) & 0xff);
+    out[6] = (uint8_t)((total - 9) >> 16);
+    out[7] = (uint8_t)((total - 9) >> 8);
+    out[8] = (uint8_t)((total - 9) & 0xff);
+    uint16_t ev = (uint16_t)(((out[98] << 8) | out[99]) + 4 + pad);
+    out[98] = (uint8_t)(ev >> 8);
+    out[99] = (uint8_t)(ev & 0xff);
+    return o;
+}
+
+static int stalled_play_child(void) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
+    if (lo_up() != 0) return 77;
+    alarm(5);
+    int small = 1;
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(ls, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 1) != 0) return 77;
+    socklen_t l = sizeof a;
+    getsockname(ls, (struct sockaddr *)&a, &l);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    if (connect(c, (struct sockaddr *)&a, sizeof a) != 0) return 77;
+    if (accept(ls, NULL, NULL) < 0) return 77;
+    int fl = fcntl(c, F_GETFL, 0);
+    fcntl(c, F_SETFL, fl | O_NONBLOCK);
+    static uint8_t junk[65536];
+    for (int i = 0; i < 4096; i++) {
+        ssize_t w = send(c, junk, sizeof junk, MSG_NOSIGNAL);
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (w < 0) return 3;
+    }
+    fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct dsy_profile p = golden(1);
+    static uint8_t hello[2048];
+    size_t hn = long_hello(hello);
+    struct dsy_hello h;
+    if (dsy_hello_parse(hello, hn, &h) != 1) return 4;
+    uint64_t t0 = mono_ms();
+    int rc = dsy_play(c, 0, hello, hn, &p);
+    int e = errno;
+    uint64_t took = mono_ms() - t0;
+    printf("     stalled play: rc %d after %llu ms\n", rc, (unsigned long long)took);
+    if (rc != -1) return 6;
+    if (took < 900 || took > 1600) return 7;
+    if (e != ETIMEDOUT) return 8;
+    return 0;
+}
+
+static void stalled_play_gives_up_after_one_send_timeout(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int rc = stalled_play_child();
+        fflush(stdout);
+        _exit(rc);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+        printf("%-62s skipped (no user namespace)\n", "stalled_play:");
+        return;
+    }
+    check("stalled_play: a play to a full peer fails after 0.9 to 1.6 s", 0,
+          WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
+}
+
 int main(void) {
     profile_1_plan();
     profile_6_plan();
@@ -480,5 +593,6 @@ int main(void) {
     plan_reused();
     buffer_bound();
     packet_bound();
+    stalled_play_gives_up_after_one_send_timeout();
     return unit_done("dsyplanmatch");
 }

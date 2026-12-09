@@ -39,7 +39,8 @@ firc_stable_fields_adoption_t firc_stable_fields_adopt(firc_rtnl_t *rtnl, firc_c
     for (size_t i = 0; v != NULL && i < *n; i++) {
         firc_fields_entry_t e = v[i];
         bool keep = false;
-        if (strncmp(e.owner, FIRC_MARK_TUNNEL_OWNER, sizeof(FIRC_MARK_TUNNEL_OWNER) - 1) == 0) {
+        if (strncmp(e.owner, FIRC_MARK_TUNNEL_OWNER, sizeof(FIRC_MARK_TUNNEL_OWNER) - 1) == 0 ||
+            strncmp(e.owner, FIRC_MARK_DFB_OWNER, sizeof(FIRC_MARK_DFB_OWNER) - 1) == 0) {
             keep = seed(rtnl, &e);
             if (keep) { r.tunnels++; }
         } else if (configured(cfg, e.owner)) {

@@ -18,6 +18,7 @@ struct pr {
     int64_t sid;
     uint64_t t_ready, t_sent, t_byte;
     char why[160], msg[128];
+    struct ck ck;
 };
 
 static uint64_t now_ns(void) {
@@ -55,7 +56,7 @@ static void p_refused(void *u, int64_t sid, const char *msg) {
     struct pr *p = u;
     if (!p->open || sid != p->sid) return;
     p->refused = 1;
-    snprintf(p->msg, sizeof p->msg, "%s", msg && msg[0] ? msg : "no reason given");
+    snprintf(p->msg, sizeof p->msg, "%s", msg ? msg : "");
 }
 
 static void p_sclose(void *u, int64_t sid, int how) {
@@ -73,6 +74,20 @@ static void p_closed(void *u, int reason, const char *why) {
     (void)reason;
     p->closed = 1;
     snprintf(p->why, sizeof p->why, "%s", why && why[0] ? why : "the connection closed");
+}
+
+static void closed_ck(struct pr *p) {
+    if (hy2c_fail_ck(p->c, &p->ck)) return;
+    int t = hy2c_tls_code(p->c);
+    if (t) {
+        ck_fill(&p->ck, (enum ck_code)t, NULL);
+    } else if (hy2c_by_peer(p->c)) {
+        char a[64];
+        hy2c_peer_reason(p->c, a, sizeof a);
+        ck_fill(&p->ck, CK_QUIC_CLOSED, a);
+    } else {
+        ck_fill(&p->ck, CK_QUIC, NULL);
+    }
 }
 
 static const struct hy2c_ops g_ops = {
@@ -127,6 +142,7 @@ static int targets(struct pr *p, const struct probe_target *tg, size_t count, ui
         if (r == 0) r = hy2_run(p->c, until, target_step, p, NULL);
         if (r == 3) {
             snprintf(why, why_n, "the check request does not fit");
+            ck_set(CK_LOCAL, NULL);
             rc = HY2_ECHECK;
         } else if (r == 1 || (p->rx_n && !p->closed)) {
             if (ttfb_ms) *ttfb_ms = ms_of(p->t_byte - p->t_sent);
@@ -139,13 +155,22 @@ static int targets(struct pr *p, const struct probe_target *tg, size_t count, ui
         if (p->open && !p->ended && !p->closed) hy2c_tcp_close(p->c, p->sid);
         if (p->closed) {
             snprintf(why, why_n, "%s", p->why);
+            closed_ck(p);
+            ck_set(p->ck.code, p->ck.arg);
             return HY2_RUN_CLOSED;
         }
         if (rc == HY2_ECHECK && (r == 3 || p->rx_n)) continue;
         rc = HY2_RUN_TIMEOUT;
-        if (p->refused) snprintf(why, why_n, "%s refused: %s", tg[k].host, p->msg);
-        else if (p->ended) snprintf(why, why_n, "%s ended the stream with no data", tg[k].host);
-        else snprintf(why, why_n, "the node relayed no data from %s", tg[k].host);
+        if (p->refused) {
+            snprintf(why, why_n, "%s refused: %s", tg[k].host, p->msg[0] ? p->msg : "no reason given");
+            ck_set(CK_TARGET_UNREACHABLE, p->msg);
+        } else if (p->ended) {
+            snprintf(why, why_n, "%s ended the stream with no data", tg[k].host);
+            ck_set(CK_TARGET_NO_DATA, NULL);
+        } else {
+            snprintf(why, why_n, "the node relayed no data from %s", tg[k].host);
+            ck_set(CK_TARGET_NO_DATA, NULL);
+        }
     }
     return rc;
 }
@@ -167,9 +192,16 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
     for (unsigned i = 0;; i++) {
         int count = hy2_nodecfg(n, i, &cfg);
         if (count < 0) {
-            if (count == HY2_ENOADDR) snprintf(why, why_n, "%s does not resolve", n->host);
-            else if (count == HY2_EPIN) snprintf(why, why_n, "pinSHA256: not a hex SHA-256");
-            else snprintf(why, why_n, "out of memory");
+            if (count == HY2_ENOADDR) {
+                snprintf(why, why_n, "%s does not resolve", n->host);
+                ck_set(CK_DNS, NULL);
+            } else if (count == HY2_EPIN) {
+                snprintf(why, why_n, "pinSHA256: not a hex SHA-256");
+                ck_set(CK_BAD_LINK, "pinSHA256");
+            } else {
+                snprintf(why, why_n, "out of memory");
+                ck_set(CK_LOCAL, NULL);
+            }
             return count;
         }
         cfg.c.qc.keepalive_ms = 0;
@@ -181,12 +213,21 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
         int rc = hy2c_open(&cfg.c, &g_ops, &p, &p.c);
         if (rc == 0) {
             rc = hy2_run(p.c, hear < end ? hear : end, ready_step, &p, NULL);
-            if (rc == HY2_RUN_TIMEOUT && !heard(p.c) && n->ports[0])
+            int silent = rc == HY2_RUN_TIMEOUT && !heard(p.c);
+            if (silent && n->ports[0])
                 snprintf(p.why, sizeof p.why, "no answer from %s on port %u", cfg.ip, (unsigned)cfg.c.qc.port);
-            else if (rc == HY2_RUN_TIMEOUT && !heard(p.c)) snprintf(p.why, sizeof p.why, "no answer from %s", cfg.ip);
+            else if (silent) snprintf(p.why, sizeof p.why, "no answer from %s", cfg.ip);
             else if (rc == HY2_RUN_TIMEOUT) rc = hy2_run(p.c, end, ready_step, &p, NULL);
-            if (rc == QC_ESOCK) snprintf(p.why, sizeof p.why, "cannot watch the socket to %s", cfg.ip);
-        } else snprintf(p.why, sizeof p.why, "cannot open a socket to %s (%d)", cfg.ip, rc);
+            if (silent) ck_fill_int(&p.ck, CK_HY2_NO_ANSWER, cfg.c.qc.port);
+            else if (p.closed) closed_ck(&p);
+            if (rc == QC_ESOCK) {
+                snprintf(p.why, sizeof p.why, "cannot watch the socket to %s", cfg.ip);
+                ck_fill(&p.ck, CK_LOCAL, NULL);
+            }
+        } else {
+            snprintf(p.why, sizeof p.why, "cannot open a socket to %s (%d)", cfg.ip, rc);
+            ck_fill(&p.ck, CK_LOCAL, NULL);
+        }
         if (p.ready) {
             if (handshake_ms) *handshake_ms = ms_of(p.t_ready - t0);
             size_t which;
@@ -200,11 +241,16 @@ static int probe(const struct vless_node *n, int timeout_s, char *why, size_t wh
             hy2c_free(p.c);
             return rc;
         }
-        if (!p.why[0]) snprintf(p.why, sizeof p.why, "%s answered but was not ready within %d s", cfg.ip, timeout_s > 0 ? timeout_s : 8);
+        if (!p.why[0]) {
+            snprintf(p.why, sizeof p.why, "%s answered but was not ready within %d s", cfg.ip,
+                     timeout_s > 0 ? timeout_s : 8);
+            ck_fill(&p.ck, CK_QUIC, NULL);
+        }
         hy2c_close(p.c);
         hy2c_free(p.c);
         if (i + 1 >= (unsigned)count || now_ns() >= end) {
             snprintf(why, why_n, "%s", p.why);
+            ck_set(p.ck.code, p.ck.arg);
             return rc ? rc : HY2_RUN_TIMEOUT;
         }
     }

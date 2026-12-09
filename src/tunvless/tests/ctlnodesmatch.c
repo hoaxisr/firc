@@ -119,6 +119,21 @@ static void on_clear(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static int g_fallback_n, g_fallback_ups[8];
+
+static void on_fallback(int up) {
+    pthread_mutex_lock(&g_mu);
+    if (g_fallback_n < 8) g_fallback_ups[g_fallback_n] = up;
+    g_fallback_n++;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int count_in(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *q = hay; (q = strstr(q, needle)) != NULL; q++) n++;
+    return n;
+}
+
 static void on_full(void) {
     pthread_mutex_lock(&g_mu);
     g_full++;
@@ -229,7 +244,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -259,6 +274,29 @@ int main(void) {
     check_str("epoch verb: a plain token", "eth3", g_epochs[0]);
     check_str("epoch verb: 15 bytes accepted", "abcdefghijklmno", g_epochs[1]);
     check("clear verb: exactly one clear", 1, g_clear_n);
+    pthread_mutex_unlock(&g_mu);
+    char fpath[] = "/tmp/ctlnodesf-XXXXXX";
+    int fo = mkstemp(fpath);
+    if (fo < 0) return 2;
+    unlink(fpath);
+    int sf = dup(2);
+    dup2(fo, 2);
+    put("fallback up\nfallback down\nfallback sideways\nfallback\nfallback up \nFallback down\n"
+        "map\n198.18.0.6 1.2.3.4\n\n");
+    int fmaps = wait_for(&g_map_ack_n, 4, 1000);
+    fflush(stderr);
+    dup2(sf, 2);
+    close(sf);
+    char fout[4096];
+    ssize_t fl = pread(fo, fout, sizeof fout - 1, 0);
+    fout[fl > 0 ? fl : 0] = 0;
+    close(fo);
+    pthread_mutex_lock(&g_mu);
+    check("fallback_verbs_reach_the_hook: read in order before the map", 4, fmaps);
+    check("fallback_verbs_reach_the_hook: two exact verbs", 2, g_fallback_n);
+    check("fallback_verbs_reach_the_hook: up passes 1", 1, g_fallback_ups[0]);
+    check("fallback_verbs_reach_the_hook: down passes 0", 0, g_fallback_ups[1]);
+    check("fallback_verbs_reach_the_hook: four inexact lines warned", 4, count_in(fout, "unknown command"));
     pthread_mutex_unlock(&g_mu);
     settle();
     /* catches: an empty or partial set published before any of its nodes resolves */

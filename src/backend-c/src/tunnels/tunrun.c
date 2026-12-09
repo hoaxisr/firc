@@ -19,6 +19,7 @@
 #include "firc/tunnodes.h"
 #include "firc/tunvless_name.h"
 #include "firc/tunwatch.h"
+#include "firc/utf8.h"
 #include "vlink.h"
 
 #define WATCH_MS 15000
@@ -66,6 +67,7 @@ typedef struct {
 typedef struct {
     char id[16];
     char device[16];
+    bool dfb;
     firc_tunnet_uplink_t u;
 } drain_t;
 
@@ -87,6 +89,16 @@ typedef struct {
     size_t n;
 } keys_t;
 
+typedef struct {
+    char key[FIRC_TUN_KEY_MAX + 1];
+    firc_tun_check_t c;
+} chk_t;
+
+typedef struct {
+    chk_t *v;
+    size_t n;
+} checks_t;
+
 typedef enum { IB_OK, IB_GONE, IB_NOT_LAN, IB_NO_ADDR } ib_verdict_t;
 
 typedef struct {
@@ -103,10 +115,17 @@ typedef struct {
     keys_t downs;
     keys_t acts;
     keys_t v6s;
+    checks_t checks;
     firc_tunwatch_t watch;
     firc_logrep_t no_node;
     ib_t ib[FIRC_TUN_MAX_INBOUNDS];
     char *sent_in;
+    int8_t dfb_sent;
+    bool dfb_up;
+    bool dfb_iface_up;
+    bool dfb_warned;
+    bool dfb_reset;
+    char dfb_clash[IF_NAMESIZE];
 } ext_t;
 
 struct firc_tunrun {
@@ -116,6 +135,7 @@ struct firc_tunrun {
     firc_tunsup_t *sup;
     firc_tunnels_t cur;
     firc_tunnet_uplink_t *up;
+    firc_tunnet_uplink_t *dfb;
     bool *ok;
     sent_t *sent;
     bool *waiting;
@@ -203,6 +223,11 @@ static bool needs_uplink(const firc_tunnel_t *tun)
     return tun->enable && tun->uplink != FIRC_UPLINK_AUTO;
 }
 
+static bool needs_dfb(const firc_tunnel_t *tun)
+{
+    return tun->enable && tun->desync && tun->desync_fallback[0] != 0;
+}
+
 static void show_uplink(firc_tunrun_t *t, size_t i)
 {
     firc_tunsup_set_uplink_ok(t->sup, t->cur.t[i].id, !needs_uplink(&t->cur.t[i]) || t->up[i].routed);
@@ -260,20 +285,92 @@ static void key_del(keys_t *k, const char *key)
     }
 }
 
-static void each_key(const sent_t *x, int pos, const char *name, keys_t *k, void (*fn)(keys_t *, const char *))
+static void key_add_to(void *k, const char *key)
+{
+    key_add(k, key);
+}
+
+static void key_del_from(void *k, const char *key)
+{
+    key_del(k, key);
+}
+
+typedef struct {
+    checks_t *k;
+    const firc_tev_t *ev;
+    int64_t at;
+} check_put_t;
+
+static void check_put(void *ud, const char *key)
+{
+    check_put_t *p = ud;
+    checks_t *k = p->k;
+    chk_t *e = NULL;
+    for (size_t i = 0; i < k->n && e == NULL; i++) {
+        if (strcmp(k->v[i].key, key) == 0) {
+            e = &k->v[i];
+        }
+    }
+    if (e == NULL) {
+        if (k->n >= FIRC_TUN_MAX_NODES) {
+            return;
+        }
+        chk_t *g = realloc(k->v, (k->n + 1) * sizeof *g);
+        if (g == NULL) {
+            return;
+        }
+        k->v = g;
+        e = &g[k->n++];
+        snprintf(e->key, sizeof e->key, "%s", key);
+    }
+    e->c.ok = p->ev->check_ok;
+    e->c.hs_ms = p->ev->hs_ms;
+    e->c.ttfb_ms = p->ev->ttfb_ms;
+    e->c.at_ms = p->at;
+    int n = firc_utf8_clamp(p->ev->why, (int)sizeof e->c.why - 1);
+    memcpy(e->c.why, p->ev->why, (size_t)n);
+    e->c.why[n] = 0;
+    snprintf(e->c.code, sizeof e->c.code, "%s", e->c.ok ? "" : p->ev->code);
+    snprintf(e->c.arg, sizeof e->c.arg, "%s", e->c.ok ? "" : p->ev->arg);
+}
+
+static void each_key(const sent_t *x, int pos, const char *name, void (*fn)(void *, const char *), void *ud)
 {
     if (pos >= 0 && (size_t)pos < x->n && x->row_of != NULL) {
         const firc_tun_node_t *row = &x->rows.v[x->row_of[pos]];
         if (strncmp(row->name, name, strlen(name)) == 0) {
-            fn(k, row->key);
+            fn(ud, row->key);
             return;
         }
     }
     for (size_t r = 0; r < x->rows.n; r++) {
         if (strcmp(x->rows.v[r].name, name) == 0) {
-            fn(k, x->rows.v[r].key);
+            fn(ud, x->rows.v[r].key);
         }
     }
+}
+
+static const char *check_row(const sent_t *x, int pos, const char *name)
+{
+    size_t n = strlen(name);
+    if (pos >= 0 && (size_t)pos < x->n && x->row_of != NULL) {
+        const firc_tun_node_t *row = &x->rows.v[x->row_of[pos]];
+        if (strcmp(row->name, name) == 0 ||
+            (n >= VLESS_CTL_NAME_MAX - 3 && strncmp(row->name, name, n) == 0)) {
+            return row->key;
+        }
+    }
+    const char *one = NULL;
+    for (size_t p = 0; p < x->n && x->row_of != NULL; p++) {
+        const firc_tun_node_t *row = &x->rows.v[x->row_of[p]];
+        if (strcmp(row->name, name) == 0) {
+            if (one != NULL) {
+                return NULL;
+            }
+            one = row->key;
+        }
+    }
+    return one;
 }
 
 static bool sent_key(const sent_t *x, const char *key)
@@ -297,6 +394,18 @@ static void prune(keys_t *k, const sent_t *x)
     }
 }
 
+static void prune_checks(checks_t *k, const sent_t *x)
+{
+    for (size_t i = 0; i < k->n;) {
+        if (sent_key(x, k->v[i].key)) {
+            i++;
+        } else {
+            memmove(&k->v[i], &k->v[i + 1], (k->n - i - 1) * sizeof *k->v);
+            k->n--;
+        }
+    }
+}
+
 static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev)
 {
     ssize_t i = find(&t->cur, st->id);
@@ -311,22 +420,33 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
         if (st->status == FIRC_TUN_ST_STARTING || st->status == FIRC_TUN_ST_OFF) {
             x->downs.n = 0;
         }
+        if (st->status == FIRC_TUN_ST_OFF) {
+            x->checks.n = 0;
+        }
         return;
     }
     switch (ev->kind) {
     case FIRC_TEV_NODE_DOWN:
-        each_key(sent, ev->pos, ev->node, &x->downs, key_add);
+        each_key(sent, ev->pos, ev->node, key_add_to, &x->downs);
         break;
     case FIRC_TEV_NODE_UP:
-        each_key(sent, ev->pos, ev->node, &x->downs, key_del);
+        each_key(sent, ev->pos, ev->node, key_del_from, &x->downs);
         break;
+    case FIRC_TEV_CHECK: {
+        const char *key = check_row(sent, ev->pos, ev->node);
+        if (key != NULL) {
+            check_put_t p = {&x->checks, ev, mono_ms()};
+            check_put(&p, key);
+        }
+        break;
+    }
     case FIRC_TEV_ACTIVE:
         x->acts.n = 0;
         x->v6s.n = 0;
         for (size_t k = 0; k < ev->n_active && k < 8; k++) {
-            each_key(sent, ev->active_pos[k], ev->active[k], &x->acts, key_add);
+            each_key(sent, ev->active_pos[k], ev->active[k], key_add_to, &x->acts);
             if (ev->active_v6[k]) {
-                each_key(sent, ev->active_pos[k], ev->active[k], &x->v6s, key_add);
+                each_key(sent, ev->active_pos[k], ev->active[k], key_add_to, &x->v6s);
             }
         }
         break;
@@ -728,27 +848,122 @@ static void inbound_event(firc_tunrun_t *t, const firc_tun_state_t *st, const fi
 static char *(*g_indextoname)(unsigned index, char *name) = if_indextoname;
 static bool own_device(const firc_tunrun_t *t, const char *iface);
 
+static const char *route_token(firc_tunrun_t *t, const firc_tunnel_t *tun, char name[IF_NAMESIZE])
+{
+    if (tun->uplink != FIRC_UPLINK_AUTO) {
+        return firc_tunnet_uplink_device(tun, &t->cur);
+    }
+    int oifs[GUARD_OIFS];
+    size_t n = 0;
+    if (firc_rtnl_main_routed_defaults(t->r, oifs, GUARD_OIFS, &n) != FIRC_OK) {
+        n = 0;
+    }
+    for (size_t i = 0; i < n && i < GUARD_OIFS; i++) {
+        if (oifs[i] > 0 && g_indextoname((unsigned)oifs[i], name) != NULL && !own_device(t, name)) {
+            return name;
+        }
+    }
+    return NULL;
+}
+
 static void send_epoch(firc_tunrun_t *t, const firc_tunnel_t *tun)
 {
     char name[IF_NAMESIZE] = {0};
-    const char *token = NULL;
-    if (tun->uplink == FIRC_UPLINK_AUTO) {
-        int oifs[GUARD_OIFS];
-        size_t n = 0;
-        if (firc_rtnl_main_routed_defaults(t->r, oifs, GUARD_OIFS, &n) != FIRC_OK) {
-            n = 0;
-        }
-        for (size_t i = 0; i < n && i < GUARD_OIFS && token == NULL; i++) {
-            if (oifs[i] > 0 && g_indextoname((unsigned)oifs[i], name) != NULL && !own_device(t, name)) {
-                token = name;
-            }
-        }
-    } else {
-        token = firc_tunnet_uplink_device(tun, &t->cur);
-    }
+    const char *token = route_token(t, tun, name);
     if (token != NULL &&
         firc_tunsup_command(t->sup, tun->id, FIRC_TUN_CMD_EPOCH, token, strnlen(token, IF_NAMESIZE), NULL, 0) == FIRC_OK) {
         firc_log_from(FIRC_LOG_DEBUG, tun->device, "desync epoch sent: tunnel %s, route token %s", tun->id, token);
+    }
+}
+
+static bool tunnel_up(const firc_tunrun_t *t, const char *id)
+{
+    firc_tun_state_t st[FIRC_TUN_MAX];
+    size_t n = firc_tunrun_states(t, st, FIRC_TUN_MAX);
+    for (size_t i = 0; i < n && i < FIRC_TUN_MAX; i++) {
+        if (strcmp(st[i].id, id) == 0) {
+            return st[i].status == FIRC_TUN_ST_UP;
+        }
+    }
+    return false;
+}
+
+static bool dfb_target_up(firc_tunrun_t *t, size_t i, bool ifaces, const char **dev)
+{
+    const firc_tunnel_t *tun = &t->cur.t[i];
+    const char *fb = tun->desync_fallback;
+    *dev = NULL;
+    if (strncmp(fb, "iface:", 6) != 0) {
+        ssize_t k = find(&t->cur, fb);
+        if (k < 0 || !t->cur.t[k].enable || t->cur.t[k].desync) {
+            return false;
+        }
+        *dev = t->cur.t[k].device;
+        return tunnel_up(t, fb);
+    }
+    ext_t *x = &t->ext[i];
+    *dev = fb + 6;
+    if (!ifaces) {
+        return x->dfb_iface_up;
+    }
+    firc_link_info_t li;
+    bool found = false;
+    bool up = firc_rtnl_link_by_name(t->r, *dev, &li, &found) == FIRC_OK && found && li.up;
+    if (up) {
+        char name[IF_NAMESIZE] = {0};
+        const char *token = route_token(t, tun, name);
+        if (token != NULL && strcmp(token, *dev) == 0) {
+            if (strcmp(x->dfb_clash, token) != 0) {
+                firc_log_from(FIRC_LOG_INFO, tun->device, "desync fallback %s is the route of %s, counted as down",
+                              *dev, tun->id);
+                snprintf(x->dfb_clash, sizeof x->dfb_clash, "%s", token);
+            }
+            up = false;
+        } else {
+            x->dfb_clash[0] = 0;
+        }
+    }
+    x->dfb_iface_up = up;
+    return up;
+}
+
+static void dfb_sync(firc_tunrun_t *t, bool ifaces)
+{
+    if (t->stopping || t->stopped || t->pushing || t->ext == NULL || t->dfb == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (t->dfb[i].mark == 0) {
+            continue;
+        }
+        ext_t *x = &t->ext[i];
+        const char *dev = NULL;
+        bool up = dfb_target_up(t, i, ifaces, &dev);
+        bool same = up && t->dfb[i].routed && strcmp(t->dfb[i].dev, dev) == 0;
+        if (ifaces || !same) {
+            firc_err_t err = firc_tunnet_dfb_route(t->r, up ? dev : NULL, &t->dfb[i]);
+            if (err != FIRC_OK && !x->dfb_warned) {
+                firc_log_from(FIRC_LOG_WARN, tun->device, "desync fallback route not rewritten: %s",
+                              firc_err_str(err));
+            }
+            x->dfb_warned = err != FIRC_OK;
+        }
+        up = up && t->dfb[i].routed;
+        x->dfb_up = up;
+        if (x->dfb_reset &&
+            firc_tunsup_command(t->sup, tun->id, FIRC_TUN_CMD_FALLBACK, "down", 4, NULL, 0) == FIRC_OK) {
+            x->dfb_reset = false;
+            x->dfb_sent = 0;
+        }
+        int8_t want = up ? 1 : 0;
+        if (x->dfb_sent != want &&
+            firc_tunsup_command(t->sup, tun->id, FIRC_TUN_CMD_FALLBACK, up ? "up" : "down", up ? 2 : 4, NULL, 0) ==
+                FIRC_OK) {
+            x->dfb_sent = want;
+            firc_log_from(FIRC_LOG_DEBUG, tun->device, "desync fallback %s: %s", tun->desync_fallback,
+                          up ? "up" : "down");
+        }
     }
 }
 
@@ -762,6 +977,7 @@ static void settled(void *ud)
             send_epoch(t, tun);
         }
     }
+    dfb_sync(t, true);
 }
 
 static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
@@ -785,11 +1001,18 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     }
     watch(t);
     inbound_event(t, st, ev);
-    if (ev == NULL || ev->kind != FIRC_TEV_READY) {
-        return;
-    }
-    if (at >= 0 && t->cur.t[at].desync) {
+    bool ready = ev != NULL && ev->kind == FIRC_TEV_READY;
+    if (ready && at >= 0 && t->cur.t[at].desync) {
         send_epoch(t, &t->cur.t[at]);
+        if (t->ext != NULL) {
+            t->ext[at].dfb_sent = -1;
+        }
+    }
+    if (ev == NULL || ready || ev->kind == FIRC_TEV_ACTIVE || ev->kind == FIRC_TEV_NO_NODE) {
+        dfb_sync(t, false);
+    }
+    if (!ready) {
+        return;
     }
     for (size_t i = 0; i < t->cur.n; i++) {
         if (t->cur.t[i].uplink == FIRC_UPLINK_TUNNEL && strcmp(t->cur.t[i].uplink_ref, st->id) == 0) {
@@ -803,10 +1026,10 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     }
 }
 
-static void forget(firc_tunrun_t *t, const char *id)
+static void forget(firc_tunrun_t *t, const char *prefix, const char *id)
 {
     char owner[24];
-    snprintf(owner, sizeof owner, FIRC_MARK_TUNNEL_OWNER "%s", id);
+    snprintf(owner, sizeof owner, "%s%s", prefix, id);
     firc_rtnl_forget_mark_field(t->r, owner);
 }
 
@@ -819,10 +1042,10 @@ static void remove_uplink(firc_tunrun_t *t, const char *device, firc_tunnet_upli
     memset(u, 0, sizeof *u);
 }
 
-static ssize_t find_drain(const firc_tunrun_t *t, const char *id)
+static ssize_t find_drain(const firc_tunrun_t *t, const char *id, bool dfb)
 {
     for (size_t i = 0; i < t->n_drains; i++) {
-        if (strcmp(t->drains[i].id, id) == 0) {
+        if (t->drains[i].dfb == dfb && strcmp(t->drains[i].id, id) == 0) {
             return (ssize_t)i;
         }
     }
@@ -835,18 +1058,28 @@ static void drop_drain(firc_tunrun_t *t, size_t i)
     t->n_drains--;
 }
 
+static const char *owner_prefix(bool dfb)
+{
+    return dfb ? FIRC_MARK_DFB_OWNER : FIRC_MARK_TUNNEL_OWNER;
+}
+
+static bool held(const firc_tunrun_t *t, const char *id, uint32_t mark, bool dfb)
+{
+    return dfb ? firc_tunsup_holds_dfb(t->sup, id, mark) : firc_tunsup_holds(t->sup, id, mark);
+}
+
 static void release(firc_tunrun_t *t, size_t i)
 {
     remove_uplink(t, t->drains[i].device, &t->drains[i].u);
-    forget(t, t->drains[i].id);
+    forget(t, owner_prefix(t->drains[i].dfb), t->drains[i].id);
     drop_drain(t, i);
 }
 
-static void drain(firc_tunrun_t *t, const firc_tunnel_t *tun, firc_tunnet_uplink_t *u)
+static void drain(firc_tunrun_t *t, const firc_tunnel_t *tun, firc_tunnet_uplink_t *u, bool dfb)
 {
-    if (!firc_tunsup_holds(t->sup, tun->id, u->mark)) {
+    if (!held(t, tun->id, u->mark, dfb)) {
         remove_uplink(t, tun->device, u);
-        forget(t, tun->id);
+        forget(t, owner_prefix(dfb), tun->id);
         return;
     }
     drain_t *grown = realloc(t->drains, (t->n_drains + 1) * sizeof *grown);
@@ -859,6 +1092,7 @@ static void drain(firc_tunrun_t *t, const firc_tunnel_t *tun, firc_tunnet_uplink
     drain_t *d = &t->drains[t->n_drains++];
     snprintf(d->id, sizeof d->id, "%s", tun->id);
     snprintf(d->device, sizeof d->device, "%s", tun->device);
+    d->dfb = dfb;
     d->u = *u;
     memset(u, 0, sizeof *u);
 }
@@ -905,9 +1139,11 @@ static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
     if (c < 0 || !t->cur.t[c].desync) {
         firc_tunsubs_sweep(t->subs, &t->cur);
     }
-    ssize_t d = find_drain(t, id);
-    if (d >= 0 && !firc_tunsup_holds(t->sup, id, t->drains[d].u.mark)) {
-        release(t, (size_t)d);
+    for (int k = 0; k < 2; k++) {
+        ssize_t d = find_drain(t, id, k == 1);
+        if (d >= 0 && !held(t, id, t->drains[d].u.mark, k == 1)) {
+            release(t, (size_t)d);
+        }
     }
     int n = opkg_n(device);
     if (n >= 0 && !t->stopping && t->orec[n].removing && !firc_tunsup_holds_device(t->sup, device)) {
@@ -1354,29 +1590,40 @@ firc_tunrun_t *firc_tunrun_new(firc_loop_t *loop, firc_rtnl_t *r, uint32_t start
 }
 
 typedef struct {
+    const char *prefix[FIRC_MARK_MAX_GROUPS];
     char id[FIRC_MARK_MAX_GROUPS][16];
     size_t n;
 } tun_owners_t;
 
 static void collect_tun_owners(void *ud, const firc_rtnl_field_t *v, size_t n)
 {
+    static const char *const prefixes[] = {FIRC_MARK_TUNNEL_OWNER, FIRC_MARK_DFB_OWNER};
     tun_owners_t *o = ud;
-    size_t pl = sizeof(FIRC_MARK_TUNNEL_OWNER) - 1;
     for (size_t i = 0; i < n && o->n < FIRC_MARK_MAX_GROUPS; i++) {
-        if (strncmp(v[i].owner, FIRC_MARK_TUNNEL_OWNER, pl) == 0 && strlen(v[i].owner + pl) < sizeof o->id[0]) {
-            snprintf(o->id[o->n++], sizeof o->id[0], "%s", v[i].owner + pl);
+        for (size_t k = 0; k < sizeof prefixes / sizeof prefixes[0]; k++) {
+            size_t pl = strlen(prefixes[k]);
+            if (strncmp(v[i].owner, prefixes[k], pl) == 0 && strlen(v[i].owner + pl) < sizeof o->id[0]) {
+                o->prefix[o->n] = prefixes[k];
+                snprintf(o->id[o->n++], sizeof o->id[0], "%s", v[i].owner + pl);
+                break;
+            }
         }
     }
 }
 
-static bool holds_field(const firc_tunrun_t *t, const char *id)
+static bool holds_field(const firc_tunrun_t *t, const char *prefix, const char *id)
 {
+    bool dfb = strcmp(prefix, FIRC_MARK_DFB_OWNER) == 0;
+    if (!dfb && strcmp(prefix, FIRC_MARK_TUNNEL_OWNER) != 0) {
+        return false;
+    }
     for (size_t i = 0; i < t->cur.n; i++) {
-        if (t->up[i].mark != 0 && strcmp(t->cur.t[i].id, id) == 0) {
+        const firc_tunnet_uplink_t *u = dfb ? &t->dfb[i] : &t->up[i];
+        if (u->mark != 0 && strcmp(t->cur.t[i].id, id) == 0) {
             return true;
         }
     }
-    return find_drain(t, id) >= 0;
+    return find_drain(t, id, dfb) >= 0;
 }
 
 static void free_unheld_fields(firc_tunrun_t *t)
@@ -1387,8 +1634,8 @@ static void free_unheld_fields(firc_tunrun_t *t)
     }
     firc_rtnl_fields_now(t->r, collect_tun_owners, o);
     for (size_t i = 0; i < o->n; i++) {
-        if (!holds_field(t, o->id[i])) {
-            forget(t, o->id[i]);
+        if (!holds_field(t, o->prefix[i], o->id[i])) {
+            forget(t, o->prefix[i], o->id[i]);
         }
     }
     free(o);
@@ -1527,9 +1774,11 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     size_t n = t->cur.n;
     firc_tunnel_t *run = calloc(n + 1, sizeof *run);
     uint32_t *marks = calloc(n + 1, sizeof *marks);
-    if (run == NULL || marks == NULL) {
+    uint32_t *dfb_marks = calloc(n + 1, sizeof *dfb_marks);
+    if (run == NULL || marks == NULL || dfb_marks == NULL) {
         free(run);
         free(marks);
+        free(dfb_marks);
         return FIRC_ERR_NOMEM;
     }
     if (want && t->subs != NULL) {
@@ -1554,6 +1803,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
             prune(&t->ext[i].downs, &t->sent[i]);
             prune(&t->ext[i].acts, &t->sent[i]);
             prune(&t->ext[i].v6s, &t->sent[i]);
+            prune_checks(&t->ext[i].checks, &t->sent[i]);
         }
         if (tun->enable && !tun->desync && t->sent[i].n == 0) {
             if (!t->waiting[i]) {
@@ -1567,21 +1817,24 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
         run[k].src = t->sent[i].src;
         run[k].n_src = t->sent[i].n;
         marks[k] = mark;
+        dfb_marks[k] = t->dfb[i].mark;
         k++;
     }
     firc_tunnels_t sel = {.t = run, .n = k};
     t->pushing = true;
-    firc_err_t rc = firc_tunsup_apply(t->sup, &sel, marks);
+    firc_err_t rc = firc_tunsup_apply(t->sup, &sel, marks, dfb_marks);
     t->pushing = false;
     if (rc != FIRC_OK) {
         FIRC_ERROR("tunnels: not every tunnel could be started: %s", firc_err_str(rc));
     }
     free(run);
     free(marks);
+    free(dfb_marks);
     mark_syn(t);
     for (size_t i = 0; i < n; i++) {
         refresh_inbounds(t, i);
     }
+    dfb_sync(t, true);
     return rc;
 }
 
@@ -1599,6 +1852,7 @@ static void free_ext(ext_t *v, size_t n)
         free(v[i].downs.v);
         free(v[i].acts.v);
         free(v[i].v6s.v);
+        free(v[i].checks.v);
         free(v[i].sent_in);
     }
     free(v);
@@ -1750,13 +2004,15 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     }
     size_t n = want->n;
     firc_tunnet_uplink_t *up = calloc(n + 1, sizeof *up);
+    firc_tunnet_uplink_t *dfb = calloc(n + 1, sizeof *dfb);
     bool *ok = calloc(n + 1, sizeof *ok);
     bool *kept = calloc(t->cur.n + 1, sizeof *kept);
     sent_t *sent = calloc(n + 1, sizeof *sent);
     bool *waiting = calloc(n + 1, sizeof *waiting);
     ext_t *ext = calloc(n + 1, sizeof *ext);
-    if (up == NULL || ok == NULL || kept == NULL || sent == NULL || waiting == NULL || ext == NULL) {
+    if (up == NULL || dfb == NULL || ok == NULL || kept == NULL || sent == NULL || waiting == NULL || ext == NULL) {
         free(up);
+        free(dfb);
         free(ok);
         free(kept);
         free(sent);
@@ -1795,7 +2051,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
                     memset(&t->up[j], 0, sizeof t->up[j]);
                     keep(t, nt, want, &up[i]);
                 } else {
-                    drain(t, nt, &t->up[j]);
+                    drain(t, nt, &t->up[j], false);
                 }
                 ok[i] = true;
                 continue;
@@ -1805,7 +2061,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
             ok[i] = true;
             continue;
         }
-        ssize_t d = find_drain(t, nt->id);
+        ssize_t d = find_drain(t, nt->id, false);
         if (d >= 0) {
             up[i] = t->drains[d].u;
             drop_drain(t, (size_t)d);
@@ -1819,28 +2075,72 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
                 remove_uplink(t, nt->device, &up[i]);
             }
             memset(&up[i], 0, sizeof up[i]);
-            forget(t, nt->id);
+            forget(t, FIRC_MARK_TUNNEL_OWNER, nt->id);
             firc_log_from(FIRC_LOG_ERROR, nt->device, "not started, its uplink could not be set up (%s)",
                           firc_err_str(err));
             continue;
         }
         ok[i] = true;
     }
+    for (size_t i = 0; i < n; i++) {
+        const firc_tunnel_t *nt = &want->t[i];
+        ssize_t j = find(&t->cur, nt->id);
+        if (j < 0) {
+            ext[i].dfb_sent = -1;
+        }
+        bool need = needs_dfb(nt);
+        if (j >= 0 && t->dfb[j].mark != 0) {
+            if (need) {
+                dfb[i] = t->dfb[j];
+                memset(&t->dfb[j], 0, sizeof t->dfb[j]);
+                if (strcmp(t->cur.t[j].desync_fallback, nt->desync_fallback) != 0) {
+                    ext[i].dfb_reset = true;
+                }
+            } else {
+                drain(t, nt, &t->dfb[j], true);
+            }
+            continue;
+        }
+        if (!need) {
+            continue;
+        }
+        ssize_t d = find_drain(t, nt->id, true);
+        if (d >= 0) {
+            dfb[i] = t->drains[d].u;
+            drop_drain(t, (size_t)d);
+            continue;
+        }
+        firc_err_t err = firc_tunnet_dfb_apply(t->r, t->start, nt->id, &dfb[i]);
+        if (err != FIRC_OK) {
+            if (dfb[i].mark != 0) {
+                remove_uplink(t, nt->device, &dfb[i]);
+            }
+            memset(&dfb[i], 0, sizeof dfb[i]);
+            forget(t, FIRC_MARK_DFB_OWNER, nt->id);
+            firc_log_from(FIRC_LOG_ERROR, nt->device, "desync fallback not set up (%s), the tunnel runs without it",
+                          firc_err_str(err));
+        }
+    }
     for (size_t j = 0; j < t->cur.n; j++) {
         if (!kept[j] && t->up[j].mark != 0) {
-            drain(t, &t->cur.t[j], &t->up[j]);
-        } else if (!kept[j] && find_drain(t, t->cur.t[j].id) < 0) {
-            forget(t, t->cur.t[j].id);
+            drain(t, &t->cur.t[j], &t->up[j], false);
+        } else if (!kept[j] && find_drain(t, t->cur.t[j].id, false) < 0) {
+            forget(t, FIRC_MARK_TUNNEL_OWNER, t->cur.t[j].id);
+        }
+        if (!kept[j] && t->dfb[j].mark != 0) {
+            drain(t, &t->cur.t[j], &t->dfb[j], true);
         }
     }
     free_sent(t->sent, t->cur.n);
     free_ext(t->ext, t->cur.n);
     firc_tunnels_free(&t->cur);
     free(t->up);
+    free(t->dfb);
     free(t->ok);
     free(t->waiting);
     t->cur = *want;
     t->up = up;
+    t->dfb = dfb;
     t->ok = ok;
     t->sent = sent;
     t->waiting = waiting;
@@ -1896,7 +2196,11 @@ firc_err_t firc_tunrun_start(firc_tunrun_t *t, firc_tunnels_t *want)
 
 void firc_tunrun_link(firc_tunrun_t *t, const char *device, bool up)
 {
-    if (t == NULL || t->stopped || !t->has_router) {
+    if (t == NULL || t->stopped) {
+        return;
+    }
+    dfb_sync(t, true);
+    if (!t->has_router) {
         return;
     }
     bool any = false;
@@ -2217,6 +2521,22 @@ bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char 
     return i >= 0 && key_find(&t->ext[i].acts, key) != NULL;
 }
 
+bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || t->ext == NULL) {
+        return false;
+    }
+    const checks_t *k = &t->ext[i].checks;
+    for (size_t j = 0; j < k->n; j++) {
+        if (strcmp(k->v[j].key, key) == 0) {
+            *out = k->v[j].c;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool firc_tunrun_node_v6(const firc_tunrun_t *t, const char *id, const char *key)
 {
     ssize_t i = find(&t->cur, id);
@@ -2236,6 +2556,12 @@ bool firc_tunrun_mark_of(const firc_tunrun_t *t, const char *id, uint32_t *mark,
     return true;
 }
 
+bool firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id)
+{
+    ssize_t i = find(&t->cur, id);
+    return i >= 0 && t->dfb[i].mark != 0 && t->ext[i].dfb_up;
+}
+
 void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname)
 {
     if (t == NULL || t->stopped) {
@@ -2247,6 +2573,7 @@ void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname)
             refresh(t, i);
         }
     }
+    dfb_sync(t, true);
 }
 
 static bool own_device(const firc_tunrun_t *t, const char *iface)
@@ -2290,6 +2617,7 @@ void firc_tunrun_stop(firc_tunrun_t *t, int grace_ms)
     }
     for (size_t i = 0; i < t->cur.n; i++) {
         remove_uplink(t, t->cur.t[i].device, &t->up[i]);
+        remove_uplink(t, t->cur.t[i].device, &t->dfb[i]);
     }
     t->stopped = true;
 }
@@ -2305,6 +2633,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free_ext(t->ext, t->cur.n);
     firc_tunnels_free(&t->cur);
     free(t->up);
+    free(t->dfb);
     free(t->ok);
     free(t->waiting);
     free(t->drains);

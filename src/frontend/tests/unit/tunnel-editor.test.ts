@@ -2,8 +2,10 @@ import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import type { IfaceItem } from "../../src/data/iface-choices.ts";
+import ru from "../../src/locales/ru.json" with { type: "json" };
 import {
   agoText,
+  checkView,
   descriptionProblem,
   deviceProblem,
   excludedLast,
@@ -17,6 +19,8 @@ import {
   orderByLatency,
   parseUplink,
   policiesLeaving,
+  probeWins,
+  reasonText,
   restartingDevices,
   routerName,
   routerWrite,
@@ -391,6 +395,19 @@ describe("which tunnels a save restarts", () => {
     assert.deepStrictEqual(restartingDevices(base(), on), ["tunvless0"]);
     assert.deepStrictEqual(restartingDevices(on, base()), ["tunvless0"]);
   });
+
+  it("names no restart for a fallback moved from one target to another", () => {
+    const before = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:PPPoE0" })];
+    const after = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:Wireguard0" })];
+    assert.deepStrictEqual(restartingDevices(before, after), []);
+  });
+
+  it("names a restart for a fallback set or unset", () => {
+    const none = [tn("a", "tunvless0", { desync: true, desyncFallback: "" })];
+    const set = [tn("a", "tunvless0", { desync: true, desyncFallback: "iface:PPPoE0" })];
+    assert.deepStrictEqual(restartingDevices(none, set), ["tunvless0"]);
+    assert.deepStrictEqual(restartingDevices(set, none), ["tunvless0"]);
+  });
 });
 
 describe("device names", () => {
@@ -520,6 +537,91 @@ describe("the card's numbers", () => {
     );
     assert.strictEqual(latencyOf(probe("a", null)), null);
     assert.strictEqual(latencyOf(undefined), null);
+  });
+});
+
+describe("the node's last check", () => {
+  it("shows connect plus reply as one number with its age", () => {
+    const v = checkView({ ok: true, handshakeMs: 18, firstByteMs: 1400, at: 1, ageS: 148 }, 2, t);
+    assert.deepStrictEqual(v, {
+      main: "1418 ms",
+      sub: "checked 2 min ago",
+      reason: "",
+      tip: "connect 18 · reply 1400 ms",
+      fail: false,
+    });
+  });
+
+  it("shows a connect-only check as connect and a timeless one as ok", () => {
+    assert.strictEqual(
+      checkView({ ok: true, handshakeMs: 230, firstByteMs: null, at: 990, ageS: 3 }, 0, t).main,
+      "connect 230 ms",
+    );
+    const bare = checkView(
+      { ok: true, handshakeMs: null, firstByteMs: null, at: 1e9, ageS: 10 },
+      -5,
+      t,
+    );
+    assert.strictEqual(bare.main, "ok");
+    assert.strictEqual(bare.sub, "checked 10 s ago");
+  });
+
+  it("shows a failed check as a dash with its reason and a note under a passing one", () => {
+    assert.deepStrictEqual(
+      checkView(
+        { ok: false, handshakeMs: null, firstByteMs: null, at: 958, ageS: 40, why: "refused" },
+        2,
+        t,
+      ),
+      { main: "—", sub: "checked 42 s ago", reason: "refused", tip: "refused", fail: true },
+    );
+    assert.strictEqual(
+      checkView(
+        { ok: true, handshakeMs: 7, firstByteMs: 3, at: 999, ageS: 1, why: "fell back" },
+        0,
+        t,
+      ).tip,
+      "connect 7 · reply 3 ms\nfell back",
+    );
+  });
+
+  it("puts the coded reason under the dash and the raw why in the tip", () => {
+    const c = (code: string, arg: string | undefined, why: string) => ({
+      ok: false,
+      handshakeMs: null,
+      firstByteMs: null,
+      at: 1,
+      ageS: 5,
+      why,
+      code,
+      arg,
+    });
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    assert.deepStrictEqual(
+      checkView(c("check_url", "403", "the check URL answered 403, not 204"), 0, tr),
+      {
+        main: "—",
+        sub: "проверен 5 с назад",
+        reason: "проверочный адрес ответил 403, а не 204",
+        tip: "the check URL answered 403, not 204",
+        fail: true,
+      },
+    );
+    const same = checkView(c("tls", undefined, "corrupt TLS record"), 0, t);
+    assert.strictEqual(same.reason, "TLS error: corrupt TLS record");
+    assert.strictEqual(same.tip, "corrupt TLS record");
+    const plain = checkView(c("other", undefined, "x"), 0, t);
+    assert.strictEqual(plain.reason, "x");
+    assert.strictEqual(plain.tip, "x");
+  });
+
+  it("lets a manual probe win until a later check arrives", () => {
+    const p = { key: "a", ok: true, why: "", handshakeMs: 1, firstByteMs: 2, after: 500 };
+    const c = (at: number) => ({ ok: true, handshakeMs: 3, firstByteMs: 4, at, ageS: 0 });
+    assert.strictEqual(probeWins(p, null), true);
+    assert.strictEqual(probeWins(p, c(500)), true);
+    assert.strictEqual(probeWins(p, c(501)), false);
+    assert.strictEqual(probeWins(undefined, c(1)), false);
   });
 });
 
@@ -753,5 +855,82 @@ describe("the failback switch", () => {
       normalizeTunnel({ id: "a", device: "tunvless0", failback: false }).failback,
       false,
     );
+  });
+});
+
+describe("the reason of a failed check", () => {
+  it("builds the text from the code, its arg and the why", () => {
+    const rows: [string, string | undefined, string, string][] = [
+      ["check_url", "403", "", "the check URL answered 403, not 204"],
+      ["hy2_no_answer", "443", "", "the node did not answer over QUIC on port 443"],
+      ["quic_closed", "$&x", "", "the node closed the QUIC connection: $&x"],
+      ["target_unreachable", "nope", "", "the node could not reach the target: nope"],
+      ["target_unreachable", undefined, "", "the node could not reach the target"],
+      ["tls", undefined, "corrupt TLS record", "TLS error: corrupt TLS record"],
+      ["other", undefined, "x", "x"],
+      ["other", undefined, "", "did not answer"],
+      ["upgrade_status", undefined, "upgrade answered nothing", "upgrade answered nothing"],
+      ["no_such_code", undefined, "its why", "its why"],
+      [undefined as unknown as string, undefined, "bare", "bare"],
+    ];
+    for (const [code, arg, why, want] of rows) {
+      assert.strictEqual(reasonText(code, arg, why, t), want, `${code}/${arg}`);
+    }
+  });
+
+  it("has a Russian text for every code but other", () => {
+    const codes = [
+      "dns",
+      "tcp_refused",
+      "tcp_unreachable",
+      "tcp_timeout",
+      "tls_timeout",
+      "tls_closed",
+      "cert_chain",
+      "cert_pin",
+      "decoy",
+      "upgrade_status",
+      "upgrade_timeout",
+      "upgrade",
+      "h2_refused",
+      "h2_status",
+      "venc_keys",
+      "vless_no_data",
+      "hy2_no_answer",
+      "hy2_auth",
+      "hy2_auth_timeout",
+      "quic_closed",
+      "tt_auth",
+      "tt_connect_timeout",
+      "target_unreachable",
+      "target_no_data",
+      "check_url",
+      "check_url_not_http",
+      "check_url_no_tls",
+      "closed",
+      "bad_link",
+      "unproven",
+      "probe_timeout",
+      "tls",
+      "h2",
+      "finalmask",
+      "venc",
+      "quic",
+      "local",
+    ];
+    assert.strictEqual(codes.length, 37);
+    const strict = (k: string) => {
+      const v = (ru as Record<string, string>)[k];
+      if (v === undefined) throw new Error(`no Russian text for ${k}`);
+      return v;
+    };
+    const seen = new Set<string>();
+    for (const code of codes) {
+      const text = reasonText(code, "7", "WHY", strict);
+      assert.notStrictEqual(text, "WHY", code);
+      assert.ok(!text.includes("{n}"), code);
+      seen.add(text);
+    }
+    assert.strictEqual(seen.size, codes.length);
   });
 });

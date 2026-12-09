@@ -152,5 +152,6 @@ int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got);
 
 const char *h2_strerror(int rc);
 void h2_note_end(int rc, int status);
+int h2_last_status(void);
 
 #endif

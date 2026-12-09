@@ -1009,6 +1009,9 @@ int main(void) {
         check("HEADERS with PADDED and PRIORITY: 404 gives H2_ESTATUS",
               H2_ESTATUS, h2_read(&h, out, sizeof(out), &got));
         check("HEADERS with PADDED and PRIORITY: code 404 recorded", 404, g_last_status);
+        check("h2_last_status reads the recorded 404", 404, h2_last_status());
+        h2_open(&h, &io);
+        check("a new start clears the last status", 0, h2_last_status());
 
         /* HEADERS with PRIORITY only: :status 200. */
         static const unsigned char hdrs_pri[] = { 0, 0, 0, 0, 16, 0x88 };

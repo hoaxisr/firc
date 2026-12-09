@@ -51,13 +51,13 @@ static int expand_label(const uint8_t *secret, const char *label, uint8_t *out, 
     return sc_hkdf_expand(SC_SHA256, secret, 32, info, i, out, out_n);
 }
 
-static int derive(struct dsy_qinit *q) {
+static int derive(struct dsy_qinit *q, int server) {
     const uint8_t *salt = q->version == DSYQ_V2 ? salt_v2 : q->version == DSYQ_D29 ? salt_d29 : salt_v1;
     int v2 = q->version == DSYQ_V2;
     uint8_t initial[32], client[32];
     int r = -1;
     if (sc_hkdf_extract(SC_SHA256, salt, sizeof salt_v1, q->dcid, q->dcid_len, initial) == 0 &&
-        expand_label(initial, "client in", client, 32) == 0 &&
+        expand_label(initial, server ? "server in" : "client in", client, 32) == 0 &&
         expand_label(client, v2 ? "quicv2 key" : "quic key", q->key, 16) == 0 &&
         expand_label(client, v2 ? "quicv2 iv" : "quic iv", q->iv, 12) == 0 &&
         expand_label(client, v2 ? "quicv2 hp" : "quic hp", q->hp, 16) == 0)
@@ -67,7 +67,7 @@ static int derive(struct dsy_qinit *q) {
     return r;
 }
 
-int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out) {
+static int parse_hdr(const uint8_t *d, size_t n, struct dsy_qinit *out) {
     memset(out, 0, sizeof *out);
     if (n < 7 || !(d[0] & 0x80)) return -1;
     uint32_t version = rd32(d + 1);
@@ -94,7 +94,12 @@ int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out) {
     out->token = tok ? token : NULL;
     out->token_len = (size_t)tok;
     out->pkt_len = p + (size_t)len;
-    if (derive(out) != 0) {
+    return 0;
+}
+
+int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out) {
+    if (parse_hdr(d, n, out) != 0) return -1;
+    if (derive(out, 0) != 0) {
         memset(out, 0, sizeof *out);
         return -1;
     }
@@ -239,4 +244,122 @@ int dsyq_crypto_add(struct dsy_qcrypto *c, const uint8_t *plain, size_t n) {
     c->ch_len = (uint32_t)c->buf[1] << 16 | (uint32_t)c->buf[2] << 8 | c->buf[3];
     if (4 + (size_t)c->ch_len > sizeof c->buf) return -1;
     return c->have >= 4 + (size_t)c->ch_len ? 1 : 0;
+}
+
+int dsyq_client_keys(struct dsy_qinit *q, uint32_t version, const uint8_t *dcid, uint8_t dcid_len, const uint8_t *scid,
+                     uint8_t scid_len) {
+    memset(q, 0, sizeof *q);
+    if (dcid_len > 20 || scid_len > 20) return -1;
+    q->version = version;
+    if (dcid_len) memcpy(q->dcid, dcid, dcid_len);
+    q->dcid_len = dcid_len;
+    if (scid_len) memcpy(q->scid, scid, scid_len);
+    q->scid_len = scid_len;
+    if (derive(q, 0) != 0) {
+        memset(q, 0, sizeof *q);
+        return -1;
+    }
+    return 0;
+}
+
+static int to_probe(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
+    size_t dl = d[5];
+    return dl == probe->scid_len && n - 6 >= dl && memcmp(d + 6, probe->scid, dl) == 0;
+}
+
+static int vn_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
+    if (!to_probe(probe, d, n)) return 0;
+    size_t p = 6 + (size_t)d[5];
+    if (p >= n) return 0;
+    size_t sl = d[p++];
+    if (sl != probe->dcid_len || n - p < sl || memcmp(d + p, probe->dcid, sl) != 0) return 0;
+    p += sl;
+    if (p == n || (n - p) % 4 != 0) return 0;
+    for (; p < n; p += 4)
+        if (rd32(d + p) == probe->version) return 0;
+    return 1;
+}
+
+static const uint8_t retry_key_v1[16] = {0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+                                         0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e};
+static const uint8_t retry_nonce_v1[12] = {0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb};
+static const uint8_t retry_key_v2[16] = {0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2,
+                                         0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92};
+static const uint8_t retry_nonce_v2[12] = {0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a};
+
+static int retry_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
+    size_t p = 6 + (size_t)d[5];
+    if (p >= n) return 0;
+    p += 1 + (size_t)d[p];
+    if (p > n || n - p <= 16) return 0;
+    size_t aad_n = 1 + probe->dcid_len + n - 16;
+    uint8_t *aad = malloc(aad_n);
+    if (aad == NULL) return 0;
+    aad[0] = probe->dcid_len;
+    memcpy(aad + 1, probe->dcid, probe->dcid_len);
+    memcpy(aad + 1 + probe->dcid_len, d, n - 16);
+    int v2 = probe->version == DSYQ_V2;
+    struct sc_aead k;
+    uint8_t tag[16], none[1];
+    memcpy(tag, d + n - 16, 16);
+    int r = 0;
+    if (sc_aead_setkey(&k, SC_AES128_GCM, v2 ? retry_key_v2 : retry_key_v1) == 0) {
+        r = sc_aead_open(&k, v2 ? retry_nonce_v2 : retry_nonce_v1, aad, aad_n, none, 0, tag) == 0;
+        sc_aead_free(&k);
+    }
+    free(aad);
+    return r;
+}
+
+static int serverhello_at_zero(const uint8_t *d, size_t n) {
+    size_t p = 0;
+    while (p < n) {
+        uint8_t t = d[p++];
+        if (t == 0x00 || t == 0x01) continue;
+        if (t == 0x02 || t == 0x03) {
+            if (skip_ack(d, n, &p, t == 0x03) != 0) return 0;
+            continue;
+        }
+        if (t != 0x06) return 0;
+        uint64_t off, len;
+        if (varint(d, n, &p, &off) || varint(d, n, &p, &len) || len > n - p) return 0;
+        if (off == 0) return len > 0 && d[p] == 0x02;
+        p += (size_t)len;
+    }
+    return 0;
+}
+
+int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
+    if (n < 7 || !(d[0] & 0x80)) return 0;
+    uint32_t version = rd32(d + 1);
+    if (version == 0) return vn_answer(probe, d, n);
+    if (version != probe->version || !to_probe(probe, d, n)) return 0;
+    unsigned type = (d[0] >> 4) & 3;
+    if (type == (version == DSYQ_V2 ? 0u : 3u)) return retry_answer(probe, d, n);
+    struct dsy_qinit k;
+    memset(&k, 0, sizeof k);
+    k.version = probe->version;
+    if (probe->dcid_len) memcpy(k.dcid, probe->dcid, probe->dcid_len);
+    k.dcid_len = probe->dcid_len;
+    if (derive(&k, 1) != 0) return 0;
+    int r = 0;
+    size_t off = 0;
+    while (!r && n - off >= 7 && (d[off] & 0x80) && rd32(d + off + 1) == version &&
+           ((d[off] >> 4) & 3) == (unsigned)initial_type(version) && to_probe(probe, d + off, n - off)) {
+        struct dsy_qinit s;
+        if (parse_hdr(d + off, n - off, &s) != 0) break;
+        memcpy(s.key, k.key, sizeof s.key);
+        memcpy(s.iv, k.iv, sizeof s.iv);
+        memcpy(s.hp, k.hp, sizeof s.hp);
+        uint8_t *plain = malloc(s.pkt_len);
+        if (plain == NULL) break;
+        size_t pl = 0;
+        uint64_t pn = 0;
+        r = dsyq_open(&s, d + off, n - off, plain, s.pkt_len, &pl, &pn) == 0 && serverhello_at_zero(plain, pl);
+        free(plain);
+        off += s.pkt_len;
+        sc_wipe(&s, sizeof s);
+    }
+    sc_wipe(&k, sizeof k);
+    return r;
 }

@@ -238,6 +238,53 @@ static void dial_reason_counts_only_network_errors(void) {
     check_str("negative", "none", reason_or_none(-ETIMEDOUT));
 }
 
+static void front_moves_learned_id_first_keeps_rest_order(void) {
+    struct dsy_cat c;
+    memset(&c, 0, sizeof c);
+    const uint8_t start[5] = { 4, 9, 2, 7, 5 };
+    memcpy(c.order, start, sizeof start);
+    c.n = 5;
+    dsycat_front(&c, 7);
+    const uint8_t mid[5] = { 7, 4, 9, 2, 5 };
+    check_mem("a present id moves first", mid, c.order, sizeof mid);
+    check("a present id keeps the count", 5, c.n);
+    dsycat_front(&c, 7);
+    check_mem("the first id stays put", mid, c.order, sizeof mid);
+    dsycat_front(&c, 5);
+    const uint8_t last[5] = { 5, 7, 4, 9, 2 };
+    check_mem("the last id moves first", last, c.order, sizeof last);
+    dsycat_front(&c, 11);
+    const uint8_t added[6] = { 11, 5, 7, 4, 9, 2 };
+    check_mem("an absent id is inserted first", added, c.order, sizeof added);
+    check("an absent id grows the count", 6, c.n);
+    for (int i = 0; i < DSY_MEM_MAX; i++) c.order[i] = (uint8_t)(i + 1);
+    c.n = DSY_MEM_MAX;
+    dsycat_front(&c, 0);
+    check("full: the absent id goes first", 0, c.order[0]);
+    check("full: the rest shifts by one", 1, c.order[1]);
+    check("full: the one before last shifts last", DSY_MEM_MAX - 1, c.order[DSY_MEM_MAX - 1]);
+    check("full: the count stays", DSY_MEM_MAX, c.n);
+    check("the cursor is not moved", 0, c.cur);
+}
+
+static void verdict_records_a_live_loser(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    for (int i = 0; i < 3; i++) dsymem_record_learn(m, DSY_TCP, "lv.example.com", 5, 1, 10, "ok", 100, 1);
+    dsymem_record_learn(m, DSY_TCP, "lv.example.com", 9, 1, 10, "ok", 100, 1);
+    uint8_t order[DSY_MEM_MAX];
+    check("sweep: probe wins rank the stronger id first", 1,
+          dsymem_sweep(m, DSY_TCP, "lv.example.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 100) > 1 && order[0] == 5);
+    struct dsy_cat c;
+    dsycat_begin(&c, m, DSY_TCP, "lv.example.com", 100);
+    dsycat_front(&c, 9);
+    dsycat_verdict(&c, 0, 0, "rst", 100);
+    dsycat_end(&c);
+    dsymem_sweep(m, DSY_TCP, "lv.example.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 100);
+    check("sweep: a live loss of a won id leads the next sweep", 9, order[0]);
+    check("sweep: the stronger id follows", 5, order[1]);
+    dsymem_free(m);
+}
+
 int main(void) {
     next_walks_ranked_order();
     none_is_recorded_and_competes();
@@ -247,5 +294,7 @@ int main(void) {
     verdict_advances_and_feeds_memory();
     each_blocked_quic_host_closes_in_nine_flows();
     dial_reason_counts_only_network_errors();
+    front_moves_learned_id_first_keeps_rest_order();
+    verdict_records_a_live_loser();
     return unit_done("dsycatmatch");
 }

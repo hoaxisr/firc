@@ -2034,8 +2034,8 @@ static void syn_bad(void *arg) {
     g_dial.ctx = &g_node;
 }
 
-static int bad_probe(const void *node, int t, char *why, size_t n) {
-    (void)node; (void)t; snprintf(why, n, "stub"); return -1;
+static int bad_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
+    (void)node; (void)t; (void)hs; (void)ttfb; snprintf(why, n, "stub"); return -1;
 }
 static const char *bad_name(const void *node) { return ((const struct vless_node *)node)->name; }
 static const struct pool_proto bad_proto = { .ops = &vless_dialer, .probe = bad_probe,
@@ -2717,7 +2717,8 @@ static int g_hook_wake_node = -1;
 static int g_hook_wake_idx[1];
 static int g_hook_slow_node = -1;
 static uint64_t g_hook_slow_ms;
-static int f_probe(const void *node, int t, char *why, size_t n) {
+static int g_f_hs = -1, g_f_ttfb = -1;
+static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
     (void)t;
     g_probes[(const struct fnode *)node - g_fn]++;
     if ((const struct fnode *)node - g_fn == g_hook_slow_node) {
@@ -2732,8 +2733,11 @@ static int f_probe(const void *node, int t, char *why, size_t n) {
         g_hook_wake_node = -1;
         pool_wake(g_hook_wake_idx, 1);
     }
+    *hs = g_f_hs;
+    *ttfb = g_f_ttfb;
     if (((const struct fnode *)node)->alive) return 0;
     snprintf(why, n, "test node is silent");
+    ck_set(CK_TARGET_NO_DATA, NULL);
     return -1;
 }
 static const char *f_name(const void *node) { return ((const struct fnode *)node)->name; }
@@ -3237,6 +3241,33 @@ static int stdout_has(void (*f)(void *), void *arg, const char *needle) {
     return strstr(buf, needle) != NULL;
 }
 
+static void ev_cap(void (*f)(void *), void *arg, char *buf, size_t cap) {
+    int p[2];
+    buf[0] = 0;
+    if (pipe(p) != 0) return;
+    int save = dup(1);
+    dup2(p[1], 1);
+    ctl_init(1);
+    f(arg);
+    ctl_init(0);
+    dup2(save, 1);
+    close(save);
+    close(p[1]);
+    ssize_t r = read(p[0], buf, cap - 1);
+    close(p[0]);
+    buf[r > 0 ? r : 0] = 0;
+}
+
+static int count_in(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *q = hay; (q = strstr(q, needle)) != NULL; q += strlen(needle)) n++;
+    return n;
+}
+
+static void ev_check_slot(void *arg) { pl_check(*(const int *)arg); }
+static void ev_fb_probe(void *arg) { pl_fb_probe(*(const int *)arg); }
+static void ev_fb_move(void *arg) { pl_fb_move(*(const int *)arg); }
+
 static struct pl_sess *g_up_sess;
 static void unproven_streak(void *arg) {
     (void)arg;
@@ -3269,10 +3300,17 @@ static void t_pool_unproven(void) {
     pl_seen_at(d, 0, pl_now_ms());
     unproven_streak(NULL);
     check(g_pl.slot[0].up, "unproven: a successful connect between streaks starts the count again");
-    check(stdout_has(unproven_streak, NULL,
-                     "{\"type\":\"node_down\",\"node\":\"n0\",\"index\":0,\"why\":\"the check passes but "
-                     "connections do not open (6 failed connects in a row)\"}"),
+    char upev[4096];
+    ev_cap(unproven_streak, NULL, upev, sizeof upev);
+    check(strstr(upev, "{\"type\":\"node_down\",\"node\":\"n0\",\"index\":0,\"why\":\"the check passes but "
+                       "connections do not open (6 failed connects in a row)\"}") != NULL,
           "unproven: a second streak whose check passes drops the node with that reason");
+    const char *upok = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,");
+    const char *upfail = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                                      "\"first_byte_ms\":-1,\"why\":\"the check passes but connections do not open (6 "
+                                      "failed connects in a row)\",\"code\":\"unproven\",\"arg\":\"6\"}\n");
+    check(upok && upfail && upok < upfail,
+          "unproven: the drop follows the passing check as a failed check with code unproven and the count");
     check(!g_pl.slot[0].up && g_pl.said_up == 0, "unproven: the slot is dead and the pool says so");
     uint64_t retry = g_pl.slot[0].retry;
     pl_check(0);
@@ -4390,6 +4428,7 @@ static void t_pool_walk_down_old_records(void) {
 }
 
 static char g_reach_ok[FN_N];
+static int g_reach_dns = -1;
 static int g_reach_calls;
 static size_t g_reach_n;
 static int g_reach_at[FN_N];
@@ -4401,7 +4440,7 @@ static int f_reach(const void *const *nodes, size_t n, int t, char *ok, int *err
         int i = (int)((const struct fnode *)nodes[k] - g_fn);
         if (k < FN_N) g_reach_at[k] = i;
         ok[k] = g_reach_ok[i];
-        err[k] = ok[k] ? 0 : TR_ECONNREFUSED;
+        err[k] = ok[k] ? 0 : i == g_reach_dns ? TR_EDNS : TR_ECONNREFUSED;
     }
     return 0;
 }
@@ -5399,6 +5438,103 @@ static void t_pool_fb_wake_barred(void) {
     fb_done();
 }
 
+static void t_pool_check_event_passing(void) {
+    all_alive();
+    g_f_hs = 12;
+    g_f_ttfb = 34;
+    pool_new(1, POOL_BY_CONNECTION, 2);
+    char ev[4096];
+    int s0 = 0;
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,\"handshake_ms\":12,"
+                      "\"first_byte_ms\":34}\n"),
+          "check event: a passing slot check sends one line with the probe's timings");
+    g_f_hs = g_f_ttfb = -1;
+}
+
+static void t_pool_check_event_failing_and_replacement(void) {
+    all_alive();
+    g_f_hs = 5;
+    g_f_ttfb = 9;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_fn[0].alive = 0;
+    char ev[4096];
+    int s0 = 0;
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"test node is silent\",\"code\":\"target_no_data\"}\n"),
+          "check event: a failing check sends ok false with the reason and no timings");
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    const char *down = strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,");
+    const char *rep = strstr(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":true,\"handshake_ms\":5,"
+                                 "\"first_byte_ms\":9}\n");
+    check(down && rep && down < rep && count_in(ev, "\"type\":\"check\"") == 2,
+          "check event: the dying node's check, then the replacement's under its own index");
+    g_f_hs = g_f_ttfb = -1;
+    all_alive();
+}
+
+static void t_pool_check_event_prepass(void) {
+    all_alive();
+    memset(g_reach_ok, 1, sizeof g_reach_ok);
+    g_reach_ok[1] = 0;
+    g_pproto = &fr_proto;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_fn[0].alive = 0;
+    char ev[4096];
+    int s0 = 0;
+    pl_check(0);
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(strstr(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                     "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
+                     "port)\",\"code\":\"tcp_refused\"}\n") != NULL &&
+              strstr(ev, "\"node\":\"n2\",\"index\":2,\"ok\":true") != NULL,
+          "check event: a candidate the pre-pass could not connect is reported failed with the connect's reason");
+    int c = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
+                      "port)\",\"code\":\"tcp_refused\"}\n"),
+          "check event: a failback probe stopped by the pre-pass is reported failed");
+    c = 0;
+    g_fn[0].alive = 1;
+    g_reach_ok[0] = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,\"handshake_ms\":-1,"
+                     "\"first_byte_ms\":-1}\n") != NULL && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: a failback probe that passes is reported once");
+    g_reach_ok[1] = 0;
+    g_reach_dns = 1;
+    c = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"name did not resolve\",\"code\":\"dns\"}\n"),
+          "check event: a name the pre-pass could not resolve says so, with code dns");
+    g_reach_dns = -1;
+    g_pproto = &f_proto;
+    all_alive();
+}
+
+static void t_pool_check_event_not_for_v6(void) {
+    all_alive();
+    g_v6ok[0] = g_v6ok[1] = 1;
+    g_pproto = &f6_proto;
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    char ev[4096];
+    int s0 = 0;
+    int p6 = g_probes6[0];
+    ev_cap(ev_check_slot, &s0, ev, sizeof ev);
+    check(g_probes6[0] == p6 + 1 && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: the IPv6 check after a passing one sends nothing");
+    int c = 1;
+    p6 = g_probes6[1];
+    ev_cap(ev_fb_move, &c, ev, sizeof ev);
+    check(g_probes6[1] == p6 + 1 && count_in(ev, "\"type\":\"check\"") == 1,
+          "check event: the move's inline IPv6 check sends nothing");
+    g_v6ok[0] = g_v6ok[1] = 0;
+    g_pproto = &f_proto;
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -5420,6 +5556,10 @@ static void pool_part(void) {
     t_pool_walk_down_old_records();
     t_pool_prepass();
     t_pool_prepass_none_reached();
+    t_pool_check_event_passing();
+    t_pool_check_event_failing_and_replacement();
+    t_pool_check_event_prepass();
+    t_pool_check_event_not_for_v6();
     t_pool_wake_extra();
     t_pool_wake_down_first();
     t_pool_wake_mid_round();
@@ -7240,6 +7380,379 @@ static void t_rotated_fd_rearm(void) {
     dev_drain(NULL);
 }
 
+static unsigned char g_tk_log[512];
+static size_t g_tk_n;
+static int g_tk_sends;
+static int g_tk_at;
+static int g_tk_fired;
+static int g_tk_armed;
+static int g_tk_empty;
+static int g_tk_fin;
+
+static int tk_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d,
+                   size_t n) {
+    (void)ctx;
+    (void)sess;
+    (void)k;
+    (void)udp;
+    if (!n) {
+        if (g_tk_empty && !g_tk_fired) g_tk_armed = 1;
+        return SEND_OK;
+    }
+    if (g_tk_n + n <= sizeof g_tk_log) memcpy(g_tk_log + g_tk_n, d, n);
+    g_tk_n += n;
+    g_tk_sends++;
+    if (!g_tk_fired && g_tk_sends == g_tk_at) g_tk_armed = 1;
+    return SEND_OK;
+}
+
+static int tk_finish(const void *ctx, void *sess) {
+    (void)ctx;
+    (void)sess;
+    g_tk_fin++;
+    return SEND_OK;
+}
+
+static int tk_due(void *sess, uint64_t now, int *next_ms) {
+    (void)sess;
+    (void)now;
+    *next_ms = -1;
+    if (!g_tk_armed) return SEND_OK;
+    g_tk_armed = 0;
+    g_tk_fired = 1;
+    return SEND_REDIAL;
+}
+
+static const struct dialer_ops tk_ops = {
+    .name = "taken", .caps = DC_PRECONNECT, .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = rd_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = tk_send, .due = tk_due, .dgram_frame = f_dgram_frame, .read = f_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host, .finish = tk_finish,
+};
+static struct dialer g_tk_dl = { .ops = &tk_ops, .ctx = &g_fn[0], .silence_s = 20 };
+
+static void tk_arm(int at) {
+    while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
+    g_spare_want = 0;
+    g_rd_connects = 0;
+    g_rd_fd_first = g_rd_fd_second = -1;
+    __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
+    g_tk_n = 0;
+    g_tk_sends = 0;
+    g_tk_at = at;
+    g_tk_fired = 0;
+    g_tk_armed = 0;
+    g_tk_empty = 0;
+    g_tk_fin = 0;
+    memset(g_tk_log, 0, sizeof g_tk_log);
+    stack_setup(&g_tk_dl);
+}
+
+static int tk_ready(struct conn *c) {
+    for (int i = 0; i < 3000 && !__atomic_load_n(&c->done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return __atomic_load_n(&c->done, __ATOMIC_ACQUIRE) && conn_ready(c, &g_tun) == 0;
+}
+
+static void tk_msg(unsigned char *m, size_t n) {
+    for (size_t i = 0; i < n; i++) m[i] = (unsigned char)(i < 100 ? 'h' + i % 7 : 'X' + i % 3);
+}
+
+static void tk_tun_case(int fin) {
+    const uint16_t sport = (uint16_t)(fin ? 50061 : 50060);
+    const uint32_t dst = 0x0a0a0a1du;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(2);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "taken once: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    unsigned char xf = (unsigned char)(TCP_ACK | TCP_PSH | (fin ? TCP_FIN : 0));
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 100);
+    pm_send(sport, dst, 1101, 2, xf, msg + 100, 50);
+    int redialed = c->pending && g_tk_fired;
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    int n = dev_drain(&last);
+    uint32_t want = 1151u + (fin ? 1u : 0u);
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, xf, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    struct flow_key k = pm_key(sport, dst);
+    int alive = conn_find(&k) == c && !c->pending;
+    char what[160];
+    snprintf(what, sizeof what,
+             "a redial asked right after the dialer took X%s: ACK %u covers it, the dialer holds 150 bytes once",
+             fin ? " with FIN" : "", (unsigned)want);
+    check(redialed && n == 1 && last.ack == want && !(last.tcp_flags & TCP_RST) && ready && alive &&
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && g_rd_connects == 2,
+          what);
+    if (last.ack != want || g_tk_n != 150)
+        fprintf(stderr, "  ack %u (want %u), dialer bytes %zu, connects %d\n", (unsigned)last.ack, (unsigned)want,
+                g_tk_n, g_rd_connects);
+    if (fin && alive) {
+        g_now_ns = now_ns();
+        int gone = conn_deadlines(c, &g_tun, g_now_ns);
+        if (!gone) gone = conn_deadlines(c, &g_tun, g_now_ns);
+        check(!gone && g_tk_fin == 1 && c->fin_up, "  the FIN taken with X reaches the dialer once the redial is done");
+    }
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_post_hello_bytes_at_trial_deadline_are_taken_once(void) {
+    tk_tun_case(0);
+    tk_tun_case(1);
+}
+
+static void t_early_bytes_at_trial_deadline_are_taken_once(void) {
+    const uint16_t sport = 50062;
+    const uint32_t dst = 0x0a0a0a1eu;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(1);
+    pm_send(sport, dst, 1000, 0, TCP_SYN, NULL, 0);
+    struct flow_key k = pm_key(sport, dst);
+    struct conn *c = conn_find(&k);
+    if (!c || !c->pending) {
+        check(0, "early taken once: fixture connection did not start");
+        stack_setup(&g_dial);
+        return;
+    }
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 100);
+    int held = c->early_n == 100 && c->client_seq == 1101;
+    int first = tk_ready(c);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 100;
+    int second = tk_ready(c);
+    check(held && first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 100 &&
+              !memcmp(g_tk_log, msg, 100) && g_rd_connects == 2,
+          "early data the dialer took before asking a redial is not sent again after it");
+    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow(void) {
+    tk_arm(1);
+    u6_send(CLI6, 52061, 53, "ping");
+    struct flow_key k = key6(CLI6, SRV6, 52061);
+    k.dport = 53;
+    k.proto = 17;
+    struct conn *c = conn_find(&k);
+    if (!c || !c->pending) {
+        check(0, "datagrams taken once: fixture flow did not start");
+        stack_setup(&g_dial);
+        return;
+    }
+    int first = tk_ready(c);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 6;
+    int second = tk_ready(c);
+    static const unsigned char ping[6] = { 0, 4, 'p', 'i', 'n', 'g' };
+    check(first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 6 &&
+              !memcmp(g_tk_log, ping, 6),
+          "a held datagram the dialer took before asking a redial is not sent again after it");
+    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    g_tk_n = 0;
+    g_tk_sends = 0;
+    g_tk_at = 1;
+    g_tk_fired = 0;
+    g_tk_armed = 0;
+    u6_send(CLI6, 52061, 53, "pong");
+    static const unsigned char pong[6] = { 0, 4, 'p', 'o', 'n', 'g' };
+    int kept = conn_find(&k) == c && c->pending;
+    check(g_tk_fired && kept && g_tk_n == 6 && !memcmp(g_tk_log, pong, 6),
+          "a fresh datagram the dialer took before asking a redial keeps the flow, redialing");
+    int again = tk_ready(c);
+    check(again && conn_find(&k) == c && !c->pending && g_tk_n == 6 && !memcmp(g_tk_log, pong, 6),
+          "  and the fresh datagram is not sent again after the redial");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static size_t tk_up_write(const void *ctx, void *sess) {
+    (void)ctx;
+    (void)sess;
+    return 50;
+}
+
+static void t_a_taken_redial_stops_the_gathered_pieces(void) {
+    static struct dialer_ops ops;
+    ops = tk_ops;
+    ops.up_write = tk_up_write;
+    static struct dialer dl = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
+    const uint16_t sport = 50064;
+    const uint32_t dst = 0x0a0a0a21u;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    tk_arm(1);
+    stack_setup(&dl);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "gathered pieces: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 150);
+    int sends = g_tk_sends, pend = c->pending;
+    uint32_t seq = c->client_seq;
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    int n = dev_drain(&last);
+    check(g_tk_fired && sends == 1 && pend && seq == 1051 && n == 1 && last.ack == 1051 && g_tk_n == 50 &&
+              !memcmp(g_tk_log, msg, 50),
+          "a redial asked at the first 50-byte piece: only that piece is acknowledged, the other 100 bytes wait");
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, TCP_ACK | TCP_PSH, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    check(ready && !c->pending && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "  the client's resend of the other 100 bytes reaches the dialer after the redial, once");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static void t_server_first_send_at_a_redial_stops_the_deadlines(void) {
+    const uint16_t sport = 50063;
+    const uint32_t dst = 0x0a0a0a20u;
+    tk_arm(0);
+    struct conn *c = pm_open(sport, dst);
+    if (!c) {
+        check(0, "server first redial: fixture connection did not open");
+        stack_setup(&g_dial);
+        return;
+    }
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_FIN, NULL, 0);
+    g_tk_empty = 1;
+    int fixture = c->client_fin && !c->sent_any && !c->early && c->estab_ns;
+    uint64_t at = c->estab_ns + (SERVER_FIRST_MS + 1) * 1000000ull;
+    int gone = conn_deadlines(c, &g_tun, at);
+    check(fixture && !gone && g_tk_fired && c->pending && !c->fw_again && g_tk_fin == 0 && g_tk_n == 0,
+          "a redial asked after the server-first empty send ends the deadline pass: no retry flag, no FIN to the dialer");
+    tk_ready(c);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
+static int g_df_connects;
+static size_t g_df_seen;
+static int g_df_slow_ms;
+
+static int df_connect(const void *ctx, void *sess, int t) {
+    struct fsess *s = sess;
+    if (!__atomic_load_n(&g_tk_fired, __ATOMIC_ACQUIRE)) {
+        s->fd = -1;
+        __atomic_add_fetch(&g_df_connects, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    __atomic_store_n(&g_df_seen, g_tk_n, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_df_connects, 1, __ATOMIC_SEQ_CST);
+    int slow = __atomic_load_n(&g_df_slow_ms, __ATOMIC_ACQUIRE);
+    if (slow) usleep((useconds_t)slow * 1000);
+    return rd_connect(ctx, sess, t);
+}
+
+static int df_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d,
+                   size_t n) {
+    struct fsess *s = sess;
+    if (s->fd >= 0 || !n) return tk_send(ctx, sess, k, udp, d, n);
+    tk_send(ctx, sess, k, udp, d, n);
+    if (g_tk_n < 100) return SEND_OK;
+    __atomic_store_n(&g_tk_fired, 1, __ATOMIC_RELEASE);
+    return SEND_REDIAL_TAKEN;
+}
+
+static const struct dialer_ops df_ops = {
+    .name = "deferred", .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = df_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = df_send, .dgram_frame = f_dgram_frame, .read = f_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host,
+};
+static struct dialer g_df_dl = { .ops = &df_ops, .ctx = &g_fn[0], .silence_s = 20 };
+
+static void df_arm(void) {
+    tk_arm(0);
+    g_df_connects = 0;
+    g_df_seen = 0;
+    g_df_slow_ms = 0;
+    stack_setup(&g_df_dl);
+}
+
+static int df_epctl_bad(void) {
+    int bad = 0;
+    for (int i = 0; i < g_epctl_n; i++) bad += g_epctl[i].fd < 0;
+    return bad;
+}
+
+static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
+    const uint16_t sport = 50070;
+    const uint32_t dst = 0x0a0a0a2au;
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    df_arm();
+    struct conn *c = pm_open(sport, dst);
+    struct loop L;
+    if (!c || loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "deferred: fixture connection did not open");
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        stack_setup(&g_dial);
+        return;
+    }
+    dev_drain(NULL);
+    g_epctl_n = 0;
+    __atomic_store_n(&g_epctl_on, 1, __ATOMIC_RELEASE);
+    loop_turn(&L, 0);
+    loop_turn(&L, 0);
+    int deferred = c->fd < 0 && !c->pending && g_df_connects == 1;
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, 60);
+    loop_turn(&L, 0);
+    int held = !c->pending && g_tk_n == 60 && !g_tk_fired;
+    pm_send(sport, dst, 1061, 2, TCP_ACK | TCP_PSH, msg + 60, 40);
+    int redialed = c->pending && g_tk_fired && g_tk_n == 100;
+    pm_send(sport, dst, 1101, 2, TCP_ACK | TCP_PSH, msg + 100, 50);
+    flush_acks(&g_tun);
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    dev_drain(&last);
+    if (last.ack >= 1001 && last.ack < 1151)
+        pm_send(sport, dst, last.ack, 2, TCP_ACK | TCP_PSH, msg + (last.ack - 1001), 1151 - last.ack);
+    int ready = tk_ready(c);
+    for (int i = 0; i < 5; i++) loop_turn(&L, 0);
+    flush_acks(&g_tun);
+    struct flow_key fin;
+    memset(&fin, 0, sizeof fin);
+    dev_drain(&fin);
+    __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
+    int bad = df_epctl_bad();
+    struct flow_key k = pm_key(sport, dst);
+    check(deferred && held && redialed && ready && conn_find(&k) == c && !c->pending && c->fd >= 0 &&
+              g_df_connects == 2 && g_df_seen == 100 && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) &&
+              (fin.ack == 1151 || last.ack == 1151) && !(last.tcp_flags & TCP_RST) && !(fin.tcp_flags & TCP_RST) &&
+              bad == 0,
+          "a deferred session takes the hello before its socket: ACKed, one redial, its connect sees 100 bytes once");
+    if (bad || g_tk_n != 150 || g_df_seen != 100)
+        fprintf(stderr, "  epoll_ctl on fd -1: %d, dialer bytes %zu, seen at connect %zu, connects %d\n", bad, g_tk_n,
+                g_df_seen, g_df_connects);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    loop_close(&L);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
 static int stack_part(void) {
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < FN_N; i++) {
@@ -7273,6 +7786,12 @@ static int stack_part(void) {
     t6_same_low_bytes();
     t6_end();
     t_rotated_fd_rearm();
+    t_post_hello_bytes_at_trial_deadline_are_taken_once();
+    t_early_bytes_at_trial_deadline_are_taken_once();
+    t_server_first_send_at_a_redial_stops_the_deadlines();
+    t_a_taken_redial_stops_the_gathered_pieces();
+    t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow();
+    t_a_deferred_session_takes_bytes_before_its_socket();
     mss_part();
     pool_part();
     return 0;
@@ -7911,6 +8430,99 @@ static void t_k_half_close(void) {
     check(c && k_conn_of(fd) == c && c->client_fin && !(c->carmed & ARM_IN) && ms >= 40,
           "a client half-close stops reading it, the connection stays");
     if (fd >= 0) close(fd);
+}
+
+static void t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket(void) {
+    k_reset();
+    tk_arm(2);
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    int fd = k_dial(ip4(93, 184, 216, 41), 443, 1);
+    struct conn *c = k_ready(fd, 200);
+    int sent = c && send(fd, msg, 100, MSG_NOSIGNAL) == 100;
+    for (int i = 0; sent && i < 200 && g_tk_n < 100; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    for (int i = 0; sent && i < 300 && !(g_tk_fired && g_rd_connects == 2 && !c->pending); i++) loop_turn(&g_L, 10);
+    spin(5);
+    check(sent && g_tk_fired && g_rd_connects == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "a socket: a redial asked right after the dialer took X keeps the client, 150 bytes once");
+    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
+}
+
+static void t_a_deferred_sock_session_takes_bytes_before_its_socket(void) {
+    k_reset();
+    df_arm();
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    g_epctl_n = 0;
+    __atomic_store_n(&g_epctl_on, 1, __ATOMIC_RELEASE);
+    int fd = k_dial(ip4(93, 184, 216, 42), 443, 1);
+    struct conn *c = NULL;
+    for (int i = 0; fd >= 0 && i < 200 && !c; i++) {
+        loop_turn(&g_L, 10);
+        struct conn *x = k_conn_of(fd);
+        if (x && !x->pending) c = x;
+    }
+    spin(3);
+    int deferred = c && c->fd < 0 && g_df_connects == 1;
+    int sent = c && send(fd, msg, 60, MSG_NOSIGNAL) == 60;
+    for (int i = 0; sent && i < 200 && g_tk_n < 60; i++) loop_turn(&g_L, 10);
+    int held = sent && g_tk_n == 60 && !g_tk_fired && !c->pending;
+    sent = held && send(fd, msg + 60, 40, MSG_NOSIGNAL) == 40;
+    for (int i = 0; sent && i < 200 && !g_tk_fired; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_fired && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    for (int i = 0; sent && i < 300 && !(g_tk_n == 150 && !c->pending); i++) loop_turn(&g_L, 10);
+    spin(5);
+    __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
+    int bad = df_epctl_bad();
+    check(deferred && held && sent && g_df_connects == 2 && g_df_seen == 100 && k_conn_of(fd) == c && !c->pending &&
+              c->fd >= 0 && k_seen(fd) == 'W' && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && bad == 0,
+          "a deferred socket session takes the hello before its socket: one redial, its connect sees 100 bytes once");
+    if (bad || g_tk_n != 150 || g_df_seen != 100)
+        fprintf(stderr, "  epoll_ctl on fd -1: %d, dialer bytes %zu, seen at connect %zu, connects %d\n", bad, g_tk_n,
+                g_df_seen, g_df_connects);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
+}
+
+static void t_a_held_hello_does_not_spin_the_loop_while_its_redial_connects(void) {
+    k_reset();
+    df_arm();
+    unsigned char msg[150];
+    tk_msg(msg, sizeof msg);
+    int fd = k_dial(ip4(93, 184, 216, 43), 443, 1);
+    struct conn *c = NULL;
+    for (int i = 0; fd >= 0 && i < 200 && !c; i++) {
+        loop_turn(&g_L, 10);
+        struct conn *x = k_conn_of(fd);
+        if (x && !x->pending) c = x;
+    }
+    spin(3);
+    int sent = c && c->fd < 0 && send(fd, msg, 60, MSG_NOSIGNAL) == 60;
+    for (int i = 0; sent && i < 200 && g_tk_n < 60; i++) loop_turn(&g_L, 10);
+    __atomic_store_n(&g_df_slow_ms, 200, __ATOMIC_RELEASE);
+    sent = sent && g_tk_n == 60 && send(fd, msg + 60, 40, MSG_NOSIGNAL) == 40;
+    for (int i = 0; sent && i < 200 && !g_tk_fired; i++) loop_turn(&g_L, 10);
+    sent = sent && g_tk_fired && c->pending && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
+    int turns = 0;
+    uint64_t end = now_ns() + 3000000000ull;
+    while (sent && now_ns() < end && c->pending) {
+        loop_turn(&g_L, 10);
+        turns++;
+    }
+    for (int i = 0; sent && i < 300 && g_tk_n != 150; i++) loop_turn(&g_L, 10);
+    spin(5);
+    check(sent && turns > 0 && turns < 100 && !c->pending && g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
+          "a held hello does not spin the loop while its redial connects, the bytes go after it once");
+    if (!(turns > 0 && turns < 100)) fprintf(stderr, "  turns while connecting: %d\n", turns);
+    if (fd >= 0) close(fd);
+    k_reset();
+    stack_setup(&g_dial);
 }
 
 /* Catches the prototype's handshake per flow (+110 ms): a ready spare is taken at accept. */
@@ -11175,6 +11787,9 @@ static void sock_part(void) {
     t_k_held_data();
     t_k_evict();
     t_k_half_close();
+    t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket();
+    t_a_deferred_sock_session_takes_bytes_before_its_socket();
+    t_a_held_hello_does_not_spin_the_loop_while_its_redial_connects();
     t_k_ask_once(&a, &b);
     t_k_answer(a, b);
     t_k_dash();

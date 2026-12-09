@@ -5582,6 +5582,119 @@ static void t_ttd_probe_url(void) {
     check("ttd url and built-ins silent: within the timeout", 1, ms < 2600);
 }
 
+struct ttc { int lfd, n, accepted, silent, empty, after; const unsigned char *hdr; size_t hdr_n; };
+
+static void *ttc_run(void *a) {
+    struct ttc *p = a;
+    unsigned char b[4096];
+    for (int i = 0; i < p->n; i++) {
+        struct pollfd pl = { .fd = p->lfd, .events = POLLIN };
+        if (poll(&pl, 1, 4000) <= 0) return NULL;
+        int fd = accept(p->lfd, NULL, NULL);
+        if (fd < 0) return NULL;
+        p->accepted++;
+        peer_drain(fd, b, sizeof b, 300);
+        pw(fd, FR_SETTINGS, 0, 0, NULL, 0);
+        if (p->empty || p->after) pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+        if (p->after) {
+            peer_drain(fd, b, sizeof b, 300);
+            static const unsigned char err2[4] = { 0, 0, 0, 2 };
+            static const unsigned char ga[8] = { 0, 0, 0, 0, 0, 0, 0, 2 };
+            if (p->after == 1) pw(fd, FR_RST_STREAM, 0, 1, err2, 4);
+            else pw(fd, FR_GOAWAY, 0, 0, ga, 8);
+        } else if (p->empty) {
+        } else if (!p->silent) pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, p->hdr, (uint32_t)p->hdr_n);
+        peer_drain(fd, b, sizeof b, p->silent || p->empty ? 5000 : 300);
+        close(fd);
+    }
+    return NULL;
+}
+
+static int ttc_probe(struct ttc *p, char *why, size_t wn, struct ck *k) {
+    struct ttd t;
+    ttd_node(&t);
+    p->lfd = t.lfd;
+    p->accepted = 0;
+    pthread_t th;
+    pthread_create(&th, NULL, ttc_run, p);
+    memset(k, 0x5a, sizeof *k);
+    ck_clear();
+    int rc = tt_probe_timed(&t.n, 2, why, wn, NULL, NULL);
+    ck_get(k);
+    pthread_join(th, NULL);
+    ttd_done(&t);
+    return rc;
+}
+
+static void t_ttd_probe_codes(void) {
+    char why[256];
+    struct ck k;
+    struct ttc p;
+    static const unsigned char st407[] = { 0x08, 0x03, '4', '0', '7' };
+    static const unsigned char st403[] = { 0x08, 0x03, '4', '0', '3' };
+    static const unsigned char st502[] = { 0x08, 0x03, '5', '0', '2', 0x40, 0x09, 'x', '-', 'w', 'a', 'r', 'n', 'i',
+                                           'n', 'g', 0x03, '3', '0', '1' };
+    memset(&p, 0, sizeof p);
+    p.n = 1;
+    p.hdr = st407;
+    p.hdr_n = sizeof st407;
+    check("ttd code 407: fails", TT_EAUTH, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code 407: tt_auth", "tt_auth", ck_name(k.code));
+    check_str("ttd code 407: no arg", "", k.arg);
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.hdr = st502;
+    p.hdr_n = sizeof st502;
+    check("ttd code 502 x-warning 301: fails", H2_ESTATUS, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code 502 x-warning 301: target_unreachable", "target_unreachable", ck_name(k.code));
+    check_str("ttd code 502 x-warning 301: no arg", "", k.arg);
+    static const unsigned char st502b[] = { 0x08, 0x03, '5', '0', '2', 0x40, 0x09, 'x', '-', 'w', 'a', 'r', 'n', 'i',
+                                            'n', 'g', 0x03, '3', '0', '2' };
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.hdr = st502b;
+    p.hdr_n = sizeof st502b;
+    check("ttd code 502 x-warning 302: fails", H2_ESTATUS, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code 502 x-warning 302: target_unreachable", "target_unreachable", ck_name(k.code));
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.hdr = st502;
+    p.hdr_n = 5;
+    check("ttd code 502 without x-warning: fails", H2_ESTATUS, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code 502 without x-warning: h2_status", "h2_status", ck_name(k.code));
+    check_str("ttd code 502 without x-warning: arg", "502", k.arg);
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.hdr = st403;
+    p.hdr_n = sizeof st403;
+    check("ttd code 403: fails", H2_ESTATUS, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code 403: h2_status", "h2_status", ck_name(k.code));
+    check_str("ttd code 403: arg", "403", k.arg);
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.silent = 1;
+    check("ttd code no CONNECT answer: fails", TT_ETIME, ttc_probe(&p, why, sizeof why, &k));
+    check_str("ttd code no CONNECT answer: tt_connect_timeout", "tt_connect_timeout", ck_name(k.code));
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.empty = 1;
+    check("ttd code 200 with no body: fails", 1, ttc_probe(&p, why, sizeof why, &k) != 0);
+    check_str("ttd code 200 with no body: target_no_data", "target_no_data", ck_name(k.code));
+    check_str("ttd code 200 with no body: why", "the target sent no data through the node", why);
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.after = 1;
+    check("ttd code reset after 200: fails", 1, ttc_probe(&p, why, sizeof why, &k) != 0);
+    printf("     why: %s\n", why);
+    check_str("ttd code reset after 200: h2", "h2", ck_name(k.code));
+    memset(&p, 0, sizeof p);
+    p.n = 2;
+    p.after = 2;
+    check("ttd code goaway after 200: fails", 1, ttc_probe(&p, why, sizeof why, &k) != 0);
+    printf("     why: %s\n", why);
+    check_str("ttd code goaway after 200: closed", "closed", ck_name(k.code));
+}
+
 static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dport) {
     struct flow_key k;
     memset(&k, 0, sizeof k);
@@ -5803,8 +5916,10 @@ static void t_ttd_check(void) {
     check("ttd check: the probe answers from the live session", 0, tt_probe_timed(&t.n, 2, why, sizeof why, NULL, NULL));
     check_str("ttd check: without a connection", "live session", why);
     char why2[128] = "";
-    check("ttd check: the pool's ping answers from it too", 0, tt_probe_ping(&t.n, 0, 2, why2, sizeof why2));
+    int hs_live = 77;
+    check("ttd check: the pool's ping answers from it too", 0, tt_probe_ping(&t.n, 0, 2, why2, sizeof why2, &hs_live));
     check_str("ttd check: also without a connection", "live session", why2);
+    check("ttd check: a ping from the live session has no dial time", -1, hs_live);
     t.now += 31000;
     tt_mux.pass(t.now, MUXP_LATE);
     n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
@@ -5900,13 +6015,15 @@ static void t_ttd_ping(void) {
     pthread_t th;
     pthread_create(&th, NULL, ttping_run, &p);
     char why[128];
-    int rc = tt_probe_ping(&t.n, 0, 2, why, sizeof why);
+    int hs = -9;
+    int rc = tt_probe_ping(&t.n, 0, 2, why, sizeof why, &hs);
     pthread_join(th, NULL);
     check("ttd ping: TLS and HTTP/2 up pass", 0, rc);
+    check("ttd ping: a dial reports its time", 1, hs >= 0 && hs < 2000);
     check("ttd ping: no request the server would count", 0,
           p.n > 24 ? frame_in(p.got + 24, p.n - 24, FR_HEADERS, 1, 0).found : 1);
     t.n.tt_v6 = 0;
-    check("ttd ping: IPv6 only when the link says so", 1, tt_probe_ping(&t.n, 1, 2, why, sizeof why) != 0);
+    check("ttd ping: IPv6 only when the link says so", 1, tt_probe_ping(&t.n, 1, 2, why, sizeof why, NULL) != 0);
     ttd_done(&t);
 }
 
@@ -5940,6 +6057,7 @@ int main(void) {
     t_ttd_dropped();
     t_ttd_probe();
     t_ttd_probe_url();
+    t_ttd_probe_codes();
     t_ttdu_frames();
     t_ttdu_ports_and_queue();
     t_ttdu_refused_and_death();

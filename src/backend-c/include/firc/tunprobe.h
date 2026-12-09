@@ -14,6 +14,8 @@ typedef struct {
     bool have, ok;
     int handshake_ms, first_byte_ms;
     char why[160];
+    char code[24];
+    char arg[64];
 } firc_tunprobe_row_t;
 
 typedef struct {

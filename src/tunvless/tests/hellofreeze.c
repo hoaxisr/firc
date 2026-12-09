@@ -594,6 +594,39 @@ static int chrome_offers_trust_anchors_as_captured(void) {
                    "Chrome trust_anchors as captured, Firefox none");
 }
 
+static int zeroed_carrier_keeps_the_frozen_hellos(void) {
+    struct reality_carrier car;
+    memset(&car, 0, sizeof car);
+    struct reality_state st;
+    unsigned char h[4096], f[4096];
+    size_t pn = build_ff_state(&CFG_PQ, &car, 0x123456789ABCDEFull, &st, h, sizeof h);
+    size_t cn = build_ff_state(&CFG, &car, 0x123456789ABCDEFull, &st, f, sizeof f);
+    int bad = verdict(pn == FROZEN_PQ_N && !memcmp(h, FROZEN_PQ_AES, pn), "zeroed carrier: hybrid Hello as frozen");
+    bad += verdict(cn == FROZEN_N && !memcmp(f, FROZEN_AES, cn), "zeroed carrier: Hello as frozen");
+    size_t fn = build_ff_state(&CFG_FF, &car, 0x123456789ABCDEFull, &st, f, sizeof f);
+    bad += verdict(fn == FROZEN_FF_N && !memcmp(f, FROZEN_FF, fn), "zeroed carrier: Firefox Hello as frozen");
+    return bad;
+}
+
+static int quic_carrier_needs_plain_chrome(void) {
+    static const unsigned char tp[] = {0x0f, 0x00};
+    struct reality_carrier car;
+    memset(&car, 0, sizeof car);
+    car.empty_session_id = 1;
+    struct reality_state st;
+    unsigned char h[4096];
+    int bad = verdict(build_ff_state(&CFG_PQ, &car, 1, &st, h, sizeof h) == 0,
+                      "empty session id refused with Reality");
+    memset(&car, 0, sizeof car);
+    car.quic_tp = tp;
+    car.quic_tp_n = sizeof tp;
+    struct reality_cfg ff = CFG_FF;
+    ff.plain = 1;
+    bad += verdict(build_ff_state(&ff, &car, 1, &st, h, sizeof h) == 0,
+                   "transport parameters refused on Firefox");
+    return bad;
+}
+
 static void emit(const char *name, const unsigned char *b, size_t n) {
     printf("static const char %s[] =\n    \"", name);
     for (size_t i = 0; i < n; i++) {
@@ -747,6 +780,8 @@ int main(int argc, char **argv) {
     fails += chrome_ech_grease_sizes_as_chrome();
     fails += chrome_ech_grease_aead_and_key_as_boringssl();
     fails += chrome_ja4_is_the_references();
+    fails += zeroed_carrier_keeps_the_frozen_hellos();
+    fails += quic_carrier_needs_plain_chrome();
     printf("\n%s\n", fails ? "SOME CHECKS FAILED" : "all checks passed");
     return fails ? 1 : 0;
 }

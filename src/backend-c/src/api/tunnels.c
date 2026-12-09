@@ -185,6 +185,9 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddNumberToObject(o, "silence", t->silence_s) != NULL &&
          cJSON_AddBoolToObject(o, "failback", t->failback) != NULL &&
          cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
+    if (ok && t->desync_fallback[0] != '\0') {
+        ok = cJSON_AddStringToObject(o, "desyncFallback", t->desync_fallback) != NULL;
+    }
     if (ok) {
         ok = put_item(o, "advanced", adv);
         adv = NULL;
@@ -473,7 +476,7 @@ typedef struct {
 static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
     {"sources", T_ARR}, {"filter", T_STR},  {"order", T_ARR},    {"exclude", T_ARR},
-    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL},
+    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
 };
 static const jkey_t INBOUND_KEYS[] = {
@@ -916,6 +919,36 @@ static void rates_of(firc_tunnels_ctx_t *ctx, const char *dev, uint64_t *rx_bps,
     rate_of_key(ctx, dev, rx + krx, tx + ktx, rx_bps, tx_bps);
 }
 
+static cJSON *ms_or_null(int ms)
+{
+    return ms >= 0 ? cJSON_CreateNumber((double)ms) : cJSON_CreateNull();
+}
+
+static bool add_code(cJSON *o, bool ok, const char *code, const char *arg)
+{
+    return ok || (cJSON_AddStringToObject(o, "code", code[0] != 0 ? code : "other") != NULL &&
+                  (arg[0] == 0 || cJSON_AddStringToObject(o, "arg", arg) != NULL));
+}
+
+static cJSON *check_json(firc_tunnels_ctx_t *ctx, const char *id, const char *key)
+{
+    firc_tun_check_t c;
+    if (!firc_tunrun_node_check(ctx->run, id, key, &c)) {
+        return cJSON_CreateNull();
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL || cJSON_AddBoolToObject(o, "ok", c.ok) == NULL ||
+        !cJSON_AddItemToObject(o, "handshakeMs", ms_or_null(c.hs_ms)) ||
+        !cJSON_AddItemToObject(o, "firstByteMs", ms_or_null(c.ttfb_ms)) ||
+        cJSON_AddNumberToObject(o, "at", (double)wall_s_of(c.at_ms)) == NULL ||
+        cJSON_AddNumberToObject(o, "ageS", (double)((mono_ms() - c.at_ms) / 1000)) == NULL ||
+        (c.why[0] != 0 && cJSON_AddStringToObject(o, "why", c.why) == NULL) || !add_code(o, c.ok, c.code, c.arg)) {
+        cJSON_Delete(o);
+        return NULL;
+    }
+    return o;
+}
+
 static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *st, const firc_tun_node_t *row)
 {
     const char *state = "reserve";
@@ -939,7 +972,9 @@ static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *s
         cJSON_AddStringToObject(o, "source", row->source) == NULL ||
         cJSON_AddStringToObject(o, "state", state) == NULL ||
         cJSON_AddNumberToObject(o, "since", (double)wall_s_of(since)) == NULL ||
-        cJSON_AddStringToObject(o, "skipReason", skip) == NULL || (v6 && cJSON_AddTrueToObject(o, "v6") == NULL)) {
+        cJSON_AddStringToObject(o, "skipReason", skip) == NULL ||
+        !cJSON_AddItemToObject(o, "check", check_json(ctx, st->id, row->key)) ||
+        (v6 && cJSON_AddTrueToObject(o, "v6") == NULL)) {
         cJSON_Delete(o);
         return NULL;
     }
@@ -1156,6 +1191,16 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
     if (ok && t->desync) {
         ok = cJSON_AddNumberToObject(o, "desyncKeys", (double)firc_tunrun_desync_count(ctx->run, t->id)) != NULL;
     }
+    if (ok && t->desync && t->desync_fallback[0] != '\0') {
+        cJSON *fb = cJSON_CreateObject();
+        ok = fb != NULL && cJSON_AddStringToObject(fb, "target", t->desync_fallback) != NULL &&
+             cJSON_AddBoolToObject(fb, "up", firc_tunrun_fallback_up(ctx->run, t->id)) != NULL;
+        if (ok) {
+            ok = put_item(o, "fallback", fb);
+        } else {
+            cJSON_Delete(fb);
+        }
+    }
     if (ok) {
         ok = put_item(o, "active", active);
         active = NULL;
@@ -1247,6 +1292,16 @@ static const firc_tunnel_t *desync_target(firc_tunnels_ctx_t *ctx, firc_http_req
     return saved;
 }
 
+static bool put_via(cJSON *e, const firc_dsy_entry_t *row)
+{
+    if (row->via == FIRC_DSY_VIA_NONE) {
+        return true;
+    }
+    return cJSON_AddStringToObject(e, "via", row->via == FIRC_DSY_VIA_FALLBACK ? "fallback" : "desync") != NULL &&
+           cJSON_AddBoolToObject(e, "learning", row->learning) != NULL &&
+           cJSON_AddNumberToObject(e, "retryAt", (double)row->retry_at) != NULL;
+}
+
 static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -1267,7 +1322,8 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
              cJSON_AddNumberToObject(e, "losses", (double)rows[i].losses) != NULL &&
              cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&
              cJSON_AddStringToObject(e, "proto", rows[i].quic ? "quic" : "tcp") != NULL &&
-             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && cJSON_AddItemToArray(a, e);
+             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && put_via(e, &rows[i]) &&
+             cJSON_AddItemToArray(a, e);
         if (!ok) {
             cJSON_Delete(e);
         }
@@ -1591,7 +1647,7 @@ static bool add_probe_row(cJSON *a, const char *key, const firc_tunprobe_row_t *
               (r->have && r->ok ? cJSON_AddNumberToObject(x, "firstByteMs", r->first_byte_ms)
                                 : cJSON_AddNullToObject(x, "firstByteMs")) != NULL &&
               cJSON_AddStringToObject(x, "why", !r->have ? "no answer" : r->why) != NULL &&
-              cJSON_AddItemToArray(a, x);
+              add_code(x, r->have && r->ok, r->code, r->arg) && cJSON_AddItemToArray(a, x);
     if (!ok) {
         cJSON_Delete(x);
     }

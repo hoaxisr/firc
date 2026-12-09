@@ -22,6 +22,7 @@
 #include "dsyflow.h"
 #include "dsyquic.h"
 #include "dsyqplay.h"
+#include "dsylearn.h"
 #include "../control.h"
 #include "sockmark.h"
 
@@ -33,11 +34,14 @@
 #define DSY_FLOW_DEADLINE_MS 10000
 #define DSY_SNAPSHOT_KEYS 32
 #define DSY_TICK_KEYS 64
+#define DSY_CARD_ROWS (DSY_TICK_KEYS + DSYL_BACKOFF_NAMES + DSYL_RECENT)
 #define DSY_TICK_MS 1000
 #define DSYQ_HOLD_MS 50
 #define DSYQ_WINDOW_MS 250
 
-enum dsy_phase { PH_HOLD, PH_PASS, PH_PLAYED, PH_RELAY, PH_SEAL, PH_DEAD };
+enum dsy_phase { PH_HOLD, PH_PASS, PH_PLAYED, PH_RELAY, PH_SEAL, PH_DEAD, PH_WAIT, PH_REFUSE };
+enum dsy_replay { RP_NONE, RP_PLAY, RP_PASS, RP_DIAL, RP_FALL };
+enum dsy_path { DP_RACE, DP_LEARNED, DP_FALLBACK };
 
 struct dsy_quic {
     uint8_t held[DSYQ_HELD_MAX][UDP_DGRAM_MAX];
@@ -60,6 +64,10 @@ struct dsy_sess {
     uint8_t phase;
     uint8_t cat_active;
     uint8_t replay;
+    uint8_t deferred;
+    uint8_t dfb;
+    uint32_t fb_gen;
+    uint8_t path;
     uint8_t udp;
     uint16_t port;
     int sock_ttl;
@@ -76,6 +84,10 @@ struct dsy_sess {
 
 static struct dsy_mem *g_mem;
 static uint32_t g_mark;
+static uint32_t g_fallback_mark;
+static int g_fallback_up;
+static uint32_t g_fallback_gen;
+static int g_fallback_mark_told;
 static char g_mem_path[4096];
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -120,11 +132,20 @@ static void dsy_sni(const struct dsy_hello *h, const unsigned char *flight, char
     out[len] = 0;
 }
 
-static int dsy_dial(struct dsy_sess *s, int timeout_s) {
+static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
     int fam = s->v6 ? AF_INET6 : AF_INET;
     int fd = socket(fam, (s->udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno;
-    if (tr_sock_prepare(fd) != 0) {
+    if (fallback_mark) {
+        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &fallback_mark, sizeof fallback_mark) != 0) {
+            int e = errno ? errno : EPERM;
+            if (!__atomic_exchange_n(&g_fallback_mark_told, 1, __ATOMIC_RELAXED))
+                fprintf(stderr, "tunvless[warn]: cannot set mark 0x%08x on a socket to the fallback (%s)\n",
+                        fallback_mark, strerror(e));
+            close(fd);
+            return e;
+        }
+    } else if (tr_sock_prepare(fd) != 0) {
         close(fd);
         return EPERM;
     }
@@ -195,10 +216,17 @@ static void dsy_log_dial(const char *sni, const char *why, uint64_t ms) {
             why ? why : "local", (unsigned long long)ms);
 }
 
+static void dsy_relearn(struct dsy_sess *s) {
+    uint8_t id;
+    if (!dsymem_learned(g_mem, s->cat.proto, s->cat.sni, dsy_now_s(), &id))
+        dsylearn_submit(s->cat.proto, s->cat.sni, s->addr, s->port, dsy_now_ms());
+}
+
 static void dsy_cat_fail(struct dsy_sess *s, const char *reason) {
     uint64_t lat = strcmp(reason, "play") != 0 && s->arm_ms ? dsy_now_ms() - s->arm_ms : 0;
     dsy_log_attempt(s, "loss", reason, lat);
     dsycat_verdict(&s->cat, 0, 0, reason, dsy_now_s());
+    if (s->path == DP_LEARNED) dsy_relearn(s);
 }
 
 static void dsy_cat_win(struct dsy_sess *s, uint32_t latency_ms) {
@@ -209,6 +237,58 @@ static void dsy_cat_win(struct dsy_sess *s, uint32_t latency_ms) {
 static enum dsy_act dsy_step(struct dsy_sess *s, enum dsy_ev ev) {
     if (dsy_now_ms() >= s->flow_due_ms) s->fsm.attempts_left = 1;
     return dsy_fsm_step(&s->fsm, ev);
+}
+
+static int dsy_fallback_up(void) { return __atomic_load_n(&g_fallback_up, __ATOMIC_SEQ_CST); }
+
+static void dsy_drop_fd(struct dsy_sess *s) {
+    if (s->fd < 0) return;
+    close(s->fd);
+    s->fd = -1;
+}
+
+static void dsy_log_fallback(const struct dsy_sess *s, const char *verdict, const char *reason) {
+    char host[256];
+    fprintf(stderr, "tunvless[debug]: desync %s: fallback %s (%s) in %llu ms\n",
+            dsy_safe_host(s->cat.sni, host, sizeof host), verdict, reason,
+            (unsigned long long)(s->arm_ms ? dsy_now_ms() - s->arm_ms : 0));
+}
+
+static void dsy_enter_race(struct dsy_sess *s) {
+    char sni[sizeof s->cat.sni];
+    memcpy(sni, s->cat.sni, sizeof sni);
+    dsycat_begin(&s->cat, g_mem, s->udp ? DSY_QUIC : DSY_TCP, sni, dsy_now_s());
+    s->cat_active = 1;
+    s->fsm.attempts_left = s->cat.attempts;
+    s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
+    s->path = DP_RACE;
+}
+
+static int dsy_to_fallback(struct dsy_sess *s) {
+    dsy_drop_fd(s);
+    if (s->cat_active) {
+        dsycat_end(&s->cat);
+        s->cat_active = 0;
+    }
+    s->path = DP_FALLBACK;
+    s->replay = RP_FALL;
+    return SEND_REDIAL;
+}
+
+static int dsy_fallback_lost(struct dsy_sess *s, const char *reason) {
+    dsy_log_fallback(s, "loss", reason);
+    dsy_drop_fd(s);
+    if (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s())) {
+        free(s->q);
+        s->q = NULL;
+        s->phase = PH_REFUSE;
+        s->replay = RP_NONE;
+        s->deferred = 1;
+        return SEND_REDIAL;
+    }
+    dsy_enter_race(s);
+    s->replay = RP_PLAY;
+    return SEND_REDIAL;
 }
 
 static void dsy_reset_node(struct dsy_sess *s) {
@@ -225,13 +305,15 @@ static int dsy_retry_or_fail(struct dsy_sess *s, enum dsy_act act) {
             close(s->fd);
             s->fd = -1;
         }
-        s->replay = 1;
+        s->replay = RP_PLAY;
         return SEND_REDIAL;
     }
     if (act == DSY_ACT_FAIL_RESET) dsy_reset_node(s);
     s->phase = PH_DEAD;
     return SEND_FATAL;
 }
+
+static int dsy_after_loss(struct dsy_sess *s, enum dsy_ev ev);
 
 static int dsy_flush_out(struct dsy_sess *s) {
     while (s->out_off < s->out_end) {
@@ -298,7 +380,7 @@ static int dsy_play_current(struct dsy_sess *s) {
             s->out_end = s->flight_n;
             if (dsy_flush_out(s) < 0) {
                 dsy_cat_fail(s, "play");
-                return dsy_retry_or_fail(s, dsy_step(s, DSY_EV_PLAY_FAIL));
+                return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
             }
             dsy_arm(s);
             return SEND_OK;
@@ -320,8 +402,40 @@ static int dsy_play_current(struct dsy_sess *s) {
             return SEND_OK;
         }
         dsy_cat_fail(s, "play");
-        return dsy_retry_or_fail(s, dsy_step(s, DSY_EV_PLAY_FAIL));
+        return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
     }
+}
+
+static int dsy_after_loss(struct dsy_sess *s, enum dsy_ev ev) {
+    if (s->path == DP_LEARNED) {
+        if (dsy_fallback_up()) return dsy_to_fallback(s);
+        s->path = DP_RACE;
+    }
+    return dsy_retry_or_fail(s, dsy_step(s, ev));
+}
+
+static int dsy_fallback_send(struct dsy_sess *s, uint64_t t0) {
+    s->out_off = 0;
+    s->out_end = s->flight_n;
+    dsy_arm(s);
+    s->arm_ms = t0;
+    s->trial_due_ms = t0 + DSY_TRIAL_MS;
+    if (dsy_flush_out(s) < 0) return dsy_fallback_lost(s, "send");
+    return SEND_OK;
+}
+
+static int dsy_qpass(struct dsy_sess *s);
+static int dsy_qplay(struct dsy_sess *s);
+static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0);
+
+static void dsy_dial_loss(const char *sni, int rc, uint64_t lat) {
+    const char *why = dsycat_dial_reason(rc);
+    if (!why) {
+        dsy_log_dial(sni, NULL, lat);
+        return;
+    }
+    dsy_log_line(sni, DSY_TCP, 0, "loss", why, lat);
+    dsymem_record_host(g_mem, DSY_TCP, sni, 0, 0, (uint32_t)lat, why, dsy_now_s());
 }
 
 static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
@@ -329,15 +443,41 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
     struct dsy_sess *s = sess;
     for (;;) {
         uint64_t t0 = dsy_now_ms();
-        if (!s->replay) s->dial_ms = t0;
-        int dr = dsy_dial(s, timeout_s);
+        if (s->deferred && !s->replay) return 0;
+        if (!s->replay || s->deferred) s->dial_ms = t0;
+        uint8_t how = s->replay;
+        int dr = how == RP_FALL ? dsy_dial(s, DSY_TRIAL_MS / 1000, g_fallback_mark) : dsy_dial(s, timeout_s, 0);
         if (dr != 0) {
-            if (s->replay) dsy_log_dial(s->cat.sni, dsycat_dial_reason(dr), dsy_now_ms() - t0);
+            if (how == RP_FALL) {
+                s->arm_ms = t0;
+                dsy_fallback_lost(s, "connect");
+                continue;
+            }
+            if (s->udp) {
+                if (how == RP_PLAY && s->path == DP_LEARNED && dsy_fallback_up()) {
+                    dsy_to_fallback(s);
+                    continue;
+                }
+                return dr;
+            }
+            if (s->deferred || (s->dfb && s->cat.sni[0])) {
+                if (s->cat.sni[0]) dsy_dial_loss(s->cat.sni, dr, dsy_now_ms() - t0);
+                if (how == RP_PLAY && s->path == DP_LEARNED) dsy_relearn(s);
+                if (how == RP_PLAY && s->path == DP_LEARNED && dsy_fallback_up()) {
+                    dsy_to_fallback(s);
+                    continue;
+                }
+            } else if (s->replay) {
+                dsy_log_dial(s->cat.sni, dsycat_dial_reason(dr), dsy_now_ms() - t0);
+            }
             return dr;
         }
-        if (!s->replay) return 0;
-        s->replay = 0;
-        int r = dsy_play_current(s);
+        if (!how) return 0;
+        s->replay = RP_NONE;
+        if (how != RP_FALL) s->deferred = 0;
+        if (how == RP_DIAL) return 0;
+        int r = s->udp ? (how == RP_PASS ? dsy_qpass(s) : how == RP_FALL ? dsy_qfall_send(s, t0) : dsy_qplay(s))
+                       : how == RP_PASS ? dsy_passthru(s) : how == RP_FALL ? dsy_fallback_send(s, t0) : dsy_play_current(s);
         if (r == SEND_OK) return 0;
         if (r == SEND_REDIAL) continue;
         if (s->fd >= 0) {
@@ -359,14 +499,7 @@ static void dsy_connect_failed(const void *ctx, void *sess, int cfd, int rc) {
     char sni[256];
     dsy_sni(&h, s->flight, sni, sizeof sni);
     for (char *p = sni; *p; p++) *p = (char)tolower((unsigned char)*p);
-    uint64_t lat = s->dial_ms ? dsy_now_ms() - s->dial_ms : 0;
-    const char *why = dsycat_dial_reason(rc);
-    if (!why) {
-        dsy_log_dial(sni, NULL, lat);
-        return;
-    }
-    dsy_log_line(sni, DSY_TCP, 0, "loss", why, lat);
-    dsymem_record_host(g_mem, DSY_TCP, sni, 0, 0, (uint32_t)lat, why, dsy_now_s());
+    dsy_dial_loss(sni, rc, s->dial_ms ? dsy_now_ms() - s->dial_ms : 0);
 }
 
 static void dsy_take(void *dst, void *src) {
@@ -400,7 +533,10 @@ static void dsy_clear(void *sess) {
     s->post_n = 0;
     s->post_off = 0;
     s->cat_active = 0;
-    s->replay = 0;
+    s->replay = RP_NONE;
+    s->deferred = 0;
+    s->dfb = 0;
+    s->path = DP_RACE;
     s->udp = 0;
     s->q = NULL;
     s->phase = PH_HOLD;
@@ -441,7 +577,10 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->phase = (udp ? s->q != NULL : !k->v6) ? PH_HOLD : PH_PASS;
     s->cat_active = 0;
     memset(&s->cat, 0, sizeof s->cat);
-    s->replay = 0;
+    s->replay = RP_NONE;
+    s->dfb = (uint8_t)(g_fallback_mark && !k->v6 && (!udp || s->q));
+    s->deferred = s->dfb;
+    s->path = DP_RACE;
     s->fsm.st = k->v6 ? DSY_PASS : DSY_HOLD;
     s->fsm.attempts_left = 1;
     s->hold_due_ms = dsy_now_ms() + DSY_HELLO_TIMEOUT_MS;
@@ -546,6 +685,13 @@ static int dsy_qplay(struct dsy_sess *s) {
         }
         if (sr != 0) {
             dsy_cat_fail(s, "play");
+            if (s->path == DP_LEARNED) {
+                if (dsy_fallback_up()) {
+                    free(plan);
+                    return dsy_to_fallback(s);
+                }
+                s->path = DP_RACE;
+            }
             continue;
         }
         free(plan);
@@ -555,19 +701,78 @@ static int dsy_qplay(struct dsy_sess *s) {
     }
 }
 
+static int dsy_qsettle(struct dsy_sess *s, uint8_t how) {
+    s->replay = how;
+    s->phase = PH_WAIT;
+    s->hold_due_ms = dsy_now_ms() + 1;
+    return SEND_OK;
+}
+
+static int dsy_qrefuse(struct dsy_sess *s, const char *sni) {
+    char host[256];
+    fprintf(stderr, "tunvless[debug]: desync %s: quic closed, refused\n", dsy_safe_host(sni, host, sizeof host));
+    dsy_qdone(s);
+    s->phase = PH_DEAD;
+    return SEND_REFUSE;
+}
+
+static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0) {
+    struct dsy_quic *q = s->q;
+    s->arm_ms = t0;
+    s->trial_due_ms = t0 + DSY_TRIAL_MS;
+    s->phase = PH_PLAYED;
+    s->fb_gen = __atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST);
+    if (!dsy_fallback_up()) return dsy_fallback_lost(s, "down");
+    for (int i = 0; i < q->nheld; i++)
+        if (dsy_usend_raw(s->fd, q->held[i], q->held_n[i]) == SEND_FATAL) return dsy_fallback_lost(s, "send");
+    return SEND_OK;
+}
+
+static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
+    memset(&s->cat, 0, sizeof s->cat);
+    s->cat.proto = DSY_QUIC;
+    snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
+    for (char *p = s->cat.sni; *p; p++) *p = (char)tolower((unsigned char)*p);
+    int up = dsy_fallback_up();
+    uint8_t id;
+    int learned = 0;
+    if (dsymem_fb_silent_on(g_mem, s->cat.sni)) return dsy_qrefuse(s, sni);
+    if (dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s())) {
+        if (!up) return dsy_qrefuse(s, sni);
+    } else {
+        learned = dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id);
+    }
+    if (!learned && up) {
+        dsylearn_submit(DSY_QUIC, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        dsy_to_fallback(s);
+        return dsy_qsettle(s, RP_FALL);
+    }
+    dsy_enter_race(s);
+    if (learned) {
+        dsycat_front(&s->cat, id);
+        s->cat.attempts++;
+        s->path = DP_LEARNED;
+    }
+    return dsy_qsettle(s, RP_PLAY);
+}
+
+static int dsy_qafter_loss(struct dsy_sess *s) {
+    if (s->path == DP_LEARNED) {
+        if (dsy_fallback_up()) return dsy_to_fallback(s);
+        s->path = DP_RACE;
+    }
+    return dsy_qplay(s);
+}
+
 static int dsy_qdecide(struct dsy_sess *s) {
     struct dsy_quic *q = s->q;
     struct dsy_hello h;
-    if (dsy_hello_parse_hs(q->cr.buf, 4 + (size_t)q->cr.ch_len, &h) != 1 || !h.has_host) return dsy_qpass(s);
+    if (dsy_hello_parse_hs(q->cr.buf, 4 + (size_t)q->cr.ch_len, &h) != 1 || !h.has_host)
+        return s->deferred ? dsy_qsettle(s, RP_PASS) : dsy_qpass(s);
     char sni[256];
     dsy_sni(&h, q->cr.buf, sni, sizeof sni);
-    if (dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s())) {
-        char host[sizeof sni];
-        fprintf(stderr, "tunvless[debug]: desync %s: quic closed, refused\n", dsy_safe_host(sni, host, sizeof host));
-        dsy_qdone(s);
-        s->phase = PH_DEAD;
-        return SEND_REFUSE;
-    }
+    if (s->dfb) return dsy_qchoose(s, sni);
+    if (dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s())) return dsy_qrefuse(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_QUIC, sni, dsy_now_s());
     s->cat_active = 1;
     return dsy_qplay(s);
@@ -588,9 +793,9 @@ static int dsy_qhold(struct dsy_sess *s, const unsigned char *d, size_t n) {
         q->init[i] = 1;
         r = dsyq_crypto_add(&q->cr, q->plain, pl);
     }
-    if (!q->init[0] || r < 0) return dsy_qpass(s);
+    if (!q->init[0] || r < 0) return s->deferred ? dsy_qsettle(s, RP_PASS) : dsy_qpass(s);
     if (r == 1) return dsy_qdecide(s);
-    if (q->nheld == DSYQ_HELD_MAX) return dsy_qpass(s);
+    if (q->nheld == DSYQ_HELD_MAX) return s->deferred ? dsy_qsettle(s, RP_PASS) : dsy_qpass(s);
     return SEND_OK;
 }
 
@@ -599,9 +804,19 @@ static int dsy_usend(struct dsy_sess *s, const unsigned char *d, size_t n) {
     case PH_HOLD:
         return dsy_qhold(s, d, n);
     case PH_PLAYED:
-        return SEND_OK;
+        return s->path == DP_FALLBACK ? dsy_usend_raw(s->fd, d, n) : SEND_OK;
     case PH_PASS:
         return dsy_usend_raw(s->fd, d, n);
+    case PH_WAIT:
+        if (s->q && s->q->nheld < DSYQ_HELD_MAX && n <= sizeof s->q->held[0]) {
+            int i = s->q->nheld++;
+            memcpy(s->q->held[i], d, n);
+            s->q->held_n[i] = n;
+            s->q->init[i] = 0;
+        }
+        return SEND_OK;
+    case PH_REFUSE:
+        return SEND_REFUSE;
     default:
         return SEND_FATAL;
     }
@@ -618,18 +833,45 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             return SEND_OK;
         }
         *next_ms = -2;
+        if (s->deferred) {
+            s->replay = RP_PASS;
+            s->phase = PH_WAIT;
+            return SEND_REDIAL;
+        }
         return dsy_qpass(s);
+    }
+    if (s->phase == PH_WAIT) {
+        if (now_ms < s->hold_due_ms) {
+            *next_ms = (int)(s->hold_due_ms - now_ms);
+            return SEND_OK;
+        }
+        *next_ms = -2;
+        return SEND_REDIAL;
     }
     if (s->phase == PH_PLAYED) {
         if (now_ms < s->trial_due_ms) {
             *next_ms = (int)(s->trial_due_ms - now_ms);
             return SEND_OK;
         }
+        if (s->path == DP_FALLBACK) {
+            uint8_t id;
+            if (__atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST) != s->fb_gen ||
+                dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id)) {
+                *next_ms = -2;
+                return dsy_fallback_lost(s, "silent");
+            }
+            dsy_log_fallback(s, "loss", "silent");
+            dsymem_fb_silent(g_mem, s->cat.sni, dsy_now_s());
+            dsy_qdone(s);
+            s->phase = PH_REFUSE;
+            *next_ms = -2;
+            return SEND_OK;
+        }
         int soe = 0;
         socklen_t sl = sizeof soe;
         if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &soe, &sl) != 0) soe = 0;
         dsy_cat_fail(s, soe ? "icmp" : "silent");
-        int rc = dsy_qplay(s);
+        int rc = dsy_qafter_loss(s);
         if (rc == SEND_OK && s->phase == PH_PLAYED) {
             uint64_t now = dsy_now_ms();
             *next_ms = s->trial_due_ms > now ? (int)(s->trial_due_ms - now) : 0;
@@ -644,8 +886,15 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
 
 static int dsy_uread(struct dsy_sess *s, unsigned char *buf, size_t cap, size_t *got) {
     ssize_t r = recv(s->fd, buf, cap, 0);
+    if (s->phase == PH_REFUSE) {
+        *got = 0;
+        return 0;
+    }
     if (r >= 0) {
-        if (s->phase == PH_PLAYED) {
+        if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) {
+            dsy_log_fallback(s, "win", "ok");
+            dsy_qdone(s);
+        } else if (s->phase == PH_PLAYED) {
             dsy_cat_win(s, (uint32_t)(dsy_now_ms() - s->arm_ms));
             dsy_qdone(s);
         }
@@ -653,9 +902,11 @@ static int dsy_uread(struct dsy_sess *s, unsigned char *buf, size_t cap, size_t 
         return 0;
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "icmp");
     if (s->phase == PH_PLAYED) {
         dsy_cat_fail(s, "icmp");
-        return dsy_qplay(s) == SEND_OK ? 0 : -1;
+        int rc = dsy_qafter_loss(s);
+        return rc == SEND_OK ? 0 : rc == SEND_REDIAL ? SEND_REDIAL : -1;
     }
     s->phase = PH_DEAD;
     return -1;
@@ -670,13 +921,45 @@ static size_t dsy_dgram_frame(const void *ctx, const void *sess, const unsigned 
     return n;
 }
 
+static int dsy_choose(struct dsy_sess *s, const char *sni) {
+    memset(&s->cat, 0, sizeof s->cat);
+    snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
+    for (char *p = s->cat.sni; *p; p++) *p = (char)tolower((unsigned char)*p);
+    uint8_t id;
+    int learned = dsymem_learned(g_mem, DSY_TCP, sni, dsy_now_s(), &id);
+    if (!learned && dsy_fallback_up()) {
+        dsylearn_submit(DSY_TCP, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        dsy_to_fallback(s);
+        return SEND_REDIAL_TAKEN;
+    }
+    dsy_enter_race(s);
+    if (learned) {
+        dsycat_front(&s->cat, id);
+        s->cat.attempts++;
+        s->fsm.attempts_left = s->cat.attempts;
+        s->path = DP_LEARNED;
+    }
+    if (s->deferred) {
+        s->replay = RP_PLAY;
+        return SEND_REDIAL_TAKEN;
+    }
+    return dsy_play_current(s);
+}
+
 static int dsy_run_play(struct dsy_sess *s, const struct dsy_hello *h) {
     char sni[256];
     dsy_sni(h, s->flight, sni, sizeof sni);
+    if (s->dfb) return dsy_choose(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_TCP, sni, dsy_now_s());
     s->cat_active = 1;
     s->fsm.attempts_left = s->cat.attempts;
     return dsy_play_current(s);
+}
+
+static int dsy_defer_pass(struct dsy_sess *s) {
+    s->fsm.st = DSY_PASS;
+    s->replay = RP_PASS;
+    return SEND_REDIAL_TAKEN;
 }
 
 static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int udp,
@@ -706,6 +989,10 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return SEND_AGAIN;
         return SEND_FATAL;
     }
+    if (n == 0 && s->deferred && !s->flight_n) {
+        s->replay = RP_DIAL;
+        return SEND_REDIAL_TAKEN;
+    }
     if (n == 0) return SEND_OK;
     size_t room = DSY_FLIGHT_CAP - s->flight_n;
     size_t take = n < room ? n : room;
@@ -729,7 +1016,7 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
     case DSY_ACT_PLAY:
         return dsy_run_play(s, &h);
     case DSY_ACT_PASSTHRU:
-        return dsy_passthru(s);
+        return s->deferred ? dsy_defer_pass(s) : dsy_passthru(s);
     default:
         s->phase = PH_DEAD;
         return SEND_FATAL;
@@ -739,6 +1026,7 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
 static int dsy_finish(const void *ctx, void *sess) {
     (void)ctx;
     struct dsy_sess *s = sess;
+    if (s->deferred && !s->flight_n) s->deferred = 0;
     if (s->phase == PH_HOLD || s->udp) return SEND_OK;
     return shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
 }
@@ -752,6 +1040,11 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
             return SEND_OK;
         }
         dsy_fsm_step(&s->fsm, DSY_EV_HELLO_TIMEOUT);
+        if (s->deferred) {
+            dsy_defer_pass(s);
+            *next_ms = -2;
+            return SEND_REDIAL;
+        }
         if (dsy_passthru(s) == SEND_FATAL) {
             *next_ms = -2;
             return SEND_FATAL;
@@ -761,6 +1054,11 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         int fr = dsy_flush_out(s);
         if (fr < 0) {
             *next_ms = -2;
+            if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "send");
+            if (s->phase == PH_PLAYED && s->path == DP_LEARNED) {
+                dsy_cat_fail(s, "play");
+                return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
+            }
             return SEND_FATAL;
         }
         if (fr == 1) {
@@ -781,9 +1079,10 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     }
     if (s->phase == PH_PLAYED) {
         if (now_ms >= s->trial_due_ms) {
-            dsy_cat_fail(s, "deadline");
             *next_ms = -2;
-            return dsy_retry_or_fail(s, dsy_step(s, DSY_EV_DEADLINE));
+            if (s->path == DP_FALLBACK) return dsy_fallback_lost(s, "deadline");
+            dsy_cat_fail(s, "deadline");
+            return dsy_after_loss(s, DSY_EV_DEADLINE);
         }
         *next_ms = (int)(s->trial_due_ms - now_ms);
         return SEND_OK;
@@ -792,20 +1091,44 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     return SEND_OK;
 }
 
+static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
+    const char *via = NULL;
+    bool learning = false;
+    bool closed = t->closed;
+    uint64_t retry_at = 0;
+    if (g_fallback_mark) {
+        int up = dsy_fallback_up();
+        if (closed && up && !dsymem_fb_silent_on(g_mem, t->host)) closed = false;
+        uint8_t id;
+        if (dsymem_learned(g_mem, (enum dsy_proto)t->proto, t->host, dsy_now_s(), &id)) {
+            via = "desync";
+        } else if (up) {
+            via = "fallback";
+            dsylearn_via((enum dsy_proto)t->proto, t->host, dsy_now_ms(), &learning, &retry_at);
+        }
+    }
+    ctl_emit_dsy(t->host, t->id, t->wins, t->losses, t->at, t->proto == DSY_QUIC, closed, via, learning, retry_at,
+                 keys);
+}
+
 static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
     size_t keys = n ? dsymem_keys(g_mem, dsy_now_s()) : 0;
-    for (size_t i = 0; i < n; i++)
-        ctl_emit_dsy(t[i].host, t[i].id, t[i].wins, t[i].losses, t[i].at, t[i].proto == DSY_QUIC, t[i].closed,
-                     keys);
+    for (size_t i = 0; i < n; i++) dsy_emit_top(&t[i], keys);
 }
 
 static void dsy_tick(uint64_t now_ms) {
     static uint64_t last;
     if (last && now_ms - last < DSY_TICK_MS) return;
     last = now_ms;
-    struct dsy_top t[DSY_TICK_KEYS];
     pthread_mutex_lock(&g_emit_mu);
-    dsy_emit_tops(t, dsymem_take_changed(g_mem, t, DSY_TICK_KEYS, dsy_now_s()));
+    if (g_fallback_mark) {
+        static struct dsy_top *card;
+        if (!card) card = malloc(sizeof *card * DSY_CARD_ROWS);
+        if (card) dsy_emit_tops(card, dsylearn_card(g_mem, card, DSY_CARD_ROWS, DSY_TICK_KEYS, dsy_now_s()));
+    } else {
+        struct dsy_top t[DSY_TICK_KEYS];
+        dsy_emit_tops(t, dsymem_take_changed(g_mem, t, DSY_TICK_KEYS, dsy_now_s()));
+    }
     pthread_mutex_unlock(&g_emit_mu);
     if (g_mem_path[0]) dsymem_save_due(g_mem, g_mem_path, now_ms / 1000, dsy_now_s(), 0);
 }
@@ -818,7 +1141,11 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
     if (s->udp) return dsy_uread(s, buf, cap, got);
     ssize_t r = recv(s->fd, buf, cap, 0);
     if (r > 0) {
-        if (s->phase == PH_PLAYED) {
+        if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) {
+            dsy_log_fallback(s, "win", "ok");
+            s->phase = PH_RELAY;
+            s->fsm.st = DSY_DONE;
+        } else if (s->phase == PH_PLAYED) {
             enum dsy_ev ev = buf[0] == 0x15 ? DSY_EV_SRV_ALERT : DSY_EV_SRV_DATA;
             uint32_t lat = (uint32_t)(dsy_now_ms() - s->arm_ms);
             enum dsy_act act = dsy_fsm_step(&s->fsm, ev);
@@ -840,9 +1167,10 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
         return 0;
     }
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "rst");
     if (s->phase == PH_PLAYED) {
         dsy_cat_fail(s, "rst");
-        int rc = dsy_retry_or_fail(s, dsy_step(s, DSY_EV_READ_ERR));
+        int rc = dsy_after_loss(s, DSY_EV_READ_ERR);
         if (rc == SEND_REDIAL) return SEND_REDIAL;
     } else if (s->phase == PH_HOLD) {
         int rc = dsy_retry_or_fail(s, dsy_step(s, DSY_EV_READ_ERR));
@@ -910,7 +1238,7 @@ void desync_tunnel_epoch(const char *token) {
     pthread_mutex_lock(&g_emit_mu);
     char was[DSYMEM_TOKEN_MAX + 1];
     dsymem_token(g_mem, was);
-    int bumped = dsymem_epoch_token(g_mem, token);
+    int bumped = g_fallback_mark ? dsylearn_epoch(g_mem, token) : dsymem_epoch_token(g_mem, token);
     if (bumped)
         fprintf(stderr, "tunvless[info]: desync epoch: route token %s -> %s\n", was[0] ? was : "(none)", token);
     else if (strcmp(was, token) == 0)
@@ -927,15 +1255,41 @@ void desync_tunnel_epoch(const char *token) {
 void desync_tunnel_clear(void) {
     if (!g_mem) return;
     pthread_mutex_lock(&g_emit_mu);
-    dsymem_clear(g_mem);
+    if (g_fallback_mark)
+        dsylearn_clear(g_mem);
+    else
+        dsymem_clear(g_mem);
     ctl_emit_dsy_reset(dsymem_keys(g_mem, dsy_now_s()));
     pthread_mutex_unlock(&g_emit_mu);
     desync_tunnel_save();
 }
 
-int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, const char *mem_path,
+void desync_tunnel_fallback(int up) {
+    if (!g_fallback_mark) return;
+    up = up != 0;
+    if (__atomic_exchange_n(&g_fallback_up, up, __ATOMIC_SEQ_CST) == up) return;
+    __atomic_add_fetch(&g_fallback_gen, 1, __ATOMIC_SEQ_CST);
+    fprintf(stderr, "tunvless[info]: desync fallback %s\n", up ? "up" : "down");
+    if (!up) dsylearn_fallback_down();
+    else dsymem_fb_silent_reset(g_mem);
+    struct dsy_top t[DSY_SNAPSHOT_KEYS];
+    pthread_mutex_lock(&g_emit_mu);
+    dsy_emit_tops(t, dsymem_recent(g_mem, t, DSY_SNAPSHOT_KEYS, dsy_now_s()));
+    pthread_mutex_unlock(&g_emit_mu);
+}
+
+void desync_tunnel_stop(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (g_fallback_mark) dsylearn_stop();
+    desync_tunnel_save();
+    pthread_mutex_unlock(&mu);
+}
+
+int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback_mark, const char *mem_path,
                       stack_ready_fn ready, void *arg) {
     g_mark = mark;
+    g_fallback_mark = fallback_mark;
     g_mem = dsymem_new(DSY_MEM_ENTRIES);
     if (!g_mem) return 1;
     g_mem_path[0] = 0;
@@ -946,10 +1300,12 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, const char *mem_p
         dsymem_load(g_mem, mem_path, (uint64_t)ts.tv_sec);
         dsy_save(0);
     }
+    if (g_fallback_mark && dsylearn_start(g_mem, mark) != 0)
+        fprintf(stderr, "tunvless[warn]: desync learner not started\n");
     static struct dialer d;
     d.ops = &desync_dialer;
     d.ctx = g_mem;
     int rc = stack_run(tc, &d, ready, arg);
-    desync_tunnel_save();
+    desync_tunnel_stop();
     return rc;
 }

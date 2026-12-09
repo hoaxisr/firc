@@ -10,6 +10,9 @@
 #define FIRC_TUN_LINE_MAX 1024
 #define FIRC_DSY_KEY_MAX 253
 #define FIRC_DSY_ID_MAX 45
+#define FIRC_DSY_VIA_NONE 0
+#define FIRC_DSY_VIA_DESYNC 1
+#define FIRC_DSY_VIA_FALLBACK 2
 
 typedef struct {
     char buf[FIRC_TUN_LINE_MAX];
@@ -42,6 +45,7 @@ typedef enum {
     FIRC_TEV_IBYTES,
     FIRC_TEV_INBOUNDS,
     FIRC_TEV_DSY,
+    FIRC_TEV_CHECK,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -69,11 +73,19 @@ typedef struct {
     uint8_t fake[4];
     int expect;
     bool drift;
+    bool check_ok;
+    int hs_ms;
+    int ttfb_ms;
+    char code[24];
+    char arg[64];
     bool dsy_reset;
     bool dsy_quic;
     bool dsy_closed;
     int dsy_id;
     uint32_t dsy_keys;
+    uint8_t dsy_via;
+    bool dsy_learning;
+    int64_t retry_at;
     uint32_t wins, losses;
     int64_t at;
     char key[FIRC_DSY_KEY_MAX + 1];
@@ -81,5 +93,7 @@ typedef struct {
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */
 void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);
+
+bool firc_tun_code_ok(const char *s);
 
 #endif

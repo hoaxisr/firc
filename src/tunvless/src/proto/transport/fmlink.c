@@ -459,6 +459,7 @@ int fm_link_hs(struct fm_link *l, int fd, int timeout_ms) {
         if (!y->ops->hs) continue;
         rc = y->ops->hs(y, fd);
         if (rc) note(l, y);
+        if (rc == TR_ECONNTIMEOUT) rc = TR_EMASK;
     }
     l->hs_due = 0;
     l->emit = se;

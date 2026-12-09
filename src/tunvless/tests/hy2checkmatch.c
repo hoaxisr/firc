@@ -173,6 +173,7 @@ static const char *conn_ip(uint16_t port, unsigned k) {
 }
 
 struct srv {
+    int close_on_auth, close_sent;
     struct hy2peer p;
     pthread_t th;
     int stop, running;
@@ -195,6 +196,10 @@ static void *srv_main(void *arg) {
         if (epoll_wait(ep, &e, 1, t) > 0) (void)qc_on_readable(s->p.q);
         if (qc_timeout_ms(s->p.q) == 0) (void)qc_on_timer(s->p.q);
         hp_drain(&s->p);
+        if (s->close_on_auth && s->p.auth_done && !s->close_sent) {
+            s->close_sent = 1;
+            qc_close(s->p.q, 0x101);
+        }
         qc_flush(s->p.q);
     }
     close(ep);
@@ -206,6 +211,7 @@ static uint16_t srv_start(struct srv *s, const char *bind, unsigned delay_ms) {
     s->stop = 0;
     s->running = 0;
     s->delay_ms = delay_ms;
+    s->close_on_auth = s->close_sent = 0;
     hp_init(&s->p, g_pat);
     s->p.keep = 1;
     struct qc_srv_cfg sc;
@@ -358,6 +364,111 @@ static void a_wrong_password_fails_fast_with_the_status(void) {
     const char *tg[4];
     check("wrong password: no target asked", 0, targets_of(&g_srv.p, tg));
     srv_free(&g_srv);
+}
+
+static int ck_round(struct vless_node *n, int timeout_s, char *why, size_t wn, struct ck *k) {
+    memset(k, 0x5a, sizeof *k);
+    ck_clear();
+    why[0] = 0;
+    int rc = hy2_probe_timed(n, timeout_s, why, wn, NULL, NULL);
+    ck_get(k);
+    printf("     why: %s, code %s/%s\n", why, ck_name(k->code), k->arg);
+    return rc;
+}
+
+static void codes_name_each_failure(void) {
+    struct vless_node n;
+    struct ck k;
+    char why[256];
+    uint16_t port = srv_start(&g_srv, "127.0.0.1", 0);
+    node_make(&n, "127.0.0.1", port);
+    n.auth = "wrong";
+    check("code wrong password: fails", 1, ck_round(&n, 8, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code wrong password: hy2_auth", "hy2_auth", ck_name(k.code));
+    check_str("code wrong password: the status", "404", k.arg);
+
+    int fd;
+    port = silent_bind("127.0.0.1", 0, &fd);
+    char ps[8];
+    snprintf(ps, sizeof ps, "%u", port);
+    node_make(&n, "127.0.0.1", port);
+    check("code silent port: fails", 1, ck_round(&n, 2, why, sizeof why, &k) != 0);
+    check_str("code silent port: hy2_no_answer", "hy2_no_answer", ck_name(k.code));
+    check_str("code silent port: the port", ps, k.arg);
+    snprintf(n.ports, sizeof n.ports, "%u,%u", port, port);
+    n.hop_mode = HY2_HOP_REMOTE;
+    check("code silent port list: fails", 1, ck_round(&n, 2, why, sizeof why, &k) != 0);
+    check_str("code silent port list: hy2_no_answer", "hy2_no_answer", ck_name(k.code));
+    check_str("code silent port list: the drawn port", ps, k.arg);
+    close(fd);
+
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.auth_mode = HP_AUTH_SILENT;
+    g_srv.close_on_auth = 1;
+    node_make(&n, "127.0.0.1", port);
+    check("code peer close: fails", 1, ck_round(&n, 4, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code peer close: quic_closed", "quic_closed", ck_name(k.code));
+    check_str("code peer close: the peer's code", "0x101", k.arg);
+
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.drop = HP_DROP_GARBLE;
+    node_make(&n, "127.0.0.1", port);
+    check("code garbled answers: fails", 1, ck_round(&n, 2, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code garbled answers: quic", "quic", ck_name(k.code));
+
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    node_make(&n, "127.0.0.1", port);
+    n.pcs = "0000000000000000000000000000000000000000000000000000000000000000";
+    check("code pin mismatch: fails", 1, ck_round(&n, 4, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code pin mismatch: cert_pin", "cert_pin", ck_name(k.code));
+
+    node_make(&n, "127.0.0.1", 9);
+    n.pcs = "zz";
+    check("code bad pin: fails", 1, ck_round(&n, 2, why, sizeof why, &k) != 0);
+    check_str("code bad pin: bad_link", "bad_link", ck_name(k.code));
+    check_str("code bad pin: the field", "pinSHA256", k.arg);
+
+    static const uint8_t nope[] = { 'n', 'o', 'p', 'e' };
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.refuse = 1;
+    g_srv.p.refuse_raw = nope;
+    g_srv.p.refuse_raw_n = sizeof nope;
+    node_make(&n, "127.0.0.1", port);
+    check("code refused stream: fails", 1, ck_round(&n, 6, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code refused stream: target_unreachable", "target_unreachable", ck_name(k.code));
+    check_str("code refused stream: the message", "nope", k.arg);
+
+    static const uint8_t junk[] = { 0xff, 'n', 'o', 0x80 };
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.refuse = 1;
+    g_srv.p.refuse_raw = junk;
+    g_srv.p.refuse_raw_n = sizeof junk;
+    node_make(&n, "127.0.0.1", port);
+    check("code refused with stray bytes: fails", 1, ck_round(&n, 6, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code refused with stray bytes: valid UTF-8 arg", "?no?", k.arg);
+
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.refuse = 1;
+    g_srv.p.refuse_raw = nope;
+    g_srv.p.refuse_raw_n = 0;
+    node_make(&n, "127.0.0.1", port);
+    check("code refused without a reason: fails", 1, ck_round(&n, 6, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code refused without a reason: target_unreachable", "target_unreachable", ck_name(k.code));
+    check_str("code refused without a reason: no arg", "", k.arg);
+
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.fin_first = 1;
+    node_make(&n, "127.0.0.1", port);
+    check("code ended streams: fails", 1, ck_round(&n, 6, why, sizeof why, &k) != 0);
+    srv_free(&g_srv);
+    check_str("code ended streams: target_no_data", "target_no_data", ck_name(k.code));
 }
 
 static void probe6_needs_the_targets_answer(void) {
@@ -1421,6 +1532,7 @@ int main(void) {
     a_probe_passes_on_the_targets_first_byte_and_measures();
     an_ok_without_data_is_not_a_pass();
     a_wrong_password_fails_fast_with_the_status();
+    codes_name_each_failure();
     probe6_needs_the_targets_answer();
     a_probe_that_cannot_watch_its_socket_says_so();
     a_silent_node_fails_by_the_budget();

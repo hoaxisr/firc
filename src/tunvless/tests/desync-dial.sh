@@ -981,7 +981,7 @@ qfakes() { ip netns exec dsd-s iptables -L INPUT -nvx 2>/dev/null | awk 'index($
 rm -f "$tmp/mq1.bin"
 qtun "$tmp/mq1.bin"
 qpeer
-check "quic_plain_server_wins_on_none: the client gets the server's answer" "REPLY srv:q.test" \
+check "quic_plain_server_wins_on_none: the client gets the server's answer" "REPLY srv:q.test from 10.78.0.1" \
     "$(qrun "$tmp/q.hex" 3 | tail -n 1)"
 check "quic_plain_server_wins_on_none: the first attempt is logged as a win on none" 1 "$(qlog 'q\.test' 0 win)"
 stop_tun
@@ -993,7 +993,7 @@ ip netns exec dsd-s iptables -Z INPUT
 ip netns exec dsd-r iptables -t mangle -Z OUTPUT
 qtun "$tmp/mq2.bin"
 qpeer --quic-dpi q.test
-check "quic_dpi_opens_with_a_fake_row: the blocked name opens" "REPLY srv:q.test" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "quic_dpi_opens_with_a_fake_row: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
 check "quic_dpi_opens_with_a_fake_row: the plain Initial was dropped by the DPI" yes \
     "$(grep -q '^DROP' "$tmp/peer.out" && echo yes || echo no)"
 check "quic_dpi_opens_with_a_fake_row: the silent attempt is logged as a loss" 1 "$(qlog 'q\.test' 0 loss)"
@@ -1004,7 +1004,7 @@ check "quic_dpi_opens_with_a_fake_row: the fakes and the Initials carry the proc
 check "quic_dpi_opens_with_a_fake_row: nothing leaves unmarked" 0 "$(mcount qumark)"
 L2="$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
 W2="$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
-check "quic_second_flow_uses_memory_first_attempt: a second flow opens" "REPLY srv:q.test" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "quic_second_flow_uses_memory_first_attempt: a second flow opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
 check "quic_second_flow_uses_memory_first_attempt: no loss before its win" "$L2" "$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
 check "quic_second_flow_uses_memory_first_attempt: one more win" "$((W2 + 1))" "$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
 stop_tun
@@ -1015,7 +1015,7 @@ check "quic_dpi_opens_with_a_fake_row: the memory's QUIC top is a row with a gen
 rm -f "$tmp/mq3.bin"
 qtun "$tmp/mq3.bin"
 qpeer
-check "quic_split_hello_holds_two: the split hello is answered" "REPLY srv:pq.test" "$(qrun "$tmp/pq.hex" 3 | tail -n 1)"
+check "quic_split_hello_holds_two: the split hello is answered" "REPLY srv:pq.test from 10.78.0.1" "$(qrun "$tmp/pq.hex" 3 | tail -n 1)"
 check "quic_split_hello_holds_two: both Initials reached the server" 2 "$(grep -c '^INIT' "$tmp/peer.out")"
 stop_tun
 check "quic_split_hello_holds_two: the name from the second Initial is learned" "0 1 1" "$(DUMP --quic "$tmp/mq3.bin" pq.test win)"
@@ -1037,7 +1037,7 @@ rm -f "$tmp/mq5.bin"
 "$PRE" "$tmp/mq5.bin" r.test quic 13 || skip "preload mq5"
 qtun "$tmp/mq5.bin"
 qpeer
-check "rewritten_initial_is_at_least_1200: the split row opens" "REPLY srv:r.test" "$(qrun "$tmp/r.hex" 3 | tail -n 1)"
+check "rewritten_initial_is_at_least_1200: the split row opens" "REPLY srv:r.test from 10.78.0.1" "$(qrun "$tmp/r.hex" 3 | tail -n 1)"
 stop_tun
 check "rewritten_initial_is_at_least_1200: the Initial was rewritten into more CRYPTO frames" yes \
     "$(grep '^INIT' "$tmp/peer.out" | grep -q 'frames=[2-9]' && echo yes || echo no)"
@@ -1146,7 +1146,7 @@ rm -f "$tmp/mq12.bin"
 ip netns exec dsd-r ip route replace 10.78.0.2/32 dev vr2 mtu 1300
 qtun "$tmp/mq12.bin"
 qpeer
-check "quic_resize_follows_path_mtu: the resized row opens" "REPLY srv:m.test" "$(qrun "$tmp/m.hex" 3 | tail -n 1)"
+check "quic_resize_follows_path_mtu: the resized row opens" "REPLY srv:m.test from 10.78.0.1" "$(qrun "$tmp/m.hex" 3 | tail -n 1)"
 stop_tun
 ip netns exec dsd-r ip route del 10.78.0.2/32 dev vr2 mtu 1300
 check "quic_resize_follows_path_mtu: the Initial grows only to the path MTU less 28" 1272 \
@@ -1156,7 +1156,7 @@ check "quic_resize_follows_path_mtu: the win lands on the resize row" "12 2 2" "
 rm -f "$tmp/mq13.bin"
 qtun "$tmp/mq13.bin"
 qpeer --icmp-once
-check "quic_icmp_in_window_moves_on: the flow opens on the next row" "REPLY srv:ic.test" "$(qrun "$tmp/ic.hex" 3 | tail -n 1)"
+check "quic_icmp_in_window_moves_on: the flow opens on the next row" "REPLY srv:ic.test from 10.78.0.1" "$(qrun "$tmp/ic.hex" 3 | tail -n 1)"
 check "quic_icmp_in_window_moves_on: the server sent its unreachable" 1 "$(grep -c '^ICMP' "$tmp/peer.out")"
 check "quic_icmp_in_window_moves_on: the refused attempt is a loss with reason icmp" 1 "$(qlog 'ic\.test' 0 loss icmp)"
 stop_tun
@@ -1406,6 +1406,51 @@ done
 for p in $cpids; do wait "$p"; done
 check "tcp_retry_refused_charges_no_strategy: the failed flow gave its probe slot back" 7 \
     "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+CLIENT_SLOW_RACE='
+import socket, ssl, sys, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 5)
+s.settimeout(40)
+t0 = time.monotonic()
+try:
+    ctx.wrap_socket(s, server_hostname=sys.argv[1])
+    print("OPEN %.3f" % (time.monotonic() - t0))
+except ConnectionResetError:
+    print("RESET %.3f" % (time.monotonic() - t0))
+except socket.timeout:
+    print("TIMEOUT %.3f" % (time.monotonic() - t0))
+except Exception as e:
+    print("OTHER %s %.3f" % (type(e).__name__, time.monotonic() - t0))
+'
+in_window() { python3 -I -c 'import sys; a, lo, hi = sys.argv[1].split(), float(sys.argv[2]), float(sys.argv[3]); print("yes" if len(a) == 2 and a[0] == "RESET" and lo <= float(a[1]) <= hi else "no (%s)" % sys.argv[1])' "$1" "$2" "$3"; }
+rm -f "$tmp/memz.bin"
+start_tun "$tmp/memz.bin"
+DSY_NAMES=quiet.test=silent-all
+export DSY_NAMES
+start_peer srv
+unset DSY_NAMES
+ZR="$(ip netns exec dsd-c timeout 45 python3 -I -c "$CLIENT_SLOW_RACE" quiet.test 2>&1 | tail -n 1)"
+sleep 0.5
+check "plain_race_ends_at_10s_after_two_silent_trials: the client is reset between 10.0 and 10.6 s" yes \
+    "$(in_window "$ZR" 10.0 10.6)"
+check "plain_race_ends_at_10s_after_two_silent_trials: exactly two upstream connections" 2 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+rm -f "$tmp/memw.bin"
+start_tun "$tmp/memw.bin"
+DSY_NAMES=turn.test=silent-first:1
+export DSY_NAMES
+start_peer srv
+unset DSY_NAMES
+WR="$(ip netns exec dsd-c timeout 45 python3 -I -c "$CLIENT_SLOW_RACE" turn.test 2>&1 | tail -n 1)"
+check "win_after_one_silent_trial_within_5_3s: the second id opens between 5.0 and 5.3 s" yes \
+    "$(python3 -I -c 'import sys; a = sys.argv[1].split(); print("yes" if len(a) == 2 and a[0] == "OPEN" and 5.0 <= float(a[1]) <= 5.3 else "no (%s)" % sys.argv[1])' "$WR")"
+check "win_after_one_silent_trial_within_5_3s: two upstream connections" 2 "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
 stop_tun
 
 echo "desync-dial: $pass passed, $fail failed"

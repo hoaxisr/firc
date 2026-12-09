@@ -74,6 +74,8 @@ static struct {
     const char *fp;
     const char *bind_dev;
     uint32_t mark;
+    uint32_t fallback_mark;
+    int fallback_mark_set;
     uint32_t table;
     int silence_s, timeout_s, failback;
     struct tun_cfg tc;
@@ -132,6 +134,8 @@ static void usage(FILE *f) {
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
+"      --desync-fallback-mark N\n"
+"                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
 "\n"
@@ -224,7 +228,7 @@ static void raise_nofile(void) {
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
-       OPT_CHECK_URL };
+       OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -254,6 +258,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
@@ -320,6 +325,10 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_DESYNC_FALLBACK_MARK:
+            if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
+            g.fallback_mark_set = 1;
+            break;
         case OPT_CHECK_URL: {
             char why[96];
             if (probe_url_set(optarg, why, sizeof why) != 0) {
@@ -339,6 +348,14 @@ static int parse_args(int argc, char **argv) {
         case 'h': usage(stdout); exit(0);
         default: usage(stderr); return 2;
         }
+    }
+    if (g.fallback_mark_set && !g.desync) {
+        fprintf(stderr, LOG_E "--desync-fallback-mark needs --desync\n");
+        return 2;
+    }
+    if (g.fallback_mark_set && !g.fallback_mark) {
+        fprintf(stderr, LOG_E "--desync-fallback-mark must not be 0\n");
+        return 2;
     }
     if (g.desync) {
         if (optind < argc || g.want_n || g.list || g.probe) {
@@ -527,6 +544,10 @@ static int node_probe(const struct vless_node *v, int timeout_s, char *why, size
     return vless_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
 }
 
+static int node_probe_op(const void *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return node_probe(v, timeout_s, why, why_n, hs, ttfb);
+}
+
 static int node_probe6(const struct vless_node *v, int timeout_s, char *why, size_t why_n) {
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe6(v, timeout_s, why, why_n);
     if (v->proto == VLESS_PROTO_TT) return tt_probe6(v, timeout_s, why, why_n);
@@ -541,8 +562,9 @@ static void probe_one(size_t k) {
     int i = g_sel[k];
     char why[256] = "";
     int hs = -1, ttfb = -1;
-    int rc = node_probe(vnode(i), g.timeout_s, why, sizeof(why), &hs, &ttfb);
-    char nm[sizeof vnode(i)->name], wy[sizeof why];
+    struct ck pk;
+    int rc = ck_probe(node_probe_op, vnode(i), g.timeout_s, why, sizeof(why), &hs, &ttfb, &pk);
+    char nm[sizeof vnode(i)->name], wy[sizeof why], ar[sizeof pk.arg];
     field(vnode(i)->name, nm, sizeof nm);
     pthread_mutex_lock(&g_probe_mu);
     if (rc == 0) {
@@ -551,7 +573,8 @@ static void probe_one(size_t k) {
             printf("%d\t%s\tok\thandshake %d ms, first byte %d ms; %s\n", i, nm, hs, ttfb, field(why, wy, sizeof wy));
         else printf("%d\t%s\tok\thandshake %d ms, first byte %d ms\n", i, nm, hs, ttfb);
     } else {
-        printf("%d\t%s\tfailed\t%s\n", i, nm, field(why, wy, sizeof wy));
+        printf("%d\t%s\tfailed\t%s\t%s\t%s\n", i, nm, ck_name(pk.code), field(pk.arg, ar, sizeof ar),
+               field(why, wy, sizeof wy));
     }
     fflush(stdout);
     pthread_mutex_unlock(&g_probe_mu);
@@ -724,17 +747,23 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
 }
 
 /* The pool's view of a node. */
-static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
+static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     const struct vless_node *v = node;
-    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 0, timeout_s, why, why_n);
-    int rc = node_probe(node, timeout_s, why, why_n, NULL, NULL);
-    if (rc == 0 && probe_url() && probe_warn_due(v->name, probe_fell_back()))
+    if (v->proto == VLESS_PROTO_TT) {
+        int rc = tt_probe_ping(v, 0, timeout_s, why, why_n, hs);
+        if (rc == 0 && why_n) why[0] = 0;
+        return rc;
+    }
+    int rc = node_probe(node, timeout_s, why, why_n, hs, ttfb);
+    int fell = rc == 0 && probe_fell_back();
+    if (rc == 0 && probe_url() && probe_warn_due(v->name, fell))
         fprintf(stderr, LOG_W "node %s: %s\n", v->name, why);
+    if (rc == 0 && !fell && why_n) why[0] = 0;
     return rc;
 }
 static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n) {
     const struct vless_node *v = node;
-    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n);
+    if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n, NULL);
     return node_probe6(node, timeout_s, why, why_n);
 }
 static const char *pool_name(const void *node) {
@@ -761,12 +790,19 @@ static int probe_walk(const int *c, size_t n) {
         if (!ok[k]) {
             pool_note(c[k], 0);
             const char *t = tr_dial_strerror(err[k]);
+            struct ck dk;
+            tr_dial_ck(err[k], &dk);
             fprintf(stderr, LOG_I "%s — %s\n", v->name, t ? t : "no TCP answer");
+            ctl_emit_check(v->name, c[k], 0, -1, -1, t ? t : "no TCP answer", &dk);
             continue;
         }
         char why[256] = "";
-        int rc = node_probe(v, g.timeout_s, why, sizeof(why), NULL, NULL);
+        int hs = -1, ttfb = -1;
+        struct ck pk;
+        int rc = ck_probe(node_probe_op, v, g.timeout_s, why, sizeof(why), &hs, &ttfb, &pk);
         pool_note(c[k], rc == 0);
+        ctl_emit_check(v->name, c[k], rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1,
+                       rc != 0 || probe_fell_back() ? why : "", &pk);
         if (rc == 0) {
             fprintf(stderr, LOG_I "chose %s (%s)\n", v->name, why);
             return c[k];
@@ -932,7 +968,7 @@ static void noop_ack(int count) { (void)count; }
 static void ctl_start_map(void) {
     static const struct ctln_hooks h = {
         .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
-        .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear,
+        .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear, .fallback = desync_tunnel_fallback,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1023,10 +1059,10 @@ static void desync_ready(void *arg, const char *dev) {
 }
 
 static int run_desync(void) {
-    g_stop_hook = desync_tunnel_save;
+    g_stop_hook = desync_tunnel_stop;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
-    int rc = desync_tunnel_run(&g.tc, g.mark, g.desync_mem, desync_ready, NULL);
+    int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem, desync_ready, NULL);
     kept_remove();
     return rc;
 }

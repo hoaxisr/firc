@@ -1,4 +1,5 @@
 #include "control.h"
+#include "ckcode.h"
 #include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -69,10 +70,11 @@ static void emit(const char *line, size_t n) {
 
 static size_t ctl_json_str_trunc(char *out, size_t cap, const char *s) {
     char tmp[256];
-    size_t len = strlen(s);
+    size_t full = strlen(s), len = full;
     if (len >= sizeof tmp) len = sizeof tmp - 1;
     memcpy(tmp, s, len);
     for (;;) {
+        while (len && len < full && ((unsigned char)s[len] & 0xc0) == 0x80) len--;
         tmp[len] = 0;
         size_t k = ctl_json_str(out, cap, tmp);
         if (k || len == 0) {
@@ -128,6 +130,25 @@ void ctl_emit_node_down(const char *node, int index, const char *why) {
     ctl_json_str_trunc(b, sizeof b, why);
     int n = snprintf(l, sizeof l, "{\"type\":\"node_down\",\"node\":%s,\"index\":%d,\"why\":%s}\n",
                      a, index, b);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
+    char a[300], b[300], w[310] = "", c[100], k[140] = "", l[1024];
+    ctl_json_str_trunc(a, sizeof a, node);
+    if (!ok || (why && why[0])) {
+        ctl_json_str_trunc(b, sizeof b, why ? why : "");
+        snprintf(w, sizeof w, ",\"why\":%s", b);
+    }
+    if (!ok) {
+        int o = snprintf(k, sizeof k, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
+        if (ck && ck->arg[0] && ctl_json_str_trunc(c, sizeof c, ck->arg))
+            snprintf(k + o, sizeof k - (size_t)o, ",\"arg\":%s", c);
+    }
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"check\",\"node\":%s,\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,"
+                     "\"first_byte_ms\":%d%s%s}\n",
+                     a, index, ok ? "true" : "false", hs, ttfb, w, k);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
@@ -190,14 +211,21 @@ void ctl_emit_no_node(int retry_s) {
 }
 
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
-                  size_t keys) {
-    char k[300], l[512];
+                  const char *via, bool learning, uint64_t retry_at, size_t keys) {
+    char k[300], l[600], v[64] = "";
     if (!ctl_json_str(k, sizeof k, host)) return;
+    bool fb = via && strcmp(via, "fallback") == 0;
+    if (fb && learning)
+        snprintf(v, sizeof v, ",\"via\":\"fallback\",\"learning\":true");
+    else if (fb && retry_at)
+        snprintf(v, sizeof v, ",\"via\":\"fallback\",\"retryAt\":%" PRIu64, retry_at);
+    else if (via)
+        snprintf(v, sizeof v, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
     int n = snprintf(l, sizeof l,
                      "{\"type\":\"dsy\",\"key\":%s,\"id\":%u,\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
-                     ",\"at\":%" PRIu64 "%s%s,\"keys\":%zu}\n",
+                     ",\"at\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
                      k, id, wins, losses, at, quic ? ",\"proto\":\"quic\"" : "",
-                     quic && closed ? ",\"closed\":true" : "", keys);
+                     quic && closed ? ",\"closed\":true" : "", v, keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 

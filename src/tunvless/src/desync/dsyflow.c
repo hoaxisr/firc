@@ -68,13 +68,9 @@ static int queue_hello(int fd, const uint8_t *b, size_t len, size_t *queued) {
     if (set_int(fd, TCP_REPAIR, TCP_REPAIR_ON) < 0) return -1;
     int rc = 0;
     if (set_int(fd, TCP_REPAIR_QUEUE, TCP_SEND_QUEUE) == 0) {
-        size_t w = 0;
-        while (w < len) {
-            ssize_t k = write(fd, b + w, len - w);
-            if (k <= 0) break;
-            w += (size_t)k;
-        }
-        *queued = w;
+        ssize_t k = write(fd, b, len);
+        if (k > 0) *queued = (size_t)k;
+        if (k >= 0 && (size_t)k < len) errno = ETIMEDOUT;
     }
     if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF_NO_WP) < 0)
         if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF) < 0) rc = -1;
@@ -82,13 +78,10 @@ static int queue_hello(int fd, const uint8_t *b, size_t len, size_t *queued) {
 }
 
 static int write_all(int fd, const uint8_t *b, size_t n) {
-    size_t o = 0;
-    while (o < n) {
-        ssize_t k = write(fd, b + o, n - o);
-        if (k <= 0) return -1;
-        o += (size_t)k;
-    }
-    return 0;
+    ssize_t k = write(fd, b, n);
+    if (k == (ssize_t)n) return 0;
+    if (k >= 0) errno = ETIMEDOUT;
+    return -1;
 }
 
 static int all_covered(const uint8_t *cov, size_t end) {
@@ -202,7 +195,7 @@ int dsy_play(int fd, uint32_t mark, const uint8_t *flight, size_t n,
                 if (payload[j] == flight[pos]) cov[pos] = 1;
             }
             if (all_covered(cov, end)) {
-                if (queue_hello(fd, flight, end, &queued) < 0) {
+                if (queue_hello(fd, flight, end, &queued) < 0 || queued < end) {
                     err = 1;
                     break;
                 }

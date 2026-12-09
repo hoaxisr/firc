@@ -158,9 +158,12 @@ TEST each_link_gets_the_row_the_child_printed_for_its_index(void)
     ASSERT_EQ(10, g_fx.rows[0].handshake_ms);
     ASSERT_EQ(20, g_fx.rows[0].first_byte_ms);
     ASSERT_STR_EQ("", g_fx.rows[0].why);
+    ASSERT_STR_EQ("", g_fx.rows[0].code);
     ASSERT(g_fx.rows[1].have);
     ASSERT_FALSE(g_fx.rows[1].ok);
     ASSERT_STR_EQ("connection refused", g_fx.rows[1].why);
+    ASSERT_STR_EQ("tcp_refused", g_fx.rows[1].code);
+    ASSERT_STR_EQ("", g_fx.rows[1].arg);
     ASSERT(g_fx.rows[2].have && g_fx.rows[2].ok);
     ASSERT_EQ(12, g_fx.rows[2].handshake_ms);
     ASSERT_EQ(22, g_fx.rows[2].first_byte_ms);
@@ -275,9 +278,48 @@ TEST a_hung_child_is_killed_at_the_deadline(void)
     ASSERT(g_fx.done_at - t0 >= 300);
     ASSERT(g_fx.done_at - t0 < 2000);
     ASSERT_FALSE(g_fx.rows[0].have);
+    ASSERT_STR_EQ("probe_timeout", g_fx.rows[0].code);
     pid_t pid = child_pid();
     ASSERT(pid > 0);
     ASSERT(kill(pid, 0) == -1 && errno == ESRCH);
+    PASS();
+}
+
+TEST a_failed_row_takes_its_code_arg_and_why(void)
+{
+    char *links[] = {"vless://" U "@url403.example.invalid:443?security=none#A",
+                     "vless://" U "@badcode.example.invalid:443?security=none#B",
+                     "vless://" U "@short.example.invalid:443?security=none#C"};
+    firc_tunprobe_opts_t o = opts(0, false, NULL, 5000);
+    firc_tunprobe_t *p = NULL;
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 3, on_done, NULL, &p));
+    run_until(5000, answered);
+    ASSERT_EQ(1, g_fx.calls);
+    ASSERT(g_fx.rows[0].have && !g_fx.rows[0].ok);
+    ASSERT_STR_EQ("check_url", g_fx.rows[0].code);
+    ASSERT_STR_EQ("403", g_fx.rows[0].arg);
+    ASSERT_STR_EQ("the check URL answered 403, not 204", g_fx.rows[0].why);
+    ASSERT(g_fx.rows[1].have && !g_fx.rows[1].ok);
+    ASSERT_STR_EQ("other", g_fx.rows[1].code);
+    ASSERT_STR_EQ("x", g_fx.rows[1].why);
+    ASSERT(g_fx.rows[2].have && !g_fx.rows[2].ok);
+    ASSERT_STR_EQ("other", g_fx.rows[2].code);
+    ASSERT_STR_EQ("", g_fx.rows[2].arg);
+    ASSERT_STR_EQ("unreadable answer", g_fx.rows[2].why);
+    PASS();
+}
+
+TEST a_child_gone_without_a_line_is_other(void)
+{
+    setenv("FAKE_MODE", "probenone", 1);
+    char *links[] = {"vless://" U "@a.example.invalid:443?security=none#A"};
+    firc_tunprobe_opts_t o = opts(0, false, NULL, 3000);
+    firc_tunprobe_t *p = NULL;
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p));
+    run_until(3000, answered);
+    ASSERT_EQ(1, g_fx.calls);
+    ASSERT_FALSE(g_fx.rows[0].have);
+    ASSERT_STR_EQ("other", g_fx.rows[0].code);
     PASS();
 }
 
@@ -398,6 +440,8 @@ SUITE(tunprobe)
     RUN_TEST(the_command_line_carries_the_check_url_only_when_set);
     RUN_TEST(links_beyond_a_pipe_buffer_all_reach_the_child);
     RUN_TEST(a_hung_child_is_killed_at_the_deadline);
+    RUN_TEST(a_failed_row_takes_its_code_arg_and_why);
+    RUN_TEST(a_child_gone_without_a_line_is_other);
     RUN_TEST(a_cancel_kills_the_child_and_never_answers);
     RUN_TEST(the_child_gets_only_fds_0_to_2);
     RUN_TEST(the_deadline_is_six_seconds_a_wave_plus_five);
