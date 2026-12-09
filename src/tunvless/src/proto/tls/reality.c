@@ -480,7 +480,7 @@ static int firefox_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg
     };
     unsigned char ks[2 + 4 + REALITY_MLKEM_SHARE + 4 + 32 + 4 + 65];
     unsigned char sni[300], alpn[16], grp[2 + 2 * 7], dc[2 + 2 * 4], sg[2 + 2 * 11], cc[1 + 2 * 32];
-    unsigned char ech[1 + 2 + 2 + 1 + 2 + 32 + 2 + 239], noise[1 + 32 + 239 + 1];
+    unsigned char ech[1 + 2 + 2 + 1 + 2 + 32 + 2 + 239], noise[1 + 239 + 1], epriv[32], epub[32];
     unsigned char seed[SC_MLKEM768_SEED], p256[32], p256_pub[65];
 
     put16(b, (unsigned)(sizeof suites / sizeof suites[0]) * 2);
@@ -539,15 +539,18 @@ static int firefox_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg
     ext(b, 0x001B, cc, cert_algs_body(cc, sizeof cc, REALITY_FP_FIREFOX));
     {
         if (fill_random(noise, sizeof noise) != 0) return REALITY_ECRYPTO;
+        int krc = x25519_keypair(epriv, epub);
+        sc_wipe(epriv, sizeof epriv);
+        if (krc != 0) return REALITY_ECRYPTO;
         struct buf eb = { ech, 0, sizeof ech };
         put8(&eb, 0x00);
         put16(&eb, 0x0001);
         put16(&eb, (noise[sizeof noise - 1] & 1) ? 0x0003 : 0x0001);
         put8(&eb, noise[0]);
         put16(&eb, 32);
-        put(&eb, noise + 1, 32);
+        put(&eb, epub, 32);
         put16(&eb, 239);
-        put(&eb, noise + 33, 239);
+        put(&eb, noise + 1, 239);
         ext(b, 0xFE0D, ech, eb.len);
     }
     return 0;

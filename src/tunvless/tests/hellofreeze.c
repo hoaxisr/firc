@@ -521,6 +521,18 @@ static int chrome_ech_grease_aead_and_key_as_boringssl(void) {
     return verdict(!bad, "Chrome ECH GREASE: AEAD by AES hardware, enc an X25519 key");
 }
 
+static int ff_ech_grease_enc_is_an_x25519_key(void) {
+    int bad = 0;
+    for (uint64_t seed = 1; seed <= 256; seed++) {
+        unsigned char h[4096];
+        size_t n = build_seeded(&CFG_FF, "aes", seed, h, sizeof h);
+        struct extv e = n ? find_ext(h, n, 0xFE0D) : (struct extv){ NULL, 0, 0 };
+        if (e.count != 1 || e.n != 281) { bad++; continue; }
+        bad += (e.p[8 + 31] & 0x80) != 0;
+    }
+    return verdict(!bad, "256 Firefox Hellos: ECH GREASE enc an X25519 key");
+}
+
 static int cmp_u16(const void *a, const void *b) {
     unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
     return x < y ? -1 : x > y;
@@ -772,6 +784,7 @@ int main(int argc, char **argv) {
     fails += every_shape_offers_reality_cert_algs();
     fails += ff_ignores_pq_off();
     fails += ff_ech_grease_picks_either_aead();
+    fails += ff_ech_grease_enc_is_an_x25519_key();
     fails += fp_of_reads_firefox_in_any_case();
     fails += ff_carrier_offers_http11_alone();
     fails += ff_p256_redraws_a_refused_scalar();
