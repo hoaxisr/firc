@@ -17,6 +17,8 @@
 #include "reality.h"
 #include "ech.h"
 #include "fmlink.h"
+#include "vless.h"
+#include "certverify.h"
 
 /* ---- link I/O ------------------------------------------------------------------------ */
 
@@ -290,9 +292,7 @@ const char *tr_host_literal(const char *host, char *buf, size_t cap) {
 const char *transport_strerror(int rc) {
     switch (rc) {
         case 0: return "ok";
-        case TR_EDNS: return "name did not resolve";
-        case TR_ESOCK: return "no socket";
-        case TR_ECONNECT: case TR_ECONNTIMEOUT: case TR_ECONNREFUSED: case TR_EUNREACH:
+        case TR_EDNS: case TR_ESOCK: case TR_ECONNECT: case TR_ECONNTIMEOUT: case TR_ECONNREFUSED: case TR_EUNREACH:
         case TR_ENONODE: return tr_dial_strerror(rc);
         case TR_EIO: return "I/O error";
         case TR_EMASK: {
@@ -370,4 +370,48 @@ const char *transport_strerror(int rc) {
         }
         default: return "unknown error";
     }
+}
+
+static enum ck_code cert_ck(const struct vless_node *node, const char **arg) {
+    switch (tls13_verify_code()) {
+        case CERTV_ENOTREALITY: return node && !strcmp(node->security, "reality") ? CK_DECOY : CK_OTHER;
+        case CERTV_ECHAIN: return CK_CERT_CHAIN;
+        case CERTV_EPIN: case CERTV_EPQ: return CK_CERT_PIN;
+        case CERTV_ENOROOTS: return CK_LOCAL;
+        case CERTV_ELINKCA: *arg = "ca"; return CK_BAD_LINK;
+        default: return CK_TLS;
+    }
+}
+
+void transport_ck(int rc, const struct vless_node *node, struct ck *out) {
+    const char *arg = NULL;
+    enum ck_code c;
+    switch (rc) {
+        case TR_EDNS: case TR_ECONNTIMEOUT: case TR_ECONNREFUSED: case TR_EUNREACH: case TR_ESOCK:
+            tr_dial_ck(rc, out);
+            return;
+        case TR_EMASK: c = CK_FINALMASK; break;
+        case TR_ECLOSED: c = CK_CLOSED; break;
+        case TR_ENOH2: c = CK_H2_REFUSED; break;
+        case TR_ENOH1: c = CK_TLS; break;
+        case TR_EUPSTATUS: ck_fill_int(out, CK_UPGRADE_STATUS, tr_h1_last_status()); return;
+        case TR_EUPTIMEOUT: c = CK_UPGRADE_TIMEOUT; break;
+        case TR_ENOUPGRADE: case TR_EWSACCEPT: case TR_EUPTOOBIG: case TR_EWSFRAME: c = CK_UPGRADE; break;
+        case TR_EVENCAUTH: c = CK_VENC_KEYS; break;
+        case TR_EVENC: case TR_EVENC0RTT: c = CK_VENC; break;
+        case H2_ESTATUS: ck_fill_int(out, CK_H2_STATUS, h2_last_status()); return;
+        case TR_EGRPC: case H2_EIO: case H2_EPROTO: case H2_ERESET: case H2_ETOOBIG: case H2_EWINDOW:
+        case H2_EFULL: case H2_EFLOW: case XC_EPING: case XC_EGOAWAY: case XC_EREFUSED: c = CK_H2; break;
+        case REALITY_EBADKEY: c = CK_BAD_LINK; arg = "pbk/sid"; break;
+        case TLS13_EECH: case ECH_EPARSE: case ECH_ENOCONFIG: c = CK_BAD_LINK; arg = "ech"; break;
+        case TR_EPINFULL: case REALITY_ECRYPTO: case REALITY_ETOOBIG: case ECH_ECRYPTO:
+        case ECH_ETOOBIG: c = CK_LOCAL; break;
+        case TLS13_EAUTH: case TLS13_EFINISHED: case TLS13_ENOKEYSHARE: case TLS13_EBADSUITE: case TLS13_EBADREC:
+        case TLS13_EGROUP: case TLS13_EHRR: case TLS13_ETOOBIG: case TLS13_ECRYPTO: case TLS13_ESTATE: c = CK_TLS; break;
+        case TLS13_ECLOSED: case TLS13_EIO: c = CK_TLS_CLOSED; break;
+        case TLS13_ETIMEOUT: c = CK_TLS_TIMEOUT; break;
+        case TLS13_ECERT: c = cert_ck(node, &arg); break;
+        default: c = CK_OTHER; break;
+    }
+    ck_fill(out, c, arg);
 }

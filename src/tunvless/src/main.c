@@ -544,6 +544,10 @@ static int node_probe(const struct vless_node *v, int timeout_s, char *why, size
     return vless_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
 }
 
+static int node_probe_op(const void *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return node_probe(v, timeout_s, why, why_n, hs, ttfb);
+}
+
 static int node_probe6(const struct vless_node *v, int timeout_s, char *why, size_t why_n) {
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe6(v, timeout_s, why, why_n);
     if (v->proto == VLESS_PROTO_TT) return tt_probe6(v, timeout_s, why, why_n);
@@ -558,8 +562,9 @@ static void probe_one(size_t k) {
     int i = g_sel[k];
     char why[256] = "";
     int hs = -1, ttfb = -1;
-    int rc = node_probe(vnode(i), g.timeout_s, why, sizeof(why), &hs, &ttfb);
-    char nm[sizeof vnode(i)->name], wy[sizeof why];
+    struct ck pk;
+    int rc = ck_probe(node_probe_op, vnode(i), g.timeout_s, why, sizeof(why), &hs, &ttfb, &pk);
+    char nm[sizeof vnode(i)->name], wy[sizeof why], ar[sizeof pk.arg];
     field(vnode(i)->name, nm, sizeof nm);
     pthread_mutex_lock(&g_probe_mu);
     if (rc == 0) {
@@ -568,7 +573,8 @@ static void probe_one(size_t k) {
             printf("%d\t%s\tok\thandshake %d ms, first byte %d ms; %s\n", i, nm, hs, ttfb, field(why, wy, sizeof wy));
         else printf("%d\t%s\tok\thandshake %d ms, first byte %d ms\n", i, nm, hs, ttfb);
     } else {
-        printf("%d\t%s\tfailed\t%s\n", i, nm, field(why, wy, sizeof wy));
+        printf("%d\t%s\tfailed\t%s\t%s\t%s\n", i, nm, ck_name(pk.code), field(pk.arg, ar, sizeof ar),
+               field(why, wy, sizeof wy));
     }
     fflush(stdout);
     pthread_mutex_unlock(&g_probe_mu);
@@ -784,16 +790,19 @@ static int probe_walk(const int *c, size_t n) {
         if (!ok[k]) {
             pool_note(c[k], 0);
             const char *t = tr_dial_strerror(err[k]);
+            struct ck dk;
+            tr_dial_ck(err[k], &dk);
             fprintf(stderr, LOG_I "%s — %s\n", v->name, t ? t : "no TCP answer");
-            ctl_emit_check(v->name, c[k], 0, -1, -1, t ? t : "no TCP answer");
+            ctl_emit_check(v->name, c[k], 0, -1, -1, t ? t : "no TCP answer", &dk);
             continue;
         }
         char why[256] = "";
         int hs = -1, ttfb = -1;
-        int rc = node_probe(v, g.timeout_s, why, sizeof(why), &hs, &ttfb);
+        struct ck pk;
+        int rc = ck_probe(node_probe_op, v, g.timeout_s, why, sizeof(why), &hs, &ttfb, &pk);
         pool_note(c[k], rc == 0);
         ctl_emit_check(v->name, c[k], rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1,
-                       rc != 0 || probe_fell_back() ? why : "");
+                       rc != 0 || probe_fell_back() ? why : "", &pk);
         if (rc == 0) {
             fprintf(stderr, LOG_I "chose %s (%s)\n", v->name, why);
             return c[k];

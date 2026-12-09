@@ -167,7 +167,7 @@ struct qc {
     int hs_done;
     int closed;
     int delivered;
-    int close_reason, close_app;
+    int close_reason, close_app, by_peer;
     uint64_t close_code;
     const char *close_why;
     char why_buf[192];
@@ -1125,7 +1125,32 @@ void qc_peer_why(char *buf, size_t n, int app, uint64_t code, const uint8_t *rea
     buf[o] = '\0';
 }
 
+void qc_reason_arg(char *buf, size_t n, uint64_t code, const uint8_t *reason, size_t reason_n) {
+    if (!n) return;
+    if (!reason_n) {
+        snprintf(buf, n, "0x%llx", (unsigned long long)code);
+        return;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < reason_n && o + 1 < n; i++) buf[o++] = reason[i] < 0x20 || reason[i] == 0x7f ? '?' : (char)reason[i];
+    buf[o] = '\0';
+}
+
+int qc_by_peer(const struct qc *q) { return q->by_peer; }
+
+int qc_tls_code(const struct qc *q) { return q->ssl ? qcssl_code(q->ssl) : 0; }
+
+void qc_peer_reason(const struct qc *q, char *buf, size_t n) {
+    if (!q->conn) {
+        qc_reason_arg(buf, n, q->close_code, NULL, 0);
+        return;
+    }
+    const ngtcp2_ccerr *ce = ngtcp2_conn_get_ccerr2(q->conn);
+    qc_reason_arg(buf, n, ce->error_code, ce->reason, ce->reasonlen);
+}
+
 static void peer_closed(struct qc *q) {
+    if (!q->closed) q->by_peer = 1;
     const ngtcp2_ccerr *ce = ngtcp2_conn_get_ccerr2(q->conn);
     int app = ce->type == NGTCP2_CCERR_TYPE_APPLICATION;
     qc_peer_why(q->why_buf, sizeof q->why_buf, app, ce->error_code, ce->reason, ce->reasonlen);

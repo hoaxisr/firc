@@ -379,12 +379,27 @@ const char *tr_dial_strerror(int rc) {
         case TR_ECONNREFUSED: return "node refused the TCP connection (nothing listens on that port)";
         case TR_EUNREACH: return "no route to the node (network or host unreachable)";
         case TR_ENONODE: return "no node answers now";
+        case TR_ESOCK: return "no socket";
+        case TR_EDNS: return "name did not resolve";
         default: return NULL;
     }
 }
 
+void tr_dial_ck(int rc, struct ck *out) {
+    switch (rc) {
+        case TR_EDNS: out->code = CK_DNS; break;
+        case TR_ECONNTIMEOUT: out->code = CK_TCP_TIMEOUT; break;
+        case TR_ECONNREFUSED: out->code = CK_TCP_REFUSED; break;
+        case TR_EUNREACH: out->code = CK_TCP_UNREACHABLE; break;
+        case TR_ESOCK: out->code = CK_LOCAL; break;
+        default: out->code = CK_OTHER; break;
+    }
+    out->arg[0] = 0;
+}
+
 static int dial_fail(unsigned in_flight, int err) {
     if (in_flight || err == 0 || err == ETIMEDOUT) return TR_ECONNTIMEOUT;
+    if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM || err == EADDRNOTAVAIL) return TR_ESOCK;
     if (err == ECONNREFUSED) return TR_ECONNREFUSED;
     if (err == EHOSTUNREACH || err == ENETUNREACH || err == ENETDOWN) return TR_EUNREACH;
     return TR_ECONNECT;

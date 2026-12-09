@@ -478,7 +478,7 @@
   }
   .head {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 13rem 7rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
     color: var(--text-2);

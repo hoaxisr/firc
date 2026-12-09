@@ -1514,7 +1514,8 @@ TEST a_node_that_leaves_the_list_forgets_its_down(void)
 
 #define CHK_A_OK "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":12,\"first_byte_ms\":34}"
 #define CHK_B_FAIL \
-    "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"refused\"}"
+    "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"refused\","  \
+    "\"code\":\"check_url\",\"arg\":\"403\"}"
 
 TEST a_check_is_kept_per_node_key_with_its_verdict(void)
 {
@@ -1539,6 +1540,8 @@ TEST a_check_is_kept_per_node_key_with_its_verdict(void)
     ASSERT_EQ(-1, c.hs_ms);
     ASSERT_EQ(-1, c.ttfb_ms);
     ASSERT_STR_EQ("refused", c.why);
+    ASSERT_STR_EQ("check_url", c.code);
+    ASSERT_STR_EQ("403", c.arg);
     ASSERT_FALSE(firc_tunrun_node_check(f.run, "zz", "0000000a:A", &c));
     ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000c:C", &c));
     ASSERT_EQ(0, journal_count("tunvless0", "refused"));
@@ -1563,6 +1566,28 @@ TEST a_later_check_replaces_the_earlier_one(void)
     ASSERT_FALSE(c.ok);
     ASSERT_EQ(-1, c.hs_ms);
     ASSERT_STR_EQ("timed out", c.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_passing_check_after_a_failed_one_keeps_no_code(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":false,\"why\":\"x\",\"code\":\"dns\","
+           "\"arg\":\"q\"}\n{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":3,"
+           "\"code\":\"tls\",\"arg\":\"z\"}",
+           1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("", c.code);
+    ASSERT_STR_EQ("", c.arg);
     fx_down(&f);
     PASS();
 }
@@ -4401,6 +4426,7 @@ SUITE(tunrun)
     RUN_TEST(node_down_lasts_until_the_child_restarts);
     RUN_TEST(a_check_is_kept_per_node_key_with_its_verdict);
     RUN_TEST(a_later_check_replaces_the_earlier_one);
+    RUN_TEST(a_passing_check_after_a_failed_one_keeps_no_code);
     RUN_TEST(a_check_follows_the_index_then_the_name);
     RUN_TEST(a_check_by_name_is_kept_only_when_one_row_has_that_name);
     RUN_TEST(a_check_index_needs_the_whole_name);

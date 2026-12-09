@@ -13,6 +13,7 @@
 #include <ngtcp2/ngtcp2_crypto_wolfssl.h>
 
 #include "qcssl.h"
+#include "ckcode.h"
 #include "certverify.h"
 
 #define QCSSL_ROOTS_MAX (1024 * 1024)
@@ -25,6 +26,7 @@ struct qcssl_state {
     uint8_t *pins;
     size_t pin_n;
     const char *why;
+    int code;
 };
 
 static unsigned char *read_file(const char *path, size_t *n) {
@@ -102,6 +104,7 @@ static int verify_cb(int ok, WOLFSSL_X509_STORE_CTX *st) {
         const unsigned char *der = x ? wolfSSL_X509_get_der(x, &len) : NULL;
         if (pin_match(v, der, len)) return 1;
         v->why = "certificate pin mismatch";
+        v->code = CK_CERT_PIN;
         return 0;
     }
     if (ok) return 1;
@@ -110,6 +113,7 @@ static int verify_cb(int ok, WOLFSSL_X509_STORE_CTX *st) {
         v->why = "certificate name mismatch";
     else
         v->why = "certificate chain not trusted";
+    v->code = CK_CERT_CHAIN;
     return 0;
 }
 
@@ -177,6 +181,11 @@ const char *qcssl_why(void *ssl) {
     return v ? v->why : NULL;
 }
 
+int qcssl_code(void *ssl) {
+    struct qcssl_state *v = ssl ? wolfSSL_get_ex_data(ssl, QCSSL_IDX) : NULL;
+    return v ? v->code : 0;
+}
+
 int qcssl_alpn_check(void *ssl, const char *alpn) {
     struct qcssl_state *v = wolfSSL_get_ex_data(ssl, QCSSL_IDX);
     char *got = NULL;
@@ -185,7 +194,10 @@ int qcssl_alpn_check(void *ssl, const char *alpn) {
     if (wolfSSL_ALPN_GetProtocol(ssl, &got, &n) == WOLFSSL_SUCCESS && got && n == strlen(alpn) &&
         memcmp(got, alpn, n) == 0)
         return 0;
-    if (v) v->why = "server chose no matching alpn";
+    if (v) {
+        v->why = "server chose no matching alpn";
+        v->code = CK_TLS;
+    }
     return -1;
 }
 

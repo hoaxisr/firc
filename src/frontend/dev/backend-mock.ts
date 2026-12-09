@@ -1374,20 +1374,31 @@ const mockCheck = (tn: any, k: number, status: string) => {
   if (!tn.enable || status === "off") return null;
   const ageS = 20 + k * 75;
   const at = Math.floor(Date.now() / 1000) - ageS;
-  switch (k % 4) {
+  const failed = (why: string, code: string, arg?: string) => ({
+    ok: false,
+    handshakeMs: null,
+    firstByteMs: null,
+    at,
+    ageS,
+    why,
+    code,
+    ...(arg ? { arg } : {}),
+  });
+  switch (k % 6) {
     case 0:
       return { ok: true, handshakeMs: 42 + k, firstByteMs: 96 + k, at, ageS };
     case 1:
       return { ok: true, handshakeMs: 230, firstByteMs: null, at, ageS };
     case 2:
-      return {
-        ok: false,
-        handshakeMs: null,
-        firstByteMs: null,
-        at,
-        ageS,
-        why: "node refused the TCP connection (nothing listens on that port)",
-      };
+      return failed("the check URL answered 403, not 204", "check_url", "403");
+    case 3:
+      return failed("corrupt TLS record", "tls");
+    case 4:
+      return failed(
+        "the check passes but connections do not open (4 failed connects in a row)",
+        "unproven",
+        "4",
+      );
     default:
       return null;
   }
@@ -1425,7 +1436,9 @@ const tunnelState = (tn: any) => {
       ? "excluded"
       : k === 0 && status === "up"
         ? "active"
-        : "reserve",
+        : k % 6 === 4
+          ? "down"
+          : "reserve",
     since: 0,
     check: mockCheck(tn, k, status),
   }));
@@ -1583,9 +1596,25 @@ app.post(`${API_BASE}/tunnels/preview`, async (c) => {
 });
 
 const probeRow = (row: any, k: number) =>
-  k % 3 === 2
-    ? { key: row.key, ok: false, why: "timeout", handshakeMs: null, firstByteMs: null }
-    : { key: row.key, ok: true, why: "", handshakeMs: 40 + k, firstByteMs: 60 + k };
+  k % 6 === 2
+    ? {
+        key: row.key,
+        ok: false,
+        why: "node refused the TCP connection (nothing listens on that port)",
+        code: "tcp_refused",
+        handshakeMs: null,
+        firstByteMs: null,
+      }
+    : k % 6 === 5
+      ? {
+          key: row.key,
+          ok: false,
+          why: "no answer",
+          code: "probe_timeout",
+          handshakeMs: null,
+          firstByteMs: null,
+        }
+      : { key: row.key, ok: true, why: "", handshakeMs: 40 + k, firstByteMs: 60 + k };
 let probeRun: { rows: any[]; started: number } | null = null;
 const PROBE_STEP_MS = 400;
 

@@ -2178,6 +2178,24 @@ definitions:
         description: 'Present when not empty: the failure, or the note of a check that passed on the built-in targets'
         example: node refused the TCP connection (nothing listens on that port)
         type: string
+      code:
+        description: >-
+          Present only when ok is false: why the check failed. The codes documented now are
+          other, dns, tcp_refused, tcp_unreachable, tcp_timeout, tls_timeout, tls_closed, cert_chain,
+          cert_pin, decoy, upgrade_status, upgrade_timeout, upgrade, h2_refused, h2_status, venc_keys,
+          vless_no_data, hy2_no_answer, hy2_auth, hy2_auth_timeout, quic_closed, tt_auth, tt_connect_timeout,
+          target_unreachable, target_no_data, check_url, check_url_not_http, check_url_no_tls, closed,
+          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local.
+          other means the why says it. A newer tunvless may send a code not in this list:
+          a client shows the why for a code it does not know.
+        example: tcp_refused
+        type: string
+      arg:
+        description: >-
+          Present only when ok is false and the code has one: the number, port, field
+          or phrase it names (the HTTP status, the port, pbk/sid, the peer's reason)
+        example: "403"
+        type: string
     type: object
   types.TunnelNodeState:
     properties:
@@ -2591,6 +2609,24 @@ definitions:
         type: boolean
       why:
         example: ""
+        type: string
+      code:
+        description: >-
+          Present only when ok is false: why the check failed. The codes documented now are
+          other, dns, tcp_refused, tcp_unreachable, tcp_timeout, tls_timeout, tls_closed, cert_chain,
+          cert_pin, decoy, upgrade_status, upgrade_timeout, upgrade, h2_refused, h2_status, venc_keys,
+          vless_no_data, hy2_no_answer, hy2_auth, hy2_auth_timeout, quic_closed, tt_auth, tt_connect_timeout,
+          target_unreachable, target_no_data, check_url, check_url_not_http, check_url_no_tls, closed,
+          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local.
+          other means the why says it. A newer tunvless may send a code not in this list:
+          a client shows the why for a code it does not know.
+        example: tcp_refused
+        type: string
+      arg:
+        description: >-
+          Present only when ok is false and the code has one: the number, port, field
+          or phrase it names (the HTTP status, the port, pbk/sid, the peer's reason)
+        example: "403"
         type: string
     type: object
   types.TunnelProbeRes:

@@ -13,6 +13,7 @@
     checkView,
     latencyOf,
     probeWins,
+    reasonText,
     type NodeDnD,
     type ProbeSeen,
   } from "../tunnel-editor";
@@ -59,9 +60,12 @@
 
   const useProbe = $derived(probeWins(probe, live?.check));
   const latency = $derived(useProbe ? latencyOf(probe) : null);
-  const shown = $derived(
-    !useProbe && live?.check && live.state !== "down" ? checkView(live.check, stateAge, t) : null,
+  const shown = $derived(!useProbe && live?.check ? checkView(live.check, stateAge, t) : null);
+  const downOnly = $derived(live?.state === "down");
+  const probeReason = $derived(
+    useProbe && probe && !probe.ok ? reasonText(probe.code, probe.arg, probe.why, t) : "",
   );
+  const probeTip = $derived(probe?.why && probe.why !== probeReason ? probe.why : probeReason);
   const speed = $derived(row.speed);
   const speedFailed = $derived(Boolean(speed && speed.down === null && speed.up === null));
   const busyAll = $derived(speed?.downWhy === "busy" && speed.upWhy === "busy");
@@ -161,11 +165,20 @@
           </Tooltip>
         {/if}
       {:else if useProbe && probe}
-        <Tooltip value={probe.why || t("did not answer")}><span class="fail">—</span></Tooltip>
+        <Tooltip value={probeTip}><span class="fail">—</span></Tooltip>
+        <Tooltip value={probeTip}><span class="hs why">{probeReason}</span></Tooltip>
+      {:else if shown && downOnly}
+        {#if shown.fail}
+          <Tooltip value={shown.tip}><span class="hs why">{shown.reason}</span></Tooltip>
+          <span class="hs ago">{shown.sub}</span>
+        {/if}
       {:else if shown}
         <Tooltip value={shown.tip}>
           <span class="fb auto" class:fail={shown.fail}>{shown.main}</span>
         </Tooltip>
+        {#if shown.fail}
+          <Tooltip value={shown.tip}><span class="hs why">{shown.reason}</span></Tooltip>
+        {/if}
         <span class="hs ago">{shown.sub}</span>
       {/if}
     </div>
@@ -242,7 +255,7 @@
 <style>
   .node {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 13rem 7rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
     align-items: center;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
@@ -330,6 +343,7 @@
     display: flex;
     flex-direction: column;
     align-items: flex-end;
+    min-width: 0;
   }
   .lat :global(.check),
   .speed :global(.check) {
@@ -386,6 +400,15 @@
   .fail,
   .fb.fail {
     color: var(--red);
+  }
+  .hs.why {
+    display: block;
+    color: color-mix(in oklab, var(--red) 75%, var(--text-2));
+    font-family: var(--font);
+    max-width: 16rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: right;
   }
   .on {
     display: flex;
@@ -444,6 +467,9 @@
     .hs.ago {
       white-space: nowrap;
       max-width: none;
+    }
+    .hs.why {
+      max-width: 9rem;
     }
     .on {
       grid-area: on;

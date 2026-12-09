@@ -19,6 +19,7 @@
 #include "certgen.h"
 #include "scrypto.h"
 #include "unit.h"
+#include "ckcode.h"
 
 #ifndef SOL_UDP
 #define SOL_UDP 17
@@ -576,6 +577,11 @@ static void handshake_completes_only_on_the_same_alpn(void) {
     check("alpn hq/h3: client closed", 1, pump_until(&p, c_cli_closed, NULL, 10000));
     check("alpn hq/h3: reason handshake", QC_CLOSE_HANDSHAKE, p.c.reason);
     check("alpn hq/h3: no client on_handshake", 0, p.c.hs);
+    check("alpn hq/h3: closed by the peer", 1, qc_by_peer(p.c.q));
+    check("alpn hq/h3: no TLS code of ours", 0, qc_tls_code(p.c.q));
+    char ra[64];
+    qc_peer_reason(p.c.q, ra, sizeof ra);
+    check("alpn hq/h3: the peer's code as the reason", 1, !strncmp(ra, "0x", 2) && strlen(ra) > 2);
     pair_free(&p);
 }
 
@@ -760,6 +766,8 @@ static void a_pin_decides_alone(void) {
     check("pin zeros: reason handshake", QC_CLOSE_HANDSHAKE, p.c.reason);
     check("pin zeros: why says pin", 1, strstr(p.c.why, "pin") != NULL);
     check("pin zeros: no on_handshake", 0, p.c.hs);
+    check("pin zeros: a pin code", CK_CERT_PIN, qc_tls_code(p.c.q));
+    check("pin zeros: not by the peer", 0, qc_by_peer(p.c.q));
     pair_free(&p);
 
     struct qc_tls *t = qc_tls_new(0, (const uint8_t *)g_ca1_pem, strlen(g_ca1_pem), NULL);
@@ -4307,6 +4315,20 @@ static void a_slow_controller_is_counted_as_the_window(void) {
     pair_free(&p);
 }
 
+static void a_peer_reason_is_its_phrase_or_its_code(void) {
+    char b[64];
+    qc_reason_arg(b, sizeof b, 0x101, (const uint8_t *)"bye", 3);
+    check_str("peer reason: the phrase", "bye", b);
+    qc_reason_arg(b, sizeof b, 0x101, NULL, 0);
+    check_str("peer reason: no phrase, the code", "0x101", b);
+    qc_reason_arg(b, sizeof b, 0x8, (const uint8_t *)"a\nb\x7f", 4);
+    check_str("peer reason: control bytes blanked", "a?b?", b);
+    char big[200];
+    memset(big, 'y', sizeof big);
+    qc_reason_arg(b, sizeof b, 0x8, (const uint8_t *)big, sizeof big);
+    check("peer reason: cut to the buffer", (long)sizeof b - 1, (long)strlen(b));
+}
+
 static void a_peer_close_names_its_reason(void) {
     char b[192], big[300];
     qc_peer_why(b, sizeof b, 0, 8, (const uint8_t *)"invalid value", 13);
@@ -4350,6 +4372,7 @@ int main(void) {
     chain_and_name_are_checked_without_a_pin();
     an_idle_connection_closes_at_the_idle_limit();
     a_peer_close_names_its_reason();
+    a_peer_reason_is_its_phrase_or_its_code();
     keepalive_can_be_switched_at_run_time();
     keepalive_is_clamped_to_the_idle_and_floored();
     stop_and_reset_reach_the_peer_with_their_codes();

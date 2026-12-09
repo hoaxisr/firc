@@ -924,6 +924,12 @@ static cJSON *ms_or_null(int ms)
     return ms >= 0 ? cJSON_CreateNumber((double)ms) : cJSON_CreateNull();
 }
 
+static bool add_code(cJSON *o, bool ok, const char *code, const char *arg)
+{
+    return ok || (cJSON_AddStringToObject(o, "code", code[0] != 0 ? code : "other") != NULL &&
+                  (arg[0] == 0 || cJSON_AddStringToObject(o, "arg", arg) != NULL));
+}
+
 static cJSON *check_json(firc_tunnels_ctx_t *ctx, const char *id, const char *key)
 {
     firc_tun_check_t c;
@@ -936,7 +942,7 @@ static cJSON *check_json(firc_tunnels_ctx_t *ctx, const char *id, const char *ke
         !cJSON_AddItemToObject(o, "firstByteMs", ms_or_null(c.ttfb_ms)) ||
         cJSON_AddNumberToObject(o, "at", (double)wall_s_of(c.at_ms)) == NULL ||
         cJSON_AddNumberToObject(o, "ageS", (double)((mono_ms() - c.at_ms) / 1000)) == NULL ||
-        (c.why[0] != 0 && cJSON_AddStringToObject(o, "why", c.why) == NULL)) {
+        (c.why[0] != 0 && cJSON_AddStringToObject(o, "why", c.why) == NULL) || !add_code(o, c.ok, c.code, c.arg)) {
         cJSON_Delete(o);
         return NULL;
     }
@@ -1641,7 +1647,7 @@ static bool add_probe_row(cJSON *a, const char *key, const firc_tunprobe_row_t *
               (r->have && r->ok ? cJSON_AddNumberToObject(x, "firstByteMs", r->first_byte_ms)
                                 : cJSON_AddNullToObject(x, "firstByteMs")) != NULL &&
               cJSON_AddStringToObject(x, "why", !r->have ? "no answer" : r->why) != NULL &&
-              cJSON_AddItemToArray(a, x);
+              add_code(x, r->have && r->ok, r->code, r->arg) && cJSON_AddItemToArray(a, x);
     if (!ok) {
         cJSON_Delete(x);
     }

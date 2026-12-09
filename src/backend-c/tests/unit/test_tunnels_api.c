@@ -945,21 +945,27 @@ TEST each_node_row_carries_its_last_check(void)
            "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
            "\"why\":\"refused\"}\n"
            "{\"type\":\"check\",\"node\":\"C\",\"index\":2,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,"
-           "\"why\":\"u failed, 1.1.1.1 answered\"}",
+           "\"why\":\"u failed, 1.1.1.1 answered\"}\n"
+           "{\"type\":\"check\",\"node\":\"D\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}\n"
+           "{\"type\":\"check\",\"node\":\"E\",\"index\":4,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"
+           "\"why\":\"no route\",\"code\":\"tcp_unreachable\"}",
            1);
     ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    active: 1\n    sources:\n"
                     "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
                     "      - id: 0000000c\n        link: \"" LINK_B "\"\n"
-                    "      - id: 0000000e\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n",
+                    "      - id: 0000000e\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n"
+                    "      - id: 0000000f\n        link: \"vless://" U "@d.example.invalid:443?security=none#D\"\n"
+                    "      - id: 00000010\n        link: \"vless://" U "@e.example.invalid:443?security=none#E\"\n",
                     0) != NULL);
     ASSERT(wait_for_status("a", "up", 3000));
     sleep_ms(200);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     cJSON *nodes = cJSON_GetObjectItemCaseSensitive(tunnel_named(ans, "a"), "nodes");
-    ASSERT_EQ(3, cJSON_GetArraySize(nodes));
+    ASSERT_EQ(5, cJSON_GetArraySize(nodes));
     double now = (double)time(NULL);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         cJSON *c = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(nodes, i), "check");
         ASSERT(cJSON_IsNumber(at(c, "at")) && at(c, "at")->valuedouble > now - 30 && at(c, "at")->valuedouble <= now + 1);
         ASSERT(cJSON_IsNumber(at(c, "ageS")) && at(c, "ageS")->valuedouble >= 0 && at(c, "ageS")->valuedouble < 2);
@@ -971,10 +977,16 @@ TEST each_node_row_carries_its_last_check(void)
                      "\"skipReason\":\"\",\"check\":{\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":34}},"
                      "{\"key\":\"0000000c:B\",\"name\":\"B\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
                      "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
-                     "\"why\":\"refused\"}},"
+                     "\"why\":\"refused\",\"code\":\"other\"}},"
                      "{\"key\":\"0000000e:C\",\"name\":\"C\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
                      "\"skipReason\":\"\",\"check\":{\"ok\":true,\"handshakeMs\":7,\"firstByteMs\":null,"
-                     "\"why\":\"u failed, 1.1.1.1 answered\"}}]"));
+                     "\"why\":\"u failed, 1.1.1.1 answered\"}},"
+                     "{\"key\":\"0000000f:D\",\"name\":\"D\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                     "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}},"
+                     "{\"key\":\"00000010:E\",\"name\":\"E\",\"source\":\"link\",\"state\":\"reserve\",\"since\":0,"
+                     "\"skipReason\":\"\",\"check\":{\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                     "\"why\":\"no route\",\"code\":\"tcp_unreachable\"}}]"));
     cJSON_Delete(ans);
     sleep_ms(1300);
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
@@ -1202,6 +1214,7 @@ TEST probe_answers_per_node_key_without_links(void)
                     "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
                     "      - id: 0000000c\n        link: \"vless://" U "@fail.example.invalid:443?security=none#F\"\n"
                     "      - id: 0000000d\n        link: \"" LINK_B "\"\n"
+                    "      - id: 0000000e\n        link: \"vless://" U "@url403.example.invalid:443?security=none#G\"\n"
                     "    exclude: [\"0000000d:B\"]\n",
                     0) != NULL);
     ASSERT(wait_for_status("a", "up", 3000));
@@ -1213,8 +1226,10 @@ TEST probe_answers_per_node_key_without_links(void)
     ASSERT(same_json(ans, "{\"nodes\":["
                           "{\"key\":\"0000000a:A\",\"ok\":true,\"handshakeMs\":10,\"firstByteMs\":20,\"why\":\"\"},"
                           "{\"key\":\"0000000c:F\",\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
-                          "\"why\":\"connection refused\"},"
-                          "{\"key\":\"0000000d:B\",\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":22,\"why\":\"\"}]}"));
+                          "\"why\":\"connection refused\",\"code\":\"tcp_refused\"},"
+                          "{\"key\":\"0000000d:B\",\"ok\":true,\"handshakeMs\":12,\"firstByteMs\":22,\"why\":\"\"},"
+                          "{\"key\":\"0000000e:G\",\"ok\":false,\"handshakeMs\":null,\"firstByteMs\":null,"
+                          "\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\",\"arg\":\"403\"}]}"));
     cJSON_Delete(ans);
     char argv[256];
     slurp(g_hx->argv, argv, sizeof argv);

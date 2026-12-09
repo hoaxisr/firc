@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "firc/tunproto.h"
+#include "firc/utf8.h"
 
 extern char **environ;
 
@@ -30,6 +31,7 @@ struct firc_tunprobe {
     size_t n;
     firc_tunprobe_done_fn done;
     void *ud;
+    bool late;
 };
 
 int64_t firc_tunprobe_deadline_ms(size_t n, int jobs)
@@ -79,6 +81,11 @@ static void destroy(firc_tunprobe_t *p)
 static void finish(firc_tunprobe_t *p)
 {
     release(p);
+    for (size_t i = 0; i < p->n; i++) {
+        if (!p->rows[i].have) {
+            snprintf(p->rows[i].code, sizeof p->rows[i].code, "%s", p->late ? "probe_timeout" : "other");
+        }
+    }
     p->done(p->rows, p->n, p->ud);
     free(p->rows);
     free(p);
@@ -105,14 +112,18 @@ static void on_line(const char *line, size_t len, void *ud)
     char buf[FIRC_TUN_LINE_MAX + 1];
     memcpy(buf, line, len);
     buf[len] = 0;
-    char *f[4] = {buf, NULL, NULL, NULL};
-    for (int k = 1; k < 4; k++) {
-        char *tab = strchr(f[k - 1], '\t');
+    char *f[6] = {buf, NULL, NULL, NULL, NULL, NULL};
+    int nf = 1;
+    for (; nf < 6; nf++) {
+        char *tab = strchr(f[nf - 1], '\t');
         if (tab == NULL) {
-            return;
+            break;
         }
         *tab = 0;
-        f[k] = tab + 1;
+        f[nf] = tab + 1;
+    }
+    if (nf < 4) {
+        return;
     }
     char *end = NULL;
     unsigned long i = strtoul(f[0], &end, 10);
@@ -127,12 +138,22 @@ static void on_line(const char *line, size_t len, void *ud)
     if (strcmp(f[2], "ok") == 0) {
         r->ok = parse_ms(f[3], "handshake ", &r->handshake_ms) && parse_ms(f[3], "first byte ", &r->first_byte_ms);
         if (!r->ok) {
+            snprintf(r->code, sizeof r->code, "other");
             snprintf(r->why, sizeof r->why, "unreadable answer");
         }
         return;
     }
+    if (nf < 6) {
+        snprintf(r->code, sizeof r->code, "other");
+        snprintf(r->why, sizeof r->why, "unreadable answer");
+        return;
+    }
+    snprintf(r->code, sizeof r->code, "%s", firc_tun_code_ok(f[3]) ? f[3] : "other");
+    int an = firc_utf8_clamp(f[4], (int)sizeof r->arg - 1);
+    memcpy(r->arg, f[4], (size_t)an);
+    r->arg[an] = 0;
     size_t o = 0;
-    for (const char *s = f[3]; *s != 0 && o + 1 < sizeof r->why; s++) {
+    for (const char *s = f[5]; *s != 0 && o + 1 < sizeof r->why; s++) {
         unsigned char ch = (unsigned char)*s;
         r->why[o++] = ch < 0x20 || ch == 0x7f ? ' ' : (char)ch;
     }
@@ -189,6 +210,7 @@ static void deadline_cb(firc_loop_t *loop, void *ud)
     (void)loop;
     firc_tunprobe_t *p = ud;
     p->timer = 0;
+    p->late = true;
     finish(p);
 }
 

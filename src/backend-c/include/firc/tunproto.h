@@ -76,6 +76,8 @@ typedef struct {
     bool check_ok;
     int hs_ms;
     int ttfb_ms;
+    char code[24];
+    char arg[64];
     bool dsy_reset;
     bool dsy_quic;
     bool dsy_closed;
@@ -91,5 +93,7 @@ typedef struct {
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */
 void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);
+
+bool firc_tun_code_ok(const char *s);
 
 #endif

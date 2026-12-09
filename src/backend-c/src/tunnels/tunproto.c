@@ -1,4 +1,5 @@
 #include "firc/tunproto.h"
+#include "firc/utf8.h"
 
 #include <arpa/inet.h>
 #include <cjson/cJSON.h>
@@ -274,6 +275,33 @@ static bool opt_ms(const cJSON *root, const char *key, int *out)
     return true;
 }
 
+bool firc_tun_code_ok(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n >= sizeof(((firc_tev_t *)0)->code))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
+            return false;
+    }
+    return true;
+}
+
+static void check_code(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+    if (c != NULL)
+        snprintf(out->code, sizeof out->code, "%s",
+                 cJSON_IsString(c) && c->valuestring != NULL && firc_tun_code_ok(c->valuestring) ? c->valuestring
+                                                                                                  : "other");
+    const cJSON *a = cJSON_GetObjectItemCaseSensitive(root, "arg");
+    if (cJSON_IsString(a) && a->valuestring != NULL) {
+        int n = firc_utf8_clamp(a->valuestring, (int)sizeof(out->arg) - 1);
+        memcpy(out->arg, a->valuestring, (size_t)n);
+        out->arg[n] = 0;
+    }
+}
+
 static bool parse_check(const cJSON *root, firc_tev_t *out)
 {
     const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
@@ -282,6 +310,7 @@ static bool parse_check(const cJSON *root, firc_tev_t *out)
         !opt_ms(root, "handshake_ms", &out->hs_ms) || !opt_ms(root, "first_byte_ms", &out->ttfb_ms))
         return false;
     out->check_ok = cJSON_IsTrue(ok);
+    check_code(root, out);
     return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
 }
 

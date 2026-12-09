@@ -93,6 +93,8 @@ struct hy2c {
     struct obfs *ob;
     struct qc_filter flt;
     char why[48];
+    int fail_code;
+    char fail_arg[16];
 #ifdef QC_WITH_SERVER
     uint64_t probe_steps, probe_ops, rasm_peak, clock;
 #endif
@@ -313,9 +315,12 @@ static size_t ob_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
     return hy2_salamander_unwrap(&((struct obfs *)u)->s, dst, src, n);
 }
 
-static void auth_fail(struct hy2c *c, const char *why) {
+static void auth_fail(struct hy2c *c, int code, int arg, const char *why) {
     if (c->fail) return;
     c->fail = 1;
+    c->fail_code = code;
+    c->fail_arg[0] = 0;
+    if (arg) snprintf(c->fail_arg, sizeof c->fail_arg, "%d", arg);
     snprintf(c->why, sizeof c->why, "%s", why);
     free(c->abuf);
     c->abuf = NULL;
@@ -405,16 +410,16 @@ static void cb_handshake(void *u) {
     c->auth_deadline = qc_opened_ns(c->q) + (uint64_t)c->hs_ms * 1000000u;
     size_t l = hy2_h3_control(b, sizeof b);
     if (qc_stream_open_uni(c->q, &ctl) != 0 || qc_stream_send(c->q, ctl, b, l, 0) != (ssize_t)l) {
-        auth_fail(c, "auth could not start");
+        auth_fail(c, CK_LOCAL, 0, "auth could not start");
         return;
     }
-    if (os_rand_seed(rnd, 2) != 0) { auth_fail(c, "auth could not start"); return; }
+    if (os_rand_seed(rnd, 2) != 0) { auth_fail(c, CK_LOCAL, 0, "auth could not start"); return; }
     size_t pn = hy2_pad_len((uint16_t)(((unsigned)rnd[0] << 8) | rnd[1]), 256, 2048);
-    if (os_rand_seed(rnd, (unsigned)pn) != 0) { auth_fail(c, "auth could not start"); return; }
+    if (os_rand_seed(rnd, (unsigned)pn) != 0) { auth_fail(c, CK_LOCAL, 0, "auth could not start"); return; }
     hy2_pad_fill(pad, pn, rnd);
     l = hy2_auth_request(b, sizeof b, c->auth, c->rx_bps, pad, pn);
     if (!l || qc_stream_open(c->q, &c->auth_sid) != 0 || qc_stream_send(c->q, c->auth_sid, b, l, 1) != (ssize_t)l)
-        auth_fail(c, "auth could not start");
+        auth_fail(c, CK_LOCAL, 0, "auth could not start");
 }
 
 static void cc_choose(struct hy2c *c, uint64_t rx) {
@@ -428,22 +433,22 @@ static void auth_feed(struct hy2c *c, const uint8_t *d, size_t n, int fin) {
     size_t take = n < AUTH_MAX - c->an ? n : AUTH_MAX - c->an;
     if (take) {
         uint8_t *b = realloc(c->abuf, c->an + take);
-        if (!b) { auth_fail(c, "auth response malformed"); return; }
+        if (!b) { auth_fail(c, CK_QUIC, 0, "auth response malformed"); return; }
         c->abuf = b;
         memcpy(c->abuf + c->an, d, take);
         c->an += take;
     }
     struct hy2_auth_resp r;
     int rc = hy2_auth_response(c->abuf, c->an, &r);
-    if (rc < 0 || (rc == 0 && c->an == AUTH_MAX)) { auth_fail(c, "auth response malformed"); return; }
+    if (rc < 0 || (rc == 0 && c->an == AUTH_MAX)) { auth_fail(c, CK_QUIC, 0, "auth response malformed"); return; }
     if (rc == 0) {
-        if (fin) auth_fail(c, "auth stream ended");
+        if (fin) auth_fail(c, CK_CLOSED, 0, "auth stream ended");
         return;
     }
     if (r.status != HY2_STATUS_OK) {
         char w[32];
         snprintf(w, sizeof w, "auth failed code %d", r.status);
-        auth_fail(c, w);
+        auth_fail(c, CK_HY2_AUTH, r.status, w);
         return;
     }
     free(c->abuf);
@@ -537,7 +542,7 @@ static void cb_peer_abort(void *u, int64_t sid, int reset, uint64_t rx_err, int 
     (void)rx_err; (void)tx_err;
     if (!reset && !stopped) return;
     if (sid == c->auth_sid) {
-        if (reset && c->state == ST_AUTH && !c->fail) auth_fail(c, "auth stream ended");
+        if (reset && c->state == ST_AUTH && !c->fail) auth_fail(c, CK_CLOSED, 0, "auth stream ended");
         return;
     }
     struct hy2s *s = s_find(c, sid);
@@ -565,7 +570,7 @@ static void cb_sclose(void *u, int64_t sid, int rx_reset, uint64_t rx_err, int t
     struct hy2c *c = u;
     (void)rx_err; (void)tx_stopped; (void)tx_err;
     if (sid == c->auth_sid) {
-        if (c->state == ST_AUTH && !c->fail) auth_fail(c, "auth stream ended");
+        if (c->state == ST_AUTH && !c->fail) auth_fail(c, CK_CLOSED, 0, "auth stream ended");
         return;
     }
     struct hy2s *s = s_find(c, sid);
@@ -840,7 +845,7 @@ static void left_due(struct hy2c *c) {
 }
 
 static void auth_due(struct hy2c *c) {
-    if (c->state == ST_AUTH && !c->fail && clk(c) >= c->auth_deadline) auth_fail(c, "auth timed out");
+    if (c->state == ST_AUTH && !c->fail && clk(c) >= c->auth_deadline) auth_fail(c, CK_HY2_AUTH_TIMEOUT, 0, "auth timed out");
 }
 
 int hy2c_on_readable(struct hy2c *c) {
@@ -881,6 +886,19 @@ int hy2c_ready(const struct hy2c *c) { return c && c->state == ST_READY; }
 int hy2c_closed(const struct hy2c *c) { return !c || c->state == ST_DEAD; }
 
 void hy2c_stats(struct hy2c *c, struct qc_stats *st) { qc_stats_get(c->q, st); }
+
+int hy2c_fail_ck(const struct hy2c *c, struct ck *out) {
+    if (!c->fail) return 0;
+    out->code = (enum ck_code)c->fail_code;
+    snprintf(out->arg, sizeof out->arg, "%s", c->fail_arg);
+    return 1;
+}
+
+int hy2c_tls_code(const struct hy2c *c) { return qc_tls_code(c->q); }
+
+int hy2c_by_peer(const struct hy2c *c) { return qc_by_peer(c->q); }
+
+void hy2c_peer_reason(const struct hy2c *c, char *buf, size_t n) { qc_peer_reason(c->q, buf, n); }
 uint64_t hy2c_clock(const struct hy2c *c, uint64_t now_ns) { return on_clock(c, now_ns); }
 void hy2c_wait(const struct hy2c *c, uint64_t now_ns, uint64_t ns[3]) { qc_wait_get(c->q, now_ns, ns); }
 uint64_t hy2c_hop_fails(const struct hy2c *c) { return qc_hop_fails(c->q); }

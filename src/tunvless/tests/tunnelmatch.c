@@ -2737,6 +2737,7 @@ static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *t
     *ttfb = g_f_ttfb;
     if (((const struct fnode *)node)->alive) return 0;
     snprintf(why, n, "test node is silent");
+    ck_set(CK_TARGET_NO_DATA, NULL);
     return -1;
 }
 static const char *f_name(const void *node) { return ((const struct fnode *)node)->name; }
@@ -3299,10 +3300,17 @@ static void t_pool_unproven(void) {
     pl_seen_at(d, 0, pl_now_ms());
     unproven_streak(NULL);
     check(g_pl.slot[0].up, "unproven: a successful connect between streaks starts the count again");
-    check(stdout_has(unproven_streak, NULL,
-                     "{\"type\":\"node_down\",\"node\":\"n0\",\"index\":0,\"why\":\"the check passes but "
-                     "connections do not open (6 failed connects in a row)\"}"),
+    char upev[4096];
+    ev_cap(unproven_streak, NULL, upev, sizeof upev);
+    check(strstr(upev, "{\"type\":\"node_down\",\"node\":\"n0\",\"index\":0,\"why\":\"the check passes but "
+                       "connections do not open (6 failed connects in a row)\"}") != NULL,
           "unproven: a second streak whose check passes drops the node with that reason");
+    const char *upok = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,");
+    const char *upfail = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
+                                      "\"first_byte_ms\":-1,\"why\":\"the check passes but connections do not open (6 "
+                                      "failed connects in a row)\",\"code\":\"unproven\",\"arg\":\"6\"}\n");
+    check(upok && upfail && upok < upfail,
+          "unproven: the drop follows the passing check as a failed check with code unproven and the count");
     check(!g_pl.slot[0].up && g_pl.said_up == 0, "unproven: the slot is dead and the pool says so");
     uint64_t retry = g_pl.slot[0].retry;
     pl_check(0);
@@ -4420,6 +4428,7 @@ static void t_pool_walk_down_old_records(void) {
 }
 
 static char g_reach_ok[FN_N];
+static int g_reach_dns = -1;
 static int g_reach_calls;
 static size_t g_reach_n;
 static int g_reach_at[FN_N];
@@ -4431,7 +4440,7 @@ static int f_reach(const void *const *nodes, size_t n, int t, char *ok, int *err
         int i = (int)((const struct fnode *)nodes[k] - g_fn);
         if (k < FN_N) g_reach_at[k] = i;
         ok[k] = g_reach_ok[i];
-        err[k] = ok[k] ? 0 : TR_ECONNREFUSED;
+        err[k] = ok[k] ? 0 : i == g_reach_dns ? TR_EDNS : TR_ECONNREFUSED;
     }
     return 0;
 }
@@ -5453,7 +5462,7 @@ static void t_pool_check_event_failing_and_replacement(void) {
     int s0 = 0;
     ev_cap(ev_check_slot, &s0, ev, sizeof ev);
     check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
-                      "\"first_byte_ms\":-1,\"why\":\"test node is silent\"}\n"),
+                      "\"first_byte_ms\":-1,\"why\":\"test node is silent\",\"code\":\"target_no_data\"}\n"),
           "check event: a failing check sends ok false with the reason and no timings");
     ev_cap(ev_check_slot, &s0, ev, sizeof ev);
     const char *down = strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,");
@@ -5478,14 +5487,14 @@ static void t_pool_check_event_prepass(void) {
     ev_cap(ev_check_slot, &s0, ev, sizeof ev);
     check(strstr(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
                      "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
-                     "port)\"}\n") != NULL &&
+                     "port)\",\"code\":\"tcp_refused\"}\n") != NULL &&
               strstr(ev, "\"node\":\"n2\",\"index\":2,\"ok\":true") != NULL,
           "check event: a candidate the pre-pass could not connect is reported failed with the connect's reason");
     int c = 1;
     ev_cap(ev_fb_probe, &c, ev, sizeof ev);
     check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
                       "\"first_byte_ms\":-1,\"why\":\"node refused the TCP connection (nothing listens on that "
-                      "port)\"}\n"),
+                      "port)\",\"code\":\"tcp_refused\"}\n"),
           "check event: a failback probe stopped by the pre-pass is reported failed");
     c = 0;
     g_fn[0].alive = 1;
@@ -5494,6 +5503,14 @@ static void t_pool_check_event_prepass(void) {
     check(strstr(ev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,\"handshake_ms\":-1,"
                      "\"first_byte_ms\":-1}\n") != NULL && count_in(ev, "\"type\":\"check\"") == 1,
           "check event: a failback probe that passes is reported once");
+    g_reach_ok[1] = 0;
+    g_reach_dns = 1;
+    c = 1;
+    ev_cap(ev_fb_probe, &c, ev, sizeof ev);
+    check(!strcmp(ev, "{\"type\":\"check\",\"node\":\"n1\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,"
+                      "\"first_byte_ms\":-1,\"why\":\"name did not resolve\",\"code\":\"dns\"}\n"),
+          "check event: a name the pre-pass could not resolve says so, with code dns");
+    g_reach_dns = -1;
     g_pproto = &f_proto;
     all_alive();
 }

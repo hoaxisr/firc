@@ -131,6 +131,8 @@ typedef struct {
     int ttfb_ms;
     int64_t at_ms;
     char why[96];
+    char code[24];
+    char arg[64];
 } firc_tun_check_t;
 
 bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out);

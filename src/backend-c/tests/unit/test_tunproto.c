@@ -768,6 +768,72 @@ TEST a_failed_check_keeps_its_reason_and_unmeasured_timings(void)
     PASS();
 }
 
+TEST a_failed_check_carries_its_code_and_arg(void)
+{
+    firc_tev_t e = parse("{\"type\":\"check\",\"node\":\"n\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,"
+                         "\"first_byte_ms\":-1,\"why\":\"the check URL answered 403, not 204\",\"code\":\"check_url\","
+                         "\"arg\":\"403\"}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_STR_EQ("check_url", e.code);
+    ASSERT_STR_EQ("403", e.arg);
+    e = parse("{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"why\":\"x\"}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_STR_EQ("", e.code);
+    ASSERT_STR_EQ("", e.arg);
+    e = parse("{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"abcdefghijklmnopqrstuvw\"}");
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_STR_EQ("abcdefghijklmnopqrstuvw", e.code);
+    e = parse("{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"tcp_refused0\"}");
+    ASSERT_STR_EQ("tcp_refused0", e.code);
+    PASS();
+}
+
+TEST a_bad_check_code_is_other_and_a_bad_arg_absent(void)
+{
+    const char *bad[] = {"\"\"", "\"Dns\"", "\"tcp-refused\"", "\"a b\"", "\"abcdefghijklmnopqrstuvwx\"", "7", "null"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char line[256];
+        snprintf(line, sizeof line,
+                 "{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"why\":\"w\",\"code\":%s,\"arg\":\"9\"}", bad[i]);
+        firc_tev_t e = parse(line);
+        ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+        ASSERT_STR_EQ("other", e.code);
+        ASSERT_STR_EQ("9", e.arg);
+        ASSERT_STR_EQ("w", e.why);
+    }
+    const char *args[] = {"403", "null", "[1]", "{}", "true"};
+    for (size_t i = 0; i < sizeof args / sizeof args[0]; i++) {
+        char line[256];
+        snprintf(line, sizeof line, "{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"dns\",\"arg\":%s}",
+                 args[i]);
+        firc_tev_t e = parse(line);
+        ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+        ASSERT_STR_EQ("dns", e.code);
+        ASSERT_STR_EQ("", e.arg);
+    }
+    PASS();
+}
+
+TEST a_long_check_arg_is_cut_on_a_letter(void)
+{
+    char line[512], arg[200] = "";
+    for (int i = 0; i < 40; i++)
+        strcat(arg, "\xd1\x8f");
+    snprintf(line, sizeof line, "{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"quic_closed\",\"arg\":\"%s\"}",
+             arg);
+    firc_tev_t e = parse(line);
+    ASSERT_EQ(FIRC_TEV_CHECK, e.kind);
+    ASSERT_EQ(62u, strlen(e.arg));
+    ASSERT_EQ(0, memcmp(arg, e.arg, 62));
+    memset(arg, 'a', 70);
+    arg[70] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"quic_closed\",\"arg\":\"%s\"}",
+             arg);
+    e = parse(line);
+    ASSERT_EQ(63u, strlen(e.arg));
+    PASS();
+}
+
 TEST a_check_without_timings_or_index_reads_them_unset(void)
 {
     firc_tev_t e = parse("{\"type\":\"check\",\"node\":\"N\",\"ok\":true,\"later\":[1,2]}");
@@ -820,6 +886,9 @@ int main(int argc, char **argv)
     RUN_TEST(parse_index_next_to_names);
     RUN_TEST(a_check_event_carries_verdict_timings_and_index);
     RUN_TEST(a_failed_check_keeps_its_reason_and_unmeasured_timings);
+    RUN_TEST(a_failed_check_carries_its_code_and_arg);
+    RUN_TEST(a_bad_check_code_is_other_and_a_bad_arg_absent);
+    RUN_TEST(a_long_check_arg_is_cut_on_a_letter);
     RUN_TEST(a_check_without_timings_or_index_reads_them_unset);
     RUN_TEST(a_malformed_check_is_bad);
     RUN_TEST(active_v6_flags_stay_aligned_with_the_names);

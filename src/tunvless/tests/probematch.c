@@ -13,7 +13,7 @@
 
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
-enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD, A_204, A_200, A_204_SPLIT, A_TLS, A_V204, A_V200, A_VBAD, A_REJECT, A_MUTE };
+enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD, A_204, A_200, A_204_SPLIT, A_TLS, A_V204, A_V200, A_VBAD, A_REJECT, A_MUTE, A_HELLO, A_SHUT, A_REFUSED, A_QUIET };
 
 struct srv {
     pthread_t th;
@@ -148,6 +148,21 @@ static void *srv_run(void *arg) {
     case A_REJECT:
         put(s->fd, "HTTP/1.1 400 Bad\r\n\r\n", 20);
         break;
+    case A_HELLO: {
+        static const unsigned char hello[] = { 0, 0, 'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', '!', '!' };
+        put(s->fd, hello, sizeof hello);
+        break;
+    }
+    case A_SHUT:
+    case A_REFUSED:
+        break;
+    case A_QUIET: {
+        struct timeval none = { 0, 0 };
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+        unsigned char b;
+        while (read(s->fd, &b, 1) > 0) {}
+        break;
+    }
     case A_V204:
     case A_V200: {
         const char *a = s->act == A_V204 ? "HTTP/1.1 204 No Content\r\n\r\n" : "HTTP/1.1 200 OK\r\n\r\n";
@@ -179,10 +194,33 @@ static void *srv_run(void *arg) {
     return NULL;
 }
 
+static int g_quiet;
+
+int __real_transport_open(struct transport *t, const struct tr_node *n, int timeout_s);
+int __wrap_transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
+    struct tr_node c = *n;
+    c.security = "none";
+    return __real_transport_open(t, &c, timeout_s);
+}
+
+int __real_transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got);
+int __wrap_transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
+    if (g_quiet) {
+        *got = 0;
+        return 0;
+    }
+    return __real_transport_read(t, d, cap, got);
+}
+
 static int fake_dial(const char *host, uint16_t port, int timeout_s) {
     (void)host; (void)port;
     g_attempts++;
     if (g_dials >= 4 || g_plan[g_dials] == A_END) return TR_ECONNECT;
+    if (g_plan[g_dials] == A_REFUSED) {
+        memset(&g_srv[g_dials], 0, sizeof g_srv[0]);
+        g_srv[g_dials++].act = A_REFUSED;
+        return TR_ECONNREFUSED;
+    }
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return TR_ESOCK;
     g_dial_ms[g_dials] = mono_ms();
@@ -213,7 +251,8 @@ static int run(int v6, const enum act *plan, int timeout_s, char *why, size_t wh
     why[0] = 0;
     int rc = v6 ? vless_probe6(&n, timeout_s, why, why_n) : vless_probe(&n, timeout_s, why, why_n);
     g_tcp_dial = NULL;
-    for (int i = 0; i < g_dials; i++) pthread_join(g_srv[i].th, NULL);
+    for (int i = 0; i < g_dials; i++)
+        if (g_srv[i].act != A_REFUSED) pthread_join(g_srv[i].th, NULL);
     return rc;
 }
 
@@ -233,7 +272,8 @@ static int run_url(const char *url, const char *flow, const enum act *plan, int 
     why[0] = 0;
     int rc = vless_probe(&n, timeout_s, why, why_n);
     g_tcp_dial = NULL;
-    for (int i = 0; i < g_dials; i++) pthread_join(g_srv[i].th, NULL);
+    for (int i = 0; i < g_dials; i++)
+        if (g_srv[i].act != A_REFUSED) pthread_join(g_srv[i].th, NULL);
     probe_url_reset();
     return rc;
 }
@@ -367,6 +407,108 @@ static void url_cases(char *why, size_t wn) {
     }
 }
 
+static int vless_op(const void *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return vless_probe_timed(n, timeout_s, why, why_n, hs, ttfb);
+}
+
+static int run_ck(const char *url, const char *security, const char *uuid, const enum act *plan, int timeout_s,
+                  char *why, size_t why_n, struct ck *k) {
+    struct vless_node n;
+    node_plain(&n);
+    if (security) snprintf(n.security, sizeof n.security, "%s", security);
+    if (uuid) snprintf(n.uuid, sizeof n.uuid, "%s", uuid);
+    char e[128];
+    probe_url_reset();
+    if (url && probe_url_set(url, e, sizeof e) != 0) return -999;
+    g_plan = plan;
+    g_dials = 0;
+    g_tcp_dial = fake_dial;
+    why[0] = 0;
+    int hs = -1, ttfb = -1;
+    memset(k, 0x5a, sizeof *k);
+    int rc = ck_probe(vless_op, &n, timeout_s, why, why_n, &hs, &ttfb, k);
+    g_tcp_dial = NULL;
+    for (int i = 0; i < g_dials; i++)
+        if (g_srv[i].act != A_REFUSED) pthread_join(g_srv[i].th, NULL);
+    probe_url_reset();
+    g_quiet = 0;
+    return rc;
+}
+
+static void ck_is(const char *what, const char *code, const char *arg, const struct ck *k) {
+    char w[160];
+    snprintf(w, sizeof w, "%s: code", what);
+    check_str(w, code, ck_name(k->code));
+    snprintf(w, sizeof w, "%s: arg", what);
+    check_str(w, arg, k->arg);
+}
+
+static void code_cases(char *why, size_t wn) {
+    struct ck k;
+    {
+        static const enum act p[] = { A_200, A_END };
+        check("code url 200, built-ins unreachable: fails", 1, run_ck(CHECK, NULL, NULL, p, 3, why, wn, &k) != 0);
+        ck_is("code url 200, built-ins unreachable", "check_url", "200", &k);
+    }
+    {
+        static const enum act p[] = { A_HELLO, A_END };
+        check("code url hello: fails", 1, run_ck(CHECK, NULL, NULL, p, 3, why, wn, &k) != 0);
+        ck_is("code url hello", "check_url_not_http", "", &k);
+    }
+    {
+        static const enum act p[] = { A_200, A_END };
+        check("code https url, plain bytes: fails", 1, run_ck("https://check.test/", NULL, NULL, p, 3, why, wn, &k) != 0);
+        ck_is("code https url, plain bytes", "check_url_no_tls", "", &k);
+    }
+    {
+        static const enum act p[] = { A_CLOSE, A_END };
+        check("code url, the target closes: fails", 1, run_ck(CHECK, NULL, NULL, p, 3, why, wn, &k) != 0);
+        ck_is("code url, the target closes", "target_no_data", "", &k);
+    }
+    {
+        static const enum act p[] = { A_REJECT, A_END };
+        check("code cover site on reality: rejected", VLESS_CONN_EREJECTED, run_ck(NULL, "reality", NULL, p, 3, why, wn, &k));
+        ck_is("code cover site on reality", "decoy", "", &k);
+    }
+    {
+        static const enum act p[] = { A_REJECT, A_END };
+        check("code cover site on tls: rejected", VLESS_CONN_EREJECTED, run_ck(NULL, "tls", NULL, p, 3, why, wn, &k));
+        ck_is("code cover site on tls", "other", "", &k);
+    }
+    {
+        static const enum act p[] = { A_REFUSED, A_END };
+        check("code refused: fails", TR_ECONNREFUSED, run_ck(NULL, NULL, NULL, p, 3, why, wn, &k));
+        ck_is("code refused", "tcp_refused", "", &k);
+        check_str("code refused: why", "node refused the TCP connection (nothing listens on that port)", why);
+    }
+    {
+        static const enum act p[] = { A_SHUT, A_SHUT, A_END };
+        check("code closes with no bytes: fails", TR_ECLOSED, run_ck(NULL, NULL, NULL, p, 3, why, wn, &k));
+        ck_is("code closes with no bytes", "closed", "", &k);
+    }
+    {
+        static const enum act p[] = { A_QUIET, A_QUIET, A_END };
+        g_quiet = 1;
+        check("code silent link: fails", TR_EIO, run_ck(NULL, NULL, NULL, p, 1, why, wn, &k));
+        ck_is("code silent link", "vless_no_data", "", &k);
+    }
+    {
+        static const enum act p[] = { A_SHUT, A_END };
+        check("code bad uuid: fails", VLESS_CONN_EBADUUID, run_ck(NULL, NULL, "8f7d3b1a-2c4e-4f60-9a81-b5d7e6c3012z", p, 3, why, wn, &k));
+        ck_is("code bad uuid", "bad_link", "uuid", &k);
+    }
+    {
+        static const enum act p[] = { A_200, A_MUTE, A_MUTE, A_END };
+        check("code url 200, built-ins silent: fails", 1, run_ck(CHECK, NULL, NULL, p, 2, why, wn, &k) != 0);
+        ck_is("code url 200, built-ins silent", "check_url", "200", &k);
+    }
+    {
+        static const enum act p[] = { A_200, A_WITH_DATA, A_END };
+        check("code url 200, a built-in answers: passes", 0, run_ck(CHECK, NULL, NULL, p, 3, why, wn, &k));
+        ck_is("code url 200, a built-in answers", "other", "", &k);
+    }
+}
+
 static const unsigned char CF6[16] = { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 };
 static const unsigned char GG6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 };
 
@@ -444,6 +586,7 @@ int main(void) {
     }
 
     url_cases(why, sizeof why);
+    code_cases(why, sizeof why);
 
     return unit_done("probematch");
 }

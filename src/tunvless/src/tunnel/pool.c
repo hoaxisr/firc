@@ -316,15 +316,23 @@ static void pl_publish(void) {
 
 /* ---- health: checks --------------------------------------------------------------------- */
 
-static void pl_checked(int node, int ok, int hs, int ttfb, const char *why) {
-    ctl_emit_check(g_pl.cf.proto->name(pl_node(node)), node, ok, hs, ttfb, why);
+static void pl_checked(int node, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
+    ctl_emit_check(g_pl.cf.proto->name(pl_node(node)), node, ok, hs, ttfb, why, ck);
+}
+
+static void pl_unreached(int node, int err) {
+    struct ck k;
+    tr_dial_ck(err, &k);
+    const char *t = tr_dial_strerror(err);
+    pl_checked(node, 0, -1, -1, t ? t : "no TCP answer", &k);
 }
 
 static int pl_probe(int node, char *why, size_t n) {
     int hs = -1, ttfb = -1;
     why[0] = 0;
-    int rc = g_pl.cf.proto->probe(pl_node(node), PL_TIMEOUT_S, why, n, &hs, &ttfb);
-    pl_checked(node, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1, why);
+    struct ck k;
+    int rc = ck_probe(g_pl.cf.proto->probe, pl_node(node), PL_TIMEOUT_S, why, n, &hs, &ttfb, &k);
+    pl_checked(node, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1, why, &k);
     return rc;
 }
 
@@ -584,7 +592,7 @@ static int pl_refill(int i, int own) {
             pl_note(c, 0, now);
             pthread_mutex_unlock(&g_pl.mu);
             const char *t = tr_dial_strerror(err[k]);
-            pl_checked(c, 0, -1, -1, t ? t : "no TCP answer");
+            pl_unreached(c, err[k]);
             if (!g_pl.why[0]) {
                 snprintf(g_pl.why, sizeof g_pl.why, "%s", t ? t : "no TCP answer");
                 pl_publish();
@@ -681,9 +689,10 @@ static void pl_check(int i) {
     }
     /* Two failures in a row, against a single loss on a radio link; one is enough when a stall
      * brought the check. */
+    int streak = PL_STREAK * sl->unproven;
     if (unproven)
         snprintf(why, sizeof why, "the check passes but connections do not open (%d failed connects in a row)",
-                 PL_STREAK * sl->unproven);
+                 streak);
     if (!unproven && ++sl->fails < 2 && !lost) {
         sl->due = sl->checked_at + PL_CONFIRM_S * 1000ull;
         pthread_mutex_unlock(&g_pl.mu);
@@ -712,6 +721,11 @@ static void pl_check(int i) {
             o->woke++;
         }
     pthread_mutex_unlock(&g_pl.mu);
+    if (unproven) {
+        struct ck uk;
+        ck_fill_int(&uk, CK_UNPROVEN, streak);
+        pl_checked(node, 0, -1, -1, why, &uk);
+    }
     snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
     fprintf(stderr, PL_LOG_D "node %s does not answer: %s — looking for a replacement\n",
             g_pl.cf.proto->name(pl_node(node)), why);
@@ -819,8 +833,7 @@ static void pl_fb_probe(int c) {
         char ok[1] = { 1 };
         int err[1] = { 0 };
         if (pool_reach_some(g_pl.cf.proto, nd, 1, POOL_REACH_MS, ok, err) >= 0 && !ok[0]) {
-            const char *t = tr_dial_strerror(err[0]);
-            pl_checked(c, 0, -1, -1, t ? t : "no TCP answer");
+            pl_unreached(c, err[0]);
             pthread_mutex_lock(&g_pl.mu);
             pl_note(c, 0, now);
             pthread_mutex_unlock(&g_pl.mu);

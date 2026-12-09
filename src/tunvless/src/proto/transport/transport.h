@@ -30,6 +30,7 @@
 #include "h2.h"
 #include "xhopts.h"
 #include "sockmark.h"
+#include "ckcode.h"
 
 /* Transport error codes. They share one number space with the VLESS client's codes: -35 and -36
  * are VLESS_CONN_* (client.h), so a new code must not take them. */
@@ -433,6 +434,8 @@ static inline size_t transport_used(const struct transport *t) {
 void transport_close(struct transport *t);
 
 const char *transport_strerror(int rc);
+struct vless_node;
+void transport_ck(int rc, const struct vless_node *node, struct ck *out);
 
 /* Resolve host once and use these addresses for every later connection to it, instead of a DNS
  * query per connection (trdial.c says why). Number of addresses of both families, or TR_EDNS. */
@@ -513,6 +516,7 @@ int tr_h1_last_status(void);
 
 /* The text of a dial failure code, or NULL if rc is not one. */
 const char *tr_dial_strerror(int rc);
+void tr_dial_ck(int rc, struct ck *out);
 /* Free the bytes left after the 101 (t->h1.stash). */
 void tr_h1_free(struct transport *t);
 /* Random bytes from the kernel (ws request key, frame mask). 0 or -1. */

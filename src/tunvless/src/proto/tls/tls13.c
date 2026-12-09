@@ -327,6 +327,10 @@ static __thread char g_verify_reason[96];
 
 const char *tls13_verify_reason(void) { return g_verify_reason; }
 
+static __thread int g_verify_code;
+
+int tls13_verify_code(void) { return g_verify_code; }
+
 static __thread unsigned g_server_group;
 
 unsigned tls13_server_group(void) { return g_server_group; }
@@ -590,6 +594,7 @@ static int handshake_run(struct tls13 *t, int fd,
     unsigned char cv_transcript[48];
     size_t cv_thash_n = 0;
     g_verify_reason[0] = '\0';
+    g_verify_code = 0;
 
     /* Up to 64 records: a long certificate chain arrives in several. */
     for (int guard = 0; guard < 64 && !got_finished; guard++) {
@@ -653,6 +658,7 @@ static int handshake_run(struct tls13 *t, int fd,
                  * for the user. */
                 snprintf(g_verify_reason, sizeof(g_verify_reason), "%s",
                          cert_verify_strerror(CERTV_ENOTREALITY));
+                g_verify_code = CERTV_ENOTREALITY;
                 return TLS13_ECERT;
             }
             if (want_cert && (msg == 0x0B || msg == 0x19) && cert_n != 0) {
@@ -748,6 +754,7 @@ static int handshake_run(struct tls13 *t, int fd,
                                         client_hello + 5, hello_n - 5, sh_copy, sh_copy_n);
         if (rrc != 0) {
             snprintf(g_verify_reason, sizeof(g_verify_reason), "%s", cert_verify_strerror(rrc));
+            g_verify_code = rrc;
             return TLS13_ECERT;
         }
     }
@@ -771,6 +778,7 @@ static int handshake_run(struct tls13 *t, int fd,
         if (vrc != 0) {
             snprintf(g_verify_reason, sizeof(g_verify_reason), "%s",
                      cert_verify_strerror(vrc));
+            g_verify_code = vrc;
             return TLS13_ECERT;
         }
     }
@@ -849,7 +857,11 @@ int tls13_handshake_auth(struct tls13 *t, int fd,
                          const struct tls13_auth *auth) {
     /* An empty name with the certificate check on is a caller bug, not "nothing to check": a
      * check without a name would pass any valid certificate in the world. */
-    if (auth && auth->host && !auth->host[0]) return TLS13_ECERT;
+    if (auth && auth->host && !auth->host[0]) {
+        g_verify_reason[0] = '\0';
+        g_verify_code = 0;
+        return TLS13_ECERT;
+    }
     return handshake(t, fd, client_hello, hello_n, our_priv, auth);
 }
 

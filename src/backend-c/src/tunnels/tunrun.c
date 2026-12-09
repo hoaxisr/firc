@@ -330,6 +330,8 @@ static void check_put(void *ud, const char *key)
     int n = firc_utf8_clamp(p->ev->why, (int)sizeof e->c.why - 1);
     memcpy(e->c.why, p->ev->why, (size_t)n);
     e->c.why[n] = 0;
+    snprintf(e->c.code, sizeof e->c.code, "%s", e->c.ok ? "" : p->ev->code);
+    snprintf(e->c.arg, sizeof e->c.arg, "%s", e->c.ok ? "" : p->ev->arg);
 }
 
 static void each_key(const sent_t *x, int pos, const char *name, void (*fn)(void *, const char *), void *ud)

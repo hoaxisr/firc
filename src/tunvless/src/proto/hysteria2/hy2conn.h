@@ -6,6 +6,7 @@
 #include <sys/types.h>
 
 #include "quic.h"
+#include "ckcode.h"
 
 #define HY2C_CLOSE_AUTH 100
 
@@ -57,6 +58,10 @@ int  hy2c_ready(const struct hy2c *c);
 int  hy2c_closed(const struct hy2c *c);
 int  hy2c_cc(const struct hy2c *c, uint64_t *tx_bps);
 void hy2c_stats(struct hy2c *c, struct qc_stats *st);
+int hy2c_fail_ck(const struct hy2c *c, struct ck *out);
+int hy2c_tls_code(const struct hy2c *c);
+int hy2c_by_peer(const struct hy2c *c);
+void hy2c_peer_reason(const struct hy2c *c, char *buf, size_t n);
 uint64_t hy2c_clock(const struct hy2c *c, uint64_t now_ns);
 void hy2c_wait(const struct hy2c *c, uint64_t now_ns, uint64_t ns[3]);
 uint64_t hy2c_hop_fails(const struct hy2c *c);

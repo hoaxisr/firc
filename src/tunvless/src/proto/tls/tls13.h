@@ -170,6 +170,7 @@ int tls13_handshake_auth(struct tls13 *t, int fd,
 /* Why the server failed to prove itself, as a string, after TLS13_ECERT; "" if it did not
  * fail. Per thread: several connectors handshake at once. */
 const char *tls13_verify_reason(void);
+int tls13_verify_code(void);
 
 unsigned tls13_server_group(void);
 
