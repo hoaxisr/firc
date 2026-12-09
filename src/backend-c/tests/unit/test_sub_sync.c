@@ -923,6 +923,19 @@ TEST a_fetch_error_is_the_list_state(void) {
     PASS();
 }
 
+typedef struct add_list_call {
+    firc_group_t *g;
+    const char *url;
+    firc_group_list_t *out;
+} add_list_call_t;
+
+static void add_list_fn(harness_t *h, void *arg) {
+    (void)h;
+    add_list_call_t *c = arg;
+    c->out = test_group_add_list_at(c->g, c->url);
+    if (c->out != NULL) { c->out->interval = 3600; }
+}
+
 static firc_id_t add_two_list_group(harness_t *h, const char *path0, const char *path1) {
     firc_id_t none = {{0, 0, 0, 0}};
     firc_group_t *g = make_list_group(NULL);
@@ -931,9 +944,8 @@ static firc_id_t add_two_list_group(harness_t *h, const char *path0, const char 
     g->lists[0]->interval = 3600;
     firc_id_t id = g->id;
     if (firc_app_add_group(h->app, g) != FIRC_OK) { return none; }
-    firc_group_list_t *second = test_group_add_list_at(g, url_for(path1));
-    if (second == NULL) { return none; }
-    second->interval = 3600;
+    add_list_call_t add = {.g = g, .url = url_for(path1)};
+    if (!on_loop(h, add_list_fn, &add) || add.out == NULL) { return none; }
     if (firc_app_set_list_url(h->app, id, list_at(h->app, id, 0), url_for(path0)) != FIRC_OK) { return none; }
     return id;
 }
