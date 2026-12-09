@@ -161,6 +161,46 @@ test.describe("Desync tunnels", () => {
     await expect(rows.nth(1)).toContainText("14");
   });
 
+  test("strategy memory rows fit a phone in Russian", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await page.setViewportSize({ width: 360, height: 740 });
+    const list = [
+      row("scontent-fallback.cdninstagram.com", 0, 12345, 67890, {
+        proto: "quic",
+        via: "fallback",
+        learning: true,
+      }),
+      row("i.instagram.com", 0, 2, 0, { via: "fallback", learning: true }),
+      row("test-gateway.instagram.com", 0, 4, 31),
+    ];
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: list.length })],
+    });
+    await memory(page, list);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Open menu" }).click();
+    await page.getByRole("tab", { name: "Туннели" }).click();
+    const tunnels = new TunnelsPage(page);
+    await tunnels.card("d").getByRole("button", { name: "Развернуть", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    const rows = tunnels.card("d").locator("[data-desync-row]");
+    await expect(rows).toHaveCount(3);
+    for (let i = 0; i < 3; i++) {
+      const r = rows.nth(i);
+      for (const cell of await r.locator("td").all()) {
+        const right = await cell.evaluate(
+          (el) =>
+            el.getBoundingClientRect().right <=
+            el.closest("section")!.getBoundingClientRect().right + 0.5,
+        );
+        expect(right).toBe(true);
+      }
+    }
+    await expect(rows.nth(0)).toContainText("12345");
+    await expect(rows.nth(0)).toContainText("67890");
+  });
+
   test("strategy memory folds routing groups independently and keeps the open group across polls", async ({
     page,
   }) => {

@@ -415,9 +415,13 @@
     th {
       padding: 0;
     }
+    table,
+    tbody {
+      display: block;
+    }
     tbody tr {
       display: grid;
-      grid-template-columns: 1fr auto auto;
+      grid-template-columns: auto auto minmax(0, 1fr);
       gap: 2px 14px;
       padding: 6px 14px;
     }
@@ -425,16 +429,23 @@
       padding: 0;
       white-space: normal;
     }
-    td.key {
+    td.key,
+    td[data-desync-verdict] {
       grid-column: 1 / -1;
       overflow-wrap: anywhere;
+    }
+    td.num {
+      text-align: left;
+      white-space: nowrap;
     }
     td[data-label]::before {
       content: attr(data-label) ": ";
       color: var(--text-2);
     }
     .ago {
-      grid-column: 1 / -1;
+      text-align: right;
+      white-space: nowrap;
+      color: var(--text-2);
     }
     .sec :global(.row) {
       grid-template-columns: 1fr;
