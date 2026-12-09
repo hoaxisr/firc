@@ -130,15 +130,6 @@ test.describe("Keyboard shortcut hints", () => {
     await expect(searchKeys(page)).toBeHidden();
   });
 
-  // Catches a picker footer that lost the Shift Enter line.
-  test("the picker footer names Shift Enter", async ({ page }) => {
-    await page.locator(".group .iface-select [data-select-trigger]").first().click();
-    const keys = page.locator("[data-select-content] .iface-keys");
-    await expect(keys).toBeVisible();
-    await expect(caps(keys)).toHaveText(["Shift", "Enter"]);
-    await expect(keys).toContainText("add or remove a backup");
-  });
-
   // Catches an import button whose tooltip does not name Ctrl Enter.
   test("the import rules button shows Ctrl Enter", async ({ page }) => {
     await page.locator('[data-value="Import Rule List"] button').click();
@@ -153,9 +144,7 @@ test.describe("Keyboard shortcut hints on a phone", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
 
   // Catches hints for a keyboard a touch-only device does not have.
-  test("the header button, the search key-caps and the picker line are hidden", async ({
-    page,
-  }) => {
+  test("the header button and the search key-caps are hidden", async ({ page }) => {
     await setup(page);
     const button = page.locator(".keys button");
     await expect(button).toHaveCount(1);
@@ -164,11 +153,6 @@ test.describe("Keyboard shortcut hints on a phone", () => {
     await expect(page.locator(".search-input")).toBeFocused();
     await expect(searchKeys(page)).toHaveCount(1);
     await expect(searchKeys(page)).toBeHidden();
-    await page.locator(".group .iface-select [data-select-trigger]").first().tap();
-    await expect(page.locator("[data-select-content] .iface-footer")).toBeVisible();
-    const keys = page.locator("[data-select-content] .iface-keys");
-    await expect(keys).toHaveCount(1);
-    await expect(keys).toBeHidden();
   });
 });
 

@@ -41,7 +41,7 @@ test.describe("Select list placement", () => {
     expect(itemBox!.y).toBeGreaterThan(cardBox!.y + cardBox!.height);
 
     await clickAtCentre(page, item);
-    await expect(trigger).toContainText("wg2");
+    await expect(page.locator('[data-circle="wg2"]')).toHaveText("2");
   });
 
   test("a select inside the group dialog is clickable above the overlay", async ({ page }) => {

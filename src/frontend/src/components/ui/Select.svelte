@@ -23,6 +23,7 @@
     missing?: boolean;
     remove?: { label: string; run: () => void };
     toggle?: () => void;
+    stay?: () => void;
     expanded?: boolean;
   };
   type Props = {
@@ -30,7 +31,6 @@
     selected?: string;
     shown?: string;
     onValueChange?: (v: string) => void;
-    onItemPointerUp?: (v: string) => void;
     ariaLabel?: string;
     describedby?: string;
     disabled?: boolean;
@@ -48,7 +48,6 @@
     selected = $bindable<string>(),
     shown,
     onValueChange,
-    onItemPointerUp,
     ariaLabel = "Select",
     describedby,
     disabled = false,
@@ -66,11 +65,12 @@
       const trigger = (e.currentTarget as HTMLElement).querySelector("[data-select-trigger]");
       const id = trigger?.getAttribute("aria-activedescendant");
       const value = id ? document.getElementById(id)?.dataset.value : undefined;
-      const option = options.find((o) => o.value === value && o.toggle);
-      if (option?.toggle) {
+      const option = options.find((o) => o.value === value && (o.toggle || o.stay));
+      const run = option?.toggle ?? option?.stay;
+      if (run) {
         e.preventDefault();
         e.stopPropagation();
-        option.toggle();
+        run();
         return;
       }
     }
@@ -185,12 +185,11 @@
               disabled={option.disabled}
               class={option.separator ? "select-separated" : undefined}
               onpointerup={(e: PointerEvent) => {
-                if (option.toggle) {
+                const run = option.toggle ?? option.stay;
+                if (run) {
                   e.preventDefault();
-                  option.toggle();
-                  return;
+                  run();
                 }
-                onItemPointerUp?.(option.value);
               }}
               {...option.ariaDescription ? { "aria-description": option.ariaDescription } : {}}
               {...option.toggle ? { "aria-expanded": Boolean(option.expanded) } : {}}

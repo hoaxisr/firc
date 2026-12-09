@@ -91,7 +91,8 @@ test("a group on a tunnel sees the tunnels, Block and a folded rest", async ({ p
   await expect(page.locator('[data-select-item][data-value="ppp0"]')).toContainText("провайдер");
   await expect(page.locator('[data-select-item][data-value="br0"]')).not.toContainText("провайдер");
   await page.locator('[data-select-item][data-value="br0"]').click();
-  await expect(trigger.locator(".selected-value")).toHaveText("Home network");
+  await expect(page.locator('[data-circle="br0"]')).toHaveText("2");
+  await expect(page.locator("[data-select-content]")).toBeVisible();
 });
 
 // Catches either hint missing or swapped, Block by DNS above the blackhole, or the hint repeated in the closed picker.
@@ -119,7 +120,7 @@ test("Block and Block by DNS each say what they do", async ({ page }) => {
 });
 
 // Catches the fold unreachable or unopenable from the keyboard, Enter on it choosing it, or a row under it out of reach.
-test("the keyboard opens the fold and picks a row under it", async ({ page }) => {
+test("the keyboard opens the fold and adds a row under it", async ({ page }) => {
   await setup(page, [group("0a000001", "YouTube", "nwg0")]);
   const trigger = page.locator(".group .iface-select [data-select-trigger]").first();
   await trigger.focus();
@@ -141,8 +142,8 @@ test("the keyboard opens the fold and picks a row under it", async ({ page }) =>
     "",
   );
   await page.keyboard.press("Enter");
-  await expect(page.locator("[data-select-content]")).toHaveCount(0);
-  await expect(trigger.locator(".selected-value")).toHaveText("Broadband");
+  await expect(page.locator('[data-circle="ppp0"]')).toHaveText("2");
+  await expect(page.locator("[data-select-content]")).toBeVisible();
 });
 
 // Catches the rest folded away while the group's own interface is in it.

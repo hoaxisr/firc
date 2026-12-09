@@ -424,6 +424,11 @@ test.describe("Group bulk actions", () => {
       /WireGuard Interface\s*wg0/,
     ]);
     await menu.getByRole("menuitem", { name: /nwg1/ }).click();
+    await expect(menu.locator('[data-circle="nwg1"]')).toHaveText("2");
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: /wg0/ }).filter({ hasNotText: "nwg" }).click();
+    await expect(menu.locator('[data-circle="nwg1"]')).toHaveText("1");
+    await page.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);
 
     const shown = await page
@@ -510,7 +515,9 @@ test.describe("Group bulk actions", () => {
   });
 
   // Catches circles numbered from one group's chain when the selected chains differ.
-  test("with different chains the circles start empty", async ({ page }) => {
+  test("with different chains the circles start empty and a row click starts the chain", async ({
+    page,
+  }) => {
     const daemon = await setup(page, { Insta: { interface: ["nwg0", "wg0"] } });
     await numberOf(page, "Speedtest").click();
     await numberOf(page, "Insta").click();
@@ -519,8 +526,9 @@ test.describe("Group bulk actions", () => {
     const menu = page.getByRole("menu");
     await expect(menu.getByText("The groups have different interfaces")).toBeVisible();
     await expect(menu.locator("[data-circle]")).toHaveText(["", "", ""]);
-    await menu.locator('[data-circle="nwg1"]').click();
+    await menu.getByRole("menuitem", { name: /nwg1/ }).click();
     await expect(menu.locator('[data-circle="nwg1"]')).toHaveText("1");
+    await expect(menu).toBeVisible();
     await page.keyboard.press("Escape");
 
     await page.locator("#save-changes").click();
@@ -530,8 +538,8 @@ test.describe("Group bulk actions", () => {
     expect(sent.Insta).toBe("nwg1");
   });
 
-  // Catches Shift+Enter selecting the row and closing the menu instead of adding a backup.
-  test("Shift+Enter adds the highlighted interface as a backup", async ({ page }) => {
+  // Catches Enter selecting the row alone and closing the menu instead of adding a backup.
+  test("Enter adds the highlighted interface as a backup", async ({ page }) => {
     const daemon = await setup(page);
     await numberOf(page, "Speedtest").click();
     await numberOf(page, "Insta").click();
@@ -541,7 +549,7 @@ test.describe("Group bulk actions", () => {
     await page.keyboard.press("ArrowDown");
     await expect(menu.getByRole("menuitem", { name: /nwg0/ })).toBeFocused();
     await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Enter");
     await expect(menu).toBeVisible();
     await expect(menu.locator('[data-circle="nwg1"]')).toHaveText("2");
     await page.keyboard.press("Escape");
@@ -553,11 +561,9 @@ test.describe("Group bulk actions", () => {
     expect(sent.Insta).toEqual(["wg0", "nwg1"]);
   });
 
-  // Catches Shift+Enter on a Block row selecting it and closing the menu, or a circle on a Block row.
-  test("Shift+Enter on Block by DNS does nothing and the Block rows have no circle", async ({
-    page,
-  }) => {
-    await setup(page);
+  // Catches a circle on a Block row, or Block by DNS added to the chain instead of replacing it.
+  test("Block by DNS replaces the chain and the Block rows have no circle", async ({ page }) => {
+    const daemon = await setup(page);
     await page.route("**/system/interfaces", (route) =>
       route.fulfill({
         json: {
@@ -581,15 +587,36 @@ test.describe("Group bulk actions", () => {
     ).toHaveCount(0);
     const dns = menu.getByRole("menuitem", { name: "Block by DNS" });
     await expect(dns.locator("[data-circle]")).toHaveCount(0);
-    await dns.hover();
-    await expect(dns).toBeFocused();
-    await page.keyboard.press("Shift+Enter");
-    await expect(menu).toBeVisible();
-    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
+    await dns.click();
+    await expect(menu).toHaveCount(0);
+    await page.locator("#save-changes").click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    const sent = Object.fromEntries(daemon.puts[0].groups.map((g: any) => [g.name, g.interface]));
+    expect(sent.Speedtest).toBe("block");
+    expect(sent.Insta).toBe("block");
   });
 
-  // Catches Shift+Enter on a row that cannot join a full chain replacing the chain and closing the menu.
-  test("Shift+Enter on a fifth interface leaves a full chain alone", async ({ page }) => {
+  // Catches an interface click joining a Block chain instead of replacing it.
+  test("an interface click over Block groups picks it alone and closes", async ({ page }) => {
+    const daemon = await setup(page, {
+      Speedtest: { interface: "blackhole" },
+      Insta: { interface: "blackhole" },
+    });
+    await numberOf(page, "Speedtest").click();
+    await numberOf(page, "Insta").click();
+    await bar(page).getByRole("button", { name: "Interface" }).click();
+    const menu = page.getByRole("menu");
+    await menu.getByRole("menuitem", { name: /nwg1/ }).click();
+    await expect(menu).toHaveCount(0);
+    await page.locator("#save-changes").click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    const sent = Object.fromEntries(daemon.puts[0].groups.map((g: any) => [g.name, g.interface]));
+    expect(sent.Speedtest).toBe("nwg1");
+    expect(sent.Insta).toBe("nwg1");
+  });
+
+  // Catches a row that cannot join a full chain replacing the chain and closing the menu.
+  test("a fifth interface leaves a full chain alone by Enter and by click", async ({ page }) => {
     const chain = ["wg0", "nwg1", "nwg0", "nwg2"];
     await setup(page, { Speedtest: { interface: chain }, Insta: { interface: chain } });
     await page.route("**/system/interfaces", (route) =>
@@ -616,7 +643,9 @@ test.describe("Group bulk actions", () => {
     await expect(fifth.locator("[data-circle]")).toHaveCount(0);
     await fifth.hover();
     await expect(fifth).toBeFocused();
-    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Enter");
+    await expect(menu).toBeVisible();
+    await fifth.click();
     await expect(menu).toBeVisible();
     await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
   });

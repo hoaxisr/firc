@@ -110,7 +110,7 @@ test.describe("The interface picker in the card", () => {
     await expect(circle(page, "nwg2")).toHaveCSS("border-top-color", "rgb(106, 109, 133)");
   });
 
-  test("a plain group offers a circle on every row but blackhole, and a row click picks it", async ({
+  test("a plain group offers a circle on every row but blackhole, and a row click adds it", async ({
     page,
   }) => {
     const daemon = await setup(page, [plain()]);
@@ -123,11 +123,71 @@ test.describe("The interface picker in the card", () => {
     await expect(circle(page, "wg0")).toHaveText("1");
     await expect(circle(page, "nwg0")).toHaveText("");
     await expect(footer(page)).toHaveText("1 — first, 2–4 — backups in order");
+    await expect(content(page).locator(".iface-keys")).toHaveCount(0);
+    await row(page, "nwg0").locator(".option-label").click();
+    await expect(circle(page, "nwg0")).toHaveText("2");
+    await expect(content(page)).toBeVisible();
+    await row(page, "nwg2").locator(".option-label").click();
+    await expect(circle(page, "nwg2")).toHaveText("3");
+    await row(page, "nwg0").locator(".option-label").click();
+    await expect(circle(page, "nwg0")).toHaveText("");
+    await expect(circle(page, "nwg2")).toHaveText("2");
+    await page.keyboard.press("Escape");
+    await expect(closedValue(page)).toHaveText("WireGuard Interface");
+    expect(await save(page, daemon, 1)).toEqual(["wg0", "nwg2"]);
+    expect(daemon.moveUps).toEqual([]);
+  });
+
+  test("a row click on the only entry keeps it and the picker open", async ({ page }) => {
+    const daemon = await setup(page, [plain()]);
+    await openPicker(page);
+    await row(page, "wg0").locator(".option-label").click();
+    await expect(circle(page, "wg0")).toHaveText("1");
+    await expect(content(page)).toBeVisible();
+    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
+    expect(daemon.puts).toEqual([]);
+  });
+
+  test("a row click on a free row of a full list changes nothing", async ({ page }) => {
+    await setup(page, [listed({ interface: ["wg0", "nwg0", "nwg3", "nwg1"], active: "wg0" })]);
+    await openPicker(page);
+    await row(page, "nwg2").locator(".option-label").click();
+    await expect(content(page)).toBeVisible();
+    await expect(circle(page, "nwg1")).toHaveText("4");
+    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
+  });
+
+  test("Block replaces a list and closes the picker", async ({ page }) => {
+    const daemon = await setup(page, [listed()]);
+    await openPicker(page);
+    await row(page, "blackhole").locator(".option-label").click();
+    await expect(content(page)).toBeHidden();
+    expect(await save(page, daemon, 1)).toBe("blackhole");
+  });
+
+  test("a row click in a blackhole group picks the interface alone and closes", async ({
+    page,
+  }) => {
+    const daemon = await setup(page, [plain({ interface: "blackhole" })]);
+    await openPicker(page);
     await row(page, "nwg0").locator(".option-label").click();
     await expect(content(page)).toBeHidden();
-    await expect(closedValue(page)).toHaveText("nwg0");
     expect(await save(page, daemon, 1)).toBe("nwg0");
-    expect(daemon.moveUps).toEqual([]);
+  });
+
+  test("the daemon's active entry is tagged in a saved list", async ({ page }) => {
+    await setup(page, [listed()], "ru");
+    await openPicker(page);
+    await expect(row(page, "nwg0").locator(".option-tag")).toHaveText("активен");
+    await expect(row(page, "wg0").locator(".option-tag")).toHaveCount(0);
+    await row(page, "nwg3").locator(".option-label").click();
+    await expect(row(page, "nwg0").locator(".option-tag")).toHaveCount(0);
+  });
+
+  test("a single interface carries no active tag", async ({ page }) => {
+    await setup(page, [plain({ active: "wg0" })]);
+    await openPicker(page);
+    await expect(content(page).locator(".option-tag")).toHaveCount(0);
   });
 
   test("a circle adds a backup without closing, and a second click leaves the group clean", async ({
@@ -188,6 +248,8 @@ test.describe("The interface picker in the card", () => {
     await expect(row(page, "nwg0")).toHaveAttribute("aria-selected", "true");
     await expect(row(page, "nwg0")).toHaveAttribute("data-highlighted", "");
     await page.keyboard.press("Enter");
+    await expect(content(page)).toBeVisible();
+    await page.keyboard.press("Escape");
     await expect(content(page)).toBeHidden();
     await expect(closedValue(page)).toHaveText("nwg0");
     await expect(page.locator(".group .live-status")).toHaveAttribute("data-kind", "live");
@@ -195,25 +257,23 @@ test.describe("The interface picker in the card", () => {
     expect(daemon.puts).toEqual([]);
   });
 
-  test("a list group's picker opened by keyboard keeps its list on Enter", async ({ page }) => {
+  test("Enter on a list's highlighted entry removes it and keeps the picker open", async ({
+    page,
+  }) => {
     const daemon = await setup(page, [listed()]);
     await picker(page).locator("[data-select-trigger]").focus();
     await page.keyboard.press("Enter");
     await expect(content(page)).toBeVisible();
-    await expect(row(page, "wg0")).toHaveAttribute("aria-selected", "true");
     await expect(row(page, "wg0")).toHaveAttribute("data-highlighted", "");
     await page.keyboard.press("Enter");
-    await expect(content(page)).toBeHidden();
-    await expect(page.locator(".group .live-status")).toHaveAttribute("data-kind", "live");
-    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
-    await openPicker(page);
-    await expect(circle(page, "nwg0")).toHaveText("2");
-    expect(daemon.puts).toEqual([]);
+    await expect(content(page)).toBeVisible();
+    await expect(circle(page, "wg0")).toHaveText("");
+    await expect(circle(page, "nwg0")).toHaveText("1");
+    await page.keyboard.press("Escape");
+    expect(await save(page, daemon, 1)).toBe("nwg0");
   });
 
-  test("Shift+Enter acts on its own picker, not on another one's highlighted row", async ({
-    page,
-  }) => {
+  test("Enter acts on its own picker, not on another one's highlighted row", async ({ page }) => {
     await setup(page, [plain(), plain({ id: "0a000013", name: "Other", interface: "nwg3" })]);
     await page.evaluate(() => {
       const stray = document.createElement("div");
@@ -224,7 +284,7 @@ test.describe("The interface picker in the card", () => {
     await picker(page).locator("[data-select-trigger]").click();
     await row(page, "nwg0").hover();
     await expect(row(page, "nwg0")).toHaveAttribute("data-highlighted", "");
-    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Enter");
     await expect(circle(page, "nwg0")).toHaveText("2");
     await expect(circle(page, "nwg1")).toHaveText("");
   });
@@ -310,14 +370,14 @@ test.describe("The interface picker in the card", () => {
     await expect(row(page, "nwg3").locator(".iface-dot")).toHaveAttribute("data-state", "unknown");
   });
 
-  test("a row click on a list's first entry collapses the list to it", async ({ page }) => {
+  test("a row click on a list's first entry removes it", async ({ page }) => {
     const daemon = await setup(page, [listed()]);
     await openPicker(page);
-    await expect(row(page, "wg0").locator(".option-check svg")).toHaveCount(1);
-    await expect(row(page, "nwg0").locator(".option-check svg")).toHaveCount(0);
     await row(page, "wg0").locator(".option-label").click();
-    await expect(content(page)).toBeHidden();
-    expect(await save(page, daemon, 1)).toBe("wg0");
+    await expect(content(page)).toBeVisible();
+    await expect(circle(page, "nwg0")).toHaveText("1");
+    await page.keyboard.press("Escape");
+    expect(await save(page, daemon, 1)).toBe("nwg0");
     expect(daemon.moveUps).toEqual([]);
   });
 
@@ -360,7 +420,7 @@ test.describe("The interface picker in the card", () => {
 
   // Catches an entry the router lacks drawn like a present one, or a present one struck through.
   test("an entry the router lacks is struck through", async ({ page }) => {
-    await setup(page, [listed({ interface: ["nwg0", "gone0"] })]);
+    await setup(page, [listed({ interface: ["nwg0", "gone0"], active: undefined })]);
     await openPicker(page);
     await expect(row(page, "gone0").locator(".option-label")).toHaveClass(/gone/);
     await expect(row(page, "nwg0").locator(".option-label")).not.toHaveClass(/gone/);
@@ -409,21 +469,19 @@ test.describe("The interface picker in the card", () => {
     await expect(row(page, "gone0").locator(".option-remove")).toHaveCount(0);
   });
 
-  test("Shift+Enter toggles the highlighted row's circle and keeps the picker open", async ({
-    page,
-  }) => {
+  test("Enter toggles the highlighted row and keeps the picker open", async ({ page }) => {
     await setup(page, [plain()]);
     await openPicker(page);
     await expect(row(page, "nwg0")).toHaveAttribute(
       "aria-description",
-      "Shift+Enter — add as a backup or remove",
+      "Enter — add to the list or remove",
     );
     await row(page, "nwg0").hover();
     await expect(row(page, "nwg0")).toHaveAttribute("data-highlighted", "");
-    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Enter");
     await expect(circle(page, "nwg0")).toHaveText("2");
     await expect(content(page)).toBeVisible();
-    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Enter");
     await expect(circle(page, "nwg0")).toHaveText("");
     await expect(content(page)).toBeVisible();
   });
@@ -464,12 +522,22 @@ test.describe("The interface picker by touch", () => {
     expect(await save(page, daemon, 1)).toBe("nwg0");
   });
 
-  test("a tap on a list's first entry collapses the list to it", async ({ page }) => {
+  test("a tap on a list's first entry removes it and keeps the picker open", async ({ page }) => {
     const daemon = await setup(page, [listed()]);
     await openPicker(page);
     await row(page, "wg0").locator(".option-label").tap();
-    await expect(content(page)).toBeHidden();
-    expect(await save(page, daemon, 1)).toBe("wg0");
+    await expect(content(page)).toBeVisible();
+    await expect(circle(page, "nwg0")).toHaveText("1");
+    await page.keyboard.press("Escape");
+    expect(await save(page, daemon, 1)).toBe("nwg0");
+  });
+
+  test("a tapped row adds it to the list", async ({ page }) => {
+    await setup(page, [plain()]);
+    await openPicker(page);
+    await row(page, "nwg0").locator(".option-label").tap();
+    await expect(circle(page, "nwg0")).toHaveText("2");
+    await expect(content(page)).toBeVisible();
   });
 });
 
