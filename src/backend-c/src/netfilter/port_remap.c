@@ -189,7 +189,7 @@ static firc_err_t capture_skip(firc_port_remap_t *p, firc_ipt_t *ipt, const char
 static unsigned mask_bits(const uint8_t *mask, size_t len) {
     unsigned bits = 0;
     for (size_t i = 0; i < len; i++) {
-        for (unsigned b = 0; b < 8; b++) { bits += (mask[i] >> b) & 1u; }
+        for (unsigned b = 0; b < 8; b++) { bits += ((unsigned)mask[i] >> b) & 1u; }
     }
     return bits;
 }
