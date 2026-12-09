@@ -13,13 +13,18 @@ const ROWS = [
 const desyncTunnel = (id: string, device: string, extra: Record<string, unknown> = {}) =>
   tunnel(id, device, { desync: true, ...extra });
 
-type Memory = { rows: Record<string, unknown>[]; gets: number; clears: number };
+type Memory = {
+  rows: Record<string, unknown>[];
+  groups?: { id: string; name: string; keys: string[] }[];
+  gets: number;
+  clears: number;
+};
 
 async function memory(page: Page, rows: Record<string, unknown>[] = ROWS): Promise<Memory> {
   const seen: Memory = { rows, gets: 0, clears: 0 };
   await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
     seen.gets++;
-    return route.fulfill({ json: { keys: seen.rows } });
+    return route.fulfill({ json: { keys: seen.rows, groups: seen.groups } });
   });
   await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
     seen.clears++;
@@ -154,6 +159,64 @@ test.describe("Desync tunnels", () => {
     await expect(rows.nth(1).locator("[data-desync-quic]")).toHaveCount(0);
     await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveText("Golden #7");
     await expect(rows.nth(1)).toContainText("14");
+  });
+
+  test("strategy memory folds routing groups independently and keeps the open group across polls", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 3 })],
+    });
+    const seen = await memory(page, [
+      row("youtube.com", 7, 14, 1),
+      row("discord.com", 0, 0, 25, { via: "fallback", learning: true }),
+      row("old.example", 2, 1, 0),
+    ]);
+    seen.groups = [
+      { id: "000000a1", name: "YouTube", keys: ["youtube.com"] },
+      { id: "000000a2", name: "Discord", keys: ["discord.com"] },
+    ];
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const first = card.locator('[data-desync-group="000000a1"]');
+    const second = card.locator('[data-desync-group="000000a2"]');
+    const other = card.locator('[data-desync-group=""]');
+    await expect(first.locator(".group-toggle")).toContainText("YouTube");
+    await expect(second.locator(".group-toggle")).toContainText("Discord");
+    await expect(card.locator("[data-desync-row]")).toHaveCount(0);
+    await first.locator(".group-toggle").click();
+    await expect(first.locator("[data-desync-verdict]")).toHaveText("Golden #7");
+    await second.locator(".group-toggle").click();
+    await expect(second.locator("[data-desync-verdict]")).toHaveText("learning, via fallback");
+    await first.locator(".group-toggle").click();
+    await expect(first.locator("[data-desync-row]")).toHaveCount(0);
+    seen.rows[1] = row("discord.com", 4, 1, 0);
+    await expect(second.locator("[data-desync-verdict]")).toHaveText("Golden #4");
+    await expect(first.locator(".group-toggle")).toHaveAttribute("aria-expanded", "false");
+    await other.locator(".group-toggle").click();
+    await expect(other.locator("[data-desync-row]")).toContainText("old.example");
+  });
+
+  test("strategy memory sorts by a column and flips on a second click", async ({ page }) => {
+    const rows = await openRows(page, [
+      row("b.example", 7, 5, 0),
+      row("c.example", 2, 9, 1),
+      row("a.example", 3, 1, 4),
+    ]);
+    const memorySection = page.locator("[data-desync-memory]");
+    const worked = memorySection.getByRole("button", { name: "Worked", exact: true });
+    const keys = () =>
+      rows.evaluateAll((els) => els.map((el) => el.getAttribute("data-desync-row")));
+    expect(await keys()).toEqual(["b.example", "c.example", "a.example"]);
+    await worked.click();
+    await expect.poll(keys).toEqual(["a.example", "b.example", "c.example"]);
+    await expect(memorySection.locator("th[aria-sort]")).toHaveAttribute("aria-sort", "ascending");
+    await worked.click();
+    await expect.poll(keys).toEqual(["c.example", "b.example", "a.example"]);
+    await expect(memorySection.locator("th[aria-sort]")).toHaveAttribute("aria-sort", "descending");
+    await memorySection.getByRole("button", { name: "Name", exact: true }).click();
+    await expect.poll(keys).toEqual(["a.example", "b.example", "c.example"]);
   });
 
   test("closed row says via TCP", async ({ page }) => {

@@ -1302,6 +1302,53 @@ static bool put_via(cJSON *e, const firc_dsy_entry_t *row)
            cJSON_AddNumberToObject(e, "retryAt", (double)row->retry_at) != NULL;
 }
 
+static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const firc_dsy_entry_t *rows, size_t n)
+{
+    cJSON *a = cJSON_CreateArray();
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(ctx->app);
+    for (size_t i = 0; a != NULL && snap != NULL && i < snap->n_groups; i++) {
+        const firc_group_snapshot_t *gs = snap->groups[i];
+        firc_ruleset_t *rs = firc_app_find_group_by_id(ctx->app, gs->id);
+        const firc_group_t *g = rs != NULL ? firc_ruleset_group(rs) : NULL;
+        if (g == NULL || !g->enable || !firc_group_has_iface(g, device)) {
+            continue;
+        }
+        char id[FIRC_ID_STR_LEN];
+        firc_id_format(g->id, id);
+        cJSON *o = cJSON_CreateObject();
+        cJSON *keys = cJSON_CreateArray();
+        bool ok = o != NULL && keys != NULL && cJSON_AddStringToObject(o, "id", id) != NULL &&
+                  cJSON_AddStringToObject(o, "name", g->name != NULL ? g->name : "") != NULL;
+        for (size_t j = 0; ok && j < n; j++) {
+            bool seen = false;
+            for (size_t k = 0; k < j; k++) {
+                if (strcmp(rows[j].key, rows[k].key) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen && firc_matcher_match(gs->matcher, rows[j].key)) {
+                cJSON *s = cJSON_CreateString(rows[j].key);
+                ok = s != NULL && cJSON_AddItemToArray(keys, s);
+                if (!ok) {
+                    cJSON_Delete(s);
+                }
+            }
+        }
+        if (ok) {
+            ok = put_item(o, "keys", keys);
+            keys = NULL;
+        }
+        cJSON_Delete(keys);
+        if (!ok || !cJSON_AddItemToArray(a, o)) {
+            cJSON_Delete(o);
+            cJSON_Delete(a);
+            return NULL;
+        }
+    }
+    return a;
+}
+
 static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -1333,6 +1380,16 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
         a = NULL;
     }
     cJSON_Delete(a);
+    if (ok) {
+        cJSON *groups = desync_groups(ctx, t->device, rows, n);
+        if (groups == NULL) {
+            ok = false;
+        } else if (cJSON_GetArraySize(groups) > 0) {
+            ok = put_item(o, "groups", groups);
+        } else {
+            cJSON_Delete(groups);
+        }
+    }
     if (!ok) {
         cJSON_Delete(o);
         firc_http_res_write_error(res, 500, "out of memory");

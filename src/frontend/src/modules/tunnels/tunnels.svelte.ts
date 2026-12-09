@@ -3,6 +3,7 @@ import { t } from "../../data/locale.svelte";
 import { settings } from "../settings/settings.svelte";
 
 import type {
+  DesyncGroup,
   DesyncKey,
   Tunnel,
   TunnelHeader,
@@ -47,6 +48,7 @@ export class TunnelsStore {
   polling = $state(false);
   nodeRows = $state<Record<string, TunnelPreviewRow[]>>({});
   desyncRows = $state<Record<string, DesyncKey[]>>({});
+  desyncGroups = $state<Record<string, DesyncGroup[]>>({});
   desyncStale = $state<Record<string, boolean>>({});
 
   #desyncBusy = new Map<string, symbol>();
@@ -198,17 +200,19 @@ export class TunnelsStore {
     const token = Symbol(id);
     this.#desyncBusy.set(id, token);
     try {
-      const answer = await fetcher.get<{ keys?: DesyncKey[] }>(
+      const answer = await fetcher.get<{ keys?: DesyncKey[]; groups?: DesyncGroup[] }>(
         `/tunnels/${encodeURIComponent(id)}/desync`,
         { quiet: true, signal: AbortSignal.timeout(STATE_TIMEOUT_MS) },
       );
       if (this.#desyncBusy.get(id) !== token) return;
       this.desyncRows[id] = answer?.keys ?? [];
+      this.desyncGroups[id] = answer?.groups ?? [];
       this.desyncStale[id] = false;
     } catch (error) {
       if (this.#desyncBusy.get(id) !== token) return;
       if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
         this.desyncRows[id] = [];
+        this.desyncGroups[id] = [];
       }
       this.desyncStale[id] = true;
       console.error(
@@ -246,6 +250,7 @@ export class TunnelsStore {
       return false;
     }
     this.desyncRows[id] = [];
+    this.desyncGroups[id] = (this.desyncGroups[id] ?? []).map((group) => ({ ...group, keys: [] }));
     return true;
   }
 

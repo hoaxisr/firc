@@ -62,6 +62,7 @@ typedef struct {
     firc_tunsubs_t *subs;
     firc_config_t cfg;
     firc_app_t *app;
+    firc_dns_pipeline_t *pipeline;
     firc_tunnels_ctx_t ctx;
     firc_auth_ctx_t auth;
     char dir[64];
@@ -83,6 +84,7 @@ typedef struct {
 
 static hx_t *g_hx;
 static const char *g_wan_name;
+static bool g_with_pipeline;
 
 static const char *state_dir(void *ud)
 {
@@ -248,7 +250,10 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     free(h->cfg.app.link[0]);
     h->cfg.app.link[0] = strdup("lo");
     firc_strset(&h->cfg.app.speedtest.host, "192.0.2.10");
-    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop};
+    if (g_with_pipeline) {
+        h->pipeline = firc_dns_pipeline_create();
+    }
+    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline};
     h->app = firc_app_create(&deps);
     if (h->app == NULL) {
         return NULL;
@@ -304,6 +309,9 @@ static void hx_stop(hx_t *h)
     firc_httpd_destroy(h->sub_http);
     firc_loop_destroy(h->sub_loop);
     firc_app_destroy(h->app);
+    if (h->pipeline != NULL) {
+        firc_dns_pipeline_destroy(h->pipeline);
+    }
     firc_config_clear(&h->cfg);
     firc_loop_destroy(h->loop);
     firc_rtnl_close(h->rtnl);
@@ -328,6 +336,7 @@ static void teardown(void *ud)
     (void)ud;
     hx_stop(g_hx);
     g_wan_name = NULL;
+    g_with_pipeline = false;
     unsetenv("FAKE_AFTER");
     unsetenv("FAKE_STDIN_DIR");
     g_sub_body = SUB_BODY;
@@ -1734,6 +1743,58 @@ TEST desync_snapshot_200(void)
     PASS();
 }
 
+static void add_desync_group(hx_t *h, const char *id, const char *name, const char *iface,
+                             const char *pattern, const char *type, bool enable)
+{
+    firc_group_t *g = firc_group_new();
+    (void)firc_id_parse(id, &g->id);
+    g->enable = enable;
+    (void)firc_strset(&g->name, name);
+    (void)firc_strset(&g->iface, iface);
+    if (strcmp(type, "wildcard") == 0) {
+        firc_group_list_t *l = firc_group_list_new();
+        l->id = test_random_id();
+        (void)firc_strset(&l->url, "https://example.invalid/list");
+        l->last_update = (uint32_t)time(NULL);
+        (void)firc_sub_rules_push(&l->rules, pattern, type, true, test_random_id());
+        (void)firc_group_add_list(g, l);
+    } else {
+        firc_rule_t *r = firc_rule_new();
+        r->id = test_random_id();
+        r->enable = true;
+        (void)firc_strset(&r->type, type);
+        (void)firc_strset(&r->rule, pattern);
+        (void)firc_group_add_rule(g, r);
+    }
+    (void)firc_app_add_group(h->app, g);
+}
+
+static void desync_group_rules(hx_t *h)
+{
+    add_desync_group(h, "000000a1", "First", "tunvless0", "one.example", "domain", true);
+    add_desync_group(h, "000000a2", "Second", "tunvless0", "*.example", "wildcard", true);
+    add_desync_group(h, "000000a3", "Disabled", "tunvless0", "one.example", "domain", false);
+    add_desync_group(h, "000000a4", "Other tunnel", "tunvless1", "two.example", "domain", true);
+}
+
+TEST desync_snapshot_groups(void)
+{
+    g_with_pipeline = true;
+    start_live_desync();
+    hx_t *h = hx_start(DSY_LIVE, 0);
+    ASSERT(h != NULL);
+    on_loop(h, desync_group_rules);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(at(ans, "groups"),
+                     "[{\"id\":\"000000a1\",\"name\":\"First\",\"keys\":[\"one.example\"]},"
+                     "{\"id\":\"000000a2\",\"name\":\"Second\",\"keys\":[\"two.example\",\"one.example\"]}]"));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
 TEST snapshot_carries_proto_and_closed(void)
 {
     long fresh = (long)time(NULL) - 60;
@@ -2967,6 +3028,7 @@ SUITE(tunnels_api)
     RUN_TEST(refresh_on_desync_409);
     RUN_TEST(preview_on_desync_409);
     RUN_TEST(desync_snapshot_200);
+    RUN_TEST(desync_snapshot_groups);
     RUN_TEST(snapshot_carries_proto_and_closed);
     RUN_TEST(desync_snapshot_reports_via_rows);
     RUN_TEST(state_reports_fallback_target_and_up);

@@ -2,7 +2,7 @@ import assert from "node:assert";
 import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
-import { rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
+import { groupedRows, rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
 import { fallbackOptions, uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
@@ -91,6 +91,34 @@ describe("desync tunnel data", () => {
     for (const key of ["none", "Golden #{n}", "QUIC #{n}", "did not open", "closed, via TCP"]) {
       assert.ok((ru as Record<string, string>)[key], key);
     }
+  });
+
+  it("groups remembered names including both protocols and unmatched names", () => {
+    const row = (key: string, proto: "tcp" | "quic" = "tcp") => ({
+      key,
+      proto,
+      id: 0,
+      wins: 0,
+      losses: 0,
+      at: 1,
+      closed: false,
+    });
+    const a = row("a.example");
+    const aq = row("a.example", "quic");
+    const b = row("b.example");
+    const other = row("old.example");
+    const groups = groupedRows(
+      [
+        { id: "1", name: "First", keys: [a.key] },
+        { id: "2", name: "Second", keys: [a.key, b.key] },
+        { id: "3", name: "Empty", keys: [] },
+      ],
+      [a, aq, b, other],
+    );
+    assert.deepStrictEqual(
+      groups.map((group) => group.rows),
+      [[a, aq], [a, aq, b], [], [other]],
+    );
   });
 
   it("normalizeTunnel keeps desync and defaults it to false", () => {

@@ -116,6 +116,7 @@ bool firc_app_is_running(const firc_app_t *app);
  * a failed enable is logged and left out; only a failed view publish returns an error */
 firc_err_t firc_app_start_groups(firc_app_t *app, const firc_tunnels_t *ts);
 
+const firc_ruleset_snapshot_t *firc_app_dns_snapshot(const firc_app_t *app);
 size_t firc_app_user_group_count(const firc_app_t *app);
 firc_ruleset_t *firc_app_user_group_at(const firc_app_t *app, size_t idx);
 firc_ruleset_t *firc_app_find_group_by_id(const firc_app_t *app, firc_id_t id); /* linear search; NULL if not found */
