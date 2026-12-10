@@ -46,6 +46,8 @@ wildcard	a*	a
 wildcard	*a	a
 wildcard	foo*bar?baz	fooXXbarYbaz
 wildcard	foo*bar?baz	foobarbaz
+wildcard	*.google.com	evilgoogle.com
+wildcard	*.google.com	mail.google.com
 regex	^ex[apm]{3}le.com$	example.com
 regex	^ex[apm]{3}le.com$	exapple.com
 regex	^ex[apm]{3}le.com$	noexample.com

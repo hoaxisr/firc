@@ -64,11 +64,69 @@ TEST wildcard_go_corpus(void)
     PASS();
 }
 
-TEST wildcard_dot_matches_any_byte(void)
+TEST wildcard_dot_is_literal(void)
 {
-    ASSERT(m1("wildcard", "test.com", "testXcom"));
-    ASSERT(m1("wildcard", "a.b", "aXb"));
-    ASSERT_FALSE(m1("wildcard", "a.b", "ab"));
+    ASSERT_FALSE(m1("wildcard", "test.com", "testXcom"));
+    ASSERT_FALSE(m1("wildcard", "a.b", "aXb"));
+    ASSERT_FALSE(m1("wildcard", "*.google.com", "evilgoogle.com"));
+    ASSERT_FALSE(m1("wildcard", "*.google.com", "xgooglexcom"));
+    ASSERT(m1("wildcard", "*.google.com", "mail.google.com"));
+    ASSERT(m1("wildcard", "a.b", "a.b"));
+    PASS();
+}
+
+TEST wildcard_question_takes_exactly_one_byte(void)
+{
+    ASSERT_FALSE(firc_wildcard_match("?", ""));
+    ASSERT_FALSE(firc_wildcard_match("??", "x"));
+    ASSERT_FALSE(firc_wildcard_match("foo*bar?baz", "foobarbaz"));
+    ASSERT(firc_wildcard_match("foo*bar?baz", "fooXXbarYbaz"));
+    ASSERT(firc_wildcard_match("a?c", "abc"));
+    PASS();
+}
+
+static bool glob_oracle(const char *p, const char *s)
+{
+    if (*p == '\0') { return *s == '\0'; }
+    if (*p == '*') { return glob_oracle(p + 1, s) || (*s != '\0' && glob_oracle(p, s + 1)); }
+    if (*s == '\0') { return false; }
+    return (*p == '?' || *p == *s) && glob_oracle(p + 1, s + 1);
+}
+
+static void fill(char *out, size_t len, unsigned code, const char *alpha, unsigned n)
+{
+    for (size_t i = 0; i < len; i++) {
+        out[i] = alpha[code % n];
+        code /= n;
+    }
+    out[len] = '\0';
+}
+
+TEST wildcard_agrees_with_a_recursive_glob_on_every_short_input(void)
+{
+    static const char pat_alpha[] = "ab.*?";
+    static const char str_alpha[] = "ab.";
+    char p[6], s[6];
+    unsigned checked = 0;
+    for (size_t pl = 0; pl <= 5; pl++) {
+        unsigned pn = 1;
+        for (size_t i = 0; i < pl; i++) { pn *= 5; }
+        for (unsigned pc = 0; pc < pn; pc++) {
+            fill(p, pl, pc, pat_alpha, 5);
+            for (size_t sl = 0; sl <= 5; sl++) {
+                unsigned sn = 1;
+                for (size_t i = 0; i < sl; i++) { sn *= 3; }
+                for (unsigned sc = 0; sc < sn; sc++) {
+                    fill(s, sl, sc, str_alpha, 3);
+                    if (firc_wildcard_match(p, s) != glob_oracle(p, s)) {
+                        FAILm(p);
+                    }
+                    checked++;
+                }
+            }
+        }
+    }
+    ASSERT(checked > 1000000u);
     PASS();
 }
 
@@ -466,7 +524,9 @@ int main(int argc, char **argv)
     RUN_TEST(domain_exact);
     RUN_TEST(namespace_suffix);
     RUN_TEST(wildcard_go_corpus);
-    RUN_TEST(wildcard_dot_matches_any_byte);
+    RUN_TEST(wildcard_dot_is_literal);
+    RUN_TEST(wildcard_question_takes_exactly_one_byte);
+    RUN_TEST(wildcard_agrees_with_a_recursive_glob_on_every_short_input);
     RUN_TEST(regex_pcre2);
     RUN_TEST(invalid_regex_never_matches);
     RUN_TEST(subnet_types_never_match);

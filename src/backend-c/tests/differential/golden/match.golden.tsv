@@ -27,16 +27,16 @@ wildcard	test*.com	test123.com	match
 wildcard	test??.com	test12.com	match
 wildcard	test??.com	test123.com	nomatch
 wildcard	test.com	test12.com	nomatch
-wildcard	test.com	testXcom	match
-wildcard	a.b	aXb	match
+wildcard	test.com	testXcom	nomatch
+wildcard	a.b	aXb	nomatch
 wildcard	a.b	ab	nomatch
 wildcard	*	anything.at.all	match
 wildcard	*		match
 wildcard			match
 wildcard		x	nomatch
 wildcard	?	x	match
-wildcard	?		match
-wildcard	??	x	match
+wildcard	?		nomatch
+wildcard	??	x	nomatch
 wildcard	a?	ab	match
 wildcard	a?c	abc	match
 wildcard	*a*b*c*	xaybzc	match
@@ -44,7 +44,9 @@ wildcard	*a*b*c*	cba	nomatch
 wildcard	a*	a	match
 wildcard	*a	a	match
 wildcard	foo*bar?baz	fooXXbarYbaz	match
-wildcard	foo*bar?baz	foobarbaz	match
+wildcard	foo*bar?baz	foobarbaz	nomatch
+wildcard	*.google.com	evilgoogle.com	nomatch
+wildcard	*.google.com	mail.google.com	match
 regex	^ex[apm]{3}le.com$	example.com	match
 regex	^ex[apm]{3}le.com$	exapple.com	match
 regex	^ex[apm]{3}le.com$	noexample.com	nomatch
