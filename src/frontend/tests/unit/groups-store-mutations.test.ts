@@ -129,12 +129,22 @@ const withPatchedGlobal = async <T>(key: string, value: unknown, action: () => T
 };
 
 describe("GroupsStore mutations and validation", () => {
-  it("invalidRules names each group's empty or malformed rules, and nothing else", () => {
+  it("invalidRules names malformed rules and rules with only a comment or a protocol, not blank rows", () => {
     const groups = [
       makeGroup("g1", [makeRule("ok"), makeRule("empty", ""), makeRule("bad", "a..b")]),
       makeGroup("g2", [makeRule("fine")]),
+      makeGroup("g3", [
+        { ...makeRule("noted", ""), comment: "todo" },
+        { ...makeRule("ported", ""), type: "subnet", proto: "tcp" },
+      ]),
     ];
-    assert.deepStrictEqual([...invalidRulesByGroup(groups).entries()], [["g1", ["empty", "bad"]]]);
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup(groups).entries()],
+      [
+        ["g1", ["bad"]],
+        ["g3", ["noted", "ported"]],
+      ],
+    );
   });
 
   it("a regex the daemon accepted stays valid until its text changes", () => {

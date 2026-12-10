@@ -97,6 +97,10 @@ export function ruleIsInvalid(rule: Rule, accepted: ReadonlySet<string> = NONE_A
   return patternIsInvalid(rule, accepted);
 }
 
+export function ruleIsBlank(rule: Rule): boolean {
+  return !rule.rule?.trim() && !rule.comment?.trim() && !rule.proto && !rule.ports;
+}
+
 export function invalidRulesByGroup(
   groups: Group[],
   accepted: ReadonlySet<string> = NONE_ACCEPTED,
@@ -104,7 +108,7 @@ export function invalidRulesByGroup(
   const byGroup = new Map<string, string[]>();
   for (const group of groups) {
     const ids = (group.rules ?? [])
-      .filter((rule) => ruleIsInvalid(rule, accepted))
+      .filter((rule) => !ruleIsBlank(rule) && ruleIsInvalid(rule, accepted))
       .map((rule) => rule.id);
     if (ids.length > 0) byGroup.set(group.id, ids);
   }
@@ -1335,6 +1339,10 @@ export class GroupsStore {
 
   async saveChanges() {
     if (this.#saving) return;
+    const dropped = this.dropBlankRules();
+    if (dropped > 0) {
+      toast.info(t("Empty rules removed: {count}").replace("{count}", () => String(dropped)));
+    }
     const blocker = this.saveBlocker;
     if (blocker === "rules") {
       this.revealInvalidRule();
@@ -1831,6 +1839,18 @@ export class GroupsStore {
         "invalid",
       );
     }
+  }
+
+  dropBlankRules(): number {
+    let dropped = 0;
+    this.data.forEach((group, groupIndex) => {
+      for (let i = group.rules.length - 1; i >= 0; i--) {
+        if (!ruleIsBlank(group.rules[i])) continue;
+        this.deleteRuleFromGroup(groupIndex, i);
+        dropped++;
+      }
+    });
+    return dropped;
   }
 
   deleteRuleFromGroup = (group_index: number, rule_index: number) => {

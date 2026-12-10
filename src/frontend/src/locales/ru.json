@@ -129,6 +129,7 @@
   "Save once the list finishes syncing": "Сохраните, когда список закончит обновляться",
   "A tunnel device is invalid or taken": "Устройство туннеля неверное или занято",
   "Fix the highlighted tunnel device before saving": "Исправьте выделенное устройство туннеля, затем сохраните",
+  "Empty rules removed: {count}": "Пустые правила удалены: {count}",
   "Some rules are empty or invalid": "Есть пустые или неверные правила",
   "Fill in or fix the highlighted rules before saving": "Заполните или исправьте выделенные правила, затем сохраните",
   "Invalid rules: {count}": "Неверных правил: {count}",
