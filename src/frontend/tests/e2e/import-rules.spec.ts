@@ -124,4 +124,19 @@ valid.com`);
     await expect(page.locator(".rule")).toHaveCount(1);
     await expect(page.locator(".rule")).toContainText("Wildcard");
   });
+  test("the invalid count selects the first line it skips", async ({ page }) => {
+    const dialog = await openImportDialog(page);
+    const textarea = dialog.locator("textarea");
+    await textarea.fill("good.example\nbad line!\nother.example\nworse line!");
+    await textarea.blur();
+    await expect(dialog.locator(".results-view")).toBeVisible();
+    const invalid = dialog.locator(".counts").getByRole("button", { name: /INVALID/ });
+    await expect(invalid).toContainText("2");
+    await invalid.click();
+    await expect(textarea).toBeFocused();
+    const selected = await textarea.evaluate((el: HTMLTextAreaElement) =>
+      el.value.slice(el.selectionStart, el.selectionEnd),
+    );
+    expect(selected).toBe("bad line!");
+  });
 });
