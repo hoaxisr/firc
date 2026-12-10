@@ -25,6 +25,10 @@ describe("log line tokens", () => {
     );
   });
 
+  it("log_tokens_keep_a_mapped_v6_address_whole", () => {
+    assert.deepStrictEqual(picks("sink ::ffff:1.2.3.4 refused"), [["ip", "::ffff:1.2.3.4"]]);
+  });
+
   it("log_tokens_leave_times_versions_and_files_plain", () => {
     assert.deepStrictEqual(
       picks("at 15:02:03 fircd 0.9.1 read /opt/etc/firc/groups.yaml and firc.conf"),

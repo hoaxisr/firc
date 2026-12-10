@@ -1339,10 +1339,6 @@ export class GroupsStore {
 
   async saveChanges() {
     if (this.#saving) return;
-    const dropped = this.dropBlankRules();
-    if (dropped > 0) {
-      toast.info(t("Empty rules removed: {count}").replace("{count}", () => String(dropped)));
-    }
     const blocker = this.saveBlocker;
     if (blocker === "rules") {
       this.revealInvalidRule();
@@ -1355,6 +1351,10 @@ export class GroupsStore {
     if (blocker === "list-sync") {
       this.revealSyncingList();
       return;
+    }
+    const dropped = this.dropBlankRules();
+    if (dropped > 0) {
+      toast.info(t("Empty rules removed: {count}").replace("{count}", () => String(dropped)));
     }
     if (!this.canSave) return;
     if (this.#saving) return;
