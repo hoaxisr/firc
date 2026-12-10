@@ -355,6 +355,17 @@ describe("the desync fallback", () => {
     assert.strictEqual(fallbackOptions(self, [self], [], t)[0].label, "None");
   });
 
+  it("fallback_and_uplink_options_show_a_tunnel_description", () => {
+    const self = base("d", "tunvless0", { desync: true });
+    const named = base("v", "tunvless1", { description: "Estonia" });
+    const bare = base("w", "tunvless2");
+    const fb = fallbackOptions(self, [self, named, bare], [], t);
+    assert.strictEqual(fb.find((o) => o.value === "v")?.description, "Estonia");
+    assert.strictEqual(fb.find((o) => o.value === "w")?.description, undefined);
+    const up = uplinkOptions(bare, [bare, named], [], t);
+    assert.strictEqual(up.find((o) => o.value === "tunnel:v")?.description, "Estonia");
+  });
+
   it("fallback_options_keep_a_saved_missing_target", () => {
     const gone = base("d", "tunvless0", { desync: true, desyncFallback: "old" });
     const values = fallbackOptions(gone, [gone], [], t).map((o) => o.value);
