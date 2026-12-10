@@ -43,6 +43,7 @@ import {
   type OverlapKind,
   type RuleOverlap,
 } from "./overlap";
+import { saveBlocker, type SaveBlocker } from "./save-blocker";
 import { moveBlock, rangeIds, selectableIds, selectedInOrder, toggleId } from "./selection";
 
 export const GROUPS_STORE_CONTEXT = Symbol("groups-store");
@@ -410,6 +411,14 @@ export class GroupsStore {
       this.validListUrls &&
       !this.lists.syncBlockingSave
     );
+  }
+
+  get saveBlocker(): SaveBlocker | null {
+    return saveBlocker({
+      invalidRules: this.invalidRules.size,
+      validListUrls: this.validListUrls,
+      listSyncing: this.lists.syncBlockingSave !== undefined,
+    });
   }
 
   listUrlErrors = $derived.by(() => {
@@ -933,7 +942,7 @@ export class GroupsStore {
 
   handleSaveShortcut = (event: KeyboardEvent) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-      if (this.canSave || this.invalidRules.size > 0) {
+      if (this.canSave || this.saveBlocker !== null) {
         event.preventDefault();
         this.saveChanges();
       }
@@ -1296,8 +1305,17 @@ export class GroupsStore {
   }
 
   async saveChanges() {
-    if (this.invalidRules.size > 0) {
+    const blocker = this.saveBlocker;
+    if (blocker === "rules") {
       this.revealInvalidRule();
+      return;
+    }
+    if (blocker === "list-url") {
+      await this.revealListUrlError();
+      return;
+    }
+    if (blocker === "list-sync") {
+      this.revealSyncingList();
       return;
     }
     if (!this.canSave) return;
@@ -1440,6 +1458,34 @@ export class GroupsStore {
       this.#saving = false;
     }
   }
+
+  #openGroup(groupId: string) {
+    const index = this.data.findIndex((group) => group.id === groupId);
+    if (index < 0) return false;
+    this.renderGroupsLimit = Math.max(this.renderGroupsLimit, index + 1);
+    this.open_state[groupId] = true;
+    return true;
+  }
+
+  revealListUrlError = async () => {
+    const key = this.listUrlErrors.keys().next().value;
+    if (key === undefined) return;
+    toast.error(t("Fix the highlighted list address before saving"));
+    const [groupId] = key.split("/");
+    if (!this.#openGroup(groupId)) return;
+    await tick();
+    const input = document.querySelector<HTMLInputElement>(
+      `input.list-url-input[data-list-key="${key}"]`,
+    );
+    input?.scrollIntoView({ block: "center" });
+    input?.focus();
+  };
+
+  revealSyncingList = () => {
+    const group = this.lists.syncBlockingSave;
+    toast.error(t("Save once the list finishes syncing"));
+    if (group) this.#openGroup(group.id);
+  };
 
   revealInvalidRule = () => {
     const first = this.data.find((group) => this.invalidRules.has(group.id));

@@ -349,4 +349,19 @@ test.describe("A group with several lists", () => {
     const field = (await dialog.locator(".gd-list-field").first().boundingBox())!;
     expect(field.x + field.width).toBeLessThanOrEqual(box.x + box.width);
   });
+  test("a blocked save names the bad list address and focuses it", async ({ page }) => {
+    const second = { ...makeGroup([makeList(2)]), id: "b1b2c3d4", name: "Video" };
+    const state = await setup(page, [makeGroup([makeList(1)]), second]);
+    const url = page.locator(".list-url-input").nth(1);
+    await url.fill("not a url");
+    await url.blur();
+    const save = page.locator("#save-changes");
+    await expect(save).toHaveClass(/fail/);
+    await save.hover();
+    await expect(page.getByText("A list address is invalid or repeated")).toBeVisible();
+    await save.click();
+    await expect(page.getByText("Fix the highlighted list address before saving")).toBeVisible();
+    await expect(url).toBeFocused();
+    expect(state.puts).toHaveLength(0);
+  });
 });

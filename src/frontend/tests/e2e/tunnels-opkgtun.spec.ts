@@ -143,17 +143,21 @@ test.describe("OpkgTun tunnels", () => {
       "The router already has this interface",
     );
     await expect(card.locator("[data-router-hint]")).toHaveCount(0);
-    await expect(tunnels.save).toHaveClass(/inactive/);
+    const blocked = page.getByRole("button", { name: "A tunnel device is invalid or taken" });
+    await expect(blocked).toHaveClass(/fail/);
+    await page.locator("body").click({ position: { x: 2, y: 2 } });
+    await blocked.click();
+    await expect(page.getByText("Fix the highlighted tunnel device before saving")).toBeVisible();
+    await expect(num).toBeFocused();
     await page.keyboard.press("Control+s");
-    await tunnels.save.click({ force: true });
     await num.fill("x");
     await expect(card.locator("[data-device-error]")).toBeVisible();
     await expect(card.locator("[data-router-hint]")).toHaveCount(0);
-    await expect(tunnels.save).toHaveClass(/inactive/);
+    await expect(blocked).toHaveClass(/fail/);
     expect(daemon.puts).toHaveLength(0);
     await num.fill("4");
     await expect(card.locator("[data-router-hint]")).toContainText("OpkgTun4");
-    await expect(tunnels.save).not.toHaveClass(/inactive/);
+    await expect(tunnels.save).not.toHaveClass(/inactive|fail/);
   });
 
   // Catches the delete prompt promising a router removal and save for a record that is not firc's or does not exist.

@@ -630,7 +630,7 @@ test.describe("Groups with a list", () => {
       "List already exists",
       "List already exists",
     ]);
-    await expect(page.locator("#save-changes")).toHaveClass(/inactive/);
+    await expect(page.locator("#save-changes")).toHaveClass(/fail/);
   });
 
   test("syncs with the edited list URL and leaves it for the Save", async ({ page }) => {
