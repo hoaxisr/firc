@@ -467,6 +467,30 @@ test("clicking a row's name fills the search field", async ({ page }) => {
   await expect(rows.nth(0)).toContainText("youtube.com");
 });
 
+test("an address or name in a log line is a pick that filters the journal", async ({ page }) => {
+  await shell(page, [
+    {
+      seq: 1,
+      at: 1790000000,
+      kind: "log",
+      level: "info",
+      source: "fircd",
+      message: "ytimg.com answered from 10.0.0.2",
+    },
+    { seq: 2, at: 1790000001, kind: "log", level: "info", source: "fircd", message: "pool ok" },
+  ]);
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Journal" }).click();
+  const rows = page.locator(".pane .row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0).locator(".tok.name")).toHaveText("ytimg.com");
+  await expect(rows.nth(1).locator(".tok")).toHaveCount(0);
+  await rows.nth(0).getByRole("button", { name: "10.0.0.2" }).click();
+  await expect(page.getByPlaceholder("client, name or tunnel")).toHaveValue("10.0.0.2");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("ytimg.com answered from 10.0.0.2");
+});
+
 // Catches a bypass event showing the flow's own data instead of what firc last answered, shown among the Events, carrying the Leaks chip, or a click on it filtering the Events unseen.
 test("a bypass event is shown on Capture with what firc answered", async ({ page }) => {
   await shell(page, [
