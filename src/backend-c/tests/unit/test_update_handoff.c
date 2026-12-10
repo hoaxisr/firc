@@ -672,7 +672,7 @@ TEST a_failed_install_with_no_daemon_starts_it_after_the_result(void) {
     ASSERT(wait_for(e.init_log, true, 5000));
     sleep_ms(200);
     ASSERT(read_text(e.init_log, text, sizeof(text)));
-    ASSERT_STR_EQ("start result=yes marker=no\n", text);
+    ASSERT_STR_EQ("start result=yes marker=no cwd=/\n", text);
     ASSERT(read_text(e.result, text, sizeof(text)));
     ASSERT_EQ(0, strncmp(text, "0.3.0 1 ", 8));
     env_teardown(&e);

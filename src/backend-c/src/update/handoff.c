@@ -19,7 +19,7 @@ static const char handoff_sh[] =
     "  { logger -t firc-update || cat; } > /dev/null; } 3>&1)\n"
     "printf '%s %s %s\\n' \"$4\" \"${rc:-255}\" \"$(date +%s)\" > result.part && mv -f result.part result\n"
     "rm -f -- \"$3\" installing\n"
-    "[ \"${rc:-255}\" != 0 ] && [ -n \"$5\" ] && [ -z \"$(pidof fircd)\" ] && \"$5\" start > /dev/null 2>&1 < /dev/null\n"
+    "[ \"${rc:-255}\" != 0 ] && [ -n \"$5\" ] && [ -z \"$(pidof fircd)\" ] && cd / && \"$5\" start > /dev/null 2>&1 < /dev/null\n"
     "exit 0\n";
 
 static size_t read_small(const char *path, char *buf, size_t cap, int *err)
