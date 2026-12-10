@@ -368,7 +368,7 @@
     vertical-align: 1px;
   }
   .via {
-    margin-left: 0;
+    margin-left: -6px;
     vertical-align: baseline;
     font-size: 0.8rem;
   }
