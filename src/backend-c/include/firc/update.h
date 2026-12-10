@@ -39,7 +39,7 @@ typedef struct firc_update_outcome {
 typedef struct firc_update_deps {
     firc_loop_t *loop;
     const char *dir, *api_url, *download_prefix, *version, *target;
-    const char *sh, *opkg;
+    const char *sh, *opkg, *init;
     uint32_t revision;
     firc_sub_fetch_url_fn url_ok;
     void (*checked)(void *ud, const firc_update_outcome_t *o);

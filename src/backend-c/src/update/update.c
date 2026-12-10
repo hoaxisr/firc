@@ -58,7 +58,7 @@ struct step {
 
 struct firc_update {
     firc_loop_t *loop;
-    char *dir, *api_url, *download_prefix, *version, *target, *sh, *opkg;
+    char *dir, *api_url, *download_prefix, *version, *target, *sh, *opkg, *init;
     firc_sub_fetch_url_fn url_ok;
     void (*checked)(void *ud, const firc_update_outcome_t *o);
     void *ud;
@@ -563,7 +563,7 @@ static void run_install(firc_update_t *u, result_t *j) {
     }
     if (ok) {
         int64_t epoch = (int64_t)time(NULL);
-        firc_err_t err = firc_update_handoff(u->dir, u->sh, u->opkg, ipk, j->tag, epoch);
+        firc_err_t err = firc_update_handoff(u->dir, u->sh, u->opkg, u->init, ipk, j->tag, epoch);
         if (err == FIRC_OK) {
             post_step(u, j, last_step(j), FIRC_UPDATE_INSTALLING, epoch, NULL);
             return;
@@ -611,6 +611,7 @@ static void free_strings(firc_update_t *u) {
     free(u->target);
     free(u->sh);
     free(u->opkg);
+    free(u->init);
 }
 
 firc_update_t *firc_update_new(const firc_update_deps_t *d) {
@@ -624,6 +625,7 @@ firc_update_t *firc_update_new(const firc_update_deps_t *d) {
     u->target = dup_or_empty(d->target, &ok);
     u->sh = dup_or_empty(d->sh, &ok);
     u->opkg = dup_or_empty(d->opkg, &ok);
+    u->init = dup_or_empty(d->init, &ok);
     u->cancel = firc_cancel_new();
     if (!ok || u->cancel == NULL) {
         free_strings(u);

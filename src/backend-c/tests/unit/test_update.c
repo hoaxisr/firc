@@ -1411,7 +1411,7 @@ TEST the_install_refusals_in_order(void) {
     fx_down(&f);
 
     ASSERT_EQ(0, setenv("FAKE_OPKG_HOLD", e.hold, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", (int64_t)time(NULL)));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, "", e.ipk, "0.3.0", (int64_t)time(NULL)));
     int64_t end = mono_ms() + 5000;
     while (firc_update_marker_read(e.dir, NULL, 0, NULL) != FIRC_UPDATE_MARKER_ALIVE && mono_ms() < end) {
         sleep_ms(5);

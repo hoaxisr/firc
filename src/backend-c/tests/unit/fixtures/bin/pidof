@@ -1,0 +1,3 @@
+#!/bin/sh
+[ -n "${FAKE_PIDOF:-}" ] || exit 1
+echo "$FAKE_PIDOF"

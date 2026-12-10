@@ -18,7 +18,9 @@ static const char handoff_sh[] =
     "  { while IFS= read -r l || [ -n \"$l\" ]; do printf '%s\\n' \"$l\" >> opkg.log; printf '%s\\n' \"$l\"; done 3>&-; } |\n"
     "  { logger -t firc-update || cat; } > /dev/null; } 3>&1)\n"
     "printf '%s %s %s\\n' \"$4\" \"${rc:-255}\" \"$(date +%s)\" > result.part && mv -f result.part result\n"
-    "rm -f -- \"$3\" installing\n";
+    "rm -f -- \"$3\" installing\n"
+    "[ \"${rc:-255}\" != 0 ] && [ -n \"$5\" ] && [ -z \"$(pidof fircd)\" ] && \"$5\" start > /dev/null 2>&1 < /dev/null\n"
+    "exit 0\n";
 
 static size_t read_small(const char *path, char *buf, size_t cap, int *err)
 {
@@ -172,10 +174,12 @@ size_t firc_update_log_read(const char *dir, char *buf, size_t cap)
     return n - skip;
 }
 
-firc_err_t firc_update_handoff(const char *dir, const char *sh, const char *opkg, const char *ipk, const char *tag,
-                               int64_t epoch)
+firc_err_t firc_update_handoff(const char *dir, const char *sh, const char *opkg, const char *init, const char *ipk,
+                               const char *tag, int64_t epoch)
 {
-    if (dir == NULL || sh == NULL || opkg == NULL || ipk == NULL || tag == NULL) { return FIRC_ERR_INVAL; }
+    if (dir == NULL || sh == NULL || opkg == NULL || init == NULL || ipk == NULL || tag == NULL) {
+        return FIRC_ERR_INVAL;
+    }
     char result[PATH_MAX], marker[PATH_MAX], line[128];
     if (snprintf(result, sizeof(result), "%s/result", dir) >= (int)sizeof(result) ||
         snprintf(marker, sizeof(marker), "%s/installing", dir) >= (int)sizeof(marker)) {
@@ -186,7 +190,7 @@ firc_err_t firc_update_handoff(const char *dir, const char *sh, const char *opkg
     if (unlink(result) != 0 && errno != ENOENT) { return FIRC_ERR_IO; }
     if (firc_atomic_write(marker, line, (size_t)n) != FIRC_OK) { return FIRC_ERR_IO; }
     char *const argv[] = {(char *)sh, "-c", (char *)handoff_sh, "firc-update", (char *)dir,
-                          (char *)opkg, (char *)ipk, (char *)tag, NULL};
+                          (char *)opkg, (char *)ipk, (char *)tag, (char *)init, NULL};
     firc_err_t err = firc_spawn_argv(sh, argv);
     if (err != FIRC_OK) { unlink(marker); }
     return err;

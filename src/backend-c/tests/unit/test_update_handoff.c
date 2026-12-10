@@ -20,6 +20,7 @@
 
 #define FAKE "tests/unit/fixtures/fake_opkg.sh"
 #define FAKE_BIN "tests/unit/fixtures/bin"
+#define FAKE_INIT "tests/unit/fixtures/fake_init.sh"
 #define RECORDING_SH "tests/unit/fixtures/recording_sh.sh"
 #define IPK "firc_0.3.0-1_entware_mipsel-3.4_kn.ipk"
 #define EPOCH ((int64_t)1791831000)
@@ -42,6 +43,8 @@ typedef struct {
     char bin[96];
     char opkg[PATH_MAX];
     char fake_bin[PATH_MAX];
+    char init[PATH_MAX];
+    char init_log[96];
     char path[4096];
 } env_t;
 
@@ -95,6 +98,8 @@ static bool env_setup(env_t *e) {
     if (getcwd(cwd, sizeof(cwd)) == NULL) { return false; }
     snprintf(e->opkg, sizeof(e->opkg), "%s/%s", cwd, FAKE);
     snprintf(e->fake_bin, sizeof(e->fake_bin), "%s/%s", cwd, FAKE_BIN);
+    snprintf(e->init, sizeof(e->init), "%s/%s", cwd, FAKE_INIT);
+    snprintf(e->init_log, sizeof(e->init_log), "%s/init", e->base);
     snprintf(e->path, sizeof(e->path), "%s", g_path);
     if (setenv("PATH", e->path, 1) != 0) { return false; }
     if (mkdir(e->dir, 0700) != 0) { return false; }
@@ -111,7 +116,9 @@ static bool env_setup(env_t *e) {
     unsetenv("FAKE_OPKG_KILL_PARENT");
     unsetenv("FAKE_DATE_HOLD");
     unsetenv("FAKE_OPKG_SAY");
-    return setenv("FAKE_OPKG_LOG", e->log, 1) == 0 && setenv("FAKE_LOGGER_LOG", e->logger_log, 1) == 0;
+    unsetenv("FAKE_PIDOF");
+    return setenv("FAKE_INIT_LOG", e->init_log, 1) == 0 && setenv("FAKE_INIT_DIR", e->dir, 1) == 0 &&
+           setenv("FAKE_OPKG_LOG", e->log, 1) == 0 && setenv("FAKE_LOGGER_LOG", e->logger_log, 1) == 0;
 }
 
 static void env_teardown(const env_t *e) {
@@ -123,6 +130,9 @@ static void env_teardown(const env_t *e) {
     unsetenv("FAKE_OPKG_HOLD");
     unsetenv("FAKE_OPKG_RC");
     unsetenv("FAKE_OPKG_DAEMON");
+    unsetenv("FAKE_PIDOF");
+    unsetenv("FAKE_INIT_LOG");
+    unsetenv("FAKE_INIT_DIR");
 }
 
 static bool fake_bin_first(const env_t *e) {
@@ -202,7 +212,7 @@ TEST the_installer_runs_under_the_given_shell(void) {
     snprintf(sh, sizeof(sh), "%s/%s", cwd, RECORDING_SH);
     snprintf(log, sizeof(log), "%s/sh", e.base);
     ASSERT_EQ(0, setenv("FAKE_SH_LOG", log, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, sh, e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, sh, e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char text[128];
     ASSERT(read_text(log, text, sizeof(text)));
@@ -219,7 +229,7 @@ TEST the_result_carries_opkgs_exit_not_the_loggers(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "7", 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char text[128];
     ASSERT(read_text(e.result, text, sizeof(text)));
@@ -240,7 +250,7 @@ TEST opkg_gets_install_and_the_package_only(void) {
     /* Catches an added flag (--force-reinstall purges the pool) or a wrong package path. */
     env_t e;
     ASSERT(env_setup(&e));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[512], want[512];
     ASSERT(read_text(e.log, got, sizeof(got)));
@@ -254,7 +264,7 @@ TEST the_package_and_the_marker_are_gone_when_opkg_ends(void) {
     /* Catches a package left behind per update, or a marker that locks restarts forever. */
     env_t e;
     ASSERT(env_setup(&e));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     ASSERT(wait_for(e.ipk, false, 2000));
     ASSERT(wait_for(e.marker, false, 2000));
@@ -267,7 +277,7 @@ TEST the_marker_names_the_live_installer_while_opkg_runs(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_HOLD", e.hold, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     char tag[64] = "";
     int64_t epoch = 0;
     firc_update_marker_t m = FIRC_UPDATE_MARKER_NONE;
@@ -358,7 +368,7 @@ TEST a_new_hand_off_clears_the_last_result(void) {
     ASSERT(env_setup(&e));
     write_text(e.result, "0.2.0 0 1700000000\n");
     ASSERT_EQ(0, setenv("FAKE_OPKG_HOLD", e.hold, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT_FALSE(exists(e.result));
     write_text(e.hold, "go");
     ASSERT(wait_for(e.result, true, 5000));
@@ -375,7 +385,7 @@ TEST a_hand_off_into_a_missing_directory_is_an_io_error(void) {
     ASSERT(env_setup(&e));
     char missing[128];
     snprintf(missing, sizeof(missing), "%s/missing", e.base);
-    ASSERT_EQ(FIRC_ERR_IO, firc_update_handoff(missing, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_ERR_IO, firc_update_handoff(missing, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     env_teardown(&e);
     PASS();
 }
@@ -385,7 +395,7 @@ TEST a_result_that_cannot_be_removed_starts_nothing(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT_EQ(0, mkdir(e.result, 0700));
-    ASSERT_EQ(FIRC_ERR_IO, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_ERR_IO, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     sleep_ms(300);
     ASSERT_FALSE(exists(e.marker));
     ASSERT_FALSE(exists(e.log));
@@ -409,7 +419,7 @@ TEST a_shell_that_cannot_start_leaves_no_marker(void) {
             waitpid(probe, NULL, 0);
             _exit(2);
         }
-        _exit(firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH) == FIRC_OK ? 1 : 0);
+        _exit(firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH) == FIRC_OK ? 1 : 0);
     }
     int status = 0;
     ASSERT_EQ(pid, waitpid(pid, &status, 0));
@@ -430,7 +440,7 @@ TEST a_daemon_the_package_starts_does_not_hold_the_result(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_DAEMON", e.daemon, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     bool landed = wait_for(e.result, true, 5000);
     char text[32] = "";
     if (wait_for(e.daemon, true, 2000) && read_text(e.daemon, text, sizeof(text))) {
@@ -448,7 +458,7 @@ TEST opkgs_output_reaches_logger_under_its_tag(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT(fake_bin_first(&e));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[256];
     ASSERT(read_text(e.logger_log, got, sizeof(got)));
@@ -463,7 +473,7 @@ TEST what_logger_prints_stays_out_of_the_result(void) {
     ASSERT(env_setup(&e));
     ASSERT(fake_bin_first(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "7", 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     firc_update_result_t r;
     ASSERT(firc_update_result_read(e.dir, &r));
@@ -479,7 +489,7 @@ TEST without_logger_opkg_still_runs_to_its_exit(void) {
     ASSERT(bin_without_logger(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "7", 1));
     ASSERT_EQ(0, setenv("FAKE_OPKG_HOLD", e.hold, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     sleep_ms(300);
     write_text(e.hold, "go");
     ASSERT(wait_for(e.result, true, 5000));
@@ -495,7 +505,7 @@ TEST an_installer_cut_off_before_its_status_records_255(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_KILL_PARENT", "1", 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     firc_update_result_t r;
     ASSERT(firc_update_result_read(e.dir, &r));
@@ -510,7 +520,7 @@ TEST the_marker_stays_until_the_result_is_written(void) {
     ASSERT(env_setup(&e));
     ASSERT(fake_bin_first(&e));
     ASSERT_EQ(0, setenv("FAKE_DATE_HOLD", e.date_hold, 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.date_reached, true, 5000));
     ASSERT(exists(e.marker));
     ASSERT_FALSE(exists(e.result));
@@ -552,7 +562,7 @@ TEST opkgs_output_is_kept_beside_the_result(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT(fake_bin_first(&e));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[256];
     ASSERT_EQ(strlen(OPKG_SAID), firc_update_log_read(e.dir, got, sizeof(got)));
@@ -566,7 +576,7 @@ TEST without_logger_opkgs_output_is_still_kept(void) {
     env_t e;
     ASSERT(env_setup(&e));
     ASSERT(bin_without_logger(&e));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[256];
     firc_update_log_read(e.dir, got, sizeof(got));
@@ -581,7 +591,7 @@ TEST opkgs_output_is_kept_byte_for_byte(void) {
     ASSERT(env_setup(&e));
     ASSERT(fake_bin_first(&e));
     ASSERT_EQ(0, setenv("FAKE_OPKG_SAY", "-n 100%s \\x\n  indented\nlast", 1));
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[256];
     firc_update_log_read(e.dir, got, sizeof(got));
@@ -598,7 +608,7 @@ TEST a_new_hand_off_starts_a_new_log(void) {
     char path[160];
     snprintf(path, sizeof(path), "%s/opkg.log", e.dir);
     write_text(path, "the last install said this\n");
-    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.ipk, "0.3.0", EPOCH));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
     ASSERT(wait_for(e.result, true, 5000));
     char got[256];
     firc_update_log_read(e.dir, got, sizeof(got));
@@ -650,6 +660,67 @@ TEST proc_starttime_reads_field_22(void) {
     PASS();
 }
 
+TEST a_failed_install_with_no_daemon_starts_it_after_the_result(void) {
+    env_t e;
+    ASSERT(env_setup(&e));
+    ASSERT(fake_bin_first(&e));
+    ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "1", 1));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
+    ASSERT(wait_for(e.result, true, 5000));
+    ASSERT(wait_for(e.marker, false, 5000));
+    char text[128];
+    ASSERT(wait_for(e.init_log, true, 5000));
+    sleep_ms(200);
+    ASSERT(read_text(e.init_log, text, sizeof(text)));
+    ASSERT_STR_EQ("start result=yes marker=no\n", text);
+    ASSERT(read_text(e.result, text, sizeof(text)));
+    ASSERT_EQ(0, strncmp(text, "0.3.0 1 ", 8));
+    env_teardown(&e);
+    PASS();
+}
+
+TEST a_successful_install_starts_nothing(void) {
+    env_t e;
+    ASSERT(env_setup(&e));
+    ASSERT(fake_bin_first(&e));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
+    ASSERT(wait_for(e.marker, false, 5000));
+    sleep_ms(300);
+    ASSERT_FALSE(exists(e.init_log));
+    env_teardown(&e);
+    PASS();
+}
+
+TEST a_failed_install_beside_a_running_daemon_starts_nothing(void) {
+    env_t e;
+    ASSERT(env_setup(&e));
+    ASSERT(fake_bin_first(&e));
+    ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "1", 1));
+    ASSERT_EQ(0, setenv("FAKE_PIDOF", "4242", 1));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, e.init, e.ipk, "0.3.0", EPOCH));
+    ASSERT(wait_for(e.marker, false, 5000));
+    sleep_ms(300);
+    ASSERT_FALSE(exists(e.init_log));
+    env_teardown(&e);
+    PASS();
+}
+
+TEST a_failed_install_without_an_init_script_starts_nothing(void) {
+    env_t e;
+    ASSERT(env_setup(&e));
+    ASSERT(fake_bin_first(&e));
+    ASSERT_EQ(0, setenv("FAKE_OPKG_RC", "1", 1));
+    ASSERT_EQ(FIRC_OK, firc_update_handoff(e.dir, "/bin/sh", e.opkg, "", e.ipk, "0.3.0", EPOCH));
+    ASSERT(wait_for(e.marker, false, 5000));
+    sleep_ms(300);
+    ASSERT_FALSE(exists(e.init_log));
+    char text[128];
+    ASSERT(read_text(e.result, text, sizeof(text)));
+    ASSERT_EQ(0, strncmp(text, "0.3.0 1 ", 8));
+    env_teardown(&e);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -680,5 +751,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_new_hand_off_starts_a_new_log);
     RUN_TEST(the_log_is_read_from_its_tail_at_a_line_start);
     RUN_TEST(proc_starttime_reads_field_22);
+    RUN_TEST(a_failed_install_with_no_daemon_starts_it_after_the_result);
+    RUN_TEST(a_successful_install_starts_nothing);
+    RUN_TEST(a_failed_install_beside_a_running_daemon_starts_nothing);
+    RUN_TEST(a_failed_install_without_an_init_script_starts_nothing);
     GREATEST_MAIN_END();
 }
