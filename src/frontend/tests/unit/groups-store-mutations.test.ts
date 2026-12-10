@@ -76,7 +76,7 @@ if (processObj) {
     writable: true,
   });
 }
-const { GroupsStore, invalidRulesByGroup, mergeOutside } =
+const { GroupsStore, acceptedRegexes, invalidRulesByGroup, mergeOutside } =
   await import("../../src/modules/groups/groups.svelte");
 const { answer, confirmation } = await import("../../src/utils/confirm.svelte");
 if (processObj) {
@@ -135,6 +135,28 @@ describe("GroupsStore mutations and validation", () => {
       makeGroup("g2", [makeRule("fine")]),
     ];
     assert.deepStrictEqual([...invalidRulesByGroup(groups).entries()], [["g1", ["empty", "bad"]]]);
+  });
+
+  it("a regex the daemon accepted stays valid until its text changes", () => {
+    const pcre = (id: string, pattern: string): Rule => ({
+      ...makeRule(id, pattern),
+      type: "regex",
+    });
+    const saved = [makeGroup("g1", [pcre("named", "(?P<n>a)"), makeRule("dom", "(?|a|b)")])];
+    const accepted = acceptedRegexes(saved);
+    assert.deepStrictEqual([...accepted], ["(?P<n>a)"]);
+    const now = [
+      makeGroup("g1", [pcre("named", "(?P<n>a)"), pcre("branch", "(?|a|b)")]),
+      makeGroup("g2", [pcre("copy", "(?P<n>a)")]),
+    ];
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup(now).entries()],
+      [
+        ["g1", ["named", "branch"]],
+        ["g2", ["copy"]],
+      ],
+    );
+    assert.deepStrictEqual([...invalidRulesByGroup(now, accepted).entries()], [["g1", ["branch"]]]);
   });
 
   it("markDataRevision increments revision counter", () => {

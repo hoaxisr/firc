@@ -66,19 +66,45 @@ export function normalizeListUrl(value: string) {
   return (value ?? "").trim();
 }
 
-export function ruleIsInvalid(rule: Rule): boolean {
+const NONE_ACCEPTED: ReadonlySet<string> = new Set();
+
+export function acceptedRegexes(groups: Group[]): Set<string> {
+  const accepted = new Set<string>();
+  for (const group of groups) {
+    for (const rule of group.rules ?? []) {
+      if (rule.type === "regex" && rule.rule) accepted.add(rule.rule);
+    }
+  }
+  return accepted;
+}
+
+export function patternIsInvalid(
+  rule: Rule,
+  accepted: ReadonlySet<string> = NONE_ACCEPTED,
+): boolean {
+  if (!rule.rule) return true;
+  if (rule.type === "regex" && accepted.has(rule.rule)) return false;
+  const validator = VALIDATOP_MAP[rule.type];
+  return !validator || !validator(rule.rule);
+}
+
+export function ruleIsInvalid(rule: Rule, accepted: ReadonlySet<string> = NONE_ACCEPTED): boolean {
   if (rule.proto || rule.ports) {
     if (!ruleTakesPorts(rule.type) || !rule.proto) return true;
     if (rule.ports && !isValidPorts(rule.ports)) return true;
   }
-  const validator = VALIDATOP_MAP[rule.type];
-  return !rule.rule || !validator || !validator(rule.rule);
+  return patternIsInvalid(rule, accepted);
 }
 
-export function invalidRulesByGroup(groups: Group[]): Map<string, string[]> {
+export function invalidRulesByGroup(
+  groups: Group[],
+  accepted: ReadonlySet<string> = NONE_ACCEPTED,
+): Map<string, string[]> {
   const byGroup = new Map<string, string[]>();
   for (const group of groups) {
-    const ids = (group.rules ?? []).filter(ruleIsInvalid).map((rule) => rule.id);
+    const ids = (group.rules ?? [])
+      .filter((rule) => ruleIsInvalid(rule, accepted))
+      .map((rule) => rule.id);
     if (ids.length > 0) byGroup.set(group.id, ids);
   }
   return byGroup;
@@ -402,7 +428,8 @@ export class GroupsStore {
     return false;
   }
 
-  invalidRules = $derived(invalidRulesByGroup(this.tracker.data));
+  acceptedRegex = $state<ReadonlySet<string>>(NONE_ACCEPTED);
+  invalidRules = $derived(invalidRulesByGroup(this.tracker.data, this.acceptedRegex));
   /* A getter, not $derived: lists state changes behind it between reads. */
   get canSave() {
     return (
@@ -918,6 +945,7 @@ export class GroupsStore {
       const fetched = records.map(stripLive);
       if (ifClean && (this.#hasEdits() || saves !== this.#saves)) return;
       this.tracker = new ChangeTracker(fetched, LIST_UNTRACKED);
+      this.acceptedRegex = acceptedRegexes(fetched);
       this.dataRevision = 0;
       this.resetListMetaBaseline(fetched);
 
@@ -1437,6 +1465,7 @@ export class GroupsStore {
         };
       });
       this.tracker.reset(saved);
+      this.acceptedRegex = acceptedRegexes(saved);
       this.lists.acknowledgeAllSaved();
       this.resetListMetaBaseline(current, { saved: true });
       setKnownGroups(current);
