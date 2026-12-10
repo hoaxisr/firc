@@ -181,7 +181,7 @@ TEST the_mss_clamp_needs_a_syn_match(void) {
     PASS();
 }
 
-/* Catches: a REDIRECT written without the protocol 1.4.21 demands, with a port or range the kernel would misread, twice, or in v6. */
+/* Catches: a REDIRECT without a transport protocol, or with a malformed port or range. */
 TEST redirect_needs_a_protocol_and_a_valid_range(void) {
     static const char *const v4[] = {
         "-j REDIRECT --to-ports 3603",
@@ -200,7 +200,7 @@ TEST redirect_needs_a_protocol_and_a_valid_range(void) {
         "-p tcp -j REDIRECT --random",
     };
     for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) { CHECK_CALL(refused(FIRC_IPT_PROTO_IPV4, v4[i])); }
-    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV6, "-p tcp -j REDIRECT --to-ports 3603"));
+    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) { CHECK_CALL(refused(FIRC_IPT_PROTO_IPV6, v4[i])); }
     static const struct { const char *line; uint16_t lo, hi; } ok[] = {
         {"-p udp -j REDIRECT --to-ports 1", 1, 1},
         {"-p tcp -j REDIRECT --to-ports 65535", 65535, 65535},
@@ -221,6 +221,17 @@ TEST redirect_needs_a_protocol_and_a_valid_range(void) {
         ASSERT_MEM_EQm(ok[i].line, want, t + 32, 24);
         firc_xt_entry_clear(&e);
     }
+    firc_xt_entry_t v6_entry;
+    uint32_t v6_exts = 0;
+    ASSERT_EQ(FIRC_OK, enc(FIRC_IPT_PROTO_IPV6, "-p udp -j REDIRECT --to-ports 3553", &v6_entry, &v6_exts));
+    ASSERT_EQ(FIRC_XT_EXT_REDIRECT, v6_exts);
+    ASSERT_EQ_FMT(168u + 72u, v6_entry.len, "%u");
+    uint32_t flags;
+    memcpy(&flags, v6_entry.bytes + 168 + 32, sizeof(flags));
+    ASSERT_EQ(2u, flags);
+    ASSERT_EQ(13, v6_entry.bytes[168 + 32 + 36]);
+    ASSERT_EQ(225, v6_entry.bytes[168 + 32 + 37]);
+    firc_xt_entry_clear(&v6_entry);
     PASS();
 }
 

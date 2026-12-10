@@ -3643,6 +3643,12 @@ paths:
         The daemon's settings from firc.conf: each one's saved value, its
         class -- applied at once (live) or after a restart (restart) -- and
         the restart settings whose saved value is not in effect yet.
+        app.dnsProxy.forceRemap53 (boolean, default false) captures external
+        TCP/UDP 53 on app.link using NAT REDIRECT for both IPv4 and IPv6.
+        app.dnsProxy.forceRemap53Exclude (array of CIDR prefixes, default [])
+        adds destination exceptions to router addresses and connected LANs.
+        Both settings require a restart. This is ordinary DNS interception,
+        not encrypted DNS interception or a daemon-outage kill switch.
         `app.httpWeb.enabled` is not here: turning the web interface off from
         itself would lock you out of it.
       produces:

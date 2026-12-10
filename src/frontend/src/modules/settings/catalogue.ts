@@ -141,12 +141,41 @@ export const SECTIONS: Section[] = [
       ),
       row(
         () => t("Port 53 interception"),
-        () => t("Redirect clients' DNS to the proxy"),
+        () =>
+          t("Redirect DNS addressed to the router to the proxy; external resolvers are unchanged"),
         [
           {
             key: "app.dnsProxy.disableRemap53",
             label: () => t("Port 53 interception"),
             control: { kind: "switch", invert: true },
+          },
+        ],
+      ),
+      row(
+        () => t("Force external DNS interception"),
+        () =>
+          t(
+            "Capture TCP/UDP 53 on the selected LAN interfaces. DoH, DoT and DoQ are not intercepted; this is not a daemon-outage kill switch",
+          ),
+        [
+          {
+            key: "app.dnsProxy.forceRemap53",
+            label: () => t("Force external DNS interception"),
+            control: { kind: "switch" },
+          },
+        ],
+      ),
+      row(
+        () => t("DNS destination exceptions"),
+        () =>
+          t(
+            "Additional internal DNS networks in CIDR notation, one per line. Connected LAN networks and router addresses are already excluded",
+          ),
+        [
+          {
+            key: "app.dnsProxy.forceRemap53Exclude",
+            label: () => t("DNS destination exceptions"),
+            control: { kind: "names", placeholder: () => "10.20.0.53/32\nfd00:1234::/48" },
           },
         ],
       ),

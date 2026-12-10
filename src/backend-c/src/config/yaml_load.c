@@ -393,6 +393,10 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         }
         GET_OR_FAIL(get_bool(map_get(doc, dp, "disableRemap53"),
                              &c->dns_proxy.disable_remap53, &err));
+        GET_OR_FAIL(get_bool(map_get(doc, dp, "forceRemap53"), &c->dns_proxy.force_remap53, &err));
+        GET_OR_FAIL(get_string_list(doc, map_get(doc, dp, "forceRemap53Exclude"),
+                                    &c->dns_proxy.force_remap53_exclude,
+                                    &c->dns_proxy.n_force_remap53_exclude, &err));
         GET_OR_FAIL(get_bool(map_get(doc, dp, "disableDropAAAA"),
                              &c->dns_proxy.disable_drop_aaaa, &err));
         GET_OR_FAIL(get_bool(map_get(doc, dp, "disableStats"),

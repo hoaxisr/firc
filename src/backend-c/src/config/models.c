@@ -805,6 +805,10 @@ void firc_app_config_clear(firc_app_config_t *c)
     free(c->http_web.host.address);
     free(c->dns_proxy.host.address);
     free(c->dns_proxy.upstream.address);
+    for (size_t i = 0; i < c->dns_proxy.n_force_remap53_exclude; i++) {
+        free(c->dns_proxy.force_remap53_exclude[i]);
+    }
+    free(c->dns_proxy.force_remap53_exclude);
     free(c->fakeip.v4.pool);
     free(c->fakeip.v6.pool);
     free(c->netfilter.iptables.chain_prefix);

@@ -304,7 +304,6 @@
   "Where the daemon listens for DNS": "Где демон слушает DNS",
   "Proxy port": "Порт прокси",
   "Port 53 interception": "Перехват порта 53",
-  "Redirect clients' DNS to the proxy": "Заворачивать DNS клиентов на прокси",
   "TTL ceiling": "Потолок TTL",
   "No client keeps an answer longer; the quarantine counts from it too": "Дольше клиент ответ не держит; от него же считается карантин",
   "Address entries in the pool, at most": "Записей адресов в пуле, максимум",
@@ -1208,5 +1207,10 @@
   "mask error": "ошибка маски",
   "VLESS encryption error": "ошибка VLESS encryption",
   "QUIC error": "ошибка QUIC",
-  "error on the router": "ошибка на роутере"
+  "error on the router": "ошибка на роутере",
+  "Redirect DNS addressed to the router to the proxy; external resolvers are unchanged": "Перенаправлять DNS к роутеру на прокси; внешние DNS-серверы не затрагиваются",
+  "Force external DNS interception": "Принудительно перехватывать внешний DNS",
+  "Capture TCP/UDP 53 on the selected LAN interfaces. DoH, DoT and DoQ are not intercepted; this is not a daemon-outage kill switch": "Перехватывать TCP/UDP 53 в выбранных локальных сетях. DoH, DoT и DoQ не перехватываются; опция не заменяет защиту при остановке демона",
+  "DNS destination exceptions": "Исключения для адресов DNS",
+  "Additional internal DNS networks in CIDR notation, one per line. Connected LAN networks and router addresses are already excluded": "Дополнительные внутренние DNS-сети в формате CIDR, по одной на строку. Подключённые локальные сети и адреса роутера уже исключены"
 }

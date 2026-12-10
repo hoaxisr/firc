@@ -7,6 +7,7 @@
 
 #include "firc/err.h"
 #include "firc/iptables.h"
+#include "firc/models.h"
 
 typedef struct firc_remap_addr {
     int family; /* AF_INET or AF_INET6 */
@@ -20,6 +21,8 @@ typedef struct firc_port_remap firc_port_remap_t;
 firc_port_remap_t *firc_port_remap_new(const char *chain_prefix, uint16_t from, uint16_t to,
                                    const firc_remap_addr_t *addrs, size_t n_addrs, firc_ipt_t *ipt4,
                                    firc_ipt_t *ipt6);
+/* Copies capture settings; call before enable. The ordinary router-address remap stays unchanged. */
+firc_err_t firc_port_remap_configure_capture(firc_port_remap_t *p, const firc_app_config_t *cfg);
 void firc_port_remap_free(firc_port_remap_t *p);
 
 firc_err_t firc_port_remap_enable(firc_port_remap_t *p);
