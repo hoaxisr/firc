@@ -63,6 +63,23 @@ test.describe("Router policies", () => {
     });
   }
 
+  test("a desync tunnel on an opkg device has the switch and writes it", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("d", "opkgtun2", { sources: [], desync: true })],
+      states: [state("d", "opkgtun2", { router: ROUTER })],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const d = tunnels.card("d");
+    await d.getByRole("button", { name: "Expand", exact: true }).click();
+    await expect(d.locator("[data-desync-connection] [data-router-policies]")).toBeVisible();
+    await d.getByRole("switch", { name: "Router policies" }).click();
+    await tunnels.save.click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(daemon.puts[0].tunnels[0].routerPolicies).toBe(true);
+    expect(daemon.puts[0].tunnels[0].desync).toBe(true);
+  });
+
   // Catches turning the switch off without saying the tunnel leaves the router's policies.
   test("turning it off says the record leaves every policy", async ({ page }) => {
     const { tunnels } = await cards(page, true, { state: "on", error: "" });

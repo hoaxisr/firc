@@ -1095,9 +1095,15 @@ TEST desync_rejects_inbounds(void) {
     PASS();
 }
 
-TEST desync_rejects_opkgtun_device(void) {
-    ASSERT(refused("tunnels:\n  - id: d1\n    device: opkgtun0\n    desync: true\n", "tunnels[0].device",
-                   "a desync tunnel needs a tunvless<N> device"));
+TEST desync_on_opkgtun_with_router_policies_loads(void) {
+    static const char doc[] = "tunnels:\n  - id: d1\n    device: opkgtun0\n    desync: true\n    routerPolicies: true\n";
+    firc_tunnels_t a = {0};
+    firc_tun_err_t e = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, sizeof doc - 1, &e));
+    ASSERT(a.t[0].desync);
+    ASSERT(a.t[0].router_policies);
+    ASSERT_STR_EQ("opkgtun0", a.t[0].device);
+    firc_tunnels_free(&a);
     PASS();
 }
 
@@ -1666,7 +1672,7 @@ int main(int argc, char **argv) {
     RUN_TEST(desync_must_be_a_bool);
     RUN_TEST(desync_rejects_sources);
     RUN_TEST(desync_rejects_inbounds);
-    RUN_TEST(desync_rejects_opkgtun_device);
+    RUN_TEST(desync_on_opkgtun_with_router_policies_loads);
     RUN_TEST(desync_rejects_own_tunnel_uplink);
     RUN_TEST(desync_rejects_as_other_uplink);
     RUN_TEST(desync_flip_changes_argv);

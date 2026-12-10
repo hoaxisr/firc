@@ -928,9 +928,6 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         if (t->router_policies && !firc_tundev_is_opkg(t->device)) {
             return fail(c, "routerPolicies needs an opkgtun<N> device", "tunnels[%zu].routerPolicies", i);
         }
-        if (t->desync && firc_tundev_is_opkg(t->device)) {
-            return fail(c, "a desync tunnel needs a tunvless<N> device", "tunnels[%zu].device", i);
-        }
         for (size_t j = 0; j < i; j++) {
             if (firc_tunnel_index(&ts->t[j]) == firc_tunnel_index(t)) {
                 return fail(c, "device used twice", "tunnels[%zu].device", i);

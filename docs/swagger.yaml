@@ -2039,7 +2039,7 @@ definitions:
         type: string
       desync:
         default: false
-        description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; tunvless<N> only, never an uplink'
+        description: 'A tunnel with no sources, nodes or inbounds that carries each flow through desync on its own device; never an uplink'
         example: false
         type: boolean
       desyncFallback:
