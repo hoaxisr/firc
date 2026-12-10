@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { GroupsPage } from "./pages/GroupsPage";
 import { signedIn } from "./pages/session";
 
 type Rule = { enable: boolean; id: string; rule: string; type: string };
@@ -362,6 +363,33 @@ test.describe("A group with several lists", () => {
     await save.click();
     await expect(page.getByText("Fix the highlighted list address before saving")).toBeVisible();
     await expect(url).toBeFocused();
+    expect(state.puts).toHaveLength(0);
+  });
+  test("a blocked save shows a list address a search hides", async ({ page }) => {
+    const second = { ...makeGroup([makeList(2)]), id: "b1b2c3d4", name: "Video" };
+    const state = await setup(page, [makeGroup([makeList(1)]), second]);
+    const url = page.locator(".list-url-input").nth(1);
+    await url.fill("not a url");
+    await url.blur();
+    await new GroupsPage(page).search("Social");
+    await expect(url).toBeHidden();
+    await page.locator("#save-changes").click();
+    await expect(url).toBeFocused();
+    expect(state.puts).toHaveLength(0);
+  });
+
+  test("a blocked save leaves compact view to show the list address", async ({ page }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem("groups_view", JSON.stringify({ value: { compact: true } })),
+    );
+    const second = { ...makeGroup([makeList(1)]), id: "b1b2c3d4", name: "Video" };
+    const state = await setup(page, [makeGroup([makeList(1)]), second]);
+    await expect(page.locator(".list-url-input")).toHaveCount(0);
+    const name = page.locator(".group-header input.group-name").first();
+    await name.fill("Renamed");
+    await name.blur();
+    await page.locator("#save-changes").click();
+    await expect(page.locator(".list-url-input").first()).toBeFocused();
     expect(state.puts).toHaveLength(0);
   });
 });

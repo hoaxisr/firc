@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 
+import { groupPrefs } from "../../data/group-prefs.svelte";
 import { followGroupsLoad, setKnownGroups } from "../../data/known-groups.svelte";
 import { locale, t } from "../../data/locale.svelte";
 import { ChangeTracker } from "../../utils/change-tracker.svelte";
@@ -1333,6 +1334,7 @@ export class GroupsStore {
   }
 
   async saveChanges() {
+    if (this.#saving) return;
     const blocker = this.saveBlocker;
     if (blocker === "rules") {
       this.revealInvalidRule();
@@ -1491,6 +1493,10 @@ export class GroupsStore {
   #openGroup(groupId: string) {
     const index = this.data.findIndex((group) => group.id === groupId);
     if (index < 0) return false;
+    if (this.searchActive) {
+      this.forceVisibleGroup(groupId);
+      this.performSearch();
+    }
     this.renderGroupsLimit = Math.max(this.renderGroupsLimit, index + 1);
     this.open_state[groupId] = true;
     return true;
@@ -1500,6 +1506,7 @@ export class GroupsStore {
     const key = this.listUrlErrors.keys().next().value;
     if (key === undefined) return;
     toast.error(t("Fix the highlighted list address before saving"));
+    if (groupPrefs.current.compact) groupPrefs.current.compact = false;
     const [groupId] = key.split("/");
     if (!this.#openGroup(groupId)) return;
     await tick();
