@@ -35,8 +35,6 @@ async function listFiles(source, base) {
 
 function dashboardFiles(paths) {
   const best = new Map();
-  // Dashboard Icons publishes the same artwork in three formats. Keep every filename
-  // (including the light/dark variants) and choose one rendition for each.
   for (const format of ["png", "webp", "svg"]) {
     for (const path of paths) {
       if (!path.startsWith(format + "/") || !path.endsWith("." + format))
@@ -85,8 +83,6 @@ for (const [source, base] of Object.entries(sources)) {
       return id;
     }
 
-    // Only exceptional paths need a lookup for rendering a saved icon. IDs depend
-    // on the source path, so adding a similarly named icon cannot rename old IDs.
     const hash = createHash("sha256").update(path).digest("hex").slice(0, 32);
     const short = `${source}.!${hash}`;
     if (short in exceptions)

@@ -89,8 +89,6 @@ export function parseIconRegistry(value: unknown): string[] {
   return value;
 }
 
-// Serialized into a sandboxed frame. Keep the loader independent of this module
-// so the router's origin is never sent as the CORS Origin header.
 export async function fetchIconRegistryText(url: string, maxBytes: number): Promise<string> {
   const response = await fetch(url, {
     credentials: "omit",
@@ -127,8 +125,6 @@ function downloadIconRegistry(): Promise<string[]> {
     const frame = document.createElement("iframe");
     frame.hidden = true;
     frame.sandbox.add("allow-scripts");
-    // All interpolated values are FIRC code or constants. The registry body is
-    // returned as text and is never interpolated into the frame's document.
     frame.srcdoc = `<script>(${fetchIconRegistryText})(${JSON.stringify(ICON_REGISTRY_URL)},${maxBytes})
       .then(text => parent.postMessage(text, "*"), () => parent.postMessage(null, "*"))</script>`;
 

@@ -19,7 +19,6 @@ export default defineConfig(() => ({
       name: "minify-static-pony",
       apply: "build",
       async generateBundle() {
-        // Keep the existing classic script URL and optimize the copy shipped in dist.
         const source = await readFile(new URL("./static/pony.js", import.meta.url), "utf8");
         const { code } = await transformWithEsbuild(source, "pony.js", {
           minifyWhitespace: true,
