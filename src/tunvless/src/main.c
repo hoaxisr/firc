@@ -34,6 +34,7 @@
 #include "vldial.h"
 #include "stack.h"
 #include "pool.h"
+#include "urlcheck.h"
 #include "ifcfg.h"
 #include "transport.h"
 #include "roots.h"
@@ -66,7 +67,14 @@ static struct {
     int sources_n;
     int *want;                  /* --node: candidates in order of preference */
     size_t want_n, want_cap;
-    int active, by, interval_s;
+    int active, by, select, interval_s, selected_check_interval_s, tolerance_ms;
+    int idle_timeout_s, idle_timeout_set;
+    const char *check_raw[URLCHECK_MAX_URLS];
+    size_t check_raw_n;
+    struct url_parts check_urls[URLCHECK_MAX_URLS];
+    size_t check_urls_n;
+    struct status_spec check_status;
+    int check_status_set, check_strict;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
     const char *ca;
@@ -76,14 +84,16 @@ static struct {
     uint32_t fallback_mark;
     int fallback_mark_set;
     uint32_t table;
-    int silence_s, timeout_s, failback;
+    int silence_s, timeout_s, timeout_set, failback;
     struct tun_cfg tc;
     struct route routes[ROUTES_MAX];
     int routes_n;
 } g = {
     .active = 1,
     .by = POOL_BY_CONNECTION,
+    .select = POOL_SELECT_ORDER,
     .interval_s = POOL_INTERVAL_S,
+    .tolerance_ms = POOL_TOLERANCE_MS,
     .silence_s = POOL_SILENCE_S,
     .timeout_s = 8,
     .tc = { .dev = "tunvless0", .prefix = 32 },
@@ -92,6 +102,7 @@ static struct {
 static int g_links_only;        /* every source was a link, none a file */
 static int *g_sel;              /* candidates: --node, or every node */
 static size_t g_sel_n;
+static int *g_init_lat;         /* startup probe latencies parallel to g_sel[] */
 
 static void usage(FILE *f) {
     fprintf(f,
@@ -122,7 +133,11 @@ static void usage(FILE *f) {
 "      --fp NAME          chrome or firefox: the browser every node's TLS Hello\n"
 "                         imitates (default: the link's fp, firefox there, else chrome)\n"
 "      --check-url URL    check nodes by asking this http:// or https:// URL through them\n"
-"                         (a 204 for http, a TLS answer for https; default: 1.1.1.1, 8.8.8.8)\n"
+"                         (repeatable up to %d; single URL without --check-status keeps\n"
+"                         builtin fallback; 2+ URLs or --check-status run strict parallel\n"
+"                         HEAD probes over TLS 1.3 only, honoring --ca and --insecure)\n"
+"      --check-status S   expected HTTP status codes for --check-url (e.g. 204, 200-399,\n"
+"                         200/204 or *; requires --check-url; default * for 2+ URLs)\n"
 "\n"
 "The device:\n"
 "  -d, --dev NAME         device name (default tunvless0)\n"
@@ -146,6 +161,11 @@ static void usage(FILE *f) {
 "                         active node), site (by destination address), site-client\n"
 "                         (by client and destination); default connection\n"
 "      --interval S       health check period of each active node (default %d)\n"
+"      --select MODE      candidate selection: order (default) or latency (fastest TTFB)\n"
+"      --selected-check-interval S\n"
+"                         active slot liveness period in latency mode (1..interval-1, 0 off)\n"
+"      --tolerance MS     latency switch hysteresis in ms (0..10000, default %d)\n"
+"      --idle-timeout S   pause checks after S idle seconds (default 0 order, %d latency)\n"
 "\n"
 "Keeping the tunnel's own connections out of the tunnel (without either, a --route\n"
 "that covers a candidate's server gets a host route to it through its current gateway):\n"
@@ -153,7 +173,8 @@ static void usage(FILE *f) {
 "  -b, --bind-dev IFACE   send sockets to the server out of IFACE (SO_BINDTODEVICE)\n"
 "\n"
 "Other:\n"
-"  -t, --timeout S        probe timeout at startup and for --probe, seconds (default 8)\n"
+"  -t, --timeout S        probe timeout in seconds (default 8 for order/--probe, 1..600;\n"
+"                         default %d for latency startup and background checks, 1..60)\n"
 "      --silence S        reset a connection whose server stays silent for S seconds\n"
 "                         (default 20, 0 — never)\n"
 "      --failback         move a connection back to a higher node of the order once it\n"
@@ -161,7 +182,7 @@ static void usage(FILE *f) {
 "      --no-retry         exit when no candidate resolves or none answers at startup,\n"
 "                         instead of retrying\n"
 "  -V, --version\n"
-"  -h, --help\n", ACTIVE_MAX, POOL_INTERVAL_S);
+"  -h, --help\n", URLCHECK_MAX_URLS, ACTIVE_MAX, POOL_INTERVAL_S, POOL_TOLERANCE_MS, POOL_IDLE_TIMEOUT_S, POOL_LAT_TIMEOUT_S);
 }
 
 static int parse_uint(const char *s, uint32_t *out) {
@@ -227,7 +248,8 @@ static void raise_nofile(void) {
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
-       OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
+       OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
+       OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -259,6 +281,11 @@ static int parse_args(int argc, char **argv) {
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
         { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
+        { "check-status", required_argument, NULL, OPT_CHECK_STATUS },
+        { "select",   required_argument, NULL, OPT_SELECT },
+        { "selected-check-interval", required_argument, NULL, OPT_SELECTED_CHECK_INTERVAL },
+        { "tolerance", required_argument, NULL, OPT_TOLERANCE },
+        { "idle-timeout", required_argument, NULL, OPT_IDLE_TIMEOUT },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -303,6 +330,7 @@ static int parse_args(int argc, char **argv) {
         case 't':
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 600) goto bad;
             g.timeout_s = (int)v;
+            g.timeout_set = 1;
             break;
         case OPT_SILENCE:
             if (parse_uint(optarg, &v) != 0 || v > 3600) goto bad;
@@ -328,14 +356,36 @@ static int parse_args(int argc, char **argv) {
             if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
             g.fallback_mark_set = 1;
             break;
-        case OPT_CHECK_URL: {
-            char why[96];
-            if (probe_url_set(optarg, why, sizeof why) != 0) {
-                fprintf(stderr, LOG_E "--check-url: %s\n", why);
+        case OPT_CHECK_URL:
+            if (g.check_raw_n >= URLCHECK_MAX_URLS) {
+                fprintf(stderr, LOG_E "at most %d --check-url entries allowed\n", URLCHECK_MAX_URLS);
                 return 2;
             }
+            g.check_raw[g.check_raw_n++] = optarg;
             break;
-        }
+        case OPT_CHECK_STATUS:
+            if (status_spec_parse(optarg, &g.check_status) != 0) {
+                fprintf(stderr, LOG_E "invalid --check-status: %s\n", optarg);
+                return 2;
+            }
+            g.check_status_set = 1;
+            break;
+        case OPT_SELECT:
+            if ((g.select = pool_select_parse(optarg)) < 0) goto bad;
+            break;
+        case OPT_SELECTED_CHECK_INTERVAL:
+            if (parse_uint(optarg, &v) != 0 || v > 86400) goto bad;
+            g.selected_check_interval_s = (int)v;
+            break;
+        case OPT_TOLERANCE:
+            if (parse_uint(optarg, &v) != 0 || v > 10000) goto bad;
+            g.tolerance_ms = (int)v;
+            break;
+        case OPT_IDLE_TIMEOUT:
+            if (parse_uint(optarg, &v) != 0 || v > 86400) goto bad;
+            g.idle_timeout_s = (int)v;
+            g.idle_timeout_set = 1;
+            break;
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
             g.tc.tcp_port = (int)v;
@@ -356,12 +406,16 @@ static int parse_args(int argc, char **argv) {
         fprintf(stderr, LOG_E "--desync-fallback-mark must not be 0\n");
         return 2;
     }
+    if (g.check_status_set && !g.check_raw_n) {
+        fprintf(stderr, LOG_E "--check-status requires --check-url\n");
+        return 2;
+    }
     if (g.desync) {
         if (optind < argc || g.want_n || g.list || g.probe) {
             fprintf(stderr, LOG_E "--desync takes no nodes\n");
             return 2;
         }
-        if (probe_url()) {
+        if (g.check_raw_n || g.check_status_set) {
             fprintf(stderr, LOG_E "--desync has no nodes to check: --check-url does not apply\n");
             return 2;
         }
@@ -379,6 +433,51 @@ static int parse_args(int argc, char **argv) {
             return 2;
         }
     } else if (optind >= argc) { usage(stderr); return 2; }
+    if (g.check_raw_n == 1 && !g.check_status_set) {
+        char why[96];
+        if (probe_url_set(g.check_raw[0], why, sizeof why) != 0) {
+            fprintf(stderr, LOG_E "--check-url: %s\n", why);
+            return 2;
+        }
+    } else if (g.check_raw_n > 0) {
+        g.check_strict = 1;
+        for (size_t i = 0; i < g.check_raw_n; i++) {
+            char why[96];
+            if (urlcheck_parse(g.check_raw[i], &g.check_urls[g.check_urls_n], why, sizeof why) != 0) {
+                fprintf(stderr, LOG_E "--check-url: %s\n", why);
+                return 2;
+            }
+            g.check_urls_n++;
+        }
+        if (!g.check_status_set) g.check_status.any = 1;
+    }
+    if (!g.idle_timeout_set)
+        g.idle_timeout_s = g.select == POOL_SELECT_LATENCY ? POOL_IDLE_TIMEOUT_S : 0;
+    if (g.select == POOL_SELECT_LATENCY) {
+        if (!g.timeout_set) g.timeout_s = POOL_LAT_TIMEOUT_S;
+        if (g.timeout_s < 1 || g.timeout_s > 60) {
+            fprintf(stderr, LOG_E "--timeout must be between 1 and 60 with --select latency\n");
+            return 2;
+        }
+    }
+    if (g.failback && g.select == POOL_SELECT_LATENCY) {
+        fprintf(stderr, LOG_E "--failback cannot be combined with --select latency\n");
+        return 2;
+    }
+    if (g.selected_check_interval_s > 0) {
+        if (g.select != POOL_SELECT_LATENCY) {
+            fprintf(stderr, LOG_E "--selected-check-interval requires --select latency\n");
+            return 2;
+        }
+        if (g.selected_check_interval_s >= g.interval_s) {
+            fprintf(stderr, LOG_E "--selected-check-interval must be less than --interval\n");
+            return 2;
+        }
+    }
+    if (g.idle_timeout_s > 0 && g.idle_timeout_s < g.interval_s) {
+        fprintf(stderr, LOG_E "--idle-timeout must be at least --interval (or 0 to disable)\n");
+        return 2;
+    }
     g.sources = argv + optind;
     g.sources_n = argc - optind;
     if (ifcfg_parse_cidr(addr, &g.tc.addr, &g.tc.prefix) != 0) {
@@ -530,6 +629,9 @@ static int cmd_list(void) {
 }
 
 static int node_probe(const struct vless_node *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    if (g.check_strict)
+        return urlcheck_node(v, g.check_urls, g.check_urls_n, &g.check_status, timeout_s,
+                             NULL, NULL, hs, ttfb, why, why_n);
     probe_fell_back_clear();
     if (v->proto == VLESS_PROTO_HY2) return hy2_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
     if (v->proto == VLESS_PROTO_TT) return tt_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
@@ -583,19 +685,27 @@ static void *probe_worker(void *arg) {
     }
 }
 
+static void run_workers(size_t jobs, void *(*fn)(void *), void *arg) {
+    if (jobs < 1) jobs = 1;
+    if (jobs > 64) jobs = 64;
+    pthread_t t[64];
+    size_t made = 0;
+    if (jobs > 1) {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        tstack_set(&a, 256 * 1024);
+        while (made + 1 < jobs && pthread_create(&t[made], &a, fn, arg) == 0) made++;
+        pthread_attr_destroy(&a);
+    }
+    fn(arg);
+    for (size_t k = 0; k < made; k++) pthread_join(t[k], NULL);
+}
+
 /* --probe: the same check as at startup, with timings. */
 static int cmd_probe(void) {
     size_t want = g.jobs > 1 ? (size_t)g.jobs : 1;
     if (want > g_sel_n) want = g_sel_n;
-    pthread_t t[64];
-    size_t made = 0;
-    pthread_attr_t a;
-    pthread_attr_init(&a);
-    tstack_set(&a, 256 * 1024);
-    while (made + 1 < want && pthread_create(&t[made], &a, probe_worker, NULL) == 0) made++;
-    pthread_attr_destroy(&a);
-    probe_worker(NULL);
-    for (size_t k = 0; k < made; k++) pthread_join(t[k], NULL);
+    run_workers(want, probe_worker, NULL);
     return g_probe_found ? 0 : 1;
 }
 
@@ -741,9 +851,24 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
 /* The pool's view of a node. */
 static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     const struct vless_node *v = node;
-    if (v->proto == VLESS_PROTO_TT) {
-        int rc = tt_probe_ping(v, 0, timeout_s, why, why_n, hs);
+    if (g.check_strict) {
+        int rc = urlcheck_node(v, g.check_urls, g.check_urls_n, &g.check_status, timeout_s,
+                               NULL, NULL, hs, ttfb, why, why_n);
         if (rc == 0 && why_n) why[0] = 0;
+        return rc;
+    }
+    if (v->proto == VLESS_PROTO_TT) {
+        if (g.select != POOL_SELECT_LATENCY) {
+            int rc = tt_probe_ping(v, 0, timeout_s, why, why_n, hs);
+            if (rc == 0 && why_n) why[0] = 0;
+            return rc;
+        }
+        probe_fell_back_clear();
+        int rc = tt_probe_live(v, timeout_s, why, why_n, hs, ttfb);
+        int fell = rc == 0 && probe_fell_back();
+        if (rc == 0 && probe_url() && probe_warn_due(v->name, fell))
+            fprintf(stderr, LOG_W "node %s: %s\n", v->name, why);
+        if (rc == 0 && !fell && why_n) why[0] = 0;
         return rc;
     }
     int rc = node_probe(node, timeout_s, why, why_n, hs, ttfb);
@@ -804,11 +929,108 @@ static int probe_walk(const int *c, size_t n) {
     return -1;
 }
 
+struct lat_ctx {
+    pthread_mutex_t mu;
+    size_t next;
+    const char *reach_ok;
+};
+
+static void *lat_worker(void *arg) {
+    struct lat_ctx *ctx = arg;
+    for (;;) {
+        pthread_mutex_lock(&ctx->mu);
+        size_t k = ctx->next++;
+        pthread_mutex_unlock(&ctx->mu);
+        if (k >= g_sel_n) return NULL;
+        if (!ctx->reach_ok[k]) continue;
+        int c = g_sel[k];
+        const struct vless_node *v = vnode(c);
+        char why[256] = "";
+        int hs = -1, ttfb = -1;
+        struct ck pk;
+        int rc = ck_probe(pool_probe, v, g.timeout_s, why, sizeof why, &hs, &ttfb, &pk);
+        pool_note(c, rc == 0);
+        ctl_emit_check(v->name, c, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1,
+                       rc != 0 || why[0] ? why : "", &pk);
+        if (rc == 0) {
+            int ms = ttfb > 0 ? ttfb : 1;
+            g_init_lat[k] = ms;
+            fprintf(stderr, LOG_I "%s: %d ms\n", v->name, ms);
+        } else {
+            g_init_lat[k] = -1;
+            fprintf(stderr, LOG_I "%s: %s\n", v->name, why);
+        }
+    }
+}
+
+static int choose_node_latency(int *checked) {
+    unsigned step = 5;
+    free(g_init_lat);
+    g_init_lat = calloc(g_sel_n, sizeof(*g_init_lat));
+    char *reach_ok = calloc(g_sel_n, 1);
+    if (!g_init_lat || !reach_ok) {
+        free(reach_ok);
+        return -1;
+    }
+    for (;;) {
+        memset(g_init_lat, 0, g_sel_n * sizeof(*g_init_lat));
+        memset(reach_ok, 1, g_sel_n);
+        for (size_t at = 0; at < g_sel_n; at += POOL_WALK_DOWN) {
+            size_t m = g_sel_n - at < POOL_WALK_DOWN ? g_sel_n - at : POOL_WALK_DOWN;
+            const void *nd[POOL_WALK_DOWN];
+            char ok[POOL_WALK_DOWN];
+            int err[POOL_WALK_DOWN] = { 0 };
+            for (size_t j = 0; j < m; j++) nd[j] = vnode(g_sel[at + j]);
+            int reach_ms = g.timeout_s * 1000 < POOL_REACH_MS ? g.timeout_s * 1000 : POOL_REACH_MS;
+            if (pool_reach_some(&g_proto, nd, m, reach_ms, ok, err) < 0)
+                memset(ok, 1, sizeof ok);
+            for (size_t j = 0; j < m; j++) {
+                reach_ok[at + j] = ok[j];
+                if (!ok[j]) {
+                    int c = g_sel[at + j];
+                    const struct vless_node *v = vnode(c);
+                    g_init_lat[at + j] = -1;
+                    pool_note(c, 0);
+                    const char *t = tr_dial_strerror(err[j]);
+                    struct ck dk;
+                    tr_dial_ck(err[j], &dk);
+                    fprintf(stderr, LOG_I "%s: %s\n", v->name, t ? t : "no TCP answer");
+                    ctl_emit_check(v->name, c, 0, -1, -1, t ? t : "no TCP answer", &dk);
+                }
+            }
+        }
+        struct lat_ctx ctx = { .mu = PTHREAD_MUTEX_INITIALIZER, .next = 0, .reach_ok = reach_ok };
+        size_t jobs = g.jobs > 0 ? (size_t)g.jobs : 10;
+        if (jobs > g_sel_n) jobs = g_sel_n;
+        run_workers(jobs, lat_worker, &ctx);
+        pthread_mutex_destroy(&ctx.mu);
+
+        int best = -1, best_ms = 0;
+        for (size_t k = 0; k < g_sel_n; k++) {
+            if (g_init_lat[k] > 0 && (best < 0 || g_init_lat[k] < best_ms)) {
+                best = g_sel[k];
+                best_ms = g_init_lat[k];
+            }
+        }
+        if (best >= 0) {
+            fprintf(stderr, LOG_I "chose %s (%d ms)\n", vnode(best)->name, best_ms);
+            *checked = 1;
+            free(reach_ok);
+            return best;
+        }
+        if (!retry_wait(&step, "no node answered")) {
+            free(reach_ok);
+            return -1;
+        }
+    }
+}
+
 /* The node to bring the device up with: a named one, or with --no-probe the first candidate, as it
  * is; otherwise the first candidate that answers a probe. -1 — none. *checked — it was probed. */
 static int choose_node(int *checked) {
     *checked = 0;
     if (named() || g.no_probe) return g_sel[0];
+    if (g.select == POOL_SELECT_LATENCY) return choose_node_latency(checked);
     unsigned step = 5;
     for (size_t at = 0; at < g_sel_n; at += POOL_WALK_DOWN) {
         size_t m = g_sel_n - at < POOL_WALK_DOWN ? g_sel_n - at : POOL_WALK_DOWN;
@@ -1120,12 +1342,19 @@ int main(int argc, char **argv) {
         .checked = checked,
         .active = g.active,
         .by = g.by,
+        .select = g.select,
+        .probe_timeout_s = g.select == POOL_SELECT_LATENCY ? g.timeout_s : 0,
+        .selected_check_interval_s = g.selected_check_interval_s,
+        .tolerance_ms = g.tolerance_ms,
+        .idle_timeout_s = g.idle_timeout_s,
+        .init_lat = g_init_lat,
         .interval_s = g.interval_s,
         .silence_s = g.silence_s,
         .failback = g.failback,
         .v6_changed = on_v6,
     };
     rc = vless_tunnel_run(&g.tc, &pc, on_ready, NULL);
+    free(g_init_lat);
     kept_remove();
     return rc;
 }
