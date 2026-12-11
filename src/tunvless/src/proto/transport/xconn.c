@@ -1506,9 +1506,11 @@ int xs_wait(const struct xs *s, int timeout_ms) {
     struct xconn *x = s->x;
     uint64_t dl = tr_mono_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
     int had_room = room_open(s);
+    int had_st = xs_status(s);
     for (;;) {
         if (xs_ready(s)) return 1;
         if (x->state != XC_LIVE) return 1;
+        if (!had_st && xs_status(s)) return 0;
         if (!had_room && room_open(s)) return 0;
         int queued = xconn_wants_out(x);
         if (buffered(x)) {

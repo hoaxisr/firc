@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -7,6 +9,7 @@
 #include "hy2node.h"
 #include "hy2run.h"
 #include "client.h"
+#include "pstream.h"
 
 struct pr {
     struct hy2c *c;
@@ -76,19 +79,21 @@ static void p_closed(void *u, int reason, const char *why) {
     snprintf(p->why, sizeof p->why, "%s", why && why[0] ? why : "the connection closed");
 }
 
-static void closed_ck(struct pr *p) {
-    if (hy2c_fail_ck(p->c, &p->ck)) return;
-    int t = hy2c_tls_code(p->c);
+static void hy2_closed_ck(struct hy2c *c, struct ck *ck) {
+    if (hy2c_fail_ck(c, ck)) return;
+    int t = hy2c_tls_code(c);
     if (t) {
-        ck_fill(&p->ck, (enum ck_code)t, NULL);
-    } else if (hy2c_by_peer(p->c)) {
+        ck_fill(ck, (enum ck_code)t, NULL);
+    } else if (hy2c_by_peer(c)) {
         char a[64];
-        hy2c_peer_reason(p->c, a, sizeof a);
-        ck_fill(&p->ck, CK_QUIC_CLOSED, a);
+        hy2c_peer_reason(c, a, sizeof a);
+        ck_fill(ck, CK_QUIC_CLOSED, a);
     } else {
-        ck_fill(&p->ck, CK_QUIC, NULL);
+        ck_fill(ck, CK_QUIC, NULL);
     }
 }
+
+static void closed_ck(struct pr *p) { hy2_closed_ck(p->c, &p->ck); }
 
 static const struct hy2c_ops g_ops = {
     .on_ready = p_ready,
@@ -264,4 +269,315 @@ int hy2_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t
 
 int hy2_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
     return probe(n, timeout_s, why, why_n, NULL, NULL, PROBE6_TARGETS, sizeof PROBE6_TARGETS / sizeof PROBE6_TARGETS[0]);
+}
+
+struct hy2_ps_blk {
+    struct hy2_ps_blk *next;
+    size_t off, n;
+    unsigned char d[];
+};
+
+struct hy2_ps {
+    struct pstream base;
+    struct hy2c *c;
+    int64_t sid;
+    struct hy2_ps_blk *qh, *qt;
+    int ready, open, fin, ended_clean, refused, closed, oom, err;
+    char why[160], msg[128];
+    struct ck ck;
+};
+
+static uint64_t hy2_now_ms(void) { return now_ns() / 1000000u; }
+
+static void hy2_ps_set_ck(struct hy2_ps *p, int rc) {
+    if (rc >= 0 || rc == PSTREAM_ETIMEOUT || rc == PSTREAM_ECANCEL) return;
+    struct ck cur;
+    ck_get(&cur);
+    if (cur.code != CK_OTHER) return;
+    if (p->refused) {
+        ck_set(CK_TARGET_UNREACHABLE, p->msg);
+    } else if (p->closed && p->c) {
+        struct ck k;
+        hy2_closed_ck(p->c, &k);
+        ck_set(k.code, k.arg);
+    } else if (p->oom) {
+        ck_set(CK_LOCAL, NULL);
+    } else {
+        ck_set(CK_QUIC, NULL);
+    }
+}
+
+static void hp_ready(void *u, uint64_t rx, int udp) {
+    (void)rx; (void)udp;
+    ((struct hy2_ps *)u)->ready = 1;
+}
+
+static void hp_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
+    struct hy2_ps *p = u;
+    if (!p->open || sid != p->sid) return;
+    if (n) {
+        struct hy2_ps_blk *b = malloc(sizeof(*b) + n);
+        if (!b) { p->oom = 1; p->err = HY2_RUN_CLOSED; return; }
+        b->next = NULL;
+        b->off = 0;
+        b->n = n;
+        memcpy(b->d, d, n);
+        if (p->qt) p->qt->next = b;
+        else p->qh = b;
+        p->qt = b;
+    }
+    if (fin) p->fin = 1;
+}
+
+static void hp_sid(void *u, int64_t sid) { (void)u; (void)sid; }
+static void hp_none(void *u) { (void)u; }
+
+static void hp_refused(void *u, int64_t sid, const char *msg) {
+    struct hy2_ps *p = u;
+    if (!p->open || sid != p->sid) return;
+    p->refused = 1;
+    p->err = HY2_RUN_CLOSED;
+    snprintf(p->msg, sizeof p->msg, "%s", msg ? msg : "");
+    snprintf(p->why, sizeof p->why, "%s", msg && msg[0] ? msg : "stream refused");
+}
+
+static void hp_sclose(void *u, int64_t sid, int how) {
+    struct hy2_ps *p = u;
+    if (!p->open || sid != p->sid) return;
+    if (how == HY2C_END_CLEAN) p->ended_clean = 1;
+    else p->err = HY2_RUN_CLOSED;
+}
+
+static void hp_udp(void *u, uint32_t s, const char *a, size_t an, const uint8_t *d, size_t n) {
+    (void)u; (void)s; (void)a; (void)an; (void)d; (void)n;
+}
+
+static void hp_closed(void *u, int reason, const char *why) {
+    struct hy2_ps *p = u;
+    (void)reason;
+    p->closed = 1;
+    p->err = HY2_RUN_CLOSED;
+    snprintf(p->why, sizeof p->why, "%s", why && why[0] ? why : "the connection closed");
+}
+
+static const struct hy2c_ops g_hp_ops = {
+    .on_ready = hp_ready,
+    .on_stream_data = hp_data,
+    .on_stream_writable = hp_sid,
+    .on_streams_open = hp_none,
+    .on_stream_refused = hp_refused,
+    .on_stream_close = hp_sclose,
+    .on_udp = hp_udp,
+    .on_closed = hp_closed,
+};
+
+static int hy2_ps_pump(struct hy2_ps *p, uint64_t dl_ms, pstream_stop_fn stop, void *ud) {
+    if (stop && stop(ud)) return PSTREAM_ECANCEL;
+    hy2c_flush(p->c);
+    if (p->err) return p->err;
+    uint64_t now = hy2_now_ms();
+    if (now >= dl_ms) return PSTREAM_ETIMEOUT;
+    uint64_t rem = dl_ms - now;
+    int left = rem > 600000 ? 600000 : (int)rem;
+    int qt = hy2c_timeout_ms(p->c);
+    int tmo = left;
+    if (qt >= 0 && qt < tmo) tmo = qt;
+    if (stop && tmo > 200) tmo = 200;
+    int fd = hy2c_fd(p->c);
+    if (fd < 0 || hy2c_closed(p->c)) return p->err ? p->err : HY2_RUN_CLOSED;
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    int pr = poll(&pf, 1, tmo);
+    if (pr > 0 && (pf.revents & (POLLIN | POLLERR | POLLHUP)))
+        hy2c_on_readable(p->c);
+    if (hy2c_deadline_ns(p->c) <= now_ns()) hy2c_on_timer(p->c);
+    hy2c_flush(p->c);
+    if (stop && stop(ud)) return PSTREAM_ECANCEL;
+    return p->err ? p->err : (hy2_now_ms() >= dl_ms ? PSTREAM_ETIMEOUT : 0);
+}
+
+static int hy2_ps_write(struct pstream *s, const unsigned char *buf, size_t n, uint64_t dl_ms,
+                        pstream_stop_fn stop, void *ud) {
+    struct hy2_ps *p = (struct hy2_ps *)s;
+    while (n > 0) {
+        if (p->err) { hy2_ps_set_ck(p, p->err); return p->err; }
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        if (hy2_now_ms() >= dl_ms) return PSTREAM_ETIMEOUT;
+        ssize_t w = hy2c_tcp_send(p->c, p->sid, buf, n);
+        if (w > 0) {
+            buf += (size_t)w;
+            n -= (size_t)w;
+            hy2c_flush(p->c);
+            continue;
+        }
+        if (w == QC_EAGAIN || w == 0) {
+            int rc = hy2_ps_pump(p, dl_ms, stop, ud);
+            if (rc) { hy2_ps_set_ck(p, rc); return rc; }
+            continue;
+        }
+        hy2_ps_set_ck(p, (int)w);
+        return (int)w;
+    }
+    return 0;
+}
+
+static int hy2_ps_read(struct pstream *s, unsigned char *buf, size_t cap, size_t *got, uint64_t dl_ms,
+                       pstream_stop_fn stop, void *ud) {
+    struct hy2_ps *p = (struct hy2_ps *)s;
+    *got = 0;
+    while (!p->qh) {
+        if (p->oom) { hy2_ps_set_ck(p, HY2_RUN_CLOSED); return HY2_RUN_CLOSED; }
+        if (p->fin || p->ended_clean) return 0;
+        if (p->err) { hy2_ps_set_ck(p, p->err); return p->err; }
+        int rc = hy2_ps_pump(p, dl_ms, stop, ud);
+        if (p->oom) { hy2_ps_set_ck(p, HY2_RUN_CLOSED); return HY2_RUN_CLOSED; }
+        if (p->qh) break;
+        if (p->fin || p->ended_clean) return 0;
+        if (rc) { hy2_ps_set_ck(p, rc); return rc; }
+    }
+    size_t taken = 0;
+    while (p->qh && taken < cap) {
+        struct hy2_ps_blk *b = p->qh;
+        size_t avail = b->n - b->off;
+        size_t step = avail < cap - taken ? avail : cap - taken;
+        memcpy(buf + taken, b->d + b->off, step);
+        b->off += step;
+        taken += step;
+        if (b->off == b->n) {
+            p->qh = b->next;
+            if (!p->qh) p->qt = NULL;
+            free(b);
+        }
+    }
+    if (taken && p->c) {
+        /* Replenish QUIC stream/connection credit so >2 MiB downloads do not stall. */
+        if (!p->ended_clean && !p->err) hy2c_tcp_consumed(p->c, p->sid, taken);
+        else if (p->ended_clean) hy2c_conn_consumed(p->c, taken);
+        hy2c_flush(p->c);
+    }
+    *got = taken;
+    return 0;
+}
+
+static void hy2_ps_close(struct pstream *s) {
+    struct hy2_ps *p = (struct hy2_ps *)s;
+    if (p->c) {
+        if (p->open && !p->ended_clean && !p->err) hy2c_tcp_close(p->c, p->sid);
+        hy2c_close(p->c);
+        hy2c_free(p->c);
+    }
+    while (p->qh) {
+        struct hy2_ps_blk *b = p->qh;
+        p->qh = b->next;
+        free(b);
+    }
+    free(p);
+}
+
+static const struct pstream_ops g_hy2_ps_ops = {
+    .write = hy2_ps_write,
+    .read = hy2_ps_read,
+    .close = hy2_ps_close,
+};
+
+int hy2_pstream_open(const struct vless_node *n, const char *host, uint16_t port,
+                     uint64_t dl_ms, pstream_stop_fn stop, void *ud,
+                     struct pstream **out, int *handshake_ms, char *why, size_t why_n) {
+    *out = NULL;
+    if (handshake_ms) *handshake_ms = -1;
+    uint64_t t0 = hy2_now_ms();
+    if (t0 >= dl_ms) { snprintf(why, why_n, "timeout"); return PSTREAM_ETIMEOUT; }
+
+    struct hy2_nodecfg cfg;
+    for (unsigned i = 0;; i++) {
+        if (stop && stop(ud)) { snprintf(why, why_n, "canceled"); return PSTREAM_ECANCEL; }
+        int count = hy2_nodecfg(n, i, &cfg);
+        if (count < 0) {
+            if (count == HY2_ENOADDR) {
+                snprintf(why, why_n, "%s does not resolve", n->host);
+                ck_set(CK_DNS, NULL);
+            } else if (count == HY2_EPIN) {
+                snprintf(why, why_n, "pinSHA256: not a hex SHA-256");
+                ck_set(CK_BAD_LINK, "pinSHA256");
+            } else {
+                snprintf(why, why_n, "out of memory");
+                ck_set(CK_LOCAL, NULL);
+            }
+            return count;
+        }
+        cfg.c.qc.keepalive_ms = 0;
+        cfg.c.qc.hop_mode = 0;
+        struct hy2_ps *p = calloc(1, sizeof(*p));
+        if (!p) {
+            snprintf(why, why_n, "out of memory");
+            ck_set(CK_LOCAL, NULL);
+            return HY2_RUN_CLOSED;
+        }
+        p->base.ops = &g_hy2_ps_ops;
+        int rc = hy2c_open(&cfg.c, &g_hp_ops, p, &p->c);
+        if (rc == 0) {
+            uint64_t hear = hy2_now_ms() + HY2_ANSWER_MS;
+            if (hear > dl_ms) hear = dl_ms;
+            while (!p->ready && !p->err) {
+                rc = hy2_ps_pump(p, hear, stop, ud);
+                if (rc) break;
+            }
+            int silent = !p->ready && !p->err && rc == PSTREAM_ETIMEOUT && !heard(p->c);
+            if (silent && n->ports[0])
+                snprintf(p->why, sizeof p->why, "no answer from %s on port %u", cfg.ip, (unsigned)cfg.c.qc.port);
+            else if (silent)
+                snprintf(p->why, sizeof p->why, "no answer from %s", cfg.ip);
+            else if (!p->ready && !p->err && rc == PSTREAM_ETIMEOUT && heard(p->c) && hy2_now_ms() < dl_ms) {
+                rc = 0;
+                while (!p->ready && !p->err) {
+                    rc = hy2_ps_pump(p, dl_ms, stop, ud);
+                    if (rc) break;
+                }
+            }
+            if (silent) ck_fill_int(&p->ck, CK_HY2_NO_ANSWER, cfg.c.qc.port);
+            else if (p->closed) hy2_closed_ck(p->c, &p->ck);
+            else if (!p->ready && rc != PSTREAM_ECANCEL) ck_fill(&p->ck, CK_QUIC, NULL);
+            if (!p->ready && !p->why[0]) {
+                if (rc == PSTREAM_ECANCEL) snprintf(p->why, sizeof p->why, "canceled");
+                else if (rc == PSTREAM_ETIMEOUT) snprintf(p->why, sizeof p->why, "timeout");
+                else snprintf(p->why, sizeof p->why, "no answer from %s", cfg.ip);
+            }
+        } else {
+            snprintf(p->why, sizeof p->why, "cannot open a socket to %s (%d)", cfg.ip, rc);
+            ck_fill(&p->ck, CK_LOCAL, NULL);
+        }
+        if (p->ready) {
+            if (handshake_ms) *handshake_ms = (int)(hy2_now_ms() - t0);
+            while (!p->open && !p->err) {
+                int orc = hy2c_tcp_open(p->c, host, port, &p->sid);
+                if (orc == 0) { p->open = 1; break; }
+                if (orc != QC_EAGAIN) { p->err = orc; break; }
+                orc = hy2_ps_pump(p, dl_ms, stop, ud);
+                if (orc) { p->err = orc; break; }
+            }
+            if (p->open && !p->err) {
+                hy2c_flush(p->c);
+                *out = &p->base;
+                return 0;
+            }
+            rc = p->err ? p->err : HY2_RUN_CLOSED;
+            snprintf(why, why_n, "%s",
+                     p->why[0] ? p->why
+                     : rc == PSTREAM_ECANCEL ? "canceled"
+                     : rc == PSTREAM_ETIMEOUT ? "timeout"
+                     : "cannot open stream");
+            hy2_ps_set_ck(p, rc);
+            hy2_ps_close(&p->base);
+            return rc;
+        }
+        char saved_why[sizeof p->why];
+        struct ck saved_ck = p->ck;
+        snprintf(saved_why, sizeof saved_why, "%s", p->why);
+        hy2_ps_close(&p->base);
+        if (rc == PSTREAM_ECANCEL || i + 1 >= (unsigned)count || hy2_now_ms() >= dl_ms) {
+            snprintf(why, why_n, "%s", saved_why);
+            if (rc != PSTREAM_ECANCEL && saved_ck.code != CK_OTHER)
+                ck_set(saved_ck.code, saved_ck.arg);
+            return rc ? rc : PSTREAM_ETIMEOUT;
+        }
+    }
 }
