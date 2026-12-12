@@ -461,6 +461,7 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
         firc_sub_sock_t sock = {.mark = o->mark};
         curl_easy_setopt(curl, CURLOPT_URL, current);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "firc/" FIRC_VERSION);
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, left_ms);
         if (o->low_speed_bytes > 0 && o->low_speed_s > 0) {
