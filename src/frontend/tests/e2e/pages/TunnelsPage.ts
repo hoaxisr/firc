@@ -16,6 +16,7 @@ export const tunnel = (id: string, device: string, extra: Json = {}): Json => ({
   silence: 20,
   failback: true,
   filter: "",
+  filterNot: "",
   order: [],
   exclude: [],
   sources: [],

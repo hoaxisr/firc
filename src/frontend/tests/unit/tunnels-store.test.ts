@@ -88,6 +88,7 @@ const tunnel = (id: string, extra: Record<string, unknown> = {}) => ({
   silence: 20,
   failback: true,
   filter: "",
+  filterNot: "",
   order: [],
   exclude: [],
   sources: [
