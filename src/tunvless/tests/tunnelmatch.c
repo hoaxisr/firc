@@ -9090,6 +9090,228 @@ static void t_k_two_loops(void) {
     if (fd >= 0) close(fd);
 }
 
+struct tcp_fixture {
+    pthread_barrier_t step;
+    int stop, report, started, live, upstream;
+    uint32_t dst;
+};
+
+static int g_tcp_fixture_hold, g_tcp_fixture_dialed, g_tcp_fixture_stale;
+
+static int tcp_fixture_connect(const void *ctx, void *sess, int timeout) {
+    if (__atomic_load_n(&g_tcp_fixture_hold, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_tcp_fixture_dialed, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_tcp_fixture_hold, __ATOMIC_ACQUIRE)) usleep(1000);
+    }
+    return f_connect(ctx, sess, timeout);
+}
+
+static int tcp_fixture_stale(const void *ctx, const void *sess) {
+    (void)ctx;
+    (void)sess;
+    return g_tcp_fixture_stale;
+}
+
+static void *tcp_test_turns(void *arg) {
+    struct tcp_fixture *f = arg;
+    struct loop L;
+    struct tun_dev tun = { .fd = -1 };
+    worker_init(1);
+    g_slot_count = g_tcp_cap;
+    f->started = conn_table_init() == 0 && loop_open(&L, &tun, 0) == 0;
+    L.tcp = &g_tcp_lanes[0];
+    tcp_worker_ready(L.tcp, f->started ? L.efd : -1);
+    for (;;) {
+        pthread_barrier_wait(&f->step);
+        if (f->stop) break;
+        if (f->started) {
+            if (f->report) g_kb.at = now_ns() - KB_PERIOD_NS;
+            loop_turn(&L, 0);
+            f->live = g_live_n;
+            f->upstream = -1;
+            if (g_live_n) {
+                struct conn *c = &g_conns[g_live[0]];
+                f->dst = c->key.dst.v4;
+                if (!c->pending) f->upstream = pm_srv_of(c);
+            }
+        }
+        pthread_barrier_wait(&f->step);
+    }
+    if (f->started) {
+        tcp_retire(L.tcp, 0);
+        if (connq_release(g_conns) == 0) {
+            while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+            conn_table_free();
+        } else {
+            L.efd = -1;
+        }
+        loop_close(&L);
+    }
+    return NULL;
+}
+
+static void tcp_step(struct tcp_fixture *f) {
+    pthread_barrier_wait(&f->step);
+    pthread_barrier_wait(&f->step);
+}
+
+/* Deliberately pause the receiving loop between handoff and a close command. */
+static void t_k_worker_handoffs(void) {
+    k_fake();
+    static struct dialer_ops ops;
+    static struct dialer dial = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
+    ops = f_ops;
+    ops.connect = tcp_fixture_connect;
+    ops.stale = tcp_fixture_stale;
+    stack_setup(&dial);
+    struct tcp_fixture f = { .upstream = -1 };
+    if (pthread_barrier_init(&f.step, NULL, 2) != 0) {
+        check(0, "fixture: TCP worker barrier");
+        return;
+    }
+    g_tcp_n = 2;
+    g_tcp_cap = 8;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, tcp_test_turns, &f) != 0) {
+        check(0, "fixture: TCP worker thread");
+        g_tcp_n = 1;
+        pthread_barrier_destroy(&f.step);
+        return;
+    }
+    tcp_listener_ready(g_L.efd);
+    check(f.started && g_tcp_lanes[0].running, "fixture: TCP-only worker attached to its wakeup fd");
+
+    int local = k_dial(ip4(10, 7, 0, 1), 443, 1);
+    check(k_ready(local, 100) != NULL, "kernel TCP workers: the first redirected flow stays on the listener");
+    int remote = k_dial(FAKE(201), 443, 1);
+    spin(1);
+    int parked = g_park_n;
+    k_cmd("198.18.0.201 10.77.0.1\n\n", 0);
+    spin(1);
+    check(parked == 1 && g_park_n == 0 && !k_conn_of(remote) && g_tcp_lanes[0].n == 1,
+          "  a FakeIP answer hands a socket to the other owner before allocating it");
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    check(f.live == 1 && f.dst == ip4(10, 77, 0, 1) && f.upstream >= 0,
+          "  the worker owns the flow and dials the resolved address");
+
+    char out[4096], buf[8];
+    uint64_t rx, tx;
+    int n;
+    g_kb.sent_rx = g_kb.rx;
+    g_kb.sent_tx = g_kb.tx;
+    ssize_t up = remote >= 0 ? send(remote, "up", 2, MSG_NOSIGNAL) : -1;
+    ssize_t down = f.upstream >= 0 ? send(f.upstream, "down", 4, MSG_NOSIGNAL) : -1;
+    f.report = 1;
+    for (int i = 0; i < 10; i++) {
+        tcp_step(&f);
+        if (k_seen(remote) == 'D') break;
+        usleep(1000);
+    }
+    g_kb.at = now_ns() - KB_PERIOD_NS;
+    out_start();
+    loop_turn(&g_L, 0);
+    out_end(out, sizeof out);
+    kb_sum(out, &rx, &tx, &n);
+    check(up == 2 && down == 4 && n == 1 && rx == 4 && tx == 2 &&
+              recv(remote, buf, sizeof buf, MSG_DONTWAIT) == 4 && !memcmp(buf, "down", 4),
+          "  the listener reports the worker's upload and download bytes once");
+
+    g_tcp_cursor = 1;
+    int queued = k_dial(ip4(10, 7, 0, 2), 443, 1);
+    int missed = k_dial(FAKE(202), 443, 1);
+    spin(1);
+    check(g_tcp_lanes[0].n == 1 && g_park_n == 1, "fixture: one queued and one parked socket");
+
+    k_cmd("10.7.0.0/16\n198.18.0.201/32\n198.18.0.202/32\n\n", 1);
+    k_cmd("\n", 1);
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(g_L.lst_paused && k_seen(local) == 'R' && !strstr(out, "\"type\":\"close\""),
+          "  the close pauses dispatch and waits for the worker before acknowledging");
+
+    out_start();
+    tcp_step(&f);
+    spin(1);
+    out_end(out, sizeof out);
+    const char *four = strstr(out, "{\"type\":\"close\",\"count\":4}");
+    check(!g_L.lst_paused && g_park_n == 0 && f.live == 0 &&
+              k_seen(remote) == 'R' && k_seen(queued) == 'R' && k_seen(missed) == 'R' &&
+              count_of(out, "\"type\":\"close\"") == 2 && four &&
+              strstr(four, "{\"type\":\"close\",\"count\":0}"),
+          "  close acknowledges parked, queued and live sockets once, in command order");
+
+    __atomic_store_n(&g_tcp_fixture_hold, 1, __ATOMIC_RELEASE);
+    g_tcp_cursor = 1;
+    int dialing = k_dial(ip4(10, 7, 0, 3), 443, 1);
+    spin(1);
+    tcp_step(&f);
+    for (int i = 0; i < 100 && !__atomic_load_n(&g_tcp_fixture_dialed, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    check(f.live == 1 && f.upstream < 0 && __atomic_load_n(&g_tcp_fixture_dialed, __ATOMIC_ACQUIRE),
+          "fixture: the worker's session is with a connector");
+    k_cmd("10.7.0.0/16\n\n", 1);
+    k_cmd("10.7.0.0/16\n\n", 1);
+    out_start();
+    for (int i = 0; i < 3; i++) {
+        spin(1);
+        tcp_step(&f);
+    }
+    out_end(out, sizeof out);
+    const char *one = strstr(out, "{\"type\":\"close\",\"count\":1}");
+    check(f.live == 1 && k_seen(dialing) == 'W' && count_of(out, "\"type\":\"close\"") == 2 && one &&
+              strstr(one, "{\"type\":\"close\",\"count\":0}"),
+          "  overlapping closes count a pending session once and leave it with the connector");
+    __atomic_store_n(&g_tcp_fixture_hold, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < 100 && f.live; i++) {
+        tcp_step(&f);
+        if (f.live) usleep(1000);
+    }
+    check(!f.live && k_seen(dialing) == 'R', "  completion wakes the owner and resets the fenced client");
+
+    g_tcp_cursor = 1;
+    int stale = k_dial(ip4(10, 7, 0, 4), 443, 1);
+    spin(1);
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    check(f.upstream >= 0, "fixture: an established flow on the auxiliary loop");
+    g_tcp_fixture_stale = 1;
+    stack_nodes_changed();
+    tcp_step(&f);
+    check(!f.live && k_seen(stale) == 'R', "  the auxiliary observes a failover epoch");
+    g_tcp_fixture_stale = 0;
+
+    g_tcp_cursor = 1;
+    int retiring = k_dial(ip4(10, 7, 0, 5), 443, 1);
+    spin(1);
+    k_cmd("10.7.0.0/16\n\n", 1);
+    spin(1);
+    f.stop = 1;
+    pthread_barrier_wait(&f.step);
+    pthread_join(tid, NULL);
+    pthread_barrier_destroy(&f.step);
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(!g_L.lst_paused && k_seen(retiring) == 'R' && !g_tcp_lanes[0].running &&
+              strstr(out, "{\"type\":\"close\",\"count\":1}"),
+          "  a retiring owner resets its queued socket before completing the close");
+    int fallback = k_dial(ip4(10, 8, 0, 1), 443, 1);
+    check(k_ready(fallback, 100) != NULL, "  dispatch falls back to the remaining owner after a worker exits");
+
+    int clients[] = { local, remote, queued, missed, dialing, stale, retiring, fallback };
+    for (size_t i = 0; i < sizeof clients / sizeof clients[0]; i++)
+        if (clients[i] >= 0) close(clients[i]);
+    g_tcp_n = 1;
+    g_tcp_main_efd = -1;
+    k_reset();
+    srv_reset();
+}
+
 /* Catches a client error during the ring flush left to idle eviction instead of a reset. */
 static void t_k_flush_error(void) {
     static unsigned char big[1 << 19];
@@ -11861,6 +12083,7 @@ static void sock_part(void) {
     t_ktcp_v6_real_without_v6_node_is_refused();
     t_ktcp_v4_real_unchanged();
     t_k_two_loops();
+    t_k_worker_handoffs();
     t_k_flush_error();
     t_k_prefixes();
     mux_part();
