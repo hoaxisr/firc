@@ -1131,6 +1131,7 @@
   "The iperf3 server is busy: all ports {ports} are taken by other tests right now. Try later or pick another server in Settings.": "Сервер iperf3 занят: все порты {ports} сейчас заняты другими тестами. Попробуйте позже или выберите другой сервер в настройках.",
   "server busy": "сервер занят",
   "busy": "занят",
+  "Extended icon catalog unavailable": "Расширенный каталог иконок недоступен",
   "Group icon": "Иконка группы",
   "Group icon: {name}": "Иконка группы: {name}",
   "Choose a group icon": "Выбрать иконку группы",

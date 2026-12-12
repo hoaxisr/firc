@@ -1375,7 +1375,7 @@ TEST a_groups_icon_round_trips_and_none_is_not_written(void)
         "groups:\n"
         "  - id: d663876a\n"
         "    name: YouTube\n"
-        "    icon: YouTube\n"
+        "    icon: orz3.Color!YouTube\n"
         "    interface: nwg0\n"
         "    enable: true\n"
         "  - id: d663876b\n"
@@ -1383,19 +1383,19 @@ TEST a_groups_icon_round_trips_and_none_is_not_written(void)
         "    interface: nwg0\n"
         "    enable: true\n";
     ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
-    ASSERT_STR_EQ("YouTube", or_none(cfg.groups[0]->icon));
+    ASSERT_STR_EQ("orz3.Color!YouTube", or_none(cfg.groups[0]->icon));
     ASSERT(cfg.groups[1]->icon == NULL);
 
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
-    ASSERT(strstr(out, "icon: YouTube\n") != NULL);
+    ASSERT(strstr(out, "icon: orz3.Color!YouTube\n") != NULL);
     ASSERTm("written once, for the group that has one", strstr(strstr(out, "icon:") + 1, "icon:") == NULL);
 
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
-    ASSERT_STR_EQ("YouTube", or_none(back.groups[0]->icon));
+    ASSERT_STR_EQ("orz3.Color!YouTube", or_none(back.groups[0]->icon));
     ASSERT(back.groups[1]->icon == NULL);
     char *again = NULL;
     size_t again_len = 0;

@@ -3361,11 +3361,11 @@ TEST the_icon_route_sets_and_clears_it_without_touching_the_kernel(void) {
     fake_ct_add(h->ctk, AF_INET, src, dst, reply, mark | FIRC_MARK_HANDLED);
     size_t msgs = fake_rtnl_messages(h->kernel, NULL, 0);
 
-    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"YouTube\"}", &out));
-    ASSERT(has_icon(out, "YouTube"));
+    ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":\"blackmatrix7.qure!color!YouTube\"}", &out));
+    ASSERT(has_icon(out, "blackmatrix7.qure!color!YouTube"));
     ASSERT_STR_EQ("g", jstr(out, "name"));
     cJSON_Delete(out);
-    ASSERT_STR_EQ("YouTube", firc_ruleset_group(only_group(h))->icon);
+    ASSERT_STR_EQ("blackmatrix7.qure!color!YouTube", firc_ruleset_group(only_group(h))->icon);
     ASSERT_EQ(200, do_request("PUT", icon, "{\"icon\":null}", &out));
     ASSERT(has_icon(out, NULL));
     cJSON_Delete(out);
@@ -3383,14 +3383,14 @@ TEST the_icon_route_sets_and_clears_it_without_touching_the_kernel(void) {
     }
     ASSERT_EQ(400, do_request("PUT", icon, NULL, &out));
     cJSON_Delete(out);
-    ASSERT_EQ(404, do_request("PUT", "/api/v1/groups/0badc0de/icon", "{\"icon\":\"YouTube\"}", &out));
+    ASSERT_EQ(404, do_request("PUT", "/api/v1/groups/0badc0de/icon", "{\"icon\":\"blackmatrix7.qure!color!YouTube\"}", &out));
     cJSON_Delete(out);
 
     ASSERT_EQ_FMTm("the kernel was told nothing", msgs, fake_rtnl_messages(h->kernel, NULL, 0), "%zu");
     ASSERT_EQ_FMTm("no flow dropped", (size_t)0, fake_ct_deletes(h->ctk), "%zu");
     ASSERT_EQ_FMT(mark, installed_group_mark(h), "%u");
     ASSERT(firc_ruleset_routed(only_group(h)));
-    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g\",\"interface\":\"lo\",\"icon\":\"YouTube\"}", &out));
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g\",\"interface\":\"lo\",\"icon\":\"blackmatrix7.qure!color!YouTube\"}", &out));
     cJSON_Delete(out);
     ASSERTm("a full PUT tells the kernel", fake_rtnl_messages(h->kernel, NULL, 0) > msgs);
     harness_stop(h);
