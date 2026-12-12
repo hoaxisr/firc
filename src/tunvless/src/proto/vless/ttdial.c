@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -10,7 +12,9 @@
 #include "ttdial.h"
 #include "sublink.h"
 #include "xconn.h"
+#include "fmlink.h"
 #include "client.h"
+#include "pstream.h"
 
 #define TT_TICK_MS 1000
 #define TT_WAIT_MS 10000
@@ -1063,11 +1067,12 @@ static int tt_builtin(void *u, char *why, size_t why_n, size_t *which) {
                      sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0], which, &ours);
 }
 
-int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+static int tt_probe_do(const struct vless_node *n, int timeout_s, char *why, size_t why_n,
+                       int *hs, int *ttfb, int allow_cached) {
     if (hs) *hs = -1;
     if (ttfb) *ttfb = -1;
     if (why_n) why[0] = 0;
-    if (alive_fresh(n)) {
+    if (allow_cached && alive_fresh(n)) {
         snprintf(why, why_n, "ok, a live session passed its check");
         return 0;
     }
@@ -1079,6 +1084,14 @@ int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t 
     if (!tg[0].url) return rc;
     struct tfb f = { n, until, hs, ttfb };
     return probe_fallback(rc, ours, why, why_n, tt_builtin, &f);
+}
+
+int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_do(n, timeout_s, why, why_n, hs, ttfb, 1);
+}
+
+int tt_probe_live(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_do(n, timeout_s, why, why_n, hs, ttfb, 0);
 }
 
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
@@ -1119,4 +1132,180 @@ int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, 
     if (rc) d_ck(NULL, rc, n);
     xconn_free(x);
     return rc;
+}
+
+struct tt_ps {
+    struct pstream base;
+    struct xconn *x;
+    struct tt_sess s;
+    uint8_t eof;
+};
+
+static void tt_ps_ck(const struct tt_ps *ps, int rc) {
+    if (rc >= 0 || rc == PSTREAM_ETIMEOUT || rc == PSTREAM_ECANCEL) return;
+    struct ck cur;
+    ck_get(&cur);
+    if (cur.code != CK_OTHER) return;
+    d_ck(&ps->s, rc, NULL);
+}
+
+static int tt_ps_wait(struct tt_ps *ps, uint64_t dl_ms, pstream_stop_fn stop, void *ud, int for_write) {
+    if (stop && stop(ud)) return PSTREAM_ECANCEL;
+    uint64_t now = tr_mono_ms();
+    if (now >= dl_ms) return PSTREAM_ETIMEOUT;
+    uint64_t rem = dl_ms - now;
+    int tmo = rem > 200 ? 200 : (int)rem;
+    if (for_write && xs_ready(&ps->s.s)) {
+        /* xs_wait returns immediately when incoming data is queued; poll fd directly for WINDOW_UPDATE. */
+        if (ps->x->state != XC_LIVE) return ps->x->rc ? ps->x->rc : H2_ERESET;
+        if (ps->x->link.fd < 0) return TR_ECLOSED;
+        int buf = (!ps->x->link.plain && tls13_has_record(&ps->x->link.tls)) ||
+                  fm_pending(ps->x->link.tls.fm);
+        uint32_t xev = EPOLLIN | (xconn_wants_out(ps->x) ? EPOLLOUT : 0);
+        if (!buf) {
+            short ev = (short)(POLLIN | (xconn_wants_out(ps->x) ? POLLOUT : 0));
+            struct pollfd pf = { .fd = ps->x->link.fd, .events = ev, .revents = 0 };
+            int pr = poll(&pf, 1, tmo);
+            if (pr < 0) return errno == EINTR ? 0 : TR_EIO;
+            if (!pr) {
+                if (stop && stop(ud)) return PSTREAM_ECANCEL;
+                return tr_mono_ms() >= dl_ms ? PSTREAM_ETIMEOUT : 0;
+            }
+            xev = ((pf.revents & (POLLIN | POLLHUP | POLLERR)) ? EPOLLIN : 0) |
+                  ((pf.revents & POLLOUT) ? EPOLLOUT : 0);
+        }
+        if (xev && xconn_io(ps->x, xev, tr_mono_ms()) < 0)
+            return ps->x->rc ? ps->x->rc : TR_EIO;
+    } else {
+        xs_wait(&ps->s.s, tmo);
+    }
+    if (stop && stop(ud)) return PSTREAM_ECANCEL;
+    return tr_mono_ms() >= dl_ms ? PSTREAM_ETIMEOUT : 0;
+}
+
+static int tt_ps_write(struct pstream *s, const unsigned char *buf, size_t n, uint64_t dl_ms,
+                       pstream_stop_fn stop, void *ud) {
+    struct tt_ps *ps = (struct tt_ps *)s;
+    while (n > 0) {
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        if (tr_mono_ms() >= dl_ms) return PSTREAM_ETIMEOUT;
+        size_t chunk = n > 8192 ? 8192 : n;
+        long room = xs_room(&ps->s.s);
+        if (room > 0 && (size_t)room < chunk) chunk = (size_t)room;
+        int rc = xs_send(&ps->s.s, buf, chunk, 0);
+        if (rc == H2_EWINDOW) {
+            rc = tt_ps_wait(ps, dl_ms, stop, ud, 1);
+            if (rc) { tt_ps_ck(ps, rc); return rc; }
+            continue;
+        }
+        if (rc) { tt_ps_ck(ps, rc); return rc; }
+        buf += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static int tt_ps_read(struct pstream *s, unsigned char *buf, size_t cap, size_t *got, uint64_t dl_ms,
+                      pstream_stop_fn stop, void *ud) {
+    struct tt_ps *ps = (struct tt_ps *)s;
+    *got = 0;
+    if (ps->eof) return 0;
+    for (;;) {
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        size_t g = 0;
+        int rc = xs_read(&ps->s.s, buf, cap, &g);
+        if (rc == H2_ERESET && !xs_failed(&ps->s.s)) {
+            ps->eof = 1;
+            return 0;
+        }
+        if (rc) { tt_ps_ck(ps, rc); return rc; }
+        if (g > 0) { *got = g; return 0; }
+        if (tr_mono_ms() >= dl_ms) return PSTREAM_ETIMEOUT;
+        rc = tt_ps_wait(ps, dl_ms, stop, ud, 0);
+        if (rc == PSTREAM_ETIMEOUT && xs_ready(&ps->s.s)) continue;
+        if (rc) { tt_ps_ck(ps, rc); return rc; }
+    }
+}
+
+static void tt_ps_close(struct pstream *s) {
+    struct tt_ps *ps = (struct tt_ps *)s;
+    if (ps->s.s.x) xs_close(&ps->s.s);
+    if (ps->x) xconn_free(ps->x);
+    free(ps);
+}
+
+static const struct pstream_ops g_tt_ps_ops = {
+    .write = tt_ps_write,
+    .read = tt_ps_read,
+    .close = tt_ps_close,
+};
+
+int tt_pstream_open(const struct vless_node *n, const char *host, uint16_t port,
+                    uint64_t dl_ms, pstream_stop_fn stop, void *ud,
+                    struct pstream **out, int *handshake_ms, char *why, size_t why_n) {
+    *out = NULL;
+    if (handshake_ms) *handshake_ms = -1;
+    if (stop && stop(ud)) { snprintf(why, why_n, "canceled"); return PSTREAM_ECANCEL; }
+    uint64_t t0 = tr_mono_ms();
+    if (t0 >= dl_ms) {
+        snprintf(why, why_n, "timeout");
+        ck_set(CK_TT_CONNECT_TIMEOUT, NULL);
+        return PSTREAM_ETIMEOUT;
+    }
+    uint64_t rem_s = (dl_ms - t0 + 999) / 1000;
+    int timeout_s = rem_s > 600 ? 600 : (rem_s < 1 ? 1 : (int)rem_s);
+
+    struct tt_ps *ps = calloc(1, sizeof(*ps));
+    if (!ps) {
+        snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
+        return TR_EIO;
+    }
+    ps->base.ops = &g_tt_ps_ops;
+
+    struct tr_node tn;
+    sl_tr_node(n, &tn);
+    ps->x = xconn_new_conf(&tn, -1, 0, &TT_H2);
+    if (!ps->x) {
+        free(ps);
+        snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
+        return TR_EIO;
+    }
+    int rc = xconn_dial(ps->x, timeout_s);
+    if (rc) {
+        snprintf(why, why_n, "%s", d_strerror(rc));
+        d_ck(NULL, rc, n);
+        tt_ps_close(&ps->base);
+        return rc;
+    }
+    if (handshake_ms) *handshake_ms = (int)(tr_mono_ms() - t0);
+    ps->s.port = port;
+    snprintf(ps->s.host, sizeof ps->s.host, "%s", host);
+    rc = stream_open(ps->x, n, &ps->s);
+    while (!rc && !xs_status(&ps->s.s) && !xs_failed(&ps->s.s)) {
+        rc = tt_ps_wait(ps, dl_ms, stop, ud, 0);
+        if (rc == PSTREAM_ETIMEOUT && xs_status(&ps->s.s)) rc = 0;
+        if (rc) break;
+    }
+    if (!rc && xs_status(&ps->s.s) != 200) {
+        ps->s.st = S_STREAM;
+        int st = xs_status(&ps->s.s);
+        rc = st == 407 ? TT_EAUTH : st ? H2_ESTATUS : xs_failed(&ps->s.s) ? (ps->x->rc ? ps->x->rc : H2_ERESET) : TT_ETIME;
+        snprintf(why, why_n, "%s", d_why(&ps->s, rc));
+        d_ck(&ps->s, rc, n);
+    } else if (rc) {
+        snprintf(why, why_n, "%s",
+                 rc == PSTREAM_ECANCEL ? "canceled"
+                 : rc == PSTREAM_ETIMEOUT ? "timeout"
+                 : d_strerror(rc));
+        if (rc == PSTREAM_ETIMEOUT) ck_set(CK_TT_CONNECT_TIMEOUT, NULL);
+        else if (rc != PSTREAM_ECANCEL) d_ck(&ps->s, rc, n);
+    }
+    if (rc) {
+        tt_ps_close(&ps->base);
+        return rc;
+    }
+    *out = &ps->base;
+    return 0;
 }

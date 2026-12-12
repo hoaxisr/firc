@@ -71,9 +71,16 @@ struct tls13_keys {
 
 struct fm_link;
 
+struct tls13_io {
+    ssize_t (*read)(void *ctx, unsigned char *buf, size_t cap, int may_wait);
+    ssize_t (*write)(void *ctx, const unsigned char *buf, size_t n);
+};
+
 struct tls13 {
     int fd;
     struct fm_link *fm;
+    const struct tls13_io *io;
+    void *io_ctx;
     int ready;
     /* Read buffer: take everything the socket has in one call and assemble records from here.
      * Without it each record cost several system calls and a wait for the rest of it

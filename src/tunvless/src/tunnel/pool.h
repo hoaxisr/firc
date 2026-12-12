@@ -14,9 +14,15 @@ enum pool_by {
     POOL_BY_SITE_CLIENT,    /* by client and destination address */
 };
 
+enum pool_select {
+    POOL_SELECT_ORDER = 0,
+    POOL_SELECT_LATENCY = 1,
+};
+
 /* "connection", "site", "site-client" (or "site_client"): the enum value, or -1. */
 int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
+int pool_select_parse(const char *s);
 
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
 #define POOL_KINDS 3
@@ -32,11 +38,14 @@ struct pool_proto {
     const char *(*name)(const void *node);
 };
 
-#define POOL_INTERVAL_S 60
-#define POOL_SILENCE_S  20
-#define POOL_WALK       8
-#define POOL_WALK_DOWN  16
-#define POOL_REACH_MS   3000
+#define POOL_INTERVAL_S     60
+#define POOL_SILENCE_S      20
+#define POOL_TOLERANCE_MS   50
+#define POOL_IDLE_TIMEOUT_S 1800
+#define POOL_LAT_TIMEOUT_S  5
+#define POOL_WALK           8
+#define POOL_WALK_DOWN      16
+#define POOL_REACH_MS       3000
 
 struct pool_cfg {
     const struct pool_proto *proto;
@@ -47,6 +56,12 @@ struct pool_cfg {
     int checked;            /* first was probed at startup; otherwise it is probed at once */
     int active;             /* how many nodes to keep active, at least 1 */
     int by;                 /* enum pool_by */
+    int select;             /* enum pool_select */
+    int probe_timeout_s;    /* background probe timeout in s; 0 = 5s latency, 8s order */
+    int selected_check_interval_s; /* active slot cadence in latency mode, 0 = interval_s */
+    int tolerance_ms;       /* latency switch hysteresis in ms */
+    int idle_timeout_s;     /* pause checks after this many idle seconds, 0 = disabled */
+    const int *init_lat;    /* optional startup latencies parallel to sel[]: >0 ms, <0 fail, 0 untested */
     int interval_s;         /* health check period of each active node */
     int silence_s;          /* stall threshold on live connections (struct dialer), 0 — none */
     int failback;
