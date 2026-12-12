@@ -1386,6 +1386,52 @@ static void t_vision_switch_up(void) {
     switch_up(1, 1);
 }
 
+static void t_vision_raw_ready(void) {
+    struct vless_node node = g_node;
+    struct vl_sess sess = {0};
+    struct tr_link *link = &sess.t.link;
+    snprintf(node.flow, sizeof node.flow, "xtls-rprx-vision");
+    snprintf(node.security, sizeof node.security, "reality");
+    sess.t.fr = &tr_tcp;
+    link->fd = g_sess_pipe[0];
+    link->tls.ready = 1;
+    link->tx_direct = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for the VLESS request to leave");
+    sess.header_sent = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_TX, "raw Vision: TX independently ready");
+    link->tx_direct = 0;
+    link->rx_direct = 1;
+    sess.vis.recv_direct = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for the VLESS response parser");
+    sess.established = 1;
+    size_t held = g_recv_n;
+    int held_on = g_held_on;
+    g_recv_n = 1;
+    g_held_on = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for raw bytes already read into TLS");
+    g_recv_n = held;
+    g_held_on = held_on;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_RX, "raw Vision: RX independently ready");
+    link->tx_direct = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == (DIAL_RAW_TX | DIAL_RAW_RX), "raw Vision: both ready");
+    link->tls.ready = 0;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no unverified link");
+    link->tls.ready = 1;
+    snprintf(node.security, sizeof node.security, "tls");
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no alternate security");
+    snprintf(node.security, sizeof node.security, "reality");
+    sess.t.fr = &tr_grpc;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no framed transport");
+    sess.t.fr = &tr_tcp;
+    /* These pointers are used as presence flags only, never dereferenced. */
+    int marker;
+    sess.t.enc = (void *)&marker;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no VLESS encryption");
+    sess.t.enc = NULL;
+    link->tls.fm = (void *)&marker;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no finalmask");
+}
+
 /* catches: the uplink filter stopped with the padding, so a later upload is never filtered */
 static void t_vision_filter_up_after_padding(void) {
     static unsigned char d[2048];
@@ -12932,6 +12978,7 @@ int main(void) {
     t_first_write_room_grpc();
     t_up_write_size();
     t_vision_switch_up();
+    t_vision_raw_ready();
     t_vision_filter_up_after_padding();
     t_vision_filter_down_slices();
     t_vision_filter_down_xudp();
