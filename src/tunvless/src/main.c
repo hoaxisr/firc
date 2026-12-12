@@ -79,6 +79,7 @@ static struct {
     struct url_parts bw_url;
     struct pool_bw_cfg bw;
     int bw_min_set, bw_sel_iv_set, bw_any_set;
+    int interrupt, interrupt_set;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
     const char *ca;
@@ -193,6 +194,9 @@ static void usage(FILE *f) {
 "      --bw-adaptive      periodically recheck active node(s) and recover on speed drop\n"
 "      --bw-selected-interval S\n"
 "                         active-node recheck period in seconds (60..bw-interval, default 600)\n"
+"      --interrupt MODE   connection reset policy on node switch: off, dead (default),\n"
+"                         degraded (resets TCP and QUIC on speed drop or severe\n"
+"                         instability), or all\n"
 "\n"
 "Keeping the tunnel's own connections out of the tunnel (without either, a --route\n"
 "that covers a candidate's server gets a host route to it through its current gateway):\n"
@@ -278,7 +282,8 @@ enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_
        OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
        OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT,
        OPT_BW_URL, OPT_BW_STRATEGY, OPT_BW_MIN_MBPS, OPT_BW_SPEED_TOL, OPT_BW_INTERVAL,
-       OPT_BW_TIMEOUT, OPT_BW_SAMPLE_MIB, OPT_BW_CONFIRMATIONS, OPT_BW_ADAPTIVE, OPT_BW_SEL_INTERVAL };
+       OPT_BW_TIMEOUT, OPT_BW_SAMPLE_MIB, OPT_BW_CONFIRMATIONS, OPT_BW_ADAPTIVE, OPT_BW_SEL_INTERVAL,
+       OPT_INTERRUPT };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -325,6 +330,7 @@ static int parse_args(int argc, char **argv) {
         { "bw-confirmations", required_argument, NULL, OPT_BW_CONFIRMATIONS },
         { "bw-adaptive", no_argument, NULL, OPT_BW_ADAPTIVE },
         { "bw-selected-interval", required_argument, NULL, OPT_BW_SEL_INTERVAL },
+        { "interrupt", required_argument, NULL, OPT_INTERRUPT },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -481,6 +487,10 @@ static int parse_args(int argc, char **argv) {
             g.bw_sel_iv_set = 1;
             g.bw_any_set = 1;
             break;
+        case OPT_INTERRUPT:
+            if ((g.interrupt = pool_interrupt_parse(optarg)) < 0) goto bad;
+            g.interrupt_set = 1;
+            break;
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
             g.tc.tcp_port = (int)v;
@@ -510,7 +520,7 @@ static int parse_args(int argc, char **argv) {
             fprintf(stderr, LOG_E "--desync takes no nodes\n");
             return 2;
         }
-        if (g.check_raw_n || g.check_status_set || g.bw_any_set) {
+        if (g.check_raw_n || g.check_status_set || g.bw_any_set || g.interrupt_set) {
             fprintf(stderr, LOG_E "--desync has no nodes to check: probe/bandwidth flags do not apply\n");
             return 2;
         }
@@ -1280,6 +1290,7 @@ static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
         .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .refused = ctl_emit_refused,
+        .bwtest = pool_bw_trigger,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1469,6 +1480,7 @@ int main(int argc, char **argv) {
         .idle_timeout_s = g.idle_timeout_s,
         .init_lat = g_init_lat,
         .bw = g.bw,
+        .interrupt = g.interrupt,
         .interval_s = g.interval_s,
         .silence_s = g.silence_s,
         .failback = g.failback,

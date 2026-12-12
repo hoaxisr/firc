@@ -24,6 +24,14 @@ enum pool_bw_strategy {
     POOL_BW_QUALIFY = 1,
 };
 
+/* POOL_INT_DEAD is 0 so zero-initialized pool_cfg keeps default failover reset behavior. */
+enum pool_interrupt {
+    POOL_INT_DEAD = 0,
+    POOL_INT_OFF = 1,
+    POOL_INT_DEGRADED = 2,
+    POOL_INT_ALL = 3,
+};
+
 struct pool_bw_cfg {
     int enabled;
     int strategy;            /* enum pool_bw_strategy */
@@ -49,6 +57,7 @@ int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
 int pool_select_parse(const char *s);
 int pool_bw_strategy_parse(const char *s);
+int pool_interrupt_parse(const char *s);
 
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
 #define POOL_KINDS 3
@@ -91,6 +100,7 @@ struct pool_cfg {
     int idle_timeout_s;     /* pause checks after this many idle seconds, 0 = disabled */
     const int *init_lat;    /* optional startup latencies parallel to sel[]: >0 ms, <0 fail, 0 untested */
     struct pool_bw_cfg bw;  /* optional adaptive bandwidth selection */
+    int interrupt;          /* enum pool_interrupt */
     int interval_s;         /* health check period of each active node */
     int silence_s;          /* stall threshold on live connections (struct dialer), 0 — none */
     int failback;

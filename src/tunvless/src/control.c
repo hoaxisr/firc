@@ -245,3 +245,23 @@ void ctl_emit_dsy_reset(size_t keys) {
     int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"reset\":true,\"keys\":%zu}\n", keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
+
+void ctl_emit_bw(int running, const char *mode) {
+    char m[64], l[160];
+    ctl_json_str_trunc(m, sizeof m, mode ? mode : "");
+    int n = snprintf(l, sizeof l, "{\"type\":\"bw\",\"running\":%s,\"mode\":%s}\n",
+                     running ? "true" : "false", m);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_bw_node(int index, const char *node, double mbps, uint64_t bytes, int admitted, const char *why) {
+    char a[300], b[300], l[1024];
+    ctl_json_str_trunc(a, sizeof a, node ? node : "");
+    ctl_json_str_trunc(b, sizeof b, why ? why : "");
+    double safe = __builtin_isfinite(mbps) ? mbps : 0.0;
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"bw_node\",\"index\":%d,\"node\":%s,\"mbps\":%.1f,"
+                     "\"bytes\":%" PRIu64 ",\"admitted\":%s,\"why\":%s}\n",
+                     index, a, safe, bytes, admitted ? "true" : "false", b);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}

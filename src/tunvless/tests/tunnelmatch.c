@@ -4965,8 +4965,9 @@ static void fb_done(void) {
 }
 
 static int fb_drained_has(const struct pl_slot *sl, unsigned v) {
+    uint32_t want = (pl_gen_tag(v - 1) << 2) | PL_CUT_NONE;
     for (int k = 0; k < PL_DRAINED; k++)
-        if (sl->drained[k] == v) return 1;
+        if (sl->retired[k] == want) return 1;
     return 0;
 }
 
@@ -6910,6 +6911,318 @@ static void t_pool_bw_stability(void) {
     g_pl_clock_ms = 0;
 }
 
+static void make_quic_init(unsigned char *buf, size_t n, uint32_t ver, uint8_t ptype) {
+    memset(buf, 0, n);
+    buf[0] = (unsigned char)(0xc0u | ((ptype & 3u) << 4));
+    buf[1] = (unsigned char)(ver >> 24);
+    buf[2] = (unsigned char)(ver >> 16);
+    buf[3] = (unsigned char)(ver >> 8);
+    buf[4] = (unsigned char)ver;
+    buf[5] = 8;  /* dcid len */
+    buf[14] = 0; /* scid len */
+    buf[15] = 0; /* token len varint = 0 */
+    buf[16] = 0x40; /* 2-byte varint payload len = 64 */
+    buf[17] = 64;
+}
+
+static void ev_bw_step_run(void *ud) { (void)bw_step(*(int *)ud); }
+
+static void t_pool_interrupt_modes(void) {
+    check(pool_interrupt_parse("off") == POOL_INT_OFF &&
+          pool_interrupt_parse("dead") == POOL_INT_DEAD &&
+          pool_interrupt_parse("degraded") == POOL_INT_DEGRADED &&
+          pool_interrupt_parse("all") == POOL_INT_ALL &&
+          pool_interrupt_parse("other") == -1,
+          "--interrupt parses off/dead/degraded/all and rejects unknown");
+
+    /* QUIC Initial parser: v1 (type 0), draft-29 (type 0), v2 (RFC 9369 type 1), rejects wrong type / short / TURN. */
+    unsigned char pkt[1200];
+    make_quic_init(pkt, sizeof pkt, 0x00000001u, 0);
+    check(pl_is_quic_initial(pkt, sizeof pkt) == 1, "quic initial: accepts QUIC v1 type 0");
+    make_quic_init(pkt, sizeof pkt, 0x00000001u, 1);
+    check(pl_is_quic_initial(pkt, sizeof pkt) == 0, "quic initial: rejects QUIC v1 wrong type 1");
+    make_quic_init(pkt, sizeof pkt, 0x6b3343cfu, 1);
+    check(pl_is_quic_initial(pkt, sizeof pkt) == 1, "quic initial: accepts QUIC v2 type 1 (RFC 9369)");
+    make_quic_init(pkt, sizeof pkt, 0x6b3343cfu, 0);
+    check(pl_is_quic_initial(pkt, sizeof pkt) == 0, "quic initial: rejects QUIC v2 wrong type 0");
+    make_quic_init(pkt, sizeof pkt, 0xff00001du, 0);
+    check(pl_is_quic_initial(pkt, sizeof pkt) == 1, "quic initial: accepts QUIC draft-29 type 0");
+    check(pl_is_quic_initial(pkt, 1199) == 0, "quic initial: rejects < 1200 bytes");
+    unsigned char turn[1200];
+    memset(turn, 0x00, sizeof turn); /* STUN/TURN binding packet */
+    check(pl_is_quic_initial(turn, sizeof turn) == 0, "quic initial: rejects TURN/STUN payload");
+
+    /* Mode matrix on bandwidth degradation (including use_fresh == 1) + UDP/443 QUIC vs TURN voice + detach + wraparound. */
+    fn_alive(0, 3, 1);
+    g_pl_clock_ms = 8000000ull;
+    int init2[2] = { 20, 40 };
+    g_lat_ms[0] = 20; g_lat_ms[1] = 40;
+    /* min_mbps=300 so neither passes floor -> use_fresh=1 in throughput mode after full sweep! */
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 100.0;
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 300,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 1, .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_new_bw(1, 2, 0, init2, &bw, 1800, 0);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+
+    /* Initial full sweep emits bw + bw_node control events. */
+    char ev[4096];
+    int f0 = 0;
+    ev_cap(ev_bw_step_run, &f0, ev, sizeof ev);
+    check(strstr(ev, "\"type\":\"bw\",\"running\":true,\"mode\":\"full\"") != NULL &&
+          strstr(ev, "\"type\":\"bw_node\"") != NULL &&
+          strstr(ev, "\"type\":\"bw\",\"running\":false,\"mode\":\"\"") != NULL,
+          "control bw events: emits bw running/stopped and bw_node JSON lines");
+    check(g_pl.slot[0].node == 0, "degraded interrupt setup: node 0 active via use_fresh=1");
+
+    /* Open 4 flows on slot 0: TCP, UDP/443 QUIC v1, UDP/443 QUIC v2, UDP/443 TURN/voice. */
+    unsigned char s_tcp[PL_HDR + sizeof(struct fsess)], s_q1[PL_HDR + sizeof(struct fsess)];
+    unsigned char s_q2[PL_HDR + sizeof(struct fsess)], s_turn[PL_HDR + sizeof(struct fsess)];
+    memset(s_tcp, 0, sizeof s_tcp); memset(s_q1, 0, sizeof s_q1);
+    memset(s_q2, 0, sizeof s_q2); memset(s_turn, 0, sizeof s_turn);
+    struct flow_key fk = cli_key();
+    fk.dport = 443;
+    check(pl_flow_open(&g_pl, s_tcp, &fk, 0) == 0, "int degraded: open TCP flow");
+    check(pl_flow_open(&g_pl, s_q1, &fk, 1) == 0, "int degraded: open UDP/443 QUIC v1 flow");
+    check(pl_flow_open(&g_pl, s_q2, &fk, 1) == 0, "int degraded: open UDP/443 QUIC v2 flow");
+    check(pl_flow_open(&g_pl, s_turn, &fk, 1) == 0, "int degraded: open UDP/443 TURN flow");
+    unsigned char out[1300];
+    make_quic_init(pkt, sizeof pkt, 0x00000001u, 0);
+    pl_dgram_frame(&g_pl, s_q1, pkt, sizeof pkt, out, sizeof out);
+    make_quic_init(pkt, sizeof pkt, 0x6b3343cfu, 1);
+    pl_dgram_frame(&g_pl, s_q2, pkt, sizeof pkt, out, sizeof out);
+    pl_dgram_frame(&g_pl, s_turn, turn, sizeof turn, out, sizeof out);
+    check(((struct pl_sess *)s_q1)->quic == 2 && ((struct pl_sess *)s_q2)->quic == 2 &&
+          ((struct pl_sess *)s_turn)->quic == 1,
+          "int degraded: dgram_frame classifies QUIC v1/v2 vs TURN on UDP/443 without port hardcoding");
+
+    /* Degrade node 0 (200 -> 50 Mbps); node 1 stays 100 Mbps (still use_fresh=1 -> PL_MOVE_DEGRADED!). */
+    g_bw_mbps[0] = 50.0;
+    g_pl_clock_ms += 600000ull;
+    bw_touch();
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 1, "int degraded: switched slot 0 from degraded node 0 to node 1");
+    check(pl_stale(&g_pl, s_tcp) == 1, "int degraded: TCP flow is reset on PL_MOVE_DEGRADED");
+    check(pl_stale(&g_pl, s_q1) == 1, "int degraded: UDP/443 QUIC v1 flow is reset on PL_MOVE_DEGRADED");
+    check(pl_stale(&g_pl, s_q2) == 1, "int degraded: UDP/443 QUIC v2 flow is reset on PL_MOVE_DEGRADED");
+    check(pl_stale(&g_pl, s_turn) == 0 && ((struct pl_sess *)s_turn)->slot == -1,
+          "int degraded: UDP/443 TURN voice flow survives and detaches slot=-1");
+
+    /* Wrap retired[] ring > PL_DRAINED times -> detached TURN voice flow STILL survives! */
+    pthread_mutex_lock(&g_pl.mu);
+    for (int k = 0; k < PL_DRAINED + 4; k++) pl_hand(&g_pl.slot[0], 1, PL_MOVE_DEAD);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(pl_stale(&g_pl, s_turn) == 0, "int degraded: detached TURN flow survives retired[] wraparound");
+
+    /* DEGRADED inside 20% corridor ping switch, HTTP 429, or missing verdict: 0 resets. */
+    int init2c[2] = { 120, 20 };
+    g_lat_ms[0] = 120; g_lat_ms[1] = 20;
+    g_bw_mbps[0] = 245.0; g_bw_mbps[1] = 235.0;
+    bw.min_mbps = 0;
+    pool_new_bw(1, 2, 0, init2c, &bw, 1800, 0);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    unsigned char s_ctcp[PL_HDR + sizeof(struct fsess)], s_cquic[PL_HDR + sizeof(struct fsess)];
+    memset(s_ctcp, 0, sizeof s_ctcp); memset(s_cquic, 0, sizeof s_cquic);
+    pl_flow_open(&g_pl, s_ctcp, &fk, 0);
+    pl_flow_open(&g_pl, s_cquic, &fk, 1);
+    make_quic_init(pkt, sizeof pkt, 0x00000001u, 0);
+    pl_dgram_frame(&g_pl, s_cquic, pkt, sizeof pkt, out, sizeof out);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 1,
+          "int degraded corridor: switched from 245Mbps/120ms to 235Mbps/20ms by ping");
+    check(pl_stale(&g_pl, s_ctcp) == 0 && pl_stale(&g_pl, s_cquic) == 0,
+          "int degraded corridor: ping switch inside 20% band resets 0 TCP/QUIC flows");
+
+    unsigned char s_429[PL_HDR + sizeof(struct fsess)], s_nov[PL_HDR + sizeof(struct fsess)];
+    memset(s_429, 0, sizeof s_429); memset(s_nov, 0, sizeof s_nov);
+    pl_flow_open(&g_pl, s_429, &fk, 0);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[1].bw_mbps = 50.0;
+    g_pl.cand[1].bw_429 = 1;
+    snprintf(g_pl.cand[1].bw_why, sizeof g_pl.cand[1].bw_why, "HTTP status 429");
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_bw_apply_rebalance();
+    check(g_pl.slot[0].node == 0 && pl_stale(&g_pl, s_429) == 0,
+          "int degraded 429: switch off node with 429 verdict does not reset flows");
+
+    pl_flow_open(&g_pl, s_nov, &fk, 0);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[1].bw_mbps = 235.0;
+    g_pl.cand[1].bw_429 = 0;
+    g_pl.cand[1].bw_why[0] = 0;
+    g_pl.cand[0].bw_at = 0;
+    g_pl.cand[0].bw_admitted = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_bw_apply_rebalance();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, s_nov) == 0,
+          "int degraded no-verdict: switch off node without fresh verdict does not reset flows");
+
+    /* Mode OFF: dead node and retired[] wraparound NEVER reset connections! */
+    g_pl.cf.interrupt = POOL_INT_OFF;
+    g_pl.slot[0].up = 1;
+    unsigned char s_off[PL_HDR + sizeof(struct fsess)];
+    memset(s_off, 0, sizeof s_off);
+    check(pl_flow_open(&g_pl, s_off, &fk, 0) == 0, "int off: open flow");
+    pthread_mutex_lock(&g_pl.mu);
+    for (int k = 0; k < PL_DRAINED + 4; k++) pl_hand(&g_pl.slot[0], 0, PL_MOVE_DEAD);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(pl_stale(&g_pl, s_off) == 0 && ((struct pl_sess *)s_off)->slot == -1,
+          "int off: flow survives death and retired[] wraparound");
+
+    /* Mode DEAD: dead resets TCP+UDP, degraded/better/drain do NOT reset. */
+    g_pl.cf.interrupt = POOL_INT_DEAD;
+    g_pl.slot[0].up = 1;
+    unsigned char s_d1[PL_HDR + sizeof(struct fsess)], s_d2[PL_HDR + sizeof(struct fsess)];
+    memset(s_d1, 0, sizeof s_d1); memset(s_d2, 0, sizeof s_d2);
+    pl_flow_open(&g_pl, s_d1, &fk, 0);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_hand(&g_pl.slot[0], 1, PL_MOVE_DEGRADED);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(pl_stale(&g_pl, s_d1) == 0, "int dead: degraded move does not reset");
+    g_pl.slot[0].up = 1;
+    pl_flow_open(&g_pl, s_d2, &fk, 1);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_hand(&g_pl.slot[0], 0, PL_MOVE_DEAD);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(pl_stale(&g_pl, s_d2) == 1, "int dead: dead move resets UDP too");
+
+    /* Mode ALL: better/drain/degraded/dead reset both TCP and non-QUIC UDP. */
+    g_pl.cf.interrupt = POOL_INT_ALL;
+    g_pl.slot[0].up = 1;
+    unsigned char s_all[PL_HDR + sizeof(struct fsess)];
+    memset(s_all, 0, sizeof s_all);
+    pl_flow_open(&g_pl, s_all, &fk, 1);
+    pl_dgram_frame(&g_pl, s_all, turn, sizeof turn, out, sizeof out);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_hand(&g_pl.slot[0], 1, PL_MOVE_BETTER);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(pl_stale(&g_pl, s_all) == 1, "int all: better move resets even non-QUIC UDP");
+
+    /* Severe instability unit check: soft spikes != severe, 1 soft + 1 hard != severe, 2 hard == severe. */
+    struct pl_qual sq;
+    memset(&sq, 0, sizeof sq);
+    pl_qual_record(&sq, 1, 100, 1000, 5000, 50);
+    pl_qual_record(&sq, 1, 500, 2000, 5000, 50);
+    pl_qual_record(&sq, 1, 500, 3000, 5000, 50);
+    check(sq.unstable == 1 && !pl_qual_severely_unstable(&sq),
+          "severe: two soft spikes are unstable but not severely unstable");
+    memset(&sq, 0, sizeof sq);
+    pl_qual_record(&sq, 1, 100, 1000, 5000, 50);
+    pl_qual_record(&sq, 1, 500, 2000, 5000, 50);
+    pl_qual_record(&sq, 0, 0, 3000, 5000, 50);
+    check(sq.unstable == 1 && !pl_qual_severely_unstable(&sq),
+          "severe: one soft spike + one hard sample is not severely unstable");
+    pl_qual_record(&sq, 1, 2500, 4000, 5000, 50);
+    check(sq.unstable == 1 && pl_qual_severely_unstable(&sq),
+          "severe: two hard samples (>= timeout/2 or fail) make node severely unstable");
+
+    /* DEGRADED without --bw-url: moderate unstable -> stable resets 0; severe -> stable resets TCP+QUIC, keeps UDP; storm -> 0. */
+    fn_alive(0, 3, 1);
+    int ilat[2] = { 50, 80 };
+    g_lat_ms[0] = 50; g_lat_ms[1] = 80;
+    pool_new_lat_ex(1, 2, 0, 50, 1800, 15, ilat, NULL);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    /* Moderate unstable (2 soft spikes < timeout/2) -> pl_lat_round_done moves to stable node 1: 0 resets. */
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 200ull, 5000, 50);
+    unsigned char sm_tcp[PL_HDR + sizeof(struct fsess)], sm_q[PL_HDR + sizeof(struct fsess)], sm_u[PL_HDR + sizeof(struct fsess)];
+    memset(sm_tcp, 0, sizeof sm_tcp); memset(sm_q, 0, sizeof sm_q); memset(sm_u, 0, sizeof sm_u);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    pl_flow_open(&g_pl, sm_q, &fk, 1);
+    pl_flow_open(&g_pl, sm_u, &fk, 1);
+    make_quic_init(pkt, sizeof pkt, 0x00000001u, 0);
+    pl_dgram_frame(&g_pl, sm_q, pkt, sizeof pkt, out, sizeof out);
+    pl_dgram_frame(&g_pl, sm_u, turn, sizeof turn, out, sizeof out);
+    g_pl.lat_round_at = g_pl_clock_ms;
+    pl_lat_round_done();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 0 &&
+          pl_stale(&g_pl, sm_q) == 0 && pl_stale(&g_pl, sm_u) == 0,
+          "int degraded no-bw: moderate unstable -> stable resets 0 flows");
+
+    /* Severe unstable (2 hard) without --bw-url via pl_escape_unstable_split -> resets TCP+QUIC, keeps non-QUIC UDP. */
+    pool_new_lat_ex(1, 2, 0, 50, 1800, 15, ilat, NULL);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    memset(sm_tcp, 0, sizeof sm_tcp); memset(sm_q, 0, sizeof sm_q); memset(sm_u, 0, sizeof sm_u);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    pl_flow_open(&g_pl, sm_q, &fk, 1);
+    pl_flow_open(&g_pl, sm_u, &fk, 1);
+    pl_dgram_frame(&g_pl, sm_q, pkt, sizeof pkt, out, sizeof out);
+    pl_dgram_frame(&g_pl, sm_u, turn, sizeof turn, out, sizeof out);
+    g_pl_clock_ms += 15000ull;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 1 &&
+          pl_stale(&g_pl, sm_q) == 1 && pl_stale(&g_pl, sm_u) == 0,
+          "int degraded no-bw escape: severe unstable -> stable resets TCP+QUIC and keeps non-QUIC UDP");
+
+    /* Storm (severe unstable -> unstable reserve) resets 0 flows. */
+    int istorm[2] = { 600, 100 };
+    pool_new_lat_ex(1, 2, 0, 50, 1800, 0, istorm, NULL);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    g_pl.cand[1].qual.unstable = 1;
+    memset(sm_tcp, 0, sizeof sm_tcp);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    g_pl.lat_round_at = g_pl_clock_ms;
+    pl_lat_round_done();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 0,
+          "int degraded storm: severe unstable -> unstable reserve resets 0 flows");
+
+    /* DEGRADED with --bw-url: moderate unstable healthy-speed (230 Mbps) -> 0 resets; moderate slow (40 Mbps) -> TCP+QUIC reset; severe healthy-speed -> TCP+QUIC reset. */
+    g_bw_mbps[0] = 230.0; g_bw_mbps[1] = 150.0;
+    bw.min_mbps = 0;
+    pool_new_bw(1, 2, 0, ilat, &bw, 1800, 0);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "int degraded bw+qual setup: 230 Mbps active");
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 200ull, 5000, 50);
+    memset(sm_tcp, 0, sizeof sm_tcp);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    pl_bw_apply_rebalance();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 0,
+          "int degraded bw+qual: moderate unstable with healthy 230 Mbps speed drains with 0 resets");
+
+    /* Moderate unstable AND slow (40 Mbps < 150/1.2) -> TCP+QUIC reset, non-QUIC UDP survives. */
+    g_bw_mbps[0] = 230.0; g_bw_mbps[1] = 150.0;
+    pool_new_bw(1, 2, 0, ilat, &bw, 1800, 0);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "int degraded bw+slow setup");
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 1, 400, g_pl_clock_ms + 200ull, 5000, 50);
+    g_pl.cand[0].bw_mbps = 40.0;
+    memset(sm_tcp, 0, sizeof sm_tcp); memset(sm_q, 0, sizeof sm_q); memset(sm_u, 0, sizeof sm_u);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    pl_flow_open(&g_pl, sm_q, &fk, 1);
+    pl_flow_open(&g_pl, sm_u, &fk, 1);
+    pl_dgram_frame(&g_pl, sm_q, pkt, sizeof pkt, out, sizeof out);
+    pl_dgram_frame(&g_pl, sm_u, turn, sizeof turn, out, sizeof out);
+    pl_bw_apply_rebalance();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 1 &&
+          pl_stale(&g_pl, sm_q) == 1 && pl_stale(&g_pl, sm_u) == 0,
+          "int degraded bw+qual: moderate unstable with slow 40 Mbps resets TCP+QUIC, keeps UDP");
+
+    /* Severe unstable WITH healthy 230 Mbps -> still resets TCP+QUIC on move to stable 150 Mbps. */
+    pool_new_bw(1, 2, 0, ilat, &bw, 1800, 0);
+    g_pl.cf.interrupt = POOL_INT_DEGRADED;
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "int degraded bw+severe setup");
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    memset(sm_tcp, 0, sizeof sm_tcp); memset(sm_q, 0, sizeof sm_q); memset(sm_u, 0, sizeof sm_u);
+    pl_flow_open(&g_pl, sm_tcp, &fk, 0);
+    pl_flow_open(&g_pl, sm_q, &fk, 1);
+    pl_flow_open(&g_pl, sm_u, &fk, 1);
+    pl_dgram_frame(&g_pl, sm_q, pkt, sizeof pkt, out, sizeof out);
+    pl_dgram_frame(&g_pl, sm_u, turn, sizeof turn, out, sizeof out);
+    pl_bw_apply_rebalance();
+    check(g_pl.slot[0].node == 1 && pl_stale(&g_pl, sm_tcp) == 1 &&
+          pl_stale(&g_pl, sm_q) == 1 && pl_stale(&g_pl, sm_u) == 0,
+          "int degraded bw+qual: severe unstable even at 230 Mbps resets TCP+QUIC, keeps UDP");
+
+    g_pl_clock_ms = 0;
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -7002,6 +7315,7 @@ static void pool_part(void) {
     t_pool_bw_lifecycle_and_idle();
     t_pool_bw_adaptive_recovery();
     t_pool_bw_stability();
+    t_pool_interrupt_modes();
     pool_v6_part();
 }
 
@@ -12902,9 +13216,9 @@ static void t_pool_ref_dead_slot(void) {
     g_pl.slot[0].up = 1;
     g_pl.slot[0].gen++;
     int stale = pool_ref_stale(&x.ref);
-    g_pl.slot[0].drained[0] = x.ref.gen + 1;
+    g_pl.slot[0].retired[0] = (pl_gen_tag(x.ref.gen) << 2) | PL_CUT_NONE;
     int drained = pool_ref_stale(&x.ref);
-    g_pl.slot[0].drained[0] = 0;
+    g_pl.slot[0].retired[0] = 0;
     g_pl.slot[0].gen--;
     g_pl.slot[0].streak = 0;
     g_m_dial_rc = TR_ECONNREFUSED;

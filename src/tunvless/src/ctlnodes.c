@@ -367,6 +367,9 @@ void ctln_read(FILE *in) {
         } else if (!strcmp(line, "fallback up") || !strcmp(line, "fallback down")) {
             if (g_cn.h.fallback) g_cn.h.fallback(line[9] == 'u');
             continue;
+        } else if (!strcmp(line, "bwtest")) {
+            if (g_cn.h.bwtest) g_cn.h.bwtest();
+            continue;
         } else {
             fprintf(stderr, LOG_W "stdin: unknown command — ignored\n");
             continue;
