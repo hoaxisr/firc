@@ -1,0 +1,161 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include "rawrelay.h"
+#include "unit.h"
+
+static int fault_dst = -1, fault_errno, fault_hits, short_output;
+
+ssize_t __real_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags);
+ssize_t __wrap_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags) {
+    if (to == fault_dst && fault_errno) {
+        fault_hits++;
+        errno = fault_errno;
+        return -1;
+    }
+    if (to == fault_dst && short_output && n > 17) {
+        n = 17;
+        short_output = 0;
+    }
+    return __real_splice(from, in, to, out, n, flags);
+}
+
+static void ensure(int ok, const char *why) {
+    if (ok) return;
+    perror(why);
+    exit(2);
+}
+
+static void tcp_pair(int fd[2]) {
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t len = sizeof addr;
+    ensure(listener >= 0, "socket listener");
+    ensure(bind(listener, (const struct sockaddr *)&addr, len) == 0, "bind");
+    ensure(listen(listener, 1) == 0 && getsockname(listener, (struct sockaddr *)&addr, &len) == 0, "listen");
+    fd[0] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ensure(fd[0] >= 0 && connect(fd[0], (const struct sockaddr *)&addr, len) == 0, "connect");
+    fd[1] = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    ensure(fd[1] >= 0, "accept");
+    close(listener);
+}
+
+struct sample {
+    int src[2], dst[2];
+    struct raw_leg leg;
+};
+
+static unsigned char scratch[RAW_COPY_CHUNK];
+static const unsigned char message[] = "first chunk and last chunk must leave in the exact same order";
+
+static void sample_open(struct sample *s) {
+    s->leg = (struct raw_leg){0};
+    tcp_pair(s->src);
+    tcp_pair(s->dst);
+    ensure(send(s->src[0], message, sizeof message, MSG_NOSIGNAL) == (ssize_t)sizeof message, "send sample");
+    ensure(shutdown(s->src[0], SHUT_WR) == 0, "source FIN");
+    struct pollfd read = { .fd = s->src[1], .events = POLLIN };
+    ensure(poll(&read, 1, 2000) == 1, "source readable");
+}
+
+static void sample_close(struct raw_pool *pool, struct sample *s) {
+    raw_leg_close(pool, &s->leg);
+    for (unsigned i = 0; i < 2; i++) {
+        close(s->src[i]);
+        close(s->dst[i]);
+    }
+}
+
+static enum raw_result pump(struct raw_pool *pool, struct sample *s, int temp, struct raw_moved *m) {
+    return raw_pump(pool, &s->leg, s->src[1], s->dst[1], temp, 1000, 192 * 1024, scratch, m);
+}
+
+static void expect_end(struct raw_pool *pool, struct sample *s, const char *what, size_t spliced) {
+    struct raw_moved m;
+    check(what, RAW_EOF, pump(pool, s, -1, &m));
+    check("payload count", sizeof message, m.total);
+    check("byte count that left via splice", (long)spliced, m.spliced);
+    check("finished pipe and userspace tail were returned", 0, raw_pending(&s->leg) || s->leg.pipe);
+    unsigned char got[sizeof message] = {0};
+    ensure(shutdown(s->dst[1], SHUT_WR) == 0, "forwarded FIN");
+    check("receiver gets all original bytes", sizeof got, recv(s->dst[0], got, sizeof got, MSG_WAITALL));
+    check_mem("payload contents before FIN", message, got, sizeof got);
+    check("receiver gets clean EOF", 0, recv(s->dst[0], got, sizeof got, 0));
+}
+
+static void test_pipe_pressure(void) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample a, b;
+    struct raw_moved m;
+    sample_open(&a);
+    fault_dst = a.dst[1];
+    fault_errno = EAGAIN;
+    int flags = fcntl(a.src[1], F_GETFL);
+    ensure(flags >= 0 && fcntl(a.src[1], F_SETFL, flags & ~O_NONBLOCK) == 0, "blocking socket fixture");
+    check("blocked destination leaves work waiting", RAW_WAIT, pump(&pool, &a, a.src[1], &m));
+    check("temporary nonblocking source is restored", flags & ~O_NONBLOCK, fcntl(a.src[1], F_GETFL));
+    check("source data waits in its pipe", sizeof message, a.leg.pipe_n);
+    check("blocked bytes are not counted as sent", 0, m.total);
+    check("pipe is lazy and both FDs are close-on-exec", 1,
+          pool.pipes[0].open && (fcntl(pool.pipes[0].fd[0], F_GETFD) & FD_CLOEXEC) &&
+          (fcntl(pool.pipes[0].fd[1], F_GETFD) & FD_CLOEXEC));
+    sample_open(&b);
+    expect_end(&pool, &b, "a second flow copies while the only pipe is busy", 0);
+    sample_close(&pool, &b);
+    fault_errno = 0;
+    short_output = 1;
+    ensure(raw_fd_nonblock(a.src[1]) == 0, "nonblocking socket fixture");
+    expect_end(&pool, &a, "the partial splice drains before EOF", sizeof message);
+    check("a short positive splice was forced", 0, short_output);
+    sample_close(&pool, &a);
+    raw_pool_close(&pool);
+}
+
+static void test_unsupported_output(int err, unsigned pool_limit) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample s;
+    sample_open(&s);
+    fault_dst = s.dst[1];
+    fault_errno = err;
+    fault_hits = 0;
+    expect_end(&pool, &s, "unsupported pipe output drains through the copy path", 0);
+    check("fault was reached after input splice", 1, fault_hits);
+    check("unsupported direction stops retrying its splice", 1, s.leg.copy_only);
+    check("global syscall rejection disables just this loop's pool", pool_limit, pool.limit);
+    fault_errno = 0;
+    sample_close(&pool, &s);
+    raw_pool_close(&pool);
+}
+
+static void test_dirty_pipe_close(void) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample s;
+    struct raw_moved m;
+    sample_open(&s);
+    fault_dst = s.dst[1];
+    fault_errno = EAGAIN;
+    check("aborted flow has undelivered pipe data", RAW_WAIT, pump(&pool, &s, -1, &m));
+    int pipe_fd = pool.pipes[0].fd[0];
+    sample_close(&pool, &s);
+    check("abort closes the dirty pipe", 1, fcntl(pipe_fd, F_GETFD) == -1 && errno == EBADF);
+    fault_errno = 0;
+    sample_open(&s);
+    expect_end(&pool, &s, "the next flow gets a new empty pipe", sizeof message);
+    sample_close(&pool, &s);
+    raw_pool_close(&pool);
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    alarm(15);
+    test_pipe_pressure();
+    test_unsupported_output(EINVAL, 1);
+    test_unsupported_output(ENOSYS, 0);
+    test_dirty_pipe_close();
+    return unit_done("rawrelaymatch");
+}
