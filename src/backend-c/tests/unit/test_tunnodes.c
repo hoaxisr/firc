@@ -229,6 +229,51 @@ TEST the_filter_keeps_matching_subscription_nodes_ignoring_case(void)
     PASS();
 }
 
+TEST the_negative_filter_drops_matching_subscription_nodes_ignoring_case(void)
+{
+    const char *names[] = {"NL Amsterdam", "DE Berlin", "the Netherlands", "US", "FR"};
+    char *body = names_body(names, 5);
+    const firc_tunnel_t *t = tunnel(SUB_A, "    filterNot: \"nl|neth\"\n");
+    firc_tun_body_t b = {"https://a.example", 0, body, strlen(body), 0};
+    ASSERT_EQ(FIRC_OK, build(t, 0, &b, 1));
+    free(body);
+    const char *want[] = {"aaaaaaaa:DE Berlin", "aaaaaaaa:US", "aaaaaaaa:FR"};
+    ASSERT(keys_are(want, 3));
+    ASSERT_EQ(3u, g_nodes.matched);
+    ASSERT_EQ(5u, g_nodes.total);
+    ASSERT_EQ(3u, sendable());
+    PASS();
+}
+
+TEST both_filters_must_pass(void)
+{
+    const char *names[] = {"NL-1", "NL-2 slow", "DE-1", "NL-3"};
+    char *body = names_body(names, 4);
+    const firc_tunnel_t *t = tunnel(SUB_A, "    filter: \"^nl\"\n    filterNot: \"slow|3\"\n");
+    firc_tun_body_t b = {"https://a.example", 0, body, strlen(body), 0};
+    ASSERT_EQ(FIRC_OK, build(t, 0, &b, 1));
+    free(body);
+    ASSERT_EQ(1u, g_nodes.matched);
+    ASSERT_EQ(4u, g_nodes.total);
+    ASSERT_EQ(1u, sendable());
+    ASSERT_STR_EQ("NL-1", g_nodes.v[0].name);
+    ASSERT(g_nodes.v[0].link != NULL);
+    PASS();
+}
+
+TEST a_link_source_passes_the_negative_filter(void)
+{
+    const firc_tunnel_t *t = tunnel(SUB_B "      - id: cccccccc\n        link: \"vless://" U "@m.example:443?security=none#nl-mine\"\n",
+                                    "    filterNot: \"^nl\"\n");
+    firc_tun_body_t b = {"https://b.example", 0, CLASH_TWO, sizeof CLASH_TWO - 1, 0};
+    ASSERT_EQ(FIRC_OK, build(t, 0, &b, 1));
+    ASSERT_STR_EQ("cccccccc:nl-mine", g_nodes.v[0].key);
+    ASSERT(g_nodes.v[0].link != NULL);
+    ASSERT_EQ(2u, g_nodes.matched);
+    ASSERT_EQ(3u, g_nodes.total);
+    PASS();
+}
+
 TEST duplicate_names_in_one_source_get_a_number(void)
 {
     /* catches: two nodes of one name sharing a key, so order and exclude hit both */
@@ -963,6 +1008,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_node_back_under_its_saved_key_takes_its_place_and_exclusion);
     RUN_TEST(a_link_key_its_link_no_longer_names_gives_no_row);
     RUN_TEST(a_link_source_counts_whatever_the_filter);
+    RUN_TEST(the_negative_filter_drops_matching_subscription_nodes_ignoring_case);
+    RUN_TEST(both_filters_must_pass);
+    RUN_TEST(a_link_source_passes_the_negative_filter);
     RUN_TEST(at_most_256_nodes_are_sent);
     RUN_TEST(the_body_of_another_mark_is_not_used);
     RUN_TEST(the_body_of_other_headers_is_not_used);

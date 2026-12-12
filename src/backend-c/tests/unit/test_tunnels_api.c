@@ -532,7 +532,7 @@ static bool wait_for_status(const char *id, const char *status, int ms)
     "tunnels:\n  - id: a\n    device: tunvless0\n    description: PRAW-1\n    sources:\n"               \
     "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                           \
     "      - id: 0000000b\n        subscription: { name: P, url: \"" SUB_URL "\", interval: 1h }\n"   \
-    "    filter: \"^(A|B)$\"\n    order: [\"0000000b:B\"]\n    exclude: [\"0000000b:C\"]\n"          \
+    "    filter: \"^(A|B)$\"\n    filterNot: \"^X\"\n    order: [\"0000000b:B\"]\n    exclude: [\"0000000b:C\"]\n"          \
     "    active: 2\n    by: site\n    interval: 30s\n    silence: 10s\n"                             \
     "    advanced: { timeout: 5s, insecure: true, ca: /etc/ca.pem }\n"                               \
     "  - id: b\n    device: tunvless1\n    enable: false\n    uplink: \"iface:eth9\"\n"
@@ -549,12 +549,12 @@ TEST get_answers_every_tunnel_in_the_agreed_shape(void)
                      "\"sources\":[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"},"
                      "{\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
                      "\"interval\":3600}],"
-                     "\"filter\":\"^(A|B)$\",\"order\":[\"0000000b:B\"],\"exclude\":[\"0000000b:C\"],\"inbounds\":[],"
+                     "\"filter\":\"^(A|B)$\",\"filterNot\":\"^X\",\"order\":[\"0000000b:B\"],\"exclude\":[\"0000000b:C\"],\"inbounds\":[],"
                      "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,\"desync\":false,"
                      "\"advanced\":{\"timeout\":5,\"insecure\":true,\"ca\":\"/etc/ca.pem\",\"fingerprint\":\"\",\"kernelTcp\":false}},"
                      "{\"id\":\"b\",\"device\":\"tunvless1\",\"description\":\"\",\"enable\":false,\"routerPolicies\":false,"
                      "\"uplink\":{\"kind\":\"iface\",\"ref\":\"eth9\"},\"sources\":[],"
-                     "\"filter\":\"\",\"order\":[],\"exclude\":[],\"inbounds\":[],"
+                     "\"filter\":\"\",\"filterNot\":\"\",\"order\":[],\"exclude\":[],\"inbounds\":[],"
                      "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,\"desync\":false,"
                      "\"advanced\":{\"timeout\":8,\"insecure\":false,\"ca\":\"\",\"fingerprint\":\"\",\"kernelTcp\":false}}]}"));
     cJSON_Delete(ans);
@@ -718,6 +718,10 @@ TEST preview_follows_the_draft_from_cached_bodies_without_links(void)
     ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/preview",
                             "{\"tunnel\":{\"id\":\"s\",\"device\":\"tunvless2\",\"filter\":\"(\"}}", &ans));
     ASSERT_STR_EQ("filter", at(ans, "field")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, call_api("POST", "/api/v1/tunnels/preview",
+                            "{\"tunnel\":{\"id\":\"s\",\"device\":\"tunvless2\",\"filterNot\":\"(\"}}", &ans));
+    ASSERT_STR_EQ("filterNot", at(ans, "field")->valuestring);
     cJSON_Delete(ans);
     PASS();
 }

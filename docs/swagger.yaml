@@ -2068,6 +2068,10 @@ definitions:
         description: 'POSIX extended regular expression on subscription node names, case-insensitive; empty keeps all'
         example: ^NL-
         type: string
+      filterNot:
+        description: 'POSIX extended regular expression on subscription node names, case-insensitive; a node it matches is left out, also when filter keeps it; empty drops none'
+        example: RU|KZ
+        type: string
       id:
         description: 'Letters, digits, - and _, under 16 bytes, unique'
         example: main

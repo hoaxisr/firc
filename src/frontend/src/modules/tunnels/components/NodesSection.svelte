@@ -42,6 +42,7 @@
   let preview = $state<TunnelPreview | null>(null);
   let previewError = $state("");
   let filterRefused = $state(false);
+  let filterNotRefused = $state(false);
   let probes = $state<Record<string, ProbeSeen>>({});
   let progress = $state<{ done: number; total: number } | null>(null);
   let probingKey = $state<string | null>(null);
@@ -133,13 +134,15 @@
       store.nodeRows[tunnel.key] = answer.nodes;
       previewError = "";
       filterRefused = false;
+      filterNotRefused = false;
     } catch (error) {
       if (inflight !== mine || mine.signal.aborted) return;
       const refusal =
         error instanceof HttpError && error.status === 400 ? fieldRefusal(error) : null;
       filterRefused = Boolean(refusal?.field.endsWith("filter"));
+      filterNotRefused = Boolean(refusal?.field.endsWith("filterNot"));
       previewError = refusal
-        ? refusal.field && !filterRefused
+        ? refusal.field && !filterRefused && !filterNotRefused
           ? `${refusal.field}: ${refusal.error}`
           : refusal.error
         : t("The node list is not available right now");
@@ -302,7 +305,7 @@
   </div>
 
   {#if !folded}
-    {#if previewError && !filterRefused}
+    {#if previewError && !filterRefused && !filterNotRefused}
       <div class="problem top" role="alert">{previewError}</div>
     {/if}
 
@@ -331,6 +334,27 @@
       </div>
     </div>
     {#if previewError && filterRefused}
+      <div class="problem" role="alert">{previewError}</div>
+    {/if}
+
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Leave out by name")}</div>
+        <div class="hint">
+          {t("Nodes of subscriptions that match this are never used")}
+        </div>
+      </div>
+      <div class="controls">
+        <input
+          type="text"
+          aria-label={t("Leave out by name")}
+          placeholder="RU|KZ"
+          class:invalid={filterNotRefused}
+          bind:value={tunnel.filterNot}
+        />
+      </div>
+    </div>
+    {#if previewError && filterNotRefused}
       <div class="problem" role="alert">{previewError}</div>
     {/if}
 

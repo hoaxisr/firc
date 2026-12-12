@@ -177,6 +177,7 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
         src = NULL;
     }
     ok = ok && cJSON_AddStringToObject(o, "filter", t->filter != NULL ? t->filter : "") != NULL &&
+         cJSON_AddStringToObject(o, "filterNot", t->filter_not != NULL ? t->filter_not : "") != NULL &&
          put_item(o, "order", strings_json(t->order, t->n_order)) &&
          put_item(o, "exclude", strings_json(t->exclude, t->n_exclude)) &&
          put_item(o, "inbounds", inbounds_json(t)) && cJSON_AddNumberToObject(o, "active", t->active) != NULL &&
@@ -475,7 +476,7 @@ typedef struct {
 
 static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
-    {"sources", T_ARR}, {"filter", T_STR},  {"order", T_ARR},    {"exclude", T_ARR},
+    {"sources", T_ARR}, {"filter", T_STR},  {"filterNot", T_STR}, {"order", T_ARR},    {"exclude", T_ARR},
     {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
 };

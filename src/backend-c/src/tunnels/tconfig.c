@@ -193,6 +193,7 @@ void firc_tunnels_free(firc_tunnels_t *t)
         }
         free(x->src);
         free(x->filter);
+        free(x->filter_not);
         for (size_t j = 0; j < x->n_order; j++) {
             free(x->order[j]);
         }
@@ -472,22 +473,22 @@ static firc_err_t parse_sources(ctx_t *c, node_t *seq, size_t ti, firc_tunnel_t 
     return FIRC_OK;
 }
 
-static firc_err_t parse_filter(ctx_t *c, node_t *v, size_t ti, firc_tunnel_t *t)
+static firc_err_t parse_regex(ctx_t *c, node_t *v, size_t ti, const char *key, char **dst)
 {
     static const char *const why = "a POSIX extended regular expression under 1024 bytes";
     if (!is_scalar(v) || strlen(text(v)) >= 1024) {
-        return fail(c, why, "tunnels[%zu].filter", ti);
+        return fail(c, why, "tunnels[%zu].%s", ti, key);
     }
     if (text(v)[0] == '\0') {
         return FIRC_OK;
     }
     regex_t re;
     if (regcomp(&re, text(v), REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
-        return fail(c, why, "tunnels[%zu].filter", ti);
+        return fail(c, why, "tunnels[%zu].%s", ti, key);
     }
     regfree(&re);
-    t->filter = strdup(text(v));
-    return t->filter == NULL ? FIRC_ERR_NOMEM : FIRC_OK;
+    *dst = strdup(text(v));
+    return *dst == NULL ? FIRC_ERR_NOMEM : FIRC_OK;
 }
 
 static bool node_key_ok(const char *s)
@@ -787,7 +788,9 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
         } else if (strcmp(key, "inbounds") == 0) {
             r = parse_inbounds(c, v, ti, t);
         } else if (strcmp(key, "filter") == 0) {
-            r = parse_filter(c, v, ti, t);
+            r = parse_regex(c, v, ti, "filter", &t->filter);
+        } else if (strcmp(key, "filterNot") == 0) {
+            r = parse_regex(c, v, ti, "filterNot", &t->filter_not);
         } else if (strcmp(key, "order") == 0) {
             r = parse_keys(c, v, ti, "order", &t->order, &t->n_order);
         } else if (strcmp(key, "exclude") == 0) {
@@ -1297,6 +1300,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     seq_end(e);
     if (t->filter != NULL) {
         kv(e, "filter", t->filter, true);
+    }
+    if (t->filter_not != NULL) {
+        kv(e, "filterNot", t->filter_not, true);
     }
     emit_keys(e, "order", t->order, t->n_order);
     emit_keys(e, "exclude", t->exclude, t->n_exclude);

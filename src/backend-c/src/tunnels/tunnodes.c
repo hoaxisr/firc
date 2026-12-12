@@ -32,8 +32,8 @@ typedef struct {
     cand_t *v;
     size_t n, cap;
     const firc_tunnel_t *t;
-    regex_t re;
-    bool have_re;
+    regex_t re, re_not;
+    bool have_re, have_re_not;
     char *buf;
     size_t total, matched;
     size_t seen, sinks;
@@ -100,7 +100,11 @@ static const char *source_label(const firc_tun_src_t *src)
 
 static bool filtered_out(const build_t *b, const firc_tun_src_t *src, const char *name)
 {
-    return src->kind == FIRC_TUN_SRC_SUB && b->have_re && regexec(&b->re, name, 0, NULL, 0) != 0;
+    if (src->kind != FIRC_TUN_SRC_SUB) {
+        return false;
+    }
+    return (b->have_re && regexec(&b->re, name, 0, NULL, 0) != 0) ||
+           (b->have_re_not && regexec(&b->re_not, name, 0, NULL, 0) == 0);
 }
 
 static cand_t *add_cand(build_t *b, const firc_tun_src_t *src, const char *name, size_t seq)
@@ -506,6 +510,9 @@ static void build_free(build_t *b)
     if (b->have_re) {
         regfree(&b->re);
     }
+    if (b->have_re_not) {
+        regfree(&b->re_not);
+    }
 }
 
 firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
@@ -518,6 +525,13 @@ firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const fir
             return FIRC_ERR_INVAL;
         }
         b.have_re = true;
+    }
+    if (t->filter_not != NULL && t->filter_not[0] != 0) {
+        if (regcomp(&b.re_not, t->filter_not, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
+            build_free(&b);
+            return FIRC_ERR_INVAL;
+        }
+        b.have_re_not = true;
     }
     b.buf = malloc(LINK_BUF);
     if (b.buf == NULL) {

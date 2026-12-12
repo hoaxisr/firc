@@ -540,6 +540,29 @@ TEST a_link_with_a_newline_is_refused(void) {
     PASS();
 }
 
+TEST a_negative_filter_that_does_not_compile_is_refused(void) {
+    ASSERT(with_extra("    filterNot: \"NL(\"\n", "tunnels[0].filterNot", "regular expression"));
+    ASSERT(with_extra("    filterNot: [a]\n", "tunnels[0].filterNot", "regular expression"));
+    ASSERT(loads_extra("    filterNot: \"^(nl|de)-[0-9]+$\"\n"));
+    PASS();
+}
+
+TEST a_negative_filter_survives_load_and_save(void) {
+    char doc[2048];
+    snprintf(doc, sizeof doc, "tunnels:\n  - id: a1\n    device: tunvless0\n    sources:\n" LINK "    filterNot: \"RU|KZ\"\n");
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char path[] = "/tmp/tconfig-XXXXXX";
+    int fd = tmpdirs_mkstemp(path); close(fd);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc, strlen(doc), &e));
+    ASSERT(a.t[0].filter_not != NULL && strcmp(a.t[0].filter_not, "RU|KZ") == 0 && a.t[0].filter == NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&a, path));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&b, path, &e));
+    ASSERT(b.t[0].filter_not != NULL && strcmp(b.t[0].filter_not, "RU|KZ") == 0 && b.t[0].filter == NULL);
+    firc_tunnels_free(&a); firc_tunnels_free(&b);
+    PASS();
+}
+
 /* catches: a filter that is not a valid regular expression saved and failing at every rebuild */
 TEST a_filter_that_does_not_compile_is_refused(void) {
     ASSERT(with_extra("    filter: \"NL(\"\n", "tunnels[0].filter", "regular expression"));
@@ -1719,6 +1742,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_tt_link_is_a_source);
     RUN_TEST(a_link_with_a_newline_is_refused);
     RUN_TEST(a_filter_that_does_not_compile_is_refused);
+    RUN_TEST(a_negative_filter_that_does_not_compile_is_refused);
+    RUN_TEST(a_negative_filter_survives_load_and_save);
     RUN_TEST(a_long_order_or_exclude_key_is_refused);
     RUN_TEST(same_run_ignores_filter_order_and_exclude);
     RUN_TEST(order_and_exclude_lose_only_keys_of_deleted_sources);
