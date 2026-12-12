@@ -19,10 +19,36 @@ enum pool_select {
     POOL_SELECT_LATENCY = 1,
 };
 
+enum pool_bw_strategy {
+    POOL_BW_THROUGHPUT = 0,
+    POOL_BW_QUALIFY = 1,
+};
+
+struct pool_bw_cfg {
+    int enabled;
+    int strategy;            /* enum pool_bw_strategy */
+    int min_mbps;            /* 0..100000 (default 0 for throughput, 50 for qualify) */
+    int speed_tolerance;     /* 1..100 percent (default 20) */
+    int interval_s;          /* 60..604800 (default 21600) */
+    int timeout_s;           /* 1..60 (default 10) */
+    int sample_mib;          /* 1..512 (default 32) */
+    int confirmations;       /* 1..10 (default 2) */
+    int adaptive;
+    int selected_interval_s; /* 60..interval_s (default 600) */
+};
+
+struct pool_bw_sample {
+    double mbps;
+    uint64_t bytes;
+    int rate_limited;
+    char why[128];
+};
+
 /* "connection", "site", "site-client" (or "site_client"): the enum value, or -1. */
 int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
 int pool_select_parse(const char *s);
+int pool_bw_strategy_parse(const char *s);
 
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
 #define POOL_KINDS 3
@@ -33,6 +59,8 @@ struct pool_proto {
     unsigned (*kind)(const void *node);
     /* The same check that chose the node at startup: 0 — alive, otherwise why says what failed. */
     int (*probe)(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
+    int (*bw_measure)(const void *node, const struct pool_bw_cfg *cfg,
+                      int (*stop)(void *ud), void *ud, struct pool_bw_sample *out);
     int (*probe6)(const void *node, int timeout_s, char *why, size_t why_n);
     int (*reach)(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
     const char *(*name)(const void *node);
@@ -62,6 +90,7 @@ struct pool_cfg {
     int tolerance_ms;       /* latency switch hysteresis in ms */
     int idle_timeout_s;     /* pause checks after this many idle seconds, 0 = disabled */
     const int *init_lat;    /* optional startup latencies parallel to sel[]: >0 ms, <0 fail, 0 untested */
+    struct pool_bw_cfg bw;  /* optional adaptive bandwidth selection */
     int interval_s;         /* health check period of each active node */
     int silence_s;          /* stall threshold on live connections (struct dialer), 0 — none */
     int failback;
@@ -75,6 +104,8 @@ int pool_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_ready_fn
 int pool_select(const int *sel, size_t n);
 
 int pool_wake(const int *idx, size_t n);
+
+void pool_bw_trigger(void);
 
 size_t pool_order(const int *sel, size_t n, int *out, size_t k);
 

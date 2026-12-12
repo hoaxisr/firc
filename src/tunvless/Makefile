@@ -48,7 +48,7 @@ REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
 # The one file that sees wolfSSL headers: built with the library's own flags.
 CRYPTO_SRC    := src/lib/scrypto.c
 DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsygolden.c src/desync/dsyblob.c src/desync/dsyquic.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
-PROBE_SRC     := src/tunnel/pstream.c src/tunnel/pstream_tls.c src/tunnel/urlcheck.c
+PROBE_SRC     := src/tunnel/pstream.c src/tunnel/pstream_tls.c src/tunnel/urlcheck.c src/tunnel/bwtest.c
 SRC           := src/main.c src/ctlnodes.c src/ctlinb.c $(PROBE_SRC) $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(REGDOMAIN_SRC)
 HDR           := $(wildcard src/*/*.h src/proto/*/*.h)
 
@@ -183,7 +183,7 @@ FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
 UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch urlcheckmatch
-CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch pstreammatch
+CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch pstreammatch bwtestmatch
 
 test: unit-test crypto-test $(O)/tunvless
 	sh tests/tlssize.sh $(O)/tunvless
@@ -516,6 +516,11 @@ $(T)/urlcheckmatch: tests/urlcheckmatch.c tests/psloop.h tests/unit.h src/tunnel
 $(T)/pstreammatch: tests/pstreammatch.c tests/psloop.h tests/hy2peer.h tests/hy2-frozen.h tests/certgen.h tests/unit.h src/tunnel/pstream.c src/tunnel/pstream_tls.c src/tunnel/urlcheck.c src/proto/vless/ttdial.c $(HY2CHK_SRC) \
                    src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -o $@ tests/pstreammatch.c src/tunnel/pstream.c src/tunnel/pstream_tls.c src/tunnel/urlcheck.c src/proto/vless/ttdial.c $(HY2CHK_SRC) \
+		src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
+
+$(T)/bwtestmatch: tests/bwtestmatch.c tests/psloop.h tests/certgen.h tests/unit.h src/tunnel/bwtest.c src/tunnel/pstream_tls.c src/tunnel/pstream.c src/tunnel/urlcheck.c src/proto/vless/ttdial.c $(HY2CHK_SRC) \
+                  src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+	$(CC) $(T_CFLAGS) $(TW_FLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -o $@ tests/bwtestmatch.c src/tunnel/bwtest.c src/tunnel/pstream_tls.c src/tunnel/pstream.c src/tunnel/urlcheck.c src/proto/vless/ttdial.c $(HY2CHK_SRC) \
 		src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
 
 HY2DIAL_SRC := src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2loss.c $(filter-out src/proto/hysteria2/hy2run.c src/proto/hysteria2/hy2check.c,$(HY2CHK_SRC))

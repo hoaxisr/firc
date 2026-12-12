@@ -89,6 +89,14 @@
 #define PL_NEXT_FB        (-2)
 #define PL_NEXT_LAT       (-3)
 #define PL_NEXT_LAT_DONE  (-4)
+#define PL_NEXT_WANT6     (-5)
+
+enum pl_bw_mode {
+    PL_BW_NONE = 0,
+    PL_BW_FULL = 1,
+    PL_BW_SELECTED = 2,
+    PL_BW_RECOVERY = 3,
+};
 
 /* The pool's session header; the protocol's session follows at PL_HDR. */
 struct pl_sess {
@@ -123,6 +131,7 @@ struct pl_slot {
     int v6;
     int skip6;
     uint64_t v6_at;
+    uint8_t want6;
     uint8_t probe_now;
     unsigned woke;
     uint64_t rot;
@@ -150,11 +159,17 @@ struct pl_cand {
     int latency_ms;
     uint64_t lat_at;
     struct pl_qual qual;
+    double bw_mbps, bw_peak;
+    uint64_t bw_at, bw_bytes;
+    int bw_good, bw_bad;
+    uint8_t bw_admitted, bw_429;
+    char bw_why[128];
 };
 
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    pthread_cond_t bw_cv;
     struct pool_cfg cf;
     const struct dialer_ops *in[POOL_KINDS];
     unsigned (*kind)(const void *node);
@@ -183,7 +198,17 @@ static struct {
     uint8_t outage_swept;
     uint64_t lat_round_at;
     uint64_t full_due;
+    uint32_t bw_gen;
+    int bw_running;
+    int bw_mode;
+    int bw_completed_full;
+    int bw_force;
+    int bw_tick;
+    uint64_t bw_last_run;
+    uint64_t bw_last_sel;
 } g_pl = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static uint64_t g_pl_bw_pause_ms = 1000;
 
 static const void *pl_node(int i) {
     return g_pl.cf.node(i);
@@ -238,6 +263,11 @@ int pool_select_parse(const char *s) {
     return -1;
 }
 
+int pool_bw_strategy_parse(const char *s) {
+    if (!strcmp(s, "throughput")) return POOL_BW_THROUGHPUT;
+    if (!strcmp(s, "qualify")) return POOL_BW_QUALIFY;
+    return -1;
+}
 static int pl_is_idle_s(uint32_t now_s, uint32_t last) {
     if (g_pl.cf.idle_timeout_s <= 0) return 0;
     return now_s >= last && now_s - last >= (uint32_t)g_pl.cf.idle_timeout_s;
@@ -266,6 +296,7 @@ static void pl_touch_locked(uint64_t now) {
         }
     }
     pthread_cond_signal(&g_pl.cv);
+    if (g_pl.cf.bw.enabled) pthread_cond_signal(&g_pl.bw_cv);
 }
 
 /* Dekker handshake against pl_activity(): guarantees a traffic thread sees idle == 1 or we see its
@@ -481,6 +512,7 @@ static void pl_probe6_ex(int i, int node, unsigned gen, int do_pub) {
         sl->v6 = ok;
         sl->skip6 = PL_GAP6 - 1;
         sl->v6_at = pl_ts(pl_now_ms());
+        sl->want6 = 0;
     }
     pthread_mutex_unlock(&g_pl.mu);
     if (!cur) return;
@@ -505,6 +537,7 @@ static void pl_slot_alive(struct pl_slot *sl) {
     sl->up = 1;
     sl->fails = sl->streak = sl->kick = sl->lost = 0;
     sl->probe_now = 0;
+    sl->want6 = 0;
     if (!sl->unproven) sl->retry = PL_RETRY_S;
     sl->checked_at = sl->took_at = pl_now_ms();
     sl->by_move = 0;
@@ -699,7 +732,85 @@ static void pl_note_lat(int c, int ok, int ttfb, uint64_t now) {
     pl_note(c, 1, now);
     r->latency_ms = ttfb > 0 ? ttfb : 1;
     r->lat_at = pl_ts(now);
-    if (was_dead) g_pl.outage_swept = 0;
+    if (was_dead) {
+        g_pl.outage_swept = 0;
+        if (g_pl.cf.bw.enabled) {
+            g_pl.bw_tick = 1;
+            pthread_cond_signal(&g_pl.bw_cv);
+        }
+    }
+}
+
+static int pl_cand_active_up_locked(int c) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (g_pl.slot[i].node == c && g_pl.slot[i].up) return 1;
+    return 0;
+}
+
+static int pl_has_stable_reachable_locked(const int *sel, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        int c = sel[k];
+        if (pl_cand_reachable_locked(c) && !pl_cand_unstable_locked(c)) return 1;
+    }
+    return 0;
+}
+
+static int pl_bw_eligible_locked(int c, uint64_t now, int prefer_stable, int use_fresh) {
+    if (!pl_cand_reachable_locked(c)) return 0;
+    if (prefer_stable && pl_cand_unstable_locked(c)) return 0;
+    const struct pl_cand *r = pl_peek(c);
+    if (!r || !r->bw_at || now < r->bw_at) return 0;
+    uint64_t max_age = (uint64_t)g_pl.cf.bw.interval_s * 2000ull;
+    if (now - r->bw_at > max_age) return 0;
+    if (!use_fresh) return r->bw_admitted != 0;
+    return !r->bw_why[0] && r->bw_mbps > 0.0;
+}
+
+/* Returns >0 if bandwidth corridor ranking applies, 0 to fall back to latency-only. */
+static int pl_bw_corridor_locked(const int *sel, size_t n, uint64_t now, int prefer_stable,
+                                 int *use_fresh_out, double *floor_out) {
+    *use_fresh_out = 0;
+    *floor_out = 0.0;
+    if (!g_pl.cf.bw.enabled) return 0;
+    int initial_full = g_pl.bw_running && g_pl.bw_mode == PL_BW_FULL && !g_pl.bw_completed_full;
+    if (g_pl.cf.bw.strategy == POOL_BW_THROUGHPUT && initial_full && g_pl.cf.bw.min_mbps <= 0)
+        return 0;
+    int cnt = 0;
+    for (size_t k = 0; k < n; k++)
+        if (pl_bw_eligible_locked(sel[k], now, prefer_stable, 0)) cnt++;
+    if (cnt == 0) {
+        if (g_pl.cf.bw.strategy != POOL_BW_THROUGHPUT || initial_full) return 0;
+        for (size_t k = 0; k < n; k++)
+            if (pl_bw_eligible_locked(sel[k], now, prefer_stable, 1)) cnt++;
+        if (cnt == 0) return 0;
+        *use_fresh_out = 1;
+    }
+    if (g_pl.cf.bw.strategy == POOL_BW_THROUGHPUT) {
+        double best = 0.0;
+        for (size_t k = 0; k < n; k++) {
+            if (!pl_bw_eligible_locked(sel[k], now, prefer_stable, *use_fresh_out)) continue;
+            const struct pl_cand *r = pl_peek(sel[k]);
+            if (r && r->bw_mbps > best) best = r->bw_mbps;
+        }
+        *floor_out = best / (1.0 + (double)g_pl.cf.bw.speed_tolerance / 100.0);
+    }
+    return cnt;
+}
+
+/* Tier 4 = corridor, 3 = throughput below corridor, 2 = other eligible live, 1 = unstable, 0 = down. */
+static int pl_bw_tier_locked(int c, uint64_t now, int prefer_stable, int use_fresh, double floor) {
+    if (!pl_cand_reachable_locked(c)) return 0;
+    if (prefer_stable && pl_cand_unstable_locked(c)) return 1;
+    const struct pl_cand *r = pl_peek(c);
+    if (!r) return 0;
+    if (pl_bw_eligible_locked(c, now, prefer_stable, use_fresh)) {
+        if (g_pl.cf.bw.strategy == POOL_BW_QUALIFY || r->bw_mbps >= floor) return 4;
+    }
+    if (g_pl.cf.bw.strategy == POOL_BW_THROUGHPUT && r->bw_at && now >= r->bw_at &&
+        now - r->bw_at <= (uint64_t)g_pl.cf.bw.interval_s * 2000ull &&
+        (!r->bw_why[0] || r->bw_429) && r->bw_mbps > 0.0)
+        return 3;
+    return 2;
 }
 
 struct pl_key { uint64_t tier, last; size_t at; };
@@ -716,6 +827,12 @@ static size_t pl_order_ex(const int *sel, size_t n, int self, int prev, int down
     struct pl_key after = { 0, 0, 0 };
     size_t m = 0;
     int lat_mode = g_pl.cf.select == POOL_SELECT_LATENCY;
+    int prefer_stable = 0, bw_use_fresh = 0, bw_cor = 0;
+    double bw_floor = 0.0;
+    if (lat_mode && g_pl.cf.bw.enabled) {
+        prefer_stable = pl_has_stable_reachable_locked(sel, n);
+        bw_cor = pl_bw_corridor_locked(sel, n, now, prefer_stable, &bw_use_fresh, &bw_floor);
+    }
     while (m < k) {
         struct pl_key best = { 0, 0, 0 };
         int found = 0;
@@ -732,7 +849,29 @@ static size_t pl_order_ex(const int *sel, size_t n, int self, int prev, int down
             if (!down && failed && now < r->next) continue;
             if (live_only && (!r || failed || r->latency_ms <= 0)) continue;
             struct pl_key key;
-            if (lat_mode) {
+            if (lat_mode && bw_cor > 0) {
+                if (failed) {
+                    key = (struct pl_key){ 5, down ? r->last : 0, j };
+                } else if (r && r->latency_ms > 0) {
+                    int bt = pl_bw_tier_locked(c, now, prefer_stable, bw_use_fresh, bw_floor);
+                    int sc = pl_qual_score(&r->qual, r->latency_ms);
+                    if (bt == 4) {
+                        key = (struct pl_key){ 0, (uint64_t)sc, j };
+                    } else if (bt == 3) {
+                        double mb = __builtin_isfinite(r->bw_mbps) && r->bw_mbps > 0.0 ? r->bw_mbps : 0.0;
+                        if (mb > 1e9) mb = 1e9;
+                        uint64_t ord = ((1000000000000ull - (uint64_t)(mb * 1000.0)) << 16) |
+                                       (uint64_t)(uint16_t)(sc > 65535 ? 65535 : (sc < 0 ? 0 : sc));
+                        key = (struct pl_key){ 1, ord, j };
+                    } else if (bt == 2) {
+                        key = (struct pl_key){ 2, (uint64_t)sc, j };
+                    } else {
+                        key = (struct pl_key){ 3, (uint64_t)sc, j };
+                    }
+                } else {
+                    key = (struct pl_key){ 4, 0, j };
+                }
+            } else if (lat_mode) {
                 if (!failed && r && r->latency_ms > 0)
                     key = (struct pl_key){ (uint64_t)(r->qual.unstable ? 1 : 0),
                                            (uint64_t)pl_qual_score(&r->qual, r->latency_ms), j };
@@ -805,6 +944,7 @@ static void pl_hand(struct pl_slot *sl, int node) {
     sl->v6_at = 0;
     sl->fails = sl->streak = sl->kick = sl->lost = 0;
     sl->probe_now = 0;
+    sl->want6 = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
 }
 
@@ -844,16 +984,21 @@ static void pl_rebal_swap_locked(int slot, int new_node, struct pl_move *mv) {
     mv->gen = sl->gen;
 }
 
-static size_t pl_rebalance_locked(uint64_t now, struct pl_move *mv, size_t cap) {
-    if (g_pl.cf.select != POOL_SELECT_LATENCY) return 0;
+static int pl_sim_has(const int sim_node[64], int c) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (sim_node[i] == c) return 1;
+    return 0;
+}
+
+static size_t pl_lat_rebalance_run_locked(int sim_node[64], int commit, uint64_t now,
+                                          struct pl_move *mv, size_t cap, int check_age) {
     uint64_t max_age = (uint64_t)g_pl.cf.interval_s * 2000ull;
-    size_t nm = 0;
-    while (nm < cap) {
+    size_t nm = 0, lim = commit ? cap : 64;
+    while (nm < lim) {
         int worst = -1, worst_tier = 3, worst_sc = -1;
         for (int i = 0; i < g_pl.n; i++) {
-            const struct pl_slot *sl = &g_pl.slot[i];
-            if (sl->node < 0 || !sl->up) continue;
-            int c = sl->node;
+            if (!g_pl.slot[i].up || sim_node[i] < 0) continue;
+            int c = sim_node[i];
             int t = pl_cand_reachable_locked(c) ? (pl_cand_unstable_locked(c) ? 1 : 2) : 0;
             const struct pl_cand *r = pl_peek(c);
             int sc = t ? pl_qual_score(&r->qual, r->latency_ms) : INT_MAX;
@@ -866,9 +1011,9 @@ static size_t pl_rebalance_locked(uint64_t now, struct pl_move *mv, size_t cap) 
         int best_c = -1, best_tier = 0, best_sc = INT_MAX;
         for (size_t k = 0; k < g_pl.sel->n; k++) {
             int c = g_pl.sel->c[k];
-            if (pl_taken(c, -1) || !pl_cand_reachable_locked(c)) continue;
+            if (pl_sim_has(sim_node, c) || !pl_cand_reachable_locked(c)) continue;
             const struct pl_cand *r = pl_peek(c);
-            if (!r->lat_at || now < r->lat_at || now - r->lat_at > max_age) continue;
+            if (check_age && (!r->lat_at || now < r->lat_at || now - r->lat_at > max_age)) continue;
             int t = r->qual.unstable ? 1 : 2;
             int sc = pl_qual_score(&r->qual, r->latency_ms);
             if (best_c < 0 || t > best_tier || (t == best_tier && sc < best_sc)) {
@@ -883,9 +1028,90 @@ static size_t pl_rebalance_locked(uint64_t now, struct pl_move *mv, size_t cap) 
             if (best_tier == 1 && best_sc / 2 > margin) margin = best_sc / 2;
             if (best_sc + margin >= worst_sc) break;
         }
-        pl_rebal_swap_locked(worst, best_c, &mv[nm++]);
+        if (commit) pl_rebal_swap_locked(worst, best_c, &mv[nm]);
+        sim_node[worst] = best_c;
+        nm++;
     }
     return nm;
+}
+
+/* commit=1 mutates g_pl.slot[] and fills mv[]; commit=0 only updates sim_node[].
+ * Returns >=0 move count if corridor applied, or -1 for latency-only fallback. */
+static int pl_bw_rebalance_run_locked(int sim_node[64], int commit, uint64_t now,
+                                      struct pl_move *mv, size_t cap) {
+    int prefer_stable = pl_has_stable_reachable_locked(g_pl.sel->c, g_pl.sel->n);
+    int use_fresh = 0;
+    double floor = 0.0;
+    if (!pl_bw_corridor_locked(g_pl.sel->c, g_pl.sel->n, now, prefer_stable, &use_fresh, &floor)) {
+        if (commit) return -1;
+        return (int)pl_lat_rebalance_run_locked(sim_node, 0, now, NULL, 0, 0);
+    }
+    int nm = 0;
+    size_t lim = commit ? cap : 64;
+    double spd_mul = 1.0 + (double)g_pl.cf.bw.speed_tolerance / 100.0;
+    while ((size_t)nm < lim) {
+        int worst = -1, worst_tier = 5, worst_sc = -1;
+        double worst_mbps = 0.0;
+        for (int i = 0; i < g_pl.n; i++) {
+            if (!g_pl.slot[i].up || sim_node[i] < 0) continue;
+            int c = sim_node[i];
+            int t = pl_bw_tier_locked(c, now, prefer_stable, use_fresh, floor);
+            const struct pl_cand *r = pl_peek(c);
+            int sc = t ? pl_qual_score(&r->qual, r->latency_ms) : INT_MAX;
+            double mb = r ? r->bw_mbps : 0.0;
+            int worse = worst < 0 || t < worst_tier;
+            if (!worse && t == worst_tier) {
+                if (t == 3) worse = mb < worst_mbps || (mb == worst_mbps && sc > worst_sc);
+                else worse = sc > worst_sc;
+            }
+            if (worse) { worst = i; worst_tier = t; worst_sc = sc; worst_mbps = mb; }
+        }
+        int best_c = -1, best_tier = -1, best_sc = INT_MAX;
+        double best_mbps = 0.0;
+        for (size_t k = 0; k < g_pl.sel->n; k++) {
+            int c = g_pl.sel->c[k];
+            if (pl_sim_has(sim_node, c) || !pl_cand_reachable_locked(c)) continue;
+            int t = pl_bw_tier_locked(c, now, prefer_stable, use_fresh, floor);
+            const struct pl_cand *r = pl_peek(c);
+            int sc = t ? pl_qual_score(&r->qual, r->latency_ms) : INT_MAX;
+            double mb = r ? r->bw_mbps : 0.0;
+            int better = best_c < 0 || t > best_tier;
+            if (!better && t == best_tier) {
+                if (t == 3) better = mb > best_mbps || (mb == best_mbps && sc < best_sc);
+                else better = sc < best_sc;
+            }
+            if (better) { best_c = c; best_tier = t; best_sc = sc; best_mbps = mb; }
+        }
+        if (worst < 0 || best_c < 0 || best_tier < worst_tier) break;
+        if (best_tier != 3 && best_sc == INT_MAX) break;
+        if (best_tier == worst_tier) {
+            if (best_tier == 3) {
+                if (!(best_mbps > worst_mbps * spd_mul)) break;
+            } else {
+                int margin = g_pl.cf.tolerance_ms;
+                if ((!prefer_stable || best_tier == 1) && best_sc / 2 > margin) margin = best_sc / 2;
+                if (worst_sc != INT_MAX && best_sc + margin >= worst_sc) break;
+            }
+        }
+        if (commit) pl_rebal_swap_locked(worst, best_c, &mv[nm]);
+        sim_node[worst] = best_c;
+        nm++;
+    }
+    return nm;
+}
+
+static size_t pl_rebalance_locked(uint64_t now, struct pl_move *mv, size_t cap, int from_bw) {
+    if (g_pl.cf.select != POOL_SELECT_LATENCY) return 0;
+    int sim_node[64];
+    for (int i = 0; i < g_pl.n; i++) sim_node[i] = g_pl.slot[i].node;
+    if (g_pl.cf.bw.enabled) {
+        if (!from_bw && g_pl.bw_running &&
+            (g_pl.bw_mode == PL_BW_SELECTED || g_pl.bw_mode == PL_BW_RECOVERY))
+            return 0;
+        int r = pl_bw_rebalance_run_locked(sim_node, 1, now, mv, cap);
+        if (r >= 0) return (size_t)r;
+    }
+    return pl_lat_rebalance_run_locked(sim_node, 1, now, mv, cap, !g_pl.cf.bw.enabled);
 }
 
 static void pl_finish_moves(const struct pl_move *mv, size_t nm) {
@@ -1169,6 +1395,10 @@ static int pl_refill_split(int i, int own, int had_live) {
     uint64_t sdue = end_now + (uint64_t)g_pl.cf.selected_check_interval_s * 1000ull;
     sl->due = sdue < g_pl.full_due ? sdue : g_pl.full_due;
     int pause_s = (int)((g_pl.full_due - end_now + 999ull) / 1000ull);
+    if (!none_up && g_pl.cf.bw.enabled) {
+        g_pl.bw_tick = 1;
+        pthread_cond_signal(&g_pl.bw_cv);
+    }
     pthread_mutex_unlock(&g_pl.mu);
     pl_publish();
     if (none_up) ctl_emit_no_node(pause_s);
@@ -1727,21 +1957,631 @@ static void pl_lat_round_done(void) {
     uint64_t next = g_pl.lat_round_at + iv;
     g_pl.full_due = next > now ? next : now + iv;
     g_pl.lat_round_at = 0;
-    nm = pl_rebalance_locked(now, mv, 64);
+    nm = pl_rebalance_locked(now, mv, 64, 0);
     if (pl_has_live_free_locked()) {
         for (int i = 0; i < g_pl.n; i++) {
             struct pl_slot *sl = &g_pl.slot[i];
             if ((sl->node < 0 || !sl->up) && sl->due > now) sl->due = now;
         }
     }
+    if (g_pl.cf.bw.enabled) {
+        g_pl.bw_tick = 1;
+        pthread_cond_signal(&g_pl.bw_cv);
+    }
     pthread_mutex_unlock(&g_pl.mu);
     pl_finish_moves(mv, nm);
 }
 
-/* The slot to check next: one asked to be checked now first, otherwise the earliest due. Under the
+/* ---- adaptive bandwidth selection ------------------------------------------------------- */
+
+struct pl_bw_ev {
+    int index;
+    const char *name;
+    double mbps;
+    uint64_t bytes;
+    int admitted;
+    char why[128];
+};
+
+static void pl_bw_emit_state(int running, int mode) { (void)running; (void)mode; }
+static void pl_bw_emit_node(const struct pl_bw_ev *ev) { (void)ev; }
+
+static void pl_bw_snap_locked(int c, struct pl_bw_ev *ev) {
+    const struct pl_cand *r = pl_peek(c);
+    ev->index = c;
+    ev->name = g_pl.cf.proto->name(pl_node(c));
+    ev->mbps = r ? r->bw_mbps : 0.0;
+    ev->bytes = r ? r->bw_bytes : 0;
+    ev->admitted = r ? r->bw_admitted : 0;
+    snprintf(ev->why, sizeof ev->why, "%s", r ? r->bw_why : "");
+}
+
+static int pl_bw_passes_floor(const struct pool_bw_sample *s) {
+    return !s->why[0] && s->mbps > 0.0 &&
+           (g_pl.cf.bw.min_mbps <= 0 || s->mbps >= (double)g_pl.cf.bw.min_mbps);
+}
+
+static void pl_bw_record_locked(int c, const struct pool_bw_sample *s, uint64_t now) {
+    struct pl_cand *r = pl_rec(c);
+    if (!r) return;
+    if (s->rate_limited) {
+        r->bw_429 = 1;
+        snprintf(r->bw_why, sizeof r->bw_why, "%s", s->why);
+        if (!r->bw_at) {
+            r->bw_at = pl_ts(now);
+            r->bw_mbps = 0.0;
+            r->bw_bytes = 0;
+        }
+        return;
+    }
+    r->bw_429 = 0;
+    r->bw_at = pl_ts(now);
+    r->bw_mbps = s->mbps;
+    r->bw_bytes = s->bytes;
+    snprintf(r->bw_why, sizeof r->bw_why, "%s", s->why);
+    if (pl_bw_passes_floor(s)) {
+        r->bw_good++;
+        r->bw_bad = 0;
+        if (r->bw_good >= g_pl.cf.bw.confirmations) r->bw_admitted = 1;
+    } else {
+        r->bw_bad++;
+        r->bw_good = 0;
+        if (r->bw_bad >= g_pl.cf.bw.confirmations) r->bw_admitted = 0;
+    }
+}
+
+static void pl_bw_record_degraded_locked(int c, const struct pool_bw_sample *s, int attempts, uint64_t now) {
+    struct pl_cand *r = pl_rec(c);
+    if (!r) return;
+    r->bw_429 = 0;
+    r->bw_at = pl_ts(now);
+    r->bw_mbps = s->mbps;
+    r->bw_bytes = s->bytes;
+    snprintf(r->bw_why, sizeof r->bw_why, "%s", s->why);
+    r->bw_good = 0;
+    if (pl_bw_passes_floor(s)) {
+        r->bw_bad = 0;
+    } else {
+        r->bw_bad = attempts;
+        r->bw_admitted = 0;
+    }
+}
+
+static int bw_stop_cb(void *ud) {
+    uint32_t gen = *(const uint32_t *)ud;
+    return __atomic_load_n(&g_pl.bw_gen, __ATOMIC_ACQUIRE) != gen;
+}
+
+static int pl_bw_sleep_ms(uint64_t ms, uint32_t gen) {
+    if (!ms) return bw_stop_cb(&gen);
+    uint64_t end = pl_now_ms() + ms;
+    for (;;) {
+        if (bw_stop_cb(&gen)) return 1;
+        uint64_t now = pl_now_ms();
+        if (now >= end) return 0;
+        uint64_t rem = end - now;
+        uint64_t step = rem > 50 ? 50 : rem;
+        usleep((useconds_t)step * 1000u);
+    }
+}
+
+static void pl_bw_apply_rebalance(void) {
+    struct pl_move mv[64];
+    size_t nm = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    nm = pl_rebalance_locked(pl_now_ms(), mv, 64, 1);
+    for (size_t k = 0; k < nm; k++) {
+        struct pl_slot *sl = &g_pl.slot[mv[k].slot];
+        sl->skip6 = 0;
+        sl->want6 = 1;
+    }
+    if (nm) {
+        g_pl.pub = 1;
+        pthread_cond_signal(&g_pl.cv);
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    if (!nm) return;
+    for (size_t k = 0; k < nm; k++)
+        fprintf(stderr, PL_LOG_I "switching slot %d from %s to %s\n",
+                mv[k].slot + 1, g_pl.cf.proto->name(pl_node(mv[k].old_node)),
+                g_pl.cf.proto->name(pl_node(mv[k].new_node)));
+    stack_nodes_changed();
+}
+
+static int pl_bw_is_selected_degraded(const struct pool_bw_sample *s, double prev_peak, double best_other) {
+    if (s->why[0]) return 1;
+    if (g_pl.cf.bw.min_mbps > 0 && s->mbps < (double)g_pl.cf.bw.min_mbps) return 1;
+    if (g_pl.cf.bw.strategy != POOL_BW_THROUGHPUT) return 0;
+    double tol = 1.0 + (double)g_pl.cf.bw.speed_tolerance / 100.0;
+    if (best_other > 0.0 && s->mbps < best_other / tol) return 1;
+    return prev_peak > 0.0 && s->mbps < prev_peak / 2.0;
+}
+
+static int pl_bw_beats_degraded_locked(int cand_c, int deg_c, uint64_t now) {
+    const struct pl_cand *cr = pl_peek(cand_c);
+    const struct pl_cand *dr = pl_peek(deg_c);
+    if (!cr || !cr->bw_admitted || !cr->bw_at || now < cr->bw_at) return 0;
+    uint64_t max_age = (uint64_t)g_pl.cf.bw.interval_s * 2000ull;
+    if (now - cr->bw_at > max_age) return 0;
+    if (cr->bw_why[0] || cr->bw_mbps <= 0.0) return 0;
+    if (g_pl.cf.bw.min_mbps > 0 && cr->bw_mbps < (double)g_pl.cf.bw.min_mbps) return 0;
+    if (g_pl.cf.bw.strategy != POOL_BW_THROUGHPUT) return 1;
+    if (!dr || dr->bw_why[0]) return 1;
+    return cr->bw_mbps > dr->bw_mbps * (1.0 + (double)g_pl.cf.bw.speed_tolerance / 100.0);
+}
+
+static void pl_bw_selected_cmp_locked(int node, uint64_t now, double *best_other, double *prev_peak) {
+    const struct pl_cand *nr = pl_peek(node);
+    *prev_peak = nr ? nr->bw_peak : 0.0;
+    *best_other = 0.0;
+    int prefer_stable = pl_has_stable_reachable_locked(g_pl.sel->c, g_pl.sel->n);
+    uint64_t max_age = (uint64_t)g_pl.cf.bw.interval_s * 2000ull;
+    for (size_t k = 0; k < g_pl.sel->n; k++) {
+        int c = g_pl.sel->c[k];
+        if (c == node || pl_taken(c, -1) || !pl_cand_reachable_locked(c)) continue;
+        if (prefer_stable && pl_cand_unstable_locked(c)) continue;
+        const struct pl_cand *r = pl_peek(c);
+        if (!r || r->bw_why[0] || r->bw_mbps <= 0.0 || !r->bw_at || now < r->bw_at ||
+            now - r->bw_at > max_age)
+            continue;
+        if (r->bw_mbps > *best_other) *best_other = r->bw_mbps;
+    }
+}
+
+static int pl_bw_any_reachable_locked(void) {
+    for (size_t k = 0; k < g_pl.sel->n; k++)
+        if (pl_cand_reachable_locked(g_pl.sel->c[k])) return 1;
+    return 0;
+}
+
+static void pl_bw_nudge_active_locked(int c, uint64_t now) {
+    for (int i = 0; i < g_pl.n; i++) {
+        struct pl_slot *sl = &g_pl.slot[i];
+        if (sl->node == c && sl->up && sl->fails == 0) {
+            sl->probe_now = 1;
+            sl->due = now;
+            pthread_cond_signal(&g_pl.cv);
+        }
+    }
+}
+
+static void pl_bw_refresh_reach(const int *members, size_t n, int force, uint32_t gen, uint8_t *skip_bw) {
+    size_t *todo = malloc((n ? n : 1) * sizeof *todo);
+    if (!todo) return;
+    size_t tn = 0;
+    uint64_t now = pl_now_ms();
+    uint64_t iv = (uint64_t)g_pl.cf.interval_s * 1000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    for (size_t i = 0; i < n; i++) {
+        int c = members[i];
+        if (force) {
+            todo[tn++] = i;
+            continue;
+        }
+        const struct pl_cand *r = pl_peek(c);
+        int active = pl_cand_active_up_locked(c);
+        if (active) {
+            if (r && !r->fails && r->latency_ms > 0) {
+                if (g_pl.cf.selected_check_interval_s > 0) continue;
+                if (r->lat_at && now >= r->lat_at && now - r->lat_at <= iv) continue;
+            }
+            todo[tn++] = i;
+            continue;
+        }
+        if (!r || (!r->fails && (!r->lat_at || now < r->lat_at || now - r->lat_at > iv * 2ull)) ||
+            (r->fails && now >= r->next))
+            todo[tn++] = i;
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+
+    for (size_t at = 0; at < tn && !bw_stop_cb(&gen); at += POOL_WALK_DOWN) {
+        size_t m = tn - at < POOL_WALK_DOWN ? tn - at : POOL_WALK_DOWN;
+        char ok[POOL_WALK_DOWN];
+        int err[POOL_WALK_DOWN] = { 0 };
+        memset(ok, 1, sizeof ok);
+        if (g_pl.cf.proto->reach) {
+            const void *nd[POOL_WALK_DOWN];
+            for (size_t j = 0; j < m; j++) nd[j] = pl_node(members[todo[at + j]]);
+            if (pool_reach_some(g_pl.cf.proto, nd, m, pl_reach_ms(), ok, err) < 0)
+                memset(ok, 1, sizeof ok);
+        }
+        for (size_t j = 0; j < m && !bw_stop_cb(&gen); j++) {
+            size_t idx = todo[at + j];
+            int c = members[idx];
+            if (!ok[j]) {
+                pl_unreached(c, err[j]);
+                pthread_mutex_lock(&g_pl.mu);
+                if (!bw_stop_cb(&gen)) {
+                    if (pl_cand_active_up_locked(c)) {
+                        pl_bw_nudge_active_locked(c, pl_now_ms());
+                        if (skip_bw) skip_bw[idx] = 1;
+                    } else {
+                        uint64_t ts = pl_ts(pl_now_ms());
+                        pl_note_lat(c, 0, -1, ts);
+                        pl_qual_record_cand_locked(c, 0, 0, ts);
+                    }
+                }
+                pthread_mutex_unlock(&g_pl.mu);
+                continue;
+            }
+            char why[256];
+            int ttfb = -1;
+            int rc = pl_probe_timed(c, why, sizeof why, &ttfb);
+            if (bw_stop_cb(&gen)) break;
+            int notify_back = 0;
+            pthread_mutex_lock(&g_pl.mu);
+            if (!bw_stop_cb(&gen)) {
+                if (rc == 0) {
+                    uint64_t ts = pl_ts(pl_now_ms());
+                    pl_note_lat(c, 1, ttfb, ts);
+                    pl_qual_record_cand_locked(c, 1, ttfb, ts);
+                    notify_back = !pl_cand_active_up_locked(c);
+                } else if (pl_cand_active_up_locked(c)) {
+                    pl_bw_nudge_active_locked(c, pl_now_ms());
+                    if (skip_bw) skip_bw[idx] = 1;
+                } else {
+                    uint64_t ts = pl_ts(pl_now_ms());
+                    pl_note_lat(c, 0, -1, ts);
+                    pl_qual_record_cand_locked(c, 0, 0, ts);
+                }
+            }
+            pthread_mutex_unlock(&g_pl.mu);
+            if (notify_back) pl_node_back(c);
+        }
+    }
+    free(todo);
+}
+
+static int pl_bw_run_full(const int *members, size_t n, const struct pool_bw_cfg *bwcfg,
+                          const uint8_t *skip_bw, uint32_t gen) {
+    int had_reachable = 0;
+    for (size_t i = 0; i < n && !bw_stop_cb(&gen); i++) {
+        if (skip_bw && skip_bw[i]) continue;
+        int c = members[i];
+        pthread_mutex_lock(&g_pl.mu);
+        if (bw_stop_cb(&gen) || !pl_cand_reachable_locked(c)) {
+            pthread_mutex_unlock(&g_pl.mu);
+            continue;
+        }
+        const struct pl_cand *r = pl_peek(c);
+        int attempts = (!r || !r->bw_at) ? bwcfg->confirmations : 1;
+        pthread_mutex_unlock(&g_pl.mu);
+        had_reachable = 1;
+        int first_full_ok = 1;
+        for (int a = 0; a < attempts; a++) {
+            if (pl_bw_sleep_ms(g_pl_bw_pause_ms, gen)) return had_reachable;
+            struct pool_bw_sample s;
+            memset(&s, 0, sizeof s);
+            g_pl.cf.proto->bw_measure(pl_node(c), bwcfg, bw_stop_cb, &gen, &s);
+            if (bw_stop_cb(&gen)) return had_reachable;
+            struct pl_bw_ev ev;
+            int do_rebal = 0;
+            pthread_mutex_lock(&g_pl.mu);
+            if (bw_stop_cb(&gen)) { pthread_mutex_unlock(&g_pl.mu); return had_reachable; }
+            pl_bw_record_locked(c, &s, pl_now_ms());
+            if (!s.why[0] && s.mbps > 0.0) {
+                struct pl_cand *cr = pl_peek(c);
+                if (cr) {
+                    if (first_full_ok) { cr->bw_peak = s.mbps; first_full_ok = 0; }
+                    else if (s.mbps > cr->bw_peak) cr->bw_peak = s.mbps;
+                }
+            }
+            pl_bw_snap_locked(c, &ev);
+            do_rebal = (a == attempts - 1) && (bwcfg->min_mbps > 0 || g_pl.bw_completed_full);
+            pthread_mutex_unlock(&g_pl.mu);
+            pl_bw_emit_node(&ev);
+            if (do_rebal) pl_bw_apply_rebalance();
+            if (s.rate_limited) break;
+        }
+    }
+    return had_reachable;
+}
+
+static int pl_arr_has(const int *a, size_t n, int v) {
+    for (size_t i = 0; i < n; i++) if (a[i] == v) return 1;
+    return 0;
+}
+
+static size_t pl_bw_run_selected(const int *members, size_t n, const struct pool_bw_cfg *bwcfg,
+                                 uint32_t gen, int *tested, size_t *tested_n, int *deg) {
+    size_t deg_n = 0;
+    *tested_n = 0;
+    for (size_t i = 0; i < n && !bw_stop_cb(&gen); i++) {
+        int c = members[i];
+        pthread_mutex_lock(&g_pl.mu);
+        int still_active = !bw_stop_cb(&gen) && pl_cand_active_up_locked(c);
+        pthread_mutex_unlock(&g_pl.mu);
+        if (!still_active) continue;
+
+        int deg_attempts = 0;
+        int measured = 0;
+        for (int a = 0; a < bwcfg->confirmations; a++) {
+            if (pl_bw_sleep_ms(g_pl_bw_pause_ms, gen)) return deg_n;
+            struct pool_bw_sample s;
+            memset(&s, 0, sizeof s);
+            g_pl.cf.proto->bw_measure(pl_node(c), bwcfg, bw_stop_cb, &gen, &s);
+            if (bw_stop_cb(&gen)) return deg_n;
+            measured = 1;
+
+            double best_other = 0.0, prev_peak = 0.0;
+            struct pl_bw_ev ev;
+            pthread_mutex_lock(&g_pl.mu);
+            if (bw_stop_cb(&gen)) { pthread_mutex_unlock(&g_pl.mu); return deg_n; }
+            uint64_t now = pl_now_ms();
+            pl_bw_selected_cmp_locked(c, now, &best_other, &prev_peak);
+            if (s.rate_limited) {
+                pl_bw_record_locked(c, &s, now);
+                pl_bw_snap_locked(c, &ev);
+                pthread_mutex_unlock(&g_pl.mu);
+                pl_bw_emit_node(&ev);
+                break;
+            }
+            if (!pl_bw_is_selected_degraded(&s, prev_peak, best_other)) {
+                pl_bw_record_locked(c, &s, now);
+                if (!s.why[0] && s.mbps > 0.0) {
+                    struct pl_cand *cr = pl_peek(c);
+                    if (cr && s.mbps > cr->bw_peak) cr->bw_peak = s.mbps;
+                }
+                pl_bw_snap_locked(c, &ev);
+                pthread_mutex_unlock(&g_pl.mu);
+                pl_bw_emit_node(&ev);
+                break;
+            }
+            deg_attempts++;
+            if (deg_attempts >= bwcfg->confirmations) {
+                pl_bw_record_degraded_locked(c, &s, deg_attempts, now);
+                pl_bw_snap_locked(c, &ev);
+                pthread_mutex_unlock(&g_pl.mu);
+                pl_bw_emit_node(&ev);
+                if (deg_n < 64) deg[deg_n++] = c;
+                break;
+            }
+            pthread_mutex_unlock(&g_pl.mu);
+        }
+        if (measured && *tested_n < 128 && !pl_arr_has(tested, *tested_n, c))
+            tested[(*tested_n)++] = c;
+    }
+    return deg_n;
+}
+
+static int pl_slot_of_locked(int c) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (g_pl.slot[i].up && g_pl.slot[i].node == c) return i;
+    return -1;
+}
+
+static int pl_bw_next_recovery_cand_locked(const int *deg, size_t deg_n,
+                                           const int *tested, size_t tested_n, uint64_t now) {
+    int sim_node[64];
+    for (int i = 0; i < g_pl.n; i++) sim_node[i] = g_pl.slot[i].node;
+    (void)pl_bw_rebalance_run_locked(sim_node, 0, now, NULL, 0);
+
+    int all_satisfied = 1;
+    for (size_t di = 0; di < deg_n; di++) {
+        int s = pl_slot_of_locked(deg[di]);
+        if (s < 0) continue;
+        int w = sim_node[s];
+        if (w >= 0 && !pl_arr_has(tested, tested_n, w)) {
+            if (pl_cand_reachable_locked(w)) return w;
+            all_satisfied = 0;
+            continue;
+        }
+        int sat = w >= 0 && !pl_arr_has(deg, deg_n, w) &&
+                  pl_bw_beats_degraded_locked(w, deg[di], now);
+        if (!sat) all_satisfied = 0;
+    }
+
+    /* For active > 1, also verify any healthy slot that a lowered corridor floor would switch. */
+    for (int s = 0; s < g_pl.n; s++) {
+        if (!g_pl.slot[s].up) continue;
+        int w = sim_node[s];
+        if (w >= 0 && w != g_pl.slot[s].node && !pl_arr_has(tested, tested_n, w) &&
+            pl_cand_reachable_locked(w))
+            return w;
+    }
+
+    if (all_satisfied) return -1;
+
+    int prefer_stable = pl_has_stable_reachable_locked(g_pl.sel->c, g_pl.sel->n);
+    int best_c = -1, best_sc = INT_MAX;
+    double best_mbps = -1.0;
+    for (size_t k = 0; k < g_pl.sel->n; k++) {
+        int c = g_pl.sel->c[k];
+        if (pl_arr_has(tested, tested_n, c) || pl_taken(c, -1) || !pl_cand_reachable_locked(c))
+            continue;
+        if (prefer_stable && pl_cand_unstable_locked(c)) continue;
+        const struct pl_cand *r = pl_peek(c);
+        double mb = r ? r->bw_mbps : 0.0;
+        int sc = r && r->latency_ms > 0 ? pl_qual_score(&r->qual, r->latency_ms) : INT_MAX;
+        if (best_c < 0 || mb > best_mbps || (mb == best_mbps && sc < best_sc)) {
+            best_c = c;
+            best_mbps = mb;
+            best_sc = sc;
+        }
+    }
+    return best_c;
+}
+
+static void pl_bw_run_recovery(const int *deg, size_t deg_n, int *tested, size_t tested_n,
+                               const struct pool_bw_cfg *bwcfg, uint32_t gen) {
+    for (int iter = 0; iter < 3 && !bw_stop_cb(&gen); iter++) {
+        pthread_mutex_lock(&g_pl.mu);
+        if (bw_stop_cb(&gen)) { pthread_mutex_unlock(&g_pl.mu); return; }
+        int c = pl_bw_next_recovery_cand_locked(deg, deg_n, tested, tested_n, pl_now_ms());
+        int was_adm = 0;
+        if (c >= 0) {
+            const struct pl_cand *r = pl_peek(c);
+            was_adm = r ? r->bw_admitted : 0;
+        }
+        pthread_mutex_unlock(&g_pl.mu);
+        if (c < 0) break;
+        if (tested_n < 128) tested[tested_n++] = c;
+
+        int first_rec_ok = 1;
+        for (int a = 0; a < bwcfg->confirmations; a++) {
+            if (pl_bw_sleep_ms(g_pl_bw_pause_ms, gen)) return;
+            struct pool_bw_sample s;
+            memset(&s, 0, sizeof s);
+            g_pl.cf.proto->bw_measure(pl_node(c), bwcfg, bw_stop_cb, &gen, &s);
+            if (bw_stop_cb(&gen)) return;
+            struct pl_bw_ev ev;
+            int passed = pl_bw_passes_floor(&s);
+            int now_adm = 0;
+            pthread_mutex_lock(&g_pl.mu);
+            if (bw_stop_cb(&gen)) { pthread_mutex_unlock(&g_pl.mu); return; }
+            pl_bw_record_locked(c, &s, pl_now_ms());
+            struct pl_cand *cr = pl_peek(c);
+            if (cr) {
+                if (!s.why[0] && s.mbps > 0.0) {
+                    if (first_rec_ok) { cr->bw_peak = s.mbps; first_rec_ok = 0; }
+                    else if (s.mbps > cr->bw_peak) cr->bw_peak = s.mbps;
+                }
+                now_adm = cr->bw_admitted;
+            }
+            pl_bw_snap_locked(c, &ev);
+            pthread_mutex_unlock(&g_pl.mu);
+            pl_bw_emit_node(&ev);
+            if (s.rate_limited || was_adm == passed || now_adm != was_adm) break;
+        }
+    }
+    if (bw_stop_cb(&gen)) return;
+    pl_bw_apply_rebalance();
+    pthread_mutex_lock(&g_pl.mu);
+    if (!bw_stop_cb(&gen)) {
+        for (size_t di = 0; di < deg_n; di++) {
+            int dn = deg[di];
+            if (!pl_cand_active_up_locked(dn)) continue;
+            struct pl_cand *r = pl_peek(dn);
+            if (r && !r->bw_why[0] && r->bw_mbps > 0.0) r->bw_peak = r->bw_mbps;
+        }
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+/* Caller holds g_pl.mu on entry and holds g_pl.mu on return. Returns 1 if a sweep ran. */
+static int pl_bw_step_locked(int force) {
+    if (!g_pl.cf.bw.enabled || !g_pl.cf.proto->bw_measure || g_pl.bw_running) return 0;
+    uint64_t now = pl_now_ms();
+    if (!force && pl_enter_idle_locked(now)) return 0;
+    g_pl.bw_tick = 0;
+    if (!g_pl.sel || !g_pl.sel->n) return 0;
+
+    int sel_nodes[64];
+    size_t sel_n = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up &&
+            !pl_arr_has(sel_nodes, sel_n, g_pl.slot[i].node) && sel_n < 64)
+            sel_nodes[sel_n++] = g_pl.slot[i].node;
+    }
+    uint64_t bw_iv = (uint64_t)g_pl.cf.bw.interval_s * 1000ull;
+    uint64_t sel_iv = (uint64_t)g_pl.cf.bw.selected_interval_s * 1000ull;
+    int do_full = force || g_pl.bw_last_run == 0 ||
+                  (now >= g_pl.bw_last_run && now - g_pl.bw_last_run >= bw_iv);
+    int do_sel = !do_full && g_pl.cf.bw.adaptive && sel_n > 0 &&
+                 (g_pl.bw_last_sel == 0 || (now >= g_pl.bw_last_sel && now - g_pl.bw_last_sel >= sel_iv));
+    if (!do_full && !do_sel) return 0;
+    if (do_full && !force && !pl_bw_any_reachable_locked()) return 0;
+
+    size_t mn = do_full ? g_pl.sel->n : sel_n;
+    int *members = malloc((mn ? mn : 1) * sizeof *members);
+    uint8_t *skip_bw = do_full ? calloc(mn ? mn : 1, 1) : NULL;
+    if (!members || (do_full && !skip_bw)) {
+        free(members);
+        free(skip_bw);
+        return 0;
+    }
+    if (do_full) memcpy(members, g_pl.sel->c, mn * sizeof *members);
+    else memcpy(members, sel_nodes, mn * sizeof *members);
+
+    uint32_t gen = __atomic_load_n(&g_pl.bw_gen, __ATOMIC_ACQUIRE);
+    uint64_t prev_last_run = g_pl.bw_last_run;
+    struct pool_bw_cfg bwcfg = g_pl.cf.bw;
+    g_pl.bw_running = 1;
+    g_pl.bw_mode = do_full ? PL_BW_FULL : PL_BW_SELECTED;
+    if (do_full) g_pl.bw_last_run = pl_ts(now);
+    g_pl.bw_last_sel = pl_ts(now);
+    pthread_mutex_unlock(&g_pl.mu);
+
+    pl_bw_emit_state(1, do_full ? PL_BW_FULL : PL_BW_SELECTED);
+
+    if (do_full) {
+        pl_bw_refresh_reach(members, mn, force, gen, skip_bw);
+        int had_reach = 0;
+        if (!bw_stop_cb(&gen))
+            had_reach = pl_bw_run_full(members, mn, &bwcfg, skip_bw, gen);
+        pthread_mutex_lock(&g_pl.mu);
+        if (!bw_stop_cb(&gen)) {
+            if (had_reach) g_pl.bw_completed_full = 1;
+            else g_pl.bw_last_run = prev_last_run;
+        }
+        pthread_mutex_unlock(&g_pl.mu);
+        if (!bw_stop_cb(&gen)) pl_bw_apply_rebalance();
+    } else {
+        int tested[128], deg[64];
+        size_t tested_n = 0;
+        size_t deg_n = pl_bw_run_selected(members, mn, &bwcfg, gen, tested, &tested_n, deg);
+        if (!bw_stop_cb(&gen)) {
+            if (deg_n > 0) {
+                int go_rec = 0;
+                pthread_mutex_lock(&g_pl.mu);
+                if (!bw_stop_cb(&gen)) { g_pl.bw_mode = PL_BW_RECOVERY; go_rec = 1; }
+                pthread_mutex_unlock(&g_pl.mu);
+                if (go_rec) {
+                    pl_bw_emit_state(1, PL_BW_RECOVERY);
+                    pl_bw_run_recovery(deg, deg_n, tested, tested_n, &bwcfg, gen);
+                }
+            } else {
+                pl_bw_apply_rebalance();
+            }
+        }
+    }
+
+    free(members);
+    free(skip_bw);
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.bw_running = 0;
+    g_pl.bw_mode = PL_BW_NONE;
+    if (__atomic_load_n(&g_pl.bw_gen, __ATOMIC_ACQUIRE) != gen) g_pl.bw_tick = 1;
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_bw_emit_state(0, PL_BW_NONE);
+    pthread_mutex_lock(&g_pl.mu);
+    return 1;
+}
+
+static void *bw_thread(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_pl.mu);
+    for (;;) {
+        while (!g_pl.bw_force &&
+               (!g_pl.bw_tick || pl_enter_idle_locked(pl_now_ms())))
+            pthread_cond_wait(&g_pl.bw_cv, &g_pl.mu);
+        int force = g_pl.bw_force;
+        g_pl.bw_force = 0;
+        pl_bw_step_locked(force);
+    }
+    return NULL;
+}
+
+void pool_bw_trigger(void) {
+    pthread_mutex_lock(&g_pl.mu);
+    if (g_pl.cf.bw.enabled && !g_pl.bw_running && !g_pl.bw_force) {
+        g_pl.bw_force = 1;
+        pthread_cond_signal(&g_pl.bw_cv);
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+/* The slot to check next: pending want6 first, then publish, then urgent/due checks. Under the
  * lock; waits until it is due. */
 static int pl_next(int *cand) {
     for (;;) {
+        for (int i = 0; i < g_pl.n; i++) {
+            if (g_pl.slot[i].want6 && g_pl.slot[i].node >= 0 && g_pl.slot[i].up) {
+                *cand = i;
+                return PL_NEXT_WANT6;
+            }
+        }
         if (g_pl.pub) {
             g_pl.pub = 0;
             return -1;
@@ -1819,6 +2659,15 @@ static void *pl_thread(void *arg) {
         int c = -1, i = pl_next(&c);
         pthread_mutex_unlock(&g_pl.mu);
         if (i == -1) pl_publish();
+        else if (i == PL_NEXT_WANT6) {
+            pthread_mutex_lock(&g_pl.mu);
+            struct pl_slot *sl = &g_pl.slot[c];
+            int node = sl->node, up = sl->up;
+            unsigned gen = sl->gen;
+            sl->want6 = 0;
+            pthread_mutex_unlock(&g_pl.mu);
+            if (node >= 0 && up) pl_probe6_ex(c, node, gen, 0);
+        }
         else if (i == PL_NEXT_FB) pl_fb_probe(c);
         else if (i == PL_NEXT_LAT) pl_lat_probe(c);
         else if (i == PL_NEXT_LAT_DONE) pl_lat_round_done();
@@ -1831,6 +2680,7 @@ static void *pl_thread(void *arg) {
 static void pl_kick(int i) {
     g_pl.slot[i].kick = 1;
     pthread_cond_signal(&g_pl.cv);
+    if (g_pl.cf.bw.enabled) pthread_cond_signal(&g_pl.bw_cv);
 }
 
 /* ---- the pool's dialer ------------------------------------------------------------------ */
@@ -2301,6 +3151,17 @@ static void pl_ready_cb(void *arg, const char *dev) {
     if (err)
         fprintf(stderr, PL_LOG_W "no health check thread (%s) — a dead node will not be noticed\n",
                 strerror(err));
+    if (g_pl.cf.bw.enabled && g_pl.cf.proto->bw_measure) {
+        pthread_attr_t ba;
+        pthread_attr_init(&ba);
+        tstack_set(&ba, 256 * 1024);
+        pthread_attr_setdetachstate(&ba, PTHREAD_CREATE_DETACHED);
+        pthread_t bt;
+        int berr = pthread_create(&bt, &ba, bw_thread, NULL);
+        pthread_attr_destroy(&ba);
+        if (berr)
+            fprintf(stderr, PL_LOG_W "no bandwidth check thread (%s)\n", strerror(berr));
+    }
     if (r->ready) r->ready(r->arg, dev);
 }
 
@@ -2346,8 +3207,17 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_condattr_init(&ca);
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     pthread_cond_init(&g_pl.cv, &ca);
+    pthread_cond_init(&g_pl.bw_cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    if (g_pl.cf.bw.enabled) {
+        if (g_pl.cf.bw.speed_tolerance <= 0) g_pl.cf.bw.speed_tolerance = 20;
+        if (g_pl.cf.bw.interval_s <= 0) g_pl.cf.bw.interval_s = 21600;
+        if (g_pl.cf.bw.timeout_s <= 0) g_pl.cf.bw.timeout_s = 10;
+        if (g_pl.cf.bw.sample_mib <= 0) g_pl.cf.bw.sample_mib = 32;
+        if (g_pl.cf.bw.confirmations <= 0) g_pl.cf.bw.confirmations = 2;
+        if (g_pl.cf.bw.selected_interval_s <= 0) g_pl.cf.bw.selected_interval_s = 600;
+    }
     memcpy(g_pl.in, in, sizeof g_pl.in);
     g_pl.kind = pc->proto->kind;
     if (g_pl.cf.interval_s <= 0) g_pl.cf.interval_s = POOL_INTERVAL_S;
@@ -2376,6 +3246,14 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl.outage_swept = 0;
     g_pl.lat_round_at = 0;
     g_pl.full_due = now + (uint64_t)g_pl.cf.interval_s * 1000ull;
+    __atomic_store_n(&g_pl.bw_gen, 0, __ATOMIC_RELAXED);
+    g_pl.bw_running = 0;
+    g_pl.bw_mode = PL_BW_NONE;
+    g_pl.bw_completed_full = 0;
+    g_pl.bw_force = 0;
+    g_pl.bw_tick = g_pl.cf.bw.enabled ? 1 : 0;
+    g_pl.bw_last_run = 0;
+    g_pl.bw_last_sel = 0;
     for (int i = 0; i < g_pl.cf.active; i++) {
         g_pl.slot[i].node = -1;
         g_pl.slot[i].retry = PL_RETRY_S;
@@ -2498,6 +3376,35 @@ int pool_select(const int *c, size_t n) {
                 struct pl_cand *r = pl_peek(oc);
                 if (r) memset(&r->qual, 0, sizeof r->qual);
             }
+        }
+        if (g_pl.cf.bw.enabled) {
+            __atomic_add_fetch(&g_pl.bw_gen, 1, __ATOMIC_RELEASE);
+            if (sel->old) {
+                for (size_t k = 0; k < sel->old->n; k++) {
+                    int oc = sel->old->c[k];
+                    if (pl_in(sel, oc)) continue;
+                    struct pl_cand *r = pl_peek(oc);
+                    if (!r) continue;
+                    r->bw_mbps = 0.0;
+                    r->bw_peak = 0.0;
+                    r->bw_at = 0;
+                    r->bw_bytes = 0;
+                    r->bw_good = 0;
+                    r->bw_bad = 0;
+                    r->bw_admitted = 0;
+                    r->bw_429 = 0;
+                    r->bw_why[0] = 0;
+                }
+            }
+            g_pl.bw_last_run = 0;
+            int any_bw = 0;
+            for (size_t k = 0; k < n; k++) {
+                const struct pl_cand *r = pl_peek(c[k]);
+                if (r && r->bw_at) { any_bw = 1; break; }
+            }
+            if (!any_bw) g_pl.bw_completed_full = 0;
+            g_pl.bw_tick = 1;
+            pthread_cond_signal(&g_pl.bw_cv);
         }
     }
     for (size_t k = 0; k < n; k++) {

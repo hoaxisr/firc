@@ -6319,6 +6319,597 @@ static void t_pool_lat_quality_and_escape(void) {
     g_pl_clock_ms = 0;
 }
 
+static double g_bw_mbps[FN_N];
+static int g_bw_429[FN_N];
+static int g_bw_err[FN_N];
+static int g_bw_calls[FN_N];
+static int g_bw_hook_node = -1;
+static void (*g_bw_hook_fn)(int id);
+
+static int f_bw_measure(const void *node, const struct pool_bw_cfg *cfg,
+                        int (*stop)(void *ud), void *ud, struct pool_bw_sample *out) {
+    (void)cfg;
+    int id = (int)((const struct fnode *)node - g_fn);
+    g_bw_calls[id]++;
+    if (g_bw_hook_fn && (g_bw_hook_node < 0 || g_bw_hook_node == id))
+        g_bw_hook_fn(id);
+    if (stop && stop(ud)) {
+        snprintf(out->why, sizeof out->why, "incomplete download");
+        return -1;
+    }
+    if (g_bw_429[id]) {
+        out->rate_limited = 1;
+        snprintf(out->why, sizeof out->why, "HTTP status 429");
+        return -1;
+    }
+    if (g_bw_err[id]) {
+        snprintf(out->why, sizeof out->why, "incomplete download");
+        return -1;
+    }
+    out->mbps = g_bw_mbps[id];
+    out->bytes = 2ull * 1024ull * 1024ull;
+    out->why[0] = 0;
+    return 0;
+}
+
+static const struct pool_proto f_bw_proto = {
+    .ops = &f_ops, .probe = f_probe_lat, .bw_measure = f_bw_measure, .probe6 = f_probe6, .name = f_name,
+};
+
+static int bw_step(int force) {
+    pthread_mutex_lock(&g_pl.mu);
+    int r = pl_bw_step_locked(force);
+    pthread_mutex_unlock(&g_pl.mu);
+    return r;
+}
+
+static void bw_touch(void) {
+    pthread_mutex_lock(&g_pl.mu);
+    pl_touch_locked(g_pl_clock_ms);
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static void pool_new_bw(int active, int ncand, int first, const int *init_lat,
+                        const struct pool_bw_cfg *bw, int idle_s, int sel_iv_s) {
+    free(g_pl.slot);
+    g_pl.slot = NULL;
+    free(g_pl.cand);
+    g_pl.cand = NULL;
+    g_pl.cand_n = 0;
+    g_pl.down_n = 0;
+    memset(g_probes, 0, sizeof g_probes);
+    memset(g_probes6, 0, sizeof g_probes6);
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    memset(g_bw_429, 0, sizeof g_bw_429);
+    memset(g_bw_err, 0, sizeof g_bw_err);
+    g_bw_hook_node = -1;
+    g_bw_hook_fn = NULL;
+    g_pl_bw_pause_ms = 0;
+    g_pl.pub = 0;
+    g_pl.why[0] = '\0';
+    g_pl.sig[0] = '\0';
+    g_pl.said_up = 0;
+    g_pl.any_v6 = 0;
+    g_pl.sig6 = 0;
+    struct pool_cfg pc = {
+        .proto = &f_bw_proto,
+        .node = f_at,
+        .sel = g_cand,
+        .sel_n = (size_t)ncand,
+        .first = first,
+        .checked = 1,
+        .active = active,
+        .by = POOL_BY_CONNECTION,
+        .select = POOL_SELECT_LATENCY,
+        .selected_check_interval_s = sel_iv_s,
+        .tolerance_ms = 50,
+        .idle_timeout_s = idle_s,
+        .init_lat = init_lat,
+        .bw = *bw,
+        .interval_s = 60,
+        .silence_s = 0,
+    };
+    const struct dialer *d = pool_setup(&pc);
+    stack_setup(d);
+    if (g_conns) {
+        memset(g_sess, 0, g_tables_len - TABLES_HEAD);
+        conn_table_init();
+    }
+}
+
+static int g_bw_saw_mid_switch;
+static void bw_hook_check_initial_guard(int id) {
+    if (id == 1 && g_pl.slot[0].node != 0) g_bw_saw_mid_switch = 1;
+}
+
+static void t_pool_bw_strategies(void) {
+    fn_alive(0, 5, 1);
+    /* 1. Floorless throughput + initial_full guard + boot-time near-zero CLOCK_MONOTONIC. */
+    g_pl_clock_ms = 30000ull; /* 30s uptime < 21600s bw_interval */
+    int init3[3] = { 20, 40, 80 };
+    g_lat_ms[0] = 20; g_lat_ms[1] = 40; g_lat_ms[2] = 80;
+    g_bw_mbps[0] = 30.0; g_bw_mbps[1] = 200.0; g_bw_mbps[2] = 190.0;
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 0, .selected_interval_s = 600,
+    };
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    g_bw_saw_mid_switch = 0;
+    g_bw_hook_node = 1;
+    g_bw_hook_fn = bw_hook_check_initial_guard;
+    check(bw_step(0) == 1, "bw boot-time initial full sweep runs even when clock < bw_interval");
+    check(g_bw_saw_mid_switch == 0, "bw initial_full guard: no mid-sweep switch in floorless throughput");
+    check(g_pl.bw_completed_full == 1 && g_pl.slot[0].node == 1 && g_pl.slot[0].want6 == 1,
+          "bw throughput: switches to fastest corridor lowest-latency node 1 and sets want6");
+
+    /* Verify pl_next services PL_NEXT_WANT6 before g_pl.pub. */
+    int c = -1;
+    pthread_mutex_lock(&g_pl.mu);
+    int nxt = pl_next(&c);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nxt == PL_NEXT_WANT6 && c == 0, "bw want6: pl_next drains want6 before pl_publish");
+
+    /* 2. Qualify mode with active=2 must NOT rank unadmitted nodes by Mbps. */
+    g_pl_clock_ms = 1000000ull;
+    int init4[4] = { 30, 80, 200, 40 };
+    for (int i = 0; i < 4; i++) g_lat_ms[i] = init4[i];
+    g_bw_mbps[0] = 100.0; /* admitted */
+    g_bw_mbps[1] = 10.0;  /* unadmitted, 80ms */
+    g_bw_mbps[2] = 45.0;  /* unadmitted, 200ms, higher Mbps than node 3 */
+    g_bw_mbps[3] = 5.0;   /* unadmitted, 40ms, lower latency than node 2 */
+    bw.strategy = POOL_BW_QUALIFY;
+    bw.min_mbps = 50;
+    bw.confirmations = 1;
+    pool_new_bw(2, 4, 0, init4, &bw, 1800, 0);
+    check(bw_step(0) == 1, "bw qualify: initial full sweep runs");
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 3,
+          "bw qualify active=2: unadmitted slot chooses lower latency (node 3), not higher Mbps (node 2)");
+
+    /* 3. HTTP 429 in full sweep preserves existing admitted/mbps/age. */
+    uint64_t prev_at = g_pl.cand[0].bw_at;
+    g_pl_clock_ms += 21600000ull;
+    bw_touch();
+    g_bw_429[0] = 1;
+    check(bw_step(0) == 1, "bw 429 full: runs");
+    check(g_pl.cand[0].bw_admitted == 1 && g_pl.cand[0].bw_mbps == 100.0 &&
+          g_pl.cand[0].bw_at == prev_at && g_pl.cand[0].bw_429 == 1,
+          "bw 429 full: preserves previous admitted, mbps, and original timestamp");
+
+    /* 4. Confirmations demote after N consecutive failures. */
+    g_bw_429[0] = 0;
+    g_pl_clock_ms += 21600000ull;
+    bw_touch();
+    bw.confirmations = 2;
+    g_pl.cf.bw.confirmations = 2;
+    g_bw_mbps[0] = 10.0;
+    check(bw_step(0) == 1, "bw confirm demote 1: runs");
+    check(g_pl.cand[0].bw_admitted == 1 && g_pl.cand[0].bw_bad == 1,
+          "bw confirm: 1 failure does not demote with confirmations=2");
+    g_pl_clock_ms += 21600000ull;
+    bw_touch();
+    check(bw_step(0) == 1, "bw confirm demote 2: runs");
+    check(g_pl.cand[0].bw_admitted == 0 && g_pl.cand[0].bw_bad == 2,
+          "bw confirm: 2nd failure demotes node");
+
+    /* 5. HTTP 429 on below-corridor active slot in throughput active=2 keeps Tier 1. */
+    int init_t1[3] = { 20, 30, 10 };
+    g_lat_ms[0] = 20; g_lat_ms[1] = 30; g_lat_ms[2] = 10;
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 100.0; g_bw_mbps[2] = 50.0;
+    struct pool_bw_cfg bw2 = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 1, .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_new_bw(2, 3, 0, init_t1, &bw2, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1,
+          "bw 429 tier1 setup: slot 0 holds 200 Mbps, slot 1 holds 100 Mbps over 50 Mbps");
+    g_pl_clock_ms += 600000ull;
+    bw_touch();
+    g_bw_429[1] = 1;
+    check(bw_step(0) == 1, "bw 429 tier1 selected: runs");
+    pthread_mutex_lock(&g_pl.mu);
+    int t1 = pl_bw_tier_locked(1, g_pl_clock_ms, 1, 0, 200.0 / 1.2);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(t1 == 3 && g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1,
+          "bw 429 tier3: below-corridor 100 Mbps slot stays Tier 3 and is not evicted by 50 Mbps");
+    g_bw_429[1] = 0;
+    g_pl_clock_ms = 0;
+}
+
+static int g_bw_trig_seen;
+static void bw_hook_select_cancel(int id) {
+    if (id == 0) {
+        int s2[2] = { 1, 2 };
+        pool_select(s2, 2);
+    }
+}
+static void bw_hook_retrigger(int id) {
+    if (id == 0) {
+        pool_bw_trigger();
+        g_bw_trig_seen = g_pl.bw_force;
+    }
+}
+
+static void t_pool_bw_lifecycle_and_idle(void) {
+    fn_alive(0, 4, 1);
+    g_pl_clock_ms = 2000000ull;
+    int init3[3] = { 20, 40, 60 };
+    for (int i = 0; i < 3; i++) { g_lat_ms[i] = init3[i]; g_bw_mbps[i] = 100.0 + i * 50.0; }
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 1, .adaptive = 1, .selected_interval_s = 600,
+    };
+
+    /* 1. pool_bw_trigger() while bw_running == 1 joins without queuing duplicate bw_force. */
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    g_bw_trig_seen = -1;
+    g_bw_hook_node = 0;
+    g_bw_hook_fn = bw_hook_retrigger;
+    check(bw_step(1) == 1 && g_bw_trig_seen == 0 && g_pl.bw_force == 0,
+          "bw trigger join: pool_bw_trigger during active sweep does not latch bw_force");
+
+    /* 2. pool_select() mid-sweep cancels via bw_gen, zeros removed node bw_*, resets bw_last_run=0, preserves bw_tick=1. */
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.cand[0].bw_at > 0, "bw cancel setup: initial sweep succeeded");
+    g_pl_clock_ms += 21600000ull;
+    bw_touch();
+    g_bw_hook_node = 0;
+    g_bw_hook_fn = bw_hook_select_cancel;
+    check(bw_step(0) == 1 && g_pl.bw_tick == 1 && g_pl.bw_last_run == 0 &&
+          g_pl.cand[0].bw_at == 0 && g_pl.cand[0].bw_mbps == 0.0 && g_pl.cand[0].bw_admitted == 0,
+          "bw cancel + cleanup: pool_select cancels sweep, zeros removed bw_*, keeps bw_tick=1 and bw_last_run=0");
+
+    /* 3. Latched bw_tick during idle is suppressed without clearing bw_tick, then fires on pl_send(). */
+    pool_new_bw(1, 3, 0, init3, &bw, 120, 0);
+    check(bw_step(0) == 1, "bw idle setup: initial sweep runs");
+    g_pl_clock_ms += 21600000ull;
+    g_pl.bw_tick = 1;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 0 && g_pl.idle == 1 && g_pl.bw_tick == 1 && g_bw_calls[0] == 0,
+          "bw idle: automatic bw_tick suppressed in idle without clearing bw_tick");
+
+    /* Manual force=1 runs immediately even in idle > 120s, and failing active slot gets probe_now (not kick/unproven) and skips bw_measure! */
+    int active_n = g_pl.slot[0].node;
+    g_fn[active_n].alive = 0;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(1) == 1 && g_pl.slot[0].probe_now == 1 && g_pl.slot[0].kick == 0 &&
+          g_pl.slot[0].unproven == 0 && g_bw_calls[active_n] == 0,
+          "bw force in idle: runs immediately, nudges dead active slot via probe_now without kick/unproven, skips bw_measure");
+    g_fn[active_n].alive = 1;
+    g_pl.slot[0].probe_now = 0;
+
+    /* Traffic via pl_send wakes pool from 6h+ idle, revives backoff node, and runs latched bw_tick. */
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note(1, 0, g_pl_clock_ms);
+    pthread_mutex_unlock(&g_pl.mu);
+    g_pl_clock_ms += 21600000ull;
+    g_pl.bw_tick = 1;
+    check(bw_step(0) == 0 && g_pl.idle == 1 && g_pl.bw_tick == 1, "bw idle wake prep: re-entered idle");
+    unsigned char sbuf[PL_HDR + sizeof(struct fsess)];
+    memset(sbuf, 0, sizeof sbuf);
+    struct flow_key fk = cli_key();
+    (void)pl_send(&g_pl, sbuf, &fk, 0, (const unsigned char *)"x", 1);
+    check(g_pl.idle == 0 && bw_step(0) == 1 && g_pl.cand[1].fails == 0 && g_pl.cand[1].bw_at == g_pl_clock_ms,
+          "bw idle wake: pl_send wakes pool after 6h+ idle, revives backoff node 1, runs latched bw_tick");
+
+    /* 4. sel_n == active still fires PL_NEXT_LAT_DONE -> bw_tick = 1. */
+    int init1[1] = { 20 };
+    pool_new_bw(1, 1, 0, init1, &bw, 1800, 0);
+    g_pl.bw_tick = 0;
+    g_pl_clock_ms = g_pl.full_due;
+    uint64_t when = 0;
+    int done = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    int c = pl_lat_pick(g_pl_clock_ms, &when, &done);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(c == -1 && done == 1, "bw sel_n==active: pl_lat_pick completes round");
+    pl_lat_round_done();
+    check(g_pl.bw_tick == 1, "bw sel_n==active: PL_NEXT_LAT_DONE sets bw_tick=1");
+
+    /* 5. Failover pl_order with bw.enabled prefers corridor node over lower-latency slow node. */
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    g_bw_mbps[0] = 20.0; g_bw_mbps[1] = 25.0; g_bw_mbps[2] = 200.0;
+    check(bw_step(0) == 1, "bw order setup: initial sweep runs");
+    int ord[3];
+    pthread_mutex_lock(&g_pl.mu);
+    size_t om = pl_order(g_pl.sel->c, g_pl.sel->n, 0, 0, 0, g_pl_clock_ms, ord, 3);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(om == 2 && ord[0] == 2 && ord[1] == 1,
+          "bw pl_order: ranks high-speed corridor node 2 (60ms) ahead of slow node 1 (40ms)");
+    g_pl_clock_ms = 0;
+}
+
+static int g_rec_mid_rebal_rc;
+static void bw_hook_mid_recovery_lat_round(int id) {
+    (void)id;
+    if (g_pl.bw_mode == PL_BW_RECOVERY) {
+        struct pl_move mv[8];
+        pthread_mutex_lock(&g_pl.mu);
+        g_rec_mid_rebal_rc = (int)pl_rebalance_locked(pl_now_ms(), mv, 8, 0);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+}
+
+static void bw_hook_pl_check_replaces_deg(int id) {
+    if (id == 1 && g_pl.bw_mode == PL_BW_RECOVERY) {
+        /* Simulate pl_check failover already replacing degraded slot 0 (node 0 -> node 2) mid-recovery. */
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[0].node = 2;
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+}
+
+static void t_pool_bw_adaptive_recovery(void) {
+    fn_alive(0, 5, 1);
+    g_pl_clock_ms = 3000000ull;
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 1, .selected_interval_s = 600,
+    };
+
+    /* 1. Winner verification before switch + pl_lat_round_done blocked during PL_BW_RECOVERY:
+     * node 0 drops 200->50 Mbps; cached node 1 (150->10) is verified and rejected before switching to node 2 (160). */
+    int init3[3] = { 20, 15, 60 };
+    for (int i = 0; i < 3; i++) g_lat_ms[i] = init3[i];
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 150.0; g_bw_mbps[2] = 160.0;
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "bw recovery setup: node 0 active at 200 Mbps");
+
+    /* Now node 0 degrades to 50Mbps, cached node 1 has actually collapsed to 10Mbps, node 2 stays 160Mbps. */
+    g_bw_mbps[0] = 50.0;
+    g_bw_mbps[1] = 10.0;
+    g_bw_mbps[2] = 160.0;
+    g_pl_clock_ms += 600000ull;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    g_rec_mid_rebal_rc = -1;
+    g_bw_hook_node = 1;
+    g_bw_hook_fn = bw_hook_mid_recovery_lat_round;
+    check(bw_step(0) == 1, "bw recovery selected+recovery: ran");
+    check(g_rec_mid_rebal_rc == 0, "bw recovery: concurrent pl_rebalance_locked(from_bw=0) blocked during recovery");
+    check(g_bw_calls[0] == 2 && g_bw_calls[1] == 1 && g_bw_calls[2] == 1 && g_pl.slot[0].node == 2,
+          "bw recovery: verified cached low-ping winner node 1 (1 sample, unchanged admitted), rejected it, switched to verified node 2");
+    check(g_pl.cand[2].bw_peak == 160.0, "bw recovery: first_recovery_success sets reserve peak");
+
+    /* 2. HTTP 429 on active slot in selected is not re-measured and does not degrade. */
+    g_bw_429[2] = 1;
+    g_pl_clock_ms += 600000ull;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1 && g_bw_calls[2] == 1 && g_pl.slot[0].node == 2,
+          "bw recovery: 429 in selected takes 1 sample and keeps active node");
+    g_bw_429[2] = 0;
+
+    /* 3. Post-recovery peak reset guard: if degraded node fails with error and stays active, do NOT overwrite peak with 0. */
+    g_pl_clock_ms = 4000000ull;
+    int init2[2] = { 20, 40 };
+    g_lat_ms[0] = 20; g_lat_ms[1] = 40;
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 20.0;
+    pool_new_bw(1, 2, 0, init2, &bw, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0 && g_pl.cand[0].bw_peak == 200.0,
+          "bw recovery peak guard setup: node 0 active peak=200");
+    g_bw_err[0] = 1;
+    g_bw_err[1] = 1;
+    g_pl_clock_ms += 600000ull;
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0 && g_pl.cand[0].bw_peak == 200.0,
+          "bw recovery peak guard: failed degraded node staying active preserves previous peak");
+
+    /* 4. active=2 floor drop verifies healthy slot's planned replacement too:
+     * node 1 drops 200->90 Mbps; cached node 3 (160->5) is verified and rejected so slot[0] keeps node 0. */
+    g_pl_clock_ms = 5000000ull;
+    int init4[4] = { 150, 60, 30, 90 };
+    for (int i = 0; i < 4; i++) g_lat_ms[i] = init4[i];
+    g_bw_mbps[0] = 170.0; g_bw_mbps[1] = 200.0; g_bw_mbps[2] = 150.0; g_bw_mbps[3] = 160.0;
+    bw.confirmations = 1;
+    pool_new_bw(2, 4, 0, init4, &bw, 1800, 0);
+    check(bw_step(0) == 1, "active=2 floor-drop setup: initial sweep");
+    check((g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1) ||
+          (g_pl.slot[0].node == 1 && g_pl.slot[1].node == 0),
+          "active=2 floor-drop setup: nodes 0 and 1 hold the 2 slots");
+    g_bw_mbps[1] = 90.0; /* degraded */
+    g_bw_mbps[3] = 5.0;  /* cached 160Mbps reserve actually collapsed */
+    g_pl_clock_ms += 600000ull;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1, "active=2 floor-drop: selected + recovery ran");
+    check(g_bw_calls[2] == 1 && g_bw_calls[3] == 1,
+          "active=2 floor-drop: recovery verified both degraded replacement (2) and healthy-slot replacement (3)");
+    int has0 = g_pl.slot[0].node == 0 || g_pl.slot[1].node == 0;
+    int has2 = g_pl.slot[0].node == 2 || g_pl.slot[1].node == 2;
+    check(has0 && has2,
+          "active=2 floor-drop: healthy slot stayed on verified node 0 instead of switching to collapsed node 3");
+
+    /* 5. active=2 double degradation never assigns one reserve to both slots. */
+    g_pl_clock_ms = 6000000ull;
+    int init5[4] = { 20, 30, 40, 50 };
+    for (int i = 0; i < 4; i++) g_lat_ms[i] = init5[i];
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 190.0; g_bw_mbps[2] = 100.0; g_bw_mbps[3] = 95.0;
+    pool_new_bw(2, 4, 0, init5, &bw, 1800, 0);
+    check(bw_step(0) == 1, "active=2 double-deg setup: initial sweep");
+    g_bw_mbps[0] = 20.0; g_bw_mbps[1] = 20.0;
+    g_bw_mbps[2] = 180.0; g_bw_mbps[3] = 175.0;
+    g_pl_clock_ms += 600000ull;
+    check(bw_step(0) == 1, "active=2 double-deg: selected + recovery ran");
+    check(g_pl.slot[0].node != g_pl.slot[1].node &&
+          (g_pl.slot[0].node == 2 || g_pl.slot[1].node == 2) &&
+          (g_pl.slot[0].node == 3 || g_pl.slot[1].node == 3),
+          "active=2 double-deg: distinct reserves 2 and 3 assigned to the 2 slots");
+
+    /* 6. Degraded node already replaced mid-recovery by pl_check exits cleanly. */
+    g_pl_clock_ms = 7000000ull;
+    int init3b[3] = { 20, 30, 40 };
+    for (int i = 0; i < 3; i++) g_lat_ms[i] = init3b[i];
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 100.0; g_bw_mbps[2] = 120.0;
+    pool_new_bw(1, 3, 0, init3b, &bw, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "mid-rec failover setup");
+    g_bw_mbps[0] = 30.0;
+    g_bw_mbps[1] = 10.0;
+    g_pl_clock_ms += 600000ull;
+    g_bw_hook_node = 1;
+    g_bw_hook_fn = bw_hook_pl_check_replaces_deg;
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1 && g_bw_calls[2] == 0,
+          "mid-rec failover: deg already replaced by pl_check satisfies recovery without extra probes");
+
+    /* 7. active=2 with dead slot[1] whose node recovers during full bw sweep must NEVER steal slot[1].node into slot[0]. */
+    fn_alive(0, 2, 1);
+    g_fn[2].alive = 0;
+    g_pl_clock_ms = 7500000ull;
+    int init3c[3] = { 20, 30, -1 };
+    g_lat_ms[0] = 20; g_lat_ms[1] = 30; g_lat_ms[2] = 40;
+    g_bw_mbps[0] = 100.0; g_bw_mbps[1] = 200.0; g_bw_mbps[2] = 50.0;
+    bw.confirmations = 1;
+    pool_new_bw(2, 3, 0, init3c, &bw, 1800, 0);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1, "dead-slot no-steal setup");
+    /* Simulate slot[1] transiently dead holding node 1 while node 1 comes back online before full bw sweep. */
+    g_pl.slot[1].up = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note(1, 0, g_pl_clock_ms);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(bw_step(1) == 1, "dead-slot no-steal: manual full sweep runs");
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1,
+          "dead-slot no-steal: rebalance does not steal dead slot[1].node (200Mbps) into slot[0]");
+    pl_check(1);
+    check(g_pl.slot[0].up && g_pl.slot[1].up && g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1,
+          "dead-slot no-steal: slot[1] revives node 1 without duplicating slot[0]");
+
+    /* 8. Drop below prev_peak/2 with slower peers triggers recovery, resets peak, and stops loop. */
+    fn_alive(0, 3, 1);
+    g_pl_clock_ms = 8500000ull;
+    int init3p[3] = { 20, 30, 40 };
+    for (int i = 0; i < 3; i++) g_lat_ms[i] = init3p[i];
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 5.0; g_bw_mbps[2] = 5.0;
+    bw.confirmations = 2;
+    pool_new_bw(1, 3, 0, init3p, &bw, 1800, 0);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0 && g_pl.cand[0].bw_peak == 200.0,
+          "bw peak/2 setup: node 0 active at peak=200 over 5 Mbps peers");
+    g_bw_mbps[0] = 15.0;
+    g_pl_clock_ms += 600000ull;
+    bw_touch();
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1 && g_bw_calls[0] == 2 && g_bw_calls[1] == 1 && g_bw_calls[2] == 1 &&
+          g_pl.slot[0].node == 0 && g_pl.cand[0].bw_peak == 15.0,
+          "bw peak/2: < peak/2 confirms 2x, runs recovery, stays active, resets peak to 15");
+    g_pl_clock_ms += 600000ull;
+    bw_touch();
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1 && g_bw_calls[0] == 1 && g_bw_calls[1] == 0 && g_bw_calls[2] == 0,
+          "bw peak/2: next 10m tick at stable 15 Mbps takes 1 sample with 0 reserve recovery probes");
+
+    g_bw_hook_fn = NULL;
+    g_pl_clock_ms = 0;
+}
+
+static void t_pool_bw_stability(void) {
+    /* 1. Stable 150 Mbps beats unstable 230 Mbps in corridor and pl_order_ex. */
+    fn_alive(0, 4, 1);
+    g_pl_clock_ms = 20000000ull;
+    int init3[3] = { 40, 60, 80 };
+    for (int i = 0; i < 3; i++) g_lat_ms[i] = init3[i];
+    g_bw_mbps[0] = 230.0; g_bw_mbps[1] = 150.0; g_bw_mbps[2] = 50.0;
+    memset(g_bw_429, 0, sizeof g_bw_429);
+    memset(g_bw_err, 0, sizeof g_bw_err);
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2,
+        .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 15);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0,
+          "bw stability setup: healthy 230 Mbps node 0 wins full sweep");
+
+    /* Make node 0 unstable -> rebalance switches to stable 150 Mbps node 1 (not slower 50 Mbps node 2). */
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    struct pl_move mv[4];
+    pthread_mutex_lock(&g_pl.mu);
+    size_t nm = pl_rebalance_locked(g_pl_clock_ms + 300ull, mv, 4, 1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 1 && g_pl.slot[0].node == 1,
+          "bw stability: stable 150 Mbps reserve displaces unstable 230 Mbps slot");
+
+    /* 2. Stable unmeasured reserve (even with lat_at > 2*interval) beats unstable 230 Mbps slot. */
+    pool_new_bw(1, 2, 0, init3, &bw, 1800, 0);
+    g_pl.bw_completed_full = 1;
+    g_pl.cand[0].bw_at = g_pl_clock_ms;
+    g_pl.cand[0].bw_mbps = 230.0;
+    g_pl.cand[0].bw_admitted = 1;
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    g_pl_clock_ms += 300000ull; /* > 2*interval_s (120s) after node 1 init_lat */
+    pthread_mutex_lock(&g_pl.mu);
+    nm = pl_rebalance_locked(g_pl_clock_ms, mv, 4, 1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 1 && g_pl.slot[0].node == 1,
+          "bw stability fallback: stable unmeasured reserve with old lat_at beats unstable 230 Mbps");
+
+    /* 3. selectedComparison and nextRecoveryCandidate skip unstable 230 Mbps reserve when stable exists. */
+    pool_new_bw(1, 3, 0, init3, &bw, 1800, 0);
+    g_bw_mbps[0] = 150.0; g_bw_mbps[1] = 230.0; g_bw_mbps[2] = 150.0;
+    check(bw_step(0) == 1, "bw stability cmp setup: full sweep done");
+    pl_qual_record(&g_pl.cand[1].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[1].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0;
+    double best_other = 0.0, prev_peak = 0.0;
+    pl_bw_selected_cmp_locked(0, g_pl_clock_ms + 300ull, &best_other, &prev_peak);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(best_other == 150.0,
+          "bw stability cmp: ignores unstable 230 Mbps peer so stable 150 Mbps does not false-degrade");
+
+    /* Degrade active 0 -> recovery picks stable node 2 (not unstable 230 Mbps node 1). */
+    g_bw_mbps[0] = 30.0;
+    g_pl_clock_ms += 600000ull;
+    bw_touch();
+    memset(g_bw_calls, 0, sizeof g_bw_calls);
+    check(bw_step(0) == 1 && g_bw_calls[1] == 0 && g_bw_calls[2] == 1 && g_pl.slot[0].node == 2,
+          "bw stability recovery: skips unstable 230 Mbps reserve and verifies stable node 2");
+
+    /* 4. pl_escape_unstable_split with --bw-url picks stable 150 Mbps over stable 50 Mbps (faster ping). */
+    int esc_bw[3] = { 40, 80, 30 };
+    for (int i = 0; i < 3; i++) g_lat_ms[i] = esc_bw[i];
+    g_bw_mbps[0] = 230.0; g_bw_mbps[1] = 150.0; g_bw_mbps[2] = 50.0;
+    pool_new_bw(1, 3, 0, esc_bw, &bw, 1800, 15);
+    check(bw_step(0) == 1 && g_pl.slot[0].node == 0, "bw escape setup: node 0 active at 230 Mbps");
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 100ull, 5000, 50);
+    pl_qual_record(&g_pl.cand[0].qual, 0, 0, g_pl_clock_ms + 200ull, 5000, 50);
+    memset(g_probes, 0, sizeof g_probes);
+    g_pl_clock_ms += 15000ull;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_probes[1] == 2 && g_probes[2] == 0,
+          "bw escape: unstable 230 Mbps leader escapes to stable 150 Mbps over 50 Mbps low-ping peer");
+
+    /* 5. Storm (all unstable) with --bw-url: corridor ranks unstable nodes with 1.5x incumbent score margin. */
+    int st_bw[2] = { 400, 300 };
+    for (int i = 0; i < 2; i++) g_lat_ms[i] = st_bw[i];
+    g_bw_mbps[0] = 200.0; g_bw_mbps[1] = 200.0;
+    pool_new_bw(1, 2, 0, st_bw, &bw, 1800, 0);
+    check(bw_step(0) == 1, "bw storm setup: full sweep done");
+    for (int k = 0; k < 2; k++) {
+        g_pl.cand[k].qual.unstable = 1;
+        g_pl.cand[k].latency_ms = st_bw[k];
+        g_pl.cand[k].qual.count = 1;
+        g_pl.cand[k].qual.s[0].delay = (uint16_t)st_bw[k];
+        g_pl.cand[k].qual.s[0].bad = 0;
+    }
+    g_pl.slot[0].node = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    nm = pl_rebalance_locked(g_pl_clock_ms, mv, 4, 1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 0 && g_pl.slot[0].node == 0,
+          "bw storm: equal-speed unstable corridor holds incumbent within 1.5x score margin");
+    g_pl.cand[1].latency_ms = 250;
+    g_pl.cand[1].qual.s[0].delay = 250;
+    pthread_mutex_lock(&g_pl.mu);
+    nm = pl_rebalance_locked(g_pl_clock_ms, mv, 4, 1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 1 && g_pl.slot[0].node == 1,
+          "bw storm: equal-speed unstable corridor switches once reserve beats 1.5x margin");
+
+    g_pl_clock_ms = 0;
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -6407,6 +6998,10 @@ static void pool_part(void) {
     t_pool_lat_v6_and_skip6();
     t_pool_lat_split_cadence_matrix();
     t_pool_lat_quality_and_escape();
+    t_pool_bw_strategies();
+    t_pool_bw_lifecycle_and_idle();
+    t_pool_bw_adaptive_recovery();
+    t_pool_bw_stability();
     pool_v6_part();
 }
 
