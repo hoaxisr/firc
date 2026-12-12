@@ -54,6 +54,13 @@ async function iconPicker(page: Page) {
   return page.getByRole("dialog", { name: "Group icon" });
 }
 
+test("the search field has focus when the picker opens", async ({ page }) => {
+  await open(page, [{ id: "g1", name: "Video" }]);
+  await page.getByRole("button", { name: "Group Settings" }).first().click();
+  const picker = await iconPicker(page);
+  await expect(picker.getByRole("searchbox", { name: "Search icons..." })).toBeFocused();
+});
+
 test("an icon is picked, saved with a new group, and reset", async ({ page }) => {
   await open(page, []);
   const bodies: any[] = [];

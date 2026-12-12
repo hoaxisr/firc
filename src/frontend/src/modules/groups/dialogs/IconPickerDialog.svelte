@@ -21,6 +21,7 @@
   const pageSize = 36;
   let page = $state(1);
   let grid: HTMLDivElement;
+  let searchInput = $state<HTMLInputElement>();
   let icons = $state.raw<readonly string[]>([]);
   let status = $state<"loading" | "failed" | "ready">("loading");
   let query = $state("");
@@ -32,6 +33,12 @@
     if (!open) return;
     setQuery("");
     chosen = value;
+  });
+
+  $effect(() => {
+    if (!open) return;
+    const timer = setTimeout(() => searchInput?.focus(), 0);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -81,6 +88,7 @@
     <label class="search">
       <Search size={16} aria-hidden="true" />
       <input
+        bind:this={searchInput}
         type="search"
         placeholder={t("Search icons...")}
         aria-label={t("Search icons...")}
