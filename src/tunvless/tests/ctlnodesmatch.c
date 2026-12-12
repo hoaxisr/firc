@@ -265,6 +265,13 @@ static int pub_is(int k, int n, const int *c) {
     return ok;
 }
 
+static int g_bwtest_calls;
+static void on_bwtest(void) {
+    pthread_mutex_lock(&g_mu);
+    g_bwtest_calls++;
+    pthread_mutex_unlock(&g_mu);
+}
+
 int main(void) {
     g_resolve = fake_resolve;
     nodes_init(sizeof(struct vless_node));
@@ -273,7 +280,9 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused };
+    static const struct ctln_hooks h = {
+        on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_bwtest
+    };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -282,6 +291,9 @@ int main(void) {
     pthread_t rt;
     pthread_create(&rt, NULL, reader, in);
 
+    put("bwtest\n");
+    wait_for(&g_bwtest_calls, 1, 5000);
+    check("bwtest command invokes hook", 1, g_bwtest_calls);
     put("map\n198.18.0.1 1.2.3.4\n198.18.0.2 -\n\nclose\n198.18.0.0/24\n\nmapall\n198.18.0.3 1.2.3.4\n\n");
     cmd((const char *[]){ "hold1", "bad1" }, 2);
     check("ack: one per command, with the usable count", 2, wait_for(&g_ack_n, 1, 1000) == 1 ? g_acks[0] : -1);

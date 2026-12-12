@@ -15,8 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <time.h>
 #include <strings.h>
 #include <arpa/inet.h>
@@ -29,6 +31,9 @@
 #include "client.h"
 #include "sublink.h"
 #include "reality.h"
+#include "xconn.h"
+#include "fmlink.h"
+#include "pstream.h"
 
 int vless_connect(const struct vless_node *node, struct transport *conn, int timeout_s) {
     struct tr_node tn, td;
@@ -495,4 +500,320 @@ const char *vless_strerror(int rc) {
         case VLESS_CONN_EREJECTED: return "server did not accept the key";
         default: return transport_strerror(rc);
     }
+}
+
+struct vless_ps {
+    struct pstream base;
+    struct transport t;
+    struct vision vis;
+    unsigned char uuid[16];
+    char host[256];
+    char flow[32];
+    uint16_t port;
+    uint8_t header_sent, established, has_flow, is_reality, eof;
+    unsigned char head[2 + 255];
+    size_t head_n;
+    unsigned char rx[VLESS_MIN_RECV_CAP + VISION_BUF];
+    size_t rx_off, rx_n;
+    unsigned char tmp[VLESS_MIN_RECV_CAP];
+    unsigned char out[8192 + 512 + 2048];
+};
+
+static int vless_ps_is_eof(const struct vless_ps *ps, int rc) {
+    if (!ps->established) return 0;
+    /* TLS13_ENOTIFY aliases TR_ECLOSED; raw TLS13_ECLOSED is unexpected truncation. */
+    if (rc == TR_ECLOSED) return 1;
+    if (rc == H2_ERESET && ps->t.fr == &tr_grpc && ps->t.h2.done && !ps->t.h2.why[0]) return 1;
+    if (rc == H2_ERESET && ps->t.fr == &tr_xhttp) {
+        const struct xs *rd = ps->t.xh.mode == XH_STREAM_ONE ? &ps->t.xh.f.one : &ps->t.xh.f.down;
+        if (!xs_failed(rd)) return 1;
+    }
+    return 0;
+}
+
+static void vless_ps_ck(const struct vless_ps *ps, int rc) {
+    if (rc >= 0 || rc == PSTREAM_ETIMEOUT || rc == PSTREAM_ECANCEL || rc == VLESS_CONN_EREJECTED)
+        return;
+    struct ck cur;
+    ck_get(&cur);
+    if (cur.code != CK_OTHER) return;
+    if (!ps->established && (rc == TR_ECLOSED || rc == TLS13_ECLOSED))
+        ck_set(CK_VLESS_NO_DATA, NULL);
+    else
+        set_tr(rc, NULL);
+}
+
+static int vless_ps_push(struct vless_ps *ps, const unsigned char *d, size_t n) {
+    if (!n) return 0;
+    if (ps->rx_off && ps->rx_n + n > sizeof(ps->rx)) {
+        memmove(ps->rx, ps->rx + ps->rx_off, ps->rx_n - ps->rx_off);
+        ps->rx_n -= ps->rx_off;
+        ps->rx_off = 0;
+    }
+    if (ps->rx_n + n > sizeof(ps->rx)) return TR_EIO;
+    memcpy(ps->rx + ps->rx_n, d, n);
+    ps->rx_n += n;
+    return 0;
+}
+
+static int vless_ps_deliver(struct vless_ps *ps, const unsigned char *cur, size_t left) {
+    if (!ps->established) {
+        size_t take = left < sizeof(ps->head) - ps->head_n ? left : sizeof(ps->head) - ps->head_n;
+        size_t before = ps->head_n;
+        memcpy(ps->head + ps->head_n, cur, take);
+        ps->head_n += take;
+        size_t skip = 0;
+        int pr = vless_parse_response(ps->head, ps->head_n, &skip);
+        if (pr == VLESS_EPROTO) {
+            ck_set(ps->is_reality ? CK_DECOY : CK_OTHER, NULL);
+            return VLESS_CONN_EREJECTED;
+        }
+        if (pr == VLESS_EAGAIN) return 0;
+        if (pr != 0) return TR_EIO;
+        ps->established = 1;
+        size_t consumed = skip > before ? skip - before : 0;
+        cur += consumed;
+        left -= consumed;
+    }
+    if (ps->has_flow && left) {
+        if (ps->rx_off) {
+            memmove(ps->rx, ps->rx + ps->rx_off, ps->rx_n - ps->rx_off);
+            ps->rx_n -= ps->rx_off;
+            ps->rx_off = 0;
+        }
+        size_t start = ps->rx_n;
+        while (left) {
+            size_t used = 0, pl_n = 0;
+            const unsigned char *pl = NULL;
+            int ur = vision_unwrap(&ps->vis, cur, left, &used, &pl, &pl_n);
+            if (ur == VISION_EPROTO) return TR_EIO;
+            if (ur != 0 || (!used && !pl_n)) break;
+            cur += used;
+            left -= used;
+            if (!pl_n) continue;
+            if (vless_ps_push(ps, pl, pl_n)) return TR_EIO;
+        }
+        if (vision_filtering(&ps->vis) && !ps->vis.recv_direct && ps->rx_n > start) {
+            size_t off = start;
+            while (off < ps->rx_n && vision_filtering(&ps->vis) && !ps->vis.recv_direct) {
+                size_t step = ps->rx_n - off;
+                if (step > VISION_BUF) step = VISION_BUF;
+                vision_filter(&ps->vis, ps->rx + off, step);
+                off += step;
+            }
+        }
+        if (ps->vis.recv_direct && !transport_rx_direct(&ps->t) && !ps->t.enc)
+            transport_direct(&ps->t);
+        return 0;
+    }
+    return vless_ps_push(ps, cur, left);
+}
+
+static int vless_ps_pump(struct vless_ps *ps) {
+    const unsigned char *data = NULL;
+    size_t got = 0;
+    int rc = transport_read_zc(&ps->t, ps->tmp, sizeof(ps->tmp), &data, &got);
+    if (rc) {
+        if (vless_ps_is_eof(ps, rc)) { ps->eof = 1; return 0; }
+        vless_ps_ck(ps, rc);
+        return rc;
+    }
+    if (got) {
+        rc = vless_ps_deliver(ps, data, got);
+        if (rc) vless_ps_ck(ps, rc);
+        return rc;
+    }
+    return 0;
+}
+
+static int vless_ps_wait_fd(int fd, short ev, short *rev, uint64_t dl_ms,
+                            pstream_stop_fn stop, void *ud) {
+    if (rev) *rev = 0;
+    if (fd < 0) return TR_ECLOSED;
+    for (;;) {
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        uint64_t now = tr_mono_ms();
+        if (now >= dl_ms) return PSTREAM_ETIMEOUT;
+        uint64_t rem = dl_ms - now;
+        int tmo = rem > 200 ? 200 : (int)rem;
+        struct pollfd pw = { .fd = fd, .events = ev, .revents = 0 };
+        int pr = poll(&pw, 1, tmo);
+        if (pr > 0) {
+            if (rev) *rev = pw.revents;
+            return 0;
+        }
+        if (pr < 0 && errno != EINTR) return TR_EIO;
+    }
+}
+
+static int vless_ps_write(struct pstream *s, const unsigned char *buf, size_t n, uint64_t dl_ms,
+                          pstream_stop_fn stop, void *ud) {
+    struct vless_ps *ps = (struct vless_ps *)s;
+    while (n > 0) {
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        if (tr_mono_ms() >= dl_ms) return PSTREAM_ETIMEOUT;
+        size_t chunk = n > 8192 ? 8192 : n;
+        size_t hlen = 0;
+        if (!ps->header_sent) {
+            unsigned char ip[16];
+            int ip_len = 0;
+            if (inet_pton(AF_INET, ps->host, ip) == 1) ip_len = 4;
+            else if (inet_pton(AF_INET6, ps->host, ip) == 1) ip_len = 16;
+            hlen = vless_build_request(ps->uuid, VLESS_CMD_TCP,
+                                       ip_len ? NULL : ps->host, ip_len ? ip : NULL, ip_len,
+                                       ps->port, ps->has_flow ? ps->flow : NULL,
+                                       ps->out, sizeof(ps->out));
+            if (!hlen) return TR_EIO;
+        }
+        if (!ps->has_flow) {
+            long room = transport_room(&ps->t);
+            if (room > (long)hlen && (size_t)(room - (long)hlen) < chunk)
+                chunk = (size_t)(room - (long)hlen);
+        }
+        struct vision vis_before = ps->vis;
+        const unsigned char *body = buf;
+        size_t send_n = chunk;
+        int wr = VISION_PLAIN;
+        size_t fn = 0;
+        if (ps->has_flow && (ps->vis.is_padding || vision_filtering(&ps->vis)))
+            wr = vision_wrap(&ps->vis, buf, chunk, transport_can_tx_direct(&ps->t),
+                             ps->out + hlen, sizeof(ps->out) - hlen, &fn);
+        if (wr == VISION_EFIT) return TR_EIO;
+        if (!wr) {
+            body = ps->out;
+            send_n = hlen + fn;
+        } else if (hlen) {
+            if (hlen + chunk > sizeof(ps->out)) return TR_EIO;
+            memcpy(ps->out + hlen, buf, chunk);
+            body = ps->out;
+            send_n = hlen + chunk;
+        }
+        int rc = transport_write(&ps->t, body, send_n);
+        if (rc == H2_EWINDOW) {
+            ps->vis = vis_before;
+            if (ps->t.fr == &tr_xhttp && ps->t.xh.priv[0]) {
+                struct xconn *xc = ps->t.xh.priv[0];
+                if (xc->state != XC_LIVE) {
+                    int xrc = xc->rc ? xc->rc : H2_ERESET;
+                    vless_ps_ck(ps, xrc);
+                    return xrc;
+                }
+                int has_buf = (!xc->link.plain && tls13_has_record(&xc->link.tls)) ||
+                              fm_pending(xc->link.tls.fm);
+                uint32_t xev = EPOLLIN | (xconn_wants_out(xc) ? EPOLLOUT : 0);
+                if (!has_buf) {
+                    short ev = (short)(POLLIN | (xconn_wants_out(xc) ? POLLOUT : 0));
+                    short rev = 0;
+                    int wrc = vless_ps_wait_fd(xc->link.fd, ev, &rev, dl_ms, stop, ud);
+                    if (wrc) { vless_ps_ck(ps, wrc); return wrc; }
+                    xev = ((rev & (POLLIN | POLLHUP | POLLERR)) ? EPOLLIN : 0) |
+                          ((rev & POLLOUT) ? EPOLLOUT : 0);
+                }
+                if (xev && xconn_io(xc, xev, tr_mono_ms()) < 0) {
+                    int xrc = xc->rc ? xc->rc : TR_EIO;
+                    vless_ps_ck(ps, xrc);
+                    return xrc;
+                }
+            } else {
+                if (!transport_has_data(&ps->t)) {
+                    int wrc = vless_ps_wait_fd(transport_fd(&ps->t), POLLIN, NULL, dl_ms, stop, ud);
+                    if (wrc) { vless_ps_ck(ps, wrc); return wrc; }
+                }
+                int wrc = vless_ps_pump(ps);
+                if (wrc) return wrc;
+                if (ps->eof) { vless_ps_ck(ps, H2_ERESET); return H2_ERESET; }
+            }
+            continue;
+        }
+        if (rc) { vless_ps_ck(ps, rc); return rc; }
+        if (ps->vis.tx_switch) {
+            transport_tx_direct(&ps->t);
+            ps->vis.tx_switch = 0;
+        }
+        ps->header_sent = 1;
+        buf += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static int vless_ps_read(struct pstream *s, unsigned char *buf, size_t cap, size_t *got,
+                         uint64_t dl_ms, pstream_stop_fn stop, void *ud) {
+    struct vless_ps *ps = (struct vless_ps *)s;
+    *got = 0;
+    while (ps->rx_off == ps->rx_n) {
+        if (ps->eof) return 0;
+        if (stop && stop(ud)) return PSTREAM_ECANCEL;
+        if (tr_mono_ms() >= dl_ms) return PSTREAM_ETIMEOUT;
+        if (!transport_has_data(&ps->t)) {
+            int wrc = vless_ps_wait_fd(transport_fd(&ps->t), POLLIN, NULL, dl_ms, stop, ud);
+            if (wrc) { vless_ps_ck(ps, wrc); return wrc; }
+        }
+        int rc = vless_ps_pump(ps);
+        if (rc) return rc;
+    }
+    size_t avail = ps->rx_n - ps->rx_off;
+    size_t take = avail < cap ? avail : cap;
+    memcpy(buf, ps->rx + ps->rx_off, take);
+    ps->rx_off += take;
+    if (ps->rx_off == ps->rx_n) ps->rx_off = ps->rx_n = 0;
+    *got = take;
+    return 0;
+}
+
+static void vless_ps_close(struct pstream *s) {
+    struct vless_ps *ps = (struct vless_ps *)s;
+    transport_close(&ps->t);
+    free(ps);
+}
+
+static const struct pstream_ops g_vless_ps_ops = {
+    .write = vless_ps_write,
+    .read = vless_ps_read,
+    .close = vless_ps_close,
+};
+
+int vless_pstream_open(const struct vless_node *node, const char *host, uint16_t port,
+                       uint64_t dl_ms, pstream_stop_fn stop, void *ud,
+                       struct pstream **out, int *handshake_ms, char *why, size_t why_n) {
+    *out = NULL;
+    if (handshake_ms) *handshake_ms = -1;
+    if (stop && stop(ud)) { snprintf(why, why_n, "canceled"); return PSTREAM_ECANCEL; }
+    uint64_t t0 = tr_mono_ms();
+    if (t0 >= dl_ms) { snprintf(why, why_n, "timeout"); return PSTREAM_ETIMEOUT; }
+
+    struct vless_ps *ps = calloc(1, sizeof(*ps));
+    if (!ps) {
+        snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
+        return TR_EIO;
+    }
+    if (vless_uuid_parse(node->uuid, ps->uuid) != 0) {
+        free(ps);
+        snprintf(why, why_n, "bad UUID");
+        ck_set(CK_BAD_LINK, "uuid");
+        return VLESS_CONN_EBADUUID;
+    }
+    ps->base.ops = &g_vless_ps_ops;
+    snprintf(ps->host, sizeof(ps->host), "%s", host);
+    ps->port = port;
+    ps->is_reality = !strcmp(node->security, "reality");
+    if (node->flow[0]) {
+        ps->has_flow = 1;
+        snprintf(ps->flow, sizeof(ps->flow), "%s", node->flow);
+        vision_init(&ps->vis, ps->uuid);
+    }
+
+    uint64_t rem_s = (dl_ms - t0 + 999) / 1000;
+    int timeout_s = rem_s > 600 ? 600 : (rem_s < 1 ? 1 : (int)rem_s);
+    int rc = vless_connect(node, &ps->t, timeout_s);
+    if (rc) {
+        snprintf(why, why_n, "connect: %s", vless_strerror(rc));
+        set_tr(rc, node);
+        free(ps);
+        return rc;
+    }
+    if (handshake_ms) *handshake_ms = (int)(tr_mono_ms() - t0);
+    *out = &ps->base;
+    return 0;
 }

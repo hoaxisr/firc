@@ -29,6 +29,8 @@ void ctl_emit_no_node(int retry_s);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
                   const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);
+void ctl_emit_bw(int running, const char *mode);
+void ctl_emit_bw_node(int index, const char *node, double mbps, uint64_t bytes, int admitted, const char *why);
 
 size_t ctl_json_str(char *out, size_t cap, const char *s);
 

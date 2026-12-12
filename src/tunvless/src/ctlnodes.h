@@ -17,6 +17,7 @@ struct ctln_hooks {
     void (*clear)(void);
     void (*fallback)(int up);
     void (*refused)(size_t line, const char *code, const char *why);
+    void (*bwtest)(void);
 };
 
 #define CTLN_REFUSED_MAX 4096

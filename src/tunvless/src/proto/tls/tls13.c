@@ -103,14 +103,17 @@ static void tr_hash(const struct tls13 *t, unsigned char *out) {
 static int read_full(struct tls13 *t, unsigned char *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
-        ssize_t r = t->fm ? fm_recv(t->fm, t->fd, buf + got, n - got, 0, 0) : read(t->fd, buf + got, n - got);
+        ssize_t r = t->io ? t->io->read(t->io_ctx, buf + got, n - got, 1)
+                  : t->fm ? fm_recv(t->fm, t->fd, buf + got, n - got, 0, 0)
+                          : read(t->fd, buf + got, n - got);
         if (r == 0) return TLS13_ECLOSED;
         if (r < 0) {
             if (errno == EINTR) continue;
-            if (t->fm && errno == EPROTO) return TR_EMASK;
+            if (t->fm && !t->io && errno == EPROTO) return TR_EMASK;
             /* The handshake socket is blocking with SO_RCVTIMEO, so EAGAIN here means only
              * that the node did not answer in time: not an I/O error (see TLS13_ETIMEOUT). */
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_ETIMEOUT;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || (t->io && errno == ETIMEDOUT))
+                return TLS13_ETIMEOUT;
             return TLS13_EIO;
         }
         got += (size_t)r;
@@ -142,18 +145,21 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     }
     if (t->rbuf_n >= sizeof(t->rbuf)) return TLS13_ETOOBIG;
 
-    if (!may_wait && !fm_pending(t->fm)) {
+    if (!may_wait && !t->io && !fm_pending(t->fm)) {
         struct pollfd p = { .fd = t->fd, .events = POLLIN };
         int pr = poll(&p, 1, 0);
         if (pr <= 0 || !(p.revents & POLLIN)) return TLS13_EAGAIN;
     }
     unsigned char *at = t->rbuf + t->rbuf_n;
     size_t room = sizeof(t->rbuf) - t->rbuf_n;
-    ssize_t r = t->fm ? fm_recv(t->fm, t->fd, at, room, may_wait ? 0 : MSG_DONTWAIT, 0) : read(t->fd, at, room);
+    ssize_t r = t->io ? t->io->read(t->io_ctx, at, room, may_wait)
+              : t->fm ? fm_recv(t->fm, t->fd, at, room, may_wait ? 0 : MSG_DONTWAIT, 0)
+                      : read(t->fd, at, room);
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
         if (errno == EINTR) return 0;
-        if (t->fm && errno == EPROTO) return TR_EMASK;
+        if (t->fm && !t->io && errno == EPROTO) return TR_EMASK;
+        if (t->io && errno == ETIMEDOUT) return TLS13_ETIMEOUT;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_EAGAIN;
         return TLS13_EIO;
     }
@@ -200,6 +206,19 @@ static int read_record(struct tls13 *t, unsigned char *type, unsigned char **bod
 }
 
 static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {
+    if (t->io) {
+        size_t sent = 0;
+        while (sent < n) {
+            ssize_t w = t->io->write(t->io_ctx, d + sent, n - sent);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && errno == ETIMEDOUT) return TLS13_ETIMEOUT;
+                return TLS13_EIO;
+            }
+            sent += (size_t)w;
+        }
+        return 0;
+    }
     if (t->fm) {
         ssize_t w = fm_send(t->fm, t->fd, d, n, 0);
         return w < 0 ? (int)w : 0;
@@ -389,9 +408,13 @@ static int handshake_run(struct tls13 *t, int fd,
     const unsigned char *rkey = auth ? auth->reality_key : NULL;
     const int want_cert = (host != NULL) || (rkey != NULL);
     struct fm_link *fm = t->fm;
+    const struct tls13_io *io = t->io;
+    void *io_ctx = t->io_ctx;
     memset(t, 0, sizeof(*t));
     t->fd = fd;
     t->fm = fm;
+    t->io = io;
+    t->io_ctx = io_ctx;
     g_server_group = 0;
     /* md and H are set after ServerHello: they depend on the cipher suite. */
     enum sc_hash md = SC_SHA256;

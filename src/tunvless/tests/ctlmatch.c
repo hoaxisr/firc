@@ -59,6 +59,14 @@ static void capture(char *out, size_t cap, void (*f)(void)) {
     out[n > 0 ? n : 0] = 0;
 }
 
+static void bw_ev_start(void) { ctl_emit_bw(1, "full"); }
+static void bw_ev_stop(void) { ctl_emit_bw(0, ""); }
+static void bw_ev_node(void) { ctl_emit_bw_node(2, "fr\"1", 123.45, 33554432ull, 1, ""); }
+static void bw_ev_nan(void) {
+    double z = 0.0;
+    ctl_emit_bw_node(3, "bad", z / z, 0, 0, "HTTP status 429");
+}
+
 int main(void) {
     char b[64];
     /* catches: a quote or backslash in a node name breaking the JSON line */
@@ -242,6 +250,18 @@ int main(void) {
     check_str("check ok keeps a non-empty why",
               "{\"type\":\"check\",\"node\":\"B\",\"index\":0,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,\"why\":\"u failed (x), 1.1.1.1 answered\"}\n",
               (capture(ev, sizeof ev, check_note), ev));
+    check_str("bw event running",
+              "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\"}\n",
+              (capture(ev, sizeof ev, bw_ev_start), ev));
+    check_str("bw event stopped",
+              "{\"type\":\"bw\",\"running\":false,\"mode\":\"\"}\n",
+              (capture(ev, sizeof ev, bw_ev_stop), ev));
+    check_str("bw_node event escapes name and formats fields",
+              "{\"type\":\"bw_node\",\"index\":2,\"node\":\"fr\\\"1\",\"mbps\":123.5,\"bytes\":33554432,\"admitted\":true,\"why\":\"\"}\n",
+              (capture(ev, sizeof ev, bw_ev_node), ev));
+    check_str("bw_node event clamps NaN mbps to 0.0",
+              "{\"type\":\"bw_node\",\"index\":3,\"node\":\"bad\",\"mbps\":0.0,\"bytes\":0,\"admitted\":false,\"why\":\"HTTP status 429\"}\n",
+              (capture(ev, sizeof ev, bw_ev_nan), ev));
     /* catches: a descriptor inherited from fircd's parent kept open by a tunnel for its lifetime */
     int high = dup2(0, 200);
     int many = 0;
