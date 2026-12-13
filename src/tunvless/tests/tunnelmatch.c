@@ -2007,6 +2007,19 @@ static void t_small_download_window(void) {
     cli_send(1001, 1502, TCP_ACK, 0, NULL, 0);
     check(c->our_seq == 1502 && dev_drain(NULL) == 0,
           "small download window: keep pending bytes behind a zero window");
+    uint64_t before_probe = g_now_ns;
+    uint64_t due = before_probe + (uint64_t)rto_floor() * 1000000;
+    struct flow_key probe = { 0 };
+    conn_deadlines(c, &g_tun, due - 1);
+    check(dev_drain(NULL) == 0, "small download window: no probe before the deadline");
+    g_now_ns = due;
+    conn_deadlines(c, &g_tun, due);
+    check(dev_drain(&probe) == 1 && probe.seq == 1501 && probe.tcp_flags == TCP_ACK &&
+          c->our_seq == 1502 && c->rtx.len == 700,
+          "small download window: probe for a lost window update without advancing sequence");
+    conn_deadlines(c, &g_tun, due);
+    check(dev_drain(NULL) == 0, "small download window: probe backs off");
+    g_now_ns = before_probe;
     cli_send(1001, 1502, TCP_ACK, 500, NULL, 0);
     check(c->our_seq == 2002 && small_window_packet(1502, 500),
           "small download window: ACK makes room for the second 500 bytes");
