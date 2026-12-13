@@ -731,6 +731,10 @@ static void t_empty_tcp_queue_window(void) {
     check(c->ack_due && g_win_woke && rcv_win_field(c) == full,
           "TCP queue window: draining reopens the scaled window without more client traffic");
 
+    s->t.fr = &tr_grpc;
+    check(vless_dialer.room(&g_node, s) <= 65535,
+          "TCP queue window: another transport does not take the identity shortcut");
+    s->t.fr = &tr_tcp;
     s->t.link.tls.tx_queue = NULL;
     s->t.link.tls.fm = (void *)&queue;
     check(((uint32_t)rcv_win_field(c) << g_rcv_shift) <= 65535,
