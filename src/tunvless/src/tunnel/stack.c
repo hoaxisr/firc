@@ -265,6 +265,7 @@ typedef char conn_hot_size_check[sizeof(struct conn) <= 224 ? 1 : -1];
 #define RAW_RX_FIN     16
 #define RAW_TX_TRACED  32
 #define RAW_RX_TRACED  64
+#define RAW_TX_FIN     128
 
 /* How long to wait for ACKs after the server closed. A fixed limit, not "as long as it takes":
  * the client may be gone, and then the ring never empties. */
@@ -2096,7 +2097,10 @@ static void conn_raw_fin(struct conn *c, unsigned dir) {
         return;
     }
     if (dir == DIAL_RAW_RX) c->raw |= RAW_RX_FIN;
-    else c->client_fin = c->fin_up = 1;
+    else {
+        c->raw |= RAW_TX_FIN;
+        c->client_fin = c->fin_up = 1;
+    }
     c->last = g_now_s;
 }
 
@@ -3167,6 +3171,12 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         (now - c->rtx_at) / 1000000 >= c->rto_ms)
         rtx_resend(c, tun, "timeout");
 
+    /* A client FIN disarms its read event. The terminal Vision write may only
+     * become ready after that, when the node's buffered writes have drained. */
+    if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !c->fm_wait &&
+        !(c->raw & RAW_TX_FIN) && (conn_raw_ready(c, DIAL_RAW_TX) || (c->raw & DIAL_RAW_RX)))
+        conn_raw_fin(c, DIAL_RAW_TX);
+
     /* A cut link, or a node that is no longer active: RST to the client at once, without waiting
      * for ACKs — nothing comes after a cut anyway (for UDP, just a close). */
     if (c->srv_closed && c->aborted) {
@@ -3185,8 +3195,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     if ((c->raw & RAW_ACTIVE) && !c->srv_closed) {
-        if (c->client_fin && !c->fin_up && !c->early && !c->fm_wait) conn_raw_fin(c, DIAL_RAW_TX);
-        if ((c->raw & RAW_RX_FIN) && c->fin_up) {
+        if ((c->raw & (RAW_RX_FIN | RAW_TX_FIN)) == (RAW_RX_FIN | RAW_TX_FIN)) {
             sock_soft_close(c->cfd);
             c->cfd = -1;
             conn_drop(c);
