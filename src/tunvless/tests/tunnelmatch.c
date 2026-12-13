@@ -1977,6 +1977,33 @@ static int ack_after_data(uint32_t seq, struct flow_key *last) {
     return dev_drain(last);
 }
 
+static void t_small_download_window(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) {
+        check(0, "small download window: established fixture");
+        return;
+    }
+    cli_send(1001, 1002, TCP_ACK, 500, NULL, 0);
+    memset(g_recv_buf, 's', 1200);
+    g_recv_n = 1200;
+    if (conn_can_take(c)) drain_conn(c, &g_tun);
+    check(c->our_seq == 1502 && dev_drain(NULL) == 1,
+          "small download window: a read delivers only 500 bytes of the record");
+
+    cli_send(1001, 1502, TCP_ACK, 500, NULL, 0);
+    check(c->our_seq == 2002 && dev_drain(NULL) == 1,
+          "small download window: ACK makes room for the second 500 bytes");
+    cli_send(1001, 2002, TCP_ACK, 500, NULL, 0);
+    check(c->our_seq == 2202 && dev_drain(NULL) == 1,
+          "small download window: remaining 200 bytes stay in order");
+    cli_send(1001, 2202, TCP_ACK, 500, NULL, 0);
+    check(c->rtx.len == 0, "small download window: all acknowledged bytes retire");
+
+    g_recv_n = 0;
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
 static void t_window_scale(void) {
     uint32_t keep_wnd = g_rcv_wnd;
     uint8_t keep_shift = g_rcv_shift;
@@ -14682,6 +14709,7 @@ int main(int argc, char **argv) {
     t_sendagain_eof();
     t_out_of_order_dupack();
     t_window_scale();
+    t_small_download_window();
     t_early_window();
     t_early_window_rows();
     t_release_last_sleep();
