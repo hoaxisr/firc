@@ -9211,6 +9211,27 @@ static void t_k_worker_handoffs(void) {
               strstr(four, "{\"type\":\"close\",\"count\":0}"),
           "  close acknowledges parked, queued and live sockets once, in command order");
 
+    g_tcp_cursor = 1;
+    int waiting = k_dial(ip4(10, 7, 0, 7), 443, 1);
+    k_cmd("10.7.0.7/32\n\n", 1);
+    struct pollfd ready[] = {{g_lst_fd, POLLIN, 0}, {g_L.ctl, POLLIN, 0}};
+    check(waiting >= 0 && poll(ready, 2, 0) == 2 &&
+              (ready[0].revents & POLLIN) && (ready[1].revents & POLLIN),
+          "fixture: a redirected client and its matching close are ready in the same turn");
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(g_L.lst_paused && g_tcp_lanes[0].n == 1 && !strstr(out, "\"type\":\"close\""),
+          "  a ready listener hands off the client before starting the close fence");
+    out_start();
+    tcp_step(&f);
+    spin(1);
+    out_end(out, sizeof out);
+    check(!g_L.lst_paused && !g_tcp_lanes[0].n && !f.live && k_seen(waiting) == 'R' &&
+              count_of(out, "\"type\":\"close\"") == 1 && strstr(out, "{\"type\":\"close\",\"count\":1}"),
+          "  the close fence resets the co-ready client before acknowledging it");
+    if (waiting >= 0) close(waiting);
+
     __atomic_store_n(&g_tcp_fixture_hold, 1, __ATOMIC_RELEASE);
     g_tcp_cursor = 1;
     int dialing = k_dial(ip4(10, 7, 0, 3), 443, 1);

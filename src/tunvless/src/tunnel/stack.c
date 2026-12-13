@@ -4562,9 +4562,9 @@ static int loop_turn(struct loop *L, int max_ms) {
         flush_acks(tun);
     }
     if (L->tcp && wake) tcp_handoffs(L);
-    if (g_tcp_n > 1 && (ctl || L->close_waiting)) ctl_pass(L);
+    /* A close also covers the listener batch already ready this turn. */
     if (lst && g_lst_fd >= 0 && !L->lst_off && !L->lst_paused) lst_accept(L);
-    if (g_tcp_n == 1 && ctl) ctl_pass(L);
+    if (ctl || L->close_waiting) ctl_pass(L);
     if (ibw && L->ibw >= 0) ib_apply(L);
     int out_woke = 0;
     for (int i = 0; i < r; i++) {
