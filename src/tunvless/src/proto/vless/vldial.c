@@ -59,11 +59,8 @@ static void vl_describe(const void *ctx, char *out, size_t n) {
 static int vl_connect(const void *ctx, void *sess, int timeout_s) {
     struct vl_sess *s = sess;
     int rc = vless_connect(ctx, &s->t, timeout_s);
-    if (!rc) {
-        rc = transport_set_loop(&s->t);
-        if (rc) transport_close(&s->t);
-    }
-    if (rc) {
+    if (!rc) transport_set_loop(&s->t);
+    else {
         s->why_rc = rc;
         snprintf(s->why, sizeof s->why, "%s", vless_strerror(rc));
     }
@@ -365,11 +362,11 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    if (!udp && !s->header_sent && transport_enable_tx_queue(&s->t)) return SEND_FATAL;
     /* Retry before wrapping or sealing anything. Those operations advance stream state. */
-    if (n && s->t.fr == &tr_tcp && tls13_tx_queue(&s->t.link.tls)) {
+    if (!udp && n && s->t.fr == &tr_tcp && tls13_tx_queue(&s->t.link.tls)) {
         long room = vl_room(ctx, sess);
-        size_t framing = udp && node->flow[0] ? 64 : 0;
-        if (room >= 0 && n + framing > (size_t)room) return SEND_AGAIN;
+        if (room >= 0 && n > (size_t)room) return SEND_AGAIN;
     }
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
      * Usually there is nothing to join (the header goes once per connection, and Vision pads
@@ -735,7 +732,8 @@ static long vl_room(const void *ctx, void *sess) {
 static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct vl_sess *s = sess;
     if (transport_idle(&s->t)) {
-        *next_ms = -2;
+        /* An unmasked TCP link adds its queue when it sends the VLESS header. */
+        *next_ms = s->header_sent || s->t.fr != &tr_tcp ? -2 : -1;
         return SEND_OK;
     }
     return transport_due(&s->t, now_ms, next_ms) ? SEND_FATAL : SEND_OK;

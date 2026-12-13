@@ -512,6 +512,10 @@ void fm_rand_bytes(unsigned char *b, size_t n, uint8_t from, uint8_t to) {
     for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(from + b[i] % span);
 }
 
+int fm_tx_pending(const struct fm_link *l) {
+    return l && l->qd_len != 0;
+}
+
 size_t fm_room(const struct fm_link *l) {
     size_t m = l ? q_mem(l) : 0;
     return m >= FM_Q_MAX ? 0 : (FM_Q_MAX - m) / fm_grow(l);

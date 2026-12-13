@@ -62,6 +62,7 @@ int     fm_pending_any(const struct fm_link *l);
 static inline int fm_pending(const struct fm_link *l) { return l && fm_pending_any(l); }
 void    fm_set_loop(struct fm_link *l, int on);
 int     fm_kick(struct fm_link *l, int fd, uint64_t now_ms, int *next_ms);
+int     fm_tx_pending(const struct fm_link *l);
 size_t  fm_room(const struct fm_link *l);
 unsigned fm_grow(const struct fm_link *l);
 const char *fm_last_why(void);

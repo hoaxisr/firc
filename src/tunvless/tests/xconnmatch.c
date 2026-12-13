@@ -4135,7 +4135,7 @@ static void t_transport_backpressure(void) {
         check("TCP backpressure: TLS record keys", 0, 1);
         goto out;
     }
-    check("TCP backpressure: enable the owner loop queue", 0, transport_set_loop(&slow));
+    check("TCP backpressure: enable the owner loop queue", 0, transport_enable_tx_queue(&slow));
     check("TCP backpressure: Vision direct copy stays eligible", 1,
           transport_can_tx_direct(&slow) && !slow.link.tls.fm);
     static const unsigned char message[] = "queued TLS payload";
@@ -4147,6 +4147,7 @@ static void t_transport_backpressure(void) {
     rc = transport_write(&slow, raw, sizeof raw);
     check("TCP backpressure: direct bytes queued after pending TLS", 0, rc);
     if (rc) goto out;
+    check("TCP backpressure: direct handoff waits for queued records", 1, transport_tx_pending(&slow));
     int next = -1;
     check("TCP backpressure: blocked queue stays healthy", 0, transport_due(&slow, gap_ms(), &next));
     check("TCP backpressure: waits for socket writability", 0, next);
@@ -4164,7 +4165,7 @@ static void t_transport_backpressure(void) {
     fast.fr = &tr_tcp;
     fast.link.fd = other[0];
     fast.link.plain = 1;
-    transport_set_loop(&fast);
+    check("TCP backpressure: enable the independent stream queue", 0, transport_enable_tx_queue(&fast));
     check("TCP backpressure: independent stream sends", 0, transport_write(&fast, raw, sizeof raw));
     n = recv(other[1], fill, sizeof fill, MSG_DONTWAIT);
     check("TCP backpressure: independent peer sees all bytes", 1,
@@ -4180,6 +4181,7 @@ static void t_transport_backpressure(void) {
     check("TCP backpressure: discard the prefilled bytes", 0, (long)filled);
     check("TCP backpressure: flush after the peer reads", 0, transport_due(&slow, gap_ms(), &next));
     check("TCP backpressure: empty queue disarms writability", -1, next);
+    check("TCP backpressure: direct handoff after the queue drains", 0, transport_tx_pending(&slow));
     check("TCP backpressure: queue room restored", FM_Q_MAX, transport_queue_room(&slow));
     size_t got;
     check("TCP backpressure: deferred TLS record decrypts", 0, tls13_read(&peer, fill, sizeof fill, &got));
