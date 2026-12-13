@@ -9239,7 +9239,15 @@ static void t_k_worker_handoffs(void) {
     g_tcp_fixture_stale = 0;
 
     g_tcp_cursor = 1;
-    int retiring = k_dial(ip4(10, 7, 0, 5), 443, 1);
+    int leaving = k_dial(ip4(10, 7, 0, 5), 443, 1);
+    spin(1);
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    int leaving_upstream = f.upstream;
+    g_tcp_cursor = 1;
+    int retiring = k_dial(ip4(10, 7, 0, 6), 443, 1);
     spin(1);
     k_cmd("10.7.0.0/16\n\n", 1);
     spin(1);
@@ -9250,13 +9258,14 @@ static void t_k_worker_handoffs(void) {
     out_start();
     spin(1);
     out_end(out, sizeof out);
-    check(!g_L.lst_paused && k_seen(retiring) == 'R' && !g_tcp_lanes[0].running &&
-              strstr(out, "{\"type\":\"close\",\"count\":1}"),
-          "  a retiring owner resets its queued socket before completing the close");
+    check(!g_L.lst_paused && k_seen(retiring) == 'R' && k_seen(leaving) == 'R' &&
+              k_seen(leaving_upstream) == 'F' && !g_tcp_lanes[0].running &&
+              strstr(out, "{\"type\":\"close\",\"count\":2}"),
+          "  a retiring owner closes its queued and established sockets before completing the fence");
     int fallback = k_dial(ip4(10, 8, 0, 1), 443, 1);
     check(k_ready(fallback, 100) != NULL, "  dispatch falls back to the remaining owner after a worker exits");
 
-    int clients[] = { local, remote, queued, missed, dialing, stale, retiring, fallback };
+    int clients[] = { local, remote, queued, missed, dialing, stale, leaving, retiring, fallback };
     for (size_t i = 0; i < sizeof clients / sizeof clients[0]; i++)
         if (clients[i] >= 0) close(clients[i]);
     g_tcp_n = 1;
