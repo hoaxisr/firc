@@ -126,9 +126,10 @@ static unsigned vl_raw_ready(const void *ctx, const void *sess) {
     if (!node->flow[0] || strcmp(node->security, "reality") || !s->header_sent ||
         t->fr != &tr_tcp || t->enc || t->link.fd < 0 || !t->link.tls.ready || t->link.tls.fm)
         return 0;
-    /* A direct TX flag is committed only after the terminal Vision write succeeds.
+    /* The terminal Vision frame must leave the relay queue before any raw TX.
      * RX must also deliver the VLESS response and the outer TLS read-ahead first. */
-    unsigned ready = t->link.tx_direct && !s->vis.tx_switch ? DIAL_RAW_TX : 0;
+    unsigned ready = t->link.tx_direct && !s->vis.tx_switch && !transport_tx_pending(t)
+                     ? DIAL_RAW_TX : 0;
     if (s->established && s->vis.recv_direct && t->link.rx_direct && !transport_has_data(t))
         ready |= DIAL_RAW_RX;
     return ready;

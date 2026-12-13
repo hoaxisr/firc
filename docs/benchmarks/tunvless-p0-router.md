@@ -1,6 +1,6 @@
 # tunvless P0 router A/B
 
-The experimental firmware packages ship both candidate paths. They use the
+The experimental Entware packages ship both candidate paths. They use the
 buffered relay and a single kernelTcp owner by default. Use a test router and
 a LAN client that is separate from the router. Keep the REALITY node, HTTPS
 origin and traffic generator fixed for the entire comparison.

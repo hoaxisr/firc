@@ -270,6 +270,8 @@ int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     return 0;
 }
 long transport_queue_room(struct transport *c) { (void)c; return g_mask_room; }
+static int g_tx_pending;
+int transport_tx_pending(const struct transport *c) { (void)c; return g_tx_pending; }
 void transport_direct(struct transport *c) { c->link.rx_direct = 1; }
 static int g_can_direct = 1;
 void transport_tx_direct(struct transport *c) { (void)c; g_tx_direct_n++; }
@@ -1415,6 +1417,10 @@ static void t_vision_raw_ready(void) {
     check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_RX, "raw Vision: RX independently ready");
     link->tx_direct = 1;
     check(vless_dialer.raw_ready(&node, &sess) == (DIAL_RAW_TX | DIAL_RAW_RX), "raw Vision: both ready");
+    g_tx_pending = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_RX,
+          "raw Vision: queued terminal frame holds TX without blocking RX");
+    g_tx_pending = 0;
     link->tls.ready = 0;
     check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no unverified link");
     link->tls.ready = 1;
