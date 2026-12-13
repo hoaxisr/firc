@@ -1646,9 +1646,10 @@ static void conn_raw_close(struct conn *c) {
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
     if (c->raw & RAW_ACTIVE) {
-        /* Clean close has already finished and cleared cfd. Otherwise this flow
-         * can still have bytes queued, including on eviction or loop failure. */
-        if (c->cfd >= 0) sock_linger(c->fd, 1);
+        /* A retiring owner can clear cfd before dropping the node session.
+         * Only a completed FIN in both directions proves a clean raw close. */
+        if ((c->raw & (RAW_RX_FIN | RAW_TX_FIN)) != (RAW_RX_FIN | RAW_TX_FIN))
+            sock_linger(c->fd, 1);
         conn_raw_close(c);
     }
     if (c->ib_udp) ib_udp_forget(c);
