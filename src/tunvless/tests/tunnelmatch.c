@@ -8019,8 +8019,7 @@ static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
     dev_drain(NULL);
 }
 
-static int stack_part(void) {
-    signal(SIGPIPE, SIG_IGN);
+static int fake_listener_open(void) {
     for (int i = 0; i < FN_N; i++) {
         snprintf(g_fn[i].name, sizeof g_fn[i].name, "n%d", i);
         snprintf(g_fn[i].host, sizeof g_fn[i].host, "h%d", i);
@@ -8033,6 +8032,12 @@ static int stack_part(void) {
     if (g_lfd < 0 || bind(g_lfd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(g_lfd, 64) != 0 ||
         getsockname(g_lfd, (struct sockaddr *)&sa, &sl) != 0) return 2;
     g_lport = ntohs(sa.sin_port);
+    return 0;
+}
+
+static int stack_part(void) {
+    signal(SIGPIPE, SIG_IGN);
+    if (fake_listener_open() != 0) return 2;
     dev_drain(NULL);
     t_stack_abort();
     t_stack_clean_close_then_rst();
@@ -13425,6 +13430,10 @@ int main(int argc, char **argv) {
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
 
     if (argc == 2 && !strcmp(argv[1], "--worker-handoffs")) {
+        if (fake_listener_open() != 0) {
+            check(0, "fixture: loopback listener failed");
+            return g_fail;
+        }
         sock_part(1);
         return g_fail;
     }
