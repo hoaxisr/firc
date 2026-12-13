@@ -1643,11 +1643,15 @@ static void conn_raw_close(struct conn *c) {
     c->raw &= RAW_CHECK;
 }
 
+static int conn_tx_pending(const struct conn *c) {
+    return c->used && !c->pending && g_dl->ops->tx_pending && g_dl->ops->tx_pending(SESS(c));
+}
+
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
     /* Preserve reset semantics even after a retiring owner closes the client. */
     const unsigned fins = RAW_RX_FIN | RAW_TX_FIN;
-    if (c->fm_wait || ((c->raw & RAW_ACTIVE) && (c->raw & fins) != fins))
+    if (conn_tx_pending(c) || ((c->raw & RAW_ACTIVE) && (c->raw & fins) != fins))
         sock_linger(c->fd, 1);
     if (c->raw & RAW_ACTIVE) conn_raw_close(c);
     if (c->ib_udp) ib_udp_forget(c);
@@ -1682,6 +1686,7 @@ static long conn_room(const struct conn *c) {
 static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (c->no_due || !g_dl->ops->due) return 0;
+    int was_pending = c->client_fin && conn_tx_pending(c);
     int dr = g_dl->ops->due(SESS(c), now_ms, next_ms);
     if (dr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
     if (dr != SEND_OK) return -1;
@@ -1689,7 +1694,7 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
         c->no_due = 1;
         *next_ms = -1;
     }
-    if (c->fm_wait && *next_ms < 0 && c->client_fin) c->last = g_now_s;
+    if (was_pending && !conn_tx_pending(c)) c->last = g_now_s;
     c->fm_wait = (uint8_t)(*next_ms < 0 ? 0 : *next_ms ? 1 : 2);
     return 0;
 }
@@ -2482,7 +2487,7 @@ static int send_or_wait(struct conn *c, const struct tun_dev *tun, const unsigne
                         size_t n) {
     int sr = upstream_send(c, d, n);
     /* Queued writes resume on EPOLLOUT; polling for input here cannot make room. */
-    if (sr != SEND_AGAIN || c->mux || c->fm_wait == 2) return sr;
+    if (sr != SEND_AGAIN || c->mux || (c->fm_wait == 2 && conn_tx_pending(c))) return sr;
     struct pollfd sp = { .fd = c->fd, .events = POLLIN };
     if (!(g_dl->ops->caps & DC_ACK_PACED) && client_can_take_record(c) &&
         poll(&sp, 1, 5) > 0 && (sp.revents & POLLIN)) {
@@ -2962,7 +2967,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             c->closed_at = g_now_ns;
             /* A protocol error with accepted output pending also needs an abort. */
             int cut = ((c->mux || pr != READ_CLOSED) && conn_node_lost(c)) || pr == PUMP_DUE;
-            if (!c->is_udp && (cut || (c->fm_wait && pr != READ_CLOSED))) c->aborted = 1;
+            if (!c->is_udp && (cut || (pr != READ_CLOSED && conn_tx_pending(c)))) c->aborted = 1;
             TR("server closed conn#%ld, waiting for ACK of %u bytes\n",
                (long)(c - g_conns), c->rtx.len);
             return;
@@ -3184,7 +3189,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
 
     /* A client FIN disarms its read event. The terminal Vision write may only
      * become ready after that, when the node's buffered writes have drained. */
-    if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !c->fm_wait &&
+    if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !conn_tx_pending(c) &&
         !(c->raw & RAW_TX_FIN) && (conn_raw_ready(c, DIAL_RAW_TX) || (c->raw & DIAL_RAW_RX)))
         conn_raw_fin(c, DIAL_RAW_TX);
 
@@ -3207,12 +3212,12 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
 
     /* A clean node FIN only closes its send half. Give accepted uploads the
      * existing close grace, including one last nonblocking drain at the deadline. */
-    if (c->srv_closed && c->fm_wait) {
+    if (c->srv_closed && conn_tx_pending(c)) {
         if ((now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
         int next;
         int dr = conn_due(c, now / 1000000, &next);
         if (dr == SEND_REDIAL) return 0;
-        if (dr || c->fm_wait) {
+        if (dr || conn_tx_pending(c)) {
             conn_reset(c, tun);
             return 1;
         }
@@ -3225,8 +3230,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
             conn_drop(c);
             return 1;
         }
-    } else if (c->client_fin && !c->fin_up && !c->early && !c->fm_wait && !c->srv_closed && !c->is_udp &&
-               g_dl->ops->finish) {
+    } else if (c->client_fin && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp &&
+               g_dl->ops->finish && !conn_tx_pending(c)) {
         int fr = g_dl->ops->finish(g_dl->ctx, SESS(c));
         if (fr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -3240,8 +3245,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
 
     /* Once all accepted uplink data is sent, give the server time to answer before expiring the
      * client's half-close. A permanently stalled flow still reaches the idle reset below. */
-    if (!(c->raw & RAW_ACTIVE) && c->client_fin && !c->early && !c->fm_wait && !c->srv_closed &&
-        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
+    if (!(c->raw & RAW_ACTIVE) && c->client_fin && !c->early && !c->srv_closed &&
+        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000 && !conn_tx_pending(c)) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
@@ -4570,6 +4575,7 @@ static int loop_turn(struct loop *L, int max_ms) {
             if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }
+        if (c->fm_wait && c->srv_closed && !conn_tx_pending(c)) c->fm_wait = 0;
         if (c->fm_wait && !c->aborted) {
             int next;
             int dr = conn_due(c, now / 1000000, &next);
@@ -4585,7 +4591,7 @@ static int loop_turn(struct loop *L, int max_ms) {
             }
             if (next > 0 && next < wait_ms) wait_ms = next;
             if (c->srv_closed) {
-                int64_t left = c->fm_wait ? CLOSE_DRAIN_MS - (int64_t)((now - c->closed_at) / 1000000) : 0;
+                int64_t left = conn_tx_pending(c) ? CLOSE_DRAIN_MS - (int64_t)((now - c->closed_at) / 1000000) : 0;
                 if (left < wait_ms) wait_ms = left > 0 ? (int)left : 0;
             }
         }

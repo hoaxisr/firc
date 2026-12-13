@@ -1066,6 +1066,11 @@ static unsigned pl_raw_ready(const void *ctx, const void *sess) {
     return o->raw_ready && s->node && !s->udp ? o->raw_ready(s->node, CINNER(s)) : 0;
 }
 
+static int pl_tx_pending(const void *sess) {
+    const struct pl_sess *s = sess;
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    return o->tx_pending && o->tx_pending(CINNER(s));
+}
 static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct pl_sess *s = sess;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
@@ -1390,7 +1395,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     const struct dialer_ops *in[POOL_KINDS] = { in0 };
     for (unsigned k = 1; k < POOL_KINDS; k++) in[k] = pc->proto->alt[k - 1];
     size_t sz = 0;
-    unsigned any_why = 0, any_finish = 0, any_due = 0, any_up = 0, any_host = 0;
+    unsigned any_why = 0, any_finish = 0, any_due = 0, any_tx_pending = 0, any_up = 0, any_host = 0;
     unsigned alt_mux = 0, any_dial = 0, any_drop = 0;
     for (unsigned k = 0; k < POOL_KINDS; k++) {
         const struct dialer_ops *o = in[k];
@@ -1403,6 +1408,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
         any_why |= k || o->why;
         any_finish |= !!o->finish;
         any_due |= !!o->due;
+        any_tx_pending |= !!o->tx_pending;
         any_up |= !!o->up_write;
         any_host |= !!o->set_host;
         if (o->mux) {
@@ -1467,6 +1473,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.send = pl_send;
     g_pl_ops.room = pl_room;
     g_pl_ops.finish = any_finish ? pl_finish : NULL;
+    g_pl_ops.tx_pending = any_tx_pending ? pl_tx_pending : NULL;
     g_pl_ops.due = any_due ? pl_due : NULL;
     g_pl_ops.up_write = any_up ? pl_up_write : NULL;
     g_pl_ops.dgram_frame = pl_dgram_frame;

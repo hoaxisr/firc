@@ -199,6 +199,8 @@ struct dialer_ops {
      * (WINDOW_UPDATE, read by drain_conn) the stack sends the client a window update. */
     long (*room)(const void *ctx, void *sess);
     int  (*finish)(const void *ctx, void *sess);
+    /* Accepted uplink bytes still in the dialer's TCP send queue. Optional. */
+    int  (*tx_pending)(const void *sess);
     /* Send what the link holds back for a delay (a finalmask piece queued behind its gap) once it
      * is due, at now_ms (CLOCK_MONOTONIC). *next_ms: in how many ms to ask again, 0 when the
      * socket must become writable first, -1 when nothing waits. Returns SEND_OK or SEND_FATAL.
