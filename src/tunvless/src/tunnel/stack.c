@@ -2779,9 +2779,8 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
             c->client_ack += advance;
             c->dup_acks = 0;
             c->fast_done = 0;
-            /* Progress: the timeout is short again and counts from the new oldest byte, not
-             * from the old one. */
-            c->rtx_at = c->our_seq != c->client_ack ? g_now_ns : 0;
+            /* Start a fresh timeout for the remaining data, including any unsent tail. */
+            c->rtx_at = c->rtx.len ? g_now_ns : 0;
             c->rto_ms = rto_floor();
         } else if (k.ack == c->client_ack && c->our_seq != c->client_ack && !data_n && !c->fast_done &&
                    k.window == c->client_win && !(k.tcp_flags & (TCP_SYN | TCP_FIN))) {
@@ -3202,8 +3201,17 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     /* Expired timers: resend. After packet handling, not before: an ACK that came in this turn may
      * have made it unnecessary. */
     if (c->rtx.len && c->rtx_at &&
-        (now - c->rtx_at) / 1000000 >= c->rto_ms)
-        rtx_resend(c, tun, "timeout");
+        (now - c->rtx_at) / 1000000 >= c->rto_ms) {
+        if (c->our_seq != c->client_ack) {
+            rtx_resend(c, tun, "timeout");
+        } else {
+            /* The tail is unsent and a window update may have been lost. As with a
+             * TCP keepalive, probe just behind the peer's next expected sequence. */
+            ctl_reply(tun, &c->key, c->our_seq - 1, c->client_seq, TCP_ACK, rcv_win_field(c));
+            c->rtx_at = now;
+            c->rto_ms = c->rto_ms * 2 > RTO_MAX_MS ? RTO_MAX_MS : c->rto_ms * 2;
+        }
+    }
 
     if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !c->fm_wait &&
         !(c->raw & RAW_TX_FIN) && (conn_raw_ready(c, DIAL_RAW_TX) || (c->raw & DIAL_RAW_RX)))
