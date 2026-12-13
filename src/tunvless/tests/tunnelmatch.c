@@ -1977,6 +1977,18 @@ static int ack_after_data(uint32_t seq, struct flow_key *last) {
     return dev_drain(last);
 }
 
+static int small_window_packet(uint32_t seq, size_t n) {
+    unsigned char bytes[1536];
+    ssize_t got = recv(g_dev_peer, bytes, sizeof bytes, MSG_DONTWAIT);
+    struct flow_key key;
+    size_t off;
+    if (got < 0 || ip_parse(bytes, (size_t)got, &key, &off) != 0 ||
+        key.seq != seq || (size_t)got - off != n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (bytes[off + i] != (unsigned char)((seq - 1002 + i) % 251)) return 0;
+    return 1;
+}
+
 static void t_small_download_window(void) {
     struct conn *c = open_conn(65535);
     if (!c) {
@@ -1984,17 +1996,22 @@ static void t_small_download_window(void) {
         return;
     }
     cli_send(1001, 1002, TCP_ACK, 500, NULL, 0);
-    memset(g_recv_buf, 's', 1200);
+    for (size_t i = 0; i < 1200; i++) g_recv_buf[i] = (unsigned char)(i % 251);
     g_recv_n = 1200;
     if (conn_can_take(c)) drain_conn(c, &g_tun);
-    check(c->our_seq == 1502 && dev_drain(NULL) == 1,
+    check(c->our_seq == 1502 && small_window_packet(1002, 500),
           "small download window: a read delivers only 500 bytes of the record");
 
+    rtx_resend(c, &g_tun, "test loss");
+    check(small_window_packet(1002, 500), "small download window: resend only bytes already sent");
+    cli_send(1001, 1502, TCP_ACK, 0, NULL, 0);
+    check(c->our_seq == 1502 && dev_drain(NULL) == 0,
+          "small download window: keep pending bytes behind a zero window");
     cli_send(1001, 1502, TCP_ACK, 500, NULL, 0);
-    check(c->our_seq == 2002 && dev_drain(NULL) == 1,
+    check(c->our_seq == 2002 && small_window_packet(1502, 500),
           "small download window: ACK makes room for the second 500 bytes");
     cli_send(1001, 2002, TCP_ACK, 500, NULL, 0);
-    check(c->our_seq == 2202 && dev_drain(NULL) == 1,
+    check(c->our_seq == 2202 && small_window_packet(2002, 200),
           "small download window: remaining 200 bytes stay in order");
     cli_send(1001, 2202, TCP_ACK, 500, NULL, 0);
     check(c->rtx.len == 0, "small download window: all acknowledged bytes retire");
