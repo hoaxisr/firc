@@ -275,6 +275,8 @@ int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     return 0;
 }
 long transport_queue_room(struct transport *c) { (void)c; return g_mask_room; }
+static int g_tx_pending;
+int transport_tx_pending(const struct transport *c) { (void)c; return g_tx_pending; }
 void transport_direct(struct transport *c) { c->link.rx_direct = 1; }
 static int g_can_direct = 1;
 void transport_tx_direct(struct transport *c) { (void)c; g_tx_direct_n++; }
@@ -690,6 +692,52 @@ static void t_room_window(void) {
     check(full >= (4u << 20) && held <= RCV_WND_BACKLOG && held > RCV_WND_BACKLOG / 2 && back == full,
           "backlog: the window drops to RCV_WND_BACKLOG while behind, and comes back");
     c->ws_on = 0;
+    g_rcv_wnd = save_wnd;
+    g_rcv_shift = save_shift;
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
+static void t_empty_tcp_queue_window(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) { check(0, "TCP queue window: fixture connection"); return; }
+    struct vl_sess *s = SESS(c);
+    int queue;
+    s->t.fr = &tr_tcp;
+    s->t.link.tls.tx_queue = (void *)&queue;
+    s->header_sent = 1;
+    uint32_t save_wnd = g_rcv_wnd;
+    uint8_t save_shift = g_rcv_shift;
+    rcv_window_set(4u << 20);
+    c->ws_on = 1;
+    g_mask_room = 65536;
+    uint16_t full = (uint16_t)(g_rcv_wnd >> g_rcv_shift);
+    check(rcv_win_field(c) == full, "TCP queue window: empty identity queue allows the full scaled window");
+
+    static const unsigned char oversized[65536];
+    int calls = g_send_calls;
+    check(vless_dialer.send(&g_node, s, &c->key, 0, oversized, sizeof oversized) == SEND_AGAIN &&
+          g_send_calls == calls, "TCP queue window: a write beyond the queue budget is refused before sending");
+
+    g_tx_pending = 1;
+    g_mask_room = 0;
+    check(rcv_win_field(c) == 0, "TCP queue window: a full queue still closes the window");
+    c->room_seen = 0;
+    c->ack_due = 0;
+    g_win_woke = 0;
+    g_tx_pending = 0;
+    g_mask_room = 65536;
+    room_watch(c);
+    check(c->ack_due && g_win_woke && rcv_win_field(c) == full,
+          "TCP queue window: draining reopens the scaled window without more client traffic");
+
+    s->t.link.tls.tx_queue = NULL;
+    s->t.link.tls.fm = (void *)&queue;
+    check(((uint32_t)rcv_win_field(c) << g_rcv_shift) <= 65535,
+          "TCP queue window: an empty finalmask queue remains a window limit");
+    s->t.link.tls.fm = NULL;
+    g_mask_room = -1;
+    g_win_woke = 0;
     g_rcv_wnd = save_wnd;
     g_rcv_shift = save_shift;
     conn_drop(c);
@@ -13015,6 +13063,7 @@ int main(void) {
     t_server_first_early_refused();
     t_server_first_srv_closed();
     t_room_window();
+    t_empty_tcp_queue_window();
     t_gather();
     t_client_fin_reaches_the_dialer();
     t_drain_waits_for_the_dialers_fin();

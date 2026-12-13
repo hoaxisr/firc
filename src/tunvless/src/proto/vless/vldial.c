@@ -339,7 +339,7 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
     return 0;
 }
 
-static long vl_room(const void *ctx, void *sess);
+static long vl_write_room(const void *ctx, void *sess);
 
 /* Sends data to the node in the right form: with the VLESS header before the first data, and
  * wrapped in Vision if the node requires it. */
@@ -350,7 +350,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     if (!udp && !s->header_sent && transport_enable_tx_queue(&s->t)) return SEND_FATAL;
     /* Retry before wrapping or sealing anything. Those operations advance stream state. */
     if (!udp && n && s->t.fr == &tr_tcp && tls13_tx_queue(&s->t.link.tls)) {
-        long room = vl_room(ctx, sess);
+        long room = vl_write_room(ctx, sess);
         if (room >= 0 && n > (size_t)room) return SEND_AGAIN;
     }
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
@@ -697,10 +697,10 @@ int vless_tunnel_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_
     return pool_run(tc, pc, ready, arg);
 }
 
-/* What vl_send takes now (dialer_ops.room): the transport's room, or its send queue's when that is
+/* What vl_send takes now: the transport's room, or its send queue's when that is
  * smaller, less what vl_send adds to the data — the request header until it is sent, the Vision
  * frames' headers and padding (up to about 1700 bytes on a write) while Vision pads. */
-static long vl_room(const void *ctx, void *sess) {
+static long vl_write_room(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     long r = transport_room(&s->t), q = transport_queue_room(&s->t);
@@ -712,6 +712,15 @@ static long vl_room(const void *ctx, void *sess) {
     if (!s->header_sent) r -= 64 + (s->host[0] ? 1 + (long)strlen(s->host) : 0);
     if (node->flow[0] && s->vis.is_padding) r -= 2048;
     return r > 0 ? r : 0;
+}
+
+static long vl_room(const void *ctx, void *sess) {
+    const struct vl_sess *s = sess;
+    /* An empty identity queue can write each chunk straight to the socket. Let the client
+     * use its scaled window. Return a finite room so draining a full queue wakes a client
+     * that last saw a small or zero window. vl_send still checks every write's queue budget. */
+    if (s->t.link.tls.tx_queue && !transport_tx_pending(&s->t)) return INT32_MAX;
+    return vl_write_room(ctx, sess);
 }
 
 static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
