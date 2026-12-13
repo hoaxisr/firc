@@ -416,7 +416,7 @@ $(T)/rtxmatch: tests/rtxmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
 
 $(T)/rawrelaymatch: tests/rawrelaymatch.c src/tunnel/rawrelay.c src/tunnel/rawrelay.h tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -Wl,--wrap=splice -o $@ tests/rawrelaymatch.c src/tunnel/rawrelay.c
+	$(CC) $(T_CFLAGS) -Wl,--wrap=splice -Wl,--wrap=send -o $@ tests/rawrelaymatch.c src/tunnel/rawrelay.c
 
 TUNNEL_TEST_SRC := src/tunnel/rawrelay.c src/control.c src/lib/ckcode.c src/ctlmap.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/proto/vless/vless_proto.c \
                    src/proto/vless/vision.c src/proto/vless/vldial.c src/lib/osrand.c src/tunnel/ibhs.c src/tunnel/nodes.c \

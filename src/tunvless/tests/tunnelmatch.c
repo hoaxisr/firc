@@ -1485,6 +1485,11 @@ static void t_vision_raw_half_close(void) {
           "raw Vision: downstream delivers payload and FIN with upload still open");
     check(!(fcntl(node[1], F_GETFL) & O_NONBLOCK), "raw Vision: RX-only keeps node available for TLS writes");
 
+    c->client_fin = 1;
+    c->fm_wait = 2;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !c->fin_up,
+          "raw Vision: upload FIN waits for queued transport bytes");
+    c->client_fin = c->fm_wait = 0;
     s->t.link.tx_direct = 1;
     c->early = (void *)b;
     check(!conn_raw_ready(c, DIAL_RAW_TX), "raw Vision: held early bytes precede new client reads");
