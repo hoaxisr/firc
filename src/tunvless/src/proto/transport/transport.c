@@ -183,18 +183,23 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
     return tr_venc_after(t, n, timeout_s);
 }
 
-int transport_set_loop(struct transport *t) {
-    if (own_links(t)) return 0;
-    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
-    if (!queue && t->fr == &tr_tcp && !t->enc) {
-        /* The connected socket remains blocking for handshakes and probes. On the tunnel loop,
-         * use the same write queue as masked links, with no wire transformations. */
-        queue = fm_link_new_ops(NULL, NULL, 0);
-        if (!queue) return TR_EIO;
-        t->link.tls.tx_queue = queue;
-    }
-    if (queue) fm_set_loop(queue, 1);
+void transport_set_loop(struct transport *t) {
+    if (!own_links(t) && t->link.tls.fm) fm_set_loop(t->link.tls.fm, 1);
+}
+
+int transport_enable_tx_queue(struct transport *t) {
+    if (t->fr != &tr_tcp || t->enc || tls13_tx_queue(&t->link.tls)) return 0;
+    /* The socket stays blocking for handshakes and probes. An active TCP stream on the
+     * tunnel loop uses the same write queue as masked links, with no transformations. */
+    struct fm_link *queue = fm_link_new_ops(NULL, NULL, 0);
+    if (!queue) return TR_EIO;
+    fm_set_loop(queue, 1);
+    t->link.tls.tx_queue = queue;
     return 0;
+}
+
+int transport_tx_pending(const struct transport *t) {
+    return t->fr == &tr_tcp && fm_tx_pending(tls13_tx_queue(&t->link.tls));
 }
 
 int transport_idle(const struct transport *t) {

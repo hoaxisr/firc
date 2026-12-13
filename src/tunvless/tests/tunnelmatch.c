@@ -242,7 +242,8 @@ void transport_close(struct transport *c) {
     c->link.fd = -1;
 }
 void transport_moved(struct transport *c) { (void)c; }
-int transport_set_loop(struct transport *c) { (void)c; return 0; }
+void transport_set_loop(struct transport *c) { (void)c; }
+int transport_enable_tx_queue(struct transport *c) { (void)c; return 0; }
 int transport_idle(const struct transport *c) { (void)c; return g_idle; }
 int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
