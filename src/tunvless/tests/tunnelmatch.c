@@ -2650,6 +2650,7 @@ static pthread_mutex_t g_srv_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_srv[256];
 static const struct fnode *g_srv_node[256];
 static int g_srv_n;
+static void srv_reset(void);
 
 static const char *f_peer(const void *ctx) { return ((const struct fnode *)ctx)->host; }
 static void f_describe(const void *ctx, char *out, size_t n) {
