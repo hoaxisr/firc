@@ -1633,7 +1633,12 @@ static void conn_raw_close(struct conn *c) {
 
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
-    if (c->raw & RAW_ACTIVE) conn_raw_close(c);
+    if (c->raw & RAW_ACTIVE) {
+        /* Clean close has already finished and cleared cfd. Otherwise this flow
+         * can still have bytes queued, including on eviction or loop failure. */
+        if (c->cfd >= 0) sock_linger(c->fd, 1);
+        conn_raw_close(c);
+    }
     if (c->ib_udp) ib_udp_forget(c);
     if (g_ls->up.c == c) g_ls->up.c = NULL;                 /* gathered bytes: never acknowledged */
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
@@ -1727,9 +1732,6 @@ static void conn_rst(const struct conn *c, const struct tun_dev *tun) {
 }
 
 static void conn_reset(struct conn *c, const struct tun_dev *tun) {
-    /* A raw flow can still have bytes in either direction when it is cut.
-     * Abort the node leg too, so it cannot mistake truncation for a FIN. */
-    if ((c->raw & RAW_ACTIVE) && c->fd >= 0) sock_linger(c->fd, 1);
     if (!c->is_udp && !c->sock) conn_rst(c, tun);
     conn_drop(c);
 }
