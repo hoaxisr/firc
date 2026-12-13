@@ -786,6 +786,14 @@ static int kb_take(struct kbc *k, uint64_t now, uint32_t *rx, uint32_t *tx) {
  * still not faster — where do we WAIT": loop turns, time in poll, reads from the server and their
  * size, writes to the client and their cost, and how often the client's window stopped a read. */
 static int g_stats;
+static int g_splice_report;
+static __thread uint64_t g_spliced[2];
+
+static void splice_report(void) {
+    if (g_splice_report)
+        fprintf(stderr, "tunvless[info] vision-splice-total[%d]: tx=%llu rx=%llu bytes\n",
+                g_worker, (unsigned long long)g_spliced[0], (unsigned long long)g_spliced[1]);
+}
 /* Counted ALWAYS, not only with STEER_TUN_STATS: drain_conn measures its per-pass byte limit
  * (DRAIN_MAX_BYTES) with it, and behaviour must not depend on diagnostics. */
 static __thread uint64_t g_rx_total;
@@ -2119,6 +2127,7 @@ static void conn_raw_drive(struct conn *c, unsigned dir, size_t budget) {
             g_st.splice_bytes[rx] += moved.spliced;
             if (rx) g_st.rec_bytes += moved.total;
         }
+        if (g_splice_report) g_spliced[rx] += moved.spliced;
         unsigned tick = rx ? RAW_RX_TRACED : RAW_TX_TRACED;
         if (g_trace && moved.spliced && !(c->raw & tick)) {
             TR("Vision splice %s payload: conn#%ld, %zu bytes\n", rx ? "rx" : "tx",
@@ -4420,6 +4429,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         else if (L->evs[i].data.u32 == IBW_TOKEN) ibw = 1;
     }
     if (stop && L->stop_in) {
+        splice_report();
         stop_reset(tun, L->own);
         if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
         epoll_ctl(L->ep, EPOLL_CTL_DEL, g_stop_efd, NULL);
@@ -4680,6 +4690,8 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     const char *dev = tc->dev;
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     g_stats = getenv("STEER_TUN_STATS") != NULL;
+    const char *report = getenv("STEER_VISION_SPLICE_STATS");
+    g_splice_report = report && strcmp(report, "1") == 0;
     const char *splice = getenv("STEER_VISION_SPLICE");
     g_splice_enabled = tc->tcp_port && splice && strcmp(splice, "1") == 0;
     g_splice_pipes = 0;
