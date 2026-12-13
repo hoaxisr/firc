@@ -10,11 +10,18 @@
 #include "unit.h"
 
 static int fault_dst = -1, fault_errno, fault_hits, short_output;
+static int stalled_src = -1, stalled_errno;
 static int short_copy;
 static uint64_t test_ms = 1000;
 
 ssize_t __real_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags);
 ssize_t __wrap_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags) {
+    if (from == stalled_src) {
+        stalled_src = -1;
+        if (!stalled_errno) return 0;
+        errno = stalled_errno;
+        return -1;
+    }
     if (to == fault_dst && fault_errno) {
         fault_hits++;
         errno = fault_errno;
@@ -214,6 +221,18 @@ static void test_source_reset(void) {
     raw_pool_close(&pool);
 }
 
+static void test_source_no_progress(int err) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample s;
+    sample_open(&s);
+    stalled_src = s.src[1];
+    stalled_errno = err;
+    expect_end(&pool, &s, "source splice without progress still delivers data readable by recv", 0, 0);
+    check("a single source fallback leaves splice available", 0, s.leg.copy_only);
+    sample_close(&pool, &s);
+    raw_pool_close(&pool);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     alarm(15);
@@ -222,6 +241,8 @@ int main(void) {
     test_unsupported_output(ENOSYS, 0);
     test_dirty_pipe_close();
     test_memory_pressure();
+    test_source_no_progress(0);
+    test_source_no_progress(EAGAIN);
     test_source_reset();
     return unit_done("rawrelaymatch");
 }
