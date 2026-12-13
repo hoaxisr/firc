@@ -6043,6 +6043,52 @@ static void t_due_writable(void) {
     close(sp[1]);
 }
 
+static void t_due_client_fin(void) {
+    struct conn *c = due_open(&g_L_due);
+    if (!c) {
+        check(0, "queued client FIN: fixture connection");
+        return;
+    }
+
+    uint64_t start_ns = g_now_ns;
+    time_t start_s = g_now_s;
+    const unsigned char tail[] = "last bytes before FIN";
+    const time_t drain_s = CLOSE_DRAIN_MS / 1000;
+    g_due_at = (start_ns / 1000000000ull + (uint64_t)drain_s + 2) * 1000;
+    cli_send(c->client_seq, c->our_seq, TCP_ACK | TCP_FIN, 65535, tail, sizeof tail);
+    check(c->client_fin && c->fm_wait && c->sent_any, "queued client FIN: final payload accepted and pending");
+    flush_acks(&g_tun);
+    dev_drain(NULL);
+
+    g_now_ns = start_ns + (uint64_t)(drain_s + 1) * 1000000000ull;
+    g_now_s = start_s + drain_s + 1;
+    int ended = conn_deadlines(c, &g_tun, g_now_ns);
+    check(!ended && c->fm_wait && dev_drain(NULL) == 0,
+          "queued client FIN: connection stays open past the old close deadline");
+    if (ended) goto out;
+
+    g_now_ns = (g_due_at + 1) * 1000000ull;
+    g_now_s = (time_t)(g_now_ns / 1000000000ull);
+    int next;
+    int rc = conn_due(c, g_now_ns / 1000000ull, &next);
+    check(rc == 0 && next == -1 && !c->fm_wait && c->last == g_now_s,
+          "queued client FIN: close grace starts when the last bytes are sent");
+    ended = conn_deadlines(c, &g_tun, g_now_ns);
+    check(!ended && dev_drain(NULL) == 0, "queued client FIN: server can reply after the queue drains");
+    if (ended) goto out;
+
+    g_now_ns += (uint64_t)(drain_s + 1) * 1000000000ull;
+    g_now_s += drain_s + 1;
+    ended = conn_deadlines(c, &g_tun, g_now_ns);
+    struct flow_key last = { 0 };
+    check(ended && dev_drain(&last) == 1 && (last.tcp_flags & (TCP_FIN | TCP_RST)) == TCP_FIN,
+          "queued client FIN: normal close after the refreshed grace period");
+out:
+    g_now_ns = start_ns;
+    g_now_s = start_s;
+    due_close(&g_L_due);
+}
+
 /* catches: a failed delayed write ignored */
 static void t_due_fatal(void) {
     struct conn *c = due_open(&g_L_due);
@@ -13353,6 +13399,7 @@ int main(void) {
     t_due_after_read();
     t_due_idle_latched();
     t_due_writable();
+    t_due_client_fin();
     t_due_fatal();
     t_server_first_wakes_loop();
     t_server_first_due_at_sleep();
