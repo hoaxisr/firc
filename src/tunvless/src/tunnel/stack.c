@@ -3147,7 +3147,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
 #define MAX_WORKERS 4
 #define TCP_HANDOFF_MAX 32
 #define TCP_CONN_MAX 256
-#define TCP_FD_FIXED (TCP_HANDOFF_MAX + 2)
+/* A worker may hold one batch locally while the listener refills its mailbox. */
+#define TCP_FD_FIXED (2 * TCP_HANDOFF_MAX + 2)
 #define CLOSE_BATCH 64
 
 struct tcp_offer {
@@ -4365,7 +4366,9 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (c->pending) {
             pend++;
             if (c->sock) sock_set(L, c, 0);
-            if (c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
+            /* A completion can arrive after the previous pending-job scan and
+             * before its eventfd is drained. Check again before sleeping. */
+            if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }
         if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
