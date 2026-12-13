@@ -49,6 +49,57 @@ each variant at least three times, rotating the order. Record the router
 model, kernel, CPU frequency or governor, temperature where available,
 firmware, package versions, link speed and offload configuration.
 
+## Generate the same HTTPS workload
+
+On a WAN host reachable through the REALITY node, use the repository's
+[Vision test origin](../../src/tunvless/tests/vision-origin.py) with a certificate
+for the test hostname. Pass the corresponding CA file to curl on the LAN client.
+
+```sh
+python3 src/tunvless/tests/vision-origin.py 0.0.0.0 8443 origin.crt origin.key
+```
+
+On a Linux LAN client set `ORIGIN_ADDR` to that WAN host's IPv4 address and
+`ORIGIN_HOST` to the certificate hostname. Keep the same random body across
+restarts. Repeat this block for each worker setting and stream count. Each run
+starts one download and one upload per stream and verifies the byte counts and
+the upload digest.
+
+```bash
+set -euo pipefail
+streams=4
+bytes=$((32 * 1024 * 1024))
+[ -e body.bin ] || dd if=/dev/urandom of=body.bin bs=1048576 count=32
+digest=$(sha256sum body.bin | cut -d ' ' -f1)
+output=$(mktemp -d)
+url="https://$ORIGIN_HOST:8443/?bytes=$bytes"
+curl_args=(--silent --show-error --fail --noproxy '*' --http1.1 --tlsv1.3
+  --cacert origin-ca.crt --resolve "$ORIGIN_HOST:8443:$ORIGIN_ADDR" --max-time 120)
+pids=()
+start=$(date +%s%N)
+for ((i = 1; i <= streams; i++)); do
+  curl "${curl_args[@]}" -o /dev/null -w '%{size_download} %{time_total}\n' \
+    "$url" > "$output/down-$i" &
+  pids+=("$!")
+  curl "${curl_args[@]}" -H 'Expect: 100-continue' -T body.bin -o "$output/digest-$i" \
+    -w '%{size_upload} %{time_total}\n' "$url" > "$output/up-$i" &
+  pids+=("$!")
+done
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+end=$(date +%s%N)
+((failed == 0))
+for ((i = 1; i <= streams; i++)); do
+  read -r downloaded _ < "$output/down-$i"
+  read -r uploaded _ < "$output/up-$i"
+  [[ $downloaded == "$bytes" && $uploaded == "$bytes" ]]
+  [[ $(< "$output/digest-$i") == "$digest" ]]
+done
+awk -v bytes="$((bytes * streams))" -v ns="$((end - start))" \
+  'BEGIN { printf "Throughput per direction %.1f Mbit/s\n", bytes * 8000 / ns }'
+printf '%s\n' "$output"
+```
+
 ## Measure
 
 - Drive TLS 1.3 HTTPS upload, download and simultaneous upload and download
@@ -77,5 +128,6 @@ firmware, package versions, link speed and offload configuration.
 
 Check FakeIP, failover, short connections, long idle connections, mixed
 UDP/IPv6 traffic and clean restart under each tested setting before comparing
-resource usage. Restore the original IPK and restart with the original
-environment when the session is complete.
+resource usage. To restore an older baseline package at the end of the session,
+use `opkg install --force-downgrade /tmp/<baseline>.ipk` and restart with the
+original environment.
