@@ -735,7 +735,8 @@ static long vl_room(const void *ctx, void *sess) {
     /* An empty identity queue can write each chunk straight to the socket. Let the client
      * use its scaled window. Return a finite room so draining a full queue wakes a client
      * that last saw a small or zero window. vl_send still checks every write's queue budget. */
-    if (s->t.link.tls.tx_queue && !transport_tx_pending(&s->t)) return INT32_MAX;
+    if (s->t.fr == &tr_tcp && s->t.link.tls.tx_queue && !transport_tx_pending(&s->t))
+        return INT32_MAX;
     return vl_write_room(ctx, sess);
 }
 
