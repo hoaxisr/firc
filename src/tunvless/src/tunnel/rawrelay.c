@@ -164,9 +164,10 @@ static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, i
                     leg->pipe_n = (unsigned)n;
                     continue;
                 }
-                if (!n) return RAW_EOF;
-                if (again(errno)) return RAW_WAIT;
-                if (!copy_on_splice_error(pool, leg, errno, now_ms)) return RAW_READ_ERR;
+                /* TCP splice can stop at an urgent mark even when recv can
+                 * advance. Check the socket before reporting EOF or waiting. */
+                if (n < 0 && !again(errno) && !copy_on_splice_error(pool, leg, errno, now_ms))
+                    return RAW_READ_ERR;
             }
         }
 
