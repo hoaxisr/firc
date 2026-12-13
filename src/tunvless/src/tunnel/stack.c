@@ -3285,7 +3285,7 @@ struct tcp_offer {
  * mailbox, only the receiving thread may touch the socket, its table or session. */
 struct tcp_lane {
     struct tcp_offer q[TCP_HANDOFF_MAX];
-    int n, efd, closing, ready, running;
+    int n, efd, closing, ready, running, retiring;
     int free;                  /* a slot hint, atomic because the owner updates it on a turn */
 };
 
@@ -3958,7 +3958,7 @@ static void sock_dispatch(const struct tun_dev *tun, int fd, uint32_t peer, uint
         for (int i = 0; i < g_tcp_n; i++) {
             int j = (g_tcp_cursor + i) % g_tcp_n;
             struct tcp_lane *w = j ? &g_tcp_lanes[j - 1] : NULL;
-            if (w && (!w->running || w->n == TCP_HANDOFF_MAX)) continue;
+            if (w && (!w->running || w->retiring || w->n == TCP_HANDOFF_MAX)) continue;
             if (fallback < 0) fallback = j;
             int room = w ? __atomic_load_n(&w->free, __ATOMIC_RELAXED) - w->n : conn_free_n();
             if (room > 0) {
@@ -4169,7 +4169,7 @@ static int tcp_close_start(const uint32_t *base, const uint8_t *len, size_t k) {
         if (!w->running) continue;
         w->closing = 1;
         g_tcp_close.pending++;
-        efd_wake(w->efd);
+        if (!w->retiring) efd_wake(w->efd);
     }
     int pending = g_tcp_close.pending;
     pthread_mutex_unlock(&g_tcp_mu);
@@ -4211,11 +4211,13 @@ static void tcp_handoffs(struct loop *L) {
     }
 }
 
-/* Retire sockets before disappearing from dispatch or finishing a pending
- * fence. Connector-owned session records remain mapped until connq_release. */
+/* Stop taking handoffs before closing sockets. Fences still include this owner
+ * until established sessions are dropped. Connector-owned records remain mapped
+ * until connq_release. */
 static void tcp_retire(struct tcp_lane *w, int graceful) {
     tcp_bytes_publish(g_kb.at + KB_PERIOD_NS);
     pthread_mutex_lock(&g_tcp_mu);
+    w->retiring = 1;
     int n = 0, closing = w->closing;
     size_t k = closing ? g_tcp_close.n : 0;
     for (int i = 0; i < w->n; i++) {
@@ -4233,7 +4235,6 @@ static void tcp_retire(struct tcp_lane *w, int graceful) {
         }
         c->client_gone = 1;
     }
-    w->running = 0;
     pthread_mutex_unlock(&g_tcp_mu);
 
     for (int li = 0; li < g_live_n;) {
@@ -4241,11 +4242,12 @@ static void tcp_retire(struct tcp_lane *w, int graceful) {
         if (c->pending) li++;
         else conn_drop(c);
     }
-    if (closing) {
-        pthread_mutex_lock(&g_tcp_mu);
-        tcp_close_done(w, n);
-        pthread_mutex_unlock(&g_tcp_mu);
-    }
+    pthread_mutex_lock(&g_tcp_mu);
+    w->running = 0;
+    /* A fence started after the client sockets closed still waits for the
+     * upstream sessions. Those sockets were already retired, so n is zero. */
+    if (w->closing) tcp_close_done(w, n);
+    pthread_mutex_unlock(&g_tcp_mu);
 }
 
 static void tcp_stop_group(void) {
@@ -4253,7 +4255,7 @@ static void tcp_stop_group(void) {
     pthread_mutex_lock(&g_tcp_mu);
     g_tcp_main_efd = -1;
     for (int i = 0; i < g_tcp_n - 1; i++)
-        if (g_tcp_lanes[i].running) efd_wake(g_tcp_lanes[i].efd);
+        if (g_tcp_lanes[i].running && !g_tcp_lanes[i].retiring) efd_wake(g_tcp_lanes[i].efd);
     pthread_mutex_unlock(&g_tcp_mu);
 }
 
@@ -4865,7 +4867,7 @@ static void tcp_listener_ready(int efd) {
     for (int i = 0; i < g_tcp_n - 1; i++) {
         struct tcp_lane *w = &g_tcp_lanes[i];
         while (!w->ready) pthread_cond_wait(&g_tcp_ready, &g_tcp_mu);
-        actual += w->running;
+        actual += w->running && !w->retiring;
     }
     pthread_mutex_unlock(&g_tcp_mu);
     fprintf(stderr, LOG_I "kernel TCP workers: %d (STEER_KERNEL_TCP_WORKERS)\n", actual);

@@ -9165,11 +9165,12 @@ static void t_k_two_loops(void) {
 
 struct tcp_fixture {
     pthread_barrier_t step;
-    int stop, report, started, live, upstream;
+    int stop, report, started, live, upstream, pause_close;
     uint32_t dst;
 };
 
 static int g_tcp_fixture_hold, g_tcp_fixture_dialed, g_tcp_fixture_stale;
+static __thread struct tcp_fixture *g_tcp_fixture;
 
 static int tcp_fixture_connect(const void *ctx, void *sess, int timeout) {
     if (__atomic_load_n(&g_tcp_fixture_hold, __ATOMIC_ACQUIRE)) {
@@ -9185,11 +9186,22 @@ static int tcp_fixture_stale(const void *ctx, const void *sess) {
     return g_tcp_fixture_stale;
 }
 
+static void tcp_fixture_close(void *sess) {
+    struct tcp_fixture *f = g_tcp_fixture;
+    if (f && f->pause_close) {
+        f->pause_close = 0;
+        pthread_barrier_wait(&f->step);
+        pthread_barrier_wait(&f->step);
+    }
+    f_close(sess);
+}
+
 static void *tcp_test_turns(void *arg) {
     struct tcp_fixture *f = arg;
     struct loop L;
     struct tun_dev tun = { .fd = -1 };
     worker_init(1);
+    g_tcp_fixture = f;
     g_slot_count = g_tcp_cap;
     f->started = conn_table_init() == 0 && loop_open(&L, &tun, 0) == 0;
     L.tcp = &g_tcp_lanes[0];
@@ -9234,6 +9246,7 @@ static void t_k_worker_handoffs(void) {
     static struct dialer_ops ops;
     static struct dialer dial = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
     ops = f_ops;
+    ops.close = tcp_fixture_close;
     ops.connect = tcp_fixture_connect;
     ops.stale = tcp_fixture_stale;
     stack_setup(&dial);
@@ -9369,21 +9382,34 @@ static void t_k_worker_handoffs(void) {
     g_tcp_cursor = 1;
     int retiring = k_dial(ip4(10, 7, 0, 6), 443, 1);
     spin(1);
-    k_cmd("10.7.0.0/16\n\n", 1);
-    spin(1);
+    int paused = f.live == 1 && leaving_upstream >= 0;
+    check(paused, "fixture: a retiring owner has an established upstream session");
+    f.pause_close = paused;
     f.stop = 1;
     pthread_barrier_wait(&f.step);
+    int fallback = -1;
+    if (paused) {
+        pthread_barrier_wait(&f.step);
+        g_tcp_cursor = 1;
+        fallback = k_dial(ip4(10, 8, 0, 1), 443, 1);
+        check(k_ready(fallback, 100) != NULL, "  dispatch skips the retiring worker");
+        k_cmd("10.7.0.0/16\n\n", 1);
+        out_start();
+        spin(1);
+        out_end(out, sizeof out);
+        check(g_L.lst_paused && k_seen(retiring) == 'R' && k_seen(leaving) == 'R' &&
+                  k_seen(leaving_upstream) == 'W' && !strstr(out, "\"type\":\"close\""),
+              "  a close started during retirement waits for the upstream session to close");
+        pthread_barrier_wait(&f.step);
+    }
     pthread_join(tid, NULL);
     pthread_barrier_destroy(&f.step);
     out_start();
     spin(1);
     out_end(out, sizeof out);
-    check(!g_L.lst_paused && k_seen(retiring) == 'R' && k_seen(leaving) == 'R' &&
-              k_seen(leaving_upstream) == 'F' && !g_tcp_lanes[0].running &&
-              strstr(out, "{\"type\":\"close\",\"count\":2}"),
-          "  a retiring owner closes its queued and established sockets before completing the fence");
-    int fallback = k_dial(ip4(10, 8, 0, 1), 443, 1);
-    check(k_ready(fallback, 100) != NULL, "  dispatch falls back to the remaining owner after a worker exits");
+    check(!g_L.lst_paused && k_seen(leaving_upstream) == 'F' && !g_tcp_lanes[0].running &&
+              count_of(out, "\"type\":\"close\"") == 1 && strstr(out, "{\"type\":\"close\",\"count\":0}"),
+          "  retirement completes the fence without counting sockets that were already reset");
 
     int clients[] = { local, remote, queued, missed, dialing, stale, leaving, retiring, fallback };
     for (size_t i = 0; i < sizeof clients / sizeof clients[0]; i++)
