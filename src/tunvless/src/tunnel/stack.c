@@ -1603,6 +1603,7 @@ static void ib_udp_forget(const struct conn *c) {
 
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
+    if (c->fm_wait) sock_linger(c->fd, 1);
     if (c->ib_udp) ib_udp_forget(c);
     if (g_ls->up.c == c) g_ls->up.c = NULL;                 /* gathered bytes: never acknowledged */
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
@@ -2834,8 +2835,9 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
              * destroy the ring. The FIN goes from the common pass. */
             c->srv_closed = 1;
             c->closed_at = g_now_ns;
-            /* Cut, not closed: the client gets RST from the common pass (the aborted field). */
-            if ((((c->mux || pr != READ_CLOSED) && conn_node_lost(c)) || pr == PUMP_DUE) && !c->is_udp) c->aborted = 1;
+            /* A protocol error with accepted output pending also needs an abort. */
+            int cut = ((c->mux || pr != READ_CLOSED) && conn_node_lost(c)) || pr == PUMP_DUE;
+            if (!c->is_udp && (cut || (c->fm_wait && pr != READ_CLOSED))) c->aborted = 1;
             TR("server closed conn#%ld, waiting for ACK of %u bytes\n",
                (long)(c - g_conns), c->rtx.len);
             return;
@@ -3019,7 +3021,7 @@ static int64_t first_wait_left(const struct conn *c, uint64_t now) {
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     /* The early data tail that did not fit the HTTP/2 window when the flow became ready: send it.
      * There may be no new client data to push it out. */
-    if (c->early) {
+    if (c->early && !c->aborted) {
         int ef = early_flush(c, tun);
         if (ef == SEND_REDIAL) return 0;
         if (ef < 0) {
@@ -3066,6 +3068,19 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         TR("node closed UDP flow conn#%ld\n", (long)(c - g_conns));
         conn_drop(c);
         return 1;
+    }
+
+    /* A clean node FIN only closes its send half. Give accepted uploads the
+     * existing close grace, including one last nonblocking drain at the deadline. */
+    if (c->srv_closed && c->fm_wait) {
+        if ((now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
+        int next;
+        int dr = conn_due(c, now / 1000000, &next);
+        if (dr == SEND_REDIAL) return 0;
+        if (dr || c->fm_wait) {
+            conn_reset(c, tun);
+            return 1;
+        }
     }
 
     if (c->client_fin && !c->fin_up && !c->early && !c->fm_wait && !c->srv_closed && !c->is_udp &&
@@ -4123,8 +4138,7 @@ static int loop_turn(struct loop *L, int max_ms) {
             if (c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }
-        if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
-        if (c->fm_wait) {
+        if (c->fm_wait && !c->aborted) {
             int next;
             int dr = conn_due(c, now / 1000000, &next);
             if (dr == SEND_REDIAL) {
@@ -4138,6 +4152,10 @@ static int loop_turn(struct loop *L, int max_ms) {
                 continue;
             }
             if (next > 0 && next < wait_ms) wait_ms = next;
+            if (c->srv_closed) {
+                int64_t left = c->fm_wait ? CLOSE_DRAIN_MS - (int64_t)((now - c->closed_at) / 1000000) : 0;
+                if (left < wait_ms) wait_ms = left > 0 ? (int)left : 0;
+            }
         }
 
         /* Window and in-flight are recorded ALWAYS, not only on a refused read: a flow can
