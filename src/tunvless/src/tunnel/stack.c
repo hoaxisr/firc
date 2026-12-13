@@ -4215,8 +4215,8 @@ static void tcp_handoffs(struct loop *L) {
 static void tcp_retire(struct tcp_lane *w, int graceful) {
     tcp_bytes_publish(g_kb.at + KB_PERIOD_NS);
     pthread_mutex_lock(&g_tcp_mu);
-    int n = 0;
-    size_t k = w->closing ? g_tcp_close.n : 0;
+    int n = 0, closing = w->closing;
+    size_t k = closing ? g_tcp_close.n : 0;
     for (int i = 0; i < w->n; i++) {
         if (k && in_prefixes(w->q[i].od, g_tcp_close.base, g_tcp_close.len, k)) n++;
         sock_rst(w->q[i].fd);
@@ -4233,8 +4233,18 @@ static void tcp_retire(struct tcp_lane *w, int graceful) {
         c->client_gone = 1;
     }
     w->running = 0;
-    if (w->closing) tcp_close_done(w, n);
     pthread_mutex_unlock(&g_tcp_mu);
+
+    for (int li = 0; li < g_live_n;) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (c->pending) li++;
+        else conn_drop(c);
+    }
+    if (closing) {
+        pthread_mutex_lock(&g_tcp_mu);
+        tcp_close_done(w, n);
+        pthread_mutex_unlock(&g_tcp_mu);
+    }
 }
 
 static void tcp_stop_group(void) {
@@ -4910,6 +4920,7 @@ static void *worker_loop(void *arg) {
 
     while ((rc = loop_turn(L, 1000)) == 0) {}
     if (w->tcp) {
+        if (rc < 0) fprintf(stderr, LOG_W "kernel TCP worker %d stopped: %s\n", w->id, strerror(errno));
         tcp_retire(w->tcp, rc > 0);
         if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
         /* Clients are closed even if an in-flight dial needs longer to unwind. */
