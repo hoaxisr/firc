@@ -4096,6 +4096,108 @@ static void t_xconn_gap_empty(void) {
     close(pfd);
 }
 
+static void t_transport_backpressure(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        check("TCP backpressure: socketpair", 0, 1);
+        return;
+    }
+    struct timeval limit = { .tv_usec = 250000 };
+    int small = 4096;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small) != 0 ||
+        setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0) {
+        check("TCP backpressure: configure the send buffer", 0, 1);
+        close(pair[0]);
+        close(pair[1]);
+        return;
+    }
+    unsigned char fill[1024] = { 0 };
+    size_t filled = 0;
+    ssize_t n;
+    while ((n = send(pair[0], fill, sizeof fill, MSG_DONTWAIT)) > 0) filled += (size_t)n;
+    check("TCP backpressure: send buffer saturated", 1,
+          filled > 0 && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    static struct transport slow;
+    memset(&slow, 0, sizeof slow);
+    slow.fr = &tr_tcp;
+    slow.link.fd = slow.link.tls.fd = pair[0];
+    slow.link.tls.ready = 1;
+    slow.link.tls.wr.key_n = 16;
+    slow.link.tls.wr.aead = TLS13_AEAD_AES128;
+    static struct tls13 peer;
+    memset(&peer, 0, sizeof peer);
+    peer.fd = pair[1];
+    peer.ready = 1;
+    peer.rd.key_n = 16;
+    peer.rd.aead = TLS13_AEAD_AES128;
+    if (tls13_keys_setup(&slow.link.tls.wr) || tls13_keys_setup(&peer.rd)) {
+        check("TCP backpressure: TLS record keys", 0, 1);
+        goto out;
+    }
+    check("TCP backpressure: enable the owner loop queue", 0, transport_set_loop(&slow));
+    check("TCP backpressure: Vision direct copy stays eligible", 1,
+          transport_can_tx_direct(&slow) && !slow.link.tls.fm);
+    static const unsigned char message[] = "queued TLS payload";
+    static const unsigned char raw[] = "queued direct payload";
+    int rc = transport_write(&slow, message, sizeof message);
+    check("TCP backpressure: TLS write accepted despite full kernel buffer", 0, rc);
+    if (rc) goto out;
+    transport_tx_direct(&slow);
+    rc = transport_write(&slow, raw, sizeof raw);
+    check("TCP backpressure: direct bytes queued after pending TLS", 0, rc);
+    if (rc) goto out;
+    int next = -1;
+    check("TCP backpressure: blocked queue stays healthy", 0, transport_due(&slow, gap_ms(), &next));
+    check("TCP backpressure: waits for socket writability", 0, next);
+    check("TCP backpressure: retained bytes count against queue room", 1,
+          transport_queue_room(&slow) < FM_Q_MAX);
+
+    /* A second stream progresses while the saturated peer still has not read. */
+    int other[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, other) != 0) {
+        check("TCP backpressure: second socketpair", 0, 1);
+        goto out;
+    }
+    static struct transport fast;
+    memset(&fast, 0, sizeof fast);
+    fast.fr = &tr_tcp;
+    fast.link.fd = other[0];
+    fast.link.plain = 1;
+    transport_set_loop(&fast);
+    check("TCP backpressure: independent stream sends", 0, transport_write(&fast, raw, sizeof raw));
+    n = recv(other[1], fill, sizeof fill, MSG_DONTWAIT);
+    check("TCP backpressure: independent peer sees all bytes", 1,
+          n == (ssize_t)sizeof raw && !memcmp(fill, raw, sizeof raw));
+    tr_link_close(&fast.link);
+    close(other[1]);
+
+    while (filled) {
+        n = recv(pair[1], fill, filled < sizeof fill ? filled : sizeof fill, MSG_DONTWAIT);
+        if (n <= 0) break;
+        filled -= (size_t)n;
+    }
+    check("TCP backpressure: discard the prefilled bytes", 0, (long)filled);
+    check("TCP backpressure: flush after the peer reads", 0, transport_due(&slow, gap_ms(), &next));
+    check("TCP backpressure: empty queue disarms writability", -1, next);
+    check("TCP backpressure: queue room restored", FM_Q_MAX, transport_queue_room(&slow));
+    size_t got;
+    check("TCP backpressure: deferred TLS record decrypts", 0, tls13_read(&peer, fill, sizeof fill, &got));
+    check("TCP backpressure: TLS payload arrives first intact", 1,
+          got == sizeof message && !memcmp(fill, message, sizeof message));
+    n = (ssize_t)tls13_take_pending(&peer, fill, sizeof raw);
+    if (n < (ssize_t)sizeof raw) {
+        ssize_t extra = recv(pair[1], fill + n, sizeof raw - (size_t)n, MSG_DONTWAIT);
+        if (extra > 0) n += extra;
+    }
+    check("TCP backpressure: direct payload arrives next intact", 1,
+          n == (ssize_t)sizeof raw && !memcmp(fill, raw, sizeof raw));
+out:
+    tls13_free(&peer);
+    tr_link_close(&slow.link);
+    close(pair[1]);
+}
+
 /* catches: transport_due not kicking the link's own chain, or room not taken from its queue */
 static void t_transport_due(void) {
     static struct transport t;
@@ -4112,7 +4214,7 @@ static void t_transport_due(void) {
     int next = 7;
     check("transport due: unmasked link, ok", 0, transport_due(&t, gap_ms(), &next));
     check("transport due: unmasked link, nothing waits", -1, next);
-    check("transport due: unmasked link, no mask room", -1, transport_mask_room(&t));
+    check("transport due: unmasked link, no mask room", -1, transport_queue_room(&t));
     const struct fm_ops *o[1] = { &FMT_GAP };
     const struct fm_mask *m[1] = { &g_fmt_mask };
     t.link.tls.fm = fm_link_new_ops(o, m, 1);
@@ -4123,7 +4225,7 @@ static void t_transport_due(void) {
     g_gp_n = 0;
     gap_drain(sp[1]);
     check("transport due: the first piece leaves at once", 100, (long)g_gp_n);
-    check("transport due: room is 65536 less 150 B and two pieces", 65536 - 150 - 16, transport_mask_room(&t));
+    check("transport due: room is 65536 less 150 B and two pieces", 65536 - 150 - 16, transport_queue_room(&t));
     check("transport due: ok", 0, transport_due(&t, tb, &next));
     check("transport due: 30 ms to the next piece", 1, next >= 30 && (uint64_t)next <= 30 + (ta - tb));
     while (g_gp_n < 250 && gap_ms() < t0 + 300) {
@@ -4132,7 +4234,7 @@ static void t_transport_due(void) {
     }
     check("transport due: all 250 B in order", 1, g_gp_n == 250 && !memcmp(g_gp, g_big, 250));
     check("transport due: not before 60 ms", 1, gap_ms() >= t0 + 60);
-    check("transport due: room back to 65536", 65536, transport_mask_room(&t));
+    check("transport due: room back to 65536", 65536, transport_queue_room(&t));
     tr_link_close(&t.link);
     close(sp[1]);
     int pfd;
@@ -6166,6 +6268,7 @@ int main(void) {
     t_xconn_gap_read_flush();
     t_xconn_gap_empty();
     t_xconn_gap_shared();
+    t_transport_backpressure();
     t_transport_due();
     t_xconn_piece_cost();
     t_sd_xconn_window_once();

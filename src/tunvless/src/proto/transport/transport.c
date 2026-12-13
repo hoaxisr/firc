@@ -65,7 +65,8 @@ int tr_link_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
 }
 
 ssize_t tr_lk_send(struct tr_link *l, const void *d, size_t n) {
-    if (l->tls.fm) return fm_send(l->tls.fm, l->fd, d, n, l->tx_direct);
+    struct fm_link *queue = tls13_tx_queue(&l->tls);
+    if (queue) return fm_send(queue, l->fd, d, n, l->tx_direct);
     /* send with MSG_NOSIGNAL, not write: a socket closed by the node fails the write (EPIPE)
      * instead of raising SIGPIPE, even in a process that did not ignore it (the tests). Over
      * TLS, tls13_write relies on main ignoring SIGPIPE (src/main.c). */
@@ -87,6 +88,8 @@ void tr_link_close(struct tr_link *l) {
     l->fd = -1;
     fm_link_free(l->tls.fm);
     l->tls.fm = NULL;
+    fm_link_free(l->tls.tx_queue);
+    l->tls.tx_queue = NULL;
     /* The cipher contexts live on the heap and leak over thousands of connections if not freed.
      * Also called for a link that never reached TLS: freeing an empty state is harmless, and
      * this place need not know how far the handshake got. */
@@ -180,25 +183,37 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
     return tr_venc_after(t, n, timeout_s);
 }
 
-void transport_set_loop(struct transport *t) {
-    if (!own_links(t) && t->link.tls.fm) fm_set_loop(t->link.tls.fm, 1);
+int transport_set_loop(struct transport *t) {
+    if (own_links(t)) return 0;
+    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
+    if (!queue && t->fr == &tr_tcp && !t->enc) {
+        /* The connected socket remains blocking for handshakes and probes. On the tunnel loop,
+         * use the same write queue as masked links, with no wire transformations. */
+        queue = fm_link_new_ops(NULL, NULL, 0);
+        if (!queue) return TR_EIO;
+        t->link.tls.tx_queue = queue;
+    }
+    if (queue) fm_set_loop(queue, 1);
+    return 0;
 }
 
 int transport_idle(const struct transport *t) {
-    return !t->fr || (!t->fr->due && (own_links(t) || !t->link.tls.fm));
+    return !t->fr || (!t->fr->due && (own_links(t) || !tls13_tx_queue(&t->link.tls)));
 }
 
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (!t->fr) return 0;
     if (t->fr->due) return t->fr->due(t, now_ms, next_ms);
-    if (own_links(t) || !t->link.tls.fm) return 0;
-    return fm_kick(t->link.tls.fm, t->link.fd, now_ms, next_ms);
+    if (own_links(t)) return 0;
+    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
+    return queue ? fm_kick(queue, t->link.fd, now_ms, next_ms) : 0;
 }
 
-long transport_mask_room(struct transport *t) {
-    if (!t->fr || own_links(t) || !t->link.tls.fm) return -1;
-    return (long)fm_room(t->link.tls.fm);
+long transport_queue_room(struct transport *t) {
+    if (!t->fr || own_links(t)) return -1;
+    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
+    return queue ? (long)fm_room(queue) : -1;
 }
 
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {

@@ -2970,7 +2970,7 @@ static void t_fm_sd_vision_full(void) {
             rc = -105;
             break;
         }
-        long room = transport_mask_room(&c) - 2048;
+        long room = transport_queue_room(&c) - 2048;
         if (room <= 0) {
             stalls++;
             sdv_wait(&c, next);

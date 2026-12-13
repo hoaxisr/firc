@@ -51,6 +51,7 @@ extern const struct fm_ops fm_frag_ops, fm_hc_ops, fm_sd_ops;
 
 const struct fm_cfg *fm_cfg_get(const char *json);
 int     fm_link_open(const char *fm, struct fm_link **out);
+/* With zero layers, the link only queues bytes. */
 struct fm_link *fm_link_new_ops(const struct fm_ops *const *ops, const struct fm_mask *const *m, size_t n);
 void    fm_link_free(struct fm_link *l);
 int     fm_link_hs(struct fm_link *l, int fd, int timeout_ms);

@@ -67,7 +67,6 @@ out:
 
 struct fm_link *fm_link_new_ops(const struct fm_ops *const *ops, const struct fm_mask *const *m, size_t n) {
     errno = 0;
-    if (!n) return NULL;
     size_t sz = AL(sizeof(struct fm_link)) + AL(n * sizeof(struct fm_layer));
     for (size_t i = 0; i < n; i++) sz += AL(ops[i]->st_size);
     unsigned char *b = calloc(1, sz);
@@ -242,7 +241,7 @@ static int emit_block(void *arg, const unsigned char *d, size_t n, int64_t gap) 
 
 static int send_once(int fd, const unsigned char *d, size_t n, size_t *sent) {
     for (;;) {
-        ssize_t w = send(fd, d, n, MSG_NOSIGNAL);
+        ssize_t w = send(fd, d, n, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (w >= 0) { *sent = (size_t)w; return 0; }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) { *sent = 0; return 0; }
@@ -343,6 +342,7 @@ ssize_t fm_send(struct fm_link *l, int fd, const void *d, size_t n, int direct) 
 int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
     *next_ms = -1;
     if (l->err) return l->err;
+    if (!l->qp_len) return 0;
     while (l->qp_len) {
         if (l->due > now_ms_) {
             uint64_t w = l->due - now_ms_;
