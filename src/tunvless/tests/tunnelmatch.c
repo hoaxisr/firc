@@ -12024,7 +12024,7 @@ static void t_ktcp_v4_real_unchanged(void) {
     k_reset();
 }
 
-static void sock_part(void) {
+static void sock_part(int workers_only) {
     int fl = fcntl(g_tun.fd, F_GETFL, 0);
     fcntl(g_tun.fd, F_SETFL, fl | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -12058,6 +12058,12 @@ static void sock_part(void) {
     g_kport = stack_tcp_port();
     g_park_room = PARK_ROOM_MAX;
     check(g_kport > 0 && g_L.ctl >= 0 && g_L.ibw >= 0, "fixture: the listener, the map and the inbounds wakes are in the loop");
+
+    if (workers_only) {
+        t_k_worker_handoffs();
+        k_reset();
+        return;
+    }
 
     int a = -1, b = -1;
     t_k_direct();
@@ -13139,7 +13145,7 @@ static void kind_part(void) {
     g_pproto = &f_proto;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);       /* a crash or a hang keeps the checks printed so far */
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0 || pipe(g_sess_pipe) != 0) return 2;
@@ -13156,6 +13162,11 @@ int main(void) {
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
+
+    if (argc == 2 && !strcmp(argv[1], "--worker-handoffs")) {
+        sock_part(1);
+        return g_fail;
+    }
 
     t_no_connectors();
     t_v4_and_v6_keys_differ();
@@ -13236,7 +13247,7 @@ int main(void) {
     t_ipid_exact();
     t_worker_ids();
     if (stack_part() != 0) check(0, "fixture: loopback listener failed");
-    sock_part();
+    sock_part(0);
     kind_part();
 
     printf(g_fail ? "\ntunnelmatch: FAIL\n" : "\nall checks passed\n");
