@@ -145,6 +145,8 @@ static long g_mask_room = -1;
 static int g_idle;
 static char g_fm_dummy;
 static int g_due_block;
+static const unsigned char g_due_tail[] = "last queued upload";
+static int g_due_send_tail;
 
 static uint64_t due_mono(void) {
     struct timespec t;
@@ -252,6 +254,9 @@ int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     if (g_due_block) {
         struct pollfd p = { .fd = c->link.fd, .events = POLLOUT };
         if (poll(&p, 1, 0) == 1 && (p.revents & POLLOUT)) {
+            if (g_due_send_tail && send(c->link.fd, g_due_tail, sizeof g_due_tail, MSG_DONTWAIT | MSG_NOSIGNAL) !=
+                                       (ssize_t)sizeof g_due_tail) return TR_EIO;
+            g_due_send_tail = 0;
             g_due_block = 0;
             g_due_sent = now_ms;
             return 0;
@@ -5923,6 +5928,7 @@ static void due_close(struct loop *L) {
     dev_drain(NULL);
     g_due_at = g_due_sent = 0;
     g_due_arm = g_due_on_read = g_due_rc = g_due_block = 0;
+    g_due_send_tail = 0;
     g_due_n = 0;
 }
 
@@ -6103,6 +6109,54 @@ out:
     g_now_ns = start_ns;
     g_now_s = start_s;
     due_close(&g_L_due);
+}
+
+static void t_due_node_fin(int expires) {
+    struct conn *c = due_open(&g_L_due);
+    int sp[2];
+    if (!c || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) != 0) {
+        check(0, "queued node FIN: fixture connection");
+        if (c) due_close(&g_L_due);
+        return;
+    }
+    unsigned char buf[4096] = {0};
+    while (send(sp[0], buf, sizeof buf, MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    struct vl_sess *vs = SESS(c);
+    close(c->fd);
+    c->fd = vs->t.link.fd = sp[0];
+    c->armed = 0;
+
+    g_due_block = g_due_send_tail = 1;
+    cli_send(c->client_seq, c->our_seq, TCP_ACK | TCP_PSH, 65535, g_due_tail, sizeof g_due_tail);
+    flush_acks(&g_tun);
+    dev_drain(NULL);
+    check(c->fm_wait == 2 && c->sent_any, "queued node FIN: accepted upload waits for writability");
+
+    check(shutdown(sp[1], SHUT_WR) == 0, "queued node FIN: node half-closes while the upload is pending");
+    g_recv_rc = READ_CLOSED;
+    loop_turn(&g_L_due, 0);
+    g_recv_rc = 0;
+    check(c->used && c->srv_closed && c->fm_wait == 2 && dev_drain(NULL) == 0,
+          "queued node FIN: the stack preserves accepted output after a clean node FIN");
+    if (c->used) {
+        loop_turn(&g_L_due, 0);
+        check(c->armed == ARM_OUT && !g_due_sent, "queued node FIN: node writability is still watched");
+        if (!expires) while (recv(sp[1], buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+        int ended = conn_deadlines(c, &g_tun, c->closed_at + CLOSE_DRAIN_MS * 1000000ull);
+        struct flow_key last = {0};
+        int n = dev_drain(&last);
+        if (expires) {
+            check(ended && !g_due_sent && n == 1 && (last.tcp_flags & (TCP_RST | TCP_FIN)) == TCP_RST,
+                  "queued node FIN: abandoning accepted bytes at the deadline resets the client");
+        } else {
+            check(ended && g_due_sent && n == 1 && (last.tcp_flags & (TCP_RST | TCP_FIN)) == TCP_FIN &&
+                      recv(sp[1], buf, sizeof buf, MSG_DONTWAIT) == (ssize_t)sizeof g_due_tail &&
+                      !memcmp(buf, g_due_tail, sizeof g_due_tail),
+                  "queued node FIN: writability at the deadline sends the tail before the client FIN");
+        }
+    }
+    due_close(&g_L_due);
+    close(sp[1]);
 }
 
 /* catches: a failed delayed write ignored */
@@ -13437,6 +13491,8 @@ int main(void) {
     t_due_idle_latched();
     t_due_writable();
     t_due_client_fin();
+    t_due_node_fin(0);
+    t_due_node_fin(1);
     t_due_fatal();
     t_server_first_wakes_loop();
     t_server_first_due_at_sleep();
