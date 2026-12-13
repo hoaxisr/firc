@@ -1525,6 +1525,21 @@ static void t_vision_raw_half_close(int rx_first) {
     s->t.link.fd = -1; /* the fixture owns node[1], not the stub transport */
     check(conn_deadlines(c, &g_tun, g_now_ns) == 1 && !c->used, "raw Vision: reclaim the flow after both FINs");
     if (c->used) conn_drop(c);
+    if (!rx_first) {
+        struct linger linger = {0};
+        socklen_t len = sizeof linger;
+        check(getsockopt(node[1], SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && !linger.l_onoff,
+              "raw Vision: complete FINs keep the node leg orderly");
+        c = conn_take();
+        c->used = c->sock = 1;
+        c->raw = DIAL_RAW_TX;
+        c->fd = node[1];
+        c->cfd = -1; /* retirement has already closed the client */
+        live_put(c);
+        conn_drop(c);
+        check(getsockopt(node[1], SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && linger.l_onoff &&
+              !linger.l_linger, "raw Vision: retirement aborts an incomplete upstream leg");
+    }
     close(client[0]);
     close(node[0]);
     close(node[1]);
