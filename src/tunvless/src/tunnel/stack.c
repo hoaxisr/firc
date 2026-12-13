@@ -1642,6 +1642,7 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
         c->no_due = 1;
         *next_ms = -1;
     }
+    if (c->fm_wait && *next_ms < 0 && c->client_fin) c->last = g_now_s;
     c->fm_wait = (uint8_t)(*next_ms < 0 ? 0 : *next_ms ? 1 : 2);
     return 0;
 }
@@ -3025,6 +3026,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
             conn_reset(c, tun);
             return 1;
         }
+        if (ef == 0 && c->client_fin) c->last = g_now_s;
     }
 
     /* A client silent since the handshake and the ready link: open the flow without data, so a server that speaks
@@ -3066,7 +3068,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         return 1;
     }
 
-    if (c->client_fin && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp && g_dl->ops->finish) {
+    if (c->client_fin && !c->fin_up && !c->early && !c->fm_wait && !c->srv_closed && !c->is_udp &&
+        g_dl->ops->finish) {
         int fr = g_dl->ops->finish(g_dl->ctx, SESS(c));
         if (fr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -3078,10 +3081,10 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         }
     }
 
-    /* The client closed its half and went silent, and the server does not close its own (it
-     * cannot know about the client's FIN): nothing more to wait for, close the same way as after
-     * the server. */
-    if (c->client_fin && !c->srv_closed && (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
+    /* Once all accepted uplink data is sent, give the server time to answer before expiring the
+     * client's half-close. A permanently stalled flow still reaches the idle reset below. */
+    if (c->client_fin && !c->early && !c->fm_wait && !c->srv_closed && (c->fin_up || !g_dl->ops->finish) &&
+        g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
