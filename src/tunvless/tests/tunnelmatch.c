@@ -1432,6 +1432,72 @@ static void t_vision_raw_ready(void) {
     check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no finalmask");
 }
 
+static void t_vision_raw_half_close(void) {
+    int client[2] = {-1, -1}, node[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, client) ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, node)) {
+        check(0, "raw Vision FIN fixture: two socket pairs");
+        for (int i = 0; i < 2; i++) {
+            if (client[i] >= 0) close(client[i]);
+            if (node[i] >= 0) close(node[i]);
+        }
+        return;
+    }
+    struct vless_node reality = g_node;
+    snprintf(reality.flow, sizeof reality.flow, "xtls-rprx-vision");
+    snprintf(reality.security, sizeof reality.security, "reality");
+    struct dialer dial = { .ops = &vless_dialer, .ctx = &reality };
+    const struct dialer *prev = g_dl;
+    g_dl = &dial;
+
+    struct conn *c = conn_take();
+    memset(c, 0, sizeof *c);
+    c->used = c->sock = c->sent_any = 1;
+    c->raw = RAW_CHECK;
+    c->fd = node[1];
+    c->cfd = client[1];
+    live_put(c);
+    struct vl_sess *s = SESS(c);
+    s->t = (struct transport){0};
+    s->t.fr = &tr_tcp;
+    s->t.link.fd = c->fd;
+    s->t.link.tls.ready = 1;
+    s->t.link.rx_direct = 1;
+    s->vis.recv_direct = s->established = s->header_sent = 1;
+
+    c->rtx.len = 1;
+    check(!conn_raw_ready(c, DIAL_RAW_RX), "raw Vision: queued client bytes precede new node reads");
+    c->rtx.len = 0;
+    char b[16];
+    check(write(node[0], "down", 4) == 4 && shutdown(node[0], SHUT_WR) == 0,
+          "raw Vision FIN fixture: node sent data and FIN");
+    drain_conn_reads(c, &g_tun);
+    check((c->raw & RAW_RX_FIN) && !(c->raw & DIAL_RAW_TX) && !c->srv_closed &&
+          recv(client[0], b, sizeof b, MSG_DONTWAIT) == 4 && !memcmp(b, "down", 4) &&
+          recv(client[0], b, sizeof b, MSG_DONTWAIT) == 0,
+          "raw Vision: downstream delivers payload and FIN with upload still open");
+    check(!(fcntl(node[1], F_GETFL) & O_NONBLOCK), "raw Vision: RX-only keeps node available for TLS writes");
+
+    s->t.link.tx_direct = 1;
+    c->early = (void *)b;
+    check(!conn_raw_ready(c, DIAL_RAW_TX), "raw Vision: held early bytes precede new client reads");
+    c->early = NULL;
+    check(write(client[0], "up", 2) == 2 && shutdown(client[0], SHUT_WR) == 0,
+          "raw Vision FIN fixture: client sent data after receiving FIN");
+    sock_read(c, &g_tun);
+    check(c->client_fin && c->fin_up && (c->raw & DIAL_RAW_TX) &&
+          recv(node[0], b, sizeof b, MSG_DONTWAIT) == 2 && !memcmp(b, "up", 2) &&
+          recv(node[0], b, sizeof b, MSG_DONTWAIT) == 0,
+          "raw Vision: upload reaches the node before its FIN");
+    s->t.link.fd = -1; /* the fixture owns node[1], not the stub transport */
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 1 && !c->used, "raw Vision: reclaim the flow after both FINs");
+    if (c->used) conn_drop(c);
+    close(client[0]);
+    close(node[0]);
+    close(node[1]);
+    g_dl = prev;
+}
+
 /* catches: the uplink filter stopped with the padding, so a later upload is never filtered */
 static void t_vision_filter_up_after_padding(void) {
     static unsigned char d[2048];
@@ -12979,6 +13045,7 @@ int main(void) {
     t_up_write_size();
     t_vision_switch_up();
     t_vision_raw_ready();
+    t_vision_raw_half_close();
     t_vision_filter_up_after_padding();
     t_vision_filter_down_slices();
     t_vision_filter_down_xudp();

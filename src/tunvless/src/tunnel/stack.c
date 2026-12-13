@@ -1727,6 +1727,9 @@ static void conn_rst(const struct conn *c, const struct tun_dev *tun) {
 }
 
 static void conn_reset(struct conn *c, const struct tun_dev *tun) {
+    /* A raw flow can still have bytes in either direction when it is cut.
+     * Abort the node leg too, so it cannot mistake truncation for a FIN. */
+    if ((c->raw & RAW_ACTIVE) && c->fd >= 0) sock_linger(c->fd, 1);
     if (!c->is_udp && !c->sock) conn_rst(c, tun);
     conn_drop(c);
 }
@@ -3176,7 +3179,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     if ((c->raw & RAW_ACTIVE) && !c->srv_closed) {
-        if (c->client_fin && !c->fin_up && !c->early) conn_raw_fin(c, DIAL_RAW_TX);
+        if (c->client_fin && !c->fin_up && !c->early && !c->fm_wait) conn_raw_fin(c, DIAL_RAW_TX);
         if ((c->raw & RAW_RX_FIN) && c->fin_up) {
             sock_soft_close(c->cfd);
             c->cfd = -1;
@@ -3769,6 +3772,7 @@ static void stop_reset(const struct tun_dev *tun, int own) {
     for (int li = 0; li < g_live_n; li++) {
         const struct conn *c = &g_conns[g_live[li]];
         if (c->sock) {
+            if ((c->raw & RAW_ACTIVE) && c->fd >= 0) sock_linger(c->fd, 1);
             sock_linger(c->cfd, !c->srv_closed || c->rtx.len);
         } else if (!c->is_udp) {
             conn_rst(c, tun);

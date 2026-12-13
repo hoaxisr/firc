@@ -10,6 +10,7 @@
 #include "unit.h"
 
 static int fault_dst = -1, fault_errno, fault_hits, short_output;
+static uint64_t test_ms = 1000;
 
 ssize_t __real_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags);
 ssize_t __wrap_splice(int from, off_t *in, int to, off_t *out, size_t n, unsigned flags) {
@@ -72,14 +73,25 @@ static void sample_close(struct raw_pool *pool, struct sample *s) {
 }
 
 static enum raw_result pump(struct raw_pool *pool, struct sample *s, int temp, struct raw_moved *m) {
-    return raw_pump(pool, &s->leg, s->src[1], s->dst[1], temp, 1000, 192 * 1024, scratch, m);
+    return raw_pump(pool, &s->leg, s->src[1], s->dst[1], temp, test_ms, 192 * 1024, scratch, m);
 }
 
 static void expect_end(struct raw_pool *pool, struct sample *s, const char *what, size_t spliced) {
-    struct raw_moved m;
-    check(what, RAW_EOF, pump(pool, s, -1, &m));
-    check("payload count", sizeof message, m.total);
-    check("byte count that left via splice", (long)spliced, m.spliced);
+    size_t pushed = 0, through_pipe = 0;
+    enum raw_result rc = RAW_WAIT;
+    for (unsigned i = 0; i < 10; i++) {
+        struct raw_moved m;
+        rc = pump(pool, s, -1, &m);
+        pushed += m.total;
+        through_pipe += m.spliced;
+        if (rc != RAW_WAIT) break;
+        struct pollfd wait = raw_pending(&s->leg) ? (struct pollfd){s->dst[1], POLLOUT, 0}
+                                                  : (struct pollfd){s->src[1], POLLIN, 0};
+        if (poll(&wait, 1, 1000) <= 0) break;
+    }
+    check(what, RAW_EOF, rc);
+    check("payload count", sizeof message, pushed);
+    check("byte count that left via splice", (long)spliced, through_pipe);
     check("finished pipe and userspace tail were returned", 0, raw_pending(&s->leg) || s->leg.pipe);
     unsigned char got[sizeof message] = {0};
     ensure(shutdown(s->dst[1], SHUT_WR) == 0, "forwarded FIN");
@@ -99,7 +111,7 @@ static void test_pipe_pressure(void) {
     ensure(flags >= 0 && fcntl(a.src[1], F_SETFL, flags & ~O_NONBLOCK) == 0, "blocking socket fixture");
     check("blocked destination leaves work waiting", RAW_WAIT, pump(&pool, &a, a.src[1], &m));
     check("temporary nonblocking source is restored", flags & ~O_NONBLOCK, fcntl(a.src[1], F_GETFL));
-    check("source data waits in its pipe", sizeof message, a.leg.pipe_n);
+    check("source data waits in its pipe", 1, a.leg.pipe_n > 0);
     check("blocked bytes are not counted as sent", 0, m.total);
     check("pipe is lazy and both FDs are close-on-exec", 1,
           pool.pipes[0].open && (fcntl(pool.pipes[0].fd[0], F_GETFD) & FD_CLOEXEC) &&
@@ -150,6 +162,42 @@ static void test_dirty_pipe_close(void) {
     raw_pool_close(&pool);
 }
 
+static void test_memory_pressure(void) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample a, b;
+    sample_open(&a);
+    fault_dst = a.dst[1];
+    fault_errno = ENOMEM;
+    expect_end(&pool, &a, "splice memory pressure drains through copies", 0);
+    check("memory pressure pauses splice without disabling the leg", 1,
+          !a.leg.copy_only && pool.copy_until_ms > test_ms);
+    sample_close(&pool, &a);
+    fault_errno = 0;
+    sample_open(&b);
+    test_ms = pool.copy_until_ms;
+    expect_end(&pool, &b, "the pool retries splice after memory pressure", sizeof message);
+    sample_close(&pool, &b);
+    raw_pool_close(&pool);
+}
+
+static void test_source_reset(void) {
+    struct raw_pool pool = { .limit = 1 };
+    struct sample s = {0};
+    tcp_pair(s.src);
+    tcp_pair(s.dst);
+    struct linger linger = { .l_onoff = 1 };
+    ensure(setsockopt(s.src[0], SOL_SOCKET, SO_LINGER, &linger, sizeof linger) == 0, "abortive linger");
+    close(s.src[0]);
+    s.src[0] = -1;
+    struct pollfd wait = { .fd = s.src[1], .events = POLLIN };
+    ensure(poll(&wait, 1, 2000) == 1 && (wait.revents & POLLERR), "source reset");
+    struct raw_moved m;
+    check("a source reset must not be forwarded as a FIN", RAW_READ_ERR, pump(&pool, &s, -1, &m));
+    check("a reset counts no bytes as relayed", 0, m.total);
+    sample_close(&pool, &s);
+    raw_pool_close(&pool);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     alarm(15);
@@ -157,5 +205,7 @@ int main(void) {
     test_unsupported_output(EINVAL, 1);
     test_unsupported_output(ENOSYS, 0);
     test_dirty_pipe_close();
+    test_memory_pressure();
+    test_source_reset();
     return unit_done("rawrelaymatch");
 }

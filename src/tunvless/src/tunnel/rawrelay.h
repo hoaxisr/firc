@@ -14,7 +14,7 @@ struct raw_pipe {
 
 struct raw_pool {
     struct raw_pipe pipes[RAW_PIPES];
-    uint64_t retry_ms;
+    uint64_t retry_ms, copy_until_ms;
     unsigned limit;
 };
 

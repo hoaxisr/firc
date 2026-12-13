@@ -22,6 +22,12 @@ void raw_pool_close(struct raw_pool *pool) {
     for (unsigned i = 0; i < RAW_PIPES; i++) pipe_close(&pool->pipes[i]);
 }
 
+static void disable_splice(struct raw_pool *pool) {
+    pool->limit = 0;
+    for (unsigned i = 0; i < RAW_PIPES; i++)
+        if (!pool->pipes[i].busy) pipe_close(&pool->pipes[i]);
+}
+
 static uint8_t pipe_take(struct raw_pool *pool, uint64_t now_ms) {
     struct raw_pipe *vacant = NULL;
     for (unsigned i = 0; i < pool->limit; i++) {
@@ -34,8 +40,10 @@ static uint8_t pipe_take(struct raw_pool *pool, uint64_t now_ms) {
         if (!vacant) vacant = p;
     }
     if (!vacant || now_ms < pool->retry_ms) return 0;
-    if (pipe2(vacant->fd, O_NONBLOCK | O_CLOEXEC) != 0) {
-        if (errno == ENOSYS || errno == EINVAL || errno == EPERM) pool->limit = 0;
+    int rc;
+    do { rc = pipe2(vacant->fd, O_NONBLOCK | O_CLOEXEC); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        if (errno == ENOSYS || errno == EINVAL || errno == EPERM) disable_splice(pool);
         else pool->retry_ms = now_ms + RAW_PIPE_RETRY_MS;
         return 0;
     }
@@ -78,14 +86,19 @@ int raw_fd_nonblock(int fd) {
 
 static int again(int err) { return err == EAGAIN || err == EWOULDBLOCK; }
 
-static int unsupported(struct raw_pool *pool, int err) {
-    if (err == ENOSYS || err == EPERM) {
-        pool->limit = 0;
-        for (unsigned i = 0; i < RAW_PIPES; i++)
-            if (!pool->pipes[i].busy) pipe_close(&pool->pipes[i]);
+static int splice_can_run(const struct raw_pool *pool, const struct raw_leg *leg, uint64_t now_ms) {
+    return pool->limit && !leg->copy_only && now_ms >= pool->copy_until_ms;
+}
+
+static int copy_on_splice_error(struct raw_pool *pool, struct raw_leg *leg, int err, uint64_t now_ms) {
+    if (err == ENOMEM || err == ENOBUFS) {
+        pool->copy_until_ms = now_ms + RAW_PIPE_RETRY_MS;
         return 1;
     }
-    return err == EINVAL || err == EOPNOTSUPP;
+    if (err == ENOSYS || err == EPERM) disable_splice(pool);
+    else if (err != EINVAL && err != EOPNOTSUPP) return 0;
+    leg->copy_only = 1;
+    return 1;
 }
 
 static ssize_t transfer_pipe(int from, int to, size_t n) {
@@ -114,7 +127,7 @@ static ssize_t read_copy(struct raw_leg *leg, const struct raw_pipe *p, int src,
 }
 
 static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, int src, int dst,
-                                   size_t budget, unsigned char *buf, struct raw_moved *moved) {
+                                   uint64_t now_ms, size_t budget, unsigned char *buf, struct raw_moved *moved) {
     while (moved->total < budget) {
         size_t room = budget - moved->total;
         if (leg->tail_n) {
@@ -132,7 +145,7 @@ static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, i
         }
 
         struct raw_pipe *p = leg->pipe ? &pool->pipes[leg->pipe - 1] : NULL;
-        if (p && !leg->copy_only && pool->limit) {
+        if (p && splice_can_run(pool, leg, now_ms)) {
             if (leg->pipe_n) {
                 size_t len = leg->pipe_n < room ? leg->pipe_n : room;
                 ssize_t n = transfer_pipe(p->fd[0], dst, len);
@@ -143,7 +156,7 @@ static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, i
                     continue;
                 }
                 if (n < 0 && again(errno)) return RAW_WAIT;
-                if (!n || !unsupported(pool, errno)) return RAW_WRITE_ERR;
+                if (!n || !copy_on_splice_error(pool, leg, errno, now_ms)) return RAW_WRITE_ERR;
             } else {
                 size_t len = room < RAW_SPLICE_CHUNK ? room : RAW_SPLICE_CHUNK;
                 ssize_t n = transfer_pipe(src, p->fd[1], len);
@@ -153,9 +166,8 @@ static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, i
                 }
                 if (!n) return RAW_EOF;
                 if (again(errno)) return RAW_WAIT;
-                if (!unsupported(pool, errno)) return RAW_READ_ERR;
+                if (!copy_on_splice_error(pool, leg, errno, now_ms)) return RAW_READ_ERR;
             }
-            leg->copy_only = 1;
         }
 
         /* Once bytes have left the source, neither a failed splice to the
@@ -164,11 +176,12 @@ static enum raw_result relay_bytes(struct raw_pool *pool, struct raw_leg *leg, i
         int from_pipe = leg->pipe_n != 0;
         size_t len = room < RAW_COPY_CHUNK ? room : RAW_COPY_CHUNK;
         ssize_t n = read_copy(leg, p, src, buf, len);
+        int read_error = n < 0 ? errno : 0;
         if (!leg->pipe_n && p) pipe_put(pool, leg);
         if (n <= 0) {
             if (from_pipe) return RAW_LOCAL_ERR;
             if (!n) return RAW_EOF;
-            return again(errno) ? RAW_WAIT : RAW_READ_ERR;
+            return again(read_error) ? RAW_WAIT : RAW_READ_ERR;
         }
         ssize_t w = write_socket(dst, buf, (size_t)n);
         if (w == n) {
@@ -194,9 +207,10 @@ enum raw_result raw_pump(struct raw_pool *pool, struct raw_leg *leg, int src, in
                          int temporary_fd, uint64_t now_ms, size_t budget,
                          unsigned char scratch[RAW_COPY_CHUNK], struct raw_moved *moved) {
     *moved = (struct raw_moved){0};
-    if (!leg->pipe && !leg->copy_only) leg->pipe = pipe_take(pool, now_ms);
+    int can_splice = splice_can_run(pool, leg, now_ms);
+    if (!leg->pipe && can_splice) leg->pipe = pipe_take(pool, now_ms);
     int restore = -1;
-    if (temporary_fd >= 0 && leg->pipe && !leg->copy_only && pool->limit) {
+    if (temporary_fd >= 0 && leg->pipe && can_splice) {
         int flags = get_status(temporary_fd);
         if (flags < 0) leg->copy_only = 1;
         else if (!(flags & O_NONBLOCK)) {
@@ -204,7 +218,7 @@ enum raw_result raw_pump(struct raw_pool *pool, struct raw_leg *leg, int src, in
             else restore = flags;
         }
     }
-    enum raw_result rc = relay_bytes(pool, leg, src, dst, budget, scratch, moved);
+    enum raw_result rc = relay_bytes(pool, leg, src, dst, now_ms, budget, scratch, moved);
     if (!leg->pipe_n) pipe_put(pool, leg);
     if (restore >= 0 && set_status(temporary_fd, restore) < 0) return RAW_LOCAL_ERR;
     return rc;
