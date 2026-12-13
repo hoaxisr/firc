@@ -360,7 +360,7 @@ int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
         if (at < now_ms_) at = now_ms_;
         if (sent < p->n) {
             p->n -= (uint32_t)sent;
-            l->due = at;
+            l->due = l->n ? at : 0;
             *next_ms = 0;
             return 0;
         }
