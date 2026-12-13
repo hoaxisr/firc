@@ -330,7 +330,8 @@ ssize_t fm_send(struct fm_link *l, int fd, const void *d, size_t n, int direct) 
             l->why = "the send queue is full";
             return l->err = TR_EIO;
         }
-        l->now = tr_mono_ms();
+        /* An identity queue never schedules a mask delay. */
+        l->now = l->n ? tr_mono_ms() : 0;
         rc = shape_at(l, top, d, n, emit_loop, l);
     } else {
         rc = shape_at(l, top, d, n, emit_block, l);
@@ -355,7 +356,7 @@ int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
         if (rc) return l->err = rc;
         l->qd_head += sent;
         l->qd_len -= sent;
-        uint64_t at = tr_mono_ms();
+        uint64_t at = l->n ? tr_mono_ms() : now_ms_;
         if (at < now_ms_) at = now_ms_;
         if (sent < p->n) {
             p->n -= (uint32_t)sent;
