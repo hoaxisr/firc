@@ -724,6 +724,11 @@ static long vl_room(const void *ctx, void *sess) {
     return vl_write_room(ctx, sess);
 }
 
+static int vl_tx_pending(const void *sess) {
+    const struct vl_sess *s = sess;
+    return transport_tx_pending(&s->t);
+}
+
 static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct vl_sess *s = sess;
     if (transport_idle(&s->t)) {
@@ -792,6 +797,7 @@ const struct dialer_ops vless_dialer = {
     .flow_open = vl_flow_open,
     .send = vl_send,
     .room = vl_room,
+    .tx_pending = vl_tx_pending,
     .due = vl_due,
     .up_write = vl_up_write,
     .dgram_frame = vl_dgram_frame,

@@ -142,6 +142,7 @@ static uint64_t g_due_sent;
 static uint64_t g_due_calls[256];
 static int g_due_n;
 static long g_mask_room = -1;
+static int g_tx_pending;
 static int g_idle;
 static char g_fm_dummy;
 static int g_due_block;
@@ -258,6 +259,7 @@ int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
                                        (ssize_t)sizeof g_due_tail) return TR_EIO;
             g_due_send_tail = 0;
             g_due_block = 0;
+            g_tx_pending = 0;
             g_due_sent = now_ms;
             return 0;
         }
@@ -271,11 +273,11 @@ int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     }
     if (g_due_rc) return g_due_rc;
     g_due_at = 0;
+    g_tx_pending = 0;
     g_due_sent = now_ms;
     return 0;
 }
 long transport_queue_room(struct transport *c) { (void)c; return g_mask_room; }
-static int g_tx_pending;
 int transport_tx_pending(const struct transport *c) { (void)c; return g_tx_pending; }
 void transport_direct(struct transport *c) { c->link.rx_direct = 1; }
 static int g_can_direct = 1;
@@ -5820,6 +5822,7 @@ static void due_close(struct loop *L) {
     dev_drain(NULL);
     g_due_at = g_due_sent = 0;
     g_due_arm = g_due_on_read = g_due_rc = g_due_block = 0;
+    g_tx_pending = 0;
     g_due_send_tail = 0;
     g_due_n = 0;
 }
@@ -5969,6 +5972,7 @@ static void t_due_client_fin(void) {
     const unsigned char tail[] = "last bytes before FIN";
     const time_t drain_s = CLOSE_DRAIN_MS / 1000;
     g_due_at = (start_ns / 1000000000ull + (uint64_t)drain_s + 2) * 1000;
+    g_tx_pending = 1;
     cli_send(c->client_seq, c->our_seq, TCP_ACK | TCP_FIN, 65535, tail, sizeof tail);
     check(c->client_fin && c->fm_wait && c->sent_any, "queued client FIN: final payload accepted and pending");
     flush_acks(&g_tun);
@@ -6003,6 +6007,32 @@ out:
     due_close(&g_L_due);
 }
 
+static void t_due_client_fin_timer(int fired) {
+    struct conn *c = due_open(&g_L_due);
+    if (!c) { check(0, "client FIN with timer: fixture connection"); return; }
+    uint64_t start_ns = g_now_ns;
+    time_t start_s = g_now_s;
+    c->client_fin = c->fin_up = c->sent_any = 1;
+    c->last = start_s;
+    g_due_at = (uint64_t)(start_s + CLOSE_DRAIN_MS / 1000 + 2) * 1000;
+    int next;
+    check(conn_due(c, start_ns / 1000000ull, &next) == 0 && next > 0 && c->fm_wait,
+          "client FIN with timer: protocol deadline is armed without queued writes");
+
+    g_now_ns = fired ? g_due_at * 1000000ull : start_ns + (CLOSE_DRAIN_MS + 1000ull) * 1000000ull;
+    g_now_s = (time_t)(g_now_ns / 1000000000ull);
+    if (fired)
+        check(conn_due(c, g_now_ns / 1000000ull, &next) == 0 && !c->fm_wait && c->last == start_s,
+              "client FIN with timer: timer expiration does not restart the close grace");
+    int ended = conn_deadlines(c, &g_tun, g_now_ns);
+    struct flow_key last = {0};
+    check(ended && dev_drain(&last) == 1 && (last.tcp_flags & (TCP_FIN | TCP_RST)) == TCP_FIN,
+          "client FIN with timer: closes at the original deadline");
+    g_now_ns = start_ns;
+    g_now_s = start_s;
+    due_close(&g_L_due);
+}
+
 static void t_due_node_fin(int expires) {
     struct conn *c = due_open(&g_L_due);
     int sp[2];
@@ -6019,6 +6049,7 @@ static void t_due_node_fin(int expires) {
     c->armed = 0;
 
     g_due_block = g_due_send_tail = 1;
+    g_tx_pending = 1;
     cli_send(c->client_seq, c->our_seq, TCP_ACK | TCP_PSH, 65535, g_due_tail, sizeof g_due_tail);
     flush_acks(&g_tun);
     dev_drain(NULL);
@@ -13098,6 +13129,8 @@ int main(void) {
     t_due_idle_latched();
     t_due_writable();
     t_due_client_fin();
+    t_due_client_fin_timer(0);
+    t_due_client_fin_timer(1);
     t_due_node_fin(0);
     t_due_node_fin(1);
     t_due_fatal();
