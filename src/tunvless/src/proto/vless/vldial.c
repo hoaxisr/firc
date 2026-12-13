@@ -59,8 +59,11 @@ static void vl_describe(const void *ctx, char *out, size_t n) {
 static int vl_connect(const void *ctx, void *sess, int timeout_s) {
     struct vl_sess *s = sess;
     int rc = vless_connect(ctx, &s->t, timeout_s);
-    if (!rc) transport_set_loop(&s->t);
-    else {
+    if (!rc) {
+        rc = transport_set_loop(&s->t);
+        if (rc) transport_close(&s->t);
+    }
+    if (rc) {
         s->why_rc = rc;
         snprintf(s->why, sizeof s->why, "%s", vless_strerror(rc));
     }
@@ -354,12 +357,20 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
     return 0;
 }
 
+static long vl_room(const void *ctx, void *sess);
+
 /* Sends data to the node in the right form: with the VLESS header before the first data, and
  * wrapped in Vision if the node requires it. */
 static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int udp,
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    /* Retry before wrapping or sealing anything. Those operations advance stream state. */
+    if (n && s->t.fr == &tr_tcp && tls13_tx_queue(&s->t.link.tls)) {
+        long room = vl_room(ctx, sess);
+        size_t framing = udp && node->flow[0] ? 64 : 0;
+        if (room >= 0 && n + framing > (size_t)room) return SEND_AGAIN;
+    }
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
      * Usually there is nothing to join (the header goes once per connection, and Vision pads
      * only the first few writes), and the data goes straight from the packet, uncopied. */
@@ -704,16 +715,18 @@ int vless_tunnel_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_
     return pool_run(tc, pc, ready, arg);
 }
 
-/* What vl_send takes now (dialer_ops.room): the transport's room, or its mask queue's when that is
+/* What vl_send takes now (dialer_ops.room): the transport's room, or its send queue's when that is
  * smaller, less what vl_send adds to the data — the request header until it is sent, the Vision
  * frames' headers and padding (up to about 1700 bytes on a write) while Vision pads. */
 static long vl_room(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
-    long r = transport_room(&s->t), q = s->t.link.tls.fm ? transport_mask_room(&s->t) : -1;
+    long r = transport_room(&s->t), q = transport_queue_room(&s->t);
     if (q >= 0 && (r < 0 || q < r)) r = q;
     if (r < 0) return -1;
     if (s->t.fr == &tr_grpc) r -= VL_GRPC_FRAME * (r / VL_UP_WRITE);
+    /* TLS wire records and the queue's entries take more room than the input bytes. */
+    if (s->t.fr == &tr_tcp && q >= 0) r -= 512;
     if (!s->header_sent) r -= 64 + (s->host[0] ? 1 + (long)strlen(s->host) : 0);
     if (node->flow[0] && s->vis.is_padding) r -= 2048;
     return r > 0 ? r : 0;

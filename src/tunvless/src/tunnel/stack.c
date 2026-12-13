@@ -365,8 +365,8 @@ _Static_assert(EARLY_CAP <= 65535, "EARLY_CAP fits the unscaled window field of 
  * node's congestion window): with a fast close node it stuck at 100-200 KB (148, 151 and 1382
  * Mbit/s in three runs instead of 1286-1349). A brake "65535 while more than 65535 bytes are
  * unsent in the socket" (SIOCOUTQNSD) made the window flap (1079 Mbit/s instead of 1404).
- * Behind a narrow link the loop, shared by all its connections, blocks in the write to the node
- * (SO_SNDTIMEO) and other connections' ACKs wait in the TUN queue; that happens with any window.
+ * A dialer that uses blocking writes can still hold the shared loop behind a narrow node link
+ * until the socket send timeout, regardless of the advertised window.
  * There is no reassembly buffer and no SACK (the SYN-ACK offers MSS and window scale only), so
  * the larger the window, the more the client resends after one loss (0.3% loss at 6 ms: 23
  * Mbit/s and 400 TCP retransmits with 65535, 24 Mbit/s and 3000-12000 with the large window).
@@ -2466,7 +2466,8 @@ static void drain_conn(struct conn *c, const struct tun_dev *tun);
 static int send_or_wait(struct conn *c, const struct tun_dev *tun, const unsigned char *d,
                         size_t n) {
     int sr = upstream_send(c, d, n);
-    if (sr != SEND_AGAIN || c->mux) return sr;
+    /* Queued writes resume on EPOLLOUT; polling for input here cannot make room. */
+    if (sr != SEND_AGAIN || c->mux || c->fm_wait == 2) return sr;
     struct pollfd sp = { .fd = c->fd, .events = POLLIN };
     if (!(g_dl->ops->caps & DC_ACK_PACED) && client_can_take_record(c) &&
         poll(&sp, 1, 5) > 0 && (sp.revents & POLLIN)) {
