@@ -4272,7 +4272,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (c->pending) {
             pend++;
             if (c->sock) sock_set(L, c, 0);
-            if (c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
+            if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }
         if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
@@ -4580,6 +4580,20 @@ static void worker_init(int id) {
     g_ip_id = (uint16_t)(id * (65536 / MAX_WORKERS));
 }
 
+static void loop_finish(struct loop *L, int own) {
+    if (own)
+        while (g_park_n) sock_rst(park_take(g_park_n - 1).fd);
+    if (connq_release(g_conns) == 0) {
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        mux_pass(MUXP_EXIT);
+        conn_table_free();
+    } else {
+        for (int li = 0; li < g_live_n; li++) conn_raw_close(&g_conns[g_live[li]]);
+        L->efd = -1;
+    }
+    loop_close(L);
+}
+
 static void *worker_loop(void *arg) {
     struct worker *w = arg;
     int tun_fd = w->tun.fd;
@@ -4617,16 +4631,7 @@ static void *worker_loop(void *arg) {
     /* Release the connectors first, and only then close the sessions; otherwise we close what
      * they work with (see connq_release). The eventfd too: a connector writes to it when done,
      * and a number closed too early could already belong to someone else. */
-    if (w->id == 0)
-        while (g_park_n) sock_rst(park_take(g_park_n - 1).fd);
-    if (connq_release(g_conns) == 0) {
-        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
-        mux_pass(MUXP_EXIT);
-        conn_table_free();
-    } else {
-        for (int li = 0; li < g_live_n; li++) conn_raw_close(&g_conns[g_live[li]]);
-    }
-    loop_close(L);
+    loop_finish(L, w->id == 0);
     close(tun_fd);
     return NULL;
 }

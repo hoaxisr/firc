@@ -2108,6 +2108,34 @@ static void t_early_window(void) {
 /* A connector reports during the LAST sleep of the wait. The report must be checked after that
  * sleep too; otherwise the verdict "did not report within 15 s" comes from the loop counter
  * alone, and the table is then deliberately not freed. */
+static void t_finish_keeps_the_eventfd_of_a_stuck_dial(void) {
+    struct loop L;
+    if (loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "fixture: a loop");
+        return;
+    }
+    int efd = L.efd;
+    struct conn *c = &g_conns[MAX_CONNS - 1];
+    struct conn save = *c;
+    c->used = 1;
+    c->pending = 1;
+    __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
+    g_sleep_c = (int *)&c->done;
+    g_sleep_n = 0;
+    g_sleep_report_at = 0;
+    g_sleep_hook = 1;
+    int save_err = dup(2), nul = open("/dev/null", O_WRONLY);
+    dup2(nul, 2);
+    loop_finish(&L, 0);
+    fflush(stderr);
+    dup2(save_err, 2); close(save_err); close(nul);
+    g_sleep_hook = 0;
+    check(efd >= 0 && fcntl(efd, F_GETFD) != -1,
+          "a loop that ends with a dial still running leaves that dial's eventfd open");
+    if (efd >= 0 && fcntl(efd, F_GETFD) != -1) close(efd);
+    *c = save;
+}
+
 static void t_release_last_sleep(void) {
     struct conn *c = &g_conns[MAX_CONNS - 1];
     struct conn save = *c;
@@ -2949,6 +2977,36 @@ static void t_pool_setup(void) {
 }
 
 /* The node of a connection stops being active: its connections are reset, the others stay. */
+static void t_done_job_after_drain_wakes_at_once(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 1);
+    struct loop L;
+    if (loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "fixture: a loop");
+        return;
+    }
+    struct flow_key k = pm_key(51900, 0x0b0b0b0bu);
+    pm_send(51900, 0x0b0b0b0bu, 1000, 0, TCP_SYN, NULL, 0);
+    struct conn *c = conn_find(&k);
+    for (int i = 0; c && i < 3000 && !__atomic_load_n(&c->done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    int ready = c && c->pending && !c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE);
+    uint64_t v;
+    ssize_t rd = read(L.efd, &v, sizeof v);
+    (void)rd;
+    pm_drain(NULL, NULL);
+    uint64_t t0 = now_ns();
+    loop_turn(&L, 1000);
+    uint64_t ms = (now_ns() - t0) / 1000000ull;
+    c = conn_find(&k);
+    check(ready && ms < 300 && c && !c->pending,
+          "a job done after its wakeup was drained is taken in the next turn, not after the wait");
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    loop_close(&L);
+}
+
 static void t_pool_stale(void) {
     all_alive();
     pool_new(2, POOL_BY_CONNECTION, 4);
@@ -5686,6 +5744,7 @@ static void pool_part(void) {
     t_pool_cand_order_down_rotates();
     t_pool_order_start();
     t_pool_stale();
+    t_done_job_after_drain_wakes_at_once();
     t_pool_pick();
     t_pool_refill();
     t_pool_walk_extra_capped();
@@ -13025,6 +13084,7 @@ int main(void) {
     t_early_window();
     t_early_window_rows();
     t_release_last_sleep();
+    t_finish_keeps_the_eventfd_of_a_stuck_dial();
     t_bad_uuid();
     t_send_refused();
     t_from_key_quotes_addresses_and_ports();
