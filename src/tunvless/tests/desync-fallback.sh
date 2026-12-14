@@ -171,7 +171,11 @@ print("OK" if got == b"ping" else "BAD %r" % got)
 
 threads_of() { find "/proc/$1/task" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' '; }
 named_of() { cat "/proc/$1"/task/*/comm 2>/dev/null | grep -c "^$2\$"; }
-workers_in() { sed -n 's/.*threads \([0-9][0-9]*\) of [0-9][0-9]* requested.*/\1/p' "$1" | head -n 1; }
+workers_in() {
+    t="$(sed -n 's/.*threads \([0-9][0-9]*\) of [0-9][0-9]* requested.*/\1/p' "$1" | head -n 1)"
+    k="$(sed -n 's/.*kernel TCP workers: \([0-9][0-9]*\).*/\1/p' "$1" | head -n 1)"
+    echo "$((${t:-0} + ${k:-1} - 1))"
+}
 
 case_option_refused_without_desync_and_zero() {
     ip netns exec dsd-r "$BIN" --desync-fallback-mark $DFB -d dsd9 x.txt >"$tmp/o1" 2>&1

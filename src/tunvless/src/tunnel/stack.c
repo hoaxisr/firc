@@ -570,6 +570,7 @@ static __thread int g_live_n;
 static __thread uint16_t *g_freelist;
 static __thread int g_free_n;
 static int g_conn_cap = MAX_CONNS;
+static __thread int g_slot_count = MAX_CONNS;
 static unsigned g_loops = 1;
 static int g_splice_enabled;
 
@@ -577,7 +578,9 @@ static int splice_wanted(const char *env, int tcp_port) { return tcp_port && !(e
 static unsigned g_splice_pipes;
 static __thread struct raw_pool g_raw_pool;
 
-static int conn_free_n(void) { return g_free_n - (MAX_CONNS - g_conn_cap); }
+static int conn_cap(void) { return g_slot_count == MAX_CONNS ? g_conn_cap : g_slot_count; }
+
+static int conn_free_n(void) { return g_free_n - (g_slot_count - conn_cap()); }
 
 static int ib_reserve_for(int cap) { return cap / 4 < 64 ? cap / 4 : 64; }
 
@@ -1009,8 +1012,7 @@ static void spare_note(int ok) {
 static void efd_wake(int efd) {
     if (efd < 0) return;
     uint64_t one = 1;
-    ssize_t wr = write(efd, &one, sizeof(one));
-    (void)wr;
+    while (write(efd, &one, sizeof one) < 0 && errno == EINTR) {}
 }
 
 static void *connector(void *arg) {
@@ -1269,7 +1271,7 @@ static int connq_release(struct conn *base) {
             gone[ngone++] = j.link;
             continue;
         }
-        if (j.c >= base && j.c < base + MAX_CONNS) {
+        if ((uintptr_t)j.c - (uintptr_t)base < (size_t)g_slot_count * sizeof(*base)) {
             j.c->pending = 0;            /* nobody will touch our record any more */
             continue;
         }
@@ -1289,7 +1291,7 @@ static int connq_release(struct conn *base) {
      * also runs AFTER the last sleep, so a report in the last 10 ms is not missed. */
     for (int spin = 0;; spin++) {
         int busy = mx ? mx->busy() : 0;
-        for (int i = 0; i < MAX_CONNS; i++)
+        for (int i = 0; i < g_slot_count; i++)
             if (base[i].used && base[i].pending && !base[i].mux &&
                 !__atomic_load_n(&base[i].done, __ATOMIC_ACQUIRE)) busy++;
         for (int i = 0; g_conn_efd >= 0 && i < CONNECTORS; i++)
@@ -1364,13 +1366,13 @@ static void live_put(struct conn *c) {
 
 static void sess_release_free(void) {
     uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-    for (int i = 0; i < MAX_CONNS;) {
+    for (int i = 0; i < g_slot_count;) {
         if (g_conns[i].used) {
             i++;
             continue;
         }
         int j = i;
-        while (j < MAX_CONNS && !g_conns[j].used) j++;
+        while (j < g_slot_count && !g_conns[j].used) j++;
         uintptr_t a = ((uintptr_t)g_sess + (size_t)i * g_sess_stride + pg - 1) & ~(pg - 1);
         uintptr_t e = ((uintptr_t)g_sess + (size_t)j * g_sess_stride) & ~(pg - 1);
         if (e > a) g_sess_release((void *)a, e - a);
@@ -1396,7 +1398,7 @@ static int trim_tick(uint64_t now_ms) {
  * pages that the kernel provides on first touch. Only the hot table is touched here. */
 static int conn_table_init(void) {
     if (!g_conns) {
-        size_t len = TABLES_HEAD + (size_t)MAX_CONNS * g_sess_stride;
+        size_t len = TABLES_HEAD + (size_t)g_slot_count * g_sess_stride;
         void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return -1;
         struct conn_tables *t = m;
@@ -1411,7 +1413,7 @@ static int conn_table_init(void) {
     g_live_n = 0;
     g_free_n = 0;
     g_trim_due = g_peak = 0;
-    for (int i = MAX_CONNS - 1; i >= 0; i--) {
+    for (int i = g_slot_count - 1; i >= 0; i--) {
         g_conns[i].livepos = -1;
         g_conns[i].hnext = -1;
         g_conns[i].fd = -1;
@@ -1577,7 +1579,7 @@ static struct conn *conn_new(const struct tun_dev *tun) {
         char more[48];
         if (ratelog_take(&g_full_said, (unsigned)now, 10, &held))
             fprintf(stderr, LOG_W "all %d connection slots hold active connections, new ones "
-                            "are refused — too much is routed into the tunnel%s\n", g_conn_cap,
+                            "are refused — too much is routed into the tunnel%s\n", conn_cap(),
                     ratelog_more(more, sizeof more, held));
         return NULL;
     }
@@ -1595,7 +1597,7 @@ static struct conn *conn_new(const struct tun_dev *tun) {
     if (ratelog_take(&said_evict, (unsigned)now, 10, &held))
         fprintf(stderr, LOG_W "table full (%d), evicting open connections "
                         "(this one idle %lu s) — too much is routed into the tunnel%s\n",
-                g_conn_cap, (unsigned long)(now - old->last), ratelog_more(more, sizeof more, held));
+                conn_cap(), (unsigned long)(now - old->last), ratelog_more(more, sizeof more, held));
     conn_drop(old);
     /* conn_drop put the slot back in the free list: take it from there, not by the old pointer.
      * Otherwise the slot would be both ours and in the list, and the next SYN would get a BUSY
@@ -1642,7 +1644,8 @@ static void conn_raw_close(struct conn *c) {
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
     if (c->raw & RAW_ACTIVE) {
-        if (c->cfd >= 0) sock_linger(c->fd, 1);
+        if ((c->raw & (RAW_RX_FIN | RAW_TX_FIN)) != (RAW_RX_FIN | RAW_TX_FIN))
+            sock_linger(c->fd, 1);
         conn_raw_close(c);
     }
     if (c->ib_udp) ib_udp_forget(c);
@@ -3272,10 +3275,42 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     return 0;
 }
 
-/* What a loop thread needs: its device queue and its number. Nothing else: the dialer is shared
- * (g_dl), and the rest of the state is the thread's own (__thread and its tables). */
+#define MAX_WORKERS 4
+#define TCP_HANDOFF_MAX 32
+#define TCP_CONN_MAX 256
+#define TCP_FD_FIXED (2 * TCP_HANDOFF_MAX + 2)
+#define CLOSE_BATCH 64
+
+struct tcp_offer {
+    struct cm_real dst;
+    uint32_t peer, od;
+    uint16_t pport, oport;
+    int fd;
+};
+
+struct tcp_lane {
+    struct tcp_offer q[TCP_HANDOFF_MAX];
+    int n, efd, closing, ready, running, retiring;
+    int free;
+};
+
+static struct tcp_lane g_tcp_lanes[MAX_WORKERS - 1];
+static pthread_mutex_t g_tcp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_tcp_ready = PTHREAD_COND_INITIALIZER;
+static int g_tcp_n = 1, g_tcp_cap, g_tcp_cursor;
+static int g_tcp_main_efd = -1;
+static int g_tcp_shutdown;
+static uint64_t g_tcp_rx, g_tcp_tx;
+static struct {
+    uint32_t base[CLOSE_BATCH];
+    uint8_t len[CLOSE_BATCH];
+    size_t n;
+    int pending, count;
+} g_tcp_close;
+
 struct worker {
     struct tun_dev tun;
+    struct tcp_lane *tcp;
     int id;
     /* Whether the thread reached its loop, i.e. this queue carried traffic at all. Only to tell
      * "the tunnel did not come up" from "the tunnel worked and died" in the log; the exit code is
@@ -3322,6 +3357,9 @@ struct loop {
     struct tun_dev tun;
     int ep, efd, ctl, ibw;
     uint8_t lst_off, own, stop_in, ib_off;
+    uint8_t close_waiting, lst_paused;
+    int close_ends, close_count;
+    struct tcp_lane *tcp;
     uint64_t stats_at, loop_at, spare_at;
     unsigned nodes_seen;
     struct mux_host mh;
@@ -3833,25 +3871,35 @@ static int park_room_for(rlim_t lim, int cap, unsigned loops) {
 }
 
 static void fd_limits_init(void) {
+    g_tcp_cap = TCP_CONN_MAX;
+    rlim_t need = fd_need(g_loops) + (rlim_t)(g_tcp_n - 1) * (FD_LOOP(TCP_CONN_MAX) + TCP_FD_FIXED);
+    if (g_splice_enabled) need += 2 * RAW_PIPES * (g_loops + (unsigned)(g_tcp_n - 1));
+    g_splice_pipes = 0;
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
         g_park_room = PARK_ROOM_MAX;
         return;
     }
-    rlim_t need = fd_need(g_loops);
-    if (g_splice_enabled) need += 2 * RAW_PIPES * g_loops;
     if (rl.rlim_cur < need) {
         struct rlimit up = { need, rl.rlim_max > need ? rl.rlim_max : need };
         struct rlimit top = { rl.rlim_max, rl.rlim_max };
         if (setrlimit(RLIMIT_NOFILE, &up) == 0) rl = up;
         else if (rl.rlim_cur < rl.rlim_max && setrlimit(RLIMIT_NOFILE, &top) == 0) rl = top;
     }
-    g_conn_cap = conn_cap_for(rl.rlim_cur, g_loops);
-    g_park_room = park_room_for(rl.rlim_cur, g_conn_cap, g_loops);
+    while (g_tcp_n > 1 && rl.rlim_cur <= FD_FIXED + PARK_MIN + (rlim_t)MUX_IDX_MAX * g_loops +
+                                            (rlim_t)(g_tcp_n - 1) * (MUX_IDX_MAX + TCP_FD_FIXED + 2))
+        g_tcp_n--;
+    rlim_t budget = rl.rlim_cur - (rlim_t)(g_tcp_n - 1) * TCP_FD_FIXED;
+    int fair = conn_cap_for(budget, g_loops + (unsigned)(g_tcp_n - 1));
+    if (fair < g_tcp_cap) g_tcp_cap = fair;
+    budget -= (rlim_t)(g_tcp_n - 1) * FD_LOOP(g_tcp_cap);
+    g_conn_cap = conn_cap_for(budget, g_loops);
+    g_park_room = park_room_for(budget, g_conn_cap, g_loops);
     if (g_splice_enabled && g_park_room > PARK_MIN) {
-        unsigned spare = (unsigned)(g_park_room - PARK_MIN) / (2 * g_loops);
+        unsigned owners = g_loops + (unsigned)(g_tcp_n - 1);
+        unsigned spare = (unsigned)(g_park_room - PARK_MIN) / (2 * owners);
         g_splice_pipes = spare < RAW_PIPES ? spare : RAW_PIPES;
-        g_park_room -= (int)(2 * g_loops * g_splice_pipes);
+        g_park_room -= (int)(2 * owners * g_splice_pipes);
     }
     if (g_conn_cap < MAX_CONNS)
         fprintf(stderr, LOG_W "the open file limit is %lu, below the %lu needed: %d connection slots per "
@@ -3898,8 +3946,44 @@ static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t
         conn_drop(c);
         return;
     }
+    TR("kernel TCP worker %d opened a redirected flow\n", g_worker);
     if (flow_link(c, 1) < 0) conn_drop(c);
     spare_refill();
+}
+
+static int tcp_pick(void) {
+    int fallback = -1;
+    for (int i = 0; i < g_tcp_n; i++) {
+        int j = (g_tcp_cursor + i) % g_tcp_n;
+        struct tcp_lane *w = j ? &g_tcp_lanes[j - 1] : NULL;
+        if (w && (!w->running || w->retiring || w->n == TCP_HANDOFF_MAX)) continue;
+        if (fallback < 0) fallback = j;
+        int room = w ? __atomic_load_n(&w->free, __ATOMIC_RELAXED) - w->n : conn_free_n();
+        if (room > 0) {
+            fallback = j;
+            break;
+        }
+    }
+    g_tcp_cursor = (fallback + 1) % g_tcp_n;
+    return fallback;
+}
+
+static unsigned mux_loops(void) { return g_loops + (unsigned)(g_tcp_n - 1); }
+
+static void sock_dispatch(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t pport,
+                          const struct cm_real *dst, uint32_t od, uint16_t oport) {
+    int chosen = 0;
+    if (g_tcp_n > 1) {
+        pthread_mutex_lock(&g_tcp_mu);
+        chosen = tcp_pick();
+        if (chosen) {
+            struct tcp_lane *w = &g_tcp_lanes[chosen - 1];
+            w->q[w->n++] = (struct tcp_offer){ *dst, peer, od, pport, oport, fd };
+            if (w->n == 1) efd_wake(w->efd);
+        }
+        pthread_mutex_unlock(&g_tcp_mu);
+    }
+    if (!chosen) sock_open(tun, fd, peer, pport, dst, od, oport);
 }
 
 static int park_has(uint32_t od) {
@@ -3925,7 +4009,7 @@ static void park(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t ppor
     int a = ctlmap_ask(od);
     if (a < 0) {
         struct cm_real real;
-        if (ctlmap_lookup(od, &real) == CM_REAL) sock_open(tun, fd, peer, pport, &real, od, oport);
+        if (ctlmap_lookup(od, &real) == CM_REAL) sock_dispatch(tun, fd, peer, pport, &real, od, oport);
         else sock_rst(fd);
         return;
     }
@@ -3951,7 +4035,7 @@ static void park_pass(const struct tun_dev *tun) {
             g_miss.timed_out++;
         }
         struct parked q = park_take(i);
-        if (st == CM_REAL) sock_open(tun, q.fd, q.peer, q.pport, &real, q.od, q.oport);
+        if (st == CM_REAL) sock_dispatch(tun, q.fd, q.peer, q.pport, &real, q.od, q.oport);
         else sock_rst(q.fd);
     }
 }
@@ -3974,9 +4058,34 @@ static void miss_report(uint64_t now) {
     g_miss.since = now;
 }
 
-static void bytes_report(uint64_t now) {
+static void tcp_bytes_publish(uint64_t now) {
     uint32_t rx, tx;
-    if (kb_take(&g_kb, now, &rx, &tx)) ctl_emit_bytes(rx, tx);
+    if (!kb_take(&g_kb, now, &rx, &tx)) return;
+    pthread_mutex_lock(&g_tcp_mu);
+    g_tcp_rx += rx;
+    g_tcp_tx += tx;
+    pthread_mutex_unlock(&g_tcp_mu);
+}
+
+static void bytes_report(uint64_t now) {
+    uint32_t rx = 0, tx = 0;
+    uint64_t before = g_kb.at;
+    int took = kb_take(&g_kb, now, &rx, &tx);
+    if (g_tcp_n == 1) {
+        if (took) ctl_emit_bytes(rx, tx);
+    } else if (took || g_kb.at != before) {
+        pthread_mutex_lock(&g_tcp_mu);
+        uint64_t sum_rx = g_tcp_rx + rx, sum_tx = g_tcp_tx + tx;
+        g_tcp_rx = g_tcp_tx = 0;
+        pthread_mutex_unlock(&g_tcp_mu);
+        while (sum_rx || sum_tx) {
+            rx = sum_rx > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_rx;
+            tx = sum_tx > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_tx;
+            ctl_emit_bytes(rx, tx);
+            sum_rx -= rx;
+            sum_tx -= tx;
+        }
+    }
     for (int i = 0; i < IB_MAX; i++)
         if (g_ib[i].used && kb_take(&g_ib[i].kb, now, &rx, &tx)) ctl_emit_ibytes(g_ib[i].cfg.port, rx, tx);
 }
@@ -3998,7 +4107,7 @@ static void sock_take(const struct tun_dev *tun, int fd, const struct sockaddr_i
         park(tun, fd, pa->sin_addr.s_addr, pport, od.sin_addr.s_addr, oport);
         return;
     }
-    sock_open(tun, fd, pa->sin_addr.s_addr, pport, &dst, od.sin_addr.s_addr, oport);
+    sock_dispatch(tun, fd, pa->sin_addr.s_addr, pport, &dst, od.sin_addr.s_addr, oport);
 }
 
 static void lst_arm(struct loop *L) {
@@ -4031,43 +4140,185 @@ static int in_prefixes(uint32_t a, const uint32_t *base, const uint8_t *len, siz
     return 0;
 }
 
-static void ctl_pass(struct loop *L) {
-    uint64_t v;
-    ssize_t rd = read(L->ctl, &v, sizeof v);
-    (void)rd;
-    TR("map applied at %llu ms\n", (unsigned long long)(g_now_ns / 1000000));
-    uint32_t base[64];
-    uint8_t len[64];
-    size_t k;
-    int n = 0, ends = 0;
-    while ((k = ctlmap_take_closes(base, len, 64, &ends)) > 0 || ends > 0) {
-        for (int li = 0; li < g_live_n;) {
-            struct conn *c = &g_conns[g_live[li]];
-            if (!c->sock || c->ib || !in_prefixes(c->odst, base, len, k)) {
-                li++;
-                continue;
-            }
-            if (c->pending) {
-                if (!c->client_gone) n++;
-                c->client_gone = 1;
-                li++;
-                continue;
-            }
-            conn_reset(c, &L->tun);
-            n++;
+static int close_matches(const struct conn *c, const uint32_t *base, const uint8_t *len, size_t k) {
+    return c->sock && !c->ib && !c->client_gone && in_prefixes(c->odst, base, len, k);
+}
+
+static int close_live(const struct tun_dev *tun, const uint32_t *base, const uint8_t *len, size_t k) {
+    int n = 0;
+    for (int li = 0; li < g_live_n;) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (!close_matches(c, base, len, k)) {
+            li++;
+            continue;
         }
+        n++;
+        if (c->pending) {
+            c->client_gone = 1;
+            li++;
+        } else {
+            conn_reset(c, tun);
+        }
+    }
+    return n;
+}
+
+static int tcp_close_start(const uint32_t *base, const uint8_t *len, size_t k) {
+    if (g_tcp_n == 1 || !k) return 0;
+    pthread_mutex_lock(&g_tcp_mu);
+    memcpy(g_tcp_close.base, base, k * sizeof *base);
+    memcpy(g_tcp_close.len, len, k * sizeof *len);
+    g_tcp_close.n = k;
+    g_tcp_close.count = 0;
+    for (int i = 0; i < g_tcp_n - 1; i++) {
+        struct tcp_lane *w = &g_tcp_lanes[i];
+        if (!w->running) continue;
+        w->closing = 1;
+        g_tcp_close.pending++;
+        if (!w->retiring) efd_wake(w->efd);
+    }
+    int pending = g_tcp_close.pending;
+    pthread_mutex_unlock(&g_tcp_mu);
+    return pending != 0;
+}
+
+static void tcp_close_done(struct tcp_lane *w, int closed) {
+    g_tcp_close.count += closed;
+    w->closing = 0;
+    if (!--g_tcp_close.pending) efd_wake(g_tcp_main_efd);
+}
+
+static void tcp_handoffs(struct loop *L) {
+    struct tcp_lane *w = L->tcp;
+    struct tcp_offer q[TCP_HANDOFF_MAX];
+    pthread_mutex_lock(&g_tcp_mu);
+    int n = w->n, closing = w->closing;
+    memcpy(q, w->q, (size_t)n * sizeof *q);
+    __atomic_store_n(&w->free, conn_free_n() - n, __ATOMIC_RELAXED);
+    w->n = 0;
+    pthread_mutex_unlock(&g_tcp_mu);
+
+    int closed = closing ? close_live(&L->tun, g_tcp_close.base, g_tcp_close.len, g_tcp_close.n) : 0;
+    for (int i = 0; i < n; i++) {
+        const struct tcp_offer *o = &q[i];
+        if (closing && in_prefixes(o->od, g_tcp_close.base, g_tcp_close.len, g_tcp_close.n)) {
+            sock_rst(o->fd);
+            closed++;
+        } else {
+            sock_open(&L->tun, o->fd, o->peer, o->pport, &o->dst, o->od, o->oport);
+        }
+    }
+    if (closing) {
+        pthread_mutex_lock(&g_tcp_mu);
+        tcp_close_done(w, closed);
+        pthread_mutex_unlock(&g_tcp_mu);
+    }
+}
+
+static void tcp_retire(struct tcp_lane *w, int graceful) {
+    tcp_bytes_publish(g_kb.at + KB_PERIOD_NS);
+    pthread_mutex_lock(&g_tcp_mu);
+    w->retiring = 1;
+    int n = 0, closing = w->closing;
+    size_t k = closing ? g_tcp_close.n : 0;
+    for (int i = 0; i < w->n; i++) {
+        if (k && in_prefixes(w->q[i].od, g_tcp_close.base, g_tcp_close.len, k)) n++;
+        sock_rst(w->q[i].fd);
+    }
+    w->n = 0;
+    for (int li = 0; li < g_live_n; li++) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (k && close_matches(c, g_tcp_close.base, g_tcp_close.len, k)) n++;
+        if (c->cfd >= 0) {
+            sock_linger(c->cfd, !graceful || !c->srv_closed || c->rtx.len);
+            close(c->cfd);
+            c->cfd = -1;
+        }
+        c->client_gone = 1;
+    }
+    pthread_mutex_unlock(&g_tcp_mu);
+
+    for (int li = 0; li < g_live_n;) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (c->pending) li++;
+        else conn_drop(c);
+    }
+    pthread_mutex_lock(&g_tcp_mu);
+    w->running = 0;
+    if (w->closing) tcp_close_done(w, n);
+    pthread_mutex_unlock(&g_tcp_mu);
+}
+
+static void tcp_stop_group(void) {
+    __atomic_store_n(&g_tcp_shutdown, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_tcp_mu);
+    g_tcp_main_efd = -1;
+    for (int i = 0; i < g_tcp_n - 1; i++)
+        if (g_tcp_lanes[i].running && !g_tcp_lanes[i].retiring) efd_wake(g_tcp_lanes[i].efd);
+    pthread_mutex_unlock(&g_tcp_mu);
+}
+
+static void tcp_stop_local(void) {
+    while (g_park_n) sock_rst(park_take(g_park_n - 1).fd);
+    for (int li = 0; li < g_live_n;) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (!c->sock || c->ib) {
+            li++;
+            continue;
+        }
+        if (c->cfd >= 0) close(c->cfd);
+        c->cfd = -1;
+        if (c->pending) {
+            c->client_gone = 1;
+            li++;
+        } else {
+            conn_drop(c);
+        }
+    }
+}
+
+static void ctl_pass(struct loop *L) {
+    if (L->ctl >= 0) {
+        uint64_t v;
+        if (read(L->ctl, &v, sizeof v) == (ssize_t)sizeof v)
+            TR("map applied at %llu ms\n", (unsigned long long)(g_now_ns / 1000000));
+    }
+    uint32_t base[CLOSE_BATCH];
+    uint8_t len[CLOSE_BATCH];
+    for (;;) {
+        if (L->close_waiting) {
+            pthread_mutex_lock(&g_tcp_mu);
+            int pending = g_tcp_close.pending, count = g_tcp_close.count;
+            pthread_mutex_unlock(&g_tcp_mu);
+            if (pending) return;
+            L->close_waiting = 0;
+            L->close_count += count;
+        }
+        while (L->close_ends > 0) {
+            ctl_emit_close(L->close_count);
+            L->close_count = 0;
+            L->close_ends--;
+        }
+        size_t k = ctlmap_take_closes(base, len, CLOSE_BATCH, &L->close_ends);
+        if (!k && !L->close_ends) break;
+        L->close_count += close_live(&L->tun, base, len, k);
         for (int i = 0; i < g_park_n;) {
             if (!in_prefixes(g_park[i].od, base, len, k)) {
                 i++;
                 continue;
             }
             sock_rst(park_take(i).fd);
-            n++;
+            L->close_count++;
         }
-        for (; ends > 0; ends--) {
-            ctl_emit_close(n);
-            n = 0;
+        if (tcp_close_start(base, len, k)) {
+            if (!L->lst_paused && g_lst_fd >= 0) epoll_ctl(L->ep, EPOLL_CTL_DEL, g_lst_fd, NULL);
+            L->lst_paused = L->close_waiting = 1;
+            return;
         }
+    }
+    if (L->lst_paused) {
+        L->lst_paused = 0;
+        lst_arm(L);
     }
 }
 
@@ -4133,7 +4384,7 @@ static int conn_redial(struct conn *c) {
 
 static void mux_wake(void *arg, uint16_t owner, unsigned what, int rc) {
     (void)arg;
-    if (owner >= MAX_CONNS) return;
+    if (owner >= g_slot_count) return;
     struct conn *c = &g_conns[owner];
     if (!c->used || !c->mux) return;
     if (c->pending) {
@@ -4154,7 +4405,8 @@ static void loop_mux(struct loop *L) {
     g_mux_tun = &L->tun;
     const struct dialer_mux *mx = g_dl->ops->mux;
     if (!mx) return;
-    L->mh = (struct mux_host){ .submit = mux_submit, .watch = mux_watch, .wake = mux_wake, .arg = L, .loops = g_loops,
+    L->mh = (struct mux_host){ .submit = mux_submit, .watch = mux_watch, .wake = mux_wake, .arg = L,
+                              .loops = mux_loops(),
                               .wait_ms = CONNECT_TIMEOUT_S * 1000, .fd_extra = mux_fd_extra };
     mx->host(&L->mh);
 }
@@ -4237,6 +4489,7 @@ static void loop_close(struct loop *L) {
 
 static int loop_turn(struct loop *L, int max_ms) {
     struct tun_dev *tun = &L->tun;
+    if (L->tcp && __atomic_load_n(&g_tcp_shutdown, __ATOMIC_ACQUIRE)) return 1;
     /* Time is read ONCE per turn into g_now_ns/g_now_s; why, see their declaration. */
     uint64_t now = now_ns();
     g_now_ns = now;
@@ -4356,8 +4609,11 @@ static int loop_turn(struct loop *L, int max_ms) {
      * handshake. */
     if (g_mux_due > 0 && g_mux_due < wait_ms) wait_ms = g_mux_due;
     if (pend && L->efd < 0 && wait_ms > 20) wait_ms = 20;
-    if (L->own) wait_ms = park_wait_ms(wait_ms);
-    if ((L->lst_off || L->ib_off) && wait_ms > 10) wait_ms = 10;
+    if (L->own && !L->lst_paused) wait_ms = park_wait_ms(wait_ms);
+    if ((L->lst_off && !L->lst_paused) || L->ib_off) {
+        if (wait_ms > 10) wait_ms = 10;
+    }
+    if (L->close_waiting && L->efd < 0 && wait_ms > 20) wait_ms = 20;
     if (forced) wait_ms = 0;
 
     /* Up to two more events per turn than connections: TUN and the wakeup are descriptors
@@ -4398,8 +4654,8 @@ static int loop_turn(struct loop *L, int max_ms) {
      * servers: client ACKs open the window, and handled earlier they let us take the
      * server's next portion in this same turn. The wakeup counter is just drained: the event
      * has done its job by waking epoll_wait. */
-    int tun_ready = 0, lst = 0, ctl = 0, stop = 0, ibw = 0;
-    if (L->lst_off) {
+    int tun_ready = 0, lst = 0, ctl = 0, stop = 0, ibw = 0, wake = 0;
+    if (L->lst_off && !L->lst_paused) {
         lst_arm(L);
         lst = 1;
     }
@@ -4410,14 +4666,20 @@ static int loop_turn(struct loop *L, int max_ms) {
             uint64_t drained;
             ssize_t rd = read(L->efd, &drained, sizeof(drained));
             (void)rd;
+            wake = 1;
         } else if (L->evs[i].data.u32 == LST_TOKEN) lst = 1;
         else if (L->evs[i].data.u32 == CTL_TOKEN) ctl = 1;
         else if (L->evs[i].data.u32 == STOP_TOKEN) stop = 1;
         else if (L->evs[i].data.u32 == IBW_TOKEN) ibw = 1;
     }
+    if (L->tcp && (stop || __atomic_load_n(&g_tcp_shutdown, __ATOMIC_ACQUIRE))) return 1;
     if (stop && L->stop_in) {
         splice_report();
         stop_reset(tun, L->own);
+        if (L->own && g_tcp_n > 1) {
+            tcp_stop_group();
+            tcp_stop_local();
+        }
         if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
         epoll_ctl(L->ep, EPOLL_CTL_DEL, g_stop_efd, NULL);
         L->stop_in = 0;
@@ -4446,8 +4708,9 @@ static int loop_turn(struct loop *L, int max_ms) {
         mux_pass(MUXP_LATE);
         flush_acks(tun);
     }
-    if (lst && g_lst_fd >= 0 && !L->lst_off) lst_accept(L);
-    if (ctl) ctl_pass(L);
+    if (L->tcp && wake) tcp_handoffs(L);
+    if (lst && g_lst_fd >= 0 && !L->lst_off && !L->lst_paused) lst_accept(L);
+    if (ctl || L->close_waiting) ctl_pass(L);
     if (ibw && L->ibw >= 0) ib_apply(L);
     int out_woke = 0;
     for (int i = 0; i < r; i++) {
@@ -4542,13 +4805,13 @@ static int loop_turn(struct loop *L, int max_ms) {
     now = g_now_ns;
     /* A stale spare is a deadline too. Once a second, not every turn: there are thousands of
      * turns under traffic, and a spare goes stale in seconds. */
-    if (now - L->spare_at >= 1000000000ull) {
+    if (!L->tcp && now - L->spare_at >= 1000000000ull) {
         L->spare_at = now;
         spare_sweep();
     }
     nodes_sweep(&L->nodes_seen, now);
     if (L->own) {
-        park_pass(tun);
+        if (!L->lst_paused) park_pass(tun);
         miss_report(now);
         bytes_report(now);
         ib_deadlines(now);
@@ -4565,12 +4828,12 @@ static int loop_turn(struct loop *L, int max_ms) {
         g_win_woke = 0;
         flush_acks(tun);
     }
+    if (L->tcp) {
+        __atomic_store_n(&L->tcp->free, conn_free_n(), __ATOMIC_RELAXED);
+        tcp_bytes_publish(now);
+    }
     return 0;
 }
-
-/* Upper limit for STEER_TUN_THREADS. More threads than cores would only add context switches:
- * the loop is almost always either waiting in epoll or computing. */
-#define MAX_WORKERS 4
 
 static void worker_init(int id) {
     g_worker = id;
@@ -4594,17 +4857,41 @@ static void loop_finish(struct loop *L, int own) {
     loop_close(L);
 }
 
+static void tcp_worker_ready(struct tcp_lane *w, int efd) {
+    pthread_mutex_lock(&g_tcp_mu);
+    w->efd = efd;
+    w->running = efd >= 0 && !__atomic_load_n(&g_tcp_shutdown, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&w->free, conn_free_n(), __ATOMIC_RELAXED);
+    w->ready = 1;
+    pthread_cond_broadcast(&g_tcp_ready);
+    pthread_mutex_unlock(&g_tcp_mu);
+}
+
+static void tcp_listener_ready(int efd) {
+    int actual = 1;
+    pthread_mutex_lock(&g_tcp_mu);
+    g_tcp_main_efd = efd;
+    for (int i = 0; i < g_tcp_n - 1; i++) {
+        struct tcp_lane *w = &g_tcp_lanes[i];
+        while (!w->ready) pthread_cond_wait(&g_tcp_ready, &g_tcp_mu);
+        actual += w->running && !w->retiring;
+    }
+    pthread_mutex_unlock(&g_tcp_mu);
+    fprintf(stderr, LOG_I "kernel TCP workers: %d (STEER_KERNEL_TCP_WORKERS)\n", actual);
+}
+
 static void *worker_loop(void *arg) {
     struct worker *w = arg;
     int tun_fd = w->tun.fd;
     worker_init(w->id);
+    if (w->tcp) g_slot_count = g_tcp_cap;
     /* The thread's tables are in the heap (see "loop thread tables" at g_conns), so allocating
      * them can fail. The failure is handled like the epoll one below: the thread does not start,
      * and its queue is left to the others. */
     if (conn_table_init() != 0) {
-        fprintf(stderr, LOG_W "no memory for the connection table (%s) — thread not started, "
-                        "its queue is left to the others\n", strerror(errno));
-        close(tun_fd);
+        fprintf(stderr, LOG_W "no memory for the connection table (%s) — thread not started\n", strerror(errno));
+        if (w->tcp) tcp_worker_ready(w->tcp, -1);
+        if (tun_fd >= 0) close(tun_fd);
         return NULL;
     }
 
@@ -4619,20 +4906,47 @@ static void *worker_loop(void *arg) {
     struct loop *L = &lp;
     int rc = loop_open(L, &w->tun, w->id == 0);
     if (rc != 0) {
-        fprintf(stderr, LOG_W "%s (%s) — thread not started, its queue is left to the others\n",
+        fprintf(stderr, LOG_W "%s (%s) — thread not started\n",
                 rc == -1 ? "epoll unavailable" : "cannot add TUN to epoll", strerror(errno));
+        if (w->tcp) tcp_worker_ready(w->tcp, -1);
         conn_table_free();
-        close(tun_fd);
+        if (tun_fd >= 0) close(tun_fd);
         return NULL;
+    }
+    L->tcp = w->tcp;
+    if (w->tcp) {
+        if (L->efd < 0) fprintf(stderr, LOG_W "kernel TCP worker %d could not open its wakeup fd\n", w->id);
+        tcp_worker_ready(w->tcp, L->efd);
+        if (L->efd < 0) {
+            mux_pass(MUXP_EXIT);
+            conn_table_free();
+            loop_close(L);
+            return NULL;
+        }
+    } else if (L->own && g_lst_fd >= 0) {
+        tcp_listener_ready(L->efd);
     }
     w->served = 1;      /* the queue is in epoll: from now on it carries traffic */
 
-    while (loop_turn(L, 1000) == 0) {}
+    while ((rc = loop_turn(L, 1000)) == 0) {}
+    if (w->tcp) {
+        splice_report();
+        if (rc < 0) fprintf(stderr, LOG_W "kernel TCP worker %d stopped: %s\n", w->id, strerror(errno));
+        tcp_retire(w->tcp, rc > 0);
+        if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
+        if (L->stop_in) {
+            L->stop_in = 0;
+            __atomic_sub_fetch(&g_stop_loops, 1, __ATOMIC_ACQ_REL);
+        }
+    } else if (L->own && g_tcp_n > 1) {
+        tcp_stop_group();
+        stop_reset(&L->tun, 1);
+    }
     /* Release the connectors first, and only then close the sessions; otherwise we close what
      * they work with (see connq_release). The eventfd too: a connector writes to it when done,
      * and a number closed too early could already belong to someone else. */
     loop_finish(L, w->id == 0);
-    close(tun_fd);
+    if (tun_fd >= 0) close(tun_fd);
     return NULL;
 }
 
@@ -4652,6 +4966,11 @@ static int worker_count(void) {
         if (n >= 1) return n < MAX_WORKERS ? n : MAX_WORKERS;
     }
     return 1;
+}
+
+static int tcp_workers_wanted(const char *env) {
+    if (env && env[0] >= '1' && env[0] <= '0' + MAX_WORKERS && !env[1]) return env[0] - '0';
+    return 2;
 }
 
 time_t stack_now_s(void) { return g_now_s; }
@@ -4697,7 +5016,7 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     /* A node that is certainly unusable (for VLESS, an invalid UUID) is rejected by the protocol
      * module BEFORE this function, while it can still be named: here the device comes up. */
 
-    static struct worker workers[MAX_WORKERS];
+    static struct worker workers[2 * MAX_WORKERS - 1];
     struct tun_dev queues[MAX_WORKERS];
     int want = worker_count();
     int n = tun_open(queues, want, dev);
@@ -4716,8 +5035,15 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
         workers[i].id = i;
     }
     ifcfg_bring_up(dev, tc->addr, tc->prefix);
+    int tcp_requested = tc->tcp_port ? tcp_workers_wanted(getenv("STEER_KERNEL_TCP_WORKERS")) : 1;
+    g_tcp_n = tcp_requested;
     fd_limits_init();
-    if (tc->tcp_port) lst_open(tc->tcp_port);
+    if (g_tcp_n < tcp_requested)
+        fprintf(stderr, LOG_W "open file limit allows %d of %d kernel TCP workers\n", g_tcp_n, tcp_requested);
+    if (tc->tcp_port && lst_open(tc->tcp_port) != 0 && g_tcp_n > 1) {
+        g_tcp_n = 1;
+        fd_limits_init();
+    }
     if (g_splice_enabled && g_tcp_port)
         fprintf(stderr, LOG_I "Vision splice on, up to %u pipes per loop\n",
                 g_splice_pipes);
@@ -4741,18 +5067,23 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
 
     /* Threads two to last are separate; the first runs in this one. So the process stays what it
      * is for its supervisor: when the loop ends, the process ends. */
-    for (int i = 0; i < n; i++) workers[i].served = 0;
-    pthread_t tids[MAX_WORKERS];
+    int total = n + g_tcp_n - 1;
+    for (int i = n; i < total; i++)
+        workers[i] = (struct worker){ .tun = { .fd = -1 }, .tcp = &g_tcp_lanes[i - n], .id = i };
+    for (int i = 0; i < total; i++) workers[i].served = 0;
+    pthread_t tids[2 * MAX_WORKERS - 2];
     int started = 0;
-    for (int i = 1; i < n; i++) {
+    for (int i = 1; i < total; i++) {
         if (pthread_create(&tids[started], NULL, worker_loop, &workers[i]) != 0) {
             fprintf(stderr, LOG_W "thread %d could not be created, running without it\n", i);
-            close(workers[i].tun.fd);
+            if (workers[i].tcp) tcp_worker_ready(workers[i].tcp, -1);
+            if (workers[i].tun.fd >= 0) close(workers[i].tun.fd);
             continue;
         }
         started++;
     }
     worker_loop(&workers[0]);
+    if (g_tcp_n > 1) tcp_stop_group();
     for (int i = 0; i < started; i++) pthread_join(tids[i], NULL);
 
     /* We get here ONLY when all queues have ended, and they end only on an error: worker_loop has
