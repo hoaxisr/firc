@@ -30,7 +30,7 @@ PREFIXMAP := -ffile-prefix-map=$(CURDIR)/=
 ALL_CFLAGS = $(CFLAGS) $(WARN) $(INC) $(PREFIXMAP) -ffunction-sections -fdata-sections
 DEFS     := -DTUNVLESS_VERSION='"$(VERSION)"'
 
-TUNNEL_SRC    := src/tunnel/tun.c src/tunnel/stack.c src/tunnel/ibhs.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/tunnel/pool.c src/tunnel/nodes.c src/control.c src/ctlmap.c
+TUNNEL_SRC    := src/tunnel/tun.c src/tunnel/stack.c src/tunnel/rawrelay.c src/tunnel/ibhs.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/tunnel/pool.c src/tunnel/nodes.c src/control.c src/ctlmap.c
 VLESS_SRC     := src/proto/vless/vldial.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vlink.c \
                  src/proto/vless/vision.c src/proto/vless/sublink.c src/proto/vless/hy2link.c src/proto/vless/ttlink.c src/proto/vless/ttdial.c src/proto/vless/sub.c src/proto/transport/fmask.c
 TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
@@ -181,7 +181,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -414,7 +414,11 @@ $(T)/rtxmatch: tests/rtxmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/rtxmatch.c src/tunnel/rtx.c
 
-TUNNEL_TEST_SRC := src/control.c src/lib/ckcode.c src/ctlmap.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/proto/vless/vless_proto.c \
+$(T)/rawrelaymatch: tests/rawrelaymatch.c src/tunnel/rawrelay.c src/tunnel/rawrelay.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -Wl,--wrap=splice -Wl,--wrap=send -o $@ tests/rawrelaymatch.c src/tunnel/rawrelay.c
+
+TUNNEL_TEST_SRC := src/tunnel/rawrelay.c src/control.c src/lib/ckcode.c src/ctlmap.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/proto/vless/vless_proto.c \
                    src/proto/vless/vision.c src/proto/vless/vldial.c src/lib/osrand.c src/tunnel/ibhs.c src/tunnel/nodes.c \
                    src/ctlinb.c src/ctlnodes.c src/proto/vless/sub.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
                    $(SUB_SRC)

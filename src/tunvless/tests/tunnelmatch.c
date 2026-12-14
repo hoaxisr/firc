@@ -208,6 +208,7 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
     return rc;
 }
 int transport_whole_writes(const struct transport *t) { (void)t; return g_whole; }
+const struct transport_ops tr_tcp = { .name = "tcp" };
 const struct transport_ops tr_grpc = { .name = "grpc" };
 int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
@@ -1383,6 +1384,147 @@ static void t_vision_switch_up(void) {
     switch_up(1, 0);
     switch_up(0, 0);
     switch_up(1, 1);
+}
+
+static void t_splice_default(void) {
+    check(splice_wanted(NULL, 3600), "splice: on when the variable is unset");
+    check(splice_wanted("1", 3600), "splice: on with 1");
+    check(!splice_wanted("0", 3600), "splice: off with 0");
+    check(!splice_wanted(NULL, 0), "splice: off without kernel TCP");
+}
+
+static void t_vision_raw_ready(void) {
+    struct vless_node node = g_node;
+    struct vl_sess sess = {0};
+    struct tr_link *link = &sess.t.link;
+    snprintf(node.flow, sizeof node.flow, "xtls-rprx-vision");
+    snprintf(node.security, sizeof node.security, "reality");
+    sess.t.fr = &tr_tcp;
+    link->fd = g_sess_pipe[0];
+    link->tls.ready = 1;
+    link->tx_direct = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for the VLESS request to leave");
+    sess.header_sent = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_TX, "raw Vision: TX independently ready");
+    link->tx_direct = 0;
+    link->rx_direct = 1;
+    sess.vis.recv_direct = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for the VLESS response parser");
+    sess.established = 1;
+    size_t held = g_recv_n;
+    int held_on = g_held_on;
+    g_recv_n = 1;
+    g_held_on = 1;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: wait for raw bytes already read into TLS");
+    g_recv_n = held;
+    g_held_on = held_on;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_RX, "raw Vision: RX independently ready");
+    link->tx_direct = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == (DIAL_RAW_TX | DIAL_RAW_RX), "raw Vision: both ready");
+    link->tls.ready = 0;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no unverified link");
+    link->tls.ready = 1;
+    snprintf(node.security, sizeof node.security, "tls");
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no alternate security");
+    snprintf(node.security, sizeof node.security, "reality");
+    sess.t.fr = &tr_grpc;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no framed transport");
+    sess.t.fr = &tr_tcp;
+    int marker;
+    sess.t.enc = (void *)&marker;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no VLESS encryption");
+    sess.t.enc = NULL;
+    link->tls.fm = (void *)&marker;
+    check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no finalmask");
+}
+
+static void t_vision_raw_half_close(int rx_first) {
+    int client[2] = {-1, -1}, node[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, client) ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, node)) {
+        check(0, "raw Vision FIN fixture: two socket pairs");
+        for (int i = 0; i < 2; i++) {
+            if (client[i] >= 0) close(client[i]);
+            if (node[i] >= 0) close(node[i]);
+        }
+        return;
+    }
+    struct vless_node reality = g_node;
+    snprintf(reality.flow, sizeof reality.flow, "xtls-rprx-vision");
+    snprintf(reality.security, sizeof reality.security, "reality");
+    struct dialer dial = { .ops = &vless_dialer, .ctx = &reality };
+    const struct dialer *prev = g_dl;
+    g_dl = &dial;
+
+    struct conn *c = conn_take();
+    memset(c, 0, sizeof *c);
+    c->used = c->sock = c->sent_any = 1;
+    c->raw = RAW_CHECK;
+    c->fd = node[1];
+    c->cfd = client[1];
+    live_put(c);
+    struct vl_sess *s = SESS(c);
+    s->t = (struct transport){0};
+    s->t.fr = &tr_tcp;
+    s->t.link.fd = c->fd;
+    s->t.link.tls.ready = 1;
+    s->established = s->header_sent = 1;
+
+    char b[16];
+    if (!rx_first) {
+        check(shutdown(client[0], SHUT_WR) == 0, "raw Vision FIN fixture: client half-closed during the switch");
+        sock_read(c, &g_tun);
+        check(c->client_fin && !(c->raw & RAW_ACTIVE), "raw Vision: buffered path records client EOF before TX is ready");
+        s->t.link.tx_direct = 1;
+        c->fm_wait = 2;
+        c->fin_up = 1;
+        check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !(c->raw & RAW_ACTIVE) &&
+              recv(node[0], b, sizeof b, MSG_DONTWAIT) < 0 && sock_again(),
+              "raw Vision: a queued direct switch cannot forward FIN early");
+        c->fm_wait = 0;
+        check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && (c->raw & RAW_TX_FIN) &&
+              !(c->raw & DIAL_RAW_RX) && recv(node[0], b, sizeof b, MSG_DONTWAIT) == 0,
+              "raw Vision: the loop forwards a latched FIN after TX drains, even before RX direct");
+    }
+    s->t.link.rx_direct = 1;
+    s->vis.recv_direct = 1;
+
+    c->rtx.len = 1;
+    check(!conn_raw_ready(c, DIAL_RAW_RX), "raw Vision: queued client bytes precede new node reads");
+    c->rtx.len = 0;
+    check(write(node[0], "down", 4) == 4 && shutdown(node[0], SHUT_WR) == 0,
+          "raw Vision FIN fixture: node sent data and FIN");
+    drain_conn_reads(c, &g_tun);
+    check((c->raw & RAW_RX_FIN) && !!(c->raw & DIAL_RAW_TX) == !rx_first && !c->srv_closed &&
+          recv(client[0], b, sizeof b, MSG_DONTWAIT) == 4 && !memcmp(b, "down", 4) &&
+          recv(client[0], b, sizeof b, MSG_DONTWAIT) == 0,
+          "raw Vision: downstream delivers payload before its FIN");
+    if (rx_first) {
+        check(!(fcntl(node[1], F_GETFL) & O_NONBLOCK), "raw Vision: RX-only keeps node available for TLS writes");
+        c->client_fin = 1;
+        c->fm_wait = 2;
+        check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !c->fin_up,
+              "raw Vision: upload FIN waits for queued transport bytes");
+        c->client_fin = c->fm_wait = 0;
+        s->t.link.tx_direct = 1;
+        c->early = (void *)b;
+        check(!conn_raw_ready(c, DIAL_RAW_TX), "raw Vision: held early bytes precede new client reads");
+        c->early = NULL;
+        check(write(client[0], "up", 2) == 2 && shutdown(client[0], SHUT_WR) == 0,
+              "raw Vision FIN fixture: client sent data after receiving FIN");
+        sock_read(c, &g_tun);
+        check(c->client_fin && c->fin_up && (c->raw & DIAL_RAW_TX) &&
+              recv(node[0], b, sizeof b, MSG_DONTWAIT) == 2 && !memcmp(b, "up", 2) &&
+              recv(node[0], b, sizeof b, MSG_DONTWAIT) == 0,
+              "raw Vision: upload reaches the node before its FIN");
+    }
+    s->t.link.fd = -1;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 1 && !c->used, "raw Vision: reclaim the flow after both FINs");
+    if (c->used) conn_drop(c);
+    close(client[0]);
+    close(node[0]);
+    close(node[1]);
+    g_dl = prev;
 }
 
 /* catches: the uplink filter stopped with the padding, so a later upload is never filtered */
@@ -12931,6 +13073,10 @@ int main(void) {
     t_first_write_room_grpc();
     t_up_write_size();
     t_vision_switch_up();
+    t_splice_default();
+    t_vision_raw_ready();
+    t_vision_raw_half_close(1);
+    t_vision_raw_half_close(0);
     t_vision_filter_up_after_padding();
     t_vision_filter_down_slices();
     t_vision_filter_down_xudp();

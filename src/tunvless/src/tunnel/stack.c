@@ -43,6 +43,7 @@
 
 #include "tun.h"
 #include "rtx.h"
+#include "rawrelay.h"
 #include "dialer.h"
 #include "stack.h"
 #include "ifcfg.h"
@@ -244,6 +245,7 @@ struct conn {
     uint8_t fm_wait;
     uint8_t no_due;
     uint8_t fin_up;
+    uint8_t raw;
 };
 
 /* The hot record must stay small: that is the whole point of the split. A build check rather
@@ -251,9 +253,17 @@ struct conn {
  * and only the speed on a router would show it. */
 typedef char conn_hot_size_check[sizeof(struct conn) <= 224 ? 1 : -1];
 
-/* Bits of conn.armed. */
 #define ARM_IN  1
 #define ARM_OUT 2
+#define ARM_ERR 4
+
+#define RAW_ACTIVE     (DIAL_RAW_TX | DIAL_RAW_RX)
+#define RAW_CHECK      4
+#define RAW_NODE_NB    8
+#define RAW_RX_FIN     16
+#define RAW_TX_TRACED  32
+#define RAW_RX_TRACED  64
+#define RAW_TX_FIN     128
 
 /* How long to wait for ACKs after the server closed. A fixed limit, not "as long as it takes":
  * the client may be gone, and then the ring never empties. */
@@ -561,6 +571,11 @@ static __thread uint16_t *g_freelist;
 static __thread int g_free_n;
 static int g_conn_cap = MAX_CONNS;
 static unsigned g_loops = 1;
+static int g_splice_enabled;
+
+static int splice_wanted(const char *env, int tcp_port) { return tcp_port && !(env && strcmp(env, "0") == 0); }
+static unsigned g_splice_pipes;
+static __thread struct raw_pool g_raw_pool;
 
 static int conn_free_n(void) { return g_free_n - (MAX_CONNS - g_conn_cap); }
 
@@ -664,6 +679,7 @@ struct loop_scratch {
     struct defrag defrag;
     unsigned char asm_pkt[20 + 8 + UDP_DGRAM_MAX];
     struct fin_recent fin_recent[FIN_RECENT];
+    struct raw_leg raw_legs[MAX_CONNS][2];
 };
 
 /* One mapping per loop thread: the hot table, lists, buckets, loop buffers, then the sessions. */
@@ -770,6 +786,13 @@ static int kb_take(struct kbc *k, uint64_t now, uint32_t *rx, uint32_t *tx) {
  * still not faster — where do we WAIT": loop turns, time in poll, reads from the server and their
  * size, writes to the client and their cost, and how often the client's window stopped a read. */
 static int g_stats;
+static __thread uint64_t g_spliced[2];
+
+static void splice_report(void) {
+    if (g_stats)
+        fprintf(stderr, LOG_I "vision-splice-total[%d]: tx=%llu rx=%llu bytes\n",
+                g_worker, (unsigned long long)g_spliced[0], (unsigned long long)g_spliced[1]);
+}
 /* Counted ALWAYS, not only with STEER_TUN_STATS: drain_conn measures its per-pass byte limit
  * (DRAIN_MAX_BYTES) with it, and behaviour must not depend on diagnostics. */
 static __thread uint64_t g_rx_total;
@@ -788,6 +811,7 @@ static __thread struct {
     uint64_t iters, poll_ns, tun_reads, tun_writes, tun_write_ns;
     uint64_t recs, rec_bytes, win_skips, drain_full;
     uint64_t recv_ns, pkt_ns, tun_read_ns;
+    uint64_t splice_bytes[2], raw_bytes[2];
     /* Retransmissions. Read them next to the loss: zero should mean the client got everything
      * the first time. */
     uint64_t rtx_sends, rtx_bytes;
@@ -847,6 +871,10 @@ static void stats_dump(uint64_t window_ns) {
             100.0 * (double)g_st.recv_ns / (double)window_ns,
             100.0 * (double)g_st.pkt_ns / (double)window_ns,
             100.0 * (double)g_st.tun_read_ns / (double)window_ns);
+    if (g_st.raw_bytes[0] || g_st.raw_bytes[1])
+        fprintf(stderr, "tunvless[debug] vision-splice[%d]: tx %llu/%llu bytes, rx %llu/%llu bytes (spliced/relayed)\n",
+                g_worker, (unsigned long long)g_st.splice_bytes[0], (unsigned long long)g_st.raw_bytes[0],
+                (unsigned long long)g_st.splice_bytes[1], (unsigned long long)g_st.raw_bytes[1]);
     memset(&g_st, 0, sizeof(g_st));
     g_st.win_min = 0xFFFFFFFFu;
     g_st.mss_min = 0xFFFF;
@@ -1601,8 +1629,22 @@ static void ib_udp_forget(const struct conn *c) {
         if (a->dst_conn[k] == c - g_conns) a->dst_conn[k] = -1;
 }
 
+static struct raw_leg *conn_raw_leg(const struct conn *c, unsigned dir) {
+    return &g_ls->raw_legs[c - g_conns][dir == DIAL_RAW_RX];
+}
+
+static void conn_raw_close(struct conn *c) {
+    if (c->raw & DIAL_RAW_TX) raw_leg_close(&g_raw_pool, conn_raw_leg(c, DIAL_RAW_TX));
+    if (c->raw & DIAL_RAW_RX) raw_leg_close(&g_raw_pool, conn_raw_leg(c, DIAL_RAW_RX));
+    c->raw &= RAW_CHECK;
+}
+
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
+    if (c->raw & RAW_ACTIVE) {
+        if (c->cfd >= 0) sock_linger(c->fd, 1);
+        conn_raw_close(c);
+    }
     if (c->ib_udp) ib_udp_forget(c);
     if (g_ls->up.c == c) g_ls->up.c = NULL;                 /* gathered bytes: never acknowledged */
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
@@ -2026,8 +2068,73 @@ static void sock_flush(struct conn *c) {
     }
 }
 
+static int conn_raw_pending(const struct conn *c, unsigned dir) {
+    return (c->raw & dir) && raw_pending(conn_raw_leg(c, dir));
+}
+
+static int conn_raw_ready(struct conn *c, unsigned dir) {
+    if (c->raw & dir) return 1;
+    if (!(c->raw & RAW_CHECK) || c->fd < 0 || c->mux ||
+        (dir == DIAL_RAW_TX ? c->early != NULL : c->rtx.len != 0))
+        return 0;
+    if (!(g_dl->ops->raw_ready(g_dl->ctx, SESS(c)) & dir)) return 0;
+    c->raw |= (uint8_t)dir;
+    if (dir == DIAL_RAW_TX && raw_fd_nonblock(c->fd) == 0) c->raw |= RAW_NODE_NB;
+    return 1;
+}
+
+static void conn_raw_fin(struct conn *c, unsigned dir) {
+    int fd = dir == DIAL_RAW_RX ? c->cfd : c->fd;
+    int rc;
+    do { rc = shutdown(fd, SHUT_WR); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        if (dir == DIAL_RAW_TX) conn_node_lost(c);
+        sock_cut(c);
+        return;
+    }
+    if (dir == DIAL_RAW_RX) c->raw |= RAW_RX_FIN;
+    else {
+        c->raw |= RAW_TX_FIN;
+        c->client_fin = c->fin_up = 1;
+    }
+    c->last = g_now_s;
+}
+
+static void conn_raw_drive(struct conn *c, unsigned dir, size_t budget) {
+    int rx = dir == DIAL_RAW_RX;
+    if (c->srv_closed || (rx ? c->raw & RAW_RX_FIN : c->client_fin)) return;
+    struct raw_moved moved;
+    int src = rx ? c->fd : c->cfd, dst = rx ? c->cfd : c->fd;
+    _Static_assert(UP_MAX >= RAW_COPY_CHUNK, "raw relay fallback scratch fits");
+    enum raw_result rc = raw_pump(&g_raw_pool, conn_raw_leg(c, dir), src, dst,
+                                 c->raw & RAW_NODE_NB ? -1 : c->fd, g_now_ns / 1000000,
+                                 budget, g_ls->sock, &moved);
+    if (moved.total) {
+        kb_add(c, rx ? moved.total : 0, rx ? 0 : moved.total);
+        c->last = g_now_s;
+        if (rx) g_rx_total += moved.total;
+        if (g_stats) {
+            g_st.raw_bytes[rx] += moved.total;
+            g_st.splice_bytes[rx] += moved.spliced;
+            if (rx) g_st.rec_bytes += moved.total;
+        }
+        if (g_stats) g_spliced[rx] += moved.spliced;
+        unsigned tick = rx ? RAW_RX_TRACED : RAW_TX_TRACED;
+        if (g_trace && moved.spliced && !(c->raw & tick)) {
+            TR("Vision splice %s payload: conn#%ld, %zu bytes\n", rx ? "rx" : "tx",
+               (long)(c - g_conns), moved.spliced);
+            c->raw |= (uint8_t)tick;
+        }
+    }
+    if (rc == RAW_EOF) conn_raw_fin(c, dir);
+    else if (rc != RAW_WAIT) {
+        if (rc == (rx ? RAW_READ_ERR : RAW_WRITE_ERR)) conn_node_lost(c);
+        sock_cut(c);
+    }
+}
+
 static int conn_can_take(struct conn *c) {
-    if (c->sock) return !c->rtx.len;
+    if (c->sock) return !c->rtx.len && !(c->raw & RAW_RX_FIN) && !conn_raw_pending(c, DIAL_RAW_RX);
     return c->is_udp || client_can_take_record(c);
 }
 
@@ -2824,9 +2931,17 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
     uint64_t drained_from = g_rx_total;
     c->rx_ready = 0;
     for (;;) {
+        if (conn_raw_ready(c, DIAL_RAW_RX)) {
+            conn_raw_drive(c, DIAL_RAW_RX, DRAIN_MAX_BYTES - (size_t)(g_rx_total - drained_from));
+            return;
+        }
         int pr = downstream_pump(c, tun);
         if (pr == PUMP_REDIAL) return;
         if (pr != 0) {
+            if (pr == READ_CLOSED && (c->raw & DIAL_RAW_TX)) {
+                conn_raw_fin(c, DIAL_RAW_RX);
+                return;
+            }
             /* The server closed. Do NOT close the connection until the client acknowledges
              * everything: unacknowledged data in the ring must still be resent, and closing would
              * destroy the ring. The FIN goes from the common pass. */
@@ -2863,6 +2978,10 @@ static int sock_read(struct conn *c, const struct tun_dev *tun) {
     unsigned char *buf = g_ls->sock;
     size_t total = 0;
     while (!c->early && !c->client_fin && !c->srv_closed && total < DRAIN_MAX_BYTES) {
+        if (conn_raw_ready(c, DIAL_RAW_TX)) {
+            conn_raw_drive(c, DIAL_RAW_TX, DRAIN_MAX_BYTES - total);
+            return 0;
+        }
         size_t cap = EARLY_CAP - c->early_n;
         if (cap > UP_MAX) cap = UP_MAX;
         long room = conn_room(c);
@@ -3048,6 +3167,10 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         (now - c->rtx_at) / 1000000 >= c->rto_ms)
         rtx_resend(c, tun, "timeout");
 
+    if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !c->fm_wait &&
+        !(c->raw & RAW_TX_FIN) && (conn_raw_ready(c, DIAL_RAW_TX) || (c->raw & DIAL_RAW_RX)))
+        conn_raw_fin(c, DIAL_RAW_TX);
+
     /* A cut link, or a node that is no longer active: RST to the client at once, without waiting
      * for ACKs — nothing comes after a cut anyway (for UDP, just a close). */
     if (c->srv_closed && c->aborted) {
@@ -3065,7 +3188,14 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         return 1;
     }
 
-    if (c->client_fin && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp && g_dl->ops->finish) {
+    if ((c->raw & RAW_ACTIVE) && !c->srv_closed) {
+        if ((c->raw & (RAW_RX_FIN | RAW_TX_FIN)) == (RAW_RX_FIN | RAW_TX_FIN)) {
+            sock_soft_close(c->cfd);
+            c->cfd = -1;
+            conn_drop(c);
+            return 1;
+        }
+    } else if (c->client_fin && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp && g_dl->ops->finish) {
         int fr = g_dl->ops->finish(g_dl->ctx, SESS(c));
         if (fr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -3080,7 +3210,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     /* The client closed its half and went silent, and the server does not close its own (it
      * cannot know about the client's FIN): nothing more to wait for, close the same way as after
      * the server. */
-    if (c->client_fin && !c->srv_closed && (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
+    if (!(c->raw & RAW_ACTIVE) && c->client_fin && !c->srv_closed &&
+        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
@@ -3650,6 +3781,7 @@ static void stop_reset(const struct tun_dev *tun, int own) {
     for (int li = 0; li < g_live_n; li++) {
         const struct conn *c = &g_conns[g_live[li]];
         if (c->sock) {
+            if ((c->raw & RAW_ACTIVE) && c->fd >= 0) sock_linger(c->fd, 1);
             sock_linger(c->cfd, !c->srv_closed || c->rtx.len);
         } else if (!c->is_udp) {
             conn_rst(c, tun);
@@ -3707,6 +3839,7 @@ static void fd_limits_init(void) {
         return;
     }
     rlim_t need = fd_need(g_loops);
+    if (g_splice_enabled) need += 2 * RAW_PIPES * g_loops;
     if (rl.rlim_cur < need) {
         struct rlimit up = { need, rl.rlim_max > need ? rl.rlim_max : need };
         struct rlimit top = { rl.rlim_max, rl.rlim_max };
@@ -3715,6 +3848,11 @@ static void fd_limits_init(void) {
     }
     g_conn_cap = conn_cap_for(rl.rlim_cur, g_loops);
     g_park_room = park_room_for(rl.rlim_cur, g_conn_cap, g_loops);
+    if (g_splice_enabled && g_park_room > PARK_MIN) {
+        unsigned spare = (unsigned)(g_park_room - PARK_MIN) / (2 * g_loops);
+        g_splice_pipes = spare < RAW_PIPES ? spare : RAW_PIPES;
+        g_park_room -= (int)(2 * g_loops * g_splice_pipes);
+    }
     if (g_conn_cap < MAX_CONNS)
         fprintf(stderr, LOG_W "the open file limit is %lu, below the %lu needed: %d connection slots per "
                         "thread instead of %d\n", (unsigned long)rl.rlim_cur, (unsigned long)need, g_conn_cap,
@@ -3738,6 +3876,7 @@ static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t
     memset(c, 0, sizeof(*c));
     c->used = 1;
     c->sock = 1;
+    if (g_splice_pipes && g_dl->ops->raw_ready) c->raw = RAW_CHECK;
     c->cfd = fd;
     c->fd = -1;
     c->hnext = -1;
@@ -3932,24 +4071,39 @@ static void ctl_pass(struct loop *L) {
     }
 }
 
+static unsigned conn_events(unsigned arm) {
+    if (arm == ARM_ERR) return EPOLLET;
+    return (arm & ARM_IN ? EPOLLIN : 0u) | (arm & ARM_OUT ? EPOLLOUT : 0u);
+}
+
 static void sock_set(struct loop *L, struct conn *c, unsigned arm) {
     if (arm == c->carmed) return;
-    struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) | (arm & ARM_OUT ? EPOLLOUT : 0u),
+    struct epoll_event e = { .events = conn_events(arm),
                              .data = { .u32 = CFD_BASE + (uint32_t)(c - g_conns) } };
     int op = !c->carmed ? EPOLL_CTL_ADD : !arm ? EPOLL_CTL_DEL : EPOLL_CTL_MOD;
     if (epoll_ctl(L->ep, op, c->cfd, &e) == 0 || !arm) c->carmed = (uint8_t)arm;
 }
 
 static void sock_arm(struct loop *L, struct conn *c) {
-    long room = conn_room(c);
-    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 ? ARM_IN : 0u) |
-                   (c->rtx.len ? ARM_OUT : 0u);
+    long room = c->raw & DIAL_RAW_TX ? -1 : conn_room(c);
+    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 &&
+                    !conn_raw_pending(c, DIAL_RAW_TX) ? ARM_IN : 0u) |
+                   (c->rtx.len || conn_raw_pending(c, DIAL_RAW_RX) ? ARM_OUT : 0u);
+    if (!arm && !c->srv_closed && (c->raw & RAW_ACTIVE)) arm = ARM_ERR;
     sock_set(L, c, arm);
 }
 
 static void sock_event(struct conn *c, uint32_t events, const struct tun_dev *tun) {
-    if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && c->rtx.len) sock_flush(c);
-    if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) && (c->carmed & ARM_IN)) sock_read(c, tun);
+    if ((c->raw & RAW_ACTIVE) && (events & EPOLLERR)) {
+        sock_cut(c);
+        return;
+    }
+    if (events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
+        if (c->rtx.len) sock_flush(c);
+        if (conn_raw_pending(c, DIAL_RAW_RX)) conn_raw_drive(c, DIAL_RAW_RX, DRAIN_MAX_BYTES);
+    }
+    if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) && (c->carmed & ARM_IN) &&
+        !conn_raw_pending(c, DIAL_RAW_TX)) sock_read(c, tun);
 }
 
 static __thread struct loop *g_loop;
@@ -3964,6 +4118,7 @@ static int mux_watch(unsigned idx, int fd, unsigned ev) {
 }
 
 static int conn_redial(struct conn *c) {
+    if (c->raw & RAW_ACTIVE) conn_raw_close(c);
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
     c->fd = -1;
@@ -4073,6 +4228,7 @@ static void loop_close(struct loop *L) {
         g_loop = NULL;
         g_mux_tun = NULL;
     }
+    raw_pool_close(&g_raw_pool);
     if (L->stop_in) __atomic_sub_fetch(&g_stop_loops, 1, __ATOMIC_ACQ_REL);
     if (L->efd >= 0) close(L->efd);
     g_conn_efd = -1;
@@ -4166,10 +4322,11 @@ static int loop_turn(struct loop *L, int max_ms) {
          * its header, emit_to_client), there is nothing to wait for: a level-triggered
          * EPOLLOUT on a writable descriptor would wake the loop on every turn for nothing. */
         if (c->ack_hold && !c->ack_due) c->ack_hold = 0;
-        unsigned arm = (want ? ARM_IN : 0u) | (c->ack_hold || c->fm_wait == 2 ? ARM_OUT : 0u);
+        unsigned arm = (want ? ARM_IN : 0u) |
+                       (c->ack_hold || c->fm_wait == 2 || conn_raw_pending(c, DIAL_RAW_TX) ? ARM_OUT : 0u);
+        if (!arm && !c->srv_closed && (c->raw & RAW_ACTIVE)) arm = ARM_ERR;
         if (!c->mux && c->fd >= 0 && arm != c->armed) {
-            struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) |
-                                               (arm & ARM_OUT ? EPOLLOUT : 0u),
+            struct epoll_event e = { .events = conn_events(arm),
                                      .data = { .u32 = (uint32_t)(c - g_conns) } };
             int op = !c->armed ? EPOLL_CTL_ADD : !arm ? EPOLL_CTL_DEL : EPOLL_CTL_MOD;
             if (epoll_ctl(L->ep, op, c->fd, &e) == 0 || !arm)
@@ -4178,7 +4335,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (c->sock) sock_arm(L, c);
         /* Data is already here and the kernel will not report it: process it without
          * waiting. A send or a room query may have read it off the socket too. */
-        if (want && !c->rx_ready && g_dl->ops->has_data(SESS(c))) c->rx_ready = 1;
+        if (want && !c->rx_ready && !(c->raw & DIAL_RAW_RX) && g_dl->ops->has_data(SESS(c))) c->rx_ready = 1;
         if (want && c->rx_ready) forced++;
 
         if (c->rtx.len && c->rtx_at) {
@@ -4259,6 +4416,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         else if (L->evs[i].data.u32 == IBW_TOKEN) ibw = 1;
     }
     if (stop && L->stop_in) {
+        splice_report();
         stop_reset(tun, L->own);
         if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
         epoll_ctl(L->ep, EPOLL_CTL_DEL, g_stop_efd, NULL);
@@ -4332,8 +4490,16 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (!c->used || c->pending || c->born_turn == g_turn) continue;
         /* The queue to the node has room: the held ACK can go (flush_acks below rechecks
          * readiness itself). Writability alone means nothing to read, so skip the read. */
-        if (L->evs[i].events & EPOLLOUT) out_woke = 1;
-        if (!(L->evs[i].events & ~(uint32_t)EPOLLOUT)) continue;
+        uint32_t events = L->evs[i].events;
+        if ((c->raw & RAW_ACTIVE) && (events & EPOLLERR)) {
+            conn_node_lost(c);
+            sock_cut(c);
+            continue;
+        }
+        if (events & EPOLLOUT) out_woke = 1;
+        if ((events & (EPOLLOUT | EPOLLHUP)) && conn_raw_pending(c, DIAL_RAW_TX))
+            conn_raw_drive(c, DIAL_RAW_TX, DRAIN_MAX_BYTES);
+        if (!(events & ~(uint32_t)EPOLLOUT)) continue;
         /* Data already read is handled by the second pass below; skipped here so that one
          * connection does not get a double share per turn at the expense of the others. */
         if (c->rx_ready) continue;
@@ -4408,6 +4574,7 @@ static int loop_turn(struct loop *L, int max_ms) {
 
 static void worker_init(int id) {
     g_worker = id;
+    g_raw_pool.limit = g_splice_pipes;
     g_st.win_min = 0xFFFFFFFFu;
     g_st.mss_min = 0xFFFF;
     g_ip_id = (uint16_t)(id * (65536 / MAX_WORKERS));
@@ -4456,6 +4623,8 @@ static void *worker_loop(void *arg) {
         while (g_live_n) conn_drop(&g_conns[g_live[0]]);
         mux_pass(MUXP_EXIT);
         conn_table_free();
+    } else {
+        for (int li = 0; li < g_live_n; li++) conn_raw_close(&g_conns[g_live[li]]);
     }
     loop_close(L);
     close(tun_fd);
@@ -4507,6 +4676,8 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     const char *dev = tc->dev;
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     g_stats = getenv("STEER_TUN_STATS") != NULL;
+    g_splice_enabled = splice_wanted(getenv("STEER_VISION_SPLICE"), tc->tcp_port);
+    g_splice_pipes = 0;
 
     /* Read HERE, before the threads start: after that the field is only read, and getenv does
      * not belong on the packet path. Zero disables the pool: every SYN pays for a handshake (the
@@ -4542,6 +4713,9 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     ifcfg_bring_up(dev, tc->addr, tc->prefix);
     fd_limits_init();
     if (tc->tcp_port) lst_open(tc->tcp_port);
+    if (g_splice_enabled && g_tcp_port)
+        fprintf(stderr, LOG_I "Vision splice on, up to %u pipes per loop\n",
+                g_splice_pipes);
 
     /* The device is up and has its address: the caller adds its routes into it now (tunvless:
      * --route), before the loop threads start — first the device, then the routes into it. */

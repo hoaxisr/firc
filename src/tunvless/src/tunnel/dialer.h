@@ -54,6 +54,8 @@
 #define SEND_REDIAL_TAKEN 5
 #define READ_CLOSED (-34)
 
+enum dialer_raw { DIAL_RAW_TX = 1, DIAL_RAW_RX = 2 };
+
 enum dialer_cap {
     /* The link to the node can be set up BEFORE the destination is known: VLESS sends the address
      * in the request header with the first data, and until then the link belongs to nobody. Only
@@ -171,6 +173,7 @@ struct dialer_ops {
     int  (*fd)(const void *sess);
     /* Whether the session holds data already read, which epoll will not report. */
     int  (*has_data)(const void *sess);
+    unsigned (*raw_ready)(const void *ctx, const void *sess);
 
     /* ---- the client's flow ---- */
     /* A new client connection: set up the protocol state for the flow. Non-zero: no flow to this

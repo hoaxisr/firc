@@ -119,6 +119,19 @@ static int vl_has_data(const void *sess) {
     return transport_has_data(&s->t);
 }
 
+static unsigned vl_raw_ready(const void *ctx, const void *sess) {
+    const struct vless_node *node = ctx;
+    const struct vl_sess *s = sess;
+    const struct transport *t = &s->t;
+    if (!node->flow[0] || strcmp(node->security, "reality") || !s->header_sent ||
+        t->fr != &tr_tcp || t->enc || t->link.fd < 0 || !t->link.tls.ready || t->link.tls.fm)
+        return 0;
+    unsigned ready = t->link.tx_direct ? DIAL_RAW_TX : 0;
+    if (s->established && s->vis.recv_direct && t->link.rx_direct && !transport_has_data(t))
+        ready |= DIAL_RAW_RX;
+    return ready;
+}
+
 /* ---- flow ------------------------------------------------------------------------------ */
 
 /* The node's id does not parse, and the connection is closed. Say why: from outside a silent
@@ -768,6 +781,7 @@ const struct dialer_ops vless_dialer = {
     .clear = vl_clear,
     .fd = vl_fd,
     .has_data = vl_has_data,
+    .raw_ready = vl_raw_ready,
     .flow_open = vl_flow_open,
     .send = vl_send,
     .room = vl_room,
