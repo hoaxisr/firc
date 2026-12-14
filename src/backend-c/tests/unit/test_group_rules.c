@@ -1627,7 +1627,7 @@ static bool print_is(firc_nf_print_t got, const firc_nf_prefix_t *want, size_t n
 TEST a_link_prints_its_bare_prefixes_when_it_takes_them(void)
 {
     const firc_ipv4_subnet_t v4[] = {
-        {.addr = {10, 2, 0, 0}, .cidr = 16}, {.addr = {10, 1, 0, 0}, .cidr = 16}, {.addr = {10, 2, 0, 0}, .cidr = 16},
+        {.addr = {10, 2, 0, 3}, .cidr = 16}, {.addr = {10, 1, 0, 0}, .cidr = 16}, {.addr = {10, 2, 0, 0}, .cidr = 16},
         {.addr = {10, 9, 0, 0}, .cidr = 16, .proto = 6, .ports = "443"}, {.addr = {0, 0, 0, 0}, .cidr = 0},
     };
     const firc_ipv6_subnet_t v6[] = {{.addr = {0x20, 0x01, 0x0d, 0xb8}, .cidr = 32}};
@@ -1643,6 +1643,44 @@ TEST a_link_prints_its_bare_prefixes_when_it_takes_them(void)
     ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, &v4[1], 1, NULL, 0, NULL));
     ASSERT(print_is(firc_ipset_to_link_bare_print(l, 4), want4, 1));
     ASSERT_EQ_FMT((size_t)0, firc_ipset_to_link_bare_print(l, 6).n, "%zu");
+    firc_ipset_to_link_free(l);
+    PASS();
+}
+
+TEST taking_subnets_consumes_only_a_changed_set(void)
+{
+    firc_ipset_to_link_t *l = bare_link(NULL, 0, NULL, 0);
+    ASSERT(l != NULL);
+    firc_ipv4_subnet_t *v4 = calloc(3, sizeof(*v4));
+    firc_ipv6_subnet_t *v6 = calloc(1, sizeof(*v6));
+    ASSERT(v4 != NULL && v6 != NULL);
+    v4[0] = (firc_ipv4_subnet_t){.addr = {10, 0, 0, 1}, .cidr = 32};
+    v4[1] = v4[0];
+    v4[2] = (firc_ipv4_subnet_t){.addr = {10, 0, 0, 2}, .cidr = 32, .proto = 6, .ports = "443"};
+    v6[0] = (firc_ipv6_subnet_t){.addr = {0x20, 1, 0x0d, 0xb8}, .cidr = 32};
+
+    firc_ipv4_subnet_t *equal4 = malloc(3 * sizeof(*equal4));
+    firc_ipv6_subnet_t *equal6 = malloc(sizeof(*equal6));
+    ASSERT(equal4 != NULL && equal6 != NULL);
+    memcpy(equal4, v4, 3 * sizeof(*v4));
+    *equal6 = *v6;
+
+    bool changed = false;
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_subnets(l, &v4, 3, &v6, 1, &changed));
+    ASSERT(changed && v4 == NULL && v6 == NULL);
+    const firc_nf_prefix_t want4[] = {{.family = 4, .cidr = 32, .addr = {10, 0, 0, 1}}};
+    const firc_nf_prefix_t want6[] = {{.family = 6, .cidr = 32, .addr = {0x20, 1, 0x0d, 0xb8}}};
+    ASSERT(print_is(firc_ipset_to_link_bare_print(l, 4), want4, 1));
+    ASSERT(print_is(firc_ipset_to_link_bare_print(l, 6), want6, 1));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_subnets(l, &equal4, 3, &equal6, 1, &changed));
+    ASSERT(!changed && equal4 != NULL && equal6 != NULL);
+    free(equal4);
+    free(equal6);
+
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_subnets(l, &v4, 0, &v6, 0, &changed));
+    ASSERT(changed);
+    ASSERT(print_is(firc_ipset_to_link_bare_print(l, 4), NULL, 0));
+    ASSERT(print_is(firc_ipset_to_link_bare_print(l, 6), NULL, 0));
     firc_ipset_to_link_free(l);
     PASS();
 }
@@ -1693,6 +1731,7 @@ int main(int argc, char **argv)
     RUN_TEST(bare_is_no_protocol_and_a_length);
     RUN_TEST(bare_lists_are_sorted_unique_and_per_family);
     RUN_TEST(a_link_prints_its_bare_prefixes_when_it_takes_them);
+    RUN_TEST(taking_subnets_consumes_only_a_changed_set);
     RUN_TEST(a_print_is_the_same_for_the_same_set_in_any_input_order);
     RUN_TEST(a_print_of_v6_prefixes_hashes_all_sixteen_bytes);
     RUN_TEST(a_print_differs_for_one_swapped_prefix_of_equal_count);

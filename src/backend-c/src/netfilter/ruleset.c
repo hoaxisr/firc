@@ -376,7 +376,7 @@ static firc_err_t subnets_apply(firc_ruleset_t *rs, bool *changed) {
     subnets_t s;
     firc_err_t err = subnets_collect(rs->group, &s);
     if (err == FIRC_OK) {
-        err = firc_ipset_to_link_set_subnets(rs->ipset_to_link, s.v4, s.n4, s.v6, s.n6, changed);
+        err = firc_ipset_to_link_take_subnets(rs->ipset_to_link, &s.v4, s.n4, &s.v6, s.n6, changed);
     }
     subnets_free(&s);
     return err;
