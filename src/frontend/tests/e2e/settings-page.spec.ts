@@ -2,6 +2,44 @@ import { expect, test, type Locator } from "@playwright/test";
 
 import { answer, CLASSES, openSettings } from "./pages/settings";
 
+test("forced DNS controls follow the daemon's supported settings", async ({ page }) => {
+  await openSettings(page, (r) => r.fulfill({ json: answer() }));
+  await expect(
+    page.getByRole("switch", { name: "Force external DNS interception", exact: true }),
+  ).toHaveCount(0);
+});
+
+test("forced DNS is opt-in and its exclusions count as restart changes", async ({ page }) => {
+  await openSettings(page, (r) =>
+    r.fulfill({
+      json: answer(
+        {
+          "app.dnsProxy.forceRemap53": false,
+          "app.dnsProxy.forceRemap53Exclude": [],
+        },
+        [],
+        {
+          ...CLASSES,
+          "app.dnsProxy.forceRemap53": "restart",
+          "app.dnsProxy.forceRemap53Exclude": "restart",
+        },
+      ),
+    }),
+  );
+  const capture = page.getByRole("switch", {
+    name: "Force external DNS interception",
+    exact: true,
+  });
+  await expect(capture).toHaveAttribute("aria-checked", "false");
+  await capture.click();
+  await expect(page.getByTestId("settings-counter")).toHaveText("1 setting changed");
+  const exclusions = page.getByRole("textbox", { name: "DNS destination exceptions", exact: true });
+  await exclusions.fill("10.20.0.53/32\nfd00:1234::/48");
+  await exclusions.blur();
+  await expect(page.getByTestId("settings-counter")).toHaveText("2 settings changed");
+  await expect(exclusions).toHaveClass(/changed-restart/);
+});
+
 // Catches rows under the wrong heading, an uncounted change, or a restart setting not marked waiting.
 test("the saved values show, with nothing counted as changed", async ({ page }) => {
   await openSettings(page, (r) => r.fulfill({ json: answer() }));

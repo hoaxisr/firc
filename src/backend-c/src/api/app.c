@@ -3720,7 +3720,7 @@ void firc_app_refresh_remap(firc_app_t *app, const char *iface) {
     const firc_app_config_t *running = firc_app_running_settings(app);
     bool listed = iface == NULL;
     for (size_t i = 0; !listed && i < running->n_link; i++) { listed = strcmp(running->link[i], iface) == 0; }
-    if (!listed) { return; }
+    if (!listed && !running->dns_proxy.force_remap53) { return; }
 
     firc_remap_addr_t *addrs = NULL;
     size_t n = 0;
@@ -3733,6 +3733,11 @@ void firc_app_refresh_remap(firc_app_t *app, const char *iface) {
         FIRC_WARN("port 53 redirect keeps its old addresses: %s", firc_err_str(err));
     } else if (!same) {
         set_remap_addrs(app, addrs, n);
+    } else if (running->dns_proxy.force_remap53) {
+        /* Capture also depends on netmasks and other router addresses, not just link IPs. */
+        app_nf_enter(app);
+        app_request_more_locked(app);
+        app_nf_leave(app);
     }
     free(addrs);
 }

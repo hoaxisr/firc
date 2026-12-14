@@ -67,6 +67,13 @@ rm -rf "$T"
 
 ## Frontend
 
+Packet-level forced DNS interception can be checked independently with
+`sh src/backend-c/tests/e2e/force_dns.sh` from the repository root. It uses
+disposable user, mount and network namespaces: no host/router firewall rules
+are changed. It needs Python 3, dig, iproute2 and legacy iptables (IPv4/IPv6).
+It covers public resolvers over UDP/TCP, exceptions, router-originated DNS,
+rule recovery and clean-stop rollback. It does not emulate NDMS or AWG peers.
+
 The WebUI is Svelte 5 + TypeScript in `src/frontend/`. It needs Node.js
 and npm; the mock backend and the unit tests also need Deno.
 

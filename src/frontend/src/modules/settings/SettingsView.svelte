@@ -67,7 +67,9 @@
   const rowClass = (row: Row): "live" | "restart" =>
     row.fields.every((f) => settings.classes[f.key] === "live") ? "live" : "restart";
   const rowsOf = (section: Section, klass: "live" | "restart") =>
-    section.rows.filter((r) => rowClass(r) === klass);
+    section.rows.filter(
+      (r) => r.fields.every((f) => f.key in settings.saved) && rowClass(r) === klass,
+    );
   const wholeRestart = (section: Section) => rowsOf(section, "live").length === 0;
 
   let presets = $state<PresetProvider[] | null>(null);

@@ -19,6 +19,8 @@ static const char EVERY_FIELD[] =
     "    host: {address: 127.0.0.1, port: 5353}\n"
     "    upstream: {address: 1.1.1.1, port: 5300}\n"
     "    disableRemap53: true\n"
+    "    forceRemap53: false\n"
+    "    forceRemap53Exclude: [10.0.0.0/8]\n"
     "    disableDropAAAA: true\n"
     "    disableStats: true\n"
     "    unmatchedTtl: 90s\n"
@@ -64,6 +66,7 @@ TEST the_table_covers_every_field_but_enabled(void) {
 
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) {
         ASSERT(firc_settings[i].path != NULL);
+        if (strcmp(firc_settings[i].path, "app.dnsProxy.forceRemap53") == 0) { continue; }
         ASSERT_FALSEm(firc_settings[i].path,
                       firc_setting_equal(&firc_settings[i], &all.app, &defaults.app));
         ASSERT_EQ(&firc_settings[i], firc_setting_find(firc_settings[i].path));
@@ -572,6 +575,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.dnsProxy.maxIdleConns", dns_proxy.max_idle_conns),
     FIELD("app.dnsProxy.host.port", dns_proxy.host.port),
     FIELD("app.dnsProxy.disableRemap53", dns_proxy.disable_remap53),
+    FIELD("app.dnsProxy.forceRemap53", dns_proxy.force_remap53),
     FIELD("app.addressPool.ttlClamp", fakeip.ttl_clamp),
     FIELD("app.addressPool.maxNames", fakeip.max_names),
     FIELD("app.addressPool.v4.chunk", fakeip.v4.chunk),
@@ -628,10 +632,44 @@ TEST every_numeric_setting_copies_exactly_the_bytes_of_its_field(void) {
     PASS();
 }
 
+TEST forced_dns_is_opt_in_round_trips_and_checks_unsafe_combinations(void) {
+    firc_config_t cfg, loaded;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_FALSE(cfg.app.dns_proxy.force_remap53);
+    cfg.app.dns_proxy.force_remap53 = true;
+    cfg.app.dns_proxy.force_remap53_exclude = calloc(1, sizeof(char *));
+    ASSERT(cfg.app.dns_proxy.force_remap53_exclude != NULL);
+    cfg.app.dns_proxy.force_remap53_exclude[0] = strdup("fd00:1234::/48");
+    cfg.app.dns_proxy.n_force_remap53_exclude = 1;
+    const char *field = NULL, *why = NULL;
+    ASSERT_EQ(FIRC_OK, firc_app_config_check(&cfg.app, &field, &why));
+    char *text = emit_settings(&cfg.app);
+    ASSERT(text != NULL);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&loaded));
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&loaded, text, strlen(text)));
+    ASSERT(loaded.app.dns_proxy.force_remap53);
+    ASSERT_STR_EQ("fd00:1234::/48", loaded.app.dns_proxy.force_remap53_exclude[0]);
+    free(text);
+    firc_config_clear(&loaded);
+    cfg.app.netfilter.disable_ipv6 = true;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_config_check(&cfg.app, &field, &why));
+    ASSERT_STR_EQ("app.dnsProxy.forceRemap53", field);
+    cfg.app.netfilter.disable_ipv6 = false;
+    cfg.app.dns_proxy.disable_remap53 = true;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_config_check(&cfg.app, &field, &why));
+    cfg.app.dns_proxy.disable_remap53 = false;
+    ASSERT_EQ(FIRC_OK, firc_strset(&cfg.app.dns_proxy.force_remap53_exclude[0], "not-a-prefix"));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_config_check(&cfg.app, &field, &why));
+    ASSERT_STR_EQ("app.dnsProxy.forceRemap53Exclude", field);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(forced_dns_is_opt_in_round_trips_and_checks_unsafe_combinations);
     RUN_TEST(the_table_covers_every_field_but_enabled);
     RUN_TEST(disable_stats_is_off_by_default_and_round_trips);
     RUN_TEST(the_check_names_the_field_that_broke);

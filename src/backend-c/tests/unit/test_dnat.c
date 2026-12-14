@@ -1,6 +1,7 @@
 #include "greatest.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -749,11 +750,68 @@ TEST the_v6_table_gets_v6_range_rules(void) {
     PASS();
 }
 
+/* Catches an external query bypassing the proxy, capture escaping the selected ingress,
+ * an OUTPUT hook looping the daemon's upstream, and IPv6 being forgotten. */
+TEST forced_dns_captures_both_families_without_touching_output(void) {
+    firc_app_config_t app;
+    ASSERT_EQ(FIRC_OK, firc_app_config_init_defaults(&app));
+    for (size_t i = 0; i < app.n_link; i++) { free(app.link[i]); }
+    free(app.link);
+    app.link = calloc(1, sizeof(*app.link));
+    ASSERT(app.link != NULL);
+    app.link[0] = strdup("lo");
+    app.n_link = 1;
+    app.dns_proxy.force_remap53 = true;
+    app.dns_proxy.force_remap53_exclude = calloc(1, sizeof(char *));
+    ASSERT(app.dns_proxy.force_remap53_exclude != NULL);
+    app.dns_proxy.force_remap53_exclude[0] = strdup("10.20.0.0/16");
+    app.dns_proxy.n_force_remap53_exclude = 1;
+
+    firc_fake_ipt_t *f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_fake_ipt_t *f6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+    firc_ipt_t *ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(f4), "FIRC_");
+    firc_ipt_t *ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(f6), "FIRC_");
+    firc_remap_addr_t a = {AF_INET, {192, 168, 1, 1}, 4};
+    firc_port_remap_t *p = firc_port_remap_new("FIRC_", 53, 3553, &a, 1, ipt4, ipt6);
+    ASSERT(p != NULL);
+    ASSERT_EQ(FIRC_OK, firc_port_remap_configure_capture(p, &app));
+    firc_app_config_clear(&app); /* the planner must own its settings */
+    ASSERT_EQ(FIRC_OK, firc_port_remap_enable(p));
+    static const char *tcp4[] = {"-i", "lo", "-p", "tcp", "-m", "tcp", "--dport", "53",
+                                "-j", "REDIRECT", "--to-ports", "3553"};
+    static const char *udp4[] = {"-i", "lo", "-p", "udp", "-m", "udp", "--dport", "53",
+                                "-j", "REDIRECT", "--to-ports", "3553"};
+    static const char *udp6[] = {"-i", "lo", "-p", "udp", "-m", "udp", "--dport", "53",
+                                "-j", "REDIRECT", "--to-ports", "3553"};
+    static const char *except[] = {"-d", "10.20.0.0/16", "-j", "RETURN"};
+    ASSERT(has_rule(f4, "nat", "FIRC_DNSOR", tcp4, 12));
+    ASSERT(has_rule(f4, "nat", "FIRC_DNSOR", udp4, 12));
+    ASSERT(has_rule(f6, "nat", "FIRC_DNSOR", udp6, 12));
+    ASSERT(has_rule(f4, "nat", "FIRC_DNSOR", except, 4));
+    ASSERT(rule_index(f4, "FIRC_DNSOR", except, 4) < rule_index(f4, "FIRC_DNSOR", udp4, 12));
+    ASSERT_EQ_FMT((size_t)0, rule_count(f4, "nat", "OUTPUT"), "%zu");
+    ASSERT_EQ_FMT((size_t)0, rule_count(f6, "nat", "OUTPUT"), "%zu");
+    static const char *drop[] = {"-i", "lo", "-p", "udp", "-m", "udp", "--dport", "53", "-j", "DROP"};
+    ASSERT(has_rule(f6, "filter", "FIRC_DNSOR", drop, 10));
+    ASSERT_EQ(FIRC_OK, firc_port_remap_prepare_iptables(p));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt4));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt6));
+    ASSERT(has_rule(f4, "nat", "FIRC_DNSOR", udp4, 12));
+    ASSERT_EQ(FIRC_OK, firc_port_remap_disable(p));
+    ASSERT_EQ_FMT((size_t)0, rule_count(f4, "nat", "PREROUTING"), "%zu");
+    ASSERT_EQ_FMT((size_t)0, rule_count(f6, "filter", "FORWARD"), "%zu");
+    firc_port_remap_free(p);
+    firc_ipt_free(ipt4);
+    firc_ipt_free(ipt6);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(forced_dns_captures_both_families_without_touching_output);
     RUN_TEST(a_resolved_mapping_becomes_one_host_rule);
     RUN_TEST(an_unresolved_mapping_contributes_no_rule);
     RUN_TEST(each_family_gets_only_its_own_rules);

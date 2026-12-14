@@ -112,8 +112,8 @@ static bool host_payload(firc_ipt_proto_t fam, const char *name, uint8_t rev, ui
         host32(p + 4);
         return true;
     }
-    bool v6_range = strcmp(name, "MASQUERADE") == 0 ? rev == 0 : rev == 1;
-    if (target && v6 && (strcmp(name, "DNAT") == 0 || strcmp(name, "SNAT") == 0 || strcmp(name, "MASQUERADE") == 0) && v6_range) {
+    bool v6_range = (strcmp(name, "MASQUERADE") == 0 || strcmp(name, "REDIRECT") == 0) ? rev == 0 : rev == 1;
+    if (target && v6 && (strcmp(name, "DNAT") == 0 || strcmp(name, "SNAT") == 0 || strcmp(name, "MASQUERADE") == 0 || strcmp(name, "REDIRECT") == 0) && v6_range) {
         if (room < sizeof(xt_nat_range_t)) { return false; }
         host32(p);
         return true;
@@ -565,6 +565,16 @@ static bool say_target(out_t *o, bool v6, const char *tname, uint8_t rev, const 
         if (c.mode != XT_CONNMARK_MODE_SAVE && c.mode != XT_CONNMARK_MODE_RESTORE) { return false; }
         say(o, " -j CONNMARK --%s-mark --nfmask 0x%x --ctmask 0x%x",
             c.mode == XT_CONNMARK_MODE_SAVE ? "save" : "restore", c.nfmask, c.ctmask);
+    } else if (v6 && strcmp(tname, "REDIRECT") == 0 && rev == 0) {
+        xt_nat_range_t r;
+        memcpy(&r, p, sizeof(r));
+        static const uint8_t none[16];
+        if (r.flags != XT_NAT_PROTO_SPECIFIED || memcmp(r.min_addr, none, 16) != 0 ||
+            memcmp(r.max_addr, none, 16) != 0) { return false; }
+        uint16_t lo = ntohs(r.min_proto), hi = ntohs(r.max_proto);
+        if (lo == 0 || lo > hi) { return false; }
+        say(o, " -j REDIRECT --to-ports %u", lo);
+        if (hi != lo) { say(o, "-%u", hi); }
     } else if (!v6 && strcmp(tname, "REDIRECT") == 0 && rev == 0) {
         xt_nat_ipv4_compat_t c;
         memcpy(&c, p, sizeof(c));

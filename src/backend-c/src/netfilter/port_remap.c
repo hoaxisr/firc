@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 
 #include "firc/log.h"
+#include "firc/settings.h"
+#include "firc/fakeip_addr.h"
 
 struct firc_port_remap {
     char *chain_name;
@@ -18,6 +20,7 @@ struct firc_port_remap {
     uint16_t from, to;
     firc_ipt_t *ipt4, *ipt6;
     bool enabled;
+    firc_app_config_t *capture;
 };
 
 firc_port_remap_t *firc_port_remap_new(const char *chain_prefix, uint16_t from, uint16_t to,
@@ -144,12 +147,124 @@ firc_err_t firc_port_remap_collect(char *const *names, size_t n_names, bool warn
     return FIRC_OK;
 }
 
+firc_err_t firc_port_remap_configure_capture(firc_port_remap_t *p, const firc_app_config_t *cfg) {
+    if (p == NULL || p->enabled) { return FIRC_ERR_INVAL; }
+    firc_app_config_t *copy = NULL;
+    if (cfg->dns_proxy.force_remap53) {
+        const char *field = NULL, *why = NULL;
+        if (firc_app_config_check(cfg, &field, &why) != FIRC_OK) { return FIRC_ERR_INVAL; }
+        copy = calloc(1, sizeof(*copy));
+        if (copy == NULL) { return FIRC_ERR_NOMEM; }
+        firc_err_t err = firc_app_config_copy(copy, cfg);
+        if (err != FIRC_OK) { firc_app_config_clear(copy); free(copy); return err; }
+    }
+    if (p->capture != NULL) { firc_app_config_clear(p->capture); free(p->capture); }
+    p->capture = copy;
+    return FIRC_OK;
+}
+
 void firc_port_remap_free(firc_port_remap_t *p) {
     if (!p) { return; }
+    if (p->capture != NULL) { firc_app_config_clear(p->capture); free(p->capture); }
     free(p->chain_name);
     free(p->addrs);
     free(p);
 }
+
+static bool capture_link(const firc_app_config_t *cfg, const char *name) {
+    for (size_t i = 0; i < cfg->n_link; i++) {
+        if (strcmp(cfg->link[i], name) == 0) { return true; }
+    }
+    return false;
+}
+
+/* Local destinations bypass only the new capture, never the existing router remap above it. */
+static firc_err_t capture_skip(firc_port_remap_t *p, firc_ipt_t *ipt, const char *cidr) {
+    const char *args[] = {"-d", cidr, "-j", "RETURN"};
+    firc_err_t err = firc_ipt_append(ipt, "nat", p->chain_name, args, 4);
+    if (err == FIRC_OK) { err = firc_ipt_append(ipt, "filter", p->chain_name, args, 4); }
+    return err;
+}
+
+static unsigned mask_bits(const uint8_t *mask, size_t len) {
+    unsigned bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        for (unsigned b = 0; b < 8; b++) { bits += ((unsigned)mask[i] >> b) & 1u; }
+    }
+    return bits;
+}
+
+static firc_err_t build_capture(firc_port_remap_t *p, firc_ipt_t *ipt) {
+    bool v6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
+    int family = v6 ? AF_INET6 : AF_INET;
+    firc_err_t err = firc_ipt_register_chain_override(ipt, "filter", p->chain_name);
+    if (err != FIRC_OK) { return err; }
+    const char *special4[] = {"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"};
+    const char *special6[] = {"::/128", "::1/128", "fe80::/10", "ff00::/8"};
+    const char *const *special = v6 ? special6 : special4;
+    size_t n_special = v6 ? sizeof(special6) / sizeof(special6[0]) : sizeof(special4) / sizeof(special4[0]);
+    for (size_t i = 0; err == FIRC_OK && i < n_special; i++) { err = capture_skip(p, ipt, special[i]); }
+    for (size_t i = 0; err == FIRC_OK && i < p->capture->dns_proxy.n_force_remap53_exclude; i++) {
+        const char *text = p->capture->dns_proxy.force_remap53_exclude[i];
+        firc_ip_t ip = {{0}, 0};
+        uint8_t prefix = 0;
+        if (!firc_ip_parse_cidr(text, &ip, &prefix)) { return FIRC_ERR_INVAL; }
+        if (ip.len == (v6 ? 16 : 4)) { err = capture_skip(p, ipt, text); }
+    }
+    if (err != FIRC_OK) { return err; }
+
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0) { return firc_err_from_errno(errno); }
+    /* All addresses belonging to the router are local. Connected LAN prefixes are local too,
+     * including public LAN prefixes; routed internal networks can be added explicitly. */
+    for (const struct ifaddrs *a = ifap; err == FIRC_OK && a != NULL; a = a->ifa_next) {
+        firc_remap_addr_t addr, mask;
+        if (!remap_addr_of(a, &addr) || addr.family != family) { continue; }
+        char host[INET6_ADDRSTRLEN], cidr[INET6_ADDRSTRLEN + 12];
+        if (inet_ntop(family, addr.ip, host, sizeof(host)) == NULL) { err = FIRC_ERR_INVAL; break; }
+        err = capture_skip(p, ipt, host);
+        if (err != FIRC_OK || !capture_link(p->capture, a->ifa_name) || a->ifa_netmask == NULL) { continue; }
+        struct ifaddrs m = {.ifa_addr = a->ifa_netmask};
+        if (!remap_addr_of(&m, &mask) || mask.family != family) { continue; }
+        unsigned bits = mask_bits(mask.ip, mask.iplen);
+        if (bits == 0) { continue; } /* never turn a malformed mask into a global bypass */
+        snprintf(cidr, sizeof(cidr), "%s/%u", host, bits);
+        err = capture_skip(p, ipt, cidr);
+    }
+
+    char port[8];
+    snprintf(port, sizeof(port), "%u", p->from);
+    for (size_t i = 0; err == FIRC_OK && i < p->capture->n_link; i++) {
+        const char *iface = p->capture->link[i];
+        firc_remap_addr_t target;
+        bool found = false;
+        for (const struct ifaddrs *a = ifap; a != NULL; a = a->ifa_next) {
+            if (strcmp(a->ifa_name, iface) != 0 || !remap_addr_of(a, &target) || target.family != family) { continue; }
+            found = true;
+            break;
+        }
+        char to_port[8];
+        snprintf(to_port, sizeof(to_port), "%u", p->to);
+        const char *protos[] = {"tcp", "udp"};
+        for (size_t k = 0; err == FIRC_OK && k < 2; k++) {
+            if (found) {
+                const char *nat[] = {"-i", iface, "-p", protos[k], "--dport", port,
+                                     "-j", "REDIRECT", "--to-ports", to_port};
+                err = firc_ipt_append(ipt, "nat", p->chain_name, nat, 10);
+            }
+            /* A family without an address must not silently fall through to an external DNS.
+             * Also covers stale conntrack sessions that predate the NAT interception. */
+            const char *drop[] = {"-i", iface, "-p", protos[k], "--dport", port, "-j", "DROP"};
+            if (err == FIRC_OK) { err = firc_ipt_append(ipt, "filter", p->chain_name, drop, 8); }
+        }
+    }
+    freeifaddrs(ifap);
+    const char *jump[] = {"-j", p->chain_name};
+    if (err == FIRC_OK) { err = firc_ipt_register_chain_patch(ipt, "filter", "FORWARD"); }
+    if (err == FIRC_OK) { err = firc_ipt_insert(ipt, "filter", "FORWARD", 1, jump, 2); }
+    return err;
+}
+
 
 static firc_err_t build_rules(firc_port_remap_t *p, firc_ipt_t *ipt) {
     if (!ipt) { return FIRC_OK; }
@@ -183,6 +298,10 @@ static firc_err_t build_rules(firc_port_remap_t *p, firc_ipt_t *ipt) {
         if (err != FIRC_OK) { return err; }
     }
 
+    if (p->capture != NULL) {
+        err = build_capture(p, ipt);
+        if (err != FIRC_OK) { return err; }
+    }
     err = firc_ipt_register_chain_patch(ipt, "nat", "PREROUTING");
     if (err != FIRC_OK) { return err; }
     const char *pre_args[] = {"-j", p->chain_name};
@@ -209,13 +328,16 @@ firc_err_t firc_port_remap_prepare_iptables(firc_port_remap_t *p) {
 }
 
 static firc_err_t delete_rules(firc_port_remap_t *p, firc_ipt_t *ipt) {
-    (void)p;
     if (!ipt) { return FIRC_OK; }
     firc_err_t err = firc_ipt_register_chain_patch(ipt, "nat", "PREROUTING");
     if (err == FIRC_OK) { err = firc_ipt_register_chain_patch(ipt, "nat", "POSTROUTING"); }
     if (err != FIRC_OK) {
         firc_ipt_discard(ipt);
         return err;
+    }
+    if (p->capture != NULL) {
+        err = firc_ipt_register_chain_patch(ipt, "filter", "FORWARD");
+        if (err != FIRC_OK) { firc_ipt_discard(ipt); return err; }
     }
     return firc_ipt_commit(ipt);
 }

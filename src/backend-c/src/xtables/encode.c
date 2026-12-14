@@ -783,8 +783,8 @@ static bool open_target(want_t *w, const char *name) {
     } else if (strcmp(name, "NFLOG") == 0) {
         *t = (ext_t){.bit = FIRC_XT_EXT_NFLOG, .name = "NFLOG", .rev = 0, .size = sizeof(xt_nflog_info_t), .seen = 1};
     } else if (strcmp(name, "REDIRECT") == 0) {
-        if (w->v6) { return false; }
-        *t = (ext_t){.bit = FIRC_XT_EXT_REDIRECT, .name = "REDIRECT", .rev = 0, .size = sizeof(xt_nat_ipv4_compat_t)};
+        *t = (ext_t){.bit = FIRC_XT_EXT_REDIRECT, .name = "REDIRECT", .rev = 0,
+                     .size = w->v6 ? sizeof(xt_nat_range_t) : sizeof(xt_nat_ipv4_compat_t)};
     } else if (strcmp(name, "TCPMSS") == 0) {
         *t = (ext_t){.bit = FIRC_XT_EXT_TCPMSS, .name = "TCPMSS", .rev = 0, .size = sizeof(xt_tcpmss_info_t)};
     } else {
@@ -882,10 +882,20 @@ static int nflog_option(ext_t *t, const char *opt, char *const *a, size_t na) {
     return 1;
 }
 
-static int redirect_option(ext_t *t, const char *opt, char *const *a, size_t na) {
+static int redirect_option(const want_t *w, ext_t *t, const char *opt, char *const *a, size_t na) {
     if (strcmp(opt, "--to-ports") != 0 || na < 1 || t->seen != 0) { return BAD; }
     uint16_t lo = 0, hi = 0;
     if (!parse_ports(a[0], '-', &lo, &hi) || lo == 0) { return BAD; }
+    if (w->v6) {
+        xt_nat_range_t r;
+        memset(&r, 0, sizeof(r));
+        r.flags = XT_NAT_PROTO_SPECIFIED;
+        r.min_proto = htons(lo);
+        r.max_proto = htons(hi);
+        memcpy(t->p, &r, sizeof(r));
+        t->seen = 1;
+        return 1;
+    }
     xt_nat_ipv4_compat_t c;
     memset(&c, 0, sizeof(c));
     c.rangesize = 1;
@@ -923,7 +933,7 @@ static int target_option(want_t *w, const char *opt, char *const *a, size_t na) 
     case FIRC_XT_EXT_MARK_TARGET: return mark_target_option(&w->t, opt, a, na);
     case FIRC_XT_EXT_CONNMARK: return connmark_option(&w->t, opt, a, na);
     case FIRC_XT_EXT_NFLOG: return nflog_option(&w->t, opt, a, na);
-    case FIRC_XT_EXT_REDIRECT: return redirect_option(&w->t, opt, a, na);
+    case FIRC_XT_EXT_REDIRECT: return redirect_option(w, &w->t, opt, a, na);
     case FIRC_XT_EXT_TCPMSS: return tcpmss_option(&w->t, opt);
     default: return BAD;
     }

@@ -22,6 +22,7 @@
 #include "firc/listen.h"
 #include "firc/log.h"
 #include "firc/loop.h"
+#include "firc/settings.h"
 #include "firc/system.h"
 #include "firc/update.h"
 #include "firc/update_handoff.h"
@@ -241,7 +242,12 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/settings", NULL, &out));
     ASSERT(out != NULL);
     const cJSON *s = item(out, "settings"), *c = item(out, "classes");
-    ASSERT_EQ(41, cJSON_GetArraySize(s));
+    ASSERT_EQ(FIRC_SETTINGS_COUNT, cJSON_GetArraySize(s));
+    ASSERT(cJSON_IsFalse(item(s, "app.dnsProxy.forceRemap53")));
+    ASSERT(cJSON_IsArray(item(s, "app.dnsProxy.forceRemap53Exclude")));
+    ASSERT_EQ(0, cJSON_GetArraySize(item(s, "app.dnsProxy.forceRemap53Exclude")));
+    ASSERT_STR_EQ("restart", item(c, "app.dnsProxy.forceRemap53")->valuestring);
+    ASSERT_STR_EQ("restart", item(c, "app.dnsProxy.forceRemap53Exclude")->valuestring);
     ASSERT_EQ(NULL, item(s, "app.logLevel"));
     ASSERT_EQ(NULL, item(s, "app.showAllInterfaces"));
     ASSERT(cJSON_IsFalse(item(s, "app.update.check")));
