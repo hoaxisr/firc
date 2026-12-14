@@ -171,15 +171,15 @@ struct conn {
     uint32_t client_seq;      /* the next one expected from the client */
     /* ---- retransmission to the client ----
      *
-     * The ring starts exactly at client_ack and its length is exactly our_seq - client_ack:
-     * unacknowledged bytes live nowhere else, so the two cannot drift apart.
+     * For TUN TCP, the ring starts at client_ack. The first our_seq - client_ack bytes
+     * have been sent and are available for retransmission. Any remaining suffix waits
+     * for a client window update. Kernel TCP uses the ring as a socket write FIFO.
      *
      * Allocated on the first data, not on SYN (emit_to_client), and freed on close or after the
      * connection idles (conn_deadlines). A pointer rather than an array inside struct conn: the
      * hot record must stay small, and only connections that carry data hold a ring. */
     struct rtx rtx;
-    /* When the oldest unacknowledged byte was sent (or last resent). 0 — nothing is
-     * unacknowledged. */
+    /* Start of the retransmit or zero-window probe timer. Zero means no timer. */
     uint64_t rtx_at;
     uint32_t rto_ms;          /* current timeout, doubles with every resend */
     time_t last;
@@ -2755,55 +2755,43 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         }
         return;
     }
+    if (k.tcp_flags & TCP_RST) { conn_drop(c); return; }
     c->last = g_now_s;
-
-    /* Take the client's ACK and window from ANY of its packets, pure ACKs included: otherwise we
-     * do not know how much it has taken and keep pouring into the device. Pure ACKs are exactly
-     * what comes during a download. */
     size_t data_n = n - off;
 
     if (k.tcp_flags & TCP_ACK) {
-        if (!c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
-        /* Wraparound-safe comparison: the difference as signed. */
-        if ((int32_t)(k.ack - c->client_ack) > 0) {
-            /* Advance client_ack ONLY by what is acknowledged, and never past our_seq.
-             *
-             * The ring starts at client_ack. Only the prefix through our_seq is in flight. A client
-             * acknowledging bytes BEYOND what we sent (malicious or broken) would otherwise push
-             * client_ack past our_seq; then inflight = our_seq - client_ack wraps to a huge
-             * uint32, client_can_take_record is false forever and the connection hangs. So
-             * advance by exactly what rtx_drop released, and never past our_seq. */
-            uint32_t advance = k.ack - c->client_ack;
-            if ((int32_t)(k.ack - c->our_seq) > 0) advance = c->our_seq - c->client_ack;
-            advance = rtx_drop(&c->rtx, advance);   /* BEFORE moving client_ack: counts from it */
-            c->client_ack += advance;
-            c->dup_acks = 0;
-            c->fast_done = 0;
-            /* Start a fresh timeout for the remaining data, including any unsent tail. */
-            c->rtx_at = c->rtx.len ? g_now_ns : 0;
-            c->rto_ms = rto_floor();
-        } else if (k.ack == c->client_ack && c->our_seq != c->client_ack && !data_n && !c->fast_done &&
-                   k.window == c->client_win && !(k.tcp_flags & (TCP_SYN | TCP_FIN))) {
-            /* A duplicate ACK as RFC 5681 defines it: the same number, no data, NO WINDOW CHANGE,
-             * and unacknowledged data in flight.
-             *
-             * The window condition matters. While the client reads, its kernel sends window
-             * updates — the same ACK number, a bigger window — and counting them as duplicates
-             * would resend data in the middle of a healthy transfer. */
-            if (++c->dup_acks >= DUP_ACK_TRIGGER) {
+        uint32_t inflight = c->our_seq - c->client_ack;
+        int32_t advance = (int32_t)(k.ack - c->client_ack);
+        if (advance > 0 && (uint32_t)advance > inflight) {
+            /* ACK of unsent data. Respond with the actual sequence space. */
+            c->ack_due = 1;
+            return;
+        }
+        /* An old ACK or an old client segment cannot release a staged response.
+         * Its upload data can still overlap the next expected byte below. */
+        if (advance >= 0 && (int32_t)(k.seq - c->client_seq) >= 0) {
+            if (!c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
+            if (advance > 0) {
+                c->client_ack += rtx_drop(&c->rtx, (uint32_t)advance);
                 c->dup_acks = 0;
-                c->fast_done = 1;
-                rtx_resend(c, tun, "three duplicate ACKs");
+                c->fast_done = 0;
+                c->rtx_at = c->rtx.len ? g_now_ns : 0;
+                c->rto_ms = rto_floor();
+            } else if (inflight && !data_n && !c->fast_done && k.window == c->client_win &&
+                       !(k.tcp_flags & (TCP_SYN | TCP_FIN))) {
+                /* A window update is not a duplicate ACK. */
+                if (++c->dup_acks >= DUP_ACK_TRIGGER) {
+                    c->dup_acks = 0;
+                    c->fast_done = 1;
+                    rtx_resend(c, tun, "three duplicate ACKs");
+                }
+            }
+            c->client_win = k.window;
+            if (c->rtx.len > c->our_seq - c->client_ack && flush_client_tail(c, tun) != 0) {
+                conn_reset(c, tun);
+                return;
             }
         }
-        c->client_win = k.window;
-    }
-
-    if (k.tcp_flags & TCP_RST) { conn_drop(c); return; }
-    if ((k.tcp_flags & TCP_ACK) && c->rtx.len > c->our_seq - c->client_ack &&
-        flush_client_tail(c, tun) != 0) {
-        conn_reset(c, tun);
-        return;
     }
 
     /* A client FIN is a half-close, not the end of the connection. It is one more byte of the
