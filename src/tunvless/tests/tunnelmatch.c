@@ -2034,6 +2034,50 @@ static void t_small_download_window(void) {
     dev_drain(NULL);
 }
 
+static void t_small_window_ack_bounds(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) {
+        check(0, "small window ACK bounds: established fixture");
+        return;
+    }
+    cli_send(1001, 1002, TCP_ACK, 8, NULL, 0);
+    uint32_t first = UINT32_MAX - 3;
+    c->our_seq = c->client_ack = first;
+    c->rtx.head = c->rtx.cap - 4;
+    const unsigned char bytes[16] = { 0 };
+    check(emit_to_client(c, &g_tun, bytes, sizeof bytes) == 0 &&
+          c->our_seq == 4 && c->rtx.len == 16 && dev_drain(NULL) == 1,
+          "small window ACK bounds: both TCP sequence and ring wrap");
+    cli_send(1001, 5, TCP_ACK, 0, NULL, 0);
+    check(c->client_ack == first && c->our_seq == 4 && c->rtx.len == 16,
+          "small window ACK bounds: future ACK cannot retire the sent prefix");
+    dev_drain(NULL);
+    cli_send(1001, 4, TCP_ACK, 0, NULL, 0);
+    check(c->client_ack == 4 && c->our_seq == 4 && c->rtx.len == 8,
+          "small window ACK bounds: valid ACK across wrap retires the prefix");
+    cli_send(1001, first, TCP_ACK, 8, NULL, 0);
+    check(c->client_win == 0 && c->our_seq == 4 && c->rtx.len == 8 && dev_drain(NULL) == 0,
+          "small window ACK bounds: stale ACK cannot open the window");
+    cli_send(1000, 4, TCP_ACK, 8, NULL, 0);
+    check(c->client_win == 0 && c->our_seq == 4 && c->rtx.len == 8,
+          "small window ACK bounds: old sequence cannot open the window");
+    dev_drain(NULL);
+
+    cli_send(1001, 4, TCP_ACK | TCP_FIN, 0, NULL, 0);
+    check(c->client_fin && c->client_seq == 1002 && c->rtx.len == 8,
+          "small window ACK bounds: client FIN preserves the staged response");
+    flush_acks(&g_tun);
+    dev_drain(NULL);
+    cli_send(1002, 4, TCP_ACK, 8, NULL, 0);
+    struct flow_key payload = { 0 };
+    check(c->our_seq == 12 && dev_drain(&payload) == 1 && payload.seq == 4,
+          "small window ACK bounds: valid update drains the tail after FIN");
+    cli_send(1002, 12, TCP_ACK, 8, NULL, 0);
+    check(!c->rtx.len && c->client_ack == 12, "small window ACK bounds: final ACK retires the tail");
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
 static void t_window_scale(void) {
     uint32_t keep_wnd = g_rcv_wnd;
     uint8_t keep_shift = g_rcv_shift;
@@ -14740,6 +14784,7 @@ int main(int argc, char **argv) {
     t_out_of_order_dupack();
     t_window_scale();
     t_small_download_window();
+    t_small_window_ack_bounds();
     t_early_window();
     t_early_window_rows();
     t_release_last_sleep();
