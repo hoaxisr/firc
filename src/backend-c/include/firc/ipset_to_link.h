@@ -94,6 +94,10 @@ firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ip
                                           size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
                                           bool *changed);
 
+firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t **v4,
+                                           size_t n4, firc_ipv6_subnet_t **v6, size_t n6,
+                                           bool *changed);
+
 typedef struct firc_nf_prefix {
     uint8_t family;
     uint8_t cidr;

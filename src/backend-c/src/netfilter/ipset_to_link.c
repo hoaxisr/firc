@@ -377,44 +377,72 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
 static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
                           size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out);
 
+static firc_err_t bare_print4(const firc_ipv4_subnet_t *v4, size_t n4, firc_nf_print_t *out);
+
+static bool subnets_equal(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4, size_t n4,
+                          const firc_ipv6_subnet_t *v6, size_t n6) {
+    return n4 == l->n_sub4 && n6 == l->n_sub6 &&
+           (n4 == 0 || memcmp(v4, l->sub4, n4 * sizeof(*v4)) == 0) &&
+           (n6 == 0 || memcmp(v6, l->sub6, n6 * sizeof(*v6)) == 0);
+}
+
+static firc_err_t replace_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t *v4, size_t n4,
+                                  firc_ipv6_subnet_t *v6, size_t n6) {
+    firc_nf_print_t print4;
+    firc_err_t err = bare_print4(v4, n4, &print4);
+    if (err != FIRC_OK) { return err; }
+    firc_nf_prefixes_t bare6 = {0};
+    err = bare_of(NULL, 0, v6, n6, 6, &bare6);
+    if (err != FIRC_OK) { return err; }
+    l->bare_print[0] = print4;
+    l->bare_print[1] = firc_nf_prefixes_print(&bare6);
+    firc_nf_prefixes_clear(&bare6);
+    free(l->sub4);
+    free(l->sub6);
+    l->sub4 = v4;
+    l->n_sub4 = n4;
+    l->sub6 = v6;
+    l->n_sub6 = n6;
+    return FIRC_OK;
+}
+
 firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4,
                                           size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
                                           bool *changed) {
     if (!l) { return FIRC_ERR_INVAL; }
-    bool same = n4 == l->n_sub4 && n6 == l->n_sub6 &&
-                (n4 == 0 || memcmp(v4, l->sub4, n4 * sizeof(*v4)) == 0) &&
-                (n6 == 0 || memcmp(v6, l->sub6, n6 * sizeof(*v6)) == 0);
+    bool same = subnets_equal(l, v4, n4, v6, n6);
     if (changed) { *changed = !same; }
     if (same) { return FIRC_OK; }
+
     firc_ipv4_subnet_t *c4 = n4 ? malloc(n4 * sizeof(*c4)) : NULL;
     firc_ipv6_subnet_t *c6 = n6 ? malloc(n6 * sizeof(*c6)) : NULL;
-    if ((n4 && !c4) || (n6 && !c6)) {
+    firc_err_t err = FIRC_ERR_NOMEM;
+    if ((!n4 || c4) && (!n6 || c6)) {
+        if (n4) { memcpy(c4, v4, n4 * sizeof(*c4)); }
+        if (n6) { memcpy(c6, v6, n6 * sizeof(*c6)); }
+        err = replace_subnets(l, c4, n4, c6, n6);
+    }
+    if (err != FIRC_OK) {
         free(c4);
         free(c6);
-        return FIRC_ERR_NOMEM;
     }
-    if (n4) { memcpy(c4, v4, n4 * sizeof(*c4)); }
-    if (n6) { memcpy(c6, v6, n6 * sizeof(*c6)); }
-    firc_nf_print_t prints[2];
-    for (size_t f = 0; f < 2; f++) {
-        firc_nf_prefixes_t bare = {NULL, 0};
-        if (bare_of(c4, n4, c6, n6, f == 0 ? 4 : 6, &bare) != FIRC_OK) {
-            free(c4);
-            free(c6);
-            return FIRC_ERR_NOMEM;
-        }
-        prints[f] = firc_nf_prefixes_print(&bare);
-        firc_nf_prefixes_clear(&bare);
+    return err;
+}
+
+firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t **v4,
+                                           size_t n4, firc_ipv6_subnet_t **v6, size_t n6,
+                                           bool *changed) {
+    if (changed) { *changed = false; }
+    if (!l || !v4 || !v6 || (n4 && !*v4) || (n6 && !*v6)) { return FIRC_ERR_INVAL; }
+    if (subnets_equal(l, *v4, n4, *v6, n6)) { return FIRC_OK; }
+
+    firc_err_t err = replace_subnets(l, *v4, n4, *v6, n6);
+    if (err == FIRC_OK) {
+        *v4 = NULL;
+        *v6 = NULL;
+        if (changed) { *changed = true; }
     }
-    l->bare_print[0] = prints[0];
-    l->bare_print[1] = prints[1];
-    free(l->sub4);
-    free(l->sub6);
-    l->sub4 = c4;
-    l->n_sub4 = n4;
-    l->sub6 = c6;
-    l->n_sub6 = n6;
-    return FIRC_OK;
+    return err;
 }
 
 static void mask_prefix(uint8_t *addr, unsigned cidr, size_t len) {
@@ -432,12 +460,17 @@ static int prefix_cmp(const void *a, const void *b) {
     return memcmp(x->addr, y->addr, sizeof(x->addr));
 }
 
+static uint8_t prefix_address(uint8_t *out, const uint8_t *addr, size_t len, uint8_t cidr, uint8_t max) {
+    cidr = cidr < max ? cidr : max;
+    memcpy(out, addr, len);
+    mask_prefix(out, cidr, len);
+    return cidr;
+}
+
 static void put_prefix(firc_nf_prefix_t *p, uint8_t family, const uint8_t *addr, size_t len, uint8_t cidr,
                        uint8_t max) {
     p->family = family;
-    p->cidr = cidr < max ? cidr : max;
-    memcpy(p->addr, addr, len);
-    mask_prefix(p->addr, p->cidr, len);
+    p->cidr = prefix_address(p->addr, addr, len, cidr, max);
 }
 
 firc_err_t firc_nf_prefixes_of(const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
@@ -516,14 +549,55 @@ firc_err_t firc_ipset_to_link_bare(const firc_ipset_to_link_t *l, uint8_t family
     return bare_of(l->sub4, l->n_sub4, l->sub6, l->n_sub6, family, out);
 }
 
+static const uint64_t prefix_hash_init = UINT64_C(0xcbf29ce484222325);
+
+static uint64_t prefix_hash_add(uint64_t hash, uint8_t cidr, const uint8_t *addr, size_t len) {
+    hash = (hash ^ cidr) * UINT64_C(0x100000001b3);
+    for (size_t j = 0; j < len; j++) { hash = (hash ^ addr[j]) * UINT64_C(0x100000001b3); }
+    return hash;
+}
+
 firc_nf_print_t firc_nf_prefixes_print(const firc_nf_prefixes_t *p) {
-    uint64_t h = 0xcbf29ce484222325ULL;
+    uint64_t h = prefix_hash_init;
     for (size_t i = 0; i < p->n; i++) {
-        size_t len = p->v[i].family == 6 ? 16 : 4;
-        h = (h ^ p->v[i].cidr) * 0x100000001b3ULL;
-        for (size_t j = 0; j < len; j++) { h = (h ^ p->v[i].addr[j]) * 0x100000001b3ULL; }
+        const firc_nf_prefix_t *prefix = &p->v[i];
+        h = prefix_hash_add(h, prefix->cidr, prefix->addr, prefix->family == 6 ? 16 : 4);
     }
     return (firc_nf_print_t){.n = p->n, .hash = h};
+}
+
+typedef struct prefix4_key {
+    uint8_t cidr;
+    uint8_t addr[4];
+} prefix4_key_t;
+
+_Static_assert(sizeof(prefix4_key_t) == 5, "IPv4 fingerprint keys are five bytes");
+
+static int prefix4_key_cmp(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(prefix4_key_t));
+}
+
+static firc_err_t bare_print4(const firc_ipv4_subnet_t *v4, size_t n4, firc_nf_print_t *out) {
+    size_t n = 0;
+    for (size_t i = 0; i < n4; i++) { n += firc_subnet4_is_bare(&v4[i]); }
+    prefix4_key_t *keys = n ? calloc(n, sizeof(*keys)) : NULL;
+    if (n && !keys) { return FIRC_ERR_NOMEM; }
+    size_t k = 0;
+    for (size_t i = 0; i < n4; i++) {
+        if (!firc_subnet4_is_bare(&v4[i])) { continue; }
+        keys[k].cidr = prefix_address(keys[k].addr, v4[i].addr, sizeof(keys[k].addr), v4[i].cidr, 32);
+        k++;
+    }
+    if (n > 1) { qsort(keys, n, sizeof(*keys), prefix4_key_cmp); }
+    firc_nf_print_t print = {.n = 0, .hash = prefix_hash_init};
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0 && prefix4_key_cmp(&keys[i - 1], &keys[i]) == 0) { continue; }
+        print.hash = prefix_hash_add(print.hash, keys[i].cidr, keys[i].addr, sizeof(keys[i].addr));
+        print.n++;
+    }
+    free(keys);
+    *out = print;
+    return FIRC_OK;
 }
 
 firc_err_t firc_ipset_to_link_set_name_of(const char *chain, uint8_t family, bool scratch, char *out, size_t cap) {

@@ -953,6 +953,45 @@ TEST a_rule_copy_that_ran_out_of_memory_hands_out_nothing(void) {
     PASS();
 }
 
+TEST taking_subnets_keeps_both_families_on_allocation_failure(void) {
+    firc_ipset_to_link_t *l = firc_ipset_to_link_new("FIRC_g1", "nwg0", NULL, NULL, NULL,
+                                                     100, NULL, "g1", NULL, NULL);
+    ASSERT(l != NULL);
+    const firc_ipv4_subnet_t old4 = {.addr = {10}, .cidr = 8};
+    const firc_ipv6_subnet_t old6 = {.addr = {0x20, 1}, .cidr = 16};
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, &old4, 1, &old6, 1, NULL));
+    firc_nf_print_t print4 = firc_ipset_to_link_bare_print(l, 4);
+    firc_nf_print_t print6 = firc_ipset_to_link_bare_print(l, 6);
+
+    firc_ipv4_subnet_t *new4 = malloc(sizeof(*new4));
+    firc_ipv6_subnet_t *new6 = malloc(sizeof(*new6));
+    ASSERT(new4 != NULL && new6 != NULL);
+    *new4 = (firc_ipv4_subnet_t){.addr = {11}, .cidr = 8};
+    *new6 = (firc_ipv6_subnet_t){.addr = {0x20, 2}, .cidr = 16};
+    firc_ipv4_subnet_t *owned4 = new4;
+    firc_ipv6_subnet_t *owned6 = new6;
+    for (long i = 0; i < 2; i++) {
+        bool changed = true;
+        arm(i);
+        firc_err_t err = firc_ipset_to_link_take_subnets(l, &new4, 1, &new6, 1, &changed);
+        disarm();
+        ASSERT_EQ(FIRC_ERR_NOMEM, err);
+        ASSERT(!changed && new4 == owned4 && new6 == owned6);
+        ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == print4.hash);
+        ASSERT(firc_ipset_to_link_bare_print(l, 6).hash == print6.hash);
+    }
+    firc_nf_prefixes_t stored = {0};
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_prefixes(l, &stored));
+    ASSERT_EQ(2u, stored.n);
+    ASSERT_EQ(10, stored.v[0].addr[0]);
+    ASSERT_EQ(1, stored.v[1].addr[1]);
+    firc_nf_prefixes_clear(&stored);
+    free(new4);
+    free(new6);
+    firc_ipset_to_link_free(l);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -962,6 +1001,7 @@ int main(int argc, char **argv) {
     RUN_TEST(text_parse_preserves_body_without_a_full_copy);
     RUN_TEST(an_allocation_failure_is_never_reported_as_a_bad_line);
     RUN_TEST(a_rule_copy_that_ran_out_of_memory_hands_out_nothing);
+    RUN_TEST(taking_subnets_keeps_both_families_on_allocation_failure);
     RUN_TEST(an_override_is_never_dropped_because_memory_ran_out);
     RUN_TEST(a_snapshot_never_outlives_the_list_it_borrows);
     RUN_TEST(a_replace_that_drops_a_list_never_leaves_a_snapshot_on_it);
