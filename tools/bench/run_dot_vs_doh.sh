@@ -11,6 +11,7 @@ RESULTS_DIR="${1:-$REPO/.build/bench/dot-vs-doh}"
 
 LOAD_SEC="${LOAD_SEC:-6}"
 REPEATS="${REPEATS:-3}"
+LOAD_PROTO="${LOAD_PROTO:-udp}"
 DOH_PORT="${DOH_PORT:-18443}"
 DOT_PORT="${DOT_PORT:-18853}"
 METRICS_PORT="${METRICS_PORT:-18099}"
@@ -56,7 +57,7 @@ fi
     echo "fircd_wrapper: ${FIRCD_WRAPPER:-(native)}"
     echo "fircd_bytes: $(stat -c %s "$FIRCD_BIN" 2>/dev/null || stat -f %z "$FIRCD_BIN")"
     echo "git_commit: $(cd "$REPO" && git rev-parse --short HEAD)"
-    echo "load_sec: $LOAD_SEC repeats: $REPEATS key_type: $KEY_TYPE delay: $STUB_DELAY"
+    echo "load_sec: $LOAD_SEC repeats: $REPEATS proto: $LOAD_PROTO key_type: $KEY_TYPE delay: $STUB_DELAY"
 } > "$RESULTS_DIR/environment.txt"
 
 proc_rss_kb() { awk '/^VmRSS:/{print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
@@ -195,7 +196,7 @@ stop_fircd() {
 }
 
 probe_ready() {
-    "$BENCH_BIN_DIR/dnsload" -mode probe -server "127.0.0.1:$PROXY_PORT" -pattern "d%06d.bench.example.com." >/dev/null
+    "$BENCH_BIN_DIR/dnsload" -mode probe -proto "$LOAD_PROTO" -server "127.0.0.1:$PROXY_PORT" -pattern "d%06d.bench.example.com." >/dev/null
 }
 
 reset_stub_metrics() {
@@ -223,12 +224,12 @@ run_load_phase() {
     if [ "$MODE" != "baseline" ]; then
         probe_ready
         # Warmup outside timed window
-        "$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto udp -concurrency 4 -duration 1s -ndomains 100 >/dev/null
+        "$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto "$LOAD_PROTO" -concurrency 4 -duration 1s -ndomains 100 >/dev/null
     fi
     reset_stub_metrics
     T0=$(proc_cpu_ticks "$DAEMON_PID")
     HZ=$(getconf CLK_TCK)
-    LOAD_JSON=$("$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto udp \
+    LOAD_JSON=$("$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto "$LOAD_PROTO" \
         -concurrency "$CONC" -duration "${DUR}s" -ndomains 500 -timeout 3s -label "$SCENARIO")
     T1=$(proc_cpu_ticks "$DAEMON_PID")
     RSS=$(proc_rss_kb "$DAEMON_PID")
@@ -277,7 +278,7 @@ for MODE in baseline doh dot; do
     start_fircd "$CFG"
     if [ "$MODE" != "baseline" ]; then
         probe_ready
-        "$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto udp -concurrency 4 -duration 1s -ndomains 100 >/dev/null
+        "$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto "$LOAD_PROTO" -concurrency 4 -duration 1s -ndomains 100 >/dev/null
     fi
     sleep 2
     T0=$(proc_cpu_ticks "$DAEMON_PID"); sleep 2; T1=$(proc_cpu_ticks "$DAEMON_PID")
@@ -328,7 +329,7 @@ for MODE in doh dot; do
     reset_stub_metrics
     T0=$(proc_cpu_ticks "$DAEMON_PID")
     HZ=$(getconf CLK_TCK)
-    LOAD_JSON=$("$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto udp \
+    LOAD_JSON=$("$BENCH_BIN_DIR/dnsload" -server "127.0.0.1:$PROXY_PORT" -proto "$LOAD_PROTO" \
         -concurrency 1 -duration 3s -ndomains 200 -timeout 3s -label "S1_cold_resumption")
     T1=$(proc_cpu_ticks "$DAEMON_PID")
     RSS=$(proc_rss_kb "$DAEMON_PID")

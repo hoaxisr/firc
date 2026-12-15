@@ -500,12 +500,8 @@ static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t 
         }
     }
 
-    if (c->fd >= 0) {
-        if (d->epfd >= 0 && c->epoll_events != 0) { (void)epoll_ctl(d->epfd, EPOLL_CTL_DEL, c->fd, NULL); }
-        close(c->fd);
-        c->fd = -1;
-    }
     if (c->ssl != NULL) {
+        if (c->state == DOT_CONN_READY && c->fd >= 0) { (void)SSL_shutdown(c->ssl); }
         if (pool != NULL && !c->ever_ready && pool->sess != NULL) {
             /* Drop cached session ticket if handshake/connect failed while resuming. */
             if (SSL_session_reused(c->ssl)) {
@@ -515,6 +511,11 @@ static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t 
         }
         SSL_free(c->ssl);
         c->ssl = NULL;
+    }
+    if (c->fd >= 0) {
+        if (d->epfd >= 0 && c->epoll_events != 0) { (void)epoll_ctl(d->epfd, EPOLL_CTL_DEL, c->fd, NULL); }
+        close(c->fd);
+        c->fd = -1;
     }
 
     uint64_t now = dot_now_ms();
@@ -704,7 +705,13 @@ static bool conn_setup_ssl(firc_dot_t *d, dot_conn_t *c)
         }
     }
 
-    if (pool->sess != NULL) { (void)SSL_set_session(ssl, pool->sess); }
+    if (pool->sess != NULL) {
+        SSL_SESSION *dup = SSL_SESSION_dup(pool->sess);
+        if (dup != NULL) {
+            (void)SSL_set_session(ssl, dup);
+            SSL_SESSION_free(dup);
+        }
+    }
     c->ssl = ssl;
     return true;
 }
@@ -1333,10 +1340,12 @@ static void *dot_worker(void *arg)
 static int on_new_session(SSL *ssl, SSL_SESSION *sess)
 {
     dot_pool_t *pool = SSL_get_app_data(ssl);
-    if (pool == NULL) { return 0; }
+    if (pool == NULL || !SSL_SESSION_is_resumable(sess)) { return 0; }
+    SSL_SESSION *copy = SSL_SESSION_dup(sess);
+    if (copy == NULL) { return 0; }
     if (pool->sess != NULL) { SSL_SESSION_free(pool->sess); }
-    pool->sess = sess;
-    return 1;
+    pool->sess = copy;
+    return 0;
 }
 
 static SSL_CTX *dot_build_ssl_ctx(const char *ca_file)

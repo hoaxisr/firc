@@ -610,7 +610,7 @@ static enum greatest_test_res check_session_resumption(srv_mode_t mode)
         ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 3000, on_q_done, &res, &tk));
         run_until_done(loop, &res.pending, 3000);
         ASSERT_EQ(FIRC_DOT_OK, res.st);
-        nap_ms(20);
+        nap_ms(50);
     }
     ASSERT_EQ(2, atomic_load(&srv.accepts));
     ASSERT_EQ(1, atomic_load(&srv.resumed));
