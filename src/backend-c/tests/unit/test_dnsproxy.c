@@ -1159,6 +1159,7 @@ typedef struct fdoh {
 
 static fdoh_t g_fdoh;
 static bool g_live_doh;
+static bool g_live_dot;
 static _Atomic bool g_live_route_mark_on;
 static _Atomic bool g_live_route_known;
 static _Atomic uint32_t g_live_route_mark;
@@ -1251,6 +1252,22 @@ static void fdoh_setup(int mode) {
     memset(&g_fdoh, 0, sizeof(g_fdoh));
     atomic_store(&g_fdoh.mode, mode);
     g_live_doh = true;
+}
+
+static firc_dot_done_fn g_fdot_fn;
+
+static void fdot_adapt(void *ud, const uint8_t *resp, size_t len, firc_doh_status_t st) {
+    firc_dot_status_t dst = FIRC_DOT_OK;
+    if (st == FIRC_DOH_TIMEOUT) { dst = FIRC_DOT_TIMEOUT; }
+    else if (st == FIRC_DOH_MARK_REFUSED) { dst = FIRC_DOT_MARK_REFUSED; }
+    else if (st != FIRC_DOH_OK) { dst = FIRC_DOT_NET; }
+    g_fdot_fn(ud, resp, len, dst);
+}
+
+static firc_err_t fdot_query(void *ud, uint16_t url_id, uint32_t mark, const uint8_t *q, size_t len,
+                             uint32_t timeout_ms, firc_dot_done_fn fn, void *fn_ud, uint64_t *ticket) {
+    g_fdot_fn = fn;
+    return fdoh_query(ud, url_id, mark, q, len, timeout_ms, fdot_adapt, fn_ud, ticket);
 }
 
 static bool g_live_hold;
@@ -1391,6 +1408,11 @@ static bool live_start(live_t *lv) {
         firc_dnsproxy_set_doh(lv->proxy, (firc_doh_ops_t){.query = fdoh_query, .cancel = fdoh_cancel, .ud = &g_fdoh});
         g_fdoh.proxy = lv->proxy;
     }
+    if (g_live_dot) {
+        g_fdoh.loop = lv->loop;
+        firc_dnsproxy_set_dot(lv->proxy, (firc_dot_ops_t){.query = fdot_query, .cancel = fdoh_cancel, .ud = &g_fdoh});
+        g_fdoh.proxy = lv->proxy;
+    }
     if (g_live_health_clock) { firc_dnsproxy_set_health_clock_for_test(lv->proxy, health_clock); }
     if (firc_dnsproxy_start(lv->proxy) != FIRC_OK) {
         firc_dnsproxy_destroy(lv->proxy);
@@ -1426,6 +1448,7 @@ static void live_stop(live_t *lv) {
     g_live_health_clock = false;
     g_live_cross = false;
     g_live_doh = false;
+    g_live_dot = false;
     g_fdoh.proxy = NULL;
     atomic_store(&g_live_route_mark_on, false);
     g_live_router_mark = false;
@@ -6992,6 +7015,33 @@ TEST a_dns_owner_is_never_counted_by_the_upstream_outage_detector(void) {
     PASS();
 }
 
+TEST a_dot_server_answers_udp_tcp_and_logs_mark_refused(void) {
+    live_t lv;
+    tunnel_setup(0);
+    memset(&g_fdoh, 0, sizeof(g_fdoh));
+    atomic_store(&g_fdoh.mode, DOH_GOOD);
+    g_live_dot = true;
+    g_troute.mark = DOH_MARK;
+    g_troute.dot_ids[0] = 9;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd401));
+    ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
+    ASSERT_EQ(9, atomic_load(&g_fdoh.last_url));
+    ASSERT_EQ(DOH_MARK, atomic_load(&g_fdoh.last_mark));
+    ASSERT(ask_tcp(lv.proxy_port, 0xd402, DOH_ANSWER_OCTET));
+    ASSERT_EQ(2, atomic_load(&g_fdoh.queries));
+
+    atomic_store(&g_fdoh.mode, DOH_MARK_REFUSED);
+    firc_event_reset_for_test();
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xd403));
+    ASSERT_EQ(1, journal_at(FIRC_LOG_WARN, "SO_MARK refused on a DoT connection"));
+    atomic_store(&g_fdoh.mode, DOH_GOOD);
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd404));
+    ASSERT_EQ(1, journal_at(FIRC_LOG_INFO, "group resolver: SO_MARK on DoT: recovered"));
+    live_stop(&lv);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -7195,5 +7245,6 @@ int main(int argc, char **argv)
     RUN_TEST(a_local_servfail_echoes_the_do_bit);
     RUN_TEST(without_fallback_tcp_never_reaches_upstream);
     RUN_TEST(a_dns_owner_is_never_counted_by_the_upstream_outage_detector);
+    RUN_TEST(a_dot_server_answers_udp_tcp_and_logs_mark_refused);
     GREATEST_MAIN_END();
 }

@@ -14,7 +14,7 @@ bool firc_resolve_server_in_pool(const char *server, const firc_fakeip_t *pool, 
         firc_resolver_addr_t shown;
         memset(&shown, 0, sizeof(shown));
         shown.port = FIRC_RESOLVER_DEFAULT_PORT;
-        if (l.servers[i].doh) {
+        if (l.servers[i].doh || l.servers[i].dot) {
             if (!firc_resolver_url_literal(l.urls[i], &shown.ip)) { continue; }
         } else {
             shown = l.servers[i];

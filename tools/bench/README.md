@@ -7,6 +7,9 @@ firc needs a figure from a script here.
 
 - `dnsstub` (Go) — fixed-answer upstream DNS over UDP and TCP; `-cname N`
   adds a CNAME chain to every A answer.
+- `encdnsstub` (Go) — shared DoH (HTTPS H2/H1.1) and DoT (TLS+TCP RFC 7858)
+  stub using an identical generated CA/leaf certificate, tracking
+  `tcp_accepts`, `tls_handshakes`, `tls_resumed`, and `queries_served`.
 - `dnsload` (Go) — load generator: UDP uses a persistent socket per worker,
   TCP one connection per query. JSON results on stdout; `-mode probe`
   prints the time to the first answer.
@@ -23,6 +26,9 @@ firc needs a figure from a script here.
 - `run_c_baseline.sh` — throughput, latency percentiles, CPU and RSS across
   rule counts against `dnsstub`; JSONL results, `summarize.py` turns them
   into markdown tables.
+- `run_dot_vs_doh.sh` — rootless DoT vs DoH comparison across idle, cold
+  reconnect/resumption, sequential, and concurrent pipelined burst scenarios
+  against `encdnsstub` (supports `FIRCD_WRAPPER` for QEMU targets).
 - `run_c_smoke.sh` — one short load run.
 - `run_c_soak.sh` — sustained load, watching RSS.
 - `run_c_subscription_fault_soak.sh` — sustained load against a failing

@@ -195,7 +195,8 @@ SUBSCRIPTIONS_SRCS := \
     src/subscriptions/subinfo.c \
     src/subscriptions/listcache.c \
     src/subscriptions/worker.c \
-    src/dns/doh.c
+    src/dns/doh.c \
+    src/dns/dot.c
 
 # Needs cJSON and libcurl.
 UPDATE_SRCS := src/update/release.c \
@@ -273,7 +274,7 @@ DNSTOOL_OBJ := $(DNSTOOL_SRC:%.c=$(BUILDDIR)/%.o)
 
 PCRE2_LIB ?= -lpcre2-8
 CJSON_LIB ?= -lcjson
-DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl -lz
+DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl -lssl -lcrypto -lz
 
 TEST_SUPPORT_SRCS := tests/unit/fake_iptables.c tests/unit/fake_rtnl.c tests/unit/fake_conntrack.c tests/unit/fake_setnl.c tests/unit/fake_nflog.c tests/unit/xt_golden.c tests/unit/fake_xtables.c
 TEST_SUPPORT_OBJS := $(TEST_SUPPORT_SRCS:tests/unit/%.c=$(BUILDDIR)/tests/support/%.o)
@@ -341,7 +342,7 @@ $(BUILDDIR)/tests/test_tunaddr: tests/unit/test_tunaddr.c $(LIB_OBJS) $(TEST_SUP
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit -I$(TUNVLESS_DIR)/src/tunnel $(LDFLAGS) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(BUILDDIR)/tunvless/src/tunnel/ifcfg.o $(LDLIBS) $(DEP_LIBS)
 
-APP_WRAP := -Wl,--wrap=firc_dnsproxy_close_group_pools,--wrap=firc_doh_forget_mark,--wrap=firc_dnsproxy_forget_group,--wrap=if_nametoindex,--wrap=firc_loop_add_timer
+APP_WRAP := -Wl,--wrap=firc_dnsproxy_close_group_pools,--wrap=firc_doh_forget_mark,--wrap=firc_dot_forget_mark,--wrap=firc_dnsproxy_forget_group,--wrap=if_nametoindex,--wrap=firc_loop_add_timer
 
 $(BUILDDIR)/tests/test_app: tests/unit/test_app.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
@@ -436,7 +437,7 @@ sanitize:
 	    LDFLAGS="-fsanitize=$(SAN)" test
 
 # Own build dir: TSan and ASan objects do not mix.
-TSAN_TESTS := test_cfprobe test_doh test_keenetic_policy test_keenetic_resolvers test_loop test_queue test_nfcommit test_sub_worker test_app test_update test_update_api test_settings_api test_ifcheck test_router_id test_rci_token test_opkgtun
+TSAN_TESTS := test_cfprobe test_doh test_dot test_keenetic_policy test_keenetic_resolvers test_loop test_queue test_nfcommit test_sub_worker test_app test_update test_update_api test_settings_api test_ifcheck test_router_id test_rci_token test_opkgtun
 TSAN_BINS := $(TSAN_TESTS:%=build/tsan/tests/%)
 tsan:
 	$(MAKE) BUILD=tsan \

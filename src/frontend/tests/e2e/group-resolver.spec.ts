@@ -132,11 +132,16 @@ test.describe("A group's DNS", () => {
       await expect(dialog.getByRole("button", { name: "Create", exact: true })).toBeDisabled();
       await dialog.locator("#gd-dns-server").fill("1.1.1.1, 9.9.9.9, 1.1.1.1:53");
       await expect(dialog.locator(".dns-server-error")).toContainText("1.1.1.1:53");
-      await dialog.locator("#gd-dns-server").fill("1.1.1.1, 9.9.9.9");
+      await dialog.locator("#gd-dns-server").fill("tls://dns.google/dns-query");
+      await expect(dialog.locator(".dns-server-error")).toContainText("tls://");
+      await dialog.locator("#gd-dns-server").fill("tls://1.1.1.1:853#one.one.one.one, 1.1.1.1");
       await expect(dialog.locator(".dns-server-error")).toHaveCount(0);
     });
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "1.1.1.1, 9.9.9.9" });
+    expect(saved[0].groups[0].resolve).toEqual({
+      tunnel: true,
+      server: "tls://1.1.1.1:853#one.one.one.one, 1.1.1.1",
+    });
   });
 
   // Catches the daemon's 400 becoming only a toast, or aria-invalid never flipping.

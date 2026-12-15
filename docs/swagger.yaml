@@ -1178,8 +1178,9 @@ definitions:
       server:
         description: >-
           The group's own DNS -- one to four servers separated by commas,
-          each address[:port] (IPv6 with a port in brackets) or a DoH URL
-          https://host[:port]/path (at most 255 bytes, http:// refused),
+          each address[:port] (IPv6 with a port in brackets), a DoH URL
+          https://host[:port]/path, or a DoT address tls://host[:port][#sni]
+          (at most 255 bytes, http:// refused),
           blanks around each ignored, none twice, at most four entries in
           all; kept in the written order (preferred first), IPv4 first.
           Empty -- the DNS servers the firmware bound to the group's
@@ -1206,7 +1207,7 @@ definitions:
       servers:
         description: >-
           The group's DNS servers, in query order: IPv4 addresses, IPv6
-          addresses, then DoH URLs (an entry may be a URL). An empty list
+          addresses, then DoH URLs / DoT addresses (an entry may be https:// or tls://). An empty list
           with source "group", "firmware" or "desync-default" does not mean the group has no
           DNS: it means none is usable right now (the group is off or not yet
           in the kernel, or the group has only an IPv6 address and no IPv6

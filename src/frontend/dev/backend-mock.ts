@@ -106,6 +106,21 @@ function resolveRefusal(group: any): { error: string; field: string; group: stri
 
 function entryRefusal(server: string, id: string) {
   if (server.includes("://")) {
+    if (/^tls:\/\//i.test(server)) {
+      const m =
+        /^tls:\/\/(\[[0-9a-f:.]+\]|[^\s/:@[\]?#]+)(?::([0-9]{1,5}))?(?:#([^\s/:@[\]?#]+))?$/i.exec(
+          server,
+        );
+      const portOk =
+        m !== null && (m[2] === undefined || (Number(m[2]) >= 1 && Number(m[2]) <= 65535));
+      return portOk && server.length <= 255
+        ? null
+        : {
+            error: `resolve.server "${server}" is not a DoT address (tls://host[:port][#sni])`,
+            field: "resolve.server",
+            group: id,
+          };
+    }
     return /^https:\/\/[^\s/?#@]+\/[^\s?#]*$/i.test(server) && server.length <= 255
       ? null
       : {

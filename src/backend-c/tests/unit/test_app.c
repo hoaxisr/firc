@@ -307,12 +307,21 @@ void __wrap_firc_dnsproxy_forget_group(firc_dnsproxy_t *p, firc_id_t group_id) {
 }
 
 static firc_doh_t *g_app_doh;
+static firc_dot_t *g_app_dot;
 static uint32_t g_forgot_marks[32];
 static size_t g_n_forgot_marks;
+static uint32_t g_forgot_dot_marks[32];
+static size_t g_n_forgot_dot_marks;
 
 static size_t forgot_mark_count(uint32_t mark) {
     size_t c = 0;
     for (size_t i = 0; i < g_n_forgot_marks; i++) { c += g_forgot_marks[i] == mark ? 1u : 0u; }
+    return c;
+}
+
+static size_t forgot_dot_mark_count(uint32_t mark) {
+    size_t c = 0;
+    for (size_t i = 0; i < g_n_forgot_dot_marks; i++) { c += g_forgot_dot_marks[i] == mark ? 1u : 0u; }
     return c;
 }
 
@@ -324,6 +333,16 @@ void __wrap_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark) {
         g_forgot_marks[g_n_forgot_marks++] = mark;
     }
     __real_firc_doh_forget_mark(d, mark);
+}
+
+void __real_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark);
+void __wrap_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark);
+
+void __wrap_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark) {
+    if (g_n_forgot_dot_marks < sizeof(g_forgot_dot_marks) / sizeof(g_forgot_dot_marks[0])) {
+        g_forgot_dot_marks[g_n_forgot_dot_marks++] = mark;
+    }
+    __real_firc_dot_forget_mark(d, mark);
 }
 
 static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
@@ -384,6 +403,7 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
                             .router = l->router,
                             .proxy = g_app_proxy,
                             .doh = g_app_doh,
+                            .dot = g_app_dot,
                             .resolvers = g_app_resolvers,
                             .pool = l->pool,
                             .loop = loop,
@@ -394,6 +414,7 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
     g_capture_seconds = 0;
     g_app_proxy = NULL;
     g_app_doh = NULL;
+    g_app_dot = NULL;
     g_app_resolvers = NULL;
     g_app_mono = NULL;
     g_app_no_sets = false;
@@ -427,6 +448,7 @@ static void locked_app_down_rest(locked_app_t *l) {
     g_capture_seconds = 0;
     g_app_proxy = NULL;
     g_app_doh = NULL;
+    g_app_dot = NULL;
     g_app_resolvers = NULL;
     g_app_mono = NULL;
     g_app_no_sets = false;
@@ -7434,6 +7456,46 @@ TEST a_route_change_forgets_the_old_marks_doh_connections(void) {
     return with_doh_app(route_change_body);
 }
 
+TEST a_tls_only_dns_group_without_a_dot_client_is_not_live(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, dns_group(1, "a.example", "tls://9.9.9.9")));
+    ASSERT(first_pass_done(&l));
+    ASSERT_STR_EQ("not-enabled", live_reason(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_route_change_forgets_the_old_marks_dot_connections(void) {
+    g_n_forgot_dot_marks = 0;
+    firc_dot_t *dot = firc_dot_new(NULL);
+    ASSERT(dot != NULL);
+    g_app_dot = dot;
+    locked_app_t l;
+    if (!locked_app_up(&l)) {
+        firc_dot_free(dot);
+        FAILm("the app did not come up");
+    }
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_strset(&g->resolve.server, "tls://9.9.9.9");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    ASSERT(first_pass_done(&l));
+    uint32_t mark = field_of(&l, 1) | FIRC_MARK_HANDLED;
+    size_t at_start = forgot_dot_mark_count(mark);
+
+    firc_group_t *other = activation_group(1, "a.example", NULL, NULL);
+    firc_strset(&other->resolve.server, "tls://1.1.1.1");
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, other));
+    ASSERT_EQ_FMT(at_start + 1, forgot_dot_mark_count(mark), "%zu");
+    locked_app_down(&l);
+    firc_dot_free(dot);
+    PASS();
+}
+
 TEST a_dns_groups_list_subnets_stage_nothing(void) {
     locked_app_t l;
     ASSERT(locked_app_up(&l));
@@ -13394,6 +13456,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_moved_from_a_tunnel_to_dns_loses_its_netfilter_state);
     RUN_TEST(a_group_moved_from_dns_to_a_tunnel_gets_it);
     RUN_TEST(a_route_change_forgets_the_old_marks_doh_connections);
+    RUN_TEST(a_tls_only_dns_group_without_a_dot_client_is_not_live);
+    RUN_TEST(a_route_change_forgets_the_old_marks_dot_connections);
     RUN_TEST(a_dns_groups_list_subnets_stage_nothing);
     RUN_TEST(a_group_moved_to_blackhole_flushes_its_flows);
     RUN_TEST(live_follows_the_interface_link);
