@@ -354,6 +354,7 @@ static void svc_groups_changed(void *ud) {
 
 static void daemon_teardown(struct daemon *d)
 {
+    d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
     if (d->tunrun != NULL) { firc_tunrun_set_ktcp(d->tunrun, NULL); }
@@ -405,8 +406,6 @@ static void daemon_teardown(struct daemon *d)
     /* List worker next: it posts results onto a loop that is about to go. */
     firc_app_stop_list_worker(d->app);
 
-static void daemon_teardown(struct daemon *d) {
-    d->tearing_down = true;
     /* After the worker has joined, before the servers go (httpd_destroy would drop the streams silently). */
     firc_groups_api_close_streams(d->groups_ctx);
     if (d->system_ctx != NULL) { firc_system_close(d->system_ctx); }
