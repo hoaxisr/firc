@@ -607,7 +607,7 @@ static enum greatest_test_res check_session_resumption(srv_mode_t mode)
         query_res_t res = {.loop = loop};
         atomic_init(&res.pending, 1);
         uint64_t tk = 0;
-        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0x100u, q, ql, 3000, on_q_done, &res, &tk));
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 3000, on_q_done, &res, &tk));
         run_until_done(loop, &res.pending, 3000);
         ASSERT_EQ(FIRC_DOT_OK, res.st);
         nap_ms(20);
