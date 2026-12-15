@@ -583,6 +583,79 @@ test.describe("Group dialog: finding a list by name", () => {
     await dialog.locator("#gd-url").fill("zzz");
     await expect(dialog.locator(".catalog-panel")).toContainText("ничего не найдено");
   });
+
+  test("desktop click selects a suggestion and clicking outside closes the list", async ({
+    page,
+  }) => {
+    const { dialog } = await catalogDialog(page);
+    const field = dialog.locator("#gd-url");
+    await field.fill("you");
+    await expect(dialog.getByRole("option")).toHaveCount(3);
+    await dialog.locator("#gd-name").click();
+    await expect(dialog.getByRole("listbox")).toHaveCount(0);
+
+    await field.fill("you");
+    await expect(dialog.getByRole("option")).toHaveCount(3);
+    await dialog.getByRole("option").filter({ hasText: "hoaxisr" }).click();
+    await expect(dialog.locator(".gd-list-url")).toHaveValue(
+      "https://raw.githubusercontent.com/hoaxisr/rulesets/master/srs/youtube.srs",
+    );
+    await expect(field).toHaveValue("");
+    await expect(dialog.getByRole("listbox")).toHaveCount(0);
+  });
+
+  test.describe("on a phone", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+    test("tapping a suggestion adds the list and tapping outside closes the list", async ({
+      page,
+    }) => {
+      const { dialog } = await catalogDialog(page);
+      const field = dialog.locator("#gd-url");
+      await field.tap();
+      await field.fill("you");
+      await expect(dialog.getByRole("option")).toHaveCount(3);
+      await dialog.locator("#gd-name").tap();
+      await expect(dialog.getByRole("listbox")).toHaveCount(0);
+
+      await field.tap();
+      await field.fill("you");
+      await expect(dialog.getByRole("option")).toHaveCount(3);
+      await dialog.getByRole("option").filter({ hasText: "hoaxisr" }).tap();
+      await expect(dialog.locator(".gd-list-url")).toHaveValue(
+        "https://raw.githubusercontent.com/hoaxisr/rulesets/master/srs/youtube.srs",
+      );
+      await expect(field).toHaveValue("");
+      await expect(dialog.getByRole("listbox")).toHaveCount(0);
+    });
+
+    test("tapping a suggestion still adds the list when the input blurs before click", async ({
+      page,
+    }) => {
+      const { dialog } = await catalogDialog(page);
+      const field = dialog.locator("#gd-url");
+      await field.tap();
+      await field.fill("you");
+      const option = dialog.getByRole("option").filter({ hasText: "hoaxisr" });
+      await expect(option).toBeVisible();
+
+      await option.dispatchEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        pointerType: "touch",
+        isPrimary: true,
+      });
+      await field.evaluate((el) => (el as HTMLInputElement).blur());
+      await expect(option).toBeVisible();
+      await option.dispatchEvent("click", { bubbles: true, cancelable: true });
+
+      await expect(dialog.locator(".gd-list-url")).toHaveValue(
+        "https://raw.githubusercontent.com/hoaxisr/rulesets/master/srs/youtube.srs",
+      );
+      await expect(field).toHaveValue("");
+      await expect(dialog.getByRole("listbox")).toHaveCount(0);
+    });
+  });
 });
 
 test.describe("Group dialog: DNS only", () => {
