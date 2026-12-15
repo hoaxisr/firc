@@ -516,6 +516,30 @@ TEST proto_and_ports_belong_to_subnet_rules(void) {
     PASS();
 }
 
+/* Catches: off-by-one or stale pointers when a group's scan array grows across many doublings. */
+TEST a_group_with_thousands_of_wildcards_matches_each_one(void)
+{
+    enum { N = 5000 };
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    for (int i = 0; i < N; i++) {
+        char rule[32];
+        snprintf(rule, sizeof(rule), "*kw%d.*", i);
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, rule));
+    }
+    for (int i = 0; i < N; i += 17) {
+        char name[48];
+        snprintf(name, sizeof(name), "sub.kw%d.example.com", i);
+        ASSERTm(name, firc_matcher_match(m, name));
+    }
+    ASSERT(firc_matcher_match(m, "sub.kw0.example.com"));
+    ASSERT(firc_matcher_match(m, "sub.kw4999.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "sub.kw5000.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "unrelated.example.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -545,5 +569,6 @@ int main(int argc, char **argv)
     RUN_TEST(a_borrowing_matcher_copies_what_is_not_folded);
     RUN_TEST(a_node_with_many_children_finds_every_one);
     RUN_TEST(the_children_already_there_survive_the_index);
+    RUN_TEST(a_group_with_thousands_of_wildcards_matches_each_one);
     GREATEST_MAIN_END();
 }

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pcre2.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -283,7 +284,7 @@ struct firc_matcher {
     char **owned; /* the copies this matcher made; every one, borrowing or not */
     size_t n_owned, cap_owned;
     firc_rule_matcher_t **scan; /* wildcard + regex */
-    size_t n_scan;
+    size_t n_scan, cap_scan;
 };
 
 firc_matcher_t *firc_matcher_new(void)
@@ -325,6 +326,17 @@ static bool is_folded(const char *s)
         }
     }
     return true;
+}
+
+static size_t grown_capacity(size_t cap, size_t elem, size_t initial)
+{
+    if (cap == 0) {
+        return initial;
+    }
+    if (cap > SIZE_MAX / 2 / elem) {
+        return 0;
+    }
+    return cap * 2;
 }
 
 static firc_err_t matcher_own(firc_matcher_t *m, char *copy)
@@ -400,13 +412,20 @@ static firc_err_t matcher_add(firc_matcher_t *m, const char *type, const char *r
             firc_rule_matcher_free(rm);
             return FIRC_ERR_INVAL;
         }
-        firc_rule_matcher_t **grown =
-            realloc(m->scan, (m->n_scan + 1) * sizeof(*grown));
-        if (grown == NULL) {
-            firc_rule_matcher_free(rm);
-            return FIRC_ERR_NOMEM;
+        if (m->n_scan == m->cap_scan) {
+            size_t cap = grown_capacity(m->cap_scan, sizeof(*m->scan), 16);
+            if (cap == 0) {
+                firc_rule_matcher_free(rm);
+                return FIRC_ERR_NOMEM;
+            }
+            firc_rule_matcher_t **grown = realloc(m->scan, cap * sizeof(*grown));
+            if (grown == NULL) {
+                firc_rule_matcher_free(rm);
+                return FIRC_ERR_NOMEM;
+            }
+            m->scan = grown;
+            m->cap_scan = cap;
         }
-        m->scan = grown;
         m->scan[m->n_scan++] = rm;
         add_err = FIRC_OK;
         break;
