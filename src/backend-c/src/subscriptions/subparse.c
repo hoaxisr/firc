@@ -457,45 +457,68 @@ firc_err_t firc_sub_parse_rules_counted(const char *list, firc_sub_rules_t *out,
     return firc_sub_parse_rules_progress(list, out, out_dropped, NULL, NULL);
 }
 
-/* cuts copy on '\n'/'\r', and a non-whole-rule line further on ','; mutates copy in place (strtok_r), caller owns it */
-static firc_err_t parse_lines(char *copy, firc_sub_sink_t *sink, size_t *dropped,
-                              firc_sub_parse_progress_fn progress, void *ud)
+static firc_err_t parse_line(char *raw, firc_sub_sink_t *sink, size_t *dropped)
 {
-    size_t lines = 0;
-    firc_err_t err = FIRC_OK;
-
-    /* lines first, commas second: a derived regex can carry its own comma ({1,3}), so only a non-whole line is cut */
-    char *lsave = NULL;
-    for (char *raw = strtok_r(copy, "\n\r", &lsave); raw != NULL;
-         raw = strtok_r(NULL, "\n\r", &lsave)) {
-        bool took = false;
-        bool typed = false;
-        if ((err = firc_sub_typed_line(sink, raw, &typed, &took)) != FIRC_OK) { return err; }
-        if (!typed && (err = firc_sub_sink_take(sink, raw, NULL, NULL, NULL, &took)) != FIRC_OK) { return err; }
-        if (!took) {
-            if (typed || strchr(raw, ',') == NULL) {
-                /* dropped and counted per LINE, not per comma-token (a 3-line list could otherwise report 4 drops) */
-                (*dropped)++;
-            } else {
-                bool any = false;
-                char *csave = NULL;
-                for (char *piece = strtok_r(raw, ",", &csave); piece != NULL;
-                     piece = strtok_r(NULL, ",", &csave)) {
-                    bool one = false;
-                    if ((err = firc_sub_sink_take(sink, piece, NULL, NULL, NULL, &one)) != FIRC_OK) {
-                        return err;
-                    }
-                    if (one) { any = true; }
-                }
-                if (!any) { (*dropped)++; }
-            }
-        }
-        lines++;
-        if (progress != NULL && (lines % FIRC_SUB_PARSE_PROGRESS_LINES) == 0 && !progress(ud, lines)) {
-            return FIRC_ERR_CANCELED;
+    bool took = false;
+    bool typed = false;
+    firc_err_t err = firc_sub_typed_line(sink, raw, &typed, &took);
+    if (err != FIRC_OK) { return err; }
+    if (!typed) {
+        err = firc_sub_sink_take(sink, raw, NULL, NULL, NULL, &took);
+        if (err != FIRC_OK) { return err; }
+    }
+    if (!took && !typed && strchr(raw, ',') != NULL) {
+        char *save = NULL;
+        for (char *piece = strtok_r(raw, ",", &save); piece != NULL; piece = strtok_r(NULL, ",", &save)) {
+            bool one = false;
+            err = firc_sub_sink_take(sink, piece, NULL, NULL, NULL, &one);
+            if (err != FIRC_OK) { return err; }
+            took = took || one;
         }
     }
+    if (!took) { (*dropped)++; }
     return FIRC_OK;
+}
+
+static firc_err_t parse_lines(const char *text, firc_sub_sink_t *sink, size_t *dropped,
+                              firc_sub_parse_progress_fn progress, void *ud)
+{
+    char line[512];
+    char *large = NULL;
+    size_t capacity = sizeof(line);
+    size_t lines = 0;
+    firc_err_t err = FIRC_OK;
+    for (;;) {
+        while (*text == '\n' || *text == '\r') { text++; }
+        if (*text == '\0') { break; }
+        size_t len = strcspn(text, "\n\r");
+        char *raw = line;
+        if (len >= sizeof(line)) {
+            if (len >= capacity) {
+                free(large);
+                capacity = len + 1;
+                large = malloc(capacity);
+                if (large == NULL) {
+                    err = FIRC_ERR_NOMEM;
+                    break;
+                }
+            }
+            raw = large;
+        }
+        memcpy(raw, text, len);
+        raw[len] = '\0';
+        text += len;
+        err = parse_line(raw, sink, dropped);
+        if (err != FIRC_OK) { break; }
+
+        lines++;
+        if (progress != NULL && (lines % FIRC_SUB_PARSE_PROGRESS_LINES) == 0 && !progress(ud, lines)) {
+            err = FIRC_ERR_CANCELED;
+            break;
+        }
+    }
+    free(large);
+    return err;
 }
 
 firc_err_t firc_sub_parse_rules_stats(const char *list, size_t len, firc_sub_rules_t *out,
@@ -525,9 +548,7 @@ firc_err_t firc_sub_parse_rules_stats(const char *list, size_t len, firc_sub_rul
     } else if (*p == '{') {
         err = firc_sub_parse_singbox(p, &sink, st, progress, ud);
     } else {
-        char *copy = strdup(p);
-        err = copy != NULL ? parse_lines(copy, &sink, &st->dropped, progress, ud) : FIRC_ERR_NOMEM;
-        free(copy);
+        err = parse_lines(p, &sink, &st->dropped, progress, ud);
     }
 
     idx_set_free(&seen);

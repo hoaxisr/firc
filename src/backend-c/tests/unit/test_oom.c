@@ -66,7 +66,11 @@ static size_t noted(size_t n) {
 void *__wrap_malloc(size_t n) { return should_fail() ? NULL : __real_malloc(noted(n)); }
 void *__wrap_calloc(size_t a, size_t b) { return should_fail() ? NULL : ((void)noted(a * b), __real_calloc(a, b)); }
 void *__wrap_realloc(void *p, size_t n) { return should_fail() ? NULL : __real_realloc(p, noted(n)); }
-char *__wrap_strdup(const char *s) { return should_fail() ? NULL : __real_strdup(s); }
+static const char *g_forbid_strdup;
+
+char *__wrap_strdup(const char *s) {
+    return s == g_forbid_strdup || should_fail() ? NULL : __real_strdup(s);
+}
 
 static void arm(long at) {
     g_seen = 0;
@@ -87,6 +91,33 @@ static void disarm(void) {
 
 /* How many allocations the last sweep intercepted; zero means the wrapping stopped applying. */
 static long intercepted(void) { return g_seen; }
+
+TEST text_parse_preserves_body_without_a_full_copy(void) {
+    static char body[1024];
+    const char prefix[] = "ONE.Example.com\r\n\r\nDOMAIN,Two.Example.com";
+    memcpy(body, prefix, sizeof(prefix) - 1);
+    memset(body + sizeof(prefix) - 1, ' ', sizeof(body) - sizeof(prefix) - 1);
+    body[sizeof(body) - 2] = '\n';
+    body[sizeof(body) - 1] = '\0';
+    char original[sizeof(body)];
+    memcpy(original, body, sizeof(body));
+
+    firc_sub_rules_t rules = {0};
+    firc_sub_parse_stats_t st;
+    g_forbid_strdup = body;
+    firc_err_t err = firc_sub_parse_rules_stats(body, sizeof(body) - 1, &rules, &st, NULL, NULL);
+    g_forbid_strdup = NULL;
+
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ(2u, rules.n);
+    ASSERT_EQ(0u, st.dropped);
+    ASSERT_STR_EQ(original, body);
+    ASSERT_STR_EQ("one.example.com", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("two.example.com", firc_sub_rules_text(&rules, 1));
+    ASSERT_STR_EQ("domain", firc_sub_rules_type(&rules, 1));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
 
 /* Catches: an allocation failure in the parse dropping a rule as junk and returning OK. */
 TEST an_allocation_failure_is_never_reported_as_a_bad_line(void) {
@@ -928,6 +959,7 @@ int main(int argc, char **argv) {
     firc_log_set_output_floor(FIRC_LOG_ERROR);
     firc_sub_fetch_global_init();
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(text_parse_preserves_body_without_a_full_copy);
     RUN_TEST(an_allocation_failure_is_never_reported_as_a_bad_line);
     RUN_TEST(a_rule_copy_that_ran_out_of_memory_hands_out_nothing);
     RUN_TEST(an_override_is_never_dropped_because_memory_ran_out);
