@@ -1,3 +1,5 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
+
 #include "firc/dot.h"
 
 #include <arpa/inet.h>
@@ -1115,7 +1117,7 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
 
     /* DOT_CONN_READY */
     dot_pool_t *pool = c->pool;
-    if ((events & EPOLLOUT) != 0 && (c->tx_len > c->tx_off || c->want_write) ||
+    if (((events & EPOLLOUT) != 0 && (c->tx_len > c->tx_off || c->want_write)) ||
         ((events & EPOLLIN) != 0 && c->want_read_for_write)) {
         conn_flush_tx(d, c);
         if (!conn_in_pool(pool, c)) { return; }
@@ -1640,7 +1642,7 @@ firc_err_t firc_dot_query(firc_dot_t *d, uint16_t url_id, uint32_t mark, const u
     }
     size_t idx = url_slot_index(url_id);
     if (idx == 0 || idx >= FIRC_DOT_SLOTS || !d->urls[idx].active || d->urls[idx].id != url_id) {
-        return FIRC_ERR_NOT_FOUND;
+        return FIRC_ERR_NOENT;
     }
     if (!dot_ensure_started(d)) { return FIRC_ERR_IO; }
 

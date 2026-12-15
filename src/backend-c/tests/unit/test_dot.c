@@ -532,7 +532,7 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
         char qname[32];
         snprintf(qname, sizeof(qname), "%c%02d.pipe.test", (char)('a' + (i % 26)), i);
         uint8_t q[128];
-        size_t ql = make_query(q, sizeof(q), 0x4242u, qname);
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0x4242u), qname);
         uint64_t tk = 0;
         ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 3000, on_q_done, &res[i], &tk));
         res[i].loop = NULL; /* do not stop loop early on first one */
@@ -583,7 +583,7 @@ static enum greatest_test_res check_session_resumption(srv_mode_t mode)
 
     for (int k = 0; k < 2; k++) {
         uint8_t q[128];
-        size_t ql = make_query(q, sizeof(q), (uint16_t)(0x5100u + k), "resume.test");
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0x5100u + (unsigned)k), "resume.test");
         query_res_t res = {.loop = loop};
         atomic_init(&res.pending, 1);
         uint64_t tk = 0;
@@ -807,7 +807,7 @@ TEST bootstrap_coalesces_concurrent_queries_and_filters_sinks(void)
         memset(&res[i], 0, sizeof(res[i]));
         atomic_init(&res[i].pending, 1);
         uint8_t q[128];
-        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xa000u + i), "coalesce.test");
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xa000u + (unsigned)i), "coalesce.test");
         uint64_t tk = 0;
         ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res[i], &tk));
     }
