@@ -132,6 +132,9 @@
   );
   let catalogOpen = $state(false);
   let catalogActive = $state(-1);
+  let urlInput: HTMLInputElement | undefined;
+  let catalogPanel: HTMLDivElement | undefined;
+  let catalogPointerInside = false;
   let catalogQuery = $derived(isUrlText(url) ? "" : url.trim());
   let full = $derived(rows.length >= LISTS_MAX);
   let catalogShown = $derived(!full && catalogOpen && catalogQuery !== "");
@@ -219,6 +222,28 @@
 
   function pickCatalog(row: CatalogRow) {
     if (!addRow(row.url)) url = row.url;
+    catalogPointerInside = false;
+    catalogOpen = false;
+    catalogActive = -1;
+  }
+
+  function onDocumentPointerDown(e: PointerEvent) {
+    if (!catalogOpen) return;
+    const target = e.target as Node | null;
+    if (target && (catalogPanel?.contains(target) || urlInput?.contains(target))) {
+      catalogPointerInside = !e.defaultPrevented && Boolean(catalogPanel?.contains(target));
+      return;
+    }
+    catalogPointerInside = false;
+    catalogOpen = false;
+    catalogActive = -1;
+  }
+
+  function onUrlBlur() {
+    if (catalogPointerInside) {
+      catalogPointerInside = false;
+      return;
+    }
     catalogOpen = false;
     catalogActive = -1;
   }
@@ -269,6 +294,7 @@
   $effect(() => {
     if (!open) {
       seededFor = null;
+      catalogPointerInside = false;
       providerFiles = {};
       providerFailed = {};
       return;
@@ -294,6 +320,7 @@
     url = "";
     interval = group?.lists?.[0]?.interval ?? 86400;
     resetPreview();
+    catalogPointerInside = false;
     catalogOpen = false;
     catalogActive = -1;
     dnsMode = modeOf(group?.resolve);
@@ -584,6 +611,8 @@
   </div>
 {/snippet}
 
+<svelte:document onpointerdown={onDocumentPointerDown} />
+
 <GenericDialog
   {open}
   title={mode === "create" ? t("New Group") : t("Group Settings")}
@@ -815,6 +844,7 @@
           <div class="group-dialog-input-wrapper gd-list-field">
             <span class="icon"><Link size={18} /></span>
             <input
+              bind:this={urlInput}
               id="gd-url"
               type="text"
               role="combobox"
@@ -830,7 +860,7 @@
               bind:value={url}
               oninput={onUrlInput}
               onkeydown={onUrlKey}
-              onblur={() => (catalogOpen = false)}
+              onblur={onUrlBlur}
               placeholder="https://example.com/list.txt"
               disabled={full}
               class:invalid={urlInvalid || urlTaken}
@@ -842,7 +872,7 @@
         </div>
         <span class="catalog-status" role="status">{catalogStatus}</span>
         {#if catalogShown}
-          <div class="catalog-panel" id="gd-url-catalog">
+          <div class="catalog-panel" id="gd-url-catalog" bind:this={catalogPanel}>
             {#if catalogHits.rows.length > 0}
               <ul role="listbox" aria-label={t("Address or name")}>
                 {#each catalogHits.rows as hit, i (i)}
@@ -852,7 +882,9 @@
                     role="option"
                     aria-selected={i === catalogActive}
                     class:active={i === catalogActive}
-                    onpointerdown={(e) => e.preventDefault()}
+                    onpointerdown={(e) => {
+                      if (e.pointerType === "mouse") e.preventDefault();
+                    }}
                     onclick={() => pickCatalog(hit)}
                   >
                     <span class="catalog-name">{hit.name}</span>
