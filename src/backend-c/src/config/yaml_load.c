@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 #include "firc/fakeip.h"
+#include "firc/hostsval.h"
 #include "firc/regdomain.h"
 #include "firc/resolver_addr.h"
 #include "firc/settings.h"
@@ -395,6 +396,8 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
                              &c->dns_proxy.disable_remap53, &err));
         GET_OR_FAIL(get_bool(map_get(doc, dp, "disableDropAAAA"),
                              &c->dns_proxy.disable_drop_aaaa, &err));
+        GET_OR_FAIL(get_bool(map_get(doc, dp, "dropHttps"),
+                             &c->dns_proxy.drop_https, &err));
         GET_OR_FAIL(get_bool(map_get(doc, dp, "disableStats"),
                              &c->dns_proxy.disable_stats, &err));
         GET_OR_FAIL(get_duration(map_get(doc, dp, "unmatchedTtl"),
@@ -548,6 +551,7 @@ static firc_err_t load_rule(yaml_document_t *doc, node_t *n, firc_rule_t *r)
     GET_OR_FAIL(get_string(map_get(doc, n, "ports"), &r->ports, &err));
     GET_OR_FAIL(get_string(map_get(doc, n, "comment"), &r->comment, &err));
     GET_OR_FAIL(get_string(map_get(doc, n, "autolist"), &r->autolist, &err));
+    GET_OR_FAIL(get_string(map_get(doc, n, "answer"), &r->answer, &err));
     if (r->autolist != NULL && !firc_autolist_exclude_ok(r->autolist)) {
         free(r->autolist);
         r->autolist = NULL;
@@ -660,6 +664,21 @@ static firc_err_t check_dns_group(const firc_group_t *g)
     return FIRC_ERR_INVAL;
 }
 
+static firc_err_t check_hosts_group(const firc_group_t *g)
+{
+    const char *field = NULL;
+    size_t idx = SIZE_MAX;
+    const char *why = firc_group_hosts_check(g, &field, &idx);
+    if (why == NULL) { return FIRC_OK; }
+    const char *name = g->name != NULL ? g->name : "";
+    if (idx == SIZE_MAX) {
+        FIRC_ERROR("config: group \"%s\": %s", name, why);
+    } else {
+        FIRC_ERROR("config: group \"%s\", rule %zu: %s: %s", name, idx + 1, field, why);
+    }
+    return FIRC_ERR_INVAL;
+}
+
 /* url is required: a list with nothing to fetch is refused at load, naming the group */
 static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_list_t *l,
                                   const char *group_name)
@@ -693,21 +712,38 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
             if (item == NULL || item->type != YAML_MAPPING_NODE) {
                 return FIRC_ERR_INVAL;
             }
-            char *text = NULL, *type = NULL, *list_type = NULL, *proto = NULL, *ports = NULL;
+            char *text = NULL, *type = NULL, *list_type = NULL, *proto = NULL, *ports = NULL, *answer = NULL;
             bool on = true, has_on = false;
             err = FIRC_OK;
             if (get_string(map_get(doc, item, "rule"), &text, &err) == GET_ERR ||
                 get_string(map_get(doc, item, "type"), &type, &err) == GET_ERR ||
                 get_string(map_get(doc, item, "list_type"), &list_type, &err) == GET_ERR ||
                 get_string(map_get(doc, item, "proto"), &proto, &err) == GET_ERR ||
-                get_string(map_get(doc, item, "ports"), &ports, &err) == GET_ERR) {
+                get_string(map_get(doc, item, "ports"), &ports, &err) == GET_ERR ||
+                get_string(map_get(doc, item, "answer"), &answer, &err) == GET_ERR) {
                 free(text);
                 free(type);
                 free(list_type);
                 free(proto);
                 free(ports);
+                free(answer);
                 return err;
             }
+            char canon[FIRC_HOSTS_ANSWER_CAP] = "";
+            const char *answer_why = NULL;
+            if (answer != NULL && answer[0] != '\0' && !firc_hosts_addr_canon(answer, canon, &answer_why)) {
+                FIRC_ERROR("config: group \"%s\" list override for \"%s\": answer: %s",
+                           group_name != NULL ? group_name : "", text != NULL ? text : "",
+                           answer_why != NULL ? answer_why : "not an address or a name");
+                free(text);
+                free(type);
+                free(list_type);
+                free(proto);
+                free(ports);
+                free(answer);
+                return FIRC_ERR_INVAL;
+            }
+            free(answer);
             node_t *en = map_get(doc, item, "enable");
             if (en != NULL && !node_is_null(en)) {
                 if (get_bool(en, &on, &err) == GET_ERR) {
@@ -746,7 +782,8 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
             if (text != NULL && !key_is_regex && strpbrk(text, "\\^$()[]{}|+") == NULL) {
                 firc_rule_fold_name(text);
             }
-            firc_sub_rule_key_t key = {.text = text, .list_type = list_type, .proto = proto, .ports = ports};
+            firc_sub_rule_key_t key = {
+                .text = text, .list_type = list_type, .proto = proto, .ports = ports, .answer = canon};
             err = firc_group_list_set_override(l, &key, type, has_on ? &on : NULL);
             free(text);
             free(type);
@@ -934,6 +971,7 @@ static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
     }
 
     err = check_dns_group(g);
+    if (err == FIRC_OK) { err = check_hosts_group(g); }
     if (err != FIRC_OK) {
         return err;
     }

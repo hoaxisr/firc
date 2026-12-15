@@ -199,7 +199,7 @@ TEST a_line_with_no_type_is_dropped(void) {
     firc_sub_rules_t rules;
     firc_sub_rules_init(&rules);
     ASSERT_EQ(FIRC_OK, firc_sub_parse_rules(list, &rules));
-    ASSERT_EQ_FMTm("only the two that are names", (size_t)2, rules.n, "%zu");
+    ASSERT_EQ_FMTm("only the names and the hosts line's name", (size_t)3, rules.n, "%zu");
     for (size_t i = 0; i < rules.n; i++) {
         ASSERTm("and every one kept has a type",
                 firc_sub_rules_type(&rules, i) != NULL && firc_sub_rules_type(&rules, i)[0] != '\0');
@@ -478,7 +478,7 @@ TEST the_dropped_count_counts_lines(void) {
     firc_sub_rules_t rules;
     firc_sub_rules_init(&rules);
     size_t dropped = 99;
-    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("0.0.0.0 tracker.example,also junk\n"
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("bad name,also junk\n"
                                                     "ok.example.com\n",
                                                     &rules, &dropped));
     ASSERT_EQ_FMT((size_t)1, rules.n, "%zu");
@@ -981,6 +981,171 @@ TEST a_prefilled_out_survives_a_refused_or_cancelled_parse(void) {
     PASS();
 }
 
+static const char *answer_of(const firc_sub_rules_t *rs, size_t i) {
+    const char *a = firc_sub_rules_answer(rs, i);
+    return a != NULL ? a : "(none)";
+}
+
+TEST a_hosts_line_gives_one_rule_per_name(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("162.159.138.232 discord.com updates.discord.com\n", &rules,
+                                                    &dropped));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+    ASSERT_STR_EQ("discord.com", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("updates.discord.com", firc_sub_rules_text(&rules, 1));
+    for (size_t i = 0; i < rules.n; i++) {
+        ASSERT_STR_EQ(FIRC_RULE_DOMAIN, firc_sub_rules_type(&rules, i));
+        ASSERT_STR_EQ(FIRC_RULE_DOMAIN, firc_sub_rules_list_type(&rules, i));
+        ASSERT_STR_EQ("162.159.138.232", answer_of(&rules, i));
+        ASSERT_EQ(NULL, firc_sub_rules_proto(&rules, i));
+    }
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST two_addresses_for_one_name_are_two_rules(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules("1.2.3.4 a.example\n5.6.7.8 a.example\n", &rules));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_STR_EQ("a.example", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("1.2.3.4", answer_of(&rules, 0));
+    ASSERT_STR_EQ("a.example", firc_sub_rules_text(&rules, 1));
+    ASSERT_STR_EQ("5.6.7.8", answer_of(&rules, 1));
+    ASSERT_FALSE(firc_id_equal(firc_sub_rules_id(&rules, 0), firc_sub_rules_id(&rules, 1)));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST the_same_pair_twice_is_one_rule(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("1.2.3.4 A.Example\n"
+                                                    "1.2.3.4\ta.example.\n"
+                                                    "2001:DB8::10 a.example\n"
+                                                    "2001:db8::0:10 a.example\n"
+                                                    "a.example\n",
+                                                    &rules, &dropped));
+    ASSERT_EQ_FMT((size_t)3, rules.n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+    ASSERT_STR_EQ("1.2.3.4", answer_of(&rules, 0));
+    ASSERT_STR_EQ("2001:db8::10", answer_of(&rules, 1));
+    ASSERT_STR_EQ("a.example", firc_sub_rules_text(&rules, 2));
+    ASSERT_EQ(NULL, firc_sub_rules_answer(&rules, 2));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_hosts_line_comment_is_cut(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("10.0.0.1 a.lan # nas\n10.0.0.2 b.lan#tv box\n", &rules,
+                                                    &dropped));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+    ASSERT_STR_EQ("a.lan", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("10.0.0.1", answer_of(&rules, 0));
+    ASSERT_STR_EQ("b.lan", firc_sub_rules_text(&rules, 1));
+    ASSERT_STR_EQ("10.0.0.2", answer_of(&rules, 1));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_v6_hosts_line_parses(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules("2001:db8::10 example.org\n::ffff:1.2.3.4 v.example\n", &rules));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_STR_EQ("example.org", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ(FIRC_RULE_DOMAIN, firc_sub_rules_type(&rules, 0));
+    ASSERT_STR_EQ("2001:db8::10", answer_of(&rules, 0));
+    ASSERT_STR_EQ("::ffff:1.2.3.4", answer_of(&rules, 1));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_lone_ip_is_still_a_subnet(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("10.0.0.1\n  2001:db8::1  \n10.0.0.2 # gateway\n", &rules,
+                                                    &dropped));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_EQ_FMTm("an address with only a comment is no hosts line", (size_t)1, dropped, "%zu");
+    ASSERT_STR_EQ("10.0.0.1", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ(FIRC_RULE_SUBNET, firc_sub_rules_type(&rules, 0));
+    ASSERT_EQ(NULL, firc_sub_rules_answer(&rules, 0));
+    ASSERT_STR_EQ("2001:db8::1", firc_sub_rules_text(&rules, 1));
+    ASSERT_STR_EQ(FIRC_RULE_SUBNET6, firc_sub_rules_type(&rules, 1));
+    ASSERT_EQ(NULL, firc_sub_rules_answer(&rules, 1));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_bad_name_on_a_hosts_line_is_a_drop(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("10.0.0.1 good.lan bad..lan also!bad\n"
+                                                    "10.0.0.2 fine.lan\n",
+                                                    &rules, &dropped));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_STR_EQ("good.lan", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("fine.lan", firc_sub_rules_text(&rules, 1));
+    ASSERT_EQ_FMT((size_t)1, dropped, "%zu");
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_refresh_keeps_each_answer_s_own_state(void) {
+    firc_sub_rules_t existing;
+    firc_sub_rules_init(&existing);
+    firc_id_t first = {{0xa1, 0, 0, 0}}, second = {{0xa2, 0, 0, 0}};
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&existing, "a.example", FIRC_RULE_DOMAIN, true, first, "1.2.3.4"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&existing, "a.example", FIRC_RULE_DOMAIN, false, second, "5.6.7.8"));
+    static const char body[] = "5.6.7.8 a.example\n1.2.3.4 a.example\n";
+    firc_sub_rules_t out;
+    firc_sub_rules_init(&out);
+    ASSERT_EQ(FIRC_OK, firc_sub_refresh_rules(body, strlen(body), &existing, &out));
+    ASSERT_EQ_FMT((size_t)2, out.n, "%zu");
+    ASSERT_STR_EQ("5.6.7.8", answer_of(&out, 0));
+    ASSERT(firc_id_equal(second, firc_sub_rules_id(&out, 0)));
+    ASSERT_FALSE(firc_sub_rules_enable(&out, 0));
+    ASSERT_STR_EQ("1.2.3.4", answer_of(&out, 1));
+    ASSERT(firc_id_equal(first, firc_sub_rules_id(&out, 1)));
+    ASSERT(firc_sub_rules_enable(&out, 1));
+    firc_sub_rules_free(&existing);
+    firc_sub_rules_free(&out);
+    PASS();
+}
+
+TEST a_changed_address_is_a_changed_list(void) {
+    firc_sub_rules_t left, right, same;
+    firc_sub_rules_init(&left);
+    firc_sub_rules_init(&right);
+    firc_sub_rules_init(&same);
+    firc_id_t id = {{7, 7, 7, 7}};
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&left, "a", FIRC_RULE_DOMAIN, true, id, "1.2.3.4"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&right, "a", FIRC_RULE_DOMAIN, true, id, "5.6.7.8"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&same, "a", FIRC_RULE_DOMAIN, true, id, "1.2.3.4"));
+    ASSERT_FALSE(same_rules(&left, &right));
+    ASSERT(same_rules(&left, &same));
+    firc_sub_rules_t bare;
+    firc_sub_rules_init(&bare);
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&bare, "a", FIRC_RULE_DOMAIN, true, id));
+    ASSERT_FALSE(same_rules(&left, &bare));
+    firc_sub_rules_free(&left);
+    firc_sub_rules_free(&right);
+    firc_sub_rules_free(&same);
+    firc_sub_rules_free(&bare);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1027,5 +1192,14 @@ int main(int argc, char **argv)
     RUN_TEST(a_changed_protocol_is_a_changed_list);
     RUN_TEST(one_text_under_two_types_keeps_both_across_a_sync);
     RUN_TEST(a_prefilled_out_survives_a_refused_or_cancelled_parse);
+    RUN_TEST(a_hosts_line_gives_one_rule_per_name);
+    RUN_TEST(two_addresses_for_one_name_are_two_rules);
+    RUN_TEST(the_same_pair_twice_is_one_rule);
+    RUN_TEST(a_hosts_line_comment_is_cut);
+    RUN_TEST(a_v6_hosts_line_parses);
+    RUN_TEST(a_lone_ip_is_still_a_subnet);
+    RUN_TEST(a_bad_name_on_a_hosts_line_is_a_drop);
+    RUN_TEST(a_refresh_keeps_each_answer_s_own_state);
+    RUN_TEST(a_changed_address_is_a_changed_list);
     GREATEST_MAIN_END();
 }

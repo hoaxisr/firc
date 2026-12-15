@@ -310,7 +310,7 @@ void firc_matcher_free(firc_matcher_t *m)
 }
 
 /* Is `s` already what firc_rule_fold_name would make of it? */
-static bool is_folded(const char *s)
+bool firc_rule_is_folded(const char *s)
 {
     size_t n = strlen(s);
     if (n == 0) {
@@ -347,7 +347,7 @@ static firc_err_t add_name(firc_matcher_t *m, name_set_t *set, const char *rule,
 {
     char *copy = NULL;
     const char *text = rule;
-    if (!borrow || !is_folded(rule)) {
+    if (!borrow || !firc_rule_is_folded(rule)) {
         copy = strdup(rule);
         if (copy == NULL) {
             return FIRC_ERR_NOMEM;

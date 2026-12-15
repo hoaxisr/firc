@@ -80,6 +80,8 @@ static const char *decision_name(uint8_t d) {
     case FIRC_DNS_PASSED: return "passed";
     case FIRC_DNS_BLOCKED: return "blocked";
     case FIRC_DNS_DNS_ONLY: return "dns-only";
+    case FIRC_DNS_HOSTS: return "hosts";
+    case FIRC_DNS_HTTPS_CUT: return "https-cut";
     }
     return "passed";
 }
@@ -850,6 +852,9 @@ static char *interfaces_body(const firc_system_ctx_t *ctx, const firc_kn_aliases
         cJSON *dns = cJSON_CreateObject();
         cJSON_AddStringToObject(dns, "id", FIRC_IFACE_DNS);
         cJSON_AddItemToArray(arr, dns);
+        cJSON *hosts = cJSON_CreateObject();
+        cJSON_AddStringToObject(hosts, "id", FIRC_IFACE_HOSTS);
+        cJSON_AddItemToArray(arr, hosts);
         for (size_t i = 0; i < n; i++) {
             cJSON *item = cJSON_CreateObject();
             cJSON_AddStringToObject(item, "id", ifaces[i].id);

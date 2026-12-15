@@ -54,7 +54,11 @@
     if (interfaces.list.length === 0) void fetchInterfaces();
   });
 
-  const offered = $derived(groups.filter((g) => g.interface !== "block" && g.interface !== "dns"));
+  const offered = $derived(
+    groups.filter(
+      (g) => g.interface !== "block" && g.interface !== "dns" && g.interface !== "hosts",
+    ),
+  );
   const current = $derived(groups.find((g) => g.id === value));
   const tunnels = $derived([
     ...interfaces.list.filter((i) => i.role === "tunnel"),

@@ -31,6 +31,7 @@ typedef struct firc_dnsproxy_config {
     uint32_t max_concurrent;
     uint32_t max_idle_conns;
     bool disable_drop_aaaa;
+    bool drop_https;
     uint32_t hold_ms;
     uint32_t max_held; /* 0 = max_concurrent */
 } firc_dnsproxy_config_t;
@@ -116,6 +117,7 @@ typedef struct firc_dnsproxy_route {
     bool blocked; /* the proxy answers with `answer` itself */
     firc_block_answer_t answer;
     firc_id_t owner;
+    struct firc_hosts_reply *hosts;
 } firc_dnsproxy_route_t;
 
 /* True, with *out filled, when the query goes through a group's tunnel. */
@@ -137,6 +139,12 @@ typedef void (*firc_dnsproxy_blocked_cb)(void *ud, const firc_dns_msg_t *query, 
 
 /* NULL tells no one. Loop thread, or before start. */
 void firc_dnsproxy_set_blocked(firc_dnsproxy_t *p, firc_dnsproxy_blocked_cb fn, void *ud);
+
+typedef void (*firc_dnsproxy_answered_cb)(void *ud, const firc_dns_msg_t *query, const uint8_t *resp, size_t rlen,
+                                          const firc_ip_t *client, firc_dns_decision_t why,
+                                          firc_dns_resolver_t resolver);
+
+void firc_dnsproxy_set_answered(firc_dnsproxy_t *p, firc_dnsproxy_answered_cb fn, void *ud);
 
 /* Told once of every query the proxy parsed and answers, after the owner decision; owner is zero when none.
  * Never for a query it dropped or could not parse, nor for a cache refresh. */
@@ -201,6 +209,8 @@ uint64_t firc_dnsproxy_inflight(const firc_dnsproxy_t *p);
 
 /* Loop thread. */
 void firc_dnsproxy_set_disable_drop_aaaa(firc_dnsproxy_t *p, bool disable_drop_aaaa);
+void firc_dnsproxy_set_drop_https(firc_dnsproxy_t *p, bool on);
+bool firc_dnsproxy_drop_https(const firc_dnsproxy_t *p);
 
 /* Copies addr; the proxy is unchanged on error. Loop thread only. */
 firc_err_t firc_dnsproxy_set_upstream(firc_dnsproxy_t *p, const char *addr, uint16_t port);

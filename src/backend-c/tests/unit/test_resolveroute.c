@@ -9,6 +9,7 @@
 
 #include "firc/dnspipeline.h"
 #include "firc/fakeip.h"
+#include "firc/hosts.h"
 #include "firc/log.h"
 #include "firc/resolveroute.h"
 #include "firc/rulesnap.h"
@@ -269,6 +270,20 @@ TEST a_block_route_says_firc_answers_its_names(void)
     ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
     firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
     ASSERT_STR_EQ("uses the common upstream: a blackhole group has no tunnel", buf);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_hosts_route_says_it_answers_its_names_itself(void)
+{
+    firc_group_t *g = group("hs", FIRC_IFACE_HOSTS, 1);
+    firc_resolve_input_t in = {.group = g, .iface = FIRC_IFACE_HOSTS, .mark = MARK1, .blackhole = true};
+    firc_resolve_table_t t = {0};
+    char buf[256];
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("answers its names itself", buf);
     firc_resolve_table_free(&t);
     firc_group_free(g);
     PASS();
@@ -580,6 +595,293 @@ TEST a_block_owner_is_claimed_without_a_route(void)
     firc_resolve_router_free(router);
     firc_dns_pipeline_destroy(pl);
     firc_config_clear(&cfg);
+    PASS();
+}
+
+static void add_answer_rule(firc_group_t *g, const char *domain, const char *answer)
+{
+    firc_rule_t *r = firc_rule_new();
+    r->id = test_random_id();
+    firc_strset(&r->type, "domain");
+    firc_strset(&r->rule, domain);
+    firc_strset(&r->answer, answer);
+    r->enable = true;
+    firc_group_add_rule(g, r);
+}
+
+static void admit_only(firc_group_t *g, const char *cidr)
+{
+    g->devices.allow = calloc(1, sizeof(char *));
+    g->devices.allow[0] = strdup(cidr);
+    g->devices.n_allow = 1;
+}
+
+typedef struct {
+    firc_config_t cfg;
+    firc_dns_pipeline_t *pl;
+    firc_resolve_router_t *router;
+} hosts_fx_t;
+
+static firc_group_t *hosts_fx_group(hosts_fx_t *fx, const char *name, const char *iface, uint8_t id)
+{
+    firc_group_t *g = group(name, iface, id);
+    firc_config_add_group(&fx->cfg, g);
+    return g;
+}
+
+static bool hosts_fx_up(hosts_fx_t *fx)
+{
+    fx->pl = firc_dns_pipeline_create();
+    fx->router = firc_resolve_router_new(fx->pl);
+    if (fx->pl == NULL || fx->router == NULL) { return false; }
+    firc_dns_pipeline_set_snapshot(fx->pl, firc_ruleset_snapshot_build(&fx->cfg));
+    return true;
+}
+
+static void hosts_fx_down(hosts_fx_t *fx)
+{
+    firc_resolve_router_free(fx->router);
+    firc_dns_pipeline_destroy(fx->pl);
+    firc_config_clear(&fx->cfg);
+}
+
+static bool hosts_decide(hosts_fx_t *fx, const char *name, uint16_t qtype, const char *client, firc_dnsproxy_route_t *out)
+{
+    firc_ip_t c = {.len = 4};
+    inet_pton(AF_INET, client, c.b);
+    firc_dns_msg_t *q = query(name, qtype);
+    memset(out, 0x5a, sizeof(*out));
+    bool got = firc_resolve_router_decide(fx->router, q, &c, out);
+    firc_dns_msg_free(q);
+    return got;
+}
+
+TEST a_hosts_owner_is_claimed_with_its_addresses(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h, "a.test", "10.0.0.1");
+    add_answer_rule(h, "a.test", "10.0.0.2");
+    add_answer_rule(h, "a.test", "fd00::1");
+    ASSERT(hosts_fx_up(&fx));
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "a.test", FIRC_DNS_TYPE_AAAA, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    ASSERT_FALSE(r.blocked);
+    ASSERT(firc_id_equal(h->id, r.owner));
+    ASSERT(firc_id_equal(h->id, r.group_id));
+    ASSERT_EQ(0u, r.mark);
+    ASSERT_EQ((size_t)0, r.n_servers);
+    ASSERT_FALSE(r.dns_only);
+    firc_hosts_reply_t got = *r.hosts;
+    free(r.hosts);
+    ASSERT_EQ(0u, (unsigned)got.n_cname);
+    ASSERT_FALSE(got.upstream);
+    ASSERT_FALSE(got.servfail);
+    ASSERT_EQ(2u, (unsigned)got.final.n4);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x01", got.final.v4[0], 4);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x02", got.final.v4[1], 4);
+    ASSERT_EQ(1u, (unsigned)got.final.n6);
+    ASSERT_EQ(0xfd, got.final.v6[0][0]);
+    ASSERT_EQ(0x01, got.final.v6[0][15]);
+
+    firc_dns_msg_t *q = query("a.test", 1);
+    q->questions[0].qclass = 3;
+    firc_ip_t c = {{192, 168, 1, 5}, 4};
+    memset(&r, 0x5a, sizeof(r));
+    ASSERT_FALSE(firc_resolve_router_decide(fx.router, q, &c, &r));
+    ASSERT(r.hosts == NULL);
+    firc_dns_msg_free(q);
+    hosts_fx_down(&fx);
+    PASS();
+}
+
+TEST a_hosts_owner_whose_table_misses_the_name_is_servfail(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h, "a.test", "10.0.0.1");
+    fx.pl = firc_dns_pipeline_create();
+    fx.router = firc_resolve_router_new(fx.pl);
+    ASSERT(fx.pl != NULL && fx.router != NULL);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&fx.cfg);
+    ASSERT(snap != NULL && snap->n_groups == 1 && snap->groups[0]->hosts != NULL);
+    firc_hosts_table_free(snap->groups[0]->hosts);
+    snap->groups[0]->hosts = firc_hosts_table_new();
+    firc_dns_pipeline_set_snapshot(fx.pl, snap);
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "a.test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    firc_hosts_reply_t got = *r.hosts;
+    free(r.hosts);
+    hosts_fx_down(&fx);
+    ASSERT_EQ(0u, (unsigned)got.n_cname);
+    ASSERT_FALSE(got.upstream);
+    ASSERT(got.servfail);
+    PASS();
+}
+
+TEST a_hosts_chain_follows_hosts_targets(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h1 = hosts_fx_group(&fx, "h1", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h1, "a.test", "b.test");
+    add_answer_rule(h1, "c.test", "10.0.0.3");
+    firc_group_t *h2 = hosts_fx_group(&fx, "h2", FIRC_IFACE_HOSTS, 2);
+    add_answer_rule(h2, "b.test", "c.test");
+    ASSERT(hosts_fx_up(&fx));
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "A.Test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    ASSERT(firc_id_equal(h1->id, r.owner));
+    firc_hosts_reply_t got = *r.hosts;
+    free(r.hosts);
+    ASSERT_EQ(2u, (unsigned)got.n_cname);
+    ASSERT_STR_EQ("b.test", got.cname[0]);
+    ASSERT_STR_EQ("c.test", got.cname[1]);
+    ASSERT_FALSE(got.upstream);
+    ASSERT_FALSE(got.servfail);
+    ASSERT_EQ(1u, (unsigned)got.final.n4);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x03", got.final.v4[0], 4);
+    hosts_fx_down(&fx);
+    PASS();
+}
+
+TEST a_hosts_loop_is_servfail(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h, "a.test", "b.test");
+    add_answer_rule(h, "b.test", "a.test");
+    add_answer_rule(h, "self.test", "self.test");
+    ASSERT(hosts_fx_up(&fx));
+    const char *names[] = {"a.test", "self.test"};
+    for (size_t i = 0; i < 2; i++) {
+        firc_dnsproxy_route_t r;
+        ASSERT(hosts_decide(&fx, names[i], FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+        ASSERT(r.hosts != NULL);
+        bool servfail = r.hosts->servfail;
+        free(r.hosts);
+        ASSERT(servfail);
+    }
+    hosts_fx_down(&fx);
+    PASS();
+}
+
+TEST a_ninth_step_is_servfail(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    for (int i = 0; i < 9; i++) {
+        char from[16], to[16];
+        snprintf(from, sizeof(from), "n%d.test", i);
+        snprintf(to, sizeof(to), "n%d.test", i + 1);
+        add_answer_rule(h, from, to);
+    }
+    add_answer_rule(h, "n9.test", "10.0.0.9");
+    ASSERT(hosts_fx_up(&fx));
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "n0.test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    firc_hosts_reply_t nine = *r.hosts;
+    free(r.hosts);
+    ASSERT(nine.servfail);
+    ASSERT(nine.n_cname <= 8);
+    ASSERT_EQ(0u, (unsigned)nine.final.n4);
+    ASSERT(hosts_decide(&fx, "n1.test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    firc_hosts_reply_t got = *r.hosts;
+    free(r.hosts);
+    ASSERT_FALSE(got.servfail);
+    ASSERT_EQ(8u, (unsigned)got.n_cname);
+    ASSERT_STR_EQ("n2.test", got.cname[0]);
+    ASSERT_STR_EQ("n9.test", got.cname[7]);
+    ASSERT_EQ(1u, (unsigned)got.final.n4);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x09", got.final.v4[0], 4);
+    hosts_fx_down(&fx);
+    PASS();
+}
+
+TEST a_chain_leaving_the_hosts_groups_goes_upstream(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h, "out.test", "www.example.com");
+    add_answer_rule(h, "nobody.test", "www.example.org");
+    add_answer_rule(h, "x.test", "lan.test");
+    firc_group_t *routed = hosts_fx_group(&fx, "nl", "nwg0", 2);
+    add_namespace_rule(routed, "example.com");
+    firc_group_t *lan = hosts_fx_group(&fx, "lan", FIRC_IFACE_HOSTS, 3);
+    add_answer_rule(lan, "lan.test", "10.0.0.4");
+    admit_only(lan, "192.168.1.0/24");
+    ASSERT(hosts_fx_up(&fx));
+
+    const char *names[] = {"out.test", "nobody.test"};
+    const char *targets[] = {"www.example.com", "www.example.org"};
+    for (size_t i = 0; i < 2; i++) {
+        firc_dnsproxy_route_t r;
+        ASSERT(hosts_decide(&fx, names[i], FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+        ASSERT(r.hosts != NULL);
+        firc_hosts_reply_t got = *r.hosts;
+        free(r.hosts);
+        ASSERT(got.upstream);
+        ASSERT_FALSE(got.servfail);
+        ASSERT_EQ(1u, (unsigned)got.n_cname);
+        ASSERT_STR_EQ(targets[i], got.cname[0]);
+        ASSERT_EQ(0u, (unsigned)got.final.n4);
+    }
+
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "x.test", FIRC_DNS_TYPE_A, "10.0.0.5", &r));
+    ASSERT(r.hosts != NULL);
+    bool denied_upstream = r.hosts->upstream;
+    free(r.hosts);
+    ASSERT(denied_upstream);
+    ASSERT(hosts_decide(&fx, "x.test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT(r.hosts != NULL);
+    firc_hosts_reply_t got = *r.hosts;
+    free(r.hosts);
+    ASSERT_FALSE(got.upstream);
+    ASSERT_EQ(1u, (unsigned)got.final.n4);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x04", got.final.v4[0], 4);
+    hosts_fx_down(&fx);
+    PASS();
+}
+
+TEST a_device_the_hosts_group_denies_gets_the_next_group(void)
+{
+    hosts_fx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&fx.cfg));
+    firc_group_t *h = hosts_fx_group(&fx, "h", FIRC_IFACE_HOSTS, 1);
+    add_answer_rule(h, "a.test", "10.0.0.1");
+    admit_only(h, "192.168.1.0/24");
+    firc_group_t *ads = hosts_fx_group(&fx, "ads", FIRC_IFACE_BLOCK, 2);
+    ads->block = FIRC_BLOCK_NXDOMAIN;
+    add_namespace_rule(ads, "a.test");
+    ASSERT(hosts_fx_up(&fx));
+    firc_dnsproxy_route_t r;
+    ASSERT(hosts_decide(&fx, "a.test", FIRC_DNS_TYPE_A, "10.0.0.5", &r));
+    ASSERT(r.blocked);
+    ASSERT(r.hosts == NULL);
+    ASSERT(firc_id_equal(ads->id, r.owner));
+    ASSERT(hosts_decide(&fx, "a.test", FIRC_DNS_TYPE_A, "192.168.1.5", &r));
+    ASSERT_FALSE(r.blocked);
+    ASSERT(r.hosts != NULL);
+    free(r.hosts);
+    hosts_fx_down(&fx);
     PASS();
 }
 
@@ -1538,6 +1840,7 @@ int main(int argc, char **argv)
     RUN_TEST(the_generation_moves_only_on_a_real_change);
     RUN_TEST(each_route_is_described_for_the_log);
     RUN_TEST(a_block_route_says_firc_answers_its_names);
+    RUN_TEST(a_hosts_route_says_it_answers_its_names_itself);
     RUN_TEST(a_publish_logs_what_changed_and_hands_out_copies);
     RUN_TEST(the_owner_of_a_covered_query_is_routed_by_value);
     RUN_TEST(a_query_with_no_client_address_is_routed_like_the_pipeline_covers_it);
@@ -1549,6 +1852,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_route_names_the_active_entry_not_the_first);
     RUN_TEST(cross_v6_needs_both_v6_and_kernel_tcp);
     RUN_TEST(a_block_owner_is_claimed_without_a_route);
+    RUN_TEST(a_hosts_owner_is_claimed_with_its_addresses);
+    RUN_TEST(a_hosts_owner_whose_table_misses_the_name_is_servfail);
+    RUN_TEST(a_hosts_chain_follows_hosts_targets);
+    RUN_TEST(a_hosts_loop_is_servfail);
+    RUN_TEST(a_ninth_step_is_servfail);
+    RUN_TEST(a_chain_leaving_the_hosts_groups_goes_upstream);
+    RUN_TEST(a_device_the_hosts_group_denies_gets_the_next_group);
     RUN_TEST(the_owner_is_reported_when_the_route_is_declined);
     RUN_TEST(a_dns_group_is_usable_without_a_mark);
     RUN_TEST(a_routed_group_without_a_mark_stays_unusable_with_doh);

@@ -4,8 +4,10 @@
 
 #include "subparse_internal.h"
 
+#include "firc/hostsval.h"
 #include "firc/match.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <pcre2.h>
@@ -249,6 +251,7 @@ typedef struct rule_key {
     bool enable;
     const char *proto;
     const char *ports;
+    const char *answer;
 } rule_key_t;
 
 /* *oom is set when the comparison itself couldn't be made, never reported as "not equal" */
@@ -335,7 +338,7 @@ static bool eq_type_text(const firc_sub_rules_t *rs, uint32_t idx, const rule_ke
     const char *t = firc_sub_rules_text(rs, idx);
     return rs->v[idx].type == key->type && strncmp(t, key->text, key->len) == 0 && t[key->len] == '\0' &&
            spec_eq(firc_sub_rules_proto(rs, idx), key->proto) &&
-           spec_eq(firc_sub_rules_ports(rs, idx), key->ports);
+           spec_eq(firc_sub_rules_ports(rs, idx), key->ports) && spec_eq(firc_sub_rules_answer(rs, idx), key->answer);
 }
 
 /* the refresh's key: list_type + text + spec, so a text repeating under two list types keeps its own entry */
@@ -345,7 +348,7 @@ static bool eq_text(const firc_sub_rules_t *rs, uint32_t idx, const rule_key_t *
     const char *t = firc_sub_rules_text(rs, idx);
     return rs->v[idx].list_type == key->type && strncmp(t, key->text, key->len) == 0 &&
            t[key->len] == '\0' && spec_eq(firc_sub_rules_proto(rs, idx), key->proto) &&
-           spec_eq(firc_sub_rules_ports(rs, idx), key->ports);
+           spec_eq(firc_sub_rules_ports(rs, idx), key->ports) && spec_eq(firc_sub_rules_answer(rs, idx), key->answer);
 }
 
 /* ASCII whitespace only; unicode spaces aren't expected in subscription lists */
@@ -382,8 +385,8 @@ struct firc_sub_sink {
     firc_id_pool_t *ids;
 };
 
-firc_err_t firc_sub_sink_take(firc_sub_sink_t *s, char *piece, const char *type, const char *proto,
-                              const char *ports, bool *took)
+static firc_err_t sink_take(firc_sub_sink_t *s, char *piece, const char *type, const char *proto,
+                            const char *ports, const char *answer, bool *took)
 {
     *took = false;
     /* only a guessed line (type==NULL) gets trim-and-skip-# treatment; a typed empty value is a drop, not a no-op */
@@ -431,7 +434,7 @@ firc_err_t firc_sub_sink_take(firc_sub_sink_t *s, char *piece, const char *type,
         return FIRC_OK; /* took nothing; the caller decides if that is a drop */
     }
     rule_key_t key = {.text = text, .len = strlen(text), .type = firc_rule_type_index(t),
-                      .proto = proto, .ports = ports};
+                      .proto = proto, .ports = ports, .answer = answer};
     uint32_t h = fnv1a_n(text, key.len) ^ type_salt(key.type);
     firc_err_t err = FIRC_OK;
     if (idx_set_find(s->seen, h, s->out, eq_type_text, &key, NULL) != NULL) {
@@ -439,12 +442,51 @@ firc_err_t firc_sub_sink_take(firc_sub_sink_t *s, char *piece, const char *type,
     } else {
         firc_id_t id;
         err = next_unique_id(s->used, s->ids, &id);
-        if (err == FIRC_OK) { err = firc_sub_rules_push_spec(s->out, text, t, true, id, proto, ports); }
+        if (err == FIRC_OK) {
+            err = answer != NULL ? firc_sub_rules_push_answer(s->out, text, t, true, id, answer)
+                                 : firc_sub_rules_push_spec(s->out, text, t, true, id, proto, ports);
+        }
         if (err == FIRC_OK) { err = idx_set_insert(s->seen, h, (uint32_t)(s->out->n - 1), NULL); }
         if (err == FIRC_OK) { *took = true; }
     }
     free(wrapped);
     return err;
+}
+
+firc_err_t firc_sub_sink_take(firc_sub_sink_t *s, char *piece, const char *type, const char *proto,
+                              const char *ports, bool *took)
+{
+    return sink_take(s, piece, type, proto, ports, NULL, took);
+}
+
+static firc_err_t hosts_line(firc_sub_sink_t *sink, char *raw, bool *hosts, bool *took)
+{
+    *hosts = false;
+    char *p = raw + strspn(raw, " \t");
+    size_t n = strcspn(p, " \t");
+    char first[INET6_ADDRSTRLEN];
+    uint8_t addr[16];
+    if (n == 0 || n >= sizeof(first)) { return FIRC_OK; }
+    memcpy(first, p, n);
+    first[n] = '\0';
+    int family = inet_pton(AF_INET, first, addr) == 1 ? AF_INET : inet_pton(AF_INET6, first, addr) == 1 ? AF_INET6 : 0;
+    char *rest = p + n;
+    rest += strspn(rest, " \t");
+    if (family == 0 || *rest == '\0' || *rest == '#') { return FIRC_OK; }
+    *hosts = true;
+    char answer[INET6_ADDRSTRLEN];
+    if (inet_ntop(family, addr, answer, sizeof(answer)) == NULL) { return FIRC_OK; }
+    rest[strcspn(rest, "#")] = '\0';
+    bool bad = false;
+    char *save = NULL;
+    for (char *name = strtok_r(rest, " \t", &save); name != NULL; name = strtok_r(NULL, " \t", &save)) {
+        bool one = false;
+        firc_err_t err = sink_take(sink, name, FIRC_RULE_DOMAIN, NULL, NULL, answer, &one);
+        if (err != FIRC_OK) { return err; }
+        bad = bad || !one;
+    }
+    *took = !bad;
+    return FIRC_OK;
 }
 
 firc_err_t firc_sub_parse_rules(const char *list, firc_sub_rules_t *out)
@@ -461,7 +503,9 @@ static firc_err_t parse_line(char *raw, firc_sub_sink_t *sink, size_t *dropped)
 {
     bool took = false;
     bool typed = false;
-    firc_err_t err = firc_sub_typed_line(sink, raw, &typed, &took);
+    firc_err_t err = hosts_line(sink, raw, &typed, &took);
+    if (err != FIRC_OK) { return err; }
+    if (!typed) { err = firc_sub_typed_line(sink, raw, &typed, &took); }
     if (err != FIRC_OK) { return err; }
     if (!typed) {
         err = firc_sub_sink_take(sink, raw, NULL, NULL, NULL, &took);
@@ -575,15 +619,16 @@ firc_err_t firc_sub_parse_rules_progress(const char *list, firc_sub_rules_t *out
 /* exact text tried first, then one wrap peeled off; whichever was stored FIRST wins (keeps enable deterministic) */
 static uint32_t stored_find(const idx_set_t *by_text, const firc_sub_rules_t *existing,
                             const char *derived, uint8_t list_type, const char *proto,
-                            const char *ports)
+                            const char *ports, const char *answer)
 {
     size_t n = strlen(derived);
-    rule_key_t k = {.text = derived, .len = n, .type = list_type, .proto = proto, .ports = ports};
+    rule_key_t k = {.text = derived, .len = n, .type = list_type, .proto = proto, .ports = ports,
+                    .answer = answer};
     const idx_slot_t *exact = idx_set_find(by_text, fnv1a_n(derived, n), existing, eq_text, &k, NULL);
     const idx_slot_t *peeled = NULL;
     if (n >= 9 && strncmp(derived, "\\A(?:", 5) == 0 && strcmp(derived + n - 3, ")\\z") == 0) {
         rule_key_t pk = {.text = derived + 5, .len = n - 8, .type = list_type, .proto = proto,
-                         .ports = ports};
+                         .ports = ports, .answer = answer};
         peeled = idx_set_find(by_text, fnv1a_n(derived + 5, n - 8), existing, eq_text, &pk, NULL);
     }
     if (exact != NULL && peeled != NULL) {
@@ -627,7 +672,8 @@ firc_err_t firc_sub_rules_inherit(firc_sub_rules_t *rs, const firc_sub_rules_t *
         const char *t = firc_sub_rules_text(existing, i);
         if (t[0] == '\0') { continue; }
         rule_key_t k = {.text = t, .len = strlen(t), .type = existing->v[i].list_type,
-                        .proto = firc_sub_rules_proto(existing, i), .ports = firc_sub_rules_ports(existing, i)};
+                        .proto = firc_sub_rules_proto(existing, i), .ports = firc_sub_rules_ports(existing, i),
+                        .answer = firc_sub_rules_answer(existing, i)};
         uint32_t h = fnv1a_n(t, k.len);
         if (idx_set_find(&by_text, h, existing, eq_text, &k, NULL) != NULL) { continue; }
         if ((err = idx_set_insert(&by_text, h, (uint32_t)i, NULL)) != FIRC_OK) { goto done; }
@@ -635,7 +681,8 @@ firc_err_t firc_sub_rules_inherit(firc_sub_rules_t *rs, const firc_sub_rules_t *
 
     for (size_t i = 0; i < rs->n; i++) {
         uint32_t cur = stored_find(&by_text, existing, firc_sub_rules_text(rs, i), rs->v[i].list_type,
-                                   firc_sub_rules_proto(rs, i), firc_sub_rules_ports(rs, i));
+                                   firc_sub_rules_proto(rs, i), firc_sub_rules_ports(rs, i),
+                                   firc_sub_rules_answer(rs, i));
         if (cur != IDX_EMPTY) {
             rs->v[i].id = existing->v[cur].id;
             rs->v[i].enable = existing->v[cur].enable;
@@ -676,6 +723,7 @@ static firc_err_t same_rules_key(const firc_sub_rules_t *rs, size_t i, rule_key_
     key->type = rs->v[i].type;
     key->proto = firc_sub_rules_proto(rs, i);
     key->ports = firc_sub_rules_ports(rs, i);
+    key->answer = firc_sub_rules_answer(rs, i);
     if (key->type == 0) {
         bool oom = false;
         key->type = firc_rule_type_index(firc_sub_detect_type_checked(key->text, &oom));
@@ -698,7 +746,7 @@ static bool eq_same(const firc_sub_rules_t *rs, uint32_t idx, const rule_key_t *
     }
     return mine.type == key->type && mine.enable == key->enable && firc_id_equal(mine.id, key->id) &&
            mine.len == key->len && memcmp(mine.text, key->text, key->len) == 0 &&
-           spec_eq(mine.proto, key->proto) && spec_eq(mine.ports, key->ports);
+           spec_eq(mine.proto, key->proto) && spec_eq(mine.ports, key->ports) && spec_eq(mine.answer, key->answer);
 }
 
 firc_err_t firc_sub_same_rules_checked(const firc_sub_rules_t *left, const firc_sub_rules_t *right,

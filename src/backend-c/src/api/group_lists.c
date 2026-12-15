@@ -63,13 +63,15 @@ static cJSON *list_rule_to_json(const firc_sub_rules_t *rs, size_t i) {
     const char *proto = firc_sub_rules_proto(rs, i), *ports = firc_sub_rules_ports(rs, i);
     if (proto != NULL) { cJSON_AddStringToObject(obj, "proto", proto); }
     if (ports != NULL) { cJSON_AddStringToObject(obj, "ports", ports); }
+    const char *answer = firc_sub_rules_answer(rs, i);
+    if (answer != NULL) { cJSON_AddStringToObject(obj, "answer", answer); }
     return obj;
 }
 
 #define FIRC_LIST_PREVIEW_SAMPLE 100
 
 /* counts over the whole list plus a bounded sample; dropped/unconstrained explain lines the parser couldn't use */
-static cJSON *preview_json(const firc_sub_rules_t *rules, size_t dropped, size_t unconstrained) {
+static cJSON *preview_json(const firc_sub_rules_t *rules, size_t dropped, size_t unconstrained, bool hosts) {
     cJSON *out = cJSON_CreateObject();
     cJSON *sample = cJSON_CreateArray();
     cJSON *by_type = cJSON_CreateObject();
@@ -95,6 +97,7 @@ static cJSON *preview_json(const firc_sub_rules_t *rules, size_t dropped, size_t
     cJSON_AddItemToObject(out, "byType", by_type);
     cJSON_AddNumberToObject(out, "dropped", (double)dropped);
     cJSON_AddNumberToObject(out, "unconstrained", (double)unconstrained);
+    if (hosts) { cJSON_AddNumberToObject(out, "unanswered", (double)firc_groups_unanswered(rules)); }
     return out;
 }
 
@@ -110,6 +113,7 @@ struct list_preview {
     uint32_t mark;
     firc_id_t group_id;
     bool via;
+    bool hosts;
     firc_http_deferred_t *pending; /* loop thread only; NULL once released or on a failed defer */
     firc_cancel_t *cancel;
     atomic_bool cut;
@@ -207,7 +211,7 @@ static void *preview_thread(void *arg) {
         } else if (p->parse_err != FIRC_OK) {
             preview_set(p, 500, firc_json_error(firc_err_str(p->parse_err)));
         } else {
-            preview_set(p, 200, preview_json(&rules, st.dropped, st.unconstrained));
+            preview_set(p, 200, preview_json(&rules, st.dropped, st.unconstrained, p->hosts));
         }
         firc_sub_rules_free(&rules);
     }
@@ -275,8 +279,8 @@ static bool preview_mark(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http
         return false;
     }
     const firc_group_t *g = firc_ruleset_group(rs);
-    if (firc_group_is_block(g) || firc_group_is_dns(g)) {
-        firc_http_res_write_error(res, 400, "a block or dns group downloads no list through itself");
+    if (firc_group_without_pool(g)) {
+        firc_http_res_write_error(res, 400, "a block, dns or hosts group downloads no list through itself");
         return false;
     }
     if (!firc_app_group_fetch_mark(ctx->app, id, mark)) {
@@ -312,6 +316,7 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     p->ctx = ctx;
     p->mark = mark;
     p->via = mark != 0;
+    p->hosts = firc_http_req_query_is_true(req, "hosts");
     if (p->via) { (void)firc_id_parse(firc_http_req_query(req, "group"), &p->group_id); }
     p->loop = firc_http_res_loop(res);
 
@@ -454,6 +459,10 @@ static void handle_patch_rules(firc_http_req_t *req, firc_http_res_t *res, void 
             bad = "a list rule has no comment";
             break;
         }
+        if (cJSON_GetObjectItemCaseSensitive(e, "answer") != NULL) {
+            bad = "a list rule's answer comes from its list and cannot be edited";
+            break;
+        }
         get_optional_bool(e, "enable", &edits[i].enable, &edits[i].has_enable);
         cJSON *type_j = cJSON_GetObjectItemCaseSensitive(e, "type");
         edits[i].type = cJSON_IsString(type_j) ? type_j->valuestring : NULL; /* borrowed from json */
@@ -526,7 +535,8 @@ static bool subscriber_send(list_subscriber_t *e, firc_id_t owner, const firc_gr
     firc_id_format(owner, gid);
     firc_id_format(list->id, lid);
     cJSON *payload = cJSON_CreateObject();
-    cJSON *item = firc_groups_list_json(list);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(e->ctx->app, owner);
+    cJSON *item = firc_groups_list_json(list, rs != NULL && firc_group_is_hosts(firc_ruleset_group(rs)));
     bool ok = payload != NULL && item != NULL && cJSON_AddStringToObject(payload, "groupId", gid) != NULL &&
               cJSON_AddStringToObject(payload, "listId", lid) != NULL;
     if (ok && cJSON_AddItemToObject(payload, "list", item)) {

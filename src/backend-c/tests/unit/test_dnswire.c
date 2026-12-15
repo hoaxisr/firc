@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "firc/dnswire.h"
+#include "firc/hosts.h"
 #include "firc/models.h"
 
 /* Builds a query for `labels` with `qtype`. */
@@ -460,6 +461,216 @@ TEST an_answer_blocked_in_place_echoes_one_opt(void)
     PASS();
 }
 
+static firc_dns_msg_t *hosts_query(uint16_t qtype, bool edns, bool rd)
+{
+    uint8_t buf[512];
+    const char *labels[] = {"ads", "example", "com"};
+    size_t len = build_query(buf, 0x4242, labels, 3, qtype);
+    if (!rd) { buf[2] = 0x00; }
+    if (edns) {
+        const uint8_t opt[] = {0, 0, 41, 0x10, 0x00, 0, 0, 0, 0, 0, 0};
+        memcpy(buf + len, opt, sizeof(opt));
+        len += sizeof(opt);
+        buf[11] = 1;
+    }
+    firc_dns_msg_t *q = NULL;
+    if (firc_dns_msg_parse(buf, len, &q) != FIRC_OK) { abort(); }
+    return q;
+}
+
+static firc_dns_msg_t *hosts_answer(uint16_t qtype, bool edns, bool rd, const firc_hosts_reply_t *r, uint32_t ttl)
+{
+    firc_dns_msg_t *q = hosts_query(qtype, edns, rd);
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    firc_err_t err = firc_dns_make_hosts_response(q, r, ttl, &out, &out_len);
+    firc_dns_msg_free(q);
+    if (err != FIRC_OK) { return NULL; }
+    firc_dns_msg_t *m = NULL;
+    if (firc_dns_msg_parse(out, out_len, &m) != FIRC_OK) { abort(); }
+    free(out);
+    return m;
+}
+
+static firc_hosts_reply_t two_v4_one_v6(void)
+{
+    firc_hosts_reply_t r;
+    memset(&r, 0, sizeof(r));
+    r.final.n4 = 2;
+    memcpy(r.final.v4[0], "\x0a\x00\x00\x01", 4);
+    memcpy(r.final.v4[1], "\x0a\x00\x00\x02", 4);
+    r.final.n6 = 1;
+    memcpy(r.final.v6[0], "\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", 16);
+    return r;
+}
+
+TEST a_hosts_reply_carries_every_address_of_its_family(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    firc_dns_msg_t *q = hosts_query(FIRC_DNS_TYPE_A, false, true);
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_dns_make_hosts_response(q, &r, 77, &out, &out_len));
+    firc_dns_msg_free(q);
+    static const uint8_t want[] = {
+        0x42, 0x42, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0,
+        3, 'a', 'd', 's', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 77, 0, 4, 10, 0, 0, 1,
+        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 77, 0, 4, 10, 0, 0, 2,
+    };
+    ASSERT_EQ_FMT(sizeof(want), out_len, "%zu");
+    ASSERT_MEM_EQ(want, out, sizeof(want));
+    free(out);
+
+    firc_dns_msg_t *m = hosts_answer(FIRC_DNS_TYPE_AAAA, false, true, &r, 77);
+    ASSERT(m != NULL);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_AAAA, m->answers[0].rtype);
+    ASSERT_EQ(77u, m->answers[0].ttl);
+    ASSERT_EQ(16u, (unsigned)m->answers[0].rdata_len);
+    ASSERT_MEM_EQ(r.final.v6[0], m->answers[0].rdata, 16);
+    firc_dns_msg_free(m);
+    PASS();
+}
+
+TEST a_hosts_reply_for_the_other_family_is_nodata(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    r.final.n6 = 0;
+    firc_dns_msg_t *m = hosts_answer(FIRC_DNS_TYPE_AAAA, false, true, &r, 77);
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_DNS_FLAG_QR | FIRC_DNS_FLAG_RD | FIRC_DNS_FLAG_RA, m->flags);
+    ASSERT_EQ(1u, (unsigned)m->n_questions);
+    ASSERT_EQ(FIRC_DNS_TYPE_AAAA, m->questions[0].qtype);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    ASSERT_EQ(0u, (unsigned)m->n_authority);
+    firc_dns_msg_free(m);
+
+    r = two_v4_one_v6();
+    r.final.n4 = 0;
+    m = hosts_answer(FIRC_DNS_TYPE_A, false, true, &r, 77);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    PASS();
+}
+
+TEST a_hosts_reply_for_mx_is_nodata(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    const uint16_t types[] = {FIRC_DNS_TYPE_MX, 65, 255};
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        firc_dns_msg_t *m = hosts_answer(types[i], false, true, &r, 77);
+        ASSERT(m != NULL);
+        ASSERT_EQ(FIRC_DNS_FLAG_QR | FIRC_DNS_FLAG_RD | FIRC_DNS_FLAG_RA, m->flags);
+        ASSERT_EQ(types[i], m->questions[0].qtype);
+        ASSERT_EQ(0u, (unsigned)m->n_answers);
+        ASSERT_EQ(0u, (unsigned)m->n_authority);
+        ASSERT_EQ(0u, (unsigned)m->n_additional);
+        firc_dns_msg_free(m);
+    }
+    PASS();
+}
+
+TEST a_hosts_chain_puts_cnames_first(void)
+{
+    firc_hosts_reply_t r;
+    memset(&r, 0, sizeof(r));
+    r.n_cname = 2;
+    strcpy(r.cname[0], "b.example.net");
+    strcpy(r.cname[1], "c.example.org");
+    r.final.n4 = 1;
+    memcpy(r.final.v4[0], "\x0a\x00\x00\x09", 4);
+    static const uint8_t qn[] = {3, 'a', 'd', 's', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0};
+    static const uint8_t bn[] = {1, 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'n', 'e', 't', 0};
+    static const uint8_t cn[] = {1, 'c', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'o', 'r', 'g', 0};
+
+    firc_dns_msg_t *m = hosts_answer(FIRC_DNS_TYPE_A, false, true, &r, 60);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(3u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_EQ(sizeof(qn), m->answers[0].name_len);
+    ASSERT_MEM_EQ(qn, m->answers[0].name, sizeof(qn));
+    ASSERT_EQ(sizeof(bn), m->answers[0].rdata_len);
+    ASSERT_MEM_EQ(bn, m->answers[0].rdata, sizeof(bn));
+    ASSERT_EQ(60u, m->answers[0].ttl);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[1].rtype);
+    ASSERT_EQ(sizeof(bn), m->answers[1].name_len);
+    ASSERT_MEM_EQ(bn, m->answers[1].name, sizeof(bn));
+    ASSERT_EQ(sizeof(cn), m->answers[1].rdata_len);
+    ASSERT_MEM_EQ(cn, m->answers[1].rdata, sizeof(cn));
+    ASSERT_EQ(60u, m->answers[1].ttl);
+    ASSERT_EQ(FIRC_DNS_TYPE_A, m->answers[2].rtype);
+    ASSERT_EQ(1, m->answers[2].rclass);
+    ASSERT_EQ(sizeof(cn), m->answers[2].name_len);
+    ASSERT_MEM_EQ(cn, m->answers[2].name, sizeof(cn));
+    ASSERT_MEM_EQ("\x0a\x00\x00\x09", m->answers[2].rdata, 4);
+    ASSERT_EQ(60u, m->answers[2].ttl);
+    firc_dns_msg_free(m);
+
+    m = hosts_answer(FIRC_DNS_TYPE_MX, false, true, &r, 60);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[1].rtype);
+    firc_dns_msg_free(m);
+    PASS();
+}
+
+TEST a_hosts_servfail_has_no_records(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    r.n_cname = 1;
+    strcpy(r.cname[0], "b.example.net");
+    r.servfail = true;
+    firc_dns_msg_t *m = hosts_answer(FIRC_DNS_TYPE_A, false, true, &r, 60);
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_DNS_FLAG_QR | FIRC_DNS_FLAG_RD | FIRC_DNS_FLAG_RA | 2u, m->flags);
+    ASSERT_EQ(1u, (unsigned)m->n_questions);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    ASSERT_EQ(0u, (unsigned)m->n_authority);
+    ASSERT_EQ(0u, (unsigned)m->n_additional);
+    firc_dns_msg_free(m);
+    PASS();
+}
+
+TEST a_hosts_reply_keeps_edns(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    firc_dns_msg_t *m = hosts_answer(FIRC_DNS_TYPE_A, true, false, &r, 60);
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_DNS_FLAG_QR | FIRC_DNS_FLAG_RA, m->flags);
+    ASSERT_EQ(2u, (unsigned)m->n_answers);
+    ASSERT_EQ(1u, (unsigned)m->n_additional);
+    ASSERT_EQ(FIRC_DNS_TYPE_OPT, m->additional[0].rtype);
+    ASSERT_EQ(1232, m->additional[0].rclass);
+    ASSERT_EQ(1u, (unsigned)m->additional[0].name_len);
+    ASSERT_EQ(0u, (unsigned)m->additional[0].rdata_len);
+    firc_dns_msg_free(m);
+
+    r.servfail = true;
+    m = hosts_answer(FIRC_DNS_TYPE_A, true, true, &r, 60);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(1u, (unsigned)m->n_additional);
+    ASSERT_EQ(FIRC_DNS_TYPE_OPT, m->additional[0].rtype);
+    firc_dns_msg_free(m);
+    PASS();
+}
+
+TEST a_hosts_reply_needs_one_in_question(void)
+{
+    firc_hosts_reply_t r = two_v4_one_v6();
+    firc_dns_msg_t *q = hosts_query(FIRC_DNS_TYPE_A, false, true);
+    q->questions[0].qclass = 3;
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_dns_make_hosts_response(q, &r, 60, &out, &out_len));
+    firc_dns_msg_free(q);
+    PASS();
+}
+
 /* Catches: a block answer built for a non-QUERY opcode or a class other than IN. */
 TEST only_an_in_query_is_blockable(void)
 {
@@ -912,6 +1123,18 @@ TEST a_name_needing_escapes_is_not_a_routing_key(void)
     PASS();
 }
 
+TEST a_text_name_with_an_escape_is_not_written_to_wire(void)
+{
+    uint8_t out[FIRC_DNS_MAX_NAME + 1];
+    size_t len = 0;
+    ASSERT_FALSE(firc_dns_name_from_text("e\\.ge.cdn.example", out, &len));
+    ASSERT_FALSE(firc_dns_name_from_text("a\\032b.example", out, &len));
+    ASSERT(firc_dns_name_from_text("e.ge", out, &len));
+    ASSERT_EQ_FMT((size_t)6, len, "%zu");
+    ASSERT_MEM_EQ("\x01" "e" "\x02" "ge" "\x00", out, 6);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -934,6 +1157,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_block_answer_to_a_query_without_rd_has_no_rd);
     RUN_TEST(an_answer_blocked_in_place_echoes_one_opt);
     RUN_TEST(only_an_in_query_is_blockable);
+    RUN_TEST(a_hosts_reply_carries_every_address_of_its_family);
+    RUN_TEST(a_hosts_reply_for_the_other_family_is_nodata);
+    RUN_TEST(a_hosts_reply_for_mx_is_nodata);
+    RUN_TEST(a_hosts_chain_puts_cnames_first);
+    RUN_TEST(a_hosts_servfail_has_no_records);
+    RUN_TEST(a_hosts_reply_keeps_edns);
+    RUN_TEST(a_hosts_reply_needs_one_in_question);
     RUN_TEST(rejects_malformed);
     RUN_TEST(header_only_is_lenient);
     RUN_TEST(rejects_compression_loop);
@@ -947,5 +1177,6 @@ int main(int argc, char **argv)
     RUN_TEST(the_routing_key_is_case_folded);
     RUN_TEST(a_buffer_exactly_the_size_of_the_name_is_refused);
     RUN_TEST(a_name_needing_escapes_is_not_a_routing_key);
+    RUN_TEST(a_text_name_with_an_escape_is_not_written_to_wire);
     GREATEST_MAIN_END();
 }

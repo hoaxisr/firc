@@ -88,6 +88,24 @@ static char *slurp(const char *path) {
     return buf;
 }
 
+TEST saving_drop_https_reaches_the_proxy_at_once(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT_FALSE(firc_dnsproxy_drop_https(r.proxy));
+    firc_app_config_t next;
+    memset(&next, 0, sizeof(next));
+    ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
+    next.dns_proxy.drop_https = true;
+    bool applied[FIRC_SETTINGS_COUNT];
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    firc_app_config_clear(&next);
+    ASSERT(firc_dnsproxy_drop_https(r.proxy));
+    ASSERT(applied[row("app.dnsProxy.dropHttps")]);
+    ASSERT(firc_app_running_settings(r.app)->dns_proxy.drop_https);
+    rig_down(&r);
+    PASS();
+}
+
 /* Catches: a live setting not applied, a restart setting applied, or pending-restart wrong. */
 TEST a_put_applies_the_live_settings_and_holds_the_rest(void) {
     rig_t r;
@@ -426,6 +444,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
+    RUN_TEST(saving_drop_https_reaches_the_proxy_at_once);
     RUN_TEST(a_put_applies_the_live_settings_and_holds_the_rest);
     RUN_TEST(turning_the_update_check_on_reaches_the_running_copy);
     RUN_TEST(a_put_writes_firc_conf_and_not_groups_yaml);

@@ -106,6 +106,8 @@ CONFIG_SRCS := \
     src/autolist/regdomain.c \
     src/rules/wildcard.c \
     src/rules/match.c \
+    src/rules/hostsval.c \
+    src/rules/hosts.c \
     src/rules/snapshot.c \
     src/rules/devices.c \
     src/subscriptions/subparse.c \

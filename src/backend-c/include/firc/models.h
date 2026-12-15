@@ -27,6 +27,7 @@ typedef struct firc_rule {
     char *comment;
     char *autolist;
     bool autolist_by_domain;
+    char *answer;
 } firc_rule_t;
 
 /* Which client devices a group applies to; empty = every device. */
@@ -52,6 +53,7 @@ typedef struct firc_group_resolve {
 /* The interface value of a group that routes nothing and answers its names locally. */
 #define FIRC_IFACE_BLOCK "block"
 #define FIRC_IFACE_DNS "dns"
+#define FIRC_IFACE_HOSTS "hosts"
 
 typedef enum { FIRC_BLOCK_NULL = 0, FIRC_BLOCK_NXDOMAIN, FIRC_BLOCK_REFUSED } firc_block_answer_t;
 
@@ -91,8 +93,11 @@ static inline const char *firc_group_iface_at(const firc_group_t *g, size_t i)
 /* Whether g's interface is exactly block, alone. */
 bool firc_group_is_block(const firc_group_t *g);
 bool firc_group_is_dns(const firc_group_t *g);
+bool firc_group_is_hosts(const firc_group_t *g);
+bool firc_group_no_kernel(const firc_group_t *g);
 bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
+const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx);
 const char *firc_group_via_check(const firc_group_t *g);
 /* "null", "nxdomain" or "refused". */
 const char *firc_block_answer_name(firc_block_answer_t a);
@@ -117,6 +122,7 @@ bool firc_devsel_spec_narrows(const firc_devsel_spec_t *was, const firc_devsel_s
 
 /* One of a list's rules; text lives in the arena below at off. type/list_type index six interned names. */
 #define FIRC_SUB_RULE_HAS_SPEC 0x01u
+#define FIRC_SUB_RULE_HAS_ANSWER 0x02u
 typedef struct firc_sub_rule_ref {
     uint32_t off;
     firc_id_t id;
@@ -143,6 +149,7 @@ typedef struct firc_sub_override {
     char *list_type; /* the key's type as the list gave it; NULL: any type of this text */
     char *proto;     /* the key's spec; NULL: none */
     char *ports;
+    char *answer;
     char *type;      /* NULL: the list's own type stands */
     bool enable;
     bool has_enable; /* false: no opinion about enable */
@@ -154,6 +161,7 @@ typedef struct firc_sub_rule_key {
     const char *list_type;
     const char *proto;
     const char *ports;
+    const char *answer;
 } firc_sub_rule_key_t;
 
 /* Which half of a job is running, when one is. */
@@ -223,6 +231,7 @@ typedef struct firc_app_config {
         } host, upstream;
         bool disable_remap53;
         bool disable_drop_aaaa;
+        bool drop_https;
         bool disable_stats;
         uint64_t max_idle_conns;
         uint64_t max_concurrent;
@@ -329,6 +338,8 @@ firc_err_t firc_sub_rules_push(firc_sub_rules_t *rs, const char *text, const cha
 /* Like firc_sub_rules_push, but proto/ports (NULL/"" both mean none) are stored after the text's NUL. */
 firc_err_t firc_sub_rules_push_spec(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
                                     firc_id_t id, const char *proto, const char *ports);
+firc_err_t firc_sub_rules_push_answer(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
+                                      firc_id_t id, const char *answer);
 /* Gives back the growth slack; called once the set is complete. */
 void firc_sub_rules_shrink(firc_sub_rules_t *rs);
 /* `dst` takes everything `src` had; `src` is left empty. */
@@ -359,6 +370,11 @@ static inline const char *firc_sub_rules_ports(const firc_sub_rules_t *rs, size_
     t += strlen(t) + 1;
     t += strlen(t) + 1;
     return t[0] != '\0' ? t : NULL;
+}
+static inline const char *firc_sub_rules_answer(const firc_sub_rules_t *rs, size_t i) {
+    if (!(rs->v[i].flags & FIRC_SUB_RULE_HAS_ANSWER)) { return NULL; }
+    const char *t = rs->text + rs->v[i].off;
+    return t + strlen(t) + 1;
 }
 /* The type the parser stored; never moved by firc_sub_rules_set_type. */
 static inline const char *firc_sub_rules_list_type(const firc_sub_rules_t *rs, size_t i) {

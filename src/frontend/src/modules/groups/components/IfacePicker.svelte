@@ -10,6 +10,7 @@
     BLOCK,
     DNS,
     groupChoices,
+    HOSTS,
     ifaceTitle,
     isSynthetic,
     moreText,
@@ -114,6 +115,16 @@
           }),
         ]
       : []),
+    ...(choices.hosts
+      ? [
+          option(choices.hosts, {
+            label: t("Own DNS answers"),
+            description: undefined,
+            subline: t("answer the names from the rules, route nothing"),
+            separator: !choices.blackhole && !choices.block && !choices.dns,
+          }),
+        ]
+      : []),
     ...(choices.rest.length > 0
       ? [
           {
@@ -136,7 +147,9 @@
   let chain = $derived(closed === "chain" && list.length > 1);
   let note = $derived(closed === "active" && !unsaved ? backupNote(list, live) : null);
   let shown = $derived(
-    closed === "active" && !unsaved && list[0] !== DNS ? (live?.active ?? list[0]) : list[0],
+    closed === "active" && !unsaved && list[0] !== DNS && list[0] !== HOSTS
+      ? (live?.active ?? list[0])
+      : list[0],
   );
   let shownBadge = $derived(
     closed === "active" && !unsaved && !chain ? checkBadge(checkOf(shown), t) : null,
@@ -168,6 +181,8 @@
     <span class="iface-ring square"></span>
   {:else if option.value === DNS}
     <span class="iface-ring dns"></span>
+  {:else if option.value === HOSTS}
+    <span class="iface-ring hosts"></span>
   {:else}
     {@const check = checkOf(option.value)}
     <span
@@ -293,6 +308,12 @@
   .iface-ring.dns {
     border-radius: 50%;
     border-color: var(--text-2);
+    border-style: dashed;
+  }
+
+  .iface-ring.hosts {
+    border-radius: 1px;
+    border-color: var(--accent);
     border-style: dashed;
   }
 

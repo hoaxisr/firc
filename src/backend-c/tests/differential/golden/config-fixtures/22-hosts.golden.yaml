@@ -1,0 +1,92 @@
+configVersion: 0.99.0
+app:
+  httpWeb:
+    enabled: true
+    host:
+      address: '[::]'
+      port: 666
+  dnsProxy:
+    host:
+      address: '[::]'
+      port: 3553
+    upstream:
+      address: 127.0.0.1
+      port: 53
+    disableRemap53: false
+    disableDropAAAA: false
+    dropHttps: false
+    disableStats: false
+    unmatchedTtl: 1m0s
+    maxIdleConns: 10
+    maxConcurrent: 100
+    timeout: 5s
+  netfilter:
+    iptables:
+      chainPrefix: FIRC_
+    disableIPv4: false
+    disableIPv6: false
+    startMarkTableIndex: 1718186595
+  addressPool:
+    v4:
+      pool: 198.18.0.0/15
+      chunk: 24
+    v6:
+      pool: ""
+      chunk: 64
+    ttlClamp: 5m0s
+    maxNames: 65536
+  link:
+  - br0
+  update:
+    check: false
+  check:
+    url: http://cp.cloudflare.com/generate_204
+    wanUrl: ""
+    interval: 30s
+    timeout: 5s
+    serviceInterval: 5m0s
+  autolist:
+    enabled: false
+    group: ""
+    mode: candidates
+    failThreshold: 3
+    failTime: 1m0s
+    retransThreshold: 3
+    exclude: []
+    recheck: false
+    recheckInterval: 6h0m0s
+    checkInterface: ""
+  speedtest:
+    host: iperf3-vie-at.alwyzon.net
+    ports: 5201-5210
+groups:
+- id: 0000b101
+  name: Home names
+  interface: hosts
+  enable: true
+  rules:
+  - id: 0000b111
+    type: domain
+    rule: nas.lan
+    enable: true
+    answer: 192.168.1.10
+  - id: 0000b112
+    type: domain
+    rule: nas.lan
+    enable: true
+    answer: 2001:db8::10
+  - id: 0000b113
+    type: namespace
+    rule: media.lan
+    enable: false
+    comment: through the NAS
+    answer: NAS.Lan.
+- id: 0000b102
+  name: Routed
+  interface: nwg0
+  enable: true
+  rules:
+  - id: 0000b121
+    type: domain
+    rule: example.com
+    enable: true

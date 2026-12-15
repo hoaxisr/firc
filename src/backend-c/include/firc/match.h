@@ -39,6 +39,7 @@ bool firc_rule_spec_is_usable(const char *type, const char *rule, const char *pr
 
 /* Folds a name pattern in place (ASCII lower, no surrounding blanks, no trailing dot); not for regexes. */
 size_t firc_rule_fold_name(char *p);
+bool firc_rule_is_folded(const char *s);
 
 bool firc_wildcard_match(const char *pattern, const char *s);
 

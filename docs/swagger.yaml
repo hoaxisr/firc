@@ -158,6 +158,10 @@ definitions:
           YAML path -> saved value. Numbers as numbers; timeout in
           milliseconds, ttlClamp in seconds; link is an
           array of strings; startMarkTableIndex is a string like 0x66697263.
+          app.dnsProxy.dropHttps (live, false by default) answers an HTTPS
+          query (type 65) of a name no group owns, or that a dns group owns,
+          with an empty answer (decision=https-cut, resolver=local) instead of
+          asking an upstream; a routed group's names are left alone.
           app.dnsProxy.disableStats (live, false by default) turns the DNS
           stats off: nothing is counted and the counts are dropped; turned on
           again, they start empty. app.autolist.* (all live) is the automatic
@@ -185,6 +189,7 @@ definitions:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53
           app.dnsProxy.disableStats: false
+          app.dnsProxy.dropHttps: false
           app.dnsProxy.timeout: 5000
           app.check.url: http://cp.cloudflare.com/generate_204
           app.check.wanUrl: ""
@@ -599,11 +604,14 @@ definitions:
         - passed
         - blocked
         - dns-only
+        - hosts
+        - https-cut
         type: string
       resolver:
         description: >-
           Where the answer came from (present only when kind=dns): upstream --
-          the common upstream; group -- the group's DNS (through its tunnel on a routed group, without a mark on a dns group);
+          the common upstream (with decision=hosts: a hosts CNAME whose target
+          was asked of it); group -- the group's DNS (through its tunnel on a routed group, without a mark on a dns group);
           fallback_* -- the group's DNS failed and the common upstream
           answered (unreachable -- the tunnel is down, timeout -- no answer in
           time, servfail/refused -- it answered SERVFAIL/REFUSED or garbage,
@@ -612,8 +620,8 @@ definitions:
           failures in a row and the common upstream was asked; cache -- the
           group's DNS answered this name earlier and that answer was still
           valid; local -- firc answered itself: the name's owner is a block group
-          (decision=blocked), or a dns group without fallback got no answer
-          and firc answered SERVFAIL.
+          (decision=blocked) or a hosts group (decision=hosts), the name is an HTTPS query cut by app.dnsProxy.dropHttps (decision=https-cut), or a dns group
+          without fallback got no answer and firc answered SERVFAIL.
         enum:
         - upstream
         - group
@@ -682,6 +690,8 @@ definitions:
             - passed
             - blocked
             - dns-only
+            - hosts
+            - https-cut
             type: string
           at:
             description: 'Unix time of that answer, seconds'
@@ -1003,6 +1013,10 @@ definitions:
         description: 'How many rules the list has now. rulesTotal: 0 with sync.state "fetching" means "no rules yet", not "an empty list".'
         example: 313000
         type: integer
+      unanswered:
+        description: 'Only in a hosts group: how many of the list''s rules carry no answer (a bare name, a sing-box or clash rule); such a rule neither matches nor answers there.'
+        example: 0
+        type: integer
       sync:
         description: Where the list is between a request and its arrival.
         properties:
@@ -1036,7 +1050,7 @@ definitions:
         type: string
       viaGroup:
         default: false
-        description: 'Download the list through the group''s own route: its sockets carry the group''s mark, so the fetch leaves by the group''s active interface, and every host it connects to, redirects included, is resolved by the group''s DNS (A, plus AAAA when the group carries IPv6; within 5 s, never the system resolver); while the group is not routed the fetch fails ("the group''s interface is not up"), a host its DNS does not resolve fails it ("the group''s DNS did not resolve <host>"), a group that stops being routed mid-download cuts the transfer, and the list keeps its rules. Answered only when true. Absent in a request is false; anything but a boolean is 400 with field lists.viaGroup; true on a group whose interface is block or dns is 400 with field lists.viaGroup. A change re-queues the list''s fetch.'
+        description: 'Download the list through the group''s own route: its sockets carry the group''s mark, so the fetch leaves by the group''s active interface, and every host it connects to, redirects included, is resolved by the group''s DNS (A, plus AAAA when the group carries IPv6; within 5 s, never the system resolver); while the group is not routed the fetch fails ("the group''s interface is not up"), a host its DNS does not resolve fails it ("the group''s DNS did not resolve <host>"), a group that stops being routed mid-download cuts the transfer, and the list keeps its rules. Answered only when true. Absent in a request is false; anything but a boolean is 400 with field lists.viaGroup; true on a group whose interface is block, dns or hosts is 400 with field lists.viaGroup. A change re-queues the list''s fetch.'
         type: boolean
     type: object
   types.GroupReq:
@@ -1049,7 +1063,7 @@ definitions:
         type: string
       cloudflare:
         default: false
-        description: 'Cloudflare names of this group share one DNAT target. Absent on PUT keeps the current value; anything but a boolean is a 400 with field cloudflare; true on a group whose interface is block or dns is a 400 with field cloudflare.'
+        description: 'Cloudflare names of this group share one DNAT target. Absent on PUT keeps the current value; anything but a boolean is a 400 with field cloudflare; true on a group whose interface is block, dns or hosts is a 400 with field cloudflare.'
         type: boolean
       block:
         description: 'Only for a group whose interface is block: how its names are answered. Absent on PUT keeps the current answer; null or "null" is the default; anything but null, nxdomain and refused is a 400 with field block. Ignored on any other group.'
@@ -1068,7 +1082,7 @@ definitions:
         example: 0a1b2c3d
         type: string
       interface:
-        description: 'The interface the group routes through, or its interface list: 1 to 4 names in order of preference, none twice, blackhole, block and dns only alone. block routes nothing and answers the group''s names locally. dns routes nothing and answers them from the group''s own resolve.server (required; no subnet rules). A list of one is saved and answered as a string.'
+        description: 'The interface the group routes through, or its interface list: 1 to 4 names in order of preference, none twice, blackhole, block, dns and hosts only alone. block routes nothing and answers the group''s names locally. dns routes nothing and answers them from the group''s own resolve.server (required; no subnet rules). hosts routes nothing and answers them from each rule''s answer (required on every rule; no subnet rules, a 400 with field `rules[N].type`; no cloudflare). A list of one is saved and answered as a string.'
         example: nwg0
       lists:
         description: 'The group''s lists, 0 to 16. Absent -- the lists stay as they are, like devices and rules; [] removes every list and keeps the manual rules; an array replaces them, in its order. null or anything but an array is 400 "invalid lists"; an item that is not an object, or has no http/https url with a host, is 400 "invalid list"; two items with one url are 400 "duplicate list url", with one id 400 "duplicate list id"; a seventeenth is 400 "a group carries at most 16 lists". An item that is a live list with the same url keeps its rules; with another url it keeps its rule edits and is fetched again; a live list no item is is removed. lastUpdate, rulesTotal and sync are never read from the body.'
@@ -1125,7 +1139,7 @@ definitions:
         example: 0a1b2c3d
         type: string
       interface:
-        description: 'The interface the group routes through, or its interface list: 1 to 4 names in order of preference, none twice, blackhole, block and dns only alone. block routes nothing and answers the group''s names locally. dns routes nothing and answers them from the group''s own resolve.server (required; no subnet rules). A list of one is saved and answered as a string.'
+        description: 'The interface the group routes through, or its interface list: 1 to 4 names in order of preference, none twice, blackhole, block, dns and hosts only alone. block routes nothing and answers the group''s names locally. dns routes nothing and answers them from the group''s own resolve.server (required; no subnet rules). hosts routes nothing and answers them from each rule''s answer (required on every rule; no subnet rules, a 400 with field `rules[N].type`; no cloudflare). A list of one is saved and answered as a string.'
         example: nwg0
       interfaces:
         description: 'Only for a list of two or more, or a group with a check URL: each entry and its check state, in list order.'
@@ -1686,6 +1700,10 @@ definitions:
   types.RuleReq:
     description: 'A rule the daemon can actually route with. `type` is one of domain, namespace, wildcard, regex, subnet, subnet6; `rule` must be usable for that type -- a prefix for subnet/subnet6, a regex that compiles, never empty. Anything else is 400: a rule that matches nothing would otherwise be stored, listed and shown enabled while doing nothing.'
     properties:
+      answer:
+        description: 'What the proxy answers for the rule''s names in a group whose interface is hosts: an IPv4 address, an IPv6 address, or a name (a CNAME target, folded like a domain rule, a trailing dot dropped). No spaces. Required on every rule of a hosts group and refused on any other group: a 400 with field `rules[N].answer`, N the rule''s index in the group. Absent or empty means none; anything but a string is a 400.'
+        example: 192.168.1.10
+        type: string
       autolist:
         description: 'Ignored on input. The daemon carries the marker over from the stored rule with the same id, and drops it when the request changes that rule''s enable, type or pattern.'
         example: www.example.com
@@ -1721,6 +1739,10 @@ definitions:
     type: object
   types.RuleRes:
     properties:
+      answer:
+        description: Present only when set.
+        example: 192.168.1.10
+        type: string
       autolist:
         description: 'Present only on a rule the automatic list added: the host it was added for, which the checks open.'
         example: www.example.com
@@ -1762,7 +1784,7 @@ definitions:
         type: array
     type: object
   types.SubRuleReq:
-    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern is 400 with the rule''s name.'
+    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule`, `proto`, `ports` or `answer` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern is 400 with the rule''s name.'
     properties:
       enable:
         example: false
@@ -1801,6 +1823,10 @@ definitions:
     type: object
   types.SubRuleRes:
     properties:
+      answer:
+        description: 'The address of the hosts line the rule came from (`IP name`), written canonically (IPv6 lowercase and shortest); absent for a rule without one.'
+        example: 162.159.138.232
+        type: string
       enable:
         example: true
         type: boolean
@@ -1865,7 +1891,7 @@ definitions:
         type: boolean
     type: object
   types.SubPreviewRes:
-    description: 'What a list contains, without the list. `total` and `byType` are counted over all of it; `rules` is a bounded SAMPLE (100), because serialising every rule of a real blocklist costs the router about eight times the response in cJSON tree. `dropped` is the number of LINES the parser could make nothing of -- a hosts-format or AdBlock list yields nothing routable, and an empty preview with no reason reads as an empty file, a wrong URL, or a bug.'
+    description: 'What a list contains, without the list. `total` and `byType` are counted over all of it; `rules` is a bounded SAMPLE (100), because serialising every rule of a real blocklist costs the router about eight times the response in cJSON tree. `dropped` is the number of LINES the parser could make nothing of -- an AdBlock list yields nothing routable, and an empty preview with no reason reads as an empty file, a wrong URL, or a bug. A hosts line (`IP name [name...]`) gives one domain rule per name with the IP as its `answer`; a line with a name that is not a usable domain is counted in `dropped`. `unanswered` is sent only when the request said `hosts=true`.'
     properties:
       byType:
         additionalProperties:
@@ -1880,6 +1906,10 @@ definitions:
         type: array
       total:
         example: 1
+        type: integer
+      unanswered:
+        description: 'With `hosts=true` only: how many of the rules carry no answer, which a hosts group would neither match nor answer.'
+        example: 0
         type: integer
     type: object
   types.TunnelUplink:
@@ -3347,6 +3377,10 @@ paths:
         in: query
         name: group
         type: string
+      - description: '`true`: the list is for a hosts group, so the answer counts its rules without an answer as `unanswered`'
+        in: query
+        name: hosts
+        type: string
       produces:
       - application/json
       responses:
@@ -3428,7 +3462,7 @@ paths:
     patch:
       consumes:
       - application/json
-      description: 'Changes `type` and/or `enable` of the named rules of one list of the group, and only theirs: in place, without copying the list and without touching the group''s other lists or other groups. Any rejection (an unknown rule ID, a pattern in the request) changes nothing; if memory runs out midway, edits already applied may stay, and the answer is 500. A `rule`, `proto` or `ports` field in the request is 400: the pattern and its protocol and ports come from the list. A `comment` is 400 too: a list rule has none. An edit is remembered in the file under the rule text; a type equal to what the list parser guesses removes the type edit. The file is written only with `save=true`. The answer is `{"status":"ok"}`.'
+      description: 'Changes `type` and/or `enable` of the named rules of one list of the group, and only theirs: in place, without copying the list and without touching the group''s other lists or other groups. Any rejection (an unknown rule ID, a pattern in the request) changes nothing; if memory runs out midway, edits already applied may stay, and the answer is 500. A `rule`, `proto` or `ports` field in the request is 400: the pattern and its protocol and ports come from the list. A `comment` is 400 too: a list rule has none. An `answer` is 400 as well: it comes from the list''s hosts line. An edit is remembered in the file under the rule text; a type equal to what the list parser guesses removes the type edit. The file is written only with `save=true`. The answer is `{"status":"ok"}`.'
       parameters:
       - description: 'Group ID'
         in: path
@@ -4413,7 +4447,7 @@ paths:
       - system
   /api/v1/system/interfaces:
     get:
-      description: 'Returns blackhole, block and dns, then the router''s interfaces but lo, ezcfg0 and the Wi-Fi radios ra<N>/rai<N> and their sub-interfaces; on Keenetic only tunnels and interfaces NDMS knows (all of the rest when NDMS gives no data)'
+      description: 'Returns blackhole, block, dns and hosts, then the router''s interfaces but lo, ezcfg0 and the Wi-Fi radios ra<N>/rai<N> and their sub-interfaces; on Keenetic only tunnels and interfaces NDMS knows (all of the rest when NDMS gives no data)'
       produces:
       - application/json
       responses:

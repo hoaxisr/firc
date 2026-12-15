@@ -1,0 +1,32 @@
+configVersion: 0.9.1
+groups:
+  - id: 0000b101
+    name: Home names
+    interface: hosts
+    enable: true
+    rules:
+      - id: 0000b111
+        rule: nas.lan
+        type: domain
+        enable: true
+        answer: 192.168.1.10
+      - id: 0000b112
+        rule: nas.lan
+        type: domain
+        enable: true
+        answer: 2001:db8::10
+      - id: 0000b113
+        rule: media.lan
+        type: namespace
+        enable: false
+        comment: through the NAS
+        answer: NAS.Lan.
+  - id: 0000b102
+    name: Routed
+    interface: nwg0
+    enable: true
+    rules:
+      - id: 0000b121
+        rule: example.com
+        type: domain
+        enable: true

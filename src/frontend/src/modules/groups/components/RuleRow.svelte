@@ -33,8 +33,9 @@
   import { draggable, droppable, type Chip, type Edge } from "../../../lib/dnd";
   import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
   import { autolistTip } from "../../../utils/autolist-tip";
-  import { isValidPorts, VALIDATOP_MAP } from "../../../utils/rule-validators";
+  import { isValidAnswer, isValidPorts, VALIDATOP_MAP } from "../../../utils/rule-validators";
   import { deviceNames, namedHosts } from "../../logs/journal";
+  import { isHostsGroup } from "../iface-list";
 
   type Props = {
     rule: Rule;
@@ -81,6 +82,21 @@
 
   let overlap = $derived(store.ruleOverlap(rule.id));
 
+  const hostsRule = $derived(
+    Boolean(store.data[group_index]) && isHostsGroup(store.data[group_index]),
+  );
+  const typeOptions = $derived(
+    hostsRule
+      ? RULE_TYPES.filter((o) => !ruleTakesPorts(o.value) || o.value === rule.type)
+      : RULE_TYPES,
+  );
+  const answerInvalid = $derived(hostsRule && !isValidAnswer(rule.answer ?? ""));
+
+  function setAnswer(value: string) {
+    rule.answer = value === "" ? undefined : value;
+    store.markDataRevision();
+  }
+
   let input: HTMLInputElement;
 
   function applyPatternClass() {
@@ -88,6 +104,7 @@
     /* !! matters: classList.toggle(name, undefined) toggles instead of setting. */
     const bad =
       rule.rule.length === 0 ||
+      (hostsRule && ruleTakesPorts(rule.type)) ||
       (!!VALIDATOP_MAP[rule.type] && patternIsInvalid(rule, store.acceptedRegex));
     input.classList.toggle("invalid", bad);
   }
@@ -96,6 +113,7 @@
     void rule.rule;
     void rule.type;
     void portsInvalid;
+    void hostsRule;
     applyPatternClass();
   });
 
@@ -213,11 +231,16 @@
     </div>
     <div class="type">
       <div class="label">{t("Type")}</div>
-      <Select options={RULE_TYPES} bind:selected={rule.type} onValueChange={typeValidation} />
+      <Select options={typeOptions} bind:selected={rule.type} onValueChange={typeValidation} />
     </div>
     <div class="pattern">
       <div class="label">{t("Pattern")}</div>
-      <div class="pattern-fields" class:with-ports={showsPorts} class:with-badge={autoRule}>
+      <div
+        class="pattern-fields"
+        class:with-ports={showsPorts}
+        class:with-badge={autoRule}
+        class:with-answer={hostsRule}
+      >
         <div class="search-highlight-field">
           <input
             type="text"
@@ -242,6 +265,20 @@
             </div>
           {/if}
         </div>
+        {#if hostsRule}
+          <span class="answer-arrow" aria-hidden="true">→</span>
+          <input
+            type="text"
+            placeholder={t("address or name")}
+            title={rule.answer}
+            aria-label={t("Answer")}
+            aria-invalid={answerInvalid}
+            class="table-input answer-input"
+            class:invalid={answerInvalid}
+            value={rule.answer ?? ""}
+            oninput={(e) => setAnswer((e.currentTarget as HTMLInputElement).value)}
+          />
+        {/if}
         {#if autoRule}
           <Tooltip value={autoTip}>
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -366,6 +403,27 @@
   .pattern-fields > :global(.rule-ports) {
     flex-shrink: 0;
     max-width: 60%;
+  }
+
+  .pattern-fields.with-answer > .search-highlight-field {
+    flex: 0 1 19rem;
+  }
+
+  .answer-arrow {
+    flex: none;
+    line-height: 1;
+    color: var(--text-2);
+  }
+
+  .answer-input {
+    flex: 1 1 8rem;
+    max-width: 18rem;
+    min-width: 6rem;
+  }
+
+  .answer-input.invalid,
+  .answer-input.invalid:focus-visible {
+    border-bottom: 1px solid var(--red);
   }
 
   .search-highlight-overlay {
@@ -584,8 +642,12 @@
     }
     .pattern-fields > .search-highlight-field,
     .pattern-fields.with-badge:not(.with-ports) > .search-highlight-field,
-    .pattern-fields.with-ports > .search-highlight-field {
+    .pattern-fields.with-ports > .search-highlight-field,
+    .pattern-fields.with-answer > .search-highlight-field {
       flex: 1 0 100%;
+    }
+    .answer-input {
+      flex: 1 1 0;
     }
     .pattern-fields > :global(.rule-ports) {
       flex-shrink: 0;

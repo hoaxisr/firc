@@ -68,6 +68,13 @@ bool firc_dns_pipeline_covers(const firc_dns_pipeline_t *p, const firc_ip_t *cli
 void firc_dns_pipeline_note_blocked(firc_dns_pipeline_t *p, const firc_dns_msg_t *query, const firc_ip_t *client,
                                     firc_block_answer_t answer);
 
+void firc_dns_pipeline_note_answered(firc_dns_pipeline_t *p, const firc_dns_msg_t *query, const uint8_t *resp,
+                                     size_t rlen, const firc_ip_t *client, firc_dns_decision_t why,
+                                     firc_dns_resolver_t resolver);
+
+const firc_group_snapshot_t *firc_dns_pipeline_owner_of(firc_dns_pipeline_t *p, const char *name,
+                                                        const firc_ip_t *client);
+
 /* The group owning the queried name for client (first matching and admitting), or NULL;
  * valid until the next set_snapshot. */
 const firc_group_snapshot_t *firc_dns_pipeline_owner(firc_dns_pipeline_t *p, const firc_dns_msg_t *query,

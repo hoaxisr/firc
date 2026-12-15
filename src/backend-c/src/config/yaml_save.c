@@ -186,6 +186,10 @@ static void emit_rule(emitter_ctx_t *ctx, const firc_rule_t *r)
             emit_bool(ctx, true);
         }
     }
+    if (r->answer != NULL && *r->answer != '\0') {
+        emit_plain(ctx, "answer");
+        emit_string(ctx, r->answer);
+    }
     map_end(ctx);
 }
 
@@ -256,6 +260,10 @@ static void emit_sub_override(emitter_ctx_t *ctx, const firc_sub_override_t *o)
     if (o->ports != NULL) {
         emit_plain(ctx, "ports");
         emit_string(ctx, o->ports);
+    }
+    if (o->answer != NULL) {
+        emit_plain(ctx, "answer");
+        emit_string(ctx, o->answer);
     }
     if (o->type != NULL) {
         emit_plain(ctx, "type");
@@ -379,6 +387,8 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_bool(ctx, a->dns_proxy.disable_remap53);
     emit_plain(ctx, "disableDropAAAA");
     emit_bool(ctx, a->dns_proxy.disable_drop_aaaa);
+    emit_plain(ctx, "dropHttps");
+    emit_bool(ctx, a->dns_proxy.drop_https);
     emit_plain(ctx, "disableStats");
     emit_bool(ctx, a->dns_proxy.disable_stats);
     emit_plain(ctx, "unmatchedTtl");

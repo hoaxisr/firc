@@ -7,7 +7,7 @@ import { ChangeTracker } from "../../utils/change-tracker.svelte";
 import { ask } from "../../utils/confirm.svelte";
 import { listKey, ListsController } from "./lists.svelte";
 
-import { DNS, isSink } from "../../data/iface-choices";
+import { answersItself, DNS } from "../../data/iface-choices";
 import {
   DEFAULT_RESOLVE,
   ruleTakesPorts,
@@ -24,7 +24,7 @@ import { fetcher, HttpError, onWrite } from "../../utils/fetcher";
 import { counted } from "../../utils/plural";
 import { randomId } from "../../utils/random-id";
 import { type SortDirection } from "../../utils/rule-sorter";
-import { isValidPorts, VALIDATOP_MAP } from "../../utils/rule-validators";
+import { isValidAnswer, isValidPorts, VALIDATOP_MAP } from "../../utils/rule-validators";
 import {
   cloneGroupsWithNewIds as cloneGroupsWithNewIdsData,
   cloneGroupWithNewIds as cloneGroupWithNewIdsData,
@@ -35,7 +35,7 @@ import {
   toConfigPayload as toConfigPayloadData,
   withoutStale,
 } from "./groups-data";
-import { ifaceList, ifaceValue, sharedChain } from "./iface-list";
+import { ifaceList, ifaceValue, isHostsGroup, sharedChain } from "./iface-list";
 import { liveOfRecord, type GroupLive, type NetfilterState } from "./live-state";
 import {
   computeOverlaps,
@@ -89,7 +89,12 @@ export function patternIsInvalid(
   return !validator || !validator(rule.rule);
 }
 
-export function ruleIsInvalid(rule: Rule, accepted: ReadonlySet<string> = NONE_ACCEPTED): boolean {
+export function ruleIsInvalid(
+  rule: Rule,
+  accepted: ReadonlySet<string> = NONE_ACCEPTED,
+  hosts = false,
+): boolean {
+  if (hosts && (ruleTakesPorts(rule.type) || !isValidAnswer(rule.answer ?? ""))) return true;
   if (rule.proto || rule.ports) {
     if (!ruleTakesPorts(rule.type) || !rule.proto) return true;
     if (rule.ports && !isValidPorts(rule.ports)) return true;
@@ -98,7 +103,13 @@ export function ruleIsInvalid(rule: Rule, accepted: ReadonlySet<string> = NONE_A
 }
 
 export function ruleIsBlank(rule: Rule): boolean {
-  return !rule.rule?.trim() && !rule.comment?.trim() && !rule.proto && !rule.ports;
+  return (
+    !rule.rule?.trim() &&
+    !rule.comment?.trim() &&
+    !rule.proto &&
+    !rule.ports &&
+    !rule.answer?.trim()
+  );
 }
 
 export function invalidRulesByGroup(
@@ -107,8 +118,9 @@ export function invalidRulesByGroup(
 ): Map<string, string[]> {
   const byGroup = new Map<string, string[]>();
   for (const group of groups) {
+    const hosts = isHostsGroup(group);
     const ids = (group.rules ?? [])
-      .filter((rule) => !ruleIsBlank(rule) && ruleIsInvalid(rule, accepted))
+      .filter((rule) => !ruleIsBlank(rule) && ruleIsInvalid(rule, accepted, hosts))
       .map((rule) => rule.id);
     if (ids.length > 0) byGroup.set(group.id, ids);
   }
@@ -603,7 +615,7 @@ export class GroupsStore {
 
   setSelectedResolve(r: GroupResolve) {
     this.#editSelected((group) => {
-      if (ifaceList(group).some(isSink) || resolveEqual(group.resolve, r)) return;
+      if (ifaceList(group).some(answersItself) || resolveEqual(group.resolve, r)) return;
       if (group.interface === DNS) {
         if (r.server !== "") group.resolve = { ...group.resolve, server: r.server };
         return;

@@ -1104,6 +1104,31 @@ TEST a_list_with_an_unusable_entry_routes_nothing(void) {
     PASS();
 }
 
+static unsigned hosts_link(const char *name) { return strcmp(name, FIRC_IFACE_HOSTS) == 0 ? 9u : 0u; }
+
+TEST a_hosts_group_is_never_configured_into_the_kernel(void) {
+    nf_fx_t f;
+    ASSERT(nf_up(&f, NULL, 0));
+    firc_rtnl_set_nametoindex_for_test(hosts_link);
+    free(f.g->iface);
+    f.g->iface = strdup(FIRC_IFACE_HOSTS);
+    ASSERT(f.g->iface != NULL);
+    ASSERT_EQ(FIRC_OK, firc_ruleset_enable(f.rs, NULL));
+    bool routed = firc_ruleset_routed(f.rs);
+    size_t defaults = defaults_via(&f, RTM_NEWROUTE, 9);
+    firc_err_t pass = nf_pass(&f);
+    char *mangle = firc_fake_ipt_print(f.fipt, "mangle");
+    bool chain = mangle != NULL && strstr(mangle, "0a0b0c0d") != NULL;
+    free(mangle);
+    firc_rtnl_set_nametoindex_for_test(NULL);
+    nf_down(&f);
+    ASSERT_FALSE(routed);
+    ASSERT_EQ_FMT((size_t)0, defaults, "%zu");
+    ASSERT_EQ(FIRC_OK, pass);
+    ASSERT_FALSE(chain);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
@@ -1131,6 +1156,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_ruleset_starts_its_list_on_the_entry_it_was_told);
     RUN_TEST(a_ruleset_started_blocked_writes_no_default);
     RUN_TEST(a_list_with_an_unusable_entry_routes_nothing);
+    RUN_TEST(a_hosts_group_is_never_configured_into_the_kernel);
     RUN_TEST(a_duplicated_rule_has_every_field_in_strings_of_its_own);
     RUN_TEST(a_rebuilt_rule_array_shares_the_rest_in_order);
     GREATEST_MAIN_END();

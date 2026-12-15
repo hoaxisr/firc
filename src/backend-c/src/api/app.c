@@ -643,7 +643,7 @@ static void waits_rearm(firc_app_t *app) {
 }
 
 static bool field_owner_gone(const firc_ruleset_t *rs) {
-    return rs == NULL || firc_group_is_dns(firc_ruleset_group(rs));
+    return rs == NULL || firc_group_no_kernel(firc_ruleset_group(rs));
 }
 
 static void wait_pay_at(firc_app_t *app, size_t i) {
@@ -1116,7 +1116,7 @@ static void end_sync_in_flight(firc_app_t *app, firc_group_t *g, const char *why
 
 static bool cf_eligible(const firc_app_t *app, const firc_ruleset_t *rs) {
     const firc_group_t *g = firc_ruleset_group(rs);
-    return g->cloudflare && !firc_group_is_block(g) && !firc_group_is_dns(g) && firc_ruleset_routed(rs) &&
+    return g->cloudflare && !firc_group_is_block(g) && !firc_group_no_kernel(g) && firc_ruleset_routed(rs) &&
            !ktcp_redirected(app, group_tunnel(app, rs)) && !group_on_desync(app, rs);
 }
 
@@ -1714,6 +1714,8 @@ bool firc_app_group_live(const firc_app_t *app, firc_id_t id, const char **reaso
         why = "not-enabled";
     } else if (app->dns_down) {
         why = "dns-down";
+    } else if (firc_group_is_hosts(firc_ruleset_group(rs))) {
+        why = NULL;
     } else if (firc_group_is_dns(firc_ruleset_group(rs))) {
         if (!dns_servers_parse(firc_ruleset_group(rs)) || !dns_route_has_servers(app, id)) { why = "not-enabled"; }
     } else if (!firc_ruleset_routed(rs)) {
@@ -1744,7 +1746,7 @@ bool firc_app_group_fetch_mark(const firc_app_t *app, firc_id_t id, uint32_t *ma
     firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
     if (rs == NULL || !firc_app_group_live(app, id, NULL)) { return false; }
     const firc_group_t *g = firc_ruleset_group(rs);
-    if (firc_group_is_block(g) || firc_group_is_dns(g) || firc_iface_is_sink(firc_ruleset_active_iface(rs))) {
+    if (firc_group_without_pool(g) || firc_iface_is_sink(firc_ruleset_active_iface(rs))) {
         return false;
     }
     *mark = group_mark(rs);
@@ -1880,20 +1882,21 @@ static void free_rules_not_in(firc_rule_t **loser, size_t n_loser, firc_rule_t *
     free(loser);
 }
 
-static bool dns_group_with_subnets(const firc_group_t *g, const firc_group_t *next) {
-    if (!firc_group_is_dns(g)) { return false; }
+static bool hand_rules_refused(const firc_group_t *g, const firc_group_t *next) {
     firc_group_t probe = *g;
     probe.rules = next->rules;
     probe.n_rules = next->n_rules;
     const char *field = NULL;
-    return firc_group_dns_check(&probe, &field) != NULL;
+    size_t idx = SIZE_MAX;
+    return (firc_group_is_dns(g) && firc_group_dns_check(&probe, &field) != NULL) ||
+           firc_group_hosts_check(&probe, &field, &idx) != NULL;
 }
 
 firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next, const char *save_path,
                                    const char *version, bool *unsaved) {
     *unsaved = false;
     firc_group_t *g = firc_ruleset_group_mut(rs);
-    if (rules_listed_twice(next->rules, next->n_rules) || dns_group_with_subnets(g, next)) {
+    if (rules_listed_twice(next->rules, next->n_rules) || hand_rules_refused(g, next)) {
         free_rules_not_in(next->rules, next->n_rules, g->rules, g->n_rules, true);
         return FIRC_ERR_INVAL;
     }
@@ -2208,9 +2211,11 @@ static bool spec_eq(const char *a, const char *b) { return strcmp(a != NULL ? a 
 static bool rule_has_twin(const firc_sub_rules_t *rs, size_t idx) {
     const char *text = firc_sub_rules_text(rs, idx);
     const char *proto = firc_sub_rules_proto(rs, idx), *ports = firc_sub_rules_ports(rs, idx);
+    const char *answer = firc_sub_rules_answer(rs, idx);
     for (size_t j = 0; j < rs->n; j++) {
         if (j != idx && strcmp(firc_sub_rules_text(rs, j), text) == 0 &&
-            spec_eq(firc_sub_rules_proto(rs, j), proto) && spec_eq(firc_sub_rules_ports(rs, j), ports)) {
+            spec_eq(firc_sub_rules_proto(rs, j), proto) && spec_eq(firc_sub_rules_ports(rs, j), ports) &&
+            spec_eq(firc_sub_rules_answer(rs, j), answer)) {
             return true;
         }
     }
@@ -2218,12 +2223,11 @@ static bool rule_has_twin(const firc_sub_rules_t *rs, size_t idx) {
 }
 
 /* a later PATCH finding no twin must still land on this entry, or the edit silently reverts at the next sync */
-static bool has_typed_override(const firc_group_list_t *l, const char *text, const char *given,
-                               const char *proto, const char *ports) {
+static bool has_typed_override(const firc_group_list_t *l, const firc_sub_rule_key_t *key) {
     for (size_t i = 0; i < l->n_overrides; i++) {
         const firc_sub_override_t *o = l->overrides[i];
-        if (strcmp(o->rule, text) == 0 && spec_eq(o->list_type, given) && spec_eq(o->proto, proto) &&
-            spec_eq(o->ports, ports)) {
+        if (strcmp(o->rule, key->text) == 0 && spec_eq(o->list_type, key->list_type) &&
+            spec_eq(o->proto, key->proto) && spec_eq(o->ports, key->ports) && spec_eq(o->answer, key->answer)) {
             return true;
         }
     }
@@ -2289,9 +2293,12 @@ firc_err_t firc_app_patch_list_rules(firc_app_t *app, firc_id_t id, firc_id_t li
                    *ports = firc_sub_rules_ports(&l->rules, at[i]);
         /* keyed by text+spec alone, except a twin of a different type: then the list's own type joins the key too */
         if (edits[i].has_enable || override[i] != NULL) {
-            bool keyed_by_type =
-                rule_has_twin(&l->rules, at[i]) || has_typed_override(l, text, given, proto, ports);
-            firc_sub_rule_key_t key = {text, keyed_by_type ? given : NULL, proto, ports};
+            firc_sub_rule_key_t key = {.text = text,
+                                       .list_type = given,
+                                       .proto = proto,
+                                       .ports = ports,
+                                       .answer = firc_sub_rules_answer(&l->rules, at[i])};
+            if (!rule_has_twin(&l->rules, at[i]) && !has_typed_override(l, &key)) { key.list_type = NULL; }
             err = firc_group_list_set_override(l, &key, override[i],
                                                edits[i].has_enable ? &edits[i].enable : NULL);
             if (err != FIRC_OK) { break; }
@@ -3619,6 +3626,7 @@ static firc_err_t apply_live(firc_app_t *app, bool applied[FIRC_SETTINGS_COUNT])
     }
     if (flags && app->proxy != NULL) {
         firc_dnsproxy_set_disable_drop_aaaa(app->proxy, sav->dns_proxy.disable_drop_aaaa);
+        firc_dnsproxy_set_drop_https(app->proxy, sav->dns_proxy.drop_https);
     }
     if (stats && app->dnsstats != NULL) {
         firc_err_t err = app->dnsstats(app->dnsstats_ud, !sav->dns_proxy.disable_stats);
@@ -4648,6 +4656,9 @@ static const char *autolist_target_off(const firc_app_t *app) {
     if (firc_group_is_dns(firc_ruleset_group(rs))) {
         return "the group only answers DNS: nothing to route its names into";
     }
+    if (firc_group_is_hosts(firc_ruleset_group(rs))) {
+        return "the group answers DNS itself: nothing to route its names into";
+    }
     return NULL;
 }
 
@@ -4665,7 +4676,7 @@ static int64_t autolist_now(const firc_app_t *app) { return app->wall_s(); }
 static bool autolist_eligible(void *ud, const firc_ip_t *client) {
     firc_app_t *app = ud;
     const firc_group_snapshot_t *g = autolist_target(app);
-    if (g == NULL || g->block >= 0 || g->dns_only) { return false; }
+    if (g == NULL || g->block >= 0 || g->dns_only || g->hosts != NULL) { return false; }
     if (g->devices == NULL) { return true; }
     return firc_devsel_allows(g->devices, client, app->tap_policy, app->tap_device, app->tap_resolver_ud);
 }
@@ -4849,7 +4860,7 @@ static firc_rule_t *autolist_rule_named(const firc_group_t *g, const char *domai
 
 static firc_err_t autolist_add_rule(firc_app_t *app, const char *domain, const char *host, firc_al_why_t why) {
     firc_ruleset_t *rs = autolist_target_rs(app);
-    if (rs == NULL || firc_group_is_block(firc_ruleset_group(rs)) || firc_group_is_dns(firc_ruleset_group(rs))) {
+    if (rs == NULL || firc_group_without_pool(firc_ruleset_group(rs))) {
         return FIRC_ERR_STATE;
     }
     firc_group_t *g = firc_ruleset_group_mut(rs);
@@ -4986,7 +4997,7 @@ static bool autolist_counts(const firc_app_t *app, const firc_ip_t *client, cons
     const firc_ruleset_snapshot_t *snap = firc_dns_pipeline_snapshot(app->pipeline);
     const firc_group_snapshot_t *owner = firc_ruleset_snapshot_owner(snap, name, client, app->tap_policy,
                                                                      app->tap_device, app->tap_resolver_ud, NULL);
-    if (owner == NULL || owner->block >= 0 || owner->dns_only) { return false; }
+    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts != NULL) { return false; }
     firc_id_format(owner->id, group);
     return true;
 }
@@ -5591,7 +5602,7 @@ firc_err_t firc_app_autolist_apply(firc_app_t *app) {
 }
 
 static bool autolist_admits_all(const firc_app_t *app, const firc_group_snapshot_t *g, const firc_autolist_addr_t *a) {
-    if (g->block >= 0 || g->dns_only) { return false; }
+    if (g->block >= 0 || g->dns_only || g->hosts != NULL) { return false; }
     for (uint8_t i = 0; g->devices != NULL && i < a->n_clients; i++) {
         if (!firc_devsel_allows(g->devices, &a->clients[i], app->tap_policy, app->tap_device, app->tap_resolver_ud)) {
             return false;

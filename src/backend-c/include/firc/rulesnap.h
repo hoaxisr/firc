@@ -8,6 +8,7 @@
 #include "firc/id.h"
 #include "firc/match.h"
 #include "firc/devices.h"
+#include "firc/hosts.h"
 #include "firc/models.h"
 
 typedef struct firc_group_snapshot {
@@ -19,6 +20,7 @@ typedef struct firc_group_snapshot {
     bool cloudflare;
     bool dns_only;
     bool no_fallback;
+    firc_hosts_table_t *hosts;
 } firc_group_snapshot_t;
 
 typedef struct firc_ruleset_snapshot {

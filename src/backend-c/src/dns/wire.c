@@ -1,4 +1,5 @@
 #include "firc/dnswire.h"
+#include "firc/hosts.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -623,6 +624,7 @@ bool firc_dns_name_from_text(const char *text, uint8_t *out, size_t *out_len)
 {
     size_t len = 0;
     const char *p = text;
+    if (strchr(text, '\\') != NULL) { return false; }
     for (;;) {
         const char *dot = strchr(p, '.');
         size_t n = dot != NULL ? (size_t)(dot - p) : strlen(p);
@@ -829,4 +831,78 @@ firc_err_t firc_dns_name_to_string(const uint8_t *name, size_t name_len,
     if (out_written != NULL) { *out_written = w; }
     return FIRC_OK;
 #undef PUTC
+}
+
+firc_err_t firc_dns_make_hosts_response(const firc_dns_msg_t *query, const firc_hosts_reply_t *r, uint32_t ttl,
+                                        uint8_t **out, size_t *out_len)
+{
+    if (query == NULL || r == NULL || out == NULL || out_len == NULL || !firc_dns_blockable(query) ||
+        r->n_cname > FIRC_HOSTS_CHAIN || r->final.n4 > FIRC_HOSTS_MAX || r->final.n6 > FIRC_HOSTS_MAX) {
+        return FIRC_ERR_INVAL;
+    }
+    const firc_dns_question_t *q = &query->questions[0];
+    size_t n_cname = r->servfail ? 0 : r->n_cname;
+    size_t n_addr = 0, addr_len = 0;
+    const uint8_t *addrs = NULL;
+    if (!r->servfail && q->qtype == FIRC_DNS_TYPE_A) {
+        n_addr = r->final.n4;
+        addr_len = 4;
+        addrs = &r->final.v4[0][0];
+    } else if (!r->servfail && q->qtype == FIRC_DNS_TYPE_AAAA) {
+        n_addr = r->final.n6;
+        addr_len = 16;
+        addrs = &r->final.v6[0][0];
+    }
+    uint8_t names[FIRC_HOSTS_CHAIN][FIRC_DNS_MAX_NAME + 1];
+    size_t lens[FIRC_HOSTS_CHAIN];
+    for (size_t i = 0; i < n_cname; i++) {
+        if (!firc_dns_name_from_text(r->cname[i], names[i], &lens[i])) { return FIRC_ERR_INVAL; }
+    }
+    uint8_t addr_buf[FIRC_HOSTS_MAX][16];
+    for (size_t i = 0; i < n_addr; i++) { memcpy(addr_buf[i], addrs + i * addr_len, addr_len); }
+    firc_dns_rr_t an[FIRC_HOSTS_CHAIN + FIRC_HOSTS_MAX];
+    firc_dns_rr_t opt;
+    memset(an, 0, sizeof(an));
+    memset(&opt, 0, sizeof(opt));
+    const uint8_t *owner = q->name;
+    size_t owner_len = q->name_len;
+    size_t n = 0;
+    for (size_t i = 0; i < n_cname; i++, n++) {
+        memcpy(an[n].name, owner, owner_len);
+        an[n].name_len = owner_len;
+        an[n].rtype = FIRC_DNS_TYPE_CNAME;
+        an[n].rclass = FIRC_DNS_CLASS_IN;
+        an[n].ttl = ttl;
+        an[n].rdata = names[i];
+        an[n].rdata_len = lens[i];
+        owner = names[i];
+        owner_len = lens[i];
+    }
+    for (size_t i = 0; i < n_addr; i++, n++) {
+        memcpy(an[n].name, owner, owner_len);
+        an[n].name_len = owner_len;
+        an[n].rtype = q->qtype;
+        an[n].rclass = FIRC_DNS_CLASS_IN;
+        an[n].ttl = ttl;
+        an[n].rdata = addr_buf[i];
+        an[n].rdata_len = addr_len;
+    }
+    bool edns = has_opt(query);
+    if (edns) {
+        opt.name_len = 1;
+        opt.rtype = FIRC_DNS_TYPE_OPT;
+        opt.rclass = FIRC_DNS_EDNS_SIZE;
+    }
+    firc_dns_msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.id = query->id;
+    m.flags = (uint16_t)((unsigned)FIRC_DNS_FLAG_QR | (unsigned)FIRC_DNS_FLAG_RA |
+                         ((unsigned)query->flags & (unsigned)FIRC_DNS_FLAG_RD) | (r->servfail ? 2u : 0u));
+    m.questions = query->questions;
+    m.n_questions = 1;
+    m.answers = an;
+    m.n_answers = n;
+    m.additional = edns ? &opt : NULL;
+    m.n_additional = edns ? 1 : 0;
+    return firc_dns_msg_pack(&m, out, out_len);
 }

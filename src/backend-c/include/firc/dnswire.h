@@ -22,6 +22,7 @@
 #define FIRC_DNS_TYPE_AAAA 28
 #define FIRC_DNS_TYPE_SRV 33
 #define FIRC_DNS_TYPE_OPT 41
+#define FIRC_DNS_TYPE_HTTPS 65
 
 #define FIRC_DNS_FLAG_QR 0x8000
 #define FIRC_DNS_FLAG_TC 0x0200
@@ -115,6 +116,11 @@ firc_err_t firc_dns_msg_block(firc_dns_msg_t *msg, firc_block_answer_t answer, u
 
 /* The block answer to query, as firc_dns_msg_block makes it; caller frees *out. */
 firc_err_t firc_dns_make_block_response(const firc_dns_msg_t *query, firc_block_answer_t answer, uint32_t ttl,
+                                        uint8_t **out, size_t *out_len);
+
+struct firc_hosts_reply;
+
+firc_err_t firc_dns_make_hosts_response(const firc_dns_msg_t *query, const struct firc_hosts_reply *r, uint32_t ttl,
                                         uint8_t **out, size_t *out_len);
 
 /* Escaped presentation form; buf_len 4*255+2 always fits. *out_written (nullable)

@@ -30,6 +30,8 @@ const firc_setting_t firc_settings[] = {
      FIRC_APPLY_UPSTREAM},
     {"app.dnsProxy.disableDropAAAA", FIRC_SK_BOOL, LIVE, AT(dns_proxy.disable_drop_aaaa), 0,
      FIRC_APPLY_PROXY_FLAGS},
+    {"app.dnsProxy.dropHttps", FIRC_SK_BOOL, LIVE, AT(dns_proxy.drop_https), 0,
+     FIRC_APPLY_PROXY_FLAGS},
     {"app.dnsProxy.disableStats", FIRC_SK_BOOL, LIVE, AT(dns_proxy.disable_stats), 0, FIRC_APPLY_DNS_STATS},
     {"app.dnsProxy.unmatchedTtl", FIRC_SK_SEC, LIVE, AT(dns_proxy.unmatched_ttl), 0,
      FIRC_APPLY_UNMATCHED_TTL},

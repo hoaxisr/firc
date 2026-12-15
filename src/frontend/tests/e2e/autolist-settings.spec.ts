@@ -54,6 +54,13 @@ const BLOCK_GROUP = {
   live: true,
 };
 
+const HOSTS_GROUP = {
+  ...BLOCK_GROUP,
+  id: "a0575000",
+  name: "Home names",
+  interface: "hosts",
+};
+
 async function settings(
   page: Page,
   over: Record<string, unknown> = {},
@@ -90,13 +97,14 @@ test("an enabled autolist with no group marks the field and says why", async ({ 
   await expect(row(page, "app.autolist.group").locator(".autolist-group")).toHaveClass(/invalid/);
 });
 
-test("a list group is offered and shown by its name, a block group is not offered", async ({
+test("a list group is offered and shown by its name, a block or hosts group is not", async ({
   page,
 }) => {
   await settings(page, { "app.autolist.group": "115700a1" }, "en", [
     ...GROUPS,
     LIST_GROUP,
     BLOCK_GROUP,
+    HOSTS_GROUP,
   ]);
   const trigger = row(page, "app.autolist.group").locator("[data-select-trigger]");
   await expect(trigger).toContainText("Lists");
@@ -105,6 +113,7 @@ test("a list group is offered and shown by its name, a block group is not offere
   await expect(page.getByRole("option", { name: /Lists/ })).toBeVisible();
   await expect(page.getByRole("option", { name: /Blocked/ })).toBeVisible();
   await expect(page.getByRole("option", { name: /Ads/ })).toHaveCount(0);
+  await expect(page.getByRole("option", { name: /Home names/ })).toHaveCount(0);
 });
 
 test("an empty group reads «не выбрана»", async ({ page }) => {

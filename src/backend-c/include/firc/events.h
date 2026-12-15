@@ -33,6 +33,8 @@ typedef enum firc_dns_decision {
     FIRC_DNS_PASSED,
     FIRC_DNS_BLOCKED,
     FIRC_DNS_DNS_ONLY,
+    FIRC_DNS_HOSTS,
+    FIRC_DNS_HTTPS_CUT,
 } firc_dns_decision_t;
 
 typedef enum firc_dns_resolver {

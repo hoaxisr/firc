@@ -1,4 +1,4 @@
-import { BLOCK, DNS } from "../../data/iface-choices";
+import { BLOCK, DNS, HOSTS } from "../../data/iface-choices";
 import { configFrom, DEFAULT_RESOLVE, syncIdle, type Group, type Rule } from "../../types";
 import { randomId } from "../../utils/random-id";
 import { cleanComment } from "../../utils/rule-comment";
@@ -201,13 +201,20 @@ export function withoutStaleRouting<
     lists?: { viaGroup?: boolean }[];
   },
 >(group: T): T {
-  if (!onlyIface(group.interface, BLOCK) && !onlyIface(group.interface, DNS)) return group;
+  if ([BLOCK, DNS, HOSTS].every((name) => !onlyIface(group.interface, name))) return group;
   const { cloudflare: _cloudflare, lists, ...rest } = group;
   if (lists === undefined) return rest as T;
   return {
     ...rest,
     lists: lists.map(({ viaGroup: _viaGroup, ...list }) => list),
   } as T;
+}
+
+export function withoutStaleAnswers<
+  T extends { interface: string | string[]; rules?: { answer?: string }[] },
+>(group: T): T {
+  if (onlyIface(group.interface, HOSTS) || group.rules === undefined) return group;
+  return { ...group, rules: group.rules.map(({ answer: _answer, ...rule }) => rule) };
 }
 
 export function withoutStale<
@@ -217,9 +224,10 @@ export function withoutStale<
     resolve?: object;
     cloudflare?: boolean;
     lists?: { viaGroup?: boolean }[];
+    rules?: { answer?: string }[];
   },
 >(group: T): T {
-  return withoutStaleRouting(withoutStaleFallback(withoutStaleBlock(group)));
+  return withoutStaleAnswers(withoutStaleRouting(withoutStaleFallback(withoutStaleBlock(group))));
 }
 
 export function toConfigPayload(groups: Group[]) {

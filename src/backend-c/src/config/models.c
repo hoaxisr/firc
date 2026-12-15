@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "firc/devices.h"
+#include "firc/hostsval.h"
 #include "firc/ifacename.h"
 #include "firc/ipset_to_link.h"
 #include "firc/utf8.h"
@@ -39,6 +40,7 @@ void firc_rule_free(firc_rule_t *r)
     free(r->ports);
     free(r->comment);
     free(r->autolist);
+    free(r->answer);
     free(r);
 }
 
@@ -261,6 +263,7 @@ firc_err_t firc_rule_dup(const firc_rule_t *r, firc_rule_t **out)
     if (err == FIRC_OK) { err = firc_strset(&d->ports, r->ports); }
     if (err == FIRC_OK) { err = firc_strset(&d->comment, r->comment); }
     if (err == FIRC_OK) { err = firc_strset(&d->autolist, r->autolist); }
+    if (err == FIRC_OK) { err = firc_strset(&d->answer, r->answer); }
     if (err != FIRC_OK) {
         firc_rule_free(d);
         return err;
@@ -444,13 +447,15 @@ void firc_sub_rules_free(firc_sub_rules_t *rs)
 
 /* proto/ports non-empty (NULL and "" both mean none) selects the spec form */
 static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
-                             firc_id_t id, const char *proto, const char *ports)
+                             firc_id_t id, const char *proto, const char *ports, const char *answer)
 {
     bool spec = (proto != NULL && proto[0] != '\0') || (ports != NULL && ports[0] != '\0');
+    bool has_answer = answer != NULL && answer[0] != '\0';
     size_t tl = strlen(text) + 1;
     size_t pl = spec ? strlen(proto != NULL ? proto : "") + 1 : 0;
     size_t ql = spec ? strlen(ports != NULL ? ports : "") + 1 : 0;
-    size_t len = tl + pl + ql;
+    size_t al = has_answer ? strlen(answer) + 1 : 0;
+    size_t len = tl + pl + ql + al;
     if (rs->text_len + len > rs->text_cap) {
         size_t cap = rs->text_cap == 0 ? 4096 : rs->text_cap;
         while (cap < rs->text_len + len) {
@@ -481,12 +486,13 @@ static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char 
         memcpy(at + tl, proto != NULL ? proto : "", pl);
         memcpy(at + tl + pl, ports != NULL ? ports : "", ql);
     }
+    if (has_answer) { memcpy(at + tl + pl + ql, answer, al); }
     firc_sub_rule_ref_t *r = &rs->v[rs->n];
     r->off = (uint32_t)rs->text_len;
     r->id = id;
     r->type = r->list_type = firc_rule_type_index(type);
     r->enable = enable;
-    r->flags = spec ? FIRC_SUB_RULE_HAS_SPEC : 0;
+    r->flags = (uint8_t)((spec ? FIRC_SUB_RULE_HAS_SPEC : 0) | (has_answer ? FIRC_SUB_RULE_HAS_ANSWER : 0));
     rs->text_len += len;
     rs->n++;
     return FIRC_OK;
@@ -495,13 +501,19 @@ static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char 
 firc_err_t firc_sub_rules_push(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
                                firc_id_t id)
 {
-    return push_parts(rs, text, type, enable, id, NULL, NULL);
+    return push_parts(rs, text, type, enable, id, NULL, NULL, NULL);
 }
 
 firc_err_t firc_sub_rules_push_spec(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
                                     firc_id_t id, const char *proto, const char *ports)
 {
-    return push_parts(rs, text, type, enable, id, proto, ports);
+    return push_parts(rs, text, type, enable, id, proto, ports, NULL);
+}
+
+firc_err_t firc_sub_rules_push_answer(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
+                                      firc_id_t id, const char *answer)
+{
+    return push_parts(rs, text, type, enable, id, NULL, NULL, answer);
 }
 
 void firc_sub_rules_shrink(firc_sub_rules_t *rs)
@@ -575,6 +587,7 @@ void firc_sub_override_free(firc_sub_override_t *o)
     free(o->list_type);
     free(o->proto);
     free(o->ports);
+    free(o->answer);
     free(o->type);
     free(o);
 }
@@ -598,7 +611,7 @@ static bool spec_same(const char *a, const char *b)
 static bool override_spec_equal(const firc_sub_override_t *o, const firc_sub_rule_key_t *k)
 {
     return strcmp(o->rule, k->text) == 0 && spec_same(o->proto, k->proto) &&
-           spec_same(o->ports, k->ports);
+           spec_same(o->ports, k->ports) && spec_same(o->answer, k->answer);
 }
 
 /* exact key match including list_type: naming a type stores its own entry, never widens another's */
@@ -676,10 +689,12 @@ firc_err_t firc_group_list_set_override(firc_group_list_t *l, const firc_sub_rul
         }
         bool has_proto = key->proto != NULL && key->proto[0] != '\0';
         bool has_ports = key->ports != NULL && key->ports[0] != '\0';
+        bool has_answer = key->answer != NULL && key->answer[0] != '\0';
         if (firc_strset(&o->rule, key->text) != FIRC_OK ||
             (has_list_type && firc_strset(&o->list_type, key->list_type) != FIRC_OK) ||
             (has_proto && firc_strset(&o->proto, key->proto) != FIRC_OK) ||
-            (has_ports && firc_strset(&o->ports, key->ports) != FIRC_OK)) {
+            (has_ports && firc_strset(&o->ports, key->ports) != FIRC_OK) ||
+            (has_answer && firc_strset(&o->answer, key->answer) != FIRC_OK)) {
             firc_sub_override_free(o);
             return FIRC_ERR_NOMEM;
         }
@@ -721,7 +736,8 @@ void firc_sub_apply_overrides(const firc_group_list_t *l, firc_sub_rules_t *rule
         firc_sub_rule_key_t key = {.text = firc_sub_rules_text(rules, i),
                                    .list_type = firc_sub_rules_list_type(rules, i),
                                    .proto = firc_sub_rules_proto(rules, i),
-                                   .ports = firc_sub_rules_ports(rules, i)};
+                                   .ports = firc_sub_rules_ports(rules, i),
+                                   .answer = firc_sub_rules_answer(rules, i)};
         const firc_sub_override_t *o = firc_group_list_find_override(l, &key);
         if (o == NULL) {
             continue;
@@ -744,6 +760,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->dns_proxy.upstream.port = 53;
     c->dns_proxy.disable_remap53 = false;
     c->dns_proxy.disable_drop_aaaa = false;
+    c->dns_proxy.drop_https = false;
     c->dns_proxy.disable_stats = false;
     c->dns_proxy.max_idle_conns = 10;
     c->dns_proxy.max_concurrent = 100;
@@ -892,9 +909,56 @@ bool firc_group_is_dns(const firc_group_t *g)
     return g->n_iface_rest == 0 && g->iface != NULL && strcmp(g->iface, FIRC_IFACE_DNS) == 0;
 }
 
+bool firc_group_is_hosts(const firc_group_t *g)
+{
+    return g->n_iface_rest == 0 && g->iface != NULL && strcmp(g->iface, FIRC_IFACE_HOSTS) == 0;
+}
+
+bool firc_group_no_kernel(const firc_group_t *g)
+{
+    return firc_group_is_dns(g) || firc_group_is_hosts(g);
+}
+
 bool firc_group_without_pool(const firc_group_t *g)
 {
-    return firc_group_is_dns(g) || firc_group_is_block(g);
+    return firc_group_no_kernel(g) || firc_group_is_block(g);
+}
+
+static bool rule_is_subnet(const firc_rule_t *r)
+{
+    return r->type != NULL && (strcmp(r->type, FIRC_RULE_SUBNET) == 0 || strcmp(r->type, FIRC_RULE_SUBNET6) == 0);
+}
+
+const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx)
+{
+    *field = NULL;
+    *rule_idx = SIZE_MAX;
+    bool hosts = firc_group_is_hosts(g);
+    if (hosts && g->cloudflare) {
+        *field = "cloudflare";
+        return "cloudflare is not for a group whose interface is hosts";
+    }
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const firc_rule_t *r = g->rules[i];
+        bool has_answer = r->answer != NULL && r->answer[0] != '\0';
+        *rule_idx = i;
+        *field = "answer";
+        if (!hosts) {
+            if (has_answer) { return "answer is only for a rule of a hosts group"; }
+            continue;
+        }
+        if (rule_is_subnet(r)) {
+            *field = "type";
+            return "a hosts group cannot hold subnet rules";
+        }
+        if (!has_answer) { return "a rule of a hosts group needs an answer"; }
+        firc_hosts_value_t v;
+        const char *why = NULL;
+        if (!firc_hosts_value_parse(r->answer, &v, &why)) { return why; }
+    }
+    *field = NULL;
+    *rule_idx = SIZE_MAX;
+    return NULL;
 }
 
 const char *firc_group_dns_check(const firc_group_t *g, const char **field)
@@ -909,19 +973,16 @@ const char *firc_group_dns_check(const firc_group_t *g, const char **field)
     if (g->cloudflare) { return "cloudflare is not for a group whose interface is dns"; }
     *field = "rules";
     for (size_t i = 0; i < g->n_rules; i++) {
-        const char *t = g->rules[i]->type;
-        if (t != NULL && (strcmp(t, FIRC_RULE_SUBNET) == 0 || strcmp(t, FIRC_RULE_SUBNET6) == 0)) {
-            return "a dns group cannot hold subnet rules";
-        }
+        if (rule_is_subnet(g->rules[i])) { return "a dns group cannot hold subnet rules"; }
     }
     return NULL;
 }
 
 const char *firc_group_via_check(const firc_group_t *g)
 {
-    if (!firc_group_is_block(g) && !firc_group_is_dns(g)) { return NULL; }
+    if (!firc_group_without_pool(g)) { return NULL; }
     for (size_t i = 0; i < g->n_lists; i++) {
-        if (g->lists[i]->via_group) { return "viaGroup is not for a list of a group whose interface is block or dns"; }
+        if (g->lists[i]->via_group) { return "viaGroup is not for a list of a group whose interface is block, dns or hosts"; }
     }
     return NULL;
 }
@@ -954,6 +1015,7 @@ const char *firc_group_ifaces_check(const char *const *names, size_t n, size_t *
         if (n > 1 && strcmp(names[i], FIRC_IPSET_TO_LINK_BLACKHOLE) == 0) { return "blackhole cannot be one of several"; }
         if (n > 1 && strcmp(names[i], FIRC_IFACE_BLOCK) == 0) { return "block cannot be one of several"; }
         if (n > 1 && strcmp(names[i], FIRC_IFACE_DNS) == 0) { return "dns cannot be one of several"; }
+        if (n > 1 && strcmp(names[i], FIRC_IFACE_HOSTS) == 0) { return "hosts cannot be one of several"; }
         for (size_t k = 0; k < i; k++) {
             if (strcmp(names[k], names[i]) == 0) { return "named twice"; }
         }

@@ -568,6 +568,7 @@ TEST save_shape_matches_committed_fixture(void)
         "      port: 53\n"
         "    disableRemap53: false\n"
         "    disableDropAAAA: false\n"
+        "    dropHttps: false\n"
         "    disableStats: false\n"
         "    unmatchedTtl: 1m0s\n"
         "    maxIdleConns: 10\n"
@@ -2395,6 +2396,23 @@ TEST via_group_on_a_block_or_dns_group_refuses_the_file(void)
     PASS();
 }
 
+TEST via_group_on_a_hosts_group_refuses_the_file(void)
+{
+    static const char head[] = "groups:\n  - id: 0000b201\n    name: H\n    interface: hosts\n"
+                               "    lists:\n      - url: https://a.example/hosts\n        viaGroup: ";
+    char doc[256];
+    firc_config_t cfg;
+    snprintf(doc, sizeof(doc), "%sfalse\n", head);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    firc_config_clear(&cfg);
+    snprintf(doc, sizeof(doc), "%strue\n", head);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, doc));
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 TEST a_via_group_that_is_not_a_bool_refuses_the_file(void)
 {
     firc_config_t cfg;
@@ -2893,6 +2911,229 @@ TEST cloudflare_on_a_dns_group_fails_the_load(void)
     PASS();
 }
 
+static size_t count_of(const char *hay, const char *needle)
+{
+    size_t n = 0;
+    for (const char *p = strstr(hay, needle); p != NULL; p = strstr(p + 1, needle)) { n++; }
+    return n;
+}
+
+TEST hosts_cannot_be_one_of_several(void)
+{
+    static const char *const names[] = {"hosts", "wan"};
+    size_t bad = 9;
+    ASSERT_STR_EQ("hosts cannot be one of several", firc_group_ifaces_check(names, 2, &bad));
+    ASSERT_EQ(0u, (unsigned)bad);
+    static const char *const later[] = {"wan", "hosts"};
+    ASSERT_STR_EQ("hosts cannot be one of several", firc_group_ifaces_check(later, 2, &bad));
+    ASSERT_EQ(1u, (unsigned)bad);
+    static const char *const alone[] = {"hosts"};
+    ASSERT_EQ(NULL, firc_group_ifaces_check(alone, 1, &bad));
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, "groups:\n  - id: 0000b001\n    interface: [hosts, nwg0]\n"));
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_hosts_group_has_no_kernel_and_no_pool(void)
+{
+    static const char doc[] = "groups:\n  - id: 0000b002\n    name: H\n    interface: hosts\n"
+                              "  - id: 0000b003\n    name: B\n    interface: block\n"
+                              "  - id: 0000b004\n    name: D\n    interface: dns\n    resolve:\n      server: 9.9.9.9\n"
+                              "  - id: 0000b005\n    name: R\n    interface: nwg0\n";
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    ASSERT(firc_group_is_hosts(cfg.groups[0]));
+    ASSERT_FALSE(firc_group_is_hosts(cfg.groups[1]));
+    ASSERT_FALSE(firc_group_is_hosts(cfg.groups[2]));
+    ASSERT_FALSE(firc_group_is_hosts(cfg.groups[3]));
+    ASSERT(firc_group_no_kernel(cfg.groups[0]));
+    ASSERT_FALSE(firc_group_no_kernel(cfg.groups[1]));
+    ASSERT(firc_group_no_kernel(cfg.groups[2]));
+    ASSERT_FALSE(firc_group_no_kernel(cfg.groups[3]));
+    ASSERT(firc_group_without_pool(cfg.groups[0]));
+    ASSERT(firc_group_without_pool(cfg.groups[1]));
+    ASSERT(firc_group_without_pool(cfg.groups[2]));
+    ASSERT_FALSE(firc_group_without_pool(cfg.groups[3]));
+    ASSERT_FALSE(firc_group_is_dns(cfg.groups[0]));
+    ASSERT_FALSE(firc_group_is_block(cfg.groups[0]));
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_hosts_rule_without_answer_is_refused(void)
+{
+    static const char doc[] = "groups:\n  - id: 0000b006\n    name: H\n    interface: hosts\n    rules:\n"
+                              "      - id: 0000c001\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: 192.168.1.10\n"
+                              "      - id: 0000c002\n        rule: tv.lan\n        type: domain\n        enable: false\n";
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, doc));
+    firc_config_clear(&cfg);
+
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    const char *const names[] = {"hosts"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
+    firc_rule_t *a = firc_rule_new();
+    firc_rule_t *b = firc_rule_new();
+    ASSERT(a != NULL && b != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "nas.lan"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->answer, "192.168.1.10"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "tv.lan"));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, b));
+    const char *field = NULL;
+    size_t idx = 0;
+    ASSERT_STR_EQ("a rule of a hosts group needs an answer", firc_group_hosts_check(g, &field, &idx));
+    ASSERT_STR_EQ("answer", field);
+    ASSERT_EQ(1u, (unsigned)idx);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->answer, ""));
+    ASSERT_STR_EQ("a rule of a hosts group needs an answer", firc_group_hosts_check(g, &field, &idx));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->answer, "tv..lan"));
+    ASSERT(firc_group_hosts_check(g, &field, &idx) != NULL);
+    ASSERT_STR_EQ("answer", field);
+    ASSERT_EQ(1u, (unsigned)idx);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->answer, "NAS.lan."));
+    ASSERT_EQ(NULL, firc_group_hosts_check(g, &field, &idx));
+    firc_group_free(g);
+    PASS();
+}
+
+TEST an_answer_outside_a_hosts_group_is_refused(void)
+{
+    static const char *const ifaces[] = {"nwg0", "block", "dns\n    resolve:\n      server: 9.9.9.9", "[nwg0, nwg1]"};
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        char doc[400];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n  - id: 0000b007\n    name: R\n    interface: %s\n    rules:\n"
+                 "      - id: 0000c003\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: 192.168.1.10\n",
+                 ifaces[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        if (load_str(&cfg, doc) != FIRC_ERR_INVAL) { FAILm(ifaces[i]); }
+        firc_config_clear(&cfg);
+    }
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    const char *const names[] = {"nwg0"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
+    firc_rule_t *a = firc_rule_new();
+    firc_rule_t *b = firc_rule_new();
+    ASSERT(a != NULL && b != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "a.lan"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "b.lan"));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, b));
+    const char *field = NULL;
+    size_t idx = 0;
+    ASSERT_EQ(NULL, firc_group_hosts_check(g, &field, &idx));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->answer, "192.168.1.10"));
+    ASSERT_STR_EQ("answer is only for a rule of a hosts group", firc_group_hosts_check(g, &field, &idx));
+    ASSERT_STR_EQ("answer", field);
+    ASSERT_EQ(1u, (unsigned)idx);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_subnet_rule_in_a_hosts_group_is_refused(void)
+{
+    static const char *const types[] = {"subnet", "subnet6"};
+    static const char *const texts[] = {"10.0.0.0/8", "2001:db8::/32"};
+    for (size_t i = 0; i < 2; i++) {
+        char doc[400];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n  - id: 0000b008\n    name: H\n    interface: hosts\n"
+                 "    rules:\n      - id: 0000c0ff\n        rule: %s\n        type: %s\n        enable: true\n        answer: 10.0.0.1\n",
+                 texts[i], types[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        if (load_str(&cfg, doc) != FIRC_ERR_INVAL) { FAILm(types[i]); }
+        firc_config_clear(&cfg);
+    }
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    const char *const names[] = {"hosts"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
+    firc_rule_t *a = firc_rule_new();
+    ASSERT(a != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "subnet6"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "2001:db8::/32"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->answer, "2001:db8::1"));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
+    const char *field = NULL;
+    size_t idx = 9;
+    ASSERT_STR_EQ("a hosts group cannot hold subnet rules", firc_group_hosts_check(g, &field, &idx));
+    ASSERT_STR_EQ("type", field);
+    ASSERT_EQ(0u, (unsigned)idx);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST cloudflare_on_a_hosts_group_fails_the_load(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              load_str(&cfg, "groups:\n  - id: 0000b009\n    name: H\n    interface: hosts\n    cloudflare: true\n"));
+    firc_config_clear(&cfg);
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    const char *const names[] = {"hosts"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
+    g->cloudflare = true;
+    const char *field = NULL;
+    size_t idx = 0;
+    ASSERT_STR_EQ("cloudflare is not for a group whose interface is hosts", firc_group_hosts_check(g, &field, &idx));
+    ASSERT_STR_EQ("cloudflare", field);
+    ASSERT_EQ(SIZE_MAX, idx);
+    firc_group_free(g);
+    PASS();
+}
+
+TEST an_answer_round_trips_through_yaml(void)
+{
+    static const char doc[] = "groups:\n  - id: 0000b00a\n    name: H\n    interface: hosts\n    rules:\n"
+                              "      - id: 0000c004\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: 192.168.1.10\n"
+                              "      - id: 0000c005\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: 2001:db8::10\n"
+                              "      - id: 0000c006\n        rule: www.lan\n        type: namespace\n        enable: false\n        answer: NAS.Lan.\n"
+                              "  - id: 0000b00b\n    name: R\n    interface: nwg0\n    rules:\n"
+                              "      - id: 0000c007\n        rule: example.com\n        type: domain\n        enable: true\n";
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    ASSERT_STR_EQ("192.168.1.10", cfg.groups[0]->rules[0]->answer);
+    ASSERT_STR_EQ("2001:db8::10", cfg.groups[0]->rules[1]->answer);
+    ASSERT_STR_EQ("NAS.Lan.", cfg.groups[0]->rules[2]->answer);
+    ASSERT_EQ(NULL, cfg.groups[1]->rules[0]->answer);
+    char *out = save_groups(&cfg);
+    ASSERT(out != NULL);
+    ASSERT(strstr(out, "answer: 192.168.1.10\n") != NULL);
+    ASSERT_EQ(3u, (unsigned)count_of(out, "answer:"));
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    ASSERT_STR_EQ("192.168.1.10", back.groups[0]->rules[0]->answer);
+    ASSERT_STR_EQ("2001:db8::10", back.groups[0]->rules[1]->answer);
+    ASSERT_STR_EQ("NAS.Lan.", back.groups[0]->rules[2]->answer);
+    ASSERT_EQ(NULL, back.groups[1]->rules[0]->answer);
+    firc_rule_t *dup = NULL;
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(back.groups[0]->rules[1], &dup));
+    ASSERT_STR_EQ("2001:db8::10", dup->answer);
+    ASSERT(dup->answer != back.groups[0]->rules[1]->answer);
+    firc_rule_free(dup);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 static firc_group_list_t *mk_list(uint8_t id, const char *url)
 {
     firc_group_list_t *l = firc_group_list_new();
@@ -2981,6 +3222,77 @@ TEST find_list_by_id(void)
     PASS();
 }
 
+TEST an_override_answer_round_trips_in_its_canonical_form(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, LIST_GROUP_DOC
+                                "        overrides:\n"
+                                "          - rule: a.example\n"
+                                "            answer: '2001:DB8::0:10'\n"
+                                "            enable: false\n"
+                                "          - rule: b.example\n"
+                                "            answer: 10.0.0.1\n"
+                                "            enable: false\n"));
+    const firc_group_list_t *l = cfg.groups[0]->lists[0];
+    const firc_sub_override_t *o =
+        firc_group_list_find_override(l, &(firc_sub_rule_key_t){.text = "a.example", .answer = "2001:db8::10"});
+    ASSERTm("the address is held as the parser writes it", o != NULL);
+    ASSERT_STR_EQ("2001:db8::10", o->answer);
+    ASSERT(firc_group_list_find_override(l, &(firc_sub_rule_key_t){.text = "a.example"}) == NULL);
+    ASSERT(firc_group_list_find_override(l, &(firc_sub_rule_key_t){.text = "b.example", .answer = "10.0.0.1"}) != NULL);
+
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERTm(out, strstr(out, "answer: 2001:db8::10") != NULL || strstr(out, "answer: \"2001:db8::10\"") != NULL);
+    ASSERTm(out, strstr(out, "10.0.0.1") != NULL);
+    firc_config_clear(&cfg);
+
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&back, out, out_len));
+    const firc_sub_override_t *o2 = firc_group_list_find_override(
+        back.groups[0]->lists[0], &(firc_sub_rule_key_t){.text = "a.example", .answer = "2001:db8::10"});
+    ASSERT(o2 != NULL);
+    ASSERT_FALSE(o2->enable);
+    free(out);
+    firc_config_clear(&back);
+    PASS();
+}
+
+TEST an_override_answer_that_does_not_parse_refuses_the_file(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    char log[2048];
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str_logged(&cfg, LIST_GROUP_DOC
+                                              "        overrides:\n"
+                                              "          - rule: a.example\n"
+                                              "            answer: 'not an answer'\n"
+                                              "            enable: false\n",
+                                              log, sizeof log));
+    ASSERTm(log, strstr(log, "answer") != NULL);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST an_override_answer_that_is_a_name_refuses_the_file(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    char log[2048];
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str_logged(&cfg, LIST_GROUP_DOC
+                                              "        overrides:\n"
+                                              "          - rule: a.example\n"
+                                              "            answer: target.example\n"
+                                              "            enable: false\n",
+                                              log, sizeof log));
+    ASSERTm(log, strstr(log, "answer") != NULL);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -3009,6 +3321,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_dns_group_with_name_rules_loads);
     RUN_TEST(fallback_off_on_a_routed_group_fails_the_load);
     RUN_TEST(cloudflare_on_a_dns_group_fails_the_load);
+    RUN_TEST(hosts_cannot_be_one_of_several);
+    RUN_TEST(a_hosts_group_has_no_kernel_and_no_pool);
+    RUN_TEST(a_hosts_rule_without_answer_is_refused);
+    RUN_TEST(an_answer_outside_a_hosts_group_is_refused);
+    RUN_TEST(a_subnet_rule_in_a_hosts_group_is_refused);
+    RUN_TEST(cloudflare_on_a_hosts_group_fails_the_load);
+    RUN_TEST(an_answer_round_trips_through_yaml);
     RUN_TEST(overrides_round_trip);
     RUN_TEST(an_override_with_a_full_key_round_trips);
     RUN_TEST(an_override_key_is_folded_like_the_rule_it_names);
@@ -3045,6 +3364,7 @@ int main(int argc, char **argv)
     RUN_TEST(lists_round_trip_three);
     RUN_TEST(via_group_round_trips_and_is_written_only_when_true);
     RUN_TEST(via_group_on_a_block_or_dns_group_refuses_the_file);
+    RUN_TEST(via_group_on_a_hosts_group_refuses_the_file);
     RUN_TEST(a_via_group_that_is_not_a_bool_refuses_the_file);
     RUN_TEST(a_list_without_an_id_gets_one);
     RUN_TEST(seventeen_lists_refuse_the_file);
@@ -3097,5 +3417,8 @@ int main(int argc, char **argv)
     RUN_TEST(add_list_refuses_a_zero_id);
     RUN_TEST(remove_list_keeps_the_order);
     RUN_TEST(find_list_by_id);
+    RUN_TEST(an_override_answer_round_trips_in_its_canonical_form);
+    RUN_TEST(an_override_answer_that_does_not_parse_refuses_the_file);
+    RUN_TEST(an_override_answer_that_is_a_name_refuses_the_file);
     GREATEST_MAIN_END();
 }

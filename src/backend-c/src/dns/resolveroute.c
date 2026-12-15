@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/hosts.h"
 #include "firc/log.h"
 #include "firc/models.h"
 #include "firc/rulesnap.h"
@@ -263,6 +264,8 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
                      r->no_fallback ? "never the common upstream" : "the common upstream answers when they fail");
     } else if (r->source == FIRC_RESOLVE_SOURCE_OFF) {
         w = snprintf(buf, cap, "uses the common upstream: resolving through the tunnel is off");
+    } else if (strcmp(r->iface, FIRC_IFACE_HOSTS) == 0) {
+        w = snprintf(buf, cap, "answers its names itself");
     } else if (r->blackhole && strcmp(r->iface, FIRC_IFACE_BLOCK) == 0) {
         w = snprintf(buf, cap, "uses the common upstream: its names are answered by firc");
     } else if (r->blackhole) {
@@ -386,15 +389,64 @@ bool firc_resolve_router_group_route(const firc_resolve_router_t *r, firc_id_t i
     return true;
 }
 
+static void hosts_chain(firc_dns_pipeline_t *pl, const firc_group_snapshot_t *g, const char *qname,
+                        const firc_ip_t *client, firc_hosts_reply_t *h)
+{
+    const char *name = qname;
+    for (;;) {
+        firc_hosts_answer_t a;
+        if (!firc_hosts_table_lookup(g->hosts, name, &a)) {
+            if (h->n_cname == 0) {
+                h->servfail = true;
+            } else {
+                h->upstream = true;
+            }
+            return;
+        }
+        if (!a.has_cname) {
+            h->final = a;
+            return;
+        }
+        if (h->n_cname == FIRC_HOSTS_CHAIN) {
+            h->servfail = true;
+            return;
+        }
+        memcpy(h->cname[h->n_cname], a.cname, sizeof(h->cname[0]));
+        name = h->cname[h->n_cname++];
+        g = firc_dns_pipeline_owner_of(pl, name, client);
+        if (g == NULL) {
+            h->upstream = true;
+            return;
+        }
+    }
+}
+
+static bool claim_hosts(firc_resolve_router_t *r, const firc_group_snapshot_t *owner, const firc_dns_msg_t *query,
+                        const firc_ip_t *client, firc_dnsproxy_route_t *out)
+{
+    char qname[FIRC_DNS_MAX_NAME * 4 + 2];
+    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { return false; }
+    firc_hosts_reply_t *h = calloc(1, sizeof(*h));
+    if (h == NULL) { return false; }
+    hosts_chain(r->pipeline, owner, qname, client, h);
+    memset(out, 0, sizeof(*out));
+    out->owner = owner->id;
+    out->group_id = owner->id;
+    out->hosts = h;
+    return true;
+}
+
 bool firc_resolve_router_decide(void *ud, const firc_dns_msg_t *query, const firc_ip_t *client,
                                 firc_dnsproxy_route_t *out)
 {
     firc_resolve_router_t *r = ud;
     out->blocked = false;
+    out->hosts = NULL;
     if (r == NULL || r->pipeline == NULL) { return false; }
     const firc_group_snapshot_t *owner = firc_dns_pipeline_owner(r->pipeline, query, client);
     if (owner == NULL) { return false; }
     out->owner = owner->id;
+    if (owner->hosts != NULL && firc_dns_blockable(query)) { return claim_hosts(r, owner, query, client, out); }
     if (owner->block >= 0 && firc_dns_blockable(query)) {
         memset(out, 0, sizeof(*out));
         out->owner = owner->id;

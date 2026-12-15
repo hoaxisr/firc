@@ -116,6 +116,11 @@
         {listCount}
         {t("from the list")}
       </span>
+      {#if list.unanswered}
+        <span class="unanswered"
+          >{t("without an answer: {n}").replace("{n}", String(list.unanswered))}</span
+        >
+      {/if}
       {#if tail}
         {@render tail()}
       {/if}
@@ -175,6 +180,11 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--text);
+  }
+
+  .unanswered {
+    color: var(--orange);
+    white-space: nowrap;
   }
 
   .list-url-input {

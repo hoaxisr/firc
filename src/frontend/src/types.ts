@@ -48,6 +48,7 @@ export const RuleSchema = object({
   type: fallback(string(), "namespace"),
   proto: fallback(optional(picklist(["tcp", "udp"])), undefined),
   ports: fallback(optional(string()), undefined),
+  answer: fallback(optional(string()), undefined),
   comment: fallback(optional(string()), undefined),
   autolist: fallback(optional(string()), undefined),
   autolistByDomain: fallback(optional(boolean()), undefined),
@@ -71,6 +72,7 @@ export const ListRuleSchema = object({
   type: fallback(string(), "namespace"),
   proto: fallback(optional(string()), undefined),
   ports: fallback(optional(string()), undefined),
+  answer: fallback(optional(string()), undefined),
 });
 export type ListRule = InferOutput<typeof ListRuleSchema>;
 
@@ -92,6 +94,7 @@ export const GroupListSchema = object({
   viaGroup: optional(boolean()),
   lastUpdate: fallback(optional(number()), 0),
   rulesTotal: fallback(number(), 0),
+  unanswered: fallback(optional(number()), undefined),
   sync: fallback(SyncStateSchema, syncIdle),
 });
 export type GroupList = InferOutput<typeof GroupListSchema>;

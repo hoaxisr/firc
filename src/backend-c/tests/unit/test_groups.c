@@ -340,6 +340,32 @@ TEST a_move_to_block_keeping_a_via_group_list_is_refused(void) {
     PASS();
 }
 
+TEST via_group_is_refused_on_a_hosts_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"h\",\"interface\":\"hosts\","
+                              "\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":true}]}",
+                              &out));
+    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+    ASSERT(strstr(or_none(jstr(out, "error")), "hosts") != NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c61\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":true}]}",
+                              NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c61", "{\"interface\":\"hosts\"}", &out));
+    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c61",
+                              "{\"interface\":\"hosts\",\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":false}]}",
+                              &out));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_via_group_that_is_not_a_bool_is_refused(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -2121,6 +2147,146 @@ TEST a_subnet_rule_cannot_be_added_to_a_dns_group(void) {
     PASS();
 }
 
+static const char *rule_answer(cJSON *rules, int i) {
+    return jstr(cJSON_GetArrayItem(rules, i), "answer");
+}
+
+TEST a_rule_answer_is_saved_and_read_back(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c51\",\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"192.168.1.10\"},"
+                              "{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"NAS.Lan.\"}]}",
+                              &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c51?with_rules=true", NULL, &out));
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_STR_EQ("192.168.1.10", or_none(rule_answer(rules, 0)));
+    ASSERT_STR_EQ("NAS.Lan.", or_none(rule_answer(rules, 1)));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups/0a1b2c51/rules",
+                              "{\"rule\":\"pc.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"2001:db8::10\"}",
+                              &out));
+    ASSERT_STR_EQ("2001:db8::10", or_none(jstr(out, "answer")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c51", "{\"name\":\"h2\",\"interface\":\"hosts\"}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c51/rules", NULL, &out));
+    rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(3, cJSON_GetArraySize(rules));
+    ASSERT_STR_EQ("192.168.1.10", or_none(rule_answer(rules, 0)));
+    ASSERT_STR_EQ("2001:db8::10", or_none(rule_answer(rules, 2)));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_bad_answer_names_its_rule(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    struct { const char *body; const char *field; } bad[] = {
+        {"{\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+         "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"192.168.1.10\"},"
+         "{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"tv..lan\"}]}", "rules[1].answer"},
+        {"{\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+         "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"192.168.1.10\"},"
+         "{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true}]}", "rules[1].answer"},
+        {"{\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+         "{\"rule\":\"10.0.0.0/8\",\"type\":\"subnet\",\"enable\":true,\"answer\":\"10.0.0.1\"}]}", "rules[0].type"},
+        {"{\"name\":\"r\",\"interface\":\"nwg0\",\"rules\":["
+         "{\"rule\":\"a.lan\",\"type\":\"domain\",\"enable\":true},"
+         "{\"rule\":\"b.lan\",\"type\":\"domain\",\"enable\":true},"
+         "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"192.168.1.10\"}]}", "rules[2].answer"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        cJSON *out = NULL;
+        ASSERT_EQm(bad[i].field, 400, do_request("POST", "/api/v1/groups", bad[i].body, &out));
+        ASSERT_STR_EQm(bad[i].field, bad[i].field, or_none(jstr(out, "field")));
+        cJSON_Delete(out);
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":5}]}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups", NULL, &out));
+    ASSERT_EQm("a refused group is never stored", 0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "groups")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST cloudflare_is_refused_on_a_hosts_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"h\",\"interface\":\"hosts\",\"cloudflare\":true}", &out));
+    ASSERT_STR_EQ("cloudflare", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c52\",\"name\":\"c\",\"interface\":\"nwg0\",\"cloudflare\":true}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c52", "{\"interface\":\"hosts\"}", &out));
+    ASSERTm("a carried switch is dropped on a hosts group", cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(out, "cloudflare")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_single_rule_write_without_answer_to_a_hosts_group_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c53\",\"name\":\"h\",\"interface\":\"hosts\",\"rules\":["
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,"
+                              "\"answer\":\"192.168.1.10\"}]}",
+                              &out));
+    char rule_path[96];
+    char rules_body[320];
+    const char *rid = jstr(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "rules"), 0), "id");
+    ASSERT(rid != NULL);
+    snprintf(rule_path, sizeof(rule_path), "/api/v1/groups/0a1b2c53/rules/%s", rid);
+    snprintf(rules_body, sizeof(rules_body),
+             "{\"rules\":[{\"id\":\"%s\",\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,"
+             "\"answer\":\"192.168.1.10\"},{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true}]}",
+             rid);
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2c53/rules",
+                              "{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true}", &out));
+    ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", rule_path,
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true}", &out));
+    ASSERT_STR_EQ("rules[0].answer", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", rule_path,
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"nas..lan\"}", &out));
+    ASSERT_STR_EQ("rules[0].answer", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c53/rules", rules_body, &out));
+    ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", rule_path,
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":5}", &out));
+    ASSERT(strstr(or_none(jstr(out, "error")), "answer is a string") != NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c53/rules", NULL, &out));
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQm("the refused writes changed nothing", 1, cJSON_GetArraySize(rules));
+    ASSERT_STR_EQ("192.168.1.10", or_none(rule_answer(rules, 0)));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", rule_path,
+                              "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"192.168.1.11\"}", &out));
+    ASSERT_STR_EQ("192.168.1.11", or_none(jstr(out, "answer")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_dns_groups_fallback_round_trips_and_resets_off_dns(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -3573,6 +3739,7 @@ int main(int argc, char **argv) {
     RUN_TEST(get_groups_starts_empty);
     RUN_TEST(via_group_round_trips_through_group_crud);
     RUN_TEST(via_group_is_refused_on_a_block_or_dns_group);
+    RUN_TEST(via_group_is_refused_on_a_hosts_group);
     RUN_TEST(a_move_to_block_keeping_a_via_group_list_is_refused);
     RUN_TEST(a_via_group_that_is_not_a_bool_is_refused);
     RUN_TEST(the_api_takes_and_answers_an_interface_list);
@@ -3655,6 +3822,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_bad_resolve_server_is_refused_naming_the_field_and_the_group);
     RUN_TEST(a_dns_group_is_refused_without_its_requirements);
     RUN_TEST(a_subnet_rule_cannot_be_added_to_a_dns_group);
+    RUN_TEST(a_rule_answer_is_saved_and_read_back);
+    RUN_TEST(a_bad_answer_names_its_rule);
+    RUN_TEST(cloudflare_is_refused_on_a_hosts_group);
+    RUN_TEST(a_single_rule_write_without_answer_to_a_hosts_group_is_refused);
     RUN_TEST(a_dns_groups_fallback_round_trips_and_resets_off_dns);
     RUN_TEST(a_group_without_the_fallback_key_answers_true);
     RUN_TEST(a_post_with_no_id_names_no_group_in_its_refusal);

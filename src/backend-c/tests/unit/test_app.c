@@ -7398,6 +7398,89 @@ TEST a_group_moved_from_dns_to_a_tunnel_gets_it(void) {
     PASS();
 }
 
+static firc_group_t *hosts_group(uint8_t tag, const char *hand_rule) {
+    firc_group_t *g = activation_group(tag, hand_rule, NULL, NULL);
+    free(g->iface);
+    g->iface = strdup("hosts");
+    firc_strset(&g->rules[0]->answer, "10.0.0.1");
+    return g;
+}
+
+TEST a_hosts_group_is_live_without_an_interface(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0);
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, hosts_group(1, "a.example")));
+    firc_group_t *off = hosts_group(2, "b.example");
+    off->enable = false;
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, off));
+    const char *on_reason = live_reason(&l, 1);
+    const char *off_reason = live_reason(&l, 2);
+    locked_app_down(&l);
+    ASSERT_STR_EQ("live", on_reason);
+    ASSERT_STR_EQ("disabled", off_reason);
+    PASS();
+}
+
+TEST a_hosts_group_has_no_fetch_mark(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, hosts_group(1, "a.example")));
+    ASSERT(first_pass_done(&l));
+    uint32_t mark = 0;
+    bool fetched = fetch_mark_of(&l, 1, &mark);
+    const char *reason = live_reason(&l, 1);
+    locked_app_down(&l);
+    ASSERT_STR_EQ("live", reason);
+    ASSERT_FALSE(fetched);
+    ASSERT_EQ_FMT(0u, mark, "0x%x");
+    PASS();
+}
+
+TEST a_hosts_group_holds_no_field(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, hosts_group(1, "a.example")));
+    ASSERT(first_pass_done(&l));
+    ASSERT(group_fully_out(&l, gid));
+    ASSERT_EQ_FMT(0, group_in_v6_kernel(&l, gid), "%d");
+    ASSERT_EQ_FMT(0u, field_of(&l, 1), "%u");
+    ASSERT_EQ_FMT((size_t)0, fields_held(&l, 1), "%zu");
+    ASSERT_FALSE(group_routed(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_group_moved_from_a_tunnel_to_hosts_loses_its_netfilter_state(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", NULL, NULL)));
+    ASSERT(first_pass_done(&l));
+    ASSERTm("fixture: routed", group_fully_in(&l, gid));
+    ASSERT_EQ_FMTm("fixture: its field is kept", (size_t)1, fields_held(&l, 1), "%zu");
+
+    firc_app_nf_enter(l.app);
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, hosts_group(1, "a.example")));
+    firc_app_nf_leave(l.app);
+    ASSERT(wait_written_after(&l, started));
+    ASSERT(group_fully_out(&l, gid));
+    ASSERT_EQ_FMT(0u, field_of(&l, 1), "%u");
+    ASSERTm("its field is given back", fields_settle(&l, 1, 0));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
 static enum greatest_test_res route_change_body(locked_app_t *l, firc_doh_t *doh) {
     (void)doh;
     fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
@@ -13392,6 +13475,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_url_added_to_a_full_table_moves_no_other_urls_id);
     RUN_TEST(a_replace_failing_at_its_second_group_still_republishes);
     RUN_TEST(a_group_moved_from_a_tunnel_to_dns_loses_its_netfilter_state);
+    RUN_TEST(a_hosts_group_is_live_without_an_interface);
+    RUN_TEST(a_hosts_group_has_no_fetch_mark);
+    RUN_TEST(a_hosts_group_holds_no_field);
+    RUN_TEST(a_group_moved_from_a_tunnel_to_hosts_loses_its_netfilter_state);
     RUN_TEST(a_group_moved_from_dns_to_a_tunnel_gets_it);
     RUN_TEST(a_route_change_forgets_the_old_marks_doh_connections);
     RUN_TEST(a_dns_groups_list_subnets_stage_nothing);

@@ -1,6 +1,6 @@
 import type { DnsResolverSource } from "../../data/events.svelte";
 
-import { BLOCK, DNS, isSink } from "../../data/iface-choices";
+import { answersItself, BLOCK, DNS, HOSTS } from "../../data/iface-choices";
 import {
   DEFAULT_RESOLVE,
   type BlockAnswer,
@@ -35,7 +35,7 @@ export function resolveOf(mode: DnsMode, server: string): GroupResolve {
 export function sharedResolve(
   groups: readonly { interface: string | string[]; resolve: GroupResolve }[],
 ): GroupResolve | null {
-  const open = groups.filter((g) => !ifaceList(g).some(isSink));
+  const open = groups.filter((g) => !ifaceList(g).some(answersItself));
   if (open.length === 0) return null;
   const { tunnel, server } = open[0].resolve;
   const same = open.every((g) => g.resolve.tunnel === tunnel && g.resolve.server === server);
@@ -111,7 +111,7 @@ export function submittedResolve(
   fallbackOn = true,
 ): GroupResolve {
   if (iface === DNS) return { tunnel: true, server: server.trim(), fallback: fallbackOn };
-  if (isSink(iface)) return original ?? DEFAULT_RESOLVE();
+  if (answersItself(iface)) return original ?? DEFAULT_RESOLVE();
   return resolveOf(mode, server);
 }
 
@@ -140,7 +140,8 @@ export function resolverTag(
   if (group?.interface === BLOCK) {
     return t("DNS: blocking · {code}").replace("{code}", blockCode(group.block));
   }
-  if (pending && group?.resolve && !ifaceList(group).some(isSink)) {
+  if (group?.interface === HOSTS) return t("DNS: own answers");
+  if (pending && group?.resolve && !ifaceList(group).some(answersItself)) {
     const mode = modeOf(group.resolve);
     if (mode === "off") return t("DNS: not through the tunnel");
     if (mode === "auto") return `${t("DNS")}: ${t("Through the tunnel — automatic")}`;

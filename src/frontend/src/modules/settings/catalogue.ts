@@ -63,6 +63,17 @@ export const SECTIONS: Section[] = [
         ],
       ),
       row(
+        () => t("Strip HTTPS records"),
+        () => t("For names no group routes: browsers get no ECH and send the real name"),
+        [
+          {
+            key: "app.dnsProxy.dropHttps",
+            label: () => t("Strip HTTPS records"),
+            control: { kind: "switch" },
+          },
+        ],
+      ),
+      row(
         () => t("TTL of answers outside the rules"),
         () =>
           t(

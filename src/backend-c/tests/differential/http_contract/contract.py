@@ -225,14 +225,23 @@ def _normalize_host_interfaces(obj):
     interfaces = obj["interfaces"]
     if (
         not isinstance(interfaces, list)
-        or len(interfaces) < 3
+        or len(interfaces) < 4
         or interfaces[0] != {"id": "blackhole"}
         or interfaces[1] != {"id": "block"}
         or interfaces[2] != {"id": "dns"}
-        or not all(_host_interface_ok(item) for item in interfaces[3:])
+        or interfaces[3] != {"id": "hosts"}
+        or not all(_host_interface_ok(item) for item in interfaces[4:])
     ):
         return obj
-    return {"interfaces": [{"id": "blackhole"}, {"id": "block"}, {"id": "dns"}, {"id": "<HOST-INTERFACES>"}]}
+    return {
+        "interfaces": [
+            {"id": "blackhole"},
+            {"id": "block"},
+            {"id": "dns"},
+            {"id": "hosts"},
+            {"id": "<HOST-INTERFACES>"},
+        ]
+    }
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):

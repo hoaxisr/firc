@@ -29,6 +29,7 @@ static const char *get_opt_string(const cJSON *obj, const char *key, bool *bad) 
 }
 
 static const char why_not_strings[] = "proto and ports are strings";
+static const char why_answer_not_string[] = "answer is a string";
 
 static const char *comment_from_req(const cJSON *req, const char **why) {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(req, "comment");
@@ -60,7 +61,11 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
     list->last_update = src->last_update;
     for (size_t i = 0; i < src->n_overrides; i++) {
         const firc_sub_override_t *o = src->overrides[i];
-        firc_sub_rule_key_t key = {o->rule, o->list_type, o->proto, o->ports};
+        firc_sub_rule_key_t key = {.text = o->rule,
+                                   .list_type = o->list_type,
+                                   .proto = o->proto,
+                                   .ports = o->ports,
+                                   .answer = o->answer};
         if (firc_group_list_set_override(list, &key, o->type,
                                          o->has_enable ? &o->enable : NULL) != FIRC_OK) {
             firc_group_list_free(list);
@@ -149,7 +154,11 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
         }
         for (size_t i = 0; i < paired->n_overrides; i++) {
             const firc_sub_override_t *o = paired->overrides[i];
-            firc_sub_rule_key_t key = {o->rule, o->list_type, o->proto, o->ports};
+            firc_sub_rule_key_t key = {.text = o->rule,
+                                       .list_type = o->list_type,
+                                       .proto = o->proto,
+                                       .ports = o->ports,
+                                       .answer = o->answer};
             if (firc_group_list_set_override(list, &key, o->type,
                                              o->has_enable ? &o->enable : NULL) != FIRC_OK) {
                 firc_group_list_free(list);
@@ -237,6 +246,12 @@ static firc_err_t fill_rule_fields(firc_rule_t *rule, const cJSON *req, const ch
     }
     if (firc_strset(&rule->proto, proto) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     if (firc_strset(&rule->ports, ports) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    const char *answer = get_opt_string(req, "answer", &bad);
+    if (bad) {
+        if (why != NULL) { *why = why_answer_not_string; }
+        return FIRC_ERR_INVAL;
+    }
+    if (firc_strset(&rule->answer, answer[0] != '\0' ? answer : NULL) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     if (!firc_rule_spec_is_usable(rule->type, rule->rule, rule->proto, rule->ports, why)) {
         return FIRC_ERR_INVAL;
     }
@@ -435,7 +450,7 @@ static firc_err_t cloudflare_from_req(const cJSON *req, const firc_group_t *exis
     const cJSON *c = cJSON_GetObjectItemCaseSensitive(req, "cloudflare");
     if (c == NULL) {
         group->cloudflare = existing != NULL && existing->cloudflare && !firc_group_is_block(group) &&
-                            !firc_group_is_dns(group);
+                            !firc_group_is_dns(group) && !firc_group_is_hosts(group);
         return FIRC_OK;
     }
     if (!cJSON_IsBool(c)) {
@@ -557,6 +572,16 @@ static cJSON *ifaces_json(const firc_group_t *g) {
     return a;
 }
 
+static const char *hosts_refusal(const firc_group_t *g, char *buf, size_t len, const char **field) {
+    size_t idx = SIZE_MAX;
+    const char *why = firc_group_hosts_check(g, field, &idx);
+    if (why != NULL && idx != SIZE_MAX) {
+        snprintf(buf, len, "rules[%zu].%s", idx, *field);
+        *field = buf;
+    }
+    return why;
+}
+
 /* builds a brand-new, independent firc_group_t; existing supplies the id to validate against and baseline rules
  * for lenient nested rule-id reuse; the caller transplants the result onto the live group itself */
 static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t **out,
@@ -669,17 +694,8 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     } else if (existing) {
         /* this returns an independent object, so existing's rules are deep-copied rather than aliased */
         for (size_t i = 0; i < existing->n_rules; i++) {
-            firc_rule_t *r = firc_rule_new();
-            firc_err_t e = r ? FIRC_OK : FIRC_ERR_NOMEM;
-            if (e == FIRC_OK) { r->id = existing->rules[i]->id; }
-            if (e == FIRC_OK) { e = firc_strset(&r->type, existing->rules[i]->type); }
-            if (e == FIRC_OK) { e = firc_strset(&r->rule, existing->rules[i]->rule); }
-            if (e == FIRC_OK) { e = firc_strset(&r->proto, existing->rules[i]->proto); }
-            if (e == FIRC_OK) { e = firc_strset(&r->ports, existing->rules[i]->ports); }
-            if (e == FIRC_OK) { e = firc_strset(&r->comment, existing->rules[i]->comment); }
-            if (e == FIRC_OK) { e = firc_strset(&r->autolist, existing->rules[i]->autolist); }
-            if (e == FIRC_OK) { r->autolist_by_domain = existing->rules[i]->autolist_by_domain; }
-            if (e == FIRC_OK) { r->enable = existing->rules[i]->enable; }
+            firc_rule_t *r = NULL;
+            firc_err_t e = firc_rule_dup(existing->rules[i], &r);
             if (e != FIRC_OK || firc_group_add_rule(group, r) != FIRC_OK) {
                 firc_rule_free(r);
                 firc_group_free(group);
@@ -689,6 +705,7 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     }
     const char *dns_field = NULL;
     const char *dns_why = firc_group_dns_check(group, &dns_field);
+    if (dns_why == NULL) { dns_why = hosts_refusal(group, msgbuf, msgbuf_len, &dns_field); }
     if (dns_why != NULL) {
         *err_msg = dns_why;
         *err_field = dns_field;
@@ -715,6 +732,7 @@ static cJSON *rule_to_json(const firc_rule_t *r) {
         cJSON_AddStringToObject(obj, "autolist", r->autolist);
         if (r->autolist_by_domain) { cJSON_AddTrueToObject(obj, "autolistByDomain"); }
     }
+    if (r->answer != NULL && *r->answer != '\0') { cJSON_AddStringToObject(obj, "answer", r->answer); }
     return obj;
 }
 
@@ -731,7 +749,15 @@ static cJSON *wrap_rules(firc_rule_t **rules, size_t n) {
 }
 
 /* never the rules themselves, only their count; sync.progress is null outside QUEUED/FETCHING; NULL on OOM */
-cJSON *firc_groups_list_json(const firc_group_list_t *l) {
+size_t firc_groups_unanswered(const firc_sub_rules_t *rs) {
+    size_t n = 0;
+    for (size_t i = 0; i < rs->n; i++) {
+        if (!(rs->v[i].flags & FIRC_SUB_RULE_HAS_ANSWER)) { n++; }
+    }
+    return n;
+}
+
+cJSON *firc_groups_list_json(const firc_group_list_t *l, bool hosts) {
     cJSON *obj = cJSON_CreateObject();
     if (obj == NULL) { return NULL; }
     char id_buf[FIRC_ID_STR_LEN];
@@ -742,7 +768,8 @@ cJSON *firc_groups_list_json(const firc_group_list_t *l) {
         cJSON_AddNumberToObject(obj, "interval", l->interval) == NULL ||
         cJSON_AddNumberToObject(obj, "lastUpdate", l->last_update) == NULL ||
         cJSON_AddNumberToObject(obj, "rulesTotal", (double)l->rules.n) == NULL ||
-        (l->via_group && cJSON_AddTrueToObject(obj, "viaGroup") == NULL)) {
+        (l->via_group && cJSON_AddTrueToObject(obj, "viaGroup") == NULL) ||
+        (hosts && cJSON_AddNumberToObject(obj, "unanswered", (double)firc_groups_unanswered(&l->rules)) == NULL)) {
         cJSON_Delete(obj);
         return NULL;
     }
@@ -887,7 +914,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         return NULL;
     }
     for (size_t i = 0; i < g->n_lists; i++) {
-        cJSON *list = firc_groups_list_json(g->lists[i]);
+        cJSON *list = firc_groups_list_json(g->lists[i], firc_group_is_hosts(g));
         if (list == NULL || !cJSON_AddItemToArray(lists, list)) {
             cJSON_Delete(list);
             cJSON_Delete(obj);
@@ -912,10 +939,20 @@ static bool hand_rules_set(firc_groups_ctx_t *ctx, firc_ruleset_t *rs, firc_grou
                            firc_http_res_t *res) {
     bool unsaved = false;
     const char *path = firc_http_req_query_is_true(req, "save") ? ctx->config_path : NULL;
+    firc_group_t probe = *firc_ruleset_group(rs);
+    probe.rules = next->rules;
+    probe.n_rules = next->n_rules;
+    char fieldbuf[48];
+    const char *hosts_field = NULL;
+    const char *hosts_why = hosts_refusal(&probe, fieldbuf, sizeof(fieldbuf), &hosts_field);
     firc_err_t err = firc_app_set_hand_rules(ctx->app, rs, next, path, ctx->config_version, &unsaved);
     if (err == FIRC_OK) { return true; }
     if (!unsaved) {
         const firc_group_t *cur = firc_ruleset_group(rs);
+        if (err == FIRC_ERR_INVAL && hosts_why != NULL) {
+            write_group_error(res, hosts_why, hosts_field, "");
+            return false;
+        }
         if (err == FIRC_ERR_INVAL && firc_group_is_dns(cur)) {
             write_group_error(res, "a dns group cannot hold subnet rules", "rules", "");
             return false;
@@ -1357,6 +1394,8 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
     const char *proto = get_opt_string(json, "proto", &bad);
     const char *ports = get_opt_string(json, "ports", &bad);
     if (bad) { why = why_not_strings; }
+    (void)get_opt_string(json, "answer", &bad);
+    if (bad && why == NULL) { why = why_answer_not_string; }
     bool refused = bad || !firc_rule_spec_is_usable(get_string(json, "type"), get_string(json, "rule"), proto, ports, &why);
     if (!refused) {
         (void)comment_from_req(json, &why);

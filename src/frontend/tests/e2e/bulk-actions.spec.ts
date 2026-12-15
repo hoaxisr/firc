@@ -760,7 +760,7 @@ test.describe("Group bulk actions", () => {
 
     await bar(page).getByRole("button", { name: "DNS" }).click();
     const menu = page.getByRole("menu");
-    await expect(menu.getByText("1 group blocks, its DNS is unchanged")).toBeVisible();
+    await expect(menu.getByText("1 group answers itself, its DNS is unchanged")).toBeVisible();
     await expect(
       menu.getByRole("menuitemradio", { name: "Through the tunnel — automatic" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -774,6 +774,25 @@ test.describe("Group bulk actions", () => {
     expect(sent.Insta).toEqual({ tunnel: false, server: "" });
     expect(sent.Work).toEqual({ tunnel: true, server: "" });
     expect(sent.Telegram).toEqual({ tunnel: true, server: "" });
+  });
+
+  test("the DNS menu counts a hosts group with the groups that answer themselves", async ({
+    page,
+  }) => {
+    await setup(page, {
+      Work: { interface: "block" },
+      Insta: { interface: "hosts" },
+    });
+    await numberOf(page, "Work").click();
+    await numberOf(page, "Insta").click();
+    await expect(bar(page).getByRole("button", { name: "DNS" })).toBeDisabled();
+    await numberOf(page, "Speedtest").click();
+
+    await bar(page).getByRole("button", { name: "DNS" }).click();
+    const menu = page.getByRole("menu");
+    await expect(
+      menu.getByText("2 groups answer themselves, their DNS is unchanged"),
+    ).toBeVisible();
   });
 
   // Catches the pointer over the menu stealing the input's focus, an invalid server applied, or a valid one lost.

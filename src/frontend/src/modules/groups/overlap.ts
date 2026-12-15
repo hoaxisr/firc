@@ -47,9 +47,12 @@ export function computeOverlaps(groups: OverlapGroup[]): Map<string, RuleOverlap
         before = [];
         earlier.set(key, before);
       }
-      if (before.length > 0) {
-        const shadow = before.find((e) => admitsEveryDeviceOf(e.group.devices, group.devices));
-        const named = shadow ?? before[0];
+      const rivals = before.filter(
+        (e) => e.group !== group || (e.rule.answer ?? "") === (rule.answer ?? ""),
+      );
+      if (rivals.length > 0) {
+        const shadow = rivals.find((e) => admitsEveryDeviceOf(e.group.devices, group.devices));
+        const named = shadow ?? rivals[0];
         overlaps.set(rule.id, {
           kind: shadow ? "shadowed" : "split",
           groupId: named.group.id,

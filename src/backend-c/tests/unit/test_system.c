@@ -696,6 +696,30 @@ TEST a_blocked_event_is_named_blocked_and_local(void) {
     PASS();
 }
 
+TEST a_hosts_event_is_named_hosts(void) {
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    firc_event_reset_for_test();
+    firc_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.kind = FIRC_EVENT_DNS;
+    e.u.dns.client = (firc_ip_t){{192, 168, 1, 42}, 4};
+    snprintf(e.u.dns.name, sizeof(e.u.dns.name), "nas.home");
+    e.u.dns.qtype = 1;
+    e.u.dns.decision = FIRC_DNS_HOSTS;
+    e.u.dns.resolver = FIRC_DNS_RESOLVER_LOCAL;
+    firc_event_put(&e);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/events", NULL, &out));
+    cJSON *events = cJSON_GetObjectItemCaseSensitive(out, "events");
+    ASSERT_EQ_FMT(1, cJSON_GetArraySize(events), "%d");
+    cJSON *d = cJSON_GetArrayItem(events, 0);
+    ASSERT_STR_EQ("hosts", cJSON_GetObjectItemCaseSensitive(d, "decision")->valuestring);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: a resolver source without its API name, or an unknown byte not read as upstream. */
 TEST every_resolver_source_has_its_name(void) {
     static const char *want[] = {"upstream",         "group",          "fallback_unreachable", "fallback_timeout",
@@ -1168,7 +1192,7 @@ TEST the_interfaces_route_answers_role_description_and_ndms_name(void) {
 
     cJSON *out = NULL;
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/interfaces", NULL, &out));
-    ASSERT_EQ(5, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "interfaces")));
+    ASSERT_EQ(6, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "interfaces")));
     const cJSON *eth3 = iface_item(out, "eth3");
     ASSERT(eth3 != NULL);
     ASSERT_STR_EQ("wan", cJSON_GetObjectItemCaseSensitive(eth3, "role")->valuestring);
@@ -1182,6 +1206,10 @@ TEST the_interfaces_route_answers_role_description_and_ndms_name(void) {
     ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(iface_item(out, "block"), "role"));
     ASSERT(iface_item(out, "dns") != NULL);
     ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(iface_item(out, "dns"), "role"));
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(out, "interfaces");
+    ASSERT_STR_EQ("dns", cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(arr, 2), "id")->valuestring);
+    ASSERT_STR_EQ("hosts", cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(arr, 3), "id")->valuestring);
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(iface_item(out, "hosts"), "role"));
     ASSERT_EQ(NULL, iface_item(out, "lo"));
     cJSON_Delete(out);
 
@@ -2327,6 +2355,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_dns_event_is_answered_with_every_field);
     RUN_TEST(every_resolver_source_has_its_name);
     RUN_TEST(a_blocked_event_is_named_blocked_and_local);
+    RUN_TEST(a_hosts_event_is_named_hosts);
     RUN_TEST(a_bypass_event_is_answered_with_every_field);
     RUN_TEST(a_bypass_event_without_a_last_answer_has_no_last);
     RUN_TEST(only_loopback_ezcfg_and_radio_names_are_hidden);

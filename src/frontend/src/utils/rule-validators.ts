@@ -22,6 +22,13 @@ export function isValidNamespace(pattern: string): boolean {
   return isValidDomain(pattern);
 }
 
+export function isValidAnswer(text: string): boolean {
+  if (text === "" || /[ \t]/.test(text)) return false;
+  if (parseV4(text) !== null || parseV6(text) !== null) return true;
+  const last = text.replace(/\.$/, "").split(".").pop() ?? "";
+  return isValidDomain(text) && !/^[0-9]+$/.test(last);
+}
+
 export function isValidSubnet(pattern: string): boolean {
   const slash = pattern.indexOf("/");
   const addr = slash === -1 ? pattern : pattern.slice(0, slash);

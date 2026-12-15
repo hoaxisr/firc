@@ -14,6 +14,7 @@ const INTERFACES: Interfaces = {
     { id: "blackhole" },
     { id: "block" },
     { id: "dns" },
+    { id: "hosts" },
     { id: "nwg0", name: "WARP", ndmsName: "Wireguard0", role: "tunnel" },
     { id: "nwg1", name: "AmneziaWG NL", ndmsName: "Wireguard1", role: "tunnel" },
     { id: "nwg2", ndmsName: "Wireguard2", role: "tunnel" },
@@ -50,7 +51,7 @@ function resolverOf(group: any, active: string) {
     return { source: "group", servers: live(serverEntries(resolve.server)), health };
   }
   if (!resolve.tunnel) return { source: "off", servers: [], health: CALM };
-  if (active === "blackhole" || active === "block") {
+  if (active === "blackhole" || active === "block" || active === "hosts") {
     return { source: "none", servers: [], health: CALM };
   }
   if (resolve.server)
@@ -247,6 +248,51 @@ if (!DATA.groups.some((g: any) => g.id === "7ac7e125")) {
   });
 }
 
+if (!DATA.groups.some((g: any) => g.id === "0a57e000")) {
+  DATA.groups.push({
+    id: "0a57e000",
+    name: "Home names",
+    interface: "hosts",
+    enable: true,
+    devices: { allow: [], deny: [] },
+    rules: [
+      { enable: true, id: "0a57e001", rule: "nas.lan", type: "domain", answer: "192.168.1.10" },
+      { enable: true, id: "0a57e002", rule: "nas.lan", type: "domain", answer: "fd00::10" },
+      { enable: true, id: "0a57e003", rule: "media.lan", type: "domain", answer: "nas.lan" },
+    ],
+    lists: [
+      {
+        id: "0a57e100",
+        url: "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/hosts",
+        interval: 86400,
+        lastUpdate: Math.floor(Date.now() / 1000),
+        sync: { state: "idle", error: "", lastCheck: Math.floor(Date.now() / 1000), cachedAt: 0 },
+        syncProgress: null,
+        rules: hostsListRules(12),
+      },
+    ],
+  });
+}
+
+function hostsListRules(count: number) {
+  return Array.from({ length: count }).map((_, i) =>
+    i % 6 === 5
+      ? {
+          enable: true,
+          id: Math.random().toString(16).substring(2, 10).padEnd(8, "0"),
+          rule: `bare${i}.example.com`,
+          type: "domain",
+        }
+      : {
+          enable: true,
+          id: Math.random().toString(16).substring(2, 10).padEnd(8, "0"),
+          rule: `discord-${i}.example.com`,
+          type: "domain",
+          answer: `162.159.138.${(i % 200) + 1}`,
+        },
+  );
+}
+
 function markSaved() {
   for (const group of DATA.groups) {
     for (const list of group.lists ?? []) list.savedUrl = list.url;
@@ -280,7 +326,7 @@ const ACTIVE: Record<string, number> = {};
 function liveOf(group: any, active: string): { live: boolean; liveReason?: string } {
   if (group.enable === false) return { live: false, liveReason: "disabled" };
   if (DNS_HOLDER !== undefined) return { live: false, liveReason: "dns-down" };
-  if (group.interface === "dns") return { live: true };
+  if (group.interface === "dns" || group.interface === "hosts") return { live: true };
   const forced = LIVE_REASONS[group.id];
   if (forced && forced !== "not-written") return { live: false, liveReason: forced };
   const tunnel = TUNNELS.find((tn) => tn.device === active);
@@ -300,7 +346,7 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
     resolve: isDns
       ? { server: baseResolve.server, fallback: baseResolve.fallback !== false }
       : { ...baseResolve, fallback: true },
-    cloudflare: group.interface !== "block" && group.cloudflare === true,
+    cloudflare: !["block", "dns", "hosts"].includes(group.interface) && group.cloudflare === true,
     ...(group.interface === "block" ? { block: block ?? "null" } : {}),
   };
   const out: any = withRules ? { ...withResolve, rules: handRules } : { ...withResolve };
@@ -314,17 +360,19 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
       return { name, ...state, ...(group.check ? { check: check ?? "unknown" } : {}) };
     });
   }
-  return { ...out, lists: (lists ?? []).map(listRes) };
+  const hosts = group.interface === "hosts";
+  return { ...out, lists: (lists ?? []).map((list: any) => listRes(list, hosts)) };
 }
 
 const isRunning = (list: any) => list.sync?.state === "queued" || list.sync?.state === "fetching";
 
-function listRes(list: any) {
+function listRes(list: any, hosts = false) {
   const { rules, syncProgress: _syncProgress, sync, viaGroup, ...meta } = list;
   return {
     ...meta,
     ...(viaGroup ? { viaGroup: true } : {}),
     rulesTotal: rules?.length ?? 0,
+    ...(hosts ? { unanswered: (rules ?? []).filter((r: any) => !r.answer).length } : {}),
     sync: { ...sync, progress: isRunning(list) ? syncStage(list) : null },
   };
 }
@@ -347,7 +395,7 @@ function syncStage(list: any) {
   return { stage: "fetch", bytes: progress.bytes, total: progress.total };
 }
 
-function runSync(list: any) {
+function runSync(list: any, hosts = false) {
   const total = 7786120;
   let bytes = 0;
   list.sync = { state: "fetching", error: "", lastCheck: list.sync?.lastCheck ?? 0, cachedAt: 0 };
@@ -376,6 +424,12 @@ function runSync(list: any) {
           return;
         }
         const count = Math.floor(Math.random() * 70) + 5;
+        if (hosts) {
+          list.rules = hostsListRules(count);
+          list.lastUpdate = now;
+          list.sync = { state: "idle", error: "", lastCheck: now, cachedAt: 0 };
+          return;
+        }
         list.rules = Array.from({ length: count }).map((_, i) =>
           i % 5 === 0
             ? {
@@ -406,7 +460,16 @@ const EVENTS_RING = 4096;
 const EVENTS_BOOT = `${Math.floor(Date.now() / 1000).toString(16)}-${crypto
   .randomUUID()
   .slice(0, 8)}`;
-type DnsDecision = "issued" | "not-covered" | "no-match" | "pool-refused" | "passed" | "blocked";
+type DnsDecision =
+  | "issued"
+  | "not-covered"
+  | "no-match"
+  | "pool-refused"
+  | "passed"
+  | "blocked"
+  | "dns-only"
+  | "hosts"
+  | "https-cut";
 type Event =
   | { seq: number; at: number; kind: "log"; level: string; source: string; message: string }
   | {
@@ -507,9 +570,43 @@ function pushBlockedEvent(client: string) {
   });
   return true;
 }
+let hostsN = 0;
+function pushHostsEvent(client: string) {
+  hostsN += 1;
+  if (hostsN % 3 === 0) {
+    if (!RUNNING["app.dnsProxy.dropHttps"]) return false;
+    pushEvent({
+      kind: "dns",
+      client,
+      name: "example.com",
+      qtype: "HTTPS",
+      rcode: "NOERROR",
+      decision: "https-cut",
+      resolver: "local",
+      reals: [],
+    });
+    return true;
+  }
+  const home = DATA.groups.find((g: any) => g.interface === "hosts" && g.enable !== false);
+  if (!home) return false;
+  const alias = hostsN % 3 === 2;
+  pushEvent({
+    kind: "dns",
+    client,
+    name: alias ? "media.lan" : "nas.lan",
+    qtype: "A",
+    rcode: "NOERROR",
+    decision: "hosts",
+    resolver: alias ? "upstream" : "local",
+    group: { id: home.id, name: home.name },
+    reals: [],
+  });
+  return true;
+}
 function pushDnsEvent() {
   const client = DNS_CLIENTS[Math.floor(Math.random() * DNS_CLIENTS.length)];
   if ((client === "192.168.1.7" || client === "fd00::5") && pushBlockedEvent(client)) return;
+  if (client === "192.168.1.51" && pushHostsEvent(client)) return;
   const name = DNS_NAMES[Math.floor(Math.random() * DNS_NAMES.length)];
   if (ROUTED_NAMES.has(name)) {
     dnsN += 1;
@@ -653,6 +750,52 @@ function commentRefusal(rule: any): string | null {
   return null;
 }
 
+function answerRefusal(answer: string): string | null {
+  if (/[ \t]/.test(answer)) return "an answer holds no spaces";
+  const v4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+  if (v4.test(answer) || (answer.includes(":") && /^[0-9a-fA-F:.]+$/.test(answer))) return null;
+  const name = answer.replace(/\.$/, "");
+  const ok =
+    name.length > 0 &&
+    name.length <= 253 &&
+    name.split(".").every((l) => l.length > 0 && l.length <= 63 && /^[A-Za-z0-9_-]+$/.test(l));
+  return ok ? null : "a name has no empty label";
+}
+
+function hostsRefusal(group: any): { error: string; field: string; group: string } | null {
+  const only =
+    Array.isArray(group?.interface) && group.interface.length === 1
+      ? group.interface[0]
+      : group?.interface;
+  const hosts = only === "hosts";
+  if (hosts && group.cloudflare === true) {
+    return {
+      error: "cloudflare is not for a group whose interface is hosts",
+      field: "cloudflare",
+      group: group.id,
+    };
+  }
+  for (const [i, rule] of (group?.rules ?? []).entries()) {
+    const answer = typeof rule?.answer === "string" ? rule.answer : "";
+    const refuse = (field: string, error: string) => ({
+      error,
+      field: `rules[${i}].${field}`,
+      group: group.id,
+    });
+    if (!hosts) {
+      if (answer) return refuse("answer", "answer is only for a rule of a hosts group");
+      continue;
+    }
+    if (rule?.type === "subnet" || rule?.type === "subnet6") {
+      return refuse("type", "a hosts group cannot hold subnet rules");
+    }
+    if (!answer) return refuse("answer", "a rule of a hosts group needs an answer");
+    const why = answerRefusal(answer);
+    if (why) return refuse("answer", why);
+  }
+  return null;
+}
+
 function ruleRefusal(rule: any): string | null {
   const comment = commentRefusal(rule);
   if (comment) return comment;
@@ -721,11 +864,11 @@ function applyListsFromReq(
       Array.isArray(body.interface) && body.interface.length === 1
         ? body.interface[0]
         : body.interface;
-    if (item.viaGroup === true && (only === "block" || only === "dns")) {
+    if (item.viaGroup === true && ["block", "dns", "hosts"].includes(only)) {
       return {
         lists: existing?.lists,
         toSync: [],
-        refusal: "viaGroup is not for a list of a group whose interface is block or dns",
+        refusal: "viaGroup is not for a list of a group whose interface is block, dns or hosts",
       };
     }
     seenUrls.add(item.url);
@@ -785,6 +928,8 @@ app.put(`${API_BASE}/groups`, async (c) => {
       const refusal = ruleRefusal(rule);
       if (refusal) return c.json({ error: refusal }, 400);
     }
+    const hosts = hostsRefusal(group);
+    if (hosts) return c.json(hosts, 400);
   }
 
   for (const group of body?.groups ?? []) {
@@ -840,13 +985,13 @@ app.put(`${API_BASE}/groups`, async (c) => {
     else if (rest.block === undefined) merged.block = existing?.block ?? "null";
     else if (rest.block === null) merged.block = "null";
     merged.lists = applied.lists ?? [];
-    toSync.push(...applied.toSync);
+    toSync.push(...applied.toSync.map((list: any) => [list, rest.interface === "hosts"]));
     return merged;
   });
 
   DATA.groups = next;
   if (c.req.query("save") === "true") markSaved();
-  for (const list of toSync) runSync(list);
+  for (const [list, hosts] of toSync) runSync(list, hosts);
   return c.json({ groups: DATA.groups.map((g: any) => groupRes(g, true)) });
 });
 
@@ -890,6 +1035,9 @@ app.patch(`${API_BASE}/groups/:id/lists/:lid/rules`, async (c) => {
     }
     if (edit.comment !== undefined) {
       return c.json({ error: "a list's rules carry no comment" }, 400);
+    }
+    if (edit.answer !== undefined) {
+      return c.json({ error: "a list rule's answer comes from the list itself" }, 400);
     }
     const rule = (list.rules ?? []).find((r: any) => r.id === edit.id);
     if (!rule) return c.json({ error: "rule not found" }, 404);
@@ -981,12 +1129,23 @@ app.get(`${API_BASE}/groups/list/preview`, (c) => {
     if (!/^[0-9a-f]{8}$/.test(groupId)) return c.json({ error: "invalid group id" }, 400);
     const group: any = DATA.groups.find((g: any) => g.id === groupId);
     if (!group) return c.json({ error: "group not exist" }, 404);
-    if (group.interface === "block" || group.interface === "dns") {
-      return c.json({ error: "a block or dns group downloads no list through itself" }, 400);
+    if (["block", "dns", "hosts"].includes(group.interface)) {
+      return c.json({ error: "a block, dns or hosts group downloads no list through itself" }, 400);
     }
   }
   if (Math.random() < 0.5) {
     return c.json({ error: "the server answered 404" }, 502);
+  }
+
+  if (c.req.query("hosts") === "true") {
+    const rules = hostsListRules(Math.floor(Math.random() * 50) + 5);
+    return c.json({
+      rules: rules.slice(0, 100),
+      total: rules.length,
+      byType: { domain: rules.length },
+      dropped: 0,
+      unanswered: rules.filter((r: any) => !r.answer).length,
+    });
   }
 
   const count = Math.random() < 0.2 ? 0 : Math.floor(Math.random() * 50) + 5;
@@ -1045,9 +1204,9 @@ app.post(`${API_BASE}/groups/:id/move-up`, (c) => {
   return c.json(groupRes(group));
 });
 
-function queueList(list: any) {
+function queueList(list: any, hosts = false) {
   list.sync = { state: "queued", error: "", lastCheck: list.sync?.lastCheck ?? 0, cachedAt: 0 };
-  runSync(list);
+  runSync(list, hosts);
 }
 
 app.post(`${API_BASE}/groups/:id/lists/:lid/sync`, async (c) => {
@@ -1062,7 +1221,7 @@ app.post(`${API_BASE}/groups/:id/lists/:lid/sync`, async (c) => {
   const url = body?.url || list.url;
   if (String(url).includes("fail")) return c.json({ error: "sync failed" }, 500);
   if (body?.url) list.url = body.url;
-  queueList(list);
+  queueList(list, group.interface === "hosts");
   return c.json(groupRes(group), 202);
 });
 
@@ -1074,7 +1233,7 @@ app.post(`${API_BASE}/groups/:id/sync`, (c) => {
   if (group.lists.some((l: any) => String(l.url).includes("fail"))) {
     return c.json({ error: "sync failed" }, 500);
   }
-  for (const list of group.lists) queueList(list);
+  for (const list of group.lists) queueList(list, group.interface === "hosts");
   return c.json(groupRes(group), 202);
 });
 
@@ -1854,6 +2013,7 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.dnsProxy.host.port": 3553,
   "app.dnsProxy.disableRemap53": false,
   "app.dnsProxy.disableStats": false,
+  "app.dnsProxy.dropHttps": false,
   "app.addressPool.ttlClamp": 300,
   "app.addressPool.maxNames": 65536,
   "app.addressPool.v4.pool": "198.18.0.0/15",
@@ -1892,6 +2052,7 @@ const SETTINGS_LIVE = new Set([
   "app.dnsProxy.disableDropAAAA",
   "app.dnsProxy.unmatchedTtl",
   "app.dnsProxy.disableStats",
+  "app.dnsProxy.dropHttps",
   "app.update.check",
   "app.check.url",
   "app.check.wanUrl",

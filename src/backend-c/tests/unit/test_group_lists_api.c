@@ -133,6 +133,20 @@ static void h_stub_singbox_names(firc_http_req_t *req, firc_http_res_t *res, voi
     firc_http_res_write(res, 200, "application/json", (const uint8_t *)body, sizeof(body) - 1);
 }
 
+static void h_stub_hosts_pair(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    static const char body[] = "1.2.3.4 a.example\n5.6.7.8 a.example\n";
+    firc_http_res_write(res, 200, "text/plain", (const uint8_t *)body, sizeof(body) - 1);
+}
+
+static void h_stub_hosts_mixed(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    static const char body[] = "a.lan\n10.0.0.1 b.lan";
+    firc_http_res_write(res, 200, "text/plain", (const uint8_t *)body, sizeof(body) - 1);
+}
+
 static void h_stub_404(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     (void)req;
     (void)ud;
@@ -444,6 +458,8 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
     firc_httpd_route(h->stub, "GET", "/list", h_stub_list, NULL);
     firc_httpd_route(h->stub, "GET", "/list2", h_stub_list, NULL);
     firc_httpd_route(h->stub, "GET", "/junk", h_stub_junk, NULL);
+    firc_httpd_route(h->stub, "GET", "/hosts-pair", h_stub_hosts_pair, NULL);
+    firc_httpd_route(h->stub, "GET", "/hosts-mixed", h_stub_hosts_mixed, NULL);
     firc_httpd_route(h->stub, "GET", "/singbox", h_stub_singbox, NULL);
     firc_httpd_route(h->stub, "GET", "/singbox-twins", h_stub_singbox_twins, NULL);
     firc_httpd_route(h->stub, "GET", "/singbox-twin-gone", h_stub_singbox_twin_gone, NULL);
@@ -1300,8 +1316,8 @@ TEST the_preview_says_how_many_lines_it_could_not_use(void) {
     char path[256];
     snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s", stub_url("/junk"));
     ASSERT_EQ(200, do_request("GET", path, NULL, &out));
-    ASSERT_EQ_FMTm("one line was a rule", 1, cJSON_GetArraySize(jobj(out, "rules")), "%d");
-    ASSERT_EQ_FMTm("and the other two are counted", 2.0, jnum(out, "dropped"), "%f");
+    ASSERT_EQ_FMTm("the hosts line and the name are rules", 2, cJSON_GetArraySize(jobj(out, "rules")), "%d");
+    ASSERT_EQ_FMTm("and the AdBlock line is counted", 1.0, jnum(out, "dropped"), "%f");
     cJSON_Delete(out);
     harness_stop(h);
     PASS();
@@ -1562,6 +1578,21 @@ TEST the_preview_refuses_a_group_it_cannot_fetch_through(void) {
     ASSERT_EQ(404, do_request("GET", path, NULL, NULL));
     snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=nothex", stub_url("/list"));
     ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_preview_refuses_a_hosts_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c40\",\"name\":\"h\",\"interface\":\"hosts\"}", NULL));
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c40", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    ASSERT_EQ(400, status);
+    ASSERT_STR_EQ("a block, dns or hosts group downloads no list through itself", jstr(out, "error"));
+    cJSON_Delete(out);
     harness_stop(h);
     PASS();
 }
@@ -4133,6 +4164,273 @@ static void stop_live_harness(void *ud) {
     tmpdirs_sweep();
 }
 
+#define HOSTS_GROUP "0f0f0f0f"
+#define HOSTS_RULES "/api/v1/groups/" HOSTS_GROUP "/lists/" L0 "/rules"
+
+static cJSON *rule_answering(cJSON *page, const char *answer) {
+    cJSON *r = NULL;
+    cJSON_ArrayForEach(r, jobj(page, "rules")) {
+        const char *a = jstr(r, "answer");
+        if (a != NULL && strcmp(a, answer) == 0) { return r; }
+    }
+    return NULL;
+}
+
+static firc_group_t *hosts_pair_group(const char *iface) {
+    firc_group_t *g = list_group(stub_url("/hosts-pair"), 0);
+    if (g == NULL || firc_id_parse(HOSTS_GROUP, &g->id) != FIRC_OK || firc_strset(&g->iface, iface) != FIRC_OK) {
+        firc_group_free(g);
+        return NULL;
+    }
+    g->lists[0]->has_body_hash = false;
+    return g;
+}
+
+static bool answers_on_and_off(const char *on, const char *off) {
+    cJSON *page = NULL;
+    bool ok = do_request("GET", HOSTS_RULES, NULL, &page) == 200 && cJSON_GetArraySize(jobj(page, "rules")) == 2;
+    cJSON *r_on = ok ? rule_answering(page, on) : NULL, *r_off = ok ? rule_answering(page, off) : NULL;
+    ok = r_on != NULL && r_off != NULL && cJSON_IsTrue(jobj(r_on, "enable")) && cJSON_IsFalse(jobj(r_off, "enable")) &&
+         strcmp(jstr(r_on, "rule"), "a.example") == 0 && strcmp(jstr(r_off, "rule"), "a.example") == 0;
+    cJSON_Delete(page);
+    return ok;
+}
+
+TEST an_override_keyed_by_answer_survives_a_refresh(void) {
+    harness_t *h = harness_start_with_worker();
+    ASSERT(h != NULL);
+    firc_group_t *g = hosts_pair_group("lo");
+    ASSERT(g != NULL);
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(
+                           g->lists[0], &(firc_sub_rule_key_t){.text = "a.example", .answer = "5.6.7.8"}, NULL, &off));
+    char url[128];
+    snprintf(url, sizeof url, "%s", stub_url("/hosts-pair"));
+    ASSERT(add_then_sync(h, g, url));
+    ASSERTm("only the rule with that answer is off", answers_on_and_off("1.2.3.4", "5.6.7.8"));
+
+    firc_id_t gid;
+    ASSERT_EQ(FIRC_OK, firc_id_parse(HOSTS_GROUP, &gid));
+    bool changed = false;
+    ASSERT_EQ(FIRC_OK, lists_sync_by_request(h->app, h->loop, gid, list0(h->app, gid), 2000, url, &changed));
+    ASSERTm("and stays so after a refresh", answers_on_and_off("1.2.3.4", "5.6.7.8"));
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct override_probe {
+    harness_t *h;
+    bool with_answer;
+    bool without_answer;
+} override_probe_t;
+
+static void override_probe_fn(void *arg) {
+    override_probe_t *p = arg;
+    firc_id_t gid;
+    if (firc_id_parse(HOSTS_GROUP, &gid) != FIRC_OK) { return; }
+    const firc_group_t *g = firc_ruleset_group(firc_app_find_group_by_id(p->h->app, gid));
+    const firc_sub_override_t *o =
+        firc_group_list_find_override(g->lists[0], &(firc_sub_rule_key_t){.text = "a.example", .answer = "5.6.7.8"});
+    p->with_answer = o != NULL && o->has_enable && !o->enable;
+    p->without_answer = firc_group_list_find_override(g->lists[0], &(firc_sub_rule_key_t){.text = "a.example"}) != NULL;
+}
+
+TEST a_patched_rule_keys_its_override_by_answer(void) {
+    harness_t *h = harness_start_with_worker();
+    ASSERT(h != NULL);
+    firc_group_t *g = hosts_pair_group("lo");
+    ASSERT(g != NULL);
+    char url[128];
+    snprintf(url, sizeof url, "%s", stub_url("/hosts-pair"));
+    ASSERT(add_then_sync(h, g, url));
+    cJSON *page = NULL;
+    ASSERT_EQ(200, do_request("GET", HOSTS_RULES, NULL, &page));
+    cJSON *target = rule_answering(page, "5.6.7.8");
+    ASSERT(target != NULL);
+    char patch[160];
+    snprintf(patch, sizeof patch, "{\"rules\":[{\"id\":\"%s\",\"enable\":false}]}", jstr(target, "id"));
+    cJSON_Delete(page);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("PATCH", HOSTS_RULES, patch, &out));
+    cJSON_Delete(out);
+    override_probe_t p = {.h = h};
+    ASSERT(on_loop(h, override_probe_fn, &p));
+    ASSERTm("the override names the answer", p.with_answer);
+    ASSERT_FALSEm("and reaches no rule without one", p.without_answer);
+
+    char *saved = NULL;
+    size_t len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERTm(saved, strstr(saved, "answer: 5.6.7.8") != NULL);
+    ASSERT_FALSEm("two answers of one name are not twins of one type", strstr(saved, "list_type") != NULL);
+    free(saved);
+    ASSERTm("the other rule is untouched", answers_on_and_off("1.2.3.4", "5.6.7.8"));
+    harness_stop(h);
+    PASS();
+}
+
+static bool live_override_has_answer(harness_t *h) {
+    const firc_group_list_t *l = live_list(h, 0);
+    if (l == NULL) { return false; }
+    const firc_sub_override_t *o =
+        firc_group_list_find_override(l, &(firc_sub_rule_key_t){.text = "a.example", .answer = "5.6.7.8"});
+    return o != NULL && o->has_enable && !o->enable &&
+           firc_group_list_find_override(l, &(firc_sub_rule_key_t){.text = "a.example"}) == NULL;
+}
+
+TEST a_group_put_keeps_an_override_answer(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_group_t *g = list_group(AT("/a"), 0);
+    ASSERT(g != NULL);
+    ASSERT_EQ(FIRC_OK, firc_id_parse(GID, &g->id));
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(
+                           g->lists[0], &(firc_sub_rule_key_t){.text = "a.example", .answer = "5.6.7.8"}, NULL, &off));
+    ASSERT(add_on_loop(h, g));
+
+    cJSON *out = NULL;
+    ASSERT_EQ(200, put_lists("[{\"id\":\"" L0 "\",\"url\":\"" AT("/a") "\"}]", &out));
+    cJSON_Delete(out);
+    ASSERTm("a put naming the list keeps it", live_override_has_answer(h));
+
+    out = NULL;
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID, "{\"name\":\"g\",\"interface\":\"lo\"}", &out));
+    cJSON_Delete(out);
+    ASSERTm("a put without lists keeps it", live_override_has_answer(h));
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_list_rule_shows_its_answer(void) {
+    harness_t *h = harness_start_with_worker();
+    ASSERT(h != NULL);
+    firc_group_t *g = hosts_pair_group("lo");
+    ASSERT(g != NULL);
+    char url[128];
+    snprintf(url, sizeof url, "%s", stub_url("/hosts-mixed"));
+    ASSERT(add_then_sync(h, g, url));
+    cJSON *page = NULL;
+    ASSERT_EQ(200, do_request("GET", HOSTS_RULES, NULL, &page));
+    ASSERT_EQ(2, cJSON_GetArraySize(jobj(page, "rules")));
+    cJSON *bare = cJSON_GetArrayItem(jobj(page, "rules"), 0);
+    cJSON *answered = cJSON_GetArrayItem(jobj(page, "rules"), 1);
+    ASSERT_STR_EQ("a.lan", jstr(bare, "rule"));
+    ASSERT_EQm("a rule without an answer shows none", NULL, jobj(bare, "answer"));
+    ASSERT_STR_EQ("b.lan", jstr(answered, "rule"));
+    ASSERT_STR_EQ("10.0.0.1", jstr(answered, "answer"));
+    ASSERT_STR_EQ("domain", jstr(answered, "type"));
+    cJSON_Delete(page);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_hosts_group_preview_counts_unanswered_rules(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    char path[256];
+    cJSON *out = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&hosts=true", stub_url("/hosts-mixed"));
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_EQ_FMT(2.0, jnum(out, "total"), "%f");
+    ASSERT_EQ_FMT(1.0, jnum(out, "unanswered"), "%f");
+    ASSERT_STR_EQ("10.0.0.1", jstr(cJSON_GetArrayItem(jobj(out, "rules"), 1), "answer"));
+    cJSON_Delete(out);
+    out = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s", stub_url("/hosts-mixed"));
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_EQm("another group's preview has no such count", NULL, jobj(out, "unanswered"));
+    cJSON_Delete(out);
+    out = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&hosts=true", stub_url("/singbox"));
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_EQ_FMTm("a sing-box list answers nothing", 2.0, jnum(out, "unanswered"), "%f");
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+static firc_group_t *unanswered_group(const char *iface) {
+    firc_group_t *g = list_group(stub_url("/hosts-pair"), 0);
+    if (g == NULL || firc_id_parse(HOSTS_GROUP, &g->id) != FIRC_OK || firc_strset(&g->iface, iface) != FIRC_OK ||
+        firc_sub_rules_push_answer(&g->lists[0]->rules, "a.example", FIRC_RULE_DOMAIN, true, test_random_id(),
+                                   "1.2.3.4") != FIRC_OK ||
+        firc_sub_rules_push(&g->lists[0]->rules, "b.example", FIRC_RULE_DOMAIN, true, test_random_id()) != FIRC_OK ||
+        firc_sub_rules_push(&g->lists[0]->rules, "c.example", FIRC_RULE_DOMAIN, true, test_random_id()) != FIRC_OK) {
+        firc_group_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+TEST a_hosts_group_list_counts_unanswered_rules(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(add_on_loop(h, unanswered_group(FIRC_IFACE_HOSTS)));
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" HOSTS_GROUP, NULL, &out));
+    ASSERT_EQ_FMT(3.0, list_total_of(out), "%f");
+    ASSERT_EQ_FMT(2.0, jnum(list0_of(out), "unanswered"), "%f");
+    cJSON_Delete(out);
+
+    int fd = stream_open("/api/v1/groups/" HOSTS_GROUP "/sync/events");
+    ASSERT(fd >= 0);
+    char buf[8192];
+    size_t n = read_stream(fd, buf, sizeof(buf), 3000);
+    close(fd);
+    ASSERT(n > 0);
+    cJSON *ev = event_data(buf, "done");
+    ASSERT(ev != NULL);
+    ASSERT_EQ_FMTm("the sync stream says it too", 2.0, jnum(jobj(ev, "list"), "unanswered"), "%f");
+    cJSON_Delete(ev);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_routed_group_list_has_no_unanswered_count(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(add_on_loop(h, unanswered_group("lo")));
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/" HOSTS_GROUP, NULL, &out));
+    ASSERT_EQ_FMT(3.0, list_total_of(out), "%f");
+    ASSERT_EQ(NULL, jobj(list0_of(out), "unanswered"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_rule_edit_naming_an_answer_is_refused(void) {
+    harness_t *h = harness_start_with_worker();
+    ASSERT(h != NULL);
+    firc_group_t *g = hosts_pair_group("lo");
+    ASSERT(g != NULL);
+    char url[128];
+    snprintf(url, sizeof url, "%s", stub_url("/hosts-pair"));
+    ASSERT(add_then_sync(h, g, url));
+    cJSON *page = NULL;
+    ASSERT_EQ(200, do_request("GET", HOSTS_RULES, NULL, &page));
+    cJSON *target = rule_answering(page, "5.6.7.8");
+    ASSERT(target != NULL);
+    char patch[192];
+    snprintf(patch, sizeof patch, "{\"rules\":[{\"id\":\"%s\",\"enable\":false,\"answer\":\"9.9.9.9\"}]}",
+             jstr(target, "id"));
+    cJSON_Delete(page);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("PATCH", HOSTS_RULES, patch, &out));
+    ASSERTm(jstr(out, "error"), strstr(jstr(out, "error"), "answer") != NULL);
+    cJSON_Delete(out);
+    page = NULL;
+    ASSERT_EQ(200, do_request("GET", HOSTS_RULES, NULL, &page));
+    cJSON *after = rule_answering(page, "5.6.7.8");
+    ASSERT(after != NULL);
+    ASSERTm("the enable half never landed", cJSON_IsTrue(jobj(after, "enable")));
+    ASSERT_EQ(NULL, rule_answering(page, "9.9.9.9"));
+    cJSON_Delete(page);
+    harness_stop(h);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -4166,6 +4464,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_preview_through_a_group_resolves_its_host_through_the_group);
     RUN_TEST(the_preview_through_a_group_not_routed_fails_without_a_fetch);
     RUN_TEST(the_preview_refuses_a_group_it_cannot_fetch_through);
+    RUN_TEST(the_preview_refuses_a_hosts_group);
     RUN_TEST(the_preview_fetch_failure_is_502);
     RUN_TEST(the_preview_fetch_failure_says_why);
     RUN_TEST(a_preview_in_flight_leaves_the_loop_serving);
@@ -4253,5 +4552,13 @@ int main(int argc, char **argv) {
     RUN_TEST(the_first_event_restates_every_list);
     RUN_TEST(a_group_sync_that_queued_one_list_is_accepted);
     RUN_TEST(a_group_sync_that_queued_nothing_is_refused);
+    RUN_TEST(an_override_keyed_by_answer_survives_a_refresh);
+    RUN_TEST(a_patched_rule_keys_its_override_by_answer);
+    RUN_TEST(a_group_put_keeps_an_override_answer);
+    RUN_TEST(a_list_rule_shows_its_answer);
+    RUN_TEST(a_hosts_group_preview_counts_unanswered_rules);
+    RUN_TEST(a_hosts_group_list_counts_unanswered_rules);
+    RUN_TEST(a_routed_group_list_has_no_unanswered_count);
+    RUN_TEST(a_rule_edit_naming_an_answer_is_refused);
     GREATEST_MAIN_END();
 }

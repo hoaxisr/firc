@@ -358,6 +358,7 @@ typedef struct {
     uint16_t url_ids[4];
     bool dns_only;
     bool no_fallback;
+    uint8_t owner;
 } troute_t;
 
 static troute_t g_troute;
@@ -398,6 +399,7 @@ static bool test_route(void *ud, const firc_dns_msg_t *q, const firc_ip_t *clien
     }
     out->dns_only = t->dns_only;
     out->no_fallback = t->no_fallback;
+    out->owner.b[3] = t->owner;
     return true;
 }
 
@@ -416,6 +418,26 @@ static void live_blocked(void *ud, const firc_dns_msg_t *query, const firc_ip_t 
     atomic_store(&g_blocked_answer, (int)answer);
     atomic_store(&g_blocked_client, client != NULL && client->len == 4 ? client->b[3] : -1);
 }
+static _Atomic int g_answered_calls;
+static _Atomic int g_answered_why = -1;
+static _Atomic int g_answered_client = -1;
+static _Atomic int g_answered_n = -1;
+static _Atomic int g_answered_resolver = -1;
+
+static void live_answered(void *ud, const firc_dns_msg_t *query, const uint8_t *resp, size_t rlen,
+                          const firc_ip_t *client, firc_dns_decision_t why, firc_dns_resolver_t resolver) {
+    (void)ud;
+    (void)query;
+    firc_dns_msg_t *m = NULL;
+    int n = firc_dns_msg_parse(resp, rlen, &m) == FIRC_OK ? (int)m->n_answers : -1;
+    firc_dns_msg_free(m);
+    atomic_store(&g_answered_n, n);
+    atomic_store(&g_answered_why, (int)why);
+    atomic_store(&g_answered_resolver, (int)resolver);
+    atomic_store(&g_answered_client, client != NULL && client->len == 4 ? client->b[3] : -1);
+    atomic_fetch_add(&g_answered_calls, 1);
+}
+
 typedef struct {
     char first;
     uint8_t owner;
@@ -1380,6 +1402,12 @@ static bool live_start(live_t *lv) {
     atomic_store(&g_blocked_answer, -1);
     atomic_store(&g_blocked_client, -1);
     firc_dnsproxy_set_blocked(lv->proxy, live_blocked, NULL);
+    atomic_store(&g_answered_calls, 0);
+    atomic_store(&g_answered_why, -1);
+    atomic_store(&g_answered_client, -1);
+    atomic_store(&g_answered_n, -1);
+    atomic_store(&g_answered_resolver, -1);
+    firc_dnsproxy_set_answered(lv->proxy, live_answered, NULL);
     atomic_store(&g_tally_n, 0);
     firc_dnsproxy_set_tally(lv->proxy, live_tally, NULL);
     firc_ip_t v4 = {.b = {198, 18, 0, 0}, .len = 4};
@@ -2623,6 +2651,789 @@ TEST a_device_the_block_group_does_not_admit_is_answered_by_the_upstream(void) {
     ASSERT_EQ(0, atomic_load(&g_blocked_calls));
     live_stop(&lv);
     blockfx_down(&fx);
+    PASS();
+}
+
+static void hosts_rule(firc_group_t *g, const char *domain, const char *answer) {
+    firc_rule_t *r = firc_rule_new();
+    r->id.b[3] = (uint8_t)(g->n_rules + 1);
+    firc_strset(&r->type, "domain");
+    firc_strset(&r->rule, domain);
+    firc_strset(&r->answer, answer);
+    r->enable = true;
+    firc_group_add_rule(g, r);
+}
+
+static bool hostsfx_up(blockfx_t *fx) {
+    memset(fx, 0, sizeof(*fx));
+    if (firc_config_init_defaults(&fx->cfg) != FIRC_OK) { return false; }
+    firc_group_t *g = firc_group_new();
+    firc_strset(&g->name, "h");
+    firc_strset(&g->iface, FIRC_IFACE_HOSTS);
+    g->enable = true;
+    g->id.b[3] = 7;
+    hosts_rule(g, "a.example.com", "10.0.0.7");
+    hosts_rule(g, "a.example.com", "fd00::7");
+    hosts_rule(g, "c.example.com", "target.example");
+    char from[64] = "b.example.com", to[64];
+    for (int i = 1; i <= 8; i++) {
+        memset(to, 'x', 51);
+        to[51] = (char)('0' + i);
+        memcpy(to + 52, ".example", 9);
+        hosts_rule(g, from, to);
+        memcpy(from, to, sizeof(from));
+    }
+    hosts_rule(g, from, "10.0.0.8");
+    firc_config_add_group(&fx->cfg, g);
+    fx->pl = firc_dns_pipeline_create();
+    fx->router = firc_resolve_router_new(fx->pl);
+    if (fx->pl == NULL || fx->router == NULL) { return false; }
+    firc_dns_pipeline_set_snapshot(fx->pl, firc_ruleset_snapshot_build(&fx->cfg));
+    rec_reset();
+    g_live_ops = &REC_OPS;
+    g_live_router = fx->router;
+    g_live_clamp = 300;
+    return true;
+}
+
+static firc_dns_msg_t *hosts_ask(uint16_t port, uint16_t id, char first, uint16_t qtype, bool tcp) {
+    uint8_t q[512];
+    size_t qlen = build_query_for(q, id, 0, first);
+    q[qlen - 4] = (uint8_t)(qtype >> 8);
+    q[qlen - 3] = (uint8_t)qtype;
+    uint8_t r[4096];
+    ssize_t n = -1;
+    if (tcp) {
+        int c = tcp_open(port);
+        if (c < 0) { return NULL; }
+        uint8_t framed[514];
+        framed[0] = (uint8_t)(qlen >> 8);
+        framed[1] = (uint8_t)qlen;
+        memcpy(framed + 2, q, qlen);
+        uint8_t hdr[2];
+        if (send(c, framed, qlen + 2, MSG_NOSIGNAL) == (ssize_t)(qlen + 2) && recv(c, hdr, 2, MSG_WAITALL) == 2) {
+            size_t want = ((size_t)hdr[0] << 8) | hdr[1];
+            n = want <= sizeof(r) ? recv(c, r, want, MSG_WAITALL) : -1;
+            if (n != (ssize_t)want) { n = -1; }
+        }
+        close(c);
+    } else {
+        int c = socket(AF_INET, SOCK_DGRAM, 0);
+        if (c < 0) { return NULL; }
+        struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.sin_family = AF_INET;
+        pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        pa.sin_port = htons(port);
+        if (sendto(c, q, qlen, 0, (struct sockaddr *)&pa, sizeof(pa)) == (ssize_t)qlen) {
+            n = recv(c, r, sizeof(r), 0);
+        }
+        close(c);
+    }
+    firc_dns_msg_t *m = NULL;
+    if (n <= 0 || firc_dns_msg_parse(r, (size_t)n, &m) != FIRC_OK) { return NULL; }
+    return m;
+}
+
+TEST a_hosts_name_never_reaches_an_upstream(void) {
+    blockfx_t fx;
+    ASSERT(hostsfx_up(&fx));
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6801, 'a', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0x6801, m->id);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_A, m->answers[0].rtype);
+    ASSERT_EQ(300u, m->answers[0].ttl);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x07", m->answers[0].rdata, 4);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&g_rec.opens));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_live_hook_calls));
+    ASSERT_EQ(0, atomic_load(&g_blocked_calls));
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    ASSERT_EQ((int)FIRC_DNS_HOSTS, atomic_load(&g_answered_why));
+    ASSERT_EQ((int)FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_answered_resolver));
+    ASSERT_EQ(1, atomic_load(&g_answered_client));
+    ASSERT_EQ(1, atomic_load(&g_answered_n));
+    ASSERT_EQ(1, atomic_load(&g_tally_n));
+    ASSERT_EQ(7, g_tallies[0].owner);
+    ASSERT_FALSE(g_tallies[0].blocked);
+    live_stop(&lv);
+    blockfx_down(&fx);
+    PASS();
+}
+
+TEST an_https_query_for_an_unowned_name_is_cut(void) {
+    tunnel_setup(0);
+    g_troute.take = false;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6901, 'a', FIRC_DNS_TYPE_HTTPS, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0x6901, m->id);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    ASSERT_EQ(1u, (unsigned)m->n_questions);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_live_hook_calls));
+    ASSERT_EQ(0, atomic_load(&g_blocked_calls));
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    ASSERT_EQ((int)FIRC_DNS_HTTPS_CUT, atomic_load(&g_answered_why));
+    ASSERT_EQ((int)FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_answered_resolver));
+    ASSERT_EQ(1, atomic_load(&g_tally_n));
+    ASSERT_FALSE(g_tallies[0].blocked);
+    ASSERT_EQ(0, g_tallies[0].owner);
+    live_stop(&lv);
+    PASS();
+}
+
+TEST an_https_query_of_a_dns_group_is_cut(void) {
+    tunnel_setup(0);
+    g_troute.dns_only = true;
+    g_troute.mark = 0;
+    g_troute.owner = 6;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6902, 'a', FIRC_DNS_TYPE_HTTPS, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&lv.b.received));
+    ASSERT_EQ(0, atomic_load(&g_rec.opens));
+    ASSERT_EQ((int)FIRC_DNS_HTTPS_CUT, atomic_load(&g_answered_why));
+    ASSERT_EQ(6, g_tallies[0].owner);
+    live_stop(&lv);
+    PASS();
+}
+
+TEST an_https_query_is_not_cut_when_off(void) {
+    tunnel_setup(0);
+    g_troute.take = false;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6903, 'a', FIRC_DNS_TYPE_HTTPS, false);
+    ASSERT(m != NULL);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST an_a_query_is_never_cut(void) {
+    tunnel_setup(0);
+    g_troute.take = false;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6904, 'a', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    firc_dns_msg_free(m);
+    m = hosts_ask(lv.proxy_port, 0x6905, 'a', FIRC_DNS_TYPE_AAAA, false);
+    ASSERT(m != NULL);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(2, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST an_https_query_of_a_routed_group_goes_to_its_resolver(void) {
+    tunnel_setup(0);
+    g_troute.owner = 7;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6906, 'a', FIRC_DNS_TYPE_HTTPS, false);
+    ASSERT(m != NULL);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_hosts_name_over_tcp_is_answered_too(void) {
+    blockfx_t fx;
+    ASSERT(hostsfx_up(&fx));
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6802, 'a', FIRC_DNS_TYPE_A, true);
+    ASSERT(m != NULL);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x07", m->answers[0].rdata, 4);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&g_rec.opens));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    ASSERT_EQ((uint64_t)0, inflight_settled(lv.proxy, 0));
+    live_stop(&lv);
+    blockfx_down(&fx);
+    PASS();
+}
+
+TEST a_configured_aaaa_survives_drop_aaaa(void) {
+    blockfx_t fx;
+    ASSERT(hostsfx_up(&fx));
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6803, 'a', FIRC_DNS_TYPE_AAAA, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_AAAA, m->answers[0].rtype);
+    ASSERT_EQ(16u, (unsigned)m->answers[0].rdata_len);
+    ASSERT_MEM_EQ("\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07", m->answers[0].rdata, 16);
+    firc_dns_msg_free(m);
+    live_stop(&lv);
+    blockfx_down(&fx);
+    PASS();
+}
+
+TEST a_long_chain_without_edns_is_truncated_over_udp(void) {
+    blockfx_t fx;
+    ASSERT(hostsfx_up(&fx));
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6804, 'b', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT(m->flags & FIRC_DNS_FLAG_TC);
+    ASSERT_EQ(1u, (unsigned)m->n_questions);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    ASSERT_EQ(0u, (unsigned)m->n_additional);
+    firc_dns_msg_free(m);
+    m = hosts_ask(lv.proxy_port, 0x6805, 'b', FIRC_DNS_TYPE_A, true);
+    ASSERT(m != NULL);
+    ASSERT_FALSE(m->flags & FIRC_DNS_FLAG_TC);
+    ASSERT_EQ(9u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[7].rtype);
+    ASSERT_EQ(FIRC_DNS_TYPE_A, m->answers[8].rtype);
+    ASSERT_MEM_EQ("\x0a\x00\x00\x08", m->answers[8].rdata, 4);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    blockfx_down(&fx);
+    PASS();
+}
+
+typedef struct {
+    int fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int stop;
+    _Atomic int received;
+    _Atomic int hold;
+    _Atomic int silent;
+    _Atomic int rcode;
+    _Atomic int cdn;
+    _Atomic uint32_t ttl_a;
+    _Atomic uint32_t ttl_b;
+    pthread_mutex_t mu;
+    char qname[256];
+    uint16_t qtype;
+} hup_t;
+
+static size_t hup_put_rr(uint8_t *a, size_t p, const uint8_t *owner, size_t olen, uint16_t type, uint32_t ttl,
+                         const uint8_t *rdata, size_t rlen) {
+    memcpy(a + p, owner, olen);
+    p += olen;
+    a[p++] = (uint8_t)(type >> 8); a[p++] = (uint8_t)type;
+    a[p++] = 0; a[p++] = 1;
+    a[p++] = (uint8_t)(ttl >> 24); a[p++] = (uint8_t)(ttl >> 16); a[p++] = (uint8_t)(ttl >> 8); a[p++] = (uint8_t)ttl;
+    a[p++] = (uint8_t)(rlen >> 8); a[p++] = (uint8_t)rlen;
+    memcpy(a + p, rdata, rlen);
+    return p + rlen;
+}
+
+static void *hup_serve(void *arg) {
+    hup_t *s = arg;
+    static const uint8_t edge[] = {4, 'e', 'd', 'g', 'e', 3, 'c', 'd', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+    static const uint8_t edge_dot[] = {4, 'e', '.', 'g', 'e', 3, 'c', 'd', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+    static const uint8_t other[] = {5, 'o', 't', 'h', 'e', 'r', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+    static const uint8_t a1[] = {192, 0, 2, 1}, a2[] = {192, 0, 2, 2}, a9[] = {192, 0, 2, 9};
+    static const uint8_t v6[] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t q[512], a[1024];
+    while (!atomic_load(&s->stop)) {
+        struct sockaddr_storage from;
+        socklen_t fl = sizeof(from);
+        ssize_t n = recvfrom(s->fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
+        if (n <= 12) { continue; }
+        size_t qd_end = 0;
+        int qt = query_type(q, (size_t)n, &qd_end);
+        if (qt < 0) { continue; }
+        pthread_mutex_lock(&s->mu);
+        if (firc_dns_name_to_string(q + 12, qd_end - 16, s->qname, sizeof(s->qname), NULL) != FIRC_OK) { s->qname[0] = 0; }
+        s->qtype = (uint16_t)qt;
+        pthread_mutex_unlock(&s->mu);
+        atomic_fetch_add(&s->received, 1);
+        while (atomic_load(&s->hold) && !atomic_load(&s->stop)) {
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 5 * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        if (atomic_load(&s->silent)) { continue; }
+        memcpy(a, q, qd_end);
+        a[2] = 0x81;
+        a[3] = (uint8_t)(0x80 | (atomic_load(&s->rcode) & 0x0f));
+        memset(a + 6, 0, 6);
+        size_t p = qd_end;
+        unsigned an = 0;
+        const uint8_t *owner = q + 12;
+        size_t olen = qd_end - 16;
+        uint32_t ta = atomic_load(&s->ttl_a), tb = atomic_load(&s->ttl_b);
+        if (atomic_load(&s->rcode) == 0) {
+            int cdn = atomic_load(&s->cdn);
+            if (cdn) {
+                const uint8_t *e = cdn == 2 ? edge_dot : edge;
+                p = hup_put_rr(a, p, owner, olen, FIRC_DNS_TYPE_CNAME, 60, e, sizeof(edge));
+                an++;
+                owner = e;
+                olen = sizeof(edge);
+            }
+            if (qt == FIRC_DNS_TYPE_A) {
+                p = hup_put_rr(a, p, other, sizeof(other), FIRC_DNS_TYPE_A, ta, a9, 4);
+                p = hup_put_rr(a, p, owner, olen, FIRC_DNS_TYPE_A, ta, a1, 4);
+                p = hup_put_rr(a, p, owner, olen, FIRC_DNS_TYPE_A, tb, a2, 4);
+                an += 3;
+            } else if (qt == FIRC_DNS_TYPE_AAAA) {
+                p = hup_put_rr(a, p, owner, olen, FIRC_DNS_TYPE_AAAA, ta, v6, 16);
+                an++;
+            }
+        }
+        a[7] = (uint8_t)an;
+        sendto(s->fd, a, p, 0, (struct sockaddr *)&from, fl);
+    }
+    return NULL;
+}
+
+static bool hup_start(hup_t *s) {
+    memset(s, 0, sizeof(*s));
+    pthread_mutex_init(&s->mu, NULL);
+    atomic_store(&s->ttl_a, 600);
+    atomic_store(&s->ttl_b, 600);
+    s->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s->fd < 0) { return false; }
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
+    setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (!bind_loopback(s->fd, 0, &s->port) || pthread_create(&s->th, NULL, hup_serve, s) != 0) {
+        close(s->fd);
+        return false;
+    }
+    g_live_upstream_port = s->port;
+    return true;
+}
+
+static void hup_stop(hup_t *s) {
+    atomic_store(&s->stop, 1);
+    pthread_join(s->th, NULL);
+    close(s->fd);
+    pthread_mutex_destroy(&s->mu);
+}
+
+static bool hup_saw(hup_t *s, const char *name, uint16_t qtype) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = strcmp(s->qname, name) == 0 && s->qtype == qtype;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static bool hup_wait(hup_t *s, int n) {
+    for (int i = 0; i < 300 && atomic_load(&s->received) < n; i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(&s->received) >= n;
+}
+
+typedef struct {
+    blockfx_t fx;
+    hup_t up;
+    live_t lv;
+} cnamefx_t;
+
+static bool cnamefx_up(cnamefx_t *c) {
+    if (!hostsfx_up(&c->fx)) { return false; }
+    if (!hup_start(&c->up)) { return false; }
+    return live_start(&c->lv);
+}
+
+static void cnamefx_down(cnamefx_t *c) {
+    live_stop(&c->lv);
+    hup_stop(&c->up);
+    blockfx_down(&c->fx);
+}
+
+static const uint8_t TARGET_WIRE[] = {6, 't', 'a', 'r', 'g', 'e', 't', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+
+TEST a_cname_target_is_asked_of_the_common_upstream(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6806, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0x6806, m->id);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(3u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_EQ(sizeof(TARGET_WIRE), m->answers[0].rdata_len);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[0].rdata, sizeof(TARGET_WIRE));
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&c.up.received));
+    ASSERT(hup_saw(&c.up, "target.example.", FIRC_DNS_TYPE_A));
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    ASSERT_EQ((int)FIRC_DNS_HOSTS, atomic_load(&g_answered_why));
+    ASSERT_EQ((int)FIRC_DNS_RESOLVER_UPSTREAM, atomic_load(&g_answered_resolver));
+    ASSERT_EQ(1, atomic_load(&g_answered_client));
+    ASSERT_EQ(3, atomic_load(&g_answered_n));
+    ASSERT_EQ(1, atomic_load(&g_tally_n));
+    ASSERT_EQ(7, g_tallies[0].owner);
+    ASSERT_EQ(0, atomic_load(&g_live_hook_calls));
+    ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
+    cnamefx_down(&c);
+    PASS();
+}
+
+static bool raw_ask_udp(uint16_t port, const uint8_t *q, size_t qlen, uint8_t *r, size_t cap, size_t *n_out) {
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    if (c < 0) { return false; }
+    struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in pa;
+    memset(&pa, 0, sizeof(pa));
+    pa.sin_family = AF_INET;
+    pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pa.sin_port = htons(port);
+    ssize_t n = -1;
+    if (sendto(c, q, qlen, 0, (struct sockaddr *)&pa, sizeof(pa)) == (ssize_t)qlen) { n = recv(c, r, cap, 0); }
+    close(c);
+    if (n <= 0) { return false; }
+    *n_out = (size_t)n;
+    return true;
+}
+
+TEST an_https_query_with_another_opcode_is_not_cut(void) {
+    tunnel_setup(0);
+    g_troute.take = false;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    uint8_t q[512], r[1024];
+    size_t qlen = build_query_for(q, 0x6904, 0, 'a'), n = 0;
+    q[2] = (uint8_t)(q[2] | (2u << 3));
+    q[qlen - 4] = 0;
+    q[qlen - 3] = FIRC_DNS_TYPE_HTTPS;
+    raw_ask_udp(lv.proxy_port, q, qlen, r, sizeof(r), &n);
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_cname_answer_puts_the_chain_before_the_upstream_addresses(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    uint8_t q[512], r[1024];
+    size_t qlen = build_query_for(q, 0x6811, 0, 'c'), n = 0;
+    ASSERT(raw_ask_udp(c.lv.proxy_port, q, qlen, r, sizeof(r), &n));
+    static const uint8_t want[] = {
+        0x68, 0x11, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0,
+        1, 'c', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+        0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0x01, 0x2c, 0, 16,
+        6, 't', 'a', 'r', 'g', 'e', 't', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+        6, 't', 'a', 'r', 'g', 'e', 't', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+        0, 1, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 192, 0, 2, 1,
+        0xc0, 0x3b, 0, 1, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, 192, 0, 2, 2,
+    };
+    ASSERT_EQ_FMT(sizeof(want), n, "%zu");
+    ASSERT_MEM_EQ(want, r, sizeof(want));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST a_cname_answer_takes_the_smaller_ttl(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.ttl_a, 120);
+    atomic_store(&c.up.ttl_b, 90);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6812, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(3u, (unsigned)m->n_answers);
+    for (size_t i = 0; i < 3; i++) { ASSERT_EQ(90u, m->answers[i].ttl); }
+    firc_dns_msg_free(m);
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_upstream_cname_behind_a_hosts_cname_is_followed(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.cdn, 1);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6813, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(4u, (unsigned)m->n_answers);
+    static const uint8_t edge[] = {4, 'e', 'd', 'g', 'e', 3, 'c', 'd', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0};
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[0].rdata, sizeof(TARGET_WIRE));
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[1].rtype);
+    ASSERT_EQ(sizeof(TARGET_WIRE), m->answers[1].name_len);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[1].name, sizeof(TARGET_WIRE));
+    ASSERT_EQ(sizeof(edge), m->answers[1].rdata_len);
+    ASSERT_MEM_EQ(edge, m->answers[1].rdata, sizeof(edge));
+    ASSERT_EQ(FIRC_DNS_TYPE_A, m->answers[2].rtype);
+    ASSERT_MEM_EQ(edge, m->answers[2].name, sizeof(edge));
+    ASSERT_MEM_EQ("\xc0\x00\x02\x01", m->answers[2].rdata, 4);
+    ASSERT_MEM_EQ("\xc0\x00\x02\x02", m->answers[3].rdata, 4);
+    for (size_t i = 0; i < 4; i++) { ASSERT_EQ(60u, m->answers[i].ttl); }
+    firc_dns_msg_free(m);
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_upstream_cname_that_cannot_be_written_back_is_servfail(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.cdn, 2);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6819, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0x6819, m->id);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    ASSERT_EQ((int)FIRC_DNS_HOSTS, atomic_load(&g_answered_why));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_upstream_nxdomain_behind_a_cname_keeps_the_chain(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.rcode, 3);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6814, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(3u, m->flags & 0x000fu);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_EQ(300u, m->answers[0].ttl);
+    firc_dns_msg_free(m);
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_upstream_timeout_behind_a_cname_is_servfail(void) {
+    cnamefx_t c;
+    g_live_timeout_ms = 300;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.silent, 1);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6815, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0x6815, m->id);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    ASSERT(atomic_load(&c.up.received) >= 1);
+    ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_upstream_servfail_behind_a_cname_is_servfail(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.rcode, 2);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6816, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    atomic_store(&c.up.rcode, 5);
+    m = hosts_ask(c.lv.proxy_port, 0x6817, 'c', FIRC_DNS_TYPE_A, true);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(2, atomic_load(&c.up.received));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_https_query_on_a_cname_rule_never_asks_the_upstream(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6818, 'c', 65, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[0].rdata, sizeof(TARGET_WIRE));
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, atomic_load(&c.up.received));
+    ASSERT_EQ((int)FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_answered_resolver));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST drop_aaaa_strips_the_upstream_half_of_a_cname(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6819, 'c', FIRC_DNS_TYPE_AAAA, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT_EQ(1u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    firc_dns_msg_free(m);
+    ASSERT(hup_saw(&c.up, "target.example.", FIRC_DNS_TYPE_AAAA));
+    cnamefx_down(&c);
+    PASS();
+}
+
+static void keep_aaaa_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    firc_dnsproxy_set_disable_drop_aaaa(ud, true);
+}
+
+TEST an_aaaa_query_on_a_cname_rule_gets_the_upstream_aaaa(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    ASSERT_EQ(FIRC_OK, firc_loop_post(c.lv.loop, keep_aaaa_on_loop, c.lv.proxy));
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x681a, 'c', FIRC_DNS_TYPE_AAAA, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_EQ(FIRC_DNS_TYPE_AAAA, m->answers[1].rtype);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[1].name, sizeof(TARGET_WIRE));
+    ASSERT_MEM_EQ("\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", m->answers[1].rdata, 16);
+    firc_dns_msg_free(m);
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST a_client_gone_before_the_cname_lookup_ends_is_no_use_after_free(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.hold, 1);
+    int t = tcp_open(c.lv.proxy_port);
+    ASSERT(t >= 0);
+    uint8_t q[512], framed[514];
+    size_t qlen = build_query_for(q, 0x681b, 0, 'c');
+    framed[0] = (uint8_t)(qlen >> 8);
+    framed[1] = (uint8_t)qlen;
+    memcpy(framed + 2, q, qlen);
+    ASSERT_EQ((ssize_t)(qlen + 2), send(t, framed, qlen + 2, MSG_NOSIGNAL));
+    ASSERT(hup_wait(&c.up, 1));
+    struct linger lg = {.l_onoff = 1, .l_linger = 0};
+    setsockopt(t, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    close(t);
+    ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
+    atomic_store(&c.up.hold, 0);
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 100 * 1000000L};
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x681c, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(3u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&g_answered_calls));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST a_cname_lookup_that_cannot_start_is_servfail(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&g_rec.fail_open, EMFILE);
+    firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x681e, 'c', FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    ASSERT_EQ(0u, (unsigned)m->n_answers);
+    firc_dns_msg_free(m);
+    m = hosts_ask(c.lv.proxy_port, 0x681f, 'c', FIRC_DNS_TYPE_A, true);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(2, atomic_load(&g_answered_calls));
+    ASSERT_EQ((int)FIRC_DNS_RESOLVER_UPSTREAM, atomic_load(&g_answered_resolver));
+    ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST a_cname_lookup_in_flight_at_destroy_frees_its_client(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.hold, 1);
+    int t = tcp_open(c.lv.proxy_port);
+    ASSERT(t >= 0);
+    uint8_t q[512], framed[514];
+    size_t qlen = build_query_for(q, 0x6820, 0, 'c');
+    framed[0] = (uint8_t)(qlen >> 8);
+    framed[1] = (uint8_t)qlen;
+    memcpy(framed + 2, q, qlen);
+    ASSERT_EQ((ssize_t)(qlen + 2), send(t, framed, qlen + 2, MSG_NOSIGNAL));
+    ASSERT(hup_wait(&c.up, 1));
+    ASSERT_EQ((uint64_t)1, firc_dnsproxy_inflight(c.lv.proxy));
+    cnamefx_down(&c);
+    uint8_t r[16];
+    ASSERT_EQ((ssize_t)0, recv(t, r, sizeof(r), 0));
+    close(t);
+    ASSERT_EQ(0, atomic_load(&g_answered_calls));
+    PASS();
+}
+
+typedef struct {
+    firc_dns_pipeline_t *pl;
+    firc_config_t *cfg;
+    _Atomic int done;
+} swap_t;
+
+static void swap_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    swap_t *s = ud;
+    firc_dns_pipeline_set_snapshot(s->pl, firc_ruleset_snapshot_build(s->cfg));
+    atomic_store(&s->done, 1);
+}
+
+TEST a_cname_exchange_survives_a_snapshot_swap(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    atomic_store(&c.up.hold, 1);
+    int u = ask_send_for(c.lv.proxy_port, 0x681d, 0, 'c');
+    ASSERT(u >= 0);
+    ASSERT(hup_wait(&c.up, 1));
+    firc_config_t empty;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&empty));
+    swap_t s = {.pl = c.fx.pl, .cfg = &empty};
+    ASSERT_EQ(FIRC_OK, firc_loop_post(c.lv.loop, swap_on_loop, &s));
+    for (int i = 0; i < 200 && !atomic_load(&s.done); i++) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    ASSERT(atomic_load(&s.done));
+    atomic_store(&c.up.hold, 0);
+    uint8_t r[1024];
+    ssize_t n = recv(u, r, sizeof(r), 0);
+    close(u);
+    firc_config_clear(&empty);
+    ASSERT(n > 0);
+    firc_dns_msg_t *m = NULL;
+    ASSERT_EQ(FIRC_OK, firc_dns_msg_parse(r, (size_t)n, &m));
+    ASSERT_EQ(3u, (unsigned)m->n_answers);
+    ASSERT_EQ(FIRC_DNS_TYPE_CNAME, m->answers[0].rtype);
+    ASSERT_MEM_EQ(TARGET_WIRE, m->answers[0].rdata, sizeof(TARGET_WIRE));
+    ASSERT_MEM_EQ("\xc0\x00\x02\x01", m->answers[1].rdata, 4);
+    firc_dns_msg_free(m);
+    cnamefx_down(&c);
     PASS();
 }
 
@@ -7049,6 +7860,31 @@ int main(int argc, char **argv)
     RUN_TEST(a_blocked_name_never_reaches_an_upstream);
     RUN_TEST(a_blocked_name_over_tcp_is_answered_too);
     RUN_TEST(a_device_the_block_group_does_not_admit_is_answered_by_the_upstream);
+    RUN_TEST(a_hosts_name_never_reaches_an_upstream);
+    RUN_TEST(a_hosts_name_over_tcp_is_answered_too);
+    RUN_TEST(an_https_query_for_an_unowned_name_is_cut);
+    RUN_TEST(an_https_query_of_a_dns_group_is_cut);
+    RUN_TEST(an_https_query_with_another_opcode_is_not_cut);
+    RUN_TEST(an_https_query_is_not_cut_when_off);
+    RUN_TEST(an_a_query_is_never_cut);
+    RUN_TEST(an_https_query_of_a_routed_group_goes_to_its_resolver);
+    RUN_TEST(a_configured_aaaa_survives_drop_aaaa);
+    RUN_TEST(a_long_chain_without_edns_is_truncated_over_udp);
+    RUN_TEST(a_cname_target_is_asked_of_the_common_upstream);
+    RUN_TEST(a_cname_answer_puts_the_chain_before_the_upstream_addresses);
+    RUN_TEST(a_cname_answer_takes_the_smaller_ttl);
+    RUN_TEST(an_upstream_cname_behind_a_hosts_cname_is_followed);
+    RUN_TEST(an_upstream_cname_that_cannot_be_written_back_is_servfail);
+    RUN_TEST(an_upstream_nxdomain_behind_a_cname_keeps_the_chain);
+    RUN_TEST(an_upstream_timeout_behind_a_cname_is_servfail);
+    RUN_TEST(an_upstream_servfail_behind_a_cname_is_servfail);
+    RUN_TEST(an_https_query_on_a_cname_rule_never_asks_the_upstream);
+    RUN_TEST(drop_aaaa_strips_the_upstream_half_of_a_cname);
+    RUN_TEST(an_aaaa_query_on_a_cname_rule_gets_the_upstream_aaaa);
+    RUN_TEST(a_client_gone_before_the_cname_lookup_ends_is_no_use_after_free);
+    RUN_TEST(a_cname_exchange_survives_a_snapshot_swap);
+    RUN_TEST(a_cname_lookup_that_cannot_start_is_servfail);
+    RUN_TEST(a_cname_lookup_in_flight_at_destroy_frees_its_client);
     RUN_TEST(a_zeroed_route_is_not_blocked);
     RUN_TEST(every_kind_of_query_is_tallied_once);
     RUN_TEST(a_dropped_or_unparseable_query_is_not_counted);

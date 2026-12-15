@@ -473,7 +473,7 @@ firc_dns_verdict_t firc_dns_pipeline_cross_answer(firc_dns_pipeline_t *p, firc_d
     }
     const firc_group_snapshot_t *owner =
         firc_ruleset_snapshot_owner(p->snapshot, qname, client, p->policy_fn, p->device_fn, p->policy_ud, NULL);
-    if (owner == NULL || owner->block >= 0 || owner->dns_only) { return FIRC_DNS_PASS; }
+    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts != NULL) { return FIRC_DNS_PASS; }
 
     firc_event_t ev_store;
     firc_event_t *ev = covered(p, client) ? &ev_store : NULL;
@@ -569,6 +569,14 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
             journal_begin(ev, now, client, qname, msg, rcode, resolver);
             journal_group(ev, owner);
             journal_put(p, ev, FIRC_DNS_DNS_ONLY);
+        }
+        return FIRC_DNS_PASS;
+    }
+    if (owner != NULL && owner->hosts != NULL) {
+        if (ev != NULL) {
+            journal_begin(ev, now, client, qname, msg, rcode, resolver);
+            journal_group(ev, owner);
+            journal_put(p, ev, FIRC_DNS_HOSTS);
         }
         return FIRC_DNS_PASS;
     }
@@ -674,4 +682,43 @@ const firc_group_snapshot_t *firc_dns_pipeline_owner(firc_dns_pipeline_t *p, con
     char qname[FIRC_DNS_MAX_NAME * 4 + 2];
     if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { return NULL; }
     return firc_ruleset_snapshot_owner(p->snapshot, qname, client, p->policy_fn, p->device_fn, p->policy_ud, NULL);
+}
+
+void firc_dns_pipeline_note_answered(firc_dns_pipeline_t *p, const firc_dns_msg_t *query, const uint8_t *resp,
+                                     size_t rlen, const firc_ip_t *client, firc_dns_decision_t why,
+                                     firc_dns_resolver_t resolver)
+{
+    if (p == NULL || query == NULL) { return; }
+    if (why == FIRC_DNS_HTTPS_CUT && !covered(p, client)) { return; }
+    static const firc_ip_t nobody = {{0}, 0};
+    char qname[FIRC_DNS_MAX_NAME * 4 + 2];
+    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { qname[0] = '\0'; }
+    firc_dns_msg_t *msg = NULL;
+    if (firc_dns_msg_parse(resp, rlen, &msg) != FIRC_OK) { return; }
+    int64_t now = (int64_t)time(NULL);
+    firc_event_t ev;
+    journal_begin(&ev, now, client != NULL ? client : &nobody, qname, query, msg->flags & 0x000fu, resolver);
+    journal_group(&ev, qname[0] != '\0' ? firc_dns_pipeline_owner_of(p, qname, client) : NULL);
+    for (size_t i = 0; i < msg->n_answers && ev.u.dns.n_reals < FIRC_EVENT_REALS; i++) {
+        const firc_dns_rr_t *rr = &msg->answers[i];
+        uint8_t len = rr->rtype == FIRC_DNS_TYPE_A ? 4 : rr->rtype == FIRC_DNS_TYPE_AAAA ? 16 : 0;
+        if (len == 0 || rr->rdata_len != len) { continue; }
+        firc_ip_t *real = &ev.u.dns.reals[ev.u.dns.n_reals++];
+        memcpy(real->b, rr->rdata, len);
+        real->len = len;
+    }
+    firc_dns_msg_free(msg);
+    ev.u.dns.decision = (uint8_t)why;
+    firc_event_put(&ev);
+    const uint16_t qt = ev.u.dns.qtype;
+    if (client == NULL || ev.u.dns.rcode != 0 || (qt != FIRC_DNS_TYPE_A && qt != FIRC_DNS_TYPE_AAAA)) { return; }
+    firc_recall_answer(p->recall, client, ev.u.dns.name, qt == FIRC_DNS_TYPE_A ? FIRC_RECALL_V4 : FIRC_RECALL_V6,
+                       (uint8_t)why, NULL, now);
+}
+
+const firc_group_snapshot_t *firc_dns_pipeline_owner_of(firc_dns_pipeline_t *p, const char *name,
+                                                        const firc_ip_t *client)
+{
+    if (p == NULL || p->snapshot == NULL || name == NULL) { return NULL; }
+    return firc_ruleset_snapshot_owner(p->snapshot, name, client, p->policy_fn, p->device_fn, p->policy_ud, NULL);
 }

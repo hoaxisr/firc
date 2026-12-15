@@ -20,6 +20,7 @@ static const char EVERY_FIELD[] =
     "    upstream: {address: 1.1.1.1, port: 5300}\n"
     "    disableRemap53: true\n"
     "    disableDropAAAA: true\n"
+    "    dropHttps: true\n"
     "    disableStats: true\n"
     "    unmatchedTtl: 90s\n"
     "    maxIdleConns: 3\n"
@@ -498,6 +499,7 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.dnsProxy.upstream.address", FIRC_APPLY_UPSTREAM},
         {"app.dnsProxy.upstream.port", FIRC_APPLY_UPSTREAM},
         {"app.dnsProxy.disableDropAAAA", FIRC_APPLY_PROXY_FLAGS},
+        {"app.dnsProxy.dropHttps", FIRC_APPLY_PROXY_FLAGS},
         {"app.dnsProxy.disableStats", FIRC_APPLY_DNS_STATS},
         {"app.dnsProxy.unmatchedTtl", FIRC_APPLY_UNMATCHED_TTL},
         {"app.update.check", FIRC_APPLY_NONE},
@@ -576,6 +578,39 @@ TEST disable_stats_is_off_by_default_and_round_trips(void) {
     PASS();
 }
 
+TEST drop_https_is_a_live_setting_default_off(void) {
+    const firc_setting_t *s = firc_setting_find("app.dnsProxy.dropHttps");
+    ASSERT(s != NULL);
+    ASSERT_EQ(FIRC_SK_BOOL, s->kind);
+    ASSERT_EQ(FIRC_APPLY_PROXY_FLAGS, s->apply);
+    ASSERT_EQ(FIRC_SETTING_LIVE, s->cls);
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_FALSE(cfg.app.dns_proxy.drop_https);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST drop_https_round_trips_through_yaml(void) {
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    static const char text[] = "configVersion: 0.7.0\napp:\n  dnsProxy:\n    dropHttps: true\n";
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT(cfg.app.dns_proxy.drop_https);
+    ASSERT_FALSE(cfg.app.dns_proxy.disable_drop_aaaa);
+    char *out = emit_settings(&cfg.app);
+    ASSERT(out != NULL);
+    ASSERT(strstr(out, "    dropHttps: true\n") != NULL);
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&back, out, strlen(out)));
+    ASSERT(back.app.dns_proxy.drop_https);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 typedef struct {
     const char *path;
     size_t off;
@@ -587,6 +622,7 @@ typedef struct {
 static const field_t NUMERIC[] = {
     FIELD("app.dnsProxy.upstream.port", dns_proxy.upstream.port),
     FIELD("app.dnsProxy.disableDropAAAA", dns_proxy.disable_drop_aaaa),
+    FIELD("app.dnsProxy.dropHttps", dns_proxy.drop_https),
     FIELD("app.dnsProxy.disableStats", dns_proxy.disable_stats),
     FIELD("app.dnsProxy.unmatchedTtl", dns_proxy.unmatched_ttl),
     FIELD("app.dnsProxy.timeout", dns_proxy.timeout),
@@ -657,6 +693,8 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(the_table_covers_every_field_but_enabled);
     RUN_TEST(disable_stats_is_off_by_default_and_round_trips);
+    RUN_TEST(drop_https_is_a_live_setting_default_off);
+    RUN_TEST(drop_https_round_trips_through_yaml);
     RUN_TEST(the_check_names_the_field_that_broke);
     RUN_TEST(the_check_passes_what_the_daemon_accepts);
     RUN_TEST(wan_url_defaults_empty);

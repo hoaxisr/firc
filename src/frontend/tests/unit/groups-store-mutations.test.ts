@@ -147,6 +147,40 @@ describe("GroupsStore mutations and validation", () => {
     );
   });
 
+  it("invalidRules asks a hosts group's rules for an answer and no subnet, and no other group", () => {
+    const answered = (rid: string, answer: string | undefined, type = "domain") => ({
+      ...makeRule(rid),
+      type,
+      ...(answer === undefined ? {} : { answer }),
+    });
+    const groups = [
+      {
+        ...makeGroup("h1", [
+          answered("v4", "10.0.0.2"),
+          answered("v6", "fd00::2"),
+          answered("alias", "nas.example.com"),
+          answered("none", undefined),
+          answered("spaced", "a b"),
+          { ...answered("net", "10.0.0.2"), rule: "10.0.0.0/8", type: "subnet" },
+          { ...makeRule("blank", ""), answer: "10.0.0.2" },
+        ]),
+        interface: "hosts",
+      },
+      {
+        ...makeGroup("h2", [answered("listed", undefined)]),
+        interface: ["hosts"] as unknown as string,
+      },
+      makeGroup("g1", [answered("stale", "a b"), answered("plain", undefined)]),
+    ];
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup(groups).entries()],
+      [
+        ["h1", ["none", "spaced", "net", "blank"]],
+        ["h2", ["listed"]],
+      ],
+    );
+  });
+
   it("a regex the daemon accepted stays valid until its text changes", () => {
     const pcre = (id: string, pattern: string): Rule => ({
       ...makeRule(id, pattern),

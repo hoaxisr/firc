@@ -836,6 +836,13 @@ static void on_blocked(void *ud, const firc_dns_msg_t *query, const firc_ip_t *c
     firc_dns_pipeline_note_blocked(d->pipeline, query, client, answer);
 }
 
+static void on_answered(void *ud, const firc_dns_msg_t *query, const uint8_t *resp, size_t rlen,
+                        const firc_ip_t *client, firc_dns_decision_t why, firc_dns_resolver_t resolver)
+{
+    struct daemon *d = ud;
+    firc_dns_pipeline_note_answered(d->pipeline, query, resp, rlen, client, why, resolver);
+}
+
 static int64_t mono_s(void)
 {
     return mono_ms() / 1000;
@@ -1505,6 +1512,7 @@ int main(int argc, char **argv)
         .max_concurrent = (uint32_t)cfg.app.dns_proxy.max_concurrent,
         .max_idle_conns = (uint32_t)cfg.app.dns_proxy.max_idle_conns,
         .disable_drop_aaaa = cfg.app.dns_proxy.disable_drop_aaaa,
+        .drop_https = cfg.app.dns_proxy.drop_https,
         .hold_ms = FIRC_DNSPROXY_HOLD_MS,
     };
     if (pcfg.max_concurrent == 0) {
@@ -1549,6 +1557,7 @@ int main(int argc, char **argv)
     firc_dnsproxy_set_router(d.proxy, firc_resolve_router_decide, d.router);
     firc_dnsproxy_set_route_mark(d.proxy, firc_resolve_router_mark, d.router);
     firc_dnsproxy_set_blocked(d.proxy, on_blocked, &d);
+    firc_dnsproxy_set_answered(d.proxy, on_answered, &d);
     firc_dnsproxy_set_tally(d.proxy, on_tally, &d);
     {
         const uint64_t hour_ms = (uint64_t)FIRC_DNSSTAT_HOUR * 1000u;

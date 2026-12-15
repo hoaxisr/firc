@@ -25,7 +25,7 @@
   import IconPickerDialog from "./IconPickerDialog.svelte";
 
   import { Eye, EyeOff, Globe, Link, LoaderCircle, Type, X } from "../../../components/ui/icons";
-  import { BLOCK, DNS, isSink } from "../../../data/iface-choices";
+  import { answersItself, BLOCK, DNS, HOSTS } from "../../../data/iface-choices";
   import { RULE_TYPES, type DeviceSelector, type Group, type ListRule } from "../../../types";
   import { coverageLabel } from "../../../utils/device-picker";
   import { fetcher, HttpError } from "../../../utils/fetcher";
@@ -111,6 +111,7 @@
   let previewByType = $state<Record<string, number>>({});
   let previewDropped = $state(0);
   let previewUnconstrained = $state(0);
+  let previewUnanswered = $state(0);
   let previewRules = $state<ListRule[]>([]);
   let previewedUrl = $state<string | null>(null);
   let previewKey = $state<string | null>(null);
@@ -285,6 +286,7 @@
     previewByType = {};
     previewDropped = 0;
     previewUnconstrained = 0;
+    previewUnanswered = 0;
     previewRules = [];
     previewedUrl = null;
     previewKey = null;
@@ -344,9 +346,11 @@
   let isUrlValid = $derived(
     rows.every((_, i) => rowProblem(i) === null) && (url.trim() === "" || canAdd),
   );
-  let isSinkChoice = $derived(isSink(selectedInterface));
+  let isSinkChoice = $derived(answersItself(selectedInterface));
   let isDnsChoice = $derived(selectedInterface === DNS);
-  let viaOffered = $derived(selectedInterface !== BLOCK && !isDnsChoice);
+  let isHostsChoice = $derived(selectedInterface === HOSTS);
+  let routesNothing = $derived(selectedInterface === BLOCK || isDnsChoice || isHostsChoice);
+  let viaOffered = $derived(!routesNothing);
   let previewThroughGroup = $derived(
     live !== undefined &&
       group !== null &&
@@ -416,6 +420,7 @@
     const query = new URLSearchParams({ url: target });
     const through = viaOffered && row.viaGroup && previewThroughGroup;
     if (through && group) query.set("group", group.id);
+    if (isHostsChoice) query.set("hosts", "true");
     const request = Symbol();
     previewRequest = request;
     previewKey = row.key;
@@ -429,6 +434,7 @@
         byType?: Record<string, number>;
         dropped?: number;
         unconstrained?: number;
+        unanswered?: number;
       }>(`/groups/list/preview?${query}`, { quiet: true });
       if (previewRequest !== request) return;
       previewRules = res.rules ?? [];
@@ -436,6 +442,7 @@
       previewByType = res.byType ?? {};
       previewDropped = res.dropped ?? 0;
       previewUnconstrained = res.unconstrained ?? 0;
+      previewUnanswered = res.unanswered ?? 0;
       previewedUrl = target;
     } catch (e) {
       if (previewRequest !== request) return;
@@ -444,6 +451,7 @@
       previewByType = {};
       previewDropped = 0;
       previewUnconstrained = 0;
+      previewUnanswered = 0;
       previewedUrl = null;
       let message = t("Failed to fetch rules");
       if (e instanceof HttpError) {
@@ -509,8 +517,8 @@
         viaGroup: viaOffered && row.viaGroup,
       })),
       resolve: submittedResolve(selectedInterface, group?.resolve, dnsMode, dnsServer, fallbackOn),
-      check: selectedInterface !== BLOCK && selectedInterface !== DNS ? checkUrl.trim() : "",
-      cloudflare: selectedInterface !== BLOCK && selectedInterface !== DNS && cloudflare,
+      check: routesNothing ? "" : checkUrl.trim(),
+      cloudflare: !routesNothing && cloudflare,
       ...(mode === "create" ? { position } : {}),
     };
     dispatch("submit", payload);
@@ -551,17 +559,25 @@
           {t("Names without a protocol limit")}: {previewUnconstrained}
         </div>
       {/if}
+      {#if previewUnanswered > 0}
+        <div class="preview-note gd-preview-unanswered">
+          {t("Rules without an answer, unused here")}: {previewUnanswered}
+        </div>
+      {/if}
       {#if previewRules.length > 0}
         {#if previewTotal > previewRules.length}
           <div class="preview-shown">
             {t("Showing the first {n}").replace("{n}", String(previewRules.length))}
           </div>
         {/if}
-        <div class="preview-rules">
+        <div class="preview-rules" class:with-answers={previewRules.some((r) => r.answer)}>
           {#each previewRules as rule (rule.id)}
             <div class="preview-rule-row">
               <span class="preview-rule-type">{ruleTypeLabel(rule.type)}</span>
               <span class="preview-rule-pattern">{rule.rule}</span>
+              {#if rule.answer}
+                <span class="preview-rule-answer">→ {rule.answer}</span>
+              {/if}
             </div>
           {/each}
         </div>
@@ -659,7 +675,7 @@
       </button>
     </div>
 
-    {#if selectedInterface !== BLOCK && selectedInterface !== DNS}
+    {#if !routesNothing}
       <div class="field">
         <label for="gd-check">{t("Check URL")}</label>
         <div class="group-dialog-input-wrapper">
@@ -694,7 +710,7 @@
 
     <div class="dns-block" id="gd-dns">
       <span class="lbl">{t("DNS")}</span>
-      {#if !isDnsChoice}
+      {#if !isDnsChoice && !isHostsChoice}
         <Select
           options={dnsOptions}
           selected={dnsMode}
@@ -715,6 +731,10 @@
         </div>
       {:else if selectedInterface === BLOCK}
         <span class="dns-blackhole-hint">{t("the daemon answers the group's names")}</span>
+      {:else if isHostsChoice}
+        <span class="dns-blackhole-hint"
+          >{t("the daemon answers the group's names from its rules")}</span
+        >
       {:else if isSinkChoice}
         <span class="dns-blackhole-hint">
           {t("A blackhole group has no tunnel: its names go to the common upstream.")}
@@ -729,7 +749,7 @@
       {/if}
     </div>
 
-    {#if selectedInterface !== BLOCK && !isDnsChoice}
+    {#if !routesNothing}
       <div class="list-toggle">
         <Switch bind:checked={cloudflare} aria-label={t("One Cloudflare address")} />
         <span class="list-toggle-label">{t("One Cloudflare address")}</span>
@@ -1373,12 +1393,29 @@
 
   .preview-rule-type {
     color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .preview-rule-pattern {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .preview-rules.with-answers .preview-rule-row {
+    grid-template-columns: minmax(0, 4.5rem) minmax(0, 1fr) auto;
+  }
+
+  .preview-rule-answer {
+    color: var(--text-2);
+    font-family: monospace;
+    white-space: nowrap;
+  }
+
+  .gd-preview-unanswered {
+    color: var(--orange);
   }
 
   .group-dialog-actions {

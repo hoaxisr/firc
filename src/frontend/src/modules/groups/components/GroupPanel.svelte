@@ -43,7 +43,7 @@
     SortDesc,
     SortNeutral,
   } from "../../../components/ui/icons";
-  import { BLOCK, DNS, isSink } from "../../../data/iface-choices";
+  import { answersItself, BLOCK, DNS } from "../../../data/iface-choices";
   import { dnd_state, draggable, droppable, type Chip } from "../../../lib/dnd";
   import { type Rule } from "../../../types";
   import { defaultRule } from "../../../utils/defaults";
@@ -103,7 +103,11 @@
 
   let hasList = $derived(Boolean(group?.lists?.length));
   let dnsUnsaved = $derived.by(() => {
-    if (!group || ifaceList(group).some(isSink) || !store.tracker.isFieldDirty(group, "resolve"))
+    if (
+      !group ||
+      ifaceList(group).some(answersItself) ||
+      !store.tracker.isFieldDirty(group, "resolve")
+    )
       return false;
     const saved = store.tracker.baseline.find((g) => g.id === group.id);
     return !resolveEqual(group.resolve, saved?.resolve);

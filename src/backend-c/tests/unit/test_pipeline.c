@@ -2940,6 +2940,7 @@ static firc_dns_msg_t *addrs_answer(const char *host, uint16_t qtype, const uint
     firc_dns_msg_t *msg = NULL;
     if (firc_dns_msg_parse(buf, len, &msg) != FIRC_OK) { abort(); }
     msg->questions[0].qtype = qtype;
+    for (size_t i = count; i < msg->n_answers; i++) { free(msg->answers[i].rdata); }
     msg->answers = realloc(msg->answers, count * sizeof(msg->answers[0]));
     for (size_t i = 0; i < count; i++) {
         if (i > 0) {
@@ -3273,6 +3274,181 @@ TEST a_cross_answer_for_a_dns_owner_issues_no_fake(void) {
     PASS();
 }
 
+static void hosts_group_cfg(firc_config_t *cfg) {
+    add_group(cfg, 5, "hosts", FIRC_RULE_NAMESPACE, "example.com");
+    firc_group_t *g = cfg->groups[cfg->n_groups - 1];
+    firc_strset(&g->iface, FIRC_IFACE_HOSTS);
+    firc_strset(&g->rules[0]->answer, "10.0.0.1");
+}
+
+static void note_as(firc_dns_pipeline_t *p, const char *host, uint16_t qtype, const uint8_t *flat, size_t each,
+                    size_t count, uint8_t rcode, const firc_ip_t *client, firc_dns_resolver_t resolver,
+                    firc_dns_decision_t why) {
+    firc_dns_msg_t *m = addrs_answer(host, qtype, flat, each, count);
+    m->flags = (uint16_t)((m->flags & ~0x000fu) | rcode);
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    if (firc_dns_msg_pack(m, &wire, &len) != FIRC_OK) { abort(); }
+    firc_dns_pipeline_note_answered(p, m, wire, len, client, why, resolver);
+    free(wire);
+    firc_dns_msg_free(m);
+}
+
+static void note_hosts(firc_dns_pipeline_t *p, const char *host, uint16_t qtype, const uint8_t *flat, size_t each,
+                       size_t count, uint8_t rcode, const firc_ip_t *client, firc_dns_resolver_t resolver) {
+    note_as(p, host, qtype, flat, each, count, rcode, client, resolver, FIRC_DNS_HOSTS);
+}
+
+TEST an_https_cut_is_journalled_only_for_a_covered_client(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    hosts_group_cfg(&cfg);
+    firc_group_t *g = cfg.groups[cfg.n_groups - 1];
+    g->devices.allow = calloc(1, sizeof(char *));
+    g->devices.allow[0] = strdup("192.168.1.0/24");
+    g->devices.n_allow = 1;
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_ip_t outside = {{192, 168, 2, 7}, 4};
+    firc_ip_t inside = {{192, 168, 1, 42}, 4};
+    note_as(f.p, "x", FIRC_DNS_TYPE_HTTPS, NULL, 0, 0, 0, &outside, FIRC_DNS_RESOLVER_LOCAL, FIRC_DNS_HTTPS_CUT);
+    note_as(f.p, "y", FIRC_DNS_TYPE_HTTPS, NULL, 0, 0, 0, &inside, FIRC_DNS_RESOLVER_LOCAL, FIRC_DNS_HTTPS_CUT);
+    firc_event_t all[8], ev[8];
+    ASSERT_EQ_FMT((size_t)1, dns_events(all, journal(all, 8), ev), "%zu");
+    ASSERT_STR_EQ("y.example.com", ev[0].u.dns.name);
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_HTTPS_CUT, (unsigned)ev[0].u.dns.decision, "%u");
+    rw_down(&f);
+    PASS();
+}
+
+TEST a_hosts_answer_is_journalled_local(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    hosts_group_cfg(&cfg);
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_ip_t client = {{192, 168, 1, 42}, 4};
+    static const uint8_t two[] = {10, 0, 0, 1, 10, 0, 0, 2};
+    int64_t before = (int64_t)time(NULL);
+    note_hosts(f.p, "x", FIRC_DNS_TYPE_A, two, 4, 2, 0, &client, FIRC_DNS_RESOLVER_LOCAL);
+    note_hosts(f.p, "y", FIRC_DNS_TYPE_A, two, 4, 0, 2, NULL, FIRC_DNS_RESOLVER_UPSTREAM);
+
+    firc_event_t all[8], ev[8];
+    ASSERT_EQ_FMT((size_t)2, dns_events(all, journal(all, 8), ev), "%zu");
+    const firc_event_dns_t *d = &ev[0].u.dns;
+    ASSERT_STR_EQ("x.example.com", d->name);
+    ASSERT_MEM_EQ(client.b, d->client.b, 4);
+    ASSERT_EQ_FMT(4u, (unsigned)d->client.len, "%u");
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_TYPE_A, (unsigned)d->qtype, "%u");
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)d->decision, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)d->rcode, "%u");
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_LOCAL, (unsigned)d->resolver, "%u");
+    ASSERT_STR_EQ("hosts", d->group_name);
+    ASSERT(d->group_id[0] != '\0');
+    ASSERT_EQ_FMT(0u, (unsigned)d->fake.len, "%u");
+    ASSERT_EQ_FMT(2u, (unsigned)d->n_reals, "%u");
+    ASSERT_EQ_FMT(4u, (unsigned)d->reals[0].len, "%u");
+    ASSERT_MEM_EQ(two, d->reals[0].b, 4);
+    ASSERT_MEM_EQ(two + 4, d->reals[1].b, 4);
+    ASSERT(ev[0].at >= before);
+    const firc_event_dns_t *n = &ev[1].u.dns;
+    ASSERT_STR_EQ("y.example.com", n->name);
+    ASSERT_EQ_FMT(0u, (unsigned)n->client.len, "%u");
+    ASSERT_EQ_FMT(2u, (unsigned)n->rcode, "%u");
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_UPSTREAM, (unsigned)n->resolver, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)n->n_reals, "%u");
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)n->decision, "%u");
+    ASSERT_STR_EQ("hosts", n->group_name);
+    rw_down(&f);
+    PASS();
+}
+
+TEST a_hosts_answer_is_recalled(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    hosts_group_cfg(&cfg);
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_ip_t client = {{192, 168, 1, 42}, 4};
+    static const uint8_t v4[] = {10, 0, 0, 1};
+    static const uint8_t v6[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    note_hosts(f.p, "x", FIRC_DNS_TYPE_A, v4, 4, 1, 0, &client, FIRC_DNS_RESOLVER_LOCAL);
+    note_hosts(f.p, "z", FIRC_DNS_TYPE_AAAA, v6, 16, 1, 0, &client, FIRC_DNS_RESOLVER_LOCAL);
+    note_hosts(f.p, "s", FIRC_DNS_TYPE_A, v4, 4, 0, 2, &client, FIRC_DNS_RESOLVER_LOCAL);
+    note_hosts(f.p, "m", FIRC_DNS_TYPE_MX, v4, 4, 0, 0, &client, FIRC_DNS_RESOLVER_LOCAL);
+    firc_recall_t *rc = firc_dns_pipeline_recall(f.p);
+    int64_t now = (int64_t)time(NULL);
+    firc_recall_answer_t last;
+    ASSERT(firc_recall_last_answer(rc, &client, "x.example.com", FIRC_RECALL_V4, now, &last));
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)last.decision, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)last.fake.len, "%u");
+    ASSERT_FALSE(firc_recall_last_answer(rc, &client, "x.example.com", FIRC_RECALL_V6, now, &last));
+    ASSERT(firc_recall_last_answer(rc, &client, "z.example.com", FIRC_RECALL_V6, now, &last));
+    ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)last.decision, "%u");
+    ASSERT_FALSE(firc_recall_last_answer(rc, &client, "s.example.com", FIRC_RECALL_V4, now, &last));
+    ASSERT_FALSE(firc_recall_last_answer(rc, &client, "m.example.com", FIRC_RECALL_V6, now, &last));
+    ASSERT_FALSE(firc_recall_last_answer(rc, &client, "m.example.com", FIRC_RECALL_V4, now, &last));
+    rw_down(&f);
+    PASS();
+}
+
+TEST an_upstream_answer_for_a_hosts_name_issues_no_fake_address(void) {
+    for (int ch = 0; ch < 2; ch++) {
+        firc_event_reset_for_test();
+        firc_config_t cfg = make_cfg();
+        hosts_group_cfg(&cfg);
+        rw_fixture_t f;
+        rw_up_cfg(&f, cfg, 64);
+        firc_ip_t client = {{192, 168, 1, 42}, 4};
+        firc_dns_msg_t *msg = chain_answer();
+        if (ch) { msg->questions[0].qclass = 3; }
+        bool changed = true;
+        int rc = (int)firc_dns_pipeline_handle_message_from(f.p, msg, 1000, &client, FIRC_DNS_RESOLVER_UPSTREAM,
+                                                            &changed);
+        seen_t seen;
+        seen_from(f.pool, &seen);
+        ASSERT_EQ_FMTm(ch ? "class CH" : "class IN", (size_t)0, seen.n, "%zu");
+        ASSERT_EQ((int)FIRC_DNS_PASS, rc);
+        ASSERT_FALSE(changed);
+        ASSERT_EQ_FMT((size_t)2, msg->n_answers, "%zu");
+        firc_event_t all[8], ev[8];
+        ASSERT_EQ_FMT((size_t)1, dns_events(all, journal(all, 8), ev), "%zu");
+        ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)ev[0].u.dns.decision, "%u");
+        ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_UPSTREAM, (unsigned)ev[0].u.dns.resolver, "%u");
+        ASSERT_STR_EQ("hosts", ev[0].u.dns.group_name);
+        firc_dns_msg_free(msg);
+        rw_down(&f);
+    }
+    PASS();
+}
+
+TEST a_hosts_owner_gets_no_cross_answer(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    add_group(&cfg, 5, "hosts", FIRC_RULE_NAMESPACE, "example.com");
+    firc_group_t *g = cfg.groups[cfg.n_groups - 1];
+    firc_strset(&g->iface, FIRC_IFACE_HOSTS);
+    firc_strset(&g->rules[0]->answer, "10.0.0.1");
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_dns_pipeline_set_cross_fn(f.p, cross_for, &f.cfg.groups[0]->id);
+    firc_ip_t client = {{192, 168, 1, 42}, 4};
+    firc_dns_msg_t *msg = empty_a();
+    firc_dns_msg_t *aaaa = follow_up(k_ntc_v6, 600);
+    bool changed = true;
+    ASSERT_EQ((int)FIRC_DNS_PASS, (int)firc_dns_pipeline_cross_answer(f.p, msg, aaaa, 1000, &client,
+                                                                      FIRC_DNS_RESOLVER_GROUP, &changed));
+    ASSERT_FALSE(changed);
+    ASSERT_EQ_FMT((size_t)0, msg->n_answers, "%zu");
+    seen_t seen;
+    seen_from(f.pool, &seen);
+    ASSERT_EQ_FMT((size_t)0, seen.n, "%zu");
+    firc_dns_msg_free(msg);
+    firc_dns_msg_free(aaaa);
+    rw_down(&f);
+    PASS();
+}
+
 TEST servfails_for_a_dns_owner_never_count_as_an_upstream_outage(void) {
     static char out[4096];
     for (int dns = 0; dns < 2; dns++) {
@@ -3378,10 +3554,15 @@ int main(int argc, char **argv)
     RUN_TEST(a_device_outside_the_dns_groups_selector_gets_the_next_owner);
     RUN_TEST(a_dns_owners_nxdomain_is_journalled_dns_only);
     RUN_TEST(a_cross_answer_for_a_dns_owner_issues_no_fake);
+    RUN_TEST(a_hosts_owner_gets_no_cross_answer);
     RUN_TEST(servfails_for_a_dns_owner_never_count_as_an_upstream_outage);
     RUN_TEST(an_upstream_answer_for_a_block_owner_is_blocked_not_issued);
     RUN_TEST(a_notify_for_a_block_owner_is_not_blocked);
     RUN_TEST(a_non_blockable_answer_for_a_block_owner_issues_no_fake);
+    RUN_TEST(a_hosts_answer_is_journalled_local);
+    RUN_TEST(a_hosts_answer_is_recalled);
+    RUN_TEST(an_https_cut_is_journalled_only_for_a_covered_client);
+    RUN_TEST(an_upstream_answer_for_a_hosts_name_issues_no_fake_address);
     RUN_TEST(an_answer_is_journalled_as_its_event_only);
     RUN_TEST(a_failed_answer_names_a_group_only_for_a_client_it_covers);
     RUN_TEST(a_failed_answer_names_the_first_group_that_admits_the_client);

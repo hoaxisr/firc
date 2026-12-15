@@ -10,6 +10,7 @@
   import { TriangleAlert } from "../../../components/ui/icons";
   import { RULE_TYPES, type ListRule } from "../../../types";
   import { VALIDATOP_MAP } from "../../../utils/rule-validators";
+  import { isHostsGroup } from "../iface-list";
 
   type Props = {
     rule: ListRule;
@@ -32,6 +33,7 @@
   }
 
   let overlap = $derived(store.ruleOverlap(rule.id));
+  let hostsGroup = $derived(store.data.some((g) => g.id === group_id && isHostsGroup(g)));
   let isHighlighted = $derived(store.isRuleHighlighted(rule.id));
 
   let baseline = $derived(store.lists.baselineOf(group_id, list_id, rule.id));
@@ -71,6 +73,11 @@
       <div class="list-rule-value pattern-value" class:unroutable={isPatternUnroutable()}>
         {rule.rule}
       </div>
+      {#if hostsGroup && rule.answer}
+        <span class="list-rule-spec list-rule-answer">→ {rule.answer}</span>
+      {:else if hostsGroup}
+        <span class="list-rule-spec list-rule-unanswered">{t("no answer")}</span>
+      {/if}
       {#if rule.proto || rule.ports}
         <span class="list-rule-spec">{[rule.proto, rule.ports].filter(Boolean).join(" ")}</span>
       {/if}
@@ -166,6 +173,14 @@
     color: var(--text-2);
     font-size: 0.9rem;
     white-space: nowrap;
+  }
+
+  .list-rule-answer {
+    font-family: monospace;
+  }
+
+  .list-rule-unanswered {
+    color: var(--orange);
   }
 
   .changed-tag {

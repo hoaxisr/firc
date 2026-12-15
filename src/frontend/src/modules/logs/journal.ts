@@ -176,8 +176,16 @@ export function failureNote(r: DnsResolverSource | undefined, t: (s: string) => 
   }
 }
 
+function noteOf(e: DnsEvent, t: (s: string) => string): string {
+  if (e.decision === "blocked" || e.decision === "https-cut") return "";
+  if (e.decision === "hosts") {
+    return e.resolver === "upstream" ? t("the alias was resolved by the common DNS") : "";
+  }
+  return resolverNote(e.resolver, t);
+}
+
 export function describeDnsTail(e: DnsEvent, t: (s: string) => string, names?: GroupNames): string {
-  const note = e.decision === "blocked" ? "" : resolverNote(e.resolver, t);
+  const note = noteOf(e, t);
   const tail = decisionTail(e, t, names);
   return note ? `${tail} · ${note}` : tail;
 }
@@ -222,6 +230,13 @@ function decisionTail(e: DnsEvent, t: (s: string) => string, names?: GroupNames)
     case "dns-only":
       if (e.rcode !== "NOERROR") return `${head} ${group}${t("dns only")}, ${e.rcode}`;
       return `${head} ${group}${t("dns only")}`;
+    case "hosts": {
+      const reals = e.reals.length ? ` ${e.reals.join(", ")}` : "";
+      const rcode = e.rcode !== "NOERROR" ? `, ${e.rcode}` : "";
+      return `${head} ${group}${t("own answer")}${reals}${rcode}`;
+    }
+    case "https-cut":
+      return `${head} ${group}${t("HTTPS stripped")}`;
   }
 }
 
