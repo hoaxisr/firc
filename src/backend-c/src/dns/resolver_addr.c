@@ -383,8 +383,7 @@ firc_resolver_list_res_t firc_resolver_list_parse(const char *s, firc_resolver_l
         char entry[INET6_ADDRSTRLEN + 16];
         firc_resolver_addr_t a;
         memset(&a, 0, sizeof(a));
-        char url[FIRC_RESOLVER_URL_MAX + 1];
-        url[0] = '\0';
+        char url[FIRC_RESOLVER_URL_MAX + 1] = {0};
         if (is_url_entry(b, n)) {
             if (n <= FIRC_RESOLVER_URL_MAX) {
                 memcpy(url, b, n);

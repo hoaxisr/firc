@@ -28,7 +28,7 @@
 
 #define FIRC_DOT_SLOTS 64u
 #define FIRC_DOT_SLOT_MASK 0x3fu
-#define FIRC_DOT_WORKER_STACK (256u * 1024u)
+#define FIRC_DOT_WORKER_STACK ((size_t)256u * 1024u)
 #define FIRC_DOT_MAX_INFLIGHT 64u
 #define FIRC_DOT_MAX_CONNS 2u
 #define FIRC_DOT_IDLE_MS 60000u
@@ -413,7 +413,7 @@ static void worker_request_bootstrap(firc_dot_t *d, const char *host)
                 b->resolving = false;
                 b->valid = true;
                 b->n_ips = 0;
-                b->expires_ms = dot_now_ms() + FIRC_DOT_BOOT_FAIL_TTL_S * 1000u;
+                b->expires_ms = dot_now_ms() + (uint64_t)FIRC_DOT_BOOT_FAIL_TTL_S * 1000u;
                 break;
             }
         }
