@@ -275,6 +275,8 @@ load.update({
     'tls_handshakes': stub['tls_handshakes'],
     'tls_resumed': stub['tls_resumed'],
     'stub_queries': stub['queries_served'],
+    'h2_queries': stub.get('h2_queries', 0),
+    'h1_queries': stub.get('h1_queries', 0),
 })
 print(json.dumps(load))
 PY
@@ -370,6 +372,8 @@ load.update({
     'tls_handshakes': stub['tls_handshakes'],
     'tls_resumed': stub['tls_resumed'],
     'stub_queries': stub['queries_served'],
+    'h2_queries': stub.get('h2_queries', 0),
+    'h1_queries': stub.get('h1_queries', 0),
 })
 print(json.dumps(load))
 PY
@@ -386,8 +390,8 @@ for r in rows:
 
 print("# DoT vs DoH Benchmark Summary")
 print("")
-print("| Scenario | Mode | RPS | p50 (ms) | p95 (ms) | p99 (ms) | CPU % | CPU ms/1k | VmRSS (KiB) | VmHWM (KiB) | Threads | TCP Accepts | TLS Resumed | Errors |")
-print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+print("| Scenario | Mode | RPS | p50 (ms) | p95 (ms) | p99 (ms) | CPU % | CPU ms/1k | VmRSS (KiB) | VmHWM (KiB) | Threads | TCP Accepts | TLS Resumed | H2 / H1 | Errors |")
+print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
 def med(xs, k, d=0):
     vals = [x.get(k, d) for x in xs]
@@ -405,7 +409,7 @@ for key in order:
     if not xs:
         continue
     sc, md = key
-    print(f"| {sc} | {md} | {med(xs,'rps'):.1f} | {med(xs,'p50_ms'):.2f} | {med(xs,'p95_ms'):.2f} | {med(xs,'p99_ms'):.2f} | {med(xs,'cpu_pct'):.1f} | {med(xs,'cpu_ms_per_1k'):.2f} | {int(med(xs,'rss_kb'))} | {int(med(xs,'hwm_kb'))} | {int(med(xs,'threads'))} | {int(med(xs,'tcp_accepts'))} | {int(med(xs,'tls_resumed'))} | {int(sum(x.get('errors',0)+x.get('timeouts',0) for x in xs))} |")
+    print(f"| {sc} | {md} | {med(xs,'rps'):.1f} | {med(xs,'p50_ms'):.2f} | {med(xs,'p95_ms'):.2f} | {med(xs,'p99_ms'):.2f} | {med(xs,'cpu_pct'):.1f} | {med(xs,'cpu_ms_per_1k'):.2f} | {int(med(xs,'rss_kb'))} | {int(med(xs,'hwm_kb'))} | {int(med(xs,'threads'))} | {int(med(xs,'tcp_accepts'))} | {int(med(xs,'tls_resumed'))} | {int(med(xs,'h2_queries'))}/{int(med(xs,'h1_queries'))} | {int(sum(x.get('errors',0)+x.get('timeouts',0) for x in xs))} |")
 PY
 
 cat "$SUMMARY"

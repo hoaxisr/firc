@@ -30,6 +30,8 @@ type protoCounters struct {
 	TLSHandshakes int64 `json:"tls_handshakes"`
 	TLSResumed    int64 `json:"tls_resumed"`
 	QueriesServed int64 `json:"queries_served"`
+	H2Queries     int64 `json:"h2_queries,omitempty"`
+	H1Queries     int64 `json:"h1_queries,omitempty"`
 	Errors        int64 `json:"errors"`
 }
 
@@ -299,6 +301,11 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(rep)
 		atomic.AddInt64(&dohStats.QueriesServed, 1)
+		if r.ProtoMajor == 2 {
+			atomic.AddInt64(&dohStats.H2Queries, 1)
+		} else {
+			atomic.AddInt64(&dohStats.H1Queries, 1)
+		}
 		if *closeAfter {
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
@@ -341,6 +348,8 @@ func main() {
 				TLSHandshakes: atomic.LoadInt64(&dohStats.TLSHandshakes),
 				TLSResumed:    atomic.LoadInt64(&dohStats.TLSResumed),
 				QueriesServed: atomic.LoadInt64(&dohStats.QueriesServed),
+				H2Queries:     atomic.LoadInt64(&dohStats.H2Queries),
+				H1Queries:     atomic.LoadInt64(&dohStats.H1Queries),
 				Errors:        atomic.LoadInt64(&dohStats.Errors),
 			},
 			DoT: protoCounters{
@@ -359,6 +368,8 @@ func main() {
 		atomic.StoreInt64(&dohStats.TLSHandshakes, 0)
 		atomic.StoreInt64(&dohStats.TLSResumed, 0)
 		atomic.StoreInt64(&dohStats.QueriesServed, 0)
+		atomic.StoreInt64(&dohStats.H2Queries, 0)
+		atomic.StoreInt64(&dohStats.H1Queries, 0)
 		atomic.StoreInt64(&dohStats.Errors, 0)
 		atomic.StoreInt64(&dotStats.TCPAccepts, 0)
 		atomic.StoreInt64(&dotStats.TLSHandshakes, 0)

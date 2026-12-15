@@ -43,7 +43,6 @@ typedef struct dot_ticket {
     uint64_t id;
     firc_dot_done_fn fn;
     void *ud;
-    bool live;
 } dot_ticket_t;
 
 typedef struct dot_url_slot {
@@ -201,7 +200,7 @@ struct firc_dot {
     /* Worker-owned state */
     int epfd;
     SSL_CTX *ctx;
-    bool stop;
+    _Atomic bool stop;
     dot_url_slot_t w_urls[FIRC_DOT_SLOTS];
     dot_pool_t *pools;
     dot_boot_entry_t *boots;
@@ -286,11 +285,10 @@ static void dot_deliver_cb(firc_loop_t *loop, void *ud)
     if (d != NULL) {
         for (size_t i = 0; i < d->n_tickets; i++) {
             if (d->tickets[i].id == del->ticket) {
-                bool live = d->tickets[i].live;
                 firc_dot_done_fn fn = d->tickets[i].fn;
                 void *fn_ud = d->tickets[i].ud;
                 d->tickets[i] = d->tickets[--d->n_tickets];
-                if (live && fn != NULL) { fn(fn_ud, del->resp, del->resp_len, del->st); }
+                if (fn != NULL) { fn(fn_ud, del->resp, del->resp_len, del->st); }
                 break;
             }
         }
@@ -1110,7 +1108,10 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
     if (((events & EPOLLOUT) != 0 && (c->tx_len > c->tx_off || c->want_write)) ||
         ((events & EPOLLIN) != 0 && c->want_read_for_write)) {
         conn_flush_tx(d, c);
-        if (!conn_in_pool(pool, c)) { return; }
+        if (!conn_in_pool(pool, c)) {
+            if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
+            return;
+        }
     }
     if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0 || ((events & EPOLLOUT) != 0 && c->want_write_for_read)) {
         conn_read_rx(d, c);
@@ -1147,7 +1148,7 @@ static void worker_process_cmds(firc_dot_t *d)
         head = cmd->next;
         switch (cmd->kind) {
         case DOT_CMD_STOP:
-            d->stop = true;
+            atomic_store_explicit(&d->stop, true, memory_order_release);
             free(cmd->q);
             break;
         case DOT_CMD_SET_URL:
@@ -1281,9 +1282,9 @@ static void *dot_worker(void *arg)
     firc_dot_t *d = arg;
     struct epoll_event evs[FIRC_DOT_EPOLL_MAX];
 
-    while (!d->stop) {
+    while (!atomic_load_explicit(&d->stop, memory_order_acquire)) {
         worker_process_cmds(d);
-        if (d->stop) { break; }
+        if (atomic_load_explicit(&d->stop, memory_order_acquire)) { break; }
         int timeout_ms = worker_sweep_and_timeout(d);
         int n = epoll_wait(d->epfd, evs, FIRC_DOT_EPOLL_MAX, timeout_ms);
         if (n < 0) {
@@ -1397,7 +1398,7 @@ static bool dot_ensure_started(firc_dot_t *d)
     d->ctx = ctx;
     d->wake_efd = efd;
     d->epfd = epfd;
-    d->stop = false;
+    atomic_store_explicit(&d->stop, false, memory_order_release);
     int rc = pthread_create(&d->thr, &attr, dot_worker, d);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
@@ -1429,6 +1430,7 @@ firc_dot_t *firc_dot_new(firc_loop_t *loop)
     d->loop = loop;
     d->wake_efd = -1;
     d->epfd = -1;
+    atomic_init(&d->stop, false);
     pthread_mutex_init(&d->mu, NULL);
     return d;
 }
@@ -1437,11 +1439,8 @@ void firc_dot_free(firc_dot_t *d)
 {
     if (d == NULL) { return; }
     if (d->started) {
-        dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
-        if (cmd != NULL) {
-            cmd->kind = DOT_CMD_STOP;
-            dot_enqueue_cmd(d, cmd);
-        }
+        atomic_store_explicit(&d->stop, true, memory_order_release);
+        dot_wake(d);
         pthread_join(d->thr, NULL);
         d->started = false;
     }
@@ -1656,7 +1655,7 @@ firc_err_t firc_dot_query(firc_dot_t *d, uint16_t url_id, uint32_t mark, const u
 
     uint64_t tid = ++d->next_ticket;
     if (tid == 0) { tid = ++d->next_ticket; }
-    d->tickets[d->n_tickets++] = (dot_ticket_t){.id = tid, .fn = fn, .ud = fn_ud, .live = true};
+    d->tickets[d->n_tickets++] = (dot_ticket_t){.id = tid, .fn = fn, .ud = fn_ud};
     *ticket = tid;
 
     uint32_t to = timeout_ms > 0 ? timeout_ms : FIRC_DOT_DEFAULT_TIMEOUT_MS;
@@ -1676,7 +1675,7 @@ void firc_dot_cancel(firc_dot_t *d, uint64_t ticket)
     if (d == NULL || ticket == 0) { return; }
     for (size_t i = 0; i < d->n_tickets; i++) {
         if (d->tickets[i].id == ticket) {
-            d->tickets[i].live = false;
+            d->tickets[i] = d->tickets[--d->n_tickets];
             break;
         }
     }
