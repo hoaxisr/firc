@@ -516,6 +516,95 @@ TEST proto_and_ports_belong_to_subnet_rules(void) {
     PASS();
 }
 
+/* Catches: ovector=1 breaking capture backreferences inside a shared group workspace. */
+TEST a_group_regex_with_a_backreference_still_matches(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^(a)\\1\\.example$"));
+    ASSERT(firc_matcher_match(m, "aa.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "ab.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "ba.example"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+/* Catches: stale state in the shared workspace affecting subsequent regexes in the group. */
+TEST a_group_answers_every_regex_after_another_has_matched(void)
+{
+    static const char *const patterns[] = {
+        "^ad[0-9]+\\.one\\.example$",
+        "^(trk|pix)-\\1\\.two\\.example$",
+        "^v[a-z]{2}\\.three\\.example$",
+    };
+    static const char *const queries[] = {
+        "ad42.one.example",
+        "miss.example",
+        "trk-trk.two.example",
+        "trk-pix.two.example",
+        "vxy.three.example",
+        "ad1.one.example",
+        "v12.three.example",
+    };
+
+    firc_matcher_t *group = firc_matcher_new();
+    ASSERT(group != NULL);
+    firc_rule_matcher_t *singles[3];
+    for (size_t i = 0; i < 3; i++) {
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(group, FIRC_RULE_REGEX, patterns[i]));
+        singles[i] = firc_rule_matcher_new(FIRC_RULE_REGEX, patterns[i]);
+        ASSERT(singles[i] != NULL);
+        ASSERT(firc_rule_matcher_ok(singles[i]));
+    }
+
+    for (size_t q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        bool want = false;
+        for (size_t i = 0; i < 3; i++) {
+            if (firc_rule_matcher_match(singles[i], queries[q])) {
+                want = true;
+            }
+        }
+        ASSERT_EQ(want, firc_matcher_match(group, queries[q]));
+    }
+
+    for (size_t i = 0; i < 3; i++) {
+        firc_rule_matcher_free(singles[i]);
+    }
+    firc_matcher_free(group);
+    PASS();
+}
+
+/* Catches: a match-limit abort poisoning the shared workspace for later queries. */
+TEST a_regex_that_hits_the_match_limit_still_never_matches(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^(a+)+$"));
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^ok\\.example$"));
+
+    char evil[40];
+    memset(evil, 'a', 32);
+    evil[32] = 'b';
+    evil[33] = '\0';
+    ASSERT_FALSE(firc_matcher_match(m, evil));
+    ASSERT(firc_matcher_match(m, "ok.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "no.example"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+/* Catches: compile-only regex validation changing usability or error reporting. */
+TEST validating_a_regex_compiles_it_only(void)
+{
+    const char *why = NULL;
+    ASSERT_FALSE(firc_rule_is_usable(FIRC_RULE_REGEX, "(", &why));
+    ASSERT(why != NULL);
+    ASSERT(why != firc_rule_why_nomem);
+    ASSERT(firc_rule_is_usable(FIRC_RULE_REGEX, "^ads[0-9]+\\.example$", &why));
+    ASSERT_EQ(NULL, why);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -545,5 +634,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_borrowing_matcher_copies_what_is_not_folded);
     RUN_TEST(a_node_with_many_children_finds_every_one);
     RUN_TEST(the_children_already_there_survive_the_index);
+    RUN_TEST(a_group_regex_with_a_backreference_still_matches);
+    RUN_TEST(a_group_answers_every_regex_after_another_has_matched);
+    RUN_TEST(a_regex_that_hits_the_match_limit_still_never_matches);
+    RUN_TEST(validating_a_regex_compiles_it_only);
     GREATEST_MAIN_END();
 }
