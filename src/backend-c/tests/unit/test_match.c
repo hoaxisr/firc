@@ -516,6 +516,117 @@ TEST proto_and_ports_belong_to_subnet_rules(void) {
     PASS();
 }
 
+/* Catches: any wildcard fast-path shape diverging from the reference glob on short inputs. */
+TEST every_wildcard_shape_agrees_with_the_glob_on_every_short_input(void)
+{
+    static const char pat_alpha[] = {'a', 'b', '.', '*', '?'};
+    static const char str_alpha[] = {'a', 'b', '.'};
+
+    /* Precompute all strings of length 0..6 over {a, b, .}: 1093 strings. */
+    static char inputs[1093][8];
+    size_t n_inputs = 0;
+    for (int slen = 0; slen <= 6; slen++) {
+        int total = 1;
+        for (int k = 0; k < slen; k++) {
+            total *= 3;
+        }
+        for (int idx = 0; idx < total; idx++) {
+            int tmp = idx;
+            for (int k = 0; k < slen; k++) {
+                inputs[n_inputs][k] = str_alpha[tmp % 3];
+                tmp /= 3;
+            }
+            inputs[n_inputs][slen] = '\0';
+            n_inputs++;
+        }
+    }
+
+    for (int plen = 0; plen <= 5; plen++) {
+        int total = 1;
+        for (int k = 0; k < plen; k++) {
+            total *= 5;
+        }
+        for (int idx = 0; idx < total; idx++) {
+            char pat[8];
+            int tmp = idx;
+            for (int k = 0; k < plen; k++) {
+                pat[k] = pat_alpha[tmp % 5];
+                tmp /= 5;
+            }
+            pat[plen] = '\0';
+
+            char folded[8];
+            memcpy(folded, pat, (size_t)plen + 1);
+            firc_rule_fold_name(folded);
+
+            firc_rule_matcher_t *rm = firc_rule_matcher_new(FIRC_RULE_WILDCARD, pat);
+            ASSERT(rm != NULL);
+            firc_matcher_t *grp = firc_matcher_new();
+            ASSERT(grp != NULL);
+            ASSERT_EQ(FIRC_OK, firc_matcher_add(grp, FIRC_RULE_WILDCARD, pat));
+
+            for (size_t i = 0; i < n_inputs; i++) {
+                bool want = firc_wildcard_match(folded, inputs[i]);
+                bool got_single = firc_rule_matcher_match(rm, inputs[i]);
+                bool got_group = firc_matcher_match(grp, inputs[i]);
+                if (got_single != want || got_group != want) {
+                    fprintf(stderr, "mismatch pat='%s' folded='%s' input='%s' want=%d single=%d group=%d\n",
+                            pat, folded, inputs[i], want, got_single, got_group);
+                    firc_matcher_free(grp);
+                    firc_rule_matcher_free(rm);
+                    FAIL();
+                }
+            }
+            firc_matcher_free(grp);
+            firc_rule_matcher_free(rm);
+        }
+    }
+    PASS();
+}
+
+/* Catches: WC_CONTAINS missing substrings at start, middle, end, or matching split characters. */
+TEST a_keyword_wildcard_finds_the_word_anywhere(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*tube*"));
+    ASSERT(firc_matcher_match(m, "youtube.com"));
+    ASSERT(firc_matcher_match(m, "tube"));
+    ASSERT(firc_matcher_match(m, "tube.example.com"));
+    ASSERT(firc_matcher_match(m, "my.tube"));
+    ASSERT_FALSE(firc_matcher_match(m, "tub.e"));
+    ASSERT_FALSE(firc_matcher_match(m, "tub"));
+    ASSERT_FALSE(firc_matcher_match(m, ""));
+    firc_matcher_free(m);
+    PASS();
+}
+
+/* Catches: WC_SPLIT matching the bare root domain when the pattern requires a leading dot. */
+TEST a_suffix_wildcard_needs_the_dot(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*.example.com"));
+    ASSERT(firc_matcher_match(m, "www.example.com"));
+    ASSERT(firc_matcher_match(m, "a.b.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "notexample.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+/* Catches: WC_ANY rejecting the empty name when the reference glob accepts it. */
+TEST a_lone_star_matches_the_empty_name(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*"));
+    ASSERT(firc_matcher_match(m, ""));
+    ASSERT(firc_matcher_match(m, "example.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -545,5 +656,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_borrowing_matcher_copies_what_is_not_folded);
     RUN_TEST(a_node_with_many_children_finds_every_one);
     RUN_TEST(the_children_already_there_survive_the_index);
+    RUN_TEST(every_wildcard_shape_agrees_with_the_glob_on_every_short_input);
+    RUN_TEST(a_keyword_wildcard_finds_the_word_anywhere);
+    RUN_TEST(a_suffix_wildcard_needs_the_dot);
+    RUN_TEST(a_lone_star_matches_the_empty_name);
     GREATEST_MAIN_END();
 }
