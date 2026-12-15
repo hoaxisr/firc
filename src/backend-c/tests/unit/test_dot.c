@@ -393,19 +393,39 @@ static uint64_t elapsed_since_ms(const struct timespec *start)
     return ns > 0 ? (uint64_t)(ns / 1000000LL) : 0u;
 }
 
+static firc_loop_t *make_loop(void)
+{
+    firc_loop_t *loop = NULL;
+    return firc_loop_create(&loop) == FIRC_OK ? loop : NULL;
+}
+
+static void stop_timer_cb(firc_loop_t *loop, void *ud)
+{
+    (void)ud;
+    firc_loop_stop(loop);
+}
+
+static void run_loop_for_ms(firc_loop_t *loop, uint64_t ms)
+{
+    int tid = 0;
+    (void)firc_loop_add_timer(loop, ms, 0, stop_timer_cb, NULL, &tid);
+    (void)firc_loop_run(loop);
+    if (tid > 0) { (void)firc_loop_del_timer(loop, tid); }
+}
+
 static void run_until_done(firc_loop_t *loop, _Atomic int *pending, uint64_t limit_ms)
 {
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (atomic_load(pending) > 0) {
         if (elapsed_since_ms(&start) >= limit_ms) { break; }
-        firc_loop_run_for(loop, 20);
+        run_loop_for_ms(loop, 20);
     }
 }
 
 TEST lazy_startup_has_no_thread_or_ctx_until_first_intern(void)
 {
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT(d != NULL);
     ASSERT_FALSE(firc_dot_is_started(d));
@@ -434,7 +454,7 @@ TEST ip_literal_reuses_persistent_tls_connection(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -473,7 +493,7 @@ TEST ip_with_sni_sends_sni_and_verifies_host(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -508,7 +528,7 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -544,7 +564,7 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
         for (int i = 0; i < N_PIPE; i++) { left += atomic_load(&res[i].pending); }
         if (left == 0) { break; }
         if (elapsed_since_ms(&start) > 4000u) { break; }
-        firc_loop_run_for(loop, 20);
+        run_loop_for_ms(loop, 20);
     }
     (void)all_pending;
     for (int i = 0; i < N_PIPE; i++) {
@@ -572,7 +592,7 @@ static enum greatest_test_res check_session_resumption(srv_mode_t mode)
     ASSERT(srv_start(&srv, &pki, mode));
     atomic_store(&srv.close_after_one, true);
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -616,7 +636,7 @@ TEST strict_cert_verification_fails_closed(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -708,7 +728,7 @@ TEST mark_isolation_forget_mark_and_mark_refused(void)
     mark_hook_t mh = {0};
     atomic_init(&mh.refuse_mark, 0x30u);
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
     firc_dot_sock_ops_t sops = {.open = test_sock_open, .set_mark = test_sock_set_mark, .ud = &mh};
@@ -792,7 +812,7 @@ TEST bootstrap_coalesces_concurrent_queries_and_filters_sinks(void)
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
     boot_hook_t bh = {0};
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
     firc_dot_set_resolver(d, boot_sink_resolver, &bh);
@@ -815,7 +835,7 @@ TEST bootstrap_coalesces_concurrent_queries_and_filters_sinks(void)
         int left = 0;
         for (int i = 0; i < 4; i++) { left += atomic_load(&res[i].pending); }
         if (left == 0) { break; }
-        firc_loop_run_for(loop, 20);
+        run_loop_for_ms(loop, 20);
     }
     for (int i = 0; i < 4; i++) {
         ASSERT_EQ(0, atomic_load(&res[i].pending));
@@ -838,7 +858,7 @@ TEST eof_on_reused_connection_retries_once(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -880,7 +900,7 @@ TEST timeout_cancel_and_safe_teardown_while_loop_alive(void)
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_SILENT));
 
-    firc_loop_t *loop = firc_loop_create();
+    firc_loop_t *loop = make_loop();
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
@@ -907,7 +927,7 @@ TEST timeout_cancel_and_safe_teardown_while_loop_alive(void)
     ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 1500, on_q_done, &cancelled, &tk2));
     firc_dot_cancel(d, tk2);
     firc_dot_free(d);
-    firc_loop_run_for(loop, 50);
+    run_loop_for_ms(loop, 50);
     ASSERT_EQ(1, atomic_load(&cancelled.pending)); /* cancelled callback never fired */
 
     firc_loop_destroy(loop);
