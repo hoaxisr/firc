@@ -207,6 +207,7 @@ void firc_group_free(firc_group_t *g)
     free(g->iface);
     for (size_t i = 0; i < g->n_iface_rest; i++) { free(g->iface_rest[i]); }
     free(g->icon);
+    free(g->check);
     free(g);
 }
 
@@ -754,6 +755,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->update.check = false;
     c->check.interval = 30 * FIRC_DURATION_SEC;
     c->check.timeout = 5 * FIRC_DURATION_SEC;
+    c->check.service_interval = 300 * FIRC_DURATION_SEC;
     c->autolist.enabled = false;
     c->autolist.fail_threshold = 3;
     c->autolist.fail_time = 60 * FIRC_DURATION_SEC;

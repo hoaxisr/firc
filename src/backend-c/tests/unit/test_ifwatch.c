@@ -67,28 +67,48 @@ static bool tunnel_starting(void *ud, const char *dev, int64_t *since_ms) {
     return true;
 }
 
-static char g_queued[64][16];
-static uint32_t g_queued_gen[64];
+static firc_ifcheck_job_t g_jobs[64];
 static size_t g_n_queued;
-static firc_err_t record_queue(void *ud, const char *name, uint32_t mark, uint32_t gen) {
+static firc_err_t record_queue(void *ud, const firc_ifcheck_job_t *job) {
     (void)ud;
-    (void)mark;
-    snprintf(g_queued[g_n_queued % 64], sizeof(g_queued[0]), "%s", name);
-    g_queued_gen[g_n_queued % 64] = gen;
+    g_jobs[g_n_queued % 64] = *job;
     g_n_queued++;
     return FIRC_OK;
 }
-static uint32_t last_gen(const char *name) {
+static bool job_is(const firc_ifcheck_job_t *j, const char *name, const char *url) {
+    return strcmp(j->iface, name) == 0 && strcmp(j->url, url) == 0;
+}
+static uint32_t svc_gen(const char *name, const char *url) {
     uint32_t gen = 0;
     for (size_t i = 0; i < g_n_queued && i < 64; i++) {
-        if (strcmp(g_queued[i], name) == 0) { gen = g_queued_gen[i]; }
+        if (job_is(&g_jobs[i], name, url)) { gen = g_jobs[i].gen; }
     }
     return gen;
 }
-static size_t times_queued(const char *name) {
+static uint32_t last_gen(const char *name) { return svc_gen(name, ""); }
+static size_t times_svc_queued(const char *name, const char *url) {
     size_t c = 0;
-    for (size_t i = 0; i < g_n_queued && i < 64; i++) { c += strcmp(g_queued[i], name) == 0 ? 1u : 0u; }
+    for (size_t i = 0; i < g_n_queued && i < 64; i++) { c += job_is(&g_jobs[i], name, url) ? 1u : 0u; }
     return c;
+}
+static size_t times_queued(const char *name) { return times_svc_queued(name, ""); }
+
+static int g_svc_st;
+static int svc_state(void *ud, const char *dev, const char *url) {
+    (void)ud;
+    (void)dev;
+    (void)url;
+    return g_svc_st;
+}
+static const char *g_resolver;
+static bool resolver(void *ud, const firc_group_t *g, const char *iface, char *out, size_t cap, uint16_t *port) {
+    (void)ud;
+    (void)g;
+    (void)iface;
+    if (g_resolver == NULL) { return false; }
+    snprintf(out, cap, "%s", g_resolver);
+    *port = 5353;
+    return true;
 }
 
 static const char *const AB[] = {"up0", "up1"};
@@ -134,6 +154,8 @@ static firc_ifwatch_t *fresh(void) {
     g_tunnel = NULL;
     g_tunnel_is_down = false;
     g_starting = false;
+    g_svc_st = -1;
+    g_resolver = NULL;
     firc_event_reset_for_test();
     firc_logrep_set_clock_for_test(clock_u);
     g_kernel = fake_rtnl_start(&g_rtnl);
@@ -149,6 +171,8 @@ static firc_ifwatch_t *fresh(void) {
                              .tunnel_down = tunnel_down,
                              .tunnel_starting = tunnel_starting,
                              .queue = record_queue,
+                             .svc_state = svc_state,
+                             .resolver = resolver,
                              .now_ms = clock_ms};
     firc_ifwatch_t *w = firc_ifwatch_new(&d);
     firc_app_config_t a;
@@ -391,7 +415,7 @@ TEST a_tunnel_entry_follows_its_status_and_is_never_queued(void) {
     firc_ifwatch_tick(w);
     ASSERT_EQ_FMT((size_t)0, times_queued("tunvless0"), "%zu");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_ALIVE, v.state);
     g_tunnel_is_down = true;
     firc_ifwatch_tick(w);
@@ -471,10 +495,10 @@ TEST a_tunnel_removed_from_the_config_is_checked_by_http(void) {
     firc_ifwatch_tick(w);
     ASSERT_EQ_FMT((size_t)1, times_queued("tunvless0"), "%zu");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_UNKNOWN, v.state);
     result(w, "tunvless0", true, false);
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_ALIVE, v.state);
     done(w);
     PASS();
@@ -489,7 +513,7 @@ TEST a_tunnel_removed_with_its_device_is_dead_and_the_group_moves(void) {
     firc_ifwatch_tick(w);
     ASSERT(last_move_is(1, false));
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_DEAD, v.state);
     done(w);
     PASS();
@@ -505,7 +529,7 @@ TEST a_foreign_opkgtun_entry_is_checked_by_http(void) {
     ASSERT_EQ_FMT((size_t)1, times_queued("opkgtun10"), "%zu");
     result(w, "opkgtun10", true, false);
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "opkgtun10", &v));
+    ASSERT(firc_ifwatch_view(w, "opkgtun10", NULL, &v));
     ASSERT_EQ(FIRC_IF_ALIVE, v.state);
     done(w);
     PASS();
@@ -549,7 +573,7 @@ TEST a_starting_tunnel_keeps_its_group_for_30_s_then_dies(void) {
     firc_ifwatch_t *w = booting_tunnel_first();
     ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_UNKNOWN, v.state);
     g_now += 29999;
     firc_ifwatch_tick(w);
@@ -557,7 +581,7 @@ TEST a_starting_tunnel_keeps_its_group_for_30_s_then_dies(void) {
     g_now += 1;
     firc_ifwatch_tick(w);
     ASSERT(last_move_is(1, false));
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_DEAD, v.state);
     done(w);
     PASS();
@@ -570,7 +594,7 @@ TEST a_tunnel_up_within_30_s_keeps_its_group(void) {
     g_down = NULL;
     firc_ifwatch_tick(w);
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_ALIVE, v.state);
     g_now += 30000;
     firc_ifwatch_tick(w);
@@ -588,7 +612,7 @@ TEST a_restarting_tunnel_is_unknown_again(void) {
     ASSERT_EQ_FMTm("the old device going away kills nothing", (size_t)0, g_n_moves, "%zu");
     firc_ifwatch_tick(w);
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_UNKNOWN, v.state);
     ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
     g_now += 30000;
@@ -605,7 +629,7 @@ TEST a_starting_tunnel_without_its_device_stays_unknown_then_dies(void) {
     firc_ifwatch_tick(w);
     ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "tunvless0", &v));
+    ASSERT(firc_ifwatch_view(w, "tunvless0", NULL, &v));
     ASSERT_EQ(FIRC_IF_UNKNOWN, v.state);
     g_now += 25000;
     firc_ifwatch_link(w, "tunvless0", false);
@@ -743,12 +767,12 @@ TEST a_result_from_before_a_forget_is_dropped(void) {
     ASSERT(last_gen("up0") != old);
     result_as(w, "up0", true, false, true, old, "");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "up0", &v));
+    ASSERT(firc_ifwatch_view(w, "up0", NULL, &v));
     ASSERT_EQm("the old check says nothing of the new record", FIRC_IF_UNKNOWN, v.state);
     firc_ifwatch_tick(w);
     ASSERT_EQ_FMTm("and leaves the new check in flight", (size_t)2, times_queued("up0"), "%zu");
     result(w, "up0", true, false);
-    ASSERT(firc_ifwatch_view(w, "up0", &v));
+    ASSERT(firc_ifwatch_view(w, "up0", NULL, &v));
     ASSERT_EQ(FIRC_IF_ALIVE, v.state);
     done(w);
     PASS();
@@ -917,12 +941,12 @@ TEST move_up_needs_the_first_entry_alive(void) {
 TEST a_removed_group_s_interfaces_are_forgotten(void) {
     firc_ifwatch_t *w = both_alive();
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "up0", &v));
+    ASSERT(firc_ifwatch_view(w, "up0", NULL, &v));
     ASSERT_EQ_FMTm("fixture: both check rules are in", (size_t)2, check_rules(RTM_NEWRULE), "%zu");
     firc_group_free(g_groups[0]);
     g_n = 0;
     firc_ifwatch_tick(w);
-    ASSERT_FALSE(firc_ifwatch_view(w, "up0", &v));
+    ASSERT_FALSE(firc_ifwatch_view(w, "up0", NULL, &v));
     ASSERT_EQ_FMTm("a forgotten interface takes its check rule back", (size_t)2, check_rules(RTM_DELRULE), "%zu");
     done(w);
     PASS();
@@ -955,7 +979,7 @@ static size_t distinct_queued(void) {
     size_t c = 0;
     for (size_t i = 0; i < g_n_queued && i < 64; i++) {
         bool first = true;
-        for (size_t j = 0; j < i; j++) { first = first && strcmp(g_queued[i], g_queued[j]) != 0; }
+        for (size_t j = 0; j < i; j++) { first = first && strcmp(g_jobs[i].iface, g_jobs[j].iface) != 0; }
         c += first ? 1u : 0u;
     }
     return c;
@@ -974,9 +998,9 @@ TEST the_seventeenth_interface_is_not_checked_and_said_once(void) {
     ASSERT_EQ_FMT((size_t)16, distinct_queued(), "%zu");
     ASSERT_EQ_FMT((size_t)16, check_rules(RTM_NEWRULE), "%zu");
     firc_if_view_t v;
-    ASSERT(firc_ifwatch_view(w, "cp", &v));
-    ASSERT_FALSE(firc_ifwatch_view(w, "cq", &v));
-    ASSERT_FALSE(firc_ifwatch_view(w, "cr", &v));
+    ASSERT(firc_ifwatch_view(w, "cp", NULL, &v));
+    ASSERT_FALSE(firc_ifwatch_view(w, "cq", NULL, &v));
+    ASSERT_FALSE(firc_ifwatch_view(w, "cr", NULL, &v));
     ASSERT(said(FIRC_LOG_ERROR, "interface lists name more than 16 interfaces; cq is not checked"));
     ASSERT_FALSEm("said once", said(FIRC_LOG_ERROR, "cr is not checked") || said(FIRC_LOG_WARN, "cr is not checked"));
     ASSERT_FALSE(said(FIRC_LOG_DEBUG, "is not checked"));
@@ -1005,6 +1029,390 @@ TEST a_swapped_name_at_the_cap_takes_the_freed_slot_at_once(void) {
     firc_ifwatch_tick(w);
     ASSERT_EQ_FMT((size_t)1, times_queued("cq"), "%zu");
     ASSERT_FALSE(said(FIRC_LOG_ERROR, "is not checked") || said(FIRC_LOG_WARN, "is not checked"));
+    done(w);
+    PASS();
+}
+
+static const char U[] = "https://svc.test/";
+static const firc_id_t G2 = {{2, 2, 2, 2}};
+
+static firc_group_t *grp_url(uint8_t tag, const char *const *names, size_t n, const char *url) {
+    firc_group_t *g = grp(tag, names, n);
+    g->check = strdup(url);
+    return g;
+}
+
+static void svc_result(firc_ifwatch_t *w, const char *name, bool passed, bool guarded, const char *error) {
+    firc_ifcheck_result_t r;
+    memset(&r, 0, sizeof(r));
+    snprintf(r.iface, sizeof(r.iface), "%s", name);
+    snprintf(r.url, sizeof(r.url), "%s", U);
+    r.gen = svc_gen(name, U);
+    r.passed = passed;
+    r.control_failed = guarded;
+    r.control_ran = !passed;
+    snprintf(r.error, sizeof(r.error), "%s", passed ? "" : error);
+    firc_ifwatch_results(w, &r, 1);
+}
+
+static size_t moves_of(firc_id_t id) {
+    size_t c = 0;
+    for (size_t i = 0; i < g_n_moves; i++) { c += firc_id_equal(g_moves[i].id, id) ? 1u : 0u; }
+    return c;
+}
+
+static int8_t check_of(firc_ifwatch_t *w, const char *name) {
+    firc_if_view_t v;
+    memset(&v, 0x55, sizeof(v));
+    (void)firc_ifwatch_view(w, name, U, &v);
+    return v.check;
+}
+
+static void url_dies_on(firc_ifwatch_t *w, const char *name) {
+    svc_result(w, name, false, false, "answered 403");
+    g_now += 3000;
+    firc_ifwatch_tick(w);
+    svc_result(w, name, false, false, "answered 403");
+}
+
+static firc_ifwatch_t *moved_by_url(void) {
+    firc_ifwatch_t *w = fresh();
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    url_dies_on(w, "up0");
+    return w;
+}
+
+TEST entry_dead_for_group_only(void) {
+    firc_ifwatch_t *w = fresh();
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    g_groups[g_n++] = grp(2, AB, 2);
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up0", U), "%zu");
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up1", U), "%zu");
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    svc_result(w, "up0", false, false, "answered 403");
+    ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
+    g_now += 2999;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up0", U), "%zu");
+    g_now += 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    svc_result(w, "up0", false, false, "answered 403");
+    ASSERT(last_move_is(1, false));
+    ASSERT_EQ_FMT((size_t)0, moves_of(G2), "%zu");
+    ASSERT_EQ(0, check_of(w, "up0"));
+    ASSERT_EQ(1, check_of(w, "up1"));
+    firc_if_view_t v;
+    ASSERT(firc_ifwatch_view(w, "up0", NULL, &v));
+    ASSERT_EQ(FIRC_IF_ALIVE, v.state);
+    done(w);
+    PASS();
+}
+
+TEST single_entry_never_blocked_by_url(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const A0[] = {"up0"};
+    static const char *const C2[] = {"up2"};
+    g_groups[g_n++] = grp(1, AB, 2);
+    g_groups[g_n++] = grp_url(2, A0, 1, U);
+    g_groups[g_n++] = grp_url(3, C2, 1, U);
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up0", U), "%zu");
+    ASSERT_EQ_FMT((size_t)0, times_svc_queued("up2", U), "%zu");
+    ASSERT_EQ_FMT((size_t)0, times_queued("up2"), "%zu");
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    url_dies_on(w, "up0");
+    ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
+    ASSERT_EQ(0, check_of(w, "up0"));
+    ASSERT_EQ(-2, check_of(w, "up2"));
+    g_now += 600000;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
+    done(w);
+    PASS();
+}
+
+TEST svc_recovery_waits_hold(void) {
+    firc_ifwatch_t *w = moved_by_url();
+    ASSERT(last_move_is(1, false));
+    g_now += 299999;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    g_now += 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)3, times_svc_queued("up0", U), "%zu");
+    svc_result(w, "up0", true, false, "");
+    ASSERT_EQ(1, check_of(w, "up0"));
+    firc_ifwatch_tick(w);
+    g_now += FIRC_IFCHOOSE_HOLD_MS - 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    done(w);
+    PASS();
+}
+
+TEST svc_moves_back_after_hold(void) {
+    firc_ifwatch_t *w = moved_by_url();
+    g_now += 300000;
+    firc_ifwatch_tick(w);
+    svc_result(w, "up0", true, false, "");
+    g_now += FIRC_IFCHOOSE_HOLD_MS;
+    firc_ifwatch_tick(w);
+    ASSERT(last_move_is(0, false));
+    ASSERT(said(FIRC_LOG_INFO, "group G moved back from up1 to up0"));
+    done(w);
+    PASS();
+}
+
+TEST move_reason_names_url(void) {
+    firc_ifwatch_t *w = moved_by_url();
+    ASSERT(said(FIRC_LOG_WARN, "group G moved from up0 to up1: https://svc.test/: answered 403"));
+    done(w);
+    PASS();
+}
+
+TEST link_dead_reason_wins(void) {
+    firc_ifwatch_t *w = fresh();
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    g_move_err = FIRC_ERR_IO;
+    url_dies_on(w, "up0");
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    g_move_err = FIRC_OK;
+    firc_ifwatch_link(w, "up0", false);
+    ASSERT(last_move_is(1, false));
+    ASSERT(said(FIRC_LOG_WARN, "group G moved from up0 to up1: the link is down or gone"));
+    ASSERT_FALSE(said(FIRC_LOG_WARN, "moved from up0 to up1: https://svc.test/"));
+    done(w);
+    PASS();
+}
+
+TEST unknown_svc_never_moves(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    g_groups[g_n++] = grp_url(2, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    svc_result(w, "up0", false, true, "answered 403");
+    g_now += 3000;
+    firc_ifwatch_tick(w);
+    svc_result(w, "up0", false, true, "answered 403");
+    for (int i = 0; i < 700; i++) {
+        g_now += 1000;
+        firc_ifwatch_tick(w);
+    }
+    ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
+    ASSERT_EQ(-1, check_of(w, "up0"));
+    ASSERT_EQ(-1, check_of(w, "tunvless0"));
+    done(w);
+    PASS();
+}
+
+TEST tunnel_svc_event_dead_and_back(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_groups[g_n++] = grp_url(1, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    ASSERT_EQ_FMT((size_t)0, times_svc_queued("tunvless0", U), "%zu");
+    ASSERT_EQ(-1, check_of(w, "tunvless0"));
+    firc_ifwatch_svc(w, "tunvless0", U, false);
+    ASSERT(last_move_is(1, false));
+    ASSERT_EQ(0, check_of(w, "tunvless0"));
+    g_now += 10000;
+    firc_ifwatch_svc(w, "tunvless0", U, true);
+    ASSERT_EQ(1, check_of(w, "tunvless0"));
+    g_now += FIRC_IFCHOOSE_HOLD_MS - 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    g_now += 1;
+    firc_ifwatch_tick(w);
+    ASSERT(last_move_is(0, false));
+    done(w);
+    PASS();
+}
+
+TEST a_url_dead_on_every_entry_blocks_nothing(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_groups[g_n++] = grp_url(1, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    firc_ifwatch_svc(w, "tunvless0", U, false);
+    ASSERT(last_move_is(1, false));
+    url_dies_on(w, "up1");
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    ASSERT_EQ(0, check_of(w, "tunvless0"));
+    ASSERT_EQ(0, check_of(w, "up1"));
+    for (int i = 0; i < 20; i++) {
+        g_now += 30000;
+        firc_ifwatch_tick(w);
+    }
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    ASSERT_FALSE(said(FIRC_LOG_INFO, "moved back"));
+    g_tunnel_is_down = true;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, g_n_moves, "%zu");
+    firc_ifwatch_link(w, "up1", false);
+    ASSERT(last_move_is(1, true));
+    done(w);
+    PASS();
+}
+
+TEST a_link_dead_active_entry_goes_to_the_first_url_dead_one(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_groups[g_n++] = grp_url(1, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up1", true, false);
+    svc_result(w, "up1", true, false, "");
+    firc_ifwatch_svc(w, "tunvless0", U, false);
+    ASSERT(last_move_is(1, false));
+    firc_ifwatch_link(w, "up1", false);
+    ASSERT(last_move_is(0, false));
+    ASSERT(said(FIRC_LOG_WARN, "group G moved from up1 to tunvless0: the link is down or gone"));
+    ASSERT_FALSE(said(FIRC_LOG_INFO, "moved back"));
+    done(w);
+    PASS();
+}
+
+TEST a_tunnel_back_up_reads_its_url_state_again(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_groups[g_n++] = grp_url(1, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up1", true, false);
+    firc_ifwatch_svc(w, "tunvless0", U, false);
+    ASSERT_EQ(0, check_of(w, "tunvless0"));
+    g_tunnel_is_down = true;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ(-1, check_of(w, "tunvless0"));
+    g_tunnel_is_down = false;
+    g_svc_st = 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ(1, check_of(w, "tunvless0"));
+    done(w);
+    PASS();
+}
+
+TEST shared_url_one_job(void) {
+    firc_ifwatch_t *w = fresh();
+    g_resolver = "10.0.0.53";
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    g_groups[g_n++] = grp_url(2, AB, 2, U);
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up0", U), "%zu");
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up1", U), "%zu");
+    const firc_ifcheck_job_t *j = NULL;
+    for (size_t i = 0; i < g_n_queued; i++) {
+        if (job_is(&g_jobs[i], "up0", U)) { j = &g_jobs[i]; }
+    }
+    ASSERT(j != NULL);
+    ASSERT_STR_EQ("10.0.0.53", j->resolver);
+    ASSERT_EQ_FMT(5353u, (unsigned)j->resolver_port, "%u");
+    ASSERT(j->mark != 0);
+    done(w);
+    PASS();
+}
+
+TEST svc_job_waits_the_service_interval(void) {
+    firc_ifwatch_t *w = fresh();
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    firc_ifwatch_tick(w);
+    svc_result(w, "up0", true, false, "");
+    g_now += 299999;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)1, times_svc_queued("up0", U), "%zu");
+    g_now += 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    firc_app_config_t a;
+    firc_app_config_init_defaults(&a);
+    a.check.service_interval = 600 * FIRC_DURATION_SEC;
+    firc_ifwatch_configure(w, &a);
+    firc_app_config_clear(&a);
+    svc_result(w, "up0", true, false, "");
+    g_now += 599999;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    g_now += 1;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)3, times_svc_queued("up0", U), "%zu");
+    done(w);
+    PASS();
+}
+
+TEST desync_entry_not_checked(void) {
+    firc_ifwatch_t *w = fresh();
+    static const char *const T[] = {"tunvless0", "up1"};
+    g_tunnel = "tunvless0";
+    g_svc_st = -2;
+    g_groups[g_n++] = grp_url(1, T, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up1", true, false);
+    ASSERT_EQ(-2, check_of(w, "tunvless0"));
+    firc_ifwatch_svc(w, "tunvless0", U, false);
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)0, g_n_moves, "%zu");
+    ASSERT_EQ_FMT((size_t)0, times_svc_queued("tunvless0", U), "%zu");
+    done(w);
+    PASS();
+}
+
+TEST an_interface_outage_leaves_no_url_dead_and_rechecks_at_once(void) {
+    firc_ifwatch_t *w = fresh();
+    g_groups[g_n++] = grp_url(1, AB, 2, U);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    result(w, "up1", true, false);
+    svc_result(w, "up0", true, false, "");
+    svc_result(w, "up1", true, false, "");
+    g_now += 300000;
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    firc_ifwatch_link(w, "up0", false);
+    ASSERT(last_move_is(1, false));
+    svc_result(w, "up0", false, false, "timed out");
+    for (int i = 0; i < 700; i++) {
+        g_now += 1000;
+        firc_ifwatch_tick(w);
+    }
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    ASSERT(check_of(w, "up0") != 0);
+    firc_ifwatch_link(w, "up0", true);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    ASSERT_EQ_FMT((size_t)2, times_svc_queued("up0", U), "%zu");
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMT((size_t)3, times_svc_queued("up0", U), "%zu");
+    svc_result(w, "up0", true, false, "");
+    firc_ifwatch_link(w, "up0", false);
+    g_now += 10000;
+    firc_ifwatch_link(w, "up0", true);
+    firc_ifwatch_tick(w);
+    result(w, "up0", true, false);
+    firc_ifwatch_tick(w);
+    ASSERT_EQ_FMTm("a recovery brings the URL check forward", (size_t)4, times_svc_queued("up0", U), "%zu");
     done(w);
     PASS();
 }
@@ -1057,5 +1465,20 @@ int main(int argc, char **argv) {
     RUN_TEST(a_lost_check_is_queued_again_after_two_minutes);
     RUN_TEST(the_seventeenth_interface_is_not_checked_and_said_once);
     RUN_TEST(a_swapped_name_at_the_cap_takes_the_freed_slot_at_once);
+    RUN_TEST(entry_dead_for_group_only);
+    RUN_TEST(single_entry_never_blocked_by_url);
+    RUN_TEST(svc_recovery_waits_hold);
+    RUN_TEST(svc_moves_back_after_hold);
+    RUN_TEST(move_reason_names_url);
+    RUN_TEST(link_dead_reason_wins);
+    RUN_TEST(unknown_svc_never_moves);
+    RUN_TEST(tunnel_svc_event_dead_and_back);
+    RUN_TEST(a_url_dead_on_every_entry_blocks_nothing);
+    RUN_TEST(a_link_dead_active_entry_goes_to_the_first_url_dead_one);
+    RUN_TEST(a_tunnel_back_up_reads_its_url_state_again);
+    RUN_TEST(shared_url_one_job);
+    RUN_TEST(svc_job_waits_the_service_interval);
+    RUN_TEST(desync_entry_not_checked);
+    RUN_TEST(an_interface_outage_leaves_no_url_dead_and_rechecks_at_once);
     GREATEST_MAIN_END();
 }

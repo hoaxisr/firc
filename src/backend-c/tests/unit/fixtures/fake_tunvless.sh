@@ -79,6 +79,15 @@ answer() {
     ib=0
     while IFS= read -r l; do
         case "$l" in 'epoch '* | clear | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
+        case "$l" in
+        'svc '*)
+            printf '%s\n' "$l" >> "$IN"
+            while IFS= read -r x; do
+                printf '%s\n' "$x" >> "$IN"
+                [ -z "$x" ] && break
+            done
+            continue ;;
+        esac
         case "$l" in nodes | map | mapall | close | inbounds | wake) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0

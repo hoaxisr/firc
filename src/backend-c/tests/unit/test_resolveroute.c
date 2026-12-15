@@ -1351,6 +1351,66 @@ TEST a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers(void)
     PASS();
 }
 
+TEST plain_resolver_for_a_service_check(void)
+{
+    firc_resolver_addr_t fw[2] = {addr("9.9.9.9"), addr("192.168.1.1")};
+    fw[0].doh = true;
+    char out[64] = "";
+    uint16_t port = 0;
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "https://1.1.1.1/dns-query, 8.8.4.4:5353");
+    ASSERT(firc_resolve_plain_for(g, fw, 2, out, sizeof(out), &port));
+    ASSERT_STR_EQ("8.8.4.4", out);
+    ASSERT_EQ_FMT(5353u, (unsigned)port, "%u");
+    firc_strset(&g->resolve.server, "https://1.1.1.1/dns-query");
+    ASSERT_FALSEm("a DoH-only group resolver leaves the common upstream", firc_resolve_plain_for(g, fw, 2, out,
+                                                                                               sizeof(out), &port));
+    firc_strset(&g->resolve.server, "");
+    ASSERT(firc_resolve_plain_for(g, fw, 2, out, sizeof(out), &port));
+    ASSERT_STR_EQ("192.168.1.1", out);
+    ASSERT_EQ_FMT(53u, (unsigned)port, "%u");
+    firc_strset(&g->resolve.server, "[2001:db8::53]");
+    ASSERT(firc_resolve_plain_for(g, fw, 2, out, sizeof(out), &port));
+    ASSERT_STR_EQ("2001:db8::53", out);
+    firc_strset(&g->resolve.server, "");
+    ASSERT_FALSEm("no firmware resolver leaves the common upstream", firc_resolve_plain_for(g, NULL, 0, out,
+                                                                                          sizeof(out), &port));
+    firc_strset(&g->resolve.server, "8.8.8.8");
+    g->resolve.tunnel = false;
+    ASSERT_FALSEm("tunnel: false keeps the common upstream", firc_resolve_plain_for(g, fw, 2, out, sizeof(out), &port));
+    firc_group_free(g);
+    PASS();
+}
+
+TEST pool_resolvers_are_skipped_for_a_service_check(void)
+{
+    firc_fakeip_cfg_t pc = {0};
+    pc.v4.base = (firc_ip_t){.b = {198, 18}, .len = 4};
+    pc.v4.pool_cidr = 15;
+    pc.v4.chunk_cidr = 24;
+    pc.v6.base = (firc_ip_t){.b = {0xfd, 0x37, 0x9a}, .len = 16};
+    pc.v6.pool_cidr = 48;
+    pc.v6.chunk_cidr = 64;
+    pc.max_names = 16;
+    pc.idle_secs = 86400;
+    pc.clamp_secs = 300;
+    firc_fakeip_t *pool = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&pc, &pool));
+    firc_resolver_addr_t fw[4] = {addr("198.19.255.1"), addr("[fd37:9a00::53]"), addr("198.20.0.1"),
+                                  addr("192.168.1.1")};
+    ASSERT_EQ_FMT((size_t)2, firc_resolve_drop_pool(fw, 4, pool), "%zu");
+    char out[64] = "";
+    uint16_t port = 0;
+    firc_group_t *g = group("g", "nwg0", 1);
+    ASSERT(firc_resolve_plain_for(g, fw, firc_resolve_drop_pool(fw, 2, pool), out, sizeof(out), &port));
+    ASSERT_STR_EQ("198.20.0.1", out);
+    ASSERT_STR_EQ("192.168.1.1", inet_ntop(AF_INET, fw[1].ip.b, out, sizeof(out)));
+    ASSERT_EQ_FMT((size_t)4, firc_resolve_drop_pool(fw, 4, NULL), "%zu");
+    firc_group_free(g);
+    firc_fakeip_free(pool);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 #define DESYNC_DOH1 "https://1.1.1.1/dns-query"
@@ -1515,5 +1575,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_fallback_flip_alone_is_a_new_generation);
     RUN_TEST(the_router_mark_is_the_published_routes_whatever_its_generation);
     RUN_TEST(without_a_v6_route_a_v6_literal_drops_and_the_doh_stays);
+    RUN_TEST(plain_resolver_for_a_service_check);
+    RUN_TEST(pool_resolvers_are_skipped_for_a_service_check);
     GREATEST_MAIN_END();
 }

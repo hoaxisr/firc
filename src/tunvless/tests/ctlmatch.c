@@ -30,6 +30,8 @@ static void dsy_via_learning(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false
 static void dsy_via_retry(void) { ctl_emit_dsy("a.example", 3, 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
 static void dsy_via_plain(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", false, 0, 2); }
 static void dsy_via_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
+static void svc_ok(void) { ctl_emit_svc("https://a.example/p?q=\"x\"", 1); }
+static void svc_bad(void) { ctl_emit_svc("http://b.example:8080/", 0); }
 static struct ck g_k;
 static char g_node[301], g_why[301];
 static void check_ok(void) { ctl_emit_check("A", 4, 1, 120, 340, "", NULL); }
@@ -106,6 +108,11 @@ int main(void) {
           strstr(line, ",\"v6\":[true,true,true,true,true,true,true,true]}\n") != NULL);
     char ev[512];
     /* catches: a node event without the node's index */
+    check_str("svc line passing, url escaped",
+              "{\"type\":\"svc\",\"url\":\"https://a.example/p?q=\\\"x\\\"\",\"ok\":true}\n",
+              (capture(ev, sizeof ev, svc_ok), ev));
+    check_str("svc line failing", "{\"type\":\"svc\",\"url\":\"http://b.example:8080/\",\"ok\":false}\n",
+              (capture(ev, sizeof ev, svc_bad), ev));
     check_str("node_up with index", "{\"type\":\"node_up\",\"node\":\"A\",\"index\":4}\n",
               (capture(ev, sizeof ev, up_a), ev));
     check_str("node_down with index", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\"}\n",

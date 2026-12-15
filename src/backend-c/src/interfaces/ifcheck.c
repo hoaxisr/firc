@@ -98,8 +98,23 @@ static bool keep_going(void *ud, size_t bytes, size_t total) {
     return stop == NULL || !atomic_load(stop);
 }
 
-bool firc_ifcheck_once(const char *url, const char *addr, uint32_t mark, uint32_t timeout_s, _Atomic bool *stop,
-                       long *status, char *error, size_t cap) {
+#define SVC_BODY_CAP 1024
+
+static bool keep_head(void *ud, size_t bytes, size_t total) {
+    return bytes <= SVC_BODY_CAP && keep_going(ud, bytes, total);
+}
+
+static bool discard_head(void *ud, const uint8_t *p, size_t n) {
+    (void)p;
+    size_t *got = ud;
+    *got += n;
+    return *got <= SVC_BODY_CAP;
+}
+
+static const char *const svc_headers[] = {"User-Agent: Mozilla/5.0", NULL};
+
+bool firc_ifcheck_once(const char *url, const char *addr, uint32_t mark, uint32_t timeout_s, int want,
+                       _Atomic bool *stop, long *status, char *error, size_t cap) {
     char host[256], pin[320], curl_err[CURL_ERROR_SIZE] = "";
     uint16_t port = 0;
     *status = 0;
@@ -107,10 +122,12 @@ bool firc_ifcheck_once(const char *url, const char *addr, uint32_t mark, uint32_
         snprintf(error, cap, "not a check URL");
         return false;
     }
+    bool lt400 = want == FIRC_IFCHECK_LT400;
     firc_sub_fetch_opts_t o = {.mark = mark,
+                               .headers = lt400 ? svc_headers : NULL,
                                .timeout_s = (long)timeout_s,
                                .no_redirects = true,
-                               .progress = keep_going,
+                               .progress = lt400 ? keep_head : keep_going,
                                .progress_ud = stop,
                                .errbuf = curl_err,
                                .errbuf_cap = sizeof(curl_err)};
@@ -118,13 +135,17 @@ bool firc_ifcheck_once(const char *url, const char *addr, uint32_t mark, uint32_
         snprintf(pin, sizeof(pin), strchr(addr, ':') != NULL ? "%s:%u:[%s]" : "%s:%u:%s", host, (unsigned)port, addr);
         o.resolve = pin;
     }
-    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, status);
-    if (err == FIRC_OK && *status == 204) {
+    size_t got = 0;
+    firc_err_t err = lt400 ? firc_sub_fetch_to(url, &o, discard_head, &got, status)
+                           : firc_sub_fetch_to(url, &o, discard, NULL, status);
+    bool cut = lt400 && err == FIRC_ERR_CANCELED && *status > 0 && (stop == NULL || !atomic_load(stop));
+    bool answered = err == FIRC_OK || err == FIRC_ERR_PROTO || cut;
+    if (answered && (lt400 ? *status > 0 && *status < 400 : err == FIRC_OK && *status == 204)) {
         error[0] = '\0';
         return true;
     }
-    if (err == FIRC_OK || err == FIRC_ERR_PROTO) {
-        snprintf(error, cap, "answered %ld, not 204", *status);
+    if (answered) {
+        snprintf(error, cap, lt400 ? "answered %ld" : "answered %ld, not 204", *status);
     } else if (err == FIRC_ERR_IO) {
         snprintf(error, cap, "%s", curl_err[0] != '\0' ? curl_err : "the request failed");
     } else if (err == FIRC_ERR_SYS) {
@@ -239,12 +260,35 @@ typedef struct one_check {
     uint32_t timeout_s;
     _Atomic bool *stop;
     firc_ifcheck_result_t *r;
+    const char *server;
+    uint16_t port;
+    char svc_addr[64];
 } one_check_t;
+
+static void run_service(one_check_t *o) {
+    firc_err_t err = firc_ifcheck_resolve(o->server, o->port, o->url, o->timeout_s, o->svc_addr, sizeof(o->svc_addr),
+                                          o->stop);
+    if (err != FIRC_OK) {
+        char host[256];
+        uint16_t hp = 0;
+        if (!url_parts(o->url, host, sizeof(host), &hp)) { host[0] = '\0'; }
+        char why[512];
+        snprintf(why, sizeof(why), "its host %s does not resolve through %s: %s", host, o->server, firc_err_str(err));
+        snprintf(o->r->error, sizeof(o->r->error), "%.159s", why);
+        return;
+    }
+    o->r->passed = firc_ifcheck_once(o->url, o->svc_addr, o->mark, o->timeout_s, FIRC_IFCHECK_LT400, o->stop,
+                                     &o->r->status, o->r->error, sizeof(o->r->error));
+}
 
 static void *run_one(void *ud) {
     one_check_t *o = ud;
-    o->r->passed = firc_ifcheck_once(o->url, o->addr, o->mark, o->timeout_s, o->stop, &o->r->status, o->r->error,
-                                     sizeof(o->r->error));
+    if (o->server != NULL) {
+        run_service(o);
+        return NULL;
+    }
+    o->r->passed = firc_ifcheck_once(o->url, o->addr, o->mark, o->timeout_s, FIRC_IFCHECK_204, o->stop,
+                                     &o->r->status, o->r->error, sizeof(o->r->error));
     return NULL;
 }
 
@@ -298,6 +342,18 @@ void firc_ifcheck_round(const firc_ifcheck_settings_t *s, const firc_ifcheck_job
         memset(&out[i], 0, sizeof(out[i]));
         snprintf(out[i].iface, sizeof(out[i].iface), "%s", jobs[i].iface);
         out[i].gen = jobs[i].gen;
+        if (jobs[i].url[0] != '\0') {
+            snprintf(out[i].url, sizeof(out[i].url), "%s", jobs[i].url);
+            bool own = jobs[i].resolver[0] != '\0';
+            one[i] = (one_check_t){.url = jobs[i].url,
+                                   .mark = jobs[i].mark,
+                                   .timeout_s = s->timeout_s,
+                                   .stop = stop,
+                                   .r = &out[i],
+                                   .server = own ? jobs[i].resolver : s->upstream,
+                                   .port = own ? jobs[i].resolver_port : s->upstream_port};
+            continue;
+        }
         size_t k = wan != NULL && wan[i] ? 1 : 0;
         const char *url = k == 1 ? wan_url : s->url;
         const pin_t *p = pin_of(s, url, &pins[k], &pins[1 - k], stop);
@@ -306,7 +362,8 @@ void firc_ifcheck_round(const firc_ifcheck_settings_t *s, const firc_ifcheck_job
             out[i].control_failed = true;
             snprintf(out[i].error, sizeof(out[i].error), "%s", p->why);
         }
-        one[i] = (one_check_t){url, p->addr, jobs[i].mark, s->timeout_s, stop, &out[i]};
+        one[i] = (one_check_t){.url = url, .addr = p->addr, .mark = jobs[i].mark, .timeout_s = s->timeout_s,
+                               .stop = stop, .r = &out[i]};
     }
     pthread_attr_t attr;
     bool attr_ok = pthread_attr_init(&attr) == 0;
@@ -335,7 +392,8 @@ void firc_ifcheck_round(const firc_ifcheck_settings_t *s, const firc_ifcheck_job
     char why[FIRC_IF_ERROR_MAX];
     snprintf(why, sizeof(why), "%s", wp->why);
     long cs = 0;
-    bool control = wp->ok && firc_ifcheck_once(wan_url, wp->addr, 0, s->timeout_s, stop, &cs, why, sizeof(why));
+    bool control = wp->ok && firc_ifcheck_once(wan_url, wp->addr, 0, s->timeout_s, FIRC_IFCHECK_204, stop, &cs, why,
+                                                sizeof(why));
     for (size_t i = 0; i < n; i++) {
         if (held[i] || out[i].passed) { continue; }
         out[i].control_ran = wp->ok;
@@ -531,16 +589,13 @@ void firc_ifcheck_configure(firc_ifcheck_t *c, const firc_ifcheck_settings_t *s)
     pthread_mutex_unlock(&c->mu);
 }
 
-firc_err_t firc_ifcheck_queue(firc_ifcheck_t *c, const char *iface, uint32_t mark, uint32_t gen) {
+firc_err_t firc_ifcheck_queue(firc_ifcheck_t *c, const firc_ifcheck_job_t *job) {
     pthread_mutex_lock(&c->mu);
     if (c->n_q == FIRC_IFCHECK_BATCH) {
         pthread_mutex_unlock(&c->mu);
         return FIRC_ERR_LIMIT;
     }
-    firc_ifcheck_job_t *j = &c->q[c->n_q++];
-    snprintf(j->iface, sizeof(j->iface), "%s", iface);
-    j->mark = mark;
-    j->gen = gen;
+    c->q[c->n_q++] = *job;
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
     return FIRC_OK;

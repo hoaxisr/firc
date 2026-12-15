@@ -27,6 +27,8 @@
 #include "vless_proto.h"
 #include "vision.h"
 #include "client.h"
+#include "svcurl.h"
+#include "svcget.h"
 #include "sublink.h"
 #include "reality.h"
 
@@ -84,56 +86,13 @@ static int refuse(char *why, size_t why_n, const char *what) {
     return -1;
 }
 
-static int host_char(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
-           c == '_';
-}
-
 int probe_url_set(const char *url, char *why, size_t why_n) {
-    if (!url) return refuse(why, why_n, "no check URL");
-    size_t len = strlen(url);
-    if (len > PROBE_URL_MAX) return refuse(why, why_n, "the check URL is longer than 256 characters");
-    for (size_t i = 0; i < len; i++)
-        if ((unsigned char)url[i] <= 0x20 || (unsigned char)url[i] >= 0x7f)
-            return refuse(why, why_n, "the check URL has a space or a non-ASCII character");
-    int tls;
-    size_t at;
-    if (!strncasecmp(url, "http://", 7)) { tls = 0; at = 7; }
-    else if (!strncasecmp(url, "https://", 8)) { tls = 1; at = 8; }
-    else return refuse(why, why_n, "the check URL is not http:// or https://");
-    size_t auth = strcspn(url + at, "/?#");
-    size_t hl = strcspn(url + at, ":/?#");
-    if (!hl) return refuse(why, why_n, "the check URL has no host");
-    for (size_t i = 0; i < hl; i++)
-        if (!host_char((unsigned char)url[at + i])) return refuse(why, why_n, "the check URL host is not a name");
-    unsigned long port = tls ? 443 : 80;
-    if (hl < auth) {
-        size_t pl = auth - hl - 1;
-        if (!pl || pl > 5) return refuse(why, why_n, "the check URL port is not 1..65535");
-        port = 0;
-        for (size_t i = 0; i < pl; i++) {
-            char c = url[at + hl + 1 + i];
-            if (c < '0' || c > '9') return refuse(why, why_n, "the check URL port is not 1..65535");
-            port = port * 10 + (unsigned long)(c - '0');
-        }
-        if (!port || port > 65535) return refuse(why, why_n, "the check URL port is not 1..65535");
-    }
-    const char *rest = url + at + auth;
-    size_t rl = strcspn(rest, "#");
-    memcpy(g_url, url, len + 1);
-    memcpy(g_url_host, url + at, hl);
-    g_url_host[hl] = 0;
-    size_t pp = 0;
-    if (rl == 0 || rest[0] != '/') g_url_path[pp++] = '/';
-    memcpy(g_url_path + pp, rest, rl);
-    g_url_path[pp + rl] = 0;
-    memset(&g_url_t, 0, sizeof g_url_t);
-    if (inet_pton(AF_INET, g_url_host, g_url_t.ip) == 1) g_url_t.ip_len = 4;
-    g_url_t.host = g_url_host;
-    g_url_t.port = (uint16_t)port;
-    g_url_t.path = g_url_path;
-    g_url_t.tls = tls;
-    g_url_t.url = 1;
+    struct probe_target t;
+    if (probe_url_parse(url, &t, g_url_host, g_url_path, why, why_n)) return -1;
+    t.host = g_url_host;
+    t.path = g_url_path;
+    g_url_t = t;
+    snprintf(g_url, sizeof g_url, "%s", url);
     g_url_on = 1;
     return 0;
 }
@@ -495,4 +454,148 @@ const char *vless_strerror(int rc) {
         case VLESS_CONN_EREJECTED: return "server did not accept the key";
         default: return transport_strerror(rc);
     }
+}
+
+struct vsvc {
+    struct transport c;
+    struct vision vis;
+    int64_t until;
+    int vision, sent, est, rejected;
+    unsigned char uuid[16];
+    unsigned char head[2 + 255];
+    size_t head_n, off, n;
+    char host[256];
+    uint16_t port;
+    const char *flow;
+    unsigned char out[512 + 2 * VISION_BUF + 2 * TLS13_MAX_REC];
+    unsigned char rx[VLESS_MIN_RECV_CAP];
+    unsigned char pend[VLESS_MIN_RECV_CAP + 2 + 255];
+};
+
+static int vsvc_take(struct vsvc *s, const unsigned char *b, size_t n) {
+    if (!s->vision) {
+        memcpy(s->pend + s->n, b, n);
+        s->n += n;
+        return 0;
+    }
+    while (n) {
+        size_t used = 0, pl_n = 0;
+        const unsigned char *pl = NULL;
+        if (vision_unwrap(&s->vis, b, n, &used, &pl, &pl_n) != 0) return -1;
+        if (!used && !pl_n) break;
+        if (pl_n) {
+            if (vision_filtering(&s->vis) && !s->vis.recv_direct) vision_filter(&s->vis, pl, pl_n);
+            memcpy(s->pend + s->n, pl, pl_n);
+            s->n += pl_n;
+        }
+        b += used;
+        n -= used;
+    }
+    if (s->vis.recv_direct && !transport_rx_direct(&s->c) && !s->c.enc) transport_direct(&s->c);
+    return 0;
+}
+
+static int vsvc_feed(struct vsvc *s, const unsigned char *b, size_t n) {
+    if (s->est) return vsvc_take(s, b, n);
+    size_t take = n < sizeof s->head - s->head_n ? n : sizeof s->head - s->head_n;
+    memcpy(s->head + s->head_n, b, take);
+    s->head_n += take;
+    size_t skip = 0;
+    int pr = vless_parse_response(s->head, s->head_n, &skip);
+    if (pr == VLESS_EAGAIN) return 0;
+    if (pr != 0) {
+        s->rejected = 1;
+        return -1;
+    }
+    s->est = 1;
+    if (vsvc_take(s, s->head + skip, s->head_n - skip)) return -1;
+    return take < n ? vsvc_take(s, b + take, n - take) : 0;
+}
+
+static long vsvc_rd(void *u, unsigned char *b, size_t cap) {
+    struct vsvc *s = u;
+    while (s->off == s->n) {
+        s->off = s->n = 0;
+        int64_t left = s->until - now_ms();
+        if (left <= 0) return -2;
+        struct timeval rtv = { .tv_sec = (time_t)(left / 1000), .tv_usec = (suseconds_t)(left % 1000) * 1000 };
+        setsockopt(transport_fd(&s->c), SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
+        size_t got = 0;
+        int rc = transport_read(&s->c, s->rx, sizeof s->rx, &got);
+        if (got && vsvc_feed(s, s->rx, got)) return -1;
+        if (rc) return rc == TR_ECLOSED ? 0 : now_ms() >= s->until ? -2 : -1;
+        if (got) continue;
+        if (now_ms() >= s->until) return -2;
+        struct pollfd pw = { .fd = transport_fd(&s->c), .events = POLLIN, .revents = 0 };
+        poll(&pw, 1, 200);
+    }
+    size_t k = s->n - s->off < cap ? s->n - s->off : cap;
+    memcpy(b, s->pend + s->off, k);
+    s->off += k;
+    return (long)k;
+}
+
+static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
+    struct vsvc *s = u;
+    if (now_ms() >= s->until) return -2;
+    if (n > TLS13_MAX_REC + 5) n = TLS13_MAX_REC + 5;
+    size_t len = 0;
+    if (!s->sent) {
+        unsigned char ip[16];
+        int lit = inet_pton(AF_INET, s->host, ip) == 1;
+        len = lit ? vless_build_request(s->uuid, VLESS_CMD_TCP, NULL, ip, 4, s->port, s->flow, s->out, 512)
+                  : vless_build_request(s->uuid, VLESS_CMD_TCP, s->host, NULL, 0, s->port, s->flow, s->out, 512);
+        if (!len) return -1;
+    }
+    size_t fn = 0;
+    int wr = VISION_PLAIN;
+    if (s->vision && (s->vis.is_padding || vision_filtering(&s->vis)))
+        wr = vision_wrap(&s->vis, b, n, 0, s->out + len, sizeof s->out - len, &fn);
+    if (wr == VISION_EFIT) return -1;
+    if (wr == VISION_PLAIN) {
+        memcpy(s->out + len, b, n);
+        fn = n;
+    }
+    if (transport_write(&s->c, s->out, len + fn)) return -1;
+    s->sent = 1;
+    return (long)n;
+}
+
+static void vsvc_close(void *u) {
+    struct vsvc *s = u;
+    transport_close(&s->c);
+    free(s);
+}
+
+static int vsvc_failed(void *u) { return ((struct vsvc *)u)->rejected; }
+
+int vless_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
+                   char *why, size_t why_n) {
+    struct vsvc *s = calloc(1, sizeof *s);
+    if (!s) {
+        snprintf(why, why_n, "out of memory");
+        return -1;
+    }
+    if (vless_uuid_parse(n->uuid, s->uuid) != 0) {
+        free(s);
+        snprintf(why, why_n, "bad UUID");
+        return -1;
+    }
+    s->until = probe_until(timeout_s);
+    int rc = vless_connect(n, &s->c, timeout_s > 0 ? timeout_s : 8);
+    if (rc) {
+        snprintf(why, why_n, "%s", vless_strerror(rc));
+        free(s);
+        return -1;
+    }
+    snprintf(s->host, sizeof s->host, "%s", host);
+    s->port = port;
+    s->flow = n->flow;
+    s->vision = n->flow[0] != 0;
+    if (s->vision) vision_init(&s->vis, s->uuid);
+    out->io = (struct tls13_io){ .rd = vsvc_rd, .wr = vsvc_wr, .u = s };
+    out->close = vsvc_close;
+    out->node_failed = vsvc_failed;
+    out->u = s;
+    return 0;
 }

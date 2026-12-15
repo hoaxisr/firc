@@ -1031,3 +1031,109 @@ test.describe("Group dialog: a list through the group's interface", () => {
     );
   });
 });
+
+test.describe("Group dialog: check URL", () => {
+  const GROUP = {
+    id: "0a000031",
+    name: "AI",
+    interface: "nwg0",
+    enable: true,
+    devices: { allow: [], deny: [] },
+    resolve: { tunnel: true, server: "" },
+    rules: [
+      { id: "r1", name: "", type: "domain", rule: "chatgpt.com", enable: true },
+      { id: "r2", name: "", type: "namespace", rule: "openai.com", enable: true },
+      { id: "r3", name: "", type: "wildcard", rule: "*.x.com", enable: true },
+    ],
+    live: true,
+  };
+
+  async function setup(page: Page, refuse = false) {
+    await signedIn(page);
+    await page.route("**/interfaces", (route) =>
+      route.fulfill({ json: { interfaces: [{ id: "nwg0", role: "tunnel" }] } }),
+    );
+    await page.route("**/system/resolvers", (route) => route.fulfill({ json: { resolvers: [] } }));
+    let live: any[] = [GROUP];
+    await page.route("**/groups?with_rules=true", (route) =>
+      route.fulfill({ json: { groups: live } }),
+    );
+    const saved: any[] = [];
+    await page.route(/\/groups(\?.*)?$/, async (route) => {
+      if (route.request().method() !== "PUT") {
+        await route.fallback();
+        return;
+      }
+      const body = route.request().postDataJSON();
+      saved.push(body);
+      if (refuse) {
+        await route.fulfill({
+          status: 400,
+          json: { error: "check is not an http(s) URL", field: "check", group: GROUP.id },
+        });
+        return;
+      }
+      live = body.groups.map((g: any) => (g.check === null ? { ...g, check: undefined } : g));
+      await route.fulfill({ json: { groups: live } });
+    });
+    await page.route("**/system/config/save", (route) => route.fulfill({ json: {} }));
+    await page.goto("/");
+    return saved;
+  }
+
+  test("the field suggests a page per domain and namespace rule and shows the hint", async ({
+    page,
+  }) => {
+    await setup(page);
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    const options = dialog.locator("#gd-check-urls option");
+    await expect(options).toHaveCount(2);
+    await expect(dialog.locator('#gd-check-urls option[value="https://chatgpt.com/"]')).toHaveCount(
+      1,
+    );
+    await expect(dialog.locator('#gd-check-urls option[value="https://openai.com/"]')).toHaveCount(
+      1,
+    );
+    await expect(dialog.locator("#gd-check-hint")).toHaveText(
+      "Pick a page that opens without a browser check, for example https://chatgpt.com/",
+    );
+  });
+
+  test("a typed URL is sent, shows on reopen, and clearing it sends null", async ({ page }) => {
+    const saved = await setup(page);
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    let dialog = page.getByRole("dialog");
+    await dialog.locator("#gd-check").fill("https://chatgpt.com/");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].groups[0].check).toBe("https://chatgpt.com/");
+
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    dialog = page.getByRole("dialog");
+    await expect(dialog.locator("#gd-check")).toHaveValue("https://chatgpt.com/");
+    await dialog.locator("#gd-check").fill("");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(2);
+    expect(saved[1].groups[0].check).toBeNull();
+  });
+
+  test("the daemon's refusal shows under the field in the reopened dialog", async ({ page }) => {
+    await setup(page, true);
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    let dialog = page.getByRole("dialog");
+    await dialog.locator("#gd-check").fill("ftp://x");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    dialog = page.getByRole("dialog");
+    await expect(dialog.locator("#gd-check-error")).toHaveText("check is not an http(s) URL");
+    await expect(dialog.locator("#gd-check")).toHaveAttribute("aria-invalid", "true");
+    await dialog.locator("#gd-check").fill("https://ok.example/");
+    await expect(dialog.locator("#gd-check-error")).toHaveCount(0);
+  });
+});

@@ -4,16 +4,21 @@
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
 
 #include "../src/proto/transport/trdial.c"
 #include "client.h"
+#include "roots.h"
+#include "svcget.h"
+#include "svcpeer.h"
+#include "vision.h"
 #include "unit.h"
 
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
-enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD, A_204, A_200, A_204_SPLIT, A_TLS, A_V204, A_V200, A_VBAD, A_REJECT, A_MUTE, A_HELLO, A_SHUT, A_REFUSED, A_QUIET };
+enum act { A_END, A_CLOSE, A_WITH_DATA, A_DATA_LATER, A_HEAD_SPLIT, A_HOLD, A_204, A_200, A_204_SPLIT, A_TLS, A_V204, A_V200, A_VBAD, A_REJECT, A_MUTE, A_HELLO, A_SHUT, A_REFUSED, A_QUIET, A_SVC, A_VSVC };
 
 struct srv {
     pthread_t th;
@@ -26,9 +31,12 @@ struct srv {
     unsigned port;
     unsigned char pay[64];
     size_t pay_n;
+    int head_raw, frame_first, frame_cmd;
+    unsigned char frame_data[2];
 };
 
 static struct srv g_srv[4];
+static struct svp g_svp;
 static const enum act *g_plan;
 static int g_dials, g_attempts;
 static long g_dial_ms[4];
@@ -46,6 +54,54 @@ static void put(int fd, const void *b, size_t n) {
     (void)w;
 }
 
+static int vsvc_up(struct vision *v, const unsigned char *b, size_t n) {
+    while (n) {
+        size_t used = 0, pl_n = 0;
+        const unsigned char *pl = NULL;
+        if (vision_unwrap(v, b, n, &used, &pl, &pl_n) != 0) return -1;
+        if (!used && !pl_n) return 0;
+        if (pl_n) put(g_svp.peer, pl, pl_n);
+        b += used;
+        n -= used;
+    }
+    return 0;
+}
+
+static void vsvc_serve(struct srv *s, const unsigned char *first, size_t first_n) {
+    struct vision v;
+    vision_init(&v, VUUID);
+    if (vsvc_up(&v, first, first_n)) return;
+    int framed = 0;
+    unsigned char b[16384], f[2 + 21 + sizeof b];
+    struct timeval none = { 5, 0 };
+    setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+    for (;;) {
+        struct pollfd p[2] = { { .fd = s->fd, .events = POLLIN }, { .fd = g_svp.peer, .events = POLLIN } };
+        if (poll(p, 2, 5000) <= 0) return;
+        if (p[1].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = read(g_svp.peer, b, sizeof b);
+            if (r <= 0) return;
+            if (framed) {
+                put(s->fd, b, (size_t)r);
+            } else {
+                f[0] = f[1] = 0;
+                memcpy(f + 2, VUUID, 16);
+                f[18] = VISION_CMD_DIRECT;
+                f[19] = (unsigned char)(r >> 8);
+                f[20] = (unsigned char)r;
+                f[21] = f[22] = 0;
+                memcpy(f + 23, b, (size_t)r);
+                put(s->fd, f, 23 + (size_t)r);
+                framed = 1;
+            }
+        }
+        if (p[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = read(s->fd, b, sizeof b);
+            if (r <= 0 || vsvc_up(&v, b, (size_t)r)) return;
+        }
+    }
+}
+
 static void *srv_run(void *arg) {
     struct srv *s = arg;
     unsigned char req[4096];
@@ -58,6 +114,7 @@ static void *srv_run(void *arg) {
         n += (size_t)r;
         if (memmem(req, n, "\r\n\r\n", 4)) break;
     }
+    size_t body_at = n;
     if (n > 18) {
         size_t off = 18 + req[17];
         if (n > off + 4) {
@@ -73,6 +130,7 @@ static void *srv_run(void *arg) {
                 if (n >= off + 4 + s->addr_n) memcpy(s->addr, req + off + 4, s->addr_n);
                 end = off + 4 + s->addr_n;
             }
+            body_at = end < n ? end : n;
             if (n > end) {
                 s->pay_n = n - end < sizeof s->pay ? n - end : sizeof s->pay;
                 memcpy(s->pay, req + end, s->pay_n);
@@ -81,6 +139,14 @@ static void *srv_run(void *arg) {
     }
     static const unsigned char head[2] = { 0, 0 };
     static const char data[] = "HTTP/1.1 301 Moved\r\n\r\n";
+    s->head_raw = n > 18 && req[0] == 0 && !memcmp(req + 1, VUUID, 16) && req[17] > 0;
+    if (n >= body_at + 21) {
+        size_t dl = (size_t)req[body_at + 17] << 8 | req[body_at + 18];
+        size_t pl = (size_t)req[body_at + 19] << 8 | req[body_at + 20];
+        s->frame_first = !memcmp(req + body_at, VUUID, 16) && dl >= 2 && body_at + 21 + dl + pl <= n;
+        s->frame_cmd = req[body_at + 16];
+        memcpy(s->frame_data, req + body_at + 21, 2);
+    }
     switch (s->act) {
     case A_END: break;
     case A_CLOSE: put(s->fd, head, 2); break;
@@ -156,6 +222,14 @@ static void *srv_run(void *arg) {
     case A_SHUT:
     case A_REFUSED:
         break;
+    case A_VSVC:
+        vsvc_serve(s, req + body_at, n - body_at);
+        break;
+    case A_SVC:
+        put(s->fd, head, 2);
+        if (n > body_at) put(g_svp.peer, req + body_at, n - body_at);
+        svp_relay(s->fd, g_svp.peer, 5000);
+        break;
     case A_QUIET: {
         struct timeval none = { 0, 0 };
         setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
@@ -195,6 +269,7 @@ static void *srv_run(void *arg) {
 }
 
 static int g_quiet;
+static int g_rx_direct;
 
 int __real_transport_open(struct transport *t, const struct tr_node *n, int timeout_s);
 int __wrap_transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
@@ -205,6 +280,7 @@ int __wrap_transport_open(struct transport *t, const struct tr_node *n, int time
 
 int __real_transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got);
 int __wrap_transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
+    if (transport_rx_direct(t)) g_rx_direct = 1;
     if (g_quiet) {
         *got = 0;
         return 0;
@@ -520,6 +596,189 @@ static void check_sub(const char *what, const char *want, const char *got) {
     printf("     want substring: %s\n     got:            %s\n", want, got);
 }
 
+static int run_svc(const char *url, const char *flow, const enum act *plan, int tls, const char *answer, int timeout_s,
+                   int *status, char *why, size_t wn, long *ms) {
+    struct vless_node n;
+    node_plain(&n);
+    if (flow) snprintf(n.flow, sizeof n.flow, "%s", flow);
+    struct svc_url u;
+    char e[128];
+    if (probe_url_parse(url, &u.t, u.host, u.path, e, sizeof e) != 0) return -999;
+    snprintf(u.url, sizeof u.url, "%s", url);
+    int svp = plan[0] == A_SVC || plan[0] == A_VSVC;
+    if (svp && svp_start(&g_svp, tls, answer) < 0) return -998;
+    memset(g_srv, 0, sizeof g_srv);
+    g_plan = plan;
+    g_dials = 0;
+    g_rx_direct = 0;
+    g_tcp_dial = fake_dial;
+    why[0] = 0;
+    *status = -7;
+    long a = mono_ms();
+    int rc = svc_get_with(vless_svc_open, &n, &u, timeout_s, status, why, wn);
+    *ms = mono_ms() - a;
+    g_tcp_dial = NULL;
+    for (int i = 0; i < g_dials; i++)
+        if (g_srv[i].act != A_REFUSED) pthread_join(g_srv[i].th, NULL);
+    if (svp) svp_join(&g_svp);
+    printf("     why: %s\n", why);
+    return rc;
+}
+
+static void vless_svc_http_403_fails(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://" SVP_HOST "/x", NULL, p, 0, "HTTP/1.1 403 Forbidden\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    check("vless svc http 403: fails", 0, rc);
+    check("vless svc http 403: the status", 403, st);
+    check("vless svc http 403: the target is the host", 2, g_srv[0].atyp);
+    check_str("vless svc http 403: the domain", SVP_HOST, g_srv[0].domain);
+    check("vless svc http 403: port 80", 80, (long)g_srv[0].port);
+    check("vless svc http 403: the service saw the GET", 1, !strncmp(g_svp.req, "GET /x HTTP/1.1\r\nHost: " SVP_HOST "\r\n", 36));
+}
+
+static void vless_svc_http_204_passes(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://" SVP_HOST ":8080/gen_204", NULL, p, 0, "HTTP/1.1 204 No Content\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    check("vless svc http 204: passes", 1, rc);
+    check("vless svc http 204: the status", 204, st);
+    check("vless svc http 204: port 8080", 8080, (long)g_srv[0].port);
+    check("vless svc http 204: one dial", 1, g_dials);
+}
+
+static void vless_svc_https_200_passes(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("https://" SVP_HOST "/p?q=1", NULL, p, 1, "HTTP/1.1 200 OK\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    check("vless svc https 200: passes", 1, rc);
+    check("vless svc https 200: the status", 200, st);
+    check("vless svc https 200: port 443", 443, (long)g_srv[0].port);
+    check("vless svc https 200: TLS accepted", 1, g_svp.accepted);
+    check("vless svc https 200: the GET inside TLS", 1, !strncmp(g_svp.req, "GET /p?q=1 HTTP/1.1\r\n", 21));
+    check("vless svc https 200: a server preferring h2 gets http/1.1, the only offer", 1, !strcmp(g_svp.alpn, "http/1.1"));
+}
+
+static void vless_svc_https_wrong_name_fails(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("https://other.example/", NULL, p, 1, "HTTP/1.1 200 OK\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    check("vless svc https, a foreign certificate: fails", 0, rc);
+    check("vless svc https, a foreign certificate: no status", 0, st);
+}
+
+static void vless_svc_timeout_fails_with_zero_status(void) {
+    static const enum act p[] = { A_HOLD, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://" SVP_HOST "/", NULL, p, 0, NULL, 1, &st, why, sizeof why, &ms);
+    check("vless svc silent: fails", 0, rc);
+    check("vless svc silent: no status", 0, st);
+    check("vless svc silent: within the timeout", 1, ms >= 900 && ms < 1600);
+}
+
+static void vless_svc_eof_fails_with_zero_status(void) {
+    static const enum act p[] = { A_CLOSE, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://" SVP_HOST "/", NULL, p, 0, NULL, 3, &st, why, sizeof why, &ms);
+    check("vless svc closed before a status: fails", 0, rc);
+    check("vless svc closed before a status: no status", 0, st);
+    check("vless svc closed before a status: at once", 1, ms < 1000);
+}
+
+static void vless_svc_dial_fail_minus_one(void) {
+    static const enum act p[] = { A_END };
+    char why[256];
+    int st;
+    long ms;
+    check("vless svc dial fails: -1", -1, run_svc("http://" SVP_HOST "/", NULL, p, 0, NULL, 1, &st, why, sizeof why, &ms));
+    check("vless svc dial fails: no status", 0, st);
+}
+
+static void vless_svc_rejected_key_minus_one(void) {
+    static const enum act p[] = { A_REJECT, A_END };
+    char why[256];
+    int st;
+    long ms;
+    check("vless svc key rejected: -1", -1, run_svc("http://" SVP_HOST "/", NULL, p, 0, NULL, 3, &st, why, sizeof why, &ms));
+}
+
+static void vless_svc_literal_asks_the_address(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    static const unsigned char lit[4] = { 192, 0, 2, 7 };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://192.0.2.7:8081/", NULL, p, 0, "HTTP/1.1 302 Found\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    check("vless svc literal 302: passes", 1, rc);
+    check("vless svc literal 302: an IPv4 target", 1, g_srv[0].atyp);
+    check_mem("vless svc literal 302: the address", lit, g_srv[0].addr, 4);
+    check("vless svc literal 302: the port", 8081, (long)g_srv[0].port);
+}
+
+static void vless_svc_vision_http_204_passes(void) {
+    static const enum act p[] = { A_V204, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("http://" SVP_HOST "/", "xtls-rprx-vision", p, 0, NULL, 3, &st, why, sizeof why, &ms);
+    check("vless svc vision 204: passes", 1, rc);
+    check("vless svc vision 204: the status", 204, st);
+    check("vless svc vision 204: the header goes raw", 1, g_srv[0].head_raw);
+    check("vless svc vision 204: the first frame carries the UUID", 1, g_srv[0].frame_first);
+    check("vless svc vision 204: the first frame pads", VISION_CMD_CONTINUE, g_srv[0].frame_cmd);
+    check_mem("vless svc vision 204: the frame holds the GET", "GE", g_srv[0].frame_data, 2);
+}
+
+static void vless_svc_vision_https_200_passes(void) {
+    static const enum act p[] = { A_VSVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    int rc = run_svc("https://" SVP_HOST "/v", "xtls-rprx-vision", p, 1, "HTTP/1.1 200 OK\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    static const unsigned char hs[2] = { 0x16, 0x03 };
+    check("vless svc vision https 200: passes", 1, rc);
+    check("vless svc vision https 200: the status", 200, st);
+    check("vless svc vision https 200: the header goes raw", 1, g_srv[0].head_raw);
+    check("vless svc vision https 200: the first frame carries the UUID", 1, g_srv[0].frame_first);
+    check("vless svc vision https 200: the first frame pads", VISION_CMD_CONTINUE, g_srv[0].frame_cmd);
+    check_mem("vless svc vision https 200: the frame holds the ClientHello", hs, g_srv[0].frame_data, 2);
+    check("vless svc vision https 200: reads switch to direct copy", 1, g_rx_direct);
+    check("vless svc vision https 200: the GET inside TLS", 1, !strncmp(g_svp.req, "GET /v HTTP/1.1\r\n", 17));
+}
+
+static void svc_cases(void) {
+    if (svp_init() != 0) {
+        check("svc fixture", 0, -1);
+        return;
+    }
+    tls_set_cert_roots(svp_roots());
+    vless_svc_http_403_fails();
+    vless_svc_http_204_passes();
+    vless_svc_https_200_passes();
+    vless_svc_https_wrong_name_fails();
+    vless_svc_timeout_fails_with_zero_status();
+    vless_svc_eof_fails_with_zero_status();
+    vless_svc_dial_fail_minus_one();
+    vless_svc_rejected_key_minus_one();
+    vless_svc_literal_asks_the_address();
+    vless_svc_vision_http_204_passes();
+    vless_svc_vision_https_200_passes();
+    tls_set_cert_roots(NULL);
+    svp_done();
+}
+
 int main(void) {
     char why[256];
 
@@ -587,6 +846,7 @@ int main(void) {
 
     url_cases(why, sizeof why);
     code_cases(why, sizeof why);
+    svc_cases();
 
     return unit_done("probematch");
 }

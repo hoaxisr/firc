@@ -71,6 +71,7 @@ typedef struct firc_group {
     firc_group_list_t **lists; /* n_lists == 0: a manual group */
     size_t n_lists;
     char *icon;
+    char *check;
 } firc_group_t;
 
 #define FIRC_GROUP_ICON_MAX 64
@@ -257,6 +258,7 @@ typedef struct firc_app_config {
         char *wan_url; /* "" means url */
         firc_duration_t interval;
         firc_duration_t timeout;
+        firc_duration_t service_interval;
     } check;
     struct {
         bool enabled;

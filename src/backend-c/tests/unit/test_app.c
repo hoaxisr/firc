@@ -7518,6 +7518,86 @@ TEST an_interface_change_undone_before_the_pass_flushes_nothing(void) {
     PASS();
 }
 
+static firc_group_t *svc_group(const char *name, bool enable, const char *iface, const char *rest, const char *check) {
+    firc_group_t *g = make_group(name, enable);
+    firc_strset(&g->iface, iface);
+    if (rest != NULL) {
+        g->iface_rest[0] = strdup(rest);
+        g->n_iface_rest = 1;
+    }
+    if (check != NULL) { firc_strset(&g->check, check); }
+    return g;
+}
+
+TEST app_svc_urls_dedup_order_cap(void) {
+    firc_config_t cfg;
+    firc_config_init_defaults(&cfg);
+    char url[17][32];
+    for (int i = 0; i < 17; i++) { snprintf(url[i], sizeof(url[i]), "https://u%d.test/", i); }
+    firc_config_add_group(&cfg, svc_group("off", false, "tunvless0", NULL, "https://off.test/"));
+    firc_config_add_group(&cfg, svc_group("other", true, "tunvless1", NULL, "https://other.test/"));
+    firc_config_add_group(&cfg, svc_group("g0", true, "tunvless0", NULL, url[0]));
+    firc_config_add_group(&cfg, svc_group("g1", true, "eth0", "tunvless0", url[1]));
+    firc_config_add_group(&cfg, svc_group("dup", true, "tunvless0", NULL, url[0]));
+    firc_config_add_group(&cfg, svc_group("none", true, "tunvless0", NULL, NULL));
+    for (int i = 2; i < 17; i++) {
+        firc_config_add_group(&cfg, svc_group("g", true, "tunvless0", "eth0", url[i]));
+    }
+    firc_app_deps_t deps = {.cfg = &cfg};
+    firc_app_t *app = firc_app_create(&deps);
+    ASSERT(app != NULL);
+    ASSERT_EQ(21u, firc_app_user_group_count(app));
+    const char *out[17];
+    ASSERT_EQ(16u, firc_app_svc_urls(app, "tunvless0", out, 16));
+    for (int i = 0; i < 16; i++) { ASSERT_STR_EQ(url[i], out[i]); }
+    ASSERT_EQ(17u, firc_app_svc_urls(app, "tunvless0", out, 17));
+    ASSERT_STR_EQ(url[16], out[16]);
+    ASSERT_EQ(1u, firc_app_svc_urls(app, "tunvless1", out, 17));
+    ASSERT_STR_EQ("https://other.test/", out[0]);
+    ASSERT_EQ(0u, firc_app_svc_urls(app, "tunvless2", out, 17));
+    firc_app_destroy(app);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+static int g_svc_listened;
+
+static void svc_listened(void *ud) {
+    (void)ud;
+    g_svc_listened++;
+}
+
+TEST group_check_change_no_flush(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    fake_rtnl_set_link_flags(l.kernel, 0x1 | 0x10);
+    firc_app_set_running(l.app, true);
+    firc_id_t gid = {{1, 1, 1, 1}};
+    firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
+    firc_strset(&g->check, "https://a.test/");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    const uint8_t one[4] = {198, 18, 0, 5};
+    ASSERT(first_pass_done(&l));
+    fake_ct_add(l.ctk, AF_INET, k_flow_src, k_flow_dst, one, field_of(&l, 1) | FIRC_MARK_HANDLED);
+    g_svc_listened = 0;
+    firc_app_set_svc_listener(l.app, svc_listened, NULL);
+
+    firc_app_nf_enter(l.app);
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    firc_group_t *changed = activation_group(1, "a.example", NULL, NULL);
+    firc_strset(&changed->check, "https://b.test/");
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, changed));
+    int heard = g_svc_listened;
+    firc_app_nf_leave(l.app);
+    ASSERT(wait_written_after(&l, started));
+    ASSERT_EQ_FMT((size_t)0, fake_ct_deletes(l.ctk), "%zu");
+    ASSERT(heard >= 1);
+    ASSERT_STR_EQ("https://b.test/", firc_ruleset_group(firc_app_find_group_by_id(l.app, gid))->check);
+    firc_app_set_svc_listener(l.app, NULL, NULL);
+    locked_app_down(&l);
+    PASS();
+}
+
 /* Catches: deleting an unrouted group queueing a flush or holding back its mark field. */
 TEST deleting_a_group_that_never_came_up_holds_nothing(void) {
     locked_app_t l;
@@ -13446,6 +13526,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_removed_groups_field_is_held_until_its_flush);
     RUN_TEST(an_interface_change_is_paid_although_the_owner_is_routed_again);
     RUN_TEST(an_interface_change_undone_before_the_pass_flushes_nothing);
+    RUN_TEST(app_svc_urls_dedup_order_cap);
+    RUN_TEST(group_check_change_no_flush);
     RUN_TEST(deleting_a_group_that_never_came_up_holds_nothing);
     RUN_TEST(a_rule_edit_that_comes_back_keeps_its_flows_after_the_pass);
     RUN_TEST(a_rule_edit_whose_re_enable_fails_flushes_its_flows_after_the_pass);

@@ -81,6 +81,11 @@ size_t firc_resolve_table_gone(const firc_resolve_table_t *prev, const firc_reso
 /* The log sentence for the route. strlen, 0 if it did not fit. */
 size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, size_t cap);
 
+size_t firc_resolve_drop_pool(firc_resolver_addr_t *arr, size_t n, const firc_fakeip_t *pool);
+
+bool firc_resolve_plain_for(const firc_group_t *g, const firc_resolver_addr_t *firmware, size_t n_firmware, char *out,
+                            size_t cap, uint16_t *port);
+
 typedef struct firc_resolve_router firc_resolve_router_t;
 
 firc_resolve_router_t *firc_resolve_router_new(firc_dns_pipeline_t *pipeline);

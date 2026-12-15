@@ -26,6 +26,7 @@ void ctl_emit_ibytes(unsigned port, uint32_t rx, uint32_t tx);
 void ctl_emit_inbounds(const struct ctln_ack *a);
 void ctl_emit_pins_full(void);
 void ctl_emit_no_node(int retry_s);
+void ctl_emit_svc(const char *url, int ok);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
                   const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);

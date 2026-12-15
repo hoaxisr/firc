@@ -178,7 +178,7 @@ struct dialer_ops {
     /* ---- the client's flow ---- */
     /* A new client connection: set up the protocol state for the flow. Non-zero: no flow to this
      * node is possible (the dialer logs why), and the stack drops the connection. */
-    int  (*flow_open)(const void *ctx, void *sess, const struct flow_key *k, int udp);
+    int  (*flow_open)(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic);
     /* Client bytes to the node; for UDP, one datagram framed by dgram_frame per call. Returns
      * SEND_*. For TCP, n == 0 before any data means "the client is silent, the server may speak
      * first" (SSH, SMTP, FTP): send whatever the node needs to open the flow now (for VLESS the
@@ -244,7 +244,7 @@ struct dialer_ops {
      * now. */
     void (*lost)(const void *ctx, const void *sess);
     int (*set_host)(void *sess, const char *host);
-    int (*flow_open_on)(void *sess, int node, const struct flow_key *k, int udp, const char *host);
+    int (*flow_open_on)(void *sess, int node, const struct flow_key *k, int udp, int quic, const char *host);
     const struct dialer_mux *mux;
 };
 

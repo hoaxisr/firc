@@ -179,6 +179,149 @@ TEST a_repeated_tunnel_up_keeps_the_hold_running(void) {
     PASS();
 }
 
+TEST a_dead_url_kills_an_alive_entry_with_its_own_error(void) {
+    firc_if_track_t iface, svc, out;
+    firc_if_track_init(&iface, 0);
+    firc_if_track_init(&svc, 0);
+    firc_if_track_check(&iface, true, false, NULL, 1000);
+    firc_if_track_check(&svc, true, false, NULL, 2000);
+    firc_if_track_check(&svc, false, false, "http://u.test/: answered 403", 5000);
+    firc_if_track_check(&svc, false, false, "http://u.test/: answered 403", 8000);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ(FIRC_IF_DEAD, out.state);
+    ASSERT_EQ_FMT((long long)8000, (long long)out.since_ms, "%lld");
+    ASSERT_EQ_FMT((long long)-1, (long long)out.clean_since_ms, "%lld");
+    ASSERT_STR_EQ("http://u.test/: answered 403", out.error);
+    PASS();
+}
+
+TEST a_dead_interface_keeps_its_own_error_over_the_url(void) {
+    firc_if_track_t iface, svc, out;
+    firc_if_track_init(&iface, 0);
+    firc_if_track_init(&svc, 0);
+    firc_if_track_link(&iface, false, 9000);
+    firc_if_track_tunnel(&svc, false, 3000);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ(FIRC_IF_DEAD, out.state);
+    ASSERT_STR_EQ("the link is down or gone", out.error);
+    ASSERT_EQ_FMT((long long)9000, (long long)out.since_ms, "%lld");
+    PASS();
+}
+
+TEST an_unknown_url_leaves_the_entry_as_it_is(void) {
+    firc_if_track_t iface, svc, out;
+    firc_if_track_init(&iface, 0);
+    firc_if_track_init(&svc, 50000);
+    firc_if_track_check(&iface, true, false, NULL, 1000);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ(FIRC_IF_ALIVE, out.state);
+    ASSERT_EQ_FMT((long long)1000, (long long)out.since_ms, "%lld");
+    ASSERT_EQ_FMT((long long)1000, (long long)out.clean_since_ms, "%lld");
+    firc_if_track_init(&iface, 0);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ(FIRC_IF_UNKNOWN, out.state);
+    PASS();
+}
+
+TEST an_alive_url_holds_from_the_later_recovery(void) {
+    firc_if_track_t iface, svc, out;
+    firc_if_track_init(&iface, 0);
+    firc_if_track_init(&svc, 0);
+    firc_if_track_check(&iface, true, false, NULL, 1000);
+    firc_if_track_tunnel(&svc, false, 2000);
+    firc_if_track_tunnel(&svc, true, 60000);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ(FIRC_IF_ALIVE, out.state);
+    ASSERT_EQ_FMT((long long)60000, (long long)out.since_ms, "%lld");
+    ASSERT_EQ_FMT((long long)60000, (long long)out.clean_since_ms, "%lld");
+    const firc_if_track_t *const e[] = {&out, &B};
+    firc_if_track_init(&B, 0);
+    firc_if_track_check(&B, true, false, NULL, 0);
+    ASSERT_EQ_FMT((size_t)1, firc_ifchoose(e, 2, 1, 179999).active, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_ifchoose(e, 2, 1, 180000).active, "%zu");
+    firc_if_track_check(&iface, false, false, "x", 61000);
+    firc_if_track_merge(&iface, &svc, &out);
+    ASSERT_EQ_FMTm("an interface not clean keeps the entry unclean", (long long)-1, (long long)out.clean_since_ms,
+                   "%lld");
+    PASS();
+}
+
+static void url_dead(firc_if_track_t *iface, firc_if_track_t *out, int64_t t) {
+    firc_if_track_t svc;
+    firc_if_track_init(&svc, 0);
+    firc_if_track_tunnel(&svc, false, t);
+    firc_if_track_merge(iface, &svc, out);
+}
+
+TEST every_entry_dead_by_its_url_alone_blocks_nothing_and_keeps_its_entry(void) {
+    firc_if_track_t t, wan, et, ew;
+    firc_if_track_init(&t, 0);
+    firc_if_track_init(&wan, 0);
+    firc_if_track_tunnel(&t, true, 100);
+    firc_if_track_check(&wan, true, false, NULL, 100);
+    url_dead(&t, &et, 200);
+    url_dead(&wan, &ew, 300);
+    const firc_if_track_t *const e[] = {&et, &ew};
+    firc_ifchoice_t c = firc_ifchoose(e, 2, 1, 400);
+    ASSERT_FALSE(c.all_dead);
+    ASSERT_EQ_FMTm("a group on an entry dead by its URL stays there", (size_t)1, c.active, "%zu");
+    c = firc_ifchoose(e, 2, 0, 400);
+    ASSERT_FALSE(c.all_dead);
+    ASSERT_EQ_FMT((size_t)0, c.active, "%zu");
+    PASS();
+}
+
+TEST a_link_dead_entry_and_a_url_dead_one_take_the_url_dead_one(void) {
+    firc_if_track_t t, wan, et, ew;
+    firc_if_track_init(&t, 0);
+    firc_if_track_init(&wan, 0);
+    firc_if_track_tunnel(&t, false, 100);
+    firc_if_track_check(&wan, true, false, NULL, 100);
+    url_dead(&t, &et, 200);
+    url_dead(&wan, &ew, 300);
+    const firc_if_track_t *const e[] = {&et, &ew};
+    firc_ifchoice_t c = firc_ifchoose(e, 2, 0, 400);
+    ASSERT_FALSE(c.all_dead);
+    ASSERT_EQ_FMT((size_t)1, c.active, "%zu");
+    firc_if_track_link(&wan, false, 500);
+    url_dead(&wan, &ew, 300);
+    c = firc_ifchoose(e, 2, 1, 600);
+    ASSERT(c.all_dead);
+    ASSERT_EQ_FMT((size_t)1, c.active, "%zu");
+    PASS();
+}
+
+TEST a_link_dead_active_entry_falls_back_up_to_a_url_dead_one(void) {
+    firc_if_track_t t, wan, et, ew;
+    firc_if_track_init(&t, 0);
+    firc_if_track_init(&wan, 0);
+    firc_if_track_tunnel(&t, true, 100);
+    firc_if_track_check(&wan, true, false, NULL, 100);
+    firc_if_track_link(&wan, false, 150);
+    url_dead(&t, &et, 200);
+    url_dead(&wan, &ew, 300);
+    const firc_if_track_t *const e[] = {&et, &ew};
+    firc_ifchoice_t c = firc_ifchoose(e, 2, 1, 400);
+    ASSERT_FALSE(c.all_dead);
+    ASSERT_EQ_FMT((size_t)0, c.active, "%zu");
+    PASS();
+}
+
+TEST a_url_dead_entry_whose_interface_is_unknown_does_not_carry_the_group(void) {
+    firc_if_track_t t, wan, et, ew;
+    firc_if_track_init(&t, 0);
+    firc_if_track_init(&wan, 0);
+    firc_if_track_link(&wan, false, 150);
+    url_dead(&t, &et, 200);
+    url_dead(&wan, &ew, 300);
+    ASSERT_EQ(FIRC_IF_DEAD, et.state);
+    ASSERT_FALSE(et.by_url);
+    const firc_if_track_t *const e[] = {&et, &ew};
+    firc_ifchoice_t c = firc_ifchoose(e, 2, 1, 400);
+    ASSERT(c.all_dead);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -198,5 +341,13 @@ int main(int argc, char **argv) {
     RUN_TEST(a_dead_active_entry_prefers_an_alive_entry_over_an_unknown_one);
     RUN_TEST(a_pass_between_two_failures_clears_the_suspicion);
     RUN_TEST(a_repeated_tunnel_up_keeps_the_hold_running);
+    RUN_TEST(a_dead_url_kills_an_alive_entry_with_its_own_error);
+    RUN_TEST(every_entry_dead_by_its_url_alone_blocks_nothing_and_keeps_its_entry);
+    RUN_TEST(a_link_dead_entry_and_a_url_dead_one_take_the_url_dead_one);
+    RUN_TEST(a_link_dead_active_entry_falls_back_up_to_a_url_dead_one);
+    RUN_TEST(a_url_dead_entry_whose_interface_is_unknown_does_not_carry_the_group);
+    RUN_TEST(a_dead_interface_keeps_its_own_error_over_the_url);
+    RUN_TEST(an_unknown_url_leaves_the_entry_as_it_is);
+    RUN_TEST(an_alive_url_holds_from_the_later_recovery);
     GREATEST_MAIN_END();
 }

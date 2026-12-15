@@ -17,6 +17,7 @@ typedef struct firc_if_track {
     int64_t since_ms;
     int64_t clean_since_ms;
     bool suspect;
+    bool by_url;
     char error[FIRC_IF_ERROR_MAX];
 } firc_if_track_t;
 
@@ -31,6 +32,7 @@ typedef struct firc_if_view {
     firc_if_state_t state;
     int64_t since_unix;
     char error[FIRC_IF_ERROR_MAX];
+    int8_t check;
 } firc_if_view_t;
 
 const char *firc_if_state_name(firc_if_state_t s);
@@ -46,6 +48,8 @@ firc_if_step_t firc_if_track_link(firc_if_track_t *t, bool up, int64_t now_ms);
 
 /* A tunnel's status: UP is alive, anything else is dead. */
 firc_if_step_t firc_if_track_tunnel(firc_if_track_t *t, bool up, int64_t now_ms);
+
+void firc_if_track_merge(const firc_if_track_t *iface, const firc_if_track_t *svc, firc_if_track_t *out);
 
 /* The entry a group's table points at, given the one it points at now; all_dead keeps active. */
 firc_ifchoice_t firc_ifchoose(const firc_if_track_t *const *e, size_t n, size_t active, int64_t now_ms);

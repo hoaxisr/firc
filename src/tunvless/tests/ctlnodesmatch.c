@@ -7,6 +7,7 @@
 #include "nodes.h"
 #include "vless.h"
 #include "vlink.h"
+#include "../src/proto/svcurl.h"
 #include "ttlink.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -169,6 +170,22 @@ static void on_full(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static int g_svc_calls, g_svc_interval, g_svc_rc;
+static size_t g_svc_n;
+static char g_svc_urls[20][64];
+static int on_svc(int interval_s, const char *const *urls, size_t n) {
+    char why[128];
+    pthread_mutex_lock(&g_mu);
+    g_svc_interval = interval_s;
+    g_svc_n = n;
+    for (size_t i = 0; i < n && i < 20; i++) snprintf(g_svc_urls[i], sizeof g_svc_urls[i], "%s", urls[i]);
+    g_svc_rc = svc_set(urls, n, why, sizeof why);
+    g_svc_calls++;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    return g_svc_rc;
+}
+
 static int wait_for(int *counter, int want, int ms) {
     struct timespec dl;
     clock_gettime(CLOCK_REALTIME, &dl);
@@ -273,7 +290,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -614,6 +631,71 @@ int main(void) {
     check("t_wake_over_cap", 1,
           g_ack_n == acks + 1 && g_wake_calls == wakes0 + 1 && g_wake_n == 0 && warned == 1);
     settle();
+    char sb[2048];
+    int sc = g_svc_calls;
+    put("svc 600\nhttps://a.example/x\nhttp://b.example/y\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    struct svc_url snap[SVC_MAX];
+    size_t sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_sets", 1,
+          g_svc_calls == sc + 1 && g_svc_interval == 600 && g_svc_n == 2 && g_svc_rc == 0 &&
+              !strcmp(g_svc_urls[0], "https://a.example/x") && !strcmp(g_svc_urls[1], "http://b.example/y") &&
+              sn == 2 && !strcmp(snap[0].url, "https://a.example/x") && !strcmp(snap[1].url, "http://b.example/y"));
+    sc = g_svc_calls;
+    put("svc 900\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    check("svc_block_empty_clears", 1,
+          g_svc_calls == sc + 1 && g_svc_interval == 900 && g_svc_n == 0 && svc_snapshot(snap, SVC_MAX) == 0);
+    sc = g_svc_calls;
+    put("svc 300\nhttps://keep.example/\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    sc = g_svc_calls;
+    size_t so = (size_t)snprintf(sb, sizeof sb, "svc 300\n");
+    for (int i = 0; i < 17; i++) so += (size_t)snprintf(sb + so, sizeof sb - so, "https://h%d.example/\n", i);
+    snprintf(sb + so, sizeof sb - so, "\n");
+    put(sb);
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_17_refused_keeps_old", 1,
+          g_svc_calls == sc + 1 && g_svc_n == 17 && g_svc_rc != 0 && sn == 1 &&
+              !strcmp(snap[0].url, "https://keep.example/"));
+    sc = g_svc_calls;
+    put("svc 300\nhttps://a.example/\nftp://bad.example/\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_bad_url_refused", 1,
+          g_svc_calls == sc + 1 && g_svc_rc != 0 && sn == 1 && !strcmp(snap[0].url, "https://keep.example/"));
+    sc = g_svc_calls;
+    put("svc 299\nhttps://a.example/\n\nsvc 86401\nhttps://a.example/\n\nsvc abc\n\nsvc 3000\nhttps://ok.example/\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    settle();
+    sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_interval_out_of_range_refused", 1,
+          g_svc_calls == sc + 1 && g_svc_interval == 3000 && g_svc_n == 1 && sn == 1 &&
+              !strcmp(snap[0].url, "https://ok.example/"));
+
+    sc = g_svc_calls;
+    put("svc\nhttps://nonum.example/\n\nsvc 3000\nhttps://ok.example/\n\n");
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    settle();
+    sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_no_number_refused_and_consumed", 1,
+          g_svc_calls == sc + 1 && g_svc_interval == 3000 && g_svc_n == 1 && sn == 1 &&
+              !strcmp(snap[0].url, "https://ok.example/"));
+    sc = g_svc_calls;
+    char longu[PROBE_URL_MAX + 64];
+    memset(longu, 'a', sizeof longu);
+    memcpy(longu, "https://", 8);
+    longu[sizeof longu - 1] = 0;
+    snprintf(sb, sizeof sb, "svc 3000\n%s\n\nsvc 3100\nhttps://after.example/\n\n", longu);
+    put(sb);
+    wait_for(&g_svc_calls, sc + 1, 2000);
+    settle();
+    sn = svc_snapshot(snap, SVC_MAX);
+    check("svc_block_long_line_refused", 1,
+          g_svc_calls == sc + 1 && g_svc_interval == 3100 && sn == 1 && !strcmp(snap[0].url, "https://after.example/"));
+
+    settle();
     int wakes = g_wake_calls;
     snprintf(wbuf, sizeof wbuf, "wake\n%s", w1);
     put(wbuf);
@@ -621,5 +703,19 @@ int main(void) {
     pthread_join(rt, NULL);
     /* catches: a wake cut by EOF applied as if complete */
     check("t_wake_cut_by_eof", wakes, g_wake_calls);
+    {
+        int q[2];
+        if (pipe(q) != 0) return 2;
+        FILE *qin = fdopen(q[0], "r");
+        int before = g_svc_calls;
+        if (write(q[1], "svc 600\nhttps://cut.example/\n", 30) != 30) abort();
+        close(q[1]);
+        ctln_read(qin);
+        fclose(qin);
+        struct svc_url sn2[SVC_MAX];
+        size_t m = svc_snapshot(sn2, SVC_MAX);
+        check("svc_block_cut_by_eof", 1,
+              g_svc_calls == before && m == 1 && !strcmp(sn2[0].url, "https://after.example/"));
+    }
     return unit_done("ctlnodesmatch");
 }

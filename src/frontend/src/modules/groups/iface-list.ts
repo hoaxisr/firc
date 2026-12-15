@@ -1,11 +1,14 @@
 import { isSynthetic } from "../../data/iface-choices";
 import type { GroupLive } from "./live-state";
 
+export type CheckState = "opens" | "blocked" | "unknown" | "unchecked";
+
 export type IfaceState = {
   name: string;
   state: "alive" | "dead" | "unknown";
   since: number;
   error: string;
+  check?: CheckState;
 };
 
 const IFACES_MAX = 4;

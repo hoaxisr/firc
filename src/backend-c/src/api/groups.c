@@ -15,6 +15,7 @@
 #include "firc/utf8.h"
 #include "firc/resolve_check.h"
 #include "firc/resolver_addr.h"
+#include "firc/settings.h"
 #include "firc/sub_fetch.h"
 
 #include "groups_internal.h"
@@ -475,6 +476,20 @@ static firc_err_t icon_from_req(const cJSON *req, const firc_group_t *existing, 
     return firc_strset(&group->icon, icon);
 }
 
+static firc_err_t check_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t *group,
+                                 const char **err_msg, const char **err_field) {
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(req, "check");
+    const char *url = j == NULL ? (existing != NULL ? existing->check : NULL)
+                      : cJSON_IsString(j) && j->valuestring[0] != '\0' ? j->valuestring : NULL;
+    bool bad = j != NULL && !(cJSON_IsNull(j) || cJSON_IsString(j));
+    if (bad || (url != NULL && j != NULL && !firc_check_url_ok(url))) {
+        *err_msg = "check is not an http(s) URL";
+        *err_field = "check";
+        return FIRC_ERR_INVAL;
+    }
+    return firc_strset(&group->check, url);
+}
+
 /* group_id is "" for a POST with no "id": a dialog for an id the client was never given would be wrong to mark */
 static void write_group_error(firc_http_res_t *res, const char *msg, const char *field, const char *group_id) {
     if (field == NULL) {
@@ -594,6 +609,7 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     if (err == FIRC_OK) { err = block_from_req(req, existing, group, err_msg, err_field); }
     if (err == FIRC_OK) { err = cloudflare_from_req(req, existing, group, err_msg, err_field); }
     if (err == FIRC_OK) { err = icon_from_req(req, existing, group, err_msg, err_field); }
+    if (err == FIRC_OK) { err = check_from_req(req, existing, group, err_msg, err_field); }
     if (err != FIRC_OK) {
         firc_group_free(group);
         return err;
@@ -747,13 +763,23 @@ cJSON *firc_groups_list_json(const firc_group_list_t *l) {
     return obj;
 }
 
+static const char *check_name(int8_t c) {
+    switch (c) {
+    case 1: return "opens";
+    case 0: return "blocked";
+    case -1: return "unknown";
+    default: return "unchecked";
+    }
+}
+
 static bool add_iface_states(firc_app_t *app, const firc_group_t *g, cJSON *obj) {
     cJSON *ifs = cJSON_AddArrayToObject(obj, "interfaces");
     if (ifs == NULL) { return false; }
+    bool has_url = g->check != NULL && g->check[0] != '\0';
     for (size_t i = 0; i < firc_group_n_ifaces(g); i++) {
         const char *name = firc_group_iface_at(g, i);
         firc_if_view_t v;
-        if (!firc_app_iface_view(app, name, &v)) { memset(&v, 0, sizeof(v)); }
+        firc_app_iface_view(app, name, has_url ? g->check : NULL, &v);
         cJSON *e = cJSON_CreateObject();
         if (e == NULL || !cJSON_AddItemToArray(ifs, e)) {
             cJSON_Delete(e);
@@ -765,6 +791,7 @@ static bool add_iface_states(firc_app_t *app, const firc_group_t *g, cJSON *obj)
             cJSON_AddStringToObject(e, "error", v.error) == NULL) {
             return false;
         }
+        if (has_url && cJSON_AddStringToObject(e, "check", check_name(v.check)) == NULL) { return false; }
     }
     return true;
 }
@@ -778,6 +805,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
     cJSON_AddStringToObject(obj, "id", id_buf);
     cJSON_AddStringToObject(obj, "name", g->name ? g->name : "");
     if (g->icon != NULL && g->icon[0] != '\0') { cJSON_AddStringToObject(obj, "icon", g->icon); }
+    if (g->check != NULL && g->check[0] != '\0') { cJSON_AddStringToObject(obj, "check", g->check); }
     cJSON *ifs = ifaces_json(g);
     if (ifs == NULL || !cJSON_AddItemToObject(obj, "interface", ifs)) {
         cJSON_Delete(ifs);
@@ -798,7 +826,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         if (rs != NULL && firc_mark_for_field(firc_ruleset_mark_field(rs) >> FIRC_MARK_GROUP_SHIFT, &mark)) {
             cJSON_AddNumberToObject(obj, "mark", (double)mark);
         }
-        if (firc_group_n_ifaces(g) > 1 && !add_iface_states(app, g, obj)) {
+        if ((firc_group_n_ifaces(g) > 1 || (g->check != NULL && g->check[0] != '\0')) && !add_iface_states(app, g, obj)) {
             cJSON_Delete(obj);
             return NULL;
         }

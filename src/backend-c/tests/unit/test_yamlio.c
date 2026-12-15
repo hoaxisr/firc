@@ -597,6 +597,7 @@ TEST save_shape_matches_committed_fixture(void)
         "    wanUrl: \"\"\n"
         "    interval: 30s\n"
         "    timeout: 5s\n"
+        "    serviceInterval: 5m0s\n"
         "  autolist:\n"
         "    enabled: false\n"
         "    group: \"\"\n"
@@ -1409,6 +1410,40 @@ TEST a_groups_icon_round_trips_and_none_is_not_written(void)
     PASS();
 }
 
+TEST a_group_check_url_round_trips_and_none_is_not_written(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    const char *doc =
+        "groups:\n"
+        "  - id: d663876a\n"
+        "    name: ai\n"
+        "    check: https://chatgpt.com/\n"
+        "    interface: nwg0\n"
+        "    enable: true\n"
+        "  - id: d663876b\n"
+        "    name: old\n"
+        "    interface: nwg0\n"
+        "    enable: true\n"
+        "  - id: d663876c\n"
+        "    name: blank\n"
+        "    check: ''\n"
+        "    interface: nwg0\n"
+        "    enable: true\n";
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    ASSERT_STR_EQ("https://chatgpt.com/", or_none(cfg.groups[0]->check));
+    ASSERT(cfg.groups[1]->check == NULL);
+    ASSERT(cfg.groups[2]->check == NULL);
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT(strstr(out, "check: https://chatgpt.com/\n") != NULL);
+    ASSERTm("written once", strstr(strstr(out, "check:") + 1, "check:") == NULL);
+    free(out);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 TEST a_bad_icon_in_the_file_is_dropped_with_a_warning(void)
 {
     static const char *const bad[] = {"../etc/passwd", "a b", "\"\"", "https://x.example/a.png",
@@ -1863,6 +1898,30 @@ TEST a_sink_resolve_server_fails_the_load_and_names_the_key(void)
         char log[2048];
         ASSERT_FALSEm(bad[i], load_str_logged(&cfg, doc, log, sizeof(log)) == FIRC_OK);
         ASSERTm(log, strstr(log, "resolve.server") != NULL);
+        ASSERTm(log, strstr(log, "\"nl\"") != NULL);
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
+TEST a_bad_group_check_url_fails_the_load_and_names_the_key(void)
+{
+    const char *bad[] = {"ftp://x", "chatgpt.com", "https://a b/", "https://[::1]/"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        char doc[512];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n"
+                 "  - id: 0a1b2c3d\n"
+                 "    name: nl\n"
+                 "    interface: nwg0\n"
+                 "    enable: true\n"
+                 "    check: '%s'\n",
+                 bad[i]);
+        char log[2048];
+        ASSERT_FALSEm(bad[i], load_str_logged(&cfg, doc, log, sizeof(log)) == FIRC_OK);
+        ASSERTm(log, strstr(log, "check") != NULL);
         ASSERTm(log, strstr(log, "\"nl\"") != NULL);
         firc_config_clear(&cfg);
     }
@@ -2960,6 +3019,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_hand_rule_unusable_for_its_ports_is_said_at_load);
     RUN_TEST(a_rules_comment_round_trips_through_yaml);
     RUN_TEST(a_groups_icon_round_trips_and_none_is_not_written);
+    RUN_TEST(a_group_check_url_round_trips_and_none_is_not_written);
+    RUN_TEST(a_bad_group_check_url_fails_the_load_and_names_the_key);
     RUN_TEST(a_bad_icon_in_the_file_is_dropped_with_a_warning);
     RUN_TEST(a_bad_comment_in_the_file_is_dropped_with_a_warning);
     RUN_TEST(an_override_that_was_only_a_bad_type_is_dropped);

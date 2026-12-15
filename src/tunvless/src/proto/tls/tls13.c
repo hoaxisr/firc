@@ -98,10 +98,19 @@ static void tr_hash(const struct tls13 *t, unsigned char *out) {
 }
 
 /* ---- reading records ------------------------------------------------------- */
+static int io_code(long r) {
+    return r == 0 ? TLS13_ECLOSED : r == -2 ? TLS13_ETIMEOUT : TLS13_EIO;
+}
+
 /* Reading exactly n bytes from the link, never past them, is for the handshake only, which is
  * synchronous by nature. */
 static int read_full(struct tls13 *t, unsigned char *buf, size_t n) {
     size_t got = 0;
+    while (t->io && got < n) {
+        long r = t->io->rd(t->io->u, buf + got, n - got);
+        if (r <= 0) return io_code(r);
+        got += (size_t)r;
+    }
     while (got < n) {
         ssize_t r = t->fm ? fm_recv(t->fm, t->fd, buf + got, n - got, 0, 0) : read(t->fd, buf + got, n - got);
         if (r == 0) return TLS13_ECLOSED;
@@ -142,6 +151,12 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     }
     if (t->rbuf_n >= sizeof(t->rbuf)) return TLS13_ETOOBIG;
 
+    if (t->io) {
+        long r = t->io->rd(t->io->u, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n);
+        if (r <= 0) return io_code(r);
+        t->rbuf_n += (size_t)r;
+        return 0;
+    }
     if (!may_wait && !fm_pending(t->fm)) {
         struct pollfd p = { .fd = t->fd, .events = POLLIN };
         int pr = poll(&p, 1, 0);
@@ -200,6 +215,12 @@ static int read_record(struct tls13 *t, unsigned char *type, unsigned char **bod
 }
 
 static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {
+    for (size_t sent = 0; t->io && sent < n;) {
+        long w = t->io->wr(t->io->u, d + sent, n - sent);
+        if (w <= 0) return w == -2 ? TLS13_ETIMEOUT : TLS13_EIO;
+        sent += (size_t)w;
+    }
+    if (t->io) return 0;
     if (t->fm) {
         ssize_t w = fm_send(t->fm, t->fd, d, n, 0);
         return w < 0 ? (int)w : 0;
@@ -389,9 +410,11 @@ static int handshake_run(struct tls13 *t, int fd,
     const unsigned char *rkey = auth ? auth->reality_key : NULL;
     const int want_cert = (host != NULL) || (rkey != NULL);
     struct fm_link *fm = t->fm;
+    const struct tls13_io *io = t->io;
     memset(t, 0, sizeof(*t));
     t->fd = fd;
     t->fm = fm;
+    t->io = io;
     g_server_group = 0;
     /* md and H are set after ServerHello: they depend on the cipher suite. */
     enum sc_hash md = SC_SHA256;
@@ -848,13 +871,14 @@ static int handshake(struct tls13 *t, int fd,
 int tls13_handshake(struct tls13 *t, int fd,
                     const unsigned char *client_hello, size_t hello_n,
                     const unsigned char *our_priv) {
+    t->io = NULL;
     return handshake(t, fd, client_hello, hello_n, our_priv, NULL);
 }
 
-int tls13_handshake_auth(struct tls13 *t, int fd,
-                         const unsigned char *client_hello, size_t hello_n,
-                         const unsigned char *our_priv,
-                         const struct tls13_auth *auth) {
+static int handshake_checked(struct tls13 *t, int fd,
+                             const unsigned char *client_hello, size_t hello_n,
+                             const unsigned char *our_priv,
+                             const struct tls13_auth *auth) {
     /* An empty name with the certificate check on is a caller bug, not "nothing to check": a
      * check without a name would pass any valid certificate in the world. */
     if (auth && auth->host && !auth->host[0]) {
@@ -863,6 +887,22 @@ int tls13_handshake_auth(struct tls13 *t, int fd,
         return TLS13_ECERT;
     }
     return handshake(t, fd, client_hello, hello_n, our_priv, auth);
+}
+
+int tls13_handshake_auth(struct tls13 *t, int fd,
+                         const unsigned char *client_hello, size_t hello_n,
+                         const unsigned char *our_priv,
+                         const struct tls13_auth *auth) {
+    t->io = NULL;
+    return handshake_checked(t, fd, client_hello, hello_n, our_priv, auth);
+}
+
+int tls13_handshake_io(struct tls13 *t, const struct tls13_io *io,
+                       const unsigned char *client_hello, size_t hello_n,
+                       const unsigned char *our_priv,
+                       const struct tls13_auth *auth) {
+    t->io = io;
+    return handshake_checked(t, -1, client_hello, hello_n, our_priv, auth);
 }
 
 int tls13_has_record(const struct tls13 *t) {

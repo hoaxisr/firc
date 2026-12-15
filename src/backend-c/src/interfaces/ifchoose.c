@@ -69,6 +69,27 @@ firc_if_step_t firc_if_track_tunnel(firc_if_track_t *t, bool up, int64_t now_ms)
     return enter(t, FIRC_IF_DEAD, now_ms);
 }
 
+void firc_if_track_merge(const firc_if_track_t *iface, const firc_if_track_t *svc, firc_if_track_t *out) {
+    *out = *iface;
+    if (svc == NULL || svc->state == FIRC_IF_UNKNOWN) { return; }
+    if (svc->since_ms > out->since_ms) { out->since_ms = svc->since_ms; }
+    if (svc->state == FIRC_IF_DEAD) {
+        if (iface->state != FIRC_IF_DEAD) {
+            out->state = FIRC_IF_DEAD;
+            out->by_url = iface->state == FIRC_IF_ALIVE;
+            note(out, svc->error);
+        }
+        out->clean_since_ms = -1;
+        return;
+    }
+    bool clean = iface->clean_since_ms >= 0 && svc->clean_since_ms >= 0;
+    if (!clean) {
+        out->clean_since_ms = -1;
+    } else if (svc->clean_since_ms > out->clean_since_ms) {
+        out->clean_since_ms = svc->clean_since_ms;
+    }
+}
+
 static bool held(const firc_if_track_t *t, int64_t now_ms) {
     return t->state == FIRC_IF_ALIVE && t->clean_since_ms >= 0 && now_ms - t->clean_since_ms >= FIRC_IFCHOOSE_HOLD_MS;
 }
@@ -76,13 +97,21 @@ static bool held(const firc_if_track_t *t, int64_t now_ms) {
 firc_ifchoice_t firc_ifchoose(const firc_if_track_t *const *e, size_t n, size_t active, int64_t now_ms) {
     firc_ifchoice_t c = {active < n ? active : 0, false};
     if (n == 0) { return c; }
-    size_t first_alive = n, first_unknown = n;
+    size_t first_alive = n, first_unknown = n, first_url = n;
     for (size_t i = 0; i < n; i++) {
         if (e[i]->state == FIRC_IF_ALIVE && first_alive == n) { first_alive = i; }
         if (e[i]->state == FIRC_IF_UNKNOWN && first_unknown == n) { first_unknown = i; }
+        if (e[i]->state == FIRC_IF_DEAD && e[i]->by_url && first_url == n) { first_url = i; }
     }
     if (first_alive == n && first_unknown == n) {
-        c.all_dead = true;
+        if (e[c.active]->by_url) {
+            return c;
+        }
+        if (first_url < n) {
+            c.active = first_url;
+        } else {
+            c.all_dead = true;
+        }
         return c;
     }
     if (e[c.active]->state == FIRC_IF_DEAD) {

@@ -42,12 +42,15 @@ extern char **environ;
 #define NUDGE_FLOOR_MAX_S 300
 #define NUDGE_SHORT_S 5
 #define NUDGE_SETTLE_S 2
+#define SVC_INTERVAL_MIN_S 300
+#define SVC_INTERVAL_MAX_S 86400
 
 static const char k_inb_verb[] = "inbounds\n";
 static const char k_wake_verb[] = "wake\n";
 static const char k_epoch_verb[] = "epoch ";
 static const char k_clear_verb[] = "clear\n";
 static const char k_fallback_verb[] = "fallback ";
+static const char k_svc_verb[] = "svc ";
 
 typedef struct {
     bool inb;
@@ -124,6 +127,8 @@ typedef struct slot {
     firc_dsy_entry_t dsy[FIRC_TUN_DSY_KEEP];
     size_t n_dsy;
     uint32_t n_keys;
+    char **svc;
+    size_t n_svc;
 } slot_t;
 
 struct firc_tunsup {
@@ -145,6 +150,7 @@ struct firc_tunsup {
     uint8_t tcp_pool[4];
     uint8_t tcp_pool_len;
     char *check_url;
+    int svc_interval_s;
     int settle_timer;
     int owed_timer;
     void (*on_settle)(void *ud);
@@ -302,8 +308,19 @@ static void release_io(slot_t *sl)
     memset(&sl->err_lines, 0, sizeof sl->err_lines);
 }
 
+static void svc_clear(slot_t *sl)
+{
+    for (size_t i = 0; i < sl->n_svc; i++) {
+        free(sl->svc[i]);
+    }
+    free(sl->svc);
+    sl->svc = NULL;
+    sl->n_svc = 0;
+}
+
 static void slot_free(slot_t *sl)
 {
+    svc_clear(sl);
     release_io(sl);
     drop_timer(sl->s, &sl->restart_timer);
     free_src(sl->cfg.src, sl->cfg.n_src);
@@ -928,7 +945,8 @@ static void on_out_line(const char *line, size_t len, void *ud)
     firc_tev_t ev;
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
-                            ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK)) {
+                            ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
+                            ev.kind == FIRC_TEV_SVC)) {
         return;
     }
     switch (ev.kind) {
@@ -958,6 +976,11 @@ static void on_out_line(const char *line, size_t len, void *ud)
         took_map(sl, &ev);
         drop_timer(sl->s, &sl->ack_timer);
         arm_ack(sl);
+        break;
+    case FIRC_TEV_SVC:
+        if (sl->cfg.desync) {
+            return;
+        }
         break;
     case FIRC_TEV_CLOSE:
     case FIRC_TEV_MISS:
@@ -1119,6 +1142,47 @@ static void in_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
 }
 
 static char *node_list(const firc_tunnel_t *t, size_t *len);
+
+static char *svc_block(const slot_t *sl, const char *head, size_t head_len, size_t *len)
+{
+    char verb[sizeof k_svc_verb + 16];
+    int vl = snprintf(verb, sizeof verb, "%s%d\n", k_svc_verb, sl->s->svc_interval_s);
+    size_t n = head_len + (size_t)vl + 1;
+    for (size_t i = 0; i < sl->n_svc; i++) {
+        n += strlen(sl->svc[i]) + 1;
+    }
+    char *buf = malloc(n);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t off = 0;
+    if (head_len > 0) {
+        memcpy(buf, head, head_len);
+        off = head_len;
+    }
+    memcpy(buf + off, verb, (size_t)vl);
+    off += (size_t)vl;
+    for (size_t i = 0; i < sl->n_svc; i++) {
+        size_t l = strlen(sl->svc[i]);
+        memcpy(buf + off, sl->svc[i], l);
+        off += l;
+        buf[off++] = '\n';
+    }
+    buf[off++] = '\n';
+    *len = off;
+    return buf;
+}
+
+static char *spawn_input(const slot_t *sl, size_t *len)
+{
+    char *list = node_list(&sl->cfg, len);
+    if (list == NULL || sl->cfg.desync || sl->n_svc == 0) {
+        return list;
+    }
+    char *both = svc_block(sl, list, *len, len);
+    free(list);
+    return both;
+}
 
 static bool queue_nodes(slot_t *sl)
 {
@@ -1451,7 +1515,7 @@ static void spawn_past(slot_t *sl, bool open)
             index_oom(sl);
         }
     }
-    sl->in_buf = node_list(t, &sl->in_len);
+    sl->in_buf = spawn_input(sl, &sl->in_len);
     sl->in_off = 0;
     int rc = sl->in_buf == NULL ? ENOMEM : start_child(s, argv, &sl->pid, &sl->in_fd, &sl->out_fd, &sl->err_fd);
     if (rc != 0) {
@@ -1791,6 +1855,7 @@ firc_tunsup_t *firc_tunsup_new(firc_loop_t *loop, const char *binary, firc_tun_e
     s->ud = ud;
     s->loop_thread = pthread_self();
     s->second_ms = 1000;
+    s->svc_interval_s = SVC_INTERVAL_MIN_S;
     return s;
 }
 
@@ -2347,4 +2412,105 @@ void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud)
 {
     s->on_settle = fn;
     s->settle_ud = ud;
+}
+
+static void svc_send(slot_t *sl)
+{
+    if (sl->cfg.desync || sl->pid <= 0 || sl->terminating || sl->in_fd < 0) {
+        return;
+    }
+    size_t len = 0;
+    char *block = svc_block(sl, NULL, 0, &len);
+    if (block == NULL) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "out of memory, the service URLs cannot be sent, restarting");
+        restart_child(sl);
+        return;
+    }
+    size_t done = 0;
+    firc_err_t err = write_out(sl, block, len, &done);
+    if (err == FIRC_OK && done < len) {
+        err = keep_tail(sl, block + done, len - done);
+    }
+    free(block);
+    if (err != FIRC_OK && err != FIRC_ERR_IO) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "the service URLs cannot be sent, restarting");
+        restart_child(sl);
+    }
+}
+
+static bool svc_url_ok(const char *u)
+{
+    size_t n = u != NULL ? strlen(u) : 0;
+    return n > 0 && n <= FIRC_TUN_SVC_URL_MAX && strpbrk(u, "\r\n") == NULL;
+}
+
+static bool svc_same(const slot_t *sl, const char *const *urls, size_t n)
+{
+    if (sl->n_svc != n) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(sl->svc[i], urls[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+firc_err_t firc_tunsup_set_svc(firc_tunsup_t *s, const char *id, const char *const *urls, size_t n)
+{
+    assert(pthread_equal(s->loop_thread, pthread_self()));
+    slot_t *sl = find_slot(s, id);
+    if (sl == NULL) {
+        return FIRC_ERR_NOENT;
+    }
+    if (sl->cfg.desync) {
+        return FIRC_ERR_STATE;
+    }
+    if (n > FIRC_TUN_SVC_MAX) {
+        return FIRC_ERR_INVAL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!svc_url_ok(urls[i])) {
+            return FIRC_ERR_INVAL;
+        }
+    }
+    if (svc_same(sl, urls, n)) {
+        return FIRC_OK;
+    }
+    char **copy = n > 0 ? calloc(n, sizeof *copy) : NULL;
+    if (n > 0 && copy == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < n; i++) {
+        copy[i] = strdup(urls[i]);
+        if (copy[i] == NULL) {
+            for (size_t k = 0; k < i; k++) {
+                free(copy[k]);
+            }
+            free(copy);
+            return FIRC_ERR_NOMEM;
+        }
+    }
+    svc_clear(sl);
+    sl->svc = copy;
+    sl->n_svc = n;
+    svc_send(sl);
+    return FIRC_OK;
+}
+
+void firc_tunsup_set_svc_interval(firc_tunsup_t *s, int seconds)
+{
+    assert(pthread_equal(s->loop_thread, pthread_self()));
+    int v = seconds < SVC_INTERVAL_MIN_S ? SVC_INTERVAL_MIN_S : seconds > SVC_INTERVAL_MAX_S ? SVC_INTERVAL_MAX_S : seconds;
+    if (v == s->svc_interval_s) {
+        return;
+    }
+    s->svc_interval_s = v;
+    for (size_t i = 0; i < s->n; i++) {
+        slot_t *sl = s->v[i];
+        if (!sl->gone && sl->n_svc > 0) {
+            svc_send(sl);
+        }
+    }
 }

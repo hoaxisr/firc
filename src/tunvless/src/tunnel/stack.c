@@ -53,6 +53,7 @@
 #include "../ctlinb.h"
 #include "ibhs.h"
 #include "nodes.h"
+#include "dsyqhdr.h"
 #include "tstack.h"
 
 #ifndef SO_ORIGINAL_DST
@@ -2324,7 +2325,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         conn_link(c);                               /* after the key: the hash uses it */
         c->last = g_now_s;
         /* On failure the dialer logs the reason itself (for VLESS, an invalid node UUID). */
-        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), k, 1) != 0) {
+        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), k, 1, dsyq_is_initial(pkt + off, dn)) != 0) {
             conn_drop(c);
             return;
         }
@@ -2650,7 +2651,7 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
          * keep-alive), and an idle one now costs only its table record. */
         /* Protocol state on the flow (for VLESS, UUID and Vision). On failure the dialer logs
          * the reason itself (an invalid node UUID). */
-        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 0) != 0) {
+        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 0, 0) != 0) {
             if (k.v6) ctl_reply(tun, &k, 0, k.seq + 1, TCP_RST | TCP_ACK, 0);
             conn_drop(c);
             return;
@@ -3480,7 +3481,7 @@ static void ib_connect(struct loop *L, struct ib_hs *s) {
         ib_refuse(c, IBHS_END_FULL);
         return;
     }
-    if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 0, s->h.host) != 0) {
+    if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 0, 0, s->h.host) != 0) {
         ib_refuse(c, IBHS_END_DIAL);
         return;
     }
@@ -3602,7 +3603,7 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
         c->ib_udp = (uint8_t)(a - g_assoc + 1);
         live_put(c);
         a->dst_conn[k] = (int)(c - g_conns);
-        if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 1, NULL) != 0 || flow_link(c, 0) < 0) {
+        if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 1, dsyq_is_initial(p, n), NULL) != 0 || flow_link(c, 0) < 0) {
             conn_drop(c);
             return;
         }
@@ -3942,7 +3943,7 @@ static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t
     c->estab_ns = g_now_ns ? g_now_ns : 1;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &c->key, 0) != 0) {
+    if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &c->key, 0, 0) != 0) {
         conn_drop(c);
         return;
     }

@@ -15,6 +15,7 @@
 #include "firc/events.h"
 #include "firc/logrep.h"
 #include "firc/mark.h"
+#include "firc/settings.h"
 #include "firc/tunnet.h"
 #include "firc/tunnodes.h"
 #include "firc/tunvless_name.h"
@@ -128,6 +129,14 @@ typedef struct {
     char dfb_clash[IF_NAMESIZE];
 } ext_t;
 
+typedef struct {
+    char device[16];
+    char *url[FIRC_TUN_SVC_MAX];
+    int8_t st[FIRC_TUN_SVC_MAX];
+    size_t n;
+    bool over;
+} svc_t;
+
 struct firc_tunrun {
     firc_loop_t *loop;
     firc_rtnl_t *r;
@@ -167,6 +176,12 @@ struct firc_tunrun {
     bool has_router;
     firc_tunrun_router_t router;
     orec_t orec[OPKG_N];
+    svc_t *svc;
+    size_t n_svc;
+    firc_tunrun_svc_fn svc_cb;
+    void *svc_cb_ud;
+    firc_tunrun_svc_src_fn svc_src;
+    void *svc_src_ud;
 };
 
 bool firc_tun_journal_line(const firc_tev_t *ev, char *buf, size_t cap, firc_log_level_t *level)
@@ -980,9 +995,15 @@ static void settled(void *ud)
     dfb_sync(t, true);
 }
 
+static void svc_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev);
+
 static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
 {
     firc_tunrun_t *t = ud;
+    if (ev != NULL && ev->kind == FIRC_TEV_SVC) {
+        svc_event(t, st, ev);
+        return;
+    }
     track_nodes(t, st, ev);
     ktcp_event(t, st, ev);
     ssize_t at = find(&t->cur, st->id);
@@ -1769,6 +1790,8 @@ static void mark_syn(firc_tunrun_t *t)
     }
 }
 
+static void svc_rehand(firc_tunrun_t *t);
+
 static firc_err_t push(firc_tunrun_t *t, bool want)
 {
     size_t n = t->cur.n;
@@ -1827,6 +1850,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     if (rc != FIRC_OK) {
         FIRC_ERROR("tunnels: not every tunnel could be started: %s", firc_err_str(rc));
     }
+    svc_rehand(t);
     free(run);
     free(marks);
     free(dfb_marks);
@@ -2156,6 +2180,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
         show_uplink(t, i);
     }
     free(kept);
+    firc_tunrun_svc_refresh(t);
     return rc;
 }
 
@@ -2638,6 +2663,13 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free(t->waiting);
     free(t->drains);
     free_lan(t);
+    for (size_t i = 0; i < t->n_svc; i++) {
+        svc_t *e = &t->svc[i];
+        for (size_t k = 0; k < e->n; k++) {
+            free(e->url[k]);
+        }
+    }
+    free(t->svc);
     free(t);
 }
 
@@ -2774,4 +2806,198 @@ void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, u
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name))
 {
     g_indextoname = fn != NULL ? fn : if_indextoname;
+}
+
+static svc_t *svc_find(const firc_tunrun_t *t, const char *device)
+{
+    for (size_t i = 0; i < t->n_svc; i++) {
+        if (strcmp(t->svc[i].device, device) == 0) {
+            return &t->svc[i];
+        }
+    }
+    return NULL;
+}
+
+static void svc_drop(firc_tunrun_t *t, svc_t *e)
+{
+    for (size_t k = 0; k < e->n; k++) {
+        free(e->url[k]);
+    }
+    size_t i = (size_t)(e - t->svc);
+    memmove(e, e + 1, (t->n_svc - i - 1) * sizeof *e);
+    t->n_svc--;
+}
+
+static int svc_at(const svc_t *e, const char *url)
+{
+    for (size_t k = 0; e != NULL && k < e->n; k++) {
+        if (strcmp(e->url[k], url) == 0) {
+            return (int)k;
+        }
+    }
+    return -1;
+}
+
+static bool svc_changed(const svc_t *e, const char *const *urls, size_t n)
+{
+    if (e->n != n) {
+        return true;
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (strcmp(e->url[k], urls[k]) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool svc_take(svc_t *e, const char *const *urls, size_t n)
+{
+    char *url[FIRC_TUN_SVC_MAX] = {0};
+    int8_t st[FIRC_TUN_SVC_MAX] = {0};
+    for (size_t k = 0; k < n; k++) {
+        int was = svc_at(e, urls[k]);
+        url[k] = strdup(urls[k]);
+        st[k] = was >= 0 ? e->st[was] : -1;
+        if (url[k] == NULL) {
+            for (size_t j = 0; j < k; j++) {
+                free(url[j]);
+            }
+            return false;
+        }
+    }
+    for (size_t k = 0; k < e->n; k++) {
+        free(e->url[k]);
+    }
+    memcpy(e->url, url, n * sizeof *url);
+    memcpy(e->st, st, n * sizeof *st);
+    e->n = n;
+    return true;
+}
+
+static void svc_hand(firc_tunrun_t *t, const firc_tunnel_t *tun, const svc_t *e)
+{
+    firc_err_t err = firc_tunsup_set_svc(t->sup, tun->id, (const char *const *)e->url, e->n);
+    if (err != FIRC_OK) {
+        firc_log_from(err == FIRC_ERR_NOMEM ? FIRC_LOG_WARN : FIRC_LOG_DEBUG, tun->device,
+                      "service URLs not handed over: %s", firc_err_str(err));
+    }
+}
+
+static void svc_rehand(firc_tunrun_t *t)
+{
+    for (size_t i = 0; i < t->n_svc; i++) {
+        const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, t->svc[i].device);
+        if (tun != NULL && !tun->desync) {
+            svc_hand(t, tun, &t->svc[i]);
+        }
+    }
+}
+
+void firc_tunrun_set_svc(firc_tunrun_t *t, const char *device, const char *const *urls, size_t n)
+{
+    const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, device);
+    svc_t *e = svc_find(t, device);
+    if (tun == NULL || tun->desync) {
+        if (e != NULL) {
+            svc_drop(t, e);
+        }
+        return;
+    }
+    if (e == NULL) {
+        svc_t *grown = realloc(t->svc, (t->n_svc + 1) * sizeof *grown);
+        if (grown == NULL) {
+            firc_log_from(FIRC_LOG_WARN, device, "out of memory, its service URLs are not checked");
+            return;
+        }
+        t->svc = grown;
+        e = &t->svc[t->n_svc++];
+        memset(e, 0, sizeof *e);
+        snprintf(e->device, sizeof e->device, "%s", device);
+    }
+    bool over = n > FIRC_TUN_SVC_MAX;
+    size_t k = over ? FIRC_TUN_SVC_MAX : n;
+    bool changed = svc_changed(e, urls, k);
+    if (changed && !svc_take(e, urls, k)) {
+        firc_log_from(FIRC_LOG_WARN, device, "out of memory, its service URLs stay as they were");
+        return;
+    }
+    if (over && (changed || !e->over)) {
+        firc_log_from(FIRC_LOG_WARN, device, "more than %d service URLs; only the first %d are checked",
+                      FIRC_TUN_SVC_MAX, FIRC_TUN_SVC_MAX);
+    }
+    e->over = over;
+    svc_hand(t, tun, e);
+}
+
+void firc_tunrun_set_svc_interval(firc_tunrun_t *t, int seconds)
+{
+    firc_tunsup_set_svc_interval(t->sup, seconds);
+}
+
+int firc_tunrun_svc_state(const firc_tunrun_t *t, const char *device, const char *url)
+{
+    const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, device);
+    if (tun == NULL) {
+        return -1;
+    }
+    if (tun->desync) {
+        return -2;
+    }
+    const svc_t *e = svc_find(t, device);
+    int k = svc_at(e, url);
+    if (k < 0 || !firc_tunsup_has_child(t->sup, tun->id)) {
+        return -1;
+    }
+    return e->st[k];
+}
+
+void firc_tunrun_on_svc(firc_tunrun_t *t, firc_tunrun_svc_fn cb, void *ud)
+{
+    t->svc_cb = cb;
+    t->svc_cb_ud = ud;
+}
+
+void firc_tunrun_set_svc_source(firc_tunrun_t *t, firc_tunrun_svc_src_fn fn, void *ud)
+{
+    t->svc_src = fn;
+    t->svc_src_ud = ud;
+}
+
+void firc_tunrun_svc_refresh(firc_tunrun_t *t)
+{
+    if (t->svc_src == NULL || t->stopped) {
+        return;
+    }
+    for (size_t i = 0; i < t->n_svc;) {
+        const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, t->svc[i].device);
+        if (tun == NULL || tun->desync) {
+            svc_drop(t, &t->svc[i]);
+        } else {
+            i++;
+        }
+    }
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (tun->desync) {
+            continue;
+        }
+        const char *urls[FIRC_TUN_SVC_MAX + 1];
+        size_t n = t->svc_src(t->svc_src_ud, tun->device, urls, FIRC_TUN_SVC_MAX + 1);
+        firc_tunrun_set_svc(t, tun->device, urls, n);
+    }
+}
+
+static void svc_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev)
+{
+    svc_t *e = svc_find(t, st->device);
+    int k = firc_check_url_ok(ev->svc_url) ? svc_at(e, ev->svc_url) : -1;
+    if (k < 0) {
+        firc_log_from(FIRC_LOG_DEBUG, st->device, "a result for a service URL it was not given is ignored");
+        return;
+    }
+    e->st[k] = ev->svc_ok ? 1 : 0;
+    if (t->svc_cb != NULL) {
+        t->svc_cb(t->svc_cb_ud, st->device, ev->svc_url, ev->svc_ok ? 1 : 0);
+    }
 }

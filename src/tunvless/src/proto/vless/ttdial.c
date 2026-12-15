@@ -11,6 +11,7 @@
 #include "sublink.h"
 #include "xconn.h"
 #include "client.h"
+#include "svcget.h"
 
 #define TT_TICK_MS 1000
 #define TT_WAIT_MS 10000
@@ -821,8 +822,9 @@ static int d_has_data(const void *sess) {
     return s->fin || (s->st == S_STREAM && s->s.x && xs_ready(&s->s));
 }
 
-static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
     (void)ctx;
+    (void)quic;
     struct tt_sess *s = sess;
     d_clear(s);
     s->udp = (uint8_t)(udp != 0);
@@ -1119,4 +1121,79 @@ int tt_probe_ping(const struct vless_node *n, int v6, int timeout_s, char *why, 
     if (rc) d_ck(NULL, rc, n);
     xconn_free(x);
     return rc;
+}
+
+struct tsvc {
+    struct xconn *x;
+    struct tt_sess s;
+    uint64_t end;
+};
+
+static long tsvc_rd(void *u, unsigned char *b, size_t cap) {
+    struct tsvc *t = u;
+    for (;;) {
+        size_t got = 0;
+        int rc = xs_read(&t->s.s, b, cap, &got);
+        if (got) return (long)got;
+        if (rc) return xs_failed(&t->s.s) ? -1 : 0;
+        uint64_t now = tr_mono_ms();
+        if (now >= t->end) return -2;
+        xs_wait(&t->s.s, t->end - now < 200 ? (int)(t->end - now) : 200);
+    }
+}
+
+static long tsvc_wr(void *u, const unsigned char *b, size_t n) {
+    struct tsvc *t = u;
+    if (tr_mono_ms() >= t->end) return -2;
+    return xs_send(&t->s.s, b, n, 0) ? -1 : (long)n;
+}
+
+static void tsvc_close(void *u) {
+    struct tsvc *t = u;
+    if (t->s.s.x) xs_close(&t->s.s);
+    xconn_free(t->x);
+    free(t);
+}
+
+static int tsvc_failed(void *u) {
+    const struct tsvc *t = u;
+    return t->x->state != XC_LIVE && t->x->rc != 0;
+}
+
+int tt_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
+                char *why, size_t why_n) {
+    struct tsvc *t = calloc(1, sizeof *t);
+    struct tr_node tn;
+    sl_tr_node(n, &tn);
+    if (!t || !(t->x = xconn_new_conf(&tn, -1, 0, &TT_H2))) {
+        free(t);
+        snprintf(why, why_n, "out of memory");
+        return -1;
+    }
+    t->end = probe_until(timeout_s);
+    int rc = xconn_dial(t->x, timeout_s > 0 ? timeout_s : 8);
+    if (!rc) {
+        t->s.port = port;
+        snprintf(t->s.host, sizeof t->s.host, "%s", host);
+        rc = stream_open(t->x, n, &t->s);
+    }
+    if (rc) {
+        snprintf(why, why_n, "%s", d_strerror(rc));
+        tsvc_close(t);
+        return -1;
+    }
+    while (!xs_status(&t->s.s) && !xs_failed(&t->s.s) && tr_mono_ms() < t->end) xs_wait(&t->s.s, 200);
+    int st = xs_status(&t->s.s);
+    if (st != 200) {
+        int ours = st && st != 407;
+        if (st) snprintf(why, why_n, "the node answered CONNECT with %d", st);
+        else snprintf(why, why_n, "%s", xs_failed(&t->s.s) ? "the node reset the CONNECT" : "no CONNECT answer in time");
+        tsvc_close(t);
+        return ours || (!st && !xs_failed(&t->s.s)) ? 1 : -1;
+    }
+    out->io = (struct tls13_io){ .rd = tsvc_rd, .wr = tsvc_wr, .u = t };
+    out->close = tsvc_close;
+    out->node_failed = tsvc_failed;
+    out->u = t;
+    return 0;
 }

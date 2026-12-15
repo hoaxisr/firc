@@ -1,5 +1,6 @@
 #include "firc/resolveroute.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +132,39 @@ static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r, 
     add_family(r, src, n, 4);
     if (in->v6_route) { add_family(r, src, n, 16); }
     if (have_own) { add_doh(r, &own, in, keep_only); }
+}
+
+size_t firc_resolve_drop_pool(firc_resolver_addr_t *arr, size_t n, const firc_fakeip_t *pool)
+{
+    if (pool == NULL) { return n; }
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (firc_fakeip_overlaps(pool, &arr[i].ip, (uint8_t)(arr[i].ip.len * 8u))) { continue; }
+        arr[kept++] = arr[i];
+    }
+    return kept;
+}
+
+bool firc_resolve_plain_for(const firc_group_t *g, const firc_resolver_addr_t *firmware, size_t n_firmware, char *out,
+                            size_t cap, uint16_t *port)
+{
+    if (!firc_group_is_dns(g) && !g->resolve.tunnel) { return false; }
+    firc_resolver_list_t own;
+    const firc_resolver_addr_t *src = firmware;
+    size_t n = n_firmware;
+    if (g->resolve.server != NULL && g->resolve.server[0] != '\0' &&
+        firc_resolver_list_parse(g->resolve.server, &own, NULL, 0) == FIRC_RESOLVER_LIST_OK) {
+        src = own.servers;
+        n = own.n;
+    }
+    for (size_t i = 0; src != NULL && i < n; i++) {
+        if (src[i].doh) { continue; }
+        int af = src[i].ip.len == 16 ? AF_INET6 : AF_INET;
+        if (inet_ntop(af, src[i].ip.b, out, (socklen_t)cap) == NULL) { return false; }
+        *port = src[i].port != 0 ? src[i].port : FIRC_RESOLVER_DEFAULT_PORT;
+        return true;
+    }
+    return false;
 }
 
 firc_err_t firc_resolve_table_build(const firc_resolve_input_t *in, size_t n, const firc_resolve_table_t *prev,

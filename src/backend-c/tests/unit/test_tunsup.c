@@ -6252,6 +6252,110 @@ TEST settle_hook_runs_once_after_a_burst(void)
     PASS();
 }
 
+static const char *const k_svc_one[] = {"https://one.test/", "https://two.test/gen"};
+
+TEST tunsup_svc_block_after_nodes(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_set_svc(r.s, "a", k_svc_one, 2));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "a"));
+    run_until_starts(&r, 2, 3000);
+    ASSERT(run_until_ready(&r, 2000));
+    static const char want[] = "vless://u@h:443#x\n\nsvc 300\nhttps://one.test/\nhttps://two.test/gen\n\n";
+    ASSERT(file_has_within(g_stdin, want, 4096, 2000));
+    char buf[512];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT_STR_EQ(want, buf);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST tunsup_svc_runtime_update(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_set_svc(r.s, "a", k_svc_one, 1));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_set_svc(r.s, "a", k_svc_one, 2));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_set_svc(r.s, "a", k_svc_one, 2));
+    firc_tunsup_set_svc_interval(r.s, 600);
+    firc_tunsup_set_svc_interval(r.s, 600);
+    firc_tunsup_set_svc_interval(r.s, 100000);
+    firc_tunsup_set_svc_interval(r.s, 10);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_set_svc(r.s, "a", NULL, 0));
+    firc_tunsup_set_svc_interval(r.s, 900);
+    static const char want[] = "vless://u@h:443#x\n\n"
+                               "svc 300\nhttps://one.test/\n\n"
+                               "svc 300\nhttps://one.test/\nhttps://two.test/gen\n\n"
+                               "svc 600\nhttps://one.test/\nhttps://two.test/gen\n\n"
+                               "svc 86400\nhttps://one.test/\nhttps://two.test/gen\n\n"
+                               "svc 300\nhttps://one.test/\nhttps://two.test/gen\n\n"
+                               "svc 300\n\n";
+    ASSERT(file_has_within(g_stdin, want, 4096, 2000));
+    run_ms(&r, 300);
+    char buf[1024];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT_STR_EQ(want, buf);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(1, count_starts(starts, "tunvless0"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST tunsup_svc_refuses_a_desync_tunnel_and_bad_sets(void)
+{
+    env_setup("desync");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "d", 1, NULL, 0);
+    t[0].desync = true;
+    tun_init(&t[1], "a", 0, links, 1);
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_set_svc(r.s, "d", k_svc_one, 2));
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_tunsup_set_svc(r.s, "zz", k_svc_one, 2));
+    const char *nl[] = {"https://a.test/\nsvc 1"};
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_set_svc(r.s, "a", nl, 1));
+    const char *empty[] = {""};
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_set_svc(r.s, "a", empty, 1));
+    const char *many[FIRC_TUN_SVC_MAX + 1];
+    for (size_t i = 0; i <= FIRC_TUN_SVC_MAX; i++) {
+        many[i] = "https://a.test/";
+    }
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunsup_set_svc(r.s, "a", many, FIRC_TUN_SVC_MAX + 1));
+    firc_tunsup_set_svc_interval(r.s, 600);
+    run_ms(&r, 300);
+    char buf[1024];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT(strstr(buf, "svc ") == NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -6431,5 +6535,8 @@ int main(int argc, char **argv)
     RUN_TEST(an_open_bypasses_the_gate_once);
     RUN_TEST(an_open_for_a_retired_slot_spawns_nothing_in_its_successor);
     RUN_TEST(a_deferred_open_drops_the_router_wait);
+    RUN_TEST(tunsup_svc_block_after_nodes);
+    RUN_TEST(tunsup_svc_runtime_update);
+    RUN_TEST(tunsup_svc_refuses_a_desync_tunnel_and_bad_sets);
     GREATEST_MAIN_END();
 }

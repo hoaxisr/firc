@@ -178,7 +178,9 @@ definitions:
           blocked again. app.check.url (live) is an http:// or https:// URL
           with a name or IPv4 host, at most 256 characters; it checks the
           interfaces of a list and, through each node, the nodes of a
-          tunnel, which restart when it changes.
+          tunnel, which restart when it changes. app.check.serviceInterval
+          (live, seconds, 300 to 86400, 300 by default) is how often a
+          group's check URL is asked.
         example:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53
@@ -188,6 +190,7 @@ definitions:
           app.check.wanUrl: ""
           app.check.interval: 30
           app.check.timeout: 5
+          app.check.serviceInterval: 300
           app.autolist.enabled: false
           app.autolist.group: ""
           app.autolist.mode: candidates
@@ -972,6 +975,10 @@ definitions:
       error:
         description: 'Why the last check failed; empty when it passed.'
         type: string
+      check:
+        description: 'The state of the group''s check URL through this entry; present only when the group has a check URL. opens -- the last GET answered below 400; blocked -- the last GET failed; unknown -- not asked yet; unchecked -- nothing asks it (the entry is a desync tunnel, not watched, or the group is off).'
+        enum: [opens, blocked, unknown, unchecked]
+        type: string
     type: object
   types.GroupList:
     description: 'A list a group takes rules from in addition to its own. The rules themselves are not here -- they are read a page at a time through GET /api/v1/groups/{groupID}/lists/{listID}/rules.'
@@ -1034,6 +1041,9 @@ definitions:
     type: object
   types.GroupReq:
     properties:
+      check:
+        description: 'An http:// or https:// URL with a name or IPv4 host, at most 256 characters, that tells whether the group''s service works through its interface. Absent on PUT keeps the current URL; null or "" means none; anything else is a 400 with field check.'
+        type: string
       icon:
         description: 'A name from the WebUI icon catalog, shown beside the group and never used for routing: 1 to 64 characters of A-Z, a-z, 0-9 and . _ + & ! -. Absent on PUT keeps the current icon; null or "" means none; anything else is a 400 with field icon.'
         type: string
@@ -1081,6 +1091,9 @@ definitions:
     type: object
   types.GroupRes:
     properties:
+      check:
+        description: 'The group''s check URL; absent when it has none.'
+        type: string
       icon:
         description: 'The group''s icon name; absent when it has none.'
         type: string
@@ -1115,7 +1128,7 @@ definitions:
         description: 'The interface the group routes through, or its interface list: 1 to 4 names in order of preference, none twice, blackhole, block and dns only alone. block routes nothing and answers the group''s names locally. dns routes nothing and answers them from the group''s own resolve.server (required; no subnet rules). A list of one is saved and answered as a string.'
         example: nwg0
       interfaces:
-        description: 'Only for a list of two or more: each entry and its check state, in list order.'
+        description: 'Only for a list of two or more, or a group with a check URL: each entry and its check state, in list order.'
         items:
           $ref: '#/definitions/types.GroupInterface'
         type: array

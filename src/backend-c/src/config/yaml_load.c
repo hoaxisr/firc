@@ -487,6 +487,7 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         GET_OR_FAIL(get_string(map_get(doc, cn, "wanUrl"), &c->check.wan_url, &err));
         GET_OR_FAIL(get_duration(map_get(doc, cn, "interval"), &c->check.interval, &err));
         GET_OR_FAIL(get_duration(map_get(doc, cn, "timeout"), &c->check.timeout, &err));
+        GET_OR_FAIL(get_duration(map_get(doc, cn, "serviceInterval"), &c->check.service_interval, &err));
     }
     node_t *al = map_get(doc, app, "autolist");
     if (al != NULL && !node_is_null(al)) {
@@ -872,6 +873,19 @@ static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
         free(g->icon);
         g->icon = NULL;
         err = FIRC_OK;
+    }
+
+    getter_res_t chk = get_string(map_get(doc, n, "check"), &g->check, &err);
+    if (chk == GET_ERR && err != FIRC_ERR_INVAL) {
+        return err;
+    }
+    if (g->check != NULL && g->check[0] == '\0') {
+        free(g->check);
+        g->check = NULL;
+    }
+    if (chk == GET_ERR || (g->check != NULL && !firc_check_url_ok(g->check))) {
+        FIRC_ERROR("config: group \"%s\": check is not an http(s) URL", g->name != NULL ? g->name : "");
+        return FIRC_ERR_INVAL;
     }
 
     node_t *rules = map_get(doc, n, "rules");

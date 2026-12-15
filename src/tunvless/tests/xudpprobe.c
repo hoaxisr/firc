@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
     if (ops->connect(&n, sess, 10) != 0) { printf("connect: failed\n"); return 3; }
-    if (ops->flow_open(&n, sess, &k, 1) != 0) { printf("flow_open: failed\n"); return 3; }
+    if (ops->flow_open(&n, sess, &k, 1, 0) != 0) { printf("flow_open: failed\n"); return 3; }
 
     if (getenv("BURST")) {
         unsigned char fr[4000];

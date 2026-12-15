@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include "ctlmap.h"
 #include "ctlnodes.h"
 #include "nodes.h"
+#include "svcurl.h"
 #include "transport.h"
 #include "vless.h"
 #include "vlink.h"
@@ -328,6 +330,44 @@ static int wake(FILE *in, char **line, size_t *cap) {
     return -1;
 }
 
+static int svc_interval(const char *s, int *out) {
+    char *e;
+    errno = 0;
+    long v = strtol(s, &e, 10);
+    if (errno || e == s || *e || v < 300 || v > 86400) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int svc_block(FILE *in, char **line, size_t *cap, const char *head) {
+    int interval = 0, bad = svc_interval(head, &interval);
+    char *urls[SVC_MAX + 1];
+    size_t n = 0, seen = 0;
+    int ended = 0;
+    ssize_t len;
+    while ((len = getline(line, cap, in)) > 0) {
+        while (len > 0 && ((*line)[len - 1] == '\n' || (*line)[len - 1] == '\r')) (*line)[--len] = 0;
+        if (len == 0) { ended = 1; break; }
+        seen++;
+        if ((size_t)len > PROBE_URL_MAX) { bad = 1; continue; }
+        if (n > SVC_MAX || bad) continue;
+        char *c = strdup(*line);
+        if (!c) { bad = 1; continue; }
+        urls[n++] = c;
+    }
+    int rc = 0;
+    if (!ended) {
+        fprintf(stderr, LOG_W "stdin closed in the middle of a svc command — it is dropped\n");
+        rc = -1;
+    } else if (bad) {
+        fprintf(stderr, LOG_W "svc block refused: the interval must be 300..86400 seconds, with %zu URL lines — old set kept\n", seen);
+    } else if (g_cn.h.svc && g_cn.h.svc(interval, (const char *const *)urls, n) != 0) {
+        fprintf(stderr, LOG_W "svc block refused (%zu URL lines) — old set kept\n", seen);
+    }
+    for (size_t i = 0; i < n; i++) free(urls[i]);
+    return rc;
+}
+
 static int token_ok(const char *t) {
     size_t n = strlen(t);
     if (n == 0 || n > 15) return 0;
@@ -356,6 +396,10 @@ void ctln_read(FILE *in) {
             r = ctlinb_read_cmd(in, &line, &cap);
         } else if (!strcmp(line, "wake")) {
             r = wake(in, &line, &cap);
+        } else if (g_cn.h.svc && (!strcmp(line, "svc") || !strncmp(line, "svc ", 4))) {
+            char head[16];
+            snprintf(head, sizeof head, "%s", line[3] ? line + 4 : "");
+            r = svc_block(in, &line, &cap, head);
         } else if (!strcmp(line, "close")) {
             r = ctlmap_read_close(in, &line, &cap);
         } else if (!strncmp(line, "epoch ", 6) && token_ok(line + 6)) {

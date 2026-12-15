@@ -586,6 +586,45 @@ describe("a list's url/interval, edited from the header or the dialog", () => {
 });
 
 describe("updateGroupFromDialog, the settings button on an existing group", () => {
+  it("a check URL reaches the PUT, and clearing it sends null", async () => {
+    const id = "5a5e0021";
+    const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup(id, true) as any;
+      seed(store, [group]);
+      const dialog = (check: string) => ({
+        name: group.name,
+        interface: group.interface,
+        devices: group.devices,
+        lists: [
+          { id: LID, url: group.lists[0].url, interval: group.lists[0].interval, viaGroup: false },
+        ],
+        resolve: { tunnel: true, server: "" },
+        check,
+      });
+
+      store.updateGroupFromDialog(0, dialog(""));
+      assert.strictEqual(store.canSave, false, "an empty URL on a group without one is no change");
+
+      store.updateGroupFromDialog(0, dialog("https://chatgpt.com/"));
+      assert.strictEqual(store.canSave, true);
+      await withWindowStub(() => store.saveChanges());
+      const set = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
+      assert.strictEqual((set!.body as any).groups[0].check, "https://chatgpt.com/");
+      assert.strictEqual(store.canSave, false);
+
+      store.updateGroupFromDialog(0, dialog(""));
+      assert.strictEqual(store.canSave, true);
+      await withWindowStub(() => store.saveChanges());
+      const cleared = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
+      assert.notStrictEqual(cleared, set);
+      assert.strictEqual((cleared!.body as any).groups[0].check, null);
+    } finally {
+      stub.restore();
+    }
+  });
+
   it("a viaGroup flip dirties the list, reaches the PUT, and is absent once off", async () => {
     const id = "5a5e0020";
     const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });

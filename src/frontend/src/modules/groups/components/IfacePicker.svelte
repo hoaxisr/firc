@@ -15,6 +15,7 @@
     moreText,
     type IfaceItem,
   } from "../../../data/iface-choices";
+  import { checkBadge } from "../check-url";
   import {
     backupNote,
     backupText,
@@ -137,9 +138,16 @@
   let shown = $derived(
     closed === "active" && !unsaved && list[0] !== DNS ? (live?.active ?? list[0]) : list[0],
   );
+  let shownBadge = $derived(
+    closed === "active" && !unsaved && !chain ? checkBadge(checkOf(shown), t) : null,
+  );
 
   function toggle(id: string) {
     value = ifaceValue(toggleEntry(list, id));
+  }
+
+  function checkOf(id: string) {
+    return live?.interfaces?.find((s) => s.name === id)?.check;
   }
 
   function stateOf(id: string) {
@@ -161,7 +169,18 @@
   {:else if option.value === DNS}
     <span class="iface-ring dns"></span>
   {:else}
-    <span class="iface-dot" data-state={stateOf(option.value)}></span>
+    {@const check = checkOf(option.value)}
+    <span
+      class="iface-dot"
+      data-state={stateOf(option.value)}
+      title={check === "opens" ? t("Opens through this interface") : undefined}
+    ></span>
+    {@const badge = checkBadge(check, t)}
+    {#if badge}
+      <span class="check-tag" data-tone={badge.tone} data-check title={badge.title}
+        >{badge.text}</span
+      >
+    {/if}
   {/if}
 {/snippet}
 
@@ -172,6 +191,14 @@
     >
   {:else}
     {options.find((o) => o.value === shown)?.label ?? shown}
+    {#if shownBadge}
+      <span
+        class="check-tag closed-tag"
+        data-tone={shownBadge.tone}
+        data-check
+        title={shownBadge.title || undefined}>{shownBadge.text}</span
+      >
+    {/if}
     {#if note}
       {@const text = backupText(note, t, clockMinutes)}
       <span class="iface-note">
@@ -201,7 +228,7 @@
   {shown}
   showSelectedDescription={!chain}
   {lead}
-  closed={chain || note ? closedValue : undefined}
+  closed={chain || note || shownBadge ? closedValue : undefined}
   footer={anyCircle ? footer : undefined}
   onOpenChange={(open: boolean) => {
     if (open) opened = null;
@@ -222,6 +249,24 @@
     border-radius: 50%;
     flex: none;
     background: #666;
+  }
+  .check-tag {
+    margin-right: 0.35rem;
+    padding: 0 0.3rem;
+    border-radius: 0.3rem;
+    font-size: 0.7rem;
+    line-height: 1.2;
+    flex: none;
+    color: var(--text-2);
+    background: var(--bg-light-extra);
+  }
+  .closed-tag {
+    margin: 0 0 0 0.35rem;
+    vertical-align: middle;
+  }
+  .check-tag[data-tone="red"] {
+    color: var(--red);
+    background: color-mix(in srgb, var(--red) 15%, transparent);
   }
   .iface-dot[data-state="alive"] {
     background: var(--green);

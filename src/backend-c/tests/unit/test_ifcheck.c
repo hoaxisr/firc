@@ -16,6 +16,7 @@
 #include "firc/loop.h"
 #include "firc/settings.h"
 #include "firc/sub_fetch.h"
+#include "firc/version.h"
 
 #define PORT 18110
 
@@ -39,6 +40,17 @@ static void h_moved(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_http_res_set_header(res, "Location", "/204");
     firc_http_res_write(res, 302, NULL, NULL, 0);
 }
+static void h_301(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    firc_http_res_set_header(res, "Location", "/204");
+    firc_http_res_write(res, 301, NULL, NULL, 0);
+}
+static void h_403(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)ud;
+    firc_http_res_write(res, 403, "text/plain", (const uint8_t *)"no", 2);
+}
 
 typedef struct {
     firc_loop_t *loop;
@@ -60,6 +72,8 @@ static bool start(harness_t *h) {
     firc_httpd_route(h->srv, "GET", "/204", h_204, NULL);
     firc_httpd_route(h->srv, "GET", "/200", h_200, NULL);
     firc_httpd_route(h->srv, "GET", "/moved", h_moved, NULL);
+    firc_httpd_route(h->srv, "GET", "/301", h_301, NULL);
+    firc_httpd_route(h->srv, "GET", "/403", h_403, NULL);
     if (firc_httpd_listen_tcp(h->srv, "127.0.0.1", PORT) != FIRC_OK) { return false; }
     h->silent = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(18111)};
@@ -107,15 +121,121 @@ TEST only_a_204_passes(void) {
     ASSERT(start(&h));
     long st = 0;
     char e[FIRC_IF_ERROR_MAX];
-    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0, 2, NULL, &st, e, sizeof(e)));
+    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT_EQ(204, st);
-    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/200"), NULL, 0, 2, NULL, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/200"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT_STR_EQ("answered 200, not 204", e);
     g_hits_204 = 0;
-    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/moved"), NULL, 0, 2, NULL, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/moved"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT_STR_EQm("a redirect is not followed", "answered 302, not 204", e);
     ASSERT_EQ_FMTm("the redirect's target was never asked", 0, g_hits_204, "%d");
     stop(&h);
+    PASS();
+}
+
+TEST lt400_passes_301_fails_403(void) {
+    harness_t h;
+    ASSERT(start(&h));
+    long st = 0;
+    char e[FIRC_IF_ERROR_MAX] = "x";
+    ASSERT(firc_ifcheck_once(url_at(PORT, "/301"), NULL, 0, 2, FIRC_IFCHECK_LT400, NULL, &st, e, sizeof(e)));
+    ASSERT_EQ(301, st);
+    ASSERT_STR_EQ("", e);
+    ASSERT_EQ_FMT(0, g_hits_204, "%d");
+    ASSERT(firc_ifcheck_once(url_at(PORT, "/200"), NULL, 0, 2, FIRC_IFCHECK_LT400, NULL, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/403"), NULL, 0, 2, FIRC_IFCHECK_LT400, NULL, &st, e, sizeof(e)));
+    ASSERT_EQ(403, st);
+    ASSERT_STR_EQ("answered 403", e);
+    ASSERT_FALSE(firc_ifcheck_once(url_at(PORT, "/301"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
+    ASSERT_STR_EQ("answered 301, not 204", e);
+    ASSERT_FALSE(firc_ifcheck_once(url_at(18112, "/204"), NULL, 0, 1, FIRC_IFCHECK_LT400, NULL, &st, e, sizeof(e)));
+    ASSERT(e[0] != '\0' && strstr(e, "answered") == NULL);
+    stop(&h);
+    PASS();
+}
+
+static char g_ua[128];
+static void h_ua(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)ud;
+    const char *v = firc_http_req_header(req, "User-Agent");
+    snprintf(g_ua, sizeof(g_ua), "%s", v != NULL ? v : "");
+    firc_http_res_write(res, 204, NULL, NULL, 0);
+}
+
+TEST a_service_check_says_it_is_a_browser(void) {
+    harness_t h;
+    ASSERT(start(&h));
+    firc_httpd_route(h.srv, "GET", "/ua", h_ua, NULL);
+    long st = 0;
+    char e[FIRC_IF_ERROR_MAX];
+    char svc[128], own[128];
+    g_ua[0] = '\0';
+    bool a = firc_ifcheck_once(url_at(PORT, "/ua"), NULL, 0, 2, FIRC_IFCHECK_LT400, NULL, &st, e, sizeof(e));
+    snprintf(svc, sizeof(svc), "%s", g_ua);
+    g_ua[0] = '\0';
+    bool b = firc_ifcheck_once(url_at(PORT, "/ua"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e));
+    snprintf(own, sizeof(own), "%s", g_ua);
+    stop(&h);
+    ASSERT(a && b);
+    ASSERT_STR_EQ("Mozilla/5.0", svc);
+    ASSERT_STR_EQ("firc/" FIRC_VERSION, own);
+    PASS();
+}
+
+typedef struct {
+    int fd;
+    int code;
+} endless_t;
+
+static void *endless_body(void *ud) {
+    endless_t *s = ud;
+    int c = accept(s->fd, NULL, NULL);
+    if (c < 0) { return NULL; }
+    char req[2048];
+    (void)recv(c, req, sizeof(req), 0);
+    char head[128];
+    int n = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\nContent-Length: 1000000\r\n\r\n", s->code);
+    char body[2048];
+    memset(body, 'x', sizeof(body));
+    if (send(c, head, (size_t)n, MSG_NOSIGNAL) == n) { (void)send(c, body, sizeof(body), MSG_NOSIGNAL); }
+    struct pollfd p = {.fd = c, .events = POLLIN};
+    (void)poll(&p, 1, 4000);
+    close(c);
+    return NULL;
+}
+
+static bool endless_check(int code, long *ms, long *st, char *e, size_t cap) {
+    endless_t s = {.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), .code = code};
+    int one = 1;
+    setsockopt(s.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(18113)};
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (bind(s.fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s.fd, 4) != 0) {
+        close(s.fd);
+        return false;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, endless_body, &s);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool ok = firc_ifcheck_once(url_at(18113, "/"), NULL, 0, 3, FIRC_IFCHECK_LT400, NULL, st, e, cap);
+    *ms = ms_since(&t0);
+    pthread_join(t, NULL);
+    close(s.fd);
+    return ok;
+}
+
+TEST a_service_check_reads_no_more_than_the_head_of_the_body(void) {
+    long ms = 0, st = 0;
+    char e[FIRC_IF_ERROR_MAX] = "x";
+    ASSERT(endless_check(200, &ms, &st, e, sizeof(e)));
+    ASSERT_EQ(200, st);
+    ASSERT_STR_EQ("", e);
+    ASSERT_LT(ms, 2000);
+    ASSERT_FALSE(endless_check(403, &ms, &st, e, sizeof(e)));
+    ASSERT_EQ(403, st);
+    ASSERT_STR_EQ("answered 403", e);
+    ASSERT_LT(ms, 2000);
     PASS();
 }
 
@@ -124,9 +244,9 @@ TEST a_timeout_and_a_refusal_fail_with_libcurls_words(void) {
     ASSERT(start(&h));
     long st = 0;
     char e[FIRC_IF_ERROR_MAX];
-    ASSERT_FALSE(firc_ifcheck_once(url_at(18111, "/204"), NULL, 0, 1, NULL, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(18111, "/204"), NULL, 0, 1, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT(strstr(e, "imed out") != NULL);
-    ASSERT_FALSE(firc_ifcheck_once(url_at(18112, "/204"), NULL, 0, 1, NULL, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(18112, "/204"), NULL, 0, 1, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT(e[0] != '\0' && strstr(e, "204") == NULL);
     stop(&h);
     PASS();
@@ -157,7 +277,7 @@ TEST a_raised_stop_ends_a_check_inside_curl(void) {
     char e[FIRC_IF_ERROR_MAX];
     struct timespec a;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    ASSERT_FALSE(firc_ifcheck_once(url_at(18111, "/204"), NULL, 0, 10, &flag, &st, e, sizeof(e)));
+    ASSERT_FALSE(firc_ifcheck_once(url_at(18111, "/204"), NULL, 0, 10, FIRC_IFCHECK_204, &flag, &st, e, sizeof(e)));
     long ms = ms_since(&a);
     pthread_join(t, NULL);
     ASSERT_LTm("a stop waits out no 10 s timeout", ms, 2500);
@@ -172,10 +292,10 @@ TEST the_mark_is_on_the_socket(void) {
     g_marks = 0;
     long st = 0;
     char e[FIRC_IF_ERROR_MAX];
-    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0x30000, 2, NULL, &st, e, sizeof(e)));
+    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0x30000, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT_EQ_FMT(0x30000u, g_mark_seen, "%x");
     ASSERT_EQ(1, g_marks);
-    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0, 2, NULL, &st, e, sizeof(e)));
+    ASSERT(firc_ifcheck_once(url_at(PORT, "/204"), NULL, 0, 2, FIRC_IFCHECK_204, NULL, &st, e, sizeof(e)));
     ASSERT_EQ_FMTm("the control is unmarked", 1, g_marks, "%d");
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     stop(&h);
@@ -198,7 +318,11 @@ TEST a_round_tries_the_control_once_and_only_for_failures(void) {
     firc_sub_fetch_set_setsockopt_for_test(break_marked);
     firc_ifcheck_settings_t s = {.timeout_s = 2};
     snprintf(s.url, sizeof(s.url), "%s", url_at(PORT, "/204"));
-    firc_ifcheck_job_t jobs[3] = {{"up0", 0x10000, 4}, {"up1", 0x20000, 5}, {"up2", 0, 6}};
+    firc_ifcheck_job_t jobs[3] = {
+        {.iface = "up0", .mark = 0x10000, .gen = 4},
+        {.iface = "up1", .mark = 0x20000, .gen = 5},
+        {.iface = "up2", .mark = 0, .gen = 6}
+    };
     firc_ifcheck_result_t out[3];
     firc_ifcheck_round(&s, jobs, 3, NULL, NULL, out);
     ASSERT_FALSE(out[0].passed);
@@ -225,7 +349,10 @@ TEST a_refused_mark_guards_the_round(void) {
     g_refuse_marks = true;
     firc_ifcheck_settings_t s = {.timeout_s = 2};
     snprintf(s.url, sizeof(s.url), "%s", url_at(PORT, "/204"));
-    firc_ifcheck_job_t jobs[2] = {{"up0", 0x10000, 1}, {"up1", 0x20000, 2}};
+    firc_ifcheck_job_t jobs[2] = {
+        {.iface = "up0", .mark = 0x10000, .gen = 1},
+        {.iface = "up1", .mark = 0x20000, .gen = 2}
+    };
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, NULL, NULL, out);
     ASSERT(out[0].control_failed && out[1].control_failed);
@@ -243,7 +370,12 @@ TEST a_slow_entry_does_not_delay_the_others(void) {
     ASSERT(start(&h));
     firc_ifcheck_settings_t s = {.timeout_s = 2};
     snprintf(s.url, sizeof(s.url), "%s", url_at(18111, "/204"));
-    firc_ifcheck_job_t jobs[4] = {{"up0", 0, 1}, {"up1", 0, 2}, {"up2", 0, 3}, {"up3", 0, 4}};
+    firc_ifcheck_job_t jobs[4] = {
+        {.iface = "up0", .mark = 0, .gen = 1},
+        {.iface = "up1", .mark = 0, .gen = 2},
+        {.iface = "up2", .mark = 0, .gen = 3},
+        {.iface = "up3", .mark = 0, .gen = 4}
+    };
     firc_ifcheck_result_t out[4];
     struct timespec a;
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -257,7 +389,7 @@ TEST a_slow_entry_does_not_delay_the_others(void) {
 TEST a_round_whose_control_fails_marks_every_failure_guarded(void) {
     firc_ifcheck_settings_t s = {.timeout_s = 1};
     snprintf(s.url, sizeof(s.url), "%s", url_at(18112, "/204"));
-    firc_ifcheck_job_t jobs[2] = {{"up0", 0, 1}, {"up1", 0, 2}};
+    firc_ifcheck_job_t jobs[2] = {{.iface = "up0", .mark = 0, .gen = 1}, {.iface = "up1", .mark = 0, .gen = 2}};
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, NULL, NULL, out);
     ASSERT(out[0].control_failed && out[1].control_failed);
@@ -269,7 +401,7 @@ TEST a_round_whose_control_fails_marks_every_failure_guarded(void) {
 TEST a_round_whose_host_does_not_resolve_is_guarded(void) {
     firc_ifcheck_settings_t s = {.timeout_s = 1, .upstream = "127.0.0.1", .upstream_port = 15398};
     snprintf(s.url, sizeof(s.url), "http://nowhere.test:%d/204", PORT);
-    firc_ifcheck_job_t jobs[1] = {{"up0", 0x10000, 1}};
+    firc_ifcheck_job_t jobs[1] = {{.iface = "up0", .mark = 0x10000, .gen = 1}};
     firc_ifcheck_result_t out[1];
     firc_ifcheck_round(&s, jobs, 1, NULL, NULL, out);
     ASSERT(out[0].control_failed);
@@ -305,7 +437,7 @@ TEST each_job_checks_its_own_url(void) {
     harness_t h;
     ASSERT(start(&h));
     firc_ifcheck_settings_t s = two_urls("http://127.0.0.1:18110/200", "http://127.0.0.1:18110/204");
-    firc_ifcheck_job_t jobs[2] = {{"eth3", 0, 1}, {"nwg0", 0, 2}};
+    firc_ifcheck_job_t jobs[2] = {{.iface = "eth3", .mark = 0, .gen = 1}, {.iface = "nwg0", .mark = 0, .gen = 2}};
     bool wan[2] = {true, false};
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, wan, NULL, out);
@@ -324,7 +456,7 @@ TEST a_wan_control_lets_a_tunnel_failure_count(void) {
     harness_t h;
     ASSERT(start(&h));
     firc_ifcheck_settings_t s = two_urls("http://127.0.0.1:18110/200", "http://127.0.0.1:18110/204");
-    firc_ifcheck_job_t jobs[1] = {{"nwg0", 0, 1}};
+    firc_ifcheck_job_t jobs[1] = {{.iface = "nwg0", .mark = 0, .gen = 1}};
     bool wan[1] = {false};
     firc_ifcheck_result_t out[1];
     firc_ifcheck_round(&s, jobs, 1, wan, NULL, out);
@@ -342,7 +474,10 @@ TEST a_failing_wan_control_guards_the_round(void) {
     ASSERT(start(&h));
     firc_sub_fetch_set_setsockopt_for_test(break_marked);
     firc_ifcheck_settings_t s = two_urls("http://127.0.0.1:18110/204", "http://127.0.0.1:18110/200");
-    firc_ifcheck_job_t jobs[2] = {{"nwg0", 0x10000, 1}, {"nwg1", 0x20000, 2}};
+    firc_ifcheck_job_t jobs[2] = {
+        {.iface = "nwg0", .mark = 0x10000, .gen = 1},
+        {.iface = "nwg1", .mark = 0x20000, .gen = 2}
+    };
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, NULL, NULL, out);
     ASSERT(out[0].control_ran && out[1].control_ran);
@@ -360,7 +495,7 @@ TEST an_unresolvable_wan_host_guards_every_failure(void) {
     harness_t h;
     ASSERT(start(&h));
     firc_ifcheck_settings_t s = two_urls("http://127.0.0.1:18110/200", "http://nonexistent.invalid:18110/204");
-    firc_ifcheck_job_t jobs[2] = {{"eth3", 0, 1}, {"nwg0", 0, 2}};
+    firc_ifcheck_job_t jobs[2] = {{.iface = "eth3", .mark = 0, .gen = 1}, {.iface = "nwg0", .mark = 0, .gen = 2}};
     bool wan[2] = {true, false};
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, wan, NULL, out);
@@ -380,7 +515,7 @@ TEST an_unresolvable_check_host_guards_only_its_jobs(void) {
     harness_t h;
     ASSERT(start(&h));
     firc_ifcheck_settings_t s = two_urls("http://nowhere.invalid:18110/204", "http://127.0.0.1:18110/204");
-    firc_ifcheck_job_t jobs[2] = {{"eth3", 0, 1}, {"nwg0", 0, 2}};
+    firc_ifcheck_job_t jobs[2] = {{.iface = "eth3", .mark = 0, .gen = 1}, {.iface = "nwg0", .mark = 0, .gen = 2}};
     bool wan[2] = {true, false};
     firc_ifcheck_result_t out[2];
     firc_ifcheck_round(&s, jobs, 2, wan, NULL, out);
@@ -490,7 +625,7 @@ TEST resolve_asks_the_upstream_for_an_a_record(void) {
 static int queries_for(stub_t *dns, const char *url, const char *wan_url) {
     firc_ifcheck_settings_t s = two_urls(url, wan_url);
     s.upstream_port = 15401;
-    firc_ifcheck_job_t jobs[1] = {{"nwg0", 0, 1}};
+    firc_ifcheck_job_t jobs[1] = {{.iface = "nwg0", .mark = 0, .gen = 1}};
     firc_ifcheck_result_t out[1];
     atomic_store(&dns->queries, 0);
     firc_ifcheck_round(&s, jobs, 1, NULL, NULL, out);
@@ -508,6 +643,42 @@ TEST a_round_resolves_each_host_once(void) {
     ASSERT_EQ(1, queries_for(&dns, "http://a.test:18110/200", ""));
     ASSERT_EQ_FMTm("every control reached its server", 2, g_hits_204, "%d");
     stub_stop(&dns);
+    stop(&h);
+    PASS();
+}
+
+TEST service_job_uses_given_resolver(void) {
+    harness_t h;
+    ASSERT(start(&h));
+    stub_t up, own;
+    ASSERT(stub_start(&up, 15401, true, 0));
+    ASSERT(stub_start(&own, 15402, true, 0));
+    firc_ifcheck_settings_t s = two_urls("http://127.0.0.1:18110/204", "");
+    s.upstream_port = 15401;
+    firc_ifcheck_job_t jobs[2] = {
+        {.iface = "nwg0",
+         .mark = 0,
+         .gen = 1,
+         .url = "http://svc.test:18110/200",
+         .resolver = "127.0.0.1",
+         .resolver_port = 15402},
+        {.iface = "nwg1", .mark = 0, .gen = 2, .url = "http://other.test:18110/403"}
+    };
+    firc_ifcheck_result_t out[2];
+    firc_ifcheck_round(&s, jobs, 2, NULL, NULL, out);
+    ASSERT(out[0].passed);
+    ASSERT_STR_EQ("http://svc.test:18110/200", out[0].url);
+    ASSERT_STR_EQ("nwg0", out[0].iface);
+    ASSERT_FALSE(out[1].passed);
+    ASSERT_STR_EQ("answered 403", out[1].error);
+    ASSERT(out[1].control_ran);
+    ASSERT_FALSE(out[1].control_failed);
+    ASSERT_EQ_FMTm("the given resolver asked for svc.test", 1, atomic_load(&own.queries), "%d");
+    ASSERT_EQ_FMTm("the upstream asked for other.test only", 1, atomic_load(&up.queries), "%d");
+    ASSERT_EQ_FMT(1, g_hits_200, "%d");
+    ASSERT_EQ_FMTm("the control asked the check URL", 1, g_hits_204, "%d");
+    stub_stop(&own);
+    stub_stop(&up);
     stop(&h);
     PASS();
 }
@@ -591,6 +762,12 @@ static bool got_rounds(got_t *g, int want) {
     return ok;
 }
 
+static firc_err_t queue_iface(firc_ifcheck_t *c, const char *iface, uint32_t mark, uint32_t gen) {
+    firc_ifcheck_job_t j = {.mark = mark, .gen = gen};
+    snprintf(j.iface, sizeof(j.iface), "%s", iface);
+    return firc_ifcheck_queue(c, &j);
+}
+
 static void owner_setup(firc_loop_t *loop, void *ud) {
     owner_t *o = ud;
     o->c = firc_ifcheck_new(loop, done, o->got);
@@ -599,7 +776,7 @@ static void owner_setup(firc_loop_t *loop, void *ud) {
         firc_ifcheck_settings_t s = {.timeout_s = 2};
         snprintf(s.url, sizeof(s.url), "http://127.0.0.1:%d/204", PORT);
         firc_ifcheck_configure(o->c, &s);
-        o->err = firc_ifcheck_queue(o->c, "up0", 0, 7);
+        o->err = queue_iface(o->c, "up0", 0, 7);
     }
     got_signal(o->got, &o->ready);
 }
@@ -607,7 +784,7 @@ static void owner_setup(firc_loop_t *loop, void *ud) {
 static void owner_teardown(firc_loop_t *loop, void *ud) {
     (void)loop;
     owner_t *o = ud;
-    (void)firc_ifcheck_queue(o->c, "up1", 0, 8);
+    (void)queue_iface(o->c, "up1", 0, 8);
     firc_ifcheck_free(o->c);
     got_signal(o->got, &o->freed);
 }
@@ -716,7 +893,7 @@ typedef struct {
 
 static void queue_slice(const rounds_t *o) {
     for (size_t i = o->now.at; i < o->now.at + o->now.n; i++) {
-        (void)firc_ifcheck_queue(o->c, g_names[i], 0, (unsigned)i + 1);
+        (void)queue_iface(o->c, g_names[i], 0, (unsigned)i + 1);
     }
 }
 
@@ -945,8 +1122,8 @@ TEST a_full_queue_refuses_the_seventeenth_job(void) {
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
     firc_ifcheck_t *c = firc_ifcheck_new(loop, done, &got);
     ASSERT(c != NULL);
-    for (int i = 0; i < FIRC_IFCHECK_BATCH; i++) { ASSERT_EQ(FIRC_OK, firc_ifcheck_queue(c, "up0", 0, 1)); }
-    ASSERT_EQ(FIRC_ERR_LIMIT, firc_ifcheck_queue(c, "up0", 0, 1));
+    for (int i = 0; i < FIRC_IFCHECK_BATCH; i++) { ASSERT_EQ(FIRC_OK, queue_iface(c, "up0", 0, 1)); }
+    ASSERT_EQ(FIRC_ERR_LIMIT, queue_iface(c, "up0", 0, 1));
     firc_ifcheck_free(c);
     firc_loop_destroy(loop);
     PASS();
@@ -962,7 +1139,7 @@ TEST a_batch_still_queued_at_loop_destroy_is_dropped_without_a_leak(void) {
     snprintf(s.url, sizeof(s.url), "%s", url_at(18112, "/204"));
     firc_ifcheck_configure(c, &s);
     ASSERT_EQ(FIRC_OK, firc_ifcheck_start(c));
-    ASSERT_EQ(FIRC_OK, firc_ifcheck_queue(c, "up0", 0, 1));
+    ASSERT_EQ(FIRC_OK, queue_iface(c, "up0", 0, 1));
     struct timespec ts = {0, 300 * 1000000L};
     nanosleep(&ts, NULL);
     firc_ifcheck_free(c);
@@ -977,6 +1154,9 @@ int main(int argc, char **argv) {
     firc_sub_fetch_global_init();
     GREATEST_MAIN_BEGIN();
     RUN_TEST(only_a_204_passes);
+    RUN_TEST(lt400_passes_301_fails_403);
+    RUN_TEST(a_service_check_says_it_is_a_browser);
+    RUN_TEST(a_service_check_reads_no_more_than_the_head_of_the_body);
     RUN_TEST(a_timeout_and_a_refusal_fail_with_libcurls_words);
     RUN_TEST(a_raised_stop_ends_a_check_inside_curl);
     RUN_TEST(the_mark_is_on_the_socket);
@@ -994,6 +1174,7 @@ int main(int argc, char **argv) {
     RUN_TEST(resolve_asks_the_upstream_for_an_a_record);
     RUN_TEST(resolve_asks_again_while_the_upstream_stays_silent);
     RUN_TEST(a_round_resolves_each_host_once);
+    RUN_TEST(service_job_uses_given_resolver);
     RUN_TEST(the_settings_check_and_the_fetch_agree_on_every_url);
     RUN_TEST(the_thread_posts_a_round_to_the_loop);
     RUN_TEST(an_empty_wan_url_changes_nothing);

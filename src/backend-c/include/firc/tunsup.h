@@ -91,6 +91,9 @@ void firc_tunsup_set_tcp_pool(firc_tunsup_t *s, const uint8_t base[4], uint8_t l
 
 void firc_tunsup_set_check_url(firc_tunsup_t *s, const char *url);
 
+firc_err_t firc_tunsup_set_svc(firc_tunsup_t *s, const char *id, const char *const *urls, size_t n);
+void firc_tunsup_set_svc_interval(firc_tunsup_t *s, int seconds);
+
 typedef enum {
     FIRC_TUN_CMD_MAP,
     FIRC_TUN_CMD_CLOSE,

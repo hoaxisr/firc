@@ -152,6 +152,13 @@ void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
+void ctl_emit_svc(const char *url, int ok) {
+    char a[1600], l[1700];
+    if (!ctl_json_str(a, sizeof a, url)) return;
+    int n = snprintf(l, sizeof l, "{\"type\":\"svc\",\"url\":%s,\"ok\":%s}\n", a, ok ? "true" : "false");
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
 void ctl_emit_active(const char *const *names, const int *index, const int *v6, size_t cnt) {
     char l[1024], v[300], ix[192];
     if (cnt > 8) cnt = 8;

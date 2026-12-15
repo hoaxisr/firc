@@ -21,6 +21,8 @@ const char *pool_by_name(int by);
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
 #define POOL_KINDS 3
 
+struct svc_url;
+
 struct pool_proto {
     const struct dialer_ops *ops;
     const struct dialer_ops *alt[POOL_KINDS - 1];
@@ -29,6 +31,7 @@ struct pool_proto {
     int (*probe)(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
     int (*probe6)(const void *node, int timeout_s, char *why, size_t why_n);
     int (*reach)(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
+    int (*svc)(const void *node, const struct svc_url *u, int timeout_s, int *status, char *why, size_t why_n);
     const char *(*name)(const void *node);
 };
 
@@ -65,9 +68,11 @@ size_t pool_order(const int *sel, size_t n, int *out, size_t k);
 
 void pool_note(int c, int ok);
 
-int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, const char *host);
+int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, int quic, const char *host);
 
 int pool_ref_stale(const struct xc_ref *r);
+
+int pool_svc_changed(int interval_s);
 
 int pool_reach_some(const struct pool_proto *p, const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
 

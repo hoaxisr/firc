@@ -168,6 +168,7 @@ export type GroupDialogPayload = {
   lists?: { id?: string; url: string; interval: number; viaGroup?: boolean }[];
   resolve: GroupResolve;
   cloudflare: boolean;
+  check?: string;
   position?: "start" | "end";
 };
 
@@ -1415,7 +1416,7 @@ export class GroupsStore {
         };
       } else {
         answer = await fetcher.put<{ groups?: any[] }>(`/groups${save(edits.length === 0)}`, {
-          groups: bodyGroups.map((g) => ({ ...g, icon: g.icon ?? null })),
+          groups: bodyGroups.map((g) => ({ ...g, icon: g.icon ?? null, check: g.check ?? null })),
         });
         landed++;
       }
@@ -2010,6 +2011,7 @@ export class GroupsStore {
       devices: payload.devices,
       resolve: { ...payload.resolve },
       cloudflare: payload.cloudflare,
+      ...(payload.check ? { check: payload.check } : {}),
       rules: [],
       lists: [],
     };
@@ -2090,6 +2092,11 @@ export class GroupsStore {
     }
     if (group.cloudflare !== payload.cloudflare) {
       group.cloudflare = payload.cloudflare;
+      changed = true;
+    }
+    if ((group.check ?? "") !== (payload.check ?? "")) {
+      if (payload.check) group.check = payload.check;
+      else delete group.check;
       changed = true;
     }
 

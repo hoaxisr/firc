@@ -2780,8 +2780,9 @@ static firc_err_t stub_move_up(void *ud, firc_id_t id) {
     g_move_up_calls++;
     return g_move_up_answer;
 }
-static bool stub_view(void *ud, const char *name, firc_if_view_t *out) {
+static bool stub_view(void *ud, const char *name, const char *url, firc_if_view_t *out) {
     (void)ud;
+    (void)url;
     if (strcmp(name, "nwg4") == 0) {
         out->state = FIRC_IF_ALIVE;
         out->since_unix = 7;
@@ -2897,6 +2898,83 @@ static int move_up_status(const char *id, char *error, size_t cap) {
     snprintf(error, cap, "%s", e != NULL ? e : "");
     cJSON_Delete(out);
     return status;
+}
+
+static const char *g_view_url;
+static bool check_view(void *ud, const char *name, const char *url, firc_if_view_t *out) {
+    (void)ud;
+    g_view_url = url;
+    memset(out, 0, sizeof(*out));
+    out->state = FIRC_IF_ALIVE;
+    if (strcmp(name, "nwg1") == 0) { out->check = 1; return true; }
+    if (strcmp(name, "nwg2") == 0) { out->check = 0; return true; }
+    if (strcmp(name, "nwg3") == 0) { out->check = -1; return true; }
+    out->check = -2;
+    return true;
+}
+
+TEST group_json_entry_check_states(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_app_ifaces_t hooks = {.view = check_view, .move_up = stub_move_up};
+    firc_app_set_ifaces(h->app, &hooks);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":[\"nwg1\",\"nwg2\",\"nwg3\",\"nwg4\"],"
+                              "\"check\":\"https://chatgpt.com/\"}", &out));
+    ASSERT_STR_EQ("https://chatgpt.com/", g_view_url);
+    cJSON *ifs = cJSON_GetObjectItemCaseSensitive(out, "interfaces");
+    ASSERT_EQ(4, cJSON_GetArraySize(ifs));
+    ASSERT_STR_EQ("opens", jstr(cJSON_GetArrayItem(ifs, 0), "check"));
+    ASSERT_STR_EQ("blocked", jstr(cJSON_GetArrayItem(ifs, 1), "check"));
+    ASSERT_STR_EQ("unknown", jstr(cJSON_GetArrayItem(ifs, 2), "check"));
+    ASSERT_STR_EQ("unchecked", jstr(cJSON_GetArrayItem(ifs, 3), "check"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"p\",\"interface\":[\"nwg1\",\"nwg2\"]}", &out));
+    ifs = cJSON_GetObjectItemCaseSensitive(out, "interfaces");
+    ASSERT_EQ(2, cJSON_GetArraySize(ifs));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(ifs, 0), "check") == NULL);
+    ASSERT(g_view_url == NULL);
+    cJSON_Delete(out);
+    firc_app_set_ifaces(h->app, NULL);
+    harness_stop(h);
+    PASS();
+}
+
+TEST group_json_single_entry_with_check_has_interfaces(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_app_ifaces_t hooks = {.view = check_view, .move_up = stub_move_up};
+    firc_app_set_ifaces(h->app, &hooks);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"nwg2\",\"check\":\"https://chatgpt.com/\"}", &out));
+    cJSON *ifs = cJSON_GetObjectItemCaseSensitive(out, "interfaces");
+    ASSERT_EQ(1, cJSON_GetArraySize(ifs));
+    ASSERT_STR_EQ("nwg2", jstr(cJSON_GetArrayItem(ifs, 0), "name"));
+    ASSERT_STR_EQ("blocked", jstr(cJSON_GetArrayItem(ifs, 0), "check"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"name\":\"h\",\"interface\":\"nwg2\"}", &out));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(out, "interfaces") == NULL);
+    cJSON_Delete(out);
+    firc_app_set_ifaces(h->app, NULL);
+    harness_stop(h);
+    PASS();
+}
+
+TEST group_json_check_without_watcher_is_unchecked(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"nwg2\",\"check\":\"https://chatgpt.com/\"}", &out));
+    cJSON *ifs = cJSON_GetObjectItemCaseSensitive(out, "interfaces");
+    ASSERT_EQ(1, cJSON_GetArraySize(ifs));
+    ASSERT_STR_EQ("unchecked", jstr(cJSON_GetArrayItem(ifs, 0), "check"));
+    ASSERT_STR_EQ("unknown", jstr(cJSON_GetArrayItem(ifs, 0), "state"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
 }
 
 TEST move_up_asks_the_watcher_for_the_group_and_names_each_refusal(void) {
@@ -3346,6 +3424,60 @@ TEST a_groups_icon_is_stored_kept_and_cleared_by_the_api(void) {
     PASS();
 }
 
+TEST put_group_check_invalid(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"nwg0\",\"check\":\"https://chatgpt.com/\"}", &out));
+    ASSERT_STR_EQ("https://chatgpt.com/", jstr(out, "check"));
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/groups/%s", jstr(out, "id"));
+    cJSON_Delete(out);
+    static const char *const bad[] = {"\"ftp://x\"", "\"nope\"", "5", "true", "[\"https://a.test/\"]"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char body[192];
+        snprintf(body, sizeof(body), "{\"name\":\"g\",\"interface\":\"nwg0\",\"check\":%s}", bad[i]);
+        ASSERT_EQm(bad[i], 400, do_request("PUT", path, body, &out));
+        ASSERT_STR_EQm(bad[i], "check", jstr(out, "field"));
+        ASSERT_STR_EQm(bad[i], "check is not an http(s) URL", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_STR_EQ("https://chatgpt.com/", jstr(out, "check"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST put_group_check_absent_keeps(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"nwg0\",\"check\":\"https://chatgpt.com/\"}", &out));
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/groups/%s", jstr(out, "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g2\",\"interface\":\"nwg0\"}", &out));
+    ASSERT_STR_EQ("https://chatgpt.com/", jstr(out, "check"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g2\",\"interface\":\"nwg0\",\"check\":\"\"}", &out));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(out, "check") == NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g2\",\"interface\":\"nwg0\",\"check\":\"https://chatgpt.com/\"}", &out));
+    ASSERT_STR_EQ("https://chatgpt.com/", jstr(out, "check"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"g2\",\"interface\":\"nwg0\",\"check\":null}", &out));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(out, "check") == NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(out, "check") == NULL);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST the_icon_route_sets_and_clears_it_without_touching_the_kernel(void) {
     harness_t *h = harness_start_with_kernels(true);
     ASSERT(h != NULL);
@@ -3453,10 +3585,15 @@ int main(int argc, char **argv) {
     RUN_TEST(cloudflare_of_the_wrong_type_is_a_400);
     RUN_TEST(cloudflare_on_a_block_group_is_a_400_naming_block);
     RUN_TEST(a_groups_icon_is_stored_kept_and_cleared_by_the_api);
+    RUN_TEST(put_group_check_invalid);
+    RUN_TEST(put_group_check_absent_keeps);
     RUN_TEST(the_icon_route_sets_and_clears_it_without_touching_the_kernel);
     RUN_TEST(the_icon_route_saves_when_asked);
     RUN_TEST(the_api_refuses_a_bad_block_answer_and_block_in_a_list);
     RUN_TEST(a_list_group_answers_its_active_entry_and_entry_states);
+    RUN_TEST(group_json_entry_check_states);
+    RUN_TEST(group_json_single_entry_with_check_has_interfaces);
+    RUN_TEST(group_json_check_without_watcher_is_unchecked);
     RUN_TEST(a_group_answers_its_mark_and_a_disabled_one_none);
     RUN_TEST(a_group_moved_to_its_second_entry_answers_it_as_active);
     RUN_TEST(move_up_asks_the_watcher_for_the_group_and_names_each_refusal);

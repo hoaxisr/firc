@@ -156,7 +156,8 @@ static int vl_set_host(void *sess, const char *host) {
     return 0;
 }
 
-static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
+    (void)quic;
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     s->header_sent = 0;

@@ -18,6 +18,7 @@
 #define FIRC_IFWATCH_LOST_MS 120000
 #define FIRC_IFWATCH_MOVE_ERROR_MS 60000
 #define FIRC_IFWATCH_TUNNEL_START_MS 30000
+#define FIRC_IFWATCH_MAX_SVCS 64
 
 typedef struct firc_ifwatch_deps {
     firc_loop_t *loop;
@@ -30,7 +31,9 @@ typedef struct firc_ifwatch_deps {
     bool (*tunnel_known)(void *ud, const char *dev);
     bool (*tunnel_down)(void *ud, const char *dev);
     bool (*tunnel_starting)(void *ud, const char *dev, int64_t *since_ms);
-    firc_err_t (*queue)(void *ud, const char *name, uint32_t mark, uint32_t gen);
+    firc_err_t (*queue)(void *ud, const firc_ifcheck_job_t *job);
+    int (*svc_state)(void *ud, const char *dev, const char *url);
+    bool (*resolver)(void *ud, const firc_group_t *g, const char *iface, char *out, size_t cap, uint16_t *port);
     void *ud;
     int64_t (*now_ms)(void);
 } firc_ifwatch_deps_t;
@@ -62,14 +65,16 @@ void firc_ifwatch_link(firc_ifwatch_t *w, const char *name, bool up);
  * per interval; an unknown name is left alone. */
 void firc_ifwatch_nudge(firc_ifwatch_t *w, const char *name);
 
+void firc_ifwatch_svc(firc_ifwatch_t *w, const char *device, const char *url, bool ok);
+
 /* Reads the links again (NULL: every one) and writes their check routes again. */
 void firc_ifwatch_refresh(firc_ifwatch_t *w, const char *name);
 
 /* Where a group being enabled starts; remembered as its active entry. */
 firc_ifchoice_t firc_ifwatch_pick(firc_ifwatch_t *w, const firc_group_t *g);
 
-/* False when name is in no list of two or more. */
-bool firc_ifwatch_view(firc_ifwatch_t *w, const char *name, firc_if_view_t *out);
+/* False when name is in no list of two or more and has no check of url. */
+bool firc_ifwatch_view(firc_ifwatch_t *w, const char *name, const char *url, firc_if_view_t *out);
 
 /* The button: NOENT unknown group, STATE first entry not alive, AGAIN the group is not routed (the entry is kept
  * for its next enable), or the move's own error. */

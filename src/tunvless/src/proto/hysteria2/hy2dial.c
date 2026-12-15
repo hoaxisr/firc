@@ -964,8 +964,9 @@ static int d_has_data(const void *sess) {
     return s->bytes || (s->how && !s->said && !(s->how == E_FIN && s->pre));
 }
 
-static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
     (void)ctx;
+    (void)quic;
     struct hy2_sess *s = sess;
     d_clear(s);
     s->st = S_OPEN;

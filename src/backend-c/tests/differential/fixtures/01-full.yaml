@@ -32,6 +32,8 @@ app:
     - br1
   update:
     check: true
+  check:
+    serviceInterval: 10m
 groups:
   - id: d663876a
     name: Example

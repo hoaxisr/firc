@@ -13,6 +13,8 @@
 #define FIRC_DSY_VIA_NONE 0
 #define FIRC_DSY_VIA_DESYNC 1
 #define FIRC_DSY_VIA_FALLBACK 2
+#define FIRC_TUN_SVC_URL_MAX 256
+#define FIRC_TUN_SVC_MAX 16
 
 typedef struct {
     char buf[FIRC_TUN_LINE_MAX];
@@ -47,6 +49,7 @@ typedef enum {
     FIRC_TEV_DSY,
     FIRC_TEV_CHECK,
     FIRC_TEV_REFUSED,
+    FIRC_TEV_SVC,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -94,6 +97,8 @@ typedef struct {
     uint32_t wins, losses;
     int64_t at;
     char key[FIRC_DSY_KEY_MAX + 1];
+    char svc_url[FIRC_TUN_SVC_URL_MAX + 1];
+    bool svc_ok;
 } firc_tev_t;
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */

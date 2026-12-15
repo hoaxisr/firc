@@ -30,9 +30,24 @@ typedef struct watched_if {
     firc_logrep_t route_failed;
 } watched_if_t;
 
+typedef struct watched_svc {
+    char name[16];
+    char url[FIRC_IFCHECK_URL_MAX];
+    firc_if_track_t track;
+    bool tunnel;
+    bool desync;
+    bool seen;
+    bool in_flight;
+    uint32_t gen;
+    int64_t due_ms;
+    char resolver[64];
+    uint16_t resolver_port;
+} watched_svc_t;
+
 typedef struct watched_group {
     firc_id_t id;
     char name[64];
+    char check[FIRC_IFCHECK_URL_MAX];
     char names[FIRC_GROUP_IFACES_MAX][16];
     size_t n;
     size_t active;
@@ -48,14 +63,18 @@ struct firc_ifwatch {
     size_t n_ifs;
     watched_group_t groups[FIRC_MARK_MAX_GROUPS];
     size_t n_groups;
+    watched_svc_t svcs[FIRC_IFWATCH_MAX_SVCS];
+    size_t n_svcs;
     int64_t interval_ms;
+    int64_t svc_interval_ms;
     int timer;
     uint32_t next_gen;
     firc_logrep_t full;
+    firc_logrep_t svc_full;
     firc_logrep_t guard;
 };
 
-static const firc_if_track_t k_unknown = {FIRC_IF_UNKNOWN, 0, -1, false, ""};
+static const firc_if_track_t k_unknown = {.state = FIRC_IF_UNKNOWN, .clean_since_ms = -1};
 static const char k_all_dead[] = "every interface of its list is dead; its traffic goes nowhere until one is alive";
 
 static int64_t now_ms(const firc_ifwatch_t *w) {
@@ -71,6 +90,15 @@ static watched_if_t *find_if(firc_ifwatch_t *w, const char *name) {
     }
     return NULL;
 }
+
+static watched_svc_t *find_svc(firc_ifwatch_t *w, const char *name, const char *url) {
+    for (size_t i = 0; i < w->n_svcs; i++) {
+        if (strcmp(w->svcs[i].name, name) == 0 && strcmp(w->svcs[i].url, url) == 0) { return &w->svcs[i]; }
+    }
+    return NULL;
+}
+
+static const char *check_of(const firc_group_t *g) { return g->check != NULL ? g->check : ""; }
 
 static watched_group_t *find_group(firc_ifwatch_t *w, firc_id_t id) {
     for (size_t i = 0; i < w->n_groups; i++) {
@@ -95,14 +123,20 @@ static void say_state(watched_if_t *wi, firc_if_step_t s, bool counted) {
     }
 }
 
-static bool tunnel_known(firc_ifwatch_t *w, const watched_if_t *wi) {
-    return w->d.tunnel_known != NULL && w->d.tunnel_known(w->d.ud, wi->name);
+static bool tunnel_known_name(firc_ifwatch_t *w, const char *name) {
+    return w->d.tunnel_known != NULL && w->d.tunnel_known(w->d.ud, name);
+}
+
+static bool tunnel_known(firc_ifwatch_t *w, const watched_if_t *wi) { return tunnel_known_name(w, wi->name); }
+
+static bool tunnel_still_starting_name(firc_ifwatch_t *w, const char *name, int64_t now) {
+    int64_t since = 0;
+    return w->d.tunnel_starting != NULL && w->d.tunnel_starting(w->d.ud, name, &since) &&
+           now - since < FIRC_IFWATCH_TUNNEL_START_MS;
 }
 
 static bool tunnel_still_starting(firc_ifwatch_t *w, const watched_if_t *wi, int64_t now) {
-    int64_t since = 0;
-    return wi->tunnel && w->d.tunnel_starting != NULL &&
-           w->d.tunnel_starting(w->d.ud, wi->name, &since) && now - since < FIRC_IFWATCH_TUNNEL_START_MS;
+    return wi->tunnel && tunnel_still_starting_name(w, wi->name, now);
 }
 
 static void tunnel_step(firc_ifwatch_t *w, watched_if_t *wi, int64_t now) {
@@ -171,6 +205,7 @@ static watched_group_t *group_rec(firc_ifwatch_t *w, const firc_group_t *g) {
         wg->id = g->id;
     }
     snprintf(wg->name, sizeof(wg->name), "%s", g->name != NULL ? g->name : "");
+    snprintf(wg->check, sizeof(wg->check), "%s", check_of(g));
     size_t k = firc_group_n_ifaces(g);
     bool same = wg->n == k;
     for (size_t e = 0; same && e < k; e++) { same = strcmp(wg->names[e], firc_group_iface_at(g, e)) == 0; }
@@ -187,13 +222,84 @@ static watched_group_t *group_rec(firc_ifwatch_t *w, const firc_group_t *g) {
     return wg;
 }
 
-static void tracks_of(firc_ifwatch_t *w, const watched_group_t *wg, int64_t now, const firc_if_track_t **e) {
+typedef struct entry_tracks {
+    const firc_if_track_t *e[FIRC_GROUP_IFACES_MAX];
+    firc_if_track_t eff[FIRC_GROUP_IFACES_MAX];
+} entry_tracks_t;
+
+static void tracks_of(firc_ifwatch_t *w, const watched_group_t *wg, int64_t now, entry_tracks_t *t) {
     for (size_t i = 0; i < wg->n; i++) {
         watched_if_t *wi = find_if(w, wg->names[i]);
         if (wi == NULL) { wi = add_if(w, wg->names[i], now); }
         if (wi != NULL) { wi->seen = true; }
-        e[i] = wi != NULL ? &wi->track : &k_unknown;
+        t->e[i] = wi != NULL ? &wi->track : &k_unknown;
+        const watched_svc_t *sv = wg->check[0] != '\0' ? find_svc(w, wg->names[i], wg->check) : NULL;
+        if (sv != NULL && !sv->desync) {
+            firc_if_track_merge(t->e[i], &sv->track, &t->eff[i]);
+            t->e[i] = &t->eff[i];
+        }
     }
+}
+
+static void svc_forget(watched_svc_t *sv, int64_t now) {
+    firc_if_track_init(&sv->track, now);
+    sv->in_flight = false;
+    sv->due_ms = now;
+}
+
+static watched_svc_t *add_svc(firc_ifwatch_t *w, const char *name, const char *url, bool tunnel, int64_t now) {
+    if (w->n_svcs == FIRC_IFWATCH_MAX_SVCS) {
+        firc_logrep_fail_for_quiet(&w->svc_full, 0, NULL,
+                                   "check URLs name more than %d interface and URL pairs; %s on %s is not checked",
+                                   FIRC_IFWATCH_MAX_SVCS, url, name);
+        return NULL;
+    }
+    watched_svc_t *sv = &w->svcs[w->n_svcs++];
+    memset(sv, 0, sizeof(*sv));
+    snprintf(sv->name, sizeof(sv->name), "%s", name);
+    snprintf(sv->url, sizeof(sv->url), "%s", url);
+    svc_forget(sv, now);
+    sv->tunnel = tunnel;
+    sv->gen = ++w->next_gen;
+    return sv;
+}
+
+static void svc_follow(firc_ifwatch_t *w, const firc_group_t *g, const char *name, bool single, int64_t now) {
+    bool tunnel = tunnel_known_name(w, name);
+    if (single && !tunnel && find_if(w, name) == NULL) { return; }
+    watched_svc_t *sv = find_svc(w, name, check_of(g));
+    if (sv == NULL) { sv = add_svc(w, name, check_of(g), tunnel, now); }
+    if (sv == NULL) { return; }
+    if (sv->tunnel != tunnel) {
+        svc_forget(sv, now);
+        sv->tunnel = tunnel;
+        sv->gen = ++w->next_gen;
+    }
+    sv->desync = tunnel && w->d.svc_state != NULL && w->d.svc_state(w->d.ud, name, sv->url) == -2;
+    if (!sv->seen && !tunnel &&
+        (w->d.resolver == NULL ||
+         !w->d.resolver(w->d.ud, g, name, sv->resolver, sizeof(sv->resolver), &sv->resolver_port))) {
+        sv->resolver[0] = '\0';
+        sv->resolver_port = 0;
+    }
+    sv->seen = true;
+}
+
+static void reconcile_svcs(firc_ifwatch_t *w, int64_t now) {
+    for (size_t i = 0; i < w->n_svcs; i++) { w->svcs[i].seen = false; }
+    size_t n = w->d.n_groups != NULL ? w->d.n_groups(w->d.ud) : 0;
+    for (size_t i = 0; i < n; i++) {
+        const firc_group_t *g = w->d.group_at(w->d.ud, i);
+        if (g == NULL || !g->enable || check_of(g)[0] == '\0') { continue; }
+        size_t k = firc_group_n_ifaces(g);
+        for (size_t e = 0; e < k; e++) { svc_follow(w, g, firc_group_iface_at(g, e), k < 2, now); }
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < w->n_svcs; i++) {
+        if (w->svcs[i].seen) { w->svcs[kept++] = w->svcs[i]; }
+    }
+    w->n_svcs = kept;
+    if (w->n_svcs < FIRC_IFWATCH_MAX_SVCS) { firc_logrep_reset(&w->svc_full); }
 }
 
 static void reconcile(firc_ifwatch_t *w, int64_t now) {
@@ -227,14 +333,20 @@ static void reconcile(firc_ifwatch_t *w, int64_t now) {
     w->n_ifs = kept;
     if (w->n_ifs < FIRC_IFWATCH_MAX_IFS) { firc_logrep_reset(&w->full); }
     for (size_t i = 0; i < w->n_groups; i++) {
-        const firc_if_track_t *e[FIRC_GROUP_IFACES_MAX];
-        tracks_of(w, &w->groups[i], now, e);
+        entry_tracks_t t;
+        tracks_of(w, &w->groups[i], now, &t);
     }
+    reconcile_svcs(w, now);
 }
 
 static int64_t spread_ms(const firc_ifwatch_t *w, const watched_if_t *wi) {
     int64_t slot = (int64_t)(wi - w->ifs) * 1000;
     return w->interval_ms > 0 ? slot % w->interval_ms : 0;
+}
+
+static int64_t svc_spread_ms(const firc_ifwatch_t *w, const watched_svc_t *sv) {
+    int64_t slot = (int64_t)(sv - w->svcs) * 1000;
+    return w->svc_interval_ms > 0 ? slot % w->svc_interval_ms : 0;
 }
 
 static bool end_all_dead(watched_group_t *wg) {
@@ -244,7 +356,7 @@ static bool end_all_dead(watched_group_t *wg) {
     return true;
 }
 
-static firc_err_t apply(firc_ifwatch_t *w, watched_group_t *wg, firc_ifchoice_t c) {
+static firc_err_t apply(firc_ifwatch_t *w, watched_group_t *wg, firc_ifchoice_t c, const entry_tracks_t *t) {
     size_t from = wg->active;
     firc_err_t err = w->d.move != NULL ? w->d.move(w->d.ud, wg->id, c.active, c.all_dead) : FIRC_OK;
     if (err != FIRC_OK && err != FIRC_ERR_NOENT) {
@@ -265,10 +377,10 @@ static firc_err_t apply(firc_ifwatch_t *w, watched_group_t *wg, firc_ifchoice_t 
         return done;
     }
     if (end_all_dead(wg)) { return FIRC_OK; }
-    const watched_if_t *wi = find_if(w, wg->names[from]);
-    if (c.active > from || (c.active != from && wi != NULL && wi->track.state == FIRC_IF_DEAD)) {
-        FIRC_WARN("group %s moved from %s to %s: %s", wg->name, wg->names[from], wg->names[c.active],
-                  wi != NULL ? wi->track.error : "");
+    const firc_if_track_t *was = t->e[from];
+    bool down = was->state == FIRC_IF_DEAD || t->e[c.active]->state != FIRC_IF_ALIVE;
+    if (c.active > from || (c.active != from && down)) {
+        FIRC_WARN("group %s moved from %s to %s: %s", wg->name, wg->names[from], wg->names[c.active], was->error);
     } else if (c.active < from) {
         FIRC_INFO("group %s moved back from %s to %s", wg->name, wg->names[from], wg->names[c.active]);
     }
@@ -279,7 +391,7 @@ static firc_ifchoice_t choose(const watched_group_t *wg, const firc_if_track_t *
     firc_ifchoice_t c = firc_ifchoose(e, wg->n, wg->active, now);
     if (!wg->blocked || c.all_dead) { return c; }
     for (size_t i = 0; i < wg->n; i++) {
-        if (e[i]->state == FIRC_IF_ALIVE) { return c; }
+        if (e[i]->state == FIRC_IF_ALIVE || (e[i]->state == FIRC_IF_DEAD && e[i]->by_url)) { return c; }
     }
     return (firc_ifchoice_t){wg->active, true};
 }
@@ -287,11 +399,11 @@ static firc_ifchoice_t choose(const watched_group_t *wg, const firc_if_track_t *
 static void choose_all(firc_ifwatch_t *w, int64_t now) {
     for (size_t i = 0; i < w->n_groups; i++) {
         watched_group_t *wg = &w->groups[i];
-        const firc_if_track_t *e[FIRC_GROUP_IFACES_MAX];
-        tracks_of(w, wg, now, e);
-        firc_ifchoice_t c = choose(wg, e, now);
+        entry_tracks_t t;
+        tracks_of(w, wg, now, &t);
+        firc_ifchoice_t c = choose(wg, t.e, now);
         if (c.active != wg->active || c.all_dead != wg->blocked) {
-            (void)apply(w, wg, c);
+            (void)apply(w, wg, c, &t);
         } else if (c.all_dead && firc_logrep_due(&wg->all_dead, FIRC_IFCHOOSE_ALL_DEAD_ERROR_MS)) {
             firc_logrep_fail_for(&wg->all_dead, FIRC_IFCHOOSE_ALL_DEAD_ERROR_MS, NULL, "group %s: %s", wg->name,
                                  k_all_dead);
@@ -304,6 +416,7 @@ firc_ifwatch_t *firc_ifwatch_new(const firc_ifwatch_deps_t *d) {
     if (w == NULL) { return NULL; }
     w->d = *d;
     w->interval_ms = 30000;
+    w->svc_interval_ms = 300000;
     return w;
 }
 
@@ -327,14 +440,71 @@ void firc_ifwatch_free(firc_ifwatch_t *w) {
 }
 
 void firc_ifwatch_configure(firc_ifwatch_t *w, const firc_app_config_t *a) {
-    int64_t was = w->interval_ms;
+    int64_t was = w->interval_ms, svc_was = w->svc_interval_ms;
     w->interval_ms = a->check.interval / FIRC_DURATION_MS;
     if (w->interval_ms <= 0) { w->interval_ms = 30000; }
-    if (was == w->interval_ms) { return; }
+    w->svc_interval_ms = a->check.service_interval / FIRC_DURATION_MS;
+    if (w->svc_interval_ms <= 0) { w->svc_interval_ms = 300000; }
     int64_t now = now_ms(w);
-    for (size_t i = 0; i < w->n_ifs; i++) {
+    for (size_t i = 0; was != w->interval_ms && i < w->n_ifs; i++) {
         watched_if_t *wi = &w->ifs[i];
         if (!wi->in_flight && wi->due_ms > now + w->interval_ms) { wi->due_ms = now + w->interval_ms; }
+    }
+    for (size_t i = 0; svc_was != w->svc_interval_ms && i < w->n_svcs; i++) {
+        watched_svc_t *sv = &w->svcs[i];
+        if (!sv->in_flight && sv->due_ms > now + w->svc_interval_ms) { sv->due_ms = now + w->svc_interval_ms; }
+    }
+}
+
+static void say_svc(const watched_svc_t *sv, firc_if_step_t s) {
+    if (s != FIRC_IF_CHANGED) { return; }
+    if (sv->track.state == FIRC_IF_DEAD) {
+        FIRC_WARN("interface %s: %s", sv->name, sv->track.error);
+    } else if (sv->track.state == FIRC_IF_ALIVE) {
+        FIRC_INFO("interface %s: %s opens", sv->name, sv->url);
+    }
+}
+
+static void svc_tunnel_step(watched_svc_t *sv, int ok, int64_t now) {
+    firc_if_step_t s = firc_if_track_tunnel(&sv->track, ok == 1, now);
+    if (ok != 1) { snprintf(sv->track.error, sizeof(sv->track.error), "%.120s: does not open", sv->url); }
+    say_svc(sv, s);
+}
+
+static void tick_tunnel_svc(firc_ifwatch_t *w, watched_svc_t *sv, int64_t now) {
+    bool down = tunnel_still_starting_name(w, sv->name, now) ||
+                (w->d.tunnel_down != NULL && w->d.tunnel_down(w->d.ud, sv->name));
+    if (down) {
+        if (sv->track.state != FIRC_IF_UNKNOWN) { firc_if_track_init(&sv->track, now); }
+        return;
+    }
+    if (sv->track.state != FIRC_IF_UNKNOWN || w->d.svc_state == NULL) { return; }
+    int st = w->d.svc_state(w->d.ud, sv->name, sv->url);
+    if (st == 0 || st == 1) { svc_tunnel_step(sv, st, now); }
+}
+
+static void tick_svcs(firc_ifwatch_t *w, int64_t now) {
+    for (size_t i = 0; i < w->n_svcs; i++) {
+        watched_svc_t *sv = &w->svcs[i];
+        if (sv->desync) { continue; }
+        if (sv->tunnel) {
+            tick_tunnel_svc(w, sv, now);
+            continue;
+        }
+        const watched_if_t *wi = find_if(w, sv->name);
+        if (wi == NULL || wi->tunnel || !wi->routed || wi->track.state == FIRC_IF_DEAD) { continue; }
+        if (sv->in_flight && now - sv->due_ms >= FIRC_IFWATCH_LOST_MS) { sv->in_flight = false; }
+        if (sv->in_flight || now < sv->due_ms) { continue; }
+        firc_ifcheck_job_t job = {.mark = wi->route.mark, .gen = sv->gen, .resolver_port = sv->resolver_port};
+        snprintf(job.iface, sizeof(job.iface), "%s", sv->name);
+        snprintf(job.url, sizeof(job.url), "%s", sv->url);
+        snprintf(job.resolver, sizeof(job.resolver), "%s", sv->resolver);
+        if (w->d.queue == NULL || w->d.queue(w->d.ud, &job) != FIRC_OK) {
+            sv->due_ms = now + FIRC_IFWATCH_TICK_MS;
+            continue;
+        }
+        sv->in_flight = true;
+        sv->due_ms = now;
     }
 }
 
@@ -357,14 +527,35 @@ void firc_ifwatch_tick(firc_ifwatch_t *w) {
             wi->due_ms = now + w->interval_ms;
             continue;
         }
-        if (w->d.queue == NULL || w->d.queue(w->d.ud, wi->name, wi->route.mark, wi->gen) != FIRC_OK) {
+        firc_ifcheck_job_t job = {.mark = wi->route.mark, .gen = wi->gen};
+        snprintf(job.iface, sizeof(job.iface), "%s", wi->name);
+        if (w->d.queue == NULL || w->d.queue(w->d.ud, &job) != FIRC_OK) {
             wi->due_ms = now + FIRC_IFWATCH_TICK_MS;
             continue;
         }
         wi->in_flight = true;
         wi->due_ms = now;
     }
+    tick_svcs(w, now);
     choose_all(w, now);
+}
+
+static void svc_due_now(firc_ifwatch_t *w, const char *name, int64_t now) {
+    for (size_t i = 0; i < w->n_svcs; i++) {
+        watched_svc_t *sv = &w->svcs[i];
+        if (!sv->in_flight && strcmp(sv->name, name) == 0) { sv->due_ms = now; }
+    }
+}
+
+static void svc_result(firc_ifwatch_t *w, const firc_ifcheck_result_t *r, int64_t now) {
+    watched_svc_t *sv = find_svc(w, r->iface, r->url);
+    if (sv == NULL || sv->tunnel || r->gen != sv->gen) { return; }
+    sv->in_flight = false;
+    char error[FIRC_IF_ERROR_MAX];
+    snprintf(error, sizeof(error), "%.100s: %s", sv->url, r->error);
+    firc_if_step_t s = firc_if_track_check(&sv->track, r->passed, r->control_failed, error, now);
+    sv->due_ms = now + (s == FIRC_IF_CONFIRM ? FIRC_IFCHOOSE_CONFIRM_MS : w->svc_interval_ms + svc_spread_ms(w, sv));
+    say_svc(sv, s);
 }
 
 void firc_ifwatch_results(firc_ifwatch_t *w, const firc_ifcheck_result_t *r, size_t n) {
@@ -379,12 +570,17 @@ void firc_ifwatch_results(firc_ifwatch_t *w, const firc_ifcheck_result_t *r, siz
         if (r[i].control_failed && !r[i].control_ran && at < sizeof(names)) {
             at += (size_t)snprintf(names + at, sizeof(names) - at, "%s%s", at > 0 ? ", " : "", r[i].iface);
         }
+        if (r[i].url[0] != '\0') {
+            svc_result(w, &r[i], now);
+            continue;
+        }
         watched_if_t *wi = find_if(w, r[i].iface);
         if (wi == NULL || wi->tunnel || r[i].gen != wi->gen) { continue; }
         wi->in_flight = false;
         firc_if_step_t s = firc_if_track_check(&wi->track, r[i].passed, r[i].control_failed, r[i].error, now);
         wi->due_ms = now + (s == FIRC_IF_CONFIRM ? FIRC_IFCHOOSE_CONFIRM_MS : w->interval_ms + spread_ms(w, wi));
         say_state(wi, s, true);
+        if (s == FIRC_IF_CHANGED && wi->track.state == FIRC_IF_ALIVE) { svc_due_now(w, wi->name, now); }
     }
     if (guard != NULL && guard->control_ran) {
         firc_logrep_fail(&w->guard, FIRC_LOG_WARN, NULL, "the interface check fails, even through the WAN: %s",
@@ -444,9 +640,9 @@ firc_ifchoice_t firc_ifwatch_pick(firc_ifwatch_t *w, const firc_group_t *g) {
     int64_t now = now_ms(w);
     watched_group_t *wg = group_rec(w, g);
     if (wg == NULL) { return c; }
-    const firc_if_track_t *e[FIRC_GROUP_IFACES_MAX];
-    tracks_of(w, wg, now, e);
-    c = choose(wg, e, now);
+    entry_tracks_t t;
+    tracks_of(w, wg, now, &t);
+    c = choose(wg, t.e, now);
     wg->active = c.active;
     wg->blocked = c.all_dead;
     if (!c.all_dead) {
@@ -457,9 +653,31 @@ firc_ifchoice_t firc_ifwatch_pick(firc_ifwatch_t *w, const firc_group_t *g) {
     return c;
 }
 
-bool firc_ifwatch_view(firc_ifwatch_t *w, const char *name, firc_if_view_t *out) {
+void firc_ifwatch_svc(firc_ifwatch_t *w, const char *device, const char *url, bool ok) {
+    watched_svc_t *sv = w != NULL && device != NULL && url != NULL ? find_svc(w, device, url) : NULL;
+    if (sv == NULL || !sv->tunnel || sv->desync) { return; }
+    int64_t now = now_ms(w);
+    svc_tunnel_step(sv, ok ? 1 : 0, now);
+    choose_all(w, now);
+}
+
+static int8_t svc_check(const watched_svc_t *sv) {
+    if (sv == NULL || sv->desync) { return -2; }
+    switch (sv->track.state) {
+    case FIRC_IF_ALIVE: return 1;
+    case FIRC_IF_DEAD: return 0;
+    case FIRC_IF_UNKNOWN: break;
+    }
+    return -1;
+}
+
+bool firc_ifwatch_view(firc_ifwatch_t *w, const char *name, const char *url, firc_if_view_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->state = FIRC_IF_UNKNOWN;
     const watched_if_t *wi = w != NULL ? find_if(w, name) : NULL;
-    if (wi == NULL) { return false; }
+    const watched_svc_t *sv = w != NULL && url != NULL && url[0] != '\0' ? find_svc(w, name, url) : NULL;
+    out->check = svc_check(sv);
+    if (wi == NULL) { return sv != NULL; }
     out->state = wi->track.state;
     out->since_unix = wi->since_unix;
     snprintf(out->error, sizeof(out->error), "%s", wi->track.error);
@@ -470,8 +688,8 @@ firc_err_t firc_ifwatch_move_up(firc_ifwatch_t *w, firc_id_t id) {
     watched_group_t *wg = find_group(w, id);
     if (wg == NULL) { return FIRC_ERR_NOENT; }
     if (wg->active == 0 && !wg->blocked) { return FIRC_OK; }
-    const firc_if_track_t *e[FIRC_GROUP_IFACES_MAX];
-    tracks_of(w, wg, now_ms(w), e);
-    if (!firc_ifchoose_first_alive(e, wg->n)) { return FIRC_ERR_STATE; }
-    return apply(w, wg, (firc_ifchoice_t){0, false});
+    entry_tracks_t t;
+    tracks_of(w, wg, now_ms(w), &t);
+    if (!firc_ifchoose_first_alive(t.e, wg->n)) { return FIRC_ERR_STATE; }
+    return apply(w, wg, (firc_ifchoice_t){0, false}, &t);
 }

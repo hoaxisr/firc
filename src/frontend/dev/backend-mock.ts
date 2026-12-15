@@ -308,11 +308,11 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
   out.active = activeOf(withResolve, ACTIVE[group.id]);
   out.resolver = resolverOf(withResolve, out.active);
   Object.assign(out, liveOf(withResolve, out.active));
-  if (names.length > 1) {
-    out.interfaces = names.map((name: string) => ({
-      name,
-      ...(IFACE_STATES[name] ?? { state: "unknown", since: 0, error: "" }),
-    }));
+  if (names.length > 1 || group.check) {
+    out.interfaces = names.map((name: string) => {
+      const { check, ...state } = IFACE_STATES[name] ?? { state: "unknown", since: 0, error: "" };
+      return { name, ...state, ...(group.check ? { check: check ?? "unknown" } : {}) };
+    });
   }
   return { ...out, lists: (lists ?? []).map(listRes) };
 }
@@ -791,6 +791,13 @@ app.put(`${API_BASE}/groups`, async (c) => {
     const refusal = resolveRefusal(group);
     if (refusal) return c.json(refusal, 400);
     if (
+      typeof group?.check === "string" &&
+      group.check !== "" &&
+      !/^https?:\/\/[^/\s]/.test(group.check)
+    ) {
+      return c.json({ error: "check is not an http(s) URL", field: "check", group: group.id }, 400);
+    }
+    if (
       group?.block !== undefined &&
       ![null, "null", "nxdomain", "refused"].includes(group.block)
     ) {
@@ -826,6 +833,8 @@ app.put(`${API_BASE}/groups`, async (c) => {
     const icon = rest.icon === undefined ? existing?.icon : rest.icon;
     if (icon) merged.icon = icon;
     else delete merged.icon;
+    if (rest.check === undefined && existing?.check) merged.check = existing.check;
+    else if (!rest.check) delete merged.check;
     if (rest.interface !== "block") delete merged.block;
     if (rest.interface !== "dns" && merged.resolve) delete merged.resolve.fallback;
     else if (rest.block === undefined) merged.block = existing?.block ?? "null";
@@ -1863,6 +1872,7 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.check.wanUrl": "",
   "app.check.interval": 30,
   "app.check.timeout": 5,
+  "app.check.serviceInterval": 300,
   "app.autolist.enabled": false,
   "app.autolist.mode": "candidates",
   "app.autolist.group": "",
@@ -1887,6 +1897,7 @@ const SETTINGS_LIVE = new Set([
   "app.check.wanUrl",
   "app.check.interval",
   "app.check.timeout",
+  "app.check.serviceInterval",
   "app.autolist.enabled",
   "app.autolist.mode",
   "app.autolist.group",
@@ -1938,6 +1949,9 @@ function settingRefusal(key: string, value: unknown): string | null {
       return "must be a whole number in the setting's range";
     }
     if (key.endsWith(".port") && (value < 1 || value > 65535)) return "a port is 1-65535";
+    if (key === "app.check.serviceInterval" && (value < 300 || value > 86400)) {
+      return "300 to 86400 seconds";
+    }
     return null;
   }
   if (typeof value !== "string") return "must be a string";

@@ -929,6 +929,41 @@ TEST a_malformed_check_is_bad(void)
     PASS();
 }
 
+TEST tunproto_svc_event(void)
+{
+    firc_tev_t e = parse("{\"type\":\"svc\",\"url\":\"https://chatgpt.com/\",\"ok\":true}");
+    ASSERT_EQ(FIRC_TEV_SVC, e.kind);
+    ASSERT_STR_EQ("https://chatgpt.com/", e.svc_url);
+    ASSERT(e.svc_ok);
+    e = parse("{\"type\":\"svc\",\"url\":\"http://a.test:8080/x\",\"ok\":false}");
+    ASSERT_EQ(FIRC_TEV_SVC, e.kind);
+    ASSERT_STR_EQ("http://a.test:8080/x", e.svc_url);
+    ASSERT_FALSE(e.svc_ok);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"svc\",\"ok\":true}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"svc\",\"url\":\"https://a.test/\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"svc\",\"url\":7,\"ok\":true}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"svc\",\"url\":\"https://a.test/\",\"ok\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"svc\",\"url\":\"https://a.test/\\u0000x\",\"ok\":true}").kind);
+    PASS();
+}
+
+TEST tunproto_svc_url_past_its_buffer_is_bad(void)
+{
+    char url[300];
+    memcpy(url, "https://a.test/", 15);
+    memset(url + 15, 'p', 257 - 15);
+    url[257] = 0;
+    char line[400];
+    snprintf(line, sizeof line, "{\"type\":\"svc\",\"url\":\"%s\",\"ok\":true}", url);
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+    url[256] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"svc\",\"url\":\"%s\",\"ok\":true}", url);
+    firc_tev_t e = parse(line);
+    ASSERT_EQ(FIRC_TEV_SVC, e.kind);
+    ASSERT_STR_EQ(url, e.svc_url);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -962,6 +997,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_bad_check_code_is_other_and_a_bad_arg_absent);
     RUN_TEST(a_long_check_arg_is_cut_on_a_letter);
     RUN_TEST(a_check_without_timings_or_index_reads_them_unset);
+    RUN_TEST(tunproto_svc_event);
+    RUN_TEST(tunproto_svc_url_past_its_buffer_is_bad);
     RUN_TEST(a_malformed_check_is_bad);
     RUN_TEST(active_v6_flags_stay_aligned_with_the_names);
     RUN_TEST(a_v6_array_of_another_length_is_ignored_whole);

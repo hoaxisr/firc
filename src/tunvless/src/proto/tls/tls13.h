@@ -71,9 +71,16 @@ struct tls13_keys {
 
 struct fm_link;
 
+struct tls13_io {
+    long (*rd)(void *u, unsigned char *b, size_t cap);
+    long (*wr)(void *u, const unsigned char *b, size_t n);
+    void *u;
+};
+
 struct tls13 {
     int fd;
     struct fm_link *fm;
+    const struct tls13_io *io;
     int ready;
     /* Read buffer: take everything the socket has in one call and assemble records from here.
      * Without it each record cost several system calls and a wait for the rest of it
@@ -166,6 +173,11 @@ int tls13_handshake_auth(struct tls13 *t, int fd,
                          const unsigned char *client_hello, size_t hello_n,
                          const unsigned char *shared_secret,
                          const struct tls13_auth *auth);
+
+int tls13_handshake_io(struct tls13 *t, const struct tls13_io *io,
+                       const unsigned char *client_hello, size_t hello_n,
+                       const unsigned char *shared_secret,
+                       const struct tls13_auth *auth);
 
 /* Why the server failed to prove itself, as a string, after TLS13_ECERT; "" if it did not
  * fail. Per thread: several connectors handshake at once. */

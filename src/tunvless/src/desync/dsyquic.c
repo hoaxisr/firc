@@ -1,4 +1,5 @@
 #include "dsyquic.h"
+#include "dsyqhdr.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -22,19 +23,6 @@ static void wr32(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)v;
 }
-
-static int varint(const uint8_t *d, size_t n, size_t *pos, uint64_t *v) {
-    if (*pos >= n) return -1;
-    size_t len = (size_t)1 << (d[*pos] >> 6);
-    if (n - *pos < len) return -1;
-    uint64_t x = d[*pos] & 0x3f;
-    for (size_t i = 1; i < len; i++) x = x << 8 | d[*pos + i];
-    *pos += len;
-    *v = x;
-    return 0;
-}
-
-static int initial_type(uint32_t version) { return version == DSYQ_V2 ? 1 : 0; }
 
 static int expand_label(const uint8_t *secret, const char *label, uint8_t *out, size_t out_n) {
     uint8_t info[64];
@@ -67,38 +55,8 @@ static int derive(struct dsy_qinit *q, int server) {
     return r;
 }
 
-static int parse_hdr(const uint8_t *d, size_t n, struct dsy_qinit *out) {
-    memset(out, 0, sizeof *out);
-    if (n < 7 || !(d[0] & 0x80)) return -1;
-    uint32_t version = rd32(d + 1);
-    if (version != DSYQ_V1 && version != DSYQ_V2 && version != DSYQ_D29) return -1;
-    if (((d[0] >> 4) & 3) != initial_type(version)) return -1;
-    size_t p = 5;
-    size_t dl = d[p++];
-    if (dl > 20 || n - p < dl + 1) return -1;
-    memcpy(out->dcid, d + p, dl);
-    p += dl;
-    size_t sl = d[p++];
-    if (sl > 20 || n - p < sl) return -1;
-    memcpy(out->scid, d + p, sl);
-    p += sl;
-    uint64_t tok, len;
-    if (varint(d, n, &p, &tok) != 0 || tok > n - p) return -1;
-    const uint8_t *token = d + p;
-    p += (size_t)tok;
-    if (varint(d, n, &p, &len) != 0 || len > n - p || len < 20) return -1;
-    out->version = version;
-    out->dcid_len = (uint8_t)dl;
-    out->scid_len = (uint8_t)sl;
-    out->pn_off = p;
-    out->token = tok ? token : NULL;
-    out->token_len = (size_t)tok;
-    out->pkt_len = p + (size_t)len;
-    return 0;
-}
-
 int dsyq_parse(const uint8_t *d, size_t n, struct dsy_qinit *out) {
-    if (parse_hdr(d, n, out) != 0) return -1;
+    if (dsyq_hdr(d, n, out) != 0) return -1;
     if (derive(out, 0) != 0) {
         memset(out, 0, sizeof *out);
         return -1;
@@ -172,7 +130,7 @@ int dsyq_seal(const struct dsy_qinit *q, uint64_t pn, const uint8_t *plain, size
     size_t len = total - hl;
     if (len > 0x3fff || total > cap || pn > 0xffffffffu) return -1;
     size_t p = 0;
-    out[p++] = (uint8_t)(0xc0 | initial_type(q->version) << 4 | 3);
+    out[p++] = (uint8_t)(0xc0 | dsyq_initial_type(q->version) << 4 | 3);
     wr32(out + p, q->version);
     p += 4;
     out[p++] = q->dcid_len;
@@ -205,13 +163,13 @@ int dsyq_seal(const struct dsy_qinit *q, uint64_t pn, const uint8_t *plain, size
 
 static int skip_ack(const uint8_t *d, size_t n, size_t *p, int ecn) {
     uint64_t v, count;
-    if (varint(d, n, p, &v) || varint(d, n, p, &v) || varint(d, n, p, &count) || varint(d, n, p, &v)) return -1;
+    if (dsyq_varint(d, n, p, &v) || dsyq_varint(d, n, p, &v) || dsyq_varint(d, n, p, &count) || dsyq_varint(d, n, p, &v)) return -1;
     if (count > n) return -1;
     for (uint64_t i = 0; i < count; i++)
-        if (varint(d, n, p, &v) || varint(d, n, p, &v)) return -1;
+        if (dsyq_varint(d, n, p, &v) || dsyq_varint(d, n, p, &v)) return -1;
     if (ecn)
         for (int i = 0; i < 3; i++)
-            if (varint(d, n, p, &v)) return -1;
+            if (dsyq_varint(d, n, p, &v)) return -1;
     return 0;
 }
 
@@ -226,7 +184,7 @@ static int crypto_pass(struct dsy_qcrypto *c, const uint8_t *d, size_t n) {
         }
         if (t != 0x06) break;
         uint64_t off, len;
-        if (varint(d, n, &p, &off) || varint(d, n, &p, &len)) return -1;
+        if (dsyq_varint(d, n, &p, &off) || dsyq_varint(d, n, &p, &len)) return -1;
         if (len > n - p) return -1;
         if (off > sizeof c->buf || len > sizeof c->buf - off) return -1;
         memcpy(c->buf + off, d + p, (size_t)len);
@@ -322,7 +280,7 @@ static int serverhello_at_zero(const uint8_t *d, size_t n) {
         }
         if (t != 0x06) return 0;
         uint64_t off, len;
-        if (varint(d, n, &p, &off) || varint(d, n, &p, &len) || len > n - p) return 0;
+        if (dsyq_varint(d, n, &p, &off) || dsyq_varint(d, n, &p, &len) || len > n - p) return 0;
         if (off == 0) return len > 0 && d[p] == 0x02;
         p += (size_t)len;
     }
@@ -345,9 +303,9 @@ int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n
     int r = 0;
     size_t off = 0;
     while (!r && n - off >= 7 && (d[off] & 0x80) && rd32(d + off + 1) == version &&
-           ((d[off] >> 4) & 3) == (unsigned)initial_type(version) && to_probe(probe, d + off, n - off)) {
+           ((d[off] >> 4) & 3) == (unsigned)dsyq_initial_type(version) && to_probe(probe, d + off, n - off)) {
         struct dsy_qinit s;
-        if (parse_hdr(d + off, n - off, &s) != 0) break;
+        if (dsyq_hdr(d + off, n - off, &s) != 0) break;
         memcpy(s.key, k.key, sizeof s.key);
         memcpy(s.iv, k.iv, sizeof s.iv);
         memcpy(s.hp, k.hp, sizeof s.hp);

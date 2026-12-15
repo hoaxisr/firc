@@ -53,6 +53,7 @@
 #include "xconn.h"
 #include "osrand.h"
 #include "tstack.h"
+#include "svcurl.h"
 
 #ifndef GRND_NONBLOCK
 #define GRND_NONBLOCK 0x0001
@@ -80,6 +81,9 @@
 #define PL_EXTRA_S     300
 #define PL_HOLD_MS     1800000ull
 #define PL_NEXT_FB     (-2)
+#define PL_NEXT_SVC    (-3)
+#define PL_SVC_S       300
+#define PL_SVC_HOLD_MS 60000ull
 
 /* The pool's session header; the protocol's session follows at PL_HDR. */
 struct pl_sess {
@@ -89,6 +93,7 @@ struct pl_sess {
     uint8_t udp, opened;        /* flow_open was called with k */
     uint8_t pinned;
     uint8_t kind;
+    uint8_t quic;
     struct flow_key k;
 };
 #define PL_HDR 96
@@ -117,11 +122,14 @@ struct pl_slot {
     uint64_t rot;
     uint64_t took_at;
     int by_move;
+    uint64_t svc_due;
+    uint8_t svc_next;
+    uint16_t svc_doubt;
 };
 
 struct pl_sel { struct pl_sel *old; size_t n; int c[]; };
 
-struct pl_cand { uint32_t fails, strikes; uint64_t next, last, bar_until; };
+struct pl_cand { uint32_t fails, strikes; uint64_t next, last, bar_until, svc_at; uint16_t svc_pass, svc_known; };
 
 static struct {
     pthread_mutex_t mu;
@@ -148,6 +156,14 @@ static struct {
     int fb_cand, fb_slot;
     unsigned fb_gen;
     uint64_t fb_at;
+    int fb_stage, fb_v6;
+    uint16_t fb_ask, fb_left;
+    int svc_n;
+    int svc_s;
+    uint16_t svc_seen, svc_said, svc_ok, svc_wait;
+    uint64_t svc_retry_at;
+    uint64_t svc_bad_at[SVC_MAX];
+    struct svc_url svc[SVC_MAX];
 } g_pl = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static const void *pl_node(int i) {
@@ -207,16 +223,25 @@ static int pl_fits(const struct pl_slot *sl, int v6) {
     return sl->node >= 0 && sl->up && (!v6 || sl->v6);
 }
 
+static int pl_fit_tier(int c);
+
+static int pl_usable(int i, int v6, int fit) {
+    const struct pl_slot *sl = &g_pl.slot[i];
+    return pl_fits(sl, v6) && (!fit || !pl_fit_tier(sl->node));
+}
+
 /* The slot for a new connection. Under the lock. -1 — no slot has a node. With no live slot, a
  * dead one that has a node: the connection fails fast (RST). An IPv6 connection takes only a live
  * slot whose node carries IPv6, and no dead one: -1 without such a slot. */
 static int pl_pick(const struct flow_key *k) {
     int v6 = k && k->v6;
-    int live[64], nl = 0, any = -1;
+    int live[64], nl = 0, any = -1, fit = 0;
+    for (int i = 0; g_pl.svc_n && !fit && i < g_pl.n; i++)
+        fit = pl_fits(&g_pl.slot[i], v6) && !pl_fit_tier(g_pl.slot[i].node);
     for (int i = 0; i < g_pl.n; i++) {
         if (g_pl.slot[i].node < 0) continue;
         if (any < 0 && !v6) any = i;
-        if (pl_fits(&g_pl.slot[i], v6) && nl < (int)(sizeof live / sizeof live[0])) live[nl++] = i;
+        if (pl_usable(i, v6, fit) && nl < (int)(sizeof live / sizeof live[0])) live[nl++] = i;
     }
     if (!nl) return any;
     if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return live[pl_rand() % (unsigned)nl];
@@ -230,7 +255,7 @@ static int pl_pick(const struct flow_key *k) {
     }
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     for (int d = 0; d < g_pl.n; d++)
-        if (pl_fits(&g_pl.slot[(at + d) % g_pl.n], v6)) return (at + d) % g_pl.n;
+        if (pl_usable((at + d) % g_pl.n, v6, fit)) return (at + d) % g_pl.n;
     return any;
 }
 
@@ -271,7 +296,7 @@ static void pl_enter(struct pl_sess *s) {
 /* Log the pool's state when it changes: the active nodes and which carry IPv6, and the moment no
  * node answers (with the reason of the last failed check) or one answers again. Tells v6_changed
  * when the first active node carries IPv6 or the last stops. Takes the lock itself. */
-static void pl_publish(void) {
+static void pl_publish_active(void) {
     char names[1024] = "";
     const char *plain[64];
     int idx[64], v6[64];
@@ -312,6 +337,13 @@ static void pl_publish(void) {
     g_pl.sig6 = sig6;
     if (any) fprintf(stderr, PL_LOG_I "active: %s\n", names);
     ctl_emit_active(plain, idx, v6, np);
+}
+
+static void pl_svc_report(void);
+
+static void pl_publish(void) {
+    pl_publish_active();
+    pl_svc_report();
 }
 
 /* ---- health: checks --------------------------------------------------------------------- */
@@ -371,6 +403,9 @@ static void pl_slot_alive(struct pl_slot *sl) {
     sl->checked_at = sl->took_at = pl_now_ms();
     sl->by_move = 0;
     sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+    sl->svc_due = sl->checked_at;
+    sl->svc_next = 0;
+    sl->svc_doubt = 0;
 }
 
 static void pl_mark_down(int node) {
@@ -424,6 +459,34 @@ static struct pl_cand *pl_rec(int c) {
     return &g_pl.cand[c];
 }
 
+static uint16_t pl_svc_failed(int c) {
+    const struct pl_cand *r = g_pl.svc_n ? pl_peek(c) : NULL;
+    return r ? (uint16_t)(r->svc_known & ~r->svc_pass & ((1u << g_pl.svc_n) - 1u)) : 0;
+}
+
+static int pl_fit_tier(int c) { return __builtin_popcount(pl_svc_failed(c)); }
+
+static uint64_t pl_svc_ms(void) { return (uint64_t)(g_pl.svc_s > 0 ? g_pl.svc_s : PL_SVC_S) * 1000ull; }
+
+static void pl_svc_note(int c, int k, int pass) {
+    struct pl_cand *r = pl_rec(c);
+    if (!r) return;
+    uint16_t bit = (uint16_t)(1u << k);
+    r->svc_known |= bit;
+    if (pass) r->svc_pass |= bit;
+    else r->svc_pass &= (uint16_t)~bit;
+}
+
+static void pl_svc_copy(int k, struct svc_url *u) {
+    *u = g_pl.svc[k];
+    u->t.host = u->host;
+    u->t.path = u->path;
+}
+
+static int pl_svc_same(int k, const struct svc_url *u) {
+    return k < g_pl.svc_n && !strcmp(g_pl.svc[k].url, u->url);
+}
+
 static uint64_t pl_backoff_ms(uint32_t fails) {
     uint64_t s = PL_BACK_S;
     for (uint32_t k = 1; k < fails && s < PL_BACK_MAX_S; k++) s *= 2;
@@ -443,20 +506,21 @@ static void pl_note(int c, int ok, uint64_t now) {
     r->next = now + pl_backoff_ms(r->fails);
 }
 
-struct pl_key { uint64_t tier, last; size_t at; };
+struct pl_key { uint64_t tier, last; int svc; size_t at; };
 
 static int pl_key_lt(const struct pl_key *a, const struct pl_key *b) {
     if (a->tier != b->tier) return a->tier < b->tier;
     if (a->last != b->last) return a->last < b->last;
+    if (a->svc != b->svc) return a->svc < b->svc;
     return a->at < b->at;
 }
 
 static size_t pl_order(const int *sel, size_t n, int self, int prev, int down, uint64_t now, int *out,
                        size_t k) {
-    struct pl_key after = { 0, 0, 0 };
+    struct pl_key after = { 0, 0, 0, 0 };
     size_t m = 0;
     while (m < k) {
-        struct pl_key best = { 0, 0, 0 };
+        struct pl_key best = { 0, 0, 0, 0 };
         int found = 0;
         for (size_t j = 0; j < n; j++) {
             int c = sel[j];
@@ -464,7 +528,7 @@ static size_t pl_order(const int *sel, size_t n, int self, int prev, int down, u
             const struct pl_cand *r = pl_peek(c);
             int failed = r && r->fails;
             if (!down && failed && now < r->next) continue;
-            struct pl_key key = { (uint64_t)(down && failed), down && failed ? r->last : 0, j };
+            struct pl_key key = { (uint64_t)(down && failed), down && failed ? r->last : 0, pl_fit_tier(c), j };
             if (m && !pl_key_lt(&after, &key)) continue;
             if (found && !pl_key_lt(&key, &best)) continue;
             best = key;
@@ -515,13 +579,17 @@ static size_t pl_free_n(int i, int prev, uint64_t rot, int *rotated) {
     return f;
 }
 
-static void pl_hand(struct pl_slot *sl, int node) {
-    __atomic_store_n(&sl->drained[sl->drained_n++ % PL_DRAINED], sl->gen + 1, __ATOMIC_RELAXED);
+static void pl_hand_as(struct pl_slot *sl, int node, unsigned cut) {
+    __atomic_store_n(&sl->drained[sl->drained_n++ % PL_DRAINED], (sl->gen + 1) << 1 | cut, __ATOMIC_RELAXED);
     sl->node = node;
     sl->up = sl->v6 = 0;
     sl->fails = sl->streak = sl->kick = sl->lost = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
 }
+
+static void pl_hand(struct pl_slot *sl, int node) { pl_hand_as(sl, node, 0); }
+
+static void pl_hand_cut(struct pl_slot *sl, int node) { pl_hand_as(sl, node, 1); }
 
 static void pl_drain(struct pl_slot *sl) { pl_hand(sl, -1); }
 
@@ -736,98 +804,247 @@ static void pl_check(int i) {
     pl_refill(i, 0);
 }
 
-static int pl_fb_pick(uint64_t now, uint64_t *when) {
-    *when = UINT64_MAX;
-    size_t worst = 0;
-    for (int i = 0; i < g_pl.n; i++) {
-        const struct pl_slot *sl = &g_pl.slot[i];
-        if (sl->node < 0 || !sl->up || sl->fails || sl->streak || sl->lost) return -1;
-        for (size_t k = 0; k < g_pl.sel->n; k++)
-            if (g_pl.sel->c[k] == sl->node && k > worst) worst = k;
-    }
-    if (g_pl.fb_cand >= 0) {
-        if (now >= g_pl.fb_at) return g_pl.fb_cand;
-        *when = g_pl.fb_at;
-        return -1;
-    }
-    for (size_t k = 0; k < g_pl.sel->n; k++) {
-        int c = g_pl.sel->c[k];
-        if (pl_taken(c, -1)) continue;
-        const struct pl_cand *r = pl_peek(c);
-        uint64_t at = r && r->fails ? r->next : 0;
-        if (!pl_down_has(c)) {
-            if (!g_pl.cf.failback || k >= worst) continue;
-            if (r && r->bar_until > at) at = r->bar_until;
-        }
-        if (now >= at) return c;
-        if (at < *when) *when = at;
-    }
-    return -1;
-}
-
 static size_t pl_rank(int node) {
     for (size_t k = 0; k < g_pl.sel->n; k++)
         if (g_pl.sel->c[k] == node) return k;
     return SIZE_MAX;
 }
 
-static void pl_fb_hold(int c, uint64_t now) {
+static int pl_better(int a, int b) {
+    int ta = pl_fit_tier(a), tb = pl_fit_tier(b);
+    return ta != tb ? ta < tb : pl_rank(a) < pl_rank(b);
+}
+
+static void pl_fb_worst_of(size_t *worst, int *wt) {
+    *worst = 0;
+    *wt = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        const struct pl_slot *sl = &g_pl.slot[i];
+        if (sl->node < 0) continue;
+        for (size_t k = 0; k < g_pl.sel->n; k++)
+            if (g_pl.sel->c[k] == sl->node && k > *worst) *worst = k;
+        int t = pl_fit_tier(sl->node);
+        if (t > *wt) *wt = t;
+    }
+}
+
+static int pl_fb_retry(int c, size_t k, size_t worst, int wt) {
+    return wt && pl_fit_tier(c) >= wt && !(g_pl.cf.failback && k < worst);
+}
+
+static int pl_fb_pick(uint64_t now, uint64_t *when) {
+    *when = UINT64_MAX;
+    size_t worst;
+    int wt;
+    for (int i = 0; i < g_pl.n; i++) {
+        const struct pl_slot *sl = &g_pl.slot[i];
+        if (sl->node < 0 || !sl->up || sl->fails || sl->streak || sl->lost) return -1;
+    }
+    pl_fb_worst_of(&worst, &wt);
+    if (g_pl.fb_cand >= 0) {
+        if (now >= g_pl.fb_at) return g_pl.fb_cand;
+        *when = g_pl.fb_at;
+        return -1;
+    }
+    int best = -1, bt = 0, old = -1;
+    uint64_t old_at = 0;
+    for (size_t k = 0; k < g_pl.sel->n; k++) {
+        int c = g_pl.sel->c[k];
+        if (pl_taken(c, -1)) continue;
+        const struct pl_cand *r = pl_peek(c);
+        uint64_t at = r && r->fails ? r->next : 0;
+        int t = pl_fit_tier(c), retry = 0;
+        if (!pl_down_has(c)) {
+            if (!(g_pl.cf.failback && k < worst) && !wt) continue;
+            if (r && r->bar_until > at) at = r->bar_until;
+            if ((t || wt) && r && r->svc_at && r->svc_at + pl_svc_ms() > at) at = r->svc_at + pl_svc_ms();
+            retry = pl_fb_retry(c, k, worst, wt);
+            if (retry && g_pl.svc_retry_at > at) at = g_pl.svc_retry_at;
+        }
+        if (now < at) {
+            if (at < *when) *when = at;
+            continue;
+        }
+        if (retry) {
+            uint64_t sa = r ? r->svc_at : 0;
+            if (old < 0 || sa < old_at) {
+                old = c;
+                old_at = sa;
+            }
+        } else if (best < 0 || t < bt) {
+            best = c;
+            bt = t;
+        }
+    }
+    return best >= 0 ? best : old;
+}
+
+static int pl_fb_worst(void) {
     int w = -1;
     for (int i = 0; i < g_pl.n; i++) {
         const struct pl_slot *sl = &g_pl.slot[i];
-        if (sl->node < 0 || !sl->up) return;
-        if (w < 0 || pl_rank(sl->node) > pl_rank(g_pl.slot[w].node)) w = i;
+        if (sl->node < 0 || !sl->up) return -1;
+        if (w < 0 || pl_better(g_pl.slot[w].node, sl->node)) w = i;
     }
+    return w;
+}
+
+static void pl_fb_hold(int c, uint64_t now) {
+    int w = pl_fb_worst();
     const struct pl_cand *r = pl_peek(c);
-    if (w < 0 || pl_taken(c, -1) || pl_rank(c) >= pl_rank(g_pl.slot[w].node) || (r && r->bar_until > now)) return;
+    if (w < 0 || pl_taken(c, -1) || !pl_better(c, g_pl.slot[w].node) || (r && r->bar_until > now)) return;
+    int cut = pl_fit_tier(c) < pl_fit_tier(g_pl.slot[w].node);
+    if (!cut && !g_pl.cf.failback) return;
     g_pl.fb_cand = c;
     g_pl.fb_sel = g_pl.sel;
     g_pl.fb_slot = w;
     g_pl.fb_gen = g_pl.slot[w].gen;
     g_pl.fb_at = now + PL_CONFIRM_S * 1000ull;
+    g_pl.fb_stage = 2;
+    g_pl.fb_ask = g_pl.fb_left = 0;
 }
 
-static void pl_fb_move(int c) {
-    char why[256];
-    int rc = pl_probe(c, why, sizeof why), has6 = g_pl.cf.proto->probe6 != NULL, v6 = 0;
-    if (rc == 0 && has6) v6 = g_pl.cf.proto->probe6(pl_node(c), PL_TIMEOUT6_S, why, sizeof why) == 0;
-    uint64_t now = pl_now_ms();
+static uint16_t pl_fb_ask(int c, uint64_t now) {
+    if (!g_pl.svc_n || !g_pl.cf.proto->svc) return 0;
+    int w = pl_fb_worst();
+    const struct pl_cand *r = pl_peek(c);
+    if (w < 0 || (r && r->bar_until > now)) return 0;
+    int wn = g_pl.slot[w].node;
+    int wt = pl_fit_tier(wn);
+    uint16_t own = wt || (g_pl.cf.failback && pl_rank(c) < pl_rank(wn)) ? pl_svc_failed(c) : 0;
+    return (uint16_t)(pl_svc_failed(wn) | own);
+}
+
+static void pl_fb_take(int c) {
+    int has6 = g_pl.cf.proto->probe6 != NULL;
     pthread_mutex_lock(&g_pl.mu);
     g_pl.fb_cand = -1;
-    if (rc != 0) {
-        pl_note(c, 0, now);
-        pthread_mutex_unlock(&g_pl.mu);
-        return;
-    }
+    int v6 = g_pl.fb_v6;
     struct pl_slot *sl = &g_pl.slot[g_pl.fb_slot];
-    if (g_pl.sel != g_pl.fb_sel || sl->node < 0 || !sl->up || sl->gen != g_pl.fb_gen || pl_taken(c, -1)) {
+    int cut = sl->node >= 0 && pl_fit_tier(c) < pl_fit_tier(sl->node);
+    if (g_pl.sel != g_pl.fb_sel || sl->node < 0 || !sl->up || sl->gen != g_pl.fb_gen || pl_taken(c, -1) ||
+        !pl_better(c, sl->node) || (!cut && !g_pl.cf.failback)) {
         pthread_mutex_unlock(&g_pl.mu);
         return;
     }
     int old = sl->node;
-    pl_hand(sl, c);
+    if (cut) pl_hand_cut(sl, c);
+    else pl_hand(sl, c);
     sl->unproven = 0;
     pl_slot_alive(sl);
     sl->v6 = v6;
     sl->skip6 = has6 ? PL_GAP6 - 1 : 0;
-    sl->by_move = 1;
+    sl->by_move = !cut;
     pthread_mutex_unlock(&g_pl.mu);
-    fprintf(stderr, PL_LOG_I "node %s answers again — new connections go through it instead of %s\n",
-            g_pl.cf.proto->name(pl_node(c)), g_pl.cf.proto->name(pl_node(old)));
+    if (cut)
+        fprintf(stderr, PL_LOG_I "node %s fails a service URL — new connections go through %s instead\n",
+                g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(c)));
+    else
+        fprintf(stderr, PL_LOG_I "node %s answers again — new connections go through it instead of %s\n",
+                g_pl.cf.proto->name(pl_node(c)), g_pl.cf.proto->name(pl_node(old)));
     stack_nodes_changed();
     pl_publish();
 }
 
-static void pl_fb_probe(int c) {
+static void pl_fb_get(int c) {
+    struct svc_url u;
+    char why[256] = "";
+    int status = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    if (g_pl.fb_cand != c || !g_pl.fb_left || !g_pl.cf.proto->svc) {
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    int k = __builtin_ctz(g_pl.fb_left);
+    if (k >= g_pl.svc_n) {
+        g_pl.fb_cand = -1;
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    pl_svc_copy(k, &u);
+    pthread_mutex_unlock(&g_pl.mu);
+    int rc = g_pl.cf.proto->svc(pl_node(c), &u, PL_TIMEOUT_S, &status, why, sizeof why);
+    uint64_t now = pl_now_ms();
+    pthread_mutex_lock(&g_pl.mu);
+    if (g_pl.fb_cand != c || !pl_svc_same(k, &u)) {
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    if (rc >= 0) pl_svc_note(c, k, rc > 0);
+    if (rc <= 0) {
+        g_pl.fb_cand = -1;
+        pthread_mutex_unlock(&g_pl.mu);
+        fprintf(stderr, PL_LOG_D "candidate %s fails %s: %s\n", g_pl.cf.proto->name(pl_node(c)), u.url,
+                why[0] ? why : "no answer");
+        return;
+    }
+    g_pl.fb_left &= (uint16_t)~(1u << k);
+    if (g_pl.fb_left) {
+        g_pl.fb_at = now;
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    if (g_pl.fb_stage == 1) {
+        uint16_t ask = g_pl.fb_ask;
+        g_pl.fb_cand = -1;
+        pl_fb_hold(c, now);
+        if (g_pl.fb_cand == c) g_pl.fb_ask = ask;
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_fb_take(c);
+}
+
+static void pl_fb_move(int c) {
+    char why[256];
+    int rc = pl_probe(c, why, sizeof why), v6 = 0;
+    if (rc == 0 && g_pl.cf.proto->probe6) v6 = g_pl.cf.proto->probe6(pl_node(c), PL_TIMEOUT6_S, why, sizeof why) == 0;
+    uint64_t now = pl_now_ms();
+    pthread_mutex_lock(&g_pl.mu);
+    if (rc != 0) {
+        g_pl.fb_cand = -1;
+        pl_note(c, 0, now);
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    if (g_pl.fb_cand != c) {
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    g_pl.fb_v6 = v6;
+    if (g_pl.fb_ask) {
+        g_pl.fb_left = g_pl.fb_ask;
+        g_pl.fb_stage = 3;
+        g_pl.fb_at = now;
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_fb_get(c);
+        return;
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_fb_take(c);
+}
+
+static void pl_fb_probe_one(int c) {
     char why[256];
     pthread_mutex_lock(&g_pl.mu);
-    int second = g_pl.fb_cand == c;
+    int second = g_pl.fb_cand == c, left = second && g_pl.fb_left;
     pthread_mutex_unlock(&g_pl.mu);
+    if (left) {
+        pl_fb_get(c);
+        return;
+    }
     if (second) {
         pl_fb_move(c);
         return;
     }
     uint64_t now = pl_now_ms();
+    pthread_mutex_lock(&g_pl.mu);
+    size_t worst;
+    int wt;
+    pl_fb_worst_of(&worst, &wt);
+    if (!pl_down_has(c) && pl_fb_retry(c, pl_rank(c), worst, wt)) g_pl.svc_retry_at = now + pl_svc_ms();
+    pthread_mutex_unlock(&g_pl.mu);
     if (g_pl.cf.proto->reach) {
         const void *nd[1] = { pl_node(c) };
         char ok[1] = { 1 };
@@ -840,12 +1057,200 @@ static void pl_fb_probe(int c) {
             return;
         }
     }
-    int rc = pl_probe(c, why, sizeof why);
+    int rc = pl_probe(c, why, sizeof why), ask = 0;
     pthread_mutex_lock(&g_pl.mu);
     pl_note(c, rc == 0, now);
-    if (rc == 0 && g_pl.cf.failback) pl_fb_hold(c, pl_now_ms());
+    if (rc == 0) {
+        uint64_t t = pl_now_ms();
+        uint16_t a = pl_fb_ask(c, t);
+        struct pl_cand *r = a ? pl_rec(c) : NULL;
+        if (r) {
+            r->svc_at = t;
+            g_pl.fb_cand = c;
+            g_pl.fb_sel = g_pl.sel;
+            g_pl.fb_stage = 1;
+            g_pl.fb_ask = g_pl.fb_left = a;
+            g_pl.fb_at = t;
+            ask = 1;
+        } else {
+            pl_fb_hold(c, t);
+        }
+    }
     pthread_mutex_unlock(&g_pl.mu);
     if (rc == 0) pl_node_back(c);
+    if (ask) pl_fb_get(c);
+}
+
+static void pl_fb_probe(int c) {
+    pl_fb_probe_one(c);
+    pl_svc_report();
+}
+
+static void pl_svc_check(int i) {
+    struct svc_url u;
+    char why[256] = "";
+    int status = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    struct pl_slot *sl = &g_pl.slot[i];
+    if (sl->node < 0 || !sl->up || !g_pl.svc_n || !g_pl.cf.proto->svc) {
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    int k = sl->svc_next < g_pl.svc_n ? sl->svc_next : 0, node = sl->node;
+    unsigned gen = sl->gen;
+    pl_svc_copy(k, &u);
+    pthread_mutex_unlock(&g_pl.mu);
+    int rc = g_pl.cf.proto->svc(pl_node(node), &u, PL_TIMEOUT_S, &status, why, sizeof why);
+    uint64_t now = pl_now_ms();
+    pthread_mutex_lock(&g_pl.mu);
+    if (sl->gen != gen || !pl_svc_same(k, &u)) {
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    uint16_t bit = (uint16_t)(1u << k);
+    int was = pl_svc_failed(node) & bit;
+    if (rc == 0 && !was && !(sl->svc_doubt & bit)) {
+        sl->svc_doubt |= bit;
+        sl->svc_next = (uint8_t)k;
+        sl->svc_due = now + PL_CONFIRM_S * 1000ull;
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    sl->svc_doubt &= (uint16_t)~bit;
+    if (rc >= 0) {
+        pl_svc_note(node, k, rc > 0);
+        g_pl.svc_seen |= bit;
+    }
+    sl->svc_next = (uint8_t)(k + 1 < g_pl.svc_n ? k + 1 : 0);
+    sl->svc_due = sl->svc_next ? now : now + pl_svc_ms();
+    pthread_mutex_unlock(&g_pl.mu);
+    if (rc == 0 && !was)
+        fprintf(stderr, PL_LOG_D "node %s fails %s: %s\n", g_pl.cf.proto->name(pl_node(node)), u.url,
+                why[0] ? why : "no answer");
+    pl_svc_report();
+}
+
+static int pl_svc_hope(int k) {
+    uint16_t bit = (uint16_t)(1u << k);
+    for (size_t j = 0; g_pl.sel && j < g_pl.sel->n; j++) {
+        int c = g_pl.sel->c[j];
+        if (pl_taken(c, -1) || pl_down_has(c)) continue;
+        const struct pl_cand *r = pl_peek(c);
+        if (r && (r->fails || (r->svc_known & ~r->svc_pass & bit))) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t pl_svc_wait_until(void) {
+    uint64_t at = UINT64_MAX;
+    for (int k = 0; k < g_pl.svc_n; k++)
+        if ((g_pl.svc_wait >> k & 1u) && g_pl.svc_bad_at[k] + PL_SVC_HOLD_MS < at)
+            at = g_pl.svc_bad_at[k] + PL_SVC_HOLD_MS;
+    return at;
+}
+
+static void pl_svc_report(void) {
+    char url[SVC_MAX][sizeof g_pl.svc[0].url];
+    int ok[SVC_MAX], m = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    uint64_t now = pl_now_ms();
+    if (g_pl.svc_n && g_pl.slot) {
+        int fit = 0, used = 0;
+        uint16_t bad = 0;
+        for (int i = 0; i < g_pl.n; i++)
+            if (pl_fits(&g_pl.slot[i], 0) && !pl_fit_tier(g_pl.slot[i].node)) fit = 1;
+        for (int i = 0; i < g_pl.n; i++) {
+            if (!pl_usable(i, 0, fit)) continue;
+            used = 1;
+            bad |= pl_svc_failed(g_pl.slot[i].node);
+        }
+        if (!used) bad = (uint16_t)((1u << g_pl.svc_n) - 1u);
+        for (int k = 0; k < g_pl.svc_n; k++) {
+            uint16_t bit = (uint16_t)(1u << k);
+            int pass = !(bad & bit);
+            g_pl.svc_wait &= (uint16_t)~bit;
+            if (pass) g_pl.svc_bad_at[k] = 0;
+            if (!(g_pl.svc_seen & bit) || ((g_pl.svc_said & bit) && !!(g_pl.svc_ok & bit) == pass)) continue;
+            if (!pass) {
+                if (!g_pl.svc_bad_at[k]) g_pl.svc_bad_at[k] = now;
+                if (now < g_pl.svc_bad_at[k] + PL_SVC_HOLD_MS && pl_svc_hope(k)) {
+                    g_pl.svc_wait |= bit;
+                    continue;
+                }
+            }
+            g_pl.svc_said |= bit;
+            if (pass) g_pl.svc_ok |= bit;
+            else g_pl.svc_ok &= (uint16_t)~bit;
+            memcpy(url[m], g_pl.svc[k].url, sizeof url[m]);
+            ok[m++] = pass;
+        }
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    for (int j = 0; j < m; j++) ctl_emit_svc(url[j], ok[j]);
+}
+
+static uint16_t pl_svc_remap(uint16_t bits, const int *map, int n) {
+    uint16_t out = 0;
+    for (int j = 0; j < n; j++)
+        if ((bits >> j & 1u) && map[j] >= 0) out |= (uint16_t)(1u << map[j]);
+    return out;
+}
+
+int pool_svc_changed(int interval_s) {
+    struct svc_url *u = malloc(SVC_MAX * sizeof *u);
+    if (!u) return -1;
+    size_t n = svc_snapshot(u, SVC_MAX);
+    int map[SVC_MAX];
+    pthread_mutex_lock(&g_pl.mu);
+    int same = (int)n == g_pl.svc_n;
+    for (int j = 0; j < g_pl.svc_n; j++) {
+        map[j] = -1;
+        for (size_t k = 0; k < n; k++)
+            if (!strcmp(g_pl.svc[j].url, u[k].url)) {
+                map[j] = (int)k;
+                break;
+            }
+        if (map[j] != j) same = 0;
+    }
+    if (same) {
+        if (interval_s > 0) {
+            g_pl.svc_s = interval_s;
+            uint64_t cap = pl_now_ms() + pl_svc_ms();
+            for (int i = 0; g_pl.slot && i < g_pl.n; i++)
+                if (g_pl.slot[i].svc_due > cap) g_pl.slot[i].svc_due = cap;
+            pthread_cond_signal(&g_pl.cv);
+        }
+        pthread_mutex_unlock(&g_pl.mu);
+        free(u);
+        return 0;
+    }
+    for (size_t c = 0; c < g_pl.cand_n; c++) {
+        struct pl_cand *r = &g_pl.cand[c];
+        r->svc_known = pl_svc_remap(r->svc_known, map, g_pl.svc_n);
+        r->svc_pass = pl_svc_remap(r->svc_pass, map, g_pl.svc_n);
+    }
+    g_pl.svc_seen = g_pl.svc_said = g_pl.svc_ok = g_pl.svc_wait = 0;
+    memset(g_pl.svc_bad_at, 0, sizeof g_pl.svc_bad_at);
+    g_pl.svc_retry_at = 0;
+    if (n) memcpy(g_pl.svc, u, n * sizeof *u);
+    for (size_t k = 0; k < n; k++) {
+        g_pl.svc[k].t.host = g_pl.svc[k].host;
+        g_pl.svc[k].t.path = g_pl.svc[k].path;
+    }
+    g_pl.svc_n = (int)n;
+    if (interval_s > 0) g_pl.svc_s = interval_s;
+    g_pl.fb_cand = -1;
+    uint64_t now = pl_now_ms();
+    for (int i = 0; g_pl.slot && i < g_pl.n; i++) {
+        g_pl.slot[i].svc_next = 0;
+        g_pl.slot[i].svc_doubt = 0;
+        g_pl.slot[i].svc_due = now;
+    }
+    pthread_cond_signal(&g_pl.cv);
+    pthread_mutex_unlock(&g_pl.mu);
+    free(u);
+    return 0;
 }
 
 /* The slot to check next: one asked to be checked now first, otherwise the earliest due. Under the
@@ -864,6 +1269,25 @@ static int pl_next(int *cand) {
             if (sl->due < due) { due = sl->due; best = i; }
         }
         if (best >= 0 && due <= now) return best;
+        if (g_pl.svc_n && g_pl.cf.proto->svc) {
+            int sb = -1;
+            uint64_t sd = UINT64_MAX;
+            for (int i = 0; i < g_pl.n; i++) {
+                const struct pl_slot *sl = &g_pl.slot[i];
+                if (sl->node >= 0 && sl->up && sl->svc_due < sd) {
+                    sd = sl->svc_due;
+                    sb = i;
+                }
+            }
+            if (sb >= 0 && sd <= now) {
+                *cand = sb;
+                return PL_NEXT_SVC;
+            }
+            if (sd < due) due = sd;
+        }
+        uint64_t sw = pl_svc_wait_until();
+        if (sw <= now) return -1;
+        if (sw < due) due = sw;
         uint64_t when;
         int c = pl_fb_pick(now, &when);
         if (c >= 0) {
@@ -894,6 +1318,7 @@ static void *pl_thread(void *arg) {
         pthread_mutex_unlock(&g_pl.mu);
         if (i == -1) pl_publish();
         else if (i == PL_NEXT_FB) pl_fb_probe(c);
+        else if (i == PL_NEXT_SVC) pl_svc_check(c);
         else pl_check(i);
     }
     return NULL;
@@ -1025,7 +1450,7 @@ static void pl_take(void *dst, void *src) {
         d->slot = s->slot;
         d->gen = s->gen;
         pl_enter(d);
-        if (d->opened) g_pl.in[PL_K(d)]->flow_open(d->node, INNER(d), &d->k, d->udp);
+        if (d->opened) g_pl.in[PL_K(d)]->flow_open(d->node, INNER(d), &d->k, d->udp, d->quic);
     }
     g_pl.in[PL_K(d)]->take(INNER(d), INNER(s));
     s->node = NULL;
@@ -1076,7 +1501,7 @@ static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
     return o->due(INNER(s), now_ms, next_ms);
 }
 
-static int pl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int pl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
     (void)ctx;
     struct pl_sess *s = sess;
     pthread_mutex_lock(&g_pl.mu);
@@ -1086,11 +1511,12 @@ static int pl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     pl_enter(s);
     s->k = *k;
     s->udp = (uint8_t)udp;
+    s->quic = (uint8_t)(udp && quic);
     s->opened = 1;
-    return g_pl.in[PL_K(s)]->flow_open(s->node, INNER(s), k, udp);
+    return g_pl.in[PL_K(s)]->flow_open(s->node, INNER(s), k, udp, s->quic);
 }
 
-int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, const char *host) {
+int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, int quic, const char *host) {
     struct pl_sess *s = sess;
     if (node < 0) {
         struct flow_key pk = *k;
@@ -1113,9 +1539,10 @@ int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, c
     pl_enter(s);
     s->k = *k;
     s->udp = (uint8_t)udp;
+    s->quic = (uint8_t)(udp && quic);
     s->opened = 1;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
-    int rc = o->flow_open(s->node, INNER(s), k, udp);
+    int rc = o->flow_open(s->node, INNER(s), k, udp, s->quic);
     if (rc || !host || !host[0]) return rc;
     return o->set_host && o->set_host(INNER(s), host) == 0 ? 0 : -1;
 }
@@ -1190,24 +1617,27 @@ static int pl_match(const void *ctx, const void *dst, const void *src) {
     return d->slot == s->slot;
 }
 
-static int pl_gen_stale(const void *node, int slot, unsigned gen) {
+static int pl_gen_stale(const void *node, int slot, unsigned gen, const struct pl_sess *s) {
     if (slot < 0 || !node) return 0;
     const struct pl_slot *sl = &g_pl.slot[slot];
     if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == gen) return 0;
-    for (int k = 0; k < PL_DRAINED; k++)
-        if (__atomic_load_n(&sl->drained[k], __ATOMIC_RELAXED) == gen + 1) return -1;
+    for (int k = 0; k < PL_DRAINED; k++) {
+        unsigned d = __atomic_load_n(&sl->drained[k], __ATOMIC_RELAXED);
+        if (d >> 1 != ((gen + 1) << 1) >> 1) continue;
+        return !(d & 1) || (s && s->udp && !s->quic) ? -1 : 1;
+    }
     return 1;
 }
 
 static int pl_stale(const void *ctx, const void *sess) {
     (void)ctx;
     struct pl_sess *s = (struct pl_sess *)sess;
-    int st = pl_gen_stale(s->node, s->slot, s->gen);
+    int st = pl_gen_stale(s->node, s->slot, s->gen, s);
     if (st < 0) s->slot = -1;
     return st > 0;
 }
 
-int pool_ref_stale(const struct xc_ref *r) { return pl_gen_stale(r->node, r->slot, r->gen) > 0; }
+int pool_ref_stale(const struct xc_ref *r) { return pl_gen_stale(r->node, r->slot, r->gen, NULL) > 0; }
 
 static void pl_ref_seen(const struct xc_ref *r, int rc, uint64_t started) { pl_seen(r->slot, r->gen, rc, started); }
 

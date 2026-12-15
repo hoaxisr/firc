@@ -17,6 +17,9 @@
 #include "sdpeer.h"
 #include "ttdial.h"
 #include "hpack.h"
+#include "roots.h"
+#include "svcget.h"
+#include "svcpeer.h"
 
 ssize_t __real_send(int fd, const void *b, size_t n, int fl);
 static long g_send_ok, g_send_again;
@@ -5151,7 +5154,7 @@ static int ttd_flow(struct ttd *t, int i, const char *host) {
     k.dst.b[3] = 4;
     k.dport = 443;
     tt_dialer.clear(&g_tts[i]);
-    if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 0)) return -1;
+    if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 0, 0)) return -1;
     if (host && tt_dialer.set_host(&g_tts[i], host)) return -1;
     struct xc_ref r = { &t->n, 0, 0 };
     return tt_mux.attach(&t->n, &g_tts[i], (uint16_t)i, &r);
@@ -5377,7 +5380,7 @@ static void t_ttd_stream_limit(void) {
         k.dport = 443;
         static struct tt_sess more[173];
         tt_dialer.clear(&more[i]);
-        tt_dialer.flow_open(&t.n, &more[i], &k, 0);
+        tt_dialer.flow_open(&t.n, &more[i], &k, 0, 0);
         struct xc_ref r = { &t.n, 0, 0 };
         tt_mux.attach(&t.n, &more[i], (uint16_t)(128 + i), &r);
     }
@@ -5470,6 +5473,168 @@ static void t_ttd_probe(void) {
     check_str("ttd probe: with the reason", "authentication or connection limit", why);
 }
 
+
+struct tsv { int lfd, status, relay; struct svp sv; };
+
+static void tsv_pump(int fd, int peer) {
+    static unsigned char in[65536];
+    size_t in_n = 0;
+    unsigned char b[16384];
+    for (;;) {
+        struct pollfd p[2] = { { .fd = fd, .events = POLLIN }, { .fd = peer, .events = POLLIN } };
+        if (poll(p, 2, 5000) <= 0) return;
+        if (p[1].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = read(peer, b, sizeof b);
+            if (r <= 0) {
+                pw(fd, FR_DATA, FLAG_END_STREAM, 1, NULL, 0);
+                return;
+            }
+            pw(fd, FR_DATA, 0, 1, b, (uint32_t)r);
+        }
+        if (p[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = read(fd, in + in_n, sizeof in - in_n);
+            if (r <= 0) return;
+            in_n += (size_t)r;
+            size_t at = 0;
+            while (in_n - at >= 9) {
+                uint32_t len = (uint32_t)in[at] << 16 | (uint32_t)in[at + 1] << 8 | in[at + 2];
+                if (in_n - at < 9 + len) break;
+                uint32_t sid = be32(in + at + 5) & 0x7fffffffu;
+                if (in[at + 3] == FR_DATA && sid == 1 && len && send(peer, in + at + 9, len, MSG_NOSIGNAL) < 0) return;
+                at += 9 + len;
+            }
+            memmove(in, in + at, in_n - at);
+            in_n -= at;
+        }
+    }
+}
+
+static void *tsv_run(void *a) {
+    struct tsv *p = a;
+    struct pollfd pl = { .fd = p->lfd, .events = POLLIN };
+    if (poll(&pl, 1, 4000) <= 0) return NULL;
+    int fd = accept(p->lfd, NULL, NULL);
+    if (fd < 0) return NULL;
+    unsigned char b[4096];
+    peer_drain(fd, b, sizeof b, 300);
+    pw(fd, FR_SETTINGS, 0, 0, NULL, 0);
+    char st[6] = { 0x08, 0x03 };
+    if (p->status == 200) pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    else {
+        snprintf(st + 2, 4, "%d", p->status);
+        pw(fd, FR_HEADERS, FLAG_END_HEADERS, 1, st, 5);
+    }
+    if (p->status == 200 && p->relay) tsv_pump(fd, p->sv.peer);
+    else peer_drain(fd, b, sizeof b, p->status == 200 ? 5000 : 300);
+    close(fd);
+    return NULL;
+}
+
+static int tsv_get(const char *url, int status, int tls, const char *answer, int timeout_s, int listen, struct tsv *p,
+                   int *st, long *ms) {
+    struct ttd t;
+    ttd_node(&t);
+    memset(p, 0, sizeof *p);
+    p->lfd = t.lfd;
+    p->status = status;
+    p->relay = answer != NULL;
+    if (p->relay) svp_start(&p->sv, tls, answer);
+    pthread_t th;
+    if (listen) pthread_create(&th, NULL, tsv_run, p);
+    else {
+        close(t.lfd);
+        t.lfd = -1;
+    }
+    struct svc_url u;
+    char e[128], why[256] = "";
+    probe_url_parse(url, &u.t, u.host, u.path, e, sizeof e);
+    snprintf(u.url, sizeof u.url, "%s", url);
+    *st = -7;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int rc = svc_get_with(tt_svc_open, &t.n, &u, timeout_s, st, why, sizeof why);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    *ms = (long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    if (listen) pthread_join(th, NULL);
+    if (p->relay) svp_join(&p->sv);
+    ttd_done(&t);
+    printf("     why: %s\n", why);
+    return rc;
+}
+
+static void tt_svc_http_403_fails(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    int rc = tsv_get("http://" SVP_HOST "/x", 200, 0, "HTTP/1.1 403 Forbidden\r\n\r\n", 3, 1, &p, &st, &ms);
+    check("tt svc http 403: fails", 0, rc);
+    check("tt svc http 403: the status", 403, st);
+    check("tt svc http 403: the service saw the GET", 1, !strncmp(p.sv.req, "GET /x HTTP/1.1\r\nHost: " SVP_HOST "\r\n", 36));
+}
+
+static void tt_svc_http_204_passes(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    int rc = tsv_get("http://" SVP_HOST ":8080/gen_204", 200, 0, "HTTP/1.1 204 No Content\r\n\r\n", 3, 1, &p, &st, &ms);
+    check("tt svc http 204: passes", 1, rc);
+    check("tt svc http 204: the status", 204, st);
+}
+
+static void tt_svc_https_200_passes(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    int rc = tsv_get("https://" SVP_HOST "/p", 200, 1, "HTTP/1.1 200 OK\r\n\r\n", 3, 1, &p, &st, &ms);
+    check("tt svc https 200: passes", 1, rc);
+    check("tt svc https 200: the status", 200, st);
+    check("tt svc https 200: TLS accepted", 1, p.sv.accepted);
+    check("tt svc https 200: the GET inside TLS", 1, !strncmp(p.sv.req, "GET /p HTTP/1.1\r\n", 17));
+}
+
+static void tt_svc_timeout_fails_with_zero_status(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    int rc = tsv_get("http://" SVP_HOST "/", 200, 0, NULL, 1, 1, &p, &st, &ms);
+    check("tt svc silent: fails", 0, rc);
+    check("tt svc silent: no status", 0, st);
+    check("tt svc silent: within the timeout", 1, ms >= 900 && ms < 1600);
+}
+
+static void tt_svc_unreachable_fails_with_zero_status(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    int rc = tsv_get("http://" SVP_HOST "/", 502, 0, NULL, 3, 1, &p, &st, &ms);
+    check("tt svc CONNECT 502: fails", 0, rc);
+    check("tt svc CONNECT 502: no status", 0, st);
+}
+
+static void tt_svc_dial_fail_minus_one(void) {
+    struct tsv p;
+    int st;
+    long ms;
+    check("tt svc nothing listens: -1", -1, tsv_get("http://" SVP_HOST "/", 200, 0, NULL, 2, 0, &p, &st, &ms));
+    check("tt svc nothing listens: no status", 0, st);
+    check("tt svc 407: -1", -1, tsv_get("http://" SVP_HOST "/", 407, 0, NULL, 2, 1, &p, &st, &ms));
+}
+
+static void t_tt_svc(void) {
+    if (svp_init() != 0) {
+        check("tt svc fixture", 0, -1);
+        return;
+    }
+    tls_set_cert_roots(svp_roots());
+    tt_svc_http_403_fails();
+    tt_svc_http_204_passes();
+    tt_svc_https_200_passes();
+    tt_svc_timeout_fails_with_zero_status();
+    tt_svc_unreachable_fails_with_zero_status();
+    tt_svc_dial_fail_minus_one();
+    tls_set_cert_roots(NULL);
+    svp_done();
+}
 
 struct ttq { int lfd, n, accepted, hold, timeout_s; int status[3]; const char *answer[3]; unsigned char got[3][4096]; size_t got_n[3]; };
 
@@ -5712,7 +5877,7 @@ static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dpor
     k.dport = dport;
     k.proto = 17;
     tt_dialer.clear(&g_tts[i]);
-    if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 1)) return -1;
+    if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 1, 0)) return -1;
     struct xc_ref r = { &t->n, 0, 0 };
     return tt_mux.attach(&t->n, &g_tts[i], (uint16_t)i, &r);
 }
@@ -6178,6 +6343,7 @@ int main(void) {
     t_xconn_seal_no_scratch();
     t_xconn_read_one_no_scratch();
     t_xconn_read_pass_no_scratch();
+    t_tt_svc();
 
     printf("\nxconnmatch: %s (%d failed)\n", fails ? "FAIL" : "ok", fails);
     return fails ? 1 : 0;

@@ -595,3 +595,90 @@ test.describe("The interface picker in the group dialog", () => {
     expect(daemon.moveUps).toEqual([]);
   });
 });
+
+test.describe("The check state per entry", () => {
+  const withCheck = (checks: Record<string, string>, iface: string | string[], extra = {}) =>
+    listed({
+      id: "0a000021",
+      interface: iface,
+      check: "https://chatgpt.com/",
+      interfaces: (Array.isArray(iface) ? iface : [iface]).map((name) => ({
+        name,
+        state: "alive",
+        since: SINCE,
+        error: "",
+        check: checks[name],
+      })),
+      ...extra,
+    });
+
+  const tag = (page: Page, id: string) => row(page, id).locator("[data-check]");
+
+  test("a blocked entry gets a red tag, an open one none", async ({ page }) => {
+    await setup(page, [withCheck({ wg0: "blocked", nwg0: "opens" }, ["wg0", "nwg0"])]);
+    await openPicker(page);
+    await expect(tag(page, "wg0")).toHaveText("Closed");
+    await expect(tag(page, "wg0")).toHaveAttribute("data-tone", "red");
+    await expect(tag(page, "nwg0")).toHaveCount(0);
+    await expect(row(page, "nwg0").locator(".iface-dot")).toHaveAttribute(
+      "title",
+      "Opens through this interface",
+    );
+  });
+
+  test("unknown is a grey question mark and unchecked a grey dash with a tooltip", async ({
+    page,
+  }) => {
+    await setup(page, [withCheck({ wg0: "unknown", nwg0: "unchecked" }, ["wg0", "nwg0"])]);
+    await openPicker(page);
+    await expect(tag(page, "wg0")).toHaveText("?");
+    await expect(tag(page, "wg0")).toHaveAttribute("data-tone", "grey");
+    await expect(tag(page, "nwg0")).toHaveText("—");
+    await expect(tag(page, "nwg0")).toHaveAttribute("title", "Not checked");
+  });
+
+  test("a single entry shows its badge and no chain or backup note", async ({ page }) => {
+    await setup(page, [withCheck({ wg0: "blocked" }, "wg0", { active: "wg0" })]);
+    await expect(closedValue(page)).toContainText("WireGuard Interface");
+    await expect(picker(page).locator(".iface-chain")).toHaveCount(0);
+    await expect(amber(page)).toHaveCount(0);
+    await openPicker(page);
+    await expect(tag(page, "wg0")).toHaveText("Closed");
+    await expect(tag(page, "nwg0")).toHaveCount(0);
+  });
+
+  test("the closed card shows the active entry's badge, and nothing for one that opens", async ({
+    page,
+  }) => {
+    await setup(page, [
+      withCheck({ wg0: "blocked" }, "wg0", { active: "wg0" }),
+      withCheck({ wg0: "opens", nwg0: "unknown" }, ["wg0", "nwg0"], {
+        id: "0a000022",
+        active: "nwg0",
+      }),
+      withCheck({ wg0: "opens", nwg0: "blocked" }, ["wg0", "nwg0"], {
+        id: "0a000023",
+        active: "wg0",
+      }),
+    ]);
+    const closedTag = (i: number) =>
+      page.locator(".group .iface-select").nth(i).locator(".selected-value [data-check]");
+    await expect(closedTag(0)).toHaveText("Closed");
+    await expect(closedTag(0)).toHaveAttribute("data-tone", "red");
+    await expect(closedTag(0)).toHaveAttribute("title", "Blocked through this interface");
+    await expect(closedTag(1)).toHaveText("?");
+    await expect(closedTag(2)).toHaveCount(0);
+  });
+
+  test("a card on a backup keeps its amber dot beside the badge", async ({ page }) => {
+    await setup(page, [withCheck({ wg0: "blocked", nwg0: "blocked" }, ["wg0", "nwg0"])]);
+    await expect(closedValue(page).locator("[data-check]")).toHaveText("Closed");
+    await expect(amber(page)).toHaveCount(1);
+  });
+
+  test("the tag reads Закрыт in Russian", async ({ page }) => {
+    await setup(page, [withCheck({ wg0: "blocked", nwg0: "opens" }, ["wg0", "nwg0"])], "ru");
+    await openPicker(page);
+    await expect(tag(page, "wg0")).toHaveText("Закрыт");
+  });
+});

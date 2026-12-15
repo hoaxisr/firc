@@ -30,6 +30,7 @@
   import { coverageLabel } from "../../../utils/device-picker";
   import { fetcher, HttpError } from "../../../utils/fetcher";
   import { resolverListProblem } from "../../../utils/resolver-validators";
+  import { checkSuggestions } from "../check-url";
   import { ifaceList, ifaceValue } from "../iface-list";
   import { intervalOptionsFor, parseIntervalSeconds } from "../intervals";
   import {
@@ -64,10 +65,18 @@
     mode: "create" | "edit";
     group?: Group | null;
     serverError?: string | null;
+    checkError?: string | null;
     live?: GroupLive;
   };
 
-  let { open, mode, group = null, serverError = null, live }: DialogProps = $props();
+  let {
+    open,
+    mode,
+    group = null,
+    serverError = null,
+    checkError = null,
+    live,
+  }: DialogProps = $props();
   const dispatch = createEventDispatcher();
 
   let name = $state("");
@@ -86,6 +95,8 @@
   let dnsServer = $state("");
   let cloudflare = $state(false);
   let fallbackOn = $state(true);
+  let checkUrl = $state("");
+  let checkErrorShown = $state<string | null>(null);
   let serverErrorShown = $state<string | null>(null); /* the daemon's, until the field is edited */
 
   let devicesDialogOpen = $state(false);
@@ -290,10 +301,14 @@
     cloudflare = group?.cloudflare ?? false;
     fallbackOn = group?.resolve?.fallback !== false;
     serverErrorShown = serverError;
+    checkUrl = group?.check ?? "";
+    checkErrorShown = checkError;
     void fetchResolvers();
     void loadTunnelDevices();
     seededFor = key;
   });
+
+  let suggestions = $derived(checkSuggestions(group?.rules));
 
   let devicesLabel = $derived(
     coverageLabel(devicesTarget.devices, hosts.list, policies.list, t, locale.current),
@@ -467,6 +482,7 @@
         viaGroup: viaOffered && row.viaGroup,
       })),
       resolve: submittedResolve(selectedInterface, group?.resolve, dnsMode, dnsServer, fallbackOn),
+      check: selectedInterface !== BLOCK && selectedInterface !== DNS ? checkUrl.trim() : "",
       cloudflare: selectedInterface !== BLOCK && selectedInterface !== DNS && cloudflare,
       ...(mode === "create" ? { position } : {}),
     };
@@ -613,6 +629,39 @@
         {devicesLabel}
       </button>
     </div>
+
+    {#if selectedInterface !== BLOCK && selectedInterface !== DNS}
+      <div class="field">
+        <label for="gd-check">{t("Check URL")}</label>
+        <div class="group-dialog-input-wrapper">
+          <span class="icon"><Link size={18} /></span>
+          <input
+            id="gd-check"
+            type="text"
+            list="gd-check-urls"
+            placeholder="https://chatgpt.com/"
+            bind:value={checkUrl}
+            oninput={() => (checkErrorShown = null)}
+            class:invalid={checkErrorShown !== null}
+            aria-invalid={checkErrorShown !== null}
+            aria-describedby={checkErrorShown !== null
+              ? "gd-check-error gd-check-hint"
+              : "gd-check-hint"}
+          />
+          <datalist id="gd-check-urls">
+            {#each suggestions as s}
+              <option value={s}></option>
+            {/each}
+          </datalist>
+        </div>
+        {#if checkErrorShown}
+          <span id="gd-check-error" class="field-error">{checkErrorShown}</span>
+        {/if}
+        <span id="gd-check-hint" class="dns-hint">
+          {t("Pick a page that opens without a browser check, for example https://chatgpt.com/")}
+        </span>
+      </div>
+    {/if}
 
     <div class="dns-block" id="gd-dns">
       <span class="lbl">{t("DNS")}</span>
@@ -1019,7 +1068,8 @@
     padding-left: 0;
   }
 
-  #gd-dns-server::-webkit-calendar-picker-indicator {
+  #gd-dns-server::-webkit-calendar-picker-indicator,
+  #gd-check::-webkit-calendar-picker-indicator {
     display: none !important;
   }
 

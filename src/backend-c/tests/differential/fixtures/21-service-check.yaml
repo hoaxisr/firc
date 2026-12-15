@@ -1,0 +1,19 @@
+configVersion: 0.8.2
+groups:
+  - id: 0000b001
+    name: AI
+    interface: nwg0
+    enable: true
+    check: https://chatgpt.com/
+    rules: []
+  - id: 0000b002
+    name: Video
+    interface: nwg0
+    enable: true
+    check: http://video.example:8080/health
+    rules: []
+  - id: 0000b003
+    name: Plain
+    interface: nwg0
+    enable: true
+    rules: []

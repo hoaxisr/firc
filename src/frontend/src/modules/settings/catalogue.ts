@@ -459,6 +459,20 @@ export const SECTIONS: Section[] = [
         ],
       ),
       row(
+        () => t("Service check interval"),
+        () =>
+          t(
+            "Seconds between two checks of a group's check URL through one node, 300 to 86400 seconds",
+          ),
+        [
+          {
+            key: "app.check.serviceInterval",
+            label: () => t("Service check interval"),
+            control: { kind: "number", unit: () => t("s") },
+          },
+        ],
+      ),
+      row(
         () => t("Check timeout"),
         () => t("Seconds a check may take, 1 to 30"),
         [

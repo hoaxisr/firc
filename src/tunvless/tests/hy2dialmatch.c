@@ -364,7 +364,7 @@ static int fl_open(int i, const struct vless_node *n, const char *ip, uint16_t p
     hy2_dialer.clear(&g_s[i]);
     g_used[i] = 1;
     g_fnode[i] = n;
-    return hy2_dialer.flow_open(n, &g_s[i], k, udp);
+    return hy2_dialer.flow_open(n, &g_s[i], k, udp, 0);
 }
 
 static int fl_attach(int i, unsigned gen) {

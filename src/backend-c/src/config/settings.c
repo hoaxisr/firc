@@ -57,6 +57,7 @@ const firc_setting_t firc_settings[] = {
     {"app.check.wanUrl", FIRC_SK_STRING, LIVE, AT(check.wan_url), 0, FIRC_APPLY_CHECK},
     {"app.check.interval", FIRC_SK_SEC, LIVE, AT(check.interval), 0, FIRC_APPLY_CHECK},
     {"app.check.timeout", FIRC_SK_SEC, LIVE, AT(check.timeout), 0, FIRC_APPLY_CHECK},
+    {"app.check.serviceInterval", FIRC_SK_SEC, LIVE, AT(check.service_interval), 0, FIRC_APPLY_CHECK},
     {"app.autolist.enabled", FIRC_SK_BOOL, LIVE, AT(autolist.enabled), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.group", FIRC_SK_STRING, LIVE, AT(autolist.group), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.failThreshold", FIRC_SK_U32, LIVE, AT(autolist.fail_threshold), 0, FIRC_APPLY_AUTOLIST},
@@ -461,6 +462,9 @@ firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
     }
     if (c->check.timeout < 1 * FIRC_DURATION_SEC || c->check.timeout > 30 * FIRC_DURATION_SEC) {
         REFUSE("app.check.timeout", "1 to 30 seconds");
+    }
+    if (c->check.service_interval < 300 * FIRC_DURATION_SEC || c->check.service_interval > 86400 * FIRC_DURATION_SEC) {
+        REFUSE("app.check.serviceInterval", "300 to 86400 seconds");
     }
     if (c->autolist.group != NULL && c->autolist.group[0] != '\0') {
         firc_id_t gid;

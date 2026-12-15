@@ -160,6 +160,9 @@ bool firc_app_group_still_routed(firc_app_t *app, firc_id_t id, uint32_t mark);
 typedef void (*firc_app_route_listener_fn)(void *ud);
 void firc_app_set_route_listener(firc_app_t *app, firc_app_route_listener_fn fn, void *ud);
 
+size_t firc_app_svc_urls(const firc_app_t *app, const char *device, const char **out, size_t cap);
+void firc_app_set_svc_listener(firc_app_t *app, void (*fn)(void *ud), void *ud);
+
 /* the DNS proxy is not listening: no group is live; going up arms the port remap and asks for a full pass */
 void firc_app_set_dns_down(firc_app_t *app, bool down);
 bool firc_app_dns_down_for_test(const firc_app_t *app);
@@ -170,7 +173,7 @@ void firc_app_set_tunnel_down(firc_app_t *app, firc_app_tunnel_down_fn down, voi
 
 typedef struct firc_app_ifaces {
     firc_ifchoice_t (*pick)(void *ud, const firc_group_t *g);
-    bool (*view)(void *ud, const char *name, firc_if_view_t *out);
+    bool (*view)(void *ud, const char *name, const char *url, firc_if_view_t *out);
     firc_err_t (*move_up)(void *ud, firc_id_t id);
     void (*settings)(void *ud, const firc_app_config_t *run);
     void *ud;
@@ -183,8 +186,9 @@ void firc_app_set_ifaces(firc_app_t *app, const firc_app_ifaces_t *h);
  * copy says; its error marks the running copy off and is returned. NULL: nothing to switch. */
 typedef firc_err_t (*firc_app_dnsstats_fn)(void *ud, bool on);
 firc_err_t firc_app_set_dnsstats(firc_app_t *app, firc_app_dnsstats_fn fn, void *ud);
-/* The watcher's view of one interface; false when nothing watches it. */
-bool firc_app_iface_view(const firc_app_t *app, const char *name, firc_if_view_t *out);
+/* The watcher's view of one interface and, with a url, its state there; false (view reset: unknown, unchecked) when
+ * nothing watches it. */
+bool firc_app_iface_view(const firc_app_t *app, const char *name, const char *url, firc_if_view_t *out);
 /* Moves a listed group back to its first entry: NOENT unknown group, INVAL one entry, NOSYS nothing checks it,
  * AGAIN not routed, STATE first entry not alive; takes nf_mu through the move, so never call it holding nf_mu. */
 firc_err_t firc_app_move_up(firc_app_t *app, firc_id_t id);

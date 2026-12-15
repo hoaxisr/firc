@@ -1,4 +1,9 @@
-export type MockIfaceState = { state: "alive" | "dead" | "unknown"; since: number; error: string };
+export type MockIfaceState = {
+  state: "alive" | "dead" | "unknown";
+  since: number;
+  error: string;
+  check?: "opens" | "blocked" | "unknown" | "unchecked";
+};
 
 type MockGroup = { interface: string | string[]; enable?: boolean };
 

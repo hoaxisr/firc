@@ -31,9 +31,11 @@
 #include "hy2dial.h"
 #include "hy2node.h"
 #include "ttdial.h"
+#include "svcget.h"
 #include "vldial.h"
 #include "stack.h"
 #include "pool.h"
+#include "svcurl.h"
 #include "ifcfg.h"
 #include "transport.h"
 #include "roots.h"
@@ -536,6 +538,11 @@ static int node_probe(const struct vless_node *v, int timeout_s, char *why, size
     return vless_probe_timed(v, timeout_s, why, why_n, hs, ttfb);
 }
 
+int svc_get(const struct vless_node *n, const struct svc_url *u, int timeout_s, int *status, char *why, size_t why_n) {
+    svc_open_fn open = n->proto == VLESS_PROTO_HY2 ? hy2_svc_open : n->proto == VLESS_PROTO_TT ? tt_svc_open : vless_svc_open;
+    return svc_get_with(open, n, u, timeout_s, status, why, why_n);
+}
+
 static int node_probe_op(const void *v, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     return node_probe(v, timeout_s, why, why_n, hs, ttfb);
 }
@@ -758,6 +765,9 @@ static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n)
     if (v->proto == VLESS_PROTO_TT) return tt_probe_ping(v, 1, timeout_s, why, why_n, NULL);
     return node_probe6(node, timeout_s, why, why_n);
 }
+static int pool_svc(const void *node, const struct svc_url *u, int timeout_s, int *status, char *why, size_t why_n) {
+    return svc_get(node, u, timeout_s, status, why, why_n);
+}
 static const char *pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;
 }
@@ -768,7 +778,7 @@ static unsigned node_kind(const void *node) {
 
 static const struct pool_proto g_proto = {
     .ops = &vless_dialer, .alt = {&hy2_dialer, &tt_dialer}, .kind = node_kind,
-    .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .name = pool_name,
+    .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .svc = pool_svc, .name = pool_name,
 };
 
 static int probe_walk(const int *c, size_t n) {
@@ -934,10 +944,23 @@ static void *ctl_thread(void *arg) {
     return NULL;
 }
 
+static int ctl_svc(int interval_s, const char *const *urls, size_t n) {
+    char why[128];
+    if (svc_set(urls, n, why, sizeof why)) {
+        fprintf(stderr, LOG_W "service URLs refused: %s\n", why);
+        return -1;
+    }
+    if (pool_svc_changed(interval_s)) {
+        fprintf(stderr, LOG_W "service URLs set but the pool did not take the change\n");
+        return -1;
+    }
+    return 0;
+}
+
 static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
-        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .refused = ctl_emit_refused,
+        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .refused = ctl_emit_refused, .svc = ctl_svc,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;

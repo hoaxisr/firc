@@ -6,6 +6,7 @@ import {
   clockMinutes,
   LIVE_LOOK,
   liveKind,
+  liveOfRecord,
   liveTooltip,
   type LiveKind,
 } from "../../src/modules/groups/live-state.ts";
@@ -279,5 +280,19 @@ describe("clockMinutes", () => {
   it("reads hours and minutes in the browser's zone, without seconds", () => {
     assert.strictEqual(clockMinutes(new Date(2026, 9, 14, 18, 28, 45).getTime() / 1000), "18:28");
     assert.strictEqual(clockMinutes(new Date(2026, 9, 14, 7, 5, 0).getTime() / 1000), "07:05");
+  });
+});
+
+describe("liveOfRecord and the check state", () => {
+  it("keeps the check of each entry", () => {
+    const interfaces = [
+      { name: "wg0", state: "alive", since: 1, error: "", check: "blocked" },
+      { name: "wg1", state: "alive", since: 1, error: "", check: "opens" },
+    ];
+    const got = liveOfRecord({ id: "0a000001", live: true, interfaces });
+    assert.deepStrictEqual(
+      got?.interfaces?.map((s) => s.check),
+      ["blocked", "opens"],
+    );
   });
 });

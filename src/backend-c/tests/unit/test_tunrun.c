@@ -4357,6 +4357,245 @@ TEST dfb_sync_ignores_other_events(void)
     PASS();
 }
 
+typedef struct {
+    int n;
+    char url[8][64];
+    int ok[8];
+    char dev[16];
+} svc_seen_t;
+
+static svc_seen_t g_svc_seen;
+
+static void svc_seen(void *ud, const char *device, const char *url, int ok)
+{
+    svc_seen_t *s = ud;
+    if (s->n < 8) {
+        snprintf(s->url[s->n], sizeof s->url[s->n], "%s", url);
+        s->ok[s->n] = ok;
+        snprintf(s->dev, sizeof s->dev, "%s", device);
+    }
+    s->n++;
+}
+
+static bool svc_seen_at_least(fx_t *f, const void *arg)
+{
+    (void)f;
+    return g_svc_seen.n >= *(const int *)arg;
+}
+
+static bool svc_state_is(fx_t *f, const void *arg)
+{
+    const int *want = arg;
+    return firc_tunrun_svc_state(f->run, "tunvless0", "https://a.test/") == *want;
+}
+
+#define SVC_A "{\"type\":\"svc\",\"url\":\"https://a.test/\",\"ok\":true}"
+#define SVC_B_BAD "{\"type\":\"svc\",\"url\":\"https://b.test/\",\"ok\":false}"
+#define SVC_B_OK "{\"type\":\"svc\",\"url\":\"https://b.test/\",\"ok\":true}"
+
+TEST tunrun_svc_state_kept_across_set_change(void)
+{
+    fx_t f;
+    ASSERT(fx_up(&f, 0));
+    memset(&g_svc_seen, 0, sizeof g_svc_seen);
+    firc_tunrun_on_svc(f.run, svc_seen, &g_svc_seen);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}\n" SVC_A "\n" SVC_B_BAD, 1);
+    const spec_t s[] = {{"a", 0, FIRC_UPLINK_AUTO, NULL, false}};
+    apply(&f, s, 1);
+    const char *ab[] = {"https://a.test/", "https://b.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", ab, 2);
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    int two = 2;
+    ASSERT(run_until(&f, svc_seen_at_least, &two, 3000));
+    ASSERT_EQ(2, g_svc_seen.n);
+    ASSERT_STR_EQ("tunvless0", g_svc_seen.dev);
+    ASSERT_STR_EQ("https://a.test/", g_svc_seen.url[0]);
+    ASSERT_EQ(1, g_svc_seen.ok[0]);
+    ASSERT_STR_EQ("https://b.test/", g_svc_seen.url[1]);
+    ASSERT_EQ(0, g_svc_seen.ok[1]);
+    ASSERT_EQ(1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    ASSERT_EQ(0, firc_tunrun_svc_state(f.run, "tunvless0", "https://b.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://c.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless9", "https://a.test/"));
+    const char *bc[] = {"https://b.test/", "https://c.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", bc, 2);
+    ASSERT_EQ(0, firc_tunrun_svc_state(f.run, "tunvless0", "https://b.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://c.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    const char *abc[] = {"https://a.test/", "https://b.test/", "https://c.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", abc, 3);
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    ASSERT_EQ(0, firc_tunrun_svc_state(f.run, "tunvless0", "https://b.test/"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST tunrun_svc_state_survives_a_child_restart(void)
+{
+    fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}\n" SVC_A, 1);
+    const spec_t s[] = {{"a", 0, FIRC_UPLINK_AUTO, NULL, false}};
+    apply(&f, s, 1);
+    const char *a[] = {"https://a.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", a, 1);
+    int one = 1;
+    ASSERT(run_until(&f, svc_state_is, &one, 3000));
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_EQ(2, run_until_starts(&f, "tunvless0", 2, 3000));
+    run_ms(&f, 300);
+    ASSERT_EQ(FIRC_TUN_ST_UP, status_of(&f, "a"));
+    ASSERT_EQ(1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST tunrun_svc_event_for_removed_url_ignored(void)
+{
+    fx_t f;
+    ASSERT(fx_up(&f, 0));
+    memset(&g_svc_seen, 0, sizeof g_svc_seen);
+    firc_tunrun_on_svc(f.run, svc_seen, &g_svc_seen);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_SLEEP", "0.3", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"active\",\"nodes\":[\"A\"]}\n" SVC_A "\n{\"type\":\"svc\",\"url\":\"notaurl\",\"ok\":true}\n"
+           SVC_B_OK,
+           1);
+    const spec_t s[] = {{"a", 0, FIRC_UPLINK_AUTO, NULL, false}};
+    apply(&f, s, 1);
+    const char *a[] = {"https://a.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", a, 1);
+    const char *b[] = {"https://b.test/", "notaurl"};
+    firc_tunrun_set_svc(f.run, "tunvless0", b, 2);
+    int one = 1;
+    ASSERT(run_until(&f, svc_seen_at_least, &one, 3000));
+    run_ms(&f, 200);
+    ASSERT_EQ(1, g_svc_seen.n);
+    ASSERT_STR_EQ("https://b.test/", g_svc_seen.url[0]);
+    ASSERT_EQ(1, firc_tunrun_svc_state(f.run, "tunvless0", "https://b.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "notaurl"));
+    const char *ab[] = {"https://a.test/", "https://b.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", ab, 2);
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    unsetenv("FAKE_SLEEP");
+    fx_down(&f);
+    PASS();
+}
+
+TEST tunrun_svc_desync_is_not_checked(void)
+{
+    fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    char dir[128];
+    snprintf(dir, sizeof dir, "%s", f.dir);
+    setenv("FAKE_STDIN_DIR", dir, 1);
+    setenv("FAKE_EVENTS", SVC_A, 1);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", ""));
+    const char *a[] = {"https://a.test/"};
+    firc_tunrun_set_svc(f.run, "tunvless0", a, 1);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    run_ms(&f, 300);
+    ASSERT_EQ(-2, firc_tunrun_svc_state(f.run, "tunvless0", "https://a.test/"));
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "svc ") == NULL);
+    unsetenv("FAKE_STDIN_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+static const char *g_src_urls[20];
+static size_t g_src_n;
+static int g_src_calls;
+
+static size_t svc_src(void *ud, const char *device, const char **out, size_t cap)
+{
+    (void)ud;
+    g_src_calls++;
+    if (strcmp(device, "tunvless0") != 0) {
+        return 0;
+    }
+    size_t n = g_src_n < cap ? g_src_n : cap;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = g_src_urls[i];
+    }
+    return n;
+}
+
+static bool stdin_has(fx_t *f, const void *arg)
+{
+    const dev_text_t *w = arg;
+    return strstr(stdin_of(f, w->dev), w->text) != NULL;
+}
+
+TEST tunrun_svc_source_feeds_every_apply_and_refresh(void)
+{
+    fx_t f;
+    ASSERT(fx_up(&f, 0));
+    firc_event_reset_for_test();
+    char dir[128];
+    snprintf(dir, sizeof dir, "%s", f.dir);
+    setenv("FAKE_STDIN_DIR", dir, 1);
+    g_src_urls[0] = "https://a.test/";
+    g_src_n = 1;
+    g_src_calls = 0;
+    firc_tunrun_set_svc_source(f.run, svc_src, NULL);
+    firc_tunrun_set_svc_interval(f.run, 600);
+    const spec_t s[] = {{"a", 0, FIRC_UPLINK_AUTO, NULL, false}, {"b", 1, FIRC_UPLINK_AUTO, NULL, false}};
+    apply(&f, s, 2);
+    ASSERT(g_src_calls >= 2);
+    const dev_text_t first = {"tunvless0", "\n\nsvc 600\nhttps://a.test/\n\n"};
+    ASSERT(run_until(&f, stdin_has, &first, 3000));
+    static char many[17][32];
+    for (size_t i = 0; i < 17; i++) {
+        snprintf(many[i], sizeof many[i], "https://h%zu.test/", i);
+        g_src_urls[i] = many[i];
+    }
+    g_src_n = 17;
+    firc_tunrun_svc_refresh(f.run);
+    firc_tunrun_svc_refresh(f.run);
+    const dev_text_t cut = {"tunvless0", "https://h14.test/\nhttps://h15.test/\n\n"};
+    ASSERT(run_until(&f, stdin_has, &cut, 3000));
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "h16") == NULL);
+    ASSERT(strstr(stdin_of(&f, "tunvless1"), "svc ") == NULL);
+    ASSERT_EQ(1, journal_count("tunvless0", "more than 16 service URLs; only the first 16 are checked"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://h15.test/"));
+    ASSERT_EQ(-1, firc_tunrun_svc_state(f.run, "tunvless0", "https://h16.test/"));
+    unsetenv("FAKE_STDIN_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+TEST tunrun_svc_reaches_a_tunnel_spawned_by_a_body(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    static sub_srv_t srv;
+    set_x_body("vless://" U "@a.example:443?security=none#A\n");
+    ASSERT(sub_srv_start(&srv, 500));
+    subs_up(&f);
+    ASSERT(g_subs != NULL);
+    char dir[128];
+    snprintf(dir, sizeof dir, "%s", f.dir);
+    setenv("FAKE_STDIN_DIR", dir, 1);
+    g_src_urls[0] = "https://a.test/";
+    g_src_n = 1;
+    firc_tunrun_set_svc_source(f.run, svc_src, NULL);
+    apply_yaml(&f, "tunnels:\n" XY_TUN("a", "0", "x", ""));
+    ASSERT_EQ(0, starts_of(&f, "tunvless0"));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 3000));
+    const dev_text_t want = {"tunvless0", "\n\nsvc 300\nhttps://a.test/\n\n"};
+    bool got = run_until(&f, stdin_has, &want, 3000);
+    sub_srv_stop(&srv);
+    unsetenv("FAKE_STDIN_DIR");
+    ASSERT(got);
+    fx_down(&f);
+    PASS();
+}
+
 SUITE(tunrun)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -4391,6 +4630,12 @@ SUITE(tunrun)
     RUN_TEST(a_body_change_updates_only_the_tunnel_using_it);
     RUN_TEST(an_apply_sweeps_unused_cache_files);
     RUN_TEST(desync_spawns_without_sources);
+    RUN_TEST(tunrun_svc_state_kept_across_set_change);
+    RUN_TEST(tunrun_svc_state_survives_a_child_restart);
+    RUN_TEST(tunrun_svc_event_for_removed_url_ignored);
+    RUN_TEST(tunrun_svc_desync_is_not_checked);
+    RUN_TEST(tunrun_svc_source_feeds_every_apply_and_refresh);
+    RUN_TEST(tunrun_svc_reaches_a_tunnel_spawned_by_a_body);
     RUN_TEST(desync_kernel_tcp_off_publishes_port_and_flag);
     RUN_TEST(a_nodes_tunnel_publishes_no_desync_flag);
     RUN_TEST(desync_flag_is_published_before_the_child_is_ready);

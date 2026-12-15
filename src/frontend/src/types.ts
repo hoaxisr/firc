@@ -151,6 +151,7 @@ export const GroupSchema = object({
   resolve: fallback(GroupResolveSchema, DEFAULT_RESOLVE),
   resolver: optional(GroupResolverSchema),
   cloudflare: fallback(boolean(), false),
+  check: optional(string()),
   block: optional(fallback(picklist(BLOCK_ANSWERS), "null")),
   icon: fallback(optional(pipe(string(), regex(/^[A-Za-z0-9._+&!-]{1,64}$/))), undefined),
 });

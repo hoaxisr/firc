@@ -86,6 +86,7 @@
 
 struct daemon {
     firc_loop_t *loop;
+    bool svc_posted;
     firc_dnsproxy_t *proxy;
     firc_doh_t *doh;
     firc_logrep_t pool_said;
@@ -272,9 +273,26 @@ static bool iw_tunnel_starting(void *ud, const char *dev, int64_t *since_ms) {
     return d->tunrun != NULL && firc_tunrun_device_starting(d->tunrun, dev, since_ms);
 }
 
-static firc_err_t iw_queue(void *ud, const char *name, uint32_t mark, uint32_t gen) {
+static firc_err_t iw_queue(void *ud, const firc_ifcheck_job_t *job) {
     struct daemon *d = ud;
-    return d->ifcheck != NULL ? firc_ifcheck_queue(d->ifcheck, name, mark, gen) : FIRC_ERR_STATE;
+    return d->ifcheck != NULL ? firc_ifcheck_queue(d->ifcheck, job) : FIRC_ERR_STATE;
+}
+
+static int iw_svc_state(void *ud, const char *dev, const char *url) {
+    struct daemon *d = ud;
+    return d->tunrun != NULL ? firc_tunrun_svc_state(d->tunrun, dev, url) : -1;
+}
+
+static bool iw_resolver(void *ud, const firc_group_t *g, const char *iface, char *out, size_t cap, uint16_t *port) {
+    struct daemon *d = ud;
+    firc_resolver_addr_t fw[FIRC_RESOLVE_MAX_SERVERS];
+    size_t n = firc_kn_resolvers_for(d->resolvers, iface, fw, FIRC_RESOLVE_MAX_SERVERS);
+    return firc_resolve_plain_for(g, fw, firc_resolve_drop_pool(fw, n, d->pool), out, cap, port);
+}
+
+static void iw_svc(void *ud, const char *device, const char *url, int ok) {
+    struct daemon *d = ud;
+    if (d->ifwatch != NULL) { firc_ifwatch_svc(d->ifwatch, device, url, ok == 1); }
 }
 
 static void iw_results(void *ud, const firc_ifcheck_result_t *r, size_t n) {
@@ -286,12 +304,24 @@ static firc_ifchoice_t iw_pick(void *ud, const firc_group_t *g) {
     return firc_ifwatch_pick(((struct daemon *)ud)->ifwatch, g);
 }
 
-static bool iw_view(void *ud, const char *name, firc_if_view_t *out) {
-    return firc_ifwatch_view(((struct daemon *)ud)->ifwatch, name, out);
+static bool iw_view(void *ud, const char *name, const char *url, firc_if_view_t *out) {
+    return firc_ifwatch_view(((struct daemon *)ud)->ifwatch, name, url, out);
 }
 
 static firc_err_t iw_move_up(void *ud, firc_id_t id) {
     return firc_ifwatch_move_up(((struct daemon *)ud)->ifwatch, id);
+}
+
+static int svc_interval_s(const firc_app_config_t *run) {
+    return (int)(run->check.service_interval / FIRC_DURATION_SEC);
+}
+
+static void tun_settings(void *ud, const firc_app_config_t *run) {
+    struct daemon *d = ud;
+    if (d->tunrun != NULL) {
+        firc_tunrun_set_check_url(d->tunrun, run->check.url);
+        firc_tunrun_set_svc_interval(d->tunrun, svc_interval_s(run));
+    }
 }
 
 static void iw_settings(void *ud, const firc_app_config_t *run) {
@@ -300,7 +330,23 @@ static void iw_settings(void *ud, const firc_app_config_t *run) {
     firc_ifcheck_settings_t s;
     firc_ifcheck_settings_from(run, &s);
     firc_ifcheck_configure(d->ifcheck, &s);
-    if (d->tunrun != NULL) { firc_tunrun_set_check_url(d->tunrun, run->check.url); }
+    tun_settings(ud, run);
+}
+
+static size_t svc_urls(void *ud, const char *device, const char **out, size_t cap) {
+    return firc_app_svc_urls(ud, device, out, cap);
+}
+
+static void svc_refresh(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    struct daemon *d = ud;
+    d->svc_posted = false;
+    if (d->tunrun != NULL) { firc_tunrun_svc_refresh(d->tunrun); }
+}
+
+static void svc_groups_changed(void *ud) {
+    struct daemon *d = ud;
+    if (!d->svc_posted) { d->svc_posted = firc_loop_post(d->loop, svc_refresh, d) == FIRC_OK; }
 }
 
 static void daemon_teardown(struct daemon *d)
@@ -314,6 +360,7 @@ static void daemon_teardown(struct daemon *d)
     firc_ifwatch_free(d->ifwatch);
     d->ifwatch = NULL;
     firc_tunnels_api_close(d->tunnels_ctx);
+    firc_app_set_svc_listener(d->app, NULL, NULL);
     firc_app_set_tunnel_down(d->app, NULL, NULL);
     if (d->tunrun != NULL) { firc_tunrun_set_subs(d->tunrun, NULL); }
     if (d->rid_timer != 0 && d->loop != NULL) {
@@ -1683,6 +1730,9 @@ int main(int argc, char **argv)
             firc_tunrun_set_router(d.tunrun, &router);
         }
         firc_tunrun_set_check_url(d.tunrun, running->check.url);
+        firc_tunrun_set_svc_interval(d.tunrun, svc_interval_s(running));
+        firc_tunrun_set_svc_source(d.tunrun, svc_urls, d.app);
+        firc_app_set_svc_listener(d.app, svc_groups_changed, &d);
         (void)firc_tunrun_start(d.tunrun, tunnels_ok ? &tunnels : NULL);
         firc_tunnels_free(&tunnels);
     }
@@ -1699,14 +1749,19 @@ int main(int argc, char **argv)
                               .tunnel_down = iw_tunnel_down,
                               .tunnel_starting = iw_tunnel_starting,
                               .queue = iw_queue,
+                              .svc_state = iw_svc_state,
+                              .resolver = iw_resolver,
                               .ud = &d};
     d.ifwatch = d.ifcheck != NULL ? firc_ifwatch_new(&iw) : NULL;
     if (d.ifwatch == NULL) {
         FIRC_ERROR("interface lists: no memory for their checks; every group stays on its first interface");
         firc_ifcheck_free(d.ifcheck);
         d.ifcheck = NULL;
+        firc_app_ifaces_t hooks = {.settings = tun_settings, .ud = &d};
+        firc_app_set_ifaces(d.app, &hooks);
     } else {
         iw_settings(&d, firc_app_running_settings(d.app));
+        if (d.tunrun != NULL) { firc_tunrun_on_svc(d.tunrun, iw_svc, &d); }
         firc_app_ifaces_t hooks = {
             .pick = iw_pick, .view = iw_view, .move_up = iw_move_up, .settings = iw_settings, .ud = &d};
         firc_app_set_ifaces(d.app, &hooks);

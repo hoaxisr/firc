@@ -343,7 +343,7 @@ test("the interface check shows its four fields and saves the interval as a live
   );
   await expect(section.getByRole("textbox", { name: "WAN check URL" })).toHaveValue("");
   await expect(section.getByRole("spinbutton", { name: "Check timeout" })).toHaveValue("5");
-  const interval = section.getByRole("spinbutton", { name: "Check interval" });
+  const interval = section.getByRole("spinbutton", { name: "Check interval", exact: true });
   await expect(interval).toHaveValue("30");
   await interval.fill("45");
   await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -586,4 +586,35 @@ test("the iperf3 server is typed in as host and port, next to a server list", as
     .toEqual([
       { settings: { "app.speedtest.host": "192.168.1.10", "app.speedtest.ports": "5300-5310" } },
     ]);
+});
+
+test("the service check interval saves live and a refused value shows the bound", async ({
+  page,
+}) => {
+  const puts: any[] = [];
+  await openSettings(page, async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON();
+      puts.push(body);
+      if (body.settings["app.check.serviceInterval"] < 300) {
+        await route.fulfill({
+          status: 400,
+          json: { error: "300 to 86400 seconds", field: "app.check.serviceInterval" },
+        });
+        return;
+      }
+      await route.fulfill({ json: { applied: ["app.check.serviceInterval"], pendingRestart: [] } });
+      return;
+    }
+    await route.fulfill({ json: answer() });
+  });
+  const section = page.locator('[data-section="check"]');
+  const interval = section.getByRole("spinbutton", { name: "Service check interval" });
+  await expect(interval).toHaveValue("300");
+  await interval.fill("299");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("300 to 86400 seconds");
+  expect(puts).toEqual([{ settings: { "app.check.serviceInterval": 299 } }]);
 });

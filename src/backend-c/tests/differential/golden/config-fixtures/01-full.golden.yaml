@@ -44,6 +44,7 @@ app:
     wanUrl: ""
     interval: 30s
     timeout: 5s
+    serviceInterval: 10m0s
   autolist:
     enabled: false
     group: ""

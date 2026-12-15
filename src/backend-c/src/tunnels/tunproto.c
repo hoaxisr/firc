@@ -346,6 +346,20 @@ static bool parse_refused(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool parse_svc(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "url");
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    if (!cJSON_IsString(u) || u->valuestring == NULL || !cJSON_IsBool(ok))
+        return false;
+    size_t n = strlen(u->valuestring);
+    if (n > FIRC_TUN_SVC_URL_MAX)
+        return false;
+    memcpy(out->svc_url, u->valuestring, n + 1);
+    out->svc_ok = cJSON_IsTrue(ok);
+    return true;
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -368,6 +382,10 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     if (strcmp(type, "check") == 0) {
         out->kind = FIRC_TEV_CHECK;
         return parse_check(root, out);
+    }
+    if (strcmp(type, "svc") == 0) {
+        out->kind = FIRC_TEV_SVC;
+        return parse_svc(root, out);
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;
@@ -461,7 +479,8 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     }
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
-              parse_fields(root, type->valuestring, out) && (out->kind != FIRC_TEV_DSY || !escaped_nul(line, len));
+              parse_fields(root, type->valuestring, out) &&
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC) || !escaped_nul(line, len));
     cJSON_Delete(root);
     if (!ok) {
         memset(out, 0, sizeof(*out));

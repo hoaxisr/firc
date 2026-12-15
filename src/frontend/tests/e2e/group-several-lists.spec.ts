@@ -302,6 +302,7 @@ test.describe("A group with several lists", () => {
     const overflow = () => input.evaluate((el) => getComputedStyle(el).textOverflow);
     const scrollLeft = () => input.evaluate((el) => el.scrollLeft);
 
+    await input.scrollIntoViewIfNeeded();
     const box = (await input.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await expect(input).not.toBeFocused();

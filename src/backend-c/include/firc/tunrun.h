@@ -176,6 +176,16 @@ void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t l
 
 void firc_tunrun_set_check_url(firc_tunrun_t *t, const char *url);
 
+typedef void (*firc_tunrun_svc_fn)(void *ud, const char *device, const char *url, int ok);
+typedef size_t (*firc_tunrun_svc_src_fn)(void *ud, const char *device, const char **out, size_t cap);
+
+void firc_tunrun_set_svc(firc_tunrun_t *t, const char *device, const char *const *urls, size_t n);
+void firc_tunrun_set_svc_interval(firc_tunrun_t *t, int seconds);
+int firc_tunrun_svc_state(const firc_tunrun_t *t, const char *device, const char *url);
+void firc_tunrun_on_svc(firc_tunrun_t *t, firc_tunrun_svc_fn cb, void *ud);
+void firc_tunrun_set_svc_source(firc_tunrun_t *t, firc_tunrun_svc_src_fn fn, void *ud);
+void firc_tunrun_svc_refresh(firc_tunrun_t *t);
+
 /* Sends the v4 prefixes of p as close to tunvless<dev> when it is ready with a port; dropped otherwise. Returns the
    commands sent, each acked by one closed() call; 0 when dropped. */
 int firc_tunrun_close(firc_tunrun_t *t, uint8_t dev, const firc_nf_prefix_t *p, size_t n);

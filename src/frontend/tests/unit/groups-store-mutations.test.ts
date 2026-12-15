@@ -334,6 +334,16 @@ describe("GroupsStore mutations and validation", () => {
     ...(position ? { position } : {}),
   });
 
+  it("createGroupFromDialog carries the check URL, and omits an empty one", async () => {
+    const store = createStore([]);
+    await withPatchedGlobal("document", { querySelector: () => null }, async () => {
+      await store.createGroupFromDialog({ ...dialogPayload(), check: "https://a.example/" } as any);
+      await store.createGroupFromDialog({ ...dialogPayload(), check: "" } as any);
+    });
+    const checks = store.data.map((g: any) => g.check);
+    assert.deepStrictEqual(checks, ["https://a.example/", undefined]);
+  });
+
   // Catches: createGroupFromDialog pushing last whatever the chosen position.
   it("a group created at the start is first", async () => {
     const store = createStore([makeGroup("g1"), makeGroup("g2")]);

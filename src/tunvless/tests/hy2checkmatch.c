@@ -25,6 +25,8 @@
 #include "roots.h"
 #include "scrypto.h"
 #include "certgen.h"
+#include "svcget.h"
+#include "svcpeer.h"
 #include "unit.h"
 
 static uint64_t ms_now(void) {
@@ -178,10 +180,32 @@ struct srv {
     pthread_t th;
     int stop, running;
     unsigned delay_ms;
+    int relay_fd;
+    const char *relay_addr;
+    size_t relay_off;
 };
 
 static struct srv g_srv;
 static const struct qc_filter *g_srv_filter;
+
+static void relay_step(struct srv *s) {
+    if (s->relay_fd < 0 || !s->relay_addr) return;
+    struct hp_st *st = NULL;
+    for (int i = 0; i < HP_MAXST && !st; i++)
+        if (s->p.st[i].used && s->p.st[i].responded && !strcmp(s->p.st[i].addr, s->relay_addr)) st = &s->p.st[i];
+    if (!st) return;
+    if (st->seen.n > s->relay_off) {
+        if (send(s->relay_fd, st->seen.p + s->relay_off, st->seen.n - s->relay_off, MSG_NOSIGNAL) < 0) return;
+        s->relay_off = st->seen.n;
+    }
+    uint8_t b[16384];
+    ssize_t r = recv(s->relay_fd, b, sizeof b, MSG_DONTWAIT);
+    if (r > 0) hp_put(&st->out, b, (size_t)r);
+    else if (r == 0) {
+        st->out.fin = 1;
+        s->relay_fd = -1;
+    }
+}
 
 static void *srv_main(void *arg) {
     struct srv *s = arg;
@@ -195,6 +219,7 @@ static void *srv_main(void *arg) {
         struct epoll_event e;
         if (epoll_wait(ep, &e, 1, t) > 0) (void)qc_on_readable(s->p.q);
         if (qc_timeout_ms(s->p.q) == 0) (void)qc_on_timer(s->p.q);
+        relay_step(s);
         hp_drain(&s->p);
         if (s->close_on_auth && s->p.auth_done && !s->close_sent) {
             s->close_sent = 1;
@@ -212,6 +237,9 @@ static uint16_t srv_start(struct srv *s, const char *bind, unsigned delay_ms) {
     s->running = 0;
     s->delay_ms = delay_ms;
     s->close_on_auth = s->close_sent = 0;
+    s->relay_fd = -1;
+    s->relay_addr = NULL;
+    s->relay_off = 0;
     hp_init(&s->p, g_pat);
     s->p.keep = 1;
     struct qc_srv_cfg sc;
@@ -1521,6 +1549,125 @@ static void the_send_budgets_follow_the_memory(void) {
     budget_check("1024 MiB", 1024, 16L << 20, 2L << 20, 16L << 20);
 }
 
+static char g_both[64];
+
+static int both_roots(void) {
+    char pem[8192];
+    FILE *f = fopen(svp_roots(), "r");
+    if (!f) return -1;
+    size_t k = fread(pem, 1, sizeof pem - 1, f);
+    fclose(f);
+    snprintf(g_both, sizeof g_both, "%s", "/tmp/hy2checkmatch-both-XXXXXX");
+    int fd = mkstemp(g_both);
+    if (fd < 0) return -1;
+    size_t cn = strlen(g_ca_pem);
+    int rc = write(fd, g_ca_pem, cn) == (ssize_t)cn && write(fd, pem, k) == (ssize_t)k ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
+struct svr { int rc, st; char why[256]; uint64_t ms; struct svp sv; };
+
+static void svc_round(const char *url, const char *addr, int tls, const char *answer, const char *mute,
+                      const char *auth, int timeout_s, struct svr *o) {
+    memset(o, 0, sizeof *o);
+    uint16_t port = srv_start(&g_srv, "127.0.0.1", 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    if (auth) n.auth = auth;
+    g_srv.p.mute[0] = mute;
+    if (addr) {
+        g_srv.p.echo = 0;
+        g_srv.relay_addr = addr;
+        g_srv.relay_fd = svp_start(&o->sv, tls, answer);
+    }
+    struct svc_url u;
+    char e[128];
+    probe_url_parse(url, &u.t, u.host, u.path, e, sizeof e);
+    snprintf(u.url, sizeof u.url, "%s", url);
+    o->st = -7;
+    uint64_t t0 = ms_now();
+    o->rc = svc_get_with(hy2_svc_open, &n, &u, timeout_s, &o->st, o->why, sizeof o->why);
+    o->ms = ms_now() - t0;
+    srv_end(&g_srv);
+    if (addr) svp_join(&o->sv);
+    srv_free(&g_srv);
+    printf("     why: %s, %llu ms\n", o->why, (unsigned long long)o->ms);
+}
+
+static void hy2_svc_http_403_fails(void) {
+    struct svr o;
+    svc_round("http://" SVP_HOST "/x", SVP_HOST ":80", 0, "HTTP/1.1 403 Forbidden\r\n\r\n", NULL, NULL, 6, &o);
+    check("hy2 svc http 403: fails", 0, o.rc);
+    check("hy2 svc http 403: the status", 403, o.st);
+    check("hy2 svc http 403: the service saw the GET", 1, !strncmp(o.sv.req, "GET /x HTTP/1.1\r\nHost: " SVP_HOST "\r\n", 36));
+}
+
+static void hy2_svc_http_204_passes(void) {
+    struct svr o;
+    svc_round("http://" SVP_HOST ":8080/gen_204", SVP_HOST ":8080", 0, "HTTP/1.1 204 No Content\r\n\r\n", NULL, NULL, 6, &o);
+    check("hy2 svc http 204: passes", 1, o.rc);
+    check("hy2 svc http 204: the status", 204, o.st);
+}
+
+static void hy2_svc_https_200_passes(void) {
+    struct svr o;
+    svc_round("https://" SVP_HOST "/p", SVP_HOST ":443", 1, "HTTP/1.1 200 OK\r\n\r\n", NULL, NULL, 6, &o);
+    check("hy2 svc https 200: passes", 1, o.rc);
+    check("hy2 svc https 200: the status", 200, o.st);
+    check("hy2 svc https 200: TLS accepted", 1, o.sv.accepted);
+    check("hy2 svc https 200: the GET inside TLS", 1, !strncmp(o.sv.req, "GET /p HTTP/1.1\r\n", 17));
+}
+
+static void hy2_svc_timeout_fails_with_zero_status(void) {
+    struct svr o;
+    svc_round("http://" SVP_HOST "/", NULL, 0, NULL, SVP_HOST ":80", NULL, 2, &o);
+    check("hy2 svc silent: fails", 0, o.rc);
+    check("hy2 svc silent: no status", 0, o.st);
+    check("hy2 svc silent: within the timeout", 1, o.ms >= 1500 && o.ms < 2600u * g_tx);
+}
+
+static void hy2_svc_refused_fails_with_zero_status(void) {
+    struct svr o;
+    memset(&o, 0, sizeof o);
+    uint16_t port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv.p.refuse_addr = SVP_HOST ":80";
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    struct svc_url u;
+    char e[128];
+    probe_url_parse("http://" SVP_HOST "/", &u.t, u.host, u.path, e, sizeof e);
+    o.rc = svc_get_with(hy2_svc_open, &n, &u, 4, &o.st, o.why, sizeof o.why);
+    srv_free(&g_srv);
+    printf("     why: %s\n", o.why);
+    check("hy2 svc refused by the node: fails", 0, o.rc);
+    check("hy2 svc refused by the node: no status", 0, o.st);
+}
+
+static void hy2_svc_dial_fail_minus_one(void) {
+    struct svr o;
+    svc_round("http://" SVP_HOST "/", NULL, 0, NULL, NULL, "wrong", 4, &o);
+    check("hy2 svc wrong password: -1", -1, o.rc);
+    check("hy2 svc wrong password: no status", 0, o.st);
+}
+
+static void hy2_svc_cases(void) {
+    if (svp_init() != 0 || both_roots() != 0) {
+        check("hy2 svc fixture", 0, -1);
+        return;
+    }
+    tls_set_cert_roots(g_both);
+    hy2_svc_http_403_fails();
+    hy2_svc_http_204_passes();
+    hy2_svc_https_200_passes();
+    hy2_svc_timeout_fails_with_zero_status();
+    hy2_svc_refused_fails_with_zero_status();
+    hy2_svc_dial_fail_minus_one();
+    tls_set_cert_roots(g_roots);
+    unlink(g_both);
+    svp_done();
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *tx = getenv("QC_TEST_TIME_X");
@@ -1559,6 +1706,7 @@ int main(void) {
     the_probe_never_hops_and_asks_the_down_rate();
     the_send_budgets_follow_the_memory();
     the_budgets_read_the_machines_memory();
+    hy2_svc_cases();
     if (g_roots[0]) unlink(g_roots);
     return unit_done("hy2checkmatch");
 }

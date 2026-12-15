@@ -549,8 +549,9 @@ static int dsy_has_data(const void *sess) {
     return 0;
 }
 
-static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
     (void)ctx;
+    (void)quic;
     struct dsy_sess *s = sess;
     free(s->flight);
     s->flight = NULL;

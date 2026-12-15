@@ -1222,7 +1222,7 @@ static void t_up_write_size(void) {
     memset(&s, 0, offsetof(struct vl_sess, dg));
     s.t.link.fd = -1;
     vless_dialer.clear(&s);
-    vless_dialer.flow_open(&g_node, &s, &k, 0);
+    vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
     v4 = vless_dialer.up_write(&g_node, &s);
     vless_dialer.set_host(&s, "example.com");
     host = vless_dialer.up_write(&g_node, &s);
@@ -1233,12 +1233,12 @@ static void t_up_write_size(void) {
     g_whole = 0;
     k.v6 = 1;
     vless_dialer.clear(&s);
-    vless_dialer.flow_open(&g_node, &s, &k, 0);
+    vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
     v6 = vless_dialer.up_write(&g_node, &s);
     k.v6 = 0;
     snprintf(g_node.flow, sizeof g_node.flow, "xtls-rprx-vision");
     vless_dialer.clear(&s);
-    vless_dialer.flow_open(&g_node, &s, &k, 0);
+    vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
     vis = vless_dialer.up_write(&g_node, &s);
     g_node.flow[0] = 0;
     check(v4 == 8192 - 26 && host == 8192 - 34 && v6 == 8192 - 38 && vis == 8192 &&
@@ -1589,7 +1589,7 @@ static void t_vision_xudp_up(void) {
     memset(s, 0, offsetof(struct vl_sess, dg));
     s->t.link.fd = -1;
     vless_dialer.clear(s);
-    int fo = vless_dialer.flow_open(&g_node, s, &c->key, 1);
+    int fo = vless_dialer.flow_open(&g_node, s, &c->key, 1, 0);
     g_wire_on = 1;
     g_wire_n = 0;
     g_send_szn = 0;
@@ -1647,7 +1647,7 @@ static struct vl_sess *down_sess(int udp) {
     s.t.link.fd = -1;
     vless_dialer.clear(&s);
     snprintf(g_node.flow, sizeof g_node.flow, "xtls-rprx-vision");
-    vless_dialer.flow_open(&g_node, &s, &k, udp);
+    vless_dialer.flow_open(&g_node, &s, &k, udp, 0);
     return &s;
 }
 
@@ -2745,7 +2745,8 @@ static int f_has_data(const void *sess) {
 }
 static int g_fopen_fail;
 static struct flow_key g_fopen_key;
-static int f_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int f_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
+    (void)quic;
     g_fopen_key = *k;
     if (g_fopen_fail) return -1;
     struct fsess *s = sess;
@@ -2934,8 +2935,23 @@ static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *t
     ck_set(CK_TARGET_NO_DATA, NULL);
     return -1;
 }
+enum { SV_PASS, SV_FAIL, SV_DEAD };
+static int g_svc_v[FN_N][SVC_MAX];
+static int g_svc_gets[FN_N][SVC_MAX];
+static uint64_t g_svc_slow_ms;
+static int f_svc(const void *node, const struct svc_url *u, int t, int *status, char *why, size_t n) {
+    (void)t;
+    int i = (int)((const struct fnode *)node - g_fn), k = svc_index(u->url);
+    g_pl_clock_ms += g_svc_slow_ms;
+    if (k < 0) return -1;
+    g_svc_gets[i][k]++;
+    int v = g_svc_v[i][k];
+    *status = v == SV_PASS ? 200 : v == SV_FAIL ? 403 : 0;
+    if (v != SV_PASS) snprintf(why, n, "test service fails");
+    return v == SV_PASS ? 1 : v == SV_FAIL ? 0 : -1;
+}
 static const char *f_name(const void *node) { return ((const struct fnode *)node)->name; }
-static const struct pool_proto f_proto = { .ops = &f_ops, .probe = f_probe, .name = f_name };
+static const struct pool_proto f_proto = { .ops = &f_ops, .probe = f_probe, .svc = f_svc, .name = f_name };
 static const struct pool_proto *g_pproto = &f_proto;
 
 static int g_cand[FN_N] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 };
@@ -3279,7 +3295,7 @@ static void t_pool_spares(void) {
     pl_clear(dst);
     pl_clear(src);
     struct flow_key k = pm_key(1, htonl(0x5db80001u));
-    pl_flow_open(&g_pl, dst, &k, 0);
+    pl_flow_open(&g_pl, dst, &k, 0, 0);
     pthread_mutex_lock(&g_pl.mu);
     pl_bind(s, 1 - d->slot);
     pthread_mutex_unlock(&g_pl.mu);
@@ -3295,7 +3311,7 @@ static void t_pool_spares(void) {
     pl_check(1);
     pl_clear(dst);
     pl_clear(src);
-    pl_flow_open(&g_pl, dst, &k, 0);
+    pl_flow_open(&g_pl, dst, &k, 0, 0);
     pthread_mutex_lock(&g_pl.mu);
     pl_bind(s, 1 - d->slot);
     pthread_mutex_unlock(&g_pl.mu);
@@ -3828,7 +3844,7 @@ static void *thr_conn(void *arg) {
     while (!__atomic_load_n(&g_thr_stop, __ATOMIC_ACQUIRE)) {
         pl_clear(d);
         pl_clear(sp);
-        pl_flow_open(&g_pl, d, &k, 0);
+        pl_flow_open(&g_pl, d, &k, 0, 0);
         pthread_mutex_lock(&g_pl.mu);
         int s = pl_pick(&k);
         if (s >= 0) pl_bind((struct pl_sess *)sp, s);
@@ -3902,7 +3918,7 @@ static void t_pin_dials_the_named_node(void) {
     int hits = 0;
     for (int i = 0; i < 20; i++) {
         g_pl_ops.clear(g_pin);
-        if (pool_flow_open_on(g_pin, 2, &k, 0, NULL) == 0 && pin_dial() == &g_fn[2]) hits++;
+        if (pool_flow_open_on(g_pin, 2, &k, 0, 0, NULL) == 0 && pin_dial() == &g_fn[2]) hits++;
         k.sport++;
     }
     check(hits == 20, "a pinned session dials its node, 20 times out of 20");
@@ -3916,12 +3932,12 @@ static void t_pin_survives_a_dead_slot(void) {
     pl_check(1);
     struct flow_key k = pm_key(52100, 0x0b0b0b0bu);
     g_pl_ops.clear(g_pin);
-    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1 && pool_flow_open_on(g_pin, 2, &k, 0, NULL) == 0 &&
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 1 && pool_flow_open_on(g_pin, 2, &k, 0, 0, NULL) == 0 &&
               pin_dial() == &g_fn[2],
           "a pinned node outside the active slots is still dialled");
     g_pl.slot[1].up = 0;
     g_pl_ops.clear(g_pin);
-    check(pool_flow_open_on(g_pin, 1, &k, 0, NULL) == 0 && pin_dial() == &g_fn[1],
+    check(pool_flow_open_on(g_pin, 1, &k, 0, 0, NULL) == 0 && pin_dial() == &g_fn[1],
           "a pinned node whose slot is down is still dialled");
     g_pl.slot[1].up = 1;
     g_pl_ops.clear(g_pin);
@@ -3945,8 +3961,8 @@ static void t_pin_never_takes_a_spare(void) {
         sp->state = SPARE_READY;
         sp->born_ns = now_ns();
         g_pl_ops.clear(g_pin);
-        if (pin) pool_flow_open_on(g_pin, 2, &k, 0, NULL);
-        else g_pl_ops.flow_open(&g_pl, g_pin, &k, 0);
+        if (pin) pool_flow_open_on(g_pin, 2, &k, 0, 0, NULL);
+        else g_pl_ops.flow_open(&g_pl, g_pin, &k, 0, 0);
         took[pin] = spare_checkout(g_pin);
         if (pin) pinned_node = ((struct pl_sess *)g_pin)->node;
     }
@@ -4040,8 +4056,8 @@ static void t_pool_v6_none_refuses_v6_only(void) {
     pl_clear(s6);
     pl_clear(s4);
     struct flow_key k6 = pkey6(2000, 1), k4 = pm_key(2000, htonl(0x5db80001u));
-    check(pl_flow_open(&g_pl, s6, &k6, 0) == -1, "v6: no v6-capable node — a v6 flow does not open");
-    check(pl_flow_open(&g_pl, s4, &k4, 0) == 0, "v6: no v6-capable node — a v4 flow opens");
+    check(pl_flow_open(&g_pl, s6, &k6, 0, 0) == -1, "v6: no v6-capable node — a v6 flow does not open");
+    check(pl_flow_open(&g_pl, s4, &k4, 0, 0) == 0, "v6: no v6-capable node — a v4 flow opens");
     g_v6ok[0] = 1;
     pl_check(0);
     g_pl.slot[0].up = 0;
@@ -4163,19 +4179,19 @@ static void t_pool_v6_spare_on_v4_node_kept(void) {
     sp->born_ns = now_ns();
     g_pl_ops.clear(sess);
     struct flow_key k6 = pkey6(3000, 3);
-    int opened = g_pl_ops.flow_open(&g_pl, sess, &k6, 0);
+    int opened = g_pl_ops.flow_open(&g_pl, sess, &k6, 0, 0);
     int took = spare_checkout(sess);
     check(opened == 0 && took == -1 && sp->state == SPARE_READY && ((struct pl_sess *)sess)->slot == 0,
           "v6: a v6 flow does not take a spare on a v4-only node, and the spare stays");
     g_pl_ops.clear(sess);
     struct flow_key k4 = pm_key(3001, htonl(0x5db80003u));
-    g_pl_ops.flow_open(&g_pl, sess, &k4, 0);
+    g_pl_ops.flow_open(&g_pl, sess, &k4, 0, 0);
     check(spare_checkout(sess) == 0, "v6: the same spare goes to a v4 flow");
     pthread_mutex_lock(&g_pl.mu);
     pl_bind(ps, 0);
     pthread_mutex_unlock(&g_pl.mu);
     g_pl_ops.clear(sess);
-    g_pl_ops.flow_open(&g_pl, sess, &k6, 0);
+    g_pl_ops.flow_open(&g_pl, sess, &k6, 0, 0);
     check(pl_match(&g_pl, sess, spare) == 1, "v6: a spare on the v6 node suits a v6 flow");
     *sp = save;
     g_pl_ops.clear(sess);
@@ -5190,7 +5206,7 @@ static void fb_done(void) {
 
 static int fb_drained_has(const struct pl_slot *sl, unsigned v) {
     for (int k = 0; k < PL_DRAINED; k++)
-        if (sl->drained[k] == v) return 1;
+        if (sl->drained[k] == v << 1) return 1;
     return 0;
 }
 
@@ -5296,6 +5312,229 @@ static void t_pool_fb_move_flows(void) {
     if (c) conn_reset(c, &g_tun);
     pm_drain(NULL, NULL);
     fb_done();
+}
+
+static size_t q_long(unsigned char *out, unsigned char first, uint32_t version, unsigned char len) {
+    size_t p = 0;
+    out[p++] = first;
+    out[p++] = (unsigned char)(version >> 24);
+    out[p++] = (unsigned char)(version >> 16);
+    out[p++] = (unsigned char)(version >> 8);
+    out[p++] = (unsigned char)version;
+    out[p++] = 8;
+    for (int i = 0; i < 8; i++) out[p++] = (unsigned char)(0x10 + i);
+    out[p++] = 0;
+    out[p++] = 0;
+    out[p++] = 0x40;
+    out[p++] = len;
+    for (int i = 0; i < 20; i++) out[p++] = 0xaa;
+    return p;
+}
+
+static void t_quic_flag_v1_initial(void) {
+    unsigned char b[64];
+    size_t n = q_long(b, 0xc3, 0x00000001u, 20);
+    check(n == 38 && dsyq_is_initial(b, n) == 1, "quic flag: a v1 Initial (type 00) is QUIC");
+    check(dsyq_is_initial(b, n - 1) == 0, "quic flag: a v1 Initial one byte short of its length is not");
+    b[0] = 0xd3;
+    check(dsyq_is_initial(b, n) == 0, "quic flag: a v1 0-RTT (type 01) is not an Initial");
+}
+
+static void t_quic_flag_v2_initial(void) {
+    unsigned char b[64];
+    size_t n = q_long(b, 0xd3, 0x6b3343cfu, 20);
+    check(dsyq_is_initial(b, n) == 1, "quic flag: a v2 Initial (type 01) is QUIC");
+    b[0] = 0xc3;
+    check(dsyq_is_initial(b, n) == 0, "quic flag: v2 with type 00 (its Retry) is not an Initial");
+}
+
+static void t_quic_flag_draft29(void) {
+    unsigned char b[64];
+    size_t n = q_long(b, 0xc3, 0xff00001du, 20);
+    check(dsyq_is_initial(b, n) == 1, "quic flag: a draft-29 Initial is QUIC");
+}
+
+static void t_quic_flag_short_header_not_quic(void) {
+    unsigned char b[64];
+    b[0] = 0x43;
+    for (int i = 1; i < 40; i++) b[i] = (unsigned char)i;
+    check(dsyq_is_initial(b, 40) == 0, "quic flag: a short-header packet is not an Initial");
+}
+
+static void t_quic_flag_garbage_not_quic(void) {
+    static const unsigned char dns[] = { 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                         0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00,
+                                         0x00, 0x01, 0x00, 0x01 };
+    unsigned char b[64];
+    check(dsyq_is_initial(dns, sizeof dns) == 0, "quic flag: a DNS query is not QUIC");
+    size_t n = q_long(b, 0xc3, 0x00000002u, 20);
+    check(dsyq_is_initial(b, n) == 0, "quic flag: an unknown version is not QUIC");
+    n = q_long(b, 0xc3, 0x00000000u, 20);
+    check(dsyq_is_initial(b, n) == 0, "quic flag: version negotiation is not an Initial");
+    n = q_long(b, 0xc3, 0x00000001u, 19);
+    check(dsyq_is_initial(b, n - 1) == 0, "quic flag: a length under 20 is not an Initial");
+    check(dsyq_is_initial(b, 6) == 0 && dsyq_is_initial(b, 0) == 0, "quic flag: a stump is not QUIC");
+}
+
+#define CUT_DST 0x0b0b0b0du
+
+static struct conn *cut_udp(uint16_t sport, const unsigned char *d, size_t n) {
+    struct flow_key k = pm_key(sport, CUT_DST);
+    k.proto = 17;
+    udp_packet(&g_tun, NULL, &k, d, n, 0);
+    struct conn *c = conn_find(&k);
+    if (!c) return NULL;
+    for (int i = 0; i < 3000 && !__atomic_load_n(&c->done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!__atomic_load_n(&c->done, __ATOMIC_ACQUIRE) || conn_ready(c, &g_tun)) return NULL;
+    pm_drain(NULL, NULL);
+    return conn_find(&k);
+}
+
+static void cut_slot0(int cut) {
+    pthread_mutex_lock(&g_pl.mu);
+    if (cut) pl_hand_cut(&g_pl.slot[0], 1);
+    else pl_hand(&g_pl.slot[0], 1);
+    pthread_mutex_unlock(&g_pl.mu);
+    stack_nodes_changed();
+}
+
+static void cut_clear(void) {
+    while (g_live_n) conn_reset(&g_conns[g_live[0]], &g_tun);
+    pm_drain(NULL, NULL);
+    all_alive();
+}
+
+static void t_pool_cut_resets_tcp(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    struct conn *a = pm_open(52400, CUT_DST);
+    check(a && ((const struct pl_sess *)SESS(a))->node == &g_fn[0], "cut tcp fixture: a connection on node 0");
+    if (!a) return;
+    struct flow_key ka = a->key;
+    cut_slot0(1);
+    pm_sweep();
+    unsigned fl;
+    pm_drain(&fl, NULL);
+    check(!conn_find(&ka) && (fl & TCP_RST), "cut: a TCP connection of the old node gets RST");
+    cut_clear();
+}
+
+static void t_pool_cut_resets_quic(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    unsigned char b[64];
+    size_t n = q_long(b, 0xc3, 0x00000001u, 20);
+    struct conn *q = cut_udp(52401, b, n);
+    check(q && ((const struct pl_sess *)SESS(q))->quic == 1 && ((const struct pl_sess *)SESS(q))->udp == 1,
+          "cut quic fixture: a flow opened by a v1 Initial is marked QUIC");
+    if (!q) return;
+    struct flow_key kq = q->key;
+    cut_slot0(1);
+    pm_sweep();
+    check(!conn_find(&kq), "cut: a QUIC flow of the old node is reset");
+    cut_clear();
+}
+
+static void t_pool_cut_keeps_udp(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    struct conn *u = cut_udp(52402, (const unsigned char *)"ping", 4);
+    check(u && ((const struct pl_sess *)SESS(u))->quic == 0 && ((const struct pl_sess *)SESS(u))->udp == 1,
+          "cut udp fixture: a flow opened by a plain datagram is not QUIC");
+    if (!u) return;
+    struct flow_key ku = u->key;
+    cut_slot0(1);
+    pm_sweep();
+    struct conn *c = conn_find(&ku);
+    const struct pl_sess *ps = c ? SESS(c) : NULL;
+    check(ps && ps->slot == -1 && ps->node == &g_fn[0], "cut: a plain UDP flow finishes on the old node");
+    cut_clear();
+}
+
+static void t_pool_hand_uncut_keeps_all(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    unsigned char b[64];
+    size_t n = q_long(b, 0xd3, 0x6b3343cfu, 20);
+    struct conn *a = pm_open(52403, CUT_DST);
+    struct conn *q = cut_udp(52404, b, n);
+    struct conn *u = cut_udp(52405, (const unsigned char *)"ping", 4);
+    check(a && q && u && ((const struct pl_sess *)SESS(q))->quic == 1,
+          "uncut fixture: TCP, QUIC and UDP flows on node 0");
+    if (!a || !q || !u) {
+        cut_clear();
+        return;
+    }
+    struct flow_key ka = a->key, kq = q->key, ku = u->key;
+    struct xc_ref r = { &g_fn[0], 0, g_pl.slot[0].gen };
+    cut_slot0(0);
+    pm_sweep();
+    int kept = 1;
+    struct flow_key ks[3] = { ka, kq, ku };
+    for (int i = 0; i < 3; i++) {
+        struct conn *c = conn_find(&ks[i]);
+        const struct pl_sess *ps = c ? SESS(c) : NULL;
+        kept &= ps && ps->slot == -1 && ps->node == &g_fn[0];
+    }
+    check(kept, "uncut hand: TCP, QUIC and UDP flows all finish on the old node");
+    check(pool_ref_stale(&r) == 0, "uncut hand: the old node's link is not stale");
+    cut_clear();
+}
+
+static void t_pool_dead_resets_udp(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    struct conn *u = cut_udp(52406, (const unsigned char *)"ping", 4);
+    check(u != NULL, "dead udp fixture: a plain UDP flow on node 0");
+    if (!u) return;
+    struct flow_key ku = u->key;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    check(g_pl.slot[0].node != 0, "dead udp fixture: node 0 replaced");
+    pm_sweep();
+    check(!conn_find(&ku), "dead node: a plain UDP flow is reset too");
+    cut_clear();
+}
+
+static struct conn *cut_pending(uint16_t sport) {
+    pm_send(sport, CUT_DST, 1000, 0, TCP_SYN, NULL, 0);
+    struct flow_key k = pm_key(sport, CUT_DST);
+    struct conn *c = conn_find(&k);
+    if (!c || !c->pending) return NULL;
+    for (int i = 0; i < 3000 && !__atomic_load_n(&c->done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return __atomic_load_n(&c->done, __ATOMIC_ACQUIRE) ? c : NULL;
+}
+
+static void t_pool_cut_pending_connect_resets(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    struct conn *c = cut_pending(52407);
+    check(c != NULL, "cut pending fixture: a TCP connect done but not ready");
+    if (!c) return;
+    struct flow_key k = c->key;
+    pm_drain(NULL, NULL);
+    cut_slot0(1);
+    int r = conn_ready(c, &g_tun);
+    unsigned fl;
+    pm_drain(&fl, NULL);
+    check(r == 1 && !conn_find(&k) && (fl & TCP_RST), "cut: a TCP connect pending at the cut gets RST");
+    cut_clear();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    c = cut_pending(52408);
+    check(c != NULL, "uncut pending fixture: a TCP connect done but not ready");
+    if (!c) return;
+    k = c->key;
+    cut_slot0(0);
+    r = conn_ready(c, &g_tun);
+    check(r == 0 && conn_find(&k) != NULL, "uncut hand: a TCP connect pending at the hand goes on");
+    cut_clear();
 }
 
 static void t_pool_fb_second_fails(void) {
@@ -5759,6 +5998,740 @@ static void t_pool_check_event_not_for_v6(void) {
     g_pproto = &f_proto;
 }
 
+static const char *const g_su[3] = { "http://a.test/", "http://b.test/", "http://c.test/" };
+
+static void svc_urls_from(const char *const *u, size_t n, int interval_s) {
+    char why[128];
+    svc_set(u, n, why, sizeof why);
+    pool_svc_changed(interval_s);
+}
+
+static void svc_urls(size_t n) { svc_urls_from(g_su, n, 300); }
+
+static void svc_start(int active, int ncand) {
+    all_alive();
+    memset(g_svc_v, 0, sizeof g_svc_v);
+    memset(g_svc_gets, 0, sizeof g_svc_gets);
+    g_svc_slow_ms = 0;
+    svc_urls(0);
+    pool_new(active, POOL_BY_CONNECTION, ncand);
+    g_pl_clock_ms = CT;
+    for (int i = 0; i < g_pl.n; i++) g_pl.slot[i].due = CT + 60000;
+}
+
+static void svc_end(void) {
+    svc_urls(0);
+    memset(g_svc_v, 0, sizeof g_svc_v);
+    g_svc_slow_ms = 0;
+    g_pool_fb = 0;
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void svc_bits(int c, unsigned known, unsigned pass) {
+    pthread_mutex_lock(&g_pl.mu);
+    struct pl_cand *r = pl_rec(c);
+    r->svc_known = (uint16_t)known;
+    r->svc_pass = (uint16_t)pass;
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static unsigned svc_known_of(int c) { return pl_peek(c) ? pl_peek(c)->svc_known : 0; }
+static unsigned svc_pass_of(int c) { return pl_peek(c) ? pl_peek(c)->svc_pass : 0; }
+
+static int svc_gets_all(void) {
+    int s = 0;
+    for (int i = 0; i < FN_N; i++)
+        for (int k = 0; k < SVC_MAX; k++) s += g_svc_gets[i][k];
+    return s;
+}
+
+static void svc_confirm_fail(int slot) {
+    pl_svc_check(slot);
+    g_pl_clock_ms += 3000;
+    pl_svc_check(slot);
+}
+
+static int svc_due_any(uint64_t t) {
+    int any = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < g_pl.n; i++) {
+        const struct pl_slot *sl = &g_pl.slot[i];
+        if (sl->due <= t || (sl->kick && sl->up)) any = 1;
+        if (g_pl.svc_n && sl->node >= 0 && sl->up && sl->svc_due <= t) any = 1;
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    return any;
+}
+
+static int svc_next_code(int *c) {
+    pthread_mutex_lock(&g_pl.mu);
+    int i = pl_next(c);
+    pthread_mutex_unlock(&g_pl.mu);
+    return i;
+}
+
+static void t_pool_svc_separate_due(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    int live = 0, gets = 0, other = 0, last[2] = { -9, -9 }, at_end = 0;
+    for (uint64_t t = CT; t <= CT + 300000; t += 1000) {
+        g_pl_clock_ms = t;
+        while (svc_due_any(t)) {
+            int c = -1, i = svc_next_code(&c);
+            if (t == CT + 300000 && at_end < 2) last[at_end++] = i;
+            if (i == PL_NEXT_SVC && c == 0) { pl_svc_check(c); gets++; }
+            else if (i == 0) { pl_check(0); live++; }
+            else { other++; break; }
+        }
+    }
+    check(live == 5 && gets == 2 && other == 0,
+          "svc due: over 300 s five liveness checks at 60 s and two service GETs at 0 and 300 s");
+    check(last[0] == 0 && last[1] == PL_NEXT_SVC, "svc due: both due at once, the liveness check goes first");
+    check(g_pl.slot[0].svc_due == CT + 600000 && g_pl.slot[0].due == CT + 360000,
+          "svc due: the next GET 300 s on, the next liveness check 60 s on");
+    svc_end();
+}
+
+static void t_pool_svc_none_no_code(void) {
+    svc_start(1, 2);
+    g_pl_clock_ms = 0;
+    uint64_t now = pl_now_ms();
+    g_pl.slot[0].due = now + 200;
+    g_pl.slot[0].svc_due = 0;
+    int c = -5;
+    int a = svc_next_code(&c);
+    check(a == 0 && c == -5, "no service URLs: a slot's service due never yields a service pass");
+    svc_urls(1);
+    g_pl.slot[0].due = pl_now_ms() + 600000;
+    int b = svc_next_code(&c);
+    check(b == PL_NEXT_SVC && c == 0, "one service URL: the slot's service due yields a service pass on slot 0");
+    svc_end();
+}
+
+static void t_pool_svc_one_get_per_pass(void) {
+    svc_start(1, 3);
+    svc_urls(3);
+    g_svc_slow_ms = 8000;
+    pl_svc_check(0);
+    check(svc_gets_all() == 1 && g_svc_gets[0][0] == 1 && g_pl_clock_ms == CT + 8000 && g_pl.slot[0].svc_next == 1 &&
+              g_pl.slot[0].svc_due == CT + 8000,
+          "svc pass: one GET of the first URL, the next URL due at once");
+    pl_svc_check(0);
+    pl_svc_check(0);
+    check(svc_gets_all() == 3 && g_svc_gets[0][1] == 1 && g_svc_gets[0][2] == 1 && g_pl_clock_ms == CT + 24000 &&
+              g_pl.slot[0].svc_next == 0 && g_pl.slot[0].svc_due == CT + 24000 + 300000,
+          "svc pass: three passes ask three URLs, the round's end waits 300 s");
+    svc_bits(0, 3, 0);
+    memset(g_svc_gets, 0, sizeof g_svc_gets);
+    uint64_t when = 0;
+    check(fb_pick(&when) == 1, "svc pass: node 0 fails two URLs, node 1 is the candidate");
+    uint64_t t0 = g_pl_clock_ms;
+    pl_fb_probe(1);
+    check(svc_gets_all() == 1 && g_svc_gets[1][0] == 1 && g_pl_clock_ms == t0 + 8000 && g_pl.fb_cand == 1,
+          "svc pass: the candidate's first pass asks one URL");
+    check(fb_pick(&when) == 1, "svc pass: the candidate's second URL is due at once");
+    pl_fb_probe(1);
+    check(svc_gets_all() == 2 && g_svc_gets[1][1] == 1 && g_pl_clock_ms == t0 + 16000 &&
+              g_pl.fb_at == t0 + 16000 + 3000,
+          "svc pass: the second pass asks the second URL, the confirmation waits 3 s");
+    svc_end();
+}
+
+static void t_pool_svc_single_fail_no_move(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    pl_svc_check(0);
+    uint64_t when = 0;
+    check(svc_known_of(0) == 0 && g_pl.slot[0].svc_next == 0 && g_pl.slot[0].svc_due == CT + 3000 &&
+              fb_pick(&when) == -1,
+          "svc doubt: one failure records nothing, the URL is asked again in 3 s, no candidate");
+    g_svc_v[0][0] = SV_PASS;
+    g_pl_clock_ms = CT + 3000;
+    pl_svc_check(0);
+    check(svc_known_of(0) == 1 && svc_pass_of(0) == 1 && g_pl.slot[0].svc_due == CT + 3000 + 300000 &&
+              g_pl.slot[0].node == 0 && fb_pick(&when) == -1,
+          "svc doubt: the retry passes, the node passes, the slot stays");
+    svc_end();
+}
+
+static void t_pool_svc_candidate_twice(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    uint64_t when = 0;
+    check(svc_known_of(0) == 1 && svc_pass_of(0) == 0 && fb_pick(&when) == 1,
+          "svc candidate: a second failure 3 s on is recorded, node 1 is the candidate");
+    pl_fb_probe(1);
+    check(g_pl.fb_cand == 1 && g_pl.fb_at == CT + 6000 && g_svc_gets[1][0] == 1, "svc candidate: its first GET passes, held 3 s");
+    g_svc_v[1][0] = SV_FAIL;
+    g_pl_clock_ms = CT + 6000;
+    pl_fb_probe(1);
+    check(g_pl.slot[0].node == 0 && g_pl.fb_cand == -1 && g_svc_gets[1][0] == 2 && svc_known_of(1) == 1 &&
+              svc_pass_of(1) == 0,
+          "svc candidate: its second GET fails, no move, its failure recorded");
+    svc_end();
+}
+
+static void t_pool_svc_due_now_after_start_and_take(void) {
+    svc_start(1, 3);
+    check(g_pl.slot[0].svc_due <= CT, "svc due: after the start the slot's GET is due at once");
+    svc_urls(1);
+    check(g_pl.slot[0].svc_due == CT && g_pl.slot[0].svc_next == 0, "svc due: a new URL set is due at once");
+    pl_svc_check(0);
+    g_fn[0].alive = 0;
+    g_pl_clock_ms = CT + 1000;
+    pl_check(0);
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_pl.slot[0].svc_due == CT + 1000 && g_pl.slot[0].svc_next == 0,
+          "svc due: a refill takes node 1, its GET is due at once");
+    g_pl.slot[0].svc_due = CT + 900000;
+    g_fn[0].alive = 1;
+    g_pl.cf.failback = 1;
+    g_pl_clock_ms = CT + 301000;
+    pl_fb_probe(0);
+    g_pl_clock_ms = CT + 304000;
+    pl_fb_probe(0);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[0].svc_due == CT + 304000,
+          "svc due: a failback move to node 0, its GET is due at once");
+    svc_end();
+}
+
+static void t_pool_svc_unfit_higher_probed_once_per_interval(void) {
+    svc_start(1, 3);
+    g_pl.cf.failback = 1;
+    svc_urls(2);
+    g_pl.slot[0].node = 1;
+    svc_bits(0, 3, 1);
+    svc_bits(1, 3, 3);
+    g_svc_v[0][1] = SV_FAIL;
+    uint64_t when = 0;
+    check(fb_pick(&when) == 0, "svc higher: node 0 above the slot's fails a URL, still a failback candidate");
+    pl_fb_probe(0);
+    check(g_svc_gets[0][0] == 0 && g_svc_gets[0][1] == 1 && g_pl.fb_cand == -1 && g_pl.slot[0].node == 1,
+          "svc higher: its probe asks only the URL it failed, fails again, no move");
+    check(fb_pick(&when) == -1 && when == CT + 300000, "svc higher: next asked one service interval later");
+    g_pl_clock_ms = CT + 299999;
+    check(fb_pick(&when) == -1, "svc higher: not a millisecond before");
+    g_pl_clock_ms = CT + 300000;
+    check(fb_pick(&when) == 0, "svc higher: at the interval it is the candidate again");
+    svc_end();
+}
+
+static unsigned svc_unfit_move(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    pl_fb_probe(1);
+    g_pl_clock_ms = CT + 6000;
+    unsigned g = g_pl.slot[0].gen;
+    pl_fb_probe(1);
+    return g;
+}
+
+static int svc_drained_cut(const struct pl_slot *sl, unsigned v) {
+    for (int k = 0; k < PL_DRAINED; k++)
+        if (sl->drained[k] == (v << 1 | 1)) return 1;
+    return 0;
+}
+
+static void t_pool_svc_unfit_moves_to_fit(void) {
+    unsigned g = svc_unfit_move();
+    const struct pl_slot *sl = &g_pl.slot[0];
+    check(sl->node == 1 && sl->up && sl->gen == g + 1 && svc_drained_cut(sl, g + 1) && g_svc_gets[1][0] == 2,
+          "svc unfit: node 1 passes twice 3 s apart, the slot moves to it with a cut drain");
+    check(sl->svc_due == CT + 6000 && g_pl.fb_cand == -1, "svc unfit: the new node's GET is due at once");
+    svc_end();
+}
+
+static void t_pool_svc_none_fit_no_move(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    uint64_t when = 0;
+    check(fb_pick(&when) == 1, "svc none fit: node 1 not yet asked is the candidate");
+    pl_fb_probe(1);
+    check(g_pl.fb_cand == -1 && svc_known_of(1) == 1 && svc_pass_of(1) == 0 && fb_pick(&when) == -1 &&
+              when == CT + 3000 + 300000,
+          "svc none fit: node 1 fails too, no move, it is asked again one interval later");
+    g_pl_clock_ms = CT + 3000 + 299999;
+    check(fb_pick(&when) == -1, "svc none fit: not a millisecond before the interval");
+    g_pl_clock_ms = CT + 3000 + 300000;
+    check(fb_pick(&when) == 1, "svc none fit: at the interval node 1 is the candidate again");
+    pl_fb_probe(1);
+    check(g_pl.fb_cand == -1 && g_svc_gets[1][0] == 2 && g_pl.slot[0].node == 0 && fb_pick(&when) == -1 &&
+              when == CT + 3000 + 600000,
+          "svc none fit: it fails again, the slot stays, next asked one more interval later");
+    svc_end();
+}
+
+static void t_pool_svc_candidate_blip_retried(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    pl_fb_probe(1);
+    check(g_pl.fb_cand == -1 && svc_known_of(1) == 1 && svc_pass_of(1) == 0, "svc blip: node 1 fails its one GET, recorded");
+    g_svc_v[1][0] = SV_PASS;
+    g_pl_clock_ms = CT + 3000 + 300000;
+    uint64_t when = 0;
+    check(fb_pick(&when) == 1, "svc blip: one interval later node 1 is asked again");
+    pl_fb_probe(1);
+    check(g_pl.fb_cand == 1 && g_pl.fb_at == CT + 306000 && svc_pass_of(1) == 1, "svc blip: it passes now, held 3 s");
+    g_pl_clock_ms = CT + 306000;
+    pl_fb_probe(1);
+    check(g_pl.slot[0].node == 1 && g_svc_gets[1][0] == 3, "svc blip: it passes again, the slot moves to node 1");
+    svc_end();
+}
+
+static void t_pool_svc_retry_one_per_interval(void) {
+    svc_start(1, 4);
+    svc_urls(1);
+    for (int c = 0; c < 4; c++) g_svc_v[c][0] = SV_FAIL;
+    svc_bits(1, 1, 0);
+    svc_bits(2, 1, 0);
+    svc_bits(3, 1, 0);
+    svc_confirm_fail(0);
+    uint64_t t = CT + 3000, when = 0;
+    int seq[4];
+    for (int r = 0; r < 4; r++) {
+        g_pl_clock_ms = t + (uint64_t)r * 300000;
+        seq[r] = fb_pick(&when);
+        if (seq[r] >= 0) pl_fb_probe(seq[r]);
+        int again = fb_pick(&when);
+        check(again == -1 && when == t + (uint64_t)(r + 1) * 300000,
+              "svc retry: one unfit candidate per interval, the rest wait for the next");
+    }
+    check(seq[0] == 1 && seq[1] == 2 && seq[2] == 3 && seq[3] == 1 && g_svc_gets[1][0] == 2 && g_svc_gets[2][0] == 1 &&
+              g_svc_gets[3][0] == 1 && g_pl.slot[0].node == 0,
+          "svc retry: the candidates take turns, the longest unasked first, the slot stays");
+    svc_end();
+}
+
+static void t_pool_svc_same_set_keeps_hold(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    pl_fb_probe(1);
+    uint64_t due = g_pl.slot[0].svc_due;
+    check(g_pl.fb_cand == 1 && due == CT + 3000 + 300000, "svc same set: fixture, node 1 held after its first pass");
+    g_pl_clock_ms = CT + 4000;
+    svc_urls_from(g_su, 1, 900);
+    check(g_pl.fb_cand == 1 && g_pl.slot[0].svc_due == due && g_pl.svc_s == 900,
+          "svc same set: the same URLs again keep the hold and the slot's due, only the interval changes");
+    g_pl_clock_ms = CT + 6000;
+    pl_fb_probe(1);
+    check(g_pl.slot[0].node == 1, "svc same set: and the move completes");
+    svc_end();
+}
+
+static unsigned svc_hold_on_unfit_slot1(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_pl.slot[0].node = 1;
+    svc_bits(1, 1, 0);
+    uint64_t when = 0;
+    check(fb_pick(&when) == 0, "svc take: slot on node 1 failing the URL, node 0 is the candidate");
+    pl_fb_probe(0);
+    svc_bits(1, 1, 1);
+    g_pl_clock_ms = CT + 3000;
+    unsigned g = g_pl.slot[0].gen;
+    pl_fb_probe(0);
+    return g;
+}
+
+static void t_pool_svc_take_recomputes_cut(void) {
+    svc_hold_on_unfit_slot1();
+    check(g_pl.slot[0].node == 1 && g_pl.fb_cand == -1,
+          "svc take: the slot's node passes again during the hold, failback off: no move by rank");
+    svc_end();
+    g_pool_fb = 1;
+    unsigned g = svc_hold_on_unfit_slot1();
+    const struct pl_slot *sl = &g_pl.slot[0];
+    check(sl->node == 0 && fb_drained_has(sl, g + 1) && !svc_drained_cut(sl, g + 1) && sl->by_move,
+          "svc take: with failback on it is a failback move, uncut and counted as a move");
+    svc_end();
+}
+
+static void t_pool_svc_prefers_more_passes(void) {
+    svc_start(1, 4);
+    svc_urls(3);
+    g_pl.slot[0].node = 3;
+    svc_bits(0, 7, 1);
+    svc_bits(1, 7, 3);
+    svc_bits(2, 7, 7);
+    g_fn[3].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    check(g_pl.slot[0].node == 2, "svc rank: of nodes passing one, two and three URLs the refill takes the one passing three");
+    svc_bits(2, 7, 3);
+    g_fn[2].alive = 0;
+    g_fn[3].alive = 1;
+    svc_bits(3, 7, 1);
+    pl_check(0);
+    pl_check(0);
+    check(g_pl.slot[0].node == 1, "svc rank: node 0 passing one loses to node 1 passing two below it");
+    svc_end();
+}
+
+static void t_pool_svc_failback_not_to_worse_tier(void) {
+    svc_start(1, 2);
+    g_pl.cf.failback = 1;
+    svc_urls(1);
+    g_pl.slot[0].node = 1;
+    svc_bits(1, 1, 1);
+    svc_bits(0, 1, 0);
+    g_svc_v[0][0] = SV_FAIL;
+    pl_fb_probe(0);
+    check(g_pl.fb_cand == -1 && g_pl.slot[0].node == 1 && g_svc_gets[0][0] == 1,
+          "svc failback: node 0 above still fails the URL, no move to it");
+    pthread_mutex_lock(&g_pl.mu);
+    pl_fb_hold(0, CT);
+    int held = g_pl.fb_cand;
+    pthread_mutex_unlock(&g_pl.mu);
+    check(held == -1, "svc failback: a higher node in a worse tier is never held");
+    svc_urls(0);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_fb_hold(0, CT);
+    held = g_pl.fb_cand;
+    g_pl.fb_cand = -1;
+    pthread_mutex_unlock(&g_pl.mu);
+    check(held == 0, "svc failback: with no URLs the same node is held by rank");
+    svc_end();
+}
+
+static void t_pool_svc_unfit_move_no_strike(void) {
+    svc_unfit_move();
+    const struct pl_cand *r0 = pl_peek(0);
+    check(g_pl.slot[0].node == 1 && !g_pl.slot[0].by_move && (!r0 || (!r0->strikes && !r0->bar_until)),
+          "svc strike: the unfit move is no blame, the old node gets no strike");
+    g_fn[1].alive = 0;
+    g_pl_clock_ms = CT + 10000;
+    pl_check(0);
+    pl_check(0);
+    const struct pl_cand *r1 = pl_peek(1);
+    check(r1 && !r1->strikes && !r1->bar_until, "svc strike: the node moved onto dies at once, no strike either");
+    svc_end();
+}
+
+static int svc_pick_slot(const struct flow_key *k) {
+    pthread_mutex_lock(&g_pl.mu);
+    int s = pl_pick(k);
+    pthread_mutex_unlock(&g_pl.mu);
+    return s;
+}
+
+static void t_pool_svc_pick_skips_unfit_slot(void) {
+    svc_start(2, 3);
+    pl_check(1);
+    svc_urls(1);
+    svc_bits(0, 1, 0);
+    int on[2] = { 0, 0 };
+    for (int k = 0; k < 64; k++) on[svc_pick_slot(NULL) == 1]++;
+    check(g_pl.slot[1].node == 1 && g_pl.slot[1].up && on[0] == 0 && on[1] == 64,
+          "svc pick: slot 0's node fails the URL, every new connection goes to slot 1");
+    g_pl.cf.by = POOL_BY_SITE;
+    int site0 = 0;
+    for (uint32_t d = 1; d <= 64; d++) {
+        struct flow_key fk = pm_key(1000, d);
+        site0 += svc_pick_slot(&fk) == 0;
+    }
+    check(site0 == 0, "svc pick: by site no destination lands on the unfit slot");
+    g_pl.cf.by = POOL_BY_CONNECTION;
+    svc_bits(1, 1, 0);
+    on[0] = on[1] = 0;
+    for (int k = 0; k < 64; k++) on[svc_pick_slot(NULL) == 1]++;
+    check(on[0] > 0 && on[1] > 0, "svc pick: both fail, both take new connections");
+    svc_end();
+}
+
+static const char *svc_last(const char *hay, const char *needle) {
+    const char *at = NULL;
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + 1, needle)) at = p;
+    return at;
+}
+
+static int svc_count(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + 1, needle)) n++;
+    return n;
+}
+
+static void svc_mixed_run(void *arg) {
+    (void)arg;
+    pl_svc_check(0);
+    pl_svc_check(1);
+    pl_svc_check(1);
+    g_pl_clock_ms = CT + 3000;
+    pl_svc_check(0);
+    pl_svc_check(0);
+    pl_svc_check(1);
+}
+
+static void t_pool_svc_ok_strict_mixed_slots(void) {
+    svc_start(2, 3);
+    pl_check(1);
+    svc_urls(2);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][1] = SV_FAIL;
+    svc_bits(2, 3, 0);
+    char buf[4096];
+    ev_cap(svc_mixed_run, NULL, buf, sizeof buf);
+    const char *af = svc_last(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}");
+    const char *at = svc_last(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":true}");
+    const char *bf = svc_last(buf, "{\"type\":\"svc\",\"url\":\"http://b.test/\",\"ok\":false}");
+    const char *bt = svc_last(buf, "{\"type\":\"svc\",\"url\":\"http://b.test/\",\"ok\":true}");
+    check(svc_known_of(0) == 3 && svc_pass_of(0) == 2 && svc_known_of(1) == 3 && svc_pass_of(1) == 1,
+          "svc strict: slot 0 fails a, slot 1 fails b, both recorded");
+    check(af && bf && (!at || at < af) && (!bt || bt < bf),
+          "svc strict: neither slot fits, each URL is blocked on a slot in use: both last reported failing");
+    svc_end();
+}
+
+static void t_pool_svc_set_shrinks(void) {
+    svc_start(1, 2);
+    svc_urls(3);
+    svc_bits(0, 7, 5);
+    g_pl.slot[0].svc_next = 2;
+    g_pl.slot[0].svc_due = CT + 900000;
+    static const char *const bc[2] = { "http://b.test/", "http://c.test/" };
+    g_pl_clock_ms = CT + 5000;
+    svc_urls_from(bc, 2, 600);
+    check(svc_known_of(0) == 3 && svc_pass_of(0) == 2 && g_pl.svc_n == 2,
+          "svc set: bits follow the URL string, a's dropped, b now first and failing, c second and passing");
+    check(g_pl.slot[0].svc_next == 0 && g_pl.slot[0].svc_due == CT + 5000, "svc set: a new set is due at once from its first URL");
+    svc_urls_from(bc + 1, 1, 600);
+    check(svc_known_of(0) == 1 && svc_pass_of(0) == 1, "svc set: b dropped, c first, node 0 now fits");
+    pl_svc_check(0);
+    check(g_pl.slot[0].svc_due == CT + 5000 + 600000, "svc set: the round ends 600 s on, the interval given");
+    svc_end();
+}
+
+static void svc_change_run(void *arg) {
+    (void)arg;
+    pl_publish();
+    pl_svc_check(0);
+    g_pl_clock_ms = CT + 300000;
+    pl_svc_check(0);
+    pl_publish();
+    g_svc_v[0][0] = SV_FAIL;
+    g_pl_clock_ms = CT + 600000;
+    pl_svc_check(0);
+    g_pl_clock_ms = CT + 603000;
+    pl_svc_check(0);
+    pl_publish();
+}
+
+static void t_pool_svc_event_on_change_only(void) {
+    svc_start(1, 1);
+    svc_urls(1);
+    char buf[4096];
+    ev_cap(svc_change_run, NULL, buf, sizeof buf);
+    const char *t = strstr(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":true}\n");
+    const char *f = strstr(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}\n");
+    check(svc_count(buf, "\"type\":\"svc\"") == 2 && t && f && t < f,
+          "svc event: once after the first GET, again only when the URL turns failing");
+    svc_urls(1);
+    ev_cap(svc_change_run, NULL, buf, sizeof buf);
+    check(svc_count(buf, "\"type\":\"svc\"") == 0, "svc event: the same set again, no repeat of a known state");
+    svc_end();
+}
+
+static int g_svc_got = -9;
+static uint64_t g_svc_took;
+static void *svc_next_thread(void *arg) {
+    (void)arg;
+    int c = -1;
+    pthread_mutex_lock(&g_pl.mu);
+    int i = pl_next(&c);
+    pthread_mutex_unlock(&g_pl.mu);
+    __atomic_store_n(&g_svc_got, i, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void t_pool_svc_changed_signals(void) {
+    svc_start(1, 2);
+    g_pl_clock_ms = 0;
+    g_pl.slot[0].due = pl_now_ms() + 600000;
+    g_svc_got = -9;
+    pthread_t t;
+    pthread_create(&t, NULL, svc_next_thread, NULL);
+    struct timespec ts = { 0, 100000000 };
+    nanosleep(&ts, NULL);
+    svc_urls(1);
+    uint64_t t0 = pl_now_ms();
+    while (__atomic_load_n(&g_svc_got, __ATOMIC_ACQUIRE) == -9 && pl_now_ms() - t0 < 1000) {
+        struct timespec s = { 0, 5000000 };
+        nanosleep(&s, NULL);
+    }
+    int got = __atomic_load_n(&g_svc_got, __ATOMIC_ACQUIRE);
+    if (got == -9) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[0].due = 0;
+        pthread_cond_signal(&g_pl.cv);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    pthread_join(t, NULL);
+    check(got == PL_NEXT_SVC, "svc set: a new set wakes the pool thread for its first GET");
+    svc_end();
+}
+
+static void t_pool_svc_wakes_at_due(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_pl_clock_ms = 0;
+    uint64_t t0 = pl_now_ms();
+    g_pl.slot[0].due = t0 + 600000;
+    g_pl.slot[0].svc_due = t0 + 200;
+    g_svc_got = -9;
+    pthread_t t;
+    pthread_create(&t, NULL, svc_next_thread, NULL);
+    while (__atomic_load_n(&g_svc_got, __ATOMIC_ACQUIRE) == -9 && pl_now_ms() - t0 < 1500) {
+        struct timespec s = { 0, 5000000 };
+        nanosleep(&s, NULL);
+    }
+    g_svc_took = pl_now_ms() - t0;
+    int got = __atomic_load_n(&g_svc_got, __ATOMIC_ACQUIRE);
+    if (got == -9) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[0].due = 0;
+        pthread_cond_signal(&g_pl.cv);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    pthread_join(t, NULL);
+    check(got == PL_NEXT_SVC && g_svc_took >= 200 && g_svc_took < 1500,
+          "svc due: the pool thread sleeps until the next GET is due, not until the next liveness check");
+    svc_end();
+}
+
+static void svc_confirm_run(void *arg) {
+    (void)arg;
+    svc_confirm_fail(0);
+}
+
+static void svc_cand_run(void *arg) {
+    pl_fb_probe(*(int *)arg);
+}
+
+static void svc_move_run(void *arg) {
+    (void)arg;
+    svc_confirm_fail(0);
+    pl_fb_probe(1);
+    g_pl_clock_ms = CT + 6000;
+    pl_fb_probe(1);
+}
+
+static void t_pool_svc_fit_candidate_no_false(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    char buf[4096];
+    ev_cap(svc_move_run, NULL, buf, sizeof buf);
+    check(g_pl.slot[0].node == 1 && svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}") == 0 &&
+              svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":true}") == 1,
+          "svc verdict: the slot fails, node 1 passes, the slot moves and the URL is never said failing");
+    svc_end();
+}
+
+static void t_pool_svc_no_fit_candidate_false(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][0] = SV_FAIL;
+    char buf[4096];
+    ev_cap(svc_confirm_run, NULL, buf, sizeof buf);
+    check(svc_count(buf, "\"type\":\"svc\"") == 0, "svc verdict: the slot fails, node 1 not yet asked, nothing said");
+    int c = 1;
+    ev_cap(svc_cand_run, &c, buf, sizeof buf);
+    check(svc_count(buf, "\"type\":\"svc\"") == 1 &&
+              svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}") == 1 && g_pl.slot[0].node == 0,
+          "svc verdict: node 1 fails it too, no candidate is left, the URL is said failing");
+    svc_end();
+    svc_start(1, 1);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    ev_cap(svc_confirm_run, NULL, buf, sizeof buf);
+    check(svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}") == 1,
+          "svc verdict: with no other node the confirmed failure is said at once");
+    svc_end();
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    g_fn[1].alive = 0;
+    ev_cap(svc_cand_run, &c, buf, sizeof buf);
+    check(svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}") == 1,
+          "svc verdict: node 1 does not answer at all, the URL is said failing");
+    svc_end();
+}
+
+static void svc_pub_run(void *arg) {
+    (void)arg;
+    pl_publish();
+}
+
+static void t_pool_svc_false_bound(void) {
+    svc_start(1, 2);
+    svc_urls(2);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][1] = SV_FAIL;
+    svc_bits(1, 3, 1);
+    g_pl.slot[0].due = CT + 900000;
+    char buf[4096];
+    ev_cap(svc_confirm_run, NULL, buf, sizeof buf);
+    pl_svc_check(0);
+    g_pl_clock_ms = CT + 3000 + 59999;
+    ev_cap(svc_pub_run, NULL, buf, sizeof buf);
+    check(svc_count(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}") == 0, "svc bound: node 1 could pass a, nothing said 59.999 s on");
+    g_pl.pub = 0;
+    int c = -1;
+    int early = svc_next_code(&c);
+    g_pl_clock_ms = CT + 3000 + 60000;
+    g_pl.pub = 0;
+    int at = svc_next_code(&c);
+    check(early != -1 && at == -1, "svc bound: the pool thread wakes to report at 60 s");
+    ev_cap(svc_pub_run, NULL, buf, sizeof buf);
+    check(!strcmp(buf, "{\"type\":\"svc\",\"url\":\"http://a.test/\",\"ok\":false}\n"),
+          "svc bound: 60 s after the confirmed failure the URL is said failing");
+    g_pl.pub = 0;
+    g_pl_clock_ms = CT + 3000 + 60001;
+    check(svc_next_code(&c) != -1, "svc bound: once said, the pool thread is not woken for it again");
+    svc_end();
+}
+
+static void t_pool_svc_shorter_interval_applies(void) {
+    svc_start(1, 2);
+    svc_urls_from(g_su, 1, 900);
+    pl_svc_check(0);
+    check(g_pl.slot[0].svc_due == CT + 900000, "svc interval: fixture, the next round 900 s on");
+    g_pl_clock_ms = CT + 10000;
+    svc_urls_from(g_su, 1, 300);
+    check(g_pl.slot[0].svc_due == CT + 10000 + 300000, "svc interval: a shorter interval brings the round to 300 s from now");
+    g_pl_clock_ms = CT + 20000;
+    svc_urls_from(g_su, 1, 600);
+    check(g_pl.slot[0].svc_due == CT + 10000 + 300000, "svc interval: a longer one does not push it later");
+    svc_end();
+}
+
+static void t_pool_svc_candidate_fail_logged(void) {
+    svc_start(1, 2);
+    svc_urls(1);
+    g_svc_v[0][0] = SV_FAIL;
+    g_svc_v[1][0] = SV_FAIL;
+    svc_confirm_fail(0);
+    int c = 1;
+    check(stderr_has(svc_cand_run, &c, "candidate n1 fails http://a.test/: test service fails"),
+          "svc log: a candidate's failed GET names the node, the URL and why");
+    svc_end();
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -5808,6 +6781,17 @@ static void pool_part(void) {
     t_pool_fb_swap_pending();
     t_pool_fb_move();
     t_pool_fb_move_flows();
+    t_quic_flag_v1_initial();
+    t_quic_flag_v2_initial();
+    t_quic_flag_draft29();
+    t_quic_flag_short_header_not_quic();
+    t_quic_flag_garbage_not_quic();
+    t_pool_cut_resets_tcp();
+    t_pool_cut_resets_quic();
+    t_pool_cut_keeps_udp();
+    t_pool_hand_uncut_keeps_all();
+    t_pool_dead_resets_udp();
+    t_pool_cut_pending_connect_resets();
     t_pool_fb_second_fails();
     t_pool_fb_swap_between();
     t_pool_fb_swap_in_move();
@@ -5841,6 +6825,33 @@ static void pool_part(void) {
     t_pin_dials_the_named_node();
     t_pin_survives_a_dead_slot();
     t_pin_never_takes_a_spare();
+    t_pool_svc_separate_due();
+    t_pool_svc_none_no_code();
+    t_pool_svc_one_get_per_pass();
+    t_pool_svc_single_fail_no_move();
+    t_pool_svc_candidate_twice();
+    t_pool_svc_due_now_after_start_and_take();
+    t_pool_svc_unfit_higher_probed_once_per_interval();
+    t_pool_svc_unfit_moves_to_fit();
+    t_pool_svc_none_fit_no_move();
+    t_pool_svc_candidate_blip_retried();
+    t_pool_svc_retry_one_per_interval();
+    t_pool_svc_same_set_keeps_hold();
+    t_pool_svc_take_recomputes_cut();
+    t_pool_svc_prefers_more_passes();
+    t_pool_svc_failback_not_to_worse_tier();
+    t_pool_svc_unfit_move_no_strike();
+    t_pool_svc_pick_skips_unfit_slot();
+    t_pool_svc_ok_strict_mixed_slots();
+    t_pool_svc_set_shrinks();
+    t_pool_svc_event_on_change_only();
+    t_pool_svc_changed_signals();
+    t_pool_svc_wakes_at_due();
+    t_pool_svc_fit_candidate_no_false();
+    t_pool_svc_no_fit_candidate_false();
+    t_pool_svc_false_bound();
+    t_pool_svc_shorter_interval_applies();
+    t_pool_svc_candidate_fail_logged();
     pool_v6_part();
 }
 
@@ -6452,7 +7463,8 @@ static void h_close(void *sess) {
 static void h_clear(void *sess) { ((struct hsess *)sess)->fd = -1; }
 static int h_fd(const void *sess) { return ((const struct hsess *)sess)->fd; }
 static int h_has_data(const void *sess) { (void)sess; return 0; }
-static int h_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int h_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
+    (void)quic;
     (void)ctx; (void)sess; (void)k; (void)udp;
     return 0;
 }
@@ -8194,11 +9206,11 @@ static size_t host_header(struct vl_sess *s, const char *host, int reopen, unsig
     memset(s, 0, offsetof(struct vl_sess, dg));
     s->t.link.fd = -1;
     vless_dialer.clear(s);
-    vless_dialer.flow_open(&g_node, s, &k, 0);
+    vless_dialer.flow_open(&g_node, s, &k, 0, 0);
     vless_dialer.set_host(s, host);
     if (reopen) {
         vless_dialer.clear(s);
-        vless_dialer.flow_open(&g_node, s, &k, 0);
+        vless_dialer.flow_open(&g_node, s, &k, 0, 0);
     }
     g_send_rc = 0;
     g_send_hold = 0;
@@ -8282,7 +9294,7 @@ static void t_pin_carries_the_host(void) {
     g_wire_on = 1;
     g_wire_n = 0;
     g_wlog_n = 0;
-    int rc = pool_flow_open_on(buf, 3, &k, 0, "example.com");
+    int rc = pool_flow_open_on(buf, 3, &k, 0, 0, "example.com");
     int sent = rc == 0 && d->ops->send(d->ctx, buf, &k, 0, NULL, 0) == SEND_OK;
     g_wire_on = 0;
     memcpy(g_node.flow, flow, sizeof flow);
@@ -8310,7 +9322,7 @@ static int room_send(int vision, long *bare) {
     memset(&s, 0, offsetof(struct vl_sess, dg));
     s.t.link.fd = -1;
     vless_dialer.clear(&s);
-    vless_dialer.flow_open(&g_node, &s, &k, 0);
+    vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
     g_room = TUNNEL_BUF;
     if (bare) *bare = vless_dialer.room(&g_node, &s);
     vless_dialer.set_host(&s, host);
@@ -8333,7 +9345,7 @@ static void t_room_vision_reserve(void) {
     memset(&s, 0, offsetof(struct vl_sess, dg));
     s.t.link.fd = -1;
     vless_dialer.clear(&s);
-    vless_dialer.flow_open(&g_node, &s, &k, 0);
+    vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
     g_room = TUNNEL_BUF;
     long padding = vless_dialer.room(&g_node, &s);
     s.vis.is_padding = 0;
@@ -8376,9 +9388,9 @@ static void t_long_host_refused(void) {
     ((struct vl_sess *)(buf + PL_HDR))->t.link.fd = -1;
     d->ops->clear(buf);
     struct flow_key k = cli_key();
-    int over = pool_flow_open_on(buf, 3, &k, 0, h256);
+    int over = pool_flow_open_on(buf, 3, &k, 0, 0, h256);
     d->ops->clear(buf);
-    int fits = pool_flow_open_on(buf, 3, &k, 0, h255);
+    int fits = pool_flow_open_on(buf, 3, &k, 0, 0, h255);
     d->ops->clear(buf);
     check(over == -1 && fits == 0, "pool_flow_open_on: a 256-byte host fails the open, 255 opens");
 }
@@ -8397,11 +9409,11 @@ static void t_host_needs_set_host(void) {
     static _Alignas(64) unsigned char buf[PL_HDR + sizeof(struct fsess)];
     struct flow_key k = cli_key();
     d->ops->clear(buf);
-    int named = pool_flow_open_on(buf, 1, &k, 0, "example.com");
+    int named = pool_flow_open_on(buf, 1, &k, 0, 0, "example.com");
     d->ops->clear(buf);
-    int none = pool_flow_open_on(buf, 1, &k, 0, NULL);
+    int none = pool_flow_open_on(buf, 1, &k, 0, 0, NULL);
     d->ops->clear(buf);
-    int empty = pool_flow_open_on(buf, 1, &k, 0, "");
+    int empty = pool_flow_open_on(buf, 1, &k, 0, 0, "");
     d->ops->clear(buf);
     check(named == -1 && none == 0 && empty == 0,
           "a dialer without set_host: a named open fails, an address-only open goes");
@@ -8440,13 +9452,13 @@ static void t_pool_passes_a_client_fin(void) {
     struct flow_key k = cli_key();
     d->ops->clear(buf);
     g_pf_calls = 0;
-    int op = pool_flow_open_on(buf, 1, &k, 0, NULL);
+    int op = pool_flow_open_on(buf, 1, &k, 0, 0, NULL);
     int r = d->ops->finish ? d->ops->finish(d->ctx, buf) : -100;
     check(op == 0 && r == SEND_AGAIN && g_pf_calls == 1 && g_pf_ctx == f_at(1),
           "pool: a client FIN on a second-kind node reaches its dialer and its answer comes back");
     d->ops->clear(buf);
     g_pf_calls = 0;
-    op = pool_flow_open_on(buf, 0, &k, 0, NULL);
+    op = pool_flow_open_on(buf, 0, &k, 0, 0, NULL);
     r = d->ops->finish ? d->ops->finish(d->ctx, buf) : -100;
     check(op == 0 && r == SEND_OK && g_pf_calls == 0, "pool: a client FIN on a first-kind node is taken as done");
     d->ops->clear(buf);
@@ -11140,7 +12152,8 @@ static void m_clear(void *sess) {
 }
 static int m_fd(const void *sess) { (void)sess; return -1; }
 static int m_has_data(const void *sess) { (void)sess; return g_m_rn > 0; }
-static int m_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+static int m_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp, int quic) {
+    (void)quic;
     (void)k;
     struct msess *s = sess;
     s->node = ctx;
@@ -12109,6 +13122,81 @@ static void t_mux_five_sites(void) {
     g_pl.slot[0].gen = 0;
 }
 
+static void t_pool_cut_mux_link(void) {
+    m_pool();
+    struct conn *t = m_flow(41190);
+    struct xc_ref tref = g_m_ref;
+    struct flow_key tk = pm_key(41190, SRV_IP);
+    struct flow_key uk = pm_key(41191, SRV_IP);
+    uk.proto = 17;
+    udp_packet(&g_tun, NULL, &uk, (const unsigned char *)"abcd", 4, 0);
+    struct conn *u = conn_find(&uk);
+    struct xc_ref uref = g_m_ref;
+    int kfd = k_dial(ip4(93, 184, 216, 51), 80, 1);
+    struct conn *kc = NULL;
+    for (int i = 0; i < 200 && !(kc = k_conn_of(kfd)); i++) spin(1);
+    check(t && u && u->mux && !u->pending && kc && kc->mux && tref.node == &g_fn[0] && uref.node == &g_fn[0] &&
+              uref.slot == 0,
+          "cut mux fixture: a TCP flow, a UDP flow and a redirected socket on node 0's link");
+    if (!t || !u || !kc) {
+        if (kfd >= 0) close(kfd);
+        k_reset();
+        return;
+    }
+    cut_slot0(1);
+    pm_sweep();
+    unsigned fl;
+    pm_drain(&fl, NULL);
+    check(!conn_find(&tk) && (fl & TCP_RST), "cut mux: the TCP flow on the old link gets RST");
+    check(!k_conn_of(kfd), "cut mux: the redirected TCP socket on the old link is reset");
+    struct conn *c = conn_find(&uk);
+    check(c && c->mux && ((const struct pl_sess *)SESS(c))->node == &g_fn[0],
+          "cut mux: the plain UDP flow stays on the old link");
+    check(pool_ref_stale(&uref) == 1, "cut mux: the old link is stale, no new flow joins it");
+    if (kfd >= 0) close(kfd);
+    k_reset();
+}
+
+static void ib_raw(int u, uint16_t relay, uint32_t dst, uint16_t dport, const unsigned char *d, size_t n) {
+    unsigned char b[512] = { 0, 0, 0, 1 };
+    memcpy(b + 4, &dst, 4);
+    b[8] = (unsigned char)(dport >> 8);
+    b[9] = (unsigned char)dport;
+    memcpy(b + 10, d, n);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(relay) };
+    a.sin_addr.s_addr = LO;
+    if (u >= 0) sendto(u, b, 10 + n, 0, (struct sockaddr *)&a, sizeof a);
+}
+
+static void t_ib_udp_quic_flag(void) {
+    m_pool();
+    uint16_t p = free_port(LO);
+    char cmd[512];
+    ib_line(cmd, sizeof cmd, LO, p, "- -", IB_L1);
+    ib_cmd_spin(cmd);
+    uint16_t relay;
+    int tcp = ib_assoc_open(p, &relay);
+    int uc = ib_ucli(LO);
+    unsigned char b[64];
+    size_t n = q_long(b, 0xc3, 0xff00001du, 20);
+    ib_raw(uc, relay, ip4(10, 9, 8, 20), 443, b, n);
+    ib_raw(uc, relay, ip4(10, 9, 8, 21), 443, (const unsigned char *)"ping", 4);
+    struct conn *q = NULL, *u = NULL;
+    for (int i = 0; i < 200 && !(q && u); i++) {
+        spin(1);
+        q = ib_ucon(ip4(10, 9, 8, 20), 443);
+        u = ib_ucon(ip4(10, 9, 8, 21), 443);
+    }
+    check(q && ((const struct pl_sess *)SESS(q))->quic == 1 && ((const struct pl_sess *)SESS(q))->udp == 1,
+          "inbound: a flow opened by a draft-29 Initial is marked QUIC");
+    check(u && ((const struct pl_sess *)SESS(u))->quic == 0, "inbound: a flow opened by a plain datagram is not");
+    if (tcp >= 0) close(tcp);
+    if (uc >= 0) close(uc);
+    spin(2);
+    ib_cmd_spin("\n");
+    k_reset();
+}
+
 static void *m_release_later(void *arg) {
     (void)arg;
     struct timespec ts = { 0, 80 * 1000 * 1000 };
@@ -12212,7 +13300,7 @@ static void t_pool_ref_dead_slot(void) {
     g_pl.slot[0].up = 1;
     g_pl.slot[0].gen++;
     int stale = pool_ref_stale(&x.ref);
-    g_pl.slot[0].drained[0] = x.ref.gen + 1;
+    g_pl.slot[0].drained[0] = (x.ref.gen + 1) << 1;
     int drained = pool_ref_stale(&x.ref);
     g_pl.slot[0].drained[0] = 0;
     g_pl.slot[0].gen--;
@@ -12334,6 +13422,8 @@ static void mux_part(void) {
     t_mux_cut_rst();
     t_mux_send_does_not_poll();
     t_mux_five_sites();
+    t_pool_cut_mux_link();
+    t_ib_udp_quic_flag();
     t_mux_release_waits();
     t_mux_release_waits_efd();
     t_pool_ref_dead_slot();
@@ -12792,14 +13882,14 @@ static void d1_clear(void *s) {
     if (g_d1.clear <= 4) g_d1_saw[g_d1.clear - 1] = ((const unsigned char *)s)[511];
     f_clear(s);
 }
-static int d0_flow_open(const void *x, void *s, const struct flow_key *k, int u) {
+static int d0_flow_open(const void *x, void *s, const struct flow_key *k, int u, int q) {
     g_d0.flow_open++;
-    return f_flow_open(x, s, k, u);
+    return f_flow_open(x, s, k, u, q);
 }
-static int d1_flow_open(const void *x, void *s, const struct flow_key *k, int u) {
+static int d1_flow_open(const void *x, void *s, const struct flow_key *k, int u, int q) {
     g_d1.flow_open++;
     k_log('o');
-    if (!g_d1_fill) return f_flow_open(x, s, k, u);
+    if (!g_d1_fill) return f_flow_open(x, s, k, u, q);
     memset(s, 0xAA, 512);
     return 0;
 }
@@ -12994,7 +14084,7 @@ static void t_a_slot_after_a_hysteria_flow_is_a_clean_vless_session(void) {
     g_d1_fill = 1;
     buf[PL_HDR + 511] = 0x5C;
     struct flow_key k = cli_key();
-    int r1 = pool_flow_open_on(buf, 4, &k, 0, NULL);
+    int r1 = pool_flow_open_on(buf, 4, &k, 0, 0, NULL);
     int filled = 1;
     for (int i = 0; i < 512; i++)
         if (buf[PL_HDR + i] != 0xAA) filled = 0;
@@ -13009,7 +14099,7 @@ static void t_a_slot_after_a_hysteria_flow_is_a_clean_vless_session(void) {
     check(!strcmp(g_klog, "coxc") && g_d1_clear_saw == 0xAA && left == 0 && v->t.link.fd == -1 && ps->kind == 0,
           "release: the kind-1 clear over its own bytes, its bytes zeroed, then the VLESS clear");
     k_zero();
-    int r2 = pool_flow_open_on(buf, 3, &k, 0, NULL);
+    int r2 = pool_flow_open_on(buf, 3, &k, 0, 0, NULL);
     int kind0 = ps->kind == 0;
     d->ops->close(buf);
     d->ops->clear(buf);
@@ -13178,7 +14268,7 @@ static void t_a_datagram_is_framed_by_its_flows_dialer(void) {
     k.proto = 17;
     struct conn *c = key_link(&k);
     c->is_udp = 1;
-    int op = g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 1);
+    int op = g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 1, 0);
     c->pending = 1;
     k_zero();
     int rc = udp_send_dgram(c, (const unsigned char *)"dns?", 4);
@@ -13281,14 +14371,14 @@ static void t_a_dead_slot_refuses_a_hysteria_flow_at_once(void) {
     g_pl.slot[0].up = 0;
     struct flow_key k = cli_key();
     k_zero();
-    int op = g_pl_ops.flow_open(&g_pl, buf, &k, 0);
+    int op = g_pl_ops.flow_open(&g_pl, buf, &k, 0, 0);
     int at = g_pl_ops.mux->attach(&g_pl, buf, 7, NULL);
     check(op == 0 && ((struct pl_sess *)buf)->kind == 1 && at == TR_ENONODE && g_d1.attach == 0,
           "a kind-1 flow on a dead slot: attach refuses with no node, the kind-1 mux never asked");
     g_pl_ops.close(buf);
     g_pl_ops.clear(buf);
     g_kind[0] = 0;
-    int op0 = g_pl_ops.flow_open(&g_pl, buf, &k, 0);
+    int op0 = g_pl_ops.flow_open(&g_pl, buf, &k, 0, 0);
     int cn = g_pl_ops.connect(&g_pl, buf, 1);
     check(op0 == 0 && ((struct pl_sess *)buf)->kind == 0 && cn == TR_ENONODE && g_d0.connect == 0,
           "  the same refusal a kind-0 flow on that slot gets from connect");
@@ -13336,8 +14426,8 @@ static void t_every_session_call_follows_the_flows_kind(void) {
     if (a && b) {
         g_pl_ops.clear(a);
         g_pl_ops.clear(b);
-        pool_flow_open_on(a, 0, &k, 0, NULL);
-        pool_flow_open_on(b, 0, &k, 0, NULL);
+        pool_flow_open_on(a, 0, &k, 0, 0, NULL);
+        pool_flow_open_on(b, 0, &k, 0, 0, NULL);
         k_zero();
         g_pl_ops.take(a, b);
         check(g_d1.take == 1 && g_d0.take == 0, "  a take between two kind-1 sessions is the kind-1 table's");
@@ -13367,7 +14457,7 @@ static void t_a_kind_without_a_second_table_stays_kind_zero(void) {
     g_pl_ops.clear(buf);
     k_zero();
     struct flow_key k = cli_key();
-    int op = pool_flow_open_on(buf, 1, &k, 0, NULL);
+    int op = pool_flow_open_on(buf, 1, &k, 0, 0, NULL);
     struct pl_sess *ps = (struct pl_sess *)buf;
     check(op == 0 && ps->kind == 0 && g_d0.flow_open == 1 && g_d1.flow_open == 0 && g_d1.clear == 0,
           "kind set, no second table: a flow to a kind-1 node opens as kind 0");
@@ -13385,7 +14475,7 @@ static void t_a_kind_without_a_second_table_stays_kind_zero(void) {
     k_zero();
     int fd = g_pl_ops.fd(buf);
     g_pl_ops.clear(buf);
-    int again = pool_flow_open_on(buf, 0, &k, 0, NULL);
+    int again = pool_flow_open_on(buf, 0, &k, 0, 0, NULL);
     check(fd == -1 && g_d0.fd == 1 && g_d0.clear == 1 && ps->kind == 0 && again == 0 && g_d0.flow_open == 1,
           "a kind byte the pool never wrote is read as kind 0, and the slot is kind 0 again after clear");
     g_pl_ops.close(buf);
@@ -13434,13 +14524,13 @@ static void t_a_third_kind_has_its_own_table(void) {
     g_pl_ops.clear(buf);
     struct pl_sess *ps = (struct pl_sess *)buf;
     struct flow_key k = cli_key();
-    int o2 = pool_flow_open_on(buf, 1, &k, 0, NULL);
+    int o2 = pool_flow_open_on(buf, 1, &k, 0, 0, NULL);
     check(o2 == 0 && ps->kind == 2 && g_d1.flow_open == 1 && g_d0.flow_open == 0,
           "a kind-2 node opens through the third table");
     g_pl_ops.close(buf);
     g_pl_ops.clear(buf);
     k_zero();
-    int o1 = pool_flow_open_on(buf, 2, &k, 0, NULL);
+    int o1 = pool_flow_open_on(buf, 2, &k, 0, 0, NULL);
     check(o1 == 0 && ps->kind == 0 && g_d0.flow_open == 1 && g_d1.flow_open == 0,
           "  a kind with no table beside it opens as kind 0");
     g_pl_ops.close(buf);
@@ -13489,7 +14579,7 @@ static void t_a_hysteria_flow_moves_to_a_vless_spare(void) {
     struct flow_key k = pm_key(52041, SRV_IP);
     struct conn *c = key_link(&k);
     g_pl.slot[0].up = 0;
-    int op = g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 0);
+    int op = g_dl->ops->flow_open(g_dl->ctx, SESS(c), &k, 0, 0);
     g_pl.slot[0].up = 1;
     const struct pl_sess *s = SESS(c);
     int was1 = op == 0 && s->kind == 1 && s->node == &g_fn[1];

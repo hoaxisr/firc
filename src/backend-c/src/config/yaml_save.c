@@ -321,6 +321,10 @@ static void emit_group(emitter_ctx_t *ctx, const firc_group_t *g)
         emit_plain(ctx, "cloudflare");
         emit_bool(ctx, true);
     }
+    if (g->check != NULL && g->check[0] != '\0') {
+        emit_plain(ctx, "check");
+        emit_string(ctx, g->check);
+    }
     emit_plain(ctx, "rules");
     seq_start(ctx, g->n_rules == 0);
     for (size_t i = 0; i < g->n_rules; i++) {
@@ -445,6 +449,8 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_duration(ctx, a->check.interval);
     emit_plain(ctx, "timeout");
     emit_duration(ctx, a->check.timeout);
+    emit_plain(ctx, "serviceInterval");
+    emit_duration(ctx, a->check.service_interval);
     map_end(ctx);
     emit_plain(ctx, "autolist");
     map_start(ctx);
