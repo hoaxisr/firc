@@ -19,6 +19,7 @@ PROXY_PORT="${PROXY_PORT:-13553}"
 WEB_PORT="${WEB_PORT:-18080}"
 STUB_DELAY="${STUB_DELAY:-0s}"
 KEY_TYPE="${KEY_TYPE:-ecdsa}"
+CA_INSTALL_CMD="${CA_INSTALL_CMD:-}"
 
 mkdir -p "$RESULTS_DIR" "$BENCH_BIN_DIR"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/firc-dot-bench.XXXXXX")"
@@ -160,6 +161,9 @@ start_stub() {
         WAIT_I=$((WAIT_I + 1))
     done
     [ -s "$CA_PEM" ] || { echo "encdnsstub failed to write CA PEM" >&2; cat "$WORK_DIR/stub.log" >&2; exit 1; }
+    if [ -n "$CA_INSTALL_CMD" ]; then
+        CA_PEM="$CA_PEM" sh -c "$CA_INSTALL_CMD"
+    fi
 }
 
 stop_stub() {
@@ -170,10 +174,17 @@ stop_stub() {
 
 start_fircd() {
     CFG_FILE="$1"
+    mkdir -p "$WORK_DIR/cache" "$WORK_DIR/update"
     if [ -n "$FIRCD_WRAPPER" ]; then
         # shellcheck disable=SC2086
+        FIRC_TUNNELS_CACHE_DIR="$WORK_DIR/cache" \
+        FIRC_UPDATE_DIR="$WORK_DIR/update" \
+        FIRC_HWID_PATH="$WORK_DIR/hwid" \
         SSL_CERT_FILE="$CA_PEM" $FIRCD_WRAPPER "$FIRCD_BIN" --config "$CFG_FILE" > "$WORK_DIR/fircd.log" 2>&1 &
     else
+        FIRC_TUNNELS_CACHE_DIR="$WORK_DIR/cache" \
+        FIRC_UPDATE_DIR="$WORK_DIR/update" \
+        FIRC_HWID_PATH="$WORK_DIR/hwid" \
         SSL_CERT_FILE="$CA_PEM" "$FIRCD_BIN" --config "$CFG_FILE" > "$WORK_DIR/fircd.log" 2>&1 &
     fi
     DAEMON_PID=$!
@@ -320,8 +331,8 @@ done
 
 stop_stub
 
-# S1: Cold Connect & TLS Session Resumption (-close-after)
-start_stub "-close-after"
+# S1: Cold Connect & TLS Session Resumption (-close-after -http1 so both DoH and DoT reconnect per query)
+start_stub "-close-after -http1"
 for MODE in doh dot; do
     CFG=$(write_config "$MODE")
     start_fircd "$CFG"

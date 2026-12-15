@@ -220,11 +220,6 @@ typedef struct dot_boot_post {
     char host[FIRC_RESOLVER_URL_MAX + 1];
 } dot_boot_post_t;
 
-typedef struct dot_boot_req_ctx {
-    dot_token_t *tok;
-    char host[FIRC_RESOLVER_URL_MAX + 1];
-} dot_boot_req_ctx_t;
-
 static uint64_t dot_now_ms(void)
 {
     struct timespec ts;
@@ -342,7 +337,7 @@ static void worker_deliver(firc_dot_t *d, uint64_t ticket, const uint8_t *resp, 
 /* Loop-thread bootstrap callbacks */
 static void on_bootstrap_resolved(void *ud, const firc_ip_t *ips, size_t n_ips, uint32_t ttl_s)
 {
-    dot_boot_req_ctx_t *ctx = ud;
+    dot_boot_post_t *ctx = ud;
     firc_dot_t *d = atomic_load_explicit(&ctx->tok->d, memory_order_acquire);
     if (d != NULL && d->started) {
         dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
@@ -370,22 +365,10 @@ static void dot_boot_req_cb(firc_loop_t *loop, void *ud)
     (void)loop;
     dot_boot_post_t *bp = ud;
     firc_dot_t *d = atomic_load_explicit(&bp->tok->d, memory_order_acquire);
-    bool dispatched = false;
-    if (d != NULL && d->resolve_fn != NULL) {
-        dot_boot_req_ctx_t *ctx = calloc(1, sizeof(*ctx));
-        if (ctx != NULL) {
-            token_retain(bp->tok);
-            ctx->tok = bp->tok;
-            snprintf(ctx->host, sizeof(ctx->host), "%s", bp->host);
-            if (d->resolve_fn(d->resolve_ud, bp->host, on_bootstrap_resolved, ctx)) {
-                dispatched = true;
-            } else {
-                token_release(ctx->tok);
-                free(ctx);
-            }
-        }
+    if (d != NULL && d->resolve_fn != NULL && d->resolve_fn(d->resolve_ud, bp->host, on_bootstrap_resolved, bp)) {
+        return;
     }
-    if (!dispatched && d != NULL && d->started) {
+    if (d != NULL && d->started) {
         dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
         if (cmd != NULL) {
             cmd->kind = DOT_CMD_BOOT_DONE;
