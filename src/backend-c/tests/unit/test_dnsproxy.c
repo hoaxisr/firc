@@ -356,6 +356,7 @@ typedef struct {
     const firc_resolve_route_t *own;
     const char *name;
     uint16_t url_ids[4];
+    uint16_t dot_ids[4];
     bool dns_only;
     bool no_fallback;
 } troute_t;
@@ -394,6 +395,10 @@ static bool test_route(void *ud, const firc_dns_msg_t *q, const firc_ip_t *clien
             memset(&out->servers[i], 0, sizeof(out->servers[i]));
             out->server_lens[i] = 0;
             out->url_ids[i] = t->url_ids[i];
+        } else if (t->dot_ids[i] != 0) {
+            memset(&out->servers[i], 0, sizeof(out->servers[i]));
+            out->server_lens[i] = 0;
+            out->dot_ids[i] = t->dot_ids[i];
         }
     }
     out->dns_only = t->dns_only;
@@ -7028,7 +7033,7 @@ TEST a_dot_server_answers_udp_tcp_and_logs_mark_refused(void) {
     ASSERT_EQ(1, atomic_load(&g_fdoh.queries));
     ASSERT_EQ(9, atomic_load(&g_fdoh.last_url));
     ASSERT_EQ(DOH_MARK, atomic_load(&g_fdoh.last_mark));
-    ASSERT(ask_tcp(lv.proxy_port, 0xd402, DOH_ANSWER_OCTET));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask_tcp(lv.proxy_port, 0xd402));
     ASSERT_EQ(2, atomic_load(&g_fdoh.queries));
 
     atomic_store(&g_fdoh.mode, DOH_MARK_REFUSED);

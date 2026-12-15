@@ -75,7 +75,7 @@ typedef struct dot_cmd {
     firc_dot_spec_t spec;
     uint8_t *q;
     size_t q_len;
-    char host[FIRC_DOT_SNI_MAX + 1];
+    char host[FIRC_RESOLVER_URL_MAX + 1];
     firc_ip_t boot_ips[FIRC_DOT_BOOT_MAX_IPS];
     size_t boot_n;
     uint32_t boot_ttl_s;
@@ -146,7 +146,7 @@ typedef struct dot_conn {
 } dot_conn_t;
 
 typedef struct dot_boot_entry {
-    char host[FIRC_DOT_SNI_MAX + 1];
+    char host[FIRC_RESOLVER_URL_MAX + 1];
     bool resolving;
     bool valid;
     firc_ip_t ips[FIRC_DOT_BOOT_MAX_IPS];
@@ -217,12 +217,12 @@ typedef struct dot_delivery {
 
 typedef struct dot_boot_post {
     dot_token_t *tok;
-    char host[FIRC_DOT_SNI_MAX + 1];
+    char host[FIRC_RESOLVER_URL_MAX + 1];
 } dot_boot_post_t;
 
 typedef struct dot_boot_req_ctx {
     dot_token_t *tok;
-    char host[FIRC_DOT_SNI_MAX + 1];
+    char host[FIRC_RESOLVER_URL_MAX + 1];
 } dot_boot_req_ctx_t;
 
 static uint64_t dot_now_ms(void)

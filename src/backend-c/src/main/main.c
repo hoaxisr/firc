@@ -1119,7 +1119,7 @@ static firc_setnl_t *open_sets(void)
 
 typedef struct dot_boot_lookup {
     struct daemon *d;
-    char host[FIRC_DOT_SNI_MAX + 1];
+    char host[FIRC_RESOLVER_URL_MAX + 1];
     firc_dot_resolve_done_fn done;
     void *done_ud;
     bool tried_aaaa;
