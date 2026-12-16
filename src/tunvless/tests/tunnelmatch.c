@@ -1977,6 +1977,107 @@ static int ack_after_data(uint32_t seq, struct flow_key *last) {
     return dev_drain(last);
 }
 
+static int small_window_packet(uint32_t seq, size_t n) {
+    unsigned char bytes[1536];
+    ssize_t got = recv(g_dev_peer, bytes, sizeof bytes, MSG_DONTWAIT);
+    struct flow_key key;
+    size_t off;
+    if (got < 0 || ip_parse(bytes, (size_t)got, &key, &off) != 0 ||
+        key.seq != seq || (size_t)got - off != n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (bytes[off + i] != (unsigned char)((seq - 1002 + i) % 251)) return 0;
+    return 1;
+}
+
+static void t_small_download_window(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) {
+        check(0, "small download window: established fixture");
+        return;
+    }
+    cli_send(1001, 1002, TCP_ACK, 500, NULL, 0);
+    for (size_t i = 0; i < 1200; i++) g_recv_buf[i] = (unsigned char)(i % 251);
+    g_recv_n = 1200;
+    if (conn_can_take(c)) drain_conn(c, &g_tun);
+    check(c->our_seq == 1502 && small_window_packet(1002, 500),
+          "small download window: a read delivers only 500 bytes of the record");
+
+    rtx_resend(c, &g_tun, "test loss");
+    check(small_window_packet(1002, 500), "small download window: resend only bytes already sent");
+    cli_send(1001, 1502, TCP_ACK, 0, NULL, 0);
+    check(c->our_seq == 1502 && dev_drain(NULL) == 0,
+          "small download window: keep pending bytes behind a zero window");
+    uint64_t before_probe = g_now_ns;
+    uint64_t due = before_probe + (uint64_t)rto_floor() * 1000000;
+    struct flow_key probe = { 0 };
+    conn_deadlines(c, &g_tun, due - 1);
+    check(dev_drain(NULL) == 0, "small download window: no probe before the deadline");
+    g_now_ns = due;
+    conn_deadlines(c, &g_tun, due);
+    check(dev_drain(&probe) == 1 && probe.seq == 1501 && probe.tcp_flags == TCP_ACK &&
+          c->our_seq == 1502 && c->rtx.len == 700,
+          "small download window: probe for a lost window update without advancing sequence");
+    conn_deadlines(c, &g_tun, due);
+    check(dev_drain(NULL) == 0, "small download window: probe backs off");
+    g_now_ns = before_probe;
+    cli_send(1001, 1502, TCP_ACK, 500, NULL, 0);
+    check(c->our_seq == 2002 && small_window_packet(1502, 500),
+          "small download window: ACK makes room for the second 500 bytes");
+    cli_send(1001, 2002, TCP_ACK, 500, NULL, 0);
+    check(c->our_seq == 2202 && small_window_packet(2002, 200),
+          "small download window: remaining 200 bytes stay in order");
+    cli_send(1001, 2202, TCP_ACK, 500, NULL, 0);
+    check(c->rtx.len == 0, "small download window: all acknowledged bytes retire");
+
+    g_recv_n = 0;
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
+static void t_small_window_ack_bounds(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) {
+        check(0, "small window ACK bounds: established fixture");
+        return;
+    }
+    cli_send(1001, 1002, TCP_ACK, 8, NULL, 0);
+    uint32_t first = UINT32_MAX - 3;
+    c->our_seq = c->client_ack = first;
+    c->rtx.head = c->rtx.cap - 4;
+    const unsigned char bytes[16] = { 0 };
+    check(emit_to_client(c, &g_tun, bytes, sizeof bytes) == 0 &&
+          c->our_seq == 4 && c->rtx.len == 16 && dev_drain(NULL) == 1,
+          "small window ACK bounds: both TCP sequence and ring wrap");
+    cli_send(1001, 5, TCP_ACK, 0, NULL, 0);
+    check(c->client_ack == first && c->our_seq == 4 && c->rtx.len == 16,
+          "small window ACK bounds: future ACK cannot retire the sent prefix");
+    dev_drain(NULL);
+    cli_send(1001, 4, TCP_ACK, 0, NULL, 0);
+    check(c->client_ack == 4 && c->our_seq == 4 && c->rtx.len == 8,
+          "small window ACK bounds: valid ACK across wrap retires the prefix");
+    cli_send(1001, first, TCP_ACK, 8, NULL, 0);
+    check(c->client_win == 0 && c->our_seq == 4 && c->rtx.len == 8 && dev_drain(NULL) == 0,
+          "small window ACK bounds: stale ACK cannot open the window");
+    cli_send(1000, 4, TCP_ACK, 8, NULL, 0);
+    check(c->client_win == 0 && c->our_seq == 4 && c->rtx.len == 8,
+          "small window ACK bounds: old sequence cannot open the window");
+    dev_drain(NULL);
+
+    cli_send(1001, 4, TCP_ACK | TCP_FIN, 0, NULL, 0);
+    check(c->client_fin && c->client_seq == 1002 && c->rtx.len == 8,
+          "small window ACK bounds: client FIN preserves the staged response");
+    flush_acks(&g_tun);
+    dev_drain(NULL);
+    cli_send(1002, 4, TCP_ACK, 8, NULL, 0);
+    struct flow_key payload = { 0 };
+    check(c->our_seq == 12 && dev_drain(&payload) == 1 && payload.seq == 4,
+          "small window ACK bounds: valid update drains the tail after FIN");
+    cli_send(1002, 12, TCP_ACK, 8, NULL, 0);
+    check(!c->rtx.len && c->client_ack == 12, "small window ACK bounds: final ACK retires the tail");
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
 static void t_window_scale(void) {
     uint32_t keep_wnd = g_rcv_wnd;
     uint8_t keep_shift = g_rcv_shift;
@@ -14717,6 +14818,8 @@ int main(int argc, char **argv) {
     t_sendagain_eof();
     t_out_of_order_dupack();
     t_window_scale();
+    t_small_download_window();
+    t_small_window_ack_bounds();
     t_early_window();
     t_early_window_rows();
     t_release_last_sleep();

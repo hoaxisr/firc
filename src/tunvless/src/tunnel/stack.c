@@ -171,15 +171,14 @@ struct conn {
     uint32_t client_seq;      /* the next one expected from the client */
     /* ---- retransmission to the client ----
      *
-     * The ring starts exactly at client_ack and its length is exactly our_seq - client_ack:
-     * unacknowledged bytes live nowhere else, so the two cannot drift apart.
+     * For TUN TCP, the ring starts at client_ack. The first our_seq - client_ack bytes
+     * have been sent and are available for retransmission. Any remaining suffix waits
+     * for a client window update. Kernel TCP uses the ring as a socket write FIFO.
      *
      * Allocated on the first data, not on SYN (emit_to_client), and freed on close or after the
      * connection idles (conn_deadlines). A pointer rather than an array inside struct conn: the
      * hot record must stay small, and only connections that carry data hold a ring. */
     struct rtx rtx;
-    /* When the oldest unacknowledged byte was sent (or last resent). 0 — nothing is
-     * unacknowledged. */
     uint64_t rtx_at;
     uint32_t rto_ms;          /* current timeout, doubles with every resend */
     time_t last;
@@ -473,10 +472,9 @@ static uint32_t client_room(const struct conn *c) {
 
 /* Room that must stay free in the client's window before we take another record from the server.
  *
- * A record once read must go to the client WHOLE: there is no per-connection buffer to keep it
- * in. So "read or not" is decided in advance, with room for a whole record, not "while the window
- * has a byte". Without this reserve we overran the window by a record (measured: "window 262144,
- * in flight 268876"), and the receiver silently drops whatever lies beyond its window.
+ * The ring must have room for a whole read. A small peer window can take the
+ * first bytes now and leave the remaining bytes at the tail until an ACK/window
+ * update. No more records may be read while that tail is pending.
  *
  * Based on TUNNEL_BUF, not on the TLS record size: in direct copy mode one read returns all that
  * fits in the buffer, 18448 bytes, not 16384. */
@@ -511,12 +509,14 @@ static void rtx_widen_if_self_bound(struct conn *c) {
  * check would keep answering "no" for a reason it creates itself. */
 static int client_can_take_record(struct conn *c) {
     uint32_t inflight = c->our_seq - c->client_ack;
+    if (c->rtx.len != inflight) return 0;
     uint32_t room = client_room(c);
     if (room <= inflight || room - inflight < CLIENT_ROOM_RESERVE) {
         rtx_widen_if_self_bound(c);
         room = client_room(c);
     }
-    return room > inflight && room - inflight >= CLIENT_ROOM_RESERVE;
+    uint32_t cap = c->rtx.cap ? c->rtx.cap : RTX_START;
+    return room > inflight && cap - inflight >= CLIENT_ROOM_RESERVE;
 }
 
 /* How much one connection gets per loop pass — in BYTES, not reads. Once the server switches to
@@ -1945,6 +1945,43 @@ static int emit_ib_dgram(void *arg, const unsigned char *p, size_t n) {
  * The piece size depends on offload (GSO): with it a whole record goes in one write and the
  * kernel segments it by the client's MSS; without it we cut segments of that MSS ourselves and pay
  * a write and a checksum pass per segment. */
+static int send_client_bytes(struct conn *c, const struct tun_dev *tun,
+                             const unsigned char *p, size_t n) {
+    size_t seg = seg_max(c, tun);
+    for (size_t sent = 0; sent < n;) {
+        size_t chunk = n - sent > seg ? seg : n - sent;
+        uint64_t w0 = g_stats ? now_ns() : 0;
+        if (seg_write(tun, c, c->our_seq, p + sent, chunk) != 0) {
+            TR("TUN write failed (%zu bytes): %s\n", chunk, strerror(errno));
+            return -1;
+        }
+        if (g_stats) { g_st.tun_writes++; g_st.tun_write_ns += now_ns() - w0; }
+        if (c->our_seq == c->client_ack) { c->rtx_at = g_now_ns; c->rto_ms = rto_floor(); }
+        c->our_seq += (uint32_t)chunk;
+        sent += chunk;
+        c->ack_due = 0;
+    }
+    return 0;
+}
+
+static int flush_client_tail(struct conn *c, const struct tun_dev *tun) {
+    uint32_t inflight = c->our_seq - c->client_ack;
+    uint32_t window = client_room(c);
+    if (window <= inflight) return 0;
+    uint32_t pending = c->rtx.len - inflight;
+    if (pending > window - inflight) pending = window - inflight;
+    while (pending) {
+        uint32_t at = c->rtx.head + inflight;
+        if (at >= c->rtx.cap) at -= c->rtx.cap;
+        uint32_t n = c->rtx.cap - at;
+        if (n > pending) n = pending;
+        if (send_client_bytes(c, tun, c->rtx.buf + at, n) != 0) return -1;
+        inflight += n;
+        pending -= n;
+    }
+    return 0;
+}
+
 static int emit_to_client(struct conn *c, const struct tun_dev *tun,
                           const unsigned char *p, size_t n) {
     /* Copy for retransmission BEFORE sending. Room was checked in advance
@@ -1965,25 +2002,14 @@ static int emit_to_client(struct conn *c, const struct tun_dev *tun,
            c->rtx.len, c->rtx.cap, n);
         return -1;
     }
-    if (!c->rtx.len) { c->rtx_at = g_now_ns; c->rto_ms = rto_floor(); }
+    uint32_t inflight = c->our_seq - c->client_ack;
+    int queued = c->rtx.len != inflight;
     rtx_push(&c->rtx, p, (uint32_t)n);
-
-    size_t seg = seg_max(c, tun);
-    size_t sent = 0;
-    while (sent < n) {
-        size_t chunk = n - sent > seg ? seg : n - sent;
-        uint64_t w0 = g_stats ? now_ns() : 0;
-        if (seg_write(tun, c, c->our_seq, p + sent, chunk) != 0) {
-            TR("TUN write failed (%zu bytes): %s\n", chunk, strerror(errno));
-            return -1;
-        }
-        if (g_stats) { g_st.tun_writes++; g_st.tun_write_ns += now_ns() - w0; }
-        c->our_seq += (uint32_t)chunk;
-        sent += chunk;
-        /* Data carries the ACK in its header, so no separate ACK to the client is needed. */
-        c->ack_due = 0;
-    }
-    return 0;
+    if (queued) return 0;
+    uint32_t window = client_room(c);
+    if (window <= inflight) return 0;
+    size_t send_n = window - inflight;
+    return send_client_bytes(c, tun, p, n < send_n ? n : send_n);
 }
 
 /* Resend from the start of the unacknowledged data.
@@ -1996,7 +2022,9 @@ static int emit_to_client(struct conn *c, const struct tun_dev *tun,
  * lost, and resending it one MSS at a time would stretch recovery over ten timeouts. */
 static void rtx_resend(struct conn *c, const struct tun_dev *tun, const char *why) {
     const unsigned char *body = NULL;
-    uint32_t n = rtx_peek(&c->rtx, (uint32_t)seg_max(c, tun), &body);
+    uint32_t inflight = c->our_seq - c->client_ack;
+    uint32_t seg = (uint32_t)seg_max(c, tun);
+    uint32_t n = rtx_peek(&c->rtx, inflight < seg ? inflight : seg, &body);
     if (!n) return;
 
     TR("resend conn#%ld: %u bytes from seq=%u (%s)\n",
@@ -2726,52 +2754,40 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         }
         return;
     }
+    if (k.tcp_flags & TCP_RST) { conn_drop(c); return; }
     c->last = g_now_s;
-
-    /* Take the client's ACK and window from ANY of its packets, pure ACKs included: otherwise we
-     * do not know how much it has taken and keep pouring into the device. Pure ACKs are exactly
-     * what comes during a download. */
     size_t data_n = n - off;
 
     if (k.tcp_flags & TCP_ACK) {
-        if (!c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
-        /* Wraparound-safe comparison: the difference as signed. */
-        if ((int32_t)(k.ack - c->client_ack) > 0) {
-            /* Advance client_ack ONLY by what is acknowledged, and never past our_seq.
-             *
-             * Ring invariant: start == client_ack, length == our_seq - client_ack. A client
-             * acknowledging bytes BEYOND what we sent (malicious or broken) would otherwise push
-             * client_ack past our_seq; then inflight = our_seq - client_ack wraps to a huge
-             * uint32, client_can_take_record is false forever and the connection hangs. So
-             * advance by exactly what rtx_drop released, and never past our_seq. */
-            uint32_t advance = k.ack - c->client_ack;
-            if ((int32_t)(k.ack - c->our_seq) > 0) advance = c->our_seq - c->client_ack;
-            advance = rtx_drop(&c->rtx, advance);   /* BEFORE moving client_ack: counts from it */
-            c->client_ack += advance;
-            c->dup_acks = 0;
-            c->fast_done = 0;
-            /* Progress: the timeout is short again and counts from the new oldest byte, not
-             * from the old one. */
-            c->rtx_at = c->rtx.len ? g_now_ns : 0;
-            c->rto_ms = rto_floor();
-        } else if (k.ack == c->client_ack && c->rtx.len && !data_n && !c->fast_done &&
-                   k.window == c->client_win && !(k.tcp_flags & (TCP_SYN | TCP_FIN))) {
-            /* A duplicate ACK as RFC 5681 defines it: the same number, no data, NO WINDOW CHANGE,
-             * and unacknowledged data in flight.
-             *
-             * The window condition matters. While the client reads, its kernel sends window
-             * updates — the same ACK number, a bigger window — and counting them as duplicates
-             * would resend data in the middle of a healthy transfer. */
-            if (++c->dup_acks >= DUP_ACK_TRIGGER) {
+        uint32_t inflight = c->our_seq - c->client_ack;
+        int32_t advance = (int32_t)(k.ack - c->client_ack);
+        if (advance > 0 && (uint32_t)advance > inflight) {
+            c->ack_due = 1;
+            return;
+        }
+        if (advance >= 0 && (int32_t)(k.seq - c->client_seq) >= 0) {
+            if (!c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
+            if (advance > 0) {
+                c->client_ack += rtx_drop(&c->rtx, (uint32_t)advance);
                 c->dup_acks = 0;
-                c->fast_done = 1;
-                rtx_resend(c, tun, "three duplicate ACKs");
+                c->fast_done = 0;
+                c->rtx_at = c->rtx.len ? g_now_ns : 0;
+                c->rto_ms = rto_floor();
+            } else if (inflight && !data_n && !c->fast_done && k.window == c->client_win &&
+                       !(k.tcp_flags & (TCP_SYN | TCP_FIN))) {
+                if (++c->dup_acks >= DUP_ACK_TRIGGER) {
+                    c->dup_acks = 0;
+                    c->fast_done = 1;
+                    rtx_resend(c, tun, "three duplicate ACKs");
+                }
+            }
+            c->client_win = k.window;
+            if (c->rtx.len > c->our_seq - c->client_ack && flush_client_tail(c, tun) != 0) {
+                conn_reset(c, tun);
+                return;
             }
         }
-        c->client_win = k.window;
     }
-
-    if (k.tcp_flags & TCP_RST) { conn_drop(c); return; }
 
     /* A client FIN is a half-close, not the end of the connection. It is one more byte of the
      * stream: the segment's data goes to the server (the tail of a request often comes with the
@@ -3168,8 +3184,15 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     /* Expired timers: resend. After packet handling, not before: an ACK that came in this turn may
      * have made it unnecessary. */
     if (c->rtx.len && c->rtx_at &&
-        (now - c->rtx_at) / 1000000 >= c->rto_ms)
-        rtx_resend(c, tun, "timeout");
+        (now - c->rtx_at) / 1000000 >= c->rto_ms) {
+        if (c->our_seq != c->client_ack) {
+            rtx_resend(c, tun, "timeout");
+        } else {
+            ctl_reply(tun, &c->key, c->our_seq - 1, c->client_seq, TCP_ACK, rcv_win_field(c));
+            c->rtx_at = now;
+            c->rto_ms = c->rto_ms * 2 > RTO_MAX_MS ? RTO_MAX_MS : c->rto_ms * 2;
+        }
+    }
 
     if ((c->raw & RAW_CHECK) && c->client_fin && !c->srv_closed && !c->early && !c->fm_wait &&
         !(c->raw & RAW_TX_FIN) && (conn_raw_ready(c, DIAL_RAW_TX) || (c->raw & DIAL_RAW_RX)))
@@ -3237,6 +3260,10 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (c->srv_closed) {
         int drained = c->rtx.len == 0;
         if (!drained && (now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
+        if (c->rtx.len > c->our_seq - c->client_ack) {
+            conn_reset(c, tun);
+            return 1;
+        }
         if (!drained)
             TR("conn#%ld: client did not acknowledge %u bytes in %d ms, closing\n",
                (long)(c - g_conns), c->rtx.len, CLOSE_DRAIN_MS);
