@@ -37,19 +37,10 @@ typedef struct firc_dot_sock_ops {
     void *ud;
 } firc_dot_sock_ops_t;
 
-/* Allocates a lightweight handle; spawns no worker thread and creates no SSL_CTX until first tls:// intern. */
 firc_dot_t *firc_dot_new(firc_loop_t *loop);
-
-/* Stops the worker (if started) and frees all connections, cached sessions, and OpenSSL context. */
 void firc_dot_free(firc_dot_t *d);
-
-/* Optional CA bundle path override (must be set before the worker initializes SSL_CTX). */
 firc_err_t firc_dot_set_ca_file(firc_dot_t *d, const char *path);
-
-/* Sets the non-blocking loop-thread bootstrap DNS resolver for hostname tls:// entries. */
 void firc_dot_set_resolver(firc_dot_t *d, firc_dot_resolve_fn fn, void *ud);
-
-/* Sets socket open/mark hooks for tests; NULL restores real POSIX sockets. */
 void firc_dot_set_sock_ops(firc_dot_t *d, const firc_dot_sock_ops_t *ops);
 
 void firc_dot_intern_begin(firc_dot_t *d);
@@ -67,4 +58,4 @@ bool firc_dot_is_started(const firc_dot_t *d);
 
 firc_dot_ops_t firc_dot_ops(firc_dot_t *d);
 
-#endif /* FIRC_DOT_H */
+#endif

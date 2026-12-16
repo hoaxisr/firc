@@ -30,13 +30,21 @@
 #define FIRC_DOT_SLOT_MASK 0x3fu
 #define FIRC_DOT_WORKER_STACK ((size_t)256u * 1024u)
 #define FIRC_DOT_MAX_INFLIGHT 64u
-#define FIRC_DOT_MAX_CONNS 2u
+#define FIRC_DOT_MAX_CONNS 4u
+#define FIRC_DOT_SPREAD_INFLIGHT 4u
+#define FIRC_DOT_CONNECT_TIMEOUT_MS 10000u
 #define FIRC_DOT_IDLE_MS 60000u
 #define FIRC_DOT_BOOT_DEFAULT_TTL_S 60u
 #define FIRC_DOT_BOOT_FAIL_TTL_S 5u
+#define FIRC_DOT_BOOT_TIMEOUT_MS 10000u
 #define FIRC_DOT_BOOT_MAX_IPS 4u
 #define FIRC_DOT_DEFAULT_TIMEOUT_MS 2000u
+#define FIRC_DOT_RETRY_MIN_DELAY_MS 150u
+#define FIRC_DOT_RETRY_MAX_DELAY_MS 400u
+#define FIRC_DOT_RETRY_MIN_REMAIN_MS 50u
 #define FIRC_DOT_BUF_SHRINK_CAP 4096u
+#define FIRC_DOT_MAX_TX_BUF ((size_t)128u * 1024u)
+#define FIRC_DOT_WRITE_CHUNK 16384u
 #define FIRC_DOT_EPOLL_MAX 32
 
 typedef struct dot_ticket {
@@ -84,6 +92,7 @@ typedef struct dot_cmd {
 typedef struct dot_req {
     uint64_t ticket;
     uint64_t deadline_ms;
+    uint64_t avoid_conn_id;
     uint32_t mark;
     uint16_t url_id;
     uint8_t *q;
@@ -96,11 +105,13 @@ typedef struct dot_req {
 typedef struct dot_inflight {
     bool active;
     bool cancelled;
+    bool delivered;
     bool retried;
     bool was_reused;
     uint16_t wire_id;
     uint16_t orig_id;
     uint64_t ticket;
+    uint64_t retry_at_ms;
     uint64_t deadline_ms;
     uint8_t *q;
     size_t q_len;
@@ -115,23 +126,29 @@ typedef enum dot_conn_state {
 typedef struct dot_pool dot_pool_t;
 
 typedef struct dot_conn {
+    uint64_t id;
     dot_pool_t *pool;
     int fd;
     SSL *ssl;
     dot_conn_state_t state;
     uint32_t epoll_events;
+    bool closing;
+    bool draining;
+    bool tx_dirty;
     bool want_write;
     bool want_write_for_read;
     bool want_read_for_write;
     bool ever_ready;
     bool had_response;
     uint64_t last_io_ms;
+    uint64_t connect_deadline_ms;
     size_t addr_idx;
 
     uint8_t *tx_buf;
     size_t tx_len;
     size_t tx_off;
     size_t tx_cap;
+    size_t tx_retry_len;
 
     uint8_t *rx_buf;
     size_t rx_len;
@@ -142,6 +159,7 @@ typedef struct dot_conn {
     dot_inflight_t slots[FIRC_DOT_MAX_INFLIGHT];
 
     struct dot_conn *next;
+    struct dot_conn *dead_next;
 } dot_conn_t;
 
 typedef struct dot_boot_entry {
@@ -151,6 +169,7 @@ typedef struct dot_boot_entry {
     firc_ip_t ips[FIRC_DOT_BOOT_MAX_IPS];
     size_t n_ips;
     uint64_t expires_ms;
+    uint64_t resolve_started_ms;
     struct dot_boot_entry *next;
 } dot_boot_entry_t;
 
@@ -158,6 +177,7 @@ struct dot_pool {
     uint16_t url_id;
     uint32_t mark;
     bool has_spec;
+    bool needs_dispatch;
     firc_dot_spec_t spec;
     SSL_SESSION *sess;
     dot_conn_t *conns;
@@ -176,7 +196,6 @@ struct firc_dot {
     firc_loop_t *loop;
     dot_token_t *token;
 
-    /* Loop-thread state */
     dot_url_slot_t urls[FIRC_DOT_SLOTS];
     dot_ticket_t *tickets;
     size_t n_tickets;
@@ -189,7 +208,6 @@ struct firc_dot {
     bool has_sock_ops;
     char *ca_file;
 
-    /* Worker synchronization & lazy state */
     bool started;
     pthread_t thr;
     pthread_mutex_t mu;
@@ -197,13 +215,14 @@ struct firc_dot {
     dot_cmd_t *cmd_tail;
     int wake_efd;
 
-    /* Worker-owned state */
     int epfd;
     SSL_CTX *ctx;
     _Atomic bool stop;
+    uint64_t next_conn_id;
     dot_url_slot_t w_urls[FIRC_DOT_SLOTS];
     dot_pool_t *pools;
     dot_boot_entry_t *boots;
+    dot_conn_t *dead_conns;
 };
 
 typedef struct dot_delivery {
@@ -276,7 +295,6 @@ static void token_release(dot_token_t *tok)
     if (atomic_fetch_sub_explicit(&tok->refs, 1u, memory_order_acq_rel) == 1u) { free(tok); }
 }
 
-/* Loop-thread delivery */
 static void dot_deliver_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -332,7 +350,16 @@ static void worker_deliver(firc_dot_t *d, uint64_t ticket, const uint8_t *resp, 
     }
 }
 
-/* Loop-thread bootstrap callbacks */
+static void post_boot_empty(firc_dot_t *d, const char *host)
+{
+    if (d == NULL || !d->started) { return; }
+    dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
+    if (cmd == NULL) { return; }
+    cmd->kind = DOT_CMD_BOOT_DONE;
+    snprintf(cmd->host, sizeof(cmd->host), "%s", host);
+    dot_enqueue_cmd(d, cmd);
+}
+
 static void on_bootstrap_resolved(void *ud, const firc_ip_t *ips, size_t n_ips, uint32_t ttl_s)
 {
     dot_boot_post_t *ctx = ud;
@@ -366,14 +393,7 @@ static void dot_boot_req_cb(firc_loop_t *loop, void *ud)
     if (d != NULL && d->resolve_fn != NULL && d->resolve_fn(d->resolve_ud, bp->host, on_bootstrap_resolved, bp)) {
         return;
     }
-    if (d != NULL && d->started) {
-        dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
-        if (cmd != NULL) {
-            cmd->kind = DOT_CMD_BOOT_DONE;
-            snprintf(cmd->host, sizeof(cmd->host), "%s", bp->host);
-            dot_enqueue_cmd(d, cmd);
-        }
-    }
+    post_boot_empty(d, bp->host);
     token_release(bp->tok);
     free(bp);
 }
@@ -381,37 +401,46 @@ static void dot_boot_req_cb(firc_loop_t *loop, void *ud)
 static void dot_boot_req_drop(void *ud)
 {
     dot_boot_post_t *bp = ud;
+    firc_dot_t *d = atomic_load_explicit(&bp->tok->d, memory_order_acquire);
+    post_boot_empty(d, bp->host);
     token_release(bp->tok);
     free(bp);
 }
 
-static void worker_request_bootstrap(firc_dot_t *d, const char *host)
+static void boot_mark_failed(dot_boot_entry_t *b, uint64_t now)
 {
+    b->resolving = false;
+    b->valid = true;
+    b->n_ips = 0;
+    b->expires_ms = now + (uint64_t)FIRC_DOT_BOOT_FAIL_TTL_S * 1000u;
+}
+
+static bool worker_request_bootstrap(firc_dot_t *d, dot_boot_entry_t *b)
+{
+    uint64_t now = dot_now_ms();
     if (d->loop == NULL || d->token == NULL) {
-        dot_boot_entry_t *b;
-        for (b = d->boots; b != NULL; b = b->next) {
-            if (strcasecmp(b->host, host) == 0) {
-                b->resolving = false;
-                b->valid = true;
-                b->n_ips = 0;
-                b->expires_ms = dot_now_ms() + (uint64_t)FIRC_DOT_BOOT_FAIL_TTL_S * 1000u;
-                break;
-            }
-        }
-        return;
+        boot_mark_failed(b, now);
+        return false;
     }
     dot_boot_post_t *bp = calloc(1, sizeof(*bp));
-    if (bp == NULL) { return; }
+    if (bp == NULL) {
+        boot_mark_failed(b, now);
+        return false;
+    }
     token_retain(d->token);
     bp->tok = d->token;
-    snprintf(bp->host, sizeof(bp->host), "%s", host);
+    snprintf(bp->host, sizeof(bp->host), "%s", b->host);
+    b->resolving = true;
+    b->resolve_started_ms = now;
     if (firc_loop_post_with_drop(d->loop, dot_boot_req_cb, bp, dot_boot_req_drop) != FIRC_OK) {
         token_release(bp->tok);
         free(bp);
+        boot_mark_failed(b, now);
+        return false;
     }
+    return true;
 }
 
-/* Worker connection & pool management */
 static void dot_req_free_one(dot_req_t *r)
 {
     free(r->q);
@@ -424,9 +453,70 @@ static void worker_fail_req(firc_dot_t *d, dot_req_t *r, firc_dot_status_t st)
     dot_req_free_one(r);
 }
 
+static void worker_reap_dead(firc_dot_t *d)
+{
+    while (d->dead_conns != NULL) {
+        dot_conn_t *c = d->dead_conns;
+        d->dead_conns = c->dead_next;
+        free(c);
+    }
+}
+
+static dot_conn_t *worker_find_conn_by_id(firc_dot_t *d, uint64_t id)
+{
+    if (id == 0) { return NULL; }
+    for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
+        for (dot_conn_t *c = p->conns; c != NULL; c = c->next) {
+            if (c->id == id && !c->closing) { return c; }
+        }
+    }
+    return NULL;
+}
+
+static size_t pool_active_conns(const dot_pool_t *pool)
+{
+    size_t n = 0;
+    for (const dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
+        if (!c->closing && !c->draining) { n++; }
+    }
+    return n;
+}
+
+static bool pool_has_other_ticket(const dot_pool_t *pool, const dot_conn_t *skip_conn, uint64_t ticket)
+{
+    if (pool == NULL || ticket == 0) { return false; }
+    for (const dot_req_t *r = pool->wait_head; r != NULL; r = r->next) {
+        if (!r->cancelled && r->ticket == ticket) { return true; }
+    }
+    for (const dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
+        if (c == skip_conn || c->closing) { continue; }
+        for (size_t i = 0; i < FIRC_DOT_MAX_INFLIGHT; i++) {
+            if (c->slots[i].active && !c->slots[i].cancelled && !c->slots[i].delivered &&
+                c->slots[i].ticket == ticket) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void pool_mark_ticket_delivered(dot_pool_t *pool, uint64_t ticket)
+{
+    if (pool == NULL || ticket == 0) { return; }
+    for (dot_req_t *r = pool->wait_head; r != NULL; r = r->next) {
+        if (r->ticket == ticket) { r->cancelled = true; }
+    }
+    for (dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
+        if (c->closing) { continue; }
+        for (size_t i = 0; i < FIRC_DOT_MAX_INFLIGHT; i++) {
+            if (c->slots[i].active && c->slots[i].ticket == ticket) { c->slots[i].delivered = true; }
+        }
+    }
+}
+
 static void conn_epoll_update(firc_dot_t *d, dot_conn_t *c)
 {
-    if (c->fd < 0 || d->epfd < 0) { return; }
+    if (c->closing || c->fd < 0 || d->epfd < 0) { return; }
     uint32_t ev = 0;
     if (c->state == DOT_CONN_CONNECTING) {
         ev = EPOLLOUT;
@@ -435,12 +525,14 @@ static void conn_epoll_update(firc_dot_t *d, dot_conn_t *c)
         if (c->want_write) { ev |= EPOLLOUT; }
     } else {
         ev = EPOLLIN;
-        if (c->tx_len > c->tx_off || c->want_write || c->want_write_for_read) { ev |= EPOLLOUT; }
+        if ((c->tx_len > c->tx_off && !c->want_read_for_write) || c->want_write || c->want_write_for_read) {
+            ev |= EPOLLOUT;
+        }
     }
     if (ev == c->epoll_events) { return; }
     struct epoll_event e = {0};
     e.events = ev;
-    e.data.ptr = c;
+    e.data.u64 = c->id;
     uint32_t op = c->epoll_events == 0 ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
     if (epoll_ctl(d->epfd, (int)op, c->fd, &e) == 0) { c->epoll_events = ev; }
 }
@@ -466,8 +558,10 @@ static dot_req_t *pool_pop_wait(dot_pool_t *pool)
     return r;
 }
 
-static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t st, bool allow_retry)
+static void conn_close(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t st, bool allow_retry)
 {
+    if (c == NULL || c->closing) { return; }
+    c->closing = true;
     dot_pool_t *pool = c->pool;
     if (pool != NULL) {
         dot_conn_t **pp = &pool->conns;
@@ -480,16 +574,10 @@ static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t 
             pp = &(*pp)->next;
         }
     }
+    c->next = NULL;
 
     if (c->ssl != NULL) {
         if (c->state == DOT_CONN_READY && c->fd >= 0) { (void)SSL_shutdown(c->ssl); }
-        if (pool != NULL && !c->ever_ready && pool->sess != NULL) {
-            /* Drop cached session ticket if handshake/connect failed while resuming. */
-            if (SSL_session_reused(c->ssl)) {
-                SSL_SESSION_free(pool->sess);
-                pool->sess = NULL;
-            }
-        }
         SSL_free(c->ssl);
         c->ssl = NULL;
     }
@@ -497,17 +585,20 @@ static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t 
         if (d->epfd >= 0 && c->epoll_events != 0) { (void)epoll_ctl(d->epfd, EPOLL_CTL_DEL, c->fd, NULL); }
         close(c->fd);
         c->fd = -1;
+        c->epoll_events = 0;
     }
 
     uint64_t now = dot_now_ms();
     for (size_t i = 0; i < FIRC_DOT_MAX_INFLIGHT; i++) {
         dot_inflight_t *sl = &c->slots[i];
         if (!sl->active) { continue; }
-        if (!sl->cancelled && allow_retry && sl->was_reused && !sl->retried && now < sl->deadline_ms && pool != NULL) {
+        if (!sl->cancelled && !sl->delivered && allow_retry && sl->was_reused && !sl->retried && sl->q != NULL &&
+            now < sl->deadline_ms && pool != NULL) {
             dot_req_t *retry = calloc(1, sizeof(*retry));
             if (retry != NULL) {
                 retry->ticket = sl->ticket;
                 retry->deadline_ms = sl->deadline_ms;
+                retry->avoid_conn_id = c->id;
                 retry->mark = pool->mark;
                 retry->url_id = pool->url_id;
                 retry->q = sl->q;
@@ -519,26 +610,44 @@ static void conn_close_and_free(firc_dot_t *d, dot_conn_t *c, firc_dot_status_t 
                 continue;
             }
         }
-        if (!sl->cancelled) { worker_deliver(d, sl->ticket, NULL, 0, st); }
+        if (!sl->cancelled && !sl->delivered && !pool_has_other_ticket(pool, c, sl->ticket)) {
+            worker_deliver(d, sl->ticket, NULL, 0, st);
+        }
         free(sl->q);
         sl->q = NULL;
         sl->active = false;
     }
+    c->n_inflight = 0;
 
     free(c->tx_buf);
+    c->tx_buf = NULL;
+    c->tx_len = 0;
+    c->tx_off = 0;
+    c->tx_cap = 0;
+    c->tx_retry_len = 0;
     free(c->rx_buf);
-    free(c);
+    c->rx_buf = NULL;
+    c->rx_len = 0;
+    c->rx_cap = 0;
+
+    c->dead_next = d->dead_conns;
+    d->dead_conns = c;
 }
 
 static void pool_fail_all_waiters(firc_dot_t *d, dot_pool_t *pool, firc_dot_status_t st)
 {
     dot_req_t *r;
-    while ((r = pool_pop_wait(pool)) != NULL) { worker_fail_req(d, r, st); }
+    while ((r = pool_pop_wait(pool)) != NULL) {
+        if (!r->cancelled && !pool_has_other_ticket(pool, NULL, r->ticket)) {
+            worker_deliver(d, r->ticket, NULL, 0, st);
+        }
+        dot_req_free_one(r);
+    }
 }
 
 static void pool_destroy(firc_dot_t *d, dot_pool_t *pool, firc_dot_status_t st)
 {
-    while (pool->conns != NULL) { conn_close_and_free(d, pool->conns, st, false); }
+    while (pool->conns != NULL) { conn_close(d, pool->conns, st, false); }
     pool_fail_all_waiters(d, pool, st);
     if (pool->sess != NULL) {
         SSL_SESSION_free(pool->sess);
@@ -618,14 +727,16 @@ static size_t pool_target_addrs(firc_dot_t *d, dot_pool_t *pool, firc_ip_t *out_
     dot_boot_entry_t *b = worker_get_boot(d, pool->spec.host, true);
     if (b == NULL) { return 0; }
     uint64_t now = dot_now_ms();
+    if (b->resolving && now >= b->resolve_started_ms + FIRC_DOT_BOOT_TIMEOUT_MS) {
+        boot_mark_failed(b, now);
+    }
     if (b->valid && now < b->expires_ms) {
         size_t take = b->n_ips < cap ? b->n_ips : cap;
         for (size_t i = 0; i < take; i++) { out_ips[i] = b->ips[i]; }
         return take;
     }
     if (!b->resolving) {
-        b->resolving = true;
-        worker_request_bootstrap(d, pool->spec.host);
+        (void)worker_request_bootstrap(d, b);
     }
     *resolving = b->resolving;
     return 0;
@@ -701,6 +812,7 @@ static void conn_drive_handshake(firc_dot_t *d, dot_conn_t *c);
 
 static bool conn_enqueue_req(dot_conn_t *c, dot_req_t *r)
 {
+    if (c->closing || c->draining || c->state != DOT_CONN_READY) { return false; }
     size_t slot_idx = FIRC_DOT_MAX_INFLIGHT;
     for (size_t i = 0; i < FIRC_DOT_MAX_INFLIGHT; i++) {
         if (!c->slots[i].active) {
@@ -739,52 +851,74 @@ static bool conn_enqueue_req(dot_conn_t *c, dot_req_t *r)
     dst[3] = (uint8_t)(wire_id & 0xffu);
     c->tx_len += frame_len;
 
+    uint64_t now = dot_now_ms();
+    uint64_t retry_at = 0;
+    if (!r->retried && !r->cancelled && r->deadline_ms > now) {
+        uint64_t budget = r->deadline_ms - now;
+        if (budget >= (uint64_t)FIRC_DOT_RETRY_MIN_REMAIN_MS * 2u) {
+            uint64_t delay = budget / 2u;
+            if (delay > FIRC_DOT_RETRY_MAX_DELAY_MS) { delay = FIRC_DOT_RETRY_MAX_DELAY_MS; }
+            if (delay < FIRC_DOT_RETRY_MIN_DELAY_MS &&
+                budget > FIRC_DOT_RETRY_MIN_DELAY_MS + FIRC_DOT_RETRY_MIN_REMAIN_MS) {
+                delay = FIRC_DOT_RETRY_MIN_DELAY_MS;
+            }
+            retry_at = now + delay;
+        }
+    }
+
     dot_inflight_t *sl = &c->slots[slot_idx];
     sl->active = true;
     sl->cancelled = r->cancelled;
+    sl->delivered = false;
     sl->retried = r->retried;
     sl->was_reused = c->had_response;
     sl->wire_id = wire_id;
     sl->orig_id = orig_id;
     sl->ticket = r->ticket;
+    sl->retry_at_ms = retry_at;
     sl->deadline_ms = r->deadline_ms;
     sl->q = r->q;
     sl->q_len = r->q_len;
     r->q = NULL;
     c->n_inflight++;
-    c->last_io_ms = dot_now_ms();
     free(r);
     return true;
 }
 
 static void conn_flush_tx(firc_dot_t *d, dot_conn_t *c)
 {
+    if (c->closing) { return; }
     c->want_write = false;
     c->want_read_for_write = false;
     while (c->tx_off < c->tx_len) {
-        size_t chunk = c->tx_len - c->tx_off;
-        int wlen = chunk > 65536u ? 65536 : (int)chunk;
-        int n = SSL_write(c->ssl, c->tx_buf + c->tx_off, wlen);
+        size_t avail = c->tx_len - c->tx_off;
+        size_t chunk = c->tx_retry_len > 0 ? c->tx_retry_len : (avail > FIRC_DOT_WRITE_CHUNK ? FIRC_DOT_WRITE_CHUNK : avail);
+        if (chunk > avail) { chunk = avail; }
+        int n = SSL_write(c->ssl, c->tx_buf + c->tx_off, (int)chunk);
         if (n > 0) {
             c->tx_off += (size_t)n;
+            c->tx_retry_len = 0;
             c->last_io_ms = dot_now_ms();
             continue;
         }
         int err = SSL_get_error(c->ssl, n);
         if (err == SSL_ERROR_WANT_WRITE) {
             c->want_write = true;
+            c->tx_retry_len = chunk;
             break;
         }
         if (err == SSL_ERROR_WANT_READ) {
             c->want_read_for_write = true;
+            c->tx_retry_len = chunk;
             break;
         }
-        conn_close_and_free(d, c, FIRC_DOT_NET, true);
+        conn_close(d, c, FIRC_DOT_NET, true);
         return;
     }
     if (c->tx_off == c->tx_len) {
         c->tx_off = 0;
         c->tx_len = 0;
+        c->tx_retry_len = 0;
         if (c->tx_cap > FIRC_DOT_BUF_SHRINK_CAP && c->n_inflight == 0) {
             free(c->tx_buf);
             c->tx_buf = NULL;
@@ -794,22 +928,17 @@ static void conn_flush_tx(firc_dot_t *d, dot_conn_t *c)
     conn_epoll_update(d, c);
 }
 
-static dot_conn_t *pool_pick_ready_conn(dot_pool_t *pool)
+static dot_conn_t *pool_pick_ready_conn(dot_pool_t *pool, uint64_t avoid_conn_id)
 {
     dot_conn_t *best = NULL;
     for (dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
-        if (c->state != DOT_CONN_READY || c->n_inflight >= FIRC_DOT_MAX_INFLIGHT) { continue; }
+        if (c->closing || c->draining || c->state != DOT_CONN_READY) { continue; }
+        if (avoid_conn_id != 0 && c->id == avoid_conn_id) { continue; }
+        if (c->n_inflight >= FIRC_DOT_MAX_INFLIGHT) { continue; }
+        if (c->tx_len - c->tx_off >= FIRC_DOT_MAX_TX_BUF) { continue; }
         if (best == NULL || c->n_inflight < best->n_inflight) { best = c; }
     }
     return best;
-}
-
-static bool conn_in_pool(const dot_pool_t *pool, const dot_conn_t *c)
-{
-    for (const dot_conn_t *pc = pool != NULL ? pool->conns : NULL; pc != NULL; pc = pc->next) {
-        if (pc == c) { return true; }
-    }
-    return false;
 }
 
 static bool pool_open_conn(firc_dot_t *d, dot_pool_t *pool, size_t addr_idx, firc_dot_status_t *out_err)
@@ -853,10 +982,15 @@ static bool pool_open_conn(firc_dot_t *d, dot_pool_t *pool, size_t addr_idx, fir
         close(fd);
         return false;
     }
+    uint64_t cid = ++d->next_conn_id;
+    if (cid == 0) { cid = ++d->next_conn_id; }
+    uint64_t now = dot_now_ms();
+    c->id = cid;
     c->pool = pool;
     c->fd = fd;
     c->addr_idx = addr_idx;
-    c->last_io_ms = dot_now_ms();
+    c->last_io_ms = now;
+    c->connect_deadline_ms = now + FIRC_DOT_CONNECT_TIMEOUT_MS;
     c->state = (rc == 0) ? DOT_CONN_HANDSHAKE : DOT_CONN_CONNECTING;
     c->next = pool->conns;
     pool->conns = c;
@@ -864,11 +998,11 @@ static bool pool_open_conn(firc_dot_t *d, dot_pool_t *pool, size_t addr_idx, fir
 
     if (c->state == DOT_CONN_HANDSHAKE) {
         if (!conn_setup_ssl(d, c)) {
-            conn_close_and_free(d, c, FIRC_DOT_NET, false);
+            conn_close(d, c, FIRC_DOT_NET, false);
             return false;
         }
         conn_drive_handshake(d, c);
-        return conn_in_pool(pool, c);
+        return !c->closing;
     }
     conn_epoll_update(d, c);
     return true;
@@ -887,54 +1021,80 @@ static void pool_try_connect_from(firc_dot_t *d, dot_pool_t *pool, size_t start_
             return;
         }
     }
-    if (pool->n_conns == 0 && !resolving && pool->wait_head != NULL) {
+    if (pool_active_conns(pool) == 0 && !resolving && pool->wait_head != NULL) {
         pool_fail_all_waiters(d, pool, FIRC_DOT_NET);
     }
 }
 
 static void pool_dispatch(firc_dot_t *d, dot_pool_t *pool)
 {
-    if (pool->wait_head == NULL) { return; }
+    pool->needs_dispatch = false;
 
-    firc_ip_t ips[FIRC_DOT_BOOT_MAX_IPS];
-    bool resolving = false;
-    size_t n_ips = pool_target_addrs(d, pool, ips, FIRC_DOT_BOOT_MAX_IPS, &resolving);
-    if (n_ips == 0) {
-        if (!resolving) { pool_fail_all_waiters(d, pool, FIRC_DOT_NET); }
-        return;
-    }
-
-    while (pool->wait_head != NULL) {
-        dot_req_t *r = pool->wait_head;
-        if (r->cancelled) {
-            (void)pool_pop_wait(pool);
-            dot_req_free_one(r);
-            continue;
-        }
-        dot_conn_t *c = pool_pick_ready_conn(pool);
-        if (c != NULL) {
-            (void)pool_pop_wait(pool);
-            if (!conn_enqueue_req(c, r)) {
-                worker_fail_req(d, r, FIRC_DOT_NET);
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        bool any_enqueued = false;
+        dot_req_t **rp = &pool->wait_head;
+        pool->wait_tail = NULL;
+        while (*rp != NULL) {
+            dot_req_t *r = *rp;
+            if (r->cancelled) {
+                *rp = r->next;
+                dot_req_free_one(r);
                 continue;
             }
-            conn_flush_tx(d, c);
-            continue;
+            dot_conn_t *c = pool_pick_ready_conn(pool, r->avoid_conn_id);
+            if (c != NULL) {
+                *rp = r->next;
+                r->next = NULL;
+                if (!conn_enqueue_req(c, r)) {
+                    worker_fail_req(d, r, FIRC_DOT_NET);
+                    continue;
+                }
+                c->tx_dirty = true;
+                any_enqueued = true;
+                continue;
+            }
+            pool->wait_tail = r;
+            rp = &r->next;
         }
-        break;
+
+        bool any_closed = false;
+        for (dot_conn_t *c = pool->conns; c != NULL;) {
+            dot_conn_t *next_c = c->next;
+            if (!c->closing && c->tx_dirty) {
+                c->tx_dirty = false;
+                if (!c->want_write && !c->want_read_for_write) {
+                    conn_flush_tx(d, c);
+                    if (c->closing) { any_closed = true; }
+                } else {
+                    conn_epoll_update(d, c);
+                }
+            }
+            c = next_c;
+        }
+
+        if (!any_closed || !any_enqueued || pool->wait_head == NULL) { break; }
     }
 
-    if (pool->wait_head == NULL) { return; }
-
-    bool need_conn = pool->n_conns == 0;
-    if (!need_conn && pool->n_conns < FIRC_DOT_MAX_CONNS) {
-        size_t waiting = 0;
-        for (dot_req_t *r = pool->wait_head; r != NULL; r = r->next) { waiting++; }
-        bool any_connecting = false;
-        for (dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
-            if (c->state != DOT_CONN_READY) { any_connecting = true; }
+    size_t active = 0;
+    size_t connecting = 0;
+    size_t min_ready_inflight = FIRC_DOT_MAX_INFLIGHT;
+    bool have_ready = false;
+    for (dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
+        if (c->closing || c->draining) { continue; }
+        active++;
+        if (c->state != DOT_CONN_READY) {
+            connecting++;
+        } else {
+            have_ready = true;
+            if (c->n_inflight < min_ready_inflight) { min_ready_inflight = c->n_inflight; }
         }
-        if (!any_connecting || waiting >= FIRC_DOT_MAX_INFLIGHT / 2u) { need_conn = true; }
+    }
+
+    bool need_conn = false;
+    if (active < FIRC_DOT_MAX_CONNS &&
+        ((pool->wait_head != NULL && (active == 0 || connecting == 0)) ||
+         (have_ready && connecting == 0 && min_ready_inflight >= FIRC_DOT_SPREAD_INFLIGHT))) {
+        need_conn = true;
     }
     if (need_conn) { pool_try_connect_from(d, pool, 0); }
 }
@@ -945,8 +1105,12 @@ static void conn_drive_handshake(firc_dot_t *d, dot_conn_t *c)
     if (rc == 1) {
         dot_pool_t *pool = c->pool;
         if (SSL_get_verify_result(c->ssl) != X509_V_OK) {
-            conn_close_and_free(d, c, FIRC_DOT_NET, false);
-            if (pool != NULL && pool->n_conns == 0) { pool_fail_all_waiters(d, pool, FIRC_DOT_NET); }
+            if (pool != NULL && pool->sess != NULL && SSL_session_reused(c->ssl)) {
+                SSL_SESSION_free(pool->sess);
+                pool->sess = NULL;
+            }
+            conn_close(d, c, FIRC_DOT_NET, false);
+            if (pool != NULL && pool_active_conns(pool) == 0) { pool_fail_all_waiters(d, pool, FIRC_DOT_NET); }
             return;
         }
         c->state = DOT_CONN_READY;
@@ -954,7 +1118,7 @@ static void conn_drive_handshake(firc_dot_t *d, dot_conn_t *c)
         c->want_write = false;
         c->last_io_ms = dot_now_ms();
         conn_epoll_update(d, c);
-        if (pool != NULL) { pool_dispatch(d, pool); }
+        if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
         return;
     }
     int err = SSL_get_error(c->ssl, rc);
@@ -972,10 +1136,14 @@ static void conn_drive_handshake(firc_dot_t *d, dot_conn_t *c)
     dot_pool_t *pool = c->pool;
     size_t next_idx = c->addr_idx + 1u;
     bool try_next = !c->ever_ready;
-    conn_close_and_free(d, c, FIRC_DOT_NET, false);
-    if (pool != NULL && pool->n_conns == 0 && pool->wait_head != NULL && try_next) {
+    if (pool != NULL && pool->sess != NULL && SSL_session_reused(c->ssl)) {
+        SSL_SESSION_free(pool->sess);
+        pool->sess = NULL;
+    }
+    conn_close(d, c, FIRC_DOT_NET, false);
+    if (pool != NULL && pool_active_conns(pool) == 0 && pool->wait_head != NULL && try_next) {
         pool_try_connect_from(d, pool, next_idx);
-    } else if (pool != NULL && pool->n_conns == 0 && pool->wait_head != NULL) {
+    } else if (pool != NULL && pool_active_conns(pool) == 0 && pool->wait_head != NULL) {
         pool_fail_all_waiters(d, pool, FIRC_DOT_NET);
     }
 }
@@ -995,7 +1163,10 @@ static bool conn_process_rx_frames(firc_dot_t *d, dot_conn_t *c)
             c->had_response = true;
             frame[0] = (uint8_t)(sl->orig_id >> 8);
             frame[1] = (uint8_t)(sl->orig_id & 0xffu);
-            if (!sl->cancelled) { worker_deliver(d, sl->ticket, frame, flen, FIRC_DOT_OK); }
+            if (!sl->cancelled && !sl->delivered) {
+                worker_deliver(d, sl->ticket, frame, flen, FIRC_DOT_OK);
+                pool_mark_ticket_delivered(c->pool, sl->ticket);
+            }
             free(sl->q);
             sl->q = NULL;
             sl->active = false;
@@ -1018,6 +1189,7 @@ static bool conn_process_rx_frames(firc_dot_t *d, dot_conn_t *c)
 
 static void conn_read_rx(firc_dot_t *d, dot_conn_t *c)
 {
+    if (c->closing) { return; }
     dot_pool_t *pool = c->pool;
     c->want_write_for_read = false;
     for (;;) {
@@ -1026,14 +1198,14 @@ static void conn_read_rx(firc_dot_t *d, dot_conn_t *c)
             if (ncap < c->rx_len + 2048u) { ncap = c->rx_len + 2048u; }
             if (ncap > 65535u + 2u + 4096u) { ncap = 65535u + 2u + 4096u; }
             if (ncap <= c->rx_len) {
-                conn_close_and_free(d, c, FIRC_DOT_NET, true);
-                if (pool != NULL) { pool_dispatch(d, pool); }
+                conn_close(d, c, FIRC_DOT_NET, true);
+                if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
                 return;
             }
             uint8_t *nb = realloc(c->rx_buf, ncap);
             if (nb == NULL) {
-                conn_close_and_free(d, c, FIRC_DOT_NET, true);
-                if (pool != NULL) { pool_dispatch(d, pool); }
+                conn_close(d, c, FIRC_DOT_NET, true);
+                if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
                 return;
             }
             c->rx_buf = nb;
@@ -1045,8 +1217,13 @@ static void conn_read_rx(firc_dot_t *d, dot_conn_t *c)
             c->rx_len += (size_t)n;
             c->last_io_ms = dot_now_ms();
             if (!conn_process_rx_frames(d, c)) {
-                conn_close_and_free(d, c, FIRC_DOT_NET, true);
-                if (pool != NULL) { pool_dispatch(d, pool); }
+                conn_close(d, c, FIRC_DOT_NET, true);
+                if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
+                return;
+            }
+            if (c->draining && c->n_inflight == 0) {
+                conn_close(d, c, FIRC_DOT_NET, false);
+                if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
                 return;
             }
             if (SSL_pending(c->ssl) == 0 && (size_t)n < (size_t)space) { break; }
@@ -1059,17 +1236,17 @@ static void conn_read_rx(firc_dot_t *d, dot_conn_t *c)
             conn_epoll_update(d, c);
             break;
         }
-        /* Clean EOF (SSL_ERROR_ZERO_RETURN) or transport error */
-        conn_close_and_free(d, c, FIRC_DOT_NET, true);
-        if (pool != NULL) { pool_dispatch(d, pool); }
+        conn_close(d, c, FIRC_DOT_NET, true);
+        if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
         return;
     }
     if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
-    conn_epoll_update(d, c);
+    if (!c->closing) { conn_epoll_update(d, c); }
 }
 
 static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
 {
+    if (c->closing) { return; }
     if (c->state == DOT_CONN_CONNECTING) {
         int so_err = 0;
         socklen_t len = sizeof(so_err);
@@ -1078,10 +1255,10 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
             dot_pool_t *pool = c->pool;
             size_t next_idx = c->addr_idx + 1u;
             bool try_next = !c->ever_ready;
-            conn_close_and_free(d, c, FIRC_DOT_NET, false);
-            if (pool != NULL && pool->n_conns == 0 && pool->wait_head != NULL && try_next) {
+            conn_close(d, c, FIRC_DOT_NET, false);
+            if (pool != NULL && pool_active_conns(pool) == 0 && pool->wait_head != NULL && try_next) {
                 pool_try_connect_from(d, pool, next_idx);
-            } else if (pool != NULL && pool->n_conns == 0 && pool->wait_head != NULL) {
+            } else if (pool != NULL && pool_active_conns(pool) == 0 && pool->wait_head != NULL) {
                 pool_fail_all_waiters(d, pool, FIRC_DOT_NET);
             }
             return;
@@ -1090,8 +1267,8 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
         c->last_io_ms = dot_now_ms();
         if (!conn_setup_ssl(d, c)) {
             dot_pool_t *pool = c->pool;
-            conn_close_and_free(d, c, FIRC_DOT_NET, false);
-            if (pool != NULL && pool->n_conns == 0) { pool_fail_all_waiters(d, pool, FIRC_DOT_NET); }
+            conn_close(d, c, FIRC_DOT_NET, false);
+            if (pool != NULL && pool_active_conns(pool) == 0) { pool_fail_all_waiters(d, pool, FIRC_DOT_NET); }
             return;
         }
         conn_drive_handshake(d, c);
@@ -1103,12 +1280,12 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
         return;
     }
 
-    /* DOT_CONN_READY */
     dot_pool_t *pool = c->pool;
-    if (((events & EPOLLOUT) != 0 && (c->tx_len > c->tx_off || c->want_write)) ||
-        ((events & EPOLLIN) != 0 && c->want_read_for_write)) {
+    bool try_tx = ((events & EPOLLOUT) != 0 && !c->want_read_for_write && (c->tx_len > c->tx_off || c->want_write)) ||
+                  ((events & EPOLLIN) != 0 && c->want_read_for_write);
+    if (try_tx) {
         conn_flush_tx(d, c);
-        if (!conn_in_pool(pool, c)) {
+        if (c->closing) {
             if (pool != NULL && pool->wait_head != NULL) { pool_dispatch(d, pool); }
             return;
         }
@@ -1183,7 +1360,7 @@ static void worker_process_cmds(firc_dot_t *d)
             }
             for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
                 if (p->spec.literal_ip.len == 0 && strcasecmp(p->spec.host, cmd->host) == 0) {
-                    pool_dispatch(d, p);
+                    p->needs_dispatch = true;
                 }
             }
             break;
@@ -1209,18 +1386,40 @@ static void worker_process_cmds(firc_dot_t *d)
             r->q_len = cmd->q_len;
             cmd->q = NULL;
             pool_push_wait(pool, r);
-            pool_dispatch(d, pool);
+            pool->needs_dispatch = true;
             break;
         }
         }
         free(cmd);
     }
+
+    if (!atomic_load_explicit(&d->stop, memory_order_acquire)) {
+        for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
+            if (p->needs_dispatch) { pool_dispatch(d, p); }
+        }
+    }
+    worker_reap_dead(d);
 }
 
 static int worker_sweep_and_timeout(firc_dot_t *d)
 {
     uint64_t now = dot_now_ms();
     uint64_t next_wake = UINT64_MAX;
+
+    for (dot_boot_entry_t *b = d->boots; b != NULL; b = b->next) {
+        if (!b->resolving) { continue; }
+        uint64_t boot_at = b->resolve_started_ms + FIRC_DOT_BOOT_TIMEOUT_MS;
+        if (now >= boot_at) {
+            boot_mark_failed(b, now);
+            for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
+                if (p->spec.literal_ip.len == 0 && strcasecmp(p->spec.host, b->host) == 0) {
+                    p->needs_dispatch = true;
+                }
+            }
+        } else if (boot_at < next_wake) {
+            next_wake = boot_at;
+        }
+    }
 
     for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
         dot_req_t **rp = &p->wait_head;
@@ -1229,7 +1428,10 @@ static int worker_sweep_and_timeout(firc_dot_t *d)
             dot_req_t *r = *rp;
             if (r->cancelled || now >= r->deadline_ms) {
                 *rp = r->next;
-                worker_fail_req(d, r, FIRC_DOT_TIMEOUT);
+                if (!r->cancelled && !pool_has_other_ticket(p, NULL, r->ticket)) {
+                    worker_deliver(d, r->ticket, NULL, 0, FIRC_DOT_TIMEOUT);
+                }
+                dot_req_free_one(r);
                 continue;
             }
             if (r->deadline_ms < next_wake) { next_wake = r->deadline_ms; }
@@ -1244,26 +1446,67 @@ static int worker_sweep_and_timeout(firc_dot_t *d)
                 dot_inflight_t *sl = &c->slots[i];
                 if (!sl->active) { continue; }
                 if (now >= sl->deadline_ms) {
-                    if (!sl->cancelled) { worker_deliver(d, sl->ticket, NULL, 0, FIRC_DOT_TIMEOUT); }
+                    if (!sl->cancelled) {
+                        c->draining = true;
+                        if (!sl->delivered && !pool_has_other_ticket(p, c, sl->ticket)) {
+                            worker_deliver(d, sl->ticket, NULL, 0, FIRC_DOT_TIMEOUT);
+                        }
+                    }
                     free(sl->q);
                     sl->q = NULL;
                     sl->active = false;
                     c->n_inflight--;
-                } else if (sl->deadline_ms < next_wake) {
-                    next_wake = sl->deadline_ms;
+                    continue;
                 }
+                if (sl->retry_at_ms != 0 && !sl->retried && !sl->cancelled && !sl->delivered && sl->q != NULL) {
+                    if (now >= sl->retry_at_ms) {
+                        sl->retried = true;
+                        sl->retry_at_ms = 0;
+                        dot_req_t *retry = calloc(1, sizeof(*retry));
+                        if (retry != NULL) {
+                            retry->ticket = sl->ticket;
+                            retry->deadline_ms = sl->deadline_ms;
+                            retry->avoid_conn_id = c->id;
+                            retry->mark = p->mark;
+                            retry->url_id = p->url_id;
+                            retry->q = sl->q;
+                            retry->q_len = sl->q_len;
+                            retry->retried = true;
+                            sl->q = NULL;
+                            pool_push_wait(p, retry);
+                            p->needs_dispatch = true;
+                        }
+                    } else if (sl->retry_at_ms < next_wake) {
+                        next_wake = sl->retry_at_ms;
+                    }
+                }
+                if (sl->deadline_ms < next_wake) { next_wake = sl->deadline_ms; }
             }
+
             if (c->state != DOT_CONN_READY) {
-                uint64_t hs_at = c->last_io_ms + 10000u;
-                if (p->wait_head == NULL || now >= hs_at) {
-                    conn_close_and_free(d, c, now >= hs_at ? FIRC_DOT_TIMEOUT : FIRC_DOT_NET, false);
-                } else if (hs_at < next_wake) {
-                    next_wake = hs_at;
+                if (now >= c->connect_deadline_ms) {
+                    size_t next_idx = c->addr_idx + 1u;
+                    bool try_next = !c->ever_ready;
+                    conn_close(d, c, FIRC_DOT_TIMEOUT, false);
+                    if (p->wait_head != NULL && pool_active_conns(p) == 0) {
+                        if (try_next) {
+                            pool_try_connect_from(d, p, next_idx);
+                        } else {
+                            pool_fail_all_waiters(d, p, FIRC_DOT_TIMEOUT);
+                        }
+                    }
+                } else if (c->connect_deadline_ms < next_wake) {
+                    next_wake = c->connect_deadline_ms;
+                }
+            } else if (c->draining) {
+                if (c->n_inflight == 0) {
+                    conn_close(d, c, FIRC_DOT_NET, false);
+                    if (p->wait_head != NULL) { p->needs_dispatch = true; }
                 }
             } else if (c->n_inflight == 0 && c->tx_len == c->tx_off) {
                 uint64_t idle_at = c->last_io_ms + FIRC_DOT_IDLE_MS;
                 if (now >= idle_at) {
-                    conn_close_and_free(d, c, FIRC_DOT_NET, false);
+                    conn_close(d, c, FIRC_DOT_NET, false);
                 } else if (idle_at < next_wake) {
                     next_wake = idle_at;
                 }
@@ -1271,6 +1514,32 @@ static int worker_sweep_and_timeout(firc_dot_t *d)
             c = next_c;
         }
     }
+
+    for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
+        if (p->needs_dispatch) {
+            pool_dispatch(d, p);
+            for (dot_req_t *r = p->wait_head; r != NULL; r = r->next) {
+                if (!r->cancelled && r->deadline_ms < next_wake) { next_wake = r->deadline_ms; }
+            }
+            for (dot_conn_t *c = p->conns; c != NULL; c = c->next) {
+                if (c->closing) { continue; }
+                if (c->state != DOT_CONN_READY && c->connect_deadline_ms < next_wake) {
+                    next_wake = c->connect_deadline_ms;
+                }
+                for (size_t i = 0; i < FIRC_DOT_MAX_INFLIGHT; i++) {
+                    dot_inflight_t *sl = &c->slots[i];
+                    if (!sl->active) { continue; }
+                    if (sl->retry_at_ms != 0 && !sl->retried && !sl->cancelled && !sl->delivered &&
+                        sl->retry_at_ms < next_wake) {
+                        next_wake = sl->retry_at_ms;
+                    }
+                    if (sl->deadline_ms < next_wake) { next_wake = sl->deadline_ms; }
+                }
+            }
+        }
+    }
+
+    worker_reap_dead(d);
 
     if (next_wake == UINT64_MAX) { return -1; }
     uint64_t diff = next_wake > now ? next_wake - now : 0u;
@@ -1292,20 +1561,12 @@ static void *dot_worker(void *arg)
             break;
         }
         for (int i = 0; i < n; i++) {
-            if (evs[i].data.ptr == NULL) { continue; }
-            dot_conn_t *c = evs[i].data.ptr;
-            /* Verify connection still exists in its pool in case earlier event in batch closed it. */
-            bool alive = false;
-            for (dot_pool_t *p = d->pools; p != NULL && !alive; p = p->next) {
-                for (dot_conn_t *pc = p->conns; pc != NULL; pc = pc->next) {
-                    if (pc == c) {
-                        alive = true;
-                        break;
-                    }
-                }
-            }
-            if (alive) { conn_on_event(d, c, evs[i].events); }
+            uint64_t cid = evs[i].data.u64;
+            if (cid == 0) { continue; }
+            dot_conn_t *c = worker_find_conn_by_id(d, cid);
+            if (c != NULL) { conn_on_event(d, c, evs[i].events); }
         }
+        worker_reap_dead(d);
     }
 
     while (d->pools != NULL) {
@@ -1318,6 +1579,7 @@ static void *dot_worker(void *arg)
         d->boots = b->next;
         free(b);
     }
+    worker_reap_dead(d);
     return NULL;
 }
 
@@ -1384,7 +1646,7 @@ static bool dot_ensure_started(firc_dot_t *d)
     }
     struct epoll_event ev = {0};
     ev.events = EPOLLIN;
-    ev.data.ptr = NULL;
+    ev.data.u64 = 0;
     if (epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev) != 0) {
         close(efd);
         close(epfd);
@@ -1414,7 +1676,6 @@ static bool dot_ensure_started(firc_dot_t *d)
     return true;
 }
 
-/* Public API */
 firc_dot_t *firc_dot_new(firc_loop_t *loop)
 {
     firc_dot_t *d = calloc(1, sizeof(*d));
