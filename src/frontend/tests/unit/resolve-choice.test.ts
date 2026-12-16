@@ -368,6 +368,8 @@ describe("the bulk DNS choice", () => {
       serverProblemText({ problem: "duplicate", entry: "8.8.8.8" }, "8.8.8.8, 8.8.8.8", en),
       "8.8.8.8 is written twice",
     );
+    assert.match(serverProblemText({ problem: "url", entry: "tls://" }, "tls://", en), /tls:\/\//);
+    assert.match(serverProblemText({ problem: "syntax", entry: "bad" }, "bad", en), /tls:\/\//);
     assert.strictEqual(serverProblemText(null, "1.1.1.1", en), "");
   });
 });

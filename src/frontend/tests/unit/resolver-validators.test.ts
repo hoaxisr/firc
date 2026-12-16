@@ -174,3 +174,44 @@ describe("a DoH entry", () => {
     });
   });
 });
+
+describe("a DoT entry", () => {
+  it("is accepted as tls://host[:port][#sni] alone or mixed", () => {
+    for (const ok of [
+      "tls://dns.google",
+      "tls://1.1.1.1:853#one.one.one.one",
+      "tls://[2606:4700:4700::1111]:8853",
+      "TLS://dns.quad9.net",
+      "9.9.9.9, https://dns.comss.one/dns-query, tls://1.1.1.1#one.one.one.one",
+      "tls://1.1.1.1#one.one.one.one, tls://1.1.1.1",
+    ]) {
+      assert.strictEqual(resolverListProblem(ok), null, ok);
+    }
+  });
+  it("is refused with a path, query, user, empty or IP sni, bad port, or past 255 bytes", () => {
+    for (const bad of [
+      "tls://",
+      "tls://dns.google/dns-query",
+      "tls://dns.google?a=1",
+      "tls://user@dns.google",
+      "tls://dns.google#",
+      "tls://dns.google#1.1.1.1",
+      "tls://[::g]",
+      "tls://dns.google:0",
+      "tls://dns.google:70000",
+      `tls://${"a".repeat(250)}.test`,
+    ]) {
+      assert.deepStrictEqual(resolverListProblem(bad), { problem: "url", entry: bad }, bad);
+    }
+  });
+  it("refuses canonical duplicates", () => {
+    assert.deepStrictEqual(resolverListProblem("tls://1.1.1.1, tls://1.1.1.1:853"), {
+      problem: "duplicate",
+      entry: "tls://1.1.1.1:853",
+    });
+    assert.deepStrictEqual(resolverListProblem("tls://Dns.Google, tls://dns.google:853"), {
+      problem: "duplicate",
+      entry: "tls://dns.google:853",
+    });
+  });
+});

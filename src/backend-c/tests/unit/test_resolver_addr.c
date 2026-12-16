@@ -465,6 +465,65 @@ TEST a_new_group_resolves_through_its_tunnel(void)
     PASS();
 }
 
+TEST dot_urls_parse_dedupe_reject_bad_and_check_pool(void)
+{
+    firc_resolver_list_t l;
+    char why[256];
+    ASSERT_EQ(FIRC_RESOLVER_LIST_OK,
+              firc_resolver_list_parse("1.1.1.1, tls://dns.google, tls://1.1.1.1:853#one.one.one.one, "
+                                       "tls://[2606:4700:4700::1111]:8853",
+                                       &l, why, sizeof(why)));
+    ASSERT_EQ((size_t)4, l.n);
+    ASSERT_FALSE(l.servers[0].dot);
+    ASSERT(l.servers[1].dot);
+    ASSERT_FALSE(l.servers[1].doh);
+    ASSERT(l.servers[2].dot);
+    ASSERT(l.servers[3].dot);
+
+    char fmt[64];
+    ASSERT_EQ((size_t)0, firc_resolver_addr_format(&l.servers[1], fmt, sizeof(fmt)));
+
+    firc_dot_spec_t sp;
+    ASSERT(firc_resolver_dot_parse("tls://1.1.1.1#one.one.one.one", &sp));
+    ASSERT_EQ((uint16_t)853, sp.port);
+    ASSERT_EQ((uint8_t)4, sp.literal_ip.len);
+    ASSERT_STR_EQ("one.one.one.one", sp.sni);
+
+    ASSERT_EQ(FIRC_RESOLVER_LIST_DUPLICATE,
+              firc_resolver_list_parse("tls://1.1.1.1, tls://1.1.1.1:853", &l, NULL, 0));
+    ASSERT_EQ(FIRC_RESOLVER_LIST_DUPLICATE,
+              firc_resolver_list_parse("tls://Dns.Google, tls://dns.google:853", &l, NULL, 0));
+    ASSERT_EQ(FIRC_RESOLVER_LIST_OK,
+              firc_resolver_list_parse("tls://1.1.1.1#one.one.one.one, tls://1.1.1.1", &l, NULL, 0));
+
+    static const char *const bad[] = {
+        "tls://",
+        "tls://dns.google/dns-query",
+        "tls://dns.google?dns=AA",
+        "tls://user@dns.google",
+        "tls://dns.google#",
+        "tls://dns.google#1.1.1.1",
+        "tls://[::g]",
+        "tls://1.1.1.1:0",
+        "tls://1.1.1.1:70000",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQ(FIRC_RESOLVER_LIST_URL, firc_resolver_list_parse(bad[i], &l, why, sizeof(why)));
+        ASSERT(strstr(why, "tls://host[:port][#sni]") != NULL);
+    }
+
+    firc_fakeip_t *pool = pool_for_test();
+    ASSERT(pool != NULL);
+    char hit[FIRC_RESOLVER_ADDR_STRLEN];
+    ASSERT_FALSE(firc_resolve_server_in_pool("tls://dns.google, tls://198.20.0.1", pool, NULL, 0));
+    ASSERT(firc_resolve_server_in_pool("tls://dns.google, tls://198.18.0.9:853#dot.test", pool, hit, sizeof(hit)));
+    ASSERT_STR_EQ("198.18.0.9", hit);
+    ASSERT(firc_resolve_server_in_pool("tls://[fd00:1234::53]#dot.test", pool, NULL, 0));
+    firc_fakeip_free(pool);
+    unlink(g_ula);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -491,5 +550,6 @@ int main(int argc, char **argv)
     RUN_TEST(the_pool_check_skips_a_url_but_not_a_literal_host_inside_the_pool);
     RUN_TEST(a_doh_entry_formats_as_its_url);
     RUN_TEST(a_new_group_resolves_through_its_tunnel);
+    RUN_TEST(dot_urls_parse_dedupe_reject_bad_and_check_pool);
     GREATEST_MAIN_END();
 }

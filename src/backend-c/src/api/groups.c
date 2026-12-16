@@ -884,7 +884,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         cJSON_AddStringToObject(rv, "source", firc_resolve_source_name(info.source));
         for (size_t i = 0; i < info.n_servers; i++) {
             char s[FIRC_RESOLVER_ADDR_STRLEN];
-            if (info.servers[i].doh) {
+            if (info.servers[i].doh || info.servers[i].dot) {
                 cJSON_AddItemToArray(servers, cJSON_CreateString(info.urls[i]));
             } else if (firc_resolver_addr_format(&info.servers[i], s, sizeof(s)) > 0) {
                 cJSON_AddItemToArray(servers, cJSON_CreateString(s));

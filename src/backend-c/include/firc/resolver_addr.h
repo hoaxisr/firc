@@ -9,16 +9,26 @@
 #include "firc/fakeip_addr.h"
 
 #define FIRC_RESOLVER_DEFAULT_PORT 53
+#define FIRC_DOT_DEFAULT_PORT 853
 #define FIRC_RESOLVER_ADDR_STRLEN 56
 
 #define FIRC_RESOLVE_MAX_SERVERS 4
 #define FIRC_RESOLVER_URL_MAX 255
+#define FIRC_DOT_SNI_MAX 253
 
 typedef struct firc_resolver_addr {
     firc_ip_t ip;
     uint16_t port; /* host order */
     bool doh;
+    bool dot;
 } firc_resolver_addr_t;
+
+typedef struct firc_dot_spec {
+    char host[FIRC_RESOLVER_URL_MAX + 1];
+    firc_ip_t literal_ip;
+    uint16_t port;
+    char sni[FIRC_DOT_SNI_MAX + 1];
+} firc_dot_spec_t;
 
 typedef enum {
     FIRC_RESOLVER_ADDR_OK = 0,
@@ -58,6 +68,8 @@ firc_resolver_list_res_t firc_resolver_list_parse(const char *s, firc_resolver_l
                                                   size_t why_cap);
 
 bool firc_resolver_url_literal(const char *url, firc_ip_t *ip);
+
+bool firc_resolver_dot_parse(const char *url, firc_dot_spec_t *out);
 
 void firc_resolver_addr_sockaddr(const firc_resolver_addr_t *a, struct sockaddr_storage *ss,
                                  socklen_t *len);

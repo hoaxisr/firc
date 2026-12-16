@@ -154,6 +154,7 @@ struct firc_app {
     firc_loop_t *loop;                  /* borrowed, nullable */
     firc_dnsproxy_t *proxy;             /* borrowed, nullable */
     firc_doh_t *doh;
+    firc_dot_t *dot;
     /* a pass copies pool_snap into pass_snap at its start, so a mid-pass refresh never changes its view */
     pthread_mutex_t snap_mu;
     firc_fakeip_snapshot_t *pool_snap;      /* owned */
@@ -1220,6 +1221,10 @@ static uint16_t doh_intern(void *ud, const char *url) { return firc_doh_intern(u
 
 static void doh_keep(void *ud, const char *url) { firc_doh_intern_keep(ud, url); }
 
+static uint16_t dot_intern(void *ud, const char *url) { return firc_dot_intern(ud, url); }
+
+static void dot_keep(void *ud, const char *url) { firc_dot_intern_keep(ud, url); }
+
 static uint32_t group_mark(const firc_ruleset_t *rs) {
     uint32_t field = firc_ruleset_mark_field(rs);
     return (field != 0 && firc_ruleset_runtime_enabled(rs) && firc_ruleset_group(rs)->enable) ? (field | FIRC_MARK_HANDLED)
@@ -1228,10 +1233,13 @@ static uint32_t group_mark(const firc_ruleset_t *rs) {
 
 static void forget_stale_marks(firc_app_t *app, const firc_resolve_table_t *prev, const firc_id_t *stale,
                                size_t n_stale) {
-    if (app->doh == NULL) { return; }
+    if (app->doh == NULL && app->dot == NULL) { return; }
     for (size_t i = 0; i < n_stale; i++) {
         const firc_resolve_route_t *was = firc_resolve_table_find(prev, stale[i]);
-        if (was != NULL && was->mark != 0) { firc_doh_forget_mark(app->doh, was->mark); }
+        if (was != NULL && was->mark != 0) {
+            if (app->doh != NULL) { firc_doh_forget_mark(app->doh, was->mark); }
+            if (app->dot != NULL) { firc_dot_forget_mark(app->dot, was->mark); }
+        }
     }
 }
 
@@ -1339,13 +1347,20 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         in[i].intern = app->doh != NULL ? doh_intern : NULL;
         in[i].keep = app->doh != NULL ? doh_keep : NULL;
         in[i].intern_ud = app->doh;
+        in[i].dot_intern = app->dot != NULL ? dot_intern : NULL;
+        in[i].dot_keep = app->dot != NULL ? dot_keep : NULL;
+        in[i].dot_intern_ud = app->dot;
     }
     firc_resolve_table_t t;
     firc_doh_intern_begin(app->doh);
+    firc_dot_intern_begin(app->dot);
     firc_err_t err = firc_resolve_table_build(in, n, firc_resolve_router_table(app->router), &t);
     free(in);
     free(fw);
-    if (err == FIRC_OK) { firc_doh_intern_end(app->doh); }
+    if (err == FIRC_OK) {
+        firc_doh_intern_end(app->doh);
+        firc_dot_intern_end(app->dot);
+    }
     if (err != FIRC_OK) {
         FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err));
         return;
@@ -1446,6 +1461,7 @@ firc_app_t *firc_app_create(const firc_app_deps_t *deps) {
     app->wall_s = deps->wall_s != NULL ? deps->wall_s : real_wall_s;
     app->proxy = deps->proxy;
     app->doh = deps->doh;
+    app->dot = deps->dot;
     app->pool_snap = firc_fakeip_snapshot_take(deps->pool); /* so a pass before anything is issued still has a consistent view */
     pthread_mutex_init(&app->snap_mu, NULL);
     pthread_mutex_init(&app->sync_mu, NULL);

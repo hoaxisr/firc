@@ -55,14 +55,14 @@ export function serverProblemText(
     return named(t("This address cannot be a DNS server (0.0.0.0, 127.x, ::, ::1)"));
   if (problem === "mapped") return named(t("Write the IPv4 address itself"));
   if (problem === "url")
-    return named(t("A link must look like https://host/path, without a query"));
+    return named(t("A link must look like https://host/path or tls://host[:port][#sni]"));
   if (problem === "duplicate") return t("{entry} is written twice").replace("{entry}", entry);
   if (problem === "too-many") return t("At most four servers");
   if (problem === "syntax" && entry.includes(" "))
     return named(t("Separate the servers with commas"));
   if (problem === "syntax" || problem === "empty")
     return t(
-      "One to four servers separated by commas: address, address:port, [IPv6]:port or https://host/path",
+      "One to four servers separated by commas: address, address:port, [IPv6]:port, https://host/path or tls://host[:port][#sni]",
     );
   return "";
 }

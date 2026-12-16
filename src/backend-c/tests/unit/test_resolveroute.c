@@ -1617,6 +1617,40 @@ TEST a_routed_owner_without_a_usable_route_is_still_declined(void)
     PASS();
 }
 
+static uint16_t fake_dot_intern(void *ud, const char *url)
+{
+    (void)ud;
+    if (strcmp(url, "tls://dot.example:853#dot.example") == 0) { return 7; }
+    if (strcmp(url, "tls://[2001:db8::53]") == 0) { return 8; }
+    return 0;
+}
+
+TEST a_dot_entry_reaches_route_and_filters_v6_without_route(void)
+{
+    firc_group_t *g = group("g", "nwg0", 1);
+    firc_strset(&g->resolve.server, "tls://[2001:db8::53], tls://dot.example:853#dot.example, 9.9.9.9");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1, .v6_route = false, .dot_intern = fake_dot_intern};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)2, t.items[0].n_servers);
+    ASSERT_FALSE(t.items[0].servers[0].dot);
+    ASSERT_EQ((uint16_t)0, t.items[0].dot_ids[0]);
+    ASSERT(t.items[0].servers[1].dot);
+    ASSERT_EQ((uint16_t)7, t.items[0].dot_ids[1]);
+
+    in.v6_route = true;
+    firc_resolve_table_t t2 = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &t, &t2));
+    ASSERT_EQ((size_t)3, t2.items[0].n_servers);
+    ASSERT(t2.items[0].gen != t.items[0].gen);
+    ASSERT_EQ((uint16_t)8, t2.items[0].dot_ids[1]);
+
+    firc_resolve_table_free(&t2);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
 TEST a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers(void)
 {
     firc_group_t *g = group("g", "nwg0", 1);
@@ -1887,5 +1921,6 @@ int main(int argc, char **argv)
     RUN_TEST(without_a_v6_route_a_v6_literal_drops_and_the_doh_stays);
     RUN_TEST(plain_resolver_for_a_service_check);
     RUN_TEST(pool_resolvers_are_skipped_for_a_service_check);
+    RUN_TEST(a_dot_entry_reaches_route_and_filters_v6_without_route);
     GREATEST_MAIN_END();
 }

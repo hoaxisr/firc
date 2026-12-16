@@ -48,6 +48,8 @@ Applies to both the HTTP port and the Unix socket.
 | in-flight queries | `maxConcurrent`, config | 100 | further queries are dropped, with a warning every 10 s; a query holds its slot until answered or timed out, so the ceiling is `maxConcurrent` / `timeout` queries per second while the upstream stalls (100 and 5 s: 20) |
 | idle upstream connections | `maxIdleConns`, config | 10 | a new connection is opened instead |
 | one message | `FIRC_DNS_MAX_MSG`, `dnswire.h` | 65 535 | the DNS wire limit |
+| DoT servers / worker | `FIRC_DOT_SLOTS`, `FIRC_DOT_WORKER_STACK`, `dot.c` | 63 active URLs / lazy `256 KiB` worker | excess DoT URLs are dropped; when no `tls://` entry is configured, 0 worker threads and 0 `SSL_CTX` objects exist |
+| DoT connection pool | `FIRC_DOT_MAX_CONNS` / `FIRC_DOT_MAX_TOTAL_CONNS` / `FIRC_DOT_MAX_INFLIGHT` / `FIRC_DOT_IDLE_MS`, `dot.c` | 4 TLS connections per `(url, mark)`, 8 with draining ones / 64 pipelined queries per conn / 60 s idle | extra queries wait in the pool queue up to query deadline; idle connections close after 60 s while keeping the session ticket |
 | regex match / recursion | `FIRC_REGEX_MATCH_LIMIT` / `DEPTH_LIMIT`, `match.c` | 10^6 / 10^4 | PCRE2 gives up and the rule does not match |
 
 ## Elsewhere

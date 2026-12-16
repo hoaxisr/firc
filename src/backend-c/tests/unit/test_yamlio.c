@@ -2016,6 +2016,37 @@ TEST a_group_resolver_may_be_a_doh_url(void)
     PASS();
 }
 
+TEST a_group_resolver_may_be_a_dot_url(void)
+{
+    const char *good =
+        "configVersion: 0.7.0\n"
+        "groups:\n"
+        "  - id: 0a1b2c3d\n"
+        "    name: nl\n"
+        "    interface: nwg0\n"
+        "    enable: true\n"
+        "    resolve: {server: '1.1.1.1, tls://1.1.1.1:853#one.one.one.one'}\n"
+        "    rules: []\n";
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, good));
+    ASSERT_STR_EQ("1.1.1.1, tls://1.1.1.1:853#one.one.one.one", cfg.groups[0]->resolve.server);
+    firc_config_clear(&cfg);
+
+    const char *bad = "    resolve: {server: 'tls://dns.comss.one/dns-query'}\n";
+    char doc[512];
+    snprintf(doc, sizeof(doc),
+             "configVersion: 0.7.0\ngroups:\n  - id: 0a1b2c3d\n    name: nl\n    interface: nwg0\n"
+             "    enable: true\n%s    rules: []\n",
+             bad);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    char log[2048];
+    ASSERT_FALSE(load_str_logged(&cfg, doc, log, sizeof(log)) == FIRC_OK);
+    ASSERT(strstr(log, "resolve.server \"tls://dns.comss.one/dns-query\"") != NULL);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 /* Catches: a non-mapping `resolve` or a non-bool `tunnel` loading. */
 TEST a_resolve_of_the_wrong_shape_fails_the_load(void)
 {
@@ -3354,6 +3385,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_sink_resolve_server_fails_the_load_and_names_the_key);
     RUN_TEST(a_resolve_server_list_loads_and_a_bad_one_names_its_entry);
     RUN_TEST(a_group_resolver_may_be_a_doh_url);
+    RUN_TEST(a_group_resolver_may_be_a_dot_url);
     RUN_TEST(a_resolve_of_the_wrong_shape_fails_the_load);
     RUN_TEST(a_file_with_subscriptions_warns_once);
     RUN_TEST(a_long_subscriptions_key_names_three_urls_and_counts_the_rest);

@@ -37,7 +37,8 @@ bool firc_resolve_route_usable(const firc_resolve_route_t *r)
 
 static bool addr_equal(const firc_resolver_addr_t *a, const firc_resolver_addr_t *b)
 {
-    return a->port == b->port && a->ip.len == b->ip.len && memcmp(a->ip.b, b->ip.b, a->ip.len) == 0;
+    return a->doh == b->doh && a->dot == b->dot && a->port == b->port && a->ip.len == b->ip.len &&
+           memcmp(a->ip.b, b->ip.b, a->ip.len) == 0;
 }
 
 static bool same_wiring(const firc_resolve_route_t *a, const firc_resolve_route_t *b)
@@ -47,7 +48,10 @@ static bool same_wiring(const firc_resolve_route_t *a, const firc_resolve_route_
         return false;
     }
     for (size_t i = 0; i < a->n_servers; i++) {
-        if (!addr_equal(&a->servers[i], &b->servers[i]) || a->url_ids[i] != b->url_ids[i]) { return false; }
+        if (!addr_equal(&a->servers[i], &b->servers[i]) || a->url_ids[i] != b->url_ids[i] ||
+            a->dot_ids[i] != b->dot_ids[i]) {
+            return false;
+        }
     }
     return true;
 }
@@ -55,7 +59,7 @@ static bool same_wiring(const firc_resolve_route_t *a, const firc_resolve_route_
 static void add_family(firc_resolve_route_t *r, const firc_resolver_addr_t *src, size_t n, uint8_t len)
 {
     for (size_t i = 0; i < n && r->n_servers < FIRC_RESOLVE_MAX_SERVERS; i++) {
-        if (!src[i].doh && src[i].ip.len == len) { r->servers[r->n_servers++] = src[i]; }
+        if (!src[i].doh && !src[i].dot && src[i].ip.len == len) { r->servers[r->n_servers++] = src[i]; }
     }
 }
 
@@ -63,21 +67,41 @@ static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, co
                     bool keep_only)
 {
     for (size_t i = 0; i < own->n && r->n_servers < FIRC_RESOLVE_MAX_SERVERS; i++) {
-        if (!own->servers[i].doh) { continue; }
-        if (keep_only) {
-            in->keep(in->intern_ud, own->urls[i]);
-            continue;
+        if (own->servers[i].doh) {
+            if (keep_only) {
+                if (in->keep != NULL) { in->keep(in->intern_ud, own->urls[i]); }
+                continue;
+            }
+            uint16_t id = in->intern != NULL ? in->intern(in->intern_ud, own->urls[i]) : 0;
+            if (id == 0) {
+                FIRC_WARN("group \"%s\": DoH server %s dropped, no room or no DoH client", r->group_name,
+                          own->urls[i]);
+                r->doh_dropped = true;
+                continue;
+            }
+            size_t k = r->n_servers++;
+            r->servers[k] = own->servers[i];
+            r->url_ids[k] = id;
+            memcpy(r->urls[k], own->urls[i], sizeof(r->urls[k]));
+        } else if (own->servers[i].dot) {
+            firc_ip_t lit;
+            if (!in->v6_route && firc_resolver_url_literal(own->urls[i], &lit) && lit.len == 16) { continue; }
+            if (keep_only) {
+                if (in->dot_keep != NULL) { in->dot_keep(in->dot_intern_ud, own->urls[i]); }
+                continue;
+            }
+            uint16_t id = in->dot_intern != NULL ? in->dot_intern(in->dot_intern_ud, own->urls[i]) : 0;
+            if (id == 0) {
+                FIRC_WARN("group \"%s\": DoT server %s dropped, no room or no DoT client", r->group_name,
+                          own->urls[i]);
+                r->dot_dropped = true;
+                continue;
+            }
+            size_t k = r->n_servers++;
+            r->servers[k] = own->servers[i];
+            r->dot_ids[k] = id;
+            memcpy(r->urls[k], own->urls[i], sizeof(r->urls[k]));
         }
-        uint16_t id = in->intern != NULL ? in->intern(in->intern_ud, own->urls[i]) : 0;
-        if (id == 0) {
-            FIRC_WARN("group \"%s\": DoH server %s dropped, no room or no DoH client", r->group_name, own->urls[i]);
-            r->doh_dropped = true;
-            continue;
-        }
-        size_t k = r->n_servers++;
-        r->servers[k] = own->servers[i];
-        r->url_ids[k] = id;
-        memcpy(r->urls[k], own->urls[i], sizeof(r->urls[k]));
     }
 }
 
@@ -159,7 +183,7 @@ bool firc_resolve_plain_for(const firc_group_t *g, const firc_resolver_addr_t *f
         n = own.n;
     }
     for (size_t i = 0; src != NULL && i < n; i++) {
-        if (src[i].doh) { continue; }
+        if (src[i].doh || src[i].dot) { continue; }
         int af = src[i].ip.len == 16 ? AF_INET6 : AF_INET;
         if (inet_ntop(af, src[i].ip.b, out, (socklen_t)cap) == NULL) { return false; }
         *port = src[i].port != 0 ? src[i].port : FIRC_RESOLVER_DEFAULT_PORT;
@@ -177,7 +201,7 @@ firc_err_t firc_resolve_table_build(const firc_resolve_input_t *in, size_t n, co
     out->items = calloc(n, sizeof(*out->items));
     if (out->items == NULL) { return FIRC_ERR_NOMEM; }
     for (size_t i = 0; i < n; i++) {
-        if (in[i].keep != NULL) { route_fill(&in[i], &out->items[i], true); }
+        if (in[i].keep != NULL || in[i].dot_keep != NULL) { route_fill(&in[i], &out->items[i], true); }
     }
     for (size_t i = 0; i < n; i++) {
         firc_resolve_route_t *r = &out->items[i];
@@ -235,7 +259,7 @@ static size_t servers_text(const firc_resolve_route_t *r, char *buf, size_t cap)
     for (size_t i = 0; i < r->n_servers; i++) {
         char one[FIRC_RESOLVER_ADDR_STRLEN];
         const char *text = r->urls[i];
-        if (!r->servers[i].doh) {
+        if (!r->servers[i].doh && !r->servers[i].dot) {
             if (firc_resolver_addr_format(&r->servers[i], one, sizeof(one)) == 0) { continue; }
             text = one;
         }
@@ -274,8 +298,14 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
         w = snprintf(buf, cap, "uses the common upstream: the firmware binds no resolver to %s", r->iface);
     } else if (r->n_servers == 0 && r->source == FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT) {
         w = snprintf(buf, cap, "uses the common upstream: %s has no DoH client", from);
-    } else if (r->n_servers == 0 && r->doh_dropped) {
-        w = snprintf(buf, cap, "uses the common upstream: %s's DoH servers found no room or no DoH client", from);
+    } else if (r->n_servers == 0 && (r->doh_dropped || r->dot_dropped)) {
+        const char *what = (r->doh_dropped && r->dot_dropped) ? "encrypted DNS servers"
+                           : r->dot_dropped                   ? "DoT servers"
+                                                              : "DoH servers";
+        const char *client = (r->doh_dropped && r->dot_dropped) ? "client"
+                             : r->dot_dropped                   ? "DoT client"
+                                                                : "DoH client";
+        w = snprintf(buf, cap, "uses the common upstream: %s's %s found no room or no %s", from, what, client);
     } else if (r->n_servers == 0) {
         if (r->source == FIRC_RESOLVE_SOURCE_GROUP) {
             w = snprintf(buf, cap,
@@ -373,7 +403,10 @@ static void route_servers_out(const firc_resolve_route_t *rt, firc_dnsproxy_rout
     out->n_servers = rt->n_servers;
     for (size_t i = 0; i < rt->n_servers; i++) {
         out->url_ids[i] = rt->url_ids[i];
-        if (!rt->servers[i].doh) { firc_resolver_addr_sockaddr(&rt->servers[i], &out->servers[i], &out->server_lens[i]); }
+        out->dot_ids[i] = rt->dot_ids[i];
+        if (!rt->servers[i].doh && !rt->servers[i].dot) {
+            firc_resolver_addr_sockaddr(&rt->servers[i], &out->servers[i], &out->server_lens[i]);
+        }
     }
 }
 

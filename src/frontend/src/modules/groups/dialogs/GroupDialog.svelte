@@ -367,7 +367,7 @@
         .split(",")
         .map((x) => x.trim())
         .filter(Boolean)
-        .every((x) => x.startsWith("https://")) &&
+        .every((x) => /^(https|tls):\/\//i.test(x)) &&
       dnsServer.trim() !== "",
   );
   let desyncNotLast = $derived(

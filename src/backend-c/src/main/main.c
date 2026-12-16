@@ -37,6 +37,7 @@
 #include "firc/router_id.h"
 #include "firc/dnspipeline.h"
 #include "firc/dnsproxy.h"
+#include "firc/dot.h"
 #include "firc/groups.h"
 #include "firc/httpd.h"
 #include "firc/ifcheck.h"
@@ -89,6 +90,8 @@ struct daemon {
     bool svc_posted;
     firc_dnsproxy_t *proxy;
     firc_doh_t *doh;
+    firc_dot_t *dot;
+    bool tearing_down;
     firc_logrep_t pool_said;
     firc_dns_pipeline_t *pipeline;
     firc_kn_policies_t *policies;
@@ -351,6 +354,7 @@ static void svc_groups_changed(void *ud) {
 
 static void daemon_teardown(struct daemon *d)
 {
+    d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
     if (d->tunrun != NULL) { firc_tunrun_set_ktcp(d->tunrun, NULL); }
@@ -437,6 +441,8 @@ static void daemon_teardown(struct daemon *d)
     d->proxy = NULL;
     firc_doh_free(d->doh);
     d->doh = NULL;
+    firc_dot_free(d->dot);
+    d->dot = NULL;
     firc_resolve_router_free(d->router);
     d->router = NULL;
     firc_dns_pipeline_destroy(d->pipeline);
@@ -1118,6 +1124,70 @@ static firc_setnl_t *open_sets(void)
     return s;
 }
 
+typedef struct dot_boot_lookup {
+    struct daemon *d;
+    char host[FIRC_RESOLVER_URL_MAX + 1];
+    firc_dot_resolve_done_fn done;
+    void *done_ud;
+    bool tried_aaaa;
+} dot_boot_lookup_t;
+
+static void on_dot_boot_lookup(void *ud, const firc_dns_msg_t *answer) {
+    dot_boot_lookup_t *b = ud;
+    firc_ip_t ips[4];
+    size_t n = 0;
+    uint32_t min_ttl = 0;
+
+    if (b->d->tearing_down) {
+        b->done(b->done_ud, NULL, 0, 0);
+        free(b);
+        return;
+    }
+
+    if (answer != NULL) {
+        for (size_t i = 0; i < answer->n_answers && n < 4u; i++) {
+            const firc_dns_rr_t *rr = &answer->answers[i];
+            if ((rr->rtype != FIRC_DNS_TYPE_A || rr->rdata_len != 4u) &&
+                (rr->rtype != FIRC_DNS_TYPE_AAAA || rr->rdata_len != 16u)) {
+                continue;
+            }
+            firc_ip_t ip = {0};
+            ip.len = (uint8_t)rr->rdata_len;
+            memcpy(ip.b, rr->rdata, ip.len);
+            if (firc_resolver_ip_is_sink(&ip)) { continue; }
+            if (b->d->pool != NULL && firc_fakeip_overlaps(b->d->pool, &ip, (uint8_t)(ip.len * 8u))) { continue; }
+            ips[n++] = ip;
+            if (n == 1u || rr->ttl < min_ttl) { min_ttl = rr->ttl; }
+        }
+    }
+
+    if (n == 0 && !b->tried_aaaa && b->d->proxy != NULL) {
+        b->tried_aaaa = true;
+        if (firc_dnsproxy_lookup(b->d->proxy, NULL, b->host, FIRC_DNS_TYPE_AAAA, on_dot_boot_lookup, b) == FIRC_OK) {
+            return;
+        }
+    }
+
+    b->done(b->done_ud, ips, n, min_ttl);
+    free(b);
+}
+
+static bool dot_bootstrap(void *ud, const char *host, firc_dot_resolve_done_fn done, void *done_ud) {
+    struct daemon *d = ud;
+    if (d == NULL || d->tearing_down || d->proxy == NULL || host == NULL || done == NULL) { return false; }
+    dot_boot_lookup_t *b = calloc(1, sizeof(*b));
+    if (b == NULL) { return false; }
+    b->d = d;
+    snprintf(b->host, sizeof(b->host), "%s", host);
+    b->done = done;
+    b->done_ud = done_ud;
+    if (firc_dnsproxy_lookup(d->proxy, NULL, b->host, FIRC_DNS_TYPE_A, on_dot_boot_lookup, b) != FIRC_OK) {
+        free(b);
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     /* init pipes stdout into logger: a dead reader must cost a dropped line, not the daemon. */
@@ -1537,6 +1607,13 @@ int main(int argc, char **argv)
     } else {
         firc_dnsproxy_set_doh(d.proxy, firc_doh_ops(d.doh));
     }
+    d.dot = firc_dot_new(d.loop);
+    if (d.dot == NULL) {
+        FIRC_WARN("DoT client not created: DoT entries in resolve.server are left out");
+    } else {
+        firc_dot_set_resolver(d.dot, dot_bootstrap, &d);
+        firc_dnsproxy_set_dot(d.proxy, firc_dot_ops(d.dot));
+    }
     {
         /* a group resolver answering with one of firc's own addresses is a sink */
         firc_ip_t b4, b6;
@@ -1641,6 +1718,7 @@ int main(int argc, char **argv)
         .loop = d.loop,
         .proxy = d.proxy,
         .doh = d.doh,
+        .dot = d.dot,
         .router = d.router,
         .resolvers = d.resolvers,
         .start_idx = cfg.app.netfilter.start_mark_table_index,

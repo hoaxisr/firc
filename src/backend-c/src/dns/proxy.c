@@ -36,6 +36,7 @@ typedef struct tunnel_pool {
     struct sockaddr_storage server;
     socklen_t server_len;
     uint16_t url_id;
+    uint16_t dot_id;
     uint64_t gen;
     uint64_t epoch;
     sock_pool_t pool;
@@ -88,6 +89,7 @@ struct firc_dnsproxy {
 
     firc_dnsproxy_sock_ops_t ops;
     firc_doh_ops_t doh;
+    firc_dot_ops_t dot;
     firc_dnsproxy_route_fn route_fn;
     void *route_ud;
     firc_dnsproxy_route_mark_fn route_mark_fn;
@@ -125,6 +127,7 @@ struct firc_dnsproxy {
     uint64_t drop_warn_base;
     firc_logrep_t mark_refused;
     firc_logrep_t doh_mark_refused;
+    firc_logrep_t dot_mark_refused;
     firc_logrep_t silent;
     uint64_t misses;
     bool drop_warned;
@@ -238,6 +241,11 @@ void firc_dnsproxy_set_doh(firc_dnsproxy_t *p, firc_doh_ops_t ops)
     p->doh = ops;
 }
 
+void firc_dnsproxy_set_dot(firc_dnsproxy_t *p, firc_dot_ops_t ops)
+{
+    p->dot = ops;
+}
+
 void firc_dnsproxy_set_blocked(firc_dnsproxy_t *p, firc_dnsproxy_blocked_cb fn, void *ud)
 {
     p->blocked_fn = fn;
@@ -269,6 +277,7 @@ typedef struct leg {
     uint64_t tpool_epoch;
     bool done;
     bool doh;
+    bool dot;
     bool ticket_open;
     uint64_t ticket;
 } leg_t;
@@ -331,6 +340,7 @@ typedef struct exchange {
     uint8_t *spare;
     size_t spare_len;
     bool doh_answer;
+    bool dot_answer;
 
     uint16_t qid;
     size_t n_q;
@@ -394,6 +404,13 @@ static void doh_mark_refused(firc_dnsproxy_t *p)
 {
     firc_logrep_fail_for_quiet(&p->doh_mark_refused, UINT64_MAX, NULL,
                                "group resolver: SO_MARK refused on a DoH connection; the group's names go to the "
+                               "common upstream");
+}
+
+static void dot_mark_refused(firc_dnsproxy_t *p)
+{
+    firc_logrep_fail_for_quiet(&p->dot_mark_refused, UINT64_MAX, NULL,
+                               "group resolver: SO_MARK refused on a DoT connection; the group's names go to the "
                                "common upstream");
 }
 
@@ -596,7 +613,7 @@ void firc_dnsproxy_group_health(const firc_dnsproxy_t *p, firc_id_t group_id, ui
 
 static bool server_same(const tunnel_pool_t *t, const firc_dnsproxy_route_t *rt, size_t server)
 {
-    if (t->url_id != rt->url_ids[server]) { return false; }
+    if (t->url_id != rt->url_ids[server] || t->dot_id != rt->dot_ids[server]) { return false; }
     socklen_t len = rt->server_lens[server];
     return t->server_len == len && memcmp(&t->server, &rt->servers[server], len) == 0;
 }
@@ -625,6 +642,7 @@ static tunnel_pool_t *tpool_for(firc_dnsproxy_t *p, const firc_dnsproxy_route_t 
         t->id = rt->group_id;
         t->server_len = rt->server_lens[server];
         t->url_id = rt->url_ids[server];
+        t->dot_id = rt->dot_ids[server];
         memcpy(&t->server, &rt->servers[server], t->server_len);
         t->gen = rt->gen;
         pool_init(&t->pool, p->cfg.max_idle_conns);
@@ -719,7 +737,11 @@ static void leg_release(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg, bool reu
 {
     if (leg->ticket_open) {
         leg->ticket_open = false;
-        p->doh.cancel(p->doh.ud, leg->ticket);
+        if (leg->dot) {
+            p->dot.cancel(p->dot.ud, leg->ticket);
+        } else {
+            p->doh.cancel(p->doh.ud, leg->ticket);
+        }
     }
     if (leg->fd < 0) { return; }
     firc_loop_del_fd(p->loop, leg->fd);
@@ -1088,7 +1110,7 @@ static void deliver_parsed(exchange_t *ex, firc_dns_msg_t *msg, const uint8_t *r
     uint8_t *packed = NULL;
     /* No AAAA strip after a rewrite: it would delete what the pool just issued. */
     bool stripping = !p->cfg.disable_drop_aaaa && !modified && firc_dns_msg_strip_aaaa(msg);
-    bool oversized = !ex->is_tcp && resp_len > ex->udp_max && (ex->doh_answer || ex->route.dns_only);
+    bool oversized = !ex->is_tcp && resp_len > ex->udp_max && (ex->doh_answer || ex->dot_answer || ex->route.dns_only);
     if (modified || retimed || stripping || repack || oversized) {
         if (firc_dns_msg_pack(msg, &packed, &out_len) != FIRC_OK) {
             firc_dns_msg_free(msg);
@@ -1338,7 +1360,7 @@ static void leg_fail(leg_t *leg, firc_dns_resolver_t why, bool reuse)
 
 static void leg_stray(leg_t *leg)
 {
-    if (leg->doh) {
+    if (leg->doh || leg->dot) {
         leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_SERVFAIL, true);
     } else {
         stray_answer(leg->ex);
@@ -1379,6 +1401,7 @@ static void deliver_leg(leg_t *leg, const uint8_t *resp, size_t resp_len)
     tunnel_pool_t *t = tpool_find(p, &ex->route, leg->server);
     if (t == NULL || t->epoch != leg->tpool_epoch) { ex->cacheable = false; }
     ex->doh_answer = leg->doh;
+    ex->dot_answer = leg->dot;
     legs_release(p, ex, true);
     tunnel_won(ex, msg, resp, resp_len);
     deliver_parsed(ex, msg, resp, resp_len);
@@ -1424,6 +1447,28 @@ static void on_leg_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud
     deliver_leg(leg, buf, (size_t)n);
 }
 
+static void on_dot_done(void *ud, const uint8_t *resp, size_t len, firc_dot_status_t st)
+{
+    leg_t *leg = ud;
+    leg->ticket_open = false;
+    if (leg->done) { return; }
+    firc_dnsproxy_t *p = leg->ex->p;
+    if (st == FIRC_DOT_MARK_REFUSED) {
+        dot_mark_refused(p);
+    } else if (leg->ex->route.mark != 0 && st == FIRC_DOT_OK) {
+        (void)firc_logrep_ok(&p->dot_mark_refused, NULL, "group resolver: SO_MARK on DoT");
+    }
+    if (st == FIRC_DOT_TIMEOUT) {
+        leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_TIMEOUT, false);
+        return;
+    }
+    if (st != FIRC_DOT_OK) {
+        leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE, false);
+        return;
+    }
+    deliver_leg(leg, resp, len);
+}
+
 static bool doh_leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
 {
     leg->doh = true;
@@ -1442,12 +1487,31 @@ static bool doh_leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
     return true;
 }
 
+static bool dot_leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
+{
+    leg->dot = true;
+    if (p->dot.query == NULL) { return false; }
+    uint32_t now_mark = 0;
+    if (ex->route.mark != 0 && p->route_mark_fn != NULL &&
+        (!p->route_mark_fn(p->route_mark_ud, ex->route.group_id, &now_mark) || now_mark != ex->route.mark)) {
+        return false;
+    }
+    size_t off = ex->framed ? 2u : 0u;
+    if (p->dot.query(p->dot.ud, ex->route.dot_ids[leg->server], ex->route.mark, ex->req + off, ex->req_len - off,
+                     leg_timeout_ms(ex), on_dot_done, leg, &leg->ticket) != FIRC_OK) {
+        return false;
+    }
+    leg->ticket_open = true;
+    return true;
+}
+
 static bool leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
 {
     const firc_dnsproxy_route_t *rt = &ex->route;
     tunnel_pool_t *t = tpool_for(p, rt, leg->server);
     leg->tpool_epoch = t != NULL ? t->epoch : 0;
     if (rt->url_ids[leg->server] != 0) { return doh_leg_open(p, ex, leg); }
+    if (rt->dot_ids[leg->server] != 0) { return dot_leg_open(p, ex, leg); }
     int fd = (t != NULL && t->gen == rt->gen) ? pool_get(&t->pool) : -1;
     if (fd < 0) {
         fd = p->ops.open(p->ops.ud, rt->servers[leg->server].ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1512,7 +1576,7 @@ static void start_legs(firc_dnsproxy_t *p, exchange_t *ex)
         tunnel_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
         return;
     }
-    if (ex->n_legs == 1 && !ex->legs[0].doh && window > FIRC_DNSPROXY_RETRY_MS) {
+    if (ex->n_legs == 1 && !ex->legs[0].doh && !ex->legs[0].dot && window > FIRC_DNSPROXY_RETRY_MS) {
         (void)firc_loop_add_timer(p->loop, FIRC_DNSPROXY_RETRY_MS, 0, on_retry, ex, &ex->retry_timer_id);
     }
 }
@@ -1682,7 +1746,7 @@ static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex)
         answer_servfail(ex);
         return;
     }
-    if (ex->tunnel && (!ex->is_tcp || ex->route.url_ids[ex->server] != 0)) {
+    if (ex->tunnel && (!ex->is_tcp || ex->route.url_ids[ex->server] != 0 || ex->route.dot_ids[ex->server] != 0)) {
         start_legs(p, ex);
         return;
     }

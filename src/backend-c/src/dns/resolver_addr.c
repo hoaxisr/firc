@@ -130,7 +130,7 @@ size_t firc_resolver_addr_format(const firc_resolver_addr_t *a, char *buf, size_
 {
     if (cap == 0) { return 0; }
     buf[0] = '\0';
-    if (a->doh) { return 0; }
+    if (a->doh || a->dot) { return 0; }
     char host[INET6_ADDRSTRLEN];
     if (inet_ntop(a->ip.len == 4 ? AF_INET : AF_INET6, a->ip.b, host, sizeof(host)) == NULL) { return 0; }
     int w;
@@ -226,8 +226,91 @@ static bool url_authority(const char *url, size_t n, const char **host, size_t *
     return port >= 1;
 }
 
+static bool dot_host_char_ok(char c)
+{
+    return (unsigned char)c > ' ' && (unsigned char)c != 0x7f && c != '@' && c != '[' && c != ']' && c != ':' &&
+           c != '/' && c != '?' && c != '#';
+}
+
+bool firc_resolver_dot_parse(const char *url, firc_dot_spec_t *out)
+{
+    if (url == NULL) { return false; }
+    size_t n = strlen(url);
+    if (n <= 6 || n > FIRC_RESOLVER_URL_MAX || strncasecmp(url, "tls://", 6) != 0) { return false; }
+    const char *a = url + 6;
+    const char *end = url + n;
+    for (const char *c = a; c < end; c++) {
+        if ((unsigned char)*c <= ' ' || (unsigned char)*c == 0x7f || *c == '/' || *c == '?' || *c == '@') {
+            return false;
+        }
+    }
+    firc_dot_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.port = FIRC_DOT_DEFAULT_PORT;
+
+    const char *hash = memchr(a, '#', (size_t)(end - a));
+    const char *auth_end = hash != NULL ? hash : end;
+    if (hash != NULL) {
+        const char *sni = hash + 1;
+        size_t sni_len = (size_t)(end - sni);
+        if (sni_len == 0 || sni_len > FIRC_DOT_SNI_MAX) { return false; }
+        for (size_t i = 0; i < sni_len; i++) {
+            if (!dot_host_char_ok(sni[i])) { return false; }
+        }
+        memcpy(spec.sni, sni, sni_len);
+        spec.sni[sni_len] = '\0';
+        uint8_t tmp4[4];
+        if (inet_pton(AF_INET, spec.sni, tmp4) == 1) { return false; }
+    }
+
+    const char *q = a;
+    if (q < auth_end && *q == '[') {
+        const char *close = memchr(q, ']', (size_t)(auth_end - q));
+        if (close == NULL || close == q + 1) { return false; }
+        size_t hl = (size_t)(close - q - 1);
+        if (hl >= INET6_ADDRSTRLEN) { return false; }
+        memcpy(spec.host, q + 1, hl);
+        spec.host[hl] = '\0';
+        if (inet_pton(AF_INET6, spec.host, spec.literal_ip.b) != 1) { return false; }
+        spec.literal_ip.len = 16;
+        q = close + 1;
+    } else {
+        const char *colon = memchr(q, ':', (size_t)(auth_end - q));
+        const char *he = colon != NULL ? colon : auth_end;
+        size_t hl = (size_t)(he - q);
+        if (hl == 0 || hl > FIRC_DOT_SNI_MAX) { return false; }
+        for (size_t i = 0; i < hl; i++) {
+            if (!dot_host_char_ok(q[i])) { return false; }
+        }
+        memcpy(spec.host, q, hl);
+        spec.host[hl] = '\0';
+        if (inet_pton(AF_INET, spec.host, spec.literal_ip.b) == 1) { spec.literal_ip.len = 4; }
+        q = he;
+    }
+    if (q < auth_end) {
+        if (*q != ':' || q + 1 == auth_end) { return false; }
+        unsigned long port = 0;
+        for (const char *d = q + 1; d < auth_end; d++) {
+            if (*d < '0' || *d > '9') { return false; }
+            port = port * 10u + (unsigned long)(*d - '0');
+            if (port > 65535u) { return false; }
+        }
+        if (port == 0) { return false; }
+        spec.port = (uint16_t)port;
+    }
+    if (out != NULL) { *out = spec; }
+    return true;
+}
+
 bool firc_resolver_url_literal(const char *url, firc_ip_t *ip)
 {
+    if (url == NULL || ip == NULL) { return false; }
+    if (strncasecmp(url, "tls://", 6) == 0) {
+        firc_dot_spec_t spec;
+        if (!firc_resolver_dot_parse(url, &spec) || spec.literal_ip.len == 0) { return false; }
+        *ip = spec.literal_ip;
+        return true;
+    }
     const char *host;
     size_t hl;
     bool bracket;
@@ -250,8 +333,21 @@ bool firc_resolver_url_literal(const char *url, firc_ip_t *ip)
 static bool same_server(const firc_resolver_list_t *l, size_t i, const firc_resolver_addr_t *b, const char *url)
 {
     const firc_resolver_addr_t *a = &l->servers[i];
-    if (a->doh != b->doh) { return false; }
+    if (a->doh != b->doh || a->dot != b->dot) { return false; }
     if (a->doh) { return strcmp(l->urls[i], url) == 0; }
+    if (a->dot) {
+        firc_dot_spec_t sa;
+        firc_dot_spec_t sb;
+        if (!firc_resolver_dot_parse(l->urls[i], &sa) || !firc_resolver_dot_parse(url, &sb)) {
+            return strcmp(l->urls[i], url) == 0;
+        }
+        if (sa.port != sb.port || strcasecmp(sa.sni, sb.sni) != 0) { return false; }
+        if (sa.literal_ip.len != 0 || sb.literal_ip.len != 0) {
+            return sa.literal_ip.len == sb.literal_ip.len &&
+                   memcmp(sa.literal_ip.b, sb.literal_ip.b, sa.literal_ip.len) == 0;
+        }
+        return strcasecmp(sa.host, sb.host) == 0;
+    }
     return a->port == b->port && a->ip.len == b->ip.len && memcmp(a->ip.b, b->ip.b, a->ip.len) == 0;
 }
 
@@ -287,21 +383,36 @@ firc_resolver_list_res_t firc_resolver_list_parse(const char *s, firc_resolver_l
         char entry[INET6_ADDRSTRLEN + 16];
         firc_resolver_addr_t a;
         memset(&a, 0, sizeof(a));
-        char url[FIRC_RESOLVER_URL_MAX + 1];
-        url[0] = '\0';
+        char url[FIRC_RESOLVER_URL_MAX + 1] = {0};
         if (is_url_entry(b, n)) {
-            const char *host;
-            size_t hl;
-            bool bracket;
-            if (n > FIRC_RESOLVER_URL_MAX || !url_authority(b, n, &host, &hl, &bracket)) {
-                memset(out, 0, sizeof(*out));
-                say(why, why_cap, "\"%.*s\" is not a DoH URL (https://host[:port]/path, at most %d bytes, no user, "
-                    "query or fragment)", len_quoted(n), b, FIRC_RESOLVER_URL_MAX);
-                return FIRC_RESOLVER_LIST_URL;
+            if (n <= FIRC_RESOLVER_URL_MAX) {
+                memcpy(url, b, n);
+                url[n] = '\0';
             }
-            memcpy(url, b, n);
-            url[n] = '\0';
-            a.doh = true;
+            if (n >= 6 && strncasecmp(b, "tls://", 6) == 0) {
+                if (n > FIRC_RESOLVER_URL_MAX || !firc_resolver_dot_parse(url, NULL)) {
+                    memset(out, 0, sizeof(*out));
+                    say(why, why_cap,
+                        "\"%.*s\" is not a DoT address (tls://host[:port][#sni], at most %d bytes, no path, "
+                        "query or user)",
+                        len_quoted(n), b, FIRC_RESOLVER_URL_MAX);
+                    return FIRC_RESOLVER_LIST_URL;
+                }
+                a.dot = true;
+            } else {
+                const char *host;
+                size_t hl;
+                bool bracket;
+                if (n > FIRC_RESOLVER_URL_MAX || !url_authority(b, n, &host, &hl, &bracket)) {
+                    memset(out, 0, sizeof(*out));
+                    say(why, why_cap,
+                        "\"%.*s\" is not a DoH URL (https://host[:port]/path, at most %d bytes, no user, "
+                        "query or fragment)",
+                        len_quoted(n), b, FIRC_RESOLVER_URL_MAX);
+                    return FIRC_RESOLVER_LIST_URL;
+                }
+                a.doh = true;
+            }
         } else {
             firc_resolver_addr_res_t r = FIRC_RESOLVER_ADDR_SYNTAX;
             if (n < sizeof(entry)) {
