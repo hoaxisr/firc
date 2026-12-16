@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pcre2.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,15 +28,98 @@ typedef enum rule_kind {
     RK_NEVER, /* subnet/subnet6/unknown: never matches */
 } rule_kind_t;
 
+typedef enum wc_shape {
+    WC_GLOB = 0,
+    WC_LITERAL,
+    WC_ANY,
+    WC_SPLIT,
+    WC_CONTAINS,
+} wc_shape_t;
+
 struct firc_rule_matcher {
     rule_kind_t kind;
+    uint8_t shape;
     char *rule;
     size_t rule_len;
+    size_t star;
     pcre2_code *re;               /* RK_REGEX only, NULL if compile failed */
     pcre2_match_data *md;
     pcre2_match_context *mctx;
     bool compile_ok;
 };
+
+static void classify_wildcard(firc_rule_matcher_t *m)
+{
+    size_t stars = 0;
+    size_t first_star = 0;
+    for (size_t i = 0; i < m->rule_len; i++) {
+        char c = m->rule[i];
+        if (c == '?') {
+            m->shape = WC_GLOB;
+            return;
+        }
+        if (c == '*') {
+            if (stars == 0) {
+                first_star = i;
+            }
+            stars++;
+        }
+    }
+    if (stars == 0) {
+        m->shape = WC_LITERAL;
+    } else if (stars == m->rule_len) {
+        m->shape = WC_ANY;
+    } else if (stars == 1) {
+        m->shape = WC_SPLIT;
+        m->star = first_star;
+    } else if (stars == 2 && m->rule[0] == '*' && m->rule[m->rule_len - 1] == '*') {
+        m->shape = WC_CONTAINS;
+    } else {
+        m->shape = WC_GLOB;
+    }
+}
+
+static bool wildcard_match_shaped(const firc_rule_matcher_t *m, const char *domain, size_t len)
+{
+    switch ((wc_shape_t)m->shape) {
+    case WC_LITERAL:
+        return len == m->rule_len && memcmp(domain, m->rule, len) == 0;
+    case WC_ANY:
+        return true;
+    case WC_SPLIT: {
+        size_t pre = m->star;
+        size_t sfx = m->rule_len - pre - 1;
+        return len >= m->rule_len - 1 &&
+               (pre == 0 || memcmp(domain, m->rule, pre) == 0) &&
+               (sfx == 0 || memcmp(domain + len - sfx, m->rule + pre + 1, sfx) == 0);
+    }
+    case WC_CONTAINS: {
+        const char *needle = m->rule + 1;
+        size_t nlen = m->rule_len - 2;
+        if (len < nlen) {
+            return false;
+        }
+        const char *p = domain;
+        size_t rem = len - nlen + 1;
+        while (rem > 0) {
+            const char *hit = memchr(p, (unsigned char)needle[0], rem);
+            if (hit == NULL) {
+                return false;
+            }
+            if (nlen == 1 || memcmp(hit + 1, needle + 1, nlen - 1) == 0) {
+                return true;
+            }
+            size_t step = (size_t)(hit - p) + 1;
+            p += step;
+            rem -= step;
+        }
+        return false;
+    }
+    case WC_GLOB:
+        return firc_wildcard_match(m->rule, domain);
+    }
+    return false;
+}
 
 static rule_kind_t kind_of(const char *type)
 {
@@ -80,7 +164,28 @@ size_t firc_rule_fold_name(char *p)
     return n;
 }
 
-firc_rule_matcher_t *firc_rule_matcher_new(const char *type, const char *rule)
+static bool init_regex_workspace(pcre2_match_data **md_out, pcre2_match_context **mctx_out)
+{
+    pcre2_match_data *md = pcre2_match_data_create(1, NULL);
+    pcre2_match_context *mctx = pcre2_match_context_create(NULL);
+    if (md == NULL || mctx == NULL) {
+        if (md != NULL) {
+            pcre2_match_data_free(md);
+        }
+        if (mctx != NULL) {
+            pcre2_match_context_free(mctx);
+        }
+        return false;
+    }
+    pcre2_set_match_limit(mctx, FIRC_REGEX_MATCH_LIMIT);
+    pcre2_set_depth_limit(mctx, FIRC_REGEX_DEPTH_LIMIT);
+    *md_out = md;
+    *mctx_out = mctx;
+    return true;
+}
+
+static firc_rule_matcher_t *rule_matcher_build(const char *type, const char *rule,
+                                               bool own_workspace)
 {
     firc_rule_matcher_t *m = calloc(1, sizeof(*m));
     if (m == NULL) {
@@ -96,6 +201,9 @@ firc_rule_matcher_t *firc_rule_matcher_new(const char *type, const char *rule)
     /* regex matches caselessly already and treats dot/space as pattern; subnet types never reach a matcher */
     if (m->kind == RK_DOMAIN || m->kind == RK_NAMESPACE || m->kind == RK_WILDCARD) {
         fold_like_a_query(m->rule, &m->rule_len);
+    }
+    if (m->kind == RK_WILDCARD) {
+        classify_wildcard(m);
     }
     m->compile_ok = true;
 
@@ -113,18 +221,19 @@ firc_rule_matcher_t *firc_rule_matcher_new(const char *type, const char *rule)
             FIRC_DEBUG("regex compile failed: %s (pattern %s at %zu)",
                      (char *)msg, m->rule, (size_t)erroff);
             m->compile_ok = false;
-        } else {
-            m->md = pcre2_match_data_create_from_pattern(m->re, NULL);
-            m->mctx = pcre2_match_context_create(NULL);
-            if (m->md == NULL || m->mctx == NULL) {
+        } else if (own_workspace) {
+            if (!init_regex_workspace(&m->md, &m->mctx)) {
                 firc_rule_matcher_free(m);
                 return NULL;
             }
-            pcre2_set_match_limit(m->mctx, FIRC_REGEX_MATCH_LIMIT);
-            pcre2_set_depth_limit(m->mctx, FIRC_REGEX_DEPTH_LIMIT);
         }
     }
     return m;
+}
+
+firc_rule_matcher_t *firc_rule_matcher_new(const char *type, const char *rule)
+{
+    return rule_matcher_build(type, rule, true);
 }
 
 void firc_rule_matcher_free(firc_rule_matcher_t *m)
@@ -163,9 +272,9 @@ static bool namespace_match(const char *rule, size_t rule_len,
            memcmp(domain + domain_len - rule_len, rule, rule_len) == 0;
 }
 
-bool firc_rule_matcher_match(firc_rule_matcher_t *m, const char *domain)
+static bool rule_match_in(firc_rule_matcher_t *m, const char *domain, size_t domain_len,
+                          pcre2_match_data *md, pcre2_match_context *mctx)
 {
-    size_t domain_len = strlen(domain);
     switch (m->kind) {
     case RK_DOMAIN:
         return domain_len == m->rule_len &&
@@ -173,19 +282,23 @@ bool firc_rule_matcher_match(firc_rule_matcher_t *m, const char *domain)
     case RK_NAMESPACE:
         return namespace_match(m->rule, m->rule_len, domain, domain_len);
     case RK_WILDCARD:
-        return firc_wildcard_match(m->rule, domain);
+        return wildcard_match_shaped(m, domain, domain_len);
     case RK_REGEX: {
-        if (m->re == NULL) {
+        if (m->re == NULL || md == NULL) {
             return false;
         }
-        int rc = pcre2_match(m->re, (PCRE2_SPTR)domain, domain_len, 0, 0,
-                             m->md, m->mctx);
+        int rc = pcre2_match(m->re, (PCRE2_SPTR)domain, domain_len, 0, 0, md, mctx);
         return rc >= 0;
     }
     case RK_NEVER:
         return false;
     }
     return false;
+}
+
+bool firc_rule_matcher_match(firc_rule_matcher_t *m, const char *domain)
+{
+    return rule_match_in(m, domain, strlen(domain), m->md, m->mctx);
 }
 
 /* Open-addressing set of names, used for both the exact-name set and the namespace-root set. */
@@ -277,13 +390,15 @@ static bool name_set_has(const name_set_t *set, const char *s, size_t n)
 }
 
 struct firc_matcher {
+    pcre2_match_data *md;
+    pcre2_match_context *mctx;
     name_set_t exact;
     name_set_t ns;
     bool ns_empty_rule; /* namespace rule "": matches "" and names ending in '.' */
     char **owned; /* the copies this matcher made; every one, borrowing or not */
     size_t n_owned, cap_owned;
     firc_rule_matcher_t **scan; /* wildcard + regex */
-    size_t n_scan;
+    size_t n_scan, cap_scan;
 };
 
 firc_matcher_t *firc_matcher_new(void)
@@ -295,6 +410,12 @@ void firc_matcher_free(firc_matcher_t *m)
 {
     if (m == NULL) {
         return;
+    }
+    if (m->md != NULL) {
+        pcre2_match_data_free(m->md);
+    }
+    if (m->mctx != NULL) {
+        pcre2_match_context_free(m->mctx);
     }
     free(m->exact.slots);
     free(m->ns.slots);
@@ -325,6 +446,17 @@ bool firc_rule_is_folded(const char *s)
         }
     }
     return true;
+}
+
+static size_t grown_capacity(size_t cap, size_t elem, size_t initial)
+{
+    if (cap == 0) {
+        return initial;
+    }
+    if (cap > SIZE_MAX / 2 / elem) {
+        return 0;
+    }
+    return cap * 2;
 }
 
 static firc_err_t matcher_own(firc_matcher_t *m, char *copy)
@@ -391,7 +523,7 @@ static firc_err_t matcher_add(firc_matcher_t *m, const char *type, const char *r
         return add_name(m, &m->ns, rule, borrow);
     case RK_WILDCARD:
     case RK_REGEX: {
-        firc_rule_matcher_t *rm = firc_rule_matcher_new(type, rule);
+        firc_rule_matcher_t *rm = rule_matcher_build(type, rule, false);
         if (rm == NULL) {
             return FIRC_ERR_NOMEM;
         }
@@ -400,13 +532,24 @@ static firc_err_t matcher_add(firc_matcher_t *m, const char *type, const char *r
             firc_rule_matcher_free(rm);
             return FIRC_ERR_INVAL;
         }
-        firc_rule_matcher_t **grown =
-            realloc(m->scan, (m->n_scan + 1) * sizeof(*grown));
-        if (grown == NULL) {
+        if (kind == RK_REGEX && m->md == NULL && !init_regex_workspace(&m->md, &m->mctx)) {
             firc_rule_matcher_free(rm);
             return FIRC_ERR_NOMEM;
         }
-        m->scan = grown;
+        if (m->n_scan == m->cap_scan) {
+            size_t cap = grown_capacity(m->cap_scan, sizeof(*m->scan), 16);
+            if (cap == 0) {
+                firc_rule_matcher_free(rm);
+                return FIRC_ERR_NOMEM;
+            }
+            firc_rule_matcher_t **grown = realloc(m->scan, cap * sizeof(*grown));
+            if (grown == NULL) {
+                firc_rule_matcher_free(rm);
+                return FIRC_ERR_NOMEM;
+            }
+            m->scan = grown;
+            m->cap_scan = cap;
+        }
         m->scan[m->n_scan++] = rm;
         add_err = FIRC_OK;
         break;
@@ -448,7 +591,7 @@ bool firc_matcher_match(firc_matcher_t *m, const char *domain)
         }
     }
     for (size_t i = 0; i < m->n_scan; i++) {
-        if (firc_rule_matcher_match(m->scan[i], domain)) {
+        if (rule_match_in(m->scan[i], domain, len, m->md, m->mctx)) {
             return true;
         }
     }
@@ -691,7 +834,7 @@ bool firc_rule_is_usable(const char *type, const char *rule, const char **why) {
         return true;
     }
     if (strcmp(type, FIRC_RULE_REGEX) == 0) {
-        firc_rule_matcher_t *m = firc_rule_matcher_new(type, rule);
+        firc_rule_matcher_t *m = rule_matcher_build(type, rule, false);
         if (m == NULL) {
             /* OOM, not a bad regex: "does not compile" would send the operator to fix a rule that is fine */
             *why = firc_rule_why_nomem;

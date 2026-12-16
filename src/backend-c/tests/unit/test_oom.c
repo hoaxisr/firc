@@ -57,6 +57,7 @@ static bool should_fail(void) {
 }
 
 static volatile size_t g_largest = 0;
+static volatile size_t g_realloc_calls = 0;
 
 static size_t noted(size_t n) {
     if (n > g_largest) { g_largest = n; }
@@ -65,7 +66,10 @@ static size_t noted(size_t n) {
 
 void *__wrap_malloc(size_t n) { return should_fail() ? NULL : __real_malloc(noted(n)); }
 void *__wrap_calloc(size_t a, size_t b) { return should_fail() ? NULL : ((void)noted(a * b), __real_calloc(a, b)); }
-void *__wrap_realloc(void *p, size_t n) { return should_fail() ? NULL : __real_realloc(p, noted(n)); }
+void *__wrap_realloc(void *p, size_t n) {
+    g_realloc_calls++;
+    return should_fail() ? NULL : __real_realloc(p, noted(n));
+}
 static const char *g_forbid_strdup;
 
 char *__wrap_strdup(const char *s) {
@@ -992,6 +996,24 @@ TEST taking_subnets_keeps_both_families_on_allocation_failure(void) {
     PASS();
 }
 
+TEST adding_many_wildcards_reallocates_logarithmically(void) {
+    enum { N = 4096 };
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    g_realloc_calls = 0;
+    for (int i = 0; i < N; i++) {
+        char rule[32];
+        snprintf(rule, sizeof(rule), "*kw%d.*", i);
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, rule));
+    }
+    ASSERT(g_realloc_calls > 0 && g_realloc_calls <= 16);
+    ASSERT(firc_matcher_match(m, "a.kw0.example"));
+    ASSERT(firc_matcher_match(m, "a.kw4095.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "a.kw4096.example"));
+    firc_matcher_free(m);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1015,5 +1037,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_failed_delta_line_leaves_the_commands_as_they_were);
     RUN_TEST(a_failed_map_or_close_set_leaves_the_commands_as_they_were);
     RUN_TEST(a_flush_that_cannot_be_queued_closes_at_once);
+    RUN_TEST(adding_many_wildcards_reallocates_logarithmically);
     GREATEST_MAIN_END();
 }

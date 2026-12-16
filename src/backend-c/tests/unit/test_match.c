@@ -516,6 +516,220 @@ TEST proto_and_ports_belong_to_subnet_rules(void) {
     PASS();
 }
 
+TEST a_group_regex_with_a_backreference_still_matches(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^(a)\\1\\.example$"));
+    ASSERT(firc_matcher_match(m, "aa.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "ab.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "ba.example"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+TEST a_group_answers_every_regex_after_another_has_matched(void)
+{
+    static const char *const patterns[] = {
+        "^ad[0-9]+\\.one\\.example$",
+        "^(trk|pix)-\\1\\.two\\.example$",
+        "^v[a-z]{2}\\.three\\.example$",
+    };
+    static const char *const queries[] = {
+        "ad42.one.example",
+        "miss.example",
+        "trk-trk.two.example",
+        "trk-pix.two.example",
+        "vxy.three.example",
+        "ad1.one.example",
+        "v12.three.example",
+    };
+
+    firc_matcher_t *group = firc_matcher_new();
+    ASSERT(group != NULL);
+    firc_rule_matcher_t *singles[3];
+    for (size_t i = 0; i < 3; i++) {
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(group, FIRC_RULE_REGEX, patterns[i]));
+        singles[i] = firc_rule_matcher_new(FIRC_RULE_REGEX, patterns[i]);
+        ASSERT(singles[i] != NULL);
+        ASSERT(firc_rule_matcher_ok(singles[i]));
+    }
+
+    for (size_t q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        bool want = false;
+        for (size_t i = 0; i < 3; i++) {
+            if (firc_rule_matcher_match(singles[i], queries[q])) {
+                want = true;
+            }
+        }
+        ASSERT_EQ(want, firc_matcher_match(group, queries[q]));
+    }
+
+    for (size_t i = 0; i < 3; i++) {
+        firc_rule_matcher_free(singles[i]);
+    }
+    firc_matcher_free(group);
+    PASS();
+}
+
+TEST a_regex_that_hits_the_match_limit_still_never_matches(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^(a+)+$"));
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_REGEX, "^ok\\.example$"));
+
+    char evil[40];
+    memset(evil, 'a', 32);
+    evil[32] = 'b';
+    evil[33] = '\0';
+    ASSERT_FALSE(firc_matcher_match(m, evil));
+    ASSERT(firc_matcher_match(m, "ok.example"));
+    ASSERT_FALSE(firc_matcher_match(m, "no.example"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+TEST validating_a_regex_compiles_it_only(void)
+{
+    const char *why = NULL;
+    ASSERT_FALSE(firc_rule_is_usable(FIRC_RULE_REGEX, "(", &why));
+    ASSERT(why != NULL);
+    ASSERT(why != firc_rule_why_nomem);
+    ASSERT(firc_rule_is_usable(FIRC_RULE_REGEX, "^ads[0-9]+\\.example$", &why));
+    ASSERT_EQ(NULL, why);
+    PASS();
+}
+
+TEST every_wildcard_shape_agrees_with_the_glob_on_every_short_input(void)
+{
+    static const char pat_alpha[] = {'a', 'b', '.', '*', '?'};
+    static const char str_alpha[] = {'a', 'b', '.'};
+
+    static char inputs[1093][8];
+    size_t n_inputs = 0;
+    for (int slen = 0; slen <= 6; slen++) {
+        int total = 1;
+        for (int k = 0; k < slen; k++) {
+            total *= 3;
+        }
+        for (int idx = 0; idx < total; idx++) {
+            int tmp = idx;
+            for (int k = 0; k < slen; k++) {
+                inputs[n_inputs][k] = str_alpha[tmp % 3];
+                tmp /= 3;
+            }
+            inputs[n_inputs][slen] = '\0';
+            n_inputs++;
+        }
+    }
+
+    for (int plen = 0; plen <= 5; plen++) {
+        int total = 1;
+        for (int k = 0; k < plen; k++) {
+            total *= 5;
+        }
+        for (int idx = 0; idx < total; idx++) {
+            char pat[8];
+            int tmp = idx;
+            for (int k = 0; k < plen; k++) {
+                pat[k] = pat_alpha[tmp % 5];
+                tmp /= 5;
+            }
+            pat[plen] = '\0';
+
+            char folded[8];
+            memcpy(folded, pat, (size_t)plen + 1);
+            firc_rule_fold_name(folded);
+
+            firc_rule_matcher_t *rm = firc_rule_matcher_new(FIRC_RULE_WILDCARD, pat);
+            ASSERT(rm != NULL);
+            firc_matcher_t *grp = firc_matcher_new();
+            ASSERT(grp != NULL);
+            ASSERT_EQ(FIRC_OK, firc_matcher_add(grp, FIRC_RULE_WILDCARD, pat));
+
+            for (size_t i = 0; i < n_inputs; i++) {
+                bool want = firc_wildcard_match(folded, inputs[i]);
+                bool got_single = firc_rule_matcher_match(rm, inputs[i]);
+                bool got_group = firc_matcher_match(grp, inputs[i]);
+                if (got_single != want || got_group != want) {
+                    fprintf(stderr, "mismatch pat='%s' folded='%s' input='%s' want=%d single=%d group=%d\n",
+                            pat, folded, inputs[i], want, got_single, got_group);
+                    firc_matcher_free(grp);
+                    firc_rule_matcher_free(rm);
+                    FAIL();
+                }
+            }
+            firc_matcher_free(grp);
+            firc_rule_matcher_free(rm);
+        }
+    }
+    PASS();
+}
+
+TEST a_keyword_wildcard_finds_the_word_anywhere(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*tube*"));
+    ASSERT(firc_matcher_match(m, "youtube.com"));
+    ASSERT(firc_matcher_match(m, "tube"));
+    ASSERT(firc_matcher_match(m, "tube.example.com"));
+    ASSERT(firc_matcher_match(m, "my.tube"));
+    ASSERT_FALSE(firc_matcher_match(m, "tub.e"));
+    ASSERT_FALSE(firc_matcher_match(m, "tub"));
+    ASSERT_FALSE(firc_matcher_match(m, ""));
+    firc_matcher_free(m);
+    PASS();
+}
+
+TEST a_suffix_wildcard_needs_the_dot(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*.example.com"));
+    ASSERT(firc_matcher_match(m, "www.example.com"));
+    ASSERT(firc_matcher_match(m, "a.b.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "notexample.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+TEST a_lone_star_matches_the_empty_name(void)
+{
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, "*"));
+    ASSERT(firc_matcher_match(m, ""));
+    ASSERT(firc_matcher_match(m, "example.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
+TEST a_group_with_thousands_of_wildcards_matches_each_one(void)
+{
+    enum { N = 5000 };
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    for (int i = 0; i < N; i++) {
+        char rule[32];
+        snprintf(rule, sizeof(rule), "*kw%d.*", i);
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(m, FIRC_RULE_WILDCARD, rule));
+    }
+    for (int i = 0; i < N; i += 17) {
+        char name[48];
+        snprintf(name, sizeof(name), "sub.kw%d.example.com", i);
+        ASSERTm(name, firc_matcher_match(m, name));
+    }
+    ASSERT(firc_matcher_match(m, "sub.kw0.example.com"));
+    ASSERT(firc_matcher_match(m, "sub.kw4999.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "sub.kw5000.example.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "unrelated.example.com"));
+    firc_matcher_free(m);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -545,5 +759,14 @@ int main(int argc, char **argv)
     RUN_TEST(a_borrowing_matcher_copies_what_is_not_folded);
     RUN_TEST(a_node_with_many_children_finds_every_one);
     RUN_TEST(the_children_already_there_survive_the_index);
+    RUN_TEST(a_group_regex_with_a_backreference_still_matches);
+    RUN_TEST(a_group_answers_every_regex_after_another_has_matched);
+    RUN_TEST(a_regex_that_hits_the_match_limit_still_never_matches);
+    RUN_TEST(validating_a_regex_compiles_it_only);
+    RUN_TEST(every_wildcard_shape_agrees_with_the_glob_on_every_short_input);
+    RUN_TEST(a_keyword_wildcard_finds_the_word_anywhere);
+    RUN_TEST(a_suffix_wildcard_needs_the_dot);
+    RUN_TEST(a_lone_star_matches_the_empty_name);
+    RUN_TEST(a_group_with_thousands_of_wildcards_matches_each_one);
     GREATEST_MAIN_END();
 }
