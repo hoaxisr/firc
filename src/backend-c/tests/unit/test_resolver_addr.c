@@ -489,7 +489,6 @@ TEST dot_urls_parse_dedupe_reject_bad_and_check_pool(void)
     ASSERT_EQ((uint8_t)4, sp.literal_ip.len);
     ASSERT_STR_EQ("one.one.one.one", sp.sni);
 
-    /* Canonical duplicate detection (default port + case-insensitive) */
     ASSERT_EQ(FIRC_RESOLVER_LIST_DUPLICATE,
               firc_resolver_list_parse("tls://1.1.1.1, tls://1.1.1.1:853", &l, NULL, 0));
     ASSERT_EQ(FIRC_RESOLVER_LIST_DUPLICATE,

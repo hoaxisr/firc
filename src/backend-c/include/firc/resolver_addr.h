@@ -24,10 +24,10 @@ typedef struct firc_resolver_addr {
 } firc_resolver_addr_t;
 
 typedef struct firc_dot_spec {
-    char host[FIRC_RESOLVER_URL_MAX + 1]; /* unbracketed host or IP text */
-    firc_ip_t literal_ip;                 /* len 4/16 when host is an IP literal, else 0 */
-    uint16_t port;                        /* 1..65535, defaults to FIRC_DOT_DEFAULT_PORT */
-    char sni[FIRC_DOT_SNI_MAX + 1];       /* empty when no #sni fragment is present */
+    char host[FIRC_RESOLVER_URL_MAX + 1];
+    firc_ip_t literal_ip;
+    uint16_t port;
+    char sni[FIRC_DOT_SNI_MAX + 1];
 } firc_dot_spec_t;
 
 typedef enum {
@@ -67,10 +67,8 @@ typedef struct firc_resolver_list {
 firc_resolver_list_res_t firc_resolver_list_parse(const char *s, firc_resolver_list_t *out, char *why,
                                                   size_t why_cap);
 
-/* IP literal host extracted from a DoH/DoT URL (https://[ip]/... or tls://ip[:port][#sni]). */
 bool firc_resolver_url_literal(const char *url, firc_ip_t *ip);
 
-/* Parses a validated tls://host[:port][#sni] DoT address. */
 bool firc_resolver_dot_parse(const char *url, firc_dot_spec_t *out);
 
 void firc_resolver_addr_sockaddr(const firc_resolver_addr_t *a, struct sockaddr_storage *ss,

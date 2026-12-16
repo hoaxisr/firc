@@ -1336,7 +1336,6 @@ TEST a_dot_entry_reaches_route_and_filters_v6_without_route(void)
     ASSERT(t.items[0].servers[1].dot);
     ASSERT_EQ((uint16_t)7, t.items[0].dot_ids[1]);
 
-    /* With v6_route = true, IPv6 literal DoT stays */
     in.v6_route = true;
     firc_resolve_table_t t2 = {0};
     ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &t, &t2));
