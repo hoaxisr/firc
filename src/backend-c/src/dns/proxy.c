@@ -35,6 +35,7 @@ typedef struct tunnel_pool {
     struct sockaddr_storage server;
     socklen_t server_len;
     uint16_t url_id;
+    uint16_t dot_id;
     uint64_t gen;
     uint64_t epoch;
     sock_pool_t pool;
@@ -600,7 +601,7 @@ void firc_dnsproxy_group_health(const firc_dnsproxy_t *p, firc_id_t group_id, ui
 
 static bool server_same(const tunnel_pool_t *t, const firc_dnsproxy_route_t *rt, size_t server)
 {
-    if (t->url_id != rt->url_ids[server]) { return false; }
+    if (t->url_id != rt->url_ids[server] || t->dot_id != rt->dot_ids[server]) { return false; }
     socklen_t len = rt->server_lens[server];
     return t->server_len == len && memcmp(&t->server, &rt->servers[server], len) == 0;
 }
@@ -629,6 +630,7 @@ static tunnel_pool_t *tpool_for(firc_dnsproxy_t *p, const firc_dnsproxy_route_t 
         t->id = rt->group_id;
         t->server_len = rt->server_lens[server];
         t->url_id = rt->url_ids[server];
+        t->dot_id = rt->dot_ids[server];
         memcpy(&t->server, &rt->servers[server], t->server_len);
         t->gen = rt->gen;
         pool_init(&t->pool, p->cfg.max_idle_conns);
