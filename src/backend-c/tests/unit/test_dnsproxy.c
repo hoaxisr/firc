@@ -7047,6 +7047,52 @@ TEST a_dot_server_answers_udp_tcp_and_logs_mark_refused(void) {
     PASS();
 }
 
+static uint16_t g_dot_fail_url;
+
+static firc_err_t fdot_selective_query(void *ud, uint16_t url_id, uint32_t mark, const uint8_t *q, size_t len,
+                                       uint32_t timeout_ms, firc_dot_done_fn fn, void *fn_ud, uint64_t *ticket) {
+    fdoh_t *f = ud;
+    if (url_id == g_dot_fail_url) {
+        int saved = atomic_exchange(&f->mode, DOH_FAIL);
+        firc_err_t err = fdot_query(ud, url_id, mark, q, len, timeout_ms, fn, fn_ud, ticket);
+        atomic_store(&f->mode, saved);
+        return err;
+    }
+    return fdot_query(ud, url_id, mark, q, len, timeout_ms, fn, fn_ud, ticket);
+}
+
+TEST multiple_dot_servers_in_one_group_fail_over_and_rest_on_outage(void) {
+    live_t lv;
+    tunnel_setup(0);
+    memset(&g_fdoh, 0, sizeof(g_fdoh));
+    atomic_store(&g_fdoh.mode, DOH_GOOD);
+    g_live_dot = true;
+    g_troute.mark = DOH_MARK;
+    g_troute.n = 2;
+    g_troute.dot_ids[0] = 9;
+    g_troute.dot_ids[1] = 10;
+    g_dot_fail_url = 9;
+    ASSERT(live_start(&lv));
+    firc_dnsproxy_set_dot(lv.proxy, (firc_dot_ops_t){.query = fdot_selective_query, .cancel = fdoh_cancel, .ud = &g_fdoh});
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xd410));
+    ASSERT_EQ(10, atomic_load(&g_fdoh.last_url));
+    ASSERT_EQ(2, atomic_load(&g_fdoh.queries));
+
+    g_dot_fail_url = 0;
+    atomic_store(&g_fdoh.mode, DOH_TIMEOUT);
+    firc_event_reset_for_test();
+    for (uint16_t i = 0; i < 3; i++) {
+        ASSERT_EQ(1, ask(lv.proxy_port, (uint16_t)(0xd420 + i)));
+    }
+    firc_id_t gid = {0};
+    gid.b[3] = 7;
+    firc_dnsproxy_health_t h = {0};
+    firc_dnsproxy_group_health(lv.proxy, gid, 1, &h);
+    ASSERT(h.resting);
+    live_stop(&lv);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -7251,5 +7297,6 @@ int main(int argc, char **argv)
     RUN_TEST(without_fallback_tcp_never_reaches_upstream);
     RUN_TEST(a_dns_owner_is_never_counted_by_the_upstream_outage_detector);
     RUN_TEST(a_dot_server_answers_udp_tcp_and_logs_mark_refused);
+    RUN_TEST(multiple_dot_servers_in_one_group_fail_over_and_rest_on_outage);
     GREATEST_MAIN_END();
 }

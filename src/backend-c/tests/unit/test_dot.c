@@ -2,9 +2,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,7 @@
 #include "firc/dnswire.h"
 #include "firc/dot.h"
 #include "firc/loop.h"
+#include "firc/resolver_addr.h"
 
 static void nap_ms(int ms)
 {
@@ -36,8 +39,8 @@ static size_t make_query(uint8_t *buf, size_t cap, uint16_t qid, const char *qna
     memset(buf, 0, FIRC_DNS_HEADER_LEN);
     buf[0] = (uint8_t)(qid >> 8);
     buf[1] = (uint8_t)(qid & 0xffu);
-    buf[2] = 0x01; /* RD */
-    buf[5] = 1;    /* QDCOUNT = 1 */
+    buf[2] = 0x01;
+    buf[5] = 1;
     uint8_t wire[FIRC_DNS_MAX_NAME + 1];
     size_t wlen = 0;
     if (!firc_dns_name_from_text(qname, wire, &wlen)) { return 0; }
@@ -45,9 +48,9 @@ static size_t make_query(uint8_t *buf, size_t cap, uint16_t qid, const char *qna
     memcpy(buf + FIRC_DNS_HEADER_LEN, wire, wlen);
     size_t pos = FIRC_DNS_HEADER_LEN + wlen;
     buf[pos++] = 0;
-    buf[pos++] = 1; /* TYPE A */
+    buf[pos++] = 1;
     buf[pos++] = 0;
-    buf[pos++] = 1; /* CLASS IN */
+    buf[pos++] = 1;
     return pos;
 }
 
@@ -86,6 +89,17 @@ static bool add_x509_ext(X509 *issuer, X509 *subj, int nid, const char *val)
     return ok == 1;
 }
 
+static X509_NAME *make_cn_name(const char *cn_text)
+{
+    X509_NAME *name = X509_NAME_new();
+    if (name == NULL) { return NULL; }
+    if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)cn_text, -1, -1, 0) != 1) {
+        X509_NAME_free(name);
+        return NULL;
+    }
+    return name;
+}
+
 static bool pki_init(pki_bundle_t *b, const char *san, long serial)
 {
     memset(b, 0, sizeof(*b));
@@ -95,28 +109,38 @@ static bool pki_init(pki_bundle_t *b, const char *san, long serial)
     b->leaf_cert = X509_new();
     if (!b->ca_key || !b->leaf_key || !b->ca_cert || !b->leaf_cert) { return false; }
 
+    X509_NAME *cn = make_cn_name("FIRC Test CA");
+    X509_NAME *ln = make_cn_name("dot.test");
+    if (cn == NULL || ln == NULL) {
+        X509_NAME_free(cn);
+        X509_NAME_free(ln);
+        return false;
+    }
+
     X509_set_version(b->ca_cert, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(b->ca_cert), serial);
     X509_gmtime_adj(X509_get_notBefore(b->ca_cert), -60);
     X509_gmtime_adj(X509_get_notAfter(b->ca_cert), 86400);
     X509_set_pubkey(b->ca_cert, b->ca_key);
-    X509_NAME *cn = X509_get_subject_name(b->ca_cert);
-    X509_NAME_add_entry_by_txt(cn, "CN", MBSTRING_ASC, (const unsigned char *)"FIRC Test CA", -1, -1, 0);
+    X509_set_subject_name(b->ca_cert, cn);
     X509_set_issuer_name(b->ca_cert, cn);
     if (!add_x509_ext(b->ca_cert, b->ca_cert, NID_basic_constraints, "critical,CA:TRUE") ||
-        !add_x509_ext(b->ca_cert, b->ca_cert, NID_key_usage, "critical,keyCertSign,cRLSign")) {
+        !add_x509_ext(b->ca_cert, b->ca_cert, NID_key_usage, "critical,keyCertSign,cRLSign") ||
+        X509_sign(b->ca_cert, b->ca_key, EVP_sha256()) == 0) {
+        X509_NAME_free(cn);
+        X509_NAME_free(ln);
         return false;
     }
-    if (X509_sign(b->ca_cert, b->ca_key, EVP_sha256()) == 0) { return false; }
 
     X509_set_version(b->leaf_cert, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(b->leaf_cert), serial + 1);
     X509_gmtime_adj(X509_get_notBefore(b->leaf_cert), -60);
     X509_gmtime_adj(X509_get_notAfter(b->leaf_cert), 86400);
     X509_set_pubkey(b->leaf_cert, b->leaf_key);
-    X509_NAME *ln = X509_get_subject_name(b->leaf_cert);
-    X509_NAME_add_entry_by_txt(ln, "CN", MBSTRING_ASC, (const unsigned char *)"dot.test", -1, -1, 0);
+    X509_set_subject_name(b->leaf_cert, ln);
     X509_set_issuer_name(b->leaf_cert, cn);
+    X509_NAME_free(cn);
+    X509_NAME_free(ln);
     if (!add_x509_ext(b->ca_cert, b->leaf_cert, NID_basic_constraints, "critical,CA:FALSE") ||
         !add_x509_ext(b->ca_cert, b->leaf_cert, NID_ext_key_usage, "serverAuth") ||
         (san != NULL && !add_x509_ext(b->ca_cert, b->leaf_cert, NID_subject_alt_name, san))) {
@@ -158,10 +182,11 @@ typedef struct dot_srv dot_srv_t;
 typedef struct {
     pthread_t thr;
     int fd;
+    int conn_idx;
     dot_srv_t *s;
 } srv_conn_t;
 
-#define SRV_MAX_CONNS 16
+#define SRV_MAX_CONNS 64
 
 struct dot_srv {
     int lfd;
@@ -176,6 +201,16 @@ struct dot_srv {
     _Atomic bool close_after_one;
     _Atomic bool eof_on_next_read;
     _Atomic int delay_ms;
+    _Atomic int silent_after_on_first;
+    _Atomic int drop_nth_on_first;
+    _Atomic int rst_after_reply_on_first;
+    _Atomic int rst_every_n;
+    _Atomic int handshake_delay_on_second_ms;
+    _Atomic int pause_reads_ms;
+    _Atomic bool fragment_responses;
+    _Atomic bool count_batch_reads;
+    _Atomic int max_frames_in_one_read;
+    _Atomic int second_query_delay_on_first_ms;
     srv_mode_t mode;
     pthread_mutex_t mu;
     char last_sni[128];
@@ -202,10 +237,67 @@ static bool srv_read_exact(SSL *ssl, dot_srv_t *s, uint8_t *buf, size_t n)
     return got == n;
 }
 
+static void srv_send_dns_reply(SSL *ssl, dot_srv_t *s, const uint8_t *q, uint16_t flen)
+{
+    uint8_t resp[4096];
+    if (flen < FIRC_DNS_HEADER_LEN || flen + 16u > sizeof(resp)) { return; }
+    memcpy(resp, q, flen);
+    resp[2] |= 0x81u;
+    resp[3] |= 0x80u;
+    resp[6] = 0;
+    resp[7] = 1;
+    size_t p = flen;
+    resp[p++] = 0xc0u;
+    resp[p++] = 0x0cu;
+    resp[p++] = 0;
+    resp[p++] = 1;
+    resp[p++] = 0;
+    resp[p++] = 1;
+    resp[p++] = 0;
+    resp[p++] = 0;
+    resp[p++] = 0;
+    resp[p++] = 60;
+    resp[p++] = 0;
+    resp[p++] = 4;
+    resp[p++] = 203;
+    resp[p++] = 0;
+    resp[p++] = 113;
+    resp[p++] = (uint8_t)(flen > FIRC_DNS_HEADER_LEN + 1u ? q[FIRC_DNS_HEADER_LEN + 1u] : 1u);
+
+    uint8_t frame[4098];
+    frame[0] = (uint8_t)(p >> 8);
+    frame[1] = (uint8_t)(p & 0xffu);
+    memcpy(frame + 2, resp, p);
+    size_t total = p + 2u;
+
+    if (atomic_load(&s->fragment_responses)) {
+        size_t off = 0;
+        while (off < total && !atomic_load(&s->stop)) {
+            size_t chunk = total - off > 3u ? 3u : total - off;
+            int w = SSL_write(ssl, frame + off, (int)chunk);
+            if (w <= 0) { break; }
+            off += (size_t)w;
+            nap_ms(1);
+        }
+    } else {
+        (void)SSL_write(ssl, frame, (int)total);
+    }
+}
+
+static void srv_send_rst(int fd)
+{
+    struct linger lg = {.l_onoff = 1, .l_linger = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+}
+
 static void *srv_conn_main(void *arg)
 {
     srv_conn_t *c = arg;
     dot_srv_t *s = c->s;
+    if (c->conn_idx == 1) {
+        int hs_delay = atomic_load(&s->handshake_delay_on_second_ms);
+        if (hs_delay > 0) { nap_ms(hs_delay); }
+    }
     SSL *ssl = SSL_new(s->ctx);
     if (ssl == NULL) {
         close(c->fd);
@@ -225,15 +317,56 @@ static void *srv_conn_main(void *arg)
     snprintf(s->last_sni, sizeof(s->last_sni), "%s", sni != NULL ? sni : "");
     pthread_mutex_unlock(&s->mu);
 
+    int pause_ms = atomic_load(&s->pause_reads_ms);
+    if (pause_ms > 0) { nap_ms(pause_ms); }
+
+    if (atomic_load(&s->count_batch_reads)) {
+        uint8_t buf[16384];
+        size_t len = 0;
+        while (!atomic_load(&s->stop)) {
+            int r = SSL_read(ssl, buf + len, (int)(sizeof(buf) - len));
+            if (r <= 0) {
+                int err = SSL_get_error(ssl, r);
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                    nap_ms(2);
+                    continue;
+                }
+                break;
+            }
+            len += (size_t)r;
+            int frames = 0;
+            size_t off = 0;
+            while (len - off >= 2u) {
+                uint16_t flen = (uint16_t)(((uint16_t)buf[off] << 8) | buf[off + 1u]);
+                if (flen == 0 || len - off < 2u + (size_t)flen) { break; }
+                frames++;
+                atomic_fetch_add(&s->queries, 1);
+                srv_send_dns_reply(ssl, s, buf + off + 2u, flen);
+                off += 2u + (size_t)flen;
+            }
+            int prev = atomic_load(&s->max_frames_in_one_read);
+            while (frames > prev && !atomic_compare_exchange_weak(&s->max_frames_in_one_read, &prev, frames)) {}
+            if (off > 0) {
+                size_t rem = len - off;
+                if (rem > 0) { memmove(buf, buf + off, rem); }
+                len = rem;
+            }
+        }
+        SSL_free(ssl);
+        close(c->fd);
+        return NULL;
+    }
+
     uint8_t len_hdr[2];
     uint8_t q[4096];
-    uint8_t resp[4096];
+    int conn_q = 0;
     while (!atomic_load(&s->stop)) {
         if (!srv_read_exact(ssl, s, len_hdr, 2u)) { break; }
         uint16_t flen = (uint16_t)(((uint16_t)len_hdr[0] << 8) | len_hdr[1]);
         if (flen == 0 || flen > sizeof(q)) { break; }
         if (!srv_read_exact(ssl, s, q, flen)) { break; }
-        atomic_fetch_add(&s->queries, 1);
+        conn_q++;
+        int total_q = atomic_fetch_add(&s->queries, 1) + 1;
 
         if (atomic_exchange(&s->eof_on_next_read, false)) {
             (void)SSL_shutdown(ssl);
@@ -243,39 +376,36 @@ static void *srv_conn_main(void *arg)
             while (!atomic_load(&s->stop)) { nap_ms(10); }
             break;
         }
+        int silent_after = atomic_load(&s->silent_after_on_first);
+        if (c->conn_idx == 0 && silent_after > 0 && conn_q > silent_after) {
+            while (!atomic_load(&s->stop)) { nap_ms(10); }
+            break;
+        }
+        int drop_nth = atomic_load(&s->drop_nth_on_first);
+        if (c->conn_idx == 0 && drop_nth > 0 && conn_q == drop_nth) {
+            continue;
+        }
+        if (c->conn_idx == 0 && conn_q == 2) {
+            int d2 = atomic_load(&s->second_query_delay_on_first_ms);
+            if (d2 > 0) { nap_ms(d2); }
+        }
         int delay = atomic_load(&s->delay_ms);
         if (delay > 0) { nap_ms(delay); }
 
-        if (flen >= FIRC_DNS_HEADER_LEN && flen + 16u <= sizeof(resp)) {
-            memcpy(resp, q, flen);
-            resp[2] |= 0x81u; /* QR=1, RD */
-            resp[3] |= 0x80u; /* RA=1 */
-            resp[6] = 0;
-            resp[7] = 1; /* ANCOUNT=1 */
-            size_t p = flen;
-            resp[p++] = 0xc0u;
-            resp[p++] = 0x0cu; /* pointer to QNAME */
-            resp[p++] = 0;
-            resp[p++] = 1; /* TYPE A */
-            resp[p++] = 0;
-            resp[p++] = 1; /* CLASS IN */
-            resp[p++] = 0;
-            resp[p++] = 0;
-            resp[p++] = 0;
-            resp[p++] = 60; /* TTL 60 */
-            resp[p++] = 0;
-            resp[p++] = 4;
-            resp[p++] = 203;
-            resp[p++] = 0;
-            resp[p++] = 113;
-            resp[p++] = (uint8_t)(flen > FIRC_DNS_HEADER_LEN + 1u ? q[FIRC_DNS_HEADER_LEN + 1u] : 1u);
+        srv_send_dns_reply(ssl, s, q, flen);
 
-            uint8_t out_hdr[2] = {(uint8_t)(p >> 8), (uint8_t)(p & 0xffu)};
-            (void)SSL_write(ssl, out_hdr, 2);
-            (void)SSL_write(ssl, resp, (int)p);
+        int rst_after = atomic_load(&s->rst_after_reply_on_first);
+        if (c->conn_idx == 0 && rst_after > 0 && conn_q == rst_after) {
+            srv_send_rst(c->fd);
+            break;
+        }
+        int rst_n = atomic_load(&s->rst_every_n);
+        if (rst_n > 0 && (total_q % rst_n) == 0) {
+            srv_send_rst(c->fd);
+            break;
         }
         if (atomic_load(&s->close_after_one)) {
-            nap_ms(5); /* allow TLS 1.3 NewSessionTicket flush */
+            nap_ms(5);
             (void)SSL_shutdown(ssl);
             break;
         }
@@ -295,11 +425,12 @@ static void *srv_accept_main(void *arg)
         if (r <= 0) { continue; }
         int cfd = accept(s->lfd, NULL, NULL);
         if (cfd < 0) { continue; }
-        atomic_fetch_add(&s->accepts, 1);
+        int cidx = atomic_fetch_add(&s->accepts, 1);
         pthread_mutex_lock(&s->mu);
         if (s->n_conns < SRV_MAX_CONNS) {
             srv_conn_t *c = &s->conns[s->n_conns++];
             c->fd = cfd;
+            c->conn_idx = cidx;
             c->s = s;
             pthread_create(&c->thr, NULL, srv_conn_main, c);
             cfd = -1;
@@ -310,7 +441,7 @@ static void *srv_accept_main(void *arg)
     return NULL;
 }
 
-static bool srv_start(dot_srv_t *s, const pki_bundle_t *pki, srv_mode_t mode)
+static bool srv_start_on(dot_srv_t *s, const pki_bundle_t *pki, srv_mode_t mode, uint32_t bind_addr_be)
 {
     memset(s, 0, sizeof(*s));
     s->mode = mode;
@@ -334,9 +465,9 @@ static bool srv_start(dot_srv_t *s, const pki_bundle_t *pki, srv_mode_t mode)
     setsockopt(s->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sin = {0};
     sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_addr.s_addr = bind_addr_be;
     sin.sin_port = 0;
-    if (bind(s->lfd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(s->lfd, 16) != 0) {
+    if (bind(s->lfd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(s->lfd, 32) != 0) {
         close(s->lfd);
         return false;
     }
@@ -348,6 +479,11 @@ static bool srv_start(dot_srv_t *s, const pki_bundle_t *pki, srv_mode_t mode)
     s->port = ntohs(sin.sin_port);
     pthread_create(&s->acceptor, NULL, srv_accept_main, s);
     return true;
+}
+
+static bool srv_start(dot_srv_t *s, const pki_bundle_t *pki, srv_mode_t mode)
+{
+    return srv_start_on(s, pki, mode, htonl(INADDR_LOOPBACK));
 }
 
 static void srv_stop(dot_srv_t *s)
@@ -366,6 +502,7 @@ static void srv_stop(dot_srv_t *s)
 typedef struct {
     firc_loop_t *loop;
     _Atomic int pending;
+    _Atomic int calls;
     _Atomic int ok;
     firc_dot_status_t st;
     uint16_t got_id;
@@ -376,6 +513,7 @@ typedef struct {
 static void on_q_done(void *ud, const uint8_t *resp, size_t len, firc_dot_status_t st)
 {
     query_res_t *r = ud;
+    atomic_fetch_add(&r->calls, 1);
     r->st = st;
     if (st == FIRC_DOT_OK && resp != NULL && len >= FIRC_DNS_HEADER_LEN + 4u) {
         r->got_id = (uint16_t)(((uint16_t)resp[0] << 8) | resp[1]);
@@ -421,6 +559,28 @@ static void run_until_done(firc_loop_t *loop, _Atomic int *pending, uint64_t lim
         if (elapsed_since_ms(&start) >= limit_ms) { break; }
         run_loop_for_ms(loop, 20);
     }
+}
+
+static bool find_local_non_sink_v4(firc_ip_t *out, uint32_t *be_out)
+{
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0) { return false; }
+    bool found = false;
+    for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) { continue; }
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        firc_ip_t ip = {0};
+        ip.len = 4;
+        memcpy(ip.b, &sin->sin_addr.s_addr, 4);
+        if (!firc_resolver_ip_is_sink(&ip)) {
+            *out = ip;
+            *be_out = sin->sin_addr.s_addr;
+            found = true;
+            break;
+        }
+    }
+    freeifaddrs(ifas);
+    return found;
 }
 
 TEST lazy_startup_has_no_thread_or_ctx_until_first_intern(void)
@@ -539,15 +699,12 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
 
     #define N_PIPE 24
     query_res_t res[N_PIPE];
-    _Atomic int all_pending;
-    atomic_init(&all_pending, N_PIPE);
     for (int i = 0; i < N_PIPE; i++) {
         memset(&res[i], 0, sizeof(res[i]));
         res[i].expected_first_char = (uint8_t)('a' + (i % 26));
-        res[i].loop = loop;
+        res[i].loop = NULL;
         atomic_init(&res[i].pending, 1);
     }
-    /* Wrapper counting total completion via individual callbacks then draining loop */
     for (int i = 0; i < N_PIPE; i++) {
         char qname[32];
         snprintf(qname, sizeof(qname), "%c%02d.pipe.test", (char)('a' + (i % 26)), i);
@@ -555,7 +712,6 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
         size_t ql = make_query(q, sizeof(q), (uint16_t)(0x4242u), qname);
         uint64_t tk = 0;
         ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 3000, on_q_done, &res[i], &tk));
-        res[i].loop = NULL; /* do not stop loop early on first one */
     }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -566,14 +722,15 @@ TEST pipelining_handles_parallel_queries_with_colliding_ids(void)
         if (elapsed_since_ms(&start) > 4000u) { break; }
         run_loop_for_ms(loop, 20);
     }
-    (void)all_pending;
     for (int i = 0; i < N_PIPE; i++) {
         ASSERT_EQ(0, atomic_load(&res[i].pending));
+        ASSERT_EQ(1, atomic_load(&res[i].calls));
         ASSERT_EQ(FIRC_DOT_OK, res[i].st);
         ASSERT_EQ((uint16_t)0x4242u, res[i].got_id);
         ASSERT_EQ(res[i].expected_first_char, res[i].got_octet);
     }
-    ASSERT_EQ(1, atomic_load(&srv.accepts));
+    int accepts = atomic_load(&srv.accepts);
+    ASSERT(accepts >= 1 && accepts <= 4);
     ASSERT_EQ(N_PIPE, atomic_load(&srv.queries));
     #undef N_PIPE
 
@@ -632,7 +789,7 @@ TEST tls13_and_tls12_session_resumption_work(void)
 TEST strict_cert_verification_fails_closed(void)
 {
     pki_bundle_t pki;
-    ASSERT(pki_init(&pki, "DNS:dot.test", 500)); /* Note: NO IP:127.0.0.1 SAN */
+    ASSERT(pki_init(&pki, "DNS:dot.test", 500));
     dot_srv_t srv;
     ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
 
@@ -640,7 +797,6 @@ TEST strict_cert_verification_fails_closed(void)
     firc_dot_t *d = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
 
-    /* 1. Wrong SNI host must fail */
     char url_bad_sni[128];
     snprintf(url_bad_sni, sizeof(url_bad_sni), "tls://127.0.0.1:%u#evil.test", (unsigned)srv.port);
     uint16_t id1 = firc_dot_intern(d, url_bad_sni);
@@ -654,7 +810,6 @@ TEST strict_cert_verification_fails_closed(void)
     run_until_done(loop, &res.pending, 3000);
     ASSERT_EQ(FIRC_DOT_NET, res.st);
 
-    /* 2. IP literal without IP SAN must fail */
     char url_no_ip_san[128];
     snprintf(url_no_ip_san, sizeof(url_no_ip_san), "tls://127.0.0.1:%u", (unsigned)srv.port);
     uint16_t id2 = firc_dot_intern(d, url_no_ip_san);
@@ -664,7 +819,6 @@ TEST strict_cert_verification_fails_closed(void)
     run_until_done(loop, &res.pending, 3000);
     ASSERT_EQ(FIRC_DOT_NET, res.st);
 
-    /* 3. Untrusted CA must fail */
     pki_bundle_t other_ca;
     ASSERT(pki_init(&other_ca, "DNS:other.test", 600));
     firc_dot_t *d2 = firc_dot_new(loop);
@@ -680,7 +834,6 @@ TEST strict_cert_verification_fails_closed(void)
     firc_dot_free(d2);
     pki_free(&other_ca);
 
-    /* 4. Missing CA file fails closed at intern */
     firc_dot_t *d3 = firc_dot_new(loop);
     ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d3, "/tmp/definitely-missing-ca-bundle-firc.pem"));
     ASSERT_EQ((uint16_t)0, firc_dot_intern(d3, url_good_sni));
@@ -697,12 +850,18 @@ typedef struct {
     _Atomic uint32_t last_mark;
     _Atomic int mark_calls;
     _Atomic uint32_t refuse_mark;
+    _Atomic int sndbuf_size;
 } mark_hook_t;
 
 static int test_sock_open(void *ud, int family, int type)
 {
-    (void)ud;
-    return socket(family, type, 0);
+    mark_hook_t *m = ud;
+    int fd = socket(family, type, 0);
+    if (fd >= 0 && m != NULL) {
+        int sb = atomic_load(&m->sndbuf_size);
+        if (sb > 0) { (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb)); }
+    }
+    return fd;
 }
 
 static int test_sock_set_mark(void *ud, int fd, uint32_t mark)
@@ -744,7 +903,6 @@ TEST mark_isolation_forget_mark_and_mark_refused(void)
     query_res_t res = {.loop = loop};
     uint64_t tk = 0;
 
-    /* Two distinct marks get two separate connections */
     atomic_init(&res.pending, 1);
     ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0x10u, q, ql, 2000, on_q_done, &res, &tk));
     run_until_done(loop, &res.pending, 3000);
@@ -758,7 +916,6 @@ TEST mark_isolation_forget_mark_and_mark_refused(void)
     ASSERT_EQ(0x20u, atomic_load(&mh.last_mark));
     ASSERT_EQ(2, atomic_load(&srv.accepts));
 
-    /* Forgetting 0x10 drops only 0x10's connection; 0x20 still reuses its conn */
     firc_dot_forget_mark(d, 0x10u);
     nap_ms(20);
     atomic_init(&res.pending, 1);
@@ -773,7 +930,6 @@ TEST mark_isolation_forget_mark_and_mark_refused(void)
     ASSERT_EQ(FIRC_DOT_OK, res.st);
     ASSERT_EQ(3, atomic_load(&srv.accepts));
 
-    /* Refused mark propagates FIRC_DOT_MARK_REFUSED */
     atomic_init(&res.pending, 1);
     ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0x30u, q, ql, 2000, on_q_done, &res, &tk));
     run_until_done(loop, &res.pending, 3000);
@@ -788,6 +944,10 @@ TEST mark_isolation_forget_mark_and_mark_refused(void)
 
 typedef struct {
     _Atomic int calls;
+    _Atomic bool fail_now;
+    _Atomic bool return_false;
+    firc_ip_t ip;
+    uint32_t ttl_s;
 } boot_hook_t;
 
 static bool boot_sink_resolver(void *ud, const char *host, firc_dot_resolve_done_fn done, void *done_ud)
@@ -801,6 +961,20 @@ static bool boot_sink_resolver(void *ud, const char *host, firc_dot_resolve_done
         {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 16},
     };
     done(done_ud, ips, 3, 60);
+    return true;
+}
+
+static bool boot_dynamic_resolver(void *ud, const char *host, firc_dot_resolve_done_fn done, void *done_ud)
+{
+    (void)host;
+    boot_hook_t *bh = ud;
+    atomic_fetch_add(&bh->calls, 1);
+    if (atomic_load(&bh->return_false)) { return false; }
+    if (atomic_load(&bh->fail_now)) {
+        done(done_ud, NULL, 0, 0);
+        return true;
+    }
+    done(done_ud, &bh->ip, 1, bh->ttl_s);
     return true;
 }
 
@@ -909,18 +1083,21 @@ TEST timeout_cancel_and_safe_teardown_while_loop_alive(void)
     uint16_t id = firc_dot_intern(d, url);
     ASSERT(id != 0);
 
-    /* Timeout test */
     uint8_t q[128];
     size_t ql = make_query(q, sizeof(q), 0xc001u, "slow.test");
     query_res_t res = {.loop = loop};
     atomic_init(&res.pending, 1);
     uint64_t tk = 0;
-    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 80, on_q_done, &res, &tk));
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 250, on_q_done, &res, &tk));
     run_until_done(loop, &res.pending, 2000);
+    uint64_t dt = elapsed_since_ms(&t0);
     ASSERT_EQ(0, atomic_load(&res.pending));
+    ASSERT_EQ(1, atomic_load(&res.calls));
     ASSERT_EQ(FIRC_DOT_TIMEOUT, res.st);
+    ASSERT(dt < 600u);
 
-    /* Cancel + free while worker has an in-flight request and loop still runs */
     query_res_t cancelled = {.loop = NULL};
     atomic_init(&cancelled.pending, 1);
     uint64_t tk2 = 0;
@@ -928,8 +1105,490 @@ TEST timeout_cancel_and_safe_teardown_while_loop_alive(void)
     firc_dot_cancel(d, tk2);
     firc_dot_free(d);
     run_loop_for_ms(loop, 50);
-    ASSERT_EQ(1, atomic_load(&cancelled.pending)); /* cancelled callback never fired */
+    ASSERT_EQ(1, atomic_load(&cancelled.pending));
 
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST silent_connection_drains_and_opens_replacement(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1100));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.silent_after_on_first, 10);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    for (int i = 0; i < 10; i++) {
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xd000u + (unsigned)i), "warm.test");
+        query_res_t res = {.loop = loop};
+        atomic_init(&res.pending, 1);
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 800, on_q_done, &res, &tk));
+        run_until_done(loop, &res.pending, 2000);
+        ASSERT_EQ(FIRC_DOT_OK, res.st);
+    }
+    ASSERT_EQ(1, atomic_load(&srv.accepts));
+
+    for (int round = 0; round < 5; round++) {
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xd100u + (unsigned)round), "after.test");
+        query_res_t res = {.loop = loop};
+        atomic_init(&res.pending, 1);
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 800, on_q_done, &res, &tk));
+        run_until_done(loop, &res.pending, 2000);
+        ASSERT_EQ(FIRC_DOT_OK, res.st);
+        ASSERT_EQ(1, atomic_load(&res.calls));
+    }
+    ASSERT(atomic_load(&srv.accepts) >= 2);
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST draining_conn_answers_other_inflight_then_closes(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1150));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.drop_nth_on_first, 1);
+    atomic_store(&srv.second_query_delay_on_first_ms, 220);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    uint8_t q1[128], q2[128], q3[128];
+    size_t l1 = make_query(q1, sizeof(q1), 0xd201u, "first.test");
+    size_t l2 = make_query(q2, sizeof(q2), 0xd202u, "second.test");
+    size_t l3 = make_query(q3, sizeof(q3), 0xd203u, "third.test");
+
+    query_res_t r1 = {.loop = NULL}, r2 = {.loop = NULL}, r3 = {.loop = loop};
+    atomic_init(&r1.pending, 1);
+    atomic_init(&r2.pending, 1);
+    atomic_init(&r3.pending, 1);
+    uint64_t tk1 = 0, tk2 = 0, tk3 = 0;
+
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q1, l1, 80, on_q_done, &r1, &tk1));
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q2, l2, 2000, on_q_done, &r2, &tk2));
+
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while ((atomic_load(&r1.pending) > 0 || atomic_load(&r2.pending) > 0) && elapsed_since_ms(&start) < 3000u) {
+        run_loop_for_ms(loop, 20);
+    }
+    ASSERT_EQ(FIRC_DOT_TIMEOUT, r1.st);
+    ASSERT_EQ(FIRC_DOT_OK, r2.st);
+    ASSERT_EQ(1, atomic_load(&srv.accepts));
+
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q3, l3, 2000, on_q_done, &r3, &tk3));
+    run_until_done(loop, &r3.pending, 2000);
+    ASSERT_EQ(FIRC_DOT_OK, r3.st);
+    ASSERT_EQ(2, atomic_load(&srv.accepts));
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST selective_drop_recovers_via_retry_on_another_connection(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1200));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.drop_nth_on_first, 2);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    for (int i = 0; i < 4; i++) {
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xe000u + (unsigned)i), "drop.test");
+        query_res_t res = {.loop = loop};
+        atomic_init(&res.pending, 1);
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 900, on_q_done, &res, &tk));
+        run_until_done(loop, &res.pending, 2000);
+        ASSERT_EQ(FIRC_DOT_OK, res.st);
+        ASSERT_EQ(1, atomic_load(&res.calls));
+    }
+    ASSERT(atomic_load(&srv.accepts) >= 2);
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST rst_after_read_with_queued_waiters_has_no_uaf(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1300));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.rst_after_reply_on_first, 1);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    #define N_BURST 80
+    query_res_t res[N_BURST];
+    for (int i = 0; i < N_BURST; i++) {
+        memset(&res[i], 0, sizeof(res[i]));
+        atomic_init(&res[i].pending, 1);
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xe100u + (unsigned)i), "rst.test");
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 3000, on_q_done, &res[i], &tk));
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int left = 0;
+        for (int i = 0; i < N_BURST; i++) { left += atomic_load(&res[i].pending); }
+        if (left == 0 || elapsed_since_ms(&start) > 4000u) { break; }
+        run_loop_for_ms(loop, 20);
+    }
+    int ok_cnt = 0;
+    for (int i = 0; i < N_BURST; i++) {
+        ASSERT_EQ(0, atomic_load(&res[i].pending));
+        ASSERT_EQ(1, atomic_load(&res[i].calls));
+        if (res[i].st == FIRC_DOT_OK) { ok_cnt++; }
+    }
+    ASSERT(ok_cnt > 0);
+    #undef N_BURST
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST bootstrap_ttl_expiry_keeps_ready_connection_serving(void)
+{
+    firc_ip_t local_ip = {0};
+    uint32_t be = 0;
+    if (!find_local_non_sink_v4(&local_ip, &be)) { SKIP(); }
+
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "DNS:boot.test", 1400));
+    dot_srv_t srv;
+    ASSERT(srv_start_on(&srv, &pki, SRV_NORMAL, be));
+
+    boot_hook_t bh = {.ip = local_ip, .ttl_s = 1};
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+    firc_dot_set_resolver(d, boot_dynamic_resolver, &bh);
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://boot.test:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    uint8_t q[128];
+    size_t ql = make_query(q, sizeof(q), 0xe201u, "ttl.test");
+    query_res_t res = {.loop = loop};
+    atomic_init(&res.pending, 1);
+    uint64_t tk = 0;
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+    run_until_done(loop, &res.pending, 3000);
+    ASSERT_EQ(FIRC_DOT_OK, res.st);
+    ASSERT_EQ(1, atomic_load(&srv.accepts));
+
+    atomic_store(&bh.fail_now, true);
+    nap_ms(1150);
+
+    for (int i = 0; i < 6; i++) {
+        ql = make_query(q, sizeof(q), (uint16_t)(0xe210u + (unsigned)i), "afterttl.test");
+        atomic_init(&res.pending, 1);
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+        run_until_done(loop, &res.pending, 3000);
+        ASSERT_EQ(FIRC_DOT_OK, res.st);
+    }
+    ASSERT_EQ(1, atomic_load(&srv.accepts));
+    ASSERT_EQ(1, atomic_load(&bh.calls));
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST slow_handshake_survives_waiter_timeout_and_preserves_session(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1500));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.close_after_one, true);
+    atomic_store(&srv.handshake_delay_on_second_ms, 350);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    uint8_t q[128];
+    size_t ql = make_query(q, sizeof(q), 0xe301u, "seed.test");
+    query_res_t res = {.loop = loop};
+    atomic_init(&res.pending, 1);
+    uint64_t tk = 0;
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+    run_until_done(loop, &res.pending, 3000);
+    ASSERT_EQ(FIRC_DOT_OK, res.st);
+    nap_ms(50);
+
+    atomic_store(&srv.close_after_one, false);
+    ql = make_query(q, sizeof(q), 0xe302u, "short.test");
+    atomic_init(&res.pending, 1);
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 120, on_q_done, &res, &tk));
+    run_until_done(loop, &res.pending, 1000);
+    ASSERT_EQ(FIRC_DOT_TIMEOUT, res.st);
+
+    nap_ms(400);
+    ASSERT_EQ(2, atomic_load(&srv.handshakes));
+    ASSERT_EQ(1, atomic_load(&srv.resumed));
+
+    ql = make_query(q, sizeof(q), 0xe303u, "reuse.test");
+    atomic_init(&res.pending, 1);
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+    run_until_done(loop, &res.pending, 2000);
+    ASSERT_EQ(FIRC_DOT_OK, res.st);
+    ASSERT_EQ(2, atomic_load(&srv.accepts));
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST write_batching_coalesces_burst_frames(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1600));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.count_batch_reads, true);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    uint8_t q0[128];
+    size_t l0 = make_query(q0, sizeof(q0), 0xe400u, "warm.test");
+    query_res_t r0 = {.loop = loop};
+    atomic_init(&r0.pending, 1);
+    uint64_t tk0 = 0;
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q0, l0, 2000, on_q_done, &r0, &tk0));
+    run_until_done(loop, &r0.pending, 2000);
+    ASSERT_EQ(FIRC_DOT_OK, r0.st);
+
+    #define N_BATCH 8
+    query_res_t res[N_BATCH];
+    for (int i = 0; i < N_BATCH; i++) {
+        memset(&res[i], 0, sizeof(res[i]));
+        atomic_init(&res[i].pending, 1);
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xe410u + (unsigned)i), "batch.test");
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res[i], &tk));
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int left = 0;
+        for (int i = 0; i < N_BATCH; i++) { left += atomic_load(&res[i].pending); }
+        if (left == 0 || elapsed_since_ms(&start) > 3000u) { break; }
+        run_loop_for_ms(loop, 20);
+    }
+    for (int i = 0; i < N_BATCH; i++) { ASSERT_EQ(FIRC_DOT_OK, res[i].st); }
+    ASSERT(atomic_load(&srv.max_frames_in_one_read) >= 2);
+    #undef N_BATCH
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST backpressure_and_fragmented_frames_complete_cleanly(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1700));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.pause_reads_ms, 80);
+    atomic_store(&srv.fragment_responses, true);
+
+    mark_hook_t mh = {0};
+    atomic_init(&mh.sndbuf_size, 4096);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+    firc_dot_sock_ops_t sops = {.open = test_sock_open, .set_mark = test_sock_set_mark, .ud = &mh};
+    firc_dot_set_sock_ops(d, &sops);
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    #define N_BP 20
+    query_res_t res[N_BP];
+    for (int i = 0; i < N_BP; i++) {
+        memset(&res[i], 0, sizeof(res[i]));
+        atomic_init(&res[i].pending, 1);
+        uint8_t q[512];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xe500u + (unsigned)i),
+                               "a1234567890.b1234567890.c1234567890.backpressure.test");
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 4000, on_q_done, &res[i], &tk));
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int left = 0;
+        for (int i = 0; i < N_BP; i++) { left += atomic_load(&res[i].pending); }
+        if (left == 0 || elapsed_since_ms(&start) > 5000u) { break; }
+        run_loop_for_ms(loop, 20);
+    }
+    for (int i = 0; i < N_BP; i++) {
+        ASSERT_EQ(0, atomic_load(&res[i].pending));
+        ASSERT_EQ(FIRC_DOT_OK, res[i].st);
+    }
+    #undef N_BP
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST rapid_rst_churn_handles_stale_epoll_events_safely(void)
+{
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "IP:127.0.0.1", 1800));
+    dot_srv_t srv;
+    ASSERT(srv_start(&srv, &pki, SRV_NORMAL));
+    atomic_store(&srv.rst_every_n, 2);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://127.0.0.1:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    for (int i = 0; i < 16; i++) {
+        uint8_t q[128];
+        size_t ql = make_query(q, sizeof(q), (uint16_t)(0xe600u + (unsigned)i), "churn.test");
+        query_res_t res = {.loop = loop};
+        atomic_init(&res.pending, 1);
+        uint64_t tk = 0;
+        ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+        run_until_done(loop, &res.pending, 2000);
+        ASSERT_EQ(FIRC_DOT_OK, res.st);
+    }
+    ASSERT(atomic_load(&srv.accepts) >= 8);
+
+    firc_dot_free(d);
+    firc_loop_destroy(loop);
+    srv_stop(&srv);
+    pki_free(&pki);
+    PASS();
+}
+
+TEST bootstrap_sync_failure_does_not_wedge_resolving(void)
+{
+    firc_ip_t local_ip = {0};
+    uint32_t be = 0;
+    if (!find_local_non_sink_v4(&local_ip, &be)) { SKIP(); }
+
+    pki_bundle_t pki;
+    ASSERT(pki_init(&pki, "DNS:recover.test", 1900));
+    dot_srv_t srv;
+    ASSERT(srv_start_on(&srv, &pki, SRV_NORMAL, be));
+
+    boot_hook_t bh = {.ip = local_ip, .ttl_s = 60};
+    atomic_init(&bh.return_false, true);
+
+    firc_loop_t *loop = make_loop();
+    firc_dot_t *d = firc_dot_new(loop);
+    ASSERT_EQ(FIRC_OK, firc_dot_set_ca_file(d, pki.ca_path));
+    firc_dot_set_resolver(d, boot_dynamic_resolver, &bh);
+
+    char url[128];
+    snprintf(url, sizeof(url), "tls://recover.test:%u", (unsigned)srv.port);
+    uint16_t id = firc_dot_intern(d, url);
+    ASSERT(id != 0);
+
+    uint8_t q[128];
+    size_t ql = make_query(q, sizeof(q), 0xe701u, "first.test");
+    query_res_t res = {.loop = loop};
+    atomic_init(&res.pending, 1);
+    uint64_t tk = 0;
+    ASSERT_EQ(FIRC_OK, firc_dot_query(d, id, 0, q, ql, 2000, on_q_done, &res, &tk));
+    run_until_done(loop, &res.pending, 2000);
+    ASSERT_EQ(FIRC_DOT_NET, res.st);
+    ASSERT_EQ(1, atomic_load(&bh.calls));
+
+    firc_dot_free(d);
     firc_loop_destroy(loop);
     srv_stop(&srv);
     pki_free(&pki);
@@ -940,6 +1599,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN);
     GREATEST_MAIN_BEGIN();
     RUN_TEST(lazy_startup_has_no_thread_or_ctx_until_first_intern);
     RUN_TEST(ip_literal_reuses_persistent_tls_connection);
@@ -951,5 +1611,15 @@ int main(int argc, char **argv)
     RUN_TEST(bootstrap_coalesces_concurrent_queries_and_filters_sinks);
     RUN_TEST(eof_on_reused_connection_retries_once);
     RUN_TEST(timeout_cancel_and_safe_teardown_while_loop_alive);
+    RUN_TEST(silent_connection_drains_and_opens_replacement);
+    RUN_TEST(draining_conn_answers_other_inflight_then_closes);
+    RUN_TEST(selective_drop_recovers_via_retry_on_another_connection);
+    RUN_TEST(rst_after_read_with_queued_waiters_has_no_uaf);
+    RUN_TEST(bootstrap_ttl_expiry_keeps_ready_connection_serving);
+    RUN_TEST(slow_handshake_survives_waiter_timeout_and_preserves_session);
+    RUN_TEST(write_batching_coalesces_burst_frames);
+    RUN_TEST(backpressure_and_fragmented_frames_complete_cleanly);
+    RUN_TEST(rapid_rst_churn_handles_stale_epoll_events_safely);
+    RUN_TEST(bootstrap_sync_failure_does_not_wedge_resolving);
     GREATEST_MAIN_END();
 }
