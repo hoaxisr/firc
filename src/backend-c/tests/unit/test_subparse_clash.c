@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/match.h"
 #include "firc/subparse.h"
 
 typedef struct got {
@@ -97,13 +98,82 @@ TEST a_policy_label_is_ignored_and_a_bad_tail_drops_the_line(void) {
 TEST a_rule_firc_does_not_map_is_dropped_whole(void) {
     got_t g = parse("GEOIP,CN\n"
                     "PROCESS-NAME,curl\n"
-                    "DOMAIN-WILDCARD,*.example.com\n"
                     "DST-PORT,443\n"
                     "MATCH,DIRECT\n"
                     "AND,((DOMAIN,a.com),(NETWORK,UDP))\n");
     ASSERT_EQ(FIRC_OK, g.err);
     ASSERT_EQ_FMT((size_t)0, g.rs.n, "%zu");
-    ASSERT_EQ_FMT((size_t)6, g.st.dropped, "%zu");
+    ASSERT_EQ_FMT((size_t)5, g.st.dropped, "%zu");
+    firc_sub_rules_free(&g.rs);
+    PASS();
+}
+
+TEST a_domain_wildcard_is_kept_as_a_wildcard(void) {
+    got_t g = parse("DOMAIN-WILDCARD,*.Example.COM,PROXY\n"
+                    "DOMAIN-WILDCARD,cdn?.example\n");
+    ASSERT_EQ(FIRC_OK, g.err);
+    ASSERT_EQ_FMT((size_t)2, g.rs.n, "%zu");
+    ASSERT_STR_EQ("wildcard *.example.com", row(&g, 0));
+    ASSERT_STR_EQ("wildcard cdn?.example", row(&g, 1));
+    ASSERT_EQ_FMT((size_t)0, g.st.dropped, "%zu");
+    firc_sub_rules_free(&g.rs);
+    PASS();
+}
+
+TEST a_domain_wildcard_is_not_wrapped_like_a_keyword(void) {
+    got_t g = parse("DOMAIN-WILDCARD,ads.example\n");
+    ASSERT_EQ(FIRC_OK, g.err);
+    ASSERT_EQ_FMT((size_t)1, g.rs.n, "%zu");
+    ASSERT_STR_EQ("wildcard ads.example", row(&g, 0));
+    ASSERT_EQ_FMT((size_t)0, g.st.dropped, "%zu");
+    firc_sub_rules_free(&g.rs);
+    PASS();
+}
+
+TEST an_unusable_domain_wildcard_is_dropped(void) {
+    got_t g = parse("DOMAIN-WILDCARD,.example.com\n"
+                    "DOMAIN-WILDCARD,a/b\n");
+    ASSERT_EQ(FIRC_OK, g.err);
+    ASSERT_EQ_FMT((size_t)0, g.rs.n, "%zu");
+    ASSERT_EQ_FMT((size_t)2, g.st.dropped, "%zu");
+    firc_sub_rules_free(&g.rs);
+    PASS();
+}
+
+TEST a_keyword_is_still_wrapped(void) {
+    got_t g = parse("DOMAIN-KEYWORD,tube\n");
+    ASSERT_EQ(FIRC_OK, g.err);
+    ASSERT_EQ_FMT((size_t)1, g.rs.n, "%zu");
+    ASSERT_STR_EQ("wildcard *tube*", row(&g, 0));
+    ASSERT_EQ_FMT((size_t)0, g.st.dropped, "%zu");
+    firc_sub_rules_free(&g.rs);
+    PASS();
+}
+
+TEST a_parsed_domain_wildcard_matches_like_mihomo(void) {
+    got_t g = parse("DOMAIN-WILDCARD,*.google.com,PROXY\n"
+                    "DOMAIN-WILDCARD,ab?.edf.hjg\n"
+                    "DOMAIN-WILDCARD,abc*hjg\n");
+    ASSERT_EQ(FIRC_OK, g.err);
+    ASSERT_EQ_FMT((size_t)3, g.rs.n, "%zu");
+
+    firc_matcher_t *m = firc_matcher_new();
+    ASSERT(m != NULL);
+    for (size_t i = 0; i < g.rs.n; i++) {
+        ASSERT_EQ(FIRC_OK, firc_matcher_add(m, firc_sub_rules_type(&g.rs, i),
+                                            firc_sub_rules_text(&g.rs, i)));
+    }
+    ASSERT(firc_matcher_match(m, "www.google.com"));
+    ASSERT(firc_matcher_match(m, "a.b.google.com"));
+    ASSERT_FALSE(firc_matcher_match(m, "google.com"));
+    ASSERT(firc_matcher_match(m, "abc.edf.hjg"));
+    ASSERT(firc_matcher_match(m, "ab1.edf.hjg"));
+    ASSERT_FALSE(firc_matcher_match(m, "ab.edf.hjg"));
+    ASSERT_FALSE(firc_matcher_match(m, "ab12.edf.hjg"));
+    ASSERT(firc_matcher_match(m, "abc.mid.hjg"));
+    ASSERT_FALSE(firc_matcher_match(m, "abc.mid.hjq"));
+
+    firc_matcher_free(m);
     firc_sub_rules_free(&g.rs);
     PASS();
 }
@@ -169,6 +239,11 @@ int main(int argc, char **argv) {
     RUN_TEST(a_regex_line_keeps_its_commas);
     RUN_TEST(a_policy_label_is_ignored_and_a_bad_tail_drops_the_line);
     RUN_TEST(a_rule_firc_does_not_map_is_dropped_whole);
+    RUN_TEST(a_domain_wildcard_is_kept_as_a_wildcard);
+    RUN_TEST(a_domain_wildcard_is_not_wrapped_like_a_keyword);
+    RUN_TEST(an_unusable_domain_wildcard_is_dropped);
+    RUN_TEST(a_keyword_is_still_wrapped);
+    RUN_TEST(a_parsed_domain_wildcard_matches_like_mihomo);
     RUN_TEST(plus_dot_and_dot_are_namespaces);
     RUN_TEST(untyped_lines_beside_typed_ones_read_as_before);
     RUN_TEST(a_bom_does_not_hide_the_first_typed_line);
