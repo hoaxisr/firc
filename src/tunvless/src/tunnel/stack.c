@@ -4615,7 +4615,8 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (wait_ms > 10) wait_ms = 10;
     }
     if (L->close_waiting && L->efd < 0 && wait_ms > 20) wait_ms = 20;
-    if (forced) wait_ms = 0;
+    int tun_pending = tun->fd >= 0 && tun->rx_gso && (tun->single || tun->seg_i < tun->seg_n);
+    if (forced || tun_pending) wait_ms = 0;
 
     /* Up to two more events per turn than connections: TUN and the wakeup are descriptors
      * too. A smaller limit would not lose an event (level-triggered epoll reports it again)
@@ -4655,7 +4656,7 @@ static int loop_turn(struct loop *L, int max_ms) {
      * servers: client ACKs open the window, and handled earlier they let us take the
      * server's next portion in this same turn. The wakeup counter is just drained: the event
      * has done its job by waking epoll_wait. */
-    int tun_ready = 0, lst = 0, ctl = 0, stop = 0, ibw = 0, wake = 0;
+    int tun_ready = tun_pending, lst = 0, ctl = 0, stop = 0, ibw = 0, wake = 0;
     if (L->lst_off && !L->lst_paused) {
         lst_arm(L);
         lst = 1;

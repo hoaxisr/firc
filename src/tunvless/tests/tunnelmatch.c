@@ -14648,6 +14648,40 @@ static void kind_part(void) {
     g_pproto = &f_proto;
 }
 
+static void t_gso_tail_without_fd_readiness(void) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sp) != 0) {
+        check(0, "GSO tail: create fake device");
+        return;
+    }
+    struct tun_dev tun = { .fd = sp[0], .gso = 1, .rx_gso = 1 };
+    struct tun_dev writer = { .fd = sp[1], .gso = 1 };
+    static struct loop loop;
+    unsigned char header[TUN_HDR_LEN], payload[(TUN_DRAIN_MAX + 1) * 64] = {0};
+
+    if (loop_open(&loop, &tun, 0) != 0) {
+        check(0, "GSO tail: open loop");
+        goto close_pair;
+    }
+    tcp_hdr_build(header, htonl(0xc0000201), htonl(0xc6336407), 5000, 443,
+                  1, 0, 0, sizeof payload, 65535, 1);
+    check(tun_write_data(&writer, header, payload, sizeof payload, 64) == 0,
+          "GSO tail: inject one aggregate");
+    check(loop_turn(&loop, 0) == 0 && loop.tun.seg_i == TUN_DRAIN_MAX,
+          "GSO tail: first turn respects the packet budget");
+    struct pollfd device = { .fd = sp[0], .events = POLLIN };
+    check(poll(&device, 1, 0) == 0, "GSO tail: kernel descriptor is already empty");
+    check(loop_turn(&loop, 0) == 0 && loop.tun.seg_i == loop.tun.seg_n,
+          "GSO tail: next turn processes the last segment without new traffic");
+
+    free(loop.tun.rx);
+    loop_close(&loop);
+    g_tun_backlog = 0;
+close_pair:
+    close(sp[0]);
+    close(sp[1]);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);       /* a crash or a hang keeps the checks printed so far */
     int sp[2];
@@ -14675,6 +14709,7 @@ int main(int argc, char **argv) {
         return g_fail;
     }
 
+    t_gso_tail_without_fd_readiness();
     t_no_connectors();
     t_v4_and_v6_keys_differ();
     t_sendagain_window();
