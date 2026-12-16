@@ -31,6 +31,7 @@
 #define FIRC_DOT_WORKER_STACK ((size_t)256u * 1024u)
 #define FIRC_DOT_MAX_INFLIGHT 64u
 #define FIRC_DOT_MAX_CONNS 4u
+#define FIRC_DOT_MAX_TOTAL_CONNS 8u
 #define FIRC_DOT_SPREAD_INFLIGHT 4u
 #define FIRC_DOT_CONNECT_TIMEOUT_MS 10000u
 #define FIRC_DOT_IDLE_MS 60000u
@@ -83,6 +84,7 @@ typedef struct dot_cmd {
     uint8_t *q;
     size_t q_len;
     char host[FIRC_RESOLVER_URL_MAX + 1];
+    uint64_t boot_gen;
     firc_ip_t boot_ips[FIRC_DOT_BOOT_MAX_IPS];
     size_t boot_n;
     uint32_t boot_ttl_s;
@@ -166,6 +168,7 @@ typedef struct dot_boot_entry {
     char host[FIRC_RESOLVER_URL_MAX + 1];
     bool resolving;
     bool valid;
+    uint64_t boot_gen;
     firc_ip_t ips[FIRC_DOT_BOOT_MAX_IPS];
     size_t n_ips;
     uint64_t expires_ms;
@@ -235,6 +238,7 @@ typedef struct dot_delivery {
 
 typedef struct dot_boot_post {
     dot_token_t *tok;
+    uint64_t boot_gen;
     char host[FIRC_RESOLVER_URL_MAX + 1];
 } dot_boot_post_t;
 
@@ -350,12 +354,13 @@ static void worker_deliver(firc_dot_t *d, uint64_t ticket, const uint8_t *resp, 
     }
 }
 
-static void post_boot_empty(firc_dot_t *d, const char *host)
+static void post_boot_empty(firc_dot_t *d, const char *host, uint64_t boot_gen)
 {
     if (d == NULL || !d->started) { return; }
     dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
     if (cmd == NULL) { return; }
     cmd->kind = DOT_CMD_BOOT_DONE;
+    cmd->boot_gen = boot_gen;
     snprintf(cmd->host, sizeof(cmd->host), "%s", host);
     dot_enqueue_cmd(d, cmd);
 }
@@ -368,6 +373,7 @@ static void on_bootstrap_resolved(void *ud, const firc_ip_t *ips, size_t n_ips, 
         dot_cmd_t *cmd = calloc(1, sizeof(*cmd));
         if (cmd != NULL) {
             cmd->kind = DOT_CMD_BOOT_DONE;
+            cmd->boot_gen = ctx->boot_gen;
             snprintf(cmd->host, sizeof(cmd->host), "%s", ctx->host);
             size_t take = n_ips < FIRC_DOT_BOOT_MAX_IPS ? n_ips : FIRC_DOT_BOOT_MAX_IPS;
             size_t valid = 0;
@@ -393,7 +399,7 @@ static void dot_boot_req_cb(firc_loop_t *loop, void *ud)
     if (d != NULL && d->resolve_fn != NULL && d->resolve_fn(d->resolve_ud, bp->host, on_bootstrap_resolved, bp)) {
         return;
     }
-    post_boot_empty(d, bp->host);
+    post_boot_empty(d, bp->host, bp->boot_gen);
     token_release(bp->tok);
     free(bp);
 }
@@ -402,7 +408,7 @@ static void dot_boot_req_drop(void *ud)
 {
     dot_boot_post_t *bp = ud;
     firc_dot_t *d = atomic_load_explicit(&bp->tok->d, memory_order_acquire);
-    post_boot_empty(d, bp->host);
+    post_boot_empty(d, bp->host, bp->boot_gen);
     token_release(bp->tok);
     free(bp);
 }
@@ -427,8 +433,10 @@ static bool worker_request_bootstrap(firc_dot_t *d, dot_boot_entry_t *b)
         boot_mark_failed(b, now);
         return false;
     }
+    if (++b->boot_gen == 0) { b->boot_gen = 1; }
     token_retain(d->token);
     bp->tok = d->token;
+    bp->boot_gen = b->boot_gen;
     snprintf(bp->host, sizeof(bp->host), "%s", b->host);
     b->resolving = true;
     b->resolve_started_ms = now;
@@ -447,9 +455,11 @@ static void dot_req_free_one(dot_req_t *r)
     free(r);
 }
 
-static void worker_fail_req(firc_dot_t *d, dot_req_t *r, firc_dot_status_t st)
+static bool pool_has_other_ticket(const dot_pool_t *pool, const dot_conn_t *skip_conn, uint64_t ticket);
+
+static void worker_fail_req(firc_dot_t *d, dot_pool_t *pool, dot_req_t *r, firc_dot_status_t st)
 {
-    if (!r->cancelled) { worker_deliver(d, r->ticket, NULL, 0, st); }
+    if (!r->cancelled && !pool_has_other_ticket(pool, NULL, r->ticket)) { worker_deliver(d, r->ticket, NULL, 0, st); }
     dot_req_free_one(r);
 }
 
@@ -524,9 +534,13 @@ static void conn_epoll_update(firc_dot_t *d, dot_conn_t *c)
         ev = EPOLLIN;
         if (c->want_write) { ev |= EPOLLOUT; }
     } else {
-        ev = EPOLLIN;
-        if ((c->tx_len > c->tx_off && !c->want_read_for_write) || c->want_write || c->want_write_for_read) {
-            ev |= EPOLLOUT;
+        if (c->want_read_for_write) {
+            ev = EPOLLIN;
+        } else if (c->want_write_for_read) {
+            ev = EPOLLOUT;
+        } else {
+            ev = EPOLLIN;
+            if (c->tx_len > c->tx_off || c->want_write) { ev |= EPOLLOUT; }
         }
     }
     if (ev == c->epoll_events) { return; }
@@ -941,9 +955,27 @@ static dot_conn_t *pool_pick_ready_conn(dot_pool_t *pool, uint64_t avoid_conn_id
     return best;
 }
 
+static void pool_evict_draining_if_needed(firc_dot_t *d, dot_pool_t *pool)
+{
+    while (pool->n_conns >= FIRC_DOT_MAX_TOTAL_CONNS) {
+        dot_conn_t *victim = NULL;
+        for (dot_conn_t *c = pool->conns; c != NULL; c = c->next) {
+            if (c->closing || !c->draining) { continue; }
+            if (victim == NULL || c->n_inflight < victim->n_inflight ||
+                (c->n_inflight == victim->n_inflight && c->id < victim->id)) {
+                victim = c;
+            }
+        }
+        if (victim == NULL) { break; }
+        conn_close(d, victim, FIRC_DOT_NET, false);
+    }
+}
+
 static bool pool_open_conn(firc_dot_t *d, dot_pool_t *pool, size_t addr_idx, firc_dot_status_t *out_err)
 {
     *out_err = FIRC_DOT_NET;
+    pool_evict_draining_if_needed(d, pool);
+    if (pool->n_conns >= FIRC_DOT_MAX_TOTAL_CONNS) { return false; }
     firc_ip_t ips[FIRC_DOT_BOOT_MAX_IPS];
     bool resolving = false;
     size_t n_ips = pool_target_addrs(d, pool, ips, FIRC_DOT_BOOT_MAX_IPS, &resolving);
@@ -1046,7 +1078,7 @@ static void pool_dispatch(firc_dot_t *d, dot_pool_t *pool)
                 *rp = r->next;
                 r->next = NULL;
                 if (!conn_enqueue_req(c, r)) {
-                    worker_fail_req(d, r, FIRC_DOT_NET);
+                    worker_fail_req(d, pool, r, FIRC_DOT_NET);
                     continue;
                 }
                 c->tx_dirty = true;
@@ -1062,7 +1094,7 @@ static void pool_dispatch(firc_dot_t *d, dot_pool_t *pool)
             dot_conn_t *next_c = c->next;
             if (!c->closing && c->tx_dirty) {
                 c->tx_dirty = false;
-                if (!c->want_write && !c->want_read_for_write) {
+                if (!c->want_write && !c->want_read_for_write && !c->want_write_for_read) {
                     conn_flush_tx(d, c);
                     if (c->closing) { any_closed = true; }
                 } else {
@@ -1281,6 +1313,13 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
     }
 
     dot_pool_t *pool = c->pool;
+    if (c->want_write_for_read) {
+        if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0) {
+            conn_read_rx(d, c);
+            if (c->closing) { return; }
+        }
+        if (c->want_write_for_read) { return; }
+    }
     bool try_tx = ((events & EPOLLOUT) != 0 && !c->want_read_for_write && (c->tx_len > c->tx_off || c->want_write)) ||
                   ((events & EPOLLIN) != 0 && c->want_read_for_write);
     if (try_tx) {
@@ -1290,7 +1329,7 @@ static void conn_on_event(firc_dot_t *d, dot_conn_t *c, uint32_t events)
             return;
         }
     }
-    if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0 || ((events & EPOLLOUT) != 0 && c->want_write_for_read)) {
+    if (!c->want_read_for_write && (events & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0) {
         conn_read_rx(d, c);
     }
 }
@@ -1348,16 +1387,15 @@ static void worker_process_cmds(firc_dot_t *d)
             worker_cancel_ticket(d, cmd->ticket);
             break;
         case DOT_CMD_BOOT_DONE: {
-            dot_boot_entry_t *b = worker_get_boot(d, cmd->host, true);
-            if (b != NULL) {
-                b->resolving = false;
-                b->valid = true;
-                b->n_ips = cmd->boot_n;
-                for (size_t i = 0; i < cmd->boot_n; i++) { b->ips[i] = cmd->boot_ips[i]; }
-                uint32_t ttl_s = cmd->boot_n > 0 ? (cmd->boot_ttl_s > 0 ? cmd->boot_ttl_s : FIRC_DOT_BOOT_DEFAULT_TTL_S)
-                                                 : FIRC_DOT_BOOT_FAIL_TTL_S;
-                b->expires_ms = dot_now_ms() + (uint64_t)ttl_s * 1000u;
-            }
+            dot_boot_entry_t *b = worker_get_boot(d, cmd->host, false);
+            if (b == NULL || b->boot_gen != cmd->boot_gen) { break; }
+            b->resolving = false;
+            b->valid = true;
+            b->n_ips = cmd->boot_n;
+            for (size_t i = 0; i < cmd->boot_n; i++) { b->ips[i] = cmd->boot_ips[i]; }
+            uint32_t ttl_s = cmd->boot_n > 0 ? (cmd->boot_ttl_s > 0 ? cmd->boot_ttl_s : FIRC_DOT_BOOT_DEFAULT_TTL_S)
+                                             : FIRC_DOT_BOOT_FAIL_TTL_S;
+            b->expires_ms = dot_now_ms() + (uint64_t)ttl_s * 1000u;
             for (dot_pool_t *p = d->pools; p != NULL; p = p->next) {
                 if (p->spec.literal_ip.len == 0 && strcasecmp(p->spec.host, cmd->host) == 0) {
                     p->needs_dispatch = true;
@@ -1446,11 +1484,11 @@ static int worker_sweep_and_timeout(firc_dot_t *d)
                 dot_inflight_t *sl = &c->slots[i];
                 if (!sl->active) { continue; }
                 if (now >= sl->deadline_ms) {
-                    if (!sl->cancelled) {
-                        c->draining = true;
-                        if (!sl->delivered && !pool_has_other_ticket(p, c, sl->ticket)) {
-                            worker_deliver(d, sl->ticket, NULL, 0, FIRC_DOT_TIMEOUT);
-                        }
+                    bool became_draining = !c->draining;
+                    c->draining = true;
+                    if (became_draining && p->wait_head != NULL) { p->needs_dispatch = true; }
+                    if (!sl->cancelled && !sl->delivered && !pool_has_other_ticket(p, c, sl->ticket)) {
+                        worker_deliver(d, sl->ticket, NULL, 0, FIRC_DOT_TIMEOUT);
                     }
                     free(sl->q);
                     sl->q = NULL;
