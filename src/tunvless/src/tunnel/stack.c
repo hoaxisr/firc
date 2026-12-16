@@ -2765,7 +2765,9 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
             c->ack_due = 1;
             return;
         }
-        if (advance >= 0 && (int32_t)(k.seq - c->client_seq) >= 0) {
+        uint32_t seg_end = k.seq + (uint32_t)data_n + ((k.tcp_flags & TCP_FIN) ? 1u : 0u);
+        if (advance >= 0 && ((int32_t)(k.seq - c->client_seq) >= 0 ||
+                             (int32_t)(seg_end - c->client_seq) > 0)) {
             if (!c->estab_ns) c->estab_ns = g_now_ns ? g_now_ns : 1;
             if (advance > 0) {
                 c->client_ack += rtx_drop(&c->rtx, (uint32_t)advance);

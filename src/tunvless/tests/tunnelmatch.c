@@ -2078,6 +2078,42 @@ static void t_small_window_ack_bounds(void) {
     dev_drain(NULL);
 }
 
+static struct conn *staged_behind_zero_window(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) return NULL;
+    cli_send(1001, 1002, TCP_ACK, 8, NULL, 0);
+    c->our_seq = c->client_ack = UINT32_MAX - 3;
+    const unsigned char bytes[16] = { 0 };
+    emit_to_client(c, &g_tun, bytes, sizeof bytes);
+    cli_send(1001, 4, TCP_ACK, 0, NULL, 0);
+    dev_drain(NULL);
+    return c->client_win == 0 && c->our_seq == 4 && c->rtx.len == 8 ? c : NULL;
+}
+
+static void t_small_window_overlap_opens(void) {
+    const unsigned char up[2] = { 'a', 'b' };
+    struct conn *c = staged_behind_zero_window();
+    check(c != NULL, "small window overlap: staged tail fixture");
+    if (!c) return;
+    cli_send(1000, 4, TCP_ACK, 8, up, 1);
+    check(c->client_win == 0 && c->our_seq == 4,
+          "small window overlap: a segment ending at the next byte stays old");
+    cli_send(1000, 4, TCP_ACK, 8, up, sizeof up);
+    check(c->client_win == 8 && c->our_seq == 12 && c->client_seq == 1002,
+          "small window overlap: a segment overlapping the next byte opens the window");
+    conn_drop(c);
+    dev_drain(NULL);
+
+    c = staged_behind_zero_window();
+    check(c != NULL, "small window overlap: staged tail fixture again");
+    if (!c) return;
+    cli_send(1000, 4, TCP_ACK | TCP_FIN, 8, up, 1);
+    check(c->client_win == 8 && c->our_seq == 12 && c->client_fin,
+          "small window overlap: an old byte with a new FIN opens the window");
+    conn_drop(c);
+    dev_drain(NULL);
+}
+
 static void t_window_scale(void) {
     uint32_t keep_wnd = g_rcv_wnd;
     uint8_t keep_shift = g_rcv_shift;
@@ -14820,6 +14856,7 @@ int main(int argc, char **argv) {
     t_window_scale();
     t_small_download_window();
     t_small_window_ack_bounds();
+    t_small_window_overlap_opens();
     t_early_window();
     t_early_window_rows();
     t_release_last_sleep();
