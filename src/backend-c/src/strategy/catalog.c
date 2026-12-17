@@ -39,8 +39,10 @@ static size_t meta_accounted_bytes(const char *name, const char *description,
                                    const char *const *tags, size_t n_tags) {
     size_t n = name != NULL ? strlen(name) : 0;
     n += description != NULL ? strlen(description) : 0;
-    for (size_t i = 0; i < n_tags; i++) {
-        n += tags[i] != NULL ? strlen(tags[i]) : 0;
+    if (tags != NULL) {
+        for (size_t i = 0; i < n_tags; i++) {
+            n += tags[i] != NULL ? strlen(tags[i]) : 0;
+        }
     }
     return n;
 }
@@ -59,7 +61,9 @@ static void free_meta(firc_strategy_entry_t *e) {
     if (e == NULL) { return; }
     free(e->name);
     free(e->description);
-    for (size_t i = 0; i < e->n_tags; i++) { free(e->tags[i]); }
+    if (e->tags != NULL) {
+        for (size_t i = 0; i < e->n_tags; i++) { free(e->tags[i]); }
+    }
     free(e->tags);
     e->name = NULL;
     e->description = NULL;

@@ -930,6 +930,11 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
                     return FIRC_ERR_INVAL;
                 }
             }
+            if (tags == NULL || n_tags >= (size_t)asz) {
+                firc_js_error(err, ipath, "invalid tag array");
+                free_tags(tags, n_tags);
+                return FIRC_ERR_INVAL;
+            }
             tags[n_tags] = strdup(tag);
             if (tags[n_tags] == NULL) {
                 firc_js_error(err, ipath, "%s", firc_err_str(FIRC_ERR_NOMEM));

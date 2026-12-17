@@ -375,6 +375,7 @@ firc_err_t firc_d2_ir_encode(const firc_d2_ir_t *ir, uint8_t **out, size_t *out_
     firc_bytebuf_init_bounded(&b, FIRC_D2_IR_MAX_BYTES);
     uint8_t zero_header[FIRC_D2_IR_HEADER_LEN] = {0};
     err = firc_bytebuf_append(&b, zero_header, sizeof zero_header);
+    if (err != FIRC_OK) { goto fail; }
 #define ENC_APPEND(expr)                     \
     do {                                     \
         err = (expr);                        \
