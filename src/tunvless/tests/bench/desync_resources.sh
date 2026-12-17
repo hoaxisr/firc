@@ -4,8 +4,13 @@
 #
 #   desync_resources.sh <label> <command> [args...]
 #
+# By default this sums only Desync tunvless children: comm=tunvless whose argv contains the exact
+# flag --desync. Ordinary VLESS tunvless children do not carry that flag and are excluded.
+#
 # Environment:
-#   PROCESS_NAME=tunvless      process comm to sum; all matching PIDs are included
+#   PROCESS_PIDS="123 456"     explicit PIDs to sum instead of the default Desync selector
+#   DESYNC_CMD_ARG=--desync    exact argv flag used by the default selector
+#   PROCESS_NAME=tunvless      process comm for the default selector
 #   SAMPLE_INTERVAL=1          seconds between /proc samples (positive integer)
 #   SAMPLES_FILE=path          optional copy of the raw TSV samples
 #
@@ -26,6 +31,8 @@ label=$1
 shift
 name=${PROCESS_NAME:-tunvless}
 interval=${SAMPLE_INTERVAL:-1}
+pids=${PROCESS_PIDS:-}
+desync_arg=${DESYNC_CMD_ARG:---desync}
 case "$interval" in
     ''|*[!0-9]*|0)
         echo "$0: SAMPLE_INTERVAL must be a positive integer" >&2
@@ -36,11 +43,31 @@ if [ ! -r /proc/stat ] || [ ! -r /proc/uptime ]; then
     echo "$0: Linux /proc is not available" >&2
     exit 2
 fi
+if [ -n "$pids" ]; then
+    selection=explicit-pids
+    for pid in $pids; do
+        case "$pid" in
+            ''|*[!0-9]*)
+                echo "$0: PROCESS_PIDS must contain only numeric PIDs" >&2
+                exit 2
+                ;;
+        esac
+        [ -r "/proc/$pid/stat" ] || {
+            echo "$0: PROCESS_PIDS names no live process: $pid" >&2
+            exit 2
+        }
+    done
+else
+    selection=desync-arg
+    [ -n "$desync_arg" ] || { echo "$0: DESYNC_CMD_ARG must not be empty" >&2; exit 2; }
+fi
 
-tmp=${TMPDIR:-/tmp}/desync-resources.$$.tsv
-rcfile=${TMPDIR:-/tmp}/desync-resources.$$.rc
-: > "$tmp" || exit 1
-: > "$rcfile" || { rm -f "$tmp"; exit 1; }
+umask 077
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/desync-resources.XXXXXX") || exit 1
+tmp=$tmpdir/samples.tsv
+rcfile=$tmpdir/rc
+: > "$tmp" || { rm -rf "$tmpdir"; exit 1; }
+: > "$rcfile" || { rm -rf "$tmpdir"; exit 1; }
 cmd_pid=
 # Invoked by the EXIT/INT/TERM traps below.
 # shellcheck disable=SC2329
@@ -48,10 +75,40 @@ cleanup() {
     if [ -n "$cmd_pid" ]; then
         kill "$cmd_pid" 2>/dev/null || true
     fi
-    rm -f "$tmp" "$rcfile"
+    rm -rf "$tmpdir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+account_dir() {
+    dir=$1
+    if [ -z "$pids" ]; then
+        [ -r "$dir/comm" ] || return 0
+        read -r comm 2>/dev/null < "$dir/comm" || return 0
+        [ "$comm" = "$name" ] || return 0
+        if [ "$selection" = desync-arg ]; then
+            [ -r "$dir/cmdline" ] || return 0
+            tr '\0' '\n' 2>/dev/null < "$dir/cmdline" |
+                grep -Fx -e "$desync_arg" >/dev/null 2>&1 || return 0
+        fi
+    fi
+    [ -r "$dir/stat" ] || return 0
+    read -r line 2>/dev/null < "$dir/stat" || return 0
+    rest_stat=${line##*) }
+    # Field split is intentional: utime/stime are positions 12 and 13 after the comm field.
+    # shellcheck disable=SC2086
+    set -- $rest_stat
+    [ "$#" -ge 13 ] || return 0
+    pticks=$((pticks + ${12} + ${13}))
+    nproc=$((nproc + 1))
+    while read -r key value _; do
+        case "$key" in
+            VmRSS:) rss_kb=$((rss_kb + ${value:-0})) ;;
+            VmHWM:) hwm_kb=$((hwm_kb + ${value:-0})) ;;
+        esac
+    done 2>/dev/null < "$dir/status"
+    return 0
+}
 
 sample() {
     read -r _ user nice system idle iowait irq softirq steal rest < /proc/stat || return 1
@@ -63,26 +120,15 @@ sample() {
     rss_kb=0
     hwm_kb=0
     nproc=0
-    for dir in /proc/[0-9]*; do
-        [ -r "$dir/comm" ] || continue
-        read -r comm 2>/dev/null < "$dir/comm" || continue
-        [ "$comm" = "$name" ] || continue
-        [ -r "$dir/stat" ] || continue
-        read -r line 2>/dev/null < "$dir/stat" || continue
-        rest_stat=${line##*) }
-        # Field split is intentional: utime/stime are positions 12 and 13 after the comm field.
-        # shellcheck disable=SC2086
-        set -- $rest_stat
-        [ "$#" -ge 13 ] || continue
-        pticks=$((pticks + ${12} + ${13}))
-        nproc=$((nproc + 1))
-        while read -r key value _; do
-            case "$key" in
-                VmRSS:) rss_kb=$((rss_kb + ${value:-0})) ;;
-                VmHWM:) hwm_kb=$((hwm_kb + ${value:-0})) ;;
-            esac
-        done 2>/dev/null < "$dir/status"
-    done
+    if [ -n "$pids" ]; then
+        for pid in $pids; do
+            account_dir "/proc/$pid"
+        done
+    else
+        for dir in /proc/[0-9]*; do
+            account_dir "$dir"
+        done
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$uptime" "$total" "$idle_all" "$pticks" "$rss_kb" "$hwm_kb" "$nproc"
 }
@@ -108,7 +154,13 @@ hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
 cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf _NPROCESSORS_CONF 2>/dev/null || echo 1)
 
 printf 'label=%s\n' "$label"
-printf 'process_name=%s\n' "$name"
+printf 'selection=%s\n' "$selection"
+if [ "$selection" = desync-arg ]; then
+    printf 'process_name=%s\n' "$name"
+    printf 'desync_arg=%s\n' "$desync_arg"
+else
+    printf 'configured_pids=%s\n' "$pids"
+fi
 printf 'sample_interval_s=%s\n' "$interval"
 printf 'exit=%s\n' "$rc"
 awk -F '\t' -v hz="$hz" -v cpus="$cpus" '

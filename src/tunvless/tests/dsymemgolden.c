@@ -101,25 +101,58 @@ static int compare_files(const unsigned char *want, size_t want_n, const char *p
     return eq;
 }
 
+static char g_workdir[2048];
+
+static void workfile(char *out, size_t cap, const char *name) {
+    snprintf(out, cap, "%s/%s", g_workdir, name);
+}
+
+/* Invoked by atexit after a private mkdtemp directory was created. */
+static void cleanup_workdir(void) {
+    static const char *const names[] = {"trace.bin", "saved.bin", "bad.bin"};
+    char path[sizeof g_workdir + 32];
+    if (g_workdir[0] == 0) return;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        workfile(path, sizeof path, names[i]);
+        unlink(path);
+    }
+    rmdir(g_workdir);
+}
+
+static int make_workdir(void) {
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] == 0) base = "/tmp";
+    int n = snprintf(g_workdir, sizeof g_workdir, "%s/dsymemgolden.XXXXXX", base);
+    if (n < 0 || (size_t)n >= sizeof g_workdir || mkdtemp(g_workdir) == NULL) {
+        g_workdir[0] = 0;
+        return -1;
+    }
+    if (atexit(cleanup_workdir) != 0) {
+        rmdir(g_workdir);
+        g_workdir[0] = 0;
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    char tmpl[] = "/tmp/dsymemgolden.XXXXXX";
-    int tfd = mkstemp(tmpl);
-    if (tfd < 0) {
-        fprintf(stderr, "dsymemgolden: mkstemp failed: %s\n", strerror(errno));
+    if (make_workdir() != 0) {
+        fprintf(stderr, "dsymemgolden: cannot create private temporary directory: %s\n", strerror(errno));
         return 2;
     }
-    close(tfd);
-    unlink(tmpl);
+    char tracepath[sizeof g_workdir + 32], savedpath[sizeof g_workdir + 32];
+    char badpath[sizeof g_workdir + 32];
+    workfile(tracepath, sizeof tracepath, "trace.bin");
+    workfile(savedpath, sizeof savedpath, "saved.bin");
+    workfile(badpath, sizeof badpath, "bad.bin");
 
     if (argc == 2 && strcmp(argv[1], "--emit") == 0) {
-        if (save_trace(tmpl) != 0) {
+        if (save_trace(tracepath) != 0) {
             fprintf(stderr, "dsymemgolden: trace save failed\n");
-            unlink(tmpl);
             return 1;
         }
         size_t n = 0;
-        unsigned char *buf = read_all_file(tmpl, &n);
-        unlink(tmpl);
+        unsigned char *buf = read_all_file(tracepath, &n);
         if (buf == NULL) {
             fprintf(stderr, "dsymemgolden: cannot read trace\n");
             return 1;
@@ -138,7 +171,6 @@ int main(int argc, char **argv) {
     unsigned char *want = read_all_file(path, &want_n);
     if (want == NULL) {
         fprintf(stderr, "dsymemgolden: cannot read fixture %s: %s\n", path, strerror(errno));
-        unlink(tmpl);
         return 2;
     }
 
@@ -146,7 +178,6 @@ int main(int argc, char **argv) {
     if (m == NULL) {
         fprintf(stderr, "dsymemgolden: out of memory\n");
         free(want);
-        unlink(tmpl);
         return 2;
     }
 
@@ -223,8 +254,8 @@ int main(int argc, char **argv) {
     check_mem("fresh host sweep puts untried direct first, then history", fresh_sweep, sweep,
               sizeof fresh_sweep);
 
-    check("loaded state saves successfully", 0, dsymem_save_due(m, tmpl, 1, LOAD_NOW, 1));
-    check("saved bytes equal frozen v3 fixture", 1, compare_files(want, want_n, tmpl));
+    check("loaded state saves successfully", 0, dsymem_save_due(m, savedpath, 1, LOAD_NOW, 1));
+    check("saved bytes equal frozen v3 fixture", 1, compare_files(want, want_n, savedpath));
 
     /* A route epoch hides old decisions and switching back to wan1 restores them. */
     check("route epoch changes", 1, dsymem_epoch_token(m, "wan2"));
@@ -247,31 +278,24 @@ int main(int argc, char **argv) {
     if (bad != NULL && bad_n > 8) {
         memcpy(bad, want, bad_n);
         bad[bad_n / 2] ^= 0x5a;
-        char badpath[] = "/tmp/dsymemgolden-bad.XXXXXX";
-        int bfd = mkstemp(badpath);
-        if (bfd >= 0) {
-            close(bfd);
-            FILE *bf = fopen(badpath, "wb");
-            int wrote = 0;
-            if (bf != NULL) {
-                wrote = fwrite(bad, 1, bad_n, bf) == bad_n;
-                if (fclose(bf) != 0) wrote = 0;
+        FILE *bf = fopen(badpath, "wb");
+        int wrote = 0;
+        if (bf != NULL) {
+            wrote = fwrite(bad, 1, bad_n, bf) == bad_n;
+            if (fclose(bf) != 0) wrote = 0;
+        }
+        if (wrote) {
+            struct dsy_mem *empty = dsymem_new(64);
+            if (empty != NULL) {
+                check("damaged fixture load reports handled state", 0, dsymem_load(empty, badpath, LOAD_NOW));
+                check("damaged fixture yields no entries", 0, (long)dsymem_count(empty));
+                dsymem_free(empty);
             }
-            if (wrote) {
-                struct dsy_mem *empty = dsymem_new(64);
-                if (empty != NULL) {
-                    check("damaged fixture load reports handled state", 0, dsymem_load(empty, badpath, LOAD_NOW));
-                    check("damaged fixture yields no entries", 0, (long)dsymem_count(empty));
-                    dsymem_free(empty);
-                }
-            }
-            unlink(badpath);
         }
     }
     free(bad);
 
     dsymem_free(m);
     free(want);
-    unlink(tmpl);
     return unit_done("dsymemgolden");
 }

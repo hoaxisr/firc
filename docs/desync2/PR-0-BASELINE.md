@@ -26,22 +26,42 @@ Tests:
 
 ```sh
 cd src/tunvless
-make out/tests/dsybaseline out/tests/dsymemgolden
+make out/tests/dsybaseline out/tests/dsymemgolden out/tests/dsyautoref
 out/tests/dsybaseline tests/desync1-baseline.txt
 out/tests/dsymemgolden tests/desync1-memory-v3.bin
+out/tests/dsyautoref tests/desync1-auto-ref.txt
 ```
 
-Both are normal unit tests (`make unit-test`, the sanitizer build and the cross-QEMU list). The
-fixture is a test-only capture; the firmware still uses its existing compiled tables and memory
-format.
+`src/tunvless/tests/dsyautoref.c` with `tests/desync1-auto-ref.txt` is a test-only oracle for the
+current Desync1 Auto policy. It drives the existing `dsymem`, `dsycat` and pure `dsylearn`
+helpers through deterministic scenarios and emits a canonical trace of:
+
+- initial and post-verdict candidate order, chosen profiles and attempt budgets for TCP races;
+- learned-winner fronting, the extra learned attempt, and the fallback transition after a winner
+  loss;
+- QUIC catalogue order, three attempts per flow and the 24-slot closure after nine failed flows;
+- per-host and global concurrency permits, including the one-attempt rule when a permit is denied;
+- learner token-bucket waits, queue dedup/fullness and backoff doubling/forgetting;
+- `fb_silent` before/after fallback reset and epoch/clear hiding/restoring learned choices.
+
+The oracle uses the current implementation for every ordering, permit, verdict, memory and learner
+value; its small fallback decision markers mirror the branches in `dsydial.c`. PR-6 should keep
+this binary/fixture as an independent reference and compare the shared policy against it rather
+than deriving new expectations from the new policy. Update the fixture only for a deliberate
+Desync1 policy change.
+
+All three are normal unit tests (`make unit-test`, the sanitizer build and the cross-QEMU list).
+The fixtures are test-only captures; the firmware still uses its existing compiled tables and
+memory format.
 
 Regenerate only after deliberately accepting a Desync1 behaviour change:
 
 ```sh
 cd src/tunvless
-make out/tests/dsybaseline out/tests/dsymemgolden
+make out/tests/dsybaseline out/tests/dsymemgolden out/tests/dsyautoref
 out/tests/dsybaseline --emit > tests/desync1-baseline.txt
 out/tests/dsymemgolden --emit > tests/desync1-memory-v3.bin
+out/tests/dsyautoref --emit > tests/desync1-auto-ref.txt
 ```
 
 The memory fixture is tied to the trace constants in `tests/dsymemgolden.c` and to the v3 format.
@@ -73,8 +93,12 @@ router when measuring box CPU.
 ### Resource accounting
 
 `src/tunvless/tests/bench/desync_resources.sh` runs a command while sampling `/proc` and reports
-the summed resources of every process whose `comm` is `tunvless` (override with `PROCESS_NAME`),
-not just one PID. Linux and BusyBox sh/awk are sufficient.
+the summed resources of the measured Desync children, not just one PID. By default it selects
+only processes whose `comm` is `tunvless` **and** whose argv contains the exact `--desync` flag;
+ordinary VLESS `tunvless` tunnels do not carry that flag and are excluded. For a pinned set, set
+`PROCESS_PIDS="pid pid"` instead; the script validates those PIDs at startup and then sums exactly
+them. `PROCESS_NAME` and `DESYNC_CMD_ARG` override the default selector for unusual builds. Linux
+and BusyBox sh/awk are sufficient.
 
 ```sh
 cd src/tunvless
@@ -86,10 +110,12 @@ SAMPLE_INTERVAL=1 SAMPLES_FILE=/tmp/desync-idle.tsv \
 tests/bench/desync_resources.sh d1-active iperf3 -c 192.0.2.10 -t 30
 ```
 
-It prints: sample count, elapsed time, maximum number of matching processes, sampled peak of the
-sum of current `VmRSS`, sampled peak of the sum of per-process `VmHWM`, summed process CPU ticks
-and seconds, process CPU as percent of one hardware thread, box CPU as percent of one thread and
-of all threads, plus the command exit status. Raw samples can be kept with `SAMPLES_FILE`.
+It prints: the selector used (`selection=desync-arg` or `explicit-pids`, plus the flag or configured
+PIDs), sample count, elapsed time, maximum number of matching processes, sampled peak of the sum of
+current `VmRSS`, sampled peak of the sum of per-process `VmHWM`, summed process CPU ticks and
+seconds, process CPU as percent of one hardware thread, box CPU as percent of one thread and of
+all threads, plus the command exit status. Raw samples can be kept with `SAMPLES_FILE`. Internal
+files live in a private `mktemp -d` directory and are removed on exit.
 
 Limits of the helper, to state in reports:
 
