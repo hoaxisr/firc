@@ -1,0 +1,107 @@
+#ifndef FIRC_STRATEGY_SNAPSHOT_H
+#define FIRC_STRATEGY_SNAPSHOT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "firc/err.h"
+#include "firc/strategy.h"
+#include "firc/strategy_ir.h"
+
+/*
+ * Versioned binary snapshot contract for passing the unified strategy catalog
+ * and compiled Desync2 IR from fircd to tunvless (transport is PR-2/PR-4).
+ *
+ * There are three independent versions / identities:
+ *   - strategy ID (d1:/d2: + SHA-256 of canonical semantic definition):
+ *     permanent; used for config and policy memory keys;
+ *   - IR schema version (FIRC_D2_IR_SCHEMA_VERSION): semantic schema;
+ *   - snapshot transport ABI (FIRC_STRATEGY_SNAPSHOT_ABI_VERSION) and
+ *     IR wire ABI (FIRC_D2_IR_ABI_VERSION): packaging only.  Repackaging an
+ *     entry without changing its behavior/ID must not change its strategy ID
+ *     or invalidate learned statistics.
+ *
+ * All multi-byte integers are little-endian.  Entries are sorted strictly by
+ * ID.  Hard limits: <= 103 entries, <= 32 external D2 documents, <= 2 MiB
+ * total snapshot bytes, <= 256 KiB canonical definition and <= 256 KiB encoded
+ * IR per D2 entry, plus per-entry metadata bounds from firc/strategy.h.
+ *
+ * Header (56 bytes):
+ *   0..7   "FIRCSN01"
+ *   8..9   u16 snapshot ABI version (1)
+ *   10..11 u16 flags (0)
+ *   12..15 u32 total length including header
+ *   16..19 u32 entry count
+ *   20..23 u32 external D2 document count
+ *   24..55 SHA-256 of the body (bytes after the 56-byte header)
+ *
+ * Body entries, in strictly ascending ID order:
+ *   u8 source (1 builtin-d1, 2 external-d2)
+ *   u8 engine (1 desync1, 2 desync2)
+ *   u8 valid (0/1)
+ *   u8 compatible (0/1)
+ *   u32 protocols bitmask
+ *   u8 id_len (must be 67) + id bytes
+ *   u8 id_digest[32]
+ *   u16 unavailable_len + bytes
+ *   u16 name_len + bytes
+ *   u16 description_len + bytes
+ *   u8 tag_count + repeated { u16 tag_len + bytes }
+ *   D1: u8 d1_protocols, u8 d1_slot
+ *   D2: u32 canonical_len + canonical bytes, u32 ir_len + encoded IR bytes
+ */
+
+#define FIRC_STRATEGY_SNAPSHOT_MAGIC "FIRCSN01"
+#define FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN 8u
+#define FIRC_STRATEGY_SNAPSHOT_ABI_VERSION 1u
+#define FIRC_STRATEGY_SNAPSHOT_HEADER_LEN 56u
+#define FIRC_STRATEGY_SNAPSHOT_MAX_BYTES FIRC_STRATEGY_CATALOG_MAX_BYTES
+#define FIRC_STRATEGY_SNAPSHOT_MAX_ENTRIES FIRC_STRATEGY_MAX_ENTRIES
+#define FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS FIRC_STRATEGY_MAX_D2_DOCUMENTS
+
+typedef struct firc_snapshot_entry {
+    char id[FIRC_STRATEGY_ID_BUF];
+    uint8_t id_digest[32];
+    firc_strategy_engine_t engine;
+    firc_strategy_source_t source;
+    uint32_t protocols;
+    bool valid;
+    bool compatible;
+    char unavailable_reason[FIRC_STRATEGY_UNAVAILABLE_MAX];
+    char *name;
+    char *description;
+    size_t n_tags;
+    char **tags;
+    firc_d1_descriptor_t d1; /* valid when source == FIRC_SOURCE_BUILTIN_D1 */
+    uint8_t *canonical;      /* D2 only, malloc'd */
+    size_t canonical_len;
+    firc_d2_ir_t *ir;        /* D2 only, malloc'd */
+} firc_snapshot_entry_t;
+
+typedef struct firc_snapshot {
+    uint16_t abi_version;
+    size_t count;
+    firc_snapshot_entry_t *entries;
+} firc_snapshot_t;
+
+/*
+ * Serializes a catalog immutable snapshot.  *out is malloc'd (caller frees).
+ * Optional why receives the reason on failure.
+ */
+firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
+                                         uint8_t **out, size_t *out_len,
+                                         char *why, size_t why_cap);
+
+/*
+ * Strictly decodes and validates a snapshot (magic/ABI/length/hash, ordering,
+ * metadata UTF-8, ID/digest consistency, IR decode/re-validation and canonical
+ * definition match).  On success out must be released with firc_snapshot_free.
+ */
+firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
+                                         firc_snapshot_t *out,
+                                         char *why, size_t why_cap);
+
+void firc_snapshot_free(firc_snapshot_t *snapshot);
+
+#endif /* FIRC_STRATEGY_SNAPSHOT_H */

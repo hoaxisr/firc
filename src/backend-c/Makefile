@@ -2,6 +2,7 @@
 
 CROSS_COMPILE ?=
 CC       := $(CROSS_COMPILE)gcc
+HOSTCC   ?= cc
 BUILD    ?= $(if $(CROSS_COMPILE),cross-$(patsubst %-,%,$(CROSS_COMPILE)),host)
 BUILDDIR := build/$(BUILD)
 FIRC_VERSION ?= unattached
@@ -205,6 +206,30 @@ UPDATE_SRCS := src/update/release.c \
     src/update/handoff.c \
     src/update/update.c
 
+# Needs cJSON (strict wrapper); catalog also includes the generated D1 table below.
+STRATEGY_SRCS := \
+    src/strategy/json_strict.c \
+    src/strategy/d2.c \
+    src/strategy/ir.c \
+    src/strategy/catalog.c \
+    src/strategy/snapshot.c
+
+# Built-in Desync1 descriptors are generated at build time from the real
+# tunvless tables; only protocol/slot/digest enter the table (no D1 content).
+TUNVLESS_D1_SRCS := \
+    $(TUNVLESS_DIR)/src/desync/dsygolden.c \
+    $(TUNVLESS_DIR)/src/desync/dsyqgold.c \
+    $(TUNVLESS_DIR)/src/desync/dsyblob.c \
+    $(TUNVLESS_DIR)/src/desync/dsyhello.c
+D1_GEN := $(BUILDDIR)/gen/gen_d1_descriptors
+D1_GEN_SRC := tools/gen_d1_descriptors.c src/strategy/d1_fingerprint.c src/crypto/sha256.c \
+    $(TUNVLESS_D1_SRCS)
+D1_GEN_CFLAGS := -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 \
+    -Wundef -Wstrict-prototypes -Wmissing-prototypes -Iinclude -Isrc/strategy \
+    -I$(TUNVLESS_DIR)/src/desync
+D1_DESC_SRC := $(BUILDDIR)/gen/d1_descriptors.c
+D1_DESC_OBJ := $(BUILDDIR)/gen/d1_descriptors.o
+
 # The capture's readers; CI fails the build if a routing layer references a symbol from these.
 TAP_SRCS := \
     src/tap/clienthello.c \
@@ -248,7 +273,7 @@ INTERFACES_SRCS := \
 
 LIB_SRCS := $(CORE_SRCS) $(CONFIG_SRCS) $(NETFILTER_SRCS) $(API_SRCS) $(SUBSCRIPTIONS_SRCS) \
             $(TUNNELS_SRCS) $(INTERFACES_SRCS) $(TAP_RULES_SRCS) $(TAP_SRCS) $(TAP_CFG_SRCS) \
-            $(UPDATE_SRCS) $(AUTOLIST_SRCS) $(CFEDGE_SRCS)
+            $(UPDATE_SRCS) $(AUTOLIST_SRCS) $(CFEDGE_SRCS) $(STRATEGY_SRCS)
 
 MAIN_SRC := src/main/main.c
 CONFIGTOOL_SRC := src/tools/configtool.c
@@ -267,9 +292,10 @@ TAP_RULES_OBJS := $(TAP_RULES_SRCS:%.c=$(BUILDDIR)/%.o)
 TAP_OBJS := $(TAP_SRCS:%.c=$(BUILDDIR)/%.o) $(TAP_CFG_SRCS:%.c=$(BUILDDIR)/%.o)
 AUTOLIST_OBJS := $(AUTOLIST_SRCS:%.c=$(BUILDDIR)/%.o)
 CFEDGE_OBJS := $(CFEDGE_SRCS:%.c=$(BUILDDIR)/%.o)
+STRATEGY_OBJS := $(STRATEGY_SRCS:%.c=$(BUILDDIR)/%.o)
 LIB_OBJS := $(CORE_OBJS) $(CONFIG_OBJS) $(NETFILTER_OBJS) $(API_OBJS) $(SUBSCRIPTIONS_OBJS) \
             $(TUNNELS_OBJS) $(INTERFACES_OBJS) $(TAP_RULES_OBJS) $(TAP_OBJS) $(UPDATE_OBJS) \
-            $(AUTOLIST_OBJS) $(CFEDGE_OBJS)
+            $(AUTOLIST_OBJS) $(CFEDGE_OBJS) $(STRATEGY_OBJS) $(D1_DESC_OBJ)
 MAIN_OBJ := $(MAIN_SRC:%.c=$(BUILDDIR)/%.o)
 CONFIGTOOL_OBJ := $(CONFIGTOOL_SRC:%.c=$(BUILDDIR)/%.o)
 DNSTOOL_OBJ := $(DNSTOOL_SRC:%.c=$(BUILDDIR)/%.o)
@@ -319,6 +345,24 @@ $(BUILDDIR)/firc-dnstool: $(CORE_OBJS) $(DNSTOOL_OBJ)
 $(BUILDDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(D1_GEN): $(D1_GEN_SRC) include/firc/hash.h include/firc/strategy.h \
+           include/firc/strategy_ir.h include/firc/err.h \
+           src/strategy/d1_fingerprint.h $(TUNVLESS_DIR)/src/desync/dsygolden.h \
+           $(TUNVLESS_DIR)/src/desync/dsyqgold.h $(TUNVLESS_DIR)/src/desync/dsyblob.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) $(D1_GEN_CFLAGS) -o $@ $(D1_GEN_SRC)
+
+$(D1_DESC_SRC): $(D1_GEN)
+	@mkdir -p $(dir $@)
+	$(D1_GEN) > $@.tmp
+	mv $@.tmp $@
+
+$(D1_DESC_OBJ): $(D1_DESC_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+.PRECIOUS: $(D1_GEN) $(D1_DESC_SRC)
 
 $(BUILDDIR)/tunvless/%.o: $(TUNVLESS_DIR)/%.c
 	@mkdir -p $(dir $@)
@@ -500,6 +544,13 @@ $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c sr
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/update/release.c src/api/json.c $(CORE_SRCS) \
 	    $(CONFIG_SRCS) $(DEP_LIBS)
 
+$(BUILDDIR)/fuzz/fuzz_d2_strategy: tests/fuzz/fuzz_d2_strategy.c src/strategy/json_strict.c \
+                                   src/strategy/d2.c src/strategy/ir.c $(CORE_SRCS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< src/strategy/json_strict.c \
+	    src/strategy/d2.c src/strategy/ir.c $(CORE_SRCS) $(DEP_LIBS)
+
 $(BUILDDIR)/fuzz/fuzz_ttlink: tests/fuzz/fuzz_ttlink.c $(TUNVLESS_PARSER_SRCS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/lib -I$(TUNVLESS_DIR)/src/tunnel \
@@ -530,7 +581,7 @@ fuzz: $(FUZZ_BINS)
 	    [ -d tests/fuzz/seeds/$$name ] && \
 	        cp -n tests/fuzz/seeds/$$name/* tests/fuzz/corpus/$$name/ 2>/dev/null || true; \
 	    log=$$(mktemp); \
-	    case $$name in fuzz_fmask) max_len=6000 ;; *) max_len=1600 ;; esac; \
+	    case $$name in fuzz_fmask) max_len=6000 ;; fuzz_d2_strategy) max_len=8192 ;; *) max_len=1600 ;; esac; \
 	    if $$f -runs=$(FUZZ_RUNS) -max_len=$$max_len \
 	        tests/fuzz/corpus/$$name >"$$log" 2>&1; then \
 	        tail -3 "$$log"; rm -f "$$log"; \
