@@ -16,7 +16,14 @@ void firc_strategy_error_clear(firc_strategy_error_t *err) {
 
 void firc_js_error(firc_strategy_error_t *err, const char *field, const char *fmt, ...) {
     if (err == NULL) { return; }
-    snprintf(err->field, sizeof err->field, "%s", field != NULL ? field : "");
+    size_t i = 0;
+    if (field != NULL) {
+        while (field[i] != '\0' && i + 1u < sizeof err->field) {
+            err->field[i] = field[i];
+            i++;
+        }
+    }
+    err->field[i] = '\0';
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(err->why, sizeof err->why, fmt, ap);

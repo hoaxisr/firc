@@ -22,8 +22,76 @@ typedef struct d2_asset_in {
     uint8_t sha256[32];
 } d2_asset_in_t;
 
+static void path_append(char *out, size_t cap, size_t *n, const char *s) {
+    if (out == NULL || cap == 0 || s == NULL) { return; }
+    while (*s != '\0' && *n + 1u < cap) {
+        out[*n] = *s;
+        (*n)++;
+        s++;
+    }
+}
+
+static void path_append_uint(char *out, size_t cap, size_t *n, unsigned value) {
+    char tmp[16];
+    size_t t = 0;
+    do {
+        tmp[t++] = (char)('0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0 && t < sizeof tmp);
+    while (t > 0 && *n + 1u < cap) {
+        out[*n] = tmp[--t];
+        (*n)++;
+    }
+}
+
+static void path_finish(char *out, size_t cap, size_t n) {
+    if (cap > 0) { out[n] = '\0'; }
+}
+
 static void join_path(char *out, size_t cap, const char *base, const char *field) {
-    snprintf(out, cap, "%s.%s", base, field);
+    size_t n = 0;
+    path_append(out, cap, &n, base);
+    if (n + 1u < cap) { out[n++] = '.'; }
+    path_append(out, cap, &n, field);
+    path_finish(out, cap, n);
+}
+
+static void path_asset_name(char *out, size_t cap, const char *name) {
+    size_t n = 0;
+    path_append(out, cap, &n, "assets.");
+    path_append(out, cap, &n, name);
+    path_finish(out, cap, n);
+}
+
+static void path_index(char *out, size_t cap, const char *base, unsigned index) {
+    size_t n = 0;
+    path_append(out, cap, &n, base);
+    if (n + 1u < cap) { out[n++] = '['; }
+    path_append_uint(out, cap, &n, index);
+    if (n + 1u < cap) { out[n++] = ']'; }
+    path_finish(out, cap, n);
+}
+
+static void path_field_index(char *out, size_t cap, const char *base, const char *field,
+                             unsigned index) {
+    size_t n = 0;
+    path_append(out, cap, &n, base);
+    if (n + 1u < cap) { out[n++] = '.'; }
+    path_append(out, cap, &n, field);
+    if (n + 1u < cap) { out[n++] = '['; }
+    path_append_uint(out, cap, &n, index);
+    if (n + 1u < cap) { out[n++] = ']'; }
+    path_finish(out, cap, n);
+}
+
+static void why_copy(char *why, size_t cap, const char *msg) {
+    if (why == NULL || cap == 0) { return; }
+    size_t i = 0;
+    while (msg[i] != '\0' && i + 1u < cap) {
+        why[i] = msg[i];
+        i++;
+    }
+    why[i] = '\0';
 }
 
 static void free_tags(char **tags, size_t n) {
@@ -197,7 +265,7 @@ static firc_err_t parse_assets(const cJSON *obj, d2_asset_in_t **out_assets, siz
             goto fail;
         }
         char path[FIRC_STRATEGY_ERR_FIELD_MAX];
-        snprintf(path, sizeof path, "assets.%s", child->string);
+        path_asset_name(path, sizeof path, child->string);
         const char *value = NULL;
         r = firc_js_string(child, path, FIRC_D2_MAX_JSON_BYTES, false, &value, err);
         if (r != FIRC_OK) { goto fail; }
@@ -303,6 +371,7 @@ static bool parse_uint_slice(const char *s, size_t n, uint32_t max, uint32_t *ou
 
 static bool parse_pos_token(const char *tok, size_t len, firc_d2_pos_t *out) {
     if (len == 0 || len > 64) { return false; }
+    memset(out, 0, sizeof *out);
     if (tok[0] == '-' || (tok[0] >= '0' && tok[0] <= '9')) {
         bool neg = tok[0] == '-';
         size_t p = neg ? 1 : 0;
@@ -351,6 +420,7 @@ static bool parse_pos_token(const char *tok, size_t len, firc_d2_pos_t *out) {
 static firc_err_t parse_positions(const char *spec, firc_d2_stage_t *s, const char *path,
                                   firc_strategy_error_t *err) {
     firc_d2_pos_t parsed[FIRC_D2_MAX_POS];
+    memset(parsed, 0, sizeof parsed);
     size_t raw_count = 0;
     const char *p = spec;
     for (;;) {
@@ -416,7 +486,7 @@ static firc_err_t parse_ports(const cJSON *arr, firc_d2_profile_t *p, const char
     const cJSON *it;
     cJSON_ArrayForEach(it, arr) {
         char ipath[FIRC_STRATEGY_ERR_FIELD_MAX];
-        snprintf(ipath, sizeof ipath, "%s[%d]", path, idx);
+        path_index(ipath, sizeof ipath, path, (unsigned)idx);
         const char *spec = NULL;
         firc_err_t r = firc_js_string(it, ipath, D2_PORT_SPEC_MAX, false, &spec, err);
         if (r != FIRC_OK) { return r; }
@@ -489,7 +559,7 @@ static firc_err_t parse_payload(const cJSON *arr, firc_d2_profile_t *p, const ch
     const cJSON *it;
     cJSON_ArrayForEach(it, arr) {
         char ipath[FIRC_STRATEGY_ERR_FIELD_MAX];
-        snprintf(ipath, sizeof ipath, "%s[%d]", path, idx);
+        path_index(ipath, sizeof ipath, path, (unsigned)idx);
         const char *value = NULL;
         firc_err_t r = firc_js_string(it, ipath, 24, false, &value, err);
         if (r != FIRC_OK) { return r; }
@@ -709,7 +779,7 @@ static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_profile_t
                                 firc_d2_ir_t *ir, const d2_asset_in_t *assets, size_t n_assets,
                                 firc_strategy_error_t *err) {
     char path[FIRC_STRATEGY_ERR_FIELD_MAX];
-    snprintf(path, sizeof path, "definition.profiles[%u]", pi);
+    path_field_index(path, sizeof path, "definition", "profiles", pi);
     static const char *const keys[] = {"network", "ports", "payload", "stages"};
     firc_err_t r = firc_js_object_check(obj, keys, sizeof keys / sizeof keys[0], NULL, path, err);
     if (r != FIRC_OK) { return r; }
@@ -754,7 +824,7 @@ static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_profile_t
     unsigned si = 0;
     cJSON_ArrayForEach(stage, stages) {
         char spath[FIRC_STRATEGY_ERR_FIELD_MAX];
-        snprintf(spath, sizeof spath, "%s.stages[%u]", path, si);
+        path_field_index(spath, sizeof spath, path, "stages", si);
         r = parse_stage(stage, si, (unsigned)nstages, spath, &p->stages[si], ir, assets, n_assets, err);
         if (r != FIRC_OK) { return r; }
         si++;
@@ -846,7 +916,7 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
         const cJSON *it;
         cJSON_ArrayForEach(it, tags_item) {
             char ipath[FIRC_STRATEGY_ERR_FIELD_MAX];
-            snprintf(ipath, sizeof ipath, "metadata.tags[%d]", idx);
+            path_field_index(ipath, sizeof ipath, "metadata", "tags", (unsigned)idx);
             const char *tag = NULL;
             r = firc_js_string(it, ipath, FIRC_STRATEGY_TAG_MAX, false, &tag, err);
             if (r != FIRC_OK) {
@@ -1026,7 +1096,7 @@ fail:
 
 firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why, size_t why_cap) {
     if (strategy == NULL) {
-        if (why != NULL && why_cap > 0) { snprintf(why, why_cap, "strategy is null"); }
+        why_copy(why, why_cap, "strategy is null");
         return FIRC_ERR_INVAL;
     }
     char local_why[128] = "";
@@ -1036,7 +1106,7 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
     char want_id[FIRC_STRATEGY_ID_BUF];
     format_id(want_id, FIRC_STRATEGY_ID_PREFIX_D2, strategy->id_digest);
     if (memcmp(want_id, strategy->id, sizeof want_id) != 0) {
-        snprintf(why_buf, why_len, "id string does not match digest");
+        why_copy(why_buf, why_len, "id string does not match digest");
         return FIRC_ERR_PROTO;
     }
     uint8_t digest[32];
@@ -1045,24 +1115,24 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
     firc_err_t r = firc_d2_ir_canonicalize(&strategy->ir, digest, &canonical, &canonical_len);
     if (r != FIRC_OK) {
         free(canonical);
-        snprintf(why_buf, why_len, "IR does not validate");
+        why_copy(why_buf, why_len, "IR does not validate");
         return FIRC_ERR_PROTO;
     }
     if (memcmp(digest, strategy->id_digest, sizeof digest) != 0 ||
         memcmp(digest, strategy->ir.id_digest, sizeof digest) != 0) {
         free(canonical);
-        snprintf(why_buf, why_len, "canonical digest does not match id");
+        why_copy(why_buf, why_len, "canonical digest does not match id");
         return FIRC_ERR_PROTO;
     }
     if (strategy->canonical == NULL || strategy->canonical_len != canonical_len ||
         canonical_len == 0 || memcmp(strategy->canonical, canonical, canonical_len) != 0) {
         free(canonical);
-        snprintf(why_buf, why_len, "canonical bytes do not match IR");
+        why_copy(why_buf, why_len, "canonical bytes do not match IR");
         return FIRC_ERR_PROTO;
     }
     free(canonical);
     if (strategy->protocols != strategy->ir.protocols) {
-        snprintf(why_buf, why_len, "protocol mask does not match IR");
+        why_copy(why_buf, why_len, "protocol mask does not match IR");
         return FIRC_ERR_PROTO;
     }
     return FIRC_OK;

@@ -147,7 +147,7 @@ static firc_err_t validate_ir(const firc_d2_ir_t *ir, bool require_digest, char 
         }
         for (unsigned si = 0; si < p->stage_count; si++) {
             const firc_d2_stage_t *s = &p->stages[si];
-            char swhere[80];
+            char swhere[128];
             snprintf(swhere, sizeof swhere, "%s stage %u", where, si);
             if (s->kind < FIRC_D2_OP_SPLIT || s->kind > FIRC_D2_OP_MULTIDISORDER) {
                 return ir_inval(why, why_cap, "%s: invalid operation", swhere);
@@ -186,7 +186,7 @@ static firc_err_t validate_ir(const firc_d2_ir_t *ir, bool require_digest, char 
                 }
                 break;
             case FIRC_D2_OP_SPLIT:
-                if (si != p->stage_count - 1) {
+                if (si + 1u != (unsigned)p->stage_count) {
                     return ir_inval(why, why_cap, "%s: split must be last", swhere);
                 }
                 if (s->pos_count < 1) {
