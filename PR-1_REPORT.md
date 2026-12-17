@@ -428,3 +428,79 @@ void firc_snapshot_free(firc_snapshot_t *snapshot);
   D1 QUIC не рекламируется как generic UDP.
 - **R-18:** provenance и лицензирование зафиксированы в
   `docs/desync2/PR-1-PROVENANCE.md`; внешние исходники/векторы не копировались.
+
+## 7. Финальный аудит перед публикацией
+
+### 7.1 Архитектуры, endianness и ABI
+
+- Добавлен standalone-тест `src/backend-c/tests/strategy_archmatch.c` без cJSON/POSIX
+  зависимостей: SHA-256, D1 no-op и синтетический D1-отпечаток, golden D2 canonical
+  digest, golden IR wire bytes/SHA-256, decode roundtrip, отказ на неизвестный IR ABI и
+  повреждённое тело.
+- В CI (`tunvless_cross`, matrix `aarch64`, `mipsel`, `mips`) этот тест собирается
+  кросс-компилятором и выполняется под `qemu-*` на всех трёх архитектурах. На
+  big-endian MIPS также выполняется весь backend `make test` (включая четыре
+  `test_strategy_*` и golden-манифест D1).
+- Все ID и wire-форматы (D1 fingerprint, D2 canonical, IR, snapshot) считаются по
+  явным byte-операциям с фиксированной endianness; сырые структуры не сериализуются.
+- Исправлено потенциальное 32-битное предупреждение `-Wtype-limits` от сравнения
+  `size_t` с `0xffffffffu` в `ir.c`/`snapshot.c` (границы уже ограничены 256 KiB / 2 MiB).
+
+### 7.2 Переполнения, повреждения, дубликаты, лимиты и версии
+
+- Числа: точные int32 без double-насыщения, `-0`/дроби/экспоненты/ведущие нули
+  отвергаются; проверены границы int32 и >2^53.
+- Дубликаты ключей и эквивалентные escaped-ключи отвергаются на всех уровнях,
+  включая top-level/stage/assets/metadata; escaped NUL (`\u0000`), сырой NUL, BOM,
+  invalid UTF-8, control-символы и comments отвергаются до/после cJSON.
+- Лимиты: 32 профиля, 16 стадий, 16 позиций, 64 порта, 4 payload, 16 тегов, 128/1024/32
+  байт metadata, 64 ассета, 60000/131072 байт ассетов, 256 KiB JSON/IR/canonical,
+  32 D2-документа, 103 записи и 2 MiB каталога/snapshot. Добавлены тесты на
+  превышение лимитов и повреждённые/усечённые/переполненные snapshot/IR с
+  пересчитанным body-hash.
+- Неизвестные версии: `format`/`schema`/`engine` D2, IR ABI/schema, snapshot ABI/flags
+  отвергаются явно; повреждённый body/hash, неотсортированные/дублирующиеся ID,
+  неизвестный D1-дескриптор в snapshot, несоответствие canonical↔IR и ID↔digest
+  дают `INVAL`/`PROTO`.
+- D1: проверены все 71 сгенерированных дескриптора (46 TCP включая slot 0, 25 QUIC
+  включая slot 0): уникальность digest, покрытие слотов 0..45/0..24, golden ID,
+  совпадение с `desync1-descriptors.golden.txt`; no-op fingerprints независимо
+  пересчитаны и совпадают.
+
+### 7.3 Оценка пикового потребления памяти
+
+Измеренные размеры структур (64-битная сборка; все поля 4-байтово выровнены, на
+32-bit размеры те же): `firc_d2_ir_t` = 219 952 B, `firc_d2_strategy_t` = 220 104 B,
+`firc_strategy_entry_t` = 352 B, `firc_snapshot_entry_t` = 408 B.
+
+Максимальный каталог (71 D1 + 32 D2):
+
+- D1-записи и строки: ~40–60 KiB + статическая таблица 71×34 B = 2.4 KiB.
+- 32 D2-стратегии: 32 × 220 104 B ≈ **7.04 MB** (фиксированный inline IR-пул
+  128 KiB на стратегию) + учитываемые бюджетом metadata/canonical/IR-wire до
+  **2.00 MB** (лимит каталога) + 32 записи каталога ~11 KiB.
+- Итого steady-state каталог: **≈ 9.1–9.3 MB** heap.
+- Пик `snapshot_encode` (каталог + выходной snapshot + временный IR одного entry):
+  **≈ 11.3–11.6 MB**.
+- Автономный `snapshot_decode` (вход до 2 MiB + 32 декодированных IR по 220 KiB +
+  canonical/metadata): **≈ 11.2 MB**.
+- Абсолютный пик при одновременном хранении каталога, snapshot-буфера и decoded
+  snapshot: **≈ 22 MB**; при загрузке документа transient cJSON DOM для
+  adversarial 256 KiB JSON может добавлять несколько MB, но освобождается до
+  добавления следующего документа. Для PR-2/4 рекомендуется не держать одновременно
+  каталог и полный decoded snapshot без необходимости; лимит 32 D2-документов
+  является основным рычагом снижения памяти.
+
+### 7.4 Совместимость с PR #78 и аудиторские исправления
+
+- Проверено `git merge-tree --write-tree --messages` для PR #78
+  (`refs/pull/78/head` = `743eff32b69763525c57c6ad89f45d6b5d751fd0`): конфликтов нет,
+  `check-c.yml` сливается автоматически; итоговое дерево
+  `c39106f167cbecea5c4390830f9bf025bce13e89`. Обратный порядок аргументов даёт то же
+  дерево. Файлы и фикстуры PR-0 не изменялись.
+- Аудиторские исправления вынесены отдельными коммитами:
+  `fix(desync): avoid 32-bit size_t comparison warning` и
+  `test(desync): verify IR/ID bytes across arches and corrupt snapshots`.
+- После публикации ветки в fork запускается полный `check-c.yml` (host tests,
+  sanitizers, static analysis, fuzz, cross-build, big-endian MIPS QEMU, а также новая
+  проверка IR/ID на aarch64/mipsel/mips); upstream PR не открывается.
