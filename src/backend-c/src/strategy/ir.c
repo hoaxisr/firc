@@ -416,7 +416,7 @@ firc_err_t firc_d2_ir_encode(const firc_d2_ir_t *ir, uint8_t **out, size_t *out_
     }
     ENC_APPEND(firc_bytebuf_append(&b, ir->asset_data, ir->asset_data_len));
 #undef ENC_APPEND
-    if (b.len > FIRC_D2_IR_MAX_BYTES || b.len > 0xffffffffu) {
+    if (b.len > FIRC_D2_IR_MAX_BYTES) {
         err = FIRC_ERR_LIMIT;
         goto fail;
     }

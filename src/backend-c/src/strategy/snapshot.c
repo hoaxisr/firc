@@ -201,7 +201,7 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
         }
     }
 #undef SNAP_APPEND
-    if (b.len > FIRC_STRATEGY_SNAPSHOT_MAX_BYTES || b.len > 0xffffffffu) {
+    if (b.len > FIRC_STRATEGY_SNAPSHOT_MAX_BYTES) {
         err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds %u bytes",
                         (unsigned)FIRC_STRATEGY_SNAPSHOT_MAX_BYTES);
         goto fail;
