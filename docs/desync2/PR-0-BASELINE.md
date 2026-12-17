@@ -17,9 +17,10 @@ Two committed fixtures are captured from the current implementation:
 - `src/tunvless/tests/desync1-memory-v3.bin` — a real `.desync` binary, version 3, produced by the
   current `dsymem` save path from a fixed training trace in `dsymemgolden.c`. It covers TCP and
   QUIC entries, host/parent/global keys, route token, wins/losses, EWMA, reasons, updated/switched
-  times and host fingerprints. The test loads it at a fixed time, checks learned choices and
-  ranking, checks that loading leaves the file unchanged, saves it again and requires byte-for-byte
-  equality. A CRC-damaged copy must load as an empty state.
+  times and host fingerprints. The test loads it at a fixed time, checks learned per-host and parent
+  choices, global fallback ranking, active-learner sweep order, the 24-slot QUIC catalogue boundary,
+  route-epoch hiding/restoration, checks that loading leaves the file unchanged, saves it again and
+  requires byte-for-byte equality. A CRC-damaged copy must load as an empty state.
 
 Tests:
 

@@ -20,6 +20,7 @@
 
 #include "unit.h"
 #include "../src/desync/dsymem.h"
+#include "../src/desync/dsyqgold.h"
 
 #define DEFAULT_FIXTURE "tests/desync1-memory-v3.bin"
 #define FIXTURE_MAX (1u << 20)
@@ -173,8 +174,72 @@ int main(int argc, char **argv) {
     check("winner score is readable", 0, dsymem_peek(m, DSY_TCP, "www.example.com", 1, &score, LOAD_NOW));
     check("winner score beats neutral prior", 1, score > 0.5);
 
+    /* Frozen learner decisions: parent winners, global fallback, sweep order and QUIC separation. */
+    learned = 0;
+    check("parent a.example.com learns from its own host", 1,
+          dsymem_learned(m, DSY_TCP, "a.example.com", LOAD_NOW, &learned));
+    check("parent a.example.com picks slot 1", 1, learned);
+    learned = 0;
+    check("parent b.example.com learns from its own host", 1,
+          dsymem_learned(m, DSY_TCP, "b.example.com", LOAD_NOW, &learned));
+    check("parent b.example.com picks slot 6", 6, learned);
+    learned = 0;
+    check("unknown host has no learned winner", 0,
+          dsymem_learned(m, DSY_TCP, "fresh.example.com", LOAD_NOW, &learned));
+    learned = 0;
+    check("unknown host does not learn from global QUIC", 0,
+          dsymem_learned(m, DSY_QUIC, "fresh.example.com", LOAD_NOW, &learned));
+
+    memset(order, 0xff, sizeof order);
+    check("unknown TCP host ranks all slots", DSY_MEM_MAX,
+          dsymem_rank(m, DSY_TCP, "fresh.example.com", order, DSY_MEM_MAX, LOAD_NOW));
+    const uint8_t fresh_tcp[] = {1, 8, 9, 6, 0, 2, 4, 5};
+    check_mem("unknown TCP host ranks by global history", fresh_tcp, order, sizeof fresh_tcp);
+
+    memset(order, 0xff, sizeof order);
+    check("unknown QUIC host ranks all slots", DSY_MEM_MAX,
+          dsymem_rank(m, DSY_QUIC, "fresh.example.com", order, DSY_MEM_MAX, LOAD_NOW));
+    const uint8_t fresh_quic[] = {8, 0, 1, 2, 3, 5, 6, 7};
+    check_mem("unknown QUIC host ranks by QUIC history", fresh_quic, order, sizeof fresh_quic);
+
+    uint8_t sweep[DSY_MEM_MAX];
+    memset(sweep, 0xff, sizeof sweep);
+    int sn = dsymem_sweep(m, DSY_TCP, "www.example.com", DSY_MEM_MAX - 1, sweep, DSY_MEM_MAX, LOAD_NOW);
+    check("TCP sweep returns all slots", DSY_MEM_MAX, sn);
+    const uint8_t www_tcp_sweep[] = {1, 8, 6, 0, 9, 2, 4, 5};
+    check_mem("TCP learned host sweep keeps tried order", www_tcp_sweep, sweep, sizeof www_tcp_sweep);
+
+    memset(sweep, 0xff, sizeof sweep);
+    sn = dsymem_sweep(m, DSY_QUIC, "www.example.com", DSY_QCAT_MAX, sweep, DSY_MEM_MAX, LOAD_NOW);
+    check("QUIC sweep stays inside its 24-slot catalogue plus direct", DSY_QCAT_MAX + 1, sn);
+    const uint8_t www_quic_sweep[] = {8, 0, 1, 2, 3, 5, 6, 7};
+    check_mem("QUIC learned host sweep keeps its winner first", www_quic_sweep, sweep,
+              sizeof www_quic_sweep);
+
+    memset(sweep, 0xff, sizeof sweep);
+    sn = dsymem_sweep(m, DSY_TCP, "fresh.example.com", DSY_MEM_MAX - 1, sweep, DSY_MEM_MAX, LOAD_NOW);
+    check("fresh TCP host sweep returns all slots", DSY_MEM_MAX, sn);
+    const uint8_t fresh_sweep[] = {0, 1, 8, 9, 6, 2, 4, 5};
+    check_mem("fresh host sweep puts untried direct first, then history", fresh_sweep, sweep,
+              sizeof fresh_sweep);
+
     check("loaded state saves successfully", 0, dsymem_save_due(m, tmpl, 1, LOAD_NOW, 1));
     check("saved bytes equal frozen v3 fixture", 1, compare_files(want, want_n, tmpl));
+
+    /* A route epoch hides old decisions and switching back to wan1 restores them. */
+    check("route epoch changes", 1, dsymem_epoch_token(m, "wan2"));
+    learned = 0;
+    check("new route has no learned TCP winner", 0,
+          dsymem_learned(m, DSY_TCP, "www.example.com", LOAD_NOW, &learned));
+    memset(order, 0xff, sizeof order);
+    dsymem_rank(m, DSY_TCP, "www.example.com", order, DSY_MEM_MAX, LOAD_NOW);
+    const uint8_t neutral[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    check_mem("new route ranks neutral", neutral, order, sizeof neutral);
+    check("return to wan1 changes epoch", 1, dsymem_epoch_token(m, "wan1"));
+    learned = 0;
+    check("wan1 restores the learned TCP winner", 1,
+          dsymem_learned(m, DSY_TCP, "www.example.com", LOAD_NOW, &learned));
+    check("wan1 restored winner is slot 1", 1, learned);
 
     /* A CRC-damaged copy must not load any partially populated state. */
     size_t bad_n = want_n;
