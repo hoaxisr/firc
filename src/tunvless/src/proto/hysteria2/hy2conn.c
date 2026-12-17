@@ -1,6 +1,7 @@
 /* Adapted from steer (github.com/splify2/steer, 70d11eb), GPL-3.0; changed 2026-11. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 
@@ -712,8 +713,10 @@ int hy2c_open(const struct hy2c_cfg *cfg, const struct hy2c_ops *ops, void *user
     if (rc != 0) goto fail;
     *out = c;
     return 0;
-fail:
+fail:;
+    int e = errno;
     hy2c_free(c);
+    errno = e;
     return rc;
 }
 

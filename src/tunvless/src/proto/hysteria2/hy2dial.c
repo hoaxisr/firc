@@ -636,7 +636,7 @@ static int link_open(const struct vless_node *n, const struct xc_ref *ref, struc
     if (rc != 0) {
         l->c = NULL;
         next_bump(n);
-        why_set(s, HY2_EDIAL, rc == QC_ESOCK ? "the socket to the node did not open" : "the session did not start");
+        why_set(s, HY2_EDIAL, rc == QC_EUNREACH ? "no route to the node" : rc == QC_ESOCK ? "the socket to the node did not open" : "the session did not start");
         return HY2_EDIAL;
     }
     if (g_t->h.watch && g_t->h.watch(g_t->h.idx_base + i, hy2c_fd(l->c), EPOLLIN) != 0) {

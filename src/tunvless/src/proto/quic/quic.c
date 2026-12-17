@@ -1616,7 +1616,9 @@ static int sock_new(struct qc *q, uint16_t port, int same_local) {
     if ((q->prepare && q->prepare(fd) != 0) ||
         (same_local && (sock_reuse(fd) != 0 || bind(fd, (struct sockaddr *)&q->local, q->local_len) != 0)) ||
         sock_connect(q, fd, port) != 0) {
+        int e = errno;
         close(fd);
+        errno = e;
         return -1;
     }
     return fd;
@@ -1931,7 +1933,10 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     if (addr_parse(cfg->host, cfg->port, &q->remote, &q->remote_len) != 0) { rc = QC_EINVAL; goto fail; }
     q->prepare = cfg->prepare;
     q->fd = sock_new(q, cfg->port, 0);
-    if (q->fd < 0) goto fail;
+    if (q->fd < 0) {
+        if (errno == ENETUNREACH || errno == EHOSTUNREACH || errno == ENETDOWN) rc = QC_EUNREACH;
+        goto fail;
+    }
     sock_batch(q, cfg->no_batch);
     if (q->hop_mode == QC_HOP_REMOTE && sock_reuse(q->fd) != 0) goto fail;
     if (q->hop_mode) {
@@ -1994,8 +1999,10 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     if (flush(q) != 0) { rc = QC_EQUIC; goto fail; }
     *out = q;
     return 0;
-fail:
+fail:;
+    int e = errno;
     qc_free(q);
+    errno = e;
     return rc;
 }
 

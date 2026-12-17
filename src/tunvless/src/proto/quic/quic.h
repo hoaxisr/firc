@@ -16,6 +16,7 @@
 #define QC_ECLOSED   (-7)
 #define QC_ETOOBIG   (-8)
 #define QC_ENOSTREAM (-9)
+#define QC_EUNREACH  (-10)
 
 #define QC_CLOSE_LOCAL     0
 #define QC_CLOSE_PEER      1

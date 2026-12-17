@@ -62,7 +62,12 @@ int __wrap_tr_sock_prepare(int fd) {
 }
 
 int __real_connect(int fd, const struct sockaddr *a, socklen_t n);
+static int g_conn_errno;
 int __wrap_connect(int fd, const struct sockaddr *a, socklen_t n) {
+    if (g_conn_errno) {
+        errno = g_conn_errno;
+        return -1;
+    }
     int type = 0;
     socklen_t tl = sizeof type;
     if (a && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM) {
@@ -547,6 +552,27 @@ static void a_probe_that_cannot_watch_its_socket_says_so(void) {
     check("no watch: at once", 1, ms_now() - t0 < 1000u * g_tx);
     check_str("no watch: why says the probe could not watch", "cannot watch the socket to 127.0.0.1", why);
     close(fd);
+}
+
+static void an_unrouted_node_says_no_route(void) {
+    static const int errs[] = {ENETUNREACH, EHOSTUNREACH, ENETDOWN};
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", 9);
+    char why[256];
+    struct ck k;
+    for (size_t i = 0; i < sizeof errs / sizeof errs[0]; i++) {
+        g_conn_errno = errs[i];
+        int rc = ck_round(&n, 8, why, sizeof why, &k);
+        g_conn_errno = 0;
+        check("no route: fails", 1, rc != 0);
+        check_str("no route: why names the address", "no route to 127.0.0.1", why);
+        check("no route: code is unreachable", CK_TCP_UNREACHABLE, k.code);
+    }
+    g_conn_errno = EACCES;
+    ck_round(&n, 8, why, sizeof why, &k);
+    g_conn_errno = 0;
+    check("refused socket: not called a missing route", CK_LOCAL, k.code);
+    check_str("refused socket: why names the error", "cannot open a socket to 127.0.0.1: Permission denied", why);
 }
 
 static void a_silent_node_fails_by_the_budget(void) {
@@ -1682,6 +1708,7 @@ int main(void) {
     codes_name_each_failure();
     probe6_needs_the_targets_answer();
     a_probe_that_cannot_watch_its_socket_says_so();
+    an_unrouted_node_says_no_route();
     a_silent_node_fails_by_the_budget();
     addresses_are_tried_in_turn();
     run_returns_the_step_value_or_the_deadline();

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 
@@ -232,6 +233,12 @@ static int up(const struct vless_node *n, int timeout_s, uint64_t end, struct pr
                 snprintf(p->why, sizeof p->why, "cannot watch the socket to %s", cfg->ip);
                 ck_fill(&p->ck, CK_LOCAL, NULL);
             }
+        } else if (rc == QC_EUNREACH) {
+            snprintf(p->why, sizeof p->why, "no route to %s", cfg->ip);
+            ck_fill(&p->ck, CK_TCP_UNREACHABLE, NULL);
+        } else if (rc == QC_ESOCK) {
+            snprintf(p->why, sizeof p->why, "cannot open a socket to %s: %s", cfg->ip, strerror(errno));
+            ck_fill(&p->ck, CK_LOCAL, NULL);
         } else {
             snprintf(p->why, sizeof p->why, "cannot open a socket to %s (%d)", cfg->ip, rc);
             ck_fill(&p->ck, CK_LOCAL, NULL);
