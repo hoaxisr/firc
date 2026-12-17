@@ -527,6 +527,22 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: sh src/tunvless/tests/tlssize.sh src/tunvless/out-$ARCH/tunvless $ARCH-linux-gnu-readelf
 
+      - name: Desync2 IR and ID byte-order check
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ARCH-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion \
+            -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes -Wmissing-prototypes -Werror \
+            -Isrc/backend-c/include -Isrc/backend-c/src/strategy \
+            -o "src/tunvless/out-$ARCH/desync2-archmatch" \
+            src/backend-c/tests/strategy_archmatch.c \
+            src/backend-c/src/strategy/ir.c \
+            src/backend-c/src/strategy/d1_fingerprint.c \
+            src/backend-c/src/util/bytebuf.c \
+            src/backend-c/src/util/err.c \
+            src/backend-c/src/crypto/sha256.c
+          qemu-$ARCH -L /usr/$ARCH-linux-gnu "src/tunvless/out-$ARCH/desync2-archmatch"
+
       - name: Tests under qemu
         working-directory: src/tunvless
         env:

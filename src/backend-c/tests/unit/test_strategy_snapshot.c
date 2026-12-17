@@ -172,6 +172,38 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     memcpy(bad, snap, snap_len);
     bad[snap_len] = 0;
     ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len + 1u, &d, why, sizeof why));
+    /* Truncated body with a resealed length/hash must still be rejected. */
+    memcpy(bad, snap, snap_len);
+    size_t short_len = snap_len - 4u;
+    uint8_t short_sha[32];
+    firc_sha256(bad + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
+                short_len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, short_sha);
+    bad[12] = (uint8_t)short_len;
+    bad[13] = (uint8_t)(short_len >> 8);
+    bad[14] = (uint8_t)(short_len >> 16);
+    bad[15] = (uint8_t)(short_len >> 24);
+    memcpy(bad + 24, short_sha, 32);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, short_len, &d, why, sizeof why));
+    /* Entry with an oversized name length, with valid body hash, is refused. */
+    memcpy(bad, snap, snap_len);
+    bad[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN + 110u] = 0xffu;
+    bad[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN + 111u] = 0xffu;
+    uint8_t name_sha[32];
+    firc_sha256(bad + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
+                snap_len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, name_sha);
+    memcpy(bad + 24, name_sha, 32);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    /* Header with one entry but zero body bytes. */
+    uint8_t empty_snap[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN] = {0};
+    memcpy(empty_snap, "FIRCSN01", 8);
+    empty_snap[8] = 1;
+    empty_snap[12] = FIRC_STRATEGY_SNAPSHOT_HEADER_LEN;
+    empty_snap[16] = 1;
+    uint8_t empty_sha[32];
+    firc_sha256(empty_snap + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, 0, empty_sha);
+    memcpy(empty_snap + 24, empty_sha, 32);
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              firc_strategy_snapshot_decode(empty_snap, sizeof empty_snap, &d, why, sizeof why));
     free(bad);
 
     /* Oversized snapshot input is refused by limit before parsing. */

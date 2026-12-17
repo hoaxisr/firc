@@ -277,6 +277,10 @@ TEST schemas_and_names_are_strict(void) {
     ASSERT(refused(bom, strlen(bom), "document", "BOM"));
     const char *empty_profiles = "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\",\"metadata\":{\"name\":\"T\"},\"assets\":{},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[]}}";
     ASSERT(refused(empty_profiles, strlen(empty_profiles), "definition.profiles", NULL));
+    const char *dup_top = "{\"format\":\"firc.strategy/v1\",\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\",\"metadata\":{\"name\":\"T\"},\"assets\":{},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\",\"stages\":[{\"kind\":\"split\",\"pos\":\"1\"}]}]}}";
+    ASSERT(refused(dup_top, strlen(dup_top), "document", "duplicate"));
+    const char *dup_stage = "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\",\"metadata\":{\"name\":\"T\"},\"assets\":{},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\",\"stages\":[{\"kind\":\"split\",\"kind\":\"split\",\"pos\":\"1\"}]}]}}";
+    ASSERT(refused(dup_stage, strlen(dup_stage), "definition.profiles[0].stages[0]", "duplicate"));
 
     /* Missing top-level fields. */
     ASSERT(parts_refused("{}", A_NONE, D_SPLIT, "metadata", NULL));
