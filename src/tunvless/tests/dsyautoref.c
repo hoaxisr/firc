@@ -283,15 +283,19 @@ static void scenario_learner(FILE *out) {
     for (int i = 0; i < 10; i++) fprintf(out, " %" PRIu64, dsyl_bucket_take(&b, 0));
     fprintf(out, "\nlearner bucket t1000:");
     for (int i = 0; i < 5; i++) fprintf(out, " %" PRIu64, dsyl_bucket_take(&b, 1000));
-    fprintf(out, "\nlearner bucket t1100=%" PRIu64 " t1250=%" PRIu64 "\n",
-            dsyl_bucket_take(&b, 1100), dsyl_bucket_take(&b, 1250));
+    uint64_t wait1100 = dsyl_bucket_take(&b, 1100);
+    uint64_t wait1250 = dsyl_bucket_take(&b, 1250);
+    fprintf(out, "\nlearner bucket t1100=%" PRIu64 " t1250=%" PRIu64 "\n", wait1100, wait1250);
 
     static struct dsyl_queue q;
     memset(&q, 0, sizeof q);
     struct dsyl_job a = job_of(DSY_TCP, "a.test"), aq = job_of(DSY_QUIC, "a.test");
     struct dsyl_job bj = job_of(DSY_TCP, "b.test");
-    fprintf(out, "learner queue push=%d,%d,%d,%d n=%d\n", dsyl_queue_push(&q, &a),
-            dsyl_queue_push(&q, &a), dsyl_queue_push(&q, &aq), dsyl_queue_push(&q, &bj), q.n);
+    int push1 = dsyl_queue_push(&q, &a);
+    int push2 = dsyl_queue_push(&q, &a);
+    int push3 = dsyl_queue_push(&q, &aq);
+    int push4 = dsyl_queue_push(&q, &bj);
+    fprintf(out, "learner queue push=%d,%d,%d,%d n=%d\n", push1, push2, push3, push4, q.n);
     static struct dsyl_queue full;
     memset(&full, 0, sizeof full);
     int accepted = 0;
@@ -303,8 +307,10 @@ static void scenario_learner(FILE *out) {
     }
     struct dsyl_job extra = job_of(DSY_TCP, "extra.test");
     struct dsyl_job dup = job_of(DSY_TCP, "q03.test");
+    int full_extra = dsyl_queue_push(&full, &extra);
+    int full_dup = dsyl_queue_push(&full, &dup);
     fprintf(out, "learner queue full accepted=%d n=%d extra=%d duplicate=%d\n", accepted, full.n,
-            dsyl_queue_push(&full, &extra), dsyl_queue_push(&full, &dup));
+            full_extra, full_dup);
 
     struct dsyl_backoff bo;
     dsyl_backoff_reset(&bo);
