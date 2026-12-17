@@ -1,0 +1,484 @@
+# firc desync1 baseline fixture v1
+# fixed input: dsy-hello.h dsy_hello_rutracker (255 bytes); deterministic os_rand_seed
+profile	tcp	1	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	1	rc=0	n=4	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=680	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=681	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=793	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	2	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld,1220	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	2	rc=0	n=4	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=680	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=681	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=793	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	3	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	3	rc=0	n=9	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=680	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=681	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=785	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=790	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=791	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=793	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=795	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=801	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	4	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=dl.google.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	4	rc=0	n=4	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=676	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=fb094eed5f86d6cf
+packet	1	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=677	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=789	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	5	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=dl.google.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	5	rc=0	n=9	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=676	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=fb094eed5f86d6cf
+packet	1	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=677	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=781	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=786	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=787	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=789	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=791	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=797	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	6	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=dl.google.com	pos=	host=	tcp_seq=1000000	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	6	rc=0	n=4	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=676	data=0	fake=1	seq=1000000	ts=0	md5=0	payload=fb094eed5f86d6cf
+packet	1	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=677	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=789	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	7	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=open.spotify.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	7	rc=0	n=4	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=679	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=624d4d23fc784b5a
+packet	1	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=680	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=792	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	8	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=open.spotify.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	8	rc=0	n=9	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=679	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=624d4d23fc784b5a
+packet	1	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=680	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=784	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=789	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=790	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=792	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=794	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=800	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	9	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=open.spotify.com	pos=	host=	tcp_seq=1000000	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	9	rc=0	n=4	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=679	data=0	fake=1	seq=1000000	ts=0	md5=0	payload=624d4d23fc784b5a
+packet	1	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=680	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=792	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	10	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=open.spotify.com	pos=	host=	tcp_seq=1000000	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	10	rc=0	n=9	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=679	data=0	fake=1	seq=1000000	ts=0	md5=0	payload=624d4d23fc784b5a
+packet	1	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=680	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=784	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=789	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=790	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=792	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=794	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=800	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	11	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=dl.google.com	pos=	host=	tcp_seq=1000000	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	11	rc=0	n=9	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=676	data=0	fake=1	seq=1000000	ts=0	md5=0	payload=fb094eed5f86d6cf
+packet	1	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=677	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=781	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=786	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=787	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=789	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=791	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=797	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	12	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=1000000	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	12	rc=0	n=4	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=680	data=0	fake=1	seq=1000000	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=681	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=793	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	13	family=1	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=1000000	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	13	rc=0	n=9	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=680	data=0	fake=1	seq=1000000	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=681	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=785	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=790	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=791	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=793	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=795	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=801	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	14	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	14	rc=0	n=5	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=678	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=f9563dc48cdf5508
+packet	2	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=112	data=681	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	4	off=113	len=142	data=793	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	15	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld,1220	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	15	rc=0	n=5	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=678	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=f9563dc48cdf5508
+packet	2	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=112	data=681	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	4	off=113	len=142	data=793	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	16	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	16	rc=0	n=10	used=935	bytes=1b9efbf9aa284500
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=678	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=f9563dc48cdf5508
+packet	2	off=0	len=1	data=680	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=104	data=681	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	4	off=105	len=5	data=785	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	5	off=110	len=1	data=790	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	6	off=111	len=2	data=791	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	7	off=113	len=2	data=793	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	8	off=115	len=6	data=795	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	9	off=121	len=134	data=801	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	17	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=dl.google.com	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	17	rc=0	n=10	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=674	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=b7f43ee4327856b0
+packet	2	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=104	data=677	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	4	off=105	len=5	data=781	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	5	off=110	len=1	data=786	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	6	off=111	len=2	data=787	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	7	off=113	len=2	data=789	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	8	off=115	len=6	data=791	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	9	off=121	len=134	data=797	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	18	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=open.spotify.com	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	18	rc=0	n=5	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=677	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=94cb7c992b16191b
+packet	2	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=112	data=680	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	4	off=113	len=142	data=792	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	19	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=open.spotify.com	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	19	rc=0	n=10	used=934	bytes=d52e2fc92c9a38d3
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=677	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=94cb7c992b16191b
+packet	2	off=0	len=1	data=679	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=104	data=680	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	4	off=105	len=5	data=784	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	5	off=110	len=1	data=789	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	6	off=111	len=2	data=790	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	7	off=113	len=2	data=792	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	8	off=115	len=6	data=794	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	9	off=121	len=134	data=800	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	20	family=2	nstages=2
+stage	0	kind=2	blob=fake_default_tls	sni=dl.google.com	pos=2	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=1	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	20	rc=0	n=5	used=931	bytes=f35ddb8d39913100
+packet	0	off=0	len=2	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=08621d07b513ddde
+packet	1	off=2	len=674	data=2	fake=1	seq=0	ts=-1000	md5=0	payload=b7f43ee4327856b0
+packet	2	off=0	len=1	data=676	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	3	off=1	len=112	data=677	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	4	off=113	len=142	data=789	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	21	family=3	nstages=2
+stage	0	kind=1	blob=fake_default_tls	sni=	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=3	blob=	sni=	pos=2,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=1	repeats=0
+plan	tcp	21	rc=0	n=4	used=936	bytes=33cea9b87245a7f4
+packet	0	off=0	len=680	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=c5a646b5784dd2cf
+packet	1	off=113	len=142	data=680	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+packet	2	off=1	len=112	data=822	fake=0	seq=0	ts=0	md5=0	payload=f267f7b25f8ac1d5
+packet	3	off=0	len=2	data=934	fake=0	seq=0	ts=0	md5=0	payload=08621d07b513ddde
+profile	tcp	22	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=google.com	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	22	rc=0	n=5	used=268	bytes=db0177bc7aa667e5
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=dcfec07e7cda6002
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=dcfec07e7cda6002
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	23	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=google.com	tcp_seq=0	tcp_ts=0	tcp_md5=1	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	23	rc=0	n=5	used=268	bytes=db0177bc7aa667e5
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=dcfec07e7cda6002
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=dcfec07e7cda6002
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	24	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=4pda.to	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	24	rc=0	n=5	used=268	bytes=69087c4cd560e579
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=2ea3273966c333de
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=2ea3273966c333de
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	25	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=vk.com	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	25	rc=0	n=5	used=268	bytes=7a541f628cde8411
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=c2206dcfea7e82f6
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=c2206dcfea7e82f6
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	26	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=vk.com	tcp_seq=0	tcp_ts=0	tcp_md5=1	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	26	rc=0	n=5	used=268	bytes=7a541f628cde8411
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=c2206dcfea7e82f6
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=c2206dcfea7e82f6
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	27	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=w3.org	tcp_seq=0	tcp_ts=0	tcp_md5=1	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	27	rc=0	n=5	used=268	bytes=24e51963cecb0f97
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=1871a909458b98b0
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=1871a909458b98b0
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	28	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=icloud.com	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	28	rc=0	n=5	used=268	bytes=86b12fb3f6e75696
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=d1c61b3e1e69d8ad
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=d1c61b3e1e69d8ad
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	29	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=yandex.ru	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	29	rc=0	n=5	used=268	bytes=44fea543f72f72de
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=35f220a8d96bc4c5
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=35f220a8d96bc4c5
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	30	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=yandex.ru	tcp_seq=0	tcp_ts=0	tcp_md5=1	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	30	rc=0	n=5	used=268	bytes=44fea543f72f72de
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=35f220a8d96bc4c5
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=35f220a8d96bc4c5
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	31	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=w3.org	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	31	rc=0	n=5	used=268	bytes=24e51963cecb0f97
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=1871a909458b98b0
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=-1000	md5=0	payload=1871a909458b98b0
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	32	family=4	nstages=1
+stage	0	kind=4	blob=	sni=	pos=	host=icloud.com	tcp_seq=0	tcp_ts=0	tcp_md5=1	nodrop=0	seqovl=0	repeats=1
+stage	1	unused
+plan	tcp	32	rc=0	n=5	used=268	bytes=86b12fb3f6e75696
+packet	0	off=0	len=109	data=0	fake=0	seq=0	ts=0	md5=0	payload=44f39017459d9909
+packet	1	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=d1c61b3e1e69d8ad
+packet	2	off=109	len=13	data=122	fake=0	seq=0	ts=0	md5=0	payload=2c88ed5fe73e4dc4
+packet	3	off=109	len=13	data=109	fake=1	seq=0	ts=0	md5=1	payload=d1c61b3e1e69d8ad
+packet	4	off=122	len=133	data=135	fake=0	seq=0	ts=0	md5=0	payload=f1f7cb3b30c34b4d
+profile	tcp	33	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=google.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	33	rc=0	n=4	used=507	bytes=657107b6ddab41e0
+packet	0	off=0	len=252	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=65f5b27f8191616f
+packet	1	off=0	len=1	data=252	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=253	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=365	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	34	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=google.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	34	rc=0	n=9	used=507	bytes=657107b6ddab41e0
+packet	0	off=0	len=252	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=65f5b27f8191616f
+packet	1	off=0	len=1	data=252	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=253	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=357	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=362	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=363	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=365	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=367	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=373	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	35	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=4pda.to	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	35	rc=0	n=4	used=504	bytes=e2a430affcb0e052
+packet	0	off=0	len=249	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=9a9078451737c5f1
+packet	1	off=0	len=1	data=249	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=250	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=362	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	36	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=4pda.to	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	36	rc=0	n=9	used=504	bytes=e2a430affcb0e052
+packet	0	off=0	len=249	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=9a9078451737c5f1
+packet	1	off=0	len=1	data=249	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=250	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=354	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=359	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=360	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=362	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=364	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=370	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	37	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=vk.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	37	rc=0	n=4	used=503	bytes=7e3bfa5fd02a0510
+packet	0	off=0	len=248	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=6fda7a976639f73f
+packet	1	off=0	len=1	data=248	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=249	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=361	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	38	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=vk.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	38	rc=0	n=9	used=503	bytes=7e3bfa5fd02a0510
+packet	0	off=0	len=248	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=6fda7a976639f73f
+packet	1	off=0	len=1	data=248	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=249	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=353	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=358	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=359	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=361	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=363	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=369	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	39	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=w3.org	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	39	rc=0	n=4	used=503	bytes=6f580faa6a3c7aba
+packet	0	off=0	len=248	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=d60e7fc0c5638aa9
+packet	1	off=0	len=1	data=248	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=249	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=361	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	40	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=w3.org	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	40	rc=0	n=9	used=503	bytes=6f580faa6a3c7aba
+packet	0	off=0	len=248	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=d60e7fc0c5638aa9
+packet	1	off=0	len=1	data=248	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=249	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=353	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=358	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=359	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=361	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=363	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=369	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	41	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=yandex.ru	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	41	rc=0	n=9	used=506	bytes=a28742a69f385bb8
+packet	0	off=0	len=251	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=516f56ca0bc001f7
+packet	1	off=0	len=1	data=251	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=252	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=356	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=361	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=362	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=364	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=366	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=372	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	42	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=www.microsoft.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	42	rc=0	n=4	used=514	bytes=d73d48fbf27ad6c2
+packet	0	off=0	len=259	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=3efc3d28523f7481
+packet	1	off=0	len=1	data=259	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=260	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=372	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	43	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=yandex.ru	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,midsld	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	43	rc=0	n=4	used=506	bytes=a28742a69f385bb8
+packet	0	off=0	len=251	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=516f56ca0bc001f7
+packet	1	off=0	len=1	data=251	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=112	data=252	fake=0	seq=0	ts=0	md5=0	payload=db6def233c9ade02
+packet	3	off=113	len=142	data=364	fake=0	seq=0	ts=0	md5=0	payload=626753a14b899ea5
+profile	tcp	44	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=icloud.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	44	rc=0	n=9	used=507	bytes=9a25c6010b046207
+packet	0	off=0	len=252	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=c86f962f781b7c0e
+packet	1	off=0	len=1	data=252	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=253	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=357	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=362	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=363	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=365	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=367	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=373	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	tcp	45	family=5	nstages=2
+stage	0	kind=1	blob=reasm_data	sni=www.microsoft.com	pos=	host=	tcp_seq=0	tcp_ts=-1000	tcp_md5=0	nodrop=0	seqovl=0	repeats=1
+stage	1	kind=2	blob=	sni=	pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1	host=	tcp_seq=0	tcp_ts=0	tcp_md5=0	nodrop=0	seqovl=0	repeats=0
+plan	tcp	45	rc=0	n=9	used=514	bytes=d73d48fbf27ad6c2
+packet	0	off=0	len=259	data=0	fake=1	seq=0	ts=-1000	md5=0	payload=3efc3d28523f7481
+packet	1	off=0	len=1	data=259	fake=0	seq=0	ts=0	md5=0	payload=af63cb4c8601cfa9
+packet	2	off=1	len=104	data=260	fake=0	seq=0	ts=0	md5=0	payload=543380b816eda996
+packet	3	off=105	len=5	data=364	fake=0	seq=0	ts=0	md5=0	payload=afb50280fa2bbd84
+packet	4	off=110	len=1	data=369	fake=0	seq=0	ts=0	md5=0	payload=af63e84c860200f0
+packet	5	off=111	len=2	data=370	fake=0	seq=0	ts=0	md5=0	payload=08c83e07b56ac923
+packet	6	off=113	len=2	data=372	fake=0	seq=0	ts=0	md5=0	payload=089c4507b5459a1d
+packet	7	off=115	len=6	data=374	fake=0	seq=0	ts=0	md5=0	payload=2a387191bf246c80
+packet	8	off=121	len=134	data=380	fake=0	seq=0	ts=0	md5=0	payload=ec7e058b7f3f50f0
+profile	quic	1	id=1	fake=1	fake_ttl=3	repeats=1	out_range=1	resize=0	split=	order=0
+profile	quic	2	id=2	fake=1	fake_ttl=3	repeats=2	out_range=2	resize=0	split=	order=0
+profile	quic	3	id=3	fake=1	fake_ttl=3	repeats=3	out_range=3	resize=0	split=	order=0
+profile	quic	4	id=4	fake=1	fake_ttl=3	repeats=4	out_range=4	resize=0	split=	order=0
+profile	quic	5	id=5	fake=1	fake_ttl=3	repeats=6	out_range=1	resize=0	split=	order=0
+profile	quic	6	id=6	fake=1	fake_ttl=0	repeats=1	out_range=1	resize=0	split=	order=0
+profile	quic	7	id=7	fake=1	fake_ttl=0	repeats=2	out_range=1	resize=0	split=	order=0
+profile	quic	8	id=8	fake=2	fake_ttl=3	repeats=1	out_range=1	resize=0	split=	order=0
+profile	quic	9	id=9	fake=2	fake_ttl=3	repeats=2	out_range=1	resize=0	split=	order=0
+profile	quic	10	id=10	fake=2	fake_ttl=3	repeats=4	out_range=1	resize=0	split=	order=0
+profile	quic	11	id=11	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=64	split=	order=0
+profile	quic	12	id=12	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=256	split=	order=0
+profile	quic	13	id=13	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=sni+1	order=0
+profile	quic	14	id=14	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=midsld	order=0
+profile	quic	15	id=15	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=sni+1,endhost-1	order=0
+profile	quic	16	id=16	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=	order=1
+profile	quic	17	id=17	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=	order=2
+profile	quic	18	id=18	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=sni+1	order=1
+profile	quic	19	id=19	fake=0	fake_ttl=0	repeats=0	out_range=0	resize=0	split=midsld	order=2
+profile	quic	20	id=20	fake=1	fake_ttl=3	repeats=2	out_range=2	resize=0	split=sni+1	order=0
+profile	quic	21	id=21	fake=1	fake_ttl=3	repeats=2	out_range=2	resize=256	split=	order=0
+profile	quic	22	id=22	fake=1	fake_ttl=3	repeats=4	out_range=4	resize=0	split=midsld	order=0
+profile	quic	23	id=23	fake=2	fake_ttl=3	repeats=2	out_range=1	resize=0	split=sni+1	order=0
+profile	quic	24	id=24	fake=2	fake_ttl=3	repeats=2	out_range=1	resize=0	split=	order=1
