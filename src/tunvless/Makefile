@@ -181,7 +181,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsybaseline dsymemgolden dsyautoref dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -348,6 +348,11 @@ $(T)/dsygoldenmatch: tests/dsygoldenmatch.c src/desync/dsygolden.h $(DESYNC_SRC)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsygoldenmatch.c $(DESYNC_SRC) src/lib/osrand.c
 
+DSY_BASELINE_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c src/desync/dsyplan.c src/desync/dsyqgold.c
+$(T)/dsybaseline: tests/dsybaseline.c tests/dsy-hello.h tests/desync1-baseline.txt $(DSY_BASELINE_SRC) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsybaseline.c $(DSY_BASELINE_SRC)
+
 $(T)/dsyplanmatch: tests/dsyplanmatch.c tests/dsy-hello.h src/desync/dsyhello.h src/desync/dsyblob.h src/desync/dsygolden.h src/desync/dsyplan.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsyplanmatch.c $(DESYNC_SRC) src/lib/osrand.c
@@ -359,6 +364,15 @@ $(T)/regdommatch: tests/regdommatch.c $(REGDOMAIN_SRC) ../backend-c/include/firc
 $(T)/dsymemmatch: tests/dsymemmatch.c src/desync/dsymem.c src/desync/dsymem.h src/desync/dsyqgold.h tests/dsymem-stage3.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsymemmatch.c src/desync/dsymem.c $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/dsymemgolden: tests/dsymemgolden.c tests/desync1-memory-v3.bin src/desync/dsymem.c src/desync/dsymem.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsymemgolden.c src/desync/dsymem.c $(REGDOMAIN_SRC) -lm -lpthread
+
+DSY_AUTOREF_SRC := $(DSY_BASELINE_SRC) src/desync/dsycat.c src/desync/dsymem.c src/desync/dsylearn.c $(REGDOMAIN_SRC)
+$(T)/dsyautoref: tests/dsyautoref.c tests/desync1-auto-ref.txt $(DSY_AUTOREF_SRC) src/desync/dsylearn.h ../backend-c/include/firc/regdomain.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/dsyautoref.c $(DSY_AUTOREF_SRC) -Wl,--gc-sections -lm -lpthread
 
 $(T)/dsycatmatch: tests/dsycatmatch.c src/desync/dsycat.c src/desync/dsycat.h src/desync/dsymem.c src/desync/dsymem.h src/desync/dsygolden.c src/desync/dsyqgold.c src/desync/dsyqgold.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
 	@mkdir -p $(T)
