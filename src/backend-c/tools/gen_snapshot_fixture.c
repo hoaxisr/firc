@@ -417,7 +417,7 @@ static int raw_exec_validate(const firc_d2_strategy_t *st, uint32_t *req_out, ch
     return 0;
 }
 
-static int make_raw_exec_fixture(const char *dir, FILE *manifest) {
+static __attribute__((noinline)) int make_raw_exec_fixture(const char *dir, FILE *manifest) {
     char doc[1024];
     if (build_raw_exec_doc(doc, sizeof doc) != 0) {
         fprintf(stderr, "gen_snapshot_fixture: raw_exec doc too long\n");

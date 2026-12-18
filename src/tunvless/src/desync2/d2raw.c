@@ -712,17 +712,13 @@ static enum d2_raw_plan_status emit_raw_stage(raw_plan_builder_t *pb, uint32_t p
                 bool has_ovl = false;
                 uint32_t ovl = 0;
                 int64_t stream_off = (int64_t)start;
-                if (st->seqovl > 0) {
-                    if (st->kind == FIRC_D2_OP_MULTISPLIT && i == 0) {
-                        has_ovl = true;
-                        ovl = st->seqovl;
-                        stream_off = (int64_t)start - (int64_t)ovl;
-                    } else if (st->kind == FIRC_D2_OP_MULTIDISORDER && i == 1 &&
-                               (uint32_t)st->seqovl < (uint32_t)cuts[0]) {
-                        has_ovl = true;
-                        ovl = st->seqovl;
-                        stream_off = (int64_t)start - (int64_t)ovl;
-                    }
+                if (st->seqovl > 0 &&
+                    ((st->kind == FIRC_D2_OP_MULTISPLIT && i == 0) ||
+                     (st->kind == FIRC_D2_OP_MULTIDISORDER && i == 1 &&
+                      (uint32_t)st->seqovl < (uint32_t)cuts[0]))) {
+                    has_ovl = true;
+                    ovl = st->seqovl;
+                    stream_off = (int64_t)start - (int64_t)ovl;
                 }
                 for (uint32_t rep = 0; rep < repeats && pb->err == D2_RAW_PLAN_OK; rep++) {
                     uint16_t gd = (pb->plan->frame_count > 0) ? st->delay_ms : 0u;

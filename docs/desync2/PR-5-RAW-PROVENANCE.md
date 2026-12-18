@@ -103,6 +103,8 @@ The S7 scope gap remains open and is not claimed complete: a single profile
 combining `tlsrec`/`split` with raw stages is still rejected `UNSUPPORTED` by
 `d2_raw_ir_check` at boot and by the flow/raw builders (whole-IPv6 raw-required
 strategies pass through unchanged before mutation; mixed flow-only + raw
-profiles are supported). Raw netns end-to-end tests require the separate
-raw-harness fixture/script work; S8 verification here is deterministic unit/fake
-I/O plus full-binary boot/CLI/control and link checks.
+profiles are supported). S8 verification combines deterministic unit/fake I/O
+and full-binary boot/CLI/control/link checks with the additive privileged raw
+netns harness (`tests/desync2/run-raw-netns.sh`, `rawcap.py` and the
+`d2_raw_exec.snap` fixture), which exercises raw execution wire assertions,
+raw-fd cleanup, passthrough non-applicability and bad-config startup refusals.

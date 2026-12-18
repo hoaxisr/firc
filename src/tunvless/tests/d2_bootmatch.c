@@ -28,6 +28,7 @@
 
 #define FLOW_ID "d2:576731815bd93a9821df09fdc2fe73c71bbe824e2cde85ef33ffba5d960039bd"
 #define RAW_ID "d2:bf5c94cbc78edabeda3780588f7ca0eae63220cb7b8723c7365833bb078a8a87"
+#define RAW_EXEC_ID "d2:2f8684c8b881bc8e63b9ef48819cd7ad557245458cbef8fe21004a43d4867b9d"
 #define MISSING_ID "d2:0000000000000000000000000000000000000000000000000000000000000000"
 
 static void check_ok(const char *what, int cond) {
@@ -338,11 +339,14 @@ static const d2_io_ops_t g_boot_stub_io = {
 static d2_attempt_t g_boot_att;
 
 static void __attribute__((noinline)) test_boot_raw_caps(void) {
-    size_t flow_len = 0, raw_len = 0;
+    size_t flow_len = 0, raw_len = 0, raw_exec_len = 0;
     uint8_t *flow = read_fixture("d2_flow.snap", &flow_len);
     uint8_t *raw = read_fixture("d2_raw.snap", &raw_len);
-    check_ok("raw caps fixtures exist", flow != NULL && raw != NULL);
-    if (flow == NULL || raw == NULL) { free(flow); free(raw); return; }
+    uint8_t *raw_exec = read_fixture("d2_raw_exec.snap", &raw_exec_len);
+    check_ok("raw caps fixtures exist", flow != NULL && raw != NULL && raw_exec != NULL);
+    if (flow == NULL || raw == NULL || raw_exec == NULL) {
+        free(flow); free(raw); free(raw_exec); return;
+    }
 
     d2_boot_t boot;
     firc_strategy_error_t err;
@@ -383,10 +387,30 @@ static void __attribute__((noinline)) test_boot_raw_caps(void) {
                  boot_failed_zeroed(&boot));
     d2_boot_free(&boot);
 
+    /* Checked-in executable raw fixture: missing caps refuse cleanly before
+     * pool allocation and close the snapshot fd; full caps accept it with the
+     * frozen 0x0f requirements and store the probed caps. */
+    fd = temp_file_fd(raw_exec, raw_exec_len);
+    fr = d2_boot_load_with_caps(fd, false, 0, RAW_EXEC_ID, &nocaps, &boot, &err);
+    check_ok("boot raw_exec missing caps rejected clean",
+             fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                 strstr(err.why, "missing capabilities:") != NULL && fd_is_closed(fd) &&
+                 boot_failed_zeroed(&boot) && !boot.caps_valid);
+    d2_boot_free(&boot);
+
+    fd = temp_file_fd(raw_exec, raw_exec_len);
+    fr = d2_boot_load_with_caps(fd, false, 0, RAW_EXEC_ID, &all, &boot, &err);
+    check("boot raw_exec full caps succeeds", FIRC_OK, fr);
+    check_ok("boot raw_exec view 0x0f, caps stored, pool ready, fd closed",
+             boot.pool_ready && boot.pool_arena != NULL && boot.view.ir != NULL &&
+                 boot.view.requirements == (FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_MASK) &&
+                 boot.caps_valid && boot.caps.bits == all.bits && fd_is_closed(fd));
+    d2_boot_free(&boot);
+
     /* Synthetic consuming raw IR view: capability checks and boot success. */
     firc_d2_ir_t *ir = make_boot_test_ir(1);
     check_ok("boot synthetic raw ir", ir != NULL);
-    if (ir == NULL) { free(flow); free(raw); return; }
+    if (ir == NULL) { free(flow); free(raw); free(raw_exec); return; }
     firc_snapshot_entry_t entry;
     memset(&entry, 0, sizeof entry);
     entry.compatible = true;
@@ -503,6 +527,7 @@ static void __attribute__((noinline)) test_boot_raw_caps(void) {
     free(ir);
     free(flow);
     free(raw);
+    free(raw_exec);
 }
 
 static void __attribute__((noinline)) test_boot(void) {

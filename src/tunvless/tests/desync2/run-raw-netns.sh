@@ -173,6 +173,7 @@ MONP=""
 BPID=""
 TUN_N=0
 BAD_WRAP=""
+BAD_WRAP_SCRIPT=""
 
 say() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$ART/stdout.log"; }
 say_err() { printf '%s\n' "$*" >&2; printf '%s\n' "$*" >> "$ART/stderr.log"; printf '%s\n' "$*" >> "$ART/stdout.log"; }
@@ -565,18 +566,21 @@ stop_d2() { if [ -n "${TP:-}" ]; then reap "$TP"; TP=""; fi; }
 stop_d1() { if [ -n "${D1P:-}" ]; then reap "$D1P"; D1P=""; fi; }
 
 start_capture() { # tag server-ip port
-  _ctag=$1; _csrv=$2; _cport=$3
+  # Keep helper temporaries distinct from caller variables (_cout/_pout/_cap):
+  # POSIX sh has no local scoping and clobbering _cout wrote the client result
+  # into frames-<tag>.json only for stop_capture to overwrite it.
+  _cap_tag=$1; _cap_srv=$2; _cap_port=$3
   stop_capture
-  _cout="$WORK/frames-$_ctag.json"
-  _crd="$WORK/cap.$_ctag.ready"
-  rm -f "$_cout" "$_crd"
-  printf '\n=== capture tag=%s iface=vs server=%s port=%s ===\n' "$_ctag" "$_csrv" "$_cport" >> "$ART/stdout.log"
+  _cap_out="$WORK/frames-$_cap_tag.json"
+  _cap_rd="$WORK/cap.$_cap_tag.ready"
+  rm -f "$_cap_out" "$_cap_rd"
+  printf '\n=== capture tag=%s iface=vs server=%s port=%s ===\n' "$_cap_tag" "$_cap_srv" "$_cap_port" >> "$ART/stdout.log"
   ip netns exec d2s "$PYBIN" -I -B "$HERE/rawcap.py" capture --iface vs \
-      --server-ip "$_csrv" --port "$_cport" --out "$_cout" --ready-file "$_crd" --timeout 70 \
+      --server-ip "$_cap_srv" --port "$_cap_port" --out "$_cap_out" --ready-file "$_cap_rd" --timeout 70 \
       >> "$WORK/capture.log" 2>&1 &
   CAPP=$!
-  if ! wait_file_nonempty "$_crd" 100; then
-    fail_check "raw capture $_ctag ready" "$(tail -n 5 "$WORK/capture.log" 2>/dev/null | tr '\n' ' ')"
+  if ! wait_file_nonempty "$_cap_rd" 100; then
+    fail_check "raw capture $_cap_tag ready" "$(tail -n 5 "$WORK/capture.log" 2>/dev/null | tr '\n' ' ')"
     stop_capture
     return 1
   fi
@@ -930,11 +934,16 @@ badcfg_run() { # tag fixture desc [argv...]
   ip netns exec d2r ip monitor link > "$_bmon" 2>&1 &
   MONP=$!
   sleep 0.05
-  printf '\n=== badcfg %s (%s) wrap=[%s] args=%s ===\n' "$_btag" "$_bdesc" "${BAD_WRAP:-}" "$*" >> "$ART/tun.log"
+  printf '\n=== badcfg %s (%s) wrap=[%s%s] args=%s ===\n' "$_btag" "$_bdesc" \
+      "${BAD_WRAP:-}" "${BAD_WRAP_SCRIPT:+script:$BAD_WRAP_SCRIPT}" "$*" >> "$ART/tun.log"
   (
     cd "$WORK" || exit 1
     exec 198<"$_bfix" || exit 1
-    if [ -n "${BAD_WRAP:-}" ]; then
+    if [ -n "${BAD_WRAP_SCRIPT:-}" ]; then
+      exec timeout 10 ip netns exec d2r "$BAD_WRAP_SCRIPT" "$BIN" --desync --control -d d20 \
+          -a 203.0.113.1/32 --tcp-port 3600 --tcp-pool 198.18.0.0/15 "$@" \
+          < /dev/null > "$_bevent" 2>> "$ART/tun.log"
+    elif [ -n "${BAD_WRAP:-}" ]; then
       exec timeout 10 ip netns exec d2r $BAD_WRAP "$BIN" --desync --control -d d20 -a 203.0.113.1/32 \
           --tcp-port 3600 --tcp-pool 198.18.0.0/15 "$@" < /dev/null > "$_bevent" 2>> "$ART/tun.log"
     else
@@ -1002,29 +1011,60 @@ PY
   fi
 
   # Missing raw capabilities: run the raw strategy as an unprivileged user
-  # (nobody) inside the router netns when setpriv can drop uid/caps.  Startup
+  # (nobody) inside the router netns when a helper can drop uid/caps.  Startup
   # must refuse with bad_config exit 2 before TUN/ready and never fall back.
-  if [ "$RAW_CAPS_OK" = 1 ] && command -v setpriv >/dev/null 2>&1; then
-    if ip netns exec d2r setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs true 2>/dev/null; then
-      ip netns exec d2r setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
-          "$PYBIN" -I -B "$HERE/rawcap.py" probe-caps > "$WORK/caps-nobody.out" 2>&1
+  # Util-linux setpriv is preferred; BusyBox setpriv has no --reuid, so as
+  # root fall back to a tiny Python setuid wrapper (capability drop via uid
+  # transition clears permitted/effective caps just like setpriv).
+  if [ "$RAW_CAPS_OK" = 1 ] && command -v setpriv >/dev/null 2>&1 && \
+     ip netns exec d2r setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs true 2>/dev/null; then
+    ip netns exec d2r setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+        "$PYBIN" -I -B "$HERE/rawcap.py" probe-caps > "$WORK/caps-nobody.out" 2>&1
+    _nrc=$?
+    if [ "$_nrc" = 77 ]; then
+      BAD_WRAP="setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs"
+      badcfg_run no_caps "$RAW_EXEC_SNAP" "raw strategy with dropped capabilities refused before TUN" \
+          --desync2-id "$D2_RAW_EXEC_ID" --desync2-snapshot-fd 198
+      BAD_WRAP=""
+    else
+      skip_check "badcfg raw_caps_missing: capability drop probe" \
+          "dropped-caps probe rc=$_nrc (expected 77 raw unavailable): $(tail -n 2 "$WORK/caps-nobody.out" 2>/dev/null | tr '\n' ' ')"
+    fi
+  elif [ "$RAW_CAPS_OK" = 1 ] && [ "$(id -u)" = 0 ]; then
+    cat > "$WORK/drop_priv.py" <<'PY'
+import os, sys
+os.setgroups([])
+os.setgid(65534)
+os.setuid(65534)
+if os.getuid() != 65534 or os.geteuid() != 65534:
+    sys.exit(126)
+os.execvp(sys.argv[1], sys.argv[1:])
+PY
+    cat > "$WORK/drop_priv.sh" <<EOF
+#!/bin/sh
+exec "$PYBIN" -I -B "$WORK/drop_priv.py" "\$@"
+EOF
+    chmod 0755 "$WORK/drop_priv.sh"
+    if ip netns exec d2r "$WORK/drop_priv.sh" true 2>/dev/null; then
+      ip netns exec d2r "$WORK/drop_priv.sh" "$PYBIN" -I -B "$HERE/rawcap.py" probe-caps \
+          > "$WORK/caps-nobody.out" 2>&1
       _nrc=$?
       if [ "$_nrc" = 77 ]; then
-        BAD_WRAP="setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs"
+        BAD_WRAP_SCRIPT="$WORK/drop_priv.sh"
         badcfg_run no_caps "$RAW_EXEC_SNAP" "raw strategy with dropped capabilities refused before TUN" \
             --desync2-id "$D2_RAW_EXEC_ID" --desync2-snapshot-fd 198
-        BAD_WRAP=""
+        BAD_WRAP_SCRIPT=""
       else
         skip_check "badcfg raw_caps_missing: capability drop probe" \
             "dropped-caps probe rc=$_nrc (expected 77 raw unavailable): $(tail -n 2 "$WORK/caps-nobody.out" 2>/dev/null | tr '\n' ' ')"
       fi
     else
       skip_check "badcfg raw_caps_missing: capability drop unavailable" \
-          "setpriv cannot switch to nobody in this namespace"
+          "setuid helper cannot switch to nobody in this namespace"
     fi
   else
     skip_check "badcfg raw_caps_missing: capability drop unavailable" \
-        "setpriv unavailable or caps probe not usable"
+        "no usable uid/capability drop helper or caps probe not usable"
   fi
 }
 

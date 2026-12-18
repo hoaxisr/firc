@@ -292,7 +292,7 @@ static firc_d2_ir_t *rir_finish(const rir_t *r) {
     off += (size_t)r->asset_len;
     uint8_t *raw = calloc(1, off);
     if (raw == NULL) { return NULL; }
-    firc_d2_ir_t *ir = (firc_d2_ir_t *)(void *)raw;
+    firc_d2_ir_t *ir = (firc_d2_ir_t *)raw;
     ir->abi_version = FIRC_D2_IR_ABI_VERSION;
     ir->schema_version = FIRC_D2_IR_SCHEMA_VERSION;
     ir->protocols = FIRC_PROTO_TCP;
@@ -426,6 +426,7 @@ typedef struct fr_send_slot {
     ssize_t rc;
 } fr_send_slot_t;
 
+/* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): test-only fake state, not hot data */
 typedef struct fake_raw {
     int next_fd;
     /* attrs */
@@ -828,7 +829,7 @@ static ssize_t fr_sendto(int fd, const void *buf, size_t len, int flags,
     if (addr == NULL || addrlen != (socklen_t)sizeof(struct sockaddr_in)) {
         fr.send_addr_bad++;
     } else {
-        const struct sockaddr_in *dst = (const struct sockaddr_in *)(const void *)addr;
+        const struct sockaddr_in *dst = (const struct sockaddr_in *)addr;
         if (dst->sin_family != AF_INET) { fr.send_addr_bad++; }
         memcpy(fr.last_send_ip, &dst->sin_addr.s_addr, 4);
         fr.last_send_port = ntohs(dst->sin_port);
@@ -1450,7 +1451,7 @@ static void __attribute__((noinline)) test_raw_sock(void) {
           d2_raw_sock_open(&ops, &attrs, &ledger, &socks[D2_RAW_FDS], why, sizeof why));
     check("fd quota: 9th makes no socket() call", sockets_before, fr.socket_calls);
     check("fd quota: 9th leaves ledger at 8", D2_RAW_FDS, ledger.fds_used);
-    check("fd quota: 9th failure counted", 1, ledger.fd_acquire_failures);
+    check("fd quota: 9th failure counted", 1, (long)ledger.fd_acquire_failures);
     check("fd quota: close one", 1, d2_raw_sock_close(&ops, &socks[3]) == 1);
     check("fd quota: ledger at 7", D2_RAW_FDS - 1, ledger.fds_used);
     check("fd quota: reacquire succeeds", D2_RAW_SOCK_OK,
@@ -2279,14 +2280,18 @@ static void __attribute__((noinline)) test_plan_fixtures(void) {
     FILE *f = fopen(path, "rb");
     check_ok("fixture raw: open", f != NULL);
     if (f == NULL) { return; }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    rewind(f);
     uint8_t *raw = NULL;
-    long raw_len = sz;
-    if (sz > 0) {
-        raw = malloc((size_t)sz);
-        if (raw != NULL && fread(raw, 1, (size_t)sz, f) != (size_t)sz) { free(raw); raw = NULL; }
+    long raw_len = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            raw = malloc((size_t)sz);
+            if (raw != NULL && fread(raw, 1, (size_t)sz, f) != (size_t)sz) {
+                free(raw);
+                raw = NULL;
+            }
+            if (raw != NULL) { raw_len = sz; }
+        }
     }
     fclose(f);
     check_ok("fixture raw: read", raw != NULL && raw_len > 0);
@@ -2327,16 +2332,17 @@ static void __attribute__((noinline)) test_plan_fixtures(void) {
     f = fopen(path, "rb");
     check_ok("fixture flow: open", f != NULL);
     if (f == NULL) { return; }
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    rewind(f);
     uint8_t *flow = NULL;
-    long flow_len = sz;
-    if (sz > 0) {
-        flow = malloc((size_t)sz);
-        if (flow != NULL && fread(flow, 1, (size_t)sz, f) != (size_t)sz) {
-            free(flow);
-            flow = NULL;
+    long flow_len = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            flow = malloc((size_t)sz);
+            if (flow != NULL && fread(flow, 1, (size_t)sz, f) != (size_t)sz) {
+                free(flow);
+                flow = NULL;
+            }
+            if (flow != NULL) { flow_len = sz; }
         }
     }
     fclose(f);
@@ -2631,7 +2637,7 @@ static void __attribute__((noinline)) test_plan_limits_and_errors(void) {
 
     rir_init(&r);
     p = rir_profile(&r, FIRC_D2_PAYLOAD_ALL);
-    fake = rir_stage(&r, p, FIRC_D2_OP_FAKE); /* missing blob */
+    (void)rir_stage(&r, p, FIRC_D2_OP_FAKE); /* missing blob */
     irx = rir_finish(&r);
     check("fake missing blob: UNSUPPORTED", D2_RAW_PLAN_UNSUPPORTED, d2_raw_ir_check(irx));
     free(irx);
@@ -2647,7 +2653,7 @@ static void __attribute__((noinline)) test_plan_limits_and_errors(void) {
 
     rir_init(&r);
     p = rir_profile(&r, FIRC_D2_PAYLOAD_ALL);
-    m = rir_stage(&r, p, FIRC_D2_OP_MULTISPLIT); /* no positions */
+    (void)rir_stage(&r, p, FIRC_D2_OP_MULTISPLIT); /* no positions */
     irx = rir_finish(&r);
     check("multi no positions: UNSUPPORTED", D2_RAW_PLAN_UNSUPPORTED, d2_raw_ir_check(irx));
     check("multi no positions: plan UNSUPPORTED", D2_RAW_PLAN_UNSUPPORTED,

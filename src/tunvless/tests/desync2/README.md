@@ -244,10 +244,11 @@ passed verbatim through inherited read-only FD 198.
   tunnel on `d10` serves HTTP before and after the failing raw starts; corrupt
   `d2_raw_exec.snap`, the fake-only non-consuming `d2_raw.snap`, an undersized
   `--desync2-reserve 1` (when supported), and a raw startup with capabilities
-  dropped to `nobody` via `setpriv` (when the namespace allows it) must each
-  exit 2, emit no control `ready`, emit a valid JSON `bad_config` event, and
-  create no TUN `d20` (observed via `ip monitor link` and post-check); no
-  leftover D2 process remains in `d2r`.
+  dropped to `nobody` via util-linux `setpriv` (or the root setuid helper on
+  BusyBox systems whose `setpriv` lacks `--reuid`; skipped when the namespace
+  cannot switch uid) must each exit 2, emit no control `ready`, emit a valid
+  JSON `bad_config` event, and create no TUN `d20` (observed via `ip monitor
+  link` and post-check); no leftover D2 process remains in `d2r`.
 - **Flow case**: focused flow-only regression on `d2_flow.snap` (split TLS +
   HTTP GET byte-exact) plus D1 pinned HTTP coexistence while the D2 tunnel is
   running.
@@ -263,13 +264,12 @@ full parsed TCP/IP fields/payload hashes, `verify-wire-*.json`,
 
 Limitations / notes:
 
-- **S8 dependency**: the integrated raw execution path (PR-5 S8) is not part
-  of this branch's production C; when the binary is still the flow-only build,
-  raw startup refuses with a `flow-only` `bad_config` reason and the harness
-  skips the raw case with exit 77 (distinct from missing caps: the independent
-  caps probe must have succeeded first).  The harness is ready to run against
-  the merged S8 binary in a privileged VM/CI gate; it does not claim to have
-  executed raw e2e on this branch.
+- **S8 integration**: the PR-5 S8 raw execution path is integrated in the
+  tunvless production build (`d2boot`/`d2engine`/`d2dial`/`d2raw`/`d2caps`),
+  and the privileged raw netns case runs against that binary.  If the harness
+  is pointed at an older flow-only binary, raw startup refuses with a
+  `flow-only` `bad_config` reason and the raw case skips with exit 77 (distinct
+  from missing caps: the independent caps probe must have succeeded first).
 - **Same-profile tlsrec/split + raw gap**: PR-5 S7 deliberately rejects a
   single profile mixing flow stages (`tlsrec`/`split`) with raw stages as
   `UNSUPPORTED`; `d2_raw_exec.snap` is raw-only and avoids this undefined

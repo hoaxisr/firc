@@ -320,6 +320,7 @@ typedef struct rf_send_action {
     int err;
 } rf_send_action_t;
 
+/* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): test-only fake state, not hot data */
 typedef struct raw_fake {
     int op[1024];
     int op_count;
@@ -802,7 +803,7 @@ static ssize_t rf_sendto(int fd, const void *buf, size_t len, int flags,
     if (addr == NULL || addrlen != (socklen_t)sizeof(struct sockaddr_in)) {
         rf.send_addr_bad++;
     } else {
-        const struct sockaddr_in *dst = (const struct sockaddr_in *)(const void *)addr;
+        const struct sockaddr_in *dst = (const struct sockaddr_in *)addr;
         if (dst->sin_family != AF_INET) { rf.send_addr_bad++; }
         memcpy(rf.last_dst_ip, &dst->sin_addr.s_addr, 4);
         rf.last_dst_port = ntohs(dst->sin_port);
@@ -1620,8 +1621,8 @@ static void test_socket_open_failures(void) {
         } else {
             check(label, 1, rf.raw_close_calls);
             check(label, 0, rf.raw_double_close);
-            check(label, 1, g_ledger.fd_acquires);
-            check(label, 1, g_ledger.fd_releases);
+            check(label, 1, (long)g_ledger.fd_acquires);
+            check(label, 1, (long)g_ledger.fd_releases);
         }
         if (c == 2) { check(label, 1, rf.raw_mark_set_calls); }
         if (c == 3) { check(label, 1, rf.raw_binddev_set_calls); }

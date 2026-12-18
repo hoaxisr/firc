@@ -93,7 +93,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     ASSERT(derive_fail_ir != NULL);
     derive_fail_ir->protocols = FIRC_PROTO_UDP;
 
-    firc_snapshot_entry_t d1;
+    static firc_snapshot_entry_t d1;
     memset(&d1, 0, sizeof d1);
     snprintf(d1.id, sizeof d1.id, "%s", "d1:placeholder");
     d1.name = "unused";
@@ -103,7 +103,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     d1.compatible = false;
     snprintf(d1.unavailable_reason, sizeof d1.unavailable_reason, "%s", "stale");
 
-    firc_snapshot_entry_t d2;
+    static firc_snapshot_entry_t d2;
     memset(&d2, 0, sizeof d2);
     snprintf(d2.id, sizeof d2.id, "%s", "d2:placeholder");
     d2.engine = FIRC_ENGINE_DESYNC2;
@@ -113,7 +113,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     snprintf(d2.unavailable_reason, sizeof d2.unavailable_reason, "%s", "stale");
     d2.ir = flow->ir;
 
-    firc_snapshot_entry_t raw_d2;
+    static firc_snapshot_entry_t raw_d2;
     memset(&raw_d2, 0, sizeof raw_d2);
     snprintf(raw_d2.id, sizeof raw_d2.id, "%s", "d2:raw");
     raw_d2.engine = FIRC_ENGINE_DESYNC2;
@@ -123,7 +123,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     snprintf(raw_d2.unavailable_reason, sizeof raw_d2.unavailable_reason, "%s", "stale raw");
     raw_d2.ir = raw->ir;
 
-    firc_snapshot_entry_t mixed_d2;
+    static firc_snapshot_entry_t mixed_d2;
     memset(&mixed_d2, 0, sizeof mixed_d2);
     snprintf(mixed_d2.id, sizeof mixed_d2.id, "%s", "d2:mixed");
     mixed_d2.engine = FIRC_ENGINE_DESYNC2;
@@ -133,7 +133,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     snprintf(mixed_d2.unavailable_reason, sizeof mixed_d2.unavailable_reason, "%s", "stale mixed");
     mixed_d2.ir = mixed->ir;
 
-    firc_snapshot_entry_t same_d2;
+    static firc_snapshot_entry_t same_d2;
     memset(&same_d2, 0, sizeof same_d2);
     snprintf(same_d2.id, sizeof same_d2.id, "%s", "d2:same");
     same_d2.engine = FIRC_ENGINE_DESYNC2;
@@ -143,7 +143,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     snprintf(same_d2.unavailable_reason, sizeof same_d2.unavailable_reason, "%s", "stale same");
     same_d2.ir = same_profile->ir;
 
-    firc_snapshot_entry_t derive_fail;
+    static firc_snapshot_entry_t derive_fail;
     memset(&derive_fail, 0, sizeof derive_fail);
     snprintf(derive_fail.id, sizeof derive_fail.id, "%s", "d2:derive-fail");
     derive_fail.engine = FIRC_ENGINE_DESYNC2;
@@ -152,7 +152,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     derive_fail.compatible = true;
     derive_fail.ir = derive_fail_ir;
 
-    firc_snapshot_entry_t no_ir;
+    static firc_snapshot_entry_t no_ir;
     memset(&no_ir, 0, sizeof no_ir);
     snprintf(no_ir.id, sizeof no_ir.id, "%s", "d2:noir");
     no_ir.engine = FIRC_ENGINE_DESYNC2;
@@ -160,14 +160,14 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     no_ir.valid = true;
     no_ir.compatible = true;
 
-    firc_snapshot_entry_t invalid_d2;
+    static firc_snapshot_entry_t invalid_d2;
     memset(&invalid_d2, 0, sizeof invalid_d2);
     invalid_d2.engine = FIRC_ENGINE_DESYNC2;
     invalid_d2.source = FIRC_SOURCE_EXTERNAL_D2;
     invalid_d2.valid = false;
     invalid_d2.compatible = true;
 
-    firc_snapshot_entry_t invalid_preserves_reason;
+    static firc_snapshot_entry_t invalid_preserves_reason;
     memset(&invalid_preserves_reason, 0, sizeof invalid_preserves_reason);
     invalid_preserves_reason.engine = FIRC_ENGINE_DESYNC1;
     invalid_preserves_reason.source = FIRC_SOURCE_BUILTIN_D1;
@@ -176,7 +176,7 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     snprintf(invalid_preserves_reason.unavailable_reason,
              sizeof invalid_preserves_reason.unavailable_reason, "%s", "schema broken");
 
-    firc_snapshot_entry_t wrong_engine;
+    static firc_snapshot_entry_t wrong_engine;
     memset(&wrong_engine, 0, sizeof wrong_engine);
     wrong_engine.engine = FIRC_ENGINE_DESYNC2;
     wrong_engine.source = FIRC_SOURCE_BUILTIN_D1;
@@ -238,7 +238,13 @@ TEST static_compat_flow_raw_mixed_and_invalid(void) {
     ASSERT(!wrong_engine.compatible);
     ASSERT_STR_EQ("unsupported strategy source or engine", wrong_engine.unavailable_reason);
 
-    firc_snapshot_entry_t entries[7] = {d1, d2, raw_d2, mixed_d2, same_d2, derive_fail, invalid_d2};
+    /* Static storage keeps this test's frame small (7 full snapshot entries
+       would exceed the 2048-byte frame budget); the function runs once and
+       fills every entry before use. */
+    static firc_snapshot_entry_t entries[7];
+    firc_snapshot_entry_t *const entry_srcs[7] = {&d1, &d2, &raw_d2, &mixed_d2, &same_d2,
+                                                  &derive_fail, &invalid_d2};
+    for (size_t i = 0; i < 7; i++) { entries[i] = *entry_srcs[i]; }
     firc_snapshot_t snap = {.abi_version = 1, .count = 7, .entries = entries};
     for (size_t i = 0; i < snap.count; i++) {
         entries[i].compatible = false;

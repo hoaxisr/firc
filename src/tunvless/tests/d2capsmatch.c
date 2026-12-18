@@ -229,7 +229,7 @@ static int fake_bind(int fd, const struct sockaddr *addr, socklen_t len) {
         errno = EADDRINUSE;
         return -1;
     }
-    const struct sockaddr_in *a = (const struct sockaddr_in *)(const void *)addr;
+    const struct sockaddr_in *a = (const struct sockaddr_in *)addr;
     if (a->sin_family != AF_INET || a->sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
         a->sin_port != 0) {
         errno = EINVAL;
@@ -272,7 +272,7 @@ static int fake_connect(int fd, const struct sockaddr *addr, socklen_t len) {
         errno = ECONNREFUSED;
         return -1;
     }
-    const struct sockaddr_in *a = (const struct sockaddr_in *)(const void *)addr;
+    const struct sockaddr_in *a = (const struct sockaddr_in *)addr;
     if (fd != fc.client_fd || a->sin_family != AF_INET ||
         a->sin_addr.s_addr != htonl(INADDR_LOOPBACK) || a->sin_port != htons(54321)) {
         errno = EINVAL;
