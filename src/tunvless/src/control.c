@@ -316,3 +316,116 @@ void ctl_emit_dsy_reset(size_t keys) {
     int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"reset\":true,\"keys\":%zu}\n", keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
+
+static int json_id_bytes(char *out, size_t cap, const uint8_t *id, size_t len) {
+    if (out == NULL || cap < 3u) return 0;
+    if (id == NULL || len == 0u || len > 128u) return 0;
+    char tmp[132];
+    memcpy(tmp, id, len);
+    tmp[len] = 0;
+    if (strlen(tmp) != len) return 0; /* embedded NUL: never emit malformed ID */
+    return (int)ctl_json_str_trunc(out, cap, tmp);
+}
+
+void ctl_emit_dsy_row(const struct ctl_dsy_row *r) {
+    if (r == NULL || r->host == NULL || r->engine == NULL) return;
+    bool d2 = strcmp(r->engine, "desync2") == 0;
+    bool d1 = strcmp(r->engine, "desync1") == 0;
+    if (!d1 && !d2) return;
+    if (d2 && (r->has_legacy_slot || r->strategy_id == NULL || r->strategy_id_len == 0u))
+        return; /* never fall back to id:0 for D2 */
+    if (d1 && (!r->has_legacy_slot || r->legacy_slot < 0 || r->legacy_slot > 45)) return;
+    char l[1024];
+    char tmp[320];
+    size_t o = 0;
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"key\":");
+    if (n <= 0 || (size_t)n >= sizeof l) return;
+    o = (size_t)n;
+    size_t k = ctl_json_str_trunc(tmp, sizeof tmp, r->host);
+    if (k == 0 || o + k + 1u >= sizeof l) return;
+    memcpy(l + o, tmp, k);
+    o += k;
+    l[o] = '\0';
+    if (d1) {
+        n = snprintf(l + o, sizeof l - o, ",\"id\":%d,\"legacySlot\":%d", r->legacy_slot, r->legacy_slot);
+        if (n <= 0 || (size_t)n >= sizeof l - o) return;
+        o += (size_t)n;
+        n = snprintf(l + o, sizeof l - o, ",\"engine\":\"desync1\",\"strategyId\":");
+    } else {
+        n = snprintf(l + o, sizeof l - o, ",\"engine\":\"desync2\",\"strategyId\":");
+    }
+    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
+    k = (size_t)json_id_bytes(tmp, sizeof tmp, r->strategy_id, r->strategy_id_len);
+    if (k == 0 || o + k + 1u >= sizeof l) return;
+    memcpy(l + o, tmp, k);
+    o += k;
+    l[o] = '\0';
+    n = snprintf(l + o, sizeof l - o, ",\"strategyName\":");
+    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
+    size_t rem = sizeof l - o;
+    if (rem <= 210u) return; /* leave room for numeric/via/closed/keys suffix */
+    size_t name_cap = rem - 210u;
+    if (name_cap > sizeof tmp) name_cap = sizeof tmp;
+    k = ctl_json_str_trunc(tmp, name_cap, r->strategy_name != NULL ? r->strategy_name : "");
+    if (k == 0 || o + k + 1u >= sizeof l) return;
+    memcpy(l + o, tmp, k);
+    o += k;
+    l[o] = '\0';
+    n = snprintf(l + o, sizeof l - o,
+                 ",\"wins\":%" PRIu32 ",\"losses\":%" PRIu32 ",\"at\":%" PRIu64
+                 ",\"proto\":\"%s\",\"closed\":%s",
+                 r->wins, r->losses, r->at, d2 ? "tcp" : (r->quic ? "quic" : "tcp"),
+                 r->closed ? "true" : "false");
+    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
+    l[o] = '\0';
+    bool fb = r->via && strcmp(r->via, "fallback") == 0;
+    if (fb && r->learning) {
+        n = snprintf(l + o, sizeof l - o, ",\"via\":\"fallback\",\"learning\":true");
+    } else if (fb && r->retry_at) {
+        n = snprintf(l + o, sizeof l - o, ",\"via\":\"fallback\",\"retryAt\":%" PRIu64, r->retry_at);
+    } else if (r->via) {
+        n = snprintf(l + o, sizeof l - o, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
+    } else {
+        n = 0;
+    }
+    if (n < 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
+    l[o] = '\0';
+    n = snprintf(l + o, sizeof l - o, ",\"keys\":%zu}\n", r->keys);
+    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
+    emit(l, o);
+}
+
+void ctl_emit_policy(const char *state, const char *path, uint64_t durable_gen,
+                     const char *last_save_error) {
+    const char *st = "active";
+    if (state != NULL && strcmp(state, "error") == 0) st = "error";
+    else if (state != NULL && strcmp(state, "manual") == 0) st = "manual";
+    else if (state != NULL && strcmp(state, "active") == 0) st = "active";
+    char l[1024], p[300], e[300];
+    if (ctl_json_str_trunc(p, sizeof p, path != NULL ? path : "") == 0) return;
+    if (ctl_json_str_trunc(e, sizeof e, last_save_error != NULL ? last_save_error : "") == 0) return;
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"policy\",\"state\":\"%s\",\"path\":%s,\"durableGen\":%" PRIu64
+                     ",\"lastSaveError\":%s}\n",
+                     st, p, durable_gen, e);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_policy_op_clear(uint64_t seq, bool ok, const char *error, const char *error_kind) {
+    const char *kind = "other";
+    if (error_kind != NULL && strcmp(error_kind, "io_failed") == 0) kind = "io_failed";
+    else if (error_kind != NULL && strcmp(error_kind, "durability_unknown") == 0)
+        kind = "durability_unknown";
+    char l[1024], e[600];
+    if (ctl_json_str_trunc(e, sizeof e, error != NULL ? error : "") == 0) return;
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":%" PRIu64
+                     ",\"ok\":%s,\"error\":%s,\"errorKind\":\"%s\"}\n",
+                     seq, ok ? "true" : "false", e, kind);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}

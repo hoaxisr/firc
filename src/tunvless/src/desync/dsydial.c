@@ -23,6 +23,9 @@
 #include "dsyquic.h"
 #include "dsyqplay.h"
 #include "dsylearn.h"
+#include "dsyadapter_d1.h"
+#include "dsypolicy.h"
+#include "dsypolicy_rt.h"
 #include "../control.h"
 #include "sockmark.h"
 
@@ -76,6 +79,10 @@ struct dsy_sess {
     unsigned char addr[16];
     struct dsy_fsm fsm;
     struct dsy_cat cat;
+    struct pol_stream pst;
+    struct pol_candidate_ref pcur;
+    uint8_t pst_active;
+    uint8_t pcur_valid;
     uint64_t hold_due_ms;
     uint64_t trial_due_ms;
     uint64_t flow_due_ms;
@@ -84,6 +91,7 @@ struct dsy_sess {
 };
 
 static struct dsy_mem *g_mem;
+static struct dsypolicy_rt *g_rt; /* non-NULL only in --desync-policy auto mode */
 static uint32_t g_mark;
 static uint32_t g_fallback_mark;
 static int g_fallback_up;
@@ -95,6 +103,37 @@ static struct dsy_pin g_pin;
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool dsy_pinned(void) { return g_pin_set != 0; }
+static int dsy_pol_active(void) {
+    return g_rt != NULL && dsypolicy_rt_pol(g_rt) != NULL;
+}
+static struct pol_ctx *dsy_pol(void) { return dsypolicy_rt_pol(g_rt); }
+static uint8_t dsy_pol_proto(enum dsy_proto p) {
+    return p == DSY_QUIC ? (uint8_t)POL_PROTO_QUIC : (uint8_t)POL_PROTO_TCP;
+}
+
+/* Central idempotent stream-lease release: all paths (close, clear, take,
+ * to_fallback, qdone, fallback loss, new race, pinned teardown) go through
+ * here so neither legacy D1 concurrency slots nor policy leases leak or
+ * double-decrement. */
+static void dsy_release_stream(struct dsy_sess *s) {
+    if (s == NULL) return;
+    if (dsy_pol_active()) {
+        if (s->pst_active) {
+            pol_stream_end(dsy_pol(), &s->pst);
+            s->pst_active = 0;
+        }
+        s->cat_active = 0;
+        s->pcur_valid = 0;
+        return;
+    }
+    if (s->cat_active) {
+        dsycat_end(&s->cat);
+        s->cat_active = 0;
+    }
+}
+
+static void dsy_pol_apply_result(struct dsy_sess *s, const struct pol_result *r);
+static int dsy_mem_learned_any(enum dsy_proto p, const char *sni, uint8_t *id);
 
 static uint64_t dsy_now_ms(void) {
     struct timespec ts;
@@ -190,6 +229,14 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
 }
 
 static uint8_t dsy_cur_id(const struct dsy_sess *s) {
+    if (dsy_pol_active()) {
+        if (!s->pcur_valid) return 0;
+        const struct pol_candidate_desc *d =
+            pol_candidate_desc_at(dsy_pol(), s->pcur.index);
+        if (d == NULL || d->engine != POL_ENGINE_D1 || d->has_legacy_slot != 1u ||
+            d->legacy_slot < 0) return 0;
+        return (uint8_t)d->legacy_slot;
+    }
     return s->cat.cur < s->cat.n ? s->cat.order[s->cat.cur] : 0;
 }
 
@@ -224,20 +271,32 @@ static void dsy_log_dial(const char *sni, const char *why, uint64_t ms) {
 static void dsy_relearn(struct dsy_sess *s) {
     if (dsy_pinned()) return;
     uint8_t id;
-    if (!dsymem_learned(g_mem, s->cat.proto, s->cat.sni, dsy_now_s(), &id))
+    if (!dsy_mem_learned_any(s->cat.proto, s->cat.sni, &id))
         dsylearn_submit(s->cat.proto, s->cat.sni, s->addr, s->port, dsy_now_ms());
 }
 
 static void dsy_cat_fail(struct dsy_sess *s, const char *reason) {
     uint64_t lat = strcmp(reason, "play") != 0 && s->arm_ms ? dsy_now_ms() - s->arm_ms : 0;
     dsy_log_attempt(s, "loss", reason, lat);
-    dsycat_verdict(&s->cat, 0, 0, reason, dsy_now_s());
+    if (dsy_pol_active()) {
+        struct pol_result r;
+        dsy_ad1_result_loss(&r, reason, 0u, 1u, (uint8_t)POL_RETRY_NONE);
+        dsy_pol_apply_result(s, &r);
+    } else {
+        dsycat_verdict(&s->cat, 0, 0, reason, dsy_now_s());
+    }
     if (!dsy_pinned() && s->path == DP_LEARNED) dsy_relearn(s);
 }
 
 static void dsy_cat_win(struct dsy_sess *s, uint32_t latency_ms) {
     dsy_log_attempt(s, "win", "ok", latency_ms);
-    dsycat_verdict(&s->cat, 1, latency_ms, "ok", dsy_now_s());
+    if (dsy_pol_active()) {
+        struct pol_result r;
+        dsy_ad1_result_win(&r, latency_ms);
+        dsy_pol_apply_result(s, &r);
+    } else {
+        dsycat_verdict(&s->cat, 1, latency_ms, "ok", dsy_now_s());
+    }
 }
 
 static enum dsy_act dsy_step(struct dsy_sess *s, enum dsy_ev ev) {
@@ -246,6 +305,127 @@ static enum dsy_act dsy_step(struct dsy_sess *s, enum dsy_ev ev) {
 }
 
 static int dsy_fallback_up(void) { return __atomic_load_n(&g_fallback_up, __ATOMIC_SEQ_CST); }
+
+/* ---- policy-mode stream helpers (D1 adapter, PR-6 WP3) ------------------ */
+
+static int dsy_pol_begin_stream(struct dsy_sess *s, enum dsy_proto proto, const char *sni,
+                                const struct pol_candidate_ref *front, int learned_boost) {
+    char sn[sizeof s->cat.sni];
+    size_t i = 0;
+    if (sni != NULL) {
+        for (; sni[i] && i + 1 < sizeof sn; i++) {
+            char c = sni[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            sn[i] = c;
+        }
+    }
+    sn[i] = 0;
+    dsy_release_stream(s);
+    memset(&s->pst, 0, sizeof s->pst);
+    s->pcur_valid = 0;
+    memset(&s->cat, 0, sizeof s->cat);
+    s->cat.proto = proto;
+    snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sn);
+    int rc = pol_stream_begin(dsy_pol(), dsy_pol_proto(proto), s->cat.sni, dsy_now_s(),
+                              g_fallback_mark != 0, dsy_fallback_up(), front, learned_boost,
+                              &s->pst);
+    if (rc != POL_OK) {
+        fprintf(stderr, "tunvless[warn]: desync policy: cannot begin stream (%d)\n", rc);
+        memset(&s->pst, 0, sizeof s->pst);
+        s->pst_active = 0;
+        s->cat_active = 0;
+        return -1;
+    }
+    s->pst_active = 1;
+    s->cat_active = 1;
+    return 0;
+}
+
+static void dsy_pol_apply_result(struct dsy_sess *s, const struct pol_result *r) {
+    if (!s->pcur_valid) return;
+    int rc = pol_stream_verdict(dsy_pol(), &s->pst, &s->pcur, r, dsy_now_s(), dsy_now_ms());
+    if (rc == POL_STALE) {
+        char host[256];
+        fprintf(stderr, "tunvless[debug]: desync %s: policy verdict dropped: the memory changed\n",
+                dsy_safe_host(s->cat.sni, host, sizeof host));
+        dsy_release_stream(s);
+    } else if (rc != POL_OK) {
+        fprintf(stderr, "tunvless[warn]: desync policy: verdict error (%d)\n", rc);
+    }
+    s->pcur_valid = 0;
+}
+
+/* Returns 1 with the current D1 slot in *slot_out, 0 exhausted/stale. */
+static int dsy_pol_stream_next_slot(struct dsy_sess *s, int *slot_out) {
+    struct pol_ctx *p = dsy_pol();
+    if (p == NULL || !s->pst_active) return 0;
+    for (;;) {
+        struct pol_candidate_ref ref;
+        int rc = pol_stream_next(p, &s->pst, &ref, dsy_now_s());
+        if (rc == 1) {
+            const struct pol_candidate_desc *d = pol_candidate_desc_at(p, ref.index);
+            if (d == NULL || d->engine != POL_ENGINE_D1 || d->has_legacy_slot != 1u) {
+                struct pol_result nr;
+                dsy_ad1_result_na(&nr);
+                int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
+                continue;
+            }
+            int slot = d->legacy_slot;
+            int max = s->cat.proto == DSY_QUIC ? DSY_QCAT_MAX : DSY_MEM_MAX - 1;
+            if (slot < 0 || slot > max) {
+                struct pol_result nr;
+                dsy_ad1_result_na(&nr);
+                int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
+                continue;
+            }
+            s->pcur = ref;
+            s->pcur_valid = 1;
+            *slot_out = slot;
+            return 1;
+        }
+        if (rc == 0) return 0;
+        if (rc == POL_STALE) {
+            char host[256];
+            fprintf(stderr, "tunvless[debug]: desync %s: policy stream stale\n",
+                    dsy_safe_host(s->cat.sni, host, sizeof host));
+            dsy_release_stream(s);
+        }
+        return 0;
+    }
+}
+
+static int dsy_mem_learned_any(enum dsy_proto p, const char *sni, uint8_t *id) {
+    if (id != NULL) *id = 0;
+    if (dsy_pol_active()) {
+        struct pol_candidate_ref ref;
+        if (!pol_learned(dsy_pol(), dsy_pol_proto(p), sni, dsy_now_s(), &ref)) return 0;
+        const struct pol_candidate_desc *d =
+            pol_candidate_desc_at(dsy_pol(), ref.index);
+        if (d != NULL && d->engine == POL_ENGINE_D1 && d->has_legacy_slot == 1u &&
+            d->legacy_slot >= 0 && id != NULL) {
+            *id = (uint8_t)d->legacy_slot;
+        }
+        return 1;
+    }
+    return dsymem_learned(g_mem, p, sni, dsy_now_s(), id);
+}
+
+static int dsy_mem_closed_quic(const char *sni) {
+    if (dsy_pol_active()) return pol_closed_quic(dsy_pol(), sni, dsy_now_s());
+    return dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s());
+}
+
+static int dsy_mem_fb_silent_on(const char *sni) {
+    if (dsy_pol_active()) return pol_fb_silent_on(dsy_pol(), sni);
+    return dsymem_fb_silent_on(g_mem, sni);
+}
+
+static void dsy_mem_fb_silent_set(const char *sni) {
+    if (dsy_pol_active()) { pol_fb_silent_set(dsy_pol(), sni, dsy_now_s()); return; }
+    dsymem_fb_silent(g_mem, sni, dsy_now_s());
+}
 
 static void dsy_drop_fd(struct dsy_sess *s) {
     if (s->fd < 0) return;
@@ -264,6 +444,13 @@ static void dsy_enter_race(struct dsy_sess *s) {
     if (dsy_pinned()) return;
     char sni[sizeof s->cat.sni];
     memcpy(sni, s->cat.sni, sizeof sni);
+    if (dsy_pol_active()) {
+        (void)dsy_pol_begin_stream(s, s->udp ? DSY_QUIC : DSY_TCP, sni, NULL, 0);
+        s->fsm.attempts_left = s->pst.attempts;
+        s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
+        s->path = DP_RACE;
+        return;
+    }
     dsycat_begin(&s->cat, g_mem, s->udp ? DSY_QUIC : DSY_TCP, sni, dsy_now_s());
     s->cat_active = 1;
     s->fsm.attempts_left = s->cat.attempts;
@@ -273,10 +460,7 @@ static void dsy_enter_race(struct dsy_sess *s) {
 
 static int dsy_to_fallback(struct dsy_sess *s) {
     dsy_drop_fd(s);
-    if (s->cat_active) {
-        dsycat_end(&s->cat);
-        s->cat_active = 0;
-    }
+    dsy_release_stream(s);
     s->path = DP_FALLBACK;
     s->replay = RP_FALL;
     return SEND_REDIAL;
@@ -297,7 +481,7 @@ static int dsy_fallback_lost(struct dsy_sess *s, const char *reason) {
         s->deferred = 0;
         return SEND_FATAL;
     }
-    if (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s())) {
+    if (s->udp && s->q && dsy_mem_closed_quic(s->cat.sni)) {
         free(s->q);
         s->q = NULL;
         s->phase = PH_REFUSE;
@@ -385,7 +569,54 @@ static void dsy_arm(struct dsy_sess *s) {
     s->fsm.st = DSY_PLAYED;
 }
 
+static int dsy_play_current_policy(struct dsy_sess *s) {
+    for (;;) {
+        int slot = 0;
+        if (!dsy_pol_stream_next_slot(s, &slot)) {
+            if (s->pst.tried == 0) return dsy_passthru(s);
+            return dsy_retry_or_fail(s, dsy_step(s, DSY_EV_PLAY_FAIL));
+        }
+        if (slot == 0) {
+            s->out_off = 0;
+            s->out_end = s->flight_n;
+            if (dsy_flush_out(s) < 0) {
+                dsy_cat_fail(s, "play");
+                return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
+            }
+            dsy_arm(s);
+            return SEND_OK;
+        }
+        struct dsy_profile prof;
+        if (dsy_golden(slot, &prof) != 0) {
+            struct pol_result nr;
+            dsy_ad1_result_na(&nr);
+            dsy_pol_apply_result(s, &nr);
+            continue;
+        }
+        dsy_set_block(s->fd);
+        errno = 0;
+        int rc = dsy_play(s->fd, g_mark, s->flight, s->flight_n, &prof);
+        int e = errno;
+        dsy_set_nonblock(s->fd);
+        struct pol_result pr;
+        enum dsy_ad1_play_class pc = dsy_ad1_play_map(rc, e, &pr);
+        if (pc == DSY_AD1_PLAY_SKIP) {
+            dsy_pol_apply_result(s, &pr);
+            continue;
+        }
+        if (rc == 0) {
+            s->out_off = s->flight_n;
+            s->out_end = s->flight_n;
+            dsy_arm(s);
+            return SEND_OK;
+        }
+        dsy_cat_fail(s, "play");
+        return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
+    }
+}
+
 static int dsy_play_current(struct dsy_sess *s) {
+    if (dsy_pol_active()) return dsy_play_current_policy(s);
     for (;;) {
         struct dsy_profile prof;
         if (!dsycat_next(&s->cat, &prof)) {
@@ -465,6 +696,12 @@ static void dsy_dial_loss(const char *sni, int rc, uint64_t lat) {
         return;
     }
     dsy_log_line(sni, DSY_TCP, 0, "loss", why, lat);
+    if (dsy_pol_active()) {
+        uint32_t gen = pol_generation(dsy_pol());
+        (void)pol_record_plain_host_loss(dsy_pol(), gen, (uint8_t)POL_PROTO_TCP, sni, why,
+                                         (uint32_t)lat, dsy_now_s(), 1);
+        return;
+    }
     dsymem_record_host(g_mem, DSY_TCP, sni, 0, 0, (uint32_t)lat, why, dsy_now_s());
 }
 
@@ -564,16 +801,14 @@ static void dsy_take(void *dst, void *src) {
     struct dsy_sess *d = dst, *s = src;
     d->fd = s->fd;
     s->fd = -1;
+    dsy_release_stream(s);
 }
 
 static void dsy_close(void *sess) {
     struct dsy_sess *s = sess;
     if (s->fd >= 0) close(s->fd);
     s->fd = -1;
-    if (s->cat_active) {
-        dsycat_end(&s->cat);
-        s->cat_active = 0;
-    }
+    dsy_release_stream(s);
     free(s->q);
     s->q = NULL;
     free(s->flight);
@@ -583,6 +818,7 @@ static void dsy_close(void *sess) {
 
 static void dsy_clear(void *sess) {
     struct dsy_sess *s = sess;
+    dsy_release_stream(s);
     s->fd = -1;
     s->flight = NULL;
     s->flight_n = 0;
@@ -591,6 +827,10 @@ static void dsy_clear(void *sess) {
     s->post_n = 0;
     s->post_off = 0;
     s->cat_active = 0;
+    memset(&s->pst, 0, sizeof s->pst);
+    memset(&s->pcur, 0, sizeof s->pcur);
+    s->pst_active = 0;
+    s->pcur_valid = 0;
     s->replay = RP_NONE;
     s->deferred = 0;
     s->dfb = 0;
@@ -615,6 +855,10 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->flight = NULL;
     free(s->q);
     s->q = NULL;
+    s->pst_active = 0;
+    s->pcur_valid = 0;
+    memset(&s->pst, 0, sizeof s->pst);
+    memset(&s->pcur, 0, sizeof s->pcur);
     s->udp = (uint8_t)(udp != 0);
     s->pin_unsupported = 0;
     if (dsy_pinned()) {
@@ -718,10 +962,7 @@ static int dsy_usend_raw(int fd, const unsigned char *d, size_t n) {
 }
 
 static void dsy_qdone(struct dsy_sess *s) {
-    if (s->cat_active) {
-        dsycat_end(&s->cat);
-        s->cat_active = 0;
-    }
+    dsy_release_stream(s);
     free(s->q);
     s->q = NULL;
     s->phase = PH_PASS;
@@ -766,10 +1007,7 @@ static int dsy_mtu(int fd) {
 
 static int dsy_pin_qafter_loss(struct dsy_sess *s) {
     if (dsy_fallback_up()) return dsy_to_fallback(s);
-    if (s->cat_active) {
-        dsycat_end(&s->cat);
-        s->cat_active = 0;
-    }
+    dsy_release_stream(s);
     free(s->q);
     s->q = NULL;
     s->phase = PH_REFUSE;
@@ -779,7 +1017,69 @@ static int dsy_pin_qafter_loss(struct dsy_sess *s) {
     return SEND_FATAL;
 }
 
+static int dsy_qplay_policy(struct dsy_sess *s) {
+    struct dsy_quic *q = s->q;
+    const uint8_t *held[DSYQ_HELD_MAX];
+    size_t held_n[DSYQ_HELD_MAX];
+    int nh = 0;
+    for (int i = 0; i < q->nheld; i++)
+        if (q->init[i]) {
+            held[nh] = q->held[i];
+            held_n[nh++] = q->held_n[i];
+        }
+    struct dsy_qplan *plan = malloc(sizeof *plan);
+    if (!plan) return dsy_qpass(s);
+    int mtu = dsy_mtu(s->fd);
+    for (;;) {
+        int slot = 0;
+        if (!dsy_pol_stream_next_slot(s, &slot)) {
+            free(plan);
+            if (s->pst.tried == 0) return dsy_qpass(s);
+            dsy_qdone(s);
+            return SEND_OK;
+        }
+        struct dsy_qprofile pr;
+        if (slot == 0) {
+            memset(&pr, 0, sizeof pr);
+        } else if (dsy_qgolden(slot, &pr) != 0) {
+            struct pol_result nr;
+            dsy_ad1_result_na(&nr);
+            dsy_pol_apply_result(s, &nr);
+            continue;
+        }
+        if (dsyq_plan(&pr, held, held_n, nh, s->sock_ttl, mtu, plan) != 0) {
+            struct pol_result nr;
+            dsy_ad1_result_na(&nr);
+            dsy_pol_apply_result(s, &nr);
+            continue;
+        }
+        s->arm_ms = dsy_now_ms();
+        int sr = dsy_qsend(s, plan);
+        if (sr == -2) {
+            free(plan);
+            dsy_cat_fail(s, "play");
+            dsy_qdone(s);
+            s->phase = PH_DEAD;
+            return SEND_FATAL;
+        }
+        if (sr != 0) {
+            free(plan);
+            dsy_cat_fail(s, "play");
+            if (s->path == DP_LEARNED) {
+                if (dsy_fallback_up()) return dsy_to_fallback(s);
+                s->path = DP_RACE;
+            }
+            continue;
+        }
+        free(plan);
+        s->trial_due_ms = s->arm_ms + DSYQ_WINDOW_MS;
+        s->phase = PH_PLAYED;
+        return SEND_OK;
+    }
+}
+
 static int dsy_qplay(struct dsy_sess *s) {
+    if (dsy_pol_active()) return dsy_qplay_policy(s);
     struct dsy_quic *q = s->q;
     const uint8_t *held[DSYQ_HELD_MAX];
     size_t held_n[DSYQ_HELD_MAX];
@@ -871,7 +1171,39 @@ static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0) {
     return SEND_OK;
 }
 
+static int dsy_qchoose_policy(struct dsy_sess *s, const char *sni) {
+    memset(&s->cat, 0, sizeof s->cat);
+    s->cat.proto = DSY_QUIC;
+    snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
+    for (char *p = s->cat.sni; *p; p++) *p = (char)tolower((unsigned char)*p);
+    int up = dsy_fallback_up();
+    struct pol_candidate_ref learned_ref;
+    int learned = 0;
+    if (dsy_mem_fb_silent_on(s->cat.sni)) return dsy_qrefuse(s, sni);
+    if (dsy_mem_closed_quic(s->cat.sni)) {
+        if (!up) return dsy_qrefuse(s, sni);
+    } else {
+        learned = pol_learned(dsy_pol(), (uint8_t)POL_PROTO_QUIC, s->cat.sni, dsy_now_s(),
+                              &learned_ref);
+    }
+    if (!learned && up) {
+        dsylearn_submit(DSY_QUIC, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        dsy_to_fallback(s);
+        return dsy_qsettle(s, RP_FALL);
+    }
+    if (dsy_pol_begin_stream(s, DSY_QUIC, s->cat.sni, learned ? &learned_ref : NULL,
+                             learned ? 1 : 0) != 0) {
+        s->path = DP_RACE;
+        return dsy_qsettle(s, RP_PLAY);
+    }
+    s->fsm.attempts_left = s->pst.attempts;
+    s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
+    s->path = learned ? DP_LEARNED : DP_RACE;
+    return dsy_qsettle(s, RP_PLAY);
+}
+
 static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
+    if (dsy_pol_active()) return dsy_qchoose_policy(s, sni);
     if (dsy_pinned()) {
         dsycat_pin(&s->cat, DSY_QUIC, g_pin.slot);
         snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
@@ -932,6 +1264,12 @@ static int dsy_qdecide(struct dsy_sess *s) {
         return dsy_qplay(s);
     }
     if (s->dfb) return dsy_qchoose(s, sni);
+    if (dsy_pol_active()) {
+        if (dsy_mem_closed_quic(sni)) return dsy_qrefuse(s, sni);
+        (void)dsy_pol_begin_stream(s, DSY_QUIC, sni, NULL, 0);
+        s->path = DP_RACE;
+        return dsy_qplay(s);
+    }
     if (dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s())) return dsy_qrefuse(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_QUIC, sni, dsy_now_s());
     s->cat_active = 1;
@@ -1021,12 +1359,12 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             }
             uint8_t id;
             if (__atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST) != s->fb_gen ||
-                dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id)) {
+                dsy_mem_learned_any(DSY_QUIC, s->cat.sni, &id)) {
                 *next_ms = -2;
                 return dsy_fallback_lost(s, "silent");
             }
             dsy_log_fallback(s, "loss", "silent");
-            dsymem_fb_silent(g_mem, s->cat.sni, dsy_now_s());
+            dsy_mem_fb_silent_set(s->cat.sni);
             dsy_qdone(s);
             s->phase = PH_REFUSE;
             *next_ms = -2;
@@ -1086,7 +1424,43 @@ static size_t dsy_dgram_frame(const void *ctx, const void *sess, const unsigned 
     return n;
 }
 
+static int dsy_choose_policy(struct dsy_sess *s, const char *sni) {
+    char low[sizeof s->cat.sni];
+    size_t i = 0;
+    for (; sni != NULL && sni[i] && i + 1 < sizeof low; i++) {
+        char c = sni[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        low[i] = c;
+    }
+    low[i] = 0;
+    memset(&s->cat, 0, sizeof s->cat);
+    s->cat.proto = DSY_TCP;
+    snprintf(s->cat.sni, sizeof s->cat.sni, "%s", low);
+    int up = dsy_fallback_up();
+    struct pol_candidate_ref learned_ref;
+    int learned = pol_learned(dsy_pol(), (uint8_t)POL_PROTO_TCP, low, dsy_now_s(), &learned_ref);
+    if (!learned && up) {
+        dsylearn_submit(DSY_TCP, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        dsy_to_fallback(s);
+        return SEND_REDIAL_TAKEN;
+    }
+    if (dsy_pol_begin_stream(s, DSY_TCP, low, learned ? &learned_ref : NULL,
+                             learned ? 1 : 0) != 0) {
+        s->path = DP_RACE;
+    } else {
+        s->fsm.attempts_left = s->pst.attempts;
+        s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
+        s->path = learned ? DP_LEARNED : DP_RACE;
+    }
+    if (s->deferred) {
+        s->replay = RP_PLAY;
+        return SEND_REDIAL_TAKEN;
+    }
+    return dsy_play_current(s);
+}
+
 static int dsy_choose(struct dsy_sess *s, const char *sni) {
+    if (dsy_pol_active()) return dsy_choose_policy(s, sni);
     if (dsy_pinned()) {
         dsycat_pin(&s->cat, DSY_TCP, g_pin.slot);
         snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
@@ -1133,6 +1507,12 @@ static int dsy_run_play(struct dsy_sess *s, const struct dsy_hello *h) {
         return dsy_play_current(s);
     }
     if (s->dfb) return dsy_choose(s, sni);
+    if (dsy_pol_active()) {
+        int began = dsy_pol_begin_stream(s, DSY_TCP, sni, NULL, 0) == 0;
+        s->fsm.attempts_left = began ? s->pst.attempts : 0;
+        s->path = DP_RACE;
+        return dsy_play_current(s);
+    }
     dsycat_begin(&s->cat, g_mem, DSY_TCP, sni, dsy_now_s());
     s->cat_active = 1;
     s->fsm.attempts_left = s->cat.attempts;
@@ -1302,6 +1682,13 @@ static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
 }
 
 static void dsy_tick(uint64_t now_ms) {
+    if (dsy_pol_active()) {
+        static uint64_t plast;
+        if (plast && now_ms - plast < DSY_TICK_MS) return;
+        plast = now_ms;
+        dsypolicy_rt_tick(g_rt);
+        return;
+    }
     if (dsy_pinned()) return;
     static uint64_t last;
     if (last && now_ms - last < DSY_TICK_MS) return;
@@ -1409,11 +1796,19 @@ static void dsy_save(int force) {
 }
 
 void desync_tunnel_save(void) {
+    if (dsy_pol_active()) {
+        (void)pol_request_save(dsy_pol(), 1);
+        return;
+    }
     if (dsy_pinned()) return;
     dsy_save(1);
 }
 
 void desync_tunnel_snapshot(void) {
+    if (dsy_pol_active()) {
+        dsypolicy_rt_emit_recent(g_rt);
+        return;
+    }
     if (dsy_pinned() || !g_mem) return;
     struct dsy_top t[DSY_SNAPSHOT_KEYS];
     pthread_mutex_lock(&g_emit_mu);
@@ -1422,6 +1817,10 @@ void desync_tunnel_snapshot(void) {
 }
 
 void desync_tunnel_epoch(const char *token) {
+    if (dsy_pol_active()) {
+        dsypolicy_rt_epoch(g_rt, token);
+        return;
+    }
     if (dsy_pinned() || !g_mem) return;
     pthread_mutex_lock(&g_emit_mu);
     char was[DSYMEM_TOKEN_MAX + 1];
@@ -1441,6 +1840,10 @@ void desync_tunnel_epoch(const char *token) {
 }
 
 void desync_tunnel_clear(void) {
+    if (dsy_pol_active()) {
+        dsypolicy_rt_clear(g_rt, 0);
+        return;
+    }
     if (dsy_pinned() || !g_mem) return;
     pthread_mutex_lock(&g_emit_mu);
     if (g_fallback_mark)
@@ -1452,12 +1855,29 @@ void desync_tunnel_clear(void) {
     desync_tunnel_save();
 }
 
+void desync_tunnel_clear_seq(uint64_t seq) {
+    if (dsy_pol_active()) {
+        dsypolicy_rt_clear(g_rt, seq);
+        return;
+    }
+    desync_tunnel_clear();
+}
+
+static int dsy_pol_fb_up_cb(void *ud) {
+    (void)ud;
+    return __atomic_load_n(&g_fallback_up, __ATOMIC_SEQ_CST);
+}
+
 void desync_tunnel_fallback(int up) {
     if (!g_fallback_mark) return;
     up = up != 0;
     if (__atomic_exchange_n(&g_fallback_up, up, __ATOMIC_SEQ_CST) == up) return;
     __atomic_add_fetch(&g_fallback_gen, 1, __ATOMIC_SEQ_CST);
     fprintf(stderr, "tunvless[info]: desync fallback %s\n", up ? "up" : "down");
+    if (dsy_pol_active()) {
+        dsypolicy_rt_fallback(g_rt, up);
+        return;
+    }
     if (dsy_pinned()) return;
     if (!up) dsylearn_fallback_down();
     else dsymem_fb_silent_reset(g_mem);
@@ -1468,6 +1888,10 @@ void desync_tunnel_fallback(int up) {
 }
 
 void desync_tunnel_stop(void) {
+    if (g_rt != NULL) {
+        dsypolicy_rt_shutdown(g_rt);
+        return;
+    }
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     if (dsy_pinned()) {
@@ -1510,6 +1934,27 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
     if (g_fallback_mark && dsylearn_start(g_mem, mark) != 0)
         fprintf(stderr, "tunvless[warn]: desync learner not started\n");
     d.ctx = g_mem;
+    int rc = stack_run(tc, &d, ready, arg);
+    desync_tunnel_stop();
+    return rc;
+}
+
+int desync_tunnel_run_policy(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback_mark,
+                             struct dsypolicy_rt *rt, stack_ready_fn ready, void *arg) {
+    if (rt == NULL) return 1;
+    g_mark = mark;
+    g_fallback_mark = fallback_mark;
+    g_pin_set = 0;
+    memset(&g_pin, 0, sizeof g_pin);
+    g_mem = NULL;
+    g_mem_path[0] = 0;
+    g_rt = rt;
+    dsypolicy_rt_set_fallback_query(rt, dsy_pol_fb_up_cb, NULL);
+    static struct dialer d;
+    d.ops = &desync_dialer;
+    d.ctx = rt;
+    if (g_fallback_mark && dsypolicy_rt_learner_start(rt, mark) != 0)
+        fprintf(stderr, "tunvless[warn]: desync policy learner not started\n");
     int rc = stack_run(tc, &d, ready, arg);
     desync_tunnel_stop();
     return rc;

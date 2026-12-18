@@ -6,6 +6,7 @@
 
 #include "dsygolden.h"
 #include "dsymem.h"
+#include "dsypolicy.h"
 
 #define DSYL_WORKERS 2
 #define DSYL_JOBS 16
@@ -43,7 +44,41 @@ struct dsyl_job {
     uint8_t addr[4];
     uint16_t port;
     uint32_t gen;
+    uint32_t pgen; /* policy generation for provider jobs (0 in legacy mode) */
 };
+
+/*
+ * Policy provider seam for the existing learner workers (PR-6 WP3).  Legacy
+ * dsylearn_start(mem, mark) leaves the provider unset and executes the
+ * unchanged dsymem sweep.  Provider mode reuses the same 2 workers, 128 KiB
+ * stacks, queue 16, 2 active probes, token bucket, backoff, epoch/clear/
+ * fallback-down/in-flight completion and via/changed APIs.
+ */
+#define DSYL_POLICY_PLAN_MAX 128
+
+struct dsyl_probe_item {
+    uint16_t index; /* provider candidate index */
+    uint16_t slot;  /* D1 legacy slot */
+};
+
+struct dsyl_provider {
+    void *ctx;
+    uint32_t (*generation)(void *ctx);
+    int (*sweep_plan)(void *ctx, uint8_t proto, const char *host, uint64_t now_s, int probe_only,
+                      struct dsyl_probe_item *out, size_t cap);
+    int (*record_plain_loss)(void *ctx, uint32_t pgen, uint8_t proto, const char *host,
+                             uint32_t latency_ms, const char *reason, uint64_t now_s);
+    int (*probe_verdict)(void *ctx, uint32_t pgen, uint8_t proto, const char *host,
+                         const struct dsyl_probe_item *item, const struct pol_result *res,
+                         uint64_t now_s, int host_only, int live);
+};
+
+int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark);
+/* Lock-order helpers (learner.mu -> callback): bump/wipe called under the
+ * learner lock; epoch drops queue/backoff/changes only when bump returns
+ * non-zero, clear drops only on wipe returning 0. */
+int dsylearn_policy_epoch(int (*bump)(void *ud), void *ud);
+int dsylearn_policy_clear(int (*wipe)(void *ud), void *ud);
 
 struct dsyl_queue {
     struct dsyl_job v[DSYL_JOBS];

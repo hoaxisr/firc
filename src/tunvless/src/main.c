@@ -46,8 +46,10 @@
 #include "ctlmap.h"
 #include "tstack.h"
 #include "dsydial.h"
+#include "dsypolicy_rt.h"
 #include "desync2/d2boot.h"
 #include "desync2/d2dial.h"
+#include "desync2/d2policy_adapter.h"
 
 #ifndef TUNVLESS_VERSION
 #define TUNVLESS_VERSION "dev"
@@ -73,6 +75,7 @@ static struct {
     int active, by, interval_s;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
+    const char *desync_policy;
     int desync_pin_set;
     struct dsy_pin desync_pin;
     const char *desync2_id;
@@ -145,6 +148,9 @@ static void usage(FILE *f) {
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
+"      --desync-policy FILE\n"
+"                         with --desync, non-production policy auto mode using the\n"
+"                         PR-1 snapshot FD (198) and durable .policy memory\n"
 "      --desync-pin PROTO:SLOT\n"
 "                         with --desync, one fixed built-in strategy/no-op:\n"
 "                         tcp:0..45 or quic:0..24; no memory, no learning;\n"
@@ -156,8 +162,9 @@ static void usage(FILE *f) {
 "      --desync2-reserve N\n"
 "                         optional granted registry reservation bytes (internal)\n"
 "      --desync2-await-start\n"
-"                         with --desync2-id --control, emit d2_prepared and wait\n"
-"                         for d2start on stdin before TUN setup (internal)\n"
+"                         with --desync2-id or --desync-policy and --control,\n"
+"                         emit d2_prepared and wait for d2start on stdin before\n"
+"                         TUN setup (internal)\n"
 "      --desync-fallback-mark N\n"
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
@@ -253,7 +260,8 @@ static void raise_nofile(void) {
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
        OPT_DESYNC_PIN, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL,
-       OPT_DESYNC2_ID, OPT_DESYNC2_SNAPSHOT_FD, OPT_DESYNC2_RESERVE, OPT_DESYNC2_AWAIT_START };
+       OPT_DESYNC_POLICY, OPT_DESYNC2_ID, OPT_DESYNC2_SNAPSHOT_FD, OPT_DESYNC2_RESERVE,
+       OPT_DESYNC2_AWAIT_START };
 
 static int parse_desync_pin(const char *s, struct dsy_pin *out) {
     const char *p;
@@ -310,6 +318,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "desync-policy", required_argument, NULL, OPT_DESYNC_POLICY },
         { "desync-pin", required_argument, NULL, OPT_DESYNC_PIN },
         { "desync2-id", required_argument, NULL, OPT_DESYNC2_ID },
         { "desync2-snapshot-fd", required_argument, NULL, OPT_DESYNC2_SNAPSHOT_FD },
@@ -382,6 +391,17 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_DESYNC_POLICY:
+            if (g.desync_policy != NULL) {
+                fprintf(stderr, LOG_E "duplicate --desync-policy\n");
+                return 2;
+            }
+            if (optarg[0] == '\0') {
+                fprintf(stderr, LOG_E "--desync-policy needs a path\n");
+                return 2;
+            }
+            g.desync_policy = optarg;
+            break;
         case OPT_DESYNC_PIN:
             if (parse_desync_pin(optarg, &g.desync_pin) != 0) {
                 fprintf(stderr, LOG_E "--desync-pin must be tcp:0..45 or quic:0..24\n");
@@ -457,6 +477,24 @@ static int parse_args(int argc, char **argv) {
         fprintf(stderr, LOG_E "--desync-pin cannot be used with --desync-mem\n");
         return 2;
     }
+    if (g.desync_policy != NULL) {
+        if (!g.desync) {
+            fprintf(stderr, LOG_E "--desync-policy needs --desync\n");
+            return 2;
+        }
+        if (g.desync2_id != NULL) {
+            fprintf(stderr, LOG_E "--desync-policy cannot be used with --desync2-id\n");
+            return 2;
+        }
+        if (g.desync_pin_set) {
+            fprintf(stderr, LOG_E "--desync-policy cannot be used with --desync-pin\n");
+            return 2;
+        }
+        if (!g.desync2_snapshot_fd_set) {
+            fprintf(stderr, LOG_E "--desync-policy needs --desync2-snapshot-fd\n");
+            return 2;
+        }
+    }
     if (g.fallback_mark_set && !g.desync) {
         fprintf(stderr, LOG_E "--desync-fallback-mark needs --desync\n");
         return 2;
@@ -482,17 +520,17 @@ static int parse_args(int argc, char **argv) {
             fprintf(stderr, LOG_E "--desync2-id needs --desync2-snapshot-fd\n");
             return 2;
         }
-    } else {
+    } else if (g.desync_policy == NULL) {
         if (g.desync2_snapshot_fd_set) {
-            fprintf(stderr, LOG_E "--desync2-snapshot-fd needs --desync2-id\n");
+            fprintf(stderr, LOG_E "--desync2-snapshot-fd needs --desync2-id or --desync-policy\n");
             return 2;
         }
         if (g.desync2_reserve_set) {
-            fprintf(stderr, LOG_E "--desync2-reserve needs --desync2-id\n");
+            fprintf(stderr, LOG_E "--desync2-reserve needs --desync2-id or --desync-policy\n");
             return 2;
         }
         if (g.desync2_await_start) {
-            fprintf(stderr, LOG_E "--desync2-await-start needs --desync2-id\n");
+            fprintf(stderr, LOG_E "--desync2-await-start needs --desync2-id or --desync-policy\n");
             return 2;
         }
     }
@@ -1152,6 +1190,23 @@ static void ctl_start_map_d2(void) {
     if (err) { fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err)); }
 }
 
+/* Policy auto map/control reader: clear requires an explicit decimal seq. */
+static void ctl_start_map_policy(void) {
+    ctlnodes_set_clear_seq_hook(desync_tunnel_clear_seq);
+    static const struct ctln_hooks h = {
+        .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
+        .epoch = desync_tunnel_epoch, .fallback = desync_tunnel_fallback,
+    };
+    int err = ctln_start(&h);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (!err) { err = pthread_create(&t, &a, ctl_thread, NULL); }
+    pthread_attr_destroy(&a);
+    if (err) { fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err)); }
+}
+
 static void on_ready(void *arg, const char *dev) {
     (void)arg;
     if (g.routes_n && !g.mark && !g.bind_dev) keep_server_out();
@@ -1354,6 +1409,67 @@ static int run_desync2(void) {
     return rc;
 }
 
+/* ---- policy auto (non-production --desync-policy, PR-6) -------------------------------- */
+
+static void policy_ready(void *arg, const char *dev) {
+    (void)arg;
+    ctl_emit_ready(dev, stack_tcp_port());
+    desync_tunnel_snapshot();
+    if (g.control) ctl_start_map_policy();
+}
+
+static int run_desync_policy(void) {
+    int rc;
+    int snap_fd = g.desync2_snapshot_fd;
+    g.desync2_snapshot_fd_set = 0; /* closed on every outcome */
+    firc_strategy_error_t err;
+    firc_strategy_error_clear(&err);
+    d2_registry_t reg;
+    memset(&reg, 0, sizeof reg);
+    firc_err_t fr = d2policy_registry_load_fd(snap_fd, g.desync2_reserve_set != 0,
+                                              g.desync2_reserve, NULL, &reg, &err);
+    if (fr != FIRC_OK) {
+        const char *why = err.why[0] ? err.why
+                                     : (fr == FIRC_ERR_LIMIT ? "Desync2 snapshot limit exceeded"
+                                                             : "Desync2 snapshot refused");
+        ctl_emit_bad_config(d2_bad_kind(&err), why);
+        fprintf(stderr, LOG_E "desync policy snapshot: %s\n", why);
+        return 2;
+    }
+    struct dsypolicy_rt *rt = NULL;
+    char why[256] = "";
+    if (dsypolicy_rt_init(&rt, g.desync_policy, g.desync_mem, &reg, g.fallback_mark, 0, 0, why,
+                          sizeof why) != 0) {
+        const char *msg = why[0] ? why : "Desync2 policy startup failed";
+        ctl_emit_bad_config(CTL_D2_BAD_OTHER, msg);
+        fprintf(stderr, LOG_E "desync policy: %s\n", msg);
+        d2_registry_free(&reg);
+        return 2;
+    }
+    dsypolicy_rt_emit_policy(rt);
+    if (g.desync2_await_start) {
+        ctl_emit_d2_prepared();
+        if (d2_boot_await_start(STDIN_FILENO) != 0) {
+            ctl_emit_bad_config(CTL_D2_BAD_OTHER,
+                                "Desync2 start handshake aborted or refused before d2start");
+            fprintf(stderr, LOG_E "desync policy: start handshake failed\n");
+            dsypolicy_rt_shutdown(rt);
+            dsypolicy_rt_free(rt);
+            d2_registry_free(&reg);
+            return 2;
+        }
+    }
+    g_stop_hook = desync_tunnel_stop;
+    stop_on_signals();
+    fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
+    rc = desync_tunnel_run_policy(&g.tc, g.mark, g.fallback_mark, rt, policy_ready, NULL);
+    dsypolicy_rt_shutdown(rt);
+    dsypolicy_rt_free(rt);
+    d2_registry_free(&reg);
+    kept_remove();
+    return rc;
+}
+
 int main(int argc, char **argv) {
     /* A write to a socket the server has already closed must be an error, not the end of the
      * process (and of every other connection with it). */
@@ -1391,6 +1507,7 @@ int main(int argc, char **argv) {
     hy2_budget_init("/proc/meminfo", budgets, sizeof budgets);
 
     if (g.desync2_id) { return run_desync2(); }
+    if (g.desync_policy) { return run_desync_policy(); }
     if (g.desync) { return run_desync(); }
     rc = load_nodes();
     if (rc) return rc;

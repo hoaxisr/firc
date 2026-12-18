@@ -17,6 +17,9 @@
 
 #define LOG_W "tunvless[warn]: "
 
+static void (*g_clear_seq_hook)(uint64_t seq);
+void ctlnodes_set_clear_seq_hook(void (*fn)(uint64_t seq)) { g_clear_seq_hook = fn; }
+
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -368,6 +371,19 @@ static int svc_block(FILE *in, char **line, size_t *cap, const char *head) {
     return rc;
 }
 
+static int parse_seq(const char *s, uint64_t *out) {
+    if (s == NULL || *s == '\0') return -1;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10u) return -1;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return 0;
+}
+
 static int token_ok(const char *t) {
     size_t n = strlen(t);
     if (n == 0 || n > 15) return 0;
@@ -407,6 +423,10 @@ void ctln_read(FILE *in) {
             continue;
         } else if (!strcmp(line, "clear")) {
             if (g_cn.h.clear) g_cn.h.clear();
+            continue;
+        } else if (!strncmp(line, "clear ", 6)) {
+            uint64_t seq = 0;
+            if (parse_seq(line + 6, &seq) == 0 && g_clear_seq_hook) g_clear_seq_hook(seq);
             continue;
         } else if (!strcmp(line, "fallback up") || !strcmp(line, "fallback down")) {
             if (g_cn.h.fallback) g_cn.h.fallback(line[9] == 'u');

@@ -45,7 +45,38 @@ void ctl_emit_no_node(int retry_s);
 void ctl_emit_svc(const char *url, int ok);
 void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
                   const char *via, bool learning, uint64_t retry_at, size_t keys);
+
+/*
+ * PR-6 policy row form (X-04): D1 rows keep numeric id/legacySlot plus
+ * engine/strategyId/strategyName (including D1 no-op slot 0); D2 rows carry
+ * engine:"desync2", strategyId/strategyName and NEVER an id or legacySlot
+ * key.  Strings are borrowed (not copied by policy) and bounded UTF-8-safely.
+ */
+struct ctl_dsy_row {
+    const char *host;
+    const char *engine;      /* "desync1" / "desync2" */
+    const uint8_t *strategy_id; /* borrowed opaque ID slice */
+    size_t strategy_id_len;
+    const char *strategy_name;  /* borrowed immutable name, may be NULL */
+    bool has_legacy_slot;    /* true only for D1 */
+    int legacy_slot;         /* D1 slot; ignored for D2 */
+    uint32_t wins;
+    uint32_t losses;
+    uint64_t at;
+    bool quic;
+    bool closed;
+    const char *via;
+    bool learning;
+    uint64_t retry_at;
+    size_t keys;
+};
+void ctl_emit_dsy_row(const struct ctl_dsy_row *row);
 void ctl_emit_dsy_reset(size_t keys);
+
+/* Policy/saver status events (PR-6 WP6). */
+void ctl_emit_policy(const char *state, const char *path, uint64_t durable_gen,
+                     const char *last_save_error);
+void ctl_emit_policy_op_clear(uint64_t seq, bool ok, const char *error, const char *error_kind);
 
 size_t ctl_json_str(char *out, size_t cap, const char *s);
 

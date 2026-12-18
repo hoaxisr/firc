@@ -17,6 +17,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 
+#include "dsyadapter_d1.h"
 #include "dsycat.h"
 #include "dsyflow.h"
 #include "dsygolden.h"
@@ -119,6 +120,7 @@ struct dsyl_state {
     int stop;
     uint32_t gen;
     struct dsy_mem *mem;
+    struct dsyl_provider prov; /* prov.generation != NULL => policy provider mode */
     uint32_t mark;
     struct dsyl_bucket bucket;
     struct dsyl_queue q;
@@ -515,6 +517,186 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     return won;
 }
 
+/* ---- policy-provider probe sweep (PR-6 WP3 D1 probe adapter) ------------ */
+
+static int prov_verdict_current(struct dsyl_state *l, const struct dsyl_job *j,
+                                const struct dsyl_probe_item *it, const struct pol_result *res,
+                                uint64_t now_s, int host_only, int live, const char *verdict,
+                                const char *reason, uint64_t ms) {
+    int rc = l->prov.probe_verdict(l->prov.ctx, j->pgen, j->proto, j->name, it, res, now_s,
+                                   host_only, live);
+    if (rc == POL_OK) {
+        log_verdict(j, (uint8_t)it->slot, verdict, reason, ms);
+        return 1;
+    }
+    char h[DSYMEM_HOST_MAX + 1];
+    fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %u dropped: the memory changed\n",
+            safe_host(j->name, h, sizeof h), (unsigned)it->slot);
+    return 0;
+}
+
+static int sweep_provider(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
+    struct dsyl_probe_item *items = malloc(DSYL_POLICY_PLAN_MAX * sizeof *items);
+    if (!items) return -1;
+    int quic = j->proto == DSY_QUIC;
+    int n = l->prov.sweep_plan(l->prov.ctx, j->proto, j->name, wall_s(), 0, items,
+                               DSYL_POLICY_PLAN_MAX);
+    if (n < 0) {
+        free(items);
+        return -1;
+    }
+    if (n > (int)DSYL_POLICY_PLAN_MAX) n = (int)DSYL_POLICY_PLAN_MAX;
+    uint8_t *hello = quic ? NULL : malloc(DSYL_HELLO_CAP);
+    struct dsyl_qprobe *qb = quic ? malloc(sizeof *qb) : NULL;
+    if (quic ? !qb : !hello) {
+        free(items);
+        free(hello);
+        free(qb);
+        return -1;
+    }
+    int fd = -1, cfail = 0, won = 0;
+    char h[DSYMEM_HOST_MAX + 1];
+    struct pol_result res;
+    for (int i = 0; i < n && !stopping(l); i++) {
+        const struct dsyl_probe_item *it = &items[i];
+        uint8_t id = (uint8_t)it->slot;
+        if (fd < 0) {
+            if (bucket_wait(l) < 0) break;
+            if (is_stale(l, j)) {
+                *stale = 1;
+                break;
+            }
+            uint64_t t0 = mono_ms();
+            int err = dial(l, j, &fd);
+            if (err == EINTR) break;
+            if (err) {
+                const char *why = dsycat_dial_reason(err);
+                fprintf(stderr, "tunvless[debug]: desync %s: learner dial failed (%s) in %llu ms\n",
+                        safe_host(j->name, h, sizeof h), why ? why : "local",
+                        (unsigned long long)(mono_ms() - t0));
+                if (!why) {
+                    won = -1;
+                    break;
+                }
+                int prc = l->prov.record_plain_loss(l->prov.ctx, j->pgen, j->proto, j->name,
+                                                    (uint32_t)(mono_ms() - t0), why, wall_s());
+                if (prc != POL_OK) {
+                    *stale = 1;
+                    fprintf(stderr, "tunvless[debug]: desync %s: learner plain loss dropped: "
+                                    "the memory changed\n", safe_host(j->name, h, sizeof h));
+                    break;
+                }
+                if (++cfail == 2) break;
+                continue;
+            }
+            cfail = 0;
+        }
+        if (quic) {
+            if (dsyl_quic_initials(j->name, &qb->qi, qb->init, qb->init_n) != 0) {
+                won = -1;
+                break;
+            }
+            uint64_t t0 = mono_ms();
+            const char *reason = "ok";
+            int v = qplay(fd, qb, id);
+            if (v == 1) {
+                fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %u skipped\n",
+                        safe_host(j->name, h, sizeof h), id);
+                dsy_ad1_result_na(&res);
+                if (!prov_verdict_current(l, j, it, &res, wall_s(), 0, 0, "skip", "skip", 0)) {
+                    *stale = 1;
+                }
+                close(fd);
+                fd = -1;
+                if (*stale) break;
+                continue;
+            }
+            if (v == 0) {
+                v = qreply(l, fd, qb, &reason);
+                if (v == -2) break;
+            } else {
+                reason = "play";
+            }
+            uint32_t lat = (uint32_t)(mono_ms() - t0);
+            if (v == 1) dsy_ad1_result_win(&res, lat);
+            else dsy_ad1_result_loss(&res, reason, lat, 1u, (uint8_t)POL_RETRY_NONE);
+            if (!prov_verdict_current(l, j, it, &res, wall_s(), 0, 0, v == 1 ? "win" : "loss",
+                                      v == 1 ? "ok" : reason, lat)) {
+                *stale = 1;
+            }
+            close(fd);
+            fd = -1;
+            if (*stale) break;
+            if (v == 1) {
+                won = 1;
+                break;
+            }
+            continue;
+        }
+        size_t hn = 0;
+        if (dsyl_tls_hello(j->name, hello, DSYL_HELLO_CAP, &hn) != 0) {
+            won = -1;
+            break;
+        }
+        uint64_t t0 = mono_ms();
+        const char *reason = "ok";
+        int v;
+        if (id == 0) {
+            int sr = send_all(l, fd, hello, hn);
+            if (sr == -2) break;
+            v = sr == 0 ? 0 : -1;
+            if (sr) reason = "play";
+        } else {
+            struct dsy_profile prof;
+            if (dsy_golden(id, &prof) != 0) {
+                dsy_ad1_result_na(&res);
+                if (!prov_verdict_current(l, j, it, &res, wall_s(), 0, 0, "skip", "skip", 0)) {
+                    *stale = 1;
+                }
+                if (*stale) break;
+                continue;
+            }
+            int rc = dsyl_play_bounded(fd, l->mark, hello, hn, &prof);
+            enum dsy_ad1_play_class pc = dsy_ad1_play_map(rc, errno, &res);
+            if (pc == DSY_AD1_PLAY_SKIP) {
+                fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %u skipped\n",
+                        safe_host(j->name, h, sizeof h), id);
+                if (!prov_verdict_current(l, j, it, &res, wall_s(), 0, 0, "skip", "skip", 0)) {
+                    *stale = 1;
+                }
+                if (*stale) break;
+                continue;
+            }
+            if (stopping(l)) break;
+            v = rc == 0 ? 0 : -1;
+            if (rc) reason = "play";
+        }
+        if (v == 0) {
+            v = reply(l, fd, &reason);
+            if (v == -2) break;
+        }
+        uint32_t lat = (uint32_t)(mono_ms() - t0);
+        if (v == 1) dsy_ad1_result_win(&res, lat);
+        else dsy_ad1_result_loss(&res, reason, lat, 1u, (uint8_t)POL_RETRY_NONE);
+        if (!prov_verdict_current(l, j, it, &res, wall_s(), 0, 0, v == 1 ? "win" : "loss",
+                                  v == 1 ? "ok" : reason, lat)) {
+            *stale = 1;
+        }
+        close(fd);
+        fd = -1;
+        if (*stale) break;
+        if (v == 1) {
+            won = 1;
+            break;
+        }
+    }
+    if (fd >= 0) close(fd);
+    free(items);
+    free(hello);
+    free(qb);
+    return won;
+}
+
 static void *worker(void *arg) {
     struct dsyl_state *l = arg;
     prctl(PR_SET_NAME, "dsylearn", 0, 0, 0);
@@ -529,7 +711,8 @@ static void *worker(void *arg) {
         l->q.run[slot] = j;
         pthread_mutex_unlock(&l->mu);
         int stale = 0;
-        int won = sweep(l, &j, &stale);
+        int won = l->prov.generation != NULL ? sweep_provider(l, &j, &stale)
+                                             : sweep(l, &j, &stale);
         pthread_mutex_lock(&l->mu);
         for (int i = 0; i < l->q.nrun; i++)
             if (l->q.run[i].gen == j.gen && same_job(&l->q.run[i], &j)) {
@@ -562,7 +745,8 @@ static void *worker(void *arg) {
 
 static struct dsyl_state *learner(void) { return __atomic_load_n(&g_l, __ATOMIC_ACQUIRE); }
 
-int dsylearn_start(struct dsy_mem *mem, uint32_t mark) {
+static int learner_start_common(struct dsy_mem *mem, const struct dsyl_provider *prov,
+                                uint32_t mark) {
     struct dsyl_state *l = learner();
     if (!l) {
         l = calloc(1, sizeof *l);
@@ -576,6 +760,8 @@ int dsylearn_start(struct dsy_mem *mem, uint32_t mark) {
     if (l->efd >= 0) close(l->efd);
     l->efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     l->mem = mem;
+    memset(&l->prov, 0, sizeof l->prov);
+    if (prov != NULL) l->prov = *prov;
     l->mark = mark;
     l->nth = 0;
     l->q.n = 0;
@@ -604,6 +790,17 @@ int dsylearn_start(struct dsy_mem *mem, uint32_t mark) {
         return -1;
     }
     return 0;
+}
+
+int dsylearn_start(struct dsy_mem *mem, uint32_t mark) {
+    return learner_start_common(mem, NULL, mark);
+}
+
+int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
+    if (prov == NULL || prov->generation == NULL || prov->sweep_plan == NULL ||
+        prov->record_plain_loss == NULL || prov->probe_verdict == NULL)
+        return -1;
+    return learner_start_common(NULL, prov, mark);
 }
 
 void dsylearn_stop(void) {
@@ -643,6 +840,7 @@ int dsylearn_submit(enum dsy_proto p, const char *name, const uint8_t addr[4], u
     int rc = 0;
     if (!l->stop && !dsyl_backoff_blocked(&l->bo, j.proto, j.name, now_ms, NULL)) {
         j.gen = l->gen;
+        j.pgen = l->prov.generation != NULL ? l->prov.generation(l->prov.ctx) : 0u;
         rc = dsyl_queue_push(&l->q, &j);
         if (rc == 1) {
             changed_locked(l, j.proto, j.name);
@@ -685,6 +883,28 @@ void dsylearn_clear(struct dsy_mem *m) {
     dsymem_clear(m);
     drop_locked(l);
     pthread_mutex_unlock(&l->mu);
+}
+
+int dsylearn_policy_epoch(int (*bump)(void *ud), void *ud) {
+    struct dsyl_state *l = learner();
+    if (bump == NULL) return 0;
+    if (!l) return bump(ud);
+    pthread_mutex_lock(&l->mu);
+    int changed = bump(ud);
+    if (changed) drop_locked(l);
+    pthread_mutex_unlock(&l->mu);
+    return changed;
+}
+
+int dsylearn_policy_clear(int (*wipe)(void *ud), void *ud) {
+    struct dsyl_state *l = learner();
+    if (wipe == NULL) return -1;
+    if (!l) return wipe(ud);
+    pthread_mutex_lock(&l->mu);
+    int rc = wipe(ud);
+    if (rc == 0) drop_locked(l);
+    pthread_mutex_unlock(&l->mu);
+    return rc;
 }
 
 void dsylearn_fallback_down(void) {

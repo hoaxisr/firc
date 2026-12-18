@@ -20,6 +20,10 @@ struct ctln_hooks {
     int (*svc)(int interval_s, const char *const *urls, size_t n);
 };
 
+/* Policy-mode "clear <seq>" request hook; process-global like the single
+ * tunnel per child.  NULL in legacy mode. */
+void ctlnodes_set_clear_seq_hook(void (*fn)(uint64_t seq));
+
 #define CTLN_REFUSED_MAX 4096
 
 struct ctln_ref { const char *code; char why[128]; };
