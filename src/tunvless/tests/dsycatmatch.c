@@ -285,6 +285,96 @@ static void verdict_records_a_live_loser(void) {
     dsymem_free(m);
 }
 
+static void pin_tcp_slots_are_single_attempt_without_memory(void) {
+    for (int slot = 0; slot <= 45; slot++) {
+        struct dsy_cat c;
+        struct dsy_profile p, want;
+        memset(&c, 0x55, sizeof c);
+        dsycat_pin(&c, DSY_TCP, (uint8_t)slot);
+        char what[96];
+        snprintf(what, sizeof what, "tcp pin %d fields", slot);
+        check(what, 1, c.mem == NULL && c.proto == DSY_TCP && c.n == 1 && c.cur == 0 && c.attempts == 1 &&
+                         c.tried == 0 && c.probe == 0 && c.sni[0] == 0 && c.order[0] == slot);
+        memset(&p, 0xff, sizeof p);
+        int got = dsycat_next(&c, &p);
+        check(what, 1, got);
+        if (slot == 0) {
+            struct dsy_profile zero;
+            memset(&zero, 0, sizeof zero);
+            check("tcp pin 0 next is a zeroed no-op profile", 0, memcmp(&p, &zero, sizeof p));
+        } else {
+            check("tcp pin golden row exists", 0, dsy_golden(slot, &want));
+            check("tcp pin next is the pinned golden row", 0, memcmp(&p, &want, sizeof p));
+        }
+        check("tcp pin next does not advance", 0, c.cur);
+        dsycat_verdict(&c, 1, 12, "ok", 100);
+        check("tcp pin verdict advances once with no memory", 1, c.cur);
+        check("tcp pin next after one attempt", 0, dsycat_next(&c, &p));
+        dsycat_verdict(&c, 0, 0, "rst", 101);
+        check("tcp pin verdict at the end is a no-op", 1, c.cur);
+        dsycat_end(&c);
+        check("tcp pin end is safe", 0, c.probe);
+        dsycat_end(&c);
+    }
+}
+
+static void pin_quic_slots_are_single_attempt_without_memory(void) {
+    for (int slot = 0; slot <= 24; slot++) {
+        struct dsy_cat c;
+        struct dsy_qprofile q, want;
+        memset(&c, 0x55, sizeof c);
+        dsycat_pin(&c, DSY_QUIC, (uint8_t)slot);
+        char what[96];
+        snprintf(what, sizeof what, "quic pin %d fields", slot);
+        check(what, 1, c.mem == NULL && c.proto == DSY_QUIC && c.n == 1 && c.cur == 0 && c.attempts == 1 &&
+                         c.tried == 0 && c.probe == 0 && c.sni[0] == 0 && c.order[0] == slot);
+        memset(&q, 0xff, sizeof q);
+        check("quic pin next", 1, dsycat_qnext(&c, &q));
+        if (slot == 0) {
+            struct dsy_qprofile zero;
+            memset(&zero, 0, sizeof zero);
+            check("quic pin 0 next is a zeroed no-op profile", 0, memcmp(&q, &zero, sizeof q));
+        } else {
+            check("quic pin golden row exists", 0, dsy_qgolden(slot, &want));
+            check("quic pin next is the pinned golden row", 0, memcmp(&q, &want, sizeof q));
+        }
+        dsycat_verdict(&c, 1, 3, "ok", 100);
+        check("quic pin verdict advances once with no memory", 1, c.cur);
+        check("quic pin next after one attempt", 0, dsycat_qnext(&c, &q));
+        dsycat_verdict(&c, 0, 250, "silent", 101);
+        check("quic pin verdict at the end is a no-op", 1, c.cur);
+        dsycat_end(&c);
+        check("quic pin end is safe", 0, c.probe);
+        dsycat_end(&c);
+    }
+}
+
+static void pin_end_and_verdict_tolerate_a_missing_memory(void) {
+    struct dsy_cat c;
+    struct dsy_profile p;
+    memset(&c, 0, sizeof c);
+    c.proto = DSY_TCP;
+    c.n = 2;
+    c.order[0] = 7;
+    c.order[1] = 9;
+    c.cur = 0;
+    c.mem = NULL;
+    c.probe = 1;
+    dsycat_verdict(&c, 1, 5, "ok", 10);
+    check("null-mem verdict advances a hand-built cursor", 1, c.cur);
+    dsycat_verdict(&c, 0, 0, "rst", 11);
+    check("null-mem verdict advances to the end", 2, c.cur);
+    dsycat_verdict(&c, 0, 0, "rst", 12);
+    check("null-mem verdict stops at the end", 2, c.cur);
+    dsycat_end(&c);
+    check("null-mem end clears a stray probe without touching memory", 0, c.probe);
+    dsycat_end(&c);
+    check("null-mem end is idempotent", 0, c.probe);
+    dsycat_pin(&c, DSY_TCP, 0);
+    check("pin 0 next still yields a no-op profile", 1, dsycat_next(&c, &p));
+    check("pin 0 profile is empty", 0, p.number);
+}
+
 int main(void) {
     next_walks_ranked_order();
     none_is_recorded_and_competes();
@@ -296,5 +386,8 @@ int main(void) {
     dial_reason_counts_only_network_errors();
     front_moves_learned_id_first_keeps_rest_order();
     verdict_records_a_live_loser();
+    pin_tcp_slots_are_single_attempt_without_memory();
+    pin_quic_slots_are_single_attempt_without_memory();
+    pin_end_and_verdict_tolerate_a_missing_memory();
     return unit_done("dsycatmatch");
 }

@@ -71,6 +71,8 @@ static struct {
     int active, by, interval_s;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
+    int desync_pin_set;
+    struct dsy_pin desync_pin;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -135,6 +137,10 @@ static void usage(FILE *f) {
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
+"      --desync-pin PROTO:SLOT\n"
+"                         with --desync, one fixed built-in strategy/no-op:\n"
+"                         tcp:0..45 or quic:0..24; no memory, no learning;\n"
+"                         0 = explicit no-op\n"
 "      --desync-fallback-mark N\n"
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
@@ -229,7 +235,34 @@ static void raise_nofile(void) {
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
-       OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
+       OPT_DESYNC_PIN, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
+
+static int parse_desync_pin(const char *s, struct dsy_pin *out) {
+    const char *p;
+    enum dsy_pin_proto proto;
+    unsigned max;
+    unsigned long v = 0;
+    if (!strncmp(s, "tcp:", 4)) {
+        proto = DSY_PIN_TCP;
+        p = s + 4;
+        max = 45;
+    } else if (!strncmp(s, "quic:", 5)) {
+        proto = DSY_PIN_QUIC;
+        p = s + 5;
+        max = 24;
+    } else {
+        return -1;
+    }
+    if (!*p || (p[0] == '0' && p[1])) return -1;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10 + (unsigned long)(*p - '0');
+        if (v > max) return -1;
+    }
+    out->proto = proto;
+    out->slot = (uint8_t)v;
+    return 0;
+}
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -259,6 +292,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "desync-pin", required_argument, NULL, OPT_DESYNC_PIN },
         { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "version",  no_argument,       NULL, 'V' },
@@ -326,6 +360,13 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_DESYNC_PIN:
+            if (parse_desync_pin(optarg, &g.desync_pin) != 0) {
+                fprintf(stderr, LOG_E "--desync-pin must be tcp:0..45 or quic:0..24\n");
+                return 2;
+            }
+            g.desync_pin_set = 1;
+            break;
         case OPT_DESYNC_FALLBACK_MARK:
             if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
             g.fallback_mark_set = 1;
@@ -349,6 +390,14 @@ static int parse_args(int argc, char **argv) {
         case 'h': usage(stdout); exit(0);
         default: usage(stderr); return 2;
         }
+    }
+    if (g.desync_pin_set && !g.desync) {
+        fprintf(stderr, LOG_E "--desync-pin needs --desync\n");
+        return 2;
+    }
+    if (g.desync_pin_set && g.desync_mem) {
+        fprintf(stderr, LOG_E "--desync-pin cannot be used with --desync-mem\n");
+        return 2;
     }
     if (g.fallback_mark_set && !g.desync) {
         fprintf(stderr, LOG_E "--desync-fallback-mark needs --desync\n");
@@ -1077,7 +1126,8 @@ static int run_desync(void) {
     g_stop_hook = desync_tunnel_stop;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
-    int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem, desync_ready, NULL);
+    int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem,
+                               g.desync_pin_set ? &g.desync_pin : NULL, desync_ready, NULL);
     kept_remove();
     return rc;
 }

@@ -23,6 +23,18 @@ void dsycat_begin(struct dsy_cat *c, struct dsy_mem *mem, enum dsy_proto proto, 
     c->attempts = c->probe ? DSYCAT_MAX_ATTEMPTS : 1;
 }
 
+void dsycat_pin(struct dsy_cat *c, enum dsy_proto proto, uint8_t slot) {
+    memset(c, 0, sizeof *c);
+    c->mem = NULL;
+    c->proto = proto;
+    c->order[0] = slot;
+    c->n = 1;
+    c->cur = 0;
+    c->attempts = 1;
+    c->tried = 0;
+    c->probe = 0;
+}
+
 int dsycat_next(struct dsy_cat *c, struct dsy_profile *out) {
     if (c->tried >= c->attempts || c->cur >= c->n) return 0;
     int id = c->order[c->cur];
@@ -45,12 +57,20 @@ int dsycat_qnext(struct dsy_cat *c, struct dsy_qprofile *out) {
 
 void dsycat_verdict(struct dsy_cat *c, int success, uint32_t latency_ms, const char *reason, uint64_t now_s) {
     if (c->cur >= c->n) return;
+    if (!c->mem) {
+        c->cur++;
+        return;
+    }
     dsymem_record(c->mem, c->proto, c->sni, c->order[c->cur], success, latency_ms, reason, now_s);
     c->cur++;
 }
 
 void dsycat_end(struct dsy_cat *c) {
     if (!c->probe) return;
+    if (!c->mem) {
+        c->probe = 0;
+        return;
+    }
     dsymem_release(c->mem, c->proto, c->sni);
     c->probe = 0;
 }
