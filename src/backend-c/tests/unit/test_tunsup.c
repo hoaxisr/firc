@@ -8085,6 +8085,7 @@ TEST d2_spawn_failure_releases_reservation_immediately(void)
     ASSERT(r.s != NULL);
     g_open = &r;
     firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_spawn_fail_for_test(r.s, ENOENT);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     firc_tun_state_t st = state_of(r.s, "d");
     ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
