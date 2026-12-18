@@ -198,7 +198,7 @@ static int fake_setsockopt(int fd, int level, int optname, const void *optval, s
     }
     if (level == IPPROTO_TCP && optname == TCP_REPAIR_QUEUE) {
         fc.queue_calls++;
-        if (fd != fc.client_fd || fc.fail_queue || (val != TCP_SEND_QUEUE && val != TCP_RECV_QUEUE)) {
+        if (fd != fc.client_fd || fc.fail_queue || (val != D2_TCP_SEND_QUEUE && val != D2_TCP_RECV_QUEUE)) {
             errno = EINVAL;
             return -1;
         }
