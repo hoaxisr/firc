@@ -14,6 +14,7 @@
 #include "firc/tunsubs.h"
 
 typedef struct tun_probe_call tun_probe_call_t;
+typedef struct tun_clear_call tun_clear_call_t;
 
 typedef struct {
     char dev[32];
@@ -29,6 +30,7 @@ typedef struct firc_tunnels_ctx {
     const char *binary;
     const char *sysfs_net;
     tun_probe_call_t *probe;
+    tun_clear_call_t *clear; /* deferred policy-mode Auto clear requests in flight */
     firc_speedtest_t *speed;
     const char *iperf3;
     /* Borrowed immutable P1 catalog snapshot owned by the daemon; NULL when unavailable. */

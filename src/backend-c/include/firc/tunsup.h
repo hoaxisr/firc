@@ -48,6 +48,11 @@ typedef struct {
     char active[8][128];
     firc_tun_ib_state_t ib[FIRC_TUN_MAX_INBOUNDS];
     size_t n_ib;
+    /* Optional policy status from the child's last {"type":"policy",...} event; empty/zero = absent. */
+    char policy_state[8];
+    char policy_error[FIRC_POLICY_TEXT_MAX + 1];
+    bool has_policy_durable_gen;
+    uint64_t policy_durable_gen;
 } firc_tun_state_t;
 
 typedef struct firc_tunsup firc_tunsup_t;
@@ -175,7 +180,7 @@ uint64_t firc_tunsup_updated(const firc_tunsup_t *s, const char *id);
 
 typedef struct {
     char key[FIRC_DSY_KEY_MAX + 1];
-    int id;
+    int id; /* D1 legacy slot (0 is the no-op); 0 and never serialized for D2 */
     uint32_t wins, losses;
     int64_t at;
     bool quic;
@@ -183,6 +188,12 @@ typedef struct {
     uint8_t via;
     bool learning;
     int64_t retry_at;
+    /* X-04 row identity: D2 rows have no legacy slot/id, only engine+strategyId+strategyName. */
+    uint8_t engine; /* FIRC_DSY_ENGINE_D1 or FIRC_DSY_ENGINE_D2 */
+    bool has_legacy_slot;
+    int legacy_slot;
+    char strategy_id[FIRC_DSY_STRATEGY_ID_MAX + 1];
+    char strategy_name[FIRC_DSY_STRATEGY_NAME_MAX + 1];
 } firc_dsy_entry_t;
 
 size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,
@@ -192,6 +203,43 @@ size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
 void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud);
 
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms); /* test seam: length of a backoff second */
+/* Test seam: timeout for policy-mode clear acknowledgements; 0 uses CLEAR_TIMEOUT_S * second_ms. */
+void firc_tunsup_set_clear_timeout_ms_for_test(firc_tunsup_t *s, uint32_t ms);
+
+/* Result of an asynchronous policy-mode clear of a running Auto child. */
+typedef struct {
+    bool ok; /* true only after policy_op ok:true (durable temp+fsync+rename+fsync(dir)) */
+    bool durability_unknown;
+    char error[FIRC_POLICY_TEXT_MAX + 1]; /* server error text, verbatim when from the child */
+} firc_policy_op_result_t;
+
+/* Called once on the loop thread if a clear was actually queued (FIRC_OK) and later succeeds,
+   fails, times out or the child/stop interrupts it.  Not called after policy_clear_cancel. */
+typedef void (*firc_tun_policy_clear_fn)(const char *id, const firc_policy_op_result_t *res, void *ud);
+
+/*
+ * Policy-mode Auto clear of a live ready child: queues "clear <seq>\n" on the
+ * existing FIFO control stdin (nonblocking, backpressure-safe), allocates the
+ * next monotonic per-slot request seq and remembers the pending request.  The
+ * matching {"type":"policy_op","op":"clear","seq":N,...} completes it; stale
+ * seqs are ignored.  Timeout, child exit and stop complete it as a failure
+ * with durability_unknown=true (the child may have renamed before vanishing).
+ * FIRC_ERR_AGAIN when another clear is already pending, FIRC_ERR_STATE when
+ * the child is not live, FIRC_ERR_IO when the command cannot be queued.
+ */
+firc_err_t firc_tunsup_policy_clear(firc_tunsup_t *s, const char *id, firc_tun_policy_clear_fn done, void *ud);
+/* Forgets a pending clear without calling its callback (client left / API shutdown). */
+void firc_tunsup_policy_clear_cancel(firc_tunsup_t *s, const char *id);
+/* True when tunnel id's live/last-started child was launched in policy-mode Auto. */
+bool firc_tunsup_policy_auto_child(const firc_tunsup_t *s, const char *id);
+/* Lightweight copy of tunnel id's optional policy status from its supervisor slot. */
+typedef struct {
+    char policy_state[8];
+    char policy_error[FIRC_POLICY_TEXT_MAX + 1];
+    bool has_policy_durable_gen;
+    uint64_t policy_durable_gen;
+} firc_tun_policy_status_t;
+bool firc_tunsup_policy_status(const firc_tunsup_t *s, const char *id, firc_tun_policy_status_t *out);
 
 /* ---- B-4 / manual Desync2 supervisor test seams ------------------------- */
 typedef firc_err_t (*firc_tun_export_fd_fn)(const firc_tunsnap_handle_t *handle, const char *fallback_dir,

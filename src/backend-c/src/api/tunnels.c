@@ -62,6 +62,61 @@ static void write_tun_error(firc_http_res_t *res, int status, const char *why, c
     firc_http_res_write_json(res, status, o);
 }
 
+/* Durable-clear failure shape: existing {error, field, tunnel} plus durabilityUnknown. */
+static void write_policy_clear_error(firc_http_res_t *res, int status, const char *why, const char *tunnel,
+                                     bool durability_unknown)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL || cJSON_AddStringToObject(o, "error", why != NULL ? why : "") == NULL ||
+        cJSON_AddStringToObject(o, "field", "policy") == NULL ||
+        cJSON_AddStringToObject(o, "tunnel", tunnel != NULL ? tunnel : "") == NULL ||
+        cJSON_AddBoolToObject(o, "durabilityUnknown", durability_unknown) == NULL) {
+        cJSON_Delete(o);
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    firc_http_res_write_json(res, status, o);
+}
+
+static char *policy_clear_error_body(const char *why, const char *tunnel, bool durability_unknown)
+{
+    cJSON *o = cJSON_CreateObject();
+    bool ok = o != NULL && cJSON_AddStringToObject(o, "error", why != NULL ? why : "") != NULL &&
+              cJSON_AddStringToObject(o, "field", "policy") != NULL &&
+              cJSON_AddStringToObject(o, "tunnel", tunnel != NULL ? tunnel : "") != NULL &&
+              cJSON_AddBoolToObject(o, "durabilityUnknown", durability_unknown) != NULL;
+    char *text = ok ? firc_json_dump(o) : NULL;
+    cJSON_Delete(o);
+    return text;
+}
+
+/* Optional policy/saver status fields; omitted entirely when the slot has no policy event. */
+static bool put_policy_values(cJSON *o, const char *state, const char *error, bool has_gen, uint64_t gen)
+{
+    if (o == NULL) {
+        return true;
+    }
+    if (state != NULL && state[0] != '\0' && cJSON_AddStringToObject(o, "policyState", state) == NULL) {
+        return false;
+    }
+    if (error != NULL && error[0] != '\0' && cJSON_AddStringToObject(o, "policyError", error) == NULL) {
+        return false;
+    }
+    if (has_gen && cJSON_AddNumberToObject(o, "policyDurableGen", (double)gen) == NULL) {
+        return false;
+    }
+    return true;
+}
+
+static bool put_policy_fields(cJSON *o, const firc_tun_state_t *st)
+{
+    if (st == NULL) {
+        return true;
+    }
+    return put_policy_values(o, st->policy_state, st->policy_error, st->has_policy_durable_gen,
+                             st->policy_durable_gen);
+}
+
 static cJSON *strings_json(char *const *v, size_t n)
 {
     cJSON *a = cJSON_CreateArray();
@@ -1263,6 +1318,9 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
                 ok = cJSON_AddStringToObject(o, "appliedStrategy", ap.strategy) != NULL;
             }
         }
+        if (ok) {
+            ok = put_policy_fields(o, st);
+        }
     }
     if (ok && t->desync && t->desync_fallback[0] != '\0') {
         cJSON *fb = cJSON_CreateObject();
@@ -1498,6 +1556,17 @@ static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const f
     return a;
 }
 
+/* Optional policy status of tunnel id copied from its supervisor slot into o. */
+static bool desync_policy_fields(firc_tunnels_ctx_t *ctx, const char *id, cJSON *o)
+{
+    firc_tun_policy_status_t pst;
+    if (!firc_tunrun_policy_status(ctx->run, id, &pst)) {
+        return true;
+    }
+    return put_policy_values(o, pst.policy_state, pst.policy_error, pst.has_policy_durable_gen,
+                             pst.policy_durable_gen);
+}
+
 static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -1525,6 +1594,9 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
                 ok = info != NULL && put_item(o, "strategyInfo", info);
             }
         }
+        if (ok) {
+            ok = desync_policy_fields(ctx, t->id, o);
+        }
         if (!ok) {
             cJSON_Delete(o);
             firc_http_res_write_error(res, 500, "out of memory");
@@ -1542,20 +1614,45 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
         firc_desync_row_t row;
         memset(&row, 0, sizeof row);
         row.key = rows[i].key;
-        row.id = rows[i].id;
         row.wins = rows[i].wins;
         row.losses = rows[i].losses;
         row.at = rows[i].at;
-        row.quic = rows[i].quic;
-        row.closed = rows[i].closed;
         row.via = rows[i].via;
         row.learning = rows[i].learning;
         row.retry_at = rows[i].retry_at;
-        const firc_snapshot_entry_t *e = d1_strategy_of(ctx->strategies, rows[i].quic, rows[i].id);
-        if (e != NULL) {
-            row.have_strategy = true;
-            row.strategy_id = e->id;
-            row.strategy_name = e->name != NULL ? e->name : "";
+        bool is_d2 = rows[i].engine == FIRC_DSY_ENGINE_D2 || !rows[i].has_legacy_slot;
+        if (is_d2) {
+            /* X-04 D2 form: engine/strategyId/strategyName, never an id key. */
+            if (rows[i].strategy_id[0] == '\0') {
+                continue; /* unresolvable D2 row is dropped with a diagnostic, never rendered as id 0 */
+            }
+            row.d2 = true;
+            row.quic = false;
+            row.closed = false;
+            row.strategy_id = rows[i].strategy_id;
+            row.strategy_name = rows[i].strategy_name;
+            if (row.strategy_name[0] == '\0') {
+                const firc_snapshot_entry_t *e = strategy_by_id(ctx->strategies, rows[i].strategy_id);
+                if (e != NULL && e->name != NULL) {
+                    row.strategy_name = e->name;
+                }
+            }
+        } else {
+            int slot = rows[i].has_legacy_slot ? rows[i].legacy_slot : rows[i].id;
+            row.id = slot;
+            row.quic = rows[i].quic;
+            row.closed = rows[i].closed;
+            const firc_snapshot_entry_t *e = d1_strategy_of(ctx->strategies, rows[i].quic, slot);
+            if (e != NULL) {
+                row.have_strategy = true;
+                row.strategy_id = e->id;
+                row.strategy_name = e->name != NULL ? e->name : "";
+            } else if (rows[i].strategy_id[0] != '\0') {
+                /* No catalog snapshot: use the identity carried by the row itself when present. */
+                row.have_strategy = true;
+                row.strategy_id = rows[i].strategy_id;
+                row.strategy_name = rows[i].strategy_name;
+            }
         }
         cJSON *el = firc_desync_row_json(&row);
         ok = el != NULL && cJSON_AddItemToArray(a, el);
@@ -1578,12 +1675,73 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
             cJSON_Delete(groups);
         }
     }
+    if (ok) {
+        ok = desync_policy_fields(ctx, t->id, o);
+    }
     if (!ok) {
         cJSON_Delete(o);
         firc_http_res_write_error(res, 500, "out of memory");
         return;
     }
     firc_http_res_write_json(res, 200, o);
+}
+
+struct tun_clear_call {
+    tun_clear_call_t *next;
+    firc_tunnels_ctx_t *ctx;
+    char id[16];
+    firc_http_deferred_t *pending;
+};
+
+static void clear_call_unlink(firc_tunnels_ctx_t *ctx, tun_clear_call_t *c)
+{
+    tun_clear_call_t **p = &ctx->clear;
+    while (*p != NULL) {
+        if (*p == c) {
+            *p = c->next;
+            c->next = NULL;
+            return;
+        }
+        p = &(*p)->next;
+    }
+}
+
+/* Runs on the loop thread when the child's matching policy_op arrives, the clear times out,
+   or the child/stop interrupts it: 204 only on confirmed durable success, else 500/503 JSON. */
+static void clear_call_done(const char *id, const firc_policy_op_result_t *res, void *ud)
+{
+    tun_clear_call_t *c = ud;
+    firc_tunnels_ctx_t *ctx = c->ctx;
+    clear_call_unlink(ctx, c);
+    if (res != NULL && res->ok) {
+        firc_http_deferred_finish(c->pending, 204, NULL, NULL, 0);
+        free(c);
+        return;
+    }
+    bool durability_unknown = res != NULL && res->durability_unknown;
+    const char *why = res != NULL && res->error[0] != '\0'
+                          ? res->error
+                          : (durability_unknown ? "POLICY_IO_DURABILITY_UNKNOWN: policy clear failed"
+                                                : "POLICY_IO_FAILED: policy clear failed");
+    char *body = policy_clear_error_body(why, id != NULL ? id : c->id, durability_unknown);
+    if (body == NULL) {
+        firc_http_deferred_finish(c->pending, 500, NULL, NULL, 0);
+    } else {
+        firc_http_deferred_finish(c->pending, durability_unknown ? 503 : 500,
+                                  "application/json; charset=utf-8", (uint8_t *)body, strlen(body));
+    }
+    free(c);
+}
+
+/* The HTTP client disconnected while a policy clear was pending: forget it without finishing. */
+static void clear_call_client_left(void *ud)
+{
+    tun_clear_call_t *c = ud;
+    firc_tunnels_ctx_t *ctx = c->ctx;
+    firc_tunrun_desync_clear_cancel(ctx->run, c->id);
+    clear_call_unlink(ctx, c);
+    firc_http_deferred_drop(c->pending);
+    free(c);
 }
 
 static void handle_desync_clear(firc_http_req_t *req, firc_http_res_t *res, void *ud)
@@ -1597,28 +1755,91 @@ static void handle_desync_clear(firc_http_req_t *req, firc_http_res_t *res, void
         firc_http_res_write_error(res, 409, "a manual tunnel has no strategy memory");
         return;
     }
-    firc_err_t rc = firc_tunrun_desync_clear(ctx->run, t->id);
-    if (rc == FIRC_ERR_INVAL) {
+    if (!firc_tunnel_policy_enabled() && !firc_tunrun_policy_auto_running(ctx->run, t->id)) {
+        /* Legacy default Auto: byte-for-byte old immediate semantics (clear command or unlink .desync). */
+        firc_err_t rc = firc_tunrun_desync_clear(ctx->run, t->id);
+        if (rc == FIRC_ERR_INVAL) {
+            firc_http_res_write_error(res, 409, "a manual tunnel has no strategy memory");
+            return;
+        }
+        if (rc == FIRC_ERR_STATE) {
+            firc_http_res_write_error(res, 503, "the tunnel is starting or stopping, try again");
+            return;
+        }
+        if (rc == FIRC_ERR_NOENT) {
+            firc_http_res_write_error(res, 503, "the tunnel is not running yet, try again");
+            return;
+        }
+        if (rc == FIRC_ERR_SYS) {
+            firc_http_res_write_error(res, 500, "the memory file cannot be removed");
+            return;
+        }
+        if (rc != FIRC_OK) {
+            firc_http_res_write_error(res, 500, "the clear could not be sent to the tunnel");
+            return;
+        }
+        firc_http_res_write(res, 204, NULL, NULL, 0);
+        return;
+    }
+    /* Policy-mode Auto: running child is answered later via a deferred response once the child's
+       matching policy_op arrives; stopped Auto writes the durable TOMBSTONE and answers now. */
+    tun_clear_call_t *call = calloc(1, sizeof *call);
+    if (call == NULL) {
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    call->ctx = ctx;
+    (void)snprintf(call->id, sizeof call->id, "%s", t->id);
+    firc_desync_clear_result_t r = firc_tunrun_desync_clear_begin(ctx->run, t->id, clear_call_done, call);
+    if (r.rc == FIRC_DESYNC_CLEAR_QUEUED) {
+        call->pending = firc_http_res_defer(res, clear_call_client_left, call);
+        if (call->pending == NULL) {
+            firc_tunrun_desync_clear_cancel(ctx->run, call->id);
+            free(call);
+            firc_http_res_write_error(res, 500, "out of memory");
+            return;
+        }
+        call->next = ctx->clear;
+        ctx->clear = call;
+        return;
+    }
+    free(call);
+    switch (r.rc) {
+    case FIRC_DESYNC_CLEAR_OK:
+        firc_http_res_write(res, 204, NULL, NULL, 0);
+        return;
+    case FIRC_DESYNC_CLEAR_MANUAL:
         firc_http_res_write_error(res, 409, "a manual tunnel has no strategy memory");
         return;
-    }
-    if (rc == FIRC_ERR_STATE) {
+    case FIRC_DESYNC_CLEAR_STATE:
         firc_http_res_write_error(res, 503, "the tunnel is starting or stopping, try again");
         return;
-    }
-    if (rc == FIRC_ERR_NOENT) {
+    case FIRC_DESYNC_CLEAR_NOENT:
         firc_http_res_write_error(res, 503, "the tunnel is not running yet, try again");
         return;
-    }
-    if (rc == FIRC_ERR_SYS) {
+    case FIRC_DESYNC_CLEAR_BUSY:
+        write_policy_clear_error(res, 503,
+                                 r.error[0] != '\0' ? r.error : "a clear is already in progress for this tunnel",
+                                 t->id, false);
+        return;
+    case FIRC_DESYNC_CLEAR_DURABILITY_UNKNOWN:
+        write_policy_clear_error(res, 503,
+                                 r.error[0] != '\0' ? r.error : "POLICY_IO_DURABILITY_UNKNOWN: policy clear failed",
+                                 t->id, true);
+        return;
+    case FIRC_DESYNC_CLEAR_IO_FAILED:
+        write_policy_clear_error(res, 500,
+                                 r.error[0] != '\0' ? r.error : "POLICY_IO_FAILED: policy clear failed", t->id,
+                                 false);
+        return;
+    case FIRC_DESYNC_CLEAR_SYS:
         firc_http_res_write_error(res, 500, "the memory file cannot be removed");
         return;
-    }
-    if (rc != FIRC_OK) {
+    case FIRC_DESYNC_CLEAR_ERR:
+    default:
         firc_http_res_write_error(res, 500, "the clear could not be sent to the tunnel");
         return;
     }
-    firc_http_res_write(res, 204, NULL, NULL, 0);
 }
 
 static void handle_refresh(firc_http_req_t *req, firc_http_res_t *res, void *ud)
@@ -2436,6 +2657,14 @@ void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx)
 {
     if (ctx == NULL) {
         return;
+    }
+    while (ctx->clear != NULL) {
+        tun_clear_call_t *c = ctx->clear;
+        ctx->clear = c->next;
+        c->next = NULL;
+        firc_tunrun_desync_clear_cancel(ctx->run, c->id);
+        firc_http_deferred_drop(c->pending);
+        free(c);
     }
     firc_speedtest_free(ctx->speed);
     ctx->speed = NULL;

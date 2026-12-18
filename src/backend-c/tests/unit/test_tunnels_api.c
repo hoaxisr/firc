@@ -31,6 +31,7 @@
 #include "firc/log.h"
 #include "firc/loop.h"
 #include "firc/models.h"
+#include "firc/policy_file.h"
 #include "firc/rtnl.h"
 #include "firc/strategy.h"
 #include "firc/strategy_compat.h"
@@ -45,6 +46,8 @@
 #include "firc/tunrun.h"
 #include "firc/tunsubs.h"
 #include "firc/version.h"
+
+#include "../../src/tunnels/tunpolicy.h"
 
 #define API_PORT 18143
 #define SUB_PORT 18144
@@ -443,6 +446,15 @@ static void teardown(void *ud)
     }
     setenv("FAKE_MODE", "ok", 1);
     unsetenv("FAKE_EVENTS");
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    unsetenv("FAKE_POLICY_EVENTS");
+    unsetenv("FAKE_POLICY_STATE");
+    unsetenv("FAKE_POLICY_GEN");
+    unsetenv("FAKE_POLICY_SAVE_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_MODE");
+    unsetenv("FAKE_POLICY_CLEAR_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_DELAY");
     if (g_rt.open) {
         close(g_rt.p[0]);
         close(g_rt.p[1]);
@@ -3872,6 +3884,513 @@ TEST clear_route_maps_guard_inval_to_manual_409(void)
     PASS();
 }
 
+#define API_PT_D1_ID "d1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define API_PT_D2_ID "d2:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+#define API_PT_D2_ID2 "d2:1111111111111111111111111111111111111111111111111111111111111111"
+
+static hx_t *policy_start_live(const char *events)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunwake_XXXXXX");
+    if (tmpdirs_make(g_wake_dir) == NULL) {
+        return NULL;
+    }
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    setenv("FAKE_MODE", "desync", 1);
+    if (events != NULL) {
+        setenv("FAKE_EVENTS", events, 1);
+    }
+    hx_t *h = hx_start(NULL, 0);
+    if (h == NULL) {
+        return NULL;
+    }
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    if (hx_attach_snapshot(h, NULL) == NULL) {
+        return NULL;
+    }
+    cJSON *ans = NULL;
+    int code = call_api("PUT", "/api/v1/tunnels",
+                        "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans);
+    cJSON_Delete(ans);
+    if (code != 200 || !wait_for_status("d", "up", 3000)) {
+        return NULL;
+    }
+    return h;
+}
+
+typedef struct {
+    int fsync_calls;
+    int fail_fsync_call;
+    int fail_write;
+} api_pfs_fault_t;
+
+static int api_pfs_open(void *ud, const char *path, int flags, mode_t mode)
+{
+    (void)ud;
+    return open(path, flags, mode);
+}
+
+static ssize_t api_pfs_write(void *ud, int fd, const void *buf, size_t n)
+{
+    api_pfs_fault_t *f = ud;
+    if (f->fail_write) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return write(fd, buf, n);
+}
+
+static int api_pfs_fsync(void *ud, int fd)
+{
+    api_pfs_fault_t *f = ud;
+    f->fsync_calls++;
+    if (f->fail_fsync_call != 0 && f->fsync_calls == f->fail_fsync_call) {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+static int api_pfs_close(void *ud, int fd)
+{
+    (void)ud;
+    return close(fd);
+}
+
+static int api_pfs_rename(void *ud, const char *from, const char *to)
+{
+    (void)ud;
+    return rename(from, to);
+}
+
+static int api_pfs_unlink(void *ud, const char *path)
+{
+    (void)ud;
+    return unlink(path);
+}
+
+static api_pfs_fault_t g_api_flt;
+static firc_policy_fs_t g_api_fs;
+static bool g_api_fs_on;
+
+static void api_set_policy_fs(hx_t *h)
+{
+    firc_tunrun_set_policy_fs_for_test(h->run, g_api_fs_on ? &g_api_fs : NULL);
+}
+
+static void api_set_clear_timeout(hx_t *h)
+{
+    firc_tunrun_set_clear_timeout_ms_for_test(h->run, 150);
+}
+
+static bool api_file_bytes(const char *path, void *buf, size_t cap, size_t *len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    *len = fread(buf, 1, cap, fp);
+    fclose(fp);
+    return true;
+}
+
+static void api_put_bytes(const char *path, const void *data, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    if (fp != NULL) {
+        (void)fwrite(data, 1, len, fp);
+        fclose(fp);
+    }
+}
+
+/* catches: X-04 D2 rows with id/id:0/null or legacySlot, D1 no-op losing id:0/catalog identity,
+   missing/incorrect policy status fields on /state or /desync top level */
+TEST x04_policy_rows_and_policy_fields_on_state_and_desync(void)
+{
+    long now_s = (long)time(NULL);
+    char ev[2048];
+    snprintf(ev, sizeof ev,
+             "{\"type\":\"dsy\",\"key\":\"same.example\",\"id\":0,\"legacySlot\":0,\"engine\":\"desync1\","
+             "\"strategyId\":\"" API_PT_D1_ID "\",\"strategyName\":\"None (TCP)\",\"wins\":1,\"losses\":0,\"at\":%ld,"
+             "\"keys\":2}\n"
+             "{\"type\":\"dsy\",\"key\":\"same.example\",\"engine\":\"desync2\",\"strategyId\":\"" API_PT_D2_ID "\","
+             "\"strategyName\":\"Split TLS record\",\"wins\":2,\"losses\":1,\"at\":%ld,\"proto\":\"tcp\","
+             "\"closed\":false,\"keys\":2}\n"
+             "{\"type\":\"dsy\",\"key\":\"noname.example\",\"engine\":\"desync2\",\"strategyId\":\"" API_PT_D2_ID2 "\","
+             "\"strategyName\":\"\",\"wins\":0,\"losses\":1,\"at\":%ld,\"proto\":\"tcp\",\"closed\":false,\"keys\":2}\n"
+             "{\"type\":\"dsy\",\"key\":\"old.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":%ld,\"keys\":2}",
+             now_s, now_s + 1, now_s + 2, now_s + 3);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    ASSERT(policy_start_live(ev) != NULL);
+    ASSERT(wait_desync_keys("d", 2, 3000));
+    const firc_snapshot_t *snap = g_hx->strat_host != NULL ? firc_strategy_snapshot_host_snapshot(g_hx->strat_host) : NULL;
+    ASSERT(snap != NULL);
+    const firc_snapshot_entry_t *e0t = strat_test_d1(snap, FIRC_PROTO_TCP, 0);
+    const firc_snapshot_entry_t *e7 = strat_test_d1(snap, FIRC_PROTO_TCP, 7);
+    ASSERT(e0t != NULL && e7 != NULL);
+
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("auto", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT_STR_EQ("active", at(td, "policyState")->valuestring);
+    ASSERT(at(td, "policyError") == NULL);
+    ASSERT_EQ(1, at(td, "policyDurableGen")->valueint);
+    ASSERT(at(td, "budget") == NULL && at(td, "ledger") == NULL && at(td, "reservation") == NULL);
+    cJSON_Delete(ans);
+
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT_STR_EQ("active", at(ans, "policyState")->valuestring);
+    ASSERT_EQ(1, at(ans, "policyDurableGen")->valueint);
+    ASSERT(at(ans, "policyError") == NULL);
+    const cJSON *keys = at(ans, "keys");
+    ASSERT(cJSON_IsArray(keys));
+    ASSERT_EQ(4, cJSON_GetArraySize(keys));
+    int saw_d1_noop = 0, saw_d1_7 = 0, saw_d2 = 0, saw_d2_noname = 0;
+    const cJSON *row;
+    cJSON_ArrayForEach(row, keys)
+    {
+        const cJSON *key = at(row, "key");
+        const cJSON *eng = at(row, "engine");
+        ASSERT(at(row, "legacySlot") == NULL);
+        ASSERT(cJSON_GetObjectItem(row, "legacySlot") == NULL);
+        if (at(row, "key") == NULL || eng == NULL) {
+            continue;
+        }
+        if (strcmp(key->valuestring, "same.example") == 0 && strcmp(eng->valuestring, "desync2") == 0) {
+            saw_d2++;
+            ASSERT(at(row, "id") == NULL && cJSON_GetObjectItem(row, "id") == NULL);
+            ASSERT_STR_EQ(API_PT_D2_ID, at(row, "strategyId")->valuestring);
+            ASSERT_STR_EQ("Split TLS record", at(row, "strategyName")->valuestring);
+            ASSERT_STR_EQ("tcp", at(row, "proto")->valuestring);
+            ASSERT(cJSON_IsFalse(at(row, "closed")));
+            ASSERT_EQ(2, at(row, "wins")->valueint);
+            ASSERT_EQ(1, at(row, "losses")->valueint);
+        } else if (strcmp(key->valuestring, "same.example") == 0) {
+            saw_d1_noop++;
+            ASSERT(cJSON_IsNumber(at(row, "id")) && at(row, "id")->valueint == 0);
+            ASSERT_STR_EQ("desync1", eng->valuestring);
+            ASSERT_STR_EQ(e0t->id, at(row, "strategyId")->valuestring);
+            ASSERT_STR_EQ(e0t->name, at(row, "strategyName")->valuestring);
+        } else if (strcmp(key->valuestring, "noname.example") == 0) {
+            saw_d2_noname++;
+            ASSERT(at(row, "id") == NULL && cJSON_GetObjectItem(row, "id") == NULL);
+            ASSERT_STR_EQ("desync2", eng->valuestring);
+            ASSERT_STR_EQ(API_PT_D2_ID2, at(row, "strategyId")->valuestring);
+            ASSERT(cJSON_IsString(at(row, "strategyName")));
+            ASSERT_STR_EQ("", at(row, "strategyName")->valuestring);
+        } else if (strcmp(key->valuestring, "old.example") == 0) {
+            saw_d1_7++;
+            ASSERT(cJSON_IsNumber(at(row, "id")) && at(row, "id")->valueint == 7);
+            ASSERT_STR_EQ("desync1", eng->valuestring);
+            ASSERT_STR_EQ(e7->id, at(row, "strategyId")->valuestring);
+            ASSERT_STR_EQ("Golden #7", at(row, "strategyName")->valuestring);
+        }
+    }
+    ASSERT_EQ(1, saw_d1_noop);
+    ASSERT_EQ(1, saw_d1_7);
+    ASSERT_EQ(1, saw_d2);
+    ASSERT_EQ(1, saw_d2_noname);
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
+/* catches: policy save error not surfaced on both endpoints, or hiding a live applied tunnel */
+TEST policy_state_error_fields_on_state_and_desync(void)
+{
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_STATE", "error", 1);
+    setenv("FAKE_POLICY_GEN", "4", 1);
+    setenv("FAKE_POLICY_SAVE_ERROR", "POLICY_IO_FAILED: disk full", 1);
+    ASSERT(policy_start_live(NULL) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("error", at(td, "policyState")->valuestring);
+    ASSERT_STR_EQ("POLICY_IO_FAILED: disk full", at(td, "policyError")->valuestring);
+    ASSERT_EQ(4, at(td, "policyDurableGen")->valueint);
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT_STR_EQ("error", at(ans, "policyState")->valuestring);
+    ASSERT_STR_EQ("POLICY_IO_FAILED: disk full", at(ans, "policyError")->valuestring);
+    ASSERT_EQ(4, at(ans, "policyDurableGen")->valueint);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: running durable clear not deferred until matching policy_op ok, rows cleared early,
+   .desync touched by a policy clear, or success returned for a failed clear */
+TEST policy_durable_clear_running_success_and_errors(void)
+{
+    long now_s = (long)time(NULL);
+    char ev[512];
+    snprintf(ev, sizeof ev,
+             "{\"type\":\"dsy\",\"key\":\"keep.example\",\"engine\":\"desync2\",\"strategyId\":\"" API_PT_D2_ID "\","
+             "\"strategyName\":\"Split TLS record\",\"wins\":2,\"losses\":0,\"at\":%ld,\"keys\":1}",
+             now_s);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    ASSERT(policy_start_live(ev) != NULL);
+    ASSERT(wait_desync_keys("d", 1, 3000));
+    char mem[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", g_hx->cache);
+    write_file(mem, "DSYM-LEGACY");
+    char in[192];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    ASSERT_EQ(1, lines_of(in, "clear 1"));
+    ASSERT_EQ(0, access(mem, F_OK));
+    char membuf[64];
+    slurp(mem, membuf, sizeof membuf);
+    ASSERT_STR_EQ("DSYM-LEGACY", membuf);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(at(ans, "keys"), "[]"));
+    ASSERT_STR_EQ("active", at(ans, "policyState")->valuestring);
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+
+    /* failed clears keep rows, map status/durabilityUnknown, and allow retry with the next seq */
+    static const struct {
+        const char *mode;
+        const char *err;
+        int status;
+        bool dur;
+        const char *want;
+    } cases[] = {
+        {"io_failed", "POLICY_IO_FAILED: disk full (old file is intact)", 500, false,
+         "POLICY_IO_FAILED: disk full (old file is intact)"},
+        {"durability_unknown", "POLICY_IO_DURABILITY_UNKNOWN: dir fsync failed", 503, true,
+         "POLICY_IO_DURABILITY_UNKNOWN: dir fsync failed"},
+        {"other", "POLICY_IO_FAILED: other failure", 500, false, "POLICY_IO_FAILED: other failure"},
+        {"nokind", "POLICY_IO_DURABILITY_UNKNOWN: legacy no kind", 503, true,
+         "POLICY_IO_DURABILITY_UNKNOWN: legacy no kind"},
+        {"nokind", "POLICY_IO_FAILED: legacy no kind", 500, false, "POLICY_IO_FAILED: legacy no kind"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsetenv("FAKE_STDIN_DIR");
+        unsetenv("FAKE_EVENTS");
+        unsetenv("FAKE_POLICY_CLEAR_MODE");
+        unsetenv("FAKE_POLICY_CLEAR_ERROR");
+        setenv("FIRC_DESYNC_POLICY", "1", 1);
+        setenv("FAKE_POLICY_CLEAR_MODE", cases[i].mode, 1);
+        setenv("FAKE_POLICY_CLEAR_ERROR", cases[i].err, 1);
+        ASSERT(policy_start_live(ev) != NULL);
+        ASSERT(wait_desync_keys("d", 1, 3000));
+        snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            ans = NULL;
+            ASSERT_EQ(cases[i].status, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+            char want[512];
+            snprintf(want, sizeof want,
+                     "{\"error\":\"%s\",\"field\":\"policy\",\"tunnel\":\"d\",\"durabilityUnknown\":%s}",
+                     cases[i].want, cases[i].dur ? "true" : "false");
+            ASSERT(same_json(ans, want));
+            cJSON_Delete(ans);
+            char seq[32];
+            snprintf(seq, sizeof seq, "clear %d", attempt);
+            ASSERT_EQ(1, lines_of(in, seq));
+        }
+        ans = NULL;
+        ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+        ASSERT_EQ(1, cJSON_GetArraySize(at(ans, "keys")));
+        ASSERT_STR_EQ("error", at(ans, "policyState")->valuestring);
+        ASSERT_STR_EQ(cases[i].want, at(ans, "policyError")->valuestring);
+        cJSON_Delete(ans);
+        hx_stop(g_hx);
+    }
+    PASS();
+}
+
+/* catches: timeout/wrong seq/child exit claiming success or durabilityUnknown=false, stale seq
+   completing the wrong request, or stuck pending blocking retries */
+TEST policy_durable_clear_timeout_wrongseq_and_child_exit(void)
+{
+    static const struct {
+        const char *mode;
+        const char *want_sub;
+        const char *want_err;
+    } cases[] = {
+        {"silent", "timed out", "POLICY_IO_DURABILITY_UNKNOWN: timed out waiting for the tunnel to confirm the clear"},
+        {"wrongseq", "timed out", "POLICY_IO_DURABILITY_UNKNOWN: timed out waiting for the tunnel to confirm the clear"},
+        {"exit", "exited before confirming",
+         "POLICY_IO_DURABILITY_UNKNOWN: the tunnel exited before confirming the clear"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsetenv("FAKE_STDIN_DIR");
+        unsetenv("FAKE_EVENTS");
+        unsetenv("FAKE_POLICY_CLEAR_MODE");
+        unsetenv("FAKE_POLICY_CLEAR_ERROR");
+        setenv("FIRC_DESYNC_POLICY", "1", 1);
+        setenv("FAKE_POLICY_CLEAR_MODE", cases[i].mode, 1);
+        ASSERT(policy_start_live(NULL) != NULL);
+        on_loop(g_hx, api_set_clear_timeout);
+        cJSON *ans = NULL;
+        ASSERT_EQ(503, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+        char want[512];
+        snprintf(want, sizeof want,
+                 "{\"error\":\"%s\",\"field\":\"policy\",\"tunnel\":\"d\",\"durabilityUnknown\":true}",
+                 cases[i].want_err);
+        ASSERT(same_json(ans, want));
+        cJSON_Delete(ans);
+        ans = NULL;
+        ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+        if (strcmp(cases[i].mode, "exit") != 0) {
+            ASSERT_STR_EQ(cases[i].want_err, at(ans, "policyError")->valuestring);
+        }
+        cJSON_Delete(ans);
+        hx_stop(g_hx);
+    }
+    PASS();
+}
+
+typedef struct {
+    int status;
+    char buf[4096];
+} api_raw_res_t;
+
+static void *api_raw_clear_thread(void *ud)
+{
+    api_raw_res_t *r = ud;
+    int fd = send_request("POST", "/api/v1/tunnels/d/desync/clear", NULL, true);
+    r->status = fd >= 0 ? read_answer(fd, r->buf, sizeof r->buf, 15) : -1;
+    return NULL;
+}
+
+/* catches: concurrent clears both pending, client disconnect leaving a stuck pending clear,
+   or deferred responses completed twice */
+TEST policy_durable_clear_concurrent_busy_and_client_close(void)
+{
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_CLEAR_MODE", "ok", 1);
+    setenv("FAKE_POLICY_CLEAR_DELAY", "0.4", 1);
+    ASSERT(policy_start_live(NULL) != NULL);
+    cJSON *ans = NULL;
+    api_raw_res_t raw;
+    memset(&raw, 0, sizeof raw);
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, api_raw_clear_thread, &raw));
+    sleep_ms(80);
+    ASSERT_EQ(503, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a clear is already in progress for this tunnel\",\"field\":\"policy\","
+                          "\"tunnel\":\"d\",\"durabilityUnknown\":false}"));
+    cJSON_Delete(ans);
+    pthread_join(th, NULL);
+    ASSERT_EQ(204, raw.status);
+    /* client closes while a clear is pending: pending is cancelled so a new clear is accepted */
+    int fd = send_request("POST", "/api/v1/tunnels/d/desync/clear", NULL, true);
+    ASSERT(fd >= 0);
+    close(fd);
+    sleep_ms(80);
+    ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    PASS();
+}
+
+/* catches: API-level stopped policy clear not writing the canonical TOMBSTONE, wrong status/body
+   or durabilityUnknown on faults, or retry not working */
+TEST policy_durable_clear_stopped_tombstone_and_faults(void)
+{
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    hx_t *h = hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0);
+    ASSERT(h != NULL);
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    char mem[192], pol[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", h->cache);
+    snprintf(pol, sizeof pol, "%s/d.policy", h->cache);
+    write_file(mem, "DSYM-LEGACY");
+    /* A corrupt existing .policy is replaced by the canonical tombstone without parsing/import. */
+    api_put_bytes(pol, "GARBAGE-NOT-A-POLICY", 20);
+    uint8_t tomb[FIRC_POLICY_TOMBSTONE_FILE_SIZE];
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, firc_policy_tombstone_encode(tomb));
+    uint8_t got[128];
+    size_t got_len = 0;
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    ASSERT(api_file_bytes(pol, got, sizeof got, &got_len));
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, got_len);
+    ASSERT_EQ(0, memcmp(tomb, got, FIRC_POLICY_TOMBSTONE_FILE_SIZE));
+    char membuf[64];
+    slurp(mem, membuf, sizeof membuf);
+    ASSERT_STR_EQ("DSYM-LEGACY", membuf);
+    /* retry is idempotent */
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+
+    /* pre-rename failure: 500 {error,field,tunnel,durabilityUnknown:false}, old file intact */
+    api_put_bytes(pol, "OLD-POLICY", 10);
+    memset(&g_api_flt, 0, sizeof g_api_flt);
+    g_api_flt.fail_write = 1;
+    g_api_fs = (firc_policy_fs_t){.ud = &g_api_flt, .open = api_pfs_open, .write = api_pfs_write,
+                                   .fsync = api_pfs_fsync, .close = api_pfs_close, .rename = api_pfs_rename,
+                                   .unlink = api_pfs_unlink};
+    g_api_fs_on = true;
+    on_loop(h, api_set_policy_fs);
+    ans = NULL;
+    ASSERT_EQ(500, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"POLICY_IO_FAILED: temp write failed (errno=28)\",\"field\":\"policy\","
+                          "\"tunnel\":\"d\",\"durabilityUnknown\":false}"));
+    cJSON_Delete(ans);
+    ASSERT(api_file_bytes(pol, got, sizeof got, &got_len));
+    ASSERT_EQ(10u, got_len);
+    ASSERT_EQ(0, memcmp("OLD-POLICY", got, 10));
+
+    /* post-rename dir fsync failure: 503 durabilityUnknown=true, new tombstone already visible */
+    memset(&g_api_flt, 0, sizeof g_api_flt);
+    g_api_flt.fail_fsync_call = 2;
+    ans = NULL;
+    ASSERT_EQ(503, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"POLICY_IO_DURABILITY_UNKNOWN: renamed, but dir fsync failed "
+                          "(durability unknown) (errno=5)\",\"field\":\"policy\",\"tunnel\":\"d\","
+                          "\"durabilityUnknown\":true}"));
+    cJSON_Delete(ans);
+    ASSERT(api_file_bytes(pol, got, sizeof got, &got_len));
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, got_len);
+    ASSERT_EQ(0, memcmp(tomb, got, FIRC_POLICY_TOMBSTONE_FILE_SIZE));
+    /* retry with real syscalls succeeds */
+    g_api_fs_on = false;
+    on_loop(h, api_set_policy_fs);
+    ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    PASS();
+}
+
+/* catches: legacy default stopped clear touching .policy or policy switch leaking into legacy */
+TEST legacy_stopped_clear_removes_only_desync_file(void)
+{
+    hx_t *h = hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0);
+    ASSERT(h != NULL);
+    mkdir(h->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", h->cache, 1);
+    char mem[192], pol[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", h->cache);
+    snprintf(pol, sizeof pol, "%s/d.policy", h->cache);
+    write_file(mem, "DSYM");
+    write_file(pol, "POLICY-MARKER");
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(ans == NULL);
+    ASSERT_EQ(-1, access(mem, F_OK));
+    char buf[64];
+    slurp(pol, buf, sizeof buf);
+    ASSERT_STR_EQ("POLICY-MARKER", buf);
+    PASS();
+}
+
 SUITE(tunnels_api)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -3975,6 +4494,13 @@ SUITE(tunnels_api)
     RUN_TEST(desync_snapshot_auto_with_snapshot_enriches_d1_rows);
     RUN_TEST(x04_desync_row_serializer_d1_and_d2_forms);
     RUN_TEST(clear_route_maps_guard_inval_to_manual_409);
+    RUN_TEST(x04_policy_rows_and_policy_fields_on_state_and_desync);
+    RUN_TEST(policy_state_error_fields_on_state_and_desync);
+    RUN_TEST(policy_durable_clear_running_success_and_errors);
+    RUN_TEST(policy_durable_clear_timeout_wrongseq_and_child_exit);
+    RUN_TEST(policy_durable_clear_concurrent_busy_and_client_close);
+    RUN_TEST(policy_durable_clear_stopped_tombstone_and_faults);
+    RUN_TEST(legacy_stopped_clear_removes_only_desync_file);
 }
 
 GREATEST_MAIN_DEFS();

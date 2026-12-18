@@ -21,6 +21,7 @@
 #include "firc/tunvless_name.h"
 #include "firc/tunwatch.h"
 #include "firc/utf8.h"
+#include "tunpolicy.h"
 #include "vlink.h"
 
 #define WATCH_MS 15000
@@ -185,6 +186,8 @@ struct firc_tunrun {
     void *svc_cb_ud;
     firc_tunrun_svc_src_fn svc_src;
     void *svc_src_ud;
+    /* Test seam for the stopped-policy TOMBSTONE writer; NULL uses real syscalls. */
+    const firc_policy_fs_t *policy_fs;
 };
 
 bool firc_tun_journal_line(const firc_tev_t *ev, char *buf, size_t cap, firc_log_level_t *level)
@@ -2633,24 +2636,159 @@ size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id)
     return firc_tunsup_desync_count(t->sup, id);
 }
 
-firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
+static void clear_result_error(firc_desync_clear_result_t *out, firc_desync_clear_rc_t rc, bool durability_unknown,
+                               const char *msg)
 {
+    out->rc = rc;
+    out->durability_unknown = durability_unknown;
+    (void)snprintf(out->error, sizeof out->error, "%s", msg != NULL ? msg : "");
+}
+
+firc_desync_clear_result_t firc_tunrun_desync_clear_begin(firc_tunrun_t *t, const char *id,
+                                                          firc_tun_policy_clear_fn done, void *ud)
+{
+    firc_desync_clear_result_t out;
+    memset(&out, 0, sizeof out);
+    out.rc = FIRC_DESYNC_CLEAR_NOENT;
     ssize_t at = t->stopped ? -1 : find(&t->cur, id);
     if (at < 0) {
-        return FIRC_ERR_NOENT;
+        return out;
     }
+    const firc_tunnel_t *tun = &t->cur.t[at];
     /* A manual tunnel has no strategy memory: never send clear or touch files; the API maps this to 409. */
-    if (t->cur.t[at].desync && t->cur.t[at].strategy_mode == FIRC_STRATEGY_MANUAL) {
-        return FIRC_ERR_INVAL;
+    if (tun->desync && tun->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        out.rc = FIRC_DESYNC_CLEAR_MANUAL;
+        return out;
     }
     if (firc_tunsup_has_child(t->sup, id)) {
-        return firc_tunsup_command(t->sup, id, FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0);
+        if (firc_tunsup_policy_auto_child(t->sup, id)) {
+            firc_err_t err = firc_tunsup_policy_clear(t->sup, id, done, ud);
+            if (err == FIRC_OK) {
+                out.rc = FIRC_DESYNC_CLEAR_QUEUED;
+                return out;
+            }
+            if (err == FIRC_ERR_AGAIN) {
+                clear_result_error(&out, FIRC_DESYNC_CLEAR_BUSY, false,
+                                   "a clear is already in progress for this tunnel");
+                return out;
+            }
+            if (err == FIRC_ERR_STATE) {
+                out.rc = FIRC_DESYNC_CLEAR_STATE;
+                return out;
+            }
+            out.rc = FIRC_DESYNC_CLEAR_ERR;
+            return out;
+        }
+        /* Legacy Auto child (or a legacy child started before the switch): old clear command. */
+        firc_err_t rc = firc_tunsup_command(t->sup, id, FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0);
+        if (rc == FIRC_OK) {
+            out.rc = FIRC_DESYNC_CLEAR_OK;
+        } else if (rc == FIRC_ERR_STATE) {
+            out.rc = FIRC_DESYNC_CLEAR_STATE;
+        } else {
+            out.rc = FIRC_DESYNC_CLEAR_ERR;
+        }
+        return out;
     }
+    if (tun->desync && firc_tunnel_policy_enabled()) {
+        /* Stopped policy-mode Auto: durable canonical TOMBSTONE via the shared WP2 writer.
+           Never unlink .policy (that would re-enable .desync import) and never touch .desync. */
+        char path[PATH_MAX];
+        if (!firc_tunnel_policy_path(id, path, sizeof path)) {
+            clear_result_error(&out, FIRC_DESYNC_CLEAR_IO_FAILED, false,
+                               "POLICY_IO_FAILED: the policy memory path is too long");
+            return out;
+        }
+        firc_policy_io_result_t io = FIRC_POLICY_IO_FAILED;
+        char why[160];
+        why[0] = '\0';
+        io = firc_policy_write_tombstone_ops(path, t->policy_fs, &io, why, sizeof why);
+        if (io == FIRC_POLICY_IO_OK) {
+            out.rc = FIRC_DESYNC_CLEAR_OK;
+        } else if (io == FIRC_POLICY_IO_DURABILITY_UNKNOWN) {
+            char msg[FIRC_POLICY_TEXT_MAX + 1];
+            (void)snprintf(msg, sizeof msg, "POLICY_IO_DURABILITY_UNKNOWN: %s",
+                           why[0] != 0 ? why : "the policy file may not be durable after a crash");
+            clear_result_error(&out, FIRC_DESYNC_CLEAR_DURABILITY_UNKNOWN, true, msg);
+        } else {
+            char msg[FIRC_POLICY_TEXT_MAX + 1];
+            (void)snprintf(msg, sizeof msg, "POLICY_IO_FAILED: %s",
+                           why[0] != 0 ? why : "the policy file was not written (old file is intact)");
+            clear_result_error(&out, FIRC_DESYNC_CLEAR_IO_FAILED, false, msg);
+        }
+        return out;
+    }
+    /* Legacy stopped Auto clear keeps unlinking .desync; .policy is never touched. */
     char mem[PATH_MAX];
     if (!firc_tunnel_desync_path(id, mem, sizeof mem) || (unlink(mem) != 0 && errno != ENOENT)) {
-        return FIRC_ERR_SYS;
+        out.rc = FIRC_DESYNC_CLEAR_SYS;
+        return out;
     }
-    return FIRC_OK;
+    out.rc = FIRC_DESYNC_CLEAR_OK;
+    return out;
+}
+
+void firc_tunrun_desync_clear_cancel(firc_tunrun_t *t, const char *id)
+{
+    if (t != NULL && t->sup != NULL && id != NULL) {
+        firc_tunsup_policy_clear_cancel(t->sup, id);
+    }
+}
+
+bool firc_tunrun_policy_auto_running(const firc_tunrun_t *t, const char *id)
+{
+    return t != NULL && t->sup != NULL && id != NULL && firc_tunsup_has_child(t->sup, id) &&
+           firc_tunsup_policy_auto_child(t->sup, id);
+}
+
+bool firc_tunrun_policy_status(const firc_tunrun_t *t, const char *id, firc_tun_policy_status_t *out)
+{
+    if (t == NULL || t->sup == NULL || id == NULL) {
+        if (out != NULL) {
+            memset(out, 0, sizeof *out);
+        }
+        return false;
+    }
+    return firc_tunsup_policy_status(t->sup, id, out);
+}
+
+void firc_tunrun_set_policy_fs_for_test(firc_tunrun_t *t, const struct firc_policy_fs *fs)
+{
+    if (t != NULL) {
+        t->policy_fs = fs;
+    }
+}
+
+void firc_tunrun_set_clear_timeout_ms_for_test(firc_tunrun_t *t, uint32_t ms)
+{
+    if (t != NULL) {
+        firc_tunsup_set_clear_timeout_ms_for_test(t->sup, ms);
+    }
+}
+
+firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
+{
+    firc_desync_clear_result_t r = firc_tunrun_desync_clear_begin(t, id, NULL, NULL);
+    switch (r.rc) {
+    case FIRC_DESYNC_CLEAR_OK:
+    case FIRC_DESYNC_CLEAR_QUEUED:
+        return FIRC_OK;
+    case FIRC_DESYNC_CLEAR_MANUAL:
+        return FIRC_ERR_INVAL;
+    case FIRC_DESYNC_CLEAR_NOENT:
+        return FIRC_ERR_NOENT;
+    case FIRC_DESYNC_CLEAR_STATE:
+        return FIRC_ERR_STATE;
+    case FIRC_DESYNC_CLEAR_BUSY:
+        return FIRC_ERR_AGAIN;
+    case FIRC_DESYNC_CLEAR_SYS:
+        return FIRC_ERR_SYS;
+    case FIRC_DESYNC_CLEAR_IO_FAILED:
+    case FIRC_DESYNC_CLEAR_DURABILITY_UNKNOWN:
+    case FIRC_DESYNC_CLEAR_ERR:
+    default:
+        return FIRC_ERR_IO;
+    }
 }
 
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t)

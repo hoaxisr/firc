@@ -1,6 +1,7 @@
 #include "greatest.h"
 #include "tmpdirs.h"
 #include "firc/log.h"
+#include "firc/paths.h"
 #include "firc/tunnels.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1879,6 +1880,31 @@ TEST manual_to_auto_removes_the_new_keys(void) {
     PASS();
 }
 
+TEST policy_path_and_switch_helpers(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    unsetenv("FIRC_DESYNC_POLICY");
+    char p[256];
+    ASSERT(firc_tunnel_desync_path("d", p, sizeof p));
+    ASSERT_STR_EQ(FIRC_TUNNELS_CACHE_DIR "/d.desync", p);
+    ASSERT(firc_tunnel_policy_path("d", p, sizeof p));
+    ASSERT_STR_EQ(FIRC_TUNNELS_CACHE_DIR "/d.policy", p);
+    setenv("FIRC_TUNNELS_CACHE_DIR", "/tmp/cache-x", 1);
+    ASSERT(firc_tunnel_policy_path("tun", p, sizeof p));
+    ASSERT_STR_EQ("/tmp/cache-x/tun.policy", p);
+    ASSERT_FALSE(firc_tunnel_policy_path("d", p, 5));
+    ASSERT_FALSE(firc_tunnel_policy_enabled());
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    ASSERT(firc_tunnel_policy_enabled());
+    setenv("FIRC_DESYNC_POLICY", "true", 1);
+    ASSERT_FALSE(firc_tunnel_policy_enabled());
+    setenv("FIRC_DESYNC_POLICY", "10", 1);
+    ASSERT_FALSE(firc_tunnel_policy_enabled());
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2009,5 +2035,6 @@ int main(int argc, char **argv) {
     RUN_TEST(manual_strategy_invariants_are_exact);
     RUN_TEST(manual_strategy_change_restarts_and_nodes_stay_same);
     RUN_TEST(manual_to_auto_removes_the_new_keys);
+    RUN_TEST(policy_path_and_switch_helpers);
     GREATEST_MAIN_END();
 }

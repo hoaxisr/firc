@@ -1555,6 +1555,18 @@ bool firc_tunnel_desync_path(const char *id, char *out, size_t cap)
     return need >= 0 && (size_t)need < cap;
 }
 
+bool firc_tunnel_policy_path(const char *id, char *out, size_t cap)
+{
+    int need = snprintf(out, cap, "%s/%s.policy", firc_tunnels_cache_dir(), id);
+    return need >= 0 && (size_t)need < cap;
+}
+
+bool firc_tunnel_policy_enabled(void)
+{
+    const char *v = getenv("FIRC_DESYNC_POLICY");
+    return v != NULL && v[0] == '1' && v[1] == '\0';
+}
+
 uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t)
 {
     int n = firc_tunnel_index(t);

@@ -38,6 +38,7 @@ extern char **environ;
 #define STOP_POLL_MS 50
 #define TERM_GRACE_S 5
 #define ACK_S 10
+#define CLEAR_TIMEOUT_S 5
 #define INDEX_MAX 4096
 #define REMOVED_MIN 256
 #define REMOVED_PER_LIVE 4
@@ -112,6 +113,8 @@ typedef struct d2_new {
     bool record_live;
     bool spawn_recorded;
     char strategy[FIRC_STRATEGY_ID_BUF];
+    firc_strategy_mode_t mode;
+    bool policy_auto;
     char dev[16];
     uint32_t mark;
     uint32_t dfb_mark;
@@ -225,6 +228,14 @@ typedef struct slot {
     uint32_t n_keys;
     char **svc;
     size_t n_svc;
+    /* ---- Policy-mode Auto clear correlation (PR-6) ---- */
+    bool run_policy_auto; /* primary child was launched as policy-mode Auto (no strategy ID) */
+    uint32_t policy_clear_seq; /* last allocated request seq; 0 before the first clear */
+    bool policy_clear_pending;
+    uint32_t policy_clear_pending_seq;
+    int policy_clear_timer;
+    firc_tun_policy_clear_fn policy_clear_cb;
+    void *policy_clear_ud;
     /* ---- B-4 / manual Desync2 primary launch state ---- */
     bool run_d2; /* primary child was launched with the D2 snapshot contract */
     uint64_t d2_uid;
@@ -243,6 +254,7 @@ typedef struct slot {
     int d2_launch_timer;
     bool d2_rollback_launch;
     bool d2_lg_valid;
+    bool d2_lg_policy; /* last-good was a policy-mode Auto launch (empty strategy) */
     char d2_lg_strategy[FIRC_STRATEGY_ID_BUF];
     char d2_lg_dev[16];
     uint32_t d2_lg_mark;
@@ -287,6 +299,7 @@ struct firc_tunsup {
     const firc_strategy_snapshot_host_t *strategy_host;
     uint32_t d2_gate_wait_ms;
     uint32_t d2_launch_timeout_ms;
+    uint32_t clear_timeout_ms; /* 0: CLEAR_TIMEOUT_S * second_ms */
     firc_tun_export_fd_fn export_fn;
     void *export_ud;
     int spawn_fail_errno_for_test;
@@ -423,6 +436,108 @@ static void drop_fd(firc_tunsup_t *s, int *fd)
     }
 }
 
+/* Auto tunnels use the policy-mode D2 launch path only with the non-production switch on. */
+static bool policy_auto_cfg(const firc_tunnel_t *t)
+{
+    return t != NULL && t->desync && t->strategy_mode == FIRC_STRATEGY_AUTO && firc_tunnel_policy_enabled();
+}
+
+/* In the D2 launch path an empty strategy string selects policy-mode Auto
+   (no --desync2-id); manual D2 always carries its d2:<hex> id. */
+static bool policy_auto_strategy(const char *strategy)
+{
+    return strategy == NULL || strategy[0] == '\0';
+}
+
+/* Strategy ID passed to the D2 launch path: empty for policy-mode Auto, the configured d2 id for manual D2. */
+static const char *d2_cfg_strategy(const firc_tunnel_t *t)
+{
+    if (t == NULL) {
+        return "";
+    }
+    return t->strategy_mode == FIRC_STRATEGY_AUTO ? "" : t->strategy;
+}
+
+static void slot_policy_state_clear(slot_t *sl)
+{
+    sl->st.policy_state[0] = 0;
+    sl->st.policy_error[0] = 0;
+    sl->st.has_policy_durable_gen = false;
+    sl->st.policy_durable_gen = 0;
+}
+
+static void policy_clear_cancel(slot_t *sl)
+{
+    drop_timer(sl->s, &sl->policy_clear_timer);
+    sl->policy_clear_pending = false;
+    sl->policy_clear_cb = NULL;
+    sl->policy_clear_ud = NULL;
+}
+
+static void policy_state_reset(slot_t *sl)
+{
+    slot_policy_state_clear(sl);
+    sl->run_policy_auto = false;
+}
+
+/* Finishes a pending policy clear once: clears pending, updates policy state
+   (and rows on success), then invokes the caller's callback. */
+static void policy_clear_finish(slot_t *sl, bool ok, bool durability_unknown, const char *error)
+{
+    if (!sl->policy_clear_pending) {
+        return;
+    }
+    drop_timer(sl->s, &sl->policy_clear_timer);
+    firc_tun_policy_clear_fn cb = sl->policy_clear_cb;
+    void *ud = sl->policy_clear_ud;
+    char id[sizeof sl->cfg.id];
+    (void)snprintf(id, sizeof id, "%s", sl->cfg.id);
+    sl->policy_clear_pending = false;
+    sl->policy_clear_cb = NULL;
+    sl->policy_clear_ud = NULL;
+    firc_policy_op_result_t res;
+    memset(&res, 0, sizeof res);
+    res.ok = ok;
+    res.durability_unknown = durability_unknown;
+    if (ok) {
+        /* Rows are only dropped on confirmed durable success; the child also emits dsy reset. */
+        sl->n_dsy = 0;
+        sl->n_keys = 0;
+        (void)snprintf(sl->st.policy_state, sizeof sl->st.policy_state, "%s", "active");
+        sl->st.policy_error[0] = 0;
+    } else {
+        if (error == NULL || error[0] == 0) {
+            error = durability_unknown ? "POLICY_IO_DURABILITY_UNKNOWN: policy clear failed"
+                                       : "POLICY_IO_FAILED: policy clear failed";
+        }
+        (void)snprintf(res.error, sizeof res.error, "%s", error);
+        (void)snprintf(sl->st.policy_state, sizeof sl->st.policy_state, "%s", "error");
+        (void)snprintf(sl->st.policy_error, sizeof sl->st.policy_error, "%s", error);
+    }
+    if (cb != NULL) {
+        cb(id, &res, ud);
+    }
+}
+
+/* Once a clear was queued the child may have renamed before dying or timing
+   out, so the conservative outcome is durabilityUnknown=true (never 204). */
+static void policy_clear_fail_durability(slot_t *sl, const char *error)
+{
+    if (!sl->policy_clear_pending) {
+        return;
+    }
+    policy_clear_finish(sl, false, true, error);
+}
+
+static void policy_clear_timer_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    slot_t *sl = ud;
+    sl->policy_clear_timer = 0;
+    policy_clear_fail_durability(sl,
+                                 "POLICY_IO_DURABILITY_UNKNOWN: timed out waiting for the tunnel to confirm the clear");
+}
+
 static void close_in(slot_t *sl)
 {
     drop_fd(sl->s, &sl->in_fd);
@@ -450,6 +565,7 @@ static void pend_drop(slot_t *sl)
 
 static void release_io(slot_t *sl)
 {
+    policy_clear_cancel(sl);
     close_in(sl);
     drop_fd(sl->s, &sl->out_fd);
     drop_fd(sl->s, &sl->err_fd);
@@ -569,6 +685,9 @@ static void exit_one(slot_t *sl, int code)
     pid_t old_d2_pid = sl->d2_pid;
     let_go(sl);
     sl->owed = false;
+    policy_clear_fail_durability(sl,
+                                 "POLICY_IO_DURABILITY_UNKNOWN: the tunnel exited before confirming the clear");
+    policy_state_reset(sl);
     release_io(sl);
     sl->pid = 0;
     sl->run_dev[0] = 0;
@@ -1074,25 +1193,57 @@ static void arm_ack(slot_t *sl)
     }
 }
 
-static size_t dsy_find(const slot_t *sl, const char *key, bool quic)
+/* X-04 identity is (key, proto, engine, strategyId).  D1 rows without
+   engine/strategyId are the legacy wire form and keep their old replace-by-
+   key+proto behaviour; D2 rows never match D1 and never match a different ID. */
+static bool dsy_same(const firc_dsy_entry_t *e, const firc_tev_t *ev)
+{
+    if (e->quic != ev->dsy_quic || strcmp(e->key, ev->key) != 0) {
+        return false;
+    }
+    if (e->engine != ev->dsy_engine) {
+        return false;
+    }
+    if (ev->dsy_engine == FIRC_DSY_ENGINE_D1) {
+        if (ev->dsy_strategy_id[0] == 0) {
+            return true;
+        }
+        if (e->strategy_id[0] == 0) {
+            return false;
+        }
+        return strcmp(e->strategy_id, ev->dsy_strategy_id) == 0;
+    }
+    return strcmp(e->strategy_id, ev->dsy_strategy_id) == 0;
+}
+
+static size_t dsy_find(const slot_t *sl, const firc_tev_t *ev)
 {
     for (size_t i = 0; i < sl->n_dsy; i++) {
-        if (sl->dsy[i].quic == quic && strcmp(sl->dsy[i].key, key) == 0) {
+        if (dsy_same(&sl->dsy[i], ev)) {
             return i;
         }
     }
     return sl->n_dsy;
 }
 
-static bool dsy_none(uint8_t via, int id, uint32_t wins)
+/* Only a D1 slot-0 row with a win and no fallback is a "none" row; a D2 row
+   has no legacy slot and must never be mistaken for id 0. */
+static bool dsy_entry_none(const firc_dsy_entry_t *e)
 {
-    return via != FIRC_DSY_VIA_FALLBACK && id == 0 && wins > 0;
+    return e->engine == FIRC_DSY_ENGINE_D1 && e->via != FIRC_DSY_VIA_FALLBACK && e->has_legacy_slot &&
+           e->legacy_slot == 0 && e->wins > 0;
+}
+
+static bool dsy_event_none(const firc_tev_t *ev)
+{
+    return ev->dsy_engine == FIRC_DSY_ENGINE_D1 && ev->dsy_via != FIRC_DSY_VIA_FALLBACK && ev->dsy_has_legacy_slot &&
+           ev->dsy_id == 0 && ev->wins > 0;
 }
 
 static size_t dsy_oldest_none(const slot_t *sl)
 {
     for (size_t i = 0; i < sl->n_dsy; i++) {
-        if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins)) {
+        if (dsy_entry_none(&sl->dsy[i])) {
             return i;
         }
     }
@@ -1101,16 +1252,18 @@ static size_t dsy_oldest_none(const slot_t *sl)
 
 static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
 {
-    sl->n_keys = ev->dsy_keys;
+    if (ev->dsy_has_keys) {
+        sl->n_keys = ev->dsy_keys;
+    }
     if (ev->dsy_reset) {
         sl->n_dsy = 0;
         return;
     }
-    size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
+    size_t at = dsy_find(sl, ev);
     if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
         at = dsy_oldest_none(sl);
         if (at == sl->n_dsy) {
-            if (dsy_none(ev->dsy_via, ev->dsy_id, ev->wins)) {
+            if (dsy_event_none(ev)) {
                 return;
             }
             at = 0;
@@ -1121,6 +1274,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
         sl->n_dsy--;
     }
     firc_dsy_entry_t *e = &sl->dsy[sl->n_dsy++];
+    memset(e, 0, sizeof *e);
     memcpy(e->key, ev->key, sizeof e->key);
     e->id = ev->dsy_id;
     e->wins = ev->wins;
@@ -1131,6 +1285,55 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->via = ev->dsy_via;
     e->learning = ev->dsy_learning;
     e->retry_at = ev->retry_at;
+    e->engine = ev->dsy_engine;
+    e->has_legacy_slot = ev->dsy_has_legacy_slot;
+    e->legacy_slot = ev->dsy_legacy_slot;
+    memcpy(e->strategy_id, ev->dsy_strategy_id, sizeof e->strategy_id);
+    memcpy(e->strategy_name, ev->dsy_strategy_name, sizeof e->strategy_name);
+}
+
+static void policy_apply_event(slot_t *sl, const firc_tev_t *ev)
+{
+    (void)snprintf(sl->st.policy_state, sizeof sl->st.policy_state, "%s", ev->policy_state);
+    if (ev->policy_has_error || strcmp(ev->policy_state, "error") != 0) {
+        (void)snprintf(sl->st.policy_error, sizeof sl->st.policy_error, "%s", ev->policy_has_error ? ev->policy_error : "");
+    }
+    if (ev->policy_has_durable_gen) {
+        sl->st.has_policy_durable_gen = true;
+        sl->st.policy_durable_gen = ev->policy_durable_gen;
+    }
+    if (strcmp(ev->policy_state, "error") == 0 && sl->st.policy_error[0] != 0) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "policy: %s", sl->st.policy_error);
+    }
+}
+
+static void policy_handle_op(slot_t *sl, const firc_tev_t *ev)
+{
+    if (!sl->policy_clear_pending || strcmp(ev->policy_op, "clear") != 0 ||
+        ev->policy_op_seq != (uint64_t)sl->policy_clear_pending_seq) {
+        /* Stale/foreign sequence or op: never touches the current pending clear. */
+        return;
+    }
+    if (ev->policy_op_ok) {
+        policy_clear_finish(sl, true, false, NULL);
+        return;
+    }
+    bool durability_unknown = strcmp(ev->policy_op_error_kind, "durability_unknown") == 0;
+    if (ev->policy_op_error_kind[0] == '\0' &&
+        strncmp(ev->policy_op_error, "POLICY_IO_DURABILITY_UNKNOWN", 28) == 0 &&
+        (ev->policy_op_error[28] == '\0' || ev->policy_op_error[28] == ':' || ev->policy_op_error[28] == ' ')) {
+        /* Documented fallback for an older child that omits errorKind: only the exact stable prefix counts. */
+        durability_unknown = true;
+    }
+    char msg[FIRC_POLICY_TEXT_MAX + 1];
+    if (ev->policy_op_error[0] != 0) {
+        (void)snprintf(msg, sizeof msg, "%s", ev->policy_op_error);
+    } else if (durability_unknown) {
+        (void)snprintf(msg, sizeof msg, "%s", "POLICY_IO_DURABILITY_UNKNOWN: policy clear failed");
+    } else {
+        (void)snprintf(msg, sizeof msg, "%s", "POLICY_IO_FAILED: policy clear failed");
+    }
+    policy_clear_finish(sl, false, durability_unknown, msg);
 }
 
 static void on_out_line(const char *line, size_t len, void *ud)
@@ -1141,7 +1344,8 @@ static void on_out_line(const char *line, size_t len, void *ud)
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
                             ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
                             ev.kind == FIRC_TEV_SVC || ev.kind == FIRC_TEV_D2_PREPARED ||
-                            ev.kind == FIRC_TEV_BAD_CONFIG)) {
+                            ev.kind == FIRC_TEV_BAD_CONFIG || ev.kind == FIRC_TEV_POLICY ||
+                            ev.kind == FIRC_TEV_POLICY_OP)) {
         return;
     }
     if (ev.kind == FIRC_TEV_D2_PREPARED || ev.kind == FIRC_TEV_BAD_CONFIG) {
@@ -1150,6 +1354,18 @@ static void on_out_line(const char *line, size_t len, void *ud)
             return;
         }
         d2_handle_event(sl, &ev);
+        return;
+    }
+    if (ev.kind == FIRC_TEV_POLICY || ev.kind == FIRC_TEV_POLICY_OP) {
+        /* Desync primary children own these events (policy-mode Auto, or manual state:"manual");
+           stale/terminating events and non-desync children are ignored. */
+        if (sl->cfg.desync) {
+            if (ev.kind == FIRC_TEV_POLICY) {
+                policy_apply_event(sl, &ev);
+            } else {
+                policy_handle_op(sl, &ev);
+            }
+        }
         return;
     }
     switch (ev.kind) {
@@ -1809,6 +2025,9 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", t->strategy);
     sl->run_cfg_known = true;
     sl->rejected = false;
+    policy_clear_cancel(sl);
+    slot_policy_state_clear(sl);
+    sl->run_policy_auto = false;
     sl->run_d2 = false;
     sl->d2_uid = 0;
     sl->d2_gen = 0;
@@ -1838,6 +2057,10 @@ static void spawn_at(slot_t *sl, bool open_router_gate)
 {
     firc_tunsup_t *s = sl->s;
     const firc_tunnel_t *t = &sl->cfg;
+    if (t->desync && t->strategy_mode == FIRC_STRATEGY_AUTO && policy_auto_cfg(t)) {
+        d2_try_launch(sl, open_router_gate);
+        return;
+    }
     if (t->desync && t->strategy_mode == FIRC_STRATEGY_MANUAL) {
         firc_tunnel_strategy_t strat;
         char why[sizeof sl->st.why];
@@ -1884,6 +2107,8 @@ static void kill_cb(firc_loop_t *loop, void *ud)
 static void terminate(slot_t *sl)
 {
     kill(sl->pid, SIGTERM);
+    policy_clear_fail_durability(sl,
+                                 "POLICY_IO_DURABILITY_UNKNOWN: the tunnel is stopping before confirming the clear");
     drop_timer(sl->s, &sl->ack_timer);
     sl->owed = false;
     if (sl->terminating && sl->kill_timer != 0) {
@@ -1928,6 +2153,7 @@ static void d2_forget_tunnel(slot_t *sl)
                       res.refusal.why[0] != 0 ? res.refusal.why : firc_err_str(err));
     }
     sl->d2_lg_valid = false;
+    sl->d2_lg_policy = false;
     sl->d2_lg_strategy[0] = 0;
     sl->d2_lg_dev[0] = 0;
 }
@@ -2539,6 +2765,7 @@ static bool d2_confirm_ready(slot_t *sl)
         return false;
     }
     sl->d2_lg_valid = true;
+    sl->d2_lg_policy = sl->run_policy_auto;
     (void)snprintf(sl->d2_lg_strategy, sizeof sl->d2_lg_strategy, "%s", sl->run_strategy);
     (void)snprintf(sl->d2_lg_dev, sizeof sl->d2_lg_dev, "%s", sl->run_dev);
     sl->d2_lg_mark = sl->run_mark;
@@ -2796,8 +3023,7 @@ static void d2_primary_reaped(slot_t *sl, int code, bool was_ready, bool was_ter
     if (was_terminating) {
         sl->terminating = false;
         if (sl->cfg.enable) {
-            if (!(sl->cfg.desync && sl->cfg.strategy_mode == FIRC_STRATEGY_MANUAL &&
-                  d2_cfg_candidate(&sl->cfg, s->strategies))) {
+            if (!d2_cfg_candidate(&sl->cfg, s->strategies)) {
                 d2_forget_tunnel(sl);
             }
             spawn(sl);
@@ -2998,7 +3224,7 @@ static bool d2_push_argv(const char *argv[64], size_t *a, const char *v)
 }
 
 static bool d2_build_argv(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
-                          size_t reserve_bytes, d2_argv_buf_t *b)
+                          size_t reserve_bytes, const char *mem_path, const char *policy_path, d2_argv_buf_t *b)
 {
     firc_tunsup_t *s = sl->s;
     int idx = firc_tundev_name_index(dev);
@@ -3027,10 +3253,22 @@ static bool d2_build_argv(slot_t *sl, const char *strategy, const char *dev, uin
             return false;
         }
     }
-    if (!d2_push_argv(b->argv, &a, "--desync") || !d2_push_argv(b->argv, &a, "--desync2-id") ||
-        !d2_push_argv(b->argv, &a, strategy) || !d2_push_argv(b->argv, &a, "--desync2-snapshot-fd") ||
-        !d2_push_argv(b->argv, &a, "198") || !d2_push_argv(b->argv, &a, "--desync2-reserve") ||
-        !d2_push_argv(b->argv, &a, b->reserve) || !d2_push_argv(b->argv, &a, "--desync2-await-start")) {
+    if (!d2_push_argv(b->argv, &a, "--desync")) {
+        return false;
+    }
+    if (policy_auto_strategy(strategy)) {
+        /* Policy-mode Auto: legacy --desync-mem plus --desync-policy, no --desync2-id/--desync-pin. */
+        if (mem_path == NULL || policy_path == NULL || !d2_push_argv(b->argv, &a, "--desync-mem") ||
+            !d2_push_argv(b->argv, &a, mem_path) || !d2_push_argv(b->argv, &a, "--desync-policy") ||
+            !d2_push_argv(b->argv, &a, policy_path)) {
+            return false;
+        }
+    } else if (!d2_push_argv(b->argv, &a, "--desync2-id") || !d2_push_argv(b->argv, &a, strategy)) {
+        return false;
+    }
+    if (!d2_push_argv(b->argv, &a, "--desync2-snapshot-fd") || !d2_push_argv(b->argv, &a, "198") ||
+        !d2_push_argv(b->argv, &a, "--desync2-reserve") || !d2_push_argv(b->argv, &a, b->reserve) ||
+        !d2_push_argv(b->argv, &a, "--desync2-await-start")) {
         return false;
     }
     if (dfb != 0 && (!d2_push_argv(b->argv, &a, "--desync-fallback-mark") || !d2_push_argv(b->argv, &a, b->dfb))) {
@@ -3052,7 +3290,23 @@ static __attribute__((noinline)) int d2_spawn_child_proc(slot_t *sl, const char 
     d2_tx_t *tx = &sl->d2tx;
     d2_argv_buf_t ab;
     memset(&ab, 0, sizeof ab);
-    if (!d2_build_argv(sl, strategy, dev, mark, dfb, reserve_bytes, &ab)) {
+    char *mem_path = NULL;
+    char *policy_path = NULL;
+    if (policy_auto_strategy(strategy)) {
+        mem_path = malloc(PATH_MAX);
+        policy_path = malloc(PATH_MAX);
+        if (mem_path == NULL || policy_path == NULL || !firc_tunnel_desync_path(sl->cfg.id, mem_path, PATH_MAX) ||
+            !firc_tunnel_policy_path(sl->cfg.id, policy_path, PATH_MAX)) {
+            free(mem_path);
+            free(policy_path);
+            (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+            (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 policy memory path is too long");
+            return -1;
+        }
+    }
+    if (!d2_build_argv(sl, strategy, dev, mark, dfb, reserve_bytes, mem_path, policy_path, &ab)) {
+        free(mem_path);
+        free(policy_path);
         (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
         (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 child command line is too long");
         return -1;
@@ -3067,6 +3321,8 @@ static __attribute__((noinline)) int d2_spawn_child_proc(slot_t *sl, const char 
                         ? s->export_fn(handle, fdir, &fdres, &serr, s->export_ud)
                         : firc_tunsnap_export_fd_sys(handle, fdir, &fdres, &serr);
     if (ex != FIRC_OK || fdres.fd < 0) {
+        free(mem_path);
+        free(policy_path);
         if (fdres.fd >= 0) {
             close(fdres.fd);
         }
@@ -3086,6 +3342,8 @@ static __attribute__((noinline)) int d2_spawn_child_proc(slot_t *sl, const char 
     }
     int snap_fd = fdres.fd;
     int rc = start_child(s, ab.argv, &snap_fd, pid, in_fd, out_fd, err_fd);
+    free(mem_path);
+    free(policy_path);
     if (rc != 0) {
         (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
         (void)snprintf(tx->fail_why, sizeof tx->fail_why, "cannot start %s: %s", s->binary, strerror(rc));
@@ -3202,11 +3460,15 @@ static __attribute__((noinline)) bool d2_spawn_primary(slot_t *sl, const char *s
     (void)snprintf(sl->run_dev, sizeof sl->run_dev, "%s", dev);
     sl->run_mark = mark;
     sl->run_dfb_mark = dfb;
-    sl->run_strategy_mode = FIRC_STRATEGY_MANUAL;
-    (void)snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", strategy);
+    bool pauto = policy_auto_strategy(strategy);
+    sl->run_strategy_mode = pauto ? FIRC_STRATEGY_AUTO : FIRC_STRATEGY_MANUAL;
+    (void)snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", strategy != NULL ? strategy : "");
     sl->run_cfg_known = true;
     sl->rejected = false;
     sl->run_d2 = true;
+    policy_clear_cancel(sl);
+    slot_policy_state_clear(sl);
+    sl->run_policy_auto = pauto;
     sl->d2_uid = uid;
     sl->d2_gen = gen;
     sl->d2_handle_gen = firc_tunsnap_handle_generation(handle);
@@ -3283,7 +3545,10 @@ static __attribute__((noinline)) bool d2_spawn_secondary(slot_t *sl, const char 
     sl->d2new.handle_gen = firc_tunsnap_handle_generation(handle);
     sl->d2new.record_live = true;
     sl->d2new.spawn_recorded = true;
-    (void)snprintf(sl->d2new.strategy, sizeof sl->d2new.strategy, "%s", strategy);
+    bool pauto = policy_auto_strategy(strategy);
+    sl->d2new.policy_auto = pauto;
+    sl->d2new.mode = pauto ? FIRC_STRATEGY_AUTO : FIRC_STRATEGY_MANUAL;
+    (void)snprintf(sl->d2new.strategy, sizeof sl->d2new.strategy, "%s", strategy != NULL ? strategy : "");
     (void)snprintf(sl->d2new.dev, sizeof sl->d2new.dev, "%s", dev);
     sl->d2new.mark = mark;
     sl->d2new.dfb_mark = dfb;
@@ -3425,11 +3690,14 @@ static bool d2_promote_secondary(slot_t *sl)
     (void)snprintf(sl->run_dev, sizeof sl->run_dev, "%s", n->dev);
     sl->run_mark = n->mark;
     sl->run_dfb_mark = n->dfb_mark;
-    sl->run_strategy_mode = FIRC_STRATEGY_MANUAL;
+    sl->run_strategy_mode = n->mode;
     (void)snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", n->strategy);
     sl->run_cfg_known = true;
     sl->rejected = false;
     sl->run_d2 = true;
+    policy_clear_cancel(sl);
+    slot_policy_state_clear(sl);
+    sl->run_policy_auto = n->policy_auto;
     sl->d2_uid = n->uid;
     sl->d2_gen = n->gen;
     sl->d2_handle_gen = n->handle_gen;
@@ -3570,19 +3838,26 @@ static void d2_rollback_with_gate(slot_t *sl, uint64_t ticket)
         return;
     }
     const char *rb_id = sl->d2_lg_strategy;
-    if (rb_id[0] == 0) {
+    if (!sl->d2_lg_policy) {
+        if (rb_id[0] == 0) {
+            d2_tx_release_unbound_gate(sl);
+            d2_tx_clear(sl);
+            d2_final_failure(sl, "other", "last-good strategy id is unavailable for rollback");
+            return;
+        }
+        /* Rollback uses the immutable last-good handle bytes and stored ID captured
+           when old became ready; the current host snapshot may already be a newer
+           generation that no longer contains the previous ID. */
+        if (strncmp(rb_id, FIRC_STRATEGY_ID_PREFIX_D2, 3) != 0 || strlen(rb_id) != FIRC_STRATEGY_ID_LEN) {
+            d2_tx_release_unbound_gate(sl);
+            d2_tx_clear(sl);
+            d2_final_failure(sl, "other", "last-good strategy id is invalid for rollback");
+            return;
+        }
+    } else if (rb_id[0] != 0) {
         d2_tx_release_unbound_gate(sl);
         d2_tx_clear(sl);
-        d2_final_failure(sl, "other", "last-good strategy id is unavailable for rollback");
-        return;
-    }
-    /* Rollback uses the immutable last-good handle bytes and stored ID captured
-       when old became ready; the current host snapshot may already be a newer
-       generation that no longer contains the previous ID. */
-    if (strncmp(rb_id, FIRC_STRATEGY_ID_PREFIX_D2, 3) != 0 || strlen(rb_id) != FIRC_STRATEGY_ID_LEN) {
-        d2_tx_release_unbound_gate(sl);
-        d2_tx_clear(sl);
-        d2_final_failure(sl, "other", "last-good strategy id is invalid for rollback");
+        d2_final_failure(sl, "other", "policy-mode last-good launch state is invalid for rollback");
         return;
     }
     char rb_dev[16];
@@ -3812,7 +4087,7 @@ static __attribute__((noinline)) void d2_launch_overlap(slot_t *sl, uint64_t tic
     tx->pending_handle = handle;
     tx->pending_handle_gen = hgen;
     tx->pending_est = *est;
-    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", d2_cfg_strategy(t));
     (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
     tx->pending_mark = sl->mark;
     tx->pending_dfb = sl->dfb_mark;
@@ -3852,7 +4127,7 @@ static __attribute__((noinline)) void d2_launch_overlap(slot_t *sl, uint64_t tic
     tx->gate_ticket = 0;
     d2_tx_drop_pending_handle(sl);
     tx->phase = D2_TX_NEW_SECONDARY;
-    if (!d2_spawn_secondary(sl, t->strategy, t->device, sl->mark, sl->dfb_mark, handle, est, ares.uid,
+    if (!d2_spawn_secondary(sl, d2_cfg_strategy(t), t->device, sl->mark, sl->dfb_mark, handle, est, ares.uid,
                             ares.generation)) {
         char wbuf[160];
         (void)snprintf(wbuf, sizeof wbuf, "%s",
@@ -3886,17 +4161,30 @@ static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
         return;
     }
     const firc_tunnel_t *t = &sl->cfg;
-    firc_tunnel_strategy_t strat;
-    char why[sizeof sl->st.why];
-    memset(&strat, 0, sizeof strat);
-    why[0] = 0;
-    firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
-    if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
+    if (t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        firc_tunnel_strategy_t strat;
+        char why[sizeof sl->st.why];
+        memset(&strat, 0, sizeof strat);
+        why[0] = 0;
+        firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+        if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
+            d2_gate_release_quiet(s, ticket);
+            const char *text = why[0] != 0 ? why : "invalid strategy";
+            if (sl->pid > 0) {
+                (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+                firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
+            } else {
+                d2_final_failure(sl, "other", text);
+            }
+            return;
+        }
+    } else if (!policy_auto_cfg(t)) {
+        /* Policy-mode Auto needs no strategy ID, but the non-production switch must still be on. */
         d2_gate_release_quiet(s, ticket);
-        const char *text = why[0] != 0 ? why : "invalid strategy";
+        const char *text = "policy-mode Auto is disabled";
         if (sl->pid > 0) {
             (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
-            firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
+            firc_log_from(FIRC_LOG_ERROR, t->device, "launch refused: %s", text);
         } else {
             d2_final_failure(sl, "other", text);
         }
@@ -3945,7 +4233,7 @@ static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
         tx->pending_handle = handle;
         tx->pending_handle_gen = hgen;
         tx->pending_est = est;
-        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", d2_cfg_strategy(t));
         (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
         tx->pending_mark = sl->mark;
         tx->pending_dfb = sl->dfb_mark;
@@ -3977,7 +4265,7 @@ static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
         tx->pending_handle = handle;
         tx->pending_handle_gen = hgen;
         tx->pending_est = est;
-        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", d2_cfg_strategy(t));
         (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
         tx->pending_mark = sl->mark;
         tx->pending_dfb = sl->dfb_mark;
@@ -4002,11 +4290,11 @@ static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
     tx->pending_handle = handle;
     tx->pending_handle_gen = hgen;
     tx->pending_est = est;
-    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", d2_cfg_strategy(t));
     (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
     tx->pending_mark = sl->mark;
     tx->pending_dfb = sl->dfb_mark;
-    if (!d2_acquire_spawn_primary(sl, ticket, handle, hgen, &est, t->strategy, t->device, sl->mark, sl->dfb_mark,
+    if (!d2_acquire_spawn_primary(sl, ticket, handle, hgen, &est, d2_cfg_strategy(t), t->device, sl->mark, sl->dfb_mark,
                                   FIRC_ADMIT_ROLE_NEW, FIRC_ADMIT_BRANCH_FRESH)) {
         char kbuf[16];
         char wbuf[160];
@@ -4156,30 +4444,33 @@ static void d2_try_launch(slot_t *sl, bool open_router_gate)
         return;
     }
     const firc_tunnel_t *t = &sl->cfg;
-    if (!t->desync || t->strategy_mode != FIRC_STRATEGY_MANUAL) {
+    bool manual = t->desync && t->strategy_mode == FIRC_STRATEGY_MANUAL;
+    if (!t->desync || (!manual && !policy_auto_cfg(t))) {
         spawn_past(sl, open_router_gate);
         return;
     }
-    firc_tunnel_strategy_t strat;
-    char why[sizeof sl->st.why];
-    memset(&strat, 0, sizeof strat);
-    why[0] = 0;
-    firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
-    if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
-        if (serr_strat != FIRC_OK) {
-            const char *text = why[0] != 0 ? why : "invalid strategy";
-            if (sl->pid > 0) {
-                (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
-                firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
-            } else {
-                d2_final_failure(sl, "other", text);
+    if (manual) {
+        firc_tunnel_strategy_t strat;
+        char why[sizeof sl->st.why];
+        memset(&strat, 0, sizeof strat);
+        why[0] = 0;
+        firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+        if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
+            if (serr_strat != FIRC_OK) {
+                const char *text = why[0] != 0 ? why : "invalid strategy";
+                if (sl->pid > 0) {
+                    (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
+                    firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
+                } else {
+                    d2_final_failure(sl, "other", text);
+                }
+                return;
+            }
+            if (sl->pid <= 0) {
+                spawn_past(sl, open_router_gate);
             }
             return;
         }
-        if (sl->pid <= 0) {
-            spawn_past(sl, open_router_gate);
-        }
-        return;
     }
     if (device_busy(sl)) {
         sl->deferred = true;
@@ -4379,7 +4670,14 @@ static void d2_trigger_relaunch(slot_t *sl)
 
 static bool d2_cfg_candidate(const firc_tunnel_t *t, const firc_snapshot_t *snap)
 {
-    if (t == NULL || !t->desync || t->strategy_mode != FIRC_STRATEGY_MANUAL) {
+    if (t == NULL || !t->desync) {
+        return false;
+    }
+    if (t->strategy_mode == FIRC_STRATEGY_AUTO) {
+        /* Policy-mode Auto uses the same B-4 launch transaction path as manual D2. */
+        return firc_tunnel_policy_enabled();
+    }
+    if (t->strategy_mode != FIRC_STRATEGY_MANUAL) {
         return false;
     }
     firc_tunnel_strategy_t strat;
@@ -4817,6 +5115,9 @@ void firc_tunsup_stop(firc_tunsup_t *s, int grace_ms)
     for (size_t i = 0; i < s->n; i++) {
         slot_t *sl = s->v[i];
         d2_abort_txn_bookkeeping(sl);
+        policy_clear_fail_durability(sl,
+                                     "POLICY_IO_DURABILITY_UNKNOWN: the tunnel stopped before confirming the clear");
+        policy_state_reset(sl);
         release_io(sl);
         drop_timer(s, &sl->restart_timer);
         ungate(sl);
@@ -5092,6 +5393,13 @@ bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms)
 {
     s->second_ms = ms;
+}
+
+void firc_tunsup_set_clear_timeout_ms_for_test(firc_tunsup_t *s, uint32_t ms)
+{
+    if (s != NULL) {
+        s->clear_timeout_ms = ms;
+    }
 }
 
 void firc_tunsup_set_export_fd_for_test(firc_tunsup_t *s, firc_tun_export_fd_fn fn, void *ud)
@@ -5422,10 +5730,14 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
     if (!live(sl)) {
         return FIRC_ERR_STATE;
     }
-    if (sl->run_d2 &&
+    if (sl->run_d2 && !sl->run_policy_auto &&
         (kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_INBOUNDS || kind == FIRC_TUN_CMD_WAKE)) {
         /* Manual Desync2 has no D1 strategy memory and receives no node/service or
            inbound data over stdin. */
+        return FIRC_ERR_INVAL;
+    }
+    if (sl->run_policy_auto && kind == FIRC_TUN_CMD_CLEAR) {
+        /* Policy-mode Auto clears must carry a request seq: use firc_tunsup_policy_clear. */
         return FIRC_ERR_INVAL;
     }
     char verb_line[sizeof k_epoch_verb + 16];
@@ -5501,6 +5813,86 @@ bool firc_tunsup_ready(const firc_tunsup_t *s, const char *id)
     return live(find_slot(s, id));
 }
 
+bool firc_tunsup_policy_auto_child(const firc_tunsup_t *s, const char *id)
+{
+    const slot_t *sl = find_slot(s, id);
+    return sl != NULL && sl->run_policy_auto;
+}
+
+bool firc_tunsup_policy_status(const firc_tunsup_t *s, const char *id, firc_tun_policy_status_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof *out);
+    const slot_t *sl = find_slot(s, id);
+    if (sl == NULL) {
+        return false;
+    }
+    memcpy(out->policy_state, sl->st.policy_state, sizeof out->policy_state);
+    memcpy(out->policy_error, sl->st.policy_error, sizeof out->policy_error);
+    out->has_policy_durable_gen = sl->st.has_policy_durable_gen;
+    out->policy_durable_gen = sl->st.policy_durable_gen;
+    return true;
+}
+
+firc_err_t firc_tunsup_policy_clear(firc_tunsup_t *s, const char *id, firc_tun_policy_clear_fn done, void *ud)
+{
+    assert(pthread_equal(s->loop_thread, pthread_self()));
+    slot_t *sl = find_slot(s, id);
+    if (!live(sl)) {
+        return FIRC_ERR_STATE;
+    }
+    if (!sl->run_policy_auto) {
+        return FIRC_ERR_INVAL;
+    }
+    if (sl->policy_clear_pending) {
+        return FIRC_ERR_AGAIN;
+    }
+    uint32_t seq = sl->policy_clear_seq + 1u;
+    if (seq == 0) {
+        seq = 1u; /* wrap: 0 is never a request seq */
+    }
+    char line[40];
+    int ln = snprintf(line, sizeof line, "clear %u\n", (unsigned)seq);
+    if (ln <= 0 || (size_t)ln >= sizeof line) {
+        return FIRC_ERR_INVAL;
+    }
+    sl->policy_clear_seq = seq;
+    sl->policy_clear_pending = true;
+    sl->policy_clear_pending_seq = seq;
+    sl->policy_clear_cb = done;
+    sl->policy_clear_ud = ud;
+    uint64_t ms = s->clear_timeout_ms != 0
+                      ? (uint64_t)s->clear_timeout_ms
+                      : (uint64_t)CLEAR_TIMEOUT_S * (uint64_t)(s->second_ms > 0 ? s->second_ms : 1);
+    if (firc_loop_add_timer(s->loop, ms == 0 ? 1 : ms, 0, policy_clear_timer_cb, sl, &sl->policy_clear_timer) !=
+        FIRC_OK) {
+        sl->policy_clear_timer = 0;
+    }
+    size_t done_n = 0;
+    firc_err_t err = write_out(sl, line, (size_t)ln, &done_n);
+    if (err == FIRC_OK && done_n < (size_t)ln) {
+        err = keep_tail(sl, line + done_n, (size_t)ln - done_n);
+    }
+    if (err != FIRC_OK) {
+        policy_clear_cancel(sl);
+        if (err != FIRC_ERR_IO && done_n > 0) {
+            restart_child(sl);
+        }
+        return err;
+    }
+    return FIRC_OK;
+}
+
+void firc_tunsup_policy_clear_cancel(firc_tunsup_t *s, const char *id)
+{
+    slot_t *sl = find_slot(s, id);
+    if (sl != NULL) {
+        policy_clear_cancel(sl);
+    }
+}
+
 size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,
                                    int64_t now_s)
 {
@@ -5511,7 +5903,7 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
     size_t n = 0;
     for (int none = 0; none < 2; none++) {
         for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
-            if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
+            if (dsy_entry_none(&sl->dsy[i]) == (none == 1)) {
                 out[n] = sl->dsy[i];
                 if (out[n].at > 0 && now_s - out[n].at > 86400) {
                     out[n].closed = false;

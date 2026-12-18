@@ -806,6 +806,34 @@ static bool desync_stale(const firc_tunnels_t *all, const char *name)
     return !desync_kept(all, name, n - (sizeof ext - 1));
 }
 
+/* A .policy file belongs to the tunnel id in any mode (auto/manual/disabled): it
+   is removed only when the id is absent from the whole configuration. */
+static bool policy_kept(const firc_tunnels_t *all, const char *id, size_t len)
+{
+    for (size_t i = 0; i < all->n; i++) {
+        const firc_tunnel_t *tun = &all->t[i];
+        if (strlen(tun->id) == len && strncmp(tun->id, id, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool policy_stale(const firc_tunnels_t *all, const char *name)
+{
+    static const char mark[] = ".policy.tmp.";
+    const char *tmp = strstr(name, mark);
+    if (tmp != NULL) {
+        return tmp == name || !pid_alive(tmp + sizeof mark - 1);
+    }
+    static const char ext[] = ".policy";
+    size_t n = strlen(name);
+    if (n <= sizeof ext - 1 || strcmp(name + n - (sizeof ext - 1), ext) != 0) {
+        return false;
+    }
+    return !policy_kept(all, name, n - (sizeof ext - 1));
+}
+
 static bool key_kept(const firc_tunnels_t *all, const char *name)
 {
     for (size_t i = 0; i < all->n; i++) {
@@ -835,7 +863,7 @@ void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
     }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (desync_stale(all, de->d_name)) {
+        if (desync_stale(all, de->d_name) || policy_stale(all, de->d_name)) {
             char dpath[sizeof s->dir + sizeof de->d_name + 1];
             snprintf(dpath, sizeof dpath, "%s/%s", s->dir, de->d_name);
             if (unlink(dpath) == 0) {

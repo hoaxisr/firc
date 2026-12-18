@@ -127,6 +127,16 @@ uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t);
 
 const char *firc_tunnels_cache_dir(void);
 bool firc_tunnel_desync_path(const char *id, char *out, size_t cap);
+/* <cache dir>/<id>.policy, next to the legacy .desync memory path. */
+bool firc_tunnel_policy_path(const char *id, char *out, size_t cap);
+
+/*
+ * Non-production PR-6 switch: FIRC_DESYNC_POLICY=1 enables policy-mode Auto
+ * tunnels (unified D1+D2 policy, .policy memory, D2 snapshot FD launch and
+ * durable clear).  Read on every use so tests and operators can toggle it;
+ * unset/any other value keeps the legacy Desync1 auto path byte-for-byte.
+ */
+bool firc_tunnel_policy_enabled(void);
 
 /* True when a and b give tunvless the same nodes: source kinds, links and URLs in order. */
 bool firc_tunnel_same_nodes(const firc_tunnel_t *a, const firc_tunnel_t *b);

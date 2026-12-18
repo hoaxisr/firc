@@ -172,6 +172,70 @@ static bool u32_of(const cJSON *v, uint32_t *out)
     return true;
 }
 
+static bool u64_of(const cJSON *v, uint64_t *out)
+{
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= 0) || v->valuedouble > 9007199254740991.0 ||
+        (double)(uint64_t)v->valuedouble != v->valuedouble) {
+        return false;
+    }
+    *out = (uint64_t)v->valuedouble;
+    return true;
+}
+
+static void copy_clamped(const char *src, char *dst, size_t cap)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    int n = firc_utf8_clamp(src, (int)cap - 1);
+    if (n < 0) {
+        n = 0;
+    }
+    memcpy(dst, src, (size_t)n);
+    dst[n] = '\0';
+}
+
+/* Optional string field: absent is fine (present=false); wrong type or an
+   over-long value is rejected.  dst must have room for the trailing NUL. */
+static bool opt_id_str(const cJSON *root, const char *key, char *dst, size_t cap, bool *present)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (present != NULL) {
+        *present = v != NULL;
+    }
+    if (v == NULL) {
+        return true;
+    }
+    if (!cJSON_IsString(v) || v->valuestring == NULL) {
+        return false;
+    }
+    size_t n = strlen(v->valuestring);
+    if (n >= cap) {
+        return false;
+    }
+    memcpy(dst, v->valuestring, n + 1);
+    return true;
+}
+
+/* Optional display-name field: bounded and UTF-8 safely clamped. */
+static bool opt_name_str(const cJSON *root, const char *key, char *dst, size_t cap)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (v == NULL) {
+        dst[0] = '\0';
+        return true;
+    }
+    if (!cJSON_IsString(v) || v->valuestring == NULL) {
+        return false;
+    }
+    copy_clamped(v->valuestring, dst, cap);
+    return true;
+}
+
 static bool req_port(const cJSON *root, uint16_t *out)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "port");
@@ -240,43 +304,144 @@ static bool parse_via(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
-static bool parse_dsy(const cJSON *root, firc_tev_t *out)
+static bool parse_dsy_engine(const cJSON *root, firc_tev_t *out)
 {
-    if (!u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
+    const cJSON *eng = cJSON_GetObjectItemCaseSensitive(root, "engine");
+    if (eng == NULL) {
+        out->dsy_engine = FIRC_DSY_ENGINE_D1;
+        return true;
+    }
+    if (!cJSON_IsString(eng) || eng->valuestring == NULL) {
         return false;
     }
-    const cJSON *reset = cJSON_GetObjectItemCaseSensitive(root, "reset");
-    if (reset != NULL) {
-        out->dsy_reset = cJSON_IsTrue(reset);
-        return out->dsy_reset;
+    if (strcmp(eng->valuestring, "desync1") == 0) {
+        out->dsy_engine = FIRC_DSY_ENGINE_D1;
+        return true;
     }
+    if (strcmp(eng->valuestring, "desync2") == 0) {
+        out->dsy_engine = FIRC_DSY_ENGINE_D2;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_dsy_d1(const cJSON *root, firc_tev_t *out)
+{
     uint32_t id = 0;
     uint32_t at = 0;
     if (!host_key(root, out->key) || !u32_of(cJSON_GetObjectItemCaseSensitive(root, "id"), &id) ||
         id > FIRC_DSY_ID_MAX || !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "losses"), &out->losses) ||
-        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at))
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
         return false;
+    }
+    const cJSON *legacy = cJSON_GetObjectItemCaseSensitive(root, "legacySlot");
+    if (legacy != NULL) {
+        uint32_t ls = 0;
+        if (!u32_of(legacy, &ls) || ls != id) {
+            return false;
+        }
+    }
+    if (!opt_id_str(root, "strategyId", out->dsy_strategy_id, sizeof out->dsy_strategy_id, NULL) ||
+        !opt_name_str(root, "strategyName", out->dsy_strategy_name, sizeof out->dsy_strategy_name)) {
+        return false;
+    }
     const cJSON *proto = cJSON_GetObjectItemCaseSensitive(root, "proto");
     if (proto != NULL) {
-        if (!cJSON_IsString(proto) || proto->valuestring == NULL)
+        if (!cJSON_IsString(proto) || proto->valuestring == NULL) {
             return false;
-        if (strcmp(proto->valuestring, "quic") == 0)
+        }
+        if (strcmp(proto->valuestring, "quic") == 0) {
             out->dsy_quic = true;
-        else if (strcmp(proto->valuestring, "tcp") != 0)
+        } else if (strcmp(proto->valuestring, "tcp") != 0) {
             return false;
+        }
     }
     const cJSON *closed = cJSON_GetObjectItemCaseSensitive(root, "closed");
     if (closed != NULL) {
-        if (!cJSON_IsBool(closed) || (cJSON_IsTrue(closed) && !out->dsy_quic))
+        if (!cJSON_IsBool(closed) || (cJSON_IsTrue(closed) && !out->dsy_quic)) {
             return false;
+        }
         out->dsy_closed = cJSON_IsTrue(closed);
     }
-    if (!parse_via(root, out))
+    if (!parse_via(root, out)) {
         return false;
+    }
     out->dsy_id = (int)id;
+    out->dsy_has_legacy_slot = true;
+    out->dsy_legacy_slot = (int)id;
+    out->dsy_has_keys = true;
     out->at = at;
     return true;
+}
+
+static bool parse_dsy_d2(const cJSON *root, firc_tev_t *out)
+{
+    /* D2 rows never carry a numeric legacy id/slot in any form (not even 0/null). */
+    if (cJSON_GetObjectItemCaseSensitive(root, "id") != NULL ||
+        cJSON_GetObjectItemCaseSensitive(root, "legacySlot") != NULL) {
+        return false;
+    }
+    uint32_t at = 0;
+    if (!host_key(root, out->key) || !opt_id_str(root, "strategyId", out->dsy_strategy_id,
+                                                   sizeof out->dsy_strategy_id, NULL) ||
+        out->dsy_strategy_id[0] == '\0' ||
+        !opt_name_str(root, "strategyName", out->dsy_strategy_name, sizeof out->dsy_strategy_name) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "losses"), &out->losses) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at)) {
+        return false;
+    }
+    const cJSON *keys = cJSON_GetObjectItemCaseSensitive(root, "keys");
+    if (keys != NULL) {
+        if (!u32_of(keys, &out->dsy_keys)) {
+            return false;
+        }
+        out->dsy_has_keys = true;
+    }
+    const cJSON *proto = cJSON_GetObjectItemCaseSensitive(root, "proto");
+    if (proto != NULL) {
+        if (!cJSON_IsString(proto) || proto->valuestring == NULL || strcmp(proto->valuestring, "tcp") != 0) {
+            return false;
+        }
+    }
+    const cJSON *closed = cJSON_GetObjectItemCaseSensitive(root, "closed");
+    if (closed != NULL) {
+        if (!cJSON_IsBool(closed) || cJSON_IsTrue(closed)) {
+            return false;
+        }
+        out->dsy_closed = false;
+    }
+    if (!parse_via(root, out)) {
+        return false;
+    }
+    out->dsy_quic = false;
+    out->dsy_has_legacy_slot = false;
+    out->dsy_legacy_slot = 0;
+    out->dsy_id = 0;
+    out->at = at;
+    return true;
+}
+
+static bool parse_dsy(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *reset = cJSON_GetObjectItemCaseSensitive(root, "reset");
+    if (reset != NULL) {
+        if (!u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
+            return false;
+        }
+        out->dsy_has_keys = true;
+        out->dsy_reset = cJSON_IsTrue(reset);
+        return out->dsy_reset;
+    }
+    if (!parse_dsy_engine(root, out)) {
+        return false;
+    }
+    if (out->dsy_engine == FIRC_DSY_ENGINE_D2) {
+        return parse_dsy_d2(root, out);
+    }
+    return parse_dsy_d1(root, out);
 }
 
 static bool opt_ms(const cJSON *root, const char *key, int *out)
@@ -357,6 +522,79 @@ static bool parse_svc(const cJSON *root, firc_tev_t *out)
         return false;
     memcpy(out->svc_url, u->valuestring, n + 1);
     out->svc_ok = cJSON_IsTrue(ok);
+    return true;
+}
+
+static bool parse_policy(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *state = cJSON_GetObjectItemCaseSensitive(root, "state");
+    if (!cJSON_IsString(state) || state->valuestring == NULL) {
+        return false;
+    }
+    if (strcmp(state->valuestring, "active") != 0 && strcmp(state->valuestring, "error") != 0 &&
+        strcmp(state->valuestring, "manual") != 0) {
+        return false;
+    }
+    snprintf(out->policy_state, sizeof out->policy_state, "%s", state->valuestring);
+    const cJSON *path = cJSON_GetObjectItemCaseSensitive(root, "path");
+    if (path != NULL && !cJSON_IsString(path)) {
+        return false;
+    }
+    const cJSON *gen = cJSON_GetObjectItemCaseSensitive(root, "durableGen");
+    if (gen != NULL) {
+        if (!u64_of(gen, &out->policy_durable_gen)) {
+            return false;
+        }
+        out->policy_has_durable_gen = true;
+    }
+    const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "lastSaveError");
+    if (err != NULL) {
+        if (!cJSON_IsString(err) || err->valuestring == NULL) {
+            return false;
+        }
+        copy_clamped(err->valuestring, out->policy_error, sizeof out->policy_error);
+        out->policy_has_error = true;
+    }
+    return true;
+}
+
+static bool parse_policy_op(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *op = cJSON_GetObjectItemCaseSensitive(root, "op");
+    if (op != NULL) {
+        if (!cJSON_IsString(op) || op->valuestring == NULL || strcmp(op->valuestring, "clear") != 0) {
+            return false;
+        }
+    }
+    snprintf(out->policy_op, sizeof out->policy_op, "%s", "clear");
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    if (!u64_of(cJSON_GetObjectItemCaseSensitive(root, "seq"), &out->policy_op_seq) || !cJSON_IsBool(ok)) {
+        return false;
+    }
+    out->policy_op_ok = cJSON_IsTrue(ok);
+    const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "error");
+    if (err != NULL) {
+        if (!cJSON_IsString(err) || err->valuestring == NULL) {
+            return false;
+        }
+        copy_clamped(err->valuestring, out->policy_op_error, sizeof out->policy_op_error);
+    }
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "errorKind");
+    if (kind != NULL) {
+        if (!cJSON_IsString(kind) || kind->valuestring == NULL) {
+            return false;
+        }
+        if (kind->valuestring[0] == '\0') {
+            /* Empty string is the same as an absent kind (legacy/old child). */
+        } else if (strcmp(kind->valuestring, "io_failed") == 0 ||
+                   strcmp(kind->valuestring, "durability_unknown") == 0 ||
+                   strcmp(kind->valuestring, "other") == 0) {
+            snprintf(out->policy_op_error_kind, sizeof out->policy_op_error_kind, "%s", kind->valuestring);
+        } else {
+            /* Unknown machine kind falls back to the generic class. */
+            snprintf(out->policy_op_error_kind, sizeof out->policy_op_error_kind, "%s", "other");
+        }
+    }
     return true;
 }
 
@@ -460,6 +698,14 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
         out->kind = FIRC_TEV_BAD_CONFIG;
         return parse_bad_config(root, out);
     }
+    if (strcmp(type, "policy") == 0) {
+        out->kind = FIRC_TEV_POLICY;
+        return parse_policy(root, out);
+    }
+    if (strcmp(type, "policy_op") == 0) {
+        out->kind = FIRC_TEV_POLICY_OP;
+        return parse_policy_op(root, out);
+    }
     return false;
 }
 
@@ -502,7 +748,9 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
               parse_fields(root, type->valuestring, out) &&
-              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC) || !escaped_nul(line, len));
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_POLICY &&
+                out->kind != FIRC_TEV_POLICY_OP) ||
+               !escaped_nul(line, len));
     cJSON_Delete(root);
     if (!ok) {
         memset(out, 0, sizeof(*out));

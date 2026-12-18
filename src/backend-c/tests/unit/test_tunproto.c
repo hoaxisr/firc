@@ -1010,6 +1010,264 @@ TEST tunproto_parses_d2_prepared_and_bad_config(void)
     PASS();
 }
 
+#define PROTO_D1_ID "d1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define PROTO_D2_ID "d2:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+#define PROTO_D2_ID2 "d2:1111111111111111111111111111111111111111111111111111111111111111"
+
+TEST tunproto_parses_policy_events(void)
+{
+    firc_tev_t e = parse("{\"type\":\"policy\",\"state\":\"active\",\"path\":\"/cache/d.policy\",\"durableGen\":7,"
+                         "\"lastSaveError\":\"\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    ASSERT_STR_EQ("active", e.policy_state);
+    ASSERT(e.policy_has_durable_gen);
+    ASSERT_EQ(7u, (unsigned)e.policy_durable_gen);
+    ASSERT(e.policy_has_error);
+    ASSERT_STR_EQ("", e.policy_error);
+
+    e = parse("{\"type\":\"policy\",\"state\":\"error\",\"path\":\"d.policy\",\"durableGen\":9,"
+              "\"lastSaveError\":\"POLICY_IO_FAILED: no space left\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    ASSERT_STR_EQ("error", e.policy_state);
+    ASSERT_EQ(9u, (unsigned)e.policy_durable_gen);
+    ASSERT_STR_EQ("POLICY_IO_FAILED: no space left", e.policy_error);
+
+    /* Missing optional fields are tolerated. */
+    e = parse("{\"type\":\"policy\",\"state\":\"manual\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    ASSERT_STR_EQ("manual", e.policy_state);
+    ASSERT_FALSE(e.policy_has_durable_gen);
+    ASSERT_FALSE(e.policy_has_error);
+    e = parse("{\"type\":\"policy\",\"state\":\"error\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    ASSERT_FALSE(e.policy_has_error);
+
+    /* lastSaveError is clipped safely to the bounded field. */
+    char big[640];
+    char err[400];
+    memset(err, 'e', 399);
+    err[399] = 0;
+    snprintf(big, sizeof big, "{\"type\":\"policy\",\"state\":\"error\",\"lastSaveError\":\"%s\"}", err);
+    e = parse(big);
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    ASSERT_EQ(FIRC_POLICY_TEXT_MAX, strlen(e.policy_error));
+
+    static const char *const bad[] = {
+        "{\"type\":\"policy\"}",
+        "{\"type\":\"policy\",\"state\":\"bogus\"}",
+        "{\"type\":\"policy\",\"state\":5}",
+        "{\"type\":\"policy\",\"state\":\"active\",\"durableGen\":-1}",
+        "{\"type\":\"policy\",\"state\":\"active\",\"durableGen\":1.5}",
+        "{\"type\":\"policy\",\"state\":\"active\",\"durableGen\":\"4\"}",
+        "{\"type\":\"policy\",\"state\":\"active\",\"path\":7}",
+        "{\"type\":\"policy\",\"state\":\"error\",\"lastSaveError\":7}",
+        "{\"type\":\"policy\",\"state\":\"active\",\"lastSaveError\":\"a\\u0000b\"}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, parse(bad[i]).kind, "%d");
+    }
+    /* unknown extra object fields (e.g. lastClear) are ignored */
+    e = parse("{\"type\":\"policy\",\"state\":\"active\",\"durableGen\":1,\"lastClear\":{\"ok\":true,\"seq\":3}}");
+    ASSERT_EQ(FIRC_TEV_POLICY, e.kind);
+    PASS();
+}
+
+TEST tunproto_parses_policy_op_events(void)
+{
+    firc_tev_t e = parse("{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":5,\"ok\":true,\"error\":\"\","
+                         "\"errorKind\":\"\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY_OP, e.kind);
+    ASSERT_STR_EQ("clear", e.policy_op);
+    ASSERT_EQ(5u, (unsigned)e.policy_op_seq);
+    ASSERT(e.policy_op_ok);
+    ASSERT_STR_EQ("", e.policy_op_error);
+    ASSERT_STR_EQ("", e.policy_op_error_kind);
+
+    e = parse("{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":4294967295,\"ok\":false,"
+              "\"error\":\"POLICY_IO_FAILED: disk full\",\"errorKind\":\"io_failed\"}");
+    ASSERT_EQ(FIRC_TEV_POLICY_OP, e.kind);
+    ASSERT_EQ(4294967295u, (unsigned)e.policy_op_seq);
+    ASSERT_FALSE(e.policy_op_ok);
+    ASSERT_STR_EQ("POLICY_IO_FAILED: disk full", e.policy_op_error);
+    ASSERT_STR_EQ("io_failed", e.policy_op_error_kind);
+
+    e = parse("{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":6,\"ok\":false,\"error\":\"x\","
+              "\"errorKind\":\"durability_unknown\"}");
+    ASSERT_STR_EQ("durability_unknown", e.policy_op_error_kind);
+    e = parse("{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":7,\"ok\":false,\"error\":\"x\",\"errorKind\":\"other\"}");
+    ASSERT_STR_EQ("other", e.policy_op_error_kind);
+    /* Missing op defaults to clear; missing error/errorKind is tolerated (old child without kind). */
+    e = parse("{\"type\":\"policy_op\",\"seq\":8,\"ok\":false}");
+    ASSERT_EQ(FIRC_TEV_POLICY_OP, e.kind);
+    ASSERT_STR_EQ("clear", e.policy_op);
+    ASSERT_EQ(8u, (unsigned)e.policy_op_seq);
+    ASSERT_FALSE(e.policy_op_ok);
+    ASSERT_STR_EQ("", e.policy_op_error);
+    ASSERT_STR_EQ("", e.policy_op_error_kind);
+    e = parse("{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":9,\"ok\":false,\"errorKind\":\"future_kind\"}");
+    ASSERT_STR_EQ("other", e.policy_op_error_kind);
+
+    static const char *const bad[] = {
+        "{\"type\":\"policy_op\"}",
+        "{\"type\":\"policy_op\",\"op\":\"epoch\",\"seq\":1,\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":7,\"seq\":1,\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1,\"ok\":1}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":-1,\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1.5,\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":\"1\",\"ok\":true}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1,\"ok\":true,\"error\":7}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1,\"ok\":true,\"errorKind\":7}",
+        "{\"type\":\"policy_op\",\"op\":\"clear\",\"seq\":1,\"ok\":true,\"error\":\"a\\u0000b\"}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, parse(bad[i]).kind, "%d");
+    }
+    PASS();
+}
+
+TEST tunproto_dsy_d1_identity_fields(void)
+{
+    char line[1024];
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"noop.example\",\"id\":0,\"legacySlot\":0,\"engine\":\"desync1\","
+             "\"strategyId\":\"%s\",\"strategyName\":\"None (TCP)\",\"wins\":2,\"losses\":0,\"at\":9,"
+             "\"proto\":\"tcp\",\"closed\":false,\"keys\":3}",
+             PROTO_D1_ID);
+    firc_tev_t e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D1, e.dsy_engine);
+    ASSERT(e.dsy_has_legacy_slot);
+    ASSERT_EQ(0, e.dsy_legacy_slot);
+    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_STR_EQ(PROTO_D1_ID, e.dsy_strategy_id);
+    ASSERT_STR_EQ("None (TCP)", e.dsy_strategy_name);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+    ASSERT(e.dsy_has_keys);
+    ASSERT_EQ(3u, e.dsy_keys);
+
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":4,\"legacySlot\":4,\"engine\":\"desync1\","
+             "\"strategyId\":\"%s\",\"strategyName\":\"Golden #4\",\"wins\":1,\"losses\":1,\"at\":5,"
+             "\"proto\":\"quic\",\"closed\":true,\"keys\":2}",
+             PROTO_D1_ID);
+    e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(4, e.dsy_id);
+    ASSERT_EQ(4, e.dsy_legacy_slot);
+    ASSERT(e.dsy_has_legacy_slot);
+    ASSERT(e.dsy_quic);
+    ASSERT(e.dsy_closed);
+    ASSERT_STR_EQ(PROTO_D1_ID, e.dsy_strategy_id);
+
+    /* Old D1 rows without engine/strategyId/strategyName still parse as desync1 with their id. */
+    e = parse("{\"type\":\"dsy\",\"key\":\"old.example\",\"id\":7,\"wins\":2,\"losses\":1,\"at\":5,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D1, e.dsy_engine);
+    ASSERT(e.dsy_has_legacy_slot);
+    ASSERT_EQ(7, e.dsy_legacy_slot);
+    ASSERT_EQ(7, e.dsy_id);
+    ASSERT_STR_EQ("", e.dsy_strategy_id);
+    ASSERT_STR_EQ("", e.dsy_strategy_name);
+
+    /* legacySlot must match id; bad engine/field types are rejected. */
+    e = parse("{\"type\":\"dsy\",\"key\":\"a\",\"id\":0,\"legacySlot\":1,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"engine\":\"desync3\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"engine\":7,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"strategyId\":7,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    e = parse("{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"strategyName\":7,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}");
+    ASSERT_EQ(FIRC_TEV_BAD, e.kind);
+    char longid[256];
+    snprintf(longid, sizeof longid, "d1:%0128d", 0);
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"strategyId\":\"%s\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}",
+             longid);
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+    PASS();
+}
+
+TEST tunproto_dsy_d2_rows(void)
+{
+    char line[1024];
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"example.com\",\"engine\":\"desync2\",\"strategyId\":\"%s\","
+             "\"strategyName\":\"Split TLS record\",\"wins\":2,\"losses\":1,\"at\":9,\"proto\":\"tcp\","
+             "\"closed\":false,\"keys\":4,\"extra\":{\"ignored\":true}}",
+             PROTO_D2_ID);
+    firc_tev_t e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D2, e.dsy_engine);
+    ASSERT_FALSE(e.dsy_has_legacy_slot);
+    ASSERT_EQ(0, e.dsy_legacy_slot);
+    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_STR_EQ(PROTO_D2_ID, e.dsy_strategy_id);
+    ASSERT_STR_EQ("Split TLS record", e.dsy_strategy_name);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+    ASSERT(e.dsy_has_keys);
+    ASSERT_EQ(4u, e.dsy_keys);
+    ASSERT_EQ(2u, e.wins);
+    ASSERT_EQ(1u, e.losses);
+
+    /* keys and strategyName are tolerated when missing; proto defaults to tcp. */
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"example.com\",\"engine\":\"desync2\",\"strategyId\":\"%s\","
+             "\"wins\":0,\"losses\":3,\"at\":10}",
+             PROTO_D2_ID);
+    e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D2, e.dsy_engine);
+    ASSERT_FALSE(e.dsy_has_keys);
+    ASSERT_STR_EQ("", e.dsy_strategy_name);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_FALSE(e.dsy_closed);
+
+    /* D2 rows carrying id or legacySlot in any form are rejected, never read as id 0. */
+    static const char *const bad[] = {
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":0,\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":null,\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"legacySlot\":0,\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"legacySlot\":1,\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1,\"proto\":\"quic\"}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"wins\":1,\"losses\":0,\"at\":1,\"closed\":true}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"\",\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":7,\"wins\":1,\"losses\":0,\"at\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"" PROTO_D2_ID
+        "\",\"strategyName\":7,\"wins\":1,\"losses\":0,\"at\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, parse(bad[i]).kind, "%d");
+    }
+    char longid[256];
+    snprintf(longid, sizeof longid, "d2:%0128d", 0);
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"%s\",\"wins\":1,"
+             "\"losses\":0,\"at\":1}",
+             longid);
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+
+    /* Two D2 strategies for one host/proto are distinct valid rows on the wire. */
+    snprintf(line, sizeof line,
+             "{\"type\":\"dsy\",\"key\":\"a\",\"engine\":\"desync2\",\"strategyId\":\"%s\",\"wins\":1,"
+             "\"losses\":0,\"at\":1,\"keys\":2}",
+             PROTO_D2_ID2);
+    ASSERT_EQ(FIRC_TEV_DSY, parse(line).kind);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1046,6 +1304,10 @@ int main(int argc, char **argv)
     RUN_TEST(a_check_without_timings_or_index_reads_them_unset);
     RUN_TEST(tunproto_svc_event);
     RUN_TEST(tunproto_svc_url_past_its_buffer_is_bad);
+    RUN_TEST(tunproto_parses_policy_events);
+    RUN_TEST(tunproto_parses_policy_op_events);
+    RUN_TEST(tunproto_dsy_d1_identity_fields);
+    RUN_TEST(tunproto_dsy_d2_rows);
     RUN_TEST(a_malformed_check_is_bad);
     RUN_TEST(active_v6_flags_stay_aligned_with_the_names);
     RUN_TEST(a_v6_array_of_another_length_is_ignored_whole);

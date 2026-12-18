@@ -948,6 +948,30 @@ definitions:
         example: something went wrong
         type: string
     type: object
+  types.PolicyClearErrorRes:
+    description: >-
+      Durable policy clear failure: existing error/field/tunnel shape plus
+      durabilityUnknown. field is "policy"; error is server text verbatim.
+      durabilityUnknown=false covers failures before rename (old .policy is
+      intact), other/io_failed clear errors and a concurrent-clear busy
+      refusal; true covers a post-rename directory fsync failure, a clear
+      timeout or child exit/stop after clear was queued (the child may have
+      renamed; outcome is unknown). Legacy/starting/stopping errors use
+      types.ErrorRes without the extra fields.
+    properties:
+      durabilityUnknown:
+        example: false
+        type: boolean
+      error:
+        example: 'POLICY_IO_FAILED: temp write failed (errno=28)'
+        type: string
+      field:
+        example: policy
+        type: string
+      tunnel:
+        example: d
+        type: string
+    type: object
   types.GroupErrorRes:
     properties:
       error:
@@ -2482,29 +2506,33 @@ definitions:
       running or last started, never derived from saved config; they are absent
       when no child process exists (pid 0). strategyApplyState has exactly five
       values (applied, pending, not_applied, error, off). Server failure text,
-      including future B-4 admission/SET_LIMIT/busy structured reasons/ledger,
-      is returned verbatim in why; API and UI add no budget, ledger,
-      reservation or counter fields and do not compute limits. Future B-4/X-03
-      contract (PR-4/5+, not implemented in this build): fircd/tunnel
-      supervisor is the single owner of the 4 MiB resident registry budget for
-      child processes (including D1/containers), the admission lock, the
+      including B-4 admission/SET_LIMIT/busy structured reasons/ledger, is
+      returned verbatim in why; API and UI add no budget, ledger, reservation
+      or counter fields and do not compute limits. fircd/tunnel supervisor is
+      the single owner of the 4 MiB resident registry budget for child
+      processes (including D1/containers), the admission lock, the
       single-flight gate (at most one D2 snapshot decode launch/restart,
       manual and Auto through one gate) and the immutable last-good snapshot
       cache (<=2 generations, <=4 MiB serialized, refcount/content-key dedup).
-      Manual D2 and Auto receive the same P1 serialized snapshot through one
-      inherited read-only FD (memfd_create or an immutable unlinked read-only
-      file) and one decoder; a reservation is taken before spawn, kept after
-      ready and released only after confirmed reap; temporary transport (<=2
-      MiB) + decode workspace (<= reserve_estimate(snapshot)) form a separate
-      single-flight budget. Structural contract (P1 accounting): <=32 D2
-      strategies, <=103 entries total (71 D1 + <=32 D2), <=2 MiB serialized
-      catalog/view, <=64 KiB resident per D2 strategy (DOC_LIMIT), <=512 KiB
-      resident per D2 set/snapshot (SET_LIMIT); failures are atomic across
-      three separate transactions (single-doc add, full catalog staging load,
-      runtime snapshot replacement) and never publish a partial set. None of
-      these limits, ledgers, reservations or budgets are API fields; this
-      build has only the contract seams and static checks (pinned D1 passes
-      no snapshot/registry).
+      Manual D2 and policy-mode Auto receive the same P1 serialized snapshot
+      through one inherited read-only FD 198 (memfd_create or an immutable
+      unlinked read-only file) and one decoder; a reservation is taken before
+      spawn, kept after ready and released only after confirmed reap;
+      temporary transport (<=2 MiB) + decode workspace (<=
+      reserve_estimate(snapshot)) form a separate single-flight budget.
+      Structural contract (P1 accounting): <=32 D2 strategies, <=103 entries
+      total (71 D1 + <=32 D2), <=2 MiB serialized catalog/view, <=64 KiB
+      resident per D2 strategy (DOC_LIMIT), <=512 KiB resident per D2
+      set/snapshot (SET_LIMIT); failures are atomic across three separate
+      transactions (single-doc add, full catalog staging load, runtime
+      snapshot replacement) and never publish a partial set. None of these
+      limits, ledgers, reservations or budgets are API fields. Policy-mode
+      Auto (non-production switch FIRC_DESYNC_POLICY=1 in fircd's environment;
+      legacy D1 Auto stays the default and its argv/clear behaviour is
+      unchanged) additionally reports optional policyState/policyError/
+      policyDurableGen from the child's policy events; they are policy/saver
+      status only, not budget or ledger counters. Legacy Auto ignores the
+      switch; manual tunnels never create policy state.
     properties:
       active:
         description: 'Names of the nodes carrying traffic'
@@ -2581,6 +2609,32 @@ definitions:
         items:
           $ref: '#/definitions/types.TunnelNodeState'
         type: array
+      policyDurableGen:
+        description: >-
+          Policy-mode Auto only, omitted when never reported: monotonic
+          generation of the last durable .policy save/clear reported by the
+          child (policy event durableGen). Not a budget or ledger counter.
+        example: 7
+        type: integer
+      policyError:
+        description: >-
+          Policy-mode Auto only, omitted when empty/absent: verbatim server
+          text of the last policy save/clear error (policy event lastSaveError
+          or a failed/timed-out policy_op); display as-is.
+        example: 'POLICY_IO_FAILED: could not write d.policy: no space left on device (old file is intact)'
+        type: string
+      policyState:
+        description: >-
+          Policy-mode Auto only, omitted when no policy event was received:
+          active, error or manual. A periodic policy save error does not stop a
+          healthy tunnel; startup failures are status bad_config + why instead.
+          No new strategyApplyState values exist.
+        enum:
+        - active
+        - error
+        - manual
+        example: active
+        type: string
       router:
         $ref: '#/definitions/types.TunnelRouter'
       rxBps:
@@ -2940,16 +2994,23 @@ definitions:
     type: object
   types.DesyncMemoryRes:
     description: >-
-      GET /api/v1/tunnels/{id}/desync. Auto tunnels return remembered D1 rows
+      GET /api/v1/tunnels/{id}/desync. Auto tunnels return remembered rows
       (and groups when groups match) exactly as before; when the static catalog
       snapshot is available every D1 row, including id 0, is additionally
       tagged with engine "desync1", strategyId and strategyName from the
-      built-in no-op/golden descriptor. Manual tunnels return keys [] with
-      strategyMode "manual", strategy and, when the ID exists in the static
-      catalog, strategyInfo (static catalog entry, including compatible:false
-      and its static reason for Desync2; runtime applicability is never here
-      but in /tunnels/state+why). B-4 admission/refusal adds no memory rows or
-      control events and leaves strategyInfo static.
+      built-in no-op/golden descriptor; a D1 row without the catalog snapshot
+      may carry those identity fields from its own row metadata, and old rows
+      without them keep the legacy shape. Policy-mode Auto (non-production
+      switch FIRC_DESYNC_POLICY=1) may also return D2 rows: engine "desync2",
+      strategyId, strategyName (string, empty when unknown) and never an id
+      key. Manual tunnels return keys [] with strategyMode "manual", strategy
+      and, when the ID exists in the static catalog, strategyInfo (static
+      catalog entry, including static compatibility fields for Desync2;
+      runtime applicability is never here but in /tunnels/state+why). B-4
+      admission/refusal adds no memory rows or control events and leaves
+      strategyInfo static. Optional top-level policyState, policyError and
+      policyDurableGen mirror the tunnel's last policy event (also in
+      /tunnels/state).
     properties:
       groups:
         items:
@@ -2959,6 +3020,22 @@ definitions:
         items:
           $ref: '#/definitions/types.DesyncMemoryRow'
         type: array
+      policyDurableGen:
+        description: 'Policy-mode Auto only, omitted when absent: last durable generation reported by the child (policy event durableGen)'
+        example: 7
+        type: integer
+      policyError:
+        description: 'Policy-mode Auto only, omitted when empty/absent: verbatim server text of the last policy/clear error'
+        example: 'POLICY_IO_FAILED: could not write d.policy: no space left on device (old file is intact)'
+        type: string
+      policyState:
+        description: 'Policy-mode Auto only, omitted when absent: active, error or manual from the last policy event; /tunnels/state remains the primary source'
+        enum:
+        - active
+        - error
+        - manual
+        example: active
+        type: string
       strategy:
         description: 'Manual responses only: the configured full strategy ID'
         pattern: '^(d1|d2):[0-9a-f]{64}$'
@@ -2985,13 +3062,15 @@ definitions:
     description: >-
       Two mutually exclusive row forms. D1 row: has numeric legacy id (0 is
       the Desync1 no-op, 1..45 tcp, 1..24 quic), proto and proto-specific
-      fields; when a catalog snapshot is available it also carries
-      engine:"desync1", strategyId and strategyName. D2 row (future PR-6
-      shared memory, not emitted in this build): always has engine:"desync2",
+      fields; when a catalog snapshot is available (or the row carries the
+      identity fields itself) it also has engine:"desync1", strategyId and
+      strategyName. D2 row (policy-mode Auto shared memory, emitted behind
+      FIRC_DESYNC_POLICY=1): always has engine:"desync2",
       strategyId:"d2:..." and strategyName (string, empty when the name is
       unknown; client falls back to lookup/ID) and NEVER has an id key (no
-      number, no 0, no null). Numeric id is a D1-only attribute. B-4 does not
-      change rows or emit events.
+      number, no 0, no null). Numeric id is a D1-only attribute; legacySlot
+      is never present in public JSON. B-4 does not change rows or emit
+      events.
     properties:
       at:
         description: 'Unix seconds of the last change of the leading strategy, or of the last attempt for a row with no win'
@@ -3003,9 +3082,9 @@ definitions:
         type: boolean
       engine:
         description: >-
-          Present when the catalog snapshot is available (D1 rows: "desync1")
-          or on D2 rows (always "desync2"). Absent on legacy D1 rows returned
-          without a snapshot.
+          Present for D1 rows when the catalog snapshot is available or the
+          row carries its strategy identity ("desync1"), and always on D2 rows
+          ("desync2"). Absent on legacy D1 rows returned without a snapshot.
         enum:
         - desync1
         - desync2
@@ -3040,9 +3119,10 @@ definitions:
         type: integer
       strategyId:
         description: >-
-          Full catalog ID for the row: D1 rows carry the descriptor ID for
+          Full strategy ID for the row: D1 rows carry the descriptor ID for
           their proto/slot (including the slot-0 no-op) when a snapshot is
-          available; D2 rows always carry their d2:<64 hex> ID.
+          available or the row provides it; D2 rows always carry their
+          d2:<64 hex> ID.
         example: d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc
         pattern: '^(d1|d2):[0-9a-f]{64}$'
         type: string
@@ -5188,10 +5268,13 @@ paths:
         strategyInfo when the ID is found in the static catalog (static
         fields, including compatible:false/unavailableReason for Desync2;
         runtime availability/errors stay in /tunnels/state+why); no groups.
-        Future D2 memory rows (PR-6) always carry engine:"desync2",
-        strategyId and strategyName and never an id key, while D1 rows keep
-        numeric id; B-4 admission/refusal does not change this shape or emit
-        memory rows/control events.
+        D2 memory rows (policy-mode Auto, FIRC_DESYNC_POLICY=1) always carry
+        engine:"desync2", strategyId and strategyName and never an id key,
+        while D1 rows keep numeric id (0 is the D1 no-op); legacy D1 rows
+        without identity fields keep their old shape; B-4 admission/refusal
+        does not change this shape or emit memory rows/control events.
+        Optional top-level policyState/policyError/policyDurableGen mirror
+        the slot's last policy event (also in /tunnels/state).
       parameters:
       - description: 'Tunnel ID'
         in: path
@@ -5223,18 +5306,41 @@ paths:
   /api/v1/tunnels/{id}/desync/clear:
     post:
       description: >-
-        Auto: makes the desync tunnel forget every learned strategy — with a
-        ready child it sends the clear command; with no process it removes its
-        saved .desync memory. Manual: refused with 409 "a manual tunnel has no
-        strategy memory" and touches no files (.desync, a future .policy or
-        temp files) and sends no command; switching modes, disabling or a
-        refused manual clear never deletes .desync/.policy. A manual tunnel's
-        pinned strategy keeps no memory. Durable clear semantics (PR-6, not in
-        this build): for auto the single backend clear seam will atomically
-        write a valid empty .policy with the current epoch/tombstone instead of
-        deleting it, leaving .desync untouched and never re-importing it;
-        deleting .policy stays an explicit administrative action, not part of
-        clear/mode switch/downgrade.
+        Desync memory clear; the single backend clear seam. Manual: refused
+        with 409 "a manual tunnel has no strategy memory" and touches no files
+        (.desync, .policy or temp files) and sends no command; switching
+        modes, disabling or a refused manual clear never deletes
+        .desync/.policy. Legacy default Auto (fircd environment
+        FIRC_DESYNC_POLICY unset): with a ready child sends the old clear
+        command and answers 204 immediately; with no process it removes the
+        saved .desync file (204; 500 "the memory file cannot be removed" if
+        unlink fails) and never touches .policy. Policy-mode Auto
+        (FIRC_DESYNC_POLICY=1): with a ready child queues a sequenced
+        "clear <seq>" on control stdin (nonblocking, monotonic per-slot seq)
+        and holds a deferred response until the matching child policy_op
+        (op "clear", same seq) arrives; 204 only on ok:true, which the child
+        emits after atomically writing a valid empty .policy with
+        temp+fsync(temp)+rename+fsync(dir). Failed clear returns 500 (errorKind
+        io_failed/other, old .policy intact) or 503 (errorKind
+        durability_unknown: rename done but dir fsync failed; new file visible
+        but crash may revert) with {error, field:"policy", tunnel,
+        durabilityUnknown}; error is server text verbatim. Timeout (5 s) or
+        child exit/stop after clear was queued returns 503 with
+        durabilityUnknown=true (never 204); stale/foreign seqs are ignored;
+        a concurrent clear gets 503 JSON durabilityUnknown=false; client
+        disconnect cancels the pending wait. With no live ready child (stopped
+        or disabled) backend atomically writes the canonical 23-byte TOMBSTONE
+        .policy (TOMBSTONE|CLEARED, temp+fsync+rename+dir fsync), never
+        unlinks .policy or .desync and never re-imports .desync: 204 only on
+        full durability, 500/503 with durabilityUnknown false/true on
+        pre-rename/post-rename faults; retry rewrites the tombstone; an
+        existing corrupt .policy is replaced by the tombstone without parsing.
+        Rows are cleared only on confirmed ok:true or child dsy reset;
+        .desync is never modified in policy mode. Deleting .policy stays an
+        explicit administrative action (start fresh/re-import .desync), not
+        part of clear/mode switch/downgrade; tunnel removal cleanup removes
+        <id>.policy and stale <id>.policy.tmp.<pid>.<tid> only after the id
+        leaves the configuration (child stopped/reaped).
       parameters:
       - description: 'Tunnel ID'
         in: path
@@ -5258,13 +5364,26 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":
-          description: 'Internal Server Error -- the saved memory cannot be removed, or the clear could not be sent to the tunnel''s process'
+          description: >-
+            Internal Server Error -- legacy: the saved .desync memory cannot
+            be removed or the clear could not be sent to the tunnel's
+            process; policy-mode Auto: pre-rename policy clear/tombstone
+            failure or clear errorKind io_failed/other, body
+            {error, field:"policy", tunnel, durabilityUnknown:false} (old
+            .policy intact)
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.PolicyClearErrorRes'
         "503":
-          description: 'Service Unavailable -- tunnels are not running, the tunnel is not running yet, or its process is starting or stopping ("the tunnel is starting or stopping, try again")'
+          description: >-
+            Service Unavailable -- tunnels are not running, the tunnel is not
+            running yet, or its process is starting or stopping (plain
+            {"error":...}); policy-mode Auto: post-rename dir fsync failure,
+            timeout (5 s) or child exit/stop after clear was queued
+            (durabilityUnknown:true, 204 is never returned), or concurrent
+            clear busy (durabilityUnknown:false), body {error, field:"policy",
+            tunnel, durabilityUnknown}
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.PolicyClearErrorRes'
       summary: 'Clear a desync tunnel''s learned strategies'
       tags:
       - tunnels

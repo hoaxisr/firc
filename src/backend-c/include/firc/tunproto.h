@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "firc/log.h"
+#include "firc/strategy.h"
 
 #define FIRC_TUN_LINE_MAX 1024
 #define FIRC_DSY_KEY_MAX 253
@@ -15,6 +16,13 @@
 #define FIRC_DSY_VIA_FALLBACK 2
 #define FIRC_TUN_SVC_URL_MAX 256
 #define FIRC_TUN_SVC_MAX 16
+/* X-04 row identity: D1 keeps its numeric legacy slot, D2 never has one. */
+#define FIRC_DSY_ENGINE_D1 1
+#define FIRC_DSY_ENGINE_D2 2
+#define FIRC_DSY_STRATEGY_ID_MAX FIRC_STRATEGY_ID_LEN
+#define FIRC_DSY_STRATEGY_NAME_MAX FIRC_STRATEGY_NAME_MAX
+/* Bounded policy/clear status text carried by policy/policy_op events. */
+#define FIRC_POLICY_TEXT_MAX 240u
 
 typedef struct {
     char buf[FIRC_TUN_LINE_MAX];
@@ -52,7 +60,9 @@ typedef enum {
     FIRC_TEV_SVC,
     FIRC_TEV_BAD,
     FIRC_TEV_D2_PREPARED,
-    FIRC_TEV_BAD_CONFIG
+    FIRC_TEV_BAD_CONFIG,
+    FIRC_TEV_POLICY,
+    FIRC_TEV_POLICY_OP
 } firc_tev_kind_t;
 
 /* index and active_index are tunvless's node numbers, -1 when absent; pos and active_pos are the
@@ -92,6 +102,12 @@ typedef struct {
     bool dsy_quic;
     bool dsy_closed;
     int dsy_id;
+    bool dsy_has_keys;
+    uint8_t dsy_engine; /* FIRC_DSY_ENGINE_D1 for legacy rows without engine */
+    bool dsy_has_legacy_slot;
+    int dsy_legacy_slot;
+    char dsy_strategy_id[FIRC_DSY_STRATEGY_ID_MAX + 1];
+    char dsy_strategy_name[FIRC_DSY_STRATEGY_NAME_MAX + 1];
     uint32_t dsy_keys;
     uint8_t dsy_via;
     bool dsy_learning;
@@ -104,6 +120,18 @@ typedef struct {
     /* Structured startup refusal from a Desync2 child:
        {"type":"bad_config","kind":"doc_limit"|"set_limit"|"admission"|"busy"|"other","why":"..."} */
     char bad_kind[16];
+    /* {"type":"policy","state":"active"|"error"|"manual","path":"...","durableGen":N,"lastSaveError":"..."} */
+    char policy_state[8];
+    char policy_error[FIRC_POLICY_TEXT_MAX + 1];
+    bool policy_has_error;
+    bool policy_has_durable_gen;
+    uint64_t policy_durable_gen;
+    /* {"type":"policy_op","op":"clear","seq":N,"ok":true|false,"error":"...","errorKind":"..."} */
+    char policy_op[8];
+    uint64_t policy_op_seq;
+    bool policy_op_ok;
+    char policy_op_error[FIRC_POLICY_TEXT_MAX + 1];
+    char policy_op_error_kind[20]; /* io_failed | durability_unknown | other | "" */
 } firc_tev_t;
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */

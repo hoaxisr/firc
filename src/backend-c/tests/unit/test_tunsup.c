@@ -145,6 +145,14 @@ static void env_setup(const char *mode)
     unsetenv("FAKE_D2_HOLD_PREPARED");
     unsetenv("FAKE_D2_GONE_PID_FILE");
     unsetenv("FAKE_D2_START_RESULT");
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FAKE_POLICY_EVENTS");
+    unsetenv("FAKE_POLICY_STATE");
+    unsetenv("FAKE_POLICY_GEN");
+    unsetenv("FAKE_POLICY_SAVE_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_MODE");
+    unsetenv("FAKE_POLICY_CLEAR_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_DELAY");
     for (int i = 1; i <= 8; i++) {
         char name[16];
         snprintf(name, sizeof name, "FAKE_RUN_%d", i);
@@ -447,6 +455,10 @@ static void teardown(void *ud)
     }
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FAKE_POLICY_CLEAR_MODE");
+    unsetenv("FAKE_POLICY_CLEAR_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_DELAY");
     env_teardown();
     tmpdirs_sweep();
 }
@@ -8497,6 +8509,572 @@ TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
     return res;
 }
 
+#define PT_D1_ID "d1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define PT_D2_ID "d2:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+typedef struct {
+    int calls;
+    bool ok;
+    bool durability_unknown;
+    char error[FIRC_POLICY_TEXT_MAX + 1];
+    char id[16];
+} clear_cap_t;
+
+static void clear_cap_cb(const char *id, const firc_policy_op_result_t *res, void *ud)
+{
+    clear_cap_t *c = ud;
+    c->calls++;
+    c->ok = res->ok;
+    c->durability_unknown = res->durability_unknown;
+    snprintf(c->error, sizeof c->error, "%s", res->error);
+    snprintf(c->id, sizeof c->id, "%s", id != NULL ? id : "");
+}
+
+/* catches: legacy auto argv/resource use changing when the switch is off, or policy auto
+   missing --desync-mem/--desync-policy/FD198/reserve/await-start, adding --desync2-id/--desync-pin,
+   skipping the d2start handshake, or not booking the snapshot ledger/cache */
+TEST policy_auto_launch_argv_fd_handshake_and_ledger(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    char fd_out[160];
+    snprintf(fd_out, sizeof fd_out, "%s/snapfd", g_dir);
+    setenv("FAKE_D2_FD_OUT", fd_out, 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const uint8_t *bytes = NULL;
+    size_t blen = 0;
+    ASSERT(firc_strategy_snapshot_host_bytes(host, &bytes, &blen));
+    uint64_t res = host_estimate(host);
+    ASSERT(res > 0);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true; /* auto mode */
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, ap.mode);
+    ASSERT_STR_EQ("", ap.strategy);
+
+    char argv[1024];
+    read_file(g_argv, argv, sizeof argv);
+    char want[1024];
+    snprintf(want, sizeof want,
+             "--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-mem\n"
+             FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-policy\n" FIRC_TUNNELS_CACHE_DIR "/d.policy\n"
+             "--desync2-snapshot-fd\n198\n--desync2-reserve\n%zu\n--desync2-await-start\n",
+             (size_t)res);
+    ASSERT_STR_EQ(want, argv);
+    ASSERT(strstr(argv, "--desync2-id") == NULL);
+    ASSERT(strstr(argv, "--desync-pin") == NULL);
+
+    char stdin_buf[128];
+    read_file(g_stdin, stdin_buf, sizeof stdin_buf);
+    ASSERT_STR_EQ("d2start\n", stdin_buf);
+
+    size_t got_len = 0;
+    char *got = read_bin_file(fd_out, &got_len);
+    ASSERT(got != NULL);
+    ASSERT_EQ(blen, got_len);
+    ASSERT_EQ(0, memcmp(bytes, got, blen));
+    free(got);
+
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ((size_t)res, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+    ASSERT_EQ(1u, cs.acquires);
+
+    firc_tunsup_stop(r.s, 1000);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: policy auto without snapshot host starting a child instead of structured bad_config,
+   or policy events/rows not stored, D2 id:0 conflated with D1 no-op, legacy identity broken */
+TEST policy_auto_bad_config_and_policy_state_events(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_D2_FAIL", "bad_config", 1);
+    setenv("FAKE_D2_KIND", "doc_limit", 1);
+    setenv("FAKE_D2_WHY", "policy file is corrupt", 1);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_strategy_snapshot_host_t *host0 = strat_test_host(NULL);
+    ASSERT(host0 != NULL);
+    firc_tunsup_set_strategy_host(r.s, host0);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("policy file is corrupt", st.why);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host0);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* No catalog host: policy-mode Auto refuses atomically before spawn (never a fake/legacy launch). */
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 200);
+    st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT(strstr(st.why, "snapshot_unavailable") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_EVENTS",
+           "{\"type\":\"policy\",\"state\":\"error\",\"path\":\"/cache/d.policy\",\"durableGen\":7,"
+           "\"lastSaveError\":\"POLICY_IO_FAILED: disk full\"}", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"dsy\",\"key\":\"same.example\",\"id\":0,\"legacySlot\":0,\"engine\":\"desync1\","
+           "\"strategyId\":\"" PT_D1_ID "\",\"strategyName\":\"None (TCP)\",\"wins\":3,\"losses\":0,\"at\":100,"
+           "\"keys\":2}\n"
+           "{\"type\":\"dsy\",\"key\":\"same.example\",\"engine\":\"desync2\",\"strategyId\":\"" PT_D2_ID "\","
+           "\"strategyName\":\"Split TLS record\",\"wins\":2,\"losses\":1,\"at\":101,\"proto\":\"tcp\","
+           "\"closed\":false,\"keys\":2}\n"
+           "{\"type\":\"dsy\",\"key\":\"legacy.example\",\"id\":5,\"wins\":1,\"losses\":0,\"at\":102,\"keys\":2}\n"
+           "{\"type\":\"dsy\",\"key\":\"legacy.example\",\"id\":9,\"wins\":4,\"losses\":0,\"at\":103,\"keys\":2}",
+           1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
+    ASSERT_STR_EQ("error", st.policy_state);
+    ASSERT_STR_EQ("POLICY_IO_FAILED: disk full", st.policy_error);
+    ASSERT(st.has_policy_durable_gen);
+    ASSERT_EQ(7u, (unsigned)st.policy_durable_gen);
+    ASSERT_EQ(2u, firc_tunsup_desync_count(r.s, "d"));
+    firc_dsy_entry_t e[8];
+    ASSERT_EQ(3u, firc_tunsup_desync_snapshot(r.s, "d", e, 8, DSY_NOW));
+    const firc_dsy_entry_t *d2 = NULL;
+    const firc_dsy_entry_t *noop = NULL;
+    const firc_dsy_entry_t *legacy = NULL;
+    for (size_t i = 0; i < 3; i++) {
+        if (e[i].engine == FIRC_DSY_ENGINE_D2) {
+            d2 = &e[i];
+        } else if (strcmp(e[i].key, "same.example") == 0) {
+            noop = &e[i];
+        } else if (strcmp(e[i].key, "legacy.example") == 0) {
+            legacy = &e[i];
+        }
+    }
+    ASSERT(noop != NULL && d2 != NULL && legacy != NULL);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D1, noop->engine);
+    ASSERT(noop->has_legacy_slot && noop->legacy_slot == 0 && noop->id == 0);
+    ASSERT_STR_EQ(PT_D1_ID, noop->strategy_id);
+    ASSERT_STR_EQ("None (TCP)", noop->strategy_name);
+    ASSERT_EQ(FIRC_DSY_ENGINE_D2, d2->engine);
+    ASSERT_FALSE(d2->has_legacy_slot);
+    ASSERT_STR_EQ(PT_D2_ID, d2->strategy_id);
+    ASSERT_STR_EQ("Split TLS record", d2->strategy_name);
+    ASSERT_FALSE(d2->quic);
+    ASSERT_FALSE(d2->closed);
+    ASSERT_EQ(2u, d2->wins);
+    ASSERT_EQ(1u, d2->losses);
+    /* old-format D1 rows still replace by key/proto: only id 9 remains */
+    ASSERT_EQ(9, legacy->id);
+    ASSERT_EQ(9, legacy->legacy_slot);
+    ASSERT(legacy->has_legacy_slot);
+    ASSERT_EQ(4u, legacy->wins);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: a second policy-mode Auto launch decoding the snapshot concurrently instead of
+   taking the shared single-flight gate / returning structured busy before spawn */
+TEST policy_auto_gate_busy_refuses_second_before_spawn(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_D2_FAIL", "hang_before_prepared", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    uint64_t res = host_estimate(host);
+    ASSERT(res > 0);
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "a", 4, NULL, 0);
+    t[0].desync = true;
+    tun_init(&t[1], "b", 5, NULL, 0);
+    t[1].desync = true;
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_d2_gate_wait_ms_for_test(r.s, 0);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ((size_t)res, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+    ASSERT(firc_tunsup_has_child(r.s, "a"));
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "b"));
+    firc_tun_state_t sb = state_of(r.s, "b");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, sb.status);
+    ASSERT(strstr(sb.why, "busy/gate_busy") != NULL);
+    run_ms(&r, 50);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(1, count_starts(starts, "tunvless4"));
+    ASSERT_EQ(0, count_starts(starts, "tunvless5"));
+    firc_tunsup_stop(r.s, 1000);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: policy auto restart failure not rolling back to the immutable policy last-good
+   snapshot (empty strategy id), leaking the failed launch reservation or applied state */
+TEST policy_auto_overlap_failure_rolls_back_last_good(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_FAIL_RUN", "2", 1);
+    setenv("FAKE_D2_KIND", "other", 1);
+    setenv("FAKE_D2_WHY", "new policy snapshot failed after handoff", 1);
+    char *doc_a = make_flow_doc("Policy Swap A", 1);
+    char *doc_b = make_flow_doc("Policy Swap B", 2);
+    if (doc_a == NULL || doc_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        ASSERT(doc_a != NULL && doc_b != NULL);
+    }
+    const char *docs_a[1] = {doc_a};
+    const char *docs_b[1] = {doc_b};
+    firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
+    firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
+    if (host_a == NULL || host_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        firc_strategy_snapshot_host_free(host_a);
+        firc_strategy_snapshot_host_free(host_b);
+        ASSERT(host_a != NULL && host_b != NULL);
+    }
+    uint64_t res_a = host_estimate(host_a);
+    ASSERT(res_a > 0);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_a);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0);
+
+    firc_tunsup_set_strategy_host(r.s, host_b);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 1200);
+    ASSERT(gone(old_pid));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, ap.mode);
+    ASSERT_STR_EQ("", ap.strategy);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(3, count_starts(starts, "tunvless4"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ((size_t)res_a, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_a);
+    firc_strategy_snapshot_host_free(host_b);
+    free(doc_a);
+    free(doc_b);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: clear <seq> missing/duplicated, rows not cleared on confirmed ok, or stale callbacks double-firing */
+TEST policy_auto_clear_seq_ack_and_rows_reset(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"dsy\",\"key\":\"a.example\",\"engine\":\"desync2\",\"strategyId\":\"" PT_D2_ID "\","
+           "\"strategyName\":\"Split TLS record\",\"wins\":2,\"losses\":0,\"at\":100,\"keys\":1}",
+           1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT_EQ(1u, firc_tunsup_desync_count(r.s, "d"));
+    firc_dsy_entry_t e[4];
+    ASSERT_EQ(1u, firc_tunsup_desync_snapshot(r.s, "d", e, 4, DSY_NOW));
+    clear_cap_t cap;
+    memset(&cap, 0, sizeof cap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+    run_ms(&r, 150);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT(cap.ok);
+    ASSERT_FALSE(cap.durability_unknown);
+    ASSERT_STR_EQ("d", cap.id);
+    ASSERT_EQ(0u, firc_tunsup_desync_count(r.s, "d"));
+    ASSERT_EQ(0u, firc_tunsup_desync_snapshot(r.s, "d", e, 4, DSY_NOW));
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_STR_EQ("active", st.policy_state);
+    ASSERT_STR_EQ("", st.policy_error);
+
+    /* second clear uses a strictly increasing seq */
+    memset(&cap, 0, sizeof cap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+    run_ms(&r, 150);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT(cap.ok);
+    char stdin_buf[256];
+    read_file(g_stdin, stdin_buf, sizeof stdin_buf);
+    ASSERT(strstr(stdin_buf, "d2start\nclear 1\nclear 2\n") != NULL);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: misclassifying errorKind io_failed/durability_unknown/other/missing, losing the server
+   error text, or claiming success on a failed clear */
+TEST policy_auto_clear_error_kinds_and_legacy_prefix_fallback(void)
+{
+    static const struct {
+        const char *mode;
+        const char *error;
+        bool dur;
+        const char *want_error;
+    } cases[] = {
+        {"io_failed", "POLICY_IO_FAILED: disk full (old file is intact)", false,
+         "POLICY_IO_FAILED: disk full (old file is intact)"},
+        {"durability_unknown", "POLICY_IO_DURABILITY_UNKNOWN: dir fsync failed", true,
+         "POLICY_IO_DURABILITY_UNKNOWN: dir fsync failed"},
+        {"other", "POLICY_IO_FAILED: other failure", false, "POLICY_IO_FAILED: other failure"},
+        {"nokind", "POLICY_IO_DURABILITY_UNKNOWN: legacy child no kind", true,
+         "POLICY_IO_DURABILITY_UNKNOWN: legacy child no kind"},
+        {"nokind", "POLICY_IO_FAILED: legacy child no kind", false, "POLICY_IO_FAILED: legacy child no kind"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsetenv("FIRC_TUNNELS_CACHE_DIR");
+        env_setup("desync");
+        setenv("FIRC_DESYNC_POLICY", "1", 1);
+        setenv("FAKE_POLICY_CLEAR_MODE", cases[i].mode, 1);
+        setenv("FAKE_POLICY_CLEAR_ERROR", cases[i].error, 1);
+        firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+        ASSERT(host != NULL);
+        firc_tunnel_t t;
+        tun_init(&t, "d", 4, NULL, 0);
+        t.desync = true;
+        firc_tunnels_t set = {.t = &t, .n = 1};
+        static rec_t r;
+        rec_open(&r);
+        firc_tunsup_set_strategy_host(r.s, host);
+        ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+        run_ms(&r, 400);
+        ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+        clear_cap_t cap;
+        memset(&cap, 0, sizeof cap);
+        ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+        run_ms(&r, 150);
+        ASSERT_EQ(1, cap.calls);
+        ASSERT_FALSE(cap.ok);
+        ASSERT_EQ(cases[i].dur, cap.durability_unknown);
+        ASSERT_STR_EQ(cases[i].want_error, cap.error);
+        firc_tun_state_t st = state_of(r.s, "d");
+        ASSERT_STR_EQ("error", st.policy_state);
+        ASSERT_STR_EQ(cases[i].want_error, st.policy_error);
+        rec_close(&r);
+        firc_strategy_snapshot_host_free(host);
+        ASSERT(no_children());
+        env_teardown();
+    }
+    PASS();
+}
+
+/* catches: concurrent clears, mismatched seq completing the wrong request, timeout/child exit
+   returning success or durabilityUnknown=false, or double completion */
+TEST policy_auto_clear_busy_timeout_wrongseq_and_child_exit(void)
+{
+    /* busy + timeout; no ack arrives */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_CLEAR_MODE", "silent", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_clear_timeout_ms_for_test(r.s, 120);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    clear_cap_t cap;
+    memset(&cap, 0, sizeof cap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+    clear_cap_t cap2;
+    memset(&cap2, 0, sizeof cap2);
+    ASSERT_EQ(FIRC_ERR_AGAIN, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap2));
+    run_ms(&r, 80);
+    ASSERT_EQ(0, cap.calls);
+    run_ms(&r, 150);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT_EQ(0, cap2.calls);
+    ASSERT_FALSE(cap.ok);
+    ASSERT(cap.durability_unknown);
+    ASSERT(strstr(cap.error, "POLICY_IO_DURABILITY_UNKNOWN") != NULL);
+    ASSERT(strstr(cap.error, "timed out") != NULL);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_STR_EQ("error", st.policy_state);
+    ASSERT_STR_EQ(cap.error, st.policy_error);
+    /* after timeout a new clear is accepted again */
+    firc_tunsup_policy_clear_cancel(r.s, "d");
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* wrong seq is ignored; pending times out rather than completing on a stale op */
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_CLEAR_MODE", "wrongseq", 1);
+    host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_clear_timeout_ms_for_test(r.s, 120);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    memset(&cap, 0, sizeof cap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+    run_ms(&r, 250);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT_FALSE(cap.ok);
+    ASSERT(cap.durability_unknown);
+    ASSERT(strstr(cap.error, "timed out") != NULL);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* child exiting after the clear was queued completes once with durabilityUnknown=true */
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_CLEAR_MODE", "exit", 1);
+    host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_clear_timeout_ms_for_test(r.s, 2000);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    memset(&cap, 0, sizeof cap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_policy_clear(r.s, "d", clear_cap_cb, &cap));
+    run_ms(&r, 250);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT_FALSE(cap.ok);
+    ASSERT(cap.durability_unknown);
+    ASSERT(strstr(cap.error, "exited before confirming") != NULL);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -8705,5 +9283,12 @@ int main(int argc, char **argv)
     RUN_TEST(d2_crash_after_ready_releases_reservation_on_reap_and_keeps_last_good);
     RUN_TEST(d2_cache_content_dedupe_generations_and_limits);
     RUN_TEST(d2_budget_overlap_stop_first_and_refusal_before_old_stop);
+    RUN_TEST(policy_auto_launch_argv_fd_handshake_and_ledger);
+    RUN_TEST(policy_auto_bad_config_and_policy_state_events);
+    RUN_TEST(policy_auto_gate_busy_refuses_second_before_spawn);
+    RUN_TEST(policy_auto_overlap_failure_rolls_back_last_good);
+    RUN_TEST(policy_auto_clear_seq_ack_and_rows_reset);
+    RUN_TEST(policy_auto_clear_error_kinds_and_legacy_prefix_fallback);
+    RUN_TEST(policy_auto_clear_busy_timeout_wrongseq_and_child_exit);
     GREATEST_MAIN_END();
 }

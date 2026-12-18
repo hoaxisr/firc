@@ -26,6 +26,7 @@
 #include "firc/loop.h"
 #include "firc/mark.h"
 #include "firc/paths.h"
+#include "firc/policy_file.h"
 #include "firc/rtnl.h"
 #include "firc/tunaddr.h"
 #include "firc/tunnet.h"
@@ -33,6 +34,7 @@
 #include "firc/tunsubs.h"
 #include "firc/tunwatch.h"
 #include "../../../tunvless/tests/sub-pq-samples.h"
+#include "../../src/tunnels/tunpolicy.h"
 
 #define FAKE "tests/unit/fixtures/fake_tunvless.sh"
 #define START 4200u
@@ -140,6 +142,14 @@ static bool fx_up(fx_t *f, unsigned link_flags)
     unsetenv("FAKE_NOACK");
     unsetenv("FAKE_CLOSED");
     unsetenv("FAKE_PID_DIR");
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FAKE_POLICY_STATE");
+    unsetenv("FAKE_POLICY_GEN");
+    unsetenv("FAKE_POLICY_SAVE_ERROR");
+    unsetenv("FAKE_POLICY_EVENTS");
+    unsetenv("FAKE_POLICY_CLEAR_MODE");
+    unsetenv("FAKE_POLICY_CLEAR_ERROR");
+    unsetenv("FAKE_POLICY_CLEAR_DELAY");
     unset_fake_devs();
     f->kernel = fake_rtnl_start(&f->rtnl);
     if (f->kernel == NULL || firc_loop_create(&f->loop) != FIRC_OK) {
@@ -197,6 +207,10 @@ static void teardown(void *ud)
     g_watch_pid = 0;
     g_watch_pid2 = 0;
     unsetenv("FAKE_STUBBORN_DEV");
+    unsetenv("FIRC_DESYNC_POLICY");
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    unsetenv("FAKE_POLICY_CLEAR_MODE");
+    unsetenv("FAKE_POLICY_CLEAR_ERROR");
     if (g_fx != NULL) {
         fx_down(g_fx);
     }
@@ -4741,6 +4755,319 @@ TEST manual_d2_clear_is_refused_and_launches_with_host(void)
     PASS();
 }
 
+typedef struct {
+    int calls;
+    bool ok;
+    bool durability_unknown;
+    char error[FIRC_POLICY_TEXT_MAX + 1];
+} run_clear_cap_t;
+
+static void run_clear_cb(const char *id, const firc_policy_op_result_t *res, void *ud)
+{
+    (void)id;
+    run_clear_cap_t *c = ud;
+    c->calls++;
+    c->ok = res->ok;
+    c->durability_unknown = res->durability_unknown;
+    snprintf(c->error, sizeof c->error, "%s", res->error);
+}
+
+static void put_bytes(const char *path, const void *data, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    if (fp != NULL) {
+        (void)fwrite(data, 1, len, fp);
+        (void)fclose(fp);
+    }
+}
+
+static size_t get_bytes(const char *path, void *buf, size_t cap)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return 0;
+    }
+    size_t n = fread(buf, 1, cap, fp);
+    (void)fclose(fp);
+    return n;
+}
+
+/* catches: policy Auto clear not sequenced/queued to a live child, rows cleared before ok, or
+   the legacy clear path receiving the policy child's argv */
+TEST policy_mode_running_clear_queues_seq_and_clears_on_ack(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char cache[128];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_STDIN_DIR", f.dir, 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"dsy\",\"key\":\"a.example\",\"engine\":\"desync2\",\"strategyId\":\"d2:"
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"strategyName\":\"Split\","
+           "\"wins\":1,\"losses\":0,\"at\":100,\"keys\":1}",
+           1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunrun_set_strategy_host(f.run, host);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n");
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    char argv[1024];
+    slurp(f.argv, argv, sizeof argv);
+    ASSERT(strstr(argv, "--desync-mem\n") != NULL);
+    ASSERT(strstr(argv, "--desync-policy\n") != NULL);
+    ASSERT(strstr(argv, cache) != NULL && strstr(argv, "/d.policy\n") != NULL);
+    ASSERT(strstr(argv, "--desync2-snapshot-fd\n198\n") != NULL);
+    ASSERT(strstr(argv, "--desync2-await-start\n") != NULL);
+    ASSERT(strstr(argv, "--desync2-id") == NULL);
+    ASSERT(strstr(argv, "--desync-pin") == NULL);
+    ASSERT_EQ(1u, firc_tunrun_desync_count(f.run, "d"));
+    firc_dsy_entry_t rows[4];
+    ASSERT_EQ(1u, firc_tunrun_desync_snapshot(f.run, "d", rows, 4));
+    ASSERT_EQ(FIRC_DSY_ENGINE_D2, rows[0].engine);
+    ASSERT_FALSE(rows[0].has_legacy_slot);
+
+    run_clear_cap_t cap;
+    memset(&cap, 0, sizeof cap);
+    firc_desync_clear_result_t r = firc_tunrun_desync_clear_begin(f.run, "d", run_clear_cb, &cap);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_QUEUED, r.rc);
+    ASSERT_EQ(0, cap.calls);
+    run_ms(&f, 150);
+    ASSERT_EQ(1, cap.calls);
+    ASSERT(cap.ok);
+    ASSERT_FALSE(cap.durability_unknown);
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "clear 1\n") != NULL);
+    ASSERT_EQ(0u, firc_tunrun_desync_count(f.run, "d"));
+    ASSERT_EQ(0u, firc_tunrun_desync_snapshot(f.run, "d", rows, 4));
+
+    /* Direct legacy entry point queues the next seq on a policy child too. */
+    ASSERT_EQ(FIRC_OK, firc_tunrun_desync_clear(f.run, "d"));
+    run_ms(&f, 150);
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "clear 2\n") != NULL);
+    unsetenv("FAKE_STDIN_DIR");
+    firc_tunrun_set_strategy_host(f.run, NULL);
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+/* catches: started-but-not-ready policy child treated as stopped (tombstone) instead of STATE */
+TEST policy_mode_clear_starting_returns_state(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char cache[128];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_MODE", "noread", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunrun_set_strategy_host(f.run, host);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n");
+    ASSERT_EQ(FIRC_TUN_ST_STARTING, run_until_status(&f, "d", FIRC_TUN_ST_STARTING, 1000));
+    firc_desync_clear_result_t r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_STATE, r.rc);
+    char pol[192];
+    snprintf(pol, sizeof pol, "%s/d.policy", cache);
+    ASSERT_EQ(-1, access(pol, F_OK));
+    firc_tunrun_set_strategy_host(f.run, NULL);
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+typedef struct {
+    int fsync_calls;
+    int fail_fsync_call;
+    int fail_write;
+} pfs_fault_t;
+
+static int pfs_open(void *ud, const char *path, int flags, mode_t mode)
+{
+    (void)ud;
+    return open(path, flags, mode);
+}
+
+static ssize_t pfs_write(void *ud, int fd, const void *buf, size_t n)
+{
+    pfs_fault_t *f = ud;
+    if (f->fail_write) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return write(fd, buf, n);
+}
+
+static int pfs_fsync(void *ud, int fd)
+{
+    pfs_fault_t *f = ud;
+    f->fsync_calls++;
+    if (f->fail_fsync_call != 0 && f->fsync_calls == f->fail_fsync_call) {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+static int pfs_close(void *ud, int fd)
+{
+    (void)ud;
+    return close(fd);
+}
+
+static int pfs_rename(void *ud, const char *from, const char *to)
+{
+    (void)ud;
+    return rename(from, to);
+}
+
+static int pfs_unlink(void *ud, const char *path)
+{
+    (void)ud;
+    return unlink(path);
+}
+
+/* catches: stopped policy clear unlinking .desync/.policy, writing before rename on failure,
+   reporting durabilityUnknown as success, or legacy/manual clear touching .policy */
+TEST policy_mode_stopped_clear_tombstone_faults_and_legacy_unchanged(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char cache[128], pol[192], mem[192];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    snprintf(pol, sizeof pol, "%s/d.policy", cache);
+    snprintf(mem, sizeof mem, "%s/d.desync", cache);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n");
+    put_bytes(mem, "DSYM-LEGACY", 11);
+    put_bytes(pol, "CORRUPT-POLICY", 14);
+    uint8_t tomb[FIRC_POLICY_TOMBSTONE_FILE_SIZE];
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, firc_policy_tombstone_encode(tomb));
+    uint8_t got[128];
+    firc_desync_clear_result_t r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_OK, r.rc);
+    ASSERT_FALSE(r.durability_unknown);
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, get_bytes(pol, got, sizeof got));
+    ASSERT_EQ(0, memcmp(tomb, got, FIRC_POLICY_TOMBSTONE_FILE_SIZE));
+    ASSERT_EQ(11u, get_bytes(mem, got, sizeof got));
+    ASSERT_EQ(0, memcmp("DSYM-LEGACY", got, 11));
+    /* retry rewrites the same tombstone */
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_OK, r.rc);
+
+    /* pre-rename failure leaves the old file intact and reports durabilityUnknown=false */
+    put_bytes(pol, "OLD-POLICY", 10);
+    pfs_fault_t flt;
+    memset(&flt, 0, sizeof flt);
+    flt.fail_write = 1;
+    firc_policy_fs_t fs = {.ud = &flt, .open = pfs_open, .write = pfs_write, .fsync = pfs_fsync,
+                           .close = pfs_close, .rename = pfs_rename, .unlink = pfs_unlink};
+    firc_tunrun_set_policy_fs_for_test(f.run, &fs);
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_IO_FAILED, r.rc);
+    ASSERT_FALSE(r.durability_unknown);
+    ASSERT(strstr(r.error, "POLICY_IO_FAILED:") != NULL);
+    ASSERT_EQ(10u, get_bytes(pol, got, sizeof got));
+    ASSERT_EQ(0, memcmp("OLD-POLICY", got, 10));
+    ASSERT_EQ(FIRC_ERR_IO, firc_tunrun_desync_clear(f.run, "d"));
+
+    /* post-rename dir fsync failure: new tombstone is visible, reported durabilityUnknown=true */
+    memset(&flt, 0, sizeof flt);
+    flt.fail_fsync_call = 2;
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_DURABILITY_UNKNOWN, r.rc);
+    ASSERT(r.durability_unknown);
+    ASSERT(strstr(r.error, "POLICY_IO_DURABILITY_UNKNOWN:") != NULL);
+    ASSERT_EQ(FIRC_POLICY_TOMBSTONE_FILE_SIZE, get_bytes(pol, got, sizeof got));
+    ASSERT_EQ(0, memcmp(tomb, got, FIRC_POLICY_TOMBSTONE_FILE_SIZE));
+    /* temp of this invocation is gone (it was renamed) and a real retry succeeds */
+    firc_tunrun_set_policy_fs_for_test(f.run, NULL);
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_OK, r.rc);
+
+    /* switch OFF keeps the legacy stopped clear: unlink .desync, never touch .policy */
+    unsetenv("FIRC_DESYNC_POLICY");
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT_EQ(0, access(pol, F_OK));
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_OK, r.rc);
+    ASSERT_EQ(-1, access(mem, F_OK));
+    ASSERT_EQ(0, access(pol, F_OK));
+
+    /* manual tunnel is refused and touches neither file */
+    put_bytes(mem, "DSYM", 4);
+    put_bytes(pol, "POL", 3);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+                   "    strategyMode: manual\n    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n");
+    r = firc_tunrun_desync_clear_begin(f.run, "d", NULL, NULL);
+    ASSERT_EQ(FIRC_DESYNC_CLEAR_MANUAL, r.rc);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunrun_desync_clear(f.run, "d"));
+    ASSERT_EQ(4u, get_bytes(mem, got, sizeof got));
+    ASSERT_EQ(3u, get_bytes(pol, got, sizeof got));
+    /* switching manual/disabled keeps both files untouched */
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n");
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT_EQ(0, access(pol, F_OK));
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+/* catches: .policy or stale .policy.tmp files deleted for a tunnel still configured or with a live pid */
+TEST policy_removal_cleanup_only_for_absent_id(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    subs_up(&f);
+    char cache[128], dpol[192], mpol[192], xpol[192], tlive[217], tdead[217], tbad[217];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    snprintf(dpol, sizeof dpol, "%s/d.policy", cache);
+    snprintf(mpol, sizeof mpol, "%s/m.policy", cache);
+    snprintf(xpol, sizeof xpol, "%s/x.policy", cache);
+    snprintf(tlive, sizeof tlive, "%s/d.policy.tmp.%ld.77", cache, (long)getpid());
+    snprintf(tbad, sizeof tbad, "%s/d.policy.tmp.notapid.1", cache);
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (child == 0) {
+        _exit(0);
+    }
+    ASSERT_EQ(child, waitpid(child, NULL, 0));
+    snprintf(tdead, sizeof tdead, "%s/gone.policy.tmp.%ld.77", cache, (long)child);
+    put_bytes(dpol, "P", 1);
+    put_bytes(mpol, "P", 1);
+    put_bytes(xpol, "P", 1);
+    put_bytes(tlive, "T", 1);
+    put_bytes(tbad, "T", 1);
+    put_bytes(tdead, "T", 1);
+    ASSERT(access(cache, F_OK) == 0);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+                   "  - id: m\n    device: tunvless1\n    enable: false\n    desync: true\n"
+                   "    strategyMode: manual\n    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n");
+    ASSERT_EQ(0, access(dpol, F_OK));
+    ASSERT_EQ(0, access(mpol, F_OK));
+    ASSERT_EQ(-1, access(xpol, F_OK));
+    ASSERT_EQ(0, access(tlive, F_OK));
+    ASSERT_EQ(-1, access(tbad, F_OK));
+    ASSERT_EQ(-1, access(tdead, F_OK));
+    apply_yaml(&f, "tunnels: []\n");
+    ASSERT_EQ(-1, access(dpol, F_OK));
+    ASSERT_EQ(-1, access(mpol, F_OK));
+    ASSERT_EQ(0, access(tlive, F_OK));
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: the saved configuration lost from /tunnels after a refused apply, or leaking its copy */
 TEST refused_apply_keeps_the_saved_config_for_readers(void)
 {
@@ -4770,6 +5097,10 @@ SUITE(tunrun)
     RUN_TEST(uplink_device_names_the_device_packets_leave_by);
     RUN_TEST(manual_clear_is_refused_and_preserves_memory_file);
     RUN_TEST(manual_d2_clear_is_refused_and_launches_with_host);
+    RUN_TEST(policy_mode_running_clear_queues_seq_and_clears_on_ack);
+    RUN_TEST(policy_mode_clear_starting_returns_state);
+    RUN_TEST(policy_mode_stopped_clear_tombstone_faults_and_legacy_unchanged);
+    RUN_TEST(policy_removal_cleanup_only_for_absent_id);
     RUN_TEST(refused_apply_keeps_the_saved_config_for_readers);
     RUN_TEST(journal_lines_read_as_agreed);
     RUN_TEST(quiet_events_write_no_line);

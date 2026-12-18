@@ -117,7 +117,55 @@ firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);
 
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap);
 size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id);
+
+typedef enum {
+    FIRC_DESYNC_CLEAR_OK = 0,         /* completed: legacy unlink or durable tombstone written; 204 */
+    FIRC_DESYNC_CLEAR_QUEUED,         /* policy Auto child: clear <seq> queued; callback fires later */
+    FIRC_DESYNC_CLEAR_MANUAL,         /* manual tunnel: 409, no command/files */
+    FIRC_DESYNC_CLEAR_BUSY,           /* another policy clear is pending for this tunnel */
+    FIRC_DESYNC_CLEAR_NOENT,          /* not configured / not running */
+    FIRC_DESYNC_CLEAR_STATE,          /* child starting or stopping */
+    FIRC_DESYNC_CLEAR_IO_FAILED,      /* stopped tombstone failed before rename: 500, durabilityUnknown=false */
+    FIRC_DESYNC_CLEAR_DURABILITY_UNKNOWN, /* rename done but dir fsync failed: 503, durabilityUnknown=true */
+    FIRC_DESYNC_CLEAR_SYS,            /* legacy stopped clear: .desync unlink failed */
+    FIRC_DESYNC_CLEAR_ERR             /* legacy clear command could not be sent */
+} firc_desync_clear_rc_t;
+
+typedef struct {
+    firc_desync_clear_rc_t rc;
+    bool durability_unknown;
+    char error[FIRC_POLICY_TEXT_MAX + 1]; /* server error text for policy failures, empty otherwise */
+} firc_desync_clear_result_t;
+
+/*
+ * Starts a desync-memory clear for tunnel id (loop thread).  Legacy Auto keeps
+ * the old immediate semantics (clear command or stopped unlink of .desync);
+ * Manual returns MANUAL; policy-mode Auto queues a sequenced clear for a live
+ * child and calls done later (FIRC_DESYNC_CLEAR_QUEUED), or writes the
+ * canonical TOMBSTONE .policy when stopped (never unlinks .policy/.desync)
+ * and reports OK/IO_FAILED/DURABILITY_UNKNOWN synchronously.  A queued clear
+ * completes through done exactly once unless firc_tunrun_desync_clear_cancel
+ * or firc_tunrun_stop/free happens (stop completes it with durabilityUnknown
+ * true first).  done == NULL still tracks the pending op and updates the slot.
+ */
+firc_desync_clear_result_t firc_tunrun_desync_clear_begin(firc_tunrun_t *t, const char *id,
+                                                          firc_tun_policy_clear_fn done, void *ud);
+/* Cancels a pending policy clear for id without calling its callback. */
+void firc_tunrun_desync_clear_cancel(firc_tunrun_t *t, const char *id);
+/* True when tunnel id has a child launched in policy-mode Auto (live, starting or terminating). */
+bool firc_tunrun_policy_auto_running(const firc_tunrun_t *t, const char *id);
+/* Copies tunnel id's optional policy status (small struct, no full state copies). */
+bool firc_tunrun_policy_status(const firc_tunrun_t *t, const char *id, firc_tun_policy_status_t *out);
+
+/* Legacy/synchronous clear entry point kept for direct callers/tests: OK when the request was
+   queued/accepted (legacy command or stopped unlink/tombstone), INVAL manual, NOENT, STATE,
+   SYS legacy unlink failure, IO policy/tombstone/command failure. */
 firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
+
+/* Test seams: filesystem hooks for the stopped-policy TOMBSTONE writer and clear ack timeout. */
+struct firc_policy_fs;
+void firc_tunrun_set_policy_fs_for_test(firc_tunrun_t *t, const struct firc_policy_fs *fs);
+void firc_tunrun_set_clear_timeout_ms_for_test(firc_tunrun_t *t, uint32_t ms);
 
 /* See firc_tunsup_start_seq, firc_tunsup_started and firc_tunsup_updated. */
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t);

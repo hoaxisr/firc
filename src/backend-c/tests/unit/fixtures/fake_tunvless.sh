@@ -35,10 +35,12 @@ NEXT=0
 desync=
 d2=
 d2_await=
+policy=
 for a in "$@"; do
     [ "$a" = --desync ] && desync=1
     [ "$a" = --desync2-id ] && d2=1
-    [ "$a" = --desync2-await-start ] && d2_await=1
+    [ "$a" = --desync2-await-start ] && { d2=1; d2_await=1; }
+    [ "$a" = --desync-policy ] && policy=1
 done
 start_no=0
 [ -n "${FAKE_STARTS_OUT:-}" ] && start_no=$(( $(wc -l < "$FAKE_STARTS_OUT" 2>/dev/null || echo 0) ))
@@ -119,7 +121,24 @@ answer() {
     first=1
     ib=0
     while IFS= read -r l; do
-        case "$l" in 'epoch '* | clear | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
+        case "$l" in
+        'clear '*)
+            printf '%s\n' "$l" >> "$IN"
+            [ -z "${FAKE_POLICY_CLEAR_DELAY:-}" ] || sleep "$FAKE_POLICY_CLEAR_DELAY"
+            seq=${l#* }
+            case "${FAKE_POLICY_CLEAR_MODE:-ok}" in
+            ok) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":true,"error":"","errorKind":""}\n' "$seq" ;;
+            io_failed) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":false,"error":"%s","errorKind":"io_failed"}\n' "$seq" "${FAKE_POLICY_CLEAR_ERROR:-POLICY_IO_FAILED: simulated io failure (old file is intact)}" ;;
+            durability_unknown) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":false,"error":"%s","errorKind":"durability_unknown"}\n' "$seq" "${FAKE_POLICY_CLEAR_ERROR:-POLICY_IO_DURABILITY_UNKNOWN: simulated dir fsync failure}" ;;
+            other) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":false,"error":"%s","errorKind":"other"}\n' "$seq" "${FAKE_POLICY_CLEAR_ERROR:-POLICY_IO_FAILED: simulated other failure}" ;;
+            nokind) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":false,"error":"%s"}\n' "$seq" "${FAKE_POLICY_CLEAR_ERROR:-POLICY_IO_DURABILITY_UNKNOWN: legacy child without kind}" ;;
+            wrongseq) printf '{"type":"policy_op","op":"clear","seq":%s,"ok":true,"error":""}\n' "$((seq + 1))" ;;
+            silent | noack) ;;
+            exit) exit 1 ;;
+            esac
+            continue ;;
+        'epoch '* | clear | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;;
+        esac
         case "$l" in
         'svc '*)
             printf '%s\n' "$l" >> "$IN"
@@ -236,6 +255,13 @@ desync)
         prev=$a
     done
     printf '{"type":"ready","dev":"%s","tcpPort":%s}\n' "$3" "${FAKE_TCPPORT:-$port}"
+    if [ -n "$policy" ]; then
+        if [ -n "${FAKE_POLICY_EVENTS:-}" ]; then
+            printf '%s\n' "$FAKE_POLICY_EVENTS"
+        else
+            printf '{"type":"policy","state":"%s","path":"%s","durableGen":%s,"lastSaveError":"%s"}\n' "${FAKE_POLICY_STATE:-active}" "${FAKE_POLICY_PATH:-d.policy}" "${FAKE_POLICY_GEN:-1}" "${FAKE_POLICY_SAVE_ERROR:-}"
+        fi
+    fi
     [ -z "${FAKE_EVENTS:-}" ] || printf '%s\n' "$FAKE_EVENTS"
     answer ;;
 desyncsave)

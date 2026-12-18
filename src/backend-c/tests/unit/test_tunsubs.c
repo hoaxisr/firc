@@ -1016,6 +1016,69 @@ TEST sweep_removes_tmp_of_dead_pid(void)
     PASS();
 }
 
+TEST sweep_keeps_policy_files_of_configured_tunnels_in_any_mode(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "1")
+                          "  - id: m\n    device: tunvless2\n    enable: false\n    desync: true\n"
+                          "    strategyMode: manual\n    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n"
+                          "  - id: off\n    device: tunvless3\n    enable: false\n    desync: true\n"));
+    char dpol[192], mpol[192], offpol[192], gone[192], bak[192], live[217], bad[217], lead[192];
+    snprintf(dpol, sizeof dpol, "%s/d.policy", f.cache);
+    snprintf(mpol, sizeof mpol, "%s/m.policy", f.cache);
+    snprintf(offpol, sizeof offpol, "%s/off.policy", f.cache);
+    snprintf(gone, sizeof gone, "%s/gone.policy", f.cache);
+    snprintf(bak, sizeof bak, "%s/d.policy.bak", f.cache);
+    snprintf(live, sizeof live, "%s/d.policy.tmp.%ld.77", f.cache, (long)getpid());
+    snprintf(bad, sizeof bad, "%s/x.policy.tmp.notapid.1", f.cache);
+    snprintf(lead, sizeof lead, "%s/.policy.tmp.0.1", f.cache);
+    ASSERT(write_padded(dpol, 23));
+    ASSERT(write_padded(mpol, 23));
+    ASSERT(write_padded(offpol, 23));
+    ASSERT(write_padded(gone, 23));
+    ASSERT(write_padded(bak, 23));
+    ASSERT(write_padded(live, 23));
+    ASSERT(write_padded(bad, 23));
+    ASSERT(write_padded(lead, 23));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    /* .policy belongs to the id in any mode/disabled state: never removed by mode switch or disable */
+    ASSERT_EQ(0, access(dpol, F_OK));
+    ASSERT_EQ(0, access(mpol, F_OK));
+    ASSERT_EQ(0, access(offpol, F_OK));
+    ASSERT_EQ(0, access(bak, F_OK));
+    /* orphan id and stale/malformed temps are swept; a live pid's temp stays */
+    ASSERT_EQ(-1, access(gone, F_OK));
+    ASSERT_EQ(-1, access(bad, F_OK));
+    ASSERT_EQ(-1, access(lead, F_OK));
+    ASSERT_EQ(0, access(live, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST sweep_removes_orphan_and_dead_tmp_policy_files(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, DESYNC_TUN("d", "1")));
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (child == 0) {
+        _exit(0);
+    }
+    ASSERT_EQ(child, waitpid(child, NULL, 0));
+    char gone[192], dead[217];
+    snprintf(gone, sizeof gone, "%s/gone.policy", f.cache);
+    snprintf(dead, sizeof dead, "%s/d.policy.tmp.%ld.9", f.cache, (long)child);
+    ASSERT(write_padded(gone, 23));
+    ASSERT(write_padded(dead, 23));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(-1, access(gone, F_OK));
+    ASSERT_EQ(-1, access(dead, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
 TEST the_sweep_keeps_subscription_caches_beside_desync_files(void)
 {
     static fx_t f;
@@ -1707,6 +1770,8 @@ SUITE(tunsubs)
     RUN_TEST(sweep_removes_tmp_of_a_group_or_wrapped_pid);
     RUN_TEST(sweep_keeps_tmp_of_live_pid);
     RUN_TEST(sweep_removes_tmp_of_dead_pid);
+    RUN_TEST(sweep_keeps_policy_files_of_configured_tunnels_in_any_mode);
+    RUN_TEST(sweep_removes_orphan_and_dead_tmp_policy_files);
     RUN_TEST(the_sweep_keeps_subscription_caches_beside_desync_files);
     RUN_TEST(one_mark_fetches_once_for_two_tunnels);
     RUN_TEST(a_disabled_tunnel_keeps_its_body_unfetched_for_display);
