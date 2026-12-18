@@ -26,11 +26,11 @@
   } from "./groups.svelte";
 
   import { GroupsCollapse, GroupsExpand } from "../../components/ui/icons";
+  import { answerMode } from "../../data/iface-choices";
   import { dnd_state, droppable } from "../../lib/dnd";
   import { type Group, type Rule } from "../../types";
   import { toast } from "../../utils/events";
   import { groupsFromFile, oldListsOf, type OldLists } from "./groups-data";
-  import { isHostsGroup } from "./iface-list";
   import {
     boxOf,
     edgeScroll,
@@ -624,9 +624,9 @@
 <ImportRulesDialog
   open={importRulesModal.open}
   group_index={importRulesModal.groupIndex}
-  hosts={importRulesModal.groupIndex !== null &&
-    Boolean(store.data[importRulesModal.groupIndex]) &&
-    isHostsGroup(store.data[importRulesModal.groupIndex])}
+  mode={importRulesModal.groupIndex !== null && store.data[importRulesModal.groupIndex]
+    ? answerMode(store.data[importRulesModal.groupIndex])
+    : "none"}
   on:close={closeImportRulesModal}
   on:import={handleImportRules}
 />

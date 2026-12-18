@@ -814,24 +814,24 @@ static void on_list_auto_update_timer(firc_loop_t *loop, void *ud)
 }
 
 static firc_dns_verdict_t on_response(firc_dns_msg_t *msg, const firc_ip_t *client,
-                                      const char *network, firc_dns_resolver_t resolver, void *ud)
+                                      const char *network, firc_dns_resolver_t resolver, bool answered, void *ud)
 {
     (void)network;
     struct daemon *d = ud;
     bool pool_changed = false;
     firc_dns_verdict_t v = firc_dns_pipeline_handle_message_from(d->pipeline, msg, now_unix(), client,
-                                                                 resolver, &pool_changed);
+                                                                 resolver, answered, &pool_changed);
     if (pool_changed) { firc_app_pool_changed(d->app); }
     return v;
 }
 
 static firc_dns_verdict_t on_cross(firc_dns_msg_t *a_msg, const firc_dns_msg_t *aaaa_msg, const firc_ip_t *client,
-                                   firc_dns_resolver_t resolver, void *ud)
+                                   firc_dns_resolver_t resolver, bool answered, void *ud)
 {
     struct daemon *d = ud;
     bool pool_changed = false;
     firc_dns_verdict_t v = firc_dns_pipeline_cross_answer(d->pipeline, a_msg, aaaa_msg, now_unix(), client, resolver,
-                                                          &pool_changed);
+                                                          answered, &pool_changed);
     if (pool_changed) { firc_app_pool_changed(d->app); }
     return v;
 }

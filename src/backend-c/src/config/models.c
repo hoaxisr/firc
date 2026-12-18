@@ -8,6 +8,7 @@
 #include "firc/hostsval.h"
 #include "firc/ifacename.h"
 #include "firc/ipset_to_link.h"
+#include "firc/resolver_addr.h"
 #include "firc/utf8.h"
 
 firc_err_t firc_strset(char **dst, const char *src)
@@ -914,6 +915,22 @@ bool firc_group_is_hosts(const firc_group_t *g)
     return g->n_iface_rest == 0 && g->iface != NULL && strcmp(g->iface, FIRC_IFACE_HOSTS) == 0;
 }
 
+bool firc_group_is_blackhole(const firc_group_t *g)
+{
+    return g->n_iface_rest == 0 && g->iface != NULL && strcmp(g->iface, FIRC_IPSET_TO_LINK_BLACKHOLE) == 0;
+}
+
+bool firc_rule_answer_is_sink(const char *answer)
+{
+    firc_hosts_value_t v;
+    if (!firc_hosts_value_parse(answer, &v, NULL) || v.kind == FIRC_HOSTS_CNAME) { return false; }
+    firc_ip_t ip;
+    memset(&ip, 0, sizeof(ip));
+    ip.len = v.kind == FIRC_HOSTS_V4 ? 4 : 16;
+    memcpy(ip.b, v.addr, ip.len);
+    return firc_resolver_ip_is_sink(&ip);
+}
+
 bool firc_group_no_kernel(const firc_group_t *g)
 {
     return firc_group_is_dns(g) || firc_group_is_hosts(g);
@@ -944,7 +961,18 @@ const char *firc_group_hosts_check(const firc_group_t *g, const char **field, si
         *rule_idx = i;
         *field = "answer";
         if (!hosts) {
-            if (has_answer) { return "answer is only for a rule of a hosts group"; }
+            if (!has_answer) { continue; }
+            if (firc_group_is_block(g) || firc_group_is_dns(g) || firc_group_is_blackhole(g)) {
+                return "answer is not for a rule of a group whose interface is block, dns or blackhole";
+            }
+            if (rule_is_subnet(r)) {
+                *field = "type";
+                return "a subnet rule has no answer";
+            }
+            firc_hosts_value_t rv;
+            const char *rwhy = NULL;
+            if (!firc_hosts_value_parse(r->answer, &rv, &rwhy)) { return rwhy; }
+            if (firc_rule_answer_is_sink(r->answer)) { return "a sink address cannot be the answer of a routing group"; }
             continue;
         }
         if (rule_is_subnet(r)) {

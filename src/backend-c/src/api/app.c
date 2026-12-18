@@ -1117,7 +1117,7 @@ static void end_sync_in_flight(firc_app_t *app, firc_group_t *g, const char *why
 
 static bool cf_eligible(const firc_app_t *app, const firc_ruleset_t *rs) {
     const firc_group_t *g = firc_ruleset_group(rs);
-    return g->cloudflare && !firc_group_is_block(g) && !firc_group_no_kernel(g) && firc_ruleset_routed(rs) &&
+    return g->cloudflare && !firc_group_without_pool(g) && firc_ruleset_routed(rs) &&
            !ktcp_redirected(app, group_tunnel(app, rs)) && !group_on_desync(app, rs);
 }
 
@@ -1256,7 +1256,7 @@ static bool via_still_routed(firc_app_t *app, firc_id_t id, uint32_t mark) {
     bool blocked = false;
     (void)firc_ruleset_active(rs, &blocked);
     return g->enable && firc_ruleset_runtime_enabled(rs) && firc_ruleset_routed(rs) && !blocked &&
-           !firc_group_is_block(g) && !firc_group_is_dns(g) && !firc_iface_is_sink(firc_ruleset_active_iface(rs)) &&
+           !firc_group_is_block(g) && !firc_iface_is_sink(firc_ruleset_active_iface(rs)) &&
            (mark == 0 || group_mark(rs) == mark);
 }
 
@@ -4692,7 +4692,7 @@ static int64_t autolist_now(const firc_app_t *app) { return app->wall_s(); }
 static bool autolist_eligible(void *ud, const firc_ip_t *client) {
     firc_app_t *app = ud;
     const firc_group_snapshot_t *g = autolist_target(app);
-    if (g == NULL || g->block >= 0 || g->dns_only || g->hosts != NULL) { return false; }
+    if (g == NULL || g->block >= 0 || g->dns_only || g->hosts_group) { return false; }
     if (g->devices == NULL) { return true; }
     return firc_devsel_allows(g->devices, client, app->tap_policy, app->tap_device, app->tap_resolver_ud);
 }
@@ -5013,7 +5013,7 @@ static bool autolist_counts(const firc_app_t *app, const firc_ip_t *client, cons
     const firc_ruleset_snapshot_t *snap = firc_dns_pipeline_snapshot(app->pipeline);
     const firc_group_snapshot_t *owner = firc_ruleset_snapshot_owner(snap, name, client, app->tap_policy,
                                                                      app->tap_device, app->tap_resolver_ud, NULL);
-    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts != NULL) { return false; }
+    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts_group) { return false; }
     firc_id_format(owner->id, group);
     return true;
 }
@@ -5618,7 +5618,7 @@ firc_err_t firc_app_autolist_apply(firc_app_t *app) {
 }
 
 static bool autolist_admits_all(const firc_app_t *app, const firc_group_snapshot_t *g, const firc_autolist_addr_t *a) {
-    if (g->block >= 0 || g->dns_only || g->hosts != NULL) { return false; }
+    if (g->block >= 0 || g->dns_only || g->hosts_group) { return false; }
     for (uint8_t i = 0; g->devices != NULL && i < a->n_clients; i++) {
         if (!firc_devsel_allows(g->devices, &a->clients[i], app->tap_policy, app->tap_device, app->tap_resolver_ud)) {
             return false;

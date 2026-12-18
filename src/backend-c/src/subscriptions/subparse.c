@@ -13,6 +13,7 @@
 #include <pcre2.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static int parse_dec(const char *s, size_t len)
 {
@@ -459,6 +460,17 @@ firc_err_t firc_sub_sink_take(firc_sub_sink_t *s, char *piece, const char *type,
     return sink_take(s, piece, type, proto, ports, NULL, took);
 }
 
+static bool hosts_line_skips(const char *name)
+{
+    static const char *const skipped[] = {"localhost",    "localhost.localdomain", "broadcasthost",   "local",
+                                          "ip6-localhost", "ip6-loopback",         "ip6-localnet",    "ip6-mcastprefix",
+                                          "ip6-allnodes",  "ip6-allrouters",       "ip6-allhosts"};
+    for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); i++) {
+        if (strcasecmp(name, skipped[i]) == 0) { return true; }
+    }
+    return false;
+}
+
 static firc_err_t hosts_line(firc_sub_sink_t *sink, char *raw, bool *hosts, bool *took)
 {
     *hosts = false;
@@ -480,6 +492,7 @@ static firc_err_t hosts_line(firc_sub_sink_t *sink, char *raw, bool *hosts, bool
     bool bad = false;
     char *save = NULL;
     for (char *name = strtok_r(rest, " \t", &save); name != NULL; name = strtok_r(NULL, " \t", &save)) {
+        if (hosts_line_skips(name)) { continue; }
         bool one = false;
         firc_err_t err = sink_take(sink, name, FIRC_RULE_DOMAIN, NULL, NULL, answer, &one);
         if (err != FIRC_OK) { return err; }

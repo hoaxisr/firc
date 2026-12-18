@@ -8,6 +8,7 @@
   import { ifaceTitle, isSynthetic } from "../../data/iface-choices";
   import { toast } from "../../utils/events";
   import { fetcher } from "../../utils/fetcher";
+  import { isHostsGroup } from "../groups/iface-list";
   import { hasGroupNamed } from "./settings";
 
   type Props = {
@@ -56,7 +57,10 @@
 
   const offered = $derived(
     groups.filter(
-      (g) => g.interface !== "block" && g.interface !== "dns" && g.interface !== "hosts",
+      (g) =>
+        g.interface !== "block" &&
+        g.interface !== "dns" &&
+        !isHostsGroup({ interface: g.interface ?? "" }),
     ),
   );
   const current = $derived(groups.find((g) => g.id === value));

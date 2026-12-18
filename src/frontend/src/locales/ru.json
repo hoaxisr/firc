@@ -1242,5 +1242,12 @@
   "no answer": "нет ответа",
   "without an answer: {n}": "без ответа: {n}",
   "Rules without an answer, unused here": "Правила без ответа, здесь не работают",
-  "Lines like 192.168.1.10 nas.lan, one per line": "Строки вида 192.168.1.10 nas.lan, по одной на строку"
+  "Lines like 192.168.1.10 nas.lan, one per line": "Строки вида 192.168.1.10 nas.lan, по одной на строку",
+  "address or name; traffic goes through the group's interface": "адрес или имя; трафик пойдёт через интерфейс группы",
+  "not a domain name": "не доменное имя",
+  "does not fit the chosen type": "не подходит к выбранному типу",
+  "needs an address, then names": "нужны адрес и имена после него",
+  "not a domain name, address or pattern": "не домен, не адрес и не шаблон",
+  "a sink address cannot be the answer of a routing group": "адрес-заглушка не может быть ответом группы с маршрутом",
+  "not an address or a name": "не адрес и не имя"
 }

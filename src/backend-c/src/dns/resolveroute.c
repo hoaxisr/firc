@@ -422,13 +422,15 @@ bool firc_resolve_router_group_route(const firc_resolve_router_t *r, firc_id_t i
     return true;
 }
 
-static void hosts_chain(firc_dns_pipeline_t *pl, const firc_group_snapshot_t *g, const char *qname,
+static void hosts_chain(firc_dns_pipeline_t *pl, const firc_group_snapshot_t *owner, const char *qname,
                         const firc_ip_t *client, firc_hosts_reply_t *h)
 {
+    h->routed = !owner->hosts_group;
+    const firc_group_snapshot_t *g = owner;
     const char *name = qname;
     for (;;) {
         firc_hosts_answer_t a;
-        if (!firc_hosts_table_lookup(g->hosts, name, &a)) {
+        if (!firc_hosts_table_lookup(g->answers, name, &a)) {
             if (h->n_cname == 0) {
                 h->servfail = true;
             } else {
@@ -447,25 +449,39 @@ static void hosts_chain(firc_dns_pipeline_t *pl, const firc_group_snapshot_t *g,
         memcpy(h->cname[h->n_cname], a.cname, sizeof(h->cname[0]));
         name = h->cname[h->n_cname++];
         g = firc_dns_pipeline_owner_of(pl, name, client);
-        if (g == NULL) {
+        if (g == NULL || (!h->routed && !g->hosts_group)) {
             h->upstream = true;
             return;
         }
     }
 }
 
+static bool hosts_claim_for(const firc_group_snapshot_t *owner, const char *qname)
+{
+    firc_hosts_answer_t a;
+    return owner->hosts_group || firc_hosts_table_lookup(owner->answers, qname, &a);
+}
+
 static bool claim_hosts(firc_resolve_router_t *r, const firc_group_snapshot_t *owner, const firc_dns_msg_t *query,
                         const firc_ip_t *client, firc_dnsproxy_route_t *out)
 {
     char qname[FIRC_DNS_MAX_NAME * 4 + 2];
-    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { return false; }
+    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname)) || !hosts_claim_for(owner, qname)) { return false; }
     firc_hosts_reply_t *h = calloc(1, sizeof(*h));
-    if (h == NULL) { return false; }
-    hosts_chain(r->pipeline, owner, qname, client, h);
     memset(out, 0, sizeof(*out));
     out->owner = owner->id;
     out->group_id = owner->id;
+    if (h == NULL) {
+        out->servfail = true;
+        return true;
+    }
+    hosts_chain(r->pipeline, owner, qname, client, h);
     out->hosts = h;
+    const firc_resolve_route_t *rt = firc_resolve_table_find(&r->table, owner->id);
+    if (h->routed && firc_resolve_route_usable(rt)) {
+        snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name);
+        route_servers_out(rt, out);
+    }
     return true;
 }
 
@@ -475,11 +491,14 @@ bool firc_resolve_router_decide(void *ud, const firc_dns_msg_t *query, const fir
     firc_resolve_router_t *r = ud;
     out->blocked = false;
     out->hosts = NULL;
+    out->servfail = false;
     if (r == NULL || r->pipeline == NULL) { return false; }
-    const firc_group_snapshot_t *owner = firc_dns_pipeline_owner(r->pipeline, query, client);
+    char qname[FIRC_DNS_MAX_NAME * 4 + 2];
+    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { return false; }
+    const firc_group_snapshot_t *owner = firc_dns_pipeline_owner_of(r->pipeline, qname, client);
     if (owner == NULL) { return false; }
     out->owner = owner->id;
-    if (owner->hosts != NULL && firc_dns_blockable(query)) { return claim_hosts(r, owner, query, client, out); }
+    if (firc_dns_blockable(query) && claim_hosts(r, owner, query, client, out)) { return true; }
     if (owner->block >= 0 && firc_dns_blockable(query)) {
         memset(out, 0, sizeof(*out));
         out->owner = owner->id;

@@ -20,11 +20,12 @@ typedef struct {
 } rig_t;
 
 static firc_dns_verdict_t pass_hook(firc_dns_msg_t *msg, const firc_ip_t *client,
-                                    const char *network, firc_dns_resolver_t resolver, void *ud) {
+                                    const char *network, firc_dns_resolver_t resolver, bool answered, void *ud) {
     (void)msg;
     (void)client;
     (void)network;
     (void)resolver;
+    (void)answered;
     (void)ud;
     return FIRC_DNS_PASS;
 }

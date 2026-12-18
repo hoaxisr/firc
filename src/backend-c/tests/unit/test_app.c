@@ -2765,12 +2765,12 @@ typedef struct {
 } app_dns_t;
 
 static firc_dns_verdict_t app_on_response(firc_dns_msg_t *msg, const firc_ip_t *client, const char *network,
-                                          firc_dns_resolver_t resolver, void *ud) {
+                                          firc_dns_resolver_t resolver, bool answered, void *ud) {
     (void)network;
     app_dns_t *d = ud;
     bool changed = false;
     firc_dns_verdict_t v =
-        firc_dns_pipeline_handle_message_from(d->pipeline, msg, (int64_t)time(NULL), client, resolver, &changed);
+        firc_dns_pipeline_handle_message_from(d->pipeline, msg, (int64_t)time(NULL), client, resolver, answered, &changed);
     if (changed) { firc_app_pool_changed(d->app); }
     return v;
 }

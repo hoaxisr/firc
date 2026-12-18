@@ -246,16 +246,31 @@ TEST the_same_text_under_two_types_stays_in_two_groups(void)
 
 TEST a_namespace_probing_past_a_neighbour_does_not_join_the_domain_group(void)
 {
-    const char *rows[] = {"domain", "h36.lan", "10.0.0.1", "domain", "f51.lan", "10.0.0.3",
-                          "namespace", "h36.lan", "10.0.0.2"};
-    firc_hosts_table_t *t = tbl(rows, 3);
-    firc_hosts_answer_t a;
-    ASSERT(firc_hosts_table_lookup(t, "h36.lan", &a));
-    ASSERT_EQ(1, a.n4);
-    ASSERT_EQ(1, a.v4[0][3]);
-    ASSERT(firc_hosts_table_lookup(t, "x.h36.lan", &a));
-    ASSERT_EQ(1, a.n4);
-    ASSERT_EQ(2, a.v4[0][3]);
+    enum { N = 300 };
+    firc_hosts_table_t *t = firc_hosts_table_new();
+    char name[32], dom[32], ns[32];
+    for (int i = 0; i < N; i++) {
+        snprintf(name, sizeof(name), "h%d.lan", i);
+        snprintf(dom, sizeof(dom), "10.1.%d.%d", i / 256, i % 256);
+        snprintf(ns, sizeof(ns), "10.2.%d.%d", i / 256, i % 256);
+        ASSERT_EQ(FIRC_OK, firc_hosts_table_add(t, "domain", name, dom, false));
+        ASSERT_EQ(FIRC_OK, firc_hosts_table_add(t, "namespace", name, ns, false));
+    }
+    for (int i = 0; i < N; i++) {
+        firc_hosts_answer_t a;
+        snprintf(name, sizeof(name), "h%d.lan", i);
+        ASSERT(firc_hosts_table_lookup(t, name, &a));
+        ASSERT_EQ(1, a.n4);
+        ASSERT_EQ(1, a.v4[0][1]);
+        ASSERT_EQ(i / 256, a.v4[0][2]);
+        ASSERT_EQ(i % 256, a.v4[0][3]);
+        snprintf(name, sizeof(name), "x.h%d.lan", i);
+        ASSERT(firc_hosts_table_lookup(t, name, &a));
+        ASSERT_EQ(1, a.n4);
+        ASSERT_EQ(2, a.v4[0][1]);
+        ASSERT_EQ(i / 256, a.v4[0][2]);
+        ASSERT_EQ(i % 256, a.v4[0][3]);
+    }
     firc_hosts_table_free(t);
     PASS();
 }

@@ -23,6 +23,7 @@ typedef struct firc_hosts_reply {
     char cname[FIRC_HOSTS_CHAIN][FIRC_DNS_MAX_NAME + 1];
     bool upstream;
     bool servfail;
+    bool routed;
     firc_hosts_answer_t final;
 } firc_hosts_reply_t;
 

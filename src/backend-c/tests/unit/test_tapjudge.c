@@ -225,12 +225,30 @@ TEST a_flow_to_a_hosts_address_is_no_bypass(void) {
     firc_tap_find_t f;
     ASSERT(firc_tap_judge_addr(&r.ctx, &client, &real, &f));
     ASSERT(firc_tap_judge_sni(&r.ctx, &client, &real, "video.example.com", &f));
-    r.ctx.snap->groups[0]->hosts = firc_hosts_table_new();
-    ASSERT(r.ctx.snap->groups[0]->hosts != NULL);
+    r.ctx.snap->groups[0]->hosts_group = true;
     ASSERT_FALSE(firc_tap_judge_addr(&r.ctx, &client, &real, &f));
     ASSERT_EQ(NULL, f.group);
     ASSERT_FALSE(firc_tap_judge_sni(&r.ctx, &client, &real, "video.example.com", &f));
     ASSERT_EQ(NULL, f.group);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_routing_group_with_answers_is_still_judged(void) {
+    static const gspec_t PINNED[] = {{1, "pinned", "example.com", NULL}};
+    rig_t r;
+    ASSERT(rig_up(&r, PINNED, 1));
+    firc_hosts_table_t *t = firc_hosts_table_new();
+    ASSERT(t != NULL);
+    ASSERT_EQ(FIRC_OK, firc_hosts_table_add(t, "namespace", "example.com", "10.8.0.5", false));
+    r.ctx.snap->groups[0]->answers = t;
+    firc_ip_t real = v4(104, 21, 0, 5), client = v4(192, 168, 1, 42);
+    firc_recall_real(r.recall, &real, "video.example.com", "01000000", 100);
+    firc_tap_find_t f;
+    ASSERT(firc_tap_judge_addr(&r.ctx, &client, &real, &f));
+    ASSERT_EQ(r.ctx.snap->groups[0], f.group);
+    ASSERT(firc_tap_judge_sni(&r.ctx, &client, &real, "video.example.com", &f));
+    ASSERT_EQ(r.ctx.snap->groups[0], f.group);
     rig_down(&r);
     PASS();
 }
@@ -313,6 +331,7 @@ int main(int argc, char **argv) {
     RUN_TEST(an_sni_no_group_matches_is_not);
     RUN_TEST(a_flow_to_a_dns_groups_name_is_no_bypass);
     RUN_TEST(a_flow_to_a_hosts_address_is_no_bypass);
+    RUN_TEST(a_routing_group_with_answers_is_still_judged);
     RUN_TEST(a_policy_in_the_selector_is_resolved_by_the_callers_resolver);
     RUN_TEST(nothing_is_judged_without_a_snapshot);
     GREATEST_MAIN_END();

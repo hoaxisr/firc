@@ -1702,7 +1702,7 @@ definitions:
     description: 'A rule the daemon can actually route with. `type` is one of domain, namespace, wildcard, regex, subnet, subnet6; `rule` must be usable for that type -- a prefix for subnet/subnet6, a regex that compiles, never empty. Anything else is 400: a rule that matches nothing would otherwise be stored, listed and shown enabled while doing nothing.'
     properties:
       answer:
-        description: 'What the proxy answers for the rule''s names in a group whose interface is hosts: an IPv4 address, an IPv6 address, or a name (a CNAME target, folded like a domain rule, a trailing dot dropped). No spaces. Required on every rule of a hosts group and refused on any other group: a 400 with field `rules[N].answer`, N the rule''s index in the group. Absent or empty means none; anything but a string is a 400.'
+        description: 'What the proxy answers for the rule''s names in a group whose interface is hosts: an IPv4 address, an IPv6 address, or a name (a CNAME target, folded like a domain rule, a trailing dot dropped). No spaces. Required on every rule of a hosts group. In a routing group (an interface or an interface list) it is optional and carries the same values, but never a sink address (0.0.0.0, ::, 127.0.0.0/8, ::1, their v4-mapped forms), never on a subnet rule (field `rules[N].type`) and never in a group whose interface is block, dns or blackhole: a 400 with field `rules[N].answer`, N the rule''s index in the group. Absent or empty means none; anything but a string is a 400.'
         example: 192.168.1.10
         type: string
       autolist:
@@ -3161,7 +3161,7 @@ paths:
         "400":
           description: Bad Request
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.GroupErrorRes'
         "404":
           description: Not Found
           schema:
@@ -3315,7 +3315,7 @@ paths:
         "400":
           description: Bad Request
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.GroupErrorRes'
         "404":
           description: Not Found
           schema:
@@ -3390,7 +3390,7 @@ paths:
           schema:
             $ref: '#/definitions/types.SubPreviewRes'
         "400":
-          description: 'Bad Request -- no `url`, `invalid group id`, or a group whose interface is block or dns'
+          description: 'Bad Request -- no `url`, `invalid group id`, or a `group` whose interface is block, dns or hosts (it downloads no list through itself); `hosts=true` only changes the count in the answer and never refuses'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "404":

@@ -1,6 +1,6 @@
 import type { DnsResolverSource } from "../../data/events.svelte";
 
-import { answersItself, BLOCK, DNS, HOSTS } from "../../data/iface-choices";
+import { answersItself, BLOCK, DNS } from "../../data/iface-choices";
 import {
   DEFAULT_RESOLVE,
   type BlockAnswer,
@@ -10,7 +10,7 @@ import {
 } from "../../types";
 import type { ResolverListProblem } from "../../utils/resolver-validators";
 import { failureNote, resolverNote } from "../logs/journal";
-import { ifaceList } from "./iface-list";
+import { ifaceList, isHostsGroup } from "./iface-list";
 import { clockMinutes } from "./live-state";
 
 export type DnsMode = "auto" | "own" | "off";
@@ -140,7 +140,7 @@ export function resolverTag(
   if (group?.interface === BLOCK) {
     return t("DNS: blocking · {code}").replace("{code}", blockCode(group.block));
   }
-  if (group?.interface === HOSTS) return t("DNS: own answers");
+  if (group && isHostsGroup(group)) return t("DNS: own answers");
   if (pending && group?.resolve && !ifaceList(group).some(answersItself)) {
     const mode = modeOf(group.resolve);
     if (mode === "off") return t("DNS: not through the tunnel");

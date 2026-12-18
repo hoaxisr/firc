@@ -177,6 +177,10 @@ test.describe("A hosts group", () => {
     await expect(rows.filter({ hasText: "files.lan" })).toContainText("→ 192.168.1.10");
     await expect(rows.filter({ hasText: "bad..lan" })).toHaveClass(/invalid/);
     await expect(rows.filter({ hasText: "10.0.0.1" })).toHaveClass(/invalid/);
+    await expect(rows.filter({ hasText: "bad..lan" })).toContainText("not a domain name");
+    await expect(rows.filter({ hasText: "10.0.0.1" })).toContainText(
+      "needs an address, then names",
+    );
     await dialog.getByRole("button", { name: "Import", exact: true }).click();
     await expect(dialog).toBeHidden();
     await groupsPage.save();
@@ -189,7 +193,144 @@ test.describe("A hosts group", () => {
     ]);
   });
 
-  test("a list row shows its answer only in a hosts group", async ({ page }) => {
+  test("a WireGuard group rule nas.home -> 10.8.0.5 is saved and reloaded", async ({ page }) => {
+    const { daemon, groupsPage } = await setup(page, [
+      group("0a000001", "Home VPN", { interface: "nwg0" }),
+    ]);
+    await groupsPage.expandGroup(0);
+    await groupsPage.addRuleToGroup(0);
+    await rule(page).locator(".pattern-input").fill("nas.home");
+    await groupsPage.setRuleType(0, 0, "Domain");
+    const answerInput = rule(page).locator(".answer-input");
+    await expect(answerInput).not.toHaveClass(/invalid/);
+    await answerInput.fill("127.0.0.1");
+    await expect(answerInput).toHaveClass(/invalid/);
+    await expect(rule(page).locator(".answer-error")).toHaveText(
+      "a sink address cannot be the answer of a routing group",
+    );
+    await rule(page).locator(".pattern-input").focus();
+    await expect(rule(page).locator(".answer-error")).toBeVisible();
+    await answerInput.fill("a b");
+    await expect(rule(page).locator(".answer-error")).toHaveText("not an address or a name");
+    await expect(page.getByText("Invalid rules: 1")).toBeVisible();
+    await answerInput.fill("10.8.0.5");
+    await expect(answerInput).not.toHaveClass(/invalid/);
+    await expect(rule(page).locator(".answer-error")).toHaveCount(0);
+    await expect(rule(page).locator(".answer-hint")).toHaveText(
+      "address or name; traffic goes through the group's interface",
+    );
+    await expect(rule(page).locator(".answer-hint")).toBeVisible();
+    await rule(page).locator(".pattern-input").focus();
+    await expect(rule(page).locator(".answer-hint")).toBeHidden();
+    await groupsPage.save();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    expect(daemon.puts[0].groups[0].rules).toEqual([
+      expect.objectContaining({ rule: "nas.home", type: "domain", answer: "10.8.0.5" }),
+    ]);
+
+    await page.reload();
+    await expect(page.locator(".group")).toHaveCount(1);
+    await groupsPage.expandGroup(0);
+    await expect(rule(page).locator(".pattern-input")).toHaveValue("nas.home");
+    await expect(rule(page).locator(".answer-input")).toHaveValue("10.8.0.5");
+    await groupsPage.setRuleType(0, 0, "IPv4 subnet");
+    await expect(rule(page).locator(".answer-input")).toHaveCount(0);
+  });
+
+  test("a block group's rule has no answer input", async ({ page }) => {
+    const { groupsPage } = await setup(page, [
+      group("0a000001", "Ads", {
+        interface: "block",
+        block: "nxdomain",
+        rules: [{ id: "0b000001", enable: true, rule: "ads.example", type: "domain" }],
+      }),
+    ]);
+    await groupsPage.expandGroup(0);
+    await expect(rule(page).locator(".pattern-input")).toHaveValue("ads.example");
+    await expect(rule(page).locator(".answer-input")).toHaveCount(0);
+  });
+
+  test("a hosts group list row offers no subnet type", async ({ page }) => {
+    await page.route(/\/lists\/[0-9a-f]{8}\/rules(\?.*)?$/, (route) =>
+      route.fulfill({
+        json: {
+          total: 1,
+          matched: 1,
+          offset: 0,
+          rules: [
+            { id: "0d000009", enable: true, rule: "nas.lan", type: "domain", answer: "10.0.0.2" },
+          ],
+        },
+      }),
+    );
+    await setup(page, [
+      group("0a000001", "Home", {
+        lists: [
+          {
+            id: "0c000001",
+            url: "https://example.com/hosts",
+            interval: 86400,
+            rulesTotal: 1,
+            sync: { state: "idle", error: "", lastCheck: 1790000000, cachedAt: 0 },
+          },
+        ],
+      }),
+    ]);
+    for (const trigger of await page.locator("[data-collapsible-trigger]").all()) {
+      if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
+    }
+    await page.locator(".list-rule .list-rule-type [data-select-trigger]").click();
+    await expect(page.getByRole("option", { name: "Domain", exact: true })).toBeVisible();
+    await expect(page.getByRole("option", { name: "IPv4 subnet" })).toHaveCount(0);
+    await expect(page.getByRole("option", { name: "IPv6 subnet" })).toHaveCount(0);
+  });
+
+  test("a routing group's list row shows a real answer", async ({ page }) => {
+    await page.route(/\/lists\/[0-9a-f]{8}\/rules(\?.*)?$/, (route) =>
+      route.fulfill({
+        json: {
+          total: 2,
+          matched: 2,
+          offset: 0,
+          rules: [
+            { id: "0d000011", enable: true, rule: "git.home", type: "domain", answer: "10.8.0.7" },
+            {
+              id: "0d000012",
+              enable: true,
+              rule: "ads.home",
+              type: "domain",
+              answer: "::ffff:127.0.0.1",
+            },
+          ],
+        },
+      }),
+    );
+    await setup(page, [
+      group("0a000003", "Home VPN", {
+        interface: "nwg0",
+        lists: [
+          {
+            id: "0c000003",
+            url: "https://example.com/0c000003",
+            interval: 86400,
+            rulesTotal: 2,
+            sync: { state: "idle", error: "", lastCheck: 1790000000, cachedAt: 0 },
+          },
+        ],
+      }),
+    ]);
+    for (const trigger of await page.locator("[data-collapsible-trigger]").all()) {
+      if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
+    }
+    const rows = page.locator(".list-rule");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0).locator(".list-rule-answer")).toHaveText("→ 10.8.0.7");
+    await expect(rows.nth(1).locator(".list-rule-answer")).toHaveCount(0);
+  });
+
+  test("a list row shows its answer in a hosts group, a sink one not in a routing or block group", async ({
+    page,
+  }) => {
     await page.route(/\/lists\/[0-9a-f]{8}\/rules(\?.*)?$/, (route) =>
       route.fulfill({
         json: {
@@ -222,16 +363,20 @@ test.describe("A hosts group", () => {
         lists: [list("0c000001")],
       }),
       group("0a000002", "Home", { lists: [list("0c000002")] }),
+      group("0a000003", "Home VPN", { interface: "nwg0", lists: [list("0c000003")] }),
     ]);
     for (const trigger of await page.locator("[data-collapsible-trigger]").all()) {
       if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
     }
     const rows = page.locator(".list-rule");
-    await expect(rows).toHaveCount(2);
+    await expect(rows).toHaveCount(3);
     await expect(page.locator(".group").nth(0).locator(".list-rule")).not.toContainText("0.0.0.0");
     await expect(page.locator(".group").nth(1).locator(".list-rule-answer")).toHaveText(
       "→ 0.0.0.0",
     );
+    await expect(page.locator(".group").nth(2).locator(".list-rule")).toHaveText(/ads\.example/);
+    await expect(page.locator(".group").nth(2).locator(".list-rule-answer")).toHaveCount(0);
+    await expect(page.locator(".group").nth(2).locator(".list-rule-unanswered")).toHaveCount(0);
   });
 
   test("a hosts list shows how many rules have no answer, and the preview asks as hosts", async ({

@@ -10,6 +10,18 @@ export const HOSTS = "hosts";
 export const isSink = (id: string) => id === BLACKHOLE || id === BLOCK;
 export const isSynthetic = (id: string) => isSink(id) || id === DNS || id === HOSTS;
 export const answersItself = (id: string) => isSink(id) || id === HOSTS;
+
+export type AnswerMode = "hosts" | "routed" | "none";
+
+export function answerMode(group: { interface: string | string[] }): AnswerMode {
+  const list = Array.isArray(group.interface) ? group.interface : [group.interface];
+  if (list.length !== 1) return "routed";
+  if (list[0] === HOSTS) return "hosts";
+  return list[0] === BLOCK || list[0] === DNS || list[0] === BLACKHOLE ? "none" : "routed";
+}
+
+export const takesAnswers = (group: { interface: string | string[] }) =>
+  answerMode(group) !== "none";
 export const DEVICE_PREFIXES = ["tunvless", "opkgtun"] as const;
 
 export const isTunnelDevice = (id: string, tunnels: readonly { device: string }[]) =>

@@ -30,12 +30,17 @@
   import RulePorts from "./RulePorts.svelte";
 
   import { Delete, Grip, TriangleAlert } from "../../../components/ui/icons";
+  import { answerMode } from "../../../data/iface-choices";
   import { draggable, droppable, type Chip, type Edge } from "../../../lib/dnd";
   import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
   import { autolistTip } from "../../../utils/autolist-tip";
-  import { isValidAnswer, isValidPorts, VALIDATOP_MAP } from "../../../utils/rule-validators";
+  import {
+    isSinkAnswer,
+    isValidAnswer,
+    isValidPorts,
+    VALIDATOP_MAP,
+  } from "../../../utils/rule-validators";
   import { deviceNames, namedHosts } from "../../logs/journal";
-  import { isHostsGroup } from "../iface-list";
 
   type Props = {
     rule: Rule;
@@ -82,15 +87,31 @@
 
   let overlap = $derived(store.ruleOverlap(rule.id));
 
-  const hostsRule = $derived(
-    Boolean(store.data[group_index]) && isHostsGroup(store.data[group_index]),
-  );
+  const mode = $derived(store.data[group_index] ? answerMode(store.data[group_index]) : "none");
+  const hostsRule = $derived(mode === "hosts");
+  const showsAnswer = $derived(mode !== "none" && !ruleTakesPorts(rule.type));
   const typeOptions = $derived(
     hostsRule
       ? RULE_TYPES.filter((o) => !ruleTakesPorts(o.value) || o.value === rule.type)
       : RULE_TYPES,
   );
-  const answerInvalid = $derived(hostsRule && !isValidAnswer(rule.answer ?? ""));
+  const answerInvalid = $derived(
+    hostsRule
+      ? !isValidAnswer(rule.answer ?? "")
+      : Boolean(rule.answer) &&
+          (!isValidAnswer(rule.answer ?? "") || isSinkAnswer(rule.answer ?? "")),
+  );
+  const answerSink = $derived(isSinkAnswer(rule.answer ?? ""));
+  const answerError = $derived(
+    hostsRule || !answerInvalid
+      ? ""
+      : t(
+          answerSink
+            ? "a sink address cannot be the answer of a routing group"
+            : "not an address or a name",
+        ),
+  );
+  let answerFocused = $state(false);
 
   function setAnswer(value: string) {
     rule.answer = value === "" ? undefined : value;
@@ -239,7 +260,7 @@
         class="pattern-fields"
         class:with-ports={showsPorts}
         class:with-badge={autoRule}
-        class:with-answer={hostsRule}
+        class:with-answer={showsAnswer}
       >
         <div class="search-highlight-field">
           <input
@@ -265,19 +286,42 @@
             </div>
           {/if}
         </div>
-        {#if hostsRule}
+        {#if showsAnswer}
           <span class="answer-arrow" aria-hidden="true">→</span>
-          <input
-            type="text"
-            placeholder={t("address or name")}
-            title={rule.answer}
-            aria-label={t("Answer")}
-            aria-invalid={answerInvalid}
-            class="table-input answer-input"
-            class:invalid={answerInvalid}
-            value={rule.answer ?? ""}
-            oninput={(e) => setAnswer((e.currentTarget as HTMLInputElement).value)}
-          />
+          <span class="answer-field">
+            <input
+              type="text"
+              placeholder={t("address or name")}
+              title={rule.answer}
+              aria-label={t("Answer")}
+              aria-invalid={answerInvalid}
+              aria-describedby={hostsRule
+                ? undefined
+                : answerError
+                  ? `answer-error-${rule_id}`
+                  : `answer-hint-${rule_id}`}
+              class="table-input answer-input"
+              class:invalid={answerInvalid}
+              value={rule.answer ?? ""}
+              oninput={(e) => setAnswer((e.currentTarget as HTMLInputElement).value)}
+              onfocus={() => (answerFocused = true)}
+              onblur={() => (answerFocused = false)}
+            />
+            {#if answerError}
+              <span class="answer-error" id={`answer-error-${rule_id}`} role="alert">
+                {answerError}
+              </span>
+            {:else if !hostsRule}
+              <span
+                class="answer-hint"
+                id={`answer-hint-${rule_id}`}
+                class:shown={answerFocused}
+                role="note"
+              >
+                {t("address or name; traffic goes through the group's interface")}
+              </span>
+            {/if}
+          </span>
         {/if}
         {#if autoRule}
           <Tooltip value={autoTip}>
@@ -415,10 +459,48 @@
     color: var(--text-2);
   }
 
-  .answer-input {
+  .answer-field {
+    position: relative;
+    display: flex;
     flex: 1 1 8rem;
     max-width: 18rem;
     min-width: 6rem;
+  }
+
+  .answer-hint {
+    display: none;
+    position: absolute;
+    top: calc(100% + 0.3rem);
+    left: 0;
+    z-index: 5;
+    padding: 0.2rem 0.5rem;
+    border-radius: 0.4rem;
+    font-size: 0.8rem;
+    white-space: nowrap;
+    color: var(--text-2);
+    background: var(--bg-light);
+    border: 1px solid var(--bg-light-extra);
+    pointer-events: none;
+  }
+
+  .answer-hint.shown {
+    display: block;
+  }
+
+  .pattern-fields:has(.answer-error) {
+    align-items: flex-start;
+  }
+
+  .answer-field:has(.answer-error) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .answer-error {
+    font-size: 0.75rem;
+    line-height: 1.2;
+    color: var(--red);
+    white-space: normal;
   }
 
   .answer-input.invalid,
@@ -646,8 +728,19 @@
     .pattern-fields.with-answer > .search-highlight-field {
       flex: 1 0 100%;
     }
-    .answer-input {
+    .answer-field {
       flex: 1 1 0;
+      max-width: none;
+    }
+    .answer-hint {
+      white-space: normal;
+      right: 0;
+    }
+    .answer-input.invalid,
+    .answer-input.invalid:focus-visible,
+    :global(.pattern-input.invalid),
+    :global(.pattern-input.invalid:focus-visible) {
+      box-shadow: 0 1px 0 var(--red);
     }
     .pattern-fields > :global(.rule-ports) {
       flex-shrink: 0;

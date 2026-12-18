@@ -147,7 +147,7 @@ describe("GroupsStore mutations and validation", () => {
     );
   });
 
-  it("invalidRules asks a hosts group's rules for an answer and no subnet, and no other group", () => {
+  it("invalidRules asks a hosts group's rules for an answer and no subnet, a routing group's answer to be well formed", () => {
     const answered = (rid: string, answer: string | undefined, type = "domain") => ({
       ...makeRule(rid),
       type,
@@ -171,12 +171,45 @@ describe("GroupsStore mutations and validation", () => {
         interface: ["hosts"] as unknown as string,
       },
       makeGroup("g1", [answered("stale", "a b"), answered("plain", undefined)]),
+      { ...makeGroup("b1", [answered("blocked", "a b")]), interface: "block" },
     ];
     assert.deepStrictEqual(
       [...invalidRulesByGroup(groups).entries()],
       [
         ["h1", ["none", "spaced", "net", "blank"]],
         ["h2", ["listed"]],
+        ["g1", ["stale"]],
+      ],
+    );
+  });
+
+  it("a sink answer is invalid in a routing group but not in a hosts group", () => {
+    const answered = (rid: string, answer: string, type = "domain", pattern = `${rid}.lan`) => ({
+      ...makeRule(rid, pattern),
+      type,
+      answer,
+    });
+    const rules = () => [
+      answered("zero", "0.0.0.0"),
+      answered("loop", "127.0.0.53"),
+      answered("v6", "::1"),
+      answered("mapped", "::ffff:127.0.0.1"),
+      answered("real", "10.8.0.5"),
+      answered("alias", "localhost"),
+      answered("net", "0.0.0.0", "subnet", "10.0.0.0/8"),
+    ];
+    const groups = [
+      { ...makeGroup("wg", rules()), interface: "nwg0" },
+      { ...makeGroup("chain", rules()), interface: ["nwg0", "ppp0"] as unknown as string },
+      { ...makeGroup("h1", rules().slice(0, 6)), interface: "hosts" },
+      { ...makeGroup("d1", rules()), interface: "dns" },
+      { ...makeGroup("x1", rules()), interface: "blackhole" },
+    ];
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup(groups).entries()],
+      [
+        ["wg", ["zero", "loop", "v6", "mapped"]],
+        ["chain", ["zero", "loop", "v6", "mapped"]],
       ],
     );
   });

@@ -757,7 +757,7 @@ TEST a_hosts_group_matches_only_answered_rules(void)
     bool off = firc_matcher_match(m, "off.example");
     bool quiet = firc_matcher_match(m, "quiet.example");
     bool broken = firc_matcher_match(m, "broken.example");
-    bool table = snap->groups[0]->hosts != NULL;
+    bool table = snap->groups[0]->answers != NULL;
     firc_ruleset_snapshot_free(snap);
     firc_config_clear(&cfg);
     ASSERT(table);
@@ -776,7 +776,7 @@ TEST a_hosts_group_snapshot_answers_list_rules(void)
     hosts_group(&cfg);
     firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
     ASSERT(snap != NULL);
-    const firc_hosts_table_t *t = snap->groups[0]->hosts;
+    const firc_hosts_table_t *t = snap->groups[0]->answers;
     ASSERT(t != NULL);
     firc_hosts_answer_t hand, listed, bare, quiet;
     bool got_hand = firc_hosts_table_lookup(t, "hand.example", &hand);
@@ -813,7 +813,7 @@ TEST a_hand_answer_comes_before_a_list_answer_for_the_same_name(void)
     firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
     ASSERT(snap != NULL);
     firc_hosts_answer_t a;
-    bool got = snap->groups[0]->hosts != NULL && firc_hosts_table_lookup(snap->groups[0]->hosts, "same.example", &a);
+    bool got = snap->groups[0]->answers != NULL && firc_hosts_table_lookup(snap->groups[0]->answers, "same.example", &a);
     firc_ruleset_snapshot_free(snap);
     firc_config_clear(&cfg);
     ASSERT(got);
@@ -822,24 +822,240 @@ TEST a_hand_answer_comes_before_a_list_answer_for_the_same_name(void)
     PASS();
 }
 
-TEST a_routing_group_has_no_hosts_table(void)
+TEST a_dns_group_gets_no_answer_table(void)
 {
     firc_config_t cfg = make_cfg();
-    firc_group_t *r = make_group((firc_id_t){{1, 0, 0, 0}}, "r", true);
-    firc_strset(&r->iface, "nwg0");
-    firc_group_add_rule(r, make_rule((firc_id_t){{1, 1, 0, 0}}, FIRC_RULE_DOMAIN, "r.example", true));
-    firc_config_add_group(&cfg, r);
     firc_group_t *d = make_group((firc_id_t){{2, 0, 0, 0}}, "d", true);
     firc_strset(&d->iface, FIRC_IFACE_DNS);
+    firc_group_list_t *l = test_group_set_list(d);
+    firc_sub_rules_push_answer(&l->rules, "d.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{2, 1, 0, 0}},
+                               "10.0.0.9");
     firc_config_add_group(&cfg, d);
+    firc_group_t *bh = make_group((firc_id_t){{3, 0, 0, 0}}, "bh", true);
+    firc_strset(&bh->iface, "blackhole");
+    firc_group_list_t *bl = test_group_set_list(bh);
+    firc_sub_rules_push_answer(&bl->rules, "bh.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{3, 1, 0, 0}},
+                               "10.0.0.8");
+    firc_config_add_group(&cfg, bh);
     firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
     ASSERT(snap != NULL);
-    bool routing = snap->groups[0]->hosts == NULL;
-    bool dns = snap->groups[1]->hosts == NULL;
+    bool dns = snap->groups[0]->answers == NULL;
+    bool blackhole = snap->groups[1]->answers == NULL;
+    bool bh_owns = firc_matcher_match(snap->groups[1]->matcher, "bh.example");
     firc_ruleset_snapshot_free(snap);
     firc_config_clear(&cfg);
-    ASSERT(routing);
     ASSERT(dns);
+    ASSERT(blackhole);
+    ASSERT(bh_owns);
+    PASS();
+}
+
+static firc_group_t *routing_group(firc_config_t *cfg, uint8_t id, const char *name)
+{
+    firc_group_t *g = make_group((firc_id_t){{id, 0, 0, 0}}, name, true);
+    firc_strset(&g->iface, "nwg0");
+    firc_config_add_group(cfg, g);
+    return g;
+}
+
+static void add_answered(firc_group_t *g, uint8_t n, const char *type, const char *rule, const char *answer,
+                         bool enable)
+{
+    firc_rule_t *r = make_rule((firc_id_t){{g->id.b[0], n, 0, 0}}, type, rule, enable);
+    if (answer != NULL) { firc_strset(&r->answer, answer); }
+    firc_group_add_rule(g, r);
+}
+
+TEST a_routing_group_with_an_answer_gets_an_answer_table(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = routing_group(&cfg, 1, "r");
+    add_answered(g, 1, FIRC_RULE_DOMAIN, "plain.example", NULL, true);
+    add_answered(g, 2, FIRC_RULE_DOMAIN, "pin.example", "10.8.0.5", true);
+    firc_group_list_t *l = test_group_set_list(g);
+    firc_sub_rules_push_answer(&l->rules, "listed.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{1, 3, 0, 0}},
+                               "fd00::5");
+    firc_sub_rules_push(&l->rules, "bare.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{1, 4, 0, 0}});
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    const firc_group_snapshot_t *gs = snap->groups[0];
+    bool table = gs->answers != NULL;
+    firc_hosts_answer_t pin, listed, plain, bare;
+    memset(&pin, 0, sizeof(pin));
+    memset(&listed, 0, sizeof(listed));
+    bool got_pin = firc_hosts_table_lookup(gs->answers, "pin.example", &pin);
+    bool got_listed = firc_hosts_table_lookup(gs->answers, "listed.example", &listed);
+    bool got_plain = firc_hosts_table_lookup(gs->answers, "plain.example", &plain);
+    bool got_bare = firc_hosts_table_lookup(gs->answers, "bare.example", &bare);
+    bool m_plain = firc_matcher_match(gs->matcher, "plain.example");
+    bool m_pin = firc_matcher_match(gs->matcher, "pin.example");
+    bool m_listed = firc_matcher_match(gs->matcher, "listed.example");
+    bool m_bare = firc_matcher_match(gs->matcher, "bare.example");
+    bool flag = gs->hosts_group;
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(table);
+    ASSERT_FALSE(flag);
+    ASSERT(got_pin);
+    ASSERT_EQ(1u, (unsigned)pin.n4);
+    ASSERT_EQ(0u, (unsigned)pin.n6);
+    ASSERT_MEM_EQ(((uint8_t[]){10, 8, 0, 5}), pin.v4[0], 4);
+    ASSERT(got_listed);
+    ASSERT_EQ(0u, (unsigned)listed.n4);
+    ASSERT_EQ(1u, (unsigned)listed.n6);
+    ASSERT_MEM_EQ(((uint8_t[]){0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5}), listed.v6[0], 16);
+    ASSERT_FALSE(got_plain);
+    ASSERT_FALSE(got_bare);
+    ASSERT(m_plain);
+    ASSERT(m_pin);
+    ASSERT(m_listed);
+    ASSERT(m_bare);
+    PASS();
+}
+
+TEST a_routing_group_without_answers_has_none(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = routing_group(&cfg, 1, "r");
+    add_answered(g, 1, FIRC_RULE_DOMAIN, "plain.example", NULL, true);
+    add_answered(g, 2, FIRC_RULE_DOMAIN, "off.example", "10.8.0.5", false);
+    add_answered(g, 3, FIRC_RULE_DOMAIN, "bad..example", "10.8.0.6", true);
+    firc_group_list_t *l = test_group_set_list(g);
+    firc_sub_rules_push_answer(&l->rules, "quiet.example", FIRC_RULE_DOMAIN, false, (firc_id_t){{1, 4, 0, 0}},
+                               "10.8.0.7");
+    firc_sub_rules_push_answer(&l->rules, "odd.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{1, 5, 0, 0}},
+                               "not an address");
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    bool none = snap->groups[0]->answers == NULL;
+    bool odd = firc_matcher_match(snap->groups[0]->matcher, "odd.example");
+    bool plain = firc_matcher_match(snap->groups[0]->matcher, "plain.example");
+    bool off = firc_matcher_match(snap->groups[0]->matcher, "off.example");
+    bool quiet = firc_matcher_match(snap->groups[0]->matcher, "quiet.example");
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(none);
+    ASSERT(plain);
+    ASSERT(odd);
+    ASSERT_FALSE(off);
+    ASSERT_FALSE(quiet);
+    PASS();
+}
+
+TEST a_sink_hosts_line_in_a_routing_group_list_stays_a_plain_rule(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = routing_group(&cfg, 1, "r");
+    firc_group_list_t *l = test_group_set_list(g);
+    const char *names[] = {"zero.example", "loop.example", "any6.example", "lo6.example", "mapped.example"};
+    const char *sinks[] = {"0.0.0.0", "127.0.0.2", "::", "::1", "::ffff:127.0.0.1"};
+    for (uint8_t i = 0; i < 5; i++) {
+        firc_sub_rules_push_answer(&l->rules, names[i], FIRC_RULE_DOMAIN, true, (firc_id_t){{1, (uint8_t)(i + 1), 0, 0}},
+                                   sinks[i]);
+    }
+    firc_group_t *mixed = routing_group(&cfg, 2, "m");
+    firc_group_list_t *ml = test_group_set_list(mixed);
+    firc_sub_rules_push_answer(&ml->rules, "ads.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{2, 1, 0, 0}},
+                               "0.0.0.0");
+    firc_sub_rules_push_answer(&ml->rules, "ads.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{2, 2, 0, 0}},
+                               "10.8.0.5");
+    firc_sub_rules_push_answer(&ml->rules, "v6.example", FIRC_RULE_DOMAIN, true, (firc_id_t){{2, 3, 0, 0}},
+                               "7f00::5");
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    bool none = snap->groups[0]->answers == NULL;
+    bool owned[5];
+    for (size_t i = 0; i < 5; i++) { owned[i] = firc_matcher_match(snap->groups[0]->matcher, names[i]); }
+    firc_hosts_answer_t ads;
+    memset(&ads, 0, sizeof(ads));
+    bool got_ads = firc_hosts_table_lookup(snap->groups[1]->answers, "ads.example", &ads);
+    firc_hosts_answer_t v6;
+    memset(&v6, 0, sizeof(v6));
+    bool got_v6 = firc_hosts_table_lookup(snap->groups[1]->answers, "v6.example", &v6);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(none);
+    for (size_t i = 0; i < 5; i++) { ASSERTm(names[i], owned[i]); }
+    ASSERT(got_ads);
+    ASSERT_EQ(1u, (unsigned)ads.n4);
+    ASSERT_MEM_EQ(((uint8_t[]){10, 8, 0, 5}), ads.v4[0], 4);
+    ASSERT(got_v6);
+    ASSERT_EQ(1u, (unsigned)v6.n6);
+    ASSERT_EQ(0x7f, v6.v6[0][0]);
+    ASSERT_EQ(0x05, v6.v6[0][15]);
+    PASS();
+}
+
+TEST only_a_hosts_group_has_the_flag(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *h = make_group((firc_id_t){{1, 0, 0, 0}}, "h", true);
+    firc_strset(&h->iface, FIRC_IFACE_HOSTS);
+    add_answered(h, 1, FIRC_RULE_DOMAIN, "bare.example", NULL, true);
+    firc_config_add_group(&cfg, h);
+    firc_group_t *r = routing_group(&cfg, 2, "r");
+    add_answered(r, 1, FIRC_RULE_DOMAIN, "pin.example", "10.8.0.5", true);
+    firc_group_t *d = make_group((firc_id_t){{3, 0, 0, 0}}, "d", true);
+    firc_strset(&d->iface, FIRC_IFACE_DNS);
+    firc_config_add_group(&cfg, d);
+    firc_group_t *b = make_group((firc_id_t){{4, 0, 0, 0}}, "b", true);
+    firc_strset(&b->iface, FIRC_IFACE_BLOCK);
+    b->block = FIRC_BLOCK_NXDOMAIN;
+    firc_config_add_group(&cfg, b);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    ASSERT_EQ(4u, (unsigned)snap->n_groups);
+    bool flags[4];
+    for (size_t i = 0; i < 4; i++) { flags[i] = snap->groups[i]->hosts_group; }
+    bool hosts_empty = snap->groups[0]->answers == NULL;
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(flags[0]);
+    ASSERT_FALSE(flags[1]);
+    ASSERT_FALSE(flags[2]);
+    ASSERT_FALSE(flags[3]);
+    ASSERT(hosts_empty);
+    PASS();
+}
+
+TEST an_unanswered_exact_rule_does_not_shadow_a_later_answered_namespace(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = routing_group(&cfg, 1, "r");
+    add_answered(g, 1, FIRC_RULE_DOMAIN, "a.example.com", NULL, true);
+    add_answered(g, 2, FIRC_RULE_NAMESPACE, "example.com", "10.8.0.5", true);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    firc_hosts_answer_t a;
+    memset(&a, 0, sizeof(a));
+    bool got = firc_hosts_table_lookup(snap->groups[0]->answers, "a.example.com", &a);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(got);
+    ASSERT_EQ(1u, (unsigned)a.n4);
+    ASSERT_MEM_EQ(((uint8_t[]){10, 8, 0, 5}), a.v4[0], 4);
+    PASS();
+}
+
+TEST a_regex_answer_in_a_routing_group_is_found(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = routing_group(&cfg, 1, "r");
+    add_answered(g, 1, FIRC_RULE_REGEX, "^api[0-9]+\\.example$", "10.8.0.7", true);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    firc_hosts_answer_t hit, miss;
+    memset(&hit, 0, sizeof(hit));
+    bool got = firc_hosts_table_lookup(snap->groups[0]->answers, "api12.example", &hit);
+    bool other = firc_hosts_table_lookup(snap->groups[0]->answers, "apix.example", &miss);
+    bool owned = firc_matcher_match(snap->groups[0]->matcher, "api12.example");
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    ASSERT(got);
+    ASSERT_EQ(1u, (unsigned)hit.n4);
+    ASSERT_MEM_EQ(((uint8_t[]){10, 8, 0, 7}), hit.v4[0], 4);
+    ASSERT_FALSE(other);
+    ASSERT(owned);
     PASS();
 }
 
@@ -857,7 +1073,7 @@ TEST a_hosts_line_in_a_block_group_list_blocks_its_names(void)
     ASSERT(snap != NULL);
     const firc_group_snapshot_t *owner = firc_ruleset_snapshot_owner(snap, "ads.example", NULL, NULL, NULL, NULL, NULL);
     bool found = owner != NULL;
-    bool no_table = found && owner->hosts == NULL;
+    bool no_table = found && owner->answers == NULL;
     int block = found ? owner->block : -2;
     firc_ruleset_snapshot_free(snap);
     firc_config_clear(&cfg);
@@ -904,7 +1120,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_hosts_group_matches_only_answered_rules);
     RUN_TEST(a_hosts_group_snapshot_answers_list_rules);
     RUN_TEST(a_hand_answer_comes_before_a_list_answer_for_the_same_name);
-    RUN_TEST(a_routing_group_has_no_hosts_table);
+    RUN_TEST(a_dns_group_gets_no_answer_table);
+    RUN_TEST(a_routing_group_with_an_answer_gets_an_answer_table);
+    RUN_TEST(a_routing_group_without_answers_has_none);
+    RUN_TEST(a_sink_hosts_line_in_a_routing_group_list_stays_a_plain_rule);
+    RUN_TEST(only_a_hosts_group_has_the_flag);
+    RUN_TEST(an_unanswered_exact_rule_does_not_shadow_a_later_answered_namespace);
+    RUN_TEST(a_regex_answer_in_a_routing_group_is_found);
     RUN_TEST(a_hosts_line_in_a_block_group_list_blocks_its_names);
     GREATEST_MAIN_END();
 }

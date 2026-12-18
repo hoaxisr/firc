@@ -5,6 +5,7 @@ import { logger } from "hono/logger";
 import { streamSSE } from "hono/streaming";
 
 import type { Interfaces } from "../src/types.ts";
+import { isSinkAnswer } from "../src/utils/device-validators.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
 
 const API_BASE = "/api/v1";
@@ -798,7 +799,21 @@ function hostsRefusal(group: any): { error: string; field: string; group: string
       group: group.id,
     });
     if (!hosts) {
-      if (answer) return refuse("answer", "answer is only for a rule of a hosts group");
+      if (!answer) continue;
+      if (only === "block" || only === "dns" || only === "blackhole") {
+        return refuse(
+          "answer",
+          "answer is not for a rule of a group whose interface is block, dns or blackhole",
+        );
+      }
+      if (rule?.type === "subnet" || rule?.type === "subnet6") {
+        return refuse("type", "a subnet rule has no answer");
+      }
+      const why = answerRefusal(answer);
+      if (why) return refuse("answer", why);
+      if (isSinkAnswer(answer)) {
+        return refuse("answer", "a sink address cannot be the answer of a routing group");
+      }
       continue;
     }
     if (rule?.type === "subnet" || rule?.type === "subnet6") {

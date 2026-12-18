@@ -1405,13 +1405,15 @@
   }
 
   .preview-rules.with-answers .preview-rule-row {
-    grid-template-columns: minmax(0, 4.5rem) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 4.5rem) minmax(0, max-content) minmax(4rem, 1fr);
   }
 
   .preview-rule-answer {
     color: var(--text-2);
     font-family: monospace;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .gd-preview-unanswered {

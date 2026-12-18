@@ -9,6 +9,8 @@
 #include "firc/netfilter_cleaner.h"
 #include "firc/mark.h"
 #include "firc/fakeip.h"
+#include "firc/models.h"
+#include "firc/hostsval.h"
 
 static bool has_rule(firc_fake_ipt_t *f, const char *table, const char *chain,
                      const char *const *want, size_t n_want)
@@ -1687,6 +1689,132 @@ TEST taking_subnets_consumes_only_a_changed_set(void)
 
 GREATEST_MAIN_DEFS();
 
+static firc_group_t *answer_group(const char *iface, const char *type, const char *text, const char *answer)
+{
+    firc_group_t *g = firc_group_new();
+    if (g == NULL) { return NULL; }
+    const char *const names[] = {iface};
+    firc_rule_t *r = firc_rule_new();
+    if (r == NULL || firc_group_set_ifaces(g, names, 1) != FIRC_OK || firc_strset(&r->type, type) != FIRC_OK ||
+        firc_strset(&r->rule, text) != FIRC_OK || firc_strset(&r->answer, answer) != FIRC_OK ||
+        firc_group_add_rule(g, r) != FIRC_OK) {
+        firc_group_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+TEST a_routing_group_rule_may_carry_an_answer(void)
+{
+    firc_group_t *g = answer_group("nwg0", "domain", "nas.home", "10.8.0.5");
+    ASSERT(g != NULL);
+    const char *field = NULL;
+    size_t idx = 0;
+    ASSERT_EQ(NULL, firc_group_hosts_check(g, &field, &idx));
+    firc_group_free(g);
+    PASS();
+}
+
+TEST an_answer_in_a_block_dns_or_blackhole_group_is_refused(void)
+{
+    static const char *const ifaces[] = {"block", "dns", "blackhole"};
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        firc_group_t *g = answer_group(ifaces[i], "domain", "nas.home", "10.8.0.5");
+        ASSERT(g != NULL);
+        const char *field = NULL;
+        size_t idx = 0;
+        const char *why = firc_group_hosts_check(g, &field, &idx);
+        ASSERT_STR_EQm(ifaces[i], "answer is not for a rule of a group whose interface is block, dns or blackhole",
+                       why != NULL ? why : "(null)");
+        ASSERT_STR_EQm(ifaces[i], "answer", field);
+        ASSERT_EQm(ifaces[i], 0u, (unsigned)idx);
+        firc_group_free(g);
+    }
+    PASS();
+}
+
+TEST a_subnet_rule_with_an_answer_is_refused(void)
+{
+    static const char *const types[] = {"subnet", "subnet6"};
+    static const char *const texts[] = {"10.0.0.0/8", "fd00::/8"};
+    for (size_t i = 0; i < 2; i++) {
+        firc_group_t *g = answer_group("nwg0", types[i], texts[i], "10.8.0.5");
+        ASSERT(g != NULL);
+        const char *field = NULL;
+        size_t idx = 0;
+        const char *why = firc_group_hosts_check(g, &field, &idx);
+        ASSERT_STR_EQm(types[i], "a subnet rule has no answer", why != NULL ? why : "(null)");
+        ASSERT_STR_EQm(types[i], "type", field);
+        ASSERT_EQm(types[i], 0u, (unsigned)idx);
+        firc_group_free(g);
+    }
+    PASS();
+}
+
+TEST a_sink_answer_in_a_routing_group_is_refused(void)
+{
+    static const char *const sinks[] = {"127.0.0.5", "0.0.0.0", "::1", "::ffff:127.0.0.1"};
+    for (size_t i = 0; i < sizeof(sinks) / sizeof(sinks[0]); i++) {
+        firc_group_t *g = answer_group("nwg0", "domain", "nas.home", sinks[i]);
+        ASSERT(g != NULL);
+        const char *field = NULL;
+        size_t idx = 0;
+        const char *why = firc_group_hosts_check(g, &field, &idx);
+        ASSERT_STR_EQm(sinks[i], "a sink address cannot be the answer of a routing group", why != NULL ? why : "(null)");
+        ASSERT_STR_EQm(sinks[i], "answer", field);
+        ASSERT_EQm(sinks[i], 0u, (unsigned)idx);
+        firc_group_free(g);
+    }
+    PASS();
+}
+
+TEST a_sink_answer_in_a_hosts_group_is_accepted(void)
+{
+    static const char *const sinks[] = {"127.0.0.5", "0.0.0.0", "::1", "::ffff:127.0.0.1"};
+    for (size_t i = 0; i < sizeof(sinks) / sizeof(sinks[0]); i++) {
+        firc_group_t *g = answer_group("hosts", "domain", "nas.home", sinks[i]);
+        ASSERT(g != NULL);
+        const char *field = NULL;
+        size_t idx = 0;
+        ASSERT_EQm(sinks[i], NULL, firc_group_hosts_check(g, &field, &idx));
+        firc_group_free(g);
+    }
+    PASS();
+}
+
+TEST a_cname_answer_in_a_routing_group_is_accepted(void)
+{
+    firc_group_t *g = answer_group("nwg0", "domain", "nas.home", "Gateway.Home.");
+    ASSERT(g != NULL);
+    const char *field = NULL;
+    size_t idx = 0;
+    ASSERT_EQ(NULL, firc_group_hosts_check(g, &field, &idx));
+    firc_group_free(g);
+    PASS();
+}
+
+TEST a_malformed_answer_in_a_routing_group_is_refused(void)
+{
+    static const char *const bad[] = {"tv..lan", "10.0.0 .1", "host.123"};
+    static const char *const why[] = {NULL, "an answer holds no spaces", "a name answer cannot end in a number"};
+    for (size_t i = 0; i < 3; i++) {
+        firc_hosts_value_t v;
+        const char *expect = NULL;
+        ASSERT(!firc_hosts_value_parse(bad[i], &v, &expect));
+        if (why[i] != NULL) { ASSERT_STR_EQm(bad[i], why[i], expect); }
+        firc_group_t *g = answer_group("nwg0", "domain", "nas.home", bad[i]);
+        ASSERT(g != NULL);
+        const char *field = NULL;
+        size_t idx = 0;
+        const char *got = firc_group_hosts_check(g, &field, &idx);
+        ASSERT_STR_EQm(bad[i], expect, got != NULL ? got : "(null)");
+        ASSERT_STR_EQm(bad[i], "answer", field);
+        ASSERT_EQm(bad[i], 0u, (unsigned)idx);
+        firc_group_free(g);
+    }
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -1742,5 +1870,12 @@ int main(int argc, char **argv)
     RUN_TEST(a_list_group_accepts_and_masquerades_through_every_entry);
     RUN_TEST(the_egress_subchain_returns_only_listed_interfaces);
     RUN_TEST(a_one_entry_group_keeps_its_single_egress_rule);
+    RUN_TEST(a_routing_group_rule_may_carry_an_answer);
+    RUN_TEST(an_answer_in_a_block_dns_or_blackhole_group_is_refused);
+    RUN_TEST(a_subnet_rule_with_an_answer_is_refused);
+    RUN_TEST(a_sink_answer_in_a_routing_group_is_refused);
+    RUN_TEST(a_sink_answer_in_a_hosts_group_is_accepted);
+    RUN_TEST(a_cname_answer_in_a_routing_group_is_accepted);
+    RUN_TEST(a_malformed_answer_in_a_routing_group_is_refused);
     GREATEST_MAIN_END();
 }

@@ -1102,6 +1102,53 @@ TEST a_bad_name_on_a_hosts_line_is_a_drop(void) {
     PASS();
 }
 
+TEST localhost_lines_give_no_rule(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("127.0.0.1 localhost\n"
+                                                    "127.0.0.1 localhost.localdomain LocalHost local\n"
+                                                    "255.255.255.255 broadcasthost\n"
+                                                    "::1 ip6-localhost ip6-loopback\n"
+                                                    "127.0.0.1 localhost nas.lan\n",
+                                                    &rules, &dropped));
+    ASSERT_EQ_FMT((size_t)1, rules.n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+    ASSERT_STR_EQ("nas.lan", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("127.0.0.1", answer_of(&rules, 0));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST ip6_header_lines_give_no_rule(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    size_t dropped = 99;
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules_counted("ff00::0 ip6-localnet\n"
+                                                    "ff00::0 ip6-mcastprefix\n"
+                                                    "ff02::1 ip6-allnodes\n"
+                                                    "ff02::2 IP6-AllRouters\n"
+                                                    "ff02::3 ip6-allhosts nas6.lan\n",
+                                                    &rules, &dropped));
+    ASSERT_EQ_FMT((size_t)1, rules.n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+    ASSERT_STR_EQ("nas6.lan", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("ff02::3", answer_of(&rules, 0));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
+TEST a_name_that_only_starts_like_localhost_is_kept(void) {
+    firc_sub_rules_t rules;
+    firc_sub_rules_init(&rules);
+    ASSERT_EQ(FIRC_OK, firc_sub_parse_rules("10.0.0.1 localhost.lan local.lan\n", &rules));
+    ASSERT_EQ_FMT((size_t)2, rules.n, "%zu");
+    ASSERT_STR_EQ("localhost.lan", firc_sub_rules_text(&rules, 0));
+    ASSERT_STR_EQ("local.lan", firc_sub_rules_text(&rules, 1));
+    firc_sub_rules_free(&rules);
+    PASS();
+}
+
 TEST a_refresh_keeps_each_answer_s_own_state(void) {
     firc_sub_rules_t existing;
     firc_sub_rules_init(&existing);
@@ -1121,6 +1168,21 @@ TEST a_refresh_keeps_each_answer_s_own_state(void) {
     ASSERT(firc_sub_rules_enable(&out, 1));
     firc_sub_rules_free(&existing);
     firc_sub_rules_free(&out);
+    PASS();
+}
+
+TEST a_wrapped_rule_inherits_from_the_stored_one_with_its_answer(void) {
+    firc_sub_rules_t old, fresh;
+    firc_sub_rules_init(&old);
+    firc_sub_rules_init(&fresh);
+    firc_id_t kept = {{0, 0, 0, 7}}, none = {{0}};
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&old, "^v|q$", FIRC_RULE_REGEX, false, kept, "1.2.3.4"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_answer(&fresh, "\\A(?:^v|q$)\\z", FIRC_RULE_REGEX, true, none, "1.2.3.4"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_inherit(&fresh, &old));
+    ASSERT(firc_id_equal(kept, firc_sub_rules_id(&fresh, 0)));
+    ASSERT_FALSE(firc_sub_rules_enable(&fresh, 0));
+    firc_sub_rules_free(&old);
+    firc_sub_rules_free(&fresh);
     PASS();
 }
 
@@ -1200,6 +1262,10 @@ int main(int argc, char **argv)
     RUN_TEST(a_lone_ip_is_still_a_subnet);
     RUN_TEST(a_bad_name_on_a_hosts_line_is_a_drop);
     RUN_TEST(a_refresh_keeps_each_answer_s_own_state);
+    RUN_TEST(localhost_lines_give_no_rule);
+    RUN_TEST(ip6_header_lines_give_no_rule);
+    RUN_TEST(a_name_that_only_starts_like_localhost_is_kept);
+    RUN_TEST(a_wrapped_rule_inherits_from_the_stored_one_with_its_answer);
     RUN_TEST(a_changed_address_is_a_changed_list);
     GREATEST_MAIN_END();
 }

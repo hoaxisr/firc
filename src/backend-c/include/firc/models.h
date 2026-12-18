@@ -94,6 +94,8 @@ static inline const char *firc_group_iface_at(const firc_group_t *g, size_t i)
 bool firc_group_is_block(const firc_group_t *g);
 bool firc_group_is_dns(const firc_group_t *g);
 bool firc_group_is_hosts(const firc_group_t *g);
+bool firc_group_is_blackhole(const firc_group_t *g);
+bool firc_rule_answer_is_sink(const char *answer);
 bool firc_group_no_kernel(const firc_group_t *g);
 bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);

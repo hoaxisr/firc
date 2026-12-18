@@ -12,7 +12,7 @@ static void group_snapshot_free(firc_group_snapshot_t *g)
     free(g->name);
     firc_matcher_free(g->matcher);
     firc_devsel_free(g->devices);
-    firc_hosts_table_free(g->hosts);
+    firc_hosts_table_free(g->answers);
     free(g);
 }
 
@@ -43,12 +43,8 @@ static firc_err_t entry_begin(entry_build_t *b, firc_id_t id, const char *name,
     return FIRC_OK;
 }
 
-static firc_err_t entry_add(entry_build_t *b, const char *type, const char *rule, bool enable,
-                            bool borrow)
+static firc_err_t entry_add(entry_build_t *b, const char *type, const char *rule, bool borrow)
 {
-    if (!enable) {
-        return FIRC_OK;
-    }
     firc_err_t add = borrow ? firc_matcher_add_borrowed(b->gs->matcher, type, rule)
                             : firc_matcher_add(b->gs->matcher, type, rule);
     if (add == FIRC_ERR_INVAL) {
@@ -57,17 +53,40 @@ static firc_err_t entry_add(entry_build_t *b, const char *type, const char *rule
     return add == FIRC_OK ? FIRC_OK : FIRC_ERR_NOMEM;
 }
 
-static firc_err_t entry_add_answered(entry_build_t *b, const char *type, const char *rule, const char *answer,
-                                     bool enable, bool borrow)
+typedef enum { ANSWERS_NONE, ANSWERS_HOSTS, ANSWERS_ROUTED } answers_mode_t;
+
+static firc_err_t answers_add(entry_build_t *b, const char *type, const char *rule, const char *answer, bool borrow)
 {
-    if (!enable) {
-        return FIRC_OK;
+    bool fresh = b->gs->answers == NULL;
+    if (fresh) {
+        b->gs->answers = firc_hosts_table_new();
+        if (b->gs->answers == NULL) { return FIRC_ERR_NOMEM; }
     }
-    firc_err_t add = firc_hosts_table_add(b->gs->hosts, type, rule, answer, borrow);
-    if (add == FIRC_ERR_INVAL) {
-        return FIRC_OK;
+    firc_err_t add = firc_hosts_table_add(b->gs->answers, type, rule, answer, borrow);
+    if (add != FIRC_OK && fresh) {
+        firc_hosts_table_free(b->gs->answers);
+        b->gs->answers = NULL;
     }
-    return add == FIRC_OK ? entry_add(b, type, rule, true, borrow) : FIRC_ERR_NOMEM;
+    return add;
+}
+
+static firc_err_t entry_add_rule(entry_build_t *b, answers_mode_t mode, const char *type, const char *rule,
+                                 const char *answer, bool enable, bool borrow)
+{
+    if (!enable) { return FIRC_OK; }
+    bool plain = mode == ANSWERS_NONE || (mode == ANSWERS_ROUTED && (answer == NULL || firc_rule_answer_is_sink(answer)));
+    if (plain) { return entry_add(b, type, rule, borrow); }
+    firc_err_t add = answer != NULL ? answers_add(b, type, rule, answer, borrow) : FIRC_ERR_INVAL;
+    if (add != FIRC_OK && add != FIRC_ERR_INVAL) { return FIRC_ERR_NOMEM; }
+    if (add == FIRC_ERR_INVAL && mode == ANSWERS_HOSTS) { return FIRC_OK; }
+    return entry_add(b, type, rule, borrow);
+}
+
+static answers_mode_t answers_mode(const firc_group_t *g)
+{
+    if (firc_group_is_hosts(g)) { return ANSWERS_HOSTS; }
+    if (firc_group_is_block(g) || firc_group_is_dns(g) || firc_group_is_blackhole(g)) { return ANSWERS_NONE; }
+    return ANSWERS_ROUTED;
 }
 
 static void entry_end(entry_build_t *b, firc_ruleset_snapshot_t *snap, firc_err_t err)
@@ -87,24 +106,18 @@ static firc_err_t append_group(firc_ruleset_snapshot_t *snap, const firc_group_t
     if (err == FIRC_OK) { b.gs->cloudflare = g->cloudflare; }
     if (err == FIRC_OK) { b.gs->dns_only = firc_group_is_dns(g); }
     if (err == FIRC_OK) { b.gs->no_fallback = b.gs->dns_only && !g->resolve.fallback; }
-    bool hosts = firc_group_is_hosts(g);
-    if (err == FIRC_OK && hosts) {
-        b.gs->hosts = firc_hosts_table_new();
-        if (b.gs->hosts == NULL) { err = FIRC_ERR_NOMEM; }
-    }
+    answers_mode_t mode = answers_mode(g);
+    if (err == FIRC_OK) { b.gs->hosts_group = mode == ANSWERS_HOSTS; }
     for (size_t j = 0; err == FIRC_OK && j < g->n_rules; j++) {
         const firc_rule_t *r = g->rules[j];
-        err = hosts ? entry_add_answered(&b, r->type, r->rule, r->answer, r->enable, false)
-                    : entry_add(&b, r->type, r->rule, r->enable, false);
+        err = entry_add_rule(&b, mode, r->type, r->rule, r->answer, r->enable, false);
     }
     /* list text is borrowed from the arena; a list free/replace must release the snapshot first */
     for (size_t k = 0; err == FIRC_OK && k < g->n_lists; k++) {
         const firc_sub_rules_t *lr = &g->lists[k]->rules;
         for (size_t j = 0; err == FIRC_OK && j < lr->n; j++) {
-            err = hosts ? entry_add_answered(&b, firc_sub_rules_type(lr, j), firc_sub_rules_text(lr, j),
-                                             firc_sub_rules_answer(lr, j), firc_sub_rules_enable(lr, j), true)
-                        : entry_add(&b, firc_sub_rules_type(lr, j), firc_sub_rules_text(lr, j),
-                                    firc_sub_rules_enable(lr, j), true);
+            err = entry_add_rule(&b, mode, firc_sub_rules_type(lr, j), firc_sub_rules_text(lr, j),
+                                 firc_sub_rules_answer(lr, j), firc_sub_rules_enable(lr, j), true);
         }
     }
     entry_end(&b, snap, err);

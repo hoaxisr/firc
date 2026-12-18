@@ -1,5 +1,12 @@
-import { BLOCK, DNS, HOSTS } from "../../data/iface-choices";
-import { configFrom, DEFAULT_RESOLVE, syncIdle, type Group, type Rule } from "../../types";
+import { BLOCK, DNS, HOSTS, takesAnswers } from "../../data/iface-choices";
+import {
+  configFrom,
+  DEFAULT_RESOLVE,
+  ruleTakesPorts,
+  syncIdle,
+  type Group,
+  type Rule,
+} from "../../types";
 import { randomId } from "../../utils/random-id";
 import { cleanComment } from "../../utils/rule-comment";
 import { sortRules, type SortDirection } from "../../utils/rule-sorter";
@@ -211,10 +218,18 @@ export function withoutStaleRouting<
 }
 
 export function withoutStaleAnswers<
-  T extends { interface: string | string[]; rules?: { answer?: string }[] },
+  T extends { interface: string | string[]; rules?: { answer?: string; type?: string }[] },
 >(group: T): T {
-  if (onlyIface(group.interface, HOSTS) || group.rules === undefined) return group;
-  return { ...group, rules: group.rules.map(({ answer: _answer, ...rule }) => rule) };
+  if (group.rules === undefined) return group;
+  const keeps = takesAnswers(group);
+  return {
+    ...group,
+    rules: group.rules.map((rule) => {
+      if (rule.answer === undefined || (keeps && !ruleTakesPorts(rule.type ?? ""))) return rule;
+      const { answer: _answer, ...rest } = rule;
+      return rest;
+    }),
+  };
 }
 
 export function withoutStale<
@@ -224,7 +239,7 @@ export function withoutStale<
     resolve?: object;
     cloudflare?: boolean;
     lists?: { viaGroup?: boolean }[];
-    rules?: { answer?: string }[];
+    rules?: { answer?: string; type?: string }[];
   },
 >(group: T): T {
   return withoutStaleAnswers(withoutStaleRouting(withoutStaleFallback(withoutStaleBlock(group))));

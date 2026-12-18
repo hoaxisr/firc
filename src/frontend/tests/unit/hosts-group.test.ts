@@ -6,13 +6,14 @@ import type { DnsEvent } from "../../src/data/events.svelte";
 import ru from "../../src/locales/ru.json" with { type: "json" };
 import type { Group, Rule } from "../../src/types";
 
-const { groupChoices, isSynthetic, isSink, answersItself, HOSTS } =
+const { groupChoices, isSynthetic, isSink, answersItself, answerMode, takesAnswers, HOSTS } =
   await import("../../src/data/iface-choices");
 const { canBackup, toggleEntry, isHostsGroup } =
   await import("../../src/modules/groups/iface-list");
-const { isValidAnswer } = await import("../../src/utils/rule-validators");
-const { hostsLine, parseImportLine } = await import("../../src/utils/import-lines");
-const { toConfigPayload } = await import("../../src/modules/groups/groups-data");
+const { isValidAnswer, isSinkAnswer } = await import("../../src/utils/rule-validators");
+const { hostsLine, parseImportLine, reasonLabel } = await import("../../src/utils/import-lines");
+const { toConfigPayload, withoutStaleAnswers } =
+  await import("../../src/modules/groups/groups-data");
 const { describeDnsTail } = await import("../../src/modules/logs/journal");
 const { computeOverlaps } = await import("../../src/modules/groups/overlap");
 const { liveTooltip } = await import("../../src/modules/groups/live-state");
@@ -68,6 +69,69 @@ describe("the hosts interface", () => {
     assert.strictEqual(isHostsGroup({ interface: "dns" }), false);
     assert.strictEqual(isHostsGroup({ interface: ["nwg0", "ppp0"] }), false);
     assert.strictEqual(isHostsGroup({ interface: ["hosts", "nwg0"] }), false);
+  });
+});
+
+describe("which groups take answers", () => {
+  it("a routing group or a hosts group does, a block, dns or blackhole group does not", () => {
+    const cases: [string | string[], string][] = [
+      ["hosts", "hosts"],
+      [["hosts"], "hosts"],
+      ["nwg0", "routed"],
+      [["nwg0", "ppp0"], "routed"],
+      ["ppp0", "routed"],
+      ["block", "none"],
+      ["dns", "none"],
+      [["dns"], "none"],
+      ["blackhole", "none"],
+    ];
+    assert.deepStrictEqual(
+      cases.map(([iface]) => answerMode({ interface: iface })),
+      cases.map(([, mode]) => mode),
+    );
+    assert.deepStrictEqual(
+      cases.map(([iface]) => takesAnswers({ interface: iface })),
+      cases.map(([, mode]) => mode !== "none"),
+    );
+  });
+
+  it("a sink answer is 0.0.0.0, 127/8, ::, ::1 or their v4-mapped forms, never a name", () => {
+    const sinks = [
+      "0.0.0.0",
+      "127.0.0.1",
+      "127.255.1.2",
+      "::",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::ffff:0.0.0.0",
+      "::ffff:127.0.0.1",
+      "::FFFF:7f00:1",
+    ];
+    const real = [
+      "10.8.0.5",
+      "0.0.0.1",
+      "126.255.255.255",
+      "128.0.0.1",
+      "::2",
+      "fd00::1",
+      "::ffff:0.0.0.1",
+      "::ffff:10.0.0.1",
+      "::fffe:127.0.0.1",
+      "::ff:ffff:127.0.0.1",
+      "::ff:127.0.0.1",
+      "1::ffff:127.0.0.1",
+      "localhost",
+      "nas.home",
+      "",
+    ];
+    assert.deepStrictEqual(
+      sinks.filter((a) => !isSinkAnswer(a)),
+      [],
+    );
+    assert.deepStrictEqual(
+      real.filter((a) => isSinkAnswer(a)),
+      [],
+    );
   });
 });
 
@@ -127,7 +191,7 @@ describe("a hosts line", () => {
 
 describe("hosts lines import as rules with answers", () => {
   it("one domain rule per name with the line's address, in a hosts group", () => {
-    assert.deepStrictEqual(parseImportLine("192.168.1.10 nas.lan files.lan", "auto", true), [
+    assert.deepStrictEqual(parseImportLine("192.168.1.10 nas.lan files.lan", "auto", "hosts"), [
       {
         text: "nas.lan",
         rule: "nas.lan",
@@ -146,7 +210,7 @@ describe("hosts lines import as rules with answers", () => {
   });
 
   it("drops a bad name and keeps the good one", () => {
-    const lines = parseImportLine("10.0.0.2 good.lan bad..lan", "auto", true);
+    const lines = parseImportLine("10.0.0.2 good.lan bad..lan", "auto", "hosts");
     assert.deepStrictEqual(
       lines.map((l) => [l.rule, l.type, l.isValid, l.answer]),
       [
@@ -157,35 +221,138 @@ describe("hosts lines import as rules with answers", () => {
   });
 
   it("takes the chosen type for the names", () => {
-    const [line] = parseImportLine("10.0.0.2 example.com", "namespace", true);
+    const [line] = parseImportLine("10.0.0.2 example.com", "namespace", "hosts");
     assert.strictEqual(line.type, "namespace");
     assert.strictEqual(line.answer, "10.0.0.2");
   });
 
   it("refuses a line without an address, and a lone address, in a hosts group", () => {
-    const [bare] = parseImportLine("nas.lan", "auto", true);
+    const [bare] = parseImportLine("nas.lan", "auto", "hosts");
     assert.strictEqual(bare.isValid, false);
     assert.strictEqual(bare.type, "INVALID");
-    const [lone] = parseImportLine("10.0.0.2", "auto", true);
+    const [lone] = parseImportLine("10.0.0.2", "auto", "hosts");
     assert.strictEqual(lone.isValid, false);
     assert.strictEqual(lone.type, "INVALID");
   });
 
-  it("gives the names without the address outside a hosts group", () => {
-    assert.deepStrictEqual(parseImportLine("0.0.0.0 ads.example", "auto", false), [
+  it("a sink line gives the names without the address in a routing group", () => {
+    assert.deepStrictEqual(parseImportLine("0.0.0.0 ads.example", "auto", "routed"), [
       { text: "ads.example", rule: "ads.example", type: "domain", isValid: true },
     ]);
   });
 
+  it("an import line keeps its address in a routing group", () => {
+    assert.deepStrictEqual(parseImportLine("10.8.0.5 nas.home", "auto", "routed"), [
+      { text: "nas.home", rule: "nas.home", type: "domain", isValid: true, answer: "10.8.0.5" },
+    ]);
+    assert.strictEqual(parseImportLine("fd00::5 nas.home", "auto", "routed")[0].answer, "fd00::5");
+    for (const sink of ["127.0.0.1", "::", "::1", "::ffff:127.0.0.1"]) {
+      assert.strictEqual(
+        parseImportLine(`${sink} ads.example`, "auto", "routed")[0].answer,
+        undefined,
+      );
+    }
+  });
+
+  it("an import line gives no answer in a block, dns or blackhole group", () => {
+    assert.deepStrictEqual(parseImportLine("10.8.0.5 nas.home", "auto", "none"), [
+      { text: "nas.home", rule: "nas.home", type: "domain", isValid: true },
+    ]);
+  });
+
+  it("a subnet name of a hosts line takes no address in a routing group", () => {
+    const [line] = parseImportLine("10.8.0.5 10.0.0.0/8", "subnet", "routed");
+    assert.strictEqual(line.type, "subnet");
+    assert.strictEqual(line.answer, undefined);
+    const [six] = parseImportLine("fd00::5 fd00::/8", "subnet6", "routed");
+    assert.strictEqual(six.type, "subnet6");
+    assert.strictEqual(six.answer, undefined);
+  });
+
+  it("localhost import lines give no rule", () => {
+    for (const mode of ["hosts", "routed", "none"] as const) {
+      assert.deepStrictEqual(parseImportLine("127.0.0.1 localhost", "auto", mode), []);
+      assert.deepStrictEqual(
+        parseImportLine("::1 ip6-localhost ip6-loopback LocalHost.LocalDomain", "auto", mode),
+        [],
+      );
+      assert.deepStrictEqual(
+        parseImportLine("255.255.255.255 broadcasthost local", "auto", mode),
+        [],
+      );
+    }
+    assert.deepStrictEqual(
+      parseImportLine("10.8.0.5 localhost nas.home localhosts", "auto", "routed").map(
+        (l) => l.rule,
+      ),
+      ["nas.home", "localhosts"],
+    );
+  });
+
+  it("ipv6 header import lines give no rule", () => {
+    for (const mode of ["hosts", "routed", "none"] as const) {
+      for (const line of [
+        "ff00::0 ip6-localnet",
+        "ff00::0 ip6-mcastprefix",
+        "ff02::1 ip6-allnodes",
+        "ff02::2 IP6-AllRouters",
+        "ff02::3 ip6-allhosts",
+      ]) {
+        assert.deepStrictEqual(parseImportLine(line, "auto", mode), []);
+      }
+    }
+    assert.deepStrictEqual(
+      parseImportLine("ff02::3 ip6-allhosts nas6.home", "auto", "routed").map((l) => l.rule),
+      ["nas6.home"],
+    );
+  });
+
+  it("an invalid line names its reason", () => {
+    const reason = (line: string, type: string, mode: "hosts" | "routed" | "none") =>
+      parseImportLine(line, type, mode).map((l) => [l.type, l.reason]);
+    assert.deepStrictEqual(reason("10.0.0.2 good.lan bad..lan", "auto", "hosts"), [
+      ["domain", undefined],
+      ["INVALID", "name"],
+    ]);
+    assert.deepStrictEqual(reason("10.0.0.2 *.lan", "namespace", "routed"), [["INVALID", "type"]]);
+    assert.deepStrictEqual(reason("nas.lan", "auto", "hosts"), [["INVALID", "hosts"]]);
+    assert.deepStrictEqual(reason("a..b", "auto", "routed"), [["INVALID", "unknown"]]);
+    assert.deepStrictEqual(reason("a..b", "domain", "routed"), [["INVALID", "type"]]);
+    assert.deepStrictEqual(reason("nas.lan", "auto", "routed"), [["namespace", undefined]]);
+    assert.deepStrictEqual(reason("# note", "auto", "routed"), [[null, undefined]]);
+  });
+
+  it("a reason reads in English and in Russian", () => {
+    const reasons = ["name", "type", "hosts", "unknown"] as const;
+    assert.deepStrictEqual(
+      reasons.map((r) => reasonLabel(r, id)),
+      [
+        "not a domain name",
+        "does not fit the chosen type",
+        "needs an address, then names",
+        "not a domain name, address or pattern",
+      ],
+    );
+    assert.deepStrictEqual(
+      reasons.map((r) => reasonLabel(r, tr)),
+      [
+        "не доменное имя",
+        "не подходит к выбранному типу",
+        "нужны адрес и имена после него",
+        "не домен, не адрес и не шаблон",
+      ],
+    );
+  });
+
   it("keeps a lone address a subnet guess outside a hosts group", () => {
-    const [lone] = parseImportLine("10.0.0.2", "auto", false);
+    const [lone] = parseImportLine("10.0.0.2", "auto", "routed");
     assert.strictEqual(lone.type, "subnet");
     assert.strictEqual(lone.isValid, true);
     assert.strictEqual(lone.answer, undefined);
   });
 
   it("skips a comment line", () => {
-    const [note] = parseImportLine("# 10.0.0.2 nas.lan", "auto", true);
+    const [note] = parseImportLine("# 10.0.0.2 nas.lan", "auto", "hosts");
     assert.strictEqual(note.isValid, false);
     assert.strictEqual(note.type, null);
   });
@@ -205,21 +372,54 @@ const group = (iface: string | string[], rules: Rule[], extra: Partial<Group> = 
 });
 
 describe("a hosts group's save body", () => {
-  it("keeps answers on a hosts group and drops them elsewhere", () => {
-    const rule = {
-      id: "0b000001",
-      enable: true,
-      rule: "nas.lan",
-      type: "domain",
-      answer: "10.0.0.2",
-    };
-    const [kept, moved] = toConfigPayload([
+  const rule = {
+    id: "0b000001",
+    enable: true,
+    rule: "nas.home",
+    type: "domain",
+    answer: "10.8.0.5",
+  };
+
+  it("a routing group keeps its answers on save", () => {
+    const [kept, wg, chain] = toConfigPayload([
       group("hosts", [rule]),
       group("nwg0", [{ ...rule, id: "0b000002" }], { id: "0a000002" }),
+      group(["nwg0", "ppp0"], [{ ...rule, id: "0b000003" }], { id: "0a000003" }),
     ]).groups;
-    assert.strictEqual(kept.rules[0].answer, "10.0.0.2");
-    assert.strictEqual("answer" in moved.rules[0], false);
-    assert.strictEqual(moved.rules[0].rule, "nas.lan");
+    assert.strictEqual(kept.rules[0].answer, "10.8.0.5");
+    assert.strictEqual(wg.rules[0].answer, "10.8.0.5");
+    assert.strictEqual(chain.rules[0].answer, "10.8.0.5");
+  });
+
+  it("a group moved to block drops its answers", () => {
+    const sent = toConfigPayload(
+      ["block", "dns", "blackhole", ["dns"]].map((iface, i) =>
+        group(iface, [{ ...rule, id: `0b00001${i}` }], { id: `0a00001${i}` }),
+      ),
+    ).groups;
+    assert.deepStrictEqual(
+      sent.map((g) => ["answer" in g.rules[0], g.rules[0].rule]),
+      [
+        [false, "nas.home"],
+        [false, "nas.home"],
+        [false, "nas.home"],
+        [false, "nas.home"],
+      ],
+    );
+  });
+
+  it("a subnet rule loses its answer, a domain rule beside it keeps one", () => {
+    const g = withoutStaleAnswers(
+      group("nwg0", [
+        { ...rule, id: "0b000021", rule: "10.0.0.0/8", type: "subnet" },
+        { ...rule, id: "0b000022", rule: "fd00::/8", type: "subnet6" },
+        { ...rule, id: "0b000023" },
+      ]),
+    );
+    assert.deepStrictEqual(
+      g.rules.map((r) => r.answer),
+      [undefined, undefined, "10.8.0.5"],
+    );
   });
 
   it("drops cloudflare and viaGroup on a hosts group", () => {
@@ -268,6 +468,35 @@ describe("a hosts group's rules overlapping", () => {
   it("the same answer twice in one group is", () => {
     const overlaps = computeOverlaps([og("g1", [rule("r1", "10.0.0.2"), rule("r2", "10.0.0.2")])]);
     assert.strictEqual(overlaps.get("r2")?.ruleId, "r1");
+  });
+
+  it("overlap treats 2001:DB8::1 and 2001:db8:0::1 as one answer", () => {
+    const overlaps = computeOverlaps([
+      og("g1", [rule("r1", "2001:DB8::1"), rule("r2", "2001:db8:0::1"), rule("r3", "2001:db8::2")]),
+    ]);
+    assert.strictEqual(overlaps.get("r2")?.ruleId, "r1");
+    assert.strictEqual(overlaps.has("r3"), false);
+  });
+
+  it("overlap treats a name answer with or without its trailing dot as one answer", () => {
+    const overlaps = computeOverlaps([
+      og("g1", [rule("r1", "nas.home."), rule("r2", "NAS.home"), rule("r3", "nas.home.lan")]),
+    ]);
+    assert.strictEqual(overlaps.get("r2")?.ruleId, "r1");
+    assert.strictEqual(overlaps.has("r3"), false);
+  });
+
+  it("overlap treats a name answer in any case, and one v4 form, as one answer", () => {
+    const overlaps = computeOverlaps([
+      og("g1", [
+        rule("r1", "NAS.Home"),
+        rule("r2", "nas.home"),
+        rule("r3", "10.8.0.5"),
+        rule("r4", "::ffff:10.8.0.5"),
+      ]),
+    ]);
+    assert.strictEqual(overlaps.get("r2")?.ruleId, "r1");
+    assert.strictEqual(overlaps.has("r4"), false);
   });
 
   it("a later group's rule is shadowed whatever the answer", () => {
@@ -342,6 +571,7 @@ describe("a hosts group's card", () => {
     assert.strictEqual(resolverTag(g, id), "DNS: own answers");
     assert.strictEqual(resolverTag(g, tr), "DNS: свои ответы");
     assert.strictEqual(resolverTag(g, id, true), "DNS: own answers");
+    assert.strictEqual(resolverTag({ ...g, interface: ["hosts"] }, id), "DNS: own answers");
     assert.deepStrictEqual(submittedResolve("hosts", g.resolve, "auto", ""), {
       tunnel: false,
       server: "9.9.9.9",

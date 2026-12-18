@@ -1222,6 +1222,44 @@ TEST disable_enable_during_probe_keeps_one_thread(void) {
     PASS();
 }
 
+typedef struct {
+    firc_app_t *app;
+    _Atomic bool done;
+} move_job_t;
+
+static void move_to_block_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    move_job_t *j = ud;
+    const firc_group_t *g = target(j->app);
+    firc_ruleset_t *rs = g != NULL ? firc_app_find_group_by_id(j->app, g->id) : NULL;
+    if (rs != NULL) { firc_strset(&firc_ruleset_group_mut(rs)->iface, FIRC_IFACE_BLOCK); }
+    atomic_store(&j->done, true);
+}
+
+TEST a_target_moved_to_block_during_a_probe_gets_no_rule(void) {
+    rig_t r;
+    setup_t su = {.mode = "add"};
+    ASSERT(rig_up_with(&r, &su));
+    plan("silent.example.com", FIRC_AUTOLIST_BLOCKED, FIRC_AL_WHY_NO_CONNECT, false, 0);
+    atomic_store(&g_gate_closed, true);
+    ASSERT_EQ(202, probe_host("silent.example.com"));
+    cJSON_Delete(wait_status(running_host, "silent.example.com"));
+    move_job_t j = {.app = r.app};
+    atomic_init(&j.done, false);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(r.loop, move_to_block_on_loop, &j));
+    for (int i = 0; i < 2000 && !atomic_load(&j.done); i++) { nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    ASSERT(atomic_load(&j.done));
+    atomic_store(&g_gate_closed, false);
+    cJSON *st = wait_status(has_result, "silent.example.com");
+    ASSERT(result_of(st, "silent.example.com") != NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    ASSERT_STR_EQ(FIRC_IFACE_BLOCK, target(r.app)->iface);
+    ASSERT(rule_of(r.app, "example.com") == NULL);
+    rig_down(&r);
+    PASS();
+}
+
 TEST probe_route_429_when_budget_spent(void) {
     rig_t r;
     ASSERT(rig_up(&r));
@@ -2383,15 +2421,17 @@ static const char WATCH_GROUPS[] =
     "    rules:\n"
     "      - {id: 00000013, type: namespace, rule: example.com, enable: true}\n";
 
-static bool watch_up(rig_t *r, int *fd) {
+static bool watch_up_groups(rig_t *r, int *fd, const char *groups) {
     uint16_t up = 0;
     *fd = udp_upstream(&up);
     if (*fd < 0) { return false; }
     static char more[128];
     snprintf(more, sizeof(more), "  dnsProxy: {upstream: {address: 127.0.0.1, port: %u}}\n", (unsigned)up);
-    setup_t su = {.app_more = more, .groups = WATCH_GROUPS};
+    setup_t su = {.app_more = more, .groups = groups};
     return rig_up_with(r, &su);
 }
+
+static bool watch_up(rig_t *r, int *fd) { return watch_up_groups(r, fd, WATCH_GROUPS); }
 
 static void watch_down(rig_t *r, int fd) {
     close(fd);
@@ -2598,6 +2638,60 @@ TEST an_sni_with_another_hinted_name_is_still_a_bypass(void) {
     ASSERT_STR_EQ("www.example.com", a.name);
     ASSERT_STR_EQ("0a0b0c0d", a.group);
     watch_down(&r, fd);
+    PASS();
+}
+
+static const char ANSWERED_TARGET_GROUPS[] =
+    "groups:\n"
+    "  - id: 0a0b0c0d\n"
+    "    name: Autolist\n"
+    "    interface: nwg9\n"
+    "    enable: true\n"
+    "    rules:\n"
+    "      - {id: 00000013, type: namespace, rule: example.com, enable: true}\n"
+    "      - {id: 00000014, type: domain, rule: pin.example.com, enable: true, answer: 10.8.0.5}\n";
+
+TEST a_routing_group_with_answers_is_still_an_autolist_target(void) {
+    rig_t r;
+    int fd = -1;
+    ASSERT(watch_up_groups(&r, &fd, ANSWERED_TARGET_GROUPS));
+    const firc_ruleset_snapshot_t *snap = firc_dns_pipeline_snapshot(r.pipeline);
+    ASSERT(snap != NULL);
+    ASSERT_EQ(1u, (unsigned)snap->n_groups);
+    ASSERT(snap->groups[0]->answers != NULL);
+    cJSON *st = status();
+    ASSERT(st != NULL);
+    ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(st, "running")));
+    cJSON_Delete(st);
+    ASSERT(hello(&r, CLIENT, 50001, "www.example.com"));
+    firc_autolist_addr_t a;
+    memset(&a, 0, sizeof(a));
+    ASSERT_EQ(1, bypass_rows(&r, SERVER, &a));
+    ASSERT_EQ(FIRC_AL_HOW_SNI, a.how);
+    ASSERT_STR_EQ("0a0b0c0d", a.group);
+    st = wait_status(has_address, NULL);
+    ASSERT(st != NULL);
+    const cJSON *row = row_at(st, "203.0.113.7");
+    ASSERT(row != NULL);
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(row, "groups")));
+    ASSERT_STR_EQ("0a0b0c0d", nth_str(row, "groups", 0));
+    cJSON_Delete(st);
+    watch_down(&r, fd);
+    PASS();
+}
+
+TEST a_routing_group_with_answers_takes_hints(void) {
+    rig_t r;
+    setup_t su = {.groups = ANSWERED_TARGET_GROUPS};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "blocked.example.net", 50001));
+    cand_want_t want = {"example.net", "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT(st != NULL);
+    ASSERT(candidate(st, "example.net") != NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
     PASS();
 }
 
@@ -2994,6 +3088,7 @@ int main(int argc, char **argv) {
     RUN_TEST(nomination_of_an_added_domain_is_not_probed);
     RUN_TEST(candidate_add_over_a_hand_rule_is_refused);
     RUN_TEST(disable_enable_during_probe_keeps_one_thread);
+    RUN_TEST(a_target_moved_to_block_during_a_probe_gets_no_rule);
     RUN_TEST(probe_route_429_when_budget_spent);
     RUN_TEST(reload_during_probe_keeps_one_thread);
     RUN_TEST(nomination_shows_checking_candidate);
@@ -3036,6 +3131,8 @@ int main(int argc, char **argv) {
     RUN_TEST(an_address_row_says_its_outcome_how_and_group);
     RUN_TEST(a_hinted_pair_is_not_a_bypass);
     RUN_TEST(an_sni_with_another_hinted_name_is_still_a_bypass);
+    RUN_TEST(a_routing_group_with_answers_is_still_an_autolist_target);
+    RUN_TEST(a_routing_group_with_answers_takes_hints);
     RUN_TEST(a_tcp_443_syn_sends_no_ptr);
     RUN_TEST(a_block_or_uncovering_group_does_not_count);
     RUN_TEST(a_dns_group_does_not_count);

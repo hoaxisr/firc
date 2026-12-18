@@ -319,14 +319,15 @@ static bool all_cloudflare(const reals_t *r)
 
 static firc_dns_verdict_t answer_fakes(firc_dns_pipeline_t *p, firc_dns_msg_t *msg, int64_t now,
                                        const firc_group_snapshot_t *owner, const char *qname, const reals_t *r,
-                                       bool cross, bool *pool_changed, firc_event_t *ev)
+                                       bool cross, bool answered, bool *pool_changed, firc_event_t *ev)
 {
     char group_id[FIRC_ID_STR_LEN];
     firc_id_format(owner->id, group_id);
 
     uint64_t gen_before = firc_fakeip_gen(p->pool);
     firc_ip_t fake4 = {{0}, 0}, fake6 = {{0}, 0};
-    unsigned kind = owner->cloudflare && !cross && all_cloudflare(r) ? FIRC_FAKEIP_KIND_CF : FIRC_FAKEIP_KIND_PLAIN;
+    unsigned kind =
+        owner->cloudflare && !cross && !answered && all_cloudflare(r) ? FIRC_FAKEIP_KIND_CF : FIRC_FAKEIP_KIND_PLAIN;
     firc_err_t issue = firc_fakeip_get_in(p->pool, qname, group_id, now, kind, &fake4, &fake6);
     if (issue == FIRC_ERR_INVAL) {
         firc_lograte_say(&p->said_refused, 60000, FIRC_LOG_WARN, NULL, "pool refused to issue for %s: caller bug", qname);
@@ -348,9 +349,19 @@ static firc_dns_verdict_t answer_fakes(firc_dns_pipeline_t *p, firc_dns_msg_t *m
         firc_fakeip_hits_t hits;
         firc_ip_t live[sizeof(r->v) / sizeof(r->v[0])];
         size_t n_live = 0;
+        bool poisoned = false;
         for (size_t i = 0; i < r->n && !(cross && n_live > 0); i++) {
-            if (firc_resolver_ip_is_sink(&r->v[i]) || (r->v[i].len == 16 && !v6_routed)) { continue; }
+            if (firc_resolver_ip_is_sink(&r->v[i]) ||
+                firc_fakeip_overlaps(p->pool, &r->v[i], (uint8_t)(r->v[i].len * 8u))) {
+                poisoned = true;
+                continue;
+            }
+            if (r->v[i].len == 16 && !v6_routed) { continue; }
             live[n_live++] = r->v[i];
+        }
+        if (answered && poisoned && n_live == 0) {
+            if (pool_changed != NULL) { *pool_changed = firc_fakeip_gen(p->pool) != gen_before; }
+            return FIRC_DNS_DROP;
         }
         firc_err_t e = firc_fakeip_set_reals(p->pool, qname, group_id, now, live, n_live, &hits);
         if (e != FIRC_OK) {
@@ -410,6 +421,14 @@ static firc_dns_verdict_t answer_fakes(firc_dns_pipeline_t *p, firc_dns_msg_t *m
     return waits ? FIRC_DNS_HOLD : FIRC_DNS_REWRITTEN;
 }
 
+static bool has_address(const firc_dns_msg_t *msg)
+{
+    for (size_t i = 0; i < msg->n_answers; i++) {
+        if (msg->answers[i].rtype == FIRC_DNS_TYPE_A || msg->answers[i].rtype == FIRC_DNS_TYPE_AAAA) { return true; }
+    }
+    return false;
+}
+
 static bool all_sinks(const reals_t *r)
 {
     for (size_t i = 0; i < r->n; i++) {
@@ -420,19 +439,21 @@ static bool all_sinks(const reals_t *r)
 
 static firc_dns_verdict_t rewrite(firc_dns_pipeline_t *p, firc_dns_msg_t *msg, int64_t now,
                                   const firc_group_snapshot_t *owner, const char *qname,
-                                  const chain_t *chain, bool *pool_changed, firc_event_t *ev)
+                                  const chain_t *chain, bool answered, bool *pool_changed, firc_event_t *ev)
 {
     reals_t r;
     chain_reals(msg, chain, p->clamp_secs, &r);
-    if (all_sinks(&r)) {
+    if (!answered && all_sinks(&r)) {
         journal_put(p, ev, FIRC_DNS_PASSED);
         return FIRC_DNS_PASS;
     }
     if (msg->questions[0].qtype == FIRC_DNS_TYPE_A && !r.had4 && p->cross_fn != NULL &&
         p->cross_fn(p->cross_ud, owner->id)) {
-        return FIRC_DNS_ASK_AAAA;
+        if (!answered) { return FIRC_DNS_ASK_AAAA; }
+        journal_put(p, ev, FIRC_DNS_PASSED);
+        return FIRC_DNS_PASS;
     }
-    return answer_fakes(p, msg, now, owner, qname, &r, false, pool_changed, ev);
+    return answer_fakes(p, msg, now, owner, qname, &r, false, answered, pool_changed, ev);
 }
 
 static bool usable_v6(const firc_dns_pipeline_t *p, const reals_t *r)
@@ -463,7 +484,7 @@ static firc_dns_verdict_t cross_nodata(firc_dns_pipeline_t *p, int64_t now, cons
 firc_dns_verdict_t firc_dns_pipeline_cross_answer(firc_dns_pipeline_t *p, firc_dns_msg_t *a_msg,
                                                   const firc_dns_msg_t *aaaa_msg, int64_t now,
                                                   const firc_ip_t *client, firc_dns_resolver_t resolver,
-                                                  bool *pool_changed)
+                                                  bool answered, bool *pool_changed)
 {
     if (pool_changed != NULL) { *pool_changed = false; }
     char qname[FIRC_DNS_MAX_NAME * 4 + 2];
@@ -473,7 +494,7 @@ firc_dns_verdict_t firc_dns_pipeline_cross_answer(firc_dns_pipeline_t *p, firc_d
     }
     const firc_group_snapshot_t *owner =
         firc_ruleset_snapshot_owner(p->snapshot, qname, client, p->policy_fn, p->device_fn, p->policy_ud, NULL);
-    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts != NULL) { return FIRC_DNS_PASS; }
+    if (owner == NULL || owner->block >= 0 || owner->dns_only || owner->hosts_group) { return FIRC_DNS_PASS; }
 
     firc_event_t ev_store;
     firc_event_t *ev = covered(p, client) ? &ev_store : NULL;
@@ -497,7 +518,7 @@ firc_dns_verdict_t firc_dns_pipeline_cross_answer(firc_dns_pipeline_t *p, firc_d
     }
     r.n = kept;
     r.had4 = false;
-    return answer_fakes(p, a_msg, now, owner, qname, &r, true, pool_changed, ev);
+    return answer_fakes(p, a_msg, now, owner, qname, &r, true, answered, pool_changed, ev);
 }
 
 static uint64_t outage_after(const firc_dns_pipeline_t *p)
@@ -510,7 +531,8 @@ static uint64_t outage_after(const firc_dns_pipeline_t *p)
 
 firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p, firc_dns_msg_t *msg,
                                                          int64_t now, const firc_ip_t *client,
-                                                         firc_dns_resolver_t resolver, bool *pool_changed)
+                                                         firc_dns_resolver_t resolver, bool answered,
+                                                         bool *pool_changed)
 {
     if (pool_changed != NULL) { *pool_changed = false; }
     char qname[FIRC_DNS_MAX_NAME * 4 + 2];
@@ -524,7 +546,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
     uint32_t rcode = msg->flags & 0x000fu;
     /* NXDOMAIN/NOTIMP stay at DEBUG: at WARN they wrap the firmware's syslog ring in minutes. */
     bool common = resolver != FIRC_DNS_RESOLVER_GROUP && resolver != FIRC_DNS_RESOLVER_CACHE &&
-        !(owner != NULL && owner->dns_only);
+        resolver != FIRC_DNS_RESOLVER_LOCAL && !(owner != NULL && owner->dns_only);
     bool failing = rcode == 2u || rcode == 5u;
     if (common && failing) {
         if (p->failing_count == 0) { p->failing_rcode = rcode; }
@@ -561,6 +583,9 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
         return FIRC_DNS_REWRITTEN;
     }
 
+    bool routing = owner != NULL && !owner->dns_only && !owner->hosts_group && owner->block < 0 && p->pool != NULL;
+    if (answered && !routing && has_address(msg)) { return FIRC_DNS_PASS; }
+
     const bool journalled = covered(p, client);
     firc_event_t ev_store;
     firc_event_t *ev = journalled ? &ev_store : NULL;
@@ -572,7 +597,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
         }
         return FIRC_DNS_PASS;
     }
-    if (owner != NULL && owner->hosts != NULL) {
+    if (owner != NULL && owner->hosts_group) {
         if (ev != NULL) {
             journal_begin(ev, now, client, qname, msg, rcode, resolver);
             journal_group(ev, owner);
@@ -601,7 +626,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
         (msg->questions[0].qtype == FIRC_DNS_TYPE_A || msg->questions[0].qtype == FIRC_DNS_TYPE_AAAA);
 
     if (matched == NULL) {
-        if (addr_question) { tell_unmatched(p, msg, client, qname, &chain); }
+        if (addr_question && !answered) { tell_unmatched(p, msg, client, qname, &chain); }
         if (p->snapshot != NULL && p->snapshot->provisional && p->pool != NULL && addr_question) {
             /* RETIMED, not REWRITTEN: the address is real, so AAAA stripping must still apply. */
             uint32_t clamp = p->clamp_secs;
@@ -624,7 +649,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
     }
     if (owner == NULL) {
         journal_put(p, ev, FIRC_DNS_NOT_COVERED);
-        if (addr_question) { tell_unmatched(p, msg, client, qname, &chain); }
+        if (addr_question && !answered) { tell_unmatched(p, msg, client, qname, &chain); }
         if (p->unmatched_ttl_secs > 0 && addr_question) {
             if (firc_dns_msg_clamp_ttl(msg, p->unmatched_ttl_secs)) { return FIRC_DNS_RETIMED; }
         }
@@ -633,7 +658,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message_from(firc_dns_pipeline_t *p,
     switch (msg->questions[0].qtype) {
     case FIRC_DNS_TYPE_A:
     case FIRC_DNS_TYPE_AAAA:
-        return rewrite(p, msg, now, owner, qname, &chain, pool_changed, ev);
+        return rewrite(p, msg, now, owner, qname, &chain, answered, pool_changed, ev);
     case 64: /* SVCB */
     case 65: /* HTTPS */
         if (firc_dns_msg_collapse(msg, NULL, 0, NULL, 0, 0) != FIRC_OK) { return FIRC_DNS_DROP; }
@@ -649,7 +674,7 @@ firc_dns_verdict_t firc_dns_pipeline_handle_message(firc_dns_pipeline_t *p, firc
                                                     int64_t now, const firc_ip_t *client,
                                                     bool *pool_changed)
 {
-    return firc_dns_pipeline_handle_message_from(p, msg, now, client, FIRC_DNS_RESOLVER_UPSTREAM,
+    return firc_dns_pipeline_handle_message_from(p, msg, now, client, FIRC_DNS_RESOLVER_UPSTREAM, false,
                                                  pool_changed);
 }
 
@@ -673,15 +698,6 @@ void firc_dns_pipeline_note_blocked(firc_dns_pipeline_t *p, const firc_dns_msg_t
         ? firc_ruleset_snapshot_owner(p->snapshot, qname, client, p->policy_fn, p->device_fn, p->policy_ud, NULL)
         : NULL;
     note_blocked(p, query, (int64_t)time(NULL), client, qname, owner, answer);
-}
-
-const firc_group_snapshot_t *firc_dns_pipeline_owner(firc_dns_pipeline_t *p, const firc_dns_msg_t *query,
-                                                     const firc_ip_t *client)
-{
-    if (p == NULL || p->snapshot == NULL || query == NULL) { return NULL; }
-    char qname[FIRC_DNS_MAX_NAME * 4 + 2];
-    if (!firc_dns_msg_queried_name(query, qname, sizeof(qname))) { return NULL; }
-    return firc_ruleset_snapshot_owner(p->snapshot, qname, client, p->policy_fn, p->device_fn, p->policy_ud, NULL);
 }
 
 void firc_dns_pipeline_note_answered(firc_dns_pipeline_t *p, const firc_dns_msg_t *query, const uint8_t *resp,

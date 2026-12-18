@@ -21,6 +21,7 @@
 #include "firc/rulesnap.h"
 #include "firc/ruleset.h"
 #include "firc/models.h"
+#include "firc/resolveroute.h"
 #include "firc/subparse.h"
 #include "firc/sub_fetch.h"
 #include "firc/sub_worker.h"
@@ -996,6 +997,88 @@ TEST taking_subnets_keeps_both_families_on_allocation_failure(void) {
     PASS();
 }
 
+static firc_dns_msg_t *oom_query(const char *label, const char *tld)
+{
+    uint8_t b[64] = {0};
+    b[1] = 0x42;
+    b[2] = 0x01;
+    b[5] = 1;
+    size_t p = 12;
+    b[p++] = (uint8_t)strlen(label);
+    memcpy(b + p, label, strlen(label));
+    p += strlen(label);
+    b[p++] = (uint8_t)strlen(tld);
+    memcpy(b + p, tld, strlen(tld));
+    p += strlen(tld);
+    p++;
+    b[p + 1] = FIRC_DNS_TYPE_A;
+    b[p + 3] = 1;
+    p += 4;
+    firc_dns_msg_t *m = NULL;
+    return firc_dns_msg_parse(b, p, &m) == FIRC_OK ? m : NULL;
+}
+
+static firc_group_t *oom_answer_group(firc_config_t *cfg, const char *iface, uint8_t id, const char *name,
+                                      const char *answer)
+{
+    firc_group_t *g = firc_group_new();
+    firc_strset(&g->name, iface);
+    firc_strset(&g->iface, iface);
+    g->enable = true;
+    g->id.b[3] = id;
+    firc_rule_t *r = firc_rule_new();
+    r->id = test_random_id();
+    firc_strset(&r->type, "domain");
+    firc_strset(&r->rule, name);
+    firc_strset(&r->answer, answer);
+    r->enable = true;
+    firc_group_add_rule(g, r);
+    firc_config_add_group(cfg, g);
+    return g;
+}
+
+TEST an_answer_that_cannot_be_held_is_servfail_never_the_name_asked(void) {
+    firc_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    oom_answer_group(&cfg, "nwg0", 7, "pin.test", "10.8.0.5");
+    oom_answer_group(&cfg, FIRC_IFACE_HOSTS, 8, "lan.test", "10.0.0.1");
+    firc_dns_pipeline_t *pl = firc_dns_pipeline_create();
+    firc_resolve_router_t *router = firc_resolve_router_new(pl);
+    ASSERT(pl != NULL && router != NULL);
+    firc_dns_pipeline_set_snapshot(pl, firc_ruleset_snapshot_build(&cfg));
+    firc_ip_t client = {{192, 168, 1, 5}, 4};
+    const char *labels[] = {"pin", "lan"};
+    const uint8_t ids[] = {7, 8};
+    for (size_t i = 0; i < 2; i++) {
+        firc_dns_msg_t *q = oom_query(labels[i], "test");
+        ASSERT(q != NULL);
+        firc_dnsproxy_route_t out;
+        ASSERT(firc_resolve_router_decide(router, q, &client, &out));
+        ASSERT(out.hosts != NULL);
+        ASSERT_FALSE(out.servfail);
+        free(out.hosts);
+        memset(&out, 0x5a, sizeof(out));
+        arm(0);
+        bool decided = firc_resolve_router_decide(router, q, &client, &out);
+        long seen = intercepted();
+        disarm();
+        firc_dns_msg_free(q);
+        ASSERT_EQ(1, seen);
+        ASSERT(decided);
+        ASSERT(out.servfail);
+        ASSERT(out.hosts == NULL);
+        ASSERT_FALSE(out.blocked);
+        ASSERT_EQ_FMT((size_t)0, out.n_servers, "%zu");
+        ASSERT_EQ(ids[i], out.group_id.b[3]);
+        ASSERT_EQ(ids[i], out.owner.b[3]);
+    }
+    firc_resolve_router_free(router);
+    firc_dns_pipeline_destroy(pl);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 TEST adding_many_wildcards_reallocates_logarithmically(void) {
     enum { N = 4096 };
     firc_matcher_t *m = firc_matcher_new();
@@ -1038,5 +1121,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_failed_map_or_close_set_leaves_the_commands_as_they_were);
     RUN_TEST(a_flush_that_cannot_be_queued_closes_at_once);
     RUN_TEST(adding_many_wildcards_reallocates_logarithmically);
+    RUN_TEST(an_answer_that_cannot_be_held_is_servfail_never_the_name_asked);
     GREATEST_MAIN_END();
 }

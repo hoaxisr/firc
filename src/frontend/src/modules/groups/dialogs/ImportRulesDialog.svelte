@@ -9,12 +9,18 @@
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
 
+  import type { AnswerMode } from "../../../data/iface-choices";
   import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
   import { defaultRule } from "../../../utils/defaults";
-  import { parseImportLine, type ParsedLine } from "../../../utils/import-lines";
+  import { parseImportLine, reasonLabel, type ParsedLine } from "../../../utils/import-lines";
   import { MOD } from "../../../utils/keys";
 
-  let { open = $bindable(false), group_index = null, hosts = false } = $props();
+  let {
+    open = $bindable(false),
+    group_index = null,
+    mode = "none",
+  }: { open?: boolean; group_index?: number | null; mode?: AnswerMode } = $props();
+  const hosts = $derived(mode === "hosts");
 
   const dispatch = createEventDispatcher();
 
@@ -134,12 +140,12 @@
   }
 
   function getParsedData(text: string, ruleType: RuleTypeValue): ParsedLine[] {
-    return text.split(/[\n,]+/).flatMap((line) => parseImportLine(line, ruleType, hosts));
+    return text.split(/[\n,]+/).flatMap((line) => parseImportLine(line, ruleType, mode));
   }
 
   async function selectFirstInvalid() {
     for (const match of import_rules_text.matchAll(/[^\n,]+/g)) {
-      const line = parseImportLine(match[0], selectedRuleType, hosts).find(
+      const line = parseImportLine(match[0], selectedRuleType, mode).find(
         (l) => !l.isValid && l.rule && !l.rule.startsWith("#"),
       );
       if (!line) continue;
@@ -289,6 +295,9 @@
               {#if line.answer}
                 <span class="line-rewritten line-answer">&rarr; {line.answer}</span>
               {/if}
+              {#if line.reason}
+                <span class="line-reason">{reasonLabel(line.reason, t)}</span>
+              {/if}
               {#if line.type !== null}
                 <span
                   class="badge"
@@ -416,6 +425,33 @@
     overflow: hidden;
     text-overflow: ellipsis;
     flex: 1;
+  }
+
+  .line-row:has(.line-answer) .line-text {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 65%;
+  }
+
+  .line-answer {
+    flex: 1 1 0;
+    min-width: min(7rem, 30%);
+  }
+
+  .line-row:has(.line-reason) .line-text {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+  }
+
+  .line-reason {
+    flex: 1 1 0;
+    min-width: 5rem;
+    text-align: right;
+    font-size: 0.8rem;
+    line-height: 1.2;
+    color: var(--red);
+    white-space: normal;
   }
 
   .line-row.invalid .line-text {

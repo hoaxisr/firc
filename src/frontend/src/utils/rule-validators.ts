@@ -1,5 +1,7 @@
 import { parseV4, parseV6 } from "./device-validators";
 
+export { isSinkAnswer } from "./device-validators";
+
 function isValidNamePattern(pattern: string, allowGlob: boolean): boolean {
   const folded = pattern.replace(/^[ \t]+|[ \t]+$/g, "").replace(/\.$/, "");
   if (folded === "") return false;

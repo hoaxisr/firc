@@ -20,7 +20,8 @@ typedef struct firc_group_snapshot {
     bool cloudflare;
     bool dns_only;
     bool no_fallback;
-    firc_hosts_table_t *hosts;
+    bool hosts_group;
+    firc_hosts_table_t *answers;
 } firc_group_snapshot_t;
 
 typedef struct firc_ruleset_snapshot {

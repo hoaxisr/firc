@@ -522,6 +522,12 @@ static void write_group_error(firc_http_res_t *res, const char *msg, const char 
     firc_http_res_write_json(res, 400, o);
 }
 
+static void write_rule_refusal(firc_http_res_t *res, const char *msg, const char *why, size_t idx) {
+    char field[32];
+    snprintf(field, sizeof(field), "rules[%zu].answer", idx);
+    write_group_error(res, msg, why == why_answer_not_string ? field : NULL, "");
+}
+
 static firc_err_t ifaces_from_req(const cJSON *req, firc_group_t *group, const char **err_msg, const char **err_field,
                                   char *msgbuf, size_t msgbuf_len) {
     const cJSON *j = cJSON_GetObjectItemCaseSensitive(req, "interface");
@@ -678,6 +684,11 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
                                         : (existing != NULL ? existing->name : NULL);
                 *err_msg = locate_rule(msgbuf, msgbuf_len, gname, get_string(rule_j, "type"),
                                        get_string(rule_j, "rule"), i, rule_why);
+                if (rule_why == why_answer_not_string) {
+                    static _Thread_local char answer_field[32];
+                    snprintf(answer_field, sizeof(answer_field), "rules[%d].answer", i);
+                    *err_field = answer_field;
+                }
                 firc_id_set_free(&baseline.ids);
                 firc_group_free(group);
                 return FIRC_ERR_INVAL;
@@ -1347,7 +1358,7 @@ static void handle_create_rule(firc_http_req_t *req, firc_http_res_t *res, void 
         const char *msg = locate_rule(msgbuf, sizeof(msgbuf), NULL, get_string(json, "type"),
                                       get_string(json, "rule"), (int)group->n_rules, why);
         cJSON_Delete(json);
-        firc_http_res_write_error(res, 400, msg);
+        write_rule_refusal(res, msg, why, group->n_rules);
         return;
     }
     cJSON_Delete(json);
@@ -1407,7 +1418,7 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
             locate_rule(msgbuf, sizeof(msgbuf), NULL, get_string(json, "type"),
                         get_string(json, "rule"), (int)idx, why);
         cJSON_Delete(json);
-        firc_http_res_write_error(res, 400, msg);
+        write_rule_refusal(res, msg, why, idx);
         return;
     }
     firc_rule_t *fresh = firc_rule_new();

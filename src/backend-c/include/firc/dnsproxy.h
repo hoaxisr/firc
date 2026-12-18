@@ -40,11 +40,12 @@ typedef struct firc_dnsproxy_config {
 /* May modify msg, not keep or free it; PASS sends the original bytes regardless. */
 typedef firc_dns_verdict_t (*firc_dnsproxy_msg_cb)(firc_dns_msg_t *msg, const firc_ip_t *client,
                                                    const char *network, firc_dns_resolver_t resolver,
-                                                   void *ud);
+                                                   bool answered, void *ud);
 
 /* Answers a_msg, the A answer the callback asked AAAA for, from that AAAA answer (NULL: none came); PASS sends a_msg. */
 typedef firc_dns_verdict_t (*firc_dnsproxy_cross_cb)(firc_dns_msg_t *a_msg, const firc_dns_msg_t *aaaa_msg,
-                                                     const firc_ip_t *client, firc_dns_resolver_t resolver, void *ud);
+                                                     const firc_ip_t *client, firc_dns_resolver_t resolver,
+                                                     bool answered, void *ud);
 
 /* NULL asks no AAAA: FIRC_DNS_ASK_AAAA is then PASS. Loop thread, or before start. */
 void firc_dnsproxy_set_cross(firc_dnsproxy_t *p, firc_dnsproxy_cross_cb fn, void *ud);
@@ -120,6 +121,7 @@ typedef struct firc_dnsproxy_route {
     firc_block_answer_t answer;
     firc_id_t owner;
     struct firc_hosts_reply *hosts;
+    bool servfail;
 } firc_dnsproxy_route_t;
 
 /* True, with *out filled, when the query goes through a group's tunnel. */

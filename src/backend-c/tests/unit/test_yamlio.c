@@ -3035,43 +3035,51 @@ TEST a_hosts_rule_without_answer_is_refused(void)
     PASS();
 }
 
-TEST an_answer_outside_a_hosts_group_is_refused(void)
+static firc_err_t load_answer_group(firc_config_t *cfg, const char *iface, const char *answer)
 {
-    static const char *const ifaces[] = {"nwg0", "block", "dns\n    resolve:\n      server: 9.9.9.9", "[nwg0, nwg1]"};
+    char doc[480];
+    snprintf(doc, sizeof(doc),
+             "groups:\n  - id: 0000b007\n    name: R\n    interface: %s\n    rules:\n"
+             "      - id: 0000c003\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: %s\n",
+             iface, answer);
+    if (firc_config_init_defaults(cfg) != FIRC_OK) { return FIRC_ERR_INVAL; }
+    return load_str(cfg, doc);
+}
+
+TEST a_yaml_routing_answer_loads(void)
+{
+    static const char *const ifaces[] = {"nwg0", "[nwg0, nwg1]"};
     for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
-        char doc[400];
-        snprintf(doc, sizeof(doc),
-                 "groups:\n  - id: 0000b007\n    name: R\n    interface: %s\n    rules:\n"
-                 "      - id: 0000c003\n        rule: nas.lan\n        type: domain\n        enable: true\n        answer: 192.168.1.10\n",
-                 ifaces[i]);
         firc_config_t cfg;
-        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-        if (load_str(&cfg, doc) != FIRC_ERR_INVAL) { FAILm(ifaces[i]); }
+        ASSERT_EQm(ifaces[i], FIRC_OK, load_answer_group(&cfg, ifaces[i], "10.8.0.5"));
+        ASSERT_STR_EQm(ifaces[i], "10.8.0.5", cfg.groups[0]->rules[0]->answer);
         firc_config_clear(&cfg);
     }
-    firc_group_t *g = firc_group_new();
-    ASSERT(g != NULL);
-    const char *const names[] = {"nwg0"};
-    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
-    firc_rule_t *a = firc_rule_new();
-    firc_rule_t *b = firc_rule_new();
-    ASSERT(a != NULL && b != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
-    ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "a.lan"));
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "domain"));
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "b.lan"));
-    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
-    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, b));
-    const char *field = NULL;
-    size_t idx = 0;
-    ASSERT_EQ(NULL, firc_group_hosts_check(g, &field, &idx));
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->answer, "192.168.1.10"));
-    ASSERT_STR_EQ("answer is only for a rule of a hosts group", firc_group_hosts_check(g, &field, &idx));
-    ASSERT_STR_EQ("answer", field);
-    ASSERT_EQ(1u, (unsigned)idx);
-    firc_group_free(g);
     PASS();
 }
+
+TEST a_yaml_sink_answer_in_a_routing_group_is_refused(void)
+{
+    static const char *const sinks[] = {"127.0.0.5", "0.0.0.0", "'::1'", "'::ffff:127.0.0.1'"};
+    for (size_t i = 0; i < sizeof(sinks) / sizeof(sinks[0]); i++) {
+        firc_config_t cfg;
+        if (load_answer_group(&cfg, "nwg0", sinks[i]) != FIRC_ERR_INVAL) { FAILm(sinks[i]); }
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
+TEST a_yaml_answer_in_a_block_group_is_refused(void)
+{
+    static const char *const ifaces[] = {"block", "blackhole", "dns\n    resolve:\n      server: 9.9.9.9"};
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        firc_config_t cfg;
+        if (load_answer_group(&cfg, ifaces[i], "10.8.0.5") != FIRC_ERR_INVAL) { FAILm(ifaces[i]); }
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
 
 TEST a_subnet_rule_in_a_hosts_group_is_refused(void)
 {
@@ -3355,7 +3363,9 @@ int main(int argc, char **argv)
     RUN_TEST(hosts_cannot_be_one_of_several);
     RUN_TEST(a_hosts_group_has_no_kernel_and_no_pool);
     RUN_TEST(a_hosts_rule_without_answer_is_refused);
-    RUN_TEST(an_answer_outside_a_hosts_group_is_refused);
+    RUN_TEST(a_yaml_routing_answer_loads);
+    RUN_TEST(a_yaml_sink_answer_in_a_routing_group_is_refused);
+    RUN_TEST(a_yaml_answer_in_a_block_group_is_refused);
     RUN_TEST(a_subnet_rule_in_a_hosts_group_is_refused);
     RUN_TEST(cloudflare_on_a_hosts_group_fails_the_load);
     RUN_TEST(an_answer_round_trips_through_yaml);
