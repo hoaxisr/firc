@@ -503,7 +503,7 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Desync2 netns e2e skipped::src/tunvless/src/main.c has no --desync2-id yet (PR-4 S5 integration pending)"
+            echo "::notice title=Desync2 netns e2e skipped::src/tunvless/src/main.c has no --desync2-id (manual Desync2 CLI not present in this revision)"
           fi
 
       - name: Install tools

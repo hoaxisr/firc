@@ -20,8 +20,8 @@
  * all timing explicitly with now_ms / wait_ms values; the small internal mutex
  * only makes each ledger operation atomic and is held briefly (no callbacks,
  * no blocking waits, no I/O).  Fake process tables/spawn/waitpid/ready events
- * exercise the full lifecycle in tests; the next integration stage wires the
- * real tunsup/tunrun spawn/reap/ready events and tunsnap FD export.
+ * exercise the full lifecycle in tests; tunsup/tunrun wires the real
+ * spawn/reap/ready events and tunsnap FD export.
  *
  * One ledger per supervisor process:
  *   - FIRC_ADMIT_REGISTRY_BUDGET (4 MiB) bounds the sum of resident PR-1

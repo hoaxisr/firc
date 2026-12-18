@@ -707,7 +707,6 @@ e2e: $(O)/tunvless $(T)/dsyplay $(T)/dsymempre
 	TUNVLESS=$(O)/tunvless sh tests/tlsrss.sh
 	sh tests/run-tun-gso.sh
 	DSYPLAY=$(T)/dsyplay sh tests/desync-tcp.sh
-	TUNVLESS=$(O)/tunvless D2_ARTIFACT_DIR=$(O)/artifacts/flow sh tests/desync2/run-netns.sh flow
 
 clean:
 	rm -rf $(O)

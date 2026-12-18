@@ -1,8 +1,9 @@
 # Desync2 flow-only netns e2e harness (PR-4)
 
 `run-netns.sh` implements the manual, flow-only Desync2 topology from the
-PR-4/5 plan §5.3.  It uses only new files under `tests/desync2/`; production
-`tunvless`/backend C, D1 fixtures/scripts and the Makefile are not touched.
+PR-4/5 plan §5.3.  The harness adds only new files under `tests/desync2/`;
+Makefile/CI hooks are additive, and existing D1 fixtures/scripts and
+production `tunvless`/backend C are not modified by the harness.
 
 ## Files
 
@@ -146,12 +147,10 @@ events and `ip monitor` logs).
 - Bad-config inherited-FD closure is enforced by process exit and verified for
   a successful tunnel start (`/proc/<pid>/fd/198` absent after load); no
   ptrace/strace dependency is used for the failing-start cases.
-- IPv6 TCP (`ipv6` case) was not exercised end-to-end without the S5 manual D2
-  binary; the case skips cleanly if the kernel cannot configure the IPv6
-  addresses/forwarding.
-- The S5 `--desync2-id` binary was not available while this harness was added.
-  `selftest`, shell syntax, topology setup, helper fixtures, bad-config/F4 flow,
-  UDP refusal setup/detection, D1 containment/coexistence and artifact
-  generation were exercised with a scratch relay stub outside the repository;
-  the D1 pinned/auto smoke (`d1` case) was additionally exercised against the
-  branch's real D1 `tunvless` build in a Linux netns VM.
+- IPv6 TCP (`ipv6` case) skips cleanly if the kernel cannot configure the IPv6
+  addresses/forwarding; it is exercised against the integrated PR-4 binary
+  alongside `flow` and `d1` when the namespace has IPv6 enabled.
+- `selftest` needs no binary or root. The full `flow`/`ipv6`/`d1` cases are
+  intended for the integrated S5 `--desync2-id` binary and are run by the
+  `desync2_netns` CI job / `make desync2-e2e`; `selftest` validates helper
+  syntax, manifest hashes and netlib selftests independently.

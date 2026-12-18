@@ -43,7 +43,7 @@
 #define FIRC_TUNSNAP_CACHE_MAX_GENERATIONS 2u
 #define FIRC_TUNSNAP_CACHE_MAX_BYTES ((size_t)4u * 1024u * 1024u)
 
-/* Agreed child FD number used by the next supervisor integration stage. */
+/* Agreed child FD number used by supervisor integration (`firc_tunsup`). */
 #define FIRC_TUNSNAP_CHILD_FD 198
 
 typedef struct firc_tunsnap_cache firc_tunsnap_cache_t;
