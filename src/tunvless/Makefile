@@ -59,6 +59,11 @@ DESYNC2_ENGINE_SRC := src/desync2/d2engine.c
 DESYNC2_CORE_SRC := $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_ENGINE_SRC)
 DESYNC2_D2BOOT_SRC := src/desync2/d2boot.c
 DESYNC2_DIAL_SRC := src/desync2/d2dial.c
+# PR-5 S7 raw core (runtime probe, pure raw plan/frames, repair/fixation,
+# send scheduler, lease seam).  S8 wires these into d2engine/d2dial and adds
+# them to DESYNC2_CORE_SRC (production tunvless link).
+DESYNC2_CAPS_SRC := src/desync2/d2caps.c
+DESYNC2_RAW_SRC := src/desync2/d2raw.c
 PR1_JSONFREE_SRC := \
     ../backend-c/src/strategy/strategy_error.c \
     ../backend-c/src/strategy/requirements.c \
@@ -225,7 +230,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -431,6 +436,14 @@ $(T)/d2_bootmatch: tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_POOL_SRC
 $(T)/d2_dialmatch: tests/d2_dialmatch.c tests/d2_testir.h $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_dialmatch.c $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) -lpthread
+
+$(T)/d2capsmatch: tests/d2capsmatch.c $(DESYNC2_CAPS_SRC) $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/d2capsmatch.c $(DESYNC2_CAPS_SRC)
+
+$(T)/d2rawmatch: tests/d2rawmatch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_RAW_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2rawmatch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_RAW_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC)
 
 $(T)/dsydsmmatch: tests/dsydsmmatch.c src/desync/dsydsm.c src/desync/dsydsm.h tests/unit.h
 	@mkdir -p $(T)
