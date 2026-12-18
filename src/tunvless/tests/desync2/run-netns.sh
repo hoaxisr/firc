@@ -240,7 +240,6 @@ cleanup() {
   _rc=$?
   trap - EXIT INT TERM
   exec 7>&- 2>/dev/null || true
-  exec 198<&- 2>/dev/null || true
   for _p in ${MONP:-} ${TP:-} ${PP:-} ${D1P:-} ${AUXP:-}; do
     [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
   done
@@ -501,6 +500,23 @@ client_run() { # tag out args...
   return 0
 }
 
+# Exec a command with a snapshot fixture inherited verbatim at FD 198.
+# POSIX sh (dash) cannot express redirections above fd 9, so the helper opens
+# the file and duplicates it to 198 before exec; the shell never owns fd 198.
+run_with_snapshot_fd() { # fixture cmd [args...]
+  _rw_snap=$1
+  shift
+  PYTHONDONTWRITEBYTECODE=1 "$PYBIN" -I -B -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+if fd != 198:
+    os.dup2(fd, 198)
+    os.close(fd)
+os.set_inheritable(198, True)
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$_rw_snap" "$@"
+}
+
 stop_d2() { if [ -n "${TP:-}" ]; then reap "$TP"; TP=""; fi; }
 stop_d1() { if [ -n "${D1P:-}" ]; then reap "$D1P"; D1P=""; fi; }
 
@@ -513,8 +529,7 @@ start_d2() { # fixture id [extra args...]
   printf '\n=== d2 start #%s fixture=%s id=%s args=%s ===\n' "$TUN_N" "$(basename "$_sfix")" "$_sid" "$*" >> "$ART/tun.log"
   (
     cd "$WORK" || exit 1
-    exec 198<"$_sfix" || exit 1
-    exec ip netns exec d2r "$BIN" --desync --desync2-id "$_sid" --desync2-snapshot-fd 198 \
+    run_with_snapshot_fd "$_sfix" ip netns exec d2r "$BIN" --desync --desync2-id "$_sid" --desync2-snapshot-fd 198 \
         --control -d d20 -a 203.0.113.1/32 --tcp-port 3600 --tcp-pool 198.18.0.0/15 "$@" \
         < "$CTL_FIFO" > "$EV" 2>> "$ART/tun.log"
   ) &
@@ -674,8 +689,7 @@ badcfg_run() { # tag fixture desc [argv...]
   printf '\n=== badcfg %s (%s) args=%s ===\n' "$_btag" "$_bdesc" "$*" >> "$ART/tun.log"
   (
     cd "$WORK" || exit 1
-    exec 198<"$_bfix" || exit 1
-    exec timeout 10 ip netns exec d2r "$BIN" --desync --control -d d20 -a 203.0.113.1/32 \
+    run_with_snapshot_fd "$_bfix" timeout 10 ip netns exec d2r "$BIN" --desync --control -d d20 -a 203.0.113.1/32 \
         --tcp-port 3600 --tcp-pool 198.18.0.0/15 "$@" < /dev/null > "$_bevent" 2>> "$ART/tun.log"
   ) &
   BPID=$!

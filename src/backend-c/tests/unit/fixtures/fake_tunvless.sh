@@ -87,7 +87,15 @@ fi
 CR=$(printf '\r')
 d2_read_snapshot() {
     if [ -n "${FAKE_D2_FD_OUT:-}" ]; then
-        cat <&198 > "$FAKE_D2_FD_OUT" 2>/dev/null || printf 'FD_READ_FAILED\n' > "$FAKE_D2_FD_OUT"
+        # POSIX sh (dash) has no redirection syntax for fd numbers above 9;
+        # open the inherited descriptor through the platform fd namespace.
+        if [ -e /proc/self/fd/198 ]; then
+            cat /proc/self/fd/198 > "$FAKE_D2_FD_OUT" 2>/dev/null || printf 'FD_READ_FAILED\n' > "$FAKE_D2_FD_OUT"
+        elif [ -e /dev/fd/198 ]; then
+            cat /dev/fd/198 > "$FAKE_D2_FD_OUT" 2>/dev/null || printf 'FD_READ_FAILED\n' > "$FAKE_D2_FD_OUT"
+        else
+            printf 'FD_READ_FAILED\n' > "$FAKE_D2_FD_OUT"
+        fi
     fi
 }
 d2_wait_start() {
