@@ -289,6 +289,7 @@ struct firc_tunsup {
     uint32_t d2_launch_timeout_ms;
     firc_tun_export_fd_fn export_fn;
     void *export_ud;
+    int spawn_fail_errno_for_test;
     char *snap_fallback_dir;
     bool b4_shutdown;
 };
@@ -1554,7 +1555,9 @@ static int start_child(firc_tunsup_t *s, const char *const argv[], int *snap_fd,
         rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
     }
     if (rc == 0) {
-        rc = posix_spawnp(pid, s->binary, &fa, &attr, (char *const *)argv, environ);
+        rc = s->spawn_fail_errno_for_test != 0
+                 ? s->spawn_fail_errno_for_test
+                 : posix_spawnp(pid, s->binary, &fa, &attr, (char *const *)argv, environ);
     }
     if (attr_ok) {
         posix_spawnattr_destroy(&attr);
@@ -5096,6 +5099,13 @@ void firc_tunsup_set_export_fd_for_test(firc_tunsup_t *s, firc_tun_export_fd_fn 
     if (s != NULL) {
         s->export_fn = fn;
         s->export_ud = ud;
+    }
+}
+
+void firc_tunsup_set_spawn_fail_for_test(firc_tunsup_t *s, int err)
+{
+    if (s != NULL) {
+        s->spawn_fail_errno_for_test = err;
     }
 }
 

@@ -4129,7 +4129,7 @@ TEST a_retarget_with_both_targets_up_sends_down_then_up(void)
     ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "w", FIRC_TUN_ST_UP, 3000));
     pid_t pd = pid_of(&f, "tunvless0");
     ASSERT(pd > 0);
-    char base[8192], expect[8192];
+    char base[sizeof g_in], expect[sizeof g_in + 32];
     snprintf(base, sizeof base, "%s", stdin_of(&f, "tunvless0"));
     /* The initial sequence may include a down if the desync child became ready
        before its target; both targets are up now, so retargeting must send down then up. */

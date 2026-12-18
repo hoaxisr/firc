@@ -197,6 +197,7 @@ void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms); /* test seam:
 typedef firc_err_t (*firc_tun_export_fd_fn)(const firc_tunsnap_handle_t *handle, const char *fallback_dir,
                                             firc_tunsnap_fd_result_t *out, firc_strategy_error_t *err, void *ud);
 void firc_tunsup_set_export_fd_for_test(firc_tunsup_t *s, firc_tun_export_fd_fn fn, void *ud);
+void firc_tunsup_set_spawn_fail_for_test(firc_tunsup_t *s, int err);
 void firc_tunsup_set_d2_gate_wait_ms_for_test(firc_tunsup_t *s, uint32_t ms);
 void firc_tunsup_set_d2_launch_timeout_ms_for_test(firc_tunsup_t *s, uint32_t ms);
 void firc_tunsup_set_snapshot_fallback_dir_for_test(firc_tunsup_t *s, const char *dir);
