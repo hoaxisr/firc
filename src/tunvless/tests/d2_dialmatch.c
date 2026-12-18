@@ -505,7 +505,8 @@ static void test_applied_relay_zero_alloc(void) {
     check("relay read EAGAIN no data", 0, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
     check("relay read EAGAIN got 0", 0, got);
     g_fake.recv_eof = 1;
-    check("relay read EOF error", -1, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
+    check("relay read EOF READ_CLOSED", READ_CLOSED,
+          ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
     g_fake.recv_eof = 0;
     check("relay due", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("relay due next -1", -1, next);
@@ -1174,7 +1175,10 @@ static void test_relay_2mib_stream_partial_eagain(void) {
     }
     g_fake.auto_partial = 1;
     g_fake.auto_max = 4096;
-    g_fake.auto_eagain_every = 5;
+    /* 4096 * 4 == the 16384 call chunk: with every=6 (non-divisor) EAGAIN lands
+     * mid-call after 8192 bytes (partial write + EAGAIN), genuinely exercising
+     * the relay tail instead of always failing at off==0. */
+    g_fake.auto_eagain_every = 6;
     g_fake.auto_calls = 0;
     size_t off = 0;
     const size_t total = sizeof g_stream;
@@ -1295,6 +1299,14 @@ static void test_real_loopback_sys_io(void) {
     check("real-io finish shutdown", SEND_OK, ops->finish(&g_ctx, g_sess));
     unsigned char eofb = 0;
     check("real-io server sees FIN", 0, read(peer, &eofb, 1));
+    check("real-io server shutdown write", 0, shutdown(peer, SHUT_WR));
+    struct pollfd epfd = { .fd = rfd, .events = POLLIN };
+    check_ok("real-io EOF readable", poll(&epfd, 1, 1000) > 0);
+    const unsigned char *eofp = NULL;
+    size_t eofgot = 1;
+    check("real-io adapter clean EOF READ_CLOSED", READ_CLOSED,
+          ops->read(g_sess, rx, sizeof rx, &eofp, &eofgot));
+    check("real-io clean EOF got 0", 0, eofgot);
     ops->close(g_sess);
     check("real-io fd closed", 1, fd_is_closed(rfd));
     (void)close(peer);

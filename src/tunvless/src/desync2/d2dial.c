@@ -863,7 +863,7 @@ static int d2d_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
             *got = (size_t)r;
             return 0;
         }
-        if (r == 0) { return -1; }
+        if (r == 0) { return READ_CLOSED; }
         if (errno == EINTR) { continue; }
         if (errno == EAGAIN || errno == EWOULDBLOCK) { return 0; }
         return -1;
