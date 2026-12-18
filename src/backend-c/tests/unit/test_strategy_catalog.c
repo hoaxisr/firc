@@ -272,7 +272,7 @@ TEST catalog_rejects_tampered_d2_identity_and_integrity(void) {
     ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(DOC_B, strlen(DOC_B), &copy, &err));
     memcpy(copy->id, orig->id, sizeof copy->id);
     memcpy(copy->id_digest, orig->id_digest, sizeof copy->id_digest);
-    memcpy(copy->ir.id_digest, orig->id_digest, sizeof copy->ir.id_digest);
+    memcpy(copy->ir->id_digest, orig->id_digest, sizeof copy->ir->id_digest);
     ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(copy, why, sizeof why));
     ASSERT_EQ(FIRC_ERR_PROTO, firc_strategy_catalog_add_d2(cat, copy, "collision.json", &err));
     ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
@@ -281,7 +281,7 @@ TEST catalog_rejects_tampered_d2_identity_and_integrity(void) {
     firc_d2_strategy_free(copy);
     copy = NULL;
     ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(DOC_B, strlen(DOC_B), &copy, &err));
-    copy->ir.asset_data[0] ^= 0x55u;
+    ((uint8_t *)(uintptr_t)firc_d2_ir_asset_data(copy->ir))[0] ^= 0x55u;
     ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(copy, why, sizeof why));
     ASSERT_EQ(FIRC_ERR_PROTO, firc_strategy_catalog_add_d2(cat, copy, "tampered-ir.json", &err));
     firc_d2_strategy_free(copy);

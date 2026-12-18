@@ -8,6 +8,7 @@
 #include "firc/err.h"
 #include "firc/strategy.h"
 #include "firc/strategy_ir.h"
+#include "firc/strategy_limits.h"
 
 /*
  * Versioned binary snapshot contract for passing the unified strategy catalog
@@ -23,9 +24,11 @@
  *     or invalidate learned statistics.
  *
  * All multi-byte integers are little-endian.  Entries are sorted strictly by
- * ID.  Hard limits: <= 103 entries, <= 32 external D2 documents, <= 2 MiB
- * total snapshot bytes, <= 256 KiB canonical definition and <= 256 KiB encoded
- * IR per D2 entry, plus per-entry metadata bounds from firc/strategy.h.
+ * ID.  Resource limits come from firc/strategy_limits.h: <= 103 entries,
+ * <= 32 external D2 documents, <= 2 MiB total serialized snapshot bytes,
+ * <= 64 KiB resident per D2 strategy and <= 512 KiB resident for the D2 set in
+ * each decoded snapshot.  Errors (including limit exhaustion and allocation
+ * failure) are atomic and free all partial state.
  *
  * Header (56 bytes):
  *   0..7   "FIRCSN01"
@@ -56,9 +59,6 @@
 #define FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN 8u
 #define FIRC_STRATEGY_SNAPSHOT_ABI_VERSION 1u
 #define FIRC_STRATEGY_SNAPSHOT_HEADER_LEN 56u
-#define FIRC_STRATEGY_SNAPSHOT_MAX_BYTES FIRC_STRATEGY_CATALOG_MAX_BYTES
-#define FIRC_STRATEGY_SNAPSHOT_MAX_ENTRIES FIRC_STRATEGY_MAX_ENTRIES
-#define FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS FIRC_STRATEGY_MAX_D2_DOCUMENTS
 
 typedef struct firc_snapshot_entry {
     char id[FIRC_STRATEGY_ID_BUF];
@@ -74,9 +74,9 @@ typedef struct firc_snapshot_entry {
     size_t n_tags;
     char **tags;
     firc_d1_descriptor_t d1; /* valid when source == FIRC_SOURCE_BUILTIN_D1 */
-    uint8_t *canonical;      /* D2 only, malloc'd */
+    uint8_t *canonical;      /* D2 only, exact-size malloc'd */
     size_t canonical_len;
-    firc_d2_ir_t *ir;        /* D2 only, malloc'd */
+    firc_d2_ir_t *ir;        /* D2 only, compact malloc'd IR */
 } firc_snapshot_entry_t;
 
 typedef struct firc_snapshot {
@@ -86,8 +86,9 @@ typedef struct firc_snapshot {
 } firc_snapshot_t;
 
 /*
- * Serializes a catalog immutable snapshot.  *out is malloc'd (caller frees).
- * Optional why receives the reason on failure.
+ * Serializes a catalog immutable snapshot into an exact-size malloc'd buffer
+ * (caller frees).  Optional why receives the reason on failure; *out is NULL
+ * and *out_len is 0 on failure.
  */
 firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
                                          uint8_t **out, size_t *out_len,
@@ -95,13 +96,19 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
 
 /*
  * Strictly decodes and validates a snapshot (magic/ABI/length/hash, ordering,
- * metadata UTF-8, ID/digest consistency, IR decode/re-validation and canonical
- * definition match).  On success out must be released with firc_snapshot_free.
+ * metadata, ID/digest consistency, compact IR decode/re-validation, canonical
+ * definition match and resident/serialized limits).  On failure *out is zeroed
+ * and all partial allocations are freed.  On success release with
+ * firc_snapshot_free.
  */
 firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
                                          firc_snapshot_t *out,
                                          char *why, size_t why_cap);
 
 void firc_snapshot_free(firc_snapshot_t *snapshot);
+
+/* Exact requested allocation bytes of the decoded D2 set / whole snapshot. */
+size_t firc_snapshot_d2_resident_bytes(const firc_snapshot_t *snapshot);
+size_t firc_snapshot_resident_bytes(const firc_snapshot_t *snapshot);
 
 #endif /* FIRC_STRATEGY_SNAPSHOT_H */

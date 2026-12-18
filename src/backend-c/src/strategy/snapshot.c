@@ -8,6 +8,7 @@
 #include "firc/bytebuf.h"
 #include "firc/hash.h"
 #include "firc/utf8.h"
+#include "internal.h"
 
 static firc_err_t snap_fail(firc_err_t err, char *why, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
@@ -20,13 +21,6 @@ static firc_err_t snap_fail(firc_err_t err, char *why, size_t cap, const char *f
         va_end(ap);
     }
     return err;
-}
-
-static bool text_ok(const char *s, size_t max_len, bool allow_empty) {
-    if (s == NULL) { return false; }
-    size_t n = strlen(s);
-    if (n > max_len || (!allow_empty && n == 0)) { return false; }
-    return firc_utf8_valid(s) && !firc_text_has_control(s);
 }
 
 static void format_id(char out[FIRC_STRATEGY_ID_BUF], const char *prefix, const uint8_t digest[32]) {
@@ -73,6 +67,57 @@ static void wr32le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
+static size_t metadata_allocated_bytes(const char *name, const char *description,
+                                       char *const *tags, size_t n_tags) {
+    size_t n = 0;
+    if (name != NULL) { n += strlen(name) + 1u; }
+    if (description != NULL) { n += strlen(description) + 1u; }
+    if (tags != NULL && n_tags > 0) {
+        n += n_tags * sizeof(char *);
+        for (size_t i = 0; i < n_tags; i++) {
+            if (tags[i] != NULL) { n += strlen(tags[i]) + 1u; }
+        }
+    }
+    return n;
+}
+
+static size_t snapshot_d2_payload_bytes(const firc_snapshot_entry_t *e) {
+    size_t total = metadata_allocated_bytes(e->name, e->description, e->tags, e->n_tags);
+    if (e->canonical != NULL) { total += e->canonical_len; }
+    if (e->ir != NULL) { total += firc_d2_ir_resident_bytes(e->ir); }
+    return total;
+}
+
+static size_t snapshot_entry_allocated_bytes(const firc_snapshot_entry_t *e) {
+    size_t total = sizeof *e;
+    if (e->source == FIRC_SOURCE_EXTERNAL_D2) {
+        total += snapshot_d2_payload_bytes(e);
+    } else {
+        total += metadata_allocated_bytes(e->name, e->description, e->tags, e->n_tags);
+    }
+    return total;
+}
+
+size_t firc_snapshot_d2_resident_bytes(const firc_snapshot_t *snapshot) {
+    if (snapshot == NULL) { return 0; }
+    size_t total = 0;
+    for (size_t i = 0; i < snapshot->count; i++) {
+        if (snapshot->entries[i].source == FIRC_SOURCE_EXTERNAL_D2) {
+            total += snapshot_entry_allocated_bytes(&snapshot->entries[i]);
+        }
+    }
+    return total;
+}
+
+size_t firc_snapshot_resident_bytes(const firc_snapshot_t *snapshot) {
+    if (snapshot == NULL) { return 0; }
+    size_t total = 0;
+    for (size_t i = 0; i < snapshot->count; i++) {
+        total += snapshot_entry_allocated_bytes(&snapshot->entries[i]);
+    }
+    return total;
+}
+
 firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
                                          uint8_t **out, size_t *out_len,
                                          char *why, size_t why_cap) {
@@ -82,9 +127,9 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
     *out = NULL;
     *out_len = 0;
     size_t count = firc_strategy_catalog_count(catalog);
-    if (count > FIRC_STRATEGY_SNAPSHOT_MAX_ENTRIES) {
+    if (!firc_strategy_limits_entries_ok(count)) {
         return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds %u entries",
-                         (unsigned)FIRC_STRATEGY_SNAPSHOT_MAX_ENTRIES);
+                         (unsigned)FIRC_STRATEGY_MAX_ENTRIES);
     }
     size_t d2_count = 0;
     for (size_t i = 0; i < count; i++) {
@@ -92,12 +137,15 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
         if (e == NULL) { return snap_fail(FIRC_ERR_INVAL, why, why_cap, "missing catalog entry"); }
         if (e->source == FIRC_SOURCE_EXTERNAL_D2) { d2_count++; }
     }
-    if (d2_count > FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS) {
+    if (!firc_strategy_limits_d2_documents_ok(d2_count)) {
         return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds %u external D2 documents",
-                         (unsigned)FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS);
+                         (unsigned)FIRC_STRATEGY_MAX_D2_DOCUMENTS);
+    }
+    if (!firc_strategy_limits_d2_set_resident_ok(firc_strategy_catalog_d2_resident_bytes(catalog))) {
+        return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "catalog D2 resident set exceeds limit");
     }
     firc_bytebuf_t b;
-    firc_bytebuf_init_bounded(&b, FIRC_STRATEGY_SNAPSHOT_MAX_BYTES);
+    firc_bytebuf_init_bounded(&b, FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
     uint8_t zero_header[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN] = {0};
     firc_err_t err = firc_bytebuf_append(&b, zero_header, sizeof zero_header);
     if (err != FIRC_OK) { goto fail; }
@@ -112,25 +160,17 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
             (e->engine != FIRC_ENGINE_DESYNC1 && e->engine != FIRC_ENGINE_DESYNC2) ||
             ((e->source == FIRC_SOURCE_BUILTIN_D1) != (e->engine == FIRC_ENGINE_DESYNC1)) ||
             (e->protocols == 0 || (e->protocols & ~FIRC_PROTO_KNOWN_MASK) != 0) ||
-            strlen(e->id) != FIRC_STRATEGY_ID_LEN || !text_ok(e->name, FIRC_STRATEGY_NAME_MAX, false) ||
-            !text_ok(e->description, FIRC_STRATEGY_DESCRIPTION_MAX, true) ||
-            e->n_tags > FIRC_STRATEGY_TAGS_MAX ||
-            !text_ok(e->unavailable_reason, FIRC_STRATEGY_UNAVAILABLE_MAX, true)) {
+            strlen(e->id) != FIRC_STRATEGY_ID_LEN ||
+            !firc_strategy_metadata_valid(e->name, e->description, e->tags, e->n_tags) ||
+            !firc_strategy_text_valid(e->unavailable_reason, FIRC_STRATEGY_UNAVAILABLE_MAX, true)) {
             err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "catalog entry %zu is malformed", i);
             goto fail;
         }
-        for (size_t t = 0; t < e->n_tags; t++) {
-            if (!text_ok(e->tags[t], FIRC_STRATEGY_TAG_MAX, false)) {
-                err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "catalog entry %zu tag is malformed", i);
-                goto fail;
-            }
-        }
-        char expected_id[FIRC_STRATEGY_ID_BUF];
-        format_id(expected_id,
-                  e->source == FIRC_SOURCE_BUILTIN_D1 ? FIRC_STRATEGY_ID_PREFIX_D1
-                                                       : FIRC_STRATEGY_ID_PREFIX_D2,
+        char want_id[FIRC_STRATEGY_ID_BUF];
+        format_id(want_id, e->source == FIRC_SOURCE_BUILTIN_D1 ? FIRC_STRATEGY_ID_PREFIX_D1
+                                                               : FIRC_STRATEGY_ID_PREFIX_D2,
                   e->id_digest);
-        if (strcmp(expected_id, e->id) != 0) {
+        if (strcmp(want_id, e->id) != 0) {
             err = snap_fail(FIRC_ERR_PROTO, why, why_cap, "catalog entry %zu id/digest mismatch", i);
             goto fail;
         }
@@ -178,16 +218,16 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
         } else {
             const firc_d2_strategy_t *s = e->handle;
             if (s->canonical == NULL || s->canonical_len == 0 ||
-                s->canonical_len > FIRC_STRATEGY_CANONICAL_MAX_BYTES) {
+                !firc_strategy_limits_serialized_ok(s->canonical_len)) {
                 err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "D2 entry %zu canonical size out of range",
                                 i);
                 goto fail;
             }
             uint8_t *ir_wire = NULL;
             size_t ir_len = 0;
-            err = firc_d2_ir_encode(&s->ir, &ir_wire, &ir_len);
+            err = firc_d2_ir_encode(s->ir, &ir_wire, &ir_len);
             if (err != FIRC_OK) { goto fail; }
-            if (ir_len > FIRC_D2_IR_MAX_BYTES) {
+            if (!firc_strategy_limits_serialized_ok(ir_len)) {
                 free(ir_wire);
                 err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "D2 entry %zu IR size out of range", i);
                 goto fail;
@@ -201,9 +241,8 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
         }
     }
 #undef SNAP_APPEND
-    if (b.len > FIRC_STRATEGY_SNAPSHOT_MAX_BYTES) {
-        err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds %u bytes",
-                        (unsigned)FIRC_STRATEGY_SNAPSHOT_MAX_BYTES);
+    if (!firc_strategy_limits_serialized_ok(b.len)) {
+        err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds serialized limit");
         goto fail;
     }
     uint8_t body_sha[32];
@@ -216,10 +255,14 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
     wr32le(b.data + 16, (uint32_t)count);
     wr32le(b.data + 20, (uint32_t)d2_count);
     memcpy(b.data + 24, body_sha, sizeof body_sha);
-    *out = b.data;
+    uint8_t *exact = malloc(b.len);
+    if (exact == NULL) {
+        err = snap_fail(FIRC_ERR_NOMEM, why, why_cap, "%s", firc_err_str(FIRC_ERR_NOMEM));
+        goto fail;
+    }
+    memcpy(exact, b.data, b.len);
+    *out = exact;
     *out_len = b.len;
-    b.data = NULL;
-    b.len = 0;
     firc_bytebuf_free(&b);
     return FIRC_OK;
 fail:
@@ -287,7 +330,7 @@ static firc_err_t read_text(snap_cursor_t *c, size_t max_len, bool allow_empty, 
     if (s == NULL) { return snap_fail(FIRC_ERR_NOMEM, why, why_cap, "out of memory"); }
     memcpy(s, p, n);
     s[n] = '\0';
-    if (!firc_utf8_valid(s) || firc_text_has_control(s)) {
+    if (!firc_strategy_text_valid(s, max_len, allow_empty)) {
         free(s);
         return snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot string is not safe text");
     }
@@ -307,7 +350,7 @@ void firc_snapshot_free(firc_snapshot_t *snapshot) {
                 free(e->tags);
             }
             free(e->canonical);
-            free(e->ir);
+            firc_d2_ir_free(e->ir);
         }
         free(snapshot->entries);
     }
@@ -324,9 +367,8 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
     if (len < FIRC_STRATEGY_SNAPSHOT_HEADER_LEN) {
         return snap_fail(FIRC_ERR_INVAL, why, why_cap, "truncated snapshot header");
     }
-    if (len > FIRC_STRATEGY_SNAPSHOT_MAX_BYTES) {
-        return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds %u bytes",
-                         (unsigned)FIRC_STRATEGY_SNAPSHOT_MAX_BYTES);
+    if (!firc_strategy_limits_serialized_ok(len)) {
+        return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot exceeds serialized limit");
     }
     if (memcmp(data, FIRC_STRATEGY_SNAPSHOT_MAGIC, FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN) != 0) {
         return snap_fail(FIRC_ERR_INVAL, why, why_cap, "bad snapshot magic");
@@ -342,8 +384,8 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
     if (total != len) {
         return snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot length header mismatch");
     }
-    if (count > FIRC_STRATEGY_SNAPSHOT_MAX_ENTRIES ||
-        d2_count > FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS || d2_count > count) {
+    if (!firc_strategy_limits_entries_ok(count) ||
+        !firc_strategy_limits_d2_documents_ok(d2_count) || d2_count > count) {
         return snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot entry count out of range");
     }
     uint8_t body_sha[32];
@@ -364,6 +406,7 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
     snap_cursor_t c = {data + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
                        len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, 0};
     size_t seen_d2 = 0;
+    size_t d2_resident = 0;
     firc_err_t err = FIRC_OK;
     for (size_t i = 0; i < (size_t)count; i++) {
         firc_snapshot_entry_t *e = &out->entries[i];
@@ -436,7 +479,7 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
         }
         memcpy(e->unavailable_reason, up, ulen);
         e->unavailable_reason[ulen] = '\0';
-        if (!firc_utf8_valid(e->unavailable_reason) || firc_text_has_control(e->unavailable_reason)) {
+        if (!firc_strategy_text_valid(e->unavailable_reason, FIRC_STRATEGY_UNAVAILABLE_MAX, true)) {
             err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu unavailable reason invalid",
                             i);
             goto fail;
@@ -446,7 +489,7 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
         err = read_text(&c, FIRC_STRATEGY_DESCRIPTION_MAX, true, &e->description, why, why_cap);
         if (err != FIRC_OK) { goto fail; }
         uint8_t n_tags = 0;
-        if (!cur_u8(&c, &n_tags) || n_tags > FIRC_STRATEGY_TAGS_MAX) {
+        if (!cur_u8(&c, &n_tags) || !firc_d2_limits_tags_ok(n_tags)) {
             err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu tag count invalid", i);
             goto fail;
         }
@@ -461,12 +504,11 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
             err = read_text(&c, FIRC_STRATEGY_TAG_MAX, false, &e->tags[t], why, why_cap);
             if (err != FIRC_OK) { goto fail; }
             e->n_tags = t + 1;
-            for (size_t j = 0; j < t; j++) {
-                if (strcmp(e->tags[j], e->tags[t]) == 0) {
-                    err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu duplicate tag", i);
-                    goto fail;
-                }
-            }
+        }
+        if (!firc_strategy_metadata_valid(e->name, e->description, (char *const *)e->tags,
+                                          e->n_tags)) {
+            err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu metadata invalid", i);
+            goto fail;
         }
         if (e->source == FIRC_SOURCE_BUILTIN_D1) {
             if (e->engine != FIRC_ENGINE_DESYNC1 ||
@@ -500,17 +542,27 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
             }
         } else {
             if (e->engine != FIRC_ENGINE_DESYNC2 || e->protocols != FIRC_PROTO_TCP ||
-                seen_d2 >= FIRC_STRATEGY_SNAPSHOT_MAX_D2_DOCUMENTS) {
+                !firc_strategy_limits_d2_documents_ok(seen_d2 + 1u)) {
                 err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot D2 entry %zu is invalid", i);
                 goto fail;
             }
             seen_d2++;
             uint32_t canonical_len = 0;
             const uint8_t *canon = NULL;
-            if (!cur_u32(&c, &canonical_len) || canonical_len == 0 ||
-                canonical_len > FIRC_STRATEGY_CANONICAL_MAX_BYTES ||
-                !cur_bytes(&c, &canon, canonical_len)) {
-                err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu canonical is invalid", i);
+            if (!cur_u32(&c, &canonical_len)) {
+                err = snap_fail(FIRC_ERR_INVAL, why, why_cap,
+                                "snapshot entry %zu canonical length is truncated", i);
+                goto fail;
+            }
+            if (canonical_len == 0 || !firc_strategy_limits_serialized_ok(canonical_len) ||
+                !firc_strategy_limits_strategy_resident_ok(canonical_len)) {
+                err = snap_fail(FIRC_ERR_LIMIT, why, why_cap,
+                                "snapshot entry %zu canonical is over limit", i);
+                goto fail;
+            }
+            if (!cur_bytes(&c, &canon, canonical_len)) {
+                err = snap_fail(FIRC_ERR_INVAL, why, why_cap,
+                                "snapshot entry %zu canonical is truncated", i);
                 goto fail;
             }
             e->canonical = malloc(canonical_len);
@@ -529,17 +581,22 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
             }
             uint32_t ir_len = 0;
             const uint8_t *ir_bytes = NULL;
-            if (!cur_u32(&c, &ir_len) || ir_len < FIRC_D2_IR_HEADER_LEN ||
-                ir_len > FIRC_D2_IR_MAX_BYTES || !cur_bytes(&c, &ir_bytes, ir_len)) {
-                err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu IR size is invalid", i);
+            if (!cur_u32(&c, &ir_len)) {
+                err = snap_fail(FIRC_ERR_INVAL, why, why_cap,
+                                "snapshot entry %zu IR length is truncated", i);
                 goto fail;
             }
-            e->ir = calloc(1, sizeof *e->ir);
-            if (e->ir == NULL) {
-                err = snap_fail(FIRC_ERR_NOMEM, why, why_cap, "out of memory");
+            if (ir_len < FIRC_D2_IR_HEADER_LEN ||
+                !firc_strategy_limits_serialized_ok(ir_len) ||
+                !firc_strategy_limits_strategy_resident_ok(ir_len)) {
+                err = snap_fail(FIRC_ERR_LIMIT, why, why_cap, "snapshot entry %zu IR size is invalid", i);
                 goto fail;
             }
-            err = firc_d2_ir_decode(ir_bytes, ir_len, e->ir, why, why_cap);
+            if (!cur_bytes(&c, &ir_bytes, ir_len)) {
+                err = snap_fail(FIRC_ERR_INVAL, why, why_cap, "snapshot entry %zu IR is truncated", i);
+                goto fail;
+            }
+            err = firc_d2_ir_decode(ir_bytes, ir_len, &e->ir, why, why_cap);
             if (err != FIRC_OK) { goto fail; }
             if (memcmp(e->ir->id_digest, e->id_digest, 32) != 0 ||
                 e->ir->protocols != e->protocols) {
@@ -553,8 +610,12 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
             err = firc_d2_ir_canonicalize(e->ir, ir_digest, &ir_canon, &ir_canon_len);
             if (err != FIRC_OK) {
                 free(ir_canon);
-                err = snap_fail(FIRC_ERR_PROTO, why, why_cap,
-                                "snapshot entry %zu IR does not canonicalize", i);
+                if (err == FIRC_ERR_NOMEM) {
+                    err = snap_fail(FIRC_ERR_NOMEM, why, why_cap, "out of memory");
+                } else {
+                    err = snap_fail(FIRC_ERR_PROTO, why, why_cap,
+                                    "snapshot entry %zu IR does not canonicalize", i);
+                }
                 goto fail;
             }
             if (memcmp(ir_digest, e->id_digest, 32) != 0 || ir_canon_len != e->canonical_len ||
@@ -565,6 +626,20 @@ firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
                 goto fail;
             }
             free(ir_canon);
+            size_t entry_resident = sizeof(*e) + snapshot_d2_payload_bytes(e);
+            if (!firc_strategy_limits_strategy_resident_ok(entry_resident)) {
+                err = snap_fail(FIRC_ERR_LIMIT, why, why_cap,
+                                "snapshot entry %zu exceeds %zu resident bytes", i,
+                                FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+                goto fail;
+            }
+            d2_resident += entry_resident;
+            if (!firc_strategy_limits_d2_set_resident_ok(d2_resident)) {
+                err = snap_fail(FIRC_ERR_LIMIT, why, why_cap,
+                                "snapshot D2 resident set exceeds %zu bytes",
+                                FIRC_D2_SET_RESIDENT_MAX_BYTES);
+                goto fail;
+            }
         }
     }
     if (c.pos != c.len) {

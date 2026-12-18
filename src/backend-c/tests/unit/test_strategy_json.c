@@ -137,25 +137,30 @@ TEST minimal_document_compiles_to_typed_ir(void) {
     ASSERT(strncmp(s->id, "d2:", 3) == 0);
     char why[128] = "";
     ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, why, sizeof why));
-    ASSERT_EQ((uint16_t)FIRC_D2_IR_ABI_VERSION, s->ir.abi_version);
-    ASSERT_EQ((uint16_t)FIRC_D2_IR_SCHEMA_VERSION, s->ir.schema_version);
-    ASSERT_EQ(1u, s->ir.profile_count);
-    ASSERT_EQ(0u, s->ir.asset_count);
-    ASSERT_EQ(0u, s->ir.asset_data_len);
-    const firc_d2_profile_t *p = &s->ir.profiles[0];
+    ASSERT_EQ((uint16_t)FIRC_D2_IR_ABI_VERSION, s->ir->abi_version);
+    ASSERT_EQ((uint16_t)FIRC_D2_IR_SCHEMA_VERSION, s->ir->schema_version);
+    ASSERT_EQ(1u, s->ir->profile_count);
+    ASSERT_EQ(0u, s->ir->asset_count);
+    ASSERT_EQ(0u, s->ir->asset_data_len);
+    const firc_d2_profile_t *p = firc_d2_ir_profile(s->ir, 0);
+    ASSERT(p != NULL);
     ASSERT_EQ((uint8_t)FIRC_D2_NET_TCP, p->network);
     ASSERT_EQ(1u, p->stage_count);
     ASSERT_EQ(0u, p->port_range_count);
     ASSERT_EQ((uint32_t)FIRC_D2_PAYLOAD_ALL, p->payload_mask);
-    const firc_d2_stage_t *st = &p->stages[0];
+    const firc_d2_stage_t *st = firc_d2_ir_stage(s->ir, 0, 0);
+    ASSERT(st != NULL);
     ASSERT_EQ((uint8_t)FIRC_D2_OP_SPLIT, st->kind);
     ASSERT_EQ(0u, st->flags);
     ASSERT_EQ(1u, st->repeats);
     ASSERT_EQ(2u, st->pos_count);
-    ASSERT_EQ((uint8_t)FIRC_D2_POS_NUM, st->pos[0].base);
-    ASSERT_EQ(1, st->pos[0].value);
-    ASSERT_EQ((uint8_t)FIRC_D2_POS_MIDSLD, st->pos[1].base);
-    ASSERT_EQ(0, st->pos[1].value);
+    const firc_d2_pos_t *pos0 = firc_d2_ir_pos(s->ir, 0, 0, 0);
+    const firc_d2_pos_t *pos1 = firc_d2_ir_pos(s->ir, 0, 0, 1);
+    ASSERT(pos0 != NULL && pos1 != NULL);
+    ASSERT_EQ((uint8_t)FIRC_D2_POS_NUM, pos0->base);
+    ASSERT_EQ(1, pos0->value);
+    ASSERT_EQ((uint8_t)FIRC_D2_POS_MIDSLD, pos1->base);
+    ASSERT_EQ(0, pos1->value);
     ASSERT_EQ(-1, st->blob_asset);
     ASSERT_EQ(-1, st->pattern_asset);
     ASSERT_STR_EQ(GOLDEN_SPLIT_ID, s->id);
@@ -167,26 +172,35 @@ TEST golden_complex_id_is_stable(void) {
     firc_d2_strategy_t *s = NULL;
     ASSERT(compile_ok(COMPLEX_DOC, &s));
     ASSERT_STR_EQ(GOLDEN_COMPLEX_ID, s->id);
-    ASSERT_EQ(2u, s->ir.asset_count);
-    ASSERT_EQ(2u, s->ir.profiles[0].port_range_count);
-    ASSERT_EQ((uint16_t)443u, s->ir.profiles[0].ports[0].first);
-    ASSERT_EQ((uint16_t)443u, s->ir.profiles[0].ports[0].last);
-    ASSERT_EQ((uint16_t)8000u, s->ir.profiles[0].ports[1].first);
-    ASSERT_EQ((uint16_t)8100u, s->ir.profiles[0].ports[1].last);
+    ASSERT_EQ(2u, s->ir->asset_count);
+    const firc_d2_profile_t *p = firc_d2_ir_profile(s->ir, 0);
+    ASSERT(p != NULL);
+    ASSERT_EQ(2u, p->port_range_count);
+    const firc_d2_port_range_t *pr0 = firc_d2_ir_port(s->ir, 0, 0);
+    const firc_d2_port_range_t *pr1 = firc_d2_ir_port(s->ir, 0, 1);
+    ASSERT(pr0 != NULL && pr1 != NULL);
+    ASSERT_EQ((uint16_t)443u, pr0->first);
+    ASSERT_EQ((uint16_t)443u, pr0->last);
+    ASSERT_EQ((uint16_t)8000u, pr1->first);
+    ASSERT_EQ((uint16_t)8100u, pr1->last);
     ASSERT_EQ((uint32_t)(FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO | FIRC_D2_PAYLOAD_HTTP_REQ),
-              s->ir.profiles[0].payload_mask);
-    ASSERT_EQ(3u, s->ir.profiles[0].stage_count);
-    ASSERT_EQ((uint8_t)FIRC_D2_OP_TLSREC, s->ir.profiles[0].stages[0].kind);
-    ASSERT_EQ((uint8_t)FIRC_D2_OP_FAKE, s->ir.profiles[0].stages[1].kind);
-    ASSERT_EQ((uint8_t)FIRC_D2_OP_MULTIDISORDER, s->ir.profiles[0].stages[2].kind);
-    ASSERT_EQ(2u, s->ir.profiles[0].stages[1].repeats);
-    ASSERT_EQ((uint16_t)5u, s->ir.profiles[0].stages[1].delay_ms);
-    ASSERT_EQ(-1000, s->ir.profiles[0].stages[1].tcp_ts);
-    ASSERT_EQ(1000000, s->ir.profiles[0].stages[1].tcp_seq);
-    ASSERT((s->ir.profiles[0].stages[1].flags & FIRC_D2_STAGE_FLAG_TCP_MD5) != 0);
-    ASSERT_EQ((uint16_t)1u, s->ir.profiles[0].stages[2].seqovl);
-    ASSERT((s->ir.profiles[0].stages[2].flags & FIRC_D2_STAGE_FLAG_NODROP) != 0);
-    ASSERT(s->ir.profiles[0].stages[2].pattern_asset >= 0);
+              p->payload_mask);
+    ASSERT_EQ(3u, p->stage_count);
+    const firc_d2_stage_t *st0 = firc_d2_ir_stage(s->ir, 0, 0);
+    const firc_d2_stage_t *st1 = firc_d2_ir_stage(s->ir, 0, 1);
+    const firc_d2_stage_t *st2 = firc_d2_ir_stage(s->ir, 0, 2);
+    ASSERT(st0 != NULL && st1 != NULL && st2 != NULL);
+    ASSERT_EQ((uint8_t)FIRC_D2_OP_TLSREC, st0->kind);
+    ASSERT_EQ((uint8_t)FIRC_D2_OP_FAKE, st1->kind);
+    ASSERT_EQ((uint8_t)FIRC_D2_OP_MULTIDISORDER, st2->kind);
+    ASSERT_EQ(2u, st1->repeats);
+    ASSERT_EQ((uint16_t)5u, st1->delay_ms);
+    ASSERT_EQ(-1000, st1->tcp_ts);
+    ASSERT_EQ(1000000, st1->tcp_seq);
+    ASSERT((st1->flags & FIRC_D2_STAGE_FLAG_TCP_MD5) != 0);
+    ASSERT_EQ((uint16_t)1u, st2->seqovl);
+    ASSERT((st2->flags & FIRC_D2_STAGE_FLAG_NODROP) != 0);
+    ASSERT(st2->pattern_asset >= 0);
     firc_d2_strategy_free(s);
     PASS();
 }
@@ -382,10 +396,12 @@ TEST numbers_and_bounds_are_exact(void) {
     if (!build_parts(buf, sizeof buf, M_MIN, assets, def)) { FAIL(); }
     firc_d2_strategy_t *s = NULL;
     ASSERT(compile_ok(buf, &s));
-    ASSERT_EQ((uint16_t)10000u, s->ir.profiles[0].stages[0].delay_ms);
-    ASSERT_EQ((uint8_t)16u, s->ir.profiles[0].stages[0].repeats);
-    ASSERT_EQ(INT32_MIN, s->ir.profiles[0].stages[0].tcp_seq);
-    ASSERT_EQ(INT32_MAX, s->ir.profiles[0].stages[0].tcp_ts);
+    const firc_d2_stage_t *bst = firc_d2_ir_stage(s->ir, 0, 0);
+    ASSERT(bst != NULL);
+    ASSERT_EQ((uint16_t)10000u, bst->delay_ms);
+    ASSERT_EQ((uint8_t)16u, bst->repeats);
+    ASSERT_EQ(INT32_MIN, bst->tcp_seq);
+    ASSERT_EQ(INT32_MAX, bst->tcp_ts);
     firc_d2_strategy_free(s);
 
     /* seqovl and port boundaries */
@@ -394,7 +410,9 @@ TEST numbers_and_bounds_are_exact(void) {
         "{\"kind\":\"multisplit\",\"pos\":\"1\",\"seqovl\":65535}]}]}";
     if (!build_parts(buf, sizeof buf, M_MIN, A_NONE, def_seq)) { FAIL(); }
     ASSERT(compile_ok(buf, &s));
-    ASSERT_EQ((uint16_t)65535u, s->ir.profiles[0].stages[0].seqovl);
+    const firc_d2_stage_t *sst = firc_d2_ir_stage(s->ir, 0, 0);
+    ASSERT(sst != NULL);
+    ASSERT_EQ((uint16_t)65535u, sst->seqovl);
     firc_d2_strategy_free(s);
     const char *def_seq_bad =
         "{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\",\"stages\":["
@@ -477,7 +495,7 @@ TEST syntax_and_size_limits_are_enforced(void) {
     deep[p++] = '}'; deep[p] = '\0';
     ASSERT(refused(deep, p, "document", "nesting"));
     /* Input length limit. */
-    size_t big_len = FIRC_D2_MAX_JSON_BYTES + 1u;
+    size_t big_len = FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u;
     char *big = malloc(big_len);
     ASSERT(big != NULL);
     memset(big, ' ', big_len);
@@ -516,7 +534,7 @@ TEST assets_are_strict_and_self_contained(void) {
     ASSERT(compile_ok(full, &ok_s));
     firc_d2_strategy_free(ok_s);
 
-    /* Per-asset limit: 60001 decoded bytes via hex fits in the 256 KiB document limit. */
+    /* Per-asset limit: 60001 decoded bytes via hex fits in the 2 MiB document limit. */
     size_t one = (size_t)FIRC_D2_MAX_ASSET_BYTES + 1u;
     size_t assets_cap = 1u + 8u + 4u + one * 2u + 8u;
     char *assets = malloc(assets_cap);
@@ -533,26 +551,29 @@ TEST assets_are_strict_and_self_contained(void) {
     free(full_doc);
     free(assets);
 
-    /* 3 * ~60000 bytes decoded in base64 exceeds total 131072 while the JSON is < 256 KiB. */
-    size_t raw = 60000;
+    /* Two referenced assets of 33000 bytes each exceed the 64 KiB per-strategy
+     * resident contract even though the JSON itself is well under 2 MiB. */
+    size_t raw = 33000;
     size_t b64len = ((raw + 2u) / 3u) * 4u;
-    size_t cap = 3u * (b64len + 32u) + 64u;
+    size_t cap = 2u * (b64len + 32u) + 256u;
     char *big_assets = malloc(cap);
     ASSERT(big_assets != NULL);
     p = big_assets;
-    p += sprintf(p, "{");
-    for (int k = 0; k < 3; k++) {
-        p += sprintf(p, "%s\"a%d\":\"base64:", k ? "," : "", k);
-        memset(p, 'A', b64len - 2u);
-        p += b64len - 2u;
-        memcpy(p, "==", 2); p += 2;
-        *p++ = '"';
+    p += sprintf(p, "{\"b\":\"base64:");
+    for (int k = 0; k < 2; k++) {
+        memset(p, k == 0 ? 'A' : 'B', b64len);
+        p += b64len;
+        if (k == 0) { p += sprintf(p, "\",\"c\":\"base64:"); }
     }
-    *p++ = '}'; *p = '\0';
+    *p++ = '"'; *p++ = '}'; *p = '\0';
+    const char *def_two_assets =
+        "{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\",\"stages\":["
+        "{\"kind\":\"fake\",\"blob\":\"b\"},"
+        "{\"kind\":\"multisplit\",\"pos\":\"1\",\"blob\":\"c\"}]}]}";
     char *big_doc = malloc(cap + 2048u);
     ASSERT(big_doc != NULL);
-    ASSERT(build_parts(big_doc, cap + 2048u, M_MIN, big_assets, def_fake));
-    ASSERT(refused(big_doc, strlen(big_doc), "assets", "total"));
+    ASSERT(build_parts(big_doc, cap + 2048u, M_MIN, big_assets, def_two_assets));
+    ASSERT(refused(big_doc, strlen(big_doc), NULL, "resident"));
     free(big_doc);
     free(big_assets);
     PASS();

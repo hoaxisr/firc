@@ -98,10 +98,16 @@ TEST snapshot_roundtrip_preserves_catalog_and_ir(void) {
             ASSERT(se->ir != NULL);
             ASSERT_EQ(0, memcmp(cs->canonical, se->canonical, cs->canonical_len));
             ASSERT_EQ(cs->canonical_len, se->canonical_len);
-            ASSERT_EQ(0, memcmp(cs->ir.id_digest, se->ir->id_digest, 32));
-            ASSERT_EQ(cs->ir.profile_count, se->ir->profile_count);
-            ASSERT_EQ(cs->ir.profiles[0].stage_count, se->ir->profiles[0].stage_count);
-            ASSERT_EQ(cs->ir.profiles[0].stages[0].kind, se->ir->profiles[0].stages[0].kind);
+            ASSERT_EQ(0, memcmp(cs->ir->id_digest, se->ir->id_digest, 32));
+            ASSERT_EQ(cs->ir->profile_count, se->ir->profile_count);
+            const firc_d2_profile_t *cp = firc_d2_ir_profile(cs->ir, 0);
+            const firc_d2_profile_t *sp = firc_d2_ir_profile(se->ir, 0);
+            ASSERT(cp != NULL && sp != NULL);
+            ASSERT_EQ(cp->stage_count, sp->stage_count);
+            const firc_d2_stage_t *cst = firc_d2_ir_stage(cs->ir, 0, 0);
+            const firc_d2_stage_t *sst = firc_d2_ir_stage(se->ir, 0, 0);
+            ASSERT(cst != NULL && sst != NULL);
+            ASSERT_EQ(cst->kind, sst->kind);
             ASSERT_EQ(FIRC_OK, firc_d2_ir_validate(se->ir, why, sizeof why));
             uint8_t digest[32];
             uint8_t *canon = NULL;
@@ -207,7 +213,7 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     free(bad);
 
     /* Oversized snapshot input is refused by limit before parsing. */
-    size_t huge = FIRC_STRATEGY_SNAPSHOT_MAX_BYTES + 1u;
+    size_t huge = FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u;
     uint8_t *huge_buf = calloc(1, huge);
     ASSERT(huge_buf != NULL);
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(huge_buf, huge, &d, why, sizeof why));

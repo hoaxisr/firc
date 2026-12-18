@@ -537,6 +537,7 @@ jobs:
             -o "src/tunvless/out-$ARCH/desync2-archmatch" \
             src/backend-c/tests/strategy_archmatch.c \
             src/backend-c/src/strategy/ir.c \
+            src/backend-c/src/strategy/limits.c \
             src/backend-c/src/strategy/d1_fingerprint.c \
             src/backend-c/src/util/bytebuf.c \
             src/backend-c/src/util/err.c \

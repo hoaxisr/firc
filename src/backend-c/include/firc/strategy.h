@@ -7,6 +7,7 @@
 
 #include "firc/err.h"
 #include "firc/strategy_ir.h"
+#include "firc/strategy_limits.h"
 
 /* External Desync2 document identity. */
 #define FIRC_STRATEGY_FORMAT "firc.strategy/v1"
@@ -17,25 +18,6 @@
 #define FIRC_STRATEGY_ID_PREFIX_D2 "d2:"
 #define FIRC_STRATEGY_ID_LEN 67u /* 3-byte prefix + 64 hex digits */
 #define FIRC_STRATEGY_ID_BUF (FIRC_STRATEGY_ID_LEN + 1u)
-
-#define FIRC_STRATEGY_NAME_MAX 128u
-#define FIRC_STRATEGY_DESCRIPTION_MAX 1024u
-#define FIRC_STRATEGY_TAGS_MAX 16u
-#define FIRC_STRATEGY_TAG_MAX 32u
-#define FIRC_STRATEGY_ASSET_NAME_MAX 32u
-#define FIRC_STRATEGY_UNAVAILABLE_MAX 192u
-#define FIRC_STRATEGY_ERR_FIELD_MAX 96u
-#define FIRC_STRATEGY_ERR_WHY_MAX 192u
-
-/*
- * Hard structural limits (safety bounds, not measured performance promises).
- * D1 has 71 descriptors: 45 TCP + 1 TCP no-op + 24 QUIC + 1 QUIC no-op.
- */
-#define FIRC_STRATEGY_MAX_D1_ENTRIES 71u
-#define FIRC_STRATEGY_MAX_D2_DOCUMENTS 32u
-#define FIRC_STRATEGY_MAX_ENTRIES (FIRC_STRATEGY_MAX_D1_ENTRIES + FIRC_STRATEGY_MAX_D2_DOCUMENTS)
-#define FIRC_STRATEGY_CATALOG_MAX_BYTES ((size_t)2u * 1024u * 1024u)
-#define FIRC_STRATEGY_CANONICAL_MAX_BYTES ((size_t)256u * 1024u)
 
 typedef enum firc_strategy_engine {
     FIRC_ENGINE_DESYNC1 = 1,
@@ -62,7 +44,7 @@ void firc_strategy_error_clear(firc_strategy_error_t *err);
  */
 typedef struct firc_d1_descriptor {
     uint8_t protocols;  /* FIRC_PROTO_TCP or FIRC_PROTO_QUIC */
-    uint8_t slot;       /* 1..45 for TCP, 1..24 for QUIC */
+    uint8_t slot;       /* 0 no-op, 1..45 TCP; 0 no-op, 1..24 QUIC */
     uint8_t digest[32]; /* SHA-256 of canonical Desync1 definition + protocol */
 } firc_d1_descriptor_t;
 
@@ -77,12 +59,16 @@ const firc_d1_descriptor_t *firc_d1_builtin_at(size_t index);
  */
 bool firc_strategy_protocol_covers(uint32_t strategy_protocols, uint32_t flow_protocol_bit);
 
+/* Full metadata validation before any use of name/description/tags. */
+bool firc_strategy_metadata_valid(const char *name, const char *description,
+                                  char *const *tags, size_t n_tags);
+
 /*
  * Compiled external Desync2 strategy.
  *
+ * All owned allocations are exact-sized; the IR is one compact allocation.
  * canonical/canonical_len are the exact canonical semantic bytes hashed into
- * id_digest; metadata and local asset names are absent.  The typed IR contains
- * only fixed-width fields and no pointers, paths or command strings.
+ * id_digest; metadata and local asset names are absent.
  */
 typedef struct firc_d2_strategy {
     char id[FIRC_STRATEGY_ID_BUF];
@@ -94,7 +80,7 @@ typedef struct firc_d2_strategy {
     char **tags;
     uint8_t *canonical;
     size_t canonical_len;
-    firc_d2_ir_t ir;
+    firc_d2_ir_t *ir;
 } firc_d2_strategy_t;
 
 /*
@@ -106,20 +92,26 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
                                     firc_strategy_error_t *err);
 
 /*
- * Integrity check for a compiled strategy: ID string matches digest, canonical
- * bytes hash to the ID, canonical bytes match the IR, and IR validates.
+ * Integrity check for a compiled strategy: metadata, ID string, resident
+ * limit, canonical bytes/IR match, and IR validation.
  * FIRC_ERR_PROTO with why on mismatch.
  */
 firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why, size_t why_cap);
 void firc_d2_strategy_free(firc_d2_strategy_t *strategy);
+
+/* Exact requested allocation bytes owned by one compiled D2 strategy. */
+size_t firc_d2_strategy_resident_bytes(const firc_d2_strategy_t *strategy);
 
 /*
  * Unified read-only catalog over built-in Desync1 descriptors and external
  * Desync2 documents.  Entries are immutable and sorted by ID, so iteration is
  * deterministic and independent of document insertion/file order.
  *
- * Hard limits: at most 71 D1 entries, 32 external D2 documents, 103 entries
- * total, and 2 MiB accounted catalog bytes (metadata + canonical + IR wire).
+ * Resource contract (see firc/strategy_limits.h): 71 D1 entries, 32 external
+ * D2 documents, 103 entries total, 64 KiB resident per D2 strategy, 512 KiB
+ * resident D2 set, 2 MiB serialized catalog/snapshot data and metadata.
+ * Limit errors and allocation failures are atomic: the catalog keeps its
+ * previous valid state, and failed additions publish nothing.
  *
  * entry->handle:
  *   FIRC_SOURCE_BUILTIN_D1 -> const firc_d1_descriptor_t * (catalog-owned static)
@@ -146,15 +138,15 @@ typedef struct firc_strategy_catalog firc_strategy_catalog_t;
 firc_strategy_catalog_t *firc_strategy_catalog_new(void);
 void firc_strategy_catalog_free(firc_strategy_catalog_t *catalog);
 
-/* Adds all 45 TCP and 24 QUIC built-in Desync1 descriptors. */
+/* Adds all 71 built-in Desync1 descriptors atomically (rolls back on failure). */
 firc_err_t firc_strategy_catalog_add_builtin_d1(firc_strategy_catalog_t *catalog,
                                                 firc_strategy_error_t *err);
 
 /*
  * Adds one compiled external D2 strategy.  On success the catalog takes
- * ownership of strategy; on failure the caller keeps ownership.
- * A duplicate ID returns FIRC_ERR_EXIST for identical content and
- * FIRC_ERR_PROTO for an integrity/collision failure.
+ * ownership of strategy; on failure the caller keeps ownership and the catalog
+ * is unchanged.  A duplicate ID returns FIRC_ERR_EXIST for identical content
+ * and FIRC_ERR_PROTO for an integrity/collision failure.
  */
 firc_err_t firc_strategy_catalog_add_d2(firc_strategy_catalog_t *catalog, firc_d2_strategy_t *strategy,
                                         const char *source_name, firc_strategy_error_t *err);
@@ -168,5 +160,9 @@ size_t firc_strategy_catalog_count(const firc_strategy_catalog_t *catalog);
 const firc_strategy_entry_t *firc_strategy_catalog_at(const firc_strategy_catalog_t *catalog, size_t index);
 const firc_strategy_entry_t *firc_strategy_catalog_find(const firc_strategy_catalog_t *catalog,
                                                         const char *id);
+
+/* Exact requested allocation bytes of the D2 set / whole catalog. */
+size_t firc_strategy_catalog_d2_resident_bytes(const firc_strategy_catalog_t *catalog);
+size_t firc_strategy_catalog_resident_bytes(const firc_strategy_catalog_t *catalog);
 
 #endif /* FIRC_STRATEGY_H */

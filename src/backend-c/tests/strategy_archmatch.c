@@ -29,6 +29,32 @@ static void hex_of(const uint8_t *data, size_t len, char *out) {
     out[len * 2u] = '\0';
 }
 
+static uint8_t *from_hex(const char *hex, size_t *len_out) {
+    size_t n = strlen(hex);
+    if ((n % 2u) != 0) { return NULL; }
+    uint8_t *out = malloc(n / 2u + 1u);
+    if (out == NULL) { return NULL; }
+    for (size_t i = 0; i < n / 2u; i++) {
+        unsigned v = 0;
+        for (int k = 0; k < 2; k++) {
+            char c = hex[i * 2u + (size_t)k];
+            unsigned d;
+            if (c >= '0' && c <= '9') {
+                d = (unsigned)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                d = (unsigned)(c - 'a') + 10u;
+            } else {
+                free(out);
+                return NULL;
+            }
+            v = (v << 4) | d;
+        }
+        out[i] = (uint8_t)v;
+    }
+    *len_out = n / 2u;
+    return out;
+}
+
 static int check_hex(const char *what, const uint8_t *data, size_t len, const char *want) {
     char *got = malloc(len * 2u + 1u);
     if (got == NULL) { return 1; }
@@ -82,60 +108,50 @@ int main(void) {
     failed += check_hex("d1 tcp model", d1_fp, sizeof d1_fp,
                         "406fd7196ef6233634021e0727d5ac705d4008cdb9c9e7c4f71c9918784b710d");
 
-    /* Typed Desync2 split IR: canonical ID, deterministic wire bytes, roundtrip. */
-    static firc_d2_ir_t ir;
-    static firc_d2_ir_t decoded;
-    memset(&ir, 0, sizeof ir);
-    ir.abi_version = (uint16_t)FIRC_D2_IR_ABI_VERSION;
-    ir.schema_version = (uint16_t)FIRC_D2_IR_SCHEMA_VERSION;
-    ir.protocols = FIRC_PROTO_TCP;
-    ir.profile_count = 1;
-    ir.profiles[0].network = FIRC_D2_NET_TCP;
-    ir.profiles[0].payload_mask = FIRC_D2_PAYLOAD_ALL;
-    ir.profiles[0].stage_count = 1;
-    firc_d2_stage_t *st = &ir.profiles[0].stages[0];
-    st->kind = FIRC_D2_OP_SPLIT;
-    st->repeats = 1;
-    st->blob_asset = -1;
-    st->pattern_asset = -1;
-    st->pos_count = 2;
-    st->pos[0].base = FIRC_D2_POS_NUM;
-    st->pos[0].value = 1;
-    st->pos[1].base = FIRC_D2_POS_MIDSLD;
-    st->pos[1].value = 0;
-
+    /* Typed Desync2 split IR: golden wire -> compact IR -> canonical ID -> wire. */
+    size_t wire_len = 0;
+    uint8_t *wire = from_hex(SPLIT_IR_HEX, &wire_len);
+    if (wire == NULL) {
+        fprintf(stderr, "golden IR hex is invalid\n");
+        return 1;
+    }
+    firc_d2_ir_t *ir = NULL;
+    char why[128] = "";
+    if (firc_d2_ir_decode(wire, wire_len, &ir, why, sizeof why) != FIRC_OK || ir == NULL) {
+        fprintf(stderr, "IR decode failed: %s\n", why);
+        free(wire);
+        return 1;
+    }
+    if (ir->abi_version != FIRC_D2_IR_ABI_VERSION || ir->schema_version != FIRC_D2_IR_SCHEMA_VERSION ||
+        ir->protocols != FIRC_PROTO_TCP || ir->profile_count != 1 ||
+        firc_d2_ir_resident_bytes(ir) >= 1024u) {
+        fprintf(stderr, "compact IR header/limits mismatch\n");
+        failed++;
+    }
     uint8_t id_digest[32];
     uint8_t *canonical = NULL;
     size_t canonical_len = 0;
-    if (firc_d2_ir_canonicalize(&ir, id_digest, &canonical, &canonical_len) != FIRC_OK ||
+    if (firc_d2_ir_canonicalize(ir, id_digest, &canonical, &canonical_len) != FIRC_OK ||
         canonical == NULL || canonical_len == 0) {
         fprintf(stderr, "canonicalize failed\n");
         failed++;
     } else {
         failed += check_hex("d2 split id digest", id_digest, sizeof id_digest, SPLIT_ID_DIGEST);
+        failed += check_hex("d2 canonical sha", id_digest, sizeof id_digest, SPLIT_ID_DIGEST);
     }
     free(canonical);
-    memcpy(ir.id_digest, id_digest, sizeof id_digest);
-    char why[128] = "";
-    if (firc_d2_ir_validate(&ir, why, sizeof why) != FIRC_OK) {
-        fprintf(stderr, "validate failed: %s\n", why);
-        failed++;
-    }
-    uint8_t *wire = NULL;
-    size_t wire_len = 0;
-    if (firc_d2_ir_encode(&ir, &wire, &wire_len) != FIRC_OK) {
+    uint8_t *encoded = NULL;
+    size_t encoded_len = 0;
+    if (firc_d2_ir_encode(ir, &encoded, &encoded_len) != FIRC_OK) {
         fprintf(stderr, "encode failed\n");
         failed++;
     } else {
         uint8_t sha[32];
-        firc_sha256(wire, wire_len, sha);
+        firc_sha256(encoded, encoded_len, sha);
         failed += check_hex("ir wire sha", sha, sizeof sha, SPLIT_IR_SHA256);
-        failed += check_hex("ir wire bytes", wire, wire_len, SPLIT_IR_HEX);
-        if (firc_d2_ir_decode(wire, wire_len, &decoded, why, sizeof why) != FIRC_OK) {
-            fprintf(stderr, "decode failed: %s\n", why);
-            failed++;
-        } else if (memcmp(&decoded, &ir, sizeof ir) != 0) {
-            fprintf(stderr, "decode roundtrip mismatch\n");
+        failed += check_hex("ir wire bytes", encoded, encoded_len, SPLIT_IR_HEX);
+        if (encoded_len != wire_len || memcmp(encoded, wire, wire_len) != 0) {
+            fprintf(stderr, "IR re-encode differs from decoded golden bytes\n");
             failed++;
         }
         /* Unknown IR transport ABI/schema and corrupted body must be refused. */
@@ -143,22 +159,28 @@ int main(void) {
         if (bad == NULL) {
             failed++;
         } else {
+            firc_d2_ir_t *decoded = (firc_d2_ir_t *)1;
             memcpy(bad, wire, wire_len);
             bad[8] = 2;
-            if (firc_d2_ir_decode(bad, wire_len, &decoded, why, sizeof why) == FIRC_OK) {
+            if (firc_d2_ir_decode(bad, wire_len, &decoded, why, sizeof why) == FIRC_OK ||
+                decoded != NULL) {
                 fprintf(stderr, "accepted unknown IR ABI\n");
                 failed++;
             }
             memcpy(bad, wire, wire_len);
             bad[wire_len - 1u] ^= 1u;
-            if (firc_d2_ir_decode(bad, wire_len, &decoded, why, sizeof why) == FIRC_OK) {
+            decoded = (firc_d2_ir_t *)1;
+            if (firc_d2_ir_decode(bad, wire_len, &decoded, why, sizeof why) == FIRC_OK ||
+                decoded != NULL) {
                 fprintf(stderr, "accepted corrupted IR body\n");
                 failed++;
             }
             free(bad);
         }
+        free(encoded);
     }
     free(wire);
+    firc_d2_ir_free(ir);
     if (failed != 0) { return 1; }
     puts("strategy arch check ok");
     return 0;

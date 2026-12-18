@@ -209,6 +209,8 @@ UPDATE_SRCS := src/update/release.c \
 # Needs cJSON (strict wrapper); catalog also includes the generated D1 table below.
 STRATEGY_SRCS := \
     src/strategy/json_strict.c \
+    src/strategy/limits.c \
+    src/strategy/metadata.c \
     src/strategy/d2.c \
     src/strategy/ir.c \
     src/strategy/catalog.c \
@@ -347,7 +349,7 @@ $(BUILDDIR)/%.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(D1_GEN): $(D1_GEN_SRC) include/firc/hash.h include/firc/strategy.h \
-           include/firc/strategy_ir.h include/firc/err.h \
+           include/firc/strategy_ir.h include/firc/strategy_limits.h include/firc/err.h \
            src/strategy/d1_fingerprint.h $(TUNVLESS_DIR)/src/desync/dsygolden.h \
            $(TUNVLESS_DIR)/src/desync/dsyqgold.h $(TUNVLESS_DIR)/src/desync/dsyblob.h
 	@mkdir -p $(dir $@)
@@ -545,11 +547,13 @@ $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c sr
 	    $(CONFIG_SRCS) $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_d2_strategy: tests/fuzz/fuzz_d2_strategy.c src/strategy/json_strict.c \
+                                   src/strategy/limits.c src/strategy/metadata.c \
                                    src/strategy/d2.c src/strategy/ir.c $(CORE_SRCS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/strategy/json_strict.c \
-	    src/strategy/d2.c src/strategy/ir.c $(CORE_SRCS) $(DEP_LIBS)
+	    src/strategy/limits.c src/strategy/metadata.c src/strategy/d2.c src/strategy/ir.c \
+	    $(CORE_SRCS) $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_ttlink: tests/fuzz/fuzz_ttlink.c $(TUNVLESS_PARSER_SRCS)
 	@mkdir -p $(dir $@)

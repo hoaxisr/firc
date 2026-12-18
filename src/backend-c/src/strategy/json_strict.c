@@ -163,9 +163,9 @@ firc_err_t firc_js_parse(const char *body, size_t len, firc_js_doc_t *doc,
         firc_js_error(err, "document", "empty JSON document");
         return FIRC_ERR_INVAL;
     }
-    if (len > FIRC_D2_MAX_JSON_BYTES) {
-        firc_js_error(err, "document", "document exceeds %u bytes",
-                      (unsigned)FIRC_D2_MAX_JSON_BYTES);
+    if (!firc_strategy_limits_serialized_ok(len)) {
+        firc_js_error(err, "document", "document exceeds %zu bytes",
+                      FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
         return FIRC_ERR_LIMIT;
     }
     if (memchr(body, '\0', len) != NULL) {

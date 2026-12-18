@@ -10,6 +10,7 @@
 
 #include "firc/hash.h"
 #include "firc/utf8.h"
+#include "internal.h"
 #include "json_strict.h"
 
 #define D2_POS_SPEC_MAX 1024u
@@ -145,7 +146,7 @@ static firc_err_t decode_asset_value(const char *value, const char *path, uint8_
             return FIRC_ERR_INVAL;
         }
         size_t n = rl / 2u;
-        if (n > FIRC_D2_MAX_ASSET_BYTES) {
+        if (!firc_d2_limits_asset_bytes_ok(n)) {
             firc_js_error(err, path, "asset exceeds %u bytes", (unsigned)FIRC_D2_MAX_ASSET_BYTES);
             return FIRC_ERR_LIMIT;
         }
@@ -197,7 +198,7 @@ static firc_err_t decode_asset_value(const char *value, const char *path, uint8_
             firc_js_error(err, path, "asset must not be empty");
             return FIRC_ERR_INVAL;
         }
-        if (est > FIRC_D2_MAX_ASSET_BYTES) {
+        if (!firc_d2_limits_asset_bytes_ok(est)) {
             firc_js_error(err, path, "asset exceeds %u bytes", (unsigned)FIRC_D2_MAX_ASSET_BYTES);
             return FIRC_ERR_LIMIT;
         }
@@ -259,7 +260,7 @@ static firc_err_t parse_assets(const cJSON *obj, d2_asset_in_t **out_assets, siz
                 goto fail;
             }
         }
-        if (capacity >= FIRC_D2_MAX_ASSETS) {
+        if (!firc_d2_limits_assets_ok(capacity + 1u)) {
             firc_js_error(err, "assets", "more than %u assets", (unsigned)FIRC_D2_MAX_ASSETS);
             r = FIRC_ERR_LIMIT;
             goto fail;
@@ -267,19 +268,12 @@ static firc_err_t parse_assets(const cJSON *obj, d2_asset_in_t **out_assets, siz
         char path[FIRC_STRATEGY_ERR_FIELD_MAX];
         path_asset_name(path, sizeof path, child->string);
         const char *value = NULL;
-        r = firc_js_string(child, path, FIRC_D2_MAX_JSON_BYTES, false, &value, err);
+        r = firc_js_string(child, path, FIRC_STRATEGY_SERIALIZED_MAX_BYTES, false, &value, err);
         if (r != FIRC_OK) { goto fail; }
         uint8_t *data = NULL;
         size_t n = 0;
         r = decode_asset_value(value, path, &data, &n, err);
         if (r != FIRC_OK) { goto fail; }
-        if (n > FIRC_D2_MAX_TOTAL_ASSET_BYTES - *out_total) {
-            free(data);
-            firc_js_error(err, path, "total asset data exceeds %u bytes",
-                          (unsigned)FIRC_D2_MAX_TOTAL_ASSET_BYTES);
-            r = FIRC_ERR_LIMIT;
-            goto fail;
-        }
         d2_asset_in_t *grown = realloc(*out_assets, (capacity + 1u) * sizeof(*grown));
         if (grown == NULL) {
             free(data);
@@ -312,42 +306,30 @@ static const d2_asset_in_t *find_asset(const d2_asset_in_t *assets, size_t n, co
     return NULL;
 }
 
-static firc_err_t ir_add_asset(firc_d2_ir_t *ir, const d2_asset_in_t *a, int32_t *out_idx,
-                               const char *path, firc_strategy_error_t *err) {
-    for (unsigned i = 0; i < ir->asset_count; i++) {
-        if (memcmp(ir->assets[i].sha256, a->sha256, sizeof a->sha256) == 0) {
-            *out_idx = (int32_t)i;
-            return FIRC_OK;
-        }
+static firc_err_t builder_error(firc_strategy_error_t *err, const char *path, firc_err_t r) {
+    if (r == FIRC_ERR_NOMEM) {
+        firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+    } else if (r == FIRC_ERR_LIMIT) {
+        firc_js_error(err, path, "strategy resource limit exceeded");
+    } else if (r != FIRC_OK) {
+        firc_js_error(err, path, "invalid IR content");
     }
-    if (ir->asset_count >= FIRC_D2_MAX_ASSETS) {
-        firc_js_error(err, path, "too many distinct assets referenced");
-        return FIRC_ERR_LIMIT;
-    }
-    if (a->len > FIRC_D2_MAX_TOTAL_ASSET_BYTES - ir->asset_data_len) {
-        firc_js_error(err, path, "referenced asset data exceeds limit");
-        return FIRC_ERR_LIMIT;
-    }
-    unsigned idx = ir->asset_count;
-    ir->assets[idx].offset = ir->asset_data_len;
-    ir->assets[idx].len = (uint32_t)a->len;
-    memcpy(ir->assets[idx].sha256, a->sha256, sizeof a->sha256);
-    memcpy(ir->asset_data + ir->asset_data_len, a->data, a->len);
-    ir->asset_data_len += (uint32_t)a->len;
-    ir->asset_count++;
-    *out_idx = (int32_t)idx;
-    return FIRC_OK;
+    return r;
 }
 
 static firc_err_t resolve_asset_ref(const char *name, const d2_asset_in_t *assets, size_t n_assets,
-                                    firc_d2_ir_t *ir, int32_t *out_idx, const char *path,
+                                    firc_d2_ir_build_t *ir, int32_t *out_idx, const char *path,
                                     firc_strategy_error_t *err) {
     const d2_asset_in_t *a = find_asset(assets, n_assets, name);
     if (a == NULL) {
         firc_js_error(err, path, "unknown asset \"%.32s\"", name);
         return FIRC_ERR_INVAL;
     }
-    return ir_add_asset(ir, a, out_idx, path, err);
+    uint32_t index = 0;
+    firc_err_t r = firc_d2_ir_build_resolve_asset(ir, a->data, a->len, a->sha256, &index);
+    if (r != FIRC_OK) { return builder_error(err, path, r); }
+    *out_idx = (int32_t)index;
+    return FIRC_OK;
 }
 
 static bool pos_less(const firc_d2_pos_t *a, const firc_d2_pos_t *b) {
@@ -417,8 +399,8 @@ static bool parse_pos_token(const char *tok, size_t len, firc_d2_pos_t *out) {
     return false;
 }
 
-static firc_err_t parse_positions(const char *spec, firc_d2_stage_t *s, const char *path,
-                                  firc_strategy_error_t *err) {
+static firc_err_t parse_positions(const char *spec, firc_d2_pos_t *out, uint8_t *count_out,
+                                  const char *path, firc_strategy_error_t *err) {
     firc_d2_pos_t parsed[FIRC_D2_MAX_POS];
     memset(parsed, 0, sizeof parsed);
     size_t raw_count = 0;
@@ -430,7 +412,7 @@ static firc_err_t parse_positions(const char *spec, firc_d2_stage_t *s, const ch
             firc_js_error(err, path, "empty position token");
             return FIRC_ERR_INVAL;
         }
-        if (raw_count >= FIRC_D2_MAX_POS) {
+        if (!firc_d2_limits_positions_ok(raw_count + 1u)) {
             firc_js_error(err, path, "more than %u positions", (unsigned)FIRC_D2_MAX_POS);
             return FIRC_ERR_INVAL;
         }
@@ -463,20 +445,20 @@ static firc_err_t parse_positions(const char *spec, firc_d2_stage_t *s, const ch
         }
         parsed[unique++] = parsed[i];
     }
-    memset(s->pos, 0, sizeof s->pos);
-    for (size_t i = 0; i < unique; i++) { s->pos[i] = parsed[i]; }
-    s->pos_count = (uint8_t)unique;
+    memset(out, 0, sizeof(firc_d2_pos_t) * FIRC_D2_MAX_POS);
+    for (size_t i = 0; i < unique && i < FIRC_D2_MAX_POS; i++) { out[i] = parsed[i]; }
+    *count_out = (uint8_t)unique;
     return FIRC_OK;
 }
 
-static firc_err_t parse_ports(const cJSON *arr, firc_d2_profile_t *p, const char *path,
-                              firc_strategy_error_t *err) {
+static firc_err_t parse_ports(const cJSON *arr, firc_d2_port_range_t *out, uint16_t *count_out,
+                              const char *path, firc_strategy_error_t *err) {
     if (!cJSON_IsArray(arr)) {
         firc_js_error(err, path, "must be an array of port ranges");
         return FIRC_ERR_INVAL;
     }
     int asz = cJSON_GetArraySize(arr);
-    if (asz < 1 || asz > (int)FIRC_D2_MAX_PORT_RANGES) {
+    if (asz < 1 || !firc_d2_limits_ports_ok((size_t)asz)) {
         firc_js_error(err, path, "must contain 1..%u port ranges",
                       (unsigned)FIRC_D2_MAX_PORT_RANGES);
         return FIRC_ERR_INVAL;
@@ -535,15 +517,15 @@ static firc_err_t parse_ports(const cJSON *arr, firc_d2_profile_t *p, const char
         }
     }
     if (merged == 1 && tmp[0].first == 1 && tmp[0].last == 65535) {
-        p->port_range_count = 0;
+        *count_out = 0;
         return FIRC_OK;
     }
-    p->port_range_count = (uint16_t)merged;
-    for (size_t i = 0; i < merged; i++) { p->ports[i] = tmp[i]; }
+    *count_out = (uint16_t)merged;
+    for (size_t i = 0; i < merged && i < FIRC_D2_MAX_PORT_RANGES; i++) { out[i] = tmp[i]; }
     return FIRC_OK;
 }
 
-static firc_err_t parse_payload(const cJSON *arr, firc_d2_profile_t *p, const char *path,
+static firc_err_t parse_payload(const cJSON *arr, uint32_t *payload_mask, const char *path,
                                 firc_strategy_error_t *err) {
     if (!cJSON_IsArray(arr)) {
         firc_js_error(err, path, "must be an array of payload filters");
@@ -587,7 +569,7 @@ static firc_err_t parse_payload(const cJSON *arr, firc_d2_profile_t *p, const ch
         firc_js_error(err, path, "payload \"all\" cannot be combined with other filters");
         return FIRC_ERR_INVAL;
     }
-    p->payload_mask = mask;
+    *payload_mask = mask;
     return FIRC_OK;
 }
 
@@ -601,7 +583,7 @@ static int stage_kind_from_name(const char *name) {
 }
 
 static firc_err_t parse_stage(const cJSON *obj, unsigned si, unsigned stage_count, const char *path,
-                              firc_d2_stage_t *s, firc_d2_ir_t *ir, const d2_asset_in_t *assets,
+                              firc_d2_stage_t *s, firc_d2_ir_build_t *ir, const d2_asset_in_t *assets,
                               size_t n_assets, firc_strategy_error_t *err) {
     if (!cJSON_IsObject(obj)) {
         firc_js_error(err, path, "must be an object");
@@ -659,6 +641,9 @@ static firc_err_t parse_stage(const cJSON *obj, unsigned si, unsigned stage_coun
     if (r != FIRC_OK) { return r; }
 
     memset(s, 0, sizeof *s);
+    firc_d2_pos_t positions[FIRC_D2_MAX_POS];
+    memset(positions, 0, sizeof positions);
+    uint8_t pos_count = 0;
     s->kind = (uint8_t)kind;
     s->repeats = (uint8_t)FIRC_D2_DEFAULT_REPEATS;
     s->blob_asset = -1;
@@ -761,9 +746,10 @@ static firc_err_t parse_stage(const cJSON *obj, unsigned si, unsigned stage_coun
         const char *pos = NULL;
         r = firc_js_string(it, fpath, D2_POS_SPEC_MAX, false, &pos, err);
         if (r != FIRC_OK) { return r; }
-        r = parse_positions(pos, s, fpath, err);
+        r = parse_positions(pos, positions, &pos_count, fpath, err);
         if (r != FIRC_OK) { return r; }
     }
+    s->pos_count = pos_count;
     if (kind == FIRC_D2_OP_TLSREC && si != 0) {
         firc_js_error(err, path, "tlsrec must be the first stage");
         return FIRC_ERR_INVAL;
@@ -772,20 +758,23 @@ static firc_err_t parse_stage(const cJSON *obj, unsigned si, unsigned stage_coun
         firc_js_error(err, path, "split must be the last stage");
         return FIRC_ERR_INVAL;
     }
+    r = firc_d2_ir_build_add_positions(ir, positions, pos_count, &s->pos_first);
+    if (r != FIRC_OK) { return builder_error(err, path, r); }
     return FIRC_OK;
 }
 
-static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_profile_t *p,
-                                firc_d2_ir_t *ir, const d2_asset_in_t *assets, size_t n_assets,
+static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_ir_build_t *ir,
+                                const d2_asset_in_t *assets, size_t n_assets,
                                 firc_strategy_error_t *err) {
     char path[FIRC_STRATEGY_ERR_FIELD_MAX];
     path_field_index(path, sizeof path, "definition", "profiles", pi);
     static const char *const keys[] = {"network", "ports", "payload", "stages"};
     firc_err_t r = firc_js_object_check(obj, keys, sizeof keys / sizeof keys[0], NULL, path, err);
     if (r != FIRC_OK) { return r; }
-    memset(p, 0, sizeof *p);
-    p->network = FIRC_D2_NET_TCP;
-    p->payload_mask = FIRC_D2_PAYLOAD_ALL;
+    firc_d2_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.network = FIRC_D2_NET_TCP;
+    prof.payload_mask = FIRC_D2_PAYLOAD_ALL;
     char fpath[FIRC_STRATEGY_ERR_FIELD_MAX];
     join_path(fpath, sizeof fpath, path, "network");
     const char *network = NULL;
@@ -796,16 +785,24 @@ static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_profile_t
         firc_js_error(err, fpath, "unsupported network \"%.16s\" (v1 supports tcp)", network);
         return FIRC_ERR_INVAL;
     }
-    const cJSON *ports = cJSON_GetObjectItemCaseSensitive(obj, "ports");
-    if (ports != NULL) {
+    firc_d2_port_range_t ports[FIRC_D2_MAX_PORT_RANGES];
+    memset(ports, 0, sizeof ports);
+    uint16_t port_count = 0;
+    const cJSON *ports_item = cJSON_GetObjectItemCaseSensitive(obj, "ports");
+    if (ports_item != NULL) {
         join_path(fpath, sizeof fpath, path, "ports");
-        r = parse_ports(ports, p, fpath, err);
+        r = parse_ports(ports_item, ports, &port_count, fpath, err);
         if (r != FIRC_OK) { return r; }
     }
+    uint32_t port_first = 0;
+    r = firc_d2_ir_build_add_ports(ir, ports, port_count, &port_first);
+    if (r != FIRC_OK) { return builder_error(err, path, r); }
+    prof.port_range_count = port_count;
+    prof.port_first = port_first;
     const cJSON *payload = cJSON_GetObjectItemCaseSensitive(obj, "payload");
     if (payload != NULL) {
         join_path(fpath, sizeof fpath, path, "payload");
-        r = parse_payload(payload, p, fpath, err);
+        r = parse_payload(payload, &prof.payload_mask, fpath, err);
         if (r != FIRC_OK) { return r; }
     }
     join_path(fpath, sizeof fpath, path, "stages");
@@ -815,24 +812,30 @@ static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_profile_t
         return FIRC_ERR_INVAL;
     }
     int nstages = cJSON_GetArraySize(stages);
-    if (nstages < 1 || nstages > (int)FIRC_D2_MAX_STAGES) {
+    if (!firc_d2_limits_stages_ok((size_t)nstages)) {
         firc_js_error(err, fpath, "must contain 1..%u stages", (unsigned)FIRC_D2_MAX_STAGES);
         return FIRC_ERR_INVAL;
     }
-    p->stage_count = (uint8_t)nstages;
+    prof.stage_count = (uint8_t)nstages;
+    prof.stage_first = ir->stage_count;
     const cJSON *stage;
     unsigned si = 0;
     cJSON_ArrayForEach(stage, stages) {
         char spath[FIRC_STRATEGY_ERR_FIELD_MAX];
         path_field_index(spath, sizeof spath, path, "stages", si);
-        r = parse_stage(stage, si, (unsigned)nstages, spath, &p->stages[si], ir, assets, n_assets, err);
+        firc_d2_stage_t parsed_stage;
+        memset(&parsed_stage, 0, sizeof parsed_stage);
+        r = parse_stage(stage, si, (unsigned)nstages, spath, &parsed_stage, ir, assets, n_assets,
+                        err);
         if (r != FIRC_OK) { return r; }
+        r = firc_d2_ir_build_add_stage(ir, &parsed_stage);
+        if (r != FIRC_OK) { return builder_error(err, spath, r); }
         si++;
     }
-    return FIRC_OK;
+    return firc_d2_ir_build_add_profile(ir, &prof);
 }
 
-static firc_err_t parse_definition(const cJSON *obj, firc_d2_ir_t *ir,
+static firc_err_t parse_definition(const cJSON *obj, firc_d2_ir_build_t *ir,
                                    const d2_asset_in_t *assets, size_t n_assets,
                                    firc_strategy_error_t *err) {
     static const char *const keys[] = {"schema", "profiles"};
@@ -852,21 +855,18 @@ static firc_err_t parse_definition(const cJSON *obj, firc_d2_ir_t *ir,
         return FIRC_ERR_INVAL;
     }
     int nprofiles = cJSON_GetArraySize(profiles);
-    if (nprofiles < 1 || nprofiles > (int)FIRC_D2_MAX_PROFILES) {
+    if (!firc_d2_limits_profiles_ok((size_t)nprofiles)) {
         firc_js_error(err, "definition.profiles", "must contain 1..%u profiles",
                       (unsigned)FIRC_D2_MAX_PROFILES);
         return FIRC_ERR_INVAL;
     }
-    ir->profile_count = (uint16_t)nprofiles;
     const cJSON *profile;
     unsigned pi = 0;
     cJSON_ArrayForEach(profile, profiles) {
-        r = parse_profile(profile, pi, &ir->profiles[pi], ir, assets, n_assets, err);
+        r = parse_profile(profile, pi, ir, assets, n_assets, err);
         if (r != FIRC_OK) { return r; }
         pi++;
     }
-    ir->abi_version = (uint16_t)FIRC_D2_IR_ABI_VERSION;
-    ir->schema_version = (uint16_t)FIRC_D2_IR_SCHEMA_VERSION;
     ir->protocols = FIRC_PROTO_TCP;
     return FIRC_OK;
 }
@@ -901,7 +901,7 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
             return FIRC_ERR_INVAL;
         }
         int asz = cJSON_GetArraySize(tags_item);
-        if (asz > (int)FIRC_STRATEGY_TAGS_MAX) {
+        if (!firc_d2_limits_tags_ok((size_t)asz)) {
             firc_js_error(err, "metadata.tags", "more than %u tags", (unsigned)FIRC_STRATEGY_TAGS_MAX);
             return FIRC_ERR_INVAL;
         }
@@ -935,7 +935,7 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
                 free_tags(tags, n_tags);
                 return FIRC_ERR_INVAL;
             }
-            tags[n_tags] = strdup(tag);
+            tags[n_tags] = firc_strategy_dup_text(tag);
             if (tags[n_tags] == NULL) {
                 firc_js_error(err, ipath, "%s", firc_err_str(FIRC_ERR_NOMEM));
                 free_tags(tags, n_tags);
@@ -945,8 +945,8 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
             idx++;
         }
     }
-    *name_out = strdup(name);
-    *desc_out = strdup(desc);
+    *name_out = firc_strategy_dup_text(name);
+    *desc_out = firc_strategy_dup_text(desc);
     if (*name_out == NULL || *desc_out == NULL) {
         free(*name_out);
         free(*desc_out);
@@ -955,6 +955,15 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
         *desc_out = NULL;
         firc_js_error(err, "metadata", "%s", firc_err_str(FIRC_ERR_NOMEM));
         return FIRC_ERR_NOMEM;
+    }
+    if (!firc_strategy_metadata_valid(*name_out, *desc_out, (char *const *)tags, n_tags)) {
+        free(*name_out);
+        free(*desc_out);
+        free_tags(tags, n_tags);
+        *name_out = NULL;
+        *desc_out = NULL;
+        firc_js_error(err, "metadata", "invalid metadata");
+        return FIRC_ERR_INVAL;
     }
     *n_tags_out = n_tags;
     *tags_out = tags;
@@ -977,8 +986,18 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     if (out == NULL) { return FIRC_ERR_INVAL; }
     *out = NULL;
     firc_js_doc_t doc = {0};
+    firc_d2_ir_build_t build;
+    firc_d2_ir_build_init(&build);
+    char *name = NULL, *description = NULL;
+    size_t n_tags = 0;
+    char **tags = NULL;
+    d2_asset_in_t *assets = NULL;
+    size_t n_assets = 0;
+    uint8_t *canonical = NULL;
+    firc_d2_ir_t *ir = NULL;
+    firc_d2_strategy_t *strategy = NULL;
     firc_err_t r = firc_js_parse(body, len, &doc, err);
-    if (r != FIRC_OK) { return r; }
+    if (r != FIRC_OK) { goto fail; }
     static const char *const top_keys[] = {"format", "engine", "metadata", "assets", "definition"};
     uint32_t seen = 0;
     r = firc_js_object_check(doc.root, top_keys, sizeof top_keys / sizeof top_keys[0], &seen,
@@ -1008,94 +1027,97 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
         r = FIRC_ERR_INVAL;
         goto fail;
     }
-    char *name = NULL, *description = NULL;
-    size_t n_tags = 0;
-    char **tags = NULL;
     r = parse_metadata(cJSON_GetObjectItemCaseSensitive(doc.root, "metadata"), &name, &description,
                        &n_tags, &tags, err);
     if (r != FIRC_OK) { goto fail; }
-    d2_asset_in_t *assets = NULL;
-    size_t n_assets = 0, total_assets = 0;
+    size_t total_assets = 0;
     r = parse_assets(cJSON_GetObjectItemCaseSensitive(doc.root, "assets"), &assets, &n_assets,
                      &total_assets, err);
-    if (r != FIRC_OK) {
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
-        goto fail;
-    }
+    if (r != FIRC_OK) { goto fail; }
     (void)total_assets;
-    firc_d2_ir_t ir;
-    memset(&ir, 0, sizeof ir);
-    r = parse_definition(cJSON_GetObjectItemCaseSensitive(doc.root, "definition"), &ir, assets,
+    r = parse_definition(cJSON_GetObjectItemCaseSensitive(doc.root, "definition"), &build, assets,
                          n_assets, err);
     free_asset_inputs(assets, n_assets);
+    assets = NULL;
+    n_assets = 0;
+    if (r != FIRC_OK) { goto fail; }
+    r = firc_d2_ir_build_finish(&build, &ir);
+    firc_d2_ir_build_free(&build);
     if (r != FIRC_OK) {
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
-        goto fail;
-    }
-    uint8_t digest[32];
-    uint8_t *canonical = NULL;
-    size_t canonical_len = 0;
-    r = firc_d2_ir_canonicalize(&ir, digest, &canonical, &canonical_len);
-    if (r != FIRC_OK) {
-        free(canonical);
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
-        if (err != NULL && err->why[0] == '\0') {
-            firc_js_error(err, "definition", "IR validation failed");
+        if (r == FIRC_ERR_NOMEM) {
+            firc_js_error(err, "strategy", "%s", firc_err_str(FIRC_ERR_NOMEM));
+        } else {
+            firc_js_error(err, "strategy", "strategy resident allocation exceeds %zu bytes",
+                          FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
         }
         goto fail;
     }
-    if (canonical_len == 0 || canonical_len > FIRC_STRATEGY_CANONICAL_MAX_BYTES) {
-        free(canonical);
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
-        firc_js_error(err, "definition", "canonical definition exceeds %u bytes",
-                      (unsigned)FIRC_STRATEGY_CANONICAL_MAX_BYTES);
+    uint8_t digest[32];
+    size_t canonical_len = 0;
+    r = firc_d2_ir_canonicalize(ir, digest, &canonical, &canonical_len);
+    if (r != FIRC_OK) {
+        if (err != NULL && err->field[0] == '\0') {
+            firc_js_error(err, "definition", "%s",
+                          r == FIRC_ERR_NOMEM ? "out of memory" : "invalid strategy definition");
+        }
+        goto fail;
+    }
+    if (canonical == NULL || canonical_len == 0 ||
+        !firc_strategy_limits_serialized_ok(canonical_len)) {
+        firc_js_error(err, "strategy", "canonical definition exceeds serialized limit");
         r = FIRC_ERR_LIMIT;
         goto fail;
     }
-    memcpy(ir.id_digest, digest, sizeof ir.id_digest);
-    char why[64] = "";
-    r = firc_d2_ir_validate(&ir, why, sizeof why);
+    memcpy(ir->id_digest, digest, sizeof ir->id_digest);
+    char why[96] = "";
+    r = firc_d2_ir_validate(ir, why, sizeof why);
     if (r != FIRC_OK) {
-        free(canonical);
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
         firc_js_error(err, "definition", "IR validation failed: %s", why);
         goto fail;
     }
-    firc_d2_strategy_t *strategy = calloc(1, sizeof *strategy);
+    strategy = calloc(1, sizeof *strategy);
     if (strategy == NULL) {
-        free(canonical);
-        free(name);
-        free(description);
-        free_tags(tags, n_tags);
         firc_js_error(err, "document", "%s", firc_err_str(FIRC_ERR_NOMEM));
         r = FIRC_ERR_NOMEM;
         goto fail;
     }
     format_id(strategy->id, FIRC_STRATEGY_ID_PREFIX_D2, digest);
     memcpy(strategy->id_digest, digest, sizeof strategy->id_digest);
-    strategy->protocols = ir.protocols;
+    strategy->protocols = ir->protocols;
     strategy->name = name;
+    name = NULL;
     strategy->description = description;
+    description = NULL;
     strategy->n_tags = n_tags;
     strategy->tags = tags;
+    tags = NULL;
+    n_tags = 0;
     strategy->canonical = canonical;
+    canonical = NULL;
     strategy->canonical_len = canonical_len;
     strategy->ir = ir;
+    ir = NULL;
+    size_t resident = firc_d2_strategy_resident_bytes(strategy);
+    if (!firc_strategy_limits_strategy_resident_ok(resident)) {
+        firc_js_error(err, "strategy", "resident allocation %zu exceeds %zu bytes", resident,
+                      FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+        r = FIRC_ERR_LIMIT;
+        goto fail;
+    }
     firc_js_free(&doc);
+    firc_d2_ir_build_free(&build);
     *out = strategy;
     return FIRC_OK;
 fail:
     firc_js_free(&doc);
+    firc_d2_ir_build_free(&build);
+    free_asset_inputs(assets, n_assets);
+    free(name);
+    free(description);
+    free_tags(tags, n_tags);
+    free(canonical);
+    firc_d2_ir_free(ir);
+    firc_d2_strategy_free(strategy);
     return r;
 }
 
@@ -1108,23 +1130,40 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
     char *why_buf = why != NULL && why_cap > 0 ? why : local_why;
     size_t why_len = why != NULL && why_cap > 0 ? why_cap : sizeof local_why;
 
+    if (!firc_strategy_metadata_valid(strategy->name, strategy->description,
+                                      (char *const *)strategy->tags, strategy->n_tags)) {
+        why_copy(why_buf, why_len, "metadata is invalid");
+        return FIRC_ERR_PROTO;
+    }
+    if (strategy->ir == NULL) {
+        why_copy(why_buf, why_len, "IR is missing");
+        return FIRC_ERR_PROTO;
+    }
     char want_id[FIRC_STRATEGY_ID_BUF];
     format_id(want_id, FIRC_STRATEGY_ID_PREFIX_D2, strategy->id_digest);
     if (memcmp(want_id, strategy->id, sizeof want_id) != 0) {
         why_copy(why_buf, why_len, "id string does not match digest");
         return FIRC_ERR_PROTO;
     }
+    if (strategy->protocols != strategy->ir->protocols) {
+        why_copy(why_buf, why_len, "protocol mask does not match IR");
+        return FIRC_ERR_PROTO;
+    }
     uint8_t digest[32];
     uint8_t *canonical = NULL;
     size_t canonical_len = 0;
-    firc_err_t r = firc_d2_ir_canonicalize(&strategy->ir, digest, &canonical, &canonical_len);
+    firc_err_t r = firc_d2_ir_canonicalize(strategy->ir, digest, &canonical, &canonical_len);
     if (r != FIRC_OK) {
         free(canonical);
+        if (r == FIRC_ERR_NOMEM) {
+            why_copy(why_buf, why_len, "out of memory");
+            return FIRC_ERR_NOMEM;
+        }
         why_copy(why_buf, why_len, "IR does not validate");
         return FIRC_ERR_PROTO;
     }
     if (memcmp(digest, strategy->id_digest, sizeof digest) != 0 ||
-        memcmp(digest, strategy->ir.id_digest, sizeof digest) != 0) {
+        memcmp(digest, strategy->ir->id_digest, sizeof digest) != 0) {
         free(canonical);
         why_copy(why_buf, why_len, "canonical digest does not match id");
         return FIRC_ERR_PROTO;
@@ -1136,11 +1175,28 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
         return FIRC_ERR_PROTO;
     }
     free(canonical);
-    if (strategy->protocols != strategy->ir.protocols) {
-        why_copy(why_buf, why_len, "protocol mask does not match IR");
+    size_t resident = firc_d2_strategy_resident_bytes(strategy);
+    if (!firc_strategy_limits_strategy_resident_ok(resident)) {
+        why_copy(why_buf, why_len, "strategy exceeds resident limit");
         return FIRC_ERR_PROTO;
     }
     return FIRC_OK;
+}
+
+size_t firc_d2_strategy_resident_bytes(const firc_d2_strategy_t *strategy) {
+    if (strategy == NULL) { return 0; }
+    size_t total = sizeof *strategy;
+    if (strategy->name != NULL) { total += strlen(strategy->name) + 1u; }
+    if (strategy->description != NULL) { total += strlen(strategy->description) + 1u; }
+    if (strategy->tags != NULL) {
+        total += strategy->n_tags * sizeof(char *);
+        for (size_t i = 0; i < strategy->n_tags; i++) {
+            if (strategy->tags[i] != NULL) { total += strlen(strategy->tags[i]) + 1u; }
+        }
+    }
+    if (strategy->canonical != NULL) { total += strategy->canonical_len; }
+    if (strategy->ir != NULL) { total += firc_d2_ir_resident_bytes(strategy->ir); }
+    return total;
 }
 
 void firc_d2_strategy_free(firc_d2_strategy_t *strategy) {
@@ -1149,5 +1205,6 @@ void firc_d2_strategy_free(firc_d2_strategy_t *strategy) {
     free(strategy->description);
     free_tags(strategy->tags, strategy->n_tags);
     free(strategy->canonical);
+    firc_d2_ir_free(strategy->ir);
     free(strategy);
 }

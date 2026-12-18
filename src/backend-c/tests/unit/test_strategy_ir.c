@@ -75,8 +75,9 @@ static firc_d2_strategy_t *compile(const char *doc) {
 }
 
 static firc_d2_ir_t *clone_ir(const firc_d2_ir_t *ir) {
-    firc_d2_ir_t *copy = malloc(sizeof *copy);
-    if (copy != NULL) { *copy = *ir; }
+    size_t n = firc_d2_ir_resident_bytes(ir);
+    firc_d2_ir_t *copy = malloc(n);
+    if (copy != NULL) { memcpy(copy, ir, n); }
     return copy;
 }
 
@@ -89,8 +90,27 @@ static bool ir_invalid_after(const firc_d2_ir_t *base, void (*mutate)(firc_d2_ir
     if (r == FIRC_OK) {
         fprintf(stderr, "mutation unexpectedly validated\n");
     }
-    free(ir);
+    firc_d2_ir_free(ir);
     return r != FIRC_OK;
+}
+
+static firc_d2_profile_t *m_profile(firc_d2_ir_t *ir, unsigned i) {
+    return (firc_d2_profile_t *)firc_d2_ir_profile(ir, i);
+}
+static firc_d2_stage_t *m_stage(firc_d2_ir_t *ir, unsigned pi, unsigned si) {
+    return (firc_d2_stage_t *)firc_d2_ir_stage(ir, pi, si);
+}
+static firc_d2_pos_t *m_pos(firc_d2_ir_t *ir, unsigned pi, unsigned si, unsigned k) {
+    return (firc_d2_pos_t *)firc_d2_ir_pos(ir, pi, si, k);
+}
+static firc_d2_port_range_t *m_port(firc_d2_ir_t *ir, unsigned pi, unsigned k) {
+    return (firc_d2_port_range_t *)firc_d2_ir_port(ir, pi, k);
+}
+static firc_d2_asset_t *m_asset(firc_d2_ir_t *ir, unsigned i) {
+    return (firc_d2_asset_t *)firc_d2_ir_asset(ir, i);
+}
+static uint8_t *asset_data_mut(firc_d2_ir_t *ir) {
+    return (uint8_t *)firc_d2_ir_asset_data(ir);
 }
 
 static void m_abi(firc_d2_ir_t *ir) { ir->abi_version = 2; }
@@ -101,96 +121,87 @@ static void m_proto_mix(firc_d2_ir_t *ir) { ir->protocols = FIRC_PROTO_TCP | FIR
 static void m_profiles0(firc_d2_ir_t *ir) { ir->profile_count = 0; }
 static void m_profiles33(firc_d2_ir_t *ir) { ir->profile_count = 33; }
 static void m_assets65(firc_d2_ir_t *ir) { ir->asset_count = 65; }
-static void m_asset_len_big(firc_d2_ir_t *ir) { ir->asset_data_len = FIRC_D2_MAX_TOTAL_ASSET_BYTES + 1u; }
+static void m_asset_len_big(firc_d2_ir_t *ir) {
+    ir->asset_data_len = (uint32_t)(FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u);
+}
 static void m_digest_zero(firc_d2_ir_t *ir) { memset(ir->id_digest, 0, sizeof ir->id_digest); }
-static void m_net_bad(firc_d2_ir_t *ir) { ir->profiles[0].network = 2; }
-static void m_stages0(firc_d2_ir_t *ir) { ir->profiles[0].stage_count = 0; }
-static void m_stages17(firc_d2_ir_t *ir) { ir->profiles[0].stage_count = 17; }
-static void m_payload0(firc_d2_ir_t *ir) { ir->profiles[0].payload_mask = 0; }
+static void m_net_bad(firc_d2_ir_t *ir) { m_profile(ir, 0)->network = 2; }
+static void m_stages0(firc_d2_ir_t *ir) { m_profile(ir, 0)->stage_count = 0; }
+static void m_stages17(firc_d2_ir_t *ir) { m_profile(ir, 0)->stage_count = 17; }
+static void m_payload0(firc_d2_ir_t *ir) { m_profile(ir, 0)->payload_mask = 0; }
 static void m_payload_mix(firc_d2_ir_t *ir) {
-    ir->profiles[0].payload_mask = FIRC_D2_PAYLOAD_ALL | FIRC_D2_PAYLOAD_HTTP_REQ;
+    m_profile(ir, 0)->payload_mask = FIRC_D2_PAYLOAD_ALL | FIRC_D2_PAYLOAD_HTTP_REQ;
 }
-static void m_payload_unknown(firc_d2_ir_t *ir) { ir->profiles[0].payload_mask = 0x10; }
-static void m_ports65(firc_d2_ir_t *ir) { ir->profiles[0].port_range_count = 65; }
+static void m_payload_unknown(firc_d2_ir_t *ir) { m_profile(ir, 0)->payload_mask = 0x10; }
+static void m_ports65(firc_d2_ir_t *ir) { m_profile(ir, 0)->port_range_count = 65; }
+static void m_kind0(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->kind = 0; }
+static void m_kind6(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->kind = 6; }
+static void m_flags(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->flags = 4; }
+static void m_repeats0(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->repeats = 0; }
+static void m_repeats17(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->repeats = 17; }
+static void m_delay(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->delay_ms = 10001; }
+static void m_blob_ref(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->blob_asset = 0; }
+static void m_blob_neg(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->blob_asset = -2; }
+static void m_pattern_ref(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->pattern_asset = 0; }
+static void m_split_pos0(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->pos_count = 0; }
+static void m_split_pos_oob(firc_d2_ir_t *ir) { m_pos(ir, 0, 0, 0)->value = 65536; }
+static void m_split_pos_zero(firc_d2_ir_t *ir) { m_pos(ir, 0, 0, 0)->value = 0; }
+static void m_split_pos_base(firc_d2_ir_t *ir) { m_pos(ir, 0, 0, 0)->base = 9; }
+static void m_split_pos_unsorted(firc_d2_ir_t *ir) {
+    firc_d2_pos_t t = *m_pos(ir, 0, 0, 0);
+    *m_pos(ir, 0, 0, 0) = *m_pos(ir, 0, 0, 1);
+    *m_pos(ir, 0, 0, 1) = t;
+}
+static void m_split_pos_dup(firc_d2_ir_t *ir) { *m_pos(ir, 0, 0, 1) = *m_pos(ir, 0, 0, 0); }
+static void m_split_flags(firc_d2_ir_t *ir) {
+    m_stage(ir, 0, 0)->flags = FIRC_D2_STAGE_FLAG_TCP_MD5;
+}
+static void m_split_seq(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->tcp_seq = 1; }
+
 static void m_port_zero(firc_d2_ir_t *ir) {
-    ir->profiles[0].port_range_count = 1;
-    ir->profiles[0].ports[0].first = 0;
-    ir->profiles[0].ports[0].last = 0;
+    m_port(ir, 0, 0)->first = 0;
+    m_port(ir, 0, 0)->last = 0;
 }
-static void m_port_reverse(firc_d2_ir_t *ir) {
-    ir->profiles[0].port_range_count = 2;
-    ir->profiles[0].ports[0].first = 1;
-    ir->profiles[0].ports[0].last = 10;
-    ir->profiles[0].ports[1].first = 5;
-    ir->profiles[0].ports[1].last = 20;
-}
+static void m_port_reverse(firc_d2_ir_t *ir) { m_port(ir, 0, 0)->last = 100; m_port(ir, 0, 0)->first = 443; }
 static void m_port_adjacent(firc_d2_ir_t *ir) {
-    ir->profiles[0].port_range_count = 2;
-    ir->profiles[0].ports[0].first = 1;
-    ir->profiles[0].ports[0].last = 10;
-    ir->profiles[0].ports[1].first = 11;
-    ir->profiles[0].ports[1].last = 20;
+    m_port(ir, 0, 0)->last = 8000;
+    m_profile(ir, 0)->port_range_count = 2;
 }
 static void m_port_all(firc_d2_ir_t *ir) {
-    ir->profiles[0].port_range_count = 1;
-    ir->profiles[0].ports[0].first = 1;
-    ir->profiles[0].ports[0].last = 65535;
+    m_profile(ir, 0)->port_range_count = 1;
+    m_port(ir, 0, 0)->first = 1;
+    m_port(ir, 0, 0)->last = 65535;
 }
-static void m_kind0(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].kind = 0; }
-static void m_kind6(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].kind = 6; }
-static void m_flags(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].flags = 4; }
-static void m_repeats0(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].repeats = 0; }
-static void m_repeats17(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].repeats = 17; }
-static void m_delay(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].delay_ms = 10001; }
-static void m_blob_ref(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].blob_asset = 0; }
-static void m_blob_neg(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].blob_asset = -2; }
-static void m_pattern_ref(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].pattern_asset = 0; }
-static void m_split_pos0(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].pos_count = 0; }
-static void m_split_pos_oob(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].pos[0].value = 65536; }
-static void m_split_pos_zero(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].pos[0].value = 0; }
-static void m_split_pos_base(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].pos[0].base = 9; }
-static void m_split_pos_unsorted(firc_d2_ir_t *ir) {
-    firc_d2_pos_t t = ir->profiles[0].stages[0].pos[0];
-    ir->profiles[0].stages[0].pos[0] = ir->profiles[0].stages[0].pos[1];
-    ir->profiles[0].stages[0].pos[1] = t;
-}
-static void m_split_pos_dup(firc_d2_ir_t *ir) {
-    ir->profiles[0].stages[0].pos[1] = ir->profiles[0].stages[0].pos[0];
-}
-static void m_split_flags(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].flags = FIRC_D2_STAGE_FLAG_TCP_MD5; }
-static void m_split_seq(firc_d2_ir_t *ir) { ir->profiles[0].stages[0].tcp_seq = 1; }
-static void m_asset_data(firc_d2_ir_t *ir) { ir->asset_data[0] ^= 1u; }
-static void m_asset_len0(firc_d2_ir_t *ir) { ir->assets[0].len = 0; }
-static void m_asset_offset(firc_d2_ir_t *ir) { ir->assets[0].offset = 1; }
+static void m_asset_data(firc_d2_ir_t *ir) { asset_data_mut(ir)[0] ^= 1u; }
+static void m_asset_len0(firc_d2_ir_t *ir) { m_asset(ir, 0)->len = 0; }
+static void m_asset_offset(firc_d2_ir_t *ir) { m_asset(ir, 0)->offset = 1; }
 static void m_asset_dup(firc_d2_ir_t *ir) {
-    memcpy(ir->assets[1].sha256, ir->assets[0].sha256, 32);
+    memcpy(m_asset(ir, 1)->sha256, m_asset(ir, 0)->sha256, 32);
 }
-static void m_fake_pos(firc_d2_ir_t *ir) {
-    ir->profiles[0].stages[1].pos_count = 1;
-    ir->profiles[0].stages[1].pos[0].base = FIRC_D2_POS_NUM;
-    ir->profiles[0].stages[1].pos[0].value = 1;
+static void m_fake_pos(firc_d2_ir_t *ir) { m_stage(ir, 0, 1)->pos_count = 1; }
+static void m_fake_no_blob(firc_d2_ir_t *ir) { m_stage(ir, 0, 1)->blob_asset = -1; }
+static void m_fake_seqovl(firc_d2_ir_t *ir) { m_stage(ir, 0, 1)->seqovl = 1; }
+static void m_fake_nodrop(firc_d2_ir_t *ir) {
+    m_stage(ir, 0, 1)->flags |= FIRC_D2_STAGE_FLAG_NODROP;
 }
-static void m_fake_no_blob(firc_d2_ir_t *ir) { ir->profiles[0].stages[1].blob_asset = -1; }
-static void m_fake_seqovl(firc_d2_ir_t *ir) { ir->profiles[0].stages[1].seqovl = 1; }
-static void m_fake_nodrop(firc_d2_ir_t *ir) { ir->profiles[0].stages[1].flags |= FIRC_D2_STAGE_FLAG_NODROP; }
-static void m_multi_nopos(firc_d2_ir_t *ir) { ir->profiles[0].stages[2].pos_count = 0; }
-static void m_multi_pattern_no_seqovl(firc_d2_ir_t *ir) { ir->profiles[0].stages[2].seqovl = 0; }
+static void m_multi_nopos(firc_d2_ir_t *ir) { m_stage(ir, 0, 2)->pos_count = 0; }
+static void m_multi_pattern_no_seqovl(firc_d2_ir_t *ir) { m_stage(ir, 0, 2)->seqovl = 0; }
 static void m_tlsrec_not_first(firc_d2_ir_t *ir) {
-    ir->profiles[0].stages[1] = ir->profiles[0].stages[0];
+    m_stage(ir, 0, 1)->kind = FIRC_D2_OP_TLSREC;
+    m_stage(ir, 0, 1)->pos_count = 2;
 }
-static void m_split_not_last(firc_d2_ir_t *ir) {
-    ir->profiles[0].stages[0] = ir->profiles[0].stages[2];
-    ir->profiles[0].stage_count = 1;
-    ir->profiles[0].stages[0].kind = FIRC_D2_OP_SPLIT;
-}
+static void m_split_not_last(firc_d2_ir_t *ir) { m_stage(ir, 0, 0)->kind = FIRC_D2_OP_SPLIT; }
 
-TEST ir_encodes_deterministically_and_with_a_golden_digest(void) {
+TEST ir_is_compact_and_encodes_with_golden_digest(void) {
     firc_d2_strategy_t *s = compile(SPLIT_DOC);
     ASSERT(s != NULL);
+    ASSERT(s->ir != NULL);
+    ASSERT(sizeof(firc_d2_ir_t) < 256u);
+    ASSERT(firc_d2_ir_resident_bytes(s->ir) < 1024u);
     uint8_t *enc1 = NULL, *enc2 = NULL;
     size_t n1 = 0, n2 = 0;
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(&s->ir, &enc1, &n1));
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(&s->ir, &enc2, &n2));
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(s->ir, &enc1, &n1));
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(s->ir, &enc2, &n2));
     ASSERT_EQ(n1, n2);
     ASSERT_EQ(0, memcmp(enc1, enc2, n1));
     ASSERT_EQ(0, memcmp(enc1, "FIRCIR01", 8));
@@ -204,18 +215,19 @@ TEST ir_encodes_deterministically_and_with_a_golden_digest(void) {
     ASSERT(gold != NULL);
     ASSERT_EQ(hexlen, n1);
     ASSERT_EQ(0, memcmp(gold, enc1, n1));
-    firc_d2_ir_t *dec = calloc(1, sizeof *dec);
-    ASSERT(dec != NULL);
+    firc_d2_ir_t *dec = NULL;
     char why[128] = "";
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_decode(gold, hexlen, dec, why, sizeof why));
-    ASSERT_EQ(0, memcmp(dec, &s->ir, sizeof *dec));
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_decode(gold, hexlen, &dec, why, sizeof why));
+    ASSERT(dec != NULL);
+    ASSERT_EQ(firc_d2_ir_resident_bytes(s->ir), firc_d2_ir_resident_bytes(dec));
+    ASSERT_EQ(0, memcmp(dec, s->ir, firc_d2_ir_resident_bytes(s->ir)));
     uint8_t *re = NULL;
     size_t relen = 0;
     ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(dec, &re, &relen));
     ASSERT_EQ(n1, relen);
     ASSERT_EQ(0, memcmp(enc1, re, n1));
     free(re);
-    free(dec);
+    firc_d2_ir_free(dec);
     free(gold);
     free(enc1);
     free(enc2);
@@ -229,14 +241,14 @@ TEST ir_canonical_digest_matches_sha256_and_canonical_bytes(void) {
     uint8_t digest[32];
     uint8_t *canonical = NULL;
     size_t clen = 0;
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(&s->ir, digest, &canonical, &clen));
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(s->ir, digest, &canonical, &clen));
     ASSERT(canonical != NULL && clen > 0);
-    ASSERT_EQ(0, memcmp(digest, s->ir.id_digest, 32));
+    ASSERT_EQ(0, memcmp(digest, s->ir->id_digest, 32));
     uint8_t check[32];
     firc_sha256(canonical, clen, check);
     ASSERT_EQ(0, memcmp(check, digest, 32));
     uint8_t digest2[32];
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(&s->ir, digest2, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(s->ir, digest2, NULL, NULL));
     ASSERT_EQ(0, memcmp(digest, digest2, 32));
     free(canonical);
     firc_d2_strategy_free(s);
@@ -247,7 +259,7 @@ TEST ir_validator_rejects_mutated_fields(void) {
     firc_d2_strategy_t *split = compile(SPLIT_DOC);
     firc_d2_strategy_t *complex = compile(COMPLEX_DOC);
     ASSERT(split != NULL && complex != NULL);
-    const firc_d2_ir_t *b = &split->ir;
+    const firc_d2_ir_t *b = split->ir;
     ASSERT(ir_invalid_after(b, m_abi));
     ASSERT(ir_invalid_after(b, m_schema));
     ASSERT(ir_invalid_after(b, m_proto_udp));
@@ -265,10 +277,6 @@ TEST ir_validator_rejects_mutated_fields(void) {
     ASSERT(ir_invalid_after(b, m_payload_mix));
     ASSERT(ir_invalid_after(b, m_payload_unknown));
     ASSERT(ir_invalid_after(b, m_ports65));
-    ASSERT(ir_invalid_after(b, m_port_zero));
-    ASSERT(ir_invalid_after(b, m_port_reverse));
-    ASSERT(ir_invalid_after(b, m_port_adjacent));
-    ASSERT(ir_invalid_after(b, m_port_all));
     ASSERT(ir_invalid_after(b, m_kind0));
     ASSERT(ir_invalid_after(b, m_kind6));
     ASSERT(ir_invalid_after(b, m_flags));
@@ -287,7 +295,11 @@ TEST ir_validator_rejects_mutated_fields(void) {
     ASSERT(ir_invalid_after(b, m_split_flags));
     ASSERT(ir_invalid_after(b, m_split_seq));
 
-    const firc_d2_ir_t *c = &complex->ir;
+    const firc_d2_ir_t *c = complex->ir;
+    ASSERT(ir_invalid_after(c, m_port_zero));
+    ASSERT(ir_invalid_after(c, m_port_reverse));
+    ASSERT(ir_invalid_after(c, m_port_adjacent));
+    ASSERT(ir_invalid_after(c, m_port_all));
     ASSERT(ir_invalid_after(c, m_asset_data));
     ASSERT(ir_invalid_after(c, m_asset_len0));
     ASSERT(ir_invalid_after(c, m_asset_offset));
@@ -301,12 +313,11 @@ TEST ir_validator_rejects_mutated_fields(void) {
     ASSERT(ir_invalid_after(c, m_tlsrec_not_first));
     ASSERT(ir_invalid_after(c, m_split_not_last));
 
-    /* A valid mutation sanity check: changing an allowed numeric field still validates. */
     firc_d2_ir_t *ok = clone_ir(b);
     ASSERT(ok != NULL);
-    ok->profiles[0].stages[0].delay_ms = 10000;
+    m_stage(ok, 0, 0)->delay_ms = 10000;
     ASSERT_EQ(FIRC_OK, firc_d2_ir_validate(ok, NULL, 0));
-    free(ok);
+    firc_d2_ir_free(ok);
     firc_d2_strategy_free(split);
     firc_d2_strategy_free(complex);
     PASS();
@@ -317,42 +328,56 @@ TEST ir_decode_rejects_bad_wire_data(void) {
     ASSERT(s != NULL);
     uint8_t *enc = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(&s->ir, &enc, &len));
-    firc_d2_ir_t *out = calloc(1, sizeof *out);
-    ASSERT(out != NULL);
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(s->ir, &enc, &len));
+    firc_d2_ir_t *out = (firc_d2_ir_t *)1;
     char why[128] = "";
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(NULL, len, out, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(NULL, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
     ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(enc, len, NULL, why, sizeof why));
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(enc, 8, out, why, sizeof why));
+    out = (firc_d2_ir_t *)1;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(enc, 8, &out, why, sizeof why));
+    ASSERT(out == NULL);
     uint8_t *bad = malloc(len + 8u);
     ASSERT(bad != NULL);
     memcpy(bad, enc, len);
     bad[0] = 'X';
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, out, why, sizeof why));
-    ASSERT_EQ(0u, out->profile_count);
+    out = (firc_d2_ir_t *)1;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
     memcpy(bad, enc, len);
     bad[8] = 2; /* ABI */
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, out, why, sizeof why));
+    out = NULL;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
     memcpy(bad, enc, len);
     bad[10] = 2; /* schema */
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, out, why, sizeof why));
+    out = NULL;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
     memcpy(bad, enc, len);
     bad[12] ^= 1u; /* total length */
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, out, why, sizeof why));
-    memcpy(bad, enc, len + 1u);
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len + 1u, out, why, sizeof why));
+    out = NULL;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
+    memcpy(bad, enc, len);
+    bad[len] = 0;
+    out = NULL;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_ir_decode(bad, len + 1u, &out, why, sizeof why));
+    ASSERT(out == NULL);
     memcpy(bad, enc, len);
     bad[len - 1u] ^= 1u; /* body digest mismatch */
-    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_ir_decode(bad, len, out, why, sizeof why));
-    /* Corrupting body plus recomputing its digest reaches structural validation. */
+    out = NULL;
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_ir_decode(bad, len, &out, why, sizeof why));
+    ASSERT(out == NULL);
     memcpy(bad, enc, len);
     bad[FIRC_D2_IR_HEADER_LEN] ^= 0xffu;
     uint8_t body_sha[32];
     firc_sha256(bad + FIRC_D2_IR_HEADER_LEN, len - FIRC_D2_IR_HEADER_LEN, body_sha);
     memcpy(bad + 60, body_sha, 32);
-    ASSERT(firc_d2_ir_decode(bad, len, out, why, sizeof why) != FIRC_OK);
+    out = NULL;
+    ASSERT(firc_d2_ir_decode(bad, len, &out, why, sizeof why) != FIRC_OK);
+    ASSERT(out == NULL);
     free(bad);
-    free(out);
     free(enc);
     firc_d2_strategy_free(s);
     PASS();
@@ -362,7 +387,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
-    RUN_TEST(ir_encodes_deterministically_and_with_a_golden_digest);
+    RUN_TEST(ir_is_compact_and_encodes_with_golden_digest);
     RUN_TEST(ir_canonical_digest_matches_sha256_and_canonical_bytes);
     RUN_TEST(ir_validator_rejects_mutated_fields);
     RUN_TEST(ir_decode_rejects_bad_wire_data);

@@ -15,13 +15,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (firc_d2_strategy_verify(strategy, why, sizeof why) != FIRC_OK) { abort(); }
     uint8_t *encoded = NULL;
     size_t encoded_len = 0;
-    if (firc_d2_ir_encode(&strategy->ir, &encoded, &encoded_len) == FIRC_OK) {
-        firc_d2_ir_t *decoded = calloc(1, sizeof *decoded);
-        if (decoded == NULL) { abort(); }
-        if (firc_d2_ir_decode(encoded, encoded_len, decoded, why, sizeof why) != FIRC_OK) {
+    if (firc_d2_ir_encode(strategy->ir, &encoded, &encoded_len) == FIRC_OK) {
+        firc_d2_ir_t *decoded = NULL;
+        if (firc_d2_ir_decode(encoded, encoded_len, &decoded, why, sizeof why) != FIRC_OK ||
+            decoded == NULL) {
             abort();
         }
-        free(decoded);
+        firc_d2_ir_free(decoded);
         free(encoded);
     }
     firc_d2_strategy_free(strategy);
