@@ -3399,6 +3399,24 @@ TEST manual_put_validation_errors_are_exact(void)
     ASSERT_EQ(-1, access(g_hx->path, F_OK));
     slurp(g_hx->starts, starts, sizeof starts);
     ASSERT(strstr(starts, "tunvless") == NULL);
+
+    /* PR-5 raw-required D2 is statically compatible: manual PUT accepts it
+       without any runtime capability probe (child decides before TUN/ready). */
+    snap = hx_attach_snapshot(g_hx, STRAT_TEST_D2_RAW_DOC);
+    ASSERT(snap != NULL);
+    const firc_snapshot_entry_t *raw_d2 = strat_test_d2(snap);
+    ASSERT(raw_d2 != NULL);
+    ASSERT(raw_d2->valid && raw_d2->compatible);
+    ASSERT_STR_EQ("", raw_d2->unavailable_reason);
+    ans = NULL;
+    manual_put_body(body, sizeof body, raw_d2->id, ",\"enable\":false");
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    const cJSON *traw = tunnel_named(ans, "d");
+    ASSERT(traw != NULL);
+    ASSERT_STR_EQ("manual", at(traw, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(raw_d2->id, at(traw, "strategy")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(0, unlink(g_hx->path));
     PASS();
 }
 
@@ -3457,32 +3475,38 @@ TEST manual_startup_missing_catalog_get_state_and_desync(void)
 /* catches: manual /desync strategyInfo missing static D2 metadata or its static reason */
 TEST manual_desync_strategy_info_is_static_for_d2(void)
 {
-    firc_strategy_snapshot_host_t *probe = strat_test_host(STRAT_TEST_D2_DOC);
-    ASSERT(probe != NULL);
-    const firc_snapshot_entry_t *d2 = strat_test_d2(strat_test_snap(probe));
-    ASSERT(d2 != NULL);
-    char id[FIRC_STRATEGY_ID_BUF];
-    snprintf(id, sizeof id, "%s", d2->id);
-    firc_strategy_snapshot_host_free(probe);
-    char doc[512];
-    snprintf(doc, sizeof doc,
-             "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
-             "    strategyMode: manual\n    strategy: \"%s\"\n",
-             id);
-    ASSERT(hx_start(doc, 0) != NULL);
-    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, STRAT_TEST_D2_DOC);
-    ASSERT(snap != NULL);
-    cJSON *ans = NULL;
-    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
-    ASSERT(same_json(at(ans, "keys"), "[]"));
-    const cJSON *info = at(ans, "strategyInfo");
-    ASSERT(info != NULL);
-    ASSERT_STR_EQ(id, at(info, "id")->valuestring);
-    ASSERT_STR_EQ("desync2", at(info, "engine")->valuestring);
-    ASSERT(cJSON_IsTrue(at(info, "valid")));
-    ASSERT(cJSON_IsTrue(at(info, "compatible")));
-    ASSERT_STR_EQ("", at(info, "unavailableReason")->valuestring);
-    cJSON_Delete(ans);
+    static const char *const d2_docs[2] = {STRAT_TEST_D2_DOC, STRAT_TEST_D2_RAW_DOC};
+    for (size_t i = 0; i < 2; i++) {
+        firc_strategy_snapshot_host_t *probe = strat_test_host(d2_docs[i]);
+        ASSERT(probe != NULL);
+        const firc_snapshot_entry_t *d2 = strat_test_d2(strat_test_snap(probe));
+        ASSERT(d2 != NULL);
+        ASSERT(d2->valid && d2->compatible);
+        ASSERT_STR_EQ("", d2->unavailable_reason);
+        char id[FIRC_STRATEGY_ID_BUF];
+        snprintf(id, sizeof id, "%s", d2->id);
+        firc_strategy_snapshot_host_free(probe);
+        char doc[512];
+        snprintf(doc, sizeof doc,
+                 "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+                 "    strategyMode: manual\n    strategy: \"%s\"\n",
+                 id);
+        ASSERT(hx_start(doc, 0) != NULL);
+        const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, d2_docs[i]);
+        ASSERT(snap != NULL);
+        cJSON *ans = NULL;
+        ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+        ASSERT(same_json(at(ans, "keys"), "[]"));
+        const cJSON *info = at(ans, "strategyInfo");
+        ASSERT(info != NULL);
+        ASSERT_STR_EQ(id, at(info, "id")->valuestring);
+        ASSERT_STR_EQ("desync2", at(info, "engine")->valuestring);
+        ASSERT(cJSON_IsTrue(at(info, "valid")));
+        ASSERT(cJSON_IsTrue(at(info, "compatible")));
+        ASSERT_STR_EQ("", at(info, "unavailableReason")->valuestring);
+        cJSON_Delete(ans);
+        hx_stop(g_hx);
+    }
     PASS();
 }
 

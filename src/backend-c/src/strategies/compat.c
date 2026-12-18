@@ -10,9 +10,9 @@ bool firc_strategy_engine_available(firc_strategy_engine_t engine, const char **
         if (why != NULL) { *why = ""; }
         return true;
     case FIRC_ENGINE_DESYNC2:
-        /* PR-4: the Desync2 engine is statically included in this build.  Static
-         * compatibility stays build-level only; runtime capabilities are probed
-         * by the child before TUN/ready. */
+        /* PR-4/PR-5: the Desync2 flow and raw engines are statically included in
+         * this build.  Static compatibility stays build-level only; runtime
+         * capabilities are probed by the child before TUN/ready. */
         if (why != NULL) { *why = ""; }
         return true;
     }
@@ -32,6 +32,7 @@ void firc_strategy_apply_static_compat(firc_snapshot_entry_t *entry) {
     }
     bool compatible = false;
     const char *why = "";
+    char req_why[FIRC_STRATEGY_ERR_WHY_MAX] = "";
     if (entry->source == FIRC_SOURCE_BUILTIN_D1 && entry->engine == FIRC_ENGINE_DESYNC1) {
         compatible = true;
         why = "";
@@ -43,15 +44,14 @@ void firc_strategy_apply_static_compat(firc_snapshot_entry_t *entry) {
                 why = "desync2 strategy has no IR";
             } else {
                 uint32_t req = 0;
-                char req_why[FIRC_STRATEGY_ERR_WHY_MAX] = "";
                 if (firc_d2_requirements_derive(entry->ir, &req, req_why, sizeof req_why) != FIRC_OK) {
                     compatible = false;
                     why = req_why[0] != '\0' ? req_why : "desync2 strategy is not supported in this build";
-                } else if ((req & FIRC_D2_REQ_RAW_MASK) != 0) {
-                    /* PR-4 flow-only build: raw engine support lands in PR-5. */
-                    compatible = false;
-                    why = FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON;
                 } else {
+                    /* PR-5: every supported requirement combination (flow-only,
+                     * raw-required and mixed profiles) is statically compatible.
+                     * Structural runtime constraints and capability probing belong
+                     * exclusively to tunvless before TUN/ready. */
                     compatible = true;
                     why = "";
                 }

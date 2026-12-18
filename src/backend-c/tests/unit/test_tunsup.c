@@ -31,13 +31,6 @@
 #define BIG_N 300
 #define BIG_LEN 3000
 
-#define TEST_D2_RAW_DOC                                                                                \
-    "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","                                        \
-    "\"metadata\":{\"name\":\"Raw Fake\"},"                                                           \
-    "\"assets\":{\"f\":\"hex:1603010001\"},"                                                          \
-    "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":["                                        \
-    "{\"network\":\"tcp\",\"stages\":[{\"kind\":\"fake\",\"blob\":\"f\"}]}]}}"
-
 static char g_dir[64];
 static char g_argv[128];
 static char g_stdin[128];
@@ -6605,7 +6598,7 @@ static bool manual_rejected_with(const firc_snapshot_t *snap, const char *id, co
     return ok;
 }
 
-/* catches: lenient static validation, raw D2 activation in the flow-only build, or a missing snapshot host */
+/* catches: lenient static validation, raw D2 not statically compatible in PR-5, or a missing snapshot host */
 TEST manual_catalog_reasons_are_exact(void)
 {
     firc_strategy_snapshot_host_t *d1 = strat_test_host(NULL);
@@ -6626,47 +6619,42 @@ TEST manual_catalog_reasons_are_exact(void)
     ASSERT(manual_rejected_with(&invalid_fake, tcp1, "static requirement missing"));
     free(invalid_entries);
 
-    /* Raw-required D2 stays statically unavailable in the PR-4 flow-only build. */
-    firc_strategy_snapshot_host_t *raw = strat_test_host(TEST_D2_RAW_DOC);
-    ASSERT(raw != NULL);
-    const firc_snapshot_t *raw_snap = strat_test_snap(raw);
-    const firc_snapshot_entry_t *raw_d2 = strat_test_d2(raw_snap);
-    ASSERT(raw_d2 != NULL);
-    ASSERT(raw_d2->valid && !raw_d2->compatible);
-    ASSERT(manual_rejected_with(raw_snap, raw_d2->id, FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON));
-
-    /* A valid flow-only D2 entry passes strategy validation, but manual D2 launch
-       requires the retained host snapshot bytes; snapshot-only attachment is refused
-       structurally before spawn instead of silently launching without a snapshot FD. */
-    firc_strategy_snapshot_host_t *both = strat_test_host(STRAT_TEST_D2_DOC);
-    ASSERT(both != NULL);
-    const firc_snapshot_t *snap = strat_test_snap(both);
-    const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
-    ASSERT(d2 != NULL);
-    ASSERT(d2->valid && d2->compatible);
-    env_setup("desync");
-    firc_tunnel_t t;
-    tun_init(&t, "d", 4, NULL, 0);
-    set_manual(&t, d2->id);
-    firc_tunnels_t set = {.t = &t, .n = 1};
-    static rec_t r;
-    rec_open(&r);
-    firc_tunsup_set_strategies(r.s, snap);
-    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
-    run_ms(&r, 200);
-    firc_tun_state_t st = state_of(r.s, "d");
-    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
-    ASSERT(strstr(st.why, "snapshot_unavailable") != NULL);
-    ASSERT(strstr(st.why, "snapshot host serialized bytes are not available") != NULL);
-    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
-    char starts[256];
-    read_file(g_starts, starts, sizeof starts);
-    ASSERT(strstr(starts, "tunvless4") == NULL);
-    rec_close(&r);
-    ASSERT(no_children());
-    env_teardown();
-    firc_strategy_snapshot_host_free(both);
-    firc_strategy_snapshot_host_free(raw);
+    /* PR-5: both raw-required and flow-only D2 entries pass static strategy
+       validation, but manual D2 launch requires the retained host snapshot
+       bytes; snapshot-only attachment is refused structurally before spawn
+       instead of silently launching without a snapshot FD. */
+    const char *d2_docs[2] = {STRAT_TEST_D2_RAW_DOC, STRAT_TEST_D2_DOC};
+    for (size_t i = 0; i < 2; i++) {
+        firc_strategy_snapshot_host_t *both = strat_test_host(d2_docs[i]);
+        ASSERT(both != NULL);
+        const firc_snapshot_t *snap = strat_test_snap(both);
+        const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
+        ASSERT(d2 != NULL);
+        ASSERT(d2->valid && d2->compatible);
+        ASSERT_STR_EQ("", d2->unavailable_reason);
+        env_setup("desync");
+        firc_tunnel_t t;
+        tun_init(&t, "d", 4, NULL, 0);
+        set_manual(&t, d2->id);
+        firc_tunnels_t set = {.t = &t, .n = 1};
+        static rec_t r;
+        rec_open(&r);
+        firc_tunsup_set_strategies(r.s, snap);
+        ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+        run_ms(&r, 200);
+        firc_tun_state_t st = state_of(r.s, "d");
+        ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+        ASSERT(strstr(st.why, "snapshot_unavailable") != NULL);
+        ASSERT(strstr(st.why, "snapshot host serialized bytes are not available") != NULL);
+        ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+        char starts[256];
+        read_file(g_starts, starts, sizeof starts);
+        ASSERT(strstr(starts, "tunvless4") == NULL);
+        rec_close(&r);
+        ASSERT(no_children());
+        env_teardown();
+        firc_strategy_snapshot_host_free(both);
+    }
     firc_strategy_snapshot_host_free(d1);
     PASS();
 }

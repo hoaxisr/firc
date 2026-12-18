@@ -84,9 +84,10 @@ firc_err_t firc_tunnel_strategy_check(const firc_tunnel_t *t, const firc_snapsho
         return FIRC_ERR_INVAL;
     }
     /*
-     * Defense in depth: the engine gate is checked even if a snapshot entry was
-     * artificially marked compatible.  Both engines are statically included
-     * from PR-4; unsupported future engines keep the static refusal reason.
+     * Defense in depth: the engine gate and IR shape/requirements derivation
+     * are checked even if a snapshot entry was artificially marked compatible.
+     * Both engines are statically included (Desync2 flow from PR-4, raw from
+     * PR-5); unsupported future engines keep the static refusal reason.
      */
     const char *engine_why = "";
     if (!firc_strategy_engine_available(e->engine, &engine_why)) {
@@ -125,12 +126,8 @@ firc_err_t firc_tunnel_strategy_check(const firc_tunnel_t *t, const firc_snapsho
             say(why, why_cap, req_why[0] != '\0' ? req_why : "unsupported strategy");
             return FIRC_ERR_INVAL;
         }
-        if ((req & FIRC_D2_REQ_RAW_MASK) != 0) {
-            /* Defense in depth for the PR-4 flow-only build even if an entry was
-             * artificially marked compatible. */
-            say(why, why_cap, FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON);
-            return FIRC_ERR_INVAL;
-        }
+        /* PR-5: raw-required and mixed profiles are accepted statically; runtime
+         * capability probing happens only in tunvless before TUN/ready. */
         if (out != NULL) {
             out->entry = e;
             out->engine = e->engine;

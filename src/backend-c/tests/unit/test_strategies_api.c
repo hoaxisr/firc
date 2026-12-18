@@ -987,8 +987,8 @@ TEST d2_loader_compat_and_invalid_docs(void) {
                 ASSERT_STR_EQ("two", e->tags[1]);
             } else if (strcmp(e->name, "Strategy B") == 0) {
                 found_b = true;
-                ASSERT(!e->compatible);
-                ASSERT_STR_EQ(FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON, e->unavailable_reason);
+                ASSERT(e->compatible);
+                ASSERT_STR_EQ("", e->unavailable_reason);
                 ASSERT_STR_EQ("", e->description);
                 ASSERT_EQ(0u, e->n_tags);
             } else {
@@ -1048,15 +1048,9 @@ TEST d2_loader_compat_and_invalid_docs(void) {
             ASSERT_STR_EQ("desync2", cJSON_GetObjectItemCaseSensitive(item, "engine")->valuestring);
             ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "valid")));
             const char *nm = cJSON_GetObjectItemCaseSensitive(item, "name")->valuestring;
-            if (strcmp(nm, "Strategy A") == 0) {
-                ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "compatible")));
-                ASSERT_STR_EQ("", cJSON_GetObjectItemCaseSensitive(item, "unavailableReason")->valuestring);
-            } else {
-                ASSERT_STR_EQ("Strategy B", nm);
-                ASSERT(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(item, "compatible")));
-                ASSERT_STR_EQ(FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON,
-                              cJSON_GetObjectItemCaseSensitive(item, "unavailableReason")->valuestring);
-            }
+            ASSERT(strcmp(nm, "Strategy A") == 0 || strcmp(nm, "Strategy B") == 0);
+            ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "compatible")));
+            ASSERT_STR_EQ("", cJSON_GetObjectItemCaseSensitive(item, "unavailableReason")->valuestring);
         }
     }
     ASSERT_EQ(71u, json_d1);
@@ -1346,8 +1340,8 @@ TEST resource_contract_doc_limit_64k_boundary_and_single_skip(void) {
         const firc_snapshot_entry_t *e = firc_strategy_snapshot_host_at(h_exact, i);
         if (e->source == FIRC_SOURCE_EXTERNAL_D2) {
             exact_entry = e;
-            ASSERT(e->valid && !e->compatible);
-            ASSERT_STR_EQ(FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON, e->unavailable_reason);
+            ASSERT(e->valid && e->compatible);
+            ASSERT_STR_EQ("", e->unavailable_reason);
         }
     }
     ASSERT(exact_entry != NULL);
@@ -1365,8 +1359,8 @@ TEST resource_contract_doc_limit_64k_boundary_and_single_skip(void) {
         const firc_snapshot_entry_t *e = firc_strategy_snapshot_host_at(h_mixed, i);
         if (e->source != FIRC_SOURCE_EXTERNAL_D2) { continue; }
         d2++;
-        ASSERT(e->valid && !e->compatible);
-        ASSERT_STR_EQ(FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON, e->unavailable_reason);
+        ASSERT(e->valid && e->compatible);
+        ASSERT_STR_EQ("", e->unavailable_reason);
         if (strcmp(e->id, exact_entry->id) == 0) { found_exact = true; }
         if (strcmp(e->name, "Strategy B") == 0) { found_b = true; }
     }
@@ -1682,7 +1676,7 @@ TEST strategy_json_shape_protocol_order_and_noop_tag(void) {
     e.valid = true;
     e.compatible = false;
     snprintf(e.unavailable_reason, sizeof e.unavailable_reason, "%s",
-             FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON);
+             "desync2 strategy has no IR");
     e.name = "All protocols";
     e.description = "desc";
     e.n_tags = 0;

@@ -28,11 +28,13 @@ typedef struct {
  * validation and the tunnel supervisor.  Auto tunnels are always accepted
  * without a catalog.  Manual tunnels require a catalog snapshot, a valid
  * statically compatible entry for the configured ID, and an engine available
- * in this build (Desync2 manual is supported from PR-4; D2 entries must be
- * external D2, TCP, carry an IR and derive valid requirements).  Runtime
- * capability availability is never probed here; the child decides it at start
- * and /state + why report it.  On error why (when non-empty) receives the
- * exact server reason.  NULL-safe.
+ * in this build (Desync2 manual means external D2, TCP, non-NULL IR and
+ * successful requirements derivation; flow-only, raw-required and mixed
+ * profiles are all statically accepted from PR-5).  Runtime capability
+ * availability is never probed here; the child probes it before TUN/ready and
+ * /state + why report a manual bad_config refusal (future Auto excludes the
+ * local candidate).  On error why (when non-empty) receives the exact server
+ * reason.  NULL-safe.
  */
 firc_err_t firc_tunnel_strategy_check(const firc_tunnel_t *t, const firc_snapshot_t *snap,
                                       firc_tunnel_strategy_t *out, char *why, size_t why_cap);

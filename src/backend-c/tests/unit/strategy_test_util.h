@@ -16,6 +16,13 @@
     "\"assets\":{},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":["                          \
     "{\"network\":\"tcp\",\"stages\":[{\"kind\":\"split\",\"pos\":\"1,midsld\"}]}]}}"
 
+#define STRAT_TEST_D2_RAW_DOC                                                                          \
+    "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","                                        \
+    "\"metadata\":{\"name\":\"Raw Fake\"},"                                                           \
+    "\"assets\":{\"f\":\"hex:1603010001\"},"                                                          \
+    "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":["                                        \
+    "{\"network\":\"tcp\",\"stages\":[{\"kind\":\"fake\",\"blob\":\"f\"}]}]}}"
+
 static inline char *strat_test_make_dir(void) {
     char tmpl[] = "/tmp/firc_strat_util_XXXXXX";
     char *d = tmpdirs_make(tmpl);
