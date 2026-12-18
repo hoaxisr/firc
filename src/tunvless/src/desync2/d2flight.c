@@ -1047,7 +1047,15 @@ enum d2_plan_status d2_plan_build_flow(const firc_d2_ir_t *ir, const uint8_t *in
     if (firc_d2_requirements_derive(ir, &req, why, sizeof why) != FIRC_OK) {
         return D2_PLAN_UNSUPPORTED;
     }
-    if ((req & FIRC_D2_REQ_RAW_MASK) != 0 || (req & FIRC_D2_REQ_FLOW_STREAM) == 0) {
+    /*
+     * PR-5 S8 mixed-profile rule: whole-IR raw bits do not reject the flow
+     * planner.  The matching profile is selected below; a selected flow-only
+     * profile ({split}, {tlsrec}, {tlsrec, split}) is planned normally while a
+     * selected profile containing raw stages (pure raw or same-profile
+     * flow+raw) is rejected UNSUPPORTED by validate_profile_flow.  Whole-IR
+     * raw capability probing/enforcement happens at boot (d2boot).
+     */
+    if ((req & FIRC_D2_REQ_FLOW_STREAM) == 0) {
         return D2_PLAN_UNSUPPORTED;
     }
     if (flight->payload_bit != FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO &&

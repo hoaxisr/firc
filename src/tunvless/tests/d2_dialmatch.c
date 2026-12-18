@@ -22,6 +22,10 @@
 #include "desync2/d2pool.h"
 #include "d2_testir.h"
 
+#ifndef SO_MARK
+#define SO_MARK 36
+#endif
+
 #define FAKE_SENT_CAP (3u * 1024u * 1024u)
 #define FAKE_MAX_STEPS 128u
 
@@ -255,6 +259,195 @@ static firc_d2_ir_t *make_raw_stage_ir(void) {
     if (p == NULL) { return NULL; }
     d2_test_stage_t *st = d2_tir_add_stage(p, FIRC_D2_OP_FAKE);
     if (st == NULL) { return NULL; }
+    return d2_tir_build(&g_spec, NULL);
+}
+
+/* ---- compact fake raw ops for dialer raw handoff/passthrough tests ---------- */
+#define DFR_RAW_FD 500
+typedef struct dfr_state {
+    int calls;
+    int socket_calls;
+    int raw_close_calls;
+    int tcp_close_calls;
+    int tcp_linger_calls;
+    int repair_on_calls;
+    int nowp_calls;
+    int write_calls;
+    int seq_calls;
+    int sndbuf_current;
+    int sndbuf_set_calls;
+    int sndbuf_restore_bad;
+    int send_calls;
+    int send_fail_errno;
+    int frame_count;
+    uint32_t snd_nxt;
+    uint32_t rcv_nxt;
+} dfr_state_t;
+static dfr_state_t dfr;
+
+static void dfr_reset(void) {
+    memset(&dfr, 0, sizeof dfr);
+    dfr.sndbuf_current = 16;
+    dfr.snd_nxt = 0x11223344u;
+    dfr.rcv_nxt = 0x55667788u;
+}
+
+static int dfr_socket(int d, int t, int p) {
+    (void)d; (void)t; (void)p;
+    dfr.calls++; dfr.socket_calls++;
+    return DFR_RAW_FD;
+}
+static int dfr_close(int fd) {
+    dfr.calls++;
+    if (fd >= DFR_RAW_FD) {
+        dfr.raw_close_calls++;
+    } else {
+        dfr.tcp_close_calls++;
+        if (fd >= 0) { (void)close(fd); }
+    }
+    return 0;
+}
+static int dfr_setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen) {
+    int val = 0;
+    if (optval != NULL && optlen >= (socklen_t)sizeof(int)) { memcpy(&val, optval, sizeof val); }
+    dfr.calls++;
+    if (fd >= DFR_RAW_FD) { return 0; }
+    if (level == SOL_SOCKET && optname == SO_SNDBUF) {
+        dfr.sndbuf_set_calls++;
+        if (dfr.sndbuf_restore_bad && dfr.sndbuf_set_calls >= 2) {
+            dfr.sndbuf_current = val * 2 + 26;
+        } else {
+            dfr.sndbuf_current = val * 2;
+        }
+        return 0;
+    }
+    if (level == SOL_SOCKET && optname == SO_LINGER) { dfr.tcp_linger_calls++; return 0; }
+    if (level == IPPROTO_TCP && optname == TCP_REPAIR) {
+        if (val == TCP_REPAIR_ON) { dfr.repair_on_calls++; }
+        else if (val == TCP_REPAIR_OFF_NO_WP) { dfr.nowp_calls++; }
+        return 0;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_REPAIR_QUEUE) { return 0; }
+    return 0;
+}
+static int dfr_getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen) {
+    (void)fd;
+    dfr.calls++;
+    if (optval == NULL || optlen == NULL) { errno = EINVAL; return -1; }
+    if (level == SOL_SOCKET && optname == SO_SNDBUF) {
+        int v = dfr.sndbuf_current;
+        if (*optlen >= (socklen_t)sizeof v) { memcpy(optval, &v, sizeof v); *optlen = sizeof v; }
+        return 0;
+    }
+    if (level == SOL_SOCKET && optname == SO_MARK) {
+        uint32_t v = 0;
+        memcpy(optval, &v, sizeof v);
+        *optlen = (socklen_t)sizeof v;
+        return 0;
+    }
+    if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
+        ((char *)optval)[0] = '\0';
+        *optlen = 0;
+        return 0;
+    }
+    if (level == IPPROTO_IP && optname == IP_TTL) {
+        int v = 64;
+        memcpy(optval, &v, sizeof v);
+        *optlen = (socklen_t)sizeof v;
+        return 0;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_INFO) {
+        int rlen = *optlen < 64 ? (int)*optlen : 64;
+        uint8_t *b = (uint8_t *)optval;
+        memset(b, 0, (size_t)rlen);
+        if (rlen >= 64) {
+            uint32_t pmtu = 1500;
+            memcpy(b + 60, &pmtu, sizeof pmtu);
+        }
+        *optlen = (socklen_t)rlen;
+        return 0;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_QUEUE_SEQ) {
+        dfr.seq_calls++;
+        uint32_t seq = dfr.seq_calls == 1 ? dfr.snd_nxt : dfr.rcv_nxt;
+        memcpy(optval, &seq, sizeof seq);
+        *optlen = (socklen_t)sizeof seq;
+        return 0;
+    }
+    errno = ENOPROTOOPT;
+    return -1;
+}
+static int dfr_getsockname(int fd, struct sockaddr *addr, socklen_t *len) {
+    (void)fd;
+    dfr.calls++;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x0a000001u);
+    a.sin_port = htons(40000);
+    if (addr != NULL && len != NULL) {
+        memcpy(addr, &a, sizeof a);
+        *len = (socklen_t)sizeof a;
+    }
+    return 0;
+}
+static int dfr_getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
+    (void)fd;
+    dfr.calls++;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x0a000002u);
+    a.sin_port = htons(g_key.dport != 0 ? g_key.dport : 443);
+    if (addr != NULL && len != NULL) {
+        memcpy(addr, &a, sizeof a);
+        *len = (socklen_t)sizeof a;
+    }
+    return 0;
+}
+static ssize_t dfr_sendto(int fd, const void *buf, size_t len, int flags,
+                          const struct sockaddr *addr, socklen_t addrlen) {
+    (void)fd; (void)buf; (void)flags; (void)addr; (void)addrlen;
+    dfr.calls++;
+    dfr.send_calls++;
+    if (dfr.send_fail_errno != 0) {
+        errno = dfr.send_fail_errno;
+        return -1;
+    }
+    dfr.frame_count++;
+    return (ssize_t)len;
+}
+static ssize_t dfr_recv(int fd, void *buf, size_t len, int flags) {
+    (void)fd; (void)buf; (void)len; (void)flags;
+    dfr.calls++;
+    errno = EAGAIN;
+    return -1;
+}
+static ssize_t dfr_write(int fd, const void *buf, size_t len) {
+    (void)fd; (void)buf;
+    dfr.calls++;
+    dfr.write_calls++;
+    return (ssize_t)len;
+}
+static const d2_raw_ops_t g_dfr_ops = {
+    .socket = dfr_socket,
+    .close = dfr_close,
+    .setsockopt = dfr_setsockopt,
+    .getsockopt = dfr_getsockopt,
+    .getsockname = dfr_getsockname,
+    .getpeername = dfr_getpeername,
+    .sendto = dfr_sendto,
+    .recv = dfr_recv,
+    .write = dfr_write,
+};
+
+static firc_d2_ir_t *make_raw_multisplit_ir(void) {
+    d2_tir_reset(&g_spec);
+    d2_test_profile_t *p = d2_tir_add_profile(&g_spec, FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO);
+    if (p == NULL) { return NULL; }
+    d2_test_stage_t *st = d2_tir_add_stage(p, FIRC_D2_OP_MULTISPLIT);
+    if (st == NULL) { return NULL; }
+    d2_tir_add_pos(st, FIRC_D2_POS_NUM, 10);
     return d2_tir_build(&g_spec, NULL);
 }
 
@@ -971,7 +1164,8 @@ static void test_first_send_data_alloc_failure(void) {
     const struct dialer_ops *ops = &desync_dialer2;
     check("data-alloc connect", 0, open_connected(0));
     int rfd = ops->fd(g_sess);
-    /* Leave ~4 KiB free: the attempt block (~560 B) fits, an 8192-byte data
+    /* Leave ~4 KiB free: the attempt block (includes PR-5 raw frame scratch,
+     * still < 4 KiB; guarded in d2_raw_enginematch) fits, an 8192-byte data
      * block does not. */
     size_t fb = d2_pool_free_bytes(&g_pool);
     size_t blocker_bytes = fb > 4112u ? fb - 4112u : fb / 2u;
@@ -1360,6 +1554,135 @@ static void test_ipv6_flow_only(void) {
     ctx_end(ir);
 }
 
+static void test_raw_dialer_handoff_and_abort(void) {
+    /* ctx init owns a clean raw ledger and defaults to sys raw ops. */
+    firc_d2_ir_t *ir = make_raw_multisplit_ir();
+    check_ok("dialer raw ir", ir != NULL);
+    if (ir == NULL) { return; }
+    check("dialer raw ctx begin", 0, ctx_begin(ir));
+    check_ok("dialer raw ctx ledger/ops defaults",
+             g_ctx.raw_ledger.bytes_limit == D2_RAW_LEASE_BYTES &&
+                 g_ctx.raw_ledger.leases_limit == D2_RAW_LEASES &&
+                 g_ctx.raw_ledger.fds_limit == D2_RAW_FDS &&
+                 g_ctx.raw_ledger.bytes_used == 0 && g_ctx.raw_ledger.leases_used == 0 &&
+                 g_ctx.raw_ledger.fds_used == 0 && g_ctx.raw_ops == &d2_raw_ops_sys &&
+                 g_ctx.raw_rng == NULL);
+    g_ctx.raw_ops = &g_dfr_ops;
+    dfr_reset();
+    dfr.sndbuf_restore_bad = 1;
+    const struct dialer_ops *ops = &desync_dialer2;
+    check("dialer raw connect", 0, open_connected(0));
+    int rfd = ops->fd(g_sess);
+    check("dialer raw send accepted", SEND_OK,
+          ops->send(&g_ctx, g_sess, &g_key, 0, HELLO_WWW, sizeof HELLO_WWW));
+    check_ok("dialer raw not committed by send", dfr.socket_calls == 0 && dfr.send_calls == 0);
+    int next = -1;
+    g_now_ms = 1000;
+    check("dialer raw due applied", SEND_OK, ops->due(g_sess, g_now_ms, &next));
+    check("dialer raw due next -1", -1, next);
+    check("dialer raw frames", 2, dfr.frame_count);
+    check("dialer raw prefix queued", 1, dfr.write_calls);
+    check("dialer raw socket closed", 1, dfr.raw_close_calls);
+    check("dialer raw no tcp close on apply", 0, dfr.tcp_close_calls);
+    check_ok("dialer raw no normal bytes sent on apply", g_fake.sent_len == 0);
+    check_pool_empty("dialer raw pool released");
+    check_ok("dialer raw lease handed to session after close",
+             g_ctx.raw_ledger.leases_used == 1 &&
+                 g_ctx.raw_ledger.bytes_used == sizeof HELLO_WWW &&
+                 g_ctx.raw_ledger.lease_releases == 0 && ops->fd(g_sess) == rfd &&
+                 !fd_is_closed(rfd));
+    /* Relay direct after applied. */
+    check("dialer raw relay send", SEND_OK,
+          ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"relay-ok", 8));
+    check("dialer raw relay bytes", 8, (long)g_fake.sent_len);
+    /* Closing the session closes the TCP fd first, then releases the lease once. */
+    ops->close(g_sess);
+    check_ok("dialer raw close closes fd and releases lease after",
+             g_fake.close_calls == 1 && fd_is_closed(rfd) &&
+                 g_ctx.raw_ledger.leases_used == 0 && g_ctx.raw_ledger.bytes_used == 0 &&
+                 g_ctx.raw_ledger.lease_releases == 1 &&
+                 g_ctx.raw_ledger.lease_release_rejects == 0 &&
+                 g_ctx.raw_ledger.fds_used == 0);
+    ops->close(g_sess);
+    check_ok("dialer raw close idempotent no double release",
+             g_fake.close_calls == 1 && g_ctx.raw_ledger.lease_releases == 1 &&
+                 g_ctx.raw_ledger.lease_release_rejects == 0);
+    close_listener();
+    ctx_end(ir);
+
+    /* Post-commit transport failure through dialer: abort closes fd+lease once. */
+    ir = make_raw_multisplit_ir();
+    check_ok("dialer abort ir", ir != NULL);
+    if (ir == NULL) { return; }
+    check("dialer abort ctx begin", 0, ctx_begin(ir));
+    g_ctx.raw_ops = &g_dfr_ops;
+    dfr_reset();
+    check("dialer abort connect", 0, open_connected(0));
+    rfd = ops->fd(g_sess);
+    check("dialer abort send", SEND_OK,
+          ops->send(&g_ctx, g_sess, &g_key, 0, HELLO_WWW, sizeof HELLO_WWW));
+    dfr.send_fail_errno = EPIPE;
+    g_now_ms = 1000;
+    check("dialer abort due fatal", SEND_FATAL, ops->due(g_sess, g_now_ms, &next));
+    check("dialer abort next -2", -2, next);
+    check_ok("dialer abort closes raw+tcp(rst)+lease once",
+             dfr.raw_close_calls == 1 && dfr.tcp_close_calls == 1 &&
+                 dfr.tcp_linger_calls == 1 && g_ctx.raw_ledger.leases_used == 0 &&
+                 g_ctx.raw_ledger.bytes_used == 0 && g_ctx.raw_ledger.lease_releases == 1 &&
+                 g_ctx.raw_ledger.fds_used == 0 &&
+                 g_ctx.raw_ledger.lease_release_rejects == 0);
+    check_ok("dialer abort real fd closed, session fd -1",
+             fd_is_closed(rfd) && ops->fd(g_sess) == -1 && g_fake.close_calls == 0 &&
+                 g_fake.sent_len == 0);
+    check_pool_empty("dialer abort pool released");
+    ops->close(g_sess);
+    check("dialer abort close idempotent no extra tcp close", 1, dfr.tcp_close_calls);
+    close_listener();
+    ctx_end(ir);
+}
+
+static void test_raw_dialer_ipv6_passthrough(void) {
+    if (!unit_have_lo6()) {
+        check("raw ipv6 loopback unavailable (skipped)", 1, 1);
+        return;
+    }
+    firc_d2_ir_t *ir = make_raw_multisplit_ir();
+    check_ok("dialer raw6 ir", ir != NULL);
+    if (ir == NULL) { return; }
+    check("dialer raw6 ctx begin", 0, ctx_begin(ir));
+    g_ctx.raw_ops = &g_dfr_ops;
+    dfr_reset();
+    const struct dialer_ops *ops = &desync_dialer2;
+    int oc = open_connected(1);
+    check("dialer raw6 connect", 0, oc);
+    if (oc != 0) {
+        close_listener();
+        ctx_end(ir);
+        return;
+    }
+    int rfd = ops->fd(g_sess);
+    check("dialer raw6 send passthrough", SEND_OK,
+          ops->send(&g_ctx, g_sess, &g_key, 0, HELLO_WWW, sizeof HELLO_WWW));
+    check("dialer raw6 bytes drained unchanged", sizeof HELLO_WWW, (long)g_fake.sent_len);
+    check_mem("dialer raw6 exact bytes", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
+    check("dialer raw6 zero raw calls", 0, dfr.calls);
+    check_ok("dialer raw6 lease/fd untouched",
+             g_ctx.raw_ledger.lease_acquires == 0 && g_ctx.raw_ledger.fd_acquires == 0);
+    check_pool_empty("dialer raw6 pool released");
+    check_ok("dialer raw6 fd open until close", ops->fd(g_sess) == rfd && !fd_is_closed(rfd));
+    int next = -1;
+    check("dialer raw6 due", SEND_OK, ops->due(g_sess, g_now_ms, &next));
+    check("dialer raw6 due next -1", -1, next);
+    check("dialer raw6 relay send", SEND_OK,
+          ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"v6r", 3));
+    ops->close(g_sess);
+    check_ok("dialer raw6 close closes only tcp fd",
+             g_fake.close_calls == 1 && fd_is_closed(rfd) &&
+                 g_ctx.raw_ledger.lease_releases == 0);
+    close_listener();
+    ctx_end(ir);
+}
+
 int main(void) {
     test_metadata_and_refusals();
     test_applied_relay_zero_alloc();
@@ -1380,5 +1703,7 @@ int main(void) {
     test_relay_2mib_stream_partial_eagain();
     test_real_loopback_sys_io();
     test_ipv6_flow_only();
+    test_raw_dialer_handoff_and_abort();
+    test_raw_dialer_ipv6_passthrough();
     return unit_done("d2_dialmatch");
 }

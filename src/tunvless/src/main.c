@@ -1240,7 +1240,7 @@ static int run_desync(void) {
     return rc;
 }
 
-/* ---- manual Desync2 (flow-only) ------------------------------------------------------- */
+/* ---- manual Desync2 (flow + raw, PR-4/PR-5) ------------------------------------------- */
 
 static pthread_mutex_t g_d2_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static d2_boot_t g_d2_boot;

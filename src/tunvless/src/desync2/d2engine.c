@@ -5,6 +5,18 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "osrand.h"
+
+#define D2_RAW_STAGE_NONE 0u
+#define D2_RAW_STAGE_FRAMES 1u
+#define D2_RAW_STAGE_SUFFIX 2u
+
+static int default_raw_rng(void *ud, uint8_t *out, size_t len) {
+    (void)ud;
+    if (out == NULL || len == 0 || len > 1024u) { return -1; }
+    return os_rand_seed(out, (unsigned int)len) == 0 ? 0 : -1;
+}
+
 static uint64_t sat_add_ms(uint64_t now, uint64_t delta) {
     if (now > UINT64_MAX - delta) { return UINT64_MAX; }
     return now + delta;
@@ -99,6 +111,10 @@ static void release_plan_block(d2_attempt_t *att) {
         (void)d2_quota_release(&att->plan_q, att->plan);
         att->plan = NULL;
     }
+    if (att->raw_plan != NULL) {
+        (void)d2_quota_release(&att->plan_q, att->raw_plan);
+        att->raw_plan = NULL;
+    }
     att->plan_wait = false;
 }
 
@@ -187,8 +203,159 @@ static void plan_wait_now(d2_attempt_t *att, uint64_t now_ms) {
     att->retry_at_ms = r;
 }
 
+static bool ir_requires_raw(const firc_d2_ir_t *ir) {
+    if (ir == NULL) { return false; }
+    uint32_t req = 0;
+    if (firc_d2_requirements_derive(ir, &req, NULL, 0) != FIRC_OK) { return false; }
+    return (req & FIRC_D2_REQ_RAW_MASK) != 0;
+}
+
+/* 0 = unsupported/unknown/mixed same-profile, 1 = flow-only, 2 = raw-only. */
+static int classify_selected_profile(const firc_d2_ir_t *ir, const firc_d2_profile_t *profile) {
+    if (ir == NULL || profile == NULL) { return 0; }
+    uint32_t pi = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < (uint32_t)ir->profile_count; i++) {
+        if (firc_d2_ir_profile(ir, i) == profile) {
+            pi = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found || profile->stage_count < 1 || profile->stage_count > FIRC_D2_MAX_STAGES) {
+        return 0;
+    }
+    bool flow = false;
+    bool raw = false;
+    for (uint32_t si = 0; si < (uint32_t)profile->stage_count; si++) {
+        const firc_d2_stage_t *st = firc_d2_ir_stage(ir, pi, si);
+        if (st == NULL) { return 0; }
+        switch (st->kind) {
+        case FIRC_D2_OP_SPLIT:
+        case FIRC_D2_OP_TLSREC:
+            flow = true;
+            break;
+        case FIRC_D2_OP_FAKE:
+        case FIRC_D2_OP_MULTISPLIT:
+        case FIRC_D2_OP_MULTIDISORDER:
+            raw = true;
+            break;
+        default:
+            return 0;
+        }
+    }
+    if (flow && raw) { return 0; }
+    if (raw) { return 2; }
+    if (flow) { return 1; }
+    return 0;
+}
+
+static void try_plan_raw(d2_attempt_t *att, uint64_t now_ms) {
+    if (att->raw_plan == NULL) {
+        void *mem = d2_quota_alloc(&att->plan_q, sizeof(d2_raw_plan_t));
+        if (mem == NULL) {
+            plan_wait_now(att, now_ms);
+            return;
+        }
+        att->raw_plan = (d2_raw_plan_t *)mem;
+    }
+    char why[FIRC_STRATEGY_ERR_WHY_MAX];
+    why[0] = '\0';
+    enum d2_raw_attr_status as =
+        d2_raw_attrs_read(att->raw_ops, att->fd, &att->raw_attrs, why, sizeof why);
+    if (as != D2_RAW_ATTR_OK) {
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    enum d2_raw_plan_status ps =
+        d2_raw_plan_build(att->ir, att->buf, att->accepted_len, att->dport,
+                          &att->flight_view, att->raw_attrs.pmtu, att->raw_attrs.ts_ok != 0,
+                          att->raw_plan);
+    if (ps != D2_RAW_PLAN_OK) {
+        release_plan_block(att);
+        if (ps == D2_RAW_PLAN_NOT_APPLICABLE || ps == D2_RAW_PLAN_NO_TS) {
+            finish_clean(att, D2_RESULT_NOT_APPLICABLE);
+        } else {
+            finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        }
+        return;
+    }
+    if (att->raw_plan->magic != D2_RAW_PLAN_MAGIC || att->raw_plan->consumed == 0 ||
+        att->raw_plan->consumed > att->accepted_len ||
+        att->raw_plan->consumed != att->flight_view.flight_len) {
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    int perr = 0;
+    enum d2_raw_peer_status psc = d2_raw_peer_check(att->raw_ops, att->fd, &perr);
+    if (psc == D2_RAW_PEER_DATA || psc == D2_RAW_PEER_EOF) {
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_NOT_APPLICABLE);
+        return;
+    }
+    if (psc != D2_RAW_PEER_NONE) {
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    if (att->buf_cap < D2_FLIGHT_MAX) {
+        void *nb = d2_quota_grow(&att->data_q, att->buf, D2_FLIGHT_MAX, att->accepted_len);
+        if (nb == NULL) {
+            /* Retry attrs/plan/peer from scratch after the bounded admission wait. */
+            release_plan_block(att);
+            plan_wait_now(att, now_ms);
+            return;
+        }
+        att->buf = (uint8_t *)nb;
+        att->buf_cap = D2_FLIGHT_MAX;
+    }
+    if (!set_phase(att, D2_PHASE_READY_TO_COMMIT)) {
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    att->plan_wait = false;
+}
+
 static void try_plan(d2_attempt_t *att, uint64_t now_ms) {
     if (att->phase != D2_PHASE_PLANNING || att->result != D2_RESULT_NONE) { return; }
+    if (d2_raw_strategy_passthrough_ipv6(att->ir, att->ipv6)) {
+        /* Whole-IR raw strategy on IPv6: clean passthrough before any raw work. */
+        release_plan_block(att);
+        finish_clean(att, D2_RESULT_NOT_APPLICABLE);
+        return;
+    }
+    if (att->path == D2_PATH_NONE) {
+        if (ir_requires_raw(att->ir)) {
+            if (d2_raw_ir_check(att->ir) != D2_RAW_PLAN_OK) {
+                finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+                return;
+            }
+            const firc_d2_profile_t *prof =
+                d2_select_profile(att->ir, att->dport, att->flight_view.payload_bit);
+            if (prof == NULL) {
+                finish_clean(att, D2_RESULT_NOT_APPLICABLE);
+                return;
+            }
+            int kind = classify_selected_profile(att->ir, prof);
+            if (kind == 2) {
+                att->path = D2_PATH_RAW;
+            } else if (kind == 1) {
+                att->path = D2_PATH_FLOW;
+            } else {
+                finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+                return;
+            }
+        } else {
+            att->path = D2_PATH_FLOW;
+        }
+    }
+    if (att->path == D2_PATH_RAW) {
+        try_plan_raw(att, now_ms);
+        return;
+    }
     if (att->plan == NULL) {
         void *mem = d2_quota_alloc(&att->plan_q, sizeof(d2_flow_plan_t));
         if (mem == NULL) {
@@ -397,6 +564,205 @@ static void write_pass(d2_attempt_t *att, uint64_t now_ms) {
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* PR-5 S8 raw path helpers                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void raw_abort_committed(d2_attempt_t *att, enum d2_attempt_result r) {
+    if (att->result != D2_RESULT_NONE) { return; }
+    int fd = (att->fd_active && att->fd >= 0) ? att->fd : -1;
+    if (att->raw_ops != NULL) {
+        d2_raw_attempt_abort(att->raw_ops, &att->repair, &att->raw_sock, fd);
+    }
+    bool repair_closed = (att->repair.magic == D2_REPAIR_MAGIC && att->repair.tcp_closed);
+    if (att->fd_active && att->fd >= 0 && !repair_closed) {
+        abort_close_fd(att, true);
+    } else {
+        att->fd = -1;
+        att->fd_active = false;
+    }
+    release_plan_block(att);
+    release_data_block(att);
+    att->delay_armed = false;
+    att->fin_pending = false;
+    att->plan_wait = false;
+    att->raw_stage = D2_RAW_STAGE_NONE;
+    att->raw_lease_held = false;
+    (void)set_result(att, r);
+}
+
+static void raw_finalize_applied(d2_attempt_t *att) {
+    if (att->result != D2_RESULT_NONE) { return; }
+    if (att->fin_pending && !att->fin_done) {
+        int err = 0;
+        if (do_shutdown(att, &err) != 0) {
+            raw_abort_committed(att, is_transport_errno(err) ? D2_RESULT_TRANSPORT_FAILURE
+                                                             : D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        att->fin_done = true;
+    }
+    char why[FIRC_STRATEGY_ERR_WHY_MAX];
+    why[0] = '\0';
+    bool confirmed = false;
+    (void)d2_repair_restore_sendbuf(att->raw_ops, &att->repair, att->fd, &confirmed, why,
+                                    sizeof why);
+    /* Move any still-active (unconfirmed restore) lease token to the attempt. */
+    bool have_token = d2_repair_lease_take(&att->repair, &att->raw_lease_token);
+    if (!set_phase(att, D2_PHASE_RELAY)) {
+        /* Unreachable from COMMITTED in the transition table; fail safe. */
+        if (have_token) {
+            att->repair.lease = att->raw_lease_token;
+            att->repair.lease_active = true;
+            memset(&att->raw_lease_token, 0, sizeof att->raw_lease_token);
+        }
+        raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+        return;
+    }
+    att->raw_lease_held = have_token;
+    if (!have_token) { memset(&att->raw_lease_token, 0, sizeof att->raw_lease_token); }
+    release_plan_block(att);
+    release_data_block(att);
+    att->fd_active = false;
+    att->delay_armed = false;
+    att->plan_wait = false;
+    att->raw_stage = D2_RAW_STAGE_NONE;
+    (void)set_result(att, D2_RESULT_APPLIED);
+}
+
+static void raw_committed_pass(d2_attempt_t *att, uint64_t now_ms) {
+    if (att->result != D2_RESULT_NONE) { return; }
+    if (att->raw_stage == D2_RAW_STAGE_FRAMES) {
+        if (att->raw_plan == NULL || att->raw_sock.fd < 0) {
+            raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        enum d2_raw_send_status ss =
+            d2_raw_send_step(&att->raw_sender, att->raw_ops, att->raw_sock.fd, att->raw_plan,
+                             &att->raw_tuple, att->buf, att->accepted_len, att->ir, now_ms,
+                             att->raw_frame, sizeof att->raw_frame);
+        if (ss == D2_RAW_SEND_MORE || ss == D2_RAW_SEND_WAIT) { return; }
+        if (ss == D2_RAW_SEND_TRANSPORT_ERROR) {
+            raw_abort_committed(att, D2_RESULT_TRANSPORT_FAILURE);
+            return;
+        }
+        if (ss != D2_RAW_SEND_OK) {
+            /* DEADLINE, LOCAL_ERROR, INVAL: never clean/passthrough after commit. */
+            raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        /* All plan frames are sent: close the raw fd before the normal suffix. */
+        if (d2_raw_sock_close(att->raw_ops, &att->raw_sock) < 0) {
+            raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        att->raw_stage = D2_RAW_STAGE_SUFFIX;
+    }
+    if (att->raw_stage == D2_RAW_STAGE_SUFFIX) {
+        if (att->raw_plan == NULL) {
+            raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        size_t consumed = (size_t)att->raw_plan->consumed;
+        if (consumed > att->accepted_len) {
+            raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+        size_t quantum = 0;
+        while (quantum < D2_QUANTUM_BYTES) {
+            size_t total = att->accepted_len - consumed;
+            if ((size_t)att->suffix_sent >= total) {
+                raw_finalize_applied(att);
+                return;
+            }
+            size_t off = consumed + (size_t)att->suffix_sent;
+            size_t avail = total - (size_t)att->suffix_sent;
+            size_t qrem = D2_QUANTUM_BYTES - quantum;
+            size_t send_len = avail < qrem ? avail : qrem;
+            if (send_len == 0) { return; }
+            send_outcome_t o = do_send_some(att, att->buf + off, send_len);
+            if (o.wrote > 0) {
+                quantum += o.wrote;
+                att->suffix_sent += (uint32_t)o.wrote;
+                continue;
+            }
+            if (o.again) { return; }
+            raw_abort_committed(att, is_transport_errno(o.err) ? D2_RESULT_TRANSPORT_FAILURE
+                                                               : D2_RESULT_LOCAL_ABORT);
+            return;
+        }
+    }
+}
+
+static void raw_commit_begin(d2_attempt_t *att, uint64_t now_ms) {
+    if (att->raw_plan == NULL || att->raw_plan->magic != D2_RAW_PLAN_MAGIC ||
+        att->raw_plan->consumed == 0 || att->raw_plan->consumed > att->accepted_len ||
+        (size_t)att->raw_plan->consumed > D2_FLIGHT_MAX) {
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    char why[FIRC_STRATEGY_ERR_WHY_MAX];
+    why[0] = '\0';
+    enum d2_raw_sock_status os =
+        d2_raw_sock_open(att->raw_ops, &att->raw_attrs, att->raw_ledger, &att->raw_sock, why,
+                         sizeof why);
+    if (os != D2_RAW_SOCK_OK) {
+        /* Failed open already closed any fd and released the fd token. */
+        (void)d2_raw_sock_close(att->raw_ops, &att->raw_sock);
+        finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+        return;
+    }
+    d2_repair_init(&att->repair, att->raw_ledger);
+    d2_repair_attach_raw(&att->repair, &att->raw_sock);
+    why[0] = '\0';
+    enum d2_repair_status rs = d2_repair_prepare(att->raw_ops, &att->repair, att->fd,
+                                                 (size_t)att->raw_plan->consumed, why,
+                                                 sizeof why);
+    if (rs != D2_REPAIR_OK) {
+        enum d2_repair_phase ph = d2_repair_phase(&att->repair);
+        bool unsafe = d2_repair_committed(&att->repair) || ph != D2_REPAIR_IDLE ||
+                      att->repair.lease_active;
+        if (!unsafe) {
+            /* Clean pre-commit refusal: close raw socket (fd token), never TCP fd. */
+            d2_raw_attempt_abort(att->raw_ops, &att->repair, &att->raw_sock, att->fd);
+            finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
+            return;
+        }
+        /* SNDBUF_UNCONFIRMED or committed error: no clean rollback is safe. */
+        if (!set_phase(att, D2_PHASE_COMMITTED)) { att->phase = D2_PHASE_COMMITTED; }
+        att->committed = true;
+        raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+        return;
+    }
+    if (!set_phase(att, D2_PHASE_COMMITTED)) {
+        /* Defensive: prepare already crossed the commit boundary. */
+        att->phase = D2_PHASE_COMMITTED;
+        att->committed = true;
+        raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+        return;
+    }
+    att->committed = true;
+    why[0] = '\0';
+    rs = d2_repair_queue(att->raw_ops, &att->repair, att->fd, att->buf,
+                         (size_t)att->raw_plan->consumed, why, sizeof why);
+    if (rs != D2_REPAIR_OK) {
+        raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+        return;
+    }
+    why[0] = '\0';
+    rs = d2_repair_exit(att->raw_ops, &att->repair, att->fd, why, sizeof why);
+    if (rs != D2_REPAIR_OK) {
+        raw_abort_committed(att, D2_RESULT_LOCAL_ABORT);
+        return;
+    }
+    d2_raw_tuple_from_attrs(&att->raw_attrs, att->repair.snd_nxt, att->repair.rcv_nxt,
+                            &att->raw_tuple);
+    uint64_t deadline = sat_add_ms(now_ms, (uint64_t)D2_RAW_ATTEMPT_DEADLINE_MS);
+    d2_raw_sender_init(&att->raw_sender, now_ms, deadline, att->rng, att->rng_ud);
+    att->raw_stage = D2_RAW_STAGE_FRAMES;
+    raw_committed_pass(att, now_ms);
+}
+
 static enum d2_send_result handle_feed(d2_attempt_t *att, enum d2_flight_status st,
                                        uint64_t now_ms) {
     switch (st) {
@@ -440,6 +806,18 @@ int d2_attempt_open(d2_attempt_t *att, const d2_attempt_cfg_t *cfg) {
     att->phase = D2_PHASE_OPEN;
     att->result = D2_RESULT_NONE;
     att->fd_active = true;
+    att->path = D2_PATH_NONE;
+    att->raw_stage = D2_RAW_STAGE_NONE;
+    att->raw_sock.fd = -1;
+    att->raw_ops = cfg->raw_ops != NULL ? cfg->raw_ops : &d2_raw_ops_sys;
+    if (cfg->raw_ledger != NULL) {
+        att->raw_ledger = cfg->raw_ledger;
+    } else {
+        d2_lease_ledger_init(&att->local_raw_ledger);
+        att->raw_ledger = &att->local_raw_ledger;
+    }
+    att->rng = cfg->rng != NULL ? cfg->rng : default_raw_rng;
+    att->rng_ud = cfg->rng != NULL ? cfg->rng_ud : NULL;
     d2_quota_init(&att->data_q, cfg->pool, D2_FLIGHT_MAX);
     d2_quota_init(&att->plan_q, cfg->pool, D2_PLAN_MAX);
     return D2_OK;
@@ -579,13 +957,21 @@ int d2_attempt_step(d2_attempt_t *att, uint64_t now_ms) {
         }
         return D2_OK;
     case D2_PHASE_READY_TO_COMMIT:
+        if (att->path == D2_PATH_RAW) {
+            raw_commit_begin(att, now_ms);
+            return D2_OK;
+        }
         if (!set_phase(att, D2_PHASE_COMMITTED)) { return D2_ERR_STATE; }
         att->committed = true;
         arm_step_delay(att, now_ms);
         write_pass(att, now_ms);
         return D2_OK;
     case D2_PHASE_COMMITTED:
-        write_pass(att, now_ms);
+        if (att->path == D2_PATH_RAW) {
+            raw_committed_pass(att, now_ms);
+        } else {
+            write_pass(att, now_ms);
+        }
         return D2_OK;
     case D2_PHASE_RELAY:
     default:
@@ -628,6 +1014,18 @@ int d2_attempt_due(d2_attempt_t *att, uint64_t now_ms, int *next_ms) {
         *next_ms = 0;
         return D2_OK;
     case D2_PHASE_COMMITTED: {
+        if (att->path == D2_PATH_RAW) {
+            if (att->raw_stage == D2_RAW_STAGE_FRAMES) {
+                int nms = 0;
+                if (d2_raw_sender_next_ms(&att->raw_sender, now_ms, &nms) != D2_OK || nms < 0) {
+                    nms = 0;
+                }
+                *next_ms = nms;
+            } else {
+                *next_ms = 0;
+            }
+            return D2_OK;
+        }
         if (att->delay_armed && att->delay_until_ms > now_ms) {
             bool zero = false;
             int d = ms_until(att->delay_until_ms, now_ms, &zero);
@@ -679,6 +1077,10 @@ int d2_attempt_cancel(d2_attempt_t *att, uint64_t now_ms) {
     if (!attempt_valid(att)) { return D2_ERR_INVAL; }
     if (att->closed) { return D2_OK; }
     if (att->result != D2_RESULT_NONE) { return D2_ERR_STATE; }
+    if (att->phase == D2_PHASE_COMMITTED && att->path == D2_PATH_RAW) {
+        raw_abort_committed(att, D2_RESULT_CANCELLED);
+        return D2_OK;
+    }
     bool abortive = att->phase == D2_PHASE_COMMITTED;
     abort_close_fd(att, abortive);
     release_plan_block(att);
@@ -693,6 +1095,10 @@ int d2_attempt_cancel(d2_attempt_t *att, uint64_t now_ms) {
 int d2_attempt_close(d2_attempt_t *att, uint64_t now_ms) {
     if (!attempt_valid(att)) { return D2_ERR_INVAL; }
     if (att->closed) { return D2_OK; }
+    if (att->result == D2_RESULT_APPLIED && att->raw_lease_held) {
+        /* Owner must take the active raw lease token before closing the attempt. */
+        return D2_ERR_STATE;
+    }
     if (att->result == D2_RESULT_NONE) {
         (void)d2_attempt_cancel(att, now_ms);
         att->closed = true;
@@ -764,6 +1170,22 @@ bool d2_attempt_owned_bytes_release(d2_attempt_t *att) {
     att->accepted_len = 0;
     att->owned_data_pending = false;
     return ok;
+}
+
+bool d2_attempt_raw_lease_active(const d2_attempt_t *att) {
+    return attempt_valid(att) && att->raw_lease_held;
+}
+
+bool d2_attempt_take_raw_lease(d2_attempt_t *att, d2_raw_lease_t *out) {
+    if (out != NULL) { memset(out, 0, sizeof *out); }
+    if (!attempt_valid(att) || out == NULL || att->result != D2_RESULT_APPLIED ||
+        !att->raw_lease_held) {
+        return false;
+    }
+    *out = att->raw_lease_token;
+    memset(&att->raw_lease_token, 0, sizeof att->raw_lease_token);
+    att->raw_lease_held = false;
+    return true;
 }
 
 ssize_t d2_attempt_relay_send(d2_attempt_t *att, const void *data, size_t len) {

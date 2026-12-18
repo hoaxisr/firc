@@ -70,3 +70,39 @@ rewritten TLS header store and the repair-queue prefix/replacement length
 contract for that case is not defined. ENGINE task 5.5 mentions `tlsrec`
 before raw operations and complex PR-1 strategies may combine them; that
 remains a PR-5/S8 scope decision and is not claimed as complete by S7.
+
+## PR-5 S8: tunvless raw execution wiring
+
+The S8 wiring is original FIRC implementation (GPLv3, no external code or
+assets copied) in:
+
+- `src/tunvless/src/desync2/d2boot.[ch]` — raw IR structural check
+  (`d2_raw_ir_check`) and one-shot runtime capability probe
+  (`d2_caps_process_once(&d2_caps_sys)`) only for whole-IR raw-required manual
+  strategies; flow-only strategies never probe/consult caps; test seam
+  `d2_boot_load_with_caps` / `d2_boot_attach_view`.
+- `src/tunvless/src/desync2/d2flight.[ch]` — mixed-profile-aware flow planner:
+  selects the matching profile first and plans only flow-only profiles; raw
+  or same-profile mixed profiles remain `UNSUPPORTED` cleanly.
+- `src/tunvless/src/desync2/d2engine.[ch]` — raw planning (IPv6 whole-IR raw
+  passthrough; attrs -> plan -> peer check -> 64 KiB buffer; no socket/lease
+  before commit), lazy raw socket + repair prepare/queue/exit commit, raw send
+  scheduler via `due` with `D2_RAW_ATTEMPT_DEADLINE_MS = 1000`, suffix write
+  after raw close, confirmed SO_SNDBUF restore or lease-token handoff
+  (`d2_attempt_raw_lease_active` / `d2_attempt_take_raw_lease`), abort wrapper
+  on every committed failure, finish/cancel/close semantics.
+- `src/tunvless/src/desync2/d2dial.[ch]` — context-owned process raw
+  lease/fd ledger, compact session lease token released exactly once after the
+  TCP fd close, raw hooks (ops/rng) injectable for tests.
+- `src/tunvless/tests/d2_raw_enginematch.c` and extensions to
+  `d2_bootmatch.c`, `d2_flightmatch.c`, `d2_dialmatch.c`, `d2rawmatch.c` and
+  `desync2-boot.sh` (deterministic fake raw/io ops, fake ledger, fake clock and
+  RNG, synthetic IRs).
+
+The S7 scope gap remains open and is not claimed complete: a single profile
+combining `tlsrec`/`split` with raw stages is still rejected `UNSUPPORTED` by
+`d2_raw_ir_check` at boot and by the flow/raw builders (whole-IPv6 raw-required
+strategies pass through unchanged before mutation; mixed flow-only + raw
+profiles are supported). Raw netns end-to-end tests require the separate
+raw-harness fixture/script work; S8 verification here is deterministic unit/fake
+I/O plus full-binary boot/CLI/control and link checks.

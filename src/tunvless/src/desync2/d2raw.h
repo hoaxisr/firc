@@ -20,8 +20,10 @@
  * socket/fd quota, TCP_REPAIR fixation/queue/abort helpers, raw send retry
  * scheduling and raw lease lifecycle seams for S8.
  *
- * This module executes no strategy by itself and is not wired into d2engine
- * or main yet.  Flow-only strategies stay in d2flight/d2engine untouched.
+ * This module executes no strategy by itself.  PR-5 S8 wires it into
+ * d2engine/d2dial (raw plan/attrs/peer/repair/sender/abort) and d2boot
+ * (d2_raw_ir_check + d2caps); flow-only strategies stay in
+ * d2flight/d2engine untouched.
  *
  * ---------------------------------------------------------------------------
  * FROZEN RAW PLAN SEMANTICS (G10 assumptions derived from PR-1 IR + ENGINE)
@@ -50,8 +52,8 @@
  *    Mixed IRs (flow-only profiles plus raw-consuming profiles) are allowed:
  *    whole-IR requirements include raw if ANY profile has raw stages, so
  *    runtime raw caps are still required for a raw-required IR, while
- *    selecting a flow-only profile cleanly returns NOT_APPLICABLE and S8 may
- *    route that profile to the flow planner.  d2_raw_ir_check returns OK for a
+ *    selecting a flow-only profile returns NOT_APPLICABLE here and S8 routes
+ *    that profile to the flow planner.  d2_raw_ir_check returns OK for a
  *    mixed flow-only + raw-consuming IR, UNSUPPORTED for any raw profile mixed
  *    with flow stages or with invalid raw fields, and NON_CONSUMING if any raw
  *    profile structurally lacks a consuming stage.
@@ -235,22 +237,28 @@
  *     for each next frame.  All terminal statuses are sticky; the raw fd is
  *     never added to epoll and no function in this module sleeps or blocks.
  *
- * S8 engine seam (not wired here): for a raw-required IR, check
+ * S8 engine seam (wired in d2engine.c): for a raw-required IR, check
  * d2_raw_strategy_passthrough_ipv6(ir, flow_ipv6) first (true => clean
- * not_applicable passthrough before any attrs/socket work); for mixed IRs on
- * IPv4, build the plan/profile selection first: NOT_APPLICABLE means the
- * selected profile is flow-only and S8 routes it to d2flight, NON_CONSUMING
- * is a pre-commit rejection.  For a raw profile read attrs while the TCP
- * socket is pristine, build the plan with attrs.pmtu and attrs.ts_ok, reject
- * other non-OK plan statuses cleanly, check peer unread data with
- * d2_raw_peer_check, open the raw socket (fd quota), run prepare/queue/exit,
- * drive d2_raw_send_step via due using d2_raw_sender_next_ms (raw fd not in
- * epoll), close the raw socket, hand the lease token to the owner or
- * restore+release, and write the suffix/after-flight bytes normally.  If
- * prepare returns ATTR/REPAIR_ON with phase SNDBUF_UNCONFIRMED, the TCP fd is
- * still open and the lease is still held: retry d2_repair_restore_sendbuf
- * (confirmed -> clean passthrough may proceed) or abort/close the TCP fd and
- * release the lease.  On any committed failure call d2_raw_attempt_abort
+ * not_applicable passthrough before any attrs/socket work).  On IPv4 the
+ * engine classifies the SELECTED profile itself instead of inferring from
+ * d2_raw_plan_build's NOT_APPLICABLE status (audit: status alone is
+ * ambiguous): selected flow-only profile => d2flight flow planner; selected
+ * raw profile => raw path.  d2_raw_ir_check is run first for any raw-required
+ * IR (NON_CONSUMING/UNSUPPORTED/INVAL => clean LOCAL_ERROR_CLEAN before attrs).
+ * For a selected raw profile the engine reads attrs while the TCP socket is
+ * pristine, builds the plan with attrs.pmtu and attrs.ts_ok (NOT_APPLICABLE or
+ * NO_TS => clean not_applicable passthrough; UNSUPPORTED/TOO_LARGE/INVAL =>
+ * clean local_error_clean), checks peer unread data with d2_raw_peer_check
+ * (DATA/EOF => clean not_applicable; ERR => clean local_error_clean), grows
+ * the flight buffer, then only at commit: opens the lazy raw socket (fd
+ * quota), attaches it to repair, runs prepare (LIMIT/ATTR/REPAIR_ON with
+ * phase IDLE/confirmed restore => close raw socket and clean local_error_clean;
+ * SNDBUF_UNCONFIRMED or committed SNAPSHOT error => abort wrapper and
+ * local_abort), queues the original prefix, exits via NO_WP, drives
+ * d2_raw_send_step via due using d2_raw_sender_next_ms (raw fd not in epoll),
+ * closes the raw socket before the suffix, writes suffix bytes normally,
+ * restores SO_SNDBUF and moves any still-active lease token to the owner
+ * (d2_attempt_take_raw_lease); committed errors call d2_raw_attempt_abort
  * (closes raw fd, abortive TCP close, lease release) and never send original
  * or suffix bytes again; engine maps DEADLINE/LOCAL to local_abort and
  * TRANSPORT to transport_failure.
@@ -420,9 +428,10 @@ enum d2_raw_plan_status d2_raw_ir_check(const firc_d2_ir_t *ir);
  * WHOLE-IR requirements include raw bits (any raw profile makes the strategy
  * raw-required for capability probing), meaning the flow must take clean
  * not_applicable passthrough before any attrs/plan/socket mutation.  Flow-only
- * IRs and IPv4 flows return false.  For a mixed flow-only+raw IR S8 may also
- * select the flow-only profile via d2_raw_plan_build (NOT_APPLICABLE) / flow
- * planner on IPv4; the helper itself remains whole-IR requirement-based.
+ * IRs and IPv4 flows return false.  For a mixed flow-only+raw IR on IPv4 the
+ * S8 engine classifies the selected profile itself (d2_select_profile) and
+ * routes flow-only profiles to the flow planner / raw profiles to d2raw; the
+ * helper itself remains whole-IR requirement-based (IPv6 mixed IRs passthrough).
  */
 bool d2_raw_strategy_passthrough_ipv6(const firc_d2_ir_t *ir, bool flow_ipv6);
 
@@ -620,8 +629,14 @@ enum d2_repair_status {
     D2_REPAIR_ERR_INVAL = 1,
     D2_REPAIR_ERR_STATE = 2,
     D2_REPAIR_ERR_LIMIT = 3,     /* clean: lease budget exhausted; no socket mutation */
-    D2_REPAIR_ERR_ATTR = 4,      /* clean: SO_SNDBUF read/increase/verify failed */
-    D2_REPAIR_ERR_REPAIR_ON = 5, /* clean: TCP_REPAIR ON failed; sndbuf restored, lease released */
+    D2_REPAIR_ERR_ATTR = 4,      /* clean when phase IDLE (sndbuf read/increase/verify
+                                    failed and restore confirmed/no change); if restore is
+                                    unconfirmed phase is SNDBUF_UNCONFIRMED (not clean:
+                                    fd open, lease still held until retry/abort) */
+    D2_REPAIR_ERR_REPAIR_ON = 5, /* clean when phase IDLE (TCP_REPAIR ON failed; sndbuf
+                                    restored, lease released); SNDBUF_UNCONFIRMED if the
+                                    pre-commit restore could not be confirmed (same
+                                    unsafe/no-clean-rollback rule as ERR_ATTR) */
     D2_REPAIR_ERR_SNAPSHOT = 6,  /* committed: queue select/seq snapshot failed; aborted */
     D2_REPAIR_ERR_QUEUE = 7,     /* committed: queue select/write short/failed; aborted */
     D2_REPAIR_ERR_NO_WP = 8      /* committed: NO_WP exit failed; aborted; no OFF fallback */
@@ -720,10 +735,11 @@ enum d2_repair_status d2_repair_abort(const d2_raw_ops_t *ops, d2_repair_t *r, i
 
 /*
  * Attempt-level abort wrapper for S8: closes the raw socket (if open, fd
- * token released) and, when repair is committed/exited/queued/in-repair,
- * performs the abortive TCP close + lease release via d2_repair_abort.
- * Safe and idempotent after helper-detected committed errors; in IDLE it
- * closes only the raw socket and never closes the TCP fd.
+ * token released) and, when repair is committed/exited/queued/in-repair OR
+ * in pre-commit SNDBUF_UNCONFIRMED (restore unconfirmed, lease held), performs
+ * the abortive TCP close + lease release via d2_repair_abort.  Safe and
+ * idempotent after helper-detected committed errors; in IDLE it closes only
+ * the raw socket and never closes the TCP fd.
  */
 void d2_raw_attempt_abort(const d2_raw_ops_t *ops, d2_repair_t *repair,
                           d2_raw_sock_t *raw, int tcp_fd);
@@ -735,7 +751,8 @@ void d2_raw_attempt_abort(const d2_raw_ops_t *ops, d2_repair_t *repair,
  * the request that yields the original effective value and confirms ONLY with
  * a getsockopt read-back equal to original_sndbuf.  When confirmed: clears
  * sndbuf_changed/sndbuf_restore_failed, moves SNDBUF_UNCONFIRMED -> IDLE
- * (EXITED stays EXITED), and releases the repair-held lease exactly once.  When
+ * (EXITED stays EXITED), clears queue_len when returning to IDLE, and releases
+ * the repair-held lease exactly once.  When
  * not confirmed: sndbuf_changed stays true, sndbuf_restore_failed is set, the
  * lease remains active/accounted, phase is unchanged, and *confirmed=false;
  * TCP fd is not closed.  Returns OK or INVAL/STATE (no mutation on error).

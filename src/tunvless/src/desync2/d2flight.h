@@ -89,11 +89,18 @@
  *    implemented by the engine as an absolute deadline (no sleep).  tlsrec
  *    has no delay.  Bytes beyond the classified flight (suffix) are not part
  *    of the plan steps; the engine writes them unchanged after the plan.
- * 8. PR-4 flow-only boundary: any strategy whose requirements contain raw bits
- *    (fake/multisplit/multidisorder anywhere) or any profile/stage combination
- *    outside {split}, {tlsrec}, {tlsrec, split} is rejected before commit with
- *    D2_PLAN_UNSUPPORTED; steps/metadata beyond D2_STEPS_MAX / D2_PLAN_MAX are
- *    rejected with D2_PLAN_TOO_LARGE.  Both are clean pre-commit results.
+ * 8. Flow planner boundary (PR-4 + PR-5 S8 mixed profiles): the matching
+ *    profile is selected first (rule 6).  If no profile matches or the payload
+ *    is not TLS/HTTP => D2_PLAN_NOT_APPLICABLE.  If the selected profile has
+ *    only flow-supported stages ({split}, {tlsrec}, {tlsrec, split}) it is
+ *    planned even when another profile in the same IR requires raw (the
+ *    whole-IR raw capability requirement was checked at boot and S8 routes
+ *    raw profiles to the raw engine).  A selected profile with raw stages
+ *    (pure raw, or same-profile flow+raw such as tlsrec+multisplit) or any
+ *    stage combination outside {split}, {tlsrec}, {tlsrec, split} is rejected
+ *    before commit with D2_PLAN_UNSUPPORTED; steps/metadata beyond
+ *    D2_STEPS_MAX / D2_PLAN_MAX are rejected with D2_PLAN_TOO_LARGE.  All are
+ *    clean pre-commit results.
  */
 
 #define D2_FLOW_PLAN_MAGIC 0x4432504Cu /* "D2PL" */

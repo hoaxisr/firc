@@ -2296,7 +2296,7 @@ static void __attribute__((noinline)) test_plan_fixtures(void) {
     firc_strategy_error_clear(&err);
     d2_registry_t reg;
     check("fixture raw: load bytes", FIRC_OK,
-          d2_registry_load_bytes(raw, (size_t)raw_len, 0, NULL, &reg, &err));
+          d2_registry_load_bytes(raw, (size_t)raw_len, D2_REGISTRY_GRANT_NONE, NULL, &reg, &err));
     free(raw);
     static const char RAW_ID[] =
         "d2:bf5c94cbc78edabeda3780588f7ca0eae63220cb7b8723c7365833bb078a8a87";
@@ -2344,7 +2344,7 @@ static void __attribute__((noinline)) test_plan_fixtures(void) {
     if (flow == NULL) { return; }
     firc_strategy_error_clear(&err);
     check("fixture flow: load bytes", FIRC_OK,
-          d2_registry_load_bytes(flow, (size_t)flow_len, 0, NULL, &reg, &err));
+          d2_registry_load_bytes(flow, (size_t)flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg, &err));
     free(flow);
     static const char FLOW_ID[] =
         "d2:576731815bd93a9821df09fdc2fe73c71bbe824e2cde85ef33ffba5d960039bd";
@@ -3322,8 +3322,8 @@ static void test_repair_sndbuf_unconfirmed(void) {
     check("unconfirmed retry: restore retry OK", D2_REPAIR_OK,
           d2_repair_restore_sendbuf(&ops, &rep, FR_TCP_FD, &confirmed, why, sizeof why));
     check("unconfirmed retry: confirmed restore releases lease once, phase IDLE", 1,
-          confirmed && rep.phase == D2_REPAIR_IDLE && !rep.committed && !rep.in_repair &&
-              !rep.sndbuf_changed && !rep.sndbuf_restore_failed &&
+          confirmed && rep.phase == D2_REPAIR_IDLE && rep.queue_len == 0 && !rep.committed &&
+              !rep.in_repair && !rep.sndbuf_changed && !rep.sndbuf_restore_failed &&
               !d2_repair_sndbuf_unconfirmed(&rep) && !rep.lease_active &&
               ledger.bytes_used == 0 && ledger.leases_used == 0 && ledger.lease_releases == 1 &&
               fr.sndbuf_current == 32 && fr.close_by_fd[FR_TCP_FD] == 0 && fr.linger_calls == 0 &&

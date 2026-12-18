@@ -1,7 +1,8 @@
 #!/bin/sh
 # Manual Desync2 child boot/CLI/control tests (no TUN, no netns, no root).
 # Exercises argument validation, structured bad_config for snapshot/ID/reserve
-# failures, raw-strategy refusal, snapshot FD closure and the d2_prepared /
+# failures, raw-strategy refusal (fake-only non-consuming fixture), snapshot FD
+# closure and the d2_prepared /
 # d2start supervisor handshake failures before any TUN/ready.
 set -u
 skip() { echo "desync2-boot: $1 — cannot run"; exit 77; }
@@ -143,7 +144,7 @@ run_bad() {
     check "boot $label: kind $kind" 1 "$(grep -c "\"type\":\"bad_config\",\"kind\":\"$kind\",\"why\":\"[^\"]" "$out")"
     check "boot $label: no ready" 0 "$(grep -c '"type":"ready"' "$out")"
     check "boot $label: no d2_prepared" 0 "$(grep -c '"type":"d2_prepared"' "$out")"
-    check "boot $label: no tunnel start log" 0 "$(grep -c 'desync2 (flow-only)' "$err")"
+    check "boot $label: no tunnel start log" 0 "$(grep -c ' -> desync2' "$err")"
 }
 
 case_boot_errors() {
@@ -162,8 +163,8 @@ case_boot_errors() {
     run_bad reserve_short "$flow" "$FLOW_ID" set_limit --desync2-reserve 1
     run_bad reserve_zero "$flow" "$FLOW_ID" set_limit --desync2-reserve 0
     run_bad reserve_over "$flow" "$FLOW_ID" set_limit --desync2-reserve 9999999
-    check "boot raw strategy why mentions flow-only" 1 \
-        "$(grep -c 'flow-only' "$tmp/err.raw_strategy")"
+    check "boot raw strategy why mentions non-consuming" 1 \
+        "$(grep -c 'non-consuming' "$tmp/err.raw_strategy")"
 
     # Without --control a boot failure still exits 2 and writes no control events.
     ( exec 8<"$flow"; exec "$BIN" --desync --desync2-id "$MISSING_ID" --desync2-snapshot-fd 8 \
@@ -219,7 +220,7 @@ case_handshake() {
     check "handshake eof: bad_config other" 1 \
         "$(grep -c '"type":"bad_config","kind":"other","why":"[^"]' "$tmp/out.eof")"
     check "handshake eof: no ready" 0 "$(grep -c '"type":"ready"' "$tmp/out.eof")"
-    check "handshake eof: no tunnel start log" 0 "$(grep -c 'desync2 (flow-only)' "$tmp/err.eof")"
+    check "handshake eof: no tunnel start log" 0 "$(grep -c ' -> desync2' "$tmp/err.eof")"
 
     # Empty lines are skipped before the refusal: a leading blank pair does not stop the
     # reader, and the following non-empty line still refuses without a TUN/ready.

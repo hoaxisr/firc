@@ -2,12 +2,14 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "firc/strategy_limits.h"
 #include "firc/strategy_requirements.h"
+#include "desync2/d2raw.h"
 
 static firc_err_t boot_fail(firc_strategy_error_t *err, firc_strategy_error_kind_t kind,
                             firc_err_t code, const char *field, const char *why) {
@@ -69,8 +71,105 @@ void d2_boot_free(d2_boot_t *boot) {
     memset(boot, 0, sizeof *boot);
 }
 
-firc_err_t d2_boot_load(int snapshot_fd, bool reserve_given, size_t granted_reserve,
-                        const char *id, d2_boot_t *boot, firc_strategy_error_t *err) {
+static firc_err_t boot_prepare_view(d2_boot_t *boot, const d2_entry_view_t *view,
+                                    const d2_caps_t *caps_override,
+                                    firc_strategy_error_t *err) {
+    if (view == NULL || view->entry == NULL) {
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
+                         "manual Desync2 strategy entry is missing");
+    }
+    if (view->ir == NULL) {
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
+                         "manual Desync2 strategy has no IR");
+    }
+    if (!view->entry->compatible) {
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
+                         "manual Desync2 strategy is not statically compatible");
+    }
+    if ((view->requirements & FIRC_D2_REQ_FLOW_STREAM) == 0) {
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
+                         "manual Desync2 strategy has no flow-stream capability");
+    }
+    if ((view->requirements & ~FIRC_D2_REQ_KNOWN_MASK) != 0) {
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_INVAL, "strategy",
+                         "manual Desync2 strategy requires unsupported capabilities");
+    }
+    if ((view->requirements & FIRC_D2_REQ_RAW_MASK) != 0) {
+        /*
+         * Raw-required (including mixed flow-only + raw IRs): the whole strategy
+         * is raw-required for capability probing, raw stages are never skipped
+         * and there is no socket-only fallback.
+         */
+        enum d2_raw_plan_status rs = d2_raw_ir_check(view->ir);
+        if (rs != D2_RAW_PLAN_OK) {
+            const char *reason;
+            switch (rs) {
+            case D2_RAW_PLAN_NON_CONSUMING:
+                reason = "manual Desync2 raw strategy is non-consuming (raw profile has no "
+                         "consuming stage; raw stages are never skipped)";
+                break;
+            case D2_RAW_PLAN_UNSUPPORTED:
+                reason = "manual Desync2 raw strategy is unsupported (raw stages combined "
+                         "with tlsrec/split in one profile or unsupported raw fields)";
+                break;
+            case D2_RAW_PLAN_INVAL:
+                reason = "manual Desync2 raw strategy has an invalid raw IR";
+                break;
+            default:
+                reason = "manual Desync2 raw strategy cannot be planned";
+                break;
+            }
+            d2_boot_free(boot);
+            return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
+                             reason);
+        }
+        const d2_caps_t *caps = caps_override;
+        if (caps == NULL) { caps = d2_caps_process_once(&d2_caps_sys); }
+        if (caps == NULL) {
+            d2_boot_free(boot);
+            return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "capabilities",
+                             "runtime capability probe unavailable for raw execution");
+        }
+        if (!d2_caps_satisfy(caps, view->requirements)) {
+            char missing[FIRC_STRATEGY_ERR_WHY_MAX];
+            missing[0] = '\0';
+            (void)d2_caps_missing_reason(caps, view->requirements, missing, sizeof missing);
+            char why[FIRC_STRATEGY_ERR_WHY_MAX];
+            (void)snprintf(why, sizeof why,
+                           "manual Desync2 strategy requires raw execution: %.140s", missing);
+            d2_boot_free(boot);
+            return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "capabilities",
+                             why);
+        }
+        boot->caps = *caps;
+        boot->caps_valid = true;
+    }
+    boot->view = *view;
+
+    uint8_t *arena = malloc(D2_POOL_BYTES);
+    if (arena == NULL) {
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_NOMEM, "pool",
+                         "out of memory for Desync2 first-flight pool");
+    }
+    if (d2_pool_init(&boot->pool, arena, D2_POOL_BYTES) != D2_OK) {
+        free(arena);
+        d2_boot_free(boot);
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_NOMEM, "pool",
+                         "cannot initialize Desync2 first-flight pool");
+    }
+    boot->pool_arena = arena;
+    boot->pool_ready = true;
+    return FIRC_OK;
+}
+
+firc_err_t d2_boot_load_with_caps(int snapshot_fd, bool reserve_given, size_t granted_reserve,
+                                  const char *id, const d2_caps_t *caps_override,
+                                  d2_boot_t *boot, firc_strategy_error_t *err) {
     if (err != NULL) { firc_strategy_error_clear(err); }
     if (boot == NULL) {
         if (snapshot_fd >= 0) { (void)close(snapshot_fd); }
@@ -110,43 +209,37 @@ firc_err_t d2_boot_load(int snapshot_fd, bool reserve_given, size_t granted_rese
         d2_boot_free(boot);
         return fr;
     }
-    if (view.entry == NULL || !view.entry->compatible) {
+    fr = boot_prepare_view(boot, &view, caps_override, err);
+    if (fr != FIRC_OK) {
         d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
-                         "manual Desync2 strategy is not statically compatible");
+        return fr;
     }
-    if ((view.requirements & FIRC_D2_REQ_FLOW_STREAM) == 0) {
-        d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_PROTO, "strategy",
-                         "manual Desync2 strategy has no flow-stream capability");
-    }
-    if ((view.requirements & FIRC_D2_REQ_RAW_MASK) != 0) {
-        d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_INVAL, "strategy",
-                         "manual Desync2 strategy requires raw execution (runtime capability "
-                         "raw is unsupported in this flow-only build)");
-    }
-    if ((view.requirements & ~FIRC_D2_REQ_KNOWN_MASK) != 0) {
-        d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_INVAL, "strategy",
-                         "manual Desync2 strategy requires unsupported capabilities");
-    }
-    boot->view = view;
+    return FIRC_OK;
+}
 
-    uint8_t *arena = malloc(D2_POOL_BYTES);
-    if (arena == NULL) {
-        d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_NOMEM, "pool",
-                         "out of memory for Desync2 first-flight pool");
+firc_err_t d2_boot_load(int snapshot_fd, bool reserve_given, size_t granted_reserve,
+                        const char *id, d2_boot_t *boot, firc_strategy_error_t *err) {
+    return d2_boot_load_with_caps(snapshot_fd, reserve_given, granted_reserve, id, NULL, boot,
+                                  err);
+}
+
+firc_err_t d2_boot_attach_view(d2_boot_t *boot, const d2_entry_view_t *view,
+                               const d2_caps_t *caps_override, firc_strategy_error_t *err) {
+    if (err != NULL) { firc_strategy_error_clear(err); }
+    if (boot == NULL) {
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_INVAL, "boot",
+                         "boot output is null");
     }
-    if (d2_pool_init(&boot->pool, arena, D2_POOL_BYTES) != D2_OK) {
-        free(arena);
-        d2_boot_free(boot);
-        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_NOMEM, "pool",
-                         "cannot initialize Desync2 first-flight pool");
+    memset(boot, 0, sizeof *boot);
+    if (view == NULL || view->entry == NULL) {
+        return boot_fail(err, FIRC_STRATEGY_ERROR_OTHER, FIRC_ERR_INVAL, "strategy",
+                         "manual Desync2 strategy view is missing");
     }
-    boot->pool_arena = arena;
-    boot->pool_ready = true;
+    firc_err_t fr = boot_prepare_view(boot, view, caps_override, err);
+    if (fr != FIRC_OK) {
+        d2_boot_free(boot);
+        return fr;
+    }
     return FIRC_OK;
 }
 

@@ -57,11 +57,14 @@ struct d2d_sess {
     const d2dial_ctx_t *ctx;
     d2_attempt_t *att;
     const uint8_t *drain;   /* clean-result owned bytes (borrowed from att) */
-    size_t drain_len;
-    size_t drain_off;
     uint8_t *tail;          /* lazily allocated relay backpressure tail */
-    size_t tail_len;
-    size_t tail_off;
+    uint32_t drain_len;     /* bounded by D2_FLIGHT_MAX */
+    uint32_t drain_off;
+    uint32_t tail_len;      /* bounded by D2D_RELAY_TAIL_MAX */
+    uint32_t tail_off;
+    d2_lease_ledger_t *raw_lease_owner; /* compact raw lease handoff token */
+    uint32_t raw_lease_bytes;
+    uint32_t raw_lease_id;
     uint16_t port;
     uint8_t addr[16];
     uint8_t v6;
@@ -69,6 +72,7 @@ struct d2d_sess {
     uint8_t fin_want;
     uint8_t shutdown_done;
     uint8_t relay_blocked;
+    uint8_t raw_lease_active;
 };
 
 _Static_assert(sizeof(struct d2d_sess) <= 128, "D2 dialer session must stay small");
@@ -100,6 +104,10 @@ int d2dial_ctx_init(d2dial_ctx_t *c, d2_pool_t *pool, const firc_d2_ir_t *ir,
     c->io = io != NULL ? io : &d2_io_sys;
     c->prepare_sock = prepare_sock;
     c->now_ms = now_ms;
+    c->raw_ops = &d2_raw_ops_sys;
+    c->raw_rng = NULL;
+    c->raw_rng_ud = NULL;
+    d2_lease_ledger_init(&c->raw_ledger);
     if (pthread_mutex_init(d2d_lock_of(c), NULL) != 0) {
         memset(c, 0, sizeof *c);
         return -1;
@@ -127,6 +135,10 @@ static void d2d_reset_fields(struct d2d_sess *s) {
     s->tail = NULL;
     s->tail_len = 0;
     s->tail_off = 0;
+    s->raw_lease_owner = NULL;
+    s->raw_lease_bytes = 0;
+    s->raw_lease_id = 0;
+    s->raw_lease_active = 0;
     s->port = 0;
     s->v6 = 0;
     s->phase = (uint8_t)D2D_IDLE;
@@ -147,15 +159,37 @@ static int d2d_do_shutdown(struct d2d_sess *s) {
     }
 }
 
+/* Release the session's handed-off raw lease token exactly once.  Callers
+ * must have closed the TCP fd first (d2d_close_fd_only enforces that order). */
+static void d2d_release_raw_lease(struct d2d_sess *s) {
+    if (!s->raw_lease_active) { return; }
+    d2_raw_lease_t tok;
+    memset(&tok, 0, sizeof tok);
+    tok.owner = s->raw_lease_owner;
+    tok.bytes = (size_t)s->raw_lease_bytes;
+    tok.id = s->raw_lease_id;
+    tok.active = true;
+    d2_lease_ledger_t *owner = s->raw_lease_owner;
+    s->raw_lease_owner = NULL;
+    s->raw_lease_bytes = 0;
+    s->raw_lease_id = 0;
+    s->raw_lease_active = 0;
+    if (owner != NULL) { (void)d2_raw_lease_release(owner, &tok); }
+}
+
 static void d2d_close_fd_only(struct d2d_sess *s) {
-    if (s->fd < 0) { return; }
-    const d2_io_ops_t *io = d2d_io(s->ctx);
-    if (io != NULL && io->close != NULL) {
-        (void)io->close(s->fd);
-    } else {
-        (void)close(s->fd);
+    if (s->fd >= 0) {
+        const d2_io_ops_t *io = d2d_io(s->ctx);
+        if (io != NULL && io->close != NULL) {
+            (void)io->close(s->fd);
+        } else {
+            (void)close(s->fd);
+        }
+        s->fd = -1;
     }
-    s->fd = -1;
+    /* Raw lease is released strictly after the TCP fd close (or when the
+     * engine already closed it abortively and released its own lease). */
+    d2d_release_raw_lease(s);
 }
 
 static void d2d_tail_free(struct d2d_sess *s) {
@@ -194,8 +228,8 @@ static int d2d_tail_append(struct d2d_sess *s, const uint8_t *d, size_t n) {
     if (n == 0) { return 0; }
     if (n > D2D_RELAY_TAIL_MAX) { return -1; }
     if (s->tail != NULL && s->tail_off > 0) {
-        size_t rem = s->tail_len - s->tail_off;
-        if (rem > 0) { memmove(s->tail, s->tail + s->tail_off, rem); }
+        uint32_t rem = s->tail_len - s->tail_off;
+        if (rem > 0) { memmove(s->tail, s->tail + s->tail_off, (size_t)rem); }
         s->tail_len = rem;
         s->tail_off = 0;
         if (rem == 0) { d2d_tail_free(s); }
@@ -206,9 +240,9 @@ static int d2d_tail_append(struct d2d_sess *s, const uint8_t *d, size_t n) {
         s->tail_len = 0;
         s->tail_off = 0;
     }
-    if (n > D2D_RELAY_TAIL_MAX - s->tail_len) { return -1; }
+    if (n > D2D_RELAY_TAIL_MAX - (size_t)s->tail_len) { return -1; }
     memcpy(s->tail + s->tail_len, d, n);
-    s->tail_len += n;
+    s->tail_len += (uint32_t)n;
     return 0;
 }
 
@@ -262,6 +296,15 @@ static int d2d_relay_send(struct d2d_sess *s, const uint8_t *d, size_t n) {
 static void d2d_engine_release_locked(struct d2d_sess *s) {
     if (s->att == NULL) { return; }
     const d2dial_ctx_t *c = s->ctx;
+    /* APPLIED + unconfirmed SO_SNDBUF restore: take the lease token before
+     * closing the attempt (engine refuses close while the token is untaken). */
+    d2_raw_lease_t tok;
+    if (d2_attempt_take_raw_lease(s->att, &tok)) {
+        s->raw_lease_owner = tok.owner;
+        s->raw_lease_bytes = (uint32_t)tok.bytes;
+        s->raw_lease_id = tok.id;
+        s->raw_lease_active = 1;
+    }
     (void)d2_attempt_close(s->att, d2d_now_ms(c));
     if (d2_attempt_fd(s->att) < 0) { s->fd = -1; }
     if (c != NULL && c->pool != NULL) { (void)d2_pool_release(c->pool, s->att); }
@@ -363,7 +406,7 @@ static void d2d_settle_clean_locked(struct d2d_sess *s) {
     const uint8_t *owned = d2_attempt_owned_bytes(s->att, &len);
     if (len > 0 && owned != NULL) {
         s->drain = owned;
-        s->drain_len = len;
+        s->drain_len = (uint32_t)len;
         s->drain_off = 0;
         s->phase = (uint8_t)D2D_CLEAN_DRAIN;
         (void)d2d_flush_clean_locked(s);
@@ -432,6 +475,10 @@ static int d2d_make_attempt_locked(struct d2d_sess *s) {
     cfg.ir = c->ir;
     cfg.dport = s->port;
     cfg.ipv6 = s->v6 != 0;
+    cfg.raw_ops = c->raw_ops != NULL ? c->raw_ops : &d2_raw_ops_sys;
+    cfg.raw_ledger = (d2_lease_ledger_t *)&c->raw_ledger;
+    cfg.rng = c->raw_rng;
+    cfg.rng_ud = c->raw_rng_ud;
     if (d2_attempt_open((d2_attempt_t *)mem, &cfg) != D2_OK) {
         (void)d2_pool_release(c->pool, mem);
         return -1;
@@ -448,7 +495,7 @@ static const char *d2d_peer(const void *ctx) {
 
 static void d2d_describe(const void *ctx, char *out, size_t n) {
     (void)ctx;
-    if (out != NULL && n > 0) { snprintf(out, n, "desync2 (flow-only)"); }
+    if (out != NULL && n > 0) { snprintf(out, n, "desync2"); }
 }
 
 static const char *d2d_strerror(int rc) {
@@ -466,7 +513,7 @@ static void d2d_take(void *dst, void *src) {
     /* No spare sessions exist for D2 (no DC_PRECONNECT); keep a defensive fd move. */
     struct d2d_sess *d = dst;
     struct d2d_sess *s = src;
-    if (d == NULL || s == NULL || s->att != NULL) { return; }
+    if (d == NULL || s == NULL || s->att != NULL || s->raw_lease_active) { return; }
     d->fd = s->fd;
     if (d->ctx == NULL) { d->ctx = s->ctx; }
     s->fd = -1;
@@ -496,7 +543,7 @@ static int d2d_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     if (udp || quic) { return -1; }
     if (c == NULL || k == NULL || c->pool == NULL || c->ir == NULL) { return -1; }
     if (k->proto != (uint8_t)IPPROTO_TCP) { return -1; }
-    if (s->att != NULL) { return -1; }
+    if (s->att != NULL || s->raw_lease_active) { return -1; }
     d2d_reset_fields(s);
     s->ctx = c;
     s->port = k->dport;
@@ -569,12 +616,9 @@ static void d2d_close(void *sess) {
     const d2dial_ctx_t *c = s->ctx;
     if (s->att != NULL && c != NULL) {
         (void)pthread_mutex_lock(d2d_lock_of(c));
-        /* close() cancels an active attempt (abortive after commit) or releases
-         * a terminal result's owned bytes/plan/data exactly once. */
-        (void)d2_attempt_close(s->att, d2d_now_ms(c));
-        if (d2_attempt_fd(s->att) < 0) { s->fd = -1; }
-        if (c->pool != NULL) { (void)d2_pool_release(c->pool, s->att); }
-        s->att = NULL;
+        /* close() cancels an active attempt (abortive after commit), takes any
+         * handed-off raw lease token, and releases owned bytes/plan/data once. */
+        d2d_engine_release_locked(s);
         (void)pthread_mutex_unlock(d2d_lock_of(c));
     } else if (s->att != NULL) {
         s->att = NULL;
@@ -582,6 +626,8 @@ static void d2d_close(void *sess) {
     d2d_tail_free(s);
     if (s->fd >= 0 && (c != NULL || s->phase != (uint8_t)D2D_IDLE)) {
         d2d_close_fd_only(s);
+    } else if (s->raw_lease_active) {
+        d2d_release_raw_lease(s);
     }
     d2d_reset_fields(s);
 }

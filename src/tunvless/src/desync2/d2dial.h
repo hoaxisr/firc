@@ -7,16 +7,23 @@
 #include "firc/strategy_ir.h"
 #include "desync2/d2io.h"
 #include "desync2/d2pool.h"
+#include "desync2/d2raw.h"
 #include "dialer.h"
 
 /*
- * Manual flow-only Desync2 dialer_ops adapter (PR-4/5 S5).
+ * Manual Desync2 dialer_ops adapter (PR-4 S5 flow + PR-5 S8 raw).
  *
  * One established TCP fd per flow is owned by a single d2_attempt_t; the
  * stack session stores only a small control header (fd/phase/pointers/flow
- * address).  No second connection, no spare, no fallback, no UDP/QUIC path.
- * The process first-flight pool (1 MiB) is caller-owned; the context lock
- * serializes its allocator across worker threads (no global allocator hooks).
+ * address + one compact raw lease handoff token).  No second connection, no
+ * spare, no fallback, no UDP/QUIC path; a raw attempt's raw socket lives only
+ * inside the engine attempt and is never exposed through dialer_ops.fd or the
+ * epoll owner.  The process first-flight pool (1 MiB) is caller-owned; the
+ * context lock serializes its allocator across worker threads (no global
+ * allocator hooks).  The context owns the process raw lease/fd ledger
+ * (initialized once in d2dial_ctx_init) shared by all attempts; raw_ops/rng
+ * fields are optional test/production hooks (NULL raw_ops -> d2_raw_ops_sys,
+ * NULL rng -> engine OS RNG).
  */
 typedef struct d2dial_ctx {
     d2_pool_t *pool;
@@ -24,6 +31,10 @@ typedef struct d2dial_ctx {
     const d2_io_ops_t *io;         /* NULL -> d2_io_sys */
     int (*prepare_sock)(int fd);   /* existing mark/bind (tr_sock_prepare) */
     uint64_t (*now_ms)(void);      /* NULL -> CLOCK_MONOTONIC */
+    const d2_raw_ops_t *raw_ops;   /* NULL -> d2_raw_ops_sys */
+    d2_raw_rng_fn raw_rng;         /* NULL -> engine OS RNG */
+    void *raw_rng_ud;
+    d2_lease_ledger_t raw_ledger;  /* process raw lease/fd ledger */
     int lock_inited;
     pthread_mutex_t lock;
 } d2dial_ctx_t;

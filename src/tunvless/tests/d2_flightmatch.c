@@ -1099,6 +1099,34 @@ static void test_limits_and_raw(void) {
               d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 443, &v, &g_plan));
         free(ir);
     }
+    /* Mixed IR (flow-only profile + raw profile): whole-IR raw bits do not
+     * block the flow planner; the selected profile decides. */
+    d2_tir_reset(&g_spec);
+    d2_test_profile_t *fp = d2_tir_add_profile(&g_spec, FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO);
+    d2_tir_add_port(fp, 443, 443);
+    d2_test_stage_t *fsp = d2_tir_add_stage(fp, FIRC_D2_OP_SPLIT);
+    d2_tir_add_pos(fsp, FIRC_D2_POS_NUM, 10);
+    d2_test_profile_t *rp = d2_tir_add_profile(&g_spec, FIRC_D2_PAYLOAD_ALL);
+    d2_tir_add_port(rp, 8443, 8443);
+    d2_test_stage_t *rms = d2_tir_add_stage(rp, FIRC_D2_OP_MULTISPLIT);
+    d2_tir_add_pos(rms, FIRC_D2_POS_NUM, 20);
+    ir = d2_tir_build(&g_spec, NULL);
+    if (ir != NULL) {
+        check("mixed ir requirements include raw", 1,
+              (firc_d2_requirements(ir) & FIRC_D2_REQ_RAW_MASK) != 0);
+        d2_flight_init(&c, g_colbuf, sizeof g_colbuf);
+        check("mixed hello complete", D2_FLIGHT_COMPLETE_TLS,
+              d2_flight_feed(&c, HELLO_WWW, sizeof HELLO_WWW, 0));
+        check_ok("mixed hello view", d2_flight_view(&c, &v));
+        check("mixed ir flow profile selected on 443", D2_PLAN_OK,
+              d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 443, &v, &g_plan));
+        check("mixed ir flow plan steps", 2, g_plan.step_count);
+        check("mixed ir raw profile selected on 8443", D2_PLAN_UNSUPPORTED,
+              d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 8443, &v, &g_plan));
+        check("mixed ir no profile -> not_applicable", D2_PLAN_NOT_APPLICABLE,
+              d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 4433, &v, &g_plan));
+        free(ir);
+    }
     /* tlsrec on HTTP profile yields clean not_applicable. */
     const char *req = "GET / HTTP/1.1\r\n\r\n";
     d2_flight_init(&c, g_colbuf, sizeof g_colbuf);

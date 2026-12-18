@@ -56,14 +56,15 @@ DESYNC2_BOOT_SRC := src/desync2/d2io.c src/desync2/d2registry.c
 DESYNC2_POOL_SRC := src/desync2/d2pool.c
 DESYNC2_FLIGHT_SRC := src/desync2/d2flight.c
 DESYNC2_ENGINE_SRC := src/desync2/d2engine.c
-DESYNC2_CORE_SRC := $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_ENGINE_SRC)
-DESYNC2_D2BOOT_SRC := src/desync2/d2boot.c
-DESYNC2_DIAL_SRC := src/desync2/d2dial.c
 # PR-5 S7 raw core (runtime probe, pure raw plan/frames, repair/fixation,
-# send scheduler, lease seam).  S8 wires these into d2engine/d2dial and adds
-# them to DESYNC2_CORE_SRC (production tunvless link).
+# send scheduler, lease lifecycle).  S8 wires d2caps into d2boot startup
+# probing and d2raw into d2engine/d2dial; both are part of the production
+# DESYNC2_CORE_SRC link (non-Linux builds use the clean ENOSYS stubs).
 DESYNC2_CAPS_SRC := src/desync2/d2caps.c
 DESYNC2_RAW_SRC := src/desync2/d2raw.c
+DESYNC2_CORE_SRC := $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_ENGINE_SRC) $(DESYNC2_CAPS_SRC) $(DESYNC2_RAW_SRC)
+DESYNC2_D2BOOT_SRC := src/desync2/d2boot.c
+DESYNC2_DIAL_SRC := src/desync2/d2dial.c
 PR1_JSONFREE_SRC := \
     ../backend-c/src/strategy/strategy_error.c \
     ../backend-c/src/strategy/requirements.c \
@@ -230,7 +231,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch d2_raw_enginematch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -425,17 +426,21 @@ $(T)/d2_flightmatch: tests/d2_flightmatch.c tests/d2_testir.h $(DESYNC2_FLIGHT_S
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_flightmatch.c $(DESYNC2_FLIGHT_SRC) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC)
 
-$(T)/d2_enginematch: tests/d2_enginematch.c tests/d2_testir.h $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+$(T)/d2_enginematch: tests/d2_enginematch.c tests/d2_testir.h $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c $(HDR) tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_enginematch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_enginematch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c -lpthread
 
-$(T)/d2_bootmatch: tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c $(HDR) tests/unit.h
+$(T)/d2_bootmatch: tests/d2_bootmatch.c tests/d2_testir.h $(DESYNC2_D2BOOT_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c src/lib/osrand.c $(HDR) tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c -lpthread
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c src/lib/osrand.c -lpthread
 
-$(T)/d2_dialmatch: tests/d2_dialmatch.c tests/d2_testir.h $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+$(T)/d2_dialmatch: tests/d2_dialmatch.c tests/d2_testir.h $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c $(HDR) tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_dialmatch.c $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) -lpthread
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_dialmatch.c $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c -lpthread
+
+$(T)/d2_raw_enginematch: tests/d2_raw_enginematch.c tests/d2_testir.h $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_raw_enginematch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/lib/osrand.c -lpthread
 
 $(T)/d2capsmatch: tests/d2capsmatch.c $(DESYNC2_CAPS_SRC) $(HDR) tests/unit.h
 	@mkdir -p $(T)

@@ -14,8 +14,13 @@
 #include "firc/strategy_limits.h"
 #include "firc/strategy_snapshot.h"
 #include "control.h"
+#include "firc/strategy_requirements.h"
 #include "desync2/d2.h"
 #include "desync2/d2boot.h"
+#include "desync2/d2caps.h"
+#include "desync2/d2engine.h"
+#include "desync2/d2raw.h"
+#include "d2_testir.h"
 
 #ifndef D2_TEST_FIXTURE_DIR
 #define D2_TEST_FIXTURE_DIR "tests/fixtures"
@@ -279,7 +284,228 @@ static int boot_failed_zeroed(const d2_boot_t *boot) {
            boot->pool_arena == NULL && boot->view.ir == NULL && boot->registry.snap.entries == NULL;
 }
 
-static void test_boot(void) {
+static d2_caps_t boot_caps(uint32_t bits) {
+    d2_caps_t c;
+    memset(&c, 0, sizeof c);
+    c.bits = bits;
+    c.probed = true;
+    return c;
+}
+
+static d2_test_ir_t g_boot_spec;
+
+/* 1 = raw consuming multisplit; 2 = NODROP-only (non-consuming);
+ * 3 = same-profile tlsrec + multisplit (unsupported). */
+static firc_d2_ir_t *make_boot_test_ir(int kind) {
+    d2_tir_reset(&g_boot_spec);
+    d2_test_profile_t *p = d2_tir_add_profile(&g_boot_spec, FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO);
+    if (p == NULL) { return NULL; }
+    if (kind == 1) {
+        d2_test_stage_t *st = d2_tir_add_stage(p, FIRC_D2_OP_MULTISPLIT);
+        if (st == NULL) { return NULL; }
+        d2_tir_add_pos(st, FIRC_D2_POS_NUM, 20);
+    } else if (kind == 2) {
+        /* Valid raw stage but NODROP -> structurally never consumes. */
+        d2_test_stage_t *st = d2_tir_add_stage(p, FIRC_D2_OP_MULTISPLIT);
+        if (st == NULL) { return NULL; }
+        st->st.flags = FIRC_D2_STAGE_FLAG_NODROP;
+        d2_tir_add_pos(st, FIRC_D2_POS_NUM, 20);
+    } else {
+        d2_test_stage_t *t = d2_tir_add_stage(p, FIRC_D2_OP_TLSREC);
+        if (t == NULL) { return NULL; }
+        d2_tir_add_pos(t, FIRC_D2_POS_NUM, 10);
+        d2_test_stage_t *m = d2_tir_add_stage(p, FIRC_D2_OP_MULTISPLIT);
+        if (m == NULL) { return NULL; }
+        d2_tir_add_pos(m, FIRC_D2_POS_NUM, 20);
+    }
+    return d2_tir_build(&g_boot_spec, NULL);
+}
+
+static ssize_t boot_stub_send(int fd, const void *b, size_t n, int f) { (void)fd; (void)b; (void)n; (void)f; errno = EAGAIN; return -1; }
+static ssize_t boot_stub_recv(int fd, void *b, size_t n, int f) { (void)fd; (void)b; (void)n; (void)f; errno = EAGAIN; return -1; }
+static int boot_stub_close(int fd) { (void)fd; return 0; }
+static int boot_stub_shutdown(int fd, int how) { (void)fd; (void)how; return 0; }
+static int boot_stub_setsockopt(int fd, int l, int o, const void *v, socklen_t s) { (void)fd; (void)l; (void)o; (void)v; (void)s; return 0; }
+static int boot_stub_getsockopt(int fd, int l, int o, void *v, socklen_t *s) { (void)fd; (void)l; (void)o; (void)v; (void)s; return -1; }
+static const d2_io_ops_t g_boot_stub_io = {
+    .close = boot_stub_close,
+    .send = boot_stub_send,
+    .recv = boot_stub_recv,
+    .shutdown = boot_stub_shutdown,
+    .setsockopt = boot_stub_setsockopt,
+    .getsockopt = boot_stub_getsockopt,
+};
+static d2_attempt_t g_boot_att;
+
+static void __attribute__((noinline)) test_boot_raw_caps(void) {
+    size_t flow_len = 0, raw_len = 0;
+    uint8_t *flow = read_fixture("d2_flow.snap", &flow_len);
+    uint8_t *raw = read_fixture("d2_raw.snap", &raw_len);
+    check_ok("raw caps fixtures exist", flow != NULL && raw != NULL);
+    if (flow == NULL || raw == NULL) { free(flow); free(raw); return; }
+
+    d2_boot_t boot;
+    firc_strategy_error_t err;
+    d2_caps_t nocaps = boot_caps(0);
+    d2_caps_t all = boot_caps(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_MASK);
+    d2_caps_t no_wp = boot_caps(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_IPV4 |
+                                FIRC_D2_REQ_TCP_REPAIR_SENDQ);
+    d2_caps_t no_sendq = boot_caps(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_IPV4);
+    d2_caps_t no_raw = boot_caps(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_TCP_REPAIR_SENDQ |
+                                 FIRC_D2_REQ_REPAIR_NO_WP);
+    d2_caps_t no_flow = boot_caps(FIRC_D2_REQ_RAW_MASK);
+
+    /* Flow-only boot never probes or consults raw caps (zero/fake caps pass). */
+    int fd = temp_file_fd(flow, flow_len);
+    firc_err_t fr = d2_boot_load_with_caps(fd, false, 0, FLOW_ID, &nocaps, &boot, &err);
+    check("boot flow ignores caps override", FIRC_OK, fr);
+    check_ok("boot flow pool/view ready and caps not consulted",
+             boot.pool_ready && boot.view.ir != NULL && boot.view.requirements == 0x01u &&
+                 !boot.caps_valid && fd_is_closed(fd));
+    d2_boot_free(&boot);
+
+    /* Fake-only checked-in raw fixture is NON_CONSUMING: rejected even with all caps. */
+    fd = temp_file_fd(raw, raw_len);
+    fr = d2_boot_load_with_caps(fd, false, 0, RAW_ID, &all, &boot, &err);
+    check_ok("boot raw fixture rejected even with caps",
+             fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                 strstr(err.why, "non-consuming") != NULL && fd_is_closed(fd) &&
+                 boot_failed_zeroed(&boot) && !boot.caps_valid);
+    d2_boot_free(&boot);
+
+    /* Production entry with no override also rejects the fake-only fixture
+     * deterministically before probing (no host privilege dependency). */
+    fd = temp_file_fd(raw, raw_len);
+    fr = d2_boot_load(fd, false, 0, RAW_ID, &boot, &err);
+    check_ok("boot raw fixture production rejected non-consuming",
+             fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                 strstr(err.why, "non-consuming") != NULL && fd_is_closed(fd) &&
+                 boot_failed_zeroed(&boot));
+    d2_boot_free(&boot);
+
+    /* Synthetic consuming raw IR view: capability checks and boot success. */
+    firc_d2_ir_t *ir = make_boot_test_ir(1);
+    check_ok("boot synthetic raw ir", ir != NULL);
+    if (ir == NULL) { free(flow); free(raw); return; }
+    firc_snapshot_entry_t entry;
+    memset(&entry, 0, sizeof entry);
+    entry.compatible = true;
+    d2_entry_view_t view;
+    memset(&view, 0, sizeof view);
+    view.entry = &entry;
+    view.ir = ir;
+    view.requirements = firc_d2_requirements(ir);
+    check("boot synthetic requirements", FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_MASK,
+          (long)view.requirements);
+
+    const d2_caps_t *missing_cases[5] = {&nocaps, &no_raw, &no_sendq, &no_wp, &no_flow};
+    const char *missing_bit[5] = {"raw_ipv4", "raw_ipv4", "tcp_repair_sendq", "repair_no_wp",
+                                  "flow_stream"};
+    for (int i = 0; i < 5; i++) {
+        memset(&boot, 0xaa, sizeof boot);
+        fr = d2_boot_attach_view(&boot, &view, missing_cases[i], &err);
+        char label[96];
+        snprintf(label, sizeof label, "boot raw attach missing %s [%d]", missing_bit[i], i);
+        check_ok(label,
+                 fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                     strstr(err.why, "missing capabilities:") != NULL &&
+                     strstr(err.why, missing_bit[i]) != NULL && boot_failed_zeroed(&boot) &&
+                     !boot.caps_valid);
+        d2_boot_free(&boot);
+    }
+    memset(&boot, 0xaa, sizeof boot);
+    fr = d2_boot_attach_view(&boot, &view, NULL, &err);
+    check_ok("boot raw attach without override fails safely (no root)",
+             fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER && err.why[0] != '\0' &&
+                 boot_failed_zeroed(&boot));
+    d2_boot_free(&boot);
+
+    memset(&boot, 0xaa, sizeof boot);
+    fr = d2_boot_attach_view(&boot, &view, &all, &err);
+    check("boot raw consuming view with all caps succeeds", FIRC_OK, fr);
+    check_ok("boot raw success stores view/caps/pool",
+             boot.pool_ready && boot.pool_arena != NULL && boot.view.ir == ir &&
+                 boot.view.requirements == view.requirements && boot.caps_valid &&
+                 boot.caps.bits == all.bits && !boot.registry_loaded);
+    d2_pool_stats_t pst;
+    check_ok("boot raw pool empty 1MiB",
+             d2_pool_get_stats(&boot.pool, &pst) && pst.used_bytes == 0 &&
+                 pst.capacity <= D2_POOL_BYTES && pst.capacity >= D2_POOL_BYTES - 64u);
+    /* Attempt readiness: the boot pool/IR can open an attempt. */
+    d2_attempt_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.fd = 42;
+    cfg.io = &g_boot_stub_io;
+    cfg.pool = &boot.pool;
+    cfg.ir = boot.view.ir;
+    cfg.dport = 443;
+    int ar = d2_attempt_open(&g_boot_att, &cfg);
+    check("boot raw attempt open", D2_OK, ar);
+    check_ok("boot raw attempt initial state",
+             ar == D2_OK && d2_attempt_phase(&g_boot_att) == D2_PHASE_OPEN &&
+                 d2_attempt_fd(&g_boot_att) == 42 &&
+                 d2_attempt_peek_result(&g_boot_att) == D2_RESULT_NONE);
+    (void)d2_attempt_close(&g_boot_att, 1);
+    d2_boot_free(&boot);
+    check_ok("boot raw free clears", boot.pool_arena == NULL && !boot.pool_ready &&
+                                        !boot.caps_valid);
+
+    /* Flow-only synthetic view with zero caps succeeds and never consults caps. */
+    firc_d2_ir_t *fir = NULL;
+    d2_tir_reset(&g_boot_spec);
+    d2_test_profile_t *fp = d2_tir_add_profile(&g_boot_spec, FIRC_D2_PAYLOAD_ALL);
+    if (fp != NULL) {
+        d2_test_stage_t *st = d2_tir_add_stage(fp, FIRC_D2_OP_SPLIT);
+        if (st != NULL) {
+            d2_tir_add_pos(st, FIRC_D2_POS_NUM, 10);
+            fir = d2_tir_build(&g_boot_spec, NULL);
+        }
+    }
+    check_ok("boot synthetic flow ir", fir != NULL);
+    if (fir != NULL) {
+        view.ir = fir;
+        view.requirements = firc_d2_requirements(fir);
+        memset(&boot, 0xaa, sizeof boot);
+        fr = d2_boot_attach_view(&boot, &view, &nocaps, &err);
+        check("boot flow attach ignores caps", FIRC_OK, fr);
+        check_ok("boot flow attach ready",
+                 fr == FIRC_OK && boot.pool_ready && boot.view.ir == fir && !boot.caps_valid);
+        d2_boot_free(&boot);
+        free(fir);
+    }
+
+    /* Fake-only and same-profile raw+flow synthetic IRs rejected with caps. */
+    firc_d2_ir_t *fonly = make_boot_test_ir(2);
+    check_ok("boot synthetic fake-only ir", fonly != NULL);
+    if (fonly != NULL) {
+        view.ir = fonly;
+        view.requirements = firc_d2_requirements(fonly);
+        fr = d2_boot_attach_view(&boot, &view, &all, &err);
+        check_ok("boot fake-only rejected non-consuming",
+                 fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                     strstr(err.why, "non-consuming") != NULL && boot_failed_zeroed(&boot));
+        d2_boot_free(&boot);
+        free(fonly);
+    }
+    firc_d2_ir_t *mixed = make_boot_test_ir(3);
+    check_ok("boot synthetic same-profile ir", mixed != NULL);
+    if (mixed != NULL) {
+        view.ir = mixed;
+        view.requirements = firc_d2_requirements(mixed);
+        fr = d2_boot_attach_view(&boot, &view, &all, &err);
+        check_ok("boot same-profile raw+flow rejected unsupported",
+                 fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
+                     strstr(err.why, "unsupported") != NULL && boot_failed_zeroed(&boot));
+        d2_boot_free(&boot);
+        free(mixed);
+    }
+
+    free(ir);
+    free(flow);
+    free(raw);
+}
+
+static void __attribute__((noinline)) test_boot(void) {
     size_t flow_len = 0, raw_len = 0;
     uint8_t *flow = read_fixture("d2_flow.snap", &flow_len);
     uint8_t *raw = read_fixture("d2_raw.snap", &raw_len);
@@ -359,12 +585,13 @@ static void test_boot(void) {
                  fd_is_closed(fd) && boot_failed_zeroed(&boot));
     d2_boot_free(&boot);
 
-    /* Raw-requirement strategy must fail before TUN even though the snapshot is valid. */
+    /* Fake-only raw fixture is NON_CONSUMING: refused before TUN/pool even
+     * though the snapshot is valid; raw stages are never silently skipped. */
     fd = temp_file_fd(raw, raw_len);
     fr = d2_boot_load(fd, false, 0, RAW_ID, &boot, &err);
-    check_ok("boot raw strategy refused",
+    check_ok("boot raw strategy refused non-consuming",
              fr != FIRC_OK && err.kind == FIRC_STRATEGY_ERROR_OTHER &&
-                 strstr(err.why, "raw") != NULL && strstr(err.why, "flow-only") != NULL &&
+                 strstr(err.why, "raw") != NULL && strstr(err.why, "non-consuming") != NULL &&
                  fd_is_closed(fd) && boot_failed_zeroed(&boot));
     d2_boot_free(&boot);
 
@@ -429,5 +656,6 @@ int main(void) {
     test_control_events();
     test_fd_except();
     test_boot();
+    test_boot_raw_caps();
     return unit_done("d2_bootmatch");
 }

@@ -34,6 +34,15 @@
 #define D2_COLLECT_TIMEOUT_MS 250u
 #define D2_ADMIT_RETRY_MS 50u
 
+/*
+ * PR-5 S8 raw attempt send deadline: absolute monotonic bound from the start
+ * of raw fixation (d2_repair_prepare success) to completion of raw frames,
+ * suffix and send-buffer restore.  Matches the 1000 ms admission bound; raw
+ * retry backoff is 10..100 ms (d2raw.h §15), so the attempt performs bounded
+ * work and fails local_abort on expiry without blocking or busy-spinning.
+ */
+#define D2_RAW_ATTEMPT_DEADLINE_MS 1000u
+
 /* Maximum literal prefix bytes stored in a flow plan step (TLS record header). */
 #define D2_STEP_LITERAL_MAX 5u
 

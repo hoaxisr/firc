@@ -1651,7 +1651,10 @@ enum d2_repair_status d2_repair_restore_sendbuf(const d2_raw_ops_t *ops, d2_repa
     if (!r->sndbuf_changed) {
         *confirmed = true;
         r->sndbuf_restore_failed = false;
-        if (precommit) { r->phase = D2_REPAIR_IDLE; }
+        if (precommit) {
+            r->phase = D2_REPAIR_IDLE;
+            r->queue_len = 0;
+        }
         (void)d2_repair_lease_release(r);
         set_why(why, why_cap, "send buffer unchanged");
         return D2_REPAIR_OK;
@@ -1670,7 +1673,10 @@ enum d2_repair_status d2_repair_restore_sendbuf(const d2_raw_ops_t *ops, d2_repa
     }
     r->sndbuf_changed = false;
     r->sndbuf_restore_failed = false;
-    if (precommit) { r->phase = D2_REPAIR_IDLE; }
+    if (precommit) {
+        r->phase = D2_REPAIR_IDLE;
+        r->queue_len = 0;
+    }
     *confirmed = true;
     (void)d2_repair_lease_release(r);
     set_why(why, why_cap, "send buffer restored");
