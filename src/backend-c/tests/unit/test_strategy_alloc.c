@@ -1,0 +1,1087 @@
+#include "greatest.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "firc/strategy.h"
+#include "firc/strategy_snapshot.h"
+
+/*
+ * Allocator fault injection and resident/peak accounting for the strategy
+ * module.  The test binary is linked with
+ *   --wrap=malloc --wrap=calloc --wrap=realloc --wrap=strdup --wrap=free
+ * so every strategy/cJSON allocation goes through the tracker below.
+ */
+
+void *__real_malloc(size_t n);
+void *__real_calloc(size_t a, size_t b);
+void *__real_realloc(void *p, size_t n);
+char *__real_strdup(const char *s);
+void __real_free(void *p);
+
+void *__wrap_malloc(size_t n);
+void *__wrap_calloc(size_t a, size_t b);
+void *__wrap_realloc(void *p, size_t n);
+char *__wrap_strdup(const char *s);
+void __wrap_free(void *p);
+
+/* ---- tracked allocator -------------------------------------------------- */
+
+#define TRACK_BUCKETS 4096
+#define TRACK_NODES 16384
+
+typedef struct track_node {
+    void *p;
+    size_t sz;
+    int next;
+} track_node_t;
+
+static track_node_t g_nodes[TRACK_NODES];
+static int g_buckets[TRACK_BUCKETS];
+static volatile bool g_track_ready;
+static volatile int g_free_head = -1;
+static volatile size_t g_live_bytes;
+static volatile size_t g_live_count;
+static volatile size_t g_peak_bytes;
+
+static volatile bool g_fail_active;
+static volatile long g_fail_from_at;
+static volatile long g_alloc_index;
+
+static void track_ensure(void) {
+    if (g_track_ready) { return; }
+    for (size_t i = 0; i < TRACK_BUCKETS; i++) { g_buckets[i] = -1; }
+    for (size_t i = 0; i < TRACK_NODES; i++) {
+        g_nodes[i].p = NULL;
+        g_nodes[i].sz = 0;
+        g_nodes[i].next = (i + 1u < TRACK_NODES) ? (int)(i + 1u) : -1;
+    }
+    g_free_head = 0;
+    g_track_ready = true;
+}
+
+static size_t track_hash(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    return (size_t)x & (TRACK_BUCKETS - 1u);
+}
+
+static void track_add(void *p, size_t sz) {
+    if (p == NULL) { return; }
+    track_ensure();
+    if (g_free_head < 0) { abort(); }
+    int idx = g_free_head;
+    g_free_head = g_nodes[idx].next;
+    size_t b = track_hash(p);
+    g_nodes[idx].p = p;
+    g_nodes[idx].sz = sz;
+    g_nodes[idx].next = g_buckets[b];
+    g_buckets[b] = idx;
+    g_live_bytes += sz;
+    g_live_count++;
+    if (g_live_bytes > g_peak_bytes) { g_peak_bytes = g_live_bytes; }
+}
+
+static bool track_remove(void *p, size_t *sz_out) {
+    if (p == NULL) { return false; }
+    track_ensure();
+    size_t b = track_hash(p);
+    int prev = -1;
+    for (int idx = g_buckets[b]; idx >= 0; idx = g_nodes[idx].next) {
+        if (g_nodes[idx].p == p) {
+            if (prev < 0) {
+                g_buckets[b] = g_nodes[idx].next;
+            } else {
+                g_nodes[prev].next = g_nodes[idx].next;
+            }
+            if (sz_out != NULL) { *sz_out = g_nodes[idx].sz; }
+            g_live_bytes -= g_nodes[idx].sz;
+            g_live_count--;
+            g_nodes[idx].p = NULL;
+            g_nodes[idx].sz = 0;
+            g_nodes[idx].next = g_free_head;
+            g_free_head = idx;
+            return true;
+        }
+        prev = idx;
+    }
+    return false;
+}
+
+static bool fail_now(void) {
+    if (!g_fail_active) { return false; }
+    long i = g_alloc_index++;
+    return i >= g_fail_from_at;
+}
+
+void *__wrap_malloc(size_t n) {
+    track_ensure();
+    if (fail_now()) { return NULL; }
+    void *p = __real_malloc(n);
+    track_add(p, n);
+    return p;
+}
+
+void *__wrap_calloc(size_t a, size_t b) {
+    track_ensure();
+    if (fail_now()) { return NULL; }
+    void *p = __real_calloc(a, b);
+    if (p != NULL) { track_add(p, a * b); }
+    return p;
+}
+
+void *__wrap_realloc(void *p, size_t n) {
+    track_ensure();
+    if (fail_now()) { return NULL; }
+    void *q = __real_realloc(p, n);
+    if (q == NULL) { return NULL; }
+    if (p == NULL) {
+        track_add(q, n);
+    } else {
+        size_t old_sz = 0;
+        if (track_remove(p, &old_sz)) { track_add(q, n); }
+    }
+    return q;
+}
+
+char *__wrap_strdup(const char *s) {
+    track_ensure();
+    if (fail_now()) { return NULL; }
+    char *q = __real_strdup(s);
+    if (q != NULL) { track_add(q, strlen(q) + 1u); }
+    return q;
+}
+
+void __wrap_free(void *p) {
+    track_ensure();
+    if (p != NULL) { (void)track_remove(p, NULL); }
+    __real_free(p);
+}
+
+static size_t live_bytes(void) { return g_live_bytes; }
+static size_t live_count(void) { return g_live_count; }
+static size_t peak_bytes(void) { return g_peak_bytes; }
+static void reset_peak(void) { g_peak_bytes = g_live_bytes; }
+
+static void arm_from(long at) {
+    g_alloc_index = 0;
+    g_fail_from_at = at;
+    g_fail_active = true;
+}
+
+static void disarm(void) {
+    g_fail_active = false;
+}
+
+static long alloc_seen(void) { return g_alloc_index; }
+
+/* ---- test documents ----------------------------------------------------- */
+
+static char *minimal_doc(const char *name, int variant) {
+    size_t cap = 1024;
+    char *d = malloc(cap);
+    if (d == NULL) { return NULL; }
+    int n = snprintf(d, cap,
+                     "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                     "\"metadata\":{\"name\":\"%s\"},\"assets\":{},"
+                     "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\","
+                     "\"stages\":[{\"kind\":\"split\",\"pos\":\"%d\"}]}]}}",
+                     name, variant);
+    if (n <= 0 || (size_t)n >= cap) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+static char *complex_doc(const char *name, int variant) {
+    size_t cap = 2048;
+    char *d = malloc(cap);
+    if (d == NULL) { return NULL; }
+    int n = snprintf(d, cap,
+                     "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                     "\"metadata\":{\"name\":\"%s\",\"description\":\"complex\","
+                     "\"tags\":[\"alloc\",\"test\"]},"
+                     "\"assets\":{\"fake\":\"hex:1603010001\",\"pat\":\"base64:AQID\"},"
+                     "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\","
+                     "\"ports\":[\"443\",\"8000-8100\"],\"payload\":[\"tls_client_hello\",\"http_req\"],"
+                     "\"stages\":[{\"kind\":\"tlsrec\",\"pos\":\"1,midsld\"},"
+                     "{\"kind\":\"fake\",\"blob\":\"fake\",\"delay\":5,\"repeats\":2,"
+                     "\"tcp_ts\":-1000,\"tcp_seq\":%d,\"tcp_md5\":true},"
+                     "{\"kind\":\"multidisorder\",\"pos\":\"sni+1,2,midsld\",\"blob\":\"fake\","
+                     "\"seqovl\":1,\"seqovl_pattern\":\"pat\",\"nodrop\":true}]}]}}",
+                     name, variant);
+    if (n <= 0 || (size_t)n >= cap) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* Maximal single-asset document: 60,000 zero bytes as canonical base64. */
+static char *maxdoc(const char *name, int variant) {
+    const size_t raw = 60000;
+    const size_t b64len = (raw / 3u) * 4u; /* 80,000, exact, no padding */
+    size_t cap = b64len + 1024u;
+    char *d = malloc(cap);
+    if (d == NULL) { return NULL; }
+    int n = snprintf(d, cap,
+                     "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                     "\"metadata\":{\"name\":\"%s\"},\"assets\":{\"a\":\"base64:",
+                     name);
+    if (n <= 0 || (size_t)n >= cap) {
+        free(d);
+        return NULL;
+    }
+    char *p = d + n;
+    memset(p, 'A', b64len);
+    p += b64len;
+    n = snprintf(p, cap - (size_t)(p - d),
+                 "\"},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\","
+                 "\"stages\":[{\"kind\":\"fake\",\"blob\":\"a\",\"tcp_seq\":%d}]}]}}",
+                 variant);
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* Boundary document: maximal metadata plus a 11,983-byte asset (32 copies
+ * fill the 512 KiB D2-set resident budget on 64-bit, less on 32-bit). */
+static char *boundary_doc(int variant) {
+    const size_t raw = 11983;
+    const size_t b64len = ((raw + 2u) / 3u) * 4u;
+    size_t cap = b64len + 4096u;
+    char *d = malloc(cap);
+    if (d == NULL) { return NULL; }
+    char *p = d;
+    int n = snprintf(p, cap - (size_t)(p - d),
+                     "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                     "\"metadata\":{\"name\":\"");
+    if (n <= 0 || (size_t)n >= cap) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    memset(p, 'n', 128);
+    p += 128;
+    n = snprintf(p, cap - (size_t)(p - d), "\",\"description\":\"");
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    memset(p, 'd', 1024);
+    p += 1024;
+    n = snprintf(p, cap - (size_t)(p - d), "\",\"tags\":[");
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    for (int t = 0; t < 16; t++) {
+        char tag[33];
+        snprintf(tag, sizeof tag, "tag%02d_abcdefghijklmnopqrstuvwxy%c", t, 'a' + (t % 26));
+        if (t != 0) { *p++ = ','; }
+        *p++ = '"';
+        memcpy(p, tag, 32);
+        p += 32;
+        *p++ = '"';
+    }
+    n = snprintf(p, cap - (size_t)(p - d), "]},\"assets\":{\"a\":\"base64:");
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    size_t full = raw / 3u;
+    for (size_t i = 0; i < full; i++) {
+        *p++ = 'A'; *p++ = 'A'; *p++ = 'A'; *p++ = 'A';
+    }
+    if ((raw % 3u) == 1u) {
+        *p++ = 'A'; *p++ = 'A'; *p++ = '='; *p++ = '=';
+    } else if ((raw % 3u) == 2u) {
+        *p++ = 'A'; *p++ = 'A'; *p++ = 'A'; *p++ = '=';
+    }
+    n = snprintf(p, cap - (size_t)(p - d),
+                 "\"},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\","
+                 "\"stages\":[{\"kind\":\"fake\",\"blob\":\"a\",\"tcp_seq\":%d}]}]}}",
+                 variant);
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* ---- fault injection sweeps --------------------------------------------- */
+
+TEST compile_fault_injection_is_atomic_and_leak_free(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    char *doc = complex_doc("alloc.compile", 77);
+    ASSERT(doc != NULL);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 10000; at++) {
+        firc_d2_strategy_t *s = (firc_d2_strategy_t *)(uintptr_t)1;
+        firc_strategy_error_t err;
+        arm_from(at);
+        firc_err_t r = firc_d2_strategy_compile(doc, strlen(doc), &s, &err);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT(s != NULL);
+            ASSERT(seen >= 1);
+            ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
+            firc_d2_strategy_free(s);
+            ASSERT_EQ(base_bytes, live_bytes());
+            ASSERT_EQ(base_count, live_count());
+            reached_success = true;
+            break;
+        }
+        ASSERT(s == NULL);
+        ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
+        ASSERT(seen > at);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    free(doc);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST ir_encode_decode_fault_injection_is_atomic_and_leak_free(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    char *doc = complex_doc("alloc.ir", 78);
+    ASSERT(doc != NULL);
+    firc_d2_strategy_t *s = NULL;
+    firc_strategy_error_t serr;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &serr));
+    free(doc);
+    ASSERT(s != NULL);
+
+    uint8_t *gold = NULL;
+    size_t gold_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(s->ir, &gold, &gold_len));
+    ASSERT(gold != NULL && gold_len > FIRC_D2_IR_HEADER_LEN);
+
+    size_t enc_base_bytes = live_bytes();
+    size_t enc_base_count = live_count();
+    bool enc_done = false;
+    for (long at = 0; at < 10000; at++) {
+        uint8_t *out = (uint8_t *)(uintptr_t)1;
+        size_t out_len = 999;
+        arm_from(at);
+        firc_err_t r = firc_d2_ir_encode(s->ir, &out, &out_len);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT(out != NULL);
+            ASSERT_EQ(gold_len, out_len);
+            ASSERT_EQ(0, memcmp(gold, out, gold_len));
+            ASSERT(seen >= 1);
+            free(out);
+            ASSERT_EQ(enc_base_bytes, live_bytes());
+            ASSERT_EQ(enc_base_count, live_count());
+            enc_done = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(out == NULL);
+        ASSERT_EQ(0u, out_len);
+        ASSERT(seen > at);
+        ASSERT_EQ(enc_base_bytes, live_bytes());
+        ASSERT_EQ(enc_base_count, live_count());
+    }
+    ASSERT(enc_done);
+    firc_d2_strategy_free(s);
+
+    size_t dec_base_bytes = live_bytes();
+    size_t dec_base_count = live_count();
+    bool dec_done = false;
+    for (long at = 0; at < 10000; at++) {
+        firc_d2_ir_t *dec = (firc_d2_ir_t *)(uintptr_t)1;
+        char why[128] = "";
+        arm_from(at);
+        firc_err_t r = firc_d2_ir_decode(gold, gold_len, &dec, why, sizeof why);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT(dec != NULL);
+            uint8_t *re = NULL;
+            size_t relen = 0;
+            ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(dec, &re, &relen));
+            ASSERT_EQ(gold_len, relen);
+            ASSERT_EQ(0, memcmp(gold, re, gold_len));
+            free(re);
+            firc_d2_ir_free(dec);
+            ASSERT_EQ(dec_base_bytes, live_bytes());
+            ASSERT_EQ(dec_base_count, live_count());
+            dec_done = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(dec == NULL);
+        ASSERT(seen > at);
+        ASSERT_EQ(dec_base_bytes, live_bytes());
+        ASSERT_EQ(dec_base_count, live_count());
+    }
+    ASSERT(dec_done);
+    free(gold);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST catalog_builtin_d1_fault_injection_rolls_back(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    char *doc = minimal_doc("base", 1);
+    ASSERT(doc != NULL);
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "base", &err));
+    free(doc);
+    ASSERT(cat != NULL);
+    ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
+    const firc_strategy_entry_t *base_entry = firc_strategy_catalog_at(cat, 0);
+    ASSERT(base_entry != NULL);
+    char base_id[FIRC_STRATEGY_ID_BUF];
+    memcpy(base_id, base_entry->id, sizeof base_id);
+    size_t base_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t base_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 100000; at++) {
+        firc_strategy_error_t ferr;
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_add_builtin_d1(cat, &ferr);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+            ASSERT_EQ(base_entry, firc_strategy_catalog_find(cat, base_id));
+            ASSERT(firc_strategy_catalog_resident_bytes(cat) > base_resident);
+            ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+            ASSERT(seen >= 1);
+            reached_success = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(seen > at);
+        ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(base_entry, firc_strategy_catalog_at(cat, 0));
+        ASSERT_EQ(base_entry, firc_strategy_catalog_find(cat, base_id));
+        ASSERT_STR_EQ("base", base_entry->name);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST catalog_add_d2_fault_injection_rolls_back(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    char *doc = minimal_doc("newd2", 2);
+    ASSERT(doc != NULL);
+    firc_d2_strategy_t *s = NULL;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &err));
+    free(doc);
+    ASSERT(s != NULL);
+    size_t base_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t base_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 10000; at++) {
+        firc_strategy_error_t ferr;
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_add_d2(cat, s, "newd2", &ferr);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+            ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) > base_d2_resident);
+            ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) >=
+                   firc_d2_strategy_resident_bytes(s));
+            ASSERT(firc_strategy_catalog_resident_bytes(cat) > base_resident);
+            ASSERT(seen >= 1);
+            reached_success = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(seen > at);
+        ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    /* On success the catalog owns s. */
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST catalog_add_d2_json_fault_injection_rolls_back(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    char *base_doc = minimal_doc("basejson", 1);
+    char *doc = complex_doc("sweepjson", 79);
+    ASSERT(base_doc != NULL && doc != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, base_doc, strlen(base_doc), "base",
+                                                         &err));
+    free(base_doc);
+    ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
+    const firc_strategy_entry_t *base_entry = firc_strategy_catalog_at(cat, 0);
+    ASSERT(base_entry != NULL);
+    char base_id[FIRC_STRATEGY_ID_BUF];
+    memcpy(base_id, base_entry->id, sizeof base_id);
+    size_t base_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t base_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 10000; at++) {
+        firc_strategy_error_t ferr;
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "sweep", &ferr);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT_EQ(2u, firc_strategy_catalog_count(cat));
+            ASSERT_EQ(base_entry, firc_strategy_catalog_find(cat, base_id));
+            ASSERT(firc_strategy_catalog_resident_bytes(cat) > base_resident);
+            ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) > base_d2_resident);
+            ASSERT(seen >= 1);
+            reached_success = true;
+            break;
+        }
+        ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
+        ASSERT(seen > at);
+        ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(base_entry, firc_strategy_catalog_at(cat, 0));
+        ASSERT_EQ(base_entry, firc_strategy_catalog_find(cat, base_id));
+        ASSERT_STR_EQ("basejson", base_entry->name);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    free(doc);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST snapshot_encode_fault_injection_is_atomic_and_leak_free(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    char *doc = complex_doc("snapenc", 80);
+    ASSERT(doc != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "enc", &err));
+    free(doc);
+    ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 100000; at++) {
+        uint8_t *out = (uint8_t *)(uintptr_t)1;
+        size_t out_len = 999;
+        char why[128] = "";
+        arm_from(at);
+        firc_err_t r = firc_strategy_snapshot_encode(cat, &out, &out_len, why, sizeof why);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT(out != NULL);
+            ASSERT(out_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
+            ASSERT(out_len <= FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
+            ASSERT(seen >= 1);
+            free(out);
+            ASSERT_EQ(base_bytes, live_bytes());
+            ASSERT_EQ(base_count, live_count());
+            reached_success = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(out == NULL);
+        ASSERT_EQ(0u, out_len);
+        ASSERT(seen > at);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST snapshot_decode_fault_injection_is_atomic_and_leak_free(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    char *doc = complex_doc("snapdec", 81);
+    ASSERT(doc != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "dec", &err));
+    free(doc);
+    uint8_t *snap = NULL;
+    size_t snap_len = 0;
+    char why[128] = "";
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
+    firc_strategy_catalog_free(cat);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    bool reached_success = false;
+    for (long at = 0; at < 100000; at++) {
+        firc_snapshot_t out;
+        memset(&out, 0x5a, sizeof out);
+        char dwhy[128] = "";
+        arm_from(at);
+        firc_err_t r = firc_strategy_snapshot_decode(snap, snap_len, &out, dwhy, sizeof dwhy);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT_EQ(1u, (unsigned)out.abi_version);
+            ASSERT_EQ(72u, out.count);
+            ASSERT(out.entries != NULL);
+            ASSERT(firc_snapshot_d2_resident_bytes(&out) > 0);
+            ASSERT(firc_snapshot_d2_resident_bytes(&out) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+            ASSERT(firc_snapshot_resident_bytes(&out) > 0);
+            firc_snapshot_free(&out);
+            ASSERT_EQ(base_bytes, live_bytes());
+            ASSERT_EQ(base_count, live_count());
+            ASSERT(seen >= 1);
+            reached_success = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT_EQ(0u, (unsigned)out.abi_version);
+        ASSERT_EQ(0u, out.count);
+        ASSERT(out.entries == NULL);
+        ASSERT(seen > at);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    free(snap);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+/* ---- resident accounting, limits and measurements ----------------------- */
+
+TEST compact_ir_resident_measurements_1_16_32_minimal(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    const int counts[] = {1, 16, 32};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        int n = counts[ci];
+        char *docs[32];
+        memset(docs, 0, sizeof docs);
+        for (int i = 0; i < n; i++) {
+            char name[32];
+            snprintf(name, sizeof name, "min%d_%d", n, i);
+            docs[i] = minimal_doc(name, i + 1);
+            ASSERT(docs[i] != NULL);
+        }
+        firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+        ASSERT(cat != NULL);
+        size_t base = live_bytes();
+        reset_peak();
+        firc_strategy_error_t err;
+        for (int i = 0; i < n; i++) {
+            firc_err_t r = firc_strategy_catalog_add_d2_json(cat, docs[i], strlen(docs[i]), "min",
+                                                             &err);
+            free(docs[i]);
+            docs[i] = NULL;
+            ASSERT_EQ(FIRC_OK, r);
+        }
+        size_t peak_load = peak_bytes() - base;
+        ASSERT(peak_load > 0);
+        ASSERT_EQ((size_t)n, firc_strategy_catalog_count(cat));
+        size_t resident = firc_strategy_catalog_d2_resident_bytes(cat);
+        ASSERT(resident > 0);
+        ASSERT(resident <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+        ASSERT_EQ(resident, firc_strategy_catalog_resident_bytes(cat));
+        for (size_t i = 0; i < (size_t)n; i++) {
+            const firc_strategy_entry_t *e = firc_strategy_catalog_at(cat, i);
+            ASSERT(e != NULL && e->source == FIRC_SOURCE_EXTERNAL_D2);
+            const firc_d2_strategy_t *s = e->handle;
+            ASSERT(s != NULL);
+            size_t single = firc_d2_strategy_resident_bytes(s);
+            ASSERT(firc_d2_ir_resident_bytes(s->ir) < 1024u);
+            ASSERT(single < 1024u);
+            ASSERT(single <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+            ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
+        }
+        base = live_bytes();
+        reset_peak();
+        uint8_t *snap = NULL;
+        size_t snap_len = 0;
+        char why[128] = "";
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+        size_t peak_encode = peak_bytes() - base;
+        ASSERT(peak_encode > 0);
+        ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
+        ASSERT(snap_len <= FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
+        base = live_bytes();
+        reset_peak();
+        firc_snapshot_t dec;
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+        size_t peak_decode = peak_bytes() - base;
+        ASSERT(peak_decode > 0);
+        ASSERT_EQ((size_t)n, dec.count);
+        ASSERT(firc_snapshot_d2_resident_bytes(&dec) > 0);
+        ASSERT(firc_snapshot_d2_resident_bytes(&dec) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+        firc_snapshot_free(&dec);
+        free(snap);
+        firc_strategy_catalog_free(cat);
+        ASSERT_EQ(outer_bytes, live_bytes());
+        ASSERT_EQ(outer_count, live_count());
+    }
+    PASS();
+}
+
+TEST boundary_max_metadata_resident_measurements_1_16_32(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    const int counts[] = {1, 16, 32};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        int n = counts[ci];
+        firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+        ASSERT(cat != NULL);
+        size_t base = live_bytes();
+        reset_peak();
+        firc_strategy_error_t err;
+        for (int i = 0; i < n; i++) {
+            char *d = boundary_doc(i + 1);
+            ASSERT(d != NULL);
+            firc_err_t r = firc_strategy_catalog_add_d2_json(cat, d, strlen(d), "boundary", &err);
+            free(d);
+            ASSERT_EQ(FIRC_OK, r);
+        }
+        size_t peak_load = peak_bytes() - base;
+        ASSERT(peak_load > 0);
+        ASSERT_EQ((size_t)n, firc_strategy_catalog_count(cat));
+        size_t resident = firc_strategy_catalog_d2_resident_bytes(cat);
+        ASSERT(resident > 0);
+        ASSERT(resident <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+        if (n == 32) { ASSERT(resident > 480000u); }
+        const firc_strategy_entry_t *e = firc_strategy_catalog_at(cat, 0);
+        ASSERT(e != NULL);
+        const firc_d2_strategy_t *s = e->handle;
+        ASSERT(s != NULL);
+        ASSERT(firc_d2_strategy_resident_bytes(s) >= 11983u);
+        ASSERT(firc_d2_strategy_resident_bytes(s) <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+        ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
+        base = live_bytes();
+        reset_peak();
+        uint8_t *snap = NULL;
+        size_t snap_len = 0;
+        char why[128] = "";
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+        size_t peak_encode = peak_bytes() - base;
+        ASSERT(peak_encode > 0);
+        ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
+        ASSERT(snap_len <= FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
+        base = live_bytes();
+        reset_peak();
+        firc_snapshot_t dec;
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+        size_t peak_decode = peak_bytes() - base;
+        ASSERT(peak_decode > 0);
+        ASSERT_EQ((size_t)n, dec.count);
+        size_t dec_resident = firc_snapshot_d2_resident_bytes(&dec);
+        ASSERT(dec_resident > 0);
+        ASSERT(dec_resident <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+        if (n == 32) { ASSERT(dec_resident > 400000u); }
+        firc_snapshot_free(&dec);
+        free(snap);
+        firc_strategy_catalog_free(cat);
+        ASSERT_EQ(outer_bytes, live_bytes());
+        ASSERT_EQ(outer_count, live_count());
+    }
+    PASS();
+}
+
+TEST boundary_maxdoc_resident_limits_and_over_limit_atomicity(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+
+    /* Single maximal-asset document fits <= 64 KiB resident and survives the
+     * snapshot roundtrip including its 60,000 raw asset bytes. */
+    firc_strategy_catalog_t *one = firc_strategy_catalog_new();
+    ASSERT(one != NULL);
+    char *doc = maxdoc("maxsingle", 1);
+    ASSERT(doc != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(one, doc, strlen(doc), "max", &err));
+    free(doc);
+    ASSERT_EQ(1u, firc_strategy_catalog_count(one));
+    const firc_strategy_entry_t *e0 = firc_strategy_catalog_at(one, 0);
+    ASSERT(e0 != NULL);
+    const firc_d2_strategy_t *s0 = e0->handle;
+    size_t single_resident = firc_d2_strategy_resident_bytes(s0);
+    ASSERT(single_resident >= 60000u);
+    ASSERT(single_resident <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+    ASSERT(firc_d2_ir_resident_bytes(s0->ir) <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+    uint8_t *snap = NULL;
+    size_t snap_len = 0;
+    char why[128] = "";
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(one, &snap, &snap_len, why, sizeof why));
+    firc_snapshot_t dec;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+    ASSERT_EQ(1u, dec.count);
+    ASSERT(dec.entries != NULL);
+    ASSERT(dec.entries[0].source == FIRC_SOURCE_EXTERNAL_D2);
+    ASSERT(dec.entries[0].ir != NULL);
+    ASSERT_EQ(60000u, (unsigned)dec.entries[0].ir->asset_data_len);
+    const uint8_t *asset_bytes = firc_d2_ir_asset_data(dec.entries[0].ir);
+    ASSERT(asset_bytes != NULL);
+    for (size_t i = 0; i < 60000u; i++) {
+        ASSERT_EQ(0u, (unsigned)asset_bytes[i]);
+    }
+    ASSERT(firc_snapshot_d2_resident_bytes(&dec) <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+    firc_snapshot_free(&dec);
+    free(snap);
+    firc_strategy_catalog_free(one);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+
+    /* A set of maximal-asset documents hits the 512 KiB set limit before 16
+     * strategies; the rejected addition leaves the catalog unchanged. */
+    firc_strategy_catalog_t *set = firc_strategy_catalog_new();
+    ASSERT(set != NULL);
+    bool rejected = false;
+    for (int i = 0; i < 16; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "maxset%d", i);
+        size_t clean_live = live_bytes();
+        size_t before_count = firc_strategy_catalog_count(set);
+        size_t before_resident = firc_strategy_catalog_d2_resident_bytes(set);
+        char *d = maxdoc(name, i + 1);
+        ASSERT(d != NULL);
+        firc_strategy_error_t ferr;
+        firc_err_t r = firc_strategy_catalog_add_d2_json(set, d, strlen(d), "max", &ferr);
+        free(d);
+        if (r != FIRC_OK) {
+            ASSERT_EQ(FIRC_ERR_LIMIT, r);
+            ASSERT_EQ(before_count, firc_strategy_catalog_count(set));
+            ASSERT_EQ(before_resident, firc_strategy_catalog_d2_resident_bytes(set));
+            ASSERT_EQ(clean_live, live_bytes());
+            rejected = true;
+            break;
+        }
+        ASSERT_EQ(before_count + 1u, firc_strategy_catalog_count(set));
+        ASSERT(firc_strategy_catalog_d2_resident_bytes(set) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+    }
+    ASSERT(rejected);
+    size_t loaded = firc_strategy_catalog_count(set);
+    ASSERT(loaded >= 1u && loaded < 16u);
+    ASSERT(firc_strategy_catalog_d2_resident_bytes(set) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(set, &snap, &snap_len, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+    ASSERT_EQ(loaded, dec.count);
+    ASSERT(firc_snapshot_d2_resident_bytes(&dec) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+    firc_snapshot_free(&dec);
+    free(snap);
+    firc_strategy_catalog_free(set);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+
+    /* 32 minimal D2 documents fill the document limit; the 33rd is rejected
+     * atomically with no state/accounting change or leak. */
+    firc_strategy_catalog_t *full = firc_strategy_catalog_new();
+    ASSERT(full != NULL);
+    for (int i = 0; i < 32; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "full%d", i);
+        char *d = minimal_doc(name, i + 1);
+        ASSERT(d != NULL);
+        firc_err_t r = firc_strategy_catalog_add_d2_json(full, d, strlen(d), "full", &err);
+        free(d);
+        ASSERT_EQ(FIRC_OK, r);
+    }
+    ASSERT_EQ(32u, firc_strategy_catalog_count(full));
+    size_t full_resident = firc_strategy_catalog_d2_resident_bytes(full);
+    size_t full_live = live_bytes();
+    char *extra = minimal_doc("full33", 33);
+    ASSERT(extra != NULL);
+    firc_strategy_error_t eerr;
+    ASSERT_EQ(FIRC_ERR_LIMIT,
+              firc_strategy_catalog_add_d2_json(full, extra, strlen(extra), "extra", &eerr));
+    free(extra);
+    ASSERT_EQ(32u, firc_strategy_catalog_count(full));
+    ASSERT_EQ(full_resident, firc_strategy_catalog_d2_resident_bytes(full));
+    ASSERT_EQ(full_live, live_bytes());
+    firc_strategy_catalog_free(full);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST metadata_is_fully_validated_before_every_use(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    ASSERT(firc_strategy_metadata_valid("ok", "", NULL, 0));
+    const char *ok_tags[] = {"a", "b"};
+    ASSERT(firc_strategy_metadata_valid("ok", "desc", (char *const *)ok_tags, 2));
+    ASSERT(!firc_strategy_metadata_valid(NULL, "", NULL, 0));
+    ASSERT(!firc_strategy_metadata_valid("", "", NULL, 0));
+    ASSERT(!firc_strategy_metadata_valid("bad\x01", "", NULL, 0));
+    ASSERT(!firc_strategy_metadata_valid("ok", NULL, NULL, 0));
+    ASSERT(!firc_strategy_metadata_valid("ok", "", NULL, 1));
+    const char *bad_tags[] = {"a", "a"};
+    ASSERT(!firc_strategy_metadata_valid("ok", "", (char *const *)bad_tags, 2));
+    const char *empty_tag[] = {""};
+    ASSERT(!firc_strategy_metadata_valid("ok", "", (char *const *)empty_tag, 1));
+    const char *null_tag[] = {NULL};
+    ASSERT(!firc_strategy_metadata_valid("ok", "", (char *const *)null_tag, 1));
+    const char *ctrl_tag[] = {"x\x02"};
+    ASSERT(!firc_strategy_metadata_valid("ok", "", (char *const *)ctrl_tag, 1));
+    char long_name[FIRC_STRATEGY_NAME_MAX + 2u];
+    memset(long_name, 'a', sizeof long_name - 1u);
+    long_name[sizeof long_name - 1u] = '\0';
+    ASSERT(!firc_strategy_metadata_valid(long_name, "", NULL, 0));
+    long_name[FIRC_STRATEGY_NAME_MAX] = '\0';
+    ASSERT(firc_strategy_metadata_valid(long_name, "", NULL, 0));
+    char long_desc[FIRC_STRATEGY_DESCRIPTION_MAX + 2u];
+    memset(long_desc, 'd', sizeof long_desc - 1u);
+    long_desc[sizeof long_desc - 1u] = '\0';
+    ASSERT(!firc_strategy_metadata_valid("ok", long_desc, NULL, 0));
+    long_desc[FIRC_STRATEGY_DESCRIPTION_MAX] = '\0';
+    ASSERT(firc_strategy_metadata_valid("ok", long_desc, NULL, 0));
+    const char *many_tags[FIRC_STRATEGY_TAGS_MAX + 1u];
+    for (size_t i = 0; i < FIRC_STRATEGY_TAGS_MAX + 1u; i++) { many_tags[i] = "t"; }
+    ASSERT(!firc_strategy_metadata_valid("ok", "", (char *const *)many_tags,
+                                         FIRC_STRATEGY_TAGS_MAX + 1u));
+
+    /* Direct strategy verification rejects tampered name/description/tags. */
+    char *doc = complex_doc("meta.check", 82);
+    ASSERT(doc != NULL);
+    firc_d2_strategy_t *s = NULL;
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &err));
+    free(doc);
+    char why[128] = "";
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, why, sizeof why));
+    s->name[0] = '\x01';
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(s, why, sizeof why));
+    s->name[0] = 'm';
+    s->description[0] = '\x1f';
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(s, why, sizeof why));
+    s->description[0] = 'c';
+    s->tags[0][0] = '\x03';
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(s, why, sizeof why));
+    s->tags[0][0] = 'a';
+    s->n_tags = FIRC_STRATEGY_TAGS_MAX + 1u;
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(s, why, sizeof why));
+    s->n_tags = 2;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, why, sizeof why));
+    firc_d2_strategy_free(s);
+
+    /* Snapshot encode validates catalog entry and handle metadata before use. */
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    char *d2 = complex_doc("catmeta", 83);
+    ASSERT(d2 != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, d2, strlen(d2), "meta", &err));
+    free(d2);
+    const firc_strategy_entry_t *ce = firc_strategy_catalog_at(cat, 0);
+    ASSERT(ce != NULL);
+    firc_strategy_entry_t *me = (firc_strategy_entry_t *)(uintptr_t)ce;
+    uint8_t *snap = NULL;
+    size_t snap_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    free(snap);
+    snap = NULL;
+    char saved = me->name[0];
+    me->name[0] = '\x01';
+    snap = (uint8_t *)(uintptr_t)1;
+    snap_len = 999;
+    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why) != FIRC_OK);
+    ASSERT(snap == NULL);
+    ASSERT_EQ(0u, snap_len);
+    me->name[0] = saved;
+    const firc_d2_strategy_t *cs = ce->handle;
+    ASSERT(cs != NULL);
+    firc_d2_strategy_t *ms = (firc_d2_strategy_t *)(uintptr_t)cs;
+    char **orig_tags = ms->tags;
+    size_t orig_n_tags = ms->n_tags;
+    ASSERT(orig_n_tags == 2u);
+    ms->tags = NULL;
+    ms->n_tags = 1u;
+    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why) != FIRC_OK);
+    ASSERT(snap == NULL);
+    ASSERT_EQ(0u, snap_len);
+    ms->tags = orig_tags;
+    ms->n_tags = orig_n_tags;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    free(snap);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+GREATEST_MAIN_DEFS();
+
+int main(int argc, char **argv) {
+    GREATEST_MAIN_BEGIN();
+    RUN_TEST(compile_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(ir_encode_decode_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(catalog_builtin_d1_fault_injection_rolls_back);
+    RUN_TEST(catalog_add_d2_fault_injection_rolls_back);
+    RUN_TEST(catalog_add_d2_json_fault_injection_rolls_back);
+    RUN_TEST(snapshot_encode_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(snapshot_decode_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(compact_ir_resident_measurements_1_16_32_minimal);
+    RUN_TEST(boundary_max_metadata_resident_measurements_1_16_32);
+    RUN_TEST(boundary_maxdoc_resident_limits_and_over_limit_atomicity);
+    RUN_TEST(metadata_is_fully_validated_before_every_use);
+    GREATEST_MAIN_END();
+}
