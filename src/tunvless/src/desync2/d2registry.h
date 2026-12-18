@@ -32,9 +32,17 @@
  * Snapshot FD transport: one inherited read-only FD is read once into a
  * bounded 2 MiB + 1 byte transient buffer, the FD is closed on every outcome,
  * the buffer is freed immediately after decode, and no filename/second
- * transport is accepted.  granted_reserve == 0 means no supervisor reservation
- * was supplied; otherwise estimate.resident_bytes must be <= granted_reserve.
+ * transport is accepted.  granted_reserve contract:
+ *   - D2_REGISTRY_GRANT_NONE is the only sentinel meaning "no supervisor
+ *     reservation supplied" (self-check of estimate/limits only).
+ *   - Any other value, including 0, is an actual grant and must satisfy
+ *     estimate.resident_bytes <= granted_reserve (and actual <= granted);
+ *     short/zero grants fail with SET_LIMIT, field "reserve" (the supervisor
+ *     grant_insufficient semantics).  Numeric 0 is NOT "no grant".
+ *   - Supervisor/manual launch always passes the exact positive estimate.
  */
+
+#define D2_REGISTRY_GRANT_NONE ((size_t)SIZE_MAX)
 
 typedef struct d2_entry_view {
     const firc_snapshot_entry_t *entry;
@@ -57,6 +65,7 @@ typedef struct d2_registry {
  * every outcome (including argument/read/estimate/decode failures).  Optional
  * id_required, when non-NULL, must identify a valid D2 entry or load fails
  * atomically.  On failure reg is zeroed and any partial allocations are freed.
+ * granted_reserve follows the D2_REGISTRY_GRANT_NONE contract above.
  */
 firc_err_t d2_registry_load_fd(int fd, size_t granted_reserve, const char *id_required,
                                d2_registry_t *reg, firc_strategy_error_t *err);
@@ -73,7 +82,8 @@ firc_err_t d2_registry_load_fd_ops(int fd, size_t granted_reserve, const char *i
 /*
  * Loads/validates snapshot bytes already in memory.  Does not own or retain
  * `data`; decoded snapshot copies everything it needs.  On failure reg is
- * zeroed and all partial allocations are freed.
+ * zeroed and all partial allocations are freed.  granted_reserve follows the
+ * D2_REGISTRY_GRANT_NONE contract above.
  */
 firc_err_t d2_registry_load_bytes(const uint8_t *data, size_t len, size_t granted_reserve,
                                   const char *id_required, d2_registry_t *reg,

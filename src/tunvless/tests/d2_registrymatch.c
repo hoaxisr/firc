@@ -229,7 +229,7 @@ static int load_fixture_from_pipe(const uint8_t *data, size_t len, d2_registry_t
         _exit(0);
     }
     close(p[1]);
-    firc_err_t fr = d2_registry_load_fd(p[0], 0, NULL, reg, err);
+    firc_err_t fr = d2_registry_load_fd(p[0], D2_REGISTRY_GRANT_NONE, NULL, reg, err);
     *closed_out = fd_is_closed(p[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -306,7 +306,7 @@ int main(void) {
     d2_registry_t reg;
     memset(&reg, 0xaa, sizeof reg);
     check_ok("load flow bytes",
-             FIRC_OK == d2_registry_load_bytes(flow, flow_len, 0, NULL, &reg, &err));
+             FIRC_OK == d2_registry_load_bytes(flow, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg, &err));
     check_ok("bytes count", d2_registry_count(&reg) == 72u);
     check_ok("bytes accounting equality",
              d2_registry_accounted_bytes(&reg) == flow_est.resident_bytes);
@@ -475,12 +475,12 @@ int main(void) {
     /* Load bytes with manual id_required and grants. */
     d2_registry_t reg_req;
     check_ok("load bytes with valid id_required",
-             FIRC_OK == d2_registry_load_bytes(flow, flow_len, 0, d2_id, &reg_req, &err));
+             FIRC_OK == d2_registry_load_bytes(flow, flow_len, D2_REGISTRY_GRANT_NONE, d2_id, &reg_req, &err));
     check_ok("id_required count", d2_registry_count(&reg_req) == 72u);
     d2_registry_free(&reg_req);
     check_ok("load bytes with missing id fails",
              FIRC_OK != d2_registry_load_bytes(
-                             flow, flow_len, 0,
+                             flow, flow_len, D2_REGISTRY_GRANT_NONE,
                              "d2:0000000000000000000000000000000000000000000000000000000000000000",
                              &reg_req, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER &&
@@ -492,7 +492,31 @@ int main(void) {
     check_ok("short grant rejected",
              FIRC_OK != d2_registry_load_bytes(flow, flow_len, flow_reserve - 1u, NULL, &reg_req,
                                                &err) &&
-                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT && err.field[0] != '\0' &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 strcmp(err.field, "reserve") == 0 && err.why[0] != '\0' &&
+                 d2_registry_count(&reg_req) == 0u);
+    d2_registry_free(&reg_req);
+    memset(&reg_req, 0xaa, sizeof reg_req);
+    check_ok("zero grant bytes rejected",
+             FIRC_OK != d2_registry_load_bytes(flow, flow_len, 0, NULL, &reg_req, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 strcmp(err.field, "reserve") == 0 && err.why[0] != '\0');
+    check_ok("zero grant bytes registry zeroed",
+             d2_registry_count(&reg_req) == 0u &&
+                 d2_registry_snapshot(&reg_req) != NULL &&
+                 d2_registry_snapshot(&reg_req)->entries == NULL &&
+                 d2_registry_accounted_bytes(&reg_req) == 0u &&
+                 d2_registry_d2_accounted_bytes(&reg_req) == 0u);
+    d2_registry_free(&reg_req);
+    check_ok("no reservation sentinel accepted",
+             FIRC_OK == d2_registry_load_bytes(flow, flow_len, D2_REGISTRY_GRANT_NONE, NULL,
+                                               &reg_req, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_NONE && d2_registry_count(&reg_req) == 72u);
+    d2_registry_free(&reg_req);
+    check_ok("sentinel still rejects truncated snapshot",
+             FIRC_OK != d2_registry_load_bytes(flow, flow_len - 1u, D2_REGISTRY_GRANT_NONE,
+                                               NULL, &reg_req, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT &&
                  d2_registry_count(&reg_req) == 0u);
     d2_registry_free(&reg_req);
     check_ok("exact grant accepted",
@@ -508,7 +532,9 @@ int main(void) {
     int tfd = temp_file_fd(flow, flow_len);
     check_ok("temp fixture fd created", tfd >= 0);
     d2_registry_t reg_fd;
-    check_ok("load flow temp fd", FIRC_OK == d2_registry_load_fd(tfd, 0, NULL, &reg_fd, &err));
+    check_ok("load flow temp fd",
+             FIRC_OK ==
+                 d2_registry_load_fd(tfd, D2_REGISTRY_GRANT_NONE, NULL, &reg_fd, &err));
     check_ok("temp fd closed after success", fd_is_closed(tfd));
     check_ok("temp fd count", d2_registry_count(&reg_fd) == 72u);
     check_ok("temp fd accounting equality",
@@ -516,6 +542,20 @@ int main(void) {
     const firc_snapshot_entry_t *fd_d2 = d2_registry_find_id(&reg_fd, d2_id);
     check_ok("temp fd D2 id lookup", fd_d2 != NULL && fd_d2->ir != NULL);
     d2_registry_free(&reg_fd);
+
+    int zfd = temp_file_fd(flow, flow_len);
+    check_ok("zero grant fd created", zfd >= 0);
+    d2_registry_t reg_zfd;
+    memset(&reg_zfd, 0xaa, sizeof reg_zfd);
+    check_ok("zero grant fd rejected",
+             FIRC_OK != d2_registry_load_fd(zfd, 0, NULL, &reg_zfd, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 strcmp(err.field, "reserve") == 0 && err.why[0] != '\0' &&
+                 fd_is_closed(zfd));
+    check_ok("zero grant fd registry zeroed",
+             d2_registry_count(&reg_zfd) == 0u && reg_zfd.snap.entries == NULL &&
+                 d2_registry_accounted_bytes(&reg_zfd) == 0u);
+    d2_registry_free(&reg_zfd);
 
 #if defined(__linux__) && defined(SYS_memfd_create)
     /* Linux memfd FD transport (the supervisor's primary export). */
@@ -557,11 +597,11 @@ int main(void) {
              read(off_fd1, skipped, sizeof skipped) == (ssize_t)sizeof skipped);
     d2_registry_t reg_off1, reg_off2;
     check_ok("load offset first fd fails",
-             FIRC_OK != d2_registry_load_fd(off_fd1, 0, NULL, &reg_off1, &err) &&
+             FIRC_OK != d2_registry_load_fd(off_fd1, D2_REGISTRY_GRANT_NONE, NULL, &reg_off1, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
     check_ok("offset first fd closed", fd_is_closed(off_fd1));
     check_ok("load second fd succeeds",
-             FIRC_OK == d2_registry_load_fd(off_fd2, 0, NULL, &reg_off2, &err));
+             FIRC_OK == d2_registry_load_fd(off_fd2, D2_REGISTRY_GRANT_NONE, NULL, &reg_off2, &err));
     check_ok("offset second fd closed", fd_is_closed(off_fd2));
     check_ok("offset second count", d2_registry_count(&reg_off2) == 72u);
     d2_registry_free(&reg_off2);
@@ -570,7 +610,7 @@ int main(void) {
     /* Raw fixture: D2 requirements include raw bits. */
     d2_registry_t reg_raw;
     check_ok("load raw bytes",
-             FIRC_OK == d2_registry_load_bytes(raw, raw_len, 0, NULL, &reg_raw, &err));
+             FIRC_OK == d2_registry_load_bytes(raw, raw_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_raw, &err));
     const firc_snapshot_entry_t *raw_d2 = NULL;
     for (size_t i = 0; i < d2_registry_count(&reg_raw); i++) {
         const firc_snapshot_entry_t *e = d2_registry_entry(&reg_raw, i);
@@ -618,10 +658,17 @@ int main(void) {
     }
     check_ok("set512 registry has 71 D1 + 32 D2 entries", set_d1 == 71u && set_d2 == 32u);
     d2_registry_free(&reg_set);
-    check_ok("set512 load ungranted sentinel 0",
-             FIRC_OK == d2_registry_load_bytes(set, set_len, 0, NULL, &reg_set, &err) &&
+    check_ok("set512 load no-reservation sentinel accepted",
+             FIRC_OK == d2_registry_load_bytes(set, set_len, D2_REGISTRY_GRANT_NONE, NULL,
+                                               &reg_set, &err) &&
                  d2_registry_count(&reg_set) == 103u &&
                  d2_registry_accounted_bytes(&reg_set) == set_est.resident_bytes);
+    d2_registry_free(&reg_set);
+    check_ok("set512 zero grant rejected",
+             FIRC_OK != d2_registry_load_bytes(set, set_len, 0, NULL, &reg_set, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 strcmp(err.field, "reserve") == 0 &&
+                 d2_registry_count(&reg_set) == 0u);
     d2_registry_free(&reg_set);
     check_ok("set512 grant below 512KiB rejected",
              FIRC_OK != d2_registry_load_bytes(set, set_len,
@@ -647,7 +694,7 @@ int main(void) {
     /* Failure paths from bytes: empty/truncated/trailing/bad magic/hash/limit. */
     uint8_t byte = 0;
     check_ok("empty bytes rejected",
-             FIRC_OK != d2_registry_load_bytes(&byte, 0, 0, NULL, &reg_req, &err) &&
+             FIRC_OK != d2_registry_load_bytes(&byte, 0, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT &&
                  d2_registry_count(&reg_req) == 0u);
     d2_registry_free(&reg_req);
@@ -656,28 +703,28 @@ int main(void) {
     if (mut != NULL) {
         memcpy(mut, flow, flow_len);
         check_ok("truncated header rejected",
-                 FIRC_OK != d2_registry_load_bytes(mut, 20, 0, NULL, &reg_req, &err) &&
+                 FIRC_OK != d2_registry_load_bytes(mut, 20, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
         check_ok("truncated body rejected",
-                 FIRC_OK != d2_registry_load_bytes(mut, flow_len - 1u, 0, NULL, &reg_req, &err) &&
+                 FIRC_OK != d2_registry_load_bytes(mut, flow_len - 1u, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
         mut[flow_len] = 0x42;
         check_ok("trailing extra byte rejected",
-                 FIRC_OK != d2_registry_load_bytes(mut, flow_len + 1u, 0, NULL, &reg_req, &err) &&
+                 FIRC_OK != d2_registry_load_bytes(mut, flow_len + 1u, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
         memcpy(mut, flow, flow_len);
         mut[0] = (uint8_t)'X';
         check_ok("bad magic rejected",
-                 FIRC_OK != d2_registry_load_bytes(mut, flow_len, 0, NULL, &reg_req, &err) &&
+                 FIRC_OK != d2_registry_load_bytes(mut, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
         memcpy(mut, flow, flow_len);
         mut[24] ^= 0x01u;
         check_ok("hash mismatch rejected",
-                 FIRC_OK != d2_registry_load_bytes(mut, flow_len, 0, NULL, &reg_req, &err) &&
+                 FIRC_OK != d2_registry_load_bytes(mut, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT);
         memcpy(mut, flow, flow_len);
         write_u32le(mut + 16, 104u);
-        firc_err_t lr = d2_registry_load_bytes(mut, flow_len, 0, NULL, &reg_req, &err);
+        firc_err_t lr = d2_registry_load_bytes(mut, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err);
         check_ok("entry count limit rejected",
                  lr == FIRC_ERR_LIMIT && err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
                      d2_registry_count(&reg_req) == 0u);
@@ -685,10 +732,10 @@ int main(void) {
     }
     free(mut);
     check_ok("null bytes rejected",
-             FIRC_OK != d2_registry_load_bytes(NULL, flow_len, 0, NULL, &reg_req, &err) &&
+             FIRC_OK != d2_registry_load_bytes(NULL, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_req, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER);
     check_ok("null registry rejected",
-             FIRC_OK != d2_registry_load_bytes(flow, flow_len, 0, NULL, NULL, &err) &&
+             FIRC_OK != d2_registry_load_bytes(flow, flow_len, D2_REGISTRY_GRANT_NONE, NULL, NULL, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER);
 
     /* FD failure paths: empty temp file, bad temp file, all closed. */
@@ -696,30 +743,31 @@ int main(void) {
     check_ok("empty temp fd", efd >= 0);
     d2_registry_t reg_err;
     check_ok("empty fd rejected",
-             FIRC_OK != d2_registry_load_fd(efd, 0, NULL, &reg_err, &err) &&
+             FIRC_OK != d2_registry_load_fd(efd, D2_REGISTRY_GRANT_NONE, NULL, &reg_err, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT && fd_is_closed(efd));
     uint8_t bad_data[64];
     memset(bad_data, 0, sizeof bad_data);
     int bfd = temp_file_fd(bad_data, sizeof bad_data);
     check_ok("bad temp fd", bfd >= 0);
     check_ok("bad fd rejected",
-             FIRC_OK != d2_registry_load_fd(bfd, 0, NULL, &reg_err, &err) &&
+             FIRC_OK != d2_registry_load_fd(bfd, D2_REGISTRY_GRANT_NONE, NULL, &reg_err, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT && fd_is_closed(bfd));
     check_ok("negative fd rejected",
-             FIRC_OK != d2_registry_load_fd(-1, 0, NULL, &reg_err, &err) &&
+             FIRC_OK != d2_registry_load_fd(-1, D2_REGISTRY_GRANT_NONE, NULL, &reg_err, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER);
     int sgfd = temp_file_fd(flow, flow_len);
     check_ok("short grant fd created", sgfd >= 0);
     check_ok("short grant fd rejected",
              FIRC_OK != d2_registry_load_fd(sgfd, flow_reserve - 1u, NULL, &reg_err, &err) &&
-                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT && fd_is_closed(sgfd));
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 strcmp(err.field, "reserve") == 0 && fd_is_closed(sgfd));
 
     /* Injectable ops: EINTR, short reads, read error, over-limit, close exactly once. */
     fake_init(flow, flow_len);
     g_fake_slot.max_chunk = 7u;
     g_fake_slot.eintr_left = 2u;
     check_ok("fake fd EINTR/short reads",
-             FIRC_OK == d2_registry_load_fd_ops(42, 0, NULL, &g_fake_ops, &reg_err, &err));
+             FIRC_OK == d2_registry_load_fd_ops(42, D2_REGISTRY_GRANT_NONE, NULL, &g_fake_ops, &reg_err, &err));
     check_ok("fake EINTR/short close count",
              g_fake->close_calls == 1 && d2_registry_count(&reg_err) == 72u);
     d2_registry_free(&reg_err);
@@ -727,13 +775,13 @@ int main(void) {
     fake_init(flow, flow_len);
     g_fake_slot.fail_errno = EIO;
     check_ok("fake read error",
-             FIRC_OK != d2_registry_load_fd_ops(42, 0, NULL, &g_fake_ops, &reg_err, &err) &&
+             FIRC_OK != d2_registry_load_fd_ops(42, D2_REGISTRY_GRANT_NONE, NULL, &g_fake_ops, &reg_err, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER && g_fake->close_calls == 1 &&
                  d2_registry_count(&reg_err) == 0u);
 
     fake_init(bad_data, sizeof bad_data);
     check_ok("fake decode error",
-             FIRC_OK != d2_registry_load_fd_ops(42, 0, NULL, &g_fake_ops, &reg_err, &err) &&
+             FIRC_OK != d2_registry_load_fd_ops(42, D2_REGISTRY_GRANT_NONE, NULL, &g_fake_ops, &reg_err, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT && g_fake->close_calls == 1);
 
     /* Over 2 MiB transport limit: 2 MiB + 1 zero bytes read until cap -> SET_LIMIT. */
@@ -743,7 +791,7 @@ int main(void) {
     if (over != NULL) {
         fake_init(over, over_len);
         check_ok("over 2MiB fd rejected",
-                 FIRC_OK != d2_registry_load_fd_ops(42, 0, NULL, &g_fake_ops, &reg_err, &err) &&
+                 FIRC_OK != d2_registry_load_fd_ops(42, D2_REGISTRY_GRANT_NONE, NULL, &g_fake_ops, &reg_err, &err) &&
                      err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT && g_fake->close_calls == 1 &&
                      g_fake->pos <= FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u);
     }
@@ -752,7 +800,7 @@ int main(void) {
     /* reg == NULL still closes a valid inherited FD (fake ops). */
     fake_init(flow, flow_len);
     check_ok("null registry fd rejected",
-             FIRC_OK != d2_registry_load_fd_ops(42, 393, NULL, &g_fake_ops, NULL, &err) &&
+             FIRC_OK != d2_registry_load_fd_ops(42, D2_REGISTRY_GRANT_NONE, NULL, &g_fake_ops, NULL, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_OTHER && g_fake->close_calls == 1);
 
     /* No retained copy of the input buffer: free/mutate input after load, then use registry. */
@@ -762,7 +810,7 @@ int main(void) {
         memcpy(copy, flow, flow_len);
         d2_registry_t reg_copy;
         check_ok("load copy bytes",
-                 FIRC_OK == d2_registry_load_bytes(copy, flow_len, 0, NULL, &reg_copy, &err));
+                 FIRC_OK == d2_registry_load_bytes(copy, flow_len, D2_REGISTRY_GRANT_NONE, NULL, &reg_copy, &err));
         const firc_snapshot_entry_t *orig_d2 = NULL;
         for (size_t i = 0; i < d2_registry_count(&reg_copy); i++) {
             const firc_snapshot_entry_t *e = d2_registry_entry(&reg_copy, i);

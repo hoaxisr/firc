@@ -246,7 +246,9 @@ static bool load_fixture_ir(const char *name, d2_registry_t *reg, d2_entry_view_
     bool ok = fread(data, 1u, (size_t)sz, f) == (size_t)sz;
     fclose(f);
     firc_strategy_error_t err;
-    bool loaded = ok && d2_registry_load_bytes(data, (size_t)sz, 0, NULL, reg, &err) == FIRC_OK;
+    bool loaded = ok &&
+                  d2_registry_load_bytes(data, (size_t)sz, D2_REGISTRY_GRANT_NONE, NULL, reg,
+                                         &err) == FIRC_OK;
     free(data);
     if (!loaded) { return false; }
     bool found = false;
@@ -1117,6 +1119,70 @@ static void test_cancel_close_and_finish(void) {
     free(ir);
 }
 
+static void test_open_io_requirements(void) {
+    fake_reset();
+    pool_setup();
+    const uint8_t b[] = {FIRC_D2_POS_NUM};
+    const int32_t v[] = {1};
+    firc_d2_ir_t *ir = make_split_ir(FIRC_D2_PAYLOAD_ALL, 0, b, v, 1);
+    check_ok("io req ir", ir != NULL);
+    if (ir == NULL) { return; }
+    d2_attempt_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.fd = FAKE_FD;
+    cfg.pool = &g_pool;
+    cfg.ir = ir;
+    cfg.dport = 443;
+    static const char *const missing_ops[] = {
+        "setsockopt", "shutdown", "recv", "send", "close"
+    };
+    d2_io_ops_t ops;
+    char what[96];
+    for (size_t i = 0; i < sizeof missing_ops / sizeof missing_ops[0]; i++) {
+        ops = g_fake_io;
+        if (strcmp(missing_ops[i], "setsockopt") == 0) {
+            ops.setsockopt = NULL;
+        } else if (strcmp(missing_ops[i], "shutdown") == 0) {
+            ops.shutdown = NULL;
+        } else if (strcmp(missing_ops[i], "recv") == 0) {
+            ops.recv = NULL;
+        } else if (strcmp(missing_ops[i], "send") == 0) {
+            ops.send = NULL;
+        } else {
+            ops.close = NULL;
+        }
+        cfg.io = &ops;
+        snprintf(what, sizeof what, "open rejects null %s", missing_ops[i]);
+        check(what, D2_ERR_INVAL, d2_attempt_open(&g_att, &cfg));
+        snprintf(what, sizeof what, "rejected null %s no fd touch", missing_ops[i]);
+        check(what, 0,
+              fs.send_calls + fs.recv_calls + fs.close_calls + fs.shutdown_calls +
+                  fs.setsockopt_calls);
+        snprintf(what, sizeof what, "rejected null %s inactive attempt", missing_ops[i]);
+        check(what, 1,
+              d2_attempt_phase(&g_att) == D2_PHASE_OPEN &&
+                  d2_attempt_peek_result(&g_att) == D2_RESULT_NONE &&
+                  d2_attempt_fd(&g_att) == -1);
+    }
+    ops = g_fake_io;
+    cfg.io = &ops;
+    check("open complete custom ops ok", D2_OK, d2_attempt_open(&g_att, &cfg));
+    check("open complete custom ops state", 1,
+          d2_attempt_phase(&g_att) == D2_PHASE_OPEN &&
+              d2_attempt_peek_result(&g_att) == D2_RESULT_NONE &&
+              d2_attempt_fd(&g_att) == FAKE_FD);
+    check("open complete custom ops no fd touch", 0,
+          fs.send_calls + fs.recv_calls + fs.close_calls + fs.shutdown_calls +
+              fs.setsockopt_calls);
+    cfg.io = &d2_io_sys;
+    check("open production io_sys ok", D2_OK, d2_attempt_open(&g_att, &cfg));
+    check("open production io_sys state", 1,
+          d2_attempt_phase(&g_att) == D2_PHASE_OPEN &&
+              d2_attempt_peek_result(&g_att) == D2_RESULT_NONE &&
+              d2_attempt_fd(&g_att) == FAKE_FD);
+    free(ir);
+}
+
 static void test_no_io_after_relay_and_cleanup(void) {
     /* After clean result, close must not close fd; owned buffer release exactly once. */
     fake_reset();
@@ -1155,6 +1221,7 @@ int main(void) {
     test_after_flight_queue_and_finish();
     test_commit_failures_and_abort_paths();
     test_cancel_close_and_finish();
+    test_open_io_requirements();
     test_no_io_after_relay_and_cleanup();
     return unit_done("d2_enginematch");
 }

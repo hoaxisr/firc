@@ -292,12 +292,15 @@ Files: `src/tunvless/src/desync2/d2flight.[ch]`, `d2engine.[ch]`, `d2pool.[ch]`,
   - Resolved cuts are sorted ascending and deduplicated; arithmetic is checked
     in `int64_t` / guarded against overflow. `POS_MAX = FIRC_D2_MAX_POS = 16`;
     stages must have `pos_count` 1..16.
-- **Zero effective cuts:** an empty resolved cut set yields no effect:
+- **Zero effective cuts:** an empty resolved cut set has no effect:
   - split-only profile → `D2_PLAN_NOT_APPLICABLE` (clean passthrough);
-  - `tlsrec` stage with zero cuts (including in `[tlsrec, split]`) →
-    `D2_PLAN_NOT_APPLICABLE` for the whole plan (documented PR-4-local
-    assumption; see §3.5);
-  - `[tlsrec, split]` where `tlsrec` has cuts but `split` resolves to zero
+  - `tlsrec`-only profile with zero cuts → `D2_PLAN_NOT_APPLICABLE`;
+  - `[tlsrec, split]` where `tlsrec` resolves zero cuts → the `tlsrec`
+    stage is a no-op rewrite and the `split` stage alone applies to the
+    original raw flight (`SPLIT`-only flags, `consumed = rewritten_len =
+    flight_len`, raw TLS anchors, split delay/parts); if `split` resolves
+    zero cuts too the whole plan is `D2_PLAN_NOT_APPLICABLE`;
+  - `[tlsrec, split]` where `tlsrec` has cuts and `split` resolves to zero
     cuts → `split` is ignored (no extra split stage, no split delay, no
     `D2_PLAN_FLAG_SPLIT`); the `tlsrec` plan still applies.
 - **Profile selection:** first profile in document order whose `network` is
@@ -376,9 +379,14 @@ Files: `src/tunvless/src/desync2/d2flight.[ch]`, `d2engine.[ch]`, `d2pool.[ch]`,
   at mapped cuts; each part after the first carries `split->delay_ms` on its
   first step. If split cuts are empty (zero cuts), see §3.2: no split
   stage/flags/delay; `tlsrec` still applies.
-- **Zero-cut `tlsrec`:** a `tlsrec` stage with zero effective cuts returns
-  `D2_PLAN_NOT_APPLICABLE` even when a `split` stage follows. This is a
-  PR-4-local documented assumption requiring shared-vector provenance (§3.5).
+- **Zero-cut `tlsrec`:** a zero-effective-cut `tlsrec` stage is a no-op
+  rewrite: `tlsrec` only returns `D2_PLAN_NOT_APPLICABLE`, while in
+  `[tlsrec, split]` a following `split` stage applies alone to the original
+  raw flight (raw anchors/coordinates, `SPLIT`-only flags,
+  `consumed = rewritten_len = flight_len`, split delay/parts). If both stages
+  have zero effective cuts the whole plan is `D2_PLAN_NOT_APPLICABLE`.
+  Covered by `d2_flightmatch` (`test_plan_zero_cut_tlsrec_split`);
+  shared-vector provenance remains (§3.5).
 - **Plan magic/flags:** successful plan has `D2_FLOW_PLAN_MAGIC` (`"D2PL"`),
   `payload_bit`, `consumed`, `rewritten_len`, `flags`
   (`D2_PLAN_FLAG_TLSREC=0x01`, `D2_PLAN_FLAG_SPLIT=0x02`; split flag only when
@@ -526,7 +534,9 @@ not yet recorded as shared golden vectors with independent provenance:
    contradicts this and must be corrected in a code-doc follow-up (docs-only
    PR-4 leaves code untouched).
 3. **Zero-cut rules** — split-only zero cuts → `NOT_APPLICABLE`; zero-cut
-   `tlsrec` (including in `[tlsrec, split]`) → `NOT_APPLICABLE`; zero-cut
+   `tlsrec` alone → `NOT_APPLICABLE`; zero-cut `tlsrec` in `[tlsrec, split]`
+   is a no-op rewrite so `split` alone applies on the original raw flight
+   (`SPLIT` only), and zero cuts in both stages → `NOT_APPLICABLE`; zero-cut
    `split` after non-zero-cut `tlsrec` → split ignored, `tlsrec` applies with
    no split delay/flag. These need shared vector confirmation.
 4. **Anchors / `midsld` / missing SNI** — exact D1 formula and first-SNI-only

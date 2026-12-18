@@ -424,7 +424,8 @@ int d2_attempt_open(d2_attempt_t *att, const d2_attempt_cfg_t *cfg) {
     if (att == NULL) { return D2_ERR_INVAL; }
     memset(att, 0, sizeof *att);
     if (cfg == NULL || cfg->fd < 0 || cfg->io == NULL || cfg->io->send == NULL ||
-        cfg->io->close == NULL || cfg->pool == NULL || cfg->ir == NULL) {
+        cfg->io->recv == NULL || cfg->io->close == NULL || cfg->io->shutdown == NULL ||
+        cfg->io->setsockopt == NULL || cfg->pool == NULL || cfg->ir == NULL) {
         return D2_ERR_INVAL;
     }
     d2_pool_stats_t ps;

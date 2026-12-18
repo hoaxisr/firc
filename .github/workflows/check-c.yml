@@ -626,7 +626,7 @@ jobs:
                  scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch \
-                 d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch"
+                 d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch"
           run=""
           for t in $tests; do
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac

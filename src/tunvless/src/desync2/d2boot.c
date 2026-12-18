@@ -95,8 +95,9 @@ firc_err_t d2_boot_load(int snapshot_fd, bool reserve_given, size_t granted_rese
                              : "granted reservation exceeds the per-launch registry budget");
     }
 
-    firc_err_t fr = d2_registry_load_fd(snapshot_fd, reserve_given ? granted_reserve : 0u, id,
-                                        &boot->registry, err);
+    firc_err_t fr = d2_registry_load_fd(
+        snapshot_fd, reserve_given ? granted_reserve : D2_REGISTRY_GRANT_NONE, id,
+        &boot->registry, err);
     if (fr != FIRC_OK) {
         memset(boot, 0, sizeof *boot);
         return fr;

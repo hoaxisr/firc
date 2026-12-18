@@ -20,6 +20,12 @@
  *    terminal result is delivered.  The owner supplies absolute monotonic
  *    milliseconds; the engine never sleeps, never calls the clock, never
  *    spawns threads and never touches another fd.
+ *  - d2_attempt_open requires a non-NULL io table providing send, recv,
+ *    close, shutdown and setsockopt (all mandatory); a missing op returns
+ *    D2_ERR_INVAL before any fd/attempt state change.  `shutdown` backs
+ *    finish; `setsockopt` backs the post-commit SO_LINGER{1,0} abortive RST
+ *    close and never degrades to normal close.  read/getsockopt are not used
+ *    by the flow engine.
  *  - open -> collecting -> planning -> ready_to_commit -> committed -> relay.
  *    Pre-commit terminal errors are clean (not_applicable / local_error_clean):
  *    the fd is returned pristine and an owned buffer contains every accepted

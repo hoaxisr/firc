@@ -24,9 +24,13 @@
  *    version major 0x03, non-zero length).  Handshake payload bytes are
  *    reassembled across records; the first handshake byte must be 0x01 and the
  *    3-byte handshake length must be <= D2_FLIGHT_MAX - 4.  Completion occurs
- *    at the end of the TLS record that contains the last ClientHello byte
- *    (any trailing bytes in that record and any later accepted bytes are
- *    suffix bytes sent unchanged after the flight, never transformed).
+ *    at the end of the TLS record that contains the last ClientHello byte;
+ *    the consumed flight covers that whole record (record_end).  Trailing
+ *    payload bytes in the completing record after the ClientHello message are
+ *    part of the consumed TLS flight: tlsrec preserves them after the handshake
+ *    bytes in the last rewritten record (bytes-preserving framing change).
+ *    Only accepted bytes after record_end are suffix bytes sent unchanged
+ *    after the flight, never transformed.
  * 3. TLS anchors follow the proven D0/D1 ClientHello walk (dsyhello.c):
  *      raw_extlen  = raw stream offset of the 2-byte extensions-length field;
  *      raw_host    = raw offset of the first SNI host_name byte;
@@ -46,8 +50,9 @@
  *        matches D1/dsy_cuts semantics; HTTP has no anchors (anchors skipped).
  *      - tlsrec resolves cuts in reassembled ClientHello handshake coordinates
  *        (hs_len bytes, excluding TLS record headers; negative positions are
- *        relative to hs_len, and payload tail bytes after hs_len stay in the
- *        last new record).  Cuts rewrite the TLS record framing:
+ *        relative to hs_len, and the completing record's payload tail bytes
+ *        after hs_len stay in the last new record, included in payload_len).
+ *        Cuts rewrite the TLS record framing:
  *        each new record has content type 0x16 and the major/minor version
  *        bytes of the original first TLS record, with a 2-byte big-endian
  *        payload length; record payloads are the handshake bytes between cuts,
@@ -61,8 +66,13 @@
  *    are skipped; 0, coordinate end and out-of-range cuts are dropped; cuts are
  *    sorted ascending and deduplicated; integer arithmetic is overflow-checked.
  *    A position set yielding zero effective cuts has no effect: not_applicable
- *    for a split-only profile, and no extra split stage for [tlsrec, split]
- *    (tlsrec itself still applies).
+ *    for a split-only profile; a zero-cut tlsrec stage is a no-op rewrite, so
+ *    in [tlsrec, split] the split stage alone applies to the original raw
+ *    flight (raw TLS anchors, split-only flags, consumed=rewritten_len=
+ *    flight_len, split delay/parts), while a tlsrec-only profile returns
+ *    not_applicable and zero cuts in both stages yields not_applicable.  When
+ *    tlsrec has cuts, a zero-cut split after it adds no stage/flag/delay and
+ *    tlsrec still applies.
  * 5. HTTP: plausible method prefixes are the case-sensitive list GET, POST,
  *    HEAD, PUT, DELETE, OPTIONS, PATCH, CONNECT, TRACE followed by a single
  *    space; collection waits for "\r\n\r\n" in the header bytes.  Unknown or

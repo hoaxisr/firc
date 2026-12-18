@@ -172,7 +172,9 @@ static bool load_fixture_view(const char *name, d2_registry_t *reg, d2_entry_vie
     bool ok = fread(data, 1u, (size_t)sz, f) == (size_t)sz;
     fclose(f);
     firc_strategy_error_t err;
-    bool loaded = ok && d2_registry_load_bytes(data, (size_t)sz, 0, NULL, reg, &err) == FIRC_OK;
+    bool loaded = ok &&
+                  d2_registry_load_bytes(data, (size_t)sz, D2_REGISTRY_GRANT_NONE, NULL, reg,
+                                         &err) == FIRC_OK;
     free(data);
     if (!loaded) { return false; }
     bool found = false;
@@ -958,6 +960,74 @@ static void test_plan_tlsrec_split(void) {
     }
 }
 
+static void test_plan_zero_cut_tlsrec_split(void) {
+    d2_flight_collector_t c;
+    d2_flight_view_t v;
+    d2_flight_init(&c, g_colbuf, sizeof g_colbuf);
+    check("zero-cut tlsrec/split hello complete", D2_FLIGHT_COMPLETE_TLS,
+          d2_flight_feed(&c, HELLO_WWW, sizeof HELLO_WWW, 0));
+    check_ok("zero-cut tlsrec/split view", d2_flight_view(&c, &v));
+
+    /* [tlsrec, split] with every tlsrec position dropped/out-of-range: tlsrec
+     * is a no-op rewrite and split alone resolves raw anchors on the original
+     * flight, emitting SPLIT-only flags/delay/parts over unchanged bytes. */
+    d2_tir_reset(&g_spec);
+    d2_test_profile_t *p = d2_tir_add_profile(&g_spec, FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO);
+    d2_test_stage_t *t = d2_tir_add_stage(p, FIRC_D2_OP_TLSREC);
+    d2_tir_add_pos(t, FIRC_D2_POS_NUM, 0);
+    d2_tir_add_pos(t, FIRC_D2_POS_NUM, 100);
+    d2_tir_add_pos(t, FIRC_D2_POS_NUM, -82);
+    d2_tir_add_pos(t, FIRC_D2_POS_SNI, 1000);
+    d2_test_stage_t *s = d2_tir_add_stage(p, FIRC_D2_OP_SPLIT);
+    s->st.delay_ms = 9;
+    d2_tir_add_pos(s, FIRC_D2_POS_SNI, 0);
+    d2_tir_add_pos(s, FIRC_D2_POS_MIDSLD, 0);
+    firc_d2_ir_t *ir = d2_tir_build(&g_spec, NULL);
+    check_ok("zero-cut tlsrec/split ir", ir != NULL);
+    if (ir != NULL) {
+        check("zero-cut tlsrec split fallback ok", D2_PLAN_OK,
+              d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 443, &v, &g_plan));
+        check("zero-cut tlsrec split magic", D2_FLOW_PLAN_MAGIC, g_plan.magic);
+        check("zero-cut tlsrec split consumed", 82, g_plan.consumed);
+        check("zero-cut tlsrec split rewritten len", 82, g_plan.rewritten_len);
+        check("zero-cut tlsrec split flags", D2_PLAN_FLAG_SPLIT, g_plan.flags);
+        check("zero-cut tlsrec split steps", 3, g_plan.step_count);
+        check_ok("zero-cut tlsrec split raw anchor ranges",
+                 g_plan.steps[0].offset == 0 && g_plan.steps[0].len == 61 &&
+                     g_plan.steps[1].offset == 61 && g_plan.steps[1].len == 7 &&
+                     g_plan.steps[2].offset == 68 && g_plan.steps[2].len == 14);
+        check_ok("zero-cut tlsrec split delays",
+                 g_plan.steps[0].delay_ms == 0 && g_plan.steps[1].delay_ms == 9 &&
+                     g_plan.steps[2].delay_ms == 9);
+        check("zero-cut tlsrec split step bytes", 82, sum_step_bytes(&g_plan));
+        size_t n = materialize_plan(&g_plan, HELLO_WWW, g_out, sizeof g_out);
+        check("zero-cut tlsrec split materialized len", sizeof HELLO_WWW, n);
+        check_mem("zero-cut tlsrec split bytes unchanged", HELLO_WWW, g_out,
+                  sizeof HELLO_WWW);
+        free(ir);
+    }
+
+    /* Both stages resolve zero effective cuts -> not applicable and cleared. */
+    d2_tir_reset(&g_spec);
+    p = d2_tir_add_profile(&g_spec, FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO);
+    t = d2_tir_add_stage(p, FIRC_D2_OP_TLSREC);
+    d2_tir_add_pos(t, FIRC_D2_POS_NUM, 100);
+    s = d2_tir_add_stage(p, FIRC_D2_OP_SPLIT);
+    s->st.delay_ms = 9;
+    d2_tir_add_pos(s, FIRC_D2_POS_NUM, 1000);
+    d2_tir_add_pos(s, FIRC_D2_POS_SNI, 500);
+    ir = d2_tir_build(&g_spec, NULL);
+    check_ok("zero-cut both stages ir", ir != NULL);
+    if (ir != NULL) {
+        check("zero-cut both stages not applicable", D2_PLAN_NOT_APPLICABLE,
+              d2_plan_build_flow(ir, HELLO_WWW, sizeof HELLO_WWW, 443, &v, &g_plan));
+        check_ok("zero-cut both stages clears plan",
+                 g_plan.magic == 0 && g_plan.consumed == 0 && g_plan.rewritten_len == 0 &&
+                     g_plan.flags == 0 && g_plan.step_count == 0);
+        free(ir);
+    }
+}
+
 static void test_limits_and_raw(void) {
     d2_flight_collector_t c;
     d2_flight_view_t v;
@@ -1077,6 +1147,7 @@ int main(void) {
     test_plan_split();
     test_plan_tlsrec();
     test_plan_tlsrec_split();
+    test_plan_zero_cut_tlsrec_split();
     test_limits_and_raw();
     test_fixtures();
     return unit_done("d2_flightmatch");

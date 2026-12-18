@@ -898,7 +898,7 @@ static bool rw_walk_next(rw_walk_t *w, rw_piece_t *out) {
     }
 }
 
-static enum d2_plan_status build_split_only(const firc_d2_ir_t *ir, uint32_t pi,
+static enum d2_plan_status build_split_only(const firc_d2_ir_t *ir, uint32_t pi, uint32_t si,
                                             const firc_d2_stage_t *split,
                                             const d2_flight_view_t *flight,
                                             plan_builder_t *pb, uint32_t *rewritten_len,
@@ -909,7 +909,7 @@ static enum d2_plan_status build_split_only(const firc_d2_ir_t *ir, uint32_t pi,
         if (!d2_tls_anchors_raw(&flight->tls, &anchors)) { return D2_PLAN_INVAL; }
     }
     size_t cuts[POS_MAX];
-    size_t ncuts = resolve_stage_cuts(ir, pi, 0, &anchors, flight->flight_len, cuts);
+    size_t ncuts = resolve_stage_cuts(ir, pi, si, &anchors, flight->flight_len, cuts);
     if (ncuts == 0) { return D2_PLAN_NOT_APPLICABLE; }
     uint32_t prev = 0;
     for (size_t i = 0; i <= ncuts; i++) {
@@ -930,7 +930,8 @@ static enum d2_plan_status build_tlsrec_plan(const firc_d2_ir_t *ir, uint32_t pi
                                              const uint8_t *input,
                                              const d2_flight_view_t *flight,
                                              plan_builder_t *pb, uint32_t *rewritten_len,
-                                             uint32_t *plan_flags) {
+                                             uint32_t *plan_flags, bool *zero_cuts) {
+    if (zero_cuts != NULL) { *zero_cuts = false; }
     const d2_tls_info_t *tls = &flight->tls;
     if (tls->hs_len < TLS_HS_HDR_LEN || tls->record_end != (uint32_t)flight->flight_len ||
         tls->payload_len < tls->hs_len || tls->payload_len > D2_FLIGHT_MAX) {
@@ -941,7 +942,10 @@ static enum d2_plan_status build_tlsrec_plan(const firc_d2_ir_t *ir, uint32_t pi
     if (!d2_tls_anchors_hs(tls, &hs_anchors)) { return D2_PLAN_INVAL; }
     size_t tls_cuts[POS_MAX];
     size_t ncuts = resolve_stage_cuts(ir, pi, 0, &hs_anchors, tls->hs_len, tls_cuts);
-    if (ncuts == 0) { return D2_PLAN_NOT_APPLICABLE; }
+    if (ncuts == 0) {
+        if (zero_cuts != NULL) { *zero_cuts = true; }
+        return D2_PLAN_NOT_APPLICABLE;
+    }
 
     rw_rec_t recs[RW_RECS_MAX];
     size_t rec_count = 0;
@@ -1084,9 +1088,17 @@ enum d2_plan_status d2_plan_build_flow(const firc_d2_ir_t *ir, const uint8_t *in
     uint32_t flags = 0;
     enum d2_plan_status st;
     if (stages.has_tlsrec) {
-        st = build_tlsrec_plan(ir, pi, &stages, input, flight, &pb, &rewritten_len, &flags);
+        bool tlsrec_zero_cuts = false;
+        st = build_tlsrec_plan(ir, pi, &stages, input, flight, &pb, &rewritten_len, &flags,
+                               &tlsrec_zero_cuts);
+        if (st == D2_PLAN_NOT_APPLICABLE && tlsrec_zero_cuts && stages.has_split) {
+            /* Zero-cut tlsrec is a no-op rewrite: apply split alone on the
+             * original raw flight; split is stage index 1 in [tlsrec, split]. */
+            st = build_split_only(ir, pi, 1u, stages.split, flight, &pb, &rewritten_len,
+                                  &flags);
+        }
     } else {
-        st = build_split_only(ir, pi, stages.split, flight, &pb, &rewritten_len, &flags);
+        st = build_split_only(ir, pi, 0u, stages.split, flight, &pb, &rewritten_len, &flags);
     }
     if (st != D2_PLAN_OK) {
         memset(plan, 0, sizeof *plan);

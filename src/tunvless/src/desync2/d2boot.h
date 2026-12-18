@@ -46,9 +46,11 @@ bool d2_boot_parse_reserve(const char *s, size_t *out);  /* decimal size_t */
 /*
  * Loads the snapshot from snapshot_fd exactly once.  snapshot_fd is always
  * closed on every outcome.  If reserve_given is true, granted_reserve must be
- * nonzero and <= D2_BOOT_RESERVE_MAX and the snapshot estimate must fit in it;
- * false means no --desync2-reserve check beyond PR-1 estimate/limits.
- * Manual ID must exist, be a valid compatible Desync2 strategy, and require
+ * nonzero and <= D2_BOOT_RESERVE_MAX and the snapshot estimate must fit in it
+ * (the exact positive grant is passed to d2_registry_load_fd); false passes
+ * D2_REGISTRY_GRANT_NONE for self-check only (no grant comparison).  Numeric
+ * zero is never the "no reservation" sentinel.  Manual ID must exist, be a
+ * valid compatible Desync2 strategy, and require
  * only flow execution (raw-requirement strategies fail with kind OTHER because
  * this build has no raw execution).  The 1 MiB pool is allocated only after
  * all checks pass.  On failure boot is zeroed and safe to pass to d2_boot_free.

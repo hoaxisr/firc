@@ -91,7 +91,7 @@ CERTZIP_LIBS  := $(ZLIB_LIB) $(BROTLI_LIB) $(ZSTD_LIB)
 NGTCP2_LIB    := $(O)/ngtcp2/libngtcp2.a
 CERTZIP_FLAGS  = $(foreach l,$(CERTZIP_LIBS),$(shell cat $(l).cflags 2>/dev/null))
 
-.PHONY: all fetch test unit-test crypto-test e2e desync2-boot-test interop speed install clean distclean
+.PHONY: all fetch test unit-test crypto-test e2e desync2-e2e desync2-boot-test interop speed install clean distclean
 
 all: $(O)/tunvless
 
@@ -684,6 +684,9 @@ speed: $(T)/hy2probe $(O)/tunvless
 desync2-boot-test: $(O)/tunvless
 	TUNVLESS=$(O)/tunvless sh tests/desync2-boot.sh
 
+desync2-e2e: $(O)/tunvless
+	D2_ARTIFACT_DIR=$(O)/artifacts/all TUNVLESS=$(O)/tunvless sh tests/desync2/run-netns.sh all
+
 e2e: $(O)/tunvless $(T)/dsyplay $(T)/dsymempre
 	TUNVLESS=$(O)/tunvless sh tests/run-tunnel.sh
 	TUNVLESS=$(O)/tunvless sh tests/run-tunnel.sh 3
@@ -704,6 +707,7 @@ e2e: $(O)/tunvless $(T)/dsyplay $(T)/dsymempre
 	TUNVLESS=$(O)/tunvless sh tests/tlsrss.sh
 	sh tests/run-tun-gso.sh
 	DSYPLAY=$(T)/dsyplay sh tests/desync-tcp.sh
+	TUNVLESS=$(O)/tunvless D2_ARTIFACT_DIR=$(O)/artifacts/flow sh tests/desync2/run-netns.sh flow
 
 clean:
 	rm -rf $(O)
