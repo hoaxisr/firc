@@ -779,7 +779,7 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
 
 Граничные тесты (новый `tests/unit/test_strategy_boundary.c`, переносимый между
 32/64-bit, размеры документов подбираются под фактический accounting):
-`test_strategy_boundary` — 7 тестов, 1217 assert:
+`test_strategy_boundary` — 7 тестов, 1307 assert:
 - D1-only, D1+D2, minimal/complex/boundary/max-asset (60 000 байт), наборы 1/16/32:
   compile → catalog → snapshot encode → snapshot decode → estimate; для одного и того
   же набора `catalog_d2_resident == decoded_snapshot_d2_resident == estimate.d2`;
@@ -824,7 +824,8 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   временного heap-workspace нет. `firc_strategy_snapshot_estimate` использует тот же
   preflight и ничего не аллоцирует.
 - Allocator-instrumented тесты (`test_strategy_alloc`, Alpine aarch64 VM, `--wrap`):
-  14 тестов, 69 812 assert, `-O2` и `-O0` pass. Валидный decode набора из 32
+  15 тестов, 69 931 assert, `-O2` и `-O0` pass (включая новый kind-контракт
+  API-аргументов/NOMEM и batch per-source NOMEM == overall OTHER). Валидный decode набора из 32
   boundary-документов: `peak_delta == live_delta_после_decode <=
   firc_snapshot_resident_bytes`, transient workspace = 0; encode peak == длине
   snapshot; estimate peak = 0; IR decode peak == `firc_d2_ir_resident_bytes`; IR
@@ -841,11 +842,26 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   (`NONE`, `DOC_LIMIT`, `SET_LIMIT`, `DUPLICATE`, `OTHER`) и
   `firc_strategy_error_kind_str`; `firc_err_t` коды сохранены (`INVAL`/`LIMIT`/
   `EXIST`/`PROTO`/`NOMEM`). `why`/`field` остаются человекочитаемыми; вызывающие
-  ветвятся по `kind`/коду. Все ошибки compile классифицируются как `DOC_LIMIT`;
-  single add: per-strategy/структура — `DOC_LIMIT`, 32 D2/103 entries/512 KiB
-  set/2 MiB serialized-metadata — `SET_LIMIT`, дубликат/коллизия — `DUPLICATE`,
-  OOM/аргументы — `OTHER`; snapshot encode/decode/estimate используют те же
-  классы (сигнатуры encode/decode принимают `firc_strategy_error_t *err`).
+  ветвятся по `kind`/коду. Классификация compile разделена явно: schema/parse/
+  структурные и per-document-limit ошибки — `DOC_LIMIT` (включая non-NULL пустой
+  документ), все `NOMEM`-пути (копия JSON-входа, asset decode/parse, metadata
+  tags/строки, IR builder включая ранее неклассифицированный путь
+  `parse_profile`→`add_profile`, canonicalize-аллокация, strategy calloc) —
+  `OTHER`; невалидные API-аргументы (`out == NULL`, `body == NULL` при любом
+  `len`) — `INVAL`/`OTHER` (контракт зафиксирован в `strategy.h`). Single add:
+  per-strategy/структура — `DOC_LIMIT`, 32 D2/103 entries/512 KiB set/2 MiB
+  serialized-metadata — `SET_LIMIT`, дубликат/коллизия — `DUPLICATE`, OOM/
+  аргументы — `OTHER`; snapshot encode/decode/estimate используют те же классы
+  (сигнатуры encode/decode принимают `firc_strategy_error_t *err`).
+- В batch-load `source_result_kind()` дополнительно принудительно маппит код
+  `NOMEM` в `OTHER` для `results[i].kind` (fallback от кода), а общий `err.kind`
+  берётся из выбранной source-ошибки и согласован с кодом; обычная документная
+  ошибка (`INVAL`/схема) остаётся `DOC_LIMIT`. Для mixed duplicate+collision
+  общий `why` использует ID коллизионной группы (`first_collision_id`), а не
+  первой duplicate-группы; выбор детерминирован сортировкой staging. Это
+  исправление блокера B-3 и не-блокирующих замечаний аудита выполнено коммитом
+  `c2218d822eaf42f1e2c16c88ed7334e3411652c6` поверх
+  `52ce8704bd068da56547a2f1f64dcec7d81b7d9c`.
 - Добавлен атомарный API полной загрузки
   `firc_strategy_catalog_load_d2_batch(catalog, sources, source_count, results, err)`
   и типы `firc_strategy_d2_source_t` / `firc_strategy_source_result_t`: все источники
@@ -860,19 +876,29 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   освобождаются; при успехе все записи публикуются одной заменой массива.
   Приоритет общего результата: `SET_LIMIT` > `DUPLICATE` > `DOC_LIMIT`, коды/why
   независимы от порядка источников.
-- Тесты в `test_strategy_boundary` (7 тестов, 1217 assert, включая обновлённый
+- Тесты в `test_strategy_boundary` (7 тестов, 1307 assert, включая обновлённый
   прогон): порядок A,B vs B,A даёт идентичный каталог/учёт и ownership; невалидный
   документ на позициях 0/1/2 — атомарный откат, `DOC_LIMIT/INVAL`, одинаковые
   overall kind/code/why, явный результат по каждому источнику; batch duplicate
   (A,A и существующий ID) — `DUPLICATE/EXIST` для всех участников, каталог
   неизменён; коллизия существующего ID с другим canonical — `DUPLICATE/PROTO`,
-  `why` содержит «collision»; 33 валидных + невалидный в разных позициях —
+  `why` содержит «collision»; mixed duplicate+collision batch называет в общем
+  `why` ID коллизионной группы; 33 валидных + невалидный в разных позициях —
   `SET_LIMIT` имеет приоритет и одинаков независимо от порядка; 32 boundary
-  документов с +1 байтом в прямом/обратном порядке — `SET_LIMIT`/тот же `why`,
-  каталог/учёт неизменны. Snapshot kind-тесты: malformed/truncated/hash —
-  `DOC_LIMIT` (`INVAL`/`PROTO`), header count 104/D2 33/over-set — `SET_LIMIT`
-  (`LIMIT`), `why` непустой; `test_strategy_json` дополнительно проверяет
-  `kind==DOC_LIMIT` на каждом отказе compile.
+  документов с +1 байтом: на каталоге с 31 существующим D2 проверяется
+  doc-count-ветка (32 документа), а на свежем каталоге тот же forward/reverse
+  batch проверяет именно 512 KiB resident-set-ветку (`why` содержит 524288/
+  resident set) с атомарным откатом; каталог/учёт неизменны. Snapshot kind-тесты:
+  malformed/truncated/hash — `DOC_LIMIT` (`INVAL`/`PROTO`), header count 104/D2
+  33/over-set — `SET_LIMIT` (`LIMIT`), `why` непустой; `test_strategy_json`
+  дополнительно проверяет `kind==DOC_LIMIT` на каждом отказе compile.
+- Тесты kind-контракта в `test_strategy_alloc` (под `--wrap`): `compile out==NULL`
+  и `body==NULL` -> `INVAL/OTHER`; non-NULL пустой документ и schema error остаются
+  `DOC_LIMIT`; инъекция NOMEM в compile -> `NOMEM/OTHER` out=NULL без утечек;
+  каждый NOMEM-индекс compile/add_d2_json проверяется как `OTHER`; batch с
+  инъекцией NOMEM -> `results[0/1].error=NOMEM` и `kind=OTHER`, overall
+  `NOMEM/OTHER`, каталог/учёт/байты неизменны; нормальный невалидный документ в
+  batch остаётся `DOC_LIMIT/INVAL` (нет чрезмерно широкой переклассификации).
 
 ### 8.4 Проверки этого этапа (фактические команды/результаты)
 
@@ -880,7 +906,7 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   -Wpedantic -Wconversion -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes
   -Wmissing-prototypes -Werror`, стратегические TU + тесты): `test_strategy_json`
   10/10 (223 assert), `test_strategy_ir` 4/4 (102), `test_strategy_catalog` 5/5
-  (4541), `test_strategy_snapshot` 2/2 (1369), `test_strategy_boundary` 7/7 (1217)
+  (4541), `test_strategy_snapshot` 2/2 (1369), `test_strategy_boundary` 7/7 (1307)
   — pass; `tests/strategy_archmatch.c` (собран с `limits.c`, `d1_fingerprint.c`,
   `ir.c`, `sha256.c`, `bytebuf.c`, `err.c`) — `strategy arch check ok`;
   `fuzz_d2_strategy.c` компилируется strict `-Werror`. `--wrap` на macOS ld64
@@ -888,22 +914,28 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
 - Хост ASan+UBSan+float-cast-overflow (`clang -O1 -g -fsanitize=address,undefined,
   float-cast-overflow`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`):
   `test_strategy_json/ir/catalog/snapshot/boundary` — все pass (те же 10/4/5/2/7
-  тестов; 223/102/4541/1369/1217 assert). ASan leak detection на macOS
+  тестов; 223/102/4541/1369/1307 assert). ASan leak detection на macOS
   недоступен; утечки покрыты wrapped allocator в VM.
 - Alpine aarch64 VM (`lima-firc`, gcc 14.2.0 musl, `-O2` strict `-Werror` и
-  отдельно `-O0` для alloc): те же пять тестов + `test_strategy_alloc` 14/14
-  (69 812 assert) с `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,
+  отдельно `-O0` для alloc): те же пять тестов + `test_strategy_alloc` 15/15
+  (69 931 assert) с `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,
   --wrap=free` — all pass, `-O2` и `-O0`; встроенные sanitizer-runtime в VM
   отсутствуют (gcc/clang не имеют libasan/libubsan/libclang_rt), поэтому
-  sanitizer-прогон выполнен только на хосте.
+  sanitizer-прогон выполнен только на хосте. На финальном коммите
+  `c2218d822eaf42f1e2c16c88ed7334e3411652c6` все шесть strategy-тестов
+  пересобраны и перепрогнаны в VM на `-O2` и `-O0` (json 10/10 223, ir 4/4 102,
+  catalog 5/5 4541, snapshot 2/2 1369, boundary 7/7 1307, alloc 15/15 69 931),
+  плюс host ASan/UBSan `boundary` 7/7 1307.
 - Полный backend `make test` в VM: `make -j4 BUILD=vm-aarch64
   CFLAGS_EXTRA="-I/tmp/vm-compat" LDFLAGS_EXTRA="/tmp/vm-compat/compat.o" test`
-  собрал все тестовые бинарники (включая новый `test_strategy_boundary`) и успел
-  прогнать 141/160 бинарников с 0 `FAIL:` (в том числе все шесть
-  `test_strategy_*`: alloc 14/14 69 812 assert, boundary 7/7, catalog 5/5, ir 4/4,
-  json 10/10, snapshot 2/2 — pass); прогон был остановлен по таймауту на
-  длительном `test_tunrun` (логи `network change settled`/retry 60 s), поэтому
-  оставшиеся 19 бинарников в этом этапе не проверены.
+  на коммите `52ce8704bd068da56547a2f1f64dcec7d81b7d9c` собрал все тестовые
+  бинарники (включая новый `test_strategy_boundary`) и успел прогнать 141/160
+  бинарников с 0 `FAIL:` (в том числе все шесть `test_strategy_*`: alloc 14/14
+  69 812 assert, boundary 7/7, catalog 5/5, ir 4/4, json 10/10, snapshot 2/2 —
+  pass); прогон был остановлен по таймауту на длительном `test_tunrun` (логи
+  `network change settled`/retry 60 s), поэтому оставшиеся 19 бинарников не
+  проверены. После коммита `c2218d8` полный `make test` не перезапускался;
+  перезапущены все шесть strategy-тестов (см. выше).
 - Ограничения: cross-MIPS/QEMU и полный CI-workflow в этом этапе не
   перезапускались (изменения используют только явные LE/byte-операции и
   `sizeof`-accounting, переносимый между 32/64-bit; граничные тесты подбирают
