@@ -7,6 +7,7 @@
 
 #include "firc/err.h"
 #include "firc/ktcp.h"
+#include "firc/strategy.h"
 #include "firc/subhdr.h"
 
 #define FIRC_TUN_MAX 16
@@ -19,6 +20,9 @@
 #define FIRC_TUNNEL_TCP_PORT_BASE 3600
 
 typedef enum { FIRC_UPLINK_AUTO, FIRC_UPLINK_IFACE, FIRC_UPLINK_TUNNEL } firc_uplink_kind_t;
+
+/* Strategy selection of a desync tunnel: auto (default, remembers what works) or manual (one pinned D1 strategy). */
+typedef enum { FIRC_STRATEGY_AUTO = 0, FIRC_STRATEGY_MANUAL = 1 } firc_strategy_mode_t;
 
 typedef struct {
     char name[64];
@@ -71,6 +75,8 @@ typedef struct {
     bool failback;
     bool desync;
     char desync_fallback[22];
+    firc_strategy_mode_t strategy_mode;
+    char strategy[FIRC_STRATEGY_ID_BUF];
     char ca[256];
     char fingerprint[8];
     firc_tun_inbound_t inb[FIRC_TUN_MAX_INBOUNDS];

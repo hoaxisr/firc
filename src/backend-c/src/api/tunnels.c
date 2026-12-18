@@ -14,6 +14,11 @@
 #include "firc/paths.h"
 #include "firc/ruleset.h"
 #include "firc/settings.h"
+#include "firc/strategies_api.h"
+#include "firc/strategy.h"
+#include "firc/strategy_snapshot.h"
+#include "firc/tunnel_strategy.h"
+#include "firc/tunnels_desync_json.h"
 #include "groups_internal.h"
 
 #define PROBE_TIMEOUT_S 3
@@ -188,6 +193,10 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
     if (ok && t->desync_fallback[0] != '\0') {
         ok = cJSON_AddStringToObject(o, "desyncFallback", t->desync_fallback) != NULL;
+    }
+    if (ok && t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        ok = cJSON_AddStringToObject(o, "strategyMode", "manual") != NULL &&
+             cJSON_AddStringToObject(o, "strategy", t->strategy) != NULL;
     }
     if (ok) {
         ok = put_item(o, "advanced", adv);
@@ -478,6 +487,7 @@ static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
     {"sources", T_ARR}, {"filter", T_STR},  {"filterNot", T_STR}, {"order", T_ARR},    {"exclude", T_ARR},
     {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
+    {"strategyMode", T_STR}, {"strategy", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
 };
 static const jkey_t INBOUND_KEYS[] = {
@@ -699,7 +709,7 @@ static void handle_get(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         return;
     }
     cJSON *o = cJSON_CreateObject();
-    if (o == NULL || !put_item(o, "tunnels", tunnels_json(firc_tunrun_config(ctx->run)))) {
+    if (o == NULL || !put_item(o, "tunnels", tunnels_json(firc_tunrun_saved(ctx->run)))) {
         cJSON_Delete(o);
         firc_http_res_write_error(res, 500, "out of memory");
         return;
@@ -709,7 +719,7 @@ static void handle_get(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 
 static const firc_tunnel_t *saved_tunnel(firc_tunnels_ctx_t *ctx, const char *id)
 {
-    const firc_tunnels_t *cur = firc_tunrun_config(ctx->run);
+    const firc_tunnels_t *cur = firc_tunrun_saved(ctx->run);
     for (size_t i = 0; id != NULL && i < cur->n; i++) {
         if (strcmp(cur->t[i].id, id) == 0) {
             return &cur->t[i];
@@ -750,16 +760,38 @@ static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     firc_tunnels_t set;
     load_err_t le;
     firc_err_t err = load_json(arr, &set, &le);
-    bool checked = err == FIRC_OK && ctx->app != NULL;
-    if (checked) {
+    bool loaded = err == FIRC_OK;
+    if (loaded && ctx->app != NULL) {
         err = firc_inbounds_check(&set, ctx->run, firc_app_running_settings(ctx->app), &le.err);
         if (err == FIRC_ERR_INVAL) {
             map_where(arr, &le);
         }
     }
+    /* Manual strategy check: static catalog compatibility and the build engine gate only; runtime and
+       admission/memory limits are decided by the supervisor at start, never in PUT. */
+    if (err == FIRC_OK) {
+        for (size_t i = 0; i < set.n; i++) {
+            const firc_tunnel_t *t = &set.t[i];
+            if (!t->desync || t->strategy_mode != FIRC_STRATEGY_MANUAL) {
+                continue;
+            }
+            char why[sizeof le.err.why];
+            firc_err_t serr = firc_tunnel_strategy_check(t, ctx->strategies, NULL, why, sizeof why);
+            if (serr != FIRC_OK) {
+                memset(&le.err, 0, sizeof le.err);
+                snprintf(le.err.why, sizeof le.err.why, "%s", why);
+                snprintf(le.field, sizeof le.field, "strategy");
+                snprintf(le.tunnel, sizeof le.tunnel, "%.63s", t->id);
+                le.has_field = true;
+                le.has_tunnel = true;
+                err = FIRC_ERR_INVAL;
+                break;
+            }
+        }
+    }
     cJSON_Delete(body);
     if (err != FIRC_OK) {
-        if (checked) {
+        if (loaded) {
             firc_tunnels_free(&set);
         }
         write_load_error(res, err, &le);
@@ -776,6 +808,10 @@ static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     uint64_t seq = firc_tunrun_start_seq(ctx->run);
     err = firc_tunrun_apply(ctx->run, &set);
     bool taken = set.t == NULL;
+    if (!taken) {
+        /* Keep the saved set visible through GET /tunnels while /state reports the old applied config. */
+        firc_tunrun_remember_saved(ctx->run, &set);
+    }
     firc_tunnels_free(&set);
     if (!taken) {
         FIRC_ERROR("tunnels saved, not applied: %s; next reload applies them", firc_err_str(err));
@@ -785,7 +821,7 @@ static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     if (err != FIRC_OK) {
         FIRC_WARN("tunnels: applied with errors: %s", firc_err_str(err));
     }
-    const firc_tunnels_t *cur = firc_tunrun_config(ctx->run);
+    const firc_tunnels_t *cur = firc_tunrun_saved(ctx->run);
     cJSON *o = cJSON_CreateObject();
     cJSON *restarted = cJSON_CreateArray();
     cJSON *updated = cJSON_CreateArray();
@@ -1148,6 +1184,30 @@ static bool put_router(cJSON *o, firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t
     return put_item(o, "router", x);
 }
 
+static const char *strategy_apply_state(const firc_tunnel_t *t, const firc_tun_state_t *st,
+                                        const firc_tun_applied_t *ap)
+{
+    if (!t->enable) {
+        return "off";
+    }
+    bool manual = t->strategy_mode == FIRC_STRATEGY_MANUAL;
+    if (st->status == FIRC_TUN_ST_BAD_CONFIG || ap->rejected) {
+        return "error";
+    }
+    bool matches = ap->run_cfg_known && ap->mode == t->strategy_mode &&
+                   (!manual || strcmp(ap->strategy, t->strategy) == 0);
+    if (matches) {
+        if (ap->live && st->status == FIRC_TUN_ST_UP) {
+            return "applied";
+        }
+        if (st->status == FIRC_TUN_ST_STARTING || st->status == FIRC_TUN_ST_BACKOFF ||
+            st->status == FIRC_TUN_ST_WAITING || st->status == FIRC_TUN_ST_UP) {
+            return "pending";
+        }
+    }
+    return "not_applied";
+}
+
 static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t, const firc_tun_state_t *st)
 {
     cJSON *o = cJSON_CreateObject();
@@ -1191,6 +1251,18 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
          cJSON_AddStringToObject(o, "why", st->why) != NULL && put_router(o, ctx, t);
     if (ok && t->desync) {
         ok = cJSON_AddNumberToObject(o, "desyncKeys", (double)firc_tunrun_desync_count(ctx->run, t->id)) != NULL;
+    }
+    if (ok && t->desync) {
+        firc_tun_applied_t ap;
+        (void)firc_tunrun_applied(ctx->run, t->id, &ap);
+        ok = cJSON_AddStringToObject(o, "strategyApplyState", strategy_apply_state(t, st, &ap)) != NULL;
+        if (ok && t->enable && ap.has_child) {
+            ok = cJSON_AddStringToObject(o, "appliedStrategyMode",
+                                         ap.mode == FIRC_STRATEGY_MANUAL ? "manual" : "auto") != NULL;
+            if (ok && ap.mode == FIRC_STRATEGY_MANUAL && ap.strategy[0] != '\0') {
+                ok = cJSON_AddStringToObject(o, "appliedStrategy", ap.strategy) != NULL;
+            }
+        }
     }
     if (ok && t->desync && t->desync_fallback[0] != '\0') {
         cJSON *fb = cJSON_CreateObject();
@@ -1241,14 +1313,27 @@ static void handle_state(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     if (!require_run(ctx, res)) {
         return;
     }
-    const firc_tunnels_t *cur = firc_tunrun_config(ctx->run);
-    firc_tun_state_t st[FIRC_TUN_MAX];
-    size_t n = firc_tunrun_states(ctx->run, st, FIRC_TUN_MAX);
+    const firc_tunnels_t *cur = firc_tunrun_saved(ctx->run);
+    firc_tun_state_t states[FIRC_TUN_MAX];
+    size_t n = firc_tunrun_states(ctx->run, states, FIRC_TUN_MAX);
     cJSON *o = cJSON_CreateObject();
     cJSON *a = cJSON_CreateArray();
     bool ok = o != NULL && a != NULL;
-    for (size_t i = 0; ok && i < n && i < FIRC_TUN_MAX && i < cur->n; i++) {
-        cJSON *t = tunnel_state_json(ctx, &cur->t[i], &st[i]);
+    for (size_t i = 0; ok && i < cur->n && i < FIRC_TUN_MAX; i++) {
+        const firc_tunnel_t *tun = &cur->t[i];
+        firc_tun_state_t st;
+        memset(&st, 0, sizeof st);
+        snprintf(st.id, sizeof st.id, "%s", tun->id);
+        snprintf(st.device, sizeof st.device, "%s", tun->device);
+        st.status = FIRC_TUN_ST_OFF;
+        st.uplink_ok = true;
+        for (size_t k = 0; k < n && k < FIRC_TUN_MAX; k++) {
+            if (strcmp(states[k].id, tun->id) == 0) {
+                st = states[k];
+                break;
+            }
+        }
+        cJSON *t = tunnel_state_json(ctx, tun, &st);
         ok = t != NULL && cJSON_AddItemToArray(a, t);
         if (!ok) {
             cJSON_Delete(t);
@@ -1293,14 +1378,77 @@ static const firc_tunnel_t *desync_target(firc_tunnels_ctx_t *ctx, firc_http_req
     return saved;
 }
 
-static bool put_via(cJSON *e, const firc_dsy_entry_t *row)
+cJSON *firc_desync_row_json(const firc_desync_row_t *row)
 {
-    if (row->via == FIRC_DSY_VIA_NONE) {
-        return true;
+    if (row == NULL) {
+        return NULL;
     }
-    return cJSON_AddStringToObject(e, "via", row->via == FIRC_DSY_VIA_FALLBACK ? "fallback" : "desync") != NULL &&
-           cJSON_AddBoolToObject(e, "learning", row->learning) != NULL &&
-           cJSON_AddNumberToObject(e, "retryAt", (double)row->retry_at) != NULL;
+    cJSON *e = cJSON_CreateObject();
+    bool ok = e != NULL && cJSON_AddStringToObject(e, "key", row->key != NULL ? row->key : "") != NULL;
+    if (ok && !row->d2) {
+        ok = cJSON_AddNumberToObject(e, "id", row->id) != NULL;
+    }
+    ok = ok && cJSON_AddNumberToObject(e, "wins", (double)row->wins) != NULL &&
+         cJSON_AddNumberToObject(e, "losses", (double)row->losses) != NULL &&
+         cJSON_AddNumberToObject(e, "at", (double)row->at) != NULL &&
+         cJSON_AddStringToObject(e, "proto", row->quic ? "quic" : "tcp") != NULL &&
+         cJSON_AddBoolToObject(e, "closed", row->closed) != NULL;
+    if (ok && row->via != FIRC_DSY_VIA_NONE) {
+        ok = cJSON_AddStringToObject(e, "via", row->via == FIRC_DSY_VIA_FALLBACK ? "fallback" : "desync") != NULL &&
+             cJSON_AddBoolToObject(e, "learning", row->learning) != NULL &&
+             cJSON_AddNumberToObject(e, "retryAt", (double)row->retry_at) != NULL;
+    }
+    if (ok) {
+        if (row->d2) {
+            ok = cJSON_AddStringToObject(e, "engine", "desync2") != NULL &&
+                 cJSON_AddStringToObject(e, "strategyId", row->strategy_id != NULL ? row->strategy_id : "") != NULL &&
+                 cJSON_AddStringToObject(e, "strategyName", row->strategy_name != NULL ? row->strategy_name : "") != NULL;
+        } else if (row->have_strategy && row->strategy_id != NULL) {
+            ok = cJSON_AddStringToObject(e, "engine", "desync1") != NULL &&
+                 cJSON_AddStringToObject(e, "strategyId", row->strategy_id) != NULL &&
+                 cJSON_AddStringToObject(e, "strategyName", row->strategy_name != NULL ? row->strategy_name : "") != NULL;
+        }
+    }
+    if (!ok) {
+        cJSON_Delete(e);
+        return NULL;
+    }
+    return e;
+}
+
+static const firc_snapshot_entry_t *d1_strategy_of(const firc_snapshot_t *snap, bool quic, int slot)
+{
+    if (snap == NULL || snap->entries == NULL || slot < 0) {
+        return NULL;
+    }
+    uint32_t protocol = quic ? FIRC_PROTO_QUIC : FIRC_PROTO_TCP;
+    int max = quic ? 24 : 45;
+    if (slot > max) {
+        return NULL;
+    }
+    for (size_t i = 0; i < snap->count; i++) {
+        const firc_snapshot_entry_t *e = &snap->entries[i];
+        if (e->source != FIRC_SOURCE_BUILTIN_D1 || e->engine != FIRC_ENGINE_DESYNC1) {
+            continue;
+        }
+        if (e->d1.protocols == protocol && e->d1.slot == (uint8_t)slot && e->protocols == protocol) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static const firc_snapshot_entry_t *strategy_by_id(const firc_snapshot_t *snap, const char *id)
+{
+    if (snap == NULL || snap->entries == NULL || id == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < snap->count; i++) {
+        if (strcmp(snap->entries[i].id, id) == 0) {
+            return &snap->entries[i];
+        }
+    }
+    return NULL;
 }
 
 static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const firc_dsy_entry_t *rows, size_t n)
@@ -1357,23 +1505,62 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
     if (t == NULL) {
         return;
     }
+    if (t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON *keys = cJSON_CreateArray();
+        bool ok = o != NULL && keys != NULL;
+        if (ok) {
+            ok = cJSON_AddStringToObject(o, "strategyMode", "manual") != NULL &&
+                 cJSON_AddStringToObject(o, "strategy", t->strategy) != NULL;
+        }
+        if (ok) {
+            ok = put_item(o, "keys", keys);
+            keys = NULL;
+        }
+        cJSON_Delete(keys);
+        if (ok) {
+            const firc_snapshot_entry_t *e = strategy_by_id(ctx->strategies, t->strategy);
+            if (e != NULL) {
+                cJSON *info = firc_strategy_json(e);
+                ok = info != NULL && put_item(o, "strategyInfo", info);
+            }
+        }
+        if (!ok) {
+            cJSON_Delete(o);
+            firc_http_res_write_error(res, 500, "out of memory");
+            return;
+        }
+        firc_http_res_write_json(res, 200, o);
+        return;
+    }
     firc_dsy_entry_t rows[FIRC_TUN_DSY_KEEP];
     size_t n = firc_tunrun_desync_snapshot(ctx->run, t->id, rows, FIRC_TUN_DSY_KEEP);
     cJSON *o = cJSON_CreateObject();
     cJSON *a = cJSON_CreateArray();
     bool ok = o != NULL && a != NULL;
     for (size_t i = 0; ok && i < n; i++) {
-        cJSON *e = cJSON_CreateObject();
-        ok = e != NULL && cJSON_AddStringToObject(e, "key", rows[i].key) != NULL &&
-             cJSON_AddNumberToObject(e, "id", rows[i].id) != NULL &&
-             cJSON_AddNumberToObject(e, "wins", (double)rows[i].wins) != NULL &&
-             cJSON_AddNumberToObject(e, "losses", (double)rows[i].losses) != NULL &&
-             cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&
-             cJSON_AddStringToObject(e, "proto", rows[i].quic ? "quic" : "tcp") != NULL &&
-             cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && put_via(e, &rows[i]) &&
-             cJSON_AddItemToArray(a, e);
+        firc_desync_row_t row;
+        memset(&row, 0, sizeof row);
+        row.key = rows[i].key;
+        row.id = rows[i].id;
+        row.wins = rows[i].wins;
+        row.losses = rows[i].losses;
+        row.at = rows[i].at;
+        row.quic = rows[i].quic;
+        row.closed = rows[i].closed;
+        row.via = rows[i].via;
+        row.learning = rows[i].learning;
+        row.retry_at = rows[i].retry_at;
+        const firc_snapshot_entry_t *e = d1_strategy_of(ctx->strategies, rows[i].quic, rows[i].id);
+        if (e != NULL) {
+            row.have_strategy = true;
+            row.strategy_id = e->id;
+            row.strategy_name = e->name != NULL ? e->name : "";
+        }
+        cJSON *el = firc_desync_row_json(&row);
+        ok = el != NULL && cJSON_AddItemToArray(a, el);
         if (!ok) {
-            cJSON_Delete(e);
+            cJSON_Delete(el);
         }
     }
     if (ok) {
@@ -1406,7 +1593,15 @@ static void handle_desync_clear(firc_http_req_t *req, firc_http_res_t *res, void
     if (t == NULL) {
         return;
     }
+    if (t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        firc_http_res_write_error(res, 409, "a manual tunnel has no strategy memory");
+        return;
+    }
     firc_err_t rc = firc_tunrun_desync_clear(ctx->run, t->id);
+    if (rc == FIRC_ERR_INVAL) {
+        firc_http_res_write_error(res, 409, "a manual tunnel has no strategy memory");
+        return;
+    }
     if (rc == FIRC_ERR_STATE) {
         firc_http_res_write_error(res, 503, "the tunnel is starting or stopping, try again");
         return;
@@ -1494,7 +1689,7 @@ static bool load_draft(firc_tunnels_ctx_t *ctx, const cJSON *draft, firc_http_re
         return false;
     }
     const cJSON *did = cJSON_GetObjectItemCaseSensitive(draft, "id");
-    cJSON *arr = tunnels_json(firc_tunrun_config(ctx->run));
+    cJSON *arr = tunnels_json(firc_tunrun_saved(ctx->run));
     cJSON *copy = cJSON_Duplicate(draft, true);
     bool ok = arr != NULL && copy != NULL && replace_item(copy, "enable", cJSON_CreateFalse());
     int pos = -1;

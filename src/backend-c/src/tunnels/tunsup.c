@@ -22,6 +22,7 @@
 #include "firc/log.h"
 #include "firc/logrep.h"
 #include "firc/tunaddr.h"
+#include "firc/tunnel_strategy.h"
 #include "firc/tunvless_name.h"
 #include "vlink.h"
 
@@ -97,6 +98,11 @@ typedef struct slot {
     uint32_t run_mark;
     uint32_t run_dfb_mark;
     char run_dev[16];
+    /* Per-spawn applied configuration; separate from the desired cfg and replaced only on a successful spawn. */
+    firc_strategy_mode_t run_strategy_mode;
+    char run_strategy[FIRC_STRATEGY_ID_BUF];
+    bool run_cfg_known;
+    bool rejected;
     uint64_t start_seq;
     uint64_t update_seq;
     uint64_t *ix;
@@ -155,6 +161,7 @@ struct firc_tunsup {
     int owed_timer;
     void (*on_settle)(void *ud);
     void *settle_ud;
+    const firc_snapshot_t *strategies;
 };
 
 static void spawn(slot_t *sl);
@@ -1355,6 +1362,24 @@ static void spawn_past(slot_t *sl, bool open)
 {
     firc_tunsup_t *s = sl->s;
     const firc_tunnel_t *t = &sl->cfg;
+    firc_tunnel_strategy_t strat;
+    memset(&strat, 0, sizeof strat);
+    if (t->desync) {
+        char why[sizeof sl->st.why];
+        firc_err_t serr = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+        if (serr != FIRC_OK) {
+            if (!sl->rejected) {
+                firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s",
+                              why[0] != '\0' ? why : "invalid strategy");
+            }
+            sl->rejected = true;
+            sl->deferred = false;
+            sl->st.n_active = 0;
+            snprintf(sl->st.why, sizeof sl->st.why, "%s", why);
+            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+            return;
+        }
+    }
     sl->deferred = device_busy(sl);
     if (sl->deferred) {
         firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous holder of the device to exit");
@@ -1411,7 +1436,8 @@ static void spawn_past(slot_t *sl, bool open)
     char tcp_port[8];
     char tcp_pool[24];
     char mem[PATH_MAX];
-    if (t->desync) {
+    char pin[16];
+    if (t->desync && t->strategy_mode == FIRC_STRATEGY_AUTO) {
         if (!firc_tunnel_desync_path(t->id, mem, sizeof mem)) {
             firc_log_from(FIRC_LOG_ERROR, t->device, "the desync memory path is too long, not started");
             sl->st.n_active = 0;
@@ -1480,8 +1506,15 @@ static void spawn_past(slot_t *sl, bool open)
     }
     if (t->desync) {
         argv[a++] = "--desync";
-        argv[a++] = "--desync-mem";
-        argv[a++] = mem;
+        if (t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+            snprintf(pin, sizeof pin, "%s:%u", strat.d1_protocol == FIRC_PROTO_QUIC ? "quic" : "tcp",
+                     (unsigned)strat.d1_slot);
+            argv[a++] = "--desync-pin";
+            argv[a++] = pin;
+        } else {
+            argv[a++] = "--desync-mem";
+            argv[a++] = mem;
+        }
         if (sl->dfb_mark != 0) {
             argv[a++] = "--desync-fallback-mark";
             argv[a++] = dfb_mark;
@@ -1531,6 +1564,10 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(sl->run_dev, sizeof sl->run_dev, "%s", t->device);
     sl->run_mark = sl->mark;
     sl->run_dfb_mark = t->desync ? sl->dfb_mark : 0;
+    sl->run_strategy_mode = t->strategy_mode;
+    snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", t->strategy);
+    sl->run_cfg_known = true;
+    sl->rejected = false;
     if (firc_loop_add_fd(s->loop, sl->out_fd, EPOLLIN, out_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->err_fd, EPOLLIN, err_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->in_fd, EPOLLOUT, in_cb, sl) != FIRC_OK) {
@@ -1682,6 +1719,7 @@ static void reconfigure(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint3
     snprintf(sl->st.device, sizeof sl->st.device, "%s", t->device);
     sl->next_backoff_s = BACKOFF_BASE_S;
     sl->deferred = false;
+    sl->rejected = false;
     ungate(sl);
     sl->nudging = false;
     drop_timer(sl->s, &sl->restart_timer);
@@ -1934,6 +1972,7 @@ void firc_tunsup_stop(firc_tunsup_t *s, int grace_ms)
         sl->owed = false;
         sl->terminating = false;
         sl->deferred = false;
+        sl->rejected = false;
         char dev[sizeof sl->run_dev];
         memcpy(dev, sl->run_dev, sizeof dev);
         sl->run_dev[0] = 0;
@@ -1975,6 +2014,36 @@ void firc_tunsup_set_on_reap(firc_tunsup_t *s, firc_tun_reap_fn fn, void *ud)
 {
     s->on_reap = fn;
     s->reap_ud = ud;
+}
+
+void firc_tunsup_set_strategies(firc_tunsup_t *s, const firc_snapshot_t *snap)
+{
+    if (s != NULL) {
+        s->strategies = snap;
+    }
+}
+
+bool firc_tunsup_applied(const firc_tunsup_t *s, const char *id, firc_tun_applied_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof *out);
+    if (s == NULL || id == NULL) {
+        return false;
+    }
+    const slot_t *sl = find_slot(s, id);
+    if (sl == NULL) {
+        return false;
+    }
+    out->known = true;
+    out->has_child = sl->pid > 0;
+    out->live = sl->pid > 0 && sl->ready && !sl->terminating && sl->in_fd >= 0;
+    out->run_cfg_known = sl->run_cfg_known;
+    out->rejected = sl->rejected;
+    out->mode = sl->run_strategy_mode;
+    snprintf(out->strategy, sizeof out->strategy, "%s", sl->run_strategy);
+    return true;
 }
 
 void firc_tunsup_set_gate(firc_tunsup_t *s, firc_tun_gate_fn fn, void *ud)

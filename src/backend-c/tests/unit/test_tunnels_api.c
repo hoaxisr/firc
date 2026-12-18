@@ -1,6 +1,7 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
 #include "greatest.h"
 #include "tmpdirs.h"
+#include "strategy_test_util.h"
 #include "test_ids.h"
 
 #include <arpa/inet.h>
@@ -31,10 +32,16 @@
 #include "firc/loop.h"
 #include "firc/models.h"
 #include "firc/rtnl.h"
+#include "firc/strategy.h"
+#include "firc/strategy_compat.h"
+#include "firc/strategy_snapshot.h"
+#include "firc/strategy_snapshot_host.h"
 #include "firc/sub_fetch.h"
 #include "firc/subhdr.h"
+#include "firc/tunnel_strategy.h"
 #include "firc/tunnels.h"
 #include "firc/tunnels_api.h"
+#include "firc/tunnels_desync_json.h"
 #include "firc/tunrun.h"
 #include "firc/tunsubs.h"
 #include "firc/version.h"
@@ -80,11 +87,26 @@ typedef struct {
     firc_loop_t *sub_loop;
     firc_httpd_t *sub_http;
     pthread_t sub_thread;
+    firc_strategy_snapshot_host_t *strat_host;
+    firc_snapshot_entry_t *fake_entries;
+    firc_snapshot_t fake_snap;
 } hx_t;
 
 static hx_t *g_hx;
 static const char *g_wan_name;
 static bool g_with_pipeline;
+
+/* API test seams for wrapped run functions (default pass-through). */
+static bool g_ap_override;
+static firc_tun_applied_t g_ap_value;
+static bool g_apply_fail;
+static bool g_states_override;
+static char g_states_id[16];
+static int g_states_status = -1;
+static char g_states_why[160];
+static firc_err_t g_clear_err = FIRC_OK;
+static const char *g_snap_doc;
+static const firc_snapshot_t *g_snap_result;
 
 static const char *state_dir(void *ud)
 {
@@ -134,6 +156,48 @@ static void apply_text(hx_t *h, const char *doc)
     firc_tunnels_free(&t);
 }
 
+static void attach_snapshot_cb(hx_t *h)
+{
+    firc_strategy_snapshot_host_t *host = strat_test_host(g_snap_doc);
+    if (host == NULL) {
+        g_snap_result = NULL;
+        return;
+    }
+    firc_strategy_snapshot_host_free(h->strat_host);
+    free(h->fake_entries);
+    h->fake_entries = NULL;
+    memset(&h->fake_snap, 0, sizeof h->fake_snap);
+    h->strat_host = host;
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    h->ctx.strategies = snap;
+    firc_tunrun_set_strategies(h->run, snap);
+    g_snap_result = snap;
+}
+
+/* Attaches a real host snapshot (D1-only for NULL, D1 + one D2 document otherwise). */
+static const firc_snapshot_t *hx_attach_snapshot(hx_t *h, const char *d2_doc)
+{
+    g_snap_doc = d2_doc;
+    g_snap_result = NULL;
+    on_loop(h, attach_snapshot_cb);
+    g_snap_doc = NULL;
+    return g_snap_result;
+}
+
+/* Makes a shallow entry copy (strings still owned by the host) and points ctx/run at it. */
+static firc_snapshot_t *hx_fake_snapshot(hx_t *h, const firc_snapshot_t *base)
+{
+    free(h->fake_entries);
+    h->fake_entries = strat_test_clone_entries(base, &h->fake_snap);
+    if (h->fake_entries == NULL) {
+        return NULL;
+    }
+    h->fake_snap.entries = h->fake_entries;
+    h->ctx.strategies = &h->fake_snap;
+    firc_tunrun_set_strategies(h->run, &h->fake_snap);
+    return &h->fake_snap;
+}
+
 static bool lo_is_wan_when_named(const char *const *link, size_t n, bool *wan, void *ud)
 {
     (void)ud;
@@ -153,6 +217,7 @@ static void bring_up(hx_t *h)
     firc_tunrun_set_subs(h->run, h->subs);
     h->ctx.run = h->run;
     h->ctx.subs = h->subs;
+    firc_tunrun_set_strategies(h->run, h->ctx.strategies);
     if (h->initial != NULL) {
         apply_text(h, h->initial);
     }
@@ -288,8 +353,21 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     if (firc_httpd_listen_tcp(h->sub_http, "127.0.0.1", SUB_PORT) != FIRC_OK) {
         return NULL;
     }
-    pthread_create(&h->sub_thread, NULL, loop_main, h->sub_loop);
-    pthread_create(&h->thread, NULL, loop_main, h->loop);
+    /* musl's default pthread stack is 128 KiB; the event loop's state snapshots need more. */
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return NULL;
+    }
+    if (pthread_attr_setstacksize(&attr, 1024u * 1024u) != 0) {
+        pthread_attr_destroy(&attr);
+        return NULL;
+    }
+    if (pthread_create(&h->sub_thread, &attr, loop_main, h->sub_loop) != 0 ||
+        pthread_create(&h->thread, &attr, loop_main, h->loop) != 0) {
+        pthread_attr_destroy(&attr);
+        return NULL;
+    }
+    pthread_attr_destroy(&attr);
     on_loop(h, bring_up);
     g_hx = h;
     return h;
@@ -301,6 +379,10 @@ static void hx_stop(hx_t *h)
         return;
     }
     on_loop(h, bring_down);
+    firc_strategy_snapshot_host_free(h->strat_host);
+    h->strat_host = NULL;
+    free(h->fake_entries);
+    h->fake_entries = NULL;
     firc_loop_stop(h->loop);
     pthread_join(h->thread, NULL);
     firc_httpd_destroy(h->http);
@@ -334,6 +416,14 @@ static char g_wake_dir[64];
 static void teardown(void *ud)
 {
     (void)ud;
+    g_clear_err = FIRC_OK;
+    g_ap_override = false;
+    memset(&g_ap_value, 0, sizeof g_ap_value);
+    g_apply_fail = false;
+    g_states_override = false;
+    g_states_id[0] = 0;
+    g_states_status = -1;
+    g_states_why[0] = 0;
     hx_stop(g_hx);
     g_wan_name = NULL;
     g_with_pipeline = false;
@@ -1721,8 +1811,6 @@ static void start_live_desync(void)
     setenv("FAKE_EVENTS", DSY_EVENTS, 1);
 }
 
-static firc_err_t g_clear_err = FIRC_OK;
-
 firc_err_t __real_firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
 firc_err_t __wrap_firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
 
@@ -1871,6 +1959,50 @@ bool __wrap_firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id)
 {
     snprintf(g_fb_asked, sizeof g_fb_asked, "%s", id);
     return g_fb_up >= 0 ? g_fb_up == 1 : __real_firc_tunrun_fallback_up(t, id);
+}
+
+bool __real_firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out);
+bool __wrap_firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out);
+
+bool __wrap_firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out)
+{
+    if (g_ap_override) {
+        if (out != NULL) {
+            *out = g_ap_value;
+        }
+        return true;
+    }
+    return __real_firc_tunrun_applied(t, id, out);
+}
+
+firc_err_t __real_firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want);
+firc_err_t __wrap_firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want);
+
+firc_err_t __wrap_firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
+{
+    if (g_apply_fail) {
+        return FIRC_ERR_NOMEM;
+    }
+    return __real_firc_tunrun_apply(t, want);
+}
+
+size_t __real_firc_tunrun_states(const firc_tunrun_t *t, firc_tun_state_t *out, size_t cap);
+size_t __wrap_firc_tunrun_states(const firc_tunrun_t *t, firc_tun_state_t *out, size_t cap);
+
+size_t __wrap_firc_tunrun_states(const firc_tunrun_t *t, firc_tun_state_t *out, size_t cap)
+{
+    size_t n = __real_firc_tunrun_states(t, out, cap);
+    if (g_states_override) {
+        for (size_t i = 0; i < n && i < cap; i++) {
+            if (strcmp(out[i].id, g_states_id) == 0) {
+                if (g_states_status >= 0) {
+                    out[i].status = (firc_tun_status_t)g_states_status;
+                }
+                snprintf(out[i].why, sizeof out[i].why, "%s", g_states_why);
+            }
+        }
+    }
+    return n;
 }
 
 #define DSY_FB_LIVE                                                                                                   \
@@ -2985,6 +3117,700 @@ TEST speedtest_runs_one_at_a_time_and_cancels(void)
     PASS();
 }
 
+#define API_D1_TCP1 "d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc"
+#define API_D1_TCP_NOOP "d1:259bea637e64e6d3af65d7fe4b0ad5cf0dd9f50f9f21f89501931755ae5b650b"
+#define API_D1_QUIC_NOOP "d1:785db20edb9c978cfbba7a2de2d11efa313bdc19034321fe289e23d045119227"
+#define API_D2_GOLDEN "d2:576731815bd93a9821df09fdc2fe73c71bbe824e2cde85ef33ffba5d960039bd"
+
+static void manual_put_body(char *out, size_t cap, const char *id, const char *extra)
+{
+    snprintf(out, cap,
+             "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+             "\"strategyMode\":\"manual\",\"strategy\":\"%s\"%s}]}",
+             id, extra != NULL ? extra : "");
+}
+
+/* catches: manual fields missing from JSON/YAML round-trip, state applied fields wrong, manual clear
+   touching the file, or manual->auto leaving the new keys behind */
+TEST manual_tunnel_api_roundtrip_state_desync_and_clear(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, NULL);
+    ASSERT(snap != NULL);
+    char body[512];
+    manual_put_body(body, sizeof body, API_D1_TCP1, NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("manual", at(td, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "strategy")->valuestring);
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("manual", at(td, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "strategy")->valuestring);
+    cJSON_Delete(ans);
+
+    char raw[4096];
+    slurp(g_hx->path, raw, sizeof raw);
+    ASSERT(strstr(raw, "strategyMode: manual\n") != NULL);
+    ASSERT(strstr(raw, "strategy: \"" API_D1_TCP1 "\"\n") != NULL);
+    firc_tunnels_t saved = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, saved.t[0].strategy_mode);
+    ASSERT_STR_EQ(API_D1_TCP1, saved.t[0].strategy);
+    firc_tunnels_free(&saved);
+
+    ASSERT(wait_for_status("d", "up", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("manual", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "appliedStrategy")->valuestring);
+    cJSON_Delete(ans);
+
+    mkdir(g_hx->cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", g_hx->cache, 1);
+    char mem[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", g_hx->cache);
+    write_file(mem, "DSYM");
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(at(ans, "keys"), "[]"));
+    ASSERT_STR_EQ("manual", at(ans, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(ans, "strategy")->valuestring);
+    const cJSON *info = at(ans, "strategyInfo");
+    ASSERT(info != NULL);
+    ASSERT_STR_EQ(API_D1_TCP1, at(info, "id")->valuestring);
+    ASSERT_STR_EQ("desync1", at(info, "engine")->valuestring);
+    ASSERT_STR_EQ("Golden #1", at(info, "name")->valuestring);
+    ASSERT(cJSON_IsTrue(at(info, "valid")));
+    ASSERT(cJSON_IsTrue(at(info, "compatible")));
+    ASSERT_STR_EQ("", at(info, "unavailableReason")->valuestring);
+    ASSERT(at(ans, "groups") == NULL);
+    cJSON_Delete(ans);
+
+    ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a manual tunnel has no strategy memory\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(0, access(mem, F_OK));
+    /* The guard inside firc_tunrun_desync_clear maps to the same 409 if it is reached directly. */
+    g_clear_err = FIRC_ERR_INVAL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a manual tunnel has no strategy memory\"}"));
+    cJSON_Delete(ans);
+    g_clear_err = FIRC_OK;
+
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT(at(td, "strategyMode") == NULL);
+    ASSERT(at(td, "strategy") == NULL);
+    cJSON_Delete(ans);
+    slurp(g_hx->path, raw, sizeof raw);
+    ASSERT(strstr(raw, "strategyMode") == NULL);
+    ASSERT(strstr(raw, "strategy") == NULL);
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT(wait_for_status("d", "up", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("auto", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    ASSERT_EQ(0, access(mem, F_OK));
+    /* Explicit strategyMode auto is canonical: 200 and no new keys in the response or YAML. */
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                            "\"strategyMode\":\"auto\"}]}", &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT(at(td, "strategyMode") == NULL && at(td, "strategy") == NULL);
+    cJSON_Delete(ans);
+    slurp(g_hx->path, raw, sizeof raw);
+    ASSERT(strstr(raw, "strategyMode") == NULL && strstr(raw, "strategy") == NULL);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    PASS();
+}
+
+/* catches: manual PUT accepted without the catalog or with a missing/incompatible/D2 strategy, wrong field/error */
+TEST manual_put_validation_errors_are_exact(void)
+{
+    /* No catalog: only auto works and no new fields appear. */
+    ASSERT(hx_start(NULL, 0) != NULL);
+    char body[512];
+    manual_put_body(body, sizeof body, API_D1_TCP1, NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"strategy catalog is not available\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    char starts[512];
+    slurp(g_hx->starts, starts, sizeof starts);
+    ASSERT(strstr(starts, "tunvless") == NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(at(td, "strategyMode") == NULL && at(td, "strategy") == NULL);
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+
+    /* D1 catalog: shape/invariant errors and static compatibility. */
+    ASSERT(hx_start(NULL, 0) != NULL);
+    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, NULL);
+    ASSERT(snap != NULL);
+    ans = NULL;
+    manual_put_body(body, sizeof body, "d1:0000000000000000000000000000000000000000000000000000000000000000", NULL);
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"no strategy with this id\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,\"strategyMode\":7}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a string\",\"field\":\"strategyMode\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                                   "\"strategyMode\":\"manual\",\"strategy\":true}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a string\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"a\",\"device\":\"tunvless1\",\"enable\":false,"
+                                   "\"strategyMode\":\"manual\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"only a desync tunnel has a strategy\",\"field\":\"strategyMode\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                                   "\"strategyMode\":\"manual\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"required in manual mode\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                                   "\"strategy\":\"" API_D1_TCP1 "\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"only in manual mode\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                                   "\"strategyMode\":\"Manual\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"auto or manual\",\"field\":\"strategyMode\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true,"
+                                   "\"strategyMode\":\"manual\",\"strategy\":\"d1:ABC\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"d1:<64 hex> or d2:<64 hex>\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+
+    firc_snapshot_t *fake = hx_fake_snapshot(g_hx, snap);
+    ASSERT(fake != NULL);
+    const firc_snapshot_entry_t *real = strat_test_d1(snap, FIRC_PROTO_TCP, 1);
+    ASSERT(real != NULL);
+    firc_snapshot_entry_t *mut = &fake->entries[real - snap->entries];
+    mut->compatible = false;
+    snprintf(mut->unavailable_reason, sizeof mut->unavailable_reason, "%s", "static requirement missing");
+    ans = NULL;
+    manual_put_body(body, sizeof body, API_D1_TCP1, NULL);
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"static requirement missing\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    slurp(g_hx->starts, starts, sizeof starts);
+    ASSERT(strstr(starts, "tunvless") == NULL);
+
+    mut->valid = false;
+    snprintf(mut->unavailable_reason, sizeof mut->unavailable_reason, "%s", "invalid strategy metadata");
+    ans = NULL;
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"invalid strategy metadata\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    hx_stop(g_hx);
+
+    /* D2 catalog: rejected normally and even when artifically marked compatible. */
+    ASSERT(hx_start(NULL, 0) != NULL);
+    snap = hx_attach_snapshot(g_hx, STRAT_TEST_D2_DOC);
+    ASSERT(snap != NULL);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
+    ASSERT(d2 != NULL);
+    ans = NULL;
+    manual_put_body(body, sizeof body, d2->id, NULL);
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"desync2 engine is not available in this build\","
+                          "\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    fake = hx_fake_snapshot(g_hx, snap);
+    ASSERT(fake != NULL);
+    firc_snapshot_entry_t *d2mut = &fake->entries[d2 - snap->entries];
+    d2mut->compatible = true;
+    d2mut->unavailable_reason[0] = '\0';
+    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"desync2 engine is not available in this build\","
+                          "\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    slurp(g_hx->starts, starts, sizeof starts);
+    ASSERT(strstr(starts, "tunvless") == NULL);
+    PASS();
+}
+
+/* catches: startup with a manual ID absent from the catalog crashing, auto neighbours broken, or
+   /desync strategyInfo invented without a snapshot */
+TEST manual_startup_missing_catalog_get_state_and_desync(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n    strategyMode: manual\n"
+                    "    strategy: \"" API_D1_TCP1 "\"\n", 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("manual", at(td, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "strategy")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "bad_config", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("bad_config", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("strategy catalog is not available", at(td, "why")->valuestring);
+    ASSERT_STR_EQ("error", at(td, "strategyApplyState")->valuestring);
+    ASSERT(at(td, "appliedStrategyMode") == NULL);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(at(ans, "keys"), "[]"));
+    ASSERT_STR_EQ("manual", at(ans, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(ans, "strategy")->valuestring);
+    ASSERT(at(ans, "strategyInfo") == NULL);
+    ASSERT(at(ans, "groups") == NULL);
+    cJSON_Delete(ans);
+    /* Attaching the static catalog later enriches /desync static info only; the start error stays. */
+    ASSERT(hx_attach_snapshot(g_hx, NULL) != NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    const cJSON *info = at(ans, "strategyInfo");
+    ASSERT(info != NULL);
+    ASSERT_STR_EQ(API_D1_TCP1, at(info, "id")->valuestring);
+    ASSERT_STR_EQ("desync1", at(info, "engine")->valuestring);
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("error", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("strategy catalog is not available", at(td, "why")->valuestring);
+    cJSON_Delete(ans);
+    unsetenv("FAKE_MODE");
+    PASS();
+}
+
+/* catches: manual /desync strategyInfo missing static D2 metadata or its static reason */
+TEST manual_desync_strategy_info_is_static_for_d2(void)
+{
+    firc_strategy_snapshot_host_t *probe = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(probe != NULL);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(strat_test_snap(probe));
+    ASSERT(d2 != NULL);
+    char id[FIRC_STRATEGY_ID_BUF];
+    snprintf(id, sizeof id, "%s", d2->id);
+    firc_strategy_snapshot_host_free(probe);
+    char doc[512];
+    snprintf(doc, sizeof doc,
+             "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+             "    strategyMode: manual\n    strategy: \"%s\"\n",
+             id);
+    ASSERT(hx_start(doc, 0) != NULL);
+    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, STRAT_TEST_D2_DOC);
+    ASSERT(snap != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT(same_json(at(ans, "keys"), "[]"));
+    const cJSON *info = at(ans, "strategyInfo");
+    ASSERT(info != NULL);
+    ASSERT_STR_EQ(id, at(info, "id")->valuestring);
+    ASSERT_STR_EQ("desync2", at(info, "engine")->valuestring);
+    ASSERT(cJSON_IsTrue(at(info, "valid")));
+    ASSERT(cJSON_IsFalse(at(info, "compatible")));
+    ASSERT_STR_EQ("desync2 engine is not available in this build", at(info, "unavailableReason")->valuestring);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: state classification confusing saved and applied, or applied fields inferred from saved */
+TEST state_apply_states_pending_applied_off_real(void)
+{
+    setenv("FAKE_MODE", "noread", 1);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT(hx_attach_snapshot(g_hx, NULL) != NULL);
+    char body[512];
+    manual_put_body(body, sizeof body, API_D1_TCP1, NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("starting", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("pending", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("manual", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "appliedStrategy")->valuestring);
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT(hx_attach_snapshot(g_hx, NULL) != NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("manual", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "appliedStrategy")->valuestring);
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+
+    ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0) != NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("off", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("off", at(td, "strategyApplyState")->valuestring);
+    ASSERT(at(td, "appliedStrategyMode") == NULL);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    unsetenv("FAKE_MODE");
+    PASS();
+}
+
+/* catches: saved != applied reported as applied, missing old applied fields, or why altered/dropped */
+TEST state_saved_not_applied_old_process_and_overlap_seams(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, NULL);
+    ASSERT(snap != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+
+    /* PUT 500 saved, not applied: GET /tunnels shows the new saved set while /state reports the old child. */
+    g_apply_fail = true;
+    char body[512];
+    manual_put_body(body, sizeof body, API_D1_TCP1, NULL);
+    ans = NULL;
+    ASSERT_EQ(500, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"saved, but not applied\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("manual", at(td, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "strategy")->valuestring);
+    cJSON_Delete(ans);
+    char raw[4096];
+    slurp(g_hx->path, raw, sizeof raw);
+    ASSERT(strstr(raw, "strategyMode: manual\n") != NULL);
+    ASSERT(strstr(raw, "strategy: \"" API_D1_TCP1 "\"\n") != NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("not_applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("auto", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    g_apply_fail = false;
+    /* The next save applies and switches to the new saved configuration. */
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("manual", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(td, "appliedStrategy")->valuestring);
+    cJSON_Delete(ans);
+
+    /* B-4 overlap seam: supervisor rejects a new save while the old child keeps running. */
+    hx_stop(g_hx);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT(hx_attach_snapshot(g_hx, NULL) != NULL);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+    memset(&g_ap_value, 0, sizeof g_ap_value);
+    g_ap_value.known = true;
+    g_ap_value.has_child = true;
+    g_ap_value.live = true;
+    g_ap_value.run_cfg_known = true;
+    g_ap_value.rejected = true;
+    g_ap_value.mode = FIRC_STRATEGY_AUTO;
+    g_ap_override = true;
+    snprintf(g_states_id, sizeof g_states_id, "%s", "d");
+    g_states_status = FIRC_TUN_ST_UP;
+    snprintf(g_states_why, sizeof g_states_why, "%s",
+             "SET_LIMIT: admission refused before spawn: others=1024 old=2048 new=2048 ledger=...");
+    g_states_override = true;
+    g_apply_fail = true;
+    ans = NULL;
+    ASSERT_EQ(500, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"saved, but not applied\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT(td != NULL);
+    ASSERT_STR_EQ("up", at(td, "status")->valuestring);
+    ASSERT_STR_EQ("SET_LIMIT: admission refused before spawn: others=1024 old=2048 new=2048 ledger=...",
+                  at(td, "why")->valuestring);
+    ASSERT_STR_EQ("error", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("auto", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    ASSERT(at(td, "budget") == NULL && at(td, "ledger") == NULL && at(td, "reservation") == NULL &&
+           at(td, "limits") == NULL);
+    cJSON_Delete(ans);
+    g_ap_override = false;
+    g_states_override = false;
+    g_apply_fail = false;
+
+    /* Pending with no child: saved manual matches the run config, but applied fields stay absent. */
+    memset(&g_ap_value, 0, sizeof g_ap_value);
+    g_ap_value.known = true;
+    g_ap_value.has_child = false;
+    g_ap_value.run_cfg_known = true;
+    g_ap_value.mode = FIRC_STRATEGY_MANUAL;
+    snprintf(g_ap_value.strategy, sizeof g_ap_value.strategy, "%s", API_D1_TCP1);
+    g_ap_override = true;
+    g_states_status = FIRC_TUN_ST_BACKOFF;
+    g_states_why[0] = 0;
+    g_states_override = true;
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    ASSERT_STR_EQ("pending", at(td, "strategyApplyState")->valuestring);
+    ASSERT(at(td, "appliedStrategyMode") == NULL);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    g_ap_override = false;
+    g_states_override = false;
+    unsetenv("FAKE_MODE");
+    PASS();
+}
+
+/* catches: a failed apply for a newly saved tunnel losing it from /tunnels or crashing state iteration */
+TEST state_saved_set_with_a_new_tunnel_after_refused_apply(void)
+{
+    setenv("FAKE_MODE", "desync", 1);
+    ASSERT(hx_start(NULL, 0) != NULL);
+    ASSERT(hx_attach_snapshot(g_hx, NULL) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+    g_apply_fail = true;
+    ans = NULL;
+    ASSERT_EQ(500, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true},"
+                            "{\"id\":\"e\",\"device\":\"tunvless1\",\"desync\":true}]}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"saved, but not applied\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT(tunnel_named(ans, "d") != NULL && tunnel_named(ans, "e") != NULL);
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *td = tunnel_named(ans, "d");
+    const cJSON *te = tunnel_named(ans, "e");
+    ASSERT(td != NULL && te != NULL);
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("not_applied", at(te, "strategyApplyState")->valuestring);
+    ASSERT(at(te, "appliedStrategyMode") == NULL);
+    ASSERT(at(te, "appliedStrategy") == NULL);
+    ASSERT_STR_EQ("off", at(te, "status")->valuestring);
+    cJSON_Delete(ans);
+    g_apply_fail = false;
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true},"
+                            "{\"id\":\"e\",\"device\":\"tunvless1\",\"desync\":true}]}", &ans));
+    cJSON_Delete(ans);
+    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_status("e", "up", 3000));
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    td = tunnel_named(ans, "d");
+    te = tunnel_named(ans, "e");
+    ASSERT_STR_EQ("applied", at(td, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("applied", at(te, "strategyApplyState")->valuestring);
+    ASSERT_STR_EQ("auto", at(td, "appliedStrategyMode")->valuestring);
+    ASSERT(at(td, "appliedStrategy") == NULL);
+    cJSON_Delete(ans);
+    unsetenv("FAKE_MODE");
+    PASS();
+}
+
+/* catches: auto D1 rows not enriched from the snapshot, id 0 losing its no-op identity, or wrong rows */
+TEST desync_snapshot_auto_with_snapshot_enriches_d1_rows(void)
+{
+    long at = (long)time(NULL);
+    char ev[1024];
+    snprintf(ev, sizeof ev,
+             "{\"type\":\"dsy\",\"key\":\"t7.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":%ld,\"keys\":4}\n"
+             "{\"type\":\"dsy\",\"key\":\"noop-tcp.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":%ld,\"keys\":4}\n"
+             "{\"type\":\"dsy\",\"key\":\"noop-quic.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":%ld,"
+             "\"proto\":\"quic\",\"keys\":4}\n"
+             "{\"type\":\"dsy\",\"key\":\"q4.example\",\"id\":4,\"wins\":5,\"losses\":2,\"at\":%ld,"
+             "\"proto\":\"quic\",\"closed\":true,\"keys\":4}",
+             at, at + 1, at + 2, at + 3);
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_EVENTS", ev, 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    const firc_snapshot_t *snap = hx_attach_snapshot(g_hx, NULL);
+    ASSERT(snap != NULL);
+    const firc_snapshot_entry_t *e7 = strat_test_d1(snap, FIRC_PROTO_TCP, 7);
+    const firc_snapshot_entry_t *e0t = strat_test_d1(snap, FIRC_PROTO_TCP, 0);
+    const firc_snapshot_entry_t *e0q = strat_test_d1(snap, FIRC_PROTO_QUIC, 0);
+    const firc_snapshot_entry_t *e4q = strat_test_d1(snap, FIRC_PROTO_QUIC, 4);
+    ASSERT(e7 != NULL && e0t != NULL && e0q != NULL && e4q != NULL);
+    ASSERT_STR_EQ("Golden #7", e7->name);
+    ASSERT_STR_EQ("None (TCP)", e0t->name);
+    ASSERT_STR_EQ("None (QUIC)", e0q->name);
+    ASSERT(wait_desync_keys("d", 4, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    char want[4096];
+    snprintf(want, sizeof want,
+             "{\"keys\":["
+             "{\"key\":\"q4.example\",\"id\":4,\"wins\":5,\"losses\":2,\"at\":%ld,\"proto\":\"quic\",\"closed\":true,"
+             "\"engine\":\"desync1\",\"strategyId\":\"%s\",\"strategyName\":\"%s\"},"
+             "{\"key\":\"t7.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":%ld,\"proto\":\"tcp\",\"closed\":false,"
+             "\"engine\":\"desync1\",\"strategyId\":\"%s\",\"strategyName\":\"%s\"},"
+             "{\"key\":\"noop-quic.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":%ld,\"proto\":\"quic\",\"closed\":false,"
+             "\"engine\":\"desync1\",\"strategyId\":\"%s\",\"strategyName\":\"%s\"},"
+             "{\"key\":\"noop-tcp.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":%ld,\"proto\":\"tcp\",\"closed\":false,"
+             "\"engine\":\"desync1\",\"strategyId\":\"%s\",\"strategyName\":\"%s\"}]}",
+             at + 3, e4q->id, e4q->name, at, e7->id, e7->name, at + 2, e0q->id, e0q->name, at + 1, e0t->id, e0t->name);
+    ASSERT(same_json(ans, want));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
+    unsetenv("FAKE_MODE");
+    PASS();
+}
+
+/* catches: X-04 D2 rows carrying id/id:0/null or missing engine/strategyId/strategyName */
+TEST x04_desync_row_serializer_d1_and_d2_forms(void)
+{
+    firc_desync_row_t row;
+    memset(&row, 0, sizeof row);
+    row.key = "example.com";
+    row.d2 = true;
+    row.strategy_id = API_D2_GOLDEN;
+    row.strategy_name = "Split TLS record";
+    row.wins = 2;
+    row.losses = 0;
+    row.at = 1790000002;
+    row.quic = false;
+    row.closed = false;
+    cJSON *o = firc_desync_row_json(&row);
+    ASSERT(o != NULL);
+    ASSERT_STR_EQ("desync2", at(o, "engine")->valuestring);
+    ASSERT_STR_EQ(API_D2_GOLDEN, at(o, "strategyId")->valuestring);
+    ASSERT_STR_EQ("Split TLS record", at(o, "strategyName")->valuestring);
+    ASSERT(cJSON_GetObjectItemCaseSensitive(o, "id") == NULL);
+    ASSERT(cJSON_GetObjectItem(o, "id") == NULL);
+    ASSERT_STR_EQ("tcp", at(o, "proto")->valuestring);
+    ASSERT(at(o, "via") == NULL);
+    cJSON_Delete(o);
+
+    row.strategy_name = NULL;
+    row.via = FIRC_DSY_VIA_FALLBACK;
+    row.learning = true;
+    row.retry_at = 42;
+    row.quic = true;
+    row.closed = true;
+    o = firc_desync_row_json(&row);
+    ASSERT(o != NULL);
+    ASSERT(at(o, "strategyName") != NULL && cJSON_IsString(at(o, "strategyName")));
+    ASSERT_STR_EQ("", at(o, "strategyName")->valuestring);
+    ASSERT(cJSON_GetObjectItemCaseSensitive(o, "id") == NULL);
+    ASSERT_STR_EQ("fallback", at(o, "via")->valuestring);
+    ASSERT(cJSON_IsTrue(at(o, "learning")));
+    ASSERT_EQ(42, at(o, "retryAt")->valueint);
+    ASSERT(cJSON_IsTrue(at(o, "closed")));
+    cJSON_Delete(o);
+
+    memset(&row, 0, sizeof row);
+    row.key = "old.example";
+    row.id = 0;
+    row.wins = 3;
+    row.losses = 0;
+    row.at = 1790000003;
+    o = firc_desync_row_json(&row);
+    ASSERT(o != NULL);
+    ASSERT_EQ(0, at(o, "id")->valueint);
+    ASSERT(at(o, "engine") == NULL);
+    ASSERT(at(o, "strategyId") == NULL);
+    ASSERT(at(o, "strategyName") == NULL);
+    cJSON_Delete(o);
+
+    row.id = 7;
+    row.have_strategy = true;
+    row.strategy_id = API_D1_TCP1;
+    row.strategy_name = "Golden #1";
+    o = firc_desync_row_json(&row);
+    ASSERT(o != NULL);
+    ASSERT_EQ(7, at(o, "id")->valueint);
+    ASSERT_STR_EQ("desync1", at(o, "engine")->valuestring);
+    ASSERT_STR_EQ(API_D1_TCP1, at(o, "strategyId")->valuestring);
+    ASSERT_STR_EQ("Golden #1", at(o, "strategyName")->valuestring);
+    cJSON_Delete(o);
+    PASS();
+}
+
+/* catches: the API mapping FIRC_ERR_INVAL from the clear guard to a non-409 error */
+TEST clear_route_maps_guard_inval_to_manual_409(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    g_clear_err = FIRC_ERR_INVAL;
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/d/desync/clear", NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"a manual tunnel has no strategy memory\"}"));
+    cJSON_Delete(ans);
+    g_clear_err = FIRC_OK;
+    unsetenv("FAKE_EVENTS");
+    PASS();
+}
+
 SUITE(tunnels_api)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -3078,6 +3904,16 @@ SUITE(tunnels_api)
     RUN_TEST(speedtest_refuses_nodes_the_tunnel_does_not_use);
     RUN_TEST(speedtest_with_an_over_long_key_is_a_bad_request);
     RUN_TEST(speedtest_runs_one_at_a_time_and_cancels);
+    RUN_TEST(manual_tunnel_api_roundtrip_state_desync_and_clear);
+    RUN_TEST(manual_put_validation_errors_are_exact);
+    RUN_TEST(manual_startup_missing_catalog_get_state_and_desync);
+    RUN_TEST(manual_desync_strategy_info_is_static_for_d2);
+    RUN_TEST(state_apply_states_pending_applied_off_real);
+    RUN_TEST(state_saved_not_applied_old_process_and_overlap_seams);
+    RUN_TEST(state_saved_set_with_a_new_tunnel_after_refused_apply);
+    RUN_TEST(desync_snapshot_auto_with_snapshot_enriches_d1_rows);
+    RUN_TEST(x04_desync_row_serializer_d1_and_d2_forms);
+    RUN_TEST(clear_route_maps_guard_inval_to_manual_409);
 }
 
 GREATEST_MAIN_DEFS();

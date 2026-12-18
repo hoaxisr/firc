@@ -1,6 +1,7 @@
 #define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier): pipe2() */
 #include "greatest.h"
 #include "tmpdirs.h"
+#include "strategy_test_util.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -6356,6 +6357,489 @@ TEST tunsup_svc_refuses_a_desync_tunnel_and_bad_sets(void)
     PASS();
 }
 
+static bool argv_has_within(const char *needle, int ms)
+{
+    int64_t end = now_ms() + ms;
+    char buf[1024];
+    while (now_ms() < end) {
+        read_file(g_argv, buf, sizeof buf);
+        if (strstr(buf, needle) != NULL) {
+            return true;
+        }
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
+static int starts_count_wait(const char *dev, int want, int ms)
+{
+    int64_t end = now_ms() + ms;
+    char buf[1024];
+    int n = 0;
+    while (now_ms() < end) {
+        read_file(g_starts, buf, sizeof buf);
+        n = count_starts(buf, dev);
+        if (n >= want) {
+            return n;
+        }
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return n;
+}
+
+static void set_manual(firc_tunnel_t *t, const char *id)
+{
+    t->desync = true;
+    t->strategy_mode = FIRC_STRATEGY_MANUAL;
+    snprintf(t->strategy, sizeof t->strategy, "%s", id);
+}
+
+static const char *mode_id(const firc_snapshot_t *snap, uint32_t proto, uint8_t slot)
+{
+    const firc_snapshot_entry_t *e = strat_test_d1(snap, proto, slot);
+    return e != NULL ? e->id : NULL;
+}
+
+/* catches: a snapshot attached to the supervisor changing the auto desync argv */
+TEST auto_desync_argv_unchanged_with_snapshot(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 300);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-mem\n"
+                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n",
+                  buf);
+    ASSERT(strstr(buf, "--desync-pin") == NULL);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, ap.mode);
+    ASSERT_STR_EQ("", ap.strategy);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: a manual D1 slot missing from argv, a wrong protocol/range, or --desync-mem leaking in */
+TEST manual_d1_argv_every_slot_has_no_memory_file(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    for (int q = 0; q < 2; q++) {
+        uint32_t proto = q ? FIRC_PROTO_QUIC : FIRC_PROTO_TCP;
+        uint8_t max_slot = q ? 24 : 45;
+        for (uint8_t slot = 0; slot <= max_slot; slot++) {
+            const char *id = mode_id(snap, proto, slot);
+            ASSERT(id != NULL);
+            firc_tunnel_t t;
+            tun_init(&t, "d", 4, NULL, 0);
+            set_manual(&t, id);
+            firc_tunnels_t set = {.t = &t, .n = 1};
+            static rec_t r;
+            rec_open(&r);
+            firc_tunsup_set_strategies(r.s, snap);
+            ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+            char want[40];
+            snprintf(want, sizeof want, "--desync-pin\n%s:%u\n", q ? "quic" : "tcp", (unsigned)slot);
+            ASSERTm(want, argv_has_within(want, 2000));
+            char buf[1024];
+            read_file(g_argv, buf, sizeof buf);
+            char exact[256];
+            snprintf(exact, sizeof exact,
+                     "--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-pin\n%s:%u\n",
+                     q ? "quic" : "tcp", (unsigned)slot);
+            ASSERT_STR_EQm(exact, exact, buf);
+            ASSERT(strstr(buf, "--desync-mem") == NULL);
+            rec_close(&r);
+        }
+    }
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: fallback mark dropped for a manual tunnel, or the memory file path still consulted */
+TEST manual_d1_argv_with_fallback_mark_has_no_memory_file(void)
+{
+    env_setup("desync");
+    char cache[160];
+    snprintf(cache, sizeof cache, "%s/cache", g_dir);
+    mkdir(cache, 0700);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *id = mode_id(snap, FIRC_PROTO_TCP, 7);
+    ASSERT(id != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    uint32_t dfb[] = {0x2a};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, dfb));
+    run_ms(&r, 300);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-pin\ntcp:7\n"
+                  "--desync-fallback-mark\n0x2a\n",
+                  buf);
+    ASSERT(strstr(buf, "--desync-mem") == NULL);
+    char mem[192];
+    snprintf(mem, sizeof mem, "%s/d.desync", cache);
+    ASSERT_EQ(-1, access(mem, F_OK));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: a bad manual config starting a child, touching a neighbour, or a wrong why */
+TEST manual_missing_catalog_rejected_before_spawn_and_neighbour_runs(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    log_to_file();
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}", 1);
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "d", 4, NULL, 0);
+    set_manual(&t[0], "d1:0000000000000000000000000000000000000000000000000000000000000000");
+    char *links[] = {"vless://u@h:443#a"};
+    tun_init(&t[1], "a", 5, links, 1);
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t bad = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, bad.status);
+    ASSERT_STR_EQ("strategy catalog is not available", bad.why);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && !ap.live && !ap.run_cfg_known && ap.rejected);
+    ASSERT(firc_tunsup_applied(r.s, "zz", &ap) == false);
+    ASSERT(!ap.known);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(0, count_starts(starts, "tunvless4"));
+    ASSERT_EQ(1, count_starts(starts, "tunvless5"));
+    log_done();
+    char logbuf[4096];
+    read_file(g_log, logbuf, sizeof logbuf);
+    ASSERT(strstr(logbuf, "ERR tunvless4: strategy refused, not started: strategy catalog is not available\n") != NULL);
+    ASSERT_EQ(1, count_of(logbuf, "strategy refused, not started: strategy catalog is not available"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static bool manual_rejected_with(const firc_snapshot_t *snap, const char *id, const char *want_why)
+{
+    env_setup("desync");
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    int ok = firc_tunsup_apply(r.s, &set, NULL, NULL) == FIRC_OK;
+    firc_tun_state_t st = state_of(r.s, "d");
+    firc_tun_applied_t ap;
+    (void)firc_tunsup_applied(r.s, "d", &ap);
+    char starts[256];
+    read_file(g_starts, starts, sizeof starts);
+    ok = ok && st.status == FIRC_TUN_ST_BAD_CONFIG && strcmp(st.why, want_why) == 0 && !firc_tunsup_has_child(r.s, "d") &&
+         ap.known && !ap.has_child && !ap.run_cfg_known && ap.rejected && strstr(starts, "tunvless4") == NULL;
+    if (!ok) {
+        fprintf(stderr, "manual reject: status=%d why=\"%s\"\\n", (int)st.status, st.why);
+    }
+    rec_close(&r);
+    ok = ok && no_children();
+    env_teardown();
+    return ok;
+}
+
+/* catches: lenient static validation, D2 activation before PR-4, or an artificial compat bypass */
+TEST manual_catalog_reasons_are_exact(void)
+{
+    firc_strategy_snapshot_host_t *d1 = strat_test_host(NULL);
+    ASSERT(d1 != NULL);
+    const firc_snapshot_t *d1_snap = strat_test_snap(d1);
+    const char *tcp1 = mode_id(d1_snap, FIRC_PROTO_TCP, 1);
+    ASSERT(tcp1 != NULL);
+
+    firc_snapshot_t invalid_fake;
+    firc_snapshot_entry_t *invalid_entries = strat_test_clone_entries(d1_snap, &invalid_fake);
+    ASSERT(invalid_entries != NULL);
+    const firc_snapshot_entry_t *real = strat_test_d1(d1_snap, FIRC_PROTO_TCP, 1);
+    firc_snapshot_entry_t *mut = &invalid_entries[real - d1_snap->entries];
+    mut->compatible = false;
+    snprintf(mut->unavailable_reason, sizeof mut->unavailable_reason, "%s", "static requirement missing");
+    ASSERT(manual_rejected_with(d1_snap, "d1:0000000000000000000000000000000000000000000000000000000000000000",
+                                "no strategy with this id"));
+    ASSERT(manual_rejected_with(&invalid_fake, tcp1, "static requirement missing"));
+    free(invalid_entries);
+
+    firc_strategy_snapshot_host_t *both = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(both != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(both);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
+    ASSERT(d2 != NULL);
+    ASSERT(manual_rejected_with(snap, d2->id, "desync2 engine is not available in this build"));
+
+    firc_snapshot_t fake;
+    firc_snapshot_entry_t *entries = strat_test_clone_entries(snap, &fake);
+    ASSERT(entries != NULL);
+    firc_snapshot_entry_t *e = &entries[d2 - snap->entries];
+    e->compatible = true;
+    e->unavailable_reason[0] = '\0';
+    ASSERT(manual_rejected_with(&fake, d2->id, "desync2 engine is not available in this build"));
+    free(entries);
+    firc_strategy_snapshot_host_free(both);
+    firc_strategy_snapshot_host_free(d1);
+    PASS();
+}
+
+/* catches: a stale why/flag after fixing the config, or no retry after a refusal */
+TEST manual_refusal_recovers_after_a_valid_config_and_clears_why(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, "d1:0000000000000000000000000000000000000000000000000000000000000000");
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "d").status);
+    ASSERT_STR_EQ("no strategy with this id", state_of(r.s, "d").why);
+
+    const char *id = mode_id(snap, FIRC_PROTO_TCP, 1);
+    ASSERT(id != NULL);
+    set_manual(&t, id);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_STARTING, st.status);
+    ASSERT_STR_EQ("", st.why);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id, ap.strategy);
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.live && ap.has_child && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id, ap.strategy);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(1, count_starts(starts, "tunvless4"));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: applied accessor reporting the desired cfg during a terminating overlap or after a reap */
+TEST applied_accessor_keeps_the_old_child_until_reaped(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("noread");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *id7 = mode_id(snap, FIRC_PROTO_TCP, 7);
+    const char *id45 = mode_id(snap, FIRC_PROTO_TCP, 45);
+    ASSERT(id7 != NULL && id45 != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id7);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id7, ap.strategy);
+    ASSERT_EQ(FIRC_TUN_ST_STARTING, state_of(r.s, "d").status);
+    ASSERT_EQ(1, starts_count_wait("tunvless4", 1, 1000));
+
+    /* Reconfigure to another strategy while the old child is still alive: the applied view must stay old. */
+    set_manual(&t, id45);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id7, ap.strategy);
+
+    run_ms(&r, 400);
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id45, ap.strategy);
+    ASSERT_EQ(2, starts_count_wait("tunvless4", 2, 1000));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: the applied state lost across exit/backoff or rewritten without a new spawn */
+TEST applied_accessor_tracks_ready_exit_backoff_and_rejected_config(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *id7 = mode_id(snap, FIRC_PROTO_TCP, 7);
+    ASSERT(id7 != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id7);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT_EQ(FIRC_TUN_ST_STARTING, state_of(r.s, "d").status);
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id7, ap.strategy);
+
+    /* A config edit that cannot resolve must not overwrite the tracked run config, and rejects cleanly. */
+    set_manual(&t, "d1:0000000000000000000000000000000000000000000000000000000000000000");
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("no strategy with this id", st.why);
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && !ap.live && ap.run_cfg_known && ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id7, ap.strategy);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: fallback control needing a learner/memory for a manual pinned D1 tunnel */
+TEST manual_d1_fallback_control_works_without_memory(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *id7 = mode_id(snap, FIRC_PROTO_TCP, 7);
+    ASSERT(id7 != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id7);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    uint32_t dfb[] = {0x2a};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, dfb));
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "d", FIRC_TUN_CMD_FALLBACK, "up", 2, NULL, 0));
+    run_ms(&r, 100);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "d", FIRC_TUN_CMD_FALLBACK, "down", 4, NULL, 0));
+    run_ms(&r, 100);
+    char buf[1024];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT(strstr(buf, "fallback up\n") != NULL);
+    ASSERT(strstr(buf, "fallback down\n") != NULL);
+    ASSERT(strstr(buf, "clear\n") == NULL);
+    ASSERT(strstr(buf, "epoch") == NULL);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+/* catches: crash/exit losing the last spawned config while entering backoff */
+TEST applied_accessor_survives_exit_into_backoff(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("crash");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *id7 = mode_id(snap, FIRC_PROTO_TCP, 7);
+    ASSERT(id7 != NULL);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, id7);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 500);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BACKOFF, st.status);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id7, ap.strategy);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -6538,5 +7022,15 @@ int main(int argc, char **argv)
     RUN_TEST(tunsup_svc_block_after_nodes);
     RUN_TEST(tunsup_svc_runtime_update);
     RUN_TEST(tunsup_svc_refuses_a_desync_tunnel_and_bad_sets);
+    RUN_TEST(auto_desync_argv_unchanged_with_snapshot);
+    RUN_TEST(manual_d1_argv_every_slot_has_no_memory_file);
+    RUN_TEST(manual_d1_argv_with_fallback_mark_has_no_memory_file);
+    RUN_TEST(manual_missing_catalog_rejected_before_spawn_and_neighbour_runs);
+    RUN_TEST(manual_catalog_reasons_are_exact);
+    RUN_TEST(manual_refusal_recovers_after_a_valid_config_and_clears_why);
+    RUN_TEST(applied_accessor_keeps_the_old_child_until_reaped);
+    RUN_TEST(applied_accessor_tracks_ready_exit_backoff_and_rejected_config);
+    RUN_TEST(manual_d1_fallback_control_works_without_memory);
+    RUN_TEST(applied_accessor_survives_exit_into_backoff);
     GREATEST_MAIN_END();
 }

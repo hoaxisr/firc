@@ -135,6 +135,23 @@ static bool id_ok(const char *s)
     return true;
 }
 
+/* Strict strategy ID syntax: d1:<64 lowercase hex> or d2:<64 lowercase hex> (67 bytes). */
+static bool strategy_id_ok(const char *s)
+{
+    if (s == NULL || strlen(s) != FIRC_STRATEGY_ID_LEN) {
+        return false;
+    }
+    if (strncmp(s, FIRC_STRATEGY_ID_PREFIX_D1, 3) != 0 && strncmp(s, FIRC_STRATEGY_ID_PREFIX_D2, 3) != 0) {
+        return false;
+    }
+    for (const char *p = s + 3; *p != '\0'; p++) {
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool key_echoable(const char *k)
 {
     return strlen(k) <= 32 && id_ok(k);
@@ -673,6 +690,7 @@ static firc_err_t parse_uplink(ctx_t *c, node_t *v, size_t ti, firc_tunnel_t *t)
 static void tunnel_defaults(firc_tunnel_t *t)
 {
     memset(t, 0, sizeof *t);
+    t->strategy_mode = FIRC_STRATEGY_AUTO;
     t->enable = true;
     t->uplink = FIRC_UPLINK_AUTO;
     t->active = 1;
@@ -783,6 +801,16 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
                 return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu].desyncFallback", ti);
             }
             strcpy(t->desync_fallback, buf);
+        } else if (strcmp(key, "strategyMode") == 0) {
+            if (!is_scalar(v) || (strcmp(text(v), "auto") != 0 && strcmp(text(v), "manual") != 0)) {
+                return fail(c, "auto or manual", "tunnels[%zu].strategyMode", ti);
+            }
+            t->strategy_mode = strcmp(text(v), "manual") == 0 ? FIRC_STRATEGY_MANUAL : FIRC_STRATEGY_AUTO;
+        } else if (strcmp(key, "strategy") == 0) {
+            if (!is_scalar(v) || !strategy_id_ok(text(v))) {
+                return fail(c, "d1:<64 hex> or d2:<64 hex>", "tunnels[%zu].strategy", ti);
+            }
+            snprintf(t->strategy, sizeof t->strategy, "%s", text(v));
         } else if (strcmp(key, "advanced") == 0) {
             r = parse_advanced(c, v, ti, t);
         } else if (strcmp(key, "inbounds") == 0) {
@@ -804,6 +832,18 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
     }
     if (!have_id) {
         return fail(c, "required", "tunnels[%zu].id", ti);
+    }
+    if (!t->desync && t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        return fail(c, "only a desync tunnel has a strategy", "tunnels[%zu].strategyMode", ti);
+    }
+    if (!t->desync && t->strategy[0] != '\0') {
+        return fail(c, "only a desync tunnel has a strategy", "tunnels[%zu].strategy", ti);
+    }
+    if (t->desync && t->strategy_mode == FIRC_STRATEGY_AUTO && t->strategy[0] != '\0') {
+        return fail(c, "only in manual mode", "tunnels[%zu].strategy", ti);
+    }
+    if (t->desync && t->strategy_mode == FIRC_STRATEGY_MANUAL && t->strategy[0] == '\0') {
+        return fail(c, "required in manual mode", "tunnels[%zu].strategy", ti);
     }
     drop_orphan_keys(t, t->order, &t->n_order);
     drop_orphan_keys(t, t->exclude, &t->n_exclude);
@@ -1316,6 +1356,10 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     if (t->desync_fallback[0] != '\0') {
         kv(e, "desyncFallback", t->desync_fallback, true);
     }
+    if (t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        kv(e, "strategyMode", "manual", false);
+        kv(e, "strategy", t->strategy, true);
+    }
     str(e, "advanced", false);
     map_start(e);
     kv_secs(e, "timeout", t->timeout_s);
@@ -1407,6 +1451,7 @@ bool firc_tunnel_same_argv(const firc_tunnel_t *a, const firc_tunnel_t *b)
 {
     return strcmp(a->id, b->id) == 0 && strcmp(a->device, b->device) == 0 && a->enable == b->enable &&
            a->uplink == b->uplink && strcmp(a->uplink_ref, b->uplink_ref) == 0 && a->desync == b->desync &&
+           a->strategy_mode == b->strategy_mode && strcmp(a->strategy, b->strategy) == 0 &&
            (a->desync || same_node_args(a, b)) && a->kernel_tcp == b->kernel_tcp;
 }
 

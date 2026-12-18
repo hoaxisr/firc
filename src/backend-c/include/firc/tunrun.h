@@ -75,6 +75,12 @@ bool firc_tunrun_router_of(const firc_tunrun_t *t, const char *id, firc_opkgtun_
 /* Takes subscription bodies from subs from the next apply on; NULL detaches. */
 void firc_tunrun_set_subs(firc_tunrun_t *t, firc_tunsubs_t *subs);
 
+/* Borrowed immutable catalog snapshot used for manual strategy checks; NULL when unavailable. */
+void firc_tunrun_set_strategies(firc_tunrun_t *t, const firc_snapshot_t *snap);
+
+/* Fills out with the live/last-started child's configuration; false when id has no slot. */
+bool firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out);
+
 /* Where a refresh that drops keys of gone nodes, or a switch made in the router, writes the running set; kept, not
    copied; NULL writes nothing and puts the router's switch back. */
 void firc_tunrun_set_path(firc_tunrun_t *t, const char *path);
@@ -94,6 +100,14 @@ bool firc_tunrun_device_starting(const firc_tunrun_t *t, const char *device, int
 
 /* The running configuration; valid until the next apply. */
 const firc_tunnels_t *firc_tunrun_config(const firc_tunrun_t *t);
+
+/* The saved configuration for GET /tunnels and /state: the last saved set when an apply was refused
+   (saved, but not applied), otherwise the running configuration. */
+const firc_tunnels_t *firc_tunrun_saved(const firc_tunrun_t *t);
+
+/* Records the saved set for readers after an apply was refused (saved, but not applied); copied,
+   the caller keeps ownership. */
+void firc_tunrun_remember_saved(firc_tunrun_t *t, const firc_tunnels_t *saved);
 
 /* Restarts the child of tunnel id even when nothing changed; FIRC_ERR_NOENT unknown, FIRC_ERR_STATE no child. */
 firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);

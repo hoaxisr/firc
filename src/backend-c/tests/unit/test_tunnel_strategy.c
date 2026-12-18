@@ -1,0 +1,265 @@
+#include "greatest.h"
+#include "strategy_test_util.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "firc/strategy_compat.h"
+#include "firc/tunnel_strategy.h"
+#include "firc/tunnels.h"
+
+#define D1_TCP_NOOP "d1:259bea637e64e6d3af65d7fe4b0ad5cf0dd9f50f9f21f89501931755ae5b650b"
+#define D1_TCP_1 "d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc"
+#define D1_QUIC_NOOP "d1:785db20edb9c978cfbba7a2de2d11efa313bdc19034321fe289e23d045119227"
+
+static void manual_tunnel(firc_tunnel_t *t, const char *id) {
+    memset(t, 0, sizeof *t);
+    t->desync = true;
+    t->enable = true;
+    t->strategy_mode = FIRC_STRATEGY_MANUAL;
+    snprintf(t->strategy, sizeof t->strategy, "%s", id);
+}
+
+TEST auto_is_ok_without_a_catalog(void) {
+    firc_tunnel_t t;
+    memset(&t, 0, sizeof t);
+    t.desync = true;
+    firc_tunnel_strategy_t out;
+    memset(&out, 0x5a, sizeof out);
+    char why[32] = "stale";
+    ASSERT_EQ(FIRC_OK, firc_tunnel_strategy_check(&t, NULL, &out, why, sizeof why));
+    ASSERT(out.entry == NULL);
+    ASSERT_EQ(0u, out.d1_slot);
+    ASSERT_STR_EQ("", why);
+    /* Non-desync auto is also untouched, and NULL optional outputs are safe. */
+    t.desync = false;
+    ASSERT_EQ(FIRC_OK, firc_tunnel_strategy_check(&t, NULL, NULL, NULL, 0));
+    PASS();
+}
+
+TEST manual_d1_resolves_every_slot_and_protocol(void) {
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    ASSERT(snap != NULL);
+    ASSERT_EQ(71u, snap->count);
+
+    static const struct {
+        uint32_t proto;
+        uint8_t max_slot;
+    } ranges[] = {{FIRC_PROTO_TCP, 45}, {FIRC_PROTO_QUIC, 24}};
+    for (size_t r = 0; r < sizeof ranges / sizeof ranges[0]; r++) {
+        for (uint8_t slot = 0; slot <= ranges[r].max_slot; slot++) {
+            const firc_snapshot_entry_t *e = strat_test_d1(snap, ranges[r].proto, slot);
+            ASSERT(e != NULL);
+            firc_tunnel_t t;
+            manual_tunnel(&t, e->id);
+            firc_tunnel_strategy_t out;
+            char why[160] = "stale";
+            ASSERT_EQ(FIRC_OK, firc_tunnel_strategy_check(&t, snap, &out, why, sizeof why));
+            ASSERT(out.entry == e);
+            ASSERT_EQ(FIRC_ENGINE_DESYNC1, out.engine);
+            ASSERT_EQ(ranges[r].proto, out.d1_protocol);
+            ASSERT_EQ(slot, out.d1_slot);
+            ASSERT_EQ(ranges[r].proto, (uint32_t)out.protocols);
+            ASSERT_EQ(0u, out.d1_protocol & FIRC_PROTO_UDP);
+            ASSERT_STR_EQ("", why);
+        }
+    }
+    const firc_snapshot_entry_t *tcp0 = strat_test_d1(snap, FIRC_PROTO_TCP, 0);
+    const firc_snapshot_entry_t *quic0 = strat_test_d1(snap, FIRC_PROTO_QUIC, 0);
+    ASSERT_STR_EQ(D1_TCP_NOOP, tcp0->id);
+    ASSERT_STR_EQ(D1_QUIC_NOOP, quic0->id);
+    ASSERT_STR_EQ("None (TCP)", tcp0->name);
+    ASSERT_STR_EQ("None (QUIC)", quic0->name);
+    ASSERT_STR_EQ(D1_TCP_1, strat_test_d1(snap, FIRC_PROTO_TCP, 1)->id);
+    firc_strategy_snapshot_host_free(host);
+    PASS();
+}
+
+TEST manual_requires_catalog_snapshot(void) {
+    firc_tunnel_t t;
+    manual_tunnel(&t, D1_TCP_1);
+    char why[160] = "";
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, NULL, NULL, why, sizeof why));
+    ASSERT_STR_EQ("strategy catalog is not available", why);
+    PASS();
+}
+
+TEST manual_missing_id_is_refused(void) {
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    firc_tunnel_t t;
+    manual_tunnel(&t, "d1:0000000000000000000000000000000000000000000000000000000000000000");
+    char why[160] = "";
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, snap, NULL, why, sizeof why));
+    ASSERT_STR_EQ("no strategy with this id", why);
+    /* A D1-shaped ID absent from a D1-only catalog is the same missing lookup. */
+    firc_strategy_snapshot_host_free(host);
+    PASS();
+}
+
+TEST manual_static_validity_and_compat_reasons(void) {
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const firc_snapshot_entry_t *real = strat_test_d1(snap, FIRC_PROTO_TCP, 1);
+    ASSERT(real != NULL);
+
+    firc_snapshot_t fake;
+    firc_snapshot_entry_t *entries = strat_test_clone_entries(snap, &fake);
+    ASSERT(entries != NULL);
+    firc_snapshot_entry_t *e = &entries[real - snap->entries];
+    firc_tunnel_t t;
+    manual_tunnel(&t, e->id);
+    char why[160] = "";
+
+    e->compatible = false;
+    snprintf(e->unavailable_reason, sizeof e->unavailable_reason, "%s", "static requirement missing");
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("static requirement missing", why);
+
+    e->unavailable_reason[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("strategy is unavailable", why);
+
+    e->valid = false;
+    snprintf(e->unavailable_reason, sizeof e->unavailable_reason, "%s", "invalid strategy metadata");
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy metadata", why);
+    e->unavailable_reason[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+
+    free(entries);
+    firc_strategy_snapshot_host_free(host);
+    PASS();
+}
+
+TEST d2_is_rejected_even_when_artificially_compatible(void) {
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    ASSERT_EQ(72u, snap->count);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
+    ASSERT(d2 != NULL);
+    ASSERT(d2->valid);
+    ASSERT_FALSE(d2->compatible);
+    ASSERT_STR_EQ(FIRC_STRATEGY_D2_UNAVAILABLE_REASON, d2->unavailable_reason);
+
+    firc_tunnel_t t;
+    manual_tunnel(&t, d2->id);
+    char why[160] = "";
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, snap, NULL, why, sizeof why));
+    ASSERT_STR_EQ("desync2 engine is not available in this build", why);
+
+    /* Defense in depth: an entry artificially marked compatible still hits the engine gate. */
+    firc_snapshot_t fake;
+    firc_snapshot_entry_t *entries = strat_test_clone_entries(snap, &fake);
+    ASSERT(entries != NULL);
+    firc_snapshot_entry_t *e = &entries[d2 - snap->entries];
+    e->compatible = true;
+    e->unavailable_reason[0] = '\0';
+    firc_tunnel_strategy_t out;
+    why[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, &out, why, sizeof why));
+    ASSERT_STR_EQ("desync2 engine is not available in this build", why);
+    ASSERT(out.entry == NULL);
+    ASSERT(e->compatible); /* check never mutates the snapshot */
+    const char *engine_why = NULL;
+    ASSERT_FALSE(firc_strategy_engine_available(FIRC_ENGINE_DESYNC2, &engine_why));
+    ASSERT_STR_EQ(engine_why, why);
+
+    /* A D2 ID missing from a D1-only catalog is simply not found. */
+    free(entries);
+    firc_strategy_snapshot_host_free(host);
+    firc_strategy_snapshot_host_t *d1_only = strat_test_host(NULL);
+    ASSERT(d1_only != NULL);
+    why[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, strat_test_snap(d1_only), NULL, why, sizeof why));
+    ASSERT_STR_EQ("no strategy with this id", why);
+    firc_strategy_snapshot_host_free(d1_only);
+    PASS();
+}
+
+TEST invalid_d1_descriptor_is_refused(void) {
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const firc_snapshot_entry_t *real = strat_test_d1(snap, FIRC_PROTO_TCP, 1);
+    ASSERT(real != NULL);
+    firc_snapshot_t fake;
+    firc_snapshot_entry_t *entries = strat_test_clone_entries(snap, &fake);
+    ASSERT(entries != NULL);
+    firc_snapshot_entry_t *e = &entries[real - snap->entries];
+    firc_tunnel_t t;
+    manual_tunnel(&t, e->id);
+    char why[160] = "";
+
+    e->d1.slot = 46;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+    e->d1.slot = 1;
+
+    e->d1.protocols = FIRC_PROTO_UDP;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+    e->d1.protocols = FIRC_PROTO_TCP;
+
+    e->protocols = FIRC_PROTO_QUIC;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+    e->protocols = FIRC_PROTO_TCP;
+
+    e->source = FIRC_SOURCE_EXTERNAL_D2;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &fake, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+
+    free(entries);
+    firc_strategy_snapshot_host_free(host);
+    PASS();
+}
+
+TEST manual_invariants_and_null_inputs(void) {
+    firc_tunnel_t t;
+    manual_tunnel(&t, D1_TCP_1);
+    char why[160] = "";
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(NULL, NULL, NULL, why, sizeof why));
+    ASSERT_STR_EQ("invalid strategy", why);
+
+    t.desync = false;
+    why[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, NULL, NULL, why, sizeof why));
+    ASSERT_STR_EQ("only a desync tunnel has a strategy", why);
+
+    /* Empty/zero-length snapshot: manual id cannot be found. */
+    t.desync = true;
+    firc_snapshot_t empty;
+    memset(&empty, 0, sizeof empty);
+    why[0] = '\0';
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, &empty, NULL, why, sizeof why));
+    ASSERT_STR_EQ("no strategy with this id", why);
+    PASS();
+}
+
+static void teardown(void *ud) {
+    (void)ud;
+    tmpdirs_sweep();
+}
+
+GREATEST_MAIN_DEFS();
+
+int main(int argc, char **argv) {
+    GREATEST_MAIN_BEGIN();
+    GREATEST_SET_TEARDOWN_CB(teardown, NULL);
+    RUN_TEST(auto_is_ok_without_a_catalog);
+    RUN_TEST(manual_d1_resolves_every_slot_and_protocol);
+    RUN_TEST(manual_requires_catalog_snapshot);
+    RUN_TEST(manual_missing_id_is_refused);
+    RUN_TEST(manual_static_validity_and_compat_reasons);
+    RUN_TEST(d2_is_rejected_even_when_artificially_compatible);
+    RUN_TEST(invalid_d1_descriptor_is_refused);
+    RUN_TEST(manual_invariants_and_null_inputs);
+    GREATEST_MAIN_END();
+}

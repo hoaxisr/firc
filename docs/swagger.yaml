@@ -2062,6 +2062,17 @@ definitions:
         type: string
     type: object
   types.Tunnel:
+    description: >-
+      Saved tunnel configuration (GET/PUT /api/v1/tunnels). Draft values live
+      only in the UI; the configuration actually applied by a running process
+      is reported separately by GET /api/v1/tunnels/state (appliedStrategyMode,
+      appliedStrategy, strategyApplyState). Auto is the default and never emits
+      strategyMode/strategy in YAML or JSON. Manual tunnels set strategyMode
+      "manual" and a full strategy ID. A manual tunnels.yaml file is rejected by
+      older strict parsers: before downgrading to an older build, switch every
+      manual tunnel back to Auto through this API/UI (or, with fircd stopped,
+      remove both keys from tunnels.yaml) and save/apply; auto files contain
+      only the old whitelist keys and old versions keep using .desync.
     properties:
       active:
         description: 'How many nodes carry traffic at once, 1..8'
@@ -2152,6 +2163,34 @@ definitions:
         items:
           $ref: '#/definitions/types.TunnelSource'
         type: array
+      strategy:
+        description: >-
+          Only on a desync tunnel with strategyMode "manual", required there
+          and absent in auto. Full strategy ID d1:<64 lowercase hex> (built-in
+          Desync1 slot, including slot-0 no-op) or d2:<64 lowercase hex>
+          (external Desync2; static PUT/start validation rejects Desync2 in this
+          build). A non-desync tunnel, auto with a strategy, or manual without
+          one is refused with 400 field strategy/strategyMode. PUT verifies the
+          ID against the static catalog snapshot (missing/invalid/static
+          incompatible/engine gate) before saving; runtime availability and
+          supervisor admission are reported through /tunnels/state and why.
+        example: d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc
+        pattern: '^(d1|d2):[0-9a-f]{64}$'
+        type: string
+      strategyMode:
+        description: >-
+          Only meaningful on a desync tunnel; omitted (canonical auto) means
+          auto. "manual" pins exactly the selected strategy with the strategy
+          field and keeps no strategy memory (.desync is not read, created or
+          modified; manual clear is refused with 409). "auto" is canonicalized
+          to absent and never written to YAML or returned. Changing mode or ID
+          changes the process options and restarts the tunnel. Older builds
+          reject a manual file; return tunnels to auto before downgrading.
+        enum:
+        - auto
+        - manual
+        example: manual
+        type: string
       uplink:
         $ref: '#/definitions/types.TunnelUplink'
     type: object
@@ -2433,12 +2472,69 @@ definitions:
         type: integer
     type: object
   types.TunnelState:
+    description: >-
+      Live state of every saved tunnel. Saved configuration is in GET
+      /api/v1/tunnels (draft exists only in the client). For desync tunnels the
+      applied configuration is tracked separately from saved state: saved is
+      not necessarily applied (saved-but-not-applied 500, restart/stop, start
+      error, old process kept after a refused apply, or no process at all).
+      appliedStrategyMode/appliedStrategy describe the child that is actually
+      running or last started, never derived from saved config; they are absent
+      when no child process exists (pid 0). strategyApplyState has exactly five
+      values (applied, pending, not_applied, error, off). Server failure text,
+      including future B-4 admission/SET_LIMIT/busy structured reasons/ledger,
+      is returned verbatim in why; API and UI add no budget, ledger,
+      reservation or counter fields and do not compute limits. Future B-4/X-03
+      contract (PR-4/5+, not implemented in this build): fircd/tunnel
+      supervisor is the single owner of the 4 MiB resident registry budget for
+      child processes (including D1/containers), the admission lock, the
+      single-flight gate (at most one D2 snapshot decode launch/restart,
+      manual and Auto through one gate) and the immutable last-good snapshot
+      cache (<=2 generations, <=4 MiB serialized, refcount/content-key dedup).
+      Manual D2 and Auto receive the same P1 serialized snapshot through one
+      inherited read-only FD (memfd_create or an immutable unlinked read-only
+      file) and one decoder; a reservation is taken before spawn, kept after
+      ready and released only after confirmed reap; temporary transport (<=2
+      MiB) + decode workspace (<= reserve_estimate(snapshot)) form a separate
+      single-flight budget. Structural contract (P1 accounting): <=32 D2
+      strategies, <=103 entries total (71 D1 + <=32 D2), <=2 MiB serialized
+      catalog/view, <=64 KiB resident per D2 strategy (DOC_LIMIT), <=512 KiB
+      resident per D2 set/snapshot (SET_LIMIT); failures are atomic across
+      three separate transactions (single-doc add, full catalog staging load,
+      runtime snapshot replacement) and never publish a partial set. None of
+      these limits, ledgers, reservations or budgets are API fields; this
+      build has only the contract seams and static checks (pinned D1 passes
+      no snapshot/registry).
     properties:
       active:
         description: 'Names of the nodes carrying traffic'
         items:
           type: string
         type: array
+      appliedStrategy:
+        description: >-
+          Desync tunnels only: full strategy ID of the actually applied
+          configuration when the running/last-started child uses manual mode;
+          present only while a child process exists (including starting,
+          terminating or overlapping old child). Absent for auto mode, off
+          tunnels and when no child process exists.
+        example: d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc
+        pattern: '^(d1|d2):[0-9a-f]{64}$'
+        type: string
+      appliedStrategyMode:
+        description: >-
+          Desync tunnels only: "auto" or "manual" of the actually running or
+          last-started child process (not saved config). Present only while a
+          child process exists (including starting, terminating or an
+          overlapping old child); absent when no process exists. In an overlap
+          refusal the old child keeps reporting its own mode; after a
+          stop/reap-first rollback it returns once the old mode is running
+          again.
+        enum:
+        - auto
+        - manual
+        example: manual
+        type: string
       backoffS:
         description: 'backoff only: seconds until the next start'
         example: 0
@@ -2510,6 +2606,32 @@ definitions:
         - router
         example: up
         type: string
+      strategyApplyState:
+        description: >-
+          Desync tunnels only, always present, exactly one of five values.
+          off: the saved tunnel is disabled. applied: a live process runs with
+          saved mode/strategy and status is up. pending: the applied
+          configuration matches saved but the process is starting/restarting/
+          backoff or waiting for up. error: applying/starting was rejected or
+          the process is in bad_config (missing or statically incompatible
+          strategy, Desync2 engine gate, runtime unavailability, IR/ABI/limit
+          failure, future B-4 admission/SET_LIMIT/busy refusal); why carries
+          the server reason verbatim and an old live process may still be shown
+          in appliedStrategyMode/appliedStrategy in the overlap branch, while
+          the rejected saved config is never reported as applied. not_applied:
+          saved differs from the applied configuration (e.g. saved-but-not-
+          applied, old process/old strategy still running, or a refused
+          admission before stopping the old process) or enabled saved has no
+          process without an explicit error. No other value exists; B-4
+          admission/SET_LIMIT/busy use error or not_applied plus why.
+        enum:
+        - applied
+        - pending
+        - not_applied
+        - error
+        - "off"
+        example: applied
+        type: string
       subscriptions:
         items:
           $ref: '#/definitions/types.TunnelSubState'
@@ -2540,9 +2662,16 @@ definitions:
         example: true
         type: boolean
       why:
-        description: 'starting or router only: what the tunnel waits for (waiting for the router; waiting for
-          OpkgTun<N> to be removed, with NDM''s error while the removal fails; NDM''s error for a failed record).
-          Empty otherwise'
+        description: >-
+          starting or router: what the tunnel waits for (waiting for the
+          router; waiting for OpkgTun<N> to be removed, with NDM's error while
+          the removal fails; NDM's error for a failed record). For desync
+          tunnels with strategyApplyState error (bad_config) this is the
+          verbatim server reason: missing or statically incompatible strategy,
+          Desync2 engine unavailable in this build, runtime unavailability, or
+          future B-4 admission/SET_LIMIT/busy refusal text including its
+          structured ledger. Shown as-is, never computed or recomputed by API
+          or UI. Empty otherwise.
         example: ""
         type: string
     type: object
@@ -2810,6 +2939,17 @@ definitions:
         type: array
     type: object
   types.DesyncMemoryRes:
+    description: >-
+      GET /api/v1/tunnels/{id}/desync. Auto tunnels return remembered D1 rows
+      (and groups when groups match) exactly as before; when the static catalog
+      snapshot is available every D1 row, including id 0, is additionally
+      tagged with engine "desync1", strategyId and strategyName from the
+      built-in no-op/golden descriptor. Manual tunnels return keys [] with
+      strategyMode "manual", strategy and, when the ID exists in the static
+      catalog, strategyInfo (static catalog entry, including compatible:false
+      and its static reason for Desync2; runtime applicability is never here
+      but in /tunnels/state+why). B-4 admission/refusal adds no memory rows or
+      control events and leaves strategyInfo static.
     properties:
       groups:
         items:
@@ -2819,8 +2959,39 @@ definitions:
         items:
           $ref: '#/definitions/types.DesyncMemoryRow'
         type: array
+      strategy:
+        description: 'Manual responses only: the configured full strategy ID'
+        pattern: '^(d1|d2):[0-9a-f]{64}$'
+        type: string
+      strategyInfo:
+        allOf:
+        - $ref: '#/definitions/types.Strategy'
+        description: >-
+          Manual responses only, omitted when the catalog snapshot is
+          unavailable or the ID is absent from it: static catalog metadata for
+          the configured ID (same shape as GET /api/v1/strategies entries,
+          including static compatible/unavailableReason for Desync2). Never
+          reflects runtime availability or apply errors; those are in
+          /tunnels/state and why.
+      strategyMode:
+        description: 'Manual responses only: "manual"; auto responses omit it'
+        enum:
+        - auto
+        - manual
+        example: manual
+        type: string
     type: object
   types.DesyncMemoryRow:
+    description: >-
+      Two mutually exclusive row forms. D1 row: has numeric legacy id (0 is
+      the Desync1 no-op, 1..45 tcp, 1..24 quic), proto and proto-specific
+      fields; when a catalog snapshot is available it also carries
+      engine:"desync1", strategyId and strategyName. D2 row (future PR-6
+      shared memory, not emitted in this build): always has engine:"desync2",
+      strategyId:"d2:..." and strategyName (string, empty when the name is
+      unknown; client falls back to lookup/ID) and NEVER has an id key (no
+      number, no 0, no null). Numeric id is a D1-only attribute. B-4 does not
+      change rows or emit events.
     properties:
       at:
         description: 'Unix seconds of the last change of the leading strategy, or of the last attempt for a row with no win'
@@ -2830,8 +3001,21 @@ definitions:
         description: 'QUIC only: every QUIC strategy failed, the name goes over TCP until the memory expires; false once at is more than 24 hours past'
         example: false
         type: boolean
+      engine:
+        description: >-
+          Present when the catalog snapshot is available (D1 rows: "desync1")
+          or on D2 rows (always "desync2"). Absent on legacy D1 rows returned
+          without a snapshot.
+        enum:
+        - desync1
+        - desync2
+        example: desync1
+        type: string
       id:
-        description: 'Leading strategy, 0 to 45 for tcp, 0 to 24 for quic; with wins 0 the most tried one'
+        description: >-
+          D1 rows ONLY: leading legacy strategy slot, 0..45 for tcp, 0..24
+          for quic (0 is the D1 no-op); with wins 0 the most tried one. Never
+          present on D2 rows (not 0, not null).
         example: 7
         type: integer
       key:
@@ -2854,6 +3038,21 @@ definitions:
         description: 'Only with via: Unix seconds when the learner may try the name again after finding no strategy; 0 when it does not wait'
         example: 0
         type: integer
+      strategyId:
+        description: >-
+          Full catalog ID for the row: D1 rows carry the descriptor ID for
+          their proto/slot (including the slot-0 no-op) when a snapshot is
+          available; D2 rows always carry their d2:<64 hex> ID.
+        example: d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc
+        pattern: '^(d1|d2):[0-9a-f]{64}$'
+        type: string
+      strategyName:
+        description: >-
+          Display name from the static catalog snapshot (e.g. "Golden #7",
+          "None (TCP)", "None (QUIC)"); always a string on D2 rows (empty when
+          unknown), optional on D1 rows without a snapshot.
+        example: Golden #7
+        type: string
       via:
         description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback'
         enum:
@@ -4612,7 +4811,12 @@ paths:
       - config
   /api/v1/tunnels:
     get:
-      description: 'Returns the saved tunnels, links and subscription URLs included'
+      description: >-
+        Returns the saved tunnels (the last set written to tunnels.yaml, also
+        after a refused apply), links and subscription URLs included. Auto
+        tunnels and non-desync tunnels carry no strategy fields; manual desync
+        tunnels carry strategyMode "manual" and strategy. Applied state is
+        separate: see GET /api/v1/tunnels/state.
       produces:
       - application/json
       responses:
@@ -4633,8 +4837,29 @@ paths:
       description: >-
         Replaces the whole set: validates it, writes tunnels.yaml (mode 0600)
         and applies it at once. A tunnel is restarted only when an option its
-        tunvless is started with changed; a change of its nodes alone is sent
-        to the running tunvless. A rejection names the tunnel and its field.
+        tunvless is started with changed (changing strategyMode or strategy
+        counts); a change of its nodes alone is sent to the running tunvless.
+        A rejection names the tunnel and its field. Strategy fields are strict:
+        strategyMode is auto or manual, strategy is d1:<64 lowercase hex> or
+        d2:<64 lowercase hex> (67 bytes); non-desync tunnels may not carry
+        either, auto may not carry a strategy, manual requires one, and an
+        explicit auto is canonicalized to absent so auto YAML/JSON never gains
+        the new keys (safe for older builds). Before saving, every manual
+        tunnel is checked against the static catalog snapshot: missing snapshot
+        -> "strategy catalog is not available"; unknown ID -> "no strategy
+        with this id"; invalid/static incompatible -> the entry's static reason
+        (or "invalid strategy"); Desync2 in this build -> "desync2 engine is
+        not available in this build" even if artificially marked compatible.
+        All such strategy rejections are 400 with field "strategy" (or
+        "strategyMode"/"strategy" for config shape/invariants), the tunnel id
+        and the exact server text, and change neither the file nor processes.
+        Runtime availability is not probed here. B-4 admission/SET_LIMIT/busy
+        is NOT a PUT 400: if applying the saved set is refused after the YAML
+        was written, the answer is the existing 500 "saved, but not applied";
+        GET /tunnels then shows the new saved set while /tunnels/state reports
+        the old applied configuration (or none) with strategyApplyState
+        error/not_applied and the verbatim why; an overlapping old process
+        keeps its appliedStrategyMode/appliedStrategy.
       parameters:
       - description: 'Request body'
         in: body
@@ -4646,15 +4871,28 @@ paths:
       - application/json
       responses:
         "200":
-          description: OK
+          description: 'OK -- saved configuration returned; applied state comes from GET /api/v1/tunnels/state'
           schema:
             $ref: '#/definitions/types.TunnelsRes'
         "400":
-          description: Bad Request
+          description: >-
+            Bad Request -- invalid tunnel shape/types/invariants (field
+            strategyMode/strategy with exact reasons "auto or manual",
+            "d1:<64 hex> or d2:<64 hex>", "only a desync tunnel has a
+            strategy", "only in manual mode", "required in manual mode"), or a
+            manual strategy rejected by static catalog validation (field
+            "strategy": "strategy catalog is not available", "no strategy with
+            this id", the entry's static unavailableReason, or "desync2 engine
+            is not available in this build")
           schema:
             $ref: '#/definitions/types.TunnelErrorRes'
         "500":
-          description: 'Internal Server Error -- tunnels.yaml not written, or saved but not applied'
+          description: >-
+            Internal Server Error -- tunnels.yaml not written, or saved but not
+            applied (the YAML and GET /tunnels hold the new saved set; processes
+            were not switched or the supervisor refused this config; /state
+            shows old applied state and why; also the response for a future
+            B-4 admission/SET_LIMIT/busy refusal during apply)
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "503":
@@ -4666,7 +4904,24 @@ paths:
       - tunnels
   /api/v1/tunnels/state:
     get:
-      description: 'Returns the live state of every configured tunnel; never a link'
+      description: >-
+        Returns the live state of every saved tunnel (matched by id); never a
+        link. Desync tunnels additionally report the applied configuration
+        separately from saved: appliedStrategyMode ("auto"/"manual" of the
+        actually running or last-started child, present only while a child
+        process exists, including starting/terminating/overlap), appliedStrategy
+        (full ID only for an applied manual child, absent for auto/no process)
+        and strategyApplyState with exactly five values:
+        applied|pending|not_applied|error|off. Saved configuration may differ
+        from applied after a refused apply (PUT 500 saved, but not applied),
+        during restart, after bad_config/static/engine/runtime errors, or with
+        no process. why carries the verbatim server failure text, including
+        future B-4 admission/SET_LIMIT/busy refusal and its structured ledger;
+        in the overlap branch the old live child's applied fields stay visible
+        while the refused saved config is error/not_applied, and after a
+        stop/reap-first rollback the old applied state returns once it is up
+        again. No budget, ledger, reservation or limit fields or enum values
+        are added; static catalog compatibility stays in GET /strategies.
       produces:
       - application/json
       responses:
@@ -4920,7 +5175,23 @@ paths:
       - tunnels
   /api/v1/tunnels/{id}/desync:
     get:
-      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process'
+      description: >-
+        Auto tunnels: returns what the desync tunnel has learned: one row per
+        name and protocol, at most 32 for both protocols together, the names
+        last used first, rows that open without desync (id 0 with a win, not
+        via fallback) after the rest; an empty list while the tunnel has no
+        process. Without a catalog snapshot the response keeps the old exact
+        fields. With a catalog snapshot every D1 row (including id 0) is also
+        tagged engine:"desync1", strategyId and strategyName from the built-in
+        descriptor (id 0 is the TCP/QUIC no-op, never Desync2). Manual tunnels:
+        keys is [] and the response carries strategyMode:"manual", strategy and
+        strategyInfo when the ID is found in the static catalog (static
+        fields, including compatible:false/unavailableReason for Desync2;
+        runtime availability/errors stay in /tunnels/state+why); no groups.
+        Future D2 memory rows (PR-6) always carry engine:"desync2",
+        strategyId and strategyName and never an id key, while D1 rows keep
+        numeric id; B-4 admission/refusal does not change this shape or emit
+        memory rows/control events.
       parameters:
       - description: 'Tunnel ID'
         in: path
@@ -4951,7 +5222,19 @@ paths:
       - tunnels
   /api/v1/tunnels/{id}/desync/clear:
     post:
-      description: 'Makes the desync tunnel forget every learned strategy; with no process, removes its saved memory'
+      description: >-
+        Auto: makes the desync tunnel forget every learned strategy — with a
+        ready child it sends the clear command; with no process it removes its
+        saved .desync memory. Manual: refused with 409 "a manual tunnel has no
+        strategy memory" and touches no files (.desync, a future .policy or
+        temp files) and sends no command; switching modes, disabling or a
+        refused manual clear never deletes .desync/.policy. A manual tunnel's
+        pinned strategy keeps no memory. Durable clear semantics (PR-6, not in
+        this build): for auto the single backend clear seam will atomically
+        write a valid empty .policy with the current epoch/tombstone instead of
+        deleting it, leaving .desync untouched and never re-importing it;
+        deleting .policy stays an explicit administrative action, not part of
+        clear/mode switch/downgrade.
       parameters:
       - description: 'Tunnel ID'
         in: path
@@ -4968,7 +5251,10 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "409":
-          description: 'Conflict -- not a desync tunnel'
+          description: >-
+            Conflict -- not a desync tunnel, or a manual tunnel: a manual
+            tunnel has no strategy memory (exact error "a manual tunnel has no
+            strategy memory"; no files are touched and no command is sent)
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":

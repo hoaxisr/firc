@@ -143,6 +143,9 @@ struct firc_tunrun {
     uint32_t start;
     firc_tunsup_t *sup;
     firc_tunnels_t cur;
+    /* Saved config retained after a refused apply so /tunnels shows it while /state reports the old applied config. */
+    firc_tunnels_t saved;
+    bool has_saved;
     firc_tunnet_uplink_t *up;
     firc_tunnet_uplink_t *dfb;
     bool *ok;
@@ -2016,14 +2019,150 @@ static void record_wants(firc_tunrun_t *t, const firc_opkgtun_want_t w[OPKG_N], 
     send_wants(t);
 }
 
+static char *dup_or_null(const char *s)
+{
+    return s != NULL ? strdup(s) : NULL;
+}
+
+static firc_err_t clone_tunnels(firc_tunnels_t *dst, const firc_tunnels_t *src)
+{
+    memset(dst, 0, sizeof *dst);
+    dst->file_known = src->file_known;
+    memcpy(dst->file_sha, src->file_sha, sizeof dst->file_sha);
+    if (src->n == 0) {
+        return FIRC_OK;
+    }
+    firc_tunnel_t *v = calloc(src->n, sizeof *v);
+    if (v == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    dst->t = v;
+    dst->n = src->n;
+    bool ok = true;
+    for (size_t i = 0; i < src->n && ok; i++) {
+        const firc_tunnel_t *s = &src->t[i];
+        firc_tunnel_t *d = &v[i];
+        *d = *s;
+        d->src = NULL;
+        d->filter = NULL;
+        d->filter_not = NULL;
+        d->order = NULL;
+        d->n_order = 0;
+        d->exclude = NULL;
+        d->n_exclude = 0;
+        if (s->n_src > 0) {
+            d->src = calloc(s->n_src, sizeof *d->src);
+            if (d->src == NULL) {
+                d->n_src = 0;
+                ok = false;
+                break;
+            }
+            d->n_src = s->n_src;
+            for (size_t j = 0; j < s->n_src && ok; j++) {
+                d->src[j] = s->src[j];
+                d->src[j].link = dup_or_null(s->src[j].link);
+                d->src[j].sub.url = dup_or_null(s->src[j].sub.url);
+                d->src[j].sub.headers = NULL;
+                d->src[j].sub.n_headers = 0;
+                if ((s->src[j].link != NULL && d->src[j].link == NULL) ||
+                    (s->src[j].sub.url != NULL && d->src[j].sub.url == NULL)) {
+                    ok = false;
+                    break;
+                }
+                size_t nh = s->src[j].sub.n_headers;
+                if (nh > 0) {
+                    d->src[j].sub.headers = calloc(nh, sizeof *d->src[j].sub.headers);
+                    if (d->src[j].sub.headers == NULL) {
+                        ok = false;
+                        break;
+                    }
+                    for (size_t k = 0; k < nh && ok; k++) {
+                        d->src[j].sub.headers[k].name = dup_or_null(s->src[j].sub.headers[k].name);
+                        d->src[j].sub.headers[k].value = dup_or_null(s->src[j].sub.headers[k].value);
+                        d->src[j].sub.n_headers = k + 1;
+                        if ((s->src[j].sub.headers[k].name != NULL && d->src[j].sub.headers[k].name == NULL) ||
+                            (s->src[j].sub.headers[k].value != NULL && d->src[j].sub.headers[k].value == NULL)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (ok) {
+            d->filter = dup_or_null(s->filter);
+            d->filter_not = dup_or_null(s->filter_not);
+            if ((s->filter != NULL && d->filter == NULL) || (s->filter_not != NULL && d->filter_not == NULL)) {
+                ok = false;
+            }
+        }
+        if (ok && s->n_order > 0) {
+            d->order = calloc(s->n_order, sizeof *d->order);
+            if (d->order == NULL) {
+                ok = false;
+            } else {
+                for (size_t j = 0; j < s->n_order && ok; j++) {
+                    d->order[j] = dup_or_null(s->order[j]);
+                    if (d->order[j] == NULL) {
+                        ok = false;
+                    } else {
+                        d->n_order = j + 1;
+                    }
+                }
+            }
+        }
+        if (ok && s->n_exclude > 0) {
+            d->exclude = calloc(s->n_exclude, sizeof *d->exclude);
+            if (d->exclude == NULL) {
+                ok = false;
+            } else {
+                for (size_t j = 0; j < s->n_exclude && ok; j++) {
+                    d->exclude[j] = dup_or_null(s->exclude[j]);
+                    if (d->exclude[j] == NULL) {
+                        ok = false;
+                    } else {
+                        d->n_exclude = j + 1;
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) {
+        firc_tunnels_free(dst);
+        return FIRC_ERR_NOMEM;
+    }
+    return FIRC_OK;
+}
+
+static void remember_saved(firc_tunrun_t *t, const firc_tunnels_t *want)
+{
+    firc_tunnels_t copy;
+    if (want == NULL || clone_tunnels(&copy, want) != FIRC_OK) {
+        return;
+    }
+    firc_tunnels_free(&t->saved);
+    t->saved = copy;
+    t->has_saved = true;
+}
+
+static void drop_saved(firc_tunrun_t *t)
+{
+    if (t->has_saved) {
+        firc_tunnels_free(&t->saved);
+        t->has_saved = false;
+    }
+}
+
 firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
 {
     if (t->stopped) {
+        remember_saved(t, want);
         return FIRC_ERR_STATE;
     }
     firc_opkgtun_want_t planned[OPKG_N];
     bool named[OPKG_N];
     if (!plan_wants(want, planned, named)) {
+        remember_saved(t, want);
         return FIRC_ERR_INVAL;
     }
     size_t n = want->n;
@@ -2042,6 +2181,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
         free(sent);
         free(waiting);
         free(ext);
+        remember_saved(t, want);
         return FIRC_ERR_NOMEM;
     }
     bool edited[OPKG_N];
@@ -2158,6 +2298,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     free_sent(t->sent, t->cur.n);
     free_ext(t->ext, t->cur.n);
     firc_tunnels_free(&t->cur);
+    drop_saved(t);
     free(t->up);
     free(t->dfb);
     free(t->ok);
@@ -2311,6 +2452,25 @@ void firc_tunrun_set_subs(firc_tunrun_t *t, firc_tunsubs_t *subs)
     t->subs = subs;
 }
 
+void firc_tunrun_set_strategies(firc_tunrun_t *t, const firc_snapshot_t *snap)
+{
+    if (t != NULL) {
+        firc_tunsup_set_strategies(t->sup, snap);
+    }
+}
+
+bool firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof *out);
+    if (t == NULL || t->sup == NULL) {
+        return false;
+    }
+    return firc_tunsup_applied(t->sup, id, out);
+}
+
 void firc_tunrun_set_path(firc_tunrun_t *t, const char *path)
 {
     t->path = path;
@@ -2435,6 +2595,18 @@ const firc_tunnels_t *firc_tunrun_config(const firc_tunrun_t *t)
     return &t->cur;
 }
 
+const firc_tunnels_t *firc_tunrun_saved(const firc_tunrun_t *t)
+{
+    return t->has_saved ? &t->saved : &t->cur;
+}
+
+void firc_tunrun_remember_saved(firc_tunrun_t *t, const firc_tunnels_t *saved)
+{
+    if (t != NULL) {
+        remember_saved(t, saved);
+    }
+}
+
 firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id)
 {
     if (t->stopped || find(&t->cur, id) < 0) {
@@ -2456,8 +2628,13 @@ size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id)
 
 firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
 {
-    if (t->stopped || find(&t->cur, id) < 0) {
+    ssize_t at = t->stopped ? -1 : find(&t->cur, id);
+    if (at < 0) {
         return FIRC_ERR_NOENT;
+    }
+    /* A manual tunnel has no strategy memory: never send clear or touch files; the API maps this to 409. */
+    if (t->cur.t[at].desync && t->cur.t[at].strategy_mode == FIRC_STRATEGY_MANUAL) {
+        return FIRC_ERR_INVAL;
     }
     if (firc_tunsup_has_child(t->sup, id)) {
         return firc_tunsup_command(t->sup, id, FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0);
@@ -2657,6 +2834,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free_sent(t->sent, t->cur.n);
     free_ext(t->ext, t->cur.n);
     firc_tunnels_free(&t->cur);
+    firc_tunnels_free(&t->saved);
     free(t->up);
     free(t->dfb);
     free(t->ok);

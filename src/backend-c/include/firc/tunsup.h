@@ -8,6 +8,7 @@
 
 #include "firc/err.h"
 #include "firc/loop.h"
+#include "firc/strategy_snapshot.h"
 #include "firc/tunnels.h"
 #include "firc/tunproto.h"
 
@@ -51,8 +52,30 @@ typedef struct firc_tunsup firc_tunsup_t;
 /* ev is the child's event, or NULL when the supervisor itself changed the status (start, exit, stop). */
 typedef void (*firc_tun_event_fn)(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud);
 
+/*
+ * The configuration a live or last-started child actually runs with, as
+ * opposed to the desired saved config.  Filled from per-spawn slot state and
+ * never from the desired config: during a restart the old child keeps its
+ * mode/strategy until it is reaped and the new child is spawned.
+ */
+typedef struct {
+    bool known;         /* slot exists */
+    bool has_child;     /* pid > 0, including a terminating/overlapping child */
+    bool live;          /* ready, stdin open, not terminating */
+    bool run_cfg_known; /* a successful spawn happened for the tracked run config */
+    bool rejected;      /* the last spawn was refused before start; why is in the state */
+    firc_strategy_mode_t mode; /* mode of the spawned/run config, not the desired config */
+    char strategy[FIRC_STRATEGY_ID_BUF];
+} firc_tun_applied_t;
+
 /* Loop thread only, like every call below; children are spawned from this thread. */
 firc_tunsup_t *firc_tunsup_new(firc_loop_t *loop, const char *binary, firc_tun_event_fn on_event, void *ud);
+
+/* Borrowed immutable catalog snapshot used for manual tunnel strategy checks; NULL when unavailable. */
+void firc_tunsup_set_strategies(firc_tunsup_t *s, const firc_snapshot_t *snap);
+
+/* Fills out for tunnel id; returns false (out zeroed) when the tunnel has no slot. */
+bool firc_tunsup_applied(const firc_tunsup_t *s, const char *id, firc_tun_applied_t *out);
 
 /* Starts, restarts and stops children to match want; marks[i] is the socket mark of want->t[i], 0 for none. */
 firc_err_t firc_tunsup_apply(firc_tunsup_t *s, const firc_tunnels_t *want, const uint32_t *marks,

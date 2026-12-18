@@ -1684,6 +1684,201 @@ TEST an_enabled_tunnel_without_sources_is_refused(void) {
     PASS();
 }
 
+#define STRAT_TCP1 "d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc"
+#define STRAT_TCP45 "d1:77b5d1257d06a0609f09aecfcb4707d0c4be1c265ae7c308d4264a6df7f07477"
+#define STRAT_QUIC1 "d1:6650ce7d09e0567b4155a16ce7e3283282d04c9dd46f481233a34aac66bdb580"
+#define STRAT_D2 "d2:576731815bd93a9821df09fdc2fe73c71bbe824e2cde85ef33ffba5d960039bd"
+#define MANUAL_DOC_HEAD "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n"
+
+static int refused_exact(const char *doc, const char *where, const char *why)
+{
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    firc_err_t r = firc_tunnels_load_buffer(&t, doc, strlen(doc), &e);
+    int ok = r != FIRC_OK && strcmp(e.where, where) == 0 && strcmp(e.why, why) == 0;
+    if (!ok) {
+        fprintf(stderr, "got r=%d where=\"%s\" why=\"%s\"\n", (int)r, e.where, e.why);
+    }
+    firc_tunnels_free(&t);
+    return ok;
+}
+
+/* catches: manual strategy fields dropped, reordered or emitted as canonical auto */
+TEST manual_strategy_parses_emits_and_roundtrips(void) {
+    static const char doc[] = MANUAL_DOC_HEAD
+        "    desyncFallback: \"iface:eth3\"\n"
+        "    strategy: \"" STRAT_TCP1 "\"\n"
+        "    strategyMode: manual\n";
+    firc_tunnels_t t = {0}, again = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, doc, sizeof doc - 1, &e));
+    ASSERT_EQ(1u, t.n);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, t.t[0].strategy_mode);
+    ASSERT_STR_EQ(STRAT_TCP1, t.t[0].strategy);
+    ASSERT(saved_text(&t, emitted, sizeof emitted));
+    const char *ds = strstr(emitted, "\n  desync: true\n");
+    const char *fb = strstr(emitted, "\n  desyncFallback: \"iface:eth3\"\n");
+    const char *sm = strstr(emitted, "\n  strategyMode: manual\n");
+    const char *st = strstr(emitted, "\n  strategy: \"" STRAT_TCP1 "\"\n");
+    const char *ad = strstr(emitted, "\n  advanced:");
+    ASSERT(ds != NULL && fb != NULL && sm != NULL && st != NULL && ad != NULL);
+    ASSERT(ds < fb && fb < sm && sm < st && st < ad);
+    ASSERT(strstr(emitted, "strategyMode: \"") == NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&again, emitted, strlen(emitted), &e));
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, again.t[0].strategy_mode);
+    ASSERT_STR_EQ(STRAT_TCP1, again.t[0].strategy);
+    ASSERT(firc_tunnel_same_argv(&t.t[0], &again.t[0]));
+    firc_tunnels_free(&t);
+    firc_tunnels_free(&again);
+    PASS();
+}
+
+/* catches: explicit auto or an old desync file changing its bytes, or D2 IDs refused by config */
+TEST auto_strategy_is_canonical_and_old_desync_is_valid(void) {
+    static const char plain[] = MANUAL_DOC_HEAD;
+    static const char explicit_auto[] = MANUAL_DOC_HEAD "    strategyMode: auto\n";
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    static char ta[4096], tb[4096];
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, plain, sizeof plain - 1, &e));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, explicit_auto, sizeof explicit_auto - 1, &e));
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, a.t[0].strategy_mode);
+    ASSERT_STR_EQ("", a.t[0].strategy);
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, b.t[0].strategy_mode);
+    ASSERT_STR_EQ("", b.t[0].strategy);
+    ASSERT(saved_text(&a, ta, sizeof ta));
+    ASSERT(saved_text(&b, tb, sizeof tb));
+    ASSERT_STR_EQ(ta, tb);
+    ASSERT(strstr(ta, "strategyMode") == NULL);
+    ASSERT(strstr(ta, "strategy:") == NULL);
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    /* D2 IDs are syntactically valid in config; activation is rejected by the API/supervisor. */
+    static const char d2[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: \"" STRAT_D2 "\"\n";
+    firc_tunnels_t c = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&c, d2, sizeof d2 - 1, &e));
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, c.t[0].strategy_mode);
+    ASSERT_STR_EQ(STRAT_D2, c.t[0].strategy);
+    firc_tunnels_free(&c);
+    PASS();
+}
+
+/* catches: lenient strategyMode/strategy parsing or a wrong field/reason for the invariants */
+TEST manual_strategy_field_errors_are_exact(void) {
+    static const char bad_mode_bool[] = MANUAL_DOC_HEAD "    strategyMode: true\n";
+    static const char bad_mode_case[] = MANUAL_DOC_HEAD "    strategyMode: Manual\n";
+    static const char bad_mode_empty[] = MANUAL_DOC_HEAD "    strategyMode: \"\"\n";
+    static const char bad_mode_list[] = MANUAL_DOC_HEAD "    strategyMode: [manual]\n";
+    ASSERT(refused_exact(bad_mode_bool, "tunnels[0].strategyMode", "auto or manual"));
+    ASSERT(refused_exact(bad_mode_case, "tunnels[0].strategyMode", "auto or manual"));
+    ASSERT(refused_exact(bad_mode_empty, "tunnels[0].strategyMode", "auto or manual"));
+    ASSERT(refused_exact(bad_mode_list, "tunnels[0].strategyMode", "auto or manual"));
+
+    static const char bad_upper[] = MANUAL_DOC_HEAD
+        "    strategyMode: manual\n"
+        "    strategy: \"d1:586E3CFB42982B159EF50BD88E58AEB883FC64F05F5CB0ECFD04277DFAD866CC\"\n";
+    static const char bad_short[] = MANUAL_DOC_HEAD
+        "    strategyMode: manual\n"
+        "    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866c\"\n";
+    static const char bad_long[] = MANUAL_DOC_HEAD
+        "    strategyMode: manual\n"
+        "    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc0\"\n";
+    static const char bad_prefix[] = MANUAL_DOC_HEAD
+        "    strategyMode: manual\n"
+        "    strategy: \"d3:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n";
+    static const char bad_empty[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: \"\"\n";
+    static const char bad_type[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: 7\n";
+    ASSERT(refused_exact(bad_upper, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    ASSERT(refused_exact(bad_short, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    ASSERT(refused_exact(bad_long, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    ASSERT(refused_exact(bad_prefix, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    ASSERT(refused_exact(bad_empty, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    ASSERT(refused_exact(bad_type, "tunnels[0].strategy", "d1:<64 hex> or d2:<64 hex>"));
+    PASS();
+}
+
+/* catches: a non-desync tunnel carrying a strategy, or a desync tunnel left half manual */
+TEST manual_strategy_invariants_are_exact(void) {
+    static const char non_desync[] = "tunnels:\n  - id: v\n    device: tunvless1\n    enable: false\n";
+    static const char nd_manual[] = "tunnels:\n  - id: v\n    device: tunvless1\n    enable: false\n    strategyMode: manual\n";
+    static const char nd_strategy[] = "tunnels:\n  - id: v\n    device: tunvless1\n    enable: false\n    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char nd_both[] = "tunnels:\n  - id: v\n    device: tunvless1\n    enable: false\n"
+                                  "    strategyMode: manual\n    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char auto_strategy[] = MANUAL_DOC_HEAD "    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char explicit_auto_strategy[] = MANUAL_DOC_HEAD "    strategyMode: auto\n    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char manual_missing[] = MANUAL_DOC_HEAD "    strategyMode: manual\n";
+    ASSERT(refused_exact(nd_manual, "tunnels[0].strategyMode", "only a desync tunnel has a strategy"));
+    ASSERT(refused_exact(nd_strategy, "tunnels[0].strategy", "only a desync tunnel has a strategy"));
+    ASSERT(refused_exact(nd_both, "tunnels[0].strategyMode", "only a desync tunnel has a strategy"));
+    ASSERT(refused_exact(auto_strategy, "tunnels[0].strategy", "only in manual mode"));
+    ASSERT(refused_exact(explicit_auto_strategy, "tunnels[0].strategy", "only in manual mode"));
+    ASSERT(refused_exact(manual_missing, "tunnels[0].strategy", "required in manual mode"));
+    ASSERT(loads(non_desync));
+    PASS();
+}
+
+/* catches: same_argv ignoring the mode/strategy, so changing them never restarts the child */
+TEST manual_strategy_change_restarts_and_nodes_stay_same(void) {
+    static const char doc_manual[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char doc_manual_q[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: \"" STRAT_QUIC1 "\"\n";
+    static const char doc_auto[] = MANUAL_DOC_HEAD;
+    static const char doc_auto_explicit[] = MANUAL_DOC_HEAD "    strategyMode: auto\n";
+    firc_tunnels_t a = {0}, b = {0}, c = {0}, d = {0}, e = {0};
+    firc_tun_err_t err = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc_manual, sizeof doc_manual - 1, &err));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, doc_manual, sizeof doc_manual - 1, &err));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&c, doc_manual_q, sizeof doc_manual_q - 1, &err));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&d, doc_auto, sizeof doc_auto - 1, &err));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&e, doc_auto_explicit, sizeof doc_auto_explicit - 1, &err));
+    ASSERT(firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    ASSERT_FALSE(firc_tunnel_same_argv(&a.t[0], &c.t[0]));
+    ASSERT_FALSE(firc_tunnel_same_argv(&a.t[0], &d.t[0]));
+    ASSERT(firc_tunnel_same_argv(&d.t[0], &e.t[0]));
+    ASSERT(firc_tunnel_same_nodes(&a.t[0], &c.t[0]));
+    ASSERT(firc_tunnel_same_nodes(&a.t[0], &d.t[0]));
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    firc_tunnels_free(&c);
+    firc_tunnels_free(&d);
+    firc_tunnels_free(&e);
+    /* Same tunnel with only the slot ID changed: restart. */
+    firc_tunnel_t one = {0}, two = {0};
+    snprintf(one.id, sizeof one.id, "d");
+    snprintf(two.id, sizeof two.id, "d");
+    one.desync = two.desync = true;
+    one.strategy_mode = two.strategy_mode = FIRC_STRATEGY_MANUAL;
+    snprintf(one.strategy, sizeof one.strategy, "%s", STRAT_TCP1);
+    snprintf(two.strategy, sizeof two.strategy, "%s", STRAT_TCP45);
+    ASSERT_FALSE(firc_tunnel_same_argv(&one, &two));
+    PASS();
+}
+
+/* catches: manual fields surviving the documented manual->auto downgrade / old-binary whitelist */
+TEST manual_to_auto_removes_the_new_keys(void) {
+    static const char doc_manual[] = MANUAL_DOC_HEAD "    strategyMode: manual\n    strategy: \"" STRAT_TCP1 "\"\n";
+    static const char doc_auto[] = MANUAL_DOC_HEAD;
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, doc_manual, sizeof doc_manual - 1, &e));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, doc_auto, sizeof doc_auto - 1, &e));
+    ASSERT_FALSE(firc_tunnel_same_argv(&a.t[0], &b.t[0]));
+    ASSERT(saved_text(&b, emitted, sizeof emitted));
+    ASSERT(strstr(emitted, "strategyMode") == NULL);
+    ASSERT(strstr(emitted, "strategy") == NULL);
+    ASSERT(strstr(emitted, "\n  desync: true\n") != NULL);
+    /* The auto file reloads as auto and only has the pre-existing whitelist keys. */
+    firc_tunnels_t again = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&again, emitted, strlen(emitted), &e));
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, again.t[0].strategy_mode);
+    ASSERT_STR_EQ("", again.t[0].strategy);
+    firc_tunnels_free(&a);
+    firc_tunnels_free(&b);
+    firc_tunnels_free(&again);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1808,5 +2003,11 @@ int main(int argc, char **argv) {
     RUN_TEST(router_policies_need_an_opkg_device);
     RUN_TEST(router_policies_default_off_and_round_trip);
     RUN_TEST(router_policies_do_not_change_the_argv);
+    RUN_TEST(manual_strategy_parses_emits_and_roundtrips);
+    RUN_TEST(auto_strategy_is_canonical_and_old_desync_is_valid);
+    RUN_TEST(manual_strategy_field_errors_are_exact);
+    RUN_TEST(manual_strategy_invariants_are_exact);
+    RUN_TEST(manual_strategy_change_restarts_and_nodes_stay_same);
+    RUN_TEST(manual_to_auto_removes_the_new_keys);
     GREATEST_MAIN_END();
 }

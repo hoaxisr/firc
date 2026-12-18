@@ -1,5 +1,6 @@
 #include "greatest.h"
 #include "tmpdirs.h"
+#include "strategy_test_util.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -4596,10 +4597,102 @@ TEST tunrun_svc_reaches_a_tunnel_spawned_by_a_body(void)
     PASS();
 }
 
+#define MANUAL_D1_7_DOC                                                                                 \
+    "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n    strategyMode: manual\n"           \
+    "    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n"
+#define MANUAL_D1_7_OFF_DOC                                                                             \
+    "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n    strategyMode: manual\n" \
+    "    strategy: \"d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc\"\n"
+
+/* catches: manual clear deleting .desync, sending clear to a pinned child, or breaking auto clear */
+TEST manual_clear_is_refused_and_preserves_memory_file(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char cache[128], mem[192];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    snprintf(mem, sizeof mem, "%s/d.desync", cache);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    FILE *fp = fopen(mem, "we");
+    ASSERT(fp != NULL);
+    fputs("DSYM", fp);
+    fclose(fp);
+    setenv("FAKE_STDIN_DIR", f.dir, 1);
+    setenv("FAKE_MODE", "desync", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunrun_set_strategies(f.run, strat_test_snap(host));
+
+    apply_yaml(&f, MANUAL_D1_7_OFF_DOC);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunrun_desync_clear(f.run, "d"));
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT_EQ(FIRC_TUN_ST_OFF, status_of(&f, "d"));
+
+    apply_yaml(&f, MANUAL_D1_7_DOC);
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "clear") == NULL);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunrun_applied(f.run, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ("d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc", ap.strategy);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunrun_desync_clear(f.run, "d"));
+    run_ms(&f, 100);
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "clear") == NULL);
+    ASSERT_EQ(0, access(mem, F_OK));
+
+    /* Switching back to auto restores the old memory argv and clear path; the marker stays until cleared. */
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n");
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    ASSERT(firc_tunrun_applied(f.run, "d", &ap));
+    ASSERT_EQ(FIRC_STRATEGY_AUTO, ap.mode);
+    ASSERT_STR_EQ("", ap.strategy);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_desync_clear(f.run, "d"));
+    run_ms(&f, 200);
+    ASSERT(strstr(stdin_of(&f, "tunvless0"), "clear") != NULL);
+    ASSERT_EQ(0, access(mem, F_OK));
+
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n");
+    run_ms(&f, 300);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_desync_clear(f.run, "d"));
+    ASSERT_EQ(-1, access(mem, F_OK));
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    unsetenv("FAKE_STDIN_DIR");
+    fx_down(&f);
+    PASS();
+}
+
+/* catches: the saved configuration lost from /tunnels after a refused apply, or leaking its copy */
+TEST refused_apply_keeps_the_saved_config_for_readers(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    const spec_t s[] = {{"a", 0, FIRC_UPLINK_AUTO, NULL, false}};
+    apply(&f, s, 1);
+    ASSERT_EQ(1u, firc_tunrun_saved(f.run)->n);
+    ASSERT_STR_EQ("a", firc_tunrun_saved(f.run)->t[0].id);
+    firc_tunrun_stop(f.run, 0);
+    firc_tunnels_t next;
+    const spec_t s2[] = {{"b", 1, FIRC_UPLINK_AUTO, NULL, false}};
+    tunnels_of(&next, s2, 1);
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunrun_apply(f.run, &next));
+    ASSERT_EQ(1u, firc_tunrun_saved(f.run)->n);
+    ASSERT_STR_EQ("b", firc_tunrun_saved(f.run)->t[0].id);
+    ASSERT_EQ(1u, firc_tunrun_config(f.run)->n);
+    ASSERT_STR_EQ("a", firc_tunrun_config(f.run)->t[0].id);
+    firc_tunnels_free(&next);
+    fx_down(&f);
+    PASS();
+}
+
 SUITE(tunrun)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
     RUN_TEST(uplink_device_names_the_device_packets_leave_by);
+    RUN_TEST(manual_clear_is_refused_and_preserves_memory_file);
+    RUN_TEST(refused_apply_keeps_the_saved_config_for_readers);
     RUN_TEST(journal_lines_read_as_agreed);
     RUN_TEST(quiet_events_write_no_line);
     RUN_TEST(a_failed_uplink_is_not_started_until_a_reload_writes_it);
