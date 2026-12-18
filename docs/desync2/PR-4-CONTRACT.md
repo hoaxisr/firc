@@ -1,31 +1,31 @@
 # Desync2 PR-4: frozen contract and design record
 
-This document records the integrated PR-4 contract as implemented on branch
-`desync2/pr-4-engine`. The behavior code is at
-`64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708` (`fix(desync2): populate refusal
-identifiers and align grant docs`), including the PR-4 S5 manual flow-only
-dialer/CLI/e2e integration and the S6 B-4 supervisor integration. The docs
-commit `a1d1d92` and cleanup commit `3da2b85` bring the final PR-4 HEAD to
-`3da2b85fe608351921b75c58b97f703179f0f90b` (at the time of this docs update;
-Pre-CI Gate results are not yet available). The cleanup commit refreshes
-comments, the CI gate else-notice, and the harness README, and keeps the
-existing D1 `e2e` target untouched (the dedicated `desync2-e2e` target and
+This document records the integrated PR-4 contract on branch
+`desync2/pr-4-engine` at final PR-4 HEAD
+`b264e0a93d7eb0dcec128d360501330a8be65ec8` (code/fix baseline through
+`b264e0a`, plus this docs-only commit on top; at the time of this docs update,
+Pre-CI Gate rerun and CI results are not yet available). Completed history:
+S5/S6 integration and behavior landed through `64ddf65`; docs/audit/CI
+cleanup followed at `a1d1d92`/`3da2b85`/`33c99d2`; PR-4 test clang-tidy
+cleanup `717df4c`; backend pre-CI cleanups `c7d7d85`; final relay
+backpressure wakeup and tunvless production warning cleanup `b264e0a`. The
+existing D1 `e2e` target is untouched (the dedicated `desync2-e2e` target and
 separate `desync2_netns` CI job remain additive). This is a documentation-only
 update of the three PR-4 docs; no production code, tests, build files,
 workflow, or plan files are changed by this record, and no test run result or
-pass count is claimed here. Authoritative run results belong in the audit/CI
-artifacts.
+Pre-CI/CI pass count is claimed here. Authoritative run results belong in the
+audit/CI artifacts.
 
 PR-4 remains **flow-only**. The PR-5 raw preparation branch
 `desync2/pr-5-raw-prep` (commit `929f31f0`, S7 audit fixes) is a separate
-branch and is **not** included in PR-4.
+branch and is **not** included in PR-4; its S7 prep re-audit recorded GO with
+B1/B2 non-blocking notes.
 
 Status vocabulary used below:
 
-- **Implemented at 64ddf65** — present in the tracked source, test, fixture,
-  script, build, or workflow files at the behavior code commit; the final PR-4
-  HEAD `3da2b85` adds only the docs/comment/CI-notice and `e2e`-separation
-  cleanup noted above.
+- **Implemented at b264e0a** — present in the tracked source, test, fixture,
+  script, build, or workflow files at the final PR-4 code baseline above
+  (including the completed fix/cleanup history through `b264e0a`).
 - **Residual / pending S9 or PR-5/PR-6** — genuinely remaining work, clearly
   labeled (shared-vector provenance, raw core/raw-in-engine, runtime capability
   probe, Auto/policy/learner integration, acceptance/CI results).
@@ -40,7 +40,7 @@ Primary design/planning inputs (read-only): `PR-4-5_IMPLEMENTATION_PLAN.md`
 
 ## 1. Scope and PR-4 flow-only boundary
 
-**Implemented at 64ddf65**
+**Implemented at b264e0a**
 
 - PR-4 implements the **flow-only** Desync2 path:
   - JSON-free PR-1 bootstrap/registry and snapshot decoding
@@ -80,7 +80,7 @@ Primary design/planning inputs (read-only): `PR-4-5_IMPLEMENTATION_PLAN.md`
     with `D2_PLAN_UNSUPPORTED`, which the engine turns into a clean pre-commit
     `LOCAL_ERROR_CLEAN`.
   There is no raw plan, raw frame builder, raw socket, repair queue, lease
-  wiring, capability probe, or raw distribution in `tunvless` at `64ddf65`.
+  wiring, capability probe, or raw distribution in `tunvless` at `b264e0a`.
   The shared requirements helper sets `FIRC_D2_REQ_RAW_MASK` for those
   operations.
 - Flow-only stages with non-zero stage flags
@@ -129,7 +129,7 @@ Primary design/planning inputs (read-only): `PR-4-5_IMPLEMENTATION_PLAN.md`
   `929f31f0` is not part of PR-4; S7–S9 raw core/raw-in-engine/acceptance
   remain pending.
 
-Stages at `64ddf65`:
+Stages at `b264e0a`:
 
 | Stage | Status |
 | --- | --- |
@@ -138,8 +138,8 @@ Stages at `64ddf65`:
 | S2 pool/lifecycle | Implemented (`d2pool`, result/phase constants, exact pool/quota/lease/fd ledger primitives). |
 | S3 first-flight/plans | Implemented (`d2flight`, tests; zero-cut `tlsrec` no-op/split fallback and trailing-byte doc closure). |
 | S4 flow execution/relay | Implemented (`d2engine`, tests; mandatory `d2_io_ops` validation, clean zero-accept/relay fixes; bounded lazy relay tail lives in the S5 adapter). |
-| S5 manual dialer/CLI/e2e | **Implemented at 64ddf65**: `d2dial.[ch]`, `d2boot.[ch]`, `--desync2-*` CLI flags, control events, `d2start` handshake, `ctl_close_inherited_fds_except`, teardown ownership lock, `d2_bootmatch`/`d2_dialmatch`, `desync2-boot.sh`, `desync2-boot-test`/`desync2-e2e` targets, `tests/desync2/` netns harness + `d2_tlsrec.snap`, CI `desync2_netns` job. |
-| S6 supervisor B-4 | **Implemented at 64ddf65**: single cache/admit ledger owner in `tunsup.c`; exact handle bytes/estimate; argv/FD 198 export+dup2; child events/generation binding; G8 option A overlap + rollback/stop-reap-first/refusal paths; `tunrun`/`tunproto`/`main`/`compat`/`tunnel_strategy` wiring; fake-child integration tests in `test_tunsup` and updated strategy/API tests. |
+| S5 manual dialer/CLI/e2e | **Implemented at b264e0a**: `d2dial.[ch]`, `d2boot.[ch]`, `--desync2-*` CLI flags, control events, `d2start` handshake, `ctl_close_inherited_fds_except`, teardown ownership lock, `d2_bootmatch`/`d2_dialmatch`, `desync2-boot.sh`, `desync2-boot-test`/`desync2-e2e` targets, `tests/desync2/` netns harness + `d2_tlsrec.snap`, CI `desync2_netns` job. |
+| S6 supervisor B-4 | **Implemented at b264e0a**: single cache/admit ledger owner in `tunsup.c`; exact handle bytes/estimate; argv/FD 198 export+dup2; child events/generation binding; G8 option A overlap + rollback/stop-reap-first/refusal paths; `tunrun`/`tunproto`/`main`/`compat`/`tunnel_strategy` wiring; fake-child integration tests in `test_tunsup` and updated strategy/API tests. |
 | S7–S9 raw core, raw-in-engine, acceptance | Pending PR-5/S9; PR-5 raw-prep branch is separate and not included. |
 
 ## 2. Constants, limits, and budgets
@@ -158,7 +158,7 @@ Stages at `64ddf65`:
 | `D2_RAW_LEASES` | `8` | Raw lease count budget; ledger primitives only until PR-5. |
 | `D2_RAW_FDS` | `8` | Raw fd count budget; ledger primitives only until PR-5. |
 | `D2_QUANTUM_BYTES` | `32 KiB` | Maximum payload bytes handed to `send` in one `step`/`due` pass. |
-| `D2_QUANTUM_FRAMES` | `16` | Reserved/tested constant for PR-5 raw frame quantum; not used by flow engine at `64ddf65`. |
+| `D2_QUANTUM_FRAMES` | `16` | Reserved/tested constant for PR-5 raw frame quantum; not used by flow engine at `b264e0a`. |
 | `D2_ADMIT_WAIT_MS` | `1000` | Admission/resource wait deadline from the first accepted byte; not reset. |
 | `D2_COLLECT_TIMEOUT_MS` | `250` | Collection window from the first accepted byte. |
 | `D2_ADMIT_RETRY_MS` | `50` | Planning/resource-wait retry granularity (poll wake, no busy loop). |
@@ -221,7 +221,7 @@ for handle acquisition/export; `firc_tunrun_set_strategy_host()` forwards the
 
 ### 2.4 Implemented child startup, CLI, FD, events, and handshake contract
 
-**Implemented at 64ddf65.**
+**Implemented at b264e0a.**
 
 - **Child CLI flags** (internal supervisor-generated arguments; also accepted
   for direct netns harness runs):
@@ -352,7 +352,7 @@ for handle acquisition/export; `firc_tunrun_set_strategy_host()` forwards the
 
 ### 2.5 Implemented manual flow-only dialer/relay adapter (`d2dial.[ch]`)
 
-**Implemented at 64ddf65**
+**Implemented at b264e0a**
 
 - `desync_dialer2`: `.name = "desync2"`, `.caps = DC_NO_UDP6` (no
   `DC_PRECONNECT`, `DC_UDP_OWN`, `DC_ACK_PACED`), session struct
@@ -393,35 +393,56 @@ for handle acquisition/export; `firc_tunrun_set_strategy_host()` forwards the
   `release_rejects == 0`). The context mutex guards attempt creation/send/
   due/read/finish/close; post-APPLIED direct relay uses no pool allocation,
   copy, timer, or accounting.
-- **Direct relay + bounded 64 KiB lazy tail:** the stack send contract is
-  all-or-nothing per call (`SEND_OK` owns all `n` bytes; `SEND_AGAIN` owns
-  none). `d2d_relay_send()` keeps the whole-write fast path zero-copy and
-  allocation-free. A partial nonblocking write followed by EAGAIN/0 arms the
-  per-session tail: the remaining bytes are appended into a lazily
-  `malloc`'d `D2D_RELAY_TAIL_MAX = 64 KiB` buffer (allocated only after the
-  socket actually accepted a partial call) and the call returns `SEND_OK`
-  because the adapter now owns the whole call. If the tail is full or an
-  append would exceed 64 KiB (including a >64 KiB call while a tail is
-  pending), the call returns `SEND_AGAIN` without writing new bytes; a
-  single >64 KiB relay call with no pending tail returns `SEND_FATAL` before
-  writing. `up_write()` returns `D2D_UP_WRITE_MAX = 16 KiB` so stack send
-  calls are bounded well below the tail cap. `d2d_due()` flushes the tail and
-  returns `next_ms = 0` (EPOLLOUT) while bytes remain pending, `-1` once
-  drained/idle. `d2d_finish()` sets `fin_want` and defers `shutdown(SHUT_WR)`
-  until the pending tail drains (when `d2d_do_shutdown` succeeds it sets
-  `shutdown_done`; failures close/dead); `d2d_close()` frees a pending tail
-  and closes the fd once. `d2dialmatch` tests partial-EAGAIN backpressure,
-  append while pending, full/oversize tail SEND_AGAIN, deferred finish tail,
-  close frees tail, and a 2 MiB partial-EAGAIN relay stream byte-exact.
+- **Direct relay + bounded 64 KiB lazy tail (`d2dial.c`):** the stack send
+  contract is all-or-nothing per call (`SEND_OK` owns all `n` bytes;
+  `SEND_AGAIN` owns none). `d2d_relay_send()` keeps the whole-write fast path
+  zero-copy and allocation-free. Any nonblocking relay send that hits
+  EAGAIN/EWOULDBLOCK or zero progress — **including at offset 0** — is
+  adopted into the per-session tail: the unwritten bytes (`d + off`, `n -
+  off`) are appended into a lazily `malloc`'d `D2D_RELAY_TAIL_MAX = 64 KiB`
+  buffer (allocated lazily on the first EAGAIN) and the call returns
+  `SEND_OK` because the adapter now owns the whole call; stack
+  `upstream_send` then calls `due()`, which flushes the tail and returns
+  `next_ms = 0` to arm EPOLLOUT. If a tail already exists and an append
+  cannot fit (tail full or append would exceed 64 KiB, including a >64 KiB
+  call while pending), the call returns `SEND_AGAIN` without writing new
+  bytes; if that refused call is stack-sized (`n <= D2D_UP_WRITE_MAX =
+  16 KiB`), the session sets the `relay_blocked` flag. `d2d_due()` returns
+  `next_ms = 0` while the pending tail remains; after the tail drains (and
+  any deferred shutdown is done), `relay_blocked` produces one one-shot
+  `next_ms = 0` writable wakeup for the stack early buffer and is cleared,
+  then `due()` returns `-1`. `relay_blocked` is cleared when a later append
+  succeeds, on a successful fast-path send, on reset, and after the one-shot
+  due wake. A single >64 KiB relay call with no pending tail returns
+  `SEND_FATAL` before writing. `up_write()` returns
+  `D2D_UP_WRITE_MAX = 16 KiB` so stack send calls are bounded well below the
+  tail cap. The tail is freed on drain (`d2d_tail_free()`), close, relay
+  dead, clean failure/refusal/finish, applied/abort settle, and attempt
+  kill/cancel paths; `d2d_finish()` sets `fin_want` and defers
+  `shutdown(SHUT_WR)` until the pending tail drains (when
+  `d2d_do_shutdown()` succeeds it sets `shutdown_done`; failures
+  close/dead), with the `D2D_ACTIVE` branch logic simplified equivalently
+  in `b264e0a`; `d2d_close()` frees a pending tail and closes the fd once.
+  `d2dialmatch` tests cover partial-EAGAIN backpressure, append while
+  pending, full/oversize tail `SEND_AGAIN`, deferred finish tail, close frees
+  tail, and a 2 MiB partial-EAGAIN relay stream byte-exact. Fix/audit
+  context for `b264e0a` (not a Pre-CI Gate or CI rerun result): adopting the
+  offset-0 EAGAIN write into the tail plus the `relay_blocked` one-shot wake
+  fixes an observed ~1 s stall of the stack early buffer caused by a missing
+  loop wakeup; reported verification in that fix context was 120/120 relay
+  stress, non-root 5x flow + 3x all, and root/sudo 5x flow + all.
 - **`due` semantics in the adapter:** active phase forwards the engine's
   `next_ms` (positive collection/admission/delay timer, `0` wait for socket
   writability, `-2` terminal) and then settles clean/APPLIED/abort results;
-  clean-drain pending returns `next_ms = 0`; relay tail pending returns `0`;
-  APPLIED/relay idle returns `-1` (not `-2`) so the stack's `no_due` flag stays
+  clean-drain pending returns `next_ms = 0`; relay phase flushes a pending
+  tail, returns `next_ms = 0` while bytes remain pending, performs deferred
+  shutdown, then returns one-shot `next_ms = 0` if `relay_blocked` was set
+  (and clears it), else `-1` (not `-2`) so the stack's `no_due` flag stays
   clear and a later partial relay write can arm EPOLLOUT through `due()`.
   Abort/dead returns `SEND_FATAL`. Tests assert `due` commits on
   READY_TO_COMMIT, `due` returns 0 for pending tail/drain, `-1` after the
-  relay/clean drain completes, and `SEND_FATAL` from dead state.
+  relay/clean drain completes, and `SEND_FATAL` from dead state; the
+  one-shot `relay_blocked` wakeup is part of the `b264e0a` fix context above.
 - **Clean result passthrough + zero-accept refusal:**
   - On a pre-commit clean result (`NOT_APPLICABLE` or `LOCAL_ERROR_CLEAN`),
     `d2d_settle_clean_locked()` exposes the engine's owned bytes (in original
@@ -462,7 +483,7 @@ for handle acquisition/export; `firc_tunrun_set_strategy_host()` forwards the
 
 ### 2.6 Teardown ownership lock in the manual child (`main.c`)
 
-**Implemented at 64ddf65**
+**Implemented at b264e0a**
 
 - `run_desync2()` boot/dialer/TUN lifecycle is coordinated by
   `g_d2_life_mu` (`pthread_mutex_t`), `g_d2_live`, and `g_d2_signal_stop`:
@@ -488,7 +509,7 @@ for handle acquisition/export; `firc_tunrun_set_strategy_host()` forwards the
   D1's `.desync`/`.policy` memory or installs D1 desync hooks
   (`ctl_start_map_d2` uses `noop_select`/`noop_ack`, only shares map ack).
 
-## 3. G10 frozen flow semantics as implemented at 64ddf65
+## 3. G10 frozen flow semantics as implemented at b264e0a
 
 Files: `src/tunvless/src/desync2/d2flight.[ch]`, `d2engine.[ch]`, `d2pool.[ch]`,
 `d2registry.[ch]`, `d2io.[ch]`, and tests `src/tunvless/tests/d2_flightmatch.c`,
@@ -819,7 +840,7 @@ Files: `d2engine.c/.h`; fake-I/O tests: `d2_enginematch.c`.
   with its context mutex). `d2_lease_ledger_t` primitives enforce 512 KiB / 8
   leases and 8 fds with exact-once tokens for PR-5; they are not wired to raw
   I/O yet.
-- **IPv6/raw at 64ddf65:** `d2_attempt_cfg.ipv6` is stored in the attempt
+- **IPv6/raw at b264e0a:** `d2_attempt_cfg.ipv6` is stored in the attempt
   but is not otherwise used by flow execution; flow behaviour is identical for
   IPv4/IPv6 (manual dialer uses AF_INET6 connect/socket plumbing and tests
   IPv6 flow-only). A raw-requirement strategy on any flow, including IPv6, is
@@ -836,8 +857,9 @@ Files: `d2engine.c/.h`; fake-I/O tests: `d2_enginematch.c`.
 
 ### 3.5 PR-4-local frozen assumptions requiring shared-vector provenance in S9/PR-5
 
-The following behaviours are fixed by PR-4 code and PR-4 unit tests, but are
-not yet recorded as shared golden vectors with independent provenance:
+The following behaviours are fixed by PR-4 code (and covered by PR-4 unit
+tests where noted), but are not yet recorded as shared golden vectors with
+independent provenance:
 
 1. **G10 flow vectors** — the handcrafted `HELLO_WWW`, multi-record/mixed-minor
    records, tail payload case, long-hello framing (>16 KiB), HTTP methods and
@@ -871,19 +893,31 @@ not yet recorded as shared golden vectors with independent provenance:
    is the irreversible boundary; mandatory `d2_io_ops` (including
    `setsockopt`) for RST; `due` performs a step quantum; post-commit shutdown
    failure is abort/transport failure, not `APPLIED`.
-9. **Raw/IPv6 flow handling** — raw requirements are rejected as
+9. **Relay backpressure tail adoption and `relay_blocked` wake** — `b264e0a`
+   adopts any EAGAIN/EWOULDBLOCK/zero-progress relay write (including at
+   offset 0) into the lazy bounded 64 KiB per-session tail and returns
+   `SEND_OK` so stack `upstream_send` calls `due()`, which returns
+   `next_ms = 0` to arm EPOLLOUT; the whole-write fast path stays zero-copy/no
+   alloc. A full-tail refused stack-sized (`<= 16 KiB`) call returns
+   `SEND_AGAIN` without writing new bytes and sets `relay_blocked`; after the
+   pending tail drains, `due()` returns one-shot `next_ms = 0` for the stack
+   early buffer then `-1`; larger/overflow rules are unchanged. The tail
+   (`malloc` heap) is freed on drain/close/dead/clean/finish/abort. These
+   semantics are fixed in PR-4 code and await shared-vector provenance
+   (S9/PR-5).
+10. **Raw/IPv6 flow handling** — raw requirements are rejected as
    `D2_PLAN_UNSUPPORTED` → clean `LOCAL_ERROR_CLEAN`; `ipv6` flag unused in
    flow planner; PR-5 must provide raw vectors, capability probe, and the
    `d2_raw_strategy_passthrough_ipv6` `not_applicable` rule (S8).
-10. **Collection timeout 250 ms / admission 1000 ms / retry 50 ms** — frozen
+11. **Collection timeout 250 ms / admission 1000 ms / retry 50 ms** — frozen
     in `d2.h` and tests; plan G10 proposed these values; final shared vector
     provenance is pending S9/PR-5.
 
-## 4. B-4 supervisor semantics at 64ddf65 and S5/S6 integration
+## 4. B-4 supervisor semantics at b264e0a and S5/S6 integration
 
 ### 4.1 Immutable snapshot handles and cache (`tunsnap.[ch]`, `strategy_snapshot_host.[ch]`)
 
-**Implemented at 64ddf65** (pure core from the PR-4 S6 foundation; supervisor
+**Implemented at b264e0a** (pure core from the PR-4 S6 foundation; supervisor
 ownership/static-compat wiring from `94a7c8e`/`64ddf65`).
 
 - `firc_tunsnap_cache_t` owns up to `2` embedded handle slots
@@ -920,7 +954,7 @@ ownership/static-compat wiring from `94a7c8e`/`64ddf65`).
   catalog compatibility fields, and a consumer decoding retained bytes must
   apply the same static-compat overlay before trusting `compatible`. The test
   `handle_from_host_matches_published_static_compat_snapshot` decodes bytes and
-  verifies decode+overlay equals the published host snapshot. At `64ddf65`,
+  verifies decode+overlay equals the published host snapshot. At `b264e0a`,
   `compat.c` reports `firc_strategy_engine_available(FIRC_ENGINE_DESYNC2)`
   true with empty `why`, marks valid flow-only D2 entries compatible, and marks
   raw-required D2 entries incompatible with the exact
@@ -947,7 +981,7 @@ ownership/static-compat wiring from `94a7c8e`/`64ddf65`).
 
 ### 4.2 FD export (`tunsnap.c`) and supervisor handoff (`tunsup.c`)
 
-**Implemented at 64ddf65**
+**Implemented at b264e0a**
 
 - `firc_tunsnap_export_fd()`/`_sys()` creates a fresh read-only FD view at
   offset 0 for each call (independent offsets; handles never share a file
@@ -1002,7 +1036,7 @@ ownership/static-compat wiring from `94a7c8e`/`64ddf65`).
 
 ### 4.3 Admission ledger and reservation lifecycle (`tunadmit.[ch]`)
 
-**Implemented at 64ddf65** (pure module from the PR-4 S6 foundation;
+**Implemented at b264e0a** (pure module from the PR-4 S6 foundation;
 integration in `tunsup.c` from `94a7c8e`; grant/identifier fixes in
 `64ddf65`). The module
 owns no processes/threads/sockets/TUN/timers; one short internal
@@ -1102,7 +1136,7 @@ owns no processes/threads/sockets/TUN/timers; one short internal
 
 ### 4.4 Single-flight gate, temporary budget, and restart pre-check
 
-**Implemented at 64ddf65** (pure gate/temp/restart from the PR-4 S6
+**Implemented at b264e0a** (pure gate/temp/restart from the PR-4 S6
 foundation; supervisor driving from `94a7c8e`):
 
 - **Single-flight D2 decode gate:** one gate host-wide; `gate_acquire(now,
@@ -1181,7 +1215,7 @@ foundation; supervisor driving from `94a7c8e`):
 
 ### 4.5 G8 option A and supervisor launch/restart transactions (implemented)
 
-**Implemented at 64ddf65** (`tunsup.c` D2 transaction state machine; fake-child
+**Implemented at b264e0a** (`tunsup.c` D2 transaction state machine; fake-child
 coverage in `test_tunsup.c`).
 
 - **Chosen model (A) integrated:** launch milestones are `prepared` (snapshot
@@ -1302,7 +1336,7 @@ coverage in `test_tunsup.c`).
 
 ### 4.6 Structured refusal kinds/codes and child `bad_config` mapping
 
-**Implemented at 64ddf65**
+**Implemented at b264e0a**
 
 - Refusal kinds: `FIRC_ADMIT_REFUSE_{NONE,DOC_LIMIT,SET_LIMIT,ADMISSION,BUSY}`
   with strings `"none"`, `"DOC_LIMIT"`, `"SET_LIMIT"`, `"admission"`, `"busy"`;
@@ -1311,7 +1345,7 @@ coverage in `test_tunsup.c`).
   Stable refusal codes emitted include `estimate_invalid`, `serialized_limit`,
   `d2_set_limit`, `grant_insufficient`, `budget`, `ledger_full`,
   `tunnel_table_full`, `old_not_found`, `invalid_argument`, `invalid_reservation`,
-  `invalid_pid`, `estimate_mismatch`, `gate_not_owned`, `gate_already_bound`,
+  `invalid_pid`, `estimate_mismatch`, `invalid_record`, `gate_not_owned`, `gate_already_bound`,
   `gate_busy`, `wait_queue_full`, `wait_timeout`, `gate_ticket_exhausted`,
   `unknown_gate_ticket`, `invalid_gate_ticket`, `double_gate_release`,
   `foreign_gate_release`, `temp_busy`, `temp_transport_limit`,
@@ -1356,9 +1390,11 @@ coverage in `test_tunsup.c`).
     `FIRC_TEV_BAD` (ignored with the existing bad-line warning) rather than
     trusting unvalidated kinds.
 
-### 4.7 Audit closures and residual notes (behavior at 64ddf65; cleanup at 3da2b85)
+### 4.7 Audit closures and residual notes (behavior/fixes through b264e0a)
 
-**Closed in `df93c5b`/`64ddf65` (code/test evidence) and `3da2b85` (cleanup):**
+**Closed in `df93c5b`/`64ddf65` (code/test evidence), `3da2b85` (cleanup),
+`717df4c` (test tidy), `c7d7d85` (backend pre-CI fixes), and `b264e0a`
+(relay/backpressure + tunvless warning cleanup):**
 
 1. **`d2flight.h` trailing-bytes doc:** item 2 corrected to say trailing bytes
    after the ClientHello within the completing record are part of the
@@ -1449,9 +1485,47 @@ coverage in `test_tunsup.c`).
     binary via `desync2_netns` CI or `make desync2-e2e`; the CI gate
     else-notice now says the manual Desync2 CLI is not present in this
     revision (the prior pending-integration placeholder was removed).
+12. **Relay backpressure wakeup / harness recv timeout (`b264e0a`):**
+    `d2d_relay_send()` adopts any EAGAIN/zero-progress relay write (including
+    at offset 0) into the lazy bounded 64 KiB per-session tail (heap `malloc`,
+    freed on drain/close/dead/clean/finish/abort) and returns `SEND_OK` so
+    stack `upstream_send` calls `due()` and gets `next_ms = 0` to arm
+    EPOLLOUT; the whole-write fast path remains zero-copy and allocation-free.
+    `relay_blocked` records a stack-sized (`<= 16 KiB`) call refused by a full
+    tail: `SEND_AGAIN` without writing new bytes, then after pending tail
+    drains `due()` returns a one-shot `next_ms = 0` writable wakeup for the
+    stack early buffer and clears the flag, then `-1`; larger/overflow rules
+    are unchanged. `d2d_finish()` branch logic is simplified equivalently.
+    This fixes an observed EAGAIN-at-offset-0 stall where the stack early
+    buffer waited ~1 s for a loop timeout instead of a writable wakeup.
+    `tests/desync2/client.py` `recv_until_close()` now continues through idle
+    per-recv (~1 s) socket timeouts until the overall `--timeout` deadline
+    rather than breaking on the first timeout and reporting early `timed_out`.
+    Reported fix/audit context (not a Pre-CI Gate rerun or CI result):
+    120/120 relay stress, non-root 5x flow + 3x all, root/sudo 5x flow + all.
+13. **Post-audit static-analysis/test cleanup (`717df4c`, `c7d7d85`,
+    `b264e0a`):** Tunvless production changed-line clang-tidy warnings are 0;
+    cppcheck production changed files have 0 real findings (`main.c
+    choose_node()` `int out[...] = {0}` init removes a pre-existing uninitvar
+    warning; `d2pool.c` cast cleanup uses `uintptr_t`; `d2dial.c`/`d2engine.c`
+    branch clones collapsed; `control.c` adds explicit NUL after changed
+    memcpy paths and removes a dead store/initializer; `main.c` braces); strict
+    frame audit unchanged except pre-existing `main.c` 2784 B. Backend
+    production: `tunadmit.c` defensive `rec == NULL` guard yields 0 analyzer
+    errors (`FIRC_ERR_STATE`/ADMISSION code `invalid_record`), `tunproto.c`
+    braces, `tunsup.c` branch clones restructured; all 8 new PR-4 `tunsup.c`
+    functions now have GCC stack frames `<= 2048 B` (largest
+    `d2_spawn_child_proc` 1840 B; previously 13,216/13,248 B) via loop-thread
+    scratch in `slot_t` and `noinline` splitting with no semantic changes;
+    only pre-existing base frames above budget. Tests (`717df4c`): all 6 new
+    tunvless test files have 0 clang-tidy diagnostics (198 -> 0); changed
+    backend test files have 0 diagnostics on changed/new lines (remaining
+    pre-existing unchanged-line/header warnings only); cppcheck
+    `test_tunnels_api` memleaks fixed; test counts unchanged. These are
+    source/fix facts and reported audit context; no Pre-CI rerun/CI result is
+    claimed here (see `PR-4-TEST-MATRIX.md` for recorded counts).
 
-**Residual / non-blocking notes (behavior code at 64ddf65; reviewed through
-PR-4 HEAD 3da2b85):**
+**Residual / non-blocking notes (at PR-4 HEAD `b264e0a`):**
 
 1. **Caller-supplied estimate trust in pure `tunadmit`:** `launch_acquire`/
    `check_grant` still validate shape/limits/exact handle length but do not
@@ -1504,9 +1578,9 @@ PR-4 HEAD 3da2b85):**
    pass results claimed. PR-5 raw prep branch `desync2/pr-5-raw-prep` commit
    `929f31f0` (S7 audit fixes) is separate and not included.
 
-## 5. G1–G12 disposition at 64ddf65
+## 5. G1–G12 disposition at b264e0a
 
-| Gate | Disposition | Evidence at 64ddf65 |
+| Gate | Disposition | Evidence at b264e0a |
 | --- | --- | --- |
 | **G1** JSON-free decoder/D1 provider/no cJSON in tunvless | **Resolved in S0; link set extended by S5** | `d58a94e`: `strategy_error.c` moved out of `json_strict.c`; `d1_provider.c` + generated table; `snapshot.c`/`snapshot_encode.c` split; backend-c `STRATEGY_CORE_SRCS` split; tunvless `PR1_JSONFREE_SRC`/`D2_D1_GEN_SRC`; `tunvless/Makefile` production link includes `DESYNC2_BOOT_SRC`, `DESYNC2_CORE_SRC`, `DESYNC2_D2BOOT_SRC`, `DESYNC2_DIAL_SRC`, `PR1_JSONFREE_SRC`, generated `d1_descriptors.c`; `d2_bootmatch`/`d2_dialmatch` and other `d2_*match` link JSON-free subsets and read binary fixtures; no cJSON/libyaml/compiler in `tunvless`. Explicit `nm`/CI symbol gate remains residual S9/N10. |
 | **G2** Requirements derivation | **Resolved and wired to static compat** | `strategy_requirements.[ch]` + `test_strategy_requirements.c` (3 TESTs); `compat.c` derives requirements: valid flow-only D2 compatible, raw-required D2 incompatible with exact `FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON`, missing IR/derive failures structured reasons; `tunnel_strategy.c` accepts D2 only external/TCP/IR/derivable flow-only and refuses raw as defense in depth; `d2registry` views/validation, `d2flight` plan gate, `d2_boot_load` flow/raw capability checks all use helper; tests updated/added in `test_strategy_compat`, `test_tunnel_strategy`, `test_strategies_api`, `test_tunnels_api`, `test_strategy_requirements`. |
@@ -1519,9 +1593,9 @@ PR-4 HEAD 3da2b85):**
 | **G9** Immutable snapshot bytes/handle | **Done — core + supervisor wiring** | `tunsnap.[ch]` content-keyed handles/refcounts/2-gen/4 MiB cache/FD export (real memfd/unlinked fallback/fault injection); `snapshot_host` retains exact serialized bytes; `compat`/host static-compat ordering test updated; supervisor owns single cache/admit (`firc_tunsup_new`/`set_strategy_host`/`free`), `tunrun`/`main` carry host; `test_tunsnap` (6 TESTs), `test_tunadmit` (14 TESTs), `test_tunsup` cache/content-dedupe/generations/limits and ledger-clean after stop tests. |
 | **G10** Flow/plan semantics frozen vectors | **Local freeze + audit closures done; shared provenance residual S9/PR-5** | `d2.h`, `d2flight.[ch]`, `d2engine.[ch]`, tests `d2_flightmatch` (10 functions incl. `test_plan_zero_cut_tlsrec_split`), `d2_enginematch` (12 incl. `test_open_io_requirements`), `d2_dialmatch` (19 incl. adapter/relay); `d2flight.h` trailing-byte doc and zero-cut fallback corrected (`df93c5b`); mandatory `d2_io_ops` (`df93c5b`); G4/G5/G6/G7/G8 closed, G8 A implemented; assumptions listed §3.5; shared golden vector files/provenance and final raw/IPv6/seqovl/nodrop contract remain S9/PR-5. |
 | **G11** Snapshot fixtures | **Done — main 3 fixtures + harness `d2_tlsrec` fixture** | `tools/gen_snapshot_fixture.c`, backend-c `make fixtures`, `src/tunvless/tests/fixtures/{README.md,manifest.txt,d2_flow.snap,d2_raw.snap,d2_set512.snap}` with SHA-256 verified by `d2_registrymatch` and harness selftest; new `src/tunvless/tests/desync2/fixtures/{README.md,manifest.txt,d2_tlsrec.json,d2_tlsrec.snap}` documented in its README (generated from `d2_tlsrec.json` with same PR-1 catalog/compiler/encoder; scratch generator not committed; re-verified with registry load/validate per README; harness selftest + `run-netns.sh` verify manifest SHA-256). Fixtures consumed as binary files only. |
-| **G12** Portability/probes/cross gates | **Flow code portable; flow CI cross/netns wiring added; raw runtime probe still PR-5 separate; S9 acceptance/CI results remaining** | Flow code uses fixed-width ints, no float/NEON/SSE/alloca/VLA/large stack arrays in D2 modules, no threads in `desync2` core (adapter uses existing pthread mutex + stack threads), injectable clock/I/O; `D2_RAW_*`/quantum frames reserved PR-5; CI `tunvless_cross` test list adds `d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch` under qemu aarch64/mipsel/mips and `desync2_netns` job added; `desync2-e2e`/`desync2-boot-test` targets + new `d2_tlsrec` fixture; no `d2caps`/`d2raw` raw runtime probe, no explicit symbol gate/stack/alloc device RSS gates added by PR-4 (existing sanitize/tsan/static_analysis jobs continue), no test results claimed here. PR-5 raw-prep branch separate and not included. |
+| **G12** Portability/probes/cross gates | **Flow code portable; flow CI cross/netns wiring added; post-audit static-analysis/stack cleanups done; raw runtime probe still PR-5 separate; S9 acceptance/CI results remaining** | Flow code uses fixed-width ints, no float/NEON/SSE/alloca/VLA/large stack arrays in D2 modules, no threads in `desync2` core (adapter uses existing pthread mutex + stack threads), injectable clock/I/O; `D2_RAW_*`/quantum frames reserved PR-5; CI `tunvless_cross` test list adds `d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch` under qemu aarch64/mipsel/mips and `desync2_netns` job added; `desync2-e2e`/`desync2-boot-test` targets + new `d2_tlsrec` fixture; follow-up cleanups `717df4c`/`c7d7d85`/`b264e0a` cleared changed-line/test analyzer findings and reduced the eight new PR-4 `tunsup.c` frames to `<= 2048 B` (largest 1840 B; see §4.7.13); no `d2caps`/`d2raw` raw runtime probe, no explicit cJSON/libyaml symbol gate/device RSS/HWM/perf acceptance yet (existing sanitize/tsan/static_analysis jobs continue), no Pre-CI rerun/CI test results claimed here. PR-5 raw-prep branch separate and not included. |
 
-## 6. Known limitations and out-of-scope at 64ddf65
+## 6. Known limitations and out-of-scope at b264e0a
 
 - Flow-only PR-4 deliberately does **not** guarantee wire TCP segment boundaries
   or packet-level split timing; it guarantees byte-stream integrity and TLS
@@ -1569,7 +1643,7 @@ PR-4 HEAD 3da2b85):**
 
 ## 7. Documentation/header inaccuracies: closed and residual
 
-Resolved by follow-up commits through `3da2b85` (verified in current source):
+Resolved by follow-up commits through `b264e0a` (verified in current source):
 
 1. `src/tunvless/src/desync2/d2flight.h` item 2 previously said trailing bytes
    in the completing record were suffix; corrected to match implementation
@@ -1596,6 +1670,10 @@ Resolved by follow-up commits through `3da2b85` (verified in current source):
    harness (kept separate from the D1 `sudo make e2e` job) while additive
    `desync2-e2e`, `desync2-boot-test`, and the separate `desync2_netns` CI
    job remain.
+6. Relay backpressure wakeup, harness recv timeout, and post-audit
+   static-analysis/test cleanups (`717df4c`, `c7d7d85`, `b264e0a`) are
+   closed as recorded in §4.7.12–13; no stale pre-CI warning/frame/relay
+   tail wording remains in the PR-4 docs.
 
 Residual non-blocking notes (planning prose not in this worktree and fixture
 generation provenance):
@@ -1605,7 +1683,7 @@ generation provenance):
    SNI anchors (numeric/`extlen` cuts can still apply). Shared vectors
    (S9/PR-5) should pin implemented behavior.
 2. `PR-4-5_IMPLEMENTATION_PLAN.md` §3.3/§4.5 says a raw-required strategy on an
-   IPv6 flow is `not_applicable` passthrough during execution; at `64ddf65`
+   IPv6 flow is `not_applicable` passthrough during execution; at `b264e0a`
    raw requirements are rejected pre-commit with `D2_PLAN_UNSUPPORTED` → clean
    `LOCAL_ERROR_CLEAN` on all families, `ipv6` is unused in flow logic, and
    manual raw IDs fail at startup. PR-5 S8 must implement/test

@@ -2,19 +2,22 @@
 
 This record covers the new and modified PR-4 code, headers, tests, fixtures,
 scripts, harness files, build files, workflow, and docs on branch
-`desync2/pr-4-engine`. The behavior code is at
-`64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708` (relative to base `b8875df`; the
-three PR-4 docs were first added at `9f1ae8e`). Docs commit `a1d1d92` and
-cleanup commit `3da2b85` bring the final PR-4 HEAD to
-`3da2b85fe608351921b75c58b97f703179f0f90b` at the time of this docs update
-(Pre-CI Gate results are not yet available). Cleanup `3da2b85` refreshes
-comments, the CI gate else-notice, and the harness README, and keeps the
-existing `e2e` target untouched (it removes the flow-harness line from `e2e`
-so the existing D1 `sudo make e2e` job stays separate; dedicated
-`desync2-e2e` and `desync2_netns` CI remain additive). It changes five
-existing files already in the PR-4 file set and adds no new files. FIRC is
-licensed under GPLv3. Nothing in PR-4 changes that license or introduces a new
-production runtime dependency.
+`desync2/pr-4-engine` at final PR-4 HEAD
+`b264e0a93d7eb0dcec128d360501330a8be65ec8` (code/fix baseline through
+`b264e0a`, plus this docs-only commit on top; at the time of this docs update,
+Pre-CI Gate rerun and CI results are not yet available; relative to base
+`b8875df`, with the three PR-4 docs first added at `9f1ae8e`). Completed
+history: PR-4 integration/behavior through `64ddf65`; docs/audit/CI cleanup
+`a1d1d92`/`3da2b85`; docs sync `33c99d2`; test clang-tidy cleanup `717df4c`;
+backend pre-CI fixes `c7d7d85`; relay backpressure wakeup and tunvless
+production warning cleanup `b264e0a`. Cleanup `3da2b85` refreshes comments,
+the CI gate else-notice, and the harness README, and keeps the existing `e2e`
+target untouched (it removes the flow-harness line from `e2e` so the existing
+D1 `sudo make e2e` job stays separate; dedicated `desync2-e2e` and
+`desync2_netns` CI remain additive). All follow-up commits after `64ddf65`
+touch existing files only and add no new files. FIRC is licensed under GPLv3.
+Nothing in PR-4 changes that license or introduces a new production runtime
+dependency.
 
 The intervening commit `1363cfa` (`fix(tunnels): reject missing derived-id
 source text`) is an unrelated `src/backend-c/src/tunnels/tconfig.c` validation
@@ -27,8 +30,10 @@ branch and is **not** included in PR-4; PR-4 remains flow-only.
 
 All PR-4 source, header, test, tool, harness, and fixture files were written
 independently for FIRC. The complete PR-4 file set (new plus modified) from
-`git diff --name-status b8875df..64ddf65`, grouped by area (the five files
-touched by cleanup `3da2b85` are already in this set):
+`git diff --name-status b8875df..64ddf65`, grouped by area (all files touched
+by later cleanup/fix commits `3da2b85`, `717df4c`, `c7d7d85`, and `b264e0a`
+are already in this set; no new files were added after `64ddf65` except the
+docs):
 
 ### Docs (new)
 
@@ -192,10 +197,13 @@ commits relative to `d58a94e^`). The S5/S6 commits `a8410f9` through `64ddf65`
 add the manual D2 path/events to `main.c`/`control.[ch]` and statically enable
 flow-only D2 in `compat.c`/`tunnel_strategy.c`; cleanup `3da2b85` only
 refreshes comments/CI gate wording/harness README and keeps existing `e2e`
-separate for D1. D1 behavior and D1 test scripts (including
-`src/tunvless/tests/desync-pin.sh`, unchanged and still run by the untouched
-`make e2e`) are not changed. `d2_manual_launch_argv_fd_handshake_and_ledger`
-and `d2_d1_auto_and_pinned_do_not_use_b4_resources` cover the D1/D2 boundary.
+separate for D1, and the later `717df4c`/`c7d7d85`/`b264e0a` commits only
+adjust existing test/backend/tunvless source (analyzer cleanups, relay
+backpressure wakeup, client timeout handling) without new files. D1 behavior
+and D1 test scripts (including `src/tunvless/tests/desync-pin.sh`, unchanged
+and still run by the untouched `make e2e`) are not changed.
+`d2_manual_launch_argv_fd_handshake_and_ledger` and
+`d2_d1_auto_and_pinned_do_not_use_b4_resources` cover the D1/D2 boundary.
 
 The Desync2 external format, IR, requirements rule, flow-plan semantics, and
 limits follow the FIRC design/audit documents (`DESYNC2_ARCHITECTURE_PLAN.md`,
@@ -298,7 +306,7 @@ Generator provenance and determinism:
   change; do not hand-edit the manifest.
 
 Recorded values (README and `manifest.txt`; fixtures unchanged at PR-4 HEAD
-`3da2b85`):
+`b264e0a`):
 
 | File | Bytes | Entries | D2 docs | SHA-256 | D2 ID(s) |
 | --- | --- | --- | --- | --- | --- |
@@ -383,9 +391,13 @@ All PR-4 tests, fake-child helpers, and harness files are original FIRC work:
   passthrough, collecting overflow zero-accept refusal (SEND_FATAL + close),
   timeout due, server-first send(0)/read-first, post-commit abort linger,
   finish pre-commit/deferred, first-byte no-pool and data-alloc failure,
-  bounded relay tail partial EAGAIN/finish deferred/close free/2 MiB stream
-  partial EAGAIN, real loopback `d2_io_sys` with clean EOF `READ_CLOSED`, IPv6
-  flow-only (skips only if `::1` unavailable).
+  relay backpressure tail (final adapter adopts any EAGAIN/zero-progress relay
+  write, including offset 0, into the lazy bounded 64 KiB per-session tail and
+  returns SEND_OK; full tail refuses stack-sized calls with SEND_AGAIN plus
+  one-shot `relay_blocked` due wake; tests cover partial EAGAIN, finish
+  deferred, close free, and 2 MiB partial-EAGAIN stream byte-exact), real
+  loopback `d2_io_sys` with clean EOF `READ_CLOSED`, IPv6 flow-only (skips
+  only if `::1` unavailable).
 - `src/tunvless/tests/desync2-boot.sh` — TUN-less/root-less CLI validation,
   structured `bad_config` kinds/exit 2/no ready/no prepared/no tunnel start
   log, raw-strategy refusal, snapshot FD closure where `/proc` is available,
@@ -397,7 +409,10 @@ All PR-4 tests, fake-child helpers, and harness files are original FIRC work:
   harness for `flow`/`ipv6`/`d1`/`all` (split/tlsrec/real TLS/HTTP/CONNECT/
   passthrough/server-first/UDP QUIC refusal/bad-config + D1 coexistence,
   optional IPv6 flow, D1 pinned/auto smoke, artifacts); exits 77 on
-  unavailable environment/prerequisite. No pass result is claimed here.
+  unavailable environment/prerequisite. `client.py` `recv_until_close()`
+  continues waiting through idle per-recv (~1 s) socket timeouts until the
+  overall `--timeout` deadline instead of breaking on the first timeout and
+  reporting early `timed_out` (`b264e0a`). No pass result is claimed here.
 - `src/backend-c/tests/unit/test_strategy_requirements.c` — requirements
   derivation for flow-only/raw/unsupported inputs.
 - `src/backend-c/tests/unit/test_tunadmit.c` — 14 tests: fake process
@@ -427,6 +442,47 @@ All PR-4 tests, fake-child helpers, and harness files are original FIRC work:
   `test_tunrun.c`, `test_tunadmit.c`, `test_tunsnap.c`, `test_tunsup.c`, and
   `fake_tunvless.sh`; existing PR-1 strategy tests remain in the backend build.
 
+### Post-audit static-analysis, test-hygiene, and relay fixes
+
+These follow-up commits changed existing files only, added no dependencies or
+fixtures, and are recorded as source-level/fix facts (not a Pre-CI Gate or CI
+rerun):
+
+- `717df4c` (tests): PR-4 backend and tunvless test clang-tidy cleanups
+  (analyzer leaks/null derefs, fseek/errno checks, narrowing casts, braces,
+  uninitialized reads) without changing assertions or test counts; all 6 new
+  tunvless test files reach 0 clang-tidy diagnostics (198 -> 0), changed
+  backend test files have 0 diagnostics on changed/new lines (remaining
+  pre-existing unchanged-line/header warnings only), and cppcheck
+  `test_tunnels_api` memleaks are fixed.
+- `c7d7d85` (backend production): `tunadmit.c` defensive `rec == NULL` guard
+  (0 analyzer errors; `FIRC_ERR_STATE`/ADMISSION code `invalid_record`),
+  `tunproto.c` braces, `tunsup.c` branch-clone restructuring and stack-frame
+  reduction (all 8 new PR-4 functions `<= 2048 B` GCC frames, largest
+  `d2_spawn_child_proc` 1840 B; previously 13,216/13,248 B) with no semantic
+  changes and only pre-existing base frames above budget.
+- `b264e0a` (relay + tunvless production warnings + harness client):
+  `d2dial.c` adopts any EAGAIN/zero-progress relay write (including offset 0)
+  into the lazy bounded 64 KiB per-session tail (heap `malloc`, freed on
+  drain/close/dead/clean/finish/abort) and returns `SEND_OK` so stack
+  `upstream_send` calls `due()` and gets `next_ms = 0` to arm EPOLLOUT; adds
+  `relay_blocked` for a stack-sized (`<= 16 KiB`) call refused by a full tail
+  (`SEND_AGAIN` without writing new bytes, then one-shot `due()` `next_ms = 0`
+  after tail drain, then `-1`; larger/overflow rules unchanged); `d2d_finish()`
+  branch logic simplified equivalently. This fixes an observed
+  EAGAIN-at-offset-0 stall where the stack early buffer waited ~1 s for a loop
+  timeout wakeup. Reported fix/audit context (not Pre-CI/CI rerun): 120/120
+  relay stress, non-root 5x flow + 3x all, root/sudo 5x flow + all.
+  Tunvless production changed-line clang-tidy warnings 0 and cppcheck
+  production changed files 0 real findings (`main.c choose_node()` `int
+  out[...] = {0}` init removes a pre-existing uninitvar warning; `d2pool.c`
+  uses a `uintptr_t` cast cleanup; `d2dial.c`/`d2engine.c` branch clones
+  collapsed; `control.c` explicit NUL after changed memcpy paths and dead
+  store removed; `main.c` braces); strict frame audit unchanged except
+  pre-existing `main.c` 2784 B. `tests/desync2/client.py` `recv_until_close()`
+  now honors the full `--timeout` deadline across idle per-recv socket
+  timeouts instead of reporting `timed_out` after the first 1 s timeout.
+
 The embedded TLS/HTTP/strategy bytes and test fixtures are original test data
 created for FIRC (standard protocol structures and deterministic filler bytes,
 not copied from external projects). `d2_tlsrec.json`/`d2_tlsrec.snap` likewise
@@ -437,12 +493,13 @@ redistributed.
 
 ## Upcoming changes that must extend this record
 
-The following are **not present at PR-4 HEAD `3da2b85`** (behavior code
-`64ddf65`) and will extend this provenance record when merged:
+The following are **not present at PR-4 HEAD `b264e0a`** and will extend this
+provenance record when merged:
 
 - PR-5 raw preparation branch `desync2/pr-5-raw-prep` commit `929f31f0`
-  (S7 audit fixes; separate branch, not included in PR-4), plus PR-5 S7–S9
-  raw core, raw-in-engine, raw vectors/frames/repair/lease/fd wiring,
+  (S7 audit fixes; S7 prep re-audit recorded GO with B1/B2 non-blocking notes;
+  separate branch, not included in PR-4), plus PR-5 S7–S9 raw core,
+  raw-in-engine, raw vectors/frames/repair/lease/fd wiring,
   `d2_raw_strategy_passthrough_ipv6` `not_applicable` semantics (S8), runtime
   capability probe (`d2caps`/`d2raw`), and privileged raw netns/QEMU tests.
 - Shared-vector provenance with PR-1/PR-5 (G10 local assumptions listed in
