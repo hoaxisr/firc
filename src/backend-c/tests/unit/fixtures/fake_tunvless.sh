@@ -33,7 +33,15 @@ nl='
 SEEN=$nl
 NEXT=0
 desync=
-for a in "$@"; do [ "$a" = --desync ] && desync=1; done
+d2=
+d2_await=
+for a in "$@"; do
+    [ "$a" = --desync ] && desync=1
+    [ "$a" = --desync2-id ] && d2=1
+    [ "$a" = --desync2-await-start ] && d2_await=1
+done
+start_no=0
+[ -n "${FAKE_STARTS_OUT:-}" ] && start_no=$(( $(wc -l < "$FAKE_STARTS_OUT" 2>/dev/null || echo 0) ))
 begin() { lines=0; refused=0; count=0; CMD=$nl; }
 refuse() {
     [ -n "${FAKE_REFUSE:-}" ] || return 1
@@ -68,12 +76,37 @@ IN=${FAKE_STDIN_OUT:-/dev/null}
 [ -n "${FAKE_STDIN_DIR:-}" ] && IN=$FAKE_STDIN_DIR/$3
 : > "$IN"
 begin
-while IFS= read -r l; do
-    printf '%s\n' "$l" >> "$IN"
-    [ -z "$l" ] && break
-    [ -n "$desync" ] || node_line "$l"
-done
-[ -n "$desync" ] || ack nodes
+if [ -z "$d2" ]; then
+    while IFS= read -r l; do
+        printf '%s\n' "$l" >> "$IN"
+        [ -z "$l" ] && break
+        [ -n "$desync" ] || node_line "$l"
+    done
+    [ -n "$desync" ] || ack nodes
+fi
+CR=$(printf '\r')
+d2_read_snapshot() {
+    if [ -n "${FAKE_D2_FD_OUT:-}" ]; then
+        cat <&198 > "$FAKE_D2_FD_OUT" 2>/dev/null || printf 'FD_READ_FAILED\n' > "$FAKE_D2_FD_OUT"
+    fi
+}
+d2_wait_start() {
+    while IFS= read -r l; do
+        printf '%s\n' "$l" >> "$IN"
+        case "$l" in d2start | d2start"$CR") break ;; esac
+    done
+}
+d2_check_started() {
+    if [ -n "${FAKE_D2_START_RESULT:-}" ]; then
+        p=
+        [ -f "${FAKE_D2_GONE_PID_FILE:-}" ] && p=$(cat "$FAKE_D2_GONE_PID_FILE" 2>/dev/null)
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            echo alive >> "$FAKE_D2_START_RESULT"
+        else
+            echo gone >> "$FAKE_D2_START_RESULT"
+        fi
+    fi
+}
 answer() {
     first=1
     ib=0
@@ -119,6 +152,53 @@ answer() {
     done
     exec sleep 3600
 }
+if [ -n "$d2" ]; then
+    d2_fail="${FAKE_D2_FAIL:-}"
+    if [ -n "${FAKE_D2_FAIL_RUN:-}" ] && [ "$start_no" != "$FAKE_D2_FAIL_RUN" ]; then d2_fail=; fi
+    if [ -n "${FAKE_D2_FAIL_MIN_RUN:-}" ] && [ "$start_no" -lt "$FAKE_D2_FAIL_MIN_RUN" ]; then d2_fail=; fi
+    case "$d2_fail" in
+    bad_config)
+        d2_read_snapshot
+        printf '{"type":"bad_config","kind":"%s","why":"%s"}\n' "${FAKE_D2_KIND:-doc_limit}" "${FAKE_D2_WHY:-doc limit exceeded}"
+        exit 2 ;;
+    exit2) d2_read_snapshot; exit 2 ;;
+    crash_early) d2_read_snapshot; exit 1 ;;
+    hang_before_prepared) exec sleep 3600 ;;
+    early_ready)
+        d2_read_snapshot
+        printf '{"type":"ready","dev":"%s"}\n' "$3"
+        printf '{"type":"d2_prepared"}\n'
+        d2_wait_start ;;
+    after_prepared_bad_config)
+        d2_read_snapshot
+        printf '{"type":"d2_prepared"}\n'
+        d2_wait_start
+        printf '{"type":"bad_config","kind":"%s","why":"%s"}\n' "${FAKE_D2_KIND:-other}" "${FAKE_D2_WHY:-bad after prepared}"
+        exit 2 ;;
+    after_prepared_crash)
+        d2_read_snapshot
+        printf '{"type":"d2_prepared"}\n'
+        d2_wait_start
+        exit 1 ;;
+    hang_prepared)
+        d2_read_snapshot
+        printf '{"type":"d2_prepared"}\n'
+        exec sleep 3600 ;;
+    hang_after_start)
+        d2_read_snapshot
+        printf '{"type":"d2_prepared"}\n'
+        d2_wait_start
+        exec sleep 3600 ;;
+    *)
+        if [ -n "${FAKE_D2_HOLD_PREPARED:-}" ]; then
+            while [ ! -e "$FAKE_D2_HOLD_PREPARED" ]; do sleep 0.02; done
+        fi
+        d2_read_snapshot
+        printf '{"type":"d2_prepared"}\n'
+        d2_wait_start
+        d2_check_started ;;
+    esac
+fi
 case "${FAKE_MODE:-ok}" in
 ok) printf '{"type":"ready","dev":"%s"}\n{"type":"active","nodes":["A"]}\n' "$3"; echo 'tunvless[info]: up' >&2; answer ;;
 nodes)

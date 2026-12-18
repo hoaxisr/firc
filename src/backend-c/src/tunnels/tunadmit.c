@@ -529,8 +529,7 @@ firc_err_t firc_admit_check_grant(const firc_snapshot_reserve_t *estimate, size_
     out->new_reserve_bytes = estimate->resident_bytes;
     out->needed_bytes = estimate->resident_bytes;
     out->free_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
-    if (estimate->serialized_bytes == 0 || estimate->resident_bytes == 0 ||
-        estimate->d2_resident_bytes > estimate->resident_bytes) {
+    if (estimate->serialized_bytes == 0 || estimate->resident_bytes == 0) {
         return refusal_set(out, FIRC_ERR_LIMIT, FIRC_ADMIT_REFUSE_DOC_LIMIT, "estimate_invalid",
                            "reserve estimate is malformed (resident=%zu d2=%zu serialized=%zu)",
                            estimate->resident_bytes, estimate->d2_resident_bytes,
@@ -707,7 +706,7 @@ static firc_err_t launch_acquire_locked(firc_admit_t *a, const firc_admit_launch
     }
     const firc_snapshot_reserve_t *e = &req->estimate;
     size_t new_res = e->resident_bytes;
-    if (e->serialized_bytes == 0 || new_res == 0 || e->d2_resident_bytes > new_res) {
+    if (e->serialized_bytes == 0 || new_res == 0) {
         return admit_fail_locked(a, out, FIRC_ERR_LIMIT, FIRC_ADMIT_REFUSE_DOC_LIMIT,
                                  "estimate_invalid", req->restart_old_uid, 0u, 0u, new_res, new_res,
                                  "malformed PR-1 reserve estimate (resident=%zu d2=%zu "

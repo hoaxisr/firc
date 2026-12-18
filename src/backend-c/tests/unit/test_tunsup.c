@@ -23,12 +23,20 @@
 #include "firc/log.h"
 #include "firc/loop.h"
 #include "firc/paths.h"
+#include "firc/strategy_compat.h"
 #include "firc/tunaddr.h"
 #include "firc/tunsup.h"
 
 #define FAKE "tests/unit/fixtures/fake_tunvless.sh"
 #define BIG_N 300
 #define BIG_LEN 3000
+
+#define TEST_D2_RAW_DOC                                                                                \
+    "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","                                        \
+    "\"metadata\":{\"name\":\"Raw Fake\"},"                                                           \
+    "\"assets\":{\"f\":\"hex:1603010001\"},"                                                          \
+    "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":["                                        \
+    "{\"network\":\"tcp\",\"stages\":[{\"kind\":\"fake\",\"blob\":\"f\"}]}]}}"
 
 static char g_dir[64];
 static char g_argv[128];
@@ -135,6 +143,15 @@ static void env_setup(const char *mode)
     unsetenv("FAKE_CLOSED");
     unsetenv("FAKE_TCPPORT");
     unsetenv("FAKE_STDIN_DIR");
+    unsetenv("FAKE_D2_FAIL");
+    unsetenv("FAKE_D2_FAIL_RUN");
+    unsetenv("FAKE_D2_FAIL_MIN_RUN");
+    unsetenv("FAKE_D2_KIND");
+    unsetenv("FAKE_D2_WHY");
+    unsetenv("FAKE_D2_FD_OUT");
+    unsetenv("FAKE_D2_HOLD_PREPARED");
+    unsetenv("FAKE_D2_GONE_PID_FILE");
+    unsetenv("FAKE_D2_START_RESULT");
     for (int i = 1; i <= 8; i++) {
         char name[16];
         snprintf(name, sizeof name, "FAKE_RUN_%d", i);
@@ -6588,7 +6605,7 @@ static bool manual_rejected_with(const firc_snapshot_t *snap, const char *id, co
     return ok;
 }
 
-/* catches: lenient static validation, D2 activation before PR-4, or an artificial compat bypass */
+/* catches: lenient static validation, raw D2 activation in the flow-only build, or a missing snapshot host */
 TEST manual_catalog_reasons_are_exact(void)
 {
     firc_strategy_snapshot_host_t *d1 = strat_test_host(NULL);
@@ -6609,22 +6626,47 @@ TEST manual_catalog_reasons_are_exact(void)
     ASSERT(manual_rejected_with(&invalid_fake, tcp1, "static requirement missing"));
     free(invalid_entries);
 
+    /* Raw-required D2 stays statically unavailable in the PR-4 flow-only build. */
+    firc_strategy_snapshot_host_t *raw = strat_test_host(TEST_D2_RAW_DOC);
+    ASSERT(raw != NULL);
+    const firc_snapshot_t *raw_snap = strat_test_snap(raw);
+    const firc_snapshot_entry_t *raw_d2 = strat_test_d2(raw_snap);
+    ASSERT(raw_d2 != NULL);
+    ASSERT(raw_d2->valid && !raw_d2->compatible);
+    ASSERT(manual_rejected_with(raw_snap, raw_d2->id, FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON));
+
+    /* A valid flow-only D2 entry passes strategy validation, but manual D2 launch
+       requires the retained host snapshot bytes; snapshot-only attachment is refused
+       structurally before spawn instead of silently launching without a snapshot FD. */
     firc_strategy_snapshot_host_t *both = strat_test_host(STRAT_TEST_D2_DOC);
     ASSERT(both != NULL);
     const firc_snapshot_t *snap = strat_test_snap(both);
     const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
     ASSERT(d2 != NULL);
-    ASSERT(manual_rejected_with(snap, d2->id, "desync2 engine is not available in this build"));
-
-    firc_snapshot_t fake;
-    firc_snapshot_entry_t *entries = strat_test_clone_entries(snap, &fake);
-    ASSERT(entries != NULL);
-    firc_snapshot_entry_t *e = &entries[d2 - snap->entries];
-    e->compatible = true;
-    e->unavailable_reason[0] = '\0';
-    ASSERT(manual_rejected_with(&fake, d2->id, "desync2 engine is not available in this build"));
-    free(entries);
+    ASSERT(d2->valid && d2->compatible);
+    env_setup("desync");
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    set_manual(&t, d2->id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategies(r.s, snap);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 200);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT(strstr(st.why, "snapshot_unavailable") != NULL);
+    ASSERT(strstr(st.why, "snapshot host serialized bytes are not available") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    char starts[256];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT(strstr(starts, "tunvless4") == NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
     firc_strategy_snapshot_host_free(both);
+    firc_strategy_snapshot_host_free(raw);
     firc_strategy_snapshot_host_free(d1);
     PASS();
 }
@@ -6840,6 +6882,1573 @@ TEST applied_accessor_survives_exit_into_backoff(void)
     PASS();
 }
 
+/* ---- B-4 manual Desync2 supervisor integration tests -------------------- */
+
+static void write_text_full(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        abort();
+    }
+    size_t n = strlen(text);
+    if (fwrite(text, 1, n, f) != n || fclose(f) != 0) {
+        abort();
+    }
+}
+
+static char *read_bin_file(const char *path, size_t *out_len)
+{
+    *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long n = ftell(f);
+    if (n < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *buf = malloc((size_t)n + 1);
+    if (buf == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = 0;
+    *out_len = got;
+    return buf;
+}
+
+static int count_lines(const char *text)
+{
+    int n = 0;
+    for (const char *p = text; *p != 0; p++) {
+        if (*p == '\n') {
+            n++;
+        }
+    }
+    return n;
+}
+
+static char *make_flow_doc(const char *name, int pos)
+{
+    char tmp[512];
+    int n = snprintf(tmp, sizeof tmp,
+                     "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                     "\"metadata\":{\"name\":\"%s\"},\"assets\":{},"
+                     "\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":[{\"network\":\"tcp\","
+                     "\"stages\":[{\"kind\":\"split\",\"pos\":\"%d\"}]}]}}",
+                     name, pos);
+    if (n <= 0 || (size_t)n >= sizeof tmp) {
+        return NULL;
+    }
+    char *out = malloc((size_t)n + 1);
+    if (out != NULL) {
+        memcpy(out, tmp, (size_t)n + 1);
+    }
+    return out;
+}
+
+static const char *host_d2_id(const firc_strategy_snapshot_host_t *host, char *out, size_t cap)
+{
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
+    if (d2 == NULL || cap == 0) {
+        return NULL;
+    }
+    snprintf(out, cap, "%s", d2->id);
+    return out;
+}
+
+/* Max-metadata flow-only split doc.  Unique split positions give unique IDs
+ * and descriptions let tests tune the snapshot reservation between the
+ * min and max registry sizes. */
+static char *make_maxmeta_flow_doc(size_t desc_len, int pos)
+{
+    size_t cap = 512u + 128u + desc_len + 16u * 40u + 1024u;
+    char *d = malloc(cap);
+    if (d == NULL) {
+        return NULL;
+    }
+    char *p = d;
+    int n = snprintf(p, cap, "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\","
+                             "\"metadata\":{\"name\":\"");
+    if (n <= 0 || (size_t)n >= cap) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    for (int i = 0; i < 128; i++) {
+        *p++ = 'n';
+    }
+    n = snprintf(p, cap - (size_t)(p - d), "\",\"description\":\"");
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    for (size_t i = 0; i < desc_len; i++) {
+        *p++ = 'd';
+    }
+    n = snprintf(p, cap - (size_t)(p - d), "\",\"tags\":[");
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    for (int t = 0; t < 16; t++) {
+        char tag[33];
+        snprintf(tag, sizeof tag, "tag%02d_abcdefghijklmnopqrstuvwxy%c", t, 'a' + (t % 26));
+        if (t != 0) {
+            *p++ = ',';
+        }
+        *p++ = '"';
+        memcpy(p, tag, 32);
+        p += 32;
+        *p++ = '"';
+    }
+    n = snprintf(p, cap - (size_t)(p - d),
+                 "]},\"assets\":{},\"definition\":{\"schema\":\"desync2/v1\",\"profiles\":["
+                 "{\"network\":\"tcp\",\"stages\":[{\"kind\":\"split\",\"pos\":\"%d\"}]}]}}",
+                 pos);
+    if (n <= 0 || (size_t)n >= cap - (size_t)(p - d)) {
+        free(d);
+        return NULL;
+    }
+    p += n;
+    *p = 0;
+    return d;
+}
+
+static firc_strategy_snapshot_host_t *host_from_docs(const char *const *docs, size_t n)
+{
+    char *dir = strat_test_make_dir();
+    if (dir == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char file[32];
+        snprintf(file, sizeof file, "%02zu.json", i);
+        if (!strat_test_write(dir, file, docs[i])) {
+            free(dir);
+            return NULL;
+        }
+    }
+    firc_strategy_snapshot_host_t *host = firc_strategy_snapshot_host_load(dir);
+    free(dir);
+    return host;
+}
+
+static uint64_t host_estimate(const firc_strategy_snapshot_host_t *host)
+{
+    const uint8_t *bytes = NULL;
+    size_t len = 0;
+    if (!firc_strategy_snapshot_host_bytes(host, &bytes, &len)) {
+        return 0;
+    }
+    firc_snapshot_reserve_t reserve;
+    firc_strategy_error_t err;
+    firc_strategy_error_clear(&err);
+    if (firc_strategy_snapshot_estimate(bytes, len, &reserve, &err) != FIRC_OK) {
+        return 0;
+    }
+    return reserve.resident_bytes;
+}
+
+static void d2_tun(firc_tunnel_t *t, const char *id, int n, const char *d2id)
+{
+    tun_init(t, id, n, NULL, 0);
+    set_manual(t, d2id);
+}
+
+TEST d2_manual_launch_argv_fd_handshake_and_ledger(void)
+{
+    /* catches: wrong manual D2 args, missing FD 198, node/service input before d2start,
+       reservation/gate/temp not booked, or refs not released at shutdown */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    char fd_out[160];
+    snprintf(fd_out, sizeof fd_out, "%s/snapfd", g_dir);
+    setenv("FAKE_D2_FD_OUT", fd_out, 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    const uint8_t *bytes = NULL;
+    size_t blen = 0;
+    ASSERT(firc_strategy_snapshot_host_bytes(host, &bytes, &blen));
+    firc_snapshot_reserve_t reserve;
+    firc_strategy_error_t serr;
+    firc_strategy_error_clear(&serr);
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_estimate(bytes, blen, &reserve, &serr));
+
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2id, ap.strategy);
+
+    char argv[1024];
+    read_file(g_argv, argv, sizeof argv);
+    char want[1024];
+    snprintf(want, sizeof want,
+             "--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n"
+             "--desync2-id\n%s\n--desync2-snapshot-fd\n198\n--desync2-reserve\n%zu\n"
+             "--desync2-await-start\n",
+             d2id, reserve.resident_bytes);
+    ASSERT_STR_EQ(want, argv);
+    ASSERT(strstr(argv, "--desync-mem") == NULL);
+    ASSERT(strstr(argv, "--desync-pin") == NULL);
+
+    char stdin_buf[256];
+    read_file(g_stdin, stdin_buf, sizeof stdin_buf);
+    ASSERT_STR_EQ("d2start\n", stdin_buf);
+
+    size_t got_len = 0;
+    char *got = read_bin_file(fd_out, &got_len);
+    ASSERT(got != NULL);
+    ASSERT_EQ(blen, got_len);
+    ASSERT_EQ(0, memcmp(bytes, got, blen));
+    free(got);
+
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(reserve.resident_bytes, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+    ASSERT_EQ(1u, cs.acquires);
+
+    firc_tunsup_stop(r.s, 1000);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_d1_auto_and_pinned_do_not_use_b4_resources(void)
+{
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = strat_test_snap(host);
+    const char *d1id = mode_id(snap, FIRC_PROTO_TCP, 2);
+    ASSERT(d1id != NULL);
+    char *links[] = {"vless://u@h:443#a"};
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "a", 0, links, 1);
+    t[0].desync = true; /* auto D1 */
+    tun_init(&t[1], "m", 1, NULL, 0);
+    set_manual(&t[1], d1id);
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "m").status);
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(0u, cs.live_generations);
+    ASSERT_EQ(0u, cs.live_refs);
+    char argv[1024];
+    read_file(g_argv, argv, sizeof argv);
+    ASSERT(strstr(argv, "--desync2-") == NULL);
+    ASSERT(strstr(argv, "--desync2-snapshot-fd") == NULL);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_bad_config_structured_kind_why_and_exit2(void)
+{
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    firc_tunnel_t t;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+
+    /* Structured event before prepared/ready: kind stored, why surfaced, no TUN/ready. */
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "bad_config", 1);
+    setenv("FAKE_D2_KIND", "doc_limit", 1);
+    setenv("FAKE_D2_WHY", "strategy document too large", 1);
+    d2_tun(&t, "d", 4, d2id);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("strategy document too large", st.why);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && !ap.live && ap.rejected);
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* Exit code 2 without a structured event maps to a generic bad_config why. */
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "exit2", 1);
+    d2_tun(&t, "d", 4, d2id);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("configuration refused (exit 2)", st.why);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* Prepared arrives, supervisor sends d2start, then child reports structured failure. */
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_KIND", "set_limit", 1);
+    setenv("FAKE_D2_WHY", "tun open refused", 1);
+    d2_tun(&t, "d", 4, d2id);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("tun open refused", st.why);
+    char stdin_buf[128];
+    read_file(g_stdin, stdin_buf, sizeof stdin_buf);
+    ASSERT_STR_EQ("d2start\n", stdin_buf);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    firc_strategy_snapshot_host_free(host);
+    PASS();
+}
+
+TEST d2_gate_wait_busy_timeout_and_temp_budget(void)
+{
+    /* catches: parallel second D2 launch, unbounded gate wait, temp budget counted
+       into resident total, or gate/temp not released on timeout/reap */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "hang_before_prepared", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    const uint8_t *bytes = NULL;
+    size_t blen = 0;
+    ASSERT(firc_strategy_snapshot_host_bytes(host, &bytes, &blen));
+    firc_snapshot_reserve_t reserve;
+    firc_strategy_error_t serr;
+    firc_strategy_error_clear(&serr);
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_estimate(bytes, blen, &reserve, &serr));
+    firc_tunnel_t t[2];
+    d2_tun(&t[0], "a", 4, d2id);
+    d2_tun(&t[1], "b", 5, d2id);
+    firc_tunnels_t set = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_d2_gate_wait_ms_for_test(r.s, 150);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(reserve.resident_bytes, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+    ASSERT_EQ(blen, led.temp_transport_bytes);
+    ASSERT_EQ(reserve.resident_bytes, led.temp_workspace_bytes);
+    ASSERT_EQ(blen + reserve.resident_bytes, led.temp_total_bytes);
+    ASSERT(firc_tunsup_has_child(r.s, "a"));
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "b"));
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    firc_tun_state_t sb = state_of(r.s, "b");
+    ASSERT_EQ(FIRC_TUN_ST_STARTING, sb.status);
+    ASSERT(strstr(sb.why, "Desync2 launch gate") != NULL);
+
+    run_ms(&r, 300);
+    sb = state_of(r.s, "b");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, sb.status);
+    ASSERT(strstr(sb.why, "busy/wait_timeout") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "b"));
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(1, count_starts(starts, "tunvless4"));
+    ASSERT_EQ(0, count_starts(starts, "tunvless5"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(reserve.resident_bytes, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+
+    /* Immediate busy (wait_ms == 0) is a structured refusal before spawn. */
+    firc_tunnel_t add_t[3];
+    add_t[0] = t[0];
+    add_t[1] = t[1];
+    d2_tun(&add_t[2], "c", 6, d2id);
+    firc_tunnels_t add = {.t = add_t, .n = 3};
+    firc_tunsup_set_d2_gate_wait_ms_for_test(r.s, 0);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &add, NULL, NULL));
+    firc_tun_state_t sc = state_of(r.s, "c");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, sc.status);
+    ASSERT(strstr(sc.why, "busy/gate_busy") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "c"));
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(0, count_starts(starts, "tunvless6"));
+
+    firc_tunsup_stop(r.s, 1000);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_timeout_keeps_reservation_until_confirmed_reap_and_releases_gate(void)
+{
+    /* catches: releasing reservation on timeout/kill before waitpid reap, or leaking
+       the gate/temp budget on a killed before-ready child */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "hang_before_prepared", 1);
+    setenv("FAKE_STUBBORN_DEV", "tunvless4", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    uint64_t res = host_estimate(host);
+    ASSERT(res > 0);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_second_ms_for_test(r.s, 100);
+    firc_tunsup_set_d2_launch_timeout_ms_for_test(r.s, 100);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+
+    /* Before the launch timeout the reservation and gate/temp are held. */
+    run_ms(&r, 80);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+
+    /* Timeout sends SIGTERM first; the stubborn child has not reaped yet, so nothing
+       is released merely because the timeout/kill request happened. */
+    run_ms(&r, 150);
+    ASSERT(firc_tunsup_has_child(r.s, "d"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+
+    /* After the grace period SIGKILL reaps it; only then release happens. */
+    run_ms(&r, 700);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT_STR_EQ("Desync2 launch timed out before ready", st.why);
+
+    /* Gate is free now: a fresh tunnel on the same host launches normally. */
+    unsetenv("FAKE_STUBBORN_DEV");
+    unsetenv("FAKE_D2_FAIL");
+    firc_tunnel_t t2;
+    d2_tun(&t2, "e", 5, d2id);
+    firc_tunnel_t both[2];
+    both[0] = t;
+    both[1] = t2;
+    firc_tunnels_t set2 = {.t = both, .n = 2};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "e").status);
+    ASSERT(firc_tunsup_ready(r.s, "e"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_overlap_old_serves_until_prepared_and_applied_state_delays(void)
+{
+    /* catches: killing old before new decode/probe, confirming new early, exposing
+       new applied strategy before old reaped, or d2start sent before old reap */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    char hold[160], oldpid_path[160], result_path[160];
+    snprintf(hold, sizeof hold, "%s/hold", g_dir);
+    snprintf(oldpid_path, sizeof oldpid_path, "%s/oldpid", g_dir);
+    snprintf(result_path, sizeof result_path, "%s/start_result", g_dir);
+    char *doc_a = make_flow_doc("Overlap A", 1);
+    char *doc_b = make_flow_doc("Overlap B", 2);
+    const char *docs_a[1] = {doc_a};
+    const char *docs_b[1] = {doc_b};
+    ASSERT(doc_a != NULL && doc_b != NULL);
+    firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
+    firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
+    ASSERT(host_a != NULL && host_b != NULL);
+    char id_a[FIRC_STRATEGY_ID_BUF], id_b[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host_a, id_a, sizeof id_a) != NULL);
+    ASSERT(host_d2_id(host_b, id_b, sizeof id_b) != NULL);
+    uint64_t res_a = host_estimate(host_a);
+    uint64_t res_b = host_estimate(host_b);
+    ASSERT(res_a > 0 && res_b > 0);
+
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, id_a);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_a);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0 && kill(old_pid, 0) == 0);
+    char pid_text[32];
+    snprintf(pid_text, sizeof pid_text, "%d\n", (int)old_pid);
+    write_text_full(oldpid_path, pid_text);
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res_a, led.total_reserved_bytes);
+
+    /* Reconfigure to a different runtime snapshot/strategy while old serves: the new
+       child blocks before prepared, so old stays primary and applied stays old. */
+    setenv("FAKE_D2_HOLD_PREPARED", hold, 1);
+    setenv("FAKE_D2_GONE_PID_FILE", oldpid_path, 1);
+    setenv("FAKE_D2_START_RESULT", result_path, 1);
+    firc_tunsup_set_strategy_host(r.s, host_b);
+    snprintf(t.strategy, sizeof t.strategy, "%s", id_b);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 150);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(2u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res_a + res_b, led.total_reserved_bytes);
+    ASSERT(led.gate_held);
+    ASSERT(led.temp_active);
+    ASSERT_EQ(0, kill(old_pid, 0));
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id_a, ap.strategy);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(2, count_starts(starts, "tunvless4"));
+
+    /* Let new decode/probe complete (prepared): old is stopped/reaped before d2start. */
+    write_text_full(hold, "go\n");
+    run_ms(&r, 700);
+    ASSERT(gone(old_pid));
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id_b, ap.strategy);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res_b, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(2, count_starts(starts, "tunvless4"));
+    pid_t new_pid = nth_pid(starts, "tunvless4", 1);
+    ASSERT(new_pid > 0 && kill(new_pid, 0) == 0);
+    char result[64];
+    read_file(result_path, result, sizeof result);
+    ASSERT(strstr(result, "alive") == NULL);
+    ASSERT(strstr(result, "gone") != NULL);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_a);
+    firc_strategy_snapshot_host_free(host_b);
+    free(doc_a);
+    free(doc_b);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_overlap_pre_prepared_failure_keeps_old_untouched(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "bad_config", 1);
+    setenv("FAKE_D2_FAIL_RUN", "2", 1);
+    setenv("FAKE_D2_KIND", "set_limit", 1);
+    setenv("FAKE_D2_WHY", "second child decode failed", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    uint64_t res = host_estimate(host);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0 && kill(old_pid, 0) == 0);
+
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 400);
+    ASSERT_EQ(0, kill(old_pid, 0));
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2id, ap.strategy);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(2, count_starts(starts, "tunvless4"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_overlap_post_prepared_failure_rolls_back_old(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    char oldpid_path[160], result_path[160];
+    snprintf(oldpid_path, sizeof oldpid_path, "%s/oldpid", g_dir);
+    snprintf(result_path, sizeof result_path, "%s/start_result", g_dir);
+    setenv("FAKE_D2_GONE_PID_FILE", oldpid_path, 1);
+    setenv("FAKE_D2_START_RESULT", result_path, 1);
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_FAIL_RUN", "2", 1);
+    setenv("FAKE_D2_KIND", "other", 1);
+    setenv("FAKE_D2_WHY", "tun open failed after handoff", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    uint64_t res = host_estimate(host);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0);
+    char pid_text[32];
+    snprintf(pid_text, sizeof pid_text, "%d\n", (int)old_pid);
+    write_text_full(oldpid_path, pid_text);
+
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 900);
+    ASSERT(gone(old_pid));
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2id, ap.strategy);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(3, count_starts(starts, "tunvless4"));
+    pid_t rollback_pid = nth_pid(starts, "tunvless4", 2);
+    ASSERT(rollback_pid > 0 && kill(rollback_pid, 0) == 0);
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+    char result[128];
+    read_file(result_path, result, sizeof result);
+    ASSERT(strstr(result, "alive") == NULL);
+    ASSERT(strstr(result, "gone") != NULL);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_overlap_rollback_uses_immutable_last_good_across_host_change(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_FAIL_RUN", "2", 1);
+    setenv("FAKE_D2_KIND", "other", 1);
+    setenv("FAKE_D2_WHY", "new snapshot failed after handoff", 1);
+    char *doc_a = make_flow_doc("Swap A", 1);
+    char *doc_b = make_flow_doc("Swap B", 2);
+    ASSERT(doc_a != NULL && doc_b != NULL);
+    const char *docs_a[1] = {doc_a};
+    const char *docs_b[1] = {doc_b};
+    firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
+    firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
+    ASSERT(host_a != NULL && host_b != NULL);
+    char id_a[FIRC_STRATEGY_ID_BUF], id_b[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host_a, id_a, sizeof id_a) != NULL);
+    ASSERT(host_d2_id(host_b, id_b, sizeof id_b) != NULL);
+    uint64_t res_a = host_estimate(host_a);
+    ASSERT(res_a > 0);
+
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, id_a);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_a);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0);
+
+    /* Runtime snapshot changes to B while old A serves; new B fails after the
+       handoff stop. Rollback must use A's immutable last-good bytes/ID even
+       though the current host snapshot no longer contains ID A. */
+    firc_tunsup_set_strategy_host(r.s, host_b);
+    snprintf(t.strategy, sizeof t.strategy, "%s", id_b);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 1000);
+    ASSERT(gone(old_pid));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(id_a, ap.strategy);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(3, count_starts(starts, "tunvless4"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res_a, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_a);
+    firc_strategy_snapshot_host_free(host_b);
+    free(doc_a);
+    free(doc_b);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_rollback_failure_stops_without_loop(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_FAIL_MIN_RUN", "2", 1);
+    setenv("FAKE_D2_KIND", "other", 1);
+    setenv("FAKE_D2_WHY", "child bad after prepared", 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 1200);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT(strstr(st.why, "rollback failed:") != NULL);
+    ASSERT(strstr(st.why, "child bad after prepared") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(3, count_starts(starts, "tunvless4"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(1u, cs.live_refs);
+    ASSERT_FALSE(firc_tunsup_b4_cache_clean_for_test(r.s));
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "d").status);
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static firc_err_t failing_export_hook(const firc_tunsnap_handle_t *handle, const char *fallback_dir,
+                                      firc_tunsnap_fd_result_t *out, firc_strategy_error_t *err, void *ud)
+{
+    (void)handle;
+    (void)fallback_dir;
+    (void)ud;
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+        out->fd = -1;
+    }
+    firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_OTHER, "snapshot-fd", "injected export failure");
+    return FIRC_ERR_IO;
+}
+
+static firc_err_t export_fd198_hook(const firc_tunsnap_handle_t *handle, const char *fallback_dir,
+                                    firc_tunsnap_fd_result_t *out, firc_strategy_error_t *err, void *ud)
+{
+    (void)fallback_dir;
+    (void)err;
+    (void)ud;
+    const uint8_t *bytes = firc_tunsnap_handle_bytes(handle, NULL);
+    size_t len = firc_tunsnap_handle_len(handle);
+    if (bytes == NULL || len == 0) {
+        return FIRC_ERR_INVAL;
+    }
+    char path[] = "/tmp/firc_b4_fd198_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        return FIRC_ERR_IO;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, bytes + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            unlink(path);
+            return FIRC_ERR_IO;
+        }
+        off += (size_t)w;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        unlink(path);
+        return FIRC_ERR_IO;
+    }
+    if (fd != FIRC_TUNSNAP_CHILD_FD) {
+        if (dup2(fd, FIRC_TUNSNAP_CHILD_FD) < 0) {
+            close(fd);
+            unlink(path);
+            return FIRC_ERR_IO;
+        }
+        close(fd);
+        fd = FIRC_TUNSNAP_CHILD_FD;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        close(fd);
+        unlink(path);
+        return FIRC_ERR_IO;
+    }
+    unlink(path);
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+        out->fd = fd;
+        out->bytes = len;
+        out->handle_generation = firc_tunsnap_handle_generation(handle);
+    }
+    return FIRC_OK;
+}
+
+TEST d2_export_failure_fresh_and_overlap_cleanup(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    uint64_t res = host_estimate(host);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+
+    /* Fresh launch: export failure releases gate/temp/reservation immediately, BAD_CONFIG. */
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_export_fd_for_test(r.s, failing_export_hook, NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT(strstr(st.why, "SET_LIMIT/snapshot_fd") != NULL);
+    ASSERT(strstr(st.why, "injected export failure") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    char starts[128];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(0, count_starts(starts, "tunvless4"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* Overlap restart: export failure leaves the old tunnel and its reservation untouched. */
+    env_setup("desync");
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0);
+    firc_tunsup_set_export_fd_for_test(r.s, failing_export_hook, NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 200);
+    ASSERT_EQ(0, kill(old_pid, 0));
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    ASSERT(strstr(state_of(r.s, "d").why, "SET_LIMIT/snapshot_fd") != NULL);
+    ASSERT(strstr(state_of(r.s, "d").why, "injected export failure") != NULL);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(1, count_starts(starts, "tunvless4"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(1u, led.reserved_records);
+    ASSERT_EQ(1u, led.ready_records);
+    ASSERT_EQ(res, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u, cs.live_refs);
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2id, ap.strategy);
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_fd198_source_fd_guard_passes_snapshot_to_child(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    char fd_out[160];
+    snprintf(fd_out, sizeof fd_out, "%s/snapfd198", g_dir);
+    setenv("FAKE_D2_FD_OUT", fd_out, 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    const uint8_t *bytes = NULL;
+    size_t blen = 0;
+    ASSERT(firc_strategy_snapshot_host_bytes(host, &bytes, &blen));
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    firc_tunsup_set_export_fd_for_test(r.s, export_fd198_hook, NULL);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "d").status);
+    size_t got_len = 0;
+    char *got = read_bin_file(fd_out, &got_len);
+    ASSERT(got != NULL);
+    ASSERT_EQ(blen, got_len);
+    ASSERT_EQ(0, memcmp(bytes, got, blen));
+    free(got);
+    errno = 0;
+    ASSERT_EQ(-1, fcntl(FIRC_TUNSNAP_CHILD_FD, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_spawn_failure_releases_reservation_immediately(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    memset(&r, 0, sizeof r);
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&r.loop));
+    r.s = firc_tunsup_new(r.loop, "/nonexistent/firc-no-such-binary", on_event, &r);
+    ASSERT(r.s != NULL);
+    g_open = &r;
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, st.status);
+    ASSERT(strstr(st.why, "cannot start") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && ap.rejected);
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_crash_after_ready_releases_reservation_on_reap_and_keeps_last_good(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("crash");
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    char d2id[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host, d2id, sizeof d2id) != NULL);
+    firc_tunnel_t t;
+    d2_tun(&t, "d", 4, d2id);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 600);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BACKOFF, st.status);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.reserved_records);
+    ASSERT_EQ(0u, led.ready_records);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(1u, cs.live_refs);
+    ASSERT_FALSE(firc_tunsup_b4_cache_clean_for_test(r.s));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "d", &ap));
+    ASSERT(ap.known && !ap.has_child && !ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2id, ap.strategy);
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST d2_cache_content_dedupe_generations_and_limits(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    char *doc_a = make_flow_doc("Cache A", 1);
+    char *doc_b = make_flow_doc("Cache B", 2);
+    char *doc_c = make_flow_doc("Cache C", 3);
+    ASSERT(doc_a != NULL && doc_b != NULL && doc_c != NULL);
+    const char *docs_a[1] = {doc_a};
+    const char *docs_b[1] = {doc_b};
+    const char *docs_c[1] = {doc_c};
+    firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
+    firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
+    firc_strategy_snapshot_host_t *host_c = host_from_docs(docs_c, 1);
+    ASSERT(host_a != NULL && host_b != NULL && host_c != NULL);
+    char id_a[FIRC_STRATEGY_ID_BUF], id_b[FIRC_STRATEGY_ID_BUF], id_c[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host_a, id_a, sizeof id_a) != NULL);
+    ASSERT(host_d2_id(host_b, id_b, sizeof id_b) != NULL);
+    ASSERT(host_d2_id(host_c, id_c, sizeof id_c) != NULL);
+    uint64_t res_a = host_estimate(host_a);
+    uint64_t res_b = host_estimate(host_b);
+    ASSERT(res_a > 0 && res_b > 0);
+
+    firc_tunnel_t t[4];
+    d2_tun(&t[0], "a", 4, id_a);
+    d2_tun(&t[1], "b", 5, id_a);
+    firc_tunnels_t set_ab = {.t = t, .n = 2};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_a);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set_ab, NULL, NULL));
+    run_ms(&r, 700);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "b").status);
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(2u, led.reserved_records);
+    ASSERT_EQ(2u, led.ready_records);
+    ASSERT_EQ(2u * res_a, led.total_reserved_bytes);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(4u, cs.live_refs);
+    ASSERT_EQ(1u, cs.dedupes);
+
+    /* Second distinct snapshot bytes use the second allowed generation while gen1 refs live. */
+    d2_tun(&t[2], "c", 6, id_b);
+    firc_tunsup_set_strategy_host(r.s, host_b);
+    firc_tunnels_t set_abc = {.t = t, .n = 3};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set_abc, NULL, NULL));
+    run_ms(&r, 700);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "c").status);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "b").status);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(3u, led.reserved_records);
+    ASSERT_EQ(3u, led.ready_records);
+    ASSERT_EQ(2u * res_a + res_b, led.total_reserved_bytes);
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(2u, cs.live_generations);
+    ASSERT_EQ(6u, cs.live_refs);
+
+    /* Third distinct generation is refused before spawn and leaves running tunnels alone. */
+    d2_tun(&t[3], "d", 7, id_c);
+    firc_tunsup_set_strategy_host(r.s, host_c);
+    firc_tunnels_t set_abcd = {.t = t, .n = 4};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set_abcd, NULL, NULL));
+    run_ms(&r, 300);
+    firc_tun_state_t sd = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, sd.status);
+    ASSERT(strstr(sd.why, "SET_LIMIT") != NULL);
+    ASSERT(strstr(sd.why, "snapshot cache") != NULL);
+    ASSERT_FALSE(firc_tunsup_has_child(r.s, "d"));
+    ASSERT(firc_tunsup_ready(r.s, "a"));
+    ASSERT(firc_tunsup_ready(r.s, "b"));
+    ASSERT(firc_tunsup_ready(r.s, "c"));
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(0, count_starts(starts, "tunvless7"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(3u, led.reserved_records);
+    ASSERT_EQ(3u, led.ready_records);
+    ASSERT_EQ(2u * res_a + res_b, led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(2u, cs.live_generations);
+    ASSERT_EQ(6u, cs.live_refs);
+
+    firc_tunsup_stop(r.s, 1000);
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(0u, led.total_reserved_bytes);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_a);
+    firc_strategy_snapshot_host_free(host_b);
+    firc_strategy_snapshot_host_free(host_c);
+    free(doc_a);
+    free(doc_b);
+    free(doc_c);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static bool apply_waves(rec_t *r, firc_tunnel_t *tuns, size_t total, size_t batch)
+{
+    size_t end = 0;
+    while (end < total) {
+        size_t next = end + batch;
+        if (next > total) {
+            next = total;
+        }
+        firc_tunnels_t set = {.t = tuns, .n = next};
+        if (firc_tunsup_apply(r->s, &set, NULL, NULL) != FIRC_OK) {
+            return false;
+        }
+        run_ms(r, 500);
+        end = next;
+    }
+    return true;
+}
+
+TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
+{
+    /* Full 4 MiB ledger test with real snapshots built from 32 max-metadata
+       flow-only strategies and enough tunnels to cross 4 MiB:
+       - a full ledger makes restart overlap impossible, so stop/reap-first is
+         used and a post-prepared new failure rolls old back from last-good;
+       - with a full ledger of others + a small old tunnel, restart to the large
+         snapshot is refused before old is stopped or its reservation released. */
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    char *small_doc = make_flow_doc("Budget Small", 1);
+    ASSERT(small_doc != NULL);
+    const char *small_list[1] = {small_doc};
+    firc_strategy_snapshot_host_t *host_small = host_from_docs(small_list, 1);
+    ASSERT(host_small != NULL);
+    ASSERT_EQ(72u, firc_strategy_snapshot_host_count(host_small));
+    uint64_t r_small = host_estimate(host_small);
+    ASSERT(r_small > 0);
+
+    firc_strategy_snapshot_host_t *host_big = NULL;
+    char *big_docs[32];
+    memset(big_docs, 0, sizeof big_docs);
+    uint64_t r_big = 0;
+    uint64_t k_big = 0;
+    uint64_t rem = 0;
+    size_t chosen_desc = 0;
+    for (size_t desc = 1024;; desc = desc >= 16 ? desc - 16 : 0) {
+        for (size_t i = 0; i < 32; i++) {
+            free(big_docs[i]);
+            big_docs[i] = make_maxmeta_flow_doc(desc, (int)i + 2);
+            ASSERT(big_docs[i] != NULL);
+        }
+        const char *big_list[32];
+        for (size_t i = 0; i < 32; i++) {
+            big_list[i] = big_docs[i];
+        }
+        firc_strategy_snapshot_host_t *cand = host_from_docs(big_list, 32);
+        ASSERT(cand != NULL);
+        if (firc_strategy_snapshot_host_count(cand) == 103u) {
+            uint64_t r = host_estimate(cand);
+            if (r > 0) {
+                uint64_t k = (uint64_t)FIRC_ADMIT_REGISTRY_BUDGET / r;
+                uint64_t rmd = (uint64_t)FIRC_ADMIT_REGISTRY_BUDGET - k * r;
+                if (k >= 2 && k <= 60 && rmd >= r_small) {
+                    host_big = cand;
+                    r_big = r;
+                    k_big = k;
+                    rem = rmd;
+                    chosen_desc = desc;
+                    break;
+                }
+            }
+        }
+        firc_strategy_snapshot_host_free(cand);
+        if (desc == 0) {
+            break;
+        }
+    }
+    ASSERT(host_big != NULL);
+    char dbg[160];
+    snprintf(dbg, sizeof dbg, "small=%llu big=%llu k=%llu rem=%llu desc=%zu",
+             (unsigned long long)r_small, (unsigned long long)r_big, (unsigned long long)k_big,
+             (unsigned long long)rem, chosen_desc);
+    ASSERTm(dbg, k_big * r_big <= (uint64_t)FIRC_ADMIT_REGISTRY_BUDGET);
+    ASSERTm(dbg, (k_big + 1u) * r_big > (uint64_t)FIRC_ADMIT_REGISTRY_BUDGET);
+    ASSERTm(dbg, rem >= r_small && rem < r_big);
+    char id_small[FIRC_STRATEGY_ID_BUF], id_big[FIRC_STRATEGY_ID_BUF];
+    ASSERT(host_d2_id(host_small, id_small, sizeof id_small) != NULL);
+    ASSERT(host_d2_id(host_big, id_big, sizeof id_big) != NULL);
+
+    firc_tunnel_t tuns[64];
+    char idbuf[64][16];
+    for (size_t i = 0; i < 60; i++) {
+        snprintf(idbuf[i], sizeof idbuf[i], "t%zu", i);
+    }
+    static rec_t r;
+    char starts[8192];
+
+    /* Part A: fill the ledger with k_big large tunnels; restart one -> overlap
+       does not fit, stop/reap-first is chosen. New fails after prepared, old is
+       rolled back from last-good with a fresh separate reservation. */
+    env_setup("desync");
+    for (size_t i = 0; i < (size_t)k_big; i++) {
+        d2_tun(&tuns[i], idbuf[i], (int)i, id_big);
+    }
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_big);
+    ASSERT(apply_waves(&r, tuns, (size_t)k_big, 7));
+    for (size_t i = 0; i < (size_t)k_big; i++) {
+        ASSERTm(idbuf[i], firc_tunsup_ready(r.s, idbuf[i]));
+    }
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(k_big, (uint64_t)led.reserved_records);
+    ASSERT_EQ(k_big, (uint64_t)led.ready_records);
+    ASSERT_EQ(k_big * r_big, (uint64_t)led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsnap_cache_stats_t cs;
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u * k_big, (uint64_t)cs.live_refs);
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless0", 0);
+    ASSERT(old_pid > 0 && kill(old_pid, 0) == 0);
+    int before_starts = count_lines(starts);
+    ASSERT_EQ((int)k_big, before_starts);
+
+    char fail_run[16];
+    snprintf(fail_run, sizeof fail_run, "%d", before_starts + 1);
+    setenv("FAKE_D2_FAIL", "after_prepared_bad_config", 1);
+    setenv("FAKE_D2_FAIL_RUN", fail_run, 1);
+    setenv("FAKE_D2_KIND", "other", 1);
+    setenv("FAKE_D2_WHY", "stop-first new child failed", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "t0"));
+    run_ms(&r, 1500);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "t0").status);
+    ASSERT(gone(old_pid));
+    ASSERT(firc_tunsup_ready(r.s, "t0"));
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(3, count_starts(starts, "tunvless0"));
+    ASSERT_EQ(1, count_starts(starts, "tunvless1"));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(k_big, (uint64_t)led.reserved_records);
+    ASSERT_EQ(k_big, (uint64_t)led.ready_records);
+    ASSERT_EQ(k_big * r_big, (uint64_t)led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    firc_tunsup_b4_cache_stats_for_test(r.s, &cs);
+    ASSERT_EQ(1u, cs.live_generations);
+    ASSERT_EQ(2u * k_big, (uint64_t)cs.live_refs);
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    /* Part B: k_big large others + small old fill the ledger; restarting old to
+       the large snapshot fails max(old,new) pre-check and is refused before old
+       is stopped, while every running tunnel stays UP. */
+    env_setup("desync");
+    d2_tun(&tuns[0], "old", 0, id_small);
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_small);
+    firc_tunnels_t one = {.t = &tuns[0], .n = 1};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &one, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "old").status);
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_small_pid = nth_pid(starts, "tunvless0", 0);
+    ASSERT(old_small_pid > 0 && kill(old_small_pid, 0) == 0);
+    for (size_t i = 0; i < (size_t)k_big; i++) {
+        d2_tun(&tuns[i + 1], idbuf[i], (int)i + 1, id_big);
+    }
+    firc_tunsup_set_strategy_host(r.s, host_big);
+    ASSERT(apply_waves(&r, tuns, (size_t)k_big + 1u, 7));
+    for (size_t i = 0; i < (size_t)k_big + 1u; i++) {
+        ASSERTm(tuns[i].id, firc_tunsup_ready(r.s, tuns[i].id));
+    }
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(k_big + 1u, (uint64_t)led.reserved_records);
+    ASSERT_EQ(k_big + 1u, (uint64_t)led.ready_records);
+    ASSERT_EQ(r_small + k_big * r_big, (uint64_t)led.total_reserved_bytes);
+    ASSERT((uint64_t)led.total_reserved_bytes <= FIRC_ADMIT_REGISTRY_BUDGET);
+    ASSERT((uint64_t)led.total_reserved_bytes + r_big > FIRC_ADMIT_REGISTRY_BUDGET);
+
+    snprintf(tuns[0].strategy, sizeof tuns[0].strategy, "%s", id_big);
+    read_file(g_starts, starts, sizeof starts);
+    int starts_before = count_lines(starts);
+    firc_tunnels_t all = {.t = tuns, .n = (size_t)k_big + 1u};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &all, NULL, NULL));
+    run_ms(&r, 150);
+    firc_tun_state_t sold = state_of(r.s, "old");
+    ASSERT(strstr(sold.why, "SET_LIMIT/budget") != NULL);
+    ASSERT(strstr(sold.why, "restart refused before stopping old") != NULL);
+    ASSERT_EQ(0, kill(old_small_pid, 0));
+    ASSERT(firc_tunsup_ready(r.s, "old"));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunsup_applied(r.s, "old", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && !ap.rejected);
+    ASSERT_STR_EQ(id_small, ap.strategy);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(starts_before, count_lines(starts));
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(k_big + 1u, (uint64_t)led.reserved_records);
+    ASSERT_EQ(k_big + 1u, (uint64_t)led.ready_records);
+    ASSERT_EQ(r_small + k_big * r_big, (uint64_t)led.total_reserved_bytes);
+    ASSERT_FALSE(led.gate_held);
+    ASSERT_FALSE(led.temp_active);
+    for (size_t i = 0; i < (size_t)k_big + 1u; i++) {
+        ASSERT(firc_tunsup_ready(r.s, tuns[i].id));
+    }
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_small);
+    firc_strategy_snapshot_host_free(host_big);
+    for (size_t i = 0; i < 32; i++) {
+        free(big_docs[i]);
+    }
+    free(small_doc);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -7032,5 +8641,21 @@ int main(int argc, char **argv)
     RUN_TEST(applied_accessor_tracks_ready_exit_backoff_and_rejected_config);
     RUN_TEST(manual_d1_fallback_control_works_without_memory);
     RUN_TEST(applied_accessor_survives_exit_into_backoff);
+    RUN_TEST(d2_manual_launch_argv_fd_handshake_and_ledger);
+    RUN_TEST(d2_d1_auto_and_pinned_do_not_use_b4_resources);
+    RUN_TEST(d2_bad_config_structured_kind_why_and_exit2);
+    RUN_TEST(d2_gate_wait_busy_timeout_and_temp_budget);
+    RUN_TEST(d2_timeout_keeps_reservation_until_confirmed_reap_and_releases_gate);
+    RUN_TEST(d2_overlap_old_serves_until_prepared_and_applied_state_delays);
+    RUN_TEST(d2_overlap_pre_prepared_failure_keeps_old_untouched);
+    RUN_TEST(d2_overlap_post_prepared_failure_rolls_back_old);
+    RUN_TEST(d2_overlap_rollback_uses_immutable_last_good_across_host_change);
+    RUN_TEST(d2_rollback_failure_stops_without_loop);
+    RUN_TEST(d2_export_failure_fresh_and_overlap_cleanup);
+    RUN_TEST(d2_fd198_source_fd_guard_passes_snapshot_to_child);
+    RUN_TEST(d2_spawn_failure_releases_reservation_immediately);
+    RUN_TEST(d2_crash_after_ready_releases_reservation_on_reap_and_keeps_last_good);
+    RUN_TEST(d2_cache_content_dedupe_generations_and_limits);
+    RUN_TEST(d2_budget_overlap_stop_first_and_refusal_before_old_stop);
     GREATEST_MAIN_END();
 }

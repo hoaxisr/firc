@@ -50,7 +50,9 @@ typedef enum {
     FIRC_TEV_CHECK,
     FIRC_TEV_REFUSED,
     FIRC_TEV_SVC,
-    FIRC_TEV_BAD
+    FIRC_TEV_BAD,
+    FIRC_TEV_D2_PREPARED,
+    FIRC_TEV_BAD_CONFIG
 } firc_tev_kind_t;
 
 /* index and active_index are tunvless's node numbers, -1 when absent; pos and active_pos are the
@@ -99,6 +101,9 @@ typedef struct {
     char key[FIRC_DSY_KEY_MAX + 1];
     char svc_url[FIRC_TUN_SVC_URL_MAX + 1];
     bool svc_ok;
+    /* Structured startup refusal from a Desync2 child:
+       {"type":"bad_config","kind":"doc_limit"|"set_limit"|"admission"|"busy"|"other","why":"..."} */
+    char bad_kind[16];
 } firc_tev_t;
 
 /* Parses one line; kind is FIRC_TEV_BAD when it is malformed. Never reads past len. */

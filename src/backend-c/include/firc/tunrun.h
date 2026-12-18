@@ -78,6 +78,9 @@ void firc_tunrun_set_subs(firc_tunrun_t *t, firc_tunsubs_t *subs);
 /* Borrowed immutable catalog snapshot used for manual strategy checks; NULL when unavailable. */
 void firc_tunrun_set_strategies(firc_tunrun_t *t, const firc_snapshot_t *snap);
 
+/* Borrowed host snapshot (decoded view + exact retained PR-1 bytes) for manual Desync2 launches. */
+void firc_tunrun_set_strategy_host(firc_tunrun_t *t, const firc_strategy_snapshot_host_t *host);
+
 /* Fills out with the live/last-started child's configuration; false when id has no slot. */
 bool firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out);
 

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "firc/strategy_compat.h"
+#include "firc/strategy_requirements.h"
 
 #define D1_TCP_SLOTS 45u
 #define D1_QUIC_SLOTS 24u
@@ -84,8 +85,8 @@ firc_err_t firc_tunnel_strategy_check(const firc_tunnel_t *t, const firc_snapsho
     }
     /*
      * Defense in depth: the engine gate is checked even if a snapshot entry was
-     * artificially marked compatible.  PR-3 rejects Desync2 unconditionally
-     * with the exact static reason from firc_strategy_engine_available().
+     * artificially marked compatible.  Both engines are statically included
+     * from PR-4; unsupported future engines keep the static refusal reason.
      */
     const char *engine_why = "";
     if (!firc_strategy_engine_available(e->engine, &engine_why)) {
@@ -114,15 +115,28 @@ firc_err_t firc_tunnel_strategy_check(const firc_tunnel_t *t, const firc_snapsho
         return FIRC_OK;
     }
     if (e->engine == FIRC_ENGINE_DESYNC2) {
-        /* Reachable only after a future PR enables the engine and static compat. */
-        if (e->source != FIRC_SOURCE_EXTERNAL_D2) {
+        if (e->source != FIRC_SOURCE_EXTERNAL_D2 || e->protocols != FIRC_PROTO_TCP || e->ir == NULL) {
             say(why, why_cap, "invalid strategy");
+            return FIRC_ERR_INVAL;
+        }
+        uint32_t req = 0;
+        char req_why[FIRC_STRATEGY_ERR_WHY_MAX] = "";
+        if (firc_d2_requirements_derive(e->ir, &req, req_why, sizeof req_why) != FIRC_OK) {
+            say(why, why_cap, req_why[0] != '\0' ? req_why : "unsupported strategy");
+            return FIRC_ERR_INVAL;
+        }
+        if ((req & FIRC_D2_REQ_RAW_MASK) != 0) {
+            /* Defense in depth for the PR-4 flow-only build even if an entry was
+             * artificially marked compatible. */
+            say(why, why_cap, FIRC_STRATEGY_D2_RAW_UNAVAILABLE_REASON);
             return FIRC_ERR_INVAL;
         }
         if (out != NULL) {
             out->entry = e;
             out->engine = e->engine;
             out->protocols = (uint8_t)e->protocols;
+            out->d1_protocol = 0;
+            out->d1_slot = 0;
         }
         return FIRC_OK;
     }

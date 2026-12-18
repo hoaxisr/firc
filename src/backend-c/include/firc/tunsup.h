@@ -9,8 +9,11 @@
 #include "firc/err.h"
 #include "firc/loop.h"
 #include "firc/strategy_snapshot.h"
+#include "firc/strategy_snapshot_host.h"
+#include "firc/tunadmit.h"
 #include "firc/tunnels.h"
 #include "firc/tunproto.h"
+#include "firc/tunsnap.h"
 
 typedef enum {
     FIRC_TUN_ST_OFF,
@@ -73,6 +76,10 @@ firc_tunsup_t *firc_tunsup_new(firc_loop_t *loop, const char *binary, firc_tun_e
 
 /* Borrowed immutable catalog snapshot used for manual tunnel strategy checks; NULL when unavailable. */
 void firc_tunsup_set_strategies(firc_tunsup_t *s, const firc_snapshot_t *snap);
+
+/* Borrowed host snapshot: provides both the decoded view and the exact retained PR-1 serialized
+   bytes needed to export the inherited snapshot FD for manual Desync2 launches.  NULL clears both. */
+void firc_tunsup_set_strategy_host(firc_tunsup_t *s, const firc_strategy_snapshot_host_t *host);
 
 /* Fills out for tunnel id; returns false (out zeroed) when the tunnel has no slot. */
 bool firc_tunsup_applied(const firc_tunsup_t *s, const char *id, firc_tun_applied_t *out);
@@ -185,5 +192,16 @@ size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
 void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud);
 
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms); /* test seam: length of a backoff second */
+
+/* ---- B-4 / manual Desync2 supervisor test seams ------------------------- */
+typedef firc_err_t (*firc_tun_export_fd_fn)(const firc_tunsnap_handle_t *handle, const char *fallback_dir,
+                                            firc_tunsnap_fd_result_t *out, firc_strategy_error_t *err, void *ud);
+void firc_tunsup_set_export_fd_for_test(firc_tunsup_t *s, firc_tun_export_fd_fn fn, void *ud);
+void firc_tunsup_set_d2_gate_wait_ms_for_test(firc_tunsup_t *s, uint32_t ms);
+void firc_tunsup_set_d2_launch_timeout_ms_for_test(firc_tunsup_t *s, uint32_t ms);
+void firc_tunsup_set_snapshot_fallback_dir_for_test(firc_tunsup_t *s, const char *dir);
+void firc_tunsup_b4_ledger_for_test(const firc_tunsup_t *s, firc_admit_ledger_t *out);
+bool firc_tunsup_b4_cache_clean_for_test(const firc_tunsup_t *s);
+void firc_tunsup_b4_cache_stats_for_test(const firc_tunsup_t *s, firc_tunsnap_cache_stats_t *out);
 
 #endif

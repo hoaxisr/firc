@@ -339,8 +339,10 @@ bool firc_admit_last_good_get(firc_admit_t *admit, const char *tunnel_id,
  * firc_admit_check_grant validates the conservative PR-1 estimate shape and
  * requires granted_reserve >= estimate.resident_bytes:
  *   - serialized_bytes > 2 MiB or d2_resident_bytes > 512 KiB -> SET_LIMIT;
- *   - serialized_bytes == 0, resident_bytes == 0, d2 > resident or granted == 0
- *     -> DOC_LIMIT/estimate_invalid;
+ *   - serialized_bytes == 0, resident_bytes == 0 or granted == 0
+ *     -> DOC_LIMIT/estimate_invalid;  d2_resident_bytes is the unified D2-set
+ *     accounting (metadata counted conservatively twice) and may legitimately
+ *     exceed the whole-registry resident_bytes for metadata-heavy D2 sets;
  *   - granted_reserve < resident_bytes -> SET_LIMIT/grant_insufficient.
  * A granted_reserve larger than the estimate is accepted (>= contract); the
  * supervisor always reserves exactly estimate.resident_bytes.

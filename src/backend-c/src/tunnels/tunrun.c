@@ -2459,6 +2459,13 @@ void firc_tunrun_set_strategies(firc_tunrun_t *t, const firc_snapshot_t *snap)
     }
 }
 
+void firc_tunrun_set_strategy_host(firc_tunrun_t *t, const firc_strategy_snapshot_host_t *host)
+{
+    if (t != NULL) {
+        firc_tunsup_set_strategy_host(t->sup, host);
+    }
+}
+
 bool firc_tunrun_applied(const firc_tunrun_t *t, const char *id, firc_tun_applied_t *out)
 {
     if (out == NULL) {

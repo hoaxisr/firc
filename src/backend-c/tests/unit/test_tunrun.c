@@ -4089,6 +4089,11 @@ TEST target_change_moves_the_default_without_restart(void)
     ASSERT_EQ_FMT((size_t)0, dfb_routes(&f, RTM_NEWROUTE, 22), "%zu");
     pid_t pd = pid_of(&f, "tunvless0"), pv = pid_of(&f, "tunvless1"), pw = pid_of(&f, "tunvless2");
     ASSERT(pd > 0 && pv > 0 && pw > 0);
+    /* The initial fallback sequence may include a down if the desync child became
+       ready before its target; count the retarget's commands relative to it. */
+    int ups_before = occurrences(stdin_of(&f, "tunvless0"), "fallback up\n");
+    int downs_before = occurrences(stdin_of(&f, "tunvless0"), "fallback down\n");
+    ASSERT(ups_before >= 1 && downs_before <= 1);
     apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") FB_V("w", "2", "0000000b") FB_D("w"));
     run_ms(&f, 500);
     ASSERT_EQ(pd, pid_of(&f, "tunvless0"));
@@ -4096,8 +4101,8 @@ TEST target_change_moves_the_default_without_restart(void)
     ASSERT_EQ(pw, pid_of(&f, "tunvless2"));
     ASSERT_EQ_FMT((size_t)1, dfb_routes(&f, RTM_DELROUTE, 21), "%zu");
     ASSERT(dfb_routes(&f, RTM_NEWROUTE, 22) >= 1);
-    ASSERT_EQ(2, occurrences(stdin_of(&f, "tunvless0"), "fallback up\n"));
-    ASSERT_EQ(1, occurrences(stdin_of(&f, "tunvless0"), "fallback down\n"));
+    ASSERT_EQ(ups_before + 1, occurrences(stdin_of(&f, "tunvless0"), "fallback up\n"));
+    ASSERT_EQ(downs_before + 1, occurrences(stdin_of(&f, "tunvless0"), "fallback down\n"));
     ASSERT(firc_tunrun_fallback_up(f.run, "d"));
     fx_down(&f);
     PASS();
@@ -4113,9 +4118,15 @@ TEST a_retarget_with_both_targets_up_sends_down_then_up(void)
     ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "w", FIRC_TUN_ST_UP, 3000));
     pid_t pd = pid_of(&f, "tunvless0");
     ASSERT(pd > 0);
-    ASSERT_STR_EQ("\nmapall\n\nfallback up\n", stdin_of(&f, "tunvless0"));
+    char base[8192], expect[8192];
+    snprintf(base, sizeof base, "%s", stdin_of(&f, "tunvless0"));
+    /* The initial sequence may include a down if the desync child became ready
+       before its target; both targets are up now, so retargeting must send down then up. */
+    ASSERT(strcmp(base, "\nmapall\n\nfallback up\n") == 0 ||
+           strcmp(base, "\nmapall\n\nfallback down\nfallback up\n") == 0);
+    snprintf(expect, sizeof expect, "%sfallback down\nfallback up\n", base);
     apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") FB_V("w", "2", "0000000b") FB_D("w"));
-    const dev_text_t edge = {"tunvless0", "\nmapall\n\nfallback up\nfallback down\nfallback up\n"};
+    const dev_text_t edge = {"tunvless0", expect};
     ASSERT(run_until(&f, stdin_is, &edge, 3000));
     run_ms(&f, 500);
     ASSERT_STR_EQ(edge.text, stdin_of(&f, "tunvless0"));
@@ -4664,6 +4675,61 @@ TEST manual_clear_is_refused_and_preserves_memory_file(void)
     PASS();
 }
 
+/* catches: a manual Desync2 tunnel clearing strategy memory/files, or the tunrun host seam
+   failing to carry the retained snapshot bytes to the supervisor */
+TEST manual_d2_clear_is_refused_and_launches_with_host(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char cache[128], mem[192], pol[192], doc[512];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    snprintf(mem, sizeof mem, "%s/d.desync", cache);
+    snprintf(pol, sizeof pol, "%s/d.policy", cache);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    FILE *fp = fopen(mem, "we");
+    ASSERT(fp != NULL);
+    fputs("DSYM", fp);
+    fclose(fp);
+    fp = fopen(pol, "we");
+    ASSERT(fp != NULL);
+    fputs("POL", fp);
+    fclose(fp);
+    firc_strategy_snapshot_host_t *host = strat_test_host(STRAT_TEST_D2_DOC);
+    ASSERT(host != NULL);
+    const firc_snapshot_entry_t *d2 = strat_test_d2(strat_test_snap(host));
+    ASSERT(d2 != NULL && d2->compatible);
+    firc_tunrun_set_strategy_host(f.run, host);
+    snprintf(doc, sizeof doc,
+             "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n    strategyMode: manual\n"
+             "    strategy: \"%s\"\n",
+             d2->id);
+    apply_yaml(&f, doc);
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    firc_tun_applied_t ap;
+    ASSERT(firc_tunrun_applied(f.run, "d", &ap));
+    ASSERT(ap.known && ap.has_child && ap.live && ap.run_cfg_known && !ap.rejected);
+    ASSERT_EQ(FIRC_STRATEGY_MANUAL, ap.mode);
+    ASSERT_STR_EQ(d2->id, ap.strategy);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunrun_desync_clear(f.run, "d"));
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT_EQ(0, access(pol, F_OK));
+    snprintf(doc, sizeof doc,
+             "tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n"
+             "    strategyMode: manual\n    strategy: \"%s\"\n",
+             d2->id);
+    apply_yaml(&f, doc);
+    run_ms(&f, 300);
+    ASSERT_EQ(FIRC_TUN_ST_OFF, status_of(&f, "d"));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_tunrun_desync_clear(f.run, "d"));
+    ASSERT_EQ(0, access(mem, F_OK));
+    ASSERT_EQ(0, access(pol, F_OK));
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: the saved configuration lost from /tunnels after a refused apply, or leaking its copy */
 TEST refused_apply_keeps_the_saved_config_for_readers(void)
 {
@@ -4692,6 +4758,7 @@ SUITE(tunrun)
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
     RUN_TEST(uplink_device_names_the_device_packets_leave_by);
     RUN_TEST(manual_clear_is_refused_and_preserves_memory_file);
+    RUN_TEST(manual_d2_clear_is_refused_and_launches_with_host);
     RUN_TEST(refused_apply_keeps_the_saved_config_for_readers);
     RUN_TEST(journal_lines_read_as_agreed);
     RUN_TEST(quiet_events_write_no_line);

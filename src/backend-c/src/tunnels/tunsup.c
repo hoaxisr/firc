@@ -21,8 +21,11 @@
 
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/paths.h"
 #include "firc/tunaddr.h"
+#include "firc/tunadmit.h"
 #include "firc/tunnel_strategy.h"
+#include "firc/tunsnap.h"
 #include "firc/tunvless_name.h"
 #include "vlink.h"
 
@@ -64,6 +67,93 @@ typedef struct {
     char code[24];
     char why[96];
 } ref_t;
+
+struct slot;
+
+typedef enum d2_tx_phase {
+    D2_TX_NONE = 0,
+    D2_TX_GATE_WAIT,
+    D2_TX_STOP_FIRST_WAIT,
+    D2_TX_NEW_SECONDARY,
+    D2_TX_HANDOFF_WAIT_OLD,
+    D2_TX_FAILED_WAIT_OLD,
+    D2_TX_NEW_PRIMARY
+} d2_tx_phase_t;
+
+/* Overlap "new" child context: runs decodes/probes while the old primary child
+ * keeps serving; promoted into the primary slot fields once old is reaped. */
+typedef struct d2_new {
+    struct slot *sl;
+    bool active;
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    int err_fd;
+    char *in_buf;
+    size_t in_len;
+    size_t in_off;
+    firc_tun_lines_t out_lines;
+    firc_tun_lines_t err_lines;
+    bool warned_drop_out;
+    bool warned_drop_err;
+    int reap_timer;
+    int kill_timer;
+    int start_timer;
+    bool terminating;
+    bool prepared;
+    bool bad_config;
+    bool failed;
+    bool timeout;
+    char bad_kind[16];
+    char bad_why[160];
+    uint64_t uid;
+    uint64_t gen;
+    uint64_t handle_gen;
+    bool record_live;
+    bool spawn_recorded;
+    char strategy[FIRC_STRATEGY_ID_BUF];
+    char dev[16];
+    uint32_t mark;
+    uint32_t dfb_mark;
+    int64_t started_ms;
+} d2_new_t;
+
+/* Per-slot manual Desync2 launch/restart transaction.  One transaction per
+ * tunnel at a time; held across gate wait, old reap, overlap handoff and
+ * rollback. */
+typedef struct d2_tx {
+    d2_tx_phase_t phase;
+    firc_admit_branch_t branch;
+    firc_admit_role_t role;
+    uint64_t old_uid;
+    uint64_t old_gen;
+    pid_t old_pid;
+    bool old_legacy;
+    bool old_stop_requested;
+    bool old_reaped;
+    bool old_ready_at_start;
+    bool old_record_confirmed;
+    bool gate_owned;
+    bool temp_active;
+    bool gate_waiting;
+    uint64_t gate_ticket;
+    bool pending_is_rollback;
+    bool open_router_gate;
+    firc_tunsnap_handle_t *pending_handle;
+    uint64_t pending_handle_gen;
+    firc_snapshot_reserve_t pending_est;
+    char pending_strategy[FIRC_STRATEGY_ID_BUF];
+    char pending_dev[16];
+    uint32_t pending_mark;
+    uint32_t pending_dfb;
+    bool rollback_attempted;
+    bool abort_no_rollback;
+    char fail_kind[16];
+    char fail_why[160];
+    int timer;
+    uint64_t gate_deadline_ms;
+    uint32_t gate_wait_ms;
+} d2_tx_t;
 
 typedef struct slot {
     firc_tunsup_t *s;
@@ -135,6 +225,32 @@ typedef struct slot {
     uint32_t n_keys;
     char **svc;
     size_t n_svc;
+    /* ---- B-4 / manual Desync2 primary launch state ---- */
+    bool run_d2; /* primary child was launched with the D2 snapshot contract */
+    uint64_t d2_uid;
+    uint64_t d2_gen;
+    uint64_t d2_handle_gen;
+    pid_t d2_pid;
+    bool d2_prepared;
+    bool d2_start_sent;
+    bool d2_bad_config;
+    bool d2_timeout;
+    bool d2_fail_recorded;
+    char d2_bad_kind[16];
+    char d2_bad_why[160];
+    char d2_fail_kind[16];
+    char d2_fail_why[160];
+    int d2_launch_timer;
+    bool d2_rollback_launch;
+    bool d2_lg_valid;
+    char d2_lg_strategy[FIRC_STRATEGY_ID_BUF];
+    char d2_lg_dev[16];
+    uint32_t d2_lg_mark;
+    uint32_t d2_lg_dfb;
+    bool d2_abort_on_reap;
+    bool d2_relaunch_pending;
+    d2_new_t d2new;
+    d2_tx_t d2tx;
 } slot_t;
 
 struct firc_tunsup {
@@ -162,10 +278,41 @@ struct firc_tunsup {
     void (*on_settle)(void *ud);
     void *settle_ud;
     const firc_snapshot_t *strategies;
+    /* Single B-4 owner per supervisor: immutable snapshot cache + admission ledger. */
+    firc_tunsnap_cache_t *snap_cache;
+    firc_admit_t *admit;
+    const firc_strategy_snapshot_host_t *strategy_host;
+    uint32_t d2_gate_wait_ms;
+    uint32_t d2_launch_timeout_ms;
+    firc_tun_export_fd_fn export_fn;
+    void *export_ud;
+    char *snap_fallback_dir;
+    bool b4_shutdown;
 };
 
 static void spawn(slot_t *sl);
+static void spawn_at(slot_t *sl, bool open_router_gate);
 static bool device_busy(const slot_t *sl);
+static void d2new_clear(d2_new_t *n);
+static void d2_tx_clear(slot_t *sl);
+static void d2_tx_release_unbound_gate(slot_t *sl);
+static void d2_tx_drop_pending_handle(slot_t *sl);
+static void d2new_terminate(d2_new_t *n);
+static void d2new_check_reap(d2_new_t *n);
+static void d2_primary_reaped(slot_t *sl, int code, bool was_ready, bool was_terminating, bool was_d2,
+                              uint64_t old_uid, uint64_t old_gen, pid_t old_pid);
+static void d2_handle_event(slot_t *sl, const firc_tev_t *ev);
+static bool d2_confirm_ready(slot_t *sl);
+static bool d2_send_start_primary(slot_t *sl);
+static void d2_try_launch(slot_t *sl, bool open_router_gate);
+static bool d2_try_finish_gone(slot_t *sl);
+static void d2_schedule_rollback(slot_t *sl);
+static void d2_final_failure(slot_t *sl, const char *kind, const char *why);
+static void d2_set_refusal_old(slot_t *sl, const char *prefix, const firc_admit_refusal_t *ref);
+static void d2_set_why_from_refusal(char *dst, size_t cap, const char *prefix, const firc_admit_refusal_t *ref);
+static void d2_forget_tunnel(slot_t *sl);
+static void d2_trigger_relaunch(slot_t *sl);
+static bool d2_cfg_candidate(const firc_tunnel_t *t, const firc_snapshot_t *snap);
 
 static void ungate(slot_t *sl)
 {
@@ -305,6 +452,7 @@ static void release_io(slot_t *sl)
     drop_timer(sl->s, &sl->reap_timer);
     drop_timer(sl->s, &sl->kill_timer);
     drop_timer(sl->s, &sl->ack_timer);
+    drop_timer(sl->s, &sl->d2_launch_timer);
     sl->acks = 0;
     pend_drop(sl);
     sl->n_map_want = 0;
@@ -330,6 +478,8 @@ static void slot_free(slot_t *sl)
     svc_clear(sl);
     release_io(sl);
     drop_timer(sl->s, &sl->restart_timer);
+    drop_timer(sl->s, &sl->d2tx.timer);
+    d2new_clear(&sl->d2new);
     free_src(sl->cfg.src, sl->cfg.n_src);
     free(sl->ix);
     free(sl->map_want);
@@ -407,6 +557,12 @@ static void exit_one(slot_t *sl, int code)
     pid_t pid = sl->pid;
     char dev[sizeof sl->run_dev];
     memcpy(dev, sl->run_dev, sizeof dev);
+    bool was_d2 = sl->run_d2 || sl->d2_uid != 0;
+    bool was_ready = sl->ready;
+    bool was_terminating = sl->terminating;
+    uint64_t old_uid = sl->d2_uid;
+    uint64_t old_gen = sl->d2_gen;
+    pid_t old_d2_pid = sl->d2_pid;
     let_go(sl);
     sl->owed = false;
     release_io(sl);
@@ -414,7 +570,34 @@ static void exit_one(slot_t *sl, int code)
     sl->run_dev[0] = 0;
     sl->st.last_exit = code;
     sl->st.n_active = 0;
+    /* waitpid confirmed this reap: release the primary D2 launch reservation/handle now. */
+    if (old_uid != 0) {
+        firc_admit_result_t ar;
+        if (old_d2_pid > 0 && old_d2_pid != pid) {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device,
+                          "stale reap pid %lld for Desync2 launch uid %llu ignored", (long long)pid,
+                          (unsigned long long)old_uid);
+        } else {
+            (void)firc_admit_launch_reaping(s->admit, old_uid, old_gen, pid, &ar);
+            if (firc_admit_launch_confirm_reap(s->admit, old_uid, old_gen, pid, &ar) != FIRC_OK) {
+                firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 launch reap release refused: %s",
+                              ar.refusal.why[0] != 0 ? ar.refusal.why : "invalid release");
+            }
+        }
+        sl->d2_uid = 0;
+        sl->d2_gen = 0;
+        sl->d2_pid = 0;
+        sl->d2_handle_gen = 0;
+    }
+    sl->d2_prepared = false;
+    sl->d2_start_sent = false;
+    sl->d2_rollback_launch = false;
+    sl->run_d2 = false;
     reaped(sl, dev, pid);
+    if (was_d2 || sl->d2tx.phase != D2_TX_NONE) {
+        d2_primary_reaped(sl, code, was_ready, was_terminating, was_d2, old_uid, old_gen, pid);
+        return;
+    }
     if (sl->gone) {
         slot_remove(s, sl);
         return;
@@ -953,7 +1136,16 @@ static void on_out_line(const char *line, size_t len, void *ud)
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
                             ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
-                            ev.kind == FIRC_TEV_SVC)) {
+                            ev.kind == FIRC_TEV_SVC || ev.kind == FIRC_TEV_D2_PREPARED ||
+                            ev.kind == FIRC_TEV_BAD_CONFIG)) {
+        return;
+    }
+    if (ev.kind == FIRC_TEV_D2_PREPARED || ev.kind == FIRC_TEV_BAD_CONFIG) {
+        if (!sl->run_d2 && sl->d2_uid == 0 && sl->d2tx.phase == D2_TX_NONE) {
+            warn_bad_once(sl);
+            return;
+        }
+        d2_handle_event(sl, &ev);
         return;
     }
     switch (ev.kind) {
@@ -961,6 +1153,11 @@ static void on_out_line(const char *line, size_t len, void *ud)
         if (ev.dev[0] == 0) {
             warn_bad_once(sl);
             return;
+        }
+        if (sl->run_d2 || sl->d2_uid != 0) {
+            if (!d2_confirm_ready(sl)) {
+                return;
+            }
         }
         sl->ready = true;
         if (sl->cfg.desync) {
@@ -1057,6 +1254,9 @@ static void on_out_line(const char *line, size_t len, void *ud)
         return;
     }
     notify(sl, &ev);
+    if (sl->d2_relaunch_pending) {
+        d2_trigger_relaunch(sl);
+    }
 }
 
 static void on_err_line(const char *line, size_t len, void *ud)
@@ -1271,8 +1471,16 @@ static void close_pair(int p[2])
     }
 }
 
-static int start_child(firc_tunsup_t *s, const char *const argv[], pid_t *pid, int *in_fd, int *out_fd,
-                       int *err_fd)
+static void close_snap_fd(int *snap_fd)
+{
+    if (snap_fd != NULL && *snap_fd >= 0) {
+        close(*snap_fd);
+        *snap_fd = -1;
+    }
+}
+
+static int start_child(firc_tunsup_t *s, const char *const argv[], int *snap_fd, pid_t *pid, int *in_fd,
+                       int *out_fd, int *err_fd)
 {
     int in[2] = {-1, -1};
     int out[2] = {-1, -1};
@@ -1282,6 +1490,7 @@ static int start_child(firc_tunsup_t *s, const char *const argv[], pid_t *pid, i
         close_pair(in);
         close_pair(out);
         close_pair(err);
+        close_snap_fd(snap_fd);
         return e;
     }
     int rc = 0;
@@ -1304,6 +1513,25 @@ static int start_child(firc_tunsup_t *s, const char *const argv[], pid_t *pid, i
     }
     if (rc == 0) {
         rc = posix_spawn_file_actions_adddup2(&fa, err[1], STDERR_FILENO);
+    }
+    if (rc == 0 && snap_fd != NULL && *snap_fd >= 0) {
+        int src = *snap_fd;
+        if (src == FIRC_TUNSNAP_CHILD_FD) {
+            /*
+             * posix_spawn adddup2(src, src) may be a no-op, which would leave
+             * FD_CLOEXEC set on the child's snapshot fd and lose it at exec.
+             * Clear CLOEXEC on our transient procedural fd before spawn; the
+             * parent closes this fd immediately after posix_spawn returns and
+             * no unrelated fd is made inheritable.
+             */
+            int fl = fcntl(src, F_GETFD);
+            if (fl < 0 || fcntl(src, F_SETFD, fl & ~FD_CLOEXEC) != 0) {
+                rc = errno != 0 ? errno : EIO;
+            }
+        }
+        if (rc == 0) {
+            rc = posix_spawn_file_actions_adddup2(&fa, src, FIRC_TUNSNAP_CHILD_FD);
+        }
     }
     if (rc == 0) {
         rc = posix_spawnattr_init(&attr);
@@ -1331,6 +1559,7 @@ static int start_child(firc_tunsup_t *s, const char *const argv[], pid_t *pid, i
     if (fa_ok) {
         posix_spawn_file_actions_destroy(&fa);
     }
+    close_snap_fd(snap_fd);
     close(in[0]);
     close(out[1]);
     close(err[1]);
@@ -1454,7 +1683,7 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(timeout, sizeof timeout, "%d", t->timeout_s);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)sl->mark);
     snprintf(dfb_mark, sizeof dfb_mark, "0x%x", (unsigned)sl->dfb_mark);
-    const char *argv[32];
+    const char *argv[64];
     size_t a = 0;
     argv[a++] = s->binary;
     argv[a++] = "--control";
@@ -1520,6 +1749,11 @@ static void spawn_past(slot_t *sl, bool open)
             argv[a++] = dfb_mark;
         }
     }
+    if (a + 1 >= sizeof argv / sizeof argv[0]) {
+        sl->st.n_active = 0;
+        set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+        return;
+    }
     argv[a] = NULL;
 
     sl->st.n_active = 0;
@@ -1550,7 +1784,8 @@ static void spawn_past(slot_t *sl, bool open)
     }
     sl->in_buf = spawn_input(sl, &sl->in_len);
     sl->in_off = 0;
-    int rc = sl->in_buf == NULL ? ENOMEM : start_child(s, argv, &sl->pid, &sl->in_fd, &sl->out_fd, &sl->err_fd);
+    int rc = sl->in_buf == NULL ? ENOMEM
+                                : start_child(s, argv, NULL, &sl->pid, &sl->in_fd, &sl->out_fd, &sl->err_fd);
     if (rc != 0) {
         free(sl->in_buf);
         sl->in_buf = NULL;
@@ -1568,6 +1803,14 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", t->strategy);
     sl->run_cfg_known = true;
     sl->rejected = false;
+    sl->run_d2 = false;
+    sl->d2_uid = 0;
+    sl->d2_gen = 0;
+    sl->d2_pid = 0;
+    sl->d2_handle_gen = 0;
+    sl->d2_prepared = false;
+    sl->d2_start_sent = false;
+    sl->d2_rollback_launch = false;
     if (firc_loop_add_fd(s->loop, sl->out_fd, EPOLLIN, out_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->err_fd, EPOLLIN, err_cb, sl) != FIRC_OK ||
         firc_loop_add_fd(s->loop, sl->in_fd, EPOLLOUT, in_cb, sl) != FIRC_OK) {
@@ -1585,9 +1828,39 @@ static void spawn_past(slot_t *sl, bool open)
     set_status(sl, FIRC_TUN_ST_STARTING);
 }
 
+static void spawn_at(slot_t *sl, bool open_router_gate)
+{
+    firc_tunsup_t *s = sl->s;
+    const firc_tunnel_t *t = &sl->cfg;
+    if (t->desync && t->strategy_mode == FIRC_STRATEGY_MANUAL) {
+        firc_tunnel_strategy_t strat;
+        char why[sizeof sl->st.why];
+        memset(&strat, 0, sizeof strat);
+        why[0] = 0;
+        firc_err_t serr = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+        if (serr != FIRC_OK) {
+            if (!sl->rejected) {
+                firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s",
+                              why[0] != '\0' ? why : "invalid strategy");
+            }
+            sl->rejected = true;
+            sl->deferred = false;
+            sl->st.n_active = 0;
+            snprintf(sl->st.why, sizeof sl->st.why, "%s", why);
+            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+            return;
+        }
+        if (strat.engine == FIRC_ENGINE_DESYNC2) {
+            d2_try_launch(sl, open_router_gate);
+            return;
+        }
+    }
+    spawn_past(sl, open_router_gate);
+}
+
 static void spawn(slot_t *sl)
 {
-    spawn_past(sl, false);
+    spawn_at(sl, false);
 }
 
 static void terminate(slot_t *sl);
@@ -1617,6 +1890,2382 @@ static void terminate(slot_t *sl)
     }
 }
 
+/* ---- B-4 manual Desync2 supervisor -------------------------------------- */
+
+static void d2_tx_timer_cb(firc_loop_t *loop, void *ud);
+static void d2_new_timer_cb(firc_loop_t *loop, void *ud);
+static bool d2_promote_secondary(slot_t *sl);
+static bool d2_acquire_spawn_primary(slot_t *sl, uint64_t ticket, firc_tunsnap_handle_t *handle,
+                                     uint64_t handle_gen, const firc_snapshot_reserve_t *est,
+                                     const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                                     firc_admit_role_t role, firc_admit_branch_t branch);
+static bool d2_spawn_primary(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                             const firc_tunsnap_handle_t *handle, const firc_snapshot_reserve_t *est,
+                             uint64_t uid, uint64_t gen, firc_admit_role_t role);
+static void d2_new_failed(slot_t *sl, const char *kind, const char *why, bool timeout);
+static void d2_launch_timeout_cb(firc_loop_t *loop, void *ud);
+static void d2_resume_stop_first(slot_t *sl);
+static void d2_after_new_launch_failure_fields(slot_t *sl, const char *kind, const char *why);
+static void d2_rollback_with_gate(slot_t *sl, uint64_t ticket);
+static void d2_launch_with_gate(slot_t *sl, uint64_t ticket);
+static void d2_resume_gate(slot_t *sl, uint64_t ticket, bool is_rollback);
+
+static void d2_forget_tunnel(slot_t *sl)
+{
+    if (sl == NULL || sl->s == NULL || sl->s->admit == NULL) {
+        return;
+    }
+    firc_admit_result_t res;
+    firc_err_t err = firc_admit_tunnel_forget(sl->s->admit, sl->cfg.id, &res);
+    if (err != FIRC_OK) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 last-good release refused: %s",
+                      res.refusal.why[0] != 0 ? res.refusal.why : firc_err_str(err));
+    }
+    sl->d2_lg_valid = false;
+    sl->d2_lg_strategy[0] = 0;
+    sl->d2_lg_dev[0] = 0;
+}
+
+static void d2_set_why_from_refusal(char *dst, size_t cap, const char *prefix, const firc_admit_refusal_t *ref)
+{
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    if (prefix == NULL) {
+        prefix = "refused";
+    }
+    if (ref == NULL) {
+        (void)snprintf(dst, cap, "%s", prefix);
+        return;
+    }
+    const char *kind = firc_admit_refusal_kind_str(ref->kind);
+    const char *code = ref->code[0] != 0 ? ref->code : "refused";
+    const char *why = ref->why[0] != 0 ? ref->why : kind;
+    if (ref->kind != FIRC_ADMIT_REFUSE_NONE && ref->budget_bytes != 0) {
+        (void)snprintf(dst, cap, "%s: %s/%s: %.70s [reserved=%zu budget=%zu free=%zu]", prefix, kind, code, why,
+                       ref->total_reserved_bytes, ref->budget_bytes, ref->free_bytes);
+    } else {
+        (void)snprintf(dst, cap, "%s: %s/%s: %.90s", prefix, kind, code, why);
+    }
+}
+
+static void d2_set_refusal_old(slot_t *sl, const char *prefix, const firc_admit_refusal_t *ref)
+{
+    d2_set_why_from_refusal(sl->st.why, sizeof sl->st.why, prefix, ref);
+    firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "%s", sl->st.why);
+}
+
+static void d2_final_failure(slot_t *sl, const char *kind, const char *why)
+{
+    (void)kind;
+    if (sl == NULL || sl->gone) {
+        return;
+    }
+    drop_timer(sl->s, &sl->d2_launch_timer);
+    sl->terminating = false;
+    sl->ready = false;
+    sl->st.n_active = 0;
+    sl->rejected = true;
+    sl->deferred = false;
+    const char *text = why != NULL && why[0] != 0 ? why : "configuration refused";
+    (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+    firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "configuration refused, not restarted: %s", text);
+    set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+}
+
+static void d2_tx_drop_pending_handle(slot_t *sl)
+{
+    if (sl->d2tx.pending_handle == NULL) {
+        return;
+    }
+    firc_strategy_error_t serr;
+    firc_err_t err = firc_tunsnap_cache_release(sl->s->snap_cache, sl->d2tx.pending_handle,
+                                               sl->d2tx.pending_handle_gen, &serr);
+    if (err != FIRC_OK) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "pending snapshot handle release refused: %s",
+                      serr.why[0] != 0 ? serr.why : firc_err_str(err));
+    }
+    sl->d2tx.pending_handle = NULL;
+    sl->d2tx.pending_handle_gen = 0;
+}
+
+static void d2_tx_release_unbound_gate(slot_t *sl)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    firc_admit_result_t res;
+    if (tx->temp_active) {
+        (void)firc_admit_temp_leave(sl->s->admit, tx->gate_ticket, &res);
+        tx->temp_active = false;
+    }
+    if (tx->gate_owned) {
+        (void)firc_admit_gate_release(sl->s->admit, tx->gate_ticket, &res);
+        tx->gate_owned = false;
+    }
+    tx->gate_ticket = 0;
+    tx->gate_waiting = false;
+}
+
+static void d2_tx_clear(slot_t *sl)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    drop_timer(sl->s, &tx->timer);
+    d2_tx_drop_pending_handle(sl);
+    d2_tx_release_unbound_gate(sl);
+    memset(tx, 0, sizeof *tx);
+}
+
+static void d2_tx_cancel_waiter(slot_t *sl)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    if (!tx->gate_waiting || tx->gate_ticket == 0) {
+        return;
+    }
+    firc_admit_result_t res;
+    (void)firc_admit_gate_poll(sl->s->admit, tx->gate_ticket, UINT64_MAX, &res);
+    if (res.gate_status == FIRC_ADMIT_GATE_ACQUIRED && res.gate_ticket == tx->gate_ticket) {
+        (void)firc_admit_gate_release(sl->s->admit, tx->gate_ticket, &res);
+    }
+    tx->gate_waiting = false;
+    tx->gate_ticket = 0;
+}
+
+static void d2_tx_arm(slot_t *sl, uint64_t ms)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    drop_timer(sl->s, &tx->timer);
+    if (firc_loop_add_timer(sl->s->loop, ms == 0 ? 1 : ms, 0, d2_tx_timer_cb, sl, &tx->timer) != FIRC_OK) {
+        tx->timer = 0;
+    }
+}
+
+static uint64_t d2_old_reap_timeout_ms(slot_t *sl)
+{
+    uint64_t grace = (uint64_t)TERM_GRACE_S * (uint64_t)(sl->s->second_ms > 0 ? sl->s->second_ms : 1);
+    return grace * 2u + 1000u;
+}
+
+static void d2new_drop_fd(d2_new_t *n, int *fd)
+{
+    if (*fd >= 0) {
+        if (n->sl != NULL && n->sl->s != NULL) {
+            firc_loop_del_fd(n->sl->s->loop, *fd);
+        }
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static void d2new_clear(d2_new_t *n)
+{
+    if (n == NULL) {
+        return;
+    }
+    slot_t *sl = n->sl;
+    if (sl != NULL && sl->s != NULL) {
+        drop_timer(sl->s, &n->reap_timer);
+        drop_timer(sl->s, &n->kill_timer);
+        drop_timer(sl->s, &n->start_timer);
+        d2new_drop_fd(n, &n->in_fd);
+        d2new_drop_fd(n, &n->out_fd);
+        d2new_drop_fd(n, &n->err_fd);
+    }
+    free(n->in_buf);
+    memset(n, 0, sizeof *n);
+    n->sl = sl;
+    n->in_fd = -1;
+    n->out_fd = -1;
+    n->err_fd = -1;
+}
+
+static void d2new_init(d2_new_t *n, slot_t *sl)
+{
+    memset(n, 0, sizeof *n);
+    n->sl = sl;
+    n->in_fd = -1;
+    n->out_fd = -1;
+    n->err_fd = -1;
+}
+
+static void d2new_kill_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    d2_new_t *n = ud;
+    n->kill_timer = 0;
+    if (n->active && n->pid > 0) {
+        kill(n->pid, SIGKILL);
+    }
+}
+
+static void d2new_terminate(d2_new_t *n)
+{
+    if (n == NULL || !n->active || n->pid <= 0) {
+        return;
+    }
+    kill(n->pid, SIGTERM);
+    if (n->terminating && n->kill_timer != 0) {
+        return;
+    }
+    n->terminating = true;
+    n->failed = true;
+    drop_timer(n->sl->s, &n->kill_timer);
+    uint64_t ms = (uint64_t)TERM_GRACE_S * (uint64_t)(n->sl->s->second_ms > 0 ? n->sl->s->second_ms : 1);
+    if (firc_loop_add_timer(n->sl->s->loop, ms, 0, d2new_kill_cb, n, &n->kill_timer) != FIRC_OK) {
+        n->kill_timer = 0;
+    }
+}
+
+static void d2new_reap_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    d2_new_t *n = ud;
+    n->reap_timer = 0;
+    d2new_check_reap(n);
+}
+
+static void d2new_reaped(d2_new_t *n, int code);
+
+static void d2new_check_reap(d2_new_t *n)
+{
+    if (n == NULL || !n->active || n->pid <= 0 || n->out_fd >= 0 || n->err_fd >= 0 || n->reap_timer != 0) {
+        return;
+    }
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid(n->pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == n->pid) {
+        d2new_reaped(n, exit_code(status));
+    } else if (r < 0) {
+        d2new_reaped(n, -1);
+    } else if (firc_loop_add_timer(n->sl->s->loop, REAP_RETRY_MS, 0, d2new_reap_cb, n, &n->reap_timer) !=
+               FIRC_OK) {
+        n->reap_timer = 0;
+    }
+}
+
+static void d2new_new_timer_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    d2_new_t *n = ud;
+    n->start_timer = 0;
+    if (!n->active || n->pid <= 0 || n->terminating || n->prepared) {
+        return;
+    }
+    firc_log_from(FIRC_LOG_WARN, n->sl->cfg.device, "Desync2 child did not prepare in time");
+    n->timeout = true;
+    n->failed = true;
+    if (n->bad_kind[0] == 0) {
+        (void)snprintf(n->bad_kind, sizeof n->bad_kind, "%s", "other");
+        (void)snprintf(n->bad_why, sizeof n->bad_why, "%s", "Desync2 launch timed out before prepared");
+    }
+    d2new_terminate(n);
+}
+
+static void d2new_in_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
+{
+    (void)loop;
+    (void)fd;
+    (void)events;
+    (void)ud;
+}
+
+static void d2new_on_out_line(const char *line, size_t len, void *ud)
+{
+    d2_new_t *n = ud;
+    slot_t *sl = n->sl;
+    firc_tev_t ev;
+    firc_tun_event_parse(line, len, &ev);
+    if (n->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_D2_PREPARED ||
+                           ev.kind == FIRC_TEV_BAD_CONFIG || ev.kind == FIRC_TEV_ACTIVE ||
+                           ev.kind == FIRC_TEV_NO_NODE || ev.kind == FIRC_TEV_NODE_UP ||
+                           ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
+                           ev.kind == FIRC_TEV_SVC)) {
+        return;
+    }
+    switch (ev.kind) {
+    case FIRC_TEV_D2_PREPARED:
+        if (n->prepared || n->failed || !n->active || n->terminating) {
+            return;
+        }
+        n->prepared = true;
+        drop_timer(sl->s, &n->start_timer);
+        if (sl->d2tx.phase == D2_TX_NEW_SECONDARY) {
+            if (sl->d2tx.old_reaped || sl->pid <= 0) {
+                (void)d2_promote_secondary(sl);
+            } else {
+                sl->d2tx.phase = D2_TX_HANDOFF_WAIT_OLD;
+                sl->d2tx.old_stop_requested = true;
+                d2_tx_arm(sl, d2_old_reap_timeout_ms(sl));
+                if (sl->pid > 0) {
+                    terminate(sl);
+                } else {
+                    sl->d2tx.old_reaped = true;
+                    sl->d2tx.old_record_confirmed = true;
+                    (void)d2_promote_secondary(sl);
+                }
+            }
+        }
+        return;
+    case FIRC_TEV_BAD_CONFIG:
+        if (!n->bad_config) {
+            n->bad_config = true;
+            n->failed = true;
+            (void)snprintf(n->bad_kind, sizeof n->bad_kind, "%s", ev.bad_kind);
+            (void)snprintf(n->bad_why, sizeof n->bad_why, "%s", ev.why);
+        }
+        return;
+    case FIRC_TEV_READY:
+        /* An overlap "new" child is not allowed to confirm itself before handoff. */
+        return;
+    case FIRC_TEV_BAD:
+    default:
+        return;
+    }
+}
+
+static void d2new_err_line(const char *line, size_t len, void *ud)
+{
+    d2_new_t *n = ud;
+    slot_t *sl = n->sl;
+    size_t skip = 0;
+    firc_log_level_t level = firc_tun_err_level(line, len, &skip);
+    firc_log_from(level, sl->cfg.device, "%.*s", (int)(len - skip), line + skip);
+}
+
+static void d2new_drain(d2_new_t *n, int *fd, firc_tun_lines_t *lines, firc_tun_line_fn fn, bool *warned,
+                        const char *what)
+{
+    char buf[4096];
+    for (;;) {
+        ssize_t r = read(*fd, buf, sizeof buf);
+        if (r > 0) {
+            if (firc_tun_lines_feed(lines, buf, (size_t)r, fn, n) > 0 && !*warned) {
+                *warned = true;
+                firc_log_from(FIRC_LOG_WARN, n->sl->cfg.device, "oversize %s line from tunvless dropped", what);
+            }
+            if (*fd < 0) {
+                return;
+            }
+            continue;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0 && errno == EAGAIN) {
+            return;
+        }
+        d2new_drop_fd(n, fd);
+        d2new_check_reap(n);
+        return;
+    }
+}
+
+static void d2new_out_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
+{
+    (void)loop;
+    (void)fd;
+    (void)events;
+    d2_new_t *n = ud;
+    d2new_drain(n, &n->out_fd, &n->out_lines, d2new_on_out_line, &n->warned_drop_out, "stdout");
+}
+
+static void d2new_err_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
+{
+    (void)loop;
+    (void)fd;
+    (void)events;
+    d2_new_t *n = ud;
+    d2new_drain(n, &n->err_fd, &n->err_lines, d2new_err_line, &n->warned_drop_err, "stderr");
+}
+
+static void d2new_reaped(d2_new_t *n, int code)
+{
+    slot_t *sl = n->sl;
+    firc_tunsup_t *s = sl->s;
+    pid_t pid = n->pid;
+    uint64_t uid = n->uid;
+    uint64_t gen = n->gen;
+    bool record_live = n->record_live;
+    bool prepared = n->prepared;
+    bool bad_config = n->bad_config;
+    bool timeout = n->timeout;
+    char kind[16];
+    char why[160];
+    char dev[16];
+    char strategy[FIRC_STRATEGY_ID_BUF];
+    uint32_t mark = n->mark;
+    uint32_t dfb = n->dfb_mark;
+    (void)code;
+    memcpy(dev, n->dev, sizeof dev);
+    memcpy(strategy, n->strategy, sizeof strategy);
+    kind[0] = 0;
+    why[0] = 0;
+    if (bad_config && n->bad_kind[0] != 0) {
+        (void)snprintf(kind, sizeof kind, "%s", n->bad_kind);
+        (void)snprintf(why, sizeof why, "%s", n->bad_why);
+    } else if (bad_config) {
+        (void)snprintf(kind, sizeof kind, "%s", "other");
+        (void)snprintf(why, sizeof why, "%s", "bad configuration event without reason");
+    } else if (timeout) {
+        (void)snprintf(kind, sizeof kind, "%s", "other");
+        (void)snprintf(why, sizeof why, "%s", "Desync2 launch timed out before ready");
+    } else if (code == 2) {
+        (void)snprintf(kind, sizeof kind, "%s", "other");
+        (void)snprintf(why, sizeof why, "%s", "configuration refused (exit 2)");
+    } else {
+        (void)snprintf(kind, sizeof kind, "%s", "other");
+        (void)snprintf(why, sizeof why, "Desync2 child exited before ready (code %d)", code);
+    }
+    n->pid = 0;
+    d2new_clear(n);
+    if (record_live && uid != 0) {
+        firc_admit_result_t ar;
+        (void)firc_admit_launch_reaping(s->admit, uid, gen, pid, &ar);
+        if (firc_admit_launch_confirm_reap(s->admit, uid, gen, pid, &ar) != FIRC_OK) {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 overlap launch reap release refused: %s",
+                          ar.refusal.why[0] != 0 ? ar.refusal.why : "invalid release");
+        }
+    }
+    (void)prepared;
+    (void)dev;
+    (void)strategy;
+    (void)mark;
+    (void)dfb;
+    d2_new_failed(sl, kind, why, timeout);
+}
+
+static void d2_new_failed(slot_t *sl, const char *kind, const char *why, bool timeout)
+{
+    (void)timeout;
+    d2_tx_t *tx = &sl->d2tx;
+    if (sl->gone) {
+        if (d2_try_finish_gone(sl)) {
+            return;
+        }
+        return;
+    }
+    switch (tx->phase) {
+    case D2_TX_NEW_SECONDARY: {
+        /* Failure before prepared (or prepared-but-not-handoff while old alive):
+           old stays live with its existing reservation, no restart. */
+        if (sl->pid > 0 || (sl->d2_uid != 0 && !tx->old_reaped)) {
+            firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "Desync2 overlap launch failed before handoff: %s",
+                          why != NULL && why[0] != 0 ? why : "launch failed");
+            if (sl->d2tx.gate_owned || sl->d2tx.temp_active) {
+                d2_tx_release_unbound_gate(sl);
+            }
+            d2_tx_clear(sl);
+            d2_trigger_relaunch(sl);
+            return;
+        }
+        (void)kind;
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", kind != NULL ? kind : "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", why != NULL ? why : "Desync2 launch failed");
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_drop_pending_handle(sl);
+        if (!tx->rollback_attempted && sl->d2_lg_valid) {
+            d2_schedule_rollback(sl);
+        } else {
+            char w[160];
+            (void)snprintf(w, sizeof w, "%s", tx->fail_why[0] != 0 ? tx->fail_why : "Desync2 launch failed");
+            d2_tx_clear(sl);
+            d2_final_failure(sl, kind, w);
+        }
+        return;
+    }
+    case D2_TX_HANDOFF_WAIT_OLD:
+    case D2_TX_FAILED_WAIT_OLD:
+        /* New prepared, old was already being stopped; wait for old reap then roll back old. */
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", kind != NULL ? kind : "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", why != NULL ? why : "Desync2 launch failed");
+        tx->phase = D2_TX_FAILED_WAIT_OLD;
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_drop_pending_handle(sl);
+        if (tx->old_reaped || sl->pid <= 0) {
+            sl->terminating = false;
+            if (!tx->rollback_attempted && sl->d2_lg_valid) {
+                d2_schedule_rollback(sl);
+            } else {
+                char w[160];
+                (void)snprintf(w, sizeof w, "%s", tx->fail_why[0] != 0 ? tx->fail_why : "Desync2 launch failed");
+                d2_tx_clear(sl);
+                d2_final_failure(sl, kind, w);
+            }
+        }
+        return;
+    default:
+        /* Old primary itself exited while a transaction waited for the gate or old reap. */
+        if (tx->phase == D2_TX_GATE_WAIT) {
+            return;
+        }
+        if (tx->phase == D2_TX_NEW_PRIMARY) {
+            (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", kind != NULL ? kind : "other");
+            (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", why != NULL ? why : "Desync2 launch failed");
+        }
+        if (tx->phase == D2_TX_NONE) {
+            if (!sl->cfg.enable && sl->pid <= 0) {
+                d2_forget_tunnel(sl);
+                sl->ready = false;
+                sl->st.n_active = 0;
+                set_status(sl, FIRC_TUN_ST_OFF);
+            } else {
+                d2_trigger_relaunch(sl);
+            }
+        }
+        return;
+    }
+}
+
+static void d2new_start_arm(slot_t *sl, d2_new_t *n)
+{
+    drop_timer(sl->s, &n->start_timer);
+    uint64_t ms = sl->s->d2_launch_timeout_ms;
+    if (ms == 0) {
+        ms = 1;
+    }
+    if (firc_loop_add_timer(sl->s->loop, ms, 0, d2_new_timer_cb, n, &n->start_timer) != FIRC_OK) {
+        n->start_timer = 0;
+    }
+}
+
+static void d2_new_timer_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    (void)ud;
+    d2new_new_timer_cb(loop, ud);
+}
+
+static void d2_note_supervisor_fail(slot_t *sl, const char *kind, const char *why)
+{
+    if (sl->d2_fail_recorded) {
+        return;
+    }
+    sl->d2_fail_recorded = true;
+    (void)snprintf(sl->d2_fail_kind, sizeof sl->d2_fail_kind, "%s", kind != NULL ? kind : "other");
+    (void)snprintf(sl->d2_fail_why, sizeof sl->d2_fail_why, "%s", why != NULL ? why : "Desync2 launch failed");
+}
+
+static bool d2_send_start_primary(slot_t *sl)
+{
+    if (sl->in_fd < 0) {
+        return false;
+    }
+    if (sl->d2_start_sent) {
+        return true;
+    }
+    static const char verb[] = "d2start\n";
+    size_t pend = sl->in_len > sl->in_off ? sl->in_len - sl->in_off : 0;
+    if (pend > SIZE_MAX - (sizeof verb - 1)) {
+        return false;
+    }
+    char *buf = malloc(pend + sizeof verb - 1);
+    if (buf == NULL) {
+        return false;
+    }
+    if (pend > 0 && sl->in_buf != NULL) {
+        memcpy(buf, sl->in_buf + sl->in_off, pend);
+    }
+    memcpy(buf + pend, verb, sizeof verb - 1);
+    free(sl->in_buf);
+    sl->in_buf = buf;
+    sl->in_len = pend + sizeof verb - 1;
+    sl->in_off = 0;
+    if (firc_loop_mod_fd(sl->s->loop, sl->in_fd, EPOLLOUT) != FIRC_OK) {
+        free(sl->in_buf);
+        sl->in_buf = NULL;
+        sl->in_len = 0;
+        sl->in_off = 0;
+        return false;
+    }
+    sl->d2_start_sent = true;
+    return true;
+}
+
+static void d2_handle_event(slot_t *sl, const firc_tev_t *ev)
+{
+    if (ev->kind == FIRC_TEV_D2_PREPARED) {
+        if (sl->terminating || !sl->run_d2 || sl->d2_uid == 0 || sl->d2_prepared) {
+            return;
+        }
+        sl->d2_prepared = true;
+        if (!d2_send_start_primary(sl)) {
+            d2_note_supervisor_fail(sl, "admission", "cannot deliver d2start to the Desync2 child");
+            if (sl->pid > 0 && !sl->terminating) {
+                terminate(sl);
+            }
+        }
+        return;
+    }
+    if (ev->kind == FIRC_TEV_BAD_CONFIG) {
+        if (sl->terminating) {
+            return;
+        }
+        if (!sl->run_d2 && sl->d2_uid == 0) {
+            warn_bad_once(sl);
+            return;
+        }
+        sl->d2_bad_config = true;
+        (void)snprintf(sl->d2_bad_kind, sizeof sl->d2_bad_kind, "%s", ev->bad_kind);
+        (void)snprintf(sl->d2_bad_why, sizeof sl->d2_bad_why, "%s", ev->why);
+    }
+}
+
+static bool d2_confirm_ready(slot_t *sl)
+{
+    if (sl->terminating) {
+        return false;
+    }
+    if (sl->ready) {
+        return false;
+    }
+    if (sl->d2_uid == 0 || sl->d2_pid <= 0 || sl->d2_pid != sl->pid) {
+        return false;
+    }
+    if (!sl->d2_prepared || !sl->d2_start_sent) {
+        return false;
+    }
+    firc_admit_result_t res;
+    firc_err_t err = firc_admit_launch_ready(sl->s->admit, sl->d2_uid, sl->d2_gen, sl->pid, &res);
+    if (err != FIRC_OK) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 ready refused for launch uid %llu: %s",
+                      (unsigned long long)sl->d2_uid, res.refusal.why[0] != 0 ? res.refusal.why : firc_err_str(err));
+        return false;
+    }
+    sl->d2_lg_valid = true;
+    (void)snprintf(sl->d2_lg_strategy, sizeof sl->d2_lg_strategy, "%s", sl->run_strategy);
+    (void)snprintf(sl->d2_lg_dev, sizeof sl->d2_lg_dev, "%s", sl->run_dev);
+    sl->d2_lg_mark = sl->run_mark;
+    sl->d2_lg_dfb = sl->run_dfb_mark;
+    sl->d2_bad_config = false;
+    sl->d2_bad_kind[0] = 0;
+    sl->d2_bad_why[0] = 0;
+    sl->d2_timeout = false;
+    sl->d2_fail_recorded = false;
+    sl->d2_fail_kind[0] = 0;
+    sl->d2_fail_why[0] = 0;
+    sl->d2_rollback_launch = false;
+    drop_timer(sl->s, &sl->d2_launch_timer);
+    d2_tx_clear(sl);
+    sl->rejected = false;
+    return true;
+}
+
+static void d2_launch_timeout_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    slot_t *sl = ud;
+    sl->d2_launch_timer = 0;
+    if (sl->ready || sl->pid <= 0 || sl->terminating || (!sl->run_d2 && sl->d2_uid == 0)) {
+        return;
+    }
+    firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 child did not become ready in time");
+    sl->d2_timeout = true;
+    d2_note_supervisor_fail(sl, "other", "Desync2 launch timed out before ready");
+    terminate(sl);
+}
+
+static void d2_arm_launch_timer(slot_t *sl)
+{
+    drop_timer(sl->s, &sl->d2_launch_timer);
+    uint64_t ms = sl->s->d2_launch_timeout_ms;
+    if (ms == 0) {
+        ms = 1;
+    }
+    if (firc_loop_add_timer(sl->s->loop, ms, 0, d2_launch_timeout_cb, sl, &sl->d2_launch_timer) != FIRC_OK) {
+        sl->d2_launch_timer = 0;
+    }
+}
+
+static void d2_after_new_launch_failure_fields(slot_t *sl, const char *kind, const char *why)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    char kbuf[16];
+    char wbuf[160];
+    (void)snprintf(kbuf, sizeof kbuf, "%s", kind != NULL && kind[0] != 0 ? kind : "other");
+    (void)snprintf(wbuf, sizeof wbuf, "%s", why != NULL && why[0] != 0 ? why : "Desync2 launch failed");
+    const char *k = kbuf;
+    const char *w = wbuf;
+    if (sl->gone) {
+        d2_tx_clear(sl);
+        if (d2_try_finish_gone(sl)) {
+            return;
+        }
+        return;
+    }
+    d2_tx_release_unbound_gate(sl);
+    d2_tx_drop_pending_handle(sl);
+    drop_timer(sl->s, &tx->timer);
+    if (tx->phase == D2_TX_NONE) {
+        d2_final_failure(sl, k, w);
+        return;
+    }
+    if (tx->abort_no_rollback) {
+        d2_tx_clear(sl);
+        d2_final_failure(sl, k, w);
+        return;
+    }
+    if (tx->role == FIRC_ADMIT_ROLE_ROLLBACK) {
+        char rbw[160];
+        (void)snprintf(rbw, sizeof rbw, "rollback failed: %.130s", w);
+        d2_tx_clear(sl);
+        d2_final_failure(sl, k, rbw);
+        return;
+    }
+    if (tx->branch == FIRC_ADMIT_BRANCH_OVERLAP || tx->branch == FIRC_ADMIT_BRANCH_STOP_REAP_FIRST) {
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", k);
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", w);
+        if (tx->old_reaped || sl->pid <= 0) {
+            if (!tx->rollback_attempted && sl->d2_lg_valid) {
+                d2_schedule_rollback(sl);
+                return;
+            }
+        } else {
+            tx->phase = D2_TX_FAILED_WAIT_OLD;
+            return;
+        }
+    }
+    d2_tx_clear(sl);
+    d2_final_failure(sl, k, w);
+}
+
+static void d2_primary_reaped(slot_t *sl, int code, bool was_ready, bool was_terminating, bool was_d2,
+                              uint64_t old_uid, uint64_t old_gen, pid_t old_pid)
+{
+    (void)was_ready;
+    (void)was_d2;
+    (void)old_uid;
+    (void)old_gen;
+    (void)old_pid;
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    bool tx_active = tx->phase != D2_TX_NONE;
+    if (sl->gone) {
+        if (tx_active) {
+            tx->abort_no_rollback = true;
+            tx->old_reaped = true;
+            d2_tx_cancel_waiter(sl);
+            d2_tx_release_unbound_gate(sl);
+            d2_tx_drop_pending_handle(sl);
+            drop_timer(s, &tx->timer);
+        }
+        if (sl->d2new.active && sl->d2new.pid > 0) {
+            if (!sl->d2new.terminating) {
+                d2new_terminate(&sl->d2new);
+            }
+            return;
+        }
+        if (d2_try_finish_gone(sl)) {
+            return;
+        }
+        return;
+    }
+    if (tx_active) {
+        switch (tx->phase) {
+        case D2_TX_NEW_SECONDARY:
+            tx->old_reaped = true;
+            tx->old_record_confirmed = true;
+            sl->terminating = false;
+            if (sl->d2new.active && sl->d2new.pid > 0) {
+                if (sl->d2new.prepared && !sl->d2new.failed && !sl->d2new.terminating) {
+                    (void)d2_promote_secondary(sl);
+                } else {
+                    sl->ready = false;
+                    sl->st.n_active = 0;
+                    sl->st.why[0] = 0;
+                    set_status(sl, FIRC_TUN_ST_STARTING);
+                }
+            } else {
+                (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+                (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 overlap launch disappeared");
+                if (!tx->rollback_attempted && sl->d2_lg_valid) {
+                    d2_schedule_rollback(sl);
+                } else {
+                    char wbuf[160];
+                    (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why);
+                    d2_tx_clear(sl);
+                    d2_final_failure(sl, "other", wbuf);
+                }
+            }
+            return;
+        case D2_TX_HANDOFF_WAIT_OLD:
+            tx->old_reaped = true;
+            tx->old_record_confirmed = true;
+            sl->terminating = false;
+            drop_timer(s, &tx->timer);
+            if (sl->d2new.active && sl->d2new.pid > 0 && sl->d2new.prepared && !sl->d2new.failed &&
+                !sl->d2new.terminating) {
+                (void)d2_promote_secondary(sl);
+                return;
+            }
+            if (sl->d2new.active && sl->d2new.pid > 0) {
+                return;
+            }
+            (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+            (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s",
+                           "Desync2 overlap launch disappeared during handoff");
+            if (!tx->rollback_attempted && sl->d2_lg_valid) {
+                d2_schedule_rollback(sl);
+            } else {
+                char wbuf[160];
+                (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why);
+                d2_tx_clear(sl);
+                d2_final_failure(sl, "other", wbuf);
+            }
+            return;
+        case D2_TX_STOP_FIRST_WAIT:
+            tx->old_reaped = true;
+            tx->old_record_confirmed = true;
+            sl->terminating = false;
+            drop_timer(s, &tx->timer);
+            d2_resume_stop_first(sl);
+            return;
+        case D2_TX_FAILED_WAIT_OLD:
+            tx->old_reaped = true;
+            tx->old_record_confirmed = true;
+            sl->terminating = false;
+            drop_timer(s, &tx->timer);
+            if (!tx->rollback_attempted && sl->d2_lg_valid && !tx->abort_no_rollback) {
+                d2_schedule_rollback(sl);
+            } else {
+                char kbuf[16];
+                char wbuf[160];
+                (void)snprintf(kbuf, sizeof kbuf, "%s", tx->fail_kind[0] ? tx->fail_kind : "other");
+                (void)snprintf(wbuf, sizeof wbuf, "%s",
+                               tx->fail_why[0] ? tx->fail_why : "Desync2 launch failed");
+                d2_tx_clear(sl);
+                d2_final_failure(sl, kbuf, wbuf);
+            }
+            return;
+        case D2_TX_GATE_WAIT:
+            tx->old_reaped = true;
+            tx->old_record_confirmed = true;
+            sl->terminating = false;
+            sl->ready = false;
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_STARTING);
+            return;
+        case D2_TX_NEW_PRIMARY: {
+            char kbuf[16];
+            char wbuf[160];
+            if (sl->d2_bad_config) {
+                (void)snprintf(kbuf, sizeof kbuf, "%s", sl->d2_bad_kind[0] ? sl->d2_bad_kind : "other");
+                (void)snprintf(wbuf, sizeof wbuf, "%s",
+                               sl->d2_bad_why[0] ? sl->d2_bad_why : "bad configuration reported by child");
+            } else if (sl->d2_fail_recorded) {
+                (void)snprintf(kbuf, sizeof kbuf, "%s", sl->d2_fail_kind[0] ? sl->d2_fail_kind : "other");
+                (void)snprintf(wbuf, sizeof wbuf, "%s",
+                               sl->d2_fail_why[0] ? sl->d2_fail_why : "Desync2 launch failed");
+            } else if (sl->d2_timeout) {
+                (void)snprintf(kbuf, sizeof kbuf, "%s", "other");
+                (void)snprintf(wbuf, sizeof wbuf, "%s", "Desync2 launch timed out before ready");
+            } else if (code == 2) {
+                (void)snprintf(kbuf, sizeof kbuf, "%s", "other");
+                (void)snprintf(wbuf, sizeof wbuf, "%s", "configuration refused (exit 2)");
+            } else {
+                (void)snprintf(kbuf, sizeof kbuf, "%s", "other");
+                (void)snprintf(wbuf, sizeof wbuf, "Desync2 child exited before ready (code %d)", code);
+            }
+            sl->d2_bad_config = false;
+            sl->d2_timeout = false;
+            sl->d2_fail_recorded = false;
+            d2_after_new_launch_failure_fields(sl, kbuf, wbuf);
+            return;
+        }
+        default:
+            break;
+        }
+    }
+    if (sl->d2_abort_on_reap) {
+        sl->d2_abort_on_reap = false;
+        sl->terminating = false;
+        sl->ready = false;
+        sl->st.n_active = 0;
+        if (!sl->cfg.enable) {
+            d2_forget_tunnel(sl);
+        }
+        set_status(sl, sl->cfg.enable ? FIRC_TUN_ST_BAD_CONFIG : FIRC_TUN_ST_OFF);
+        return;
+    }
+    if (was_terminating) {
+        sl->terminating = false;
+        if (sl->cfg.enable) {
+            if (!(sl->cfg.desync && sl->cfg.strategy_mode == FIRC_STRATEGY_MANUAL &&
+                  d2_cfg_candidate(&sl->cfg, s->strategies))) {
+                d2_forget_tunnel(sl);
+            }
+            spawn(sl);
+        } else {
+            d2_forget_tunnel(sl);
+            sl->ready = false;
+            set_status(sl, FIRC_TUN_ST_OFF);
+        }
+        return;
+    }
+    if (sl->run_d2 == false && sl->d2_uid == 0 && !was_d2) {
+        /* legacy primary with no active D2 transaction: preserve legacy semantics */
+        if (code == 2) {
+            firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "configuration refused, not restarted");
+            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+            return;
+        }
+        schedule_backoff(sl);
+        return;
+    }
+    if (code == 2) {
+        char wbuf[160];
+        if (sl->d2_bad_config && sl->d2_bad_why[0] != 0) {
+            (void)snprintf(wbuf, sizeof wbuf, "%s", sl->d2_bad_why);
+        } else if (sl->d2_bad_config && sl->d2_bad_kind[0] != 0) {
+            (void)snprintf(wbuf, sizeof wbuf, "%s", sl->d2_bad_kind);
+        } else {
+            (void)snprintf(wbuf, sizeof wbuf, "%s", "configuration refused (exit 2)");
+        }
+        (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+        firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "configuration refused, not restarted: %s", wbuf);
+        set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+        return;
+    }
+    schedule_backoff(sl);
+}
+
+static void d2_resume_stop_first(slot_t *sl)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    if (sl->gone || tx->phase != D2_TX_STOP_FIRST_WAIT) {
+        return;
+    }
+    if (sl->pid > 0) {
+        return;
+    }
+    uint64_t ticket = tx->gate_ticket;
+    firc_tunsnap_handle_t *handle = tx->pending_handle;
+    uint64_t hgen = tx->pending_handle_gen;
+    firc_snapshot_reserve_t est = tx->pending_est;
+    char strategy[FIRC_STRATEGY_ID_BUF];
+    char dev[16];
+    uint32_t mark = tx->pending_mark;
+    uint32_t dfb = tx->pending_dfb;
+    firc_admit_role_t role = tx->role;
+    firc_admit_branch_t branch = tx->branch;
+    (void)snprintf(strategy, sizeof strategy, "%s", tx->pending_strategy);
+    (void)snprintf(dev, sizeof dev, "%s", tx->pending_dev);
+    if (handle == NULL) {
+        d2_after_new_launch_failure_fields(sl, "other", "Desync2 pending launch snapshot is missing");
+        return;
+    }
+    if (!d2_acquire_spawn_primary(sl, ticket, handle, hgen, &est, strategy, dev, mark, dfb, role, branch)) {
+        /* d2_acquire_spawn_primary recorded the failure in tx fail fields and
+           already released any unbound gate/temp; route through the normal
+           before-ready failure policy (rollback old when possible). */
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", tx->fail_kind[0] ? tx->fail_kind : "other");
+        (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why[0] ? tx->fail_why : "Desync2 launch failed");
+        d2_after_new_launch_failure_fields(sl, kbuf, wbuf);
+    }
+}
+
+static bool d2_try_finish_gone(slot_t *sl)
+{
+    if (sl == NULL) {
+        return true;
+    }
+    if (sl->pid > 0) {
+        if (!sl->terminating) {
+            terminate(sl);
+        }
+        return false;
+    }
+    if (sl->d2new.active && sl->d2new.pid > 0) {
+        if (!sl->d2new.terminating) {
+            d2new_terminate(&sl->d2new);
+        }
+        return false;
+    }
+    if (sl->d2new.active) {
+        d2new_clear(&sl->d2new);
+    }
+    d2_tx_cancel_waiter(sl);
+    d2_tx_clear(sl);
+    d2_forget_tunnel(sl);
+    slot_remove(sl->s, sl);
+    return true;
+}
+
+static const char *d2_kind_for_refusal(firc_admit_refusal_kind_t kind)
+{
+    switch (kind) {
+    case FIRC_ADMIT_REFUSE_DOC_LIMIT:
+        return "doc_limit";
+    case FIRC_ADMIT_REFUSE_SET_LIMIT:
+        return "set_limit";
+    case FIRC_ADMIT_REFUSE_BUSY:
+        return "busy";
+    case FIRC_ADMIT_REFUSE_ADMISSION:
+        return "admission";
+    case FIRC_ADMIT_REFUSE_NONE:
+    default:
+        return "other";
+    }
+}
+
+static void d2_fill_refusal_defaults(slot_t *sl, firc_admit_refusal_t *ref, const firc_admit_result_t *res,
+                                     firc_err_t err)
+{
+    if (ref->kind == FIRC_ADMIT_REFUSE_NONE) {
+        ref->kind = err == FIRC_ERR_LIMIT ? FIRC_ADMIT_REFUSE_SET_LIMIT
+                    : err == FIRC_ERR_AGAIN ? FIRC_ADMIT_REFUSE_BUSY
+                                             : FIRC_ADMIT_REFUSE_ADMISSION;
+    }
+    if (ref->code[0] == 0) {
+        (void)snprintf(ref->code, sizeof ref->code, "%s", "launch_refused");
+    }
+    if (ref->why[0] == 0) {
+        (void)snprintf(ref->why, sizeof ref->why, "%s", firc_err_str(err));
+    }
+    if (ref->budget_bytes == 0) {
+        ref->budget_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
+    }
+    if (ref->ledger.budget_bytes == 0 && sl->s->admit != NULL) {
+        firc_admit_ledger_snapshot(sl->s->admit, &ref->ledger);
+    }
+    if (ref->total_reserved_bytes == 0) {
+        ref->total_reserved_bytes = ref->ledger.total_reserved_bytes;
+    }
+    if (ref->free_bytes == 0 && ref->total_reserved_bytes <= ref->budget_bytes) {
+        ref->free_bytes = ref->budget_bytes - ref->total_reserved_bytes;
+    }
+    (void)res;
+}
+
+static void d2_release_ticket_temp_handle(slot_t *sl, uint64_t ticket, firc_tunsnap_handle_t *handle, uint64_t hgen)
+{
+    firc_admit_result_t rr;
+    (void)firc_admit_temp_leave(sl->s->admit, ticket, &rr);
+    (void)firc_admit_gate_release(sl->s->admit, ticket, &rr);
+    if (handle != NULL) {
+        firc_strategy_error_t serr;
+        (void)firc_tunsnap_cache_release(sl->s->snap_cache, handle, hgen, &serr);
+    }
+}
+
+static const char *d2_default_fallback_dir(void)
+{
+    if (access(FIRC_APP_RUN_DIR, W_OK | X_OK) == 0) {
+        return FIRC_APP_RUN_DIR;
+    }
+    return NULL;
+}
+
+typedef struct d2_argv_buf {
+    char addr[20];
+    uint8_t v6[16];
+    char port[16];
+    char pool[24];
+    char mark[16];
+    char dfb[16];
+    char reserve[32];
+    const char *argv[64];
+} d2_argv_buf_t;
+
+static bool d2_push_argv(const char *argv[64], size_t *a, const char *v)
+{
+    if (*a >= 63) {
+        return false;
+    }
+    argv[(*a)++] = v;
+    return true;
+}
+
+static bool d2_build_argv(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                          size_t reserve_bytes, d2_argv_buf_t *b)
+{
+    firc_tunsup_t *s = sl->s;
+    firc_tunnel_t t = sl->cfg;
+    (void)snprintf(t.device, sizeof t.device, "%s", dev);
+    (void)snprintf(t.strategy, sizeof t.strategy, "%s", strategy);
+    t.desync = true;
+    t.strategy_mode = FIRC_STRATEGY_MANUAL;
+    firc_tun_addr(firc_tunnel_index(&t), b->addr, b->v6);
+    (void)snprintf(b->port, sizeof b->port, "%u", (unsigned)firc_tunnel_tcp_port(&t));
+    (void)snprintf(b->pool, sizeof b->pool, "%u.%u.%u.%u/%u", s->tcp_pool[0], s->tcp_pool[1], s->tcp_pool[2],
+                   s->tcp_pool[3], s->tcp_pool_len);
+    (void)snprintf(b->mark, sizeof b->mark, "0x%x", (unsigned)mark);
+    (void)snprintf(b->dfb, sizeof b->dfb, "0x%x", (unsigned)dfb);
+    (void)snprintf(b->reserve, sizeof b->reserve, "%zu", reserve_bytes);
+    size_t a = 0;
+    if (!d2_push_argv(b->argv, &a, s->binary) || !d2_push_argv(b->argv, &a, "--control") ||
+        !d2_push_argv(b->argv, &a, "-d") || !d2_push_argv(b->argv, &a, dev) ||
+        !d2_push_argv(b->argv, &a, "-a") || !d2_push_argv(b->argv, &a, b->addr)) {
+        return false;
+    }
+    if (mark != 0 && (!d2_push_argv(b->argv, &a, "-m") || !d2_push_argv(b->argv, &a, b->mark))) {
+        return false;
+    }
+    if (firc_tunnel_tcp_port(&t) != 0) {
+        if (!d2_push_argv(b->argv, &a, "--tcp-port") || !d2_push_argv(b->argv, &a, b->port)) {
+            return false;
+        }
+        if (s->tcp_pool_len != 0 && (!d2_push_argv(b->argv, &a, "--tcp-pool") || !d2_push_argv(b->argv, &a, b->pool))) {
+            return false;
+        }
+    }
+    if (!d2_push_argv(b->argv, &a, "--desync") || !d2_push_argv(b->argv, &a, "--desync2-id") ||
+        !d2_push_argv(b->argv, &a, strategy) || !d2_push_argv(b->argv, &a, "--desync2-snapshot-fd") ||
+        !d2_push_argv(b->argv, &a, "198") || !d2_push_argv(b->argv, &a, "--desync2-reserve") ||
+        !d2_push_argv(b->argv, &a, b->reserve) || !d2_push_argv(b->argv, &a, "--desync2-await-start")) {
+        return false;
+    }
+    if (dfb != 0 && (!d2_push_argv(b->argv, &a, "--desync-fallback-mark") || !d2_push_argv(b->argv, &a, b->dfb))) {
+        return false;
+    }
+    if (a >= sizeof b->argv / sizeof b->argv[0]) {
+        return false;
+    }
+    b->argv[a] = NULL;
+    return true;
+}
+
+static int d2_spawn_child_proc(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                               const firc_tunsnap_handle_t *handle, size_t reserve_bytes, pid_t *pid, int *in_fd,
+                               int *out_fd, int *err_fd)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    d2_argv_buf_t ab;
+    memset(&ab, 0, sizeof ab);
+    if (!d2_build_argv(sl, strategy, dev, mark, dfb, reserve_bytes, &ab)) {
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 child command line is too long");
+        return -1;
+    }
+    firc_tunsnap_fd_result_t fdres;
+    memset(&fdres, 0, sizeof fdres);
+    fdres.fd = -1;
+    firc_strategy_error_t serr;
+    firc_strategy_error_clear(&serr);
+    const char *fdir = s->snap_fallback_dir != NULL ? s->snap_fallback_dir : d2_default_fallback_dir();
+    firc_err_t ex = s->export_fn != NULL
+                        ? s->export_fn(handle, fdir, &fdres, &serr, s->export_ud)
+                        : firc_tunsnap_export_fd_sys(handle, fdir, &fdres, &serr);
+    if (ex != FIRC_OK || fdres.fd < 0) {
+        if (fdres.fd >= 0) {
+            close(fdres.fd);
+        }
+        firc_admit_refusal_t ref;
+        memset(&ref, 0, sizeof ref);
+        ref.kind = FIRC_ADMIT_REFUSE_SET_LIMIT;
+        (void)snprintf(ref.code, sizeof ref.code, "%s", "snapshot_fd");
+        (void)snprintf(ref.why, sizeof ref.why, "%s",
+                       serr.why[0] != 0 ? serr.why : "snapshot fd export failed");
+        firc_admit_ledger_snapshot(s->admit, &ref.ledger);
+        ref.budget_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
+        ref.total_reserved_bytes = ref.ledger.total_reserved_bytes;
+        ref.free_bytes = ref.ledger.free_bytes;
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "set_limit");
+        d2_set_why_from_refusal(tx->fail_why, sizeof tx->fail_why, "Desync2 launch refused", &ref);
+        return -2;
+    }
+    int snap_fd = fdres.fd;
+    int rc = start_child(s, ab.argv, &snap_fd, pid, in_fd, out_fd, err_fd);
+    if (rc != 0) {
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "cannot start %s: %s", s->binary, strerror(rc));
+        return rc;
+    }
+    return 0;
+}
+
+static void d2_spawn_failed_record(slot_t *sl, uint64_t uid, uint64_t gen)
+{
+    firc_admit_result_t ar;
+    if (firc_admit_launch_spawn_failed(sl->s->admit, uid, gen, &ar) != FIRC_OK) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 spawn-failure release refused: %s",
+                      ar.refusal.why[0] != 0 ? ar.refusal.why : "invalid state");
+    }
+}
+
+static void d2_confirm_reaped_record(slot_t *sl, uint64_t uid, uint64_t gen, pid_t pid)
+{
+    firc_admit_result_t ar;
+    (void)firc_admit_launch_reaping(sl->s->admit, uid, gen, pid, &ar);
+    if (firc_admit_launch_confirm_reap(sl->s->admit, uid, gen, pid, &ar) != FIRC_OK) {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 launch reap release refused: %s",
+                      ar.refusal.why[0] != 0 ? ar.refusal.why : "invalid state");
+    }
+}
+
+static void d2_kill_and_wait(pid_t pid)
+{
+    if (pid <= 0) {
+        return;
+    }
+    kill(pid, SIGKILL);
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid(pid, &status, 0);
+    } while (r < 0 && errno == EINTR);
+}
+
+static bool d2_spawn_primary(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                             const firc_tunsnap_handle_t *handle, const firc_snapshot_reserve_t *est,
+                             uint64_t uid, uint64_t gen, firc_admit_role_t role)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    pid_t pid = 0;
+    int in_fd = -1;
+    int out_fd = -1;
+    int err_fd = -1;
+    int rc = d2_spawn_child_proc(sl, strategy, dev, mark, dfb, handle, est->resident_bytes, &pid, &in_fd, &out_fd,
+                                 &err_fd);
+    if (rc != 0) {
+        d2_spawn_failed_record(sl, uid, gen);
+        return false;
+    }
+    firc_admit_result_t ares;
+    if (firc_admit_launch_spawned(s->admit, uid, gen, pid, &ares) != FIRC_OK) {
+        d2_kill_and_wait(pid);
+        d2_spawn_failed_record(sl, uid, gen);
+        close(in_fd);
+        close(out_fd);
+        close(err_fd);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 launch spawn bookkeeping failed");
+        return false;
+    }
+    bool watch_ok = true;
+    if (firc_loop_add_fd(s->loop, out_fd, EPOLLIN, out_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, err_fd, EPOLLIN, err_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, in_fd, 0, in_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    }
+    if (!watch_ok) {
+        d2_kill_and_wait(pid);
+        d2_confirm_reaped_record(sl, uid, gen, pid);
+        firc_loop_del_fd(s->loop, out_fd);
+        firc_loop_del_fd(s->loop, err_fd);
+        firc_loop_del_fd(s->loop, in_fd);
+        close(in_fd);
+        close(out_fd);
+        close(err_fd);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "cannot watch the Desync2 child");
+        return false;
+    }
+    sl->pid = pid;
+    sl->in_fd = in_fd;
+    sl->out_fd = out_fd;
+    sl->err_fd = err_fd;
+    sl->in_buf = NULL;
+    sl->in_len = 0;
+    sl->in_off = 0;
+    memset(&sl->out_lines, 0, sizeof sl->out_lines);
+    memset(&sl->err_lines, 0, sizeof sl->err_lines);
+    sl->warned_drop_out = false;
+    sl->warned_drop_err = false;
+    sl->warned_bad = false;
+    sl->terminating = false;
+    sl->ready = false;
+    sl->st.n_active = 0;
+    sl->st.why[0] = 0;
+    sl->started_ms = now_ms();
+    sl->n_ix = 0;
+    sl->drift = false;
+    pend_drop(sl);
+    sl->acks = 0;
+    sl->starved = sl->nudging;
+    sl->demand = sl->nudging;
+    sl->nudging = false;
+    sl->owed = false;
+    sl->held_ms = 0;
+    sl->pause_end_ms = 0;
+    sl->run_dev[0] = 0;
+    (void)snprintf(sl->run_dev, sizeof sl->run_dev, "%s", dev);
+    sl->run_mark = mark;
+    sl->run_dfb_mark = dfb;
+    sl->run_strategy_mode = FIRC_STRATEGY_MANUAL;
+    (void)snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", strategy);
+    sl->run_cfg_known = true;
+    sl->rejected = false;
+    sl->run_d2 = true;
+    sl->d2_uid = uid;
+    sl->d2_gen = gen;
+    sl->d2_handle_gen = firc_tunsnap_handle_generation(handle);
+    sl->d2_pid = pid;
+    sl->d2_prepared = false;
+    sl->d2_start_sent = false;
+    sl->d2_bad_config = false;
+    sl->d2_bad_kind[0] = 0;
+    sl->d2_bad_why[0] = 0;
+    sl->d2_timeout = false;
+    sl->d2_fail_recorded = false;
+    sl->d2_fail_kind[0] = 0;
+    sl->d2_fail_why[0] = 0;
+    sl->d2_rollback_launch = role == FIRC_ADMIT_ROLE_ROLLBACK;
+    d2_arm_launch_timer(sl);
+    set_status(sl, FIRC_TUN_ST_STARTING);
+    return true;
+}
+
+static bool d2_spawn_secondary(slot_t *sl, const char *strategy, const char *dev, uint32_t mark, uint32_t dfb,
+                               const firc_tunsnap_handle_t *handle, const firc_snapshot_reserve_t *est,
+                               uint64_t uid, uint64_t gen)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    d2new_clear(&sl->d2new);
+    pid_t pid = 0;
+    int in_fd = -1;
+    int out_fd = -1;
+    int err_fd = -1;
+    int rc = d2_spawn_child_proc(sl, strategy, dev, mark, dfb, handle, est->resident_bytes, &pid, &in_fd, &out_fd,
+                                 &err_fd);
+    if (rc != 0) {
+        d2_spawn_failed_record(sl, uid, gen);
+        return false;
+    }
+    firc_admit_result_t ares;
+    if (firc_admit_launch_spawned(s->admit, uid, gen, pid, &ares) != FIRC_OK) {
+        d2_kill_and_wait(pid);
+        d2_spawn_failed_record(sl, uid, gen);
+        close(in_fd);
+        close(out_fd);
+        close(err_fd);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 overlap launch spawn bookkeeping failed");
+        return false;
+    }
+    bool watch_ok = true;
+    if (firc_loop_add_fd(s->loop, out_fd, EPOLLIN, d2new_out_cb, &sl->d2new) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, err_fd, EPOLLIN, d2new_err_cb, &sl->d2new) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, in_fd, 0, d2new_in_cb, &sl->d2new) != FIRC_OK) {
+        watch_ok = false;
+    }
+    if (!watch_ok) {
+        d2_kill_and_wait(pid);
+        d2_confirm_reaped_record(sl, uid, gen, pid);
+        firc_loop_del_fd(s->loop, out_fd);
+        firc_loop_del_fd(s->loop, err_fd);
+        firc_loop_del_fd(s->loop, in_fd);
+        close(in_fd);
+        close(out_fd);
+        close(err_fd);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "cannot watch the Desync2 overlap child");
+        return false;
+    }
+    d2new_init(&sl->d2new, sl);
+    sl->d2new.active = true;
+    sl->d2new.pid = pid;
+    sl->d2new.in_fd = in_fd;
+    sl->d2new.out_fd = out_fd;
+    sl->d2new.err_fd = err_fd;
+    sl->d2new.uid = uid;
+    sl->d2new.gen = gen;
+    sl->d2new.handle_gen = firc_tunsnap_handle_generation(handle);
+    sl->d2new.record_live = true;
+    sl->d2new.spawn_recorded = true;
+    (void)snprintf(sl->d2new.strategy, sizeof sl->d2new.strategy, "%s", strategy);
+    (void)snprintf(sl->d2new.dev, sizeof sl->d2new.dev, "%s", dev);
+    sl->d2new.mark = mark;
+    sl->d2new.dfb_mark = dfb;
+    sl->d2new.started_ms = now_ms();
+    d2new_start_arm(sl, &sl->d2new);
+    return true;
+}
+
+static bool d2_acquire_spawn_primary(slot_t *sl, uint64_t ticket, firc_tunsnap_handle_t *handle, uint64_t handle_gen,
+                                     const firc_snapshot_reserve_t *est, const char *strategy, const char *dev,
+                                     uint32_t mark, uint32_t dfb, firc_admit_role_t role, firc_admit_branch_t branch)
+{
+    (void)handle_gen;
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    firc_admit_plan_t plan;
+    firc_err_t pr = firc_admit_plan_restart(s->admit, sl->cfg.id, 0, est->resident_bytes, &plan);
+    if (pr != FIRC_OK) {
+        firc_admit_refusal_t ref = plan.refusal;
+        d2_fill_refusal_defaults(sl, &ref, NULL, pr);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", d2_kind_for_refusal(ref.kind));
+        d2_set_why_from_refusal(tx->fail_why, sizeof tx->fail_why, "launch admission refused", &ref);
+        return false;
+    }
+    firc_admit_launch_req_t req;
+    memset(&req, 0, sizeof req);
+    (void)snprintf(req.tunnel_id, sizeof req.tunnel_id, "%s", sl->cfg.id);
+    req.role = role;
+    req.estimate = *est;
+    req.handle = handle;
+    req.gate_ticket = ticket;
+    req.restart_old_uid = 0;
+    firc_admit_result_t ares;
+    firc_err_t ar = firc_admit_launch_acquire(s->admit, &req, &ares);
+    if (ar != FIRC_OK) {
+        firc_admit_refusal_t ref = ares.refusal;
+        d2_fill_refusal_defaults(sl, &ref, &ares, ar);
+        if (ref.ledger.budget_bytes == 0) {
+            ref.ledger = ares.ledger;
+        }
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", d2_kind_for_refusal(ref.kind));
+        d2_set_why_from_refusal(tx->fail_why, sizeof tx->fail_why, "launch admission refused", &ref);
+        return false;
+    }
+    tx->gate_owned = false;
+    tx->temp_active = false;
+    tx->gate_ticket = 0;
+    d2_tx_drop_pending_handle(sl);
+    tx->phase = D2_TX_NEW_PRIMARY;
+    tx->role = role;
+    tx->branch = branch;
+    if (!d2_spawn_primary(sl, strategy, dev, mark, dfb, handle, est, ares.uid, ares.generation, role)) {
+        return false;
+    }
+    return true;
+}
+
+static bool d2_promote_secondary(slot_t *sl)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_new_t *n = &sl->d2new;
+    d2_tx_t *tx = &sl->d2tx;
+    if (!n->active || n->pid <= 0 || !n->prepared || n->failed || n->terminating || sl->pid > 0) {
+        return false;
+    }
+    if (n->out_fd < 0 || n->err_fd < 0 || n->in_fd < 0) {
+        pid_t pid = n->pid;
+        uint64_t uid = n->uid;
+        uint64_t gen = n->gen;
+        bool rl = n->record_live;
+        d2_kill_and_wait(pid);
+        if (rl && uid != 0) {
+            d2_confirm_reaped_record(sl, uid, gen, pid);
+        }
+        n->pid = 0;
+        d2new_clear(n);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "Desync2 overlap child has no pipes to promote");
+        d2_after_new_launch_failure_fields(sl, "other", tx->fail_why);
+        return false;
+    }
+    (void)firc_loop_del_fd(s->loop, n->out_fd);
+    (void)firc_loop_del_fd(s->loop, n->err_fd);
+    (void)firc_loop_del_fd(s->loop, n->in_fd);
+    bool watch_ok = true;
+    if (firc_loop_add_fd(s->loop, n->out_fd, EPOLLIN, out_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, n->err_fd, EPOLLIN, err_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    } else if (firc_loop_add_fd(s->loop, n->in_fd, 0, in_cb, sl) != FIRC_OK) {
+        watch_ok = false;
+    }
+    if (!watch_ok) {
+        pid_t bad_pid = n->pid;
+        uint64_t uid = n->uid;
+        uint64_t gen = n->gen;
+        bool rl = n->record_live;
+        d2_kill_and_wait(bad_pid);
+        if (rl && uid != 0) {
+            d2_confirm_reaped_record(sl, uid, gen, bad_pid);
+        }
+        n->pid = 0;
+        d2new_clear(n);
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "cannot watch the promoted Desync2 child");
+        d2_after_new_launch_failure_fields(sl, "other", tx->fail_why);
+        return false;
+    }
+    drop_timer(s, &n->start_timer);
+    drop_timer(s, &n->reap_timer);
+    drop_timer(s, &n->kill_timer);
+    pid_t pid = n->pid;
+    int in_fd = n->in_fd;
+    int out_fd = n->out_fd;
+    int err_fd = n->err_fd;
+    char *in_buf = n->in_buf;
+    size_t in_len = n->in_len;
+    size_t in_off = n->in_off;
+    firc_tun_lines_t out_lines = n->out_lines;
+    firc_tun_lines_t err_lines = n->err_lines;
+    bool warned_out = n->warned_drop_out;
+    bool warned_err = n->warned_drop_err;
+    char strategy[FIRC_STRATEGY_ID_BUF];
+    char dev[16];
+    (void)snprintf(strategy, sizeof strategy, "%s", n->strategy);
+    (void)snprintf(dev, sizeof dev, "%s", n->dev);
+    uint32_t mark = n->mark;
+    uint32_t dfb = n->dfb_mark;
+    uint64_t uid = n->uid;
+    uint64_t gen = n->gen;
+    uint64_t hgen_saved = n->handle_gen;
+    int64_t started = n->started_ms;
+    d2new_init(n, sl);
+    sl->pid = pid;
+    sl->in_fd = in_fd;
+    sl->out_fd = out_fd;
+    sl->err_fd = err_fd;
+    sl->in_buf = in_buf;
+    sl->in_len = in_len;
+    sl->in_off = in_off;
+    sl->out_lines = out_lines;
+    sl->err_lines = err_lines;
+    sl->warned_drop_out = warned_out;
+    sl->warned_drop_err = warned_err;
+    sl->warned_bad = false;
+    sl->terminating = false;
+    sl->ready = false;
+    sl->acks = 0;
+    sl->kill_timer = 0;
+    sl->reap_timer = 0;
+    sl->ack_timer = 0;
+    sl->started_ms = started;
+    sl->run_dev[0] = 0;
+    (void)snprintf(sl->run_dev, sizeof sl->run_dev, "%s", dev);
+    sl->run_mark = mark;
+    sl->run_dfb_mark = dfb;
+    sl->run_strategy_mode = FIRC_STRATEGY_MANUAL;
+    (void)snprintf(sl->run_strategy, sizeof sl->run_strategy, "%s", strategy);
+    sl->run_cfg_known = true;
+    sl->rejected = false;
+    sl->run_d2 = true;
+    sl->d2_uid = uid;
+    sl->d2_gen = gen;
+    sl->d2_handle_gen = hgen_saved;
+    sl->d2_pid = pid;
+    sl->d2_prepared = true;
+    sl->d2_start_sent = false;
+    sl->d2_bad_config = false;
+    sl->d2_bad_kind[0] = 0;
+    sl->d2_bad_why[0] = 0;
+    sl->d2_timeout = false;
+    sl->d2_fail_recorded = false;
+    sl->d2_fail_kind[0] = 0;
+    sl->d2_fail_why[0] = 0;
+    sl->d2_rollback_launch = tx->role == FIRC_ADMIT_ROLE_ROLLBACK;
+    tx->phase = D2_TX_NEW_PRIMARY;
+    tx->old_reaped = true;
+    tx->old_record_confirmed = true;
+    tx->gate_owned = false;
+    tx->temp_active = false;
+    tx->gate_ticket = 0;
+    d2_tx_drop_pending_handle(sl);
+    sl->st.n_active = 0;
+    sl->st.why[0] = 0;
+    d2_arm_launch_timer(sl);
+    if (!d2_send_start_primary(sl)) {
+        d2_note_supervisor_fail(sl, "admission", "cannot deliver d2start to the Desync2 child");
+        if (sl->pid > 0 && !sl->terminating) {
+            terminate(sl);
+        }
+    }
+    set_status(sl, FIRC_TUN_ST_STARTING);
+    return true;
+}
+
+static void d2_schedule_rollback(slot_t *sl)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    if (sl->gone || s->stopped) {
+        if (sl->gone) {
+            if (d2_try_finish_gone(sl)) {
+                return;
+            }
+        }
+        return;
+    }
+    if (sl->pid > 0) {
+        return;
+    }
+    if (tx->phase == D2_TX_NONE) {
+        memset(tx, 0, sizeof *tx);
+        tx->branch = FIRC_ADMIT_BRANCH_OVERLAP;
+        tx->old_reaped = true;
+    }
+    if (tx->rollback_attempted) {
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", tx->fail_kind[0] ? tx->fail_kind : "other");
+        (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why[0] ? tx->fail_why : "Desync2 rollback failed");
+        d2_tx_clear(sl);
+        d2_final_failure(sl, kbuf, wbuf);
+        return;
+    }
+    if (!sl->d2_lg_valid) {
+        char wbuf[160];
+        (void)snprintf(wbuf, sizeof wbuf, "%s",
+                       tx->fail_why[0] ? tx->fail_why : "last-good snapshot is unavailable for rollback");
+        d2_tx_clear(sl);
+        d2_final_failure(sl, "other", wbuf);
+        return;
+    }
+    tx->rollback_attempted = true;
+    tx->role = FIRC_ADMIT_ROLE_ROLLBACK;
+    if (sl->d2new.active) {
+        if (sl->d2new.pid > 0) {
+            return;
+        }
+        d2new_clear(&sl->d2new);
+    }
+    d2_tx_release_unbound_gate(sl);
+    d2_tx_drop_pending_handle(sl);
+    drop_timer(s, &tx->timer);
+    sl->terminating = false;
+    sl->ready = false;
+    sl->st.n_active = 0;
+    sl->st.why[0] = 0;
+    set_status(sl, FIRC_TUN_ST_STARTING);
+    uint64_t now = (uint64_t)now_ms();
+    firc_admit_result_t gres;
+    firc_err_t gr = firc_admit_gate_acquire(s->admit, now, s->d2_gate_wait_ms, &gres);
+    if (gr == FIRC_OK && gres.gate_status == FIRC_ADMIT_GATE_ACQUIRED) {
+        tx->gate_owned = true;
+        tx->gate_ticket = gres.gate_ticket;
+        d2_rollback_with_gate(sl, gres.gate_ticket);
+        return;
+    }
+    if (gr == FIRC_OK && gres.gate_status == FIRC_ADMIT_GATE_WAITING) {
+        tx->phase = D2_TX_GATE_WAIT;
+        tx->pending_is_rollback = true;
+        tx->gate_waiting = true;
+        tx->gate_ticket = gres.gate_ticket;
+        tx->gate_wait_ms = gres.retry_ms;
+        tx->gate_deadline_ms = now + (uint64_t)gres.retry_ms;
+        d2_tx_arm(sl, 10);
+        return;
+    }
+    firc_admit_refusal_t ref = gres.refusal;
+    d2_fill_refusal_defaults(sl, &ref, &gres, gr);
+    char kbuf[16];
+    char wbuf[160];
+    (void)snprintf(kbuf, sizeof kbuf, "%s", d2_kind_for_refusal(ref.kind));
+    d2_set_why_from_refusal(wbuf, sizeof wbuf, "Desync2 rollback admission refused", &ref);
+    d2_tx_clear(sl);
+    d2_final_failure(sl, kbuf, wbuf);
+}
+
+static void d2_rollback_with_gate(slot_t *sl, uint64_t ticket)
+{
+    firc_tunsup_t *s = sl->s;
+    d2_tx_t *tx = &sl->d2tx;
+    tx->gate_owned = true;
+    tx->gate_ticket = ticket;
+    if (sl->gone || s->stopped || !sl->cfg.enable) {
+        d2_tx_release_unbound_gate(sl);
+        bool gone = sl->gone;
+        d2_tx_clear(sl);
+        if (gone) {
+            (void)d2_try_finish_gone(sl);
+        }
+        return;
+    }
+    firc_admit_last_good_t lg;
+    memset(&lg, 0, sizeof lg);
+    if (!sl->d2_lg_valid || !firc_admit_last_good_get(s->admit, sl->cfg.id, &lg) || !lg.present || lg.handle == NULL) {
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        d2_final_failure(sl, "other", "last-good snapshot is unavailable for rollback");
+        return;
+    }
+    const char *rb_id = sl->d2_lg_strategy;
+    if (rb_id[0] == 0) {
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        d2_final_failure(sl, "other", "last-good strategy id is unavailable for rollback");
+        return;
+    }
+    /* Rollback uses the immutable last-good handle bytes and stored ID captured
+       when old became ready; the current host snapshot may already be a newer
+       generation that no longer contains the previous ID. */
+    if (strncmp(rb_id, FIRC_STRATEGY_ID_PREFIX_D2, 3) != 0 || strlen(rb_id) != FIRC_STRATEGY_ID_LEN) {
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        d2_final_failure(sl, "other", "last-good strategy id is invalid for rollback");
+        return;
+    }
+    char rb_dev[16];
+    (void)snprintf(rb_dev, sizeof rb_dev, "%s", sl->d2_lg_dev[0] != 0 ? sl->d2_lg_dev : sl->cfg.device);
+    firc_tunsnap_handle_t *held = NULL;
+    firc_strategy_error_t serr;
+    firc_strategy_error_clear(&serr);
+    firc_err_t rr = firc_tunsnap_cache_retain(s->snap_cache, lg.handle, lg.handle_generation, &held, &serr);
+    if (rr != FIRC_OK || held == NULL) {
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        char wbuf[160];
+        (void)snprintf(wbuf, sizeof wbuf, "rollback snapshot retain failed: %.110s",
+                       serr.why[0] != 0 ? serr.why : "cache refused");
+        d2_final_failure(sl, "admission", wbuf);
+        return;
+    }
+    uint64_t hgen = firc_tunsnap_handle_generation(held);
+    size_t len = 0;
+    const uint8_t *bytes = firc_tunsnap_handle_bytes(held, &len);
+    firc_snapshot_reserve_t est;
+    memset(&est, 0, sizeof est);
+    firc_strategy_error_clear(&serr);
+    firc_err_t er = bytes == NULL ? FIRC_ERR_INVAL : firc_strategy_snapshot_estimate(bytes, len, &est, &serr);
+    if (bytes == NULL) {
+        firc_strategy_error_set(&serr, FIRC_STRATEGY_ERROR_OTHER, "snapshot", "snapshot bytes are unavailable");
+    }
+    if (er != FIRC_OK) {
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s",
+                       serr.kind == FIRC_STRATEGY_ERROR_SET_LIMIT ? "set_limit"
+                       : serr.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT ? "doc_limit" : "other");
+        (void)snprintf(wbuf, sizeof wbuf, "rollback snapshot estimate refused: %.110s",
+                       serr.why[0] != 0 ? serr.why : "invalid snapshot");
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, held, hgen, &dummy);
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        d2_final_failure(sl, kbuf, wbuf);
+        return;
+    }
+    firc_admit_refusal_t grant;
+    memset(&grant, 0, sizeof grant);
+    if (firc_admit_check_grant(&est, est.resident_bytes, &grant) != FIRC_OK) {
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, held, hgen, &dummy);
+        d2_fill_refusal_defaults(sl, &grant, NULL, FIRC_ERR_LIMIT);
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", d2_kind_for_refusal(grant.kind));
+        d2_set_why_from_refusal(wbuf, sizeof wbuf, "rollback grant refused", &grant);
+        d2_final_failure(sl, kbuf, wbuf);
+        return;
+    }
+    firc_admit_result_t tres;
+    firc_err_t tr = firc_admit_temp_enter(s->admit, ticket, len, est.resident_bytes, est.resident_bytes, &tres);
+    if (tr != FIRC_OK) {
+        firc_admit_refusal_t ref = tres.refusal;
+        d2_fill_refusal_defaults(sl, &ref, &tres, tr);
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, held, hgen, &dummy);
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_clear(sl);
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", d2_kind_for_refusal(ref.kind));
+        d2_set_why_from_refusal(wbuf, sizeof wbuf, "rollback temporary budget refused", &ref);
+        d2_final_failure(sl, kbuf, wbuf);
+        return;
+    }
+    tx->pending_handle = held;
+    tx->pending_handle_gen = hgen;
+    tx->pending_est = est;
+    tx->pending_strategy[0] = 0;
+    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", rb_id);
+    tx->pending_dev[0] = 0;
+    (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", rb_dev);
+    tx->pending_mark = sl->d2_lg_mark;
+    tx->pending_dfb = sl->d2_lg_dfb;
+    tx->temp_active = true;
+    tx->gate_owned = true;
+    tx->gate_ticket = ticket;
+    if (!d2_acquire_spawn_primary(sl, ticket, held, hgen, &est, rb_id, rb_dev, sl->d2_lg_mark, sl->d2_lg_dfb,
+                                  FIRC_ADMIT_ROLE_ROLLBACK, tx->branch)) {
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", tx->fail_kind[0] ? tx->fail_kind : "other");
+        (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why[0] ? tx->fail_why : "Desync2 rollback failed");
+        d2_after_new_launch_failure_fields(sl, kbuf, wbuf);
+    }
+}
+
+static bool d2_own_old_primary_live(const slot_t *sl)
+{
+    return sl->pid > 0 || sl->d2_uid != 0 || (sl->d2new.active && sl->d2new.pid > 0);
+}
+
+static void d2_surface_refusal(slot_t *sl, const char *prefix, const firc_admit_refusal_t *ref)
+{
+    if (sl->pid > 0) {
+        d2_set_refusal_old(sl, prefix, ref);
+        return;
+    }
+    char wbuf[FIRC_ADMIT_WHY_MAX];
+    d2_set_why_from_refusal(wbuf, sizeof wbuf, prefix, ref);
+    d2_final_failure(sl, d2_kind_for_refusal(ref->kind), wbuf);
+}
+
+static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
+{
+    firc_tunsup_t *s = sl->s;
+    if (sl->d2tx.phase == D2_TX_GATE_WAIT) {
+        memset(&sl->d2tx, 0, sizeof sl->d2tx);
+    }
+    if (sl->gone || s->stopped) {
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        if (sl->gone) {
+            (void)d2_try_finish_gone(sl);
+        }
+        return;
+    }
+    if (!sl->cfg.enable) {
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        return;
+    }
+    const firc_tunnel_t *t = &sl->cfg;
+    firc_tunnel_strategy_t strat;
+    char why[sizeof sl->st.why];
+    memset(&strat, 0, sizeof strat);
+    why[0] = 0;
+    firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+    if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        const char *text = why[0] != 0 ? why : "invalid strategy";
+        if (sl->pid > 0) {
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+            firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
+        } else {
+            d2_final_failure(sl, "other", text);
+        }
+        return;
+    }
+    if (s->strategy_host == NULL) {
+        firc_admit_refusal_t ref;
+        memset(&ref, 0, sizeof ref);
+        ref.kind = FIRC_ADMIT_REFUSE_ADMISSION;
+        (void)snprintf(ref.code, sizeof ref.code, "%s", "snapshot_unavailable");
+        (void)snprintf(ref.why, sizeof ref.why, "%s", "snapshot host serialized bytes are not available");
+        firc_admit_ledger_snapshot(s->admit, &ref.ledger);
+        ref.budget_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
+        ref.total_reserved_bytes = ref.ledger.total_reserved_bytes;
+        ref.free_bytes = ref.ledger.free_bytes;
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        d2_surface_refusal(sl, "Desync2 launch refused", &ref);
+        return;
+    }
+    firc_tunsnap_handle_t *handle = NULL;
+    firc_strategy_error_t serr;
+    firc_strategy_error_clear(&serr);
+    firc_err_t hr = firc_tunsnap_cache_acquire_host(s->snap_cache, s->strategy_host, &handle, &serr);
+    if (hr != FIRC_OK || handle == NULL) {
+        firc_admit_refusal_t ref;
+        memset(&ref, 0, sizeof ref);
+        firc_admit_refusal_from_strategy_error(s->admit, &serr, &ref);
+        firc_admit_ledger_snapshot(s->admit, &ref.ledger);
+        ref.budget_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
+        ref.total_reserved_bytes = ref.ledger.total_reserved_bytes;
+        ref.free_bytes = ref.ledger.free_bytes;
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        d2_surface_refusal(sl, "Desync2 snapshot refused", &ref);
+        return;
+    }
+    uint64_t hgen = firc_tunsnap_handle_generation(handle);
+    size_t len = 0;
+    const uint8_t *bytes = firc_tunsnap_handle_bytes(handle, &len);
+    firc_snapshot_reserve_t est;
+    memset(&est, 0, sizeof est);
+    firc_strategy_error_clear(&serr);
+    firc_err_t er = bytes == NULL ? FIRC_ERR_INVAL : firc_strategy_snapshot_estimate(bytes, len, &est, &serr);
+    if (bytes == NULL) {
+        firc_strategy_error_set(&serr, FIRC_STRATEGY_ERROR_OTHER, "snapshot", "snapshot bytes are unavailable");
+    }
+    if (er != FIRC_OK) {
+        firc_admit_refusal_t ref;
+        memset(&ref, 0, sizeof ref);
+        firc_admit_refusal_from_strategy_error(s->admit, &serr, &ref);
+        firc_admit_ledger_snapshot(s->admit, &ref.ledger);
+        ref.budget_bytes = FIRC_ADMIT_REGISTRY_BUDGET;
+        ref.total_reserved_bytes = ref.ledger.total_reserved_bytes;
+        ref.free_bytes = ref.ledger.free_bytes;
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, handle, hgen, &dummy);
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        d2_surface_refusal(sl, "Desync2 snapshot refused", &ref);
+        return;
+    }
+    firc_admit_refusal_t grant;
+    memset(&grant, 0, sizeof grant);
+    if (firc_admit_check_grant(&est, est.resident_bytes, &grant) != FIRC_OK) {
+        d2_fill_refusal_defaults(sl, &grant, NULL, FIRC_ERR_LIMIT);
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, handle, hgen, &dummy);
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        d2_surface_refusal(sl, "Desync2 snapshot refused", &grant);
+        return;
+    }
+    firc_admit_result_t tres;
+    firc_err_t tr = firc_admit_temp_enter(s->admit, ticket, len, est.resident_bytes, est.resident_bytes, &tres);
+    if (tr != FIRC_OK) {
+        firc_admit_refusal_t ref = tres.refusal;
+        d2_fill_refusal_defaults(sl, &ref, &tres, tr);
+        firc_strategy_error_t dummy;
+        firc_strategy_error_clear(&dummy);
+        (void)firc_tunsnap_cache_release(s->snap_cache, handle, hgen, &dummy);
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        d2_surface_refusal(sl, "Desync2 launch refused", &ref);
+        return;
+    }
+    uint64_t old_uid = sl->d2_uid;
+    uint64_t old_gen = sl->d2_gen;
+    pid_t old_pid = sl->pid;
+    bool old_d2 = old_uid != 0;
+    firc_admit_record_t oldrec;
+    memset(&oldrec, 0, sizeof oldrec);
+    bool have_oldrec = old_d2 && firc_admit_record_get(s->admit, old_uid, &oldrec);
+    bool old_is_ready = have_oldrec && oldrec.state == FIRC_ADMIT_STATE_READY;
+    if (old_d2) {
+        firc_admit_plan_t plan;
+        memset(&plan, 0, sizeof plan);
+        firc_err_t pr = firc_admit_plan_restart(s->admit, t->id, old_uid, est.resident_bytes, &plan);
+        if (pr != FIRC_OK) {
+            firc_admit_refusal_t ref = plan.refusal;
+            d2_fill_refusal_defaults(sl, &ref, NULL, pr);
+            d2_release_ticket_temp_handle(sl, ticket, handle, hgen);
+            d2_surface_refusal(sl, "Desync2 restart refused", &ref);
+            return;
+        }
+        firc_admit_branch_t branch = plan.branch;
+        if (branch == FIRC_ADMIT_BRANCH_OVERLAP && !old_is_ready) {
+            branch = FIRC_ADMIT_BRANCH_STOP_REAP_FIRST;
+        }
+        if (branch == FIRC_ADMIT_BRANCH_OVERLAP) {
+            d2_tx_t *tx = &sl->d2tx;
+            memset(tx, 0, sizeof *tx);
+            tx->branch = FIRC_ADMIT_BRANCH_OVERLAP;
+            tx->role = FIRC_ADMIT_ROLE_NEW;
+            tx->old_uid = old_uid;
+            tx->old_gen = old_gen;
+            tx->old_pid = old_pid;
+            tx->old_reaped = sl->pid <= 0;
+            tx->old_ready_at_start = true;
+            tx->gate_owned = true;
+            tx->temp_active = true;
+            tx->gate_ticket = ticket;
+            tx->pending_handle = handle;
+            tx->pending_handle_gen = hgen;
+            tx->pending_est = est;
+            (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+            (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
+            tx->pending_mark = sl->mark;
+            tx->pending_dfb = sl->dfb_mark;
+            firc_admit_launch_req_t req;
+            memset(&req, 0, sizeof req);
+            (void)snprintf(req.tunnel_id, sizeof req.tunnel_id, "%s", t->id);
+            req.role = FIRC_ADMIT_ROLE_NEW;
+            req.estimate = est;
+            req.handle = handle;
+            req.gate_ticket = ticket;
+            req.restart_old_uid = old_uid;
+            firc_admit_result_t ares;
+            firc_err_t ar = firc_admit_launch_acquire(s->admit, &req, &ares);
+            if (ar != FIRC_OK) {
+                firc_admit_refusal_t ref = ares.refusal;
+                d2_fill_refusal_defaults(sl, &ref, &ares, ar);
+                if (ref.ledger.budget_bytes == 0) {
+                    ref.ledger = ares.ledger;
+                }
+                char wbuf[FIRC_ADMIT_WHY_MAX];
+                d2_set_why_from_refusal(wbuf, sizeof wbuf, "Desync2 overlap launch refused", &ref);
+                d2_tx_clear(sl);
+                if (sl->pid > 0) {
+                    (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+                    firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
+                } else {
+                    sl->rejected = true;
+                    sl->deferred = false;
+                    sl->st.n_active = 0;
+                    (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+                    firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
+                    set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+                }
+                return;
+            }
+            tx->gate_owned = false;
+            tx->temp_active = false;
+            tx->gate_ticket = 0;
+            d2_tx_drop_pending_handle(sl);
+            tx->phase = D2_TX_NEW_SECONDARY;
+            if (!d2_spawn_secondary(sl, t->strategy, t->device, sl->mark, sl->dfb_mark, handle, &est, ares.uid,
+                                    ares.generation)) {
+                char wbuf[160];
+                (void)snprintf(wbuf, sizeof wbuf, "%s",
+                               tx->fail_why[0] != 0 ? tx->fail_why : "Desync2 overlap launch failed before handoff");
+                d2_tx_clear(sl);
+                if (sl->pid > 0) {
+                    (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+                    firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
+                } else {
+                    d2_final_failure(sl, "other", wbuf);
+                }
+                return;
+            }
+            return;
+        }
+        d2_tx_t *tx = &sl->d2tx;
+        memset(tx, 0, sizeof *tx);
+        tx->phase = D2_TX_STOP_FIRST_WAIT;
+        tx->branch = FIRC_ADMIT_BRANCH_STOP_REAP_FIRST;
+        tx->role = FIRC_ADMIT_ROLE_NEW;
+        tx->old_uid = old_uid;
+        tx->old_gen = old_gen;
+        tx->old_pid = old_pid;
+        tx->old_legacy = false;
+        tx->old_reaped = false;
+        tx->gate_owned = true;
+        tx->temp_active = true;
+        tx->gate_ticket = ticket;
+        tx->pending_handle = handle;
+        tx->pending_handle_gen = hgen;
+        tx->pending_est = est;
+        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+        (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
+        tx->pending_mark = sl->mark;
+        tx->pending_dfb = sl->dfb_mark;
+        d2_tx_arm(sl, d2_old_reap_timeout_ms(sl));
+        tx->old_stop_requested = true;
+        if (sl->pid > 0) {
+            terminate(sl);
+        }
+        return;
+    }
+    if (old_pid > 0) {
+        firc_admit_plan_t plan;
+        memset(&plan, 0, sizeof plan);
+        firc_err_t pr = firc_admit_plan_restart(s->admit, t->id, 0, est.resident_bytes, &plan);
+        if (pr != FIRC_OK) {
+            firc_admit_refusal_t ref = plan.refusal;
+            d2_fill_refusal_defaults(sl, &ref, NULL, pr);
+            d2_release_ticket_temp_handle(sl, ticket, handle, hgen);
+            d2_surface_refusal(sl, "Desync2 launch refused", &ref);
+            return;
+        }
+        d2_tx_t *tx = &sl->d2tx;
+        memset(tx, 0, sizeof *tx);
+        tx->phase = D2_TX_STOP_FIRST_WAIT;
+        tx->branch = FIRC_ADMIT_BRANCH_FRESH;
+        tx->role = FIRC_ADMIT_ROLE_NEW;
+        tx->old_uid = 0;
+        tx->old_gen = 0;
+        tx->old_pid = old_pid;
+        tx->old_legacy = true;
+        tx->old_reaped = false;
+        tx->gate_owned = true;
+        tx->temp_active = true;
+        tx->gate_ticket = ticket;
+        tx->pending_handle = handle;
+        tx->pending_handle_gen = hgen;
+        tx->pending_est = est;
+        (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+        (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
+        tx->pending_mark = sl->mark;
+        tx->pending_dfb = sl->dfb_mark;
+        d2_tx_arm(sl, d2_old_reap_timeout_ms(sl));
+        tx->old_stop_requested = true;
+        terminate(sl);
+        return;
+    }
+    firc_admit_plan_t plan;
+    memset(&plan, 0, sizeof plan);
+    firc_err_t pr = firc_admit_plan_restart(s->admit, t->id, 0, est.resident_bytes, &plan);
+    if (pr != FIRC_OK) {
+        firc_admit_refusal_t ref = plan.refusal;
+        d2_fill_refusal_defaults(sl, &ref, NULL, pr);
+        d2_release_ticket_temp_handle(sl, ticket, handle, hgen);
+        d2_surface_refusal(sl, "Desync2 launch refused", &ref);
+        return;
+    }
+    d2_tx_t *tx = &sl->d2tx;
+    memset(tx, 0, sizeof *tx);
+    tx->phase = D2_TX_NEW_PRIMARY;
+    tx->branch = FIRC_ADMIT_BRANCH_FRESH;
+    tx->role = FIRC_ADMIT_ROLE_NEW;
+    tx->old_reaped = true;
+    tx->gate_owned = true;
+    tx->temp_active = true;
+    tx->gate_ticket = ticket;
+    tx->pending_handle = handle;
+    tx->pending_handle_gen = hgen;
+    tx->pending_est = est;
+    (void)snprintf(tx->pending_strategy, sizeof tx->pending_strategy, "%s", t->strategy);
+    (void)snprintf(tx->pending_dev, sizeof tx->pending_dev, "%s", t->device);
+    tx->pending_mark = sl->mark;
+    tx->pending_dfb = sl->dfb_mark;
+    if (!d2_acquire_spawn_primary(sl, ticket, handle, hgen, &est, t->strategy, t->device, sl->mark, sl->dfb_mark,
+                                  FIRC_ADMIT_ROLE_NEW, FIRC_ADMIT_BRANCH_FRESH)) {
+        char kbuf[16];
+        char wbuf[160];
+        (void)snprintf(kbuf, sizeof kbuf, "%s", tx->fail_kind[0] ? tx->fail_kind : "other");
+        (void)snprintf(wbuf, sizeof wbuf, "%s", tx->fail_why[0] ? tx->fail_why : "Desync2 launch failed");
+        d2_after_new_launch_failure_fields(sl, kbuf, wbuf);
+    }
+}
+
+static void d2_resume_gate(slot_t *sl, uint64_t ticket, bool is_rollback)
+{
+    firc_tunsup_t *s = sl->s;
+    if (sl->gone || s->stopped) {
+        firc_admit_result_t rr;
+        (void)firc_admit_gate_release(s->admit, ticket, &rr);
+        if (sl->gone) {
+            (void)d2_try_finish_gone(sl);
+        }
+        return;
+    }
+    if (is_rollback) {
+        d2_tx_t *tx = &sl->d2tx;
+        tx->gate_owned = true;
+        tx->gate_ticket = ticket;
+        d2_rollback_with_gate(sl, ticket);
+        return;
+    }
+    d2_launch_with_gate(sl, ticket);
+}
+
+static void d2_tx_timer_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    slot_t *sl = ud;
+    d2_tx_t *tx = &sl->d2tx;
+    tx->timer = 0;
+    firc_tunsup_t *s = sl->s;
+    switch (tx->phase) {
+    case D2_TX_GATE_WAIT: {
+        uint64_t ticket = tx->gate_ticket;
+        bool is_rb = tx->pending_is_rollback;
+        firc_admit_result_t pres;
+        uint64_t now = (uint64_t)now_ms();
+        firc_err_t pr = firc_admit_gate_poll(s->admit, ticket, now, &pres);
+        if (pr == FIRC_OK && pres.gate_status == FIRC_ADMIT_GATE_ACQUIRED) {
+            tx->gate_waiting = false;
+            tx->gate_ticket = 0;
+            tx->gate_owned = false;
+            tx->pending_is_rollback = false;
+            d2_resume_gate(sl, ticket, is_rb);
+            return;
+        }
+        if (pr == FIRC_OK && pres.gate_status == FIRC_ADMIT_GATE_WAITING) {
+            tx->gate_wait_ms = pres.retry_ms;
+            uint64_t wait = pres.retry_ms;
+            if (wait > 10) {
+                wait = 10;
+            }
+            if (wait == 0) {
+                wait = 1;
+            }
+            d2_tx_arm(sl, wait);
+            return;
+        }
+        firc_admit_refusal_t ref = pres.refusal;
+        d2_fill_refusal_defaults(sl, &ref, &pres, pr);
+        tx->gate_waiting = false;
+        tx->gate_ticket = 0;
+        tx->pending_is_rollback = false;
+        char wbuf[160];
+        char kbuf[16];
+        d2_set_why_from_refusal(wbuf, sizeof wbuf, "Desync2 launch gate refused", &ref);
+        (void)snprintf(kbuf, sizeof kbuf, "%s", d2_kind_for_refusal(ref.kind));
+        if (sl->gone) {
+            d2_tx_clear(sl);
+            if (d2_try_finish_gone(sl)) {
+                return;
+            }
+            return;
+        }
+        if (is_rb) {
+            d2_tx_clear(sl);
+            d2_final_failure(sl, kbuf, wbuf);
+            return;
+        }
+        if (sl->pid > 0) {
+            d2_tx_clear(sl);
+            d2_set_refusal_old(sl, "Desync2 launch gate refused", &ref);
+            return;
+        }
+        d2_tx_clear(sl);
+        d2_final_failure(sl, kbuf, wbuf);
+        return;
+    }
+    case D2_TX_STOP_FIRST_WAIT: {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 old child did not exit; aborting restart");
+        d2_tx_release_unbound_gate(sl);
+        d2_tx_drop_pending_handle(sl);
+        bool old_alive = sl->pid > 0;
+        d2_tx_clear(sl);
+        if (old_alive) {
+            sl->d2_abort_on_reap = true;
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", "Desync2 restart aborted: old child did not exit");
+            firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "%s", sl->st.why);
+        } else {
+            d2_final_failure(sl, "admission", "Desync2 restart aborted: old child did not exit");
+        }
+        return;
+    }
+    case D2_TX_HANDOFF_WAIT_OLD: {
+        firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "Desync2 handoff old child did not exit; aborting");
+        tx->abort_no_rollback = true;
+        tx->phase = D2_TX_FAILED_WAIT_OLD;
+        tx->old_reaped = false;
+        (void)snprintf(tx->fail_kind, sizeof tx->fail_kind, "%s", "other");
+        (void)snprintf(tx->fail_why, sizeof tx->fail_why, "%s", "old child did not exit during handoff");
+        if (sl->d2new.active && sl->d2new.pid > 0) {
+            if (!sl->d2new.terminating) {
+                sl->d2new.timeout = true;
+                sl->d2new.failed = true;
+                if (sl->d2new.bad_kind[0] == 0) {
+                    (void)snprintf(sl->d2new.bad_kind, sizeof sl->d2new.bad_kind, "%s", "other");
+                    (void)snprintf(sl->d2new.bad_why, sizeof sl->d2new.bad_why, "%s",
+                                   "handoff timed out waiting for the old child");
+                }
+                d2new_terminate(&sl->d2new);
+            }
+        }
+        if (sl->pid <= 0 && !(sl->d2new.active && sl->d2new.pid > 0)) {
+            sl->terminating = false;
+            d2_tx_clear(sl);
+            d2_final_failure(sl, "other", "old child did not exit during handoff");
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static void d2_try_launch(slot_t *sl, bool open_router_gate)
+{
+    firc_tunsup_t *s = sl->s;
+    if (s->stopped || sl->gone) {
+        return;
+    }
+    if (sl->d2tx.phase != D2_TX_NONE || sl->d2new.active) {
+        sl->d2_relaunch_pending = true;
+        return;
+    }
+    const firc_tunnel_t *t = &sl->cfg;
+    if (!t->desync || t->strategy_mode != FIRC_STRATEGY_MANUAL) {
+        spawn_past(sl, open_router_gate);
+        return;
+    }
+    firc_tunnel_strategy_t strat;
+    char why[sizeof sl->st.why];
+    memset(&strat, 0, sizeof strat);
+    why[0] = 0;
+    firc_err_t serr_strat = firc_tunnel_strategy_check(t, s->strategies, &strat, why, sizeof why);
+    if (serr_strat != FIRC_OK || strat.engine != FIRC_ENGINE_DESYNC2) {
+        if (serr_strat != FIRC_OK) {
+            const char *text = why[0] != 0 ? why : "invalid strategy";
+            if (sl->pid > 0) {
+                (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+                firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
+            } else {
+                d2_final_failure(sl, "other", text);
+            }
+            return;
+        }
+        if (sl->pid <= 0) {
+            spawn_past(sl, open_router_gate);
+        }
+        return;
+    }
+    if (device_busy(sl)) {
+        sl->deferred = true;
+        firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous holder of the device to exit");
+        sl->st.why[0] = 0;
+        sl->st.n_active = 0;
+        set_status(sl, FIRC_TUN_ST_STARTING);
+        return;
+    }
+    sl->deferred = false;
+    if (!open_router_gate && s->gate != NULL) {
+        uint32_t gen = ++s->gate_seq;
+        sl->gate_gen = gen;
+        if (s->gate(t->id, t->device, firc_tunnel_index(t), gen, s->gate_ud) == FIRC_TUN_GATE_WAIT) {
+            sl->gated = true;
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", "waiting for the router");
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_STARTING);
+            return;
+        }
+    }
+    ungate(sl);
+    bool old_live = d2_own_old_primary_live(sl);
+    if (!old_live) {
+        char addr[20];
+        uint8_t addr6[16];
+        firc_tun_addr(firc_tunnel_index(t), addr, addr6);
+        char holder[16];
+        int held = firc_tun_addr_holder(firc_tunnel_index(t), t->device, holder);
+        char shown[INET6_ADDRSTRLEN];
+        if (held == AF_INET6) {
+            inet_ntop(AF_INET6, addr6, shown, sizeof shown);
+        } else {
+            (void)snprintf(shown, sizeof shown, "%.*s", (int)strcspn(addr, "/"), addr);
+        }
+        if (held > 0) {
+            if (!sl->warned_holder) {
+                sl->warned_holder = true;
+                firc_log_from(FIRC_LOG_ERROR, t->device, "%s is already on %s", shown, holder);
+            }
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+            return;
+        }
+        sl->warned_holder = false;
+        if (held < 0 && !sl->warned_unread) {
+            sl->warned_unread = true;
+            firc_log_from(FIRC_LOG_WARN, t->device, "cannot read the interface addresses, %s not checked", shown);
+        } else if (held == 0) {
+            sl->warned_unread = false;
+        }
+    }
+    uint64_t now = (uint64_t)now_ms();
+    firc_admit_result_t gres;
+    firc_err_t gr = firc_admit_gate_acquire(s->admit, now, s->d2_gate_wait_ms, &gres);
+    if (gr == FIRC_OK && gres.gate_status == FIRC_ADMIT_GATE_ACQUIRED) {
+        d2_launch_with_gate(sl, gres.gate_ticket);
+        return;
+    }
+    if (gr == FIRC_OK && gres.gate_status == FIRC_ADMIT_GATE_WAITING) {
+        d2_tx_t *tx = &sl->d2tx;
+        memset(tx, 0, sizeof *tx);
+        tx->phase = D2_TX_GATE_WAIT;
+        tx->gate_waiting = true;
+        tx->gate_ticket = gres.gate_ticket;
+        tx->gate_wait_ms = gres.retry_ms;
+        tx->gate_deadline_ms = now + (uint64_t)gres.retry_ms;
+        tx->pending_is_rollback = false;
+        tx->old_uid = sl->d2_uid;
+        tx->old_gen = sl->d2_gen;
+        tx->old_pid = sl->pid;
+        d2_tx_arm(sl, 10);
+        if (!old_live) {
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", "waiting for the Desync2 launch gate");
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_STARTING);
+        }
+        return;
+    }
+    firc_admit_refusal_t ref = gres.refusal;
+    d2_fill_refusal_defaults(sl, &ref, &gres, gr);
+    d2_surface_refusal(sl, "Desync2 launch refused", &ref);
+}
+
 static slot_t *find_slot(const firc_tunsup_t *s, const char *id)
 {
     for (size_t i = 0; i < s->n; i++) {
@@ -1643,6 +4292,7 @@ static slot_t *slot_new(firc_tunsup_t *s, const firc_tunnel_t *t, uint32_t mark,
     sl->in_fd = -1;
     sl->out_fd = -1;
     sl->err_fd = -1;
+    d2new_init(&sl->d2new, sl);
     sl->next_backoff_s = BACKOFF_BASE_S;
     snprintf(sl->st.id, sizeof sl->st.id, "%s", t->id);
     snprintf(sl->st.device, sizeof sl->st.device, "%s", t->device);
@@ -1697,19 +4347,98 @@ static size_t *start_order(const firc_tunnels_t *want)
     return order;
 }
 
-static void retire(firc_tunsup_t *s, slot_t *sl)
+static void d2_abort_txn_bookkeeping(slot_t *sl)
 {
-    if (sl->pid > 0) {
-        sl->gone = true;
-        drop_timer(s, &sl->restart_timer);
-        terminate(sl);
+    d2_tx_t *tx = &sl->d2tx;
+    if (tx->phase == D2_TX_NONE) {
         return;
     }
+    d2_tx_cancel_waiter(sl);
+    d2_tx_release_unbound_gate(sl);
+    d2_tx_drop_pending_handle(sl);
+    drop_timer(sl->s, &tx->timer);
+    memset(tx, 0, sizeof *tx);
+}
+
+static void d2_trigger_relaunch(slot_t *sl)
+{
+    if (!sl->d2_relaunch_pending) {
+        return;
+    }
+    if (sl->gone || sl->s->stopped || sl->d2tx.phase != D2_TX_NONE || sl->d2new.active) {
+        return;
+    }
+    sl->d2_relaunch_pending = false;
+    if (!sl->cfg.enable) {
+        if (sl->pid <= 0) {
+            d2_forget_tunnel(sl);
+            sl->ready = false;
+            set_status(sl, FIRC_TUN_ST_OFF);
+        }
+        return;
+    }
+    spawn(sl);
+}
+
+static bool d2_cfg_candidate(const firc_tunnel_t *t, const firc_snapshot_t *snap)
+{
+    if (t == NULL || !t->desync || t->strategy_mode != FIRC_STRATEGY_MANUAL) {
+        return false;
+    }
+    firc_tunnel_strategy_t strat;
+    char why[64];
+    memset(&strat, 0, sizeof strat);
+    why[0] = 0;
+    if (firc_tunnel_strategy_check(t, snap, &strat, why, sizeof why) == FIRC_OK) {
+        return strat.engine == FIRC_ENGINE_DESYNC2;
+    }
+    return strncmp(t->strategy, FIRC_STRATEGY_ID_PREFIX_D2, 3) == 0;
+}
+
+static bool d2_slot_path(slot_t *sl)
+{
+    if (sl->run_d2 || sl->d2_uid != 0 || sl->d2tx.phase != D2_TX_NONE || sl->d2new.active) {
+        return true;
+    }
+    return d2_cfg_candidate(&sl->cfg, sl->s->strategies);
+}
+
+static void retire(firc_tunsup_t *s, slot_t *sl)
+{
+    d2_tx_t *tx = &sl->d2tx;
+    if (sl->pid > 0 || tx->phase != D2_TX_NONE || (sl->d2new.active && sl->d2new.pid > 0)) {
+        sl->gone = true;
+        drop_timer(s, &sl->restart_timer);
+        d2_abort_txn_bookkeeping(sl);
+        if (sl->pid > 0) {
+            terminate(sl);
+        }
+        if (sl->d2new.active && sl->d2new.pid > 0) {
+            if (!sl->d2new.terminating) {
+                d2new_terminate(&sl->d2new);
+            }
+        }
+        if (sl->pid <= 0 && !(sl->d2new.active && sl->d2new.pid > 0)) {
+            if (sl->d2new.active) {
+                d2new_clear(&sl->d2new);
+            }
+            d2_forget_tunnel(sl);
+            slot_remove(s, sl);
+        }
+        return;
+    }
+    if (tx->phase != D2_TX_NONE) {
+        d2_abort_txn_bookkeeping(sl);
+    }
+    d2new_clear(&sl->d2new);
+    d2_forget_tunnel(sl);
     slot_remove(s, sl);
 }
 
 static void reconfigure(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint32_t dfb_mark)
 {
+    firc_tunsup_t *s = sl->s;
+    bool had_old_d2 = sl->run_d2 || sl->d2_uid != 0 || sl->d2tx.phase != D2_TX_NONE || sl->d2new.active;
     if (copy_cfg(&sl->cfg, t) != FIRC_OK) {
         firc_log_from(FIRC_LOG_WARN, t->device, "out of memory, left as it was");
         return;
@@ -1722,12 +4451,72 @@ static void reconfigure(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint3
     sl->rejected = false;
     ungate(sl);
     sl->nudging = false;
-    drop_timer(sl->s, &sl->restart_timer);
+    drop_timer(s, &sl->restart_timer);
+    bool want_d2 = d2_cfg_candidate(t, s->strategies);
+    if (had_old_d2 || want_d2) {
+        if (sl->d2tx.phase != D2_TX_NONE || (sl->d2new.active && sl->d2new.pid > 0)) {
+            d2_abort_txn_bookkeeping(sl);
+            if (sl->d2new.active && sl->d2new.pid > 0) {
+                d2new_terminate(&sl->d2new);
+            }
+        }
+        if (!t->enable) {
+            sl->d2_relaunch_pending = false;
+            if (sl->pid > 0) {
+                if (!sl->terminating) {
+                    terminate(sl);
+                }
+                return;
+            }
+            if (sl->d2new.active && sl->d2new.pid > 0) {
+                return;
+            }
+            d2_forget_tunnel(sl);
+            sl->ready = false;
+            sl->st.n_active = 0;
+            set_status(sl, FIRC_TUN_ST_OFF);
+            return;
+        }
+        if (sl->pid > 0) {
+            if (want_d2) {
+                if (sl->d2new.active && sl->d2new.pid > 0) {
+                    sl->d2_relaunch_pending = true;
+                    return;
+                }
+                if (!sl->terminating) {
+                    d2_try_launch(sl, false);
+                }
+                return;
+            }
+            /* Desired config moved to D1 while an old child is alive: stop old first. */
+            sl->d2_relaunch_pending = false;
+            if (!sl->terminating) {
+                terminate(sl);
+            }
+            return;
+        }
+        if (sl->d2new.active && sl->d2new.pid > 0) {
+            sl->d2_relaunch_pending = true;
+            return;
+        }
+        if (want_d2) {
+            spawn(sl);
+        } else {
+            if (sl->d2_lg_valid) {
+                d2_forget_tunnel(sl);
+            }
+            spawn(sl);
+        }
+        return;
+    }
     if (sl->pid > 0) {
         terminate(sl);
     } else if (t->enable) {
         spawn(sl);
     } else {
+        if (sl->d2_lg_valid) {
+            d2_forget_tunnel(sl);
+        }
         set_status(sl, FIRC_TUN_ST_OFF);
     }
 }
@@ -1739,6 +4528,24 @@ static void restart_child(slot_t *sl)
     sl->start_seq = ++s->seq;
     sl->next_backoff_s = BACKOFF_BASE_S;
     drop_timer(s, &sl->restart_timer);
+    if (d2_slot_path(sl)) {
+        if (sl->pid > 0 && !sl->terminating) {
+            d2_try_launch(sl, false);
+            return;
+        }
+        if (sl->pid > 0) {
+            terminate(sl);
+            return;
+        }
+        if (sl->d2tx.phase != D2_TX_NONE || sl->d2new.active) {
+            sl->d2_relaunch_pending = true;
+            return;
+        }
+        if (!sl->deferred) {
+            spawn(sl);
+        }
+        return;
+    }
     if (sl->pid > 0) {
         terminate(sl);
     } else if (!sl->deferred) {
@@ -1748,6 +4555,17 @@ static void restart_child(slot_t *sl)
 
 static void update_nodes(slot_t *sl, const firc_tunnel_t *t, uint32_t mark, uint32_t dfb_mark)
 {
+    if (sl->cfg.desync && sl->cfg.strategy_mode == FIRC_STRATEGY_MANUAL &&
+        (sl->run_d2 || strncmp(sl->cfg.strategy, FIRC_STRATEGY_ID_PREFIX_D2, 3) == 0)) {
+        /* Manual Desync2 never receives node-list or service data. */
+        if (copy_cfg(&sl->cfg, t) != FIRC_OK) {
+            firc_log_from(FIRC_LOG_WARN, t->device, "out of memory, left as it was");
+            return;
+        }
+        sl->mark = mark;
+        sl->dfb_mark = dfb_mark;
+        return;
+    }
     if (sl->pid <= 0 || sl->terminating) {
         if (sl->pid <= 0 && t->enable) {
             sl->start_seq = ++sl->s->seq;
@@ -1894,6 +4712,21 @@ firc_tunsup_t *firc_tunsup_new(firc_loop_t *loop, const char *binary, firc_tun_e
     s->loop_thread = pthread_self();
     s->second_ms = 1000;
     s->svc_interval_s = SVC_INTERVAL_MIN_S;
+    s->d2_gate_wait_ms = 5000;
+    s->d2_launch_timeout_ms = 30000;
+    s->snap_cache = firc_tunsnap_cache_new();
+    if (s->snap_cache == NULL) {
+        free(s->binary);
+        free(s);
+        return NULL;
+    }
+    s->admit = firc_admit_new(s->snap_cache);
+    if (s->admit == NULL) {
+        firc_tunsnap_cache_free(s->snap_cache);
+        free(s->binary);
+        free(s);
+        return NULL;
+    }
     return s;
 }
 
@@ -1922,8 +4755,60 @@ static bool reap_now(slot_t *sl)
     if (r == 0) {
         return false;
     }
-    sl->st.last_exit = r == sl->pid ? exit_code(status) : -1;
+    pid_t pid = sl->pid;
+    uint64_t uid = sl->d2_uid;
+    uint64_t gen = sl->d2_gen;
+    sl->st.last_exit = r == pid ? exit_code(status) : -1;
     sl->pid = 0;
+    if (uid != 0) {
+        d2_confirm_reaped_record(sl, uid, gen, pid);
+        sl->d2_uid = 0;
+        sl->d2_gen = 0;
+        sl->d2_pid = 0;
+        sl->d2_handle_gen = 0;
+    }
+    return true;
+}
+
+static void d2new_release_io_keep_pid(d2_new_t *n)
+{
+    slot_t *sl = n->sl;
+    drop_timer(sl->s, &n->start_timer);
+    drop_timer(sl->s, &n->reap_timer);
+    drop_timer(sl->s, &n->kill_timer);
+    d2new_drop_fd(n, &n->in_fd);
+    d2new_drop_fd(n, &n->out_fd);
+    d2new_drop_fd(n, &n->err_fd);
+    free(n->in_buf);
+    n->in_buf = NULL;
+    n->in_len = 0;
+    n->in_off = 0;
+    memset(&n->out_lines, 0, sizeof n->out_lines);
+    memset(&n->err_lines, 0, sizeof n->err_lines);
+    n->warned_drop_out = false;
+    n->warned_drop_err = false;
+    n->terminating = true;
+}
+
+static bool d2new_reap_now(d2_new_t *n)
+{
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid(n->pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) {
+        return false;
+    }
+    pid_t pid = n->pid;
+    uint64_t uid = n->uid;
+    uint64_t gen = n->gen;
+    bool live = n->record_live;
+    n->pid = 0;
+    n->record_live = false;
+    if (live && uid != 0) {
+        d2_confirm_reaped_record(n->sl, uid, gen, pid);
+    }
     return true;
 }
 
@@ -1934,19 +4819,31 @@ void firc_tunsup_stop(firc_tunsup_t *s, int grace_ms)
     drop_timer(s, &s->owed_timer);
     for (size_t i = 0; i < s->n; i++) {
         slot_t *sl = s->v[i];
+        d2_abort_txn_bookkeeping(sl);
         release_io(sl);
         drop_timer(s, &sl->restart_timer);
         ungate(sl);
+        sl->d2_relaunch_pending = false;
         sl->stop_pid = sl->pid;
         if (sl->pid > 0) {
             kill(sl->pid, SIGTERM);
+        }
+        if (sl->d2new.active) {
+            d2new_release_io_keep_pid(&sl->d2new);
+            if (sl->d2new.pid > 0) {
+                kill(sl->d2new.pid, SIGTERM);
+            }
         }
     }
     int64_t t0 = now_ms();
     for (;;) {
         size_t left = 0;
         for (size_t i = 0; i < s->n; i++) {
-            if (s->v[i]->pid > 0 && !reap_now(s->v[i])) {
+            slot_t *sl = s->v[i];
+            if (sl->pid > 0 && !reap_now(sl)) {
+                left++;
+            }
+            if (sl->d2new.active && sl->d2new.pid > 0 && !d2new_reap_now(&sl->d2new)) {
                 left++;
             }
         }
@@ -1959,20 +4856,62 @@ void firc_tunsup_stop(firc_tunsup_t *s, int grace_ms)
     for (size_t i = 0; i < s->n; i++) {
         slot_t *sl = s->v[i];
         if (sl->pid > 0) {
-            kill(sl->pid, SIGKILL);
+            pid_t pid = sl->pid;
+            uint64_t uid = sl->d2_uid;
+            uint64_t gen = sl->d2_gen;
+            kill(pid, SIGKILL);
             int status = 0;
             pid_t r;
             do {
-                r = waitpid(sl->pid, &status, 0);
+                r = waitpid(pid, &status, 0);
             } while (r < 0 && errno == EINTR);
-            sl->st.last_exit = r == sl->pid ? exit_code(status) : -1;
+            sl->st.last_exit = r == pid ? exit_code(status) : -1;
             sl->pid = 0;
+            if (uid != 0) {
+                d2_confirm_reaped_record(sl, uid, gen, pid);
+                sl->d2_uid = 0;
+                sl->d2_gen = 0;
+                sl->d2_pid = 0;
+                sl->d2_handle_gen = 0;
+            }
+        }
+        if (sl->d2new.active && sl->d2new.pid > 0) {
+            pid_t pid = sl->d2new.pid;
+            uint64_t uid = sl->d2new.uid;
+            uint64_t gen = sl->d2new.gen;
+            bool live = sl->d2new.record_live;
+            kill(pid, SIGKILL);
+            int status = 0;
+            pid_t r;
+            do {
+                r = waitpid(pid, &status, 0);
+            } while (r < 0 && errno == EINTR);
+            sl->d2new.pid = 0;
+            sl->d2new.record_live = false;
+            if (live && uid != 0) {
+                d2_confirm_reaped_record(sl, uid, gen, pid);
+            }
+        }
+        if (sl->d2new.active) {
+            d2new_clear(&sl->d2new);
         }
         let_go(sl);
         sl->owed = false;
         sl->terminating = false;
         sl->deferred = false;
         sl->rejected = false;
+        sl->run_d2 = false;
+        sl->d2_uid = 0;
+        sl->d2_gen = 0;
+        sl->d2_pid = 0;
+        sl->d2_handle_gen = 0;
+        sl->d2_prepared = false;
+        sl->d2_start_sent = false;
+        sl->d2_bad_config = false;
+        sl->d2_timeout = false;
+        sl->d2_fail_recorded = false;
+        sl->d2_abort_on_reap = false;
+        sl->ready = false;
         char dev[sizeof sl->run_dev];
         memcpy(dev, sl->run_dev, sizeof dev);
         sl->run_dev[0] = 0;
@@ -1992,6 +4931,14 @@ void firc_tunsup_stop(firc_tunsup_t *s, int grace_ms)
             i++;
         }
     }
+    if (s->admit != NULL) {
+        firc_admit_result_t rr;
+        if (firc_admit_shutdown(s->admit, &rr) != FIRC_OK) {
+            firc_log_from(FIRC_LOG_WARN, "tunnels", "Desync2 admission shutdown was not clean: %s",
+                          rr.refusal.why[0] != 0 ? rr.refusal.why : "refused");
+        }
+        s->b4_shutdown = true;
+    }
     s->stopped = true;
 }
 
@@ -2005,6 +4952,17 @@ void firc_tunsup_free(firc_tunsup_t *s)
         slot_free(s->v[i]);
     }
     free(s->v);
+    if (s->admit != NULL) {
+        firc_admit_result_t rr;
+        (void)firc_admit_shutdown(s->admit, &rr);
+        firc_admit_free(s->admit);
+        s->admit = NULL;
+    }
+    if (s->snap_cache != NULL) {
+        firc_tunsnap_cache_free(s->snap_cache);
+        s->snap_cache = NULL;
+    }
+    free(s->snap_fallback_dir);
     free(s->binary);
     free(s->check_url);
     free(s);
@@ -2023,6 +4981,15 @@ void firc_tunsup_set_strategies(firc_tunsup_t *s, const firc_snapshot_t *snap)
     }
 }
 
+void firc_tunsup_set_strategy_host(firc_tunsup_t *s, const firc_strategy_snapshot_host_t *host)
+{
+    if (s == NULL) {
+        return;
+    }
+    s->strategy_host = host;
+    s->strategies = host != NULL ? firc_strategy_snapshot_host_snapshot(host) : NULL;
+}
+
 bool firc_tunsup_applied(const firc_tunsup_t *s, const char *id, firc_tun_applied_t *out)
 {
     if (out == NULL) {
@@ -2037,7 +5004,7 @@ bool firc_tunsup_applied(const firc_tunsup_t *s, const char *id, firc_tun_applie
         return false;
     }
     out->known = true;
-    out->has_child = sl->pid > 0;
+    out->has_child = sl->pid > 0 || (sl->d2new.active && sl->d2new.pid > 0);
     out->live = sl->pid > 0 && sl->ready && !sl->terminating && sl->in_fd >= 0;
     out->run_cfg_known = sl->run_cfg_known;
     out->rejected = sl->rejected;
@@ -2059,13 +5026,17 @@ void firc_tunsup_gate_open(firc_tunsup_t *s, const char *id, uint32_t gen)
         return;
     }
     sl->gated = false;
-    spawn_past(sl, true);
+    spawn_at(sl, true);
 }
 
 bool firc_tunsup_holds_device(const firc_tunsup_t *s, const char *device)
 {
     for (size_t i = 0; i < s->n; i++) {
-        if (s->v[i]->pid > 0 && strcmp(s->v[i]->run_dev, device) == 0) {
+        const slot_t *sl = s->v[i];
+        if (sl->pid > 0 && strcmp(sl->run_dev, device) == 0) {
+            return true;
+        }
+        if (sl->d2new.active && sl->d2new.pid > 0 && strcmp(sl->d2new.dev, device) == 0) {
             return true;
         }
     }
@@ -2083,7 +5054,8 @@ void firc_tunsup_set_uplink_ok(firc_tunsup_t *s, const char *id, bool ok)
 bool firc_tunsup_has_child(const firc_tunsup_t *s, const char *id)
 {
     for (size_t i = 0; i < s->n; i++) {
-        if (s->v[i]->pid > 0 && strcmp(s->v[i]->cfg.id, id) == 0) {
+        const slot_t *sl = s->v[i];
+        if ((sl->pid > 0 || (sl->d2new.active && sl->d2new.pid > 0)) && strcmp(sl->cfg.id, id) == 0) {
             return true;
         }
     }
@@ -2097,6 +5069,10 @@ bool firc_tunsup_holds(const firc_tunsup_t *s, const char *id, uint32_t mark)
         if (sl->pid > 0 && sl->run_mark == mark && strcmp(sl->cfg.id, id) == 0) {
             return true;
         }
+        if (sl->d2new.active && sl->d2new.pid > 0 && sl->d2new.mark == mark &&
+            strcmp(sl->cfg.id, id) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -2108,6 +5084,10 @@ bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark
         if (sl->pid > 0 && sl->run_dfb_mark == mark && strcmp(sl->cfg.id, id) == 0) {
             return true;
         }
+        if (sl->d2new.active && sl->d2new.pid > 0 && sl->d2new.dfb_mark == mark &&
+            strcmp(sl->cfg.id, id) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -2115,6 +5095,68 @@ bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms)
 {
     s->second_ms = ms;
+}
+
+void firc_tunsup_set_export_fd_for_test(firc_tunsup_t *s, firc_tun_export_fd_fn fn, void *ud)
+{
+    if (s != NULL) {
+        s->export_fn = fn;
+        s->export_ud = ud;
+    }
+}
+
+void firc_tunsup_set_d2_gate_wait_ms_for_test(firc_tunsup_t *s, uint32_t ms)
+{
+    if (s != NULL) {
+        s->d2_gate_wait_ms = ms > FIRC_ADMIT_GATE_WAIT_MAX_MS ? FIRC_ADMIT_GATE_WAIT_MAX_MS : ms;
+    }
+}
+
+void firc_tunsup_set_d2_launch_timeout_ms_for_test(firc_tunsup_t *s, uint32_t ms)
+{
+    if (s != NULL) {
+        s->d2_launch_timeout_ms = ms;
+    }
+}
+
+void firc_tunsup_set_snapshot_fallback_dir_for_test(firc_tunsup_t *s, const char *dir)
+{
+    if (s == NULL) {
+        return;
+    }
+    char *copy = dir != NULL ? strdup(dir) : NULL;
+    if (dir != NULL && copy == NULL) {
+        return;
+    }
+    free(s->snap_fallback_dir);
+    s->snap_fallback_dir = copy;
+}
+
+void firc_tunsup_b4_ledger_for_test(const firc_tunsup_t *s, firc_admit_ledger_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (s != NULL && s->admit != NULL) {
+        firc_admit_ledger_snapshot(s->admit, out);
+    }
+}
+
+bool firc_tunsup_b4_cache_clean_for_test(const firc_tunsup_t *s)
+{
+    return s == NULL || s->snap_cache == NULL || firc_tunsnap_cache_is_clean(s->snap_cache);
+}
+
+void firc_tunsup_b4_cache_stats_for_test(const firc_tunsup_t *s, firc_tunsnap_cache_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (s != NULL && s->snap_cache != NULL) {
+        firc_tunsnap_cache_stats(s->snap_cache, out);
+    }
 }
 
 firc_err_t firc_tunsup_restart(firc_tunsup_t *s, const char *id)
@@ -2375,6 +5417,12 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
     slot_t *sl = find_slot(s, id);
     if (!live(sl)) {
         return FIRC_ERR_STATE;
+    }
+    if (sl->run_d2 &&
+        (kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_INBOUNDS || kind == FIRC_TUN_CMD_WAKE)) {
+        /* Manual Desync2 has no D1 strategy memory and receives no node/service or
+           inbound data over stdin. */
+        return FIRC_ERR_INVAL;
     }
     char verb_line[sizeof k_epoch_verb + 16];
     if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_FALLBACK) {

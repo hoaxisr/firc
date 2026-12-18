@@ -1290,7 +1290,13 @@ TEST grant_checks_estimate_validation_and_strategy_error_mapping(void) {
     ASSERT_EQ(FIRC_ADMIT_REFUSE_DOC_LIMIT, ref.kind);
     bad = est(1u * MIB, 1u * MIB + 1u);
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_admit_check_grant(&bad, 1u * MIB, &ref));
-    ASSERT_EQ(FIRC_ADMIT_REFUSE_DOC_LIMIT, ref.kind);
+    ASSERT_EQ(FIRC_ADMIT_REFUSE_SET_LIMIT, ref.kind);
+    ASSERT_STR_EQ("d2_set_limit", ref.code);
+    /* PR-1 D2-set accounting counts metadata conservatively twice and may exceed
+       the whole-registry resident estimate for metadata-heavy D2 sets. */
+    bad = est(100u * KIB, 200u * KIB);
+    ASSERT_EQ(FIRC_OK, firc_admit_check_grant(&bad, 100u * KIB, &ref));
+    ASSERT_EQ(FIRC_ADMIT_REFUSE_NONE, ref.kind);
     ASSERT_EQ(FIRC_ERR_INVAL, firc_admit_check_grant(NULL, 0, &ref));
     ASSERT_EQ(FIRC_ERR_INVAL, firc_admit_check_grant(&e, 0, NULL));
 
@@ -1339,7 +1345,8 @@ TEST grant_checks_estimate_validation_and_strategy_error_mapping(void) {
     ASSERT_EQ(FIRC_ADMIT_REFUSE_DOC_LIMIT, r.refusal.kind);
     req = launch_req("t1", FIRC_ADMIT_ROLE_NEW, 1u * MIB, 1u * MIB + 1u, h);
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_admit_launch_acquire(fx.adm, &req, &r));
-    ASSERT_EQ(FIRC_ADMIT_REFUSE_DOC_LIMIT, r.refusal.kind);
+    ASSERT_EQ(FIRC_ADMIT_REFUSE_SET_LIMIT, r.refusal.kind);
+    ASSERT_STR_EQ("d2_set_limit", r.refusal.code);
     req = launch_req("t1", FIRC_ADMIT_ROLE_NEW, 1u * MIB, 0, h);
     req.estimate.serialized_bytes = 2u * MIB + 1u;
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_admit_launch_acquire(fx.adm, &req, &r));

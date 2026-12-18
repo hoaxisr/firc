@@ -804,8 +804,8 @@ TEST handle_from_host_matches_published_static_compat_snapshot(void) {
             ASSERT_EQ(p->d1.protocols, a->d1.protocols);
             ASSERT_EQ(p->d1.slot, a->d1.slot);
         } else {
-            ASSERT(!a->compatible);
-            ASSERT_STR_EQ(FIRC_STRATEGY_D2_UNAVAILABLE_REASON, a->unavailable_reason);
+            ASSERT(a->compatible);
+            ASSERT_STR_EQ("", a->unavailable_reason);
             ASSERT_EQ(p->canonical_len, a->canonical_len);
             ASSERT_EQ(0, memcmp(p->canonical, a->canonical, a->canonical_len));
             d2_checked++;

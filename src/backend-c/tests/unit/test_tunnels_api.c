@@ -171,6 +171,7 @@ static void attach_snapshot_cb(hx_t *h)
     const firc_snapshot_t *snap = strat_test_snap(host);
     h->ctx.strategies = snap;
     firc_tunrun_set_strategies(h->run, snap);
+    firc_tunrun_set_strategy_host(h->run, host);
     g_snap_result = snap;
 }
 
@@ -3361,27 +3362,30 @@ TEST manual_put_validation_errors_are_exact(void)
     ASSERT_EQ(-1, access(g_hx->path, F_OK));
     hx_stop(g_hx);
 
-    /* D2 catalog: rejected normally and even when artifically marked compatible. */
+    /* D2 catalog: valid flow-only D2 is accepted; incompatible D2 snapshot entries are refused. */
     ASSERT(hx_start(NULL, 0) != NULL);
     snap = hx_attach_snapshot(g_hx, STRAT_TEST_D2_DOC);
     ASSERT(snap != NULL);
     const firc_snapshot_entry_t *d2 = strat_test_d2(snap);
     ASSERT(d2 != NULL);
+    ASSERT(d2->valid && d2->compatible);
     ans = NULL;
-    manual_put_body(body, sizeof body, d2->id, NULL);
-    ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
-    ASSERT(same_json(ans, "{\"error\":\"desync2 engine is not available in this build\","
-                          "\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    manual_put_body(body, sizeof body, d2->id, ",\"enable\":false");
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    const cJSON *td2 = tunnel_named(ans, "d");
+    ASSERT(td2 != NULL);
+    ASSERT_STR_EQ("manual", at(td2, "strategyMode")->valuestring);
+    ASSERT_STR_EQ(d2->id, at(td2, "strategy")->valuestring);
     cJSON_Delete(ans);
+    ASSERT_EQ(0, unlink(g_hx->path));
     ans = NULL;
     fake = hx_fake_snapshot(g_hx, snap);
     ASSERT(fake != NULL);
     firc_snapshot_entry_t *d2mut = &fake->entries[d2 - snap->entries];
-    d2mut->compatible = true;
-    d2mut->unavailable_reason[0] = '\0';
+    d2mut->compatible = false;
+    snprintf(d2mut->unavailable_reason, sizeof d2mut->unavailable_reason, "%s", "static requirement missing");
     ASSERT_EQ(400, call_api("PUT", "/api/v1/tunnels", body, &ans));
-    ASSERT(same_json(ans, "{\"error\":\"desync2 engine is not available in this build\","
-                          "\"field\":\"strategy\",\"tunnel\":\"d\"}"));
+    ASSERT(same_json(ans, "{\"error\":\"static requirement missing\",\"field\":\"strategy\",\"tunnel\":\"d\"}"));
     cJSON_Delete(ans);
     ASSERT_EQ(-1, access(g_hx->path, F_OK));
     slurp(g_hx->starts, starts, sizeof starts);
@@ -3467,8 +3471,8 @@ TEST manual_desync_strategy_info_is_static_for_d2(void)
     ASSERT_STR_EQ(id, at(info, "id")->valuestring);
     ASSERT_STR_EQ("desync2", at(info, "engine")->valuestring);
     ASSERT(cJSON_IsTrue(at(info, "valid")));
-    ASSERT(cJSON_IsFalse(at(info, "compatible")));
-    ASSERT_STR_EQ("desync2 engine is not available in this build", at(info, "unavailableReason")->valuestring);
+    ASSERT(cJSON_IsTrue(at(info, "compatible")));
+    ASSERT_STR_EQ("", at(info, "unavailableReason")->valuestring);
     cJSON_Delete(ans);
     PASS();
 }

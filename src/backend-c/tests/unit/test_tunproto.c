@@ -964,11 +964,42 @@ TEST tunproto_svc_url_past_its_buffer_is_bad(void)
     PASS();
 }
 
+TEST tunproto_parses_d2_prepared_and_bad_config(void)
+{
+    firc_tev_t e = parse("{\"type\":\"d2_prepared\"}");
+    ASSERT_EQ(FIRC_TEV_D2_PREPARED, e.kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"d2_prepared\"} x").kind);
+
+    static const char *kinds[] = {"doc_limit", "set_limit", "admission", "busy", "other"};
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        char line[160];
+        snprintf(line, sizeof line, "{\"type\":\"bad_config\",\"kind\":\"%s\",\"why\":\"some reason\"}", kinds[i]);
+        e = parse(line);
+        ASSERT_EQ(FIRC_TEV_BAD_CONFIG, e.kind);
+        ASSERT_STR_EQ(kinds[i], e.bad_kind);
+        ASSERT_STR_EQ("some reason", e.why);
+    }
+    e = parse("{\"type\":\"bad_config\",\"kind\":\"doc_limit\"}");
+    ASSERT_EQ(FIRC_TEV_BAD_CONFIG, e.kind);
+    ASSERT_STR_EQ("doc_limit", e.bad_kind);
+    ASSERT_STR_EQ("", e.why);
+    e = parse("{\"type\":\"bad_config\",\"kind\":\"set_limit\",\"why\":\"\"}");
+    ASSERT_EQ(FIRC_TEV_BAD_CONFIG, e.kind);
+    ASSERT_STR_EQ("", e.why);
+
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bad_config\",\"kind\":\"unknown\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bad_config\",\"kind\":7,\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bad_config\",\"why\":\"x\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bad_config\",\"kind\":\"other\",\"why\":7}").kind);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(tunproto_parses_d2_prepared_and_bad_config);
     RUN_TEST(two_lines_one_call);
     RUN_TEST(line_split_across_reads);
     RUN_TEST(oversize_line_dropped_not_split);
