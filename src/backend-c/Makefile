@@ -164,6 +164,8 @@ API_SRCS := \
 TUNNELS_SRCS := \
     src/tunnels/tconfig.c \
     src/tunnels/inbound_check.c \
+    src/tunnels/tunadmit.c \
+    src/tunnels/tunsnap.c \
     src/tunnels/tunproto.c \
     src/tunnels/ktcp.c \
     src/tunnels/tunaddr.c \

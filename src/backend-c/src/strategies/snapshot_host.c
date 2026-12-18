@@ -18,6 +18,8 @@
 
 struct firc_strategy_snapshot_host {
     firc_snapshot_t snapshot;
+    uint8_t *serialized;
+    size_t serialized_len;
 };
 
 typedef struct d2_name_list {
@@ -270,13 +272,17 @@ static d2_file_status_t read_d2_file(const char *path, char **out_body, size_t *
 
 /*
  * One-time catalog -> P1 snapshot conversion.  Always releases `cat` before
- * decoding so the staging catalog and decoded snapshot are never live together;
- * the serialized buffer is freed immediately after decode.
+ * decoding so the staging catalog and decoded snapshot are never live together.
+ * On success the exact encode buffer is returned to the caller (retained by
+ * the host, never re-encoded); on failure it is freed and *out_bytes is NULL.
  */
 static firc_err_t snapshot_from_catalog(firc_strategy_catalog_t *cat, firc_snapshot_t *out,
+                                        uint8_t **out_bytes, size_t *out_len,
                                         firc_strategy_error_t *err) {
     uint8_t *bytes = NULL;
     size_t len = 0;
+    *out_bytes = NULL;
+    *out_len = 0;
     firc_err_t r = firc_strategy_snapshot_encode(cat, &bytes, &len, err);
     firc_strategy_catalog_free(cat);
     if (r != FIRC_OK) {
@@ -284,8 +290,13 @@ static firc_err_t snapshot_from_catalog(firc_strategy_catalog_t *cat, firc_snaps
         return r;
     }
     r = firc_strategy_snapshot_decode(bytes, len, out, err);
-    free(bytes);
-    return r;
+    if (r != FIRC_OK) {
+        free(bytes);
+        return r;
+    }
+    *out_bytes = bytes;
+    *out_len = len;
+    return FIRC_OK;
 }
 
 firc_strategy_snapshot_host_t *firc_strategy_snapshot_host_load(const char *dir) {
@@ -355,12 +366,20 @@ firc_strategy_snapshot_host_t *firc_strategy_snapshot_host_load(const char *dir)
 
     firc_snapshot_t snap;
     memset(&snap, 0, sizeof snap);
+    uint8_t *snap_bytes = NULL;
+    size_t snap_len = 0;
     for (;;) {
         firc_strategy_error_t serr;
         firc_strategy_error_clear(&serr);
-        firc_err_t r = snapshot_from_catalog(cat, &snap, &serr);
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        firc_err_t r = snapshot_from_catalog(cat, &snap, &bytes, &len, &serr);
         cat = NULL;
-        if (r == FIRC_OK) { break; }
+        if (r == FIRC_OK) {
+            snap_bytes = bytes;
+            snap_len = len;
+            break;
+        }
         if (r == FIRC_ERR_NOMEM) {
             FIRC_ERROR("strategies: snapshot build failed: %s: %s: %s", kind_label(serr.kind),
                        serr.field[0] != '\0' ? serr.field : "-",
@@ -382,9 +401,12 @@ firc_strategy_snapshot_host_t *firc_strategy_snapshot_host_load(const char *dir)
     firc_strategy_snapshot_host_t *host = calloc(1, sizeof *host);
     if (host == NULL) {
         firc_snapshot_free(&snap);
+        free(snap_bytes);
         return NULL;
     }
     host->snapshot = snap;
+    host->serialized = snap_bytes;
+    host->serialized_len = snap_len;
     size_t d1_count = 0;
     size_t d2_count = 0;
     for (size_t i = 0; i < host->snapshot.count; i++) {
@@ -404,12 +426,23 @@ oom:
 
 void firc_strategy_snapshot_host_free(firc_strategy_snapshot_host_t *host) {
     if (host == NULL) { return; }
+    free(host->serialized);
+    host->serialized = NULL;
+    host->serialized_len = 0;
     firc_snapshot_free(&host->snapshot);
     free(host);
 }
 
 const firc_snapshot_t *firc_strategy_snapshot_host_snapshot(const firc_strategy_snapshot_host_t *host) {
     return host != NULL ? &host->snapshot : NULL;
+}
+
+bool firc_strategy_snapshot_host_bytes(const firc_strategy_snapshot_host_t *host,
+                                       const uint8_t **out_bytes, size_t *out_len) {
+    if (host == NULL || host->serialized == NULL || host->serialized_len == 0) { return false; }
+    if (out_bytes != NULL) { *out_bytes = host->serialized; }
+    if (out_len != NULL) { *out_len = host->serialized_len; }
+    return true;
 }
 
 size_t firc_strategy_snapshot_host_count(const firc_strategy_snapshot_host_t *host) {
