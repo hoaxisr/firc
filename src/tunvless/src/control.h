@@ -9,6 +9,22 @@ struct ctln_ack { size_t lines, count, refused; int next; };
 
 void ctl_init(int enabled);
 void ctl_close_inherited_fds(void);
+/* Same cleanup, but never closes keep_fd (the inherited D2 snapshot FD). */
+void ctl_close_inherited_fds_except(int keep_fd);
+
+/*
+ * Manual Desync2 supervisor events (no cJSON): exact single-line JSON on
+ * stdout when control output is enabled.
+ */
+enum ctl_d2_bad_kind {
+    CTL_D2_BAD_DOC_LIMIT = 0,
+    CTL_D2_BAD_SET_LIMIT,
+    CTL_D2_BAD_ADMISSION,
+    CTL_D2_BAD_BUSY,
+    CTL_D2_BAD_OTHER
+};
+void ctl_emit_d2_prepared(void);
+void ctl_emit_bad_config(enum ctl_d2_bad_kind kind, const char *why);
 void ctl_emit_ready(const char *dev, int tcp_port);
 void ctl_emit_map(int count);
 void ctl_emit_close(int count);

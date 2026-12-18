@@ -13,7 +13,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void ctl_init(int enabled) { g_on = enabled; }
 
-void ctl_close_inherited_fds(void) {
+static void close_inherited_fds_impl(int keep_fd) {
     enum { BATCH = 256 };
     for (;;) {
         DIR *d = opendir("/proc/self/fd");
@@ -25,7 +25,7 @@ void ctl_close_inherited_fds(void) {
         while (n < BATCH && (e = readdir(d)) != NULL) {
             if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
             int fd = atoi(e->d_name);
-            if (fd > 2 && fd != self) fds[n++] = fd;
+            if (fd > 2 && fd != self && fd != keep_fd) fds[n++] = fd;
         }
         closedir(d);
         for (size_t i = 0; i < n; i++) close(fds[i]);
@@ -33,8 +33,14 @@ void ctl_close_inherited_fds(void) {
     }
     long max = sysconf(_SC_OPEN_MAX);
     if (max < 0 || max > 65536) max = 65536;
-    for (int fd = 3; fd < max; fd++) close(fd);
+    for (int fd = 3; fd < max; fd++) {
+        if (fd != keep_fd) close(fd);
+    }
 }
+
+void ctl_close_inherited_fds(void) { close_inherited_fds_impl(-1); }
+
+void ctl_close_inherited_fds_except(int keep_fd) { close_inherited_fds_impl(keep_fd); }
 
 size_t ctl_json_str(char *out, size_t cap, const char *s) {
     size_t o = 0;
@@ -92,6 +98,27 @@ static void emit1(const char *type, const char *key, const char *val) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
+void ctl_emit_d2_prepared(void) {
+    static const char l[] = "{\"type\":\"d2_prepared\"}\n";
+    emit(l, sizeof l - 1);
+}
+
+void ctl_emit_bad_config(enum ctl_d2_bad_kind kind, const char *why) {
+    const char *k = "other";
+    switch (kind) {
+    case CTL_D2_BAD_DOC_LIMIT: k = "doc_limit"; break;
+    case CTL_D2_BAD_SET_LIMIT: k = "set_limit"; break;
+    case CTL_D2_BAD_ADMISSION: k = "admission"; break;
+    case CTL_D2_BAD_BUSY: k = "busy"; break;
+    case CTL_D2_BAD_OTHER:
+    default: k = "other"; break;
+    }
+    char w[300], l[512];
+    ctl_json_str_trunc(w, sizeof w, why ? why : "");
+    int n = snprintf(l, sizeof l, "{\"type\":\"bad_config\",\"kind\":\"%s\",\"why\":%s}\n", k, w);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
 void ctl_emit_ready(const char *dev, int tcp_port) {
     char v[300], l[1024];
     ctl_json_str_trunc(v, sizeof v, dev);
@@ -134,29 +161,59 @@ void ctl_emit_node_down(const char *node, int index, const char *why) {
 }
 
 void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
-    char a[300], b[300], w[310] = "", c[100], k[140] = "", l[1024];
-    ctl_json_str_trunc(a, sizeof a, node);
+    char l[1024];
+    int n = snprintf(l, sizeof l, "{\"type\":\"check\",\"node\":");
+    if (n <= 0 || (size_t)n >= sizeof l) return;
+    size_t o = (size_t)n;
+    char tmp[300];
+    size_t k = ctl_json_str_trunc(tmp, sizeof tmp, node);
+    if (k == 0 || o + k + 1u > sizeof l) return;
+    memcpy(l + o, tmp, k);
+    o += k;
+    n = snprintf(l + o, sizeof l - o, ",\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,\"first_byte_ms\":%d",
+                 index, ok ? "true" : "false", hs, ttfb);
+    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    o += (size_t)n;
     if (!ok || (why && why[0])) {
-        ctl_json_str_trunc(b, sizeof b, why ? why : "");
-        snprintf(w, sizeof w, ",\"why\":%s", b);
+        k = ctl_json_str_trunc(tmp, sizeof tmp, why ? why : "");
+        if (k == 0 || o + 7u + k + 1u > sizeof l) return;
+        memcpy(l + o, ",\"why\":", 7u);
+        o += 7u;
+        memcpy(l + o, tmp, k);
+        o += k;
     }
     if (!ok) {
-        int o = snprintf(k, sizeof k, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
-        if (ck && ck->arg[0] && ctl_json_str_trunc(c, sizeof c, ck->arg))
-            snprintf(k + o, sizeof k - (size_t)o, ",\"arg\":%s", c);
+        n = snprintf(l + o, sizeof l - o, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
+        if (n <= 0 || (size_t)n >= sizeof l - o) return;
+        o += (size_t)n;
+        if (ck && ck->arg[0]) {
+            k = ctl_json_str_trunc(tmp, 100u, ck->arg);
+            if (k == 0 || o + 7u + k + 1u > sizeof l) return;
+            memcpy(l + o, ",\"arg\":", 7u);
+            o += 7u;
+            memcpy(l + o, tmp, k);
+            o += k;
+        }
     }
-    int n = snprintf(l, sizeof l,
-                     "{\"type\":\"check\",\"node\":%s,\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,"
-                     "\"first_byte_ms\":%d%s%s}\n",
-                     a, index, ok ? "true" : "false", hs, ttfb, w, k);
-    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+    if (o + 2u + 1u > sizeof l) return;
+    memcpy(l + o, "}\n", 2u);
+    o += 2u;
+    emit(l, o);
 }
 
 void ctl_emit_svc(const char *url, int ok) {
-    char a[1600], l[1700];
-    if (!ctl_json_str(a, sizeof a, url)) return;
-    int n = snprintf(l, sizeof l, "{\"type\":\"svc\",\"url\":%s,\"ok\":%s}\n", a, ok ? "true" : "false");
-    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+    char l[1700];
+    int pre = snprintf(l, sizeof l, "{\"type\":\"svc\",\"url\":");
+    if (pre <= 0 || (size_t)pre >= sizeof l) return;
+    const char *sfx = ok ? ",\"ok\":true}\n" : ",\"ok\":false}\n";
+    size_t sl = strlen(sfx);
+    size_t cap = sizeof l - (size_t)pre - sl;
+    if (cap > 1600u) cap = 1600u;
+    if (cap <= 2u) return;
+    size_t k = ctl_json_str(l + (size_t)pre, cap, url);
+    if (k == 0 || (size_t)pre + k + sl >= sizeof l) return;
+    memcpy(l + (size_t)pre + k, sfx, sl);
+    emit(l, (size_t)pre + k + sl);
 }
 
 void ctl_emit_active(const char *const *names, const int *index, const int *v6, size_t cnt) {

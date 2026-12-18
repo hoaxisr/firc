@@ -57,6 +57,8 @@ DESYNC2_POOL_SRC := src/desync2/d2pool.c
 DESYNC2_FLIGHT_SRC := src/desync2/d2flight.c
 DESYNC2_ENGINE_SRC := src/desync2/d2engine.c
 DESYNC2_CORE_SRC := $(DESYNC2_POOL_SRC) $(DESYNC2_FLIGHT_SRC) $(DESYNC2_ENGINE_SRC)
+DESYNC2_D2BOOT_SRC := src/desync2/d2boot.c
+DESYNC2_DIAL_SRC := src/desync2/d2dial.c
 PR1_JSONFREE_SRC := \
     ../backend-c/src/strategy/strategy_error.c \
     ../backend-c/src/strategy/requirements.c \
@@ -77,7 +79,7 @@ D2_D1_DESC_SRC := $(O)/gen/d1_descriptors.c
 D2_D1_GEN_CFLAGS := -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 \
     -Wundef -Wstrict-prototypes -Wmissing-prototypes -I../backend-c/include \
     -I../backend-c/src/strategy -Isrc/desync
-SRC           := src/main.c src/ctlnodes.c src/ctlinb.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(REGDOMAIN_SRC)
+SRC           := src/main.c src/ctlnodes.c src/ctlinb.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(DESYNC2_D2BOOT_SRC) $(DESYNC2_DIAL_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(REGDOMAIN_SRC)
 HDR           := $(wildcard src/*/*.h src/proto/*/*.h)
 
 WOLFSSL_LIB   := $(O)/wolfssl/libwolfssl.a
@@ -89,7 +91,7 @@ CERTZIP_LIBS  := $(ZLIB_LIB) $(BROTLI_LIB) $(ZSTD_LIB)
 NGTCP2_LIB    := $(O)/ngtcp2/libngtcp2.a
 CERTZIP_FLAGS  = $(foreach l,$(CERTZIP_LIBS),$(shell cat $(l).cflags 2>/dev/null))
 
-.PHONY: all fetch test unit-test crypto-test e2e interop speed install clean distclean
+.PHONY: all fetch test unit-test crypto-test e2e desync2-boot-test interop speed install clean distclean
 
 all: $(O)/tunvless
 
@@ -223,7 +225,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -421,6 +423,14 @@ $(T)/d2_flightmatch: tests/d2_flightmatch.c tests/d2_testir.h $(DESYNC2_FLIGHT_S
 $(T)/d2_enginematch: tests/d2_enginematch.c tests/d2_testir.h $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_enginematch.c $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC)
+
+$(T)/d2_bootmatch: tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_bootmatch.c $(DESYNC2_D2BOOT_SRC) $(DESYNC2_POOL_SRC) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) src/control.c src/lib/ckcode.c -lpthread
+
+$(T)/d2_dialmatch: tests/d2_dialmatch.c tests/d2_testir.h $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_dialmatch.c $(DESYNC2_DIAL_SRC) $(DESYNC2_BOOT_SRC) $(DESYNC2_CORE_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) -lpthread
 
 $(T)/dsydsmmatch: tests/dsydsmmatch.c src/desync/dsydsm.c src/desync/dsydsm.h tests/unit.h
 	@mkdir -p $(T)
@@ -670,6 +680,9 @@ interop: $(T)/vencprobe $(T)/xudpprobe $(T)/h2tap $(T)/hy2probe $(T)/ttlinkmatch
 
 speed: $(T)/hy2probe $(O)/tunvless
 	TUNVLESS=$(O)/tunvless HY2PROBE=$(T)/hy2probe sh tests/hy2-speed.sh
+
+desync2-boot-test: $(O)/tunvless
+	TUNVLESS=$(O)/tunvless sh tests/desync2-boot.sh
 
 e2e: $(O)/tunvless $(T)/dsyplay $(T)/dsymempre
 	TUNVLESS=$(O)/tunvless sh tests/run-tunnel.sh

@@ -46,6 +46,8 @@
 #include "ctlmap.h"
 #include "tstack.h"
 #include "dsydial.h"
+#include "desync2/d2boot.h"
+#include "desync2/d2dial.h"
 
 #ifndef TUNVLESS_VERSION
 #define TUNVLESS_VERSION "dev"
@@ -73,6 +75,12 @@ static struct {
     const char *desync_mem;
     int desync_pin_set;
     struct dsy_pin desync_pin;
+    const char *desync2_id;
+    int desync2_snapshot_fd;
+    int desync2_snapshot_fd_set;
+    int desync2_reserve_set;
+    size_t desync2_reserve;
+    int desync2_await_start;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -141,6 +149,15 @@ static void usage(FILE *f) {
 "                         with --desync, one fixed built-in strategy/no-op:\n"
 "                         tcp:0..45 or quic:0..24; no memory, no learning;\n"
 "                         0 = explicit no-op\n"
+"      --desync2-id ID    with --desync, one manual Desync2 strategy\n"
+"                         (d2: + 64 lowercase hex) from the inherited snapshot\n"
+"      --desync2-snapshot-fd N\n"
+"                         with --desync2-id, inherited snapshot FD (internal)\n"
+"      --desync2-reserve N\n"
+"                         optional granted registry reservation bytes (internal)\n"
+"      --desync2-await-start\n"
+"                         with --desync2-id --control, emit d2_prepared and wait\n"
+"                         for d2start on stdin before TUN setup (internal)\n"
 "      --desync-fallback-mark N\n"
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
@@ -235,7 +252,8 @@ static void raise_nofile(void) {
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
-       OPT_DESYNC_PIN, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
+       OPT_DESYNC_PIN, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL,
+       OPT_DESYNC2_ID, OPT_DESYNC2_SNAPSHOT_FD, OPT_DESYNC2_RESERVE, OPT_DESYNC2_AWAIT_START };
 
 static int parse_desync_pin(const char *s, struct dsy_pin *out) {
     const char *p;
@@ -293,6 +311,10 @@ static int parse_args(int argc, char **argv) {
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
         { "desync-pin", required_argument, NULL, OPT_DESYNC_PIN },
+        { "desync2-id", required_argument, NULL, OPT_DESYNC2_ID },
+        { "desync2-snapshot-fd", required_argument, NULL, OPT_DESYNC2_SNAPSHOT_FD },
+        { "desync2-reserve", required_argument, NULL, OPT_DESYNC2_RESERVE },
+        { "desync2-await-start", no_argument, NULL, OPT_DESYNC2_AWAIT_START },
         { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "version",  no_argument,       NULL, 'V' },
@@ -367,6 +389,42 @@ static int parse_args(int argc, char **argv) {
             }
             g.desync_pin_set = 1;
             break;
+        case OPT_DESYNC2_ID:
+            if (g.desync2_id != NULL) {
+                fprintf(stderr, LOG_E "duplicate --desync2-id\n");
+                return 2;
+            }
+            if (!d2_boot_id_syntax(optarg)) {
+                fprintf(stderr, LOG_E "--desync2-id must be d2: followed by 64 lowercase hex digits\n");
+                return 2;
+            }
+            g.desync2_id = optarg;
+            break;
+        case OPT_DESYNC2_SNAPSHOT_FD:
+            if (g.desync2_snapshot_fd_set) {
+                fprintf(stderr, LOG_E "duplicate --desync2-snapshot-fd\n");
+                return 2;
+            }
+            if (!d2_boot_parse_snapshot_fd(optarg, &g.desync2_snapshot_fd)) {
+                fprintf(stderr, LOG_E "--desync2-snapshot-fd must be a decimal fd > 2\n");
+                return 2;
+            }
+            g.desync2_snapshot_fd_set = 1;
+            break;
+        case OPT_DESYNC2_RESERVE:
+            if (g.desync2_reserve_set) {
+                fprintf(stderr, LOG_E "duplicate --desync2-reserve\n");
+                return 2;
+            }
+            if (!d2_boot_parse_reserve(optarg, &g.desync2_reserve)) {
+                fprintf(stderr, LOG_E "bad option value: %s\n", optarg);
+                return 2;
+            }
+            g.desync2_reserve_set = 1;
+            break;
+        case OPT_DESYNC2_AWAIT_START:
+            g.desync2_await_start = 1;
+            break;
         case OPT_DESYNC_FALLBACK_MARK:
             if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
             g.fallback_mark_set = 1;
@@ -405,6 +463,41 @@ static int parse_args(int argc, char **argv) {
     }
     if (g.fallback_mark_set && !g.fallback_mark) {
         fprintf(stderr, LOG_E "--desync-fallback-mark must not be 0\n");
+        return 2;
+    }
+    if (g.desync2_id != NULL) {
+        if (!g.desync) {
+            fprintf(stderr, LOG_E "--desync2-id needs --desync\n");
+            return 2;
+        }
+        if (g.desync_mem) {
+            fprintf(stderr, LOG_E "--desync2-id cannot be used with --desync-mem\n");
+            return 2;
+        }
+        if (g.desync_pin_set) {
+            fprintf(stderr, LOG_E "--desync2-id cannot be used with --desync-pin\n");
+            return 2;
+        }
+        if (!g.desync2_snapshot_fd_set) {
+            fprintf(stderr, LOG_E "--desync2-id needs --desync2-snapshot-fd\n");
+            return 2;
+        }
+    } else {
+        if (g.desync2_snapshot_fd_set) {
+            fprintf(stderr, LOG_E "--desync2-snapshot-fd needs --desync2-id\n");
+            return 2;
+        }
+        if (g.desync2_reserve_set) {
+            fprintf(stderr, LOG_E "--desync2-reserve needs --desync2-id\n");
+            return 2;
+        }
+        if (g.desync2_await_start) {
+            fprintf(stderr, LOG_E "--desync2-await-start needs --desync2-id\n");
+            return 2;
+        }
+    }
+    if (g.desync2_await_start && !g.control) {
+        fprintf(stderr, LOG_E "--desync2-await-start needs --control\n");
         return 2;
     }
     if (g.desync) {
@@ -1044,6 +1137,21 @@ static void ctl_start_map(void) {
     if (err) fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err));
 }
 
+/* Manual D2 map reader: no D1 desync memory/epoch/fallback hooks. */
+static void ctl_start_map_d2(void) {
+    static const struct ctln_hooks h = {
+        .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
+    };
+    int err = ctln_start(&h);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (!err) err = pthread_create(&t, &a, ctl_thread, NULL);
+    pthread_attr_destroy(&a);
+    if (err) fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err));
+}
+
 static void on_ready(void *arg, const char *dev) {
     (void)arg;
     if (g.routes_n && !g.mark && !g.bind_dev) keep_server_out();
@@ -1132,18 +1240,106 @@ static int run_desync(void) {
     return rc;
 }
 
+/* ---- manual Desync2 (flow-only) ------------------------------------------------------- */
+
+static d2_boot_t g_d2_boot;
+static d2dial_ctx_t g_d2_dctx;
+static int g_d2_live;
+
+static void d2_release_all(void) {
+    if (!g_d2_live) return;
+    g_d2_live = 0;
+    d2dial_ctx_destroy(&g_d2_dctx);
+    d2_boot_free(&g_d2_boot);
+}
+
+static void d2_close_snapshot_fd(void) {
+    if (g.desync2_snapshot_fd_set) {
+        close(g.desync2_snapshot_fd);
+        g.desync2_snapshot_fd_set = 0;
+    }
+}
+
+static enum ctl_d2_bad_kind d2_bad_kind(const firc_strategy_error_t *err) {
+    if (err->kind == FIRC_STRATEGY_ERROR_DOC_LIMIT) return CTL_D2_BAD_DOC_LIMIT;
+    if (err->kind == FIRC_STRATEGY_ERROR_SET_LIMIT) return CTL_D2_BAD_SET_LIMIT;
+    return CTL_D2_BAD_OTHER;
+}
+
+static void desync2_ready(void *arg, const char *dev) {
+    (void)arg;
+    ctl_emit_ready(dev, stack_tcp_port());
+    if (g.control) ctl_start_map_d2();
+}
+
+static int run_desync2(void) {
+    int rc;
+    int snap_fd = g.desync2_snapshot_fd;
+    g.desync2_snapshot_fd_set = 0; /* d2_boot_load closes it on every outcome */
+    firc_strategy_error_t err;
+    firc_strategy_error_clear(&err);
+    firc_err_t fr = d2_boot_load(snap_fd, g.desync2_reserve_set != 0, g.desync2_reserve,
+                                 g.desync2_id, &g_d2_boot, &err);
+    if (fr != FIRC_OK) {
+        const char *why = err.why[0] ? err.why
+                                     : (fr == FIRC_ERR_LIMIT ? "Desync2 snapshot limit exceeded"
+                                                             : "Desync2 startup refused");
+        ctl_emit_bad_config(d2_bad_kind(&err), why);
+        fprintf(stderr, LOG_E "desync2: %s\n", why);
+        return 2;
+    }
+    g_d2_live = 1;
+    if (d2dial_ctx_init(&g_d2_dctx, &g_d2_boot.pool, g_d2_boot.view.ir, &d2_io_sys,
+                        tr_sock_prepare, NULL) != 0) {
+        ctl_emit_bad_config(CTL_D2_BAD_OTHER, "cannot initialize Desync2 dialer");
+        fprintf(stderr, LOG_E "desync2: cannot initialize dialer\n");
+        g_d2_live = 0;
+        d2_boot_free(&g_d2_boot);
+        return 2;
+    }
+    if (g.desync2_await_start) {
+        ctl_emit_d2_prepared();
+        if (d2_boot_await_start(STDIN_FILENO) != 0) {
+            ctl_emit_bad_config(CTL_D2_BAD_OTHER,
+                                "Desync2 start handshake aborted or refused before d2start");
+            fprintf(stderr, LOG_E "desync2: start handshake failed\n");
+            d2_release_all();
+            return 2;
+        }
+    }
+    g_stop_hook = d2_release_all;
+    stop_on_signals();
+    fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
+    struct dialer d;
+    memset(&d, 0, sizeof d);
+    d.ops = &desync_dialer2;
+    d.ctx = &g_d2_dctx;
+    d.silence_s = g.silence_s;
+    rc = stack_run(&g.tc, &d, desync2_ready, NULL);
+    kept_remove();
+    d2_release_all();
+    return rc;
+}
+
 int main(int argc, char **argv) {
     /* A write to a socket the server has already closed must be an error, not the end of the
      * process (and of every other connection with it). */
     signal(SIGPIPE, SIG_IGN);
     int rc = parse_args(argc, argv);
-    if (rc) return rc;
+    if (rc) {
+        d2_close_snapshot_fd();
+        return rc;
+    }
     raise_nofile();
     ctl_init(g.control);
     if (g.control) {
-        ctl_close_inherited_fds();
+        if (g.desync2_snapshot_fd_set) ctl_close_inherited_fds_except(g.desync2_snapshot_fd);
+        else ctl_close_inherited_fds();
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() == 1) _exit(1);
+        if (getppid() == 1) {
+            d2_close_snapshot_fd();
+            _exit(1);
+        }
     }
     ctlmap_init(g.tc.tcp_pool_be, g.tc.tcp_pool_len);
     if (ctlinb_init() != 0)
@@ -1161,6 +1357,7 @@ int main(int argc, char **argv) {
     char budgets[200];
     hy2_budget_init("/proc/meminfo", budgets, sizeof budgets);
 
+    if (g.desync2_id) return run_desync2();
     if (g.desync) return run_desync();
     rc = load_nodes();
     if (rc) return rc;
