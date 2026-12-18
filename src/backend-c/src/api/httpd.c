@@ -20,7 +20,9 @@
 #include "firc/listen.h"
 #include "firc/log.h"
 
-#define FIRC_HTTPD_MAX_ROUTES 64
+/* Every API route is registered on both Unix and TCP listeners (65 routes at PR-2);
+ * keep spare slots so a later route cannot silently fall off the fixed table. */
+#define FIRC_HTTPD_MAX_ROUTES 80
 #define FIRC_HTTPD_MAX_REQ_HEADERS 32
 #define FIRC_HTTPD_MAX_RES_HEADERS 8
 #define FIRC_HTTPD_MAX_QUERY 16
@@ -309,7 +311,11 @@ void firc_http_res_after_sent(firc_http_res_t *res, void (*fn)(void *ud), void *
 
 firc_err_t firc_httpd_route(firc_httpd_t *h, const char *method, const char *pattern,
                         firc_http_handler_fn fn, void *ud) {
-    if (h->n_routes >= FIRC_HTTPD_MAX_ROUTES) { return FIRC_ERR_LIMIT; }
+    if (h->n_routes >= FIRC_HTTPD_MAX_ROUTES) {
+        FIRC_ERROR("httpd: route table full (%u entries); %s %s not registered",
+                   (unsigned)FIRC_HTTPD_MAX_ROUTES, method, pattern);
+        return FIRC_ERR_LIMIT;
+    }
     route_t *r = &h->routes[h->n_routes++];
     snprintf(r->method, sizeof(r->method), "%s", method);
     snprintf(r->pattern, sizeof(r->pattern), "%s", pattern);

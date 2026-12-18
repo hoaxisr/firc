@@ -1965,8 +1965,12 @@ int main(int argc, char **argv)
     /* Capture routes on both sockets: a browser cannot reach the Unix socket. */
     firc_capture_register_routes(d.http_unix, &capture_ctx);
     firc_update_register_routes(d.http_unix, &update_ctx);
-    firc_httpd_route(d.http_unix, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx);
-    firc_httpd_route(d.http_unix, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx);
+    if (firc_httpd_route(d.http_unix, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx) != FIRC_OK) {
+        FIRC_ERROR("failed to register route GET /api/v1/auth on the Unix socket");
+    }
+    if (firc_httpd_route(d.http_unix, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx) != FIRC_OK) {
+        FIRC_ERROR("failed to register route POST /api/v1/auth on the Unix socket");
+    }
     err = firc_httpd_listen_unix(d.http_unix, FIRC_SOCK_PATH);
     if (err != FIRC_OK) {
         FIRC_ERROR("failed to listen on Unix socket %s: %s", FIRC_SOCK_PATH, firc_err_str(err));
@@ -1990,8 +1994,12 @@ int main(int argc, char **argv)
         firc_strategies_register_routes(d.http_tcp, d.strategies);
         firc_capture_register_routes(d.http_tcp, &capture_ctx);
         firc_update_register_routes(d.http_tcp, &update_ctx);
-        firc_httpd_route(d.http_tcp, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx);
-        firc_httpd_route(d.http_tcp, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx);
+        if (firc_httpd_route(d.http_tcp, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx) != FIRC_OK) {
+            FIRC_ERROR("failed to register route GET /api/v1/auth on TCP");
+        }
+        if (firc_httpd_route(d.http_tcp, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx) != FIRC_OK) {
+            FIRC_ERROR("failed to register route POST /api/v1/auth on TCP");
+        }
         firc_httpd_set_middleware(d.http_tcp, firc_auth_middleware, &auth_ctx);
         firc_httpd_set_not_found(d.http_tcp, firc_static_handler, &static_ctx);
         uint16_t web_ports[FIRC_WEB_PORTS_MAX];
