@@ -552,6 +552,73 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  desync2_raw_netns:
+    name: Desync2 PR-5 raw netns e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Check whether PR-5 raw integration is present
+        id: gate
+        run: |
+          if [ -f src/tunvless/tests/desync2/run-raw-netns.sh ] && \
+             [ -f src/tunvless/src/desync2/d2raw.c ] && \
+             grep -qF -- '--desync2-id' src/tunvless/src/main.c && \
+             grep -qF 'run-raw-netns.sh' src/tunvless/Makefile; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Desync2 raw netns e2e skipped::PR-5 raw execution and harness are not present in this revision"
+          fi
+
+      - name: Install tools
+        if: steps.gate.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 iptables python3 python3-cryptography openssl curl
+
+      - name: Fetch wolfSSL
+        if: steps.gate.outputs.present == 'true'
+        run: make -C src/tunvless fetch
+
+      - name: Build tunvless
+        if: steps.gate.outputs.present == 'true'
+        run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror out/tunvless
+
+      - name: Raw harness selftest
+        if: steps.gate.outputs.present == 'true'
+        run: sh src/tunvless/tests/desync2/run-raw-netns.sh selftest
+
+      - name: Privileged raw netns e2e
+        if: steps.gate.outputs.present == 'true'
+        env:
+          D2_ARTIFACT_DIR: ${{ runner.temp }}/desync2-raw
+        run: |
+          set +e
+          sudo modprobe -a nf_tables nft_chain_nat iptable_nat nf_nat 2>/dev/null || true
+          mkdir -p "$D2_ARTIFACT_DIR"
+          sudo -E env "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH" \
+            TUNVLESS="$PWD/src/tunvless/out/tunvless" D2_ARTIFACT_DIR="$D2_ARTIFACT_DIR" \
+            sh src/tunvless/tests/desync2/run-raw-netns.sh raw
+          rc=$?
+          sudo chown -R "$(id -u):$(id -g)" "$D2_ARTIFACT_DIR" 2>/dev/null || true
+          if [ "$rc" -eq 77 ]; then
+            echo "::error title=Desync2 raw netns e2e SKIPPED::run-raw-netns.sh exited 77 (environment/tool/raw capability unavailable); see desync2-netns-raw artifact"
+            exit 1
+          fi
+          exit "$rc"
+
+      - name: Upload Desync2 raw netns artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desync2-netns-raw
+          path: ${{ runner.temp }}/desync2-raw
+          if-no-files-found: ignore
+          retention-days: 7
+
   tunvless_cross:
     name: tunvless cross build and tests under qemu (${{ matrix.arch }})
     runs-on: ubuntu-24.04
@@ -626,7 +693,8 @@ jobs:
                  scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch \
-                 d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch"
+                 d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch d2_bootmatch \
+                 d2capsmatch d2rawmatch d2_raw_enginematch"
           run=""
           for t in $tests; do
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac
