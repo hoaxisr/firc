@@ -1,0 +1,3 @@
+# generated from d2_tlsrec.json with the PR-1 catalog/compiler/snapshot encoder; do not edit
+# format: sha256  file  bytes  entries  d2_documents  d2_id
+e733923d805b1e5c825186da30bd860779ab03d088d9ec45d38d3c1909496095  d2_tlsrec.snap  bytes=13427  entries=72  d2_documents=1  d2_id=d2:0e11c5f0606d3a05aa99e5975017f0a867f6c8a526a4c6a12f11c303793abce5

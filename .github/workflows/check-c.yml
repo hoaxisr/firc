@@ -485,6 +485,73 @@ jobs:
       - name: Tunnel tests in namespaces
         run: sudo make -C src/tunvless e2e
 
+  desync2_netns:
+    name: Desync2 flow-only netns e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      # The workflow also runs on push to main and workflow_dispatch from branches that do not
+      # carry the PR-4 S5 manual CLI yet.  Gate on the frozen --desync2-id option so those runs
+      # skip cleanly instead of failing; once the option exists the full flow suite must pass.
+      - name: Check whether the manual Desync2 CLI is present
+        id: gate
+        run: |
+          if [ -f src/tunvless/tests/desync2/run-netns.sh ] && grep -qF -- '--desync2-id' src/tunvless/src/main.c; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Desync2 netns e2e skipped::src/tunvless/src/main.c has no --desync2-id yet (PR-4 S5 integration pending)"
+          fi
+
+      - name: Install tools
+        if: steps.gate.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 iptables python3 python3-cryptography openssl curl
+
+      - name: Fetch wolfSSL
+        if: steps.gate.outputs.present == 'true'
+        run: make -C src/tunvless fetch
+
+      - name: Build tunvless
+        if: steps.gate.outputs.present == 'true'
+        run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror out/tunvless
+
+      - name: Harness selftest
+        if: steps.gate.outputs.present == 'true'
+        run: sh src/tunvless/tests/desync2/run-netns.sh selftest
+
+      - name: Flow-only netns e2e
+        if: steps.gate.outputs.present == 'true'
+        env:
+          D2_ARTIFACT_DIR: ${{ runner.temp }}/desync2-flow
+        run: |
+          set +e
+          sudo modprobe -a nf_tables nft_chain_nat iptable_nat nf_nat 2>/dev/null || true
+          mkdir -p "$D2_ARTIFACT_DIR"
+          sudo -E env "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH" \
+            TUNVLESS="$PWD/src/tunvless/out/tunvless" D2_ARTIFACT_DIR="$D2_ARTIFACT_DIR" \
+            sh src/tunvless/tests/desync2/run-netns.sh flow
+          rc=$?
+          sudo chown -R "$(id -u):$(id -g)" "$D2_ARTIFACT_DIR" 2>/dev/null || true
+          if [ "$rc" -eq 77 ]; then
+            echo "::error title=Desync2 netns e2e SKIPPED::run-netns.sh exited 77 (environment/tool unavailable); see desync2-netns-flow artifact"
+            exit 1
+          fi
+          exit "$rc"
+
+      - name: Upload Desync2 netns artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desync2-netns-flow
+          path: ${{ runner.temp }}/desync2-flow
+          if-no-files-found: ignore
+          retention-days: 7
+
   tunvless_cross:
     name: tunvless cross build and tests under qemu (${{ matrix.arch }})
     runs-on: ubuntu-24.04
@@ -558,7 +625,8 @@ jobs:
                  rtxmatch grpcmatch vlinkmatch ctlmatch nodesmatch ctlnodesmatch tunnamematch xhoptsmatch xmuxmatch tun6match vreqmatch \
                  scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
-                 ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch"
+                 ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch \
+                 d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch"
           run=""
           for t in $tests; do
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac

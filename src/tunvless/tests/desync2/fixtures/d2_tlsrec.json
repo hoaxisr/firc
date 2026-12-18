@@ -1,0 +1,23 @@
+{
+  "format": "firc.strategy/v1",
+  "engine": "desync2",
+  "metadata": {
+    "name": "Fixture Flow TLSRec",
+    "description": "PR-4/5 flow-only tlsrec fixture",
+    "tags": ["fixture", "flow", "tlsrec"]
+  },
+  "assets": {},
+  "definition": {
+    "schema": "desync2/v1",
+    "profiles": [
+      {
+        "network": "tcp",
+        "ports": ["443"],
+        "payload": ["tls_client_hello"],
+        "stages": [
+          {"kind": "tlsrec", "pos": "sni+1,midsld"}
+        ]
+      }
+    ]
+  }
+}
