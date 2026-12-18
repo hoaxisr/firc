@@ -363,12 +363,12 @@ static bool parse_svc(const cJSON *root, firc_tev_t *out)
 static bool parse_bad_config(const cJSON *root, firc_tev_t *out)
 {
     const cJSON *k = cJSON_GetObjectItemCaseSensitive(root, "kind");
-    if (!cJSON_IsString(k) || k->valuestring == NULL)
-        return false;
+    if (!cJSON_IsString(k) || k->valuestring == NULL) { return false; }
     if (strcmp(k->valuestring, "doc_limit") != 0 && strcmp(k->valuestring, "set_limit") != 0 &&
         strcmp(k->valuestring, "admission") != 0 && strcmp(k->valuestring, "busy") != 0 &&
-        strcmp(k->valuestring, "other") != 0)
+        strcmp(k->valuestring, "other") != 0) {
         return false;
+    }
     snprintf(out->bad_kind, sizeof out->bad_kind, "%s", k->valuestring);
     const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
     return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));

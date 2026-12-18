@@ -937,7 +937,14 @@ firc_err_t firc_admit_launch_spawned(firc_admit_t *admit, uint64_t uid, uint64_t
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, 0, false, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state != FIRC_ADMIT_STATE_RESERVED) {
         admit->rejected_transitions++;
         if (rec->state == FIRC_ADMIT_STATE_REAPED) { admit->double_releases++; }
@@ -977,7 +984,14 @@ firc_err_t firc_admit_launch_spawn_failed(firc_admit_t *admit, uint64_t uid, uin
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, 0, true, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state == FIRC_ADMIT_STATE_REAPED) {
         admit->double_releases++;
         admit->rejected_releases++;
@@ -1032,7 +1046,14 @@ firc_err_t firc_admit_launch_ready(firc_admit_t *admit, uint64_t uid, uint64_t g
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, pid, false, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state == FIRC_ADMIT_STATE_REAPED) {
         admit->rejected_transitions++;
         r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_state",
@@ -1110,7 +1131,14 @@ firc_err_t firc_admit_launch_terminate(firc_admit_t *admit, uint64_t uid, uint64
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, pid, false, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state == FIRC_ADMIT_STATE_REAPED) {
         admit->rejected_transitions++;
         r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_state",
@@ -1160,7 +1188,14 @@ firc_err_t firc_admit_launch_reaping(firc_admit_t *admit, uint64_t uid, uint64_t
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, pid, false, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state == FIRC_ADMIT_STATE_REAPED) {
         admit->rejected_transitions++;
         r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_state",
@@ -1211,7 +1246,14 @@ firc_err_t firc_admit_launch_confirm_reap(firc_admit_t *admit, uint64_t uid, uin
     pthread_mutex_lock(&admit->lock);
     admit_record_t *rec = NULL;
     firc_err_t r = lookup_transition_locked(admit, out, uid, generation, pid, true, &rec);
-    if (r != FIRC_OK) { pthread_mutex_unlock(&admit->lock); return r; }
+    if (r != FIRC_OK || rec == NULL) {
+        if (r == FIRC_OK) {
+            r = RES_FAIL(admit, out, FIRC_ERR_STATE, FIRC_ADMIT_REFUSE_ADMISSION, "invalid_record",
+                         "launch transition lookup returned no record");
+        }
+        pthread_mutex_unlock(&admit->lock);
+        return r;
+    }
     if (rec->state == FIRC_ADMIT_STATE_REAPED) {
         admit->double_releases++;
         admit->rejected_releases++;
