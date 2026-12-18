@@ -175,6 +175,7 @@ TUNNELS_SRCS := \
     src/tunnels/tunnodes.c \
     src/tunnels/tunsubs.c \
     src/tunnels/tunprobe.c \
+    src/tunnels/tunpolicy.c \
     src/tunnels/speedtest.c \
     src/tunnels/tunwatch.c
 

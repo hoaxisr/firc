@@ -48,7 +48,7 @@ LIB_SRC       := src/lib/osrand.c src/lib/tscratch.c src/lib/portpick.c src/lib/
 REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
 # The one file that sees wolfSSL headers: built with the library's own flags.
 CRYPTO_SRC    := src/lib/scrypto.c
-DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsygolden.c src/desync/dsyblob.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
+DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsypolicy_io.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsygolden.c src/desync/dsyblob.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
 # Desync2 bootstrap (PR-4/5 S1): registry/FD read + JSON-free PR-1 snapshot
 # decoder/IR/limits/metadata/errors/requirements/D1 provider.  No cJSON,
 # libyaml or strategy compiler enters tunvless.
@@ -231,7 +231,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch d2_raw_enginematch dsypolicymemmatch dsypolicyrefmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch d2_raw_enginematch dsypolicymemmatch dsypolicyrefmatch dsypolicyiomatch dsymemimportmatch dsypolicyiofaultmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -421,6 +421,18 @@ $(T)/dsypolicymemmatch: tests/dsypolicymemmatch.c src/desync/dsypolicy.c src/des
 $(T)/dsypolicyrefmatch: tests/dsypolicyrefmatch.c src/desync/dsypolicy.c src/desync/dsypolicy.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsypolicyrefmatch.c src/desync/dsypolicy.c $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/dsymemimportmatch: tests/dsymemimportmatch.c src/desync/dsymem.c src/desync/dsymem.h src/desync/dsyqgold.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsymemimportmatch.c src/desync/dsymem.c $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/dsypolicyiomatch: tests/dsypolicyiomatch.c src/desync/dsypolicy_io.c src/desync/dsypolicy_io.h $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/dsypolicyiomatch.c src/desync/dsypolicy_io.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) -lm -lpthread
+
+$(T)/dsypolicyiofaultmatch: tests/dsypolicyiofaultmatch.c src/desync/dsypolicy_io.c src/desync/dsypolicy_io.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsypolicyiofaultmatch.c src/desync/dsypolicy_io.c -lm -lpthread
 
 $(T)/d2_registrymatch: tests/d2_registrymatch.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
 	@mkdir -p $(T)

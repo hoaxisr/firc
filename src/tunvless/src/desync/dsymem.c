@@ -9,7 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 
 #include "firc/regdomain.h"
 #include "dsyqgold.h"
@@ -1113,4 +1116,757 @@ int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_
     }
     pthread_mutex_unlock(&m->mu);
     return got;
+}
+
+
+/* ==================================================================== */
+/* Strict read-only .desync v3 import (additive; legacy code above is    */
+/* untouched).                                                           */
+/* ==================================================================== */
+
+struct imp_sig {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    long long msec, mnsec;
+    long long csec, cnsec;
+};
+
+static void imp_sig_fill(const struct stat *st, struct imp_sig *sig) {
+    memset(sig, 0, sizeof *sig);
+    sig->dev = st->st_dev;
+    sig->ino = st->st_ino;
+    sig->size = st->st_size;
+#if defined(__APPLE__)
+    sig->msec = (long long)st->st_mtimespec.tv_sec;
+    sig->mnsec = (long long)st->st_mtimespec.tv_nsec;
+    sig->csec = (long long)st->st_ctimespec.tv_sec;
+    sig->cnsec = (long long)st->st_ctimespec.tv_nsec;
+#else
+    sig->msec = (long long)st->st_mtim.tv_sec;
+    sig->mnsec = (long long)st->st_mtim.tv_nsec;
+    sig->csec = (long long)st->st_ctim.tv_sec;
+    sig->cnsec = (long long)st->st_ctim.tv_nsec;
+#endif
+}
+
+static int imp_sig_eq(const struct imp_sig *a, const struct imp_sig *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->msec == b->msec &&
+           a->mnsec == b->mnsec && a->csec == b->csec && a->cnsec == b->cnsec;
+}
+
+static int imp_sig_same(int fd, const char *path, const struct imp_sig *init) {
+    struct stat st;
+    struct imp_sig a;
+    if (fstat(fd, &st) != 0) return 0;
+    imp_sig_fill(&st, &a);
+    if (!imp_sig_eq(&a, init)) return 0;
+    if (stat(path, &st) != 0) return 0;
+    imp_sig_fill(&st, &a);
+    return imp_sig_eq(&a, init);
+}
+
+static uint32_t imp_crc_update(uint32_t c, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c;
+}
+
+struct imp_work {
+    uint8_t io[DSYMEM_IMPORT_BUF];
+    uint32_t dup_off[DSYMEM_IMPORT_MAX_ENTRIES]; /* offset of key_len prefix */
+    uint32_t dup_hash[DSYMEM_IMPORT_MAX_ENTRIES];
+    size_t dup_n;
+    int fd;
+    size_t pos;
+    size_t len;
+    uint64_t consumed;
+    uint64_t limit;
+    uint32_t crc;
+    int crc_on;
+    int sys_err;
+    int short_read;
+};
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void imp_why(char *why, size_t cap, const char *fmt, ...) {
+    if (!why || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(why, cap, fmt, ap);
+    va_end(ap);
+}
+
+static int imp_st_fill(struct imp_work *w) {
+    if (w->pos < w->len) return 1;
+    if (w->consumed >= w->limit) {
+        w->short_read = 1;
+        return 0;
+    }
+    w->pos = 0;
+    w->len = 0;
+    uint64_t remain = w->limit - w->consumed;
+    size_t want = remain < (uint64_t)DSYMEM_IMPORT_BUF ? (size_t)remain : DSYMEM_IMPORT_BUF;
+    for (;;) {
+        ssize_t r = read(w->fd, w->io, want);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            w->sys_err = errno != 0 ? errno : EIO;
+            return -1;
+        }
+        if (r == 0) {
+            w->short_read = 1;
+            return 0;
+        }
+        w->len = (size_t)r;
+        return 1;
+    }
+}
+
+static int imp_st_read(struct imp_work *w, void *out, size_t n) {
+    uint8_t *o = out;
+    while (n > 0) {
+        if (w->pos >= w->len) {
+            if (imp_st_fill(w) <= 0) return -1;
+        }
+        size_t take = w->len - w->pos;
+        if (take > n) take = n;
+        memcpy(o, w->io + w->pos, take);
+        if (w->crc_on) w->crc = imp_crc_update(w->crc, w->io + w->pos, take);
+        w->pos += take;
+        w->consumed += take;
+        o += take;
+        n -= take;
+    }
+    return 0;
+}
+
+static int imp_st_drain(struct imp_work *w) {
+    while (w->consumed < w->limit) {
+        if (w->pos >= w->len) {
+            if (imp_st_fill(w) <= 0) return -1;
+        }
+        size_t take = w->len - w->pos;
+        if ((uint64_t)take > w->limit - w->consumed) take = (size_t)(w->limit - w->consumed);
+        if (w->crc_on) w->crc = imp_crc_update(w->crc, w->io + w->pos, take);
+        w->pos += take;
+        w->consumed += take;
+    }
+    return 0;
+}
+
+static int imp_rd_u8(struct imp_work *w, uint8_t *v) { return imp_st_read(w, v, 1); }
+
+static int imp_rd_u16(struct imp_work *w, uint16_t *v) {
+    uint8_t b[2];
+    if (imp_st_read(w, b, 2) != 0) return -1;
+    *v = (uint16_t)((uint16_t)b[0] | (uint16_t)((uint16_t)b[1] << 8));
+    return 0;
+}
+
+static int imp_rd_u32(struct imp_work *w, uint32_t *v) {
+    uint8_t b[4];
+    if (imp_st_read(w, b, 4) != 0) return -1;
+    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 0;
+}
+
+static int imp_rd_u64(struct imp_work *w, uint64_t *v) {
+    uint32_t lo, hi;
+    if (imp_rd_u32(w, &lo) != 0 || imp_rd_u32(w, &hi) != 0) return -1;
+    *v = (uint64_t)lo | ((uint64_t)hi << 32);
+    return 0;
+}
+
+/* 0 ok, 1 short/EOF, -1 syscall error */
+static int imp_read_full_fd(int fd, uint8_t *out, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, out + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return 1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* 1 EOF, 0 data, -1 error */
+static int imp_probe_eof(int fd) {
+    uint8_t b;
+    for (;;) {
+        ssize_t r = read(fd, &b, 1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return 1;
+        return 0;
+    }
+}
+
+/* 0 ok, 1 short, -1 error */
+static int imp_read_trailer(int fd, uint32_t *out) {
+    uint8_t b[4];
+    int rc = imp_read_full_fd(fd, b, sizeof b);
+    if (rc != 0) return rc;
+    *out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 0;
+}
+
+static int imp_pread_full(int fd, void *buf, size_t n, off_t off) {
+    uint8_t *p = buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return 1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+struct imp_p1 {
+    uint8_t token[DSYMEM_TOKEN_MAX + 1];
+    uint8_t token_len;
+    uint32_t count;
+    uint32_t crc;
+};
+
+/* Parses header bytes in pass 1 (CRC updated by stream).  Returns 0 or -1 with
+ * *st set to the import status. */
+static int imp_parse_header(struct imp_work *w, struct imp_p1 *h, enum dsymem_import_status *st,
+                            char *why, size_t why_cap) {
+    uint8_t magic[4];
+    if (imp_st_read(w, magic, 4) != 0) {
+        if (w->sys_err) {
+            *st = DSYM_IMPORT_IO;
+            imp_why(why, why_cap, "read failed (errno=%d)", w->sys_err);
+        } else {
+            *st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "truncated header");
+        }
+        return -1;
+    }
+    if (memcmp(magic, "DSYM", 4) != 0) {
+        *st = DSYM_IMPORT_INVALID;
+        imp_why(why, why_cap, "bad magic");
+        return -1;
+    }
+    uint16_t ver;
+    if (imp_rd_u16(w, &ver) != 0) {
+        *st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "truncated header");
+        return -1;
+    }
+    if (ver != 3) {
+        *st = DSYM_IMPORT_UNSUPPORTED;
+        imp_why(why, why_cap, "unsupported version %u", (unsigned)ver);
+        return -1;
+    }
+    if (imp_rd_u8(w, &h->token_len) != 0) {
+        *st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "truncated header");
+        return -1;
+    }
+    if (h->token_len > DSYMEM_TOKEN_MAX) {
+        *st = DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "token too long");
+        return -1;
+    }
+    if (h->token_len > 0) {
+        if (imp_st_read(w, h->token, h->token_len) != 0) {
+            *st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "truncated token");
+            return -1;
+        }
+        if (memchr(h->token, 0, h->token_len)) {
+            *st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "NUL in token");
+            return -1;
+        }
+    }
+    h->token[h->token_len] = 0;
+    if (imp_rd_u32(w, &h->count) != 0) {
+        *st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "truncated header");
+        return -1;
+    }
+    if (h->count > DSYMEM_IMPORT_MAX_ENTRIES) {
+        *st = DSYM_IMPORT_TOO_LARGE;
+        imp_why(why, why_cap, "entry count exceeds limit");
+        return -1;
+    }
+    return 0;
+}
+
+struct imp_slot {
+    uint8_t id;
+    uint32_t s, n, ew;
+    char reason[REASON_MAX];
+};
+
+struct imp_entry {
+    char key[KEY_MAX];
+    uint64_t updated, switched;
+    uint8_t nhosts;
+    char hosts[HOSTS_MAX][HOSTKEY_MAX];
+    uint8_t ns;
+    struct imp_slot slots[DSY_MEM_MAX];
+};
+
+/* 1 duplicate, 0 unique, -1 IO */
+static int imp_dup_check(struct imp_work *w, const char *key, uint16_t key_len, uint32_t hash) {
+    for (size_t i = 0; i < w->dup_n; i++) {
+        if (w->dup_hash[i] != hash) continue;
+        uint8_t lb[2];
+        int rc = imp_pread_full(w->fd, lb, 2, (off_t)w->dup_off[i]);
+        if (rc < 0) return -1;
+        if (rc > 0) return -1;
+        uint16_t plen = (uint16_t)((uint16_t)lb[0] | (uint16_t)((uint16_t)lb[1] << 8));
+        if (plen != key_len) continue;
+        char prev[KEY_MAX];
+        rc = imp_pread_full(w->fd, prev, key_len, (off_t)(w->dup_off[i] + 2u));
+        if (rc != 0) return -1;
+        if (memcmp(prev, key, key_len) == 0) return 1;
+    }
+    return 0;
+}
+
+static enum dsymem_import_status imp_run(const char *path, uint64_t now_s,
+                                         const struct dsymem_import_visitor *v, void *ud,
+                                         const struct dsymem_import_hooks *hooks, char *why,
+                                         size_t why_cap) {
+    if (why && why_cap > 0) why[0] = 0;
+    if (!path || !path[0]) {
+        imp_why(why, why_cap, "invalid path");
+        return DSYM_IMPORT_INVALID;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (e == ENOENT || e == ENOTDIR) {
+            imp_why(why, why_cap, "file missing");
+            return DSYM_IMPORT_MISSING;
+        }
+        imp_why(why, why_cap, "open failed (errno=%d)", e);
+        return DSYM_IMPORT_IO;
+    }
+    enum dsymem_import_status st = DSYM_IMPORT_IO;
+    struct stat st0;
+    if (fstat(fd, &st0) != 0) {
+        imp_why(why, why_cap, "fstat failed (errno=%d)", errno);
+        st = DSYM_IMPORT_IO;
+        goto out_close;
+    }
+    if (!S_ISREG(st0.st_mode)) {
+        imp_why(why, why_cap, "not a regular file");
+        st = DSYM_IMPORT_INVALID;
+        goto out_close;
+    }
+    if (st0.st_size < 15) {
+        imp_why(why, why_cap, "file too short");
+        st = DSYM_IMPORT_CORRUPT;
+        goto out_close;
+    }
+    if ((uint64_t)st0.st_size >= (uint64_t)DSYMEM_IMPORT_FILE_MAX) {
+        imp_why(why, why_cap, "file too large");
+        st = DSYM_IMPORT_TOO_LARGE;
+        goto out_close;
+    }
+    struct imp_sig init;
+    imp_sig_fill(&st0, &init);
+    if (!imp_sig_same(fd, path, &init)) {
+        imp_why(why, why_cap, "file changed while opening");
+        st = DSYM_IMPORT_IO;
+        goto out_close;
+    }
+    int custom_alloc = hooks != NULL && hooks->alloc != NULL && hooks->free != NULL;
+    void *mem = custom_alloc ? hooks->alloc(hooks->ud, sizeof(struct imp_work))
+                             : malloc(sizeof(struct imp_work));
+    if (!mem) {
+        imp_why(why, why_cap, "out of memory");
+        st = DSYM_IMPORT_IO;
+        goto out_close;
+    }
+    struct imp_work *w = mem;
+    memset(w, 0, sizeof *w);
+    w->fd = fd;
+    w->limit = (uint64_t)st0.st_size - 4u;
+    w->crc = 0xFFFFFFFFu;
+    w->crc_on = 1;
+
+    struct imp_p1 h;
+    memset(&h, 0, sizeof h);
+    /* ---- pass 1: header + CRC ---- */
+    if (imp_parse_header(w, &h, &st, why, why_cap) != 0) goto out_free;
+    if (imp_st_drain(w) != 0) {
+        if (w->sys_err) {
+            st = DSYM_IMPORT_IO;
+            imp_why(why, why_cap, "read failed (errno=%d)", w->sys_err);
+        } else {
+            st = DSYM_IMPORT_IO;
+            imp_why(why, why_cap, "file changed while reading");
+        }
+        goto out_free;
+    }
+    uint32_t computed = ~w->crc;
+    uint32_t trailer = 0;
+    int trc = imp_read_trailer(fd, &trailer);
+    if (trc < 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "trailer read failed (errno=%d)", errno);
+        goto out_free;
+    }
+    if (trc > 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file changed (truncated trailer)");
+        goto out_free;
+    }
+    if (trailer != computed) {
+        st = DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "CRC mismatch");
+        goto out_free;
+    }
+    int eof = imp_probe_eof(fd);
+    if (eof < 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "EOF probe failed (errno=%d)", errno);
+        goto out_free;
+    }
+    if (eof == 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file grew during read");
+        goto out_free;
+    }
+    if (!imp_sig_same(fd, path, &init)) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file changed during pass 1");
+        goto out_free;
+    }
+    h.crc = computed;
+    if (hooks && hooks->between_passes) hooks->between_passes(hooks->ud);
+
+    /* ---- pass 2: structural decode + visitor ---- */
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "lseek failed (errno=%d)", errno);
+        goto out_free;
+    }
+    w->pos = 0;
+    w->len = 0;
+    w->consumed = 0;
+    w->fd = fd;
+    w->limit = (uint64_t)st0.st_size - 4u;
+    w->crc = 0xFFFFFFFFu;
+    w->crc_on = 1; /* pass 2 re-checks body CRC against pass 1 */
+    w->sys_err = 0;
+    w->short_read = 0;
+    w->dup_n = 0;
+
+    uint8_t magic[4];
+    uint8_t tok[DSYMEM_TOKEN_MAX + 1];
+    uint8_t tl = 0;
+    uint16_t ver = 0;
+    uint32_t cnt = 0;
+    memset(tok, 0, sizeof tok);
+    if (imp_st_read(w, magic, 4) != 0 || memcmp(magic, "DSYM", 4) != 0 ||
+        imp_rd_u16(w, &ver) != 0 || ver != 3 || imp_rd_u8(w, &tl) != 0 || tl != h.token_len ||
+        (tl > 0 && imp_st_read(w, tok, tl) != 0)) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "file changed between passes");
+        goto out_free;
+    }
+    if (tl > 0 && memchr(tok, 0, tl) != NULL) {
+        st = DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "NUL in token");
+        goto out_free;
+    }
+    if (memcmp(tok, h.token, tl) != 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file changed between passes");
+        goto out_free;
+    }
+    tok[tl] = 0;
+    if (imp_rd_u32(w, &cnt) != 0 || cnt != h.count) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "file changed between passes");
+        goto out_free;
+    }
+    if (v && v->token && v->token(ud, (const char *)tok) != 0) {
+        st = DSYM_IMPORT_ABORTED;
+        imp_why(why, why_cap, "visitor token callback aborted");
+        goto out_free;
+    }
+
+    int dropped_any = 0;
+    struct imp_entry ent;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t key_off = w->consumed;
+        uint16_t key_len;
+        if (imp_rd_u16(w, &key_len) != 0) {
+            st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated entry");
+            goto out_free;
+        }
+        if (key_len < 1 || key_len >= KEY_MAX) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "invalid key length");
+            goto out_free;
+        }
+        if ((uint64_t)key_len > w->limit - w->consumed) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "truncated key");
+            goto out_free;
+        }
+        if (imp_st_read(w, ent.key, key_len) != 0) {
+            st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated key");
+            goto out_free;
+        }
+        if (memchr(ent.key, 0, key_len)) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "NUL in key");
+            goto out_free;
+        }
+        ent.key[key_len] = 0;
+        if (imp_rd_u64(w, &ent.updated) != 0 || imp_rd_u64(w, &ent.switched) != 0 ||
+            imp_rd_u8(w, &ent.nhosts) != 0) {
+            st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated entry");
+            goto out_free;
+        }
+        if (ent.nhosts > HOSTS_MAX) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "hosts limit exceeded");
+            goto out_free;
+        }
+        for (uint8_t hi = 0; hi < ent.nhosts; hi++) {
+            uint8_t hl;
+            if (imp_rd_u8(w, &hl) != 0) {
+                st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated host");
+                goto out_free;
+            }
+            if (hl < 1 || hl >= HOSTKEY_MAX) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "invalid host length");
+                goto out_free;
+            }
+            if ((uint64_t)hl > w->limit - w->consumed) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "truncated host");
+                goto out_free;
+            }
+            if (imp_st_read(w, ent.hosts[hi], hl) != 0) {
+                st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated host");
+                goto out_free;
+            }
+            if (memchr(ent.hosts[hi], 0, hl)) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "NUL in host");
+                goto out_free;
+            }
+            ent.hosts[hi][hl] = 0;
+        }
+        if (imp_rd_u8(w, &ent.ns) != 0) {
+            st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated entry");
+            goto out_free;
+        }
+        if (ent.ns > DSY_MEM_MAX) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "stats count exceeds limit");
+            goto out_free;
+        }
+        uint8_t seen[DSY_MEM_MAX];
+        memset(seen, 0, sizeof seen);
+        for (uint8_t k = 0; k < ent.ns; k++) {
+            struct imp_slot *sl = &ent.slots[k];
+            if (imp_rd_u8(w, &sl->id) != 0 || imp_rd_u32(w, &sl->s) != 0 || imp_rd_u32(w, &sl->n) != 0 ||
+                imp_rd_u32(w, &sl->ew) != 0) {
+                st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated slot");
+                goto out_free;
+            }
+            if (sl->id >= DSY_MEM_MAX) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "slot ID out of range");
+                goto out_free;
+            }
+            if (seen[sl->id]) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "duplicate slot ID");
+                goto out_free;
+            }
+            seen[sl->id] = 1;
+            if (sl->s > sl->n || sl->n == 0) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "invalid slot counts");
+                goto out_free;
+            }
+            uint8_t rl;
+            if (imp_rd_u8(w, &rl) != 0) {
+                st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated reason");
+                goto out_free;
+            }
+            if (rl >= REASON_MAX) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "reason too long");
+                goto out_free;
+            }
+            if ((uint64_t)rl > w->limit - w->consumed) {
+                st = DSYM_IMPORT_CORRUPT;
+                imp_why(why, why_cap, "truncated reason");
+                goto out_free;
+            }
+            if (rl > 0) {
+                if (imp_st_read(w, sl->reason, rl) != 0) {
+                    st = w->sys_err ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+                    imp_why(why, why_cap, "%s", w->sys_err ? "read failed" : "truncated reason");
+                    goto out_free;
+                }
+                if (memchr(sl->reason, 0, rl)) {
+                    st = DSYM_IMPORT_CORRUPT;
+                    imp_why(why, why_cap, "NUL in reason");
+                    goto out_free;
+                }
+            }
+            sl->reason[rl] = 0;
+        }
+
+        /* Duplicate check mirrors legacy decode(): checked against accepted
+         * (non-expired) entries before the TTL drop decision. */
+        uint32_t hash = fnv(ent.key);
+        int dup = imp_dup_check(w, ent.key, key_len, hash);
+        if (dup < 0) {
+            st = DSYM_IMPORT_IO;
+            imp_why(why, why_cap, "duplicate check read failed");
+            goto out_free;
+        }
+        if (dup > 0) {
+            st = DSYM_IMPORT_CORRUPT;
+            imp_why(why, why_cap, "duplicate key");
+            goto out_free;
+        }
+        if (ent.updated <= now_s && now_s - ent.updated > DSYMEM_TTL_S) {
+            dropped_any = 1;
+            if (v && v->dropped) v->dropped(ud, ent.key);
+            continue;
+        }
+        if (w->dup_n >= DSYMEM_IMPORT_MAX_ENTRIES || key_off > 0xFFFFFFFFu) {
+            st = DSYM_IMPORT_TOO_LARGE;
+            imp_why(why, why_cap, "duplicate index overflow");
+            goto out_free;
+        }
+        w->dup_off[w->dup_n] = (uint32_t)key_off;
+        w->dup_hash[w->dup_n] = hash;
+        w->dup_n++;
+
+        const char *host_ptrs[HOSTS_MAX];
+        for (uint8_t hi = 0; hi < ent.nhosts; hi++) host_ptrs[hi] = ent.hosts[hi];
+        if (v && v->entry && v->entry(ud, ent.key, ent.updated, ent.switched, host_ptrs, ent.nhosts) != 0) {
+            st = DSYM_IMPORT_ABORTED;
+            imp_why(why, why_cap, "visitor entry callback aborted");
+            goto out_free;
+        }
+        enum dsy_proto proto = strncmp(ent.key, "quic|", 5) == 0 ? DSY_QUIC : DSY_TCP;
+        for (uint8_t k = 0; k < ent.ns; k++) {
+            const struct imp_slot *sl = &ent.slots[k];
+            if (v && v->slot &&
+                v->slot(ud, ent.key, proto, sl->id, sl->s, sl->n, (double)sl->ew / 1000.0, sl->ew, sl->reason) != 0) {
+                st = DSYM_IMPORT_ABORTED;
+                imp_why(why, why_cap, "visitor slot callback aborted");
+                goto out_free;
+            }
+        }
+        if (v && v->entry_end && v->entry_end(ud, ent.key) != 0) {
+            st = DSYM_IMPORT_ABORTED;
+            imp_why(why, why_cap, "visitor entry_end callback aborted");
+            goto out_free;
+        }
+    }
+
+    if (w->sys_err) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "read failed (errno=%d)", w->sys_err);
+        goto out_free;
+    }
+    if (w->short_read) {
+        st = DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "truncated file");
+        goto out_free;
+    }
+    if (w->consumed != w->limit) {
+        st = DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "trailing bytes before CRC");
+        goto out_free;
+    }
+    if (~w->crc != h.crc) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file changed between passes (CRC mismatch)");
+        goto out_free;
+    }
+    uint32_t trailer2 = 0;
+    int trc2 = imp_read_trailer(fd, &trailer2);
+    if (trc2 < 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "trailer read failed (errno=%d)", errno);
+        goto out_free;
+    }
+    if (trc2 > 0 || trailer2 != h.crc) {
+        st = trc2 > 0 ? DSYM_IMPORT_IO : DSYM_IMPORT_CORRUPT;
+        imp_why(why, why_cap, "%s", trc2 > 0 ? "file changed (truncated trailer)" : "CRC trailer changed between passes");
+        goto out_free;
+    }
+    if (hooks && hooks->after_decode) hooks->after_decode(hooks->ud);
+    int eof2 = imp_probe_eof(fd);
+    if (eof2 < 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "EOF probe failed (errno=%d)", errno);
+        goto out_free;
+    }
+    if (eof2 == 0) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file grew during read");
+        goto out_free;
+    }
+    if (!imp_sig_same(fd, path, &init)) {
+        st = DSYM_IMPORT_IO;
+        imp_why(why, why_cap, "file changed during pass 2");
+        goto out_free;
+    }
+    if (v && v->end) v->end(ud, dropped_any);
+    st = DSYM_IMPORT_OK;
+
+out_free:
+    if (custom_alloc) hooks->free(hooks->ud, mem);
+    else free(mem);
+out_close:
+    (void)close(fd);
+    return st;
+}
+
+enum dsymem_import_status dsymem_import_read_hooks(const char *path, uint64_t now_s,
+                                                    const struct dsymem_import_visitor *visitor,
+                                                    void *ud, const struct dsymem_import_hooks *hooks,
+                                                    char *why, size_t why_cap) {
+    return imp_run(path, now_s, visitor, ud, hooks, why, why_cap);
+}
+
+enum dsymem_import_status dsymem_import_read(const char *path, uint64_t now_s,
+                                             const struct dsymem_import_visitor *visitor, void *ud,
+                                             char *why, size_t why_cap) {
+    return imp_run(path, now_s, visitor, ud, NULL, why, why_cap);
 }
