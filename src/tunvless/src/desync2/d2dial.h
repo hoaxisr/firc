@@ -24,6 +24,7 @@ typedef struct d2dial_ctx {
     const d2_io_ops_t *io;         /* NULL -> d2_io_sys */
     int (*prepare_sock)(int fd);   /* existing mark/bind (tr_sock_prepare) */
     uint64_t (*now_ms)(void);      /* NULL -> CLOCK_MONOTONIC */
+    int lock_inited;
     pthread_mutex_t lock;
 } d2dial_ctx_t;
 

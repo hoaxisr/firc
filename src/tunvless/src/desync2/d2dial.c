@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,6 +19,20 @@
 #include "desync2/d2.h"
 #include "desync2/d2engine.h"
 #include "desync2/d2flight.h"
+
+/*
+ * Relay backpressure tail.  The stack send contract is all-or-nothing per
+ * call: SEND_OK means every byte is owned/ackable, SEND_AGAIN means none of
+ * this call was written.  A partial nonblocking send followed by EAGAIN is
+ * therefore held in this bounded per-session tail (allocated lazily only
+ * after the socket actually accepts a partial call) and flushed through due()
+ * with next_ms=0; the whole-write fast path stays zero-copy and allocates
+ * nothing.  Stack send calls are bounded by up_write/TUNNEL_BUF (<=16.4 KiB),
+ * well below this cap; any out-of-contract larger relay call is refused
+ * before writing bytes.
+ */
+#define D2D_RELAY_TAIL_MAX ((size_t)64u * 1024u)
+#define D2D_UP_WRITE_MAX ((size_t)16u * 1024u)
 
 enum d2d_phase {
     D2D_IDLE = 0,
@@ -41,6 +56,9 @@ struct d2d_sess {
     const uint8_t *drain;   /* clean-result owned bytes (borrowed from att) */
     size_t drain_len;
     size_t drain_off;
+    uint8_t *tail;          /* lazily allocated relay backpressure tail */
+    size_t tail_len;
+    size_t tail_off;
     uint16_t port;
     uint8_t addr[16];
     uint8_t v6;
@@ -78,13 +96,20 @@ int d2dial_ctx_init(d2dial_ctx_t *c, d2_pool_t *pool, const firc_d2_ir_t *ir,
     c->io = io != NULL ? io : &d2_io_sys;
     c->prepare_sock = prepare_sock;
     c->now_ms = now_ms;
-    if (pthread_mutex_init(d2d_lock_of(c), NULL) != 0) { return -1; }
+    if (pthread_mutex_init(d2d_lock_of(c), NULL) != 0) {
+        memset(c, 0, sizeof *c);
+        return -1;
+    }
+    c->lock_inited = 1;
     return 0;
 }
 
 void d2dial_ctx_destroy(d2dial_ctx_t *c) {
     if (c == NULL) { return; }
-    (void)pthread_mutex_destroy(d2d_lock_of(c));
+    if (c->lock_inited) {
+        (void)pthread_mutex_destroy(d2d_lock_of(c));
+        c->lock_inited = 0;
+    }
     memset(c, 0, sizeof *c);
 }
 
@@ -95,6 +120,9 @@ static void d2d_reset_fields(struct d2d_sess *s) {
     s->drain = NULL;
     s->drain_len = 0;
     s->drain_off = 0;
+    s->tail = NULL;
+    s->tail_len = 0;
+    s->tail_off = 0;
     s->port = 0;
     s->v6 = 0;
     s->phase = (uint8_t)D2D_IDLE;
@@ -125,6 +153,103 @@ static void d2d_close_fd_only(struct d2d_sess *s) {
     s->fd = -1;
 }
 
+static void d2d_tail_free(struct d2d_sess *s) {
+    if (s->tail != NULL) {
+        free(s->tail);
+        s->tail = NULL;
+    }
+    s->tail_len = 0;
+    s->tail_off = 0;
+}
+
+/* Flush relay tail: 1 drained/free, 0 pending (EAGAIN/EINTR/E0), -1 error. */
+static int d2d_tail_flush(struct d2d_sess *s) {
+    if (s->tail == NULL) { return 1; }
+    const d2_io_ops_t *io = d2d_io(s->ctx);
+    if (io == NULL || io->send == NULL || s->fd < 0) { return -1; }
+    while (s->tail_off < s->tail_len) {
+        size_t left = s->tail_len - s->tail_off;
+        ssize_t w = io->send(s->fd, s->tail + s->tail_off, left, 0);
+        if (w > 0) {
+            if ((size_t)w > left) { return -1; }
+            s->tail_off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) { continue; }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { return 0; }
+        if (w == 0) { return 0; }
+        return -1;
+    }
+    d2d_tail_free(s);
+    return 1;
+}
+
+/* Append new bytes after any pending tail; 0 ok (accepted all n), -1 full/alloc fail. */
+static int d2d_tail_append(struct d2d_sess *s, const uint8_t *d, size_t n) {
+    if (n == 0) { return 0; }
+    if (n > D2D_RELAY_TAIL_MAX) { return -1; }
+    if (s->tail != NULL && s->tail_off > 0) {
+        size_t rem = s->tail_len - s->tail_off;
+        if (rem > 0) { memmove(s->tail, s->tail + s->tail_off, rem); }
+        s->tail_len = rem;
+        s->tail_off = 0;
+        if (rem == 0) { d2d_tail_free(s); }
+    }
+    if (s->tail == NULL) {
+        s->tail = malloc(D2D_RELAY_TAIL_MAX);
+        if (s->tail == NULL) { return -1; }
+        s->tail_len = 0;
+        s->tail_off = 0;
+    }
+    if (n > D2D_RELAY_TAIL_MAX - s->tail_len) { return -1; }
+    memcpy(s->tail + s->tail_len, d, n);
+    s->tail_len += n;
+    return 0;
+}
+
+static void d2d_relay_dead(struct d2d_sess *s) {
+    d2d_tail_free(s);
+    d2d_close_fd_only(s);
+    s->phase = (uint8_t)D2D_DEAD;
+}
+
+/* Direct relay write preserving the stack all-or-nothing SEND_* contract. */
+static int d2d_relay_send(struct d2d_sess *s, const uint8_t *d, size_t n) {
+    if (n == 0) { return SEND_OK; }
+    if (d == NULL) { return SEND_FATAL; }
+    const d2_io_ops_t *io = d2d_io(s->ctx);
+    if (io == NULL || io->send == NULL || s->fd < 0) { return SEND_FATAL; }
+    if (s->tail != NULL) {
+        int fr = d2d_tail_flush(s);
+        if (fr < 0) { return SEND_FATAL; }
+        if (s->tail != NULL) {
+            return d2d_tail_append(s, d, n) == 0 ? SEND_OK : SEND_AGAIN;
+        }
+    }
+    if (n > D2D_RELAY_TAIL_MAX) { return SEND_FATAL; }
+    size_t off = 0;
+    while (off < n) {
+        size_t left = n - off;
+        ssize_t w = io->send(s->fd, d + off, left, 0);
+        if (w > 0) {
+            if ((size_t)w > left) { return SEND_FATAL; }
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) { continue; }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (off == 0) { return SEND_AGAIN; }
+            return d2d_tail_append(s, d + off, n - off) == 0 ? SEND_OK : SEND_FATAL;
+        }
+        if (w == 0) {
+            if (off == 0) { return SEND_AGAIN; }
+            return d2d_tail_append(s, d + off, n - off) == 0 ? SEND_OK : SEND_FATAL;
+        }
+        return SEND_FATAL;
+    }
+    return SEND_OK;
+}
+
 /* Release engine attempt block/owned data; never closes a fd returned by the engine. */
 static void d2d_engine_release_locked(struct d2d_sess *s) {
     if (s->att == NULL) { return; }
@@ -146,6 +271,23 @@ static void d2d_clean_fail_locked(struct d2d_sess *s) {
     s->drain = NULL;
     s->drain_len = 0;
     s->drain_off = 0;
+    d2d_tail_free(s);
+    d2d_close_fd_only(s);
+    s->phase = (uint8_t)D2D_DEAD;
+}
+
+/* Clean result with n>0 but new bytes not accepted (allocation/quota failure or
+ * a clean termination that did not hold the presented bytes): manual adapter
+ * must refuse the flow, never enter passthrough on retry. */
+static void d2d_refuse_clean_locked(struct d2d_sess *s) {
+    if (s->att != NULL) {
+        (void)d2_attempt_owned_bytes_release(s->att);
+        d2d_engine_release_locked(s);
+    }
+    s->drain = NULL;
+    s->drain_len = 0;
+    s->drain_off = 0;
+    d2d_tail_free(s);
     d2d_close_fd_only(s);
     s->phase = (uint8_t)D2D_DEAD;
 }
@@ -158,6 +300,7 @@ static int d2d_finish_clean_locked(struct d2d_sess *s) {
     s->drain = NULL;
     s->drain_len = 0;
     s->drain_off = 0;
+    d2d_tail_free(s);
     s->phase = (uint8_t)D2D_RELAY;
     if (s->fin_want && !s->shutdown_done) {
         if (d2d_do_shutdown(s) != 0) {
@@ -233,6 +376,7 @@ static int d2d_settle_applied_locked(struct d2d_sess *s) {
     enum d2_attempt_result res = D2_RESULT_NONE;
     (void)d2_attempt_result(s->att, &res);
     d2d_engine_release_locked(s);
+    d2d_tail_free(s);
     s->phase = (uint8_t)D2D_RELAY;
     if (s->fin_want && !s->shutdown_done) {
         if (d2d_do_shutdown(s) != 0) {
@@ -254,6 +398,7 @@ static void d2d_settle_abort_locked(struct d2d_sess *s) {
     (void)d2_attempt_result(s->att, &res);
     /* Engine closed the fd abortively (att->fd == -1); do not close it twice. */
     d2d_engine_release_locked(s);
+    d2d_tail_free(s);
     s->phase = (uint8_t)D2D_DEAD;
 }
 
@@ -262,6 +407,7 @@ static void d2d_kill_attempt_locked(struct d2d_sess *s) {
         /* Result NONE: d2_attempt_close cancels; committed phase closes via RST. */
         d2d_engine_release_locked(s);
     }
+    d2d_tail_free(s);
     s->phase = (uint8_t)D2D_DEAD;
 }
 
@@ -285,31 +431,6 @@ static int d2d_make_attempt_locked(struct d2d_sess *s) {
     s->att = (d2_attempt_t *)mem;
     s->phase = (uint8_t)D2D_ACTIVE;
     return 0;
-}
-
-/* Direct relay write: all-or-nothing per stack SEND_* contract. */
-static int d2d_send_all(const d2dial_ctx_t *c, int fd, const uint8_t *p, size_t n) {
-    if (n == 0) { return SEND_OK; }
-    if (p == NULL || fd < 0) { return SEND_FATAL; }
-    const d2_io_ops_t *io = d2d_io(c);
-    if (io == NULL || io->send == NULL) { return SEND_FATAL; }
-    size_t off = 0;
-    while (off < n) {
-        size_t left = n - off;
-        ssize_t w = io->send(fd, p + off, left, 0);
-        if (w > 0) {
-            if ((size_t)w > left) { return SEND_FATAL; }
-            off += (size_t)w;
-            continue;
-        }
-        if (w < 0 && errno == EINTR) { continue; }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return off == 0 ? SEND_AGAIN : SEND_FATAL;
-        }
-        if (w == 0) { return off == 0 ? SEND_AGAIN : SEND_FATAL; }
-        return SEND_FATAL;
-    }
-    return SEND_OK;
 }
 
 static const char *d2d_peer(const void *ctx) {
@@ -450,6 +571,7 @@ static void d2d_close(void *sess) {
     } else if (s->att != NULL) {
         s->att = NULL;
     }
+    d2d_tail_free(s);
     if (s->fd >= 0 && (c != NULL || s->phase != (uint8_t)D2D_IDLE)) {
         d2d_close_fd_only(s);
     }
@@ -471,15 +593,11 @@ static int d2d_send(const void *ctx, void *sess, const struct flow_key *k, int u
             s->phase = (uint8_t)D2D_RELAY;
             return SEND_OK;
         }
-        if (n > D2_FLIGHT_MAX) {
-            s->phase = (uint8_t)D2D_RELAY;
-            int sr = d2d_send_all(c, s->fd, d, n);
-            if (sr == SEND_FATAL) { s->phase = (uint8_t)D2D_DEAD; }
-            return sr;
-        }
         (void)pthread_mutex_lock(d2d_lock_of(c));
         if (d2d_make_attempt_locked(s) != 0) {
             (void)pthread_mutex_unlock(d2d_lock_of(c));
+            d2d_tail_free(s);
+            d2d_close_fd_only(s);
             s->phase = (uint8_t)D2D_DEAD;
             return SEND_FATAL;
         }
@@ -497,14 +615,16 @@ static int d2d_send(const void *ctx, void *sess, const struct flow_key *k, int u
             enum d2_attempt_result r = d2_attempt_peek_result(s->att);
             if (r == D2_RESULT_NOT_APPLICABLE || r == D2_RESULT_LOCAL_ERROR_CLEAN) {
                 size_t olen = 0;
-                (void)d2_attempt_owned_bytes(s->att, &olen);
+                const uint8_t *owned = d2_attempt_owned_bytes(s->att, &olen);
                 int accepted_new = (n == 0) ||
-                                   (before <= SIZE_MAX - n && olen == before + n);
-                d2d_settle_clean_locked(s);
-                if (s->phase == (uint8_t)D2D_DEAD) {
+                                   (before <= SIZE_MAX - n && olen == before + n &&
+                                    (n == 0 || owned != NULL));
+                if (!accepted_new) {
+                    d2d_refuse_clean_locked(s);
                     out = SEND_FATAL;
                 } else {
-                    out = accepted_new ? SEND_OK : SEND_AGAIN;
+                    d2d_settle_clean_locked(s);
+                    out = s->phase == (uint8_t)D2D_DEAD ? SEND_FATAL : SEND_OK;
                 }
             } else if (r == D2_RESULT_APPLIED) {
                 out = d2d_settle_applied_locked(s) == 0 ? SEND_OK : SEND_FATAL;
@@ -542,14 +662,16 @@ static int d2d_send(const void *ctx, void *sess, const struct flow_key *k, int u
             enum d2_attempt_result r = d2_attempt_peek_result(s->att);
             if (r == D2_RESULT_NOT_APPLICABLE || r == D2_RESULT_LOCAL_ERROR_CLEAN) {
                 size_t olen = 0;
-                (void)d2_attempt_owned_bytes(s->att, &olen);
+                const uint8_t *owned = d2_attempt_owned_bytes(s->att, &olen);
                 int accepted_new = (n == 0) ||
-                                   (before <= SIZE_MAX - n && olen == before + n);
-                d2d_settle_clean_locked(s);
-                if (s->phase == (uint8_t)D2D_DEAD) {
+                                   (before <= SIZE_MAX - n && olen == before + n &&
+                                    (n == 0 || owned != NULL));
+                if (!accepted_new) {
+                    d2d_refuse_clean_locked(s);
                     out = SEND_FATAL;
                 } else {
-                    out = accepted_new ? SEND_OK : SEND_AGAIN;
+                    d2d_settle_clean_locked(s);
+                    out = s->phase == (uint8_t)D2D_DEAD ? SEND_FATAL : SEND_OK;
                 }
             } else if (r == D2_RESULT_APPLIED) {
                 out = d2d_settle_applied_locked(s) == 0 ? SEND_OK : SEND_FATAL;
@@ -574,15 +696,15 @@ static int d2d_send(const void *ctx, void *sess, const struct flow_key *k, int u
         (void)pthread_mutex_unlock(d2d_lock_of(c));
         if (st == (uint8_t)D2D_DEAD) { return SEND_FATAL; }
         if (st == (uint8_t)D2D_CLEAN_DRAIN) { return SEND_AGAIN; }
-        int sr = d2d_send_all(c, s->fd, d, n);
-        if (sr == SEND_FATAL) { s->phase = (uint8_t)D2D_DEAD; }
+        int sr = d2d_relay_send(s, d, n);
+        if (sr == SEND_FATAL) { d2d_relay_dead(s); }
         return sr;
     }
 
     if (s->phase == (uint8_t)D2D_RELAY) {
         if (n == 0) { return SEND_OK; }
-        int sr = d2d_send_all(c, s->fd, d, n);
-        if (sr == SEND_FATAL) { s->phase = (uint8_t)D2D_DEAD; }
+        int sr = d2d_relay_send(s, d, n);
+        if (sr == SEND_FATAL) { d2d_relay_dead(s); }
         return sr;
     }
 
@@ -591,7 +713,7 @@ static int d2d_send(const void *ctx, void *sess, const struct flow_key *k, int u
 
 static int d2d_due(void *sess, uint64_t now_ms, int *next_ms) {
     if (next_ms == NULL) { return SEND_FATAL; }
-    *next_ms = -2;
+    *next_ms = -1;
     struct d2d_sess *s = sess;
     if (s == NULL || s->ctx == NULL) { return SEND_FATAL; }
     const d2dial_ctx_t *c = s->ctx;
@@ -601,6 +723,7 @@ static int d2d_due(void *sess, uint64_t now_ms, int *next_ms) {
         if (s->att == NULL) {
             (void)pthread_mutex_unlock(d2d_lock_of(c));
             s->phase = (uint8_t)D2D_DEAD;
+            *next_ms = -2;
             return SEND_FATAL;
         }
         int rc = d2_attempt_due(s->att, now_ms, next_ms);
@@ -616,15 +739,17 @@ static int d2d_due(void *sess, uint64_t now_ms, int *next_ms) {
             d2d_settle_clean_locked(s);
             if (s->phase == (uint8_t)D2D_DEAD) {
                 out = SEND_FATAL;
-                *next_ms = -2;
+                *next_ms = -1;
             } else if (s->phase == (uint8_t)D2D_CLEAN_DRAIN) {
                 *next_ms = 0;
             } else {
-                *next_ms = -2;
+                /* Relay idle: -1 (not -2) keeps the stack's no_due clear so a
+                 * later partial relay write can arm EPOLLOUT through due(). */
+                *next_ms = -1;
             }
         } else if (r == D2_RESULT_APPLIED) {
-            if (d2d_settle_applied_locked(s) != 0) { out = SEND_FATAL; }
-            *next_ms = -2;
+            if (d2d_settle_applied_locked(s) != 0) { out = SEND_FATAL; *next_ms = -1; }
+            else { *next_ms = -1; }
         } else if (r == D2_RESULT_LOCAL_ABORT || r == D2_RESULT_TRANSPORT_FAILURE ||
                    r == D2_RESULT_CANCELLED) {
             d2d_settle_abort_locked(s);
@@ -643,19 +768,47 @@ static int d2d_due(void *sess, uint64_t now_ms, int *next_ms) {
         int st = s->phase;
         (void)pthread_mutex_unlock(d2d_lock_of(c));
         if (fr < 0 || st == (uint8_t)D2D_DEAD) {
-            *next_ms = -2;
+            *next_ms = -1;
             return SEND_FATAL;
         }
         if (st == (uint8_t)D2D_CLEAN_DRAIN) {
             *next_ms = 0;
             return SEND_OK;
         }
-        *next_ms = -2;
+        *next_ms = -1;
         return SEND_OK;
     }
 
-    if (s->phase == (uint8_t)D2D_DEAD) { return SEND_FATAL; }
-    *next_ms = -2;
+    if (s->phase == (uint8_t)D2D_RELAY) {
+        if (s->tail != NULL) {
+            int fr = d2d_tail_flush(s);
+            if (fr < 0) {
+                d2d_relay_dead(s);
+                *next_ms = -1;
+                return SEND_FATAL;
+            }
+            if (s->tail != NULL) {
+                *next_ms = 0;
+                return SEND_OK;
+            }
+        }
+        if (s->fin_want && !s->shutdown_done) {
+            if (d2d_do_shutdown(s) != 0) {
+                d2d_relay_dead(s);
+                *next_ms = -1;
+                return SEND_FATAL;
+            }
+            s->shutdown_done = 1;
+        }
+        *next_ms = -1;
+        return SEND_OK;
+    }
+
+    if (s->phase == (uint8_t)D2D_DEAD) {
+        *next_ms = -1;
+        return SEND_FATAL;
+    }
+    *next_ms = -1;
     return SEND_OK;
 }
 
@@ -727,7 +880,7 @@ static int d2d_finish(const void *ctx, void *sess) {
         s->phase = (uint8_t)D2D_RELAY;
         s->fin_want = 1;
         if (d2d_do_shutdown(s) != 0) {
-            s->phase = (uint8_t)D2D_DEAD;
+            d2d_relay_dead(s);
             return SEND_FATAL;
         }
         s->shutdown_done = 1;
@@ -735,9 +888,21 @@ static int d2d_finish(const void *ctx, void *sess) {
     }
     if (s->phase == (uint8_t)D2D_RELAY) {
         s->fin_want = 1;
+        if (s->tail != NULL) {
+            int fr = d2d_tail_flush(s);
+            if (fr < 0) {
+                d2d_relay_dead(s);
+                return SEND_FATAL;
+            }
+            if (s->tail != NULL) {
+                /* Accepted tail still pending: defer shutdown; due()/EPOLLOUT
+                 * flushes it and performs SHUT_WR once drained. */
+                return SEND_OK;
+            }
+        }
         if (s->shutdown_done) { return SEND_OK; }
         if (d2d_do_shutdown(s) != 0) {
-            s->phase = (uint8_t)D2D_DEAD;
+            d2d_relay_dead(s);
             return SEND_FATAL;
         }
         s->shutdown_done = 1;
@@ -790,6 +955,12 @@ static int d2d_finish(const void *ctx, void *sess) {
     return SEND_FATAL;
 }
 
+static size_t d2d_up_write(const void *ctx, void *sess) {
+    (void)ctx;
+    (void)sess;
+    return D2D_UP_WRITE_MAX;
+}
+
 static size_t d2d_dgram_frame(const void *ctx, const void *sess, const unsigned char *p,
                               size_t n, unsigned char *out, size_t cap) {
     (void)ctx;
@@ -827,6 +998,7 @@ const struct dialer_ops desync_dialer2 = {
     .has_data = d2d_has_data,
     .flow_open = d2d_flow_open,
     .send = d2d_send,
+    .up_write = d2d_up_write,
     .finish = d2d_finish,
     .due = d2d_due,
     .dgram_frame = d2d_dgram_frame,

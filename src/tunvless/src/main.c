@@ -1242,15 +1242,41 @@ static int run_desync(void) {
 
 /* ---- manual Desync2 (flow-only) ------------------------------------------------------- */
 
+static pthread_mutex_t g_d2_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static d2_boot_t g_d2_boot;
 static d2dial_ctx_t g_d2_dctx;
 static int g_d2_live;
+static int g_d2_signal_stop;
 
+static void d2_set_live(int live) {
+    pthread_mutex_lock(&g_d2_life_mu);
+    g_d2_live = live;
+    pthread_mutex_unlock(&g_d2_life_mu);
+}
+
+/* Only one thread may take ownership of ctx/pool/registry and destroy them. */
 static void d2_release_all(void) {
-    if (!g_d2_live) return;
+    int live;
+    pthread_mutex_lock(&g_d2_life_mu);
+    live = g_d2_live;
     g_d2_live = 0;
+    pthread_mutex_unlock(&g_d2_life_mu);
+    if (!live) return;
     d2dial_ctx_destroy(&g_d2_dctx);
     d2_boot_free(&g_d2_boot);
+}
+
+/*
+ * stop_waiter runs after stack_stop()'s bounded wait, not after connector
+ * threads are joined; destroying ctx/pool/registry here could race worker or
+ * connector threads.  Claim ownership (so main's return cleanup cannot free
+ * concurrently), skip destruction and let _exit release the process.
+ */
+static void d2_stop_hook(void) {
+    pthread_mutex_lock(&g_d2_life_mu);
+    g_d2_signal_stop = 1;
+    g_d2_live = 0;
+    pthread_mutex_unlock(&g_d2_life_mu);
 }
 
 static void d2_close_snapshot_fd(void) {
@@ -1288,15 +1314,15 @@ static int run_desync2(void) {
         fprintf(stderr, LOG_E "desync2: %s\n", why);
         return 2;
     }
-    g_d2_live = 1;
     if (d2dial_ctx_init(&g_d2_dctx, &g_d2_boot.pool, g_d2_boot.view.ir, &d2_io_sys,
                         tr_sock_prepare, NULL) != 0) {
         ctl_emit_bad_config(CTL_D2_BAD_OTHER, "cannot initialize Desync2 dialer");
         fprintf(stderr, LOG_E "desync2: cannot initialize dialer\n");
-        g_d2_live = 0;
         d2_boot_free(&g_d2_boot);
         return 2;
     }
+    g_d2_signal_stop = 0;
+    d2_set_live(1);
     if (g.desync2_await_start) {
         ctl_emit_d2_prepared();
         if (d2_boot_await_start(STDIN_FILENO) != 0) {
@@ -1307,7 +1333,7 @@ static int run_desync2(void) {
             return 2;
         }
     }
-    g_stop_hook = d2_release_all;
+    g_stop_hook = d2_stop_hook;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
     struct dialer d;
@@ -1316,8 +1342,15 @@ static int run_desync2(void) {
     d.ctx = &g_d2_dctx;
     d.silence_s = g.silence_s;
     rc = stack_run(&g.tc, &d, desync2_ready, NULL);
+    int sig_stop;
+    pthread_mutex_lock(&g_d2_life_mu);
+    sig_stop = g_d2_signal_stop;
+    pthread_mutex_unlock(&g_d2_life_mu);
+    /* Normal return means stack_run joined its worker loops (and waited for
+     * connector jobs); a signal stop exits via stop_waiter without freeing
+     * under still-unwinding threads. */
+    if (!sig_stop) d2_release_all();
     kept_remove();
-    d2_release_all();
     return rc;
 }
 
