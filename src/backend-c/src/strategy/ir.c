@@ -30,6 +30,9 @@ static firc_err_t ir_inval(char *why, size_t cap, const char *fmt, ...) {
     return FIRC_ERR_INVAL;
 }
 
+/* IR wire magic as fixed binary bytes (not a NUL-terminated string). */
+static const uint8_t k_ir_magic[FIRC_D2_IR_MAGIC_LEN] = FIRC_D2_IR_MAGIC;
+
 static firc_err_t ir_fail(firc_err_t code, char *why, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
 
@@ -917,7 +920,7 @@ static bool ir_wire_emit(const firc_d2_ir_t *ir, uint8_t *out, size_t len) {
     if (w.len != len || w.len > UINT32_MAX) { return false; }
     uint8_t body_sha[32];
     firc_sha256(out + FIRC_D2_IR_HEADER_LEN, w.len - FIRC_D2_IR_HEADER_LEN, body_sha);
-    memcpy(out, FIRC_D2_IR_MAGIC, FIRC_D2_IR_MAGIC_LEN);
+    memcpy(out, k_ir_magic, sizeof k_ir_magic);
     wr16le(out + 8, ir->abi_version);
     wr16le(out + 10, ir->schema_version);
     wr32le(out + 12, (uint32_t)w.len);
@@ -1049,7 +1052,7 @@ static firc_err_t ir_scan_wire(const uint8_t *data, size_t len, ir_wire_scan_t *
     if (len > FIRC_D2_IR_WIRE_MAX_BYTES || !firc_strategy_limits_serialized_ok(len)) {
         return ir_fail(FIRC_ERR_LIMIT, why, why_cap, "IR wire exceeds limit");
     }
-    if (memcmp(data, FIRC_D2_IR_MAGIC, FIRC_D2_IR_MAGIC_LEN) != 0) {
+    if (memcmp(data, k_ir_magic, sizeof k_ir_magic) != 0) {
         return ir_inval(why, why_cap, "bad IR magic");
     }
     uint16_t abi = rd16le(data + 8);

@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cjson/cJSON.h>
+
 #include "firc/hash.h"
 #include "firc/strategy.h"
 #include "firc/strategy_snapshot.h"
@@ -14,7 +16,12 @@
  * Allocator fault injection and resident/peak accounting for the strategy
  * module.  The test binary is linked with
  *   --wrap=malloc --wrap=calloc --wrap=realloc --wrap=strdup --wrap=free
- * so every strategy/cJSON allocation goes through the tracker below.
+ * so every strategy allocation goes through the tracker below.  cJSON lives
+ * in shared libcjson, whose internal libc malloc/free calls would bypass
+ * --wrap on their own; json_strict.c installs process-wide cJSON hooks that
+ * delegate to libc malloc/free, and in this executable those calls bind to
+ * __wrap_malloc/__wrap_free.  Direct cJSON_Parse calls and firc_js_parse DOM
+ * allocations are therefore tracked and fault-injectable too.
  */
 
 void *__real_malloc(size_t n);
@@ -185,6 +192,20 @@ static void disarm(void) {
 
 static long alloc_seen(void) { return g_alloc_index; }
 
+/* Count the allocations of a direct cJSON parse.  firc_js_parse uses the same
+ * hook allocator and DOM allocation sequence, so this gives the number of
+ * cJSON-internal allocations for a document without hardcoding a cJSON
+ * version's internal node layout. */
+static long cjson_parse_alloc_count(const char *doc) {
+    arm_from(1000000L);
+    cJSON *root = cJSON_Parse(doc);
+    long n = alloc_seen();
+    disarm();
+    if (root == NULL) { return -1; }
+    cJSON_Delete(root);
+    return n;
+}
+
 /* ---- test documents ----------------------------------------------------- */
 
 static char *minimal_doc(const char *name, int variant) {
@@ -353,8 +374,9 @@ TEST compile_fault_injection_is_atomic_and_leak_free(void) {
             break;
         }
         ASSERT(s == NULL);
-        ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
-        if (r == FIRC_ERR_NOMEM) { ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind); }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+        ASSERT(err.field[0] != '\0' && err.why[0] != '\0');
         ASSERT(seen > at);
         ASSERT_EQ(base_bytes, live_bytes());
         ASSERT_EQ(base_count, live_count());
@@ -593,8 +615,9 @@ TEST catalog_add_d2_json_fault_injection_rolls_back(void) {
             reached_success = true;
             break;
         }
-        ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
-        if (r == FIRC_ERR_NOMEM) { ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind); }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind);
+        ASSERT(ferr.field[0] != '\0' && ferr.why[0] != '\0');
         ASSERT(seen > at);
         ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
         ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
@@ -1530,6 +1553,248 @@ TEST decode_peak_and_zero_workspace_bounds(void) {
     PASS();
 }
 
+TEST cjson_internal_allocations_are_intercepted(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    static const char json[] = "{\"a\":[1,2,3],\"b\":{\"c\":\"text\",\"d\":true}}";
+
+    /* A plain cJSON_Parse (not via strategy code) allocates its DOM through
+     * the process-wide hooks, so the wrapped allocator sees live memory. */
+    cJSON *root = cJSON_Parse(json);
+    ASSERT(root != NULL);
+    ASSERT(live_bytes() > outer_bytes);
+    cJSON_Delete(root);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+
+    /* Every cJSON DOM malloc fails under wrapper injection and the partial
+     * DOM is freed through the wrapped free hook with no leak. */
+    bool reached_success = false;
+    for (long at = 0; at < 10000; at++) {
+        cJSON *out = (cJSON *)(uintptr_t)1;
+        arm_from(at);
+        out = cJSON_Parse(json);
+        long seen = alloc_seen();
+        disarm();
+        if (out != NULL) {
+            ASSERT(at > 0);
+            ASSERT(seen > 0);
+            cJSON_Delete(out);
+            ASSERT_EQ(outer_bytes, live_bytes());
+            ASSERT_EQ(outer_count, live_count());
+            reached_success = true;
+            break;
+        }
+        ASSERT(seen > at);
+        ASSERT_EQ(outer_bytes, live_bytes());
+        ASSERT_EQ(outer_count, live_count());
+    }
+    ASSERT(reached_success);
+    PASS();
+}
+
+TEST compile_cjson_dom_oom_is_nomem_other_and_resets_tls(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    char *doc = complex_doc("cjsonoom", 401);
+    ASSERT(doc != NULL);
+    size_t len = strlen(doc);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    long dom_allocs = cjson_parse_alloc_count(doc);
+    ASSERT(dom_allocs > 0);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* Allocation 0 is firc_js_parse's input copy; indices 1..dom_allocs are
+     * the cJSON DOM allocations inside cJSON_ParseWithLengthOpts. */
+    for (long at = 1; at <= dom_allocs; at++) {
+        firc_d2_strategy_t *s = (firc_d2_strategy_t *)(uintptr_t)1;
+        firc_strategy_error_t err;
+        memset(&err, 0x5a, sizeof err);
+        arm_from(at);
+        firc_err_t r = firc_d2_strategy_compile(doc, len, &s, &err);
+        long seen = alloc_seen();
+        disarm();
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(s == NULL);
+        ASSERT(seen > at);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+        ASSERT_STR_EQ("document", err.field);
+        ASSERT_STR_EQ("out of memory", err.why);
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+
+    /* A failed cJSON allocation immediately followed by malformed JSON on the
+     * same thread must stay INVAL/DOC_LIMIT with "invalid JSON", not out of
+     * memory: the thread-local cJSON OOM flag cannot leak across calls. */
+    const char *bad_doc = "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\",}";
+    firc_d2_strategy_t *s = (firc_d2_strategy_t *)(uintptr_t)1;
+    firc_strategy_error_t err;
+    arm_from(1);
+    firc_err_t oom_r = firc_d2_strategy_compile(doc, len, &s, &err);
+    disarm();
+    ASSERT_EQ(FIRC_ERR_NOMEM, oom_r);
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT_STR_EQ("out of memory", err.why);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    memset(&err, 0x5a, sizeof err);
+    firc_err_t bad_r = firc_d2_strategy_compile(bad_doc, strlen(bad_doc), &s, &err);
+    ASSERT_EQ(FIRC_ERR_INVAL, bad_r);
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    ASSERT_STR_EQ("invalid JSON", err.why);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* Malformed JSON is not sticky either; a valid compile succeeds. */
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    memset(&err, 0x5a, sizeof err);
+    firc_err_t ok_r = firc_d2_strategy_compile(doc, len, &s, &err);
+    ASSERT_EQ(FIRC_OK, ok_r);
+    ASSERT(s != NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_NONE, err.kind);
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
+    firc_d2_strategy_free(s);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+    free(doc);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST add_d2_json_and_batch_cjson_dom_oom_roll_back(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_error_t err;
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    char *doc = complex_doc("domadd", 402);
+    char *doc_b = minimal_doc("dombatch", 403);
+    ASSERT(doc != NULL && doc_b != NULL);
+    const char *bad_doc = "{\"format\":\"firc.strategy/v1\",\"engine\":\"desync2\",}";
+
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    size_t base_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t base_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+
+    long dom_allocs = cjson_parse_alloc_count(doc);
+    ASSERT(dom_allocs > 0);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* add_d2_json: allocation 0 is compile's input copy; 1..dom_allocs are
+     * cJSON DOM allocations.  Each cJSON OOM must be NOMEM/OTHER with the
+     * catalog count/resident/D2 accounting unchanged and no leaks. */
+    for (long at = 1; at <= dom_allocs; at++) {
+        firc_strategy_error_t ferr;
+        memset(&ferr, 0x5a, sizeof ferr);
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "domoom", &ferr);
+        long seen = alloc_seen();
+        disarm();
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(seen > at);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind);
+        ASSERT_STR_EQ("document", ferr.field);
+        ASSERT_STR_EQ("out of memory", ferr.why);
+        ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+
+    /* Batch load: failure inside the first source's cJSON DOM is reported as
+     * NOMEM/OTHER for that source and for the overall call; every source
+     * result has kind OTHER and the catalog stays unchanged. */
+    firc_strategy_d2_source_t sources[2] = {
+        {doc, strlen(doc), "a"},
+        {doc_b, strlen(doc_b), "b"},
+    };
+    long first_dom_allocs = cjson_parse_alloc_count(doc);
+    ASSERT(first_dom_allocs > 0);
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+    for (long at = 1; at <= first_dom_allocs; at++) {
+        firc_strategy_source_result_t results[2];
+        memset(results, 0x5a, sizeof results);
+        firc_strategy_error_t ferr;
+        memset(&ferr, 0x5a, sizeof ferr);
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_load_d2_batch(cat, sources, 2, results, &ferr);
+        long seen = alloc_seen();
+        disarm();
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT(seen > at);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind);
+        ASSERT_STR_EQ("document", ferr.field);
+        ASSERT_STR_EQ("out of memory", ferr.why);
+        for (size_t i = 0; i < 2; i++) {
+            ASSERT_EQ(FIRC_ERR_NOMEM, results[i].error);
+            ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, results[i].kind);
+            ASSERT(!results[i].valid && !results[i].staged);
+            ASSERT_STR_EQ("document", results[i].field);
+            ASSERT_STR_EQ("out of memory", results[i].why);
+        }
+        ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+
+    /* Malformed JSON in a batch after cJSON OOM stays INVAL/DOC_LIMIT with
+     * "invalid JSON"; the valid sibling is reported valid/not staged and the
+     * failed batch frees its staged strategy. */
+    firc_strategy_d2_source_t mixed[2] = {
+        {bad_doc, strlen(bad_doc), "bad"},
+        {doc_b, strlen(doc_b), "good"},
+    };
+    firc_strategy_source_result_t results[2];
+    memset(results, 0x5a, sizeof results);
+    memset(&err, 0x5a, sizeof err);
+    firc_err_t mixed_r = firc_strategy_catalog_load_d2_batch(cat, mixed, 2, results, &err);
+    ASSERT_EQ(FIRC_ERR_INVAL, mixed_r);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    ASSERT_STR_EQ("document", err.field);
+    ASSERT_STR_EQ("invalid JSON", err.why);
+    ASSERT_EQ(FIRC_ERR_INVAL, results[0].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, results[0].kind);
+    ASSERT(!results[0].valid && !results[0].staged);
+    ASSERT_STR_EQ("invalid JSON", results[0].why);
+    ASSERT_EQ(FIRC_OK, results[1].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_NONE, results[1].kind);
+    ASSERT(results[1].valid && !results[1].staged);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+    ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+    ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* Catalog remains usable: a valid add succeeds after the OOM sweeps. */
+    memset(&err, 0x5a, sizeof err);
+    ASSERT_EQ(FIRC_OK,
+              firc_strategy_catalog_add_d2_json(cat, doc_b, strlen(doc_b), "afteroom", &err));
+    ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+    ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) > base_d2_resident);
+    firc_strategy_catalog_free(cat);
+    free(doc);
+    free(doc_b);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1549,5 +1814,8 @@ int main(int argc, char **argv) {
     RUN_TEST(error_kind_contract_api_arguments_and_nomem);
     RUN_TEST(accounting_is_conservative_upper_bound_of_tracked_allocations);
     RUN_TEST(decode_peak_and_zero_workspace_bounds);
+    RUN_TEST(cjson_internal_allocations_are_intercepted);
+    RUN_TEST(compile_cjson_dom_oom_is_nomem_other_and_resets_tls);
+    RUN_TEST(add_d2_json_and_batch_cjson_dom_oom_roll_back);
     GREATEST_MAIN_END();
 }

@@ -8,6 +8,49 @@
 
 #include "firc/utf8.h"
 
+/*
+ * cJSON has one process-global allocator hook pair (cJSON_InitHooks).  An
+ * audit of every cJSON consumer in src/backend-c (API/HTTP, crypto/jwt,
+ * interfaces, subscriptions, tunnels, update, main, strategy and tests) found
+ * no cJSON_InitHooks call, no custom cJSON_Hooks, and no constructor or
+ * pre-main code that parses JSON; all consumers used cJSON's default libc
+ * malloc/free hooks.  These hooks are installed exactly once here, in a
+ * constructor that runs before main (and therefore before any thread or
+ * parse), and are never changed again for the process lifetime.
+ *
+ * Both wrappers delegate directly to libc malloc/free, leaving allocation
+ * semantics unchanged for every consumer: memory returned by the hook is
+ * still ordinary libc-freeable memory (including cJSON_Print output), and the
+ * free wrapper calls libc free, so an object allocated before the hooks were
+ * installed would still be freed safely with the matching allocator.  Because
+ * the allocator is no longer the exact libc pair, cJSON leaves its internal
+ * realloc hook NULL and uses allocate/copy/deallocate for print buffer growth.
+ *
+ * cjson_alloc_failed is thread-local and is cleared immediately before and
+ * immediately after each firc_js_parse, so a failure in another thread or an
+ * earlier cJSON call cannot leave stale OOM state.
+ */
+static _Thread_local bool cjson_alloc_failed;
+
+static void *firc_cjson_alloc(size_t size) {
+    void *p = malloc(size);
+    if (p == NULL) { cjson_alloc_failed = true; }
+    return p;
+}
+
+static void firc_cjson_free(void *ptr) {
+    free(ptr);
+}
+
+static void firc_cjson_install_hooks(void) __attribute__((constructor));
+
+static void firc_cjson_install_hooks(void) {
+    cJSON_Hooks hooks;
+    hooks.malloc_fn = firc_cjson_alloc;
+    hooks.free_fn = firc_cjson_free;
+    cJSON_InitHooks(&hooks);
+}
+
 void firc_strategy_error_clear(firc_strategy_error_t *err) {
     if (err == NULL) { return; }
     err->kind = FIRC_STRATEGY_ERROR_NONE;
@@ -253,10 +296,18 @@ firc_err_t firc_js_parse(const char *body, size_t len, firc_js_doc_t *doc,
         return scan;
     }
     const char *end = NULL;
+    cjson_alloc_failed = false;
     cJSON *root = cJSON_ParseWithLengthOpts(copy, len + 1, &end, 1);
+    bool parse_oom = cjson_alloc_failed;
+    cjson_alloc_failed = false;
     if (root == NULL) {
-        firc_js_error(err, "document", "invalid JSON");
         free(copy);
+        if (parse_oom) {
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "document", "%s",
+                               firc_err_str(FIRC_ERR_NOMEM));
+            return FIRC_ERR_NOMEM;
+        }
+        firc_js_error(err, "document", "invalid JSON");
         return FIRC_ERR_INVAL;
     }
     if (end != copy + len) {

@@ -8,6 +8,10 @@
 #include "firc/hash.h"
 #include "internal.h"
 
+/* Snapshot wire magic as fixed binary bytes (not a NUL-terminated string). */
+static const uint8_t k_snapshot_magic[FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN] =
+    FIRC_STRATEGY_SNAPSHOT_MAGIC;
+
 static firc_err_t snap_fail(firc_strategy_error_t *err, firc_strategy_error_kind_t kind,
                             firc_err_t code, const char *field, const char *fmt, ...)
     __attribute__((format(printf, 5, 6)));
@@ -16,14 +20,7 @@ static firc_err_t snap_fail(firc_strategy_error_t *err, firc_strategy_error_kind
                             firc_err_t code, const char *field, const char *fmt, ...) {
     if (err != NULL) {
         err->kind = kind;
-        size_t i = 0;
-        if (field != NULL) {
-            while (field[i] != '\0' && i + 1u < sizeof err->field) {
-                err->field[i] = field[i];
-                i++;
-            }
-        }
-        err->field[i] = '\0';
+        snprintf(err->field, sizeof err->field, "%s", field != NULL ? field : "");
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(err->why, sizeof err->why, fmt, ap);
@@ -290,7 +287,7 @@ firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
     uint8_t body_sha[32];
     firc_sha256(buf + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
                 total - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, body_sha);
-    memcpy(buf, FIRC_STRATEGY_SNAPSHOT_MAGIC, FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN);
+    memcpy(buf, k_snapshot_magic, sizeof k_snapshot_magic);
     wr16le(buf + 8, (uint16_t)FIRC_STRATEGY_SNAPSHOT_ABI_VERSION);
     wr16le(buf + 10, 0u);
     wr32le(buf + 12, (uint32_t)total);
@@ -406,7 +403,7 @@ static firc_err_t snapshot_preflight(const uint8_t *data, size_t len, snap_prefl
         return snap_fail(err, FIRC_STRATEGY_ERROR_SET_LIMIT, FIRC_ERR_LIMIT, "snapshot",
                          "snapshot exceeds serialized limit");
     }
-    if (memcmp(data, FIRC_STRATEGY_SNAPSHOT_MAGIC, FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN) != 0) {
+    if (memcmp(data, k_snapshot_magic, sizeof k_snapshot_magic) != 0) {
         return snap_fail(err, FIRC_STRATEGY_ERROR_DOC_LIMIT, FIRC_ERR_INVAL, "snapshot",
                          "bad snapshot magic");
     }
