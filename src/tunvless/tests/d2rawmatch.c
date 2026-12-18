@@ -2792,10 +2792,10 @@ static void test_repair_happy(void) {
                  fr.log[2].kind == FR_K_GETSOCKOPT && fr.log[2].opt == SO_SNDBUF &&
                  fr.log[3].kind == FR_K_SETSOCKOPT && fr.log[3].opt == TCP_REPAIR &&
                  fr.log[3].val == TCP_REPAIR_ON && fr.log[4].kind == FR_K_SETSOCKOPT &&
-                 fr.log[4].opt == TCP_REPAIR_QUEUE && fr.log[4].val == TCP_SEND_QUEUE &&
+                 fr.log[4].opt == TCP_REPAIR_QUEUE && fr.log[4].val == D2_TCP_SEND_QUEUE &&
                  fr.log[5].kind == FR_K_GETSOCKOPT && fr.log[5].opt == TCP_QUEUE_SEQ &&
                  fr.log[6].kind == FR_K_SETSOCKOPT && fr.log[6].opt == TCP_REPAIR_QUEUE &&
-                 fr.log[6].val == TCP_RECV_QUEUE && fr.log[7].kind == FR_K_GETSOCKOPT &&
+                 fr.log[6].val == D2_TCP_RECV_QUEUE && fr.log[7].kind == FR_K_GETSOCKOPT &&
                  fr.log[7].opt == TCP_QUEUE_SEQ && fr.log[7].fd == FR_TCP_FD;
     }
     check_ok("repair prepare: exact order/arguments (lease, SO_SNDBUF, repair ON, queues)", seq_ok);
@@ -2805,7 +2805,7 @@ static void test_repair_happy(void) {
     check("repair queue: phase QUEUED", D2_REPAIR_QUEUED, d2_repair_phase(&rep));
     check("repair queue: select SEND then one write", 1,
           fr.log_count == 10 && fr.log[8].kind == FR_K_SETSOCKOPT &&
-              fr.log[8].opt == TCP_REPAIR_QUEUE && fr.log[8].val == TCP_SEND_QUEUE &&
+              fr.log[8].opt == TCP_REPAIR_QUEUE && fr.log[8].val == D2_TCP_SEND_QUEUE &&
               fr.log[9].kind == FR_K_WRITE && fr.log[9].fd == FR_TCP_FD &&
               fr.log[9].len == 82);
     check("repair queue: single full write", 1,

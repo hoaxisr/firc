@@ -1505,7 +1505,7 @@ enum d2_repair_status d2_repair_prepare(const d2_raw_ops_t *ops, d2_repair_t *r,
     r->phase = D2_REPAIR_IN_REPAIR;
 
     /* 4. Snapshot SEND then RECV queue sequences before queueing. */
-    int qsend = TCP_SEND_QUEUE;
+    int qsend = D2_TCP_SEND_QUEUE;
     uint32_t seq = 0;
     socklen_t slen = (socklen_t)sizeof seq;
     if (ops->setsockopt(tcp_fd, IPPROTO_TCP, TCP_REPAIR_QUEUE, &qsend,
@@ -1517,7 +1517,7 @@ enum d2_repair_status d2_repair_prepare(const d2_raw_ops_t *ops, d2_repair_t *r,
         return D2_REPAIR_ERR_SNAPSHOT;
     }
     r->snd_nxt = seq;
-    int qrecv = TCP_RECV_QUEUE;
+    int qrecv = D2_TCP_RECV_QUEUE;
     seq = 0;
     slen = (socklen_t)sizeof seq;
     if (ops->setsockopt(tcp_fd, IPPROTO_TCP, TCP_REPAIR_QUEUE, &qrecv,
@@ -1544,7 +1544,7 @@ enum d2_repair_status d2_repair_queue(const d2_raw_ops_t *ops, d2_repair_t *r, i
         set_why(why, why_cap, "queue called outside IN_REPAIR or wrong length");
         return D2_REPAIR_ERR_STATE;
     }
-    int qsend = TCP_SEND_QUEUE;
+    int qsend = D2_TCP_SEND_QUEUE;
     if (ops->setsockopt(tcp_fd, IPPROTO_TCP, TCP_REPAIR_QUEUE, &qsend,
                         (socklen_t)sizeof qsend) != 0) {
         repair_abort_tcp(ops, r, tcp_fd);

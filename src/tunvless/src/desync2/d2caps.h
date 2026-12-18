@@ -64,11 +64,11 @@
 #ifndef TCP_REPAIR_OFF_NO_WP
 #define TCP_REPAIR_OFF_NO_WP (-1)
 #endif
-#ifndef TCP_SEND_QUEUE
-#define TCP_SEND_QUEUE 2
+#ifndef D2_TCP_SEND_QUEUE
+#define D2_TCP_SEND_QUEUE 2
 #endif
-#ifndef TCP_RECV_QUEUE
-#define TCP_RECV_QUEUE 1
+#ifndef D2_TCP_RECV_QUEUE
+#define D2_TCP_RECV_QUEUE 1
 #endif
 #ifndef TCPI_OPT_TIMESTAMPS
 #define TCPI_OPT_TIMESTAMPS 1

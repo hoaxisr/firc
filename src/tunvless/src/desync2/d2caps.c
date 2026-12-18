@@ -226,7 +226,7 @@ static void probe_repair(const d2_caps_ops_t *ops, d2_caps_t *out) {
     }
     out->repair_on_ok = true;
 
-    int queue = TCP_SEND_QUEUE;
+    int queue = D2_TCP_SEND_QUEUE;
     if (ops->setsockopt(client_fd, IPPROTO_TCP, TCP_REPAIR_QUEUE, &queue,
                         (socklen_t)sizeof queue) == 0) {
         uint32_t seq = 0;
