@@ -231,7 +231,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch d2_raw_enginematch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_bootmatch d2_dialmatch d2capsmatch d2rawmatch d2_raw_enginematch dsypolicymemmatch dsypolicyrefmatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -413,6 +413,14 @@ $(T)/dsymemmatch: tests/dsymemmatch.c src/desync/dsymem.c src/desync/dsymem.h sr
 $(T)/dsycatmatch: tests/dsycatmatch.c src/desync/dsycat.c src/desync/dsycat.h src/desync/dsymem.c src/desync/dsymem.h src/desync/dsygolden.c src/desync/dsyqgold.c src/desync/dsyqgold.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsycatmatch.c src/desync/dsycat.c src/desync/dsymem.c src/desync/dsygolden.c src/desync/dsyqgold.c $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/dsypolicymemmatch: tests/dsypolicymemmatch.c src/desync/dsypolicy.c src/desync/dsypolicy.h $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/dsypolicymemmatch.c src/desync/dsypolicy.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/dsypolicyrefmatch: tests/dsypolicyrefmatch.c src/desync/dsypolicy.c src/desync/dsypolicy.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsypolicyrefmatch.c src/desync/dsypolicy.c $(REGDOMAIN_SRC) -lm -lpthread
 
 $(T)/d2_registrymatch: tests/d2_registrymatch.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
 	@mkdir -p $(T)
