@@ -422,12 +422,27 @@ static bool src_id_taken(const firc_tunnel_t *t, const char *id)
     return false;
 }
 
-static void derived_id(const firc_tun_src_t *src, unsigned k, char id[9])
+static firc_err_t derived_id(const firc_tun_src_t *src, unsigned k, char id[9])
 {
+    if (src == NULL || id == NULL) {
+        return FIRC_ERR_INVAL;
+    }
+    const char *kind;
+    const char *text;
+    if (src->kind == FIRC_TUN_SRC_LINK) {
+        kind = "link";
+        text = src->link;
+    } else if (src->kind == FIRC_TUN_SRC_SUB) {
+        kind = "sub";
+        text = src->sub.url;
+    } else {
+        return FIRC_ERR_INVAL;
+    }
+    if (text == NULL) {
+        return FIRC_ERR_INVAL;
+    }
     firc_sha256_ctx_t h;
     firc_sha256_init(&h);
-    const char *kind = src->kind == FIRC_TUN_SRC_LINK ? "link" : "sub";
-    const char *text = src->kind == FIRC_TUN_SRC_LINK ? src->link : src->sub.url;
     firc_sha256_update(&h, (const uint8_t *)kind, strlen(kind) + 1);
     firc_sha256_update(&h, (const uint8_t *)text, strlen(text));
     if (k > 0) {
@@ -439,19 +454,48 @@ static void derived_id(const firc_tun_src_t *src, unsigned k, char id[9])
     uint8_t d[FIRC_SHA256_DIGEST_LEN];
     firc_sha256_final(&h, d);
     snprintf(id, 9, "%02x%02x%02x%02x", d[0], d[1], d[2], d[3]);
+    return FIRC_OK;
 }
 
-static void give_ids(firc_tunnel_t *t)
+static firc_err_t give_ids(firc_tunnel_t *t)
 {
+    if (t == NULL || (t->n_src > 0 && t->src == NULL)) {
+        return FIRC_ERR_INVAL;
+    }
     for (size_t i = 0; i < t->n_src; i++) {
-        for (unsigned k = 0; t->src[i].id[0] == '\0'; k++) {
+        firc_tun_src_t *src = &t->src[i];
+        const char *text;
+        if (src->kind == FIRC_TUN_SRC_LINK) {
+            text = src->link;
+        } else if (src->kind == FIRC_TUN_SRC_SUB) {
+            text = src->sub.url;
+        } else {
+            return FIRC_ERR_INVAL;
+        }
+        if (text == NULL) {
+            return FIRC_ERR_INVAL;
+        }
+        if (src->id[0] != '\0') {
+            continue;
+        }
+        bool assigned = false;
+        for (unsigned k = 0; k < UINT32_MAX; k++) {
             char id[9];
-            derived_id(&t->src[i], k, id);
+            firc_err_t r = derived_id(src, k, id);
+            if (r != FIRC_OK) {
+                return r;
+            }
             if (!src_id_taken(t, id)) {
-                memcpy(t->src[i].id, id, sizeof id);
+                memcpy(src->id, id, sizeof id);
+                assigned = true;
+                break;
             }
         }
+        if (!assigned) {
+            return FIRC_ERR_LIMIT;
+        }
     }
+    return FIRC_OK;
 }
 
 static firc_err_t parse_sources(ctx_t *c, node_t *seq, size_t ti, firc_tunnel_t *t)
@@ -486,7 +530,10 @@ static firc_err_t parse_sources(ctx_t *c, node_t *seq, size_t ti, firc_tunnel_t 
             }
         }
     }
-    give_ids(t);
+    firc_err_t gerr = give_ids(t);
+    if (gerr != FIRC_OK) {
+        return fail(c, "a source is one link: or subscription: entry", "tunnels[%zu].sources", ti);
+    }
     return FIRC_OK;
 }
 
