@@ -70,21 +70,6 @@ static void pend_drop(struct sec_pend *p) {
     sc_wipe(&p->rst, sizeof p->rst);
 }
 
-/* security=tls (plain TLS) and security=reality.
- *
- * They differ in exactly three things, all required. Plain TLS sends a ClientHello without the
- * Reality authenticator (a TLS server would only see meaningless bytes in session_id). It needs a
- * NAME: Reality allows an empty SNI (the server expects a Hello without the extension), but plain
- * TLS without a name has nothing to send and nothing to check the certificate against. And it
- * verifies the certificate, the only proof of the server's identity here.
- *
- * The name is sni, with host only as a fallback: sni is what the server is asked for, so the
- * certificate is checked against it. With an IP address and no sni the check would be against the
- * address, as in Xray; certificates are almost never issued to an IP, so the subscription parser
- * (sublink.c) skips such a node before it gets here.
- *
- * The Reality state (our ephemeral key and the authenticator key) lives in struct sec_pend, not
- * in the connection, and is wiped by pend_drop: nothing needs it after the handshake. */
 static size_t unhex(const char *s, size_t n, unsigned char *out, size_t cap) {
     if (n % 2 || n / 2 > cap) return (size_t)-1;
     for (size_t i = 0; i < n; i += 2) {
@@ -246,9 +231,6 @@ static int sec_tls_finish(struct tr_link *l, const struct tr_node *n, struct sec
      * the chain and the name, Reality by an HMAC in the signature field of a temporary
      * certificate, keyed with what only the owner of the long-term key pair has. */
     struct tls13_auth auth = { 0 };
-    /* Pins, verify names and an explicit opt-out of verification come from the node
-     * (certverify.h). Without them the pointer stays NULL and verification is the default:
-     * the chain up to the roots, and SNI. */
     struct cert_policy pol = { .pcs = n->pcs, .pks = n->pks, .vcn = n->vcn, .insecure = n->insecure };
     unsigned char *ca = NULL;
     char names[256];

@@ -92,12 +92,6 @@ int sl_link_nowhere(struct vless_node *n);
 /* A transport or security parameter of the link: 1 — parsed, 0 — not one of them. */
 int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen);
 
-/* Whether the node's transport and security are usable, in two halves; between them the protocol
- * checks its own fields (VLESS: the id), which sets the order in which reasons are reported.
- * 0 — usable, 1 — not (reason in skip_reason). pre: values that did not parse (pqv, pins, ech,
- * fm) or did not fit the table, tcp headerType=http, xhttp settings, certificate checks and
- * allowInsecure. post: security, tls without sni, reality without pbk, the transport and its path,
- * an address with nobody to answer, the xhttp mode. */
 int sl_link_usable_pre(struct vless_node *n);
 int sl_link_usable_post(struct vless_node *n);
 

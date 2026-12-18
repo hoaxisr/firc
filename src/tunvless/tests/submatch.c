@@ -693,8 +693,6 @@ static void t_dl_refusals(void) {
         { "{\"address\":\"d.example\",\"port\":443,\"network\":\"ws\",\"finalmask\":{}}", "downloadSettings: network ws is not xhttp" },
         { "{\"address\":\"d.example\",\"port\":443,\"network\":\"xhttp\",\"security\":\"xtls\"}",
           "downloadSettings: security=xtls is not supported" },
-        { "{\"address\":\"192.0.2.7\",\"port\":443,\"network\":\"xhttp\",\"security\":\"tls\"}",
-          "downloadSettings: tls to an IP address without sni: nothing to verify" },
         { "{\"address\":\"d.example\",\"port\":443,\"network\":\"xhttp\",\"security\":\"reality\","
           "\"realitySettings\":{\"serverName\":\"r.example\"}}", "downloadSettings: reality without pbk" },
         { DL_B("0.0.0.0"), "downloadSettings: 0.0.0.0: nobody to answer" },
@@ -711,7 +709,6 @@ static void t_dl_refusals(void) {
     struct vless_node n;
     char name[80];
     vless_set_insecure(0);
-    /* catches: any refusal missing, or a fallback to the main endpoint */
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         int rc = dl_link(cases[i][0], &n);
         snprintf(name, sizeof name, "dl refusal %zu: skipped", i);
@@ -736,7 +733,6 @@ static void t_dl_accepted(void) {
     };
     struct vless_node n;
     char name[80];
-    /* catches: the download's own upload checks, id table, mode, sockopt or a nested block refusing it */
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         dl_link(cases[i], &n);
         snprintf(name, sizeof name, "dl accepted %zu: block reason", i);
@@ -759,6 +755,11 @@ static void t_dl_accepted(void) {
     vless_set_insecure(0);
     check("dl insecure: block reason", "", dl_of(&n)->skip_reason);
     check_n("dl insecure: block not verified", 1, dl_of(&n)->insecure);
+    check_n("dl tls to an IP without sni: usable", 0,
+            dl_link("{\"address\":\"192.0.2.7\",\"port\":443,\"network\":\"xhttp\",\"security\":\"tls\"}", &n));
+    check("dl tls to an IP without sni: block reason", "", dl_of(&n)->skip_reason);
+    check("dl tls to an IP without sni: block host", "192.0.2.7", dl_host(&n));
+    check("dl tls to an IP without sni: block sni", "", dl_of(&n)->sni);
 }
 
 static void t_dl_stream_one_refused(void) {
@@ -2687,17 +2688,40 @@ int main(void) {
                 0, vless_parse_url("vless://u@node.example.org:443?security=tls#x", &n));
         check("security=tls: security field kept", "tls", n.security);
 
-        /* An IP address without sni is unusable for its own reason: a certificate is issued
-         * for a name, and there is nothing to check it against. The reason differs from "not
-         * supported" because the fix differs. */
-        check_n("security=tls to an IP without sni: skipped",
-                1, vless_parse_url("vless://u@9.9.9.9:443?security=tls#x", &n));
-        check("security=tls to an IP without sni: reason given",
-              "tls to an IP address without sni: nothing to verify", n.skip_reason);
-
-        /* An IP address with sni is usable: there is a name to verify against. */
+        check_n("security=tls to an IP without sni: usable",
+                0, vless_parse_url("vless://u@9.9.9.9:443?security=tls#x", &n));
+        check("security=tls to an IP without sni: no reason", "", n.skip_reason);
+        check("security=tls to an IP without sni: no sni invented", "", n.sni);
+        check_n("security=tls to an IPv6 address without sni: usable",
+                0, vless_parse_url("vless://u@[2001:db8::1]:443?security=tls#x", &n));
+        check("security=tls to an IPv6 address without sni: host unbracketed", "2001:db8::1", n.host);
         check_n("security=tls to an IP with sni: usable",
                 0, vless_parse_url("vless://u@9.9.9.9:443?security=tls&sni=node.example.org#x", &n));
+
+        check_n("security=tls to an IP without sni, pinned certificate: usable",
+                0, vless_parse_url("vless://u@9.9.9.9:443?security=tls&pcs=" HY2_PIN_HEX "#x", &n));
+        check("security=tls to an IP without sni, pinned certificate: no sni invented", "", n.sni);
+        check_n("security=tls to an IP without sni, pinned key: usable",
+                0, vless_parse_url("vless://u@9.9.9.9:443?security=tls&pks=" HY2_PIN_HEX "#x", &n));
+        check_n("security=tls to an IP without sni, verify names: usable",
+                0, vless_parse_url("vless://u@9.9.9.9:443?security=tls&vcn=node.example.org#x", &n));
+        check_n("security=tls to an IP without sni, malformed pin: skipped",
+                1, vless_parse_url("vless://u@9.9.9.9:443?security=tls&pcs=zz#x", &n));
+        {
+            struct vless_node out[2];
+            struct vless_sub_stats st = { 0 };
+            const char *js =
+                "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"192.0.2.1\","
+                "\"port\":443,\"users\":[{\"id\":\"00000000-0000-4000-8000-000000000001\",\"encryption\":\"none\","
+                "\"flow\":\"xtls-rprx-vision\"}]}]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"tls\","
+                "\"tlsSettings\":{\"serverName\":\"\",\"fingerprint\":\"firefox\",\"alpn\":[\"h2\",\"http/1.1\"],"
+                "\"pinnedPeerCertSha256\":\"" HY2_PIN_HEX "\"}}}]}";
+            check_n("Xray JSON, tls to an IP without sni, pinned certificate: one node",
+                    1, (long)vless_parse_sub(js, out, 2, &st));
+            check_n("Xray JSON, tls to an IP without sni, pinned certificate: none skipped", 0, (long)st.skipped);
+            check("Xray JSON, tls to an IP without sni, pinned certificate: pin kept", HY2_PIN_HEX,
+                  out[0].pcs ? out[0].pcs : "");
+        }
 
         /* xtls stays unusable: it is its own handshake, not TLS with verification. */
         check_n("security=xtls: skipped",
@@ -2871,11 +2895,6 @@ int main(void) {
         check("known scheme: first name is clean", "one", nodes[0].name);
     }
 
-    /* ---- subscription arithmetic -----------------------------------------------
-     *
-     * No link may vanish without landing in a counter. Two of these links make
-     * vless_parse_url return -1: an IPv6 literal with no closing
-     * bracket and port 0. Both must still count as skipped. */
     {
         struct vless_node nodes[16];
         struct vless_sub_stats st;
@@ -2883,12 +2902,11 @@ int main(void) {
             "vless://a@1.2.3.4:443?security=reality&pbk=K&sni=x.com#ok\n"
             "vless://b@[2001:db8::1:443?security=reality&pbk=K&sni=x.com#ipv6\n"
             "vless://c@5.6.7.8:0?security=reality&pbk=K&sni=x.com#zero-port\n"
-            "vless://d@9.9.9.9:443?security=tls#tls\n"
+            "vless://d@9.9.9.9:443?security=xtls#xtls\n"
             "trojan://e@10.0.0.1:443#foreign\n";
         size_t n = vless_parse_sub(sub, nodes, 16, &st);
         check_n("arithmetic: usable nodes", 1, (long)n);
         check_n("arithmetic: foreign links", 1, (long)st.foreign);
-        /* Four vless links: one taken, the other three must all be counted. */
         check_n("arithmetic: unusable vless links counted", 3, (long)st.skipped);
         check_n("arithmetic: counters add up to the links in the text",
                 5, (long)(n + st.skipped + st.foreign));
@@ -2957,18 +2975,13 @@ int main(void) {
                 (long)(n + st.skipped + st.foreign));
     }
 
-    /* ---- skip reasons: grouped, and they add up --------------------------------
-     *
-     * Two properties: the counts add up (their sum equals skipped, so no node is lost in the
-     * explanation), and equal reasons collapse into one line with a count (three tls nodes
-     * without sni give one line, not three). */
     {
         struct vless_node nodes[16];
         struct vless_sub_stats st;
         const char *sub =
-            "vless://a@1.1.1.1:443?security=tls#Первый\n"
-            "vless://b@2.2.2.2:443?security=tls#Второй\n"
-            "vless://c@3.3.3.3:443?security=tls#Третий\n"
+            "vless://a@a.example:443?security=xtls#Первый\n"
+            "vless://b@b.example:443?security=xtls#Второй\n"
+            "vless://c@c.example:443?security=xtls#Третий\n"
             "vless://d@4.4.4.4:443?type=kcp&security=none#Вебсокет\n"
             "vless://e@[2001:db8::1:443?security=none#IPv6\n"
             "vless://f@6.6.6.6:443?security=reality&pbk=K&sni=x.com#Годный\n";
@@ -2982,18 +2995,12 @@ int main(void) {
         for (size_t i = 0; i < st.reasons_n; i++) sum += st.reasons[i].count;
         check_n("reasons: counts add up to skipped", (long)st.skipped, (long)sum);
 
-        /* Reasons keep the order of first appearance, so the order can be checked. */
-        check("first reason: tls to an IP without sni",
-              "tls to an IP address without sni: nothing to verify",
-              st.reasons[0].reason);
-        check_n("tls reasons collapsed into one line with count 3", 3, (long)st.reasons[0].count);
-        check("tls: example is the first node's name", "Первый", st.reasons[0].example);
+        check("first reason: security=xtls", "security=xtls is not supported", st.reasons[0].reason);
+        check_n("xtls reasons collapsed into one line with count 3", 3, (long)st.reasons[0].count);
+        check("xtls: example is the first node's name", "Первый", st.reasons[0].example);
         check("second reason: transport kcp", "transport kcp is not supported",
               st.reasons[1].reason);
         check("kcp: example is its own node's name", "Вебсокет", st.reasons[1].example);
-        /* The unclosed IPv6 literal does not parse and never reaches the usability check, so the
-         * subscription loop names the reason itself; otherwise it would be one more skip
-         * without an explanation. */
         check("third reason: link cannot be parsed", "cannot parse the link",
               st.reasons[2].reason);
     }

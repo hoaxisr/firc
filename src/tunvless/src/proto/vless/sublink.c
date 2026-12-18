@@ -98,12 +98,6 @@ void sl_host_unbracket(char *h) {
     }
 }
 
-/* A name or an address. security=tls needs to know: certificates are issued to names, so a node
- * given by an address without sni has nothing to verify against.
- *
- * Judged as a string, without inet_pton or network headers: a colon or a bracket means IPv6, only
- * digits and dots mean IPv4, anything else is a name. A wrong guess can only call something a
- * name, and the certificate is still verified for real. */
 int sl_host_is_name(const char *h) {
     if (!h || !h[0]) return 0;
     if (strchr(h, ':') || h[0] == '[') return 0;
@@ -968,15 +962,6 @@ int sl_link_usable_post(struct vless_node *n) {
         return 1;
     }
 
-    /* Plain TLS needs a name: the sni is what the certificate is verified against. Without it
-     * that is the address, and a certificate is almost never issued to an IP. Saying so here is
-     * clearer than a failed handshake that blames the server. (For reality an empty sni is
-     * valid, see below.) */
-    if (strcmp(n->security, "tls") == 0 && !n->sni[0] && !sl_host_is_name(n->host)) {
-        snprintf(n->skip_reason, sizeof(n->skip_reason),
-                 "tls to an IP address without sni: nothing to verify");
-        return 1;
-    }
     /* Reality needs the server key. It does not need sni: the server matches the name against
      * its `serverNames`, and an empty string there is valid — the server then expects a
      * ClientHello without server_name, which is what Xray clients send. Panels serve such nodes

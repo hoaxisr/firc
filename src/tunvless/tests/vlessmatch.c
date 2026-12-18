@@ -331,9 +331,11 @@ static int rd_rec(int fd, unsigned char *type, unsigned char *body, size_t cap, 
 #define LEAF_IP 6
 #define LEAF_MID 7
 #define LEAF_SUB 8
+#define LEAF_IPR 9
+#define LEAF_CA2 10
+#define LEAF_IPC 11
+#define LEAF_NC 12
 
-/* The name the good leaf is issued for, also the node's SNI: the certificate is checked against
- * sni, not host (trsec.c, verify_host). */
 #define TLS_SNI "tls.node.invalid"
 
 struct leaf {
@@ -360,16 +362,12 @@ time_t __wrap___time64(time_t *t) {
 }
 #endif
 
-static struct leaf g_leaf[9];        /* [0] unused: indexes match LEAF_* */
+static struct leaf g_leaf[13];
 static unsigned char g_root_der[2048];
 static size_t g_root_n;
 static char g_roots_file[64];
 static int g_chain_ready;
 
-/* Root, three leaves and the store file, once per process: certverify.c loads the roots under
- * pthread_once, so a second store in the same process would have no effect, and all cases must
- * run against ONE root set. The name goes in the CN: the test issues no SAN, and the name check
- * must find it there. */
 static int chain_build(void) {
     struct tcg_key *root_key = tcg_key_new();
     if (!root_key) return -1;
@@ -404,7 +402,20 @@ static int chain_build(void) {
         g_time_shift = 0;
         if (rc != 0) { tcg_key_free(root_key); return -1; }
     }
+    static const unsigned char doc[4] = { 192, 0, 2, 1 };
+    struct leaf *ipr = &g_leaf[LEAF_IPR];
+    int ipr_rc = !(ipr->key = tcg_key_new()) ||
+                 tcg_issue_ip4(ipr->key, "ipr.invalid", doc, root_key, root_der, root_n, ipr->der, sizeof ipr->der,
+                               &ipr->der_n) != 0;
     tcg_key_free(root_key);
+    if (ipr_rc) return -1;
+    struct leaf *ca2 = &g_leaf[LEAF_CA2], *ipc = &g_leaf[LEAF_IPC], *nc = &g_leaf[LEAF_NC];
+    if (!(ca2->key = tcg_key_new()) || !(ipc->key = tcg_key_new()) || !(nc->key = tcg_key_new()) ||
+        tcg_issue(ca2->key, "second test ca", NULL, 1, NULL, NULL, 0, ca2->der, sizeof ca2->der, &ca2->der_n) != 0 ||
+        tcg_issue_ip4(ipc->key, "ipc.invalid", doc, ca2->key, ca2->der, ca2->der_n, ipc->der, sizeof ipc->der,
+                      &ipc->der_n) != 0 ||
+        tcg_issue(nc->key, TLS_SNI, NULL, 0, ca2->key, ca2->der, ca2->der_n, nc->der, sizeof nc->der, &nc->der_n) != 0)
+        return -1;
     static const unsigned char lo[4] = { 127, 0, 0, 1 };
     struct leaf *ip = &g_leaf[LEAF_IP], *mid = &g_leaf[LEAF_MID], *sub = &g_leaf[LEAF_SUB];
     if (!(ip->key = tcg_key_new()) || !(mid->key = tcg_key_new()) || !(sub->key = tcg_key_new()) ||
@@ -426,20 +437,16 @@ static int chain_build(void) {
 }
 
 static void chain_free(void) {
-    for (int i = 1; i <= LEAF_SUB; i++) { tcg_key_free(g_leaf[i].key); g_leaf[i].key = NULL; }
+    for (int i = 1; i <= LEAF_NC; i++) { tcg_key_free(g_leaf[i].key); g_leaf[i].key = NULL; }
     if (g_roots_file[0]) unlink(g_roots_file);
 }
 
-/* A Certificate message with one leaf (RFC 8446 §4.4.2): a context byte, a list with a 3-byte
- * length, holding one entry "3-byte length + DER + 2-byte extensions". The root is left out on
- * purpose: it is already in the store, and the chain must verify without it, or the test would
- * check the server's generosity instead of the verification. */
 static size_t cert_msg(const struct leaf *l, int dc, int send_root, unsigned char *out, size_t cap) {
     static const unsigned char dcx[] = { 0x00, 0x0C, 0x00, 0x22, 0x00, 0x08, 0x00, 0x01, 0x51, 0x80,
                                          0x04, 0x03, 0x00, 0x00 };
     size_t xn = dc ? sizeof dcx : 2;
-    const unsigned char *rd = send_root == 2 ? g_leaf[LEAF_MID].der : g_root_der;
-    size_t rdn = send_root == 2 ? g_leaf[LEAF_MID].der_n : g_root_n;
+    const unsigned char *rd = send_root == 2 ? g_leaf[LEAF_MID].der : send_root == 3 ? g_leaf[LEAF_CA2].der : g_root_der;
+    size_t rdn = send_root == 2 ? g_leaf[LEAF_MID].der_n : send_root == 3 ? g_leaf[LEAF_CA2].der_n : g_root_n;
     size_t rn = send_root ? 3 + rdn + 2 : 0;
     size_t body = 1 + 3 + 3 + l->der_n + xn + rn;
     if (4 + body > cap) return 0;
@@ -3500,38 +3507,52 @@ int main(void) {
             close(sv[0]);
             close(sv[1]);
         }
-        /* Pins and an explicit opt-out of verification (Xray pinnedPeerCertSha256 /
-         * verifyPeerCertByName). The expectations match what a test against an Xray-core 26.9.9
-         * server showed: a pinned leaf is accepted WITHOUT chain or name (here a self-signed
-         * one), another leaf's fingerprint fails, vcn replaces the name to check, and insecure
-         * drops the chain check but not the CertificateVerify signature. */
         {
             static const char HEX[] = "0123456789abcdef";
-            char h_ok[65], h_name[65], h_self[65];
-            struct { int idx; char *out; } hh[] = { { LEAF_OK, h_ok }, { LEAF_NAME, h_name }, { LEAF_SELF, h_self } };
-            for (size_t i = 0; i < 3; i++) {
+            char h_ok[65], h_name[65], h_self[65], h_ca2[65];
+            struct { const unsigned char *der; size_t n; char *out; } hh[] = {
+                { g_leaf[LEAF_OK].der, g_leaf[LEAF_OK].der_n, h_ok },
+                { g_leaf[LEAF_NAME].der, g_leaf[LEAF_NAME].der_n, h_name },
+                { g_leaf[LEAF_SELF].der, g_leaf[LEAF_SELF].der_n, h_self },
+                { g_leaf[LEAF_CA2].der, g_leaf[LEAF_CA2].der_n, h_ca2 },
+            };
+            for (size_t i = 0; i < sizeof hh / sizeof *hh; i++) {
                 unsigned char d[32];
-                sc_hash(SC_SHA256, g_leaf[hh[i].idx].der, g_leaf[hh[i].idx].der_n, d);
+                sc_hash(SC_SHA256, hh[i].der, hh[i].n, d);
                 for (int k = 0; k < 32; k++) { hh[i].out[2 * k] = HEX[d[k] >> 4]; hh[i].out[2 * k + 1] = HEX[d[k] & 15]; }
                 hh[i].out[64] = '\0';
             }
-            struct { const char *name; struct plan pl; const char *pcs, *vcn; int ins; int want; } pin[] = {
-                { "pcs: pinned self-signed leaf accepted",      { .chain = LEAF_SELF }, h_self, NULL, 0, 0 },
-                { "pcs: pinned leaf for another name accepted", { .chain = LEAF_NAME }, h_name, NULL, 0, 0 },
-                { "pcs: another leaf's fingerprint is refused", { .chain = LEAF_OK },   h_name, NULL, 0, TLS13_ECERT },
-                { "pcs: several fingerprints, match is second", { .chain = LEAF_OK },   NULL,   NULL, 0, 0 },
-                { "vcn: the name to check replaces sni",        { .chain = LEAF_NAME }, NULL,   "other.invalid", 0, 0 },
-                { "vcn: a wrong name is refused",               { .chain = LEAF_OK },   NULL,   "other.invalid", 0, TLS13_ECERT },
-                { "insecure: self-signed leaf accepted",        { .chain = LEAF_SELF }, NULL,   NULL, 1, 0 },
+            struct { const char *name; struct plan pl; const char *pcs, *vcn; int ins; int want; int ip; } pin[] = {
+                { "pcs: pinned self-signed leaf accepted",      { .chain = LEAF_SELF }, h_self, NULL, 0, 0, 0 },
+                { "pcs: pinned leaf for another name accepted", { .chain = LEAF_NAME }, h_name, NULL, 0, 0, 0 },
+                { "pcs: pinned leaf at an IP without sni accepted", { .chain = LEAF_SELF }, h_self, NULL, 0, 0, 1 },
+                { "pcs: another leaf at an IP without sni refused", { .chain = LEAF_SELF }, h_name, NULL, 0, TLS13_ECERT, 1 },
+                { "pcs: another leaf's fingerprint is refused", { .chain = LEAF_OK },   h_name, NULL, 0, TLS13_ECERT, 0 },
+                { "pcs: several fingerprints, match is second", { .chain = LEAF_OK },   NULL,   NULL, 0, 0, 0 },
+                { "vcn: the name to check replaces sni",        { .chain = LEAF_NAME }, NULL,   "other.invalid", 0, 0, 0 },
+                { "vcn: a wrong name is refused",               { .chain = LEAF_OK },   NULL,   "other.invalid", 0, TLS13_ECERT, 0 },
+                { "insecure: self-signed leaf accepted",        { .chain = LEAF_SELF }, NULL,   NULL, 1, 0, 0 },
                 { "insecure: CertificateVerify signature still checked",
-                                                                { .chain = LEAF_OK, .cv_bad_sig = 1 }, NULL, NULL, 1, TLS13_ECERT },
+                                                                { .chain = LEAF_OK, .cv_bad_sig = 1 }, NULL, NULL, 1, TLS13_ECERT, 0 },
+                { "none: leaf for the IP at the IP without sni accepted", { .chain = LEAF_IPR }, NULL, NULL, 0, 0, 1 },
+                { "none: leaf for a name at the IP without sni refused", { .chain = LEAF_OK }, NULL, NULL, 0, TLS13_ECERT, 1 },
+                { "pcs ca: untrusted ca's leaf for the IP accepted",
+                                                                { .chain = LEAF_IPC, .send_root = 3 }, h_ca2, NULL, 0, 0, 1 },
+                { "pcs ca: untrusted ca's leaf for a name at the IP refused",
+                                                                { .chain = LEAF_NC, .send_root = 3 }, h_ca2, NULL, 0, TLS13_ECERT, 1 },
+                { "none: untrusted ca's leaf for the IP refused",
+                                                                { .chain = LEAF_IPC, .send_root = 3 }, NULL, NULL, 0, TLS13_ECERT, 1 },
             };
             char two[140];
             snprintf(two, sizeof two, "%s,%s", h_self, h_ok);
             for (size_t i = 0; i < sizeof pin / sizeof *pin; i++) {
                 struct vless_node tn;
                 node_tls(&tn, "tcp");
-                tn.pcs = i == 3 ? two : pin[i].pcs;
+                tn.pcs = i == 5 ? two : pin[i].pcs;
+                if (pin[i].ip) {
+                    snprintf(tn.host, sizeof(tn.host), "%s", "192.0.2.1");
+                    tn.sni[0] = '\0';
+                }
                 tn.vcn = pin[i].vcn;
                 tn.insecure = (uint8_t)pin[i].ins;
                 pin[i].pl.name = pin[i].name;
