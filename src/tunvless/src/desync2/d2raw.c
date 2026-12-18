@@ -223,6 +223,7 @@ uint16_t d2_raw_ipv4_checksum(const uint8_t *hdr, size_t len) {
 uint16_t d2_raw_tcp_checksum(const uint8_t src[4], const uint8_t dst[4],
                              const uint8_t *tcp, size_t len) {
     if (src == NULL || dst == NULL || tcp == NULL) { return 0; }
+    if (len > 65535u) { return 0; } /* 16-bit pseudo-header length field */
     uint32_t sum = 0;
     sum = sum16_bytes(src, 4u, sum);
     sum = sum16_bytes(dst, 4u, sum);
@@ -765,15 +766,9 @@ enum d2_raw_plan_status d2_raw_plan_build(const firc_d2_ir_t *ir, const uint8_t 
         flight->payload_bit != FIRC_D2_PAYLOAD_HTTP_REQ) {
         return D2_RAW_PLAN_NOT_APPLICABLE;
     }
-    if (flight->payload_bit == FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO) {
-        if (flight->tls.record_end != (uint32_t)flight->flight_len ||
-            flight->tls.hs_len < 4u || flight->tls.payload_len < flight->tls.hs_len) {
-            return D2_RAW_PLAN_INVAL;
-        }
-    }
-    uint32_t eff_pmtu = pmtu == 0 ? D2_RAW_DEFAULT_PMTU : pmtu;
-    uint16_t chunk = d2_raw_chunk_for_pmtu(pmtu);
-    if (chunk == 0) { return D2_RAW_PLAN_INVAL; }
+
+    /* Select the matching profile first (PR-4 rule): a mixed IR may select a
+     * flow-only profile, which is clean NOT_APPLICABLE for the raw builder. */
     const firc_d2_profile_t *profile = d2_select_profile(ir, dport, flight->payload_bit);
     if (profile == NULL) { return D2_RAW_PLAN_NOT_APPLICABLE; }
     uint32_t pi = 0;
@@ -788,6 +783,48 @@ enum d2_raw_plan_status d2_raw_plan_build(const firc_d2_ir_t *ir, const uint8_t 
     if (!found || profile->stage_count < 1 || profile->stage_count > FIRC_D2_MAX_STAGES) {
         return D2_RAW_PLAN_INVAL;
     }
+    bool has_flow_stage = false;
+    bool has_raw_stage = false;
+    for (uint32_t si = 0; si < (uint32_t)profile->stage_count; si++) {
+        const firc_d2_stage_t *st = firc_d2_ir_stage(ir, pi, si);
+        if (st == NULL) { return D2_RAW_PLAN_INVAL; }
+        if (st->kind == FIRC_D2_OP_TLSREC || st->kind == FIRC_D2_OP_SPLIT) {
+            has_flow_stage = true;
+        } else {
+            has_raw_stage = true;
+        }
+    }
+    if (has_flow_stage && !has_raw_stage) {
+        memset(plan, 0, sizeof *plan);
+        return D2_RAW_PLAN_NOT_APPLICABLE;
+    }
+    if (has_flow_stage && has_raw_stage) {
+        memset(plan, 0, sizeof *plan);
+        return D2_RAW_PLAN_UNSUPPORTED;
+    }
+
+    /* Selected profile is raw-only: validate every stage before emitting. */
+    for (uint32_t si = 0; si < (uint32_t)profile->stage_count; si++) {
+        const firc_d2_stage_t *st = firc_d2_ir_stage(ir, pi, si);
+        if (st == NULL) {
+            memset(plan, 0, sizeof *plan);
+            return D2_RAW_PLAN_INVAL;
+        }
+        if (!validate_raw_stage(ir, st)) {
+            memset(plan, 0, sizeof *plan);
+            return D2_RAW_PLAN_UNSUPPORTED;
+        }
+    }
+
+    if (flight->payload_bit == FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO) {
+        if (flight->tls.record_end != (uint32_t)flight->flight_len ||
+            flight->tls.hs_len < 4u || flight->tls.payload_len < flight->tls.hs_len) {
+            return D2_RAW_PLAN_INVAL;
+        }
+    }
+    uint32_t eff_pmtu = pmtu == 0 ? D2_RAW_DEFAULT_PMTU : pmtu;
+    uint16_t chunk = d2_raw_chunk_for_pmtu(pmtu);
+    if (chunk == 0) { return D2_RAW_PLAN_INVAL; }
 
     raw_plan_builder_t pb;
     memset(&pb, 0, sizeof pb);
@@ -813,31 +850,10 @@ enum d2_raw_plan_status d2_raw_plan_build(const firc_d2_ir_t *ir, const uint8_t 
     plan->pmtu = eff_pmtu;
     plan->chunk_max = chunk;
 
-    /* Validate the whole selected profile before emitting anything: a raw
-     * profile combined with tlsrec/split or unsupported fields is rejected
-     * even if a consuming stage would otherwise stop the chain early. */
-    for (uint32_t si = 0; si < (uint32_t)profile->stage_count; si++) {
-        const firc_d2_stage_t *st = firc_d2_ir_stage(ir, pi, si);
-        if (st == NULL) {
-            memset(plan, 0, sizeof *plan);
-            return D2_RAW_PLAN_INVAL;
-        }
-        if (st->kind == FIRC_D2_OP_TLSREC || st->kind == FIRC_D2_OP_SPLIT ||
-            !validate_raw_stage(ir, st)) {
-            memset(plan, 0, sizeof *plan);
-            return D2_RAW_PLAN_UNSUPPORTED;
-        }
-    }
-
     bool consuming_stage = false;
     for (uint32_t si = 0; si < (uint32_t)profile->stage_count; si++) {
         const firc_d2_stage_t *st = firc_d2_ir_stage(ir, pi, si);
         if (st == NULL) { pb.err = D2_RAW_PLAN_INVAL; break; }
-        if (st->kind == FIRC_D2_OP_TLSREC || st->kind == FIRC_D2_OP_SPLIT ||
-            !validate_raw_stage(ir, st)) {
-            pb.err = D2_RAW_PLAN_UNSUPPORTED;
-            break;
-        }
         bool stage_consumed = false;
         bool stage_stop = false;
         enum d2_raw_plan_status st_err =
@@ -1293,6 +1309,11 @@ bool d2_repair_committed(const d2_repair_t *r) {
     return r != NULL && r->magic == D2_REPAIR_MAGIC && r->committed;
 }
 
+bool d2_repair_sndbuf_unconfirmed(const d2_repair_t *r) {
+    return r != NULL && r->magic == D2_REPAIR_MAGIC && r->sndbuf_changed &&
+           r->sndbuf_restore_failed;
+}
+
 enum d2_repair_phase d2_repair_phase(const d2_repair_t *r) {
     if (r == NULL || r->magic != D2_REPAIR_MAGIC) { return D2_REPAIR_IDLE; }
     return r->phase;
@@ -1305,6 +1326,7 @@ const char *d2_repair_phase_name(enum d2_repair_phase p) {
     case D2_REPAIR_QUEUED: return "queued";
     case D2_REPAIR_EXITED: return "exited";
     case D2_REPAIR_ABORTED: return "aborted";
+    case D2_REPAIR_SNDBUF_UNCONFIRMED: return "sndbuf_unconfirmed";
     default: return "unknown";
     }
 }
@@ -1328,23 +1350,31 @@ static bool repair_valid(const d2_repair_t *r) {
     return r != NULL && r->magic == D2_REPAIR_MAGIC;
 }
 
+/* Abortive close of tcp_fd only; records tcp_closed so lease release is
+ * permitted (the kernel has released any queued/send-buffer state). */
+static void repair_close_tcp_abortively(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd) {
+    if (r == NULL || r->tcp_closed || tcp_fd < 0) { return; }
+    struct linger lg;
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    (void)ops->setsockopt(tcp_fd, SOL_SOCKET, SO_LINGER, &lg, (socklen_t)sizeof lg);
+    (void)ops->close(tcp_fd);
+    r->tcp_closed = true;
+}
+
 /* Abortive close (attached raw fd first, then RST TCP) + lease release;
- * idempotent via raw/phase/tcp_closed flags. */
+ * idempotent via raw/phase/tcp_closed flags.  Only called after the TCP fd is
+ * closed (tcp_closed true or valid tcp_fd supplied), never in IDLE. */
 static void repair_abort_tcp(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd) {
     if (r == NULL) { return; }
     if (r->raw != NULL) { (void)d2_raw_sock_close(ops, r->raw); }
     if (r->phase != D2_REPAIR_ABORTED) {
-        if (!r->tcp_closed && tcp_fd >= 0) {
-            struct linger lg;
-            lg.l_onoff = 1;
-            lg.l_linger = 0;
-            (void)ops->setsockopt(tcp_fd, SOL_SOCKET, SO_LINGER, &lg, (socklen_t)sizeof lg);
-            (void)ops->close(tcp_fd);
-            r->tcp_closed = true;
-        }
+        repair_close_tcp_abortively(ops, r, tcp_fd);
         r->in_repair = false;
         r->phase = D2_REPAIR_ABORTED;
     }
+    r->sndbuf_changed = false;
+    r->sndbuf_restore_failed = false;
     if (r->lease_active) {
         if (d2_lease_release(r->ledger, &r->lease)) { r->lease_active = false; }
     }
@@ -1360,6 +1390,9 @@ bool d2_repair_lease_release(d2_repair_t *r) {
 bool d2_repair_lease_take(d2_repair_t *r, d2_raw_lease_t *token_out) {
     if (token_out != NULL) { memset(token_out, 0, sizeof *token_out); }
     if (!repair_valid(r) || token_out == NULL || !r->lease_active) { return false; }
+    if (r->phase != D2_REPAIR_EXITED && r->phase != D2_REPAIR_SNDBUF_UNCONFIRMED) {
+        return false;
+    }
     *token_out = r->lease;
     memset(&r->lease, 0, sizeof r->lease);
     r->lease_active = false;
@@ -1371,13 +1404,32 @@ bool d2_raw_lease_release(d2_lease_ledger_t *ledger, d2_raw_lease_t *token) {
     return d2_lease_release(ledger, token);
 }
 
-/* Restore SO_SNDBUF pre-commit (best effort; no readback). */
-static void precommit_sndbuf_restore(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd) {
-    if (r == NULL || !r->sndbuf_changed) { return; }
+/*
+ * Pre-commit SO_SNDBUF restore with read-back confirmation (same rule as
+ * d2_repair_restore_sendbuf).  Returns true only when the effective read-back
+ * equals original_sndbuf.  On false, sndbuf_changed stays true and
+ * sndbuf_restore_failed is set; the lease is NOT touched here (caller keeps
+ * it held/accounted).
+ */
+static bool precommit_sndbuf_restore(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd) {
+    if (r == NULL) { return true; }
+    if (!r->sndbuf_changed) {
+        r->sndbuf_restore_failed = false;
+        return true;
+    }
     int rq = sndbuf_request_ceil(r->original_sndbuf);
-    if ((r->original_sndbuf & 1) != 0) { r->sndbuf_restore_failed = true; }
-    if (!set_sndbuf(ops, tcp_fd, rq)) { r->sndbuf_restore_failed = true; }
+    if (!set_sndbuf(ops, tcp_fd, rq)) {
+        r->sndbuf_restore_failed = true;
+        return false;
+    }
+    int readback = 0;
+    if (!read_sndbuf(ops, tcp_fd, &readback) || readback != r->original_sndbuf) {
+        r->sndbuf_restore_failed = true;
+        return false;
+    }
     r->sndbuf_changed = false;
+    r->sndbuf_restore_failed = false;
+    return true;
 }
 
 enum d2_repair_status d2_repair_prepare(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd,
@@ -1424,10 +1476,16 @@ enum d2_repair_status d2_repair_prepare(const d2_raw_ops_t *ops, d2_repair_t *r,
         r->sndbuf_changed = true;
         int effective = 0;
         if (!read_sndbuf(ops, tcp_fd, &effective) || (uint64_t)effective < (uint64_t)prefix_len) {
-            precommit_sndbuf_restore(ops, r, tcp_fd);
-            (void)d2_repair_lease_release(r);
-            r->queue_len = 0;
-            set_why(why, why_cap, "SO_SNDBUF increase not confirmed");
+            if (precommit_sndbuf_restore(ops, r, tcp_fd)) {
+                (void)d2_repair_lease_release(r);
+                r->queue_len = 0;
+                set_why(why, why_cap,
+                        "SO_SNDBUF increase not confirmed; original restored");
+                return D2_REPAIR_ERR_ATTR;
+            }
+            r->phase = D2_REPAIR_SNDBUF_UNCONFIRMED;
+            set_why(why, why_cap,
+                    "SO_SNDBUF increase not confirmed; restore unconfirmed, lease held");
             return D2_REPAIR_ERR_ATTR;
         }
     }
@@ -1435,10 +1493,15 @@ enum d2_repair_status d2_repair_prepare(const d2_raw_ops_t *ops, d2_repair_t *r,
     /* 3. Enter TCP_REPAIR ON: commit boundary. */
     int on = TCP_REPAIR_ON;
     if (ops->setsockopt(tcp_fd, IPPROTO_TCP, TCP_REPAIR, &on, (socklen_t)sizeof on) != 0) {
-        precommit_sndbuf_restore(ops, r, tcp_fd);
-        (void)d2_repair_lease_release(r);
-        r->queue_len = 0;
-        set_why(why, why_cap, "TCP_REPAIR ON rejected");
+        if (precommit_sndbuf_restore(ops, r, tcp_fd)) {
+            (void)d2_repair_lease_release(r);
+            r->queue_len = 0;
+            set_why(why, why_cap, "TCP_REPAIR ON rejected; original SO_SNDBUF restored");
+            return D2_REPAIR_ERR_REPAIR_ON;
+        }
+        r->phase = D2_REPAIR_SNDBUF_UNCONFIRMED;
+        set_why(why, why_cap,
+                "TCP_REPAIR ON rejected; SO_SNDBUF restore unconfirmed, lease held");
         return D2_REPAIR_ERR_REPAIR_ON;
     }
     r->committed = true;
@@ -1530,11 +1593,34 @@ enum d2_repair_status d2_repair_exit(const d2_raw_ops_t *ops, d2_repair_t *r, in
 enum d2_repair_status d2_repair_abort(const d2_raw_ops_t *ops, d2_repair_t *r, int tcp_fd) {
     if (!repair_valid(r) || !raw_ops_valid(ops)) { return D2_REPAIR_ERR_INVAL; }
     if (r->phase == D2_REPAIR_IDLE) {
-        if (r->lease_active) { (void)d2_repair_lease_release(r); }
+        /* Never release a held lease/changed sndbuf while the TCP fd may
+         * still be open: an inconsistent IDLE is reported as STATE. */
+        if (r->lease_active || r->sndbuf_changed || r->sndbuf_restore_failed) {
+            return D2_REPAIR_ERR_STATE;
+        }
         r->queue_len = 0;
         return D2_REPAIR_OK;
     }
     if (r->phase == D2_REPAIR_ABORTED) { return D2_REPAIR_OK; }
+    if (r->phase == D2_REPAIR_SNDBUF_UNCONFIRMED) {
+        /* Pre-commit restore was unconfirmed.  Closing the TCP fd releases the
+         * kernel send buffer, which then permits releasing the lease; without
+         * a closed fd/valid tcp_fd no release is allowed. */
+        if (!r->tcp_closed && tcp_fd < 0) { return D2_REPAIR_ERR_STATE; }
+        if (r->raw != NULL) { (void)d2_raw_sock_close(ops, r->raw); }
+        repair_close_tcp_abortively(ops, r, tcp_fd);
+        if (r->lease_active) {
+            if (d2_lease_release(r->ledger, &r->lease)) { r->lease_active = false; }
+        }
+        r->sndbuf_changed = false;
+        r->sndbuf_restore_failed = false;
+        r->queue_len = 0;
+        r->in_repair = false;
+        r->phase = D2_REPAIR_ABORTED;
+        return D2_REPAIR_OK;
+    }
+    /* Committed phases: never release while the TCP fd is still open. */
+    if (!r->tcp_closed && tcp_fd < 0) { return D2_REPAIR_ERR_STATE; }
     repair_abort_tcp(ops, r, tcp_fd);
     return D2_REPAIR_OK;
 }
@@ -1557,27 +1643,34 @@ enum d2_repair_status d2_repair_restore_sendbuf(const d2_raw_ops_t *ops, d2_repa
         set_why(why, why_cap, "invalid restore arguments");
         return D2_REPAIR_ERR_INVAL;
     }
-    if (r->phase != D2_REPAIR_EXITED) {
-        set_why(why, why_cap, "restore requires EXITED repair state");
+    if (r->phase != D2_REPAIR_EXITED && r->phase != D2_REPAIR_SNDBUF_UNCONFIRMED) {
+        set_why(why, why_cap, "restore requires EXITED or SNDBUF_UNCONFIRMED state");
         return D2_REPAIR_ERR_STATE;
     }
+    bool precommit = r->phase == D2_REPAIR_SNDBUF_UNCONFIRMED;
     if (!r->sndbuf_changed) {
         *confirmed = true;
+        r->sndbuf_restore_failed = false;
+        if (precommit) { r->phase = D2_REPAIR_IDLE; }
         (void)d2_repair_lease_release(r);
         set_why(why, why_cap, "send buffer unchanged");
         return D2_REPAIR_OK;
     }
     int req = sndbuf_request_ceil(r->original_sndbuf);
     if (!set_sndbuf(ops, tcp_fd, req)) {
+        r->sndbuf_restore_failed = true;
         set_why(why, why_cap, "SO_SNDBUF restore rejected");
         return D2_REPAIR_OK;
     }
     int readback = 0;
     if (!read_sndbuf(ops, tcp_fd, &readback) || readback != r->original_sndbuf) {
+        r->sndbuf_restore_failed = true;
         set_why(why, why_cap, "SO_SNDBUF restore not confirmed");
         return D2_REPAIR_OK;
     }
     r->sndbuf_changed = false;
+    r->sndbuf_restore_failed = false;
+    if (precommit) { r->phase = D2_REPAIR_IDLE; }
     *confirmed = true;
     (void)d2_repair_lease_release(r);
     set_why(why, why_cap, "send buffer restored");
