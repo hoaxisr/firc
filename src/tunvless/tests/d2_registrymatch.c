@@ -188,7 +188,10 @@ static void fake_init(const uint8_t *data, size_t len) {
     g_fake = &g_fake_slot;
 }
 
-static const d2_io_ops_t g_fake_ops = { fake_read, fake_close };
+static const d2_io_ops_t g_fake_ops = {
+    .read = fake_read,
+    .close = fake_close,
+};
 
 /* ---- runtime iteration callback ---- */
 
