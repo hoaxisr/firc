@@ -1,15 +1,21 @@
-# Desync2 PR-4: test coverage matrix at 64ddf65
+# Desync2 PR-4: test coverage matrix at PR-4 HEAD 3da2b85
 
 This matrix maps the §6 invariants of `PR-4-5_IMPLEMENTATION_PLAN.md` to the
-test, script, harness, and CI sources present at integrated PR-4 HEAD
-`64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708` (`desync2/pr-4-engine`), including
-the S5 manual flow-only dialer/CLI/e2e integration and S6 B-4 supervisor
-integration. It records **source-level test coverage and wiring only**: no
-test was run as part of preparing this documentation-only update, and no
-pass/fail count is claimed here. Prior independent audits and the follow-up
-commits (`9f1ae8e`, `df93c5b`, `64ddf65`, plus S5/S6 integration `94a7c8e` and
-harness/CI `e67422c`) are tracked in the test comments and contract; the
-Pre-CI Gate results and authoritative CI/e2e run results belong in the
+test, script, harness, and CI sources present on branch `desync2/pr-4-engine`.
+The behavior code is at `64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708`; docs
+commit `a1d1d92` and cleanup commit `3da2b85` bring the final PR-4 HEAD to
+`3da2b85fe608351921b75c58b97f703179f0f90b` at the time of this docs update
+(Pre-CI Gate results are not yet available). The behavior includes the S5
+manual flow-only dialer/CLI/e2e integration and S6 B-4 supervisor integration;
+cleanup `3da2b85` keeps the existing `e2e` target untouched (dedicated
+`desync2-e2e` is additive), refreshes comments/CI gate else-notice wording and
+the harness README, and adds no test behavior. This matrix records
+**source-level test coverage and wiring only**: no test was run as part of
+preparing this documentation-only update, and no pass/fail count is claimed
+here. Prior independent audits and follow-up commits (`9f1ae8e`, `df93c5b`,
+`64ddf65`, plus S5/S6 integration `94a7c8e`, harness/CI `e67422c`, docs
+`a1d1d92`, cleanup `3da2b85`) are tracked in test comments and the contract;
+the Pre-CI Gate results and authoritative CI/e2e run results belong in the
 audit/CI artifacts, not in this document. Entries marked **pending/residual**
 describe remaining S9/PR-5/PR-6 gates; the previous S5/S6 placeholders have
 been replaced with the implemented test sources listed below.
@@ -27,7 +33,7 @@ been replaced with the implemented test sources listed below.
 | `src/tunvless/tests/d2_bootmatch.c` | 5 test functions: `test_parsers`, `test_handshake`, `test_control_events`, `test_fd_except`, `test_boot` (manual boot/CLI/control/handshake/FD closure/raw refusal/zero-grant/oversize/null output). |
 | `src/tunvless/tests/d2_dialmatch.c` | 19 test functions: metadata/refusals (UDP/QUIC before socket, prepare failure), applied relay zero-alloc, committed EAGAIN after-flight, clean passthrough drain, local-error clean, collecting overflow zero-accept refusal, timeout due, server-first, post-commit abort, finish pre-commit/committed deferred, first-byte no-pool, first-send data-alloc failure, relay partial EAGAIN backpressure, finish deferred tail, close frees pending tail, 2 MiB partial-EAGAIN stream, real loopback `d2_io_sys` + `READ_CLOSED` EOF, IPv6 flow-only. |
 | `src/tunvless/tests/desync2-boot.sh` | Shell test (TUN-less/root-less; exits 77 without binary/fixtures): CLI validation (help flags, conflicts, bad ID/fd/reserve values, duplicates), boot failures with `--control` checking exact `bad_config` kind/format/exit 2/no `ready`/no `d2_prepared`/no start log, short/zero/oversize reserve, raw-strategy refusal why mentions flow-only, no-control failure emits no stdout; prepared/`d2start` handshake bad-line/EOF/blanks checks, order prepared-before-bad_config, snapshot FD closure where `/proc` exists. |
-| `src/tunvless/tests/desync2/run-netns.sh` + `d2netlib.py`/`client.py`/`peer.py`/`verify.py` | Selftest (no root/network/binary): AST-parse four Python files, run `d2netlib`/`peer`/`client --selftest`, verify SHA-256 of both fixture manifests (`tests/fixtures/manifest.txt` and `tests/desync2/fixtures/manifest.txt`, including `d2_tlsrec.snap`). Netns `flow`/`ipv6`/`d1`/`all` cases with topology setup, fixture `fixture_check`, artifacts, `--desync2-id` capability skip (exit 77), flow split/tlsrec/real TLS/passthrough/server-first/UDP-QUIC/badcfg+D1/sanity checks, optional IPv6 flow, D1 pinned/auto smoke. |
+| `src/tunvless/tests/desync2/run-netns.sh` + `d2netlib.py`/`client.py`/`peer.py`/`verify.py` | Selftest (no root/network/binary): AST-parse four Python files, run `d2netlib`/`peer`/`client --selftest`, verify SHA-256 of both fixture manifests (`tests/fixtures/manifest.txt` and `tests/desync2/fixtures/manifest.txt`, including `d2_tlsrec.snap`). Netns `flow`/`ipv6`/`d1`/`all` cases with topology setup, fixture `fixture_check`, artifacts, `--desync2-id` capability skip (exit 77), flow split/tlsrec/real TLS/passthrough/server-first/UDP-QUIC/badcfg+D1/sanity checks, optional IPv6 flow, D1 pinned/auto smoke. README refreshed at `3da2b85`: harness adds only new files under `tests/desync2`, Makefile/CI hooks are additive, `selftest` needs no binary/root, and full `flow`/`ipv6`/`d1` are intended for the integrated S5 binary and run by `desync2_netns` CI / `make desync2-e2e`. |
 | `src/tunvless/tests/desync-pin.sh` | Existing D1 pinned regression script, unchanged by PR-4; still invoked by the `e2e` Make target (and PR-4's D1 isolation tests check no B-4 use). No result claimed here. |
 
 ### Backend tests and fixtures
@@ -48,29 +54,33 @@ been replaced with the implemented test sources listed below.
 | `src/tunvless/tests/fixtures/` | `README.md`, `manifest.txt`, `d2_flow.snap`, `d2_raw.snap`, `d2_set512.snap`; generated by backend-c `make fixtures`/`gen_snapshot_fixture.c`; fixture SHA-256 checks in `d2_registrymatch` and harness selftest. |
 | `src/tunvless/tests/desync2/fixtures/` | `README.md`, `manifest.txt`, `d2_tlsrec.json`, `d2_tlsrec.snap`; tlsrec flow-only fixture provenance in README; manifest SHA-256 checked by harness selftest/`run-netns.sh` (not by `d2_registrymatch`). |
 
-Build/CI wiring present at `64ddf65`:
+Build/CI wiring at PR-4 HEAD `3da2b85` (behavior code `64ddf65`):
 
 - `src/tunvless/Makefile`: production `SRC` adds `DESYNC2_D2BOOT_SRC` and
   `DESYNC2_DIAL_SRC`; `UNIT` adds `d2_bootmatch` and `d2_dialmatch` (all six
   `d2_*match` tests in `make test`); tests link JSON-free subsets + control.c
-  for bootmatch, binary fixtures only; targets `desync2-boot-test`
-  (`TUNVLESS=$(O)/tunvless sh tests/desync2-boot.sh`), `desync2-e2e`
+  for bootmatch, binary fixtures only; additive targets `desync2-boot-test`
+  (`TUNVLESS=$(O)/tunvless sh tests/desync2-boot.sh`) and `desync2-e2e`
   (`D2_ARTIFACT_DIR=$(O)/artifacts/all TUNVLESS=$(O)/tunvless sh
-  tests/desync2/run-netns.sh all`), and `e2e` adds
-  `TUNVLESS=$(O)/tunvless D2_ARTIFACT_DIR=$(O)/artifacts/flow sh
-  tests/desync2/run-netns.sh flow` alongside existing `desync-pin.sh`.
+  tests/desync2/run-netns.sh all`). The existing `e2e` target is left
+  untouched (no Desync2 flow-harness line), keeping the existing D1
+  `sudo make e2e` job separate and avoiding missing-tools/root-mode coupling;
+  cleanup `3da2b85` removed the previously added line while `desync2-e2e`
+  remains additive and `desync2_netns` CI remains separate.
 - `src/backend-c/Makefile`: auto-discovers `tests/unit/*.c` with generic test
   rule and `test` target; `fixtures` target builds `gen_snapshot_fixture`;
   `TUNNELS_SRCS` includes `tunadmit.c`/`tunsnap.c`.
 - `.github/workflows/check-c.yml`: `build_test` runs backend `make
   CFLAGS_EXTRA=-Werror test` (and existing sanitize/tsan/static_analysis/fuzz
   steps); `tunvless` job runs `make test` (all UNIT including d2_bootmatch +
-  d2_dialmatch), ASan `make O=out-asan SANITIZE=address test`, and
-  `make e2e` (which now includes the flow netns harness source);
-  `tunvless_cross` qemu test list adds `d2_registrymatch d2poolmatch
-  d2_flightmatch d2_enginematch d2_dialmatch` (not `d2_bootmatch`); new
-  `desync2_netns` job checks for `tests/desync2/run-netns.sh` and
-  `--desync2-id` in `main.c` (gate emits `present=true` at HEAD), installs
+  d2_dialmatch), ASan `make O=out-asan SANITIZE=address test`, and the
+  untouched existing `make e2e` (D1/tunnel suites, not the Desync2 flow
+  harness); `tunvless_cross` qemu test list adds `d2_registrymatch
+  d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch` (not
+  `d2_bootmatch`); separate `desync2_netns` job checks for
+  `tests/desync2/run-netns.sh` and `--desync2-id` in `main.c` (gate emits
+  `present=true` at HEAD; gate else-notice updated at `3da2b85` to say the
+  manual Desync2 CLI is not present in this revision), installs
   tools/fetches wolfSSL/builds with `-Werror`, runs harness `selftest` and
   `flow` under sudo with `D2_ARTIFACT_DIR`, treats exit 77 as a CI failure,
   and uploads the `desync2-netns-flow` artifact. Existing `mips_be_tests`
@@ -117,23 +127,24 @@ run results. "Residual S9/PR-5/PR-6" items remain genuinely pending.
 | N11 no D1 regression | PR-4 core commits `d58a94e`/`04eed35`/`268f6f8`/`94592cd` do not modify D1 sources/stack/main/control; S5/S6 add manual D2 branch/events only, leave D1 dial paths/argv unchanged; `desync-pin.sh` unchanged and still in `e2e`; `test_tunsup` includes D1 auto/pinned B-4 isolation, auto desync argv unchanged with snapshot, manual D1 argv tests, manual catalog reasons/recovery; `test_tunrun` manual D2 clear/launch host test; `test_strategy_compat`/`test_tunnel_strategy` D1 cases; netns `d1` case source; README d1 smoke. | Unit/integration/source coverage present and e2e/netns wiring includes D1 scripts; no D1 run result claimed here; combined-tree `make test`/sanitizer/e2e results remain in CI/audit artifacts. |
 | N12 portability/stack/alloc/FD leak | D2 modules use fixed-width ints, no float/NEON/SSE/alloca/VLA/large stack arrays, no threads in `desync2` core (adapter uses existing pthread mutex/stack threads), injectable clock/I/O; constant checks in `d2poolmatch`; FD cleanup tests in `d2_registrymatch`/`d2_bootmatch`/`test_tunsnap`/`test_tunsup` and scripts/harness; CI `tunvless_cross` qemu test list adds five `d2_*match` tests (aarch64/mipsel/mips), `desync2_netns` job added; `desync2-e2e`/`desync2-boot-test` targets and new fixture. | Cross/netns/sanitizer jobs are wired in workflow/source; no run results claimed here; raw runtime probe (`d2caps`/`d2raw`), explicit symbol gate, stack/alloc/device RSS/HWM measurements and target-device perf remain residual PR-5/S9. |
 
-## Residual gaps and pending gates after 64ddf65
+## Residual gaps and pending gates after PR-4 HEAD 3da2b85 (behavior code 64ddf65)
 
 - **S5 manual flow e2e (source present; results not claimed):** CLI
   `--desync2-id`/`--desync2-snapshot-fd`/`--desync2-reserve`/
   `--desync2-await-start` tests in `d2_bootmatch.c`/`desync2-boot.sh`; adapter
   split/tlsrec/relay/clean/server-first/UDP-QUIC/real-loopback/IPv6 tests in
   `d2_dialmatch.c`; netns harness `run-netns.sh` flow/ipv6/d1 + `selftest`
-  with `d2_tlsrec` fixture and manifest SHA checks, `desync2-e2e` and
-  `desync2-boot-test` targets, flow harness added to `e2e`, and
-  `desync2_netns` CI job (rejects exit 77 as failure and uploads artifacts).
-  Run/pass results are authoritative only in audit/CI artifacts; Pre-CI Gate
-  results were not available while this doc was updated. Note the
+  with `d2_tlsrec` fixture and manifest SHA checks, additive `desync2-e2e`
+  and `desync2-boot-test` targets (existing `e2e` target left untouched), and
+  the separate `desync2_netns` CI job (runs `selftest` + `flow`, rejects exit
+  77 as failure, and uploads artifacts). Run/pass results are authoritative
+  only in audit/CI artifacts; Pre-CI Gate results were not available while
+  this doc was updated (final PR-4 HEAD `3da2b85`). Note the
   `desync2-boot-test` target exists, while CI's `build_test`/`tunvless` unit
   jobs run the `d2_bootmatch` unit test via `make test`; `desync2_netns` runs
-  `selftest` + `flow` (not `desync2-boot.sh`) and the workflow's gate else
-  notice text still says "PR-4 S5 integration pending" though the gate passes
-  at HEAD because `--desync2-id` is present.
+  `selftest` + `flow` (not `desync2-boot.sh`). The gate else-notice was
+  updated at `3da2b85` to say the manual Desync2 CLI is not present in this
+  revision (the gate passes at HEAD because `--desync2-id` is present).
 - **S6 supervisor B-4 integration (source present; results not claimed):**
   `test_tunsup.c` 16 D2/B4 tests and extended `fake_tunvless.sh` modes cover
   FD 198/argv/ledger/handshake, D1 auto/pinned isolation, structured
@@ -153,7 +164,8 @@ run results. "Residual S9/PR-5/PR-6" items remain genuinely pending.
   handoff/rollback remain residual gaps (not failures; simply not asserted in
   committed tests).
 - **PR-5/S9 raw and acceptance (genuinely pending; PR-5 branch
-  `desync2/pr-5-raw-prep` commit `e8d968a8…` is separate and not included):**
+  `desync2/pr-5-raw-prep` commit `929f31f0`, S7 audit fixes, is separate and
+  not included):**
   raw privilege/probe tests, golden raw frame vectors across
   x86_64/aarch64/mipsel/MIPS be, privileged raw netns captures, repair/RST/
   lease/fd quotas, `d2_raw_strategy_passthrough_ipv6` not_applicable S8
@@ -163,9 +175,9 @@ run results. "Residual S9/PR-5/PR-6" items remain genuinely pending.
   target-device RSS/CPU measurements, and S9 acceptance results.
 - **PR-6 (genuinely pending):** Auto D2/policy/learner/`pol_candidate_desc`,
   full staging/runtime API integration for B7, and related policy tests.
-- **Documentation residual outside these three docs:** stale comments in
-  `tunadmit.h`/`tunsnap.h` about "next integration stage", historical
-  `tests/desync2/README.md` "S5 binary not available" boundary sentences, and
-  the CI gate else-notice string noted above are recorded in
-  `PR-4-CONTRACT.md` §4.7.9/§7 for a follow-up docs/code-comment change; they
-  are not edited by this docs-only PR-4 update.
+- **Documentation/CI cleanup (`3da2b85`, closed):** the previously noted stale
+  comments in `tunadmit.h`/`tunsnap.h`, outdated `tests/desync2/README.md`
+  boundary text, and the CI gate else-notice pending-integration placeholder
+  were refreshed in cleanup commit `3da2b85`; the existing `e2e` target was
+  kept separate from the flow harness so the D1 `sudo make e2e` job is
+  untouched. No stale wording items remain in the PR-4 docs/code/comments.

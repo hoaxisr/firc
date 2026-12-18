@@ -2,24 +2,33 @@
 
 This record covers the new and modified PR-4 code, headers, tests, fixtures,
 scripts, harness files, build files, workflow, and docs on branch
-`desync2/pr-4-engine` at integrated HEAD
+`desync2/pr-4-engine`. The behavior code is at
 `64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708` (relative to base `b8875df`; the
-three PR-4 docs were first added at `9f1ae8e` and are actualized here for the
-integrated S5/S6 HEAD). FIRC is licensed under GPLv3. Nothing in PR-4 changes
-that license or introduces a new production runtime dependency.
+three PR-4 docs were first added at `9f1ae8e`). Docs commit `a1d1d92` and
+cleanup commit `3da2b85` bring the final PR-4 HEAD to
+`3da2b85fe608351921b75c58b97f703179f0f90b` at the time of this docs update
+(Pre-CI Gate results are not yet available). Cleanup `3da2b85` refreshes
+comments, the CI gate else-notice, and the harness README, and keeps the
+existing `e2e` target untouched (it removes the flow-harness line from `e2e`
+so the existing D1 `sudo make e2e` job stays separate; dedicated
+`desync2-e2e` and `desync2_netns` CI remain additive). It changes five
+existing files already in the PR-4 file set and adds no new files. FIRC is
+licensed under GPLv3. Nothing in PR-4 changes that license or introduces a new
+production runtime dependency.
 
 The intervening commit `1363cfa` (`fix(tunnels): reject missing derived-id
 source text`) is an unrelated `src/backend-c/src/tunnels/tconfig.c` validation
 fix in the branch history; it adds no third-party content and is not part of
 the Desync2 PR-4 modules recorded here. The PR-5 raw preparation branch
-`desync2/pr-5-raw-prep` (commit `e8d968a8…`) is a separate branch and is **not**
-included in PR-4; PR-4 remains flow-only.
+`desync2/pr-5-raw-prep` (commit `929f31f0`, S7 audit fixes) is a separate
+branch and is **not** included in PR-4; PR-4 remains flow-only.
 
 ## Original independent implementation
 
 All PR-4 source, header, test, tool, harness, and fixture files were written
 independently for FIRC. The complete PR-4 file set (new plus modified) from
-`git diff --name-status b8875df..64ddf65`, grouped by area:
+`git diff --name-status b8875df..64ddf65`, grouped by area (the five files
+touched by cleanup `3da2b85` are already in this set):
 
 ### Docs (new)
 
@@ -109,9 +118,9 @@ Modified tunvless build/CLI/control files:
 
 - `src/tunvless/Makefile` (JSON-free PR-1 subset, generated D1 descriptor
   provider, D2 boot/core/d2boot/d2dial production sources, unit test targets
-  including `d2_bootmatch`/`d2_dialmatch`, `desync2-boot-test` and
-  `desync2-e2e` targets, flow netns harness in `e2e`; no
-  cJSON/libyaml/compiler in `tunvless`)
+  including `d2_bootmatch`/`d2_dialmatch`, additive `desync2-boot-test` and
+  `desync2-e2e` targets; existing `e2e` target left untouched by cleanup
+  `3da2b85`; no cJSON/libyaml/compiler in `tunvless`)
 - `src/tunvless/src/control.c` / `control.h` (exempt-FD close
   `ctl_close_inherited_fds_except`, `d2_prepared`/`bad_config` JSON emitters;
   bounded append for existing `check`/`svc` event formatting)
@@ -140,7 +149,11 @@ New boot/CLI shell test and e2e harness:
   bad_config kinds/exit 2/no ready/no prepared, raw-strategy refusal,
   prepared/d2start handshake failures, snapshot FD closure where `/proc` is
   available, blank-line skipping)
-- `src/tunvless/tests/desync2/README.md`
+- `src/tunvless/tests/desync2/README.md` (refreshed at `3da2b85` to state the
+  harness adds only new files under `tests/desync2`, Makefile/CI hooks are
+  additive, `selftest` needs no binary/root, and full `flow`/`ipv6`/`d1` are
+  intended for the integrated S5 binary and run by `desync2_netns` CI /
+  `make desync2-e2e`; no outdated binary/IPv6 limitation text)
 - `src/tunvless/tests/desync2/run-netns.sh` (selftest/flow/ipv6/d1/all;
   fixture manifest SHA checks, topology, cases, artifacts, exit 77 skip)
 - `src/tunvless/tests/desync2/d2netlib.py` (deterministic TLS/HTTP builders,
@@ -163,21 +176,25 @@ Main snapshot fixtures (used by JSON-free tunvless tests):
 
 CI workflow (modified):
 
-- `.github/workflows/check-c.yml` (adds the `desync2_netns` job gated on
-  `tests/desync2/run-netns.sh` + `--desync2-id` in `main.c`, installs tools,
-  builds `tunvless` with `-Werror`, runs harness `selftest` and `flow` under
-  sudo, treats exit 77 as CI failure, uploads `desync2-netns-flow` artifacts;
-  adds `d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch
-  d2_dialmatch` to the `tunvless_cross` qemu test list).
+- `.github/workflows/check-c.yml` (adds the separate `desync2_netns` job
+  gated on `tests/desync2/run-netns.sh` + `--desync2-id` in `main.c`,
+  installs tools, builds `tunvless` with `-Werror`, runs harness `selftest`
+  and `flow` under sudo, treats exit 77 as CI failure, uploads
+  `desync2-netns-flow` artifacts; the gate else-notice updated at `3da2b85`
+  to say the manual Desync2 CLI is not present in this revision; adds
+  `d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch`
+  to the `tunvless_cross` qemu test list; existing D1 e2e job unchanged).
 
 No existing Desync1 executor/profile files were modified by the PR-4 core
 commits `d58a94e`, `04eed35`, `268f6f8`, or `94592cd` (`src/tunvless/src/desync/*`,
 `src/tunvless/src/tunnel/*`, `main.c`, `control.[ch]` are unchanged by those
 commits relative to `d58a94e^`). The S5/S6 commits `a8410f9` through `64ddf65`
 add the manual D2 path/events to `main.c`/`control.[ch]` and statically enable
-flow-only D2 in `compat.c`/`tunnel_strategy.c`; D1 behavior and D1 test
-scripts (including `src/tunvless/tests/desync-pin.sh`, unchanged and still run
-by `make e2e`) are not changed. `d2_manual_launch_argv_fd_handshake_and_ledger`
+flow-only D2 in `compat.c`/`tunnel_strategy.c`; cleanup `3da2b85` only
+refreshes comments/CI gate wording/harness README and keeps existing `e2e`
+separate for D1. D1 behavior and D1 test scripts (including
+`src/tunvless/tests/desync-pin.sh`, unchanged and still run by the untouched
+`make e2e`) are not changed. `d2_manual_launch_argv_fd_handshake_and_ledger`
 and `d2_d1_auto_and_pinned_do_not_use_b4_resources` cover the D1/D2 boundary.
 
 The Desync2 external format, IR, requirements rule, flow-plan semantics, and
@@ -280,8 +297,8 @@ Generator provenance and determinism:
   files and `manifest.txt` only after an intentional PR-1 wire/descriptor/D1
   change; do not hand-edit the manifest.
 
-Recorded values (README and `manifest.txt`; SHA-256s re-checked with
-`shasum -a 256` at the docs update for `64ddf65`):
+Recorded values (README and `manifest.txt`; fixtures unchanged at PR-4 HEAD
+`3da2b85`):
 
 | File | Bytes | Entries | D2 docs | SHA-256 | D2 ID(s) |
 | --- | --- | --- | --- | --- | --- |
@@ -420,18 +437,19 @@ redistributed.
 
 ## Upcoming changes that must extend this record
 
-The following are **not present at `64ddf65`** and will extend this provenance
-record when merged:
+The following are **not present at PR-4 HEAD `3da2b85`** (behavior code
+`64ddf65`) and will extend this provenance record when merged:
 
-- PR-5 raw preparation branch `desync2/pr-5-raw-prep` commit `e8d968a8…`
-  (separate branch, not included in PR-4), plus PR-5 S7–S9 raw core,
-  raw-in-engine, raw vectors/frames/repair/lease/fd wiring,
+- PR-5 raw preparation branch `desync2/pr-5-raw-prep` commit `929f31f0`
+  (S7 audit fixes; separate branch, not included in PR-4), plus PR-5 S7–S9
+  raw core, raw-in-engine, raw vectors/frames/repair/lease/fd wiring,
   `d2_raw_strategy_passthrough_ipv6` `not_applicable` semantics (S8), runtime
   capability probe (`d2caps`/`d2raw`), and privileged raw netns/QEMU tests.
 - Shared-vector provenance with PR-1/PR-5 (G10 local assumptions listed in
   `PR-4-CONTRACT.md` §3.5), explicit `nm`/CI symbol gate for
-  cJSON/libyaml/compiler exclusion, S9 acceptance/CI results and any
-  device/RSS/measurement artifacts.
+  cJSON/libyaml/compiler exclusion, S9 acceptance/CI results (Pre-CI Gate
+  results not yet available at this docs update) and any device/RSS/
+  measurement artifacts.
 - PR-6 Auto D2/policy/learner/`pol_candidate_desc` integration and any API/
   staging/runtime tests for it.
 - Any committed generator target for `d2_tlsrec.snap` if the scratch

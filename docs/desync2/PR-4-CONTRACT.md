@@ -1,23 +1,31 @@
 # Desync2 PR-4: frozen contract and design record
 
 This document records the integrated PR-4 contract as implemented on branch
-`desync2/pr-4-engine` at HEAD
+`desync2/pr-4-engine`. The behavior code is at
 `64ddf65b0fcb646eaa2f8c301c3eaf639b2b1708` (`fix(desync2): populate refusal
 identifiers and align grant docs`), including the PR-4 S5 manual flow-only
-dialer/CLI/e2e integration and the S6 B-4 supervisor integration. It is a
-documentation-only update of the three PR-4 docs; no production code, tests,
-build files, workflow, or plan files are changed by this record, and no test
-run result or pass count is claimed here. Authoritative run results belong in
-the audit/CI artifacts.
+dialer/CLI/e2e integration and the S6 B-4 supervisor integration. The docs
+commit `a1d1d92` and cleanup commit `3da2b85` bring the final PR-4 HEAD to
+`3da2b85fe608351921b75c58b97f703179f0f90b` (at the time of this docs update;
+Pre-CI Gate results are not yet available). The cleanup commit refreshes
+comments, the CI gate else-notice, and the harness README, and keeps the
+existing D1 `e2e` target untouched (the dedicated `desync2-e2e` target and
+separate `desync2_netns` CI job remain additive). This is a documentation-only
+update of the three PR-4 docs; no production code, tests, build files,
+workflow, or plan files are changed by this record, and no test run result or
+pass count is claimed here. Authoritative run results belong in the audit/CI
+artifacts.
 
 PR-4 remains **flow-only**. The PR-5 raw preparation branch
-`desync2/pr-5-raw-prep` (commit `e8d968a8…`) is a separate branch and is **not**
-included in PR-4.
+`desync2/pr-5-raw-prep` (commit `929f31f0`, S7 audit fixes) is a separate
+branch and is **not** included in PR-4.
 
 Status vocabulary used below:
 
 - **Implemented at 64ddf65** — present in the tracked source, test, fixture,
-  script, build, or workflow files at the integrated PR-4 HEAD above.
+  script, build, or workflow files at the behavior code commit; the final PR-4
+  HEAD `3da2b85` adds only the docs/comment/CI-notice and `e2e`-separation
+  cleanup noted above.
 - **Residual / pending S9 or PR-5/PR-6** — genuinely remaining work, clearly
   labeled (shared-vector provenance, raw core/raw-in-engine, runtime capability
   probe, Auto/policy/learner integration, acceptance/CI results).
@@ -118,7 +126,7 @@ Primary design/planning inputs (read-only): `PR-4-5_IMPLEMENTATION_PLAN.md`
   exemption, supervisor export/dup2, and handshake are implemented (see §2.4,
   §2.5, §4.2, §4.5).
 - PR-5 raw preparation is separate: branch `desync2/pr-5-raw-prep` commit
-  `e8d968a8…` is not part of PR-4; S7–S9 raw core/raw-in-engine/acceptance
+  `929f31f0` is not part of PR-4; S7–S9 raw core/raw-in-engine/acceptance
   remain pending.
 
 Stages at `64ddf65`:
@@ -1348,9 +1356,9 @@ coverage in `test_tunsup.c`).
     `FIRC_TEV_BAD` (ignored with the existing bad-line warning) rather than
     trusting unvalidated kinds.
 
-### 4.7 Audit closures and residual notes at 64ddf65
+### 4.7 Audit closures and residual notes (behavior at 64ddf65; cleanup at 3da2b85)
 
-**Closed in `df93c5b` and `64ddf65` (with code/test evidence):**
+**Closed in `df93c5b`/`64ddf65` (code/test evidence) and `3da2b85` (cleanup):**
 
 1. **`d2flight.h` trailing-bytes doc:** item 2 corrected to say trailing bytes
    after the ClientHello within the completing record are part of the
@@ -1411,10 +1419,12 @@ coverage in `test_tunsup.c`).
    qemu test list adds `d2_registrymatch d2poolmatch d2_flightmatch
    d2_enginematch d2_dialmatch`; `src/tunvless/Makefile` adds
    `DESYNC2_D2BOOT_SRC`/`DESYNC2_DIAL_SRC`, `d2_bootmatch`/`d2_dialmatch` to
-   `UNIT`, `desync2-boot-test` target (`desync2-boot.sh`), `desync2-e2e`
-   target (`run-netns.sh all`), and adds `run-netns.sh flow` to `e2e`.
-   `src/backend-c/Makefile` continues to auto-discover unit tests and
-   provides `fixtures` (`gen_snapshot_fixture`).
+   `UNIT`, the additive `desync2-boot-test` target (`desync2-boot.sh`) and
+   `desync2-e2e` target (`run-netns.sh all`); the existing `e2e` target is
+   left untouched so the existing D1 `sudo make e2e` job stays separate and
+   avoids missing-tools/root-mode coupling (`3da2b85` removed the previously
+   added flow-harness line from `e2e`). `src/backend-c/Makefile` continues to
+   auto-discover unit tests and provides `fixtures` (`gen_snapshot_fixture`).
 10. **Supervisor/e2e integration test gap closed:** closed by the S5/S6
     files above — `fake_tunvless.sh` supports D2 fake-child modes
     (`bad_config`, `exit2`, `crash_early`, `hang_before_prepared`,
@@ -1428,8 +1438,20 @@ coverage in `test_tunsup.c`).
     the flow/ipv6/d1 netns harness with selftest/fixture SHA checks. Test
     results are not claimed here; authoritative runs live in audit/CI
     artifacts.
+11. **Comment/CI/harness README cleanup (`3da2b85`):** `tunadmit.h` intro now
+    says `tunsup`/`tunrun` wires the real spawn/reap/ready events and
+    `tunsnap` FD export; `tunsnap.h` documents `FIRC_TUNSNAP_CHILD_FD` as
+    used by supervisor integration (`firc_tunsup`);
+    `src/tunvless/tests/desync2/README.md` says the harness adds new files
+    under `tests/desync2` with additive Makefile/CI hooks, drops the earlier
+    binary-availability/IPv6 limitation notes, and states `selftest` needs no
+    binary/root while full `flow`/`ipv6`/`d1` run against the integrated S5
+    binary via `desync2_netns` CI or `make desync2-e2e`; the CI gate
+    else-notice now says the manual Desync2 CLI is not present in this
+    revision (the prior pending-integration placeholder was removed).
 
-**Residual / non-blocking notes (still true at 64ddf65):**
+**Residual / non-blocking notes (behavior code at 64ddf65; reviewed through
+PR-4 HEAD 3da2b85):**
 
 1. **Caller-supplied estimate trust in pure `tunadmit`:** `launch_acquire`/
    `check_grant` still validate shape/limits/exact handle length but do not
@@ -1480,19 +1502,7 @@ coverage in `test_tunsup.c`).
    wiring, no `d2caps` runtime probe, no Auto D2/policy/learner integration,
    no shared golden vector provenance with PR-1/PR-5, no S9 acceptance/CI
    pass results claimed. PR-5 raw prep branch `desync2/pr-5-raw-prep` commit
-   `e8d968a8…` is separate and not included.
-9. **Non-edited stale documentation comments (code/README/workflow outside the
-   three PR-4 docs):** `tunadmit.h` intro still says "the next integration
-   stage wires the real tunsup/tunrun spawn/reap/ready events and tunsnap FD
-   export" even though that wiring is complete at `64ddf65`;
-   `tunsnap.h` `FIRC_TUNSNAP_CHILD_FD` comment says "used by the next
-   supervisor integration stage"; `tests/desync2/README.md` boundaries retain
-   historical sentences that the S5 binary was not available while the harness
-   was added and IPv6 was not exercised without it; the CI `desync2_netns`
-   gate's else-branch notice text still says "(PR-4 S5 integration pending)"
-   though at HEAD `--desync2-id` is present so the gate emits `present=true`.
-   These are wording-only residual items, not behavior mismatches; they are
-   recorded here because this update is docs-only for the three PR-4 docs.
+   `929f31f0` (S7 audit fixes) is separate and not included.
 
 ## 5. G1–G12 disposition at 64ddf65
 
@@ -1520,7 +1530,8 @@ coverage in `test_tunsup.c`).
   `tcp_md5`, raw delays/repeats/frames) are not available; they are rejected
   cleanly at static compat/tunnel strategy/manual boot and by the flow planner.
 - No raw core/raw-in-engine/raw preparation from PR-5: branch
-  `desync2/pr-5-raw-prep` commit `e8d968a8…` is separate and not included; no
+  `desync2/pr-5-raw-prep` commit `929f31f0` (S7 audit fixes) is separate and
+  not included; no
   `d2caps` runtime capability probe, no `d2raw` helper, no raw lease/fd I/O
   wiring, no `d2_raw_strategy_passthrough_ipv6` not_applicable semantics yet
   (PR-5 S8). PR-4 does not claim raw IPv6 passthrough/support.
@@ -1539,13 +1550,13 @@ coverage in `test_tunsup.c`).
   `FIRC_ADMIT_D2_STRATEGY_MAX` and `D2_QUANTUM_FRAMES` remain reserved
   constants.
 - E2E/netns harness `tests/desync2/` and CI `desync2_netns` job are present in
-  source, with `desync2-e2e`/`desync2-boot-test` Make targets and cross qemu
-  test list additions; **no e2e/CI pass counts or individual test run results
-  are claimed by this docs update**. Authoritative results live in audit/CI
-  artifacts. `run-netns.sh` exits 77 on unavailable environment/prerequisite
-  and the CI job treats 77 as failure; the harness README's historical notes
-  about the S5 binary not existing when it was authored are provenance of the
-  harness work, not current behavior limits.
+  source, with additive `desync2-e2e`/`desync2-boot-test` Make targets and
+  cross qemu test list additions; the existing `e2e` target is left untouched
+  (dedicated `desync2-e2e` target invokes `run-netns.sh all`; the separate
+  `desync2_netns` CI job runs `selftest` + `flow`); **no e2e/CI pass counts or
+  individual test run results are claimed by this docs update**. Authoritative
+  results live in audit/CI artifacts. `run-netns.sh` exits 77 on unavailable
+  environment/prerequisite and the CI job treats 77 as failure.
 - `compat.c`/`strategy_compat.h` now statically include both D1 and D2 engines
   (engine DESYNC2 available, flow-only D2 compatible, raw-required D2
   incompatible with exact raw reason); static compatibility is build-level
@@ -1558,8 +1569,7 @@ coverage in `test_tunsup.c`).
 
 ## 7. Documentation/header inaccuracies: closed and residual
 
-Resolved by code follow-ups at `df93c5b`/`64ddf65` (verified in current
-source):
+Resolved by follow-up commits through `3da2b85` (verified in current source):
 
 1. `src/tunvless/src/desync2/d2flight.h` item 2 previously said trailing bytes
    in the completing record were suffix; corrected to match implementation
@@ -1578,9 +1588,17 @@ source):
 4. Zero-cut `tlsrec` in `[tlsrec, split]` and grant/IO-op audit notes closed
    as listed in §4.7 (the previously noted header-comment/audit gaps are now
    closed in code/tests, not outstanding).
+5. Stale comments/CI wording and `e2e` separation (`3da2b85`):
+   `tunadmit.h` intro, `tunsnap.h` `FIRC_TUNSNAP_CHILD_FD` comment, and
+   `src/tunvless/tests/desync2/README.md` boundaries/usage were refreshed;
+   the CI gate else-notice now says the manual Desync2 CLI is not present in
+   this revision; the existing `e2e` target no longer invokes the flow netns
+   harness (kept separate from the D1 `sudo make e2e` job) while additive
+   `desync2-e2e`, `desync2-boot-test`, and the separate `desync2_netns` CI
+   job remain.
 
-Residual non-blocking notes (outside the three docs edited by this update, or
-planning prose not in this worktree):
+Residual non-blocking notes (planning prose not in this worktree and fixture
+generation provenance):
 
 1. `PR-4-5_IMPLEMENTATION_PLAN.md` §4.1 says missing SNI in TLS ClientHello is
    `not_applicable`; implemented PR-4 completes the ClientHello with unresolved
@@ -1593,22 +1611,11 @@ planning prose not in this worktree):
    manual raw IDs fail at startup. PR-5 S8 must implement/test
    `d2_raw_strategy_passthrough_ipv6` `not_applicable` semantics and the raw
    runtime capability probe.
-3. `src/backend-c/include/firc/tunadmit.h` intro still says "the next
-   integration stage wires the real tunsup/tunrun spawn/reap/ready events and
-   tunsnap FD export"; `src/backend-c/include/firc/tunsnap.h` still comments
-   `FIRC_TUNSNAP_CHILD_FD` as "used by the next supervisor integration
-   stage"; `src/tunvless/tests/desync2/README.md` boundaries retain the
-   historical statement that the S5 `--desync2-id` binary was not available
-   while the harness was added (and optional IPv6 not exercised then); the CI
-   gate's else-branch notice text still says "(PR-4 S5 integration pending)"
-   although at HEAD the gate sees `--desync2-id` and emits `present=true`.
-   These are stale wording residual items in files not edited by this docs-only
-   update.
-4. `tunadmit.h` lists `FIRC_ADMIT_D2_STRATEGY_MAX` and `d2.h` lists
+3. `tunadmit.h` lists `FIRC_ADMIT_D2_STRATEGY_MAX` and `d2.h` lists
    `D2_QUANTUM_FRAMES`; both are reserved/tested constants not used by PR-4
    flow/supervisor logic (`DOC_LIMIT` enforcement comes from PR-1; frame
    quantum is PR-5).
-5. `tests/desync2/fixtures/README.md` documents `d2_tlsrec.snap` as generated
+4. `tests/desync2/fixtures/README.md` documents `d2_tlsrec.snap` as generated
    from `d2_tlsrec.json` by a scratch generator compiled from the same PR-1
    sources (not committed); the committed verification is the manifest SHA/ID
    check in harness selftest/`run-netns.sh` plus the README-recorded manual
