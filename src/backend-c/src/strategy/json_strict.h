@@ -17,6 +17,10 @@ typedef struct firc_js_doc {
 /* Formats field/why; safe with NULL err. */
 void firc_js_error(firc_strategy_error_t *err, const char *field, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
+/* Same as firc_js_error with an explicit structured kind. */
+void firc_js_error_kind(firc_strategy_error_t *err, firc_strategy_error_kind_t kind,
+                        const char *field, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
 
 /*
  * Length/UTF-8/NUL/depth/number-lexeme pre-scan, bounded cJSON parse, full

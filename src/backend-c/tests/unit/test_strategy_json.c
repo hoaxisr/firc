@@ -63,12 +63,14 @@ static bool refused(const char *doc, size_t len, const char *field_part, const c
     firc_strategy_error_t err;
     firc_err_t r = firc_d2_strategy_compile(doc, len, &s, &err);
     bool ok = r != FIRC_OK && s == NULL &&
+              err.kind == FIRC_STRATEGY_ERROR_DOC_LIMIT &&
               (field_part == NULL || strstr(err.field, field_part) != NULL) &&
               (why_part == NULL || strstr(err.why, why_part) != NULL);
     if (!ok) {
-        fprintf(stderr, "expected refusal (field~%s why~%s), got r=%d field=\"%s\" why=\"%s\"\n",
+        fprintf(stderr,
+                "expected refusal kind=DOC_LIMIT (field~%s why~%s), got r=%d kind=%d field=\"%s\" why=\"%s\"\n",
                 field_part != NULL ? field_part : "*", why_part != NULL ? why_part : "*", (int)r,
-                err.field, err.why);
+                (int)err.kind, err.field, err.why);
     }
     firc_d2_strategy_free(s);
     return ok;

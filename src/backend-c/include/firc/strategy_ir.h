@@ -182,20 +182,36 @@ firc_err_t firc_d2_ir_validate(const firc_d2_ir_t *ir, char *why, size_t why_cap
 
 /*
  * Serializes the canonical semantic definition (not metadata, not local asset
- * names, not asset table order) and returns its SHA-256 in digest_out.  When
- * canonical_out is non-NULL, *canonical_out receives an exact-sized malloc'd
- * copy of the exact bytes hashed.  Caller frees it.
+ * names, not asset table order) and returns its SHA-256 in digest_out, with
+ * *canonical_len set to the exact canonical byte length when non-NULL.
+ * When canonical_out is non-NULL, *canonical_out receives a single exact-sized
+ * malloc'd copy of the exact bytes hashed (caller frees); when canonical_out is
+ * NULL the digest/length preflight allocates nothing.  Canonical bytes are
+ * bounded by FIRC_D2_CANONICAL_MAX_BYTES.
  */
 firc_err_t firc_d2_ir_canonicalize(const firc_d2_ir_t *ir, uint8_t digest_out[32],
                                    uint8_t **canonical_out, size_t *canonical_len);
 
-/* Deterministic little-endian encoding; exact-size output; validates first.
+/* Deterministic little-endian encoding; validates and computes the exact size
+ * first, then allocates one exact-size output buffer (no temporary copy).
  * On failure *out is NULL and *out_len is 0. Caller frees *out. */
 firc_err_t firc_d2_ir_encode(const firc_d2_ir_t *ir, uint8_t **out, size_t *out_len);
 
 /* Strictly decodes and re-validates an encoded IR into one compact allocation.
- * On success *out must be released with firc_d2_ir_free(); on failure *out is NULL. */
+ * On success *out must be released with firc_d2_ir_free(); on failure *out is NULL.
+ * Performs zero-allocation structural/limit validation before allocating the
+ * single exact-size compact IR block; no other heap workspace is used. */
 firc_err_t firc_d2_ir_decode(const uint8_t *data, size_t len, firc_d2_ir_t **out,
                              char *why, size_t why_cap);
+
+/*
+ * Zero-allocation preflight: validates wire magic/ABI/schema/total length/body
+ * hash, counts, structural bounds, asset table bounds and compact layout, and
+ * returns the exact compact in-memory IR resident bytes in *resident_bytes
+ * (NULL allowed).  Used by snapshot decode/reserve estimate before any
+ * allocation and shareable by PR-4/PR-5 callers.  No heap allocations.
+ */
+firc_err_t firc_d2_ir_inspect_wire(const uint8_t *data, size_t len,
+                                   size_t *resident_bytes, char *why, size_t why_cap);
 
 #endif /* FIRC_STRATEGY_IR_H */

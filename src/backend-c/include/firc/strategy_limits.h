@@ -26,6 +26,40 @@
 #define FIRC_D2_SET_RESIDENT_MAX_BYTES ((size_t)512u * 1024u)
 #define FIRC_STRATEGY_SNAPSHOT_RESIDENT_MAX_BYTES ((size_t)512u * 1024u)
 
+/*
+ * Unified conservative resident-accounting model (PR-1).
+ *
+ * Every public resident byte count uses the same upper-bound model:
+ *   - one compiled D2 strategy is accounted as
+ *       sizeof(firc_d2_strategy_t)
+ *     + max(sizeof(firc_strategy_entry_t), sizeof(firc_snapshot_entry_t))
+ *     + 2 * metadata_alloc_bytes   (strategy copy + catalog entry copy)
+ *     + canonical_len + compact IR resident bytes;
+ *     the catalog/metadata duplication is counted conservatively so the same
+ *     per-strategy number bounds compile, catalog and decoded-snapshot
+ *     representations without undercounting any representation;
+ *   - a non-empty D2 set is accounted as the sum of its per-strategy accounted
+ *     bytes plus FIRC_D2_SET_CONTAINER_ACCOUNT_BYTES once, covering registry
+ *     root structs, pointer arrays/alignments on 32-bit and 64-bit ABIs.
+ * The 64 KiB per-strategy limit and the 512 KiB D2-set limit are checked
+ * against these unified counts in compile, catalog add/load, snapshot
+ * encode/decode and the zero-allocation snapshot estimate.
+ */
+#define FIRC_D2_SET_CONTAINER_ACCOUNT_BYTES ((size_t)2048u)
+
+/*
+ * Bounded transient workspace: snapshot/IR decode validate structure and the
+ * aggregate resident budget in a zero-allocation pass before allocating the
+ * returned objects, encode/canonicalization write directly into their exact
+ * output buffer, and IR canonicalization to a digest allocates nothing.
+ * No attacker-sized temporary decode workspace exists.
+ */
+#define FIRC_STRATEGY_DECODE_WORKSPACE_MAX_BYTES ((size_t)0u)
+
+/* Exact canonical/IR wire upper bounds derived from the schema limits. */
+#define FIRC_D2_CANONICAL_MAX_BYTES ((size_t)96u * 1024u)
+#define FIRC_D2_IR_WIRE_MAX_BYTES ((size_t)64u * 1024u + 256u)
+
 /* Desync2 schema structural bounds. */
 #define FIRC_D2_MAX_PROFILES 32u
 #define FIRC_D2_MAX_STAGES 16u
@@ -65,5 +99,7 @@ bool firc_d2_limits_ports_ok(size_t count);
 bool firc_d2_limits_assets_ok(size_t count);
 bool firc_d2_limits_asset_bytes_ok(size_t bytes);
 bool firc_d2_limits_tags_ok(size_t count);
+bool firc_d2_limits_canonical_bytes_ok(size_t bytes);
+bool firc_d2_limits_ir_wire_bytes_ok(size_t bytes);
 
 #endif /* FIRC_STRATEGY_LIMITS_H */

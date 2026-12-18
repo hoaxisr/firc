@@ -29,13 +29,46 @@ typedef enum firc_strategy_source {
     FIRC_SOURCE_EXTERNAL_D2 = 2
 } firc_strategy_source_t;
 
+/*
+ * Structured failure classification carried by every PR-1 error result.
+ *
+ *   DOC_LIMIT  per-document error: D2 schema/structural errors, malformed
+ *              JSON/metadata, per-strategy 64 KiB resident limit, per-document
+ *              serialized/canonical/IR limits, or a malformed snapshot entry.
+ *   SET_LIMIT  aggregate set/snapshot limit: >32 D2 documents, >103 entries,
+ *              >512 KiB accounted D2 set, >2 MiB aggregate serialized/metadata,
+ *              or admission/set-level exceedance.
+ *   DUPLICATE  duplicate ID or identity/canonical collision (single add or
+ *              batch load).  Per-source in batch results.
+ *   OTHER      allocation failure, invalid API argument, or internal integrity
+ *              error not attributable to document vs set limits.
+ *
+ * Callers must branch on this enum (or the firc_err_t code) and never parse
+ * `why`; `field`/`why` remain human-readable diagnostics.
+ */
+typedef enum firc_strategy_error_kind {
+    FIRC_STRATEGY_ERROR_NONE = 0,
+    FIRC_STRATEGY_ERROR_DOC_LIMIT = 1,
+    FIRC_STRATEGY_ERROR_SET_LIMIT = 2,
+    FIRC_STRATEGY_ERROR_DUPLICATE = 3,
+    FIRC_STRATEGY_ERROR_OTHER = 4
+} firc_strategy_error_kind_t;
+
 typedef struct firc_strategy_error {
+    firc_strategy_error_kind_t kind;
     char field[FIRC_STRATEGY_ERR_FIELD_MAX];
     char why[FIRC_STRATEGY_ERR_WHY_MAX];
 } firc_strategy_error_t;
 
-/* Fills field/why with a sanitized message; safe with NULL. */
+/* Clears kind/field/why; safe with NULL. */
 void firc_strategy_error_clear(firc_strategy_error_t *err);
+
+/* Sets kind/field/why from sanitized C strings; safe with NULL. */
+void firc_strategy_error_set(firc_strategy_error_t *err, firc_strategy_error_kind_t kind,
+                             const char *field, const char *why);
+
+/* Stable machine-readable name of an error kind ("none", "doc_limit", ...). */
+const char *firc_strategy_error_kind_str(firc_strategy_error_kind_t kind);
 
 /*
  * Compact built-in Desync1 descriptor.  Only identity/protocol/slot live here;
@@ -69,6 +102,8 @@ bool firc_strategy_metadata_valid(const char *name, const char *description,
  * All owned allocations are exact-sized; the IR is one compact allocation.
  * canonical/canonical_len are the exact canonical semantic bytes hashed into
  * id_digest; metadata and local asset names are absent.
+ * firc_d2_strategy_resident_bytes() reports the unified conservative accounted
+ * bytes (see firc/strategy_limits.h) used by compile, catalog and snapshots.
  */
 typedef struct firc_d2_strategy {
     char id[FIRC_STRATEGY_ID_BUF];
@@ -85,7 +120,13 @@ typedef struct firc_d2_strategy {
 
 /*
  * Strictly validates and compiles one firc.strategy/v1 JSON document.
- * FIRC_ERR_INVAL (with err filled), FIRC_ERR_LIMIT or FIRC_ERR_NOMEM on failure.
+ * Input length is checked against the serialized limit before copying or cJSON
+ * DOM allocation; the JSON/asset/build workspace is bounded by that limit and
+ * builder growth is rejected against the per-strategy resident budget before
+ * allocation.  The unified accounted per-strategy bytes are checked before
+ * allocating the canonical bytes and strategy object.
+ * FIRC_ERR_INVAL/FIRC_ERR_LIMIT/FIRC_ERR_NOMEM on failure with err filled;
+ * document failures carry kind FIRC_STRATEGY_ERROR_DOC_LIMIT and stay atomic.
  * On success *out is malloc'd and must be released with firc_d2_strategy_free.
  */
 firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strategy_t **out,
@@ -99,7 +140,30 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
 firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why, size_t why_cap);
 void firc_d2_strategy_free(firc_d2_strategy_t *strategy);
 
-/* Exact requested allocation bytes owned by one compiled D2 strategy. */
+/*
+ * Unified conservative resident accounting (see firc/strategy_limits.h).
+ *
+ * firc_d2_metadata_alloc_bytes: exact requested allocation bytes for one owned
+ * metadata copy (name/description NUL-terminated strings, tag pointer array
+ * when n_tags>0, and tag strings).
+ * firc_d2_strategy_accounted_bytes: conservative per-strategy accounted bytes
+ * from metadata/canonical/IR sizes; used identically by compile, catalog,
+ * snapshot encode/decode and the snapshot reserve estimate.
+ * firc_d2_set_accounted_bytes: unified D2-set accounting for d2_count
+ * strategies (0 when d2_count==0; adds the documented container/pointer-array
+ * allowance once otherwise).
+ * firc_strategy_entry_overhead_bytes: max catalog/snapshot entry struct size
+ * used by the per-strategy accounting formula.
+ * firc_d2_strategy_resident_bytes: accounted per-strategy bytes of a compiled
+ * strategy (upper bound of its requested allocations; counts metadata twice
+ * and includes entry overhead so it is representation-independent).
+ */
+size_t firc_d2_metadata_alloc_bytes(const char *name, const char *description,
+                                    char *const *tags, size_t n_tags);
+size_t firc_d2_strategy_accounted_bytes(size_t metadata_alloc_bytes, size_t canonical_len,
+                                        size_t ir_resident_bytes);
+size_t firc_d2_set_accounted_bytes(size_t d2_count, size_t strategy_accounted_sum);
+size_t firc_strategy_entry_overhead_bytes(void);
 size_t firc_d2_strategy_resident_bytes(const firc_d2_strategy_t *strategy);
 
 /*
@@ -161,8 +225,58 @@ const firc_strategy_entry_t *firc_strategy_catalog_at(const firc_strategy_catalo
 const firc_strategy_entry_t *firc_strategy_catalog_find(const firc_strategy_catalog_t *catalog,
                                                         const char *id);
 
-/* Exact requested allocation bytes of the D2 set / whole catalog. */
+/*
+ * Conservative accounted resident bytes:
+ *   d2_resident_bytes: unified D2-set accounting (same value as the decoded
+ *     snapshot of the same D2 content; bounded by 512 KiB);
+ *   resident_bytes: upper bound of the whole catalog's requested allocations
+ *     (root struct + pointer array capacity + all D1/D2 entries, including
+ *     duplicated entry metadata and D2 strategy accounting).
+ */
 size_t firc_strategy_catalog_d2_resident_bytes(const firc_strategy_catalog_t *catalog);
 size_t firc_strategy_catalog_resident_bytes(const firc_strategy_catalog_t *catalog);
+
+/*
+ * Ordered external D2 source list for atomic full catalog load (PR-1 contract).
+ * `source_name` is an optional diagnostic label and never affects ordering.
+ */
+typedef struct firc_strategy_d2_source {
+    const char *body;
+    size_t len;
+    const char *source_name;
+} firc_strategy_d2_source_t;
+
+/* Per-source result of firc_strategy_catalog_load_d2_batch(). */
+typedef struct firc_strategy_source_result {
+    firc_err_t error;                   /* FIRC_OK if this source compiled */
+    firc_strategy_error_kind_t kind;    /* NONE on OK; DOC_LIMIT/DUPLICATE/... */
+    bool valid;                         /* compiled successfully */
+    bool staged;                        /* published by a successful batch load */
+    char id[FIRC_STRATEGY_ID_BUF];      /* resolved D2 ID when valid */
+    char field[FIRC_STRATEGY_ERR_FIELD_MAX];
+    char why[FIRC_STRATEGY_ERR_WHY_MAX];
+} firc_strategy_source_result_t;
+
+/*
+ * Atomic full catalog load from an ordered list of D2 JSON documents.
+ *
+ * All sources are compiled and staged in private memory before publication.
+ * results (optional, source_count entries) receives an explicit per-source
+ * classification for every source; errors are never silently skipped.
+ * Duplicate/collision groups are detected on staged strategies sorted by
+ * ID/digest, so diagnostics and the overall outcome do not depend on source
+ * order.  If any source has a per-document error (schema/DOC_LIMIT/DUPLICATE/
+ * collision), or any aggregate limit is exceeded (SET_LIMIT: 32 D2 documents,
+ * 103 entries, 512 KiB accounted D2 set, 2 MiB aggregate metadata/serialized),
+ * the load fails with kind DOC_LIMIT/DUPLICATE/SET_LIMIT respectively and the
+ * catalog is left completely unchanged (existing D1 and prior state remain).
+ * On FIRC_OK all staged strategies are merged atomically and owned by catalog;
+ * results[i].staged is true for each published source.
+ */
+firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
+                                               const firc_strategy_d2_source_t *sources,
+                                               size_t source_count,
+                                               firc_strategy_source_result_t *results,
+                                               firc_strategy_error_t *err);
 
 #endif /* FIRC_STRATEGY_H */

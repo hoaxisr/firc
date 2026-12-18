@@ -47,4 +47,12 @@ firc_err_t firc_d2_ir_build_resolve_asset(firc_d2_ir_build_t *build, const uint8
                                           const uint8_t sha[32], uint32_t *asset_index);
 firc_err_t firc_d2_ir_build_finish(const firc_d2_ir_build_t *build, firc_d2_ir_t **out);
 
+/* Internal IR codec helpers used by strategy/snapshot without temp copies. */
+size_t firc_d2_ir_wire_encoded_bytes(const firc_d2_ir_t *ir);
+firc_err_t firc_d2_ir_encode_into(const firc_d2_ir_t *ir, uint8_t *out, size_t out_cap,
+                                  size_t *out_len);
+/* Zero-allocation canonical byte comparison; FIRC_OK iff equal, else PROTO. */
+firc_err_t firc_d2_ir_canonical_check(const firc_d2_ir_t *ir, const uint8_t *expected,
+                                      size_t expected_len, uint8_t digest_out[32]);
+
 #endif /* FIRC_STRATEGY_INTERNAL_H */

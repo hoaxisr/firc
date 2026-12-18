@@ -49,7 +49,8 @@ TEST snapshot_roundtrip_preserves_catalog_and_ir(void) {
     uint8_t *snap = NULL;
     size_t snap_len = 0;
     char why[192] = "";
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    firc_strategy_error_t serr;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &serr));
     ASSERT(snap != NULL && snap_len >= FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
     ASSERT_EQ(0, memcmp(snap, "FIRCSN01", 8));
     ASSERT_EQ((uint16_t)FIRC_STRATEGY_SNAPSHOT_ABI_VERSION, rd16(snap + 8));
@@ -60,12 +61,12 @@ TEST snapshot_roundtrip_preserves_catalog_and_ir(void) {
 
     uint8_t *snap2 = NULL;
     size_t snap2_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap2, &snap2_len, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap2, &snap2_len, &serr));
     ASSERT_EQ(snap_len, snap2_len);
     ASSERT_EQ(0, memcmp(snap, snap2, snap_len));
 
     firc_snapshot_t decoded;
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &decoded, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &decoded, &serr));
     ASSERT_EQ((uint16_t)FIRC_STRATEGY_SNAPSHOT_ABI_VERSION, decoded.abi_version);
     ASSERT_EQ(73u, decoded.count);
     ASSERT_EQ(firc_strategy_catalog_count(cat), decoded.count);
@@ -133,39 +134,39 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     ASSERT(cat != NULL);
     uint8_t *snap = NULL;
     size_t snap_len = 0;
-    char why[192] = "";
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    firc_strategy_error_t serr;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &serr));
     firc_snapshot_t d;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(NULL, snap_len, &d, why, sizeof why));
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(snap, snap_len, NULL, why, sizeof why));
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(snap, 8, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(NULL, snap_len, &d, &serr));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(snap, snap_len, NULL, &serr));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(snap, 8, &d, &serr));
 
     uint8_t *bad = malloc(snap_len + 4);
     ASSERT(bad != NULL);
     memcpy(bad, snap, snap_len);
     bad[0] = 'X';
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[8] = 2;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[10] = 1;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[12] ^= 1u;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[16] = 104; /* entry count > 103 */
-    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[20] = 33; /* D2 docs > 32 */
-    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[12] = 0; /* total length header mismatch */
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     memcpy(bad, snap, snap_len);
     bad[snap_len - 1u] ^= 1u;
-    ASSERT_EQ(FIRC_ERR_PROTO, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_PROTO, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     /* Body tamper with a recomputed hash reaches entry validation. */
     memcpy(bad, snap, snap_len);
     size_t body_at = FIRC_STRATEGY_SNAPSHOT_HEADER_LEN;
@@ -173,11 +174,11 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     uint8_t sha[32];
     firc_sha256(bad + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, snap_len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, sha);
     memcpy(bad + 24, sha, 32);
-    ASSERT(firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why) != FIRC_OK);
+    ASSERT(firc_strategy_snapshot_decode(bad, snap_len, &d, &serr) != FIRC_OK);
     /* Trailing bytes. */
     memcpy(bad, snap, snap_len);
     bad[snap_len] = 0;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len + 1u, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len + 1u, &d, &serr));
     /* Truncated body with a resealed length/hash must still be rejected. */
     memcpy(bad, snap, snap_len);
     size_t short_len = snap_len - 4u;
@@ -189,7 +190,7 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     bad[14] = (uint8_t)(short_len >> 16);
     bad[15] = (uint8_t)(short_len >> 24);
     memcpy(bad + 24, short_sha, 32);
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, short_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, short_len, &d, &serr));
     /* Entry with an oversized name length, with valid body hash, is refused. */
     memcpy(bad, snap, snap_len);
     bad[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN + 110u] = 0xffu;
@@ -198,7 +199,7 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     firc_sha256(bad + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
                 snap_len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, name_sha);
     memcpy(bad + 24, name_sha, 32);
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len, &d, &serr));
     /* Header with one entry but zero body bytes. */
     uint8_t empty_snap[FIRC_STRATEGY_SNAPSHOT_HEADER_LEN] = {0};
     memcpy(empty_snap, "FIRCSN01", 8);
@@ -209,14 +210,14 @@ TEST snapshot_rejects_malformed_and_tampered_data(void) {
     firc_sha256(empty_snap + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, 0, empty_sha);
     memcpy(empty_snap + 24, empty_sha, 32);
     ASSERT_EQ(FIRC_ERR_INVAL,
-              firc_strategy_snapshot_decode(empty_snap, sizeof empty_snap, &d, why, sizeof why));
+              firc_strategy_snapshot_decode(empty_snap, sizeof empty_snap, &d, &serr));
     free(bad);
 
     /* Oversized snapshot input is refused by limit before parsing. */
     size_t huge = FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u;
     uint8_t *huge_buf = calloc(1, huge);
     ASSERT(huge_buf != NULL);
-    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(huge_buf, huge, &d, why, sizeof why));
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(huge_buf, huge, &d, &serr));
     free(huge_buf);
 
     free(snap);

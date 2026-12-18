@@ -310,7 +310,7 @@ static firc_err_t builder_error(firc_strategy_error_t *err, const char *path, fi
     if (r == FIRC_ERR_NOMEM) {
         firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
     } else if (r == FIRC_ERR_LIMIT) {
-        firc_js_error(err, path, "strategy resource limit exceeded");
+        firc_js_error(err, path, "strategy resident resource limit exceeded");
     } else if (r != FIRC_OK) {
         firc_js_error(err, path, "invalid IR content");
     }
@@ -983,7 +983,11 @@ static void format_id(char out[FIRC_STRATEGY_ID_BUF], const char *prefix, const 
 firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strategy_t **out,
                                     firc_strategy_error_t *err) {
     firc_strategy_error_clear(err);
-    if (out == NULL) { return FIRC_ERR_INVAL; }
+    if (out == NULL) {
+        firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_DOC_LIMIT, "document",
+                                "compile output is null");
+        return FIRC_ERR_INVAL;
+    }
     *out = NULL;
     firc_js_doc_t doc = {0};
     firc_d2_ir_build_t build;
@@ -1030,6 +1034,14 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     r = parse_metadata(cJSON_GetObjectItemCaseSensitive(doc.root, "metadata"), &name, &description,
                        &n_tags, &tags, err);
     if (r != FIRC_OK) { goto fail; }
+    size_t meta_bytes = firc_d2_metadata_alloc_bytes(name, description, tags, n_tags);
+    if (!firc_strategy_limits_strategy_resident_ok(
+            firc_d2_strategy_accounted_bytes(meta_bytes, 0u, 0u))) {
+        firc_js_error(err, "metadata", "strategy resident accounting exceeds %zu bytes",
+                      FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+        r = FIRC_ERR_LIMIT;
+        goto fail;
+    }
     size_t total_assets = 0;
     r = parse_assets(cJSON_GetObjectItemCaseSensitive(doc.root, "assets"), &assets, &n_assets,
                      &total_assets, err);
@@ -1054,7 +1066,9 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     }
     uint8_t digest[32];
     size_t canonical_len = 0;
-    r = firc_d2_ir_canonicalize(ir, digest, &canonical, &canonical_len);
+    /* Zero-allocation validation + digest/length preflight before allocating
+     * canonical bytes or the strategy object. */
+    r = firc_d2_ir_canonicalize(ir, digest, NULL, &canonical_len);
     if (r != FIRC_OK) {
         if (err != NULL && err->field[0] == '\0') {
             firc_js_error(err, "definition", "%s",
@@ -1062,9 +1076,17 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
         }
         goto fail;
     }
-    if (canonical == NULL || canonical_len == 0 ||
+    if (canonical_len == 0 || !firc_d2_limits_canonical_bytes_ok(canonical_len) ||
         !firc_strategy_limits_serialized_ok(canonical_len)) {
         firc_js_error(err, "strategy", "canonical definition exceeds serialized limit");
+        r = FIRC_ERR_LIMIT;
+        goto fail;
+    }
+    size_t predicted = firc_d2_strategy_accounted_bytes(meta_bytes, canonical_len,
+                                                        firc_d2_ir_resident_bytes(ir));
+    if (!firc_strategy_limits_strategy_resident_ok(predicted)) {
+        firc_js_error(err, "strategy", "resident allocation %zu exceeds %zu bytes", predicted,
+                      FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
         r = FIRC_ERR_LIMIT;
         goto fail;
     }
@@ -1073,6 +1095,14 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     r = firc_d2_ir_validate(ir, why, sizeof why);
     if (r != FIRC_OK) {
         firc_js_error(err, "definition", "IR validation failed: %s", why);
+        goto fail;
+    }
+    r = firc_d2_ir_canonicalize(ir, digest, &canonical, &canonical_len);
+    if (r != FIRC_OK || canonical == NULL) {
+        free(canonical);
+        canonical = NULL;
+        firc_js_error(err, "definition", "%s",
+                      r == FIRC_ERR_NOMEM ? "out of memory" : "invalid strategy definition");
         goto fail;
     }
     strategy = calloc(1, sizeof *strategy);
@@ -1149,32 +1179,29 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
         why_copy(why_buf, why_len, "protocol mask does not match IR");
         return FIRC_ERR_PROTO;
     }
-    uint8_t digest[32];
-    uint8_t *canonical = NULL;
-    size_t canonical_len = 0;
-    firc_err_t r = firc_d2_ir_canonicalize(strategy->ir, digest, &canonical, &canonical_len);
-    if (r != FIRC_OK) {
-        free(canonical);
-        if (r == FIRC_ERR_NOMEM) {
-            why_copy(why_buf, why_len, "out of memory");
-            return FIRC_ERR_NOMEM;
-        }
-        why_copy(why_buf, why_len, "IR does not validate");
-        return FIRC_ERR_PROTO;
-    }
-    if (memcmp(digest, strategy->id_digest, sizeof digest) != 0 ||
-        memcmp(digest, strategy->ir->id_digest, sizeof digest) != 0) {
-        free(canonical);
-        why_copy(why_buf, why_len, "canonical digest does not match id");
-        return FIRC_ERR_PROTO;
-    }
-    if (strategy->canonical == NULL || strategy->canonical_len != canonical_len ||
-        canonical_len == 0 || memcmp(strategy->canonical, canonical, canonical_len) != 0) {
-        free(canonical);
+    if (strategy->canonical == NULL || strategy->canonical_len == 0 ||
+        !firc_d2_limits_canonical_bytes_ok(strategy->canonical_len)) {
         why_copy(why_buf, why_len, "canonical bytes do not match IR");
         return FIRC_ERR_PROTO;
     }
-    free(canonical);
+    uint8_t digest[32];
+    firc_err_t r = firc_d2_ir_canonical_check(strategy->ir, strategy->canonical,
+                                              strategy->canonical_len, digest);
+    if (r != FIRC_OK) {
+        if (r == FIRC_ERR_PROTO) {
+            why_copy(why_buf, why_len, "canonical bytes do not match IR");
+        } else if (r == FIRC_ERR_NOMEM) {
+            why_copy(why_buf, why_len, "out of memory");
+        } else {
+            why_copy(why_buf, why_len, "IR does not validate");
+        }
+        return r == FIRC_ERR_NOMEM ? FIRC_ERR_NOMEM : FIRC_ERR_PROTO;
+    }
+    if (memcmp(digest, strategy->id_digest, sizeof digest) != 0 ||
+        memcmp(digest, strategy->ir->id_digest, sizeof digest) != 0) {
+        why_copy(why_buf, why_len, "canonical digest does not match id");
+        return FIRC_ERR_PROTO;
+    }
     size_t resident = firc_d2_strategy_resident_bytes(strategy);
     if (!firc_strategy_limits_strategy_resident_ok(resident)) {
         why_copy(why_buf, why_len, "strategy exceeds resident limit");
@@ -1185,18 +1212,11 @@ firc_err_t firc_d2_strategy_verify(const firc_d2_strategy_t *strategy, char *why
 
 size_t firc_d2_strategy_resident_bytes(const firc_d2_strategy_t *strategy) {
     if (strategy == NULL) { return 0; }
-    size_t total = sizeof *strategy;
-    if (strategy->name != NULL) { total += strlen(strategy->name) + 1u; }
-    if (strategy->description != NULL) { total += strlen(strategy->description) + 1u; }
-    if (strategy->tags != NULL) {
-        total += strategy->n_tags * sizeof(char *);
-        for (size_t i = 0; i < strategy->n_tags; i++) {
-            if (strategy->tags[i] != NULL) { total += strlen(strategy->tags[i]) + 1u; }
-        }
-    }
-    if (strategy->canonical != NULL) { total += strategy->canonical_len; }
-    if (strategy->ir != NULL) { total += firc_d2_ir_resident_bytes(strategy->ir); }
-    return total;
+    size_t metadata = firc_d2_metadata_alloc_bytes(strategy->name, strategy->description,
+                                                   strategy->tags, strategy->n_tags);
+    size_t canonical = strategy->canonical != NULL ? strategy->canonical_len : 0u;
+    return firc_d2_strategy_accounted_bytes(metadata, canonical,
+                                            firc_d2_ir_resident_bytes(strategy->ir));
 }
 
 void firc_d2_strategy_free(firc_d2_strategy_t *strategy) {

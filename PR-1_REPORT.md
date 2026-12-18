@@ -739,3 +739,173 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   sanitizers, static analysis, fuzz, cross-build, big-endian MIPS QEMU, а также
   проверка IR/ID на aarch64/mipsel/mips); upstream PR не открывается. Push только
   существующей ветки `desync2/pr-1-strategy-registry` без force.
+---
+
+## 8. Аудит B-1/B-2/B-3: единый resident-учёт, bounded decode и атомарная загрузка
+
+Раздел дополняет отчёт по третьему независимому аудиту (B-1–B-3); числа §7.3 по
+«точным» старым формулам заменены единой консервативной моделью ниже.
+
+### 8.1 B-1 — единая модель resident-учёта (compile → catalog → snapshot)
+
+Единый владелец формул — `include/firc/strategy_limits.h` + `src/strategy/limits.c`
+(публичные функции в `include/firc/strategy.h`):
+
+- `firc_d2_metadata_alloc_bytes(name, desc, tags, n_tags)` — точные запрошенные байты
+  одной копии metadata (NUL-строки name/description, массив указателей тегов при
+  `n_tags>0`, строки тегов);
+- `firc_d2_strategy_accounted_bytes(meta, canonical_len, ir_resident)` —
+  `sizeof(firc_d2_strategy_t) + max(sizeof(firc_strategy_entry_t), sizeof(firc_snapshot_entry_t)) + 2*meta + canonical_len + IR`;
+  metadata считается консервативно дважды (копия стратегии + копия записи каталога),
+  поэтому одно и то же число является верхней границей для compile, catalog-entry и
+  decoded-snapshot представления без недосчёта;
+- `firc_d2_strategy_resident_bytes(strategy)` — это же unified-число для стратегии;
+  `firc_d2_set_accounted_bytes(d2_count, sum)` — unified D2-set = сумма стратегий +
+  один раз `FIRC_D2_SET_CONTAINER_ACCOUNT_BYTES=2048` (контейнеры registry,
+  pointer-массивы и выравнивание 32/64-bit); `0` для пустого набора;
+- `firc_strategy_catalog_d2_resident_bytes` и `firc_snapshot_d2_resident_bytes`
+  возвращают одинаковое unified D2-set значение для одного и того же D2-содержимого
+  (включая контейнеры); `firc_strategy_catalog_resident_bytes` включает корень
+  каталога, ёмкость массива указателей, все D1-записи и unified-учёт D2;
+  `firc_snapshot_resident_bytes` включает корень snapshot, массив записей и все
+  динамические metadata/canonical/IR;
+- лимит 64 KiB на стратегию (`DOC_LIMIT`) и 512 KiB на D2-набор (`SET_LIMIT`)
+  проверяются по этим unified-числам в compile (до аллокации canonical/стратегии),
+  `add_d2`, batch-load, snapshot encode/decode и zero-allocation snapshot estimate;
+- публичный reserve-estimate primitive для B-4/PR-4/5:
+  `firc_strategy_snapshot_estimate(data, len, &firc_snapshot_reserve_t, err)` —
+  zero-allocation preflight, возвращает `resident_bytes`, `d2_resident_bytes`,
+  `entries`, `d2_documents`, `serialized_bytes`.
+
+Граничные тесты (новый `tests/unit/test_strategy_boundary.c`, переносимый между
+32/64-bit, размеры документов подбираются под фактический accounting):
+`test_strategy_boundary` — 7 тестов, 1217 assert:
+- D1-only, D1+D2, minimal/complex/boundary/max-asset (60 000 байт), наборы 1/16/32:
+  compile → catalog → snapshot encode → snapshot decode → estimate; для одного и того
+  же набора `catalog_d2_resident == decoded_snapshot_d2_resident == estimate.d2`;
+- ровно 64 KiB per-strategy: документ с accounted=65 536 проходит compile, `add_d2`,
+  encode/estimate/decode; +1 байт (65 537) отклоняется compile с `FIRC_ERR_LIMIT`,
+  `kind=DOC_LIMIT`, выход NULL, каталог не меняется;
+- ровно 512 KiB D2-set: 32 документа по 16 320 B accounted + 2048 B контейнера =
+  524 288 B проходят batch load (71 D1 + 32 D2 = 103 записи), encode/estimate/decode
+  дают ровно 524 288 B; вариант с одним документом 16 321 B (set 524 320) отклоняется
+  атомарно single add и batch load в прямом/обратном порядке с `kind=SET_LIMIT`;
+  структурно валидный snapshot с таким over-limit набором (собран из одиночных
+  snapshot) отклоняется estimate и decode с `FIRC_ERR_LIMIT`/`SET_LIMIT` без
+  выделения output; max-asset 60 000 B: 1 документ roundtrip, 8 последовательных
+  помещаются, 9-й и batch 16/32 отклоняются атомарно `SET_LIMIT`;
+- tracked-allocation тесты (`test_strategy_alloc`): `strategy_resident >= live
+  delta compile`, `catalog_resident >= live delta каталога`, `snapshot_resident >=
+  live delta decode`; D2-set каталога == D2-set decoded snapshot.
+
+### 8.2 B-2 — проверки до аллокаций, bounded decode workspace, peak-тесты
+
+- `firc_js_parse` проверяет длину входа (≤2 MiB) до копии и cJSON DOM; compile
+  проверяет metadata/asset/IR layout против 64 KiB до роста builder-пулов, получает
+  canonical digest+длину zero-allocation preflight-проходом
+  (`firc_d2_ir_canonicalize(..., canonical_out=NULL, ...)` = 0 аллокаций) и проверяет
+  прогнозируемый unified-accounted размер до аллокации canonical-буфера и стратегии.
+- `firc_d2_ir_inspect_wire` (публичный, zero-allocation) проверяет magic/ABI/schema/
+  полную длину/body SHA/счётчики/структурные границы/таблицу ассетов (включая
+  layout/лимит resident≤64 KiB) и возвращает точный размер компактного IR; decode
+  валидирует всё это до единственной точной аллокации IR-блока.
+- `firc_d2_ir_canonicalize` и `firc_d2_ir_encode` пишут сразу в точный выходной буфер
+  (без bytebuf + копии); сравнение canonical в `verify`/snapshot decode идёт
+  потоково zero-allocation (`firc_d2_ir_canonical_check`); предел canonical —
+  `FIRC_D2_CANONICAL_MAX_BYTES=96 KiB` (выведен из структурных лимитов).
+- `firc_strategy_snapshot_encode` за один валидационный проход считает точную длину
+  wire и проверяет все лимиты (entries/D2/512 KiB set/2 MiB serialized) до одной
+  точной аллокации; IR пишется прямо в выход (`firc_d2_ir_encode_into`), без
+  временной копии snapshot/IR.
+- `firc_strategy_snapshot_decode` делает zero-allocation preflight (header/hash/
+  структура/текст metadata/ID-digest/known D1/canonical SHA/IR inspect + per-entry
+  64 KiB и aggregate 512 KiB budget) до аллокации массива записей; затем выделяет
+  только возвращаемые объекты. `FIRC_STRATEGY_DECODE_WORKSPACE_MAX_BYTES = 0`:
+  временного heap-workspace нет. `firc_strategy_snapshot_estimate` использует тот же
+  preflight и ничего не аллоцирует.
+- Allocator-instrumented тесты (`test_strategy_alloc`, Alpine aarch64 VM, `--wrap`):
+  14 тестов, 69 812 assert, `-O2` и `-O0` pass. Валидный decode набора из 32
+  boundary-документов: `peak_delta == live_delta_после_decode <=
+  firc_snapshot_resident_bytes`, transient workspace = 0; encode peak == длине
+  snapshot; estimate peak = 0; IR decode peak == `firc_d2_ir_resident_bytes`; IR
+  encode peak == wire length; canonicalize(NULL) peak = 0, с буфером peak =
+  canonical_len. Отказы: truncated/trailing/header count 104/oversized >2 MiB/
+  attacker-declared canonical_len=0x00ffffff с пересчитанным hash/bad IR — все
+  отклоняются в preflight с peak delta = 0 и без утечек; также добавлен
+  fault-injection batch-load (все индексы аллокаций → NOMEM, каталог/учёт/байты
+  неизменны, утечек нет) и zero-alloc отказ compile при входе >2 MiB.
+
+### 8.3 B-3 — структурированные DOC_LIMIT/SET_LIMIT и атомарная полная загрузка
+
+- В `firc_strategy_error_t` добавлены `firc_strategy_error_kind_t kind`
+  (`NONE`, `DOC_LIMIT`, `SET_LIMIT`, `DUPLICATE`, `OTHER`) и
+  `firc_strategy_error_kind_str`; `firc_err_t` коды сохранены (`INVAL`/`LIMIT`/
+  `EXIST`/`PROTO`/`NOMEM`). `why`/`field` остаются человекочитаемыми; вызывающие
+  ветвятся по `kind`/коду. Все ошибки compile классифицируются как `DOC_LIMIT`;
+  single add: per-strategy/структура — `DOC_LIMIT`, 32 D2/103 entries/512 KiB
+  set/2 MiB serialized-metadata — `SET_LIMIT`, дубликат/коллизия — `DUPLICATE`,
+  OOM/аргументы — `OTHER`; snapshot encode/decode/estimate используют те же
+  классы (сигнатуры encode/decode принимают `firc_strategy_error_t *err`).
+- Добавлен атомарный API полной загрузки
+  `firc_strategy_catalog_load_d2_batch(catalog, sources, source_count, results, err)`
+  и типы `firc_strategy_d2_source_t` / `firc_strategy_source_result_t`: все источники
+  компилируются/проверяются в приватном staging (не более 32), сортируются по
+  ID/digest, дубликаты/коллизии определяются детерминированно (все участники группы
+  получают `DUPLICATE`/`EXIST`/`PROTO` и детерминированный `why`), каждый источник
+  получает явный `results[i]` (`valid`, `staged`, `error`, `kind`, `field`, `why`,
+  `id`) без silent skip. Любая per-document ошибка (`DOC_LIMIT`/схема/duplicate/
+  collision) или `SET_LIMIT` (32 D2, 103 entries, 512 KiB unified set, 2 MiB
+  aggregate metadata/serialized) отклоняет весь batch; каталог (включая D1 и ранее
+  опубликованные записи) и его accounting не меняются, staged-стратегии
+  освобождаются; при успехе все записи публикуются одной заменой массива.
+  Приоритет общего результата: `SET_LIMIT` > `DUPLICATE` > `DOC_LIMIT`, коды/why
+  независимы от порядка источников.
+- Тесты в `test_strategy_boundary` (7 тестов, 1217 assert, включая обновлённый
+  прогон): порядок A,B vs B,A даёт идентичный каталог/учёт и ownership; невалидный
+  документ на позициях 0/1/2 — атомарный откат, `DOC_LIMIT/INVAL`, одинаковые
+  overall kind/code/why, явный результат по каждому источнику; batch duplicate
+  (A,A и существующий ID) — `DUPLICATE/EXIST` для всех участников, каталог
+  неизменён; коллизия существующего ID с другим canonical — `DUPLICATE/PROTO`,
+  `why` содержит «collision»; 33 валидных + невалидный в разных позициях —
+  `SET_LIMIT` имеет приоритет и одинаков независимо от порядка; 32 boundary
+  документов с +1 байтом в прямом/обратном порядке — `SET_LIMIT`/тот же `why`,
+  каталог/учёт неизменны. Snapshot kind-тесты: malformed/truncated/hash —
+  `DOC_LIMIT` (`INVAL`/`PROTO`), header count 104/D2 33/over-set — `SET_LIMIT`
+  (`LIMIT`), `why` непустой; `test_strategy_json` дополнительно проверяет
+  `kind==DOC_LIMIT` на каждом отказе compile.
+
+### 8.4 Проверки этого этапа (фактические команды/результаты)
+
+- Хост (macOS arm64, Apple clang 21, strict flags `-std=c11 -O2 -Wall -Wextra
+  -Wpedantic -Wconversion -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes
+  -Wmissing-prototypes -Werror`, стратегические TU + тесты): `test_strategy_json`
+  10/10 (223 assert), `test_strategy_ir` 4/4 (102), `test_strategy_catalog` 5/5
+  (4541), `test_strategy_snapshot` 2/2 (1369), `test_strategy_boundary` 7/7 (1217)
+  — pass; `tests/strategy_archmatch.c` (собран с `limits.c`, `d1_fingerprint.c`,
+  `ir.c`, `sha256.c`, `bytebuf.c`, `err.c`) — `strategy arch check ok`;
+  `fuzz_d2_strategy.c` компилируется strict `-Werror`. `--wrap` на macOS ld64
+  недоступен, поэтому `test_strategy_alloc` и fault-injection запускались в VM.
+- Хост ASan+UBSan+float-cast-overflow (`clang -O1 -g -fsanitize=address,undefined,
+  float-cast-overflow`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`):
+  `test_strategy_json/ir/catalog/snapshot/boundary` — все pass (те же 10/4/5/2/7
+  тестов; 223/102/4541/1369/1217 assert). ASan leak detection на macOS
+  недоступен; утечки покрыты wrapped allocator в VM.
+- Alpine aarch64 VM (`lima-firc`, gcc 14.2.0 musl, `-O2` strict `-Werror` и
+  отдельно `-O0` для alloc): те же пять тестов + `test_strategy_alloc` 14/14
+  (69 812 assert) с `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,
+  --wrap=free` — all pass, `-O2` и `-O0`; встроенные sanitizer-runtime в VM
+  отсутствуют (gcc/clang не имеют libasan/libubsan/libclang_rt), поэтому
+  sanitizer-прогон выполнен только на хосте.
+- Полный backend `make test` в VM: `make -j4 BUILD=vm-aarch64
+  CFLAGS_EXTRA="-I/tmp/vm-compat" LDFLAGS_EXTRA="/tmp/vm-compat/compat.o" test`
+  собрал все тестовые бинарники (включая новый `test_strategy_boundary`) и успел
+  прогнать 141/160 бинарников с 0 `FAIL:` (в том числе все шесть
+  `test_strategy_*`: alloc 14/14 69 812 assert, boundary 7/7, catalog 5/5, ir 4/4,
+  json 10/10, snapshot 2/2 — pass); прогон был остановлен по таймауту на
+  длительном `test_tunrun` (логи `network change settled`/retry 60 s), поэтому
+  оставшиеся 19 бинарников в этом этапе не проверены.
+- Ограничения: cross-MIPS/QEMU и полный CI-workflow в этом этапе не
+  перезапускались (изменения используют только явные LE/byte-операции и
+  `sizeof`-accounting, переносимый между 32/64-bit; граничные тесты подбирают
+  размеры динамически под accounting текущей ABI). Формулы §7.3 ранее считались по
+  старым раздельным формулам и заменены §8.1.

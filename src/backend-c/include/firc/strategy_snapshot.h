@@ -87,28 +87,55 @@ typedef struct firc_snapshot {
 
 /*
  * Serializes a catalog immutable snapshot into an exact-size malloc'd buffer
- * (caller frees).  Optional why receives the reason on failure; *out is NULL
- * and *out_len is 0 on failure.
+ * (caller frees).  Optional err receives the structured reason on failure
+ * (DOC_LIMIT for malformed/catalog/entry/per-strategy errors, SET_LIMIT for
+ * count/D2-set/serialized aggregate limits); *out is NULL and *out_len is 0
+ * on failure.  Size/limit validation happens before the single exact output
+ * allocation; no temporary full-snapshot copy or workspace is allocated.
  */
 firc_err_t firc_strategy_snapshot_encode(const firc_strategy_catalog_t *catalog,
                                          uint8_t **out, size_t *out_len,
-                                         char *why, size_t why_cap);
+                                         firc_strategy_error_t *err);
 
 /*
  * Strictly decodes and validates a snapshot (magic/ABI/length/hash, ordering,
  * metadata, ID/digest consistency, compact IR decode/re-validation, canonical
- * definition match and resident/serialized limits).  On failure *out is zeroed
- * and all partial allocations are freed.  On success release with
- * firc_snapshot_free.
+ * definition match and resident/serialized limits).  A zero-allocation
+ * preflight validates structure and the aggregate 512 KiB accounted D2-set
+ * budget before any output allocation; decode then allocates only the returned
+ * objects (bounded decode workspace, FIRC_STRATEGY_DECODE_WORKSPACE_MAX_BYTES).
+ * On failure *out is zeroed and all partial allocations are freed.  On success
+ * release with firc_snapshot_free.
  */
 firc_err_t firc_strategy_snapshot_decode(const uint8_t *data, size_t len,
                                          firc_snapshot_t *out,
-                                         char *why, size_t why_cap);
+                                         firc_strategy_error_t *err);
 
 void firc_snapshot_free(firc_snapshot_t *snapshot);
 
-/* Exact requested allocation bytes of the decoded D2 set / whole snapshot. */
+/* Conservative accounted resident bytes of decoded snapshot / unified D2 set. */
 size_t firc_snapshot_d2_resident_bytes(const firc_snapshot_t *snapshot);
 size_t firc_snapshot_resident_bytes(const firc_snapshot_t *snapshot);
+
+/*
+ * Zero-allocation reservation estimate for a serialized PR-1 snapshot.
+ * Validates the snapshot with the same preflight as decode and reports the
+ * conservative accounted resident bytes of the decoded registry (`resident_bytes`
+ * and unified `d2_resident_bytes`), counts and serialized length.  This is the
+ * single PR-1 reserve-estimate primitive for fircd/supervisor admission
+ * (B-4) before spawn/decode; returns FIRC_ERR_LIMIT with kind SET_LIMIT for
+ * aggregate exceedance and kind DOC_LIMIT for per-entry/schema failures.
+ */
+typedef struct firc_snapshot_reserve {
+    size_t resident_bytes;
+    size_t d2_resident_bytes;
+    size_t entries;
+    size_t d2_documents;
+    size_t serialized_bytes;
+} firc_snapshot_reserve_t;
+
+firc_err_t firc_strategy_snapshot_estimate(const uint8_t *data, size_t len,
+                                           firc_snapshot_reserve_t *out,
+                                           firc_strategy_error_t *err);
 
 #endif /* FIRC_STRATEGY_SNAPSHOT_H */

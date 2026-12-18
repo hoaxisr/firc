@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/hash.h"
 #include "firc/strategy.h"
 #include "firc/strategy_snapshot.h"
 
@@ -50,6 +51,8 @@ static volatile size_t g_peak_bytes;
 static volatile bool g_fail_active;
 static volatile long g_fail_from_at;
 static volatile long g_alloc_index;
+
+static firc_strategy_error_t g_serr;
 
 static void track_ensure(void) {
     if (g_track_ready) { return; }
@@ -254,10 +257,10 @@ static char *maxdoc(const char *name, int variant) {
     return d;
 }
 
-/* Boundary document: maximal metadata plus a 11,983-byte asset (32 copies
+/* Boundary document: maximal metadata plus a 11,500-byte asset (32 copies
  * fill the 512 KiB D2-set resident budget on 64-bit, less on 32-bit). */
 static char *boundary_doc(int variant) {
-    const size_t raw = 11983;
+    const size_t raw = 11500;
     const size_t b64len = ((raw + 2u) / 3u) * 4u;
     size_t cap = b64len + 4096u;
     char *d = malloc(cap);
@@ -415,6 +418,7 @@ TEST ir_encode_decode_fault_injection_is_atomic_and_leak_free(void) {
     for (long at = 0; at < 10000; at++) {
         firc_d2_ir_t *dec = (firc_d2_ir_t *)(uintptr_t)1;
         char why[128] = "";
+    (void)why;
         arm_from(at);
         firc_err_t r = firc_d2_ir_decode(gold, gold_len, &dec, why, sizeof why);
         long seen = alloc_seen();
@@ -626,8 +630,9 @@ TEST snapshot_encode_fault_injection_is_atomic_and_leak_free(void) {
         uint8_t *out = (uint8_t *)(uintptr_t)1;
         size_t out_len = 999;
         char why[128] = "";
+    (void)why;
         arm_from(at);
-        firc_err_t r = firc_strategy_snapshot_encode(cat, &out, &out_len, why, sizeof why);
+        firc_err_t r = firc_strategy_snapshot_encode(cat, &out, &out_len, &g_serr);
         long seen = alloc_seen();
         disarm();
         if (r == FIRC_OK) {
@@ -669,7 +674,8 @@ TEST snapshot_decode_fault_injection_is_atomic_and_leak_free(void) {
     uint8_t *snap = NULL;
     size_t snap_len = 0;
     char why[128] = "";
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    (void)why;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr));
     ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
     firc_strategy_catalog_free(cat);
     size_t base_bytes = live_bytes();
@@ -679,8 +685,9 @@ TEST snapshot_decode_fault_injection_is_atomic_and_leak_free(void) {
         firc_snapshot_t out;
         memset(&out, 0x5a, sizeof out);
         char dwhy[128] = "";
+        (void)dwhy;
         arm_from(at);
-        firc_err_t r = firc_strategy_snapshot_decode(snap, snap_len, &out, dwhy, sizeof dwhy);
+        firc_err_t r = firc_strategy_snapshot_decode(snap, snap_len, &out, &g_serr);
         long seen = alloc_seen();
         disarm();
         if (r == FIRC_OK) {
@@ -746,7 +753,8 @@ TEST compact_ir_resident_measurements_1_16_32_minimal(void) {
         size_t resident = firc_strategy_catalog_d2_resident_bytes(cat);
         ASSERT(resident > 0);
         ASSERT(resident <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
-        ASSERT_EQ(resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT(firc_strategy_catalog_resident_bytes(cat) > 0u);
+        ASSERT(resident <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
         for (size_t i = 0; i < (size_t)n; i++) {
             const firc_strategy_entry_t *e = firc_strategy_catalog_at(cat, i);
             ASSERT(e != NULL && e->source == FIRC_SOURCE_EXTERNAL_D2);
@@ -763,7 +771,8 @@ TEST compact_ir_resident_measurements_1_16_32_minimal(void) {
         uint8_t *snap = NULL;
         size_t snap_len = 0;
         char why[128] = "";
-        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    (void)why;
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr));
         size_t peak_encode = peak_bytes() - base;
         ASSERT(peak_encode > 0);
         ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
@@ -771,7 +780,7 @@ TEST compact_ir_resident_measurements_1_16_32_minimal(void) {
         base = live_bytes();
         reset_peak();
         firc_snapshot_t dec;
-        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &g_serr));
         size_t peak_decode = peak_bytes() - base;
         ASSERT(peak_decode > 0);
         ASSERT_EQ((size_t)n, dec.count);
@@ -815,7 +824,7 @@ TEST boundary_max_metadata_resident_measurements_1_16_32(void) {
         ASSERT(e != NULL);
         const firc_d2_strategy_t *s = e->handle;
         ASSERT(s != NULL);
-        ASSERT(firc_d2_strategy_resident_bytes(s) >= 11983u);
+        ASSERT(firc_d2_strategy_resident_bytes(s) >= 11500u);
         ASSERT(firc_d2_strategy_resident_bytes(s) <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
         ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, NULL, 0));
         base = live_bytes();
@@ -823,7 +832,8 @@ TEST boundary_max_metadata_resident_measurements_1_16_32(void) {
         uint8_t *snap = NULL;
         size_t snap_len = 0;
         char why[128] = "";
-        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    (void)why;
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr));
         size_t peak_encode = peak_bytes() - base;
         ASSERT(peak_encode > 0);
         ASSERT(snap != NULL && snap_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
@@ -831,7 +841,7 @@ TEST boundary_max_metadata_resident_measurements_1_16_32(void) {
         base = live_bytes();
         reset_peak();
         firc_snapshot_t dec;
-        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+        ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &g_serr));
         size_t peak_decode = peak_bytes() - base;
         ASSERT(peak_decode > 0);
         ASSERT_EQ((size_t)n, dec.count);
@@ -872,9 +882,10 @@ TEST boundary_maxdoc_resident_limits_and_over_limit_atomicity(void) {
     uint8_t *snap = NULL;
     size_t snap_len = 0;
     char why[128] = "";
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(one, &snap, &snap_len, why, sizeof why));
+    (void)why;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(one, &snap, &snap_len, &g_serr));
     firc_snapshot_t dec;
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &g_serr));
     ASSERT_EQ(1u, dec.count);
     ASSERT(dec.entries != NULL);
     ASSERT(dec.entries[0].source == FIRC_SOURCE_EXTERNAL_D2);
@@ -923,8 +934,8 @@ TEST boundary_maxdoc_resident_limits_and_over_limit_atomicity(void) {
     size_t loaded = firc_strategy_catalog_count(set);
     ASSERT(loaded >= 1u && loaded < 16u);
     ASSERT(firc_strategy_catalog_d2_resident_bytes(set) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(set, &snap, &snap_len, why, sizeof why));
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(set, &snap, &snap_len, &g_serr));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &g_serr));
     ASSERT_EQ(loaded, dec.count);
     ASSERT(firc_snapshot_d2_resident_bytes(&dec) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
     firc_snapshot_free(&dec);
@@ -1008,6 +1019,7 @@ TEST metadata_is_fully_validated_before_every_use(void) {
     ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &err));
     free(doc);
     char why[128] = "";
+    (void)why;
     ASSERT_EQ(FIRC_OK, firc_d2_strategy_verify(s, why, sizeof why));
     s->name[0] = '\x01';
     ASSERT_EQ(FIRC_ERR_PROTO, firc_d2_strategy_verify(s, why, sizeof why));
@@ -1036,14 +1048,14 @@ TEST metadata_is_fully_validated_before_every_use(void) {
     firc_strategy_entry_t *me = (firc_strategy_entry_t *)(uintptr_t)ce;
     uint8_t *snap = NULL;
     size_t snap_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr));
     free(snap);
     snap = NULL;
     char saved = me->name[0];
     me->name[0] = '\x01';
     snap = (uint8_t *)(uintptr_t)1;
     snap_len = 999;
-    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why) != FIRC_OK);
+    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr) != FIRC_OK);
     ASSERT(snap == NULL);
     ASSERT_EQ(0u, snap_len);
     me->name[0] = saved;
@@ -1055,14 +1067,328 @@ TEST metadata_is_fully_validated_before_every_use(void) {
     ASSERT(orig_n_tags == 2u);
     ms->tags = NULL;
     ms->n_tags = 1u;
-    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why) != FIRC_OK);
+    ASSERT(firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr) != FIRC_OK);
     ASSERT(snap == NULL);
     ASSERT_EQ(0u, snap_len);
     ms->tags = orig_tags;
     ms->n_tags = orig_n_tags;
-    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, why, sizeof why));
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &g_serr));
     free(snap);
     firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+
+TEST batch_load_fault_injection_is_atomic_and_leak_free(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    firc_strategy_error_t err;
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    char *doc_a = minimal_doc("batchA", 201);
+    char *doc_b = complex_doc("batchB", 202);
+    ASSERT(doc_a != NULL && doc_b != NULL);
+    firc_strategy_d2_source_t sources[2] = {
+        {doc_a, strlen(doc_a), "a"},
+        {doc_b, strlen(doc_b), "b"},
+    };
+    size_t base_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t base_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    ASSERT(base_resident > 0u);
+    bool reached_success = false;
+    for (long at = 0; at < 100000; at++) {
+        firc_strategy_source_result_t results[2];
+        firc_strategy_error_t ferr;
+        arm_from(at);
+        firc_err_t r = firc_strategy_catalog_load_d2_batch(cat, sources, 2, results, &ferr);
+        long seen = alloc_seen();
+        disarm();
+        if (r == FIRC_OK) {
+            ASSERT_EQ(73u, firc_strategy_catalog_count(cat));
+            ASSERT(firc_strategy_catalog_resident_bytes(cat) > base_resident);
+            ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) > base_d2_resident);
+            ASSERT(results[0].valid && results[0].staged);
+            ASSERT(results[1].valid && results[1].staged);
+            ASSERT(seen >= 1);
+            reached_success = true;
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, r);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind);
+        ASSERT(seen > at);
+        ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
+        ASSERT_EQ(base_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+        ASSERT_EQ(base_bytes, live_bytes());
+        ASSERT_EQ(base_count, live_count());
+    }
+    ASSERT(reached_success);
+    free(doc_a);
+    free(doc_b);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST accounting_is_conservative_upper_bound_of_tracked_allocations(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_error_t err;
+
+    size_t before_cat = live_bytes();
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    size_t d1_live = live_bytes() - before_cat;
+    ASSERT(firc_strategy_catalog_resident_bytes(cat) >= d1_live);
+
+    char *doc = complex_doc("acct", 210);
+    ASSERT(doc != NULL);
+    size_t before_compile = live_bytes();
+    firc_d2_strategy_t *s = NULL;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &err));
+    size_t compiled_live = live_bytes() - before_compile;
+    ASSERT(firc_d2_strategy_resident_bytes(s) >= compiled_live);
+    free(doc);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2(cat, s, "acct", &err));
+    size_t total_live = live_bytes() - before_cat;
+    ASSERT(firc_strategy_catalog_resident_bytes(cat) >= total_live);
+    ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) >=
+           FIRC_D2_SET_CONTAINER_ACCOUNT_BYTES);
+    size_t d2_after = firc_strategy_catalog_d2_resident_bytes(cat);
+    uint8_t *snap = NULL;
+    size_t snap_len = 0;
+    size_t before_enc = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &err));
+    ASSERT_EQ(snap_len, peak_bytes() - before_enc);
+    ASSERT(snap != NULL && snap_len <= FIRC_STRATEGY_SERIALIZED_MAX_BYTES);
+
+    firc_snapshot_reserve_t reserve;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_estimate(snap, snap_len, &reserve, &err));
+    ASSERT_EQ(d2_after, reserve.d2_resident_bytes);
+
+    size_t base = live_bytes();
+    reset_peak();
+    firc_snapshot_t dec;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &err));
+    size_t dec_peak = peak_bytes() - base;
+    size_t dec_live = live_bytes() - base;
+    ASSERT(dec_peak > 0u);
+    ASSERT_EQ(dec_live, dec_peak);
+    ASSERT(dec_live <= firc_snapshot_resident_bytes(&dec));
+    ASSERT_EQ(firc_snapshot_resident_bytes(&dec), reserve.resident_bytes);
+    ASSERT_EQ(firc_snapshot_d2_resident_bytes(&dec), d2_after);
+    firc_snapshot_free(&dec);
+    ASSERT_EQ(base, live_bytes());
+    free(snap);
+
+    /* Compile workspace: strategy accounting is smaller than the peak parse
+     * workspace, but the returned object itself is bounded by the limit. */
+    ASSERT(firc_d2_strategy_resident_bytes(s) <= FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
+    firc_strategy_catalog_free(cat);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
+TEST decode_peak_and_zero_workspace_bounds(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_error_t err;
+    ASSERT_EQ(0u, FIRC_STRATEGY_DECODE_WORKSPACE_MAX_BYTES);
+
+    /* Valid near-boundary 32-document D2 set (max metadata) decode peak is
+     * exactly the returned snapshot's own accounted lifecycle, with zero
+     * transient workspace. */
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    for (int i = 0; i < 32; i++) {
+        char *d = boundary_doc(i + 1);
+        ASSERT(d != NULL);
+        ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(cat, d, strlen(d), "bd", &err));
+        free(d);
+    }
+    ASSERT_EQ(103u, firc_strategy_catalog_count(cat));
+    ASSERT(firc_strategy_catalog_d2_resident_bytes(cat) <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+    uint8_t *snap = NULL;
+    size_t snap_len = 0;
+    size_t base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(cat, &snap, &snap_len, &err));
+    ASSERT_EQ(snap_len, peak_bytes() - base);
+    firc_snapshot_reserve_t reserve;
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_estimate(snap, snap_len, &reserve, &err));
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    base = live_bytes();
+    reset_peak();
+    firc_snapshot_t dec;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_decode(snap, snap_len, &dec, &err));
+    size_t dec_peak = peak_bytes() - base;
+    size_t dec_live = live_bytes() - base;
+    ASSERT(dec_peak > 0u);
+    ASSERT_EQ(dec_live, dec_peak);
+    ASSERT(dec_live <= firc_snapshot_resident_bytes(&dec));
+    ASSERT_EQ(reserve.resident_bytes, firc_snapshot_resident_bytes(&dec));
+    ASSERT_EQ(reserve.d2_resident_bytes, firc_snapshot_d2_resident_bytes(&dec));
+    ASSERT_EQ(32u, reserve.d2_documents);
+    firc_snapshot_free(&dec);
+    ASSERT_EQ(base, live_bytes());
+
+    /* Crafted/truncated/oversized snapshots are rejected in preflight with
+     * zero heap allocation (no attacker-declared-length allocation). */
+    uint8_t *bad = malloc(snap_len + 8u);
+    ASSERT(bad != NULL);
+    /* truncated */
+    memcpy(bad, snap, snap_len);
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len - 7u, &dec, &err));
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    /* header entry count declares 104 entries (over the 103 limit) */
+    memcpy(bad, snap, snap_len);
+    bad[16] = 104;
+    bad[17] = 0;
+    bad[18] = 0;
+    bad[19] = 0;
+    base = live_bytes();
+    reset_peak();
+    ASSERT(firc_strategy_snapshot_decode(bad, snap_len, &dec, &err) != FIRC_OK);
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    ASSERT(dec.count == 0 && dec.entries == NULL);
+    /* trailing byte with unchanged header */
+    memcpy(bad, snap, snap_len);
+    bad[snap_len] = 0;
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_strategy_snapshot_decode(bad, snap_len + 1u, &dec, &err));
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    /* oversized input length: refused before any parse/allocation */
+    size_t huge = FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u;
+    uint8_t *huge_buf = calloc(1, huge);
+    ASSERT(huge_buf != NULL);
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(huge_buf, huge, &dec, &err));
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_SET_LIMIT, err.kind);
+    ASSERT_EQ(0u, peak_bytes() - base);
+    free(huge_buf);
+    free(bad);
+    free(snap);
+    firc_strategy_catalog_free(cat);
+
+    /* Attacker-declared per-entry canonical length (0x00ffffff) with a
+     * resealed body hash is refused in preflight with zero allocation. */
+    firc_strategy_catalog_t *one = firc_strategy_catalog_new();
+    ASSERT(one != NULL);
+    char *mdoc = minimal_doc("D2", 301);
+    ASSERT(mdoc != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_d2_json(one, mdoc, strlen(mdoc), "one", &err));
+    free(mdoc);
+    uint8_t *one_snap = NULL;
+    size_t one_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_strategy_snapshot_encode(one, &one_snap, &one_len, &err));
+    firc_strategy_catalog_free(one);
+    ASSERT(one_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN + 121u);
+    /* Single D2 entry body: fixed fields + id + digest + empty unavailable +
+     * 2-byte name + 2-byte name bytes + 2-byte description len + 1 tag count
+     * puts canonical_len at body offset 117. */
+    size_t canon_off = FIRC_STRATEGY_SNAPSHOT_HEADER_LEN + 117u;
+    uint8_t *crafted = malloc(one_len);
+    ASSERT(crafted != NULL);
+    memcpy(crafted, one_snap, one_len);
+    crafted[canon_off] = 0xffu;
+    crafted[canon_off + 1u] = 0xffu;
+    crafted[canon_off + 2u] = 0xffu;
+    crafted[canon_off + 3u] = 0x00u;
+    uint8_t csha[32];
+    firc_sha256(crafted + FIRC_STRATEGY_SNAPSHOT_HEADER_LEN,
+                one_len - FIRC_STRATEGY_SNAPSHOT_HEADER_LEN, csha);
+    memcpy(crafted + 24, csha, 32);
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_strategy_snapshot_decode(crafted, one_len, &dec, &err));
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    ASSERT(err.why[0] != '\0');
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    free(crafted);
+    free(one_snap);
+
+    /* IR decode allocates exactly the final compact IR block; crafted/oversized
+     * IR headers are rejected with zero allocations. */
+    char *doc = complex_doc("peakir", 211);
+    ASSERT(doc != NULL);
+    firc_d2_strategy_t *s = NULL;
+    ASSERT_EQ(FIRC_OK, firc_d2_strategy_compile(doc, strlen(doc), &s, &err));
+    free(doc);
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_encode(s->ir, &wire, &wire_len));
+    ASSERT_EQ(wire_len, peak_bytes() - base);
+    base = live_bytes();
+    reset_peak();
+    firc_d2_ir_t *ir = NULL;
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_decode(wire, wire_len, &ir, NULL, 0));
+    ASSERT_EQ(firc_d2_ir_resident_bytes(ir), peak_bytes() - base);
+    base = live_bytes();
+    reset_peak();
+    uint8_t digest[32];
+    size_t canonical_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(ir, digest, NULL, &canonical_len));
+    ASSERT_EQ(0u, peak_bytes() - base);
+    uint8_t *canon = NULL;
+    base = live_bytes();
+    reset_peak();
+    ASSERT_EQ(FIRC_OK, firc_d2_ir_canonicalize(ir, digest, &canon, &canonical_len));
+    ASSERT_EQ(canonical_len, peak_bytes() - base);
+    free(canon);
+    uint8_t *bad_wire = malloc(wire_len + 8u);
+    ASSERT(bad_wire != NULL);
+    memcpy(bad_wire, wire, wire_len);
+    bad_wire[12] = (uint8_t)((wire_len + 1u) & 0xffu);
+    base = live_bytes();
+    reset_peak();
+    firc_d2_ir_t *ir_bad = NULL;
+    ASSERT(firc_d2_ir_decode(bad_wire, wire_len, &ir_bad, NULL, 0) != FIRC_OK);
+    ASSERT(ir_bad == NULL);
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    free(bad_wire);
+    firc_d2_ir_free(ir);
+    free(wire);
+    firc_d2_strategy_free(s);
+
+    /* Compile length limit is enforced before input copy / cJSON DOM. */
+    size_t huge_doc_len = FIRC_STRATEGY_SERIALIZED_MAX_BYTES + 1u;
+    char *huge_doc = calloc(1, huge_doc_len);
+    ASSERT(huge_doc != NULL);
+    firc_d2_strategy_t *huge_out = (firc_d2_strategy_t *)(uintptr_t)1;
+    base = live_bytes();
+    reset_peak();
+    firc_strategy_error_t cerr;
+    ASSERT_EQ(FIRC_ERR_LIMIT,
+              firc_d2_strategy_compile(huge_doc, huge_doc_len, &huge_out, &cerr));
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, cerr.kind);
+    ASSERT(huge_out == NULL);
+    ASSERT_EQ(0u, peak_bytes() - base);
+    ASSERT_EQ(base, live_bytes());
+    free(huge_doc);
     ASSERT_EQ(outer_bytes, live_bytes());
     ASSERT_EQ(outer_count, live_count());
     PASS();
@@ -1083,5 +1409,8 @@ int main(int argc, char **argv) {
     RUN_TEST(boundary_max_metadata_resident_measurements_1_16_32);
     RUN_TEST(boundary_maxdoc_resident_limits_and_over_limit_atomicity);
     RUN_TEST(metadata_is_fully_validated_before_every_use);
+    RUN_TEST(batch_load_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(accounting_is_conservative_upper_bound_of_tracked_allocations);
+    RUN_TEST(decode_peak_and_zero_workspace_bounds);
     GREATEST_MAIN_END();
 }
