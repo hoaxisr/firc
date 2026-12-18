@@ -1160,6 +1160,29 @@ TEST the_stream_buffer_keeps_room_for_its_own_terminator(void) {
     PASS();
 }
 
+TEST route_table_has_headroom_and_reports_overflow(void) {
+    firc_loop_t *loop = NULL;
+    firc_httpd_t *h = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    ASSERT_EQ(FIRC_OK, firc_httpd_create(loop, &h));
+    size_t registered = 0;
+    firc_err_t last = FIRC_OK;
+    for (size_t i = 0; i < 1024u; i++) {
+        char pattern[64];
+        snprintf(pattern, sizeof pattern, "/route/%zu", i);
+        last = firc_httpd_route(h, "GET", pattern, h_hello, NULL);
+        if (last != FIRC_OK) { break; }
+        registered++;
+    }
+    ASSERT_EQ((int)FIRC_ERR_LIMIT, (int)last);
+    /* 65 API routes are registered on each listener (including PR-2 strategies);
+     * keep at least one spare slot so a later route cannot silently fall off. */
+    ASSERT_GTE((int)registered, 66);
+    firc_httpd_destroy(h);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1196,5 +1219,6 @@ int main(int argc, char **argv) {
     RUN_TEST(after_sent_runs_when_the_client_leaves_first);
     RUN_TEST(after_sent_does_not_run_when_the_server_goes_away);
     RUN_TEST(an_answer_with_after_sent_closes_its_connection);
+    RUN_TEST(route_table_has_headroom_and_reports_overflow);
     GREATEST_MAIN_END();
 }

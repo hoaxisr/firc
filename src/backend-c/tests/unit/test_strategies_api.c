@@ -16,7 +16,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "firc/app.h"
 #include "firc/auth.h"
+#include "firc/capture.h"
+#include "firc/groups.h"
 #include "firc/httpd.h"
 #include "firc/json.h"
 #include "firc/jwt.h"
@@ -29,6 +32,9 @@
 #include "firc/strategy_limits.h"
 #include "firc/strategy_snapshot.h"
 #include "firc/strategy_snapshot_host.h"
+#include "firc/system.h"
+#include "firc/tunnels_api.h"
+#include "firc/update_api.h"
 
 #define HASH                                                                                           \
     "$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"                                 \
@@ -449,6 +455,13 @@ typedef struct api_server {
     firc_httpd_t *unix_http;
     firc_httpd_t *tcp_http;
     firc_auth_ctx_t auth;
+    firc_config_t cfg;
+    firc_app_t *app;
+    firc_system_ctx_t system_ctx;
+    firc_groups_ctx_t groups_ctx;
+    firc_tunnels_ctx_t tunnels_ctx;
+    firc_capture_ctx_t capture_ctx;
+    firc_update_api_ctx_t update_ctx;
     pthread_t thread;
     bool running;
     char dir[128];
@@ -460,6 +473,23 @@ typedef struct api_server {
 } api_server_t;
 
 static const char *auth_dir_fn(void *ud) { return ud; }
+
+/* Same registration order as main.c, including the PR-2 strategies route. */
+static bool register_full_routes(firc_httpd_t *h, api_server_t *s, const firc_snapshot_t *snap) {
+    firc_system_register_routes(h, &s->system_ctx);
+    firc_groups_register_routes(h, &s->groups_ctx);
+    firc_tunnels_register_routes(h, &s->tunnels_ctx);
+    firc_strategies_register_routes(h, snap);
+    firc_capture_register_routes(h, &s->capture_ctx);
+    firc_update_register_routes(h, &s->update_ctx);
+    if (firc_httpd_route(h, "GET", "/api/v1/auth", firc_auth_status_handler, &s->auth) != FIRC_OK) {
+        return false;
+    }
+    if (firc_httpd_route(h, "POST", "/api/v1/auth", firc_auth_login_handler, &s->auth) != FIRC_OK) {
+        return false;
+    }
+    return true;
+}
 
 static void *server_loop_main(void *ud) {
     (void)firc_loop_run(ud);
@@ -494,12 +524,18 @@ static void server_stop(api_server_t *s) {
     s->tcp_http = NULL;
     firc_httpd_destroy(s->unix_http);
     s->unix_http = NULL;
+    if (s->app != NULL) {
+        firc_app_destroy(s->app);
+        s->app = NULL;
+        firc_config_clear(&s->cfg);
+    }
     firc_loop_destroy(s->loop);
     s->loop = NULL;
     if (s->sock_path[0] != '\0') { (void)unlink(s->sock_path); }
 }
 
-static bool server_start(api_server_t *s, const firc_snapshot_t *snap, bool with_tcp) {
+static bool server_start_impl(api_server_t *s, const firc_snapshot_t *snap, bool with_tcp,
+                              bool full_routes) {
     memset(s, 0, sizeof *s);
     s->auth.state_dir = auth_dir_fn;
     if (!make_temp_dir(s->dir, sizeof s->dir)) { return false; }
@@ -518,16 +554,31 @@ static bool server_start(api_server_t *s, const firc_snapshot_t *snap, bool with
                                     s->token, sizeof s->token) != FIRC_OK) {
         return false;
     }
+    s->auth.ud = s->dir;
+    s->auth.shadow_path = s->shadow_path;
+    s->auth.passwd_path = s->passwd_path;
     if (firc_loop_create(&s->loop) != FIRC_OK) { return false; }
+    if (full_routes) {
+        if (firc_config_init_defaults(&s->cfg) != FIRC_OK) { return false; }
+        firc_app_deps_t app_deps = {.cfg = &s->cfg, .loop = s->loop};
+        s->app = firc_app_create(&app_deps);
+        if (s->app == NULL) { return false; }
+        s->groups_ctx.app = s->app;
+    }
     if (firc_httpd_create(s->loop, &s->unix_http) != FIRC_OK) { return false; }
-    firc_strategies_register_routes(s->unix_http, snap);
+    if (full_routes) {
+        if (!register_full_routes(s->unix_http, s, snap)) { return false; }
+    } else {
+        firc_strategies_register_routes(s->unix_http, snap);
+    }
     if (firc_httpd_listen_unix(s->unix_http, s->sock_path) != FIRC_OK) { return false; }
     if (with_tcp) {
         if (firc_httpd_create(s->loop, &s->tcp_http) != FIRC_OK) { return false; }
-        s->auth.ud = s->dir;
-        s->auth.shadow_path = s->shadow_path;
-        s->auth.passwd_path = s->passwd_path;
-        firc_strategies_register_routes(s->tcp_http, snap);
+        if (full_routes) {
+            if (!register_full_routes(s->tcp_http, s, snap)) { return false; }
+        } else {
+            firc_strategies_register_routes(s->tcp_http, snap);
+        }
         firc_httpd_set_middleware(s->tcp_http, firc_auth_middleware, &s->auth);
         s->tcp_port = pick_free_port();
         if (s->tcp_port == 0 ||
@@ -538,6 +589,14 @@ static bool server_start(api_server_t *s, const firc_snapshot_t *snap, bool with
     if (pthread_create(&s->thread, NULL, server_loop_main, s->loop) != 0) { return false; }
     s->running = true;
     return true;
+}
+
+static bool server_start(api_server_t *s, const firc_snapshot_t *snap, bool with_tcp) {
+    return server_start_impl(s, snap, with_tcp, false);
+}
+
+static bool server_start_full(api_server_t *s, const firc_snapshot_t *snap, bool with_tcp) {
+    return server_start_impl(s, snap, with_tcp, true);
 }
 
 static int connect_unix_path(const char *path) {
@@ -604,8 +663,8 @@ static void answer_free(http_answer_t *a) {
     memset(a, 0, sizeof *a);
 }
 
-static bool http_do(api_server_t *s, bool use_tcp, const char *method, const char *path, bool with_auth,
-                    http_answer_t *ans) {
+static bool http_do_body(api_server_t *s, bool use_tcp, const char *method, const char *path,
+                         bool with_auth, const char *req_body, http_answer_t *ans) {
     memset(ans, 0, sizeof *ans);
     int fd = use_tcp ? connect_tcp_port(s->tcp_port) : connect_unix_path(s->sock_path);
     if (fd < 0) { return false; }
@@ -619,11 +678,14 @@ static bool http_do(api_server_t *s, bool use_tcp, const char *method, const cha
             return false;
         }
     }
+    size_t body_len = req_body != NULL ? strlen(req_body) : 0u;
     char req[2048];
     int rn = snprintf(req, sizeof req,
-                      "%s %s HTTP/1.1\r\nHost: x\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n",
-                      method, path, authz);
-    if (rn <= 0 || (size_t)rn >= sizeof req || !send_all_bytes(fd, req, (size_t)rn)) {
+                      "%s %s HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\n"
+                      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                      method, path, authz, body_len);
+    if (rn <= 0 || (size_t)rn >= sizeof req || !send_all_bytes(fd, req, (size_t)rn) ||
+        (body_len > 0 && !send_all_bytes(fd, req_body, body_len))) {
         (void)close(fd);
         return false;
     }
@@ -673,6 +735,11 @@ static bool http_do(api_server_t *s, bool use_tcp, const char *method, const cha
     ans->body_len = blen;
     ans->json = cJSON_ParseWithLength(body, blen);
     return true;
+}
+
+static bool http_do(api_server_t *s, bool use_tcp, const char *method, const char *path, bool with_auth,
+                    http_answer_t *ans) {
+    return http_do_body(s, use_tcp, method, path, with_auth, NULL, ans);
 }
 
 static size_t json_view_length(const firc_snapshot_entry_t *entry) {
@@ -1526,6 +1593,61 @@ TEST http_auth_methods_and_null_snapshot(void) {
     PASS();
 }
 
+TEST full_route_table_keeps_auth_and_strategies_on_both_sockets(void) {
+    char parent[128];
+    ASSERT(make_temp_dir(parent, sizeof parent));
+    char missing[192];
+    int mn = snprintf(missing, sizeof missing, "%s/missing", parent);
+    ASSERT(mn > 0 && (size_t)mn < sizeof missing);
+    firc_strategy_snapshot_host_t *host = firc_strategy_snapshot_host_load(missing);
+    ASSERT(host != NULL);
+    const firc_snapshot_t *snap = firc_strategy_snapshot_host_snapshot(host);
+    ASSERT(snap != NULL);
+
+    api_server_t srv;
+    ASSERT(server_start_full(&srv, snap, true));
+    http_answer_t ans;
+    ASSERT(http_do(&srv, true, "GET", "/api/v1/auth", false, &ans));
+    ASSERT_EQ(200, ans.status);
+    ASSERT(ans.json != NULL);
+    ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ans.json, "enabled")));
+    answer_free(&ans);
+
+    /* CI golden http_contract.trace step 3: POST /api/v1/auth must reach the
+     * login handler (403 bad credentials), not fall off the route table (404),
+     * on both listeners after the strategies route was registered first. */
+    const char *bad_login = "{\"login\":\"nobody\",\"password\":\"nothing\"}";
+    ASSERT(http_do_body(&srv, true, "POST", "/api/v1/auth", false, bad_login, &ans));
+    ASSERT_EQ(403, ans.status);
+    ASSERT(ans.json != NULL);
+    ASSERT_STR_EQ("Invalid credentials",
+                  cJSON_GetObjectItemCaseSensitive(ans.json, "error")->valuestring);
+    answer_free(&ans);
+    ASSERT(http_do_body(&srv, false, "POST", "/api/v1/auth", false, bad_login, &ans));
+    ASSERT_EQ(403, ans.status);
+    ASSERT(ans.json != NULL);
+    ASSERT_STR_EQ("Invalid credentials",
+                  cJSON_GetObjectItemCaseSensitive(ans.json, "error")->valuestring);
+    answer_free(&ans);
+
+    /* Strategies route remains reachable on both listeners in the full table. */
+    ASSERT(http_do(&srv, false, "GET", "/api/v1/strategies", false, &ans));
+    ASSERT_EQ(200, ans.status);
+    ASSERT(ans.json != NULL);
+    ASSERT_EQ(71, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(ans.json, "strategies")));
+    answer_free(&ans);
+    ASSERT(http_do(&srv, true, "GET", "/api/v1/strategies", true, &ans));
+    ASSERT_EQ(200, ans.status);
+    ASSERT(ans.json != NULL);
+    ASSERT_EQ(71, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(ans.json, "strategies")));
+    answer_free(&ans);
+
+    server_stop(&srv);
+    firc_strategy_snapshot_host_free(host);
+    tmpdirs_sweep();
+    PASS();
+}
+
 TEST strategy_json_shape_protocol_order_and_noop_tag(void) {
     firc_snapshot_entry_t e;
     memset(&e, 0, sizeof e);
@@ -1627,6 +1749,7 @@ int main(int argc, char **argv) {
     RUN_TEST(resource_contract_set_limit_512k_boundary_and_atomic_fallback);
     RUN_TEST(resource_contract_serialized_file_limit_and_view_boundary);
     RUN_TEST(http_auth_methods_and_null_snapshot);
+    RUN_TEST(full_route_table_keeps_auth_and_strategies_on_both_sockets);
     RUN_TEST(strategy_json_shape_protocol_order_and_noop_tag);
     GREATEST_MAIN_END();
 }
