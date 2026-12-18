@@ -30,9 +30,10 @@
 #define FIRC_D2_REQ_KNOWN_MASK (FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_MASK)
 
 /*
- * Validates the IR subset relevant to requirements and returns an error
- * (FIRC_ERR_INVAL/FIRC_ERR_LIMIT) with *out untouched/zeroed on unsupported
- * combinations.  Zero-allocation; why may be NULL.
+ * Validates the IR subset relevant to requirements and returns
+ * FIRC_ERR_INVAL (with *out zeroed, or untouched if out is NULL) on NULL
+ * arguments or unsupported/unknown combinations.  Zero-allocation; why may
+ * be NULL.
  */
 firc_err_t firc_d2_requirements_derive(const firc_d2_ir_t *ir, uint32_t *out,
                                        char *why, size_t why_cap);

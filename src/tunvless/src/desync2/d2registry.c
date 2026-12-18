@@ -76,10 +76,6 @@ static firc_err_t registry_check_reserve(const firc_snapshot_reserve_t *reserve,
         return reg_fail(err, FIRC_STRATEGY_ERROR_SET_LIMIT, FIRC_ERR_LIMIT, "catalog",
                         "decode D2 resident set exceeds limit");
     }
-    if (!firc_strategy_limits_snapshot_resident_ok(reserve->resident_bytes)) {
-        return reg_fail(err, FIRC_STRATEGY_ERROR_SET_LIMIT, FIRC_ERR_LIMIT, "snapshot",
-                        "decoded snapshot resident size exceeds limit");
-    }
     if (granted_reserve != 0 && reserve->resident_bytes > granted_reserve) {
         return reg_fail(err, FIRC_STRATEGY_ERROR_SET_LIMIT, FIRC_ERR_LIMIT, "reserve",
                         "snapshot resident estimate exceeds granted reservation");
@@ -95,7 +91,6 @@ static firc_err_t registry_finalize(d2_registry_t *reg, const firc_snapshot_rese
     if (actual == SIZE_MAX || d2_actual == SIZE_MAX ||
         actual > reserve->resident_bytes ||
         (granted_reserve != 0 && actual > granted_reserve) ||
-        !firc_strategy_limits_snapshot_resident_ok(actual) ||
         !firc_strategy_limits_d2_set_resident_ok(d2_actual) ||
         d2_actual > reserve->d2_resident_bytes) {
         return reg_fail(err, FIRC_STRATEGY_ERROR_SET_LIMIT, FIRC_ERR_LIMIT, "reserve",

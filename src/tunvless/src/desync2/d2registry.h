@@ -21,7 +21,13 @@
  *
  * Accounting note (G3): PR-1's estimate/resident_bytes account the decoded
  * snapshot bytes only, not this small control header or allocator metadata.
- * Never claim actual RSS <= reservation.
+ * Never claim actual RSS <= reservation.  PR-1 caps each D2 strategy at
+ * 64 KiB and the accounted D2 set at 512 KiB (d2_resident_bytes); the FULL
+ * decoded snapshot resident bytes (D1 descriptors/containers/overhead
+ * included) are intentionally NOT capped at 512 KiB and may exceed it within
+ * a valid 32-D2 snapshot / supervisor reservation.  Loads check the D2-set
+ * limit and full decoded resident accounting against the estimate and optional
+ * grant only.
  *
  * Snapshot FD transport: one inherited read-only FD is read once into a
  * bounded 2 MiB + 1 byte transient buffer, the FD is closed on every outcome,

@@ -241,14 +241,17 @@ static void write_u32le(uint8_t *p, uint32_t v) {
 }
 
 int main(void) {
-    size_t flow_len = 0, raw_len = 0;
+    size_t flow_len = 0, raw_len = 0, set_len = 0;
     uint8_t *flow = read_fixture("d2_flow.snap", &flow_len);
     uint8_t *raw = read_fixture("d2_raw.snap", &raw_len);
+    uint8_t *set = read_fixture("d2_set512.snap", &set_len);
     check_ok("flow fixture exists", flow != NULL && flow_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
     check_ok("raw fixture exists", raw != NULL && raw_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
-    if (flow == NULL || raw == NULL) {
+    check_ok("set512 fixture exists", set != NULL && set_len > FIRC_STRATEGY_SNAPSHOT_HEADER_LEN);
+    if (flow == NULL || raw == NULL || set == NULL) {
         free(flow);
         free(raw);
+        free(set);
         return unit_done("d2_registrymatch");
     }
 
@@ -265,13 +268,32 @@ int main(void) {
         sha256_hex(raw, raw_len, got_sha);
         check_str("raw fixture sha256 matches manifest", manifest_sha, got_sha);
     }
+    check_ok("set512 manifest entry exists", manifest_sha_for("d2_set512.snap", manifest_sha) == 0);
+    if (manifest_sha_for("d2_set512.snap", manifest_sha) == 0) {
+        sha256_hex(set, set_len, got_sha);
+        check_str("set512 fixture sha256 matches manifest", manifest_sha, got_sha);
+    }
 
     firc_strategy_error_t err;
-    firc_snapshot_reserve_t flow_est, raw_est;
+    firc_snapshot_reserve_t flow_est, raw_est, set_est;
     check_ok("flow estimate ok",
              FIRC_OK == firc_strategy_snapshot_estimate(flow, flow_len, &flow_est, &err));
     check_ok("raw estimate ok",
              FIRC_OK == firc_strategy_snapshot_estimate(raw, raw_len, &raw_est, &err));
+    check_ok("set512 estimate ok",
+             FIRC_OK == firc_strategy_snapshot_estimate(set, set_len, &set_est, &err));
+    check_ok("set512 boundary counts",
+             set_est.entries == 103u && set_est.d2_documents == 32u &&
+                 set_est.serialized_bytes == set_len);
+    check_ok("set512 full snapshot resident exceeds 512KiB",
+             set_est.resident_bytes > FIRC_STRATEGY_SNAPSHOT_RESIDENT_MAX_BYTES);
+#if UINTPTR_MAX > 0xffffffffu
+    check_ok("set512 D2 set is exactly 512KiB (LP64)",
+             set_est.d2_resident_bytes == FIRC_D2_SET_RESIDENT_MAX_BYTES);
+#else
+    check_ok("set512 D2 set within 512KiB (ILP32)",
+             set_est.d2_resident_bytes <= FIRC_D2_SET_RESIDENT_MAX_BYTES);
+#endif
     check_ok("flow estimate counts", flow_est.entries == 72u && flow_est.d2_documents == 1u);
     check_ok("flow estimate limits",
              flow_est.d2_resident_bytes <= FIRC_D2_SET_RESIDENT_MAX_BYTES &&
@@ -569,6 +591,56 @@ int main(void) {
     check_ok("raw fixture 72 entries", d2_registry_count(&reg_raw) == 72u);
     d2_registry_free(&reg_raw);
 
+    /*
+     * Boundary regression: full snapshot resident > 512 KiB must be accepted
+     * because PR-1 caps only the D2 set (512 KiB) and each D2 strategy (64 KiB),
+     * not D1 descriptors/containers/overhead of the full decoded snapshot.
+     */
+    d2_registry_t reg_set;
+    check_ok("set512 load granted=estimate",
+             FIRC_OK == d2_registry_load_bytes(set, set_len, set_est.resident_bytes, NULL,
+                                               &reg_set, &err));
+    check_ok("set512 granted registry state",
+             d2_registry_count(&reg_set) == 103u &&
+                 d2_registry_accounted_bytes(&reg_set) == set_est.resident_bytes &&
+                 d2_registry_d2_accounted_bytes(&reg_set) == set_est.d2_resident_bytes &&
+                 d2_registry_accounted_bytes(&reg_set) >
+                     FIRC_STRATEGY_SNAPSHOT_RESIDENT_MAX_BYTES);
+    size_t set_d1 = 0, set_d2 = 0;
+    for (size_t i = 0; i < d2_registry_count(&reg_set); i++) {
+        const firc_snapshot_entry_t *e = d2_registry_entry(&reg_set, i);
+        if (e == NULL) { continue; }
+        if (e->source == FIRC_SOURCE_BUILTIN_D1) { set_d1++; }
+        if (e->source == FIRC_SOURCE_EXTERNAL_D2) { set_d2++; }
+    }
+    check_ok("set512 registry has 71 D1 + 32 D2 entries", set_d1 == 71u && set_d2 == 32u);
+    d2_registry_free(&reg_set);
+    check_ok("set512 load ungranted sentinel 0",
+             FIRC_OK == d2_registry_load_bytes(set, set_len, 0, NULL, &reg_set, &err) &&
+                 d2_registry_count(&reg_set) == 103u &&
+                 d2_registry_accounted_bytes(&reg_set) == set_est.resident_bytes);
+    d2_registry_free(&reg_set);
+    check_ok("set512 grant below 512KiB rejected",
+             FIRC_OK != d2_registry_load_bytes(set, set_len,
+                                                (size_t)FIRC_D2_SET_RESIDENT_MAX_BYTES - 1u,
+                                                NULL, &reg_set, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 d2_registry_count(&reg_set) == 0u);
+    d2_registry_free(&reg_set);
+    check_ok("set512 grant equal to D2 set below full resident rejected",
+             FIRC_OK != d2_registry_load_bytes(set, set_len,
+                                                FIRC_D2_SET_RESIDENT_MAX_BYTES, NULL, &reg_set,
+                                                &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 d2_registry_count(&reg_set) == 0u);
+    d2_registry_free(&reg_set);
+    check_ok("set512 short grant rejected",
+             FIRC_OK != d2_registry_load_bytes(set, set_len, set_est.resident_bytes - 1u, NULL,
+                                                &reg_set, &err) &&
+                 err.kind == FIRC_STRATEGY_ERROR_SET_LIMIT &&
+                 d2_registry_count(&reg_set) == 0u);
+    d2_registry_free(&reg_set);
+
     /* Failure paths from bytes: empty/truncated/trailing/bad magic/hash/limit. */
     uint8_t byte = 0;
     check_ok("empty bytes rejected",
@@ -724,5 +796,6 @@ int main(void) {
     d2_registry_free(&reg);
     free(flow);
     free(raw);
+    free(set);
     return unit_done("d2_registrymatch");
 }
