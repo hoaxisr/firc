@@ -8,9 +8,12 @@
 #include "firc/hash.h"
 #include "internal.h"
 
-/* Snapshot wire magic as fixed binary bytes (not a NUL-terminated string). */
-static const uint8_t k_snapshot_magic[FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN] =
-    FIRC_STRATEGY_SNAPSHOT_MAGIC;
+/* Snapshot wire magic ("FIRCSN01") as fixed binary bytes, not a NUL-terminated string. */
+static const uint8_t k_snapshot_magic[FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN] = {
+    0x46u, 0x49u, 0x52u, 0x43u, 0x53u, 0x4eu, 0x30u, 0x31u,
+};
+_Static_assert(sizeof(FIRC_STRATEGY_SNAPSHOT_MAGIC) - 1u == FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN,
+               "snapshot magic literal must match FIRC_STRATEGY_SNAPSHOT_MAGIC_LEN");
 
 static firc_err_t snap_fail(firc_strategy_error_t *err, firc_strategy_error_kind_t kind,
                             firc_err_t code, const char *field, const char *fmt, ...)

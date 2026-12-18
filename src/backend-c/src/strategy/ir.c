@@ -30,8 +30,12 @@ static firc_err_t ir_inval(char *why, size_t cap, const char *fmt, ...) {
     return FIRC_ERR_INVAL;
 }
 
-/* IR wire magic as fixed binary bytes (not a NUL-terminated string). */
-static const uint8_t k_ir_magic[FIRC_D2_IR_MAGIC_LEN] = FIRC_D2_IR_MAGIC;
+/* IR wire magic ("FIRCIR01") as fixed binary bytes, not a NUL-terminated string. */
+static const uint8_t k_ir_magic[FIRC_D2_IR_MAGIC_LEN] = {
+    0x46u, 0x49u, 0x52u, 0x43u, 0x49u, 0x52u, 0x30u, 0x31u,
+};
+_Static_assert(sizeof(FIRC_D2_IR_MAGIC) - 1u == FIRC_D2_IR_MAGIC_LEN,
+               "IR magic literal must match FIRC_D2_IR_MAGIC_LEN");
 
 static firc_err_t ir_fail(firc_err_t code, char *why, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
