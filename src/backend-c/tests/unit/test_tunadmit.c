@@ -865,6 +865,11 @@ TEST restart_matrix_overlap_stop_first_refusal_and_boundaries(void) {
     ASSERT_EQ(4u * MIB + 1u, plan.refusal.needed_bytes);
     ASSERT_EQ(4u * MIB, plan.refusal.budget_bytes);
     ASSERT_EQ(3u * MIB, plan.refusal.ledger.total_reserved_bytes);
+    /* Structured identifiers are populated as proposed diagnostics on refusal. */
+    ASSERT_EQ(uold, plan.refusal.old_uid);
+    ASSERT_EQ(gold, plan.refusal.old_generation);
+    ASSERT(plan.refusal.new_uid > 0);
+    ASSERT_EQ(gold + 1, plan.refusal.generation);
     firc_admit_ledger_t after = ledger_of(&fx);
     ASSERT_EQ(before.total_reserved_bytes, after.total_reserved_bytes);
     ASSERT_EQ(before.total_refused, after.total_refused);
@@ -878,6 +883,10 @@ TEST restart_matrix_overlap_stop_first_refusal_and_boundaries(void) {
     req.restart_old_uid = uold;
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_admit_launch_acquire(fx.adm, &req, &r));
     ASSERT_STR_EQ("budget", r.refusal.code);
+    ASSERT_EQ(uold, r.refusal.old_uid);
+    ASSERT_EQ(gold, r.refusal.old_generation);
+    ASSERT(r.refusal.new_uid > 0);
+    ASSERT_EQ(gold + 1, r.refusal.generation);
     ASSERT_EQ(3u * MIB, ledger_of(&fx).total_reserved_bytes);
     ASSERT_EQ(2u, ledger_of(&fx).reserved_records);
     ASSERT(firc_admit_record_get(fx.adm, uold, &rec));
@@ -887,8 +896,16 @@ TEST restart_matrix_overlap_stop_first_refusal_and_boundaries(void) {
     ASSERT_EQ(FIRC_ERR_NOENT, firc_admit_plan_restart(fx.adm, "t", 999999, 1u * MIB, &plan));
     ASSERT_EQ(FIRC_ADMIT_REFUSE_ADMISSION, plan.refusal.kind);
     ASSERT_STR_EQ("old_not_found", plan.refusal.code);
+    ASSERT_EQ(999999u, plan.refusal.old_uid);
+    ASSERT_EQ(0u, plan.refusal.old_generation);
+    ASSERT(plan.refusal.new_uid > 0);
+    ASSERT_EQ(gold + 1, plan.refusal.generation);
     ASSERT_EQ(FIRC_ERR_NOENT, firc_admit_plan_restart(fx.adm, "o", uold, 1u * MIB, &plan));
     ASSERT_STR_EQ("old_not_found", plan.refusal.code);
+    ASSERT_EQ(uold, plan.refusal.old_uid);
+    ASSERT_EQ(gold, plan.refusal.old_generation);
+    ASSERT(plan.refusal.new_uid > 0);
+    ASSERT_EQ(goth + 1, plan.refusal.generation);
 
     /* Fresh plan with occupied budget. */
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_admit_plan_restart(fx.adm, "x", 0, 1u * MIB + 1u, &plan));

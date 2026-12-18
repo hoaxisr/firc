@@ -159,6 +159,31 @@ static admit_tunnel_t *find_tunnel_locked(firc_admit_t *a, const char *id) {
     return NULL;
 }
 
+/*
+ * Diagnostics only: fill the proposed/known launch identifiers in a refusal
+ * when the caller has not already supplied them.  new_uid and generation are
+ * the values the next successful acquisition would receive; they are not
+ * consumed by a refused call.  old_uid/old_generation identify the named old
+ * record when it exists in the ledger.  No logic branches on these fields.
+ */
+static void fill_refusal_ids_locked(firc_admit_t *a, const char *tunnel_id, uint64_t old_uid,
+                                    firc_admit_refusal_t *ref) {
+    if (a == NULL || ref == NULL) { return; }
+    if (ref->old_uid == 0 && old_uid != 0) { ref->old_uid = old_uid; }
+    admit_record_t *old = old_uid != 0 ? find_record_locked(a, old_uid) : NULL;
+    if (old != NULL) {
+        if (ref->old_uid == 0) { ref->old_uid = old->uid; }
+        if (ref->old_generation == 0) { ref->old_generation = old->generation; }
+    }
+    if (ref->new_uid == 0 && a->next_uid != UINT64_MAX) { ref->new_uid = a->next_uid + 1; }
+    if (ref->generation == 0 && tunnel_id != NULL && valid_tunnel_id(tunnel_id)) {
+        admit_tunnel_t *tun = find_tunnel_locked(a, tunnel_id);
+        if (tun != NULL && tun->next_generation != UINT64_MAX) {
+            ref->generation = tun->next_generation + 1;
+        }
+    }
+}
+
 static bool tunnel_has_live_record_locked(const firc_admit_t *a, const char *id) {
     for (size_t i = 0; i < FIRC_ADMIT_MAX_RECORDS; i++) {
         const admit_record_t *r = &a->records[i];
@@ -607,6 +632,7 @@ firc_err_t firc_admit_plan_restart(firc_admit_t *admit, const char *tunnel_id, u
                                "invalid_reservation",
                                "invalid tunnel id or zero new reservation (%zu)", new_reserve_bytes);
         out->refusal.ledger = out->ledger;
+        fill_refusal_ids_locked(admit, tunnel_id, old_uid, &out->refusal);
         pthread_mutex_unlock(&admit->lock);
         return out->err;
     }
@@ -624,6 +650,7 @@ firc_err_t firc_admit_plan_restart(firc_admit_t *admit, const char *tunnel_id, u
                                    (unsigned long long)old_uid, tunnel_id);
             out->refusal.old_uid = old_uid;
             out->refusal.ledger = out->ledger;
+            fill_refusal_ids_locked(admit, tunnel_id, old_uid, &out->refusal);
             pthread_mutex_unlock(&admit->lock);
             return out->err;
         }
@@ -682,6 +709,7 @@ firc_err_t firc_admit_plan_restart(firc_admit_t *admit, const char *tunnel_id, u
         out->refusal.total_reserved_bytes = total;
         out->refusal.free_bytes = out->free_bytes;
         out->refusal.ledger = out->ledger;
+        fill_refusal_ids_locked(admit, tunnel_id, old_uid, &out->refusal);
     }
     pthread_mutex_unlock(&admit->lock);
     return err;
@@ -859,6 +887,10 @@ firc_err_t firc_admit_launch_acquire(firc_admit_t *admit, const firc_admit_launc
     if (admit == NULL) { out->err = FIRC_ERR_INVAL; return FIRC_ERR_INVAL; }
     pthread_mutex_lock(&admit->lock);
     firc_err_t r = launch_acquire_locked(admit, req, out);
+    if (r != FIRC_OK && out->refusal.kind != FIRC_ADMIT_REFUSE_NONE) {
+        fill_refusal_ids_locked(admit, req != NULL ? req->tunnel_id : NULL,
+                                req != NULL ? req->restart_old_uid : 0, &out->refusal);
+    }
     pthread_mutex_unlock(&admit->lock);
     return r;
 }
