@@ -20,6 +20,7 @@ app:
     maxIdleConns: 10
     maxConcurrent: 100
     timeout: 5s
+    groupTimeout: 1s
   netfilter:
     iptables:
       chainPrefix: "123"

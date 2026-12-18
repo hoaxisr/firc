@@ -348,6 +348,7 @@ static void live_tally(void *ud, const firc_dns_msg_t *query, const firc_ip_t *c
     atomic_store(&g_tally_n, n + 1);
 }
 static uint32_t g_live_timeout_ms;
+static uint32_t g_live_group_timeout_ms;
 static uint16_t g_live_upstream_port;
 static uint32_t g_live_max_concurrent;
 static uint32_t g_live_rest_ms;
@@ -853,6 +854,7 @@ static bool live_start(live_t *lv) {
     cfg.upstream_addr = "127.0.0.1";
     cfg.upstream_port = g_live_upstream_port ? g_live_upstream_port : lv->a.port;
     cfg.timeout_ms = g_live_timeout_ms ? g_live_timeout_ms : 3000;
+    cfg.group_timeout_ms = g_live_group_timeout_ms;
     cfg.max_concurrent = g_live_max_concurrent ? g_live_max_concurrent : 16;
     cfg.max_idle_conns = 2;
     cfg.hold_ms = 200;
@@ -943,6 +945,7 @@ static void live_stop(live_t *lv) {
     g_live_pool = NULL;
     g_live_route_fn = NULL;
     g_live_timeout_ms = 0;
+    g_live_group_timeout_ms = 0;
     g_live_upstream_port = 0;
     g_live_max_concurrent = 0;
     g_live_rest_ms = 0;

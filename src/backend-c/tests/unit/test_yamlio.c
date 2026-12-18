@@ -574,6 +574,7 @@ TEST save_shape_matches_committed_fixture(void)
         "    maxIdleConns: 10\n"
         "    maxConcurrent: 100\n"
         "    timeout: 5s\n"
+        "    groupTimeout: 1s\n"
         "  netfilter:\n"
         "    iptables:\n"
         "      chainPrefix: FIRC_\n"
@@ -2856,7 +2857,7 @@ TEST a_dns_group_loads_and_round_trips(void)
     PASS();
 }
 
-TEST a_routed_groups_fallback_is_never_written(void)
+TEST a_routing_groups_fallback_on_is_not_written(void)
 {
     static const char doc[] = "groups:\n  - id: 0000af03\n    name: R\n    interface: nwg0\n    resolve:\n"
                               "      server: 9.9.9.9\n";
@@ -2921,12 +2922,85 @@ TEST a_dns_group_with_name_rules_loads(void)
     PASS();
 }
 
-TEST fallback_off_on_a_routed_group_fails_the_load(void)
+TEST a_routing_group_loads_with_fallback_off(void)
 {
     firc_config_t cfg;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, "groups:\n  - id: 0000af08\n    name: R\n    interface: nwg0\n"
-                                             "    resolve:\n      fallback: false\n"));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, "groups:\n  - id: 0000af08\n    name: R\n    interface: nwg0\n"
+                                      "    resolve:\n      fallback: false\n"));
+    ASSERT_FALSE(cfg.groups[0]->resolve.fallback);
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT(strstr(out, "fallback: false\n") != NULL);
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    free(out);
+    ASSERT_FALSE(back.groups[0]->resolve.fallback);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_hosts_group_with_fallback_off_is_refused(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    char log[2048];
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              load_str_logged(&cfg, "groups:\n  - id: 0000af0a\n    name: H\n    interface: hosts\n"
+                                    "    resolve:\n      fallback: false\n", log, sizeof(log)));
+    ASSERTm(log, strstr(log, "resolve.fallback can be off only on a group with a group resolver") != NULL);
+    firc_config_clear(&cfg);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, "groups:\n  - id: 0000af0a\n    name: H\n    interface: hosts\n"));
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST group_timeout_round_trips_through_yaml(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, "app:\n  dnsProxy:\n    groupTimeout: 2500ms\n"));
+    ASSERT_EQ(2500 * FIRC_DURATION_MS, cfg.app.dns_proxy.group_timeout);
+    char *out = NULL;
+    size_t out_len = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT(strstr(out, "    timeout: 5s\n    groupTimeout: 2.5s\n") != NULL);
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    free(out);
+    ASSERT_EQ(2500 * FIRC_DURATION_MS, back.app.dns_proxy.group_timeout);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_group_timeout_outside_300_to_5000_ms_is_refused_at_load(void)
+{
+    static const char *const docs[] = {"app:\n  dnsProxy:\n    groupTimeout: 200ms\n",
+                                       "app:\n  dnsProxy:\n    groupTimeout: 5001ms\n"};
+    for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        char logged[1024];
+        ASSERT_EQm(docs[i], FIRC_ERR_INVAL, load_str_logged(&cfg, docs[i], logged, sizeof logged));
+        ASSERTm(logged, strstr(logged, "config: app.dnsProxy.groupTimeout: 300 to 5000 ms") != NULL);
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
+TEST a_conf_with_timeout_below_group_timeout_still_loads(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, "app:\n  dnsProxy:\n    timeout: 1s\n"));
+    ASSERT_EQ(1000 * FIRC_DURATION_MS, cfg.app.dns_proxy.timeout);
+    ASSERT_EQ(1000 * FIRC_DURATION_MS, cfg.app.dns_proxy.group_timeout);
     firc_config_clear(&cfg);
     PASS();
 }
@@ -3353,12 +3427,16 @@ int main(int argc, char **argv)
     RUN_TEST(an_unknown_block_answer_fails_the_load);
     RUN_TEST(block_cannot_be_one_of_several);
     RUN_TEST(a_dns_group_loads_and_round_trips);
-    RUN_TEST(a_routed_groups_fallback_is_never_written);
+    RUN_TEST(a_routing_groups_fallback_on_is_not_written);
     RUN_TEST(dns_cannot_be_one_of_several);
     RUN_TEST(a_dns_group_without_a_server_fails_the_load);
     RUN_TEST(a_dns_group_with_a_subnet_rule_fails_the_load);
     RUN_TEST(a_dns_group_with_name_rules_loads);
-    RUN_TEST(fallback_off_on_a_routed_group_fails_the_load);
+    RUN_TEST(a_routing_group_loads_with_fallback_off);
+    RUN_TEST(a_hosts_group_with_fallback_off_is_refused);
+    RUN_TEST(group_timeout_round_trips_through_yaml);
+    RUN_TEST(a_group_timeout_outside_300_to_5000_ms_is_refused_at_load);
+    RUN_TEST(a_conf_with_timeout_below_group_timeout_still_loads);
     RUN_TEST(cloudflare_on_a_dns_group_fails_the_load);
     RUN_TEST(hosts_cannot_be_one_of_several);
     RUN_TEST(a_hosts_group_has_no_kernel_and_no_pool);

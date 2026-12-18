@@ -3,6 +3,7 @@ import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 import { parse } from "valibot";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
+import { withoutStaleFallback } from "../../src/modules/groups/groups-data.ts";
 import {
   autoEffectiveLine,
   autoEffectiveServers,
@@ -11,6 +12,7 @@ import {
   healthTag,
   isSavedAutoUnchanged,
   modeOf,
+  noFallback,
   resolveOf,
   resolverTag,
   serverProblemText,
@@ -121,6 +123,7 @@ describe("the dialog's DNS choice", () => {
     assert.deepStrictEqual(submittedResolve("nwg0", stored, "own", " 9.9.9.9 "), {
       tunnel: true,
       server: "9.9.9.9",
+      fallback: true,
     });
   });
 });
@@ -214,6 +217,25 @@ describe("the panel's resolver tag", () => {
   });
 });
 
+describe("the panel's resolver tag without fallback", () => {
+  const none = { source: "firmware" as const, servers: [], health: CALM };
+  const off = { tunnel: true, server: "", fallback: false };
+  it("says SERVFAIL, not the common upstream, when no resolver is usable", () => {
+    assert.strictEqual(
+      resolverTag({ interface: "wg0", resolve: off, resolver: none }, id),
+      "DNS: no resolver — SERVFAIL",
+    );
+    assert.strictEqual(
+      resolverTag({ interface: "wg0", resolve: off, resolver: none }, toRu),
+      "DNS: нет резолвера — SERVFAIL",
+    );
+    assert.strictEqual(
+      resolverTag({ interface: "wg0", resolve: { ...off, fallback: true }, resolver: none }, id),
+      "DNS: common upstream",
+    );
+  });
+});
+
 describe("a dns group's badge", () => {
   const none = { source: "group" as const, servers: [], health: CALM };
   it("names its servers, DoH links included", () => {
@@ -252,23 +274,92 @@ describe("a dns group's badge", () => {
       server: "9.9.9.9",
       fallback: true,
     });
+    assert.deepStrictEqual(submittedResolve("nwg0", undefined, "own", "9.9.9.9", true), {
+      tunnel: true,
+      server: "9.9.9.9",
+      fallback: true,
+    });
+  });
+  it("a routing group sends fallback on so a saved off can be turned back on", () => {
+    assert.deepStrictEqual(submittedResolve("wg0", undefined, "auto", "8.8.8.8", true), {
+      tunnel: true,
+      server: "",
+      fallback: true,
+    });
+  });
+  it("a routing group keeps fallback off on save", () => {
     assert.deepStrictEqual(submittedResolve("nwg0", undefined, "own", "9.9.9.9", false), {
       tunnel: true,
       server: "9.9.9.9",
+      fallback: false,
     });
+    assert.deepStrictEqual(submittedResolve("wg0", undefined, "auto", "", false), {
+      tunnel: true,
+      server: "",
+      fallback: false,
+    });
+  });
+  it("a tunnel-off group sends no fallback", () => {
+    assert.deepStrictEqual(submittedResolve("wg0", undefined, "off", "9.9.9.9", false), {
+      tunnel: false,
+      server: "",
+    });
+  });
+  it("a group that answers itself submits its own resolve whatever the switch says", () => {
+    const own = { tunnel: true, server: "" };
+    assert.strictEqual(submittedResolve("block", own, "auto", "", false), own);
+    assert.strictEqual(submittedResolve("hosts", own, "auto", "", false), own);
+  });
+});
+
+describe("the fallback of a routing group in the payload", () => {
+  const g = (iface: string, resolve: object) => ({ interface: iface, resolve });
+  it("keeps fallback off on a group with a group resolver and strips it elsewhere", () => {
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("wg0", { tunnel: true, server: "", fallback: false })).resolve,
+      { tunnel: true, server: "", fallback: false },
+    );
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("wg0", { tunnel: false, server: "", fallback: false })).resolve,
+      { tunnel: false, server: "" },
+    );
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("hosts", { tunnel: true, server: "", fallback: false })).resolve,
+      { tunnel: true, server: "" },
+    );
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("block", { tunnel: true, server: "", fallback: false })).resolve,
+      { tunnel: true, server: "" },
+    );
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("blackhole", { tunnel: true, server: "", fallback: false })).resolve,
+      { tunnel: true, server: "" },
+    );
+    assert.deepStrictEqual(
+      withoutStaleFallback(g("dns", { tunnel: true, server: "1.1.1.1", fallback: false })).resolve,
+      { tunnel: true, server: "1.1.1.1", fallback: false },
+    );
+  });
+});
+
+describe("the health tag of a routing group without fallback", () => {
+  it("decides without fallback from the group's resolver, not its interface", () => {
+    const off = { tunnel: true, server: "", fallback: false };
+    assert.strictEqual(noFallback({ interface: "wg0", resolve: off }), true);
+    assert.strictEqual(noFallback({ interface: ["wg0", "nwg0"], resolve: off }), true);
+    assert.strictEqual(noFallback({ interface: "dns", resolve: off }), true);
+    assert.strictEqual(noFallback({ interface: "wg0", resolve: { ...off, tunnel: false } }), false);
+    assert.strictEqual(noFallback({ interface: "hosts", resolve: off }), false);
+    assert.strictEqual(noFallback({ interface: "block", resolve: off }), false);
+    assert.strictEqual(
+      noFallback({ interface: "wg0", resolve: { tunnel: true, server: "" } }),
+      false,
+    );
+    assert.strictEqual(noFallback(undefined), false);
   });
 });
 
 describe("the health tag of a dns group without fallback", () => {
-  it("never names the common upstream when resting", () => {
-    const tag = healthTag(firmware({ resting: true, since: at(9, 5) }), toRu, true);
-    assert.strictEqual(tag?.kind, "red");
-    assert.strictEqual(tag?.text, "DNS группы не отвечает");
-    assert.strictEqual(
-      tag?.tip,
-      "С 09:05 DNS группы не отвечает, имена группы получают SERVFAIL. firc проверяет его раз в 30 с. Нажмите, чтобы открыть журнал группы.",
-    );
-  });
   it("names the failure without saying the common upstream answered", () => {
     const tag = healthTag(
       firmware({ total: 10, fallbacks: 3, last: at(14, 32), reason: "fallback_timeout" }),
@@ -462,6 +553,38 @@ describe("the DoH default of a desync group", () => {
       ),
       NO_FIRMWARE,
     );
+  });
+
+  it("says SERVFAIL, not the common upstream, when the switch is off", () => {
+    const idle = {
+      isEditingSavedAuto: true,
+      resolver: { source: "desync-default" as const, servers: [], health: CALM },
+      firmwareServers,
+      desync: true,
+    };
+    const bare = {
+      isEditingSavedAuto: false,
+      resolver: undefined,
+      firmwareServers: [],
+      desync: false,
+    };
+    assert.strictEqual(
+      autoEffectiveLine(idle, t, false),
+      "the DoH default is not in use right now — SERVFAIL",
+    );
+    assert.strictEqual(
+      autoEffectiveLine(bare, t, false),
+      "the firmware has no DNS for this interface — SERVFAIL",
+    );
+    assert.strictEqual(
+      autoEffectiveLine(idle, toRu, false),
+      "DoH по умолчанию сейчас не используется — SERVFAIL",
+    );
+    assert.strictEqual(
+      autoEffectiveLine(bare, toRu, false),
+      "в прошивке нет DNS для этого интерфейса — SERVFAIL",
+    );
+    assert.strictEqual(autoEffectiveLine(bare, t, true), NO_FIRMWARE);
   });
 
   it("has the idle line in Russian", () => {

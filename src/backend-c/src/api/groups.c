@@ -373,7 +373,7 @@ static firc_err_t resolve_from_req(const cJSON *req, const firc_group_t *existin
     if (r == NULL) {
         if (existing == NULL) { return FIRC_OK; }
         out->tunnel = existing->resolve.tunnel;
-        out->fallback = firc_group_is_dns(group) ? existing->resolve.fallback : true;
+        out->fallback = firc_group_has_resolver(group) ? existing->resolve.fallback : true;
         return firc_strset(&out->server, existing->resolve.server);
     }
     if (cJSON_IsNull(r)) { return FIRC_OK; }
@@ -393,7 +393,7 @@ static firc_err_t resolve_from_req(const cJSON *req, const firc_group_t *existin
     }
     const cJSON *f = cJSON_GetObjectItemCaseSensitive(r, "fallback");
     if (f == NULL || cJSON_IsNull(f)) {
-        out->fallback = existing != NULL && firc_group_is_dns(group) ? existing->resolve.fallback : true;
+        out->fallback = existing != NULL && firc_group_has_resolver(group) ? existing->resolve.fallback : true;
     } else if (!cJSON_IsBool(f)) {
         *err_msg = "resolve.fallback must be true or false";
         *err_field = "resolve.fallback";

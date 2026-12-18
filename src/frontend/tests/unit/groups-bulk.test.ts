@@ -365,6 +365,22 @@ describe("GroupsStore bulk actions", () => {
     assert.deepStrictEqual(store.data[1].resolve, own);
   });
 
+  it("a bulk DNS edit keeps fallback off", () => {
+    const off = { ...makeGroup("a"), resolve: { tunnel: true, server: "", fallback: false } };
+    const store = seeded([off, makeGroup("b")]);
+    store.toggleSelected("a");
+    store.toggleSelected("b");
+    store.setSelectedResolve({ tunnel: true, server: "1.1.1.1" });
+    assert.deepStrictEqual(store.data[0].resolve, {
+      tunnel: true,
+      server: "1.1.1.1",
+      fallback: false,
+    });
+    assert.deepStrictEqual(store.data[1].resolve, { tunnel: true, server: "1.1.1.1" });
+    store.setSelectedResolve({ tunnel: false, server: "" });
+    assert.deepStrictEqual(store.data[0].resolve, { tunnel: false, server: "" });
+  });
+
   // Catches enable/disable applying the wrong value or to the wrong groups.
   it("enables and disables the selected groups", () => {
     const store = seeded([makeGroup("a"), makeGroup("b", "wg0", false), makeGroup("c")]);

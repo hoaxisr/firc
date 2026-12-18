@@ -379,10 +379,10 @@ static int run_exchange(const xopts_t *o, reply_t *out, int *hook_calls) {
         g_troute.mark = 0x40010000u;
         g_troute.n = 1;
         g_troute.ports[0] = up_port;
+        g_troute.no_fallback = o->no_fallback;
         if (o->dns_route) {
             g_troute.mark = 0;
             g_troute.dns_only = true;
-            g_troute.no_fallback = o->no_fallback;
         }
         firc_dnsproxy_set_sock_ops(proxy, &REC_OPS);
         firc_dnsproxy_set_router(proxy, test_route, &g_troute);
@@ -2970,7 +2970,7 @@ TEST a_silent_tunnel_resolver_falls_back_after_the_tunnel_timeout(void) {
     long t0 = ms_now();
     ASSERT_EQ(1, ask(lv.proxy_port, 0x5105));
     long took = ms_now() - t0;
-    ASSERT_GTE(took, (long)FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS - 50);
+    ASSERT_GTE(took, (long)FIRC_DNSPROXY_GROUP_TIMEOUT_MS - 50);
     ASSERT_LT(took, 2000);
     ASSERT_EQ(1, atomic_load(&lv.b.received));
     atomic_store(&lv.b.go, 1);
@@ -3069,16 +3069,17 @@ TEST the_fallback_gets_what_remains_of_the_deadline(void) {
 TEST a_short_deadline_still_leaves_the_fallback_its_floor(void) {
     live_t lv;
     tunnel_setup(0);
-    g_live_timeout_ms = 800;
+    g_live_timeout_ms = 1000;
+    g_live_group_timeout_ms = 5000;
     ASSERT(live_start(&lv));
     g_troute.ports[0] = lv.b.port;
     atomic_store(&lv.b.hold, 1);
-    atomic_store(&lv.a.hold_ms, 150);
     long t0 = ms_now();
     ASSERT_EQ(1, ask(lv.proxy_port, 0x6202));
     long took = ms_now() - t0;
-    ASSERT_GTE(took, 620);
-    ASSERT_LT(took, 850);
+    ASSERT_GTE(took, 700);
+    ASSERT_LT(took, 950);
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
     atomic_store(&lv.b.go, 1);
     live_stop(&lv);
     PASS();
@@ -4435,7 +4436,7 @@ TEST a_silent_resolver_beside_a_failed_one_falls_back_at_the_timeout(void) {
     long t0 = ms_now();
     ASSERT_EQ(1, ask(lv.proxy_port, 0xb401));
     long took = ms_now() - t0;
-    ASSERT_GTE(took, (long)FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS - 50);
+    ASSERT_GTE(took, (long)FIRC_DNSPROXY_GROUP_TIMEOUT_MS - 50);
     ASSERT_LT(took, 2000);
     ASSERT_EQ(FIRC_DNS_RESOLVER_FALLBACK_TIMEOUT, atomic_load(&g_live_resolver));
     atomic_store(&lv.c.go, 1);
@@ -6363,7 +6364,7 @@ TEST a_doh_server_answers_as_a_leg(void) {
     ASSERT_EQ(DOH_MARK, atomic_load(&g_fdoh.last_mark));
     ASSERT_EQ(0xd101, atomic_load(&g_fdoh.last_id));
     ASSERT(atomic_load(&g_fdoh.last_timeout) > 0);
-    ASSERT(atomic_load(&g_fdoh.last_timeout) <= FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS);
+    ASSERT(atomic_load(&g_fdoh.last_timeout) <= FIRC_DNSPROXY_GROUP_TIMEOUT_MS);
     ASSERT_EQ(FIRC_DNS_RESOLVER_GROUP, atomic_load(&g_live_resolver));
     ASSERT_EQ(0, atomic_load(&lv.a.received));
     ASSERT_EQ(0, atomic_load(&g_rec.opens));
@@ -6672,7 +6673,7 @@ TEST without_fallback_every_leg_timing_out_is_servfail(void) {
     long t0 = ms_now();
     got_t g;
     ASSERT(ask_got(lv.proxy_port, 0xd601, &g));
-    ASSERT_GTE(ms_now() - t0, (long)FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS - 50);
+    ASSERT_GTE(ms_now() - t0, (long)FIRC_DNSPROXY_GROUP_TIMEOUT_MS - 50);
     ASSERT_EQ(2, g.rcode);
     ASSERT_EQ(-1, g.last);
     ASSERT_EQ(FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_live_resolver));
@@ -6681,67 +6682,6 @@ TEST without_fallback_every_leg_timing_out_is_servfail(void) {
     ASSERT_EQ(1, atomic_load(&g_fdoh.cancels));
     atomic_store(&lv.b.go, 1);
     live_stop(&lv);
-    PASS();
-}
-
-static void rest_dns_group(live_t *lv) {
-    for (int i = 0; i < (int)FIRC_RESOLVE_HEALTH_FAILS; i++) {
-        got_t g;
-        g.rcode = -1;
-        (void)ask_got(lv->proxy_port, (uint16_t)(0xd700 + i), &g);
-    }
-}
-
-TEST without_fallback_a_resting_group_answers_servfail_at_once(void) {
-    live_t lv;
-    doh_setup(DOH_GOOD, 0, true, true);
-    ASSERT(live_start(&lv));
-    g_troute.ports[0] = closed_udp_port();
-    ASSERT(g_troute.ports[0] != 0);
-    log_capture_start();
-    rest_dns_group(&lv);
-    ASSERT_EQ((int)FIRC_RESOLVE_HEALTH_FAILS, atomic_load(&g_rec.opens));
-    long t0 = ms_now();
-    got_t g;
-    ASSERT(ask_got(lv.proxy_port, 0xd711, &g));
-    ASSERT_LT(ms_now() - t0, 100);
-    ASSERT_EQ(2, g.rcode);
-    ASSERT_EQ(FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_live_resolver));
-    ASSERT_EQm("resting: no leg opened", (int)FIRC_RESOLVE_HEALTH_FAILS, atomic_load(&g_rec.opens));
-    ASSERT_EQ(0, atomic_load(&lv.a.received));
-    firc_dnsproxy_health_t h;
-    ASSERT(live_health(&lv, 1, &h));
-    ASSERT(h.resting);
-    live_stop(&lv);
-    int servfail = 0, upstream = 0;
-    log_capture_counts("the group's names are answered SERVFAIL", &servfail, "common upstream", &upstream);
-    ASSERT_EQ(1, servfail);
-    ASSERT_EQ(0, upstream);
-    PASS();
-}
-
-TEST without_fallback_a_due_probe_still_asks(void) {
-    live_t lv;
-    doh_setup(DOH_GOOD, 0, true, true);
-    g_live_rest_ms = 300;
-    ASSERT(live_start(&lv));
-    g_troute.ports[0] = closed_udp_port();
-    ASSERT(g_troute.ports[0] != 0);
-    rest_dns_group(&lv);
-    g_troute.ports[0] = lv.b.port;
-    pause_ms(350);
-    log_capture_start();
-    got_t g;
-    ASSERT(ask_got(lv.proxy_port, 0xd801, &g));
-    ASSERT_EQ(0, g.rcode);
-    ASSERT_EQ(2, g.last);
-    ASSERT_EQ(1, atomic_load(&lv.b.received));
-    ASSERT_EQ(0, atomic_load(&lv.a.received));
-    live_stop(&lv);
-    int resolver = 0, tunnel = 0;
-    log_capture_counts("answering again; the group's names go to its resolver", &resolver, "tunnel", &tunnel);
-    ASSERT_EQ(1, resolver);
-    ASSERT_EQ(0, tunnel);
     PASS();
 }
 
@@ -7119,6 +7059,264 @@ TEST multiple_dot_servers_in_one_group_fail_over_and_rest_on_outage(void) {
     PASS();
 }
 
+TEST a_no_fallback_routing_leg_failure_is_servfail(void) {
+    for (int way = 0; way < 3; way++) {
+        live_t lv;
+        tunnel_setup(0);
+        g_troute.no_fallback = true;
+        g_live_group_timeout_ms = 300;
+        ASSERT(live_start(&lv));
+        g_troute.ports[0] = way == 0 ? closed_udp_port() : lv.b.port;
+        ASSERT(g_troute.ports[0] != 0);
+        if (way == 1) { atomic_store(&lv.b.hold, 1); }
+        if (way == 2) { atomic_store(&lv.b.rcode, 2); }
+        got_t g;
+        ASSERT(ask_got(lv.proxy_port, (uint16_t)(0xe101 + way), &g));
+        ASSERT_EQ(2, g.rcode);
+        ASSERT_EQ(way == 2 ? 2 : -1, g.last);
+        ASSERT_EQ(way == 2 ? FIRC_DNS_RESOLVER_GROUP : FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_live_resolver));
+        ASSERT_EQ(0, atomic_load(&lv.a.received));
+        ASSERT_EQ(1, atomic_load(&g_rec.marks));
+        atomic_store(&lv.b.go, 1);
+        live_stop(&lv);
+    }
+    PASS();
+}
+
+TEST a_no_fallback_tcp_leg_failure_is_servfail(void) {
+    for (int way = 0; way < 2; way++) {
+        xopts_t o;
+        memset(&o, 0, sizeof(o));
+        o.over_tcp = true;
+        o.tunnel = true;
+        o.no_fallback = true;
+        o.tunnel_fail_connect = way == 0 ? ENETUNREACH : 0;
+        o.tunnel_bad_len = way == 1;
+        reply_t out;
+        memset(&out, 0, sizeof(out));
+        int hook_calls = 0;
+        int rc = run_exchange(&o, &out, &hook_calls);
+        if (rc == -2) { SKIPm("could not bind the harness's ports"); }
+        ASSERT_EQ(0, rc);
+        ASSERT_EQ(2u, out.rcode);
+        ASSERT_FALSE(out.saw_a);
+        ASSERT_EQ(1, atomic_load(&g_rec.connects_marked));
+        ASSERT_EQ(1, atomic_load(&g_rec.connects));
+    }
+    PASS();
+}
+
+TEST a_no_fallback_routing_sink_answer_is_passed_over_udp_and_tcp(void) {
+    for (int refused = 0; refused < 2; refused++) {
+        live_t lv;
+        tunnel_setup(0);
+        g_troute.no_fallback = true;
+        ASSERT(live_start(&lv));
+        g_troute.ports[0] = lv.b.port;
+        if (refused) {
+            atomic_store(&lv.b.rcode, 5);
+        } else {
+            atomic_store(&lv.b.a_set, 1);
+            atomic_store(&lv.b.a_ip, 0);
+        }
+        got_t g;
+        ASSERT(ask_got(lv.proxy_port, (uint16_t)(0xe201 + refused), &g));
+        ASSERT_EQ(refused ? 5 : 0, g.rcode);
+        if (!refused) { ASSERT_EQ(0, g.last); }
+        ASSERT_EQ(FIRC_DNS_RESOLVER_GROUP, atomic_load(&g_live_resolver));
+        ASSERT_EQ(1, atomic_load(&lv.b.received));
+        ASSERT_EQ(0, atomic_load(&lv.a.received));
+        live_stop(&lv);
+    }
+    xopts_t o;
+    memset(&o, 0, sizeof(o));
+    o.over_tcp = true;
+    o.tunnel = true;
+    o.no_fallback = true;
+    o.tunnel_sink_a = true;
+    reply_t out;
+    memset(&out, 0, sizeof(out));
+    int hook_calls = 0;
+    int rc = run_exchange(&o, &out, &hook_calls);
+    if (rc == -2) { SKIPm("could not bind the harness's ports"); }
+    ASSERT_EQ(0, rc);
+    ASSERT(out.saw_a);
+    ASSERT_EQ(0, out.a[3]);
+    ASSERT_EQ(1, atomic_load(&g_rec.connects_marked));
+    ASSERT_EQ(1, atomic_load(&g_rec.connects));
+    PASS();
+}
+
+TEST a_no_fallback_multi_leg_keeps_the_spare_answer(void) {
+    live_t lv;
+    tunnel_setup(0);
+    g_troute.no_fallback = true;
+    g_troute.n = 2;
+    g_live_group_timeout_ms = 300;
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    g_troute.ports[1] = lv.c.port;
+    atomic_store(&lv.b.a_set, 1);
+    atomic_store(&lv.b.a_ip, 0);
+    atomic_store(&lv.c.hold, 1);
+    got_t g;
+    ASSERT(ask_got(lv.proxy_port, 0xe301, &g));
+    ASSERT_EQ(0, g.rcode);
+    ASSERT_EQ(0, g.last);
+    ASSERT_EQ(FIRC_DNS_RESOLVER_GROUP, atomic_load(&g_live_resolver));
+    ASSERT_EQ(1, atomic_load(&lv.b.received));
+    ASSERT_EQ(1, atomic_load(&lv.c.received));
+    ASSERT_EQ(0, atomic_load(&lv.a.received));
+    atomic_store(&lv.c.go, 1);
+    live_stop(&lv);
+    PASS();
+}
+
+TEST a_no_fallback_group_is_never_rested(void) {
+    for (int dns = 0; dns < 2; dns++) {
+        live_t lv;
+        tunnel_setup(0);
+        g_troute.no_fallback = true;
+        if (dns) {
+            g_troute.mark = 0;
+            g_troute.dns_only = true;
+        }
+        ASSERT(live_start(&lv));
+        g_troute.ports[0] = closed_udp_port();
+        ASSERT(g_troute.ports[0] != 0);
+        log_capture_start();
+        for (int i = 0; i < (int)FIRC_RESOLVE_HEALTH_FAILS + 1; i++) {
+            got_t g;
+            ASSERT(ask_got(lv.proxy_port, (uint16_t)(0xe400 + i), &g));
+            ASSERT_EQ(2, g.rcode);
+            ASSERT_EQ(FIRC_DNS_RESOLVER_LOCAL, atomic_load(&g_live_resolver));
+            ASSERT_EQm(dns ? "dns: every query opened a leg" : "routing: every query opened a leg", i + 1,
+                       atomic_load(&g_rec.opens));
+        }
+        firc_dnsproxy_health_t h;
+        ASSERT(live_health(&lv, 1, &h));
+        ASSERT_FALSE(h.resting);
+        ASSERT_EQ((uint64_t)FIRC_RESOLVE_HEALTH_FAILS + 1, h.fallbacks);
+        ASSERT_EQ((uint64_t)FIRC_RESOLVE_HEALTH_FAILS + 1, h.total);
+        g_troute.ports[0] = lv.b.port;
+        got_t g;
+        ASSERT(ask_got(lv.proxy_port, 0xe410, &g));
+        ASSERT_EQ(2, g.last);
+        ASSERT_EQ(0, atomic_load(&lv.a.received));
+        live_stop(&lv);
+        int warned = 0, again = 0;
+        log_capture_counts("consecutive failures", &warned, "answering again", &again);
+        ASSERT_EQ(0, warned);
+        ASSERT_EQ(0, again);
+    }
+    PASS();
+}
+
+TEST a_routing_group_with_fallback_still_falls_back(void) {
+    live_t lv;
+    tunnel_setup(0);
+    ASSERT(live_start(&lv));
+    g_troute.ports[0] = lv.b.port;
+    atomic_store(&lv.b.rcode, 2);
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xe501));
+    ASSERT_EQ(FIRC_DNS_RESOLVER_FALLBACK_SERVFAIL, atomic_load(&g_live_resolver));
+    ASSERT_EQ(1, atomic_load(&lv.a.received));
+    atomic_store(&lv.b.rcode, 0);
+    atomic_store(&lv.b.a_set, 1);
+    atomic_store(&lv.b.a_ip, 0);
+    ASSERT_EQ(1, ask(lv.proxy_port, 0xe502));
+    ASSERT_EQ(2, atomic_load(&lv.a.received));
+    live_stop(&lv);
+    PASS();
+}
+
+TEST the_leg_cap_follows_the_group_timeout(void) {
+    for (int dns = 0; dns < 2; dns++) {
+        live_t lv;
+        tunnel_setup(0);
+        if (dns) {
+            g_troute.mark = 0;
+            g_troute.dns_only = true;
+        }
+        g_live_group_timeout_ms = 400;
+        ASSERT(live_start(&lv));
+        g_troute.ports[0] = lv.b.port;
+        atomic_store(&lv.b.hold_ms, 600);
+        long t0 = ms_now();
+        ASSERT_EQm(dns ? "dns" : "routing", 1, ask(lv.proxy_port, (uint16_t)(0xe601 + dns)));
+        long took = ms_now() - t0;
+        ASSERT_GTE(took, 380);
+        ASSERT_LT(took, 580);
+        ASSERT_EQ(1, atomic_load(&lv.a.received));
+        live_stop(&lv);
+    }
+    PASS();
+}
+
+TEST the_create_config_sets_the_group_timeout(void) {
+    const uint32_t set[2] = {400, 0};
+    for (int i = 0; i < 2; i++) {
+        live_t lv;
+        doh_setup(DOH_GOOD, DOH_MARK, false, false);
+        g_troute.url_ids[0] = DOH_URL;
+        g_live_group_timeout_ms = set[i];
+        ASSERT(live_start(&lv));
+        ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, (uint16_t)(0xe701 + i)));
+        uint32_t leg = atomic_load(&g_fdoh.last_timeout);
+        live_stop(&lv);
+        ASSERT(leg <= (i == 0 ? 400u : 1000u));
+        ASSERT(leg > (i == 0 ? 300u : 900u));
+    }
+    PASS();
+}
+
+typedef struct {
+    firc_dnsproxy_t *proxy;
+    uint32_t ms;
+    _Atomic int done;
+} gt_set_t;
+
+static void group_timeout_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    gt_set_t *s = ud;
+    firc_dnsproxy_set_group_timeout(s->proxy, s->ms);
+    atomic_store(&s->done, 1);
+}
+
+TEST a_new_group_timeout_reaches_the_next_exchange(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, DOH_MARK, false, false);
+    g_troute.url_ids[0] = DOH_URL;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xe801));
+    uint32_t before = atomic_load(&g_fdoh.last_timeout);
+    gt_set_t s = {.proxy = lv.proxy, .ms = 400};
+    ASSERT_EQ(FIRC_OK, firc_loop_post(lv.loop, group_timeout_on_loop, &s));
+    for (int i = 0; i < 200 && !atomic_load(&s.done); i++) { pause_ms(5); }
+    ASSERT(atomic_load(&s.done));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xe802));
+    uint32_t after = atomic_load(&g_fdoh.last_timeout);
+    live_stop(&lv);
+    ASSERT(before > 900u && before <= 1000u);
+    ASSERT(after > 300u && after <= 400u);
+    PASS();
+}
+
+TEST without_fallback_the_leg_gets_what_is_left_of_the_deadline(void) {
+    live_t lv;
+    doh_setup(DOH_GOOD, DOH_MARK, false, true);
+    g_troute.url_ids[0] = DOH_URL;
+    g_live_timeout_ms = 1000;
+    g_live_group_timeout_ms = 5000;
+    ASSERT(live_start(&lv));
+    ASSERT_EQ(DOH_ANSWER_OCTET, ask(lv.proxy_port, 0xe901));
+    uint32_t leg = atomic_load(&g_fdoh.last_timeout);
+    live_stop(&lv);
+    ASSERT(leg > 900u);
+    ASSERT(leg <= 1000u);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -7335,8 +7533,6 @@ int main(int argc, char **argv)
     RUN_TEST(without_fallback_a_servfail_reaches_the_client);
     RUN_TEST(without_fallback_a_sink_answer_reaches_the_client);
     RUN_TEST(without_fallback_every_leg_timing_out_is_servfail);
-    RUN_TEST(without_fallback_a_resting_group_answers_servfail_at_once);
-    RUN_TEST(without_fallback_a_due_probe_still_asks);
     RUN_TEST(with_fallback_a_dns_route_falls_back_as_any_group);
     RUN_TEST(a_tcp_client_is_answered_over_doh);
     RUN_TEST(a_doh_answer_is_cached);
@@ -7352,5 +7548,15 @@ int main(int argc, char **argv)
     RUN_TEST(a_dns_owner_is_never_counted_by_the_upstream_outage_detector);
     RUN_TEST(a_dot_server_answers_udp_tcp_and_logs_mark_refused);
     RUN_TEST(multiple_dot_servers_in_one_group_fail_over_and_rest_on_outage);
+    RUN_TEST(a_no_fallback_routing_leg_failure_is_servfail);
+    RUN_TEST(a_no_fallback_tcp_leg_failure_is_servfail);
+    RUN_TEST(a_no_fallback_routing_sink_answer_is_passed_over_udp_and_tcp);
+    RUN_TEST(a_no_fallback_multi_leg_keeps_the_spare_answer);
+    RUN_TEST(a_no_fallback_group_is_never_rested);
+    RUN_TEST(a_routing_group_with_fallback_still_falls_back);
+    RUN_TEST(the_leg_cap_follows_the_group_timeout);
+    RUN_TEST(the_create_config_sets_the_group_timeout);
+    RUN_TEST(a_new_group_timeout_reaches_the_next_exchange);
+    RUN_TEST(without_fallback_the_leg_gets_what_is_left_of_the_deadline);
     GREATEST_MAIN_END();
 }

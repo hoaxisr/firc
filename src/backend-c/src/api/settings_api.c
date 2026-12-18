@@ -412,6 +412,11 @@ static void handle_get_settings(firc_http_req_t *req, firc_http_res_t *res, void
     firc_http_res_write_json(res, 200, out);
 }
 
+static bool timeout_leaves_group_timeout(const firc_app_config_t *c) {
+    firc_duration_t timeout = c->dns_proxy.timeout != 0 ? c->dns_proxy.timeout : 5000 * FIRC_DURATION_MS;
+    return timeout >= c->dns_proxy.group_timeout + 250 * FIRC_DURATION_MS;
+}
+
 static void handle_put_settings(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_system_ctx_t *ctx = ud;
     size_t body_len = 0;
@@ -442,6 +447,13 @@ static void handle_put_settings(firc_http_req_t *req, firc_http_res_t *res, void
         if (err == FIRC_ERR_INVAL) { field = s->path; }
     }
     if (err == FIRC_OK) { err = firc_app_config_check(&next, &field, &why); }
+    bool timeouts_asked = cJSON_GetObjectItemCaseSensitive(changes, "app.dnsProxy.timeout") != NULL ||
+                          cJSON_GetObjectItemCaseSensitive(changes, "app.dnsProxy.groupTimeout") != NULL;
+    if (err == FIRC_OK && timeouts_asked && !timeout_leaves_group_timeout(&next)) {
+        field = "app.dnsProxy.timeout";
+        why = "app.dnsProxy.timeout must be at least app.dnsProxy.groupTimeout + 250 ms (0 counts as 5000 ms)";
+        err = FIRC_ERR_INVAL;
+    }
     char probe_why[160];
     if (err == FIRC_OK) {
         err = firc_settings_probe_listeners(&next, firc_app_running_settings(ctx->app), &field,

@@ -29,6 +29,7 @@ typedef struct firc_dnsproxy_config {
     const char *upstream_addr;
     uint16_t upstream_port;
     uint32_t timeout_ms;
+    uint32_t group_timeout_ms;
     uint32_t max_concurrent;
     uint32_t max_idle_conns;
     bool disable_drop_aaaa;
@@ -64,7 +65,7 @@ extern const firc_dnsproxy_sock_ops_t firc_dnsproxy_sock_ops_real;
 /* Copies *ops; NULL restores the real ones. Loop thread, or before start. */
 void firc_dnsproxy_set_sock_ops(firc_dnsproxy_t *p, const firc_dnsproxy_sock_ops_t *ops);
 
-#define FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS 1000u
+#define FIRC_DNSPROXY_GROUP_TIMEOUT_MS 1000u
 #define FIRC_DNSPROXY_FALLBACK_FLOOR_MS 250u
 #define FIRC_DNSPROXY_RETRY_MS 300u
 #define FIRC_DNSPROXY_MAX_PREFETCH 16u
@@ -216,6 +217,8 @@ uint64_t firc_dnsproxy_inflight(const firc_dnsproxy_t *p);
 void firc_dnsproxy_set_disable_drop_aaaa(firc_dnsproxy_t *p, bool disable_drop_aaaa);
 void firc_dnsproxy_set_drop_https(firc_dnsproxy_t *p, bool on);
 bool firc_dnsproxy_drop_https(const firc_dnsproxy_t *p);
+void firc_dnsproxy_set_group_timeout(firc_dnsproxy_t *p, uint32_t ms);
+uint32_t firc_dnsproxy_group_timeout_ms(const firc_dnsproxy_t *p);
 
 /* Copies addr; the proxy is unchanged on error. Loop thread only. */
 firc_err_t firc_dnsproxy_set_upstream(firc_dnsproxy_t *p, const char *addr, uint16_t port);

@@ -663,6 +663,7 @@ test.describe("Group dialog: DNS only", () => {
     { id: "blackhole" },
     { id: "block" },
     { id: "dns" },
+    { id: "hosts" },
     { id: "nwg0", role: "tunnel" },
   ];
   const URL_ONE = "https://dns.comss.one/dns-query";
@@ -741,7 +742,9 @@ test.describe("Group dialog: DNS only", () => {
     ).toHaveAttribute("aria-checked", "false");
   });
 
-  test("a group moved off dns sends no fallback key", async ({ page }) => {
+  test("a group moved off dns keeps its fallback off while it has a group resolver", async ({
+    page,
+  }) => {
     const saved = await setup(page, [
       {
         id: "0a000001",
@@ -759,7 +762,74 @@ test.describe("Group dialog: DNS only", () => {
     await page.locator("#save-changes").click();
     await expect.poll(() => saved.length).toBe(1);
     expect(saved[0].groups[0].interface).toBe("nwg0");
+    expect(saved[0].groups[0].resolve.fallback).toBe(false);
+  });
+
+  test("a group moved to hosts sends no fallback key", async ({ page }) => {
+    const saved = await setup(page, [
+      {
+        id: "0a000001",
+        name: "Comss",
+        interface: "dns",
+        enable: true,
+        devices: { allow: [], deny: [] },
+        resolve: { tunnel: true, server: URL_ONE, fallback: false },
+        rules: [],
+        live: true,
+      },
+    ]);
+    await page.locator(".group .iface-select [data-select-trigger]").first().click();
+    await page.locator('[data-select-item][data-value="hosts"]').click();
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].groups[0].interface).toBe("hosts");
     expect("fallback" in saved[0].groups[0].resolve).toBe(false);
+  });
+
+  test("the fallback switch shows on a WireGuard group, hides on hosts and tunnel-off", async ({
+    page,
+  }) => {
+    const saved = await setup(page, [
+      {
+        id: "0a000002",
+        name: "WG",
+        interface: "nwg0",
+        enable: true,
+        devices: { allow: [], deny: [] },
+        resolve: { tunnel: true, server: "" },
+        rules: [],
+        live: true,
+      },
+    ]);
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    const fallback = dialog.getByRole("switch", { name: "Fall back to the common DNS" });
+    await expect(fallback).toHaveAttribute("aria-checked", "true");
+    await fallback.click();
+    await expect(fallback).toHaveAttribute("aria-checked", "false");
+    await dialog.locator("#gd-dns [data-select-trigger]").click();
+    await page.getByRole("option", { name: "Not through the tunnel" }).click();
+    await expect(fallback).toHaveCount(0);
+    await dialog.locator("#gd-dns [data-select-trigger]").click();
+    await page.getByRole("option", { name: "Through the tunnel — automatic" }).click();
+    await expect(fallback).toHaveAttribute("aria-checked", "false");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "", fallback: false });
+
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const again = page.getByRole("dialog");
+    await again.locator(".interface-select [data-select-trigger]").first().click();
+    await page.locator('[data-select-item][data-value="hosts"]').click();
+    await expect(again.getByRole("switch", { name: "Fall back to the common DNS" })).toHaveCount(0);
+    await again.locator(".interface-select [data-select-trigger]").first().click();
+    await page.locator('[data-select-item][data-value="block"]').click();
+    await expect(again.getByRole("switch", { name: "Fall back to the common DNS" })).toHaveCount(0);
+    await again.locator(".interface-select [data-select-trigger]").first().click();
+    await page.locator('[data-select-item][data-value="nwg0"]').click();
+    await expect(again.getByRole("switch", { name: "Fall back to the common DNS" })).toBeVisible();
   });
 
   test("toggling only the fallback of an existing dns group reaches the PUT both ways", async ({
@@ -791,6 +861,31 @@ test.describe("Group dialog: DNS only", () => {
     await toggle();
     await expect.poll(() => saved.length).toBe(2);
     expect(saved[1].groups[0].resolve.fallback).toBe(true);
+  });
+
+  test("turning the fallback of a routing group back on sends it on", async ({ page }) => {
+    const saved = await setup(page, [
+      {
+        id: "0a000003",
+        name: "WG",
+        interface: "nwg0",
+        enable: true,
+        devices: { allow: [], deny: [] },
+        resolve: { tunnel: true, server: "", fallback: false },
+        rules: [],
+        live: true,
+      },
+    ]);
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    const fallback = dialog.getByRole("switch", { name: "Fall back to the common DNS" });
+    await expect(fallback).toHaveAttribute("aria-checked", "false");
+    await fallback.click();
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "", fallback: true });
   });
 });
 

@@ -113,6 +113,17 @@ export const SECTIONS: Section[] = [
         ],
       ),
       row(
+        () => t("Group DNS timeout"),
+        () => t("how long the group's resolver is waited for; without fallback, until SERVFAIL"),
+        [
+          {
+            key: "app.dnsProxy.groupTimeout",
+            label: () => t("Group DNS timeout"),
+            control: { kind: "number", unit: () => t("ms") },
+          },
+        ],
+      ),
+      row(
         () => t("Concurrent queries"),
         () => t("Past the limit new queries are dropped"),
         [

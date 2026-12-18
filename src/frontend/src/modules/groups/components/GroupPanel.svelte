@@ -53,7 +53,7 @@
   import { ifaceList, isHostsGroup } from "../iface-list";
   import { intervalOptionsFor, parseIntervalSeconds } from "../intervals";
   import { listName } from "../list-name";
-  import { healthTag, resolverTag } from "../resolve-choice";
+  import { healthTag, noFallback, resolverTag } from "../resolve-choice";
   import { nextRulesEnable, rulesEnableState } from "../rules-toggle";
 
   type Props = {
@@ -115,11 +115,7 @@
   let resolverTagText = $derived(resolverTag(group, t, dnsUnsaved));
   let isBlock = $derived(group?.interface === BLOCK);
   let dnsHealth = $derived(
-    healthTag(
-      (group && store.liveOf(group.id)?.resolver) ?? group?.resolver,
-      t,
-      group?.interface === DNS && group.resolve.fallback === false,
-    ),
+    healthTag((group && store.liveOf(group.id)?.resolver) ?? group?.resolver, t, noFallback(group)),
   );
   let listSaved = $derived(
     group ? (group.lists ?? []).every((list) => store.listSaved(group.id, list.id)) : false,

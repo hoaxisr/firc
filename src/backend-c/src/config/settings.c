@@ -36,6 +36,7 @@ const firc_setting_t firc_settings[] = {
     {"app.dnsProxy.unmatchedTtl", FIRC_SK_SEC, LIVE, AT(dns_proxy.unmatched_ttl), 0,
      FIRC_APPLY_UNMATCHED_TTL},
     {"app.dnsProxy.timeout", FIRC_SK_MS, RESTART, AT(dns_proxy.timeout), 0, FIRC_APPLY_NONE},
+    {"app.dnsProxy.groupTimeout", FIRC_SK_MS, LIVE, AT(dns_proxy.group_timeout), 0, FIRC_APPLY_GROUP_TIMEOUT},
     {"app.dnsProxy.maxConcurrent", FIRC_SK_U64, RESTART, AT(dns_proxy.max_concurrent), 0, FIRC_APPLY_NONE},
     {"app.dnsProxy.maxIdleConns", FIRC_SK_U64, RESTART, AT(dns_proxy.max_idle_conns), 0, FIRC_APPLY_NONE},
     {"app.dnsProxy.host.address", FIRC_SK_ADDR, RESTART, AT(dns_proxy.host.address), 0, FIRC_APPLY_NONE},
@@ -384,6 +385,9 @@ firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
     if (c->dns_proxy.timeout < 0 ||
         c->dns_proxy.timeout / FIRC_DURATION_MS > (firc_duration_t)UINT32_MAX) {
         REFUSE("app.dnsProxy.timeout", "0 (the default) to 4294967295 ms");
+    }
+    if (c->dns_proxy.group_timeout < 300 * FIRC_DURATION_MS || c->dns_proxy.group_timeout > 5000 * FIRC_DURATION_MS) {
+        REFUSE("app.dnsProxy.groupTimeout", "300 to 5000 ms");
     }
     /* cast to 32 bits by the caller; 0 means the default of 100 */
     if (c->dns_proxy.max_concurrent > UINT32_MAX) {

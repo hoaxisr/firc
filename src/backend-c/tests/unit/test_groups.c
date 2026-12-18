@@ -2109,7 +2109,7 @@ TEST a_dns_group_is_refused_without_its_requirements(void) {
          "\"rules\":[{\"rule\":\"10.0.0.0/8\",\"type\":\"subnet\",\"enable\":true}]}", "rules"},
         {"{\"id\":\"0a1b2c3d\",\"name\":\"d\",\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"},"
          "\"rules\":[{\"rule\":\"2001:db8::/32\",\"type\":\"subnet6\",\"enable\":true}]}", "rules"},
-        {"{\"id\":\"0a1b2c3d\",\"name\":\"d\",\"interface\":\"nwg0\",\"resolve\":{\"fallback\":false}}",
+        {"{\"id\":\"0a1b2c3d\",\"name\":\"d\",\"interface\":\"nwg0\",\"resolve\":{\"tunnel\":false,\"fallback\":false}}",
          "resolve.fallback"},
         {"{\"id\":\"0a1b2c3d\",\"name\":\"d\",\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"},"
          "\"cloudflare\":true}", "cloudflare"},
@@ -2124,6 +2124,86 @@ TEST a_dns_group_is_refused_without_its_requirements(void) {
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups", NULL, &out));
     ASSERT_EQm("a refused group is never stored", 0,
                cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "groups")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST fallback_off_on_a_block_or_hosts_group_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static const char *const ifaces[] = {"block", "hosts"};
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        char body[256];
+        snprintf(body, sizeof body,
+                 "{\"id\":\"0a1b2c3d\",\"name\":\"x\",\"interface\":\"%s\",\"resolve\":{\"fallback\":false}}",
+                 ifaces[i]);
+        cJSON *out = NULL;
+        ASSERT_EQm(ifaces[i], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQm(ifaces[i], "resolve.fallback", jstr(out, "field"));
+        ASSERT_STR_EQm(ifaces[i], "resolve.fallback can be off only on a group with a group resolver", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"x\",\"interface\":\"nwg0\"}", &out));
+    cJSON_Delete(out);
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        char body[128];
+        snprintf(body, sizeof body, "{\"interface\":\"%s\",\"resolve\":{\"fallback\":false}}", ifaces[i]);
+        out = NULL;
+        ASSERT_EQm(ifaces[i], 400, do_request("PUT", "/api/v1/groups/0a1b2c3d", body, &out));
+        ASSERT_STR_EQm(ifaces[i], "resolve.fallback", jstr(out, "field"));
+        ASSERT_STR_EQm(ifaces[i], "resolve.fallback can be off only on a group with a group resolver", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
+    ASSERT_STR_EQ("nwg0", jstr(out, "interface"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+static bool resolve_fallback_is(const cJSON *group, bool want) {
+    const cJSON *f = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(group, "resolve"), "fallback");
+    return want ? cJSON_IsTrue(f) : cJSON_IsFalse(f);
+}
+
+TEST a_routing_group_put_keeps_fallback_off(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"r\",\"interface\":\"nwg0\",\"resolve\":{\"fallback\":false}}", &out));
+    ASSERT(resolve_fallback_is(out, false));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d",
+                              "{\"interface\":\"nwg0\",\"resolve\":{\"server\":\"9.9.9.9\"}}", &out));
+    ASSERT(resolve_fallback_is(out, false));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
+    ASSERT(resolve_fallback_is(out, false));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d",
+                              "{\"interface\":\"nwg0\",\"resolve\":{\"fallback\":true}}", &out));
+    ASSERT(resolve_fallback_is(out, true));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_put_without_resolve_keeps_a_routing_groups_fallback_off(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"r\",\"interface\":\"nwg0\",\"resolve\":{\"fallback\":false}}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"name\":\"renamed\",\"interface\":\"nwg0\"}", &out));
+    ASSERT(resolve_fallback_is(out, false));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"block\"}", &out));
+    ASSERT(resolve_fallback_is(out, true));
     cJSON_Delete(out);
     harness_stop(h);
     PASS();
@@ -2398,7 +2478,7 @@ TEST a_non_string_answer_on_a_single_rule_write_names_the_field(void) {
     PASS();
 }
 
-TEST a_dns_groups_fallback_round_trips_and_resets_off_dns(void) {
+TEST a_dns_groups_fallback_round_trips_and_resets_without_a_resolver(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     cJSON *out = NULL;
@@ -2422,14 +2502,14 @@ TEST a_dns_groups_fallback_round_trips_and_resets_off_dns(void) {
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"dns\",\"resolve\":{\"server\":\"1.1.1.1\",\"fallback\":false}}", &out));
     cJSON_Delete(out);
-    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"nwg0\",\"resolve\":{\"server\":\"1.1.1.1\"}}", &out));
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"nwg0\",\"resolve\":{\"tunnel\":false,\"server\":\"1.1.1.1\"}}", &out));
     res = cJSON_GetObjectItemCaseSensitive(out, "resolve");
-    ASSERTm("moving off dns resets fallback", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(res, "fallback")));
-    ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(res, "tunnel")));
+    ASSERTm("a group without a resolver resets fallback", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(res, "fallback")));
+    ASSERT(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(res, "tunnel")));
     cJSON_Delete(out);
-    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"nwg0\",\"resolve\":{\"fallback\":false}}", &out));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"nwg0\",\"resolve\":{\"tunnel\":false,\"fallback\":false}}", &out));
     ASSERT_STR_EQ("resolve.fallback", jstr(out, "field"));
-    ASSERT_STR_EQ("resolve.fallback can be off only on a dns group", jstr(out, "error"));
+    ASSERT_STR_EQ("resolve.fallback can be off only on a group with a group resolver", jstr(out, "error"));
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
     ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "resolve"), "fallback")));
@@ -3941,7 +4021,10 @@ int main(int argc, char **argv) {
     RUN_TEST(cloudflare_is_refused_on_a_hosts_group);
     RUN_TEST(a_single_rule_write_without_answer_to_a_hosts_group_is_refused);
     RUN_TEST(a_non_string_answer_on_a_single_rule_write_names_the_field);
-    RUN_TEST(a_dns_groups_fallback_round_trips_and_resets_off_dns);
+    RUN_TEST(a_dns_groups_fallback_round_trips_and_resets_without_a_resolver);
+    RUN_TEST(fallback_off_on_a_block_or_hosts_group_is_refused);
+    RUN_TEST(a_routing_group_put_keeps_fallback_off);
+    RUN_TEST(a_put_without_resolve_keeps_a_routing_groups_fallback_off);
     RUN_TEST(a_group_without_the_fallback_key_answers_true);
     RUN_TEST(a_post_with_no_id_names_no_group_in_its_refusal);
     RUN_TEST(a_put_group_keeps_its_route_marked);

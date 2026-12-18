@@ -766,6 +766,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->dns_proxy.max_idle_conns = 10;
     c->dns_proxy.max_concurrent = 100;
     c->dns_proxy.timeout = 5000 * FIRC_DURATION_MS;
+    c->dns_proxy.group_timeout = 1000 * FIRC_DURATION_MS;
     c->dns_proxy.unmatched_ttl = 60 * FIRC_DURATION_SEC;
     c->netfilter.disable_ipv4 = false;
     c->netfilter.disable_ipv6 = false;
@@ -936,6 +937,17 @@ bool firc_group_no_kernel(const firc_group_t *g)
     return firc_group_is_dns(g) || firc_group_is_hosts(g);
 }
 
+bool firc_group_has_resolver(const firc_group_t *g)
+{
+    if (firc_group_is_dns(g)) { return true; }
+    return g->resolve.tunnel && !firc_group_is_block(g) && !firc_group_is_hosts(g) && !firc_group_is_blackhole(g);
+}
+
+bool firc_group_no_fallback(const firc_group_t *g)
+{
+    return !g->resolve.fallback && firc_group_has_resolver(g);
+}
+
 bool firc_group_without_pool(const firc_group_t *g)
 {
     return firc_group_no_kernel(g) || firc_group_is_block(g);
@@ -992,9 +1004,10 @@ const char *firc_group_hosts_check(const firc_group_t *g, const char **field, si
 const char *firc_group_dns_check(const firc_group_t *g, const char **field)
 {
     *field = "resolve.fallback";
-    if (!firc_group_is_dns(g)) {
-        return g->resolve.fallback ? NULL : "resolve.fallback can be off only on a dns group";
+    if (!g->resolve.fallback && !firc_group_has_resolver(g)) {
+        return "resolve.fallback can be off only on a group with a group resolver";
     }
+    if (!firc_group_is_dns(g)) { return NULL; }
     *field = "resolve.server";
     if (g->resolve.server == NULL || g->resolve.server[0] == '\0') { return "a dns group needs resolve.server"; }
     *field = "cloudflare";

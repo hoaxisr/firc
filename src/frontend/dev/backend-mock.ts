@@ -4,8 +4,10 @@ import { serveStatic } from "hono/deno";
 import { logger } from "hono/logger";
 import { streamSSE } from "hono/streaming";
 
+import { settingsTimeoutRefusal } from "../src/modules/settings/dns-proxy.ts";
 import type { Interfaces } from "../src/types.ts";
 import { isSinkAnswer } from "../src/utils/device-validators.ts";
+import { fallbackRefusal, groupHasResolver, keptFallback } from "./group-resolve.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
 
 const API_BASE = "/api/v1";
@@ -76,13 +78,8 @@ function serverEntries(server: string): string[] {
 function resolveRefusal(group: any): { error: string; field: string; group: string } | null {
   const value: string = group?.resolve?.server ?? "";
   const isDns = group?.interface === "dns";
-  if (group?.resolve?.fallback === false && !isDns) {
-    return {
-      error: "resolve.fallback can be off only on a dns group",
-      field: "resolve.fallback",
-      group: group.id,
-    };
-  }
+  const fallback = fallbackRefusal(group);
+  if (fallback) return fallback;
   if (!value) {
     return isDns
       ? { error: "a dns group needs resolve.server", field: "resolve.server", group: group.id }
@@ -361,7 +358,7 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
     ...group,
     resolve: isDns
       ? { server: baseResolve.server, fallback: baseResolve.fallback !== false }
-      : { ...baseResolve, fallback: true },
+      : { ...baseResolve, fallback: !groupHasResolver(group) || baseResolve.fallback !== false },
     cloudflare: !["block", "dns", "hosts"].includes(group.interface) && group.cloudflare === true,
     ...(group.interface === "block" ? { block: block ?? "null" } : {}),
   };
@@ -1011,9 +1008,11 @@ app.put(`${API_BASE}/groups`, async (c) => {
     if (rest.check === undefined && existing?.check) merged.check = existing.check;
     else if (!rest.check) delete merged.check;
     if (rest.interface !== "block") delete merged.block;
-    if (rest.interface !== "dns" && merged.resolve) delete merged.resolve.fallback;
-    else if (rest.block === undefined) merged.block = existing?.block ?? "null";
-    else if (rest.block === null) merged.block = "null";
+    if (merged.resolve) merged.resolve = keptFallback(merged, existing);
+    if (rest.interface === "dns" || !merged.resolve) {
+      if (rest.block === undefined) merged.block = existing?.block ?? "null";
+      else if (rest.block === null) merged.block = "null";
+    }
     merged.lists = applied.lists ?? [];
     toSync.push(...applied.toSync.map((list: any) => [list, rest.interface === "hosts"]));
     return merged;
@@ -2037,6 +2036,7 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.dnsProxy.disableDropAAAA": false,
   "app.dnsProxy.unmatchedTtl": 60,
   "app.dnsProxy.timeout": 5000,
+  "app.dnsProxy.groupTimeout": 1000,
   "app.dnsProxy.maxConcurrent": 100,
   "app.dnsProxy.maxIdleConns": 10,
   "app.dnsProxy.host.address": "[::]",
@@ -2081,6 +2081,7 @@ const SETTINGS_LIVE = new Set([
   "app.dnsProxy.upstream.port",
   "app.dnsProxy.disableDropAAAA",
   "app.dnsProxy.unmatchedTtl",
+  "app.dnsProxy.groupTimeout",
   "app.dnsProxy.disableStats",
   "app.dnsProxy.dropHttps",
   "app.update.check",
@@ -2159,6 +2160,8 @@ app.put(`${API_BASE}/system/settings`, async (c) => {
     const refused = settingRefusal(key, value);
     if (refused) return c.json({ error: refused, field: key }, 400);
   }
+  const crossed = settingsTimeoutRefusal(SAVED, changes);
+  if (crossed) return c.json(crossed, 400);
   const applied: string[] = [];
   for (const [key, value] of Object.entries(changes)) {
     if (sameSetting(SAVED[key], value)) continue;

@@ -105,7 +105,7 @@ static firc_err_t append_group(firc_ruleset_snapshot_t *snap, const firc_group_t
     if (err == FIRC_OK) { b.gs->block = firc_group_is_block(g) ? (int8_t)g->block : -1; }
     if (err == FIRC_OK) { b.gs->cloudflare = g->cloudflare; }
     if (err == FIRC_OK) { b.gs->dns_only = firc_group_is_dns(g); }
-    if (err == FIRC_OK) { b.gs->no_fallback = b.gs->dns_only && !g->resolve.fallback; }
+    if (err == FIRC_OK) { b.gs->no_fallback = firc_group_no_fallback(g); }
     answers_mode_t mode = answers_mode(g);
     if (err == FIRC_OK) { b.gs->hosts_group = mode == ANSWERS_HOSTS; }
     for (size_t j = 0; err == FIRC_OK && j < g->n_rules; j++) {

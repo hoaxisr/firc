@@ -184,13 +184,19 @@ definitions:
           interfaces of a list and, through each node, the nodes of a
           tunnel, which restart when it changes. app.check.serviceInterval
           (live, seconds, 300 to 86400, 300 by default) is how often a
-          group's check URL is asked.
+          group's check URL is asked. app.dnsProxy.groupTimeout (live,
+          milliseconds, 300 to 5000, 1000 by default) is the most a group's
+          DNS is waited for; a save that carries app.dnsProxy.timeout or
+          app.dnsProxy.groupTimeout is a 400 with field app.dnsProxy.timeout
+          when app.dnsProxy.timeout (0 counts as 5000) is below groupTimeout
+          + 250.
         example:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53
           app.dnsProxy.disableStats: false
           app.dnsProxy.dropHttps: false
           app.dnsProxy.timeout: 5000
+          app.dnsProxy.groupTimeout: 1000
           app.check.url: http://cp.cloudflare.com/generate_204
           app.check.wanUrl: ""
           app.check.interval: 30
@@ -620,8 +626,8 @@ definitions:
           failures in a row and the common upstream was asked; cache -- the
           group's DNS answered this name earlier and that answer was still
           valid; local -- firc answered itself: the name's owner is a block group
-          (decision=blocked) or a hosts group (decision=hosts), the name is an HTTPS query cut by app.dnsProxy.dropHttps (decision=https-cut), or a dns group
-          without fallback got no answer and firc answered SERVFAIL.
+          (decision=blocked) or a hosts group (decision=hosts), the name is an HTTPS query cut by app.dnsProxy.dropHttps (decision=https-cut), or a group
+          without fallback got no answer, or its DNS could not be asked, and firc answered SERVFAIL.
         enum:
         - upstream
         - group
@@ -1182,11 +1188,14 @@ definitions:
       fallback:
         default: true
         description: >-
-          Only a dns group may set it false: the common upstream then never
-          answers in the group's place. Absent keeps the group's own value on a
-          PUT; true on any other group; false on a group that is not dns is a
-          400 with field resolve.fallback. A PUT that moves a group off dns
-          without the key resets it to true.
+          False: the common upstream never answers in the group's place, and
+          a failure of the group's DNS is answered SERVFAIL. Only a group with
+          a group resolver may set it false: a dns group, or a routing group
+          with resolve.tunnel true; false on a block, hosts or blackhole
+          group, or with resolve.tunnel false, is a 400 with field
+          resolve.fallback. Absent keeps the group's own value on a PUT; a
+          PUT that leaves the group without a group resolver resets it to
+          true.
         example: true
         type: boolean
       server:
@@ -1225,7 +1234,7 @@ definitions:
           with source "group", "firmware" or "desync-default" does not mean the group has no
           DNS: it means none is usable right now (the group is off or not yet
           in the kernel, or the group has only an IPv6 address and no IPv6
-          route). Its names then go to the common upstream; on a dns group
+          route). Its names then go to the common upstream; on a group
           without fallback they are answered SERVFAIL instead.
         items:
           type: string
@@ -1252,7 +1261,7 @@ definitions:
       when source is "off" or servers is empty.
     properties:
       fallbacks:
-        description: 'Queries in the window that went to the common upstream instead of the group''s DNS. On a dns group without fallback nothing goes to the common upstream: it counts the exchanges that failed (no answer in time, transport failure, no usable server) and were answered SERVFAIL'
+        description: 'Queries in the window that went to the common upstream instead of the group''s DNS. On a group without fallback nothing goes to the common upstream: it counts the exchanges that failed (no answer in time, transport failure, no usable server) and were answered SERVFAIL'
         example: 4
         type: integer
       last:
@@ -1264,7 +1273,7 @@ definitions:
         example: fallback_timeout
         type: string
       resting:
-        description: 'The group''s DNS has not answered since its last rest began; its names go to the common upstream, one query probes it every 30 s'
+        description: 'The group''s DNS has not answered since its last rest began; its names go to the common upstream, one query probes it every 30 s. Always false on a group without fallback: it never rests'
         example: false
         type: boolean
       since:

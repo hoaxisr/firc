@@ -418,6 +418,7 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
             }
             c->dns_proxy.timeout = t;
         }
+        GET_OR_FAIL(get_duration(map_get(doc, dp, "groupTimeout"), &c->dns_proxy.group_timeout, &err));
     }
 
     node_t *nf = map_get(doc, app, "netfilter");

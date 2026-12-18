@@ -32,6 +32,23 @@ export function resolveOf(mode: DnsMode, server: string): GroupResolve {
   return { tunnel: true, server: "" };
 }
 
+export function hasGroupResolver(group: {
+  interface: string | string[];
+  resolve?: object;
+}): boolean {
+  if (group.interface === DNS) return true;
+  return (
+    !ifaceList(group).some(answersItself) &&
+    (group.resolve as Partial<GroupResolve> | undefined)?.tunnel !== false
+  );
+}
+
+export function noFallback(
+  group: { interface: string | string[]; resolve?: GroupResolve } | undefined,
+): boolean {
+  return group !== undefined && hasGroupResolver(group) && group.resolve?.fallback === false;
+}
+
 export function sharedResolve(
   groups: readonly { interface: string | string[]; resolve: GroupResolve }[],
 ): GroupResolve | null {
@@ -112,7 +129,8 @@ export function submittedResolve(
 ): GroupResolve {
   if (iface === DNS) return { tunnel: true, server: server.trim(), fallback: fallbackOn };
   if (answersItself(iface)) return original ?? DEFAULT_RESOLVE();
-  return resolveOf(mode, server);
+  const resolve = resolveOf(mode, server);
+  return resolve.tunnel ? { ...resolve, fallback: fallbackOn } : resolve;
 }
 
 const BLOCK_CODE: Record<BlockAnswer, string> = {
@@ -157,7 +175,8 @@ export function resolverTag(
   }
   if (!r) return null;
   if (r.source === "off") return t("DNS: not through the tunnel");
-  if (r.servers.length === 0) return t("DNS: common upstream");
+  if (r.servers.length === 0)
+    return noFallback(group) ? t("DNS: no resolver — SERVFAIL") : t("DNS: common upstream");
   return `${t("DNS")} ${r.servers.join(", ")}`;
 }
 
@@ -172,13 +191,9 @@ export function healthTag(
   const h = r.health;
   const open = t("Click to open the group's journal.");
   if (h.resting) {
-    const since = withoutFallback
-      ? t(
-          "Since {time} the group's DNS is not answering, the group's names get SERVFAIL. firc checks it every 30 s.",
-        )
-      : t(
-          "Since {time} the group's DNS is not answering, the common upstream answers. firc checks it every 30 s.",
-        );
+    const since = t(
+      "Since {time} the group's DNS is not answering, the common upstream answers. firc checks it every 30 s.",
+    );
     return {
       kind: "red",
       text: t("The group's DNS is not answering"),
@@ -212,11 +227,16 @@ export function desyncHintText(mode: DnsMode, t: (s: string) => string): string 
 export function autoEffectiveLine(
   params: Parameters<typeof autoEffectiveServers>[0],
   t: (s: string) => string,
+  fallbackOn = true,
 ): string {
   const servers = autoEffectiveServers(params);
   if (servers.length > 0) return servers.join(", ");
   const idle =
     params.desync || (params.isEditingSavedAuto && params.resolver?.source === "desync-default");
+  if (!fallbackOn)
+    return idle
+      ? t("the DoH default is not in use right now — SERVFAIL")
+      : t("the firmware has no DNS for this interface — SERVFAIL");
   return idle
     ? t("the DoH default is not in use right now — common upstream")
     : t("the firmware has no DNS for this interface — common upstream");

@@ -26,6 +26,7 @@ static const char EVERY_FIELD[] =
     "    maxIdleConns: 3\n"
     "    maxConcurrent: 7\n"
     "    timeout: 2500ms\n"
+    "    groupTimeout: 1500ms\n"
     "  netfilter:\n"
     "    iptables: {chainPrefix: XX_}\n"
     "    disableIPv4: true\n"
@@ -502,6 +503,7 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.dnsProxy.dropHttps", FIRC_APPLY_PROXY_FLAGS},
         {"app.dnsProxy.disableStats", FIRC_APPLY_DNS_STATS},
         {"app.dnsProxy.unmatchedTtl", FIRC_APPLY_UNMATCHED_TTL},
+        {"app.dnsProxy.groupTimeout", FIRC_APPLY_GROUP_TIMEOUT},
         {"app.update.check", FIRC_APPLY_NONE},
         {"app.check.url", FIRC_APPLY_CHECK},
         {"app.check.wanUrl", FIRC_APPLY_CHECK},
@@ -611,6 +613,40 @@ TEST drop_https_round_trips_through_yaml(void) {
     PASS();
 }
 
+TEST group_timeout_defaults_to_1000_ms(void) {
+    firc_app_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_app_config_init_defaults(&c));
+    ASSERT_EQ(1000 * FIRC_DURATION_MS, c.dns_proxy.group_timeout);
+    const firc_setting_t *s = firc_setting_find("app.dnsProxy.groupTimeout");
+    ASSERT(s != NULL);
+    ASSERT_EQ(FIRC_SK_MS, s->kind);
+    ASSERT_EQ(FIRC_SETTING_LIVE, s->cls);
+    firc_app_config_clear(&c);
+    PASS();
+}
+
+TEST group_timeout_refuses_299_and_5001_ms(void) {
+    firc_app_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_app_config_init_defaults(&c));
+    const char *field = NULL, *why = NULL;
+    static const int64_t bad[] = {299, 5001};
+    for (size_t i = 0; i < 2; i++) {
+        c.dns_proxy.group_timeout = bad[i] * FIRC_DURATION_MS;
+        field = NULL;
+        why = NULL;
+        ASSERT_EQ(FIRC_ERR_INVAL, firc_app_config_check(&c, &field, &why));
+        ASSERT_STR_EQ("app.dnsProxy.groupTimeout", field);
+        ASSERT_STR_EQ("300 to 5000 ms", why);
+    }
+    static const int64_t good[] = {300, 5000};
+    for (size_t i = 0; i < 2; i++) {
+        c.dns_proxy.group_timeout = good[i] * FIRC_DURATION_MS;
+        ASSERT_EQ(FIRC_OK, firc_app_config_check(&c, &field, &why));
+    }
+    firc_app_config_clear(&c);
+    PASS();
+}
+
 typedef struct {
     const char *path;
     size_t off;
@@ -626,6 +662,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.dnsProxy.disableStats", dns_proxy.disable_stats),
     FIELD("app.dnsProxy.unmatchedTtl", dns_proxy.unmatched_ttl),
     FIELD("app.dnsProxy.timeout", dns_proxy.timeout),
+    FIELD("app.dnsProxy.groupTimeout", dns_proxy.group_timeout),
     FIELD("app.dnsProxy.maxConcurrent", dns_proxy.max_concurrent),
     FIELD("app.dnsProxy.maxIdleConns", dns_proxy.max_idle_conns),
     FIELD("app.dnsProxy.host.port", dns_proxy.host.port),
@@ -713,5 +750,7 @@ int main(int argc, char **argv) {
     RUN_TEST(each_row_has_the_specs_class_and_apply);
     RUN_TEST(the_update_check_is_live_off_by_default_and_applies_nothing);
     RUN_TEST(every_numeric_setting_copies_exactly_the_bytes_of_its_field);
+    RUN_TEST(group_timeout_defaults_to_1000_ms);
+    RUN_TEST(group_timeout_refuses_299_and_5001_ms);
     GREATEST_MAIN_END();
 }

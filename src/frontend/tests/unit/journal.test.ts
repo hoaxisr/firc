@@ -621,22 +621,13 @@ describe("a dns only group's journal", () => {
       "A → Comss · dns only, SERVFAIL · answered by firc",
     );
   });
-  it("puts the no-fallback closing line and the resolver opening line in Russian", () => {
+  it("puts the resolver opening line in Russian", () => {
     const names = new Map([["e61a8095", "Comss"]]);
-    const closed = log({
-      level: "warn",
-      message:
-        'group resolver: group "Comss" (e61a8095): 3 consecutive failures, the group\'s names are answered SERVFAIL until one query every 30 s finds its resolver answering',
-    });
     const opened = log({
       level: "info",
       message:
         'group resolver: group "Comss" (e61a8095): answering again; the group\'s names go to its resolver',
     });
-    assert.strictEqual(
-      describeLog(closed, tr, names),
-      "Comss · DNS группы не отвечает (сбоев подряд: 3), имена группы получают SERVFAIL. firc проверяет его раз в 30 с.",
-    );
     assert.strictEqual(
       describeLog(opened, tr, names),
       "Comss · DNS группы снова отвечает, имена группы снова идут через него",

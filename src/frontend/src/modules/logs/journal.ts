@@ -284,15 +284,6 @@ const RESOLVER_LINES: [RegExp, (t: (s: string) => string) => string][] = [
       ),
   ],
   [
-    new RegExp(
-      String.raw`${RESOLVER_GROUP}(?<n>\d+) consecutive failures, the group's names are answered SERVFAIL until one query every (?<s>\d+) s finds its resolver answering$`,
-    ),
-    (t) =>
-      t(
-        "the group's DNS is not answering (failures in a row: {n}), the group's names get SERVFAIL. firc checks it every {s} s.",
-      ),
-  ],
-  [
     new RegExp(String.raw`${RESOLVER_GROUP}the probe failed; resting another (?<s>\d+) s$`),
     (t) => t("the group's DNS failed the check, it rests another {s} s"),
   ],

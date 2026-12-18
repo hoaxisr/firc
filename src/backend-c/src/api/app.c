@@ -2984,6 +2984,12 @@ static void host_resolve_start(route_ask_t *a) {
     }
     firc_dnsproxy_route_t rt;
     bool own = app->router != NULL && firc_resolve_router_group_route(app->router, a->id, &rt);
+    if (own && rt.servfail) {
+        FIRC_INFO("group \"%s\": %s not resolved: the group's resolver is unavailable and fallback is off",
+                  rt.group_name, a->host);
+        route_ask_finish(a, 0);
+        return;
+    }
     a->pending = 1;
     host_lookup(a, own ? &rt : NULL, FIRC_DNS_TYPE_A);
     if (app->router != NULL && firc_resolve_router_carries_v6(app->router, a->id)) {
@@ -3661,6 +3667,9 @@ static firc_err_t apply_live(firc_app_t *app, bool applied[FIRC_SETTINGS_COUNT])
             FIRC_WARN("settings: %s not applied: out of memory", s->path);
             if (first == FIRC_OK) { first = FIRC_ERR_NOMEM; }
             continue;
+        }
+        if (s->apply == FIRC_APPLY_GROUP_TIMEOUT && app->proxy != NULL) {
+            firc_dnsproxy_set_group_timeout(app->proxy, (uint32_t)(run->dns_proxy.group_timeout / FIRC_DURATION_MS));
         }
         if (s->apply == FIRC_APPLY_UNMATCHED_TTL && app->pipeline != NULL) {
             firc_dns_pipeline_set_unmatched_ttl(

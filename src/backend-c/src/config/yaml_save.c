@@ -399,6 +399,8 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_u64(ctx, a->dns_proxy.max_concurrent);
     emit_plain(ctx, "timeout");
     emit_duration(ctx, a->dns_proxy.timeout);
+    emit_plain(ctx, "groupTimeout");
+    emit_duration(ctx, a->dns_proxy.group_timeout);
     map_end(ctx);
 
     emit_plain(ctx, "netfilter");

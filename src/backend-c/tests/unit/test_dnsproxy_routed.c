@@ -201,6 +201,8 @@ static void ra_publish(rafx_t *fx) {
     if (firc_resolve_table_build(in, 2, NULL, &t) == FIRC_OK) { firc_resolve_router_publish(fx->router, &t); }
 }
 
+static bool g_ra_fallback_off;
+
 static bool rafx_up_with(rafx_t *fx, bool publish, size_t max_names, bool cache) {
     memset(fx, 0, sizeof(*fx));
     if (firc_config_init_defaults(&fx->cfg) != FIRC_OK) { return false; }
@@ -209,6 +211,8 @@ static bool rafx_up_with(rafx_t *fx, bool publish, size_t max_names, bool cache)
     firc_strset(&r->iface, "nwg0");
     r->enable = true;
     r->cloudflare = true;
+    r->resolve.fallback = !g_ra_fallback_off;
+    g_ra_fallback_off = false;
     r->id.b[3] = 7;
     hosts_rule(r, "pin.example.com", "10.8.0.5");
     hosts_rule(r, "pin.example.com", "2001:db8:8::5");
@@ -271,6 +275,7 @@ static bool rafx_up(rafx_t *fx, bool publish) {
 }
 
 static void rafx_down(rafx_t *fx) {
+    g_ra_fallback_off = false;
     live_stop(&fx->lv);
     nsrv_stop(&fx->grp);
     nsrv_stop(&fx->common);
@@ -1129,6 +1134,38 @@ TEST the_resolver_passed_is_local_or_the_lookups(void) {
     PASS();
 }
 
+TEST a_no_fallback_cname_answer_with_an_unusable_route_is_servfail(void) {
+    rafx_t fx;
+    g_ra_fallback_off = true;
+    ASSERT(rafx_up(&fx, false));
+    for (int tcp = 0; tcp < 2; tcp++) {
+        firc_dns_msg_t *m = ra_ask(&fx, (uint16_t)(0x7b01 + tcp), "alias.example.com", FIRC_DNS_TYPE_A, tcp != 0);
+        ASSERT(m != NULL);
+        ASSERT_EQ(2u, m->flags & 0x000fu);
+        ASSERT_EQ_FMT((size_t)0, m->n_answers, "%zu");
+        firc_dns_msg_free(m);
+    }
+    firc_dns_msg_t *m = ra_ask(&fx, 0x7b03, "pin.example.com", FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(0u, m->flags & 0x000fu);
+    ASSERT(ra_behind(&fx, ra_only(m, FIRC_DNS_TYPE_A), 7, "10.8.0.5"));
+    firc_dns_msg_free(m);
+    ASSERT_EQ(0, ra_resolvers_asked(&fx));
+    rafx_down(&fx);
+
+    g_ra_fallback_off = true;
+    ASSERT(rafx_up(&fx, true));
+    atomic_store(&fx.grp.rcode, 2);
+    m = ra_ask(&fx, 0x7b04, "alias.example.com", FIRC_DNS_TYPE_A, false);
+    ASSERT(m != NULL);
+    ASSERT_EQ(2u, m->flags & 0x000fu);
+    firc_dns_msg_free(m);
+    ASSERT_EQ(1, atomic_load(&fx.grp.received));
+    ASSERT_EQ(0, atomic_load(&fx.common.received));
+    rafx_down(&fx);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1159,5 +1196,6 @@ int main(int argc, char **argv)
     RUN_TEST(a_routed_target_nxdomain_keeps_its_rcode_and_chain);
     RUN_TEST(a_long_routed_chain_over_udp_is_truncated);
     RUN_TEST(the_resolver_passed_is_local_or_the_lookups);
+    RUN_TEST(a_no_fallback_cname_answer_with_an_unusable_route_is_servfail);
     GREATEST_MAIN_END();
 }

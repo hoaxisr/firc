@@ -624,12 +624,15 @@ export class GroupsStore {
 
   setSelectedResolve(r: GroupResolve) {
     this.#editSelected((group) => {
-      if (ifaceList(group).some(answersItself) || resolveEqual(group.resolve, r)) return;
+      if (ifaceList(group).some(answersItself)) return;
       if (group.interface === DNS) {
         if (r.server !== "") group.resolve = { ...group.resolve, server: r.server };
         return;
       }
-      group.resolve = { tunnel: r.tunnel, server: r.server };
+      const keepOff = r.tunnel && group.resolve?.fallback === false;
+      const next: GroupResolve = { tunnel: r.tunnel, server: r.server };
+      if (keepOff) next.fallback = false;
+      if (!resolveEqual(group.resolve, next)) group.resolve = next;
     });
   }
 

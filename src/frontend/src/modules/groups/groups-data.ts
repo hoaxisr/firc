@@ -10,6 +10,7 @@ import {
 import { randomId } from "../../utils/random-id";
 import { cleanComment } from "../../utils/rule-comment";
 import { sortRules, type SortDirection } from "../../utils/rule-sorter";
+import { hasGroupResolver } from "./resolve-choice";
 
 export type YieldToMain = () => Promise<void>;
 
@@ -192,7 +193,7 @@ export function withoutStaleBlock<T extends { interface: string | string[]; bloc
 export function withoutStaleFallback<T extends { interface: string | string[]; resolve?: object }>(
   group: T,
 ): T {
-  if (group.interface === DNS || group.resolve === undefined) return group;
+  if (group.resolve === undefined || hasGroupResolver(group)) return group;
   const { fallback: _fallback, ...resolve } = group.resolve as { fallback?: unknown };
   return { ...group, resolve };
 }

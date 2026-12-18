@@ -71,7 +71,7 @@ test.describe("A group's DNS", () => {
     const saved = await setup(page);
     await createGroup(page, async () => {});
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "" });
+    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "", fallback: true });
 
     await createGroup(page, (p) => chooseDns(p, "Not through the tunnel"));
     await expect.poll(() => saved.length).toBe(2);
@@ -82,7 +82,11 @@ test.describe("A group's DNS", () => {
       await p.getByRole("dialog").locator("#gd-dns-server").fill("9.9.9.9:5353");
     });
     await expect.poll(() => saved.length).toBe(3);
-    expect(saved[2].groups[2].resolve).toEqual({ tunnel: true, server: "9.9.9.9:5353" });
+    expect(saved[2].groups[2].resolve).toEqual({
+      tunnel: true,
+      server: "9.9.9.9:5353",
+      fallback: true,
+    });
     expect("resolver" in saved[2].groups[0]).toBe(false);
   });
 
@@ -141,6 +145,7 @@ test.describe("A group's DNS", () => {
     expect(saved[0].groups[0].resolve).toEqual({
       tunnel: true,
       server: "tls://1.1.1.1:853#one.one.one.one, 1.1.1.1",
+      fallback: true,
     });
   });
 
@@ -250,7 +255,11 @@ test.describe("A group's DNS", () => {
 
     await page.locator("#save-changes").click();
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0].groups[0].resolve).toEqual({ tunnel: true, server: "1.1.1.1,9.9.9.9" });
+    expect(saved[0].groups[0].resolve).toEqual({
+      tunnel: true,
+      server: "1.1.1.1,9.9.9.9",
+      fallback: true,
+    });
     await expect(tag).toHaveText("DNS 1.1.1.1, 9.9.9.9");
     await expect(tag).not.toHaveClass(/unsaved/);
   });

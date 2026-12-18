@@ -97,6 +97,8 @@ bool firc_group_is_hosts(const firc_group_t *g);
 bool firc_group_is_blackhole(const firc_group_t *g);
 bool firc_rule_answer_is_sink(const char *answer);
 bool firc_group_no_kernel(const firc_group_t *g);
+bool firc_group_has_resolver(const firc_group_t *g);
+bool firc_group_no_fallback(const firc_group_t *g);
 bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
 const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx);
@@ -238,6 +240,7 @@ typedef struct firc_app_config {
         uint64_t max_idle_conns;
         uint64_t max_concurrent;
         firc_duration_t timeout;
+        firc_duration_t group_timeout;
         /* ceiling on a REAL answer's TTL for an unmatched/not-covered name; 0 = off */
         firc_duration_t unmatched_ttl;
     } dns_proxy;

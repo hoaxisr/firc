@@ -1579,6 +1579,7 @@ int main(int argc, char **argv)
         .upstream_addr = cfg.app.dns_proxy.upstream.address,
         .upstream_port = cfg.app.dns_proxy.upstream.port,
         .timeout_ms = (uint32_t)(cfg.app.dns_proxy.timeout / FIRC_DURATION_MS),
+        .group_timeout_ms = (uint32_t)(cfg.app.dns_proxy.group_timeout / FIRC_DURATION_MS),
         .max_concurrent = (uint32_t)cfg.app.dns_proxy.max_concurrent,
         .max_idle_conns = (uint32_t)cfg.app.dns_proxy.max_idle_conns,
         .disable_drop_aaaa = cfg.app.dns_proxy.disable_drop_aaaa,

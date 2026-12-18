@@ -7,6 +7,8 @@ import {
   DNS_POLL_MS,
   dnsPollMs,
   dnsWarning,
+  groupTimeoutRefusal,
+  settingsTimeoutRefusal,
   warningShown,
   type DnsProxyState,
 } from "../../src/modules/settings/dns-proxy.ts";
@@ -81,5 +83,40 @@ describe("the DNS proxy warning", () => {
       dnsWarning(down(), tr).taken,
       "Порт 3553/udp занят программой socat (pid 812).",
     );
+  });
+});
+
+describe("the group DNS timeout", () => {
+  it("group timeout outside 300..5000 is refused", () => {
+    assert.strictEqual(groupTimeoutRefusal(5000, 299)?.field, "app.dnsProxy.groupTimeout");
+    assert.strictEqual(groupTimeoutRefusal(5000, 5001)?.field, "app.dnsProxy.groupTimeout");
+    assert.strictEqual(groupTimeoutRefusal(5000, 300), null);
+    assert.strictEqual(groupTimeoutRefusal(5000, 4750), null);
+  });
+  it("a query timeout under the group timeout plus 250 is refused on the timeout", () => {
+    const refusal = groupTimeoutRefusal(1249, 1000);
+    assert.strictEqual(refusal?.field, "app.dnsProxy.timeout");
+    assert.strictEqual(
+      refusal?.error,
+      "app.dnsProxy.timeout must be at least app.dnsProxy.groupTimeout + 250 ms (0 counts as 5000 ms)",
+    );
+    assert.strictEqual(groupTimeoutRefusal(1250, 1000), null);
+  });
+  it("an old short timeout refuses only a save that carries a timeout", () => {
+    const saved = { "app.dnsProxy.timeout": 1000, "app.dnsProxy.groupTimeout": 1000 };
+    assert.strictEqual(settingsTimeoutRefusal(saved, { "app.dnsProxy.dropHttps": true }), null);
+    assert.strictEqual(
+      settingsTimeoutRefusal(saved, { "app.dnsProxy.groupTimeout": 1000 })?.field,
+      "app.dnsProxy.timeout",
+    );
+    assert.strictEqual(
+      settingsTimeoutRefusal(saved, { "app.dnsProxy.timeout": 1200 })?.field,
+      "app.dnsProxy.timeout",
+    );
+    assert.strictEqual(settingsTimeoutRefusal(saved, { "app.dnsProxy.timeout": 1250 }), null);
+  });
+  it("a query timeout of 0 counts as 5000", () => {
+    assert.strictEqual(groupTimeoutRefusal(0, 4750), null);
+    assert.strictEqual(groupTimeoutRefusal(0, 4751)?.field, "app.dnsProxy.timeout");
   });
 });

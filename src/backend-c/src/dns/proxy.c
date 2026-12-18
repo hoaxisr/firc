@@ -439,8 +439,11 @@ static uint32_t leg_timeout_ms(const exchange_t *ex)
     if (!ex->tunnel) {
         return (uint32_t)(left > FIRC_DNSPROXY_FALLBACK_FLOOR_MS ? left : FIRC_DNSPROXY_FALLBACK_FLOOR_MS);
     }
-    uint64_t t = left > (uint64_t)FIRC_DNSPROXY_FALLBACK_FLOOR_MS * 2u ? left - FIRC_DNSPROXY_FALLBACK_FLOOR_MS : left / 2u;
-    if (t > FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS) { t = FIRC_DNSPROXY_TUNNEL_TIMEOUT_MS; }
+    uint64_t t = left;
+    if (!ex->route.no_fallback) {
+        t = left > (uint64_t)FIRC_DNSPROXY_FALLBACK_FLOOR_MS * 2u ? left - FIRC_DNSPROXY_FALLBACK_FLOOR_MS : left / 2u;
+    }
+    if (t > ex->p->cfg.group_timeout_ms) { t = ex->p->cfg.group_timeout_ms; }
     return (uint32_t)(t > 0 ? t : 1);
 }
 
@@ -539,16 +542,13 @@ static void health_failure(firc_dnsproxy_t *p, exchange_t *ex)
     if (h == NULL || h->gen != ex->route.gen) { return; }
     h->preferred = (ex->server + 1) % ex->route.n_servers;
     h->fails++;
+    if (ex->route.no_fallback) { return; }
     if (probe || h->fails >= p->health_fails) {
         /* By hand: firc_id_format is not linked into firc-dnstool. */
         const uint8_t *g = ex->route.group_id.b;
         if (probe) {
             FIRC_DEBUG("group resolver: group \"%s\" (%02x%02x%02x%02x): the probe failed; resting another %u s",
                        ex->route.group_name, g[0], g[1], g[2], g[3], (unsigned)(p->health_rest_ms / 1000u));
-        } else if (h->rest_until_ms == 0 && ex->route.no_fallback) {
-            FIRC_WARN("group resolver: group \"%s\" (%02x%02x%02x%02x): %u consecutive failures, the group's names "
-                      "are answered SERVFAIL until one query every %u s finds its resolver answering",
-                      ex->route.group_name, g[0], g[1], g[2], g[3], h->fails, (unsigned)(p->health_rest_ms / 1000u));
         } else if (h->rest_until_ms == 0) {
             FIRC_WARN("group resolver: group \"%s\" (%02x%02x%02x%02x): %u consecutive failures, the group's names "
                       "go to the common upstream until one query every %u s finds it answering",
@@ -2711,6 +2711,7 @@ firc_err_t firc_dnsproxy_create(const firc_dnsproxy_config_t *cfg, firc_loop_t *
         return FIRC_ERR_NOMEM;
     }
     p->cfg = *cfg;
+    firc_dnsproxy_set_group_timeout(p, cfg->group_timeout_ms);
     p->ops = firc_dnsproxy_sock_ops_real;
     p->health_fails = FIRC_RESOLVE_HEALTH_FAILS;
     p->health_rest_ms = FIRC_RESOLVE_HEALTH_SKIP_MS;
@@ -2918,6 +2919,16 @@ void firc_dnsproxy_set_drop_https(firc_dnsproxy_t *p, bool on)
 bool firc_dnsproxy_drop_https(const firc_dnsproxy_t *p)
 {
     return p->cfg.drop_https;
+}
+
+void firc_dnsproxy_set_group_timeout(firc_dnsproxy_t *p, uint32_t ms)
+{
+    p->cfg.group_timeout_ms = ms ? ms : FIRC_DNSPROXY_GROUP_TIMEOUT_MS;
+}
+
+uint32_t firc_dnsproxy_group_timeout_ms(const firc_dnsproxy_t *p)
+{
+    return p->cfg.group_timeout_ms;
 }
 
 void firc_dnsproxy_set_pool(firc_dnsproxy_t *p, const firc_fakeip_t *pool, uint32_t ttl)

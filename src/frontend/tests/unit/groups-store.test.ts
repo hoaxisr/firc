@@ -121,14 +121,22 @@ describe("Groups data API", () => {
     assert.strictEqual(moved.block, "refused");
   });
 
-  it("sends resolve.fallback only for a group on dns", () => {
+  it("sends resolve.fallback only for a group with a group resolver", () => {
     const resolve = { tunnel: true, server: "9.9.9.9", fallback: false };
-    const only = { ...makeGroup("g1", []), interface: "dns", resolve };
-    const moved = { ...makeGroup("g2", []), interface: "nwg0", resolve };
-    const payload = toConfigPayload([only, moved]);
+    const dns = { ...makeGroup("g1", []), interface: "dns", resolve };
+    const routed = { ...makeGroup("g2", []), interface: "nwg0", resolve };
+    const hosts = { ...makeGroup("g3", []), interface: "hosts", resolve };
+    const direct = {
+      ...makeGroup("g4", []),
+      interface: "nwg0",
+      resolve: { ...resolve, tunnel: false },
+    };
+    const payload = toConfigPayload([dns, routed, hosts, direct]);
     assert.deepStrictEqual(payload.groups[0].resolve, resolve);
-    assert.deepStrictEqual(payload.groups[1].resolve, { tunnel: true, server: "9.9.9.9" });
-    assert.strictEqual(moved.resolve.fallback, false);
+    assert.deepStrictEqual(payload.groups[1].resolve, resolve);
+    assert.deepStrictEqual(payload.groups[2].resolve, { tunnel: true, server: "9.9.9.9" });
+    assert.deepStrictEqual(payload.groups[3].resolve, { tunnel: false, server: "9.9.9.9" });
+    assert.strictEqual(hosts.resolve.fallback, false);
   });
 
   it("sends no viaGroup and no cloudflare for a group on block or dns", () => {

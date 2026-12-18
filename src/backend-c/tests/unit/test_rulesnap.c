@@ -702,6 +702,44 @@ TEST the_snapshot_marks_a_dns_group(void)
     PASS();
 }
 
+static int snap_no_fallback(const char *iface, bool tunnel, bool fallback)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_strset(&g->iface, iface);
+    g->resolve.tunnel = tunnel;
+    g->resolve.fallback = fallback;
+    firc_config_add_group(&cfg, g);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    int out = snap != NULL && snap->n_groups == 1 ? (int)snap->groups[0]->no_fallback : -1;
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    return out;
+}
+
+TEST a_routing_group_without_fallback_is_no_fallback(void)
+{
+    ASSERT_EQ(1, snap_no_fallback("nwg0", true, false));
+    ASSERT_EQ(0, snap_no_fallback("nwg0", true, true));
+    ASSERT_EQ(1, snap_no_fallback(FIRC_IFACE_DNS, true, false));
+    PASS();
+}
+
+TEST a_tunnel_off_group_is_never_no_fallback(void)
+{
+    ASSERT_EQ(0, snap_no_fallback("nwg0", false, false));
+    ASSERT_EQ(1, snap_no_fallback(FIRC_IFACE_DNS, false, false));
+    PASS();
+}
+
+TEST a_block_hosts_or_blackhole_group_is_never_no_fallback(void)
+{
+    ASSERT_EQ(0, snap_no_fallback(FIRC_IFACE_BLOCK, true, false));
+    ASSERT_EQ(0, snap_no_fallback(FIRC_IFACE_HOSTS, true, false));
+    ASSERT_EQ(0, snap_no_fallback("blackhole", true, false));
+    PASS();
+}
+
 TEST the_snapshot_carries_the_cloudflare_switch(void)
 {
     firc_config_t cfg = make_cfg();
@@ -1128,5 +1166,8 @@ int main(int argc, char **argv)
     RUN_TEST(an_unanswered_exact_rule_does_not_shadow_a_later_answered_namespace);
     RUN_TEST(a_regex_answer_in_a_routing_group_is_found);
     RUN_TEST(a_hosts_line_in_a_block_group_list_blocks_its_names);
+    RUN_TEST(a_routing_group_without_fallback_is_no_fallback);
+    RUN_TEST(a_tunnel_off_group_is_never_no_fallback);
+    RUN_TEST(a_block_hosts_or_blackhole_group_is_never_no_fallback);
     GREATEST_MAIN_END();
 }

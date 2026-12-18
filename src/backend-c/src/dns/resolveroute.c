@@ -115,7 +115,7 @@ static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r, 
              firc_utf8_clamp(gn, (int)sizeof(r->group_name) - 1), gn);
     snprintf(r->iface, sizeof(r->iface), "%s", in->iface != NULL ? in->iface : (g->iface != NULL ? g->iface : ""));
     r->dns_only = firc_group_is_dns(g);
-    r->no_fallback = r->dns_only && !g->resolve.fallback;
+    r->no_fallback = firc_group_no_fallback(g);
     r->blackhole = in->blackhole && !r->dns_only;
     r->mark = r->dns_only ? 0 : in->mark;
     r->v6 = in->v6_route;
@@ -282,6 +282,7 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
     } else {
         snprintf(from, sizeof(from), "the firmware's for %s", r->iface);
     }
+    const char *up = r->no_fallback ? "answers SERVFAIL" : "uses the common upstream";
     int w;
     if (r->dns_only) {
         w = snprintf(buf, cap, "answers its names from resolve.server: %s, %s", r->n_servers ? servers : "no usable server",
@@ -293,11 +294,11 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
     } else if (r->blackhole && strcmp(r->iface, FIRC_IFACE_BLOCK) == 0) {
         w = snprintf(buf, cap, "uses the common upstream: its names are answered by firc");
     } else if (r->blackhole) {
-        w = snprintf(buf, cap, "uses the common upstream: a blackhole group has no tunnel");
+        w = snprintf(buf, cap, "%s: a blackhole group has no tunnel", up);
     } else if (r->source == FIRC_RESOLVE_SOURCE_NONE) {
-        w = snprintf(buf, cap, "uses the common upstream: the firmware binds no resolver to %s", r->iface);
+        w = snprintf(buf, cap, "%s: the firmware binds no resolver to %s", up, r->iface);
     } else if (r->n_servers == 0 && r->source == FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT) {
-        w = snprintf(buf, cap, "uses the common upstream: %s has no DoH client", from);
+        w = snprintf(buf, cap, "%s: %s has no DoH client", up, from);
     } else if (r->n_servers == 0 && (r->doh_dropped || r->dot_dropped)) {
         const char *what = (r->doh_dropped && r->dot_dropped) ? "encrypted DNS servers"
                            : r->dot_dropped                   ? "DoT servers"
@@ -305,20 +306,21 @@ size_t firc_resolve_route_describe(const firc_resolve_route_t *r, char *buf, siz
         const char *client = (r->doh_dropped && r->dot_dropped) ? "client"
                              : r->dot_dropped                   ? "DoT client"
                                                                 : "DoH client";
-        w = snprintf(buf, cap, "uses the common upstream: %s's %s found no room or no %s", from, what, client);
+        w = snprintf(buf, cap, "%s: %s's %s found no room or no %s", up, from, what, client);
     } else if (r->n_servers == 0) {
         if (r->source == FIRC_RESOLVE_SOURCE_GROUP) {
             w = snprintf(buf, cap,
-                         "uses the common upstream: resolve.server names only IPv6 resolvers and %s has no IPv6 route",
+                         "%s: resolve.server names only IPv6 resolvers and %s has no IPv6 route", up,
                          r->iface);
         } else {
-            w = snprintf(buf, cap, "uses the common upstream: its resolvers for %s are IPv6 and %s has no IPv6 route",
+            w = snprintf(buf, cap, "%s: its resolvers for %s are IPv6 and %s has no IPv6 route", up,
                          r->iface, r->iface);
         }
     } else if (r->mark == 0) {
-        w = snprintf(buf, cap, "uses the common upstream until %s is routed (%s, %s)", r->iface, servers, from);
+        w = snprintf(buf, cap, "%s until %s is routed (%s, %s)", up, r->iface, servers, from);
     } else {
-        w = snprintf(buf, cap, "resolves through %s: %s (%s)", r->iface, servers, from);
+        w = snprintf(buf, cap, "resolves through %s: %s (%s)%s", r->iface, servers, from,
+                     r->no_fallback ? "; answers SERVFAIL when its resolver fails" : "");
     }
     if (w < 0 || (size_t)w >= cap) {
         if (cap) { buf[0] = '\0'; }
@@ -413,11 +415,18 @@ static void route_servers_out(const firc_resolve_route_t *rt, firc_dnsproxy_rout
 bool firc_resolve_router_group_route(const firc_resolve_router_t *r, firc_id_t id, firc_dnsproxy_route_t *out)
 {
     const firc_resolve_route_t *rt = r != NULL ? firc_resolve_table_find(&r->table, id) : NULL;
-    if (rt == NULL || rt->dns_only || !firc_resolve_route_usable(rt)) { return false; }
+    if (rt == NULL || rt->dns_only) { return false; }
+    bool usable = firc_resolve_route_usable(rt);
+    if (!usable && !rt->no_fallback) { return false; }
     memset(out, 0, sizeof(*out));
     out->group_id = id;
     out->owner = id;
     snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name);
+    out->no_fallback = rt->no_fallback;
+    if (!usable) {
+        out->servfail = true;
+        return true;
+    }
     route_servers_out(rt, out);
     return true;
 }
@@ -481,6 +490,9 @@ static bool claim_hosts(firc_resolve_router_t *r, const firc_group_snapshot_t *o
     if (h->routed && firc_resolve_route_usable(rt)) {
         snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name);
         route_servers_out(rt, out);
+        out->no_fallback = owner->no_fallback;
+    } else if (h->routed && h->upstream && owner->no_fallback) {
+        h->servfail = true;
     }
     return true;
 }
@@ -508,15 +520,20 @@ bool firc_resolve_router_decide(void *ud, const firc_dns_msg_t *query, const fir
         return true;
     }
     const firc_resolve_route_t *rt = firc_resolve_table_find(&r->table, owner->id);
-    if (!owner->dns_only && !firc_resolve_route_usable(rt)) { return false; }
+    bool usable = firc_resolve_route_usable(rt);
+    if (!owner->dns_only && !usable && !owner->no_fallback) { return false; }
     memset(out, 0, sizeof(*out));
     out->owner = owner->id;
     out->group_id = owner->id;
+    out->no_fallback = owner->no_fallback;
+    if (!owner->dns_only && !usable) {
+        out->servfail = true;
+        return true;
+    }
     if (owner->dns_only) {
         const char *gn = rt != NULL ? rt->group_name : (owner->name != NULL ? owner->name : "");
         snprintf(out->group_name, sizeof(out->group_name), "%.*s", firc_utf8_clamp(gn, (int)sizeof(out->group_name) - 1), gn);
         out->dns_only = true;
-        out->no_fallback = rt != NULL ? rt->no_fallback : owner->no_fallback;
     }
     if (rt == NULL) { return true; }
     if (!owner->dns_only) { snprintf(out->group_name, sizeof(out->group_name), "%s", rt->group_name); }

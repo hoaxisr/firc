@@ -1561,6 +1561,42 @@ TEST a_dns_group_never_takes_the_firmwares_resolvers(void)
     PASS();
 }
 
+static int route_no_fallback(const char *iface, bool tunnel, bool fallback)
+{
+    firc_group_t *g = group("g", iface, 1);
+    g->resolve.tunnel = tunnel;
+    g->resolve.fallback = fallback;
+    firc_resolve_input_t in = {.group = g, .mark = 0x10000};
+    firc_resolve_table_t t = {0};
+    int out = firc_resolve_table_build(&in, 1, NULL, &t) == FIRC_OK && t.n == 1 ? (int)t.items[0].no_fallback : -1;
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    return out;
+}
+
+TEST a_routing_group_without_fallback_is_no_fallback(void)
+{
+    ASSERT_EQ(1, route_no_fallback("nwg0", true, false));
+    ASSERT_EQ(0, route_no_fallback("nwg0", true, true));
+    ASSERT_EQ(1, route_no_fallback("dns", true, false));
+    PASS();
+}
+
+TEST a_tunnel_off_group_is_never_no_fallback(void)
+{
+    ASSERT_EQ(0, route_no_fallback("nwg0", false, false));
+    ASSERT_EQ(1, route_no_fallback("dns", false, false));
+    PASS();
+}
+
+TEST a_block_hosts_or_blackhole_group_is_never_no_fallback(void)
+{
+    ASSERT_EQ(0, route_no_fallback("block", true, false));
+    ASSERT_EQ(0, route_no_fallback("hosts", true, false));
+    ASSERT_EQ(0, route_no_fallback("blackhole", true, false));
+    PASS();
+}
+
 TEST a_dns_route_carries_no_fallback(void)
 {
     firc_group_t *g = group("d", "dns", 1);
@@ -2020,6 +2056,44 @@ TEST a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers(void)
     PASS();
 }
 
+TEST a_groups_own_route_carries_its_no_fallback(void)
+{
+    firc_group_t *strict = group("strict", "nwg0", 1);
+    firc_strset(&strict->resolve.server, "9.9.9.9");
+    strict->resolve.fallback = false;
+    firc_group_t *open = group("open", "nwg0", 2);
+    firc_strset(&open->resolve.server, "9.9.9.9");
+    firc_group_t *cold = group("cold", "nwg0", 3);
+    firc_strset(&cold->resolve.server, "9.9.9.9");
+    cold->resolve.fallback = false;
+    firc_resolve_router_t *router = firc_resolve_router_new(NULL);
+    firc_resolve_input_t in[3] = {
+        {.group = strict, .mark = MARK1}, {.group = open, .mark = MARK1}, {.group = cold, .mark = 0}};
+    firc_resolve_table_t t;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(in, 3, NULL, &t));
+    firc_resolve_router_publish(router, &t);
+    firc_dnsproxy_route_t r;
+    memset(&r, 0, sizeof(r));
+    ASSERT(firc_resolve_router_group_route(router, strict->id, &r));
+    ASSERT(r.no_fallback);
+    ASSERT_FALSE(r.servfail);
+    memset(&r, 0xff, sizeof(r));
+    ASSERT(firc_resolve_router_group_route(router, open->id, &r));
+    ASSERT_FALSE(r.no_fallback);
+    ASSERT_FALSE(r.servfail);
+    memset(&r, 0, sizeof(r));
+    ASSERT(firc_resolve_router_group_route(router, cold->id, &r));
+    ASSERT(r.no_fallback);
+    ASSERT(r.servfail);
+    ASSERT_EQ((size_t)0, r.n_servers);
+    ASSERT(firc_id_equal(cold->id, r.group_id));
+    firc_resolve_router_free(router);
+    firc_group_free(strict);
+    firc_group_free(open);
+    firc_group_free(cold);
+    PASS();
+}
+
 TEST plain_resolver_for_a_service_check(void)
 {
     firc_resolver_addr_t fw[2] = {addr("9.9.9.9"), addr("192.168.1.1")};
@@ -2194,6 +2268,196 @@ TEST a_group_whose_doh_servers_found_no_room_says_so(void)
     PASS();
 }
 
+typedef struct {
+    firc_config_t cfg;
+    firc_dns_pipeline_t *pl;
+    firc_resolve_router_t *router;
+    firc_group_t *g;
+} nf_fx_t;
+
+static bool nf_up(nf_fx_t *fx, const char *iface, bool fallback, bool tunnel)
+{
+    memset(fx, 0, sizeof(*fx));
+    if (firc_config_init_defaults(&fx->cfg) != FIRC_OK) { return false; }
+    fx->g = group("nf", iface, 1);
+    fx->g->resolve.fallback = fallback;
+    fx->g->resolve.tunnel = tunnel;
+    if (strcmp(iface, "block") == 0) { fx->g->block = FIRC_BLOCK_NXDOMAIN; }
+    firc_strset(&fx->g->resolve.server, "9.9.9.9");
+    add_namespace_rule(fx->g, "nf.test");
+    firc_config_add_group(&fx->cfg, fx->g);
+    fx->pl = firc_dns_pipeline_create();
+    fx->router = firc_resolve_router_new(fx->pl);
+    if (fx->pl == NULL || fx->router == NULL) { return false; }
+    firc_dns_pipeline_set_snapshot(fx->pl, firc_ruleset_snapshot_build(&fx->cfg));
+    return true;
+}
+
+static void nf_publish(nf_fx_t *fx, uint32_t mark, bool blackhole)
+{
+    firc_resolve_input_t in = {.group = fx->g, .mark = mark, .blackhole = blackhole};
+    firc_resolve_table_t t;
+    if (firc_resolve_table_build(&in, 1, NULL, &t) == FIRC_OK) { firc_resolve_router_publish(fx->router, &t); }
+}
+
+static bool nf_decide(nf_fx_t *fx, uint16_t qclass, firc_dnsproxy_route_t *out)
+{
+    firc_dns_msg_t *q = query("a.nf.test", FIRC_DNS_TYPE_A);
+    if (q == NULL) { return false; }
+    q->questions[0].qclass = qclass;
+    firc_ip_t c = {{192, 168, 1, 5}, 4};
+    memset(out, 0x5a, sizeof(*out));
+    bool got = firc_resolve_router_decide(fx->router, q, &c, out);
+    firc_dns_msg_free(q);
+    return got;
+}
+
+static void nf_down(nf_fx_t *fx)
+{
+    firc_resolve_router_free(fx->router);
+    firc_dns_pipeline_destroy(fx->pl);
+    firc_config_clear(&fx->cfg);
+}
+
+TEST a_usable_no_fallback_routing_owner_carries_no_fallback(void)
+{
+    for (int fallback = 0; fallback < 2; fallback++) {
+        nf_fx_t fx;
+        ASSERT(nf_up(&fx, "nwg0", fallback != 0, true));
+        nf_publish(&fx, MARK1, false);
+        firc_dnsproxy_route_t r;
+        ASSERT(nf_decide(&fx, FIRC_DNS_CLASS_IN, &r));
+        ASSERT_EQ(fallback == 0, r.no_fallback);
+        ASSERT_FALSE(r.servfail);
+        ASSERT_FALSE(r.dns_only);
+        ASSERT_FALSE(r.blocked);
+        ASSERT(r.hosts == NULL);
+        ASSERT_EQ(MARK1, r.mark);
+        ASSERT_EQ((size_t)1, r.n_servers);
+        ASSERT(firc_id_equal(fx.g->id, r.owner));
+        nf_down(&fx);
+    }
+    PASS();
+}
+
+TEST a_no_fallback_owner_with_an_unusable_route_is_servfail(void)
+{
+    for (int fallback = 0; fallback < 2; fallback++) {
+        nf_fx_t fx;
+        ASSERT(nf_up(&fx, "nwg0", fallback != 0, true));
+        nf_publish(&fx, 0, false);
+        firc_dnsproxy_route_t r;
+        bool got = nf_decide(&fx, FIRC_DNS_CLASS_IN, &r);
+        ASSERT(firc_id_equal(fx.g->id, r.owner));
+        if (fallback) {
+            ASSERT_FALSE(got);
+        } else {
+            ASSERT(got);
+            ASSERT(r.servfail);
+            ASSERT_FALSE(r.blocked);
+            ASSERT(r.hosts == NULL);
+            ASSERT_EQ((size_t)0, r.n_servers);
+        }
+        nf_down(&fx);
+    }
+    PASS();
+}
+
+TEST a_no_fallback_list_group_with_every_entry_dead_is_servfail(void)
+{
+    nf_fx_t fx;
+    ASSERT(nf_up(&fx, "nwg0", false, true));
+    nf_publish(&fx, MARK1, true);
+    firc_dnsproxy_route_t r;
+    ASSERT(nf_decide(&fx, FIRC_DNS_CLASS_IN, &r));
+    ASSERT(r.servfail);
+    ASSERT(firc_id_equal(fx.g->id, r.owner));
+    ASSERT_EQ((size_t)0, r.n_servers);
+    nf_down(&fx);
+    PASS();
+}
+
+TEST a_no_fallback_owner_with_no_route_is_servfail(void)
+{
+    nf_fx_t fx;
+    ASSERT(nf_up(&fx, "nwg0", false, true));
+    firc_dnsproxy_route_t r;
+    ASSERT(nf_decide(&fx, FIRC_DNS_CLASS_IN, &r));
+    ASSERT(r.servfail);
+    ASSERT(firc_id_equal(fx.g->id, r.owner));
+    ASSERT(firc_id_equal(fx.g->id, r.group_id));
+    nf_down(&fx);
+    PASS();
+}
+
+TEST a_tunnel_off_owner_still_goes_upstream(void)
+{
+    nf_fx_t fx;
+    ASSERT(nf_up(&fx, "nwg0", false, false));
+    nf_publish(&fx, MARK1, false);
+    firc_dnsproxy_route_t r;
+    ASSERT_FALSE(nf_decide(&fx, FIRC_DNS_CLASS_IN, &r));
+    ASSERT_FALSE(r.servfail);
+    ASSERT(firc_id_equal(fx.g->id, r.owner));
+    nf_down(&fx);
+    PASS();
+}
+
+TEST a_block_groups_unblockable_query_still_goes_upstream(void)
+{
+    nf_fx_t fx;
+    ASSERT(nf_up(&fx, "block", false, true));
+    nf_publish(&fx, MARK1, true);
+    firc_dnsproxy_route_t r;
+    ASSERT(nf_decide(&fx, FIRC_DNS_CLASS_IN, &r));
+    ASSERT(r.blocked);
+    ASSERT_FALSE(nf_decide(&fx, 3, &r));
+    ASSERT_FALSE(r.servfail);
+    ASSERT_FALSE(r.blocked);
+    nf_down(&fx);
+    PASS();
+}
+
+TEST the_describe_of_a_no_fallback_route_names_servfail(void)
+{
+    firc_group_t *g = group("nl", "nwg0", 1);
+    g->resolve.fallback = false;
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    firc_resolve_input_t in = {.group = g, .mark = MARK1};
+    firc_resolve_table_t t = {0};
+    char buf[256];
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("resolves through nwg0: 9.9.9.9 (resolve.server); answers SERVFAIL when its resolver fails", buf);
+    firc_resolve_table_free(&t);
+    in.mark = 0;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("answers SERVFAIL until nwg0 is routed (9.9.9.9, resolve.server)", buf);
+    firc_resolve_table_free(&t);
+    free(g->resolve.server);
+    g->resolve.server = NULL;
+    in.mark = MARK1;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("answers SERVFAIL: the firmware binds no resolver to nwg0", buf);
+    firc_resolve_table_free(&t);
+    in.blackhole = true;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("answers SERVFAIL: a blackhole group has no tunnel", buf);
+    firc_resolve_table_free(&t);
+    g->resolve.fallback = true;
+    in.blackhole = false;
+    firc_strset(&g->resolve.server, "9.9.9.9");
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    firc_resolve_route_describe(&t.items[0], buf, sizeof(buf));
+    ASSERT_STR_EQ("resolves through nwg0: 9.9.9.9 (resolve.server)", buf);
+    firc_resolve_table_free(&t);
+    firc_group_free(g);
+    PASS();
+}
+
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
@@ -2241,6 +2505,9 @@ int main(int argc, char **argv)
     RUN_TEST(a_routed_group_without_a_mark_stays_unusable_with_doh);
     RUN_TEST(a_dns_group_never_takes_the_firmwares_resolvers);
     RUN_TEST(a_dns_route_carries_no_fallback);
+    RUN_TEST(a_routing_group_without_fallback_is_no_fallback);
+    RUN_TEST(a_tunnel_off_group_is_never_no_fallback);
+    RUN_TEST(a_block_hosts_or_blackhole_group_is_never_no_fallback);
     RUN_TEST(a_doh_entry_reaches_the_route_as_a_url_id);
     RUN_TEST(a_doh_entry_is_dropped_when_the_intern_refuses_it);
     RUN_TEST(a_change_of_url_is_a_new_generation);
@@ -2254,6 +2521,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_routed_owner_carries_its_doh_id_and_its_mark);
     RUN_TEST(a_routed_owner_without_a_usable_route_is_still_declined);
     RUN_TEST(a_groups_own_route_is_handed_out_by_id_with_its_mark_and_servers);
+    RUN_TEST(a_groups_own_route_carries_its_no_fallback);
     RUN_TEST(a_desync_group_without_a_server_asks_the_default_doh);
     RUN_TEST(a_desync_groups_own_server_wins_over_the_default);
     RUN_TEST(the_desync_default_needs_the_tunnel_flag_and_a_route);
@@ -2265,5 +2533,12 @@ int main(int argc, char **argv)
     RUN_TEST(plain_resolver_for_a_service_check);
     RUN_TEST(pool_resolvers_are_skipped_for_a_service_check);
     RUN_TEST(a_dot_entry_reaches_route_and_filters_v6_without_route);
+    RUN_TEST(a_usable_no_fallback_routing_owner_carries_no_fallback);
+    RUN_TEST(a_no_fallback_owner_with_an_unusable_route_is_servfail);
+    RUN_TEST(a_no_fallback_list_group_with_every_entry_dead_is_servfail);
+    RUN_TEST(a_no_fallback_owner_with_no_route_is_servfail);
+    RUN_TEST(a_tunnel_off_owner_still_goes_upstream);
+    RUN_TEST(a_block_groups_unblockable_query_still_goes_upstream);
+    RUN_TEST(the_describe_of_a_no_fallback_route_names_servfail);
     GREATEST_MAIN_END();
 }

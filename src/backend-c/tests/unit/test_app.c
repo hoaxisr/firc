@@ -5012,6 +5012,41 @@ TEST a_list_host_of_a_group_kept_on_the_common_upstream_is_asked_unmarked(void) 
     PASS();
 }
 
+static bool lookup_unusable(bool fallback, lookup_call_t *c, int *asked) {
+    lookup_rig_t r;
+    if (!lookup_rig_up(&r, false)) { return false; }
+    firc_group_t *g = make_group("strict", true);
+    firc_id_t id = g->id;
+    firc_strset(&g->iface, "lo");
+    firc_strset(&g->resolve.server, "[2001:db8::53]:53");
+    g->resolve.fallback = fallback;
+    firc_group_add_rule(g, make_rule());
+    if (firc_app_add_group(r.l.app, g) != FIRC_OK) { return false; }
+    (void)wait_written_after(&r.l, 0);
+    if (firc_dnsproxy_start(r.proxy) != FIRC_OK) { return false; }
+    c->r = &r;
+    c->id = id;
+    bool ran = lookup_run(&r, c);
+    *asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    return ran;
+}
+
+TEST a_list_host_of_a_no_fallback_group_without_a_usable_resolver_is_not_resolved(void) {
+    lookup_call_t c = {0};
+    int asked = -1;
+    ASSERT(lookup_unusable(false, &c, &asked));
+    ASSERT_FALSE(c.ok);
+    ASSERT_STR_EQ("", c.addrs);
+    ASSERT_EQ(0, asked);
+    lookup_call_t open = {0};
+    ASSERT(lookup_unusable(true, &open, &asked));
+    ASSERT(open.ok);
+    ASSERT_STR_EQ("93.184.216.34", open.addrs);
+    ASSERT_EQ(1, asked);
+    PASS();
+}
+
 static bool lookup_shaped(int shape, char *addrs, size_t cap) {
     lookup_rig_t r;
     if (!lookup_rig_up(&r, false)) { return false; }
@@ -13476,6 +13511,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_cached_answer_for_a_committed_address_is_not_held);
     RUN_TEST(a_list_host_is_resolved_through_the_groups_resolver_on_its_mark);
     RUN_TEST(a_list_host_of_a_group_kept_on_the_common_upstream_is_asked_unmarked);
+    RUN_TEST(a_list_host_of_a_no_fallback_group_without_a_usable_resolver_is_not_resolved);
     RUN_TEST(a_late_fallback_inside_a_raised_proxy_timeout_still_resolves);
     RUN_TEST(an_address_owned_by_another_name_in_the_answer_is_not_taken);
     RUN_TEST(an_address_at_the_end_of_the_cname_chain_is_taken);

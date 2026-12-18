@@ -62,8 +62,8 @@ static firc_dns_verdict_t pass_hook(firc_dns_msg_t *msg, const firc_ip_t *client
 }
 
 /* A harness whose DNS proxy listens on `dns_addr`:`dns_port` (NULL keeps [::]:3553) and whose WebUI asks for `web_port` first. */
-static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, const char *web_addr,
-                                     uint16_t web_port, bool conf_writable) {
+static harness_t *harness_start_tuned(const char *dns_addr, uint16_t dns_port, const char *web_addr,
+                                      uint16_t web_port, bool conf_writable, firc_duration_t query_timeout) {
     harness_t *h = calloc(1, sizeof(*h));
     if (h == NULL) { return NULL; }
     firc_log_set_output_floor(FIRC_LOG_INFO);
@@ -84,6 +84,7 @@ static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, co
         if (firc_strset(&h->cfg.app.dns_proxy.host.address, dns_addr) != FIRC_OK) { return NULL; }
         h->cfg.app.dns_proxy.host.port = dns_port;
     }
+    if (query_timeout != 0) { h->cfg.app.dns_proxy.timeout = query_timeout; }
     h->pipeline = firc_dns_pipeline_create();
     if (h->pipeline == NULL) { return NULL; }
     firc_app_deps_t deps = {.cfg = &h->cfg, .proxy = h->proxy, .pipeline = h->pipeline};
@@ -99,6 +100,11 @@ static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, co
     if (firc_system_listen_web(&h->ctx, h->tcp, ports, n_ports) != FIRC_OK) { return NULL; }
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
+}
+
+static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, const char *web_addr,
+                                     uint16_t web_port, bool conf_writable) {
+    return harness_start_tuned(dns_addr, dns_port, web_addr, web_port, conf_writable, 0);
 }
 
 static harness_t *harness_start_dns(const char *dns_addr, uint16_t dns_port) {
@@ -242,7 +248,7 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/settings", NULL, &out));
     ASSERT(out != NULL);
     const cJSON *s = item(out, "settings"), *c = item(out, "classes");
-    ASSERT_EQ(43, cJSON_GetArraySize(s));
+    ASSERT_EQ(44, cJSON_GetArraySize(s));
     ASSERT_EQ(NULL, item(s, "app.logLevel"));
     ASSERT_EQ(NULL, item(s, "app.showAllInterfaces"));
     ASSERT(cJSON_IsFalse(item(s, "app.update.check")));
@@ -266,10 +272,12 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_STR_EQ("live", item(c, "app.dnsProxy.disableStats")->valuestring);
     ASSERT_STR_EQ("restart", item(c, "app.link")->valuestring);
     ASSERT_STR_EQ("restart", item(c, "app.dnsProxy.timeout")->valuestring);
+    ASSERT_EQ(1000, (int)item(s, "app.dnsProxy.groupTimeout")->valuedouble);
+    ASSERT_STR_EQ("live", item(c, "app.dnsProxy.groupTimeout")->valuestring);
     int live = 0;
     const cJSON *e;
     cJSON_ArrayForEach(e, c) { live += strcmp(e->valuestring, "live") == 0; }
-    ASSERT_EQ(24, live);
+    ASSERT_EQ(25, live);
     ASSERT(strings_are(item(out, "pendingRestart"), NONE, 0));
     cJSON_Delete(out);
     harness_stop(h);
@@ -797,6 +805,50 @@ TEST durations_and_the_mark_index_round_trip_in_their_units(void) {
     PASS();
 }
 
+TEST a_save_below_group_timeout_plus_250_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static const struct {
+        const char *body;
+        int status;
+    } cases[] = {
+        {"{\"settings\":{\"app.dnsProxy.timeout\":1200,\"app.dnsProxy.groupTimeout\":1000}}", 400},
+        {"{\"settings\":{\"app.dnsProxy.timeout\":0,\"app.dnsProxy.groupTimeout\":5000}}", 400},
+        {"{\"settings\":{\"app.dnsProxy.timeout\":0,\"app.dnsProxy.groupTimeout\":4750}}", 200},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cJSON *out = NULL;
+        ASSERT_EQm(cases[i].body, cases[i].status, do_request("PUT", "/api/v1/system/settings", cases[i].body, &out));
+        if (cases[i].status == 400) {
+            ASSERT_STR_EQ("app.dnsProxy.timeout", item(out, "field")->valuestring);
+            ASSERT_STR_EQ("app.dnsProxy.timeout must be at least app.dnsProxy.groupTimeout + 250 ms (0 counts as 5000 ms)",
+                          item(out, "error")->valuestring);
+        }
+        cJSON_Delete(out);
+    }
+    harness_join(h);
+    ASSERT_EQ_FMT((long long)(4750 * FIRC_DURATION_MS),
+                  (long long)firc_app_saved_settings(h->app)->dns_proxy.group_timeout, "%lld");
+    harness_stop(h);
+    PASS();
+}
+
+TEST an_old_short_timeout_does_not_refuse_an_unrelated_save(void) {
+    harness_t *h = harness_start_tuned(NULL, 0, "127.0.0.1", TEST_PORT, true, 1000 * FIRC_DURATION_MS);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/system/settings", "{\"settings\":{\"app.dnsProxy.dropHttps\":true}}", &out));
+    cJSON_Delete(out);
+    out = NULL;
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/system/settings", "{\"settings\":{\"app.dnsProxy.groupTimeout\":1000}}", &out));
+    ASSERT_STR_EQ("app.dnsProxy.timeout", item(out, "field")->valuestring);
+    cJSON_Delete(out);
+    harness_join(h);
+    ASSERT(firc_app_saved_settings(h->app)->dns_proxy.drop_https);
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: idleWindow still accepted as a setting after it became derived. */
 TEST the_idle_window_is_not_a_setting(void) {
     harness_t *h = harness_start();
@@ -1239,6 +1291,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_body_without_settings_is_refused);
     RUN_TEST(a_live_put_changes_the_upstream);
     RUN_TEST(a_live_put_applies_unmatched_ttl);
+    RUN_TEST(a_save_below_group_timeout_plus_250_is_refused);
+    RUN_TEST(an_old_short_timeout_does_not_refuse_an_unrelated_save);
     RUN_TEST(a_put_of_the_check_interval_answers_it_live);
     RUN_TEST(wan_url_is_live);
     RUN_TEST(pending_restart_is_the_whole_list_after_each_save);

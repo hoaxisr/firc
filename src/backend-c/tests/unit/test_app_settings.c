@@ -107,6 +107,39 @@ TEST saving_drop_https_reaches_the_proxy_at_once(void) {
     PASS();
 }
 
+TEST the_live_apply_sets_the_group_timeout(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    firc_app_config_t next;
+    memset(&next, 0, sizeof(next));
+    ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
+    next.dns_proxy.group_timeout = 700 * FIRC_DURATION_MS;
+    bool applied[FIRC_SETTINGS_COUNT];
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    firc_app_config_clear(&next);
+    ASSERT_EQ(700u, firc_dnsproxy_group_timeout_ms(r.proxy));
+    ASSERT(applied[row("app.dnsProxy.groupTimeout")]);
+    ASSERT_EQ(700 * FIRC_DURATION_MS, firc_app_running_settings(r.app)->dns_proxy.group_timeout);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_reload_sets_the_group_timeout(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    firc_app_config_t next;
+    memset(&next, 0, sizeof(next));
+    ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
+    next.dns_proxy.group_timeout = 2300 * FIRC_DURATION_MS;
+    bool applied[FIRC_SETTINGS_COUNT];
+    ASSERT_EQ(FIRC_OK, firc_app_reload_settings(r.app, &next, applied));
+    firc_app_config_clear(&next);
+    ASSERT_EQ(2300u, firc_dnsproxy_group_timeout_ms(r.proxy));
+    ASSERT(applied[row("app.dnsProxy.groupTimeout")]);
+    rig_down(&r);
+    PASS();
+}
+
 /* Catches: a live setting not applied, a restart setting applied, or pending-restart wrong. */
 TEST a_put_applies_the_live_settings_and_holds_the_rest(void) {
     rig_t r;
@@ -446,6 +479,8 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(saving_drop_https_reaches_the_proxy_at_once);
+    RUN_TEST(the_live_apply_sets_the_group_timeout);
+    RUN_TEST(a_reload_sets_the_group_timeout);
     RUN_TEST(a_put_applies_the_live_settings_and_holds_the_rest);
     RUN_TEST(turning_the_update_check_on_reaches_the_running_copy);
     RUN_TEST(a_put_writes_firc_conf_and_not_groups_yaml);

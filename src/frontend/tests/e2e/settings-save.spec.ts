@@ -456,3 +456,30 @@ test("a moved web port sends the page to the new port", async ({ page }) => {
   await dialog.getByRole("button", { name: "Save and restart" }).click();
   await page.waitForURL("http://localhost:8081/settings", { timeout: 10_000 });
 });
+
+test("the group DNS timeout saves as a live number and shows after a reload", async ({ page }) => {
+  const puts: unknown[] = [];
+  await openSettings(page, async (route) => {
+    if (route.request().method() === "PUT") {
+      puts.push(route.request().postDataJSON());
+      await route.fulfill({
+        json: { applied: ["app.dnsProxy.groupTimeout"], pendingRestart: [] },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: answer(puts.length ? { "app.dnsProxy.groupTimeout": 2500 } : {}),
+    });
+  });
+  const field = page.getByRole("spinbutton", { name: "Group DNS timeout" });
+  await expect(field).toHaveValue("1000");
+  await field.fill("2500");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Applies at once")).toBeVisible();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  expect(puts).toEqual([{ settings: { "app.dnsProxy.groupTimeout": 2500 } }]);
+  await page.reload();
+  await expect(page.getByRole("spinbutton", { name: "Group DNS timeout" })).toHaveValue("2500");
+});
