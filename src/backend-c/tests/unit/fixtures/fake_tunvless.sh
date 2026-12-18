@@ -66,7 +66,7 @@ inbound_line() {
 ack() { printf '{"type":"%s","lines":%d,"count":%d,"refused":%d,"next":%d}\n' "$1" "${FAKE_ACK_LINES:-$lines}" "$count" "$refused" "${FAKE_ACK_NEXT:-$NEXT}"; }
 IN=${FAKE_STDIN_OUT:-/dev/null}
 [ -n "${FAKE_STDIN_DIR:-}" ] && IN=$FAKE_STDIN_DIR/$3
-: > "$IN"
+[ -n "${FAKE_STDIN_APPEND:-}" ] || : > "$IN"
 begin
 while IFS= read -r l; do
     printf '%s\n' "$l" >> "$IN"
@@ -78,7 +78,7 @@ answer() {
     first=1
     ib=0
     while IFS= read -r l; do
-        case "$l" in 'epoch '* | clear | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
+        case "$l" in 'epoch '* | clear | net | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
         case "$l" in
         'svc '*)
             printf '%s\n' "$l" >> "$IN"

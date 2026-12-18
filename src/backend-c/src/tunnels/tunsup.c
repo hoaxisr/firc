@@ -51,6 +51,7 @@ static const char k_epoch_verb[] = "epoch ";
 static const char k_clear_verb[] = "clear\n";
 static const char k_fallback_verb[] = "fallback ";
 static const char k_svc_verb[] = "svc ";
+static const char k_net_verb[] = "net\n";
 
 typedef struct {
     bool inb;
@@ -124,6 +125,7 @@ typedef struct slot {
     bool nudging;
     bool demand;
     bool owed;
+    bool net_owed;
     firc_dsy_entry_t dsy[FIRC_TUN_DSY_KEEP];
     size_t n_dsy;
     uint32_t n_keys;
@@ -302,10 +304,27 @@ static void release_io(slot_t *sl)
     pend_drop(sl);
     sl->n_map_want = 0;
     sl->ready = false;
+    sl->net_owed = false;
     sl->n_dsy = 0;
     sl->n_keys = 0;
     memset(&sl->out_lines, 0, sizeof sl->out_lines);
     memset(&sl->err_lines, 0, sizeof sl->err_lines);
+}
+
+static bool net_due(const slot_t *sl)
+{
+    return !sl->gone && !sl->cfg.desync && sl->pid > 0 && !sl->terminating;
+}
+
+static void send_net(slot_t *sl)
+{
+    if (!net_due(sl) || !sl->ready || sl->in_fd < 0 || sl->in_off < sl->in_len) {
+        return;
+    }
+    ssize_t n;
+    do {
+        n = write(sl->in_fd, k_net_verb, sizeof k_net_verb - 1);
+    } while (n < 0 && errno == EINTR);
 }
 
 static void svc_clear(slot_t *sl)
@@ -960,6 +979,10 @@ static void on_out_line(const char *line, size_t len, void *ud)
             put_status(sl, FIRC_TUN_ST_UP);
         }
         arm_ack(sl);
+        if (sl->net_owed) {
+            sl->net_owed = false;
+            send_net(sl);
+        }
         break;
     case FIRC_TEV_NODES:
         if (sl->acks > 0) {
@@ -1355,6 +1378,7 @@ static void spawn_past(slot_t *sl, bool open)
 {
     firc_tunsup_t *s = sl->s;
     const firc_tunnel_t *t = &sl->cfg;
+    sl->net_owed = false;
     sl->deferred = device_busy(sl);
     if (sl->deferred) {
         firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous holder of the device to exit");
@@ -1570,6 +1594,7 @@ static void terminate(slot_t *sl)
     kill(sl->pid, SIGTERM);
     drop_timer(sl->s, &sl->ack_timer);
     sl->owed = false;
+    sl->net_owed = false;
     if (sl->terminating && sl->kill_timer != 0) {
         return;
     }
@@ -2129,6 +2154,14 @@ static void settle_cb(firc_loop_t *loop, void *ud)
     firc_tunsup_t *s = ud;
     s->settle_timer = 0;
     (void)pass(s, true);
+    for (size_t i = 0; i < s->n && !s->stopped; i++) {
+        slot_t *sl = s->v[i];
+        if (sl->ready) {
+            send_net(sl);
+        } else if (net_due(sl)) {
+            sl->net_owed = true;
+        }
+    }
     if (s->on_settle != NULL) {
         s->on_settle(s->settle_ud);
     }

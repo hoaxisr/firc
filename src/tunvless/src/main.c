@@ -960,7 +960,7 @@ static int ctl_svc(int interval_s, const char *const *urls, size_t n) {
 static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
-        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .refused = ctl_emit_refused, .svc = ctl_svc,
+        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .net = pool_net, .refused = ctl_emit_refused, .svc = ctl_svc,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;

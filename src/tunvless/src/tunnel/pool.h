@@ -63,6 +63,7 @@ int pool_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_ready_fn
 int pool_select(const int *sel, size_t n);
 
 int pool_wake(const int *idx, size_t n);
+void pool_net(void);
 
 size_t pool_order(const int *sel, size_t n, int *out, size_t k);
 

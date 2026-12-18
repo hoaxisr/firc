@@ -84,6 +84,7 @@
 #define PL_NEXT_SVC    (-3)
 #define PL_SVC_S       300
 #define PL_SVC_HOLD_MS 60000ull
+#define PL_NET_GAP_MS  30000ull
 
 /* The pool's session header; the protocol's session follows at PL_HDR. */
 struct pl_sess {
@@ -150,6 +151,9 @@ static struct {
     int v6_retry;
     int *down;                  /* nodes reported down and not reported up since */
     size_t down_n, down_cap;
+    unsigned net_gen;
+    uint64_t net_at;
+    int net_late;
     struct pl_cand *cand;
     size_t cand_n;
     const struct pl_sel *fb_sel;
@@ -504,6 +508,13 @@ static void pl_note(int c, int ok, uint64_t now) {
     if (r->fails < UINT32_MAX) r->fails++;
     r->last = now;
     r->next = now + pl_backoff_ms(r->fails);
+    pl_mark_down(c);
+}
+
+static void pl_note_net(int c, int ok, uint64_t now, unsigned net_gen) {
+    pl_note(c, ok, now);
+    struct pl_cand *r = ok || net_gen == g_pl.net_gen ? NULL : pl_peek(c);
+    if (r) r->next = pl_now_ms();
 }
 
 struct pl_key { uint64_t tier, last; int svc; size_t at; };
@@ -551,6 +562,7 @@ size_t pool_order(const int *sel, size_t n, int *out, size_t k) {
 void pool_note(int c, int ok) {
     pthread_mutex_lock(&g_pl.mu);
     pl_note(c, ok, pl_now_ms());
+    if (ok) pl_unmark_down(c);
     pthread_mutex_unlock(&g_pl.mu);
 }
 
@@ -612,12 +624,13 @@ static int pl_refill(int i, int own) {
     unsigned gen = g_pl.slot[i].gen, woke = g_pl.slot[i].woke;
     const struct pl_sel *sel = g_pl.sel;
     uint64_t now = pl_now_ms();
+    unsigned net_gen = g_pl.net_gen;
     int down = pl_none_up(), leader = pl_leader() == i;
     pthread_mutex_unlock(&g_pl.mu);
     if (own && prev >= 0) {
         int rc = pl_probe(prev, why, sizeof why);
         pthread_mutex_lock(&g_pl.mu);
-        pl_note(prev, rc == 0, now);
+        pl_note_net(prev, rc == 0, now, net_gen);
         if (rc == 0) {
             if (g_pl.slot[i].gen != gen) { pthread_mutex_unlock(&g_pl.mu); return 0; }
             pl_slot_alive(&g_pl.slot[i]);
@@ -636,6 +649,7 @@ static int pl_refill(int i, int own) {
     if (!down || leader) {
         pthread_mutex_lock(&g_pl.mu);
         m = pl_order(sel->c, sel->n, i, prev, down, now, out, down ? POOL_WALK_DOWN : POOL_WALK);
+        net_gen = g_pl.net_gen;
         pthread_mutex_unlock(&g_pl.mu);
     }
     char ok[POOL_WALK_DOWN];
@@ -651,13 +665,14 @@ static int pl_refill(int i, int own) {
         pthread_mutex_lock(&g_pl.mu);
         int moved = g_pl.slot[i].gen != gen;
         int busy = c == prev || pl_taken(c, i);
+        unsigned probe_gen = g_pl.net_gen;
         pthread_mutex_unlock(&g_pl.mu);
         if (moved) return 0;
         if (busy) continue;
         if (!ok[k]) {
             probed++;
             pthread_mutex_lock(&g_pl.mu);
-            pl_note(c, 0, now);
+            pl_note_net(c, 0, now, net_gen);
             pthread_mutex_unlock(&g_pl.mu);
             const char *t = tr_dial_strerror(err[k]);
             pl_unreached(c, err[k]);
@@ -670,7 +685,7 @@ static int pl_refill(int i, int own) {
         int rc = pl_probe(c, why, sizeof why);
         probed++;
         pthread_mutex_lock(&g_pl.mu);
-        pl_note(c, rc == 0, now);
+        pl_note_net(c, rc == 0, now, probe_gen);
         if (rc != 0) {
             pthread_mutex_unlock(&g_pl.mu);
             if (!g_pl.why[0]) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
@@ -998,13 +1013,16 @@ static void pl_fb_get(int c) {
 
 static void pl_fb_move(int c) {
     char why[256];
+    pthread_mutex_lock(&g_pl.mu);
+    unsigned net_gen = g_pl.net_gen;
+    pthread_mutex_unlock(&g_pl.mu);
     int rc = pl_probe(c, why, sizeof why), v6 = 0;
     if (rc == 0 && g_pl.cf.proto->probe6) v6 = g_pl.cf.proto->probe6(pl_node(c), PL_TIMEOUT6_S, why, sizeof why) == 0;
     uint64_t now = pl_now_ms();
     pthread_mutex_lock(&g_pl.mu);
     if (rc != 0) {
         g_pl.fb_cand = -1;
-        pl_note(c, 0, now);
+        pl_note_net(c, 0, now, net_gen);
         pthread_mutex_unlock(&g_pl.mu);
         return;
     }
@@ -1040,6 +1058,7 @@ static void pl_fb_probe_one(int c) {
     }
     uint64_t now = pl_now_ms();
     pthread_mutex_lock(&g_pl.mu);
+    unsigned net_gen = g_pl.net_gen;
     size_t worst;
     int wt;
     pl_fb_worst_of(&worst, &wt);
@@ -1052,14 +1071,14 @@ static void pl_fb_probe_one(int c) {
         if (pool_reach_some(g_pl.cf.proto, nd, 1, POOL_REACH_MS, ok, err) >= 0 && !ok[0]) {
             pl_unreached(c, err[0]);
             pthread_mutex_lock(&g_pl.mu);
-            pl_note(c, 0, now);
+            pl_note_net(c, 0, now, net_gen);
             pthread_mutex_unlock(&g_pl.mu);
             return;
         }
     }
     int rc = pl_probe(c, why, sizeof why), ask = 0;
     pthread_mutex_lock(&g_pl.mu);
-    pl_note(c, rc == 0, now);
+    pl_note_net(c, rc == 0, now, net_gen);
     if (rc == 0) {
         uint64_t t = pl_now_ms();
         uint16_t a = pl_fb_ask(c, t);
@@ -1253,15 +1272,37 @@ int pool_svc_changed(int interval_s) {
     return 0;
 }
 
+static void pl_wake_slots(uint64_t now) {
+    for (int i = 0; i < g_pl.n; i++) {
+        struct pl_slot *sl = &g_pl.slot[i];
+        if (sl->node >= 0 && sl->up) continue;
+        sl->retry = PL_RETRY_S;
+        sl->due = sl->rot = now;
+        sl->woke++;
+    }
+}
+
+static void pl_net_apply(uint64_t now) {
+    g_pl.net_late = 0;
+    g_pl.net_gen++;
+    g_pl.net_at = now;
+    for (size_t k = 0; k < g_pl.down_n; k++) {
+        struct pl_cand *r = pl_peek(g_pl.down[k]);
+        if (r) r->next = now;
+    }
+    pl_wake_slots(now);
+}
+
 /* The slot to check next: one asked to be checked now first, otherwise the earliest due. Under the
  * lock; waits until it is due. */
 static int pl_next(int *cand) {
     for (;;) {
+        uint64_t now = pl_now_ms(), due = UINT64_MAX;
+        if (g_pl.net_late && now >= g_pl.net_at + PL_NET_GAP_MS) pl_net_apply(now);
         if (g_pl.pub) {
             g_pl.pub = 0;
             return -1;
         }
-        uint64_t now = pl_now_ms(), due = UINT64_MAX;
         int best = -1;
         for (int i = 0; i < g_pl.n; i++) {
             const struct pl_slot *sl = &g_pl.slot[i];
@@ -1295,6 +1336,7 @@ static int pl_next(int *cand) {
             return PL_NEXT_FB;
         }
         if (when < due) due = when;
+        if (g_pl.net_late && g_pl.net_at + PL_NET_GAP_MS < due) due = g_pl.net_at + PL_NET_GAP_MS;
         struct timespec ts = { .tv_sec = (time_t)(due / 1000), .tv_nsec = (long)(due % 1000) * 1000000L };
         pthread_cond_timedwait(&g_pl.cv, &g_pl.mu, &ts);
     }
@@ -1943,14 +1985,18 @@ int pool_select(const int *c, size_t n) {
     struct pl_sel *sel = pl_sel_new(c, n);
     if (!sel) return -1;
     const char *gone[64];
-    int ng = 0, drained = 0;
+    int back[64];
+    int ng = 0, nb = 0, drained = 0;
     uint64_t now = pl_now_ms();
     pthread_mutex_lock(&g_pl.mu);
     sel->old = g_pl.sel;
     g_pl.sel = sel;
     g_pl.fb_cand = -1;
     for (size_t k = 0; k < n; k++)
-        if (!sel->old || !pl_in(sel->old, c[k])) pl_note(c[k], 1, now);
+        if (!sel->old || !pl_in(sel->old, c[k])) {
+            pl_note(c[k], 1, now);
+            if (pl_unmark_down(c[k]) && nb < 64) back[nb++] = c[k];
+        }
     int want = (size_t)g_pl.cf.active < n ? g_pl.cf.active : (int)n;
     if (want > g_pl.n) g_pl.n = want;
     for (int i = 0; i < g_pl.n; i++) {
@@ -1972,21 +2018,25 @@ int pool_select(const int *c, size_t n) {
     for (int k = 0; k < ng; k++)
         fprintf(stderr, PL_LOG_I "node %s left the list — its connections stay on it until they end\n",
                 gone[k]);
+    for (int k = 0; k < nb; k++) ctl_emit_node_up(g_pl.cf.proto->name(pl_node(back[k])), back[k]);
     if (drained) stack_nodes_changed();
     return drained;
+}
+
+void pool_net(void) {
+    pthread_mutex_lock(&g_pl.mu);
+    uint64_t now = pl_now_ms();
+    if (g_pl.net_gen && now < g_pl.net_at + PL_NET_GAP_MS) g_pl.net_late = 1;
+    else pl_net_apply(now);
+    pthread_cond_signal(&g_pl.cv);
+    pthread_mutex_unlock(&g_pl.mu);
 }
 
 int pool_wake(const int *idx, size_t n) {
     pthread_mutex_lock(&g_pl.mu);
     uint64_t now = pl_now_ms();
     for (size_t k = 0; k < n; k++) pl_note(idx[k], 1, now);
-    for (int i = 0; i < g_pl.n; i++) {
-        struct pl_slot *sl = &g_pl.slot[i];
-        if (sl->node >= 0 && sl->up) continue;
-        sl->retry = PL_RETRY_S;
-        sl->due = sl->rot = now;
-        sl->woke++;
-    }
+    pl_wake_slots(now);
     pthread_cond_signal(&g_pl.cv);
     pthread_mutex_unlock(&g_pl.mu);
     return 0;

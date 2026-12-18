@@ -134,6 +134,7 @@ static void env_setup(const char *mode)
     unsetenv("FAKE_CLOSED");
     unsetenv("FAKE_TCPPORT");
     unsetenv("FAKE_STDIN_DIR");
+    unsetenv("FAKE_STDIN_APPEND");
     for (int i = 1; i <= 8; i++) {
         char name[16];
         snprintf(name, sizeof name, "FAKE_RUN_%d", i);
@@ -4652,6 +4653,182 @@ TEST a_child_about_to_look_again_is_left_alone(void)
     PASS();
 }
 
+static int stdin_nets(void)
+{
+    static char buf[1 << 18];
+    if (file_size(g_stdin) >= sizeof buf) {
+        return -1;
+    }
+    read_file(g_stdin, buf, sizeof buf);
+    int n = 0;
+    for (const char *p = buf; *p != 0;) {
+        if (strncmp(p, "net\n", 4) == 0) {
+            n++;
+        }
+        const char *nl = strchr(p, '\n');
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return n;
+}
+
+TEST a_network_change_sends_net_to_a_tunnel_that_holds_its_nodes(void)
+{
+    env_setup("runs");
+    setenv("FAKE_RUN_1", EV_RD "\n" EV_A, 1);
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, abc_open(&r, 1, 750));
+    run_until_up_on_start(&r, 1, 3000);
+    ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
+    firc_tunsup_net_changed(r.s);
+    run_ms(&r, 300);
+    firc_tunsup_net_changed(r.s);
+    run_ms(&r, 300);
+    firc_tunsup_net_changed(r.s);
+    run_ms(&r, 2300);
+    ASSERT_EQ(1, stdin_nets());
+    ASSERT_EQ(1, starts_now());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_starved_tunnel_restarted_by_the_pass_gets_no_net(void)
+{
+    env_setup("runs");
+    setenv("FAKE_STDIN_APPEND", "1", 1);
+    setenv("FAKE_STUBBORN_DEV", "tunvless0", 1);
+    setenv("FAKE_RUN_1", EV_RD "\n" EV_NN60, 1);
+    setenv("FAKE_RUN_2", EV_RD "\n" EV_A, 1);
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, abc_open(&r, 1, 750));
+    run_until_starved_on_start(&r, 1, 3000);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(r.s, "a").status);
+    firc_tunsup_net_changed(r.s);
+    run_until_up_on_start(&r, 2, 9000);
+    run_ms(&r, 500);
+    ASSERT_EQ(2, starts_now());
+    ASSERT_EQ(0, stdin_nets());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_tunnel_in_its_start_pass_gets_net_on_ready(void)
+{
+    env_setup("runs");
+    setenv("FAKE_RUN_1", "sleep 8\n" EV_RD "\n" EV_A, 1);
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, abc_open(&r, 1, 750));
+    run_until_starts(&r, 1, 3000);
+    firc_tunsup_net_changed(r.s);
+    run_ms(&r, 1900);
+    ASSERT_FALSE(firc_tunsup_ready(r.s, "a"));
+    ASSERT_EQ(0, stdin_nets());
+    run_until_up_on_start(&r, 1, 12000);
+    run_ms(&r, 500);
+    ASSERT_EQ(1, stdin_nets());
+    ASSERT_EQ(1, starts_now());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_net_owed_by_a_child_restarted_before_ready_is_dropped(void)
+{
+    env_setup("runs");
+    setenv("FAKE_RUN_1", "sleep 2.5\n" EV_RD "\n" EV_A, 1);
+    setenv("FAKE_RUN_2", EV_RD "\n" EV_A, 1);
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, abc_open(&r, 1, 750));
+    run_until_starts(&r, 1, 3000);
+    firc_tunsup_net_changed(r.s);
+    int64_t since = now_ms();
+    run_ms(&r, 1900);
+    ASSERT_FALSE(firc_tunsup_ready(r.s, "a"));
+    if (now_ms() - since >= 2400) {
+        SKIPm("the settle came too close to ready");
+    }
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "a"));
+    run_until_up_on_start(&r, 2, 5000);
+    run_ms(&r, 500);
+    ASSERT_EQ(2, starts_now());
+    ASSERT_EQ(0, stdin_nets());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+#define TAIL_LINES 8192
+
+static char g_tail[TAIL_LINES * 24];
+static size_t g_tail_len;
+
+static void tail_wake_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_WAKE, g_tail, g_tail_len, NULL, 0);
+    firc_tunsup_net_changed(r->s);
+}
+
+TEST net_is_skipped_while_stdin_has_a_pending_tail(void)
+{
+    env_setup("runs");
+    g_tail_len = 0;
+    for (unsigned i = 0; i < TAIL_LINES; i++) {
+        g_tail_len += (size_t)snprintf(g_tail + g_tail_len, sizeof g_tail - g_tail_len, "vless://u@h%u:1#t\n", i);
+    }
+    setenv("FAKE_RUN_1", EV_RD "\n" EV_A "\nsleep 2", 1);
+    static rec_t r;
+    ASSERT_EQ(FIRC_OK, abc_open(&r, 1, 300));
+    run_until_up_on_start(&r, 1, 3000);
+    firc_loop_add_timer(r.loop, 10, 0, tail_wake_cb, &r, NULL);
+    run_ms(&r, 900);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    ASSERTm("fixture: the wake was still pending at the settle", file_size(g_stdin) < g_tail_len);
+    for (int64_t end = now_ms() + 6000; file_size(g_stdin) <= g_tail_len && now_ms() < end;) {
+        run_ms(&r, 50);
+    }
+    run_ms(&r, 300);
+    ASSERT(file_size(g_stdin) > g_tail_len);
+    ASSERT_EQ(0, stdin_nets());
+    ASSERT_EQ(1, starts_now());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_desync_tunnel_gets_no_net(void)
+{
+    env_setup("desync");
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    uint32_t marks[] = {0};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 300);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    firc_tunsup_net_changed(r.s);
+    run_ms(&r, 1200);
+    ASSERT_EQ(0, stdin_nets());
+    ASSERT_EQ(1, starts_now());
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 static int64_t start_gap(rec_t *r, int n, int64_t since, uint64_t deadline_ms)
 {
     run_until_starts(r, n, deadline_ms);
@@ -6497,6 +6674,12 @@ int main(int argc, char **argv)
     RUN_TEST(an_active_that_arrives_while_terminating_does_not_restart_again);
     RUN_TEST(a_starved_child_in_backoff_is_not_restarted_on_demand);
     RUN_TEST(a_burst_of_network_changes_restarts_once_after_it_settles);
+    RUN_TEST(a_network_change_sends_net_to_a_tunnel_that_holds_its_nodes);
+    RUN_TEST(a_starved_tunnel_restarted_by_the_pass_gets_no_net);
+    RUN_TEST(a_tunnel_in_its_start_pass_gets_net_on_ready);
+    RUN_TEST(a_net_owed_by_a_child_restarted_before_ready_is_dropped);
+    RUN_TEST(net_is_skipped_while_stdin_has_a_pending_tail);
+    RUN_TEST(a_desync_tunnel_gets_no_net);
     RUN_TEST(a_child_about_to_look_again_is_left_alone);
     RUN_TEST(the_floor_doubles_while_the_tunnel_stays_starved);
     RUN_TEST(the_floor_stops_at_three_hundred);

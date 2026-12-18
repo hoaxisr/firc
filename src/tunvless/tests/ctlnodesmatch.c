@@ -149,6 +149,14 @@ static void on_clear(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static int g_net_n;
+
+static void on_net(void) {
+    pthread_mutex_lock(&g_mu);
+    g_net_n++;
+    pthread_mutex_unlock(&g_mu);
+}
+
 static int g_fallback_n, g_fallback_ups[8];
 
 static void on_fallback(int up) {
@@ -290,7 +298,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -313,13 +321,15 @@ int main(void) {
     check("close posted, not acked", 1,
           ctlmap_take_closes(cb, cl, 2, NULL) == 1 && cb[0] == htonl(0xc6120000u) && cl[0] == 24);
     put("epoch eth3\nepoch a/b\nepoch \xc3\xa9th\nepoch e\x01h\nepoch abcdefghijklmno\n"
-        "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nmap\n198.18.0.4 1.2.3.4\n\n");
+        "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nnet\nnetx\nmap\n198.18.0.4 1.2.3.4\n\n");
     check("verbs read in order before the next map", 3, wait_for(&g_map_ack_n, 3, 1000));
     pthread_mutex_lock(&g_mu);
     check("epoch verb: two tokens passed", 2, g_epoch_n);
     check_str("epoch verb: a plain token", "eth3", g_epochs[0]);
     check_str("epoch verb: 15 bytes accepted", "abcdefghijklmno", g_epochs[1]);
     check("clear verb: exactly one clear", 1, g_clear_n);
+    check("the_net_line_calls_the_net_hook_once", 1, g_net_n);
+    check("the_net_line_calls_no_wake_hook", 0, g_wake_calls);
     pthread_mutex_unlock(&g_mu);
     char fpath[] = "/tmp/ctlnodesf-XXXXXX";
     int fo = mkstemp(fpath);

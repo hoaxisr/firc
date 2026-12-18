@@ -3048,6 +3048,7 @@ static size_t g_hook_n;
 static int g_hook_wake_node = -1;
 static int g_hook_wake_idx[1];
 static int g_hook_slow_node = -1;
+static int g_hook_net_node = -1;
 static uint64_t g_hook_slow_ms;
 static int g_f_hs = -1, g_f_ttfb = -1;
 static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
@@ -3064,6 +3065,10 @@ static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *t
     if ((const struct fnode *)node - g_fn == g_hook_wake_node) {
         g_hook_wake_node = -1;
         pool_wake(g_hook_wake_idx, 1);
+    }
+    if ((const struct fnode *)node - g_fn == g_hook_net_node) {
+        g_hook_net_node = -1;
+        pool_net();
     }
     *hs = g_f_hs;
     *ttfb = g_f_ttfb;
@@ -3123,6 +3128,8 @@ static void pool_new_ex(int active, int by, int ncand, int checked) {
     g_pl.cand = NULL;
     g_pl.cand_n = 0;
     g_pl.down_n = 0;
+    g_pl.net_gen = 0;
+    g_pl.net_late = 0;
     g_pl_clock_ms = 0;
     pool_build(active, by, ncand, checked);
 }
@@ -5012,6 +5019,35 @@ static void t_pool_wake_signals(void) {
     check(got == 1 && took < 100, "wake: the health thread takes the woken slot at once");
 }
 
+static void t_pool_net_late_wakes_the_loop(void) {
+    all_alive();
+    pool_new(2, POOL_BY_CONNECTION, 3);
+    uint64_t far = pl_now_ms() + 600000;
+    g_pl.slot[0].due = g_pl.slot[1].due = far;
+    g_pl.slot[1].up = 0;
+    g_pl.net_gen = 1;
+    g_pl.net_at = pl_now_ms() - PL_NET_GAP_MS + 200;
+    g_pl.net_late = 1;
+    g_next_got = -2;
+    pthread_t t;
+    pthread_create(&t, NULL, next_thread, NULL);
+    uint64_t t0 = pl_now_ms();
+    while (__atomic_load_n(&g_next_got, __ATOMIC_ACQUIRE) == -2 && pl_now_ms() - t0 < 2000) {
+        struct timespec s = { 0, 5000000 };
+        nanosleep(&s, NULL);
+    }
+    int got = __atomic_load_n(&g_next_got, __ATOMIC_ACQUIRE);
+    if (got == -2) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[0].due = 0;
+        pthread_cond_signal(&g_pl.cv);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    pthread_join(t, NULL);
+    check(got == 1 && g_pl.net_gen == 2 && !g_pl.net_late, "net late: the loop wakes at the gap's end and applies it");
+    g_pl.slot[1].up = 1;
+}
+
 static int fb_pick(uint64_t *when) {
     pthread_mutex_lock(&g_pl.mu);
     int c = pl_fb_pick(pl_now_ms(), when);
@@ -5104,6 +5140,257 @@ static void t_pool_fb_failed_stays_down(void) {
     all_alive();
 }
 
+static void fb_probe1(void *arg) {
+    (void)arg;
+    pl_fb_probe(1);
+}
+
+static void fb_search_state(uint64_t b) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 4);
+    g_pl_clock_ms = b;
+    g_fn[0].alive = 0;
+    g_fn[1].alive = 0;
+    pl_check(0);
+    pl_check(0);
+}
+
+static void fb_note_start(void *arg) {
+    pool_note(0, *(int *)arg);
+}
+
+static void t_pool_search_fail_marks_down(void) {
+    uint64_t b = CT;
+    fb_search_state(b);
+    check(g_pl.slot[0].node == 2 && g_pl.slot[0].up, "search: node 2 takes the slot");
+    check(fb_is_down(1), "search: a node that failed its search probe is down");
+    g_pl_clock_ms = b + 300000;
+    g_fn[1].alive = 1;
+    pl_fb_probe(0);
+    uint64_t when = 0;
+    check(fb_pick(&when) == 1, "search: the searched-out node is the background candidate");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_search_heal_node_up_once(void) {
+    uint64_t b = CT;
+    fb_search_state(b);
+    g_pl_clock_ms = b + 300000;
+    g_fn[1].alive = 1;
+    check(stdout_has(fb_probe1, NULL, "{\"type\":\"node_up\",\"node\":\"n1\",\"index\":1}"),
+          "search: the healed node emits node_up");
+    check(!fb_is_down(1), "search: the healed node is no longer down");
+    check(!stdout_has(fb_probe1, NULL, "node_up"), "search: a second pass emits no node_up");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void pl_next_pub(void) {
+    int cand = -1;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.pub = 1;
+    pl_next(&cand);
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static void select_012(void *arg) {
+    (void)arg;
+    pool_select(g_sel_012, 3);
+}
+
+static void t_pool_select_return_unmarks_down(void) {
+    uint64_t b = CT;
+    fb_node0_replaced(b);
+    check(fb_is_down(0) && g_pl.cand[0].fails == 1, "select return: node 0 is down with one failure");
+    pool_select(g_sel_12, 2);
+    check(stdout_has(select_012, NULL, "{\"type\":\"node_up\",\"node\":\"n0\",\"index\":0}"),
+          "select return: node_up names the node that was down");
+    uint64_t when = 0;
+    check(!fb_is_down(0) && g_pl.cand[0].fails == 0 && fb_pick(&when) == -1,
+          "select return: a node back in the list is no longer down");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_net_makes_down_due(void) {
+    uint64_t b = CT;
+    fb_node0_replaced(b);
+    g_fn[0].alive = 0;
+    g_pl_clock_ms = b + 1000;
+    pool_net();
+    uint64_t when = 0;
+    check(g_pl.cand[0].next <= b + 1000 && g_pl.cand[0].fails == 1 && fb_is_down(0),
+          "net: a down node in backoff is due at once, its fails kept");
+    check(fb_pick(&when) == 0, "net: the due down node is the background candidate");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_net_repeat_ignored(void) {
+    uint64_t b = CT;
+    fb_node0_replaced(b);
+    g_fn[0].alive = 0;
+    pool_net();
+    g_pl_clock_ms = b + 1000;
+    pl_fb_probe(0);
+    check(g_pl.cand[0].fails == 2 && g_pl.cand[0].next == b + 601000,
+          "net repeat: the re-probe after a net fails and backs off 10 min");
+    g_pl_clock_ms = b + 29999;
+    pool_net();
+    check(g_pl.cand[0].next == b + 601000, "net repeat: a second net within 30 s is not applied at once");
+    pl_next_pub();
+    check(g_pl.cand[0].next == b + 601000, "net repeat: the pool loop holds it until the gap ends");
+    g_pl_clock_ms = b + 30000;
+    pl_next_pub();
+    check(g_pl.cand[0].next == b + 30000, "net repeat: the held net is applied when the gap ends");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_net_refusals_apply_once(void) {
+    uint64_t b = CT;
+    fb_node0_replaced(b);
+    g_pl_clock_ms = b + 1000;
+    pool_net();
+    unsigned g = g_pl.net_gen;
+    g_pl_clock_ms = b + 2000;
+    pool_net();
+    g_pl_clock_ms = b + 3000;
+    pool_net();
+    check(g_pl.net_gen == g, "net refusals: two nets inside the gap are not applied at once");
+    g_pl_clock_ms = b + 31000;
+    pl_next_pub();
+    check(g_pl.net_gen == g + 1, "net refusals: the gap's end applies one net");
+    pl_next_pub();
+    g_pl_clock_ms = b + 61000;
+    pl_next_pub();
+    check(g_pl.net_gen == g + 1, "net refusals: no second net follows from them");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_net_while_searching(void) {
+    all_alive();
+    fn_alive(1, 4, 0);
+    pool_new(2, POOL_BY_CONNECTION, 5);
+    uint64_t b = CT;
+    g_pl_clock_ms = b;
+    pl_check(1);
+    check(g_pl.slot[0].up && g_pl.slot[1].node == -1 && fb_is_down(3) && g_pl.cand[3].next == b + 300000,
+          "net search: one slot up, one empty, node 3 down in backoff");
+    g_fn[3].alive = 1;
+    g_pl_clock_ms = b + 1000;
+    memset(g_probes, 0, sizeof g_probes);
+    pl_check(1);
+    check(g_probes[3] == 0 && g_pl.slot[1].node == -1, "net search: a round before the net skips node 3");
+    pool_net();
+    pl_check(1);
+    check(g_probes[3] == 1 && g_pl.slot[1].node == 3 && g_pl.slot[1].up,
+          "net search: the round after the net probes node 3 and takes it");
+    g_pl_clock_ms = 0;
+    fn_alive(0, FN_N - 1, 1);
+}
+
+static void t_pool_net_wakes_an_empty_slot(void) {
+    all_alive();
+    fn_alive(1, 4, 0);
+    pool_new(2, POOL_BY_CONNECTION, 5);
+    uint64_t b = CT;
+    g_pl_clock_ms = b;
+    pl_check(1);
+    check(g_pl.slot[0].up && g_pl.slot[1].node == -1 && g_pl.slot[1].due == b + 300000,
+          "net wake: one slot up, the empty one waits 5 min");
+    uint64_t due0 = g_pl.slot[0].due;
+    unsigned gen0 = g_pl.slot[0].gen;
+    g_pl_clock_ms = b + 1000;
+    pool_net();
+    check(g_pl.slot[1].due <= b + 1000 && g_pl.slot[1].retry == 15, "net wake: the empty slot searches at once, retry 15 s");
+    check(g_pl.slot[0].due == due0 && g_pl.slot[0].gen == gen0, "net wake: the live slot is untouched");
+    pl_check(1);
+    unsigned woke1 = g_pl.slot[1].woke;
+    check(g_pl.slot[1].node == -1 && g_pl.slot[1].due == b + 301000, "net wake: the round after the net fails and waits 5 min");
+    g_pl_clock_ms = b + 2000;
+    pool_net();
+    check(g_pl.slot[1].due == b + 301000 && g_pl.slot[1].woke == woke1, "net wake: a refused repeat leaves the re-paused slot alone");
+    g_pl_clock_ms = b + 31000;
+    pl_next_pub();
+    check(g_pl.slot[1].due == b + 31000 && g_pl.slot[1].woke == woke1 + 1 && g_pl.slot[1].retry == 15,
+          "net wake: the refused net wakes the slot when the gap ends");
+    g_pl_clock_ms = 0;
+    fn_alive(0, FN_N - 1, 1);
+}
+
+static void t_pool_net_during_probe(void) {
+    uint64_t b = CT;
+    fb_node0_replaced(b);
+    g_fn[0].alive = 0;
+    g_pl_clock_ms = b + 300000;
+    g_hook_net_node = 0;
+    pl_fb_probe(0);
+    check(g_hook_net_node == -1, "net mid-probe: fired while node 0 was probed");
+    check(g_pl.cand[0].fails == 2 && g_pl.cand[0].next == b + 300000,
+          "net mid-probe: the failure counts but the node stays due, not 10 min away");
+    g_hook_net_node = -1;
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_net_during_search_probe(void) {
+    all_alive();
+    fn_alive(1, 4, 0);
+    pool_new(2, POOL_BY_CONNECTION, 5);
+    uint64_t b = CT;
+    g_pl_clock_ms = b;
+    memset(g_probes, 0, sizeof g_probes);
+    g_hook_net_node = 2;
+    pl_check(1);
+    check(g_hook_net_node == -1 && probes_are(1, 4, 1), "net mid-search: fired while node 2 was probed");
+    check(g_pl.cand[1].next == b && g_pl.cand[2].next == b && g_pl.cand[2].fails == 1,
+          "net mid-search: the node down before the net and the node probed across it are due");
+    check(g_pl.cand[3].next == b + 300000 && g_pl.cand[4].next == b + 300000,
+          "net mid-search: nodes probed after the net back off 5 min");
+    g_hook_net_node = -1;
+    g_pl_clock_ms = 0;
+    fn_alive(0, FN_N - 1, 1);
+}
+
+static void t_pool_start_pass_pass_unmarks(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    int bad = 0, good = 1;
+    stdout_has(fb_note_start, &bad, "x");
+    check(fb_is_down(0), "start pass: a failed probe marks the node down");
+    check(!stdout_has(fb_note_start, &good, "node_up"), "start pass: a pass emits no node_up");
+    check(!fb_is_down(0), "start pass: a pass unmarks the node");
+    all_alive();
+}
+
+static void t_pool_select_drops_down_node(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 5);
+    g_pl_clock_ms = CT;
+    fb_mark_down(3);
+    pool_select(g_sel_012, 3);
+    g_pl_clock_ms = CT + 3600000;
+    uint64_t when = 0;
+    check(fb_pick(&when) != 3, "select: a down node outside the new selection is never the candidate");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_down_mode_no_background(void) {
+    all_alive();
+    pool_new(2, POOL_BY_CONNECTION, 3);
+    g_pl_clock_ms = CT;
+    g_pl.slot[1].up = 0;
+    fb_mark_down(1);
+    uint64_t when = 0;
+    check(fb_pick(&when) == -1, "down mode: a slot is down, no background candidate");
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
 static void t_pool_fb_lower_not_picked(void) {
     /* catches: a rank comparison that takes nodes below the worst live slot, or a down node not ahead of them */
     all_alive();
@@ -5190,8 +5477,6 @@ static void t_pool_fb_higher(void) {
     pl_note(0, 0, CT + 1000);
     check(fb_pick(&when) == -1 && when == CT + 1000 + 300000, "fb on: a higher node in backoff waits for its next");
     pl_rec(0)->bar_until = CT + 1000 + 400000;
-    check(fb_pick(&when) == -1 && when == CT + 1000 + 400000, "fb on: barred past its next, it wakes at the bar, not before");
-    fb_mark_down(0);
     check(fb_pick(&when) == -1 && when == CT + 1000 + 300000, "fb on: a down node ignores the bar, waits for its next");
     g_pl_clock_ms = 0;
 }
@@ -5692,6 +5977,18 @@ static void t_pool_fb_second_fails(void) {
     g_pl_clock_ms = t + 3000 + 303000;
     pl_fb_probe(0);
     check(g_pl.slot[0].node == 0 && g_pl.slot[0].gen == g + 1, "fb second fails: two passes later it moves");
+    fb_done();
+}
+
+static void t_pool_fb_second_fails_net(void) {
+    uint64_t t = fb_first_pass(CT);
+    g_fn[0].alive = 0;
+    g_pl_clock_ms = t + 3000;
+    g_hook_net_node = 0;
+    pl_fb_probe(0);
+    check(g_hook_net_node == -1 && g_pl.cand[0].fails == 1 && g_pl.cand[0].next == t + 3000 && fb_is_down(0),
+          "fb second fails net: a net during the confirming probe keeps node 0 due");
+    g_hook_net_node = -1;
     fb_done();
 }
 
@@ -6903,6 +7200,20 @@ static void pool_part(void) {
     t_pool_fb_down_log();
     t_pool_fb_down_waits();
     t_pool_fb_failed_stays_down();
+    t_pool_search_fail_marks_down();
+    t_pool_search_heal_node_up_once();
+    t_pool_select_return_unmarks_down();
+    t_pool_net_makes_down_due();
+    t_pool_net_repeat_ignored();
+    t_pool_net_refusals_apply_once();
+    t_pool_net_late_wakes_the_loop();
+    t_pool_net_while_searching();
+    t_pool_net_during_probe();
+    t_pool_net_wakes_an_empty_slot();
+    t_pool_net_during_search_probe();
+    t_pool_start_pass_pass_unmarks();
+    t_pool_down_mode_no_background();
+    t_pool_select_drops_down_node();
     t_pool_fb_lower_not_picked();
     t_pool_fb_one_slot();
     t_pool_fb_doubt();
@@ -6930,6 +7241,7 @@ static void pool_part(void) {
     t_pool_dead_resets_udp();
     t_pool_cut_pending_connect_resets();
     t_pool_fb_second_fails();
+    t_pool_fb_second_fails_net();
     t_pool_fb_swap_between();
     t_pool_fb_swap_in_move();
     t_pool_fb_dead_between();
