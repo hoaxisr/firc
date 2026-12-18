@@ -97,9 +97,9 @@ static char *join_path(const char *dir, const char *name) {
     size_t nl = strlen(name);
     char *path = malloc(dl + 1u + nl + 1u);
     if (path == NULL) { return NULL; }
-    memcpy(path, dir, dl);
+    for (size_t i = 0; i < dl; i++) { path[i] = dir[i]; }
     path[dl] = '/';
-    memcpy(path + dl + 1u, name, nl + 1u);
+    for (size_t i = 0; i <= nl; i++) { path[dl + 1u + i] = name[i]; }
     return path;
 }
 
@@ -123,7 +123,10 @@ static char *read_all_file(const char *path) {
         fclose(f);
         return NULL;
     }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
     char *buf = malloc((size_t)n + 1u);
     if (buf == NULL) {
         fclose(f);
@@ -399,8 +402,12 @@ static bool strategy_json_matches(const cJSON *item, const firc_snapshot_entry_t
     bool expect_noop_tag = d1_noop && !input_has_noop;
     size_t want_tags = e->n_tags + (expect_noop_tag ? 1u : 0u);
     if ((size_t)cJSON_GetArraySize(tags) != want_tags) { return false; }
-    for (size_t i = 0; i < e->n_tags; i++) {
-        if (strcmp(cJSON_GetArrayItem(tags, (int)i)->valuestring, e->tags[i]) != 0) { return false; }
+    for (size_t i = 0; e->tags != NULL && i < e->n_tags; i++) {
+        const cJSON *tag_item = cJSON_GetArrayItem(tags, (int)i);
+        if (tag_item == NULL || tag_item->valuestring == NULL || e->tags[i] == NULL) {
+            return false;
+        }
+        if (strcmp(tag_item->valuestring, e->tags[i]) != 0) { return false; }
     }
     if (expect_noop_tag) {
         if (strcmp(cJSON_GetArrayItem(tags, (int)e->n_tags)->valuestring, "noop") != 0) { return false; }
@@ -722,6 +729,10 @@ static bool http_do_body(api_server_t *s, bool use_tcp, const char *method, cons
     }
     size_t hdr = (size_t)(sep - raw) + 4u;
     size_t blen = len - hdr;
+    if (blen > (size_t)16u * 1024u * 1024u) {
+        free(raw);
+        return false;
+    }
     char *body = malloc(blen + 1u);
     if (body == NULL) {
         free(raw);
@@ -1313,7 +1324,8 @@ TEST resource_contract_doc_limit_64k_boundary_and_single_skip(void) {
     firc_d2_strategy_free(s);
     char *over = two_asset_maxmeta_doc(raw1, raw2 + 1u, 1);
     ASSERT(over != NULL);
-    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    firc_d2_strategy_t sentinel = {0};
+    s = &sentinel;
     ASSERT_EQ(FIRC_ERR_LIMIT, firc_d2_strategy_compile(over, strlen(over), &s, &err));
     ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
     ASSERT(s == NULL);

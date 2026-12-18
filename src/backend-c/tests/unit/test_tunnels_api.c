@@ -289,6 +289,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     hx_t *h = calloc(1, sizeof *h);
     snprintf(h->dir, sizeof h->dir, "/tmp/firc_tunapi_XXXXXX");
     if (tmpdirs_make(h->dir) == NULL) {
+        free(h);
         return NULL;
     }
     snprintf(h->path, sizeof h->path, "%s/tunnels.yaml", h->dir);
@@ -308,7 +309,13 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     unsetenv("FAKE_STDIN_OUT");
     h->initial = initial;
     h->kernel = fake_rtnl_start(&h->rtnl);
-    if (h->kernel == NULL || firc_loop_create(&h->loop) != FIRC_OK) {
+    if (h->kernel == NULL) {
+        free(h);
+        return NULL;
+    }
+    if (firc_loop_create(&h->loop) != FIRC_OK) {
+        fake_rtnl_stop(h->kernel);
+        free(h);
         return NULL;
     }
     fake_rtnl_set_link_flags(h->kernel, link_flags);
@@ -359,7 +366,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     if (pthread_attr_init(&attr) != 0) {
         return NULL;
     }
-    if (pthread_attr_setstacksize(&attr, 1024u * 1024u) != 0) {
+    if (pthread_attr_setstacksize(&attr, (size_t)1024u * 1024u) != 0) {
         pthread_attr_destroy(&attr);
         return NULL;
     }
@@ -447,6 +454,7 @@ static void teardown(void *ud)
 static int connect_api(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { return -1; }
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(API_PORT);
@@ -1820,7 +1828,7 @@ static bool wait_desync_keys(const char *id, int want, int ms)
         call_api("GET", "/api/v1/tunnels/state", NULL, &ans);
         const cJSON *t = tunnel_named(ans, id);
         const cJSON *k = t != NULL ? at(t, "desyncKeys") : NULL;
-        bool hit = cJSON_IsNumber(k) && (int)k->valuedouble == want;
+        bool hit = k != NULL && cJSON_IsNumber(k) && (int)k->valuedouble == want;
         cJSON_Delete(ans);
         if (hit) {
             return true;
@@ -2549,6 +2557,7 @@ TEST a_subscription_with_own_headers_reads_its_state_and_cache_under_its_signatu
 static int hold_port(unsigned port)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { return -1; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in sa = {0};

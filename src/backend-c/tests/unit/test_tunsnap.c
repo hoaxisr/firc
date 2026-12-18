@@ -196,17 +196,9 @@ TEST cache_content_key_dedupe_refcount_and_generation_safety(void) {
     PASS();
 }
 
-TEST cache_limits_two_generations_four_mib_and_serialized_cap(void) {
-    const size_t two_mib = (size_t)2u * 1024u * 1024u;
-    uint8_t *a = malloc(two_mib);
-    uint8_t *b = malloc(two_mib);
-    uint8_t *over = malloc(two_mib + 1u);
-    ASSERT(a != NULL && b != NULL && over != NULL);
-    fill_pattern(a, two_mib, 1);
-    fill_pattern(b, two_mib, 2);
-    fill_pattern(over, two_mib + 1u, 3);
-    firc_tunsnap_cache_t *cache = firc_tunsnap_cache_new();
-    ASSERT(cache != NULL);
+static enum greatest_test_res check_cache_limits(firc_tunsnap_cache_t *cache, const uint8_t *a,
+                                                 const uint8_t *b, const uint8_t *over,
+                                                 size_t two_mib) {
     firc_strategy_error_t err;
     firc_tunsnap_handle_t *h1 = NULL;
     firc_tunsnap_handle_t *h2 = NULL;
@@ -249,18 +241,46 @@ TEST cache_limits_two_generations_four_mib_and_serialized_cap(void) {
     ASSERT_EQ(FIRC_OK, firc_tunsnap_cache_release(cache, h1, firc_tunsnap_handle_generation(h1), &err));
     ASSERT_EQ(FIRC_OK, firc_tunsnap_cache_release(cache, h3, firc_tunsnap_handle_generation(h3), &err));
     ASSERT(firc_tunsnap_cache_is_clean(cache));
+    PASS();
+}
+
+TEST cache_limits_two_generations_four_mib_and_serialized_cap(void) {
+    const size_t two_mib = (size_t)2u * 1024u * 1024u;
+    uint8_t *a = malloc(two_mib);
+    uint8_t *b = malloc(two_mib);
+    uint8_t *over = malloc(two_mib + 1u);
+    if (a == NULL || b == NULL || over == NULL) {
+        free(a);
+        free(b);
+        free(over);
+        a = NULL;
+        b = NULL;
+        over = NULL;
+    }
+    ASSERT(a != NULL && b != NULL && over != NULL);
+    fill_pattern(a, two_mib, 1);
+    fill_pattern(b, two_mib, 2);
+    fill_pattern(over, two_mib + 1u, 3);
+    firc_tunsnap_cache_t *cache = firc_tunsnap_cache_new();
+    if (cache == NULL) {
+        free(a);
+        free(b);
+        free(over);
+        a = NULL;
+        b = NULL;
+        over = NULL;
+    }
+    ASSERT(cache != NULL);
+    enum greatest_test_res res = check_cache_limits(cache, a, b, over, two_mib);
     firc_tunsnap_cache_free(cache);
     free(a);
     free(b);
     free(over);
-    PASS();
+    return res;
 }
 
-TEST export_real_memfd_and_unlinked_fallback_offsets_readonly(void) {
+static enum greatest_test_res check_export_real_memfd(uint8_t *data, uint8_t *readback) {
     const size_t len = 4096;
-    uint8_t *data = malloc(len);
-    uint8_t *readback = malloc(len);
-    ASSERT(data != NULL && readback != NULL);
     fill_pattern(data, len, 7);
     firc_tunsnap_cache_t *cache = firc_tunsnap_cache_new();
     ASSERT(cache != NULL);
@@ -324,9 +344,24 @@ TEST export_real_memfd_and_unlinked_fallback_offsets_readonly(void) {
     ASSERT_EQ(FIRC_OK, firc_tunsnap_cache_release(cache, h, firc_tunsnap_handle_generation(h), &err));
     ASSERT(firc_tunsnap_cache_is_clean(cache));
     firc_tunsnap_cache_free(cache);
+    PASS();
+}
+
+TEST export_real_memfd_and_unlinked_fallback_offsets_readonly(void) {
+    const size_t len = 4096;
+    uint8_t *data = malloc(len);
+    uint8_t *readback = malloc(len);
+    if (data == NULL || readback == NULL) {
+        free(data);
+        free(readback);
+        data = NULL;
+        readback = NULL;
+    }
+    ASSERT(data != NULL && readback != NULL);
+    enum greatest_test_res res = check_export_real_memfd(data, readback);
     free(data);
     free(readback);
-    PASS();
+    return res;
 }
 
 typedef struct hook_ctx {

@@ -287,16 +287,27 @@ TEST a_bad_refusal_code_is_other(void)
 TEST a_long_refusal_why_is_cut_on_a_letter(void)
 {
     char line[600], why[300] = "a";
-    for (int i = 0; i < 60; i++)
-        strcat(why, "\xd1\x8f");
+    size_t why_len = 1;
+    for (int i = 0; i < 60; i++) {
+        why[why_len] = (char)0xd1;
+        why[why_len + 1u] = (char)0x8f;
+        why_len += 2u;
+        why[why_len] = '\0';
+    }
     snprintf(line, sizeof line, "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"%s\"}", why);
     firc_tev_t e = parse(line);
     ASSERT_EQ(FIRC_TEV_REFUSED, e.kind);
     ASSERT_EQ(95u, strlen(e.why));
     ASSERT_EQ(0, memcmp(why, e.why, 95));
     why[1] = 0;
-    for (int i = 0; i < 60; i++)
-        strcat(why, "\xd1\x8f" "b");
+    why_len = 1;
+    for (int i = 0; i < 60; i++) {
+        why[why_len] = (char)0xd1;
+        why[why_len + 1u] = (char)0x8f;
+        why[why_len + 2u] = 'b';
+        why_len += 3u;
+        why[why_len] = '\0';
+    }
     snprintf(line, sizeof line, "{\"type\":\"refused\",\"line\":1,\"code\":\"parse\",\"why\":\"%s\"}", why);
     e = parse(line);
     ASSERT_EQ(94u, strlen(e.why));
@@ -885,8 +896,13 @@ TEST a_bad_check_code_is_other_and_a_bad_arg_absent(void)
 TEST a_long_check_arg_is_cut_on_a_letter(void)
 {
     char line[512], arg[200] = "";
-    for (int i = 0; i < 40; i++)
-        strcat(arg, "\xd1\x8f");
+    size_t arg_len = 0;
+    for (int i = 0; i < 40; i++) {
+        arg[arg_len] = (char)0xd1;
+        arg[arg_len + 1u] = (char)0x8f;
+        arg_len += 2u;
+        arg[arg_len] = '\0';
+    }
     snprintf(line, sizeof line, "{\"type\":\"check\",\"node\":\"n\",\"ok\":false,\"code\":\"quic_closed\",\"arg\":\"%s\"}",
              arg);
     firc_tev_t e = parse(line);

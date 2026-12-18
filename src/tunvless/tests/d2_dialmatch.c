@@ -461,7 +461,7 @@ static void test_applied_relay_zero_alloc(void) {
     g_now_ms = 1000;
     check("due commit", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("due applied next -1 (due stays armed)", -1, next);
-    check("applied sent hello", sizeof HELLO_WWW, g_fake.sent_len);
+    check("applied sent hello", sizeof HELLO_WWW, (long)(g_fake.sent_len));
     check_mem("applied bytes exact", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
     check("engine did not close owner fd", 0, g_fake.close_calls);
     check("owner fd still open", rfd, ops->fd(g_sess));
@@ -474,7 +474,7 @@ static void test_applied_relay_zero_alloc(void) {
           ops->send(&g_ctx, g_sess, &g_key, 0, relay_payload, sizeof relay_payload - 1u));
     check_ok("relay send pointer identity", g_fake.last_send_ptr == relay_payload);
     check("relay send appended", sizeof relay_payload - 1u,
-          g_fake.sent_len - sizeof HELLO_WWW);
+          (long)(g_fake.sent_len - sizeof HELLO_WWW));
     check_mem("relay send bytes", relay_payload, g_fake.sent + sizeof HELLO_WWW,
               sizeof relay_payload - 1u);
     int sc = g_fake.send_calls;
@@ -489,7 +489,7 @@ static void test_applied_relay_zero_alloc(void) {
     size_t got = 0;
     memset(rbuf, 0, sizeof rbuf);
     check("relay read", 0, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
-    check("relay read got", 15, got);
+    check("relay read got", 15, (long)(got));
     check_ok("relay read zero-copy pointer", rx == rbuf);
     check_mem("relay read bytes", "server-response", rbuf, 15);
     check("relay read EINTR retried", 2, g_fake.recv_calls);
@@ -503,7 +503,7 @@ static void test_applied_relay_zero_alloc(void) {
     check("relay deliver rejects udp", -1,
           ops->deliver(&g_ctx, g_sess, 1, rx, got, emit_capture, NULL));
     check("relay read EAGAIN no data", 0, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
-    check("relay read EAGAIN got 0", 0, got);
+    check("relay read EAGAIN got 0", 0, (long)(got));
     g_fake.recv_eof = 1;
     check("relay read EOF READ_CLOSED", READ_CLOSED,
           ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
@@ -542,12 +542,12 @@ static void test_committed_eagain_afterflight(void) {
     check("afterflight due EAGAIN", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("afterflight next EPOLLOUT 0", 0, next);
     check("afterflight first send EAGAIN", 1, g_fake.send_calls);
-    check("afterflight sent zero", 0, g_fake.sent_len);
+    check("afterflight sent zero", 0, (long)(g_fake.sent_len));
     fake_push(FS_EAGAIN, 0, 0);
     check("afterflight second due", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("afterflight second next 0", 0, next);
     check("afterflight no resend before writable", 2, g_fake.send_calls);
-    check("afterflight still zero bytes", 0, g_fake.sent_len);
+    check("afterflight still zero bytes", 0, (long)(g_fake.sent_len));
     /* After-flight queue accepted within the same 64 KiB stream quota. */
     check("afterflight queue accept", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"ABCD", 4));
@@ -572,7 +572,7 @@ static void test_committed_eagain_afterflight(void) {
     check_mem("afterflight partial prefix exact", HELLO_WWW, g_fake.sent, partial);
     check("afterflight complete due", SEND_OK, ops->due(g_sess, g_now_ms + 2, &next));
     check("afterflight complete next -1", -1, next);
-    check("afterflight total sent", sizeof HELLO_WWW + 4u, g_fake.sent_len);
+    check("afterflight total sent", sizeof HELLO_WWW + 4u, (long)(g_fake.sent_len));
     check_mem("afterflight plan+suffix exact", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
     check_mem("afterflight queued bytes", "ABCD", g_fake.sent + sizeof HELLO_WWW, 4);
     check("afterflight no close before owner close", 0, g_fake.close_calls);
@@ -597,7 +597,7 @@ static void test_clean_passthrough_drain(void) {
     fake_push(FS_EAGAIN, 0, 0);
     check("clean send fatal-free SEND_OK", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, garbage, sizeof garbage));
-    check("clean first bytes drained", 2, g_fake.sent_len);
+    check("clean first bytes drained", 2, (long)(g_fake.sent_len));
     check_mem("clean partial exact", garbage, g_fake.sent, 2);
     d2_pool_stats_t pending;
     (void)d2_pool_get_stats(&g_pool, &pending);
@@ -606,12 +606,12 @@ static void test_clean_passthrough_drain(void) {
     fake_push(FS_EAGAIN, 0, 0);
     check("clean drain pending send AGAIN", SEND_AGAIN,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"NEW", 3));
-    check("clean drain still 2 bytes", 2, g_fake.sent_len);
+    check("clean drain still 2 bytes", 2, (long)(g_fake.sent_len));
     int next = -1;
     g_now_ms = 1000;
     check("clean drain due", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("clean drain due next -1", -1, next);
-    check("clean original bytes intact", sizeof garbage, g_fake.sent_len);
+    check("clean original bytes intact", sizeof garbage, (long)(g_fake.sent_len));
     check_mem("clean full garbage exact", garbage, g_fake.sent, sizeof garbage);
     check_pool_empty("clean drain released owned/attempt");
     d2_pool_stats_t before;
@@ -620,7 +620,7 @@ static void test_clean_passthrough_drain(void) {
     check("clean relay send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, passthru, 3));
     check_ok("clean relay pointer identity", g_fake.last_send_ptr == passthru);
-    check("clean relay appended", sizeof garbage + 3u, g_fake.sent_len);
+    check("clean relay appended", sizeof garbage + 3u, (long)(g_fake.sent_len));
     check_mem("clean relay bytes", passthru, g_fake.sent + sizeof garbage, 3);
     d2_pool_stats_t after;
     (void)d2_pool_get_stats(&g_pool, &after);
@@ -641,7 +641,7 @@ static void test_local_error_clean_passthrough(void) {
     check("local-error-clean connect", 0, open_connected(0));
     check("local-error-clean send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, HELLO_WWW, sizeof HELLO_WWW));
-    check("local-error-clean passthrough bytes", sizeof HELLO_WWW, g_fake.sent_len);
+    check("local-error-clean passthrough bytes", sizeof HELLO_WWW, (long)(g_fake.sent_len));
     check_mem("local-error-clean original bytes", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
     check_pool_empty("local-error-clean pool released");
     int next = -1;
@@ -665,17 +665,21 @@ static void test_clean_collecting_overflow(void) {
     check("overflow connect", 0, open_connected(0));
     int rfd = ops->fd(g_sess);
     memset(g_big, 'a', sizeof g_big);
-    memcpy(g_big, "GET ", 4); /* plausible HTTP prefix keeps collecting until 64 KiB */
+    /* plausible HTTP prefix keeps collecting until 64 KiB */
+    g_big[0] = 'G';
+    g_big[1] = 'E';
+    g_big[2] = 'T';
+    g_big[3] = ' ';
     check("overflow first 64KiB send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, g_big, sizeof g_big));
-    check("overflow no send while collecting", 0, g_fake.sent_len);
+    check("overflow no send while collecting", 0, (long)(g_fake.sent_len));
     unsigned char extra = 'b';
     /* Clean result with n>0 but new bytes not held (exact-length mismatch):
      * manual adapter refuses/closes the flow instead of silently entering
      * passthrough on a retry. */
     check("overflow new byte clean mismatch fatal", SEND_FATAL,
           ops->send(&g_ctx, g_sess, &g_key, 0, &extra, 1));
-    check("overflow nothing sent", 0, g_fake.sent_len);
+    check("overflow nothing sent", 0, (long)(g_fake.sent_len));
     check("overflow closes fd once", 1, g_fake.close_calls);
     check("overflow real fd closed", 1, fd_is_closed(rfd));
     check("overflow session fd -1", -1, ops->fd(g_sess));
@@ -703,21 +707,21 @@ static void test_clean_timeout_due(void) {
     g_now_ms = 100;
     check("timeout send http prefix", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"GET ", 4));
-    check("timeout no send yet", 0, g_fake.sent_len);
+    check("timeout no send yet", 0, (long)(g_fake.sent_len));
     int next = 0;
     check("timeout due at first", SEND_OK, ops->due(g_sess, 100, &next));
     check("timeout timer 250", 250, next);
     check("timeout due before deadline", SEND_OK, ops->due(g_sess, 349, &next));
     check("timeout remaining 1", 1, next);
-    check("timeout no send before deadline", 0, g_fake.sent_len);
+    check("timeout no send before deadline", 0, (long)(g_fake.sent_len));
     check("timeout due expiry", SEND_OK, ops->due(g_sess, 350, &next));
     check("timeout expiry next -1", -1, next);
-    check("timeout passthrough bytes", 4, g_fake.sent_len);
+    check("timeout passthrough bytes", 4, (long)(g_fake.sent_len));
     check_mem("timeout passthrough exact", "GET ", g_fake.sent, 4);
     check_pool_empty("timeout pool released");
     check("timeout relay send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"x", 1));
-    check("timeout relay appended", 5, g_fake.sent_len);
+    check("timeout relay appended", 5, (long)(g_fake.sent_len));
     check("timeout close", 1, (ops->close(g_sess), g_fake.close_calls));
     close_listener();
     ctx_end(ir);
@@ -745,7 +749,7 @@ static void test_server_first(void) {
     const unsigned char *rx = NULL;
     size_t got = 0;
     check("server-first read", 0, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
-    check("server-first read got", 14, got);
+    check("server-first read got", 14, (long)(got));
     check_mem("server-first banner exact", "SSH-2.0-Test\r\n", rbuf, 14);
     g_emit_calls = 0;
     check("server-first deliver", 0,
@@ -753,7 +757,7 @@ static void test_server_first(void) {
     check_ok("server-first deliver exact", g_emit_calls == 1 && g_emit_len == 14);
     check("server-first relay send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"client", 6));
-    check("server-first relay sent", 6, g_fake.sent_len);
+    check("server-first relay sent", 6, (long)(g_fake.sent_len));
     (void)d2_pool_get_stats(&g_pool, &pst);
     check_ok("server-first still zero pool allocations", pst.alloc_calls == 0);
     check("server-first finish relay shutdown", SEND_OK, ops->finish(&g_ctx, g_sess));
@@ -771,13 +775,13 @@ static void test_server_first(void) {
     g_fake.recv_off = 0;
     got = 0;
     check("server-first read-first read", 0, ops->read(g_sess, rbuf, sizeof rbuf, &rx, &got));
-    check("server-first read-first got", 16, got);
+    check("server-first read-first got", 16, (long)(got));
     check_mem("server-first read-first banner", "220 smtp ready\r\n", rbuf, 16);
     check("server-first read-first send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"EHLO", 4));
-    check("server-first read-first sent", 4, g_fake.sent_len);
+    check("server-first read-first sent", 4, (long)(g_fake.sent_len));
     (void)d2_pool_get_stats(&g_pool, &pst);
-    check("server-first read-first no pool alloc", 0, pst.alloc_calls);
+    check("server-first read-first no pool alloc", 0, (long)(pst.alloc_calls));
     check("server-first read-first close", 1, (ops->close(g_sess), g_fake.close_calls));
     close_listener();
     ctx_end(ir);
@@ -828,7 +832,7 @@ static void test_post_commit_abort(void) {
     check("local-abort send hello", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, HELLO_WWW, sizeof HELLO_WWW));
     check("local-abort due fatal", SEND_FATAL, ops->due(g_sess, g_now_ms, &next));
-    check("local-abort sent zero", 0, g_fake.sent_len);
+    check("local-abort sent zero", 0, (long)(g_fake.sent_len));
     check_ok("local-abort sets RST linger", g_fake.linger_set &&
                                                 g_fake.linger.l_onoff == 1 &&
                                                 g_fake.linger.l_linger == 0);
@@ -855,12 +859,12 @@ static void test_finish_precommit(void) {
     g_now_ms = 100;
     check("finish collecting send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, (const unsigned char *)"GET ", 4));
-    check("finish collecting no send yet", 0, g_fake.sent_len);
+    check("finish collecting no send yet", 0, (long)(g_fake.sent_len));
     check("finish collecting ok", SEND_OK, ops->finish(&g_ctx, g_sess));
-    check("finish collecting sent original", 4, g_fake.sent_len);
+    check("finish collecting sent original", 4, (long)(g_fake.sent_len));
     check_mem("finish collecting bytes", "GET ", g_fake.sent, 4);
     check("finish collecting shutdown once", 1, g_fake.shutdown_calls);
-    check("finish collecting shutdown after bytes", 4, g_fake.shutdown_sent_len);
+    check("finish collecting shutdown after bytes", 4, (long)(g_fake.shutdown_sent_len));
     check("finish collecting shutdown how", SHUT_WR, g_fake.shutdown_how);
     check_pool_empty("finish collecting released");
     check("finish collecting close", 1, (ops->close(g_sess), g_fake.close_calls));
@@ -873,17 +877,17 @@ static void test_finish_precommit(void) {
     fake_push(FS_EAGAIN, 0, 0);
     check("finish pending send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, garbage, sizeof garbage));
-    check("finish pending no bytes yet", 0, g_fake.sent_len);
+    check("finish pending no bytes yet", 0, (long)(g_fake.sent_len));
     fake_push(FS_EAGAIN, 0, 0);
     check("finish pending finish ok", SEND_OK, ops->finish(&g_ctx, g_sess));
     check("finish pending shutdown still 0", 0, g_fake.shutdown_calls);
     int next = -1;
     check("finish pending due", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("finish pending due -1", -1, next);
-    check("finish pending sent original", sizeof garbage, g_fake.sent_len);
+    check("finish pending sent original", sizeof garbage, (long)(g_fake.sent_len));
     check_mem("finish pending bytes", garbage, g_fake.sent, sizeof garbage);
     check("finish pending shutdown once", 1, g_fake.shutdown_calls);
-    check("finish pending shutdown after drain", sizeof garbage, g_fake.shutdown_sent_len);
+    check("finish pending shutdown after drain", sizeof garbage, (long)(g_fake.shutdown_sent_len));
     check_pool_empty("finish pending released");
     check("finish pending finish after relay noop", SEND_OK, ops->finish(&g_ctx, g_sess));
     check("finish pending shutdown still once", 1, g_fake.shutdown_calls);
@@ -914,11 +918,11 @@ static void test_finish_committed_deferred(void) {
     check("finish committed no early shutdown", 0, g_fake.shutdown_calls);
     check("finish committed due rest", SEND_OK, ops->due(g_sess, 125, &next));
     check("finish committed due -1", -1, next);
-    check("finish committed sent all", sizeof HELLO_WWW, g_fake.sent_len);
+    check("finish committed sent all", sizeof HELLO_WWW, (long)(g_fake.sent_len));
     check_mem("finish committed bytes exact", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
     check("finish committed engine shutdown once", 1, g_fake.shutdown_calls);
     check("finish committed shutdown after all bytes",
-          sizeof HELLO_WWW, g_fake.shutdown_sent_len);
+          sizeof HELLO_WWW, (long)(g_fake.shutdown_sent_len));
     check_pool_empty("finish committed released");
     check("finish committed finish after relay", SEND_OK, ops->finish(&g_ctx, g_sess));
     check("finish committed shutdown still once", 1, g_fake.shutdown_calls);
@@ -980,7 +984,7 @@ static void test_first_send_data_alloc_failure(void) {
     check("data-alloc first send n=8192 fatal", SEND_FATAL,
           ops->send(&g_ctx, g_sess, &g_key, 0, g_big, 8192));
     check("data-alloc no bytes sent", 0, g_fake.send_calls);
-    check("data-alloc no direct fallback", 0, g_fake.sent_len);
+    check("data-alloc no direct fallback", 0, (long)(g_fake.sent_len));
     check("data-alloc closes fd once", 1, g_fake.close_calls);
     check("data-alloc real fd closed", 1, fd_is_closed(rfd));
     check("data-alloc session fd -1", -1, ops->fd(g_sess));
@@ -1017,11 +1021,11 @@ static void test_relay_partial_eagain_backpressure(void) {
     const struct dialer_ops *ops = &desync_dialer2;
     size_t base = 0;
     check("relay-bp apply", 0, apply_hello_relay(ops, &base));
-    check("relay-bp baseline hello", sizeof HELLO_WWW, base);
+    check("relay-bp baseline hello", sizeof HELLO_WWW, (long)(base));
     uint8_t chunkA[100], chunkB[40], chunkC[8];
-    for (size_t i = 0; i < sizeof chunkA; i++) chunkA[i] = (uint8_t)(i * 3u + 1u);
-    for (size_t i = 0; i < sizeof chunkB; i++) chunkB[i] = (uint8_t)(0x80u + i);
-    for (size_t i = 0; i < sizeof chunkC; i++) chunkC[i] = (uint8_t)(0x40u + i);
+    for (size_t i = 0; i < sizeof chunkA; i++) { chunkA[i] = (uint8_t)(i * 3u + 1u); }
+    for (size_t i = 0; i < sizeof chunkB; i++) { chunkB[i] = (uint8_t)(0x80u + i); }
+    for (size_t i = 0; i < sizeof chunkC; i++) { chunkC[i] = (uint8_t)(0x40u + i); }
     d2_pool_stats_t pool_before, pool_after;
     (void)d2_pool_get_stats(&g_pool, &pool_before);
 
@@ -1031,21 +1035,21 @@ static void test_relay_partial_eagain_backpressure(void) {
     fake_push(FS_EAGAIN, 0, 0);
     check("relay-bp partial send OK", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, chunkA, sizeof chunkA));
-    check("relay-bp partial wrote 13", base + 13u, g_fake.sent_len);
+    check("relay-bp partial wrote 13", (long)(base + 13u), (long)(g_fake.sent_len));
     check_mem("relay-bp partial prefix exact", chunkA, g_fake.sent + base, 13);
 
     /* New call while tail pending: flush attempt EAGAIN, accepted into tail. */
     fake_push(FS_EAGAIN, 0, 0);
     check("relay-bp append pending OK", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, chunkB, sizeof chunkB));
-    check("relay-bp append no new write", base + 13u, g_fake.sent_len);
+    check("relay-bp append no new write", (long)(base + 13u), (long)(g_fake.sent_len));
 
     /* Tail full / oversized call: SEND_AGAIN without writing new bytes. */
     fake_push(FS_EAGAIN, 0, 0);
     int calls_before = g_fake.send_calls;
     check("relay-bp full tail AGAIN", SEND_AGAIN,
           ops->send(&g_ctx, g_sess, &g_key, 0, g_big, sizeof g_big));
-    check("relay-bp full tail no write", base + 13u, g_fake.sent_len);
+    check("relay-bp full tail no write", (long)(base + 13u), (long)(g_fake.sent_len));
     check("relay-bp full tail only flush attempt", calls_before + 1,
           g_fake.send_calls);
 
@@ -1054,11 +1058,11 @@ static void test_relay_partial_eagain_backpressure(void) {
     int next = 0;
     check("relay-bp due pending", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("relay-bp due pending next 0", 0, next);
-    check("relay-bp due pending no write", base + 13u, g_fake.sent_len);
+    check("relay-bp due pending no write", (long)(base + 13u), (long)(g_fake.sent_len));
     check("relay-bp due flush", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("relay-bp due drained next -1", -1, next);
-    check("relay-bp drained length", base + sizeof chunkA + sizeof chunkB,
-          g_fake.sent_len);
+    check("relay-bp drained length", (long)(base + sizeof chunkA + sizeof chunkB),
+          (long)(g_fake.sent_len));
     check_mem("relay-bp chunkA exact", chunkA, g_fake.sent + base, sizeof chunkA);
     check_mem("relay-bp chunkB exact", chunkB, g_fake.sent + base + sizeof chunkA,
               sizeof chunkB);
@@ -1067,8 +1071,8 @@ static void test_relay_partial_eagain_backpressure(void) {
     check("relay-bp fast send", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, chunkC, sizeof chunkC));
     check_ok("relay-bp fast pointer identity", g_fake.last_send_ptr == chunkC);
-    check("relay-bp fast appended", base + sizeof chunkA + sizeof chunkB + sizeof chunkC,
-          g_fake.sent_len);
+    check("relay-bp fast appended", (long)(base + sizeof chunkA + sizeof chunkB + sizeof chunkC),
+          (long)(g_fake.sent_len));
     check_mem("relay-bp chunkC exact", chunkC,
               g_fake.sent + base + sizeof chunkA + sizeof chunkB, sizeof chunkC);
     (void)d2_pool_get_stats(&g_pool, &pool_after);
@@ -1098,12 +1102,12 @@ static void test_relay_finish_deferred_tail(void) {
     size_t base = 0;
     check("relay-fin apply", 0, apply_hello_relay(ops, &base));
     uint8_t chunk[20];
-    for (size_t i = 0; i < sizeof chunk; i++) chunk[i] = (uint8_t)(0x30u + i);
+    for (size_t i = 0; i < sizeof chunk; i++) { chunk[i] = (uint8_t)(0x30u + i); }
     fake_push(FS_OK, 5, 0);
     fake_push(FS_EAGAIN, 0, 0);
     check("relay-fin partial send OK", SEND_OK,
           ops->send(&g_ctx, g_sess, &g_key, 0, chunk, sizeof chunk));
-    check("relay-fin wrote 5", base + 5u, g_fake.sent_len);
+    check("relay-fin wrote 5", (long)(base + 5u), (long)(g_fake.sent_len));
     /* finish while tail pending: flush EAGAIN -> deferred, no shutdown yet. */
     fake_push(FS_EAGAIN, 0, 0);
     check("relay-fin finish deferred OK", SEND_OK, ops->finish(&g_ctx, g_sess));
@@ -1115,11 +1119,11 @@ static void test_relay_finish_deferred_tail(void) {
     check("relay-fin shutdown still deferred", 0, g_fake.shutdown_calls);
     check("relay-fin due drains", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("relay-fin due next -1", -1, next);
-    check("relay-fin total bytes", base + sizeof chunk, g_fake.sent_len);
+    check("relay-fin total bytes", (long)(base + sizeof chunk), (long)(g_fake.sent_len));
     check_mem("relay-fin bytes exact", chunk, g_fake.sent + base, sizeof chunk);
     check("relay-fin shutdown once after drain", 1, g_fake.shutdown_calls);
-    check("relay-fin shutdown after tail bytes", base + sizeof chunk,
-          g_fake.shutdown_sent_len);
+    check("relay-fin shutdown after tail bytes", (long)(base + sizeof chunk),
+          (long)(g_fake.shutdown_sent_len));
     check("relay-fin shutdown how", SHUT_WR, g_fake.shutdown_how);
     check("relay-fin finish again OK", SEND_OK, ops->finish(&g_ctx, g_sess));
     check("relay-fin no second shutdown", 1, g_fake.shutdown_calls);
@@ -1208,7 +1212,7 @@ static void test_relay_2mib_stream_partial_eagain(void) {
     check_ok("relay-2mib loop completed and exact call count", ok && off == total);
     int next = 0;
     for (unsigned n = 0; ok && n < 200000u; n++) {
-        if (ops->due(g_sess, g_now_ms, &next) != SEND_OK) { ok = 0; break; }
+        if (ops->due(g_sess, g_now_ms, &next) != SEND_OK) { break; }
         if (next != 0) { break; }
     }
     check("relay-2mib drained next -1", -1, next);
@@ -1254,6 +1258,12 @@ static void test_real_loopback_sys_io(void) {
     check("real-io ctx begin", 0, ctx_begin_with_io(ir, NULL));
     const struct dialer_ops *ops = &desync_dialer2;
     check("real-io connect", 0, open_connected(0));
+    if (g_listener < 0) {
+        ops->close(g_sess);
+        close_listener();
+        ctx_end(ir);
+        return;
+    }
     int peer = accept(g_listener, NULL, NULL);
     check_ok("real-io accept", peer >= 0);
     if (peer < 0) {
@@ -1290,7 +1300,7 @@ static void test_real_loopback_sys_io(void) {
     const unsigned char *gotp = NULL;
     size_t got = 0;
     check("real-io adapter read", 0, ops->read(g_sess, rx, sizeof rx, &gotp, &got));
-    check("real-io adapter read got", sizeof response - 1u, got);
+    check("real-io adapter read got", sizeof response - 1u, (long)(got));
     check_mem("real-io response exact", response, rx, sizeof response - 1u);
     g_emit_calls = 0;
     check("real-io deliver", 0,
@@ -1306,7 +1316,7 @@ static void test_real_loopback_sys_io(void) {
     size_t eofgot = 1;
     check("real-io adapter clean EOF READ_CLOSED", READ_CLOSED,
           ops->read(g_sess, rx, sizeof rx, &eofp, &eofgot));
-    check("real-io clean EOF got 0", 0, eofgot);
+    check("real-io clean EOF got 0", 0, (long)(eofgot));
     ops->close(g_sess);
     check("real-io fd closed", 1, fd_is_closed(rfd));
     (void)close(peer);
@@ -1340,7 +1350,7 @@ static void test_ipv6_flow_only(void) {
     int next = -1;
     check("ipv6 due applied", SEND_OK, ops->due(g_sess, g_now_ms, &next));
     check("ipv6 applied next -1", -1, next);
-    check("ipv6 applied bytes", sizeof HELLO_WWW, g_fake.sent_len);
+    check("ipv6 applied bytes", sizeof HELLO_WWW, (long)(g_fake.sent_len));
     check_mem("ipv6 applied exact", HELLO_WWW, g_fake.sent, sizeof HELLO_WWW);
     check_pool_empty("ipv6 pool released");
     check("ipv6 relay send", SEND_OK,

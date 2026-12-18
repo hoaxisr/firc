@@ -32,7 +32,8 @@ static firc_d2_strategy_t *compile_doc(const char *doc) {
 }
 
 TEST engine_availability_is_static_and_exact(void) {
-    const char *why = (const char *)(uintptr_t)1;
+    static const char sentinel[] = "unset";
+    const char *why = sentinel;
     ASSERT(firc_strategy_engine_available(FIRC_ENGINE_DESYNC1, &why));
     ASSERT(why == NULL || why[0] == '\0');
     ASSERT(firc_strategy_engine_available(FIRC_ENGINE_DESYNC1, NULL));
@@ -43,13 +44,17 @@ TEST engine_availability_is_static_and_exact(void) {
     ASSERT_STR_EQ("", why);
 
     /* Repeated calls are pure: no runtime state changes the answer. */
-    why = (const char *)(uintptr_t)1;
+    why = sentinel;
     ASSERT(firc_strategy_engine_available(FIRC_ENGINE_DESYNC2, &why));
     ASSERT_STR_EQ("", why);
     ASSERT(firc_strategy_engine_available(FIRC_ENGINE_DESYNC2, NULL));
 
     why = NULL;
-    ASSERT(!firc_strategy_engine_available((firc_strategy_engine_t)99, &why));
+    union {
+        int raw;
+        firc_strategy_engine_t engine;
+    } bad = {.raw = 99};
+    ASSERT(!firc_strategy_engine_available(bad.engine, &why));
     ASSERT(why != NULL && why[0] != '\0');
     PASS();
 }

@@ -1,8 +1,3 @@
-#if defined(__linux__)
-#define _GNU_SOURCE
-#else
-#define _POSIX_C_SOURCE 200809L
-#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -14,6 +9,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+long syscall(long number, ...);
 #endif
 
 #include "unit.h"
@@ -50,7 +46,7 @@ static uint8_t *read_fixture(const char *name, size_t *len_out) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
     if (sz < 0) { fclose(f); return NULL; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     uint8_t *buf = NULL;
     if (sz > 0) {
         buf = malloc((size_t)sz);
@@ -359,8 +355,8 @@ int main(void) {
     d2_entry_view_t view;
     check_ok("view D2", d2_registry_view_at(&reg, d2_index, &view));
     check_ok("view D2 pointer identity",
-             view.entry == d2_entry && view.ir == d2_entry->ir && view.d1 == NULL &&
-                 view.requirements == FIRC_D2_REQ_FLOW_STREAM);
+             d2_entry != NULL && view.entry == d2_entry && view.ir == d2_entry->ir &&
+                 view.d1 == NULL && view.requirements == FIRC_D2_REQ_FLOW_STREAM);
     check_ok("view D1", d2_registry_view_at(&reg, d1_index, &view));
     check_ok("view D1 pointer identity",
              view.entry == d1_entry && view.ir == NULL && view.d1 == &d1_entry->d1 &&
@@ -422,7 +418,7 @@ int main(void) {
     check_ok("manual flow id ok",
              FIRC_OK == d2_registry_validate_manual_id(&reg, d2_id, &manual_view, &err) &&
                  err.kind == FIRC_STRATEGY_ERROR_NONE);
-    check_ok("manual flow view", manual_view.entry == d2_entry &&
+    check_ok("manual flow view", d2_entry != NULL && manual_view.entry == d2_entry &&
                                      manual_view.ir == d2_entry->ir &&
                                      manual_view.requirements == FIRC_D2_REQ_FLOW_STREAM);
     check_ok("manual D1 id rejected",

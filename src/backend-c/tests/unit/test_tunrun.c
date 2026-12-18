@@ -1793,8 +1793,12 @@ TEST a_check_reason_is_cut_whole_characters_within_96_bytes(void)
     setenv("FAKE_MODE", "nodes", 1);
     char ev[512];
     char why[128] = "";
+    size_t why_len = 0;
     for (int i = 0; i < 50; i++) {
-        strcat(why, "\xd1\x8f");
+        why[why_len] = (char)0xd1;
+        why[why_len + 1u] = (char)0x8f;
+        why_len += 2u;
+        why[why_len] = '\0';
     }
     snprintf(ev, sizeof ev, "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":false,\"why\":\"%s\"}", why);
     setenv("FAKE_EVENTS", ev, 1);
@@ -1992,13 +1996,13 @@ TEST five_minutes_without_a_node_is_an_error_for_the_device(void)
     apply_yaml(&f, AB_LINKS "  - id: off\n    device: tunvless1\n    enable: false\n");
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "a", FIRC_TUN_ST_NO_NODE, 3000));
     run_ms(&f, 100);
-    g_watch_now += FIRC_TUNWATCH_AFTER_MS;
+    g_watch_now += (int64_t)FIRC_TUNWATCH_AFTER_MS;
     run_ms(&f, 100);
     ASSERT_EQ(1, journal_level_count(FIRC_LOG_ERROR, "tunvless0", "no node has worked for 5 min; groups on it fail closed"));
     ASSERT_EQ(0, journal_level_count(FIRC_LOG_ERROR, "tunvless1", "no node has worked for 5 min; groups on it fail closed"));
     setenv("FAKE_MODE", "ok", 1);
     unsetenv("FAKE_EVENTS");
-    g_watch_now += 60 * 1000;
+    g_watch_now += (int64_t)60 * 1000;
     ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
     ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
     run_ms(&f, 100);
@@ -2030,7 +2034,14 @@ TEST twenty_no_node_retries_leave_one_warning(void)
     firc_event_reset_for_test();
     static char evs[2048];
     evs[0] = 0;
-    for (int i = 0; i < 20; i++) { strcat(evs, i ? "\n{\"type\":\"no_node\",\"retry\":5}" : "{\"type\":\"no_node\",\"retry\":5}"); }
+    size_t evs_len = 0;
+    for (int i = 0; i < 20; i++) {
+        const char *part = i ? "\n{\"type\":\"no_node\",\"retry\":5}"
+                             : "{\"type\":\"no_node\",\"retry\":5}";
+        int n = snprintf(evs + evs_len, sizeof evs - evs_len, "%s", part);
+        if (n <= 0 || (size_t)n >= sizeof evs - evs_len) { break; }
+        evs_len += (size_t)n;
+    }
     setenv("FAKE_MODE", "nodes", 1);
     setenv("FAKE_EVENTS", evs, 1);
     apply_yaml(&f, AB_LINKS);
@@ -2062,7 +2073,7 @@ TEST the_watch_follows_the_childs_events(void)
     setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":5}", 1);
     apply_yaml(&f, AB_LINKS);
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "a", FIRC_TUN_ST_NO_NODE, 3000));
-    g_watch_now += FIRC_TUNWATCH_AFTER_MS;
+    g_watch_now += (int64_t)FIRC_TUNWATCH_AFTER_MS;
     ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
     ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "a", FIRC_TUN_ST_NO_NODE, 3000));
     run_ms(&f, 100);
@@ -6040,7 +6051,7 @@ static void flap(fx_t *f, int64_t *at)
     fake_rtnl_clear_routes(f->kernel);
     main_default(f, WAN_IF);
     for (int i = 1; i <= 7; i++) {
-        tick(f, *at + i * 1000);
+        tick(f, *at + (int64_t)i * 1000);
     }
     *at += 8000;
 }
@@ -6141,7 +6152,7 @@ TEST a_window_with_the_link_down_saves_no_route(void)
     ASSERT(pol_up(&f, IFF_UP));
     main_default(&f, WAN_IF);
     for (int i = 1; i <= 10; i++) {
-        tick(&f, i * 1000);
+        tick(&f, (int64_t)i * 1000);
     }
     ASSERT_FALSE(route_wanted());
     ASSERT_EQ(0u, g_fr.adds);
@@ -6239,7 +6250,7 @@ TEST no_save_until_main_was_checked(void)
     tick(&f, 3000);
     ASSERT_EQ(1, trips());
     for (int i = 4; i <= 9; i++) {
-        tick(&f, i * 1000);
+        tick(&f, (int64_t)i * 1000);
     }
     ASSERT_EQ(0u, checked());
     ASSERT_FALSE(g_fr.route_line);
@@ -6306,7 +6317,7 @@ TEST an_unchecked_route_is_withdrawn_while_the_link_is_down(void)
     ASSERT_FALSE(route_wanted());
     ASSERT_FALSE(g_fr.route_line);
     for (int i = 3; i <= 30; i++) {
-        tick(&f, i * 1000);
+        tick(&f, (int64_t)i * 1000);
     }
     ASSERT_FALSE(route_wanted());
     ASSERT_EQ(1u, g_fr.adds);
@@ -6348,7 +6359,7 @@ TEST a_saved_route_is_kept_while_the_link_comes_up(void)
     ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "t1", FIRC_TUN_ST_UP, 3000));
     main_default(&f, WAN_IF);
     for (int i = 1; i <= 5; i++) {
-        tick(&f, i * 1000);
+        tick(&f, (int64_t)i * 1000);
     }
     ASSERT(route_wanted());
     ASSERT(g_fr.route_line);
@@ -6375,7 +6386,7 @@ static void saved_start(fx_t *f, bool enable, bool unsaved, bool no_read)
     papply(f, true, enable);
     main_default(f, WAN_IF);
     for (int i = 1; i <= 5; i++) {
-        tick(f, i * 1000);
+        tick(f, (int64_t)i * 1000);
     }
 }
 
@@ -6440,7 +6451,7 @@ TEST a_restore_waits_for_the_link(void)
     main_default(&f, WAN_IF);
     carrier(&f, 3000, false);
     for (int i = 4; i <= 12; i++) {
-        tick(&f, i * 1000);
+        tick(&f, (int64_t)i * 1000);
     }
     ASSERT_FALSE(route_wanted());
     carrier(&f, 13000, true);
@@ -6477,13 +6488,13 @@ TEST a_latch_holds_until_its_tunnel_is_edited(void)
     ASSERT_EQ(1, levels(FIRC_LOG_ERROR, "router policies are off for it until the next edit"));
     papply(&f, true, true);
     for (int i = 0; i < 7; i++) {
-        tick(&f, at + i * 1000);
+        tick(&f, at + (int64_t)i * 1000);
     }
     ASSERT_FALSE(route_wanted());
     papply_desc(&f, "edited");
     tick(&f, at + 8000);
     for (int i = 9; i <= 15; i++) {
-        tick(&f, at + i * 1000);
+        tick(&f, at + (int64_t)i * 1000);
     }
     ASSERT(route_wanted());
     fx_down(&f);

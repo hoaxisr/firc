@@ -43,7 +43,7 @@ static uint8_t *read_fixture(const char *name, size_t *len_out) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
     if (sz < 0) { fclose(f); return NULL; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     uint8_t *buf = malloc((size_t)sz > 0 ? (size_t)sz : 1u);
     if (buf == NULL) { fclose(f); return NULL; }
     if (sz > 0 && fread(buf, 1u, (size_t)sz, f) != (size_t)sz) {
@@ -111,6 +111,11 @@ static void capture_stdout(char *out, size_t cap, void (*fn)(void)) {
     out[0] = 0;
     if (cap == 0 || pipe(p) != 0) { return; }
     int saved = dup(1);
+    if (saved < 0) {
+        close(p[0]);
+        close(p[1]);
+        return;
+    }
     (void)dup2(p[1], 1);
     fn();
     (void)dup2(saved, 1);

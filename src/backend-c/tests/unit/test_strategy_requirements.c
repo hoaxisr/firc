@@ -62,19 +62,36 @@ static firc_d2_stage_t *mut_stage(firc_d2_ir_t *ir, uint32_t index) {
     return &((firc_d2_stage_t *)((uint8_t *)ir + ir->stages_off))[index];
 }
 
+static enum greatest_test_res check_flow_only_ir(firc_d2_ir_t *ir) {
+    uint32_t req = 0;
+    char why[128] = "";
+    ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, why, sizeof why));
+    ASSERT_EQ(FIRC_D2_REQ_FLOW_STREAM, req);
+    ASSERT_EQ(0u, req & FIRC_D2_REQ_RAW_MASK);
+    ASSERT_EQ(req, firc_d2_requirements(ir));
+    PASS();
+}
+
 TEST flow_only_strategies_require_flow_stream_only(void) {
     const char *docs[] = {SPLIT_DOC, TLSREC_SPLIT_DOC};
     for (size_t i = 0; i < sizeof docs / sizeof docs[0]; i++) {
         firc_d2_ir_t *ir = compile_ir_copy(docs[i]);
         ASSERT(ir != NULL);
-        uint32_t req = 0;
-        char why[128] = "";
-        ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, why, sizeof why));
-        ASSERT_EQ(FIRC_D2_REQ_FLOW_STREAM, req);
-        ASSERT_EQ(0u, req & FIRC_D2_REQ_RAW_MASK);
-        ASSERT_EQ(req, firc_d2_requirements(ir));
+        enum greatest_test_res res = check_flow_only_ir(ir);
         free(ir);
+        if (res != GREATEST_TEST_RES_PASS) { return res; }
     }
+    PASS();
+}
+
+static enum greatest_test_res check_raw_stage_ir(firc_d2_ir_t *ir) {
+    uint32_t req = 0;
+    char why[128] = "";
+    ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, why, sizeof why));
+    ASSERT_EQ(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_IPV4 |
+                  FIRC_D2_REQ_TCP_REPAIR_SENDQ | FIRC_D2_REQ_REPAIR_NO_WP,
+              req);
+    ASSERT_EQ(req, firc_d2_requirements(ir));
     PASS();
 }
 
@@ -83,21 +100,14 @@ TEST raw_stage_operations_require_raw_bits(void) {
     for (size_t i = 0; i < sizeof docs / sizeof docs[0]; i++) {
         firc_d2_ir_t *ir = compile_ir_copy(docs[i]);
         ASSERT(ir != NULL);
-        uint32_t req = 0;
-        char why[128] = "";
-        ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, why, sizeof why));
-        ASSERT_EQ(FIRC_D2_REQ_FLOW_STREAM | FIRC_D2_REQ_RAW_IPV4 |
-                      FIRC_D2_REQ_TCP_REPAIR_SENDQ | FIRC_D2_REQ_REPAIR_NO_WP,
-                  req);
-        ASSERT_EQ(req, firc_d2_requirements(ir));
+        enum greatest_test_res res = check_raw_stage_ir(ir);
         free(ir);
+        if (res != GREATEST_TEST_RES_PASS) { return res; }
     }
     PASS();
 }
 
-TEST unsupported_combinations_are_rejected_safely(void) {
-    firc_d2_ir_t *ir = compile_ir_copy(SPLIT_DOC);
-    ASSERT(ir != NULL);
+static enum greatest_test_res check_unsupported_ir(firc_d2_ir_t *ir) {
     uint32_t req = 0xffffffffu;
     char why[128] = "";
     ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, why, sizeof why));
@@ -155,7 +165,15 @@ TEST unsupported_combinations_are_rejected_safely(void) {
     ASSERT_EQ(0u, firc_d2_requirements(NULL));
     ASSERT_EQ(FIRC_OK, firc_d2_requirements_derive(ir, &req, NULL, 0));
     ASSERT_EQ(FIRC_D2_REQ_FLOW_STREAM, req);
+    PASS();
+}
+
+TEST unsupported_combinations_are_rejected_safely(void) {
+    firc_d2_ir_t *ir = compile_ir_copy(SPLIT_DOC);
+    ASSERT(ir != NULL);
+    enum greatest_test_res res = check_unsupported_ir(ir);
     free(ir);
+    if (res != GREATEST_TEST_RES_PASS) { return res; }
     PASS();
 }
 

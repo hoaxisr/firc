@@ -6912,7 +6912,10 @@ static char *read_bin_file(const char *path, size_t *out_len)
         fclose(f);
         return NULL;
     }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
     char *buf = malloc((size_t)n + 1);
     if (buf == NULL) {
         fclose(f);
@@ -6975,7 +6978,7 @@ static const char *host_d2_id(const firc_strategy_snapshot_host_t *host, char *o
  * min and max registry sizes. */
 static char *make_maxmeta_flow_doc(size_t desc_len, int pos)
 {
-    size_t cap = 512u + 128u + desc_len + 16u * 40u + 1024u;
+    size_t cap = 512u + 128u + desc_len + (size_t)16u * 40u + 1024u;
     char *d = malloc(cap);
     if (d == NULL) {
         return NULL;
@@ -7461,7 +7464,8 @@ TEST d2_timeout_keeps_reservation_until_confirmed_reap_and_releases_gate(void)
     PASS();
 }
 
-TEST d2_overlap_old_serves_until_prepared_and_applied_state_delays(void)
+static enum greatest_test_res run_d2_overlap_old_serves_until_prepared_and_applied_state_delays(
+    char *doc_a, char *doc_b)
 {
     /* catches: killing old before new decode/probe, confirming new early, exposing
        new applied strategy before old reaped, or d2start sent before old reap */
@@ -7471,11 +7475,8 @@ TEST d2_overlap_old_serves_until_prepared_and_applied_state_delays(void)
     snprintf(hold, sizeof hold, "%s/hold", g_dir);
     snprintf(oldpid_path, sizeof oldpid_path, "%s/oldpid", g_dir);
     snprintf(result_path, sizeof result_path, "%s/start_result", g_dir);
-    char *doc_a = make_flow_doc("Overlap A", 1);
-    char *doc_b = make_flow_doc("Overlap B", 2);
     const char *docs_a[1] = {doc_a};
     const char *docs_b[1] = {doc_b};
-    ASSERT(doc_a != NULL && doc_b != NULL);
     firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
     firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
     ASSERT(host_a != NULL && host_b != NULL);
@@ -7568,11 +7569,27 @@ TEST d2_overlap_old_serves_until_prepared_and_applied_state_delays(void)
     rec_close(&r);
     firc_strategy_snapshot_host_free(host_a);
     firc_strategy_snapshot_host_free(host_b);
-    free(doc_a);
-    free(doc_b);
     ASSERT(no_children());
     env_teardown();
     PASS();
+}
+
+TEST d2_overlap_old_serves_until_prepared_and_applied_state_delays(void)
+{
+    char *doc_a = make_flow_doc("Overlap A", 1);
+    char *doc_b = make_flow_doc("Overlap B", 2);
+    if (doc_a == NULL || doc_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        doc_a = NULL;
+        doc_b = NULL;
+    }
+    ASSERT(doc_a != NULL && doc_b != NULL);
+    enum greatest_test_res res = run_d2_overlap_old_serves_until_prepared_and_applied_state_delays(
+        doc_a, doc_b);
+    free(doc_a);
+    free(doc_b);
+    return res;
 }
 
 TEST d2_overlap_pre_prepared_failure_keeps_old_untouched(void)
@@ -7709,7 +7726,8 @@ TEST d2_overlap_post_prepared_failure_rolls_back_old(void)
     PASS();
 }
 
-TEST d2_overlap_rollback_uses_immutable_last_good_across_host_change(void)
+static enum greatest_test_res run_d2_overlap_rollback_uses_immutable_last_good_across_host_change(
+    char *doc_a, char *doc_b)
 {
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
     env_setup("desync");
@@ -7717,9 +7735,6 @@ TEST d2_overlap_rollback_uses_immutable_last_good_across_host_change(void)
     setenv("FAKE_D2_FAIL_RUN", "2", 1);
     setenv("FAKE_D2_KIND", "other", 1);
     setenv("FAKE_D2_WHY", "new snapshot failed after handoff", 1);
-    char *doc_a = make_flow_doc("Swap A", 1);
-    char *doc_b = make_flow_doc("Swap B", 2);
-    ASSERT(doc_a != NULL && doc_b != NULL);
     const char *docs_a[1] = {doc_a};
     const char *docs_b[1] = {doc_b};
     firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
@@ -7779,11 +7794,27 @@ TEST d2_overlap_rollback_uses_immutable_last_good_across_host_change(void)
     rec_close(&r);
     firc_strategy_snapshot_host_free(host_a);
     firc_strategy_snapshot_host_free(host_b);
-    free(doc_a);
-    free(doc_b);
     ASSERT(no_children());
     env_teardown();
     PASS();
+}
+
+TEST d2_overlap_rollback_uses_immutable_last_good_across_host_change(void)
+{
+    char *doc_a = make_flow_doc("Swap A", 1);
+    char *doc_b = make_flow_doc("Swap B", 2);
+    if (doc_a == NULL || doc_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        doc_a = NULL;
+        doc_b = NULL;
+    }
+    ASSERT(doc_a != NULL && doc_b != NULL);
+    enum greatest_test_res res =
+        run_d2_overlap_rollback_uses_immutable_last_good_across_host_change(doc_a, doc_b);
+    free(doc_a);
+    free(doc_b);
+    return res;
 }
 
 TEST d2_rollback_failure_stops_without_loop(void)
@@ -8121,14 +8152,11 @@ TEST d2_crash_after_ready_releases_reservation_on_reap_and_keeps_last_good(void)
     PASS();
 }
 
-TEST d2_cache_content_dedupe_generations_and_limits(void)
+static enum greatest_test_res run_d2_cache_content_dedupe_generations_and_limits(
+    char *doc_a, char *doc_b, char *doc_c)
 {
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
     env_setup("desync");
-    char *doc_a = make_flow_doc("Cache A", 1);
-    char *doc_b = make_flow_doc("Cache B", 2);
-    char *doc_c = make_flow_doc("Cache C", 3);
-    ASSERT(doc_a != NULL && doc_b != NULL && doc_c != NULL);
     const char *docs_a[1] = {doc_a};
     const char *docs_b[1] = {doc_b};
     const char *docs_c[1] = {doc_c};
@@ -8218,12 +8246,31 @@ TEST d2_cache_content_dedupe_generations_and_limits(void)
     firc_strategy_snapshot_host_free(host_a);
     firc_strategy_snapshot_host_free(host_b);
     firc_strategy_snapshot_host_free(host_c);
-    free(doc_a);
-    free(doc_b);
-    free(doc_c);
     ASSERT(no_children());
     env_teardown();
     PASS();
+}
+
+TEST d2_cache_content_dedupe_generations_and_limits(void)
+{
+    char *doc_a = make_flow_doc("Cache A", 1);
+    char *doc_b = make_flow_doc("Cache B", 2);
+    char *doc_c = make_flow_doc("Cache C", 3);
+    if (doc_a == NULL || doc_b == NULL || doc_c == NULL) {
+        free(doc_a);
+        free(doc_b);
+        free(doc_c);
+        doc_a = NULL;
+        doc_b = NULL;
+        doc_c = NULL;
+    }
+    ASSERT(doc_a != NULL && doc_b != NULL && doc_c != NULL);
+    enum greatest_test_res res =
+        run_d2_cache_content_dedupe_generations_and_limits(doc_a, doc_b, doc_c);
+    free(doc_a);
+    free(doc_b);
+    free(doc_c);
+    return res;
 }
 
 static bool apply_waves(rec_t *r, firc_tunnel_t *tuns, size_t total, size_t batch)
@@ -8244,7 +8291,8 @@ static bool apply_waves(rec_t *r, firc_tunnel_t *tuns, size_t total, size_t batc
     return true;
 }
 
-TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
+static enum greatest_test_res run_d2_budget_overlap_stop_first_and_refusal_before_old_stop(
+    char *small_doc)
 {
     /* Full 4 MiB ledger test with real snapshots built from 32 max-metadata
        flow-only strategies and enough tunnels to cross 4 MiB:
@@ -8253,8 +8301,6 @@ TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
        - with a full ledger of others + a small old tunnel, restart to the large
          snapshot is refused before old is stopped or its reservation released. */
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
-    char *small_doc = make_flow_doc("Budget Small", 1);
-    ASSERT(small_doc != NULL);
     const char *small_list[1] = {small_doc};
     firc_strategy_snapshot_host_t *host_small = host_from_docs(small_list, 1);
     ASSERT(host_small != NULL);
@@ -8443,10 +8489,23 @@ TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
     for (size_t i = 0; i < 32; i++) {
         free(big_docs[i]);
     }
-    free(small_doc);
     ASSERT(no_children());
     env_teardown();
     PASS();
+}
+
+TEST d2_budget_overlap_stop_first_and_refusal_before_old_stop(void)
+{
+    char *small_doc = make_flow_doc("Budget Small", 1);
+    if (small_doc == NULL) {
+        free(small_doc);
+        small_doc = NULL;
+    }
+    ASSERT(small_doc != NULL);
+    enum greatest_test_res res =
+        run_d2_budget_overlap_stop_first_and_refusal_before_old_stop(small_doc);
+    free(small_doc);
+    return res;
 }
 
 GREATEST_MAIN_DEFS();

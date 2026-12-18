@@ -240,7 +240,7 @@ static bool load_fixture_ir(const char *name, d2_registry_t *reg, d2_entry_view_
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     long sz = ftell(f);
     if (sz <= 0) { fclose(f); return false; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
     uint8_t *data = malloc((size_t)sz);
     if (data == NULL) { fclose(f); return false; }
     bool ok = fread(data, 1u, (size_t)sz, f) == (size_t)sz;
@@ -381,7 +381,10 @@ static void test_open_empty_and_timeout(void) {
     check_ok("reopen valid", open_att(&g_att, &g_pool, ir, 443) == D2_OK);
     static uint8_t big[65537];
     memset(big, 'G', sizeof big);
-    memcpy(big, "GET ", 4);
+    big[0] = 'G';
+    big[1] = 'E';
+    big[2] = 'T';
+    big[3] = ' ';
     check("oversize first send fatal", D2_SEND_FATAL,
           d2_attempt_send(&g_att, big, sizeof big, 100));
     check("oversize first send NA", D2_RESULT_NOT_APPLICABLE,
@@ -401,7 +404,7 @@ static void test_open_empty_and_timeout(void) {
           d2_attempt_send(&g_att, ssh, sizeof ssh - 1u, 200));
     check("ssh result NA", D2_RESULT_NOT_APPLICABLE, d2_attempt_peek_result(&g_att));
     owned = d2_attempt_owned_bytes(&g_att, &owned_len);
-    check("ssh owned len exact", sizeof ssh - 1u, owned_len);
+    check("ssh owned len exact", sizeof ssh - 1u, (long)(owned_len));
     check_mem("ssh owned original bytes", ssh, owned, sizeof ssh - 1u);
     check("ssh no socket sends", 0, fs.send_calls);
     check("ssh fd open", FAKE_FD, d2_attempt_fd(&g_att));
@@ -433,7 +436,7 @@ static void test_open_empty_and_timeout(void) {
     check("timeout result NA", D2_RESULT_NOT_APPLICABLE, d2_attempt_peek_result(&g_att));
     check("timeout due after -2", -2, next);
     owned = d2_attempt_owned_bytes(&g_att, &owned_len);
-    check("timeout owned len", 9, owned_len);
+    check("timeout owned len", 9, (long)(owned_len));
     check_mem("timeout owned bytes", "GET /host", owned, 9);
     check("timeout no send", 0, fs.send_calls);
     check("timeout fd open", FAKE_FD, d2_attempt_fd(&g_att));
@@ -484,7 +487,7 @@ static void test_first_byte_no_pool_and_backpressure(void) {
     d2_pool_stats_t after;
     d2_pool_get_stats(&small, &after);
     check("first byte no pool accounting unchanged",
-          before.used_bytes, after.used_bytes);
+          (long)(before.used_bytes), (long)(after.used_bytes));
     int next = 0;
     check("first byte no pool due -2", D2_OK, d2_attempt_due(&g_att, 1000, &next));
     check("first byte no pool next -2", -2, next);
@@ -495,7 +498,7 @@ static void test_first_byte_no_pool_and_backpressure(void) {
     check("tiny blocker release", 1, d2_pool_release(&small, block));
     d2_pool_stats_t finalst;
     d2_pool_get_stats(&small, &finalst);
-    check("tiny pool zero", 0, finalst.used_bytes);
+    check("tiny pool zero", 0, (long)(finalst.used_bytes));
     d2_pool_destroy(&small);
 
     /* After first accepted byte: growth failure -> SEND_AGAIN no copy, timeout clean. */
@@ -514,8 +517,8 @@ static void test_first_byte_no_pool_and_backpressure(void) {
           d2_attempt_send(&g_att, chunk, sizeof chunk, 501));
     d2_pool_stats_t mid_after;
     d2_pool_get_stats(&mid, &mid_after);
-    check("backpressure no alloc/copy", mid_before.used_bytes, mid_after.used_bytes);
-    check("backpressure accepted len unchanged", 4, g_att.accepted_len);
+    check("backpressure no alloc/copy", (long)(mid_before.used_bytes), (long)(mid_after.used_bytes));
+    check("backpressure accepted len unchanged", 4, (long)(g_att.accepted_len));
     check("mid no result yet", D2_RESULT_NONE, d2_attempt_peek_result(&g_att));
     next = -1;
     check("mid due armed", D2_OK, d2_attempt_due(&g_att, 501, &next));
@@ -528,7 +531,7 @@ static void test_first_byte_no_pool_and_backpressure(void) {
     check_ok("mid release owned", d2_attempt_owned_bytes_release(&g_att));
     d2_pool_stats_t mid_end;
     d2_pool_get_stats(&mid, &mid_end);
-    check("mid pool zero after release", 0, mid_end.used_bytes);
+    check("mid pool zero after release", 0, (long)(mid_end.used_bytes));
     check("mid close", D2_OK, d2_attempt_close(&g_att, 751));
     d2_pool_destroy(&mid);
     free(ir);
@@ -565,7 +568,7 @@ static void test_plan_wait_and_raw_clean(void) {
     }
     check("wait expiry result clean", D2_RESULT_LOCAL_ERROR_CLEAN,
           d2_attempt_peek_result(&g_att));
-    check("wait expiry happened at admit deadline", 3000, now);
+    check("wait expiry happened at admit deadline", 3000, (long)(now));
     check_ok("wait retries bounded (no busy loop)", calls <= 25);
     check("wait expiry no sends", 0, fs.send_calls);
     size_t olen = 0;
@@ -576,7 +579,7 @@ static void test_plan_wait_and_raw_clean(void) {
     check_ok("wait release", d2_attempt_owned_bytes_release(&g_att));
     d2_pool_stats_t wst;
     d2_pool_get_stats(&wp, &wst);
-    check("wait pool zero", 0, wst.used_bytes);
+    check("wait pool zero", 0, (long)(wst.used_bytes));
     check("wait close", D2_OK, d2_attempt_close(&g_att, now));
     d2_pool_destroy(&wp);
 
@@ -605,12 +608,12 @@ static void test_plan_wait_and_raw_clean(void) {
     check("free due commit", D2_OK, d2_attempt_due(&g_att, 150, &next));
     check("free applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
     check("free next -2", -2, next);
-    check("free sent hello", sizeof g_hello, fs.sent_len);
+    check("free sent hello", sizeof g_hello, (long)(fs.sent_len));
     check_mem("free sent bytes", g_hello, fs.sent, sizeof g_hello);
     check("free fd open", FAKE_FD, d2_attempt_fd(&g_att));
     d2_pool_stats_t fst;
     d2_pool_get_stats(&fp, &fst);
-    check("free pool zero after applied", 0, fst.used_bytes);
+    check("free pool zero after applied", 0, (long)(fst.used_bytes));
     check("free close", D2_OK, d2_attempt_close(&g_att, 151));
     check("free no fd close", 0, fs.close_calls);
     d2_pool_destroy(&fp);
@@ -620,7 +623,7 @@ static void test_plan_wait_and_raw_clean(void) {
     fake_reset();
     pool_setup();
     d2_registry_t reg;
-    d2_entry_view_t view;
+    d2_entry_view_t view = {0};
     check_ok("raw fixture load", load_fixture_ir("d2_raw.snap", &reg, &view));
     if (view.ir != NULL) {
         check_ok("raw fixture open", open_att(&g_att, &g_pool, view.ir, 443) == D2_OK);
@@ -664,14 +667,14 @@ static void test_split_execution_partial_eagain_eintr(void) {
     check("exec due commit", D2_OK, d2_attempt_due(&g_att, 100, &next));
     check("exec committed", D2_PHASE_COMMITTED, d2_attempt_phase(&g_att));
     check("exec no result", D2_RESULT_NONE, d2_attempt_peek_result(&g_att));
-    check("exec sent partial 3", 3, fs.sent_len);
+    check("exec sent partial 3", 3, (long)(fs.sent_len));
     check_mem("exec partial bytes", g_hello, fs.sent, 3);
     check("exec send calls EINTR+partials+EAGAIN", 4, fs.send_calls);
     check("exec next writable 0", 0, next);
     /* EAGAIN again at same time: still no resend, one call per step. */
     fake_push(FK_EAGAIN, 0, 0);
     check("exec due eagain", D2_OK, d2_attempt_due(&g_att, 100, &next));
-    check("exec still 3 bytes", 3, fs.sent_len);
+    check("exec still 3 bytes", 3, (long)(fs.sent_len));
     check("exec next still 0", 0, next);
     check("exec no duplicate after eagain", 5, fs.send_calls);
     /* Allow writes with default chunk 5: one pass retries remaining but stops at quantum? */
@@ -679,14 +682,14 @@ static void test_split_execution_partial_eagain_eintr(void) {
     check("exec due writable", D2_OK, d2_attempt_due(&g_att, 101, &next));
     check("exec applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
     check("exec next -2", -2, next);
-    check("exec sent total", sizeof g_hello, fs.sent_len);
+    check("exec sent total", sizeof g_hello, (long)(fs.sent_len));
     check_mem("exec full stream exact", g_hello, fs.sent, sizeof g_hello);
     check("exec phase relay", D2_PHASE_RELAY, d2_attempt_phase(&g_att));
     check("exec fd open", FAKE_FD, d2_attempt_fd(&g_att));
     check_ok("exec no close/linger", fs.close_calls == 0 && !fs.linger_set);
     check("exec flags zero", 0, fs.flags_seen_nonzero);
-    check("exec data quota zero", 0, g_att.data_q.used_bytes);
-    check("exec plan quota zero", 0, g_att.plan_q.used_bytes);
+    check("exec data quota zero", 0, (long)(g_att.data_q.used_bytes));
+    check("exec plan quota zero", 0, (long)(g_att.plan_q.used_bytes));
     check_pool_released("exec pool released on applied");
     /* One-shot result. */
     enum d2_attempt_result res = D2_RESULT_NONE;
@@ -702,7 +705,7 @@ static void test_split_execution_partial_eagain_eintr(void) {
     ssize_t sn = d2_attempt_relay_send(&g_att, relay_bytes, sizeof relay_bytes - 1u);
     check("relay send count", sizeof relay_bytes - 1u, sn);
     check_ok("relay send pointer identity", fs.last_send_ptr == relay_bytes);
-    check("relay send appended", sizeof relay_bytes - 1u, fs.sent_len - sent_before);
+    check("relay send appended", sizeof relay_bytes - 1u, (long)(fs.sent_len - sent_before));
     check_mem("relay send bytes", relay_bytes, fs.sent + sent_before, sizeof relay_bytes - 1u);
     /* Relay recv direct. */
     memcpy(fs.recv_data, "server", 6);
@@ -741,9 +744,16 @@ static void test_quantum_and_delays(void) {
     pool_setup();
     /* 40KiB HTTP header to exercise 32KiB quantum cap. */
     static uint8_t req[40960];
-    memcpy(req, "GET /", 5);
+    req[0] = 'G';
+    req[1] = 'E';
+    req[2] = 'T';
+    req[3] = ' ';
+    req[4] = '/';
     memset(req + 5, 'a', sizeof req - 5u - 4u);
-    memcpy(req + sizeof req - 4u, "\r\n\r\n", 4);
+    req[sizeof req - 4u] = '\r';
+    req[sizeof req - 3u] = '\n';
+    req[sizeof req - 2u] = '\r';
+    req[sizeof req - 1u] = '\n';
     const uint8_t hb[] = {FIRC_D2_POS_NUM};
     const int32_t hv[] = {10};
     firc_d2_ir_t *hir = make_split_ir(FIRC_D2_PAYLOAD_HTTP_REQ, 0, hb, hv, 1);
@@ -755,13 +765,13 @@ static void test_quantum_and_delays(void) {
         int next = -1;
         check("quantum step1 due", D2_OK, d2_attempt_due(&g_att, 100, &next));
         check("quantum step1 committed", D2_PHASE_COMMITTED, d2_attempt_phase(&g_att));
-        check("quantum step1 sent 32KiB", D2_QUANTUM_BYTES, fs.sent_len);
+        check("quantum step1 sent 32KiB", D2_QUANTUM_BYTES, (long)(fs.sent_len));
         check("quantum step1 next 0", 0, next);
         check("quantum no result yet", D2_RESULT_NONE, d2_attempt_peek_result(&g_att));
         check("quantum step2 due", D2_OK, d2_attempt_due(&g_att, 100, &next));
         check("quantum applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
         check("quantum next -2", -2, next);
-        check("quantum total len", sizeof req, fs.sent_len);
+        check("quantum total len", sizeof req, (long)(fs.sent_len));
         check_mem("quantum exact bytes", req, fs.sent, sizeof req);
         check_pool_released("quantum pool released");
         check("quantum close", D2_OK, d2_attempt_close(&g_att, 101));
@@ -779,23 +789,23 @@ static void test_quantum_and_delays(void) {
     check("delay send", D2_SEND_OK, d2_attempt_send(&g_att, g_hello, sizeof g_hello, 100));
     int next = -1;
     check("delay due commit", D2_OK, d2_attempt_due(&g_att, 100, &next));
-    check("delay part0 sent", 1, fs.sent_len);
+    check("delay part0 sent", 1, (long)(fs.sent_len));
     check("delay armed 25", 25, next);
     check("delay phase committed", D2_PHASE_COMMITTED, d2_attempt_phase(&g_att));
     check("delay due early", D2_OK, d2_attempt_due(&g_att, 110, &next));
     check("delay remaining 15", 15, next);
-    check("delay no send before due", 1, fs.sent_len);
+    check("delay no send before due", 1, (long)(fs.sent_len));
     check("delay repeated due no reset", D2_OK, d2_attempt_due(&g_att, 110, &next));
     check("delay still 15", 15, next);
     check("delay at 125", D2_OK, d2_attempt_due(&g_att, 125, &next));
-    check("delay part1 sent total 68", 68, fs.sent_len);
+    check("delay part1 sent total 68", 68, (long)(fs.sent_len));
     check("delay armed next 25", 25, next);
     check("delay at 149", D2_OK, d2_attempt_due(&g_att, 149, &next));
     check("delay remaining 1", 1, next);
     check("delay at 150", D2_OK, d2_attempt_due(&g_att, 150, &next));
     check("delay applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
     check("delay next -2", -2, next);
-    check("delay final len", sizeof g_hello, fs.sent_len);
+    check("delay final len", sizeof g_hello, (long)(fs.sent_len));
     check_mem("delay exact stream", g_hello, fs.sent, sizeof g_hello);
     check_pool_released("delay pool released");
     check("delay close", D2_OK, d2_attempt_close(&g_att, 151));
@@ -818,7 +828,7 @@ static void test_tlsrec_execution_and_clean_original(void) {
         int next = -1;
         check("tlsrec due", D2_OK, d2_attempt_due(&g_att, 100, &next));
         check("tlsrec applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
-        check("tlsrec golden len", 92, fs.sent_len);
+        check("tlsrec golden len", 92, (long)(fs.sent_len));
         static const uint8_t h0[5] = {0x16, 0x03, 0x03, 0x00, 0x0a};
         static const uint8_t h1[5] = {0x16, 0x03, 0x03, 0x00, 0x35};
         static const uint8_t h2[5] = {0x16, 0x03, 0x03, 0x00, 0x0e};
@@ -846,12 +856,12 @@ static void test_tlsrec_execution_and_clean_original(void) {
               d2_attempt_peek_result(&g_att));
         size_t olen = 0;
         const uint8_t *ob = d2_attempt_owned_bytes(&g_att, &olen);
-        check("tlsrec finish original len", sizeof g_hello, olen);
+        check("tlsrec finish original len", sizeof g_hello, (long)(olen));
         check_mem("tlsrec finish original bytes", g_hello, ob, sizeof g_hello);
         check("tlsrec finish no send", 0, fs.send_calls);
         check("tlsrec finish no shutdown", 0, fs.shutdown_calls);
         check("tlsrec finish fd open", FAKE_FD, d2_attempt_fd(&g_att));
-        check("tlsrec finish plan quota zero", 0, g_att.plan_q.used_bytes);
+        check("tlsrec finish plan quota zero", 0, (long)(g_att.plan_q.used_bytes));
         check_ok("tlsrec finish release", d2_attempt_owned_bytes_release(&g_att));
         check_pool_released("tlsrec finish pool released");
         check("tlsrec finish close", D2_OK, d2_attempt_close(&g_att, 201));
@@ -875,7 +885,7 @@ static void test_after_flight_queue_and_finish(void) {
     /* Commit and send first part (1 byte), then delay holds. */
     check("queue commit", D2_OK, d2_attempt_due(&g_att, 100, &next));
     check("queue committed", D2_PHASE_COMMITTED, d2_attempt_phase(&g_att));
-    check("queue first part", 1, fs.sent_len);
+    check("queue first part", 1, (long)(fs.sent_len));
     d2_pool_stats_t st_before;
     d2_pool_get_stats(&g_pool, &st_before);
     check("queue pool at commit used", 1, st_before.used_bytes > 0);
@@ -892,31 +902,31 @@ static void test_after_flight_queue_and_finish(void) {
     d2_pool_stats_t st_full;
     d2_pool_get_stats(&g_pool, &st_full);
     check_ok("queue post-commit no alloc", st_full.alloc_calls == st_before.alloc_calls);
-    check("queue accepted len full", D2_FLIGHT_MAX, g_att.accepted_len);
+    check("queue accepted len full", D2_FLIGHT_MAX, (long)(g_att.accepted_len));
     check("queue full refuses", D2_SEND_AGAIN,
           d2_attempt_send(&g_att, (const uint8_t *)"Z", 1, 111));
     d2_pool_stats_t st_rej;
     d2_pool_get_stats(&g_pool, &st_rej);
     check("queue refusal no accounting change",
-          st_full.used_bytes, st_rej.used_bytes);
-    check("queue refusal accepted len unchanged", D2_FLIGHT_MAX, g_att.accepted_len);
+          (long)(st_full.used_bytes), (long)(st_rej.used_bytes));
+    check("queue refusal accepted len unchanged", D2_FLIGHT_MAX, (long)(g_att.accepted_len));
     /* Plan parts continue after delays; suffix included after last part. */
     check("queue due 125", D2_OK, d2_attempt_due(&g_att, 125, &next));
     check("queue not applied during suffix", D2_RESULT_NONE, d2_attempt_peek_result(&g_att));
     check("queue next timed for last part", 25, next);
-    check("queue sent up to part1", 68, fs.sent_len);
+    check("queue sent up to part1", 68, (long)(fs.sent_len));
     check("queue finish still no shutdown", 0, fs.shutdown_calls);
     check("queue due 150 pass1", D2_OK, d2_attempt_due(&g_att, 150, &next));
     check("queue still not applied after quantum", D2_RESULT_NONE,
           d2_attempt_peek_result(&g_att));
     check("queue quantum continuation next 0", 0, next);
-    check("queue sent plan + partial suffix", 32836, fs.sent_len);
+    check("queue sent plan + partial suffix", 32836, (long)(fs.sent_len));
     check("queue finish still no shutdown", 0, fs.shutdown_calls);
     check("queue due 150 pass2", D2_OK, d2_attempt_due(&g_att, 150, &next));
     check("queue applied", D2_RESULT_APPLIED, d2_attempt_peek_result(&g_att));
     check("queue next -2", -2, next);
     check("queue finish shutdown deferred until applied", 1, fs.shutdown_calls);
-    check("queue sent total full stream", D2_FLIGHT_MAX, fs.sent_len);
+    check("queue sent total full stream", D2_FLIGHT_MAX, (long)(fs.sent_len));
     check_ok("queue prefix exact hello", memcmp(fs.sent, g_hello, sizeof g_hello) == 0);
     check_ok("queue suffix exact", memcmp(fs.sent + sizeof g_hello, extra, room) == 0);
     check_pool_released("queue pool released after applied");
@@ -951,7 +961,7 @@ static void test_commit_failures_and_abort_paths(void) {
         int next = -1;
         check("fail due", D2_OK, d2_attempt_due(&g_att, 100, &next));
         check(cases[c].name, cases[c].want, d2_attempt_peek_result(&g_att));
-        check("fail no bytes sent", 0, fs.sent_len);
+        check("fail no bytes sent", 0, (long)(fs.sent_len));
         check("fail abortive linger set", 1, fs.linger_set);
         check("fail linger off/zero", 1, fs.linger.l_onoff == 1 && fs.linger.l_linger == 0);
         check("fail fd closed once", 1, fs.close_calls);
@@ -981,7 +991,7 @@ static void test_commit_failures_and_abort_paths(void) {
     check("partial fail due", D2_OK, d2_attempt_due(&g_att, 100, &next));
     check("partial fail result transport", D2_RESULT_TRANSPORT_FAILURE,
           d2_attempt_peek_result(&g_att));
-    check("partial fail sent only partial 10", 10, fs.sent_len);
+    check("partial fail sent only partial 10", 10, (long)(fs.sent_len));
     check_mem("partial fail bytes prefix", g_hello, fs.sent, 10);
     check("partial fail no suffix", 1, fs.sent_len < sizeof g_hello + 6u);
     check_ok("partial fail linger+close", fs.linger_set && fs.close_calls == 1);
@@ -1049,13 +1059,13 @@ static void test_cancel_close_and_finish(void) {
           d2_attempt_send(&g_att, g_hello, sizeof g_hello, 300));
     int next = -1;
     check("close-com commit", D2_OK, d2_attempt_due(&g_att, 300, &next));
-    check("close-com first part", 1, fs.sent_len);
+    check("close-com first part", 1, (long)(fs.sent_len));
     check("close-com close", D2_OK, d2_attempt_close(&g_att, 301));
     check("close-com result cancelled", D2_RESULT_CANCELLED, d2_attempt_peek_result(&g_att));
     check("close-com linger set", 1, fs.linger_set);
     check("close-com fd closed once", 1, fs.close_calls);
     check("close-com no shutdown", 0, fs.shutdown_calls);
-    check("close-com no suffix sent", 1, fs.sent_len);
+    check("close-com no suffix sent", 1, (long)(fs.sent_len));
     check_pool_released("close-com pool released");
     check("close-com close again", D2_OK, d2_attempt_close(&g_att, 302));
     check("close-com still one close", 1, fs.close_calls);
@@ -1069,7 +1079,7 @@ static void test_cancel_close_and_finish(void) {
     check("cancel-com cancel", D2_OK, d2_attempt_cancel(&g_att, 401));
     check("cancel-com result cancelled", D2_RESULT_CANCELLED, d2_attempt_peek_result(&g_att));
     check_ok("cancel-com linger+close", fs.linger_set && fs.close_calls == 1);
-    check("cancel-com sent only first part", 1, fs.sent_len);
+    check("cancel-com sent only first part", 1, (long)(fs.sent_len));
     check("cancel-com no shutdown", 0, fs.shutdown_calls);
     check_pool_released("cancel-com pool released");
     check("cancel-com close", D2_OK, d2_attempt_close(&g_att, 402));
@@ -1196,11 +1206,11 @@ static void test_no_io_after_relay_and_cleanup(void) {
     check("clean close send ssh", D2_SEND_FATAL,
           d2_attempt_send(&g_att, (const uint8_t *)"SSH-2.0\r\n", 9, 100));
     check("clean close result NA", D2_RESULT_NOT_APPLICABLE, d2_attempt_peek_result(&g_att));
-    check("clean close plan released", 0, g_att.plan_q.used_bytes);
+    check("clean close plan released", 0, (long)(g_att.plan_q.used_bytes));
     check("clean close data quota held", 1, g_att.data_q.used_bytes > 0);
     /* close without taking result releases owned bytes but leaves fd open */
     check("clean close close", D2_OK, d2_attempt_close(&g_att, 101));
-    check("clean close pool released", 0, g_att.data_q.used_bytes);
+    check("clean close pool released", 0, (long)(g_att.data_q.used_bytes));
     check_pool_released("clean close pool released");
     check("clean close no fd close", 0, fs.close_calls);
     check("clean close fd open", FAKE_FD, d2_attempt_fd(&g_att));

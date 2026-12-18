@@ -166,7 +166,7 @@ static bool load_fixture_view(const char *name, d2_registry_t *reg, d2_entry_vie
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     long sz = ftell(f);
     if (sz <= 0) { fclose(f); return false; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
     uint8_t *data = malloc((size_t)sz);
     if (data == NULL) { fclose(f); return false; }
     bool ok = fread(data, 1u, (size_t)sz, f) == (size_t)sz;
@@ -199,8 +199,8 @@ static void test_collector_tls(void) {
     d2_flight_view_t v;
     check_ok("tls view", d2_flight_view(&c, &v));
     check("tls payload bit", FIRC_D2_PAYLOAD_TLS_CLIENT_HELLO, v.payload_bit);
-    check("tls flight len", 82, v.flight_len);
-    check("tls data len", 82, v.data_len);
+    check("tls flight len", 82, (long)(v.flight_len));
+    check("tls data len", 82, (long)(v.data_len));
     check("tls record_end", 82, v.tls.record_end);
     check("tls hs_len", 77, v.tls.hs_len);
     check("tls payload_len", 77, v.tls.payload_len);
@@ -217,21 +217,32 @@ static void test_collector_tls(void) {
     check("hs_mid", 63, v.tls.hs_mid);
     check("feed after complete returns status", D2_FLIGHT_COMPLETE_TLS,
           d2_flight_feed(&c, HELLO_WWW, 3, 1001));
-    check("feed after complete does not append", 82, c.len);
+    check("feed after complete does not append", 82, (long)(c.len));
     d2_tls_info_t ti;
     check("standalone parse complete", 1, d2_tls_parse_hello(HELLO_WWW, sizeof HELLO_WWW, &ti));
-    check("standalone anchors match", 1,
-          memcmp(&ti, &v.tls, sizeof ti) == 0);
+    bool tls_info_same = ti.has_host == v.tls.has_host && ti.has_mid == v.tls.has_mid &&
+                         ti.record_end == v.tls.record_end && ti.hs_len == v.tls.hs_len &&
+                         ti.payload_len == v.tls.payload_len &&
+                         ti.raw_extlen == v.tls.raw_extlen && ti.raw_host == v.tls.raw_host &&
+                         ti.raw_host_end == v.tls.raw_host_end &&
+                         ti.raw_sniext == v.tls.raw_sniext && ti.raw_mid == v.tls.raw_mid &&
+                         ti.hs_extlen == v.tls.hs_extlen && ti.hs_host == v.tls.hs_host &&
+                         ti.hs_host_end == v.tls.hs_host_end &&
+                         ti.hs_sniext == v.tls.hs_sniext && ti.hs_mid == v.tls.hs_mid;
+    check("standalone anchors match", 1, tls_info_same);
 
     /* Suffix bytes in the same feed are preserved after the flight. */
     memcpy(g_buf, HELLO_WWW, sizeof HELLO_WWW);
-    memcpy(g_buf + sizeof HELLO_WWW, "BODY", 4);
+    g_buf[sizeof HELLO_WWW] = 'B';
+    g_buf[sizeof HELLO_WWW + 1u] = 'O';
+    g_buf[sizeof HELLO_WWW + 2u] = 'D';
+    g_buf[sizeof HELLO_WWW + 3u] = 'Y';
     check_ok("collector re-init", d2_flight_init(&c, g_colbuf, sizeof g_colbuf));
     st = d2_flight_feed(&c, g_buf, sizeof HELLO_WWW + 4u, 2000);
     check("hello with suffix status", D2_FLIGHT_COMPLETE_TLS, st);
     check_ok("view with suffix", d2_flight_view(&c, &v));
-    check("view suffix flight len", 82, v.flight_len);
-    check("view suffix data len", 86, v.data_len);
+    check("view suffix flight len", 82, (long)(v.flight_len));
+    check("view suffix data len", 86, (long)(v.data_len));
     check_mem("suffix preserved in buffer", "BODY", g_colbuf + 82, 4);
 }
 
@@ -251,8 +262,8 @@ static void test_collector_tls_records(void) {
         pos += 5u + pay_len[rec_count];
         rec_count++;
     }
-    check("split records count", 8, rec_count);
-    uint32_t raw_at[100];
+    check("split records count", 8, (long)(rec_count));
+    uint32_t raw_at[100] = {0};
     size_t done = 0;
     for (size_t r = 0; r < rec_count; r++) {
         for (size_t j = 0; j < pay_len[r]; j++) { raw_at[done++] = (uint32_t)(pay_start[r] + j); }
@@ -301,7 +312,7 @@ static void test_collector_errors_http(void) {
     size_t req_len = strlen(req);
     size_t hdr_len = 0;
     check("http probe complete", 1, d2_http_probe((const uint8_t *)req, req_len, &hdr_len));
-    check("http probe header len", 41, hdr_len);
+    check("http probe header len", 41, (long)(hdr_len));
     check("http probe incomplete", 0, d2_http_probe((const uint8_t *)"GET /", 5, &hdr_len));
     check("http probe case-sensitive", -1, d2_http_probe((const uint8_t *)"get / HTTP/1.1\r\n\r\n", 18, &hdr_len));
     check("http probe bad method", -1, d2_http_probe((const uint8_t *)"GEX / HTTP/1.1\r\n\r\n", 18, &hdr_len));
@@ -312,7 +323,7 @@ static void test_collector_errors_http(void) {
     check("http complete", D2_FLIGHT_COMPLETE_HTTP, st);
     check_ok("http view", d2_flight_view(&c, &v));
     check("http payload bit", FIRC_D2_PAYLOAD_HTTP_REQ, v.payload_bit);
-    check("http flight len", 41, v.flight_len);
+    check("http flight len", 41, (long)(v.flight_len));
     check("http data len", (long)req_len, (long)v.data_len);
     check_mem("http suffix preserved", "BODY", g_colbuf + 41, 4);
 
@@ -365,7 +376,7 @@ static void test_collector_errors_http(void) {
           d2_flight_check_timeout(&c, 1250));
     check("feed after timeout stays NA", D2_FLIGHT_NOT_APPLICABLE,
           d2_flight_feed(&c, HELLO_WWW + 20, 10, 1300));
-    check("timeout did not copy new bytes", 20, c.len);
+    check("timeout did not copy new bytes", 20, (long)(c.len));
 
     /* HTTP timeout and 64KiB limit. */
     check_ok("http timeout init", d2_flight_init(&c, g_colbuf, sizeof g_colbuf));
@@ -373,20 +384,24 @@ static void test_collector_errors_http(void) {
           d2_flight_feed(&c, (const uint8_t *)"POST /", 6, 5000));
     check("http timeout at deadline", D2_FLIGHT_NOT_APPLICABLE,
           d2_flight_feed(&c, (const uint8_t *)"x", 1, 5250));
-    check("http timeout kept accepted len", 6, c.len);
+    check("http timeout kept accepted len", 6, (long)(c.len));
 
     memset(g_buf, 'A', 65536);
-    memcpy(g_buf, "GET /", 5);
+    g_buf[0] = 'G';
+    g_buf[1] = 'E';
+    g_buf[2] = 'T';
+    g_buf[3] = ' ';
+    g_buf[4] = '/';
     check_ok("http limit init", d2_flight_init(&c, g_colbuf, sizeof g_colbuf));
     check("http 64KiB no terminator waits", D2_FLIGHT_NEED_MORE,
           d2_flight_feed(&c, g_buf, 65536, 0));
     check("http 64KiB+1 feed rejected", D2_FLIGHT_NOT_APPLICABLE,
           d2_flight_feed(&c, g_buf, 1, 1));
-    check("http limit did not copy extra", 65536, c.len);
+    check("http limit did not copy extra", 65536, (long)(c.len));
     check_ok("http single oversize feed init", d2_flight_init(&c, g_colbuf, sizeof g_colbuf));
     check("http single 64KiB+1 feed rejected", D2_FLIGHT_NOT_APPLICABLE,
           d2_flight_feed(&c, g_buf, 65537, 0));
-    check("http oversize copied nothing", 0, c.len);
+    check("http oversize copied nothing", 0, (long)(c.len));
 
     /* Small collector capacity returns NO_ROOM without copying. */
     check_ok("small cap init", d2_flight_init(&c, g_colbuf, 16));
@@ -394,7 +409,7 @@ static void test_collector_errors_http(void) {
           d2_flight_feed(&c, (const uint8_t *)"GET /", 5, 0));
     check("small cap no room", D2_FLIGHT_NO_ROOM,
           d2_flight_feed(&c, g_buf, 20, 1));
-    check("small cap len unchanged", 5, c.len);
+    check("small cap len unchanged", 5, (long)(c.len));
     check_ok("rebind larger", d2_flight_rebind(&c, g_colbuf, 65536));
     check("after rebind completes", D2_FLIGHT_COMPLETE_HTTP,
           d2_flight_feed(&c, (const uint8_t *)" HTTP/1.1\r\n\r\n", 13, 2));
@@ -572,9 +587,9 @@ static void test_plan_split(void) {
                                     g_plan.steps[1].delay_ms == 0);
         check_ok("split step2", g_plan.steps[2].offset == 68 && g_plan.steps[2].len == 14 &&
                                     g_plan.steps[2].delay_ms == 0);
-        check("split step bytes", 82, sum_step_bytes(&g_plan));
+        check("split step bytes", 82, (long)(sum_step_bytes(&g_plan)));
         size_t n = materialize_plan(&g_plan, HELLO_WWW, g_out, sizeof g_out);
-        check("split materialized len", sizeof HELLO_WWW, n);
+        check("split materialized len", sizeof HELLO_WWW, (long)(n));
         check_mem("split preserves bytes", HELLO_WWW, g_out, sizeof HELLO_WWW);
         free(ir);
     }
@@ -723,7 +738,7 @@ static void test_plan_tlsrec(void) {
                                              g_plan.steps[5].offset == 68 &&
                                              g_plan.steps[5].len == 14);
         size_t n = materialize_plan(&g_plan, HELLO_WWW, g_out, sizeof g_out);
-        check("tlsrec materialized len", 92, n);
+        check("tlsrec materialized len", 92, (long)(n));
         check_mem("tlsrec golden prefix", hdr0, g_out, 5);
         check_mem("tlsrec golden payload0", HELLO_WWW + 5, g_out + 5, 10);
         check_mem("tlsrec golden hdr1", hdr1, g_out + 15, 5);
@@ -765,7 +780,7 @@ static void test_plan_tlsrec(void) {
               d2_plan_build_flow(ir, g_buf, flen, 443, &v, &g_plan));
         check("multi tlsrec rewritten len", 92, g_plan.rewritten_len);
         size_t n = materialize_plan(&g_plan, g_buf, g_out, sizeof g_out);
-        check("multi tlsrec materialized len", 92, n);
+        check("multi tlsrec materialized len", 92, (long)(n));
         check("multi tlsrec version copied", 1, g_out[1] == 0x03 && g_out[2] == 0x01);
         check("multi tlsrec version copied all", 1,
               g_out[16] == 0x03 && g_out[17] == 0x01 && g_out[74] == 0x03 && g_out[75] == 0x01);
@@ -777,7 +792,7 @@ static void test_plan_tlsrec(void) {
         memcpy(g_reasm + rn, g_out + 20, 53); rn += 53;
         check_mem("multi tlsrec payload2", hs + 63, g_out + 78, 14);
         memcpy(g_reasm + rn, g_out + 78, 14); rn += 14;
-        check("multi tlsrec reasm len", hs_len, rn);
+        check("multi tlsrec reasm len", (long)(hs_len), (long)(rn));
         check_mem("multi tlsrec reasm bytes", hs, g_reasm, hs_len);
         free(ir);
     }
@@ -803,10 +818,10 @@ static void test_plan_tlsrec(void) {
               d2_plan_build_flow(ir, g_buf2, tail_flen, 443, &v, &g_plan));
         check("tail rewritten len", 90, g_plan.rewritten_len);
         size_t n = materialize_plan(&g_plan, g_buf2, g_out, sizeof g_out);
-        check("tail materialized len", 90, n);
+        check("tail materialized len", 90, (long)(n));
         /* Two records: 10 + 5 header, 70 + 5 header. */
-        check("tail header0 len", 10, ((size_t)g_out[3] << 8) | g_out[4]);
-        check("tail header1 len", 70, ((size_t)g_out[18] << 8) | g_out[19]);
+        check("tail header0 len", 10, (long)(((size_t)g_out[3] << 8) | g_out[4]));
+        check("tail header1 len", 70, (long)(((size_t)g_out[18] << 8) | g_out[19]));
         check_mem("tail bytes preserved", g_payload, g_out + 5, 10);
         check_mem("tail bytes preserved2", g_payload + 10, g_out + 20, 70);
         check_mem("tail extra bytes", "\xde\xad\xbe", g_out + 20 + 67, 3);
@@ -832,11 +847,11 @@ static void test_plan_tlsrec(void) {
         check("long tlsrec flags", D2_PLAN_FLAG_TLSREC, g_plan.flags);
         check_ok("long rewritten > input", g_plan.rewritten_len > long_flen - 5u);
         /* Materialize and verify every new record payload <= 16384 and payloads match. */
-        uint8_t *mat = malloc(70000);
+        uint8_t *mat = calloc(1u, 70000u);
         check_ok("long mat buffer", mat != NULL);
         if (mat != NULL) {
             size_t n = materialize_plan(&g_plan, g_buf2, mat, 70000);
-            check("long materialized len", g_plan.rewritten_len, n);
+            check("long materialized len", g_plan.rewritten_len, (long)(n));
             size_t pos = 0, hs_pos = 0;
             int records = 0;
             bool ok = true;
@@ -899,7 +914,7 @@ static void test_plan_tlsrec_split(void) {
         check("tlsrec+split rewritten len", 92, g_plan.rewritten_len);
         check("tlsrec+split flags", D2_PLAN_FLAG_TLSREC | D2_PLAN_FLAG_SPLIT, g_plan.flags);
         size_t en = materialize_plan(&g_plan, HELLO_WWW, g_out, sizeof g_out);
-        check("tlsrec+split materialized len", 92, en);
+        check("tlsrec+split materialized len", 92, (long)(en));
         /* Golden rewritten stream independent check: payloads + headers. */
         size_t g = 0;
         static const uint8_t h0[5] = {0x16, 0x03, 0x03, 0x00, 0x0a};
@@ -908,11 +923,11 @@ static void test_plan_tlsrec_split(void) {
         memcpy(g_golden + g, h0, 5); g += 5; memcpy(g_golden + g, HELLO_WWW + 5, 10); g += 10;
         memcpy(g_golden + g, h1, 5); g += 5; memcpy(g_golden + g, HELLO_WWW + 15, 53); g += 53;
         memcpy(g_golden + g, h2, 5); g += 5; memcpy(g_golden + g, HELLO_WWW + 68, 14); g += 14;
-        check("golden rewritten len", 92, g);
+        check("golden rewritten len", 92, (long)(g));
         check_mem("tlsrec+split stream bytes", g_golden, g_out, 92);
         /* Verify split boundary steps produce parts with delay 7 on parts > 0. */
         size_t total = sum_step_bytes(&g_plan);
-        check("tlsrec+split step bytes", 92, total);
+        check("tlsrec+split step bytes", 92, (long)(total));
         /* Walk steps, accumulate stream offsets, check part boundaries and delays. */
         static const uint32_t bounds[] = {1, 55, 67, 78, 86, 89, 92};
         size_t part = 0, off = 0;
@@ -999,9 +1014,9 @@ static void test_plan_zero_cut_tlsrec_split(void) {
         check_ok("zero-cut tlsrec split delays",
                  g_plan.steps[0].delay_ms == 0 && g_plan.steps[1].delay_ms == 9 &&
                      g_plan.steps[2].delay_ms == 9);
-        check("zero-cut tlsrec split step bytes", 82, sum_step_bytes(&g_plan));
+        check("zero-cut tlsrec split step bytes", 82, (long)(sum_step_bytes(&g_plan)));
         size_t n = materialize_plan(&g_plan, HELLO_WWW, g_out, sizeof g_out);
-        check("zero-cut tlsrec split materialized len", sizeof HELLO_WWW, n);
+        check("zero-cut tlsrec split materialized len", sizeof HELLO_WWW, (long)(n));
         check_mem("zero-cut tlsrec split bytes unchanged", HELLO_WWW, g_out,
                   sizeof HELLO_WWW);
         free(ir);
@@ -1106,7 +1121,7 @@ static void test_limits_and_raw(void) {
 
 static void test_fixtures(void) {
     d2_registry_t reg;
-    d2_entry_view_t view;
+    d2_entry_view_t view = {0};
     check_ok("load flow fixture", load_fixture_view("d2_flow.snap", &reg, &view));
     if (view.ir != NULL) {
         d2_flight_collector_t c;
