@@ -14,6 +14,7 @@
 VERSION     ?= dev
 O           ?= out
 CC          ?= cc
+HOSTCC      ?= cc
 AR          ?= ar
 CFLAGS      ?= -O2
 LDFLAGS     ?=
@@ -23,7 +24,7 @@ BROTLI_SRC  ?= third_party/brotli
 ZSTD_SRC    ?= third_party/zstd
 NGTCP2_SRC  ?= third_party/ngtcp2
 
-INC      := -I../backend-c/include -Isrc/lib -Isrc/tunnel -Isrc/proto/vless -Isrc/proto/transport -Isrc/proto/tls -Isrc/desync -Isrc/proto
+INC      := -I../backend-c/include -Isrc/lib -Isrc/tunnel -Isrc/proto/vless -Isrc/proto/transport -Isrc/proto/tls -Isrc/desync -Isrc -Isrc/proto
 CFLAGS_EXTRA ?=
 WARN     := -Wall -Wextra $(CFLAGS_EXTRA)
 PREFIXMAP := -ffile-prefix-map=$(CURDIR)/=
@@ -48,7 +49,31 @@ REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
 # The one file that sees wolfSSL headers: built with the library's own flags.
 CRYPTO_SRC    := src/lib/scrypto.c
 DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsygolden.c src/desync/dsyblob.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
-SRC           := src/main.c src/ctlnodes.c src/ctlinb.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(REGDOMAIN_SRC)
+# Desync2 bootstrap (PR-4/5 S1): registry/FD read + JSON-free PR-1 snapshot
+# decoder/IR/limits/metadata/errors/requirements/D1 provider.  No cJSON,
+# libyaml or strategy compiler enters tunvless.
+DESYNC2_BOOT_SRC := src/desync2/d2io.c src/desync2/d2registry.c
+PR1_JSONFREE_SRC := \
+    ../backend-c/src/strategy/strategy_error.c \
+    ../backend-c/src/strategy/requirements.c \
+    ../backend-c/src/strategy/limits.c \
+    ../backend-c/src/strategy/metadata.c \
+    ../backend-c/src/strategy/ir.c \
+    ../backend-c/src/strategy/snapshot.c \
+    ../backend-c/src/strategy/d1_provider.c \
+    ../backend-c/src/crypto/sha256.c \
+    ../backend-c/src/util/utf8.c \
+    ../backend-c/src/util/err.c
+# Generated Desync1 descriptor table from the real D1 sources (no D1 content).
+D2_D1_GEN_SRC := ../backend-c/tools/gen_d1_descriptors.c ../backend-c/src/strategy/d1_fingerprint.c \
+    ../backend-c/src/crypto/sha256.c src/desync/dsygolden.c src/desync/dsyqgold.c \
+    src/desync/dsyblob.c src/desync/dsyhello.c
+D2_D1_GEN := $(O)/gen/gen_d1_descriptors
+D2_D1_DESC_SRC := $(O)/gen/d1_descriptors.c
+D2_D1_GEN_CFLAGS := -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 \
+    -Wundef -Wstrict-prototypes -Wmissing-prototypes -I../backend-c/include \
+    -I../backend-c/src/strategy -Isrc/desync
+SRC           := src/main.c src/ctlnodes.c src/ctlinb.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(REGDOMAIN_SRC)
 HDR           := $(wildcard src/*/*.h src/proto/*/*.h)
 
 WOLFSSL_LIB   := $(O)/wolfssl/libwolfssl.a
@@ -154,6 +179,19 @@ $(O)/hy2loss.o: src/proto/hysteria2/hy2loss.c src/proto/hysteria2/hy2loss.h
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
+$(D2_D1_GEN): $(D2_D1_GEN_SRC) ../backend-c/include/firc/strategy.h ../backend-c/include/firc/hash.h \
+              ../backend-c/src/strategy/d1_fingerprint.h src/desync/dsygolden.h src/desync/dsyqgold.h \
+              src/desync/dsyblob.h src/desync/dsyhello.h
+	@mkdir -p $(O)/gen
+	$(HOSTCC) $(D2_D1_GEN_CFLAGS) -o $@ $(D2_D1_GEN_SRC)
+
+$(D2_D1_DESC_SRC): $(D2_D1_GEN)
+	@mkdir -p $(O)/gen
+	$(D2_D1_GEN) > $@.tmp
+	mv $@.tmp $@
+
+.PRECIOUS: $(D2_D1_GEN) $(D2_D1_DESC_SRC)
+
 $(O)/tunvless: $(SRC) $(HDR) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(NGTCP2_LIB) $(WOLFSSL_LIB) $(CERTZIP_LIBS)
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) $(HY2_CFLAGS) $(DEFS) -o $@ $(SRC) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(NGTCP2_LIB) $(WOLFSSL_LIB) \
@@ -181,7 +219,7 @@ DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyplanmatch dsyframematch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch d2_registrymatch
 CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch
 
 test: unit-test crypto-test $(O)/tunvless
@@ -363,6 +401,10 @@ $(T)/dsymemmatch: tests/dsymemmatch.c src/desync/dsymem.c src/desync/dsymem.h sr
 $(T)/dsycatmatch: tests/dsycatmatch.c src/desync/dsycat.c src/desync/dsycat.h src/desync/dsymem.c src/desync/dsymem.h src/desync/dsygolden.c src/desync/dsyqgold.c src/desync/dsyqgold.h $(REGDOMAIN_SRC) ../backend-c/include/firc/regdomain.h tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsycatmatch.c src/desync/dsycat.c src/desync/dsymem.c src/desync/dsygolden.c src/desync/dsyqgold.c $(REGDOMAIN_SRC) -lm -lpthread
+
+$(T)/d2_registrymatch: tests/d2_registrymatch.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC) $(HDR) tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -DD2_TEST_FIXTURE_DIR='"$(CURDIR)/tests/fixtures"' -o $@ tests/d2_registrymatch.c $(DESYNC2_BOOT_SRC) $(PR1_JSONFREE_SRC) $(D2_D1_DESC_SRC)
 
 $(T)/dsydsmmatch: tests/dsydsmmatch.c src/desync/dsydsm.c src/desync/dsydsm.h tests/unit.h
 	@mkdir -p $(T)

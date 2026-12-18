@@ -207,15 +207,26 @@ UPDATE_SRCS := src/update/release.c \
     src/update/handoff.c \
     src/update/update.c
 
-# Needs cJSON (strict wrapper); catalog also includes the generated D1 table below.
-STRATEGY_SRCS := \
-    src/strategy/json_strict.c \
+# Full strategy stack: JSON-free error/IR/limits/metadata/requirements/snapshot
+# decode/D1 provider plus the cJSON-dependent strict parser, D2 compiler and
+# catalog.  tunvless links only the JSON-free subset + generated D1 table.
+STRATEGY_CORE_SRCS := \
+    src/strategy/strategy_error.c \
+    src/strategy/requirements.c \
     src/strategy/limits.c \
     src/strategy/metadata.c \
     src/strategy/d2.c \
     src/strategy/ir.c \
     src/strategy/catalog.c \
     src/strategy/snapshot.c \
+    src/strategy/snapshot_encode.c \
+    src/strategy/d1_provider.c \
+    src/strategy/json_strict.c
+
+# fircd strategy modules built on top of core; cJSON is required by the
+# strict parser, D2 compiler and catalog in STRATEGY_CORE_SRCS.
+STRATEGY_SRCS := \
+    $(STRATEGY_CORE_SRCS) \
     src/strategies/compat.c \
     src/strategies/snapshot_host.c \
     src/strategies/tunnel_strategy.c
@@ -367,6 +378,24 @@ $(D1_DESC_SRC): $(D1_GEN)
 $(D1_DESC_OBJ): $(D1_DESC_SRC)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Checked-in tunvless Desync2 snapshot fixtures: generated here with the full
+# PR-1 D2 compiler/catalog, consumed by tunvless tests as raw binary bytes.
+FIXTURE_GEN := $(BUILDDIR)/gen/gen_snapshot_fixture
+FIXTURE_GEN_SRCS := tools/gen_snapshot_fixture.c $(STRATEGY_CORE_SRCS) \
+    src/crypto/sha256.c src/crypto/base64.c src/util/err.c src/util/utf8.c
+
+$(FIXTURE_GEN): $(FIXTURE_GEN_SRCS) $(D1_DESC_OBJ) include/firc/strategy_snapshot.h \
+                include/firc/strategy_ir.h include/firc/strategy_limits.h \
+                include/firc/strategy_requirements.h $(TUNVLESS_DIR)/src/desync/dsygolden.h \
+                $(TUNVLESS_DIR)/src/desync/dsyqgold.h $(TUNVLESS_DIR)/src/desync/dsyblob.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(FIXTURE_GEN_SRCS) $(D1_DESC_OBJ) $(CJSON_LIB) -lm
+
+.PHONY: fixtures
+fixtures: $(FIXTURE_GEN)
+	@mkdir -p $(TUNVLESS_DIR)/tests/fixtures
+	$(FIXTURE_GEN) $(TUNVLESS_DIR)/tests/fixtures
 
 .PRECIOUS: $(D1_GEN) $(D1_DESC_SRC)
 
@@ -558,11 +587,13 @@ $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c sr
 	    $(CONFIG_SRCS) $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_d2_strategy: tests/fuzz/fuzz_d2_strategy.c src/strategy/json_strict.c \
+                                   src/strategy/strategy_error.c src/strategy/requirements.c \
                                    src/strategy/limits.c src/strategy/metadata.c \
                                    src/strategy/d2.c src/strategy/ir.c $(CORE_SRCS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/strategy/json_strict.c \
+	    src/strategy/strategy_error.c src/strategy/requirements.c \
 	    src/strategy/limits.c src/strategy/metadata.c src/strategy/d2.c src/strategy/ir.c \
 	    $(CORE_SRCS) $(DEP_LIBS)
 
