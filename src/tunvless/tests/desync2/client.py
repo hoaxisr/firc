@@ -54,8 +54,7 @@ def recv_until_close(sock, timeout):
         try:
             chunk = sock.recv(65536)
         except socket.timeout:
-            timed_out = True
-            break
+            continue
         except ssl.SSLZeroReturnError:
             break
         except ssl.SSLEOFError:

@@ -23,13 +23,16 @@
 /*
  * Relay backpressure tail.  The stack send contract is all-or-nothing per
  * call: SEND_OK means every byte is owned/ackable, SEND_AGAIN means none of
- * this call was written.  A partial nonblocking send followed by EAGAIN is
- * therefore held in this bounded per-session tail (allocated lazily only
- * after the socket actually accepts a partial call) and flushed through due()
- * with next_ms=0; the whole-write fast path stays zero-copy and allocates
- * nothing.  Stack send calls are bounded by up_write/TUNNEL_BUF (<=16.4 KiB),
- * well below this cap; any out-of-contract larger relay call is refused
- * before writing bytes.
+ * this call was written.  Any nonblocking send that hits EAGAIN (with or
+ * without partial progress) is therefore held in this bounded per-session
+ * tail (allocated lazily on the first EAGAIN) and flushed through due() with
+ * next_ms=0; the whole-write fast path stays zero-copy and allocates nothing.
+ * Stack send calls are bounded by up_write/TUNNEL_BUF (<=16.4 KiB), well below
+ * this cap; any out-of-contract larger relay call is refused before writing
+ * bytes.  When an append still cannot fit, remember the refused stack-sized
+ * call so due() can hand the stack one writable wakeup (next_ms=0) after the
+ * pending tail drains; the stack may be holding those refused bytes in its
+ * early buffer and only retries them from a loop wakeup.
  */
 #define D2D_RELAY_TAIL_MAX ((size_t)64u * 1024u)
 #define D2D_UP_WRITE_MAX ((size_t)16u * 1024u)
@@ -65,6 +68,7 @@ struct d2d_sess {
     uint8_t phase;
     uint8_t fin_want;
     uint8_t shutdown_done;
+    uint8_t relay_blocked;
 };
 
 _Static_assert(sizeof(struct d2d_sess) <= 128, "D2 dialer session must stay small");
@@ -83,7 +87,7 @@ static const d2_io_ops_t *d2d_io(const d2dial_ctx_t *c) {
 /* dialer_ops callbacks pass ctx as const void *; the context object itself is
  * mutable caller storage (owns the pool lock). */
 static pthread_mutex_t *d2d_lock_of(const d2dial_ctx_t *c) {
-    return (pthread_mutex_t *)(void *)&c->lock;
+    return (pthread_mutex_t *)&c->lock;
 }
 
 int d2dial_ctx_init(d2dial_ctx_t *c, d2_pool_t *pool, const firc_d2_ir_t *ir,
@@ -128,6 +132,7 @@ static void d2d_reset_fields(struct d2d_sess *s) {
     s->phase = (uint8_t)D2D_IDLE;
     s->fin_want = 0;
     s->shutdown_done = 0;
+    s->relay_blocked = 0;
 }
 
 static int d2d_do_shutdown(struct d2d_sess *s) {
@@ -223,7 +228,12 @@ static int d2d_relay_send(struct d2d_sess *s, const uint8_t *d, size_t n) {
         int fr = d2d_tail_flush(s);
         if (fr < 0) { return SEND_FATAL; }
         if (s->tail != NULL) {
-            return d2d_tail_append(s, d, n) == 0 ? SEND_OK : SEND_AGAIN;
+            if (d2d_tail_append(s, d, n) != 0) {
+                if (n <= D2D_UP_WRITE_MAX) { s->relay_blocked = 1; }
+                return SEND_AGAIN;
+            }
+            s->relay_blocked = 0;
+            return SEND_OK;
         }
     }
     if (n > D2D_RELAY_TAIL_MAX) { return SEND_FATAL; }
@@ -237,16 +247,14 @@ static int d2d_relay_send(struct d2d_sess *s, const uint8_t *d, size_t n) {
             continue;
         }
         if (w < 0 && errno == EINTR) { continue; }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (off == 0) { return SEND_AGAIN; }
-            return d2d_tail_append(s, d + off, n - off) == 0 ? SEND_OK : SEND_FATAL;
-        }
-        if (w == 0) {
-            if (off == 0) { return SEND_AGAIN; }
-            return d2d_tail_append(s, d + off, n - off) == 0 ? SEND_OK : SEND_FATAL;
+        if (w == 0 || (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            if (d2d_tail_append(s, d + off, n - off) != 0) { return SEND_FATAL; }
+            s->relay_blocked = 0;
+            return SEND_OK;
         }
         return SEND_FATAL;
     }
+    s->relay_blocked = 0;
     return SEND_OK;
 }
 
@@ -800,6 +808,12 @@ static int d2d_due(void *sess, uint64_t now_ms, int *next_ms) {
             }
             s->shutdown_done = 1;
         }
+        if (s->relay_blocked) {
+            /* One-shot writable wakeup for bytes the stack held after SEND_AGAIN. */
+            s->relay_blocked = 0;
+            *next_ms = 0;
+            return SEND_OK;
+        }
         *next_ms = -1;
         return SEND_OK;
     }
@@ -938,15 +952,12 @@ static int d2d_finish(const void *ctx, void *sess) {
             d2d_settle_abort_locked(s);
             out = SEND_FATAL;
         } else if (r == D2_RESULT_NONE) {
-            if (fr != D2_OK) {
+            if (fr != D2_OK || ep != D2_PHASE_COMMITTED) {
                 d2d_kill_attempt_locked(s);
                 out = SEND_FATAL;
-            } else if (ep == D2_PHASE_COMMITTED) {
+            } else {
                 /* Engine defers shutdown(SHUT_WR) until plan+queue applied. */
                 s->shutdown_done = 1;
-            } else {
-                d2d_kill_attempt_locked(s);
-                out = SEND_FATAL;
             }
         }
         (void)pthread_mutex_unlock(d2d_lock_of(c));

@@ -25,7 +25,7 @@ static void close_inherited_fds_impl(int keep_fd) {
         while (n < BATCH && (e = readdir(d)) != NULL) {
             if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
             int fd = atoi(e->d_name);
-            if (fd > 2 && fd != self && fd != keep_fd) fds[n++] = fd;
+            if (fd > 2 && fd != self && fd != keep_fd) { fds[n++] = fd; }
         }
         closedir(d);
         for (size_t i = 0; i < n; i++) close(fds[i]);
@@ -34,7 +34,7 @@ static void close_inherited_fds_impl(int keep_fd) {
     long max = sysconf(_SC_OPEN_MAX);
     if (max < 0 || max > 65536) max = 65536;
     for (int fd = 3; fd < max; fd++) {
-        if (fd != keep_fd) close(fd);
+        if (fd != keep_fd) { close(fd); }
     }
 }
 
@@ -104,7 +104,7 @@ void ctl_emit_d2_prepared(void) {
 }
 
 void ctl_emit_bad_config(enum ctl_d2_bad_kind kind, const char *why) {
-    const char *k = "other";
+    const char *k;
     switch (kind) {
     case CTL_D2_BAD_DOC_LIMIT: k = "doc_limit"; break;
     case CTL_D2_BAD_SET_LIMIT: k = "set_limit"; break;
@@ -116,7 +116,7 @@ void ctl_emit_bad_config(enum ctl_d2_bad_kind kind, const char *why) {
     char w[300], l[512];
     ctl_json_str_trunc(w, sizeof w, why ? why : "");
     int n = snprintf(l, sizeof l, "{\"type\":\"bad_config\",\"kind\":\"%s\",\"why\":%s}\n", k, w);
-    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof l) { emit(l, (size_t)n); }
 }
 
 void ctl_emit_ready(const char *dev, int tcp_port) {
@@ -163,56 +163,63 @@ void ctl_emit_node_down(const char *node, int index, const char *why) {
 void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
     char l[1024];
     int n = snprintf(l, sizeof l, "{\"type\":\"check\",\"node\":");
-    if (n <= 0 || (size_t)n >= sizeof l) return;
+    if (n <= 0 || (size_t)n >= sizeof l) { return; }
     size_t o = (size_t)n;
     char tmp[300];
     size_t k = ctl_json_str_trunc(tmp, sizeof tmp, node);
-    if (k == 0 || o + k + 1u > sizeof l) return;
+    if (k == 0 || o + k + 1u > sizeof l) { return; }
     memcpy(l + o, tmp, k);
     o += k;
+    l[o] = '\0';
     n = snprintf(l + o, sizeof l - o, ",\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,\"first_byte_ms\":%d",
                  index, ok ? "true" : "false", hs, ttfb);
-    if (n <= 0 || (size_t)n >= sizeof l - o) return;
+    if (n <= 0 || (size_t)n >= sizeof l - o) { return; }
     o += (size_t)n;
     if (!ok || (why && why[0])) {
         k = ctl_json_str_trunc(tmp, sizeof tmp, why ? why : "");
-        if (k == 0 || o + 7u + k + 1u > sizeof l) return;
+        if (k == 0 || o + 7u + k + 1u > sizeof l) { return; }
         memcpy(l + o, ",\"why\":", 7u);
         o += 7u;
+        l[o] = '\0';
         memcpy(l + o, tmp, k);
         o += k;
+        l[o] = '\0';
     }
     if (!ok) {
         n = snprintf(l + o, sizeof l - o, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
-        if (n <= 0 || (size_t)n >= sizeof l - o) return;
+        if (n <= 0 || (size_t)n >= sizeof l - o) { return; }
         o += (size_t)n;
         if (ck && ck->arg[0]) {
             k = ctl_json_str_trunc(tmp, 100u, ck->arg);
-            if (k == 0 || o + 7u + k + 1u > sizeof l) return;
+            if (k == 0 || o + 7u + k + 1u > sizeof l) { return; }
             memcpy(l + o, ",\"arg\":", 7u);
             o += 7u;
+            l[o] = '\0';
             memcpy(l + o, tmp, k);
             o += k;
+            l[o] = '\0';
         }
     }
-    if (o + 2u + 1u > sizeof l) return;
+    if (o + 2u + 1u > sizeof l) { return; }
     memcpy(l + o, "}\n", 2u);
     o += 2u;
+    l[o] = '\0';
     emit(l, o);
 }
 
 void ctl_emit_svc(const char *url, int ok) {
     char l[1700];
     int pre = snprintf(l, sizeof l, "{\"type\":\"svc\",\"url\":");
-    if (pre <= 0 || (size_t)pre >= sizeof l) return;
+    if (pre <= 0 || (size_t)pre >= sizeof l) { return; }
     const char *sfx = ok ? ",\"ok\":true}\n" : ",\"ok\":false}\n";
     size_t sl = strlen(sfx);
     size_t cap = sizeof l - (size_t)pre - sl;
-    if (cap > 1600u) cap = 1600u;
-    if (cap <= 2u) return;
+    if (cap > 1600u) { cap = 1600u; }
+    if (cap <= 2u) { return; }
     size_t k = ctl_json_str(l + (size_t)pre, cap, url);
-    if (k == 0 || (size_t)pre + k + sl >= sizeof l) return;
+    if (k == 0 || (size_t)pre + k + sl >= sizeof l) { return; }
     memcpy(l + (size_t)pre + k, sfx, sl);
+    l[(size_t)pre + k + sl] = '\0';
     emit(l, (size_t)pre + k + sl);
 }
 

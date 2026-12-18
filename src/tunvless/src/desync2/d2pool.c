@@ -29,7 +29,7 @@ static bool ptr_align_up(uint8_t *p, size_t *delta, uint8_t **out) {
     size_t a = D2_POOL_ALIGN;
     size_t rem = (size_t)(v % a);
     size_t add = rem == 0 ? 0 : a - rem;
-    if (p > (uint8_t *)(UINTPTR_MAX - add)) { return false; }
+    if (v > UINTPTR_MAX - (uintptr_t)add) { return false; }
     *delta = add;
     *out = p + add;
     return true;
@@ -59,7 +59,7 @@ static bool pool_ok(const d2_pool_t *pool) {
 
 static d2_pool_block_t *new_block_at(uint8_t *at, size_t total, d2_pool_block_t *prev,
                                      d2_pool_block_t *next) {
-    d2_pool_block_t *b = (d2_pool_block_t *)(void *)at;
+    d2_pool_block_t *b = (d2_pool_block_t *)at;
     b->prev = prev;
     b->next = next;
     b->block_size = total;

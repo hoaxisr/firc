@@ -972,7 +972,7 @@ static int choose_node(int *checked) {
     }
     for (;;) {
         if (!retry_wait(&step, "no node answered")) return -1;
-        int out[POOL_WALK_DOWN];
+        int out[POOL_WALK_DOWN] = {0};
         int c = probe_walk(out, pool_order(g_sel, g_sel_n, out, POOL_WALK_DOWN));
         if (c >= 0) {
             *checked = 1;
@@ -1147,9 +1147,9 @@ static void ctl_start_map_d2(void) {
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t t;
-    if (!err) err = pthread_create(&t, &a, ctl_thread, NULL);
+    if (!err) { err = pthread_create(&t, &a, ctl_thread, NULL); }
     pthread_attr_destroy(&a);
-    if (err) fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err));
+    if (err) { fprintf(stderr, LOG_W "no stdin thread (%s) — maps cannot be pushed\n", strerror(err)); }
 }
 
 static void on_ready(void *arg, const char *dev) {
@@ -1261,7 +1261,7 @@ static void d2_release_all(void) {
     live = g_d2_live;
     g_d2_live = 0;
     pthread_mutex_unlock(&g_d2_life_mu);
-    if (!live) return;
+    if (!live) { return; }
     d2dial_ctx_destroy(&g_d2_dctx);
     d2_boot_free(&g_d2_boot);
 }
@@ -1287,15 +1287,15 @@ static void d2_close_snapshot_fd(void) {
 }
 
 static enum ctl_d2_bad_kind d2_bad_kind(const firc_strategy_error_t *err) {
-    if (err->kind == FIRC_STRATEGY_ERROR_DOC_LIMIT) return CTL_D2_BAD_DOC_LIMIT;
-    if (err->kind == FIRC_STRATEGY_ERROR_SET_LIMIT) return CTL_D2_BAD_SET_LIMIT;
+    if (err->kind == FIRC_STRATEGY_ERROR_DOC_LIMIT) { return CTL_D2_BAD_DOC_LIMIT; }
+    if (err->kind == FIRC_STRATEGY_ERROR_SET_LIMIT) { return CTL_D2_BAD_SET_LIMIT; }
     return CTL_D2_BAD_OTHER;
 }
 
 static void desync2_ready(void *arg, const char *dev) {
     (void)arg;
     ctl_emit_ready(dev, stack_tcp_port());
-    if (g.control) ctl_start_map_d2();
+    if (g.control) { ctl_start_map_d2(); }
 }
 
 static int run_desync2(void) {
@@ -1349,7 +1349,7 @@ static int run_desync2(void) {
     /* Normal return means stack_run joined its worker loops (and waited for
      * connector jobs); a signal stop exits via stop_waiter without freeing
      * under still-unwinding threads. */
-    if (!sig_stop) d2_release_all();
+    if (!sig_stop) { d2_release_all(); }
     kept_remove();
     return rc;
 }
@@ -1366,8 +1366,8 @@ int main(int argc, char **argv) {
     raise_nofile();
     ctl_init(g.control);
     if (g.control) {
-        if (g.desync2_snapshot_fd_set) ctl_close_inherited_fds_except(g.desync2_snapshot_fd);
-        else ctl_close_inherited_fds();
+        if (g.desync2_snapshot_fd_set) { ctl_close_inherited_fds_except(g.desync2_snapshot_fd); }
+        else { ctl_close_inherited_fds(); }
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() == 1) {
             d2_close_snapshot_fd();
@@ -1390,8 +1390,8 @@ int main(int argc, char **argv) {
     char budgets[200];
     hy2_budget_init("/proc/meminfo", budgets, sizeof budgets);
 
-    if (g.desync2_id) return run_desync2();
-    if (g.desync) return run_desync();
+    if (g.desync2_id) { return run_desync2(); }
+    if (g.desync) { return run_desync(); }
     rc = load_nodes();
     if (rc) return rc;
     if (g.list) return cmd_list();

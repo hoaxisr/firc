@@ -574,9 +574,7 @@ int d2_attempt_step(d2_attempt_t *att, uint64_t now_ms) {
             finish_clean(att, D2_RESULT_LOCAL_ERROR_CLEAN);
             return D2_OK;
         }
-        if (att->plan_wait && now_ms >= att->retry_at_ms) {
-            try_plan(att, now_ms);
-        } else if (!att->plan_wait) {
+        if (!att->plan_wait || now_ms >= att->retry_at_ms) {
             try_plan(att, now_ms);
         }
         return D2_OK;
