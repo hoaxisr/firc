@@ -2,7 +2,12 @@ import assert from "node:assert";
 import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
-import { groupedRows, rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
+import {
+  groupedRows,
+  rowStrategyLabel,
+  rowVerdict,
+  strategyLabel,
+} from "../../src/modules/tunnels/desync.ts";
 import { fallbackOptions, uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
@@ -36,7 +41,7 @@ if (!("CustomEvent" in globalThis)) {
   };
 }
 const { TunnelsStore } = await import("../../src/modules/tunnels/tunnels.svelte.ts");
-const { defaultDesyncTunnel, defaultTunnel, normalizeTunnel } =
+const { defaultDesyncTunnel, defaultTunnel, normalizeTunnel, plain } =
   await import("../../src/modules/tunnels/tunnels-data.ts");
 const { loadTunnelDevices, tunnelDevices } = await import("../../src/data/tunnel-devices.svelte");
 
@@ -428,5 +433,252 @@ describe("the desync fallback", () => {
       "v",
     );
     assert.ok(!("desyncFallback" in normalizeTunnel({ id: "d", device: "tunvless0" })));
+  });
+});
+
+const D1_NOOP_ID = `d1:${"1".repeat(64)}`;
+const D1_STRATEGY_ID = `d1:${"2".repeat(64)}`;
+const D2_STRATEGY_ID = `d2:${"3".repeat(64)}`;
+
+describe("D1 no-op and D2 rows are distinct identities", () => {
+  const base = (extra: Record<string, unknown>) => ({
+    key: "a.example",
+    wins: 3,
+    losses: 1,
+    at: 1,
+    proto: "tcp" as const,
+    closed: false,
+    ...extra,
+  });
+
+  it("renders a D1 no-op row as none, never as a D2 strategy", () => {
+    const row = base({
+      id: 0,
+      engine: "desync1",
+      strategyId: D1_NOOP_ID,
+      strategyName: "None (TCP)",
+    });
+    assert.strictEqual(rowVerdict(row as any, t), "none");
+    assert.strictEqual(rowStrategyLabel(row as any, t), "none");
+    assert.strictEqual(
+      rowStrategyLabel(row as any, (k) => (k === "none" ? "нет" : k)),
+      "нет",
+    );
+  });
+
+  it("renders D2 rows without a numeric id by name, catalog lookup or strategy id", () => {
+    const named = base({
+      engine: "desync2",
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "Split TLS record",
+    });
+    assert.strictEqual(rowVerdict(named as any, t), "Split TLS record");
+    assert.strictEqual(rowStrategyLabel(named as any, t), "Split TLS record");
+    assert.strictEqual("id" in named, false);
+
+    const unnamed = base({
+      engine: "desync2",
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "",
+    });
+    assert.strictEqual(
+      rowStrategyLabel(unnamed as any, t, (id) =>
+        id === D2_STRATEGY_ID ? ({ name: "Looked up" } as any) : undefined,
+      ),
+      "Looked up",
+    );
+    assert.strictEqual(rowVerdict(unnamed as any, t), D2_STRATEGY_ID);
+    assert.strictEqual(rowStrategyLabel(unnamed as any, t), D2_STRATEGY_ID);
+    assert.notStrictEqual(rowStrategyLabel(unnamed as any, t), "none");
+    assert.notStrictEqual(rowStrategyLabel(unnamed as any, t), "Golden #0");
+  });
+
+  it("recognises a D2 row by its d2 strategy id when engine is missing", () => {
+    const row = base({ strategyId: D2_STRATEGY_ID, strategyName: "" });
+    assert.strictEqual(rowStrategyLabel(row as any, t), D2_STRATEGY_ID);
+    const named = base({ strategyId: D2_STRATEGY_ID, strategyName: "From memory" });
+    assert.strictEqual(rowVerdict(named as any, t), "From memory");
+  });
+
+  it("keeps D1 rows with a numeric slot on their existing labels and names", () => {
+    const legacy = base({ id: 7 });
+    assert.strictEqual(rowVerdict(legacy as any, t), "Golden #7");
+    const labelled = base({
+      id: 7,
+      engine: "desync1",
+      strategyId: D1_STRATEGY_ID,
+      strategyName: "Golden #7",
+    });
+    assert.strictEqual(rowVerdict(labelled as any, t), "Golden #7");
+    const noName = base({ id: 4, engine: "desync1", strategyId: D1_STRATEGY_ID, strategyName: "" });
+    assert.strictEqual(
+      rowVerdict(noName as any, t, (id) =>
+        id === D1_STRATEGY_ID ? ({ name: "Catalog D1" } as any) : undefined,
+      ),
+      "Catalog D1",
+    );
+    assert.strictEqual(
+      rowVerdict(noName as any, t, () => undefined),
+      "Golden #4",
+    );
+    const quicLegacy = base({ id: 3, proto: "quic" });
+    assert.strictEqual(rowVerdict(quicLegacy as any, t), "QUIC #3");
+    const noopLegacy = base({ id: 0 });
+    assert.strictEqual(rowVerdict(noopLegacy as any, t), "none");
+  });
+
+  it("keeps fallback, closed and no-win rows unchanged for both identities", () => {
+    const d2 = {
+      key: "a.example",
+      wins: 3,
+      losses: 1,
+      at: 1,
+      proto: "tcp" as const,
+      closed: false,
+      engine: "desync2" as const,
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "Split TLS record",
+    };
+    assert.strictEqual(
+      rowVerdict({ ...d2, via: "fallback", learning: true } as any, t),
+      "learning, via fallback",
+    );
+    assert.strictEqual(
+      rowVerdict({ ...d2, via: "fallback", learning: false } as any, t),
+      "no strategy",
+    );
+    assert.strictEqual(rowVerdict({ ...d2, closed: true } as any, t), "closed, via TCP");
+    assert.strictEqual(rowVerdict({ ...d2, wins: 0 } as any, t), "did not open");
+  });
+});
+
+describe("strategy fields in normalized tunnels", () => {
+  it("keeps manual mode and its strategy, including a manual tunnel without one", () => {
+    const withStrategy = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategyMode: "manual",
+      strategy: D1_STRATEGY_ID,
+    });
+    assert.strictEqual(withStrategy.strategyMode, "manual");
+    assert.strictEqual(withStrategy.strategy, D1_STRATEGY_ID);
+    const without = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategyMode: "manual",
+    });
+    assert.strictEqual(without.strategyMode, "manual");
+    assert.strictEqual("strategy" in without, false);
+  });
+
+  it("drops explicit auto and a strategy without manual mode (downgrade-safe payload)", () => {
+    const explicitAuto = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategyMode: "auto",
+      strategy: D1_STRATEGY_ID,
+    });
+    assert.strictEqual("strategyMode" in explicitAuto, false);
+    assert.strictEqual("strategy" in explicitAuto, false);
+    const stray = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategy: D1_STRATEGY_ID,
+    });
+    assert.strictEqual("strategyMode" in stray, false);
+    assert.strictEqual("strategy" in stray, false);
+    const manual = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategyMode: "manual",
+      strategy: D1_STRATEGY_ID,
+    });
+    const downgraded = normalizeTunnel({ ...manual, strategyMode: "auto" });
+    assert.strictEqual(JSON.stringify(downgraded).includes("strategy"), false);
+  });
+
+  it("keeps manual fields through plain() and leaves defaultDesyncTunnel in auto", () => {
+    const manual = normalizeTunnel({
+      id: "d",
+      device: "tunvless0",
+      desync: true,
+      strategyMode: "manual",
+      strategy: D1_STRATEGY_ID,
+    });
+    const payload = plain([{ ...manual, key: "client-key" } as any]);
+    assert.strictEqual("key" in payload[0], false);
+    assert.strictEqual(payload[0].strategyMode, "manual");
+    assert.strictEqual(payload[0].strategy, D1_STRATEGY_ID);
+    const fresh = defaultDesyncTunnel([]);
+    assert.strictEqual("strategyMode" in fresh, false);
+    assert.strictEqual("strategy" in fresh, false);
+    assert.strictEqual(fresh.desync, true);
+  });
+});
+
+describe("loadDesync tolerates manual and enriched response fields", () => {
+  const original = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = original;
+  });
+
+  it("keeps an empty manual answer compatible and stores enriched D1 rows unchanged", async () => {
+    const manualBody = {
+      keys: [],
+      strategyMode: "manual",
+      strategy: D1_STRATEGY_ID,
+      strategyInfo: {
+        id: D1_STRATEGY_ID,
+        engine: "desync1",
+        name: "Golden #1",
+        description: "",
+        tags: [],
+        protocols: ["tcp"],
+        source: "builtin-d1",
+        valid: true,
+        compatible: true,
+        unavailableReason: "",
+      },
+    };
+    (globalThis as any).fetch = async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => manualBody,
+        text: async () => JSON.stringify(manualBody),
+      }) as any;
+    const store = new TunnelsStore();
+    await store.loadDesync("d");
+    assert.deepStrictEqual(store.desyncRows["d"], []);
+    assert.strictEqual(store.desyncStale["d"], false);
+
+    const rows = [
+      {
+        key: "a.example",
+        id: 0,
+        wins: 2,
+        losses: 0,
+        at: 1,
+        proto: "tcp",
+        closed: false,
+        engine: "desync1",
+        strategyId: D1_NOOP_ID,
+        strategyName: "None (TCP)",
+      },
+    ];
+    globalThis.fetch = async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({ keys: rows }),
+        text: async () => JSON.stringify({ keys: rows }),
+      }) as any;
+    await store.loadDesync("d");
+    assert.deepStrictEqual(store.desyncRows["d"], rows);
   });
 });

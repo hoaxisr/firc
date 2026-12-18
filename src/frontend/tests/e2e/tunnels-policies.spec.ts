@@ -75,7 +75,7 @@ test.describe("Router policies", () => {
     await expect(d.locator("[data-desync-connection] [data-router-policies]")).toBeVisible();
     await d.getByRole("switch", { name: "Router policies" }).click();
     await tunnels.save.click();
-    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
     expect(daemon.puts[0].tunnels[0].routerPolicies).toBe(true);
     expect(daemon.puts[0].tunnels[0].desync).toBe(true);
   });

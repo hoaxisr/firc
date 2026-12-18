@@ -128,7 +128,11 @@ afterEach(() => {
   events.length = 0;
 });
 const stub = (handlers: Record<string, Handler>) => {
-  const s = installFetchStub({ "/tunnels/headers": { headers: [] }, ...handlers });
+  const s = installFetchStub({
+    "/tunnels/headers": { headers: [] },
+    "/strategies": { strategies: [] },
+    ...handlers,
+  });
   stubs.push(s);
   return s;
 };
@@ -891,5 +895,270 @@ describe("TunnelsStore subscription headers", () => {
     assert.deepStrictEqual(store.data[0].sources[0].headers, { "X-HWID": "" });
     assert.strictEqual(store.dirty, false);
     assert.strictEqual("headers" in normalizeSource({ ...sub, headers: {} } as any), false);
+  });
+});
+
+describe("TunnelsStore strategy catalog", () => {
+  const entry = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    engine: "desync1",
+    name: "Golden #1",
+    description: "",
+    tags: [],
+    protocols: ["tcp"],
+    source: "builtin-d1",
+    valid: true,
+    compatible: true,
+    unavailableReason: "",
+    ...extra,
+  });
+  const d1 = `d1:${"1".repeat(64)}`;
+  const d2 = `d2:${"2".repeat(64)}`;
+
+  it("loads /strategies once and deduplicates an in-flight request", async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const s = stub({
+      "/strategies": async () => {
+        calls++;
+        await gate;
+        return { strategies: [entry(d1)] };
+      },
+    });
+    const store = new TunnelsStore();
+    assert.strictEqual(store.strategiesLoaded, false);
+    assert.strictEqual(store.strategiesError, false);
+    const first = store.loadStrategies();
+    const second = store.loadStrategies();
+    assert.strictEqual(calls, 1);
+    release();
+    await Promise.all([first, second]);
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(store.strategiesLoaded, true);
+    assert.strictEqual(store.strategiesError, false);
+    assert.strictEqual(store.strategies.length, 1);
+    assert.strictEqual(store.strategies[0].id, d1);
+    await store.loadStrategies();
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(s.requests.filter((r) => r.path === "/strategies").length, 1);
+  });
+
+  it("keeps the previous catalog on a failed reload and retries only when asked", async () => {
+    let fail = false;
+    let calls = 0;
+    stub({
+      "/strategies": () => {
+        calls++;
+        return fail
+          ? { __status: 500, __body: { error: "strategy catalog is not available" } }
+          : { strategies: [entry(d1)] };
+      },
+    });
+    const store = new TunnelsStore();
+    await store.loadStrategies();
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(store.strategiesLoaded, true);
+    fail = true;
+    await store.loadStrategies(true);
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(store.strategiesError, true);
+    assert.strictEqual(store.strategies.length, 1);
+    assert.strictEqual(store.strategies[0].id, d1);
+    fail = false;
+    await store.loadStrategies(true);
+    assert.strictEqual(calls, 3);
+    assert.strictEqual(store.strategiesError, false);
+    assert.strictEqual(store.strategiesLoaded, true);
+  });
+
+  it("marks a first load failure without setting loaded or spamming retries", async () => {
+    let calls = 0;
+    let fail = true;
+    const s = stub({
+      "/strategies": () => {
+        calls++;
+        return fail
+          ? { __status: 500, __body: { error: "strategy catalog is not available" } }
+          : { strategies: [entry(d1)] };
+      },
+      "/tunnels": { tunnels: [] },
+      "/tunnels/state": { tunnels: [] },
+    });
+    const store = new TunnelsStore();
+    (globalThis as any).document = {
+      visibilityState: "visible",
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      await store.setActive(true);
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(store.strategiesError, true);
+      assert.strictEqual(store.strategiesLoaded, false);
+      assert.strictEqual(store.strategies.length, 0);
+      await store.setActive(false);
+      await store.setActive(true);
+      assert.strictEqual(calls, 1);
+      fail = false;
+      await store.loadStrategies(true);
+      assert.strictEqual(calls, 2);
+      assert.strictEqual(store.strategiesLoaded, true);
+      assert.strictEqual(store.strategiesError, false);
+      assert.strictEqual(store.strategies[0].id, d1);
+      await store.loadDesync("d");
+      await store.pollState();
+      assert.strictEqual(calls, 2);
+      await store.setActive(false);
+    } finally {
+      delete (globalThis as any).document;
+    }
+    void s;
+  });
+
+  it("loads /strategies from setActive true and not from polling or memory loads", async () => {
+    const s = stub({
+      "/strategies": { strategies: [entry(d1)] },
+      "/tunnels": { tunnels: [tunnel("main", { desync: true })] },
+      "/tunnels/state": { tunnels: [stateOf("main")] },
+      "/tunnels/main/desync": { keys: [] },
+    });
+    (globalThis as any).document = {
+      visibilityState: "visible",
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      const store = new TunnelsStore();
+      await store.setActive(true);
+      await store.setActive(false);
+      await store.setActive(true);
+      await store.pollState();
+      await store.loadDesync("main");
+      await store.load();
+      assert.strictEqual(s.requests.filter((r) => r.path === "/strategies").length, 1);
+      assert.strictEqual(store.strategiesLoaded, true);
+      await store.setActive(false);
+    } finally {
+      delete (globalThis as any).document;
+    }
+  });
+
+  it("blocks saving a manual tunnel with a missing or no strategy, and lets auto save", async () => {
+    const s = stub({
+      "/strategies": { strategies: [entry(d1)] },
+      "/tunnels": (body: any) =>
+        body
+          ? { tunnels: body.tunnels }
+          : {
+              tunnels: [
+                tunnel("d", { desync: true, strategyMode: "manual" }),
+                tunnel("a", { desync: true }),
+              ],
+            },
+      "/system/interfaces": { interfaces: [] },
+      "/tunnels/state": { tunnels: [] },
+      "/tunnels/d/desync": { keys: [] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    await store.loadStrategies(true);
+    assert.strictEqual(store.strategyBlocked, true);
+    assert.strictEqual(store.strategyProblemOf(store.data[0])?.error, "Choose a strategy");
+    store.data[0].description = "changed";
+    assert.strictEqual(store.canSave, false);
+    const puts = () => s.requests.filter((r) => r.method === "PUT").length;
+    await store.saveChanges();
+    assert.strictEqual(puts(), 0);
+    assert.strictEqual(
+      events.at(-1)?.detail.content,
+      "Choose a valid strategy for every manual tunnel",
+    );
+
+    store.data[0].strategy = d1;
+    assert.strictEqual(store.strategyBlocked, false);
+    assert.strictEqual(store.canSave, true);
+    await store.saveChanges();
+    assert.strictEqual(puts(), 1);
+    const put = s.requests.find((r) => r.method === "PUT")!;
+    assert.strictEqual(put.body.tunnels[0].strategyMode, "manual");
+    assert.strictEqual(put.body.tunnels[0].strategy, d1);
+    assert.strictEqual("strategyMode" in put.body.tunnels[1], false);
+    assert.strictEqual("strategy" in put.body.tunnels[1], false);
+  });
+
+  it("does not block a manual strategy while the catalog is still loading", async () => {
+    const s = stub({
+      "/tunnels": {
+        tunnels: [tunnel("d", { desync: true, strategyMode: "manual", strategy: d1 })],
+      },
+      "/system/interfaces": { interfaces: [] },
+      "/tunnels/state": { tunnels: [] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    assert.strictEqual(store.strategiesLoaded, false);
+    assert.strictEqual(store.strategyBlocked, false);
+    store.data[0].description = "changed";
+    assert.strictEqual(store.canSave, true);
+    await store.saveChanges();
+    assert.strictEqual(s.requests.filter((r) => r.method === "PUT").length, 1);
+  });
+
+  it("blocks a D2 engine-guarded strategy even when the catalog marks it compatible", async () => {
+    stub({
+      "/strategies": {
+        strategies: [
+          entry(d2, {
+            engine: "desync2",
+            source: "external-d2",
+            compatible: true,
+            unavailableReason: "",
+          }),
+        ],
+      },
+      "/tunnels": {
+        tunnels: [tunnel("d", { desync: true, strategyMode: "manual", strategy: d2 })],
+      },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    await store.loadStrategies(true);
+    assert.strictEqual(store.strategyBlocked, true);
+    assert.strictEqual(
+      store.strategyProblemOf(store.data[0])?.error,
+      "This engine is not available in this version",
+    );
+    assert.strictEqual(store.canSave, false);
+  });
+
+  it("reveals the first strategy error with a toast, scroll and focus", async () => {
+    stub({
+      "/tunnels": { tunnels: [tunnel("d", { desync: true, strategyMode: "manual" })] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    store.data[0].description = "changed";
+    const calls: string[] = [];
+    const fake = {
+      scrollIntoView: () => calls.push("scroll"),
+      focus: () => calls.push("focus"),
+    };
+    (globalThis as any).document = {
+      querySelector: (selector: string) => {
+        calls.push(selector);
+        return fake;
+      },
+    };
+    try {
+      await store.saveChanges();
+    } finally {
+      delete (globalThis as any).document;
+    }
+    assert.deepStrictEqual(calls, ["[data-desync-strategy-error]", "scroll", "focus"]);
+    assert.strictEqual(
+      events.at(-1)?.detail.content,
+      "Choose a valid strategy for every manual tunnel",
+    );
   });
 });

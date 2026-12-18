@@ -358,6 +358,8 @@ const RUN_FIELDS = [
   "failback",
   "uplink",
   "advanced",
+  "strategyMode",
+  "strategy",
 ] as const;
 
 function runShape(tunnel: Tunnel): string {

@@ -8,17 +8,32 @@
   import { STATE_POLL_MS, type TunnelsStore } from "../tunnels.svelte";
   import AdvancedSection from "./AdvancedSection.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
+  import StrategyPicker from "./StrategyPicker.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
   import { ChevronRight, Clear } from "../../../components/ui/icons";
-  import type { DesyncKey, Tunnel } from "../../../types";
+  import type { DesyncKey, StrategyEntry, Tunnel } from "../../../types";
   import { groupedRows, rowVerdict } from "../desync";
+  import { findStrategy } from "../strategies";
   import { agoText, fallbackOptions } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
 
+  const draftMode = $derived(tunnel.strategyMode === "manual" ? "manual" : "auto");
   const saved = $derived(store.isSaved(tunnel.id));
+  const savedTunnel = $derived(store.savedOf(tunnel.id));
+  const savedMode = $derived(
+    savedTunnel ? (savedTunnel.strategyMode === "manual" ? "manual" : "auto") : "auto",
+  );
+  const live = $derived(store.stateOf(tunnel.id));
+  const appliedMode = $derived(live?.appliedStrategyMode ?? null);
+  const showMemory = $derived(
+    draftMode === "auto" && savedMode !== "manual" && appliedMode !== "manual",
+  );
+  const strategyLookup = $derived((id: string | undefined): StrategyEntry | undefined =>
+    findStrategy(store.strategies, id),
+  );
   const rows = $derived(store.desyncRows[tunnel.id] ?? []);
   const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
   const sections = $derived(groupedRows(groups, rows));
@@ -41,11 +56,18 @@
       fallbackState?.target ??
       "",
   );
+  const configuredFallback = $derived(tunnel.desyncFallback ?? "");
+  const configuredFallbackName = $derived(
+    configuredFallback
+      ? (fallbackChoices.find((o) => o.value === configuredFallback)?.label ??
+          configuredFallback.replace(/^iface:/, ""))
+      : "",
+  );
   let now = $state(Date.now() / 1000);
 
   $effect(() => {
     const id = tunnel.id;
-    if (!saved || !store.polling) return;
+    if (!saved || !store.polling || !showMemory) return;
     void store.loadDesync(id);
     const timer = setInterval(() => {
       now = Date.now() / 1000;
@@ -71,16 +93,22 @@
     };
   }
 
-  function sortRows(entries: DesyncKey[], sort: Sort | undefined) {
+  function sortRows(
+    entries: DesyncKey[],
+    sort: Sort | undefined,
+    lookup: (id: string | undefined) => StrategyEntry | undefined,
+  ) {
     if (!sort) return entries;
     const { key, direction } = sort;
     return [...entries].sort((a, b) => {
       const cmp =
         key === "strategy"
-          ? rowVerdict(a, t).localeCompare(rowVerdict(b, t), undefined, { numeric: true })
+          ? rowVerdict(a, t, lookup).localeCompare(rowVerdict(b, t, lookup), undefined, {
+              numeric: true,
+            })
           : key === "key"
             ? a.key.localeCompare(b.key)
-            : a[key] - b[key];
+            : (a[key as "wins" | "losses" | "at"] ?? 0) - (b[key as "wins" | "losses" | "at"] ?? 0);
       return direction === "asc" ? cmp : -cmp;
     });
   }
@@ -127,7 +155,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each sortRows(entries, sorts[id]) as row (row.proto + row.key)}
+          {#each sortRows(entries, sorts[id], strategyLookup) as row (row.proto + row.key)}
             <tr data-desync-row={row.key} data-desync-proto={row.proto}>
               <td class="key"
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
@@ -139,8 +167,9 @@
                 >{#if row.via === "fallback"}<span
                     class="badge via"
                     class:quiet={!row.learning}
-                    data-desync-via={row.learning ? "learning" : "none"}>{rowVerdict(row, t)}</span
-                  >{:else}{rowVerdict(row, t)}{/if}</td
+                    data-desync-via={row.learning ? "learning" : "none"}
+                    >{rowVerdict(row, t, strategyLookup)}</span
+                  >{:else}{rowVerdict(row, t, strategyLookup)}{/if}</td
               >
               <td class="num" data-label={t("Worked")}>{row.wins}</td>
               <td class="num" data-label={t("Failed")}>{row.losses}</td>
@@ -153,47 +182,56 @@
   {/if}
 {/snippet}
 
-<section class="sec" data-desync-memory>
-  <div class="sec-h">
-    <span>{t("Strategy memory")}</span>
-    <span class="count">{rows.length}</span>
-    {#if store.desyncStale[tunnel.id]}
-      <span class="stale" data-desync-stale>{t("Could not refresh")}</span>
+<StrategyPicker
+  {store}
+  bind:tunnel
+  fallbackConfigured={Boolean(tunnel.desyncFallback)}
+  fallbackLabel={configuredFallbackName}
+/>
+
+{#if showMemory}
+  <section class="sec" data-desync-memory>
+    <div class="sec-h">
+      <span>{t("Strategy memory")}</span>
+      <span class="count">{rows.length}</span>
+      {#if store.desyncStale[tunnel.id]}
+        <span class="stale" data-desync-stale>{t("Could not refresh")}</span>
+      {/if}
+      <span class="sp"></span>
+      <Tooltip value={t(saved ? "Clear the memory" : "Save the tunnel first")}>
+        <Button small aria-label={t("Clear the memory")} inactive={!saved} onclick={clear}>
+          <Clear size={18} />
+        </Button>
+      </Tooltip>
+    </div>
+    <div class="hint intro">
+      {t("The tunnel tries ways to get past blocking and keeps the one that worked for each name")}
+    </div>
+    {#if groups.length > 1}
+      {#each sections as group (group.id)}
+        <div class="memory-group" data-desync-group={group.id}>
+          <button
+            type="button"
+            class="group-toggle"
+            aria-expanded={expanded[group.id] ?? false}
+            onclick={() => (expanded[group.id] = !expanded[group.id])}
+          >
+            <span class="chev" class:open={expanded[group.id]}><ChevronRight size={16} /></span>
+            <span>{group.id ? group.name.trim() || t("untitled") : t("Other domains")}</span>
+            <span class="count">{group.rows.length}</span>
+          </button>
+          {#if expanded[group.id]}
+            {@render memoryTable(group.rows, group.id)}
+          {/if}
+        </div>
+      {/each}
+    {:else if rows.length === 0}
+      <div class="empty" data-desync-empty>{t("Nothing learned yet")}</div>
+    {:else}
+      {@render memoryTable(rows, "")}
     {/if}
-    <span class="sp"></span>
-    <Tooltip value={t(saved ? "Clear the memory" : "Save the tunnel first")}>
-      <Button small aria-label={t("Clear the memory")} inactive={!saved} onclick={clear}>
-        <Clear size={18} />
-      </Button>
-    </Tooltip>
-  </div>
-  <div class="hint intro">
-    {t("The tunnel tries ways to get past blocking and keeps the one that worked for each name")}
-  </div>
-  {#if groups.length > 1}
-    {#each sections as group (group.id)}
-      <div class="memory-group" data-desync-group={group.id}>
-        <button
-          type="button"
-          class="group-toggle"
-          aria-expanded={expanded[group.id] ?? false}
-          onclick={() => (expanded[group.id] = !expanded[group.id])}
-        >
-          <span class="chev" class:open={expanded[group.id]}><ChevronRight size={16} /></span>
-          <span>{group.id ? group.name.trim() || t("untitled") : t("Other domains")}</span>
-          <span class="count">{group.rows.length}</span>
-        </button>
-        {#if expanded[group.id]}
-          {@render memoryTable(group.rows, group.id)}
-        {/if}
-      </div>
-    {/each}
-  {:else if rows.length === 0}
-    <div class="empty" data-desync-empty>{t("Nothing learned yet")}</div>
-  {:else}
-    {@render memoryTable(rows, "")}
-  {/if}
-</section>
+  </section>
+{/if}
 
 <section class="sec" data-desync-connection>
   <div class="sec-h">

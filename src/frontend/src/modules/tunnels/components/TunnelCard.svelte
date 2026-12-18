@@ -215,7 +215,7 @@
             <span class="badge">{t("not saved")}</span>
           {:else if tunnel.desync && look}
             <span class="badge" class:toned style:--tone={look.color}>{look.label}</span>
-            {#if live?.desyncKeys !== undefined}
+            {#if live?.desyncKeys !== undefined && tunnel.strategyMode !== "manual" && live?.appliedStrategyMode !== "manual"}
               <span class="badge" data-desync-keys>
                 {counted(
                   live.desyncKeys,

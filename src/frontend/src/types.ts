@@ -225,6 +225,28 @@ export type TunnelInboundState = {
   txBps: number;
 };
 
+export type StrategyEngine = "desync1" | "desync2";
+export type StrategySource = "builtin-d1" | "external-d2";
+export type StrategyProtocol = "tcp" | "quic" | "udp";
+export type StrategyMode = "auto" | "manual";
+export type StrategyApplyState = "applied" | "pending" | "not_applied" | "error" | "off";
+
+export type StrategyEntry = {
+  id: string;
+  engine: StrategyEngine;
+  name: string;
+  description: string;
+  tags: string[];
+  protocols: StrategyProtocol[];
+  source: StrategySource;
+  valid: boolean;
+  /* Static build compatibility only; runtime availability is reported by /tunnels/state + why. */
+  compatible: boolean;
+  unavailableReason: string;
+};
+
+export type StrategiesRes = { strategies: StrategyEntry[] };
+
 export type Tunnel = {
   id: string;
   device: string;
@@ -238,6 +260,9 @@ export type Tunnel = {
   failback: boolean;
   desync: boolean;
   desyncFallback?: string;
+  /* Saved configuration from /tunnels; draft lives in the editor, applied in TunnelState. */
+  strategyMode?: StrategyMode;
+  strategy?: string;
   filter: string;
   filterNot: string;
   order: string[];
@@ -250,9 +275,8 @@ export type Tunnel = {
 
 export type DesyncGroup = { id: string; name: string; keys: string[] };
 
-export type DesyncKey = {
+type DesyncKeyBase = {
   key: string;
-  id: number;
   wins: number;
   losses: number;
   at: number;
@@ -262,6 +286,23 @@ export type DesyncKey = {
   learning?: boolean;
   retryAt?: number;
 };
+
+/* X-04: D1 rows keep the legacy numeric slot id (0 is the D1 no-op), D2 rows never have one. */
+export type DesyncKeyD1 = DesyncKeyBase & {
+  id: number;
+  engine?: "desync1";
+  strategyId?: string;
+  strategyName?: string;
+};
+
+export type DesyncKeyD2 = DesyncKeyBase & {
+  id?: never;
+  engine: "desync2";
+  strategyId: string;
+  strategyName: string;
+};
+
+export type DesyncKey = DesyncKeyD1 | DesyncKeyD2;
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };
 
@@ -390,6 +431,9 @@ export type TunnelState = {
   inbounds: TunnelInboundState[];
   desyncKeys?: number;
   fallback?: { target: string; up: boolean };
+  appliedStrategyMode?: StrategyMode;
+  appliedStrategy?: string;
+  strategyApplyState?: StrategyApplyState;
   why?: string;
   router?: TunnelRouter;
 };

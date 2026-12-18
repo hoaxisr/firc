@@ -1,7 +1,16 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { answerConfirm } from "./pages/confirm";
-import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
+import {
+  D1_STRATEGIES,
+  state,
+  STRATEGIES,
+  STRATEGY_IDS,
+  stubDaemon,
+  tunnel,
+  TunnelsPage,
+  type Daemon,
+} from "./pages/TunnelsPage";
 
 const AT = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
 
@@ -61,7 +70,7 @@ test.describe("Desync tunnels", () => {
     await expect(card.getByRole("textbox", { name: "Device number" })).toHaveValue("0");
     await card.getByRole("textbox", { name: "Description" }).fill("YouTube");
     await tunnels.save.click();
-    await expect(page.getByText("Saved")).toBeVisible();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
     const saved = daemon.puts[0].tunnels[0];
     expect(saved.desync).toBe(true);
     expect(saved.sources).toEqual([]);
@@ -931,7 +940,7 @@ test.describe("Desync fallback", () => {
     await expect(item("iface:tunvless2")).toHaveCount(0);
     await item("v").click();
     await tunnels.save.click();
-    await expect(page.getByText("Saved")).toBeVisible();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
     const saved = daemon.puts[0].tunnels;
     expect(saved.find((tn: any) => tn.id === "d").desyncFallback).toBe("v");
     expect(saved.find((tn: any) => tn.id === "v").desyncFallback).toBeUndefined();
@@ -939,7 +948,7 @@ test.describe("Desync fallback", () => {
     await tunnels.card("d").getByRole("button", { name: "Fallback", exact: true }).click();
     await item("").click();
     await tunnels.save.click();
-    await expect(page.getByText("Saved").first()).toBeVisible();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
     expect(daemon.puts[1].tunnels.find((tn: any) => tn.id === "d").desyncFallback).toBeUndefined();
   });
 
@@ -1061,5 +1070,1088 @@ test.describe("Desync fallback", () => {
     await expect(verdicts.nth(0)).toHaveText("изучается, через запасной путь");
     await expect(verdicts.nth(1)).toHaveText("нет стратегии");
     await expect(card.getByRole("button", { name: "Запасной путь", exact: true })).toBeVisible();
+  });
+});
+
+const GOLDEN_1 = STRATEGY_IDS.tcpGolden1;
+const GOLDEN_7 = STRATEGY_IDS.tcpGolden7;
+const QUIC_3 = STRATEGY_IDS.quic3;
+const NOOP_TCP = STRATEGY_IDS.noopTcp;
+const D2_SPLIT = STRATEGY_IDS.d2Split;
+const B4_WHY = "SET_LIMIT: admission refused before spawn: others=... old=... new=... ledger ...";
+
+const picker = (tunnels: TunnelsPage, id: string) =>
+  tunnels.card(id).locator("[data-desync-strategy]");
+const selectButton = (tunnels: TunnelsPage, id: string, name: string) =>
+  tunnels.card(id).getByRole("button", { name, exact: true });
+const option = (page: Page, value: string) =>
+  page.locator(`[data-select-item][data-value="${value}"]`);
+
+async function choose(tunnels: TunnelsPage, id: string, name: string, value: string) {
+  await selectButton(tunnels, id, name).click();
+  await option(tunnels.page, value).click();
+}
+
+const blockedSave = (page: Page) =>
+  page.locator('[data-tabs-content][data-state="active"] .page-controls button.accent');
+
+test.describe("Desync strategies", () => {
+  test("auto keeps memory and fetches the catalog once without new PUT keys", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    const seen = await memory(page);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await page.clock.runFor(1000);
+    expect(daemon.strategyFetches).toBe(1);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-keys]")).toHaveText("2 names remembered");
+    await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(card.locator("[data-desync-saved]")).toContainText("Saved mode: Auto");
+    await expect(card.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(card.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    await expect(card.locator("[data-desync-apply-chip]")).toHaveAttribute(
+      "data-desync-apply-state",
+      "applied",
+    );
+    const pollsBefore = daemon.polls;
+    await page.clock.runFor(6000);
+    expect(daemon.polls).toBeGreaterThan(pollsBefore);
+    expect(daemon.strategyFetches).toBe(1);
+    expect(seen.clears).toBe(0);
+
+    await card.getByRole("textbox", { name: "Description" }).fill("changed");
+    await tunnels.save.click();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.desync).toBe(true);
+    expect("strategyMode" in put).toBe(false);
+    expect("strategy" in put).toBe(false);
+    expect(daemon.strategyFetches).toBe(1);
+  });
+
+  test("auto to manual draft hides memory, stops polling and offers a notice until saved", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    const seen = await memory(page);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("d");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-keys]")).toBeVisible();
+
+    await choose(tunnels, "d", "Mode", "manual");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-keys]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(card.locator("[data-desync-saved]")).toContainText("Saved mode: Auto");
+    await expect(card.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(card.locator("[data-desync-applied-notice]")).toHaveText(
+      "The saved tunnel is still Auto until you save; its strategy memory is kept",
+    );
+    await expect(card.locator("[data-desync-strategy-select]")).toContainText("Choose a strategy");
+    await expect(card.locator("[data-desync-protocol-lines]")).toHaveCount(0);
+    const stopped = seen.gets;
+    await page.clock.runFor(5000);
+    expect(seen.gets).toBe(stopped);
+    expect(seen.clears).toBe(0);
+
+    await expect(
+      page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+    ).toBeVisible();
+    await blockedSave(page).click();
+    await expect(
+      page
+        .locator(".toast", { hasText: "Choose a valid strategy for every manual tunnel" })
+        .first(),
+    ).toBeVisible();
+    await expect(card.locator("[data-desync-strategy-error]")).toBeFocused();
+
+    await choose(tunnels, "d", "Mode", "auto");
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-keys]")).toBeVisible();
+    await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(card.locator("[data-desync-protocol-lines]")).toHaveCount(0);
+    await page.clock.runFor(2500);
+    await expect.poll(() => seen.gets).toBeGreaterThan(stopped);
+    expect(seen.clears).toBe(0);
+  });
+
+  test("manual choices show metadata, D2 is disabled and QUIC never claims general UDP", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0"), tunnel("v", "tunvless1")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+        state("v", "tunvless1"),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await choose(tunnels, "d", "Mode", "manual");
+    await expect(root).toContainText(
+      "The tunnel uses only the chosen strategy and keeps no strategy memory",
+    );
+    const trigger = selectButton(tunnels, "d", "Strategy");
+    await expect(trigger).toContainText("Choose a strategy");
+    await trigger.click();
+    const d2 = option(page, D2_SPLIT);
+    await expect(d2).toBeVisible();
+    await expect(d2).toContainText("Split TLS record");
+    await expect(d2).toContainText("Desync2");
+    await expect(d2).toContainText(
+      "TCP · #tls · #split · Unavailable: desync2 engine is not available in this build",
+    );
+    await expect(d2).toHaveAttribute("data-disabled", "");
+    const noop = option(page, NOOP_TCP);
+    await expect(noop).toContainText("None (TCP)");
+    await expect(noop).toContainText("Desync1");
+    await expect(noop).toContainText("TCP · #noop");
+    await expect(noop).not.toHaveAttribute("data-disabled", "");
+    await noop.click();
+    await expect(trigger).toContainText("None (TCP)");
+    await expect(root.locator("[data-desync-protocol-lines]")).toContainText("TCP: None (TCP)");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText("UDP: refused");
+
+    await choose(tunnels, "d", "Strategy", GOLDEN_1);
+    await expect(root.locator('[data-desync-protocol="tcp"]')).toHaveText("TCP: Golden #1");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText("UDP: refused");
+    await choose(tunnels, "d", "Fallback", "v");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText(
+      "UDP: fallback tunvless1",
+    );
+    await choose(tunnels, "d", "Strategy", QUIC_3);
+    await expect(root.locator('[data-desync-protocol="tcp"]')).toHaveText(
+      "TCP: fallback tunvless1",
+    );
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText(
+      "UDP: QUIC only — QUIC #3; other UDP: fallback tunvless1",
+    );
+    await expect(root.locator('[data-desync-protocol="udp"]')).not.toHaveText("UDP: QUIC #3");
+    await choose(tunnels, "d", "Fallback", "");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText(
+      "UDP: QUIC only — QUIC #3; other UDP: refused",
+    );
+    await expect(root.locator("[data-desync-draft]")).toContainText("QUIC #3");
+    await expect(root.locator("[data-desync-draft]")).toContainText("Desync1");
+    await expect(root.locator("[data-desync-draft]")).toContainText("QUIC");
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(tunnels.note).toContainText("tunvless0");
+    await expect(card.locator("[data-desync-keys]")).toHaveCount(0);
+  });
+
+  test("manual save PUTs its fields and shows Pending until the state is up and applied", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    const seen = await memory(page);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("d");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+
+    await choose(tunnels, "d", "Mode", "manual");
+    await choose(tunnels, "d", "Strategy", GOLDEN_1);
+    daemon.states = [
+      state("d", "tunvless0", {
+        status: "starting",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_1,
+        strategyApplyState: "pending",
+      }),
+    ];
+    await expect(tunnels.save).toBeVisible();
+    await tunnels.save.click();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.strategyMode).toBe("manual");
+    expect(put.strategy).toBe(GOLDEN_1);
+    await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(card.locator("[data-desync-saved]")).toContainText("Saved mode: Manual");
+    await expect(card.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #1");
+    await expect(card.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #1",
+    );
+    await expect(card.locator("[data-desync-apply-chip]")).toHaveText("Pending");
+    await expect(card.locator("[data-desync-apply-chip]")).not.toHaveText("Applied");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-keys]")).toHaveCount(0);
+    const stopped = seen.gets;
+    await page.clock.runFor(5000);
+    expect(seen.gets).toBe(stopped);
+    expect(seen.clears).toBe(0);
+
+    daemon.states = [
+      state("d", "tunvless0", {
+        status: "up",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_1,
+        strategyApplyState: "applied",
+      }),
+    ];
+    await page.clock.runFor(2100);
+    await expect(card.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+  });
+
+  test("manual to auto draft keeps saved and applied manual until save, then restores memory without clear", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: GOLDEN_7 })],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: GOLDEN_7,
+          strategyApplyState: "applied",
+          status: "up",
+        }),
+      ],
+    });
+    const seen = await memory(page, []);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("d");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    await page.clock.runFor(1000);
+    const root = picker(tunnels, "d");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-keys]")).toHaveCount(0);
+    expect(seen.gets).toBe(0);
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Manual");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #7");
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #7",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+
+    await choose(tunnels, "d", "Mode", "auto");
+    await expect(root.locator("[data-desync-strategy-select]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Manual");
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #7",
+    );
+    await expect(root.locator("[data-desync-applied-notice]")).toHaveText(
+      "The saved tunnel still uses Golden #7 until you save",
+    );
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    await expect(tunnels.note).toContainText("tunvless0");
+    await page.clock.runFor(3000);
+    expect(seen.gets).toBe(0);
+
+    daemon.putAnswer = (body, route) => {
+      daemon.tunnels = body.tunnels;
+      daemon.states = [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+          status: "up",
+        }),
+      ];
+      return route.fulfill({
+        json: { tunnels: body.tunnels, restarted: ["tunvless0"], updated: [] },
+      });
+    };
+    await tunnels.save.click();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
+    const payload = daemon.puts[0].tunnels[0];
+    expect("strategyMode" in payload).toBe(false);
+    expect("strategy" in payload).toBe(false);
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Auto");
+    await expect(root.locator("[data-desync-saved]")).not.toContainText("Saved strategy:");
+    await expect(root.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await page.clock.runFor(2500);
+    await expect.poll(() => seen.gets).toBeGreaterThan(0);
+    await expect(card.locator("[data-desync-empty]")).toHaveText("Nothing learned yet");
+    expect(seen.clears).toBe(0);
+    expect(daemon.strategyFetches).toBe(1);
+  });
+
+  test("saved manual with another draft strategy keeps the old applied summary separate", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: GOLDEN_1 })],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: GOLDEN_1,
+          strategyApplyState: "applied",
+          status: "up",
+        }),
+      ],
+    });
+    const seen = await memory(page, []);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await choose(tunnels, "d", "Strategy", GOLDEN_7);
+    await expect(root.locator("[data-desync-draft]")).toContainText("Golden #7");
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #1");
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #1",
+    );
+    await expect(root.locator("[data-desync-applied-notice]")).toHaveText(
+      "The saved tunnel still uses Golden #1 until you save",
+    );
+    await expect(tunnels.note).toContainText("tunvless0");
+
+    daemon.putAnswer = (body, route) => {
+      daemon.tunnels = body.tunnels;
+      daemon.states = [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: GOLDEN_1,
+          strategyApplyState: "not_applied",
+          status: "up",
+        }),
+      ];
+      return route.fulfill({
+        json: { tunnels: body.tunnels, restarted: ["tunvless0"], updated: [] },
+      });
+    };
+    await tunnels.save.click();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #7");
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #1",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Saved but not applied");
+    await expect(root.locator("[data-desync-apply-chip]")).not.toHaveText("Applied");
+
+    daemon.states = [
+      state("d", "tunvless0", {
+        status: "starting",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_7,
+        strategyApplyState: "pending",
+      }),
+    ];
+    await page.clock.runFor(2100);
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #7",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Pending");
+    daemon.states = [
+      state("d", "tunvless0", {
+        status: "up",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_7,
+        strategyApplyState: "applied",
+      }),
+    ];
+    await page.clock.runFor(2100);
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    expect(seen.gets).toBe(0);
+    expect(seen.clears).toBe(0);
+  });
+
+  const applyCases: {
+    name: string;
+    tunnelExtra?: Record<string, unknown>;
+    stateExtra: Record<string, unknown>;
+    chip: string | null;
+    appliedText: string;
+    why?: string;
+  }[] = [
+    {
+      name: "applied",
+      stateExtra: {
+        status: "up",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_1,
+        strategyApplyState: "applied",
+      },
+      chip: "Applied",
+      appliedText: "Applied strategy: Golden #1",
+    },
+    {
+      name: "pending with a process",
+      stateExtra: {
+        status: "starting",
+        desyncKeys: 0,
+        appliedStrategyMode: "manual",
+        appliedStrategy: GOLDEN_1,
+        strategyApplyState: "pending",
+      },
+      chip: "Pending",
+      appliedText: "Applied strategy: Golden #1",
+    },
+    {
+      name: "pending in backoff without a process",
+      stateExtra: {
+        status: "backoff",
+        desyncKeys: 0,
+        strategyApplyState: "pending",
+      },
+      chip: "Pending",
+      appliedText: "No applied configuration",
+    },
+    {
+      name: "not applied with the old applied auto",
+      stateExtra: {
+        status: "up",
+        desyncKeys: 0,
+        appliedStrategyMode: "auto",
+        strategyApplyState: "not_applied",
+      },
+      chip: "Saved but not applied",
+      appliedText: "Applied mode: Auto",
+    },
+    {
+      name: "runtime error with the server why",
+      stateExtra: {
+        status: "bad_config",
+        desyncKeys: 0,
+        strategyApplyState: "error",
+        why: "strategy requires TCP_REPAIR, not available on this kernel",
+      },
+      chip: "Not applied",
+      appliedText: "No applied configuration",
+      why: "strategy requires TCP_REPAIR, not available on this kernel",
+    },
+    {
+      name: "B-4 overlap error with the old applied auto",
+      stateExtra: {
+        status: "up",
+        desyncKeys: 0,
+        appliedStrategyMode: "auto",
+        strategyApplyState: "error",
+        why: B4_WHY,
+      },
+      chip: "Not applied",
+      appliedText: "Applied mode: Auto",
+      why: B4_WHY,
+    },
+    {
+      name: "off",
+      tunnelExtra: { enable: false },
+      stateExtra: { status: "off", desyncKeys: 0, strategyApplyState: "off" },
+      chip: "Off",
+      appliedText: "No applied configuration",
+    },
+    {
+      name: "legacy state without applied fields",
+      stateExtra: { status: "up", desyncKeys: 0 },
+      chip: null,
+      appliedText: "No applied configuration",
+    },
+  ];
+
+  for (const testCase of applyCases) {
+    test(`apply state: ${testCase.name}`, async ({ page }) => {
+      await stubDaemon(page, {
+        tunnels: [
+          desyncTunnel("d", "tunvless0", {
+            strategyMode: "manual",
+            strategy: GOLDEN_1,
+            ...testCase.tunnelExtra,
+          }),
+        ],
+        states: [state("d", "tunvless0", testCase.stateExtra)],
+      });
+      await memory(page, []);
+      const tunnels = await open(page, "d");
+      const card = tunnels.card("d");
+      const root = picker(tunnels, "d");
+      await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+      await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #1");
+      await expect(root.locator("[data-desync-applied]")).toContainText(testCase.appliedText);
+      const chip = root.locator("[data-desync-apply-chip]");
+      if (testCase.chip === null) {
+        await expect(chip).toHaveCount(0);
+      } else {
+        await expect(chip).toHaveText(testCase.chip);
+        await expect(chip).toHaveAttribute("data-desync-apply-state", /.+/);
+        if (testCase.chip !== "Applied") await expect(chip).not.toHaveText("Applied");
+      }
+      if (testCase.why) {
+        await expect(root.locator("[data-desync-apply-why]")).toHaveText(testCase.why);
+      } else {
+        await expect(root.locator("[data-desync-apply-why]")).toHaveCount(0);
+      }
+      if (testCase.name.includes("B-4")) {
+        await expect(card).not.toContainText("4 MiB");
+        await expect(card).not.toContainText("512 KiB");
+        await expect(card).not.toContainText("64 KiB");
+        await expect(card).not.toContainText("2 MiB");
+        await expect(root.locator("[data-desync-draft]")).toContainText("Golden #1");
+        await selectButton(tunnels, "d", "Strategy").click();
+        await expect(option(page, GOLDEN_1)).not.toHaveAttribute("data-disabled", "");
+        await page.keyboard.press("Escape");
+      }
+    });
+  }
+
+  test("B-4 not_applied with a live old manual configuration shows its why verbatim", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: GOLDEN_7 })],
+      states: [
+        state("d", "tunvless0", {
+          status: "up",
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: GOLDEN_1,
+          strategyApplyState: "not_applied",
+          why: B4_WHY,
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const root = picker(tunnels, "d");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #7");
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Golden #1",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Saved but not applied");
+    await expect(root.locator("[data-desync-apply-why]")).toHaveText(B4_WHY);
+  });
+
+  test("a missing saved strategy blocks save, can be replaced, and a 400 refusal keeps the draft", async ({
+    page,
+  }) => {
+    const missing = `d1:${"f".repeat(64)}`;
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: missing })],
+      states: [
+        state("d", "tunvless0", {
+          status: "bad_config",
+          desyncKeys: 0,
+          strategyApplyState: "error",
+          why: "no strategy with this id",
+        }),
+      ],
+    });
+    const seen = await memory(page, []);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText(missing);
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveText(
+      "This strategy is not in the catalog",
+    );
+    await expect(root.locator("[data-desync-strategy-warning]")).toHaveText(
+      "This strategy is not in the catalog",
+    );
+    await expect(root.locator("[data-desync-saved]")).toContainText(`Saved strategy: ${missing}`);
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Not applied");
+    await expect(root.locator("[data-desync-apply-why]")).toHaveText("no strategy with this id");
+    await expect(
+      page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+    ).toBeVisible();
+    await blockedSave(page).click();
+    await expect(
+      page
+        .locator(".toast", { hasText: "Choose a valid strategy for every manual tunnel" })
+        .first(),
+    ).toBeVisible();
+    expect(daemon.puts.length).toBe(0);
+
+    await choose(tunnels, "d", "Strategy", GOLDEN_1);
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveCount(0);
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Golden #1");
+    await expect(root.locator("[data-desync-protocol-lines]")).toContainText("TCP: Golden #1");
+    await expect(tunnels.save).toBeVisible();
+    daemon.putAnswer = (body, route) => {
+      daemon.tunnels = body.tunnels;
+      return route.fulfill({
+        status: 400,
+        json: { error: "no strategy with this id", field: "strategy", tunnel: "d" },
+      });
+    };
+    await tunnels.save.click();
+    await expect(card.locator(".refusal")).toContainText("strategy");
+    await expect(card.locator(".refusal")).toContainText("no strategy with this id");
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Golden #1");
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Manual");
+    expect(seen.gets).toBe(0);
+    expect(daemon.strategyFetches).toBe(1);
+    expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  });
+
+  for (const variant of ["catalog", "artificial-compatible"] as const) {
+    test(`D2 stays disabled and blocked in the UI (${variant})`, async ({ page }) => {
+      const strategies =
+        variant === "artificial-compatible"
+          ? STRATEGIES.map((entry) =>
+              entry.id === D2_SPLIT ? { ...entry, compatible: true, unavailableReason: "" } : entry,
+            )
+          : STRATEGIES;
+      await stubDaemon(page, {
+        strategies,
+        tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: D2_SPLIT })],
+        states: [
+          state("d", "tunvless0", {
+            status: "bad_config",
+            desyncKeys: 0,
+            strategyApplyState: "error",
+            why: "desync2 engine is not available in this build",
+          }),
+        ],
+      });
+      await memory(page, []);
+      const tunnels = await open(page, "d");
+      const card = tunnels.card("d");
+      const root = picker(tunnels, "d");
+      const expectedReason =
+        variant === "artificial-compatible"
+          ? "This engine is not available in this version"
+          : "desync2 engine is not available in this build";
+      await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Split TLS record");
+      await expect(root.locator("[data-desync-strategy-error]")).toHaveText(expectedReason);
+      await expect(root.locator("[data-desync-strategy-warning]")).toHaveText(expectedReason);
+      await expect(root.locator("[data-desync-saved]")).toContainText(
+        "Saved strategy: Split TLS record",
+      );
+      await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Not applied");
+      await expect(root.locator("[data-desync-apply-why]")).toHaveText(
+        "desync2 engine is not available in this build",
+      );
+      await expect(
+        page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+      ).toBeVisible();
+      await selectButton(tunnels, "d", "Strategy").click();
+      const d2 = option(page, D2_SPLIT);
+      await expect(d2).toBeVisible();
+      await expect(d2).toHaveAttribute("data-disabled", "");
+      await expect(d2).toContainText("Unavailable:");
+      await page.keyboard.press("Escape");
+      await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    });
+  }
+
+  test("a saved, but not applied PUT 500 reloads the new saved config and separates it from old applied", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await memory(page, ROWS);
+    daemon.putAnswer = (body, route) => {
+      daemon.tunnels = body.tunnels;
+      daemon.states = [
+        state("d", "tunvless0", {
+          status: "up",
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "not_applied",
+        }),
+      ];
+      return route.fulfill({ status: 500, json: { error: "saved, but not applied" } });
+    };
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    await choose(tunnels, "d", "Mode", "manual");
+    await choose(tunnels, "d", "Strategy", GOLDEN_1);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    expect(daemon.puts[0].tunnels[0].strategyMode).toBe("manual");
+    expect(daemon.puts[0].tunnels[0].strategy).toBe(GOLDEN_1);
+    await expect.poll(() => daemon.tunnels[0].strategy).toBe(GOLDEN_1);
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Manual");
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved strategy: Golden #1");
+    await expect(root.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Saved but not applied");
+    await expect(root.locator("[data-desync-apply-chip]")).not.toHaveText("Applied");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+
+    await page.reload();
+    await tunnels.open();
+    const reloadedCard = tunnels.card("d");
+    await reloadedCard.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    const reloadedRoot = picker(tunnels, "d");
+    await expect(reloadedRoot.locator("[data-desync-draft-state]")).toHaveText("Saved");
+    await expect(reloadedRoot.locator("[data-desync-saved]")).toContainText(
+      "Saved strategy: Golden #1",
+    );
+    await expect(reloadedRoot.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(reloadedRoot.locator("[data-desync-apply-chip]")).toHaveText(
+      "Saved but not applied",
+    );
+    await expect(reloadedRoot.locator("[data-desync-apply-chip]")).not.toHaveText("Applied");
+    await expect(reloadedCard.locator("[data-desync-memory]")).toHaveCount(0);
+  });
+
+  test("a catalog error shows Retry only in manual mode and never spams or blocks auto memory", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+      strategiesAnswer: (route) =>
+        route.fulfill({
+          status: 500,
+          json: { error: "strategy catalog is not available" },
+        }),
+    });
+    await memory(page, ROWS);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await page.clock.runFor(1000);
+    expect(daemon.strategyFetches).toBe(1);
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(root.locator("[data-desync-strategies-error]")).toHaveCount(0);
+
+    await choose(tunnels, "d", "Mode", "manual");
+    await expect(root.locator("[data-desync-strategies-error]")).toContainText(
+      "Could not load strategies",
+    );
+    await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+    await expect(root.locator("[data-desync-strategy-select]")).toHaveClass(/disabled/);
+    await expect(root.locator("[data-desync-strategy-warning]")).toHaveCount(0);
+    await page.clock.runFor(6000);
+    expect(daemon.strategyFetches).toBe(1);
+
+    daemon.strategiesAnswer = null;
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect.poll(() => daemon.strategyFetches).toBe(2);
+    await expect(root.locator("[data-desync-strategies-error]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-strategy-select]")).not.toHaveClass(/disabled/);
+    await choose(tunnels, "d", "Strategy", GOLDEN_1);
+    await expect(root.locator("[data-desync-protocol-lines]")).toContainText("TCP: Golden #1");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+  });
+
+  test("a D1-only catalog shows only D1 entries and marks a saved D2 id missing", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      strategies: D1_STRATEGIES,
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: D2_SPLIT })],
+      states: [
+        state("d", "tunvless0", {
+          status: "bad_config",
+          desyncKeys: 0,
+          strategyApplyState: "error",
+          why: "no strategy with this id",
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const root = picker(tunnels, "d");
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText(D2_SPLIT);
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveText(
+      "This strategy is not in the catalog",
+    );
+    await selectButton(tunnels, "d", "Strategy").click();
+    await expect(page.locator("[data-select-item]")).toHaveCount(72);
+    const missing = option(page, D2_SPLIT);
+    await expect(missing).toContainText("This strategy is not in the catalog");
+    await expect(missing).toHaveAttribute("data-disabled", "");
+    await expect(page.locator("[data-select-item]", { hasText: "Desync2" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+    ).toBeVisible();
+  });
+
+  test("options keep the catalog order received from the server", async ({ page }) => {
+    const custom = [D1_STRATEGIES[10], D1_STRATEGIES[2], D1_STRATEGIES[0], D1_STRATEGIES[50]];
+    const daemon = await stubDaemon(page, {
+      strategies: custom,
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    await choose(tunnels, "d", "Mode", "manual");
+    await selectButton(tunnels, "d", "Strategy").click();
+    const values = await page
+      .locator("[data-select-item]")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-value")));
+    expect(values).toEqual(custom.map((entry) => entry.id));
+    expect(daemon.strategyFetches).toBe(1);
+    await page.keyboard.press("Escape");
+  });
+
+  test("auto keeps memory visible when a B-4 refusal is shown and shows the server why verbatim", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          status: "up",
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "error",
+          why: B4_WHY,
+        }),
+      ],
+    });
+    await memory(page, ROWS);
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(root.locator("[data-desync-saved]")).toContainText("Saved mode: Auto");
+    await expect(root.locator("[data-desync-applied]")).toContainText("Applied mode: Auto");
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Not applied");
+    await expect(root.locator("[data-desync-apply-chip]")).not.toHaveText("Applied");
+    await expect(root.locator("[data-desync-apply-why]")).toHaveText(B4_WHY);
+    await expect(card).not.toContainText("4 MiB");
+    await expect(card).not.toContainText("512 KiB");
+    await expect(card).not.toContainText("64 KiB");
+    await expect(card).not.toContainText("2 MiB");
+  });
+
+  test("strategy memory tells D1 no-op, D2 rows without an id and legacy rows apart", async ({
+    page,
+  }) => {
+    const row = (key: string, id: number, wins: number, losses: number, extra = {}) => ({
+      key,
+      id,
+      wins,
+      losses,
+      at: AT - 60,
+      proto: "tcp",
+      closed: false,
+      ...extra,
+    });
+    const rows = [
+      row("youtube.com", 7, 14, 1, {
+        engine: "desync1",
+        strategyId: GOLDEN_7,
+        strategyName: "Golden #7",
+      }),
+      row("discord.com", 0, 5, 0, {
+        engine: "desync1",
+        strategyId: NOOP_TCP,
+        strategyName: "None (TCP)",
+      }),
+      {
+        key: "d2.example",
+        wins: 2,
+        losses: 0,
+        at: AT - 60,
+        proto: "tcp",
+        closed: false,
+        engine: "desync2",
+        strategyId: D2_SPLIT,
+        strategyName: "Split TLS record",
+      },
+      {
+        key: "d2-noname.example",
+        wins: 1,
+        losses: 0,
+        at: AT - 60,
+        proto: "tcp",
+        closed: false,
+        engine: "desync2",
+        strategyId: STRATEGY_IDS.d2Udp,
+        strategyName: "",
+      },
+      row("old.example", 4, 1, 0),
+    ];
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: rows.length,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await memory(page, rows);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const verdict = (key: string) =>
+      card.locator(`[data-desync-row="${key}"] [data-desync-verdict]`);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(5);
+    await expect(verdict("youtube.com")).toHaveText("Golden #7");
+    await expect(verdict("discord.com")).toHaveText("none");
+    await expect(verdict("d2.example")).toHaveText("Split TLS record");
+    await expect(verdict("d2-noname.example")).toHaveText("UDP padding");
+    await expect(verdict("old.example")).toHaveText("Golden #4");
+    await expect(verdict("d2.example")).not.toHaveText("none");
+    await expect(verdict("d2.example")).not.toContainText("Golden");
+  });
+
+  test("manual strategy strings fit a phone in Russian with QUIC-only UDP wording", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await page.setViewportSize({ width: 360, height: 740 });
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: QUIC_3 })],
+      states: [
+        state("d", "tunvless0", {
+          status: "starting",
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: QUIC_3,
+          strategyApplyState: "pending",
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = new TunnelsPage(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Open menu" }).click();
+    await page.getByRole("tab", { name: "Туннели" }).click();
+    const card = tunnels.card("d");
+    await card.getByRole("button", { name: "Развернуть", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    const root = card.locator("[data-desync-strategy]");
+    await expect(root).toContainText("Режим");
+    await expect(root).toContainText(
+      "Туннель использует только выбранную стратегию и не ведёт память стратегий",
+    );
+    await expect(root).toContainText("Сохранённый режим: Вручную");
+    await expect(root).toContainText("Сохранённая стратегия: QUIC #3");
+    await expect(root).toContainText("Применённая стратегия: QUIC #3");
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Ожидает применения");
+    await expect(root.locator('[data-desync-protocol="tcp"]')).toHaveText("TCP: будет отклонён");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText(
+      "UDP: только QUIC — QUIC #3; остальной UDP: будет отклонён",
+    );
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    const overflow = await card.evaluate((el) => {
+      const cardRect = el.getBoundingClientRect();
+      return [...el.querySelectorAll("[data-desync-strategy] *")].filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return (
+          rect.width > 0 && (rect.right > cardRect.right + 0.5 || rect.left < cardRect.left - 0.5)
+        );
+      }).length;
+    });
+    expect(overflow).toBe(0);
+  });
+
+  test("a long missing strategy id and the server why fit a phone card", async ({ page }) => {
+    const missing = `d1:${"e".repeat(64)}`;
+    const longWhy = `${B4_WHY} generation=18446744073709551615 tunnel=${missing}`;
+    await page.setViewportSize({ width: 360, height: 740 });
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: missing })],
+      states: [
+        state("d", "tunvless0", {
+          status: "bad_config",
+          desyncKeys: 0,
+          strategyApplyState: "error",
+          why: longWhy,
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = new TunnelsPage(page);
+    await tunnels.openOnPhone();
+    const card = tunnels.card("d");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await tunnels.stillAfterAnimation("d");
+    const root = card.locator("[data-desync-strategy]");
+    await expect(root.locator("[data-desync-apply-why]")).toHaveText(longWhy);
+    await expect(root.locator("[data-desync-saved]")).toContainText(missing);
+    const layout = await card.evaluate((el) => {
+      const cardRect = el.getBoundingClientRect();
+      const strategy = el.querySelector("[data-desync-strategy]") as HTMLElement;
+      const overflowing = [...el.querySelectorAll("[data-desync-strategy] *")].filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return (
+          rect.width > 0 && (rect.right > cardRect.right + 0.5 || rect.left < cardRect.left - 0.5)
+        );
+      }).length;
+      return { overflowing, scroll: strategy.scrollWidth > strategy.clientWidth + 1 };
+    });
+    expect(layout.overflowing).toBe(0);
+    expect(layout.scroll).toBe(false);
   });
 });

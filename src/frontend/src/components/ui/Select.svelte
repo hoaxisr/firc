@@ -33,6 +33,7 @@
     onValueChange?: (v: string) => void;
     ariaLabel?: string;
     describedby?: string;
+    placeholder?: string;
     disabled?: boolean;
     showSelectedDescription?: boolean;
     lead?: Snippet<[Option]>;
@@ -50,6 +51,7 @@
     onValueChange,
     ariaLabel = "Select",
     describedby,
+    placeholder = "",
     disabled = false,
     showSelectedDescription = true,
     lead,
@@ -79,7 +81,10 @@
 
   const shown_value = $derived(shown ?? selected);
   const selected_option = $derived(options.find((o) => o.value === shown_value));
-  const selected_label = $derived(selected_option?.label ?? shown_value ?? "");
+  const placeholder_shown = $derived(!selected_option && !shown_value && Boolean(placeholder));
+  const selected_label = $derived(
+    selected_option?.label ?? (shown_value ? shown_value : placeholder),
+  );
   const selected_description = $derived(
     showSelectedDescription ? (selected_option?.description ?? "") : "",
   );
@@ -156,7 +161,7 @@
     <Select.Trigger aria-label={ariaLabel} aria-describedby={describedby}>
       <div class="selected" class:has-description={selected_description}>
         <div class="selected-text">
-          <div class="selected-value">
+          <div class="selected-value" class:placeholder={placeholder_shown}>
             {#if closed}{@render closed()}{:else}{selected_label}{/if}
           </div>
           {#if selected_description}
@@ -333,6 +338,9 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .selected-value.placeholder {
+    color: var(--text-2);
   }
   .selected-description {
     max-width: 8rem;

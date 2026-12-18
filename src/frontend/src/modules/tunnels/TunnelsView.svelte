@@ -64,7 +64,11 @@
   <PageControls
     addLabel={t("Add tunnel")}
     canSave={store.canSave}
-    saveError={store.deviceBlocked ? t("A tunnel device is invalid or taken") : undefined}
+    saveError={store.deviceBlocked
+      ? t("A tunnel device is invalid or taken")
+      : store.strategyBlocked
+        ? t("Choose a valid strategy for every manual tunnel")
+        : undefined}
     ready={store.canAdd}
     onAdd={() => void addTunnel()}
     onSave={() => void store.saveChanges()}

@@ -1298,6 +1298,85 @@ const TUNNEL_HEADERS = [
   { name: "X-Ver-OS", value: "5.01.C.6.0-1" },
   { name: "X-Device-Model", value: "Ultra (KN-1810)" },
 ];
+/* Read-only strategy catalog: 71 D1 entries (45 TCP + 24 QUIC + 2 no-op) and static-disabled D2 entries. */
+const strategyDigest = (seed: string) => {
+  let out = "";
+  let h = 0x811c9dc5;
+  for (let i = 0; i < 8; i++) {
+    for (const ch of `${seed}:${i}`) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+    out += h.toString(16).padStart(8, "0");
+  }
+  return out;
+};
+const strategySid = (prefix: "d1" | "d2", seed: string) => `${prefix}:${strategyDigest(seed)}`;
+const d1Entry = (name: string, protocols: string[], tags: string[] = []) => ({
+  id: strategySid("d1", `${name}:${protocols.join(",")}`),
+  engine: "desync1",
+  name,
+  description: "",
+  tags,
+  protocols,
+  source: "builtin-d1",
+  valid: true,
+  compatible: true,
+  unavailableReason: "",
+});
+const D1_TCP = Array.from({ length: 45 }, (_, i) => d1Entry(`Golden #${i + 1}`, ["tcp"]));
+const D1_QUIC = Array.from({ length: 24 }, (_, i) => d1Entry(`QUIC #${i + 1}`, ["quic"]));
+const D1_NOOP_TCP = d1Entry("None (TCP)", ["tcp"], ["noop"]);
+const D1_NOOP_QUIC = d1Entry("None (QUIC)", ["quic"], ["noop"]);
+const D1_STRATEGIES = [...D1_TCP, ...D1_QUIC, D1_NOOP_TCP, D1_NOOP_QUIC];
+const D2_REASON = "desync2 engine is not available in this build";
+const D2_STRATEGIES = [
+  {
+    id: strategySid("d2", "split-tls-record"),
+    engine: "desync2",
+    name: "Split TLS record",
+    description: "Splits the first TLS record",
+    tags: ["tls", "split"],
+    protocols: ["tcp"],
+    source: "external-d2",
+    valid: true,
+    compatible: false,
+    unavailableReason: D2_REASON,
+  },
+  {
+    id: strategySid("d2", "udp-padding"),
+    engine: "desync2",
+    name: "UDP padding",
+    description: "Pads UDP datagrams",
+    tags: ["udp"],
+    protocols: ["udp"],
+    source: "external-d2",
+    valid: true,
+    compatible: false,
+    unavailableReason: D2_REASON,
+  },
+];
+const D1_BY_SLOT = new Map<string, (typeof D1_STRATEGIES)[number]>();
+D1_TCP.forEach((entry, i) => D1_BY_SLOT.set(`tcp:${i + 1}`, entry));
+D1_QUIC.forEach((entry, i) => D1_BY_SLOT.set(`quic:${i + 1}`, entry));
+D1_BY_SLOT.set("tcp:0", D1_NOOP_TCP);
+D1_BY_SLOT.set("quic:0", D1_NOOP_QUIC);
+
+/* Optional manual-check scenarios: d1-only, pending, not_applied, saved-not-applied, error, off, b4-overlap, b4-restored, b4-none, b4-busy. */
+const MOCK_STRATEGY_SCENARIO = Deno.env.get("FIRC_MOCK_STRATEGY_SCENARIO") ?? "";
+const D1_ONLY_CATALOG = MOCK_STRATEGY_SCENARIO === "d1-only";
+const strategyCatalog = () =>
+  D1_ONLY_CATALOG ? [...D1_STRATEGIES] : [...D1_STRATEGIES, ...D2_STRATEGIES];
+const strategyViewOrder = (entries: any[]) =>
+  [...entries].sort((a, b) => {
+    const an = String(a.name).toLowerCase();
+    const bn = String(b.name).toLowerCase();
+    if (an !== bn) return an < bn ? -1 : 1;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+    if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+    return 0;
+  });
+const B4_WHY = "SET_LIMIT: admission refused before spawn: others=... old=... new=... ledger ...";
+const B4_BUSY_WHY = "busy: another strategy decode is running; ledger ...";
+const STRATEGY_ID_RE = /^(d1|d2):[0-9a-f]{64}$/;
+
 let TUNNELS: any[] = [
   {
     id: "main",
@@ -1439,6 +1518,63 @@ const tunnelRefusal = (tunnels: any[]) => {
       };
     }
     devices.add(tn.device);
+    const modeRaw = tn.strategyMode;
+    const stratRaw = tn.strategy;
+    if (modeRaw !== undefined && modeRaw !== null && typeof modeRaw !== "string") {
+      return { error: "must be a string", field: "strategyMode", tunnel: tn.id };
+    }
+    if (stratRaw !== undefined && stratRaw !== null && typeof stratRaw !== "string") {
+      return { error: "must be a string", field: "strategy", tunnel: tn.id };
+    }
+    const strategyMode = modeRaw === undefined || modeRaw === null ? "auto" : modeRaw;
+    const strategyId = stratRaw === undefined || stratRaw === null ? "" : stratRaw;
+    if (strategyMode !== "auto" && strategyMode !== "manual") {
+      return { error: "auto or manual", field: "strategyMode", tunnel: tn.id };
+    }
+    if (strategyId !== "" && !STRATEGY_ID_RE.test(strategyId)) {
+      return { error: "d1:<64 hex> or d2:<64 hex>", field: "strategy", tunnel: tn.id };
+    }
+    if (!tn.desync) {
+      if (strategyMode === "manual") {
+        return {
+          error: "only a desync tunnel has a strategy",
+          field: "strategyMode",
+          tunnel: tn.id,
+        };
+      }
+      if (strategyId !== "") {
+        return { error: "only a desync tunnel has a strategy", field: "strategy", tunnel: tn.id };
+      }
+    } else if (strategyMode === "auto" && strategyId !== "") {
+      return { error: "only in manual mode", field: "strategy", tunnel: tn.id };
+    } else if (strategyMode === "manual") {
+      if (strategyId === "") {
+        return { error: "required in manual mode", field: "strategy", tunnel: tn.id };
+      }
+      const entry = strategyCatalog().find((item: any) => item.id === strategyId);
+      if (!entry) return { error: "no strategy with this id", field: "strategy", tunnel: tn.id };
+      if (!entry.valid) {
+        return {
+          error: entry.unavailableReason || "invalid strategy",
+          field: "strategy",
+          tunnel: tn.id,
+        };
+      }
+      if (entry.engine === "desync2") {
+        return {
+          error: entry.unavailableReason || D2_REASON,
+          field: "strategy",
+          tunnel: tn.id,
+        };
+      }
+      if (!entry.compatible) {
+        return {
+          error: entry.unavailableReason || "The strategy is unavailable",
+          field: "strategy",
+          tunnel: tn.id,
+        };
+      }
+    }
     const fb = String(tn.desyncFallback ?? "");
     if (fb !== "") {
       const target = tunnels.find((x: any) => x.id === fb);
@@ -1494,6 +1630,7 @@ const tunnelStatus = (tn: any) =>
     : TUNNEL_STATUS_CYCLE[Math.floor(TUNNEL_TICK / 3) % TUNNEL_STATUS_CYCLE.length];
 
 const DESYNC_MEMORY = new Map<string, any[]>();
+const APPLIED_STRATEGY = new Map<string, { mode: "auto" | "manual"; strategy: string }>();
 
 const desyncRows = (tn: any): any[] => {
   if (tn.enable === false) return [];
@@ -1608,9 +1745,90 @@ const desyncView = (tn: any): any[] => {
   });
 };
 
+const enrichD1Row = (row: any) => {
+  const slot = Number.isInteger(row.id) ? row.id : 0;
+  const key = `${row.proto === "quic" ? "quic" : "tcp"}:${slot}`;
+  const entry = D1_BY_SLOT.get(key);
+  if (!entry) return row;
+  return { ...row, engine: "desync1", strategyId: entry.id, strategyName: entry.name };
+};
+
 const tunnelState = (tn: any) => {
   const router = tunnelRouter(tn);
-  const status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
+  let status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
+  let why = status === "router" ? "waiting for the router" : "";
+  const strategyFields: Record<string, any> = {};
+  if (tn.desync) {
+    const savedMode: "auto" | "manual" = tn.strategyMode === "manual" ? "manual" : "auto";
+    const saved = {
+      mode: savedMode,
+      strategy: savedMode === "manual" ? String(tn.strategy ?? "") : "",
+    };
+    const setApplied = (cfg: { mode: "auto" | "manual"; strategy: string } | undefined) => {
+      if (!cfg) return;
+      strategyFields.appliedStrategyMode = cfg.mode;
+      if (cfg.mode === "manual") strategyFields.appliedStrategy = cfg.strategy;
+    };
+    const oldApplied = () => {
+      let old = APPLIED_STRATEGY.get(tn.id);
+      if (!old) {
+        old = { mode: "auto", strategy: "" };
+        APPLIED_STRATEGY.set(tn.id, old);
+      }
+      return old;
+    };
+    const scenario = MOCK_STRATEGY_SCENARIO;
+    if (!tn.enable || scenario === "off") {
+      status = "off";
+      strategyFields.strategyApplyState = "off";
+    } else if (scenario === "pending") {
+      status = "starting";
+      APPLIED_STRATEGY.set(tn.id, saved);
+      setApplied(saved);
+      strategyFields.strategyApplyState = "pending";
+    } else if (scenario === "not_applied" || scenario === "saved-not-applied") {
+      status = "up";
+      setApplied(oldApplied());
+      strategyFields.strategyApplyState = "not_applied";
+    } else if (scenario === "error") {
+      status = "bad_config";
+      why = "strategy requires TCP_REPAIR, not available on this kernel";
+      strategyFields.strategyApplyState = "error";
+    } else if (scenario === "b4-overlap" || scenario === "b4-restored") {
+      status = "up";
+      setApplied(oldApplied());
+      why = B4_WHY;
+      strategyFields.strategyApplyState = "error";
+    } else if (scenario === "b4-none" || scenario === "b4-stop-reap") {
+      status = "bad_config";
+      why = B4_WHY;
+      strategyFields.strategyApplyState = "error";
+    } else if (scenario === "b4-busy") {
+      status = "bad_config";
+      why = B4_BUSY_WHY;
+      strategyFields.strategyApplyState = "error";
+    } else {
+      const applied = APPLIED_STRATEGY.get(tn.id);
+      if (!applied) {
+        strategyFields.strategyApplyState = "not_applied";
+      } else {
+        setApplied(applied);
+        const matches =
+          applied.mode === saved.mode &&
+          (saved.mode === "auto" || applied.strategy === saved.strategy);
+        if (!matches) strategyFields.strategyApplyState = "not_applied";
+        else if (status === "up") strategyFields.strategyApplyState = "applied";
+        else if (
+          status === "starting" ||
+          status === "backoff" ||
+          status === "waiting" ||
+          status === "no_node"
+        ) {
+          strategyFields.strategyApplyState = "pending";
+        } else strategyFields.strategyApplyState = "not_applied";
+      }
+    }
+  }
   const nodes: any[] = tunnelNodes(tn).map((row: any, k: number) => ({
     key: row.key,
     name: row.name,
@@ -1639,9 +1857,14 @@ const tunnelState = (tn: any) => {
     tcpPort: 0,
     tcpSkipped: [],
     tcpOff: "",
-    why: status === "router" ? "waiting for the router" : "",
+    why,
     ...(router ? { router } : {}),
-    ...(tn.desync ? { desyncKeys: desyncRows(tn).length } : {}),
+    ...(tn.desync
+      ? {
+          desyncKeys: tn.strategyMode === "manual" ? 0 : desyncRows(tn).length,
+          ...strategyFields,
+        }
+      : {}),
     ...(tn.desync && tn.desyncFallback
       ? { fallback: { target: tn.desyncFallback, up: fallbackUp(tn) } }
       : {}),
@@ -1681,6 +1904,10 @@ const tunnelState = (tn: any) => {
   };
 };
 
+app.get(`${API_BASE}/strategies`, (c) =>
+  c.json({ strategies: strategyViewOrder(strategyCatalog()) }),
+);
+
 app.get(`${API_BASE}/tunnels`, (c) => c.json({ tunnels: TUNNELS }));
 
 app.put(`${API_BASE}/tunnels`, async (c) => {
@@ -1700,6 +1927,8 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       tn.uplink,
       tn.advanced,
       Boolean(tn.desyncFallback),
+      tn.strategyMode === "manual" ? "manual" : "auto",
+      tn.strategyMode === "manual" ? String(tn.strategy ?? "") : "",
     ]);
   const before = new Map(TUNNELS.map((tn: any) => [tn.id, tn]));
   for (const tn of tunnels) {
@@ -1708,30 +1937,65 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       ROUTER_WRITTEN[tn.id] = TUNNEL_TICK;
     }
   }
-  TUNNELS = tunnels.map((tn: any) => ({
-    ...tn,
-    description: tn.description ?? "",
-    routerPolicies: tn.routerPolicies ?? false,
-    advanced: {
-      ca: "",
-      insecure: false,
-      timeout: 8,
-      kernelTcp: false,
-      fingerprint: "",
-      ...tn.advanced,
-    },
-    inbounds: (tn.inbounds ?? []).map((ib: any) => ({
-      port: ib.port,
-      listen: ib.listen,
-      node: ib.node,
-      user: ib.user ?? "",
-      password: ib.password ?? "",
-    })),
-    sources: (tn.sources ?? []).map((src: any) => ({
-      ...src,
-      id: src.id || derivedId(src.link ?? src.url ?? ""),
-    })),
-  }));
+  TUNNELS = tunnels.map((tn: any) => {
+    const { strategyMode, strategy, ...rest } = tn;
+    const manual = tn.desync && strategyMode === "manual";
+    return {
+      ...rest,
+      ...(manual ? { strategyMode: "manual", strategy: String(strategy) } : {}),
+      description: tn.description ?? "",
+      routerPolicies: tn.routerPolicies ?? false,
+      advanced: {
+        ca: "",
+        insecure: false,
+        timeout: 8,
+        kernelTcp: false,
+        fingerprint: "",
+        ...tn.advanced,
+      },
+      inbounds: (tn.inbounds ?? []).map((ib: any) => ({
+        port: ib.port,
+        listen: ib.listen,
+        node: ib.node,
+        user: ib.user ?? "",
+        password: ib.password ?? "",
+      })),
+      sources: (tn.sources ?? []).map((src: any) => ({
+        ...src,
+        id: src.id || derivedId(src.link ?? src.url ?? ""),
+      })),
+    };
+  });
+  const scenario = MOCK_STRATEGY_SCENARIO;
+  for (const tn of TUNNELS) {
+    if (!tn.desync) {
+      APPLIED_STRATEGY.delete(tn.id);
+      continue;
+    }
+    const saved = {
+      mode: tn.strategyMode === "manual" ? ("manual" as const) : ("auto" as const),
+      strategy: tn.strategyMode === "manual" ? String(tn.strategy ?? "") : "",
+    };
+    const old = APPLIED_STRATEGY.get(tn.id);
+    if (tn.enable === false) {
+      APPLIED_STRATEGY.delete(tn.id);
+    } else if (scenario === "saved-not-applied" || scenario === "not_applied") {
+      if (!old) APPLIED_STRATEGY.set(tn.id, { mode: "auto", strategy: "" });
+    } else if (scenario === "pending") {
+      APPLIED_STRATEGY.set(tn.id, saved);
+    } else if (
+      scenario === "error" ||
+      scenario === "b4-none" ||
+      scenario === "b4-stop-reap" ||
+      scenario === "b4-busy"
+    ) {
+      APPLIED_STRATEGY.delete(tn.id);
+    } else if (scenario === "b4-overlap" || scenario === "b4-restored") {
+      if (!old) APPLIED_STRATEGY.set(tn.id, { mode: "auto", strategy: "" });
+    } else {
+      APPLIED_STRATEGY.set(tn.id, saved);
+    }
+  }
   const restarted = TUNNELS.filter(
     (tn: any) => !before.has(tn.id) || runOf(before.get(tn.id)) !== runOf(tn),
   ).map((tn: any) => tn.device);
@@ -1742,6 +2006,16 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       JSON.stringify({ ...before.get(tn.id), description: "" }) !==
         JSON.stringify({ ...tn, description: "" }),
   ).map((tn: any) => tn.device);
+  if (
+    scenario === "saved-not-applied" ||
+    scenario === "b4-overlap" ||
+    scenario === "b4-restored" ||
+    scenario === "b4-none" ||
+    scenario === "b4-stop-reap" ||
+    scenario === "b4-busy"
+  ) {
+    return c.json({ error: "saved, but not applied" }, 500);
+  }
   return c.json({ tunnels: TUNNELS, restarted, updated });
 });
 
@@ -1874,13 +2148,26 @@ app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
-  return c.json({ keys: desyncView(tn) });
+  if (tn.strategyMode === "manual") {
+    const strategy = String(tn.strategy ?? "");
+    const info = strategyCatalog().find((item: any) => item.id === strategy);
+    return c.json({
+      keys: [],
+      strategyMode: "manual",
+      strategy,
+      ...(info ? { strategyInfo: info } : {}),
+    });
+  }
+  return c.json({ keys: desyncView(tn).map(enrichD1Row) });
 });
 
 app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
+  if (tn.strategyMode === "manual") {
+    return c.json({ error: "a manual tunnel has no strategy memory" }, 409);
+  }
   DESYNC_MEMORY.set(tn.id, []);
   return c.body(null, 204);
 });

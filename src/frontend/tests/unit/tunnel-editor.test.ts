@@ -935,3 +935,45 @@ describe("the reason of a failed check", () => {
     assert.strictEqual(seen.size, codes.length);
   });
 });
+
+describe("strategy mode and strategy restarts", () => {
+  const d1 = `d1:${"a".repeat(64)}`;
+  const d2 = `d2:${"b".repeat(64)}`;
+
+  it("names a restart for a mode switch in either direction", () => {
+    const auto = [tn("a", "tunvless0", { desync: true })];
+    const manual = [tn("a", "tunvless0", { desync: true, strategyMode: "manual", strategy: d1 })];
+    assert.deepStrictEqual(restartingDevices(auto, manual), ["tunvless0"]);
+    assert.deepStrictEqual(restartingDevices(manual, auto), ["tunvless0"]);
+  });
+
+  it("names a restart for a changed strategy id and none for the same one", () => {
+    const first = [tn("a", "tunvless0", { desync: true, strategyMode: "manual", strategy: d1 })];
+    const second = [tn("a", "tunvless0", { desync: true, strategyMode: "manual", strategy: d2 })];
+    const same = [tn("a", "tunvless0", { desync: true, strategyMode: "manual", strategy: d1 })];
+    assert.deepStrictEqual(restartingDevices(first, second), ["tunvless0"]);
+    assert.deepStrictEqual(restartingDevices(second, first), ["tunvless0"]);
+    assert.deepStrictEqual(restartingDevices(first, same), []);
+  });
+
+  it("treats explicit auto and old auto without fields as the same run shape", () => {
+    const old = [normalizeTunnel({ id: "a", device: "tunvless0", desync: true })];
+    const explicit = [
+      normalizeTunnel({
+        id: "a",
+        device: "tunvless0",
+        desync: true,
+        strategyMode: "auto",
+        strategy: d1,
+      }),
+    ];
+    assert.deepStrictEqual(restartingDevices(old, explicit), []);
+    assert.deepStrictEqual(
+      restartingDevices(
+        [tn("a", "tunvless0", { desync: true, strategyMode: "manual" })],
+        [tn("a", "tunvless0", { desync: true, strategyMode: "manual", strategy: d1 })],
+      ),
+      ["tunvless0"],
+    );
+  });
+});

@@ -47,6 +47,83 @@ export const state = (id: string, device: string, extra: Json = {}): Json => ({
   ...extra,
 });
 
+const strategyDigest = (seed: string) => {
+  let out = "";
+  let h = 0x811c9dc5;
+  for (let i = 0; i < 8; i++) {
+    for (const ch of `${seed}:${i}`) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+    out += h.toString(16).padStart(8, "0");
+  }
+  return out;
+};
+const strategySid = (prefix: "d1" | "d2", seed: string) => `${prefix}:${strategyDigest(seed)}`;
+const d1Entry = (name: string, protocols: string[], tags: string[] = []) => ({
+  id: strategySid("d1", `${name}:${protocols.join(",")}`),
+  engine: "desync1",
+  name,
+  description: "",
+  tags,
+  protocols,
+  source: "builtin-d1",
+  valid: true,
+  compatible: true,
+  unavailableReason: "",
+});
+const D2_REASON = "desync2 engine is not available in this build";
+const viewOrder = (entries: Json[]) =>
+  [...entries].sort((a, b) => {
+    const an = String(a.name).toLowerCase();
+    const bn = String(b.name).toLowerCase();
+    if (an !== bn) return an < bn ? -1 : 1;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+    if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+    return 0;
+  });
+
+export const D1_STRATEGIES: Json[] = [
+  ...Array.from({ length: 45 }, (_, i) => d1Entry(`Golden #${i + 1}`, ["tcp"])),
+  ...Array.from({ length: 24 }, (_, i) => d1Entry(`QUIC #${i + 1}`, ["quic"])),
+  d1Entry("None (TCP)", ["tcp"], ["noop"]),
+  d1Entry("None (QUIC)", ["quic"], ["noop"]),
+];
+export const D2_STRATEGIES: Json[] = [
+  {
+    id: strategySid("d2", "split-tls-record"),
+    engine: "desync2",
+    name: "Split TLS record",
+    description: "Splits the first TLS record",
+    tags: ["tls", "split"],
+    protocols: ["tcp"],
+    source: "external-d2",
+    valid: true,
+    compatible: false,
+    unavailableReason: D2_REASON,
+  },
+  {
+    id: strategySid("d2", "udp-padding"),
+    engine: "desync2",
+    name: "UDP padding",
+    description: "Pads UDP datagrams",
+    tags: ["udp"],
+    protocols: ["udp"],
+    source: "external-d2",
+    valid: true,
+    compatible: false,
+    unavailableReason: D2_REASON,
+  },
+];
+export const STRATEGIES: Json[] = viewOrder([...D1_STRATEGIES, ...D2_STRATEGIES]);
+export const STRATEGY_IDS = {
+  tcpGolden1: strategySid("d1", "Golden #1:tcp"),
+  tcpGolden7: strategySid("d1", "Golden #7:tcp"),
+  quic1: strategySid("d1", "QUIC #1:quic"),
+  quic3: strategySid("d1", "QUIC #3:quic"),
+  noopTcp: strategySid("d1", "None (TCP):tcp"),
+  noopQuic: strategySid("d1", "None (QUIC):quic"),
+  d2Split: strategySid("d2", "split-tls-record"),
+  d2Udp: strategySid("d2", "udp-padding"),
+} as const;
+
 export const HEADERS = [
   { name: "User-Agent", value: "firc/0.4.1" },
   { name: "X-HWID", value: "6e58d9776d738a31" },
@@ -85,6 +162,9 @@ export type Daemon = {
   speedStarts: Json[];
   speedCancels: number;
   speedAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
+  strategies: Json[];
+  strategyFetches: number;
+  strategiesAnswer: ((route: Route) => Promise<void> | void) | null;
 };
 
 export const SPEED_IDLE = {
@@ -117,6 +197,9 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
     speedStarts: [],
     speedCancels: 0,
     speedAnswer: null,
+    strategies: STRATEGIES,
+    strategyFetches: 0,
+    strategiesAnswer: null,
     ...init,
   };
   await signedIn(page);
@@ -155,6 +238,11 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
   await page.route("**/system/resolvers", (route) => route.fulfill({ json: { resolvers: [] } }));
   await page.route("**/system/hosts", (route) => route.fulfill({ json: { hosts: [] } }));
   await page.route("**/system/policies", (route) => route.fulfill({ json: { policies: [] } }));
+  await page.route("**/strategies", async (route) => {
+    daemon.strategyFetches++;
+    if (daemon.strategiesAnswer) return daemon.strategiesAnswer(route);
+    return route.fulfill({ json: { strategies: daemon.strategies } });
+  });
   await page.route("**/tunnels", async (route) => {
     const request = route.request();
     if (request.method() === "GET") {

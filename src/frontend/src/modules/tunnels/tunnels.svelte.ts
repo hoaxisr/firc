@@ -5,6 +5,8 @@ import { settings } from "../settings/settings.svelte";
 import type {
   DesyncGroup,
   DesyncKey,
+  StrategiesRes,
+  StrategyEntry,
   Tunnel,
   TunnelHeader,
   TunnelHeadersRes,
@@ -17,6 +19,7 @@ import type {
 import { overlay, toast } from "../../utils/events";
 import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
+import { strategyProblem, type StrategyProblem } from "./strategies";
 import { deviceProblem, restartingDevices } from "./tunnel-editor";
 import {
   defaultDesyncTunnel,
@@ -50,8 +53,12 @@ export class TunnelsStore {
   desyncRows = $state<Record<string, DesyncKey[]>>({});
   desyncGroups = $state<Record<string, DesyncGroup[]>>({});
   desyncStale = $state<Record<string, boolean>>({});
+  strategies = $state<StrategyEntry[]>([]);
+  strategiesLoaded = $state(false);
+  strategiesError = $state(false);
 
   #desyncBusy = new Map<string, symbol>();
+  #strategiesBusy: Promise<void> | null = null;
   #dispose: (() => void) | null = null;
   #active = false;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -83,8 +90,12 @@ export class TunnelsStore {
     return this.data.some((tn) => this.deviceProblemOf(tn) !== null);
   }
 
+  get strategyBlocked() {
+    return this.data.some((tn) => this.strategyProblemOf(tn) !== null);
+  }
+
   get canSave() {
-    return this.dirty && !this.saving && !this.deviceBlocked;
+    return this.dirty && !this.saving && !this.deviceBlocked && !this.strategyBlocked;
   }
 
   revealDeviceProblem() {
@@ -92,6 +103,18 @@ export class TunnelsStore {
     const input = document.querySelector<HTMLInputElement>('input.num[aria-invalid="true"]');
     input?.scrollIntoView({ block: "center" });
     input?.focus();
+  }
+
+  strategyProblemOf(tunnel: Tunnel, tr: (key: string) => string = t): StrategyProblem | null {
+    return strategyProblem(tunnel, this.strategies, this.strategiesLoaded, tr);
+  }
+
+  revealStrategyProblem() {
+    toast.error(t("Choose a valid strategy for every manual tunnel"));
+    if (typeof document === "undefined") return;
+    const error = document.querySelector<HTMLElement>("[data-desync-strategy-error]");
+    error?.scrollIntoView({ block: "center" });
+    error?.focus();
   }
 
   deviceProblemOf(tunnel: Tunnel, tr: (key: string) => string = (key) => key): string | null {
@@ -188,6 +211,27 @@ export class TunnelsStore {
     }
   }
 
+  async loadStrategies(force = false): Promise<void> {
+    if (this.#strategiesBusy) return this.#strategiesBusy;
+    if (this.strategiesLoaded && !force) return;
+    if (force) this.strategiesError = false;
+    const busy = (async () => {
+      try {
+        const answer = await fetcher.get<StrategiesRes>("/strategies", { quiet: true });
+        this.strategies = answer?.strategies ?? [];
+        this.strategiesLoaded = true;
+        this.strategiesError = false;
+      } catch (error) {
+        this.strategiesError = true;
+        console.error("Failed to load strategies:", error instanceof Error ? error.name : "error");
+      } finally {
+        this.#strategiesBusy = null;
+      }
+    })();
+    this.#strategiesBusy = busy;
+    return busy;
+  }
+
   addTunnel() {
     if (!this.canAdd) return;
     const taken = [
@@ -211,10 +255,16 @@ export class TunnelsStore {
     const token = Symbol(id);
     this.#desyncBusy.set(id, token);
     try {
-      const answer = await fetcher.get<{ keys?: DesyncKey[]; groups?: DesyncGroup[] }>(
-        `/tunnels/${encodeURIComponent(id)}/desync`,
-        { quiet: true, signal: AbortSignal.timeout(STATE_TIMEOUT_MS) },
-      );
+      const answer = await fetcher.get<{
+        keys?: DesyncKey[];
+        groups?: DesyncGroup[];
+        strategyMode?: "auto" | "manual";
+        strategy?: string;
+        strategyInfo?: StrategyEntry;
+      }>(`/tunnels/${encodeURIComponent(id)}/desync`, {
+        quiet: true,
+        signal: AbortSignal.timeout(STATE_TIMEOUT_MS),
+      });
       if (this.#desyncBusy.get(id) !== token) return;
       this.desyncRows[id] = answer?.keys ?? [];
       this.desyncGroups[id] = answer?.groups ?? [];
@@ -273,6 +323,10 @@ export class TunnelsStore {
   async saveChanges(): Promise<void> {
     if (!this.saving && this.deviceBlocked) {
       this.revealDeviceProblem();
+      return;
+    }
+    if (!this.saving && this.strategyBlocked) {
+      this.revealStrategyProblem();
       return;
     }
     if (!this.canSave) return;
@@ -467,8 +521,10 @@ export class TunnelsStore {
     const first = document.visibilityState === "visible" ? this.pollState() : Promise.resolve();
     const headers =
       this.headerDefaults.length === 0 ? this.loadHeaderDefaults() : Promise.resolve();
+    const strategies =
+      !this.strategiesLoaded && !this.strategiesError ? this.loadStrategies() : Promise.resolve();
     if (!this.loaded && !this.dirty) await this.load();
-    await Promise.all([first, headers]);
+    await Promise.all([first, headers, strategies]);
   }
 
   handleSaveShortcut = (event: KeyboardEvent) => {
@@ -476,7 +532,7 @@ export class TunnelsStore {
     if (
       (event.ctrlKey || event.metaKey) &&
       event.key.toLowerCase() === "s" &&
-      (this.canSave || this.deviceBlocked)
+      (this.canSave || this.deviceBlocked || this.strategyBlocked)
     ) {
       event.preventDefault();
       void this.saveChanges();
