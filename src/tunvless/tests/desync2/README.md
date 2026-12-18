@@ -15,6 +15,9 @@ production `tunvless`/backend C are not modified by the harness.
 | `d2netlib.py` | deterministic TLS/HTTP builders and independent frozen-semantics parser/expected-tlsrec calculator (selftest) |
 | `verify.py` | assertions over client/peer JSON results |
 | `fixtures/d2_tlsrec.snap` | additional flow-only snapshot fixture (71 D1 + 1 D2 `tlsrec` strategy); see `fixtures/README.md` |
+| `run-raw-netns.sh` | PR-5 privileged raw netns harness (`selftest`/`flow`/`raw`/`all`); uses the same topology and helpers as `run-netns.sh` plus raw capture/fd-watcher checks |
+| `rawcap.py` | PR-5 raw helper: `selftest`, runtime raw/repair capability probe, detailed AF_PACKET frame capture (checksums/seq/ack/flags/options/payload), `/proc` raw-fd watcher, independent raw-plan reference and `verify-wire` assertions |
+| `tests/fixtures/d2_raw_exec.snap` | executable consuming raw snapshot fixture (71 D1 + 1 D2 `fake`+`multisplit` strategy); see `../fixtures/README.md` |
 
 ## Usage
 
@@ -136,8 +139,10 @@ events and `ip monitor` logs).
 
 ## Boundaries
 
-- PR-4 is flow-only: raw strategies are only tested for startup refusal.  No
-  CAP_NET_RAW/raw repair netns tests or privileged raw script are included.
+- `run-netns.sh` is flow-only: raw strategies are only tested there for
+  startup refusal.  Privileged raw tests live in the separate additive
+  `run-raw-netns.sh` harness described below; none of the existing PR-4 flow
+  scripts/helpers were changed by the raw harness.
 - The harness is written against the frozen S5 CLI/behavior; it skips (77) if
   the binary has no `--desync2-id`, and fails clearly once the option exists
   but behavior is missing/wrong.
@@ -154,3 +159,130 @@ events and `ip monitor` logs).
   intended for the integrated S5 `--desync2-id` binary and are run by the
   `desync2_netns` CI job / `make desync2-e2e`; `selftest` validates helper
   syntax, manifest hashes and netlib selftests independently.
+
+# Desync2 privileged raw netns harness (PR-5)
+
+`run-raw-netns.sh` is an additive PR-5 harness for the manual raw-execution
+path.  It reuses the same netns topology, addresses and peer/client fixtures as
+`run-netns.sh` (copied setup patterns; no PR-4 script edits) and adds the raw
+fixture `tests/fixtures/d2_raw_exec.snap` (71 D1 + 1 executable consuming D2
+raw strategy: `fake` blob with `tcp_seq=-1000` + consuming `multisplit`
+positions `1,midsld`, TLS ClientHello on port 443, requirements `0x0f`).
+
+## Usage
+
+```sh
+sh src/tunvless/tests/desync2/run-raw-netns.sh selftest     # no root/netns/binary
+sudo sh src/tunvless/tests/desync2/run-raw-netns.sh flow    # focused flow-only D2 + D1 pinned regression
+sudo sh src/tunvless/tests/desync2/run-raw-netns.sh raw     # privileged raw matrix
+sudo sh src/tunvless/tests/desync2/run-raw-netns.sh all     # flow + raw
+TUNVLESS=out-desync2/tunvless D2_ARTIFACT_DIR=/tmp/art sh src/tunvless/tests/desync2/run-raw-netns.sh raw
+```
+
+Requirements for `raw`: Linux with `ip`, `iptables` NAT REDIRECT, `python3`,
+`timeout`, `/dev/net/tun`, and runtime raw capabilities probed in the router
+namespace before any check: `CAP_NET_RAW` (`AF_INET` raw socket + `IP_HDRINCL`)
+and `CAP_NET_ADMIN` + kernel TCP_REPAIR SEND-queue/`TCP_REPAIR_OFF_NO_WP`
+success (no `TCP_REPAIR_OFF` fallback).  Without root the script re-execs in
+`unshare -Urmn` when possible; as root it uses `unshare -mn` with a private
+`/run`, private netns names and traps; host network state is never touched.
+If tools/caps/kernel probe fail the raw case is skipped with exit 77 when it is
+the only requested case (never counted as a pass in `result.json`).
+
+The harness is written against the frozen `--desync2-id` CLI and PR-5 raw
+semantics (direct mode, no `--desync2-await-start`):
+
+```sh
+tunvless --desync --desync2-id <d2:id> --desync2-snapshot-fd 198 \
+  [--desync2-reserve 1048576] --control -d d20 -a 203.0.113.1/32 \
+  --tcp-port 3600 --tcp-pool 198.18.0.0/15
+```
+
+`--desync2-reserve 1048576` is added only when `--help` advertises the option
+(fixed upper bound >= the fixture estimate and <= 4 MiB).  Snapshot bytes are
+passed verbatim through inherited read-only FD 198.
+
+## Raw case coverage
+
+- **Capability probe & startup**: independent `rawcap.py probe-caps` in `d2r`
+  must report `raw_usable` bits `0x0f`; the manual raw tunnel must emit
+  `ready` and create TUN `d20` (unlike flow-only builds raw startup requires
+  raw caps, no fallback).  Process sanity: argv has FD 198/no await-start/no
+  D1 flags, FD 198 closed after load, no `dsylearn` threads, no
+  `.desync`/`.policy` files, host namespace free of `d20`/veth.
+- **Raw execution (`d2_raw_exec.snap`)**: client sends a real deterministic
+  TLS ClientHello (`sni www.example.com`) plus 512-byte suffix; peer receives
+  the byte-exact stream and reply; `verify.py split-tls` checks server stream,
+  handshake/suffix hashes and reply.  Simultaneously `rawcap.py capture` on
+  server veth `vs` records detailed IPv4/TCP frames and `rawcap.py verify-wire
+  --mode raw-exec` asserts:
+  - first client→server data frame is the deterministic 36-byte fake blob at
+    `seq = snd_nxt - 1000` (fake before any original prefix; original
+    ClientHello record prefix never appears as a frame on the wire);
+  - the three real replacement slices (`[0,1)`, `[1,midsld)`,
+    `[midsld,len)`) follow in order at their expected sequence offsets and
+    reassemble the exact original ClientHello, followed by suffix frames at
+    the consumed prefix end;
+  - every raw frame has valid IPv4/TCP checksums, IHL 5, DF=1, IP ID 0,
+    inherited TTL/source/destination/ports, flags `PSH|ACK`, window 502,
+    ack = server `rcv_nxt` (`SYN-ACK seq+1`), urgent 0, TS option iff
+    timestamps were negotiated by SYN/SYN-ACK (constant TSval, TSecr 0), no
+    MD5 option; no window-probe packet at `seq base-1` (NO_WP check);
+  - fake/suffix handling never duplicates or omits stream bytes.
+  A `/proc` watcher samples `pid/net/raw` inodes vs `/proc/pid/fd` during the
+  attempt and after relay: active raw fds <= 1, zero raw fds/sockets left
+  after relay, no per-connection fd growth.  (The 8-fd/512 KiB quotas and
+  concurrent-attempt limits are unit-tested in `tests/d2rawmatch.c`; this e2e
+  run observes one active attempt.)
+- **Passthrough non-applicability**: TLS to port 8443 (profile port mismatch)
+  and IPv6 TCP with SNI (raw-required strategy on IPv6) must pass through
+  byte-exact with no fake/raw replacement frame on the wire and zero raw fds
+  opened by the passthrough attempt (`verify.py passthrough-tls` +
+  `rawcap.py verify-wire --mode passthrough` + fd watcher).  IPv6 setup skips
+  cleanly if the kernel cannot configure `fd00::/64`.
+- **Negative startup cases with D1 pinned coexistence**: a D1 pinned `tcp:0`
+  tunnel on `d10` serves HTTP before and after the failing raw starts; corrupt
+  `d2_raw_exec.snap`, the fake-only non-consuming `d2_raw.snap`, an undersized
+  `--desync2-reserve 1` (when supported), and a raw startup with capabilities
+  dropped to `nobody` via `setpriv` (when the namespace allows it) must each
+  exit 2, emit no control `ready`, emit a valid JSON `bad_config` event, and
+  create no TUN `d20` (observed via `ip monitor link` and post-check); no
+  leftover D2 process remains in `d2r`.
+- **Flow case**: focused flow-only regression on `d2_flow.snap` (split TLS +
+  HTTP GET byte-exact) plus D1 pinned HTTP coexistence while the D2 tunnel is
+  running.
+
+## Raw artifacts and limitations
+
+`D2_ARTIFACT_DIR` (default `src/tunvless/out-desync2/artifacts/raw-<case>`)
+contains the same `meta.txt` (now including raw cap probe JSON), `stdout.log`,
+`stderr.log`, `tun.log`, `peer.log`, `result.json`, `frames.json`
+(aggregated detailed captures) and `work/` (per-test `frames-*.json` with
+full parsed TCP/IP fields/payload hashes, `verify-wire-*.json`,
+`fdwatch-*.json`, `caps*.json`, bad-config events/logs).
+
+Limitations / notes:
+
+- **S8 dependency**: the integrated raw execution path (PR-5 S8) is not part
+  of this branch's production C; when the binary is still the flow-only build,
+  raw startup refuses with a `flow-only` `bad_config` reason and the harness
+  skips the raw case with exit 77 (distinct from missing caps: the independent
+  caps probe must have succeeded first).  The harness is ready to run against
+  the merged S8 binary in a privileged VM/CI gate; it does not claim to have
+  executed raw e2e on this branch.
+- **Same-profile tlsrec/split + raw gap**: PR-5 S7 deliberately rejects a
+  single profile mixing flow stages (`tlsrec`/`split`) with raw stages as
+  `UNSUPPORTED`; `d2_raw_exec.snap` is raw-only and avoids this undefined
+  contract.  No mixed-profile fixture is generated; this remains a documented
+  PR-5/S8 scope gap.
+- **RST/failure injection**: the deterministic raw happy-path capture/wire
+  assertions and startup refusals are covered; a server RST mid-raw-plan and
+  old-kernel/no-NO_WP live behavior are not deterministically injected by this
+  netns script (RST/abort/lease cleanup are unit-tested with fake I/O in
+  `d2rawmatch`; kernel probe covers NO_WP availability).
+- **Mark/SO_BIND route inheritance**: raw frames are checked for inherited
+  source/destination/TTL/ports and same interface path (`vs`); explicit
+  `SO_MARK`/fallback-table mark routing is not asserted end-to-end here (unit
+  vectors cover `d2_raw_attrs_read`/`d2_raw_sock_open` inheritance).
+- The raw harness requires the new fixture manifest SHA (`d2_raw_exec.snap`);
+  `selftest` validates all manifest hashes and the fixture ID without root.
