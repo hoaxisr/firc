@@ -62,6 +62,8 @@
 #include "firc/rulesnap.h"
 #include "firc/ruleset.h"
 #include "firc/staticfiles.h"
+#include "firc/strategies_api.h"
+#include "firc/strategy_snapshot_host.h"
 #include "firc/sub_fetch.h"
 #include "firc/subhdr.h"
 #include "firc/capture.h"
@@ -121,6 +123,9 @@ struct daemon {
     firc_port_remap_t *port_remap;
     firc_app_t *app;
     firc_tunrun_t *tunrun;
+    /* Immutable strategy catalog snapshot: loaded once at startup, never rescanned on SIGHUP. */
+    firc_strategy_snapshot_host_t *strategy_host;
+    const firc_snapshot_t *strategies;
     firc_opkgtun_t *opkg;
     firc_opkgtun_rci_t opkg_rci;
     firc_tunsubs_t *tunsubs;
@@ -414,6 +419,11 @@ static void daemon_teardown(struct daemon *d)
     d->http_tcp = NULL;
     firc_httpd_destroy(d->http_unix);
     d->http_unix = NULL;
+
+    /* After HTTP and tunrun are stopped: no handler or supervisor borrows the snapshot anymore. */
+    firc_strategy_snapshot_host_free(d->strategy_host);
+    d->strategy_host = NULL;
+    d->strategies = NULL;
 
     firc_app_destroy(d->app);
     d->app = NULL;
@@ -1398,6 +1408,14 @@ int main(int argc, char **argv)
         return err == FIRC_OK ? 0 : 1;
     }
 
+    /* Strategy catalog: loaded once from the config dir/override, after config and before tunnel runtime. */
+    d.strategy_host = firc_strategy_snapshot_host_load(NULL);
+    d.strategies = firc_strategy_snapshot_host_snapshot(d.strategy_host);
+    if (d.strategy_host == NULL) {
+        FIRC_ERROR("strategies: catalog snapshot is not available; built-in Desync1 auto tunnels still work "
+                   "and /api/v1/strategies answers 500");
+    }
+
     firc_fakeip_cfg_t pool_cfg;
     err = firc_fakeip_cfg_from_app(&cfg.app, FIRC_FAKEIP_V6_PREFIX_FILE, &pool_cfg);
     if (err == FIRC_OK) { err = firc_fakeip_new(&pool_cfg, &d.pool); }
@@ -1895,6 +1913,7 @@ int main(int argc, char **argv)
         .app = d.app,
         .path = firc_tunnels_path(),
         .binary = tunvless_bin,
+        .strategies = d.strategies,
     };
     d.tunnels_ctx = &tunnels_ctx;
     firc_capture_ctx_t capture_ctx = {
@@ -1942,6 +1961,7 @@ int main(int argc, char **argv)
     firc_system_register_routes(d.http_unix, &system_ctx);
     firc_groups_register_routes(d.http_unix, &groups_ctx);
     firc_tunnels_register_routes(d.http_unix, &tunnels_ctx);
+    firc_strategies_register_routes(d.http_unix, d.strategies);
     /* Capture routes on both sockets: a browser cannot reach the Unix socket. */
     firc_capture_register_routes(d.http_unix, &capture_ctx);
     firc_update_register_routes(d.http_unix, &update_ctx);
@@ -1967,6 +1987,7 @@ int main(int argc, char **argv)
         firc_system_register_routes(d.http_tcp, &system_ctx);
         firc_groups_register_routes(d.http_tcp, &groups_ctx);
         firc_tunnels_register_routes(d.http_tcp, &tunnels_ctx);
+        firc_strategies_register_routes(d.http_tcp, d.strategies);
         firc_capture_register_routes(d.http_tcp, &capture_ctx);
         firc_update_register_routes(d.http_tcp, &update_ctx);
         firc_httpd_route(d.http_tcp, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx);

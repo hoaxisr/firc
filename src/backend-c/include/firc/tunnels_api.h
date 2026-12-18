@@ -8,6 +8,7 @@
 #include "firc/httpd.h"
 #include "firc/tunnels.h"
 #include "firc/speedtest.h"
+#include "firc/strategy_snapshot.h"
 #include "firc/tunprobe.h"
 #include "firc/tunrun.h"
 #include "firc/tunsubs.h"
@@ -30,6 +31,8 @@ typedef struct firc_tunnels_ctx {
     tun_probe_call_t *probe;
     firc_speedtest_t *speed;
     const char *iperf3;
+    /* Borrowed immutable P1 catalog snapshot owned by the daemon; NULL when unavailable. */
+    const firc_snapshot_t *strategies;
     firc_tun_rate_t rates[FIRC_TUN_MAX * (2 + FIRC_TUN_MAX_INBOUNDS)];
 } firc_tunnels_ctx_t;
 

@@ -2182,6 +2182,108 @@ definitions:
           type: string
         type: array
     type: object
+  types.Strategy:
+    description: >-
+      Read-only catalog entry. Only static catalog metadata is exposed: no IR,
+      handle, slot, duplicate path, requirements, budget, ledger or reservation
+      fields. compatible/unavailableReason describe static build compatibility
+      only, not runtime availability.
+    properties:
+      compatible:
+        description: >-
+          Static build compatibility only: engine included in this build and
+          static build/platform requirements met, determined without opening
+          sockets, probing the kernel or checking privileges. Desync2 is false
+          in this build; runtime availability and admission failures are shown
+          only through GET /api/v1/tunnels/state and why, and never change this
+          field.
+        example: false
+        type: boolean
+      description:
+        example: Splits the first TLS record
+        type: string
+      engine:
+        enum:
+        - desync1
+        - desync2
+        example: desync1
+        type: string
+      id:
+        description: 'Stable strategy ID: d1:<64 lowercase hex> for built-in Desync1, d2:<64 lowercase hex> for external Desync2'
+        example: d1:586e3cfb42982b159ef50bd88e58aeb883fc64f05f5cb0ecfd04277dfad866cc
+        pattern: '^(d1|d2):[0-9a-f]{64}$'
+        type: string
+      name:
+        example: Golden #1
+        type: string
+      protocols:
+        description: >-
+          Capability tokens in fixed order tcp, quic, udp with no duplicates.
+          quic means QUIC Initial flows only and never implies generic UDP;
+          udp is generic UDP support (future Desync2 UDP strategies). D1 QUIC and
+          QUIC no-op entries are ["quic"], never ["udp"].
+        items:
+          enum:
+          - tcp
+          - quic
+          - udp
+          type: string
+        type: array
+      source:
+        enum:
+        - builtin-d1
+        - external-d2
+        example: builtin-d1
+        type: string
+      tags:
+        description: >-
+          Metadata tags; always an array (may be empty). D1 slot-0 no-op entries
+          carry "noop" as metadata only: both no-op entries are full Auto
+          candidates and are never excluded from ranking/learning.
+        items:
+          example: noop
+          type: string
+        type: array
+      unavailableReason:
+        description: >-
+          Empty string when statically compatible; otherwise the static build
+          reason (for Desync2 in this build: "desync2 engine is not available in
+          this build"). Never a runtime probe result.
+        example: ""
+        type: string
+      valid:
+        description: 'Static document/descriptor validity from P1 (strict schema, canonicalization, IR, ID/metadata/limits)'
+        example: true
+        type: boolean
+    required:
+    - id
+    - engine
+    - name
+    - description
+    - tags
+    - protocols
+    - source
+    - valid
+    - compatible
+    - unavailableReason
+    type: object
+  types.StrategiesRes:
+    description: >-
+      Read-only strategy catalog view. The internal P1 snapshot stays sorted by
+      ID; this JSON view is a display-only array sorted by (case-insensitive
+      name, exact bytewise name, bytewise id) and does not define the runtime
+      candidate order (PR-6: D1 legacy slot -> D2 ID). Contains all 71 built-in
+      D1 entries (45 TCP + 24 QUIC + 2 no-op) plus at most 32 valid external D2
+      entries (103 total), or D1-only 71 after a full-load SET_LIMIT refusal.
+      No budget, ledger, reservation, requirement, IR, handle or path fields.
+    properties:
+      strategies:
+        items:
+          $ref: '#/definitions/types.Strategy'
+        type: array
+    required:
+    - strategies
+    type: object
   types.TunnelErrorRes:
     properties:
       error:
@@ -3650,6 +3752,51 @@ paths:
       summary: 'Group list sync events'
       tags:
       - groups
+  /api/v1/strategies:
+    get:
+      description: >-
+        Returns the read-only strategy catalog view: 71 built-in Desync1 entries
+        (45 TCP + 24 QUIC + 2 slot-0 no-op) plus valid external Desync2 documents
+        loaded once at daemon start from FIRC_STRATEGIES_DIR (default under the app
+        conf dir: /etc/firc/strategies or /opt/etc/firc/strategies), at most 32 D2
+        documents / 103 entries total. Only GET is served; there are no mutation
+        routes. The JSON view is sorted display-only by (case-insensitive name,
+        exact bytewise name, bytewise id); the internal P1 snapshot remains
+        ordered by ID, and the runtime candidate order (PR-6) is D1 legacy slot ->
+        D2 ID. compatible/unavailableReason are STATIC build compatibility only
+        (no socket/kernel/privilege probes; Desync2 is statically incompatible in
+        this build with "desync2 engine is not available in this build"). Actual
+        runtime availability and B-4 admission/SET_LIMIT/busy failures are not
+        fields of this response and never change the catalog; they are reported
+        through GET /api/v1/tunnels/state and why. External *.json files are
+        regular, visible files only (symlinks, hidden files and directories are
+        skipped), names sorted before parsing; a missing or unreadable directory
+        yields D1-only. Per-document schema/DOC_LIMIT/duplicate/collision errors
+        are logged explicitly per document and skip only that document. Aggregate
+        P1 SET_LIMIT (>32 D2, >103 entries, >2 MiB serialized or >512 KiB D2
+        resident) discards the entire external D2 staging atomically and still
+        returns 200 with the 71 D1-only entries (never a partial D2 set). No hot
+        reload. The serialized JSON view is checked against the P1 2 MiB limit
+        before sending; exceeding it is an atomic 500 with no partial body. No
+        limit, ledger, reservation or budget fields are returned.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 'OK -- read-only strategy catalog view (D1-only 71 after full-load SET_LIMIT or a missing/unreadable strategy directory)'
+          schema:
+            $ref: '#/definitions/types.StrategiesRes'
+        "401":
+          description: 'Unauthorized -- required on the TCP listener without a valid bearer token (or X-Firc-Token)'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- strategy catalog is not available (snapshot OOM/unavailable), strategy catalog view limit exceeded (serialized view over the 2 MiB P1 limit; atomic, no partial JSON), or out of memory'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Get the read-only strategy catalog'
+      tags:
+      - tunnels
   /api/v1/system/config/save:
     post:
       description: 'Saves the current configuration to persistent storage'

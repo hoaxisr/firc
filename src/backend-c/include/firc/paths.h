@@ -124,6 +124,10 @@
 #ifndef FIRC_TUNNELS_PATH
 #define FIRC_TUNNELS_PATH FIRC_APP_CONF_DIR "/tunnels.yaml"
 #endif
+/* External Desync2 strategy documents (*.json); loaded once at daemon start. */
+#ifndef FIRC_STRATEGIES_DIR
+#define FIRC_STRATEGIES_DIR FIRC_APP_CONF_DIR "/strategies"
+#endif
 #ifndef FIRC_FIELDS_STATE_PATH
 #define FIRC_FIELDS_STATE_PATH FIRC_APP_RUN_DIR "/fields.state"
 #endif
@@ -143,6 +147,13 @@ static inline const char *firc_hwid_path(void)
 {
     const char *p = getenv("FIRC_HWID_PATH");
     return p != NULL && p[0] != 0 ? p : FIRC_HWID_PATH;
+}
+
+/* External strategy directory: FIRC_STRATEGIES_DIR from the environment when set, for tests and operators. */
+static inline const char *firc_strategies_dir(void)
+{
+    const char *p = getenv("FIRC_STRATEGIES_DIR");
+    return p != NULL && p[0] != 0 ? p : FIRC_STRATEGIES_DIR;
 }
 
 #endif

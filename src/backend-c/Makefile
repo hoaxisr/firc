@@ -156,6 +156,7 @@ API_SRCS := \
     src/api/group_lists.c \
     src/api/list_catalog.c \
     src/api/tunnels.c \
+    src/api/strategies.c \
     src/api/update_api.c \
     src/crypto/jwt.c
 
@@ -214,7 +215,9 @@ STRATEGY_SRCS := \
     src/strategy/d2.c \
     src/strategy/ir.c \
     src/strategy/catalog.c \
-    src/strategy/snapshot.c
+    src/strategy/snapshot.c \
+    src/strategies/compat.c \
+    src/strategies/snapshot_host.c
 
 # Built-in Desync1 descriptors are generated at build time from the real
 # tunvless tables; only protocol/slot/digest enter the table (no D1 content).
