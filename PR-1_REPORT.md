@@ -2,7 +2,7 @@
 
 **Ветка:** `desync2/pr-1-strategy-registry`  
 **Исходный commit PR-1:** `b69e6c1d7c84102d2c77be320cf31a8afa5c2e25` (на нём независимый аудит вынес NO-GO по I-01/I-02/I-04/I-05; исправления — в коммитах поверх него)
-**Проверенное состояние:** `665f9c9e29f9ccced9873f5dd132aa1cd2888ac5` (полный backend-прогон и совместная проверка с PR-0) и `c653c5652dcc785b62a9a2d9e83c639c10573d40` (cJSON OOM/static-analysis фиксы; strategy-тесты перепрогнаны на нём); текущее обновление отчёта — docs-коммит поверх `c653c56` (см. §9)
+**Проверенное состояние:** `665f9c9e29f9ccced9873f5dd132aa1cd2888ac5` (полный backend-прогон и совместная проверка с PR-0), `c653c5652dcc785b62a9a2d9e83c639c10573d40` (cJSON OOM/static-analysis фиксы; strategy-тесты перепрогнаны на нём) и финальный код `e2b63936ed0229e681648b511ee64a46f072ce0f` (magic-массивы явными байтами; host strict-сборка и strategy-тесты чисты); текущее обновление отчёта — docs-коммит поверх `e2b63936` (см. §9)
 **База ветки:** `35b939840e8fd603d0f5b5aadd01d72fd989c6bb`; upstream `origin/main` в момент проверки `fd1c3439a8c7b612b3b4effb2fc4b67376c44fa7` (merge/rebase не выполнялся)
 **Worktree:** `/Users/damistic/Projects/Firc by hoaxisr/wt-desync2-pr1`
 **PR-0:** ветка `desync2/pr-0-baseline` / `743eff32b69763525c57c6ad89f45d6b5d751fd0` (включает `853580bad1aec987f9f3e1036bc49021eb0d8ee7`) не изменялась и не
@@ -465,7 +465,7 @@ size_t firc_snapshot_resident_bytes(const firc_snapshot_t *snapshot);
   шаги (`make test`, `sanitize`, `fuzz`) подхватывают новые файлы автоматически.
   Workflow триггерится только на `push` в `main` (с path-фильтрами) или на ручной
   `workflow_dispatch`; push feature-ветки `desync2/pr-1-strategy-registry` CI не
-  запускает, и на момент отчёта CI-прогона для `665f9c9`/`c653c56` нет (см. §9.4).
+  запускает, и на момент отчёта CI-прогона для `665f9c9`, `c653c56` или `e2b63936` нет (см. §9.4).
 - PR-0 также меняет `.github/workflows/check-c.yml`, `src/tunvless/Makefile`,
   `docs/desync2/PR-0-BASELINE.md` и tunvless-тесты/фикстуры. Проверка
   `git merge-tree` для PR-0 (`743eff32...`) и PR-1: конфликтов нет, `check-c.yml`
@@ -483,7 +483,7 @@ size_t firc_snapshot_resident_bytes(const firc_snapshot_t *snapshot);
 
 ### 4.1 Unit-тесты и fault injection
 
-Host macOS (Apple clang 21, cJSON 1.7.18 из исходников в temp-каталоге; прогон на `665f9c9` и более ранних коммитах), strict flags
+Host macOS (Apple clang 21, cJSON 1.7.18 из исходников в temp-каталоге; прогон на `665f9c9` и более ранних коммитах; строгая компиляция финального `e2b63936` также чистая — см. §9.5), strict flags
 `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -Wundef
 -Wstrict-prototypes -Wmissing-prototypes -Werror`:
 
@@ -540,18 +540,22 @@ Alpine aarch64 VM (gcc 14.2.0, musl, system libcjson 1.7.19): в более ра
   из `enc`); тест исправлен на копирование `len` байт + явный trailing byte, после чего
   ASan чист. `test_strategy_alloc` на macOS не линкуется (ld не поддерживает `--wrap`),
   поэтому его fault-injection прогон выполняется в Alpine VM; исходник компилируется
-  host strict-флагами без предупреждений. Особенность strict-сборки `c653c56` на Apple
-  clang 21 — в §9.5.
+  host strict-флагами без предупреждений. На `c653c56` strict-сборка Apple clang 21
+  имела `-Wunterminated-string-initialization` на magic-массивах; это исправлено в
+  `e2b63936`, и на финальном `e2b63936` host strict-компиляция всех 7 strategy TU и
+  всех 6 strategy test TU чистая (см. §9.5).
 - Fuzz-driver (20 000 мутированных входов, ASan/UBSan) — pass; `tests/fuzz/
   fuzz_d2_strategy.c` обновлён под новый `firc_d2_ir_decode`/`firc_d2_ir_free` и
   компилируется с `-Werror`; libFuzzer-цель собирается с `limits.c`/`metadata.c`.
 - `strategy_archmatch` собран и пройден (`strategy arch check ok`, в VM на
-  `665f9c9`/`c653c56`); для MIPSEL/MIPS big-endian все strategy TU и archmatch
+  `665f9c9`/`c653c56`/`e2b63936`); для MIPSEL/MIPS big-endian все strategy TU и archmatch
   собраны strict-флагами `clang 20.1.8 --target=mipsel-linux-gnu` / `mips-linux-gnu`
   с 32-битным MIPS shim-заголовком, а также strict-компиляция всех семи strategy TU
-  под `aarch64-linux-gnu` clang 20.1.8 (см. §7.1/§9.1/§9.2). Целевой `clang-tidy`
-  по всем семи strategy TU (на `c653c56`) — 0 warnings/0 errors; целевой `cppcheck`
-  по семи strategy файлам — 0 warnings/0 errors, только pre-existing informational
+  под `aarch64-linux-gnu` clang 20.1.8; на `e2b63936` strict-компиляция всех 7
+  strategy TU и 6 strategy test TU на host Apple clang 21 также чистая
+  (см. §7.1/§9.1/§9.2/§9.5). Целевой `clang-tidy`
+  по всем семи strategy TU (на `c653c56`/`e2b63936`) — 0 warnings/0 errors; целевой `cppcheck`
+  по семи strategy файлам — 0 warnings/0 errors, только 5 pre-existing informational
   `normalCheckLevelMaxBranches` в `json_strict.c`/`d2.c`/`ir.c`/`catalog.c`/`snapshot.c`.
   Полный scope `clang-tidy` — 147 pre-existing warnings в non-strategy файлах, 0 в
   strategy; полный `cppcheck` — 0 warnings/0 errors/141 informational note, но при
@@ -571,9 +575,10 @@ Alpine aarch64 VM (gcc 14.2.0, musl, system libcjson 1.7.19): в более ра
   (на `665f9c9`: json 10/223, ir 4/102, catalog 5/4541, snapshot 2/1369,
   boundary 7/1307, alloc 15/69 931), а также `test_oom` 18/18 23870 и `test_doh`
   30/30 624. Все strategy TU и strategy-тесты дополнительно собраны strict `-Werror`;
-  на `c653c56` перепрогнаны все шесть strategy-тестов (alloc 18/18 76 863; см. §9.1),
-  полный `make test` после `c653c56` локально не перезапускался (изменения только в
-  strategy-файлах). Подробности и логи — §9.3.
+  на `c653c56` и на финальном `e2b63936` перепрогнаны все шесть strategy-тестов
+  (alloc 18/18 76 863; см. §9.1/§9.5), полный `make test` после `c653c56`/`e2b63936`
+  локально не перезапускался (изменения только в strategy-файлах). Подробности и
+  логи — §9.3.
 - PR-0 golden-тесты в совместном дереве PR-0 + PR-1 на `665f9c9` (tree
   `664824070a8171350e1167978189d51157edc40c`): `dsybaseline` 4/0, `dsymemgolden`
   38/0, `dsyautoref` 1/0, `dsycatmatch` 99/0, `dsymemmatch` 512/0; опциональный
@@ -674,12 +679,13 @@ Before/after измерения памяти, fault-injection и stack-cost — 
   `d2:576731815bd93a9821df09fdc2fe73c71bbe824e2cde85ef33ffba5d960039bd` и complex ID
   не изменились; `strategy_archmatch` — pass, strict-компиляция всех strategy TU
   `clang 20.1.8` под `aarch64-linux-gnu`/`mipsel-linux-gnu`/`mips-linux-gnu` — pass
-  (логи `665f9c9`; на `c653c56` strict-компиляция VM gcc 14.2.0 и clang 20.1.8 чистая,
-  см. §9.1/§9.5).
+  (логи `665f9c9`; на `c653c56` и `e2b63936` strict-компиляция VM gcc 14.2.0
+  чистая, на `c653c56` также clang 20.1.8 strict clean, а на `e2b63936` ещё и host
+  Apple clang 21 strict clean — см. §9.1/§9.5).
 - Стоимость стека (`-fstack-usage`, `-O2`) для всех strategy TU (`json_strict`,
   `limits`, `metadata`, `d2`, `ir`, `catalog`, `snapshot`). ARM64-замер выполнен
-  verifier-логами на `665f9c9` (`c653c56` меняет только magic-массивы и bounded
-  `snprintf`; отдельный stack-замер на нём не переснимался):
+  verifier-логами на `665f9c9`; на `c653c56`/`e2b63936` отдельный stack-замер не
+  переснимался:
 
 | Архитектура | Компилятор | Максимальные static frames (байт) | Dynamic/alloca |
 |---|---|---|---|
@@ -704,7 +710,9 @@ Before/after измерения памяти, fault-injection и stack-cost — 
   копирование полей в `json_strict.c` сохранено; в `snapshot.c::snap_fail` ручное
   копирование `field` заменено на bounded `snprintf` (cppcheck
   `arrayIndexOutOfBoundsCond`), а magic IR/snapshot сравниваются/пишутся из fixed
-  byte arrays (clang-tidy `bugprone-not-null-terminated-result`) — см. §9.2.
+  byte arrays: в `c653c56` — из magic-строк, в `e2b63936` — из явных числовых
+  констант с `_Static_assert` длины (clang-tidy `bugprone-not-null-terminated-result`
+  и Apple clang 21 `-Wunterminated-string-initialization`) — см. §9.2/§9.5.
 - Лимиты: 32 профиля, 16 стадий, 16 позиций, 64 диапазона портов, 4 payload, 16 тегов,
   128/1024/32 байт metadata, 64 ассета, 60 000 байт на ассет; 2 MiB serialized data
   (JSON/canonical/IR/snapshot) и отдельные 2 MiB catalog metadata; 32 D2-документа,
@@ -812,17 +820,20 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   `c2218d8` — классификация allocation/API ошибок как `OTHER` и batch-диагностика;
   `665f9c9` — docs по B-3 и обновлённым результатам тестов;
   `c653c56` — cJSON DOM OOM → `NOMEM/OTHER`, cJSON hooks и static-analysis фиксы;
-  текущий docs-коммит — это обновление `PR-1_REPORT.md` (полный список изменений —
-  §9.5).
+  `e2b63936` — magic-массивы IR/snapshot явными числовыми байтами + `_Static_assert`
+  (устранён host Apple clang 21 `-Wunterminated-string-initialization`);
+  текущий docs-коммит — это обновление `PR-1_REPORT.md` поверх `e2b63936` (полный
+  список изменений — §9.5).
 - Сохранены исправления `9236c2f`/`b69e6c1`: ручные path builders без
   format-truncation, zeroed padding `firc_d2_pos_t`, sign/width fixes IR и ручное
   копирование полей в `json_strict`.
 - Push ветки `desync2/pr-1-strategy-registry` в fork **не** запускает `check-c.yml`:
   workflow триггерится только на `push` в `main` (с path-фильтрами) или на ручной
   `workflow_dispatch`. Для проверки финального кода нужен ручной `workflow_dispatch`;
-  на момент отчёта CI-прогона для `665f9c9` или более поздних коммитов не было, его
-  результаты в отчёте не приводятся. Upstream PR не открывается. Push только
-  существующей ветки `desync2/pr-1-strategy-registry` без force.
+  на момент отчёта CI-прогона для `665f9c9` или более поздних коммитов (включая
+  `c653c56` и `e2b63936`) не было, его результаты в отчёте не приводятся. Upstream PR
+  не открывается. Push только существующей ветки `desync2/pr-1-strategy-registry` без
+  force.
 
 ---
 
@@ -910,9 +921,10 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   аллокаций; см. §7.3). `firc_strategy_snapshot_estimate` использует тот же
   preflight и ничего не аллоцирует.
 - Allocator-instrumented тесты (`test_strategy_alloc`, Alpine aarch64 VM, `--wrap`):
-  на `665f9c9` — 15 тестов, 69 931 assert; на `c653c56` — **18 тестов, 76 863 assert**,
-  `-O2` и `-O0` pass (включая kind-контракт API-аргументов/NOMEM, batch per-source
-  NOMEM == overall OTHER и новые cJSON DOM OOM проверки; см. §9.1). Валидный decode
+  на `665f9c9` — 15 тестов, 69 931 assert; на `c653c56` и `e2b63936` — **18 тестов,
+  76 863 assert**, `-O2` и `-O0` pass (включая kind-контракт API-аргументов/NOMEM,
+  batch per-source NOMEM == overall OTHER и новые cJSON DOM OOM проверки; см. §9.1).
+  Валидный decode
   набора из 32 boundary-документов: `peak_delta == live_delta_после_decode <=
   firc_snapshot_resident_bytes`, transient workspace = 0; encode peak == длине
   snapshot; estimate peak = 0; IR decode peak == `firc_d2_ir_resident_bytes`; IR
@@ -993,14 +1005,16 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
 - Хост (macOS arm64, Apple clang 21, strict flags `-std=c11 -O2 -Wall -Wextra
   -Wpedantic -Wconversion -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes
   -Wmissing-prototypes -Werror`, стратегические TU + тесты; прогон на `665f9c9` и
-  ранее): `test_strategy_json`
+  ранее; strict-компиляция финального `e2b63936` также чистая — см. §9.5): `test_strategy_json`
   10/10 (223 assert), `test_strategy_ir` 4/4 (102), `test_strategy_catalog` 5/5
   (4541), `test_strategy_snapshot` 2/2 (1369), `test_strategy_boundary` 7/7 (1307)
   — pass; `tests/strategy_archmatch.c` (собран с `limits.c`, `d1_fingerprint.c`,
   `ir.c`, `sha256.c`, `bytebuf.c`, `err.c`) — `strategy arch check ok`;
   `fuzz_d2_strategy.c` компилируется strict `-Werror`. `--wrap` на macOS ld64
   недоступен, поэтому `test_strategy_alloc` и fault-injection запускались в VM.
-  Примечание о strict-сборке `c653c56` на Apple clang 21 — в §9.5.
+  На `c653c56` strict-сборка Apple clang 21 давала `-Wunterminated-string-initialization`
+  на magic-массивах; в `e2b63936` это исправлено, и на финальном `e2b63936` host
+  strict-компиляция всех 7 strategy TU и всех 6 strategy test TU чистая (см. §9.5).
 - Хост ASan+UBSan+float-cast-overflow (`clang -O1 -g -fsanitize=address,undefined,
   float-cast-overflow`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`):
   `test_strategy_json/ir/catalog/snapshot/boundary` — все pass (те же 10/4/5/2/7
@@ -1008,12 +1022,15 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   недоступен; утечки покрыты wrapped allocator в VM.
 - Alpine aarch64 VM (`lima-firc`, gcc 14.2.0 musl, `-O2` strict `-Werror` и
   отдельно `-O0` для alloc): те же пять тестов + `test_strategy_alloc` на
-  `c2218d8`/`665f9c9` — 15/15 (69 931 assert), на `c653c56` — 18/18 (76 863
-  assert; см. §9.1), слинковано с
+  `c2218d8`/`665f9c9` — 15/15 (69 931 assert), на `c653c56`/`e2b63936` — 18/18
+  (76 863 assert; см. §9.1/§9.5), слинковано с
   `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=free` —
   all pass, `-O2` и `-O0`; встроенные sanitizer-runtime в VM отсутствуют
   (gcc/clang не имеют libasan/libubsan/libclang_rt), поэтому sanitizer-прогон
-  выполнен только на хосте. На `c2218d822eaf42f1e2c16c88ed7334e3411652c6` все шесть
+  выполнен только на хосте. На `c653c56` и `e2b63936` также перепрогнаны все шесть
+  strategy-тестов на `-O2` и `-O0` (результаты совпадают: json 10/10 223, ir 4/4 102,
+  catalog 5/5 4541, snapshot 2/2 1369, boundary 7/7 1307, alloc 18/18 76 863). На
+  `c2218d822eaf42f1e2c16c88ed7334e3411652c6` все шесть
   strategy-тестов пересобраны и перепрогнаны в VM на `-O2` и `-O0` (json 10/10 223,
   ir 4/4 102, catalog 5/5 4541, snapshot 2/2 1369, boundary 7/7 1307, alloc 15/15
   69 931), плюс host ASan/UBSan `boundary` 7/7 1307.
@@ -1029,23 +1046,26 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   перезапущены все шесть strategy-тестов (см. выше). В независимой проверке на
   `665f9c9` полный `make test` затем доведён до конца: 160 бинарников, 159 PASS,
   1 FAIL (`test_tunnels_api`, пре-существующий SIGSEGV, воспроизведён на PR-0
-  `743eff3`), 0 таймаутов/непрогнанных (см. §9.3). После `c653c56` полный
-  `make test` не перезапускался (изменения только в strategy-файлах; все шесть
-  strategy-тестов перепрогнаны на `c653c56`, см. §9.1).
+  `743eff3`), 0 таймаутов/непрогнанных (см. §9.3). После `c653c56` и `e2b63936`
+  полный `make test` не перезапускался (изменения только в strategy-файлах; все шесть
+  strategy-тестов перепрогнаны на `c653c56` и `e2b63936`, см. §9.1/§9.5).
 - Ограничения: cross-MIPS/QEMU и полный CI-workflow в этом этапе не
   перезапускались (изменения используют только явные LE/byte-операции и
   `sizeof`-accounting, переносимый между 32/64-bit; граничные тесты подбирают
   размеры динамически под accounting текущей ABI). Формулы §7.3 ранее считались по
   старым раздельным формулам и заменены §8.1. В последней проверке `665f9c9`
-  strict-компиляция strategy TU под aarch64/mipsel/mips clang 20.1.8 прошла;
-  CI-workflow по-прежнему не запускался (нужен ручной `workflow_dispatch`, см. §9.4).
+  strict-компиляция strategy TU под aarch64/mipsel/mips clang 20.1.8 прошла, а на
+  финальном `e2b63936` прошла и host Apple clang 21 strict-компиляция всех 7 strategy
+  TU и всех 6 strategy test TU; CI-workflow по-прежнему не запускался (нужен ручной
+  `workflow_dispatch`, см. §9.4).
 
 ---
 
-## 9. Доработка `c653c56` и итоговая независимая проверка (`665f9c9` / `c653c56`)
+## 9. Доработка `c653c56`/`e2b63936` и итоговая независимая проверка (`665f9c9` / `c653c56` / `e2b63936`)
 
-Раздел фиксирует результаты независимой проверки после коммитов `665f9c9` и
-`c653c5652dcc785b62a9a2d9e83c639c10573d40`; предыдущие разделы сохранены как
+Раздел фиксирует результаты независимой проверки после коммитов `665f9c9`,
+`c653c5652dcc785b62a9a2d9e83c639c10573d40` и финального кода
+`e2b63936ed0229e681648b511ee64a46f072ce0f`; предыдущие разделы сохранены как
 исторический контекст более ранних прогонов.
 
 ### 9.1 cJSON OOM fix (`c653c56`)
@@ -1071,36 +1091,44 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   документ после OOM разбирается). Существующие valid-sweeps ужесточены: каждый отказ
   ожидается как `NOMEM/OTHER` (ранее допускался `INVAL`). Итого **18 тестов /
   76 863 assert** (на `665f9c9` было 15/69 931; в раннем прогоне — 11/69 434).
-- Строгие VM-результаты на `c653c56` (Alpine aarch64, gcc 14.2.0 musl, `-O2` и
-  `-O0`, `-Werror`): `test_strategy_json` 10/10 223; `test_strategy_ir` 4/4 102;
-  `test_strategy_snapshot` 2/2 1369; `test_strategy_catalog` 5/5 4541;
-  `test_strategy_boundary` 7/7 1307; `test_strategy_alloc` 18/18 76 863 — всё pass
-  на `-O2` и `-O0`; `strategy_archmatch` — ok; strict-компиляция всех 7 strategy TU
-  `clang 20.1.8` — clean. В полном прогоне `665f9c9` также прошли `test_oom`
-  18/18 23870 и `test_doh` 30/30 624 (см. §9.3).
+- Строгие VM-результаты на `c653c56` и повторно на финальном `e2b63936` (Alpine
+  aarch64, gcc 14.2.0 musl, `-O2` и `-O0`, `-Werror`): `test_strategy_json`
+  10/10 223; `test_strategy_ir` 4/4 102; `test_strategy_snapshot` 2/2 1369;
+  `test_strategy_catalog` 5/5 4541; `test_strategy_boundary` 7/7 1307;
+  `test_strategy_alloc` 18/18 76 863 — всё pass на `-O2` и `-O0`;
+  `strategy_archmatch` — ok; strict-компиляция всех 7 strategy TU `clang 20.1.8`
+  на `c653c56` — clean; на `e2b63936` host Apple clang 21 strict-компиляция всех
+  7 strategy TU и 6 strategy test TU чистая (см. §9.5). В полном прогоне `665f9c9`
+  также прошли `test_oom` 18/18 23870 и `test_doh` 30/30 624 (см. §9.3).
 
-### 9.2 Static-analysis исправления (`c653c56`) и фактические результаты
+### 9.2 Static-analysis исправления (`c653c56` / `e2b63936`) и фактические результаты
 
 - `src/strategy/snapshot.c`: ручное копирование `field` в `snap_fail` заменено на
   bounded `snprintf(err->field, sizeof err->field, "%s", ...)`, что снимает
   cppcheck `arrayIndexOutOfBoundsCond`.
 - `src/strategy/ir.c` и `src/strategy/snapshot.c`: magic IR/snapshot оформлены как
   fixed binary byte arrays (`k_ir_magic`, `k_snapshot_magic`), что снимает
-  clang-tidy `bugprone-not-null-terminated-result`; suppressions/analyzer-config не
-  добавлялись, другие файлы не менялись.
-- Фактическая проверка (VM, cppcheck 2.14.2 и clang-tidy): targeted clang-tidy по
-  всем 7 strategy-файлам — **0 warnings/0 errors**; targeted cppcheck по 7
-  strategy-файлам — **0 warnings/0 errors**, только pre-existing informational
-  `normalCheckLevelMaxBranches` в `json_strict.c`, `d2.c`, `ir.c`, `catalog.c`,
-  `snapshot.c`. Полный clang-tidy scope — 147 pre-existing warnings в non-strategy
-  файлах, 0 в strategy. Полный cppcheck — 0 warnings/0 errors, 141 informational
-  `normalCheckLevelMaxBranches`, но при `--error-exitcode=1` выходит с кодом 1;
-  поэтому локальный `make static_analysis` завершается с кодом 2 из-за этих
-  pre-existing informational notes (не из-за warnings PR-1). Утверждение «полный
-  `make static_analysis` exit 0» или «без замечаний глобально» было бы неверным.
+  clang-tidy `bugprone-not-null-terminated-result`: в `c653c56` массивы
+  инициализировались magic-строками, а в `e2b63936` заменены на явные числовые
+  byte-константы (`FIRCIR01`/`FIRCSN01`) с `_Static_assert` длины, что снимает
+  Apple clang 21 `-Wunterminated-string-initialization`; suppressions/analyzer-config
+  не добавлялись, другие файлы не менялись.
+- Фактическая проверка (VM, cppcheck 2.14.2 и clang-tidy 20.1.8): targeted
+  clang-tidy по всем 7 strategy-файлам — **0 warnings/0 errors**; targeted cppcheck
+  по 7 strategy-файлам — **0 warnings/0 errors**, только 5 pre-existing
+  informational `normalCheckLevelMaxBranches` в `json_strict.c`, `d2.c`, `ir.c`,
+  `catalog.c`, `snapshot.c`. Полный clang-tidy scope — 147 pre-existing warnings в
+  non-strategy файлах, 0 в strategy. Полный cppcheck — 0 warnings/0 errors, 141
+  informational `normalCheckLevelMaxBranches`, но при `--error-exitcode=1` выходит с
+  кодом 1; поэтому локальный `make static_analysis` по-прежнему завершается с кодом
+  2 из-за этих pre-existing informational notes (не из-за warnings PR-1).
+  Утверждение «полный `make static_analysis` exit 0» или «без замечаний глобально»
+  было бы неверным.
 - `c653c56` меняет 4 файла: `src/backend-c/src/strategy/json_strict.c`,
   `src/backend-c/src/strategy/ir.c`, `src/backend-c/src/strategy/snapshot.c`,
-  `src/backend-c/tests/unit/test_strategy_alloc.c` (+337/-18).
+  `src/backend-c/tests/unit/test_strategy_alloc.c` (+337/-18); `e2b63936` меняет
+  2 файла: `src/backend-c/src/strategy/ir.c`, `src/backend-c/src/strategy/snapshot.c`
+  (+12/-5).
 
 ### 9.3 Полный backend-прогон и совместное дерево PR-0 + PR-1 (`665f9c9`)
 
@@ -1114,10 +1142,12 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   assert) и `test_doh` 30/30 (624 assert) — pass.
 - Все шесть strategy-тестов на `665f9c9` (strict `-Werror`, VM): json 10/223,
   ir 4/102, snapshot 2/1369, catalog 5/4541, boundary 7/1307, alloc 15/69 931.
-  На `c653c56` перепрогнаны все шесть (alloc 18/76 863; см. §9.1); полный `make
-  test` после `c653c56` локально не перезапускался, так как изменения `c653c56`
-  затрагивают только strategy-код/тест (`json_strict.c`, `ir.c`, `snapshot.c`,
-  `test_strategy_alloc.c`).
+  На `c653c56` и на финальном `e2b63936` перепрогнаны все шесть (результаты для
+  обоих коммитов: json 10/10 223, ir 4/4 102, snapshot 2/2 1369, catalog 5/5 4541,
+  boundary 7/7 1307, alloc 18/18 76 863; см. §9.1/§9.5); полный `make test` на
+  `e2b63936` локально не перезапускался — полный backend-прогон был на `665f9c9`,
+  а изменения `c653c56`/`e2b63936` затрагивают только strategy-код/тест
+  (`json_strict.c`, `ir.c`, `snapshot.c`, `test_strategy_alloc.c`).
 - Ограничение strict-сборки: полный backend strict `-Werror` `make all` в VM падает
   на пре-существующих musl conversion warnings в `src/dns/proxy.c` (не PR-1);
   полный прогон использовал существующий VM compat shim (`-I/tmp/vm-compat`,
@@ -1145,9 +1175,9 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   path-фильтрами) или вручную через `workflow_dispatch`. Push feature-ветки
   `desync2/pr-1-strategy-registry` не запускает CI автоматически.
 - На момент отчёта CI-прогона нет ни для `665f9c9`, ни для `c653c56`, ни для
-  docs-коммита; для проверки финального кода требуется ручной `workflow_dispatch`
-  (результат будущего запуска в репозиторный отчёт не встраивается). Все результаты
-  в §4/§8/§9 — локальные/VM-прогоны, а не CI.
+  `e2b63936`, ни для docs-коммита; для проверки финального кода требуется ручной
+  `workflow_dispatch` (результат будущего запуска в репозиторный отчёт не
+  встраивается). Все результаты в §4/§8/§9 — локальные/VM-прогоны, а не CI.
 
 ### 9.5 Изменённые файлы, коммиты и примечания
 
@@ -1162,11 +1192,19 @@ per-strategy resident 62 239 B ≤ 64 KiB (catalog entry 64 401 B), snapshot dec
   `c653c5652dcc785b62a9a2d9e83c639c10573d40` — cJSON hooks/OOM → `NOMEM/OTHER` и
   static-analysis фиксы (4 файла: `json_strict.c`, `ir.c`, `snapshot.c`,
   `test_strategy_alloc.c`);
-  текущий docs-коммит — обновление только `PR-1_REPORT.md`.
-- Примечание по host-сборке `c653c56`: последний независимый прогон выполнялся в
-  Alpine VM (gcc 14.2.0, clang 20.1.8); на macOS Apple clang 21.0.0 strict-сборка
-  `c653c56` с `-Werror` упирается в `-Wunterminated-string-initialization` на
-  `k_ir_magic`/`k_snapshot_magic` (`ir.c`/`snapshot.c`), тогда как на `665f9c9` host
-  strict/ASan-прогоны проходили. Это ограничение фиксируется для точности; код в
-  рамках обновления отчёта не менялся. VM gcc 14.2.0 и clang 20.1.8 strict-компиляция
-  всех 7 strategy TU на `c653c56` чистая.
+  `e2b63936ed0229e681648b511ee64a46f072ce0f` — magic-массивы IR/snapshot явными
+  числовыми байтами + `_Static_assert` (2 файла: `ir.c`, `snapshot.c`;
+  +12/-5);
+  текущий docs-коммит — обновление только `PR-1_REPORT.md` поверх `e2b63936`.
+- Host-сборка и финальный код: на `c653c56` macOS Apple clang 21.0.0 strict-сборка
+  с `-Werror` упиралась в `-Wunterminated-string-initialization` на
+  `k_ir_magic`/`k_snapshot_magic` (`ir.c`/`snapshot.c`); в `e2b63936` magic-массивы
+  заменены явными числовыми байтами с `_Static_assert`, после чего на финальном
+  `e2b63936` host Apple clang 21.0.0 strict `-Werror` компиляция всех 7 strategy TU
+  и всех 6 strategy test TU чистая. VM gcc 14.2.0 strict `-O2`/`-O0` (все шесть
+  strategy-тестов + `strategy_archmatch`), targeted clang-tidy 20.1.8 (0 warnings/
+  0 errors) и cppcheck 2.14.2 (0 warnings/0 errors, только 5 pre-existing info notes)
+  на финальном коде также чисты; полный `make static_analysis` локально по-прежнему
+  выходит с кодом 2 из-за pre-existing informational notes cppcheck (см. §9.2), а
+  полный backend suite выполнялся на `665f9c9`; на `e2b63936` перепрогнаны только
+  strategy-тесты (см. §9.3).
