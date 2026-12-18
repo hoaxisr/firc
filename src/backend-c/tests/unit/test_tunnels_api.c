@@ -618,6 +618,30 @@ static bool wait_for_status(const char *id, const char *status, int ms)
     return false;
 }
 
+/* Waits for the post-restart applied state rather than a transient old-child "up" during termination. */
+static bool wait_for_applied(const char *id, const char *mode, const char *strategy, int ms)
+{
+    int64_t end = now_ms() + ms;
+    while (now_ms() < end) {
+        cJSON *ans = NULL;
+        call_api("GET", "/api/v1/tunnels/state", NULL, &ans);
+        const cJSON *t = tunnel_named(ans, id);
+        const cJSON *st = t != NULL ? at(t, "strategyApplyState") : NULL;
+        const cJSON *m = t != NULL ? at(t, "appliedStrategyMode") : NULL;
+        const cJSON *s = t != NULL ? at(t, "appliedStrategy") : NULL;
+        bool hit = t != NULL && cJSON_IsString(at(t, "status")) && strcmp(at(t, "status")->valuestring, "up") == 0 &&
+                   cJSON_IsString(st) && strcmp(st->valuestring, "applied") == 0 && cJSON_IsString(m) &&
+                   strcmp(m->valuestring, mode) == 0 &&
+                   (strategy != NULL ? (cJSON_IsString(s) && strcmp(s->valuestring, strategy) == 0) : s == NULL);
+        cJSON_Delete(ans);
+        if (hit) {
+            return true;
+        }
+        sleep_ms(30);
+    }
+    return false;
+}
+
 #define FULL_TUN                                                                                    \
     "tunnels:\n  - id: a\n    device: tunvless0\n    description: PRAW-1\n    sources:\n"               \
     "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                           \
@@ -3165,7 +3189,7 @@ TEST manual_tunnel_api_roundtrip_state_desync_and_clear(void)
     ASSERT_STR_EQ(API_D1_TCP1, saved.t[0].strategy);
     firc_tunnels_free(&saved);
 
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "manual", API_D1_TCP1, 3000));
     ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     td = tunnel_named(ans, "d");
@@ -3221,7 +3245,7 @@ TEST manual_tunnel_api_roundtrip_state_desync_and_clear(void)
     ASSERT(strstr(raw, "strategyMode") == NULL);
     ASSERT(strstr(raw, "strategy") == NULL);
     ASSERT_EQ(0, access(mem, F_OK));
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "auto", NULL, 3000));
     ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     td = tunnel_named(ans, "d");
@@ -3477,7 +3501,7 @@ TEST state_apply_states_pending_applied_off_real(void)
     ans = NULL;
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "manual", API_D1_TCP1, 3000));
     ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     td = tunnel_named(ans, "d");
@@ -3512,7 +3536,7 @@ TEST state_saved_not_applied_old_process_and_overlap_seams(void)
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
                             "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "auto", NULL, 3000));
 
     /* PUT 500 saved, not applied: GET /tunnels shows the new saved set while /state reports the old child. */
     g_apply_fail = true;
@@ -3547,7 +3571,7 @@ TEST state_saved_not_applied_old_process_and_overlap_seams(void)
     ans = NULL;
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "manual", API_D1_TCP1, 3000));
     ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     td = tunnel_named(ans, "d");
@@ -3564,7 +3588,7 @@ TEST state_saved_not_applied_old_process_and_overlap_seams(void)
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
                             "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "auto", NULL, 3000));
     memset(&g_ap_value, 0, sizeof g_ap_value);
     g_ap_value.known = true;
     g_ap_value.has_child = true;
@@ -3634,7 +3658,7 @@ TEST state_saved_set_with_a_new_tunnel_after_refused_apply(void)
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
                             "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true}]}", &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
+    ASSERT(wait_for_applied("d", "auto", NULL, 3000));
     g_apply_fail = true;
     ans = NULL;
     ASSERT_EQ(500, call_api("PUT", "/api/v1/tunnels",
@@ -3663,8 +3687,8 @@ TEST state_saved_set_with_a_new_tunnel_after_refused_apply(void)
                             "{\"tunnels\":[{\"id\":\"d\",\"device\":\"tunvless0\",\"desync\":true},"
                             "{\"id\":\"e\",\"device\":\"tunvless1\",\"desync\":true}]}", &ans));
     cJSON_Delete(ans);
-    ASSERT(wait_for_status("d", "up", 3000));
-    ASSERT(wait_for_status("e", "up", 3000));
+    ASSERT(wait_for_applied("d", "auto", NULL, 3000));
+    ASSERT(wait_for_applied("e", "auto", NULL, 3000));
     ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     td = tunnel_named(ans, "d");
