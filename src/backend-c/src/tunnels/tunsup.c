@@ -1607,7 +1607,7 @@ static void spawn_past(slot_t *sl, bool open)
             sl->rejected = true;
             sl->deferred = false;
             sl->st.n_active = 0;
-            snprintf(sl->st.why, sizeof sl->st.why, "%s", why);
+            snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, why);
             set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
             return;
         }
@@ -1849,7 +1849,7 @@ static void spawn_at(slot_t *sl, bool open_router_gate)
             sl->rejected = true;
             sl->deferred = false;
             sl->st.n_active = 0;
-            snprintf(sl->st.why, sizeof sl->st.why, "%s", why);
+            snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, why);
             set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
             return;
         }
@@ -1971,7 +1971,7 @@ static void d2_final_failure(slot_t *sl, const char *kind, const char *why)
     sl->rejected = true;
     sl->deferred = false;
     const char *text = why != NULL && why[0] != 0 ? why : "configuration refused";
-    (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+    (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
     firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "configuration refused, not restarted: %s", text);
     set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
 }
@@ -2824,7 +2824,7 @@ static void d2_primary_reaped(slot_t *sl, int code, bool was_ready, bool was_ter
         } else {
             (void)snprintf(wbuf, sizeof wbuf, "%s", "configuration refused (exit 2)");
         }
-        (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+        (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, wbuf);
         firc_log_from(FIRC_LOG_ERROR, sl->cfg.device, "configuration refused, not restarted: %s", wbuf);
         set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
         return;
@@ -3832,13 +3832,13 @@ static __attribute__((noinline)) void d2_launch_overlap(slot_t *sl, uint64_t tic
         d2_set_why_from_refusal(wbuf, sizeof wbuf, "Desync2 overlap launch refused", &ares.refusal);
         d2_tx_clear(sl);
         if (sl->pid > 0) {
-            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, wbuf);
             firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
         } else {
             sl->rejected = true;
             sl->deferred = false;
             sl->st.n_active = 0;
-            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, wbuf);
             firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
             set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
         }
@@ -3856,7 +3856,7 @@ static __attribute__((noinline)) void d2_launch_overlap(slot_t *sl, uint64_t tic
                        tx->fail_why[0] != 0 ? tx->fail_why : "Desync2 overlap launch failed before handoff");
         d2_tx_clear(sl);
         if (sl->pid > 0) {
-            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", wbuf);
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, wbuf);
             firc_log_from(FIRC_LOG_ERROR, t->device, "%s", wbuf);
         } else {
             d2_final_failure(sl, "other", wbuf);
@@ -3892,7 +3892,7 @@ static void d2_launch_with_gate(slot_t *sl, uint64_t ticket)
         d2_gate_release_quiet(s, ticket);
         const char *text = why[0] != 0 ? why : "invalid strategy";
         if (sl->pid > 0) {
-            (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+            (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
             firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
         } else {
             d2_final_failure(sl, "other", text);
@@ -4166,7 +4166,7 @@ static void d2_try_launch(slot_t *sl, bool open_router_gate)
         if (serr_strat != FIRC_OK) {
             const char *text = why[0] != 0 ? why : "invalid strategy";
             if (sl->pid > 0) {
-                (void)snprintf(sl->st.why, sizeof sl->st.why, "%s", text);
+                (void)snprintf(sl->st.why, sizeof sl->st.why, "%.*s", (int)sizeof sl->st.why - 1, text);
                 firc_log_from(FIRC_LOG_ERROR, t->device, "strategy refused, not started: %s", text);
             } else {
                 d2_final_failure(sl, "other", text);
