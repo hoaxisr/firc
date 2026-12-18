@@ -1298,7 +1298,14 @@ const TUNNEL_HEADERS = [
   { name: "X-Ver-OS", value: "5.01.C.6.0-1" },
   { name: "X-Device-Model", value: "Ultra (KN-1810)" },
 ];
-/* Read-only strategy catalog: 71 D1 entries (45 TCP + 24 QUIC + 2 no-op) and static-disabled D2 entries. */
+/*
+ * Read-only strategy catalog: 71 D1 entries (45 TCP + 24 QUIC + 2 no-op) and statically
+ * compatible D2 examples (flow: Split TLS record; raw/UDP-shaped: UDP padding).
+ * FIRC_MOCK_STRATEGY_SCENARIO=d2-incompatible makes the D2 entries statically incompatible.
+ */
+const MOCK_STRATEGY_SCENARIO = Deno.env.get("FIRC_MOCK_STRATEGY_SCENARIO") ?? "";
+const D1_ONLY_CATALOG = MOCK_STRATEGY_SCENARIO === "d1-only";
+const D2_INCOMPATIBLE = MOCK_STRATEGY_SCENARIO === "d2-incompatible";
 const strategyDigest = (seed: string) => {
   let out = "";
   let h = 0x811c9dc5;
@@ -1337,8 +1344,8 @@ const D2_STRATEGIES = [
     protocols: ["tcp"],
     source: "external-d2",
     valid: true,
-    compatible: false,
-    unavailableReason: D2_REASON,
+    compatible: !D2_INCOMPATIBLE,
+    unavailableReason: D2_INCOMPATIBLE ? D2_REASON : "",
   },
   {
     id: strategySid("d2", "udp-padding"),
@@ -1349,19 +1356,23 @@ const D2_STRATEGIES = [
     protocols: ["udp"],
     source: "external-d2",
     valid: true,
-    compatible: false,
-    unavailableReason: D2_REASON,
+    compatible: !D2_INCOMPATIBLE,
+    unavailableReason: D2_INCOMPATIBLE ? D2_REASON : "",
   },
 ];
+const D2_SPLIT = D2_STRATEGIES[0];
 const D1_BY_SLOT = new Map<string, (typeof D1_STRATEGIES)[number]>();
 D1_TCP.forEach((entry, i) => D1_BY_SLOT.set(`tcp:${i + 1}`, entry));
 D1_QUIC.forEach((entry, i) => D1_BY_SLOT.set(`quic:${i + 1}`, entry));
 D1_BY_SLOT.set("tcp:0", D1_NOOP_TCP);
 D1_BY_SLOT.set("quic:0", D1_NOOP_QUIC);
 
-/* Optional manual-check scenarios: d1-only, pending, not_applied, saved-not-applied, error, off, b4-overlap, b4-restored, b4-none, b4-busy. */
-const MOCK_STRATEGY_SCENARIO = Deno.env.get("FIRC_MOCK_STRATEGY_SCENARIO") ?? "";
-const D1_ONLY_CATALOG = MOCK_STRATEGY_SCENARIO === "d1-only";
+/*
+ * Optional scenarios: d1-only, d2-incompatible, policy-error, pending, not_applied,
+ * saved-not-applied, error, off, b4-overlap, b4-restored, b4-none, b4-stop-reap, b4-busy.
+ * Clear scenarios (FIRC_MOCK_CLEAR_SCENARIO or ?clear=): failed, durability-unknown;
+ * delay via FIRC_MOCK_CLEAR_DELAY_MS / MOCK_DELAY / ?clearDelayMs= (default 0).
+ */
 const strategyCatalog = () =>
   D1_ONLY_CATALOG ? [...D1_STRATEGIES] : [...D1_STRATEGIES, ...D2_STRATEGIES];
 const strategyViewOrder = (entries: any[]) =>
@@ -1376,6 +1387,15 @@ const strategyViewOrder = (entries: any[]) =>
 const B4_WHY = "SET_LIMIT: admission refused before spawn: others=... old=... new=... ledger ...";
 const B4_BUSY_WHY = "busy: another strategy decode is running; ledger ...";
 const STRATEGY_ID_RE = /^(d1|d2):[0-9a-f]{64}$/;
+const MOCK_CLEAR_SCENARIO = Deno.env.get("FIRC_MOCK_CLEAR_SCENARIO") ?? "";
+const MOCK_CLEAR_DELAY_MS = Math.max(
+  0,
+  Number(Deno.env.get("FIRC_MOCK_CLEAR_DELAY_MS") ?? Deno.env.get("MOCK_DELAY") ?? "0") || 0,
+);
+const POLICY_IO_FAILED_TEXT = (id: string) =>
+  `POLICY_IO_FAILED: could not write ${id}.policy: no space left on device (old file is intact)`;
+const POLICY_IO_DURABILITY_UNKNOWN_TEXT = (id: string) =>
+  `POLICY_IO_DURABILITY_UNKNOWN: directory fsync failed after rename for ${id}.policy; the file on disk is new, but its durability after a crash is not guaranteed`;
 
 let TUNNELS: any[] = [
   {
@@ -1560,13 +1580,6 @@ const tunnelRefusal = (tunnels: any[]) => {
           tunnel: tn.id,
         };
       }
-      if (entry.engine === "desync2") {
-        return {
-          error: entry.unavailableReason || D2_REASON,
-          field: "strategy",
-          tunnel: tn.id,
-        };
-      }
       if (!entry.compatible) {
         return {
           error: entry.unavailableReason || "The strategy is unavailable",
@@ -1631,6 +1644,32 @@ const tunnelStatus = (tn: any) =>
 
 const DESYNC_MEMORY = new Map<string, any[]>();
 const APPLIED_STRATEGY = new Map<string, { mode: "auto" | "manual"; strategy: string }>();
+/* Optional policy status per tunnel; /state is primary, /desync carries a top-level copy. */
+const POLICY_STATES = new Map<
+  string,
+  { state: "active" | "error"; error: string; durableGen: number }
+>();
+const POLICY_DEFAULT_GEN = 7;
+const policyStateOf = (tn: any): Record<string, any> => {
+  if (!tn.desync) return {};
+  if (tn.strategyMode === "manual") return { policyState: "manual", policyDurableGen: 0 };
+  const explicit = POLICY_STATES.get(tn.id);
+  if (explicit) {
+    return {
+      policyState: explicit.state,
+      ...(explicit.error ? { policyError: explicit.error } : {}),
+      policyDurableGen: explicit.durableGen,
+    };
+  }
+  if (MOCK_STRATEGY_SCENARIO === "policy-error") {
+    return {
+      policyState: "error",
+      policyError: POLICY_IO_FAILED_TEXT(tn.id),
+      policyDurableGen: POLICY_DEFAULT_GEN,
+    };
+  }
+  return { policyState: "active", policyDurableGen: POLICY_DEFAULT_GEN };
+};
 
 const desyncRows = (tn: any): any[] => {
   if (tn.enable === false) return [];
@@ -1666,6 +1705,29 @@ const desyncRows = (tn: any): any[] => {
         closed: false,
       },
       { key: "discord.com", id: 22, wins: 5, losses: 0, at: at - 600, proto: "tcp", closed: false },
+      /* D2 rows (X-04): engine/strategyId/strategyName, never an `id` key; same name+proto as D1. */
+      {
+        key: "youtube.com",
+        engine: "desync2",
+        strategyId: D2_SPLIT.id,
+        strategyName: D2_SPLIT.name,
+        wins: 2,
+        losses: 1,
+        at: at - 45,
+        proto: "tcp",
+        closed: false,
+      },
+      {
+        key: "example.com",
+        engine: "desync2",
+        strategyId: D2_SPLIT.id,
+        strategyName: D2_SPLIT.name,
+        wins: 1,
+        losses: 0,
+        at: at - 90,
+        proto: "tcp",
+        closed: false,
+      },
       {
         key: "youtube.com",
         id: 7,
@@ -1745,7 +1807,17 @@ const desyncView = (tn: any): any[] => {
   });
 };
 
+const isD2MemoryRow = (row: any) =>
+  row.engine === "desync2" ||
+  (row.engine === undefined &&
+    typeof row.strategyId === "string" &&
+    row.strategyId.startsWith("d2:"));
+
 const enrichD1Row = (row: any) => {
+  if (isD2MemoryRow(row)) {
+    const { id: _dropped, ...rest } = row;
+    return rest;
+  }
   const slot = Number.isInteger(row.id) ? row.id : 0;
   const key = `${row.proto === "quic" ? "quic" : "tcp"}:${slot}`;
   const entry = D1_BY_SLOT.get(key);
@@ -1859,6 +1931,7 @@ const tunnelState = (tn: any) => {
     tcpOff: "",
     why,
     ...(router ? { router } : {}),
+    ...policyStateOf(tn),
     ...(tn.desync
       ? {
           desyncKeys: tn.strategyMode === "manual" ? 0 : desyncRows(tn).length,
@@ -2158,17 +2231,32 @@ app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
       ...(info ? { strategyInfo: info } : {}),
     });
   }
-  return c.json({ keys: desyncView(tn).map(enrichD1Row) });
+  return c.json({ keys: desyncView(tn).map(enrichD1Row), ...policyStateOf(tn) });
 });
 
-app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {
+app.post(`${API_BASE}/tunnels/:id/desync/clear`, async (c) => {
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
   if (tn.strategyMode === "manual") {
     return c.json({ error: "a manual tunnel has no strategy memory" }, 409);
   }
+  const scenario = c.req.query("clear") ?? MOCK_CLEAR_SCENARIO;
+  const delayMs = Math.max(0, Number(c.req.query("clearDelayMs") ?? MOCK_CLEAR_DELAY_MS) || 0);
+  if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const durableGen = POLICY_STATES.get(tn.id)?.durableGen ?? POLICY_DEFAULT_GEN;
+  if (scenario === "failed" || scenario === "policy-io-failed") {
+    const error = POLICY_IO_FAILED_TEXT(tn.id);
+    POLICY_STATES.set(tn.id, { state: "error", error, durableGen });
+    return c.json({ error, field: "policy", tunnel: tn.id, durabilityUnknown: false }, 500);
+  }
+  if (scenario === "durability-unknown" || scenario === "policy-io-durability-unknown") {
+    const error = POLICY_IO_DURABILITY_UNKNOWN_TEXT(tn.id);
+    POLICY_STATES.set(tn.id, { state: "error", error, durableGen });
+    return c.json({ error, field: "policy", tunnel: tn.id, durabilityUnknown: true }, 503);
+  }
   DESYNC_MEMORY.set(tn.id, []);
+  POLICY_STATES.set(tn.id, { state: "active", error: "", durableGen: durableGen + 1 });
   return c.body(null, 204);
 });
 

@@ -11,10 +11,10 @@
   import StrategyPicker from "./StrategyPicker.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
-  import { ChevronRight, Clear } from "../../../components/ui/icons";
+  import { ChevronRight, Clear, LoaderCircle, TriangleAlert } from "../../../components/ui/icons";
   import type { DesyncKey, StrategyEntry, Tunnel } from "../../../types";
-  import { groupedRows, rowVerdict } from "../desync";
-  import { findStrategy } from "../strategies";
+  import { desyncRowIdentity, groupedRows, rowEngine, rowVerdict } from "../desync";
+  import { findStrategy, policyErrorText, policyStatusOf } from "../strategies";
   import { agoText, fallbackOptions } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
@@ -37,6 +37,10 @@
   const rows = $derived(store.desyncRows[tunnel.id] ?? []);
   const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
   const sections = $derived(groupedRows(groups, rows));
+  const clearing = $derived(Boolean(store.desyncClearing[tunnel.id]));
+  const clearError = $derived(store.desyncClearError[tunnel.id]);
+  const policyStatus = $derived(policyStatusOf(live, store.desyncPolicy[tunnel.id]));
+  const policyError = $derived(policyErrorText(policyStatus, t));
   let expanded = $state<Record<string, boolean>>({});
   const columns = $derived([
     { key: "key", label: t("Name") },
@@ -114,6 +118,7 @@
   }
 
   async function clear() {
+    if (clearing) return;
     const ok = await ask({
       tone: "warn",
       title: t("Clear the memory of {device}?").replace("{device}", () => tunnel.device),
@@ -155,8 +160,13 @@
           </tr>
         </thead>
         <tbody>
-          {#each sortRows(entries, sorts[id], strategyLookup) as row (row.proto + row.key)}
-            <tr data-desync-row={row.key} data-desync-proto={row.proto}>
+          {#each sortRows(entries, sorts[id], strategyLookup) as row (desyncRowIdentity(row))}
+            <tr
+              data-desync-row={row.key}
+              data-desync-proto={row.proto}
+              data-desync-engine={rowEngine(row)}
+              data-desync-strategy-id={row.strategyId ?? ""}
+            >
               <td class="key"
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
                   >{/if}</td
@@ -199,14 +209,57 @@
       {/if}
       <span class="sp"></span>
       <Tooltip value={t(saved ? "Clear the memory" : "Save the tunnel first")}>
-        <Button small aria-label={t("Clear the memory")} inactive={!saved} onclick={clear}>
-          <Clear size={18} />
+        <Button
+          small
+          aria-label={t("Clear the memory")}
+          inactive={!saved || clearing}
+          disabled={!saved || clearing}
+          aria-busy={clearing ? "true" : undefined}
+          data-desync-clearing={clearing ? "true" : undefined}
+          onclick={clear}
+        >
+          {#if clearing}
+            <span class="spin" data-desync-clearing-spinner><LoaderCircle size={18} /></span>
+          {:else}
+            <Clear size={18} />
+          {/if}
         </Button>
       </Tooltip>
     </div>
     <div class="hint intro">
       {t("The tunnel tries ways to get past blocking and keeps the one that worked for each name")}
     </div>
+    {#if policyError}
+      <div
+        class="policy-error"
+        role="alert"
+        data-desync-policy-error
+        data-desync-policy-state={policyStatus.state ?? ""}
+      >
+        <TriangleAlert size={16} />
+        <span class="policy-error-text" data-desync-policy-error-text>{policyError}</span>
+      </div>
+    {/if}
+    {#if clearError}
+      <div
+        class="clear-error"
+        class:durability={clearError.durabilityUnknown}
+        role="alert"
+        data-desync-clear-error
+        data-desync-durability-unknown={clearError.durabilityUnknown ? "true" : undefined}
+      >
+        <div class="clear-error-row">
+          <TriangleAlert size={16} />
+          <span class="clear-error-text" data-desync-clear-error-text>{clearError.message}</span>
+        </div>
+        {#if clearError.durabilityUnknown}
+          <div class="durability-warning" data-desync-durability-warning>
+            <TriangleAlert size={16} />
+            <span>{t("Durability is not guaranteed: the change may be lost after a restart")}</span>
+          </div>
+        {/if}
+      </div>
+    {/if}
     {#if groups.length > 1}
       {#each sections as group (group.id)}
         <div class="memory-group" data-desync-group={group.id}>
@@ -310,6 +363,54 @@
     color: var(--orange);
     font-size: 0.8rem;
     font-weight: 400;
+  }
+  .spin {
+    display: inline-flex;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .policy-error,
+  .clear-error {
+    padding: 10px 14px;
+    border-top: 1px solid var(--bg-light);
+    color: var(--red);
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+  }
+  .policy-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .clear-error {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .clear-error-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .policy-error :global(svg),
+  .clear-error :global(svg) {
+    flex: 0 0 auto;
+    margin-top: 1px;
+  }
+  .clear-error.durability {
+    background: color-mix(in oklab, var(--orange) 12%, transparent);
+  }
+  .durability-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding-left: 24px;
+    color: var(--orange);
+    font-weight: 600;
   }
   .memory-group {
     border-top: 1px solid var(--bg-light);

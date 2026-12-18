@@ -1,4 +1,4 @@
-import type { DesyncGroup, DesyncKey, StrategyEntry } from "../../types";
+import type { DesyncGroup, DesyncKey, DesyncKeyD1, DesyncKeyD2, StrategyEntry } from "../../types";
 
 export type StrategyLookup = (id: string | undefined) => StrategyEntry | undefined;
 
@@ -8,11 +8,43 @@ export function strategyLabel(id: number, t: (key: string) => string, proto = "t
   return t(quic ? "QUIC #{n}" : "Golden #{n}").replace("{n}", String(id));
 }
 
-function isD2Row(row: DesyncKey): boolean {
+export function isD2Row(row: DesyncKey): boolean {
   return (
     row.engine === "desync2" ||
     (row.engine === undefined && row.strategyId?.startsWith("d2:") === true)
   );
+}
+
+export function rowEngine(row: DesyncKey): "desync1" | "desync2" {
+  return isD2Row(row) ? "desync2" : "desync1";
+}
+
+/* Stable identity for keyed lists: D1 and D2 rows for the same name/protocol coexist. */
+export function desyncRowIdentity(row: DesyncKey): string {
+  const engine = rowEngine(row);
+  const id = !isD2Row(row) && typeof row.id === "number" ? String(row.id) : "";
+  return [row.key, row.proto, engine, row.strategyId ?? "", id].join("\u0000");
+}
+
+/*
+ * X-04 normalization: D2 rows never carry an `id` key (not 0, not null). D1 rows keep
+ * their numeric slot id (including the no-op 0) and optional identity fields unchanged.
+ */
+export function normalizeDesyncRow(row: DesyncKey): DesyncKey {
+  if (isD2Row(row)) {
+    const { id: _dropped, ...rest } = row as DesyncKey & { id?: unknown };
+    return {
+      ...rest,
+      engine: "desync2",
+      strategyId: row.strategyId ?? "",
+      strategyName: row.strategyName ?? "",
+    } as DesyncKeyD2;
+  }
+  return row as DesyncKeyD1;
+}
+
+export function normalizeDesyncRows(rows: readonly DesyncKey[]): DesyncKey[] {
+  return rows.map(normalizeDesyncRow);
 }
 
 export function rowStrategyLabel(

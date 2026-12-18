@@ -3,7 +3,11 @@ import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import ru from "../../src/locales/ru.json" with { type: "json" };
 import {
+  desyncRowIdentity,
   groupedRows,
+  normalizeDesyncRow,
+  normalizeDesyncRows,
+  rowEngine,
   rowStrategyLabel,
   rowVerdict,
   strategyLabel,
@@ -242,6 +246,230 @@ describe("the desync memory in the store", () => {
     store.desyncRows["tunnel1"] = rows;
     assert.strictEqual(await store.clearDesync("tunnel1"), false);
     assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.strictEqual(store.desyncClearError["tunnel1"], undefined);
+  });
+
+  it("clearDesync shows pending, keeps rows until 204 resolves, then empties and resets pending", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    (globalThis as any).fetch = async () => {
+      calls++;
+      await gate;
+      return answer(204, null)();
+    };
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    store.desyncGroups["tunnel1"] = [{ id: "1", name: "Group", keys: ["a"] }];
+    const pending = store.clearDesync("tunnel1");
+    assert.strictEqual(store.desyncClearing["tunnel1"], true);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.deepStrictEqual(store.desyncGroups["tunnel1"], [
+      { id: "1", name: "Group", keys: ["a"] },
+    ]);
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.strictEqual(calls, 1);
+    release();
+    assert.strictEqual(await pending, true);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], []);
+    assert.deepStrictEqual(store.desyncGroups["tunnel1"], [{ id: "1", name: "Group", keys: [] }]);
+    assert.strictEqual(store.desyncClearError["tunnel1"], undefined);
+  });
+
+  it("clearDesync ignores an in-flight memory poll and skips polls while pending", async () => {
+    let releasePoll: () => void = () => {};
+    const pollGate = new Promise<void>((r) => (releasePoll = r));
+    let releaseClear: () => void = () => {};
+    const clearGate = new Promise<void>((r) => (releaseClear = r));
+    let calls = 0;
+    (globalThis as any).fetch = async (input: string) => {
+      calls++;
+      if (String(input).endsWith("/desync")) {
+        await pollGate;
+        return answer(200, {
+          keys: [{ key: "stale.example", id: 9, wins: 1, losses: 0, at: 1 }],
+        })();
+      }
+      await clearGate;
+      return answer(204, null)();
+    };
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    const poll = store.loadDesync("tunnel1");
+    const clearing = store.clearDesync("tunnel1");
+    assert.strictEqual(store.desyncClearing["tunnel1"], true);
+    releasePoll();
+    await poll;
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    const callsBefore = calls;
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(calls, callsBefore);
+    releaseClear();
+    assert.strictEqual(await clearing, true);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], []);
+  });
+
+  it("clearDesync keeps rows, stores POLICY_IO_FAILED verbatim, resets pending and allows retry", async () => {
+    const failedText =
+      "POLICY_IO_FAILED: could not write tunnel1.policy: no space left on device (old file is intact)";
+    let fail = true;
+    (globalThis as any).fetch = async () =>
+      fail
+        ? answer(500, {
+            error: failedText,
+            field: "policy",
+            tunnel: "tunnel1",
+            durabilityUnknown: false,
+          })()
+        : answer(204, null)();
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.deepStrictEqual(store.desyncClearError["tunnel1"], {
+      message: failedText,
+      durabilityUnknown: false,
+    });
+    fail = false;
+    assert.strictEqual(await store.clearDesync("tunnel1"), true);
+    assert.strictEqual(store.desyncClearError["tunnel1"], undefined);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], []);
+  });
+
+  it("clearDesync flags durabilityUnknown, keeps rows and resets pending", async () => {
+    const durabilityText =
+      "POLICY_IO_DURABILITY_UNKNOWN: directory fsync failed after rename; the file on disk is new, but its durability after a crash is not guaranteed";
+    (globalThis as any).fetch = answer(503, {
+      error: durabilityText,
+      field: "policy",
+      tunnel: "tunnel1",
+      durabilityUnknown: true,
+    });
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.deepStrictEqual(store.desyncClearError["tunnel1"], {
+      message: durabilityText,
+      durabilityUnknown: true,
+    });
+  });
+
+  it("clearDesync preserves the old manual/not-desync 409 behavior without an inline error", async () => {
+    (globalThis as any).fetch = answer(409, {
+      error: "a manual tunnel has no strategy memory",
+    });
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.strictEqual(store.desyncClearError["tunnel1"], undefined);
+  });
+
+  it("clearDesync resets pending after a network failure and keeps the rows", async () => {
+    (globalThis as any).fetch = async () => {
+      throw new TypeError("network down");
+    };
+    const store = new TunnelsStore();
+    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = rows;
+    assert.strictEqual(await store.clearDesync("tunnel1"), false);
+    assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
+    assert.strictEqual(store.desyncClearing["tunnel1"], undefined);
+    assert.strictEqual(store.desyncClearError["tunnel1"], undefined);
+  });
+
+  it("loadDesync keeps mixed D1 and D2 rows for the same name/proto and strips stray D2 ids", async () => {
+    const d1 = {
+      key: "youtube.com",
+      id: 7,
+      wins: 14,
+      losses: 1,
+      at: 1790000000,
+      proto: "tcp",
+      closed: false,
+      engine: "desync1",
+      strategyId: D1_STRATEGY_ID,
+      strategyName: "Golden #7",
+    };
+    const d2 = {
+      key: "youtube.com",
+      wins: 2,
+      losses: 1,
+      at: 1790000001,
+      proto: "tcp",
+      closed: false,
+      engine: "desync2",
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "Split TLS record",
+    };
+    const strayD2 = {
+      ...d2,
+      key: "stray.example",
+      id: 0,
+      strategyName: "",
+    };
+    (globalThis as any).fetch = answer(200, { keys: [d1, d2, strayD2] });
+    const store = new TunnelsStore();
+    await store.loadDesync("tunnel1");
+    const rows = store.desyncRows["tunnel1"] as any[];
+    assert.strictEqual(rows.length, 3);
+    assert.deepStrictEqual(rows[0], d1);
+    assert.strictEqual("id" in rows[1], false);
+    assert.strictEqual(rows[1].engine, "desync2");
+    assert.strictEqual(rows[1].strategyName, "Split TLS record");
+    assert.strictEqual("id" in rows[2], false);
+    assert.strictEqual(rows[2].engine, "desync2");
+    assert.strictEqual(rowStrategyLabel(rows[2], t), D2_STRATEGY_ID);
+  });
+
+  it("loadDesync carries optional top-level policy fields and drops them when an old answer omits them", async () => {
+    const policy = {
+      policyState: "error",
+      policyError: "POLICY_IO_FAILED: could not write tunnel1.policy: disk full",
+      policyDurableGen: 5,
+    };
+    (globalThis as any).fetch = answer(200, { keys: [], ...policy });
+    const store = new TunnelsStore();
+    await store.loadDesync("tunnel1");
+    assert.deepStrictEqual(store.desyncPolicy["tunnel1"], policy);
+    (globalThis as any).fetch = answer(200, { keys: [] });
+    await store.loadDesync("tunnel1");
+    assert.strictEqual(store.desyncPolicy["tunnel1"], undefined);
+  });
+
+  it("pollState carries optional policy fields from /state entries without breaking old responses", async () => {
+    (globalThis as any).fetch = answer(200, {
+      tunnels: [
+        {
+          id: "tunnel1",
+          status: "up",
+          policyState: "error",
+          policyError: "POLICY_IO_FAILED: disk full",
+          policyDurableGen: 9,
+        },
+        { id: "tunnel2", status: "up" },
+      ],
+    });
+    const store = new TunnelsStore();
+    await store.pollState();
+    assert.strictEqual(store.stateOf("tunnel1")?.policyState, "error");
+    assert.strictEqual(store.stateOf("tunnel1")?.policyError, "POLICY_IO_FAILED: disk full");
+    assert.strictEqual(store.stateOf("tunnel1")?.policyDurableGen, 9);
+    assert.strictEqual(store.stateOf("tunnel2")?.policyState, undefined);
+    assert.strictEqual(store.stateOf("tunnel2")?.policyError, undefined);
   });
 
   it("loadDesync starts no second request while one is pending", async () => {
@@ -525,6 +753,95 @@ describe("D1 no-op and D2 rows are distinct identities", () => {
     assert.strictEqual(rowVerdict(quicLegacy as any, t), "QUIC #3");
     const noopLegacy = base({ id: 0 });
     assert.strictEqual(rowVerdict(noopLegacy as any, t), "none");
+  });
+
+  it("strips any stray id from D2 rows and keeps D1 id 0 as the D1 no-op", () => {
+    const d2WithZeroId = base({
+      id: 0,
+      engine: "desync2",
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "Split TLS record",
+    });
+    const normalized = normalizeDesyncRow(d2WithZeroId as any);
+    assert.strictEqual("id" in normalized, false);
+    assert.strictEqual(normalized.engine, "desync2");
+    assert.strictEqual((normalized as any).strategyId, D2_STRATEGY_ID);
+    assert.strictEqual(rowStrategyLabel(normalized, t), "Split TLS record");
+    assert.strictEqual(rowEngine(normalized), "desync2");
+    const fromD2Id = normalizeDesyncRow(
+      base({ strategyId: D2_STRATEGY_ID, strategyName: "" }) as any,
+    );
+    assert.strictEqual("id" in fromD2Id, false);
+    assert.strictEqual(fromD2Id.engine, "desync2");
+    const nullId = normalizeDesyncRow(
+      base({
+        id: null,
+        engine: "desync2",
+        strategyId: D2_STRATEGY_ID,
+        strategyName: "",
+      }) as any,
+    );
+    assert.strictEqual("id" in nullId, false);
+    assert.strictEqual(rowStrategyLabel(nullId, t), D2_STRATEGY_ID);
+
+    const d1Noop = base({
+      id: 0,
+      engine: "desync1",
+      strategyId: D1_NOOP_ID,
+      strategyName: "None (TCP)",
+    });
+    assert.strictEqual(normalizeDesyncRow(d1Noop as any), d1Noop);
+    assert.strictEqual((normalizeDesyncRow(d1Noop as any) as any).id, 0);
+    assert.strictEqual(rowStrategyLabel(normalizeDesyncRow(d1Noop as any), t), "none");
+    assert.strictEqual(rowEngine(normalizeDesyncRow(d1Noop as any)), "desync1");
+  });
+
+  it("keeps mixed D1 and D2 rows for the same name and protocol as distinct identities", () => {
+    const d1 = base({
+      id: 7,
+      engine: "desync1",
+      strategyId: D1_STRATEGY_ID,
+      strategyName: "Golden #7",
+    });
+    const d1Noop = base({
+      id: 0,
+      engine: "desync1",
+      strategyId: D1_NOOP_ID,
+      strategyName: "None (TCP)",
+    });
+    const d2 = base({
+      engine: "desync2",
+      strategyId: D2_STRATEGY_ID,
+      strategyName: "Split TLS record",
+    });
+    const rows = normalizeDesyncRows([d1, d1Noop, d2] as any);
+    assert.strictEqual(rows.length, 3);
+    assert.strictEqual(
+      rows.filter((row) => row.key === "a.example" && row.proto === "tcp").length,
+      3,
+    );
+    assert.strictEqual(new Set(rows.map((row) => desyncRowIdentity(row))).size, 3);
+    assert.notStrictEqual(desyncRowIdentity(d1 as any), desyncRowIdentity(d2 as any));
+    assert.notStrictEqual(desyncRowIdentity(d1 as any), desyncRowIdentity(d1Noop as any));
+    assert.strictEqual(rowStrategyLabel(rows[0], t), "Golden #7");
+    assert.strictEqual(rowStrategyLabel(rows[1], t), "none");
+    assert.strictEqual(rowStrategyLabel(rows[2], t), "Split TLS record");
+    const grouped = groupedRows([{ id: "1", name: "Group", keys: ["a.example"] }], rows);
+    assert.strictEqual(grouped[0].rows.length, 3);
+    assert.strictEqual(
+      rowStrategyLabel(rows[2], t, (id) =>
+        id === D2_STRATEGY_ID ? ({ name: "Catalog D2" } as any) : undefined,
+      ),
+      "Split TLS record",
+    );
+    const skippedName = { ...(rows[2] as any), strategyName: "" };
+    assert.strictEqual(
+      rowStrategyLabel(skippedName, t, (id) =>
+        id === D2_STRATEGY_ID ? ({ name: "Catalog D2" } as any) : undefined,
+      ),
+      "Catalog D2",
+    );
+    assert.notStrictEqual(rowStrategyLabel(skippedName, t), "none");
   });
 
   it("keeps fallback, closed and no-win rows unchanged for both identities", () => {

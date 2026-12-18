@@ -11,6 +11,9 @@ import {
   draftStateOf,
   findStrategy,
   manualProtocolLines,
+  normalizePolicyFields,
+  policyErrorText,
+  policyStatusOf,
   protocolsText,
   savedModeOf,
   SELECTABLE_ENGINES,
@@ -58,6 +61,7 @@ const NOOP_QUIC = entry({
   protocols: ["quic"],
   tags: ["noop"],
 });
+const D2_INCOMPATIBLE_REASON = "desync2 engine is not available in this build";
 const D2_SPLIT = entry({
   id: sid("d2", 5),
   engine: "desync2",
@@ -66,18 +70,22 @@ const D2_SPLIT = entry({
   tags: ["tls", "split"],
   protocols: ["tcp"],
   source: "external-d2",
-  compatible: false,
-  unavailableReason: "desync2 engine is not available in this build",
-});
-const D2_ARTIFICIAL = entry({
-  id: sid("d2", 6),
-  engine: "desync2",
-  name: "Artificial D2",
-  protocols: ["tcp"],
-  source: "external-d2",
   compatible: true,
   unavailableReason: "",
 });
+const D2_INCOMPATIBLE = entry({
+  id: sid("d2", 6),
+  engine: "desync2",
+  name: "Incompatible D2",
+  protocols: ["tcp"],
+  source: "external-d2",
+  compatible: false,
+  unavailableReason: D2_INCOMPATIBLE_REASON,
+});
+const UNSUPPORTED_ENGINE = {
+  ...entry({ id: sid("d2", 8), name: "Unsupported engine" }),
+  engine: "desync3",
+} as unknown as StrategyEntry;
 
 const tunnel = (extra: Partial<Tunnel> = {}): Tunnel => ({
   id: "d",
@@ -102,7 +110,7 @@ const tunnel = (extra: Partial<Tunnel> = {}): Tunnel => ({
   ...extra,
 });
 
-describe("strategy ids and the PR-3 engine guard", () => {
+describe("strategy ids and the static engine guard", () => {
   it("accepts only lowercase 67-character d1/d2 ids", () => {
     assert.strictEqual(STRATEGY_ID_RE.test(sid("d1", 0)), true);
     assert.strictEqual(STRATEGY_ID_RE.test(sid("d2", 1)), true);
@@ -113,16 +121,18 @@ describe("strategy ids and the PR-3 engine guard", () => {
     assert.strictEqual(STRATEGY_ID_RE.test("d1:short"), false);
   });
 
-  it("keeps D2 disabled until PR-4 even when the catalog claims it is compatible", () => {
+  it("enables both static engines and still requires valid && compatible", () => {
     assert.strictEqual(SELECTABLE_ENGINES.has("desync1"), true);
-    assert.strictEqual(SELECTABLE_ENGINES.has("desync2"), false);
-    assert.strictEqual(SELECTABLE_ENGINES.size, 1);
+    assert.strictEqual(SELECTABLE_ENGINES.has("desync2"), true);
+    assert.strictEqual(SELECTABLE_ENGINES.size, 2);
     assert.strictEqual(strategySelectable(D1_TCP), true);
     assert.strictEqual(strategySelectable(NOOP_TCP), true);
-    assert.strictEqual(strategySelectable(D2_SPLIT), false);
-    assert.strictEqual(strategySelectable(D2_ARTIFICIAL), false);
+    assert.strictEqual(strategySelectable(D2_SPLIT), true);
+    assert.strictEqual(strategySelectable(D2_INCOMPATIBLE), false);
     assert.strictEqual(strategySelectable(entry({ valid: false })), false);
     assert.strictEqual(strategySelectable(entry({ compatible: false })), false);
+    assert.strictEqual(strategySelectable({ ...D2_SPLIT, valid: false }), false);
+    assert.strictEqual(strategySelectable(UNSUPPORTED_ENGINE), false);
   });
 
   it("finds entries by id and resolves names with the raw id as fallback", () => {
@@ -149,12 +159,14 @@ describe("strategy ids and the PR-3 engine guard", () => {
       strategyDisabledReason(entry({ valid: false }), t),
       "The strategy is unavailable",
     );
+    assert.strictEqual(strategyDisabledReason(D2_SPLIT, t), "");
+    assert.strictEqual(strategyDisabledReason(D2_INCOMPATIBLE, t), D2_INCOMPATIBLE_REASON);
     assert.strictEqual(
-      strategyDisabledReason(D2_ARTIFICIAL, t),
+      strategyDisabledReason(UNSUPPORTED_ENGINE, t),
       "This engine is not available in this version",
     );
-    const d2Reason = entry({ ...D2_ARTIFICIAL, unavailableReason: "engine is off" });
-    assert.strictEqual(strategyDisabledReason(d2Reason, t), "engine is off");
+    const engineReason = { ...UNSUPPORTED_ENGINE, unavailableReason: "engine is off" };
+    assert.strictEqual(strategyDisabledReason(engineReason, t), "engine is off");
   });
 });
 
@@ -171,7 +183,7 @@ describe("protocols text", () => {
 });
 
 describe("strategy options", () => {
-  const all = [D1_TCP, D1_QUIC, NOOP_TCP, NOOP_QUIC, D2_SPLIT, D2_ARTIFICIAL];
+  const all = [D1_TCP, D1_QUIC, NOOP_TCP, NOOP_QUIC, D2_SPLIT, D2_INCOMPATIBLE, UNSUPPORTED_ENGINE];
 
   it("shows the API order, metadata, tags, protocols and static disabled reasons", () => {
     const options = strategyOptions(all, undefined, false, t);
@@ -202,17 +214,20 @@ describe("strategy options", () => {
     assert.strictEqual(d2.label, "Split TLS record");
     assert.strictEqual(d2.description, "Splits the first TLS record");
     assert.strictEqual(d2.tag, "Desync2");
-    assert.strictEqual(d2.disabled, true);
-    assert.strictEqual(d2.hint, "desync2 engine is not available in this build");
+    assert.strictEqual(d2.disabled, false);
+    assert.strictEqual(d2.hint, undefined);
+    assert.strictEqual(d2.subline, "TCP · #tls · #split");
+    const incompatible = options[5];
+    assert.strictEqual(incompatible.label, "Incompatible D2");
+    assert.strictEqual(incompatible.tag, "Desync2");
+    assert.strictEqual(incompatible.disabled, true);
+    assert.strictEqual(incompatible.hint, D2_INCOMPATIBLE_REASON);
+    assert.strictEqual(incompatible.subline, `TCP · Unavailable: ${D2_INCOMPATIBLE_REASON}`);
+    const unsupported = options[6];
+    assert.strictEqual(unsupported.disabled, true);
+    assert.strictEqual(unsupported.hint, "This engine is not available in this version");
     assert.strictEqual(
-      d2.subline,
-      "TCP · #tls · #split · Unavailable: desync2 engine is not available in this build",
-    );
-    const artificial = options[5];
-    assert.strictEqual(artificial.disabled, true);
-    assert.strictEqual(artificial.hint, "This engine is not available in this version");
-    assert.strictEqual(
-      artificial.subline,
+      unsupported.subline,
       "TCP · Unavailable: This engine is not available in this version",
     );
   });
@@ -260,7 +275,7 @@ describe("strategy options", () => {
 });
 
 describe("strategyProblem", () => {
-  const entries = [D1_TCP, D2_SPLIT, D2_ARTIFICIAL, NOOP_TCP];
+  const entries = [D1_TCP, D2_SPLIT, D2_INCOMPATIBLE, UNSUPPORTED_ENGINE, NOOP_TCP];
 
   it("allows auto and non-desync tunnels", () => {
     assert.strictEqual(
@@ -309,7 +324,7 @@ describe("strategyProblem", () => {
     );
   });
 
-  it("blocks missing, malformed, incompatible and engine-guarded entries once loaded", () => {
+  it("blocks missing, malformed, incompatible and unsupported entries once loaded", () => {
     assert.deepStrictEqual(
       strategyProblem(
         tunnel({ strategyMode: "manual", strategy: sid("d1", 99) }),
@@ -324,12 +339,17 @@ describe("strategyProblem", () => {
       { field: "strategy", error: "This strategy is not in the catalog" },
     );
     assert.deepStrictEqual(
-      strategyProblem(tunnel({ strategyMode: "manual", strategy: D2_SPLIT.id }), entries, true, t),
-      { field: "strategy", error: "desync2 engine is not available in this build" },
+      strategyProblem(
+        tunnel({ strategyMode: "manual", strategy: D2_INCOMPATIBLE.id }),
+        entries,
+        true,
+        t,
+      ),
+      { field: "strategy", error: D2_INCOMPATIBLE_REASON },
     );
     assert.deepStrictEqual(
       strategyProblem(
-        tunnel({ strategyMode: "manual", strategy: D2_ARTIFICIAL.id }),
+        tunnel({ strategyMode: "manual", strategy: UNSUPPORTED_ENGINE.id }),
         entries,
         true,
         t,
@@ -348,13 +368,17 @@ describe("strategyProblem", () => {
     );
   });
 
-  it("allows selectable D1 entries including both no-op slots", () => {
+  it("allows selectable D1 and D2 entries including both D1 no-op slots", () => {
     assert.strictEqual(
       strategyProblem(tunnel({ strategyMode: "manual", strategy: D1_TCP.id }), entries, true, t),
       null,
     );
     assert.strictEqual(
       strategyProblem(tunnel({ strategyMode: "manual", strategy: NOOP_TCP.id }), entries, true, t),
+      null,
+    );
+    assert.strictEqual(
+      strategyProblem(tunnel({ strategyMode: "manual", strategy: D2_SPLIT.id }), entries, true, t),
       null,
     );
   });
@@ -411,10 +435,24 @@ describe("manual protocol lines", () => {
     });
   });
 
+  it("states the protocols of a selectable D2 strategy", () => {
+    assert.deepStrictEqual(manualProtocolLines(D2_SPLIT, { configured: false, label: "" }, t), {
+      tcp: "TCP: Split TLS record",
+      udp: "UDP: refused",
+    });
+    assert.deepStrictEqual(manualProtocolLines(D2_SPLIT, { configured: true, label: "v" }, t), {
+      tcp: "TCP: Split TLS record",
+      udp: "UDP: fallback v",
+    });
+  });
+
   it("returns null for unavailable, invalid or missing entries", () => {
-    assert.strictEqual(manualProtocolLines(D2_SPLIT, { configured: true, label: "v" }, t), null);
     assert.strictEqual(
-      manualProtocolLines(D2_ARTIFICIAL, { configured: true, label: "v" }, t),
+      manualProtocolLines(D2_INCOMPATIBLE, { configured: true, label: "v" }, t),
+      null,
+    );
+    assert.strictEqual(
+      manualProtocolLines(UNSUPPORTED_ENGINE, { configured: true, label: "v" }, t),
       null,
     );
     assert.strictEqual(manualProtocolLines(undefined, { configured: true, label: "v" }, t), null);
@@ -643,6 +681,8 @@ describe("ru_has_every_new_string", () => {
       "Сохранённый туннель использует {name} до сохранения",
     "Choose a valid strategy for every manual tunnel":
       "Выберите доступную стратегию для каждого ручного туннеля",
+    "Durability is not guaranteed: the change may be lost after a restart":
+      "Сохранность не гарантирована: после перезапуска изменение может пропасть",
   };
 
   it("has every new key with the agreed Russian text and no technical-literal keys", () => {
@@ -666,7 +706,7 @@ describe("no client-side budget arithmetic or ledger in the UI", () => {
     } as StrategyEntry;
     assert.strictEqual(strategySelectable(heavy), true);
     assert.strictEqual(strategySelectable({ ...heavy, compatible: false }), false);
-    const options = strategyOptions([heavy, D2_SPLIT], heavy.id, true, t);
+    const options = strategyOptions([heavy, D2_INCOMPATIBLE], heavy.id, true, t);
     assert.deepStrictEqual(Object.keys(options[0]).sort(), [
       "description",
       "disabled",
@@ -695,21 +735,141 @@ describe("no client-side budget arithmetic or ledger in the UI", () => {
       capabilities: [],
     } as StrategyEntry;
     assert.strictEqual(strategySelectable(runtimeBlocked), true);
-    const d2RuntimeOk = {
+    const d2RuntimeBlocked = {
       ...D2_SPLIT,
-      compatible: true,
+      runtimeCompatible: false,
+      runtimeAvailable: false,
+      capabilities: [],
+    } as StrategyEntry;
+    assert.strictEqual(strategySelectable(d2RuntimeBlocked), true);
+    const d2StaticOff = {
+      ...D2_INCOMPATIBLE,
       runtimeCompatible: true,
       runtimeAvailable: true,
     } as StrategyEntry;
-    assert.strictEqual(strategySelectable(d2RuntimeOk), false);
-    assert.strictEqual(
-      strategyDisabledReason(d2RuntimeOk, t),
-      "desync2 engine is not available in this build",
+    assert.strictEqual(strategySelectable(d2StaticOff), false);
+    assert.strictEqual(strategyDisabledReason(d2StaticOff, t), D2_INCOMPATIBLE_REASON);
+    const options = strategyOptions(
+      [runtimeBlocked, d2RuntimeBlocked, d2StaticOff],
+      undefined,
+      false,
+      t,
     );
-    const options = strategyOptions([runtimeBlocked, d2RuntimeOk], undefined, false, t);
     assert.strictEqual(options[0].disabled, false);
-    assert.strictEqual(options[1].disabled, true);
+    assert.strictEqual(options[1].disabled, false);
+    assert.strictEqual(options[2].disabled, true);
     assert.strictEqual("runtimeCompatible" in options[0], false);
     assert.strictEqual("capabilities" in options[0], false);
+  });
+});
+
+describe("optional policy status fields", () => {
+  it("normalizes approved fields and ignores unknown shapes from old responses", () => {
+    assert.deepStrictEqual(normalizePolicyFields(undefined), {});
+    assert.deepStrictEqual(normalizePolicyFields({}), {});
+    assert.deepStrictEqual(
+      normalizePolicyFields({ policyState: "bogus", policyError: 7, policyDurableGen: "9" }),
+      {},
+    );
+    assert.deepStrictEqual(
+      normalizePolicyFields({ policyState: "active", policyError: "", policyDurableGen: 0 }),
+      { policyState: "active", policyDurableGen: 0 },
+    );
+    assert.deepStrictEqual(
+      normalizePolicyFields({
+        policyState: "error",
+        policyError: "POLICY_IO_FAILED: disk full",
+        policyDurableGen: 12,
+      }),
+      {
+        policyState: "error",
+        policyError: "POLICY_IO_FAILED: disk full",
+        policyDurableGen: 12,
+      },
+    );
+    assert.deepStrictEqual(normalizePolicyFields({ policyState: "manual", extra: 1 }), {
+      policyState: "manual",
+    });
+  });
+
+  it("prefers /state policy fields and falls back to /desync top-level only when /state has none", () => {
+    assert.deepStrictEqual(policyStatusOf(undefined, undefined), {
+      state: null,
+      error: "",
+      durableGen: null,
+      failed: false,
+    });
+    assert.deepStrictEqual(policyStatusOf({}, {}), {
+      state: null,
+      error: "",
+      durableGen: null,
+      failed: false,
+    });
+    const active = policyStatusOf({ policyState: "active", policyDurableGen: 4 });
+    assert.deepStrictEqual(active, {
+      state: "active",
+      error: "",
+      durableGen: 4,
+      failed: false,
+    });
+    const fallback = {
+      policyState: "error" as const,
+      policyError: "POLICY_IO_FAILED: old file is intact",
+      policyDurableGen: 7,
+    };
+    const fromFallback = policyStatusOf({}, fallback);
+    assert.deepStrictEqual(fromFallback, {
+      state: "error",
+      error: "POLICY_IO_FAILED: old file is intact",
+      durableGen: 7,
+      failed: true,
+    });
+    const fromState = policyStatusOf({ policyState: "active", policyDurableGen: 8 }, fallback);
+    assert.strictEqual(fromState.failed, false);
+    assert.strictEqual(fromState.error, "");
+    assert.strictEqual(fromState.durableGen, 8);
+    const onlyGen = policyStatusOf({ policyDurableGen: 9 }, fallback);
+    assert.strictEqual(onlyGen.failed, true);
+    assert.strictEqual(onlyGen.error, fallback.policyError);
+    assert.strictEqual(onlyGen.durableGen, 9);
+  });
+
+  it("treats policyState error or non-empty policyError as a failure and keeps server text verbatim", () => {
+    const bare = policyStatusOf({ policyState: "error" });
+    assert.strictEqual(bare.failed, true);
+    assert.strictEqual(policyErrorText(bare, t), "Configuration error");
+    const russian = policyStatusOf({
+      policyState: "active",
+      policyError: "POLICY_IO_FAILED: нет места на диске",
+    });
+    assert.strictEqual(russian.failed, true);
+    assert.strictEqual(policyErrorText(russian, ruT), "POLICY_IO_FAILED: нет места на диске");
+    assert.strictEqual(policyErrorText(policyStatusOf({ policyState: "active" }), t), "");
+    assert.strictEqual(policyErrorText(policyStatusOf({ policyState: "manual" }), t), "");
+  });
+
+  it("does not change applied states or server why when policy fields are present", () => {
+    const live = {
+      status: "up" as const,
+      appliedStrategyMode: "auto" as const,
+      strategyApplyState: "applied" as const,
+      why: "",
+      policyState: "error" as const,
+      policyError: "POLICY_IO_FAILED: disk full",
+      policyDurableGen: 3,
+    };
+    assert.strictEqual(strategyApplyStateOf(live), "applied");
+    assert.strictEqual(appliedWhyOf(live), "");
+    const failed = {
+      status: "up" as const,
+      appliedStrategyMode: "auto" as const,
+      strategyApplyState: "error" as const,
+      why: "SET_LIMIT: admission refused before spawn: ledger ...",
+      policyState: "error" as const,
+      policyError: "POLICY_IO_FAILED: disk full",
+    };
+    assert.strictEqual(strategyApplyStateOf(failed), "error");
+    assert.notStrictEqual(appliedWhyOf(failed), failed.policyError);
+    assert.strictEqual(appliedWhyOf(failed), failed.why);
   });
 });

@@ -1105,8 +1105,8 @@ describe("TunnelsStore strategy catalog", () => {
     assert.strictEqual(s.requests.filter((r) => r.method === "PUT").length, 1);
   });
 
-  it("blocks a D2 engine-guarded strategy even when the catalog marks it compatible", async () => {
-    stub({
+  it("allows a statically compatible D2 strategy and saves it as manual", async () => {
+    const s = stub({
       "/strategies": {
         strategies: [
           entry(d2, {
@@ -1117,6 +1117,42 @@ describe("TunnelsStore strategy catalog", () => {
           }),
         ],
       },
+      "/tunnels": (body: any) =>
+        body
+          ? { tunnels: body.tunnels }
+          : {
+              tunnels: [tunnel("d", { desync: true, strategyMode: "manual", strategy: d2 })],
+            },
+      "/system/interfaces": { interfaces: [] },
+      "/tunnels/state": { tunnels: [] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    await store.loadStrategies(true);
+    assert.strictEqual(store.strategyBlocked, false);
+    assert.strictEqual(store.strategyProblemOf(store.data[0]), null);
+    store.data[0].description = "changed";
+    assert.strictEqual(store.canSave, true);
+    await store.saveChanges();
+    const put = s.requests.find((r) => r.method === "PUT")!;
+    assert.strictEqual(put.body.tunnels[0].strategyMode, "manual");
+    assert.strictEqual(put.body.tunnels[0].strategy, d2);
+  });
+
+  it("blocks a statically incompatible D2 strategy and an unsupported engine", async () => {
+    const unsupported = `d2:${"3".repeat(64)}`;
+    stub({
+      "/strategies": {
+        strategies: [
+          entry(d2, {
+            engine: "desync2",
+            source: "external-d2",
+            compatible: false,
+            unavailableReason: "desync2 engine is not available in this build",
+          }),
+          { ...entry(unsupported, { compatible: true }), engine: "desync3" },
+        ],
+      },
       "/tunnels": {
         tunnels: [tunnel("d", { desync: true, strategyMode: "manual", strategy: d2 })],
       },
@@ -1125,6 +1161,12 @@ describe("TunnelsStore strategy catalog", () => {
     await store.load();
     await store.loadStrategies(true);
     assert.strictEqual(store.strategyBlocked, true);
+    assert.strictEqual(
+      store.strategyProblemOf(store.data[0])?.error,
+      "desync2 engine is not available in this build",
+    );
+    assert.strictEqual(store.canSave, false);
+    store.data[0].strategy = unsupported;
     assert.strictEqual(
       store.strategyProblemOf(store.data[0])?.error,
       "This engine is not available in this version",

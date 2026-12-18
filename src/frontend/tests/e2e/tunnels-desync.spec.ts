@@ -3,6 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { answerConfirm } from "./pages/confirm";
 import {
   D1_STRATEGIES,
+  D2_REASON,
   state,
   STRATEGIES,
   STRATEGY_IDS,
@@ -548,6 +549,133 @@ test.describe("Desync tunnels", () => {
       await expect(rows).toHaveCount(2);
     });
   }
+
+  test("clear shows pending, keeps rows until the 204 arrives, then empties the table", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, async (route) => {
+      seen.clears++;
+      await gate;
+      seen.rows = [];
+      return route.fulfill({ status: 204, body: "" });
+    });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const clear = card.getByRole("button", { name: "Clear the memory" });
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await clear.click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(1);
+    await expect(clear).toBeDisabled();
+    await expect(clear).toHaveAttribute("aria-busy", "true");
+    await expect(clear).toHaveAttribute("data-desync-clearing", "true");
+    await expect(card.locator("[data-desync-clearing-spinner]")).toBeVisible();
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-empty]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-clear-error]")).toHaveCount(0);
+    release();
+    await expect(card.locator("[data-desync-row]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-empty]")).toBeVisible();
+    await expect(clear).not.toBeDisabled();
+    await expect(clear).not.toHaveAttribute("aria-busy", "true");
+    await expect(clear).not.toHaveAttribute("data-desync-clearing", "true");
+  });
+
+  test("a failed durable clear keeps rows, shows the server error verbatim and allows retry", async ({
+    page,
+  }) => {
+    const failedText =
+      "POLICY_IO_FAILED: could not write d.policy: no space left on device (old file is intact)";
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    let mode: "fail" | "ok" = "fail";
+    await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
+      seen.clears++;
+      if (mode === "fail") {
+        return route.fulfill({
+          status: 500,
+          json: { error: failedText, field: "policy", tunnel: "d", durabilityUnknown: false },
+        });
+      }
+      seen.rows = [];
+      return route.fulfill({ status: 204, body: "" });
+    });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const clear = card.getByRole("button", { name: "Clear the memory" });
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await clear.click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(1);
+    const error = card.locator("[data-desync-clear-error]");
+    await expect(error).toBeVisible();
+    await expect(error).toHaveAttribute("role", "alert");
+    await expect(error.locator("[data-desync-clear-error-text]")).toHaveText(failedText);
+    await expect(error).not.toHaveAttribute("data-desync-durability-unknown", "true");
+    await expect(card.locator("[data-desync-durability-warning]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-empty]")).toHaveCount(0);
+    await expect(clear).not.toBeDisabled();
+    await expect(clear).not.toHaveAttribute("aria-busy", "true");
+    await expect(clear).not.toHaveAttribute("data-desync-clearing", "true");
+
+    mode = "ok";
+    await clear.click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(2);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(0);
+    await expect(error).toHaveCount(0);
+  });
+
+  test("clear with durabilityUnknown keeps rows and adds a distinct durability warning", async ({
+    page,
+  }) => {
+    const durabilityText =
+      "POLICY_IO_DURABILITY_UNKNOWN: directory fsync failed after rename for d.policy; the file on disk is new, but its durability after a crash is not guaranteed";
+    const warningText = "Durability is not guaranteed: the change may be lost after a restart";
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [state("d", "tunvless0", { desyncKeys: 2 })],
+    });
+    const seen = await memory(page);
+    await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
+      seen.clears++;
+      return route.fulfill({
+        status: 503,
+        json: { error: durabilityText, field: "policy", tunnel: "d", durabilityUnknown: true },
+      });
+    });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const clear = card.getByRole("button", { name: "Clear the memory" });
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await clear.click();
+    await answerConfirm(page, true);
+    await expect.poll(() => seen.clears).toBe(1);
+    const error = card.locator("[data-desync-clear-error]");
+    await expect(error).toBeVisible();
+    await expect(error).toHaveAttribute("data-desync-durability-unknown", "true");
+    await expect(error.locator("[data-desync-clear-error-text]")).toHaveText(durabilityText);
+    const warning = card.locator("[data-desync-durability-warning]");
+    await expect(warning).toBeVisible();
+    await expect(warning).toContainText(warningText);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-empty]")).toHaveCount(0);
+    await expect(card).not.toContainText("old file is intact");
+    await expect(clear).not.toBeDisabled();
+    await expect(clear).not.toHaveAttribute("aria-busy", "true");
+    await expect(clear).not.toHaveAttribute("data-desync-clearing", "true");
+  });
 
   test("desync advanced keeps uplink, hides node settings, shows tcpOff", async ({ page }) => {
     await stubDaemon(page, {
@@ -1115,6 +1243,8 @@ test.describe("Desync strategies", () => {
     expect(daemon.strategyFetches).toBe(1);
     await expect(card.locator("[data-desync-row]")).toHaveCount(2);
     await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-policy-error]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-clear-error]")).toHaveCount(0);
     await expect(card.locator("[data-desync-keys]")).toHaveText("2 names remembered");
     await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
     await expect(card.locator("[data-desync-saved]")).toContainText("Saved mode: Auto");
@@ -1201,7 +1331,7 @@ test.describe("Desync strategies", () => {
     expect(seen.clears).toBe(0);
   });
 
-  test("manual choices show metadata, D2 is disabled and QUIC never claims general UDP", async ({
+  test("manual choices show metadata, D2 is selectable and QUIC never claims general UDP", async ({
     page,
   }) => {
     await stubDaemon(page, {
@@ -1230,10 +1360,18 @@ test.describe("Desync strategies", () => {
     await expect(d2).toBeVisible();
     await expect(d2).toContainText("Split TLS record");
     await expect(d2).toContainText("Desync2");
-    await expect(d2).toContainText(
-      "TCP · #tls · #split · Unavailable: desync2 engine is not available in this build",
-    );
-    await expect(d2).toHaveAttribute("data-disabled", "");
+    await expect(d2).toContainText("TCP · #tls · #split");
+    await expect(d2).not.toContainText("Unavailable:");
+    await expect(d2).not.toHaveAttribute("data-disabled", "");
+    await d2.click();
+    await expect(trigger).toContainText("Split TLS record");
+    await expect(root.locator('[data-desync-protocol="tcp"]')).toHaveText("TCP: Split TLS record");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText("UDP: refused");
+    await expect(root.locator("[data-desync-draft]")).toContainText("Split TLS record");
+    await expect(root.locator("[data-desync-draft]")).toContainText("Desync2");
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-strategy-warning]")).toHaveCount(0);
+    await selectButton(tunnels, "d", "Strategy").click();
     const noop = option(page, NOOP_TCP);
     await expect(noop).toContainText("None (TCP)");
     await expect(noop).toContainText("Desync1");
@@ -1734,14 +1872,125 @@ test.describe("Desync strategies", () => {
     expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   });
 
-  for (const variant of ["catalog", "artificial-compatible"] as const) {
-    test(`D2 stays disabled and blocked in the UI (${variant})`, async ({ page }) => {
-      const strategies =
-        variant === "artificial-compatible"
-          ? STRATEGIES.map((entry) =>
-              entry.id === D2_SPLIT ? { ...entry, compatible: true, unavailableReason: "" } : entry,
-            )
-          : STRATEGIES;
+  test("a statically compatible D2 strategy is selectable and saves as manual", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 0,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await choose(tunnels, "d", "Mode", "manual");
+    await selectButton(tunnels, "d", "Strategy").click();
+    const d2 = option(page, D2_SPLIT);
+    await expect(d2).toBeVisible();
+    await expect(d2).toContainText("Split TLS record");
+    await expect(d2).toContainText("Desync2");
+    await expect(d2).not.toContainText("Unavailable:");
+    await expect(d2).not.toHaveAttribute("data-disabled", "");
+    await d2.click();
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Split TLS record");
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-strategy-warning]")).toHaveCount(0);
+    await expect(root.locator('[data-desync-protocol="tcp"]')).toHaveText("TCP: Split TLS record");
+    await expect(root.locator('[data-desync-protocol="udp"]')).toHaveText("UDP: refused");
+    await expect(root.locator("[data-desync-draft-state]")).toHaveText("Not saved");
+    await expect(
+      page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+    ).toHaveCount(0);
+    daemon.putAnswer = (body, route) => {
+      daemon.tunnels = body.tunnels;
+      daemon.states = [
+        state("d", "tunvless0", {
+          status: "up",
+          desyncKeys: 0,
+          appliedStrategyMode: "manual",
+          appliedStrategy: D2_SPLIT,
+          strategyApplyState: "applied",
+        }),
+      ];
+      return route.fulfill({
+        json: { tunnels: body.tunnels, restarted: ["tunvless0"], updated: [] },
+      });
+    };
+    await tunnels.save.click();
+    await expect(page.locator(".toast", { hasText: "Saved" }).first()).toBeVisible();
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.strategyMode).toBe("manual");
+    expect(put.strategy).toBe(D2_SPLIT);
+    await expect(root.locator("[data-desync-saved]")).toContainText(
+      "Saved strategy: Split TLS record",
+    );
+    await expect(root.locator("[data-desync-applied]")).toContainText(
+      "Applied strategy: Split TLS record",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    await expect(card.locator("[data-desync-memory]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-keys]")).toHaveCount(0);
+    expect(daemon.strategyFetches).toBe(1);
+  });
+
+  test("a statically compatible D2 runtime error is shown from /state why, not as a catalog block", async ({
+    page,
+  }) => {
+    const runtimeWhy = "Split TLS record requires TCP_REPAIR, not available on this kernel";
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: D2_SPLIT })],
+      states: [
+        state("d", "tunvless0", {
+          status: "bad_config",
+          desyncKeys: 0,
+          strategyApplyState: "error",
+          why: runtimeWhy,
+        }),
+      ],
+    });
+    await memory(page, []);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Split TLS record");
+    await expect(root.locator("[data-desync-strategy-error]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-strategy-warning]")).toHaveCount(0);
+    await expect(root.locator("[data-desync-saved]")).toContainText(
+      "Saved strategy: Split TLS record",
+    );
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Not applied");
+    await expect(root.locator("[data-desync-apply-why]")).toHaveText(runtimeWhy);
+    await expect(
+      page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
+    ).toHaveCount(0);
+    await selectButton(tunnels, "d", "Strategy").click();
+    const d2 = option(page, D2_SPLIT);
+    await expect(d2).toBeVisible();
+    await expect(d2).not.toHaveAttribute("data-disabled", "");
+    await expect(d2).not.toContainText("Unavailable:");
+    await expect(d2).not.toContainText(runtimeWhy);
+    await page.keyboard.press("Escape");
+    await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
+  });
+
+  for (const variant of ["incompatible", "unsupported-engine"] as const) {
+    test(`D2 static incompatibility still disables and blocks the option (${variant})`, async ({
+      page,
+    }) => {
+      const strategies = STRATEGIES.map((entry) => {
+        if (entry.id !== D2_SPLIT) return entry;
+        return variant === "incompatible"
+          ? { ...entry, compatible: false, unavailableReason: D2_REASON }
+          : { ...entry, engine: "desync3", compatible: true, unavailableReason: "" };
+      });
+      const expectedReason =
+        variant === "incompatible" ? D2_REASON : "This engine is not available in this version";
       await stubDaemon(page, {
         strategies,
         tunnels: [desyncTunnel("d", "tunvless0", { strategyMode: "manual", strategy: D2_SPLIT })],
@@ -1750,7 +1999,7 @@ test.describe("Desync strategies", () => {
             status: "bad_config",
             desyncKeys: 0,
             strategyApplyState: "error",
-            why: "desync2 engine is not available in this build",
+            why: expectedReason,
           }),
         ],
       });
@@ -1758,10 +2007,6 @@ test.describe("Desync strategies", () => {
       const tunnels = await open(page, "d");
       const card = tunnels.card("d");
       const root = picker(tunnels, "d");
-      const expectedReason =
-        variant === "artificial-compatible"
-          ? "This engine is not available in this version"
-          : "desync2 engine is not available in this build";
       await expect(selectButton(tunnels, "d", "Strategy")).toContainText("Split TLS record");
       await expect(root.locator("[data-desync-strategy-error]")).toHaveText(expectedReason);
       await expect(root.locator("[data-desync-strategy-warning]")).toHaveText(expectedReason);
@@ -1769,9 +2014,7 @@ test.describe("Desync strategies", () => {
         "Saved strategy: Split TLS record",
       );
       await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Not applied");
-      await expect(root.locator("[data-desync-apply-why]")).toHaveText(
-        "desync2 engine is not available in this build",
-      );
+      await expect(root.locator("[data-desync-apply-why]")).toHaveText(expectedReason);
       await expect(
         page.getByRole("button", { name: "Choose a valid strategy for every manual tunnel" }),
       ).toBeVisible();
@@ -1780,6 +2023,7 @@ test.describe("Desync strategies", () => {
       await expect(d2).toBeVisible();
       await expect(d2).toHaveAttribute("data-disabled", "");
       await expect(d2).toContainText("Unavailable:");
+      await expect(d2).toContainText(expectedReason);
       await page.keyboard.press("Escape");
       await expect(card.locator("[data-desync-draft-state]")).toHaveText("Saved");
     });
@@ -2063,6 +2307,182 @@ test.describe("Desync strategies", () => {
     await expect(verdict("old.example")).toHaveText("Golden #4");
     await expect(verdict("d2.example")).not.toHaveText("none");
     await expect(verdict("d2.example")).not.toContainText("Golden");
+  });
+
+  test("D1 and D2 rows for the same name and protocol coexist in the memory table without an id on D2", async ({
+    page,
+  }) => {
+    const rows = [
+      {
+        key: "youtube.com",
+        id: 7,
+        wins: 14,
+        losses: 1,
+        at: AT - 60,
+        proto: "tcp",
+        closed: false,
+        engine: "desync1",
+        strategyId: GOLDEN_7,
+        strategyName: "Golden #7",
+      },
+      {
+        key: "youtube.com",
+        wins: 2,
+        losses: 1,
+        at: AT - 30,
+        proto: "tcp",
+        closed: false,
+        engine: "desync2",
+        strategyId: D2_SPLIT,
+        strategyName: "Split TLS record",
+      },
+      {
+        key: "youtube.com",
+        id: 0,
+        wins: 3,
+        losses: 0,
+        at: AT - 10,
+        proto: "quic",
+        closed: false,
+        engine: "desync1",
+        strategyId: NOOP_TCP,
+        strategyName: "None (TCP)",
+      },
+    ];
+    expect("id" in rows[1]).toBe(false);
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: rows.length,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await memory(page, rows);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await expect(card.locator("[data-desync-row]")).toHaveCount(3);
+    const d1Row = card.locator(
+      '[data-desync-row="youtube.com"][data-desync-proto="tcp"][data-desync-engine="desync1"]',
+    );
+    const d2Row = card.locator(
+      '[data-desync-row="youtube.com"][data-desync-proto="tcp"][data-desync-engine="desync2"]',
+    );
+    await expect(d1Row.locator("[data-desync-verdict]")).toHaveText("Golden #7");
+    await expect(d1Row).toHaveAttribute("data-desync-strategy-id", GOLDEN_7);
+    await expect(d2Row.locator("[data-desync-verdict]")).toHaveText("Split TLS record");
+    await expect(d2Row).toHaveAttribute("data-desync-strategy-id", D2_SPLIT);
+    await expect(d2Row.locator("[data-desync-verdict]")).not.toHaveText("none");
+    await expect(d2Row.locator("[data-desync-verdict]")).not.toContainText("Golden");
+    const quicRow = card.locator('[data-desync-row="youtube.com"][data-desync-proto="quic"]');
+    await expect(quicRow.locator("[data-desync-quic]")).toHaveText("QUIC");
+    await expect(quicRow.locator("[data-desync-verdict]")).toHaveText("none");
+  });
+
+  test("auto memory shows a policy error from /state verbatim without hiding the table", async ({
+    page,
+  }) => {
+    const policyError =
+      "POLICY_IO_FAILED: could not write d.policy: no space left on device (old file is intact)";
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+          policyState: "error",
+          policyError,
+          policyDurableGen: 4,
+        }),
+      ],
+    });
+    await memory(page, ROWS);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    const root = picker(tunnels, "d");
+    await expect(card.locator("[data-desync-memory]")).toBeVisible();
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    const warning = card.locator("[data-desync-policy-error]");
+    await expect(warning).toBeVisible();
+    await expect(warning).toHaveAttribute("role", "alert");
+    await expect(warning).toHaveAttribute("data-desync-policy-state", "error");
+    await expect(warning.locator("[data-desync-policy-error-text]")).toHaveText(policyError);
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveText("Applied");
+    await expect(root.locator("[data-desync-apply-chip]")).toHaveAttribute(
+      "data-desync-apply-state",
+      "applied",
+    );
+    await expect(root.locator("[data-desync-apply-why]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-clear-error]")).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Clear the memory" })).not.toHaveClass(
+      /inactive/,
+    );
+  });
+
+  test("policy error falls back to /desync top-level fields and /state wins once it reports policy", async ({
+    page,
+  }) => {
+    const policyError = "POLICY_IO_FAILED: could not write d.policy: disk full";
+    const daemon = await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+        }),
+      ],
+    });
+    await page.route(/\/tunnels\/[^/]+\/desync$/, (route) =>
+      route.fulfill({
+        json: { keys: ROWS, policyState: "error", policyError, policyDurableGen: 7 },
+      }),
+    );
+    await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await page.clock.runFor(1000);
+    await expect(card.locator("[data-desync-policy-error-text]")).toHaveText(policyError);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+    await expect(card.locator("[data-desync-policy-error]")).toBeVisible();
+
+    daemon.states = [
+      state("d", "tunvless0", {
+        desyncKeys: 2,
+        appliedStrategyMode: "auto",
+        strategyApplyState: "applied",
+        policyState: "active",
+        policyDurableGen: 5,
+      }),
+    ];
+    await page.clock.runFor(2100);
+    await expect(card.locator("[data-desync-policy-error]")).toHaveCount(0);
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
+  });
+
+  test("a bare policy error state without server text shows the existing generic label", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      states: [
+        state("d", "tunvless0", {
+          desyncKeys: 2,
+          appliedStrategyMode: "auto",
+          strategyApplyState: "applied",
+          policyState: "error",
+          policyError: "",
+        }),
+      ],
+    });
+    await memory(page, ROWS);
+    const tunnels = await open(page, "d");
+    const card = tunnels.card("d");
+    await expect(card.locator("[data-desync-policy-error-text]")).toHaveText("Configuration error");
+    await expect(card.locator("[data-desync-row]")).toHaveCount(2);
   });
 
   test("manual strategy strings fit a phone in Russian with QUIC-only UDP wording", async ({

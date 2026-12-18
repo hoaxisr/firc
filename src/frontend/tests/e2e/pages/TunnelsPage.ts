@@ -69,7 +69,8 @@ const d1Entry = (name: string, protocols: string[], tags: string[] = []) => ({
   compatible: true,
   unavailableReason: "",
 });
-const D2_REASON = "desync2 engine is not available in this build";
+/* Static-incompatibility fixture wording; PR-6 catalogs compatible D2 entries by default. */
+export const D2_REASON = "desync2 engine is not available in this build";
 const viewOrder = (entries: Json[]) =>
   [...entries].sort((a, b) => {
     const an = String(a.name).toLowerCase();
@@ -96,8 +97,8 @@ export const D2_STRATEGIES: Json[] = [
     protocols: ["tcp"],
     source: "external-d2",
     valid: true,
-    compatible: false,
-    unavailableReason: D2_REASON,
+    compatible: true,
+    unavailableReason: "",
   },
   {
     id: strategySid("d2", "udp-padding"),
@@ -108,8 +109,8 @@ export const D2_STRATEGIES: Json[] = [
     protocols: ["udp"],
     source: "external-d2",
     valid: true,
-    compatible: false,
-    unavailableReason: D2_REASON,
+    compatible: true,
+    unavailableReason: "",
   },
 ];
 export const STRATEGIES: Json[] = viewOrder([...D1_STRATEGIES, ...D2_STRATEGIES]);

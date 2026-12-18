@@ -1270,5 +1270,6 @@
   "Applied strategy: {name}": "Применённая стратегия: {name}",
   "The saved tunnel is still Auto until you save; its strategy memory is kept": "Сохранённый туннель остаётся в режиме «Авто» до сохранения; его память стратегий сохраняется",
   "The saved tunnel still uses {name} until you save": "Сохранённый туннель использует {name} до сохранения",
-  "Choose a valid strategy for every manual tunnel": "Выберите доступную стратегию для каждого ручного туннеля"
+  "Choose a valid strategy for every manual tunnel": "Выберите доступную стратегию для каждого ручного туннеля",
+  "Durability is not guaranteed: the change may be lost after a restart": "Сохранность не гарантирована: после перезапуска изменение может пропасть"
 }

@@ -3,8 +3,10 @@ import { t } from "../../data/locale.svelte";
 import { settings } from "../settings/settings.svelte";
 
 import type {
+  DesyncClearErrorBody,
   DesyncGroup,
   DesyncKey,
+  PolicyFields,
   StrategiesRes,
   StrategyEntry,
   Tunnel,
@@ -18,8 +20,9 @@ import type {
 } from "../../types";
 import { overlay, toast } from "../../utils/events";
 import { fetcher, HttpError } from "../../utils/fetcher";
+import { normalizeDesyncRows } from "./desync";
 import { inboundRefusal } from "./inbounds";
-import { strategyProblem, type StrategyProblem } from "./strategies";
+import { normalizePolicyFields, strategyProblem, type StrategyProblem } from "./strategies";
 import { deviceProblem, restartingDevices } from "./tunnel-editor";
 import {
   defaultDesyncTunnel,
@@ -38,6 +41,18 @@ import {
 export const STATE_POLL_MS = 2000 as const;
 const STATE_TIMEOUT_MS = 4000 as const;
 
+/* A failed durable clear keeps the rows and shows the server message verbatim. */
+export type DesyncClearError = { message: string; durabilityUnknown: boolean };
+
+function parseClearErrorBody(error: unknown): DesyncClearErrorBody | null {
+  if (!(error instanceof HttpError)) return null;
+  try {
+    const parsed = JSON.parse(error.message);
+    if (parsed && typeof parsed === "object") return parsed as DesyncClearErrorBody;
+  } catch {}
+  return null;
+}
+
 export class TunnelsStore {
   data = $state<ClientTunnel[]>([]);
   #baseline = $state("[]");
@@ -53,6 +68,10 @@ export class TunnelsStore {
   desyncRows = $state<Record<string, DesyncKey[]>>({});
   desyncGroups = $state<Record<string, DesyncGroup[]>>({});
   desyncStale = $state<Record<string, boolean>>({});
+  desyncClearing = $state<Record<string, boolean>>({});
+  desyncClearError = $state<Record<string, DesyncClearError>>({});
+  /* Optional /desync top-level policy status; /state remains the primary source. */
+  desyncPolicy = $state<Record<string, PolicyFields>>({});
   strategies = $state<StrategyEntry[]>([]);
   strategiesLoaded = $state(false);
   strategiesError = $state(false);
@@ -251,23 +270,28 @@ export class TunnelsStore {
   }
 
   async loadDesync(id: string): Promise<void> {
-    if (this.#desyncBusy.has(id)) return;
+    if (this.desyncClearing[id] || this.#desyncBusy.has(id)) return;
     const token = Symbol(id);
     this.#desyncBusy.set(id, token);
     try {
-      const answer = await fetcher.get<{
-        keys?: DesyncKey[];
-        groups?: DesyncGroup[];
-        strategyMode?: "auto" | "manual";
-        strategy?: string;
-        strategyInfo?: StrategyEntry;
-      }>(`/tunnels/${encodeURIComponent(id)}/desync`, {
+      const answer = await fetcher.get<
+        PolicyFields & {
+          keys?: DesyncKey[];
+          groups?: DesyncGroup[];
+          strategyMode?: "auto" | "manual";
+          strategy?: string;
+          strategyInfo?: StrategyEntry;
+        }
+      >(`/tunnels/${encodeURIComponent(id)}/desync`, {
         quiet: true,
         signal: AbortSignal.timeout(STATE_TIMEOUT_MS),
       });
       if (this.#desyncBusy.get(id) !== token) return;
-      this.desyncRows[id] = answer?.keys ?? [];
+      this.desyncRows[id] = normalizeDesyncRows(answer?.keys ?? []);
       this.desyncGroups[id] = answer?.groups ?? [];
+      const policy = normalizePolicyFields(answer);
+      if (Object.keys(policy).length > 0) this.desyncPolicy[id] = policy;
+      else delete this.desyncPolicy[id];
       this.desyncStale[id] = false;
     } catch (error) {
       if (this.#desyncBusy.get(id) !== token) return;
@@ -291,28 +315,51 @@ export class TunnelsStore {
   }
 
   async clearDesync(id: string): Promise<boolean> {
+    if (this.desyncClearing[id]) return false;
+    this.desyncClearing[id] = true;
+    delete this.desyncClearError[id];
+    /* Drop an in-flight memory poll so stale rows cannot replace the table before the answer. */
+    this.stopDesync(id);
     try {
+      /* No success/table-clear before the server confirms the durable clear (204). */
       await fetcher.post(`/tunnels/${encodeURIComponent(id)}/desync/clear`, {}, { quiet: true });
     } catch (error) {
-      if (error instanceof HttpError && error.status === 503) {
-        const busy = error.message.includes("starting or stopping");
-        toast.warning(
-          t(
-            busy
-              ? "The tunnel is starting or stopping, try again"
-              : "Tunnels are not running, try again later",
-          ),
-        );
-      } else if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
-        toast.warning(t("This tunnel is no longer a desync tunnel"));
-      } else {
-        toast.error(t("Request failed"));
-      }
+      this.#reportClearFailure(id, error);
       return false;
+    } finally {
+      delete this.desyncClearing[id];
     }
     this.desyncRows[id] = [];
     this.desyncGroups[id] = (this.desyncGroups[id] ?? []).map((group) => ({ ...group, keys: [] }));
     return true;
+  }
+
+  #reportClearFailure(id: string, error: unknown): void {
+    const status = error instanceof HttpError ? error.status : 0;
+    if (error instanceof HttpError && (status === 404 || status === 409)) {
+      toast.warning(t("This tunnel is no longer a desync tunnel"));
+      return;
+    }
+    const body = parseClearErrorBody(error);
+    if (body && typeof body.durabilityUnknown === "boolean") {
+      const message =
+        typeof body.error === "string" && body.error !== "" ? body.error : t("Request failed");
+      this.desyncClearError[id] = { message, durabilityUnknown: body.durabilityUnknown };
+      toast.error(message);
+      return;
+    }
+    if (error instanceof HttpError && status === 503) {
+      const busy = error.message.includes("starting or stopping");
+      toast.warning(
+        t(
+          busy
+            ? "The tunnel is starting or stopping, try again"
+            : "Tunnels are not running, try again later",
+        ),
+      );
+    } else {
+      toast.error(t("Request failed"));
+    }
   }
 
   removeTunnel(id: string) {

@@ -230,6 +230,14 @@ export type StrategySource = "builtin-d1" | "external-d2";
 export type StrategyProtocol = "tcp" | "quic" | "udp";
 export type StrategyMode = "auto" | "manual";
 export type StrategyApplyState = "applied" | "pending" | "not_applied" | "error" | "off";
+/* Optional policy/saver status reported by the server; never parsed from .policy in the browser. */
+export type PolicyState = "active" | "error" | "manual";
+
+export type PolicyFields = {
+  policyState?: PolicyState;
+  policyError?: string;
+  policyDurableGen?: number;
+};
 
 export type StrategyEntry = {
   id: string;
@@ -435,7 +443,19 @@ export type TunnelState = {
   appliedStrategy?: string;
   strategyApplyState?: StrategyApplyState;
   why?: string;
+  /* Approved optional policy status fields (PR-6); absent on older servers. */
+  policyState?: PolicyState;
+  policyError?: string;
+  policyDurableGen?: number;
   router?: TunnelRouter;
+};
+
+/* Clear error shape: existing {error, field, tunnel} plus the durable-clear flag. */
+export type DesyncClearErrorBody = {
+  error?: string;
+  field?: string | null;
+  tunnel?: string | null;
+  durabilityUnknown?: boolean;
 };
 
 export type TunnelPreviewRow = {
