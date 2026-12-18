@@ -9,6 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if defined(SYS_memfd_create)
+extern long syscall(long number, ...);
+#endif
+#endif
 #include <unistd.h>
 
 #include "tmpdirs.h"
@@ -31,6 +37,29 @@
 #ifndef F_GET_SEALS
 #define F_GET_SEALS 1034
 #endif
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002u
+#endif
+
+/* Runtime probe matching the production sys_memfd_create/sealing path:
+ * qemu-user targets or old sysroot headers may lack memfd/seals, in which
+ * case the exported FD must use the unlinked read-only fallback. */
+static bool runtime_sealed_memfd_expected(void) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+    long fd = syscall(SYS_memfd_create, "firc-tunsnap-test-probe",
+                      (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (fd < 0) { return false; }
+    int rc = fcntl((int)fd, F_ADD_SEALS, (int)0x0f);
+    (void)close((int)fd);
+    return rc == 0;
+#else
+    return false;
+#endif
+}
 
 static void fill_pattern(uint8_t *buf, size_t len, unsigned seed) {
     uint32_t x = seed * 2654435761u + 17u;
@@ -304,11 +333,18 @@ static enum greatest_test_res check_export_real_memfd(uint8_t *data, uint8_t *re
     ASSERT(ftruncate(r1.fd, 0) == -1);
     ASSERT(dir_is_empty(dir));
 #if defined(__linux__)
-    /* On Linux the primary transport is a real sealed memfd; the fallback
-     * path is exercised through injected memfd failure below. */
-    ASSERT(r1.memfd);
-    ASSERT(!r1.fallback_used);
-    ASSERT_EQ(0, r1.memfd_errno);
+    /* Where the runtime supports a sealed memfd the primary transport must be
+     * used; otherwise (qemu-user/old headers) the read-only fallback is the
+     * defined production behavior. */
+    if (runtime_sealed_memfd_expected()) {
+        ASSERT(r1.memfd);
+        ASSERT(!r1.fallback_used);
+        ASSERT_EQ(0, r1.memfd_errno);
+    } else {
+        ASSERT(!r1.memfd);
+        ASSERT(r1.fallback_used);
+        ASSERT(r1.memfd_errno != 0);
+    }
 #endif
     if (r1.memfd) {
         ASSERT(!r1.fallback_used);
