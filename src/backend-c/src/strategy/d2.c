@@ -152,7 +152,8 @@ static firc_err_t decode_asset_value(const char *value, const char *path, uint8_
         }
         uint8_t *buf = malloc(n);
         if (buf == NULL) {
-            firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, path, "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
             return FIRC_ERR_NOMEM;
         }
         for (size_t i = 0; i < n; i++) {
@@ -204,7 +205,8 @@ static firc_err_t decode_asset_value(const char *value, const char *path, uint8_
         }
         uint8_t *buf = malloc(est);
         if (buf == NULL) {
-            firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, path, "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
             return FIRC_ERR_NOMEM;
         }
         size_t decoded = 0;
@@ -217,7 +219,8 @@ static firc_err_t decode_asset_value(const char *value, const char *path, uint8_
         char *canon = malloc(elen + 1u);
         if (canon == NULL) {
             free(buf);
-            firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, path, "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
             return FIRC_ERR_NOMEM;
         }
         firc_base64_encode(buf, decoded, canon);
@@ -277,7 +280,8 @@ static firc_err_t parse_assets(const cJSON *obj, d2_asset_in_t **out_assets, siz
         d2_asset_in_t *grown = realloc(*out_assets, (capacity + 1u) * sizeof(*grown));
         if (grown == NULL) {
             free(data);
-            firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, path, "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
             r = FIRC_ERR_NOMEM;
             goto fail;
         }
@@ -308,7 +312,8 @@ static const d2_asset_in_t *find_asset(const d2_asset_in_t *assets, size_t n, co
 
 static firc_err_t builder_error(firc_strategy_error_t *err, const char *path, firc_err_t r) {
     if (r == FIRC_ERR_NOMEM) {
-        firc_js_error(err, path, "%s", firc_err_str(FIRC_ERR_NOMEM));
+        firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, path, "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
     } else if (r == FIRC_ERR_LIMIT) {
         firc_js_error(err, path, "strategy resident resource limit exceeded");
     } else if (r != FIRC_OK) {
@@ -832,7 +837,9 @@ static firc_err_t parse_profile(const cJSON *obj, unsigned pi, firc_d2_ir_build_
         if (r != FIRC_OK) { return builder_error(err, spath, r); }
         si++;
     }
-    return firc_d2_ir_build_add_profile(ir, &prof);
+    r = firc_d2_ir_build_add_profile(ir, &prof);
+    if (r != FIRC_OK) { return builder_error(err, path, r); }
+    return FIRC_OK;
 }
 
 static firc_err_t parse_definition(const cJSON *obj, firc_d2_ir_build_t *ir,
@@ -908,7 +915,8 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
         if (asz > 0) {
             tags = calloc((size_t)asz, sizeof(char *));
             if (tags == NULL) {
-                firc_js_error(err, "metadata.tags", "%s", firc_err_str(FIRC_ERR_NOMEM));
+                firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "metadata.tags", "%s",
+                                   firc_err_str(FIRC_ERR_NOMEM));
                 return FIRC_ERR_NOMEM;
             }
         }
@@ -937,7 +945,8 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
             }
             tags[n_tags] = firc_strategy_dup_text(tag);
             if (tags[n_tags] == NULL) {
-                firc_js_error(err, ipath, "%s", firc_err_str(FIRC_ERR_NOMEM));
+                firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, ipath, "%s",
+                                   firc_err_str(FIRC_ERR_NOMEM));
                 free_tags(tags, n_tags);
                 return FIRC_ERR_NOMEM;
             }
@@ -953,7 +962,8 @@ static firc_err_t parse_metadata(const cJSON *obj, char **name_out, char **desc_
         free_tags(tags, n_tags);
         *name_out = NULL;
         *desc_out = NULL;
-        firc_js_error(err, "metadata", "%s", firc_err_str(FIRC_ERR_NOMEM));
+        firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "metadata", "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
         return FIRC_ERR_NOMEM;
     }
     if (!firc_strategy_metadata_valid(*name_out, *desc_out, (char *const *)tags, n_tags)) {
@@ -984,7 +994,7 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
                                     firc_strategy_error_t *err) {
     firc_strategy_error_clear(err);
     if (out == NULL) {
-        firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_DOC_LIMIT, "document",
+        firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_OTHER, "document",
                                 "compile output is null");
         return FIRC_ERR_INVAL;
     }
@@ -1057,7 +1067,8 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     firc_d2_ir_build_free(&build);
     if (r != FIRC_OK) {
         if (r == FIRC_ERR_NOMEM) {
-            firc_js_error(err, "strategy", "%s", firc_err_str(FIRC_ERR_NOMEM));
+            firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "strategy", "%s",
+                               firc_err_str(FIRC_ERR_NOMEM));
         } else {
             firc_js_error(err, "strategy", "strategy resident allocation exceeds %zu bytes",
                           FIRC_D2_STRATEGY_RESIDENT_MAX_BYTES);
@@ -1071,8 +1082,12 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     r = firc_d2_ir_canonicalize(ir, digest, NULL, &canonical_len);
     if (r != FIRC_OK) {
         if (err != NULL && err->field[0] == '\0') {
-            firc_js_error(err, "definition", "%s",
-                          r == FIRC_ERR_NOMEM ? "out of memory" : "invalid strategy definition");
+            firc_js_error_kind(err,
+                               r == FIRC_ERR_NOMEM ? FIRC_STRATEGY_ERROR_OTHER
+                                                   : FIRC_STRATEGY_ERROR_DOC_LIMIT,
+                               "definition", "%s",
+                               r == FIRC_ERR_NOMEM ? "out of memory"
+                                                   : "invalid strategy definition");
         }
         goto fail;
     }
@@ -1101,13 +1116,18 @@ firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strate
     if (r != FIRC_OK || canonical == NULL) {
         free(canonical);
         canonical = NULL;
-        firc_js_error(err, "definition", "%s",
-                      r == FIRC_ERR_NOMEM ? "out of memory" : "invalid strategy definition");
+        firc_js_error_kind(err,
+                           r == FIRC_ERR_NOMEM ? FIRC_STRATEGY_ERROR_OTHER
+                                               : FIRC_STRATEGY_ERROR_DOC_LIMIT,
+                           "definition", "%s",
+                           r == FIRC_ERR_NOMEM ? "out of memory"
+                                               : "invalid strategy definition");
         goto fail;
     }
     strategy = calloc(1, sizeof *strategy);
     if (strategy == NULL) {
-        firc_js_error(err, "document", "%s", firc_err_str(FIRC_ERR_NOMEM));
+        firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "document", "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
         r = FIRC_ERR_NOMEM;
         goto fail;
     }

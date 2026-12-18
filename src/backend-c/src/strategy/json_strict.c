@@ -209,10 +209,19 @@ static firc_err_t prescan(const char *s, size_t len, firc_strategy_error_t *err)
 firc_err_t firc_js_parse(const char *body, size_t len, firc_js_doc_t *doc,
                          firc_strategy_error_t *err) {
     firc_strategy_error_clear(err);
-    if (doc == NULL) { return FIRC_ERR_INVAL; }
+    if (doc == NULL) {
+        firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_OTHER, "document",
+                                "JSON parse output is null");
+        return FIRC_ERR_INVAL;
+    }
     doc->root = NULL;
     doc->copy = NULL;
-    if (body == NULL || len == 0) {
+    if (body == NULL) {
+        firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_OTHER, "document",
+                                "document body is null");
+        return FIRC_ERR_INVAL;
+    }
+    if (len == 0) {
         firc_js_error(err, "document", "empty JSON document");
         return FIRC_ERR_INVAL;
     }
@@ -227,7 +236,8 @@ firc_err_t firc_js_parse(const char *body, size_t len, firc_js_doc_t *doc,
     }
     char *copy = malloc(len + 1);
     if (copy == NULL) {
-        firc_js_error(err, "document", "%s", firc_err_str(FIRC_ERR_NOMEM));
+        firc_js_error_kind(err, FIRC_STRATEGY_ERROR_OTHER, "document", "%s",
+                           firc_err_str(FIRC_ERR_NOMEM));
         return FIRC_ERR_NOMEM;
     }
     memcpy(copy, body, len);

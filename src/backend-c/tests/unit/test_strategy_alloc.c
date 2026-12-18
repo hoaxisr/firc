@@ -354,6 +354,7 @@ TEST compile_fault_injection_is_atomic_and_leak_free(void) {
         }
         ASSERT(s == NULL);
         ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
+        if (r == FIRC_ERR_NOMEM) { ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind); }
         ASSERT(seen > at);
         ASSERT_EQ(base_bytes, live_bytes());
         ASSERT_EQ(base_count, live_count());
@@ -593,6 +594,7 @@ TEST catalog_add_d2_json_fault_injection_rolls_back(void) {
             break;
         }
         ASSERT(r == FIRC_ERR_NOMEM || r == FIRC_ERR_INVAL);
+        if (r == FIRC_ERR_NOMEM) { ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, ferr.kind); }
         ASSERT(seen > at);
         ASSERT_EQ(1u, firc_strategy_catalog_count(cat));
         ASSERT_EQ(base_resident, firc_strategy_catalog_resident_bytes(cat));
@@ -1136,6 +1138,140 @@ TEST batch_load_fault_injection_is_atomic_and_leak_free(void) {
     PASS();
 }
 
+TEST error_kind_contract_api_arguments_and_nomem(void) {
+    size_t outer_bytes = live_bytes();
+    size_t outer_count = live_count();
+    firc_strategy_error_t err;
+    char *doc = complex_doc("kindcheck", 301);
+    char *doc_b = minimal_doc("batchkind", 303);
+    ASSERT(doc != NULL && doc_b != NULL);
+    const char *bad_doc = "{\"format\":\"wrong\"}";
+
+    /* Invalid API arguments are OTHER/INVAL, not DOC_LIMIT. */
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              firc_d2_strategy_compile(doc, strlen(doc), NULL, &err));
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT(err.field[0] != '\0' && err.why[0] != '\0');
+    firc_d2_strategy_t *s = (firc_d2_strategy_t *)(uintptr_t)1;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_strategy_compile(NULL, 0, &s, &err));
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT(err.why[0] != '\0');
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_strategy_compile(NULL, 7, &s, &err));
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+
+    /* Genuine document/schema errors remain DOC_LIMIT. */
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_d2_strategy_compile("", 0, &s, &err));
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              firc_d2_strategy_compile(bad_doc, strlen(bad_doc), &s, &err));
+    ASSERT(s == NULL);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    ASSERT(err.why[0] != '\0');
+
+    /* Injected NOMEM while copying the JSON document is NOMEM/OTHER. */
+    size_t base_bytes = live_bytes();
+    size_t base_count = live_count();
+    arm_from(0);
+    s = (firc_d2_strategy_t *)(uintptr_t)1;
+    firc_err_t r = firc_d2_strategy_compile(doc, strlen(doc), &s, &err);
+    long seen = alloc_seen();
+    disarm();
+    ASSERT_EQ(FIRC_ERR_NOMEM, r);
+    ASSERT(s == NULL);
+    ASSERT(seen > 0);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT(err.why[0] != '\0');
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* add_d2_json propagates compile NOMEM as OTHER and stays atomic. */
+    firc_strategy_catalog_t *cat = firc_strategy_catalog_new();
+    ASSERT(cat != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(cat, &err));
+    size_t cat_resident = firc_strategy_catalog_resident_bytes(cat);
+    size_t cat_d2_resident = firc_strategy_catalog_d2_resident_bytes(cat);
+    base_bytes = live_bytes();
+    base_count = live_count();
+    arm_from(0);
+    r = firc_strategy_catalog_add_d2_json(cat, doc, strlen(doc), "nomem", &err);
+    seen = alloc_seen();
+    disarm();
+    ASSERT_EQ(FIRC_ERR_NOMEM, r);
+    ASSERT(seen > 0);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT(err.why[0] != '\0');
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+    ASSERT_EQ(cat_resident, firc_strategy_catalog_resident_bytes(cat));
+    ASSERT_EQ(cat_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+    ASSERT_EQ(FIRC_ERR_INVAL,
+              firc_strategy_catalog_add_d2_json(cat, NULL, 0, "nullbody", &err));
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+    ASSERT_EQ(base_bytes, live_bytes());
+
+    /* Batch per-source NOMEM: source result kind and overall kind are OTHER. */
+    firc_strategy_d2_source_t sources[2] = {
+        {doc, strlen(doc), "a"},
+        {doc_b, strlen(doc_b), "b"},
+    };
+    firc_strategy_source_result_t results[2];
+    arm_from(0);
+    r = firc_strategy_catalog_load_d2_batch(cat, sources, 2, results, &err);
+    seen = alloc_seen();
+    disarm();
+    ASSERT_EQ(FIRC_ERR_NOMEM, r);
+    ASSERT(seen > 0);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, err.kind);
+    ASSERT(err.why[0] != '\0');
+    ASSERT_EQ(FIRC_ERR_NOMEM, results[0].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, results[0].kind);
+    ASSERT_EQ(FIRC_ERR_NOMEM, results[1].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_OTHER, results[1].kind);
+    ASSERT(!results[0].valid && !results[0].staged);
+    ASSERT(!results[1].valid && !results[1].staged);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+    ASSERT_EQ(cat_resident, firc_strategy_catalog_resident_bytes(cat));
+    ASSERT_EQ(cat_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    /* Normal DOC_LIMIT batch document error stays DOC_LIMIT (no over-broad change). */
+    firc_strategy_d2_source_t mixed[2] = {
+        {bad_doc, strlen(bad_doc), "bad"},
+        {doc_b, strlen(doc_b), "good"},
+    };
+    r = firc_strategy_catalog_load_d2_batch(cat, mixed, 2, results, &err);
+    ASSERT_EQ(FIRC_ERR_INVAL, r);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, err.kind);
+    ASSERT(err.why[0] != '\0');
+    ASSERT_EQ(FIRC_ERR_INVAL, results[0].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_DOC_LIMIT, results[0].kind);
+    ASSERT(!results[0].valid && !results[0].staged && results[0].why[0] != '\0');
+    ASSERT(results[1].valid && !results[1].staged);
+    ASSERT_EQ(FIRC_OK, results[1].error);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_NONE, results[1].kind);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(cat));
+    ASSERT_EQ(cat_resident, firc_strategy_catalog_resident_bytes(cat));
+    ASSERT_EQ(cat_d2_resident, firc_strategy_catalog_d2_resident_bytes(cat));
+    ASSERT_EQ(base_bytes, live_bytes());
+    ASSERT_EQ(base_count, live_count());
+
+    firc_strategy_catalog_free(cat);
+    free(doc);
+    free(doc_b);
+    ASSERT_EQ(outer_bytes, live_bytes());
+    ASSERT_EQ(outer_count, live_count());
+    PASS();
+}
+
 TEST accounting_is_conservative_upper_bound_of_tracked_allocations(void) {
     size_t outer_bytes = live_bytes();
     size_t outer_count = live_count();
@@ -1410,6 +1546,7 @@ int main(int argc, char **argv) {
     RUN_TEST(boundary_maxdoc_resident_limits_and_over_limit_atomicity);
     RUN_TEST(metadata_is_fully_validated_before_every_use);
     RUN_TEST(batch_load_fault_injection_is_atomic_and_leak_free);
+    RUN_TEST(error_kind_contract_api_arguments_and_nomem);
     RUN_TEST(accounting_is_conservative_upper_bound_of_tracked_allocations);
     RUN_TEST(decode_peak_and_zero_workspace_bounds);
     GREATEST_MAIN_END();

@@ -125,8 +125,13 @@ typedef struct firc_d2_strategy {
  * builder growth is rejected against the per-strategy resident budget before
  * allocation.  The unified accounted per-strategy bytes are checked before
  * allocating the canonical bytes and strategy object.
- * FIRC_ERR_INVAL/FIRC_ERR_LIMIT/FIRC_ERR_NOMEM on failure with err filled;
- * document failures carry kind FIRC_STRATEGY_ERROR_DOC_LIMIT and stay atomic.
+ * FIRC_ERR_INVAL/FIRC_ERR_LIMIT/FIRC_ERR_NOMEM on failure with err filled.
+ * Document schema/parse/structural/per-document limit failures carry kind
+ * FIRC_STRATEGY_ERROR_DOC_LIMIT; allocation failures (NOMEM) carry
+ * FIRC_STRATEGY_ERROR_OTHER; invalid API arguments (out == NULL, or
+ * body == NULL with any len) return FIRC_ERR_INVAL with kind OTHER.  A
+ * non-NULL zero-length body is an empty JSON document (DOC_LIMIT/INVAL).
+ * Failures stay atomic (no partial outputs/leaks).
  * On success *out is malloc'd and must be released with firc_d2_strategy_free.
  */
 firc_err_t firc_d2_strategy_compile(const char *body, size_t len, firc_d2_strategy_t **out,

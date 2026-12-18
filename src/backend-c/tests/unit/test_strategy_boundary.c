@@ -474,6 +474,7 @@ TEST exact_512k_d2_set_boundary_and_plus_one(void) {
     ASSERT_EQ(FIRC_STRATEGY_ERROR_SET_LIMIT, err.kind);
     char why1[FIRC_STRATEGY_ERR_WHY_MAX];
     memcpy(why1, err.why, sizeof why1);
+    ASSERT(has_text(why1, "32") || has_text(why1, "documents"));
     firc_err_t br2 = firc_strategy_catalog_load_d2_batch(base, s2, 32, r2, &err);
     ASSERT_EQ(FIRC_ERR_LIMIT, br2);
     ASSERT_EQ(FIRC_STRATEGY_ERROR_SET_LIMIT, err.kind);
@@ -490,6 +491,33 @@ TEST exact_512k_d2_set_boundary_and_plus_one(void) {
     (void)over_count;
     (void)over_resident;
     firc_strategy_catalog_free(base);
+
+    /* Fresh catalog (no pre-existing D2 docs) with 32 over-set documents:
+     * this exercises the 512 KiB resident-set branch itself, independently of
+     * the 32-document count branch above, in forward and reverse order. */
+    firc_strategy_catalog_t *fresh = firc_strategy_catalog_new();
+    ASSERT(fresh != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strategy_catalog_add_builtin_d1(fresh, &err));
+    size_t fresh_resident = firc_strategy_catalog_resident_bytes(fresh);
+    firc_err_t fr1 = firc_strategy_catalog_load_d2_batch(fresh, s1, 32, r1, &err);
+    ASSERT_EQ(FIRC_ERR_LIMIT, fr1);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_SET_LIMIT, err.kind);
+    char fresh_why[FIRC_STRATEGY_ERR_WHY_MAX];
+    memcpy(fresh_why, err.why, sizeof fresh_why);
+    ASSERT(has_text(fresh_why, "524288") || has_text(fresh_why, "resident set"));
+    ASSERT(!has_text(fresh_why, "documents"));
+    firc_err_t fr2 = firc_strategy_catalog_load_d2_batch(fresh, s2, 32, r2, &err);
+    ASSERT_EQ(FIRC_ERR_LIMIT, fr2);
+    ASSERT_EQ(FIRC_STRATEGY_ERROR_SET_LIMIT, err.kind);
+    ASSERT_STR_EQ(fresh_why, err.why);
+    ASSERT_EQ(71u, firc_strategy_catalog_count(fresh));
+    ASSERT_EQ(fresh_resident, firc_strategy_catalog_resident_bytes(fresh));
+    ASSERT_EQ(0u, firc_strategy_catalog_d2_resident_bytes(fresh));
+    for (int i = 0; i < 32; i++) {
+        ASSERT(r1[i].valid && !r1[i].staged);
+        ASSERT(r2[i].valid && !r2[i].staged);
+    }
+    firc_strategy_catalog_free(fresh);
 
     /* A structurally valid snapshot with the same over-limit set (assembled
      * from individually valid single-doc snapshots) is rejected by estimate
@@ -877,6 +905,39 @@ TEST structured_error_kinds_and_batch_order_independence(void) {
         ASSERT_EQ(FIRC_STRATEGY_ERROR_DUPLICATE, one_res[0].kind);
         ASSERT(has_text(err.why, "collision"));
         ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+        stored->canonical[0] = saved;
+    }
+    /* Mixed duplicate + collision batch: overall collision diagnostic must
+       name the colliding ID even when a duplicate group sorts earlier. */
+    {
+        const firc_strategy_entry_t *de = NULL;
+        for (size_t i = 0; i < firc_strategy_catalog_count(cat); i++) {
+            const firc_strategy_entry_t *e = firc_strategy_catalog_at(cat, i);
+            if (e->source == FIRC_SOURCE_EXTERNAL_D2) { de = e; break; }
+        }
+        ASSERT(de != NULL);
+        firc_d2_strategy_t *stored = (firc_d2_strategy_t *)(uintptr_t)de->handle;
+        uint8_t saved = stored->canonical[0];
+        stored->canonical[0] ^= 0x01u;
+        firc_strategy_d2_source_t mix[3] = {
+            {DOC_A, sizeof(DOC_A) - 1u, "collide"},
+            {DOC_B, sizeof(DOC_B) - 1u, "dup1"},
+            {DOC_B, sizeof(DOC_B) - 1u, "dup2"},
+        };
+        firc_strategy_source_result_t mix_res[3];
+        ASSERT_EQ(FIRC_ERR_PROTO,
+                  firc_strategy_catalog_load_d2_batch(cat, mix, 3, mix_res, &err));
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_DUPLICATE, err.kind);
+        ASSERT(has_text(err.why, "collision"));
+        ASSERT(strstr(err.why, stored->id) != NULL);
+        ASSERT_EQ(FIRC_ERR_PROTO, mix_res[0].error);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_DUPLICATE, mix_res[0].kind);
+        ASSERT_EQ(FIRC_ERR_EXIST, mix_res[1].error);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_DUPLICATE, mix_res[1].kind);
+        ASSERT_EQ(FIRC_ERR_EXIST, mix_res[2].error);
+        ASSERT_EQ(FIRC_STRATEGY_ERROR_DUPLICATE, mix_res[2].kind);
+        ASSERT_EQ(72u, firc_strategy_catalog_count(cat));
+        ASSERT_EQ(d2res, firc_strategy_catalog_d2_resident_bytes(cat));
         stored->canonical[0] = saved;
     }
 

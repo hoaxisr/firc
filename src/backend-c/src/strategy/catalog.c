@@ -660,6 +660,13 @@ static int doc_error_rank(firc_err_t err) {
     }
 }
 
+static firc_strategy_error_kind_t source_result_kind(firc_err_t code,
+                                                      firc_strategy_error_kind_t kind) {
+    if (code == FIRC_ERR_NOMEM) { return FIRC_STRATEGY_ERROR_OTHER; }
+    if (kind != FIRC_STRATEGY_ERROR_NONE) { return kind; }
+    return FIRC_STRATEGY_ERROR_DOC_LIMIT;
+}
+
 firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
                                                const firc_strategy_d2_source_t *sources,
                                                size_t source_count,
@@ -682,6 +689,7 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
     bool overflow_valid = false;
     int best_rank = -1;
     firc_err_t best_code = FIRC_OK;
+    firc_strategy_error_kind_t best_kind = FIRC_STRATEGY_ERROR_NONE;
     char best_field[FIRC_STRATEGY_ERR_FIELD_MAX] = "";
     char best_why[FIRC_STRATEGY_ERR_WHY_MAX] = "";
     for (size_t i = 0; i < source_count; i++) {
@@ -703,11 +711,7 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
             }
         }
         if (r != FIRC_OK || s == NULL) {
-            firc_strategy_error_kind_t rkind = cerr.kind != FIRC_STRATEGY_ERROR_NONE
-                                                   ? cerr.kind
-                                                   : (r == FIRC_ERR_NOMEM
-                                                          ? FIRC_STRATEGY_ERROR_OTHER
-                                                          : FIRC_STRATEGY_ERROR_DOC_LIMIT);
+            firc_strategy_error_kind_t rkind = source_result_kind(r, cerr.kind);
             if (results != NULL) {
                 results[i].error = r;
                 results[i].kind = rkind;
@@ -717,15 +721,14 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
                 copy_diag(results[i].why, sizeof results[i].why, cerr.why);
             }
             int rank = doc_error_rank(r);
-            if (rank > best_rank) {
+            if (rank > best_rank ||
+                (rank == best_rank && rank >= 0 &&
+                 (strcmp(cerr.field, best_field) < 0 ||
+                  (strcmp(cerr.field, best_field) == 0 &&
+                   strcmp(cerr.why, best_why) < 0)))) {
                 best_rank = rank;
                 best_code = r;
-                copy_diag(best_field, sizeof best_field, cerr.field);
-                copy_diag(best_why, sizeof best_why, cerr.why);
-            } else if (rank == best_rank && rank >= 0 &&
-                       (strcmp(cerr.field, best_field) < 0 ||
-                        (strcmp(cerr.field, best_field) == 0 &&
-                         strcmp(cerr.why, best_why) < 0))) {
+                best_kind = rkind;
                 copy_diag(best_field, sizeof best_field, cerr.field);
                 copy_diag(best_why, sizeof best_why, cerr.why);
             }
@@ -751,6 +754,7 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
     bool any_dup = false;
     bool any_collision = false;
     char first_dup_id[FIRC_STRATEGY_ID_BUF] = "";
+    char first_collision_id[FIRC_STRATEGY_ID_BUF] = "";
     size_t unique_count = 0;
     size_t meta_sum = 0;
     size_t payload_sum = 0;
@@ -793,8 +797,12 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
         }
         if (dup_code != FIRC_OK) {
             any_dup = true;
-            if (group_collision) { any_collision = true; }
-            if (first_dup_id[0] == '\0') {
+            if (group_collision) {
+                any_collision = true;
+                if (first_collision_id[0] == '\0') {
+                    memcpy(first_collision_id, staged[i].s->id, sizeof first_collision_id);
+                }
+            } else if (first_dup_id[0] == '\0') {
                 memcpy(first_dup_id, staged[i].s->id, sizeof first_dup_id);
             }
             for (size_t k = i; k < j; k++) {
@@ -858,7 +866,7 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
         char why[FIRC_STRATEGY_ERR_WHY_MAX];
         if (any_collision) {
             snprintf(why, sizeof why, "strategy id collision %s: canonical content differs",
-                     first_dup_id);
+                     first_collision_id);
             firc_strategy_error_set(err, FIRC_STRATEGY_ERROR_DUPLICATE, "id", why);
             return FIRC_ERR_PROTO;
         }
@@ -869,8 +877,9 @@ firc_err_t firc_strategy_catalog_load_d2_batch(firc_strategy_catalog_t *catalog,
     if (best_rank >= 0) {
         for (size_t i = 0; i < staged_n; i++) { firc_d2_strategy_free(staged[i].s); }
         firc_strategy_error_set(err,
-                                best_code == FIRC_ERR_NOMEM ? FIRC_STRATEGY_ERROR_OTHER
-                                                            : FIRC_STRATEGY_ERROR_DOC_LIMIT,
+                                best_kind != FIRC_STRATEGY_ERROR_NONE
+                                    ? best_kind
+                                    : source_result_kind(best_code, FIRC_STRATEGY_ERROR_NONE),
                                 best_field, best_why);
         return best_code;
     }
