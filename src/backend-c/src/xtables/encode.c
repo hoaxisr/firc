@@ -53,7 +53,7 @@ _Static_assert(sizeof(xt_connmark_tginfo1_t) <= MAX_PAYLOAD, "CONNMARK fits an e
 _Static_assert(sizeof(xt_nflog_info_t) <= MAX_PAYLOAD, "NFLOG fits an ext_t");
 _Static_assert(sizeof(xt_addrtype_info_v1_t) <= MAX_PAYLOAD, "addrtype fits an ext_t");
 _Static_assert(sizeof(xt_nat_ipv4_compat_t) <= MAX_PAYLOAD, "REDIRECT fits an ext_t");
-_Static_assert(sizeof(xt_set_info_t) <= MAX_PAYLOAD, "set fits an ext_t");
+_Static_assert(sizeof(xt_set_info_match_v3_t) <= MAX_PAYLOAD, "set fits an ext_t");
 _Static_assert(sizeof(xt_tcpmss_info_t) <= MAX_PAYLOAD, "TCPMSS fits an ext_t");
 #define NOT_MINE (-1)
 #define BAD (-2)
@@ -312,7 +312,7 @@ static bool open_match(want_t *w, const char *name) {
     if (strcmp(name, "addrtype") == 0) {
         return !w->v6 && open_ext(w, FIRC_XT_EXT_ADDRTYPE, "addrtype", 1, sizeof(xt_addrtype_info_v1_t)) != NULL;
     }
-    if (strcmp(name, "set") == 0) { return open_ext(w, FIRC_XT_EXT_SET, "set", 1, sizeof(xt_set_info_t)) != NULL; }
+    if (strcmp(name, "set") == 0) { return open_ext(w, FIRC_XT_EXT_SET, "set", 3, sizeof(xt_set_info_match_v3_t)) != NULL; }
     if (strcmp(name, "length") == 0) { return open_ext(w, FIRC_XT_EXT_LENGTH, "length", 0, sizeof(xt_length_info_t)) != NULL; }
     if (strcmp(name, "connbytes") == 0) {
         return open_ext(w, FIRC_XT_EXT_CONNBYTES, "connbytes", 0, sizeof(xt_connbytes_info_t)) != NULL;
@@ -710,7 +710,9 @@ static int set_option(want_t *w, ext_t *x, const char *opt, char *const *a, size
     if (strcmp(opt, "--match-set") != 0) { return NOT_MINE; }
     size_t len = na >= 1 ? strlen(a[0]) : 0;
     if (na < 2 || x->seen != 0 || len == 0 || len >= sizeof(w->set) || strcmp(a[1], "dst") != 0) { return BAD; }
-    xt_set_info_t si = {0, 1, 0};
+    xt_set_info_match_v3_t si;
+    memset(&si, 0, sizeof(si));
+    si.match_set.dim = 1;
     memcpy(x->p, &si, sizeof(si));
     memcpy(w->set, a[0], len + 1);
     x->seen = 1;

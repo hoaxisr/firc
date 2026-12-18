@@ -1195,7 +1195,7 @@ static uint32_t kernel_rule(firc_fake_xt_t *f, firc_ipt_proto_t fam, const char 
     return kernel_rule_at(f, fam, chain, i, out, n_rules, &index);
 }
 
-TEST a_set_match_encodes_revision_1_dim_1_dst(void) {
+TEST a_set_match_encodes_revision_3_dim_1_dst_with_zero_flags_and_counters(void) {
     static const char *const line[] = {"-m set --match-set fircAS4 dst -j RETURN"};
     for (size_t f = 0; f < 2; f++) {
         uint32_t eh = f == 0 ? 112u : 168u;
@@ -1206,17 +1206,17 @@ TEST a_set_match_encodes_revision_1_dim_1_dst(void) {
         ASSERT_EQ_FMT((size_t)1, firc_fake_xt_replaces(k), "%zu");
         uint8_t e[512];
         size_t n = 0;
-        ASSERT_EQ_FMT(eh + 80u, kernel_rule(k, k_fams[f], "FIRC_s", 0, e, &n), "%u");
+        ASSERT_EQ_FMT(eh + 120u, kernel_rule(k, k_fams[f], "FIRC_s", 0, e, &n), "%u");
         uint16_t size = 0, toff = 0;
         memcpy(&size, e + eh, 2);
         memcpy(&toff, e + (f == 0 ? 88 : 140), 2);
-        ASSERT_EQ_FMT(40u, (unsigned)size, "%u");
-        ASSERT_EQ_FMT(eh + 40u, (unsigned)toff, "%u");
+        ASSERT_EQ_FMT(80u, (unsigned)size, "%u");
+        ASSERT_EQ_FMT(eh + 80u, (unsigned)toff, "%u");
         ASSERT_STR_EQ("set", (const char *)e + eh + 2);
-        ASSERT_EQ_FMT(1u, (unsigned)e[eh + 31], "%u");
-        uint8_t want[8] = {0};
+        ASSERT_EQ_FMT(3u, (unsigned)e[eh + 31], "%u");
+        uint8_t want[48] = {0};
         dst_payload(7, want);
-        ASSERT_MEM_EQ(want, e + eh + 32, 8);
+        ASSERT_MEM_EQ(want, e + eh + 32, 48);
         firc_xt_free(xt);
         firc_fake_xt_free(k);
     }
@@ -1251,7 +1251,7 @@ TEST a_kernel_without_the_set_match_refuses_with_enoent(void) {
     static const char *const line[] = {"-m set --match-set fircAS4 dst -j RETURN"};
     firc_fake_xt_t *k = firc_fake_xt_new(FIRC_IPT_PROTO_IPV4);
     firc_fake_xt_set(k, "fircAS4", 7);
-    firc_fake_xt_lack(k, false, "set", 1);
+    firc_fake_xt_lack(k, false, "set", 3);
     firc_xt_t *xt = firc_fake_xt_handle(k);
     ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
     ASSERT_EQ_FMT(FIRC_ERR_IO, commit_set_lines(xt, "FIRC_s", line, 1, true), "%d");
@@ -1295,7 +1295,7 @@ TEST a_set_that_moved_index_rewrites_the_rule(void) {
             uint8_t e[512], want[4];
             size_t n = 0;
             int32_t at = -1;
-            ASSERT_EQ_FMT(eh + 80u, kernel_rule_at(k, k_fams[f], "FIRC_s", 0, e, &n, &at), "%u");
+            ASSERT_EQ_FMT(eh + 120u, kernel_rule_at(k, k_fams[f], "FIRC_s", 0, e, &n, &at), "%u");
             ASSERT_EQ_FMT((size_t)1, n, "%zu");
             firc_xt_counter_t c;
             ASSERT(at >= 0 && firc_fake_xt_counter(k, "mangle", (uint32_t)at, &c));
@@ -1505,7 +1505,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_read_hook_names_the_table);
     RUN_TEST(the_fake_knows_its_extensions);
     RUN_TEST(the_fake_checks_protocols);
-    RUN_TEST(a_set_match_encodes_revision_1_dim_1_dst);
+    RUN_TEST(a_set_match_encodes_revision_3_dim_1_dst_with_zero_flags_and_counters);
     RUN_TEST(a_missing_set_refuses_the_table_with_enoent);
     RUN_TEST(a_kernel_without_the_set_match_refuses_with_enoent);
     RUN_TEST(a_kernel_without_ipset_refuses_with_enoent);

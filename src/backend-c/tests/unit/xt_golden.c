@@ -456,16 +456,19 @@ static bool say_string(out_t *o, const uint8_t *p) {
 }
 
 static bool say_set(out_t *o, const view_t *v, const uint8_t *p) {
-    xt_set_info_t si;
+    xt_set_info_match_v3_t si;
     memcpy(&si, p, sizeof(si));
     char name[32];
-    if (v->namer == NULL || si.dim != 1 || si.flags != 0 || !v->namer(v->namer_ud, si.index, name)) { return false; }
+    if (v->namer == NULL || si.match_set.dim != 1 || si.match_set.flags != 0 || si.packets.op != 0 || si.packets.value != 0 ||
+        si.bytes.op != 0 || si.bytes.value != 0 || si.flags != 0 || !v->namer(v->namer_ud, si.match_set.index, name)) {
+        return false;
+    }
     say(o, " -m set --match-set %s dst", name);
     return true;
 }
 
 static bool say_match(out_t *o, const view_t *v, bool v6, const char *name, uint8_t rev, const uint8_t *p) {
-    if (strcmp(name, "set") == 0 && rev == 1) { return say_set(o, v, p); }
+    if (strcmp(name, "set") == 0 && rev == 3) { return say_set(o, v, p); }
     if (strcmp(name, "mark") == 0 && rev == 1) {
         xt_mark_mtinfo1_t mi;
         memcpy(&mi, p, sizeof(mi));

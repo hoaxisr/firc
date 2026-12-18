@@ -2137,9 +2137,13 @@ TEST a_subnet_rule_cannot_be_added_to_a_dns_group(void) {
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2c3d/rules",
                               "{\"rule\":\"10.0.0.0/8\",\"type\":\"subnet\",\"enable\":true}", &out));
+    ASSERT_STR_EQ("a dns group cannot hold subnet rules", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c3d", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d/rules",
                               "{\"rules\":[{\"rule\":\"10.0.0.0/8\",\"type\":\"subnet\",\"enable\":true}]}", &out));
+    ASSERT_STR_EQ("0a1b2c3d", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups/0a1b2c3d/rules",
                               "{\"rule\":\"example.com\",\"type\":\"namespace\",\"enable\":true}", &out));
@@ -2270,6 +2274,18 @@ TEST a_single_rule_post_with_an_answer_to_a_routing_group_is_saved(void) {
                               "{\"rule\":\"tv.home\",\"type\":\"domain\",\"enable\":true,\"answer\":\"127.0.0.5\"}",
                               &out));
     ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c63", or_none(jstr(out, "group")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c63/rules", NULL, &out));
+    char rule_path[96];
+    snprintf(rule_path, sizeof(rule_path), "/api/v1/groups/0a1b2c63/rules/%s",
+             or_none(jstr(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "rules"), 0), "id")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", rule_path,
+                              "{\"rule\":\"nas.home\",\"type\":\"domain\",\"enable\":true,\"answer\":\"0.0.0.0\"}",
+                              &out));
+    ASSERT_STR_EQ("rules[0].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c63", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c63/rules", NULL, &out));
     ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
@@ -2318,21 +2334,26 @@ TEST a_single_rule_write_without_answer_to_a_hosts_group_is_refused(void) {
     ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2c53/rules",
                               "{\"rule\":\"tv.lan\",\"type\":\"domain\",\"enable\":true}", &out));
     ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c53", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("PUT", rule_path,
                               "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true}", &out));
     ASSERT_STR_EQ("rules[0].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c53", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("PUT", rule_path,
                               "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":\"nas..lan\"}", &out));
     ASSERT_STR_EQ("rules[0].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c53", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c53/rules", rules_body, &out));
     ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c53", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("PUT", rule_path,
                               "{\"rule\":\"nas.lan\",\"type\":\"domain\",\"enable\":true,\"answer\":5}", &out));
     ASSERT(strstr(or_none(jstr(out, "error")), "answer is a string") != NULL);
+    ASSERT_STR_EQ("0a1b2c53", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c53/rules", NULL, &out));
     cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
@@ -2365,11 +2386,13 @@ TEST a_non_string_answer_on_a_single_rule_write_names_the_field(void) {
                               "{\"rule\":\"b.home\",\"type\":\"domain\",\"enable\":true,\"answer\":5}", &out));
     ASSERT(strstr(or_none(jstr(out, "error")), "answer is a string") != NULL);
     ASSERT_STR_EQ("rules[1].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c64", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2c64/rules",
                               "{\"rule\":\"c.home\",\"type\":\"domain\",\"enable\":true,\"answer\":[]}", &out));
     ASSERT(strstr(or_none(jstr(out, "error")), "answer is a string") != NULL);
     ASSERT_STR_EQ("rules[2].answer", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2c64", or_none(jstr(out, "group")));
     cJSON_Delete(out);
     harness_stop(h);
     PASS();

@@ -835,7 +835,7 @@ TEST a_block_with_a_stray_set_is_refused(void) {
         firc_xt_block_t b = lines_block(k_fams[f], (const char *const[]){"-m set --match-set fircA dst -j RETURN"}, 1);
         const bool keep[] = {true};
         ASSERT_EQ_FMT(FIRC_OK, merge_into_empty(k_fams[f], &b), "%d");
-        static const struct { uint32_t entry; uint32_t at_from_eh; } bad[] = {{1, 32}, {0, 8}, {0, 40}};
+        static const struct { uint32_t entry; uint32_t at_from_eh; } bad[] = {{1, 32}, {0, 8}, {0, 79}};
         for (size_t i = 0; i < 3; i++) {
             b.sets[0].entry = bad[i].entry;
             b.sets[0].at = eh + bad[i].at_from_eh;

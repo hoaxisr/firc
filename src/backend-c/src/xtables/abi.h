@@ -210,6 +210,17 @@ typedef struct firc_xt_set_info {
     uint8_t dim, flags;
 } xt_set_info_t;
 
+typedef struct firc_xt_set_counter_match0 {
+    uint8_t op;
+    uint64_t value;
+} xt_set_counter_match0_t;
+
+typedef struct firc_xt_set_info_match_v3 {
+    xt_set_info_t match_set;
+    xt_set_counter_match0_t packets, bytes;
+    uint32_t flags;
+} xt_set_info_match_v3_t;
+
 typedef struct firc_xt_ip_set_req_version {
     uint32_t op, version;
 } xt_ip_set_req_version_t;
@@ -368,6 +379,12 @@ _Static_assert(offsetof(xt_string_info_t, config) == XT_STRING_USERSPACE, "strin
 _Static_assert(sizeof(xt_nflog_info_t) == 76, "xt_nflog_info is 76 bytes");
 _Static_assert(sizeof(xt_addrtype_info_v1_t) == 8, "xt_addrtype_info_v1 is 8 bytes");
 _Static_assert(sizeof(xt_set_info_t) == 4, "xt_set_info is 4 bytes");
+_Static_assert(sizeof(xt_set_counter_match0_t) == 16, "ip_set_counter_match0 is 16 bytes");
+_Static_assert(offsetof(xt_set_counter_match0_t, value) == 8, "ip_set_counter_match0 value at 8");
+_Static_assert(sizeof(xt_set_info_match_v3_t) == 48, "xt_set_info_match_v3 is 48 bytes");
+_Static_assert(offsetof(xt_set_info_match_v3_t, packets) == 8, "set v3 packets at 8");
+_Static_assert(offsetof(xt_set_info_match_v3_t, bytes) == 24, "set v3 bytes at 24");
+_Static_assert(offsetof(xt_set_info_match_v3_t, flags) == 40, "set v3 flags at 40");
 _Static_assert(sizeof(xt_ip_set_req_version_t) == 8, "ip_set_req_version is 8 bytes");
 _Static_assert(sizeof(xt_ip_set_req_get_set_t) == 40, "ip_set_req_get_set is 40 bytes");
 _Static_assert(offsetof(xt_ip_set_req_get_set_t, set) == 8, "ip_set_req_get_set.set at 8");

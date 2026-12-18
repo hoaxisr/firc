@@ -1036,21 +1036,21 @@ TEST a_set_match_keeps_its_place_among_the_matches(void) {
         const uint8_t *e = b.bytes;
         uint16_t size = 0, toff = 0;
         memcpy(&size, e + eh, 2);
-        ASSERT_EQ_FMT(40u, (unsigned)size, "%u");
+        ASSERT_EQ_FMT(80u, (unsigned)size, "%u");
         ASSERT_STR_EQ("set", (const char *)e + eh + 2);
-        ASSERT_EQ_FMT(1u, (unsigned)e[eh + 31], "%u");
-        ASSERT_STR_EQ("conntrack", (const char *)e + eh + 40 + 2);
-        memcpy(&size, e + eh + 40, 2);
+        ASSERT_EQ_FMT(3u, (unsigned)e[eh + 31], "%u");
+        ASSERT_STR_EQ("conntrack", (const char *)e + eh + 80 + 2);
+        memcpy(&size, e + eh + 80, 2);
         ASSERT_EQ_FMT(200u, (unsigned)size, "%u");
-        ASSERT_STR_EQ("mark", (const char *)e + eh + 240 + 2);
+        ASSERT_STR_EQ("mark", (const char *)e + eh + 280 + 2);
         memcpy(&toff, e + (f == 0 ? 88 : 140), 2);
-        ASSERT_EQ_FMT(eh + 288u, (unsigned)toff, "%u");
+        ASSERT_EQ_FMT(eh + 328u, (unsigned)toff, "%u");
         ASSERT_EQ_FMT((size_t)1, b.n_sets, "%zu");
         ASSERT_EQ_FMT(0u, b.sets[0].entry, "%u");
         ASSERT_EQ_FMT(eh + 32u, b.sets[0].at, "%u");
         ASSERT_STR_EQ("fircAS4", b.sets[0].name);
-        static const uint8_t payload[4] = {0, 0, 1, 0};
-        ASSERT_MEM_EQ(payload, e + eh + 32, 4);
+        static const uint8_t payload[48] = {0, 0, 1, 0};
+        ASSERT_MEM_EQ(payload, e + eh + 32, 48);
         firc_xt_block_free(&b);
     }
     PASS();
@@ -1076,14 +1076,14 @@ TEST a_set_match_after_the_cheap_matches_stays_last(void) {
         ASSERT_EQ_FMT(48u, (unsigned)size, "%u");
         ASSERT_STR_EQ("set", (const char *)e + eh + 248 + 2);
         memcpy(&size, e + eh + 248, 2);
-        ASSERT_EQ_FMT(40u, (unsigned)size, "%u");
+        ASSERT_EQ_FMT(80u, (unsigned)size, "%u");
         memcpy(&toff, e + (f == 0 ? 88 : 140), 2);
-        ASSERT_EQ_FMT(eh + 288u, (unsigned)toff, "%u");
+        ASSERT_EQ_FMT(eh + 328u, (unsigned)toff, "%u");
         ASSERT_EQ_FMT((size_t)1, b.n_sets, "%zu");
         ASSERT_EQ_FMT(eh + 280u, b.sets[0].at, "%u");
         ASSERT_STR_EQ("fircAS4", b.sets[0].name);
-        static const uint8_t payload[4] = {0, 0, 1, 0};
-        ASSERT_MEM_EQ(payload, e + eh + 280, 4);
+        static const uint8_t payload[48] = {0, 0, 1, 0};
+        ASSERT_MEM_EQ(payload, e + eh + 280, 48);
         firc_xt_block_free(&b);
     }
     PASS();
