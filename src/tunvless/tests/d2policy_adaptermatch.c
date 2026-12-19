@@ -107,7 +107,7 @@ static void test_flow_candidates(void) {
           c.desc[71].engine == POL_ENGINE_D2 && c.desc[71].proto_mask == POL_PROTO_BIT_TCP);
     check("D2 no legacy slot", 1,
           c.desc[71].has_legacy_slot == 0 && c.desc[71].legacy_slot == -1);
-    check("D2 flow selectable: CAN_PLAY set, CAN_PROBE clear", POL_CAND_CAN_PLAY,
+    check("D2 flow selectable and probeable: CAN_PLAY|CAN_PROBE", POL_CAND_CAN_PLAY | POL_CAND_CAN_PROBE,
           (long)c.desc[71].flags);
     check("D2 flow local available", D2POLICY_LOCAL_OK, c.local[71]);
     check("D2 flow local reason empty", 0, strcmp(c.local_reason[71], ""));
@@ -190,7 +190,8 @@ static void test_raw_classification(void) {
     check("raw exec local ok with caps", D2POLICY_LOCAL_OK, c.local[71]);
     check("raw exec diag raw local ok", 1, (long)diag.d2_raw_local_ok);
     check("raw exec diag no missing", 0, (long)diag.d2_raw_missing_caps);
-    check("raw exec all caps D2 CAN_PLAY only", POL_CAND_CAN_PLAY, (long)c.desc[71].flags);
+    check("raw exec all caps D2 CAN_PLAY|CAN_PROBE", POL_CAND_CAN_PLAY | POL_CAND_CAN_PROBE,
+          (long)c.desc[71].flags);
     d2policy_cands_free(&c);
     d2_registry_free(&reg);
 }

@@ -35,13 +35,15 @@
  *     candidate locally unavailable without failing the snapshot/Auto start;
  *   - unsupported requirement combinations mark the candidate unavailable.
  *
- * WP4 live execution (PR-6 child): locally available D2 candidates
- * (local == D2POLICY_LOCAL_OK) are marked POL_CAND_CAN_PLAY so the policy
- * core may select them for live execution in dsydial.c.  D2 active probing
- * belongs to PR-7, so POL_CAND_CAN_PROBE is intentionally clear for every D2
- * candidate.  Raw-required candidates without local raw capabilities and
- * unsupported requirement combinations remain in the candidate view but are
- * unselectable (flags 0); they are never silently dropped.
+ * WP4 live execution (PR-6 child) + PR-7 active probing: locally available
+ * D2 candidates (local == D2POLICY_LOCAL_OK) are marked both
+ * POL_CAND_CAN_PLAY and POL_CAND_CAN_PROBE.  Flow-only D2 candidates are
+ * always locally available; raw-required D2 candidates get both flags only
+ * when runtime raw capabilities permit (MIPS 3.4/no raw caps keeps them
+ * flags 0: unselectable and unprobeable, never silently dropped and never
+ * downgraded to socket-only).  Unsupported requirement combinations also
+ * remain in the candidate view with flags 0.  D1 legacy flags/order are
+ * unchanged (CAN_PLAY | CAN_PROBE, PLAIN for slot 0).
  */
 
 enum d2policy_local {

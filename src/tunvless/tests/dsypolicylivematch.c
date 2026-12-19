@@ -66,6 +66,15 @@ int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
     (void)prov; (void)mark;
     return 0;
 }
+int dsylearn_configure_provider(const struct dsyl_provider *prov, uint32_t mark) {
+    (void)prov; (void)mark;
+    return 0;
+}
+int dsylearn_submit_probe(enum dsy_proto p, const char *name, const uint8_t addr[4],
+                          uint16_t port, uint64_t now_ms) {
+    (void)p; (void)name; (void)addr; (void)port; (void)now_ms;
+    return 0;
+}
 int dsylearn_policy_epoch(int (*bump)(void *ud), void *ud) {
     return bump ? bump(ud) : 0;
 }
@@ -74,6 +83,13 @@ int dsylearn_policy_clear(int (*wipe)(void *ud), void *ud) {
 }
 
 int tr_sock_prepare(int fd) { (void)fd; return 0; }
+
+int dsyl_tls_verdict(const uint8_t *p, size_t n, const char **reason) {
+    if (n < 6) return 0;
+    if (p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02) return 1;
+    *reason = p[0] == 0x15 ? "alert" : "bad";
+    return -1;
+}
 
 /* QUIC crypto stubs: this test drives TCP slot 0 only; dsyquic.o links
  * against the wolfSSL-backed scrypto normally provided by the full build. */

@@ -1176,6 +1176,35 @@ static void NOINLINE test_intro_fairness(void) {
     check("second is D1 slot0", MIX_T0, g_refs[1].index);
     struct pol_candidate_ref da = mix_ref(p, MIX_DA);
     struct pol_candidate_ref dz = mix_ref(p, MIX_DZ);
+    /* P1 non-mutating trigger query: does not mark the intro ledger and
+     * applies probe_allowed = has_fallback ? fallback_up : 1. */
+    {
+        struct pol_candidate_ref offer;
+        memset(&offer, 0, sizeof offer);
+        check("offer peek fresh scope returns intro aaa", 1,
+              pol_probe_offer_available(p, POL_PROTO_TCP, "peek.example.com", 100, 1, 1, &offer));
+        check("offer peek candidate is aaa", MIX_DA, offer.index);
+        check("offer peek does not mark ledger", 0,
+              pol_intro_tried(p, POL_PROTO_TCP, "peek.example.com", &da));
+        check("offer peek configured fallback down suppressed", 0,
+              pol_probe_offer_available(p, POL_PROTO_TCP, "peekdown.example.com", 100, 1, 0,
+                                        &offer));
+        check("offer peek down scope not marked", 0,
+              pol_intro_tried(p, POL_PROTO_TCP, "peekdown.example.com", &da));
+        check("offer peek no-fallback mandatory even fallback_up=0", 1,
+              pol_probe_offer_available(p, POL_PROTO_TCP, "peek.example.com", 100, 0, 0, &offer));
+        check("offer peek still aaa", MIX_DA, offer.index);
+        check("offer peek still does not mark ledger", 0,
+              pol_intro_tried(p, POL_PROTO_TCP, "peek.example.com", &da));
+        n = pol_sweep_plan(p, POL_PROTO_TCP, "peek.example.com", 100, 0, 0, 1, g_refs, 16);
+        check("offer peek then sweep plan count 4", 4, n);
+        check("offer peek then sweep intro aaa", MIX_DA, g_refs[0].index);
+        check("offer peek then sweep marks ledger", 1,
+              pol_intro_tried(p, POL_PROTO_TCP, "peek.example.com", &da));
+        check("offer peek after sweep moves to zzz", 1,
+              pol_probe_offer_available(p, POL_PROTO_TCP, "peek.example.com", 100, 0, 0, &offer));
+        check("offer peek zzz", MIX_DZ, offer.index);
+    }
     check("ledger records aaa tried", 1, pol_intro_tried(p, POL_PROTO_TCP, "intro.example.com", &da));
     /* second cycle offers zzz, third none */
     n = pol_sweep_plan(p, POL_PROTO_TCP, "intro.example.com", 100, 1, 1, 0, g_refs, 16);

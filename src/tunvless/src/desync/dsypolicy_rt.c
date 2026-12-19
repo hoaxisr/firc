@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "desync/dsypolicy.h"
 /* The WP1 core and WP2 codec headers use different values for these two
@@ -25,6 +26,7 @@
 #include "desync/dsymem.h"
 #include "desync/dsyqgold.h"
 #include "desync2/d2policy_adapter.h"
+#include "desync2/d2probe.h"
 #include "../control.h"
 #include "firc/policy_file.h"
 #include "firc/strategy_requirements.h"
@@ -63,6 +65,7 @@ struct dsypolicy_rt {
     pthread_cond_t shutdown_cv;
     int shutdown_state; /* 0 none, 1 running, 2 done */
     int learner_started;
+    int learner_configured; /* provider configured (eager or lazy) */
     int state_error;
     char last_error[POL_RT_ERR_MAX];
     firc_policy_io_result_t last_io_result;
@@ -928,9 +931,10 @@ void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
     }
     rt->shutdown_state = 1;
     pthread_mutex_unlock(&rt->mu);
-    if (rt->learner_started) {
-        dsylearn_stop();
+    if (rt->learner_started || rt->learner_configured) {
+        dsylearn_stop(); /* idempotent; joins lazily started workers if any */
         rt->learner_started = 0;
+        rt->learner_configured = 0;
     }
     /* Free the D2 attempt pool on shutdown only when no session still holds a
      * pooled attempt (normal teardown closes all sessions first).  Keep the
@@ -1101,13 +1105,19 @@ static int rt_prov_sweep_plan(void *ctx, uint8_t proto, const char *host, uint64
         return POL_ERR_INVAL;
     }
     if (cap > 256u) { cap = 256u; }
+    int has_fb = rt->fallback_mark != 0u;
+    int fb_up = has_fb ? dsypolicy_rt_fallback_up(rt) : 1;
+    /* Configured fallback down suppresses new probe-only sweeps (gate
+     * probe_allowed = has_fallback ? fallback_up : 1); no-fallback
+     * probe-only always continues.  An ordinary learner sweep already in
+     * flight keeps running after fallback down (legacy
+     * mid_flow_down_keeps_the_fallback_flow); the dialer suppresses new
+     * submissions. */
+    if (probe_only && has_fb && !fb_up) { return 0; }
     struct pol_candidate_ref *refs = calloc(cap, sizeof *refs);
     if (refs == NULL) { return POL_ERR_NOMEM; }
-    int has_fb = rt->fallback_mark != 0u;
-    /* An in-flight probe keeps running after fallback down (legacy
-     * mid_flow_down_keeps_the_fallback_flow); new probe submission is
-     * suppressed by the dialer while fallback_up is false. */
-    int n = pol_sweep_plan(rt->pol, proto, host, now_s, has_fb, 1, probe_only, refs, cap);
+    int n = pol_sweep_plan(rt->pol, proto, host, now_s, has_fb,
+                           probe_only ? fb_up : 1, probe_only, refs, cap);
     if (n < 0) {
         free(refs);
         return n;
@@ -1115,12 +1125,22 @@ static int rt_prov_sweep_plan(void *ctx, uint8_t proto, const char *host, uint64
     size_t k = 0;
     for (int i = 0; i < n && k < cap; i++) {
         const struct pol_candidate_desc *d = pol_candidate_desc_at(rt->pol, refs[i].index);
-        if (d == NULL) { continue; }
-        /* PR-6 probe adapter executes D1 candidates only (D2 probe is PR-7). */
-        if (d->engine != POL_ENGINE_D1 || d->has_legacy_slot != 1u ||
-            (d->flags & POL_CAND_CAN_PROBE) == 0u) {
+        if (d == NULL || (d->flags & POL_CAND_CAN_PROBE) == 0u) { continue; }
+        if (d->engine == POL_ENGINE_D2) {
+            /* PR-7 D2 active probe adapter: D2 MVP is TCP-only; raw-missing
+             * or unsupported D2 candidates have CAN_PROBE clear (flags 0). */
+            if (proto != (uint8_t)POL_PROTO_TCP) { continue; }
+            if (d->has_legacy_slot != 0u || d->legacy_slot >= 0 ||
+                d->proto_mask != POL_PROTO_BIT_TCP || d->handle == NULL) {
+                continue;
+            }
+            out[k].index = refs[i].index;
+            out[k].slot = 0u;
+            out[k].engine = (uint8_t)POL_ENGINE_D2;
+            k++;
             continue;
         }
+        if (d->engine != POL_ENGINE_D1 || d->has_legacy_slot != 1u) { continue; }
         int slot = d->legacy_slot;
         if (proto == POL_PROTO_QUIC) {
             if (slot < 0 || slot > (int)DSY_QCAT_MAX) { continue; }
@@ -1131,6 +1151,7 @@ static int rt_prov_sweep_plan(void *ctx, uint8_t proto, const char *host, uint64
         }
         out[k].index = refs[i].index;
         out[k].slot = (uint16_t)slot;
+        out[k].engine = (uint8_t)POL_ENGINE_D1;
         k++;
     }
     free(refs);
@@ -1158,17 +1179,153 @@ static int rt_prov_probe_verdict(void *ctx, uint32_t pgen, uint8_t proto, const 
     return pol_probe_verdict(rt->pol, pgen, proto, host, &ref, res, now_s, host_only, live);
 }
 
+/* ---- PR-7 D2 active probe adapter provider seam -------------------------- */
+
+struct rt_probe_bridge {
+    struct dsypolicy_rt *rt;
+    const struct dsyl_wait_ops *w;
+};
+
+static void rt_probe_lock_cb(void *ud) {
+    struct rt_probe_bridge *b = ud;
+    pthread_mutex_lock(&b->rt->d2_mu);
+}
+
+static void rt_probe_unlock_cb(void *ud) {
+    struct rt_probe_bridge *b = ud;
+    pthread_mutex_unlock(&b->rt->d2_mu);
+}
+
+static uint64_t rt_probe_now_cb(void *ud) {
+    struct rt_probe_bridge *b = ud;
+    return b->w->now_ms(b->w->ud);
+}
+
+static int rt_probe_wait_cb(void *ud, int fd, short events, int ms) {
+    struct rt_probe_bridge *b = ud;
+    return b->w->wait(b->w->ud, fd, events, ms);
+}
+
+static int rt_probe_stale_cb(void *ud) {
+    struct rt_probe_bridge *b = ud;
+    return b->w->stale != NULL ? b->w->stale(b->w->ud) : 0;
+}
+
+static void rt_close_probe_fd(struct dsypolicy_rt *rt, int fd) {
+    if (fd < 0) { return; }
+    const d2_io_ops_t *io = rt != NULL ? dsypolicy_rt_d2_io(rt) : NULL;
+    if (io != NULL && io->close != NULL) { (void)io->close(fd); }
+    else { (void)close(fd); }
+}
+
+static void rt_probe_local_result(struct pol_result *res) {
+    if (res == NULL) { return; }
+    memset(res, 0, sizeof *res);
+    res->outcome = (uint8_t)POL_LOCAL_ERROR;
+    res->mutated = 0u;
+    res->retry_scope = (uint8_t)POL_RETRY_NONE;
+    snprintf(res->reason, sizeof res->reason, "%s", "local");
+}
+
+/* PR-7 D2 active probe executor: runs the PR-4/5 d2_attempt_t contract on the
+ * fresh probe fd owned by the caller's probe job, using the runtime's shared
+ * 1 MiB attempt pool and shared raw lease/fd ledger under the existing d2
+ * mutex.  Never touches a live flow socket or its buffers.  The probe fd is
+ * closed exactly once on every outcome. */
+static int rt_prov_probe_d2(void *ctx, uint32_t pgen, uint8_t proto, const char *host,
+                            uint16_t item_index, uint16_t port, int fd, uint32_t timeout_ms,
+                            const uint8_t *hello, size_t hello_len,
+                            const struct dsyl_wait_ops *wait, struct pol_result *res) {
+    (void)host;
+    struct dsypolicy_rt *rt = ctx;
+    if (res != NULL) { memset(res, 0, sizeof *res); }
+    if (rt == NULL || rt->pol == NULL || res == NULL || wait == NULL ||
+        wait->now_ms == NULL || wait->wait == NULL || fd < 0) {
+        if (rt != NULL) { rt_close_probe_fd(rt, fd); }
+        rt_probe_local_result(res);
+        return -1;
+    }
+    if (pgen != pol_generation(rt->pol)) {
+        rt_close_probe_fd(rt, fd);
+        return 1; /* stale generation: cancel without verdict */
+    }
+    if (proto != (uint8_t)POL_PROTO_TCP || (size_t)item_index >= pol_candidate_count(rt->pol)) {
+        rt_close_probe_fd(rt, fd);
+        rt_probe_local_result(res);
+        return 0;
+    }
+    const struct pol_candidate_desc *d = pol_candidate_desc_at(rt->pol, item_index);
+    if (d == NULL || d->engine != POL_ENGINE_D2 || d->has_legacy_slot != 0u ||
+        d->legacy_slot >= 0 || d->proto_mask != POL_PROTO_BIT_TCP ||
+        (d->flags & POL_CAND_CAN_PROBE) == 0u || d->handle == NULL) {
+        rt_close_probe_fd(rt, fd);
+        rt_probe_local_result(res);
+        return 0;
+    }
+    const d2_entry_view_t *view = (const d2_entry_view_t *)d->handle;
+    d2_pool_t *pool = dsypolicy_rt_d2_pool(rt);
+    if (view->ir == NULL || pool == NULL || !rt->d2_pool_inited) {
+        rt_close_probe_fd(rt, fd);
+        rt_probe_local_result(res);
+        return 0;
+    }
+    struct rt_probe_bridge br;
+    br.rt = rt;
+    br.w = wait;
+    struct d2probe_hooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.ud = &br;
+    hooks.lock = rt_probe_lock_cb;
+    hooks.unlock = rt_probe_unlock_cb;
+    hooks.now_ms = rt_probe_now_cb;
+    hooks.wait = rt_probe_wait_cb;
+    hooks.stale = rt_probe_stale_cb;
+
+    struct d2probe_cfg cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.io = dsypolicy_rt_d2_io(rt);
+    cfg.raw_ops = dsypolicy_rt_d2_raw_ops(rt);
+    cfg.pool = pool;
+    cfg.raw_ledger = dsypolicy_rt_d2_raw_ledger(rt);
+    cfg.rng = dsypolicy_rt_d2_raw_rng(rt);
+    cfg.rng_ud = dsypolicy_rt_d2_raw_rng_ud(rt);
+    cfg.ir = view->ir;
+    cfg.fd = fd;
+    cfg.dport = rt->d2_test_dport != 0u ? rt->d2_test_dport : port;
+    cfg.timeout_ms = timeout_ms;
+    cfg.hooks = &hooks;
+    int rc = d2probe_execute(&cfg, hello, hello_len, res);
+    return rc < 0 ? -1 : rc;
+}
+
+static void rt_fill_provider(struct dsypolicy_rt *rt, struct dsyl_provider *prov) {
+    memset(prov, 0, sizeof *prov);
+    prov->ctx = rt;
+    prov->generation = rt_prov_generation;
+    prov->sweep_plan = rt_prov_sweep_plan;
+    prov->record_plain_loss = rt_prov_record_plain_loss;
+    prov->probe_verdict = rt_prov_probe_verdict;
+    prov->probe_d2 = rt_prov_probe_d2;
+}
+
 int dsypolicy_rt_learner_start(struct dsypolicy_rt *rt, uint32_t mark) {
     if (rt == NULL || rt->pol == NULL) { return -1; }
     struct dsyl_provider prov;
-    memset(&prov, 0, sizeof prov);
-    prov.ctx = rt;
-    prov.generation = rt_prov_generation;
-    prov.sweep_plan = rt_prov_sweep_plan;
-    prov.record_plain_loss = rt_prov_record_plain_loss;
-    prov.probe_verdict = rt_prov_probe_verdict;
+    rt_fill_provider(rt, &prov);
     int rc = dsylearn_start_provider(&prov, mark);
-    if (rc == 0) { rt->learner_started = 1; }
+    if (rc == 0) {
+        rt->learner_started = 1;
+        rt->learner_configured = 1;
+    }
+    return rc;
+}
+
+int dsypolicy_rt_learner_configure(struct dsypolicy_rt *rt, uint32_t mark) {
+    if (rt == NULL || rt->pol == NULL) { return -1; }
+    struct dsyl_provider prov;
+    rt_fill_provider(rt, &prov);
+    int rc = dsylearn_configure_provider(&prov, mark);
+    if (rc == 0) { rt->learner_configured = 1; }
     return rc;
 }
 

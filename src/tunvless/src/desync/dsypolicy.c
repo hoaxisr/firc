@@ -2780,9 +2780,39 @@ void pol_stream_end(struct pol_ctx *p, struct pol_stream *st) {
 
 /* ---- sweep plan / probe verdict ------------------------------------------ */
 
+int pol_probe_offer_available(struct pol_ctx *p, uint8_t proto, const char *host,
+                              uint64_t now_s, int has_fallback, int fallback_up,
+                              struct pol_candidate_ref *out) {
+    if (p == NULL || !validate_proto(proto) || host == NULL) { return 0; }
+    char hn[POLICY_HOST_MAX + 1];
+    if (normalize_host(host, hn) != 0) { return 0; }
+    /* P1 gate: no-fallback probe-only is mandatory (fallback_up irrelevant);
+     * a configured fallback that is down suppresses new probes. */
+    int probe_allowed = has_fallback ? (fallback_up != 0) : 1;
+    if (!probe_allowed) { return 0; }
+    pthread_mutex_lock(&p->mu);
+    if (p->shutdown) {
+        pthread_mutex_unlock(&p->mu);
+        return 0;
+    }
+    struct pol_keys ks;
+    build_keys(p, proto, hn, &ks);
+    int ic = find_intro_locked(p, proto, hn, &ks, now_s, POL_CAND_CAN_PROBE);
+    if (ic >= 0 && out != NULL) {
+        out->index = (uint16_t)ic;
+        out->reserved = 0;
+        out->handle = p->cand[ic].handle;
+    }
+    pthread_mutex_unlock(&p->mu);
+    return ic >= 0 ? 1 : 0;
+}
+
 int pol_sweep_plan(struct pol_ctx *p, uint8_t proto, const char *host, uint64_t now_s,
                    int has_fallback, int fallback_up, int probe_only,
                    struct pol_candidate_ref *out, size_t cap) {
+    /* probe_only jobs keep the branch-A order (intro first, then ordinary
+     * D1/D2 order) and the same fallback gate; no-fallback probe-only is
+     * allowed and mandatory even when fallback_up is 0/unused. */
     (void)probe_only;
     if (p == NULL || !validate_proto(proto) || host == NULL) { return POL_ERR_INVAL; }
     char hn[POLICY_HOST_MAX + 1];

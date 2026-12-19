@@ -46,6 +46,11 @@ int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
     g_learner_starts++;
     return 0;
 }
+int dsylearn_configure_provider(const struct dsyl_provider *prov, uint32_t mark) {
+    (void)prov;
+    (void)mark;
+    return 0;
+}
 int dsylearn_via(enum dsy_proto p, const char *name, uint64_t now_ms, bool *learning,
                  uint64_t *retry_at_wall) {
     (void)p;
@@ -66,6 +71,14 @@ int dsylearn_policy_epoch(int (*bump)(void *ud), void *ud) {
 }
 int dsylearn_policy_clear(int (*wipe)(void *ud), void *ud) {
     return wipe != NULL ? wipe(ud) : -1;
+}
+
+
+int dsyl_tls_verdict(const uint8_t *p, size_t n, const char **reason) {
+    if (n < 6) return 0;
+    if (p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02) return 1;
+    *reason = p[0] == 0x15 ? "alert" : "bad";
+    return -1;
 }
 
 /* ---- helpers ------------------------------------------------------------- */
@@ -310,11 +323,13 @@ static void test_fresh_empty_and_events(void) {
               rl != NULL && rl->bytes_limit == D2_RAW_LEASE_BYTES &&
                   rl->leases_limit == D2_RAW_LEASES && rl->fds_limit == D2_RAW_FDS &&
                   rl->bytes_used == 0 && rl->leases_used == 0 && rl->fds_used == 0);
-        check("D1-only baseline needs no probe worker", 0, pol_needs_probe_worker(pol));
+        check("mixed snapshot with probeable D2 flow needs probe worker", 1,
+              pol_needs_probe_worker(pol));
         /* check candidate descriptors pointer identity / D2 seam */
         const struct d2policy_cands *c = dsypolicy_rt_cands(rt);
         check("runtime cands 72", 72, (long)c->count);
-        check("runtime cands D2 CAN_PLAY only", POL_CAND_CAN_PLAY, (long)c->desc[71].flags);
+        check("runtime cands D2 CAN_PLAY|CAN_PROBE", POL_CAND_CAN_PLAY | POL_CAND_CAN_PROBE,
+              (long)c->desc[71].flags);
         check("runtime D1 slot0 legacy", 1,
               pol_candidate_is_legacy(pol,
                   &(struct pol_candidate_ref){ .index = 0,

@@ -76,6 +76,15 @@ int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
     (void)prov; (void)mark;
     return 0;
 }
+int dsylearn_configure_provider(const struct dsyl_provider *prov, uint32_t mark) {
+    (void)prov; (void)mark;
+    return 0;
+}
+int dsylearn_submit_probe(enum dsy_proto p, const char *name, const uint8_t addr[4],
+                          uint16_t port, uint64_t now_ms) {
+    (void)p; (void)name; (void)addr; (void)port; (void)now_ms;
+    return 0;
+}
 int dsylearn_policy_epoch(int (*bump)(void *ud), void *ud) {
     return bump ? bump(ud) : 0;
 }
@@ -84,6 +93,13 @@ int dsylearn_policy_clear(int (*wipe)(void *ud), void *ud) {
 }
 
 int tr_sock_prepare(int fd) { (void)fd; return 0; }
+
+int dsyl_tls_verdict(const uint8_t *p, size_t n, const char **reason) {
+    if (n < 6) return 0;
+    if (p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02) return 1;
+    *reason = p[0] == 0x15 ? "alert" : "bad";
+    return -1;
+}
 
 size_t sc_aead_key_len(enum sc_aead_alg a) { (void)a; return 16; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
@@ -1677,7 +1693,7 @@ static void run_case(const char *label, enum scenario sc, const char *fixture_pa
               dsypolicy_rt_cands(rt)->count == 72 &&
                   dsypolicy_rt_cands(rt)->desc[71].engine == POL_ENGINE_D2 &&
                   (dsypolicy_rt_cands(rt)->desc[71].flags & POL_CAND_CAN_PLAY) != 0 &&
-                  (dsypolicy_rt_cands(rt)->desc[71].flags & POL_CAND_CAN_PROBE) == 0);
+                  (dsypolicy_rt_cands(rt)->desc[71].flags & POL_CAND_CAN_PROBE) != 0);
         check("d2live ref 71", POL_OK, pol_candidate_ref_at(pol, 71, &ref));
         /* Preseed one D2 win so pol_learned places D2 first on the live flow. */
         check("d2live preseed D2 learned win", POL_OK,

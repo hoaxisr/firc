@@ -220,9 +220,13 @@ int d2policy_cands_build(struct d2policy_cands *out, const d2_registry_t *reg,
                                           &caps_cache, &d.d2_flow_local_ok, &d.d2_raw_local_ok,
                                           &d.d2_raw_missing_caps, &d.d2_raw_unsupported,
                                           &d.d2_unsupported);
-        /* Locally available D2 candidates are live-playable; probing is PR-7
-         * and remains disabled (CAN_PROBE clear) for every D2 candidate. */
-        uint8_t flags = (local == D2POLICY_LOCAL_OK) ? (uint8_t)POL_CAND_CAN_PLAY : 0u;
+        /* Locally available D2 candidates are both live-playable and
+         * probeable (flow-only always; raw-required only when local raw
+         * capabilities permit).  Raw-missing/unsupported stay unselectable
+         * and unprobeable (flags 0), never dropped. */
+        uint8_t flags = (local == D2POLICY_LOCAL_OK)
+                            ? (uint8_t)(POL_CAND_CAN_PLAY | POL_CAND_CAN_PROBE)
+                            : 0u;
         pol_candidate_desc_init(&out->desc[k], (const uint8_t *)e->id, strlen(e->id), e->name,
                                 (uint8_t)POL_ENGINE_D2, POL_PROTO_BIT_TCP, (int16_t)-1, 0, flags,
                                 &out->views[k]);

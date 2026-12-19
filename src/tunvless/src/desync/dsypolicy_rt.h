@@ -111,9 +111,18 @@ void dsypolicy_rt_d2_set_hooks(struct dsypolicy_rt *rt, const d2_io_ops_t *io,
 void dsypolicy_rt_set_fallback_query(struct dsypolicy_rt *rt, dsypolicy_fb_up_fn fn, void *ud);
 int dsypolicy_rt_fallback_up(const struct dsypolicy_rt *rt);
 
-/* Starts the existing learner workers in policy provider mode (fallback
- * configuration only; no new threads/queue).  Returns 0 on success. */
+/* Starts the existing learner workers eagerly in policy provider mode
+ * (existing tests/explicit callers; no new threads/queue).  Returns 0 on
+ * success. */
 int dsypolicy_rt_learner_start(struct dsypolicy_rt *rt, uint32_t mark);
+
+/* PR-7 lazy learner configuration: installs the provider callbacks without
+ * creating worker threads.  The existing 2 workers are created on the first
+ * suitable probe/fallback submission (dsylearn_submit/_probe), used by
+ * desync_tunnel_run_policy when fallback is configured or the policy has
+ * probeable non-legacy candidates (pol_needs_probe_worker).  Returns 0 on
+ * success. */
+int dsypolicy_rt_learner_configure(struct dsypolicy_rt *rt, uint32_t mark);
 
 /* Control events/rows. */
 void dsypolicy_rt_emit_policy(struct dsypolicy_rt *rt);

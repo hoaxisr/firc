@@ -415,10 +415,25 @@ int pol_stream_tried(const struct pol_stream *st);
 /* ---- learner sweep / intro fairness / probe verdict / cooldown ---------- */
 
 /* Returns candidate count (with intro first when offered; at most one intro
- * per call) or 0 when probe gate suppresses new probes.  Marks intro ledger. */
+ * per call) or 0 when probe gate suppresses new probes.  Marks intro ledger.
+ * probe_only jobs (P1 mandatory probe-only, including no-fallback mode) use
+ * the same order (intro candidate first, then the ordinary D1/D2 sweep
+ * order) and the same gate probe_allowed = has_fallback ? fallback_up : 1;
+ * they never mark the ledger when the gate suppresses the sweep. */
 int pol_sweep_plan(struct pol_ctx *p, uint8_t proto, const char *host, uint64_t now_s,
                    int has_fallback, int fallback_up, int probe_only,
                    struct pol_candidate_ref *out, size_t cap);
+
+/* Non-mutating P1 probe-only trigger query: returns 1 with the next
+ * unoffered intro candidate (same conditions as pol_sweep_plan's intro:
+ * non-legacy, not no-op, CAN_PROBE, not cooled down, no host/parent/global
+ * observations for current route+proto, not in the intro ledger) and the
+ * probe gate probe_allowed = has_fallback ? fallback_up : 1 satisfied.
+ * Never marks the intro ledger; the ledger offer is recorded when the
+ * learner worker actually plans the sweep (pol_sweep_plan). */
+int pol_probe_offer_available(struct pol_ctx *p, uint8_t proto, const char *host,
+                              uint64_t now_s, int has_fallback, int fallback_up,
+                              struct pol_candidate_ref *out);
 /* Probe verdict: requires the probe job scope (proto, normalized host) because
  * stats live in host/parent/global keys and the intro ledger is scoped by
  * (proto, route, host).  gen is checked first; stale verdicts change nothing. */

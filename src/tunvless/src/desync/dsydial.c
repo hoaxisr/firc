@@ -400,6 +400,31 @@ static int dsy_fallback_up(void) { return __atomic_load_n(&g_fallback_up, __ATOM
 
 /* ---- policy-mode stream helpers (D1 adapter, PR-6 WP3) ------------------ */
 
+/* PR-7 mandatory P1 probe-only trigger: when a live flow observes a host
+ * whose policy scope still has an unoffered new non-legacy probeable
+ * candidate (pol_probe_offer_available), enqueue a probe_only job for
+ * (proto, host, addr, port) on the existing learner workers (lazy-started on
+ * first suitable submission).  The live flow is never redirected or
+ * duplicated; the probe uses its own separate connection.  Gate:
+ * probe_allowed = has_fallback ? fallback_up : 1, implemented in the policy
+ * core and checked here before submission.  IPv4 targets only: IPv6 TCP is
+ * passed through by dsy_flow_open without policy/SNI observation, and IPv6
+ * QUIC is refused, so live policy flows never observe an IPv6 probe target. */
+static void dsy_pol_maybe_probe(struct dsy_sess *s, enum dsy_proto proto, const char *sni) {
+    if (!dsy_pol_active() || dsy_pinned() || s == NULL || sni == NULL || !sni[0]) return;
+    if (s->v6) return;
+    struct pol_ctx *p = dsy_pol();
+    if (!pol_needs_probe_worker(p)) return;
+    int has_fb = g_fallback_mark != 0;
+    int up = dsy_fallback_up();
+    if (has_fb && !up) return; /* configured fallback down suppresses new probes */
+    struct pol_candidate_ref ref;
+    if (!pol_probe_offer_available(p, dsy_pol_proto(proto), sni, dsy_now_s(), has_fb, up, &ref)) {
+        return;
+    }
+    (void)dsylearn_submit_probe(proto, sni, s->addr, s->port, dsy_now_ms());
+}
+
 static int dsy_pol_begin_stream(struct dsy_sess *s, enum dsy_proto proto, const char *sni,
                                 const struct pol_candidate_ref *front, int learned_boost) {
     char sn[sizeof s->cat.sni];
@@ -430,6 +455,7 @@ static int dsy_pol_begin_stream(struct dsy_sess *s, enum dsy_proto proto, const 
     }
     s->pst_active = 1;
     s->cat_active = 1;
+    dsy_pol_maybe_probe(s, proto, sn);
     return 0;
 }
 
@@ -2723,7 +2749,17 @@ int desync_tunnel_run_policy(const struct tun_cfg *tc, uint32_t mark, uint32_t f
     static struct dialer d;
     d.ops = &desync_dialer;
     d.ctx = rt;
-    if (g_fallback_mark && dsypolicy_rt_learner_start(rt, mark) != 0)
-        fprintf(stderr, "tunvless[warn]: desync policy learner not started\n");
+    /* PR-7 lazy learner: policy Auto never creates learner threads eagerly.
+     * Configure the provider only when there is suitable work: configured
+     * fallback (fallback sweep on first submission) or probeable non-legacy
+     * candidates (P1 probe-only on first live observation).  D1-only legacy
+     * policy without fallback therefore configures nothing and creates zero
+     * learner threads/probes.  The existing 2 workers are created lazily on
+     * the first actually queued suitable submission (dsylearn_submit/_probe). */
+    struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+    if ((g_fallback_mark != 0u || (pol != NULL && pol_needs_probe_worker(pol)))) {
+        if (dsypolicy_rt_learner_configure(rt, mark) != 0)
+            fprintf(stderr, "tunvless[warn]: desync policy learner not configured\n");
+    }
     return stack_run(tc, &d, ready, arg);
 }

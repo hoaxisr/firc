@@ -180,7 +180,7 @@ int main(void) {
     check("learner policy init", 0, rc);
     if (rc != 0) { printf("  why: %s\n", why); d2_registry_free(&reg); return 1; }
     struct pol_ctx *pol = dsypolicy_rt_pol(rt);
-    check("learner policy D1-only needs no worker", 0, pol_needs_probe_worker(pol));
+    check("learner policy mixed fixture has probeable D2", 1, pol_needs_probe_worker(pol));
 
     uint16_t port = 0;
     int lfd = make_listener(&port);
@@ -203,6 +203,10 @@ int main(void) {
     int via0 = dsylearn_via(DSY_TCP, "probe.example.com", mono_ms(), &learning0, &retry0);
     check("learner via reports learning right after submit", 1, via0 == 1 && learning0);
 
+    /* The mixed fixture now offers the probeable D2 intro candidate first;
+     * its stub hello does not parse as a strategy flight so it returns clean
+     * NOT_APPLICABLE without sending on the wire, then the sweep continues
+     * to D1 slot 0 on a fresh connection. */
     int cfd = accept_timeout(lfd, 3000);
     check("learner probe connected", 1, cfd >= 0);
     if (cfd >= 0) {
@@ -216,10 +220,28 @@ int main(void) {
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
+        if (got == 0) {
+            close(cfd);
+            cfd = accept_timeout(lfd, 3000);
+            check("learner D1 probe connected after clean D2 skip", 1, cfd >= 0);
+            got = 0;
+            if (cfd >= 0) {
+                for (int tries = 0; tries < 100 && got < 8; tries++) {
+                    ssize_t r = recv(cfd, buf + got, sizeof buf - got, 0);
+                    if (r > 0) got += (size_t)r;
+                    else if (r == 0) break;
+                    else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+                    struct timespec ts = { 0, 5 * 1000 * 1000 };
+                    nanosleep(&ts, NULL);
+                }
+            }
+        }
         check("learner probe sent control hello (no user bytes)", 8, (long)got);
         static const uint8_t srv[] = { 0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00 };
-        check("learner probe reply sent", (long)sizeof srv, (long)send(cfd, srv, sizeof srv, 0));
-        close(cfd);
+        if (cfd >= 0) {
+            check("learner probe reply sent", (long)sizeof srv, (long)send(cfd, srv, sizeof srv, 0));
+            close(cfd);
+        }
     }
     /* Wait for worker completion: via false once run[] drops the job, then
      * the completion changed event is ready. */
