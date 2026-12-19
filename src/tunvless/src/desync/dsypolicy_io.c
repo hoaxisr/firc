@@ -3193,6 +3193,20 @@ pol_io_saver_t *pol_io_saver_create(const pol_io_saver_config_t *cfg, char *why,
     return s;
 }
 
+static size_t saver_stack_attr_bytes(void)
+{
+    size_t sz = POLICY_SAVER_STACK_ATTR;
+#if defined(_SC_THREAD_STACK_MIN)
+    /* glibc on aarch64/mips/mipsel requires PTHREAD_STACK_MIN (128 KiB);
+     * musl and x86_64 glibc allow the 60 KiB attr below. */
+    long min = sysconf(_SC_THREAD_STACK_MIN);
+    if (min > 0 && (size_t)min > sz) {
+        sz = (size_t)min;
+    }
+#endif
+    return sz;
+}
+
 int pol_io_saver_start(pol_io_saver_t *s, char *why, size_t why_cap)
 {
     why_clear(why, why_cap);
@@ -3225,7 +3239,7 @@ int pol_io_saver_start(pol_io_saver_t *s, char *why, size_t why_cap)
         why_set(why, why_cap, "pthread_attr_init failed");
         return -1;
     }
-    int src = pthread_attr_setstacksize(&attr, POLICY_SAVER_STACK_ATTR);
+    int src = pthread_attr_setstacksize(&attr, saver_stack_attr_bytes());
     if (src != 0) {
         (void)pthread_attr_destroy(&attr);
         pthread_mutex_lock(&s->mu);

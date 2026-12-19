@@ -89,9 +89,12 @@
  *     POLICY_SAVER_STACK (64 KiB): pthread attr is set to
  *     POLICY_SAVER_STACK_ATTR (60 KiB) so the runtime-observed stack
  *     including TLS/pthread overhead stays <= 64 KiB (observed 64,288 B on
- *     Alpine/musl aarch64); one 16 KiB streaming buffer + bounded path/temp
- *     metadata (<= 8 KiB), no per-save heap allocation, snapshot memory is
- *     owned by the provider within POLICY_SNAPSHOT_CAP (1 MiB);
+ *     Alpine/musl aarch64); libc implementations whose runtime
+ *     PTHREAD_STACK_MIN exceeds 60 KiB (glibc aarch64/mips/mipsel: 128 KiB)
+ *     raise the requested attr to that libc floor; one 16 KiB streaming
+ *     buffer + bounded path/temp metadata (<= 8 KiB), no per-save heap
+ *     allocation, snapshot memory is owned by the provider within
+ *     POLICY_SNAPSHOT_CAP (1 MiB);
  *   - request/clear-barrier/cancel are O(1) flag+cond signal, never I/O;
  *     wait_initial/wait_gen/stop are blocking and must be called from the
  *     startup/control/worker thread, never the event loop;

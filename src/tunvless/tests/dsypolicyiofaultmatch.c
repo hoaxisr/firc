@@ -526,8 +526,18 @@ static void saver_basic_startup_stack_stop(void) {
     check("only target file in dir after initial save", 1, count_files(g_dir, &tmps) == 1 && tmps == 0);
 #ifdef __linux__
     size_t stack = pol_io_saver_stack_bytes(s);
-    check("saver thread stack observed <= 64KiB", 1, stack > 0 && stack <= POLICY_SAVER_STACK);
-    if (!(stack > 0 && stack <= POLICY_SAVER_STACK)) printf("     stack=%zu\n", stack);
+    size_t stack_limit = POLICY_SAVER_STACK;
+#if defined(_SC_THREAD_STACK_MIN)
+    long libc_min = sysconf(_SC_THREAD_STACK_MIN);
+    if (libc_min > (long)POLICY_SAVER_STACK_ATTR) {
+        stack_limit = (size_t)libc_min + (POLICY_SAVER_STACK - POLICY_SAVER_STACK_ATTR);
+    }
+#endif
+    check("saver thread stack observed within libc bound", 1,
+          stack > 0 && stack <= stack_limit);
+    if (!(stack > 0 && stack <= stack_limit)) {
+        printf("     stack=%zu limit=%zu\n", stack, stack_limit);
+    }
 #else
     (void)pol_io_saver_stack_bytes(s);
 #endif

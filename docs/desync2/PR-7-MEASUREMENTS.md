@@ -472,7 +472,10 @@ change production routing/iptables/control state.
   `dsypolicyrtmatch`, `dsypolicymemmatch`, `dsypolicyiofaultmatch`, `dsymemimportmatch`,
   `dsypolicyiomatch`, `d2probematch`, `dsyprobe_d2match`, etc.) are in the `tunvless_cross`
   qemu test list for aarch64, mipsel and big-endian mips in `.github/workflows/check-c.yml`;
-  CI results are tracked separately and are not device measurements.
+  CI results are tracked separately and are not device measurements.  The Ubuntu glibc cross
+  toolchains for those three targets define `PTHREAD_STACK_MIN = 128 KiB`; the saver raises its
+  requested stack attr to that libc floor there (musl/production keeps 60 KiB attr under the
+  64 KiB cap), and `dsypolicyiofaultmatch` bounds the observed stack by that floor.
 
 ### 5.1 Common preflight (both devices)
 
