@@ -1,20 +1,25 @@
 # Desync2 PR-6: unified Auto policy contract and design record
 
-This document records the integrated PR-6 contract as implemented on branch
-`desync2/pr-6-policy` at behavior HEAD
-`d8d4046adb016f347bd0caf2e60afe4e6b1455d9` (`feat(desync2): execute live D2
-candidates in policy Auto (PR-6 WP4)`).  The matching documentation commit on
-`desync2/pr-6-docs` adds only `docs/desync2/PR-6-CONTRACT.md`,
-`PR-6-TEST-MATRIX.md`, and `PR-6-PROVENANCE.md`; it changes no production
-source, test, fixture, Makefile, README, swagger, workflow, or plan file, and
-it ran no test, harness, or CI job.  Reported test/verification counts are
-recorded in `PR-6-TEST-MATRIX.md` as historical source-level/reported evidence,
-not as reruns by this docs update.
+This document records the integrated PR-6 contract as implemented through
+integration HEAD `f07ea6353081e6836a997ee09b99b7a86d539f9e`
+(`fix(desync2): stream policy load, harden shutdown/clear and fix WP4 live
+edges`), which adds independent-audit fixes on top of WP4 `d8d4046`.  The
+branch `desync2/pr-6-policy` was pushed to the fork at docs cherry-pick
+`019a4daf04a3923ed6f15cca623380aaf1458415` (`docs(desync2): add PR-6
+contract, test matrix and provenance`, on top of `f07ea63`).  The follow-up
+documentation update on `desync2/pr-6-docs` (on top of `4e06ac0`) changes only
+`docs/desync2/PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, and
+`PR-6-PROVENANCE.md`; it changes no production source, test, fixture,
+Makefile, README, swagger, workflow, or plan file, and it ran no test,
+harness, or CI job.  Reported test/verification counts are recorded in
+`PR-6-TEST-MATRIX.md` as source-level/actual-VM/reported evidence, not as
+reruns by this docs update.
 
 Status vocabulary used below:
 
-- **Implemented at d8d4046** — present in the tracked source/tests at behavior
-  HEAD `d8d4046`.
+- **Implemented at f07ea63** — present in the tracked source/tests through
+  integration HEAD `f07ea63` (including the `d8d4046` WP4 live D2 work and
+  the `f07ea63` audit fixes).
 - **Non-production switch** — behavior reachable only when the `fircd`
   environment sets `FIRC_DESYNC_POLICY=1`; default Auto remains legacy Desync1
   and is unchanged.
@@ -27,7 +32,8 @@ PR-6 commit chain (the provenance record with original pre-rebase SHAs is in
 `dabb3fb -> 1c4e6a3 (WP1) -> d2ccc79 (WP2) -> 62482a1 (frontend prep) ->
 5b56978 -> af2ef14 -> 33c53a3 -> 760585b -> 4269866 -> e864cd8 -> d26489b ->
 8f801bd (T1) -> 4956c42 (B1) -> a554697 (test UAF fix) -> 0722762 (policy
-state/sweep fix) -> d8d4046 (WP4 live D2)`
+state/sweep fix) -> d8d4046 (WP4 live D2) -> f07ea63 (audit fixes) ->
+019a4da (docs cherry-pick)`
 
 The commits `5b56978` through `d26489b` are the PR-5 docs finalization and
 PR-4/5 CI portability/supervisor-test follow-ups that sit between frontend
@@ -39,7 +45,7 @@ and `PR-6-7_IMPLEMENTATION_MAP.md` (§1–§4).
 
 ## 1. Scope and PR-6 boundary
 
-**Implemented at d8d4046 (behind `FIRC_DESYNC_POLICY=1` unless noted).**
+**Implemented at f07ea63 (behind `FIRC_DESYNC_POLICY=1` unless noted).**
 
 PR-6 adds the unified Auto policy path for D1 and live D2 candidates while
 keeping the legacy Desync1 Auto path as the default:
@@ -65,7 +71,14 @@ keeping the legacy Desync1 Auto path as the default:
   `a554697`; promoted policy-state and deferred orphan sweep fix `0722762`);
 - WP4 live D2 execution inside policy Auto (`dsydial.c` WP4 state machine,
   `dsypolicy_rt.c` per-process 1 MiB D2 pool + shared raw lease/fd ledger,
-  `d2policy_adapter.[ch]` CAN_PLAY flags and live wiring, commit `d8d4046`).
+  `d2policy_adapter.[ch]` CAN_PLAY flags and live wiring, commit `d8d4046`);
+- independent-audit fixes (`f07ea63`): streaming `.policy` load directly into
+  the policy core (`pol_io_read_stream_file`/`POL_IO_READ_SINK`), policy
+  signal/main teardown ownership and concurrent-shutdown wait, clear
+  retry after saver snapshot cap pressure, wall-clock cooldown/verdict
+  timestamps, removal of the deferred-redial window, and deferred client FIN
+  preservation through passthrough/continuation paths (see §3.2, §3.5, §5.2,
+  §6.2, §7.3).
 
 **Non-production switch `FIRC_DESYNC_POLICY=1`:**
 
@@ -173,13 +186,16 @@ FDs):
    emits one `bad_config` with `d2_bad_kind(&err)` (`doc_limit`/`set_limit`/
    `other`), reason text, and exits 2 before TUN/ready.
 2. `dsypolicy_rt_init` builds candidate views in frozen runtime order, opens
-   the policy context, loads `.policy` or performs strict `.desync` import or
-   starts empty, starts the single saver thread, and **waits for the initial
-   forced save** before returning.  Any load/import/initial-save failure
-   (including initial `POLICY_IO_FAILED` or `POLICY_IO_DURABILITY_UNKNOWN`)
-   emits `bad_config` kind `other` with the reason text, frees the registry
-   and exits 2 before TUN/ready.  A corrupt `.policy` or corrupt import
-   `.desync` never overwrites `.policy` and never falls back to import.
+   the policy context, loads `.policy` via streaming
+   `pol_io_read_stream_file` directly into the policy core (one header/entry/
+   intro at a time; unknown IDs filtered inline with diagnostics; §3.2) or
+   performs strict `.desync` import or starts empty, starts the single saver
+   thread, and **waits for the initial forced save** before returning.  Any
+   load/import/initial-save failure (including `POL_IO_READ_SINK`, initial
+   `POLICY_IO_FAILED` or `POLICY_IO_DURABILITY_UNKNOWN`) emits `bad_config`
+   kind `other` with the reason text, frees the registry and exits 2 before
+   TUN/ready.  A corrupt `.policy` or corrupt import `.desync` never
+   overwrites `.policy` and never falls back to import.
 3. Emits `{"type":"policy","state":"active","path":"<policy path>",
    "durableGen":N,"lastSaveError":""}` (`dsypolicy_rt_emit_policy`).
 4. If `--desync2-await-start`: emits `{"type":"d2_prepared"}` and blocks in
@@ -187,13 +203,19 @@ FDs):
    read error, CRLF, bad/overlong line emits `bad_config` kind `other`
    (`"Desync2 start handshake aborted or refused before d2start"`), releases
    runtime/registry and exits 2 without TUN/ready.
-5. Installs the signal stop hook (`desync_tunnel_stop`) and calls
+5. Installs the policy stop-begin/stop hooks (`policy_stop_begin` via
+   `g_stop_begin` before `stack_stop`, `policy_stop_hook` via `g_stop_hook`
+   after `stack_stop`; `run_desync_policy` owns normal teardown and
+   `desync_tunnel_run_policy` no longer performs an inner stop) and calls
    `desync_tunnel_run_policy` → `stack_run`: TUN setup, then the ready
    callback emits `{"type":"ready","dev":...,"tcpPort":...}`, emits recent
    memory rows (`desync_tunnel_snapshot` → `dsypolicy_rt_emit_recent`), and
    starts the stdin control/echo thread with policy hooks
    (`ctl_start_map_policy`: seq clear hook, epoch, fallback; no legacy bare
-   `clear` hook).
+   `clear` hook).  Signal/main teardown ownership is single-owner (§3.5):
+   if a signal begins the stop, the stop waiter runs final shutdown and
+   `_exit(0)` while main does not free rt/registry and waits; if main is
+   already tearing down, the waiter waits for main_done before `_exit(0)`.
 
 Handshake order is therefore: policy event → `d2_prepared` → `d2start` → TUN →
 `ready` → memory rows.  The supervisor sends `d2start\n` on `d2_prepared`
@@ -231,30 +253,56 @@ as legacy `.desync`):
 
 ### 3.2 Strict streaming reader and unknown-ID filtering
 
-`pol_io_read_file` (used only by the child, never by backend):
+Both readers (child runtime and codec tests/encoder) use the same strict
+two-pass validation; the runtime uses the streaming variant so load memory
+does not retain a full decoded document:
 
-- opens `O_RDONLY|O_CLOEXEC`, requires a regular file, size ≥ 23 and ≤ 16 MiB;
-- pass 1 with one fixed `POLICY_IO_BUF = 16 KiB` buffer validates
-  magic/version/flags/header bounds, size, whole-file CRC, EOF/trailing bytes
-  and `fstat`/path stat fingerprint;
-- pass 2 with one fixed 16 KiB buffer validates every structure/order/bound
-  into a bounded staging pool (`POLICY_IO_STAGING_CAP = 4 MiB` default,
-  caller can lower), rechecks body CRC/trailer and rechecks `fstat`/path
-  stat/EOF so a file changed during read fails;
-- result enum distinguishes `OK`, `MISSING` (ENOENT/ENOTDIR), `IO`,
-  `TOO_LARGE`, `BAD`, `OOM`, `INVAL`; on failure staging is freed and output
-  zeroed;
-- after a successful strict read, `pol_io_doc_filter_unknown` drops baseline
-  IDs and stat IDs not present in current candidates and drops entries left
-  with zero stats; this is not corruption and logs a debug diagnostic with
-  counts; TOMBSTONE/empty docs are unchanged; next save writes the cleaned
-  document.
+- **Runtime streaming reader `pol_io_read_stream_file`** (new in `f07ea63`,
+  `dsypolicy_io.[ch]`): opens `O_RDONLY|O_CLOEXEC`, requires a regular file of
+  size ≥ 23 and ≤ 16 MiB; pass 1 validates magic/version/flags/header bounds,
+  size, whole-file CRC32, EOF/trailing bytes and `fstat`/path stat
+  fingerprint with one fixed `POLICY_IO_BUF = 16 KiB` buffer; pass 2 with one
+  fixed 16 KiB buffer validates every structure/order/bound and rechecks body
+  CRC/trailer and `fstat`/path stat/EOF so a file changed during read fails.
+  It emits callbacks one item at a time through `pol_io_stream_ops_t`
+  (`header` → one `entry` per entry → one `intro` per intro → `finish`) into
+  a transient per-item staging arena bounded by `opts->staging_cap` (default
+  `POLICY_IO_STAGING_CAP = 4 MiB`; one valid entry/item is far below that,
+  and an oversized single item fails with `TOO_LARGE`); pointers passed to a
+  callback are valid only for that callback and the arena is reset between
+  items.  A non-zero callback return stops the read preserving its `why` and
+  yields the new result `POL_IO_READ_SINK`.  Result enum: `OK`, `MISSING`
+  (ENOENT/ENOTDIR), `IO`, `TOO_LARGE`, `BAD`, `OOM`, `SINK`, `INVAL`.
+  Startup memory peak is the policy live pool plus one transient item
+  staging arena plus the 16 KiB read buffer (and small fixed comparison
+  state), not full-document staging plus a live deep copy.
+- **Runtime load callbacks** (`rt_stream_header/entry/intro/finish` in
+  `dsypolicy_rt.c`; `rt_load_policy_doc` removed): the header callback filters
+  unknown baseline IDs and calls `pol_load_begin`; the entry callback drops
+  unknown stat IDs, counts diagnostics, skips entries left with zero stats
+  and calls `pol_load_entry`; the intro callback calls `pol_load_intro`; the
+  finish callback calls `pol_load_finish` after the reader's final
+  CRC/EOF/fstat validation.  Diagnostics are logged once with
+  `(baseline/stats/entries)` counts; unknown IDs are not corruption;
+  TOMBSTONE/empty documents remain valid and next save writes the cleaned
+  state.
+- **Legacy/in-memory reader `pol_io_read_file`** is retained for codec tests
+  and the encoder/tests (not used by the runtime load path): it reads the
+  same format into a full `pol_io_doc_t` bounded by the full-document staging
+  cap (`POLICY_IO_STAGING_CAP = 4 MiB` default), and callers may apply
+  `pol_io_doc_filter_unknown` afterward.  On failure staging is freed and
+  output zeroed.
+- The streaming path removes the old full-document-staging cap asymmetry that
+  failed reload for large live states: `dsypolicyrtmatch`'s
+  `test_large_policy_reload_roundtrip` saves and reloads 600 hosts × 46 TCP
+  D1 candidates (reported live 2,092,824 B, `.policy` file 2,338,031 B) with
+  matching entries/live bytes/baseline 71.
 
 ### 3.3 Load, import and lifecycle matrix
 
 | Situation | Implemented child/backend behavior |
 | --- | --- |
-| Valid `.policy` exists (normal, empty, or TOMBSTONE) | Strict read + unknown-ID filter + `pol_load_begin/entry/intro/finish`; `.desync` is never opened.  TOMBSTONE is accepted as valid empty: baseline is rebuilt from the current 71 D1 descriptors (NULL baseline → default D1 baseline), the TOMBSTONE bit is cleared in memory while CLEARED remains, and the initial save before ready writes a normal file with baseline 71 and no TOMBSTONE flag. |
+| Valid `.policy` exists (normal, empty, or TOMBSTONE) | Strict streaming `pol_io_read_stream_file` + inline unknown-ID filter callbacks + `pol_load_begin/entry/intro/finish` one item at a time; `.desync` is never opened.  TOMBSTONE is accepted as valid empty: baseline is rebuilt from the current 71 D1 descriptors (NULL baseline → default D1 baseline), the TOMBSTONE bit is cleared in memory while CLEARED remains, and the initial save before ready writes a normal file with baseline 71 and no TOMBSTONE flag. |
 | `.policy` missing, valid legacy `.desync` present | `dsymem_import_read` strictly imports `.desync` read-only (see §3.4); slot→D1 candidate ID mapping includes slot 0 and drops unknown/out-of-range slots with diagnostics; token/updated/switched/hosts/s/n/ewma/reason are copied; TTL-expired entries are dropped; unknown slots drop; entries with no stats are not retained; `.desync` bytes and mtime are unchanged (normal kernel reads may update atime); initial durable save creates valid `.policy` with baseline 71 before ready. |
 | `.policy` missing, `.desync` corrupt/unsupported/wrong version/non-regular/oversize/changed during read | Import fails; startup fails `bad_config` kind `other` with the import reason; `.policy` is not created or changed; `.desync` is never modified; no fallback to empty or legacy state. |
 | Neither file exists (or `.desync` missing ENOENT/ENOTDIR) | Starts empty with the default 71-ID D1 baseline; initial save creates a valid `.policy` before ready (marks initialization so later `.desync` is not imported). |
@@ -327,6 +375,13 @@ unchanged and not called by the policy path:
   with `gen < clear_gen`, aborts an in-flight stale pre-rename write with temp
   cleanup, forces a save of a snapshot with `gen >= clear_gen`; `wait_gen`
   returns OK only after a save with `gen >= clear_gen` completed dir fsync.
+- Snapshot-cap clear retry (`f07ea63`): `dsypolicy_rt_clear` retries a
+  `POL_ERR_CAP` clear up to 3 tries; after each cap failure it calls
+  `pol_io_saver_cancel()` and waits (1 s per try, 1 ms poll) until
+  `pol_accounting().snapshots == 0` before retrying the learner/policy wipe,
+  so a saver COW snapshot pinning > 1 MiB does not cause a spurious clear
+  error.  The `dsy reset` event is emitted only when a try's `pol_clear_begin`
+  succeeds.
 - Initial save: `dsypolicy_rt_init` starts the saver and waits for it before
   returning; any non-OK result fails child startup before `d2_prepared`/ready
   (an initial `POLICY_IO_DURABILITY_UNKNOWN` fails startup even though the
@@ -336,11 +391,25 @@ unchanged and not called by the policy path:
   the saver abruptly.
 - Periodic/stop save errors: surfaced via `policy` event/`policyError`; stop
   performs final forced save (`pol_shutdown` → hooks shutdown → saver
-  `stop(final_save=1)` join) and logs a warning on failure; `dsypolicy_rt_shutdown`
-  is idempotent, stops learner, frees the D2 pool only when no live pool blocks
-  remain (normal teardown closes sessions first), finalizes saver/policy;
-  `dsypolicy_rt_free` releases policy, saver, candidate arrays, pool and
-  mutexes (never frees the borrowed registry).
+  `stop(final_save=1)` join) and logs a warning on failure.
+- Shutdown ownership (`f07ea63`): `dsypolicy_rt_shutdown` uses a state
+  machine 0/1/2 plus `shutdown_cv`: `state 2` returns immediately; `state 1`
+  (a concurrent caller, e.g. signal stop waiter vs main teardown) waits on
+  `shutdown_cv` until the first shutdown completes before returning; the
+  owner performs final save, stops learner, frees the D2 pool only when no
+  live pool blocks remain (normal teardown closes sessions first), finalizes
+  saver/policy, then sets state 2 and broadcasts.  In `main.c`
+  `policy_stop_begin` runs before `stack_stop(200)`; if a signal begins the
+  stop, `policy_stop_hook` after `stack_stop` owns `desync_tunnel_stop()`
+  and `_exit(0)` while main waits without freeing rt/registry; if main is
+  already tearing down, the waiter waits for `g_pol_main_done` before
+  `_exit(0)`; main sets `g_pol_main_done` after shutdown/free/registry
+  release.  `desync_tunnel_run_policy` no longer calls an inner stop on
+  return.  `dsypolicy_rt_free` is called after the completed shutdown and
+  releases policy, saver, candidate arrays, pool, `shutdown_cv` and mutexes
+  (never frees the borrowed registry).  `dsypolicyrtmatch` covers this with
+  `test_concurrent_shutdown_waits` (second caller waits >= 30 ms while a
+  learner-stop stub delays the first by 80 ms).
 
 ### 3.6 File ownership, mode switch and removal cleanup
 
@@ -428,8 +497,11 @@ unchanged and not called by the policy path:
     arms; QUIC path uses `dsy_qpass`; learner probe sends control hello directly
     without `dsyl_play_bounded`; slot 0 rows keep numeric `id:0`/legacy slot.
 - Live integration in `dsydial.c`: policy-mode helpers centralize stream begin
-  (lowercased SNI, release previous stream lease), verdict application, and
-  idempotent release on close/take/clear/fallback/new race; `dsy_play_current_policy`
+  (lowercased SNI, release previous stream lease), verdict application
+  (`dsy_pol_verdict_call` passes wall-clock `now_s` and `now_s * 1000` to
+  `pol_stream_verdict`; WP4 local errors pass wall-clock `now_s * 1000` to
+  `pol_local_unavailable`, matching policy selection's wall-clock conversion,
+  `f07ea63`), and idempotent release on close/take/clear/fallback/new race; `dsy_play_current_policy`
   uses `pol_stream_next` and drains D1 candidates plus D2 live candidates;
   policy results apply via `pol_stream_verdict`; stale verdicts log and
   release; `dsy_relearn` submits learner jobs only as legacy; `dsy_tick`
@@ -521,7 +593,10 @@ strings use `ctl_json_str_trunc` (JSON escaping of `"`/`\`/control chars as
   echoes the full uint64 seq.
 - The child's `dsypolicy_rt_clear` runs on the stdin control thread (off the
   stack event loop); the blocking saver barrier wait is therefore off the
-  network event loop.
+  network event loop.  On `POL_ERR_CAP` from snapshot pins it retries up to 3
+  times, canceling the saver and waiting up to 1 s per try for
+  `pol_accounting().snapshots == 0` before retrying (§3.5); `dsy reset` is
+  emitted only after a retry/wipe succeeds.
 - `epoch <token>` (token 1..15 printable excluding space/slash) calls
   `dsypolicy_rt_epoch`: under learner lock invokes `pol_epoch_token`; if the
   token changed, policy gen++/save_gen++, clears `fb_silent`/marks pending,
@@ -634,7 +709,9 @@ legacy Auto paths); identity is `(key, proto, engine, strategyId)`.
   - `firc_tunrun_desync_clear_begin` → `firc_tunsup_policy_clear`: allocates
     next monotonic slot seq, queues `clear <seq>\n` FIFO, sets pending and a
     timeout (`CLEAR_TIMEOUT_S = 5 s` default × `second_ms`, test seam) and
-    returns `FIRC_DESYNC_CLEAR_QUEUED`;
+    returns `FIRC_DESYNC_CLEAR_QUEUED`; the child clear path retries cap
+    pressure after saver cancel/snapshot release (up to 3 tries, §3.5) before
+    reporting failure/`dsy reset`;
   - HTTP handler calls `firc_http_res_defer(res, clear_call_client_left,
     call)`; the deferred response stays open until the matching
     `policy_op` (op clear, same seq) arrives, timeout, child exit/stop or
@@ -825,13 +902,16 @@ D1-only).
   `dsy_d2_stale_cancel`: cancel/release attempt, close fd if still owned,
   release stream lease, dead; no stats, no writes).  Each step calls
   `d2_attempt_due` once under `d2_mu` (one nonblocking step, no wait); active
-  forwards next timer (`next_ms`, clamped) through `dsy_due`, with the
-  stack's arm/redial handling (`d2_fm_armed`, `d2_redial_pending` 0 ms kick so
-  redial happens on the next loop turn); terminal results are released and
-  classified.
+  forwards next timer (`next_ms`, clamped) through `dsy_due`; terminal results
+  are released and classified.  The former deferred-redial window
+  (`d2_fm_armed`/`d2_redial_pending` and the 0 ms `due` kick) was removed in
+  `f07ea63`: `dsy_send`, `dsy_due` and `dsy_read` return `SEND_REDIAL`
+  directly (transport-retry test calls one `ops->due` and expects
+  `SEND_REDIAL` immediately).
 - **Release** (`dsy_d2_release_attempt`): under `d2_mu`, peeks result; on
-  `D2_RESULT_APPLIED`, if client FIN was seen calls `d2_attempt_finish` and
-  records `d2_fin_failed` on failure; then `d2_attempt_take_raw_lease` is
+  `D2_RESULT_APPLIED`, if client FIN was seen calls `d2_attempt_finish`,
+  records `d2_fin_failed` on failure and clears `fin_want` on success; then
+  `d2_attempt_take_raw_lease` is
   called **before** `d2_attempt_close` and any still-active token is copied
   into the compact session fields (`raw_lease_owner/bytes/id/active`); closes
   attempt, syncs `s->fd` from `d2_attempt_fd` (engine-closed fd sets -1),
@@ -852,14 +932,18 @@ D1-only).
     due/relay path (`dsy_flush_post`) after the reply/win, exactly once, and
     never replayed on another connection.
   - `D2_RESULT_NOT_APPLICABLE` (clean pre-mutation): record
-    `POL_NOT_APPLICABLE` for the D2 candidate (no stats/tried/loss), try the
-    next policy candidate on the same pristine fd; if stream stale/error or
-    exhausted without any tried attempts, pass the original saved flight
+    `POL_NOT_APPLICABLE` for the D2 candidate (no stats/tried/loss); if client
+    FIN was seen (`fin_want`), pass the original saved flight through
+    immediately and let the deferred FIN close the write side; otherwise try
+    the next policy candidate on the same pristine fd; if stream stale/error
+    or exhausted without any tried attempts, pass the original saved flight
     through untouched (`dsy_passthru_d2`); if candidates were tried and all
     failed, the existing FSM failure/redial path applies.
   - `D2_RESULT_LOCAL_ERROR_CLEAN` (pre-mutation): record `POL_LOCAL_ERROR`
-    with `mutated=0` (no stats), apply `pol_local_unavailable` 60 s runtime
-    cooldown, stop candidate iteration and pass the original saved flight
+    with `mutated=0` (no stats), apply `pol_local_unavailable` with wall-clock
+    `now_s * 1000` (60 s runtime cooldown; this matches policy selection's
+    wall-clock `now_s → ms` conversion and cooled D2 is skipped on the next
+    stream), stop candidate iteration and pass the original saved flight
     through on the pristine fd (`PH_PASS`); later server data does not record
     D1/D2 stats for that flow.
   - `D2_RESULT_LOCAL_ABORT` (post-mutation local failure): record
@@ -886,9 +970,22 @@ D1-only).
 - **FIN/read/close/clear/take**:
   - `dsy_finish` while `PH_D2`: records `fin_want`; calls engine finish only
     when phase is `COMMITTED` (post-commit deferred SHUT_WR until APPLIED);
-    failure is fatal; on APPLIED release calls finish if `fin_want` was set and
-    a failure aborts; after APPLIED/relay, shutdown uses the runtime D2 io
-    table when in policy D2 mode.
+    failure is fatal; on APPLIED release calls finish if `fin_want` was set,
+    clears `fin_want` on success and a failure aborts; after APPLIED/relay,
+    shutdown goes through `dsy_shutdown_write` (runtime D2 io table when in
+    policy D2 mode).
+  - Deferred client FIN preservation (`f07ea63`, `dsy_shutdown_write` +
+    `dsy_flush_fin_if_idle`): if the client half-closed (FIN) during a D2
+    attempt and the flow leaves `PH_D2` without an APPLIED engine finish
+    (passthrough, `LOCAL_ERROR_CLEAN`, `NOT_APPLICABLE`, or D1/fallback
+    continuation after replay), `fin_want` remains pending until all queued
+    first-flight/post bytes have been flushed, then `shutdown(fd, SHUT_WR)`
+    is sent exactly once and `fin_want` is cleared; `dsy_passthru_d2`,
+    D1/slot-0/fallback play paths and `dsy_due_core` (when `PH_PASS`/
+    `PH_PLAYED` and idle) invoke `dsy_flush_fin_if_idle`.  New WP4 loopback
+    scenarios `fin-local` and `fin-na` (`SC_D2_FIN`) verify the server sees the
+    exact flight followed by EOF, exactly one shutdown, unchanged stats and
+    clean pool/raw ledger.
   - `dsy_read` while `PH_D2`: stale generation cancels; server-first handled
     before commit; otherwise advances one due step and then reads/classifies
     the first reply; stale win/alert verdict after clear closes the mutated fd
@@ -908,19 +1005,28 @@ D1-only).
     release rejects in tests.
   - Stale/clear/verdict stale on active attempts cancels without further
     writes (mutated fd closed abortively by engine/cancel path where
-    applicable); session `d2_flow`/`d2_replayable`/`d2_fm_armed`/
-    `d2_redial_pending`/`fin_want`/`d2_fin_failed` reset on flow open/clear/close.
+    applicable); session `d2_flow`/`d2_replayable`/`fin_want`/
+    `d2_fin_failed` reset on flow open/clear/close.
 - **D1 policy/manual/legacy untouched**: D1 candidates continue through the
   same policy stream/adapter; manual D1 pinned and manual D2 paths never set
   `g_rt`/policy mode and keep their own ownership/argv/no-policy behavior;
   legacy Auto without the switch never enters policy code.
 
-## 8. Memory budgets and caps (actual constants at d8d4046)
+## 8. Memory budgets and caps (actual constants at f07ea63)
 
 These are structural/accounted limits, not RSS measurements; allocator
 metadata, small control headers, TLS/pthread runtime overhead and kernel
 socket buffers are outside the accounted numbers.  Never claim
 `RSS <= reservation`.
+
+Startup policy load uses `pol_io_read_stream_file` with one-item transient
+staging bounded by `staging_cap` (default `POLICY_IO_STAGING_CAP = 4 MiB`;
+one valid entry/item is far smaller) plus one fixed `POLICY_IO_BUF = 16 KiB`
+read buffer and small fixed comparison state, so the peak during reload is the
+policy live pool plus one transient item rather than a full-document staging
+copy plus a live deep copy.  `test_large_policy_reload_roundtrip` in
+`f07ea63` saves/reloads 600 hosts × 46 TCP D1 candidates (reported live
+2,092,824 B; `.policy` file 2,338,031 B) successfully.
 
 | Component | Constant / bound | Value | Source |
 | --- | --- | --- | --- |
@@ -930,7 +1036,7 @@ socket buffers are outside the accounted numbers.  Never claim
 | Baseline IDs / opaque ID max / key / token / reason | `POLICY_MAX_BASELINE`, `POLICY_ID_MAX`, `POLICY_KEY_MAX`, `POLICY_TOKEN_MAX`, `POLICY_REASON_MAX` | 256 / 128 / 288 / 15 / 24 (incl. NUL) | `dsypolicy.h` |
 | Hosts per entry / core hostkey | `POLICY_HOSTS_MAX`, `POLICY_HOSTKEY_MAX` (core) | 8 / 96 (wire 1..95) | `dsypolicy.h`, `dsypolicy_io.h` |
 | Concurrency / local cooldown / TTL | `POLICY_MAX_CONCURRENT`, `POLICY_ACT_GLOBAL`, `POLICY_ACT_MAX`, `POLICY_LOCAL_COOLDOWN_MS`, `POLICY_TTL_S` | 2 per key / 32 global / 64 slots / 60 s / 86400 s | `dsypolicy.h` |
-| Policy file max / strict read buffer / staging cap | `FIRC_POLICY_FILE_MAX`, `POLICY_IO_BUF`, `POLICY_IO_STAGING_CAP` | 16 MiB / 16 KiB / 4 MiB | `policy_file.h`, `dsypolicy_io.h` |
+| Policy file max / strict read buffer / staging cap | `FIRC_POLICY_FILE_MAX`, `POLICY_IO_BUF`, `POLICY_IO_STAGING_CAP` | 16 MiB / 16 KiB / 4 MiB (one-item transient staging in runtime streaming reader; full-doc staging only in retained `pol_io_read_file` for codec tests/encoder) | `policy_file.h`, `dsypolicy_io.h` |
 | Wire stats per entry | `POLICY_FORMAT_MAX_STATS` (io.h) vs core (dsypolicy.h) | 1024 wire structural / 256 core | `dsypolicy_io.h`, `dsypolicy.h` |
 | Saver thread stack | `POLICY_SAVER_STACK`, `POLICY_SAVER_STACK_ATTR` | hard 64 KiB / attr 60 KiB | `dsypolicy_io.h` |
 | Saver save interval | `POLICY_SAVE_INTERVAL_S` | 600 s | `dsypolicy_io.h` |
@@ -1036,6 +1142,22 @@ supervisor B-4 ledger/last-good machinery without changing them.
   pre-existing proxy.c warnings; sanitizers unavailable there) while
   T1/WP4 tunvless clang ASan runs were reported; new PR-6 tunvless tests are
   in `UNIT`/`make test` but were not added to the `tunvless_cross` qemu test
-  list in `.github/workflows/check-c.yml` at d8d4046.  Remote fork CI for PR-6
-  and the final independent audit were pending at documentation time; see
-  `PR-6-TEST-MATRIX.md` for exact reported counts and unverified rows.
+  list in `.github/workflows/check-c.yml` at f07ea63.  A full tunvless
+  `-Werror` build on `f07ea63` was reported clean; actual VM runs on
+  `f07ea63` reported `dsypolicyrtmatch` 182/0 and `dsypolicyd2livematch`
+  337/0 plus the other policy suites (see `PR-6-TEST-MATRIX.md`).  Branch
+  `desync2/pr-6-policy` was pushed to the fork at `019a4da`; CI run
+  `50424642404` was dispatched and still in progress at documentation time,
+  and independent audit follow-ups/verifier were pending.  No CI pass, final
+  GO, or final independent-audit result is claimed here.
+- **Audit blockers resolved in `f07ea63` (not limitations anymore):** the
+  previous full-document staging/live-deep-copy reload failure for large
+  policy states, shutdown/free race between signal waiter and main teardown,
+  spurious clear `POL_ERR_CAP` under a pinning saver snapshot, monotonic/wall
+  cooldown clock mismatch, deferred-redial window, and lost client FIN on
+  D2 passthrough/continuation paths are fixed in `f07ea63` with tests
+  (`test_large_policy_reload_roundtrip`, `test_concurrent_shutdown_waits`,
+  `test_clear_waits_for_snapshot_release`, WP4 wall-clock cooldown assertions,
+  direct `SEND_REDIAL`, `SC_D2_FIN` `fin-local`/`fin-na`, and the
+  `dsypolicymemmatch` first-context leak fix).  Remaining PR-7/device/CI
+  gates above still apply.

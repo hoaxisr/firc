@@ -1,13 +1,18 @@
 # Desync2 PR-6: provenance, commit lineage and fixture record
 
 This record covers the PR-6 unified Auto policy implementation, tests,
-frontend prep, backend/API integration and WP4 live D2 execution on branch
-`desync2/pr-6-policy` at behavior HEAD
-`d8d4046adb016f347bd0caf2e60afe4e6b1455d9`.  The docs-only commit on
-`desync2/pr-6-docs` adds `PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, and this
-file; it changes no code, test, fixture, Makefile, README, swagger, workflow,
-or plan file.  Behavioral statements and reported counts below refer to
-`d8d4046` and reported verification notes, not to a rerun by the docs update.
+frontend prep, backend/API integration, WP4 live D2 execution, and the
+subsequent independent-audit fixes on branch `desync2/pr-6-policy` at
+integration HEAD `f07ea6353081e6836a997ee09b99b7a86d539f9e`
+(`fix(desync2): stream policy load, harden shutdown/clear and fix WP4 live
+edges`), with the initial PR-6 docs cherry-picked as
+`019a4daf04a3923ed6f15cca623380aaf1458415`.  The follow-up docs commit on
+`desync2/pr-6-docs` (on top of `4e06ac0`) changes only
+`docs/desync2/PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, and this file; it
+changes no code, test, fixture, Makefile, README, swagger, workflow, or plan
+file.  Behavioral statements and reported counts below refer to `f07ea63`
+(or the historical `d8d4046` integration-verifier facts where explicitly
+labeled) and reported verification notes, not to a rerun by the docs update.
 
 ## 1. Commit lineage
 
@@ -16,7 +21,12 @@ PR-6 starts from behavior base `dabb3fb03a714677d59d39f2caee9de5c9d863f2`
 
 `dabb3fb -> 1c4e6a3 -> d2ccc79 -> 62482a1 -> 5b56978 -> af2ef14 -> 33c53a3 ->
 760585b -> 4269866 -> e864cd8 -> d26489b -> 8f801bd -> 4956c42 -> a554697 ->
-0722762 -> d8d4046`
+0722762 -> d8d4046 -> f07ea63 -> 019a4da`
+
+The original documentation-only commits are `4e06ac0` on `desync2/pr-6-docs`
+(initial PR-6 docs) and its integration cherry-pick `019a4da` on
+`desync2/pr-6-policy`; this follow-up docs commit sits on `4e06ac0` in the
+docs worktree and was not yet cherry-picked into integration at doc time.
 
 | Commit | Role | Notes |
 | --- | --- | --- |
@@ -36,7 +46,9 @@ PR-6 starts from behavior base `dabb3fb03a714677d59d39f2caee9de5c9d863f2`
 | `a554697f60b5eeb8d4b701566dfa4730a1e06119` | Strategy test UAF fix | One-line ordering fix in `test_tunnel_strategy.c` for sanitizer cleanliness. |
 | `07227624e4850d7467cb64bc85c28d13a5e66d50` | PR-6 defect fix | Preserve promoted overlap policy state and defer orphan `.policy` sweep until child gone/reaped; tests/fake child. |
 | `d8d4046adb016f347bd0caf2e60afe4e6b1455d9` | PR-6 WP4 live D2 Auto | Live D2 execution in policy Auto, separate D2 pool + shared raw ledger, CAN_PLAY flags, loopback D2 live test; original pre-rebase commit `e8a8bbc3f6168c2a6932483c7d0ca46b30f7495c` (on `desync2/pr-6-tunvless`, child of `8f801bd`). |
-| this docs commit | PR-6 docs | Adds only `docs/desync2/PR-6-{CONTRACT,TEST-MATRIX,PROVENANCE}.md`; no code/test/fixture/build changes. |
+| `f07ea6353081e6836a997ee09b99b7a86d539f9e` | PR-6 audit fixes | Child of `d8d4046`: streaming policy load (`pol_io_read_stream_file`/`POL_IO_READ_SINK`), signal/main shutdown ownership + concurrent shutdown wait, clear cap retry with snapshot release, `pol_free` leak fix, WP4 wall-clock cooldown, deferred-redial removal, deferred client FIN preservation; tests extended. |
+| `019a4daf04a3923ed6f15cca623380aaf1458415` | Initial PR-6 docs cherry-pick | Child of `f07ea63`: cherry-pick of docs commit `4e06ac0` (`PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, `PR-6-PROVENANCE.md` only); fork branch `desync2/pr-6-policy` pushed here. |
+| this docs commit | PR-6 docs follow-up | On top of `4e06ac0` on `desync2/pr-6-docs`; updates only the three PR-6 docs for `f07ea63`/`019a4da`; no code/test/fixture/build changes; not yet cherry-picked into integration at doc time. |
 
 ### 1.1 Original/side-branch commits and base anomalies
 
@@ -49,15 +61,18 @@ PR-6 starts from behavior base `dabb3fb03a714677d59d39f2caee9de5c9d863f2`
 - WP4 original `e8a8bbc` sits on `desync2/pr-6-tunvless` as a child of
   `8f801bd` (before B1 `4956c42`, UAF fix and `0722762`); integrated WP4
   `d8d4046` is a child of `0722762` and includes backend policy tests/fixes
-  in the same tree.
+  in the same tree.  `f07ea63` is a child of `d8d4046`; the docs cherry-pick
+  `019a4da` is a child of `f07ea63`; the docs worktree follow-up commit is a
+  child of `4e06ac0` on `desync2/pr-6-docs`.
 - **PR-0 baseline is a separate history line.**  `desync2/pr-0-baseline` is
   at `743eff32b69763525c57c6ad89f45d6b5d751fd0`; `git merge-base --is-ancestor
-  desync2/pr-0-baseline d8d4046` is false.  PR-0 files (`dsyautoref.c`,
+  desync2/pr-0-baseline f07ea63` is false.  PR-0 files (`dsyautoref.c`,
   `desync1-auto-ref.txt`, `dsymemgolden.c`, `desync1-memory-v3.bin`,
   `desync1-baseline.txt`) are not in this tree and are not merged/pushed into
   PR-6.  Combined PR-0 oracle verification injected those files unchanged
-  into a scratch combined tree; outputs/hashes are listed below and in
-  `PR-6-TEST-MATRIX.md` §4.2.
+  into a scratch combined tree (reported on `d8d4046`, not rerun on
+  `f07ea63`); outputs/hashes are listed below and in `PR-6-TEST-MATRIX.md`
+  §4.2.
 - `5b56978` is a docs-only PR-5 docs finalization commit placed after PR-6
   frontend prep in this branch's commit order; PR-5 behavior remains at
   `dabb3fb`.  The subsequent six commits (`af2ef14`..`d26489b`) are
@@ -122,7 +137,10 @@ new production runtime dependency.
 - `src/tunvless/src/desync/dsypolicy_io.h`, `dsypolicy_io.c` — `.policy`
   wire format/limits, streaming writer/canonical encoder, strict two-pass
   reader, unknown-ID filter, EWMA helpers, CRC, COW saver thread with clear
-  barrier/cancel/initial/final saves and error distinctions.
+  barrier/cancel/initial/final saves and error distinctions.  `f07ea63` adds
+  the runtime streaming reader `pol_io_read_stream_file`,
+  `pol_io_stream_ops_t`, and `POL_IO_READ_SINK` here while retaining
+  `pol_io_read_file` for codec tests/encoder (see §3.8).
 - `src/tunvless/src/desync/dsymem.h`, `dsymem.c` — additive strict read-only
   `.desync` v3 import API (`dsymem_import_read`, visitor/hooks; legacy code
   above untouched, only new code appended).
@@ -159,7 +177,9 @@ new production runtime dependency.
   classification helpers.
 - `src/tunvless/src/desync/dsypolicy_rt.[ch]` — policy runtime init/load/
   import/initial save wait/status events/rows/control helpers/learner
-  provider hooks/shutdown; extended in WP4 with D2 pool/ledger/hooks.
+  provider hooks/shutdown; extended in WP4 with D2 pool/ledger/hooks and in
+  `f07ea63` with streaming load callbacks, shutdown state/cv, and clear cap
+  retry (see §3.8).
 - `src/tunvless/src/desync/dsydial.c`, `dsydial.h` — policy-mode stream
   lifecycle, D1 adapter integration, row/tick/save/epoch/clear/fallback/
   shutdown delegation, policy runner (`desync_tunnel_run_policy`,
@@ -182,7 +202,8 @@ new production runtime dependency.
 - New tests: `ctlnodesseqmatch.c` (7), `d2policy_adaptermatch.c` (86),
   `dsyadapter_d1match.c` (95), `dsypolicyctlmatch.c` (26),
   `dsypolicyd1match.c` (167), `dsypolicylearnmatch.c` (21),
-  `dsypolicylivematch.c` (30), `dsypolicyrtmatch.c` (151).
+  `dsypolicylivematch.c` (30), `dsypolicyrtmatch.c` (151 at T1; 182 after
+  `f07ea63` additions).
 
 ### 3.5 B1 backend integration (`4956c42`, orig `a028f05`)
 
@@ -257,21 +278,81 @@ new production runtime dependency.
   pool stats, pool teardown on shutdown/free.
 - `src/tunvless/src/desync/dsydial.c` — WP4 live D2 state in `struct dsy_sess`
   (`d2att`, compact raw lease token fields, `flight_hello_n`, `d2_flow`,
-  `d2_replayable`, `d2_fm_armed`, `d2_redial_pending`, `fin_want`,
-  `d2_fin_failed`), `dsy_release_raw_lease`, `dsy_close_fd` (TCP fd close
-  before raw lease release), `dsy_d2_prepare_flight`/`release_attempt`/
-  `apply_local_error`/`process_result`/`begin`/`server_first`/`applied_fail`/
-  `stale_cancel`/`step_once`, D2 candidate selection in
-  `dsy_play_current_policy`, post-first-flight buffering/replayability rules
-  in `dsy_send_core`, FIN handling, stale checks, read/due integration,
-  cleanup in take/close/clear, D2 io shutdown use.
+  `d2_replayable`, `fin_want`, `d2_fin_failed`; the original
+  `d2_fm_armed`/`d2_redial_pending` fields were later removed by `f07ea63`),
+  `dsy_release_raw_lease`, `dsy_close_fd` (TCP fd close before raw lease
+  release), `dsy_d2_prepare_flight`/`release_attempt`/`apply_local_error`/
+  `process_result`/`begin`/`server_first`/`applied_fail`/`stale_cancel`/
+  `step_once`, D2 candidate selection in `dsy_play_current_policy`,
+  post-first-flight buffering/replayability rules in `dsy_send_core`, FIN
+  handling, stale checks, read/due integration, cleanup in
+  take/close/clear, D2 io shutdown use.
 - `src/tunvless/Makefile` — links `dsypolicyd2livematch`, includes
   `d2policy_adapter` in policy test links and `d2_raw`/`d2caps` deps.
 - `src/tunvless/tests/dsypolicyd2livematch.c` — new 10-scenario real-loopback
-  policy D2 live suite (reported 287/0); `d2policy_adaptermatch.c` updated
-  flags expectations; `dsypolicyrtmatch.c` adds D2 pool/ledger checks.
+  policy D2 live suite at WP4 (reported 287/0; extended by `f07ea63` to 12
+  scenarios incl. `fin-local`/`fin-na`, reported 337/0); `d2policy_adaptermatch.c`
+  updated flags expectations; `dsypolicyrtmatch.c` adds D2 pool/ledger checks.
 
-### 3.8 Documentation files
+### 3.8 Independent-audit fixes (`f07ea63`)
+
+`f07ea63` modifies only `dsydial.c`, `dsypolicy_io.[ch]`, `dsypolicy_rt.c`,
+`main.c`, `dsypolicyd2livematch.c`, `dsypolicymemmatch.c`, and
+`dsypolicyrtmatch.c`:
+
+- **Streaming `.policy` load + memory (`dsypolicy_io.[ch]`, `dsypolicy_rt.c`):**
+  adds `pol_io_read_stream_file`/`pol_io_stream_ops_t`/`POL_IO_READ_SINK`
+  with the same two-pass validation/CRC/fstat/EOF/hooks, emitting header,
+  one entry, one intro and finish callbacks from a transient per-item staging
+  arena bounded by `staging_cap` (pointers valid only during the callback).
+  `pol_io_read_file` remains for codec tests/encoder.  `dsypolicy_rt.c`
+  replaces full-document staging + live deep copy (`rt_load_policy_doc`
+  removed) with `rt_stream_header/entry/intro/finish` callbacks filtering
+  unknown baseline IDs/stats/entries inline with diagnostics; startup peak is
+  policy live pool + one transient item staging arena + 16 KiB read buffer
+  instead of full staging + live deep copy, fixing the old staging-cap
+  asymmetry that failed reload for large live states.  New
+  `test_large_policy_reload_roundtrip` saves/reloads 600 hosts × 46 TCP D1
+  entries (reported live 2,092,824 B, `.policy` file 2,338,031 B; entries/live
+  bytes/baseline 71 matched).
+- **Shutdown ownership (`dsypolicy_rt.c`, `main.c`):** `dsypolicy_rt_shutdown`
+  has state 0/1/2 + `shutdown_cv`: a concurrent second caller waits for the
+  first caller to complete shutdown before returning; the owner finalizes
+  saver/policy, stops learner, frees D2 pool when empty, then sets state 2
+  and broadcasts.  `main.c` policy lifecycle adds `g_pol_life_mu/cv`,
+  `g_stop_begin`/`policy_stop_begin` before `stack_stop(200)`,
+  `policy_stop_hook` after `stack_stop` (signal owner runs
+  `desync_tunnel_stop()`/`_exit(0)`; main waits without freeing; if main owns
+  teardown the waiter waits for `g_pol_main_done` before `_exit(0)`; main
+  broadcasts `g_pol_main_done` after shutdown/free/registry release);
+  `desync_tunnel_run_policy` no longer calls an inner stop.
+  `test_concurrent_shutdown_waits` (learner stub delayed 80 ms, second caller
+  wait >= 30 ms) covers the wait.
+- **Clear under snapshot cap pressure (`dsypolicy_rt.c`):**
+  `dsypolicy_rt_clear` retries `POL_ERR_CAP` up to 3 tries, canceling the
+  saver and waiting up to 1 s per try for `pol_accounting().snapshots == 0`
+  before retrying the learner/policy wipe; `dsy reset` only emitted after a
+  successful try.  `test_clear_waits_for_snapshot_release` (800 hosts × 8 D1,
+  > 1 MiB live, held snapshot released by a thread) verifies the wait and
+  `ok:true`.
+- **Leak fix (`dsypolicymemmatch.c`):** frees the first `pol_ctx` before
+  reopening in `test_streams_leases_stale` (ASan/LSan cleanliness).
+- **WP4 live edge fixes (`dsydial.c`):**
+  - cooldown/verdict timestamps use wall clock (`dsy_pol_verdict_call` passes
+    `now_s`, `now_s * 1000`; `dsy_d2_apply_local_error` passes
+    `now_s * 1000` to `pol_local_unavailable`); tests use `wall_ms_now()` and
+    assert cooled D2 is skipped on the next stream;
+  - removed `d2_fm_armed`/`d2_redial_pending` and the deferred-redial window
+    in `dsy_send`/`dsy_due`/`dsy_read_redial`; direct `SEND_REDIAL` is
+    returned (transport-retry test calls one `ops->due` expecting
+    `SEND_REDIAL`);
+  - added `dsy_shutdown_write` + `dsy_flush_fin_if_idle` deferred client FIN
+    after queued first-flight/post bytes for passthrough/local-clean/NA/D1/
+    fallback paths; on APPLIED `d2_attempt_finish` sends and clears
+    `fin_want`; new `SC_D2_FIN` scenarios `fin-local` and `fin-na` verify
+    server flight+EOF, one shutdown, stats unchanged, clean pool/ledger.
+
+### 3.9 Documentation files
 
 - `docs/desync2/PR-6-CONTRACT.md` — this contract.
 - `docs/desync2/PR-6-TEST-MATRIX.md` — coverage/evidence and non-claims.
@@ -288,14 +369,15 @@ PR-6 does not rewrite them.
 | --- | --- |
 | Minimal canonical TOMBSTONE | 23 bytes: `4453504c01000300000000000000000000000022b7bac7` (`"DSPL"`, version 1, flags `TOMBSTONE` + `CLEARED` = `0x0003`, empty token/baseline/entries/intro, CRC32 little-endian). |
 | TOMBSTONE CRC | CRC32 of the 19 header bytes = `0xc7bab722`, stored LE as `22 b7 ba c7` (`dsypolicyiomatch`, `test_policy_file`, shared encoder/CRC in `policy_file.h`/`tunpolicy.c`). |
-| Initial fresh policy baseline | 71 built-in D1 IDs (46 TCP slots 0..45 + 25 QUIC slots 0..24, including both slot-0 no-ops); reported integration verifier observed valid pre-ready `.policy` size 4851 bytes in its e2e-policy scratch run.  Size is a runtime/serialization observation, not a fixed format constant. |
-| Policy format limits | `FIRC_POLICY_FILE_MAX = 16 MiB`, `POLICY_IO_BUF = 16 KiB`, `POLICY_IO_STAGING_CAP = 4 MiB`, `POLICY_SNAPSHOT_CAP = 1 MiB`, `POLICY_SAVER_STACK = 64 KiB` (`POLICY_SAVER_STACK_ATTR = 60 KiB`), `POLICY_SAVE_INTERVAL_S = 600`. |
+| Initial fresh policy baseline | 71 built-in D1 IDs (46 TCP slots 0..45 + 25 QUIC slots 0..24, including both slot-0 no-ops); reported integration verifier observed valid pre-ready `.policy` size 4851 bytes in its e2e-policy scratch run on `d8d4046` (pre-f07ea63).  Size is a runtime/serialization observation, not a fixed format constant. |
+| Large-state policy reload test | Reported actual VM run on `f07ea63`: 600 hosts × 46 TCP D1 entries, live 2,092,824 B, `.policy` file 2,338,031 B, saved/reloaded successfully with entries/live bytes/baseline 71 matched (temp test-generated file, not a committed fixture). |
+| Policy format limits | `FIRC_POLICY_FILE_MAX = 16 MiB`, `POLICY_IO_BUF = 16 KiB`, `POLICY_IO_STAGING_CAP = 4 MiB` (one-item transient staging bound in runtime streaming reader; full-doc staging only in retained `pol_io_read_file` for codec tests/encoder), `POLICY_SNAPSHOT_CAP = 1 MiB`, `POLICY_SAVER_STACK = 64 KiB` (`POLICY_SAVER_STACK_ATTR = 60 KiB`), `POLICY_SAVE_INTERVAL_S = 600`. |
 
 ### 4.2 Snapshot fixtures inherited unchanged from PR-4/5
 
 Manifest records (`src/tunvless/tests/fixtures/manifest.txt`,
 `src/tunvless/tests/desync2/fixtures/manifest.txt`) and checked file hashes at
-`d8d4046`:
+`f07ea63` (unchanged since PR-4/5):
 
 | File | Bytes | Entries | D2 docs | SHA-256 |
 | --- | --- | --- | --- | --- |
@@ -328,7 +410,8 @@ branch commit for provenance and for the scratch combined verification:
 | `src/tunvless/tests/desync1-baseline.txt` | 38426 | `9bbee5734eec0e477380c75cf9d209b3ecb0f81742dbc6cc8195f87d6bbe1fc2` |
 
 Combined verification facts reported by the integration verifier on
-`d8d4046` (scratch tree with PR-0 files injected unchanged):
+`d8d4046` (scratch tree with PR-0 files injected unchanged; pre-f07ea63 and
+not rerun on `f07ea63`):
 
 | Oracle check | Reported result | Output / fixture hash |
 | --- | --- | --- |
@@ -347,10 +430,20 @@ branch.  No PR-0 fixture/oracle file was modified or vendored.
   produced in scratch/non-committed locations (session temp workspace and
   verifier scratch directories); none are committed on this branch.
 - `PR-6-TEST-MATRIX.md` records the reported counts/facts with their source
-  labels (WP1/WP2/T1/B1/WP4/T1-prep source reports; integration verifier
-  facts on `d8d4046`).  No CI workflow result or final independent audit
-  artifact existed at documentation time; remote fork CI and final audit are
-  pending and should be refreshed in a later docs update if required.
+  labels (WP1/WP2/T1/B1/WP4/T1-prep source reports; actual VM runs on
+  `f07ea63`; integration verifier facts on `d8d4046`, pre-f07ea63).  Reported
+  actual VM runs on `f07ea63`: full tunvless `-Werror` build clean;
+  `dsypolicyrtmatch` 182/0, `dsypolicyd2livematch` 337/0,
+  `dsypolicymemmatch` 649, `dsypolicylivematch` 30, `dsypolicylearnmatch` 21,
+  `dsypolicyd1match` 167, `dsypolicyiomatch` 368, `dsypolicyiofaultmatch`
+  377, `dsymemimportmatch` 301; backend `test_tunsup` 207 pass / 1 skip / 0
+  fail, `test_tunrun` 205/0, `test_tunnels_api` 107/0, `test_tunproto` 59/0,
+  `test_tunsubs` 44/0, `test_tconfig` 126/0, `test_policy_file` 10/0.
+- Branch `desync2/pr-6-policy` was pushed to the fork at `019a4da`; CI run
+  `50424642404` was dispatched and in progress at documentation time; no CI
+  workflow result or final independent audit artifact existed yet.
+  Independent audit follow-ups/verifier were pending and this record should be
+  refreshed in a later docs update after CI/audit.
 - The docs update itself ran only static checks (`git diff --check`,
   `git show --check`, markdown table consistency); it did not rerun tests,
   harnesses, sanitizers, static analyzers, or the swagger route checker.
@@ -360,6 +453,12 @@ branch.  No PR-0 fixture/oracle file was modified or vendored.
 The full contract limitations are in `PR-6-CONTRACT.md` §10 and the
 not-run/unverified rows are in `PR-6-TEST-MATRIX.md` §7.  Summary:
 
+- Audit blockers fixed in `f07ea63` are no longer open: runtime streaming
+  `.policy` load with one-item transient staging (large-state reload test),
+  signal/main shutdown single ownership + concurrent-shutdown wait, clear
+  retry after snapshot cap pressure, first-context leak fix, WP4 wall-clock
+  cooldown/verdict times, deferred-redial window removal, and deferred client
+  FIN preservation for passthrough/continuation flows (`SC_D2_FIN`).
 - D2 active probing / mandatory P1 probe-only / lazy learner worker start /
   IPv6 probe targets are PR-7; D2 candidates have CAN_PROBE clear and
   production policy Auto passes `p0_live_intro=0`; fresh Auto has no active
@@ -385,8 +484,13 @@ not-run/unverified rows are in `PR-6-TEST-MATRIX.md` §7.  Summary:
   big-endian MIPS runtime raw/full e2e, and QEMU-system/device performance
   are unverified locally; backend ASan/TSan were not run in the Alpine VM
   (musl/pre-existing `proxy.c` warnings, sanitizers unavailable); T1/WP4
-  tunvless clang ASan was reported separately; new PR-6 tunvless suites are
-  not in the `tunvless_cross` qemu list at `d8d4046`.
-- Remote fork CI for PR-6 and final independent audit were pending at doc
-  time; update this provenance with CI/audit outcomes and any follow-up
-  fixes after they are available.
+  tunvless clang ASan 287/0 was reported on `d8d4046` separately from the
+  `f07ea63` 337-check suite; new PR-6 tunvless suites are not in the
+  `tunvless_cross` qemu list at `f07ea63`.
+- Branch `desync2/pr-6-policy` was pushed to the fork at `019a4da` (code
+  `f07ea63` + docs cherry-pick).  CI run `50424642404` was dispatched and in
+  progress at doc time; remote fork CI result and independent audit
+  follow-ups/verifier were pending.  No CI pass or final GO is claimed; update
+  this provenance with CI/audit outcomes and any follow-up fixes after they
+  are available (the follow-up docs commit itself is also not yet
+  cherry-picked into integration at doc time).
