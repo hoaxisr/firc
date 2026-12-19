@@ -368,7 +368,7 @@ static int count_threads_named(const char *name) {
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char p[128], comm[64];
+        char p[512], comm[64];
         snprintf(p, sizeof p, "/proc/self/task/%s/comm", e->d_name);
         FILE *f = fopen(p, "r");
         if (!f) continue;
