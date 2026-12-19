@@ -11,10 +11,11 @@ code and the cross-QEMU CI test-list change described in §5.0.1.
 
 No physical NC-1812 ARM64/Cortex-A73 device, no MIPS/MIPSEL 3.4 router and no QEMU-system
 guest has been used to produce measurements for this document.  **Every device/QEMU scenario
-below is `UNRUN` / pending**; the only numeric values in this file are the map's structural
-budgets/caps and fixed fixture/provenance hashes, never measured results.  The production
-Auto default remains legacy D1 behind `FIRC_DESYNC_POLICY=1` (unset = legacy); switching the
-default is a separate commit only after PR-7 probe-only/device/RSS gates pass.
+below is `UNRUN` / pending**; no device or QEMU-system measurements are recorded.  The only
+numeric values in this file are the map's structural budgets/caps, fixed fixture/provenance
+hashes, and host-only software-gate test/stress counts and `sizeof` notes in §5.0.1.  The
+production Auto default remains legacy D1 behind `FIRC_DESYNC_POLICY=1` (unset = legacy);
+switching the default is a separate commit only after PR-7 probe-only/device/RSS gates pass.
 
 ## 1. Harness files and relationship to the PR-0 benchmark script
 
@@ -409,16 +410,17 @@ without touching the router's production configuration or services.  **Hard rule
 overwrite installed binaries, edit production `fircd`/tunnels config, restart `fircd`, or
 change production routing/iptables/control state.
 
-1. On the build host, bundle from the final PR-7 tree: built aarch64 `tunvless` (record
-   `sha256sum`), `src/tunvless/tests/bench/desync2/*.sh`, fixed fixtures
-   `tests/fixtures/{d2_flow,d2_raw_exec,d2_raw}.snap`, unmodified PR-0
-   `desync_resources.sh` (`fd33a5db…`, optional but recorded), and this document:
+1. On the build host, create bundle layout: `bin/tunvless` (built aarch64 binary, record
+   hash), `bench/desync2/*.sh`, fixed fixtures `tests/fixtures/{d2_flow,d2_raw_exec,d2_raw}.snap`,
+   `docs/desync2/PR-7-MEASUREMENTS.md`, and unmodified PR-0 `bench/desync_resources.sh`
+   (`fd33a5db…`; needed only if step 3 sets `PR0_DESYNC_RESOURCES`):
    `tar -C bundle -czf pr7-bench-aarch64.tgz .`
    then `scp pr7-bench-aarch64.tgz <admin>@<NC-1812>:/tmp/`.
-2. On NC-1812 unpack only under `/tmp` and verify:
+2. On NC-1812 unpack only under `/tmp` and verify (use `sha256sum`, BusyBox `sha256sum`, or
+   `cksum` if absent):
    ```sh
    mkdir -p /tmp/pr7-bench && tar -xzf /tmp/pr7-bench-aarch64.tgz -C /tmp/pr7-bench
-   cd /tmp/pr7-bench && sha256sum bin/tunvless bench/desync2/*.sh tests/fixtures/*.snap
+   cd /tmp/pr7-bench && sha256sum bin/tunvless bench/desync2/*.sh bench/desync_resources.sh tests/fixtures/*.snap
    sh bench/desync2/selftest.sh && chmod +x bin/tunvless   # selftest expects 204/0, synthetic only
    ```
 3. Safe live baseline capture — read-only `/proc` sampling of existing services; artifacts stay
@@ -431,8 +433,10 @@ change production routing/iptables/control state.
    ARTIFACT_ROOT=/tmp/pr7-bench/artifacts PR0_DESYNC_RESOURCES=/tmp/pr7-bench/bench/desync_resources.sh \
    sh bench/desync2/run_scenario.sh idle-after-ready -- sleep 120
    ```
-   Repeat with other §4 labels (`steady-1`/`steady-4`, `many-idle-tcp`, etc.) while an external
-   host drives traffic; never edit router config or restart `fircd`.
+   If the PR-0 script is not staged, omit the `PR0_DESYNC_RESOURCES` assignment (a non-executable
+   path makes `run_scenario.sh` exit 2).  Repeat with other §4 labels (`steady-1`/`steady-4`,
+   `many-idle-tcp`, etc.) while an external host drives traffic; never edit router config or
+   restart `fircd`.
 4. Candidate-binary policy Auto measurements — **lab unit or approved maintenance window only,
    never production tunnels/config**: run `/tmp/pr7-bench/bin/tunvless` in an isolated temporary
    test instance (separate device/config/state/ports, e.g. disposable test `fircd` or test netns;
@@ -447,12 +451,13 @@ change production routing/iptables/control state.
 
 ### 5.0.1 Software gates completed before device runs (host only; not device measurements)
 
-- **Combined PR-0 + final PR-7 oracle** built from a temporary `git merge-tree` tree
-  (`743eff3` + `2694e0f` -> tree `00109ea332132fcc598082acbeb16f97973c55c6`; no branch merge):
-  `dsybaseline` **4/0**, `dsymemgolden` **38/0**, `dsyautoref` **1/0**; `--emit` outputs were
-  byte-identical to the frozen fixtures, and fixture SHA-256 values were unchanged before/after
-  (`desync1-baseline.txt` `9bbee573…fc2b`, `desync1-memory-v3.bin` `5a3aed79…7c99`,
-  `desync1-auto-ref.txt` `12772ae1…be1b`).
+- **Combined PR-0 + final PR-7 oracle** built from the test sources/fixtures in a temporary
+  `git merge-tree` tree (`743eff3` + `2694e0f` -> tree
+  `00109ea332132fcc598082acbeb16f97973c55c6`; unmerged tree, conflicts resolved only in the
+  temporary Makefile copy; no branch merge): `dsybaseline` **4/0**, `dsymemgolden` **38/0**,
+  `dsyautoref` **1/0**; `--emit` outputs were byte-identical to the frozen fixtures, and fixture
+  SHA-256 values were unchanged before/after (`desync1-baseline.txt` `9bbee573…fc2b`,
+  `desync1-memory-v3.bin` `5a3aed79…7c99`, `desync1-auto-ref.txt` `12772ae1…be1b`).
 - **TSan/stress (local Alpine aarch64, clang 20):** `dsyprobe_d2match` **237/0**,
   `dsypolicylearnmatch` **22/0**, `dsypolicyrtmatch` **182/0**, `dsypolicyiofaultmatch`
   **383/0** under ThreadSanitizer after fixing the unlocked `pol_generation` read, the saver
