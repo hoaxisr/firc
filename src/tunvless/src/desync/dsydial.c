@@ -101,8 +101,6 @@ struct dsy_sess {
     uint8_t raw_lease_active;
     uint8_t d2_flow;            /* a D2 candidate was used on this flow */
     uint8_t d2_replayable;      /* saved first flight may be replayed on a new conn */
-    uint8_t d2_fm_armed;        /* last dsy_due returned next_ms >= 0 */
-    uint8_t d2_redial_pending;
     uint8_t fin_want;           /* client FIN seen while a D2 attempt was active */
     uint8_t d2_fin_failed;
     uint64_t hold_due_ms;
@@ -435,9 +433,18 @@ static int dsy_pol_begin_stream(struct dsy_sess *s, enum dsy_proto proto, const 
     return 0;
 }
 
+/* Policy verdict timestamps use wall-clock seconds/milliseconds consistently:
+ * stream selection converts now_s to ms, so local cooldown deadlines passed
+ * as now_ms must be wall ms, not the monotonic clock. */
+static int dsy_pol_verdict_call(struct dsy_sess *s, const struct pol_candidate_ref *ref,
+                                const struct pol_result *r) {
+    uint64_t now_s = dsy_now_s();
+    return pol_stream_verdict(dsy_pol(), &s->pst, ref, r, now_s, now_s * 1000u);
+}
+
 static int dsy_pol_apply_result(struct dsy_sess *s, const struct pol_result *r) {
     if (!s->pcur_valid) return POL_OK;
-    int rc = pol_stream_verdict(dsy_pol(), &s->pst, &s->pcur, r, dsy_now_s(), dsy_now_ms());
+    int rc = dsy_pol_verdict_call(s, &s->pcur, r);
     if (rc == POL_STALE) {
         char host[256];
         fprintf(stderr, "tunvless[debug]: desync %s: policy verdict dropped: the memory changed\n",
@@ -466,7 +473,7 @@ static int dsy_pol_stream_next_slot(struct dsy_sess *s,
             if (d == NULL) {
                 struct pol_result nr;
                 dsy_ad1_result_na(&nr);
-                int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                int vrc = dsy_pol_verdict_call(s, &ref, &nr);
                 if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
                 continue;
             }
@@ -474,7 +481,7 @@ static int dsy_pol_stream_next_slot(struct dsy_sess *s,
                 if (d->has_legacy_slot != 1u) {
                     struct pol_result nr;
                     dsy_ad1_result_na(&nr);
-                    int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                    int vrc = dsy_pol_verdict_call(s, &ref, &nr);
                     if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
                     continue;
                 }
@@ -483,7 +490,7 @@ static int dsy_pol_stream_next_slot(struct dsy_sess *s,
                 if (slot < 0 || slot > max) {
                     struct pol_result nr;
                     dsy_ad1_result_na(&nr);
-                    int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                    int vrc = dsy_pol_verdict_call(s, &ref, &nr);
                     if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
                     continue;
                 }
@@ -501,7 +508,7 @@ static int dsy_pol_stream_next_slot(struct dsy_sess *s,
                     (d->flags & POL_CAND_CAN_PLAY) == 0u) {
                     struct pol_result nr;
                     dsy_ad1_result_na(&nr);
-                    int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+                    int vrc = dsy_pol_verdict_call(s, &ref, &nr);
                     if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
                     continue;
                 }
@@ -513,7 +520,7 @@ static int dsy_pol_stream_next_slot(struct dsy_sess *s,
             }
             struct pol_result nr;
             dsy_ad1_result_na(&nr);
-            int vrc = pol_stream_verdict(p, &s->pst, &ref, &nr, dsy_now_s(), dsy_now_ms());
+            int vrc = dsy_pol_verdict_call(s, &ref, &nr);
             if (vrc == POL_STALE) { dsy_release_stream(s); return 0; }
             continue;
         }
@@ -677,6 +684,28 @@ static int dsy_out_pending(const struct dsy_sess *s) {
     return s->out_off < s->out_end || s->post_off < s->post_n;
 }
 
+static int dsy_shutdown_write(struct dsy_sess *s) {
+    if (s->fd < 0) return SEND_FATAL;
+    if (dsy_pol_active() && s->d2_flow) {
+        const d2_io_ops_t *io = dsypolicy_rt_d2_io(g_rt);
+        if (io != NULL && io->shutdown != NULL) {
+            return io->shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
+        }
+    }
+    return shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
+}
+
+/* Deferred client FIN for policy flows that left PH_D2 without an APPLIED
+ * engine finish (NA/local clean, or D1/fallback continuation after replay):
+ * send SHUT_WR once all queued first-flight/post bytes have gone out. */
+static int dsy_flush_fin_if_idle(struct dsy_sess *s) {
+    if (!s->fin_want || s->fd < 0) return SEND_OK;
+    if (dsy_out_pending(s)) return SEND_OK;
+    int rc = dsy_shutdown_write(s);
+    if (rc == SEND_OK) s->fin_want = 0;
+    return rc;
+}
+
 static int dsy_passthru(struct dsy_sess *s) {
     s->phase = PH_PASS;
     s->fsm.st = DSY_PASS;
@@ -730,6 +759,11 @@ static int dsy_passthru_d2(struct dsy_sess *s) {
         s->fsm.st = DSY_DONE;
         return SEND_FATAL;
     }
+    if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+        s->phase = PH_DEAD;
+        s->fsm.st = DSY_DONE;
+        return SEND_FATAL;
+    }
     return SEND_OK;
 }
 
@@ -768,7 +802,11 @@ static enum d2_attempt_result dsy_d2_release_attempt(struct dsy_sess *s) {
     if (r == D2_RESULT_APPLIED) {
         if (s->fin_want) {
             int frc = d2_attempt_finish(att, dsy_now_ms());
-            if (frc != D2_OK) s->d2_fin_failed = 1;
+            if (frc != D2_OK) {
+                s->d2_fin_failed = 1;
+            } else {
+                s->fin_want = 0;
+            }
         }
         d2_raw_lease_t tok;
         if (d2_attempt_take_raw_lease(att, &tok)) {
@@ -803,7 +841,7 @@ static enum dsy_d2_act dsy_d2_apply_local_error(struct dsy_sess *s, uint8_t muta
     dsy_ad1_result_local(&r, "local", mutated, (uint8_t)POL_RETRY_NONE);
     int vrc = have_ref ? dsy_pol_apply_result(s, &r) : POL_OK;
     if (vrc == POL_OK && have_ref && dsy_pol_active()) {
-        (void)pol_local_unavailable(dsy_pol(), &ref, dsy_now_ms());
+        (void)pol_local_unavailable(dsy_pol(), &ref, dsy_now_s() * 1000u);
     }
     if (mutated || s->fd < 0) {
         if (s->fd >= 0 || s->raw_lease_active) dsy_close_fd(s);
@@ -840,6 +878,12 @@ static enum dsy_d2_act dsy_d2_process_result(struct dsy_sess *s,
         }
         if (vrc != POL_OK) {
             dsy_release_stream(s);
+            int pr = dsy_passthru_d2(s);
+            return pr == SEND_OK ? DSY_D2_ACT_PASS : DSY_D2_ACT_FATAL;
+        }
+        if (s->fin_want) {
+            /* Client half-closed during the attempt: pass the saved flight
+             * through and let the deferred FIN close the server side once. */
             int pr = dsy_passthru_d2(s);
             return pr == SEND_OK ? DSY_D2_ACT_PASS : DSY_D2_ACT_FATAL;
         }
@@ -1056,6 +1100,11 @@ static int dsy_play_current_policy(struct dsy_sess *s) {
                 return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
             }
             dsy_arm(s);
+            if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+                s->phase = PH_DEAD;
+                s->fsm.st = DSY_DONE;
+                return SEND_FATAL;
+            }
             return SEND_OK;
         }
         struct dsy_profile prof;
@@ -1080,6 +1129,11 @@ static int dsy_play_current_policy(struct dsy_sess *s) {
             s->out_off = s->flight_n;
             s->out_end = s->flight_n;
             dsy_arm(s);
+            if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+                s->phase = PH_DEAD;
+                s->fsm.st = DSY_DONE;
+                return SEND_FATAL;
+            }
             return SEND_OK;
         }
         dsy_cat_fail(s, "play");
@@ -1153,6 +1207,11 @@ static int dsy_fallback_send(struct dsy_sess *s, uint64_t t0) {
     s->arm_ms = t0;
     s->trial_due_ms = t0 + DSY_TRIAL_MS;
     if (dsy_flush_out(s) < 0) return dsy_fallback_lost(s, "send");
+    if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+        s->phase = PH_DEAD;
+        s->fsm.st = DSY_DONE;
+        return SEND_FATAL;
+    }
     return SEND_OK;
 }
 
@@ -1241,8 +1300,6 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
         if (!how) return 0;
         s->replay = RP_NONE;
         if (how != RP_FALL) s->deferred = 0;
-        s->d2_fm_armed = 0;
-        s->d2_redial_pending = 0;
         if (how == RP_DIAL) return 0;
         int r = s->udp ? (how == RP_PASS ? dsy_qpass(s) : how == RP_FALL ? dsy_qfall_send(s, t0) : dsy_qplay(s))
                        : how == RP_PASS ? dsy_passthru(s) : how == RP_FALL ? dsy_fallback_send(s, t0) : dsy_play_current(s);
@@ -1292,8 +1349,6 @@ static void dsy_take(void *dst, void *src) {
         s->raw_lease_id = 0;
         s->raw_lease_active = 0;
     }
-    s->d2_fm_armed = 0;
-    s->d2_redial_pending = 0;
     dsy_release_stream(s);
 }
 
@@ -1313,8 +1368,6 @@ static void dsy_close(void *sess) {
     s->flight_hello_n = 0;
     s->d2_flow = 0;
     s->d2_replayable = 0;
-    s->d2_fm_armed = 0;
-    s->d2_redial_pending = 0;
     s->fin_want = 0;
     s->d2_fin_failed = 0;
 }
@@ -1357,8 +1410,6 @@ static void dsy_clear(void *sess) {
     s->flight_hello_n = 0;
     s->d2_flow = 0;
     s->d2_replayable = 0;
-    s->d2_fm_armed = 0;
-    s->d2_redial_pending = 0;
     s->fin_want = 0;
     s->d2_fin_failed = 0;
 }
@@ -1384,8 +1435,6 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->flight_hello_n = 0;
     s->d2_flow = 0;
     s->d2_replayable = 0;
-    s->d2_fm_armed = 0;
-    s->d2_redial_pending = 0;
     s->fin_want = 0;
     s->d2_fin_failed = 0;
     s->udp = (uint8_t)(udp != 0);
@@ -1464,8 +1513,6 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->flight_hello_n = 0;
     s->d2_flow = 0;
     s->d2_replayable = 0;
-    s->d2_fm_armed = 0;
-    s->d2_redial_pending = 0;
     s->fin_want = 0;
     s->d2_fin_failed = 0;
     s->v6 = k->v6;
@@ -2155,15 +2202,7 @@ static int dsy_send_core(const void *ctx, void *sess, const struct flow_key *k, 
 
 static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int udp,
                     const unsigned char *d, size_t n) {
-    struct dsy_sess *s = sess;
-    int rc = dsy_send_core(ctx, sess, k, udp, d, n);
-    if (rc == SEND_REDIAL && dsy_pol_active() && s->d2_flow && !s->d2_fm_armed) {
-        /* Stack calls conn_due right after SEND_OK: let dsy_due arm fm_wait
-         * with a 0ms kick, then perform the redial on the next turn. */
-        s->d2_redial_pending = 1;
-        return SEND_OK;
-    }
-    return rc;
+    return dsy_send_core(ctx, sess, k, udp, d, n);
 }
 
 static int dsy_finish(const void *ctx, void *sess) {
@@ -2174,7 +2213,7 @@ static int dsy_finish(const void *ctx, void *sess) {
     if (s->phase == PH_D2) {
         /* An active D2 attempt owns shutdown: post-commit the engine defers
          * SHUT_WR until APPLIED; pre-commit the owner records fin_want and
-         * lets the attempt continue to completion. */
+         * lets the attempt finish cleanly or through APPLIED. */
         if (!dsy_pol_active() || s->d2att == NULL) return SEND_FATAL;
         s->fin_want = 1;
         dsypolicy_rt_d2_lock(g_rt);
@@ -2188,13 +2227,7 @@ static int dsy_finish(const void *ctx, void *sess) {
         return SEND_OK;
     }
     if (s->fd < 0) return SEND_FATAL;
-    if (dsy_pol_active() && s->d2_flow) {
-        const d2_io_ops_t *io = dsypolicy_rt_d2_io(g_rt);
-        if (io != NULL && io->shutdown != NULL) {
-            return io->shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
-        }
-    }
-    return shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
+    return dsy_shutdown_write(s);
 }
 
 static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
@@ -2270,6 +2303,13 @@ static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             return SEND_OK;
         }
     }
+    if (s->fin_want && (s->phase == PH_PASS || s->phase == PH_PLAYED)) {
+        if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+            *next_ms = -2;
+            s->phase = PH_DEAD;
+            return SEND_FATAL;
+        }
+    }
     if ((s->phase == PH_RELAY || s->phase == PH_SEAL) && s->post_off < s->post_n) {
         int fr = dsy_flush_post(s);
         if (fr < 0) {
@@ -2299,32 +2339,7 @@ static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
 static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct dsy_sess *s = sess;
     if (s->udp) return dsy_udue(s, now_ms, next_ms);
-    if (s->d2_redial_pending) {
-        if (s->d2_fm_armed) {
-            s->d2_redial_pending = 0;
-            *next_ms = -1;
-            return SEND_REDIAL;
-        }
-        *next_ms = 0;
-        s->d2_fm_armed = 1;
-        return SEND_OK;
-    }
-    int rc = dsy_due_core(s, now_ms, next_ms);
-    if (rc == SEND_REDIAL) {
-        if (dsy_pol_active() && s->d2_flow && !s->d2_fm_armed) {
-            s->d2_redial_pending = 1;
-            *next_ms = 0;
-            s->d2_fm_armed = 1;
-            return SEND_OK;
-        }
-        return SEND_REDIAL;
-    }
-    if (rc == SEND_OK) {
-        s->d2_fm_armed = (*next_ms >= 0 && *next_ms != -2) ? 1u : 0u;
-    } else {
-        s->d2_fm_armed = 0;
-    }
-    return rc;
+    return dsy_due_core(s, now_ms, next_ms);
 }
 
 static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
@@ -2380,10 +2395,7 @@ static void dsy_tick(uint64_t now_ms) {
 }
 
 static int dsy_read_redial(struct dsy_sess *s) {
-    if (dsy_pol_active() && s->d2_flow && !s->d2_fm_armed) {
-        s->d2_redial_pending = 1;
-        return 0;
-    }
+    (void)s;
     return SEND_REDIAL;
 }
 
@@ -2706,7 +2718,5 @@ int desync_tunnel_run_policy(const struct tun_cfg *tc, uint32_t mark, uint32_t f
     d.ctx = rt;
     if (g_fallback_mark && dsypolicy_rt_learner_start(rt, mark) != 0)
         fprintf(stderr, "tunvless[warn]: desync policy learner not started\n");
-    int rc = stack_run(tc, &d, ready, arg);
-    desync_tunnel_stop();
-    return rc;
+    return stack_run(tc, &d, ready, arg);
 }

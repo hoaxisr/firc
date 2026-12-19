@@ -60,8 +60,9 @@ struct dsypolicy_rt {
     void *fb_up_ud;
     pthread_mutex_t mu;     /* status/lifecycle fields */
     pthread_mutex_t row_mu; /* row emission/reset ordering */
+    pthread_cond_t shutdown_cv;
+    int shutdown_state; /* 0 none, 1 running, 2 done */
     int learner_started;
-    int shutdown_called;
     int state_error;
     char last_error[POL_RT_ERR_MAX];
     firc_policy_io_result_t last_io_result;
@@ -379,71 +380,114 @@ static int rt_doc_known(void *ud, const uint8_t *id, size_t len) {
     return d2policy_cands_has_id(&rt->cands, id, len) ? 1 : 0;
 }
 
-static int rt_load_policy_doc(struct dsypolicy_rt *rt, const pol_io_doc_t *doc, char *why,
-                              size_t why_len) {
+struct rt_stream_ctx {
+    struct dsypolicy_rt *rt;
+    pol_io_filter_diag_t diag;
+};
+
+static int rt_stream_header(void *ud, const char *token, uint16_t flags,
+                            const pol_io_id_t *baseline, size_t baseline_n,
+                            uint32_t entries_n, uint32_t intro_n, char *why, size_t why_len) {
+    (void)entries_n;
+    (void)intro_n;
+    struct rt_stream_ctx *sc = ud;
+    struct dsypolicy_rt *rt = sc->rt;
     struct pol_id_slice *base = NULL;
     size_t nb = 0;
-    int is_tomb = (doc->flags & FIRC_POLICY_FLAG_TOMBSTONE) != 0;
-    if (!is_tomb && doc->baseline_n > 0u) {
-        base = calloc(doc->baseline_n, sizeof *base);
+    if (baseline_n > POLICY_MAX_BASELINE) {
+        snprintf(why, why_len, "policy baseline count invalid");
+        return -1;
+    }
+    if ((flags & FIRC_POLICY_FLAG_TOMBSTONE) == 0 && baseline_n > 0u) {
+        base = calloc(baseline_n, sizeof *base);
         if (base == NULL) {
             snprintf(why, why_len, "out of memory loading policy baseline");
             return -1;
         }
-        for (uint16_t i = 0; i < doc->baseline_n; i++) {
-            base[i].id = doc->baseline[i].data;
-            base[i].id_len = doc->baseline[i].len;
+        for (size_t i = 0; i < baseline_n; i++) {
+            if (rt_doc_known(rt, baseline[i].data, baseline[i].len)) {
+                base[nb].id = baseline[i].data;
+                base[nb].id_len = baseline[i].len;
+                nb++;
+            } else {
+                sc->diag.baseline_dropped++;
+            }
         }
-        nb = doc->baseline_n;
+    } else if (baseline_n > 0u) {
+        sc->diag.baseline_dropped += baseline_n;
     }
-    int rc = pol_load_begin(rt->pol, doc->token != NULL ? doc->token : "", doc->flags,
-                            nb > 0u ? base : NULL, nb, why, why_len);
+    int rc = pol_load_begin(rt->pol, token != NULL ? token : "", flags, nb > 0u ? base : NULL, nb,
+                            why, why_len);
     free(base);
-    if (rc != POL_OK) { return -1; }
-    for (uint32_t i = 0; i < doc->entries_n; i++) {
-        const pol_io_entry_t *e = &doc->entries[i];
-        if (e->stats_n == 0u || e->stats_n > POLICY_FORMAT_MAX_STATS) {
-            snprintf(why, why_len, "policy entry stats count invalid");
-            return -1;
+    return rc == POL_OK ? 0 : -1;
+}
+
+static int rt_stream_entry(void *ud, const pol_io_entry_t *e, char *why, size_t why_len) {
+    struct rt_stream_ctx *sc = ud;
+    struct dsypolicy_rt *rt = sc->rt;
+    size_t kept = 0;
+    for (uint16_t k = 0; k < e->stats_n; k++) {
+        if (rt_doc_known(rt, e->stats[k].id.data, e->stats[k].id.len)) {
+            kept++;
+        } else {
+            sc->diag.stats_dropped++;
         }
-        struct pol_load_stat *st = calloc(e->stats_n, sizeof *st);
-        if (st == NULL) {
-            snprintf(why, why_len, "out of memory loading policy entry");
-            return -1;
-        }
-        for (uint16_t k = 0; k < e->stats_n; k++) {
-            st[k].id = e->stats[k].id.data;
-            st[k].id_len = e->stats[k].id.len;
-            st[k].s = e->stats[k].s;
-            st[k].n = e->stats[k].n;
-            st[k].ewma = e->stats[k].ewma_ms;
-            st[k].reason = e->stats[k].reason != NULL ? e->stats[k].reason : "";
-        }
-        const char *host_ptrs[POLICY_HOSTS_MAX];
-        for (uint8_t h = 0; h < e->hosts_n && h < POLICY_HOSTS_MAX; h++) host_ptrs[h] = e->hosts[h];
-        struct pol_load_entry le;
-        memset(&le, 0, sizeof le);
-        le.key = e->key;
-        le.updated = e->updated;
-        le.switched = e->switched;
-        le.hosts = (const char *const *)(const void *)host_ptrs;
-        le.nhosts = e->hosts_n;
-        le.stats = st;
-        le.nstats = e->stats_n;
-        struct pol_load_result lr;
-        memset(&lr, 0, sizeof lr);
-        rc = pol_load_entry(rt->pol, &le, &lr, why, why_len);
-        free(st);
-        if (rc != POL_OK) { return -1; }
     }
-    for (uint32_t i = 0; i < doc->intro_n; i++) {
-        const pol_io_intro_t *it = &doc->intro[i];
-        rc = pol_load_intro(rt->pol, it->proto, it->route != NULL ? (const char *)it->route : "",
+    if (kept == 0u) {
+        sc->diag.entries_dropped++;
+        return 0;
+    }
+    if (kept > 1024u) {
+        snprintf(why, why_len, "policy entry stats count invalid");
+        return -1;
+    }
+    struct pol_load_stat *st = calloc(kept, sizeof *st);
+    if (st == NULL) {
+        snprintf(why, why_len, "out of memory loading policy entry");
+        return -1;
+    }
+    size_t kout = 0;
+    for (uint16_t k = 0; k < e->stats_n; k++) {
+        if (!rt_doc_known(rt, e->stats[k].id.data, e->stats[k].id.len)) { continue; }
+        st[kout].id = e->stats[k].id.data;
+        st[kout].id_len = e->stats[k].id.len;
+        st[kout].s = e->stats[k].s;
+        st[kout].n = e->stats[k].n;
+        st[kout].ewma = e->stats[k].ewma_ms;
+        st[kout].reason = e->stats[k].reason != NULL ? e->stats[k].reason : "";
+        kout++;
+    }
+    const char *host_ptrs[POLICY_HOSTS_MAX];
+    memset(host_ptrs, 0, sizeof host_ptrs);
+    for (uint8_t h = 0; h < e->hosts_n && h < POLICY_HOSTS_MAX; h++) host_ptrs[h] = e->hosts[h];
+    struct pol_load_entry le;
+    memset(&le, 0, sizeof le);
+    le.key = e->key;
+    le.updated = e->updated;
+    le.switched = e->switched;
+    le.hosts = (const char *const *)(const void *)host_ptrs;
+    le.nhosts = e->hosts_n;
+    le.stats = st;
+    le.nstats = (uint16_t)kept;
+    struct pol_load_result lr;
+    memset(&lr, 0, sizeof lr);
+    int rc = pol_load_entry(rt->pol, &le, &lr, why, why_len);
+    free(st);
+    return rc == POL_OK ? 0 : -1;
+}
+
+static int rt_stream_intro(void *ud, const pol_io_intro_t *it, char *why, size_t why_len) {
+    struct rt_stream_ctx *sc = ud;
+    struct dsypolicy_rt *rt = sc->rt;
+    int rc = pol_load_intro(rt->pol, it->proto, it->route != NULL ? (const char *)it->route : "",
                             it->host != NULL ? it->host : "", it->tried, it->tried_n, why,
                             why_len);
-        if (rc != POL_OK) { return -1; }
-    }
-    rc = pol_load_finish(rt->pol, why, why_len);
+    return rc == POL_OK ? 0 : -1;
+}
+
+static int rt_stream_finish(void *ud, char *why, size_t why_len) {
+    struct rt_stream_ctx *sc = ud;
+    int rc = pol_load_finish(sc->rt->pol, why, why_len);
     return rc == POL_OK ? 0 : -1;
 }
 
@@ -664,7 +708,14 @@ int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
         if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy mutex init failed"); }
         return -1;
     }
+    if (pthread_cond_init(&rt->shutdown_cv, NULL) != 0) {
+        pthread_mutex_destroy(&rt->mu);
+        free(rt);
+        if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy shutdown cond init failed"); }
+        return -1;
+    }
     if (pthread_mutex_init(&rt->row_mu, NULL) != 0) {
+        pthread_cond_destroy(&rt->shutdown_cv);
         pthread_mutex_destroy(&rt->mu);
         free(rt);
         if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy row mutex init failed"); }
@@ -672,6 +723,7 @@ int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
     }
     if (pthread_mutex_init(&rt->d2_mu, NULL) != 0) {
         pthread_mutex_destroy(&rt->row_mu);
+        pthread_cond_destroy(&rt->shutdown_cv);
         pthread_mutex_destroy(&rt->mu);
         free(rt);
         if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy D2 mutex init failed"); }
@@ -682,6 +734,7 @@ int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
     if (rt->d2_arena == NULL) {
         pthread_mutex_destroy(&rt->d2_mu);
         pthread_mutex_destroy(&rt->row_mu);
+        pthread_cond_destroy(&rt->shutdown_cv);
         pthread_mutex_destroy(&rt->mu);
         free(rt);
         if (why != NULL && why_len > 0u) {
@@ -694,6 +747,7 @@ int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
         rt->d2_arena = NULL;
         pthread_mutex_destroy(&rt->d2_mu);
         pthread_mutex_destroy(&rt->row_mu);
+        pthread_cond_destroy(&rt->shutdown_cv);
         pthread_mutex_destroy(&rt->mu);
         free(rt);
         if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy D2 pool init failed"); }
@@ -736,27 +790,35 @@ int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
     uint64_t now_s = now_s_override != 0u ? now_s_override : rt_wall_s();
     pol_io_read_opts_t ropts;
     memset(&ropts, 0, sizeof ropts);
-    pol_io_doc_t doc;
-    memset(&doc, 0, sizeof doc);
-    char rwhy[160] = "";
-    pol_io_read_result_t rr = pol_io_read_file(rt->policy_path, &ropts, &doc, rwhy, sizeof rwhy);
+    struct rt_stream_ctx sc;
+    memset(&sc, 0, sizeof sc);
+    sc.rt = rt;
+    pol_io_stream_ops_t sops;
+    memset(&sops, 0, sizeof sops);
+    sops.ud = &sc;
+    sops.header = rt_stream_header;
+    sops.entry = rt_stream_entry;
+    sops.intro = rt_stream_intro;
+    sops.finish = rt_stream_finish;
+    char rwhy[256] = "";
+    pol_io_read_result_t rr = pol_io_read_stream_file(rt->policy_path, &ropts, &sops, rwhy,
+                                                      sizeof rwhy);
     if (rr == POL_IO_READ_OK) {
-        pol_io_filter_diag_t fd;
-        memset(&fd, 0, sizeof fd);
-        pol_io_doc_filter_unknown(&doc, rt_doc_known, rt, &fd);
-        if (fd.baseline_dropped || fd.stats_dropped || fd.entries_dropped) {
+        if (sc.diag.baseline_dropped || sc.diag.stats_dropped || sc.diag.entries_dropped) {
             fprintf(stderr, "tunvless[debug]: desync policy: dropped unknown IDs "
                             "(baseline=%zu stats=%zu entries=%zu)\n",
-                    fd.baseline_dropped, fd.stats_dropped, fd.entries_dropped);
+                    sc.diag.baseline_dropped, sc.diag.stats_dropped, sc.diag.entries_dropped);
         }
-        int lrc = rt_load_policy_doc(rt, &doc, why, why_len);
-        pol_io_doc_free(&doc);
-        if (lrc != 0) { goto fail; }
     } else if (rr == POL_IO_READ_MISSING) {
         if (rt->legacy_path[0] != '\0') {
             int irc = rt_import_desync(rt, now_s, why, why_len);
             if (irc < 0) { goto fail; }
         }
+    } else if (rr == POL_IO_READ_SINK) {
+        if (why != NULL && why_len > 0u) {
+            snprintf(why, why_len, "%s", rwhy[0] ? rwhy : "policy load failed");
+        }
+        goto fail;
     } else {
         const char *what = rr == POL_IO_READ_BAD ? "corrupt"
                            : rr == POL_IO_READ_TOO_LARGE ? "too large"
@@ -835,6 +897,7 @@ fail:
     rt->d2_arena = NULL;
     pthread_mutex_destroy(&rt->d2_mu);
     pthread_mutex_destroy(&rt->row_mu);
+    pthread_cond_destroy(&rt->shutdown_cv);
     pthread_mutex_destroy(&rt->mu);
     free(rt);
     return -1;
@@ -850,11 +913,20 @@ int dsypolicy_rt_init(struct dsypolicy_rt **out, const char *policy_path, const 
 void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
     if (rt == NULL) { return; }
     pthread_mutex_lock(&rt->mu);
-    if (rt->shutdown_called) {
+    if (rt->shutdown_state == 2) {
         pthread_mutex_unlock(&rt->mu);
         return;
     }
-    rt->shutdown_called = 1;
+    if (rt->shutdown_state == 1) {
+        /* A concurrent caller (signal stop waiter vs main teardown) must not
+         * return early and free the runtime while shutdown is still running. */
+        while (rt->shutdown_state == 1) {
+            (void)pthread_cond_wait(&rt->shutdown_cv, &rt->mu);
+        }
+        pthread_mutex_unlock(&rt->mu);
+        return;
+    }
+    rt->shutdown_state = 1;
     pthread_mutex_unlock(&rt->mu);
     if (rt->learner_started) {
         dsylearn_stop();
@@ -896,6 +968,10 @@ void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
                     why[0] != '\0' ? why : "save failed");
         }
     }
+    pthread_mutex_lock(&rt->mu);
+    rt->shutdown_state = 2;
+    pthread_cond_broadcast(&rt->shutdown_cv);
+    pthread_mutex_unlock(&rt->mu);
 }
 
 void dsypolicy_rt_free(struct dsypolicy_rt *rt) {
@@ -924,6 +1000,7 @@ void dsypolicy_rt_free(struct dsypolicy_rt *rt) {
         free(rt->d2_arena);
         rt->d2_arena = NULL;
     }
+    pthread_cond_destroy(&rt->shutdown_cv);
     pthread_mutex_destroy(&rt->row_mu);
     pthread_mutex_destroy(&rt->mu);
     free(rt);
@@ -1299,11 +1376,25 @@ void dsypolicy_rt_epoch(struct dsypolicy_rt *rt, const char *token) {
 struct rt_clear_ctx {
     struct dsypolicy_rt *rt;
     uint32_t clear_gen;
+    int rc;
 };
 
 static int rt_clear_cb(void *ud) {
     struct rt_clear_ctx *c = ud;
-    return pol_clear_begin(c->rt->pol, &c->clear_gen) == POL_OK ? 0 : -1;
+    c->rc = pol_clear_begin(c->rt->pol, &c->clear_gen);
+    return c->rc == POL_OK ? 0 : -1;
+}
+
+/* Wait for saver snapshots to release their COW entry pins after a cancel. */
+static int rt_wait_no_snapshots(struct dsypolicy_rt *rt, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited++) {
+        struct pol_accounting acc;
+        if (pol_accounting(rt->pol, &acc) == POL_OK && acc.snapshots == 0u) { return 1; }
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    struct pol_accounting acc;
+    return pol_accounting(rt->pol, &acc) == POL_OK && acc.snapshots == 0u;
 }
 
 void dsypolicy_rt_clear(struct dsypolicy_rt *rt, uint64_t seq) {
@@ -1311,13 +1402,21 @@ void dsypolicy_rt_clear(struct dsypolicy_rt *rt, uint64_t seq) {
         ctl_emit_policy_op_clear(seq, false, "POLICY_IO_FAILED: policy unavailable", "other");
         return;
     }
-    pthread_mutex_lock(&rt->row_mu);
     struct rt_clear_ctx cc;
-    memset(&cc, 0, sizeof cc);
-    cc.rt = rt;
-    int crc = dsylearn_policy_clear(rt_clear_cb, &cc);
-    if (crc == 0) { ctl_emit_dsy_reset(rt_policy_keys(rt)); }
-    pthread_mutex_unlock(&rt->row_mu);
+    int crc = -1;
+    for (int tries = 0; tries < 3; tries++) {
+        pthread_mutex_lock(&rt->row_mu);
+        memset(&cc, 0, sizeof cc);
+        cc.rt = rt;
+        crc = dsylearn_policy_clear(rt_clear_cb, &cc);
+        if (crc == 0) { ctl_emit_dsy_reset(rt_policy_keys(rt)); }
+        pthread_mutex_unlock(&rt->row_mu);
+        if (crc == 0 || cc.rc != POL_ERR_CAP || rt->saver == NULL) { break; }
+        /* A saver snapshot pins live entries; cancel it and let it release
+           before retrying the COW clear (no spurious clear failure). */
+        pol_io_saver_cancel(rt->saver);
+        if (!rt_wait_no_snapshots(rt, 1000)) { break; }
+    }
     if (crc != 0) {
         char estr[POL_RT_ERR_MAX] = "clear failed: policy memory could not be reset";
         pthread_mutex_lock(&rt->mu);

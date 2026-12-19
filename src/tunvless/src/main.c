@@ -1250,6 +1250,7 @@ static int on_v6(int on) {
  * routes into it go with the process. */
 static sigset_t g_stop_set;
 
+static void (*g_stop_begin)(void);
 static void (*g_stop_hook)(void);
 
 static void *stop_waiter(void *arg) {
@@ -1257,6 +1258,7 @@ static void *stop_waiter(void *arg) {
     int sig = 0;
     if (sigwait(&g_stop_set, &sig) != 0) return NULL;
     fprintf(stderr, LOG_I "signal %d: stopping\n", sig);
+    if (g_stop_begin) g_stop_begin();
     stack_stop(200);
     if (g_stop_hook) g_stop_hook();
     kept_remove();
@@ -1418,6 +1420,36 @@ static void policy_ready(void *arg, const char *dev) {
     if (g.control) ctl_start_map_policy();
 }
 
+/*
+ * Policy Auto teardown ownership: stop_waiter runs after stack_stop() and may
+ * run dsypolicy_rt_shutdown() while stack_run() is returning in the main
+ * thread.  Only one side owns teardown/free: if a signal began the stop, main
+ * never frees rt/registry and waits for _exit(0) after the waiter's final
+ * flush; if main is already tearing down, the waiter waits for main_done
+ * before _exit(0).  This prevents free-under-shutdown races.
+ */
+static pthread_mutex_t g_pol_life_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pol_life_cv = PTHREAD_COND_INITIALIZER;
+static int g_pol_signal_stop;
+static int g_pol_main_teardown;
+static int g_pol_main_done;
+
+static void policy_stop_begin(void) {
+    pthread_mutex_lock(&g_pol_life_mu);
+    if (!g_pol_main_teardown) { g_pol_signal_stop = 1; }
+    pthread_mutex_unlock(&g_pol_life_mu);
+}
+
+static void policy_stop_hook(void) {
+    pthread_mutex_lock(&g_pol_life_mu);
+    int owned = g_pol_signal_stop && !g_pol_main_teardown;
+    while (g_pol_main_teardown && !g_pol_main_done) {
+        (void)pthread_cond_wait(&g_pol_life_cv, &g_pol_life_mu);
+    }
+    pthread_mutex_unlock(&g_pol_life_mu);
+    if (owned) { desync_tunnel_stop(); }
+}
+
 static int run_desync_policy(void) {
     int rc;
     int snap_fd = g.desync2_snapshot_fd;
@@ -1459,14 +1491,37 @@ static int run_desync_policy(void) {
             return 2;
         }
     }
-    g_stop_hook = desync_tunnel_stop;
+    pthread_mutex_lock(&g_pol_life_mu);
+    g_pol_signal_stop = 0;
+    g_pol_main_teardown = 0;
+    g_pol_main_done = 0;
+    pthread_mutex_unlock(&g_pol_life_mu);
+    g_stop_begin = policy_stop_begin;
+    g_stop_hook = policy_stop_hook;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
     rc = desync_tunnel_run_policy(&g.tc, g.mark, g.fallback_mark, rt, policy_ready, NULL);
+    pthread_mutex_lock(&g_pol_life_mu);
+    int sig_stop = g_pol_signal_stop;
+    if (!sig_stop) { g_pol_main_teardown = 1; }
+    pthread_mutex_unlock(&g_pol_life_mu);
+    if (sig_stop) {
+        /* stop_waiter owns final shutdown and calls _exit(0); never free
+         * under it. */
+        pthread_mutex_lock(&g_pol_life_mu);
+        while (g_pol_signal_stop) {
+            (void)pthread_cond_wait(&g_pol_life_cv, &g_pol_life_mu);
+        }
+        pthread_mutex_unlock(&g_pol_life_mu);
+    }
     dsypolicy_rt_shutdown(rt);
     dsypolicy_rt_free(rt);
     d2_registry_free(&reg);
     kept_remove();
+    pthread_mutex_lock(&g_pol_life_mu);
+    g_pol_main_done = 1;
+    pthread_cond_broadcast(&g_pol_life_cv);
+    pthread_mutex_unlock(&g_pol_life_mu);
     return rc;
 }
 

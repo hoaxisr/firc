@@ -412,7 +412,8 @@ enum scenario {
     SC_D2_RAW_LEASE,
     SC_D2_STALE_ACTIVE,
     SC_D2_STALE_VERDICT,
-    SC_D2_POOL_FULL
+    SC_D2_POOL_FULL,
+    SC_D2_FIN
 };
 
 static enum scenario g_sc;
@@ -612,6 +613,25 @@ static uint64_t mono_ms_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint64_t wall_ms_now(void) {
+    return (uint64_t)time(NULL) * 1000u;
+}
+
+static int wait_eof(int fd) {
+    for (int i = 0; i < 100; i++) {
+        uint8_t b = 0;
+        ssize_t r = recv(fd, &b, 1, MSG_DONTWAIT);
+        if (r == 0) return 0;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            struct timespec ts = { 0, 2 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        return -1;
+    }
+    return -2;
 }
 
 static void check_pool_empty(struct dsypolicy_rt *rt, const char *what) {
@@ -865,7 +885,7 @@ static int scenario_local_clean(const struct dialer_ops *ops, const void *ctx, v
     memset(&d2ref, 0, sizeof d2ref);
     check("local d2 ref valid", POL_OK, pol_candidate_ref_at(dsypolicy_rt_pol(rt), 71, &d2ref));
     check("local cooldown/unavailable set", 1,
-          pol_is_locally_unavailable(dsypolicy_rt_pol(rt), &d2ref, mono_ms_now()));
+          pol_is_locally_unavailable(dsypolicy_rt_pol(rt), &d2ref, wall_ms_now()));
     check_pool_empty(rt, "local after clean local error");
     static const uint8_t srv_reply[] = { 0x16, 0x03, 0x03, 0x00, 0x01, 0x02 };
     check("local server reply send", 0, send_full(cfd, srv_reply, sizeof srv_reply));
@@ -881,6 +901,20 @@ static int scenario_local_clean(const struct dialer_ops *ops, const void *ctx, v
     ops->close(sess);
     check_pool_empty(rt, "local close");
     check_ledger_clean(rt, "local close");
+    {
+        struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+        struct pol_stream nst;
+        struct pol_candidate_ref nref;
+        memset(&nst, 0, sizeof nst);
+        uint64_t ws = (uint64_t)time(NULL);
+        check("local next stream begin", POL_OK,
+              pol_stream_begin(pol, POL_PROTO_TCP, "rutracker.org", ws, 0, 0, NULL, 0, &nst));
+        int nrc = pol_stream_next(pol, &nst, &nref, ws);
+        const struct pol_candidate_desc *nd = nrc == 1 ? pol_candidate_desc_at(pol, nref.index) : NULL;
+        check("local cooled D2 skipped on next stream", 1,
+              nrc == 1 && nd != NULL && nd->engine == POL_ENGINE_D1);
+        pol_stream_end(pol, &nst);
+    }
     if (cfd >= 0) close(cfd);
     free(sess);
     close(lfd);
@@ -906,8 +940,8 @@ static int scenario_transport_retry(const struct dialer_ops *ops, const void *ct
     check("retry send hello", SEND_OK,
           ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
     int next = -1;
-    int drc = drive_due(ops, sess, mono_ms_now(), &next);
-    check("retry due requests new connection", SEND_REDIAL, drc);
+    int drc = ops->due(sess, mono_ms_now(), &next);
+    check("retry due directly requests redial", SEND_REDIAL, drc);
     check("retry mutated old fd closed", 1, fd_is_closed(oldfd));
     uint32_t w = 0, l = 0;
     check("retry D2 row wins1 losses1", 1,
@@ -1257,7 +1291,7 @@ static int scenario_pool_full(const struct dialer_ops *ops, const void *ctx, voi
     check("poolfull d2 ref valid", POL_OK,
           pol_candidate_ref_at(dsypolicy_rt_pol(rt), 71, &d2ref));
     check("poolfull local cooldown set", 1,
-          pol_is_locally_unavailable(dsypolicy_rt_pol(rt), &d2ref, mono_ms_now()));
+          pol_is_locally_unavailable(dsypolicy_rt_pol(rt), &d2ref, wall_ms_now()));
     check("poolfull no D1 stats (iteration stopped)", 0,
           (long)count_d1_slot0_rows(rt, NULL, NULL));
     dsypolicy_rt_d2_lock(rt);
@@ -1274,6 +1308,60 @@ static int scenario_pool_full(const struct dialer_ops *ops, const void *ctx, voi
     ops->close(sess);
     check_pool_empty(rt, "poolfull close");
     check_ledger_clean(rt, "poolfull close");
+    {
+        struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+        struct pol_stream nst;
+        struct pol_candidate_ref nref;
+        memset(&nst, 0, sizeof nst);
+        uint64_t ws = (uint64_t)time(NULL);
+        check("poolfull next stream begin", POL_OK,
+              pol_stream_begin(pol, POL_PROTO_TCP, "rutracker.org", ws, 0, 0, NULL, 0, &nst));
+        int nrc = pol_stream_next(pol, &nst, &nref, ws);
+        const struct pol_candidate_desc *nd = nrc == 1 ? pol_candidate_desc_at(pol, nref.index) : NULL;
+        check("poolfull cooled D2 skipped on next stream", 1,
+              nrc == 1 && nd != NULL && nd->engine == POL_ENGINE_D1);
+        pol_stream_end(pol, &nst);
+    }
+    if (cfd >= 0) close(cfd);
+    free(sess);
+    close(lfd);
+    return 0;
+}
+
+static int scenario_d2_fin(const struct dialer_ops *ops, const void *ctx, void *rtv) {
+    struct dsypolicy_rt *rt = rtv;
+    uint16_t port = 0;
+    int lfd = make_listener(&port);
+    check("fin listener", 1, lfd >= 0);
+    if (lfd < 0) return 1;
+    void *sess = calloc(1, ops->sess_size);
+    check("fin session", 1, sess != NULL);
+    struct flow_key k;
+    set_flow_key(&k, port);
+    ops->clear(sess);
+    check("fin open", 0, ops->flow_open(ctx, sess, &k, 0, 0));
+    check("fin connect", 0, ops->connect(ctx, sess, 2));
+    int cfd = accept_timeout(lfd, port);
+    check("fin accepted", 1, cfd >= 0);
+    check("fin send hello", SEND_OK,
+          ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    check("fin client finish accepted", SEND_OK, ops->finish(ctx, sess));
+    int next = -1;
+    check("fin due ok passthrough", SEND_OK, drive_due(ops, sess, mono_ms_now(), &next));
+    uint8_t got[512];
+    check("fin server receives original flight once", 0,
+          cfd >= 0 ? recv_full(cfd, got, sizeof dsy_hello_rutracker) : -1);
+    check("fin server flight exact", 1,
+          memcmp(got, dsy_hello_rutracker, sizeof dsy_hello_rutracker) == 0);
+    check("fin server sees EOF", 0, cfd >= 0 ? wait_eof(cfd) : -1);
+    check("fin shutdown called once", 1, tio.shutdowns == 1);
+    uint32_t w = 0, l = 0;
+    check("fin D2 stats unchanged", 1,
+          count_d2_rows(rt, &w, &l) == 1 && w == 1 && l == 0);
+    check_pool_empty(rt, "fin after passthrough");
+    ops->close(sess);
+    check_pool_empty(rt, "fin close");
+    check_ledger_clean(rt, "fin close");
     if (cfd >= 0) close(cfd);
     free(sess);
     close(lfd);
@@ -1307,6 +1395,8 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
         return scenario_stale_verdict(d->ops, d->ctx, (void *)d->ctx);
     case SC_D2_POOL_FULL:
         return scenario_pool_full(d->ops, d->ctx, (void *)d->ctx);
+    case SC_D2_FIN:
+        return scenario_d2_fin(d->ops, d->ctx, (void *)d->ctx);
     default:
         return 1;
     }
@@ -1440,5 +1530,7 @@ int main(void) {
     run_case("stale-active", SC_D2_STALE_ACTIVE, flow_fix, false, false, false, false, false, false);
     run_case("stale-verdict", SC_D2_STALE_VERDICT, flow_fix, false, false, false, false, false, false);
     run_case("pool-full", SC_D2_POOL_FULL, flow_fix, false, false, false, false, false, false);
+    run_case("fin-local", SC_D2_FIN, raw_exec_fix, true, true, true, false, false, false);
+    run_case("fin-na", SC_D2_FIN, D2_TLSREC_FIXTURE, false, true, false, false, false, false);
     return unit_done("dsypolicyd2livematch");
 }

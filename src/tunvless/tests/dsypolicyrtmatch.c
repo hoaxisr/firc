@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,8 +33,13 @@
 
 static int g_learner_starts;
 static int g_fallback_down_calls;
+static volatile int g_shutdown_entered;
+static int g_shutdown_delay_us;
 
-void dsylearn_stop(void) {}
+void dsylearn_stop(void) {
+    g_shutdown_entered = 1;
+    if (g_shutdown_delay_us > 0) usleep((useconds_t)g_shutdown_delay_us);
+}
 int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
     (void)prov;
     (void)mark;
@@ -893,6 +899,206 @@ static void test_unknown_policy_filter(void) {
     cleanup_dir(dir, names, 2);
 }
 
+/* Save -> reload round-trip across the old staging-cap asymmetry: 600 hosts
+ * x 46 TCP D1 candidates stays within the 4 MiB live pool (< ~2.1 MiB) while
+ * its decoded full-document staging previously exceeded 4 MiB. */
+static void test_large_policy_reload_roundtrip(void) {
+    char dir[] = "/tmp/dsypolrtXXXXXX";
+    check("large mkdtemp", 1, mkdtemp(dir) != NULL);
+    char ppath[512], lpath[512];
+    snprintf(ppath, sizeof ppath, "%s/t.policy", dir);
+    snprintf(lpath, sizeof lpath, "%s/t.desync", dir);
+    d2_registry_t reg;
+    check("large registry", 0, load_fixture_registry(&reg));
+    char why[256] = "";
+    struct dsypolicy_rt *rt = NULL;
+    int rc = dsypolicy_rt_init(&rt, ppath, lpath, &reg, 0, 0, 6000, why, sizeof why);
+    check("large init", 0, rc);
+    if (rc != 0) printf("  why: %s\n", why);
+    struct pol_accounting a0;
+    memset(&a0, 0, sizeof a0);
+    if (rc == 0) {
+        struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+        struct pol_candidate_ref refs[46];
+        size_t nrefs = 0;
+        for (size_t i = 0; i < pol_candidate_count(pol) && nrefs < 46u; i++) {
+            const struct pol_candidate_desc *d = pol_candidate_desc_at(pol, i);
+            if (d != NULL && d->engine == POL_ENGINE_D1 &&
+                (d->proto_mask & POL_PROTO_BIT_TCP) != 0u &&
+                pol_candidate_ref_at(pol, i, &refs[nrefs]) == POL_OK) {
+                nrefs++;
+            }
+        }
+        check("large 46 TCP D1 candidates", 46, (long)nrefs);
+        int rec_ok = 1;
+        char host[64];
+        for (unsigned h = 0; h < 600u && rec_ok; h++) {
+            snprintf(host, sizeof host, "h%04u.example.com", h);
+            for (size_t c = 0; c < nrefs; c++) {
+                if (pol_record(pol, POL_PROTO_TCP, host, &refs[c], 1, 1, "ok", 6000, 1, 0) != POL_OK) {
+                    rec_ok = 0;
+                    break;
+                }
+            }
+        }
+        check("large records accepted", 1, rec_ok);
+        pol_accounting(pol, &a0);
+        check("large live entries 600", 600, (long)a0.entries);
+        check("large live bytes > 2,000,000", 1, a0.live_bytes > 2000000u);
+        dsypolicy_rt_shutdown(rt);
+        dsypolicy_rt_free(rt);
+        rt = NULL;
+        struct stat st;
+        memset(&st, 0, sizeof st);
+        check("large policy stat", 0, stat(ppath, &st));
+        check("large policy file > 2,300,000", 1, st.st_size > 2300000);
+        memset(why, 0, sizeof why);
+        rc = dsypolicy_rt_init(&rt, ppath, lpath, &reg, 0, 0, 6000, why, sizeof why);
+        if (rc != 0) printf("  reload why: %s\n", why);
+        check("large policy reload succeeds", 0, rc);
+        if (rc == 0) {
+            struct pol_accounting a1;
+            memset(&a1, 0, sizeof a1);
+            pol_accounting(dsypolicy_rt_pol(rt), &a1);
+            check("reloaded entries 600", 600, (long)a1.entries);
+            check("reloaded live bytes match", (long)a0.live_bytes, (long)a1.live_bytes);
+            check("reloaded baseline 71", 71, (long)a1.baseline_n);
+            dsypolicy_rt_shutdown(rt);
+            dsypolicy_rt_free(rt);
+        }
+    }
+    d2_registry_free(&reg);
+    const char *names[] = { "t.policy" };
+    cleanup_dir(dir, names, 1);
+}
+
+static void *shutdown_thread(void *ud) {
+    dsypolicy_rt_shutdown((struct dsypolicy_rt *)ud);
+    return NULL;
+}
+
+static void test_concurrent_shutdown_waits(void) {
+    char dir[] = "/tmp/dsypolrtXXXXXX";
+    check("shut mkdtemp", 1, mkdtemp(dir) != NULL);
+    char ppath[512], lpath[512];
+    snprintf(ppath, sizeof ppath, "%s/t.policy", dir);
+    snprintf(lpath, sizeof lpath, "%s/t.desync", dir);
+    d2_registry_t reg;
+    check("shut registry", 0, load_fixture_registry(&reg));
+    char why[256] = "";
+    struct dsypolicy_rt *rt = NULL;
+    int rc = dsypolicy_rt_init(&rt, ppath, lpath, &reg, 0, 0, 1000, why, sizeof why);
+    check("shut init", 0, rc);
+    if (rc == 0) {
+        check("shut learner start", 0, dsypolicy_rt_learner_start(rt, 0));
+        g_shutdown_entered = 0;
+        g_shutdown_delay_us = 80000;
+        pthread_t th;
+        check("shut thread create", 0, pthread_create(&th, NULL, shutdown_thread, rt));
+        for (int i = 0; i < 1000 && !g_shutdown_entered; i++) usleep(1000);
+        check("shut thread entered learner stop", 1, g_shutdown_entered != 0);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        dsypolicy_rt_shutdown(rt);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long elapsed_ms = (long)(t1.tv_sec - t0.tv_sec) * 1000L +
+                          (long)(t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        check("shut second caller waited for first", 1, elapsed_ms >= 30);
+        (void)pthread_join(th, NULL);
+        dsypolicy_rt_free(rt);
+        g_shutdown_delay_us = 0;
+    }
+    d2_registry_free(&reg);
+    const char *names[] = { "t.policy" };
+    cleanup_dir(dir, names, 1);
+}
+
+struct snap_release_arg {
+    struct pol_ctx *pol;
+    const struct pol_snapshot *snap;
+    int delay_us;
+};
+
+static void *snap_release_thread(void *ud) {
+    struct snap_release_arg *a = ud;
+    if (a->delay_us > 0) usleep((useconds_t)a->delay_us);
+    pol_snapshot_release(a->pol, a->snap);
+    return NULL;
+}
+
+/* A saver COW snapshot pinning >1 MiB of live entries must not make clear
+ * fail with a spurious cap error: cancel/wait for the snapshot and retry. */
+static void test_clear_waits_for_snapshot_release(void) {
+    char dir[] = "/tmp/dsypolrtXXXXXX";
+    check("clearcap mkdtemp", 1, mkdtemp(dir) != NULL);
+    char ppath[512], lpath[512];
+    snprintf(ppath, sizeof ppath, "%s/t.policy", dir);
+    snprintf(lpath, sizeof lpath, "%s/t.desync", dir);
+    d2_registry_t reg;
+    check("clearcap registry", 0, load_fixture_registry(&reg));
+    char why[256] = "";
+    struct dsypolicy_rt *rt = NULL;
+    int rc = dsypolicy_rt_init(&rt, ppath, lpath, &reg, 0, 0, 6000, why, sizeof why);
+    check("clearcap init", 0, rc);
+    if (rc != 0) printf("  why: %s\n", why);
+    if (rc == 0) {
+        struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+        struct pol_candidate_ref refs[8];
+        size_t nrefs = 0;
+        for (size_t i = 0; i < pol_candidate_count(pol) && nrefs < 8u; i++) {
+            const struct pol_candidate_desc *d = pol_candidate_desc_at(pol, i);
+            if (d != NULL && d->engine == POL_ENGINE_D1 &&
+                (d->proto_mask & POL_PROTO_BIT_TCP) != 0u &&
+                pol_candidate_ref_at(pol, i, &refs[nrefs]) == POL_OK) {
+                nrefs++;
+            }
+        }
+        check("clearcap 8 D1 TCP candidates", 8, (long)nrefs);
+        int rec_ok = 1;
+        char host[64];
+        for (unsigned h = 0; h < 800u && rec_ok; h++) {
+            snprintf(host, sizeof host, "c%04u.example.com", h);
+            for (size_t c = 0; c < nrefs; c++) {
+                if (pol_record(pol, POL_PROTO_TCP, host, &refs[c], 1, 1, "ok", 6000, 1, 0) != POL_OK) {
+                    rec_ok = 0;
+                    break;
+                }
+            }
+        }
+        check("clearcap records accepted", 1, rec_ok);
+        struct pol_accounting before;
+        memset(&before, 0, sizeof before);
+        pol_accounting(pol, &before);
+        check("clearcap live > 1 MiB", 1, before.live_bytes > 1024u * 1024u);
+        const struct pol_snapshot *snap = NULL;
+        check("clearcap snapshot acquire", POL_OK, pol_snapshot_acquire(pol, &snap));
+        struct snap_release_arg arg = { pol, snap, 50000 };
+        pthread_t th;
+        check("clearcap release thread create", 0, pthread_create(&th, NULL, snap_release_thread, &arg));
+        g_emit_rt = rt;
+        g_clear_seq = 77;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        char ev[512];
+        capture(ev, sizeof ev, do_clear);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long elapsed_ms = (long)(t1.tv_sec - t0.tv_sec) * 1000L +
+                          (long)(t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        (void)pthread_join(th, NULL);
+        struct pol_accounting after;
+        memset(&after, 0, sizeof after);
+        pol_accounting(pol, &after);
+        check("clearcap clear waited for snapshot", 1, elapsed_ms >= 30);
+        check("clearcap clear succeeded (entries 0)", 0, (long)after.entries);
+        check("clearcap clear ack ok true", 1, strstr(ev, "\"ok\":true") != NULL);
+        dsypolicy_rt_shutdown(rt);
+        dsypolicy_rt_free(rt);
+    }
+    d2_registry_free(&reg);
+    const char *names[] = { "t.policy" };
+    cleanup_dir(dir, names, 1);
+}
+
 int main(void) {
     ctl_init(1);
     test_fresh_empty_and_events();
@@ -901,6 +1107,9 @@ int main(void) {
     test_initial_save_failure();
     test_clear_epoch_rows_shutdown();
     test_clear_failure();
+    test_large_policy_reload_roundtrip();
+    test_concurrent_shutdown_waits();
+    test_clear_waits_for_snapshot_release();
     ctl_init(0);
     return unit_done("dsypolicyrtmatch");
 }

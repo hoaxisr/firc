@@ -1618,6 +1618,709 @@ fail:
     return -1;
 }
 
+/* ------------------------------------------------------------------ */
+/* Streaming reader: same two-pass validation, one item staged at a time. */
+
+struct pol_io_stream_prev {
+    uint8_t key[POLICY_KEY_MAX];
+    size_t key_len;
+    uint8_t route[POLICY_TOKEN_MAX + 1];
+    uint8_t route_len;
+    char host[POLICY_INTRO_HOST_MAX + 1];
+    uint8_t host_len;
+    uint8_t proto;
+};
+
+static void stream_pool_reset(struct pol_io_pool *pool)
+{
+    pool_release(pool->alloc, pool->head);
+    pool->head = NULL;
+    pool->total = 0;
+    pool->err = 0;
+}
+
+static void *stream_pool_alloc(struct pol_io_pool *pool, size_t n, pol_io_read_result_t *res,
+                               char *why, size_t why_cap)
+{
+    void *ptr = pool_alloc(pool, n);
+    if (ptr == NULL) {
+        if (pool->err == 1) {
+            why_set(why, why_cap, "staging cap exceeded");
+            *res = POL_IO_READ_TOO_LARGE;
+        } else {
+            why_set(why, why_cap, "out of memory");
+            *res = POL_IO_READ_OOM;
+        }
+    }
+    return ptr;
+}
+
+static int stream_sink_error(pol_io_read_result_t *res, char *why, size_t why_cap)
+{
+    if (why == NULL || why_cap == 0 || why[0] == '\0') {
+        why_set(why, why_cap, "policy load rejected by sink");
+    }
+    *res = POL_IO_READ_SINK;
+    return -1;
+}
+
+static int decode_pass2_stream(int fd, const char *path, uint64_t body_size,
+                               const struct pol_io_hdr *p1, unsigned char *work,
+                               const struct pol_io_read_opts *opts, pol_io_alloc_t alloc,
+                               size_t staging_cap, const struct pol_io_file_sig *init,
+                               const pol_io_stream_ops_t *ops, char *why, size_t why_cap,
+                               pol_io_read_result_t *res)
+{
+    struct pol_io_ioctx *st = (struct pol_io_ioctx *)work;
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        why_set(why, why_cap, "lseek failed (errno=%d)", errno);
+        *res = POL_IO_READ_IO;
+        return -1;
+    }
+    memset(st, 0, sizeof *st);
+    st->fd = fd;
+    st->limit = body_size;
+    st->crc = 0xFFFFFFFFu;
+    st->crc_on = 1;
+
+    struct pol_io_pool pool;
+    memset(&pool, 0, sizeof pool);
+    pool.alloc = alloc;
+    pool.cap = staging_cap;
+    *res = POL_IO_READ_BAD;
+
+    struct pol_io_stream_prev *prev = alloc.alloc(alloc.ctx, sizeof *prev);
+    if (prev == NULL) {
+        why_set(why, why_cap, "out of memory");
+        *res = POL_IO_READ_OOM;
+        return -1;
+    }
+    memset(prev, 0, sizeof *prev);
+
+    uint8_t magic[4];
+    if (st_read(st, magic, sizeof magic) != 0 ||
+        memcmp(magic, FIRC_POLICY_MAGIC, FIRC_POLICY_MAGIC_LEN) != 0) {
+        why_set(why, why_cap, "header changed between passes or bad magic");
+        goto fail;
+    }
+    uint16_t version = 0, flags = 0, baseline_n = 0;
+    uint8_t token_len = 0;
+    uint32_t entries_n = 0, intro_n = 0;
+    char token[POLICY_TOKEN_MAX + 1];
+    memset(token, 0, sizeof token);
+    if (rd_u16(st, &version) != 0 || rd_u16(st, &flags) != 0 || rd_u8(st, &token_len) != 0) {
+        why_set(why, why_cap, "truncated header");
+        goto fail;
+    }
+    if (token_len > POLICY_TOKEN_MAX) {
+        why_set(why, why_cap, "token too long");
+        goto fail;
+    }
+    if (token_len > 0) {
+        if (st_read(st, token, token_len) != 0) {
+            why_set(why, why_cap, "truncated token");
+            goto fail;
+        }
+        if (memchr(token, 0, token_len) != NULL) {
+            why_set(why, why_cap, "NUL in token");
+            goto fail;
+        }
+    }
+    token[token_len] = 0;
+    if (version != p1->version || flags != p1->flags || token_len != p1->token_len ||
+        memcmp(token, p1->token, p1->token_len) != 0) {
+        why_set(why, why_cap, "header changed between passes");
+        goto fail;
+    }
+    if (rd_u16(st, &baseline_n) != 0) {
+        why_set(why, why_cap, "truncated header");
+        goto fail;
+    }
+    if (baseline_n > POLICY_MAX_BASELINE) {
+        why_set(why, why_cap, "baseline limit exceeded");
+        goto fail;
+    }
+    if (baseline_n != p1->baseline_n) {
+        why_set(why, why_cap, "header changed between passes");
+        goto fail;
+    }
+    pol_io_id_t *bl = NULL;
+    if (baseline_n > 0) {
+        bl = stream_pool_alloc(&pool, (size_t)baseline_n * sizeof *bl, res, why, why_cap);
+        if (bl == NULL) {
+            goto fail;
+        }
+        for (uint16_t i = 0; i < baseline_n; i++) {
+            uint8_t id_len;
+            if (rd_u8(st, &id_len) != 0) {
+                why_set(why, why_cap, "truncated baseline");
+                goto fail;
+            }
+            if (id_len < 1 || id_len > POLICY_ID_MAX) {
+                why_set(why, why_cap, "invalid baseline ID length");
+                goto fail;
+            }
+            if ((uint64_t)id_len > st->limit - st->consumed) {
+                why_set(why, why_cap, "truncated baseline");
+                goto fail;
+            }
+            uint8_t *id = stream_pool_alloc(&pool, (size_t)id_len + 1u, res, why, why_cap);
+            if (id == NULL) {
+                goto fail;
+            }
+            if (st_read(st, id, id_len) != 0) {
+                why_set(why, why_cap, "truncated baseline");
+                goto fail;
+            }
+            if (memchr(id, 0, id_len) != NULL) {
+                why_set(why, why_cap, "NUL in baseline ID");
+                goto fail;
+            }
+            id[id_len] = 0;
+            if (i > 0 && bytes_cmp(bl[i - 1].data, bl[i - 1].len, id, id_len) >= 0) {
+                why_set(why, why_cap, "baseline IDs not strictly sorted or duplicate");
+                goto fail;
+            }
+            bl[i].data = id;
+            bl[i].len = id_len;
+        }
+    }
+    if (rd_u32(st, &entries_n) != 0 || rd_u32(st, &intro_n) != 0) {
+        why_set(why, why_cap, "truncated header");
+        goto fail;
+    }
+    if (entries_n > POLICY_MAX_ENTRIES || intro_n > POLICY_MAX_INTRO_KEYS) {
+        why_set(why, why_cap, "header counts exceed limits");
+        goto fail;
+    }
+    if (entries_n != p1->entries_n || intro_n != p1->intro_n) {
+        why_set(why, why_cap, "header changed between passes");
+        goto fail;
+    }
+    if (ops->header != NULL &&
+        ops->header(ops->ud, token, flags, bl, baseline_n, entries_n, intro_n, why, why_cap) != 0) {
+        (void)stream_sink_error(res, why, why_cap);
+        goto fail;
+    }
+    stream_pool_reset(&pool);
+
+    uint64_t remaining = st->limit - st->consumed;
+    if ((uint64_t)entries_n * 42u > remaining) {
+        why_set(why, why_cap, "entries exceed remaining file size");
+        goto fail;
+    }
+    for (uint32_t i = 0; i < entries_n; i++) {
+        pol_io_entry_t *e = stream_pool_alloc(&pool, sizeof *e, res, why, why_cap);
+        if (e == NULL) {
+            goto fail;
+        }
+        uint16_t key_len;
+        if (rd_u16(st, &key_len) != 0) {
+            why_set(why, why_cap, "truncated entry");
+            goto fail;
+        }
+        if (key_len < 1 || key_len > POLICY_KEY_MAX) {
+            why_set(why, why_cap, "invalid key length");
+            goto fail;
+        }
+        if ((uint64_t)key_len > st->limit - st->consumed) {
+            why_set(why, why_cap, "truncated key");
+            goto fail;
+        }
+        char *key = stream_pool_alloc(&pool, (size_t)key_len + 1u, res, why, why_cap);
+        if (key == NULL) {
+            goto fail;
+        }
+        if (st_read(st, key, key_len) != 0) {
+            why_set(why, why_cap, "truncated key");
+            goto fail;
+        }
+        if (memchr(key, 0, key_len) != NULL) {
+            why_set(why, why_cap, "NUL in key");
+            goto fail;
+        }
+        key[key_len] = 0;
+        if (i > 0 && bytes_cmp(prev->key, prev->key_len, (const uint8_t *)key, key_len) >= 0) {
+            why_set(why, why_cap, "entries not strictly sorted or duplicate key");
+            goto fail;
+        }
+        memcpy(prev->key, key, key_len);
+        prev->key_len = key_len;
+        e->key = key;
+        e->key_len = key_len;
+        if (rd_u64(st, &e->updated) != 0 || rd_u64(st, &e->switched) != 0) {
+            why_set(why, why_cap, "truncated entry");
+            goto fail;
+        }
+        if (rd_u8(st, &e->hosts_n) != 0) {
+            why_set(why, why_cap, "truncated entry");
+            goto fail;
+        }
+        if (e->hosts_n > POLICY_HOSTS_MAX) {
+            why_set(why, why_cap, "hosts limit exceeded");
+            goto fail;
+        }
+        for (uint8_t hi = 0; hi < e->hosts_n; hi++) {
+            uint8_t hl;
+            if (rd_u8(st, &hl) != 0) {
+                why_set(why, why_cap, "truncated host");
+                goto fail;
+            }
+            if (hl < 1 || hl > POLICY_HOSTKEY_MAX) {
+                why_set(why, why_cap, "invalid host length");
+                goto fail;
+            }
+            if ((uint64_t)hl > st->limit - st->consumed) {
+                why_set(why, why_cap, "truncated host");
+                goto fail;
+            }
+            char *host = stream_pool_alloc(&pool, (size_t)hl + 1u, res, why, why_cap);
+            if (host == NULL) {
+                goto fail;
+            }
+            if (st_read(st, host, hl) != 0) {
+                why_set(why, why_cap, "truncated host");
+                goto fail;
+            }
+            if (memchr(host, 0, hl) != NULL) {
+                why_set(why, why_cap, "NUL in host");
+                goto fail;
+            }
+            host[hl] = 0;
+            for (uint8_t k = 0; k < hi; k++) {
+                if (e->host_len[k] == hl && memcmp(e->hosts[k], host, hl) == 0) {
+                    why_set(why, why_cap, "duplicate host");
+                    goto fail;
+                }
+            }
+            e->hosts[hi] = host;
+            e->host_len[hi] = hl;
+        }
+        if (rd_u16(st, &e->stats_n) != 0) {
+            why_set(why, why_cap, "truncated entry");
+            goto fail;
+        }
+        if (e->stats_n < 1 || e->stats_n > POLICY_FORMAT_MAX_STATS) {
+            why_set(why, why_cap, "stats count out of range");
+            goto fail;
+        }
+        if ((uint64_t)e->stats_n * 15u > st->limit - st->consumed) {
+            why_set(why, why_cap, "stats exceed remaining file size");
+            goto fail;
+        }
+        pol_io_stat_t *stats = stream_pool_alloc(&pool, (size_t)e->stats_n * sizeof(pol_io_stat_t),
+                                                 res, why, why_cap);
+        if (stats == NULL) {
+            goto fail;
+        }
+        e->stats = stats;
+        for (uint16_t k = 0; k < e->stats_n; k++) {
+            pol_io_stat_t *ss = &stats[k];
+            uint8_t id_len;
+            if (rd_u8(st, &id_len) != 0) {
+                why_set(why, why_cap, "truncated stat");
+                goto fail;
+            }
+            if (id_len < 1 || id_len > POLICY_ID_MAX) {
+                why_set(why, why_cap, "invalid stat ID length");
+                goto fail;
+            }
+            if ((uint64_t)id_len > st->limit - st->consumed) {
+                why_set(why, why_cap, "truncated stat");
+                goto fail;
+            }
+            uint8_t *id = stream_pool_alloc(&pool, (size_t)id_len + 1u, res, why, why_cap);
+            if (id == NULL) {
+                goto fail;
+            }
+            if (st_read(st, id, id_len) != 0) {
+                why_set(why, why_cap, "truncated stat");
+                goto fail;
+            }
+            if (memchr(id, 0, id_len) != NULL) {
+                why_set(why, why_cap, "NUL in stat ID");
+                goto fail;
+            }
+            id[id_len] = 0;
+            if (k > 0 && bytes_cmp(stats[k - 1].id.data, stats[k - 1].id.len, id, id_len) >= 0) {
+                why_set(why, why_cap, "stats not strictly sorted by ID or duplicate");
+                goto fail;
+            }
+            ss->id.data = id;
+            ss->id.len = id_len;
+            uint32_t ew;
+            if (rd_u32(st, &ss->s) != 0 || rd_u32(st, &ss->n) != 0 || rd_u32(st, &ew) != 0) {
+                why_set(why, why_cap, "truncated stat");
+                goto fail;
+            }
+            if (ss->n == 0 || ss->s > ss->n) {
+                why_set(why, why_cap, "invalid stat counts");
+                goto fail;
+            }
+            ss->ewma_us = ew;
+            ss->ewma_ms = pol_io_ewma_decode(ew);
+            uint8_t rl;
+            if (rd_u8(st, &rl) != 0) {
+                why_set(why, why_cap, "truncated reason");
+                goto fail;
+            }
+            if (rl >= POLICY_REASON_MAX) {
+                why_set(why, why_cap, "reason too long");
+                goto fail;
+            }
+            if ((uint64_t)rl > st->limit - st->consumed) {
+                why_set(why, why_cap, "truncated reason");
+                goto fail;
+            }
+            char *reason = stream_pool_alloc(&pool, (size_t)rl + 1u, res, why, why_cap);
+            if (reason == NULL) {
+                goto fail;
+            }
+            if (rl > 0) {
+                if (st_read(st, reason, rl) != 0) {
+                    why_set(why, why_cap, "truncated reason");
+                    goto fail;
+                }
+                if (memchr(reason, 0, rl) != NULL) {
+                    why_set(why, why_cap, "NUL in reason");
+                    goto fail;
+                }
+            }
+            reason[rl] = 0;
+            ss->reason = reason;
+            ss->reason_len = rl;
+        }
+        if (ops->entry != NULL && ops->entry(ops->ud, e, why, why_cap) != 0) {
+            (void)stream_sink_error(res, why, why_cap);
+            goto fail;
+        }
+        stream_pool_reset(&pool);
+    }
+
+    remaining = st->limit - st->consumed;
+    if ((uint64_t)intro_n * 6u > remaining) {
+        why_set(why, why_cap, "intro exceeds remaining file size");
+        goto fail;
+    }
+    for (uint32_t i = 0; i < intro_n; i++) {
+        pol_io_intro_t *it = stream_pool_alloc(&pool, sizeof *it, res, why, why_cap);
+        if (it == NULL) {
+            goto fail;
+        }
+        if (rd_u8(st, &it->proto) != 0 || rd_u8(st, &it->route_len) != 0) {
+            why_set(why, why_cap, "truncated intro");
+            goto fail;
+        }
+        if (it->proto > 1) {
+            why_set(why, why_cap, "invalid intro proto");
+            goto fail;
+        }
+        if (it->route_len > POLICY_TOKEN_MAX) {
+            why_set(why, why_cap, "intro route too long");
+            goto fail;
+        }
+        if ((uint64_t)it->route_len > st->limit - st->consumed) {
+            why_set(why, why_cap, "truncated intro route");
+            goto fail;
+        }
+        uint8_t *route = stream_pool_alloc(&pool, (size_t)it->route_len + 1u, res, why, why_cap);
+        if (route == NULL) {
+            goto fail;
+        }
+        if (it->route_len > 0) {
+            if (st_read(st, route, it->route_len) != 0) {
+                why_set(why, why_cap, "truncated intro route");
+                goto fail;
+            }
+            if (memchr(route, 0, it->route_len) != NULL) {
+                why_set(why, why_cap, "NUL in intro route");
+                goto fail;
+            }
+        }
+        route[it->route_len] = 0;
+        it->route = route;
+        if (rd_u8(st, &it->host_len) != 0) {
+            why_set(why, why_cap, "truncated intro");
+            goto fail;
+        }
+        if (it->host_len < 1 || it->host_len > POLICY_INTRO_HOST_MAX) {
+            why_set(why, why_cap, "invalid intro host length");
+            goto fail;
+        }
+        if ((uint64_t)it->host_len > st->limit - st->consumed) {
+            why_set(why, why_cap, "truncated intro host");
+            goto fail;
+        }
+        char *host = stream_pool_alloc(&pool, (size_t)it->host_len + 1u, res, why, why_cap);
+        if (host == NULL) {
+            goto fail;
+        }
+        if (st_read(st, host, it->host_len) != 0) {
+            why_set(why, why_cap, "truncated intro host");
+            goto fail;
+        }
+        if (memchr(host, 0, it->host_len) != NULL) {
+            why_set(why, why_cap, "NUL in intro host");
+            goto fail;
+        }
+        host[it->host_len] = 0;
+        it->host = host;
+        if (rd_u16(st, &it->tried_n) != 0) {
+            why_set(why, why_cap, "truncated intro tried");
+            goto fail;
+        }
+        if (it->tried_n > POLICY_MAX_INTRO_IDS) {
+            why_set(why, why_cap, "intro tried limit exceeded");
+            goto fail;
+        }
+        if ((uint64_t)it->tried_n * 8u > st->limit - st->consumed) {
+            why_set(why, why_cap, "truncated intro tried list");
+            goto fail;
+        }
+        if (it->tried_n > 0) {
+            uint64_t *tried = stream_pool_alloc(&pool, (size_t)it->tried_n * sizeof(uint64_t), res,
+                                                why, why_cap);
+            if (tried == NULL) {
+                goto fail;
+            }
+            it->tried = tried;
+            for (uint16_t k = 0; k < it->tried_n; k++) {
+                if (rd_u64(st, &tried[k]) != 0) {
+                    why_set(why, why_cap, "truncated intro tried list");
+                    goto fail;
+                }
+                if (k > 0 && tried[k - 1] >= tried[k]) {
+                    why_set(why, why_cap, "intro tried not strictly sorted or duplicate");
+                    goto fail;
+                }
+            }
+        }
+        if (i > 0) {
+            pol_io_intro_t pv;
+            memset(&pv, 0, sizeof pv);
+            pv.proto = prev->proto;
+            pv.route = prev->route;
+            pv.route_len = prev->route_len;
+            pv.host = prev->host;
+            pv.host_len = prev->host_len;
+            if (intro_cmp(&pv, it) >= 0) {
+                why_set(why, why_cap, "intro not strictly sorted or duplicate key");
+                goto fail;
+            }
+        }
+        prev->proto = it->proto;
+        prev->route_len = it->route_len;
+        memset(prev->route, 0, sizeof prev->route);
+        if (it->route_len > 0) {
+            memcpy(prev->route, it->route, it->route_len);
+        }
+        prev->host_len = it->host_len;
+        memcpy(prev->host, it->host, it->host_len);
+        prev->host[it->host_len] = 0;
+        if (ops->intro != NULL && ops->intro(ops->ud, it, why, why_cap) != 0) {
+            (void)stream_sink_error(res, why, why_cap);
+            goto fail;
+        }
+        stream_pool_reset(&pool);
+    }
+
+    if (st->consumed != st->limit) {
+        why_set(why, why_cap, "trailing bytes before CRC");
+        goto fail;
+    }
+    if (st->short_read) {
+        why_set(why, why_cap, "truncated file");
+        goto fail;
+    }
+    if (st->sys_err != 0) {
+        why_set(why, why_cap, "read failed (errno=%d)", st->sys_err);
+        *res = POL_IO_READ_IO;
+        goto fail;
+    }
+    if (~st->crc != p1->crc) {
+        why_set(why, why_cap, "CRC mismatch between passes (file changed)");
+        goto fail;
+    }
+    uint32_t trailer = 0;
+    int trc = read_trailer(fd, &trailer);
+    if (trc < 0) {
+        why_set(why, why_cap, "trailer read failed (errno=%d)", errno);
+        *res = POL_IO_READ_IO;
+        goto fail;
+    }
+    if (trc > 0) {
+        why_set(why, why_cap, "truncated CRC trailer");
+        goto fail;
+    }
+    if (trailer != p1->crc) {
+        why_set(why, why_cap, "CRC trailer changed between passes");
+        goto fail;
+    }
+    if (opts != NULL && opts->hooks != NULL && opts->hooks->after_decode != NULL) {
+        opts->hooks->after_decode(opts->hooks->ud);
+    }
+    int eof = probe_eof_fd(fd);
+    if (eof < 0) {
+        why_set(why, why_cap, "EOF probe failed (errno=%d)", errno);
+        *res = POL_IO_READ_IO;
+        goto fail;
+    }
+    if (eof == 0) {
+        why_set(why, why_cap, "trailing bytes after CRC (file changed)");
+        goto fail;
+    }
+    if (!sig_still_same(fd, path, init)) {
+        why_set(why, why_cap, "file changed during pass 2");
+        goto fail;
+    }
+    if (ops->finish != NULL && ops->finish(ops->ud, why, why_cap) != 0) {
+        if (why == NULL || why_cap == 0 || why[0] == '\0') {
+            why_set(why, why_cap, "policy load rejected by sink");
+        }
+        *res = POL_IO_READ_SINK;
+        goto fail;
+    }
+    stream_pool_reset(&pool);
+    alloc.free(alloc.ctx, prev);
+    return 0;
+
+fail:
+    if (*res == POL_IO_READ_SINK && (why == NULL || why_cap == 0 || why[0] == '\0')) {
+        why_set(why, why_cap, "policy load rejected by sink");
+    }
+    stream_pool_reset(&pool);
+    alloc.free(alloc.ctx, prev);
+    return -1;
+}
+
+pol_io_read_result_t pol_io_read_stream_file(const char *path, const pol_io_read_opts_t *opts,
+                                             const pol_io_stream_ops_t *ops, char *why,
+                                             size_t why_cap)
+{
+    why_clear(why, why_cap);
+    if (path == NULL || path[0] == '\0' || ops == NULL) {
+        why_set(why, why_cap, "invalid arguments");
+        return POL_IO_READ_INVAL;
+    }
+    pol_io_alloc_t alloc = resolve_alloc(opts != NULL ? opts->alloc : NULL);
+    size_t staging_cap = (opts != NULL && opts->staging_cap != 0) ? opts->staging_cap : POLICY_IO_STAGING_CAP;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (e == ENOENT || e == ENOTDIR) {
+            why_set(why, why_cap, "file missing");
+            return POL_IO_READ_MISSING;
+        }
+        why_set(why, why_cap, "open failed (errno=%d)", e);
+        return POL_IO_READ_IO;
+    }
+    struct stat st0;
+    if (fstat(fd, &st0) != 0) {
+        why_set(why, why_cap, "fstat failed (errno=%d)", errno);
+        (void)close(fd);
+        return POL_IO_READ_IO;
+    }
+    if (!S_ISREG(st0.st_mode)) {
+        why_set(why, why_cap, "not a regular file");
+        (void)close(fd);
+        return POL_IO_READ_BAD;
+    }
+    if (st0.st_size < (off_t)(FIRC_POLICY_TOMBSTONE_FILE_SIZE)) {
+        why_set(why, why_cap, "file too short");
+        (void)close(fd);
+        return POL_IO_READ_BAD;
+    }
+    if ((uint64_t)st0.st_size > (uint64_t)POLICY_FILE_MAX) {
+        why_set(why, why_cap, "file exceeds POLICY_FILE_MAX");
+        (void)close(fd);
+        return POL_IO_READ_TOO_LARGE;
+    }
+    struct pol_io_file_sig init;
+    sig_from_stat(&st0, &init);
+    if (!sig_still_same(fd, path, &init)) {
+        why_set(why, why_cap, "file changed while opening");
+        (void)close(fd);
+        return POL_IO_READ_BAD;
+    }
+    uint64_t file_size = (uint64_t)st0.st_size;
+    uint64_t body_size = file_size - 4u;
+    struct pol_io_ioctx *io = alloc.alloc(alloc.ctx, sizeof *io);
+    if (io == NULL) {
+        why_set(why, why_cap, "out of memory");
+        (void)close(fd);
+        return POL_IO_READ_OOM;
+    }
+    memset(io, 0, sizeof *io);
+    io->fd = fd;
+    io->limit = body_size;
+    io->crc = 0xFFFFFFFFu;
+    io->crc_on = 1;
+
+    struct pol_io_hdr hdr;
+    memset(&hdr, 0, sizeof hdr);
+    pol_io_read_result_t res = POL_IO_READ_BAD;
+    if (parse_header_p1(io, &hdr, why, why_cap) != 0) {
+        goto out;
+    }
+    if (st_drain(io) != 0) {
+        if (io->sys_err != 0) {
+            why_set(why, why_cap, "read failed (errno=%d)", io->sys_err);
+            res = POL_IO_READ_IO;
+        } else {
+            why_set(why, why_cap, "short read (file changed or truncated)");
+            res = POL_IO_READ_BAD;
+        }
+        goto out;
+    }
+    uint32_t computed = ~io->crc;
+    uint32_t trailer = 0;
+    int trc = read_trailer(fd, &trailer);
+    if (trc < 0) {
+        why_set(why, why_cap, "trailer read failed (errno=%d)", errno);
+        res = POL_IO_READ_IO;
+        goto out;
+    }
+    if (trc > 0) {
+        why_set(why, why_cap, "truncated CRC trailer");
+        res = POL_IO_READ_BAD;
+        goto out;
+    }
+    if (trailer != computed) {
+        why_set(why, why_cap, "CRC mismatch");
+        res = POL_IO_READ_BAD;
+        goto out;
+    }
+    int eof = probe_eof_fd(fd);
+    if (eof < 0) {
+        why_set(why, why_cap, "EOF probe failed (errno=%d)", errno);
+        res = POL_IO_READ_IO;
+        goto out;
+    }
+    if (eof == 0) {
+        why_set(why, why_cap, "file grew during read");
+        res = POL_IO_READ_BAD;
+        goto out;
+    }
+    if (!sig_still_same(fd, path, &init)) {
+        why_set(why, why_cap, "file changed during pass 1");
+        res = POL_IO_READ_BAD;
+        goto out;
+    }
+    hdr.crc = computed;
+    if (opts != NULL && opts->hooks != NULL && opts->hooks->between_passes != NULL) {
+        opts->hooks->between_passes(opts->hooks->ud);
+    }
+    if (decode_pass2_stream(fd, path, body_size, &hdr, (unsigned char *)io, opts, alloc, staging_cap,
+                            &init, ops, why, why_cap, &res) == 0) {
+        res = POL_IO_READ_OK;
+    }
+out:
+    alloc.free(alloc.ctx, io);
+    (void)close(fd);
+    return res;
+}
+
 pol_io_read_result_t pol_io_read_file(const char *path, const pol_io_read_opts_t *opts,
                                       pol_io_doc_t *out, char *why, size_t why_cap)
 {

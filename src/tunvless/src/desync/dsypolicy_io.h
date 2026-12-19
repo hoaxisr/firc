@@ -285,6 +285,7 @@ typedef enum pol_io_read_result {
     POL_IO_READ_TOO_LARGE, /* file > POLICY_FILE_MAX, or staging > cap */
     POL_IO_READ_BAD,       /* magic/version/flags/CRC/structure/ordering/limits/change/trailing */
     POL_IO_READ_OOM,       /* allocator failure */
+    POL_IO_READ_SINK,      /* a stream callback rejected the document */
     POL_IO_READ_INVAL      /* bad arguments */
 } pol_io_read_result_t;
 
@@ -296,6 +297,31 @@ typedef enum pol_io_read_result {
  */
 pol_io_read_result_t pol_io_read_file(const char *path, const pol_io_read_opts_t *opts,
                                       pol_io_doc_t *out, char *why, size_t why_cap);
+
+/*
+ * Streaming load variant for bounded-memory runtimes: runs the same two-pass
+ * validation and CRC checks but emits one header, one entry and one intro at a
+ * time instead of retaining the whole decoded document in staging.  Pointers
+ * and arrays passed to a callback are valid only for the duration of that
+ * callback; the callback must copy or consume them before returning.
+ * opts->staging_cap bounds the transient per-item staging arena (default
+ * POLICY_IO_STAGING_CAP; one valid entry is far below that).  A callback
+ * nonzero return stops the read with why preserved and POL_IO_READ_SINK.
+ */
+typedef struct pol_io_stream_ops {
+    void *ud;
+    int (*header)(void *ud, const char *token, uint16_t flags,
+                  const pol_io_id_t *baseline, size_t baseline_n,
+                  uint32_t entries_n, uint32_t intro_n,
+                  char *why, size_t why_cap);
+    int (*entry)(void *ud, const pol_io_entry_t *e, char *why, size_t why_cap);
+    int (*intro)(void *ud, const pol_io_intro_t *it, char *why, size_t why_cap);
+    int (*finish)(void *ud, char *why, size_t why_cap);
+} pol_io_stream_ops_t;
+
+pol_io_read_result_t pol_io_read_stream_file(const char *path, const pol_io_read_opts_t *opts,
+                                             const pol_io_stream_ops_t *ops,
+                                             char *why, size_t why_cap);
 
 typedef int (*pol_io_id_known_fn)(void *ud, const uint8_t *id, size_t len);
 

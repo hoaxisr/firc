@@ -1123,6 +1123,7 @@ static void NOINLINE test_streams_leases_stale(void) {
     pol_stream_end(p, &ls);
 
     /* fb_silent + fallback + closed_quic */
+    pol_free(p);
     p = open_d1(0);
     check("fb_silent off initially", 0, pol_fb_silent_on(p, "fb.example.com"));
     pol_fb_silent_set(p, "fb.example.com", 100);
