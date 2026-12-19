@@ -932,15 +932,16 @@ void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
         dsylearn_stop();
         rt->learner_started = 0;
     }
-    /* Free the D2 attempt pool arena on shutdown only when no session still
-     * holds a pooled attempt (normal teardown closes all sessions first). */
+    /* Free the D2 attempt pool on shutdown only when no session still holds a
+     * pooled attempt (normal teardown closes all sessions first).  Keep the
+     * backing arena allocated until dsypolicy_rt_free: a signal-owned stop
+     * runs this after the bounded stack_stop() wait and then _exit()s without
+     * free, so freeing the arena here would race unwinding workers/sessions. */
     if (rt->d2_mu_inited) {
         pthread_mutex_lock(&rt->d2_mu);
         if (rt->d2_pool_inited && rt->d2_pool.live_blocks == 0u) {
             d2_pool_destroy(&rt->d2_pool);
             rt->d2_pool_inited = 0;
-            free(rt->d2_arena);
-            rt->d2_arena = NULL;
         }
         pthread_mutex_unlock(&rt->d2_mu);
     }
