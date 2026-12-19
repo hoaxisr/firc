@@ -694,7 +694,11 @@ jobs:
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch \
                  d2_registrymatch d2poolmatch d2_flightmatch d2_enginematch d2_dialmatch d2_bootmatch \
-                 d2capsmatch d2rawmatch d2_raw_enginematch"
+                 d2capsmatch d2rawmatch d2_raw_enginematch \
+                 ctlnodesseqmatch dsypolicymemmatch dsypolicyrefmatch dsypolicyiomatch dsymemimportmatch \
+                 dsypolicyiofaultmatch d2policy_adaptermatch dsyadapter_d1match dsypolicyctlmatch \
+                 dsypolicyrtmatch dsypolicyd1match dsypolicylivematch dsypolicylearnmatch \
+                 dsypolicyd2livematch d2probematch dsyprobe_d2match"
           run=""
           for t in $tests; do
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac

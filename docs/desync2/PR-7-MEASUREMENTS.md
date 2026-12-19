@@ -1,10 +1,13 @@
 # Desync2 PR-7: measurement harness, budgets and device runbook
 
-Status: **harness + runbook only; no device, QEMU-system or PR-7 acceptance run is claimed.**
-This change adds the PR-7 measurement scripts under
+Status: **harness + runbook with pre-device software-gate evidence; no device, QEMU-system
+or PR-7 acceptance run is claimed.**
+This document covers the PR-7 measurement scripts under
 `src/tunvless/tests/bench/desync2/` and this runbook, covering the measurement/acceptance
-surface of `PR-6-7_IMPLEMENTATION_MAP.md` §3.10 (M1-M5) and WP9.  It changes no production
-source, existing test, Makefile, CI workflow, existing docs or PR-0 oracle/fixture.
+surface of `PR-6-7_IMPLEMENTATION_MAP.md` §3.10 (M1-M5) and WP9.  The original harness commit
+`743e19e` changed no production source, existing test, Makefile, CI workflow, existing docs or
+PR-0 oracle/fixture; the PR-7 branch also carries the D2 active probe/P1 probe-only/lazy-learner
+code and the cross-QEMU CI test-list change described in §5.0.1.
 
 No physical NC-1812 ARM64/Cortex-A73 device, no MIPS/MIPSEL 3.4 router and no QEMU-system
 guest has been used to produce measurements for this document.  **Every device/QEMU scenario
@@ -398,6 +401,72 @@ captured in `counters-*.txt`.
 Both checklists are **UNRUN**.  Complete every metadata field before a run; never overwrite a
 status with a guess or copy host/QEMU numbers.  Required device/kernel details and fixed
 fixtures are identical for both targets unless noted.
+
+### 5.0 NC-1812 /tmp-only quick start (one screen)
+
+Goal: stage the aarch64 binary + harness in `/tmp` and collect artifacts for this document
+without touching the router's production configuration or services.  **Hard rule:** never
+overwrite installed binaries, edit production `fircd`/tunnels config, restart `fircd`, or
+change production routing/iptables/control state.
+
+1. On the build host, bundle from the final PR-7 tree: built aarch64 `tunvless` (record
+   `sha256sum`), `src/tunvless/tests/bench/desync2/*.sh`, fixed fixtures
+   `tests/fixtures/{d2_flow,d2_raw_exec,d2_raw}.snap`, unmodified PR-0
+   `desync_resources.sh` (`fd33a5db…`, optional but recorded), and this document:
+   `tar -C bundle -czf pr7-bench-aarch64.tgz .`
+   then `scp pr7-bench-aarch64.tgz <admin>@<NC-1812>:/tmp/`.
+2. On NC-1812 unpack only under `/tmp` and verify:
+   ```sh
+   mkdir -p /tmp/pr7-bench && tar -xzf /tmp/pr7-bench-aarch64.tgz -C /tmp/pr7-bench
+   cd /tmp/pr7-bench && sha256sum bin/tunvless bench/desync2/*.sh tests/fixtures/*.snap
+   sh bench/desync2/selftest.sh && chmod +x bin/tunvless   # selftest expects 204/0, synthetic only
+   ```
+3. Safe live baseline capture — read-only `/proc` sampling of existing services; artifacts stay
+   under `/tmp/pr7-bench/artifacts`; no config/service changes:
+   ```sh
+   cd /tmp/pr7-bench
+   SAMPLER_SELECTOR="tunvless:--desync,fircd:" SAMPLE_INTERVAL=1 \
+   MANIFEST_BINARIES="$(command -v fircd) $(command -v tunvless) /tmp/pr7-bench/bin/tunvless" \
+   CONFIG_PATHS="<read-only production config path(s)>" DEVICE_LABEL="NC-1812-<unit>" \
+   ARTIFACT_ROOT=/tmp/pr7-bench/artifacts PR0_DESYNC_RESOURCES=/tmp/pr7-bench/bench/desync_resources.sh \
+   sh bench/desync2/run_scenario.sh idle-after-ready -- sleep 120
+   ```
+   Repeat with other §4 labels (`steady-1`/`steady-4`, `many-idle-tcp`, etc.) while an external
+   host drives traffic; never edit router config or restart `fircd`.
+4. Candidate-binary policy Auto measurements — **lab unit or approved maintenance window only,
+   never production tunnels/config**: run `/tmp/pr7-bench/bin/tunvless` in an isolated temporary
+   test instance (separate device/config/state/ports, e.g. disposable test `fircd` or test netns;
+   point only that test instance at the staged binary with
+   `FIRC_TUNVLESS_BIN=/tmp/pr7-bench/bin/tunvless`), keep `.policy`/`.desync` under
+   `/tmp/pr7-bench/state`, and wrap the same `run_scenario.sh` commands.  If no isolated test
+   instance is available, stop after step 3 and leave policy-Auto device rows **UNRUN**.
+5. Retrieve and record: `scp -r <admin>@<NC-1812>:/tmp/pr7-bench/artifacts ./pr7-artifacts-NC1812-<date>`,
+   archive with `tar` + `sha256sum`, check each `exit.txt`/`summary.txt`/`manifest.txt`, fill §5.2
+   rows only from actual artifacts (leave `target_device_acceptance=false`; acceptance is a
+   separate record), and never commit device artifacts to the repository.
+
+### 5.0.1 Software gates completed before device runs (host only; not device measurements)
+
+- **Combined PR-0 + final PR-7 oracle** built from a temporary `git merge-tree` tree
+  (`743eff3` + `2694e0f` -> tree `00109ea332132fcc598082acbeb16f97973c55c6`; no branch merge):
+  `dsybaseline` **4/0**, `dsymemgolden` **38/0**, `dsyautoref` **1/0**; `--emit` outputs were
+  byte-identical to the frozen fixtures, and fixture SHA-256 values were unchanged before/after
+  (`desync1-baseline.txt` `9bbee573…fc2b`, `desync1-memory-v3.bin` `5a3aed79…7c99`,
+  `desync1-auto-ref.txt` `12772ae1…be1b`).
+- **TSan/stress (local Alpine aarch64, clang 20):** `dsyprobe_d2match` **237/0**,
+  `dsypolicylearnmatch` **22/0**, `dsypolicyrtmatch` **182/0**, `dsypolicyiofaultmatch`
+  **383/0** under ThreadSanitizer after fixing the unlocked `pol_generation` read, the saver
+  clear-barrier redundant post-barrier save race, and a test atomic flag; 10× stress loops of
+  probe/learner/rt passed and 20× qemu-aarch64 stress of `dsypolicyrtmatch` passed; ASan/LSan
+  `dsyprobe_d2match` 237/0, `dsypolicylearnmatch` 22/0, `dsypolicyrtmatch` 182/0,
+  `dsypolicyiofaultmatch` 383/0 with no leaks.  `dsyprobe_d2match` includes the IPv6 no-job
+  test (IPv4-only MVP: pass-through IPv6 TCP with zero probe jobs/threads, intro ledger
+  untouched, no D2 stats).
+- **Cross-QEMU CI:** PR-6/PR-7 pure/policy suites (including `dsypolicyd2livematch`,
+  `dsypolicyrtmatch`, `dsypolicymemmatch`, `dsypolicyiofaultmatch`, `dsymemimportmatch`,
+  `dsypolicyiomatch`, `d2probematch`, `dsyprobe_d2match`, etc.) are in the `tunvless_cross`
+  qemu test list for aarch64, mipsel and big-endian mips in `.github/workflows/check-c.yml`;
+  CI results are tracked separately and are not device measurements.
 
 ### 5.1 Common preflight (both devices)
 

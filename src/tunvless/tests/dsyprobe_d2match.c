@@ -412,6 +412,28 @@ static int make_listener(uint16_t *port_out) {
     return fd;
 }
 
+static int make_listener6(uint16_t *port_out) {
+    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int zero = 0;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_loopback;
+    a.sin6_port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t sl = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &sl) != 0) { close(fd); return -1; }
+    *port_out = ntohs(a.sin6_port);
+    return fd;
+}
+
 static int accept_timeout(int lfd, int ms) {
     uint64_t due = mono_ms_now() + (uint64_t)(ms > 0 ? ms : 0);
     for (;;) {
@@ -876,6 +898,72 @@ static int scenario_restart_no_reoffer(const struct dialer_ops *ops, const void 
     return 0;
 }
 
+/* Scenario: IPv6 TCP flow with a TLS ClientHello-shaped first write.  The
+ * PR-7 MVP is IPv4-only for active probing: dsy_flow_open passes IPv6 TCP
+ * straight through (PH_PASS, no flight/policy stream/SNI observation), so no
+ * probe-only job, learner worker, intro-ledger entry, D2 stat or backoff may
+ * be created and the live bytes must pass untouched. */
+static int scenario_ipv6_no_job(const struct dialer_ops *ops, const void *ctx) {
+    (void)ctx;
+    struct dsypolicy_rt *rt = g_sc_rt;
+    struct pol_ctx *pol = dsypolicy_rt_pol(rt);
+    uint16_t d2_idx = 0;
+    check("v6 d2 idx", 0, find_d2_tcp_idx(pol, &d2_idx));
+    uint16_t port = 0;
+    int lfd = make_listener6(&port);
+    check("v6 listener", 1, lfd >= 0);
+    if (lfd < 0) return 1;
+    void *sess = calloc(1, ops->sess_size);
+    check("v6 session", 1, sess != NULL);
+    if (sess == NULL) {
+        close(lfd);
+        return 1;
+    }
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    struct in6_addr lo6 = IN6ADDR_LOOPBACK_INIT;
+    memcpy(k.src.b, &lo6, 16);
+    memcpy(k.dst.b, &lo6, 16);
+    k.v6 = 1;
+    k.sport = 40002;
+    k.dport = port;
+    k.proto = 6;
+    ops->clear(sess);
+    check("v6 flow_open ipv6 tcp", 0, ops->flow_open(NULL, sess, &k, 0, 0));
+    check("v6 connect loopback", 0, ops->connect(NULL, sess, 2));
+    int cfd = accept_timeout(lfd, 2000);
+    check("v6 accepted", 1, cfd >= 0);
+    check("v6 send hello passthrough", SEND_OK,
+          ops->send(NULL, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    uint8_t got[512];
+    check("v6 server got exact hello", 0,
+          cfd >= 0 ? recv_exact(cfd, got, sizeof dsy_hello_rutracker, 2000) : -1);
+    check("v6 hello bytes exact", 1,
+          memcmp(got, dsy_hello_rutracker, sizeof dsy_hello_rutracker) == 0);
+    int next = -1;
+    check("v6 due passthrough ok", SEND_OK, ops->due(sess, mono_ms_now(), &next));
+    check("v6 due no timer", 1, next == -2);
+    check("v6 no learner worker threads", 0, count_threads_named("dsylearn"));
+    bool learning = false;
+    uint64_t retry = 0;
+    int via = dsylearn_via(DSY_TCP, "rutracker.org", mono_ms_now(), &learning, &retry);
+    check("v6 no learner queue/job for observed host", 1, via == 0 && !learning && retry == 0);
+    struct pol_candidate_ref ref;
+    memset(&ref, 0, sizeof ref);
+    check("v6 intro offer not consumed", 1,
+          pol_probe_offer_available(pol, POL_PROTO_TCP, "rutracker.org", wall_s_now(), 0, 0, &ref));
+    check("v6 no D2 strategy stats", -1,
+          host_cand_stat(rt, "rutracker.org", d2_idx, NULL, NULL, NULL));
+    check("v6 no probe connection accepted", -1, accept_timeout(lfd, 150));
+    check("v6 threads still zero", 0, count_threads_named("dsylearn"));
+    check("v6 pool/ledger clean", 1, check_pool_ledger_clean(rt, "v6 no job") == 1);
+    ops->close(sess);
+    if (cfd >= 0) close(cfd);
+    free(sess);
+    close(lfd);
+    return 0;
+}
+
 int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn ready, void *arg);
 int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn ready, void *arg) {
     (void)tc;
@@ -884,7 +972,29 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     if (d == NULL || d->ops == NULL) return 1;
     if (g_scenario == 2) return scenario_live_p1(d->ops, d->ctx);
     if (g_scenario == 22) return scenario_restart_no_reoffer(d->ops, d->ctx);
+    if (g_scenario == 23) return scenario_ipv6_no_job(d->ops, d->ctx);
     return 0; /* inert stack for zero-thread policy checks */
+}
+
+static int test_ipv6_no_probe_job(void) {
+    char flow_fix[600];
+    snprintf(flow_fix, sizeof flow_fix, "%s/d2_flow.snap", D2_TEST_FIXTURE_DIR);
+    d2_caps_t none = caps_none();
+    struct rt_case c;
+    check("v6 case init", 0, case_init(&c, flow_fix, 0, &none, 0, 0));
+    if (c.rt == NULL) return 1;
+    struct pol_ctx *pol = dsypolicy_rt_pol(c.rt);
+    check("v6 mixed snapshot needs probe worker", 1, pol_needs_probe_worker(pol));
+    check("v6 zero threads before run_policy", 0, count_threads_named("dsylearn"));
+    struct tun_cfg tc;
+    memset(&tc, 0, sizeof tc);
+    g_scenario = 23;
+    g_sc_rt = c.rt;
+    check("v6 run_policy returned", 0, desync_tunnel_run_policy(&tc, 0, 0, c.rt, NULL, NULL));
+    check("v6 zero threads after run_policy", 0, count_threads_named("dsylearn"));
+    case_done(&c);
+    check("v6 threads zero after shutdown", 0, count_threads_named("dsylearn"));
+    return 0;
 }
 
 static int test_zero_threads_d1_only_and_policy(void) {
@@ -1312,6 +1422,7 @@ int main(void) {
     test_clear_epoch_stale_inflight();
     test_loss_backoff_local_error();
     test_connect_error_no_stats_shared_backoff();
+    test_ipv6_no_probe_job();
     test_raw_probe_lease_handoff();
     return unit_done("dsyprobe_d2match");
 }
