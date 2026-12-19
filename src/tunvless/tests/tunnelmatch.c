@@ -9131,6 +9131,88 @@ static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
     dev_drain(NULL);
 }
 
+static int g_td_calls;
+static int g_td_phase;
+static uint64_t g_td_t2;
+
+static int td_due(void *sess, uint64_t now, int *next_ms) {
+    (void)sess;
+    (void)now;
+    g_td_calls++;
+    *next_ms = -1;
+    if (g_td_phase == 0) {
+        if (!g_tk_armed) return SEND_OK;
+        g_tk_armed = 0;
+        g_tk_fired = 1;
+        g_td_phase = 1;
+        return SEND_REDIAL;
+    }
+    if (g_td_phase == 1) {
+        g_td_phase = 2;
+        g_td_t2 = now;
+        *next_ms = 40;
+        return SEND_OK;
+    }
+    if (g_td_phase == 2) {
+        g_td_phase = 3;
+        *next_ms = -1;
+        return SEND_OK;
+    }
+    return SEND_OK;
+}
+
+/* catches: a due() SEND_REDIAL from a send/read path with no due watch set
+ * (fm_wait 0) leaving the connector replay with no due timer at all. */
+static void t_due_redial_rearms_loop_watch(void) {
+    const uint16_t sport = 50071;
+    const uint32_t dst = 0x0a0a0a2bu;
+    static struct dialer_ops ops;
+    static struct dialer dl = { .ctx = &g_fn[0], .silence_s = 20 };
+    ops = tk_ops;
+    ops.due = td_due;
+    dl.ops = &ops;
+    tk_arm(1);
+    g_td_calls = 0;
+    g_td_phase = 0;
+    g_td_t2 = 0;
+    stack_setup(&dl);
+    struct loop L;
+    if (loop_open(&L, &g_tun, 0) != 0) {
+        check(0, "due redial: fixture loop");
+        stack_setup(&g_dial);
+        return;
+    }
+    struct conn *c = pm_open(sport, dst);
+    if (!c || c->fm_wait || c->pending) {
+        check(0, "due redial: fixture connection");
+        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        loop_close(&L);
+        stack_setup(&g_dial);
+        return;
+    }
+    unsigned char msg[120];
+    memset(msg, 'r', sizeof msg);
+    pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_PSH, msg, sizeof msg);
+    int redialed = g_tk_fired && c->pending && c->fm_wait == 2;
+    int guard = 0;
+    while (g_td_calls < 2 && guard++ < 100) loop_turn(&L, 20);
+    int retried = g_td_calls == 2 && g_td_phase == 2 && !c->pending && c->fd >= 0 &&
+                  c->fm_wait == 1 && g_td_t2 != 0;
+    loop_turn(&L, 0);
+    int cleared = g_td_calls == 3 && g_td_phase == 3 && c->fm_wait == 0 && !c->pending;
+    int n = g_td_calls;
+    loop_turn(&L, 0);
+    check(redialed && retried && cleared && g_td_calls == n,
+          "due redial: the connector replay re-arms the loop's due watch and clears it when due reports none");
+    if (!retried)
+        fprintf(stderr, "  due calls %d phase %d pending %d fd %d fm_wait %u guard %d\n", g_td_calls, g_td_phase,
+                c->pending, c->fd, (unsigned)c->fm_wait, guard);
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    loop_close(&L);
+    stack_setup(&g_dial);
+    dev_drain(NULL);
+}
+
 static int fake_listener_open(void) {
     for (int i = 0; i < FN_N; i++) {
         snprintf(g_fn[i].name, sizeof g_fn[i].name, "n%d", i);
@@ -9175,6 +9257,7 @@ static int stack_part(void) {
     t_a_taken_redial_stops_the_gathered_pieces();
     t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow();
     t_a_deferred_session_takes_bytes_before_its_socket();
+    t_due_redial_rearms_loop_watch();
     mss_part();
     pool_part();
     return 0;

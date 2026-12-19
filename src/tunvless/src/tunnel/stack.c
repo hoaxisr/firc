@@ -4409,6 +4409,13 @@ static int conn_redial(struct conn *c) {
         c->pending = 0;
         return -1;
     }
+    /* A dialer that asked for a redial from due/read/send may need another
+     * due() call once the connector finishes (e.g. the trial deadline of the
+     * replayed candidate or the next step of an active attempt).  Re-arm the
+     * loop's due watch here; otherwise a redial from a send/read with no due
+     * watch set would run the new connection with no timer armed. */
+    c->no_due = 0;
+    c->fm_wait = g_dl->ops->due ? 2 : 0;
     return 0;
 }
 
