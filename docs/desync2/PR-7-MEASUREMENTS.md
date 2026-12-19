@@ -420,7 +420,8 @@ change production routing/iptables/control state.
    `cksum` if absent):
    ```sh
    mkdir -p /tmp/pr7-bench && tar -xzf /tmp/pr7-bench-aarch64.tgz -C /tmp/pr7-bench
-   cd /tmp/pr7-bench && sha256sum bin/tunvless bench/desync2/*.sh bench/desync_resources.sh tests/fixtures/*.snap
+   cd /tmp/pr7-bench && sha256sum bin/tunvless bench/desync2/*.sh tests/fixtures/*.snap
+   [ ! -e bench/desync_resources.sh ] || sha256sum bench/desync_resources.sh
    sh bench/desync2/selftest.sh && chmod +x bin/tunvless   # selftest expects 204/0, synthetic only
    ```
 3. Safe live baseline capture — read-only `/proc` sampling of existing services; artifacts stay
