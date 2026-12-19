@@ -112,7 +112,7 @@ QUIC_FLAGS = -Isrc/proto/quic $(shell cat $(NGTCP2_LIB).cflags 2>/dev/null)
 
 HY2_OBJS := $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2conn.o $(O)/hy2node.o $(O)/hy2run.o $(O)/hy2check.o $(O)/hy2dial.o $(O)/hy2loss.o
 
-$(O)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(NGTCP2_LIB)
+$(O)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(NGTCP2_LIB)
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) $(QUIC_FLAGS) -c $< -o $@
 
@@ -128,7 +128,7 @@ $(O)/hy2wire.o: src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h src/
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -Isrc/proto/hysteria2 -c $< -o $@
 
-$(O)/hy2conn.o: src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2conn.h src/proto/hysteria2/hy2wire.h src/proto/quic/quic.h src/proto/tls/reality.h src/lib/osrand.h
+$(O)/hy2conn.o: src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2conn.h src/proto/hysteria2/hy2wire.h src/proto/quic/quic.h src/proto/hopip.h src/proto/tls/reality.h src/lib/osrand.h
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -Isrc/proto/quic -Isrc/proto/hysteria2 -c $< -o $@
 
@@ -451,7 +451,7 @@ $(TN_LIB): $(NGTCP2_SRC)/.steer-ngtcp2 build/ngtcp2/build.sh build/archive.sh $(
 	@CC="$(CC)" AR="$(AR)" CFLAGS="-O2 -g" FIRC_CFLAGS="$(WARN) -DQC_WITH_SERVER$(if $(SANITIZE), -fsanitize=$(SANITIZE))" \
 		sh build/ngtcp2/build.sh $(NGTCP2_SRC) $@ $(TW_LIB)
 
-$(T)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(TN_LIB)
+$(T)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(TN_LIB)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) $(TN_FLAGS) -c $< -o $@
 

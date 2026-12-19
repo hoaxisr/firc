@@ -397,6 +397,7 @@ static const char *hy2_diff(const struct vless_node *n, const struct vless_node 
     if (n->allow_insecure != m->allow_insecure) return "allow_insecure";
     if (n->hop_from != m->hop_from || n->hop_to != m->hop_to) return "hop";
     if (n->hop_mode != m->hop_mode) return "hop mode";
+    if (!same_ptr(n->hop_ips, m->hop_ips)) return "hop ips";
     if (n->up_mbps != m->up_mbps || n->down_mbps != m->down_mbps) return "mbps";
     if (!same_ptr(n->qp, m->qp)) return "qp";
     return NULL;
@@ -572,7 +573,8 @@ static void t_hop_mode_round_trips(void) {
     hop_row("intervalLocal", HOPX("{\"mode\":\"intervalLocal\"}"),
             "hysteria2://pw@h.example:443?sni=s.example&hopmode=local#x", HY2_HOP_LOCAL);
     hop_row("remoteIPs", HOPX("{\"mode\":\"intervalRemote\",\"remotePorts\":\"20000-20010\",\"remoteIPs\":[\"192.0.2.0/24\"]}"),
-            "hysteria2://pw@h.example:20000-20010?sni=s.example&hopmode=remote,ips#x", HY2_HOP_REMOTE | HY2_HOP_IPS);
+            "hysteria2://pw@h.example:20000-20010?sni=s.example&hopmode=remote,ips&hopips=192.0.2.0%2F24#x",
+            HY2_HOP_REMOTE | HY2_HOP_IPS);
     hop_row("perConnRemote", HOPX("{\"mode\":\"perConnRemote\",\"remotePorts\":\"20000-20010\"}"),
             "hysteria2://pw@h.example:20000-20010?sni=s.example&hopmode=once#x", HY2_HOP_ONCE);
     hop_row("all three", HOPX("{\"mode\":\"intervalLocal,intervalRemote,perConnRemote\",\"remotePorts\":\"20000-20010\"}"),

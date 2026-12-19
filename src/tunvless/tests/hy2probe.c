@@ -16,7 +16,8 @@ struct opt {
     uint16_t port;
     const char *sni, *auth, *obfs, *ca;
     uint8_t pin[32];
-    int has_pin, insecure, chacha, aes, no_batch;
+    int has_pin, insecure, chacha, aes, no_batch, disable_gso;
+    unsigned bbr_profile;
     uint32_t mark;
     const char *mode;
     char thost[256];
@@ -28,8 +29,10 @@ static int usage(void) {
     fprintf(stderr,
             "usage: hy2probe --server <ip>:<port> --sni <name> --auth <pw> [--obfs <pw>]\n"
             "                [--pin <hex> | --insecure | --ca <pem>] [--chacha | --aes] [--no-batch] [-m <mark>]\n"
-            "                [--deadline <seconds>] <mode>\n"
+            "                [--disable-gso] [--bbr-profile standard|conservative|aggressive] [--deadline <seconds>] <mode>\n"
             "  --no-batch       no UDP GSO/GRO\n"
+            "  --disable-gso    no UDP GSO sends; GRO is left to the kernel\n"
+            "  --bbr-profile    BBRv2 tuning profile (default standard)\n"
             "  --deadline       the whole run's time limit (default 25 s)\n"
             "modes: auth | tcp <host:port> <size> | fetch <host:port> <size> | udp <host:port> <size> <count>\n"
             "       down <host:port> <seconds> | up <host:port> <seconds>\n");
@@ -100,6 +103,7 @@ static int parse(int argc, char **argv, struct opt *o) {
         if (!strcmp(a, "--chacha")) { o->chacha = 1; continue; }
         if (!strcmp(a, "--aes")) { o->aes = 1; continue; }
         if (!strcmp(a, "--no-batch")) { o->no_batch = 1; continue; }
+        if (!strcmp(a, "--disable-gso")) { o->disable_gso = 1; continue; }
         if (!v) return -1;
         i++;
         if (!strcmp(a, "--server")) {
@@ -117,6 +121,11 @@ static int parse(int argc, char **argv, struct opt *o) {
             unsigned long m;
             if (num(v, &m) != 0 || m > 0xffffffffUL) return -1;
             o->mark = (uint32_t)m;
+        } else if (!strcmp(a, "--bbr-profile")) {
+            if (!strcmp(v, "standard")) o->bbr_profile = 0;
+            else if (!strcmp(v, "conservative")) o->bbr_profile = 1;
+            else if (!strcmp(v, "aggressive")) o->bbr_profile = 2;
+            else return -1;
         } else if (!strcmp(a, "--deadline")) {
             if (num(v, &o->deadline) != 0 || !o->deadline || o->deadline > 86400) return -1;
         } else return -1;
@@ -341,13 +350,17 @@ static void stats_line(struct app *a) {
     struct rusage ru;
     hy2c_stats(a->c, &st);
     getrusage(RUSAGE_SELF, &ru);
+    static const char *const prof[] = { "standard", "conservative", "aggressive" };
+    const char *pn = st.cc == QC_CC_BBR && st.bbr_profile >= 0 && st.bbr_profile < 3 ? prof[st.bbr_profile] : "-";
     printf("stats gso %d gro %d rtt_ms %.2f cwnd %llu lost %llu pkts_sent %llu pkts_recv %llu tx_calls %llu rx_calls %llu"
-           " dg_rx %llu short_sleeps %llu/%llu (%.1f%%) cpu %.2f %.2f\n",
+           " dg_rx %llu short_sleeps %llu/%llu (%.1f%%) cpu %.2f %.2f"
+           " bbr_profile %s bbr_custom %d bbr_state %s bbr_bw %llu pacing_bps %llu no_gso %d\n",
            st.gso, st.gro, (double)st.rtt_us / 1000.0, (unsigned long long)st.cwnd, (unsigned long long)st.pkt_lost,
            (unsigned long long)st.pkt_sent, (unsigned long long)st.pkt_recv, (unsigned long long)st.tx_calls,
            (unsigned long long)st.rx_calls, (unsigned long long)st.dg_rx, (unsigned long long)a->rs.short_sleeps,
            (unsigned long long)a->rs.sleeps, a->rs.sleeps ? 100.0 * (double)a->rs.short_sleeps / (double)a->rs.sleeps : 0.0,
-           cpu_s(&ru.ru_utime), cpu_s(&ru.ru_stime));
+           cpu_s(&ru.ru_utime), cpu_s(&ru.ru_stime), pn, st.bbr_custom, st.bbr_state ? st.bbr_state : "-",
+           (unsigned long long)st.bbr_bw, (unsigned long long)st.pacing_bps, st.no_gso);
 }
 
 static int open_stream(struct app *a) {
@@ -488,6 +501,8 @@ int main(int argc, char **argv) {
     cc.qc.ca_file = o.ca;
     cc.qc.prefer_chacha = o.chacha;
     cc.qc.no_batch = o.no_batch;
+    cc.qc.no_gso = o.disable_gso;
+    cc.qc.bbr_profile = o.bbr_profile;
     transport_set_sock_mark(o.mark);
     cc.qc.prepare = tr_sock_prepare;
     cc.auth = o.auth;

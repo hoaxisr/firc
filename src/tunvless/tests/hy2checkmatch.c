@@ -1115,13 +1115,13 @@ static void the_node_asks_for_its_down_rate(void) {
     rx_header_round("none", NULL, 0, "0");
 }
 
-static void window_check(const char *qp, long ms, long msw, long md, long mdw, long ign) {
+static void window_check(const char *qp, long ms, long msw, long md, long mdw, long unp, long cap) {
     struct vless_node n;
     node_make(&n, "127.0.0.1", 4433);
     n.qp = qp;
     static struct hy2_nodecfg cfg;
     check("windows: node config", 1, hy2_nodecfg(&n, 0, &cfg));
-    char b[160];
+    char b[200];
     snprintf(b, sizeof b, "windows %s: stream window", qp ? qp : "none");
     check(b, ms, (long)cfg.c.qc.max_stream_data);
     snprintf(b, sizeof b, "windows %s: stream ceiling", qp ? qp : "none");
@@ -1130,30 +1130,36 @@ static void window_check(const char *qp, long ms, long msw, long md, long mdw, l
     check(b, md, (long)cfg.c.qc.max_data);
     snprintf(b, sizeof b, "windows %s: connection ceiling", qp ? qp : "none");
     check(b, mdw, (long)cfg.c.qc.max_data_win);
-    snprintf(b, sizeof b, "windows %s: ignored flags", qp ? qp : "none");
-    check(b, ign, (long)cfg.qp_ignored);
+    snprintf(b, sizeof b, "windows %s: unparroted flags", qp ? qp : "none");
+    check(b, unp, (long)cfg.qp_unparroted);
+    snprintf(b, sizeof b, "windows %s: capped flags", qp ? qp : "none");
+    check(b, cap, (long)cfg.qp_capped);
 }
 
 #define NP "\"disableChromeParrot\":true,"
 
 static void named_windows_are_honoured_and_unnamed_stay(void) {
-    window_check(NULL, 2097152, 0, 12582912, 0, 0);
-    window_check("{" NP "\"initStreamReceiveWindow\":1048576}", 1048576, 0, 12582912, 0, 0);
-    window_check("{" NP "\"maxConnectionReceiveWindow\":67108864}", 2097152, 0, 12582912, 20971520, 0);
-    window_check("{" NP "\"initStreamReceiveWindow\":16777216}", 8388608, 0, 12582912, 0, 0);
-    window_check("{" NP "\"maxStreamReceiveWindow\":1048576}", 1048576, 1048576, 12582912, 0, 0);
-    window_check("{" NP "\"maxIdleTimeout\":60}", 2097152, 0, 12582912, 0, 0);
-    window_check("{" NP "\"debug\":true}", 2097152, 0, 12582912, 0, HY2_QP_IGN_DEBUG);
+    window_check(NULL, 6291456, 8388608, 15728640, 20971520, 0, 0);
+    window_check("{" NP "}", 8388608, 8388608, 20971520, 20971520, 0, 0);
+    window_check("{" NP "\"initStreamReceiveWindow\":1048576}", 1048576, 8388608, 20971520, 20971520, 0, 0);
+    window_check("{" NP "\"maxConnectionReceiveWindow\":67108864}", 8388608, 8388608, 20971520, 20971520, 0, 8);
+    window_check("{" NP "\"initStreamReceiveWindow\":16777216}", 8388608, 8388608, 20971520, 20971520, 0, 1);
+    window_check("{" NP "\"maxStreamReceiveWindow\":1048576}", 8388608, 1048576, 20971520, 20971520, 0, 0);
+    window_check("{" NP "\"maxStreamReceiveWindow\":16777216}", 8388608, 8388608, 20971520, 20971520, 0, 2);
+    window_check("{" NP "\"maxIdleTimeout\":60}", 8388608, 8388608, 20971520, 20971520, 0, 0);
+    window_check("{" NP "\"debug\":true}", 8388608, 8388608, 20971520, 20971520, 0, 0);
 }
 
 static void a_parroting_node_ignores_its_idle_and_windows(void) {
-    window_check("{\"initStreamReceiveWindow\":1048576}", 2097152, 0, 12582912, 0, HY2_QP_IGN_CHROME);
-    window_check("{\"maxConnectionReceiveWindow\":67108864}", 2097152, 0, 12582912, 0, HY2_QP_IGN_CHROME);
-    window_check("{\"maxIdleTimeout\":60}", 2097152, 0, 12582912, 0, HY2_QP_IGN_CHROME);
-    window_check("{\"initConnectionReceiveWindow\":8388608}", 2097152, 0, 12582912, 0, HY2_QP_IGN_CHROME);
-    window_check("{" NP "\"initConnectionReceiveWindow\":8388608}", 2097152, 0, 8388608, 0, 0);
-    window_check("{\"disableChromeParrot\":false,\"maxStreamReceiveWindow\":1048576}", 2097152, 0, 12582912, 0, HY2_QP_IGN_CHROME);
-    window_check("{\"keepAlivePeriod\":20,\"disablePathMTUDiscovery\":true}", 2097152, 0, 12582912, 0, 0);
+    window_check("{\"initStreamReceiveWindow\":1048576}", 6291456, 8388608, 15728640, 20971520, 1, 0);
+    window_check("{\"maxConnectionReceiveWindow\":67108864}", 6291456, 8388608, 15728640, 20971520, 0, 8);
+    window_check("{\"maxIdleTimeout\":60}", 6291456, 8388608, 15728640, 20971520, 16, 0);
+    window_check("{\"initConnectionReceiveWindow\":8388608}", 6291456, 8388608, 15728640, 20971520, 4, 0);
+    window_check("{" NP "\"initConnectionReceiveWindow\":8388608}", 8388608, 8388608, 8388608, 20971520, 0, 0);
+    window_check("{\"disableChromeParrot\":false,\"maxStreamReceiveWindow\":1048576}", 6291456, 6291456, 15728640, 20971520, 2, 0);
+    window_check("{\"maxStreamReceiveWindow\":16777216}", 6291456, 8388608, 15728640, 20971520, 0, 2);
+    window_check("{\"maxStreamReceiveWindow\":8388608}", 6291456, 8388608, 15728640, 20971520, 0, 0);
+    window_check("{\"keepAlivePeriod\":20,\"disablePathMTUDiscovery\":true}", 6291456, 8388608, 15728640, 20971520, 0, 0);
     struct vless_node n;
     node_make(&n, "127.0.0.1", 4433);
     n.qp = "{\"maxIdleTimeout\":4,\"keepAlivePeriod\":60,\"disablePathMTUDiscovery\":true}";
@@ -1186,6 +1192,23 @@ static void cc_check(const char *qp, uint32_t up_mbps, int cc, long up, int nlc,
     check(b, unparroted, (long)cfg.qp_unparroted);
 }
 
+static void bbr_profiles_reach_the_connection_config(void) {
+    struct vless_node n;
+    static struct hy2_nodecfg cfg;
+    node_make(&n, "127.0.0.1", 4433);
+    check("profile config: default node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("profile config: default is standard", HY2_BBR_STANDARD, (long)cfg.c.qc.bbr_profile);
+    n.qp = "{\"congestion\":\"bbr\",\"bbrProfile\":\"Conservative\"}";
+    check("profile config: conservative node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("profile config: conservative reaches qc_cfg", HY2_BBR_CONSERVATIVE, (long)cfg.c.qc.bbr_profile);
+    n.qp = "{\"congestion\":\"reno\",\"bbrProfile\":\"aggressive\"}";
+    check("profile config: aggressive node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("profile config: aggressive reaches qc_cfg", HY2_BBR_AGGRESSIVE, (long)cfg.c.qc.bbr_profile);
+    n.qp = "{\"disableGSO\":true}";
+    check("gso config: node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("gso config: reaches qc_cfg", 1, cfg.c.qc.no_gso);
+}
+
 static void the_node_hands_its_controller_to_the_session(void) {
     cc_check(NULL, 0, HY2_CC_AUTO, 0, 0, QC_CC_BBR, 0);
     cc_check(NULL, 100, HY2_CC_AUTO, 12500000, 0, QC_CC_BBR, 0);
@@ -1194,7 +1217,7 @@ static void the_node_hands_its_controller_to_the_session(void) {
     cc_check("{\"congestion\":\"force-brutal\",\"brutalUp\":\"50 mbps\",\"brutalDisableLossCompensation\":true}", 0,
              HY2_CC_FORCE, 6553600, 1, QC_CC_BBR, 0);
     cc_check("{\"maxConnectionReceiveWindow\":67108864,\"maxIdleTimeout\":60,\"initStreamReceiveWindow\":1048576}", 0,
-             HY2_CC_AUTO, 0, 0, QC_CC_BBR, 1 | 8 | 16);
+             HY2_CC_AUTO, 0, 0, QC_CC_BBR, 1 | 16);
     cc_check("{" NP "\"maxIdleTimeout\":60}", 0, HY2_CC_AUTO, 0, 0, QC_CC_BBR, 0);
 }
 
@@ -1268,7 +1291,7 @@ static void idle_and_keepalive_follow_quic_params(void) {
     static struct hy2_nodecfg cfg;
     check("idle: no qp, node config", 1, hy2_nodecfg(&n, 0, &cfg));
     check("idle: no qp, idle left to the default", 0, (long)cfg.c.qc.idle_ms);
-    check("idle: no qp, keep-alive 10 s", 10000, (long)cfg.c.qc.keepalive_ms);
+    check("idle: no qp, keep-alive off", 0, (long)cfg.c.qc.keepalive_ms);
     n.qp = "{" NP "\"maxIdleTimeout\":4,\"keepAlivePeriod\":60}";
     check("idle: qp, node config", 1, hy2_nodecfg(&n, 0, &cfg));
     check("idle: qp, idle 4 s", 4000, (long)cfg.c.qc.idle_ms);
@@ -1291,6 +1314,25 @@ static void idle_and_keepalive_follow_quic_params(void) {
     check("idle: closed as a link error", QC_CLOSE_ERROR, r.o.reason);
     check_str("idle: said as a silent node", "the node stopped answering", r.o.why);
     check("idle: after 3900 ms and within 6000 x g_tx", 1, el >= 3900 && el <= 6000 * (long)g_tx);
+    hy2c_free(r.c);
+    srv_free(&g_srv);
+
+    /* No keepAlivePeriod: the default is off, so silence must close the link at the idle timeout. */
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    node_make(&n, "127.0.0.1", port);
+    n.qp = "{" NP "\"maxIdleTimeout\":4}";
+    check("idle off: node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("idle off: keep-alive is off", 0, (long)cfg.c.qc.keepalive_ms);
+    memset(&r, 0, sizeof r);
+    check("idle off: session opens", 0, hy2c_open(&cfg.c, &g_iops, &r.o, &r.c));
+    if (r.c) (void)hy2_run(r.c, ns_now() + 14000000000ull * g_tx, idle_step, &r, &st);
+    srv_end(&g_srv);
+    el = r.o.closed ? (long)(r.o.closed_ms - r.o.drop_ms) : -1;
+    printf("     closed %d, reason %d, why %s, %ld ms after the drop (no keep-alive)\n", r.o.closed, r.o.reason,
+           r.o.why, el);
+    check("idle off: a stream was open when the peer went quiet", 1, r.o.dropped);
+    check("idle off: the link closed", 1, r.o.closed);
+    check("idle off: within 6000 x g_tx", 1, el >= 3900 && el <= 6000 * (long)g_tx);
     hy2c_free(r.c);
     srv_free(&g_srv);
 }
@@ -1483,6 +1525,38 @@ static void a_hopping_node_hands_its_hops_to_the_session(void) {
     check("hop config: no hops: nothing set", 1,
           cfg.c.qc.hop_mode == 0 && cfg.c.qc.hop_n == 0 && cfg.c.qc.hop_min_s == 0 && cfg.c.qc.hop_max_s == 0 &&
           cfg.c.qc.rand32 == NULL);
+    g_hy2_rand = saved;
+}
+
+static void remote_ips_choose_a_family_and_stay_in_it(void) {
+    uint32_t (*saved)(void) = g_hy2_rand;
+    g_hy2_rand = sc_rand;
+    g_sc[0] = g_sc[1] = g_sc[2] = g_sc[3] = 0;
+    g_sc_n = 0;
+    struct vless_node n;
+    node_make(&n, "node.test", 4433);
+    n.hop_ips = "2001:db8::/120,192.0.2.0/24,198.51.100.0/24";
+    n.hop_mode = HY2_HOP_REMOTE | HY2_HOP_IPS;
+    n.hop_from = 5;
+    n.hop_to = 9;
+    snprintf(n.ports, sizeof n.ports, "20000-20010");
+    static struct hy2_nodecfg cfg;
+    int rc = hy2_nodecfg(&n, 0, &cfg);
+    check("remoteIPs: first family is IPv6", 2, rc);
+    check("remoteIPs: IPv6 prefix picked without DNS", 1, !strncmp(cfg.ip, "2001:db8:", 9));
+    check("remoteIPs: IPv6 hop list has only that family", 1, cfg.c.qc.hop_ip_n == 1 && cfg.c.qc.hop_ips[0].family == 6);
+    check("remoteIPs: IPv6 hop keeps port hopping", 1, cfg.c.qc.hop_mode == QC_HOP_REMOTE && cfg.c.qc.hop_n == 1);
+    rc = hy2_nodecfg(&n, 1, &cfg);
+    check("remoteIPs: second family falls back to IPv4", 2, rc);
+    check("remoteIPs: IPv4 prefix picked without DNS", 1,
+          !strncmp(cfg.ip, "192.0.2.", 8) || !strncmp(cfg.ip, "198.51.100.", 11));
+    check("remoteIPs: IPv4 hop list has only the two IPv4 prefixes", 1,
+          cfg.c.qc.hop_ip_n == 2 && cfg.c.qc.hop_ips[0].family == 4 && cfg.c.qc.hop_ips[1].family == 4);
+    check("remoteIPs: there are two family candidates", HY2_ENOADDR, hy2_nodecfg(&n, 2, &cfg));
+    n.hop_mode = HY2_HOP_ONCE | HY2_HOP_IPS;
+    rc = hy2_nodecfg(&n, 1, &cfg);
+    check("remoteIPs: once still chooses the initial IPv4", 2, rc);
+    check("remoteIPs: once hands over no hop timer or list", 1, cfg.c.qc.hop_mode == 0 && cfg.c.qc.hop_ip_n == 0);
     g_hy2_rand = saved;
 }
 
@@ -1724,12 +1798,14 @@ int main(void) {
     the_node_asks_for_its_down_rate();
     named_windows_are_honoured_and_unnamed_stay();
     the_node_hands_its_controller_to_the_session();
+    bbr_profiles_reach_the_connection_config();
     a_parroting_node_ignores_its_idle_and_windows();
     idle_and_keepalive_follow_quic_params();
     a_long_keep_alive_is_clamped_by_the_nodes_idle();
     a_port_list_starts_on_a_random_port();
     the_production_random_source_picks_the_port();
     a_hopping_node_hands_its_hops_to_the_session();
+    remote_ips_choose_a_family_and_stay_in_it();
     the_probe_never_hops_and_asks_the_down_rate();
     the_send_budgets_follow_the_memory();
     the_budgets_read_the_machines_memory();
