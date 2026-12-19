@@ -189,6 +189,13 @@ describe("header presets", () => {
     ]);
   });
 
+  it("sing-box sends only a User-Agent that panels take for a sing-box app", () => {
+    const own = overridesOf(headerRows(DEFAULTS, preset("singbox")));
+    assert.deepStrictEqual(Object.keys(own), ["User-Agent"]);
+    assert.match(own["User-Agent"], /^(SFA|SFI|SFM|SFT|[Kk]aring|[Hh]iddify[Nn]ext)/);
+    assert.match(own["User-Agent"], /sing-box \d+\.\d+/);
+  });
+
   it("v2rayN and clash change only the User-Agent", () => {
     assert.deepStrictEqual(overridesOf(headerRows(DEFAULTS, preset("v2rayn"))), {
       "User-Agent": "v2rayN/6.42 (Windows NT 10.0; Win64; x64)",

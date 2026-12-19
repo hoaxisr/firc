@@ -20,6 +20,7 @@
 #include "firc/hash.h"
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/mark.h"
 #include "firc/sub_fetch.h"
 #include "firc/subhdr.h"
 #include "firc/subinfo.h"
@@ -34,6 +35,10 @@ typedef struct {
 } user_t;
 
 typedef struct {
+    char id[16];
+} owner_t;
+
+typedef struct {
     char *url;
     char key[17];
     char **lines;
@@ -42,6 +47,10 @@ typedef struct {
     int interval_s;
     user_t users[FIRC_TUN_MAX];
     size_t n_users;
+    owner_t owners[FIRC_TUN_MAX];
+    size_t n_owners;
+    owner_t was_owners[FIRC_TUN_MAX];
+    size_t was_n_owners;
     char *body;
     size_t len;
     uint8_t sha[FIRC_SHA256_DIGEST_LEN];
@@ -50,12 +59,15 @@ typedef struct {
     bool cached;
     int64_t last_ok_ms, last_try_ms;
     int64_t done_mono;
-    char error[160];
+    char error[256];
     firc_logrep_t failing;
     bool fetching;
     size_t nodes;
     firc_subinfo_t info;
     bool kept, was_wanted;
+    char via[22];
+    bool route_down;
+    bool seeded;
 } entry_t;
 
 typedef struct result {
@@ -63,9 +75,11 @@ typedef struct result {
     char *url;
     char key[17];
     firc_err_t err;
+    bool route_refused;
     bool no_nodes;
     bool placeholder;
     char said[FIRC_TUN_SAID_MAX + 1];
+    char why[256];
     int status;
     char *body;
     size_t len;
@@ -80,6 +94,7 @@ typedef struct result {
 typedef struct job {
     struct job *next;
     uint32_t mark;
+    char via[22];
     char **lines;
     char path[512];
     bool cached;
@@ -105,7 +120,13 @@ struct firc_tunsubs {
     atomic_bool abort;
     pthread_t thread;
     size_t posted;
+    size_t posted_total;
     bool dead;
+    firc_tun_route_t *routes;
+    size_t n_routes;
+    uint32_t running_mark;
+    void (*done)(void *ud);
+    void *done_ud;
 };
 
 static int64_t wall_ms(void)
@@ -122,8 +143,12 @@ static int64_t mono_ms(const firc_tunsubs_t *s)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + s->offset_ms;
 }
 
-static void ident_of(const firc_tunnel_t *t, char out[IDENT_MAX])
+static void ident_of(const firc_tunnel_t *t, const firc_tun_sub_t *sub, char out[IDENT_MAX])
 {
+    if (sub->fetch_via[0] != 0) {
+        snprintf(out, IDENT_MAX, "via:%s", sub->fetch_via);
+        return;
+    }
     switch (t->uplink) {
     case FIRC_UPLINK_IFACE:
         snprintf(out, IDENT_MAX, "iface:%s", t->uplink_ref);
@@ -164,7 +189,7 @@ static void key_of(const char *ident, const firc_tun_sub_t *sub, char key[17])
 static void pair_key(const firc_tunnel_t *uplink_of, const firc_tun_sub_t *sub, char key[17])
 {
     char ident[IDENT_MAX];
-    ident_of(uplink_of, ident);
+    ident_of(uplink_of, sub, ident);
     key_of(ident, sub, key);
 }
 
@@ -318,12 +343,66 @@ static void on_header(void *ud, const char *name, const char *value)
     }
 }
 
+static const firc_tun_route_t *route_of(const firc_tunsubs_t *s, const char *via)
+{
+    for (size_t i = 0; i < s->n_routes; i++) {
+        if (strcmp(s->routes[i].target, via) == 0) {
+            return &s->routes[i];
+        }
+    }
+    return NULL;
+}
+
+static bool usable(const firc_tun_route_t *rt)
+{
+    return rt != NULL && rt->up && rt->mark != 0;
+}
+
+static void route_why(const char *via, const firc_tun_route_t *rt, char *buf, size_t cap)
+{
+    if (rt != NULL && rt->why[0] != 0) {
+        snprintf(buf, cap, "%s", rt->why);
+    } else {
+        snprintf(buf, cap, "the route through %s is not set up", via);
+    }
+}
+
+static bool take_route(firc_tunsubs_t *s, job_t *j, result_t *r)
+{
+    if (j->via[0] == 0) {
+        return true;
+    }
+    pthread_mutex_lock(&s->mu);
+    const firc_tun_route_t *rt = route_of(s, j->via);
+    bool ok = usable(rt);
+    if (ok) {
+        j->mark = rt->mark | FIRC_MARK_HANDLED;
+        s->running_mark = rt->mark;
+    } else {
+        route_why(j->via, rt, r->why, sizeof r->why);
+    }
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
 static void run_job(firc_tunsubs_t *s, job_t *j)
 {
     result_t *r = j->r;
     j->r = NULL;
+    if (!take_route(s, j, r)) {
+        r->err = FIRC_ERR_STATE;
+        r->route_refused = true;
+        r->at_ms = wall_ms();
+        post_result(s, r);
+        return;
+    }
     r->err = firc_sub_fetch_list_mark_hdr(r->url, j->mark, (const char *const *)j->lines, &r->body, &r->len,
-                                          &r->status, keep_going, s, on_header, r);
+                                          &r->status, keep_going, s, on_header, r, r->why, sizeof r->why);
+    if (j->via[0] != 0) {
+        pthread_mutex_lock(&s->mu);
+        s->running_mark = 0;
+        pthread_mutex_unlock(&s->mu);
+    }
     r->at_ms = wall_ms();
     if (r->err == FIRC_OK && !r->info.have) {
         (void)firc_subinfo_from_body(r->body, r->len, &r->info);
@@ -455,40 +534,49 @@ static void rebuild_bodies(firc_tunsubs_t *s)
     s->n_bodies = k;
 }
 
-static void describe(const result_t *r, char *buf, size_t cap)
+void firc_tunsubs_reason(firc_err_t err, int status, const char *errbuf, bool via, char *buf, size_t cap)
 {
-    if (r->placeholder) {
-        snprintf(buf, cap, "the server answered: %.120s", r->said);
-    } else if (r->no_nodes) {
-        snprintf(buf, cap, "no nodes in the answer");
-    } else if (r->err == FIRC_ERR_PROTO && r->status != 0 && (r->status < 200 || r->status >= 300)) {
-        snprintf(buf, cap, "HTTP %d", r->status);
-    } else if (r->err == FIRC_ERR_SYS) {
-        snprintf(buf, cap, "the uplink mark could not be set");
-    } else if (r->err == FIRC_ERR_LIMIT) {
-        snprintf(buf, cap, "over %zu bytes or too many redirects", FIRC_SUB_FETCH_MAX_BODY_BYTES);
-    } else if (r->err == FIRC_ERR_IO) {
+    if (err == FIRC_ERR_PROTO && status != 0 && (status < 200 || status >= 300)) {
+        snprintf(buf, cap, "HTTP %d", status);
+    } else if (err == FIRC_ERR_PROTO && status != 0) {
+        snprintf(buf, cap, "the subscription is not text");
+    } else if (err == FIRC_ERR_SYS) {
+        snprintf(buf, cap, via ? "the route mark could not be set" : "the uplink mark could not be set");
+    } else if (err == FIRC_ERR_LIMIT && firc_sub_fetch_is_redirect(status)) {
+        snprintf(buf, cap, "too many redirects");
+    } else if (err == FIRC_ERR_LIMIT) {
+        snprintf(buf, cap, "over %zu bytes", FIRC_SUB_FETCH_MAX_BODY_BYTES);
+    } else if (err == FIRC_ERR_IO && (errbuf == NULL || errbuf[0] == 0)) {
         snprintf(buf, cap, "no answer");
     } else {
-        snprintf(buf, cap, "%s", firc_err_str(r->err));
+        firc_sub_fetch_reason(err, status, errbuf, buf, cap);
     }
 }
 
-static void on_result(firc_loop_t *loop, void *ud)
+static void describe(const result_t *r, bool via, char *buf, size_t cap)
 {
-    (void)loop;
-    result_t *r = ud;
-    firc_tunsubs_t *s = r->s;
-    bool last = false;
-    if (settle(s, &last)) {
-        free_result(r);
-        if (last) {
-            destroy(s);
-        }
-        return;
+    if (r->route_refused) {
+        snprintf(buf, cap, "%s", r->why);
+    } else if (r->placeholder) {
+        snprintf(buf, cap, "the server answered: %.120s", r->said);
+    } else if (r->no_nodes) {
+        snprintf(buf, cap, "no nodes in the answer");
+    } else {
+        firc_tunsubs_reason(r->err, r->status, r->why, via, buf, cap);
     }
+}
+
+static void enqueue(firc_tunsubs_t *s, entry_t *e);
+
+static void take_result(firc_tunsubs_t *s, result_t *r)
+{
     entry_t *e = find(s, r->url, r->key);
     if (e == NULL) {
+        char path[sizeof s->dir + 32];
+        snprintf(path, sizeof path, "%s/%s", s->dir, r->key);
+        (void)unlink(path);
+        snprintf(path, sizeof path, "%s/%s.info", s->dir, r->key);
+        (void)unlink(path);
         free_result(r);
         return;
     }
@@ -497,16 +585,26 @@ static void on_result(firc_loop_t *loop, void *ud)
     e->fetching = false;
     e->last_try_ms = r->at_ms;
     e->done_mono = mono_ms(s);
+    const firc_tun_route_t *rt = e->via[0] != 0 ? route_of(s, e->via) : NULL;
+    e->route_down = e->via[0] != 0 && (r->route_refused || (r->err == FIRC_ERR_IO && !usable(rt)));
     if (r->err != FIRC_OK) {
         if (r->info.have) {
             e->info = r->info;
         }
-        describe(r, e->error, sizeof e->error);
+        if (e->route_down && !r->route_refused) {
+            route_why(e->via, rt, e->error, sizeof e->error);
+        } else {
+            describe(r, e->via[0] != 0, e->error, sizeof e->error);
+        }
         firc_logrep_fail(&e->failing, FIRC_LOG_WARN, NULL, "tunnel subscription %s: fetch failed: %s", shown, e->error);
         free_result(r);
+        if (e->route_down && usable(rt)) {
+            enqueue(s, e);
+        }
         return;
     }
     e->error[0] = 0;
+    e->seeded = false;
     (void)firc_logrep_ok(&e->failing, NULL, "tunnel subscription %s", shown);
     e->last_ok_ms = r->at_ms;
     e->info = r->info;
@@ -536,10 +634,30 @@ static void on_result(firc_loop_t *loop, void *ud)
     }
 }
 
+static void on_result(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    result_t *r = ud;
+    firc_tunsubs_t *s = r->s;
+    bool last = false;
+    if (settle(s, &last)) {
+        free_result(r);
+        if (last) {
+            destroy(s);
+        }
+        return;
+    }
+    take_result(s, r);
+    if (s->done != NULL) {
+        s->done(s->done_ud);
+    }
+}
+
 static void post_result(firc_tunsubs_t *s, result_t *r)
 {
     pthread_mutex_lock(&s->mu);
     s->posted++;
+    s->posted_total++;
     pthread_mutex_unlock(&s->mu);
     while (firc_loop_post_with_drop(s->loop, on_result, r, drop_result) != FIRC_OK) {
         if (atomic_load(&s->abort)) {
@@ -605,6 +723,7 @@ static void enqueue(firc_tunsubs_t *s, entry_t *e)
     memcpy(r->key, e->key, sizeof r->key);
     j->r = r;
     j->mark = e->users[0].mark;
+    memcpy(j->via, e->via, sizeof j->via);
     j->lines = lines;
     snprintf(j->path, sizeof j->path, "%s/%s", s->dir, e->key);
     j->cached = e->cached;
@@ -683,6 +802,7 @@ static entry_t *new_entry(firc_tunsubs_t *s, const char *url, const char *key, c
         return NULL;
     }
     memcpy(e->key, key, sizeof e->key);
+    memcpy(e->via, sub->fetch_via, sizeof e->via);
     load_cache(s, e);
     s->v[s->n++] = e;
     return e;
@@ -705,11 +825,81 @@ static void add_user(entry_t *e, const char *id, uint32_t mark, uint64_t hsig, i
     }
 }
 
+static bool same_own(const entry_t *a, const entry_t *b)
+{
+    if (a->n_own != b->n_own) {
+        return false;
+    }
+    for (size_t i = 0; i < a->n_own; i++) {
+        if (strcmp(a->own[i].name, b->own[i].name) != 0 || strcmp(a->own[i].value, b->own[i].value) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool owned_by(const owner_t *v, size_t n, const char *id)
+{
+    for (size_t u = 0; u < n; u++) {
+        if (strcmp(v[u].id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void add_owner(entry_t *e, const char *id)
+{
+    if (e->n_owners < FIRC_TUN_MAX && !owned_by(e->owners, e->n_owners, id)) {
+        snprintf(e->owners[e->n_owners++].id, sizeof e->owners[0].id, "%s", id);
+    }
+}
+
+static void seed(firc_tunsubs_t *s, entry_t *e, const char *id)
+{
+    const entry_t *from = NULL;
+    for (size_t i = 0; i < s->n && from == NULL; i++) {
+        const entry_t *o = s->v[i];
+        if (o != e && o->have && (o->via[0] != 0 || e->via[0] != 0) && strcmp(o->url, e->url) == 0 &&
+            same_own(o, e) && owned_by(o->was_owners, o->was_n_owners, id)) {
+            from = o;
+        }
+    }
+    if (from == NULL) {
+        return;
+    }
+    char *body = malloc(from->len + 1);
+    if (body == NULL) {
+        return;
+    }
+    memcpy(body, from->body, from->len + 1);
+    e->body = body;
+    e->len = from->len;
+    memcpy(e->sha, from->sha, sizeof e->sha);
+    e->have = true;
+    e->seeded = true;
+    e->nodes = from->nodes;
+    e->info = from->info;
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", s->dir, e->key);
+    firc_err_t err = firc_atomic_write(path, body, from->len);
+    if (err != FIRC_OK) {
+        FIRC_WARN("tunnel subscriptions: cache file %s not written: %s", e->key, firc_err_str(err));
+        return;
+    }
+    memcpy(e->cached_sha, e->sha, sizeof e->sha);
+    e->cached = true;
+    save_info(path, &e->info);
+}
+
 void firc_tunsubs_want(firc_tunsubs_t *s, const firc_tunnels_t *t, const uint32_t *marks)
 {
     size_t old = s->n;
     for (size_t i = 0; i < old; i++) {
         s->v[i]->was_wanted = s->v[i]->n_users > 0;
+        memcpy(s->v[i]->was_owners, s->v[i]->owners, sizeof s->v[i]->was_owners);
+        s->v[i]->was_n_owners = s->v[i]->n_owners;
+        s->v[i]->n_owners = 0;
         s->v[i]->n_users = 0;
         s->v[i]->interval_s = 0;
         s->v[i]->kept = false;
@@ -726,9 +916,15 @@ void firc_tunsubs_want(firc_tunsubs_t *s, const firc_tunnels_t *t, const uint32_
             entry_t *e = find(s, src->sub.url, key);
             if (e == NULL) {
                 e = new_entry(s, src->sub.url, key, &src->sub);
+                if (e != NULL && !e->have) {
+                    seed(s, e, tun->id);
+                }
+            }
+            if (e != NULL) {
+                add_owner(e, tun->id);
             }
             if (e != NULL && tun->enable) {
-                add_user(e, tun->id, marks[i], firc_tun_sub_headers_sig(&src->sub), src->sub.interval_s);
+                add_user(e, tun->id, marks[i], firc_tun_sub_sig(&src->sub), src->sub.interval_s);
             } else if (e != NULL) {
                 e->kept = true;
             }
@@ -744,8 +940,12 @@ void firc_tunsubs_want(firc_tunsubs_t *s, const firc_tunnels_t *t, const uint32_
         }
         s->v[k++] = e;
         users += e->n_users;
-        if (!e->was_wanted && e->n_users > 0 && (!e->have || e->interval_s > 0)) {
-            enqueue(s, e);
+        if (!e->was_wanted && e->n_users > 0 && (!e->have || e->interval_s > 0 || e->seeded)) {
+            if (e->via[0] != 0 && !usable(route_of(s, e->via))) {
+                e->route_down = true;
+            } else {
+                enqueue(s, e);
+            }
         }
     }
     s->n = k;
@@ -870,8 +1070,9 @@ void firc_tunsubs_due(firc_tunsubs_t *s)
     for (size_t i = 0; i < s->n; i++) {
         entry_t *e = s->v[i];
         bool scheduled = e->interval_s > 0 && now >= e->done_mono + (int64_t)e->interval_s * 1000;
-        bool retry = !e->have && e->done_mono != 0 && now >= e->done_mono + RETRY_MS;
-        if (!e->fetching && (scheduled || retry)) {
+        bool retry = (!e->have || e->seeded) && e->done_mono != 0 && now >= e->done_mono + RETRY_MS;
+        bool held = e->route_down && !usable(route_of(s, e->via));
+        if (!e->fetching && !held && (scheduled || retry)) {
             enqueue(s, e);
         }
     }
@@ -931,7 +1132,7 @@ size_t firc_tunsubs_held(const firc_tunsubs_t *s, const firc_tunnel_t *uplink_of
                                          .mark = 0,
                                          .body = e->body,
                                          .len = e->len,
-                                         .hsig = firc_tun_sub_headers_sig(&src->sub)};
+                                         .hsig = firc_tun_sub_sig(&src->sub)};
         }
     }
     return k;
@@ -954,6 +1155,9 @@ size_t firc_tunsubs_state(const firc_tunsubs_t *s, const char *url, uint32_t mar
     out->last_ok_ms = e->last_ok_ms;
     out->last_try_ms = e->last_try_ms;
     snprintf(out->error, sizeof out->error, "%s", e->error);
+    if (e->route_down && !e->fetching && e->error[0] == 0) {
+        route_why(e->via, route_of(s, e->via), out->error, sizeof out->error);
+    }
     out->fetching = e->fetching;
     out->nodes = e->nodes;
     out->info = e->info;
@@ -985,6 +1189,14 @@ void firc_tunsubs_advance_for_test(firc_tunsubs_t *s, int64_t ms)
     s->offset_ms += ms;
 }
 
+void firc_tunsubs_results_for_test(firc_tunsubs_t *s, size_t *posted, size_t *pending)
+{
+    pthread_mutex_lock(&s->mu);
+    *posted = s->posted_total;
+    *pending = s->posted;
+    pthread_mutex_unlock(&s->mu);
+}
+
 void firc_tunsubs_free(firc_tunsubs_t *s)
 {
     if (s == NULL) {
@@ -1007,10 +1219,59 @@ void firc_tunsubs_free(firc_tunsubs_t *s)
     free(s->v);
     free(s->bodies);
     pthread_mutex_lock(&s->mu);
+    free(s->routes);
+    s->routes = NULL;
+    s->n_routes = 0;
     s->dead = true;
     bool last = s->posted == 0;
     pthread_mutex_unlock(&s->mu);
     if (last) {
         destroy(s);
     }
+}
+
+void firc_tunsubs_set_routes(firc_tunsubs_t *s, const firc_tun_route_t *v, size_t n)
+{
+    if (s == NULL) {
+        return;
+    }
+    firc_tun_route_t *copy = n > 0 ? malloc(n * sizeof *copy) : NULL;
+    if (n > 0 && copy == NULL) {
+        FIRC_WARN("tunnel subscriptions: out of memory, no fetch goes through a chosen route until the next change");
+        n = 0;
+    } else if (n > 0) {
+        memcpy(copy, v, n * sizeof *copy);
+    }
+    pthread_mutex_lock(&s->mu);
+    firc_tun_route_t *was = s->routes;
+    s->routes = copy;
+    s->n_routes = n;
+    pthread_mutex_unlock(&s->mu);
+    free(was);
+    for (size_t i = 0; i < s->n; i++) {
+        entry_t *e = s->v[i];
+        if (e->route_down && usable(route_of(s, e->via))) {
+            enqueue(s, e);
+        }
+    }
+}
+
+bool firc_tunsubs_route_busy(firc_tunsubs_t *s, uint32_t mark)
+{
+    if (s == NULL || mark == 0) {
+        return false;
+    }
+    pthread_mutex_lock(&s->mu);
+    bool busy = s->running_mark == mark;
+    pthread_mutex_unlock(&s->mu);
+    return busy;
+}
+
+void firc_tunsubs_on_done(firc_tunsubs_t *s, void (*done)(void *ud), void *ud)
+{
+    if (s == NULL) {
+        return;
+    }
+    s->done = done;
+    s->done_ud = ud;
 }

@@ -93,6 +93,10 @@ firc_err_t firc_tunnet_dfb_apply(firc_rtnl_t *r, uint32_t start_table, const cha
     return route_apply(r, start_table, owner, NULL, out);
 }
 
+firc_err_t firc_tunnet_via_apply(firc_rtnl_t *r, uint32_t start_table, firc_tunnet_uplink_t *out) {
+    return route_apply(r, start_table, NULL, NULL, out);
+}
+
 static void keep_first(firc_err_t *first, firc_err_t err) {
     if (*first == FIRC_OK) { *first = err; }
 }
@@ -109,7 +113,7 @@ firc_err_t firc_tunnet_uplink_remove(firc_rtnl_t *r, const firc_tunnet_uplink_t 
     return first;
 }
 
-firc_err_t firc_tunnet_dfb_route(firc_rtnl_t *r, const char *dev, firc_tunnet_uplink_t *u) {
+firc_err_t firc_tunnet_route_to(firc_rtnl_t *r, const char *dev, firc_tunnet_uplink_t *u) {
     if (u->mark == 0) { return FIRC_OK; }
     if (u->dev[0] != 0 && (dev == NULL || strcmp(dev, u->dev) != 0)) {
         firc_err_t err = firc_iface_route_remove(r, AF_INET, u->table, u->dev, &u->route);
@@ -125,5 +129,5 @@ firc_err_t firc_tunnet_dfb_route(firc_rtnl_t *r, const char *dev, firc_tunnet_up
 
 firc_err_t firc_tunnet_uplink_refresh(firc_rtnl_t *r, const firc_tunnel_t *t, const firc_tunnels_t *all,
                                       firc_tunnet_uplink_t *u) {
-    return firc_tunnet_dfb_route(r, firc_tunnet_uplink_device(t, all), u);
+    return firc_tunnet_route_to(r, firc_tunnet_uplink_device(t, all), u);
 }

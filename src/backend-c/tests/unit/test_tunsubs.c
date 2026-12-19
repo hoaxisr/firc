@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +74,14 @@ static void h_sub(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     firc_http_res_write(res, status, "text/plain", (const uint8_t *)body, strlen(body));
 }
 
+static void h_redir(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)req;
+    (void)ud;
+    firc_http_res_set_header(res, "Location", URL);
+    firc_http_res_write(res, 302, "text/plain", (const uint8_t *)"moved", 5);
+}
+
 typedef struct {
     firc_loop_t *loop;
     firc_httpd_t *srv;
@@ -94,6 +104,7 @@ static bool server_start(void)
     }
     firc_httpd_route(s->srv, "GET", "/sub", h_sub, NULL);
     firc_httpd_route(s->srv, "GET", "/slow", h_sub, &g_delay_ms);
+    firc_httpd_route(s->srv, "GET", "/redir", h_redir, NULL);
     if (firc_httpd_listen_tcp(s->srv, "127.0.0.1", PORT) != FIRC_OK) {
         return false;
     }
@@ -1522,7 +1533,7 @@ TEST one_url_with_other_headers_fetches_and_caches_apart(void)
     firc_tun_nodes_free(&c);
     firc_tun_sub_state_t st;
     ASSERT_EQ_FMT((size_t)1,
-                  firc_tunsubs_state(f.subs, URL, 0, firc_tun_sub_headers_sig(&f.cfg.t[1].src[0].sub), &st), "%zu");
+                  firc_tunsubs_state(f.subs, URL, 0, firc_tun_sub_sig(&f.cfg.t[1].src[0].sub), &st), "%zu");
     ASSERT_EQ_FMT((size_t)1, st.nodes, "%zu");
     fx_down(&f);
     server_stop();
@@ -1636,7 +1647,7 @@ TEST a_new_default_set_keeps_the_key_and_the_cache(void)
 static bool settled_own(fx_t *f, void *arg)
 {
     firc_tun_sub_state_t st;
-    uint64_t sig = firc_tun_sub_headers_sig(&f->cfg.t[0].src[0].sub);
+    uint64_t sig = firc_tun_sub_sig(&f->cfg.t[0].src[0].sub);
     return hits() >= *(int *)arg && firc_tunsubs_state(f->subs, URL, 0, sig, &st) == 1 && !st.fetching &&
            st.last_try_ms > 0;
 }
@@ -1665,21 +1676,1114 @@ TEST a_header_value_never_reaches_the_log(void)
     ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
     bool done_io = run_until(&f, settled_own, &one, 20000);
     firc_tun_sub_state_t st;
-    size_t have = firc_tunsubs_state(f.subs, URL, 0, firc_tun_sub_headers_sig(&f.cfg.t[0].src[0].sub), &st);
+    size_t have = firc_tunsubs_state(f.subs, URL, 0, firc_tun_sub_sig(&f.cfg.t[0].src[0].sub), &st);
     firc_log_set_fd(1);
     close(fd);
     ASSERT(done);
     ASSERT(done_io);
     ASSERT_EQ_FMT((size_t)1, have, "%zu");
-    ASSERT_STR_EQ("no answer", st.error);
+    ASSERT(st.error[0] != 0);
+    ASSERT_EQ(NULL, strstr(st.error, "tok-s3cr3t-hdr"));
+    ASSERT_EQ(NULL, strstr(st.error, "s3cr3t"));
     char buf[8192];
     slurp(logp, buf, sizeof buf);
     ASSERT(strstr(buf, "fetch failed: HTTP 500") != NULL);
+    ASSERT(strstr(buf, "fetch failed: Failed to connect") != NULL);
     ASSERT_EQ(NULL, strstr(buf, "tok-s3cr3t-hdr"));
+    ASSERT_EQ(NULL, strstr(buf, "s3cr3t"));
     for (int level = FIRC_LOG_DEBUG; level <= FIRC_LOG_ERROR; level++) {
         ASSERT_EQ_FMT((size_t)0, journal_at((firc_log_level_t)level, "tok-s3cr3t-hdr"), "%zu");
     }
     fx_down(&f);
+    PASS();
+}
+
+TEST a_failed_connect_names_its_reason(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_H("t0", "0", URL, "{}")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    int one = 1;
+    bool done = run_until(&f, settled_own, &one, 3000);
+    server_stop();
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    bool done_io = run_until(&f, settled_own, &one, 20000);
+    firc_tun_sub_state_t st;
+    size_t have = firc_tunsubs_state(f.subs, URL, 0, firc_tun_sub_sig(&f.cfg.t[0].src[0].sub), &st);
+    ASSERT(done);
+    ASSERT(done_io);
+    ASSERT_EQ_FMT((size_t)1, have, "%zu");
+    ASSERTm(st.error, strstr(st.error, "Failed to connect") != NULL);
+    fx_down(&f);
+    PASS();
+}
+
+#define VIA_URL "http://127.0.0.1:18140/redir?token=s3cr3t"
+#define DROP_PORT 18142
+#define DROP_URL "http://127.0.0.1:18142/sub?token=s3cr3t"
+#define TUN_VIA(id, n, url, interval, via)                                                          \
+    "  - id: " id "\n    device: tunvless" n "\n    sources:\n      - id: 0000000" n "\n"           \
+    "        subscription: { name: P, url: \"" url "\", interval: " interval ", fetchVia: \"" via "\" }\n"
+
+static void routes(fx_t *f, const char *target, uint32_t mark, bool up, const char *why)
+{
+    firc_tun_route_t r = {.mark = mark, .up = up};
+    snprintf(r.target, sizeof r.target, "%s", target);
+    snprintf(r.why, sizeof r.why, "%s", why);
+    firc_tunsubs_set_routes(f->subs, &r, 1);
+}
+
+static bool state_of(fx_t *f, size_t ti, uint32_t mark, firc_tun_sub_state_t *st)
+{
+    const firc_tun_src_t *src = &f->cfg.t[ti].src[0];
+    return firc_tunsubs_state(f->subs, src->sub.url, mark, firc_tun_sub_sig(&src->sub), st) == 1;
+}
+
+static bool t0_failed(fx_t *f, void *arg)
+{
+    firc_tun_sub_state_t st;
+    return state_of(f, 0, *(uint32_t *)arg, &st) && !st.fetching && st.error[0] != '\0';
+}
+
+static bool t0_settled(fx_t *f, void *arg)
+{
+    firc_tun_sub_state_t st;
+    return state_of(f, 0, *(uint32_t *)arg, &st) && !st.fetching && st.last_try_ms > 0;
+}
+
+static const firc_tun_body_t *body_at(fx_t *f, size_t ti, size_t si, uint32_t mark)
+{
+    size_t n = 0;
+    const firc_tun_body_t *b = firc_tunsubs_bodies(f->subs, &n);
+    const firc_tun_src_t *src = &f->cfg.t[ti].src[si];
+    for (size_t i = 0; i < n; i++) {
+        if (b[i].mark == mark && b[i].hsig == firc_tun_sub_sig(&src->sub) && strcmp(b[i].url, src->sub.url) == 0) {
+            return &b[i];
+        }
+    }
+    return NULL;
+}
+
+static const firc_tun_body_t *body_of(fx_t *f, size_t ti, uint32_t mark)
+{
+    return body_at(f, ti, 0, mark);
+}
+
+static int marks_seen(uint32_t *v, int cap)
+{
+    pthread_mutex_lock(&g_mu);
+    int n = g_n_marks < cap ? g_n_marks : cap;
+    memcpy(v, g_marks, (size_t)n * sizeof *v);
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+TEST a_via_source_fetches_with_the_route_mark(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9") "    uplink: iface:eth8\n"));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0x10000};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    uint32_t seen[8];
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(0x40050000u, seen[0], "%x");
+    const firc_tun_body_t *b = body_of(&f, 0, 0x10000);
+    ASSERT(b != NULL);
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    char path[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", path, sizeof path));
+    char buf[512];
+    slurp(path, buf, sizeof buf);
+    ASSERT_STR_EQ(BODY_AB, buf);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_redirect_hop_carries_the_route_mark(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", VIA_URL, "6h", "t0")));
+    routes(&f, "t0", 0x70000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    uint32_t seen[8];
+    ASSERT_EQ(2, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(0x40070000u, seen[0], "%x");
+    ASSERT_EQ_FMT(0x40070000u, seen[1], "%x");
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_route_not_up_fails_without_fetching_and_says_why(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    firc_event_reset_for_test();
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    firc_tun_sub_state_t ok;
+    ASSERT(state_of(&f, 0, 0, &ok));
+    routes(&f, "iface:eth9", 0x50000, false, "interface eth9 is down");
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    idle(&f, 100);
+    ASSERT_EQ(1, hits());
+    uint32_t seen[8];
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("interface eth9 is down", st.error);
+    ASSERT_EQ(ok.last_ok_ms, st.last_ok_ms);
+    ASSERT_EQ_FMT((size_t)2, st.nodes, "%zu");
+    const firc_tun_body_t *b = body_of(&f, 0, 0);
+    ASSERT(b != NULL);
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    ASSERT_EQ_FMT((size_t)1, journal_at(FIRC_LOG_WARN, ": fetch failed: interface eth9 is down"), "%zu");
+    ASSERT_EQ(1, f.changed);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_route_without_a_mark_never_fetches(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0, true, "the route through iface:eth9 could not be set up (out of memory)");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    idle(&f, 100);
+    ASSERT_EQ(0, hits());
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("the route through iface:eth9 could not be set up (out of memory)", st.error);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_target_with_no_route_yet_never_fetches(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    ASSERT_EQ(0, hits());
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("the route through t0 is not set up", st.error);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_refused_route_mark_is_named_as_the_route_mark(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    g_sockopt_fail = 1;
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("the route mark could not be set", st.error);
+    ASSERT_EQ(0, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST via_and_plain_on_one_url_fetch_and_cache_apart(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h") TUN_VIA("t1", "1", URL, "6h", "t0")));
+    routes(&f, "t0", 0x50000, true, "");
+    const uint32_t marks[] = {0, 0};
+    want(&f, marks);
+    size_t two = 2;
+    ASSERT(run_until(&f, bodies_at_least, &two, 3000));
+    idle(&f, 200);
+    ASSERT_EQ(2, hits());
+    uint32_t seen[8];
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(0x40050000u, seen[0], "%x");
+    char plain[160], via[160];
+    ASSERT(cache_path(&f, URL, "auto", plain, sizeof plain));
+    ASSERT(cache_path(&f, URL, "via:t0", via, sizeof via));
+    ASSERT_EQ(0, access(plain, F_OK));
+    ASSERT_EQ(0, access(via, F_OK));
+    ASSERT(body_of(&f, 0, 0) != NULL);
+    ASSERT(body_of(&f, 1, 0) != NULL);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_start_before_the_route_is_up_logs_no_failure_and_fetches_once_up(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    firc_event_reset_for_test();
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "0s", "t0")));
+    routes(&f, "t0", 0x50000, false, "tunnel t0 is not up");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    idle(&f, 300);
+    ASSERT_EQ(0, hits());
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_FALSE(st.fetching);
+    ASSERT_STR_EQ("tunnel t0 is not up", st.error);
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_WARN, "fetch failed"), "%zu");
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_DEBUG, "fetch failed"), "%zu");
+    routes(&f, "t0", 0x50000, true, "");
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT_EQ(1, hits());
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("", st.error);
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_WARN, "fetch failed"), "%zu");
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_route_up_requeues_only_the_pairs_it_held_back(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    firc_event_reset_for_test();
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0")));
+    routes(&f, "t0", 0x50000, true, "");
+    const uint32_t one_mark[] = {0};
+    want(&f, one_mark);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT_EQ(1, hits());
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0") TUN_VIA("t1", "1", SLOW_URL, "6h", "t0")
+                    TUN_VIA("t2", "2", SLOW_URL, "6h", "iface:eth7")));
+    firc_tun_route_t down[2] = {{.target = "t0", .mark = 0x50000, .up = false, .why = "tunnel t0 is not up"},
+                                {.target = "iface:eth7", .mark = 0x60000, .up = false, .why = "interface eth7 is down"}};
+    firc_tunsubs_set_routes(f.subs, down, 2);
+    const uint32_t marks[] = {0, 0, 0};
+    want(&f, marks);
+    idle(&f, 200);
+    ASSERT_EQ(1, hits());
+    firc_tunsubs_set_routes(f.subs, down, 2);
+    firc_tun_route_t up[2] = {{.target = "t0", .mark = 0x50000, .up = true},
+                              {.target = "iface:eth7", .mark = 0x60000, .up = false, .why = "interface eth7 is down"}};
+    firc_tunsubs_set_routes(f.subs, up, 2);
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    firc_tunsubs_set_routes(f.subs, up, 2);
+    idle(&f, 300);
+    ASSERT_EQ(2, hits());
+    uint32_t seen[8];
+    ASSERT_EQ(2, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(0x40050000u, seen[1], "%x");
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_WARN, "fetch failed"), "%zu");
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+static bool posted_within(fx_t *f, size_t n, int ms)
+{
+    int64_t deadline = mono_ms() + ms;
+    for (;;) {
+        size_t posted = 0, pending = 0;
+        firc_tunsubs_results_for_test(f->subs, &posted, &pending);
+        if (posted >= n) {
+            return true;
+        }
+        if (mono_ms() >= deadline) {
+            return false;
+        }
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+}
+
+TEST a_route_up_while_its_refusal_is_on_the_way_fetches_again(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0")));
+    routes(&f, "t0", 0x50000, false, "tunnel t0 is not up");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    ASSERT(posted_within(&f, 1, 3000));
+    routes(&f, "t0", 0x50000, true, "");
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT_EQ(1, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+typedef struct {
+    int fd;
+    int delay_ms;
+    int accepted;
+    pthread_t thread;
+} drop_srv_t;
+
+static void *drop_thread(void *ud)
+{
+    drop_srv_t *d = ud;
+    int64_t deadline = mono_ms() + 10000;
+    while (mono_ms() < deadline) {
+        struct pollfd p = {d->fd, POLLIN, 0};
+        if (poll(&p, 1, 50) <= 0) {
+            continue;
+        }
+        int c = accept(d->fd, NULL, NULL);
+        if (c < 0) {
+            break;
+        }
+        pthread_mutex_lock(&g_mu);
+        d->accepted++;
+        int delay = d->delay_ms;
+        pthread_mutex_unlock(&g_mu);
+        struct timespec ts = {delay / 1000, (long)(delay % 1000) * 1000000L};
+        nanosleep(&ts, NULL);
+        close(c);
+    }
+    return NULL;
+}
+
+static bool drop_start(drop_srv_t *d, int delay_ms)
+{
+    memset(d, 0, sizeof *d);
+    d->delay_ms = delay_ms;
+    d->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1;
+    setsockopt(d->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(DROP_PORT)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (d->fd < 0 || bind(d->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(d->fd, 4) != 0) {
+        return false;
+    }
+    return pthread_create(&d->thread, NULL, drop_thread, d) == 0;
+}
+
+static void drop_stop(drop_srv_t *d)
+{
+    shutdown(d->fd, SHUT_RDWR);
+    pthread_join(d->thread, NULL);
+    close(d->fd);
+}
+
+static int drop_accepted(drop_srv_t *d)
+{
+    pthread_mutex_lock(&g_mu);
+    int n = d->accepted;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+static bool accepted_at_least(fx_t *f, void *arg)
+{
+    (void)f;
+    drop_srv_t *d = arg;
+    return drop_accepted(d) >= 2;
+}
+
+TEST a_route_lost_mid_fetch_names_the_route(void)
+{
+    static fx_t f;
+    static drop_srv_t d;
+    ASSERT(drop_start(&d, 400));
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", DROP_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    idle(&f, 150);
+    int first = drop_accepted(&d);
+    routes(&f, "iface:eth9", 0x50000, false, "interface eth9 is down");
+    uint32_t mark = 0;
+    bool failed = run_until(&f, t0_failed, &mark, 3000);
+    firc_tun_sub_state_t st;
+    bool have = state_of(&f, 0, 0, &st);
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    bool again = run_until(&f, accepted_at_least, &d, 3000);
+    drop_stop(&d);
+    ASSERT_EQ(1, first);
+    ASSERT(failed);
+    ASSERT(have);
+    ASSERT_STR_EQ("interface eth9 is down", st.error);
+    ASSERT(again);
+    fx_down(&f);
+    PASS();
+}
+
+static int g_done_calls;
+static int g_done_busy;
+
+static void on_done(void *ud)
+{
+    fx_t *f = ud;
+    g_done_calls++;
+    g_done_busy += firc_tunsubs_route_busy(f->subs, 0x50000) ? 1 : 0;
+}
+
+static bool busy_seen(fx_t *f, void *arg)
+{
+    (void)arg;
+    return firc_tunsubs_route_busy(f->subs, 0x50000);
+}
+
+TEST route_busy_is_true_only_while_the_job_runs(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    g_delay_ms = 400;
+    g_done_calls = 0;
+    g_done_busy = 0;
+    firc_tunsubs_on_done(f.subs, on_done, &f);
+    ASSERT_FALSE(firc_tunsubs_route_busy(NULL, 0x50000));
+    ASSERT(load(&f, TUN_VIA("t0", "0", SLOW_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    ASSERT_FALSE(firc_tunsubs_route_busy(f.subs, 0x50000));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, busy_seen, NULL, 3000));
+    ASSERT_FALSE(firc_tunsubs_route_busy(f.subs, 0x60000));
+    ASSERT_FALSE(firc_tunsubs_route_busy(f.subs, 0));
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT_FALSE(firc_tunsubs_route_busy(f.subs, 0x50000));
+    ASSERT_EQ(1, g_done_calls);
+    ASSERT_EQ(0, g_done_busy);
+    routes(&f, "iface:eth9", 0x50000, false, "interface eth9 is down");
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    ASSERT_EQ(2, g_done_calls);
+    firc_tunsubs_set_routes(NULL, NULL, 0);
+    firc_tunsubs_on_done(NULL, on_done, &f);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST the_sweep_keeps_a_via_pairs_cache(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9") "    uplink: iface:eth8\n"));
+    char via[160], uplink[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", via, sizeof via));
+    ASSERT(cache_path(&f, URL, "iface:eth8", uplink, sizeof uplink));
+    ASSERT(write_padded(via, strlen(BODY_AB)));
+    ASSERT(write_padded(uplink, strlen(BODY_AB)));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(0, access(via, F_OK));
+    ASSERT_EQ(-1, access(uplink, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_draft_with_another_route_shows_the_saved_body(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    firc_tunnels_t draft = {0};
+    char doc[1024];
+    snprintf(doc, sizeof doc, "tunnels:\n%s", TUN_VIA("t0", "0", URL, "6h", "iface:eth7"));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&draft, doc, strlen(doc), NULL));
+    firc_tun_body_t held[1];
+    ASSERT_EQ_FMT((size_t)1, firc_tunsubs_held(f.subs, &f.cfg.t[0], &draft.t[0], held, 1), "%zu");
+    ASSERT_MEM_EQ(BODY_AB, held[0].body, strlen(BODY_AB));
+    ASSERT_EQ(firc_tun_sub_sig(&draft.t[0].src[0].sub), held[0].hsig);
+    firc_tunnels_free(&draft);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+struct holds {
+    size_t ti;
+    const char *body;
+};
+
+static bool tunnel_holds(fx_t *f, void *arg)
+{
+    const struct holds *h = arg;
+    const firc_tun_body_t *b = body_of(f, h->ti, 0);
+    return b != NULL && b->len == strlen(h->body) && memcmp(b->body, h->body, b->len) == 0;
+}
+
+TEST editing_fetch_via_keeps_the_nodes_until_the_new_route_answers(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    set_body(BODY_C);
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0, 0};
+    want(&f, marks);
+    struct holds t0c = {0, BODY_C};
+    ASSERT(run_until(&f, tunnel_holds, &t0c, 10000));
+    set_body(BODY_AB);
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") TUN_VIA("t1", "1", URL, "0s", "iface:eth9")));
+    want(&f, marks);
+    struct holds t1ab = {1, BODY_AB};
+    ASSERT(run_until(&f, tunnel_holds, &t1ab, 10000));
+    ASSERT_EQ(2, hits());
+    const firc_tun_body_t *first = body_of(&f, 1, 0);
+    ASSERT(first != NULL);
+    ASSERT_MEM_EQ(BODY_AB, first->body, strlen(BODY_AB));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") TUN_VIA("t1", "1", URL, "0s", "iface:eth7")));
+    firc_tun_route_t v[2] = {{.target = "iface:eth9", .mark = 0x50000, .up = true},
+                             {.target = "iface:eth7", .mark = 0x60000, .up = false, .why = "interface eth7 is down"}};
+    firc_tunsubs_set_routes(f.subs, v, 2);
+    want(&f, marks);
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    idle(&f, 200);
+    ASSERT_EQ(2, hits());
+    const firc_tun_body_t *b = body_of(&f, 1, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    char old[160], next[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", old, sizeof old));
+    ASSERT(cache_path(&f, URL, "via:iface:eth7", next, sizeof next));
+    ASSERT_EQ(-1, access(old, F_OK));
+    set_body(BODY_C);
+    v[1].up = true;
+    firc_tunsubs_set_routes(f.subs, v, 2);
+    int three = 3;
+    ASSERT(run_until(&f, hits_at_least, &three, 3000));
+    idle(&f, 200);
+    b = body_of(&f, 1, 0);
+    ASSERT(b != NULL);
+    ASSERT_MEM_EQ(BODY_C, b->body, strlen(BODY_C));
+    char buf[512];
+    slurp(next, buf, sizeof buf);
+    ASSERT_STR_EQ(BODY_C, buf);
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") TUN_VIA("t1", "1", URL, "0s", "iface:eth7") "    enable: false\n"));
+    want(&f, marks);
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") TUN_VIA("t1", "1", URL, "0s", "iface:eth7")));
+    want(&f, marks);
+    idle(&f, 300);
+    ASSERT_EQ(3, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_seeded_body_is_fetched_again_until_its_own_route_answers(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    pthread_mutex_lock(&g_mu);
+    g_status = 503;
+    pthread_mutex_unlock(&g_mu);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "0s", "iface:eth9")));
+    want(&f, marks);
+    firc_tun_sub_state_t st;
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    idle(&f, 200);
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("HTTP 503", st.error);
+    ASSERT(body_of(&f, 0, 0) != NULL);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "0s", "iface:eth9") "    enable: false\n"));
+    want(&f, marks);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "0s", "iface:eth9")));
+    want(&f, marks);
+    int three = 3;
+    ASSERT(run_until(&f, hits_at_least, &three, 3000));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+static void set_status(int status)
+{
+    pthread_mutex_lock(&g_mu);
+    g_status = status;
+    pthread_mutex_unlock(&g_mu);
+}
+
+TEST a_seeded_body_retries_on_the_short_tick(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    set_status(503);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    idle(&f, 100);
+    ASSERT_EQ(2, hits());
+    firc_tunsubs_advance_for_test(f.subs, 59000);
+    firc_tunsubs_due(f.subs);
+    idle(&f, 100);
+    ASSERT_EQ(2, hits());
+    set_status(200);
+    firc_tunsubs_advance_for_test(f.subs, 2000);
+    firc_tunsubs_due(f.subs);
+    int three = 3;
+    ASSERT(run_until(&f, hits_at_least, &three, 3000));
+    idle(&f, 100);
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("", st.error);
+    firc_tunsubs_advance_for_test(f.subs, 61000);
+    firc_tunsubs_due(f.subs);
+    idle(&f, 200);
+    ASSERT_EQ(3, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_seeded_body_survives_a_restart_before_its_route_answers(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    set_userinfo("upload=100; download=2000; total=107374182400; expire=1767225600");
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    char plain[160], via[160];
+    ASSERT(cache_path(&f, URL, "auto", plain, sizeof plain));
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", via, sizeof via));
+    ASSERT_EQ(-1, access(plain, F_OK));
+    char buf[512];
+    slurp(via, buf, sizeof buf);
+    ASSERT_STR_EQ(BODY_AB, buf);
+    firc_tunsubs_free(f.subs);
+    f.subs = firc_tunsubs_new(f.loop, f.cache, on_changed, &f);
+    ASSERT(f.subs != NULL);
+    want(&f, marks);
+    idle(&f, 100);
+    const firc_tun_body_t *b = body_of(&f, 0, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT(st.info.have);
+    ASSERT_EQ_FMT((uint64_t)2000, st.info.download, "%" PRIu64);
+    ASSERT_EQ_FMT((int64_t)1767225600, st.info.expire, "%" PRId64);
+    ASSERT_EQ(1, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+#define TWO_SRC(id, n, a, b) "  - id: " id "\n    device: tunvless" n "\n    sources:\n" a b
+#define SRC(sid, url, extra)                                                                         \
+    "      - id: " sid "\n        subscription: { name: N" sid ", url: \"" url "\", interval: 6h" extra " }\n"
+
+TEST a_seed_never_comes_from_another_url_of_the_tunnel(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    set_body(BODY_C);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", SLOW_URL, ""), "")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    int one = 1;
+    ASSERT(run_until(&f, hits_at_least, &one, 3000));
+    idle(&f, 100);
+    set_body(BODY_AB);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", SLOW_URL, ""), SRC("0000000b", URL, ""))));
+    want(&f, marks);
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    idle(&f, 100);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", SLOW_URL, ""),
+                            SRC("0000000b", URL, ", fetchVia: \"iface:eth9\""))));
+    want(&f, marks);
+    const firc_tun_body_t *b = body_at(&f, 0, 1, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    ASSERT_EQ(2, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_seed_never_comes_from_other_headers_of_the_tunnel(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    set_body(BODY_C);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", URL, ", headers: { X-Extra: \"1\" }"), "")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    int one = 1;
+    ASSERT(run_until(&f, hits_at_least, &one, 3000));
+    idle(&f, 100);
+    set_body(BODY_AB);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", URL, ", headers: { X-Extra: \"1\" }"),
+                            SRC("0000000b", URL, ""))));
+    want(&f, marks);
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    idle(&f, 100);
+    ASSERT(load(&f, TWO_SRC("t0", "0", SRC("0000000a", URL, ", headers: { X-Extra: \"1\" }"),
+                            SRC("0000000b", URL, ", fetchVia: \"iface:eth9\""))));
+    want(&f, marks);
+    const firc_tun_body_t *b = body_at(&f, 0, 1, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    ASSERT_EQ(2, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_seed_whose_cache_write_failed_is_written_by_the_next_fetch(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    char via[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", via, sizeof via));
+    ASSERT_EQ(0, mkdir(via, 0700));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    ASSERT(body_of(&f, 0, 0) != NULL);
+    ASSERT_EQ(0, rmdir(via));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_settled, &mark, 3000));
+    char buf[512];
+    slurp(via, buf, sizeof buf);
+    ASSERT_STR_EQ(BODY_AB, buf);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_seeded_body_its_route_answers_unchanged_is_not_rewritten(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    char via[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", via, sizeof via));
+    struct stat a;
+    ASSERT_EQ(0, stat(via, &a));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_settled, &mark, 3000));
+    ASSERT_EQ(2, hits());
+    struct stat b;
+    ASSERT_EQ(0, stat(via, &b));
+    ASSERT_EQ(a.st_ino, b.st_ino);
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST another_tunnels_pair_is_never_the_seed(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    const uint32_t marks[] = {0, 0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h") TUN_VIA("t1", "1", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    ASSERT(body_of(&f, 0, 0) != NULL);
+    ASSERT(body_of(&f, 1, 0) == NULL);
+    char via[160];
+    ASSERT(cache_path(&f, URL, "via:iface:eth9", via, sizeof via));
+    ASSERT_EQ(-1, access(via, F_OK));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST the_seed_is_the_pair_the_tunnel_held_when_another_takes_it(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    firc_tun_route_t v[2] = {{.target = "iface:eth8", .mark = 0x50000, .up = true},
+                             {.target = "iface:eth9", .mark = 0x60000, .up = true}};
+    firc_tunsubs_set_routes(f.subs, v, 2);
+    set_body(BODY_C);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth8")));
+    const uint32_t marks[] = {0, 0};
+    want(&f, marks);
+    int one = 1;
+    ASSERT(run_until(&f, hits_at_least, &one, 3000));
+    idle(&f, 100);
+    set_body(BODY_AB);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth8") TUN_VIA("t1", "1", URL, "6h", "iface:eth9")));
+    want(&f, marks);
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    idle(&f, 100);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9") TUN_VIA("t1", "1", URL, "6h", "iface:eth7")));
+    want(&f, marks);
+    const firc_tun_body_t *b = body_of(&f, 1, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+#define CLOSED_URL "http://127.0.0.1:18143/sub?token=s3cr3t"
+
+TEST a_via_fetch_failing_on_an_up_route_says_the_server_reason(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", CLOSED_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 20000));
+    idle(&f, 300);
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERTm(st.error, strstr(st.error, "Failed to connect") != NULL);
+    uint32_t seen[8];
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(0x40050000u, seen[0], "%x");
+    fx_down(&f);
+    PASS();
+}
+
+TEST clearing_fetch_via_keeps_the_nodes_until_the_uplink_answers(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    set_status(503);
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    want(&f, marks);
+    int two = 2;
+    ASSERT(run_until(&f, hits_at_least, &two, 3000));
+    uint32_t mark = 0;
+    ASSERT(run_until(&f, t0_failed, &mark, 3000));
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, 0, &st));
+    ASSERT_STR_EQ("HTTP 503", st.error);
+    const firc_tun_body_t *b = body_of(&f, 0, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST editing_fetch_via_on_a_disabled_tunnel_keeps_the_body(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h") "    enable: false\n"));
+    want(&f, marks);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0") "    enable: false\n"));
+    want(&f, marks);
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    firc_tun_body_t held[1];
+    ASSERT_EQ_FMT((size_t)1, firc_tunsubs_held(f.subs, &f.cfg.t[0], &f.cfg.t[0], held, 1), "%zu");
+    ASSERT_EQ_FMT(strlen(BODY_AB), held[0].len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, held[0].body, strlen(BODY_AB));
+    char path[160], buf[512];
+    ASSERT(cache_path(&f, URL, "via:t0", path, sizeof path));
+    slurp(path, buf, sizeof buf);
+    ASSERT_STR_EQ(BODY_AB, buf);
+    routes(&f, "t0", 0x50000, false, "tunnel t0 is not up");
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "t0")));
+    want(&f, marks);
+    const firc_tun_body_t *b = body_of(&f, 0, 0);
+    ASSERT(b != NULL);
+    ASSERT_EQ_FMT(strlen(BODY_AB), b->len, "%zu");
+    ASSERT_MEM_EQ(BODY_AB, b->body, strlen(BODY_AB));
+    ASSERT_EQ(1, hits());
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_pair_held_back_for_its_route_is_not_due_on_its_interval(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    firc_event_reset_for_test();
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "10m", "t0")));
+    routes(&f, "t0", 0x50000, false, "tunnel t0 is not up");
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    firc_tunsubs_advance_for_test(f.subs, (int64_t)3600 * 1000);
+    firc_tunsubs_due(f.subs);
+    idle(&f, 300);
+    size_t posted = 0, pending = 0;
+    firc_tunsubs_results_for_test(f.subs, &posted, &pending);
+    ASSERT_EQ_FMT((size_t)0, posted, "%zu");
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_WARN, "fetch failed"), "%zu");
+    routes(&f, "t0", 0x50000, true, "");
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    idle(&f, 300);
+    ASSERT_EQ(1, hits());
+    ASSERT_EQ_FMT((size_t)0, journal_at(FIRC_LOG_WARN, "fetch failed"), "%zu");
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+TEST a_fetch_whose_pair_left_mid_flight_leaves_no_cache_file(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    g_delay_ms = 400;
+    set_userinfo("upload=1; download=2; total=3; expire=0");
+    ASSERT(load(&f, TUN("t0", "0", SLOW_URL, "6h")));
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    idle(&f, 100);
+    firc_tun_sub_state_t st;
+    ASSERT_EQ_FMT((size_t)1, firc_tunsubs_state(f.subs, SLOW_URL, 0, 0, &st), "%zu");
+    ASSERT(st.fetching);
+    firc_tunnels_t none = {0};
+    firc_tunsubs_want(f.subs, &none, marks);
+    firc_tunsubs_sweep(f.subs, &none);
+    ASSERT(posted_within(&f, 1, 3000));
+    idle(&f, 200);
+    size_t posted = 0, pending = 0;
+    firc_tunsubs_results_for_test(f.subs, &posted, &pending);
+    ASSERT_EQ_FMT((size_t)0, pending, "%zu");
+    ASSERT_EQ(1, hits());
+    char body[160], info[176];
+    ASSERT(cache_path(&f, SLOW_URL, "auto", body, sizeof body));
+    snprintf(info, sizeof info, "%s.info", body);
+    ASSERT_EQ(-1, access(body, F_OK));
+    ASSERT_EQ(-1, access(info, F_OK));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
+static const char *reason(firc_err_t err, int status, const char *errbuf, bool via)
+{
+    static char buf[256];
+    firc_tunsubs_reason(err, status, errbuf, via, buf, sizeof buf);
+    return buf;
+}
+
+TEST a_tunnel_subscription_failure_keeps_its_own_words(void)
+{
+    ASSERT_STR_EQ("over 8388608 bytes", reason(FIRC_ERR_LIMIT, 200, "", false));
+    ASSERT_STR_EQ("over 8388608 bytes", reason(FIRC_ERR_LIMIT, 0, "", true));
+    ASSERT_STR_EQ("too many redirects", reason(FIRC_ERR_LIMIT, 302, "", false));
+    ASSERT_STR_EQ("too many redirects", reason(FIRC_ERR_LIMIT, 308, "", true));
+    ASSERT_STR_EQ("the subscription is not text", reason(FIRC_ERR_PROTO, 200, "", false));
+    ASSERT_STR_EQ("the subscription is not text", reason(FIRC_ERR_PROTO, 299, "", true));
+    ASSERT_STR_EQ("HTTP 503", reason(FIRC_ERR_PROTO, 503, "", false));
+    ASSERT_STR_EQ("HTTP 300", reason(FIRC_ERR_PROTO, 300, "", false));
+    ASSERT_STR_EQ("HTTP 199", reason(FIRC_ERR_PROTO, 199, "", false));
+    ASSERT_STR_EQ("protocol error", reason(FIRC_ERR_PROTO, 0, "", false));
+    ASSERT_STR_EQ("no answer", reason(FIRC_ERR_IO, 0, "", false));
+    ASSERT_STR_EQ("Failed to connect", reason(FIRC_ERR_IO, 0, "Failed to connect", true));
+    ASSERT_STR_EQ("the route mark could not be set", reason(FIRC_ERR_SYS, 0, "", true));
+    ASSERT_STR_EQ("the uplink mark could not be set", reason(FIRC_ERR_SYS, 0, "", false));
+    ASSERT_STR_EQ("upstream said no", reason(FIRC_ERR_UPSTREAM, 0, "upstream said no", false));
+    ASSERT_STR_EQ("invalid argument", reason(FIRC_ERR_INVAL, 302, "", false));
     PASS();
 }
 
@@ -1722,12 +2826,43 @@ SUITE(tunsubs)
     RUN_TEST(a_draft_with_other_headers_shows_the_saved_body);
     RUN_TEST(a_new_default_set_keeps_the_key_and_the_cache);
     RUN_TEST(a_header_value_never_reaches_the_log);
+    RUN_TEST(a_failed_connect_names_its_reason);
     RUN_TEST(a_placeholder_answer_keeps_the_body_and_says_what_the_server_said);
     RUN_TEST(a_long_placeholder_name_is_cut_on_a_character);
     RUN_TEST(the_provider_userinfo_is_kept_across_a_restart);
     RUN_TEST(the_userinfo_follows_a_placeholder_and_goes_with_the_header);
     RUN_TEST(the_userinfo_line_at_the_top_of_the_body_is_read);
     RUN_TEST(the_sweep_removes_an_unused_info_file);
+    RUN_TEST(a_via_source_fetches_with_the_route_mark);
+    RUN_TEST(a_redirect_hop_carries_the_route_mark);
+    RUN_TEST(a_route_not_up_fails_without_fetching_and_says_why);
+    RUN_TEST(a_route_without_a_mark_never_fetches);
+    RUN_TEST(a_target_with_no_route_yet_never_fetches);
+    RUN_TEST(a_refused_route_mark_is_named_as_the_route_mark);
+    RUN_TEST(via_and_plain_on_one_url_fetch_and_cache_apart);
+    RUN_TEST(a_start_before_the_route_is_up_logs_no_failure_and_fetches_once_up);
+    RUN_TEST(a_route_up_requeues_only_the_pairs_it_held_back);
+    RUN_TEST(a_route_up_while_its_refusal_is_on_the_way_fetches_again);
+    RUN_TEST(a_route_lost_mid_fetch_names_the_route);
+    RUN_TEST(route_busy_is_true_only_while_the_job_runs);
+    RUN_TEST(the_sweep_keeps_a_via_pairs_cache);
+    RUN_TEST(a_draft_with_another_route_shows_the_saved_body);
+    RUN_TEST(editing_fetch_via_keeps_the_nodes_until_the_new_route_answers);
+    RUN_TEST(a_seeded_body_is_fetched_again_until_its_own_route_answers);
+    RUN_TEST(a_seeded_body_retries_on_the_short_tick);
+    RUN_TEST(a_seeded_body_survives_a_restart_before_its_route_answers);
+    RUN_TEST(a_seed_never_comes_from_another_url_of_the_tunnel);
+    RUN_TEST(a_seed_never_comes_from_other_headers_of_the_tunnel);
+    RUN_TEST(a_seed_whose_cache_write_failed_is_written_by_the_next_fetch);
+    RUN_TEST(a_seeded_body_its_route_answers_unchanged_is_not_rewritten);
+    RUN_TEST(another_tunnels_pair_is_never_the_seed);
+    RUN_TEST(the_seed_is_the_pair_the_tunnel_held_when_another_takes_it);
+    RUN_TEST(a_via_fetch_failing_on_an_up_route_says_the_server_reason);
+    RUN_TEST(clearing_fetch_via_keeps_the_nodes_until_the_uplink_answers);
+    RUN_TEST(editing_fetch_via_on_a_disabled_tunnel_keeps_the_body);
+    RUN_TEST(a_pair_held_back_for_its_route_is_not_due_on_its_interval);
+    RUN_TEST(a_fetch_whose_pair_left_mid_flight_leaves_no_cache_file);
+    RUN_TEST(a_tunnel_subscription_failure_keeps_its_own_words);
 }
 
 GREATEST_MAIN_DEFS();

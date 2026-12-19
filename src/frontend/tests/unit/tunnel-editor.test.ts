@@ -9,6 +9,7 @@ import {
   descriptionProblem,
   deviceProblem,
   excludedLast,
+  fetchViaOptions,
   formatRate,
   keepHidden,
   latencyOf,
@@ -933,5 +934,105 @@ describe("the reason of a failed check", () => {
       seen.add(text);
     }
     assert.strictEqual(seen.size, codes.length);
+  });
+});
+
+describe("the route a subscription is fetched through", () => {
+  const iface = (id: string, role = "wan") => ({ id, role }) as IfaceItem;
+  const self = tn("a", "tunvless0", { uplink: { kind: "iface", ref: "ppp0" } });
+  const desync = tn("d", "tunvless1", { desync: true, description: "DPI" });
+  const off = tn("w", "tunvless2", { enable: false });
+
+  it("offers_the_uplink_first_then_every_tunnel_then_the_router_interfaces", () => {
+    const ifaces = [
+      iface("ppp0"),
+      iface("tunvless2", "tunnel"),
+      iface("blackhole", "other"),
+      iface("wg0", "tunnel"),
+    ];
+    const options = fetchViaOptions(self, "", [self, desync, off], ifaces, t);
+    assert.deepStrictEqual(
+      options.map((o) => o.value),
+      ["", "a", "d", "w", "iface:ppp0", "iface:wg0"],
+    );
+    assert.strictEqual(options[0].label, "Tunnel uplink");
+    assert.strictEqual(options.find((o) => o.value === "a")?.description, "this tunnel");
+    assert.strictEqual(options.find((o) => o.value === "d")?.label, "tunvless1");
+    assert.strictEqual(options.find((o) => o.value === "d")?.description, "DPI");
+    assert.ok(options.every((o) => !o.missing));
+  });
+
+  it("keeps_a_saved_target_that_is_gone_once_and_marked", () => {
+    const gone = fetchViaOptions(self, "old", [self], [], t);
+    assert.deepStrictEqual(
+      gone.map((o) => o.value),
+      ["", "a", "old"],
+    );
+    assert.strictEqual(gone[2].missing, true);
+    assert.strictEqual(gone[2].tag, "not on the router");
+    const lost = fetchViaOptions(self, "iface:eth9", [self], [iface("eth3")], t);
+    assert.deepStrictEqual(
+      lost.map((o) => [o.value, o.label]),
+      [
+        ["", "Tunnel uplink"],
+        ["a", "tunvless0"],
+        ["iface:eth3", "eth3"],
+        ["iface:eth9", "eth9"],
+      ],
+    );
+    const kept = fetchViaOptions(self, "w", [self, off], [], t).filter((o) => o.value === "w");
+    assert.strictEqual(kept.length, 1);
+    assert.ok(!kept[0].missing);
+  });
+
+  it("translates_every_route_reason_with_the_targets_name", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    const name = (v: string) => (v === "b" ? "tunvless1" : v === "iface:eth9" ? "Ethernet 9" : v);
+    const cases: [string, string][] = [
+      ["tunnel b is not up", "туннель tunvless1 не поднят"],
+      ["interface eth9 is not on the router", "интерфейса Ethernet 9 нет на роутере"],
+      ["interface eth9 is down", "интерфейс Ethernet 9 отключён"],
+      [
+        "the route through b could not be set up (no free mark field)",
+        "не удалось настроить маршрут через tunvless1 (no free mark field)",
+      ],
+      [
+        "the route through iface:eth9 could not be written",
+        "не удалось записать маршрут через Ethernet 9",
+      ],
+      ["the route through b is not set up", "маршрут через tunvless1 не настроен"],
+      ["the route mark could not be set", "не удалось задать метку маршрута"],
+    ];
+    for (const [daemon, shown] of cases) {
+      assert.strictEqual(subscriptionError(daemon, tr, name), shown);
+    }
+  });
+
+  it("translates_an_interface_without_a_gateway_yet", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    const name = (v: string) => (v === "iface:eth3" ? "Ethernet 3" : v);
+    assert.strictEqual(
+      subscriptionError("interface eth3 has no gateway yet", tr, name),
+      "у интерфейса Ethernet 3 ещё нет шлюза",
+    );
+    assert.strictEqual(
+      subscriptionError("interface eth3 has no gateway yet", t),
+      "interface eth3 has no gateway yet",
+    );
+  });
+
+  it("names_an_interface_by_its_bare_name_without_a_namer", () => {
+    assert.strictEqual(
+      subscriptionError("the route through iface:eth9 is not set up", t),
+      "the route through eth9 is not set up",
+    );
+    assert.strictEqual(subscriptionError("interface eth9 is down", t), "interface eth9 is down");
+  });
+
+  it("shows_dollar_patterns_in_the_low_level_reason_as_they_are", () => {
+    assert.strictEqual(
+      subscriptionError("the route through b could not be set up ($& $')", t),
+      "the route through b could not be set up ($& $')",
+    );
   });
 });

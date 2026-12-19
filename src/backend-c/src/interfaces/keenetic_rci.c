@@ -376,6 +376,7 @@ static firc_err_t rci_once(const char *url, const char *post_body, long timeout_
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, detail);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");
     if (headers) { curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers); }
     flags_t flags = {stop, cut};
     if (stop != NULL || cut != NULL) {

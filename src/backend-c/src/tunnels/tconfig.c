@@ -135,6 +135,12 @@ static bool id_ok(const char *s)
     return true;
 }
 
+static bool route_ref_ok(const char *s)
+{
+    return s[0] == '\0' || (id_ok(s) && strlen(s) < sizeof ((firc_tunnel_t *)NULL)->id) ||
+           (strncmp(s, "iface:", 6) == 0 && firc_is_interface_name(s + 6));
+}
+
 static bool key_echoable(const char *k)
 {
     return strlen(k) <= 32 && id_ok(k);
@@ -337,6 +343,10 @@ static firc_err_t parse_sub(ctx_t *c, node_t *m, size_t ti, size_t i, firc_tun_s
             firc_err_t r = parse_headers(c, v, ti, section, sub);
             if (r != FIRC_OK) {
                 return r;
+            }
+        } else if (strcmp(text(k), "fetchVia") == 0) {
+            if (!copy_str(v, sub->fetch_via, sizeof sub->fetch_via) || !route_ref_ok(sub->fetch_via)) {
+                return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu]%s.fetchVia", ti, section);
             }
         } else {
             return bad_key(c, k, ti, section, "unknown key");
@@ -776,10 +786,7 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             }
         } else if (strcmp(key, "desyncFallback") == 0) {
             char buf[sizeof t->desync_fallback];
-            bool named = copy_str(v, buf, sizeof buf) &&
-                         (buf[0] == '\0' || (id_ok(buf) && strlen(buf) < sizeof t->id) ||
-                          (strncmp(buf, "iface:", 6) == 0 && firc_is_interface_name(buf + 6)));
-            if (!named) {
+            if (!copy_str(v, buf, sizeof buf) || !route_ref_ok(buf)) {
                 return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu].desyncFallback", ti);
             }
             strcpy(t->desync_fallback, buf);
@@ -914,6 +921,29 @@ static firc_err_t validate_fallback(ctx_t *c, const firc_tunnels_t *ts, size_t i
     return FIRC_OK;
 }
 
+static firc_err_t validate_fetch_via(ctx_t *c, const firc_tunnels_t *ts, size_t i)
+{
+    const firc_tunnel_t *t = &ts->t[i];
+    for (size_t k = 0; k < t->n_src; k++) {
+        const firc_tun_sub_t *sub = &t->src[k].sub;
+        const char *via = sub->fetch_via;
+        if (t->src[k].kind != FIRC_TUN_SRC_SUB || via[0] == '\0') {
+            continue;
+        }
+        if (strncmp(via, "iface:", 6) == 0) {
+            if (firc_tunnels_by_device(ts, via + 6) != NULL) {
+                return fail(c, "use the tunnel id, not its device", "tunnels[%zu].sources[%zu].subscription.fetchVia", i,
+                            k);
+            }
+        } else if (find_id(ts, via) == NULL) {
+            char why[160];
+            snprintf(why, sizeof why, "subscription %s of tunnel %s fetches through tunnel %s", sub->name, t->id, via);
+            return fail(c, why, "tunnels[%zu].sources[%zu].subscription.fetchVia", i, k);
+        }
+    }
+    return FIRC_OK;
+}
+
 static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
 {
     firc_err_t r;
@@ -947,6 +977,10 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         }
         if (t->desync && t->n_src > 0) {
             return fail(c, "a desync tunnel has no sources", "tunnels[%zu].sources", i);
+        }
+        r = validate_fetch_via(c, ts, i);
+        if (r != FIRC_OK) {
+            return r;
         }
         if (t->desync && t->n_inb > 0) {
             return fail(c, "a desync tunnel has no inbounds", "tunnels[%zu].inbounds", i);
@@ -1293,6 +1327,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
                 }
                 map_end(e);
             }
+            if (src->sub.fetch_via[0] != '\0') {
+                kv(e, "fetchVia", src->sub.fetch_via, true);
+            }
             map_end(e);
         }
         map_end(e);
@@ -1472,9 +1509,9 @@ uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t)
     return (uint16_t)(FIRC_TUNNEL_TCP_PORT_BASE + n);
 }
 
-uint64_t firc_tun_sub_headers_sig(const firc_tun_sub_t *sub)
+uint64_t firc_tun_sub_sig(const firc_tun_sub_t *sub)
 {
-    if (sub->n_headers == 0) {
+    if (sub->n_headers == 0 && sub->fetch_via[0] == '\0') {
         return 0;
     }
     firc_sha256_ctx_t h;
@@ -1482,6 +1519,11 @@ uint64_t firc_tun_sub_headers_sig(const firc_tun_sub_t *sub)
     for (size_t i = 0; i < sub->n_headers; i++) {
         firc_sha256_update(&h, (const uint8_t *)sub->headers[i].name, strlen(sub->headers[i].name) + 1);
         firc_sha256_update(&h, (const uint8_t *)sub->headers[i].value, strlen(sub->headers[i].value) + 1);
+    }
+    if (sub->fetch_via[0] != '\0') {
+        static const uint8_t tag = 0x01;
+        firc_sha256_update(&h, &tag, 1);
+        firc_sha256_update(&h, (const uint8_t *)sub->fetch_via, strlen(sub->fetch_via) + 1);
     }
     uint8_t d[FIRC_SHA256_DIGEST_LEN];
     firc_sha256_final(&h, d);

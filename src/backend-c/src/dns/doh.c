@@ -380,6 +380,7 @@ static bool start_xfer(firc_doh_t *d, cmd_t *c, uint64_t now)
     curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE, (long)c->len);
     curl_easy_setopt(e, CURLOPT_HTTPHEADER, d->hdrs);
     curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(e, CURLOPT_PROXY, "");
     curl_easy_setopt(e, CURLOPT_SHARE, x->share->sh);
     curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);
     curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, cap_ms);

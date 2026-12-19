@@ -310,7 +310,7 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
         firc_sub_event_free(res);
         return;
     }
-    if (ferr == FIRC_ERR_UPSTREAM && errbuf[0] != '\0') {
+    if ((ferr == FIRC_ERR_UPSTREAM || ferr == FIRC_ERR_IO) && errbuf[0] != '\0') {
         snprintf(res->why_text, sizeof(res->why_text), "%s", errbuf);
         res->why = res->why_text;
     }

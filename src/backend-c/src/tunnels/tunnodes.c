@@ -377,7 +377,7 @@ static void collect(build_t *b, uint32_t mark, const firc_tun_body_t *bodies, si
             if (kind == FIRC_TUN_SRC_LINK) {
                 parse_link(b, src);
             } else {
-                const firc_tun_body_t *body = find_body(bodies, n_bodies, src->sub.url, mark, firc_tun_sub_headers_sig(&src->sub));
+                const firc_tun_body_t *body = find_body(bodies, n_bodies, src->sub.url, mark, firc_tun_sub_sig(&src->sub));
                 have = body != NULL;
                 if (have) {
                     parse_body(b, src, body);

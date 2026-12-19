@@ -2,6 +2,7 @@
 #include "tmpdirs.h"
 #include "firc/log.h"
 #include "firc/tunnels.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -729,7 +730,6 @@ TEST a_bad_subscription_header_is_refused_without_its_value(void) {
     PASS();
 }
 
-/* Catches: a subscription without headers given a signature, two different sets given one, or one set given two. */
 TEST the_headers_signature_tells_sets_apart(void) {
     firc_tunnels_t a = {0}, b = {0}, c = {0};
     const char *da = SUB_WITH("{ X-A: \"1\" }");
@@ -737,16 +737,16 @@ TEST the_headers_signature_tells_sets_apart(void) {
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, da, strlen(da), NULL));
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&b, db, strlen(db), NULL));
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&c, da, strlen(da), NULL));
-    uint64_t sa = firc_tun_sub_headers_sig(&a.t[0].src[0].sub);
+    uint64_t sa = firc_tun_sub_sig(&a.t[0].src[0].sub);
     ASSERT(sa != 0);
-    ASSERT(sa != firc_tun_sub_headers_sig(&b.t[0].src[0].sub));
-    ASSERT(sa == firc_tun_sub_headers_sig(&c.t[0].src[0].sub));
+    ASSERT(sa != firc_tun_sub_sig(&b.t[0].src[0].sub));
+    ASSERT(sa == firc_tun_sub_sig(&c.t[0].src[0].sub));
     firc_tunnels_free(&a);
     firc_tunnels_free(&b);
     firc_tunnels_free(&c);
     firc_tunnels_t d = {0};
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&d, SAME_SUB, strlen(SAME_SUB), NULL));
-    ASSERT(firc_tun_sub_headers_sig(&d.t[0].src[0].sub) == 0);
+    ASSERT(firc_tun_sub_sig(&d.t[0].src[0].sub) == 0);
     firc_tunnels_free(&d);
     PASS();
 }
@@ -1295,6 +1295,182 @@ TEST a_desync_fallback_iface_is_not_confused_with_a_non_iface_uplink(void) {
     PASS();
 }
 
+#define VIA_SUB(fv) "      - subscription: { name: P, url: \"http://s.example/x\", fetchVia: " fv " }\n"
+#define VIA_A "tunnels:\n  - id: a1\n    device: tunvless0\n    sources:\n"
+#define VIA_B "  - id: b2\n    device: tunvless1\n    sources:\n" LINK
+#define VIA_D "  - id: d\n    device: tunvless2\n    enable: false\n    desync: true\n"
+#define VIA_WHERE "tunnels[0].sources[0].subscription.fetchVia"
+
+static int via_roundtrip(const char *doc, size_t ti, size_t si, const char *want)
+{
+    firc_tunnels_t t = {0}, again = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    int ok = firc_tunnels_load_buffer(&t, doc, strlen(doc), &e) == FIRC_OK &&
+             strcmp(t.t[ti].src[si].sub.fetch_via, want) == 0 && saved_text(&t, emitted, sizeof emitted) &&
+             strstr(emitted, "fetchVia") != NULL && firc_tunnels_load_buffer(&again, emitted, strlen(emitted), &e) == FIRC_OK &&
+             strcmp(again.t[ti].src[si].sub.fetch_via, want) == 0;
+    if (!ok) {
+        fprintf(stderr, "where=\"%s\" why=\"%s\"\n", e.where, e.why);
+    }
+    firc_tunnels_free(&t);
+    firc_tunnels_free(&again);
+    return ok;
+}
+
+static int via_loads(const char *doc)
+{
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    int ok = firc_tunnels_load_buffer(&t, doc, strlen(doc), &e) == FIRC_OK;
+    if (!ok) {
+        fprintf(stderr, "where=\"%s\" why=\"%s\"\n", e.where, e.why);
+    }
+    firc_tunnels_free(&t);
+    return ok;
+}
+
+TEST fetch_via_parses_and_emits_both_forms(void) {
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("b2") VIA_B, 0, 0, "b2"));
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("\"iface:eth3\"") VIA_B, 0, 0, "iface:eth3"));
+    ASSERT(via_roundtrip(VIA_A LINK VIA_SUB("b2") VIA_B, 0, 1, "b2"));
+    PASS();
+}
+
+TEST the_longest_iface_fetch_via_round_trips(void) {
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("\"iface:abcdefghijklmno\"") VIA_B, 0, 0, "iface:abcdefghijklmno"));
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:abcdefghijklmnop\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("abcdefghijklmnop") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    PASS();
+}
+
+TEST fetch_via_after_headers_round_trips_apart_from_them(void) {
+    firc_tunnels_t t = {0}, again = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    const char *doc = VIA_A "      - subscription: { name: P, url: \"http://s.example/x\", headers: { X-A: \"1\" }, "
+                            "fetchVia: b2 }\n" VIA_B;
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, doc, strlen(doc), &e));
+    ASSERT(saved_text(&t, emitted, sizeof emitted));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&again, emitted, strlen(emitted), &e));
+    ASSERT_STR_EQ("b2", again.t[0].src[0].sub.fetch_via);
+    ASSERT_EQ_FMT((size_t)1, again.t[0].src[0].sub.n_headers, "%zu");
+    firc_tunnels_free(&t);
+    firc_tunnels_free(&again);
+    PASS();
+}
+
+TEST fetch_via_absent_emits_nothing(void) {
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, SAME_SUB, strlen(SAME_SUB), &e));
+    ASSERT_STR_EQ("", t.t[0].src[0].sub.fetch_via);
+    ASSERT(saved_text(&t, emitted, sizeof emitted));
+    ASSERT(strstr(emitted, "fetchVia") == NULL);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
+TEST fetch_via_empty_loads_as_the_uplink(void) {
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    static char emitted[4096];
+    const char *doc = VIA_A VIA_SUB("\"\"") VIA_B;
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, doc, strlen(doc), &e));
+    ASSERT_STR_EQ("", t.t[0].src[0].sub.fetch_via);
+    ASSERT(saved_text(&t, emitted, sizeof emitted));
+    ASSERT(strstr(emitted, "fetchVia") == NULL);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
+TEST a_malformed_fetch_via_is_refused(void) {
+    ASSERT(refused(VIA_A VIA_SUB("\"x:y\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("[b2]") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A LINK VIA_SUB("\"x:y\"") VIA_B, "tunnels[0].sources[1].subscription.fetchVia",
+                   "a tunnel id, iface:<name> or empty"));
+    PASS();
+}
+
+TEST a_fetch_via_on_a_tunnel_device_is_refused(void) {
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:tunvless1\"") VIA_B, VIA_WHERE, "use the tunnel id, not its device"));
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:tunvless0\"") VIA_B, VIA_WHERE, "use the tunnel id, not its device"));
+    PASS();
+}
+
+TEST a_fetch_via_naming_no_tunnel_is_refused(void) {
+    ASSERT(refused(VIA_A VIA_SUB("zz") VIA_B, VIA_WHERE, "subscription P of tunnel a1 fetches through tunnel zz"));
+    ASSERT(refused("tunnels:\n" VIA_B "      - subscription: { name: Q, url: \"http://s.example/y\", fetchVia: zz }\n",
+                   "tunnels[0].sources[1].subscription.fetchVia",
+                   "subscription Q of tunnel b2 fetches through tunnel zz"));
+    PASS();
+}
+
+TEST a_tunnel_may_fetch_through_itself(void) {
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("a1") VIA_B, 0, 0, "a1"));
+    PASS();
+}
+
+TEST fetch_via_loops_load(void) {
+    ASSERT(via_loads(VIA_A VIA_SUB("b2") VIA_B
+                     "      - subscription: { name: Q, url: \"http://s.example/y\", fetchVia: a1 }\n"));
+    ASSERT(via_loads("tunnels:\n  - id: a1\n    device: tunvless0\n    uplink: tunnel:b2\n    sources:\n" LINK VIA_B
+                     "      - subscription: { name: Q, url: \"http://s.example/y\", fetchVia: a1 }\n"));
+    PASS();
+}
+
+TEST a_fetch_via_to_a_desync_or_disabled_tunnel_loads(void) {
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("d") VIA_B VIA_D, 0, 0, "d"));
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("b2") "  - id: b2\n    device: tunvless1\n    enable: false\n    sources:\n" LINK, 0,
+                         0, "b2"));
+    PASS();
+}
+
+static uint64_t sig_of(const char *doc)
+{
+    firc_tunnels_t t = {0};
+    uint64_t v = 1;
+    if (firc_tunnels_load_buffer(&t, doc, strlen(doc), NULL) == FIRC_OK) {
+        v = firc_tun_sub_sig(&t.t[0].src[0].sub);
+    }
+    firc_tunnels_free(&t);
+    return v;
+}
+
+TEST the_sub_sig_of_a_plain_sub_stays_zero(void) {
+    ASSERT_EQ_FMT((uint64_t)0, sig_of(SAME_SUB), "%" PRIx64);
+    ASSERT_EQ_FMT((uint64_t)0, sig_of(VIA_A VIA_SUB("\"\"") VIA_B), "%" PRIx64);
+    PASS();
+}
+
+TEST the_sub_sig_of_headers_only_is_unchanged(void) {
+    ASSERT_EQ_FMT((uint64_t)0x73241dba72d8f33aull, sig_of(SUB_WITH("{ X-A: \"1\" }")), "%" PRIx64);
+    PASS();
+}
+
+TEST the_sub_sig_tells_a_fetch_via_apart(void) {
+    ASSERT_EQ_FMT((uint64_t)0xba3bb12ad365108eull,
+                  sig_of("tunnels:\n  - id: a1\n    device: tunvless0\n    sources:\n"
+                         "      - subscription: { name: P, url: \"http://s.example/x\", fetchVia: v }\n"
+                         "  - id: v\n    device: tunvless1\n    sources:\n" LINK),
+                  "%" PRIx64);
+    ASSERT_EQ_FMT((uint64_t)0xfe8eeb74eb6ad89full,
+                  sig_of("tunnels:\n  - id: a1\n    device: tunvless0\n    sources:\n"
+                         "      - subscription: { name: P, url: \"http://s.example/x\", headers: { X-A: \"1\" }, fetchVia: v }\n"
+                         "  - id: v\n    device: tunvless1\n    sources:\n" LINK),
+                  "%" PRIx64);
+    ASSERT_EQ_FMT((uint64_t)0xec2daaac57d420f3ull, sig_of(VIA_A VIA_SUB("\"iface:eth3\"") VIA_B), "%" PRIx64);
+    PASS();
+}
+
+TEST a_fetch_via_change_keeps_the_process(void) {
+    ASSERT_EQ(3, same_after_in(VIA_A VIA_SUB("b2") VIA_B, "fetchVia: b2", "fetchVia: a1"));
+    ASSERT_EQ(3, same_after_in(VIA_A VIA_SUB("b2") VIA_B, ", fetchVia: b2", ""));
+    PASS();
+}
+
 TEST desync_fallback_target_change_keeps_argv(void) {
     ASSERT_EQ(3, same_after_in(FB_D "    desyncFallback: v\n" FB_V FB_W, "desyncFallback: v", "desyncFallback: w"));
     PASS();
@@ -1708,6 +1884,21 @@ int main(int argc, char **argv) {
     RUN_TEST(a_malformed_desync_fallback_is_refused);
     RUN_TEST(a_desync_fallback_must_be_an_ordinary_tunnel);
     RUN_TEST(a_desync_fallback_naming_no_tunnel_is_refused);
+    RUN_TEST(fetch_via_parses_and_emits_both_forms);
+    RUN_TEST(fetch_via_absent_emits_nothing);
+    RUN_TEST(fetch_via_empty_loads_as_the_uplink);
+    RUN_TEST(a_malformed_fetch_via_is_refused);
+    RUN_TEST(the_longest_iface_fetch_via_round_trips);
+    RUN_TEST(fetch_via_after_headers_round_trips_apart_from_them);
+    RUN_TEST(a_fetch_via_on_a_tunnel_device_is_refused);
+    RUN_TEST(a_fetch_via_naming_no_tunnel_is_refused);
+    RUN_TEST(a_tunnel_may_fetch_through_itself);
+    RUN_TEST(fetch_via_loops_load);
+    RUN_TEST(a_fetch_via_to_a_desync_or_disabled_tunnel_loads);
+    RUN_TEST(the_sub_sig_of_a_plain_sub_stays_zero);
+    RUN_TEST(the_sub_sig_of_headers_only_is_unchanged);
+    RUN_TEST(the_sub_sig_tells_a_fetch_via_apart);
+    RUN_TEST(a_fetch_via_change_keeps_the_process);
     RUN_TEST(a_desync_fallback_on_a_tunnel_device_is_refused);
     RUN_TEST(a_desync_fallback_cannot_be_the_tunnels_own_uplink);
     RUN_TEST(a_desync_fallback_iface_is_not_confused_with_a_non_iface_uplink);

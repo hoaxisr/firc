@@ -480,6 +480,29 @@ TEST a_404_is_an_error_with_the_status(void) {
     PASS();
 }
 
+TEST a_failed_connect_names_its_reason(void) {
+    static sink_t s;
+    sink_init(&s);
+
+    firc_sub_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.group_id = id_of(0x78);
+    job.url = strdup("http://127.0.0.1:1/list");
+    job.seq = 10;
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    free(job.url);
+
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL);
+    ASSERT_EQ(FIRC_SUB_RESULT_ERROR, r->result);
+    ASSERT_EQ(FIRC_ERR_IO, r->err);
+    ASSERT(r->why != NULL);
+    ASSERTm(r->why, strstr(r->why, "Failed to connect") != NULL);
+
+    sink_free(&s);
+    PASS();
+}
+
 /* Catches: an unusable url reported like a 404 or a network failure. */
 TEST an_unusable_url_is_an_error_with_no_status(void) {
     static sink_t s;
@@ -1846,6 +1869,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_same_bytes_are_unchanged_and_carry_no_rules);
     RUN_TEST(a_404_is_an_error_with_the_status);
     RUN_TEST(an_unusable_url_is_an_error_with_no_status);
+    RUN_TEST(a_failed_connect_names_its_reason);
     RUN_TEST(progress_is_posted_and_rate_limited);
     RUN_TEST(a_stalled_fetch_is_rate_limited_too);
     RUN_TEST(cancel_mid_fetch_posts_no_result);

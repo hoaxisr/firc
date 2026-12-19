@@ -114,6 +114,9 @@ static cJSON *source_json(const firc_tun_src_t *src)
             }
             ok = put_item(o, "headers", h);
         }
+        if (ok && src->sub.fetch_via[0] != '\0') {
+            ok = cJSON_AddStringToObject(o, "fetchVia", src->sub.fetch_via) != NULL;
+        }
     }
     if (!ok) {
         cJSON_Delete(o);
@@ -288,7 +291,7 @@ static cJSON *shape_source(const cJSON *v)
         }
         bool sub_field = is_sub && (strcmp(it->string, "name") == 0 || strcmp(it->string, "url") == 0 ||
                                     strcmp(it->string, "interval") == 0 ||
-                                    strcmp(it->string, "headers") == 0);
+                                    strcmp(it->string, "headers") == 0 || strcmp(it->string, "fetchVia") == 0);
         if (!sub_field) {
             ok = add_shaped(o, it->string, cJSON_Duplicate(it, true));
         } else if (strcmp(it->string, "interval") == 0) {
@@ -486,7 +489,7 @@ static const jkey_t UPLINK_KEYS[] = {{"kind", T_STR}, {"ref", T_STR}};
 static const jkey_t ADVANCED_KEYS[] = {
     {"timeout", T_NUM}, {"insecure", T_BOOL}, {"ca", T_STR}, {"fingerprint", T_STR}, {"kernelTcp", T_BOOL}};
 static const jkey_t SOURCE_KEYS[] = {{"id", T_STR},   {"kind", T_STR}, {"link", T_STR},
-                                     {"name", T_STR}, {"url", T_STR},  {"interval", T_NUM}, {"headers", T_OBJ}};
+                                     {"name", T_STR}, {"url", T_STR},  {"interval", T_NUM}, {"headers", T_OBJ}, {"fetchVia", T_STR}};
 
 static bool type_is(const cJSON *v, jtype_t t)
 {
@@ -986,7 +989,7 @@ static cJSON *sub_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_src_t *src,
 {
     firc_tun_sub_state_t ss;
     memset(&ss, 0, sizeof ss);
-    if (ctx->subs == NULL || firc_tunsubs_state(ctx->subs, src->sub.url, mark, firc_tun_sub_headers_sig(&src->sub), &ss) == 0) {
+    if (ctx->subs == NULL || firc_tunsubs_state(ctx->subs, src->sub.url, mark, firc_tun_sub_sig(&src->sub), &ss) == 0) {
         memset(&ss, 0, sizeof ss);
     }
     int64_t ok_s = ss.last_ok_ms / 1000;
@@ -1617,7 +1620,7 @@ static cJSON *preview_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t, cons
         }
         cJSON *x = cJSON_CreateObject();
         ok = x != NULL && cJSON_AddStringToObject(x, "name", src->sub.name) != NULL &&
-             cJSON_AddBoolToObject(x, "cached", b != NULL && body_cached(b, nb, src->sub.url, mark, firc_tun_sub_headers_sig(&src->sub))) != NULL &&
+             cJSON_AddBoolToObject(x, "cached", b != NULL && body_cached(b, nb, src->sub.url, mark, firc_tun_sub_sig(&src->sub))) != NULL &&
              cJSON_AddItemToArray(subs, x);
         if (!ok) {
             cJSON_Delete(x);

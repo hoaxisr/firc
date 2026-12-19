@@ -475,7 +475,7 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
         free(hop);
         if (sent != NULL) { curl_easy_setopt(curl, CURLOPT_HTTPHEADER, sent); }
         if (hop_pins != NULL) { curl_easy_setopt(curl, CURLOPT_RESOLVE, hop_pins); }
-        if (o->resolve_host != NULL) { curl_easy_setopt(curl, CURLOPT_PROXY, ""); }
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
         if (o->resolve_host != NULL || o->connect_ok != NULL) {
             curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, guard_open);
             curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &guard);
@@ -679,17 +679,18 @@ firc_err_t firc_sub_fetch_list_mark_ex(const char *url, uint32_t mark, const cha
                                        char **out_body, size_t *out_len, int *out_http_status,
                                        firc_sub_fetch_progress_fn progress, void *ud) {
     return firc_sub_fetch_list_mark_hdr(url, mark, headers, out_body, out_len, out_http_status, progress, ud, NULL,
-                                        NULL);
+                                        NULL, NULL, 0);
 }
 
 firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, uint32_t mark, const char *const *headers,
                                         char **out_body, size_t *out_len, int *out_http_status,
                                         firc_sub_fetch_progress_fn progress, void *ud,
-                                        firc_sub_fetch_header_fn on_header, void *header_ud) {
+                                        firc_sub_fetch_header_fn on_header, void *header_ud, char *errbuf,
+                                        size_t errbuf_cap) {
     long status = 0;
     firc_sub_fetch_route_t route = {.mark = mark};
     firc_err_t err = fetch(url, &route, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
-                           NULL, 0, on_header, header_ud);
+                           errbuf, errbuf_cap, on_header, header_ud);
     if (out_http_status != NULL) { *out_http_status = (int)status; }
     return err;
 }

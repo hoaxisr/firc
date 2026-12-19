@@ -298,7 +298,7 @@ struct firc_app {
     bool ktcp_lack_said, ktcp_cap_said, redir_refused_said;
     bool redir_off, redir_staged;
     bool mss_off[2], mss_staged[2], mss_refused_said, refused_v6;
-    bool local_off[2], local_staged[2], local_refused_said;
+    bool local_off[2], local_staged[2], local_refused_said, local_wanted;
     const char *refused_table;
     firc_ip_t reject_base[2]; /* the pool prefixes, for the FORWARD barrier */
     uint8_t reject_len[2];
@@ -4274,7 +4274,7 @@ static firc_err_t stage_mss(firc_app_t *app, const firc_ruleset_t *skip, const c
 
 static firc_err_t stage_localmark(firc_app_t *app, const firc_ruleset_t *skip, const char *prefix) {
     app->local_staged[0] = app->local_staged[1] = false;
-    bool any = false;
+    bool any = app->local_wanted;
     for (size_t i = 0; i < app->n_rulesets && !any; i++) { any = staged_in_pass(app->rulesets[i], skip); }
     firc_ipt_t *const ipts[] = {app->ipt4, app->ipt6};
     for (size_t f = 0; any && f < 2; f++) {
@@ -6424,6 +6424,14 @@ void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICE
     memcpy(app->tun_names, names, sizeof(app->tun_names));
     app_request_more_locked(app);
     firc_app_republish_resolve_routes(app);
+    app_nf_leave(app);
+}
+
+void firc_app_set_local_wanted(firc_app_t *app, bool wanted) {
+    if (app == NULL || app->local_wanted == wanted) { return; }
+    app_nf_enter(app);
+    app->local_wanted = wanted;
+    app_request_more_locked(app);
     app_nf_leave(app);
 }
 

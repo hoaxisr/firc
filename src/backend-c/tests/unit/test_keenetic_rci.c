@@ -485,6 +485,31 @@ TEST a_call_with_its_own_timeout_outlasts_a_slow_answer(void)
     PASS();
 }
 
+TEST a_proxy_in_the_environment_is_never_used(void)
+{
+    slow_rci_server_t s = {0};
+    ASSERT(slow_rci_listen(&s));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, slow_rci_serve, &s));
+    char base[64];
+    snprintf(base, sizeof base, "http://127.0.0.1:%d", s.port);
+    setenv("http_proxy", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("HTTPS_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("ALL_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    char *body = NULL;
+    firc_err_t err = firc_kn_rci_get(base, "/rci/show/defaults", &body);
+    unsetenv("http_proxy");
+    unsetenv("HTTPS_PROXY");
+    unsetenv("ALL_PROXY");
+    shutdown(s.fd, SHUT_RDWR);
+    pthread_join(th, NULL);
+    close(s.fd);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_STR_EQ("{\"serial\":\"S987654321\"}", body);
+    free(body);
+    PASS();
+}
+
 /* Catches: a failed RCI call logged with libcurl's words alone, which Entware's libcurl reduces to "Error". */
 TEST a_failed_call_names_the_curl_code(void)
 {
@@ -617,6 +642,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_label_after_an_unlabelled_external_entry_is_found);
     RUN_TEST(a_call_with_its_own_timeout_outlasts_a_slow_answer);
     RUN_TEST(a_failed_call_names_the_curl_code);
+    RUN_TEST(a_proxy_in_the_environment_is_never_used);
     RUN_TEST(a_post_with_its_own_timeout_outlasts_a_slow_answer);
     RUN_TEST(an_abort_flag_ends_a_transfer);
     GREATEST_MAIN_END();

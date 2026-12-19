@@ -1956,6 +1956,10 @@ definitions:
     type: object
   types.TunnelSource:
     properties:
+      fetchVia:
+        description: 'subscription only: the route the body is fetched through; absent for the tunnel''s uplink. The id of a firc tunnel (this tunnel itself included), or iface:<name> of an interface that is not a firc tunnel device. While that route is not up the subscription is not fetched, keeps its nodes, and its state error says why. A tunnel named here cannot be deleted while a subscription names it'
+        example: v
+        type: string
       headers:
         additionalProperties:
           type: string
@@ -1987,7 +1991,7 @@ definitions:
         example: Provider
         type: string
       url:
-        description: 'subscription only: an http:// or https:// URL, fetched through the tunnel''s uplink'
+        description: 'subscription only: an http:// or https:// URL, fetched through the tunnel''s uplink or its fetchVia'
         example: https://sub.example.invalid/feed
         type: string
     type: object

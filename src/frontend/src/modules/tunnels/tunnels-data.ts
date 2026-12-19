@@ -11,11 +11,12 @@ export type TunnelFieldError = { tunnel: string; field: string; error: string };
 export type ClientTunnel = Tunnel & { key: string };
 
 export function normalizeSource(source: Partial<TunnelSource>): TunnelSource {
-  const { id, headers, ...rest } = source;
+  const { id, headers, fetchVia, ...rest } = source;
   return {
     ...(id ? { id } : {}),
     ...rest,
     ...(headers && Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
+    ...(fetchVia ? { fetchVia } : {}),
     kind: source.kind ?? "link",
   } as TunnelSource;
 }

@@ -24,7 +24,9 @@ firc_err_t firc_tunnet_uplink_apply(firc_rtnl_t *r, uint32_t start_table, const 
 
 firc_err_t firc_tunnet_dfb_apply(firc_rtnl_t *r, uint32_t start_table, const char *id, firc_tunnet_uplink_t *out);
 
-firc_err_t firc_tunnet_dfb_route(firc_rtnl_t *r, const char *dev, firc_tunnet_uplink_t *u);
+firc_err_t firc_tunnet_via_apply(firc_rtnl_t *r, uint32_t start_table, firc_tunnet_uplink_t *out);
+
+firc_err_t firc_tunnet_route_to(firc_rtnl_t *r, const char *dev, firc_tunnet_uplink_t *u);
 
 /* Removes what apply wrote. */
 firc_err_t firc_tunnet_uplink_remove(firc_rtnl_t *r, const firc_tunnet_uplink_t *u);

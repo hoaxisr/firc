@@ -26,6 +26,7 @@ typedef struct {
     int interval_s;
     firc_subhdr_pair_t *headers;
     size_t n_headers;
+    char fetch_via[22];
 } firc_tun_sub_t;
 
 typedef enum { FIRC_TUN_SRC_LINK, FIRC_TUN_SRC_SUB } firc_tun_src_kind_t;
@@ -125,7 +126,6 @@ bool firc_tunnel_desync_path(const char *id, char *out, size_t cap);
 /* True when a and b give tunvless the same nodes: source kinds, links and URLs in order. */
 bool firc_tunnel_same_nodes(const firc_tunnel_t *a, const firc_tunnel_t *b);
 
-/* 0 for a subscription without headers of its own, else a non-zero hash of its name/value pairs in order. */
-uint64_t firc_tun_sub_headers_sig(const firc_tun_sub_t *sub);
+uint64_t firc_tun_sub_sig(const firc_tun_sub_t *sub);
 
 #endif

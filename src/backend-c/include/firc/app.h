@@ -388,6 +388,8 @@ typedef struct {
    Loop thread. */
 void firc_app_set_ktcp_sink(firc_app_t *app, const firc_app_ktcp_sink_t *sink);
 
+void firc_app_set_local_wanted(firc_app_t *app, bool wanted);
+
 /* the tunvless of dev acked one close command: the oldest flush waiting on that device's acks counts it. Loop thread. */
 void firc_app_ktcp_closed(firc_app_t *app, uint8_t dev);
 

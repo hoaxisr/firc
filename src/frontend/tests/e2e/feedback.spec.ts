@@ -60,7 +60,7 @@ test.describe("Feedback Components", () => {
   test("a toast goes away on a tap or a swipe", async ({ page }) => {
     await page.clock.install({ time: new Date("2026-06-01T12:00:00Z") });
     await groupsPage.goto();
-    await page.clock.pauseAt(new Date("2026-06-01T12:00:01Z"));
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
     const show = (content: string) =>
       page.evaluate(
         (c) => dispatchEvent(new CustomEvent("toast", { detail: { content: c, type: "info" } })),

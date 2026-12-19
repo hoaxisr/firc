@@ -311,6 +311,27 @@ export function uplinkOptions(
   return options;
 }
 
+function ifaceTargets(ifaces: IfaceItem[], keep: (i: IfaceItem) => boolean): UplinkOption[] {
+  return ifaces
+    .filter((i) => !isSynthetic(i.id) && keep(i))
+    .map((i) => {
+      const { title, sub } = ifaceTitle(i);
+      return { value: `iface:${i.id}`, label: title, description: sub, mono: true };
+    });
+}
+
+function keepSaved(options: UplinkOption[], saved: string | undefined, t: T): UplinkOption[] {
+  if (saved && !options.some((o) => o.value === saved)) {
+    options.push({
+      value: saved,
+      label: saved.replace(/^iface:/, ""),
+      missing: true,
+      tag: t("not on the router"),
+    });
+  }
+  return options;
+}
+
 export function fallbackOptions(
   self: Tunnel,
   tunnels: Tunnel[],
@@ -326,26 +347,34 @@ export function fallbackOptions(
       description: other.description || undefined,
     });
   }
-  const usable = ifaces.filter(
-    (i) =>
-      !isSynthetic(i.id) &&
-      !isTunnelDevice(i.id, tunnels) &&
-      !(self.uplink.kind === "iface" && self.uplink.ref === i.id),
+  options.push(
+    ...ifaceTargets(
+      ifaces,
+      (i) =>
+        !isTunnelDevice(i.id, tunnels) &&
+        !(self.uplink.kind === "iface" && self.uplink.ref === i.id),
+    ),
   );
-  for (const i of usable) {
-    const { title, sub } = ifaceTitle(i);
-    options.push({ value: `iface:${i.id}`, label: title, description: sub, mono: true });
-  }
-  const saved = self.desyncFallback;
-  if (saved && !options.some((o) => o.value === saved)) {
+  return keepSaved(options, self.desyncFallback, t);
+}
+
+export function fetchViaOptions(
+  self: Tunnel,
+  saved: string | undefined,
+  tunnels: Tunnel[],
+  ifaces: IfaceItem[],
+  t: T,
+): UplinkOption[] {
+  const options: UplinkOption[] = [{ value: "", label: t("Tunnel uplink") }];
+  for (const other of tunnels) {
     options.push({
-      value: saved,
-      label: saved.replace(/^iface:/, ""),
-      missing: true,
-      tag: t("not on the router"),
+      value: other.id,
+      label: other.device || other.id,
+      description: other.id === self.id ? t("this tunnel") : other.description || undefined,
     });
   }
-  return options;
+  options.push(...ifaceTargets(ifaces, (i) => !isTunnelDevice(i.id, tunnels)));
+  return keepSaved(options, saved, t);
 }
 
 const RUN_FIELDS = [
@@ -551,8 +580,50 @@ export function uniqueByKey<R extends { key: string }>(rows: R[]): R[] {
 
 const ANSWERED = "the server answered: ";
 
-export function subscriptionError(error: string, t: (key: string) => string): string {
-  return error.startsWith(ANSWERED)
-    ? t("the server answered: {s}").replace("{s}", () => error.slice(ANSWERED.length))
-    : error;
+const ROUTE_REASONS: [RegExp, (t: T) => string, boolean][] = [
+  [/^tunnel (\S+) is not up$/, (t) => t("tunnel {name} is not up"), false],
+  [
+    /^interface (\S+) is not on the router$/,
+    (t) => t("interface {name} is not on the router"),
+    true,
+  ],
+  [/^interface (\S+) is down$/, (t) => t("interface {name} is down"), true],
+  [/^interface (\S+) has no gateway yet$/, (t) => t("interface {name} has no gateway yet"), true],
+  [
+    /^the route through (\S+) could not be set up \((.*)\)$/s,
+    (t) => t("the route through {name} could not be set up ({e})"),
+    false,
+  ],
+  [
+    /^the route through (\S+) could not be written$/,
+    (t) => t("the route through {name} could not be written"),
+    false,
+  ],
+  [
+    /^the route through (\S+) is not set up$/,
+    (t) => t("the route through {name} is not set up"),
+    false,
+  ],
+];
+
+const bareName = (target: string) => target.replace(/^iface:/, "");
+
+export function subscriptionError(
+  error: string,
+  t: (key: string) => string,
+  name: (target: string) => string = bareName,
+): string {
+  if (error.startsWith(ANSWERED)) {
+    return t("the server answered: {s}").replace("{s}", () => error.slice(ANSWERED.length));
+  }
+  if (error === "the route mark could not be set") return t("the route mark could not be set");
+  for (const [pattern, text, iface] of ROUTE_REASONS) {
+    const m = pattern.exec(error);
+    if (!m) continue;
+    const target = iface ? `iface:${m[1]}` : m[1];
+    return text(t).replace(/\{(name|e)\}/g, (_, slot: string) =>
+      slot === "name" ? name(target) : (m[2] ?? ""),
+    );
+  }
+  return error;
 }

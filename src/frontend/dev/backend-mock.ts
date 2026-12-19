@@ -1482,6 +1482,23 @@ const tunnelRefusal = (tunnels: any[]) => {
       if (src.kind === "subscription" && !/^https?:\/\//.test(String(src.url ?? ""))) {
         return { error: "url must be http or https", field: `sources[${i}].url`, tunnel: tn.id };
       }
+      const via = String(src.fetchVia ?? "");
+      if (src.kind === "subscription" && via !== "") {
+        const field = `sources[${i}].fetchVia`;
+        if (!/^([A-Za-z0-9_-]{1,15}|iface:[^\s/]{1,15})$/.test(via)) {
+          return { error: "a tunnel id, iface:<name> or empty", field, tunnel: tn.id };
+        }
+        if (via.startsWith("iface:") && tunnels.some((x: any) => x.device === via.slice(6))) {
+          return { error: "use the tunnel id, not its device", field, tunnel: tn.id };
+        }
+        if (!via.startsWith("iface:") && !tunnels.some((x: any) => x.id === via)) {
+          return {
+            error: `subscription ${src.name} of tunnel ${tn.id} fetches through tunnel ${via}`,
+            field,
+            tunnel: tn.id,
+          };
+        }
+      }
     }
   }
   return null;
@@ -1622,6 +1639,12 @@ const desyncView = (tn: any): any[] => {
   });
 };
 
+const routeDown = (src: any) => {
+  const via = String(src.fetchVia ?? "");
+  const target = via.startsWith("iface:") ? null : TUNNELS.find((x: any) => x.id === via);
+  return target && target.enable === false ? `tunnel ${via} is not up` : "";
+};
+
 const tunnelState = (tn: any) => {
   const router = tunnelRouter(tn);
   const status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
@@ -1673,7 +1696,7 @@ const tunnelState = (tn: any) => {
         error:
           src.name === "Reborn VPN"
             ? "the server answered: Please turn on HWID in your app, or find the new one"
-            : "",
+            : routeDown(src),
         usage:
           src.name === "Reborn VPN"
             ? null

@@ -519,6 +519,26 @@ TEST a_query_is_posted_as_rfc8484(void)
     PASS();
 }
 
+TEST a_proxy_in_the_environment_is_never_used(void)
+{
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    setenv("http_proxy", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("HTTPS_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("ALL_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    got_t g = {0};
+    firc_err_t err = ask(&e, 0, 2000, &g, NULL);
+    bool done = err == FIRC_OK && run_until(e.loop, called, &g, 5000);
+    unsetenv("http_proxy");
+    unsetenv("HTTPS_PROXY");
+    unsetenv("ALL_PROXY");
+    ASSERT(done);
+    ASSERT_EQ(1, g.calls);
+    ASSERT(g.ok);
+    env_down(&e);
+    PASS();
+}
+
 TEST a_non_200_is_a_failure(void)
 {
     env_t e;
@@ -1179,6 +1199,7 @@ TEST the_ops_seam_reaches_the_client(void)
 SUITE(doh)
 {
     RUN_TEST(a_query_is_posted_as_rfc8484);
+    RUN_TEST(a_proxy_in_the_environment_is_never_used);
     RUN_TEST(a_non_200_is_a_failure);
     RUN_TEST(a_wrong_content_type_is_a_failure);
     RUN_TEST(a_slow_server_times_out);

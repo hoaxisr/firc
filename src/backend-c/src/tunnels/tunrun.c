@@ -66,11 +66,22 @@ typedef struct {
 } orec_t;
 
 typedef struct {
-    char id[16];
+    char id[22];
     char device[16];
     bool dfb;
+    bool via;
     firc_tunnet_uplink_t u;
 } drain_t;
+
+typedef struct {
+    char target[22];
+    firc_tunnet_uplink_t r;
+    bool up;
+    char why[96];
+    bool iface_up;
+    char iface_why[96];
+    bool warned;
+} via_t;
 
 typedef struct {
     firc_tun_src_t *src;
@@ -150,7 +161,12 @@ struct firc_tunrun {
     bool *waiting;
     ext_t *ext;
     drain_t *drains;
-    size_t n_drains;
+    size_t n_drains, cap_drains;
+    via_t *via;
+    size_t n_via;
+    firc_tunrun_fetch_routes_fn routes_fn;
+    void *routes_ud;
+    bool routes_said;
     firc_tunsubs_t *subs;
     const char *path;
     size_t list_max;
@@ -861,6 +877,7 @@ static void inbound_event(firc_tunrun_t *t, const firc_tun_state_t *st, const fi
 }
 
 static char *(*g_indextoname)(unsigned index, char *name) = if_indextoname;
+static void *(*g_realloc)(void *p, size_t n) = realloc;
 static bool own_device(const firc_tunrun_t *t, const char *iface);
 
 static const char *route_token(firc_tunrun_t *t, const firc_tunnel_t *tun, char name[IF_NAMESIZE])
@@ -957,7 +974,7 @@ static void dfb_sync(firc_tunrun_t *t, bool ifaces)
         bool up = dfb_target_up(t, i, ifaces, &dev);
         bool same = up && t->dfb[i].routed && strcmp(t->dfb[i].dev, dev) == 0;
         if (ifaces || !same) {
-            firc_err_t err = firc_tunnet_dfb_route(t->r, up ? dev : NULL, &t->dfb[i]);
+            firc_err_t err = firc_tunnet_route_to(t->r, up ? dev : NULL, &t->dfb[i]);
             if (err != FIRC_OK && !x->dfb_warned) {
                 firc_log_from(FIRC_LOG_WARN, tun->device, "desync fallback route not rewritten: %s",
                               firc_err_str(err));
@@ -982,6 +999,89 @@ static void dfb_sync(firc_tunrun_t *t, bool ifaces)
     }
 }
 
+static bool has_gateway(firc_rtnl_t *r, int ifindex)
+{
+    bool found = false, gatewayless = false;
+    uint8_t gw[16];
+    uint8_t len = 0;
+    firc_err_t err = firc_rtnl_gateway_for_iface2(r, AF_INET, ifindex, &found, gw, &len, &gatewayless);
+    return err == FIRC_OK && (found || gatewayless);
+}
+
+static bool via_target_up(firc_tunrun_t *t, via_t *v, bool ifaces, const char **dev)
+{
+    *dev = NULL;
+    if (strncmp(v->target, "iface:", 6) != 0) {
+        ssize_t k = find(&t->cur, v->target);
+        if (k >= 0) {
+            *dev = t->cur.t[k].device;
+        }
+        snprintf(v->why, sizeof v->why, "tunnel %s is not up", v->target);
+        return k >= 0 && tunnel_up(t, v->target);
+    }
+    *dev = v->target + 6;
+    if (ifaces) {
+        firc_link_info_t li;
+        bool found = false;
+        bool read = firc_rtnl_link_by_name(t->r, *dev, &li, &found) == FIRC_OK;
+        v->iface_up = read && found && li.up;
+        if (read && !found) {
+            snprintf(v->iface_why, sizeof v->iface_why, "interface %s is not on the router", *dev);
+        } else {
+            snprintf(v->iface_why, sizeof v->iface_why, "interface %s is down", *dev);
+        }
+        if (v->iface_up && !li.point_to_point && !has_gateway(t->r, li.ifindex)) {
+            v->iface_up = false;
+            snprintf(v->iface_why, sizeof v->iface_why, "interface %s has no gateway yet", *dev);
+        }
+    }
+    snprintf(v->why, sizeof v->why, "%s", v->iface_why);
+    return v->iface_up;
+}
+
+static void via_sync(firc_tunrun_t *t, bool ifaces)
+{
+    if (t->stopping || t->stopped || t->pushing) {
+        return;
+    }
+    firc_tun_route_t *snap = calloc(t->n_via + 1, sizeof *snap);
+    for (size_t i = 0; i < t->n_via; i++) {
+        via_t *v = &t->via[i];
+        if (v->r.mark != 0) {
+            const char *dev = NULL;
+            bool verdict = via_target_up(t, v, ifaces, &dev);
+            bool same = verdict && v->r.routed && strcmp(v->r.dev, dev) == 0;
+            if (ifaces || !same) {
+                firc_err_t err = firc_tunnet_route_to(t->r, verdict ? dev : NULL, &v->r);
+                if (err != FIRC_OK && !v->warned) {
+                    FIRC_WARN("tunnels: fetch route through %s not rewritten: %s", v->target, firc_err_str(err));
+                }
+                v->warned = err != FIRC_OK;
+            }
+            v->up = verdict && v->r.routed;
+            if (v->up) {
+                v->why[0] = 0;
+            } else if (verdict) {
+                snprintf(v->why, sizeof v->why, "the route through %s could not be written", v->target);
+            }
+        }
+        if (snap != NULL) {
+            snprintf(snap[i].target, sizeof snap[i].target, "%s", v->target);
+            snap[i].mark = v->r.mark;
+            snap[i].up = v->up;
+            snprintf(snap[i].why, sizeof snap[i].why, "%s", v->why);
+        }
+    }
+    firc_tunsubs_set_routes(t->subs, snap, snap != NULL ? t->n_via : 0);
+    free(snap);
+}
+
+static void routes_sync(firc_tunrun_t *t, bool ifaces)
+{
+    dfb_sync(t, ifaces);
+    via_sync(t, ifaces);
+}
+
 static void settled(void *ud)
 {
     firc_tunrun_t *t = ud;
@@ -992,7 +1092,7 @@ static void settled(void *ud)
             send_epoch(t, tun);
         }
     }
-    dfb_sync(t, true);
+    routes_sync(t, true);
 }
 
 static void svc_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev);
@@ -1030,7 +1130,7 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
         }
     }
     if (ev == NULL || ready || ev->kind == FIRC_TEV_ACTIVE || ev->kind == FIRC_TEV_NO_NODE) {
-        dfb_sync(t, false);
+        routes_sync(t, false);
     }
     if (!ready) {
         return;
@@ -1049,7 +1149,7 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
 
 static void forget(firc_tunrun_t *t, const char *prefix, const char *id)
 {
-    char owner[24];
+    char owner[32];
     snprintf(owner, sizeof owner, "%s%s", prefix, id);
     firc_rtnl_forget_mark_field(t->r, owner);
 }
@@ -1066,7 +1166,7 @@ static void remove_uplink(firc_tunrun_t *t, const char *device, firc_tunnet_upli
 static ssize_t find_drain(const firc_tunrun_t *t, const char *id, bool dfb)
 {
     for (size_t i = 0; i < t->n_drains; i++) {
-        if (t->drains[i].dfb == dfb && strcmp(t->drains[i].id, id) == 0) {
+        if (!t->drains[i].via && t->drains[i].dfb == dfb && strcmp(t->drains[i].id, id) == 0) {
             return (ssize_t)i;
         }
     }
@@ -1089,11 +1189,39 @@ static bool held(const firc_tunrun_t *t, const char *id, uint32_t mark, bool dfb
     return dfb ? firc_tunsup_holds_dfb(t->sup, id, mark) : firc_tunsup_holds(t->sup, id, mark);
 }
 
+static void remove_via(const char *target, firc_rtnl_t *r, firc_tunnet_uplink_t *u)
+{
+    firc_err_t err = firc_tunnet_uplink_remove(r, u);
+    if (err != FIRC_OK) {
+        FIRC_WARN("tunnels: fetch route through %s not fully removed: %s", target, firc_err_str(err));
+    }
+    memset(u, 0, sizeof *u);
+}
+
 static void release(firc_tunrun_t *t, size_t i)
 {
-    remove_uplink(t, t->drains[i].device, &t->drains[i].u);
-    forget(t, owner_prefix(t->drains[i].dfb), t->drains[i].id);
+    if (t->drains[i].via) {
+        remove_via(t->drains[i].id, t->r, &t->drains[i].u);
+    } else {
+        remove_uplink(t, t->drains[i].device, &t->drains[i].u);
+        forget(t, owner_prefix(t->drains[i].dfb), t->drains[i].id);
+    }
     drop_drain(t, i);
+}
+
+static bool reserve_drains(firc_tunrun_t *t, size_t extra)
+{
+    size_t want = t->n_drains + extra;
+    if (want <= t->cap_drains) {
+        return true;
+    }
+    drain_t *grown = g_realloc(t->drains, want * sizeof *grown);
+    if (grown == NULL) {
+        return false;
+    }
+    t->drains = grown;
+    t->cap_drains = want;
+    return true;
 }
 
 static void drain(firc_tunrun_t *t, const firc_tunnel_t *tun, firc_tunnet_uplink_t *u, bool dfb)
@@ -1103,19 +1231,142 @@ static void drain(firc_tunrun_t *t, const firc_tunnel_t *tun, firc_tunnet_uplink
         forget(t, owner_prefix(dfb), tun->id);
         return;
     }
-    drain_t *grown = realloc(t->drains, (t->n_drains + 1) * sizeof *grown);
-    if (grown == NULL) {
+    if (!reserve_drains(t, 1)) {
         firc_log_from(FIRC_LOG_WARN, tun->device, "out of memory, its uplink rule stays until the next start");
         memset(u, 0, sizeof *u);
         return;
     }
-    t->drains = grown;
     drain_t *d = &t->drains[t->n_drains++];
+    memset(d, 0, sizeof *d);
     snprintf(d->id, sizeof d->id, "%s", tun->id);
     snprintf(d->device, sizeof d->device, "%s", tun->device);
     d->dfb = dfb;
     d->u = *u;
     memset(u, 0, sizeof *u);
+}
+
+static void retire(firc_tunrun_t *t, via_t *v)
+{
+    if (v->r.mark == 0) {
+        return;
+    }
+    firc_err_t err = firc_tunnet_route_to(t->r, NULL, &v->r);
+    if (err != FIRC_OK) {
+        FIRC_WARN("tunnels: fetch route through %s not rewritten: %s", v->target, firc_err_str(err));
+    }
+    if (!firc_tunsubs_route_busy(t->subs, v->r.mark)) {
+        remove_via(v->target, t->r, &v->r);
+        return;
+    }
+    drain_t *d = &t->drains[t->n_drains++];
+    memset(d, 0, sizeof *d);
+    snprintf(d->id, sizeof d->id, "%s", v->target);
+    d->via = true;
+    d->u = v->r;
+}
+
+static bool fetch_routes(const firc_tunrun_t *t)
+{
+    for (size_t i = 0; i < t->n_via; i++) {
+        if (t->via[i].r.mark != 0) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < t->n_drains; i++) {
+        if (t->drains[i].via) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void say_fetch_routes(firc_tunrun_t *t)
+{
+    bool now = fetch_routes(t);
+    if (now == t->routes_said) {
+        return;
+    }
+    t->routes_said = now;
+    if (t->routes_fn != NULL) {
+        t->routes_fn(now, t->routes_ud);
+    }
+}
+
+static void via_done(void *ud)
+{
+    firc_tunrun_t *t = ud;
+    for (size_t i = t->n_drains; i-- > 0;) {
+        if (t->drains[i].via && !firc_tunsubs_route_busy(t->subs, t->drains[i].u.mark)) {
+            release(t, i);
+        }
+    }
+    say_fetch_routes(t);
+}
+
+static ssize_t via_at(const via_t *v, size_t n, const char *target)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(v[i].target, target) == 0) {
+            return (ssize_t)i;
+        }
+    }
+    return -1;
+}
+
+static void via_apply(firc_tunrun_t *t)
+{
+    size_t cap = 0;
+    for (size_t i = 0; i < t->cur.n; i++) {
+        cap += t->cur.t[i].n_src;
+    }
+    via_t *nv = calloc(cap + 1, sizeof *nv);
+    if (nv == NULL || !reserve_drains(t, t->n_via)) {
+        free(nv);
+        FIRC_WARN("tunnels: out of memory, the fetch routes are not updated");
+        return;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        for (size_t j = 0; tun->enable && t->ok[i] && j < tun->n_src; j++) {
+            const firc_tun_src_t *src = &tun->src[j];
+            const char *via = src->sub.fetch_via;
+            if (src->kind != FIRC_TUN_SRC_SUB || src->sub.url == NULL || via[0] == 0 || via_at(nv, k, via) >= 0) {
+                continue;
+            }
+            ssize_t o = via_at(t->via, t->n_via, via);
+            if (o >= 0 && t->via[o].r.mark != 0) {
+                nv[k] = t->via[o];
+                t->via[o].target[0] = 0;
+                k++;
+                continue;
+            }
+            snprintf(nv[k].target, sizeof nv[k].target, "%s", via);
+            firc_err_t err = firc_tunnet_via_apply(t->r, t->start, &nv[k].r);
+            if (err != FIRC_OK) {
+                if (nv[k].r.mark != 0) {
+                    remove_via(via, t->r, &nv[k].r);
+                }
+                memset(&nv[k].r, 0, sizeof nv[k].r);
+                snprintf(nv[k].why, sizeof nv[k].why, "the route through %s could not be set up (%s)", via,
+                         firc_err_str(err));
+                FIRC_ERROR("tunnels: fetch route through %s not set up (%s)", via, firc_err_str(err));
+            }
+            k++;
+        }
+    }
+    via_t *old = t->via;
+    size_t n_old = t->n_via;
+    t->via = nv;
+    t->n_via = k;
+    via_sync(t, true);
+    for (size_t j = 0; j < n_old; j++) {
+        if (old[j].target[0] != 0) {
+            retire(t, &old[j]);
+        }
+    }
+    free(old);
+    say_fetch_routes(t);
 }
 
 static int opkg_n(const char *device)
@@ -1858,7 +2109,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     for (size_t i = 0; i < n; i++) {
         refresh_inbounds(t, i);
     }
-    dfb_sync(t, true);
+    routes_sync(t, true);
     return rc;
 }
 
@@ -2174,6 +2425,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     sync_tunnels(t);
     free_unheld_fields(t);
     record_wants(t, planned, named, edited);
+    via_apply(t);
     firc_err_t rc = push(t, true);
     firc_tunsubs_sweep(t->subs, &t->cur);
     for (size_t i = 0; i < t->cur.n; i++) {
@@ -2224,7 +2476,7 @@ void firc_tunrun_link(firc_tunrun_t *t, const char *device, bool up)
     if (t == NULL || t->stopped) {
         return;
     }
-    dfb_sync(t, true);
+    routes_sync(t, true);
     if (!t->has_router) {
         return;
     }
@@ -2308,7 +2560,12 @@ bool firc_tunrun_router_of(const firc_tunrun_t *t, const char *id, firc_opkgtun_
 
 void firc_tunrun_set_subs(firc_tunrun_t *t, firc_tunsubs_t *subs)
 {
+    firc_tunsubs_on_done(t->subs, NULL, NULL);
     t->subs = subs;
+    firc_tunsubs_on_done(subs, via_done, t);
+    if (subs != NULL) {
+        via_sync(t, false);
+    }
 }
 
 void firc_tunrun_set_path(firc_tunrun_t *t, const char *path)
@@ -2598,7 +2855,7 @@ void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname)
             refresh(t, i);
         }
     }
-    dfb_sync(t, true);
+    routes_sync(t, true);
 }
 
 static bool own_device(const firc_tunrun_t *t, const char *iface)
@@ -2644,7 +2901,11 @@ void firc_tunrun_stop(firc_tunrun_t *t, int grace_ms)
         remove_uplink(t, t->cur.t[i].device, &t->up[i]);
         remove_uplink(t, t->cur.t[i].device, &t->dfb[i]);
     }
+    for (size_t i = 0; i < t->n_via; i++) {
+        remove_via(t->via[i].target, t->r, &t->via[i].r);
+    }
     t->stopped = true;
+    say_fetch_routes(t);
 }
 
 void firc_tunrun_free(firc_tunrun_t *t)
@@ -2662,6 +2923,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free(t->ok);
     free(t->waiting);
     free(t->drains);
+    free(t->via);
     free_lan(t);
     for (size_t i = 0; i < t->n_svc; i++) {
         svc_t *e = &t->svc[i];
@@ -2676,6 +2938,16 @@ void firc_tunrun_free(firc_tunrun_t *t)
 void firc_tunrun_set_list_max_for_test(firc_tunrun_t *t, size_t bytes)
 {
     t->list_max = bytes;
+}
+
+void firc_tunrun_set_fetch_routes(firc_tunrun_t *t, firc_tunrun_fetch_routes_fn fn, void *ud)
+{
+    t->routes_fn = fn;
+    t->routes_ud = ud;
+    t->routes_said = fetch_routes(t);
+    if (fn != NULL) {
+        fn(t->routes_said, ud);
+    }
 }
 
 void firc_tunrun_set_ktcp(firc_tunrun_t *t, const firc_tunrun_ktcp_t *k)
@@ -2806,6 +3078,11 @@ void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, u
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name))
 {
     g_indextoname = fn != NULL ? fn : if_indextoname;
+}
+
+void firc_tunrun_set_realloc_for_test(void *(*fn)(void *p, size_t n))
+{
+    g_realloc = fn != NULL ? fn : realloc;
 }
 
 static svc_t *svc_find(const firc_tunrun_t *t, const char *device)

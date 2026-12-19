@@ -2387,6 +2387,99 @@ TEST a_subscription_with_own_headers_reads_its_state_and_cache_under_its_signatu
 }
 
 
+#define VIA_TUN                                                                                     \
+    "tunnels:\n  - id: v\n    device: tunvless2\n    sources:\n"                                    \
+    "      - id: 0000000b\n        subscription: { name: P, url: \"" SUB_URL "\", interval: 1h, "    \
+    "fetchVia: b }\n"                                                                               \
+    "  - id: b\n    device: tunvless1\n    enable: false\n"
+
+TEST a_subscriptions_fetch_via_goes_through_get_and_put(void)
+{
+    ASSERT(hx_start(VIA_TUN, 0) != NULL);
+    cJSON *first = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &first));
+    ASSERT(same_json(cJSON_GetArrayItem(at(tunnel_named(first, "v"), "sources"), 0),
+                     "{\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
+                     "\"interval\":3600,\"fetchVia\":\"b\"}"));
+    char *body = cJSON_PrintUnformatted(first);
+    cJSON *put = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &put));
+    free(body);
+    ASSERT(same_json(at(put, "restarted"), "[]"));
+    cJSON_Delete(put);
+    cJSON *second = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &second));
+    ASSERT(cJSON_Compare(first, second, true));
+    cJSON_Delete(first);
+    cJSON_Delete(second);
+    PASS();
+}
+
+TEST a_put_fetch_via_reaches_the_file(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"sources\":[{"
+                            "\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
+                            "\"fetchVia\":\"iface:eth9\"}]}]}",
+                            &ans));
+    cJSON_Delete(ans);
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&t, g_hx->path, &e));
+    ASSERT_EQ(1, (int)t.n);
+    ASSERT_STR_EQ("iface:eth9", t.t[0].src[0].sub.fetch_via);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
+TEST a_fetch_via_of_the_wrong_type_is_refused_with_its_field(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"a\",\"device\":\"tunvless0\",\"sources\":[{\"kind\":\"subscription\","
+                                   "\"name\":\"P\",\"url\":\"http://x.example.invalid/\",\"fetchVia\":5}]}",
+                                   &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a string\",\"field\":\"sources[0].fetchVia\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
+    PASS();
+}
+
+TEST a_put_dropping_a_fetch_target_is_refused_naming_the_source(void)
+{
+    ASSERT(hx_start(VIA_TUN, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"tunvless2\",\"sources\":[{\"id\":\"0000000b\","
+                                   "\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
+                                   "\"fetchVia\":\"b\"}]}",
+                                   &ans));
+    ASSERT(same_json(ans, "{\"error\":\"subscription P of tunnel v fetches through tunnel b\","
+                          "\"field\":\"sources[0].fetchVia\",\"tunnel\":\"v\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST the_state_names_why_a_fetch_route_is_down(void)
+{
+    ASSERT(hx_start(VIA_TUN, 0) != NULL);
+    bool seen = false;
+    for (int i = 0; i < 100 && !seen; i++) {
+        cJSON *ans = NULL;
+        ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+        const cJSON *err = at(cJSON_GetArrayItem(at(tunnel_named(ans, "v"), "subscriptions"), 0), "error");
+        seen = cJSON_IsString(err) && strcmp(err->valuestring, "tunnel b is not up") == 0;
+        cJSON_Delete(ans);
+        if (!seen) {
+            sleep_ms(30);
+        }
+    }
+    ASSERT(seen);
+    PASS();
+}
+
+
 #define IB_PORT 18160
 
 static int hold_port(unsigned port)
@@ -3057,6 +3150,11 @@ SUITE(tunnels_api)
     RUN_TEST(a_subscriptions_headers_go_through_get_and_put);
     RUN_TEST(a_bad_header_is_refused_with_its_field);
     RUN_TEST(a_subscription_with_own_headers_reads_its_state_and_cache_under_its_signature);
+    RUN_TEST(a_subscriptions_fetch_via_goes_through_get_and_put);
+    RUN_TEST(a_put_fetch_via_reaches_the_file);
+    RUN_TEST(a_fetch_via_of_the_wrong_type_is_refused_with_its_field);
+    RUN_TEST(a_put_dropping_a_fetch_target_is_refused_naming_the_source);
+    RUN_TEST(the_state_names_why_a_fetch_route_is_down);
     RUN_TEST(put_inbound_round_trips);
     RUN_TEST(put_inbound_not_in_link_refused);
     RUN_TEST(put_inbound_on_wan_refused);

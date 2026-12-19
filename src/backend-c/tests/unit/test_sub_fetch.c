@@ -644,6 +644,27 @@ TEST every_fetch_names_firc_and_its_version(void) {
 }
 
 /* Catches: the caller's User-Agent or X-HWID line not sent, curl's agent sent instead of the caller's, "User-Agent:" not removing it, or a rule list sent anything but the agent. */
+TEST a_proxy_in_the_environment_is_never_used(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    setenv("http_proxy", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("HTTPS_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    setenv("ALL_PROXY", "socks9://user:pr0xy-pass@192.0.2.1:1", 1);
+    char *body = NULL;
+    size_t len = 0;
+    char why[256] = "";
+    firc_err_t err = firc_sub_fetch_list_mark_hdr(url_for("/list"), 0, NULL, &body, &len, NULL, NULL, NULL, NULL, NULL,
+                                                  why, sizeof why);
+    unsetenv("http_proxy");
+    unsetenv("HTTPS_PROXY");
+    unsetenv("ALL_PROXY");
+    ASSERTm(why, err == FIRC_OK);
+    ASSERT_STR_EQ("example.com\nexample.org", body);
+    free(body);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_marked_fetch_sends_the_callers_lines(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -1414,6 +1435,7 @@ int main(int argc, char **argv) {
     RUN_TEST(malformed_url_is_inval);
     RUN_TEST(connection_refused_is_io_error);
     RUN_TEST(every_fetch_names_firc_and_its_version);
+    RUN_TEST(a_proxy_in_the_environment_is_never_used);
     RUN_TEST(a_marked_fetch_sends_the_callers_lines);
     RUN_TEST(a_same_origin_redirect_keeps_every_line);
     RUN_TEST(a_cross_origin_redirect_drops_only_credentials);

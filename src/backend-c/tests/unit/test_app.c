@@ -9894,6 +9894,69 @@ TEST the_local_mark_keep_stays_while_a_group_is_staged(void) {
     PASS();
 }
 
+TEST the_local_mark_keep_stays_while_a_fetch_route_wants_it(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_keep_is(&l, l.fake, true));
+    ASSERT(local_keep_is(&l, l.fake6, true));
+    firc_app_set_local_wanted(l.app, false);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_keep_is(&l, l.fake, false));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    mss_down(&l);
+    PASS();
+}
+
+static uint64_t nf_change(locked_app_t *l) {
+    firc_app_nf_enter(l->app);
+    uint64_t c = firc_app_nf_change_for_test(l->app);
+    firc_app_nf_leave(l->app);
+    return c;
+}
+
+TEST only_a_changed_local_want_asks_for_a_pass(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    uint64_t start = nf_change(&l);
+    firc_app_set_local_wanted(l.app, false);
+    uint64_t unchanged = nf_change(&l);
+    firc_app_set_local_wanted(l.app, true);
+    uint64_t raised = nf_change(&l);
+    firc_app_set_local_wanted(l.app, true);
+    uint64_t kept = nf_change(&l);
+    firc_app_set_local_wanted(l.app, false);
+    uint64_t dropped = nf_change(&l);
+    mss_down(&l);
+    ASSERT_EQ_FMT(start, unchanged, "%" PRIu64);
+    ASSERT_EQ_FMT(start + 1, raised, "%" PRIu64);
+    ASSERT_EQ_FMT(raised, kept, "%" PRIu64);
+    ASSERT_EQ_FMT(raised + 1, dropped, "%" PRIu64);
+    PASS();
+}
+
+TEST a_refused_local_mark_keep_for_a_fetch_route_costs_only_itself(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_app_set_local_wanted(l.app, true);
+    uint64_t mark = journal_mark();
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_keep_is(&l, l.fake, true));
+    ASSERT(local_keep_is(&l, l.fake6, false));
+    ASSERT_EQ_FMT((size_t)1,
+                  journal_count_at(mark, FIRC_LOG_ERROR,
+                                   "the kernel refused the local connection mark; the router's own resets leave by main"),
+                  "%zu");
+    mss_down(&l);
+    PASS();
+}
+
 static const char *const k_clamp_opkgtun2[] = {"-o", "opkgtun2", "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST",
                                                "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"};
 
@@ -13617,6 +13680,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_refused_clamp_and_redir_in_one_pass_drop_both);
     RUN_TEST(a_foreign_opkgtun_gets_no_clamp);
     RUN_TEST(the_local_mark_keep_stays_while_a_group_is_staged);
+    RUN_TEST(the_local_mark_keep_stays_while_a_fetch_route_wants_it);
+    RUN_TEST(only_a_changed_local_want_asks_for_a_pass);
+    RUN_TEST(a_refused_local_mark_keep_for_a_fetch_route_costs_only_itself);
     RUN_TEST(the_clamp_names_the_configured_device);
     RUN_TEST(a_name_change_restages_the_clamp);
     RUN_TEST(a_refused_v6_clamp_keeps_the_v4_clamp_and_redir);

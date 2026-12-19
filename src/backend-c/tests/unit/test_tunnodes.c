@@ -450,7 +450,7 @@ TEST the_body_of_other_headers_is_not_used(void)
 {
     const firc_tunnel_t *t = tunnel(SUB_H, "");
     ASSERT(t != NULL);
-    uint64_t sig = firc_tun_sub_headers_sig(&t->src[0].sub);
+    uint64_t sig = firc_tun_sub_sig(&t->src[0].sub);
     firc_tun_body_t plain = {"https://a.example", 0, B64_ABC, sizeof B64_ABC - 1, 0};
     ASSERT_EQ(FIRC_OK, build(t, 0, &plain, 1));
     ASSERT_EQ(0u, g_nodes.n);

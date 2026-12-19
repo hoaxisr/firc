@@ -892,4 +892,21 @@ describe("TunnelsStore subscription headers", () => {
     assert.strictEqual(store.dirty, false);
     assert.strictEqual("headers" in normalizeSource({ ...sub, headers: {} } as any), false);
   });
+
+  it("keeps_a_fetch_via_and_drops_an_empty_one", async () => {
+    const sub = {
+      id: "0000000b",
+      kind: "subscription",
+      name: "P",
+      url: "https://p.example/x",
+      interval: 21600,
+      fetchVia: "iface:eth3",
+    };
+    stub({ "/tunnels": { tunnels: [tunnel("a", { sources: [sub] })] } });
+    const store = new TunnelsStore();
+    await store.load();
+    assert.strictEqual(store.data[0].sources[0].fetchVia, "iface:eth3");
+    assert.strictEqual(store.dirty, false);
+    assert.strictEqual("fetchVia" in normalizeSource({ ...sub, fetchVia: "" } as any), false);
+  });
 });

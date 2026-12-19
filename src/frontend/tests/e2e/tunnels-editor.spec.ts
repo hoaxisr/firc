@@ -1141,3 +1141,93 @@ test.describe("Tunnel editor", () => {
     expect(icon.width).toBeGreaterThanOrEqual(14);
   });
 });
+
+test.describe("The route a subscription is fetched through", () => {
+  const item = (page: import("@playwright/test").Page, value: string) =>
+    page.locator(`[data-select-item][data-value="${value}"]`);
+  const subState = (error: string) => ({
+    name: "Provider",
+    nodes: 2,
+    lastOk: 1790000000,
+    lastTry: 1790000000,
+    error,
+    fetching: false,
+    usage: null,
+  });
+
+  async function open(page: import("@playwright/test").Page, source: Record<string, unknown>) {
+    const daemon = await stubDaemon(page, {
+      tunnels: [
+        tunnel("a", "tunvless0", { sources: [source, LINK] }),
+        tunnel("b", "tunvless1", { enable: false, description: "Estonia" }),
+      ],
+      states: [state("a", "tunvless0"), state("b", "tunvless1", { status: "off" })],
+      interfaces: ["wg0", "ppp0", "tunvless0"],
+      roles: { ppp0: "wan" },
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    return { daemon, tunnels };
+  }
+
+  test("the source dialog picks a route, the row names it, and the save carries fetchVia", async ({
+    page,
+  }) => {
+    const { daemon, tunnels } = await open(page, SUB);
+    await expect(tunnels.sourceRow("a", "Provider").locator("[data-fetch-via]")).toHaveCount(0);
+    await tunnels.sourceRow("a", "Provider").getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Fetch through" }).click();
+    await expect(item(page, "")).toContainText("Tunnel uplink");
+    await expect(item(page, "a")).toContainText("this tunnel");
+    await expect(item(page, "b")).toContainText("Estonia");
+    await expect(item(page, "iface:ppp0")).toBeVisible();
+    await expect(item(page, "iface:wg0")).toBeVisible();
+    await expect(item(page, "iface:tunvless0")).toHaveCount(0);
+    await item(page, "b").click();
+    await dialog.getByRole("button", { name: "Apply" }).click();
+    await expect(tunnels.sourceRow("a", "Provider").locator("[data-fetch-via]")).toHaveText(
+      "via tunvless1",
+    );
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    expect(daemon.puts[0].tunnels[0].sources[0].fetchVia).toBe("b");
+
+    await tunnels.sourceRow("a", "Provider").getByRole("button", { name: "Edit" }).click();
+    await dialog.getByRole("button", { name: "Fetch through" }).click();
+    await item(page, "").click();
+    await dialog.getByRole("button", { name: "Apply" }).click();
+    await expect(tunnels.sourceRow("a", "Provider").locator("[data-fetch-via]")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    expect("fetchVia" in daemon.puts[1].tunnels[0].sources[0]).toBe(false);
+  });
+
+  test("a route reason names the target as the page does", async ({ page }) => {
+    const { daemon, tunnels } = await open(page, { ...SUB, fetchVia: "b" });
+    daemon.states = [
+      state("a", "tunvless0", { subscriptions: [subState("tunnel b is not up")] }),
+      state("b", "tunvless1", { status: "off" }),
+    ];
+    await expect(tunnels.sourceRow("a", "Provider")).toContainText(
+      "error: tunnel tunvless1 is not up",
+    );
+  });
+
+  test("a saved route that is gone stays chosen and marked", async ({ page }) => {
+    const { daemon, tunnels } = await open(page, { ...SUB, fetchVia: "iface:eth9" });
+    await expect(tunnels.sourceRow("a", "Provider").locator("[data-fetch-via]")).toHaveText(
+      "via eth9",
+    );
+    await tunnels.sourceRow("a", "Provider").getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("button", { name: "Fetch through" })).toContainText("eth9");
+    await dialog.getByRole("button", { name: "Fetch through" }).click();
+    await expect(item(page, "iface:eth9")).toContainText("not on the router");
+    await page.keyboard.press("Escape");
+    await dialog.getByRole("button", { name: "Apply" }).click();
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    expect(daemon.puts).toHaveLength(0);
+  });
+});

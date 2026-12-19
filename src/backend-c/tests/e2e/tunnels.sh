@@ -33,8 +33,8 @@ check() {
 }
 cleanup() {
     [ -n "${FP:-}" ] && kill "$FP" 2>/dev/null && wait "$FP" 2>/dev/null
-    for p in ${SRV_A:-} ${SRV_B:-} ${WEB:-} ${STUB:-} ${SQ:-} ${LOC:-} ${KS:-}; do kill "$p" 2>/dev/null; done
-    for ns in $N ${X:-}; do
+    for p in ${SRV_A:-} ${SRV_B:-} ${WEB:-} ${VWEB:-} ${VTFN:-} ${STUB:-} ${SQ:-} ${LOC:-} ${KS:-}; do kill "$p" 2>/dev/null; done
+    for ns in $N ${X:-} ${Y:-}; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null
         ip netns del "$ns" 2>/dev/null
     done
@@ -418,6 +418,82 @@ kill -TERM "$FP"
 wait "$FP"
 FP=
 check "no tunvless process is left after the subscription case" "" "$(ours)"
+
+Y=tfv
+VGW=10.81.0.1 VME=10.81.0.2 VS=10.82.0.1
+ip netns add $Y
+ip link add w0 type veth peer name w1 netns $Y
+ip addr add $VME/24 dev w0
+ip link set w0 up
+ip route add default via $VGW dev w0 metric 500
+NX ip addr add $VS/32 dev lo
+NX python3 "$W/sub.py" $VS "$W/www" > "$W/vtfn.log" 2>&1 &
+VTFN=$!
+ip netns exec $Y ip link set lo up
+ip netns exec $Y ip addr add $VGW/24 dev w1
+ip netns exec $Y ip link set w1 up
+ip netns exec $Y ip addr add $VS/32 dev lo
+ip netns exec $Y ip route add default via $VME dev w1
+ip netns exec $Y python3 "$W/sub.py" $VS "$W/www" > "$W/via.log" 2>&1 &
+VWEB=$!
+i=0
+while [ $i -lt 25 ] && ! { grep -q "Serving HTTP" "$W/via.log" && grep -q "Serving HTTP" "$W/vtfn.log"; } 2>/dev/null; do
+    sleep 0.2; i=$((i + 1))
+done
+check "the uplink side reaches its own copy of the provider" 1 \
+    "$(curl -s -o /dev/null -w '%{http_code}' "http://$VS:8088/sub?token=probe" | grep -c 200)"
+check "that probe landed on the uplink side only" "1 0" \
+    "$(grep -c 'GET /sub?token=probe' "$W/vtfn.log") $(grep -c 'GET /sub' "$W/via.log")"
+asked() { grep -c "GET /sub?token=v1a" "$1"; }
+asker() { grep "GET /sub?token=v1a" "$W/via.log" | awk '{ print $1 }' | sort -u | tr '\n' ' '; }
+vnodes() {
+    curl -s --unix-socket "$SOCK" http://firc/api/v1/tunnels/state 2>/dev/null | python3 -c '
+import json, sys
+t = [t for t in json.load(sys.stdin)["tunnels"] if t["device"] == "tunvless4"]
+print(len(t[0]["nodes"]) if t else "none")' 2>/dev/null
+}
+cat > /etc/firc/tunnels.yaml <<EOF
+tunnels:
+  - id: t4
+    device: tunvless4
+    enable: true
+    uplink: iface:v0
+    sources:
+      - subscription: { name: P, url: "http://$VS:8088/sub?token=v1a", interval: 10m, fetchVia: "iface:w0" }
+    active: 1
+    interval: 5s
+    advanced: { timeout: 3s }
+EOF
+FIRC_TUNVLESS_BIN="$TV/out/tunvless" "$BE/build/host/fircd" --config /etc/firc/firc.conf >> "$W/fircd.log" 2>&1 &
+FP=$!
+wait_ev '"source":"tunvless4","message":"active B' 20
+check "a subscription fetched through its fetchVia interface reaches its first node" 0 "$?"
+check "the provider behind the fetchVia interface was asked once, the uplink's never" "1 0" \
+    "$(asked "$W/via.log") $(asked "$W/vtfn.log")"
+check "the fetch came from the fetchVia interface's address" "$VME " "$(asker)"
+check "the uplink and the fetch route each have a rule at 48" 2 "$(rule48 | wc -l)"
+VPID=$(tpid tunvless4)
+ip link set w0 down
+via_error() { curl -s --unix-socket "$SOCK" "http://firc/api/v1/tunnels/state" | grep -o '"error":"interface w0 is down"' | head -n 1; }
+i=0
+while [ $i -lt 50 ] && [ -z "$(via_error)" ]; do
+    curl -s --unix-socket "$SOCK" -X POST "http://firc/api/v1/tunnels/t4/refresh" >/dev/null 2>&1
+    sleep 0.2; i=$((i + 1))
+done
+check "a fetch through a downed interface says so" '"error":"interface w0 is down"' "$(via_error)"
+check "no request left by another way while the interface was down" "1 0" \
+    "$(asked "$W/via.log") $(asked "$W/vtfn.log")"
+check "the only fetch still came from the fetchVia interface's address" "$VME " "$(asker)"
+check "the tunnel keeps running on its cached nodes" "$VPID 2" "$(tpid tunvless4) $(vnodes)"
+kill -TERM "$FP"
+wait "$FP"
+FP=
+check "no tunvless process is left after the fetchVia case" "" "$(ours)"
+check "the fetch route is gone with the daemon" 0 "$(rule48 | wc -l)"
+kill "$VWEB" "$VTFN"; wait "$VWEB" "$VTFN" 2>/dev/null; VWEB= VTFN=
+NX ip addr del $VS/32 dev lo
+ip netns del $Y
+Y=
 
 X=tfl
 LAN=10.80.0.1 CL=10.80.0.2 C=10.79.0.3 REAL=10.85.0.9 REAL6=2001:db8:85::9 STUBP=5354 DNSP=13597

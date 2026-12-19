@@ -556,18 +556,18 @@ TEST dfb_route_moves_the_default_and_null_removes_it(void) {
     fake_rtnl_add_addr(f.kernel, AF_INET6, 2, RT_SCOPE_UNIVERSE, 0);
     firc_tunnet_uplink_t u;
     ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &u));
-    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "lo", &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_route_to(f.rtnl, "lo", &u));
     ASSERT(u.routed);
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 1, AF_INET), "%zu");
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 1, AF_INET6), "%zu");
-    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "dfb2", &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_route_to(f.rtnl, "dfb2", &u));
     ASSERT(u.routed);
     ASSERT_STR_EQ("dfb2", u.dev);
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET), "%zu");
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, u.table, 10, 0, AF_INET6), "%zu");
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 2, AF_INET), "%zu");
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNICAST, u.table, 10, 2, AF_INET6), "%zu");
-    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, NULL, &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_route_to(f.rtnl, NULL, &u));
     ASSERT_FALSE(u.routed);
     ASSERT_EQ_FMT('\0', u.dev[0], "%d");
     ASSERT_FALSE(u.route6.present);
@@ -611,7 +611,7 @@ TEST remove_deletes_exactly_what_dfb_apply_wrote(void) {
     fake_rtnl_add_addr(f.kernel, AF_INET6, 1, RT_SCOPE_UNIVERSE, 0);
     firc_tunnet_uplink_t u;
     ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_apply(f.rtnl, START, "a", &u));
-    ASSERT_EQ(FIRC_OK, firc_tunnet_dfb_route(f.rtnl, "lo", &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_route_to(f.rtnl, "lo", &u));
     size_t applied = fake_rtnl_messages(f.kernel, NULL, 0);
     ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_remove(f.rtnl, &u));
 
@@ -633,6 +633,149 @@ TEST remove_deletes_exactly_what_dfb_apply_wrote(void) {
     }
     ASSERT_EQ_FMT((size_t)6, adds, "%zu");
     ASSERT_EQ_FMT(adds, dels, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST via_apply_writes_both_rules_and_rejects_and_no_default(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 1, RT_SCOPE_UNIVERSE, 0);
+    firc_tunnet_uplink_t u;
+    memset(&u, 0xab, sizeof(u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &u));
+    ASSERT_EQ_FMT(0x10000u, u.mark, "%#x");
+    ASSERT(u.table >= START);
+    ASSERT_FALSE(u.routed);
+    ASSERT_EQ_FMT('\0', u.dev[0], "%d");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWRULE, 0, u.table, 48, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWRULE, 0, u.table, 48, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_BLACKHOLE, u.table, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_NEWROUTE, RTN_UNREACHABLE, u.table, 20, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)0, fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_UNICAST), "%zu");
+    ASSERT_EQ_FMT((size_t)4, fake_rtnl_messages(f.kernel, NULL, 0), "%zu");
+    down(&f);
+    PASS();
+}
+
+typedef struct {
+    size_t calls;
+    size_t n;
+} fields_seen_t;
+
+static void count_fields(void *ud, const firc_rtnl_field_t *v, size_t n) {
+    (void)v;
+    fields_seen_t *s = ud;
+    s->calls++;
+    s->n = n;
+}
+
+TEST via_apply_leaves_the_field_map_unchanged(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    fields_seen_t told = {0};
+    firc_rtnl_watch_mark_fields(f.rtnl, count_fields, &told);
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &u));
+    ASSERT(u.mark != 0);
+    ASSERT_EQ_FMT((size_t)0, told.calls, "%zu");
+    fields_seen_t now = {0};
+    firc_rtnl_fields_now(f.rtnl, count_fields, &now);
+    ASSERT_EQ_FMT((size_t)1, now.calls, "%zu");
+    ASSERT_EQ_FMT((size_t)0, now.n, "%zu");
+    firc_rtnl_watch_mark_fields(f.rtnl, NULL, NULL);
+    down(&f);
+    PASS();
+}
+
+TEST route_to_an_ethernet_target_goes_via_its_gateway(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    const uint8_t gw[4] = {10, 0, 0, 1};
+    fake_rtnl_set_gateway(f.kernel, 1, gw, 4);
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &u));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_route_to(f.rtnl, "lo", &u));
+    ASSERT(u.routed);
+    ASSERT_STR_EQ("lo", u.dev);
+    fake_rtnl_msg_t m[64];
+    size_t n = fake_rtnl_messages(f.kernel, m, 64), defaults = 0;
+    ASSERT(n <= 64);
+    for (size_t i = 0; i < n; i++) {
+        if (m[i].type != RTM_NEWROUTE || m[i].rtm_type != RTN_UNICAST || m[i].family != AF_INET) { continue; }
+        defaults++;
+        ASSERT_EQ_FMT(u.table, m[i].table, "%u");
+        ASSERT_EQ_FMT(10u, m[i].priority, "%u");
+        ASSERT_EQ_FMT(1u, m[i].oif, "%u");
+        ASSERT_EQ_FMT(4, (int)m[i].gw_len, "%d");
+        ASSERT_MEM_EQ(gw, m[i].gw, 4);
+    }
+    ASSERT_EQ_FMT((size_t)1, defaults, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST the_start_sweep_removes_a_left_via_rule_and_its_table(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    const uint8_t any4[4] = {0};
+    const uint8_t any6[16] = {0};
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x70000, FIRC_MARK_GROUP_MASK, 4210, FIRC_RULE_PRIORITY_TUNNEL);
+    fake_rtnl_add_rule(f.kernel, AF_INET6, 0x70000, FIRC_MARK_GROUP_MASK, 4210, FIRC_RULE_PRIORITY_TUNNEL);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4210, RTN_BLACKHOLE, FIRC_RTPROT, any4, 0, 20);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4210, RTN_UNICAST, FIRC_RTPROT, any4, 0, 10);
+    fake_rtnl_add_route(f.kernel, AF_INET6, 4210, RTN_UNREACHABLE, FIRC_RTPROT, any6, 0, 20);
+    fake_rtnl_add_route(f.kernel, AF_INET6, 4210, RTN_UNICAST, FIRC_RTPROT, any6, 0, 10);
+    size_t removed = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(f.rtnl, &removed));
+    ASSERT_EQ_FMT((size_t)2, removed, "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELRULE, 0, 4210, 48, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELRULE, 0, 4210, 48, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_BLACKHOLE, 4210, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, 4210, 10, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNREACHABLE, 4210, 20, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_UNICAST, 4210, 10, 0, AF_INET6), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_group_enabled_after_a_via_route_gets_another_field(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &u));
+    ASSERT_EQ_FMT(0x10000u, u.mark, "%#x");
+    uint32_t field = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_alloc_mark_field_for(f.rtnl, "0000000a", &field));
+    ASSERT_EQ_FMT(2u, field, "%u");
+    down(&f);
+    PASS();
+}
+
+TEST a_via_route_never_takes_a_field_a_group_holds(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    ASSERT_EQ(FIRC_OK, firc_rtnl_seed_mark_field(f.rtnl, "0000000a", 1));
+    firc_tunnet_uplink_t u;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &u));
+    ASSERT_EQ_FMT(0x20000u, u.mark, "%#x");
+    down(&f);
+    PASS();
+}
+
+TEST two_via_routes_get_two_fields_and_two_tables(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    firc_tunnet_uplink_t a, b;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &a));
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &b));
+    ASSERT_EQ_FMT(0x10000u, a.mark, "%#x");
+    ASSERT_EQ_FMT(0x20000u, b.mark, "%#x");
+    ASSERT(a.table != b.table);
+    ASSERT_EQ(FIRC_OK, firc_tunnet_uplink_remove(f.rtnl, &a));
+    firc_tunnet_uplink_t c;
+    ASSERT_EQ(FIRC_OK, firc_tunnet_via_apply(f.rtnl, START, &c));
+    ASSERT_EQ_FMT(0x10000u, c.mark, "%#x");
     down(&f);
     PASS();
 }
@@ -661,6 +804,13 @@ SUITE(tunnet) {
     RUN_TEST(dfb_route_moves_the_default_and_null_removes_it);
     RUN_TEST(dfb_and_tun_owners_get_different_fields);
     RUN_TEST(remove_deletes_exactly_what_dfb_apply_wrote);
+    RUN_TEST(via_apply_writes_both_rules_and_rejects_and_no_default);
+    RUN_TEST(via_apply_leaves_the_field_map_unchanged);
+    RUN_TEST(route_to_an_ethernet_target_goes_via_its_gateway);
+    RUN_TEST(the_start_sweep_removes_a_left_via_rule_and_its_table);
+    RUN_TEST(a_group_enabled_after_a_via_route_gets_another_field);
+    RUN_TEST(a_via_route_never_takes_a_field_a_group_holds);
+    RUN_TEST(two_via_routes_get_two_fields_and_two_tables);
 }
 
 GREATEST_MAIN_DEFS();

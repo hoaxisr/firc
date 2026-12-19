@@ -215,6 +215,11 @@ static void ktcp_tunnels(const uint16_t ports[FIRC_KTCP_DEVICES],
     firc_app_set_tunnels(ud, ports, names, desync);
 }
 
+static void fetch_routes(bool present, void *ud)
+{
+    firc_app_set_local_wanted(ud, present);
+}
+
 static const firc_ktcp_image_t *ktcp_image(void *ud)
 {
     return firc_app_ktcp_image(ud);
@@ -357,7 +362,10 @@ static void daemon_teardown(struct daemon *d)
     d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
-    if (d->tunrun != NULL) { firc_tunrun_set_ktcp(d->tunrun, NULL); }
+    if (d->tunrun != NULL) {
+        firc_tunrun_set_ktcp(d->tunrun, NULL);
+        firc_tunrun_set_fetch_routes(d->tunrun, NULL, NULL);
+    }
     firc_app_set_ifaces(d->app, NULL);
     firc_ifcheck_free(d->ifcheck);
     d->ifcheck = NULL;
@@ -1803,6 +1811,7 @@ int main(int argc, char **argv)
         }
         const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready};
         firc_tunrun_set_ktcp(d.tunrun, &hooks);
+        firc_tunrun_set_fetch_routes(d.tunrun, fetch_routes, d.app);
         firc_tunrun_set_ktcp_usable(d.tunrun, d.ipt4 != NULL && firc_ipt_has(d.ipt4, "REDIRECT") &&
                                                       firc_ipt_has(d.ipt4, "addrtype"));
         const firc_app_ktcp_sink_t sink = {ktcp_pushed, ktcp_close, d.tunrun};

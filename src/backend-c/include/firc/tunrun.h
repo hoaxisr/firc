@@ -168,6 +168,9 @@ typedef struct firc_tunrun_ktcp {
    change; NULL detaches. */
 void firc_tunrun_set_ktcp(firc_tunrun_t *t, const firc_tunrun_ktcp_t *k);
 
+typedef void (*firc_tunrun_fetch_routes_fn)(bool present, void *ud);
+void firc_tunrun_set_fetch_routes(firc_tunrun_t *t, firc_tunrun_fetch_routes_fn fn, void *ud);
+
 /* Sends each ready tunvless with a port the lines of its device that changed from prev to next (both sorted). */
 void firc_tunrun_map_pushed(firc_tunrun_t *t, const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next);
 
@@ -198,6 +201,8 @@ bool firc_tunrun_ktcp_bytes(const firc_tunrun_t *t, const char *device, uint64_t
 void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, uint32_t rx, uint32_t tx); /* test seam */
 
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name));
+
+void firc_tunrun_set_realloc_for_test(void *(*fn)(void *p, size_t n));
 
 void firc_tunrun_set_list_max_for_test(firc_tunrun_t *t, size_t bytes); /* test seam: tunvless's stdin limit */
 /* Test seam: one pass of the main-default guard now, on the clock firc_tunrun_set_watch_for_test sets. */
