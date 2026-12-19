@@ -1853,7 +1853,8 @@ static void NOINLINE test_accounting_and_caps(void) {
     check("initial live accounting exact", (long)expect, (long)ac.live_bytes);
     check("initial entries 0", 0, (long)ac.entries);
     check("order bytes 142", 142, (long)ac.order_bytes);
-    check("baseline bytes 71*16", 71 * 16, (long)ac.baseline_bytes);
+    check("baseline bytes 71*sizeof(pol_id_slice)", (long)(71 * sizeof(struct pol_id_slice)),
+          (long)ac.baseline_bytes);
     check("unavailable bytes 71*8", 71 * 8, (long)ac.unavailable_bytes);
     check("legacy bytes 71", 71, (long)ac.legacy_bytes);
     /* new apex host: host + global entries, one stat each */
