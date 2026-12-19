@@ -383,7 +383,7 @@ static void h_mutate(struct hctx *h) {
         write_file(h->path, copy, h->len);
         free(copy);
     } else if (h->mode == 1) {
-        (void)truncate(h->path, (off_t)(h->len - 6));
+        if (truncate(h->path, (off_t)(h->len - 6)) != 0) return;
     } else if (h->mode == 2) {
         int fd = open(h->path, O_WRONLY | O_APPEND);
         if (fd >= 0) {
@@ -1127,7 +1127,7 @@ static void clean_tmp_dir(void) {
     DIR *d = opendir(g_dir);
     if (d) {
         struct dirent *e;
-        char p[256];
+        char p[512];
         while ((e = readdir(d)) != NULL) {
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
             snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);

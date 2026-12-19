@@ -419,7 +419,7 @@ static const char *tpath(const char *name) {
 }
 
 static void remove_tree_file(const char *name) {
-    char p[256];
+    char p[512];
     snprintf(p, sizeof p, "%s/%s", g_dir, name);
     unlink(p);
 }
@@ -1383,7 +1383,7 @@ static void chg_do(struct chg_ctx *c) {
         write_file(c->path, copy, c->len);
         free(copy);
     } else if (c->mode == 1) {
-        (void)truncate(c->path, (off_t)(c->len - 5));
+        if (truncate(c->path, (off_t)(c->len - 5)) != 0) return;
     } else if (c->mode == 2) {
         int fd = open(c->path, O_WRONLY | O_APPEND);
         if (fd >= 0) {
@@ -1620,7 +1620,7 @@ static void clean_tmp_dir(void) {
     DIR *d = opendir(g_dir);
     if (d) {
         struct dirent *e;
-        char p[256];
+        char p[512];
         while ((e = readdir(d)) != NULL) {
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
             snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
