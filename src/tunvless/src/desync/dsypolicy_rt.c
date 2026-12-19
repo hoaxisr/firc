@@ -39,6 +39,19 @@ struct dsypolicy_rt {
     struct d2policy_cands cands;
     struct pol_ctx *pol;
     pol_io_saver_t *saver;
+    /* WP4 live D2 context: one bounded process attempt pool + shared raw
+     * lease ledger, separate from policy/saver/learner. */
+    uint8_t *d2_arena;
+    d2_pool_t d2_pool;
+    d2_lease_ledger_t d2_raw_ledger;
+    int d2_pool_inited;
+    int d2_mu_inited;
+    pthread_mutex_t d2_mu;
+    const d2_io_ops_t *d2_io;
+    const d2_raw_ops_t *d2_raw_ops;
+    d2_raw_rng_fn d2_raw_rng;
+    void *d2_raw_rng_ud;
+    uint16_t d2_test_dport;
     char policy_path[POL_RT_PATH_MAX];
     char legacy_path[POL_RT_PATH_MAX];
     uint32_t fallback_mark;
@@ -625,9 +638,10 @@ static int rt_import_desync(struct dsypolicy_rt *rt, uint64_t now_s, char *why,
 
 /* ---- lifecycle ---------------------------------------------------------- */
 
-int dsypolicy_rt_init(struct dsypolicy_rt **out, const char *policy_path, const char *legacy_path,
-                      d2_registry_t *registry, uint32_t fallback_mark, int p0_live_intro,
-                      uint64_t now_s_override, char *why, size_t why_len) {
+int dsypolicy_rt_init_ex(struct dsypolicy_rt **out, const char *policy_path,
+                         const char *legacy_path, d2_registry_t *registry,
+                         uint32_t fallback_mark, int p0_live_intro, uint64_t now_s_override,
+                         const struct dsypolicy_rt_opts *opts, char *why, size_t why_len) {
     if (why != NULL && why_len > 0u) { why[0] = '\0'; }
     if (out == NULL) { return -1; }
     *out = NULL;
@@ -656,6 +670,43 @@ int dsypolicy_rt_init(struct dsypolicy_rt **out, const char *policy_path, const 
         if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy row mutex init failed"); }
         return -1;
     }
+    if (pthread_mutex_init(&rt->d2_mu, NULL) != 0) {
+        pthread_mutex_destroy(&rt->row_mu);
+        pthread_mutex_destroy(&rt->mu);
+        free(rt);
+        if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy D2 mutex init failed"); }
+        return -1;
+    }
+    rt->d2_mu_inited = 1;
+    rt->d2_arena = malloc(D2_POOL_BYTES);
+    if (rt->d2_arena == NULL) {
+        pthread_mutex_destroy(&rt->d2_mu);
+        pthread_mutex_destroy(&rt->row_mu);
+        pthread_mutex_destroy(&rt->mu);
+        free(rt);
+        if (why != NULL && why_len > 0u) {
+            snprintf(why, why_len, "out of memory for policy D2 attempt pool");
+        }
+        return -1;
+    }
+    if (d2_pool_init(&rt->d2_pool, rt->d2_arena, D2_POOL_BYTES) != D2_OK) {
+        free(rt->d2_arena);
+        rt->d2_arena = NULL;
+        pthread_mutex_destroy(&rt->d2_mu);
+        pthread_mutex_destroy(&rt->row_mu);
+        pthread_mutex_destroy(&rt->mu);
+        free(rt);
+        if (why != NULL && why_len > 0u) { snprintf(why, why_len, "policy D2 pool init failed"); }
+        return -1;
+    }
+    rt->d2_pool_inited = 1;
+    d2_lease_ledger_init(&rt->d2_raw_ledger);
+    rt->d2_io = (opts != NULL && opts->d2_io != NULL) ? opts->d2_io : &d2_io_sys;
+    rt->d2_raw_ops = (opts != NULL && opts->d2_raw_ops != NULL) ? opts->d2_raw_ops
+                                                                 : &d2_raw_ops_sys;
+    rt->d2_raw_rng = opts != NULL ? opts->d2_raw_rng : NULL;
+    rt->d2_raw_rng_ud = opts != NULL ? opts->d2_raw_rng_ud : NULL;
+    rt->d2_test_dport = opts != NULL ? opts->d2_test_dport : 0u;
     rt->registry = registry;
     snprintf(rt->policy_path, sizeof rt->policy_path, "%s", policy_path);
     if (legacy_path != NULL) { snprintf(rt->legacy_path, sizeof rt->legacy_path, "%s", legacy_path); }
@@ -666,20 +717,21 @@ int dsypolicy_rt_init(struct dsypolicy_rt **out, const char *policy_path, const 
 
     struct d2policy_diag diag;
     memset(&diag, 0, sizeof diag);
-    if (d2policy_cands_build(&rt->cands, registry, NULL, &diag, why, why_len) != 0) {
+    const d2_caps_t *caps_override = opts != NULL ? opts->caps_override : NULL;
+    if (d2policy_cands_build(&rt->cands, registry, caps_override, &diag, why, why_len) != 0) {
         goto fail;
     }
-    struct pol_open_opts opts;
-    memset(&opts, 0, sizeof opts);
-    opts.cand = rt->cands.desc;
-    opts.ncand = rt->cands.count;
-    opts.baseline = NULL;
-    opts.nbaseline = 0u;
-    opts.now_s = now_s_override != 0u ? now_s_override : rt_wall_s();
-    opts.max_entries = 0u;
-    opts.flags = rt->p0_live_intro ? 0u : (uint8_t)POL_OPEN_NO_LIVE_INTRO;
-    opts.hooks = rt_hooks_for(rt);
-    if (pol_open_opts(&rt->pol, &opts, why, why_len) != POL_OK) { goto fail; }
+    struct pol_open_opts pol_opts;
+    memset(&pol_opts, 0, sizeof pol_opts);
+    pol_opts.cand = rt->cands.desc;
+    pol_opts.ncand = rt->cands.count;
+    pol_opts.baseline = NULL;
+    pol_opts.nbaseline = 0u;
+    pol_opts.now_s = now_s_override != 0u ? now_s_override : rt_wall_s();
+    pol_opts.max_entries = 0u;
+    pol_opts.flags = rt->p0_live_intro ? 0u : (uint8_t)POL_OPEN_NO_LIVE_INTRO;
+    pol_opts.hooks = rt_hooks_for(rt);
+    if (pol_open_opts(&rt->pol, &pol_opts, why, why_len) != POL_OK) { goto fail; }
 
     uint64_t now_s = now_s_override != 0u ? now_s_override : rt_wall_s();
     pol_io_read_opts_t ropts;
@@ -775,10 +827,24 @@ fail:
         rt->pol = NULL;
     }
     d2policy_cands_free(&rt->cands);
+    if (rt->d2_pool_inited) {
+        d2_pool_destroy(&rt->d2_pool);
+        rt->d2_pool_inited = 0;
+    }
+    free(rt->d2_arena);
+    rt->d2_arena = NULL;
+    pthread_mutex_destroy(&rt->d2_mu);
     pthread_mutex_destroy(&rt->row_mu);
     pthread_mutex_destroy(&rt->mu);
     free(rt);
     return -1;
+}
+
+int dsypolicy_rt_init(struct dsypolicy_rt **out, const char *policy_path, const char *legacy_path,
+                      d2_registry_t *registry, uint32_t fallback_mark, int p0_live_intro,
+                      uint64_t now_s_override, char *why, size_t why_len) {
+    return dsypolicy_rt_init_ex(out, policy_path, legacy_path, registry, fallback_mark,
+                                p0_live_intro, now_s_override, NULL, why, why_len);
 }
 
 void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
@@ -793,6 +859,18 @@ void dsypolicy_rt_shutdown(struct dsypolicy_rt *rt) {
     if (rt->learner_started) {
         dsylearn_stop();
         rt->learner_started = 0;
+    }
+    /* Free the D2 attempt pool arena on shutdown only when no session still
+     * holds a pooled attempt (normal teardown closes all sessions first). */
+    if (rt->d2_mu_inited) {
+        pthread_mutex_lock(&rt->d2_mu);
+        if (rt->d2_pool_inited && rt->d2_pool.live_blocks == 0u) {
+            d2_pool_destroy(&rt->d2_pool);
+            rt->d2_pool_inited = 0;
+            free(rt->d2_arena);
+            rt->d2_arena = NULL;
+        }
+        pthread_mutex_unlock(&rt->d2_mu);
     }
     if (rt->pol != NULL) {
         int save_error = 0;
@@ -831,6 +909,21 @@ void dsypolicy_rt_free(struct dsypolicy_rt *rt) {
         rt->pol = NULL;
     }
     d2policy_cands_free(&rt->cands);
+    if (rt->d2_mu_inited) {
+        pthread_mutex_lock(&rt->d2_mu);
+        if (rt->d2_pool_inited) {
+            d2_pool_destroy(&rt->d2_pool);
+            rt->d2_pool_inited = 0;
+        }
+        free(rt->d2_arena);
+        rt->d2_arena = NULL;
+        pthread_mutex_unlock(&rt->d2_mu);
+        pthread_mutex_destroy(&rt->d2_mu);
+        rt->d2_mu_inited = 0;
+    } else {
+        free(rt->d2_arena);
+        rt->d2_arena = NULL;
+    }
     pthread_mutex_destroy(&rt->row_mu);
     pthread_mutex_destroy(&rt->mu);
     free(rt);
@@ -846,6 +939,63 @@ const struct d2policy_cands *dsypolicy_rt_cands(const struct dsypolicy_rt *rt) {
 
 const char *dsypolicy_rt_policy_path(const struct dsypolicy_rt *rt) {
     return rt != NULL ? rt->policy_path : "";
+}
+
+d2_pool_t *dsypolicy_rt_d2_pool(struct dsypolicy_rt *rt) {
+    return (rt != NULL && rt->d2_pool_inited) ? &rt->d2_pool : NULL;
+}
+
+d2_lease_ledger_t *dsypolicy_rt_d2_raw_ledger(const struct dsypolicy_rt *rt) {
+    return rt != NULL ? (d2_lease_ledger_t *)(void *)&rt->d2_raw_ledger : NULL;
+}
+
+void dsypolicy_rt_d2_lock(struct dsypolicy_rt *rt) {
+    if (rt != NULL && rt->d2_mu_inited) { pthread_mutex_lock(&rt->d2_mu); }
+}
+
+void dsypolicy_rt_d2_unlock(struct dsypolicy_rt *rt) {
+    if (rt != NULL && rt->d2_mu_inited) { pthread_mutex_unlock(&rt->d2_mu); }
+}
+
+const d2_io_ops_t *dsypolicy_rt_d2_io(const struct dsypolicy_rt *rt) {
+    if (rt != NULL && rt->d2_io != NULL) { return rt->d2_io; }
+    return &d2_io_sys;
+}
+
+const d2_raw_ops_t *dsypolicy_rt_d2_raw_ops(const struct dsypolicy_rt *rt) {
+    if (rt != NULL && rt->d2_raw_ops != NULL) { return rt->d2_raw_ops; }
+    return &d2_raw_ops_sys;
+}
+
+d2_raw_rng_fn dsypolicy_rt_d2_raw_rng(const struct dsypolicy_rt *rt) {
+    return rt != NULL ? rt->d2_raw_rng : NULL;
+}
+
+void *dsypolicy_rt_d2_raw_rng_ud(const struct dsypolicy_rt *rt) {
+    return rt != NULL ? rt->d2_raw_rng_ud : NULL;
+}
+
+uint16_t dsypolicy_rt_d2_test_dport(const struct dsypolicy_rt *rt) {
+    return rt != NULL ? rt->d2_test_dport : 0u;
+}
+
+int dsypolicy_rt_d2_pool_stats(const struct dsypolicy_rt *rt, d2_pool_stats_t *out) {
+    if (rt == NULL || out == NULL || !rt->d2_pool_inited) { return -1; }
+    pthread_mutex_lock((pthread_mutex_t *)(void *)&rt->d2_mu);
+    int ok = d2_pool_get_stats(&rt->d2_pool, out) ? 0 : -1;
+    pthread_mutex_unlock((pthread_mutex_t *)(void *)&rt->d2_mu);
+    return ok;
+}
+
+void dsypolicy_rt_d2_set_hooks(struct dsypolicy_rt *rt, const d2_io_ops_t *io,
+                               const d2_raw_ops_t *raw_ops, d2_raw_rng_fn rng, void *rng_ud) {
+    if (rt == NULL) { return; }
+    pthread_mutex_lock(&rt->d2_mu);
+    rt->d2_io = io != NULL ? io : &d2_io_sys;
+    rt->d2_raw_ops = raw_ops != NULL ? raw_ops : &d2_raw_ops_sys;
+    rt->d2_raw_rng = rng;
+    rt->d2_raw_rng_ud = rng_ud;
+    pthread_mutex_unlock(&rt->d2_mu);
 }
 
 void dsypolicy_rt_set_fallback_query(struct dsypolicy_rt *rt, dsypolicy_fb_up_fn fn, void *ud) {

@@ -35,15 +35,13 @@
  *     candidate locally unavailable without failing the snapshot/Auto start;
  *   - unsupported requirement combinations mark the candidate unavailable.
  *
- * WP4 live-execution seam (PR-6 child): the D2 live attempt/dial coordination
- * in dsydial.c is intentionally NOT wired in this PR-6 child commit.  D2
- * candidate descriptors are therefore built with CAN_PLAY/CAN_PROBE clear
- * (flags 0) so the policy core never selects an unimplemented D2 executor;
- * D1-only live/learner behavior remains active and safe, and D2 rows can
- * still be emitted from policy memory when stats exist (for example imported
- * stats).  The local classification/diagnostics below are the exact inputs a
- * subsequent WP4 live adapter will consume; implementing the live bridge is
- * the remaining WP4 work documented in the PR-6 report.
+ * WP4 live execution (PR-6 child): locally available D2 candidates
+ * (local == D2POLICY_LOCAL_OK) are marked POL_CAND_CAN_PLAY so the policy
+ * core may select them for live execution in dsydial.c.  D2 active probing
+ * belongs to PR-7, so POL_CAND_CAN_PROBE is intentionally clear for every D2
+ * candidate.  Raw-required candidates without local raw capabilities and
+ * unsupported requirement combinations remain in the candidate view but are
+ * unselectable (flags 0); they are never silently dropped.
  */
 
 enum d2policy_local {
@@ -79,7 +77,7 @@ struct d2policy_diag {
     size_t d2_raw_missing_caps;
     size_t d2_raw_unsupported;
     size_t d2_unsupported;
-    size_t d2_live_adapter_pending; /* equals included_d2 in PR-6 */
+    size_t d2_live_adapter_pending; /* always 0 after WP4 live wiring */
     bool raw_caps_probed;
 };
 

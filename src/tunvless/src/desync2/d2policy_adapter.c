@@ -216,19 +216,20 @@ int d2policy_cands_build(struct d2policy_cands *out, const d2_registry_t *reg,
         const firc_snapshot_entry_t *e = d2_registry_entry(reg, i);
         if (!d2_includable(e)) { continue; }
         d2_registry_view_at(reg, i, &out->views[k]);
-        uint8_t flags = 0u; /* WP4 live/probe seam: not executable in PR-6 child */
-        pol_candidate_desc_init(&out->desc[k], (const uint8_t *)e->id, strlen(e->id), e->name,
-                                (uint8_t)POL_ENGINE_D2, POL_PROTO_BIT_TCP, (int16_t)-1, 0, flags,
-                                &out->views[k]);
         uint8_t local = classify_d2_local(&out->views[k], caps_override, &d.raw_caps_probed,
                                           &caps_cache, &d.d2_flow_local_ok, &d.d2_raw_local_ok,
                                           &d.d2_raw_missing_caps, &d.d2_raw_unsupported,
                                           &d.d2_unsupported);
+        /* Locally available D2 candidates are live-playable; probing is PR-7
+         * and remains disabled (CAN_PROBE clear) for every D2 candidate. */
+        uint8_t flags = (local == D2POLICY_LOCAL_OK) ? (uint8_t)POL_CAND_CAN_PLAY : 0u;
+        pol_candidate_desc_init(&out->desc[k], (const uint8_t *)e->id, strlen(e->id), e->name,
+                                (uint8_t)POL_ENGINE_D2, POL_PROTO_BIT_TCP, (int16_t)-1, 0, flags,
+                                &out->views[k]);
         out->local[k] = local;
         out->local_reason[k] = local_reason_for(local);
         k++;
         d2_count++;
-        d.d2_live_adapter_pending++;
     }
     out->count = k;
     out->d1_count = d1_count;

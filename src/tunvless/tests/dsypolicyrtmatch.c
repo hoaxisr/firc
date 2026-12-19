@@ -293,11 +293,22 @@ static void test_fresh_empty_and_events(void) {
         memset(&a, 0, sizeof a);
         pol_accounting(pol, &a);
         check("accounting baseline 71", 71, (long)a.baseline_n);
+        d2_pool_stats_t dps;
+        memset(&dps, 0, sizeof dps);
+        check("runtime D2 attempt pool stats ok", 0, dsypolicy_rt_d2_pool_stats(rt, &dps));
+        check("runtime D2 pool bounded <= 1MiB and empty", 1,
+              dps.capacity > 0 && dps.capacity <= D2_POOL_BYTES && dps.used_bytes == 0 &&
+                  dps.live_blocks == 0 && dps.release_rejects == 0);
+        const d2_lease_ledger_t *rl = dsypolicy_rt_d2_raw_ledger(rt);
+        check("runtime D2 raw ledger shared and empty", 1,
+              rl != NULL && rl->bytes_limit == D2_RAW_LEASE_BYTES &&
+                  rl->leases_limit == D2_RAW_LEASES && rl->fds_limit == D2_RAW_FDS &&
+                  rl->bytes_used == 0 && rl->leases_used == 0 && rl->fds_used == 0);
         check("D1-only baseline needs no probe worker", 0, pol_needs_probe_worker(pol));
         /* check candidate descriptors pointer identity / D2 seam */
         const struct d2policy_cands *c = dsypolicy_rt_cands(rt);
         check("runtime cands 72", 72, (long)c->count);
-        check("runtime cands D2 flags 0", 0, c->desc[71].flags);
+        check("runtime cands D2 CAN_PLAY only", POL_CAND_CAN_PLAY, (long)c->desc[71].flags);
         check("runtime D1 slot0 legacy", 1,
               pol_candidate_is_legacy(pol,
                   &(struct pol_candidate_ref){ .index = 0,
@@ -316,6 +327,8 @@ static void test_fresh_empty_and_events(void) {
               pol_load_intro(pol, POL_PROTO_TCP, "tok", "intro.example.com", &fp, 1, iwhy,
                              sizeof iwhy));
         dsypolicy_rt_shutdown(rt);
+        check("runtime D2 pool freed on shutdown (empty)", -1,
+              dsypolicy_rt_d2_pool_stats(rt, &dps));
         memset(&doc, 0, sizeof doc);
         check("intro policy read after shutdown", POL_IO_READ_OK,
               pol_io_read_file(ppath, &ropts, &doc, rwhy, sizeof rwhy));

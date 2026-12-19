@@ -79,7 +79,7 @@ static void test_flow_candidates(void) {
     check("diag included d2", 1, (long)diag.included_d2);
     check("diag both D1 noops", 2, (long)diag.d1_noop);
     check("diag D2 flow local ok", 1, (long)diag.d2_flow_local_ok);
-    check("diag live adapter pending", 1, (long)diag.d2_live_adapter_pending);
+    check("diag live adapter no longer pending", 0, (long)diag.d2_live_adapter_pending);
     check("diag raw caps not probed for flow-only", 0, diag.raw_caps_probed);
     check("flow skipped nothing", 0, (long)(diag.skipped_invalid + diag.skipped_incompatible +
                                              diag.skipped_unsupported + diag.skipped_duplicate +
@@ -107,7 +107,8 @@ static void test_flow_candidates(void) {
           c.desc[71].engine == POL_ENGINE_D2 && c.desc[71].proto_mask == POL_PROTO_BIT_TCP);
     check("D2 no legacy slot", 1,
           c.desc[71].has_legacy_slot == 0 && c.desc[71].legacy_slot == -1);
-    check("D2 WP4 seam flags clear (not selectable)", 0, c.desc[71].flags);
+    check("D2 flow selectable: CAN_PLAY set, CAN_PROBE clear", POL_CAND_CAN_PLAY,
+          (long)c.desc[71].flags);
     check("D2 flow local available", D2POLICY_LOCAL_OK, c.local[71]);
     check("D2 flow local reason empty", 0, strcmp(c.local_reason[71], ""));
 
@@ -181,7 +182,7 @@ static void test_raw_classification(void) {
     check("raw exec diag missing caps", 1, (long)diag.d2_raw_missing_caps);
     check("raw exec diag probed", 1, diag.raw_caps_probed);
     check("raw exec reason mentions raw", 1, strstr(c.local_reason[71], "raw") != NULL);
-    check("raw exec D2 not selectable in PR-6 child", 0, c.desc[71].flags);
+    check("raw exec without caps unselectable", 0, c.desc[71].flags);
     d2policy_cands_free(&c);
 
     all = caps_all();
@@ -189,6 +190,7 @@ static void test_raw_classification(void) {
     check("raw exec local ok with caps", D2POLICY_LOCAL_OK, c.local[71]);
     check("raw exec diag raw local ok", 1, (long)diag.d2_raw_local_ok);
     check("raw exec diag no missing", 0, (long)diag.d2_raw_missing_caps);
+    check("raw exec all caps D2 CAN_PLAY only", POL_CAND_CAN_PLAY, (long)c.desc[71].flags);
     d2policy_cands_free(&c);
     d2_registry_free(&reg);
 }
