@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <ngtcp2/ngtcp2.h>
+#include "ngtcp2_cc.h"
 
 #define NGCC_BBR_STANDARD     0
 #define NGCC_BBR_CONSERVATIVE 1
@@ -17,6 +18,11 @@ enum {
 struct ngcc_tally {
     uint64_t sent, lost;
     uint8_t bbr_profile;
+    /* Per-connection original BBR callbacks wrapped by ngcc_bbr_blind(). Global pointers let a
+     * newly opened connection replace the callbacks used by every older connection. */
+    ngtcp2_cc_on_pkt_lost bbr_lost;
+    ngtcp2_cc_on_ack_recv bbr_ack;
+    ngtcp2_cc_on_pkt_sent bbr_sent;
 };
 
 int ngcc_brutal(ngtcp2_conn *conn, uint64_t bps, int no_comp, ngtcp2_tstamp ts);

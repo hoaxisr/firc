@@ -773,6 +773,16 @@ static unsigned err_lines(const char *e, const char *line, int whole) {
 
 static unsigned g_ready_mode;
 
+/* QC_TEST_NO_BATCH=1 turns the ready line's GSO policy off in the qemu CI jobs. */
+static void gso_expect_env(char *line) {
+    if (!g_nb) return;
+    char *p = strstr(line, "GSO on");
+    if (!p) return;
+    size_t tail = strlen(p + 6) + 1;
+    memmove(p + 7, p + 6, tail);
+    memcpy(p, "GSO off", 7);
+}
+
 static void ready_line_round(const char *name, const char *shown, const char *qp, const char *rx, const char *want_tail) {
     hy2d_said_reset(); /* independent rounds reuse the stack address of the node */
     begin();
@@ -788,6 +798,7 @@ static void ready_line_round(const char *name, const char *shown, const char *qp
     n.hop_mode = (uint8_t)g_ready_mode;
     char b[400], want[400];
     snprintf(want, sizeof want, "tunvless[info]: hysteria2 %s: link ready on port %u, %s", shown, port, want_tail);
+    gso_expect_env(want);
     err_open();
     int rc = ready_flow(1, &n, "10.0.0.1", 80, 0);
     const char *e = err_close();
@@ -850,6 +861,8 @@ static void a_ready_link_says_how_it_sends(void) {
     snprintf(want2, sizeof want2, "tunvless[info]: hysteria2 N2: link ready on port %u, %s", other, R_BBR_DEFAULT);
     wl = strlen(want2);
     snprintf(want2 + wl, sizeof want2 - wl, ", hop local+remote ports %u,%u", port, other);
+    gso_expect_env(want);
+    gso_expect_env(want2);
     err_open();
     int r1 = ready_flow(1, &n, "10.0.0.1", 80, 0);
     unsigned li = last_link();

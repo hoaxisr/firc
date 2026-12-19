@@ -2502,6 +2502,80 @@ static void bbr_profiles_install_the_requested_controller(void) {
     }
 }
 
+static void bbr_profiles_run_side_by_side_without_sharing_callbacks(void) {
+    enum { NPAIR = 5 };
+    static struct pair pr[NPAIR];
+    static struct qc_cfg cc[NPAIR];
+    static struct qc_srv_cfg sc[NPAIR];
+    static int64_t sid[NPAIR];
+    static const size_t want_bytes = 128 * 1024;
+    int done[NPAIR] = { 0, 0, 0, 0, 0 };
+    for (unsigned p = 0; p < NPAIR; p++) {
+        cli_cfg(&cc[p], "h3");
+        srv_cfg(&sc[p], "h3");
+        if (p < 3) cc[p].bbr_profile = p;
+        else if (p == 3) cc[p].cc = QC_CC_RENO;
+        char nm[100];
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u opens", p);
+        check(nm, 0, pair_open(&pr[p], &cc[p], &sc[p]));
+    }
+    /* Every connection was opened before the first handshake packet: a global wrapper table
+     * would already point at the last BBR profile's callbacks for the first connection. */
+    for (unsigned p = 0; p < NPAIR; p++) {
+        struct qc_stats st;
+        char nm[100];
+        qc_stats_get(pr[p].c.q, &st);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u keeps its controller", p);
+        if (p < 3)
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_profile == (int)p && st.bbr_custom == (p != 0 ? 1 : 0) &&
+                            st.bbr_state != NULL);
+        else if (p == 3)
+            check(nm, 1, st.cc == QC_CC_RENO && st.bbr_custom == 0 && st.bbr_state == NULL);
+        else
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_state != NULL);
+        pr[p].s.echo = 1;
+        pr[p].s.consume_in_cb = 1;
+        pr[p].c.consume_in_cb = 1;
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u handshake", p);
+        check(nm, 1, pump_until(&pr[p], c_both_hs, NULL, 10000));
+        if (p == 4) {
+            check("controllers side by side: brutal installed after handshake", 0, qc_cc_brutal(pr[p].c.q, 1u << 20, 0));
+            qc_stats_get(pr[p].c.q, &st);
+            check("controllers side by side: pair 4 now runs brutal", 1,
+                  st.cc == QC_CC_BRUTAL && st.bbr_custom == 0 && st.bbr_state == NULL);
+        }
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u echo stream opens", p);
+        check(nm, 0, open_stream(&pr[p], &sid[p]));
+        out_static(&pr[p].c, sid[p], g_pat, want_bytes, 1);
+    }
+    uint64_t end = ms_now() + 15000ull * g_tx;
+    while (ms_now() < end && done[0] + done[1] + done[2] + done[3] + done[4] < NPAIR) {
+        for (unsigned p = 0; p < NPAIR; p++) {
+            if (done[p]) continue;
+            pass(&pr[p]);
+            struct strm *s = strm_get(&pr[p].c, sid[p]);
+            if (s && s->fin && s->got == want_bytes) done[p] = 1;
+        }
+    }
+    for (unsigned p = 0; p < NPAIR; p++) {
+        struct strm *s = strm_get(&pr[p].c, sid[p]);
+        struct qc_stats st;
+        char nm[100];
+        qc_stats_get(pr[p].c.q, &st);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u echo completes intact", p);
+        check(nm, 1, s && s->got == want_bytes && s->bad == 0 && s->fin);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u still owns its callbacks", p);
+        if (p < 3)
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_profile == (int)p && st.bbr_custom == (p != 0 ? 1 : 0) &&
+                            st.bbr_state != NULL);
+        else if (p == 3)
+            check(nm, 1, st.cc == QC_CC_RENO && st.bbr_custom == 0 && st.bbr_state == NULL);
+        else
+            check(nm, 1, st.cc == QC_CC_BRUTAL && st.bbr_custom == 0 && st.bbr_state == NULL);
+    }
+    for (unsigned p = 0; p < NPAIR; p++) pair_free(&pr[p]);
+}
+
 static void first_window_round(const char *tag, int cc_algo, int no_pmtud, long want) {
     struct pair p;
     struct qc_cfg cc;
@@ -4532,6 +4606,7 @@ int main(void) {
     a_peer_reason_is_its_phrase_or_its_code();
     keepalive_can_be_switched_at_run_time();
     bbr_profiles_install_the_requested_controller();
+    bbr_profiles_run_side_by_side_without_sharing_callbacks();
     keepalive_is_clamped_to_the_idle_and_floored();
     stop_and_reset_reach_the_peer_with_their_codes();
     room_coming_back_is_announced();

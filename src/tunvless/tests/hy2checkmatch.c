@@ -41,8 +41,9 @@ static uint64_t hp_ms(void) { return ms_now(); }
 
 static unsigned g_tx = 1;
 static uint8_t g_pat[4096];
-static unsigned char g_ca[2048], g_leaf[2048], g_key[512];
-static size_t g_ca_n, g_leaf_n, g_key_n;
+static unsigned char g_ca[2048], g_leaf[2048], g_leaf_ip[2048], g_leaf_ip6[2048], g_key[512];
+static size_t g_ca_n, g_leaf_n, g_leaf_ip_n, g_leaf_ip6_n, g_key_n;
+static int g_srv_cert_mode; /* 0 = node.test, 1 = IP 127.0.0.1, 2 = IP 2001:db8::2 */
 static char g_ca_pem[4096];
 static char g_roots[64];
 
@@ -251,8 +252,8 @@ static uint16_t srv_start(struct srv *s, const char *bind, unsigned delay_ms) {
     memset(&sc, 0, sizeof sc);
     sc.bind_host = bind;
     sc.alpn = "h3";
-    sc.cert_der = g_leaf;
-    sc.cert_n = g_leaf_n;
+    sc.cert_der = g_srv_cert_mode == 2 ? g_leaf_ip6 : g_srv_cert_mode == 1 ? g_leaf_ip : g_leaf;
+    sc.cert_n = g_srv_cert_mode == 2 ? g_leaf_ip6_n : g_srv_cert_mode == 1 ? g_leaf_ip_n : g_leaf_n;
     sc.key_der = g_key;
     sc.key_n = g_key_n;
     sc.datagram_max = 1200;
@@ -1232,6 +1233,8 @@ static void io_closed(void *u, int reason, const char *why) {
     snprintf(o->why, sizeof o->why, "%s", why ? why : "");
 }
 
+static int auth_done_step(void *u) { struct idle_obs *o = u; return o->ready || o->closed; }
+
 static const struct hy2c_ops g_iops = {
     .on_ready = io_ready, .on_stream_data = r_data, .on_stream_writable = r_sid, .on_streams_open = r_none,
     .on_stream_refused = r_refused, .on_stream_close = r_sclose, .on_udp = r_udp, .on_closed = io_closed,
@@ -1343,6 +1346,11 @@ static int certs_make(void) {
     if (!k1 || !kl) goto out;
     if (tcg_issue(k1, "Test CA One", NULL, 1, NULL, NULL, 0, g_ca, sizeof g_ca, &g_ca_n) != 0) goto out;
     if (tcg_issue(kl, "node.test", NULL, 0, k1, g_ca, g_ca_n, g_leaf, sizeof g_leaf, &g_leaf_n) != 0) goto out;
+    static const unsigned char ip4[4] = { 127, 0, 0, 1 };
+    if (tcg_issue_ip4(kl, "127.0.0.1", ip4, k1, g_ca, g_ca_n, g_leaf_ip, sizeof g_leaf_ip, &g_leaf_ip_n) != 0) goto out;
+    static const unsigned char ip6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+    if (tcg_issue_ip6(kl, "2001:0DB8:0000:0000:0000:0000:0000:0002", ip6, k1, g_ca, g_ca_n, g_leaf_ip6,
+                      sizeof g_leaf_ip6, &g_leaf_ip6_n) != 0) goto out;
     if (tcg_key_der(kl, g_key, sizeof g_key, &g_key_n) != 0) goto out;
     if (tcg_der_to_pem(g_ca, g_ca_n, g_ca_pem, sizeof g_ca_pem) != 0) goto out;
     snprintf(g_roots, sizeof g_roots, "%s", "/tmp/hy2checkmatch-roots-XXXXXX");
@@ -1558,6 +1566,67 @@ static void remote_ips_choose_a_family_and_stay_in_it(void) {
     check("remoteIPs: once still chooses the initial IPv4", 2, rc);
     check("remoteIPs: once hands over no hop timer or list", 1, cfg.c.qc.hop_mode == 0 && cfg.c.qc.hop_ip_n == 0);
     g_hy2_rand = saved;
+}
+
+static void an_ip_node_verifies_its_configured_ip_not_the_hop_target(void) {
+    g_srv_cert_mode = 1;
+    uint16_t port = srv_start(&g_srv, "127.0.0.2", 0);
+    g_srv_cert_mode = 0;
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    n.sni[0] = '\0';
+    n.hop_mode = HY2_HOP_ONCE | HY2_HOP_IPS;
+    n.hop_ips = "127.0.0.2/32";
+    static struct hy2_nodecfg cfg;
+    check("ip node hop verify: node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check_str("ip node hop verify: the hop target is selected", "127.0.0.2", cfg.ip);
+    check("ip node hop verify: no SNI is sent", 1, cfg.c.qc.sni == NULL && cfg.sni[0] == '\0');
+    check_str("ip node hop verify: the original IP is the verification name", "127.0.0.1",
+              cfg.c.qc.verify_name ? cfg.c.qc.verify_name : "");
+    static struct idle_obs o;
+    memset(&o, 0, sizeof o);
+    struct hy2c *c = NULL;
+    struct hy2_run_stats st = { 0, 0 };
+    check("ip node hop verify: session opens", 0, hy2c_open(&cfg.c, &g_iops, &o, &c));
+    if (c) (void)hy2_run(c, ns_now() + 8000000000ull * g_tx, auth_done_step, &o, &st);
+    printf("     ready %d, closed %d, why %s\n", o.ready, o.closed, o.why);
+    check("ip node hop verify: TLS accepts the certificate for the original IP", 1, o.ready && !o.closed);
+    hy2c_free(c);
+    srv_free(&g_srv);
+
+    /* An explicit SNI still decides the name; the hop target never does. */
+    n.sni[0] = '\0';
+    snprintf(n.sni, sizeof n.sni, "node.test");
+    check("ip node hop verify: explicit SNI node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check("ip node hop verify: explicit SNI is kept and no IP verify override is added", 1,
+          cfg.c.qc.sni && !strcmp(cfg.c.qc.sni, "node.test") && cfg.c.qc.verify_name == NULL);
+}
+
+static void an_ipv6_node_verifies_its_configured_ip_not_the_hop_target(void) {
+    g_srv_cert_mode = 2;
+    uint16_t port = srv_start(&g_srv, "::1", 0);
+    g_srv_cert_mode = 0;
+    struct vless_node n;
+    node_make(&n, "2001:0DB8:0000:0000:0000:0000:0000:0002", port);
+    n.sni[0] = '\0';
+    n.hop_mode = HY2_HOP_ONCE | HY2_HOP_IPS;
+    n.hop_ips = "::1/128";
+    static struct hy2_nodecfg cfg;
+    check("ipv6 node hop verify: node config", 1, hy2_nodecfg(&n, 0, &cfg));
+    check_str("ipv6 node hop verify: the hop target is selected", "::1", cfg.ip);
+    check("ipv6 node hop verify: no SNI is sent", 1, cfg.c.qc.sni == NULL && cfg.sni[0] == '\0');
+    check_str("ipv6 node hop verify: the original IP is the verification name",
+              "2001:0DB8:0000:0000:0000:0000:0000:0002", cfg.c.qc.verify_name ? cfg.c.qc.verify_name : "");
+    static struct idle_obs o;
+    memset(&o, 0, sizeof o);
+    struct hy2c *c = NULL;
+    struct hy2_run_stats st = { 0, 0 };
+    check("ipv6 node hop verify: session opens", 0, hy2c_open(&cfg.c, &g_iops, &o, &c));
+    if (c) (void)hy2_run(c, ns_now() + 8000000000ull * g_tx, auth_done_step, &o, &st);
+    printf("     ready %d, closed %d, why %s\n", o.ready, o.closed, o.why);
+    check("ipv6 node hop verify: TLS accepts the certificate for the original IPv6", 1, o.ready && !o.closed);
+    hy2c_free(c);
+    srv_free(&g_srv);
 }
 
 static void the_probe_never_hops_and_asks_the_down_rate(void) {
@@ -1806,6 +1875,8 @@ int main(void) {
     the_production_random_source_picks_the_port();
     a_hopping_node_hands_its_hops_to_the_session();
     remote_ips_choose_a_family_and_stay_in_it();
+    an_ip_node_verifies_its_configured_ip_not_the_hop_target();
+    an_ipv6_node_verifies_its_configured_ip_not_the_hop_target();
     the_probe_never_hops_and_asks_the_down_rate();
     the_send_budgets_follow_the_memory();
     the_budgets_read_the_machines_memory();

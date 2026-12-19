@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "vless.h"
-#include "hopip.h"
+#include "../hopip.h"
 
 extern const char HY2_BAD_QP[];
 

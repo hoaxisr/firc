@@ -197,6 +197,9 @@ int hy2_nodecfg(const struct vless_node *n, unsigned addr_i, struct hy2_nodecfg 
     q->port = dial_port(n);
     q->sni = out->sni[0] ? out->sni : NULL;
     q->verify_name = n->vcn;
+    /* An IP node without SNI or verifyPeerCertByName is checked against the node address the
+     * user configured, not against an address picked from remoteIPs for this connection. */
+    if ((!q->verify_name || !q->verify_name[0]) && !out->sni[0] && !named) q->verify_name = n->host;
     q->no_batch = hy2_no_batch;
     q->send_total = g_hy2_budget.send_total;
     q->send_buf = g_hy2_budget.send_buf;

@@ -141,40 +141,41 @@ int ngcc_initcwnd(ngtcp2_conn *conn, uint64_t packets, ngtcp2_tstamp ts, unsigne
     return 0;
 }
 
-static ngtcp2_cc_on_pkt_lost g_bbr_lost;
-static ngtcp2_cc_on_ack_recv g_bbr_ack;
-static ngtcp2_cc_on_pkt_sent g_bbr_sent;
-
 static void blind_lost(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat, const ngtcp2_cc_pkt *pkt, ngtcp2_tstamp ts) {
     ngtcp2_cc_bbr *bbr = ngtcp2_struct_of(cc, ngtcp2_cc_bbr, cc);
+    struct ngcc_tally *t = tally_of(cc);
     int probe = bbr->is_bw_probe_sample;
     bbr->is_bw_probe_sample = 0;
-    tally_of(cc)->lost++;
-    __atomic_load_n(&g_bbr_lost, __ATOMIC_RELAXED)(cc, cstat, pkt, ts);
+    t->lost++;
+    t->bbr_lost(cc, cstat, pkt, ts);
     bbr->is_bw_probe_sample = probe;
 }
 
 static void blind_ack(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat, const ngtcp2_cc_ack *ack, ngtcp2_tstamp ts) {
     ngtcp2_cc_bbr *bbr = ngtcp2_struct_of(cc, ngtcp2_cc_bbr, cc);
+    struct ngcc_tally *t = tally_of(cc);
     int loss = bbr->is_loss_in_round;
     ngtcp2_tstamp cs = bbr->cycle_stamp;
     bbr->is_loss_in_round = 0;
-    __atomic_load_n(&g_bbr_ack, __ATOMIC_RELAXED)(cc, cstat, ack, ts);
+    t->bbr_ack(cc, cstat, ack, ts);
     int down = bbr->cycle_stamp != cs;
     if (!ack->bytes_delivered || (!bbr->loss_round_start && !down)) bbr->is_loss_in_round = loss;
     bbr->inflight_longterm = UINT64_MAX;
 }
 
 static void blind_sent(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat, const ngtcp2_cc_pkt *pkt) {
-    tally_of(cc)->sent++;
-    __atomic_load_n(&g_bbr_sent, __ATOMIC_RELAXED)(cc, cstat, pkt);
+    struct ngcc_tally *t = tally_of(cc);
+    t->sent++;
+    t->bbr_sent(cc, cstat, pkt);
 }
 
 int ngcc_bbr_blind(ngtcp2_conn *conn) {
     if (!conn || conn->cc_algo != NGTCP2_CC_ALGO_BBR || conn->cc.on_pkt_acked || conn->cc.on_ack_recv == blind_ack) return -1;
-    __atomic_store_n(&g_bbr_lost, conn->cc.on_pkt_lost, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_bbr_ack, conn->cc.on_ack_recv, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_bbr_sent, conn->cc.on_pkt_sent, __ATOMIC_RELAXED);
+    struct ngcc_tally *t = tally_of(&conn->cc);
+    if (!t) return -1;
+    t->bbr_lost = conn->cc.on_pkt_lost;
+    t->bbr_ack = conn->cc.on_ack_recv;
+    t->bbr_sent = conn->cc.on_pkt_sent;
     conn->cc.on_pkt_lost = blind_lost;
     conn->cc.on_pkt_sent = blind_sent;
     conn->cc.on_ack_recv = blind_ack;
@@ -184,7 +185,8 @@ int ngcc_bbr_blind(ngtcp2_conn *conn) {
 int ngcc_bbr_custom_installed(const ngtcp2_conn *conn) {
     if (!conn || conn->cc_algo != NGTCP2_CC_ALGO_BBR) return 0;
     if (conn->cc.on_ack_recv == bbr_cc_on_ack_recv) return 1;
-    return conn->cc.on_ack_recv == blind_ack && __atomic_load_n(&g_bbr_ack, __ATOMIC_RELAXED) == bbr_cc_on_ack_recv;
+    const struct ngcc_tally *t = conn->user_data;
+    return conn->cc.on_ack_recv == blind_ack && t && t->bbr_ack == bbr_cc_on_ack_recv;
 }
 
 #ifdef QC_WITH_SERVER

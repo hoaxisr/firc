@@ -6,7 +6,7 @@
 #include <sys/types.h>
 
 #include "portpick.h"
-#include "hopip.h"
+#include "../hopip.h"
 
 #define QC_EINVAL    (-1)
 #define QC_ENOMEM    (-2)
