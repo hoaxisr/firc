@@ -2227,7 +2227,13 @@ static int dsy_finish(const void *ctx, void *sess) {
         return SEND_OK;
     }
     if (s->fd < 0) return SEND_FATAL;
-    return dsy_shutdown_write(s);
+    /* A replayed/continued candidate can still hold post-first-flight bytes
+     * in post_n until the first reply (the engine already sent the flight, or
+     * the coordinator did).  Record the FIN and let due() send SHUT_WR once
+     * those bytes have gone out; with nothing pending this shuts down now. */
+    s->fin_want = 1;
+    if (dsy_flush_fin_if_idle(s) != SEND_OK) return SEND_FATAL;
+    return SEND_OK;
 }
 
 static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
@@ -2303,13 +2309,6 @@ static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             return SEND_OK;
         }
     }
-    if (s->fin_want && (s->phase == PH_PASS || s->phase == PH_PLAYED)) {
-        if (dsy_flush_fin_if_idle(s) != SEND_OK) {
-            *next_ms = -2;
-            s->phase = PH_DEAD;
-            return SEND_FATAL;
-        }
-    }
     if ((s->phase == PH_RELAY || s->phase == PH_SEAL) && s->post_off < s->post_n) {
         int fr = dsy_flush_post(s);
         if (fr < 0) {
@@ -2319,6 +2318,14 @@ static int dsy_due_core(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
         if (fr == 1) {
             *next_ms = 0;
             return SEND_OK;
+        }
+    }
+    if (s->fin_want && (s->phase == PH_PASS || s->phase == PH_PLAYED || s->phase == PH_RELAY ||
+                        s->phase == PH_SEAL)) {
+        if (dsy_flush_fin_if_idle(s) != SEND_OK) {
+            *next_ms = -2;
+            s->phase = PH_DEAD;
+            return SEND_FATAL;
         }
     }
     if (s->phase == PH_PLAYED) {

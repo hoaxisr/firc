@@ -336,6 +336,7 @@ typedef struct tio_state {
     int recvs;
     int leases_at_close;
     int last_close_fd;
+    int last_close_rc;
     d2_lease_ledger_t *watch;
 } tio_state_t;
 
@@ -346,6 +347,7 @@ static void tio_reset(const d2_io_ops_t *base) {
     tio.base = base != NULL ? base : &d2_io_sys;
     tio.leases_at_close = -1;
     tio.last_close_fd = -1;
+    tio.last_close_rc = -1;
 }
 
 static ssize_t tio_read(int fd, void *buf, size_t cap) {
@@ -356,7 +358,9 @@ static int tio_close(int fd) {
     if (tio.watch != NULL) tio.leases_at_close = (int)tio.watch->leases_used;
     tio.last_close_fd = fd;
     tio.closes++;
-    return tio.base->close != NULL ? tio.base->close(fd) : close(fd);
+    int rc = tio.base->close != NULL ? tio.base->close(fd) : close(fd);
+    tio.last_close_rc = rc;
+    return rc;
 }
 
 static ssize_t tio_send(int fd, const void *buf, size_t len, int flags) {
@@ -413,7 +417,10 @@ enum scenario {
     SC_D2_STALE_ACTIVE,
     SC_D2_STALE_VERDICT,
     SC_D2_POOL_FULL,
-    SC_D2_FIN
+    SC_D2_FIN,
+    SC_D2_FIN_APPLIED,
+    SC_D2_FIN_RETRY,
+    SC_D2_FIN_NA_POST
 };
 
 static enum scenario g_sc;
@@ -537,9 +544,14 @@ static int read_some(const struct dialer_ops *ops, const void *ctx, void *sess,
     return 0;
 }
 
-static int fd_is_closed(int fd) {
-    errno = 0;
-    return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+/* The runtime saver thread may open a policy temp file right after a closed
+ * fd number becomes free (notably after clear triggers a saver request), so a
+ * bare fcntl(oldfd) check can see the reused descriptor.  Verify instead that
+ * the injected close path closed exactly oldfd successfully and cleared the
+ * session's fd. */
+static int fd_closed_via_tio(const struct dialer_ops *ops, const void *sess, int fd, int closes_before) {
+    return tio.closes == closes_before + 1 && tio.last_close_fd == fd && tio.last_close_rc == 0 &&
+           ops->fd(sess) == -1;
 }
 
 static size_t count_d2_rows(struct dsypolicy_rt *rt, uint32_t *wins, uint32_t *losses) {
@@ -940,9 +952,10 @@ static int scenario_transport_retry(const struct dialer_ops *ops, const void *ct
     check("retry send hello", SEND_OK,
           ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
     int next = -1;
+    int closes0 = tio.closes;
     int drc = ops->due(sess, mono_ms_now(), &next);
     check("retry due directly requests redial", SEND_REDIAL, drc);
-    check("retry mutated old fd closed", 1, fd_is_closed(oldfd));
+    check("retry mutated old fd closed", 1, fd_closed_via_tio(ops, sess, oldfd, closes0));
     uint32_t w = 0, l = 0;
     check("retry D2 row wins1 losses1", 1,
           count_d2_rows(rt, &w, &l) == 1 && w == 1 && l == 1);
@@ -995,9 +1008,10 @@ static int scenario_no_post_replay(const struct dialer_ops *ops, const void *ctx
     check("noreplay send post bytes buffered", SEND_OK,
           ops->send(ctx, sess, &k, 0, post, sizeof post - 1u));
     int next = -1;
+    int closes0 = tio.closes;
     int drc = drive_due(ops, sess, mono_ms_now(), &next);
     check("noreplay transport failure stops without retry", SEND_FATAL, drc);
-    check("noreplay mutated fd closed", 1, fd_is_closed(oldfd));
+    check("noreplay mutated fd closed", 1, fd_closed_via_tio(ops, sess, oldfd, closes0));
     check("noreplay session fd invalid", -1, ops->fd(sess));
     check("noreplay no second connect accepted", 0,
           accept_timeout(lfd, port) >= 0 ? -1 : 0);
@@ -1119,7 +1133,7 @@ static int scenario_raw_lease(const struct dialer_ops *ops, const void *ctx, voi
     int old_fd3 = ops->fd(sess3);
     ops->clear(sess3);
     check("rawlease clear closes fd before releasing token", 1,
-          old_fd3 >= 0 && fd_is_closed(old_fd3) && tio.closes == closes_before + 1 &&
+          old_fd3 >= 0 && fd_closed_via_tio(ops, sess3, old_fd3, closes_before) &&
               tio.leases_at_close == 1 && led->leases_used == 0 && led->bytes_used == 0 &&
               led->lease_releases == 3 && led->lease_release_rejects == 0);
     struct pol_accounting acc;
@@ -1158,13 +1172,15 @@ static int scenario_stale_active(const struct dialer_ops *ops, const void *ctx, 
     check("staleA accepted", 1, cfd >= 0 && oldfd >= 0);
     check("staleA send hello", SEND_OK,
           ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    int closes0 = tio.closes;
     uint32_t cg = 0;
     check("staleA clear bumps generation", POL_OK,
           pol_clear_begin(dsypolicy_rt_pol(rt), &cg));
     int next = -1;
     int drc = drive_due(ops, sess, mono_ms_now(), &next);
     check("staleA due abort fatal", SEND_FATAL, drc);
-    check("staleA mutated/open attempt fd closed without writes", 1, fd_is_closed(oldfd));
+    check("staleA mutated/open attempt fd closed without writes", 1,
+          fd_closed_via_tio(ops, sess, oldfd, closes0));
     uint8_t probe = 0;
     ssize_t rd = cfd >= 0 ? recv(cfd, &probe, 1, MSG_DONTWAIT) : 0;
     check("staleA server received no strategy bytes", 1, rd <= 0);
@@ -1220,6 +1236,7 @@ static int scenario_stale_verdict(const struct dialer_ops *ops, const void *ctx,
     const unsigned char *data = NULL;
     size_t gotn = 0;
     int rrc = -1;
+    int closes0 = tio.closes;
     for (int i = 0; i < 100; i++) {
         rrc = ops->read(sess, rbuf, sizeof rbuf, &data, &gotn);
         if (rrc != 0) break;
@@ -1227,7 +1244,8 @@ static int scenario_stale_verdict(const struct dialer_ops *ops, const void *ctx,
         nanosleep(&ts, NULL);
     }
     check("staleV stale win verdict closes mutated fd and aborts", -1, rrc);
-    check("staleV fd closed after stale verdict", 1, fd_is_closed(oldfd));
+    check("staleV fd closed after stale verdict", 1,
+          fd_closed_via_tio(ops, sess, oldfd, closes0));
     check_pool_empty(rt, "staleV after stale verdict");
     struct pol_accounting acc;
     memset(&acc, 0, sizeof acc);
@@ -1368,6 +1386,171 @@ static int scenario_d2_fin(const struct dialer_ops *ops, const void *ctx, void *
     return 0;
 }
 
+static int scenario_d2_fin_applied(const struct dialer_ops *ops, const void *ctx, void *rtv) {
+    struct dsypolicy_rt *rt = rtv;
+    uint16_t port = 0;
+    int lfd = make_listener(&port);
+    check("finA listener", 1, lfd >= 0);
+    if (lfd < 0) return 1;
+    void *sess = calloc(1, ops->sess_size);
+    check("finA session", 1, sess != NULL);
+    struct flow_key k;
+    set_flow_key(&k, port);
+    ops->clear(sess);
+    check("finA open", 0, ops->flow_open(ctx, sess, &k, 0, 0));
+    check("finA connect", 0, ops->connect(ctx, sess, 2));
+    int cfd = accept_timeout(lfd, port);
+    check("finA accepted", 1, cfd >= 0);
+    check("finA send hello", SEND_OK,
+          ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    check("finA finish accepted while attempt active", SEND_OK, ops->finish(ctx, sess));
+    check("finA finish defers SHUT_WR until APPLIED", 1, tio.shutdowns == 0);
+    int next = -1;
+    check("finA due applied ok", SEND_OK, drive_due(ops, sess, mono_ms_now(), &next));
+    uint8_t got[512];
+    check("finA server receives original flight once", 0,
+          cfd >= 0 ? recv_full(cfd, got, sizeof dsy_hello_rutracker) : -1);
+    check("finA server flight exact", 1,
+          memcmp(got, dsy_hello_rutracker, sizeof dsy_hello_rutracker) == 0);
+    check("finA server sees EOF after flight", 0, cfd >= 0 ? wait_eof(cfd) : -1);
+    check("finA shutdown once after APPLIED finish", 1, tio.shutdowns == 1);
+    uint32_t w = 0, l = 0;
+    check("finA D2 stats unchanged", 1,
+          count_d2_rows(rt, &w, &l) == 1 && w == 1 && l == 0);
+    check_pool_empty(rt, "finA after applied");
+    ops->close(sess);
+    check("finA close does not repeat shutdown", 1, tio.shutdowns == 1);
+    check_pool_empty(rt, "finA close");
+    check_ledger_clean(rt, "finA close");
+    if (cfd >= 0) close(cfd);
+    free(sess);
+    close(lfd);
+    return 0;
+}
+
+static int scenario_d2_fin_retry(const struct dialer_ops *ops, const void *ctx, void *rtv) {
+    struct dsypolicy_rt *rt = rtv;
+    uint16_t port = 0;
+    int lfd = make_listener(&port);
+    check("finR listener", 1, lfd >= 0);
+    if (lfd < 0) return 1;
+    void *sess = calloc(1, ops->sess_size);
+    check("finR session", 1, sess != NULL);
+    struct flow_key k;
+    set_flow_key(&k, port);
+    ops->clear(sess);
+    check("finR open", 0, ops->flow_open(ctx, sess, &k, 0, 0));
+    check("finR connect", 0, ops->connect(ctx, sess, 2));
+    int oldfd = ops->fd(sess);
+    int cfd1 = accept_timeout(lfd, port);
+    check("finR accepted first conn", 1, cfd1 >= 0 && oldfd >= 0);
+    check("finR send hello", SEND_OK,
+          ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    check("finR finish accepted while attempt active", SEND_OK, ops->finish(ctx, sess));
+    check("finR finish defers SHUT_WR until retry replay", 1, tio.shutdowns == 0);
+    int next = -1;
+    int closes0 = tio.closes;
+    int drc = ops->due(sess, mono_ms_now(), &next);
+    check("finR transport failure requests direct redial", SEND_REDIAL, drc);
+    check("finR mutated old fd closed", 1, fd_closed_via_tio(ops, sess, oldfd, closes0));
+    uint32_t w = 0, l = 0;
+    check("finR D2 row wins1 losses1", 1,
+          count_d2_rows(rt, &w, &l) == 1 && w == 1 && l == 1);
+    check_pool_empty(rt, "finR after transport failure");
+    check("finR second connect", 0, ops->connect(ctx, sess, 2));
+    int cfd2 = accept_timeout(lfd, port);
+    check("finR accepted second conn", 1, cfd2 >= 0);
+    uint8_t got[512];
+    check("finR server receives saved flight on new conn", 0,
+          cfd2 >= 0 ? recv_full(cfd2, got, sizeof dsy_hello_rutracker) : -1);
+    check("finR new conn flight exact", 1,
+          memcmp(got, dsy_hello_rutracker, sizeof dsy_hello_rutracker) == 0);
+    check("finR new conn sees EOF after flight", 0, cfd2 >= 0 ? wait_eof(cfd2) : -1);
+    check("finR shutdown once for D1 replay fin", 1, tio.shutdowns == 1);
+    static const uint8_t srv_reply[] = { 0x16, 0x03, 0x03, 0x00, 0x01, 0x02 };
+    check("finR server reply send after half-close", 0,
+          cfd2 >= 0 ? send_full(cfd2, srv_reply, sizeof srv_reply) : -1);
+    unsigned char rbuf[128];
+    const unsigned char *rd = NULL;
+    int rn = read_some(ops, ctx, sess, rbuf, sizeof rbuf, &rd);
+    check("finR read reply on replayed D1 candidate", (int)sizeof srv_reply, rn);
+    check("finR D1 slot0 win on new conn", 1,
+          count_d1_slot0_rows(rt, &w, &l) == 1 && w == 1 && l == 0);
+    check("finR shutdown not repeated after reply", 1, tio.shutdowns == 1);
+    ops->close(sess);
+    check_pool_empty(rt, "finR close");
+    check_ledger_clean(rt, "finR close");
+    if (cfd1 >= 0) close(cfd1);
+    if (cfd2 >= 0) close(cfd2);
+    free(sess);
+    close(lfd);
+    return 0;
+}
+
+static int scenario_d2_fin_na_post(const struct dialer_ops *ops, const void *ctx, void *rtv) {
+    struct dsypolicy_rt *rt = rtv;
+    static const uint8_t post[] = "HELD-POST-AFTER-D1-CONTINUATION";
+    size_t post_n = sizeof post - 1u;
+    uint16_t port = 0;
+    int lfd = make_listener(&port);
+    check("finNP listener", 1, lfd >= 0);
+    if (lfd < 0) return 1;
+    void *sess = calloc(1, ops->sess_size);
+    check("finNP session", 1, sess != NULL);
+    struct flow_key k;
+    set_flow_key(&k, port);
+    ops->clear(sess);
+    check("finNP open", 0, ops->flow_open(ctx, sess, &k, 0, 0));
+    check("finNP connect", 0, ops->connect(ctx, sess, 2));
+    int cfd = accept_timeout(lfd, port);
+    check("finNP accepted", 1, cfd >= 0);
+    check("finNP send hello", SEND_OK,
+          ops->send(ctx, sess, &k, 0, dsy_hello_rutracker, sizeof dsy_hello_rutracker));
+    check("finNP send post bytes held", SEND_OK, ops->send(ctx, sess, &k, 0, post, post_n));
+    check("finNP finish accepted with held post bytes", SEND_OK, ops->finish(ctx, sess));
+    check("finNP finish defers SHUT_WR while post bytes are held", 1, tio.shutdowns == 0);
+    int next = -1;
+    check("finNP due ok", SEND_OK, drive_due(ops, sess, mono_ms_now(), &next));
+    check("finNP still no early shutdown before reply", 1, tio.shutdowns == 0);
+    uint8_t got[512];
+    check("finNP server receives original flight once", 0,
+          cfd >= 0 ? recv_full(cfd, got, sizeof dsy_hello_rutracker) : -1);
+    check("finNP server flight exact", 1,
+          memcmp(got, dsy_hello_rutracker, sizeof dsy_hello_rutracker) == 0);
+    uint8_t probe = 0;
+    ssize_t early = cfd >= 0 ? recv(cfd, &probe, 1, MSG_DONTWAIT) : 0;
+    check("finNP post bytes held until reply", 1, early < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    check("finNP no EOF before reply", 1, tio.shutdowns == 0);
+    static const uint8_t srv_reply[] = { 0x16, 0x03, 0x03, 0x00, 0x01, 0x02 };
+    check("finNP server reply send", 0, cfd >= 0 ? send_full(cfd, srv_reply, sizeof srv_reply) : -1);
+    unsigned char rbuf[128];
+    const unsigned char *rd = NULL;
+    int rn = read_some(ops, ctx, sess, rbuf, sizeof rbuf, &rd);
+    check("finNP read reply after continuation", (int)sizeof srv_reply, rn);
+    check("finNP due flush sends post bytes and FIN", SEND_OK,
+          drive_due(ops, sess, mono_ms_now(), &next));
+    check("finNP shutdown called once after post bytes", 1, tio.shutdowns == 1);
+    check("finNP server receives post bytes once", 0, cfd >= 0 ? recv_full(cfd, got, post_n) : -1);
+    check("finNP post bytes exact", 1, memcmp(got, post, post_n) == 0);
+    check("finNP server sees EOF after post bytes", 0, cfd >= 0 ? wait_eof(cfd) : -1);
+    uint32_t w = 0, l = 0;
+    uint32_t dsw = 0, dsn = 0;
+    check("finNP D2 stat unchanged (preseed only)", 0,
+          snapshot_d2_stat(rt, "rutracker.org", &dsw, &dsn));
+    check("finNP D2 stat exact s=1 n=1", 1, dsw == 1 && dsn == 1);
+    check("finNP D1 slot0 win recorded", 1,
+          count_d1_slot0_rows(rt, &w, &l) == 1 && w == 1 && l == 0);
+    check_pool_empty(rt, "finNP after flush");
+    ops->close(sess);
+    check("finNP close does not repeat shutdown", 1, tio.shutdowns == 1);
+    check_pool_empty(rt, "finNP close");
+    check_ledger_clean(rt, "finNP close");
+    if (cfd >= 0) close(cfd);
+    free(sess);
+    close(lfd);
+    return 0;
+}
+
 int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn ready, void *arg);
 int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn ready, void *arg) {
     (void)tc;
@@ -1397,6 +1580,12 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
         return scenario_pool_full(d->ops, d->ctx, (void *)d->ctx);
     case SC_D2_FIN:
         return scenario_d2_fin(d->ops, d->ctx, (void *)d->ctx);
+    case SC_D2_FIN_APPLIED:
+        return scenario_d2_fin_applied(d->ops, d->ctx, (void *)d->ctx);
+    case SC_D2_FIN_RETRY:
+        return scenario_d2_fin_retry(d->ops, d->ctx, (void *)d->ctx);
+    case SC_D2_FIN_NA_POST:
+        return scenario_d2_fin_na_post(d->ops, d->ctx, (void *)d->ctx);
     default:
         return 1;
     }
@@ -1527,10 +1716,13 @@ int main(void) {
     run_case("transport-retry", SC_D2_TRANSPORT_RETRY, flow_fix, false, true, false, false, true, false);
     run_case("no-post-replay", SC_D2_NO_POST_REPLAY, flow_fix, false, true, false, false, true, false);
     run_case("raw-lease", SC_D2_RAW_LEASE, raw_exec_fix, true, true, false, true, false, true);
-    run_case("stale-active", SC_D2_STALE_ACTIVE, flow_fix, false, false, false, false, false, false);
-    run_case("stale-verdict", SC_D2_STALE_VERDICT, flow_fix, false, false, false, false, false, false);
+    run_case("stale-active", SC_D2_STALE_ACTIVE, flow_fix, false, true, false, false, false, false);
+    run_case("stale-verdict", SC_D2_STALE_VERDICT, flow_fix, false, true, false, false, false, false);
     run_case("pool-full", SC_D2_POOL_FULL, flow_fix, false, false, false, false, false, false);
     run_case("fin-local", SC_D2_FIN, raw_exec_fix, true, true, true, false, false, false);
     run_case("fin-na", SC_D2_FIN, D2_TLSREC_FIXTURE, false, true, false, false, false, false);
+    run_case("fin-applied", SC_D2_FIN_APPLIED, flow_fix, false, true, false, false, false, false);
+    run_case("fin-retry", SC_D2_FIN_RETRY, flow_fix, false, true, false, false, true, false);
+    run_case("fin-na-post", SC_D2_FIN_NA_POST, D2_TLSREC_FIXTURE, false, true, false, false, false, false);
     return unit_done("dsypolicyd2livematch");
 }
