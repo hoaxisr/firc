@@ -1,25 +1,30 @@
 # Desync2 PR-6: unified Auto policy contract and design record
 
 This document records the integrated PR-6 contract as implemented through
-integration HEAD `f07ea6353081e6836a997ee09b99b7a86d539f9e`
-(`fix(desync2): stream policy load, harden shutdown/clear and fix WP4 live
-edges`), which adds independent-audit fixes on top of WP4 `d8d4046`.  The
-branch `desync2/pr-6-policy` was pushed to the fork at docs cherry-pick
-`019a4daf04a3923ed6f15cca623380aaf1458415` (`docs(desync2): add PR-6
-contract, test matrix and provenance`, on top of `f07ea63`).  The follow-up
-documentation update on `desync2/pr-6-docs` (on top of `4e06ac0`) changes only
-`docs/desync2/PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, and
-`PR-6-PROVENANCE.md`; it changes no production source, test, fixture,
-Makefile, README, swagger, workflow, or plan file, and it ran no test,
+final production HEAD `940e01f9259044eef30495865d7b70ab804cc393`
+(`fix(desync2): defer D2 pool arena free to runtime teardown`), one file
+(`dsypolicy_rt.c`) on top of `f6ac34ae735c705acd272d4e65c0ef2481fc42d9`
+(test-only glibc portability; production code identical to
+`905aa58aa0ac84051ed3566c915b23edd506d021`).  The integration lineage is
+`... d8d4046 (WP4) -> f07ea63 (audit fixes) -> 019a4da (docs cherry-pick of
+4e06ac0) -> 699567a (stack due re-arm) -> 905aa58 (FIN/post bytes + test
+hardening) -> f6ac34a (test-only glibc portability) -> 940e01f (D2 pool arena
+free deferral)`.  The follow-up documentation commits on `desync2/pr-6-docs`
+(stage 1 `11ba8b3` and this stage-2 refresh, both on top of `4e06ac0`) change
+only `docs/desync2/PR-6-CONTRACT.md`, `PR-6-TEST-MATRIX.md`, and
+`PR-6-PROVENANCE.md`; they change no production source, test, fixture,
+Makefile, README, swagger, workflow, or plan file, and they ran no test,
 harness, or CI job.  Reported test/verification counts are recorded in
-`PR-6-TEST-MATRIX.md` as source-level/actual-VM/reported evidence, not as
-reruns by this docs update.
+`PR-6-TEST-MATRIX.md` as source-level/actual-VM/verifier-reported evidence,
+not as reruns by this docs update.
 
 Status vocabulary used below:
 
-- **Implemented at f07ea63** — present in the tracked source/tests through
-  integration HEAD `f07ea63` (including the `d8d4046` WP4 live D2 work and
-  the `f07ea63` audit fixes).
+- **Implemented at 940e01f** — present in the tracked source/tests through
+  final production HEAD `940e01f` (including `d8d4046` WP4 live D2,
+  `f07ea63` audit fixes, `699567a` stack due re-arm, `905aa58` FIN/post-byte
+  fixes, test-only `f6ac34a` portability changes, and `940e01f` D2 pool arena
+  teardown deferral).
 - **Non-production switch** — behavior reachable only when the `fircd`
   environment sets `FIRC_DESYNC_POLICY=1`; default Auto remains legacy Desync1
   and is unchanged.
@@ -33,7 +38,9 @@ PR-6 commit chain (the provenance record with original pre-rebase SHAs is in
 5b56978 -> af2ef14 -> 33c53a3 -> 760585b -> 4269866 -> e864cd8 -> d26489b ->
 8f801bd (T1) -> 4956c42 (B1) -> a554697 (test UAF fix) -> 0722762 (policy
 state/sweep fix) -> d8d4046 (WP4 live D2) -> f07ea63 (audit fixes) ->
-019a4da (docs cherry-pick)`
+019a4da (docs cherry-pick) -> 699567a (stack due re-arm) -> 905aa58 (FIN/post
+bytes + test hardening) -> f6ac34a (test-only glibc portability) -> 940e01f
+(D2 pool arena teardown deferral)`
 
 The commits `5b56978` through `d26489b` are the PR-5 docs finalization and
 PR-4/5 CI portability/supervisor-test follow-ups that sit between frontend
@@ -45,7 +52,7 @@ and `PR-6-7_IMPLEMENTATION_MAP.md` (§1–§4).
 
 ## 1. Scope and PR-6 boundary
 
-**Implemented at f07ea63 (behind `FIRC_DESYNC_POLICY=1` unless noted).**
+**Implemented at 940e01f (behind `FIRC_DESYNC_POLICY=1` unless noted).**
 
 PR-6 adds the unified Auto policy path for D1 and live D2 candidates while
 keeping the legacy Desync1 Auto path as the default:
@@ -78,7 +85,23 @@ keeping the legacy Desync1 Auto path as the default:
   retry after saver snapshot cap pressure, wall-clock cooldown/verdict
   timestamps, removal of the deferred-redial window, and deferred client FIN
   preservation through passthrough/continuation paths (see §3.2, §3.5, §5.2,
-  §6.2, §7.3).
+  §6.2, §7.3);
+- WP4 re-audit fixes: `699567a` re-arms the stack's due watch after a dialer
+  redial (`stack.c conn_redial`: `c->no_due = 0; c->fm_wait =
+  g_dl->ops->due ? 2 : 0` after successful `conn_submit`, with `tunnelmatch`
+  regression `t_due_redial_rearms_loop_watch`); `905aa58` defers client FIN
+  behind held post bytes in non-`PH_D2` `dsy_finish`, flushes held post bytes
+  before checking `fin_want` in `PH_PASS`/`PH_PLAYED`/`PH_RELAY`/`PH_SEAL`,
+  closes the D1 continuation half-close-with-buffered-post-bytes defect, and
+  hardens WP4 tests (`fin-applied`/`fin-retry`/`fin-na-post`, injected
+  `d2_io` close tracking via `fd_closed_via_tio`); `f6ac34a` is a test-only
+  glibc `-Werror` portability fix (production code identical to `905aa58`;
+  see §7.3, §7.4); `940e01f` defers the D2 pool backing-arena `free()` to
+  `dsypolicy_rt_free` (shutdown still destroys `d2_pool` under `d2_mu` when
+  `live_blocks == 0`, but no longer frees `d2_arena`, so a signal-owned stop
+  that `_exit(0)`s after bounded `stack_stop` leaves the arena valid until
+  process exit; normal teardown frees it once after `stack_run` joins; see
+  §3.5, §7.2).
 
 **Non-production switch `FIRC_DESYNC_POLICY=1`:**
 
@@ -392,21 +415,29 @@ unchanged and not called by the policy path:
 - Periodic/stop save errors: surfaced via `policy` event/`policyError`; stop
   performs final forced save (`pol_shutdown` → hooks shutdown → saver
   `stop(final_save=1)` join) and logs a warning on failure.
-- Shutdown ownership (`f07ea63`): `dsypolicy_rt_shutdown` uses a state
-  machine 0/1/2 plus `shutdown_cv`: `state 2` returns immediately; `state 1`
-  (a concurrent caller, e.g. signal stop waiter vs main teardown) waits on
-  `shutdown_cv` until the first shutdown completes before returning; the
-  owner performs final save, stops learner, frees the D2 pool only when no
-  live pool blocks remain (normal teardown closes sessions first), finalizes
-  saver/policy, then sets state 2 and broadcasts.  In `main.c`
+- Shutdown ownership (`f07ea63` + `940e01f`): `dsypolicy_rt_shutdown` uses a
+  state machine 0/1/2 plus `shutdown_cv`: `state 2` returns immediately;
+  `state 1` (a concurrent caller, e.g. signal stop waiter vs main teardown)
+  waits on `shutdown_cv` until the first shutdown completes before returning;
+  the owner performs final save, stops learner, finalizes saver/policy, then
+  sets state 2 and broadcasts.  D2 pool teardown under `d2_mu`: when
+  `d2_pool_inited && d2_pool.live_blocks == 0` shutdown calls
+  `d2_pool_destroy(&rt->d2_pool)` and sets `d2_pool_inited = 0` (normal
+  teardown closes sessions first), but **`940e01f` keeps the backing
+  `d2_arena` allocated until `dsypolicy_rt_free`** (removed
+  `free(rt->d2_arena)`/NULL from shutdown): a signal-owned stop runs shutdown
+  after bounded `stack_stop(200)` and `_exit(0)`s without free, so the arena
+  stays valid until `_exit`; normal teardown calls `dsypolicy_rt_free` after
+  `stack_run` joins and frees the arena once; post-shutdown pool stats remain
+  `-1` and init-failure paths free the arena normally.  In `main.c`
   `policy_stop_begin` runs before `stack_stop(200)`; if a signal begins the
   stop, `policy_stop_hook` after `stack_stop` owns `desync_tunnel_stop()`
   and `_exit(0)` while main waits without freeing rt/registry; if main is
   already tearing down, the waiter waits for `g_pol_main_done` before
   `_exit(0)`; main sets `g_pol_main_done` after shutdown/free/registry
   release.  `desync_tunnel_run_policy` no longer calls an inner stop on
-  return.  `dsypolicy_rt_free` is called after the completed shutdown and
-  releases policy, saver, candidate arrays, pool, `shutdown_cv` and mutexes
+  return.  `dsypolicy_rt_free` is called after completed shutdown and releases
+  policy, saver, candidate arrays, arena/pool, `shutdown_cv` and mutexes
   (never frees the borrowed registry).  `dsypolicyrtmatch` covers this with
   `test_concurrent_shutdown_waits` (second caller waits >= 30 ms while a
   learner-stop stub delays the first by 80 ms).
@@ -870,8 +901,12 @@ registry:
   engine OS RNG), optional `d2_test_dport` for tests;
 - pool stats accessor (`dsypolicy_rt_d2_pool_stats`), raw ledger accessor,
   hook setters; D2 context is torn down on shutdown/free after sessions close
-  attempts; shutdown frees the pool only if `live_blocks == 0`; runtime holds
-  no registry ownership.
+  attempts.  Shutdown under `d2_mu` calls `d2_pool_destroy` and clears
+  `d2_pool_inited` when `live_blocks == 0`, while `940e01f` defers freeing the
+  backing `d2_arena` to `dsypolicy_rt_free` so a signal-owned stop that
+  `_exit(0)`s after `stack_stop` leaves the arena valid until process exit
+  and normal teardown frees it once after `stack_run` joins; runtime holds no
+  registry ownership.
 
 ### 7.3 Live D2 attempt lifecycle and result mapping (`dsydial.c`)
 
@@ -974,18 +1009,39 @@ D1-only).
     clears `fin_want` on success and a failure aborts; after APPLIED/relay,
     shutdown goes through `dsy_shutdown_write` (runtime D2 io table when in
     policy D2 mode).
-  - Deferred client FIN preservation (`f07ea63`, `dsy_shutdown_write` +
-    `dsy_flush_fin_if_idle`): if the client half-closed (FIN) during a D2
-    attempt and the flow leaves `PH_D2` without an APPLIED engine finish
-    (passthrough, `LOCAL_ERROR_CLEAN`, `NOT_APPLICABLE`, or D1/fallback
-    continuation after replay), `fin_want` remains pending until all queued
-    first-flight/post bytes have been flushed, then `shutdown(fd, SHUT_WR)`
-    is sent exactly once and `fin_want` is cleared; `dsy_passthru_d2`,
-    D1/slot-0/fallback play paths and `dsy_due_core` (when `PH_PASS`/
-    `PH_PLAYED` and idle) invoke `dsy_flush_fin_if_idle`.  New WP4 loopback
-    scenarios `fin-local` and `fin-na` (`SC_D2_FIN`) verify the server sees the
-    exact flight followed by EOF, exactly one shutdown, unchanged stats and
-    clean pool/raw ledger.
+  - Deferred client FIN preservation (`f07ea63` + `905aa58`,
+    `dsy_shutdown_write` + `dsy_flush_fin_if_idle`): if the client
+    half-closed (FIN) during a D2 attempt and the flow leaves `PH_D2` without
+    an APPLIED engine finish (passthrough, `LOCAL_ERROR_CLEAN`,
+    `NOT_APPLICABLE`, or D1/fallback continuation after replay), `fin_want`
+    remains pending until all queued first-flight/post bytes have been
+    flushed, then `shutdown(fd, SHUT_WR)` is sent exactly once and `fin_want`
+    is cleared; `dsy_passthru_d2`, D1/slot-0/fallback play paths and
+    `dsy_due_core` invoke `dsy_flush_fin_if_idle`.  `905aa58` applies the same
+    deferral to all non-`PH_D2` `dsy_finish` calls: `dsy_finish` records
+    `fin_want = 1` and calls `dsy_flush_fin_if_idle()` (sends `SHUT_WR`
+    immediately when no `out`/post bytes are pending, defers otherwise);
+    `dsy_due_core` flushes held post bytes in `PH_RELAY`/`PH_SEAL` first and
+    then checks `fin_want` in `PH_PASS`, `PH_PLAYED`, `PH_RELAY`, and
+    `PH_SEAL` (active `PH_D2` engine finish on APPLIED unchanged).  This also
+    fixes the previously pre-existing D1 continuation half-close defect where
+    buffered post bytes could be dropped/EOF sent early.  WP4 loopback
+    scenarios `fin-local`, `fin-na` (`SC_D2_FIN`), `fin-applied`, `fin-retry`
+    and `fin-na-post`: `fin-applied` verifies deferred `SHUT_WR` while an
+    attempt is active and one APPLIED engine finish -> server flight+EOF,
+    one shutdown, no duplicate on close, clean pool/ledger; `fin-retry`
+    verifies FIN active + transport failure direct `SEND_REDIAL`, old fd
+    closed, D2 row 1 win/1 loss, new connection D1 slot-0 replay flight+EOF,
+    server reply after half-close, D1 win, one shutdown total; `fin-na-post`
+    verifies NA->D1 continuation with held post bytes, no early SHUT_WR/EOF/
+    post before reply, reply + due flushes post bytes exactly once then
+    `SHUT_WR` once and EOF, D1 win, D2 preseed stat unchanged (`s=1 n=1`).
+    Tests inject `d2_io` (`inject_io=true` for stale cases too) and use
+    `fd_closed_via_tio(ops, sess, oldfd, closes_before)` asserting close-count
+    delta +1, `last_close_fd == oldfd`, `last_close_rc == 0`, and
+    `ops->fd(sess) == -1` instead of a bare `fcntl(oldfd)` (a saver thread may
+    reuse the freed fd number for a policy temp file, which caused an
+    intermittent ASan-only `fd_is_closed` flake).
   - `dsy_read` while `PH_D2`: stale generation cancels; server-first handled
     before commit; otherwise advances one due step and then reads/classifies
     the first reply; stale win/alert verdict after clear closes the mutated fd
@@ -1012,7 +1068,29 @@ D1-only).
   `g_rt`/policy mode and keep their own ownership/argv/no-policy behavior;
   legacy Auto without the switch never enters policy code.
 
-## 8. Memory budgets and caps (actual constants at f07ea63)
+### 7.4 Stack/dialer redial re-arm contract (`699567a`)
+
+WP4 re-audit on `f07ea63` found that returning `SEND_REDIAL` directly from
+`due` on a fresh connection with no due watch (`c->fm_wait == 0`) left the
+replayed connection with no timer armed after the connector replayed the
+first flight, so a `PH_PLAYED` trial/retry/fallback deadline or further
+raw/D2 attempt steps could stall.  `699567a` fixes this in
+`src/tunvless/src/tunnel/stack.c` (`conn_redial`): after successful
+`conn_submit`, it clears `c->no_due = 0` and sets
+`c->fm_wait = g_dl->ops->due ? 2 : 0`.  Thus a redial from `due`/read/send
+re-arms the loop's due watch once the connector finishes and the live loop
+calls the dialer's `due` again (e.g. `next_ms = 40` then clearing when due
+reports no timer).  The committed `tunnelmatch` regression
+`t_due_redial_rearms_loop_watch` uses copied tk ops with a custom `due`
+(send→due returns `SEND_REDIAL` with `fm_wait == 0` before the fix) and
+asserts `fm_wait == 2` immediately after redial, due calls 1→2→3, the 40 ms
+re-arm/clear behavior and no extra calls; the old stack fails that check
+(`due calls 1 phase 1 pending 0 fd 34 fm_wait 0`) and the fixed stack passes
+it.  `tunnelmatch` reported 1142 checks ok plus one known pre-existing
+Alpine-only failure (`no connector threads: SYN refused, no SYN-ACK sent`);
+all other stack/due/redial checks pass (see `PR-6-TEST-MATRIX.md`).
+
+## 8. Memory budgets and caps (actual constants at 940e01f)
 
 These are structural/accounted limits, not RSS measurements; allocator
 metadata, small control headers, TLS/pthread runtime overhead and kernel
@@ -1139,25 +1217,68 @@ supervisor B-4 ledger/last-good machinery without changing them.
   raw/full e2e is unverified locally (qemu-user cross is not a performance or
   device claim).  In the verification environment used for the reports,
   backend B1 ASan/TSan could not run in the Alpine VM (musl caveats include
-  pre-existing proxy.c warnings; sanitizers unavailable there) while
-  T1/WP4 tunvless clang ASan runs were reported; new PR-6 tunvless tests are
-  in `UNIT`/`make test` but were not added to the `tunvless_cross` qemu test
-  list in `.github/workflows/check-c.yml` at f07ea63.  A full tunvless
-  `-Werror` build on `f07ea63` was reported clean; actual VM runs on
-  `f07ea63` reported `dsypolicyrtmatch` 182/0 and `dsypolicyd2livematch`
-  337/0 plus the other policy suites (see `PR-6-TEST-MATRIX.md`).  Branch
-  `desync2/pr-6-policy` was pushed to the fork at `019a4da`; CI run
-  `50424642404` was dispatched and still in progress at documentation time,
-  and independent audit follow-ups/verifier were pending.  No CI pass, final
-  GO, or final independent-audit result is claimed here.
-- **Audit blockers resolved in `f07ea63` (not limitations anymore):** the
-  previous full-document staging/live-deep-copy reload failure for large
-  policy states, shutdown/free race between signal waiter and main teardown,
-  spurious clear `POL_ERR_CAP` under a pinning saver snapshot, monotonic/wall
-  cooldown clock mismatch, deferred-redial window, and lost client FIN on
-  D2 passthrough/continuation paths are fixed in `f07ea63` with tests
-  (`test_large_policy_reload_roundtrip`, `test_concurrent_shutdown_waits`,
-  `test_clear_waits_for_snapshot_release`, WP4 wall-clock cooldown assertions,
-  direct `SEND_REDIAL`, `SC_D2_FIN` `fin-local`/`fin-na`, and the
-  `dsypolicymemmatch` first-context leak fix).  Remaining PR-7/device/CI
-  gates above still apply.
+  pre-existing `proxy.c` warnings; sanitizers unavailable there).  Verifier
+  runs reported tunvless `dsypolicyd2livematch` 429/0 gcc + 2× clang
+  ASan/LSan 429/0 (0 leaks/flakes), `dsypolicymemmatch` 649/0 + ASan 0 leaks,
+  and on `940e01f` delta clang ASan+LSan rt 182/0, d2live 429/0, mem 649/0
+  with no leaks.  New PR-6 tunvless tests are in `UNIT`/`make test` but were
+  not added to the `tunvless_cross` qemu test list in
+  `.github/workflows/check-c.yml` at `940e01f`.
+- **Final verifier on `f6ac34a` + delta on `940e01f` (reported, not rerun by
+  docs):** `f6ac34a` strict tunvless build 0 warnings (compat shim scratch
+  only), production hashes identical to `905aa58`; `-Werror -Wvla` clean;
+  `-Wframe-larger-than=2048` has only pre-existing >2048 frames (`worker_loop`
+  56592, `ib_apply` 8672, `sock_soft_close` 4160, `dsy_tick` 18000,
+  epoch/fallback/snapshot ~9K, main 2976; policy io/rt 0) and no new >2048
+  functions; `ldd`/readelf musl-only; `nm` 0 cJSON/yaml symbols; real policy
+  Auto e2e 74/0 with rebuilt `fircd`+`tunvless` (argv/FD198/reserve/await,
+  `/state` `policyState` active gen1, D1 row id0/engine/strategy fields,
+  running clear 204 durableGen 1→3 cleared `.policy` 4851 B flags=1
+  baseline=71 entries=0 CRC `d7d9e4ef`, stopped 23 B tombstone CRC
+  `c7bab722`, switch-back/legacy unchanged).  `940e01f` delta: strict
+  tunvless build clean (`out/tunvless`; backend unchanged), `dsypolicyrtmatch`
+  182/0, `dsypolicyd2livematch` 429/0, `dsypolicymemmatch` 649/0,
+  `dsypolicy_rt.c` `-Werror -Wvla -Wframe-larger-than=2048` clean with 0
+  >2048 functions, clang ASan+LSan rt 182/d2live 429/mem 649 all no leaks,
+  real policy Auto e2e 74/0 unchanged, musl-only/JSON-free.  Verifier logs
+  reported at `/tmp/pr6-int-verify/logs-f6ac34a/` and delta logs for
+  `940e01f`; no test was rerun by this docs update.
+- **CI status:** CI run `50424642404` on `019a4da` finished **FAILURE with
+  10/11 jobs SUCCESS**: Build/test/sanitize (host), Desync2 flow-only netns
+  e2e, Desync2 PR-5 raw netns e2e, Unit tests big-endian mips (qemu-user),
+  tunvless cross (aarch64/mipsel/mips), Differential/regression, API
+  reference, and Cross-build skeleton (mipsel) all succeeded.  The only
+  failure was the `tunvless` job at unit-test compile due glibc `-Werror`
+  warnings in `dsymemimportmatch.c` (`(void)truncate` `warn_unused_result`
+  and `char p[256]` snprintf), which skipped its ASan/e2e steps; `f6ac34a`
+  fixes those test warnings and affected tests pass.  **A new final CI run on
+  `940e01f` + docs has NOT YET BEEN RUN — PENDING (not yet dispatched on
+  final HEAD + docs).**  No final CI green claim is made.
+- **Audit status:** all follow-up audits are **GO**: T1+B1 independent audit
+  follow-up on `f07ea63`/`019a4da` is **GO** (all four prior blockers fixed;
+  scratch repros/differential 5167 checks ASan+UBSan+LSan clean; residual
+  notes: no committed direct streaming-reader tests beyond runtime tests
+  (non-blocking), signal-owned main parks on stop_waiter `_exit` safe,
+  failed running clear emits `dsy reset` before durability documented, WP4
+  signal-owned shutdown D2 pool/arena note checked separately).  WP4/stack
+  follow-up audit on `905aa58` is **GO** (all blockers closed: stack due
+  rearm sound across all `SEND_REDIAL` paths and new test catches old code;
+  FIN deferral/applied/retry/na-post sound and tests exercise deferred
+  `fin_want`; flake fix sound; signal-owned shutdown D2 pool arena assessed
+  non-blocking and hardening applied).  Delta re-audit on `940e01f` is
+  **GO** (signal path arena valid until `_exit`, post-shutdown pool NULL/stats
+  -1 preserved, normal free once, init failures free, no leak/double-free;
+  rt 182/0, d2live 429/0, mem 649/0).  `11ba8b3` and this stage-2 docs
+  refresh are not yet cherry-picked into integration at doc time; final CI is
+  pending.
+- **Fixes landed since `f07ea63` (not open limitations):** `699567a` stack
+  `conn_redial` due-watch re-arm (`t_due_redial_rearms_loop_watch`), `905aa58`
+  client FIN deferral behind held post bytes in non-`PH_D2` `dsy_finish` and
+  due ordering (`fin-applied`/`fin-retry`/`fin-na-post`; closes D1
+  continuation buffered-post-bytes half-close defect) plus injected-`d2_io`
+  close tracking (`fd_closed_via_tio`) eliminating the ASan stale-fd flake,
+  test-only `f6ac34a` glibc `-Werror` portability fixes, and `940e01f`
+  deferring D2 pool backing-arena free to `dsypolicy_rt_free` (shutdown still
+  destroys the pool under `d2_mu` when empty; signal-owned `_exit` path keeps
+  arena valid until exit; normal teardown frees once).  Remaining
+  PR-7/device/final-CI gates above still apply.
