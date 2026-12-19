@@ -2546,6 +2546,7 @@ struct pol_io_saver {
     unsigned long cancel_seq;
     int dirty_pending;
     int force_pending;
+    int in_flight;
     uint64_t clear_barrier;
     int barrier_done;
     firc_policy_io_result_t barrier_result;
@@ -2993,6 +2994,7 @@ static void *saver_thread_main(void *arg)
         attempt_force_seq = s->force_seq;
         s->dirty_pending = 0;
         s->force_pending = 0;
+        s->in_flight = 1;
         pthread_mutex_unlock(&s->mu);
 
         uint64_t gen = 0;
@@ -3079,6 +3081,16 @@ static void *saver_thread_main(void *arg)
                 s->force_pending = 1;
             }
         }
+        /* A barrier raised while this attempt was in flight must never be
+         * stranded: if this non-discarded result predates the barrier (the
+         * narrow rename race after the last abort check), retry the current
+         * generation immediately.  Discarded attempts already set pending
+         * above. */
+        if (!ar.discarded && s->clear_barrier > 0 && gen < s->clear_barrier && !s->stopping) {
+            s->dirty_pending = 1;
+            s->force_pending = 1;
+        }
+        s->in_flight = 0;
         pthread_cond_broadcast(&s->cv);
         int discarded = ar.discarded;
         pthread_mutex_unlock(&s->mu);
@@ -3258,16 +3270,35 @@ void pol_io_saver_clear_barrier(pol_io_saver_t *s, uint64_t clear_gen)
     pthread_mutex_lock(&s->mu);
     if (clear_gen > 0 && clear_gen >= s->clear_barrier) {
         s->clear_barrier = clear_gen;
-        s->barrier_done = 0;
-        s->barrier_result = FIRC_POLICY_IO_FAILED;
-        s->barrier_errno = 0;
-        s->barrier_why[0] = '\0';
+        int durable_ok = s->durable_gen >= clear_gen && s->have_result &&
+                         s->result_status == FIRC_POLICY_IO_OK && s->result_gen >= clear_gen;
+        if (durable_ok) {
+            /* The requested generation is already durably on disk (e.g. the
+             * clear save triggered by pol_clear_begin finished before the
+             * runtime raised the barrier).  Do not request a redundant save:
+             * a post-barrier rename could race with readers of .policy. */
+            s->barrier_done = 1;
+            s->barrier_result = FIRC_POLICY_IO_OK;
+            s->barrier_errno = 0;
+            s->barrier_why[0] = '\0';
+        } else {
+            s->barrier_done = 0;
+            s->barrier_result = FIRC_POLICY_IO_FAILED;
+            s->barrier_errno = 0;
+            s->barrier_why[0] = '\0';
+            /* If an attempt is already in flight, let its completion satisfy
+             * this barrier or schedule exactly one retry (discard/gen<barrier
+             * paths above).  Bumping req/force seq here would always schedule
+             * a second save after a successful in-flight attempt. */
+            if (!s->in_flight) {
+                s->req_seq++;
+                s->force_seq++;
+                s->dirty_pending = 1;
+                s->force_pending = 1;
+            }
+        }
+        pthread_cond_broadcast(&s->cv);
     }
-    s->req_seq++;
-    s->force_seq++;
-    s->dirty_pending = 1;
-    s->force_pending = 1;
-    pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
 }
 

@@ -33,11 +33,11 @@
 
 static int g_learner_starts;
 static int g_fallback_down_calls;
-static volatile int g_shutdown_entered;
+static int g_shutdown_entered;
 static int g_shutdown_delay_us;
 
 void dsylearn_stop(void) {
-    g_shutdown_entered = 1;
+    __atomic_store_n(&g_shutdown_entered, 1, __ATOMIC_RELEASE);
     if (g_shutdown_delay_us > 0) usleep((useconds_t)g_shutdown_delay_us);
 }
 int dsylearn_start_provider(const struct dsyl_provider *prov, uint32_t mark) {
@@ -1006,12 +1006,14 @@ static void test_concurrent_shutdown_waits(void) {
     check("shut init", 0, rc);
     if (rc == 0) {
         check("shut learner start", 0, dsypolicy_rt_learner_start(rt, 0));
-        g_shutdown_entered = 0;
+        __atomic_store_n(&g_shutdown_entered, 0, __ATOMIC_RELAXED);
         g_shutdown_delay_us = 80000;
         pthread_t th;
         check("shut thread create", 0, pthread_create(&th, NULL, shutdown_thread, rt));
-        for (int i = 0; i < 1000 && !g_shutdown_entered; i++) usleep(1000);
-        check("shut thread entered learner stop", 1, g_shutdown_entered != 0);
+        for (int i = 0; i < 1000 && !__atomic_load_n(&g_shutdown_entered, __ATOMIC_ACQUIRE); i++)
+            usleep(1000);
+        check("shut thread entered learner stop", 1,
+              __atomic_load_n(&g_shutdown_entered, __ATOMIC_ACQUIRE) != 0);
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         dsypolicy_rt_shutdown(rt);

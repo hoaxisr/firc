@@ -912,6 +912,31 @@ static void saver_clear_barrier(void) {
     r = pol_io_saver_wait_gen(s, 5, &st);
     check("clear barrier pre-rename retry OK", FIRC_POLICY_IO_OK, r);
     check("clear barrier retry file g5", 1, file_is_token(g_path, "g5"));
+
+    /* Barrier for an already durable generation must not schedule a redundant
+     * post-barrier rename that could race with .policy readers. */
+    int enc_before = p.encode_calls;
+    pol_io_saver_clear_barrier(s, 5);
+    r = pol_io_saver_wait_gen(s, 5, &st);
+    check("clear barrier already durable OK", FIRC_POLICY_IO_OK, r);
+    sleep_ms(20);
+    check("clear barrier already durable no extra encode", enc_before, p.encode_calls);
+
+    /* A request already in flight when the barrier is raised satisfies the
+     * barrier with exactly one encode (no second post-barrier save). */
+    prov_publish(&p, &gen); /* gen6 */
+    prov_block_next(&p);
+    enc_before = p.encode_calls;
+    pol_io_saver_request(s, 1);
+    prov_block_wait(&p);
+    pol_io_saver_clear_barrier(s, 6);
+    prov_block_release(&p);
+    r = pol_io_saver_wait_gen(s, 6, &st);
+    check("clear barrier in-flight OK", FIRC_POLICY_IO_OK, r);
+    check("clear barrier in-flight durable gen6", 6, (long)st.durable_gen);
+    sleep_ms(20);
+    check("clear barrier in-flight exactly one encode", enc_before + 1, p.encode_calls);
+    check("clear barrier in-flight file g6", 1, file_is_token(g_path, "g6"));
     check("clear stop", FIRC_POLICY_IO_OK, pol_io_saver_stop(s, 0, why, sizeof why));
     pol_io_saver_destroy(s);
     sfs_destroy(&fs);

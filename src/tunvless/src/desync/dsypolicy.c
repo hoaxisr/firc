@@ -3102,7 +3102,17 @@ int pol_fallback_set(struct pol_ctx *p, int up) {
 
 int pol_fallback_up(const struct pol_ctx *p) { return p != NULL ? p->fallback_up : 0; }
 
-uint32_t pol_generation(const struct pol_ctx *p) { return p != NULL ? p->gen : 0u; }
+uint32_t pol_generation(const struct pol_ctx *p) {
+    if (p == NULL) { return 0u; }
+    /* p->gen is mutated under p->mu by clear/epoch; callers include learner
+     * workers and the dialer flow path, so read it under the same lock.  The
+     * const qualifier is API-level only: the mutex itself is not modified. */
+    struct pol_ctx *mp = (struct pol_ctx *)p;
+    pthread_mutex_lock(&mp->mu);
+    uint32_t gen = mp->gen;
+    pthread_mutex_unlock(&mp->mu);
+    return gen;
+}
 
 int pol_request_save(struct pol_ctx *p, int force) {
     if (p == NULL) { return POL_ERR_INVAL; }
