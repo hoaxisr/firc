@@ -258,10 +258,10 @@ TEST d2_flow_and_raw_accepted_and_invalid_rejected(void) {
     firc_strategy_snapshot_host_free(raw_host);
 
     /* A D2 ID missing from a D1-only catalog is simply not found. */
-    firc_strategy_snapshot_host_free(host);
     firc_strategy_snapshot_host_t *d1_only = strat_test_host(NULL);
     ASSERT(d1_only != NULL);
     manual_tunnel(&t, d2->id);
+    firc_strategy_snapshot_host_free(host);
     why[0] = '\0';
     ASSERT_EQ(FIRC_ERR_INVAL, firc_tunnel_strategy_check(&t, strat_test_snap(d1_only), NULL, why, sizeof why));
     ASSERT_STR_EQ("no strategy with this id", why);
