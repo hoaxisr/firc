@@ -680,9 +680,11 @@ static int sweep_provider(struct dsyl_state *l, const struct dsyl_job *j, int *s
                     break;
                 }
                 /* D2 strict: a connect network error before any strategy is
-                 * applied never writes D1 or D2 strategy statistics. */
-                if (++cfail == 2) break;
-                continue;
+                 * applied writes no D1 or D2 strategy statistics.  Stop the
+                 * sweep here so a following D1 slot-0 item cannot fall into
+                 * the legacy plain-loss recording path; won stays 0 so the
+                 * shared host backoff applies to this probe-only job. */
+                break;
             }
             cfail = 0;
             size_t hn = 0;

@@ -1216,6 +1216,47 @@ static int test_loss_backoff_local_error(void) {
     return 0;
 }
 
+static int test_connect_error_no_stats_shared_backoff(void) {
+    char flow_fix[600];
+    snprintf(flow_fix, sizeof flow_fix, "%s/d2_flow.snap", D2_TEST_FIXTURE_DIR);
+    d2_caps_t none = caps_none();
+    struct rt_case c;
+    check("conn case init", 0, case_init(&c, flow_fix, 0, &none, 0, 0));
+    if (c.rt == NULL) return 1;
+    check("conn lazy configure", 0, dsypolicy_rt_learner_configure(c.rt, 0));
+    struct pol_ctx *pol = dsypolicy_rt_pol(c.rt);
+    uint16_t d2_idx = 0, d1_idx = 0;
+    check("conn d2 idx", 0, find_d2_tcp_idx(pol, &d2_idx));
+    check("conn d1 slot0 idx", 0, find_d1_tcp_slot0(pol, &d1_idx));
+    uint16_t port = 0;
+    int lfd = make_listener(&port);
+    check("conn listener", 1, lfd >= 0);
+    if (lfd >= 0) close(lfd); /* closed loopback port: connect ECONNREFUSED */
+    uint8_t addr[4] = { 127, 0, 0, 1 };
+    check("conn submit probe", 1,
+          dsylearn_submit_probe(DSY_TCP, "conn.test", addr, port, mono_ms_now()));
+    check("conn via done", 0, wait_via_not_learning(DSY_TCP, "conn.test", 3000));
+    uint32_t s = 0, n = 0;
+    const char *rsn = NULL;
+    check("conn no D2 strategy stats", -1,
+          host_cand_stat(c.rt, "conn.test", d2_idx, &s, &n, &rsn));
+    check("conn no D1 slot0 stats", -1,
+          host_cand_stat(c.rt, "conn.test", d1_idx, &s, &n, &rsn));
+    check("conn pool/ledger clean", 1, check_pool_ledger_clean(c.rt, "connect error") == 1);
+    check("conn shared backoff blocks next probe", 0,
+          dsylearn_submit_probe(DSY_TCP, "conn.test", addr, port, mono_ms_now()));
+    {
+        bool learning = false;
+        uint64_t retry = 0;
+        check("conn via reports shared backoff", 1,
+              dsylearn_via(DSY_TCP, "conn.test", mono_ms_now(), &learning, &retry) == 1 &&
+                  !learning && retry > wall_s_now());
+    }
+    case_done(&c);
+    check("conn threads zero after shutdown", 0, count_threads_named("dsylearn"));
+    return 0;
+}
+
 static int test_raw_probe_lease_handoff(void) {
     char raw_fix[600];
     snprintf(raw_fix, sizeof raw_fix, "%s/d2_raw_exec.snap", D2_TEST_FIXTURE_DIR);
@@ -1270,6 +1311,7 @@ int main(void) {
     test_fallback_down_suppresses_and_inflight_completes();
     test_clear_epoch_stale_inflight();
     test_loss_backoff_local_error();
+    test_connect_error_no_stats_shared_backoff();
     test_raw_probe_lease_handoff();
     return unit_done("dsyprobe_d2match");
 }

@@ -335,6 +335,21 @@ Budget/counter reference (values are the map's structural budgets, not measureme
 | Process resources (summed) | No numeric threshold before baseline: per-process and summed `tunvless` (`--desync`) + `fircd` RSS/HWM/CPU/fds/threads vs direct tunnel/D1 legacy baseline; no unexplained growth/leak; D1/neighbor unaffected | Baseline-first policy (see §7) | `sampler.sh` summary + `per-pid.tsv`; PR-0 script summary when provided; box CPU context. |
 | MIPS/MIPSEL 3.4 | Same budgets on device; raw unavailable locally without caps/NO_WP → explicit refusal, no socket-only fallback; flow-only D2 works | Cross builds/QEMU-user tests + real device | Harness runs same scenarios; raw-refusal recorded explicitly; flow-only RSS/HWM/CPU captured. |
 
+**PR-7 probe accounting clarification (measured aarch64 sizes; not a device measurement):**
+the learner side adds no per-probe heap scratch beyond the existing shared 4,096-byte TLS
+ClientHello buffer per learner worker (reused for the D2 control hello; no PSK/early data) plus
+small stack state; the 2×128 KiB worker stacks + `dsyl_state` + queue/items remain within the
+512 KiB learner budget.  The D2 active probe executes inside the existing runtime 1 MiB D2
+engine pool under `rt->d2_mu`: on aarch64 the pool blocks for one active probe are the existing
+64 KiB first-flight data block (`65,536 + 48 B` pool header = 65,584 B), flow plan block
+(`4,120 + 48` = 4,168 B) and attempt (`2,264 + 48` = 2,312 B) = **72,064 B** for flow-only, or
+raw plan (`5,168 + 48` = 5,216 B) instead of flow plan = **73,112 B** for raw; ≤2 concurrent
+probes peak at ≈144–146 KiB inside the 1 MiB pool and are released on every outcome.  Thus the
+inclusive engine-pool scratch per active probe is ~6.5–7.6 KiB above 64 KiB if the existing
+data block is counted; the 64 KiB-budget claim applies only to probe-specific learner scratch
+outside the already-budgeted 1 MiB engine pool.  Do not claim inclusive engine-probe scratch
+≤64 KiB without coordinated engine-pool changes; this document records the exact breakdown.
+
 ## 4. Scenario matrix (M1-M5, router-side wrapper + external hooks)
 
 All runs below are on the **router** side; load generators/drivers run externally (another host
