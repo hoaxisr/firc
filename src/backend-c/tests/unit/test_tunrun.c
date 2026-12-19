@@ -5068,6 +5068,48 @@ TEST policy_removal_cleanup_only_for_absent_id(void)
     PASS();
 }
 
+/* catches: removing a live policy Auto tunnel sweeping .policy before its child is reaped */
+TEST removed_policy_child_keeps_policy_until_reaped(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    subs_up(&f);
+    ASSERT(g_subs != NULL);
+    char cache[128], dpol[192];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    mkdir(cache, 0700);
+    snprintf(dpol, sizeof dpol, "%s/d.policy", cache);
+    setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_STDIN_DIR", f.dir, 1);
+    firc_strategy_snapshot_host_t *host = strat_test_host(NULL);
+    ASSERT(host != NULL);
+    firc_tunrun_set_strategy_host(f.run, host);
+    apply_yaml(&f, "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n");
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    put_bytes(dpol, "P", 1);
+    ASSERT_EQ(0, access(dpol, F_OK));
+    pid_t pid = last_pid(&f, "tunvless0");
+    ASSERT(pid > 0 && kill(pid, 0) == 0);
+    ASSERT_EQ(0, kill(pid, SIGSTOP));
+    apply_yaml(&f, "tunnels: []\n");
+    /* The removed child is not reaped yet: its policy file must survive the apply sweep. */
+    ASSERT_EQ(0, kill(pid, 0));
+    ASSERT_EQ(0, access(dpol, F_OK));
+    ASSERT_EQ(0, kill(pid, SIGKILL));
+    for (int i = 0; i < 40 && access(dpol, F_OK) == 0; i++) {
+        run_ms(&f, 50);
+    }
+    ASSERT_EQ(-1, access(dpol, F_OK));
+    unsetenv("FAKE_STDIN_DIR");
+    firc_tunrun_set_strategy_host(f.run, NULL);
+    firc_strategy_snapshot_host_free(host);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: the saved configuration lost from /tunnels after a refused apply, or leaking its copy */
 TEST refused_apply_keeps_the_saved_config_for_readers(void)
 {
@@ -5101,6 +5143,7 @@ SUITE(tunrun)
     RUN_TEST(policy_mode_clear_starting_returns_state);
     RUN_TEST(policy_mode_stopped_clear_tombstone_faults_and_legacy_unchanged);
     RUN_TEST(policy_removal_cleanup_only_for_absent_id);
+    RUN_TEST(removed_policy_child_keeps_policy_until_reaped);
     RUN_TEST(refused_apply_keeps_the_saved_config_for_readers);
     RUN_TEST(journal_lines_read_as_agreed);
     RUN_TEST(quiet_events_write_no_line);

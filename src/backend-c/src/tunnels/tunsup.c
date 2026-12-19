@@ -115,6 +115,10 @@ typedef struct d2_new {
     char strategy[FIRC_STRATEGY_ID_BUF];
     firc_strategy_mode_t mode;
     bool policy_auto;
+    char policy_state[8];
+    char policy_error[FIRC_POLICY_TEXT_MAX + 1];
+    bool policy_has_durable_gen;
+    uint64_t policy_durable_gen;
     char dev[16];
     uint32_t mark;
     uint32_t dfb_mark;
@@ -2412,10 +2416,27 @@ static void d2new_on_out_line(const char *line, size_t len, void *ud)
                            ev->kind == FIRC_TEV_BAD_CONFIG || ev->kind == FIRC_TEV_ACTIVE ||
                            ev->kind == FIRC_TEV_NO_NODE || ev->kind == FIRC_TEV_NODE_UP ||
                            ev->kind == FIRC_TEV_NODE_DOWN || ev->kind == FIRC_TEV_CHECK ||
-                           ev->kind == FIRC_TEV_SVC)) {
+                           ev->kind == FIRC_TEV_SVC || ev->kind == FIRC_TEV_POLICY ||
+                           ev->kind == FIRC_TEV_POLICY_OP)) {
         return;
     }
     switch (ev->kind) {
+    case FIRC_TEV_POLICY:
+        /* The overlap child emits its startup policy state before d2_prepared;
+           hold it here so promotion does not lose /state policy fields. */
+        if (!n->active) {
+            return;
+        }
+        (void)snprintf(n->policy_state, sizeof n->policy_state, "%s", ev->policy_state);
+        if (ev->policy_has_error || strcmp(ev->policy_state, "error") != 0) {
+            (void)snprintf(n->policy_error, sizeof n->policy_error, "%s",
+                           ev->policy_has_error ? ev->policy_error : "");
+        }
+        if (ev->policy_has_durable_gen) {
+            n->policy_has_durable_gen = true;
+            n->policy_durable_gen = ev->policy_durable_gen;
+        }
+        return;
     case FIRC_TEV_D2_PREPARED:
         if (n->prepared || n->failed || !n->active || n->terminating) {
             return;
@@ -3697,6 +3718,12 @@ static bool d2_promote_secondary(slot_t *sl)
     sl->run_d2 = true;
     policy_clear_cancel(sl);
     slot_policy_state_clear(sl);
+    if (n->policy_state[0] != 0) {
+        (void)snprintf(sl->st.policy_state, sizeof sl->st.policy_state, "%s", n->policy_state);
+        (void)snprintf(sl->st.policy_error, sizeof sl->st.policy_error, "%s", n->policy_error);
+        sl->st.has_policy_durable_gen = n->policy_has_durable_gen;
+        sl->st.policy_durable_gen = n->policy_durable_gen;
+    }
     sl->run_policy_auto = n->policy_auto;
     sl->d2_uid = n->uid;
     sl->d2_gen = n->gen;

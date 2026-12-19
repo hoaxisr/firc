@@ -8869,6 +8869,96 @@ TEST policy_auto_overlap_failure_rolls_back_last_good(void)
     PASS();
 }
 
+/* catches: overlap promotion dropping the promoted policy Auto child's startup policy state */
+TEST policy_auto_overlap_promotion_keeps_policy_state(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("desync");
+    setenv("FIRC_DESYNC_POLICY", "1", 1);
+    setenv("FAKE_POLICY_STATE", "active", 1);
+    setenv("FAKE_POLICY_GEN", "9", 1);
+    setenv("FAKE_POLICY_PATH", "/cache/d.policy", 1);
+    char hold[160];
+    snprintf(hold, sizeof hold, "%s/hold", g_dir);
+    char *doc_a = make_flow_doc("Policy Keep A", 1);
+    char *doc_b = make_flow_doc("Policy Keep B", 3);
+    if (doc_a == NULL || doc_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        ASSERT(doc_a != NULL && doc_b != NULL);
+    }
+    const char *docs_a[1] = {doc_a};
+    const char *docs_b[1] = {doc_b};
+    firc_strategy_snapshot_host_t *host_a = host_from_docs(docs_a, 1);
+    firc_strategy_snapshot_host_t *host_b = host_from_docs(docs_b, 1);
+    if (host_a == NULL || host_b == NULL) {
+        free(doc_a);
+        free(doc_b);
+        firc_strategy_snapshot_host_free(host_a);
+        firc_strategy_snapshot_host_free(host_b);
+        ASSERT(host_a != NULL && host_b != NULL);
+    }
+    ASSERT(host_estimate(host_a) > 0 && host_estimate(host_b) > 0);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_strategy_host(r.s, host_a);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    firc_tun_state_t st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
+    ASSERT_STR_EQ("active", st.policy_state);
+    ASSERT_STR_EQ("", st.policy_error);
+    ASSERT(st.has_policy_durable_gen);
+    ASSERT_EQ(9u, (unsigned)st.policy_durable_gen);
+    char starts[512];
+    read_file(g_starts, starts, sizeof starts);
+    pid_t old_pid = nth_pid(starts, "tunvless4", 0);
+    ASSERT(old_pid > 0 && kill(old_pid, 0) == 0);
+
+    /* Hold the overlap child before prepared; the old child keeps serving with its
+       policy fields until the new child's startup policy event is promoted. */
+    setenv("FAKE_D2_HOLD_PREPARED", hold, 1);
+    firc_tunsup_set_strategy_host(r.s, host_b);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "d"));
+    run_ms(&r, 150);
+    ASSERT_EQ(0, kill(old_pid, 0));
+    firc_admit_ledger_t led;
+    firc_tunsup_b4_ledger_for_test(r.s, &led);
+    ASSERT_EQ(2u, led.reserved_records);
+    write_text_full(hold, "go\n");
+    run_ms(&r, 1200);
+    ASSERT(gone(old_pid));
+    st = state_of(r.s, "d");
+    ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
+    ASSERT(firc_tunsup_ready(r.s, "d"));
+    ASSERT_STR_EQ("active", st.policy_state);
+    ASSERT_STR_EQ("", st.policy_error);
+    ASSERT(st.has_policy_durable_gen);
+    ASSERT_EQ(9u, (unsigned)st.policy_durable_gen);
+    firc_tun_policy_status_t ps;
+    memset(&ps, 0, sizeof ps);
+    ASSERT(firc_tunsup_policy_status(r.s, "d", &ps));
+    ASSERT_STR_EQ("active", ps.policy_state);
+    ASSERT(ps.has_policy_durable_gen && ps.policy_durable_gen == 9u);
+    read_file(g_starts, starts, sizeof starts);
+    ASSERT_EQ(2, count_starts(starts, "tunvless4"));
+
+    firc_tunsup_stop(r.s, 1000);
+    ASSERT(firc_tunsup_b4_cache_clean_for_test(r.s));
+    rec_close(&r);
+    firc_strategy_snapshot_host_free(host_a);
+    firc_strategy_snapshot_host_free(host_b);
+    free(doc_a);
+    free(doc_b);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 /* catches: clear <seq> missing/duplicated, rows not cleared on confirmed ok, or stale callbacks double-firing */
 TEST policy_auto_clear_seq_ack_and_rows_reset(void)
 {
@@ -9287,6 +9377,7 @@ int main(int argc, char **argv)
     RUN_TEST(policy_auto_bad_config_and_policy_state_events);
     RUN_TEST(policy_auto_gate_busy_refuses_second_before_spawn);
     RUN_TEST(policy_auto_overlap_failure_rolls_back_last_good);
+    RUN_TEST(policy_auto_overlap_promotion_keeps_policy_state);
     RUN_TEST(policy_auto_clear_seq_ack_and_rows_reset);
     RUN_TEST(policy_auto_clear_error_kinds_and_legacy_prefix_fallback);
     RUN_TEST(policy_auto_clear_busy_timeout_wrongseq_and_child_exit);

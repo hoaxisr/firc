@@ -32,8 +32,18 @@ firc_tunsubs_t *firc_tunsubs_new(firc_loop_t *loop, const char *cache_dir, void 
    once and is fetched now unless it is manual-only and cached. */
 void firc_tunsubs_want(firc_tunsubs_t *s, const firc_tunnels_t *t, const uint32_t *marks);
 
+/* Optional guard: called for an orphan <id>.policy with the file name and the id
+   length (the prefix before ".policy", not NUL-terminated). Returning true keeps
+   the policy file while its child is still alive or awaiting reap. */
+typedef bool (*firc_tunsubs_policy_keep_fn)(const char *name, size_t id_len, void *ud);
+
 /* Removes every cache file no subscription of any tunnel in all (enabled or not) is keyed to. */
 void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all);
+
+/* Same sweep with a guard for orphan .policy files; used by tunrun to defer the
+   removal of a removed tunnel's .policy until its child is gone/reaped. */
+void firc_tunsubs_sweep_live(firc_tunsubs_t *s, const firc_tunnels_t *all, firc_tunsubs_policy_keep_fn keep_policy,
+                             void *ud);
 
 /* Queues every pair whose interval has passed and that is neither queued nor fetching. */
 void firc_tunsubs_due(firc_tunsubs_t *s);

@@ -1158,13 +1158,27 @@ static void send_wants(firc_tunrun_t *t)
     t->router.want(w, k, t->router.ud);
 }
 
+/* A removed tunnel's .policy belongs to its child until the child is gone/reaped;
+   keep it during the immediate apply sweep and let on_reap remove it afterwards. */
+static bool keep_live_policy(const char *name, size_t id_len, void *ud)
+{
+    const firc_tunrun_t *t = ud;
+    if (t == NULL || t->sup == NULL || id_len >= 16) {
+        return false;
+    }
+    char id[16];
+    memcpy(id, name, id_len);
+    id[id_len] = 0;
+    return firc_tunsup_has_child(t->sup, id);
+}
+
 static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
 {
     (void)pid;
     firc_tunrun_t *t = ud;
     ssize_t c = find(&t->cur, id);
     if (c < 0 || !t->cur.t[c].desync) {
-        firc_tunsubs_sweep(t->subs, &t->cur);
+        firc_tunsubs_sweep_live(t->subs, &t->cur, keep_live_policy, t);
     }
     for (int k = 0; k < 2; k++) {
         ssize_t d = find_drain(t, id, k == 1);
@@ -2319,7 +2333,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     free_unheld_fields(t);
     record_wants(t, planned, named, edited);
     firc_err_t rc = push(t, true);
-    firc_tunsubs_sweep(t->subs, &t->cur);
+    firc_tunsubs_sweep_live(t->subs, &t->cur, keep_live_policy, t);
     for (size_t i = 0; i < t->cur.n; i++) {
         show_uplink(t, i);
     }

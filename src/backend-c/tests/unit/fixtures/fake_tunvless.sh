@@ -36,12 +36,23 @@ desync=
 d2=
 d2_await=
 policy=
+policy_sent=
 for a in "$@"; do
     [ "$a" = --desync ] && desync=1
     [ "$a" = --desync2-id ] && d2=1
     [ "$a" = --desync2-await-start ] && { d2=1; d2_await=1; }
     [ "$a" = --desync-policy ] && policy=1
 done
+print_policy_event() {
+    [ -n "$policy" ] || return 0
+    [ -z "$policy_sent" ] || return 0
+    if [ -n "${FAKE_POLICY_EVENTS:-}" ]; then
+        printf '%s\n' "$FAKE_POLICY_EVENTS"
+    else
+        printf '{"type":"policy","state":"%s","path":"%s","durableGen":%s,"lastSaveError":"%s"}\n' "${FAKE_POLICY_STATE:-active}" "${FAKE_POLICY_PATH:-d.policy}" "${FAKE_POLICY_GEN:-1}" "${FAKE_POLICY_SAVE_ERROR:-}"
+    fi
+    policy_sent=1
+}
 start_no=0
 [ -n "${FAKE_STARTS_OUT:-}" ] && start_no=$(( $(wc -l < "$FAKE_STARTS_OUT" 2>/dev/null || echo 0) ))
 begin() { lines=0; refused=0; count=0; CMD=$nl; }
@@ -221,6 +232,7 @@ if [ -n "$d2" ]; then
             while [ ! -e "$FAKE_D2_HOLD_PREPARED" ]; do sleep 0.02; done
         fi
         d2_read_snapshot
+        print_policy_event
         printf '{"type":"d2_prepared"}\n'
         d2_wait_start
         d2_check_started ;;
@@ -255,13 +267,7 @@ desync)
         prev=$a
     done
     printf '{"type":"ready","dev":"%s","tcpPort":%s}\n' "$3" "${FAKE_TCPPORT:-$port}"
-    if [ -n "$policy" ]; then
-        if [ -n "${FAKE_POLICY_EVENTS:-}" ]; then
-            printf '%s\n' "$FAKE_POLICY_EVENTS"
-        else
-            printf '{"type":"policy","state":"%s","path":"%s","durableGen":%s,"lastSaveError":"%s"}\n' "${FAKE_POLICY_STATE:-active}" "${FAKE_POLICY_PATH:-d.policy}" "${FAKE_POLICY_GEN:-1}" "${FAKE_POLICY_SAVE_ERROR:-}"
-        fi
-    fi
+    print_policy_event
     [ -z "${FAKE_EVENTS:-}" ] || printf '%s\n' "$FAKE_EVENTS"
     answer ;;
 desyncsave)

@@ -819,7 +819,8 @@ static bool policy_kept(const firc_tunnels_t *all, const char *id, size_t len)
     return false;
 }
 
-static bool policy_stale(const firc_tunnels_t *all, const char *name)
+static bool policy_stale(const firc_tunnels_t *all, const char *name, firc_tunsubs_policy_keep_fn keep_policy,
+                         void *ud)
 {
     static const char mark[] = ".policy.tmp.";
     const char *tmp = strstr(name, mark);
@@ -831,7 +832,14 @@ static bool policy_stale(const firc_tunnels_t *all, const char *name)
     if (n <= sizeof ext - 1 || strcmp(name + n - (sizeof ext - 1), ext) != 0) {
         return false;
     }
-    return !policy_kept(all, name, n - (sizeof ext - 1));
+    size_t id_len = n - (sizeof ext - 1);
+    if (policy_kept(all, name, id_len)) {
+        return false;
+    }
+    if (keep_policy != NULL && keep_policy(name, id_len, ud)) {
+        return false;
+    }
+    return true;
 }
 
 static bool key_kept(const firc_tunnels_t *all, const char *name)
@@ -852,7 +860,8 @@ static bool key_kept(const firc_tunnels_t *all, const char *name)
     return false;
 }
 
-void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
+static void sweep_impl(firc_tunsubs_t *s, const firc_tunnels_t *all, firc_tunsubs_policy_keep_fn keep_policy,
+                       void *ud)
 {
     if (s == NULL) {
         return;
@@ -863,7 +872,7 @@ void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
     }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (desync_stale(all, de->d_name) || policy_stale(all, de->d_name)) {
+        if (desync_stale(all, de->d_name) || policy_stale(all, de->d_name, keep_policy, ud)) {
             char dpath[sizeof s->dir + sizeof de->d_name + 1];
             snprintf(dpath, sizeof dpath, "%s/%s", s->dir, de->d_name);
             if (unlink(dpath) == 0) {
@@ -887,6 +896,17 @@ void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
         }
     }
     closedir(d);
+}
+
+void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
+{
+    sweep_impl(s, all, NULL, NULL);
+}
+
+void firc_tunsubs_sweep_live(firc_tunsubs_t *s, const firc_tunnels_t *all, firc_tunsubs_policy_keep_fn keep_policy,
+                             void *ud)
+{
+    sweep_impl(s, all, keep_policy, ud);
 }
 
 void firc_tunsubs_due(firc_tunsubs_t *s)
