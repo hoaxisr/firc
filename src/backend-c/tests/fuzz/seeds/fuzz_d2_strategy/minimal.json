@@ -1,0 +1,1 @@
+{"format":"firc.strategy/v1","engine":"desync2","metadata":{"name":"Split"},"assets":{},"definition":{"schema":"desync2/v1","profiles":[{"network":"tcp","stages":[{"kind":"split","pos":"1,midsld"}]}]}}
