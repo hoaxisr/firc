@@ -18,6 +18,13 @@ enum pool_by {
 int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
 
+enum pool_select {
+    POOL_SELECT_ORDER = 0,
+    POOL_SELECT_LATENCY = 1,
+};
+
+int pool_select_parse(const char *s);
+
 /* What the pool needs from the protocol. The dialer's ctx is a node. */
 #define POOL_KINDS 3
 
@@ -39,7 +46,10 @@ struct pool_proto {
 #define POOL_SILENCE_S  20
 #define POOL_WALK       8
 #define POOL_WALK_DOWN  16
-#define POOL_REACH_MS   3000
+#define POOL_REACH_MS       3000
+#define POOL_TOLERANCE_MS   50
+#define POOL_IDLE_TIMEOUT_S 1800
+#define POOL_LAT_TIMEOUT_S  5
 
 struct pool_cfg {
     const struct pool_proto *proto;
@@ -50,9 +60,15 @@ struct pool_cfg {
     int checked;            /* first was probed at startup; otherwise it is probed at once */
     int active;             /* how many nodes to keep active, at least 1 */
     int by;                 /* enum pool_by */
+    int select;             /* enum pool_select */
+    int probe_timeout_s;    /* 0: 8 s in order, 5 s in latency */
     int interval_s;         /* health check period of each active node */
+    int selected_check_interval_s;
+    int tolerance_ms;
+    int idle_timeout_s;
     int silence_s;          /* stall threshold on live connections (struct dialer), 0 — none */
     int failback;
+    const int *init_lat;
     int (*v6_changed)(int on);   /* nonzero — not applied, called again at the next publish while on */
 };
 

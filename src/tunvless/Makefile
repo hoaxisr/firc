@@ -30,7 +30,7 @@ PREFIXMAP := -ffile-prefix-map=$(CURDIR)/=
 ALL_CFLAGS = $(CFLAGS) $(WARN) $(INC) $(PREFIXMAP) -ffunction-sections -fdata-sections
 DEFS     := -DTUNVLESS_VERSION='"$(VERSION)"'
 
-TUNNEL_SRC    := src/tunnel/tun.c src/tunnel/stack.c src/tunnel/rawrelay.c src/tunnel/ibhs.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/tunnel/pool.c src/tunnel/nodes.c src/control.c src/ctlframe.c src/ctlmap.c
+TUNNEL_SRC    := src/tunnel/tun.c src/tunnel/stack.c src/tunnel/rawrelay.c src/tunnel/ibhs.c src/tunnel/rtx.c src/tunnel/ifcfg.c src/tunnel/pool.c src/tunnel/pool_qual.c src/tunnel/nodes.c src/control.c src/ctlframe.c src/ctlmap.c
 VLESS_SRC     := src/proto/svcurl.c src/proto/svcget.c src/proto/vless/vldial.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vlink.c \
                  src/proto/vless/vision.c src/proto/vless/sublink.c src/proto/vless/hy2link.c src/proto/vless/ttlink.c src/proto/vless/ttdial.c src/proto/vless/sub.c src/proto/transport/fmask.c
 TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
@@ -442,9 +442,9 @@ TUNNEL_TEST_SRC := src/tunnel/rawrelay.c src/control.c src/lib/ckcode.c src/ctlf
                    src/proto/vless/vision.c src/proto/vless/vldial.c src/lib/osrand.c src/tunnel/ibhs.c src/tunnel/nodes.c \
                    src/ctlinb.c src/ctlnodes.c src/proto/vless/sub.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
                    $(SUB_SRC)
-$(T)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c $(TUNNEL_TEST_SRC) src/desync/dsyqhdr.c src/proto/svcurl.c $(HDR)
+$(T)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool_qual.c $(TUNNEL_TEST_SRC) src/desync/dsyqhdr.c src/proto/svcurl.c $(HDR)
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -Wl,--wrap=epoll_ctl -o $@ tests/tunnelmatch.c $(TUNNEL_TEST_SRC) src/desync/dsyqhdr.c src/proto/svcurl.c -lpthread -ldl
+	$(CC) $(T_CFLAGS) -Wl,--wrap=epoll_ctl -o $@ tests/tunnelmatch.c src/tunnel/pool_qual.c $(TUNNEL_TEST_SRC) src/desync/dsyqhdr.c src/proto/svcurl.c -lpthread -ldl
 
 # -- crypto tests: the test wolfSSL and the crypto layer built against it --
 

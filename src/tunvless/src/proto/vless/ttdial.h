@@ -28,6 +28,7 @@ struct tt_sess {
 };
 
 extern const struct dialer_ops tt_dialer;
+int tt_probe_live(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
 extern const struct dialer_mux tt_mux;
 
 struct vless_node;

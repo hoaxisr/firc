@@ -1068,11 +1068,12 @@ static int tt_builtin(void *u, char *why, size_t why_n, size_t *which) {
                      sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0], which, &ours);
 }
 
-int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+static int tt_probe_timed_ex(const struct vless_node *n, int timeout_s, char *why, size_t why_n,
+                             int *hs, int *ttfb, int skip_alive) {
     if (hs) *hs = -1;
     if (ttfb) *ttfb = -1;
     if (why_n) why[0] = 0;
-    if (alive_fresh(n)) {
+    if (!skip_alive && alive_fresh(n)) {
         snprintf(why, why_n, "ok, a live session passed its check");
         return 0;
     }
@@ -1084,6 +1085,14 @@ int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t 
     if (!tg[0].url) return rc;
     struct tfb f = { n, until, hs, ttfb };
     return probe_fallback(rc, ours, why, why_n, tt_builtin, &f);
+}
+
+int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_timed_ex(n, timeout_s, why, why_n, hs, ttfb, 0);
+}
+
+int tt_probe_live(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_timed_ex(n, timeout_s, why, why_n, hs, ttfb, 1);
 }
 
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {

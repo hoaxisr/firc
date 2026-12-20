@@ -3051,31 +3051,49 @@ static int g_hook_slow_node = -1;
 static int g_hook_net_node = -1;
 static uint64_t g_hook_slow_ms;
 static int g_f_hs = -1, g_f_ttfb = -1;
+static int g_f_probe_t_seen;
+static int g_f_ttfb_of[FN_N];
+static int g_f_probe_rc_of[FN_N];
+static int g_f_use_per_node;
+static void (*g_f_probe_cb)(int idx);
+static int g_f_probe6_calls;
 static int f_probe(const void *node, int t, char *why, size_t n, int *hs, int *ttfb) {
-    (void)t;
-    g_probes[(const struct fnode *)node - g_fn]++;
-    if ((const struct fnode *)node - g_fn == g_hook_slow_node) {
+    g_f_probe_t_seen = t;
+    int idx = (int)((const struct fnode *)node - g_fn);
+    g_probes[idx]++;
+    if (idx == g_hook_slow_node) {
         g_hook_slow_node = -1;
         g_pl_clock_ms += g_hook_slow_ms;
     }
-    if ((const struct fnode *)node - g_fn == g_hook_node) {
+    if (idx == g_hook_node) {
         g_hook_node = -1;
         pool_select(g_hook_sel, g_hook_n);
     }
-    if ((const struct fnode *)node - g_fn == g_hook_wake_node) {
+    if (idx == g_hook_wake_node) {
         g_hook_wake_node = -1;
         pool_wake(g_hook_wake_idx, 1);
     }
-    if ((const struct fnode *)node - g_fn == g_hook_net_node) {
+    if (idx == g_hook_net_node) {
         g_hook_net_node = -1;
         pool_net();
     }
+    if (g_f_probe_cb) g_f_probe_cb(idx);
     *hs = g_f_hs;
-    *ttfb = g_f_ttfb;
+    *ttfb = g_f_use_per_node ? g_f_ttfb_of[idx] : g_f_ttfb;
+    if (g_f_use_per_node && g_f_probe_rc_of[idx] != 0) {
+        snprintf(why, n, "test node failed");
+        ck_set(CK_TARGET_NO_DATA, NULL);
+        return -1;
+    }
     if (((const struct fnode *)node)->alive) return 0;
     snprintf(why, n, "test node is silent");
     ck_set(CK_TARGET_NO_DATA, NULL);
     return -1;
+}
+static int f_lat_probe6(const void *node, int t, char *why, size_t n) {
+    (void)node; (void)t; (void)why; (void)n;
+    g_f_probe6_calls++;
+    return 0;
 }
 enum { SV_PASS, SV_FAIL, SV_DEAD };
 static int g_svc_v[FN_N][SVC_MAX];
@@ -4814,10 +4832,11 @@ static void t_pool_walk_down_old_records(void) {
 static char g_reach_ok[FN_N];
 static int g_reach_dns = -1;
 static int g_reach_calls;
+static int g_reach_timeout_seen;
 static size_t g_reach_n;
 static int g_reach_at[FN_N];
 static int f_reach(const void *const *nodes, size_t n, int t, char *ok, int *err) {
-    (void)t;
+    g_reach_timeout_seen = t;
     g_reach_calls++;
     g_reach_n = n;
     for (size_t k = 0; k < n; k++) {
@@ -5050,7 +5069,7 @@ static void t_pool_net_late_wakes_the_loop(void) {
 
 static int fb_pick(uint64_t *when) {
     pthread_mutex_lock(&g_pl.mu);
-    int c = pl_fb_pick(pl_now_ms(), when);
+    int c = pl_fb_pick(pl_now_ms(), when, 0);
     pthread_mutex_unlock(&g_pl.mu);
     return c;
 }
@@ -7166,6 +7185,1174 @@ static void t_pool_svc_candidate_fail_logged(void) {
     svc_end();
 }
 
+static void pool_lat_new(int active, int ncand, int sel_iv_s, int tol_ms, int idle_s, int tmo_s,
+                         const int *init_lat, int checked, const struct pool_proto *pr) {
+    while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
+    free(g_pl.slot);
+    free(g_pl.cand);
+    g_pl.cand = NULL;
+    g_pl.cand_n = 0;
+    g_pl.down_n = 0;
+    g_pl.net_gen = 0;
+    g_pl.net_late = 0;
+    g_pl.svc_n = 0;
+    g_pl.svc_seen = g_pl.svc_said = g_pl.svc_ok = g_pl.svc_wait = 0;
+    g_pl.sig[0] = '\0';
+    g_pl.said_up = 0;
+    g_pl.pub = 0;
+    g_pl.why[0] = '\0';
+    g_pl.any_v6 = 0;
+    g_pl.sig6 = 0;
+    g_pl_clock_ms = CT;
+    g_pl_sel_confirm_ms = 1000;
+    struct pool_cfg pc = {
+        .proto = pr ? pr : &f_proto,
+        .node = f_at,
+        .sel = g_cand,
+        .sel_n = (size_t)ncand,
+        .first = 0,
+        .checked = checked,
+        .active = active,
+        .by = POOL_BY_CONNECTION,
+        .interval_s = 60,
+        .silence_s = 20,
+        .failback = 0,
+        .select = POOL_SELECT_LATENCY,
+        .probe_timeout_s = tmo_s,
+        .selected_check_interval_s = sel_iv_s,
+        .tolerance_ms = tol_ms,
+        .idle_timeout_s = idle_s,
+        .init_lat = init_lat,
+    };
+    const struct dialer *d = pool_setup(&pc);
+    g_spare_want = 0;
+    stack_setup(d);
+    if (g_conns) {
+        memset(g_sess, 0, g_tables_len - TABLES_HEAD);
+        conn_table_init();
+    }
+}
+
+static int q_bad_cnt(const struct pl_qual *q) {
+    int n = 0;
+    for (int i = 0; i < q->count; i++) n += q->s[i].bad;
+    return n;
+}
+static int q_hard_cnt(const struct pl_qual *q) {
+    int n = 0;
+    for (int i = 0; i < q->count; i++) n += q->s[i].hard;
+    return n;
+}
+
+static void t_pool_qual_window(void) {
+    struct pl_qual q;
+    memset(&q, 0, sizeof q);
+    check(pl_qual_score(&q, 42) == 42, "qual: empty window returns fallback");
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    pl_qual_record(&q, 1, 900, 1000, 5000, 50);
+    check(q.count == 1 && !q.unstable, "qual: duplicate timestamp ignored");
+    pl_qual_record(&q, 1, 0, 2000, 5000, 50);
+    check(q.s[1].delay == 1, "qual: clamps low latency to 1 ms");
+    pl_qual_record(&q, 1, 9000, 3000, 5000, 50);
+    check(q.s[2].delay == 5000 && q.s[2].hard == 1 && q.s[2].bad == 1,
+          "qual: clamps high latency and flags hard");
+
+    memset(&q, 0, sizeof q);
+    static const int jit[6] = { 280, 320, 290, 310, 295, 305 };
+    for (int i = 0; i < 6; i++)
+        pl_qual_record(&q, 1, jit[i], (uint64_t)(i + 1) * 1000, 5000, 50);
+    check(q_bad_cnt(&q) == 0 && !q.unstable && q.baseline < 295.0,
+          "qual: healthy symmetric jitter stays stable with low baseline");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 50, 1000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 2000, 5000, 50);
+    pl_qual_record(&q, 1, 260, 3000, 5000, 50);
+    check(!q.unstable && q_bad_cnt(&q) == 1, "qual: single spike stays stable");
+    pl_qual_record(&q, 1, 260, 4000, 5000, 50);
+    check(q.unstable && q_bad_cnt(&q) == 2, "qual: two bad samples mark unstable");
+    pl_qual_record(&q, 1, 50, 5000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 6000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 7000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 8000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 9000, 5000, 50);
+    pl_qual_record(&q, 1, 50, 10000, 5000, 50);
+    check(q_bad_cnt(&q) == 0 && !q.unstable, "qual: clearing bad samples restores stability");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 2499, 1000, 5000, 50);
+    pl_qual_record(&q, 1, 2500, 2000, 5000, 50);
+    check(q.s[0].hard == 0 && q.s[1].hard == 1 && q.s[1].bad == 1,
+          "qual: hard triggers at exact timeout/2 boundary");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 50, 1000, 5000, 100);
+    pl_qual_record(&q, 1, 449, 2000, 5000, 100);
+    int b449 = q.s[1].bad;
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 50, 1000, 5000, 100);
+    pl_qual_record(&q, 1, 450, 2000, 5000, 100);
+    check(b449 == 0 && q.s[1].bad == 1,
+          "qual: baseline + 4*tol floor governs over 3*baseline");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 0, 10, 1000, 5000, 50);
+    check(!q.unstable && q_hard_cnt(&q) == 1 && pl_qual_score(&q, 10) == 10 &&
+              pl_qual_score(&q, 0) == 5000,
+          "qual: single failed sample uses fallback when >0 and sample when 0");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    for (int i = 0; i < 6; i++)
+        pl_qual_record(&q, 1, i == 5 ? 2600 : 400, (uint64_t)(i + 2) * 1000, 5000, 50);
+    check(q_bad_cnt(&q) == 6 && q.unstable && q.baseline == 100.0,
+          "qual: 6/6 plateau with hard sample does not auto-rebase");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    for (int i = 0; i < 6; i++)
+        pl_qual_record(&q, 1, i % 2 ? 900 : 400, (uint64_t)(i + 2) * 1000, 5000, 50);
+    check(q_bad_cnt(&q) == 6 && q.unstable && q.baseline == 100.0,
+          "qual: 6/6 plateau with max >= 2*min does not auto-rebase");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    for (int i = 0; i < 6; i++)
+        pl_qual_record(&q, 1, 400 + (i % 2) * 20, (uint64_t)(i + 2) * 1000, 5000, 50);
+    check(q_bad_cnt(&q) == 0 && !q.unstable && q.baseline >= 400.0,
+          "qual: 6/6 non-hard plateau auto-rebases");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    pl_qual_record(&q, 1, 100, 2000, 5000, 50);
+    pl_qual_record(&q, 1, 100, 3000, 5000, 50);
+    pl_qual_record(&q, 1, 4000, 4000, 5000, 50);
+    check(pl_qual_score(&q, 4000) == 100, "qual: trimmed score drops worst outlier");
+
+    memset(&q, 0, sizeof q);
+    pl_qual_record(&q, 1, 100, 1000, 5000, 50);
+    pl_qual_record(&q, 1, 120, 2000, 5000, 50);
+    pl_qual_record(&q, 1, 140, 3000, 5000, 50);
+    pl_qual_record(&q, 1, 4000, 4000, 5000, 50);
+    check(pl_qual_score(&q, 4000) == 147, "qual: trimmed score adds 2*MAD on variance");
+}
+
+static void t_pool_lat_timeouts_and_select(void) {
+    check(pool_select_parse("order") == POOL_SELECT_ORDER &&
+              pool_select_parse("latency") == POOL_SELECT_LATENCY &&
+              pool_select_parse("bad") == -1,
+          "select parse: order, latency, reject others");
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 2);
+    check(pl_probe_timeout_s() == 8 && pl_reach_ms() == POOL_REACH_MS,
+          "order timeout: 8s default and full reach timeout");
+    pool_lat_new(1, 2, 0, 50, 0, 0, NULL, 1, &fr_proto);
+    check(pl_probe_timeout_s() == 5 && pl_reach_ms() == (POOL_REACH_MS < 5000 ? POOL_REACH_MS : 5000),
+          "latency timeout: 5s default caps reach");
+    pool_lat_new(1, 2, 0, 50, 0, 2, NULL, 1, &fr_proto);
+    memset(g_reach_ok, 0, sizeof g_reach_ok);
+    g_reach_timeout_seen = 0;
+    pl_fb_probe_one(1);
+    check(g_reach_timeout_seen == 2000, "pl_fb_probe_one caps reach at pl_reach_ms (2000 ms)");
+    g_reach_ok[1] = 1;
+    g_f_probe_t_seen = 0;
+    pl_fb_probe_one(1);
+    check(g_f_probe_t_seen == 2, "pl_fb_probe_one passes probe_timeout_s to probe");
+    g_pl_clock_ms = 0;
+}
+
+static void t_pool_lat_rounds_rebalance_storm(void) {
+    all_alive();
+    int init[4] = { 100, 300, -1, 50 };
+    pool_lat_new(3, 4, 0, 50, 0, 5, init, 1, NULL);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == 3 && g_pl.slot[2].node == 1,
+          "init_lat: fills active slots in latency order");
+    pool_new(1, POOL_BY_CONNECTION, 4);
+    g_pl_clock_ms = CT;
+    pool_note(2, 0);
+    free(g_pl.slot);
+    struct pool_cfg icf = {
+        .proto = &f_proto, .node = f_at, .sel = g_cand, .sel_n = 4, .first = 0,
+        .checked = 1, .active = 2, .by = POOL_BY_CONNECTION, .interval_s = 60,
+        .silence_s = 20, .select = POOL_SELECT_LATENCY, .probe_timeout_s = 5,
+        .tolerance_ms = 50, .init_lat = init,
+    };
+    pool_setup(&icf);
+    check(g_pl.cand[2].fails == 1 && g_pl.cand[2].lat_at == 0 && g_pl.cand[2].qual.count == 1,
+          "init_lat: pre-failed candidate keeps fails==1 without double backoff");
+    int init_out[4] = { 100, -1, -1, -1 };
+    pool_lat_new(2, 4, 0, 50, 0, 5, init_out, 1, NULL);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[1].node == -1 && g_pl.outage_swept == 1,
+          "init_lat: sets outage_swept when all checked and empty slot remains");
+
+    pool_lat_new(1, 3, 0, 50, 0, 5, NULL, 0, NULL);
+    g_f_use_per_node = 1;
+    g_f_probe_rc_of[0] = g_f_probe_rc_of[1] = g_f_probe_rc_of[2] = 0;
+    g_f_ttfb_of[0] = 200; g_f_ttfb_of[1] = 80; g_f_ttfb_of[2] = 160;
+    uint64_t when = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    int c1 = pl_lat_pick(g_pl_clock_ms, &when);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(c1 == 1, "lat round: picks reserve 1");
+    pl_lat_probe(1);
+    pthread_mutex_lock(&g_pl.mu);
+    int c2 = pl_lat_pick(g_pl_clock_ms, &when);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(c2 == 2, "lat round: picks reserve 2");
+    pl_lat_probe(2);
+    pthread_mutex_lock(&g_pl.mu);
+    int done = pl_lat_pick(g_pl_clock_ms, &when);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(done == PL_NEXT_LAT_DONE, "lat round: finishes after reserves");
+    pl_lat_round_done();
+    check(g_pl.slot[0].node == 1, "lat round: tier-0 no-probe slot yields to reachable stable reserve");
+
+    pool_lat_new(2, 4, 0, 50, 0, 5, NULL, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 1; g_pl.slot[1].up = 1;
+    pl_note_lat_net(0, 1, 100, g_pl_clock_ms, g_pl.net_gen);
+    pl_note_lat_net(1, 1, 280, g_pl_clock_ms, g_pl.net_gen);
+    pl_note_lat_net(2, 1, 200, g_pl_clock_ms, g_pl.net_gen);
+    pl_note_lat_net(3, 1, 400, g_pl_clock_ms, g_pl.net_gen);
+    g_pl.cand[0].qual.unstable = 0;
+    g_pl.cand[1].qual.unstable = 1;
+    g_pl.cand[2].qual.unstable = 1;
+    g_pl.cand[3].qual.unstable = 1;
+    struct pl_move mv[4];
+    size_t nm = pl_lat_rebalance_locked(g_pl_clock_ms, mv, 4);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 0, "storm margin: active=2 unstable slot keeps node inside 1.5x margin (200+100 >= 280)");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[1].latency_ms = 320;
+    nm = pl_lat_rebalance_locked(g_pl_clock_ms, mv, 4);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 1 && mv[0].slot == 1 && mv[0].new_node == 2,
+          "storm margin: switches unstable slot beyond 1.5x margin (200+100 < 320)");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 1; g_pl.slot[1].up = 1;
+    g_pl.cand[0].latency_ms = 280; g_pl.cand[0].qual.unstable = 0; g_pl.cand[0].qual.count = 0;
+    g_pl.cand[1].latency_ms = 100; g_pl.cand[1].qual.unstable = 0; g_pl.cand[1].qual.count = 0;
+    g_pl.cand[2].latency_ms = 200; g_pl.cand[2].qual.unstable = 0; g_pl.cand[2].qual.count = 0;
+    g_pl.cand[3].latency_ms = 5;   g_pl.cand[3].qual.unstable = 1; g_pl.cand[3].qual.count = 0;
+    nm = pl_lat_rebalance_locked(g_pl_clock_ms, mv, 4);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 1 && mv[0].slot == 0 && mv[0].new_node == 2,
+          "storm margin: stable tier uses normal tolerance (200+50 < 280) and skips unstable node 3");
+
+    static const struct pool_proto p6s = { .ops = &f_ops, .probe = f_probe, .probe6 = f_lat_probe6, .name = f_name };
+    pool_lat_new(1, 3, 15, 50, 0, 5, NULL, 1, &p6s);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].skip6 = 9;
+    struct pl_move smv;
+    pl_rebal_swap_locked(0, 1, &smv);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.slot[0].skip6 == 0, "rebal swap resets skip6 so replacement gets probed for IPv6");
+    g_f_probe6_calls = 0;
+    pl_check(0);
+    check(g_f_probe6_calls == 1, "rebal swap: next pl_check runs probe6 on replacement");
+
+    pool_lat_new(1, 4, 0, 50, 0, 5, NULL, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note_lat_net(2, 1, 10, g_pl_clock_ms, g_pl.net_gen);
+    g_pl.slot[0].up = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_f_use_per_node = 0;
+    all_alive();
+    memset(g_probes, 0, sizeof g_probes);
+    pl_refill(0, 0, 0);
+    check(g_pl.slot[0].node == 2 && g_probes[1] == 0 && g_probes[2] == 1,
+          "non-split latency pl_refill prefers known faster live node over earlier unprobed node");
+
+    pool_lat_new(1, 3, 0, 50, 0, 5, NULL, 1, NULL);
+    g_fn[0].alive = g_fn[1].alive = g_fn[2].alive = 0;
+    g_pl.slot[0].up = 0;
+    g_pl.slot[0].retry = 15;
+    pl_refill(0, 1, 0);
+    check(g_pl.slot[0].retry == 30,
+          "non-split latency pl_refill preserves rotation clock so retry doubles");
+
+    g_f_use_per_node = 0;
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static int g_cb_mode;
+static int g_cb_node;
+static int g_cb_hits;
+static void lat_race_cb(int idx) {
+    if (g_cb_mode == 1 && idx == 0) {
+        if (++g_cb_hits == 2) {
+            g_cb_mode = 0;
+            g_fn[0].alive = 1;
+        }
+    } else if (g_cb_mode == 2 && idx == 1) {
+        g_cb_mode = 0;
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[0].gen++;
+        pthread_mutex_unlock(&g_pl.mu);
+    } else if (g_cb_mode == 3 && idx == g_cb_node) {
+        g_cb_mode = 0;
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[1].node = idx;
+        g_pl.slot[1].up = 1;
+        g_pl.slot[1].gen++;
+        pthread_mutex_unlock(&g_pl.mu);
+    } else if (g_cb_mode == 4 && idx == g_cb_node) {
+        g_cb_mode = 0;
+        static const int ns[2] = { 0, 2 };
+        pool_select(ns, 2);
+    } else if (g_cb_mode == 5 && idx == g_cb_node) {
+        if (++g_cb_hits == 1) {
+            g_cb_mode = 0;
+            g_fn[idx].alive = 0;
+            pthread_mutex_lock(&g_pl.mu);
+            g_pl.slot[1].node = idx;
+            g_pl.slot[1].up = 1;
+            g_pl.slot[1].gen++;
+            pthread_mutex_unlock(&g_pl.mu);
+        }
+    } else if (g_cb_mode == 6 && idx == g_cb_node) {
+        g_cb_mode = 0;
+        const char *su[1] = { "https://mid.test/" };
+        char swy[64] = "";
+        svc_set(su, 1, swy, sizeof swy);
+        pool_svc_changed(300);
+    } else if (g_cb_mode == 8 && idx == g_cb_node) {
+        if (++g_cb_hits == 2) {
+            g_cb_mode = 0;
+            g_fn[idx].alive = 0;
+            pthread_mutex_lock(&g_pl.mu);
+            g_pl.slot[1].node = idx;
+            g_pl.slot[1].up = 1;
+            g_pl.slot[1].gen++;
+            pthread_mutex_unlock(&g_pl.mu);
+        }
+    } else if (g_cb_mode == 9 && idx == g_cb_node) {
+        if (++g_cb_hits == 2) {
+            g_cb_mode = 0;
+            g_fn[idx].alive = 0;
+            pool_net();
+        }
+    } else if (g_cb_mode == 10 && idx == g_cb_node) {
+        g_cb_mode = 0;
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.cand[0].qual.unstable = 0;
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+}
+
+static void *escape_taker(void *arg) {
+    int cand = *(int *)arg;
+    struct timespec ts = { 0, 15000000 };
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[1].node = cand;
+    g_pl.slot[1].up = 1;
+    g_pl.slot[1].gen++;
+    pthread_cond_signal(&g_pl.cv);
+    pthread_mutex_unlock(&g_pl.mu);
+    return NULL;
+}
+
+static void t_pool_lat_split_cadence_and_outage(void) {
+    static const struct pool_proto p6 = { .ops = &f_ops, .probe = f_probe, .probe6 = f_lat_probe6, .name = f_name };
+    all_alive();
+    int init[5] = { 50, 100, 120, 140, 160 };
+    pool_lat_new(1, 5, 15, 50, 0, 5, init, 1, &p6);
+    g_f_probe6_calls = 0;
+    g_pl_clock_ms = CT + 15000;
+    pl_check(0);
+    check(g_f_probe6_calls == 1, "split v6: runs on first check");
+    g_pl_clock_ms = CT + 30000;
+    pl_check(0);
+    check(g_f_probe6_calls == 1, "split v6: skips before interval_s");
+
+    memset(g_probes, 0, sizeof g_probes);
+    g_fn[0].alive = 0;
+    g_cb_mode = 1;
+    g_cb_hits = 0;
+    g_f_probe_cb = lat_race_cb;
+    uint64_t t0 = g_pl_clock_ms = CT + 60000;
+    pl_check(0);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[0].up && g_probes[0] == 2 &&
+              g_pl_clock_ms == t0 + 1000 && g_probes[1] == 0,
+          "split confirm: transient fail with had_live retries after 1s and stays");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].lat_at = 0;
+    memset(&g_pl.cand[0].qual, 0, sizeof g_pl.cand[0].qual);
+    pthread_mutex_unlock(&g_pl.mu);
+    memset(g_probes, 0, sizeof g_probes);
+    g_fn[0].alive = 0;
+    g_cb_mode = 1;
+    g_cb_hits = 0;
+    t0 = g_pl_clock_ms = CT + 75000;
+    pl_check(0);
+    check(g_pl.slot[0].node == 0 && g_pl.slot[0].up && g_probes[0] == 2 &&
+              g_pl_clock_ms == t0 + 1000,
+          "split confirm: had_live==0 with has_live_free==1 still retries");
+
+    pool_lat_new(1, 3, 15, 50, 0, 5, NULL, 1, &p6);
+    g_pl.outage_swept = 1;
+    g_pl.full_due = CT + 60000;
+    g_fn[0].alive = g_fn[1].alive = g_fn[2].alive = 0;
+    memset(g_probes, 0, sizeof g_probes);
+    t0 = g_pl_clock_ms = CT + 15000;
+    pl_check(0);
+    check(!g_pl.slot[0].up && g_probes[0] == 1 && g_probes[1] == 1 && g_probes[2] == 1 &&
+              g_pl_clock_ms == t0 && g_pl.outage_swept == 1,
+          "split outage: up->down skips confirm and sweeps once into outage_swept");
+
+    memset(g_probes, 0, sizeof g_probes);
+    t0 = g_pl_clock_ms = CT + 30000;
+    pl_check(0);
+    check(!g_pl.slot[0].up && g_probes[0] == 1 && g_probes[1] == 0 && g_probes[2] == 0 &&
+              g_pl_clock_ms == t0,
+          "split outage: swept outage stays O(1) with zero reserve probes");
+
+    int w0 = 0;
+    pool_wake(&w0, 1);
+    check(g_pl.outage_swept == 0 && g_pl.full_due == g_pl_clock_ms && g_pl.slot[0].probe_now == 1,
+          "pool_wake clears outage_swept, resets full_due, and sets probe_now");
+
+    g_pl.outage_swept = 1;
+    g_pl.full_due = g_pl_clock_ms + 60000;
+    g_pl.lat_round_at = g_pl_clock_ms;
+    g_pl.slot[0].probe_now = 0;
+    g_pl.net_gen = 0;
+    pool_net();
+    check(g_pl.outage_swept == 0 && g_pl.full_due == g_pl_clock_ms &&
+              g_pl.lat_round_at == 0 && g_pl.slot[0].probe_now == 1,
+          "pool_net clears outage_swept, lat_round_at, resets full_due, and sets probe_now");
+    pl_lat_round_done();
+    check(g_pl.full_due == g_pl_clock_ms,
+          "pl_lat_round_done after mid-round pool_net leaves full_due intact");
+
+    g_pl.outage_swept = 1;
+    g_pl.full_due = g_pl_clock_ms;
+    memset(g_probes, 0, sizeof g_probes);
+    pl_refill_split(0, 1, 0);
+    check(g_probes[0] == 1 && g_probes[1] == 1 && g_probes[2] == 1,
+          "refill_split Step B re-sweeps when full_due is reached");
+
+    pool_lat_new(2, 4, 15, 50, 0, 5, NULL, 1, &p6);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 0;
+    g_pl.slot[1].node = 1; g_pl.slot[1].up = 0;
+    g_pl.outage_swept = 0;
+    g_fn[0].alive = g_fn[1].alive = g_fn[2].alive = g_fn[3].alive = 0;
+    memset(g_probes, 0, sizeof g_probes);
+    pl_refill_split(1, 0, 0);
+    check(g_probes[2] == 0 && g_probes[3] == 0,
+          "refill_split Step B: non-leader slot skips sweep when all slots are down");
+
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note_lat_net(0, 1, 50, CT, g_pl.net_gen);
+    pthread_mutex_unlock(&g_pl.mu);
+    g_pl.outage_swept = 1;
+    g_pl.full_due = CT + 60000;
+    g_fn[0].alive = g_fn[1].alive = g_fn[2].alive = 0;
+    g_pl.slot[0].up = 1;
+    g_pl.slot[0].node = 0;
+    g_pl_clock_ms = CT + 16000;
+    g_cb_mode = 9;
+    g_cb_hits = 0;
+    g_cb_node = 0;
+    g_f_probe_cb = lat_race_cb;
+    pl_check(0);
+    check(g_cb_mode == 0 && g_pl.cand[0].next <= g_pl_clock_ms,
+          "split check Probe 2: net_gen re-snapshot keeps failed node due after pool_net");
+    g_f_probe_cb = NULL;
+
+    all_alive();
+    int init5[5] = { 100, 10, 20, 30, 40 };
+    pool_lat_new(1, 5, 15, 50, 0, 5, init5, 1, &p6);
+    g_fn[1].alive = g_fn[2].alive = g_fn[3].alive = 0;
+    g_hook_net_node = 1;
+    pl_refill_split(0, 0, 1);
+    check(g_hook_net_node == -1 && g_pl.cand[1].next <= g_pl_clock_ms,
+          "refill_split Step A: net_gen snapshot keeps failed candidate due after pool_net");
+
+    all_alive();
+    pool_lat_new(1, 5, 15, 50, 0, 5, init5, 1, &p6);
+    g_fn[1].alive = g_fn[2].alive = g_fn[3].alive = 0;
+    g_f_probe6_calls = 0;
+    memset(g_probes, 0, sizeof g_probes);
+    pl_refill_split(0, 0, 1);
+    check(g_pl.slot[0].node == 4 && g_probes[1] == 1 && g_probes[2] == 1 &&
+              g_probes[3] == 1 && g_probes[4] == 0 && g_f_probe6_calls == 0,
+          "refill_split Step A: caps at 3 probes and commits 4th cached without probe6");
+
+    all_alive();
+    pool_lat_new(1, 3, 15, 50, 0, 5, init5, 1, &p6);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_qual_record_cand_locked(0, 1, 400, CT + 1000);
+    pl_qual_record_cand_locked(0, 1, 400, CT + 2000);
+    pthread_mutex_unlock(&g_pl.mu);
+    g_fn[0].alive = 0;
+    g_cb_mode = 1;
+    g_cb_hits = 0;
+    g_f_probe_cb = lat_race_cb;
+    g_pl_clock_ms = CT + 3000;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_pl.slot[0].up,
+          "split confirm: Probe 2 success on unstable node falls through to escape");
+
+    all_alive();
+    int init_unp[4] = { 50, 60, -1, -1 };
+    pool_lat_new(3, 4, 15, 50, 0, 5, init_unp, 1, &p6);
+    g_fn[2].alive = 1;
+    g_fn[3].alive = 0;
+    g_pl.slot[0].unproven = PL_UNPROVEN - 1;
+    g_pl.slot[0].kick = 1;
+    g_pl.slot[0].lost = 0;
+    g_f_probe_cb = NULL;
+    memset(g_probes, 0, sizeof g_probes);
+    g_pl_clock_ms = CT + 15000;
+    pl_check(0);
+    check(g_pl.slot[0].node == 2 && g_pl.slot[0].up && g_pl.slot[1].node == 1 &&
+              g_pl.slot[1].up && g_probes[2] == 1 && g_pl_clock_ms == CT + 15000,
+          "split unproven: keeps had_live=1 and sweeps Step B without 1s confirm");
+
+    g_f_probe_cb = NULL;
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static void t_pool_lat_escape_unstable_races(void) {
+    all_alive();
+    int init[4] = { 100, 10, 20, 30 };
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 3; g_pl.slot[1].up = 1;
+    g_pl.cand[0].qual.unstable = 1;
+    g_pl.cand[1].qual.unstable = 0;
+    g_pl.cand[2].qual.unstable = 0;
+    unsigned gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+
+    g_cb_mode = 3;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    memset(g_probes, 0, sizeof g_probes);
+    int sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.slot[1].node == 1 && g_probes[1] == 1 && g_probes[2] == 2,
+          "escape: candidate taken during probe 1 is skipped and next stable candidate wins");
+
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 3; g_pl.slot[1].up = 1;
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 2;
+    memset(g_probes, 0, sizeof g_probes);
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 0 && g_pl.slot[0].gen == gen0 + 1 && g_probes[1] == 1 && g_probes[2] == 0,
+          "escape: sl->gen change aborts escape cleanly");
+
+    pool_lat_new(1, 3, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_f_probe_cb = NULL;
+    g_hook_net_node = 1;
+    g_fn[1].alive = 0;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.cand[1].next <= g_pl_clock_ms,
+          "escape: net_gen snapshot keeps failed candidate due after pool_net");
+
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 3; g_pl.slot[1].up = 1;
+    g_pl.cand[0].qual.unstable = 1;
+    uint64_t lat1_before = g_pl.cand[1].lat_at;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 5;
+    g_cb_hits = 0;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    g_pl_clock_ms = CT + 5000;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.cand[1].lat_at == lat1_before &&
+              g_pl.cand[1].qual.last_at == CT + 5000,
+          "escape: failed probe on taken candidate preserves lat_at while recording qual");
+    all_alive();
+
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 3; g_pl.slot[1].up = 1;
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_pl_clock_ms = 0;
+    g_pl_sel_confirm_ms = 200;
+    g_f_probe_cb = NULL;
+    int take_c = 1;
+    memset(g_probes, 0, sizeof g_probes);
+    pthread_t tk;
+    pthread_create(&tk, NULL, escape_taker, &take_c);
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    pthread_join(tk, NULL);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.slot[1].node == 1 && g_probes[1] == 1 && g_probes[2] == 2,
+          "escape: candidate taken during confirm wait is skipped without Probe 2");
+    g_pl_sel_confirm_ms = 1000;
+
+    static const struct pool_proto p6e = { .ops = &f_ops, .probe = f_probe, .probe6 = f_lat_probe6, .name = f_name };
+    pool_lat_new(1, 3, 15, 50, 0, 5, init, 1, &p6e);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    g_pl.slot[0].skip6 = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_f_probe6_calls = 0;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_f_probe6_calls == 0,
+          "pl_check skips probe6 on replaced node after escape switches");
+
+    pool_lat_new(1, 3, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 6;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 0 && g_pl.slot[0].node == 0 && g_pl.svc_n == 1,
+          "escape: mid-probe svc_n change aborts escape cleanly");
+    char swy[64] = "";
+    svc_set(NULL, 0, swy, sizeof swy);
+    pool_svc_changed(300);
+
+    all_alive();
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    g_pl.slot[1].node = 3; g_pl.slot[1].up = 1;
+    g_pl.cand[0].qual.unstable = 1;
+    lat1_before = g_pl.cand[1].lat_at;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 8;
+    g_cb_hits = 0;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    g_pl_clock_ms = CT + 7000;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.slot[1].node == 1 &&
+              g_pl.cand[1].lat_at == CT + 7000 && g_pl.cand[1].qual.last_at == CT + 8000,
+          "escape: Probe 2 fail on taken candidate preserves lat_at, records qual, switches to 2");
+
+    all_alive();
+    pool_lat_new(1, 3, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 9;
+    g_cb_hits = 0;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    g_pl_clock_ms = CT + 9000;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 2 && g_pl.cand[1].next <= g_pl_clock_ms,
+          "escape: net_gen2 snapshot keeps Probe 2 failed candidate due after pool_net");
+
+    all_alive();
+    int init_f[4] = { 100, 10, 15, 25 };
+    pool_lat_new(1, 4, 15, 50, 0, 5, init_f, 1, NULL);
+    const char *su2[2] = { "https://svc1.test/", "https://svc2.test/" };
+    char swy2[64] = "";
+    svc_set(su2, 2, swy2, sizeof swy2);
+    pool_svc_changed(300);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_svc_note(0, 0, 0); pl_svc_note(0, 1, 1);
+    pl_svc_note(1, 0, 1); pl_svc_note(1, 1, 1);
+    pl_svc_note(2, 0, 0); pl_svc_note(2, 1, 0);
+    pl_svc_note(3, 0, 0); pl_svc_note(3, 1, 1);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_f_probe_cb = NULL;
+    memset(g_probes, 0, sizeof g_probes);
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 1 && g_pl.slot[0].node == 3 && g_probes[1] == 0 && g_probes[2] == 0,
+          "escape: svc_n=2 skips lower and higher fit_tier candidates and uses equal fit_tier");
+    svc_set(NULL, 0, swy2, sizeof swy2);
+    pool_svc_changed(300);
+
+    all_alive();
+    int init_u[5] = { 200, 10, 20, 30, 40 };
+    pool_lat_new(1, 5, 15, 50, 0, 5, init_u, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_f_use_per_node = 1;
+    g_f_probe_rc_of[1] = g_f_probe_rc_of[2] = g_f_probe_rc_of[3] = 0;
+    g_f_ttfb_of[1] = g_f_ttfb_of[2] = g_f_ttfb_of[3] = 150;
+    g_pl_clock_ms = CT + 1000;
+    memset(g_probes, 0, sizeof g_probes);
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 0 && g_pl.slot[0].node == 0 && g_probes[4] == 0,
+          "escape: refuses unprobed top candidate after 3 probes (tried[tpos] != 2)");
+    g_f_use_per_node = 0;
+
+    all_alive();
+    pool_lat_new(1, 3, 15, 50, 0, 5, init, 1, NULL);
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].qual.unstable = 1;
+    gen0 = g_pl.slot[0].gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    g_cb_mode = 10;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    sw = pl_escape_unstable_split(0, 0, gen0);
+    check(sw == 0 && g_pl.slot[0].node == 0,
+          "escape: aborts when orig_node becomes stable mid-escape");
+
+    g_f_probe_cb = NULL;
+    g_hook_net_node = -1;
+    g_pl_clock_ms = 0;
+    all_alive();
+}
+
+static struct conn *side_conn(uint16_t sport, int udp, int sock);
+
+static void *dekker_activity_worker(void *arg) {
+    (void)arg;
+    pl_activity();
+    return NULL;
+}
+
+static void t_pool_lat_idle_dekker_and_rawrelay(void) {
+    all_alive();
+    pool_lat_new(1, 2, 15, 50, 0, 5, NULL, 1, NULL);
+    check(g_pl_ops.activity == NULL, "idle off: dialer activity callback is NULL");
+
+    pool_lat_new(1, 2, 15, 50, 60, 5, NULL, 1, NULL);
+    check(g_pl_ops.activity != NULL, "idle on: dialer activity callback is wired");
+    g_pl_clock_ms = CT + 59000;
+    pthread_mutex_lock(&g_pl.mu);
+    check(pl_enter_idle_locked(g_pl_clock_ms) == 0 && !g_pl.idle, "idle: stays awake before timeout");
+    g_pl_clock_ms = CT + 61000;
+    g_pl.slot[0].fails = 1;
+    g_pl.slot[0].due = g_pl_clock_ms;
+    int cand = -1;
+    int nxt = pl_next(&cand);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nxt == 0 && !g_pl.idle, "idle: confirming slot prevents sleeping");
+    g_pl.slot[0].fails = 0;
+    g_pl.slot[0].due = g_pl_clock_ms + 60000;
+    pthread_mutex_lock(&g_pl.mu);
+    check(pl_enter_idle_locked(g_pl_clock_ms) == 1 && g_pl.idle == 1, "idle: enters sleep after timeout");
+    pthread_mutex_unlock(&g_pl.mu);
+
+    g_pl_clock_ms = CT + 125000;
+    g_pl.outage_swept = 1;
+    g_pl_ops.activity(g_dl->ctx);
+    check(g_pl.idle == 0 && g_pl.slot[0].probe_now == 1 && g_pl.full_due == g_pl_clock_ms &&
+              g_pl.outage_swept == 0,
+          "idle wake via activity callback refreshes stale slot and clears outage_swept");
+
+    g_pl_clock_ms = CT + 200000;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cf.interval_s = 120;
+    g_pl.slot[0].checked_at = CT + 190000;
+    g_pl.slot[0].probe_now = 0;
+    g_pl.slot[0].due = CT + 250000;
+    check(pl_enter_idle_locked(g_pl_clock_ms) == 1 && g_pl.idle == 1, "idle: re-enters sleep");
+    pthread_mutex_unlock(&g_pl.mu);
+    g_pl_clock_ms = CT + 205000;
+    g_pl_ops.activity(g_dl->ctx);
+    check(g_pl.idle == 0 && g_pl.slot[0].probe_now == 0 && g_pl.slot[0].due == CT + 205000,
+          "idle non-stale wake keeps probe_now clear and schedules next slot check");
+    g_pl.cf.interval_s = 60;
+
+    g_pl.slot[0].up = 0;
+    g_pl_clock_ms = CT + 300000;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.last_active_s = (uint32_t)((CT + 205000) / 1000ull);
+    check(pl_enter_idle_locked(g_pl_clock_ms) == 1 && g_pl.idle == 1, "idle: sleeps while down");
+    pthread_mutex_unlock(&g_pl.mu);
+    g_pl_clock_ms = CT + 310000;
+    unsigned char fake_sess[PL_HDR + sizeof(struct fsess)] = { 0 };
+    struct flow_key fk = cli_key();
+    g_pl_ops.flow_open(g_dl->ctx, fake_sess, &fk, 0, 0);
+    check(g_pl.idle == 0 && g_pl.slot[0].probe_now == 1,
+          "idle wake via pl_flow_open wakes sleeping down outage");
+
+    g_pl.slot[0].up = 1;
+    g_pl.slot[0].probe_now = 0;
+    g_pl_clock_ms = CT + 400000;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.last_active_s = (uint32_t)((CT + 310000) / 1000ull);
+    check(pl_enter_idle_locked(g_pl_clock_ms) == 1 && g_pl.idle == 1, "idle: sleeps before rawrelay");
+    pthread_mutex_unlock(&g_pl.mu);
+    int rsp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, rsp) == 0) {
+        struct conn *rc = side_conn(53999, 0, 1);
+        rc->fd = rsp[0];
+        rc->cfd = rsp[1];
+        rc->raw = RAW_NODE_NB;
+        const char msg[] = "hi";
+        if (write(rsp[1], msg, sizeof msg) == (ssize_t)sizeof msg) {
+            g_pl_clock_ms = CT + 470000;
+            conn_raw_drive(rc, DIAL_RAW_RX, 1024);
+        }
+        check(g_pl.idle == 0 && g_pl.slot[0].probe_now == 1,
+              "idle wake via conn_raw_drive fires dialer activity callback");
+        close(rsp[0]);
+        close(rsp[1]);
+        rc->fd = rc->cfd = -1;
+        conn_drop(rc);
+    } else {
+        check(0, "rawrelay idle socketpair");
+    }
+
+    g_pl.slot[0].up = 1;
+    g_pl.slot[0].probe_now = 0;
+    g_pl_clock_ms = CT + 600000;
+    int stuck = 0;
+    for (int it = 0; it < 200; it++) {
+        __atomic_store_n(&g_pl.idle, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pl.last_active_s, (uint32_t)((CT + 500000) / 1000ull), __ATOMIC_RELAXED);
+        pthread_t th;
+        pthread_create(&th, NULL, dekker_activity_worker, NULL);
+        pthread_mutex_lock(&g_pl.mu);
+        pl_enter_idle_locked(g_pl_clock_ms);
+        pthread_mutex_unlock(&g_pl.mu);
+        pthread_join(th, NULL);
+        if (__atomic_load_n(&g_pl.idle, __ATOMIC_RELAXED)) stuck++;
+    }
+    check(stuck == 0, "idle Dekker: concurrent pl_activity never leaves pool asleep");
+
+    g_pl.svc_n = 1;
+    g_pl.svc_wait = 1;
+    g_pl.svc_bad_at[0] = CT + 500000;
+    g_pl.slot[0].due = CT + 900000;
+    g_pl.slot[0].probe_now = 0;
+    g_pl_clock_ms = CT + 560000;
+    __atomic_store_n(&g_pl.last_active_s, (uint32_t)((CT + 400000) / 1000ull), __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_pl.mu);
+    int idle_sw = pl_next(&stuck);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(idle_sw == -1 && g_pl.idle == 1,
+          "idle: pl_next wakes to emit expired deferred svc report");
+    g_pl.svc_n = 0;
+    g_pl.svc_wait = 0;
+    g_pl.svc_bad_at[0] = 0;
+    g_pl_clock_ms = 0;
+}
+
+static void t_pool_lat_select_and_late_probe(void) {
+    all_alive();
+    int init[4] = { 10, 20, 30, 40 };
+    pool_lat_new(1, 4, 15, 50, 0, 5, init, 1, NULL);
+    static const int s_drop[3] = { 0, 1, 2 };
+    pool_select(s_drop, 3);
+    check(g_pl.cand[3].lat_at == 0 && g_pl.cand[3].qual.count == 0 && g_pl.cand[1].lat_at > 0,
+          "pool_select: clears removed node qual/lat and preserves surviving node");
+    memset(g_probes, 0, sizeof g_probes);
+    uint64_t saved_retry = g_pl.svc_retry_at;
+    pl_lat_probe(3);
+    pl_fb_probe_one(3);
+    check(g_probes[3] == 0 && g_pl.cand[3].lat_at == 0 && g_pl.cand[3].qual.count == 0 &&
+              g_pl.svc_retry_at == saved_retry,
+          "pl_lat_probe and pl_fb_probe_one skip removed node after pool_select");
+    static const int s_readd[4] = { 0, 1, 2, 3 };
+    g_pl.cand[3].lat_at = CT;
+    g_pl.cand[3].qual.count = 1;
+    pool_select(s_readd, 4);
+    check(g_pl.cand[3].lat_at == 0 && g_pl.cand[3].qual.count == 0,
+          "pool_select: clears re-added node qual/lat");
+
+    g_cb_mode = 4;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    pl_lat_probe(1);
+    check(g_pl.cand[1].lat_at == 0 && g_pl.cand[1].qual.count == 0,
+          "late pl_lat_probe after pool_select does not pollute removed node");
+
+    g_pl.lat_round_at = 0;
+    g_pl.full_due = g_pl_clock_ms;
+    pl_lat_round_done();
+    check(g_pl.full_due == g_pl_clock_ms,
+          "pl_lat_round_done returns early when lat_round_at was cleared");
+
+    pool_lat_new(1, 2, 0, 50, 0, 5, init, 1, NULL);
+    g_pl_clock_ms = CT + 10000;
+    g_pl.full_due = g_pl_clock_ms;
+    g_pl.lat_round_at = 0;
+    g_pl.cand[0].latency_ms = 100;
+    g_pl.cand[0].qual.count = 0;
+    g_pl.cand[1].latency_ms = 1;
+    g_pl.cand[1].qual.count = 0;
+    uint64_t fw = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    int fp = pl_lat_pick(g_pl_clock_ms, &fw);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(fp == PL_NEXT_LAT_DONE && g_pl.lat_round_at != 0,
+          "pl_lat_pick returns PL_NEXT_LAT_DONE when all free candidates are fresh");
+    pl_lat_round_done();
+    check(g_pl.slot[0].node == 1,
+          "pl_lat_round_done rebalances onto fresh faster reserve");
+
+    pool_lat_new(1, 2, 0, 50, 0, 5, init, 1, NULL);
+    g_pl_clock_ms = CT + 10000;
+    g_pl.net_gen = 0;
+    pool_net();
+    pthread_mutex_lock(&g_pl.mu);
+    int nf = pl_lat_pick(g_pl_clock_ms, &fw);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nf == 1 && g_pl.lat_force == 1,
+          "pool_net bypasses fresh_ms in pl_lat_pick");
+    pl_lat_round_done();
+    check(g_pl.lat_force == 0,
+          "pl_lat_round_done clears lat_force");
+
+    pool_lat_new(1, 3, 0, 50, 0, 5, NULL, 1, NULL);
+    g_pl_clock_ms = CT + 50000;
+    g_pl.full_due = g_pl_clock_ms;
+    g_pl.lat_round_at = 0;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note_lat_net(1, 1, 20, g_pl_clock_ms - 1000, g_pl.net_gen);
+    pl_note_lat_net(2, 1, 30, g_pl_clock_ms - 40000, g_pl.net_gen);
+    int mp1 = pl_lat_pick(g_pl_clock_ms, &fw);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(mp1 == 2, "pl_lat_pick mixed round picks stale reserve 2 over fresh 1");
+    pl_lat_probe(2);
+    pthread_mutex_lock(&g_pl.mu);
+    int mp2 = pl_lat_pick(g_pl_clock_ms, &fw);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(mp2 == PL_NEXT_LAT_DONE, "pl_lat_pick mixed round finishes without re-probing fresh reserve 1");
+
+    g_fn[2].alive = 0;
+    g_pl.lat_round_at = 0;
+    g_pl.cand[2].lat_at = 0;
+    g_pl.cand[2].fails = 0;
+    g_pl.cand[2].last = 0;
+    g_hook_net_node = 2;
+    g_pl_clock_ms = CT + 55000;
+    pl_lat_probe(2);
+    check(g_hook_net_node == -1 && g_pl.cand[2].next <= g_pl_clock_ms,
+          "pl_lat_probe: net_gen snapshot keeps failed reserve due after pool_net");
+    g_fn[2].alive = 1;
+
+    pool_new(1, POOL_BY_CONNECTION, 2);
+    g_pl.cf.idle_timeout_s = 60;
+    g_pl.slot[0].probe_now = 0;
+    static const int s_only1[1] = { 1 };
+    pool_select(s_only1, 1);
+    check(g_pl.slot[0].probe_now == 1,
+          "pool_select in order mode sets probe_now on drained slot");
+
+    pool_lat_new(2, 3, 15, 50, 0, 5, init, 1, NULL);
+    g_pl.slot[1].node = -1;
+    g_pl.slot[1].up = 0;
+    uint64_t old_lat = g_pl.cand[1].lat_at;
+    g_cb_mode = 3;
+    g_cb_node = 1;
+    g_pl_clock_ms = CT + 5000;
+    pl_lat_probe(1);
+    check(g_pl.cand[1].lat_at == old_lat,
+          "late pl_lat_probe for candidate taken mid-probe does not overwrite slot record");
+    g_f_probe_cb = NULL;
+    g_pl_clock_ms = 0;
+}
+
+static void t_pool_lat_svc_and_net_coexist(void) {
+    all_alive();
+    int init[4] = { 50, 60, 70, 80 };
+    pool_lat_new(2, 4, 15, 50, 0, 5, init, 1, NULL);
+    const char *surls[1] = { "https://svc.test/" };
+    char swhy[128] = "";
+    svc_set(surls, 1, swhy, sizeof swhy);
+    pool_svc_changed(300);
+    g_svc_v[0][0] = SV_FAIL;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_svc_note(0, 0, 0);
+    pl_svc_note(1, 0, 1);
+    pl_svc_note(2, 0, 1);
+    pl_svc_note(3, 0, 0);
+    g_pl.cand[0].qual.count = 0;
+    g_pl.cand[1].qual.count = 0;
+    g_pl.cand[2].qual.count = 0;
+    g_pl.cand[3].qual.count = 0;
+    g_pl.cand[0].latency_ms = 100;
+    g_pl.cand[1].latency_ms = 100;
+    g_pl.cand[2].latency_ms = 10;
+    g_pl.cand[3].latency_ms = 120;
+    struct pl_move mv[2];
+    size_t nm = pl_lat_rebalance_locked(g_pl_clock_ms, mv, 2);
+    check(nm == 1 && mv[0].slot == 1 && mv[0].new_node == 2 && g_pl.slot[0].node == 0,
+          "lat+svc rebalance: refuses blind fit_tier<want_fit swap and allows equal fit_tier swap");
+    g_pl.cand[2].latency_ms = 100;
+    g_pl.cand[3].latency_ms = 1;
+    g_pl.slot[1].node = 1;
+    g_pl.cand[1].latency_ms = 100;
+    nm = pl_lat_rebalance_locked(g_pl_clock_ms, mv, 2);
+    check(nm == 1 && mv[0].slot == 0 && mv[0].new_node == 3 && g_pl.slot[1].node == 1,
+          "lat+svc rebalance: refuses fit_tier>want_fit swap into tier-0 slot");
+    g_pl.slot[0].node = 0;
+    g_pl.slot[1].node = 2;
+    g_pl.cand[2].latency_ms = 10;
+    g_pl.fb_cand = 1;
+    g_pl.fb_stage = 2;
+    g_pl.fb_slot = 0;
+    g_pl.fb_gen = g_pl.slot[0].gen + 99;
+    uint64_t when = 0;
+    int p = pl_fb_pick(g_pl_clock_ms, &when, 1);
+    check(g_pl.fb_cand == -1 && p == 1, "fb_pick(svc_only): resets stale fb_cand on changed fb_gen");
+    g_pl.fb_cand = 2;
+    g_pl.fb_stage = 1;
+    p = pl_fb_pick(g_pl_clock_ms, &when, 1);
+    check(g_pl.fb_cand == -1 && p == 1, "fb_pick(svc_only): resets fb_cand when taken");
+    pl_svc_note(0, 0, 1);
+    g_pl.fb_cand = 3;
+    p = pl_fb_pick(g_pl_clock_ms, &when, 1);
+    check(p == -1 && g_pl.fb_cand == -1, "fb_pick(svc_only): clears fb_cand when wt drops to 0");
+    pl_svc_note(0, 0, 0);
+    pl_mark_down(1);
+    p = pl_fb_pick(g_pl_clock_ms, &when, 1);
+    check(p == 3, "fb_pick(svc_only): skips down candidate 1");
+    pthread_mutex_unlock(&g_pl.mu);
+    g_svc_v[0][0] = SV_PASS;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.fb_cand = 3;
+    g_pl.slot[0].svc_next = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_svc_check(0);
+    check(g_pl.fb_cand == -1, "pl_svc_check: clears fb_cand when wt drops to 0");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.fb_cand = 1;
+    uint64_t lw = 0;
+    check(pl_lat_pick(g_pl_clock_ms, &lw) == -1, "pl_lat_pick pauses while fb_cand >= 0");
+    g_pl.fb_cand = -1;
+    g_pl.slot[0].due = g_pl_clock_ms + 60000;
+    g_pl.slot[1].due = g_pl_clock_ms + 60000;
+    g_pl.slot[0].svc_due = g_pl_clock_ms + 60000;
+    g_pl.slot[1].svc_due = g_pl_clock_ms + 60000;
+    g_pl.slot[0].probe_now = g_pl.slot[1].probe_now = 0;
+    g_pl.slot[0].fails = g_pl.slot[1].fails = 0;
+    g_pl.full_due = g_pl_clock_ms;
+    pl_svc_note(0, 0, 0);
+    pl_unmark_down(1);
+    g_pl.cand[3].lat_at = 0;
+    g_pl.cand[1].lat_at = 0;
+    int nc = -1;
+    int nr = pl_next(&nc);
+    check(nr == PL_NEXT_FB && nc == 1,
+          "pl_next in latency mode returns PL_NEXT_FB when svc_n > 0 and wt > 0");
+    pl_svc_note(0, 0, 1);
+    nr = pl_next(&nc);
+    check(nr == PL_NEXT_LAT,
+          "pl_next in latency mode resumes PL_NEXT_LAT when wt drops to 0");
+    pl_svc_note(0, 0, 0);
+    g_pl.lat_round_at = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+
+    g_f_use_per_node = 1;
+    g_f_probe_rc_of[1] = 0;
+    g_f_ttfb_of[1] = 77;
+    g_pl.cand[1].lat_at = 0;
+    g_pl.cand[1].qual.count = 0;
+    g_pl_clock_ms = CT + 9000;
+    pl_fb_probe_one(1);
+    check(g_pl.cand[1].latency_ms == 77 && g_pl.cand[1].lat_at == CT + 9000 && g_pl.cand[1].qual.count == 1,
+          "pl_fb_probe_one records ttfb and qual in latency mode");
+
+    g_pl.fb_cand = 1;
+    g_pl.fb_sel = g_pl.sel;
+    g_pl.fb_slot = 0;
+    g_pl.fb_gen = g_pl.slot[0].gen;
+    g_pl.fb_ask = 0;
+    g_f_ttfb_of[1] = 33;
+    g_pl_clock_ms = CT + 10000;
+    pl_svc_note(0, 0, 0);
+    pl_svc_note(1, 0, 1);
+    static const struct pool_proto p6m = { .ops = &f_ops, .probe = f_probe, .probe6 = f_lat_probe6, .svc = f_svc, .name = f_name };
+    g_pl.cf.proto = &p6m;
+    pl_fb_move(1);
+    check(g_pl.cand[1].latency_ms == 33 && g_pl.slot[0].node == 1 &&
+              g_pl.slot[0].v6_at == pl_ts(CT + 10000) &&
+              (g_pl.slot[0].drained[(g_pl.slot[0].drained_n - 1) % PL_DRAINED] & 1u) == 1u,
+          "pl_fb_move records ttfb, sets v6_at, and cuts slot with failback==0 when fit_tier improves");
+    g_pl.cf.proto = &f_proto;
+
+    g_pl.cand[2].lat_at = 0;
+    g_cb_mode = 4;
+    g_cb_node = 2;
+    g_f_probe_cb = lat_race_cb;
+    pl_fb_probe_one(2);
+    check(g_pl.cand[2].lat_at == 0, "pl_fb_probe_one skips stale sel write after pool_select");
+
+    g_pl.fb_cand = 2;
+    g_pl.fb_sel = g_pl.sel;
+    g_pl.fb_slot = 0;
+    g_pl.fb_gen = g_pl.slot[0].gen;
+    g_pl.fb_ask = 0;
+    g_pl.cand[2].lat_at = 0;
+    g_f_probe_t_seen = 0;
+    g_cb_mode = 4;
+    g_cb_node = 2;
+    g_f_probe_cb = lat_race_cb;
+    pl_fb_move(2);
+    check(g_pl.cand[2].lat_at == 0 && g_pl.fb_cand == -1 && g_f_probe_t_seen == 5,
+          "pl_fb_move passes probe_timeout_s, clears fb_cand, and skips stale sel write");
+
+    pool_select(g_cand, 3);
+    g_pl.cf.proto = &fr_proto;
+    g_fn[1].alive = 0;
+    g_reach_ok[1] = 0;
+    g_pl.cand[1].fails = 0;
+    g_pl.cand[1].lat_at = 0;
+    g_pl.cand[1].qual.count = 0;
+    g_cb_mode = 0;
+    g_f_probe_cb = NULL;
+    pl_fb_probe_one(1);
+    check(g_pl.cand[1].fails == 1 && g_pl.cand[1].qual.count == 1,
+          "pl_fb_probe_one reach failure records fails and qual in latency mode");
+    g_reach_ok[1] = 1;
+    g_pl.cand[1].fails = 0;
+    g_pl.cand[1].qual.count = 0;
+    g_cb_mode = 4;
+    g_cb_node = 1;
+    g_f_probe_cb = lat_race_cb;
+    pl_fb_probe_one(1);
+    check(g_pl.cand[1].fails == 0 && g_pl.cand[1].qual.count == 0,
+          "pl_fb_probe_one probe failure skips stale sel write after pool_select");
+    g_pl.cf.proto = &f_proto;
+    g_fn[1].alive = 1;
+    g_f_probe_cb = NULL;
+    g_f_use_per_node = 0;
+
+    svc_set(NULL, 0, swhy, sizeof swhy);
+    pool_svc_changed(300);
+    g_pl_clock_ms = 0;
+}
+
+static void pool_lat_part(void) {
+    t_pool_qual_window();
+    t_pool_lat_timeouts_and_select();
+    t_pool_lat_rounds_rebalance_storm();
+    t_pool_lat_split_cadence_and_outage();
+    t_pool_lat_escape_unstable_races();
+    t_pool_lat_idle_dekker_and_rawrelay();
+    t_pool_lat_select_and_late_probe();
+    t_pool_lat_svc_and_net_coexist();
+}
+
 static void pool_part(void) {
     t_pool_setup();
     t_pool_cand_backoff();
@@ -7302,6 +8489,7 @@ static void pool_part(void) {
     t_pool_svc_shorter_interval_applies();
     t_pool_svc_candidate_fail_logged();
     pool_v6_part();
+    pool_lat_part();
 }
 
 static struct conn *side_conn(uint16_t sport, int udp, int sock) {
