@@ -420,6 +420,37 @@ static bool parse_pinlost(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool parse_bw(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *run = cJSON_GetObjectItemCaseSensitive(root, "running");
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+    if (!cJSON_IsBool(run) || !cJSON_IsString(mode) || !mode->valuestring)
+        return false;
+    size_t n = strlen(mode->valuestring);
+    if (n >= sizeof(out->bw_mode))
+        return false;
+    memcpy(out->bw_mode, mode->valuestring, n + 1);
+    out->bw_running = cJSON_IsTrue(run);
+    return true;
+}
+
+static bool parse_bw_node(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *mbps = cJSON_GetObjectItemCaseSensitive(root, "mbps");
+    const cJSON *bytes = cJSON_GetObjectItemCaseSensitive(root, "bytes");
+    const cJSON *adm = cJSON_GetObjectItemCaseSensitive(root, "admitted");
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
+    if (!opt_index(root, &out->index) || !copy_str(root, "node", out->node, sizeof(out->node)) ||
+        !cJSON_IsNumber(mbps) || !(mbps->valuedouble >= 0) || mbps->valuedouble > 1e9 ||
+        !cJSON_IsNumber(bytes) || !(bytes->valuedouble >= 0) || bytes->valuedouble > 1e15 ||
+        bytes->valuedouble != (double)(uint64_t)bytes->valuedouble || !cJSON_IsBool(adm))
+        return false;
+    out->bw_mbps = mbps->valuedouble;
+    out->bw_bytes = (uint64_t)bytes->valuedouble;
+    out->bw_admitted = cJSON_IsTrue(adm);
+    return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -446,6 +477,14 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     if (strcmp(type, "svc") == 0) {
         out->kind = FIRC_TEV_SVC;
         return parse_svc(root, out);
+    }
+    if (strcmp(type, "bw") == 0) {
+        out->kind = FIRC_TEV_BW;
+        return parse_bw(root, out);
+    }
+    if (strcmp(type, "bw_node") == 0) {
+        out->kind = FIRC_TEV_BW_NODE;
+        return parse_bw_node(root, out);
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;
@@ -548,7 +587,8 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
               parse_fields(root, type->valuestring, out) &&
-              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST) ||
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST &&
+                out->kind != FIRC_TEV_BW && out->kind != FIRC_TEV_BW_NODE) ||
                !escaped_nul(line, len));
     cJSON_Delete(root);
     if (!ok) {

@@ -80,6 +80,116 @@
     idleBadInput = false;
     idleEl.value = tunnel.idleTimeout == null ? "" : String(tunnel.idleTimeout);
   }
+  const hasBw = $derived(Boolean(tunnel.bandwidth?.url?.trim()));
+  const bwQualify = $derived(tunnel.bandwidth?.strategy === "qualify");
+  const bwStrategyOptions = $derived([
+    { value: "throughput", label: t("Throughput") },
+    { value: "qualify", label: t("Minimum speed") },
+  ]);
+  let bwMinEl: HTMLInputElement | undefined = $state();
+  let bwMinBadInput = $state(false);
+  let lastBwMinWant = "";
+  const bwMinBad = $derived(
+    bwMinBadInput ||
+      (tunnel.bandwidth?.minMbps != null &&
+        (!Number.isInteger(tunnel.bandwidth.minMbps) ||
+          tunnel.bandwidth.minMbps < (bwQualify ? 1 : 0) ||
+          tunnel.bandwidth.minMbps > 10000)),
+  );
+  $effect(() => {
+    if (!bwMinEl) {
+      bwMinBadInput = false;
+      return;
+    }
+    const want = tunnel.bandwidth?.minMbps == null ? "" : String(tunnel.bandwidth.minMbps);
+    const changed = want !== lastBwMinWant;
+    lastBwMinWant = want;
+    if (changed) bwMinBadInput = false;
+    if (!bwMinBadInput && bwMinEl.value !== want) {
+      bwMinEl.value = want;
+    }
+  });
+  function onBwMinInput(e: Event) {
+    if (!tunnel.bandwidth) return;
+    const el = e.currentTarget as HTMLInputElement;
+    if (el.validity?.badInput) {
+      bwMinBadInput = true;
+      return;
+    }
+    bwMinBadInput = false;
+    const raw = el.value.trim();
+    tunnel.bandwidth.minMbps = raw === "" ? undefined : Number(raw);
+  }
+  function onBwMinBlur() {
+    if (!bwMinEl || !bwMinBadInput) return;
+    bwMinBadInput = false;
+    bwMinEl.value = tunnel.bandwidth?.minMbps == null ? "" : String(tunnel.bandwidth.minMbps);
+  }
+  let bwSelEl: HTMLInputElement | undefined = $state();
+  let bwSelBadInput = $state(false);
+  let bwSelFocused = $state(false);
+  let lastBwSelWant = "";
+  const bwSelBad = $derived(
+    bwSelBadInput ||
+      (tunnel.bandwidth?.selectedInterval != null
+        ? !Number.isInteger(tunnel.bandwidth.selectedInterval) ||
+          tunnel.bandwidth.selectedInterval < 60 ||
+          tunnel.bandwidth.selectedInterval > (tunnel.bandwidth.interval ?? 21600)
+        : tunnel.bandwidth?.adaptive === true && (tunnel.bandwidth.interval ?? 21600) < 600),
+  );
+  $effect(() => {
+    if (!bwSelEl) {
+      bwSelBadInput = false;
+      return;
+    }
+    const want =
+      tunnel.bandwidth?.selectedInterval == null ? "" : String(tunnel.bandwidth.selectedInterval);
+    const changed = want !== lastBwSelWant;
+    lastBwSelWant = want;
+    if (changed) bwSelBadInput = false;
+    if (!bwSelBadInput && bwSelEl.value !== want) {
+      bwSelEl.value = want;
+    }
+  });
+  function onBwSelInput(e: Event) {
+    if (!tunnel.bandwidth) return;
+    const el = e.currentTarget as HTMLInputElement;
+    if (el.validity?.badInput) {
+      bwSelBadInput = true;
+      return;
+    }
+    bwSelBadInput = false;
+    const raw = el.value.trim();
+    tunnel.bandwidth.selectedInterval = raw === "" ? undefined : Number(raw);
+  }
+  function onBwSelBlur() {
+    bwSelFocused = false;
+    if (!bwSelEl || !bwSelBadInput) return;
+    bwSelBadInput = false;
+    bwSelEl.value =
+      tunnel.bandwidth?.selectedInterval == null ? "" : String(tunnel.bandwidth.selectedInterval);
+  }
+  function setBwAdaptive(v: boolean) {
+    if (!tunnel.bandwidth) return;
+    tunnel.bandwidth.adaptive = v;
+    if (!v) {
+      tunnel.bandwidth.selectedInterval = undefined;
+      bwSelFocused = false;
+    }
+  }
+  const bwIntBad = (value: number | undefined, min: number, max: number) =>
+    !Number.isInteger(value) || (value as number) < min || (value as number) > max;
+  function setBwStrategy(v: string) {
+    if (!tunnel.bandwidth) return;
+    const next = v === "qualify" ? "qualify" : "throughput";
+    tunnel.bandwidth.strategy = next;
+    if (
+      next === "qualify" &&
+      (tunnel.bandwidth.minMbps == null || tunnel.bandwidth.minMbps === 0)
+    ) {
+      tunnel.bandwidth.minMbps = 50;
+    }
+  }
   const tcpPort = $derived(store.stateOf(tunnel.id)?.tcpPort ?? 0);
   const tcpSkipped = $derived(
     skippedLabels(store.stateOf(tunnel.id)?.tcpSkipped ?? [], interfaces.list),
@@ -243,6 +353,205 @@
         />
       </div>
     </div>
+  {/if}
+  {#if hasBw && tunnel.bandwidth}
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Speed strategy")}</div>
+        <div class="hint">
+          {t("Throughput compares speed in a corridor; minimum speed checks a threshold")}
+        </div>
+        {#if refusal?.field === "bandwidth.strategy"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <span class="field">
+          <Select
+            ariaLabel={t("Speed strategy")}
+            options={bwStrategyOptions}
+            selected={tunnel.bandwidth.strategy}
+            onValueChange={setBwStrategy}
+          />
+        </span>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Minimum speed")}</div>
+        <div class="hint">
+          {bwQualify
+            ? t("Required Mbps to keep a node eligible; empty uses 50")
+            : t("Optional speed floor in Mbps; 0 or empty turns it off")}
+        </div>
+        {#if refusal?.field === "bandwidth.minMbps"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <input
+          type="number"
+          min={bwQualify ? "1" : "0"}
+          max="10000"
+          aria-label={t("Minimum speed")}
+          placeholder={bwQualify ? "50" : "0"}
+          class:invalid={bwMinBad}
+          aria-invalid={bwMinBad}
+          bind:this={bwMinEl}
+          oninput={onBwMinInput}
+          onblur={onBwMinBlur}
+        />
+        <span class="unit">{t("Mbps")}</span>
+      </div>
+    </div>
+    {#if !bwQualify}
+      <div class="row">
+        <div class="label">
+          <div class="name">{t("Speed corridor")}</div>
+          <div class="hint">
+            {t("Pick by latency among nodes within this percent of the fastest")}
+          </div>
+          {#if refusal?.field === "bandwidth.speedTolerance"}
+            <div class="hint bad">{refusal.error}</div>
+          {/if}
+        </div>
+        <div class="controls">
+          <input
+            type="number"
+            min="1"
+            max="100"
+            aria-label={t("Speed corridor")}
+            class:invalid={bwIntBad(tunnel.bandwidth.speedTolerance, 1, 100)}
+            aria-invalid={bwIntBad(tunnel.bandwidth.speedTolerance, 1, 100)}
+            bind:value={tunnel.bandwidth.speedTolerance}
+          />
+          <span class="unit">%</span>
+        </div>
+      </div>
+    {/if}
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Full sweep")}</div>
+        <div class="hint">{t("How often to measure all reachable nodes, 300 to 86400 s")}</div>
+        {#if refusal?.field === "bandwidth.interval"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <input
+          type="number"
+          min="300"
+          max="86400"
+          aria-label={t("Full sweep")}
+          class:invalid={bwIntBad(tunnel.bandwidth.interval, 300, 86400)}
+          aria-invalid={bwIntBad(tunnel.bandwidth.interval, 300, 86400)}
+          bind:value={tunnel.bandwidth.interval}
+        />
+        <span class="unit">{t("s")}</span>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Probe timeout")}</div>
+        <div class="hint">{t("How long one node download may run, 1 to 60 s")}</div>
+        {#if refusal?.field === "bandwidth.timeout"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <input
+          type="number"
+          min="1"
+          max="60"
+          aria-label={t("Probe timeout")}
+          class:invalid={bwIntBad(tunnel.bandwidth.timeout, 1, 60)}
+          aria-invalid={bwIntBad(tunnel.bandwidth.timeout, 1, 60)}
+          bind:value={tunnel.bandwidth.timeout}
+        />
+        <span class="unit">{t("s")}</span>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Sample size")}</div>
+        <div class="hint">{t("Maximum MiB downloaded per node probe, 1 to 256")}</div>
+        {#if refusal?.field === "bandwidth.sampleMiB"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <input
+          type="number"
+          min="1"
+          max="256"
+          aria-label={t("Sample size")}
+          class:invalid={bwIntBad(tunnel.bandwidth.sampleMiB, 1, 256)}
+          aria-invalid={bwIntBad(tunnel.bandwidth.sampleMiB, 1, 256)}
+          bind:value={tunnel.bandwidth.sampleMiB}
+        />
+        <span class="unit">{t("MiB")}</span>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Confirmations")}</div>
+        <div class="hint">{t("Consecutive probes needed to admit or demote a node, 1 to 5")}</div>
+        {#if refusal?.field === "bandwidth.confirmations"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <input
+          type="number"
+          min="1"
+          max="5"
+          aria-label={t("Confirmations")}
+          class:invalid={bwIntBad(tunnel.bandwidth.confirmations, 1, 5)}
+          aria-invalid={bwIntBad(tunnel.bandwidth.confirmations, 1, 5)}
+          bind:value={tunnel.bandwidth.confirmations}
+        />
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Recheck active node")}</div>
+        <div class="hint">{t("Periodically remeasure active nodes and recover on speed drop")}</div>
+      </div>
+      <div class="controls">
+        <Switch
+          aria-label={t("Recheck active node")}
+          checked={tunnel.bandwidth.adaptive}
+          onCheckedChange={setBwAdaptive}
+        />
+      </div>
+    </div>
+    {#if tunnel.bandwidth.adaptive || tunnel.bandwidth.selectedInterval != null || refusal?.field === "bandwidth.selectedInterval" || bwSelFocused}
+      <div class="row">
+        <div class="label">
+          <div class="name">{t("Active recheck period")}</div>
+          <div class="hint">{t("Seconds between active-node speed checks; empty uses 600")}</div>
+          {#if refusal?.field === "bandwidth.selectedInterval"}
+            <div class="hint bad">{refusal.error}</div>
+          {/if}
+        </div>
+        <div class="controls">
+          <input
+            type="number"
+            min="60"
+            max="86400"
+            aria-label={t("Active recheck period")}
+            placeholder="600"
+            class:invalid={bwSelBad}
+            aria-invalid={bwSelBad}
+            bind:this={bwSelEl}
+            onfocus={() => (bwSelFocused = true)}
+            oninput={onBwSelInput}
+            onblur={onBwSelBlur}
+          />
+          <span class="unit">{t("s")}</span>
+        </div>
+      </div>
+    {/if}
   {/if}
   <div class="row">
     <div class="label">

@@ -190,6 +190,7 @@ void firc_tunnels_free(firc_tunnels_t *t)
         for (size_t j = 0; j < x->n_check_urls; j++) {
             free(x->check_urls[j]);
         }
+        free(x->bw.url);
     }
     free(t->t);
     memset(t, 0, sizeof *t);
@@ -842,6 +843,96 @@ static firc_err_t parse_uplink(ctx_t *c, node_t *v, size_t ti, firc_tunnel_t *t)
     return FIRC_OK;
 }
 
+static firc_err_t parse_bandwidth(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
+{
+    if (m->type != YAML_MAPPING_NODE) {
+        return fail(c, "must be a mapping", "tunnels[%zu].bandwidth", ti);
+    }
+    bool any_other = false;
+    for (yaml_node_pair_t *p = m->data.mapping.pairs.start; p < m->data.mapping.pairs.top; p++) {
+        node_t *k = at(c, p->key);
+        node_t *v = at(c, p->value);
+        if (!is_scalar(k)) {
+            return bad_key(c, k, ti, ".bandwidth", "unknown key");
+        }
+        if (key_seen(c, m, p)) {
+            return bad_key(c, k, ti, ".bandwidth", "key given twice");
+        }
+        const char *key = text(k);
+        if (strcmp(key, "url") == 0) {
+            if (!is_scalar(v)) {
+                return fail(c, "an http:// or https:// URL without spaces, credentials or fragment, up to 512 bytes",
+                            "tunnels[%zu].bandwidth.url", ti);
+            }
+            if (text(v)[0] != '\0') {
+                if (!check_url_ok(text(v))) {
+                    return fail(c, "an http:// or https:// URL without spaces, credentials or fragment, up to 512 bytes",
+                                "tunnels[%zu].bandwidth.url", ti);
+                }
+                free(t->bw.url);
+                t->bw.url = strdup(text(v));
+                if (t->bw.url == NULL) {
+                    return FIRC_ERR_NOMEM;
+                }
+            }
+        } else if (strcmp(key, "strategy") == 0) {
+            any_other = true;
+            if (!copy_str(v, t->bw.strategy, sizeof t->bw.strategy) ||
+                (strcmp(t->bw.strategy, "throughput") != 0 && strcmp(t->bw.strategy, "qualify") != 0)) {
+                return fail(c, "throughput or qualify", "tunnels[%zu].bandwidth.strategy", ti);
+            }
+        } else if (strcmp(key, "minMbps") == 0) {
+            any_other = true;
+            if (!parse_int(v, &t->bw.min_mbps) || t->bw.min_mbps < 0 || t->bw.min_mbps > 10000) {
+                return fail(c, "an integer 0..10000", "tunnels[%zu].bandwidth.minMbps", ti);
+            }
+            t->bw.min_set = true;
+        } else if (strcmp(key, "speedTolerance") == 0) {
+            any_other = true;
+            if (!parse_int(v, &t->bw.speed_tolerance) || t->bw.speed_tolerance < 1 || t->bw.speed_tolerance > 100) {
+                return fail(c, "an integer 1..100", "tunnels[%zu].bandwidth.speedTolerance", ti);
+            }
+        } else if (strcmp(key, "interval") == 0) {
+            any_other = true;
+            if (!parse_secs(v, &t->bw.interval_s, 300, 86400)) {
+                return fail(c, "whole seconds, 5m..24h", "tunnels[%zu].bandwidth.interval", ti);
+            }
+        } else if (strcmp(key, "timeout") == 0) {
+            any_other = true;
+            if (!parse_secs(v, &t->bw.timeout_s, 1, 60)) {
+                return fail(c, "whole seconds, 1s..60s", "tunnels[%zu].bandwidth.timeout", ti);
+            }
+        } else if (strcmp(key, "sampleMiB") == 0) {
+            any_other = true;
+            if (!parse_int(v, &t->bw.sample_mib) || t->bw.sample_mib < 1 || t->bw.sample_mib > 256) {
+                return fail(c, "an integer 1..256", "tunnels[%zu].bandwidth.sampleMiB", ti);
+            }
+        } else if (strcmp(key, "confirmations") == 0) {
+            any_other = true;
+            if (!parse_int(v, &t->bw.confirmations) || t->bw.confirmations < 1 || t->bw.confirmations > 5) {
+                return fail(c, "an integer 1..5", "tunnels[%zu].bandwidth.confirmations", ti);
+            }
+        } else if (strcmp(key, "adaptive") == 0) {
+            any_other = true;
+            if (!parse_bool(v, &t->bw.adaptive)) {
+                return fail(c, "must be true or false", "tunnels[%zu].bandwidth.adaptive", ti);
+            }
+        } else if (strcmp(key, "selectedInterval") == 0) {
+            any_other = true;
+            if (!parse_secs(v, &t->bw.selected_interval_s, 60, 86400)) {
+                return fail(c, "whole seconds, 1m..24h", "tunnels[%zu].bandwidth.selectedInterval", ti);
+            }
+            t->bw.sel_iv_set = true;
+        } else {
+            return bad_key(c, k, ti, ".bandwidth", "unknown key");
+        }
+    }
+    if (t->bw.url == NULL && any_other) {
+        return fail(c, "requires url", "tunnels[%zu].bandwidth", ti);
+    }
+    return FIRC_OK;
+}
+
 static void tunnel_defaults(firc_tunnel_t *t)
 {
     memset(t, 0, sizeof *t);
@@ -854,6 +945,7 @@ static void tunnel_defaults(firc_tunnel_t *t)
     t->failback = true;
     t->timeout_s = 8;
     strcpy(t->select, "order");
+    strcpy(t->interrupt, "dead");
     t->tolerance_ms = 50;
 }
 
@@ -889,6 +981,7 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
     }
     bool have_id = false;
     bool failback_set = false;
+    bool select_set = false;
     for (yaml_node_pair_t *p = m->data.mapping.pairs.start; p < m->data.mapping.pairs.top; p++) {
         node_t *k = at(c, p->key);
         node_t *v = at(c, p->value);
@@ -953,6 +1046,15 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!copy_str(v, t->select, sizeof t->select)) {
                 return fail(c, "order or latency", "tunnels[%zu].select", ti);
             }
+            select_set = true;
+        } else if (strcmp(key, "interrupt") == 0) {
+            if (!copy_str(v, t->interrupt, sizeof t->interrupt) ||
+                (strcmp(t->interrupt, "off") != 0 && strcmp(t->interrupt, "dead") != 0 &&
+                 strcmp(t->interrupt, "degraded") != 0 && strcmp(t->interrupt, "all") != 0)) {
+                return fail(c, "off, dead, degraded or all", "tunnels[%zu].interrupt", ti);
+            }
+        } else if (strcmp(key, "bandwidth") == 0) {
+            r = parse_bandwidth(c, v, ti, t);
         } else if (strcmp(key, "checkUrls") == 0) {
             r = parse_check_urls(c, v, ti, t);
         } else if (strcmp(key, "checkStatus") == 0) {
@@ -1026,6 +1128,49 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
         }
         if (t->idle_timeout_set) {
             return fail(c, "a desync tunnel has no node checks", "tunnels[%zu].idleTimeout", ti);
+        }
+        if (strcmp(t->interrupt, "dead") != 0) {
+            return fail(c, "a desync tunnel has no node selection", "tunnels[%zu].interrupt", ti);
+        }
+        if (t->bw.url != NULL) {
+            return fail(c, "a desync tunnel has no node selection", "tunnels[%zu].bandwidth", ti);
+        }
+    }
+    if (t->bw.url != NULL) {
+        if (select_set && strcmp(t->select, "order") == 0) {
+            return fail(c, "cannot be used with select: order", "tunnels[%zu].bandwidth", ti);
+        }
+        strcpy(t->select, "latency");
+        if (t->bw.strategy[0] == '\0') {
+            strcpy(t->bw.strategy, "throughput");
+        }
+        if (t->bw.speed_tolerance <= 0) {
+            t->bw.speed_tolerance = 20;
+        }
+        if (t->bw.interval_s <= 0) {
+            t->bw.interval_s = 21600;
+        }
+        if (t->bw.timeout_s <= 0) {
+            t->bw.timeout_s = 10;
+        }
+        if (t->bw.sample_mib <= 0) {
+            t->bw.sample_mib = 32;
+        }
+        if (t->bw.confirmations <= 0) {
+            t->bw.confirmations = 2;
+        }
+        if (t->bw.selected_interval_s <= 0) {
+            t->bw.selected_interval_s = 600;
+        }
+        if (strcmp(t->bw.strategy, "qualify") == 0) {
+            if (!t->bw.min_set) {
+                t->bw.min_mbps = 50;
+            } else if (t->bw.min_mbps < 1) {
+                return fail(c, "an integer 1..10000 with qualify", "tunnels[%zu].bandwidth.minMbps", ti);
+            }
+        }
+        if ((t->bw.adaptive || t->bw.sel_iv_set) && t->bw.selected_interval_s > t->bw.interval_s) {
+            return fail(c, "must be at most bandwidth.interval", "tunnels[%zu].bandwidth.selectedInterval", ti);
         }
     }
     if (t->check_status[0] != '\0' && t->n_check_urls == 0) {
@@ -1600,6 +1745,32 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     if (strcmp(t->select, "order") != 0) {
         kv(e, "select", t->select, true);
     }
+    if (strcmp(t->interrupt, "dead") != 0) {
+        kv(e, "interrupt", t->interrupt, true);
+    }
+    if (t->bw.url != NULL && t->bw.url[0] != '\0') {
+        str(e, "bandwidth", false);
+        map_start(e);
+        kv(e, "url", t->bw.url, true);
+        kv(e, "strategy", t->bw.strategy, true);
+        if (t->bw.min_set) {
+            snprintf(b, sizeof b, "%d", t->bw.min_mbps);
+            kv(e, "minMbps", b, false);
+        }
+        snprintf(b, sizeof b, "%d", t->bw.speed_tolerance);
+        kv(e, "speedTolerance", b, false);
+        kv_secs(e, "interval", t->bw.interval_s);
+        kv_secs(e, "timeout", t->bw.timeout_s);
+        snprintf(b, sizeof b, "%d", t->bw.sample_mib);
+        kv(e, "sampleMiB", b, false);
+        snprintf(b, sizeof b, "%d", t->bw.confirmations);
+        kv(e, "confirmations", b, false);
+        kv(e, "adaptive", t->bw.adaptive ? "true" : "false", false);
+        if (t->bw.sel_iv_set) {
+            kv_secs(e, "selectedInterval", t->bw.selected_interval_s);
+        }
+        map_end(e);
+    }
     emit_keys(e, "checkUrls", t->check_urls, t->n_check_urls);
     if (t->check_status[0] != '\0') {
         kv(e, "checkStatus", t->check_status, true);
@@ -1708,9 +1879,22 @@ static bool same_node_args(const firc_tunnel_t *a, const firc_tunnel_t *b)
             return false;
         }
     }
+    if (!str_eq(a->bw.url, b->bw.url)) {
+        return false;
+    }
+    if (a->bw.url != NULL &&
+        (strcmp(a->bw.strategy, b->bw.strategy) != 0 || a->bw.min_set != b->bw.min_set ||
+         a->bw.min_mbps != b->bw.min_mbps || a->bw.speed_tolerance != b->bw.speed_tolerance ||
+         a->bw.interval_s != b->bw.interval_s || a->bw.timeout_s != b->bw.timeout_s ||
+         a->bw.sample_mib != b->bw.sample_mib || a->bw.confirmations != b->bw.confirmations ||
+         a->bw.adaptive != b->bw.adaptive || a->bw.sel_iv_set != b->bw.sel_iv_set ||
+         a->bw.selected_interval_s != b->bw.selected_interval_s)) {
+        return false;
+    }
     return a->active == b->active && strcmp(a->by, b->by) == 0 && a->interval_s == b->interval_s &&
            a->silence_s == b->silence_s && a->failback == b->failback && a->timeout_s == b->timeout_s &&
-           strcmp(a->select, b->select) == 0 && strcmp(a->check_status, b->check_status) == 0 &&
+           strcmp(a->select, b->select) == 0 && strcmp(a->interrupt, b->interrupt) == 0 &&
+           strcmp(a->check_status, b->check_status) == 0 &&
            a->selected_check_interval_s == b->selected_check_interval_s && a->tolerance_ms == b->tolerance_ms &&
            a->idle_timeout_set == b->idle_timeout_set && a->idle_timeout_s == b->idle_timeout_s &&
            a->insecure == b->insecure && strcmp(a->ca, b->ca) == 0 && strcmp(a->fingerprint, b->fingerprint) == 0;

@@ -41,9 +41,23 @@
     { value: "site", label: t("by site") },
     { value: "site-client", label: t("by site and device") },
   ]);
+  const hasBw = $derived(Boolean(tunnel.bandwidth?.url?.trim()));
+  let bwUrlDraft = $state("");
+  $effect(() => {
+    const want = tunnel.bandwidth?.url ?? "";
+    if (bwUrlDraft.trim() !== want) {
+      bwUrlDraft = want;
+    }
+  });
   const selectOptions = $derived([
-    { value: "order", label: t("By order") },
+    { value: "order", label: t("By order"), disabled: hasBw },
     { value: "latency", label: t("By latency") },
+  ]);
+  const interruptOptions = $derived([
+    { value: "dead", label: t("On failure") },
+    { value: "degraded", label: t("On failure or slowdown") },
+    { value: "off", label: t("Never") },
+    { value: "all", label: t("Always") },
   ]);
   const refusal = $derived(store.refusalFor(tunnel.id));
   function setSelect(v: string) {
@@ -51,11 +65,39 @@
       tunnel.select = "latency";
       tunnel.failback = false;
       if (tunnel.advanced.timeout === 8) tunnel.advanced.timeout = 5;
-    } else {
+    } else if (!hasBw) {
       tunnel.select = "order";
       tunnel.selectedCheckInterval = 0;
       tunnel.tolerance = 50;
     }
+  }
+  function onBwUrlInput(e: Event) {
+    bwUrlDraft = (e.currentTarget as HTMLInputElement).value;
+    const trimmed = bwUrlDraft.trim();
+    if (!trimmed) {
+      tunnel.bandwidth = undefined;
+      return;
+    }
+    if (!tunnel.bandwidth) {
+      tunnel.bandwidth = {
+        url: trimmed,
+        strategy: "throughput",
+        speedTolerance: 20,
+        interval: 21600,
+        timeout: 10,
+        sampleMiB: 32,
+        confirmations: 2,
+        adaptive: false,
+      };
+    } else {
+      tunnel.bandwidth.url = trimmed;
+    }
+    if (tunnel.select !== "latency") {
+      setSelect("latency");
+    }
+  }
+  function onBwUrlBlur() {
+    bwUrlDraft = tunnel.bandwidth?.url ?? "";
   }
   const tunnels = $derived(plain(store.data as Tunnel[]));
 </script>
@@ -157,6 +199,9 @@
           <div class="hint">
             {t("Order keeps the list priority; latency picks the fastest stable node")}
           </div>
+          {#if hasBw}
+            <div class="hint">{t("By order is unavailable while bandwidth check is set")}</div>
+          {/if}
           {#if refusal?.field === "select"}
             <div class="hint bad">{refusal.error}</div>
           {/if}
@@ -170,6 +215,49 @@
               onValueChange={setSelect}
             />
           </span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="label">
+          <div class="name">{t("Connection reset")}</div>
+          <div class="hint">
+            {t("When existing client connections are reset after switching nodes")}
+          </div>
+          {#if refusal?.field === "interrupt"}
+            <div class="hint bad">{refusal.error}</div>
+          {/if}
+        </div>
+        <div class="controls">
+          <span class="field">
+            <Select
+              ariaLabel={t("Connection reset")}
+              options={interruptOptions}
+              selected={tunnel.interrupt ?? "dead"}
+              onValueChange={(v: string) => (tunnel.interrupt = v as Tunnel["interrupt"])}
+            />
+          </span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="label">
+          <div class="name">{t("Bandwidth check")}</div>
+          <div class="hint">
+            {t("Optional HTTP(S) file URL for automatic speed selection; empty turns it off")}
+          </div>
+          {#if refusal?.field === "bandwidth.url" || refusal?.field === "bandwidth"}
+            <div class="hint bad">{refusal.error}</div>
+          {/if}
+        </div>
+        <div class="controls">
+          <input
+            type="text"
+            class="wide"
+            aria-label={t("Bandwidth check")}
+            placeholder="http://cdn.example.com/probe.bin"
+            value={bwUrlDraft}
+            oninput={onBwUrlInput}
+            onblur={onBwUrlBlur}
+          />
         </div>
       </div>
     {/if}

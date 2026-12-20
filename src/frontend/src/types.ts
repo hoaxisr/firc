@@ -245,6 +245,19 @@ export type TunnelInboundState = {
   txBps: number;
 };
 
+export type TunnelBandwidth = {
+  url: string;
+  strategy: "throughput" | "qualify";
+  minMbps?: number;
+  speedTolerance: number;
+  interval: number;
+  timeout: number;
+  sampleMiB: number;
+  confirmations: number;
+  adaptive: boolean;
+  selectedInterval?: number;
+};
+
 export type Tunnel = {
   id: string;
   device: string;
@@ -257,6 +270,8 @@ export type Tunnel = {
   silence: number;
   failback: boolean;
   select?: "order" | "latency";
+  interrupt?: "off" | "dead" | "degraded" | "all";
+  bandwidth?: TunnelBandwidth;
   checkUrls?: string[];
   checkStatus?: string;
   selectedCheckInterval?: number;

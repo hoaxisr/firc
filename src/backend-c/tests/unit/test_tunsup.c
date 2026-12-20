@@ -6683,6 +6683,126 @@ TEST tunsup_order_idle_zero_and_latency_defaults_argv(void)
     PASS();
 }
 
+TEST tunsup_bw_and_interrupt_argv_and_events(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"active\",\"nodes\":[\"x\"]}\n"
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\"}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":120.5,\"bytes\":4194304,\"admitted\":true,\"why\":\"\"}",
+           1);
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.tolerance_ms = 50;
+    strcpy(t.interrupt, "degraded");
+    t.bw.url = strdup("http://cdn.test/probe.bin");
+    strcpy(t.bw.strategy, "qualify");
+    t.bw.min_mbps = 75;
+    t.bw.min_set = true;
+    t.bw.speed_tolerance = 15;
+    t.bw.interval_s = 3600;
+    t.bw.timeout_s = 12;
+    t.bw.sample_mib = 8;
+    t.bw.confirmations = 3;
+    t.bw.adaptive = true;
+    t.bw.selected_interval_s = 300;
+    t.bw.sel_iv_set = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[1024];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n--interrupt\ndegraded\n"
+                  "--bw-url\nhttp://cdn.test/probe.bin\n--bw-strategy\nqualify\n"
+                  "--bw-min-mbps\n75\n--bw-speed-tolerance\n15\n--bw-interval\n3600\n"
+                  "--bw-timeout\n12\n--bw-sample-mib\n8\n--bw-confirmations\n3\n"
+                  "--bw-adaptive\n--bw-selected-interval\n300\n-t\n5\n",
+                  buf);
+    free(t.bw.url);
+    t.bw.url = NULL;
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT(strstr(log, "unreadable event") == NULL);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST tunsup_bw_defaults_omitted_in_argv(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.tolerance_ms = 50;
+    strcpy(t.interrupt, "dead");
+    t.bw.url = strdup("https://cdn.test/p.bin");
+    strcpy(t.bw.strategy, "throughput");
+    t.bw.speed_tolerance = 20;
+    t.bw.interval_s = 21600;
+    t.bw.timeout_s = 10;
+    t.bw.sample_mib = 32;
+    t.bw.confirmations = 2;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n--bw-url\nhttps://cdn.test/p.bin\n-t\n5\n",
+                  buf);
+    rec_close(&r);
+
+    t.bw.min_set = true;
+    t.bw.min_mbps = 0;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--bw-min-mbps\n0\n") != NULL);
+    free(t.bw.url);
+    t.bw.url = NULL;
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    env_setup("desync");
+    log_to_file();
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\"}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":12.0,\"bytes\":1048576,\"admitted\":false,\"why\":\"\"}",
+           1);
+    firc_tunnel_t d;
+    memset(&d, 0, sizeof d);
+    strcpy(d.id, "d");
+    strcpy(d.device, "tunvless0");
+    d.enable = true;
+    d.desync = true;
+    firc_tunnels_t dset = {.t = &d, .n = 1};
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &dset, NULL, NULL));
+    run_ms(&r, 700);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT(strstr(log, "unreadable event") == NULL);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -6874,5 +6994,7 @@ int main(int argc, char **argv)
     RUN_TEST(tunsup_svc_refuses_a_desync_tunnel_and_bad_sets);
     RUN_TEST(tunsup_latency_multi_url_and_idle_argv);
     RUN_TEST(tunsup_order_idle_zero_and_latency_defaults_argv);
+    RUN_TEST(tunsup_bw_and_interrupt_argv_and_events);
+    RUN_TEST(tunsup_bw_defaults_omitted_in_argv);
     GREATEST_MAIN_END();
 }

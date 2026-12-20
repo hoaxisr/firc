@@ -2169,6 +2169,8 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       tn.silence,
       tn.failback,
       tn.select ?? "order",
+      tn.interrupt ?? "dead",
+      tn.bandwidth,
       tn.checkUrls ?? [],
       tn.checkStatus ?? "",
       tn.selectedCheckInterval ?? 0,

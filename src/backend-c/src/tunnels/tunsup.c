@@ -232,15 +232,19 @@ static firc_err_t copy_cfg(firc_tunnel_t *dst, const firc_tunnel_t *src)
     for (size_t i = 0; i < src->n_check_urls && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
         urls[i] = dup_or_null(src->check_urls[i], &ok);
     }
+    char *bw_url = dup_or_null(src->bw.url, &ok);
     if (!ok) {
+        free(bw_url);
         free_check_urls(urls, src->n_check_urls);
         free_src(v, src->n_src);
         return FIRC_ERR_NOMEM;
     }
     free_src(dst->src, dst->n_src);
     free_check_urls(dst->check_urls, dst->n_check_urls);
+    free(dst->bw.url);
     *dst = *src;
     dst->src = v;
+    dst->bw.url = bw_url;
     dst->n_check_urls = src->n_check_urls < FIRC_TUN_MAX_CHECK_URLS ? src->n_check_urls : FIRC_TUN_MAX_CHECK_URLS;
     memset(dst->check_urls, 0, sizeof dst->check_urls);
     memcpy(dst->check_urls, urls, sizeof urls);
@@ -370,6 +374,8 @@ static void slot_free(slot_t *sl)
     drop_timer(sl->s, &sl->restart_timer);
     free_src(sl->cfg.src, sl->cfg.n_src);
     free_check_urls(sl->cfg.check_urls, sl->cfg.n_check_urls);
+    free(sl->cfg.bw.url);
+    sl->cfg.bw.url = NULL;
     free(sl->ix);
     free(sl->map_want);
     free(sl->pin_want);
@@ -993,7 +999,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
                             ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
-                            ev.kind == FIRC_TEV_SVC)) {
+                            ev.kind == FIRC_TEV_SVC || ev.kind == FIRC_TEV_BW || ev.kind == FIRC_TEV_BW_NODE)) {
         return;
     }
     switch (ev.kind) {
@@ -1039,6 +1045,12 @@ static void on_out_line(const char *line, size_t len, void *ud)
         }
         break;
     case FIRC_TEV_SVC:
+        if (sl->cfg.desync) {
+            return;
+        }
+        break;
+    case FIRC_TEV_BW:
+    case FIRC_TEV_BW_NODE:
         if (sl->cfg.desync) {
             return;
         }
@@ -1471,6 +1483,13 @@ static void spawn_past(slot_t *sl, bool open)
     char sel_iv[16];
     char tolerance[16];
     char idle_tmo[16];
+    char bw_min[16];
+    char bw_tol[16];
+    char bw_iv[16];
+    char bw_tmo[16];
+    char bw_mib[16];
+    char bw_conf[16];
+    char bw_sel_iv[16];
     char mark[16];
     char dfb_mark[16];
     char tcp_port[8];
@@ -1494,9 +1513,16 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(sel_iv, sizeof sel_iv, "%d", t->selected_check_interval_s);
     snprintf(tolerance, sizeof tolerance, "%d", t->tolerance_ms);
     snprintf(idle_tmo, sizeof idle_tmo, "%d", t->idle_timeout_s);
+    snprintf(bw_min, sizeof bw_min, "%d", t->bw.min_mbps);
+    snprintf(bw_tol, sizeof bw_tol, "%d", t->bw.speed_tolerance);
+    snprintf(bw_iv, sizeof bw_iv, "%d", t->bw.interval_s);
+    snprintf(bw_tmo, sizeof bw_tmo, "%d", t->bw.timeout_s);
+    snprintf(bw_mib, sizeof bw_mib, "%d", t->bw.sample_mib);
+    snprintf(bw_conf, sizeof bw_conf, "%d", t->bw.confirmations);
+    snprintf(bw_sel_iv, sizeof bw_sel_iv, "%d", t->bw.selected_interval_s);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)sl->mark);
     snprintf(dfb_mark, sizeof dfb_mark, "0x%x", (unsigned)sl->dfb_mark);
-    const char *argv[80];
+    const char *argv[96];
     size_t a = 0;
     argv[a++] = s->binary;
     argv[a++] = "--control";
@@ -1531,6 +1557,49 @@ static void spawn_past(slot_t *sl, bool open)
         if (t->idle_timeout_set) {
             argv[a++] = "--idle-timeout";
             argv[a++] = idle_tmo;
+        }
+        if (t->interrupt[0] != '\0' && strcmp(t->interrupt, "dead") != 0) {
+            argv[a++] = "--interrupt";
+            argv[a++] = t->interrupt;
+        }
+        if (t->bw.url != NULL && t->bw.url[0] != '\0') {
+            argv[a++] = "--bw-url";
+            argv[a++] = t->bw.url;
+            if (t->bw.strategy[0] != '\0' && strcmp(t->bw.strategy, "throughput") != 0) {
+                argv[a++] = "--bw-strategy";
+                argv[a++] = t->bw.strategy;
+            }
+            if (t->bw.min_set) {
+                argv[a++] = "--bw-min-mbps";
+                argv[a++] = bw_min;
+            }
+            if (t->bw.speed_tolerance > 0 && t->bw.speed_tolerance != 20) {
+                argv[a++] = "--bw-speed-tolerance";
+                argv[a++] = bw_tol;
+            }
+            if (t->bw.interval_s > 0 && t->bw.interval_s != 21600) {
+                argv[a++] = "--bw-interval";
+                argv[a++] = bw_iv;
+            }
+            if (t->bw.timeout_s > 0 && t->bw.timeout_s != 10) {
+                argv[a++] = "--bw-timeout";
+                argv[a++] = bw_tmo;
+            }
+            if (t->bw.sample_mib > 0 && t->bw.sample_mib != 32) {
+                argv[a++] = "--bw-sample-mib";
+                argv[a++] = bw_mib;
+            }
+            if (t->bw.confirmations > 0 && t->bw.confirmations != 2) {
+                argv[a++] = "--bw-confirmations";
+                argv[a++] = bw_conf;
+            }
+            if (t->bw.adaptive) {
+                argv[a++] = "--bw-adaptive";
+            }
+            if (t->bw.sel_iv_set) {
+                argv[a++] = "--bw-selected-interval";
+                argv[a++] = bw_sel_iv;
+            }
         }
         argv[a++] = "-t";
         argv[a++] = timeout;

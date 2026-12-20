@@ -1242,4 +1242,78 @@ describe("node selection normalization and plain payload", () => {
     assert.strictEqual("checkStatus" in out[1], false);
     assert.strictEqual("idleTimeout" in out[1], false);
   });
+
+  it("normalizes interrupt and bandwidth while preserving zero minMbps and omitting nulls", () => {
+    const def = normalizeTunnel(tn("a", "tunvless0"));
+    assert.strictEqual(def.interrupt, "dead");
+    assert.strictEqual("bandwidth" in def, false);
+
+    const bw = normalizeTunnel(
+      tn("a", "tunvless0", {
+        select: "latency",
+        interrupt: "degraded",
+        bandwidth: {
+          url: "  http://cdn.test/probe.bin  ",
+          strategy: "throughput",
+          minMbps: 0,
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          adaptive: true,
+        },
+      }),
+    );
+    assert.strictEqual(bw.interrupt, "degraded");
+    assert.strictEqual(bw.bandwidth?.url, "http://cdn.test/probe.bin");
+    assert.strictEqual(bw.bandwidth?.minMbps, 0);
+    assert.strictEqual("selectedInterval" in (bw.bandwidth ?? {}), false);
+    assert.strictEqual(JSON.stringify(plain([bw])), JSON.stringify([bw]));
+
+    const cleared = plain([
+      tn("a", "tunvless0", {
+        bandwidth: {
+          url: "   ",
+          strategy: "qualify",
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          adaptive: false,
+        },
+      }),
+      tn("b", "tunvless1", {
+        bandwidth: {
+          url: "https://cdn.test/p",
+          strategy: "throughput",
+          minMbps: null as unknown as undefined,
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          adaptive: true,
+          selectedInterval: null as unknown as undefined,
+        },
+      }),
+      tn("c", "tunvless2", {
+        bandwidth: {
+          url: "https://cdn.test/p",
+          strategy: "throughput",
+          speedTolerance: 20,
+          interval: null as unknown as number,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          adaptive: false,
+        },
+      }),
+    ]);
+    assert.strictEqual("bandwidth" in cleared[0], false);
+    assert.strictEqual("minMbps" in (cleared[1].bandwidth ?? {}), false);
+    assert.strictEqual("selectedInterval" in (cleared[1].bandwidth ?? {}), false);
+    assert.strictEqual(cleared[2].bandwidth?.interval, null);
+  });
 });

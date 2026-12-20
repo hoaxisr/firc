@@ -1282,4 +1282,116 @@ test.describe("Node selection", () => {
     expect(daemon.puts[1].tunnels[0].advanced.timeout).toBe(5);
     expect(daemon.puts[1].tunnels[0].idleTimeout).toBe(0);
   });
+
+  test("bandwidth check forces latency, disables order, and toggles advanced options", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await card.getByRole("button", { name: "Connection reset" }).click();
+    await page.locator('[data-select-item][data-value="degraded"]').click();
+    const bwUrl = card.getByLabel("Bandwidth check");
+    await bwUrl.fill("http://cdn.test/probe.bin");
+    await expect(card.getByRole("button", { name: "Node selection" })).toContainText("By latency");
+    await expect(card.getByRole("switch", { name: "Return to the first nodes" })).toHaveCount(0);
+    await expect(
+      card.getByText("By order is unavailable while bandwidth check is set"),
+    ).toBeVisible();
+    await card.getByRole("button", { name: "Node selection" }).click();
+    await expect(page.locator('[data-select-item][data-value="order"]')).toHaveAttribute(
+      "data-disabled",
+      "",
+    );
+    await page.keyboard.press("Escape");
+    await tunnels.more("a");
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("5");
+    await expect(card.getByLabel("Speed corridor")).toBeVisible();
+    await card.getByRole("button", { name: "Speed strategy" }).click();
+    await page.locator('[data-select-item][data-value="qualify"]').click();
+    await expect(card.getByLabel("Speed corridor")).toHaveCount(0);
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("50");
+    await card.getByRole("switch", { name: "Recheck active node" }).click();
+    await expect(card.getByLabel("Active recheck period")).toBeVisible();
+    const before1 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before1);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.select).toBe("latency");
+    expect(put.interrupt).toBe("degraded");
+    expect(put.bandwidth.url).toBe("http://cdn.test/probe.bin");
+    expect(put.bandwidth.strategy).toBe("qualify");
+    expect(put.bandwidth.minMbps).toBe(50);
+    expect(put.bandwidth.adaptive).toBe(true);
+    expect("selectedInterval" in put.bandwidth).toBe(false);
+
+    await bwUrl.fill("");
+    await expect(card.getByRole("button", { name: "Node selection" })).toContainText("By latency");
+    await expect(card.getByLabel("Speed strategy")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    expect("bandwidth" in daemon.puts[1].tunnels[0]).toBe(false);
+    expect(daemon.puts[1].tunnels[0].select).toBe("latency");
+  });
+
+  test("bandwidth check preserves non-8 timeout, minMbps 0, cleared qualify minMbps, and flags invalid selectedInterval", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [
+        tunnel("a", "tunvless0", {
+          sources: [SUB, LINK],
+          advanced: { ca: "", insecure: false, timeout: 12, kernelTcp: false, fingerprint: "" },
+        }),
+      ],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await card.getByLabel("Bandwidth check").fill("http://cdn.test/p.bin");
+    await tunnels.more("a");
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("12");
+    await card.getByLabel("Minimum speed").fill("0");
+    await card.getByLabel("Full sweep").fill("300");
+    await card.getByRole("switch", { name: "Recheck active node" }).click();
+    await expect(card.getByLabel("Active recheck period")).toHaveAttribute("aria-invalid", "true");
+    await card.getByLabel("Active recheck period").fill("400");
+    await expect(card.getByLabel("Active recheck period")).toHaveAttribute("aria-invalid", "true");
+    await card.getByLabel("Active recheck period").fill("300");
+    await expect(card.getByLabel("Active recheck period")).toHaveAttribute("aria-invalid", "false");
+    const before1 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before1);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    expect(daemon.puts[0].tunnels[0].bandwidth.minMbps).toBe(0);
+    expect(daemon.puts[0].tunnels[0].bandwidth.selectedInterval).toBe(300);
+
+    await card.getByRole("button", { name: "Speed strategy" }).click();
+    await page.locator('[data-select-item][data-value="qualify"]').click();
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("50");
+    await card.getByLabel("Minimum speed").fill("");
+    const before2 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before2);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    expect("minMbps" in daemon.puts[1].tunnels[0].bandwidth).toBe(false);
+
+    await card.getByRole("switch", { name: "Recheck active node" }).click();
+    await expect(card.getByLabel("Active recheck period")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(3);
+    expect(daemon.puts[2].tunnels[0].bandwidth.adaptive).toBe(false);
+    expect("selectedInterval" in daemon.puts[2].tunnels[0].bandwidth).toBe(false);
+  });
 });

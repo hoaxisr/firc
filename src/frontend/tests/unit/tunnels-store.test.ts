@@ -922,5 +922,39 @@ describe("TunnelsStore subscription headers", () => {
     await store.load();
     store.data[0].idleTimeout = 0;
     assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].interrupt = "degraded";
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].bandwidth = {
+      url: "http://cdn.test/probe.bin",
+      strategy: "throughput",
+      speedTolerance: 20,
+      interval: 21600,
+      timeout: 10,
+      sampleMiB: 32,
+      confirmations: 2,
+      adaptive: false,
+    };
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    const savedBw = {
+      url: "http://cdn.test/probe.bin",
+      strategy: "throughput" as const,
+      speedTolerance: 20,
+      interval: 21600,
+      timeout: 10,
+      sampleMiB: 32,
+      confirmations: 2,
+      adaptive: false,
+    };
+    stub({ "/tunnels": { tunnels: [tunnel("a", { select: "latency", bandwidth: savedBw })] } });
+    await store.load();
+    assert.deepStrictEqual(store.restarting, []);
+    store.data[0].bandwidth!.interval = 3600;
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    store.data[0].bandwidth!.interval = 21600;
+    assert.deepStrictEqual(store.restarting, []);
+    store.data[0].bandwidth!.adaptive = true;
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
   });
 });

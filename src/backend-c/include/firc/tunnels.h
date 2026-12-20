@@ -52,6 +52,21 @@ typedef struct {
 } firc_tun_inbound_t;
 
 typedef struct {
+    char *url;
+    char strategy[12];
+    int min_mbps;
+    bool min_set;
+    int speed_tolerance;
+    int interval_s;
+    int timeout_s;
+    int sample_mib;
+    int confirmations;
+    bool adaptive;
+    int selected_interval_s;
+    bool sel_iv_set;
+} firc_tun_bw_t;
+
+typedef struct {
     char id[FIRC_TUNNEL_ID_CAP];
     char device[16];
     char description[FIRC_TUN_DESCRIPTION_MAX + 1];
@@ -72,6 +87,8 @@ typedef struct {
     int interval_s, silence_s, timeout_s;
     bool timeout_set;
     char select[16];
+    char interrupt[12];
+    firc_tun_bw_t bw;
     char *check_urls[FIRC_TUN_MAX_CHECK_URLS];
     size_t n_check_urls;
     char check_status[64];

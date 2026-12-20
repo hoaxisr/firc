@@ -456,6 +456,8 @@ const RUN_FIELDS = [
   "silence",
   "failback",
   "select",
+  "interrupt",
+  "bandwidth",
   "checkUrls",
   "checkStatus",
   "selectedCheckInterval",
