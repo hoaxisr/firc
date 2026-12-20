@@ -405,6 +405,18 @@ TEST the_child_gets_only_fds_0_to_2(void)
     int seen = 0;
     ASSERT_EQ(0, child_fds_not_inherited(buf, before, &seen));
     ASSERT(seen >= 3);
+    const char *curl[2] = {"https://a.test/204", "https://[::1]:8443/ok"};
+    o.check_urls = (char *const *)curl;
+    o.n_check_urls = 2;
+    o.check_status = "200-299";
+    o.check_url = "http://ignored.test/";
+    firc_tunprobe_t *p2 = NULL;
+    g_fx.calls = 0;
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p2));
+    run_until(5000, answered);
+    slurp(g_fx.argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--check-url\nhttps://a.test/204\n--check-url\nhttps://[::1]:8443/ok\n--check-status\n200-299\n") != NULL);
+    ASSERT(strstr(buf, "ignored.test") == NULL);
     PASS();
 }
 

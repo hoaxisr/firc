@@ -455,6 +455,12 @@ const RUN_FIELDS = [
   "interval",
   "silence",
   "failback",
+  "select",
+  "checkUrls",
+  "checkStatus",
+  "selectedCheckInterval",
+  "tolerance",
+  "idleTimeout",
   "uplink",
   "advanced",
 ] as const;

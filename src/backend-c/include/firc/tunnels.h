@@ -17,6 +17,8 @@
 #define FIRC_TUN_KEY_MAX 191
 #define FIRC_TUN_DESCRIPTION_MAX 63
 #define FIRC_TUN_MAX_INBOUNDS 16
+#define FIRC_TUN_MAX_CHECK_URLS 8
+#define FIRC_TUN_URL_MAX 512
 #define FIRC_TUNNEL_TCP_PORT_BASE 3600
 
 typedef enum { FIRC_UPLINK_AUTO, FIRC_UPLINK_IFACE, FIRC_UPLINK_TUNNEL } firc_uplink_kind_t;
@@ -68,6 +70,15 @@ typedef struct {
     int active;
     char by[16];
     int interval_s, silence_s, timeout_s;
+    bool timeout_set;
+    char select[16];
+    char *check_urls[FIRC_TUN_MAX_CHECK_URLS];
+    size_t n_check_urls;
+    char check_status[64];
+    int selected_check_interval_s;
+    int tolerance_ms;
+    int idle_timeout_s;
+    bool idle_timeout_set;
     bool insecure;
     bool kernel_tcp;
     bool failback;

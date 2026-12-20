@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "firc/tunproto.h"
+#include "firc/tunnels.h"
 #include "firc/utf8.h"
 
 extern char **environ;
@@ -250,7 +251,7 @@ static int spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, in
     snprintf(timeout, sizeof timeout, "%d", o->timeout_s);
     snprintf(jobs, sizeof jobs, "%d", o->jobs);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)o->mark);
-    const char *argv[18];
+    const char *argv[40];
     size_t a = 0;
     argv[a++] = o->binary;
     argv[a++] = "--probe";
@@ -275,7 +276,22 @@ static int spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, in
         argv[a++] = "--fp";
         argv[a++] = o->fingerprint;
     }
-    if (o->check_url != NULL && o->check_url[0] != 0) {
+    bool emitted = false;
+    if (o->n_check_urls > 0 && o->check_urls != NULL) {
+        for (size_t i = 0; i < o->n_check_urls && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
+            if (o->check_urls[i] == NULL || o->check_urls[i][0] == '\0') {
+                continue;
+            }
+            argv[a++] = "--check-url";
+            argv[a++] = o->check_urls[i];
+            emitted = true;
+        }
+        if (emitted && o->check_status != NULL && o->check_status[0] != '\0') {
+            argv[a++] = "--check-status";
+            argv[a++] = o->check_status;
+        }
+    }
+    if (!emitted && o->check_url != NULL && o->check_url[0] != '\0') {
         argv[a++] = "--check-url";
         argv[a++] = o->check_url;
     }

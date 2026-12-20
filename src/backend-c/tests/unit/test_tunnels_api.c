@@ -551,12 +551,14 @@ TEST get_answers_every_tunnel_in_the_agreed_shape(void)
                      "{\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
                      "\"interval\":3600}],"
                      "\"filter\":\"^(A|B)$\",\"filterNot\":\"^X\",\"order\":[\"0000000b:B\"],\"exclude\":[\"0000000b:C\"],\"inbounds\":[],"
-                     "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,\"desync\":false,"
+                     "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,"
+                     "\"select\":\"order\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
                      "\"advanced\":{\"timeout\":5,\"insecure\":true,\"ca\":\"/etc/ca.pem\",\"fingerprint\":\"\",\"kernelTcp\":false}},"
                      "{\"id\":\"b\",\"device\":\"tunvless1\",\"description\":\"\",\"enable\":false,\"routerPolicies\":false,"
                      "\"uplink\":{\"kind\":\"iface\",\"ref\":\"eth9\"},\"sources\":[],"
                      "\"filter\":\"\",\"filterNot\":\"\",\"order\":[],\"exclude\":[],\"inbounds\":[],"
-                     "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,\"desync\":false,"
+                     "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,"
+                     "\"select\":\"order\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
                      "\"advanced\":{\"timeout\":8,\"insecure\":false,\"ca\":\"\",\"fingerprint\":\"\",\"kernelTcp\":false}}]}"));
     cJSON_Delete(ans);
     PASS();
@@ -1359,6 +1361,26 @@ TEST a_probe_carries_the_tunnels_fingerprint(void)
     PASS();
 }
 
+TEST a_probe_forwards_custom_check_urls_and_status(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    setenv("FAKE_MODE", "probe", 1);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/probe",
+                            "{\"tunnel\":{\"id\":\"new\",\"device\":\"tunvless5\","
+                            "\"checkUrls\":[\"https://one.test/\",\"http://[::1]:8080/ok\"],"
+                            "\"checkStatus\":\"200-299\","
+                            "\"sources\":[{\"id\":\"0000000f\",\"kind\":\"link\",\"link\":\"" LINK_B "\"}]}}",
+                            &ans));
+    cJSON_Delete(ans);
+    char argv[512];
+    slurp(g_hx->argv, argv, sizeof argv);
+    ASSERT_STR_EQ("--probe\n-t\n3\n-j\n8\n--check-url\nhttps://one.test/\n--check-url\nhttp://[::1]:8080/ok\n"
+                  "--check-status\n200-299\n-\n",
+                  argv);
+    PASS();
+}
+
 /* catches: a second probe started while one runs, or the first one's child left behind by its client */
 TEST a_second_probe_is_refused_while_one_runs(void)
 {
@@ -1557,7 +1579,45 @@ TEST put_failback_round_trips_and_must_be_a_bool(void)
     firc_tunnels_free(&saved);
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
     ASSERT(cJSON_IsFalse(at(tunnel_named(ans, "a"), "failback")));
+    ASSERT_EQ(NULL, at(tunnel_named(ans, "a"), "idleTimeout"));
     cJSON_Delete(ans);
+    PASS();
+}
+
+TEST put_latency_multi_url_and_idle_round_trip(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error(
+        "{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"checkUrls\":[\"http://a/\",42]}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a string\",\"field\":\"checkUrls[1]\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, put_field_error(
+        "{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"checkUrls\":[\"http://a/\"],\"checkStatus\":\"999\"}", &ans));
+    ASSERT_STR_EQ("checkStatus", at(ans, "field")->valuestring);
+    cJSON_Delete(ans);
+    const char *body = "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,"
+                       "\"select\":\"latency\",\"selectedCheckInterval\":15,\"tolerance\":80,"
+                       "\"checkUrls\":[\"https://a.test/\",\"http://[::1]:8080/ok\"],"
+                       "\"checkStatus\":\"200-299\"}]}";
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    const cJSON *ta = tunnel_named(ans, "a");
+    ASSERT_STR_EQ("latency", at(ta, "select")->valuestring);
+    ASSERT_EQ(15, at(ta, "selectedCheckInterval")->valueint);
+    ASSERT_EQ(80, at(ta, "tolerance")->valueint);
+    ASSERT_EQ(5, at(at(ta, "advanced"), "timeout")->valueint);
+    ASSERT(cJSON_IsFalse(at(ta, "failback")));
+    ASSERT_EQ(NULL, at(ta, "idleTimeout"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+        "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,"
+        "\"select\":\"latency\",\"idleTimeout\":0}]}", &ans));
+    ASSERT_EQ(0, at(tunnel_named(ans, "a"), "idleTimeout")->valueint);
+    cJSON_Delete(ans);
+    firc_tunnels_t saved = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
+    ASSERT(saved.t[0].idle_timeout_set && saved.t[0].idle_timeout_s == 0);
+    firc_tunnels_free(&saved);
     PASS();
 }
 
@@ -3217,6 +3277,7 @@ SUITE(tunnels_api)
     RUN_TEST(refresh_and_restart_answer_202_or_404);
     RUN_TEST(probe_answers_per_node_key_without_links);
     RUN_TEST(a_probe_carries_the_tunnels_fingerprint);
+    RUN_TEST(a_probe_forwards_custom_check_urls_and_status);
     RUN_TEST(a_probe_measures_nodes_past_the_node_cap);
     RUN_TEST(a_running_probe_shows_the_rows_it_has);
     RUN_TEST(a_probe_of_chosen_keys_checks_only_those);
@@ -3232,6 +3293,7 @@ SUITE(tunnels_api)
     RUN_TEST(kernel_tcp_must_be_a_bool);
     RUN_TEST(get_put_get_keeps_kernel_tcp);
     RUN_TEST(put_failback_round_trips_and_must_be_a_bool);
+    RUN_TEST(put_latency_multi_url_and_idle_round_trip);
     RUN_TEST(put_desync_tunnel_roundtrips);
     RUN_TEST(put_desync_fallback_roundtrips);
     RUN_TEST(put_deleting_a_fallback_target_400_names_both);

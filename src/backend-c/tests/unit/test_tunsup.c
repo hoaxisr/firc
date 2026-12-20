@@ -6592,6 +6592,97 @@ TEST tunsup_svc_refuses_a_desync_tunnel_and_bad_sets(void)
     PASS();
 }
 
+TEST tunsup_latency_multi_url_and_idle_argv(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t[2];
+    tun_init(&t[0], "a", 0, links, 1);
+    strcpy(t[0].select, "latency");
+    t[0].failback = false;
+    t[0].selected_check_interval_s = 15;
+    t[0].tolerance_ms = 80;
+    t[0].idle_timeout_set = true;
+    t[0].idle_timeout_s = 600;
+    t[0].check_urls[0] = strdup("https://one.test/");
+    t[0].check_urls[1] = strdup("http://two.test/204");
+    t[0].n_check_urls = 2;
+    strcpy(t[0].check_status, "200-299");
+    firc_tunnels_t set1 = {.t = t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_check_url(r.s, "http://global.test/");
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set1, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[1024];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n--selected-check-interval\n15\n"
+                  "--tolerance\n80\n--idle-timeout\n600\n-t\n5\n--check-url\nhttps://one.test/\n"
+                  "--check-url\nhttp://two.test/204\n--check-status\n200-299\n",
+                  buf);
+    tun_init(&t[1], "b", 1, links, 1);
+    firc_tunnels_t set2 = {.t = t, .n = 2};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set2, NULL, NULL));
+    run_ms(&r, 700);
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "--check-url\nhttp://global.test/\n") != NULL);
+    free(t[0].check_urls[0]);
+    free(t[0].check_urls[1]);
+    t[0].check_urls[0] = NULL;
+    t[0].check_urls[1] = NULL;
+    t[0].n_check_urls = 0;
+    firc_tunsup_set_check_url(r.s, "http://global2.test/");
+    run_ms(&r, 700);
+    char sbuf2[512] = {0};
+    read_file(g_starts, sbuf2, sizeof sbuf2);
+    ASSERT_EQ(1, count_starts(sbuf2, "tunvless0"));
+    ASSERT_EQ(2, count_starts(sbuf2, "tunvless1"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST tunsup_order_idle_zero_and_latency_defaults_argv(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "order");
+    t.idle_timeout_set = true;
+    t.idle_timeout_s = 0;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--idle-timeout\n0\n-t\n5\n",
+                  buf);
+    rec_close(&r);
+
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.tolerance_ms = 50;
+    t.selected_check_interval_s = 0;
+    t.idle_timeout_set = false;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n-t\n5\n",
+                  buf);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -6781,5 +6872,7 @@ int main(int argc, char **argv)
     RUN_TEST(tunsup_svc_block_after_nodes);
     RUN_TEST(tunsup_svc_runtime_update);
     RUN_TEST(tunsup_svc_refuses_a_desync_tunnel_and_bad_sets);
+    RUN_TEST(tunsup_latency_multi_url_and_idle_argv);
+    RUN_TEST(tunsup_order_idle_zero_and_latency_defaults_argv);
     GREATEST_MAIN_END();
 }

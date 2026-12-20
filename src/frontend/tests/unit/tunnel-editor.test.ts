@@ -41,7 +41,8 @@ import type { Tunnel } from "../../src/types.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
 installSvelteRunesMocks();
-const { freeDevice, normalizeTunnel } = await import("../../src/modules/tunnels/tunnels-data.ts");
+const { freeDevice, normalizeTunnel, plain } =
+  await import("../../src/modules/tunnels/tunnels-data.ts");
 
 const t = (key: string) => key;
 
@@ -1192,5 +1193,53 @@ describe("the route a group's list is fetched through", () => {
       assert.strictEqual(fetchViaRefusal(daemon, tr), shown);
     }
     assert.strictEqual(fetchViaRefusal("something else", tr), "something else");
+  });
+});
+
+describe("node selection normalization and plain payload", () => {
+  it("normalizes defaults and keeps explicit idleTimeout zero", () => {
+    const def = normalizeTunnel(tn("a", "tunvless0"));
+    assert.strictEqual(def.select, "order");
+    assert.deepStrictEqual(def.checkUrls, []);
+    assert.strictEqual("checkStatus" in def, false);
+    assert.strictEqual(def.selectedCheckInterval, 0);
+    assert.strictEqual(def.tolerance, 50);
+    assert.strictEqual("idleTimeout" in def, false);
+
+    const zero = normalizeTunnel(tn("a", "tunvless0", { select: "latency", idleTimeout: 0 }));
+    assert.strictEqual(zero.idleTimeout, 0);
+
+    const blank = normalizeTunnel(
+      tn("a", "tunvless0", { checkUrls: ["  ", " https://a.test/ "], checkStatus: "204" }),
+    );
+    assert.deepStrictEqual(blank.checkUrls, ["https://a.test/"]);
+    assert.strictEqual(blank.checkStatus, "204");
+    const onlyBlank = normalizeTunnel(
+      tn("a", "tunvless0", { checkUrls: ["  "], checkStatus: "204" }),
+    );
+    assert.deepStrictEqual(onlyBlank.checkUrls, []);
+    assert.strictEqual("checkStatus" in onlyBlank, false);
+  });
+
+  it("trims checkUrls, drops checkStatus without URLs, and preserves idleTimeout zero in plain", () => {
+    const out = plain([
+      tn("a", "tunvless0", {
+        select: "latency",
+        checkUrls: ["  https://a.test/  ", "   ", "http://b.test/204"],
+        checkStatus: "200-299",
+        idleTimeout: 0,
+      }),
+      tn("b", "tunvless1", {
+        checkUrls: ["   "],
+        checkStatus: "204",
+        idleTimeout: null as unknown as undefined,
+      }),
+    ]);
+    assert.deepStrictEqual(out[0].checkUrls, ["https://a.test/", "http://b.test/204"]);
+    assert.strictEqual(out[0].checkStatus, "200-299");
+    assert.strictEqual(out[0].idleTimeout, 0);
+    assert.deepStrictEqual(out[1].checkUrls, []);
+    assert.strictEqual("checkStatus" in out[1], false);
+    assert.strictEqual("idleTimeout" in out[1], false);
   });
 });

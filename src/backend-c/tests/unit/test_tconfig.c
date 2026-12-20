@@ -1875,6 +1875,161 @@ TEST an_enabled_tunnel_without_sources_is_refused(void) {
     PASS();
 }
 
+TEST node_selection_defaults_and_round_trip(void) {
+    firc_tunnels_t a = {0}, b = {0};
+    firc_tun_err_t e = {0};
+    char file[4096] = {0};
+    ASSERT(save_and_reload(ONE, &a, file, sizeof file));
+    ASSERT_STR_EQ("order", a.t[0].select);
+    ASSERT_EQ(0u, a.t[0].n_check_urls);
+    ASSERT_STR_EQ("", a.t[0].check_status);
+    ASSERT_EQ(0, a.t[0].selected_check_interval_s);
+    ASSERT_EQ(50, a.t[0].tolerance_ms);
+    ASSERT(!a.t[0].idle_timeout_set);
+    ASSERT_EQ(0, a.t[0].idle_timeout_s);
+    ASSERT_EQ(8, a.t[0].timeout_s);
+    ASSERT(a.t[0].failback);
+    ASSERT(strstr(file, "select:") == NULL);
+    ASSERT(strstr(file, "checkUrls") == NULL);
+    ASSERT(strstr(file, "checkStatus") == NULL);
+    ASSERT(strstr(file, "selectedCheckInterval") == NULL);
+    ASSERT(strstr(file, "tolerance") == NULL);
+    ASSERT(strstr(file, "idleTimeout") == NULL);
+    firc_tunnels_free(&a);
+
+    static const char lat[] =
+        "tunnels:\n  - id: a1\n    device: tunvless0\n    select: latency\n"
+        "    sources:\n" LINK;
+    ASSERT(save_and_reload(lat, &a, file, sizeof file));
+    ASSERT_STR_EQ("latency", a.t[0].select);
+    ASSERT(!a.t[0].failback);
+    ASSERT_EQ(5, a.t[0].timeout_s);
+    ASSERT(!a.t[0].idle_timeout_set);
+    ASSERT_EQ(1800, a.t[0].idle_timeout_s);
+    ASSERT(strstr(file, "idleTimeout") == NULL);
+    ASSERT(strstr(file, "timeout: 5s") != NULL);
+    firc_tunnels_free(&a);
+
+    static const char full[] =
+        "tunnels:\n  - id: a1\n    device: tunvless0\n    select: latency\n"
+        "    checkUrls:\n      - \"https://a.test/\"\n      - \"http://[::1]:8080/ok?x=1\"\n"
+        "    checkStatus: \"200-299,302/404\"\n    selectedCheckInterval: 15s\n"
+        "    tolerance: 80\n    idleTimeout: 0s\n    advanced: { timeout: 8s }\n"
+        "    sources:\n" LINK;
+    ASSERT(save_and_reload(full, &b, file, sizeof file));
+    ASSERT_EQ(2u, b.t[0].n_check_urls);
+    ASSERT_STR_EQ("https://a.test/", b.t[0].check_urls[0]);
+    ASSERT_STR_EQ("http://[::1]:8080/ok?x=1", b.t[0].check_urls[1]);
+    ASSERT_STR_EQ("200-299,302/404", b.t[0].check_status);
+    ASSERT_EQ(15, b.t[0].selected_check_interval_s);
+    ASSERT_EQ(80, b.t[0].tolerance_ms);
+    ASSERT(b.t[0].idle_timeout_set);
+    ASSERT_EQ(0, b.t[0].idle_timeout_s);
+    ASSERT_EQ(8, b.t[0].timeout_s);
+    ASSERT(strstr(file, "idleTimeout: 0s") != NULL);
+    ASSERT(strstr(file, "timeout: 8s") != NULL);
+    firc_tunnels_free(&b);
+
+    static const char star[] =
+        "tunnels:\n  - id: a1\n    device: tunvless0\n"
+        "    checkUrls: [\"http://example.com/\"]\n    checkStatus: \"*\"\n"
+        "    idleTimeout: 120s\n    sources:\n" LINK;
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&a, star, sizeof star - 1, &e));
+    ASSERT_STR_EQ("*", a.t[0].check_status);
+    ASSERT(a.t[0].idle_timeout_set && a.t[0].idle_timeout_s == 120);
+    firc_tunnels_free(&a);
+    PASS();
+}
+
+TEST node_selection_validation_and_desync_refusals(void) {
+    ASSERT(with_extra("    select: fastest\n", "tunnels[0].select", "order or latency"));
+    ASSERT(with_extra("    select: latency\n    failback: true\n", "tunnels[0].failback", "select: latency"));
+    ASSERT(with_extra("    select: latency\n    advanced: { timeout: 61s }\n",
+                      "tunnels[0].advanced.timeout", "1s..60s"));
+    ASSERT(with_extra("    select: latency\n    selectedCheckInterval: 60s\n",
+                      "tunnels[0].selectedCheckInterval", "less than interval"));
+    ASSERT(with_extra("    selectedCheckInterval: 15s\n",
+                      "tunnels[0].selectedCheckInterval", "requires select: latency"));
+    ASSERT(with_extra("    tolerance: 80\n", "tunnels[0].tolerance", "requires select: latency"));
+    ASSERT(with_extra("    idleTimeout: 30s\n", "tunnels[0].idleTimeout", "at least interval"));
+    ASSERT(with_extra("    checkStatus: \"204\"\n", "tunnels[0].checkStatus", "requires checkUrls"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n    checkStatus: \"999\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n    checkStatus: \"299-200\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n    checkStatus: \"200,\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n    checkStatus: \" 200\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(with_extra("    checkUrls: [\"ftp://a.test/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://u:p@a.test/\"]\n",
+                      "tunnels[0].checkUrls[0]", "credentials"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/#frag\"]\n",
+                      "tunnels[0].checkUrls[0]", "fragment"));
+    ASSERT(with_extra("    checkUrls: [\"http://[::1/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test:0/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test:65536/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test:000080/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a!b.test/\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\xc3\xa9\"]\n",
+                      "tunnels[0].checkUrls[0]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\", \"ftp://bad.test/\"]\n",
+                      "tunnels[0].checkUrls[1]", "http:// or https://"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n"
+                      "    checkStatus: \"200,201,202,203,204,205,206,207,208,226,300,301,302,303,304,307,308\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(loads_extra("    checkUrls: [\"http://a.test/\"]\n"
+                       "    checkStatus: \"200-299,300-399,400-499,500-599,200-299,300-399,400-499,500-599\"\n"));
+    ASSERT(with_extra("    checkUrls: [\"http://a.test/\"]\n"
+                      "    checkStatus: \"200-299,300-399,400-499,500-599,200-299,300-399,400-499,500-5991\"\n",
+                      "tunnels[0].checkStatus", "100..599"));
+    ASSERT(with_extra("    tolerance: -1\n", "tunnels[0].tolerance", "0..10000"));
+    ASSERT(with_extra("    tolerance: 10001\n", "tunnels[0].tolerance", "0..10000"));
+    ASSERT(with_extra("    idleTimeout: 86401s\n", "tunnels[0].idleTimeout", "0s or whole seconds"));
+    ASSERT(with_extra("    checkUrls: [\"http://1\",\"http://2\",\"http://3\",\"http://4\",\"http://5\","
+                      "\"http://6\",\"http://7\",\"http://8\",\"http://9\"]\n",
+                      "tunnels[0].checkUrls", "at most 8"));
+    char long_url[600];
+    snprintf(long_url, sizeof long_url, "    checkUrls: [\"http://a.test/%0499d\"]\n", 0);
+    ASSERT(with_extra(long_url, "tunnels[0].checkUrls[0]", "512 bytes"));
+    char ok512[600];
+    snprintf(ok512, sizeof ok512, "    checkUrls: [\"http://a.test/%0498d\"]\n", 0);
+    ASSERT(loads_extra(ok512));
+
+    ASSERT(refused(DESYNC_DOC "    select: latency\n", "tunnels[0].select", "no node selection"));
+    ASSERT(refused(DESYNC_DOC "    checkUrls: [\"http://a.test/\"]\n", "tunnels[0].checkUrls", "no node checks"));
+    ASSERT(refused(DESYNC_DOC "    checkUrls: []\n    checkStatus: \"204\"\n",
+                   "tunnels[0].checkStatus", "no node checks"));
+    ASSERT(refused(DESYNC_DOC "    selectedCheckInterval: 10s\n",
+                   "tunnels[0].selectedCheckInterval", "no node selection"));
+    ASSERT(refused(DESYNC_DOC "    tolerance: 80\n", "tunnels[0].tolerance", "no node selection"));
+    ASSERT(refused(DESYNC_DOC "    idleTimeout: 0s\n", "tunnels[0].idleTimeout", "no node checks"));
+    PASS();
+}
+
+TEST node_selection_fields_affect_argv(void) {
+    static const char base[] =
+        "tunnels:\n  - id: x1\n    device: tunvless0\n    active: 1\n    select: latency\n"
+        "    checkUrls: [\"https://a.test/\"]\n    checkStatus: \"204\"\n"
+        "    selectedCheckInterval: 15s\n    tolerance: 50\n"
+        "    sources:\n      - link: \"vless://u@h:443#a\"\n";
+    ASSERT_EQ(2, same_after("active: 1", "active: 1\n    select: latency"));
+    ASSERT_EQ(2, same_after_in(base, "https://a.test/", "https://b.test/"));
+    ASSERT_EQ(2, same_after_in(base, "checkStatus: \"204\"", "checkStatus: \"200-299\""));
+    ASSERT_EQ(2, same_after_in(base, "selectedCheckInterval: 15s", "selectedCheckInterval: 20s"));
+    ASSERT_EQ(2, same_after_in(base, "tolerance: 50", "tolerance: 80"));
+    ASSERT_EQ(2, same_after_in(base, "tolerance: 50", "tolerance: 50\n    idleTimeout: 1800s"));
+    ASSERT_EQ(2, same_after_in(base, "tolerance: 50", "tolerance: 50\n    idleTimeout: 0s"));
+    ASSERT_EQ(3, same_after_in(base, "tolerance: 50", "tolerance: 50"));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2015,5 +2170,8 @@ int main(int argc, char **argv) {
     RUN_TEST(router_policies_need_an_opkg_device);
     RUN_TEST(router_policies_default_off_and_round_trip);
     RUN_TEST(router_policies_do_not_change_the_argv);
+    RUN_TEST(node_selection_defaults_and_round_trip);
+    RUN_TEST(node_selection_validation_and_desync_refusals);
+    RUN_TEST(node_selection_fields_affect_argv);
     GREATEST_MAIN_END();
 }

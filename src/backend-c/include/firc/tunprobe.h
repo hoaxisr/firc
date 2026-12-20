@@ -25,6 +25,9 @@ typedef struct {
     const char *ca;
     const char *fingerprint;
     const char *check_url;
+    char *const *check_urls;
+    size_t n_check_urls;
+    const char *check_status;
     int timeout_s;
     int jobs;
     int64_t kill_after_ms;
