@@ -90,3 +90,11 @@ int pl_qual_score(const struct pl_qual *q, int fallback_ms) {
     if (sc > 65535) return 65535;
     return sc;
 }
+
+int pl_qual_severely_unstable(const struct pl_qual *q) {
+    if (!q || !q->unstable) return 0;
+    int hard_cnt = 0;
+    for (uint8_t i = 0; i < q->count; i++)
+        if (q->s[i].hard) hard_cnt++;
+    return hard_cnt >= PL_QUAL_DEMOTE;
+}

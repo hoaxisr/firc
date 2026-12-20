@@ -273,6 +273,9 @@ static void cmd(const char *const *hosts, int n) {
     put(buf);
 }
 
+static int g_bwtest_calls;
+static void on_bwtest(void) { __atomic_add_fetch(&g_bwtest_calls, 1, __ATOMIC_RELAXED); }
+
 static int idx_of(const char *host) {
     char l[256];
     link_of(l, sizeof l, host, host);
@@ -348,7 +351,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack, on_bwtest };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -755,6 +758,8 @@ int main(void) {
     check("svc_block_long_line_refused", 1,
           g_svc_calls == sc + 1 && g_svc_interval == 3100 && sn == 1 && !strcmp(snap[0].url, "https://after.example/"));
 
+    put("bwtest\n");
+    check("bwtest command invokes hook", 1, wait_for(&g_bwtest_calls, 1, 1000) == 1);
     settle();
     int wakes = g_wake_calls;
     snprintf(wbuf, sizeof wbuf, "wake\n%s", w1);

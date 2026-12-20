@@ -62,6 +62,12 @@ static void capture(char *out, size_t cap, void (*f)(void)) {
     out[n > 0 ? n : 0] = 0;
 }
 
+#include <math.h>
+static void bw_state_on(void) { ctl_emit_bw(1, "full"); }
+static void bw_state_off(void) { ctl_emit_bw(0, ""); }
+static void bw_node_ok(void) { ctl_emit_bw_node(2, "N\"1", 123.45, 2097152, 1, ""); }
+static void bw_node_nan(void) { ctl_emit_bw_node(0, "X", (double)NAN, 0, 0, "HTTP status 429"); }
+
 int main(void) {
     char b[64];
     check("fits", 1, ctl_json_str(b, sizeof b, "a\"b\\c") > 0);
@@ -252,5 +258,13 @@ int main(void) {
     for (int fd = 3; fd < 1024; fd++) left += fcntl(fd, F_GETFD) != -1;
     check("no fd above 2 left", 0, left);
     check("stdio kept", 1, fcntl(0, F_GETFD) != -1 && fcntl(1, F_GETFD) != -1 && fcntl(2, F_GETFD) != -1);
+    check_str("bw running event", "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\"}\n",
+              (capture(ev, sizeof ev, bw_state_on), ev));
+    check_str("bw idle event", "{\"type\":\"bw\",\"running\":false,\"mode\":\"\"}\n",
+              (capture(ev, sizeof ev, bw_state_off), ev));
+    check_str("bw_node event", "{\"type\":\"bw_node\",\"index\":2,\"node\":\"N\\\"1\",\"mbps\":123.5,\"bytes\":2097152,\"admitted\":true,\"why\":\"\"}\n",
+              (capture(ev, sizeof ev, bw_node_ok), ev));
+    check_str("bw_node sanitizes non-finite mbps", "{\"type\":\"bw_node\",\"index\":0,\"node\":\"X\",\"mbps\":0.0,\"bytes\":0,\"admitted\":false,\"why\":\"HTTP status 429\"}\n",
+              (capture(ev, sizeof ev, bw_node_nan), ev));
     return unit_done("ctlmatch");
 }

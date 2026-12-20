@@ -100,6 +100,7 @@ int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
 #include "trxmux.h"
 #include "client.h"
 #include "../src/tunnel/pool.c"
+#include "../src/tunnel/pool_bw.c"
 
 /* ---- faked node connection ----------------------------------------------------- */
 
@@ -5646,8 +5647,9 @@ static void fb_done(void) {
 }
 
 static int fb_drained_has(const struct pl_slot *sl, unsigned v) {
+    unsigned want = (pl_gen_tag(v - 1u) << 2) | PL_CUT_NONE;
     for (int k = 0; k < PL_DRAINED; k++)
-        if (sl->drained[k] == v << 1) return 1;
+        if (sl->drained[k] == want) return 1;
     return 0;
 }
 
@@ -6686,8 +6688,9 @@ static unsigned svc_unfit_move(void) {
 }
 
 static int svc_drained_cut(const struct pl_slot *sl, unsigned v) {
+    unsigned want = (pl_gen_tag(v - 1u) << 2) | PL_CUT_TCP_QUIC;
     for (int k = 0; k < PL_DRAINED; k++)
-        if (sl->drained[k] == (v << 1 | 1)) return 1;
+        if (sl->drained[k] == want) return 1;
     return 0;
 }
 
@@ -7448,7 +7451,7 @@ static void t_pool_lat_rounds_rebalance_storm(void) {
     pthread_mutex_lock(&g_pl.mu);
     g_pl.slot[0].skip6 = 9;
     struct pl_move smv;
-    pl_rebal_swap_locked(0, 1, &smv);
+    pl_rebal_swap_locked(0, 1, &smv, PL_CUT_NONE);
     pthread_mutex_unlock(&g_pl.mu);
     check(g_pl.slot[0].skip6 == 0, "rebal swap resets skip6 so replacement gets probed for IPv6");
     g_f_probe6_calls = 0;
@@ -8286,7 +8289,7 @@ static void t_pool_lat_svc_and_net_coexist(void) {
     pl_fb_move(1);
     check(g_pl.cand[1].latency_ms == 33 && g_pl.slot[0].node == 1 &&
               g_pl.slot[0].v6_at == pl_ts(CT + 10000) &&
-              (g_pl.slot[0].drained[(g_pl.slot[0].drained_n - 1) % PL_DRAINED] & 1u) == 1u,
+              (g_pl.slot[0].drained[(g_pl.slot[0].drained_n - 1) % PL_DRAINED] & 3u) == PL_CUT_TCP_QUIC,
           "pl_fb_move records ttfb, sets v6_at, and cuts slot with failback==0 when fit_tier improves");
     g_pl.cf.proto = &f_proto;
 
@@ -8342,6 +8345,513 @@ static void t_pool_lat_svc_and_net_coexist(void) {
     g_pl_clock_ms = 0;
 }
 
+static double g_tbw_mbps[8];
+static int g_tbw_429[8], g_tbw_err[8], g_tbw_calls[8], g_tbw_total;
+static void (*g_tbw_hook)(int idx);
+
+static int tbw_probe(const void *node, const struct pool_bw_cfg *cfg, int (*stop)(void *), void *ud,
+                     struct pool_bw_sample *out) {
+    (void)cfg; (void)stop; (void)ud;
+    const struct fnode *fn = node;
+    int idx = (int)(fn - g_fn);
+    g_tbw_calls[idx]++;
+    g_tbw_total++;
+    if (g_tbw_hook) g_tbw_hook(idx);
+    memset(out, 0, sizeof *out);
+    if (g_tbw_429[idx]) {
+        out->rate_limited = 1;
+        snprintf(out->why, sizeof out->why, "HTTP status 429");
+        return -1;
+    }
+    if (g_tbw_err[idx]) {
+        snprintf(out->why, sizeof out->why, "incomplete download");
+        return -1;
+    }
+    out->mbps = g_tbw_mbps[idx];
+    out->bytes = 2u * 1024u * 1024u;
+    return 0;
+}
+
+static void tbw_reset(void) {
+    memset(g_tbw_mbps, 0, sizeof g_tbw_mbps);
+    memset(g_tbw_429, 0, sizeof g_tbw_429);
+    memset(g_tbw_err, 0, sizeof g_tbw_err);
+    memset(g_tbw_calls, 0, sizeof g_tbw_calls);
+    g_tbw_total = 0;
+    g_tbw_hook = NULL;
+    pool_bw_set_pause_ms(0);
+}
+
+static void pool_bw_new(int active, int ncand, const struct pool_bw_cfg *bw, int interrupt, int sel_iv_s, int idle_s) {
+    static const struct pool_proto bw_proto = {
+        .ops = &f_ops, .probe = f_probe, .bw = tbw_probe, .name = f_name,
+    };
+    g_pl_clock_ms = CT;
+    all_alive();
+    free(g_pl.slot);
+    free(g_pl.cand);
+    g_pl.slot = NULL;
+    g_pl.cand = NULL;
+    g_pl.cand_n = 0;
+    g_pl.sel = NULL;
+    g_pl.down_n = 0;
+    g_pl.svc_n = 0;
+    for (int i = 0; i < ncand; i++) g_cand[i] = i;
+    struct pool_cfg pc = {
+        .proto = &bw_proto, .node = f_at, .sel = g_cand, .sel_n = (size_t)ncand,
+        .first = 0, .checked = 1, .active = active, .by = POOL_BY_CONNECTION,
+        .interval_s = 60, .selected_check_interval_s = sel_iv_s, .tolerance_ms = 50,
+        .idle_timeout_s = idle_s, .silence_s = 20, .select = POOL_SELECT_LATENCY,
+        .bw = *bw, .interrupt = interrupt,
+    };
+    const struct dialer *d = pool_setup(&pc);
+    g_spare_want = 0;
+    stack_setup(d);
+    if (g_conns) {
+        memset(g_sess, 0, g_tables_len - TABLES_HEAD);
+        conn_table_init();
+    }
+    for (int i = 0; i < ncand; i++) {
+        g_fn[i].alive = 1;
+        pthread_mutex_lock(&g_pl.mu);
+        pl_note_lat_net(i, 1, 20, CT, g_pl.net_gen);
+        pl_qual_record_cand_locked(i, 1, 20, CT);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+}
+
+static void tbw_set_res(int c, double mbps, int adm, uint64_t at, int rl, int bad, const char *why) {
+    pthread_mutex_lock(&g_pl.mu);
+    struct pl_cand *r = pl_rec(c);
+    r->bw.mbps = mbps;
+    r->bw.peak = mbps;
+    r->bw.at = at;
+    r->bw.bytes = 2u * 1024u * 1024u;
+    r->bw.admitted = (uint8_t)adm;
+    r->bw.rate_limited = (uint8_t)rl;
+    r->bw.bad = bad;
+    r->bw.good = adm ? 2 : 0;
+    snprintf(r->bw.why, sizeof r->bw.why, "%s", why ? why : "");
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static void t_pool_bw_throughput_and_qualify(void) {
+    tbw_reset();
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 3600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_bw_new(1, 3, &bw, POOL_INT_DEGRADED, 15, 0);
+    g_f_use_per_node = 0;
+    g_f_ttfb = 20;
+    pthread_mutex_lock(&g_pl.mu);
+    memset(&g_pl.cand[0].qual, 0, sizeof g_pl.cand[0].qual);
+    memset(&g_pl.cand[1].qual, 0, sizeof g_pl.cand[1].qual);
+    memset(&g_pl.cand[2].qual, 0, sizeof g_pl.cand[2].qual);
+    pl_note_lat_net(0, 1, 80, CT, g_pl.net_gen);
+    pl_qual_record_cand_locked(0, 1, 80, CT);
+    pl_note_lat_net(1, 1, 20, CT, g_pl.net_gen);
+    pl_qual_record_cand_locked(1, 1, 20, CT);
+    pl_note_lat_net(2, 1, 5, CT, g_pl.net_gen);
+    pl_qual_record_cand_locked(2, 1, 5, CT);
+    pthread_mutex_unlock(&g_pl.mu);
+    g_tbw_mbps[0] = 200.0; g_tbw_mbps[1] = 180.0; g_tbw_mbps[2] = 100.0;
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.running = 1; g_bw.mode = PL_BW_FULL; g_bw.completed_full = 0;
+    struct pool_bw_corridor cor;
+    int init_c = pool_bw_corridor_locked(CT, &cor);
+    g_bw.running = 0; g_bw.mode = PL_BW_NONE;
+    pthread_mutex_unlock(&g_pl.mu);
+    check(init_c == 0, "bw: initial full with min_mbps=0 stays on latency");
+
+    pthread_mutex_lock(&g_pl.mu);
+    pool_bw_step_locked(1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.slot[0].node == 1 && g_tbw_calls[0] == 2 && g_tbw_calls[1] == 2 && g_tbw_calls[2] == 2,
+          "bw throughput: first sweep takes confirmations=2 and picks B (180 >= 200/1.2, 20ms < 80ms)");
+
+    bw.min_mbps = 50;
+    pool_bw_new(1, 3, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 30.0, 0, CT, 0, 2, "");
+    tbw_set_res(1, 20.0, 0, CT, 0, 2, "");
+    tbw_set_res(2, 10.0, 0, CT, 0, 2, "");
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.completed_full = 1;
+    int slots[4], olds[4], news[4];
+    unsigned cuts[4];
+    int nm = pool_bw_rebalance_locked(CT, 1, slots, olds, news, cuts, 4);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 0 && g_pl.slot[0].node == 0,
+          "bw throughput: retains fastest node (30 Mbps) when all fall below min_mbps");
+
+    bw.strategy = POOL_BW_QUALIFY;
+    bw.min_mbps = 50;
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 15, 0);
+    g_tbw_mbps[0] = 30.0; g_tbw_mbps[1] = 80.0;
+    pthread_mutex_lock(&g_pl.mu);
+    pool_bw_step_locked(1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.slot[0].node == 1 && g_pl.cand[1].bw.admitted && !g_pl.cand[0].bw.admitted,
+          "bw qualify: admits only >= min_mbps");
+
+    g_pl.slot[0].node = 0; g_pl.slot[0].up = 1;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.cand[0].bw.admitted = 1; g_pl.cand[0].bw.at = CT; g_pl.cand[0].bw.mbps = 100.0;
+    g_pl.cand[1].bw.admitted = 1; g_pl.cand[1].bw.at = CT; g_pl.cand[1].bw.mbps = 200.0;
+    pl_qual_record_cand_locked(1, 0, 0, CT + 1000);
+    pl_qual_record_cand_locked(1, 0, 0, CT + 2000);
+    nm = pool_bw_rebalance_locked(CT + 3000, 1, slots, olds, news, cuts, 4);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(nm == 0 && g_pl.slot[0].node == 0, "bw: stability outranks higher bandwidth");
+}
+
+static void t_pool_bw_429_and_refresh_nudge(void) {
+    tbw_reset();
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 3600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_bw_new(1, 3, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 150.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 100.0, 1, CT, 0, 0, "");
+    tbw_set_res(2, 50.0, 1, CT, 0, 0, "");
+    g_tbw_429[0] = 1;
+    g_tbw_mbps[1] = 100.0; g_tbw_mbps[2] = 50.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.cand[0].bw.at == CT && g_pl.cand[0].bw.admitted && g_pl.cand[0].bw.rate_limited &&
+              g_pl.slot[0].node == 0,
+          "bw 429 selected: preserves original timestamp, admitted flag, and active node");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT;
+    g_pl_clock_ms = CT + 4000000ull;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.cand[0].bw.at == CT && g_pl.cand[0].bw.admitted,
+          "bw 429 full: preserves original timestamp and admitted flag");
+
+    tbw_reset();
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 150.0, 1, CT, 0, 0, "");
+    g_tbw_err[0] = 1;
+    g_tbw_429[1] = 1;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.cand[1].bw.at == CT && g_pl.cand[1].bw.admitted && g_pl.cand[1].bw.rate_limited,
+          "bw 429 recovery: preserves original timestamp and admitted flag");
+
+    pthread_mutex_lock(&g_pl.mu);
+    struct pool_bw_corridor cor;
+    pool_bw_corridor_locked(CT + 800000ull, &cor);
+    int tier = 0; uint64_t ord = 0;
+    pool_bw_order_key_locked(1, CT + 800000ull, &cor, &tier, &ord);
+    int deg429 = pool_bw_is_speed_degraded_locked(1, CT + 800000ull);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(tier == 0 && !deg429, "bw 429: stays in corridor tier and is never speed-degraded");
+
+    tbw_reset();
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 0, 0);
+    g_fn[0].alive = 0;
+    g_pl.slot[0].kick = 0; g_pl.slot[0].unproven = 0; g_pl.slot[0].probe_now = 0;
+    int rmem[2] = { 0, 1 };
+    uint8_t rskip[2] = { 0, 0 };
+    uint32_t rgen;
+    pthread_mutex_lock(&g_pl.mu);
+    rgen = g_bw.gen;
+    pthread_mutex_unlock(&g_pl.mu);
+    bw_refresh_reach(rmem, 2, 1, rgen, rskip);
+    check(g_pl.slot[0].probe_now == 1 && g_pl.slot[0].kick == 0 && g_pl.slot[0].unproven == 0 &&
+              rskip[0] == 1 && rskip[1] == 0,
+          "bw refresh reach: failing active slot sets probe_now without kick/unproven and sets skip_bw");
+}
+
+static void t_pool_bw_recovery_peak_and_active2(void) {
+    tbw_reset();
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 3600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 1, .selected_interval_s = 600,
+    };
+    /* prev_peak/2 with slow neighbors + post-recovery peak reset avoids looping */
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 5.0, 1, CT, 0, 0, "");
+    g_tbw_mbps[0] = 15.0; g_tbw_mbps[1] = 5.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.slot[0].node == 0 && g_tbw_calls[0] == 2 && g_tbw_calls[1] == 1 &&
+              g_pl.cand[0].bw.peak == 15.0,
+          "bw prev_peak/2: triggers recovery, keeps A, resets peak to 15");
+    g_tbw_calls[0] = 0; g_tbw_calls[1] = 0;
+    g_pl_clock_ms += 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_tbw_calls[0] == 1 && g_tbw_calls[1] == 0,
+          "bw prev_peak/2: next adaptive tick takes 1 probe without looping recovery");
+
+    /* verify-the-winner in recovery: D looks fast (185) but drops to 10; C (180) wins cleanly */
+    tbw_reset();
+    pool_bw_new(1, 4, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 190.0, 1, CT, 0, 0, "");
+    tbw_set_res(2, 180.0, 1, CT, 0, 0, "");
+    tbw_set_res(3, 185.0, 1, CT, 0, 0, "");
+    pthread_mutex_lock(&g_pl.mu);
+    memset(&g_pl.cand[3].qual, 0, sizeof g_pl.cand[3].qual);
+    pl_note_lat_net(3, 1, 10, CT, g_pl.net_gen);
+    pl_qual_record_cand_locked(3, 1, 10, CT);
+    pthread_mutex_unlock(&g_pl.mu);
+    g_tbw_mbps[0] = 40.0; g_tbw_mbps[1] = 20.0; g_tbw_mbps[2] = 180.0; g_tbw_mbps[3] = 10.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.slot[0].node == 2 && g_tbw_calls[1] == 1 && g_tbw_calls[3] == 1 && g_tbw_calls[2] == 1 &&
+              g_pl.cand[2].bw.peak == 180.0,
+          "bw verify-the-winner: probes D then B then C and switches directly to C");
+
+    /* firstRecoverySuccess resets stale higher peak */
+    tbw_reset();
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 250.0, 1, CT, 0, 0, "");
+    g_tbw_mbps[0] = 40.0; g_tbw_mbps[1] = 120.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_pl.cand[1].bw.peak == 120.0, "bw recovery: firstRecoverySuccess resets peak to 120");
+
+    /* active=2 double degradation + lowered corridor verifies healthy slot target */
+    tbw_reset();
+    pool_bw_new(2, 4, &bw, POOL_INT_DEGRADED, 15, 0);
+    g_pl.slot[1].node = 1; g_pl.slot[1].up = 1;
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 195.0, 1, CT, 0, 0, "");
+    tbw_set_res(2, 180.0, 1, CT, 0, 0, "");
+    tbw_set_res(3, 175.0, 1, CT, 0, 0, "");
+    g_tbw_mbps[0] = 30.0; g_tbw_mbps[1] = 35.0; g_tbw_mbps[2] = 180.0; g_tbw_mbps[3] = 175.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check((g_pl.slot[0].node == 2 || g_pl.slot[0].node == 3) &&
+              (g_pl.slot[1].node == 2 || g_pl.slot[1].node == 3) &&
+              g_pl.slot[0].node != g_pl.slot[1].node &&
+              g_tbw_calls[2] == 1 && g_tbw_calls[3] == 1,
+          "bw active=2: replaces both degraded slots with verified reserves");
+
+    /* active=2 lowered corridor verifies untested reserve targeting healthy slot (Loop 2) */
+    tbw_reset();
+    pool_bw_new(2, 4, &bw, POOL_INT_DEGRADED, 15, 0);
+    g_pl.slot[1].node = 1; g_pl.slot[1].up = 1;
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < 4; i++) memset(&g_pl.cand[i].qual, 0, sizeof g_pl.cand[i].qual);
+    pl_note_lat_net(0, 1, 20, CT, g_pl.net_gen); pl_qual_record_cand_locked(0, 1, 20, CT);
+    pl_note_lat_net(1, 1, 80, CT, g_pl.net_gen); pl_qual_record_cand_locked(1, 1, 80, CT);
+    pl_note_lat_net(2, 1, 25, CT, g_pl.net_gen); pl_qual_record_cand_locked(2, 1, 25, CT);
+    pl_note_lat_net(3, 1, 10, CT, g_pl.net_gen); pl_qual_record_cand_locked(3, 1, 10, CT);
+    pthread_mutex_unlock(&g_pl.mu);
+    tbw_set_res(0, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 195.0, 1, CT, 0, 0, "");
+    tbw_set_res(2, 165.0, 1, CT, 0, 0, "");
+    tbw_set_res(3, 180.0, 1, CT, 0, 0, "");
+    g_tbw_mbps[0] = 30.0; g_tbw_mbps[1] = 195.0; g_tbw_mbps[2] = 10.0; g_tbw_mbps[3] = 180.0;
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.last_run = CT; g_bw.last_sel = CT; g_bw.completed_full = 1;
+    pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(g_tbw_calls[2] == 1 && g_tbw_calls[3] == 1 &&
+              (g_pl.slot[0].node == 3 || g_pl.slot[1].node == 3) &&
+              (g_pl.slot[0].node == 1 || g_pl.slot[1].node == 1),
+          "bw active=2: lowered corridor verifies healthy-slot reserve (2) and keeps 1 when 2 drops");
+}
+
+static void tbw_select_mid(int idx) {
+    (void)idx;
+    int next[2] = { 0, 2 };
+    pool_select(next, 2);
+}
+
+static void t_pool_bw_gen_retry_idle_and_trigger(void) {
+    tbw_reset();
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 3600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 1, .adaptive = 1, .selected_interval_s = 600,
+    };
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 15, 600);
+    tbw_set_res(0, 120.0, 1, CT, 0, 0, "");
+    tbw_set_res(1, 80.0, 1, CT, 0, 0, "");
+    g_tbw_mbps[0] = 120.0; g_tbw_mbps[1] = 80.0;
+    g_tbw_hook = tbw_select_mid;
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.completed_full = 1;
+    int retry = pool_bw_step_locked(1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(retry == 1 && g_pl.cand[0].bw.at == CT && g_pl.cand[1].bw.at == 0 &&
+              g_bw.completed_full == 1 && g_bw.last_run == 0,
+          "bw_gen: pool_select mid-sweep clears removed, preserves survivor, requests retry");
+
+    tbw_reset();
+    pool_bw_new(1, 1, &bw, POOL_INT_DEGRADED, 15, 600);
+    g_pl_clock_ms = CT + 700000ull;
+    pthread_mutex_lock(&g_pl.mu);
+    int skipped = pool_bw_step_locked(0);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(skipped == 0 && g_tbw_total == 0, "bw idle: non-forced sweep skipped when idle");
+
+    g_tbw_mbps[0] = 100.0;
+    pthread_mutex_lock(&g_pl.mu);
+    int forced = pool_bw_step_locked(1);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(forced == 0 && g_tbw_total == 1, "bw idle: forced sweep runs despite idle");
+
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.running = 1;
+    pthread_mutex_unlock(&g_pl.mu);
+    pool_bw_trigger();
+    check(g_bw.force == 0, "bw trigger: joins running sweep without setting force");
+    pthread_mutex_lock(&g_pl.mu);
+    g_bw.running = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    pool_bw_trigger();
+    check(g_bw.force == 1, "bw trigger: schedules forced sweep when idle");
+}
+
+static void t_pool_interrupt_modes_and_severe(void) {
+    tbw_reset();
+    struct pool_bw_cfg bw = {
+        .enabled = 1, .strategy = POOL_BW_THROUGHPUT, .min_mbps = 0,
+        .speed_tolerance = 20, .interval_s = 3600, .timeout_s = 10,
+        .sample_mib = 32, .confirmations = 2, .adaptive = 1, .selected_interval_s = 600,
+    };
+
+    /* POOL_INT_OFF survives dead slot and drained[] wraparound */
+    pool_bw_new(1, 2, &bw, POOL_INT_OFF, 0, 0);
+    struct pl_sess stcp, sudp;
+    memset(&stcp, 0, sizeof stcp);
+    memset(&sudp, 0, sizeof sudp);
+    stcp.node = f_at(0); stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    sudp.node = f_at(0); sudp.slot = 0; sudp.gen = g_pl.slot[0].gen; sudp.udp = 1; sudp.quic = 0;
+    for (int k = 0; k < 12; k++) pl_hand_as(&g_pl.slot[0], 1, PL_CUT_ALL);
+    struct xc_ref off_ref = { .node = f_at(0), .slot = 0, .gen = stcp.gen };
+    check(pl_stale(&g_pl, &stcp) == 0 && pl_stale(&g_pl, &sudp) == 0 && pool_ref_stale(&off_ref) == 0,
+          "interrupt off: survives drained wraparound, PL_CUT_ALL, and pool_ref_stale");
+
+    /* POOL_INT_ALL cuts on pool_select drain and pl_fb_take(cut=0) */
+    pool_bw_new(1, 2, &bw, POOL_INT_ALL, 0, 0);
+    stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    int only1[1] = { 1 };
+    pool_select(only1, 1);
+    check(pl_stale(&g_pl, &stcp) == 1, "interrupt all: pool_select drain cuts TCP");
+
+    pool_bw_new(1, 2, &bw, POOL_INT_ALL, 0, 0);
+    g_pl.cf.failback = 1;
+    g_pl.slot[0].node = 1; g_pl.slot[0].up = 1;
+    g_pl.fb_cand = 0; g_pl.fb_sel = g_pl.sel; g_pl.fb_slot = 0; g_pl.fb_gen = g_pl.slot[0].gen;
+    stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    pl_fb_take(0);
+    check(pl_stale(&g_pl, &stcp) == 1, "interrupt all: pl_fb_take(cut=0) cuts TCP");
+
+    /* PL_MOVE_SVC keeps PL_CUT_TCP_QUIC in DEAD and DEGRADED */
+    pool_bw_new(1, 2, &bw, POOL_INT_DEAD, 0, 0);
+    stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    sudp.slot = 0; sudp.gen = g_pl.slot[0].gen; sudp.udp = 1; sudp.quic = 0;
+    struct pl_sess sq = sudp;
+    sq.quic = 1;
+    pl_hand_cut(&g_pl.slot[0], 1);
+    struct xc_ref svc_ref = { .node = f_at(0), .slot = 0, .gen = stcp.gen };
+    check(pl_stale(&g_pl, &stcp) == 1 && pl_stale(&g_pl, &sq) == 1 &&
+              pl_stale(&g_pl, &sudp) == 0 && sudp.slot == -1 && pool_ref_stale(&svc_ref) == 1,
+          "interrupt dead: PL_MOVE_SVC cuts TCP/QUIC, detaches plain UDP, and marks ref stale");
+
+    pool_bw_new(1, 2, &bw, POOL_INT_DEGRADED, 0, 0);
+    stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    sudp.slot = 0; sudp.gen = g_pl.slot[0].gen; sudp.udp = 1; sudp.quic = 0;
+    pl_hand_cut(&g_pl.slot[0], 1);
+    check(pl_stale(&g_pl, &stcp) == 1 && pl_stale(&g_pl, &sudp) == 0 && sudp.slot == -1,
+          "interrupt degraded: PL_MOVE_SVC cuts TCP and detaches plain UDP");
+
+    /* Detached plain UDP survives wraparound; pool_ref_stale sees cut > NONE */
+    for (int k = 0; k < 12; k++) pl_hand_as(&g_pl.slot[0], 1, PL_CUT_ALL);
+    check(pl_stale(&g_pl, &sudp) == 0, "detached plain UDP survives drained wraparound");
+    struct xc_ref xr = { .node = f_at(0), .slot = 0, .gen = 0 };
+    check(pool_ref_stale(&xr) == 1, "pool_ref_stale: returns stale after wraparound");
+
+    pool_bw_new(1, 2, &bw, POOL_INT_ALL, 0, 0);
+    stcp.slot = 0; stcp.gen = g_pl.slot[0].gen;
+    sudp.slot = 0; sudp.gen = g_pl.slot[0].gen; sudp.udp = 1; sudp.quic = 0;
+    pl_hand_cut(&g_pl.slot[0], 1);
+    check(pl_stale(&g_pl, &stcp) == 1 && pl_stale(&g_pl, &sudp) == 1,
+          "interrupt all: PL_MOVE_SVC cuts TCP and plain UDP");
+
+    /* DEGRADED matrix: slow, from_admitted, moderate jitter, storm, severely_unstable w/o bw */
+    pool_bw_new(1, 3, &bw, POOL_INT_DEGRADED, 15, 0);
+    tbw_set_res(0, 50.0, 0, CT, 0, 2, "");
+    tbw_set_res(1, 200.0, 1, CT, 0, 0, "");
+    tbw_set_res(2, 190.0, 1, CT, 0, 0, "");
+    pthread_mutex_lock(&g_pl.mu);
+    int deg_slow = pl_move_is_degraded_locked(0, 1, CT);
+    int deg_same = pl_move_is_degraded_locked(1, 2, CT);
+    pthread_mutex_unlock(&g_pl.mu);
+    tbw_set_res(0, 195.0, 0, CT, 0, 2, "");
+    pthread_mutex_lock(&g_pl.mu);
+    pl_qual_record_cand_locked(0, 1, 200, CT + 1000);
+    pl_qual_record_cand_locked(0, 1, 1000, CT + 2000);
+    pl_qual_record_cand_locked(0, 1, 1000, CT + 3000);
+    int deg_from_adm = pl_move_is_degraded_locked(0, 1, CT + 4000);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(deg_slow == 1 && deg_same == 0 && deg_from_adm == 1,
+          "degraded: flags slow and from_admitted unstable, spares in-corridor ping swap");
+
+    struct pool_bw_cfg no_bw = { .enabled = 0 };
+    pool_bw_new(1, 3, &no_bw, POOL_INT_DEGRADED, 15, 0);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_qual_record_cand_locked(0, 1, 100, CT + 1000);
+    pl_qual_record_cand_locked(0, 1, 1200, CT + 2000);
+    pl_qual_record_cand_locked(0, 1, 1200, CT + 3000);
+    int deg_mod = pl_move_is_degraded_locked(0, 1, CT + 4000);
+    pl_qual_record_cand_locked(0, 1, 3000, CT + 5000);
+    pl_qual_record_cand_locked(0, 1, 3000, CT + 6000);
+    int deg_sev = pl_move_is_degraded_locked(0, 1, CT + 7000);
+    pl_qual_record_cand_locked(2, 1, 100, CT + 1000);
+    pl_qual_record_cand_locked(2, 1, 3000, CT + 2000);
+    pl_qual_record_cand_locked(2, 1, 3000, CT + 3000);
+    int deg_storm = pl_move_is_degraded_locked(0, 2, CT + 8000);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(deg_mod == 0 && deg_sev == 1 && deg_storm == 0,
+          "degraded w/o bw: moderate=0, severely_unstable->stable=1, storm->unstable=0");
+}
+
+static void pool_bw_part(void) {
+    t_pool_bw_throughput_and_qualify();
+    t_pool_bw_429_and_refresh_nudge();
+    t_pool_bw_recovery_peak_and_active2();
+    t_pool_bw_gen_retry_idle_and_trigger();
+    t_pool_interrupt_modes_and_severe();
+    g_pl_clock_ms = 0;
+}
+
 static void pool_lat_part(void) {
     t_pool_qual_window();
     t_pool_lat_timeouts_and_select();
@@ -8351,6 +8861,7 @@ static void pool_lat_part(void) {
     t_pool_lat_idle_dekker_and_rawrelay();
     t_pool_lat_select_and_late_probe();
     t_pool_lat_svc_and_net_coexist();
+    pool_bw_part();
 }
 
 static void pool_part(void) {
@@ -14937,7 +15448,7 @@ static void t_pool_ref_dead_slot(void) {
     g_pl.slot[0].up = 1;
     g_pl.slot[0].gen++;
     int stale = pool_ref_stale(&x.ref);
-    g_pl.slot[0].drained[0] = (x.ref.gen + 1) << 1;
+    g_pl.slot[0].drained[0] = (pl_gen_tag(x.ref.gen) << 2) | PL_CUT_NONE;
     int drained = pool_ref_stale(&x.ref);
     g_pl.slot[0].drained[0] = 0;
     g_pl.slot[0].gen--;

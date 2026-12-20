@@ -21,5 +21,6 @@ struct pl_qual {
 void pl_qual_record(struct pl_qual *q, int ok, int delay_ms, uint64_t at,
                     int timeout_ms, int tolerance_ms);
 int pl_qual_score(const struct pl_qual *q, int fallback_ms);
+int pl_qual_severely_unstable(const struct pl_qual *q);
 
 #endif

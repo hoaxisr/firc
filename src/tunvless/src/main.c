@@ -37,6 +37,7 @@
 #include "pool.h"
 #include "svcurl.h"
 #include "urlcheck.h"
+#include "bwtest.h"
 #include "ifcfg.h"
 #include "transport.h"
 #include "roots.h"
@@ -82,7 +83,12 @@ static struct {
     int fallback_mark_set;
     uint32_t table;
     int silence_s, timeout_s, timeout_set, failback;
-    int select, selected_check_interval_s, tolerance_ms, idle_timeout_s, idle_timeout_set;
+    int select, select_set, selected_check_interval_s, tolerance_ms, idle_timeout_s, idle_timeout_set;
+    const char *bw_url_raw;
+    struct url_parts bw_url;
+    struct pool_bw_cfg bw;
+    int bw_min_set, bw_sel_iv_set, bw_any_set;
+    int interrupt, interrupt_set;
     const char *check_urls_raw[URLCHECK_MAX_URLS];
     struct url_parts check_urls[URLCHECK_MAX_URLS];
     size_t check_urls_n;
@@ -100,6 +106,7 @@ static struct {
     .timeout_s = 8,
     .select = POOL_SELECT_ORDER,
     .tolerance_ms = POOL_TOLERANCE_MS,
+    .interrupt = POOL_INT_DEAD,
     .tc = { .dev = "tunvless0", .prefix = 32 },
 };
 
@@ -170,6 +177,21 @@ static void usage(FILE *f) {
 "      --tolerance MS     with --select latency, switch margin in ms (default %d)\n"
 "      --idle-timeout S   pause background checks after S idle seconds\n"
 "                         (0 = off; default 0, 1800 with --select latency)\n"
+"      --bw-url URL       HTTP(S) download URL for bandwidth selection\n"
+"      --bw-strategy M    throughput (default) or qualify\n"
+"      --bw-min-mbps N    minimum Mbps (0..10000; 0 = off in throughput, default 50 in qualify)\n"
+"      --bw-speed-tolerance P\n"
+"                         throughput corridor percent (1..100, default 20)\n"
+"      --bw-interval S    full bandwidth sweep interval (300..86400, default 21600)\n"
+"      --bw-timeout S     per-node download timeout (1..60, default 10)\n"
+"      --bw-sample-mib M  max MiB downloaded per node (1..256, default 32)\n"
+"      --bw-confirmations N\n"
+"                         consecutive probes to admit/demote (1..5, default 2)\n"
+"      --bw-adaptive      recheck active nodes and recover on speed drop\n"
+"      --bw-selected-interval S\n"
+"                         active-node recheck period (60..bw-interval, default 600)\n"
+"      --interrupt MODE   connection reset policy on node switch: off, dead (default),\n"
+"                         degraded, or all\n"
 "\n"
 "Keeping the tunnel's own connections out of the tunnel (without either, a --route\n"
 "that covers a candidate's server gets a host route to it through its current gateway):\n"
@@ -253,7 +275,10 @@ static void raise_nofile(void) {
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_STRATEGIES,
        OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
-       OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT };
+       OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT,
+       OPT_BW_URL, OPT_BW_STRATEGY, OPT_BW_MIN_MBPS, OPT_BW_SPEED_TOL, OPT_BW_INTERVAL,
+       OPT_BW_TIMEOUT, OPT_BW_SAMPLE_MIB, OPT_BW_CONFIRMATIONS, OPT_BW_ADAPTIVE,
+       OPT_BW_SEL_INTERVAL, OPT_INTERRUPT };
 
 static int parse_args(int argc, char **argv) {
     static const struct option opts[] = {
@@ -291,6 +316,17 @@ static int parse_args(int argc, char **argv) {
         { "selected-check-interval", required_argument, NULL, OPT_SELECTED_CHECK_INTERVAL },
         { "tolerance", required_argument, NULL, OPT_TOLERANCE },
         { "idle-timeout", required_argument, NULL, OPT_IDLE_TIMEOUT },
+        { "bw-url", required_argument, NULL, OPT_BW_URL },
+        { "bw-strategy", required_argument, NULL, OPT_BW_STRATEGY },
+        { "bw-min-mbps", required_argument, NULL, OPT_BW_MIN_MBPS },
+        { "bw-speed-tolerance", required_argument, NULL, OPT_BW_SPEED_TOL },
+        { "bw-interval", required_argument, NULL, OPT_BW_INTERVAL },
+        { "bw-timeout", required_argument, NULL, OPT_BW_TIMEOUT },
+        { "bw-sample-mib", required_argument, NULL, OPT_BW_SAMPLE_MIB },
+        { "bw-confirmations", required_argument, NULL, OPT_BW_CONFIRMATIONS },
+        { "bw-adaptive", no_argument, NULL, OPT_BW_ADAPTIVE },
+        { "bw-selected-interval", required_argument, NULL, OPT_BW_SEL_INTERVAL },
+        { "interrupt", required_argument, NULL, OPT_INTERRUPT },
         { "version",  no_argument,       NULL, 'V' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -381,6 +417,7 @@ static int parse_args(int argc, char **argv) {
                 fprintf(stderr, LOG_E "--select is order or latency\n");
                 return 2;
             }
+            g.select_set = 1;
             break;
         case OPT_SELECTED_CHECK_INTERVAL:
             if (parse_uint(optarg, &v) != 0 || v > 86400) goto bad;
@@ -394,6 +431,59 @@ static int parse_args(int argc, char **argv) {
             if (parse_uint(optarg, &v) != 0 || v > 86400) goto bad;
             g.idle_timeout_s = (int)v;
             g.idle_timeout_set = 1;
+            break;
+        case OPT_BW_URL:
+            g.bw_url_raw = optarg;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_STRATEGY:
+            if ((g.bw.strategy = pool_bw_strategy_parse(optarg)) < 0) goto bad;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_MIN_MBPS:
+            if (parse_uint(optarg, &v) != 0 || v > 10000) goto bad;
+            g.bw.min_mbps = (int)v;
+            g.bw_min_set = 1;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_SPEED_TOL:
+            if (parse_uint(optarg, &v) != 0 || v == 0 || v > 100) goto bad;
+            g.bw.speed_tolerance = (int)v;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_INTERVAL:
+            if (parse_uint(optarg, &v) != 0 || v < 300 || v > 86400) goto bad;
+            g.bw.interval_s = (int)v;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_TIMEOUT:
+            if (parse_uint(optarg, &v) != 0 || v == 0 || v > 60) goto bad;
+            g.bw.timeout_s = (int)v;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_SAMPLE_MIB:
+            if (parse_uint(optarg, &v) != 0 || v == 0 || v > 256) goto bad;
+            g.bw.sample_mib = (int)v;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_CONFIRMATIONS:
+            if (parse_uint(optarg, &v) != 0 || v == 0 || v > 5) goto bad;
+            g.bw.confirmations = (int)v;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_ADAPTIVE:
+            g.bw.adaptive = 1;
+            g.bw_any_set = 1;
+            break;
+        case OPT_BW_SEL_INTERVAL:
+            if (parse_uint(optarg, &v) != 0 || v < 60 || v > 86400) goto bad;
+            g.bw.selected_interval_s = (int)v;
+            g.bw_sel_iv_set = 1;
+            g.bw_any_set = 1;
+            break;
+        case OPT_INTERRUPT:
+            if ((g.interrupt = pool_interrupt_parse(optarg)) < 0) goto bad;
+            g.interrupt_set = 1;
             break;
         case OPT_TCP_PORT:
             if (parse_uint(optarg, &v) != 0 || v == 0 || v > 65535) goto bad;
@@ -422,6 +512,40 @@ static int parse_args(int argc, char **argv) {
     if (g.check_status_set && !g.check_urls_n) {
         fprintf(stderr, LOG_E "--check-status needs --check-url\n");
         return 2;
+    }
+    if (g.bw_any_set && !g.bw_url_raw) {
+        fprintf(stderr, LOG_E "--bw-* options need --bw-url\n");
+        return 2;
+    }
+    if (g.bw_url_raw) {
+        char why[128];
+        if (urlcheck_parse(g.bw_url_raw, &g.bw_url, why, sizeof why) != 0) {
+            fprintf(stderr, LOG_E "--bw-url: %s\n", why);
+            return 2;
+        }
+        if (g.select_set && g.select == POOL_SELECT_ORDER) {
+            fprintf(stderr, LOG_E "--bw-url does not combine with --select order\n");
+            return 2;
+        }
+        g.select = POOL_SELECT_LATENCY;
+        g.bw.enabled = 1;
+        if (g.bw.speed_tolerance <= 0) g.bw.speed_tolerance = 20;
+        if (g.bw.interval_s <= 0) g.bw.interval_s = 21600;
+        if (g.bw.timeout_s <= 0) g.bw.timeout_s = 10;
+        if (g.bw.sample_mib <= 0) g.bw.sample_mib = 32;
+        if (g.bw.confirmations <= 0) g.bw.confirmations = 2;
+        if (g.bw.selected_interval_s <= 0) g.bw.selected_interval_s = 600;
+        if (g.bw.strategy == POOL_BW_QUALIFY) {
+            if (!g.bw_min_set) g.bw.min_mbps = 50;
+            else if (g.bw.min_mbps < 1) {
+                fprintf(stderr, LOG_E "--bw-min-mbps with qualify must be at least 1\n");
+                return 2;
+            }
+        }
+        if ((g.bw.adaptive || g.bw_sel_iv_set) && g.bw.selected_interval_s > g.bw.interval_s) {
+            fprintf(stderr, LOG_E "--bw-selected-interval must be at most --bw-interval\n");
+            return 2;
+        }
     }
     if (g.select == POOL_SELECT_LATENCY) {
         if (!g.timeout_set) g.timeout_s = POOL_LAT_TIMEOUT_S;
@@ -481,7 +605,7 @@ static int parse_args(int argc, char **argv) {
         }
         if (g.check_urls_n > 0 || g.check_status_set || g.select == POOL_SELECT_LATENCY ||
             g.selected_check_interval_s != 0 || g.tolerance_ms != POOL_TOLERANCE_MS ||
-            g.idle_timeout_set || probe_url()) {
+            g.idle_timeout_set || g.bw_any_set || g.interrupt_set || probe_url()) {
             fprintf(stderr, LOG_E "--desync has no nodes to check: selection and check options do not apply\n");
             return 2;
         }
@@ -916,6 +1040,10 @@ static int pool_probe6(const void *node, int timeout_s, char *why, size_t why_n)
 static int pool_svc(const void *node, const struct svc_url *u, int timeout_s, int *status, char *why, size_t why_n) {
     return svc_get(node, u, timeout_s, status, why, why_n);
 }
+static int pool_bw_node(const void *node, const struct pool_bw_cfg *cfg, int (*stop)(void *), void *ud,
+                        struct pool_bw_sample *out) {
+    return bwtest_node_with(svc_open_url, node, &g.bw_url, cfg, stop, ud, out);
+}
 static const char *pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;
 }
@@ -926,7 +1054,8 @@ static unsigned node_kind(const void *node) {
 
 static const struct pool_proto g_proto = {
     .ops = &vless_dialer, .alt = {&hy2_dialer, &tt_dialer}, .kind = node_kind,
-    .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .svc = pool_svc, .name = pool_name,
+    .probe = pool_probe, .probe6 = pool_probe6, .reach = pool_reach, .svc = pool_svc,
+    .bw = pool_bw_node, .name = pool_name,
 };
 
 static int probe_walk(const int *c, size_t n) {
@@ -1195,7 +1324,8 @@ static int ctl_svc(int interval_s, const char *const *urls, size_t n) {
 static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
-        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .net = pool_net, .refused = ctl_emit_refused, .svc = ctl_svc,
+        .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .net = pool_net,
+        .refused = ctl_emit_refused, .svc = ctl_svc, .bwtest = pool_bw_trigger,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1387,6 +1517,8 @@ int main(int argc, char **argv) {
         .selected_check_interval_s = g.selected_check_interval_s,
         .tolerance_ms = g.tolerance_ms,
         .idle_timeout_s = g.idle_timeout_s,
+        .bw = g.bw,
+        .interrupt = g.interrupt,
         .init_lat = checked && g.select == POOL_SELECT_LATENCY ? g_init_lat : NULL,
         .v6_changed = on_v6,
     };
