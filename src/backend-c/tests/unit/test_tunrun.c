@@ -352,9 +352,9 @@ static int wait_starts(fx_t *f, const char *dev, int want, int ms)
 
 static size_t count(fx_t *f, uint16_t type, uint8_t rtm_type, uint32_t priority, int family)
 {
-    fake_rtnl_msg_t m[64];
-    size_t n = fake_rtnl_messages(f->kernel, m, 64), c = 0;
-    for (size_t i = 0; i < n && i < 64; i++) {
+    static fake_rtnl_msg_t m[1024];
+    size_t n = fake_rtnl_messages(f->kernel, m, 1024), c = 0;
+    for (size_t i = 0; i < n && i < 1024; i++) {
         if (m[i].type == type && (rtm_type == 0 || m[i].rtm_type == rtm_type) &&
             (priority == 0 || m[i].priority == priority) && (family == 0 || m[i].family == family)) {
             c++;
@@ -4630,13 +4630,19 @@ static int record_mark(int fd, int level, int name, const void *val, socklen_t l
     return 0;
 }
 
-static void via_env(fx_t *f)
+static void via_env_held(fx_t *f)
 {
     fb_env(f);
     pthread_mutex_lock(&g_mark_mu);
     g_n_via_marks = 0;
     pthread_mutex_unlock(&g_mark_mu);
     firc_sub_fetch_set_setsockopt_for_test(record_mark);
+}
+
+static void via_env(fx_t *f)
+{
+    via_env_held(f);
+    firc_tunrun_set_via_hold_cap_for_test(f->run, 0);
 }
 
 static int via_marks(uint32_t *first)
@@ -4842,6 +4848,318 @@ TEST targets_that_cannot_carry_say_why(void)
     PASS();
 }
 
+typedef struct {
+    int calls;
+    size_t n;
+    firc_tun_route_t v[4];
+    size_t rules_at_call;
+    size_t routes_at_call;
+    int empty_calls;
+    fx_t *f;
+} via_heard_t;
+
+static via_heard_t g_heard;
+
+static void via_heard(void *ud, const firc_tun_route_t *v, size_t n)
+{
+    via_heard_t *h = ud;
+    h->calls++;
+    h->n = n;
+    for (size_t i = 0; i < n && i < 4; i++) {
+        h->v[i] = v[i];
+    }
+    if (h->f != NULL && n == 0 && h->empty_calls++ == 0) {
+        h->rules_at_call = via_rules(h->f, RTM_DELRULE);
+        h->routes_at_call = dfb_routes(h->f, RTM_DELROUTE, 7);
+    }
+}
+
+static const firc_tun_route_t *heard_of(const char *target)
+{
+    for (size_t i = 0; i < g_heard.n && i < 4; i++) {
+        if (strcmp(g_heard.v[i].target, target) == 0) {
+            return &g_heard.v[i];
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    const char *target;
+    bool up;
+    bool v6;
+} heard_want_t;
+
+static bool heard_is(fx_t *f, const void *arg)
+{
+    (void)f;
+    const heard_want_t *w = arg;
+    const firc_tun_route_t *r = heard_of(w->target);
+    return r != NULL && r->up == w->up && r->v6 == w->v6;
+}
+
+TEST the_via_listener_hears_each_targets_mark_and_v6(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    memset(&g_heard, 0, sizeof g_heard);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 21, RT_SCOPE_UNIVERSE, 0);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 22, RT_SCOPE_UNIVERSE, 0);
+    char release[sizeof f.dir + 16];
+    snprintf(release, sizeof release, "%s/release", f.dir);
+    char script[512];
+    snprintf(script, sizeof script, "%s\nhold %s\n%s", FB_UP("2"), release, FB_NO_NODE);
+    setenv("FAKE_DEV_tunvless2", script, 1);
+    subs_up(&f);
+    firc_tunrun_set_via_listener(f.run, via_heard, &g_heard);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "1", "") FB_V("v", "2", "0000000a") VIA_SUB("a", "3", "x", "v")
+                       VIA_SUB("b", "4", "x", "d") VIA_SUB("c", "5", "x", "iface:eth3"));
+    const heard_want_t v_up = {"v", true, true};
+    bool up = run_until(&f, heard_is, &v_up, 3000);
+    const firc_tun_route_t *d = heard_of("d");
+    const firc_tun_route_t *c = heard_of("iface:eth3");
+    const firc_tun_route_t *v = heard_of("v");
+    firc_tun_route_t dd = d != NULL ? *d : (firc_tun_route_t){0};
+    firc_tun_route_t cc = c != NULL ? *c : (firc_tun_route_t){0};
+    firc_tun_route_t vv = v != NULL ? *v : (firc_tun_route_t){0};
+    FILE *rel = fopen(release, "w");
+    if (rel != NULL) {
+        fclose(rel);
+    }
+    const heard_want_t v_down = {"v", false, false};
+    bool down = run_until(&f, heard_is, &v_down, 3000);
+    size_t n = g_heard.n;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(up);
+    ASSERT_EQ_FMT((size_t)3, n, "%zu");
+    ASSERT(vv.mark != 0);
+    ASSERT(cc.mark != 0);
+    ASSERT(dd.mark != 0);
+    ASSERT(vv.mark != cc.mark && vv.mark != dd.mark && cc.mark != dd.mark);
+    ASSERT(cc.up);
+    ASSERT_FALSE(cc.v6);
+    ASSERT_FALSEm("a desync target carries no v6", dd.v6);
+    ASSERT(down);
+    fx_down(&f);
+    PASS();
+}
+
+#define LOCAL_UNSAVED "the local connection mark is not written yet"
+
+typedef struct {
+    bool v4, v6;
+} local_t;
+
+static local_t g_local;
+
+static void local_heard(void *ud, bool *v4, bool *v6)
+{
+    const local_t *l = ud;
+    *v4 = l->v4;
+    *v6 = l->v6;
+}
+
+static firc_tun_route_t heard_copy(const char *target)
+{
+    const firc_tun_route_t *r = heard_of(target);
+    return r != NULL ? *r : (firc_tun_route_t){0};
+}
+
+static void local_up(fx_t *f, bool v4, bool v6)
+{
+    via_env(f);
+    memset(&g_heard, 0, sizeof g_heard);
+    g_local = (local_t){v4, v6};
+    firc_tunrun_set_local_saved(f->run, local_heard, &g_local);
+    subs_up(f);
+    firc_tunrun_set_via_listener(f->run, via_heard, &g_heard);
+}
+
+TEST a_via_route_is_not_up_for_fetches_until_the_ipv4_local_mark_is_saved(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    local_up(&f, false, false);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    run_ms(&f, 200);
+    firc_tun_route_t before = heard_copy("iface:eth3");
+    uint32_t first = 0;
+    int early = via_marks(&first);
+    char early_error[128];
+    snprintf(early_error, sizeof early_error, "%s", sub_error(&f, "a"));
+    g_local.v4 = true;
+    firc_tunrun_guard_for_test(f.run);
+    firc_tun_route_t after = heard_copy("iface:eth3");
+    const int one = 1;
+    bool fetched = run_until(&f, marked, &one, 5000);
+    (void)via_marks(&first);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_FALSE(before.up);
+    ASSERT_EQ_FMT(0x10000u, before.mark, "%#x");
+    ASSERT_STR_EQ(LOCAL_UNSAVED, before.why);
+    ASSERT_STR_EQ(LOCAL_UNSAVED, early_error);
+    ASSERT_EQ(0, early);
+    ASSERT(after.up);
+    ASSERT_STR_EQ("", after.why);
+    ASSERT(fetched);
+    ASSERT_EQ_FMT(0x10000u | FIRC_MARK_HANDLED, first, "%#x");
+    PASS();
+}
+
+TEST a_via_route_carrying_ipv6_also_waits_for_the_ipv6_local_mark(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    local_up(&f, true, false);
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 7, RT_SCOPE_UNIVERSE, 0);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tun_route_t before = heard_copy("iface:eth3");
+    g_local.v6 = true;
+    firc_tunrun_guard_for_test(f.run);
+    firc_tun_route_t after = heard_copy("iface:eth3");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_FALSE(before.up);
+    ASSERT_FALSE(before.v6);
+    ASSERT_STR_EQ(LOCAL_UNSAVED, before.why);
+    ASSERT(after.up);
+    ASSERT(after.v6);
+    ASSERT_STR_EQ("", after.why);
+    PASS();
+}
+
+TEST a_via_route_goes_down_when_the_local_mark_is_lost_and_is_said_once(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    local_up(&f, true, true);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tun_route_t saved = heard_copy("iface:eth3");
+    firc_tunrun_guard_for_test(f.run);
+    firc_tunrun_guard_for_test(f.run);
+    int quiet = g_heard.calls;
+    g_local.v4 = false;
+    firc_tunrun_guard_for_test(f.run);
+    int told = g_heard.calls;
+    firc_tun_route_t lost = heard_copy("iface:eth3");
+    firc_tunrun_guard_for_test(f.run);
+    int again = g_heard.calls;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT(saved.up);
+    ASSERT_EQ(quiet + 1, told);
+    ASSERT_FALSE(lost.up);
+    ASSERT_STR_EQ(LOCAL_UNSAVED, lost.why);
+    ASSERT_EQ(told, again);
+    PASS();
+}
+
+TEST detaching_the_local_mark_hook_does_not_bring_an_unsaved_route_up(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    local_up(&f, false, false);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tunrun_set_local_saved(f.run, NULL, NULL);
+    firc_tunrun_guard_for_test(f.run);
+    firc_tunrun_refresh_uplinks(f.run, "eth3");
+    firc_tun_route_t detached = heard_copy("iface:eth3");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_EQ_FMT(0x10000u, detached.mark, "%#x");
+    ASSERT_FALSE(detached.up);
+    ASSERT_STR_EQ(LOCAL_UNSAVED, detached.why);
+    PASS();
+}
+
+TEST a_route_that_is_down_keeps_its_own_reason_while_the_local_mark_is_unsaved(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    local_up(&f, false, false);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tun_route_t down = heard_copy("iface:eth3");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_FALSE(down.up);
+    ASSERT_STR_EQ("interface eth3 is down", down.why);
+    PASS();
+}
+
+TEST the_via_listener_hears_a_dropped_target_before_its_route_goes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    memset(&g_heard, 0, sizeof g_heard);
+    subs_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    g_heard.f = &f;
+    firc_tunrun_set_via_listener(f.run, via_heard, &g_heard);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    size_t routes = dfb_routes(&f, RTM_DELROUTE, 7);
+    int calls = g_heard.calls;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    size_t rules_at = g_heard.rules_at_call;
+    size_t routes_at = g_heard.routes_at_call;
+    int heard = g_heard.calls - calls;
+    int empty = g_heard.empty_calls;
+    size_t n = g_heard.n;
+    const size_t want = routes + 1;
+    bool gone = run_until(&f, routes_deleted, &want, 3000);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    g_heard.f = NULL;
+    ASSERT(heard >= 1);
+    ASSERT(empty >= 1);
+    ASSERT_EQ_FMT((size_t)0, n, "%zu");
+    ASSERT_EQ_FMT(before, rules_at, "%zu");
+    ASSERT_EQ_FMT(routes, routes_at, "%zu");
+    ASSERT(gone);
+    fx_down(&f);
+    PASS();
+}
+
+TEST an_attached_via_listener_hears_the_current_routes_at_once(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    memset(&g_heard, 0, sizeof g_heard);
+    subs_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tunrun_set_via_listener(f.run, via_heard, &g_heard);
+    int calls = g_heard.calls;
+    firc_tun_route_t got = g_heard.n == 1 ? g_heard.v[0] : (firc_tun_route_t){0};
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ(1, calls);
+    ASSERT_STR_EQ("iface:eth3", got.target);
+    ASSERT_EQ_FMT(last_rule_mark(&f), got.mark, "%#x");
+    ASSERT(got.up);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_failed_via_setup_reaches_the_listener_with_mark_0(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    memset(&g_heard, 0, sizeof g_heard);
+    subs_up(&f);
+    firc_tunrun_set_via_listener(f.run, via_heard, &g_heard);
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EPERM);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tun_route_t got = g_heard.n == 1 ? g_heard.v[0] : (firc_tun_route_t){.mark = 1};
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_STR_EQ("iface:eth3", got.target);
+    ASSERT_EQ_FMT(0u, got.mark, "%#x");
+    ASSERT_FALSE(got.up);
+    fx_down(&f);
+    PASS();
+}
+
 TEST a_route_that_cannot_be_set_up_says_why_and_never_fetches(void)
 {
     static fx_t f;
@@ -4892,7 +5210,7 @@ TEST a_route_that_cannot_be_written_says_so(void)
     PASS();
 }
 
-TEST an_unused_route_is_blackholed_then_released_after_its_fetch(void)
+TEST an_unused_route_keeps_its_default_until_released_after_its_fetch(void)
 {
     static fx_t f;
     ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
@@ -4906,11 +5224,12 @@ TEST an_unused_route_is_blackholed_then_released_after_its_fetch(void)
     apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "sub"));
     size_t kept_rules = via_rules(&f, RTM_DELRULE);
     size_t kept_holes = fake_rtnl_count(f.kernel, RTM_DELROUTE, RTN_BLACKHOLE);
-    size_t default_gone = dfb_routes(&f, RTM_DELROUTE, 7);
+    size_t default_kept = dfb_routes(&f, RTM_DELROUTE, 7);
     const size_t one = 1;
     bool released = run_until(&f, rules_deleted, &one, 3000);
     bool still_busy = firc_tunsubs_route_busy(g_subs, mark);
     size_t holes = fake_rtnl_count(f.kernel, RTM_DELROUTE, RTN_BLACKHOLE);
+    size_t default_gone = dfb_routes(&f, RTM_DELROUTE, 7);
     run_ms(&f, 800);
     apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "sub", "iface:eth3"));
     size_t made = via_rules(&f, RTM_NEWRULE);
@@ -4923,8 +5242,9 @@ TEST an_unused_route_is_blackholed_then_released_after_its_fetch(void)
     ASSERT(seeded_taken);
     ASSERT_EQ_FMT((size_t)0, kept_rules, "%zu");
     ASSERT_EQ_FMT((size_t)0, kept_holes, "%zu");
-    ASSERT_EQ_FMT((size_t)1, default_gone, "%zu");
+    ASSERT_EQ_FMT((size_t)0, default_kept, "%zu");
     ASSERT(released);
+    ASSERT_EQ_FMT((size_t)1, default_gone, "%zu");
     ASSERT_FALSE(still_busy);
     ASSERT_EQ_FMT((size_t)1, holes, "%zu");
     ASSERT_EQ_FMT((size_t)2, made, "%zu");
@@ -5026,6 +5346,1040 @@ TEST fetch_routes_are_said_while_a_route_or_its_drain_is_held(void)
     ASSERT_FALSE(g_routes_said[5]);
     fx_down(&f);
     ASSERT_EQ(6, g_n_routes_said);
+    PASS();
+}
+
+typedef struct {
+    int calls;
+    uint32_t mark[4];
+    firc_tunrun_forgot_t *done[4];
+    size_t rules_at[4];
+    int all_calls;
+    uint32_t all[8];
+    size_t n_all;
+    size_t all_rules_at;
+    fx_t *f;
+} forget_heard_t;
+
+static forget_heard_t g_forget;
+
+static void forget_heard(void *ud, uint32_t mark, firc_tunrun_forgot_t *done)
+{
+    forget_heard_t *h = ud;
+    if (h->calls < 4) {
+        h->mark[h->calls] = mark;
+        h->done[h->calls] = done;
+        h->rules_at[h->calls] = via_rules(h->f, RTM_DELRULE);
+    } else {
+        firc_tunrun_forgot(done);
+    }
+    h->calls++;
+}
+
+static void forget_all_heard(void *ud, const uint32_t *marks, size_t n)
+{
+    forget_heard_t *h = ud;
+    h->all_calls++;
+    h->n_all = n;
+    for (size_t i = 0; i < n && i < 8; i++) {
+        h->all[i] = marks[i];
+    }
+    h->all_rules_at = via_rules(h->f, RTM_DELRULE);
+}
+
+static void forget_up(fx_t *f)
+{
+    memset(&g_forget, 0, sizeof g_forget);
+    g_forget.f = f;
+    const firc_tunrun_via_forget_t hooks = {forget_heard, forget_all_heard, &g_forget};
+    firc_tunrun_set_via_forget(f->run, &hooks);
+}
+
+static void forgot_at(int i)
+{
+    firc_tunrun_forgot(g_forget.done[i]);
+    g_forget.done[i] = NULL;
+}
+
+static void forget_down(fx_t *f)
+{
+    fx_down(f);
+    for (int i = 0; i < 4; i++) {
+        forgot_at(i);
+    }
+}
+
+static void noop_post(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    (void)ud;
+}
+
+static void *forgot_thread(void *ud)
+{
+    firc_tunrun_forgot(ud);
+    return NULL;
+}
+
+static bool noop_posts_full(fx_t *f)
+{
+    for (int i = 0; i < 4096; i++) {
+        if (firc_loop_post(f->loop, noop_post, NULL) != FIRC_OK) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static fake_rtnl_msg_t g_gone_msgs[1024];
+
+static uint32_t last_rule_gone(fx_t *f)
+{
+    size_t n = fake_rtnl_messages(f->kernel, g_gone_msgs, 1024);
+    uint32_t mark = 0;
+    for (size_t i = 0; i < n && i < 1024; i++) {
+        if (g_gone_msgs[i].type == RTM_DELRULE && g_gone_msgs[i].priority == FIRC_RULE_PRIORITY_TUNNEL &&
+            g_gone_msgs[i].family == AF_INET) {
+            mark = g_gone_msgs[i].mark;
+        }
+    }
+    return mark;
+}
+
+TEST a_retired_via_route_stays_until_its_own_dns_connections_are_closed(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    int before = g_forget.calls;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_PLAIN("b", "3", "x"));
+    run_ms(&f, 200);
+    size_t held = via_rules(&f, RTM_DELRULE);
+    size_t blackholed = fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_BLACKHOLE);
+    int calls = g_forget.calls;
+    uint32_t m0 = g_forget.mark[0], m1 = g_forget.mark[1];
+    forgot_at(0);
+    run_ms(&f, 100);
+    size_t one = via_rules(&f, RTM_DELRULE);
+    uint32_t first = last_rule_gone(&f);
+    forgot_at(1);
+    run_ms(&f, 100);
+    size_t both = via_rules(&f, RTM_DELRULE);
+    uint32_t second = last_rule_gone(&f);
+    forget_down(&f);
+    ASSERT_EQ(0, before);
+    ASSERT_EQ(2, calls);
+    ASSERT(m0 != 0 && m1 != 0 && m0 != m1);
+    ASSERT_EQ_FMT(m0, first, "%#x");
+    ASSERT_EQ_FMT(m1, second, "%#x");
+    ASSERT_EQ_FMT((size_t)0, held, "%zu");
+    ASSERT(blackholed >= 2);
+    ASSERT_EQ_FMT((size_t)1, one, "%zu");
+    ASSERT_EQ_FMT((size_t)2, both, "%zu");
+    PASS();
+}
+
+TEST a_forget_heard_while_the_loop_queue_is_full_is_taken_on_the_next_tick(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    run_ms(&f, 100);
+    bool full = noop_posts_full(&f);
+    forgot_at(0);
+    size_t queued = via_rules(&f, RTM_DELRULE);
+    firc_tunrun_guard_for_test(f.run);
+    size_t ticked = via_rules(&f, RTM_DELRULE);
+    run_ms(&f, 100);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(full);
+    ASSERT_EQ_FMT((size_t)0, queued, "%zu");
+    ASSERT_EQ_FMT((size_t)1, ticked, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_forget_heard_from_another_thread_releases_its_route(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, forgot_thread, g_forget.done[0]));
+    g_forget.done[0] = NULL;
+    pthread_join(th, NULL);
+    run_ms(&f, 50);
+    size_t released = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)1, released, "%zu");
+    PASS();
+}
+
+static fake_rtnl_msg_t g_rule_msgs[1024];
+
+static bool last_rule_of(fx_t *f, uint32_t *mark, uint32_t *table)
+{
+    size_t n = fake_rtnl_messages(f->kernel, g_rule_msgs, 1024);
+    bool found = false;
+    for (size_t i = 0; i < n && i < 1024; i++) {
+        if (g_rule_msgs[i].type == RTM_NEWRULE && g_rule_msgs[i].priority == FIRC_RULE_PRIORITY_TUNNEL) {
+            *mark = g_rule_msgs[i].mark;
+            *table = g_rule_msgs[i].table;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static void rules_vanish(fx_t *f, uint32_t mark, uint32_t table)
+{
+    (void)firc_rtnl_rule_del(f->rtnl, AF_INET, mark, FIRC_MARK_GROUP_MASK, table, FIRC_RULE_PRIORITY_TUNNEL);
+    (void)firc_rtnl_rule_del(f->rtnl, AF_INET6, mark, FIRC_MARK_GROUP_MASK, table, FIRC_RULE_PRIORITY_TUNNEL);
+}
+
+TEST a_mark_taken_again_after_its_rules_vanished_keeps_each_forget_apart(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m1 = 0, t1 = 0;
+    ASSERT(last_rule_of(&f, &m1, &t1));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    rules_vanish(&f, m1, t1);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    uint32_t m2 = 0, t2 = 0;
+    ASSERT(last_rule_of(&f, &m2, &t2));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_PLAIN("b", "3", "x"));
+    int calls = g_forget.calls;
+    size_t before = via_rules(&f, RTM_DELRULE);
+    forgot_at(0);
+    run_ms(&f, 100);
+    size_t first = via_rules(&f, RTM_DELRULE);
+    forgot_at(1);
+    run_ms(&f, 100);
+    size_t second = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT(m1, m2, "%#x");
+    ASSERT_EQ(2, calls);
+    ASSERT_EQ_FMT(before + 1, first, "%zu");
+    ASSERT_EQ_FMT(before + 2, second, "%zu");
+    PASS();
+}static int64_t g_hold_clock;
+
+static int64_t hold_clock(void) { return g_hold_clock; }
+
+typedef struct {
+    bool known;
+    bool open;
+    bool unsaved4, unsaved6;
+    bool by_field;
+    uint32_t n[FIRC_MARK_MAX_GROUPS + 1];
+    int calls;
+} flows_t;
+
+static flows_t g_flows;
+
+static bool flows_heard(void *ud, firc_tunrun_flows_t *out)
+{
+    flows_t *fl = ud;
+    fl->calls++;
+    for (unsigned i = 1; i <= FIRC_MARK_MAX_GROUPS; i++) {
+        out->n[i] = fl->by_field ? fl->n[i] : fl->open ? 1 : 0;
+    }
+    out->saved4 = !fl->unsaved4;
+    out->saved6 = !fl->unsaved6;
+    return fl->known;
+}
+
+static unsigned mark_field(uint32_t mark)
+{
+    return (mark & FIRC_MARK_GROUP_MASK) >> FIRC_MARK_GROUP_SHIFT;
+}
+
+static int said(const char *log, const char *line)
+{
+    int c = 0;
+    for (const char *p = strstr(log, line); p != NULL; p = strstr(p + 1, line)) {
+        c++;
+    }
+    return c;
+}
+
+static void hold_clock_up(fx_t *f)
+{
+    g_hold_clock = 1000000;
+    firc_tunrun_set_watch_for_test(f->run, hold_clock, 3600000);
+}
+
+static void hold_up(fx_t *f)
+{
+    via_env_held(f);
+    hold_clock_up(f);
+    g_flows = (flows_t){.known = true, .open = true};
+    firc_tunrun_set_via_flows(f->run, flows_heard, &g_flows);
+    subs_up(f);
+    forget_up(f);
+}
+
+static void tick_at(fx_t *f, int64_t ms)
+{
+    g_hold_clock += ms;
+    firc_tunrun_guard_for_test(f->run);
+}
+
+static bool route_idle(fx_t *f, const void *arg)
+{
+    (void)f;
+    return !firc_tunsubs_route_busy(g_subs, *(const uint32_t *)arg);
+}
+
+static void forgot_busy(fx_t *f, int i)
+{
+    forgot_at(i);
+    firc_tunrun_guard_for_test(f->run);
+}
+
+static void forgot_taken(fx_t *f, int i)
+{
+    uint32_t mark = g_forget.mark[i];
+    if (!run_until(f, route_idle, &mark, 10000)) {
+        fprintf(stderr, "the fetch on mark %#x never ended\n", mark);
+    }
+    forgot_busy(f, i);
+}
+
+static bool first_fetch_settled(fx_t *f, const void *arg)
+{
+    (void)f;
+    size_t posted = 0, pending = 0;
+    firc_tunsubs_results_for_test(g_subs, &posted, &pending);
+    return posted >= 1 && pending == 0 && !firc_tunsubs_route_busy(g_subs, *(const uint32_t *)arg);
+}
+
+static size_t holes_gone(fx_t *f)
+{
+    return fake_rtnl_count(f->kernel, RTM_DELROUTE, RTN_BLACKHOLE);
+}
+
+TEST a_held_via_route_goes_once_conntrack_has_no_flow_of_its_mark(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m = 0, tb = 0;
+    ASSERT(last_rule_of(&f, &m, &tb));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    tick_at(&f, 594999);
+    size_t open = via_rules(&f, RTM_DELRULE);
+    size_t holes_open = holes_gone(&f);
+    int asked = g_flows.calls;
+    g_flows.open = false;
+    tick_at(&f, 5000);
+    size_t empty = via_rules(&f, RTM_DELRULE);
+    size_t holes_empty = holes_gone(&f);
+    uint32_t gone = last_rule_gone(&f);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, open, "%zu");
+    ASSERT_EQ_FMT((size_t)0, holes_open, "%zu");
+    ASSERT(asked >= 1);
+    ASSERT(m != 0);
+    ASSERT_EQ_FMT((size_t)1, empty, "%zu");
+    ASSERT_EQ_FMT((size_t)1, holes_empty, "%zu");
+    ASSERT_EQ_FMT(m, gone, "%#x");
+    PASS();
+}
+
+TEST several_held_via_routes_cost_one_count_and_go_by_their_own_field(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    uint32_t m2 = 0, t2 = 0;
+    ASSERT(last_rule_of(&f, &m2, &t2));
+    const uint32_t m1 = 0x10000;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_PLAIN("b", "3", "x"));
+    forgot_taken(&f, 0);
+    forgot_taken(&f, 1);
+    g_flows.by_field = true;
+    g_flows.n[mark_field(m1)] = 3;
+    g_flows.n[mark_field(m2)] = 0;
+    int before = g_flows.calls;
+    tick_at(&f, 5000);
+    int one_check = g_flows.calls - before;
+    size_t first = via_rules(&f, RTM_DELRULE);
+    uint32_t first_gone = last_rule_gone(&f);
+    g_flows.n[mark_field(m1)] = 0;
+    tick_at(&f, 5000);
+    size_t both = via_rules(&f, RTM_DELRULE);
+    uint32_t second_gone = last_rule_gone(&f);
+    forget_down(&f);
+    ASSERT_EQ_FMT(0x20000u, m2, "%#x");
+    ASSERT_EQ(1, one_check);
+    ASSERT_EQ_FMT((size_t)1, first, "%zu");
+    ASSERT_EQ_FMT(m2, first_gone, "%#x");
+    ASSERT_EQ_FMT((size_t)2, both, "%zu");
+    ASSERT_EQ_FMT(m1, second_gone, "%#x");
+    PASS();
+}
+
+TEST held_via_routes_are_counted_every_five_seconds(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    int at_hold = g_flows.calls;
+    g_flows.open = false;
+    for (int i = 0; i < 4; i++) {
+        tick_at(&f, 1000);
+    }
+    tick_at(&f, 999);
+    int early = g_flows.calls;
+    size_t early_gone = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    int due = g_flows.calls;
+    size_t due_gone = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ(1, at_hold);
+    ASSERT_EQ(1, early);
+    ASSERT_EQ_FMT((size_t)0, early_gone, "%zu");
+    ASSERT_EQ(2, due);
+    ASSERT_EQ_FMT((size_t)1, due_gone, "%zu");
+    PASS();
+}
+
+TEST no_held_via_route_means_conntrack_is_not_asked(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    tick_at(&f, 5000);
+    int live = g_flows.calls;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    tick_at(&f, 5000);
+    int unforgotten = g_flows.calls;
+    forget_down(&f);
+    ASSERT_EQ(0, live);
+    ASSERT_EQ(0, unforgotten);
+    PASS();
+}
+
+TEST a_held_via_route_is_not_taken_for_empty_while_ipv4_marks_are_not_saved(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_flows.open = false;
+    g_flows.unsaved4 = true;
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    tick_at(&f, 5000);
+    tick_at(&f, 5000);
+    int asked = g_flows.calls;
+    size_t unsaved = via_rules(&f, RTM_DELRULE);
+    g_flows.unsaved4 = false;
+    tick_at(&f, 5000);
+    size_t saved = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ(3, asked);
+    ASSERT_EQ_FMT((size_t)0, unsaved, "%zu");
+    ASSERT_EQ_FMT((size_t)1, saved, "%zu");
+    PASS();
+}
+
+TEST a_held_via_route_with_unsaved_marks_goes_at_ten_minutes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_flows.open = false;
+    g_flows.unsaved4 = true;
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_held_via_route_that_carried_ipv6_waits_for_ipv6_marks_to_be_saved(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_flows.open = false;
+    g_flows.unsaved6 = true;
+    fake_rtnl_add_addr(f.kernel, AF_INET6, 7, RT_SCOPE_UNIVERSE, 0);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    fake_rtnl_set_link_flags(f.kernel, 0);
+    firc_tunrun_link(f.run, "eth3", false);
+    forgot_taken(&f, 0);
+    tick_at(&f, 5000);
+    size_t unsaved = via_rules(&f, RTM_DELRULE);
+    g_flows.unsaved6 = false;
+    tick_at(&f, 5000);
+    size_t saved = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, unsaved, "%zu");
+    ASSERT_EQ_FMT((size_t)1, saved, "%zu");
+    PASS();
+}
+
+TEST a_held_via_route_without_ipv6_does_not_wait_for_ipv6_marks(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_flows.open = false;
+    g_flows.unsaved6 = true;
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    tick_at(&f, 5000);
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)1, gone, "%zu");
+    PASS();
+}
+
+TEST uncounted_held_routes_are_said_once_per_change(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    char logp[256];
+    snprintf(logp, sizeof logp, "%s/log", f.dir);
+    int lfd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT(lfd >= 0);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    g_flows.known = false;
+    firc_log_set_fd(lfd);
+    forgot_taken(&f, 0);
+    tick_at(&f, 5000);
+    tick_at(&f, 5000);
+    g_flows.known = true;
+    g_flows.unsaved4 = true;
+    tick_at(&f, 5000);
+    tick_at(&f, 5000);
+    g_flows.unsaved4 = false;
+    tick_at(&f, 5000);
+    tick_at(&f, 5000);
+    g_flows.known = false;
+    tick_at(&f, 5000);
+    int asked = g_flows.calls;
+    firc_log_set_fd(STDOUT_FILENO);
+    close(lfd);
+    static char log[8192];
+    slurp(logp, log, sizeof log);
+    unlink(logp);
+    forget_down(&f);
+    ASSERT_EQ(8, asked);
+    ASSERT_EQ(2, said(log, "INF tunnels: conntrack could not count the connections of a retired fetch route; it is "
+                           "held up to 600 s\n"));
+    ASSERT_EQ(1, said(log, "INF tunnels: the local connection mark is not written, so the connections of a retired "
+                           "fetch route cannot be counted; it is held up to 600 s\n"));
+    ASSERT_EQ(1, said(log, "INF tunnels: the connections of a retired fetch route are counted again\n"));
+    PASS();
+}
+
+TEST a_held_via_route_goes_at_ten_minutes_with_a_warning(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    char logp[256];
+    snprintf(logp, sizeof logp, "%s/log", f.dir);
+    int lfd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT(lfd >= 0);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    firc_log_set_fd(lfd);
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    firc_log_set_fd(STDOUT_FILENO);
+    close(lfd);
+    char log[4096];
+    slurp(logp, log, sizeof log);
+    unlink(logp);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    ASSERT(strstr(log, "WRN tunnels: fetch route through iface:eth3 released after 600 s with its connections not "
+                       "known closed\n") != NULL);
+    PASS();
+}
+
+TEST a_held_via_route_whose_flows_cannot_be_read_goes_at_ten_minutes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_flows = (flows_t){.known = false, .open = false};
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(g_flows.calls >= 1);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_via_route_held_with_no_dns_or_conntrack_hook_goes_at_ten_minutes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env_held(&f);
+    hold_clock_up(&f);
+    subs_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    const uint32_t mark = 0x10000;
+    bool settled = run_until(&f, first_fetch_settled, &mark, 3000);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3") "    enable: false\n");
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    fx_down(&f);
+    ASSERT(settled);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_via_route_is_held_from_its_forget_not_from_its_retire(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    const uint32_t mark = 0x10000;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    bool settled = run_until(&f, first_fetch_settled, &mark, 3000);
+    g_flows.open = false;
+    tick_at(&f, 700000);
+    size_t unforgotten = via_rules(&f, RTM_DELRULE);
+    g_flows.open = true;
+    forgot_taken(&f, 0);
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(settled);
+    ASSERT_EQ_FMT((size_t)0, unforgotten, "%zu");
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_via_route_is_held_from_the_end_of_a_fetch_that_outlasts_its_forget(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    static sub_srv_t srv;
+    ASSERT(sub_srv_start(&srv, 600));
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "sub", "iface:eth3"));
+    const uint32_t mark = 0x10000;
+    bool busy = run_until(&f, busy_route, &mark, 3000);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "sub"));
+    forgot_busy(&f, 0);
+    bool still_busy = firc_tunsubs_route_busy(g_subs, mark);
+    g_hold_clock += 100000;
+    const size_t one = 1;
+    bool fetched = run_until(&f, results_taken, &one, 3000) && !firc_tunsubs_route_busy(g_subs, mark);
+    tick_at(&f, 599999);
+    size_t before = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t after = via_rules(&f, RTM_DELRULE);
+    sub_srv_stop(&srv);
+    forget_down(&f);
+    ASSERT(busy);
+    ASSERT(still_busy);
+    ASSERT(fetched);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    PASS();
+}
+
+TEST a_held_via_route_says_the_fetch_routes_went_when_it_goes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    g_n_routes_said = 0;
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    firc_tunrun_set_fetch_routes(f.run, routes_said, NULL);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    int held = g_n_routes_said;
+    g_flows.open = false;
+    tick_at(&f, 5000);
+    int said = g_n_routes_said;
+    bool last = said > 0 && said <= 16 ? g_routes_said[said - 1] : true;
+    firc_tunrun_set_fetch_routes(f.run, NULL, NULL);
+    forget_down(&f);
+    ASSERT_EQ(1, held);
+    ASSERT_EQ(2, said);
+    ASSERT_FALSE(last);
+    PASS();
+}
+
+TEST a_held_via_route_goes_out_its_target_while_up_then_blackholes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    size_t written = dfb_routes(&f, RTM_NEWROUTE, 7);
+    size_t gone = dfb_routes(&f, RTM_DELROUTE, 7);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    size_t at_retire = dfb_routes(&f, RTM_DELROUTE, 7);
+    forgot_taken(&f, 0);
+    firc_tunrun_refresh_uplinks(f.run, "eth3");
+    size_t held = dfb_routes(&f, RTM_DELROUTE, 7);
+    fake_rtnl_set_link_flags(f.kernel, 0);
+    firc_tunrun_link(f.run, "eth3", false);
+    size_t down = dfb_routes(&f, RTM_DELROUTE, 7);
+    size_t rules = via_rules(&f, RTM_DELRULE);
+    size_t holes = holes_gone(&f);
+    forget_down(&f);
+    ASSERT(written >= 1);
+    ASSERT_EQ_FMT(gone, at_retire, "%zu");
+    ASSERT_EQ_FMT(gone, held, "%zu");
+    ASSERT_EQ_FMT(gone + 1, down, "%zu");
+    ASSERT_EQ_FMT((size_t)0, rules, "%zu");
+    ASSERT_EQ_FMT((size_t)0, holes, "%zu");
+    PASS();
+}
+
+static bool tunnel_routed(fx_t *f, const void *arg)
+{
+    return dfb_routes(f, RTM_NEWROUTE, 21) >= *(const size_t *)arg;
+}
+
+TEST a_held_route_through_a_tunnel_blackholes_when_the_tunnel_is_not_up(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    setenv("FAKE_DEV_tunvless1", FB_UP("1") "\nsleep 1.5\n" FB_NO_NODE, 1);
+    apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") VIA_SUB("a", "2", "x", "v"));
+    const size_t one = 1;
+    bool routed = run_until(&f, tunnel_routed, &one, 3000);
+    apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    size_t held = dfb_routes(&f, RTM_DELROUTE, 21);
+    bool no_node = run_until_status(&f, "v", FIRC_TUN_ST_NO_NODE, 4000) == FIRC_TUN_ST_NO_NODE;
+    size_t down = dfb_routes(&f, RTM_DELROUTE, 21);
+    size_t rules = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(routed);
+    ASSERT_EQ_FMT((size_t)0, held, "%zu");
+    ASSERT(no_node);
+    ASSERT_EQ_FMT((size_t)1, down, "%zu");
+    ASSERT_EQ_FMT((size_t)0, rules, "%zu");
+    PASS();
+}
+
+TEST a_held_route_through_a_removed_tunnel_blackholes_at_once(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" FB_V("v", "1", "0000000a") VIA_SUB("a", "2", "x", "v"));
+    const size_t one = 1;
+    bool routed = run_until(&f, tunnel_routed, &one, 3000);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    size_t at_retire = dfb_routes(&f, RTM_DELROUTE, 21);
+    size_t rules = via_rules(&f, RTM_DELRULE);
+    size_t holes = holes_gone(&f);
+    forget_down(&f);
+    ASSERT(routed);
+    ASSERT_EQ_FMT((size_t)1, at_retire, "%zu");
+    ASSERT_EQ_FMT((size_t)0, rules, "%zu");
+    ASSERT_EQ_FMT((size_t)0, holes, "%zu");
+    PASS();
+}
+
+TEST a_held_via_routes_mark_is_never_given_to_a_new_target(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m1 = 0, t1 = 0;
+    ASSERT(last_rule_of(&f, &m1, &t1));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    uint32_t m2 = 0, t2 = 0;
+    ASSERT(last_rule_of(&f, &m2, &t2));
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(m2 != m1);
+    ASSERT(t2 != t1);
+    ASSERT_EQ_FMT((size_t)0, gone, "%zu");
+    PASS();
+}
+
+TEST a_target_coming_back_while_held_takes_its_held_route_again(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    memset(&g_heard, 0, sizeof g_heard);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m1 = 0, t1 = 0;
+    ASSERT(last_rule_of(&f, &m1, &t1));
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:ppp0"));
+    forgot_taken(&f, 0);
+    size_t made = via_rules(&f, RTM_NEWRULE);
+    g_heard.f = &f;
+    firc_tunrun_set_via_listener(f.run, via_heard, &g_heard);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    size_t made_back = via_rules(&f, RTM_NEWRULE);
+    uint32_t back_mark = g_heard.n == 1 ? g_heard.v[0].mark : 0;
+    bool back_up = g_heard.n == 1 && g_heard.v[0].up;
+    size_t routed = dfb_routes(&f, RTM_NEWROUTE, 7);
+    size_t unrouted = dfb_routes(&f, RTM_DELROUTE, 7);
+    fake_rtnl_set_link_flags(f.kernel, 0);
+    firc_tunrun_link(f.run, "eth3", false);
+    size_t down = dfb_routes(&f, RTM_DELROUTE, 7);
+    bool heard_down = g_heard.n == 1 && !g_heard.v[0].up && g_heard.v[0].mark == m1;
+    tick_at(&f, 600000);
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    g_heard.f = NULL;
+    forget_down(&f);
+    ASSERT_EQ_FMT(made, made_back, "%zu");
+    ASSERT_EQ_FMT(m1, back_mark, "%#x");
+    ASSERT(back_up);
+    ASSERT(routed >= 2);
+    ASSERT_EQ_FMT(unrouted + 1, down, "%zu");
+    ASSERT(heard_down);
+    ASSERT_EQ_FMT((size_t)0, gone, "%zu");
+    PASS();
+}
+
+TEST a_target_refused_a_field_is_set_up_when_a_held_route_goes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    for (unsigned g = 1; g < FIRC_MARK_MAX_GROUPS; g++) {
+        char owner[16];
+        snprintf(owner, sizeof owner, "g:%u", g);
+        uint32_t field = 0;
+        ASSERT_EQ(FIRC_OK, firc_rtnl_alloc_mark_field_for(f.rtnl, owner, &field));
+    }
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m1 = 0, t1 = 0;
+    ASSERT(last_rule_of(&f, &m1, &t1));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    forgot_taken(&f, 0);
+    size_t refused = via_rules(&f, RTM_NEWRULE);
+    g_flows.open = false;
+    tick_at(&f, 5000);
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    uint32_t m2 = 0, t2 = 0;
+    bool made = last_rule_of(&f, &m2, &t2);
+    size_t now = via_rules(&f, RTM_NEWRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT(0xff0000u, m1, "%#x");
+    ASSERT_EQ_FMT((size_t)1, refused, "%zu");
+    ASSERT_EQ_FMT((size_t)1, gone, "%zu");
+    ASSERT(made);
+    ASSERT_EQ_FMT((size_t)2, now, "%zu");
+    ASSERT_EQ_FMT(m1, m2, "%#x");
+    PASS();
+}
+
+TEST stop_removes_a_held_via_route_at_once(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    forgot_taken(&f, 0);
+    size_t held = via_rules(&f, RTM_DELRULE);
+    firc_tunrun_stop(f.run, 0);
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    size_t routes = dfb_routes(&f, RTM_DELROUTE, 7);
+    int all_calls = g_forget.all_calls;
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, held, "%zu");
+    ASSERT_EQ_FMT((size_t)1, gone, "%zu");
+    ASSERT_EQ_FMT((size_t)1, routes, "%zu");
+    ASSERT_EQ(0, all_calls);
+    PASS();
+}
+
+
+
+TEST at_stop_a_mark_both_drained_and_live_is_forgotten_once(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    uint32_t m1 = 0, t1 = 0;
+    ASSERT(last_rule_of(&f, &m1, &t1));
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    rules_vanish(&f, m1, t1);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    uint32_t m2 = 0, t2 = 0;
+    ASSERT(last_rule_of(&f, &m2, &t2));
+    firc_tunrun_stop(f.run, 1000);
+    int all_calls = g_forget.all_calls;
+    size_t n_all = g_forget.n_all;
+    uint32_t a0 = g_forget.all[0];
+    forget_down(&f);
+    ASSERT_EQ_FMT(m1, m2, "%#x");
+    ASSERT_EQ(1, all_calls);
+    ASSERT_EQ_FMT((size_t)1, n_all, "%zu");
+    ASSERT_EQ_FMT(m1, a0, "%#x");
+    PASS();
+}
+
+TEST a_busy_retired_route_waits_for_its_fetch_and_its_dns(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    static sub_srv_t srv;
+    ASSERT(sub_srv_start(&srv, 300));
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "sub", "iface:eth3"));
+    const uint32_t mark = 0x10000;
+    bool busy = run_until(&f, busy_route, &mark, 3000);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "sub"));
+    forgot_at(0);
+    run_ms(&f, 50);
+    bool still_busy = firc_tunsubs_route_busy(g_subs, mark);
+    size_t while_busy = via_rules(&f, RTM_DELRULE);
+    const size_t one = 1;
+    bool released = run_until(&f, rules_deleted, &one, 3000);
+    sub_srv_stop(&srv);
+    forget_down(&f);
+    ASSERT(busy);
+    ASSERT(still_busy);
+    ASSERT_EQ_FMT((size_t)0, while_busy, "%zu");
+    ASSERT(released);
+    PASS();
+}
+
+typedef struct {
+    uint32_t mark;
+    size_t posted;
+} settled_t;
+
+static bool fetch_settled(fx_t *f, const void *arg)
+{
+    (void)f;
+    const settled_t *w = arg;
+    size_t posted = 0, pending = 0;
+    firc_tunsubs_results_for_test(g_subs, &posted, &pending);
+    return posted > w->posted && pending == 0 && !firc_tunsubs_route_busy(g_subs, w->mark);
+}
+
+TEST a_fetch_done_alone_never_releases_a_route_whose_dns_is_open(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    static sub_srv_t srv;
+    ASSERT(sub_srv_start(&srv, 300));
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "sub", "iface:eth3"));
+    settled_t w = {.mark = 0x10000};
+    bool busy = run_until(&f, busy_route, &w.mark, 3000);
+    size_t pending = 0;
+    firc_tunsubs_results_for_test(g_subs, &w.posted, &pending);
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "sub"));
+    bool settled = run_until(&f, fetch_settled, &w, 3000);
+    size_t held = via_rules(&f, RTM_DELRULE);
+    forgot_at(0);
+    const size_t one = 1;
+    bool released = run_until(&f, rules_deleted, &one, 3000);
+    sub_srv_stop(&srv);
+    forget_down(&f);
+    ASSERT(busy);
+    ASSERT(settled);
+    ASSERT_EQ_FMT((size_t)0, held, "%zu");
+    ASSERT(released);
+    PASS();
+}
+
+TEST at_stop_the_dns_of_every_fetch_route_closes_once_before_the_routes_go(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    subs_up(&f);
+    forget_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3") VIA_SUB("b", "3", "x", "iface:ppp0"));
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3") VIA_PLAIN("b", "3", "x"));
+    int retired = g_forget.calls;
+    uint32_t held = g_forget.mark[0];
+    firc_tunrun_stop(f.run, 1000);
+    int all_calls = g_forget.all_calls;
+    size_t n_all = g_forget.n_all;
+    uint32_t a0 = g_forget.all[0], a1 = g_forget.all[1];
+    size_t rules_at = g_forget.all_rules_at;
+    size_t gone = via_rules(&f, RTM_DELRULE);
+    int calls = g_forget.calls;
+    forget_down(&f);
+    ASSERT_EQ(1, retired);
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(1, all_calls);
+    ASSERT_EQ_FMT((size_t)2, n_all, "%zu");
+    ASSERT(a0 != 0 && a1 != 0 && a0 != a1);
+    ASSERT(a0 == held || a1 == held);
+    ASSERT_EQ_FMT((size_t)0, rules_at, "%zu");
+    ASSERT_EQ_FMT((size_t)2, gone, "%zu");
     PASS();
 }
 
@@ -5505,10 +6859,49 @@ SUITE(tunrun)
     RUN_TEST(an_iface_via_route_follows_its_link);
     RUN_TEST(targets_that_cannot_carry_say_why);
     RUN_TEST(a_route_that_cannot_be_set_up_says_why_and_never_fetches);
+    RUN_TEST(the_via_listener_hears_each_targets_mark_and_v6);
+    RUN_TEST(a_via_route_is_not_up_for_fetches_until_the_ipv4_local_mark_is_saved);
+    RUN_TEST(a_via_route_carrying_ipv6_also_waits_for_the_ipv6_local_mark);
+    RUN_TEST(a_via_route_goes_down_when_the_local_mark_is_lost_and_is_said_once);
+    RUN_TEST(a_route_that_is_down_keeps_its_own_reason_while_the_local_mark_is_unsaved);
+    RUN_TEST(detaching_the_local_mark_hook_does_not_bring_an_unsaved_route_up);
+    RUN_TEST(the_via_listener_hears_a_dropped_target_before_its_route_goes);
+    RUN_TEST(an_attached_via_listener_hears_the_current_routes_at_once);
+    RUN_TEST(a_failed_via_setup_reaches_the_listener_with_mark_0);
     RUN_TEST(a_route_that_cannot_be_written_says_so);
-    RUN_TEST(an_unused_route_is_blackholed_then_released_after_its_fetch);
+    RUN_TEST(an_unused_route_keeps_its_default_until_released_after_its_fetch);
     RUN_TEST(another_fetchs_result_keeps_a_busy_retired_route);
     RUN_TEST(fetch_routes_are_said_while_a_route_or_its_drain_is_held);
+    RUN_TEST(a_retired_via_route_stays_until_its_own_dns_connections_are_closed);
+    RUN_TEST(a_forget_heard_while_the_loop_queue_is_full_is_taken_on_the_next_tick);
+    RUN_TEST(a_forget_heard_from_another_thread_releases_its_route);
+    RUN_TEST(a_mark_taken_again_after_its_rules_vanished_keeps_each_forget_apart);
+    RUN_TEST(a_held_via_route_goes_once_conntrack_has_no_flow_of_its_mark);
+    RUN_TEST(a_held_via_route_goes_at_ten_minutes_with_a_warning);
+    RUN_TEST(several_held_via_routes_cost_one_count_and_go_by_their_own_field);
+    RUN_TEST(held_via_routes_are_counted_every_five_seconds);
+    RUN_TEST(no_held_via_route_means_conntrack_is_not_asked);
+    RUN_TEST(a_held_via_route_is_not_taken_for_empty_while_ipv4_marks_are_not_saved);
+    RUN_TEST(a_held_via_route_with_unsaved_marks_goes_at_ten_minutes);
+    RUN_TEST(a_held_via_route_that_carried_ipv6_waits_for_ipv6_marks_to_be_saved);
+    RUN_TEST(a_held_via_route_without_ipv6_does_not_wait_for_ipv6_marks);
+    RUN_TEST(uncounted_held_routes_are_said_once_per_change);
+    RUN_TEST(a_held_via_route_whose_flows_cannot_be_read_goes_at_ten_minutes);
+    RUN_TEST(a_via_route_held_with_no_dns_or_conntrack_hook_goes_at_ten_minutes);
+    RUN_TEST(a_via_route_is_held_from_its_forget_not_from_its_retire);
+    RUN_TEST(a_via_route_is_held_from_the_end_of_a_fetch_that_outlasts_its_forget);
+    RUN_TEST(a_held_via_route_says_the_fetch_routes_went_when_it_goes);
+    RUN_TEST(a_held_via_route_goes_out_its_target_while_up_then_blackholes);
+    RUN_TEST(a_held_route_through_a_tunnel_blackholes_when_the_tunnel_is_not_up);
+    RUN_TEST(a_held_route_through_a_removed_tunnel_blackholes_at_once);
+    RUN_TEST(a_held_via_routes_mark_is_never_given_to_a_new_target);
+    RUN_TEST(a_target_coming_back_while_held_takes_its_held_route_again);
+    RUN_TEST(a_target_refused_a_field_is_set_up_when_a_held_route_goes);
+    RUN_TEST(stop_removes_a_held_via_route_at_once);
+    RUN_TEST(at_stop_a_mark_both_drained_and_live_is_forgotten_once);
+    RUN_TEST(a_busy_retired_route_waits_for_its_fetch_and_its_dns);
+    RUN_TEST(a_fetch_done_alone_never_releases_a_route_whose_dns_is_open);
+    RUN_TEST(at_stop_the_dns_of_every_fetch_route_closes_once_before_the_routes_go);
     RUN_TEST(a_route_that_cannot_be_set_up_is_no_fetch_route);
     RUN_TEST(a_busy_route_with_no_room_to_drain_stays_until_stop);
     RUN_TEST(a_drain_takes_the_room_an_earlier_one_left);

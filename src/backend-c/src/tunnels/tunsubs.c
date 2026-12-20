@@ -6,7 +6,6 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +94,9 @@ typedef struct job {
     struct job *next;
     uint32_t mark;
     char via[22];
+    firc_tunsubs_resolve_fn resolve;
+    void *resolve_ud;
+    firc_cancel_t *cancel;
     char **lines;
     char path[512];
     bool cached;
@@ -117,7 +119,9 @@ struct firc_tunsubs {
     pthread_cond_t cv;
     job_t *head, *tail;
     bool stop;
-    atomic_bool abort;
+    firc_cancel_t *cancel;
+    firc_tunsubs_resolve_fn resolve;
+    void *resolve_ud;
     pthread_t thread;
     size_t posted;
     size_t posted_total;
@@ -332,7 +336,7 @@ static bool keep_going(void *ud, size_t bytes, size_t total)
 {
     (void)bytes;
     (void)total;
-    return !atomic_load(&((firc_tunsubs_t *)ud)->abort);
+    return !firc_cancel_raised(((firc_tunsubs_t *)ud)->cancel);
 }
 
 static void on_header(void *ud, const char *name, const char *value)
@@ -377,12 +381,21 @@ static bool take_route(firc_tunsubs_t *s, job_t *j, result_t *r)
     bool ok = usable(rt);
     if (ok) {
         j->mark = rt->mark | FIRC_MARK_HANDLED;
+        j->resolve = s->resolve;
+        j->resolve_ud = s->resolve_ud;
+        j->cancel = s->cancel;
         s->running_mark = rt->mark;
     } else {
         route_why(j->via, rt, r->why, sizeof r->why);
     }
     pthread_mutex_unlock(&s->mu);
     return ok;
+}
+
+static bool job_resolve(void *ud, const char *host, char *addrs, size_t cap)
+{
+    const job_t *j = ud;
+    return j->resolve != NULL && j->resolve(j->resolve_ud, j->via, j->mark, j->cancel, host, addrs, cap);
 }
 
 static void run_job(firc_tunsubs_t *s, job_t *j)
@@ -396,7 +409,12 @@ static void run_job(firc_tunsubs_t *s, job_t *j)
         post_result(s, r);
         return;
     }
-    r->err = firc_sub_fetch_list_mark_hdr(r->url, j->mark, (const char *const *)j->lines, &r->body, &r->len,
+    bool via = j->via[0] != 0;
+    firc_sub_fetch_route_t route = {.mark = j->mark,
+                                    .resolve_host = via ? job_resolve : NULL,
+                                    .resolve_ud = j,
+                                    .dns = via ? "the route's DNS" : NULL};
+    r->err = firc_sub_fetch_list_mark_hdr(r->url, &route, (const char *const *)j->lines, &r->body, &r->len,
                                           &r->status, keep_going, s, on_header, r, r->why, sizeof r->why);
     if (j->via[0] != 0) {
         pthread_mutex_lock(&s->mu);
@@ -471,6 +489,7 @@ static void *worker(void *ud)
 
 static void destroy(firc_tunsubs_t *s)
 {
+    firc_cancel_free(s->cancel);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     free(s);
@@ -586,7 +605,8 @@ static void take_result(firc_tunsubs_t *s, result_t *r)
     e->last_try_ms = r->at_ms;
     e->done_mono = mono_ms(s);
     const firc_tun_route_t *rt = e->via[0] != 0 ? route_of(s, e->via) : NULL;
-    e->route_down = e->via[0] != 0 && (r->route_refused || (r->err == FIRC_ERR_IO && !usable(rt)));
+    e->route_down = e->via[0] != 0 &&
+                    (r->route_refused || ((r->err == FIRC_ERR_IO || r->err == FIRC_ERR_UPSTREAM) && !usable(rt)));
     if (r->err != FIRC_OK) {
         if (r->info.have) {
             e->info = r->info;
@@ -660,7 +680,7 @@ static void post_result(firc_tunsubs_t *s, result_t *r)
     s->posted_total++;
     pthread_mutex_unlock(&s->mu);
     while (firc_loop_post_with_drop(s->loop, on_result, r, drop_result) != FIRC_OK) {
-        if (atomic_load(&s->abort)) {
+        if (firc_cancel_raised(s->cancel)) {
             pthread_mutex_lock(&s->mu);
             s->posted--;
             pthread_mutex_unlock(&s->mu);
@@ -683,13 +703,19 @@ firc_tunsubs_t *firc_tunsubs_new(firc_loop_t *loop, const char *cache_dir, void 
     s->changed = changed;
     s->ud = ud;
     firc_subhdr_defaults(NULL, NULL, NULL, &s->defaults);
-    atomic_init(&s->abort, false);
+    s->cancel = firc_cancel_new();
+    if (s->cancel == NULL) {
+        free(s);
+        return NULL;
+    }
     if (pthread_mutex_init(&s->mu, NULL) != 0) {
+        firc_cancel_free(s->cancel);
         free(s);
         return NULL;
     }
     if (pthread_cond_init(&s->cv, NULL) != 0) {
         pthread_mutex_destroy(&s->mu);
+        firc_cancel_free(s->cancel);
         free(s);
         return NULL;
     }
@@ -1197,12 +1223,20 @@ void firc_tunsubs_results_for_test(firc_tunsubs_t *s, size_t *posted, size_t *pe
     pthread_mutex_unlock(&s->mu);
 }
 
+void firc_tunsubs_set_resolver(firc_tunsubs_t *s, firc_tunsubs_resolve_fn fn, void *ud)
+{
+    pthread_mutex_lock(&s->mu);
+    s->resolve = fn;
+    s->resolve_ud = ud;
+    pthread_mutex_unlock(&s->mu);
+}
+
 void firc_tunsubs_free(firc_tunsubs_t *s)
 {
     if (s == NULL) {
         return;
     }
-    atomic_store(&s->abort, true);
+    firc_cancel_raise(s->cancel);
     pthread_mutex_lock(&s->mu);
     s->stop = true;
     pthread_cond_broadcast(&s->cv);

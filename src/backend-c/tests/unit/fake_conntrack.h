@@ -16,6 +16,7 @@ void fake_ct_stop(fake_ct_t *f);
 void fake_ct_add(fake_ct_t *f, int family, const uint8_t *orig_src, const uint8_t *orig_dst,
                  const uint8_t *reply_src, uint32_t mark);
 void fake_ct_last_is_icmp(fake_ct_t *f);
+void fake_ct_last_has_no_mark(fake_ct_t *f);
 void fake_ct_set_dump_padding(fake_ct_t *f, size_t bytes);
 void fake_ct_fail_next_dump(fake_ct_t *f, int err);
 void fake_ct_fail_dump_of(fake_ct_t *f, int family, int err);

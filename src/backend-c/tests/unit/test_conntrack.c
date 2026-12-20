@@ -6,11 +6,15 @@
 #define FIRC_CT_DRAIN_BUDGET_MS 500
 
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "fake_conntrack.h"
 #include "firc/conntrack.h"
+#include "firc/log.h"
 #include "firc/mark.h"
 
 typedef struct {
@@ -664,7 +668,143 @@ TEST a_flush_by_mark_asks_the_kernel_for_that_mark(void) {
     PASS();
 }
 
-/* Catches: a filter value sent unmasked, which a real kernel matches against nothing. */
+static int log_to_file(char *path, size_t cap) {
+    snprintf(path, cap, "/tmp/firc_ct_log_XXXXXX");
+    int fd = mkstemp(path);
+    if (fd >= 0) { firc_log_set_fd(fd); }
+    return fd;
+}
+
+static size_t log_from_file(int fd, const char *path, char *buf, size_t cap) {
+    firc_log_set_fd(STDOUT_FILENO);
+    close(fd);
+    FILE *fp = fopen(path, "r");
+    size_t n = fp != NULL ? fread(buf, 1, cap - 1, fp) : 0;
+    if (fp != NULL) { fclose(fp); }
+    buf[n] = '\0';
+    unlink(path);
+    return n;
+}
+
+TEST handled_flows_are_counted_by_field_in_one_dump_per_family(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {1, 1, 1, 1};
+    const uint8_t src6[16] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t dst6[16] = {0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11};
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(3) | FIRC_MARK_HANDLED);
+    fake_ct_add(f.kernel, AF_INET6, src6, dst6, dst6,
+                firc_mark_group_value(3) | FIRC_MARK_HANDLED | 0x5u);
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(7) | FIRC_MARK_HANDLED);
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(9));
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, FIRC_MARK_HANDLED);
+    static firc_ct_fields_t n;
+    ASSERT_EQ(FIRC_OK, firc_ct_count_handled_fields(f.ct, &n));
+    uint32_t value = 0, mask = 0;
+    ASSERT(fake_ct_dump_filtered_on_mark(f.kernel, &value, &mask));
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(f.kernel), "%zu");
+    ASSERT_EQ_FMT((uint32_t)2, n.n[3], "%u");
+    ASSERT_EQ_FMT((uint32_t)1, n.n[7], "%u");
+    ASSERT_EQ_FMT((uint32_t)0, n.n[9], "%u");
+    ASSERT_EQ_FMT((uint32_t)0, n.n[0], "%u");
+    ASSERT_EQ_FMT((size_t)0, fake_ct_deletes(f.kernel), "%zu");
+    ASSERT_EQ_FMT((size_t)5, fake_ct_remaining(f.kernel), "%zu");
+    ASSERT_EQ_FMT((uint32_t)FIRC_MARK_HANDLED, value, "%#x");
+    ASSERT_EQ_FMT((uint32_t)FIRC_MARK_HANDLED, mask, "%#x");
+    down(&f);
+    PASS();
+}
+
+TEST a_count_on_a_kernel_ignoring_the_filter_skips_unhandled_flows(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_ignore_mark_filter(f.kernel);
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {1, 1, 1, 1};
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(3) | FIRC_MARK_HANDLED);
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(3));
+    static firc_ct_fields_t n;
+    ASSERT_EQ(FIRC_OK, firc_ct_count_handled_fields(f.ct, &n));
+    ASSERT_EQ_FMT((uint32_t)1, n.n[3], "%u");
+    down(&f);
+    PASS();
+}
+
+TEST a_count_past_the_hit_cap_still_counts_every_flow(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t src[4] = {192, 168, 1, 10};
+    for (int i = 0; i < 4200; i++) {
+        uint8_t d[4] = {10, 0, (uint8_t)(i / 250), (uint8_t)(i % 250)};
+        fake_ct_add(f.kernel, AF_INET, src, d, d, firc_mark_group_value(4) | FIRC_MARK_HANDLED);
+    }
+    static firc_ct_fields_t n;
+    ASSERT_EQ(FIRC_OK, firc_ct_count_handled_fields(f.ct, &n));
+    ASSERT_EQ_FMT((uint32_t)4200, n.n[4], "%u");
+    down(&f);
+    PASS();
+}
+
+TEST a_flow_whose_mark_cannot_be_read_makes_the_count_unknown(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_ignore_mark_filter(f.kernel);
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {1, 1, 1, 1};
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(3) | FIRC_MARK_HANDLED);
+    fake_ct_last_has_no_mark(f.kernel);
+    static firc_ct_fields_t n;
+    ASSERT(firc_ct_count_handled_fields(f.ct, &n) != FIRC_OK);
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_ct_count_handled_fields(NULL, &n));
+    down(&f);
+    PASS();
+}
+
+TEST a_count_whose_dump_fails_is_unknown(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_fail_next_dump(f.kernel, EPERM);
+    static firc_ct_fields_t n;
+    ASSERT(firc_ct_count_handled_fields(f.ct, &n) != FIRC_OK);
+    down(&f);
+    PASS();
+}
+
+TEST a_refused_filter_makes_every_count_unknown_without_a_whole_table_copy(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_reject_mark_filter(f.kernel, EOPNOTSUPP);
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {1, 1, 1, 1};
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, firc_mark_group_value(3) | FIRC_MARK_HANDLED);
+    char path[64], log[1024];
+    int fd = log_to_file(path, sizeof path);
+    ASSERT(fd >= 0);
+    static firc_ct_fields_t n;
+    firc_err_t first = firc_ct_count_handled_fields(f.ct, &n);
+    firc_err_t second = firc_ct_count_handled_fields(f.ct, &n);
+    size_t logged = log_from_file(fd, path, log, sizeof log);
+    ASSERT_EQ(FIRC_ERR_NOSYS, first);
+    ASSERT_EQ(FIRC_ERR_NOSYS, second);
+    ASSERT_EQ_FMT((size_t)1, fake_ct_dumps(f.kernel), "%zu");
+    ASSERT_EQ_FMTm(log, (size_t)0, logged, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_count_the_kernel_never_answers_logs_nothing(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_never_answer_dumps(f.kernel);
+    char path[64], log[1024];
+    int fd = log_to_file(path, sizeof path);
+    ASSERT(fd >= 0);
+    static firc_ct_fields_t n;
+    firc_err_t err = firc_ct_count_handled_fields(f.ct, &n);
+    size_t logged = log_from_file(fd, path, log, sizeof log);
+    ASSERT(err != FIRC_OK);
+    ASSERT_EQ_FMTm(log, (size_t)0, logged, "%zu");
+    down(&f);
+    PASS();
+}
+
 TEST a_filter_value_is_masked_before_it_is_sent(void) {
     fx_t f;
     ASSERT(up(&f));
@@ -1171,6 +1311,13 @@ int main(int argc, char **argv) {
     RUN_TEST(a_flush_that_runs_out_of_time_still_repairs_what_it_found);
     RUN_TEST(a_flush_by_mark_asks_the_kernel_for_that_mark);
     RUN_TEST(a_filter_value_is_masked_before_it_is_sent);
+    RUN_TEST(handled_flows_are_counted_by_field_in_one_dump_per_family);
+    RUN_TEST(a_count_on_a_kernel_ignoring_the_filter_skips_unhandled_flows);
+    RUN_TEST(a_count_past_the_hit_cap_still_counts_every_flow);
+    RUN_TEST(a_flow_whose_mark_cannot_be_read_makes_the_count_unknown);
+    RUN_TEST(a_count_whose_dump_fails_is_unknown);
+    RUN_TEST(a_refused_filter_makes_every_count_unknown_without_a_whole_table_copy);
+    RUN_TEST(a_count_the_kernel_never_answers_logs_nothing);
     RUN_TEST(the_stale_mark_sweep_asks_for_entries_firc_marked);
     RUN_TEST(a_kernel_that_ignores_the_filter_still_gets_the_right_answer);
     RUN_TEST(host_bits_in_a_prefix_or_chunk_do_not_hide_its_flows);

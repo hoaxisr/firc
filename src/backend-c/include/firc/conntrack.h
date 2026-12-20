@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "firc/err.h"
+#include "firc/mark.h"
 
 typedef struct firc_ct firc_ct_t;
 
@@ -21,6 +22,11 @@ void firc_ct_close(firc_ct_t *ct);
 
 /* Deletes entries with (ct->mark & mask) == value; *deleted (optional) counts confirmed deletes. */
 firc_err_t firc_ct_flush_by_mark(firc_ct_t *ct, uint32_t value, uint32_t mask, size_t *deleted);
+typedef struct {
+    uint32_t n[FIRC_MARK_MAX_GROUPS + 1];
+} firc_ct_fields_t;
+
+firc_err_t firc_ct_count_handled_fields(firc_ct_t *ct, firc_ct_fields_t *out);
 
 /* Deletes entries with the handled bit and a nonzero (ct->mark & field_mask). */
 firc_err_t firc_ct_flush_handled_with_field(firc_ct_t *ct, uint32_t field_mask, size_t *deleted);

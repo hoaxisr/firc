@@ -63,6 +63,16 @@ static void add_family(firc_resolve_route_t *r, const firc_resolver_addr_t *src,
     }
 }
 
+static void warn_dropped(const firc_resolve_route_t *r, const char *kind, const char *url)
+{
+    if (r->fetch) {
+        FIRC_WARN("tunnels: fetch route through %s: %s server %s dropped, no room or no %s client", r->group_name,
+                  kind, url, kind);
+    } else {
+        FIRC_WARN("group \"%s\": %s server %s dropped, no room or no %s client", r->group_name, kind, url, kind);
+    }
+}
+
 static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, const firc_resolve_input_t *in,
                     bool keep_only)
 {
@@ -74,8 +84,7 @@ static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, co
             }
             uint16_t id = in->intern != NULL ? in->intern(in->intern_ud, own->urls[i]) : 0;
             if (id == 0) {
-                FIRC_WARN("group \"%s\": DoH server %s dropped, no room or no DoH client", r->group_name,
-                          own->urls[i]);
+                warn_dropped(r, "DoH", own->urls[i]);
                 r->doh_dropped = true;
                 continue;
             }
@@ -92,8 +101,7 @@ static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, co
             }
             uint16_t id = in->dot_intern != NULL ? in->dot_intern(in->dot_intern_ud, own->urls[i]) : 0;
             if (id == 0) {
-                FIRC_WARN("group \"%s\": DoT server %s dropped, no room or no DoT client", r->group_name,
-                          own->urls[i]);
+                warn_dropped(r, "DoT", own->urls[i]);
                 r->dot_dropped = true;
                 continue;
             }
@@ -105,10 +113,34 @@ static void add_doh(firc_resolve_route_t *r, const firc_resolver_list_t *own, co
     }
 }
 
+static void fetch_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r, bool keep_only)
+{
+    r->fetch = true;
+    r->group_id = in->fetch_id;
+    snprintf(r->group_name, sizeof(r->group_name), "%s", in->fetch_target != NULL ? in->fetch_target : "");
+    snprintf(r->iface, sizeof(r->iface), "%s", in->iface != NULL ? in->iface : "");
+    r->no_fallback = true;
+    r->mark = in->mark;
+    r->v6 = in->v6_route;
+    r->source = FIRC_RESOLVE_SOURCE_FIRMWARE;
+    add_family(r, in->firmware, in->n_firmware, 4);
+    if (in->v6_route) { add_family(r, in->firmware, in->n_firmware, 16); }
+    if (r->n_servers > 0) { return; }
+    r->source = FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT;
+    firc_resolver_list_t own;
+    if (firc_resolver_list_parse(k_desync_doh, &own, NULL, 0) == FIRC_RESOLVER_LIST_OK) {
+        add_doh(r, &own, in, keep_only);
+    }
+}
+
 static void route_fill(const firc_resolve_input_t *in, firc_resolve_route_t *r, bool keep_only)
 {
     memset(r, 0, sizeof(*r));
     const firc_group_t *g = in->group;
+    if (g == NULL) {
+        fetch_fill(in, r, keep_only);
+        return;
+    }
     r->group_id = g->id;
     const char *gn = g->name != NULL ? g->name : "";
     snprintf(r->group_name, sizeof(r->group_name), "%.*s",
@@ -350,6 +382,7 @@ void firc_resolve_router_publish(firc_resolve_router_t *r, firc_resolve_table_t 
     memset(t, 0, sizeof(*t));
     for (size_t i = 0; i < r->table.n; i++) {
         const firc_resolve_route_t *now = &r->table.items[i];
+        if (now->fetch) { continue; }
         char a[1400], b[1400];
         firc_resolve_route_describe(now, a, sizeof(a));
         const firc_resolve_route_t *was = firc_resolve_table_find(&old, now->group_id);

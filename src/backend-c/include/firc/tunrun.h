@@ -10,6 +10,7 @@
 #include "firc/ktcp.h"
 #include "firc/log.h"
 #include "firc/loop.h"
+#include "firc/mark.h"
 #include "firc/opkgtun.h"
 #include "firc/rtnl.h"
 #include "firc/tunnels.h"
@@ -168,6 +169,26 @@ typedef struct firc_tunrun_ktcp {
    change; NULL detaches. */
 void firc_tunrun_set_ktcp(firc_tunrun_t *t, const firc_tunrun_ktcp_t *k);
 
+typedef void (*firc_tunrun_via_fn)(void *ud, const firc_tun_route_t *v, size_t n);
+void firc_tunrun_set_via_listener(firc_tunrun_t *t, firc_tunrun_via_fn fn, void *ud);
+typedef struct firc_tunrun_flows {
+    uint32_t n[FIRC_MARK_MAX_GROUPS + 1];
+    bool saved4, saved6;
+} firc_tunrun_flows_t;
+typedef bool (*firc_tunrun_flows_fn)(void *ud, firc_tunrun_flows_t *out);
+void firc_tunrun_set_via_flows(firc_tunrun_t *t, firc_tunrun_flows_fn fn, void *ud);
+typedef void (*firc_tunrun_local_fn)(void *ud, bool *v4, bool *v6);
+void firc_tunrun_set_local_saved(firc_tunrun_t *t, firc_tunrun_local_fn fn, void *ud);
+
+typedef struct firc_tunrun_forgot firc_tunrun_forgot_t;
+typedef struct firc_tunrun_via_forget {
+    void (*forget)(void *ud, uint32_t mark, firc_tunrun_forgot_t *done);
+    void (*forget_all)(void *ud, const uint32_t *marks, size_t n);
+    void *ud;
+} firc_tunrun_via_forget_t;
+void firc_tunrun_set_via_forget(firc_tunrun_t *t, const firc_tunrun_via_forget_t *f);
+void firc_tunrun_forgot(firc_tunrun_forgot_t *done);
+
 typedef void (*firc_tunrun_fetch_routes_fn)(bool present, void *ud);
 void firc_tunrun_set_fetch_routes(firc_tunrun_t *t, firc_tunrun_fetch_routes_fn fn, void *ud);
 
@@ -205,6 +226,7 @@ void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name
 void firc_tunrun_set_realloc_for_test(void *(*fn)(void *p, size_t n));
 
 void firc_tunrun_set_list_max_for_test(firc_tunrun_t *t, size_t bytes); /* test seam: tunvless's stdin limit */
+void firc_tunrun_set_via_hold_cap_for_test(firc_tunrun_t *t, int ms);
 /* Test seam: one pass of the main-default guard now, on the clock firc_tunrun_set_watch_for_test sets. */
 void firc_tunrun_guard_for_test(firc_tunrun_t *t);
 /* Test seam: the clock and the period of the check for a tunnel with no working node; returns its timer, 0 none. */

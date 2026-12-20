@@ -13,6 +13,7 @@ import {
   type ListRule,
   type SyncState,
 } from "../../types";
+import { dnsReason } from "../../utils/dns-reason";
 import { toast } from "../../utils/events";
 import { API_BASE, fetcher } from "../../utils/fetcher";
 import { readEvents } from "../../utils/sse";
@@ -1004,13 +1005,7 @@ export class ListsController {
   }
 }
 
-const DNS_FAILED = "the group's DNS did not resolve ";
-
 export function listErrorText(error: string): string {
   if (error === "the group's interface is not up") return t("the group's interface is not up");
-  if (error.startsWith(DNS_FAILED)) {
-    const host = error.slice(DNS_FAILED.length);
-    return t("the group's DNS did not resolve {host}").replace("{host}", () => host);
-  }
-  return error;
+  return dnsReason(error, t) ?? error;
 }

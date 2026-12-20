@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +83,14 @@ static void h_redir(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     firc_http_res_write(res, 302, "text/plain", (const uint8_t *)"moved", 5);
 }
 
+static void h_redir_host(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)req;
+    (void)ud;
+    firc_http_res_set_header(res, "Location", "http://hop.test:18140/sub?token=s3cr3t");
+    firc_http_res_write(res, 302, "text/plain", (const uint8_t *)"moved", 5);
+}
+
 typedef struct {
     firc_loop_t *loop;
     firc_httpd_t *srv;
@@ -105,6 +114,7 @@ static bool server_start(void)
     firc_httpd_route(s->srv, "GET", "/sub", h_sub, NULL);
     firc_httpd_route(s->srv, "GET", "/slow", h_sub, &g_delay_ms);
     firc_httpd_route(s->srv, "GET", "/redir", h_redir, NULL);
+    firc_httpd_route(s->srv, "GET", "/redir_host", h_redir_host, NULL);
     if (firc_httpd_listen_tcp(s->srv, "127.0.0.1", PORT) != FIRC_OK) {
         return false;
     }
@@ -2154,6 +2164,299 @@ TEST a_route_lost_mid_fetch_names_the_route(void)
     PASS();
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+#define HOST_URL "http://sub.test:18140/sub?token=s3cr3t"
+#define LOCAL_URL "http://localhost:18140/sub?token=s3cr3t"
+
+typedef struct {
+    pthread_mutex_t mu;
+    int calls;
+    char hosts[4][64];
+    char target[22];
+    uint32_t mark;
+    bool had_cancel;
+    bool saw_raised;
+    int hold_ms;
+    bool wait_cancel;
+    bool wait_gate;
+    _Atomic int gate;
+    _Atomic int entered;
+} rslv_t;
+
+static rslv_t g_rslv = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static void rslv_reset(void)
+{
+    pthread_mutex_lock(&g_rslv.mu);
+    g_rslv.calls = 0;
+    memset(g_rslv.hosts, 0, sizeof g_rslv.hosts);
+    g_rslv.target[0] = 0;
+    g_rslv.mark = 0;
+    g_rslv.had_cancel = false;
+    g_rslv.saw_raised = false;
+    g_rslv.hold_ms = 0;
+    g_rslv.wait_cancel = false;
+    g_rslv.wait_gate = false;
+    pthread_mutex_unlock(&g_rslv.mu);
+    atomic_store(&g_rslv.gate, 0);
+    atomic_store(&g_rslv.entered, 0);
+}
+
+static bool fake_resolve(void *ud, const char *target, uint32_t mark, firc_cancel_t *cancel, const char *host,
+                         char *addrs, size_t cap)
+{
+    rslv_t *r = ud;
+    pthread_mutex_lock(&r->mu);
+    if (r->calls < 4) {
+        snprintf(r->hosts[r->calls], sizeof r->hosts[0], "%s", host);
+    }
+    r->calls++;
+    snprintf(r->target, sizeof r->target, "%s", target);
+    r->mark = mark;
+    r->had_cancel = cancel != NULL;
+    int hold = r->hold_ms;
+    bool wait_cancel = r->wait_cancel;
+    bool wait_gate = r->wait_gate;
+    pthread_mutex_unlock(&r->mu);
+    atomic_store(&r->entered, 1);
+    for (int waited = 0;
+         ((wait_cancel || (wait_gate && !atomic_load(&r->gate))) && waited < 5000) || waited < hold; waited += 10) {
+        if (wait_cancel && firc_cancel_raised(cancel)) {
+            pthread_mutex_lock(&r->mu);
+            r->saw_raised = true;
+            pthread_mutex_unlock(&r->mu);
+            return false;
+        }
+        struct timespec ts = {0, 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (strcmp(host, "sub.test") != 0 && strcmp(host, "hop.test") != 0) {
+        return false;
+    }
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+static int rslv_calls(void)
+{
+    pthread_mutex_lock(&g_rslv.mu);
+    int n = g_rslv.calls;
+    pthread_mutex_unlock(&g_rslv.mu);
+    return n;
+}
+
+static bool via_failed(fx_t *f, size_t want_calls, const char *url, const char *why, bool resolver)
+{
+    if (!server_start() || !fx_up(f)) {
+        return false;
+    }
+    rslv_reset();
+    char doc[512];
+    snprintf(doc, sizeof doc, TUN_VIA("t0", "0", "%s", "6h", "iface:eth9"), url);
+    if (!load(f, doc)) {
+        return false;
+    }
+    routes(f, "iface:eth9", 0x50000, true, "");
+    if (resolver) {
+        firc_tunsubs_set_resolver(f->subs, fake_resolve, &g_rslv);
+    }
+    const uint32_t marks[] = {0};
+    want(f, marks);
+    uint32_t mark = 0;
+    bool failed = run_until(f, t0_failed, &mark, 3000);
+    firc_tun_sub_state_t st;
+    bool have = state_of(f, 0, 0, &st);
+    int calls = rslv_calls();
+    int served = hits();
+    fx_down(f);
+    server_stop();
+    if (!failed || !have || (size_t)calls != want_calls || served != 0) {
+        fprintf(stderr, "failed %d have %d calls %d served %d\n", failed, have, calls, served);
+        return false;
+    }
+    if (strcmp(st.error, why) != 0) {
+        fprintf(stderr, "error: %s\n", st.error);
+        return false;
+    }
+    return true;
+}
+
+TEST a_via_source_resolves_its_host_through_the_route(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    ASSERT(load(&f, TUN_VIA("t0", "0", HOST_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool changed = run_until(&f, changed_once, NULL, 3000);
+    uint32_t seen[8];
+    int n_seen = marks_seen(seen, 8);
+    const firc_tun_body_t *b = body_of(&f, 0, 0);
+    bool body = b != NULL && b->len == strlen(BODY_AB) && memcmp(b->body, BODY_AB, b->len) == 0;
+    int served = hits();
+    fx_down(&f);
+    server_stop();
+    ASSERT(changed);
+    ASSERT(body);
+    ASSERT_EQ(1, served);
+    ASSERT_EQ(1, g_rslv.calls);
+    ASSERT_STR_EQ("sub.test", g_rslv.hosts[0]);
+    ASSERT_STR_EQ("iface:eth9", g_rslv.target);
+    ASSERT_EQ_FMT(0x40050000u, g_rslv.mark, "%x");
+    ASSERT(g_rslv.had_cancel);
+    ASSERT_EQ(1, n_seen);
+    ASSERT_EQ_FMT(0x40050000u, seen[0], "%x");
+    PASS();
+}
+
+TEST a_via_host_the_route_cannot_resolve_is_never_fetched_and_says_so(void)
+{
+    static fx_t f;
+    ASSERT(via_failed(&f, 1, LOCAL_URL, "the route's DNS did not resolve localhost", true));
+    PASS();
+}
+
+TEST a_via_source_without_a_resolver_never_falls_back_to_the_system(void)
+{
+    static fx_t f;
+    ASSERT(via_failed(&f, 0, LOCAL_URL, "the route's DNS did not resolve localhost", false));
+    PASS();
+}
+
+TEST a_via_redirect_hop_is_resolved_through_the_route(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    ASSERT(load(&f, TUN_VIA("t0", "0", "http://sub.test:18140/redir_host?token=s3cr3t", "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool changed = run_until(&f, changed_once, NULL, 3000);
+    fx_down(&f);
+    server_stop();
+    ASSERT(changed);
+    ASSERT_EQ(2, g_rslv.calls);
+    ASSERT_STR_EQ("sub.test", g_rslv.hosts[0]);
+    ASSERT_STR_EQ("hop.test", g_rslv.hosts[1]);
+    PASS();
+}
+
+TEST a_via_address_literal_asks_no_resolver(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool changed = run_until(&f, changed_once, NULL, 3000);
+    fx_down(&f);
+    server_stop();
+    ASSERT(changed);
+    ASSERT_EQ(0, g_rslv.calls);
+    PASS();
+}
+
+TEST a_plain_source_never_asks_the_route_resolver(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    ASSERT(load(&f, TUN("t0", "0", LOCAL_URL, "6h")));
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool changed = run_until(&f, changed_once, NULL, 3000);
+    int served = hits();
+    fx_down(&f);
+    server_stop();
+    ASSERT(changed);
+    ASSERT_EQ(1, served);
+    ASSERT_EQ(0, g_rslv.calls);
+    PASS();
+}
+
+static bool resolve_entered(fx_t *f, void *arg)
+{
+    (void)f;
+    (void)arg;
+    return atomic_load(&g_rslv.entered) != 0;
+}
+
+TEST freeing_the_subs_ends_a_resolve_wait(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    g_rslv.wait_cancel = true;
+    ASSERT(load(&f, TUN_VIA("t0", "0", HOST_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool entered = run_until(&f, resolve_entered, NULL, 3000);
+    int64_t t0 = now_ms();
+    firc_tunsubs_free(f.subs);
+    f.subs = NULL;
+    int64_t took = now_ms() - t0;
+    int served = hits();
+    fx_down(&f);
+    server_stop();
+    ASSERT(entered);
+    ASSERT(g_rslv.saw_raised);
+    ASSERT_LT(took, 1000);
+    ASSERT_EQ(0, served);
+    PASS();
+}
+
+TEST a_route_lost_during_the_resolve_names_the_route(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    rslv_reset();
+    g_rslv.wait_gate = true;
+    ASSERT(load(&f, TUN_VIA("t0", "0", LOCAL_URL, "6h", "iface:eth9")));
+    routes(&f, "iface:eth9", 0x50000, true, "");
+    firc_tunsubs_set_resolver(f.subs, fake_resolve, &g_rslv);
+    const uint32_t marks[] = {0};
+    want(&f, marks);
+    bool entered = run_until(&f, resolve_entered, NULL, 3000);
+    routes(&f, "iface:eth9", 0x50000, false, "interface eth9 is down");
+    atomic_store(&g_rslv.gate, 1);
+    uint32_t mark = 0;
+    bool failed = run_until(&f, t0_failed, &mark, 3000);
+    firc_tun_sub_state_t st;
+    bool have = state_of(&f, 0, 0, &st);
+    int served = hits();
+    fx_down(&f);
+    server_stop();
+    ASSERT(entered);
+    ASSERT(failed);
+    ASSERT(have);
+    ASSERT_STR_EQ("interface eth9 is down", st.error);
+    ASSERT_EQ(0, served);
+    PASS();
+}
+
 static int g_done_calls;
 static int g_done_busy;
 
@@ -2844,6 +3147,14 @@ SUITE(tunsubs)
     RUN_TEST(a_route_up_requeues_only_the_pairs_it_held_back);
     RUN_TEST(a_route_up_while_its_refusal_is_on_the_way_fetches_again);
     RUN_TEST(a_route_lost_mid_fetch_names_the_route);
+    RUN_TEST(a_via_source_resolves_its_host_through_the_route);
+    RUN_TEST(a_via_host_the_route_cannot_resolve_is_never_fetched_and_says_so);
+    RUN_TEST(a_via_source_without_a_resolver_never_falls_back_to_the_system);
+    RUN_TEST(a_via_redirect_hop_is_resolved_through_the_route);
+    RUN_TEST(a_via_address_literal_asks_no_resolver);
+    RUN_TEST(a_plain_source_never_asks_the_route_resolver);
+    RUN_TEST(freeing_the_subs_ends_a_resolve_wait);
+    RUN_TEST(a_route_lost_during_the_resolve_names_the_route);
     RUN_TEST(route_busy_is_true_only_while_the_job_runs);
     RUN_TEST(the_sweep_keeps_a_via_pairs_cache);
     RUN_TEST(a_draft_with_another_route_shows_the_saved_body);

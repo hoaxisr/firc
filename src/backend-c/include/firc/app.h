@@ -155,6 +155,15 @@ void firc_app_set_fetch_mark_for_test(firc_app_t *app, firc_app_fetch_mark_fn fn
 #define FIRC_APP_RESOLVE_BUDGET_MS 5000
 bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, char *addrs,
                                 size_t cap);
+typedef struct firc_app_via_route {
+    char target[22];
+    uint32_t mark;
+    bool up;
+    bool v6;
+} firc_app_via_route_t;
+void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, size_t n);
+bool firc_app_resolve_via_route(firc_app_t *app, const char *target, uint32_t mark, firc_cancel_t *cancel,
+                                const char *host, char *addrs, size_t cap);
 typedef bool (*firc_app_host_resolve_fn)(void *ud, firc_id_t id, const char *host, char *addrs, size_t cap);
 void firc_app_set_host_resolve_for_test(firc_app_t *app, firc_app_host_resolve_fn fn, void *ud);
 void firc_app_set_resolve_budget_for_test(firc_app_t *app, unsigned ms);
@@ -389,6 +398,7 @@ typedef struct {
 void firc_app_set_ktcp_sink(firc_app_t *app, const firc_app_ktcp_sink_t *sink);
 
 void firc_app_set_local_wanted(firc_app_t *app, bool wanted);
+void firc_app_local_saved(const firc_app_t *app, bool *v4, bool *v6);
 
 /* the tunvless of dev acked one close command: the oldest flush waiting on that device's acks counts it. Loop thread. */
 void firc_app_ktcp_closed(firc_app_t *app, uint8_t dev);

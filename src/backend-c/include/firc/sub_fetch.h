@@ -59,6 +59,7 @@ typedef struct firc_sub_fetch_opts {
     firc_sub_fetch_resolve_fn resolve_host;
     firc_sub_fetch_connect_fn connect_ok;
     void *resolve_ud;
+    const char *dns;
     const char *interface;
     firc_sub_fetch_info_t *info;
 } firc_sub_fetch_opts_t;
@@ -84,6 +85,7 @@ typedef struct firc_sub_fetch_route {
     firc_sub_fetch_resolve_fn resolve_host;
     firc_sub_fetch_connect_fn connect_ok;
     void *resolve_ud;
+    const char *dns;
 } firc_sub_fetch_route_t;
 
 /* firc_sub_fetch_list_ex with its own body cap and a buffer for libcurl's words on an IO failure. */
@@ -108,9 +110,9 @@ firc_err_t firc_sub_fetch_list_mark_ex(const char *url, uint32_t mark, const cha
                                        char **out_body, size_t *out_len, int *out_http_status,
                                        firc_sub_fetch_progress_fn progress, void *ud);
 
-firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, uint32_t mark, const char *const *headers,
-                                        char **out_body, size_t *out_len, int *out_http_status,
-                                        firc_sub_fetch_progress_fn progress, void *ud,
+firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, const firc_sub_fetch_route_t *route,
+                                        const char *const *headers, char **out_body, size_t *out_len,
+                                        int *out_http_status, firc_sub_fetch_progress_fn progress, void *ud,
                                         firc_sub_fetch_header_fn on_header, void *header_ud, char *errbuf,
                                         size_t errbuf_cap);
 

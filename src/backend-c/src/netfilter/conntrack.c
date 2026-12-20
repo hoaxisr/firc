@@ -474,7 +474,7 @@ static void drain_dump(firc_ct_t *ct, uint32_t seq) {
 
 static firc_err_t ct_execute(firc_ct_t *ct, struct nlmsghdr *nlh, int *out_code,
                              void (*msg_cb)(const struct nlmsghdr *, void *), void *ud,
-                             int64_t deadline) {
+                             int64_t deadline, bool quiet) {
     *out_code = 0;
     /* Nothing is sent once the budget is spent: the dump would be left running. */
     if (left_ms(ct, deadline) == 0) { return FIRC_ERR_AGAIN; }
@@ -487,9 +487,11 @@ static firc_err_t ct_execute(firc_ct_t *ct, struct nlmsghdr *nlh, int *out_code,
         int waited = left_ms(ct, deadline);
         int pr = poll(&pfd, 1, waited);
         if (pr == 0) {
-            FIRC_WARN("conntrack did not answer within %d ms of the %d ms this flush had; what "
-                      "was not read is not flushed",
-                      waited, FIRC_CT_FLUSH_BUDGET_MS);
+            if (!quiet) {
+                FIRC_WARN("conntrack did not answer within %d ms of the %d ms this flush had; what "
+                          "was not read is not flushed",
+                          waited, FIRC_CT_FLUSH_BUDGET_MS);
+            }
             if (dump) { drain_dump(ct, seq); }
             return FIRC_ERR_AGAIN;
         }
@@ -501,8 +503,9 @@ static firc_err_t ct_execute(firc_ct_t *ct, struct nlmsghdr *nlh, int *out_code,
         if (ret < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) { continue; }
             if (errno == ENOBUFS) {
-                /* The dump is still running and must be read off before the next. */
-                FIRC_WARN("the conntrack table overran this socket; some flows were not looked at");
+                if (!quiet) {
+                    FIRC_WARN("the conntrack table overran this socket; some flows were not looked at");
+                }
                 if (dump) { drain_dump(ct, seq); }
                 return FIRC_ERR_AGAIN;
             }
@@ -564,7 +567,7 @@ static firc_err_t dump_family(firc_ct_t *ct, int family, scan_t *s, int64_t dead
         }
 
         int code = 0;
-        firc_err_t err = ct_execute(ct, nlh, &code, scan_cb, s, deadline);
+        firc_err_t err = ct_execute(ct, nlh, &code, scan_cb, s, deadline, false);
         if (err != FIRC_OK) { return err; }
         if (code == 0) {
             /* Armed only after the unfiltered read worked. */
@@ -611,7 +614,7 @@ static firc_err_t delete_hit(firc_ct_t *ct, const ct_hit_t *hit, bool *deleted,
     if (hit->have_id) { mnl_attr_put_u32(nlh, CTA_ID, htonl(hit->id)); }
 
     int code = 0;
-    firc_err_t err = ct_execute(ct, nlh, &code, NULL, NULL, deadline);
+    firc_err_t err = ct_execute(ct, nlh, &code, NULL, NULL, deadline, false);
     if (err != FIRC_OK) { return err; }
     if (code == 0) {
         *deleted = true;
@@ -681,6 +684,67 @@ firc_err_t firc_ct_flush_by_mark(firc_ct_t *ct, uint32_t value, uint32_t mask, s
     s.filter_value = value & mask;
     s.filter_mask = mask;
     return flush(ct, &s, deleted);
+}
+
+typedef struct {
+    firc_ct_fields_t *out;
+    bool unknown;
+} count_t;
+
+static void count_cb(const struct nlmsghdr *h, void *ud) {
+    count_t *c = ud;
+    if (NFNL_SUBSYS_ID(h->nlmsg_type) != NFNL_SUBSYS_CTNETLINK) { return; }
+    if ((h->nlmsg_type & 0xff) != IPCTNL_MSG_CT_NEW) { return; }
+    firc_nlattr_iter_t it;
+    const struct nlattr *a;
+    if (mnl_nlmsg_get_payload_len(h) < sizeof(struct nfgenmsg) ||
+        !firc_nlattr_iter_init_nlmsg(&it, h, sizeof(struct nfgenmsg))) {
+        c->unknown = true;
+        return;
+    }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        if (mnl_attr_get_type(a) == CTA_MARK && mnl_attr_get_payload_len(a) == 4) {
+            uint32_t mark = ntohl(mnl_attr_get_u32(a));
+            uint32_t field = (mark & FIRC_MARK_GROUP_MASK) >> FIRC_MARK_GROUP_SHIFT;
+            if ((mark & FIRC_MARK_HANDLED) != 0 && field != 0) { c->out->n[field]++; }
+            return;
+        }
+    }
+    c->unknown = true;
+}
+
+static firc_err_t count_family(firc_ct_t *ct, int family, count_t *c, int64_t deadline) {
+    uint8_t buf[FIRC_CT_REQBUF];
+    memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nlh = mnl_nlmsg_put_header(buf);
+    nlh->nlmsg_type = (uint16_t)((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET);
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    nlh->nlmsg_seq = ++ct->seq;
+    struct nfgenmsg *nfg = mnl_nlmsg_put_extra_header(nlh, sizeof(*nfg));
+    nfg->nfgen_family = (uint8_t)family;
+    nfg->version = NFNETLINK_V0;
+    mnl_attr_put_u32(nlh, CTA_MARK, htonl(FIRC_MARK_HANDLED));
+    mnl_attr_put_u32(nlh, CTA_MARK_MASK, htonl(FIRC_MARK_HANDLED));
+    int code = 0;
+    firc_err_t err = ct_execute(ct, nlh, &code, count_cb, c, deadline, true);
+    if (err != FIRC_OK) { return err; }
+    if (code == EOPNOTSUPP) {
+        ct->filter_refused = true;
+        return FIRC_ERR_NOSYS;
+    }
+    return code == 0 ? FIRC_OK : firc_err_from_errno(code);
+}
+
+firc_err_t firc_ct_count_handled_fields(firc_ct_t *ct, firc_ct_fields_t *out) {
+    if (ct == NULL || out == NULL) { return FIRC_ERR_INVAL; }
+    memset(out, 0, sizeof(*out));
+    if (ct->filter_refused) { return FIRC_ERR_NOSYS; }
+    const int64_t deadline = now_ms(ct) + FIRC_CT_FLUSH_BUDGET_MS;
+    count_t c = {.out = out};
+    firc_err_t err = count_family(ct, AF_INET, &c, deadline);
+    if (err == FIRC_OK) { err = count_family(ct, AF_INET6, &c, deadline); }
+    if (err == FIRC_OK && c.unknown) { err = FIRC_ERR_AGAIN; }
+    return err;
 }
 
 firc_err_t firc_ct_flush_handled_with_field(firc_ct_t *ct, uint32_t field_mask, size_t *deleted) {

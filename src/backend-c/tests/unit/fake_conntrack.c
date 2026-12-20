@@ -24,6 +24,7 @@ typedef struct {
     uint8_t orig_src[16], orig_dst[16], reply_src[16];
     uint32_t mark;
     bool icmp;
+    bool no_mark;
     bool gone;
     uint32_t id;
 } fake_entry_t;
@@ -98,7 +99,7 @@ static void put_entry(struct nlmsghdr *nlh, const fake_entry_t *e) {
     mnl_attr_nest_end(nlh, rp);
     mnl_attr_nest_end(nlh, rep);
 
-    mnl_attr_put_u32(nlh, CTA_MARK, htonl(e->mark));
+    if (!e->no_mark) { mnl_attr_put_u32(nlh, CTA_MARK, htonl(e->mark)); }
     mnl_attr_put_u32(nlh, CTA_ID, htonl(e->id));
 }
 
@@ -386,6 +387,12 @@ void fake_ct_add(fake_ct_t *f, int family, const uint8_t *orig_src, const uint8_
     memcpy(e->reply_src, reply_src, alen);
     e->mark = mark;
     e->id = ++f->next_id;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_has_no_mark(fake_ct_t *f) {
+    pthread_mutex_lock(&f->mu);
+    if (f->n > 0) { f->v[f->n - 1].no_mark = true; }
     pthread_mutex_unlock(&f->mu);
 }
 

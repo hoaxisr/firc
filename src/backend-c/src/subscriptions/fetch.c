@@ -323,6 +323,8 @@ static curl_socket_t guard_open(void *ud, curlsocktype purpose, struct curl_sock
     return socket(a->family, a->socktype, a->protocol);
 }
 
+static const char *dns_of(const firc_sub_fetch_opts_t *o) { return o->dns != NULL ? o->dns : "the group's DNS"; }
+
 static firc_err_t hop_pin(const firc_sub_fetch_opts_t *o, const char *url, struct curl_slist **pins, hop_guard_t *g) {
     CURLU *cu = curl_url();
     if (cu == NULL) { return FIRC_ERR_NOMEM; }
@@ -339,7 +341,7 @@ static firc_err_t hop_pin(const firc_sub_fetch_opts_t *o, const char *url, struc
             char addrs[512] = "";
             if (!o->resolve_host(o->resolve_ud, host, addrs, sizeof(addrs)) || addrs[0] == '\0') {
                 char msg[320];
-                snprintf(msg, sizeof(msg), "the group's DNS did not resolve %s", host);
+                snprintf(msg, sizeof(msg), "%s did not resolve %s", dns_of(o), host);
                 set_err(o, msg);
                 err = FIRC_ERR_UPSTREAM;
             } else {
@@ -505,7 +507,9 @@ firc_err_t firc_sub_fetch_to(const char *url, const firc_sub_fetch_opts_t *o, fi
             if (guard.cut) {
                 result = FIRC_ERR_CANCELED;
             } else if (guard.refused) {
-                set_err(o, "the connection left the addresses the group's DNS gave");
+                char msg[96];
+                snprintf(msg, sizeof(msg), "the connection left the addresses %s gave", dns_of(o));
+                set_err(o, msg);
                 result = FIRC_ERR_IO;
             } else if (sock.mark_refused) {
                 result = FIRC_ERR_SYS;
@@ -605,6 +609,7 @@ static firc_err_t fetch(const char *url, const firc_sub_fetch_route_t *route, co
                                .resolve_host = route->resolve_host,
                                .connect_ok = route->connect_ok,
                                .resolve_ud = route->resolve_ud,
+                               .dns = route->dns,
                                .headers = headers,
                                .on_header = on_header,
                                .header_ud = header_ud,
@@ -678,18 +683,18 @@ void firc_sub_fetch_reason(firc_err_t err, long http_status, const char *errbuf,
 firc_err_t firc_sub_fetch_list_mark_ex(const char *url, uint32_t mark, const char *const *headers,
                                        char **out_body, size_t *out_len, int *out_http_status,
                                        firc_sub_fetch_progress_fn progress, void *ud) {
-    return firc_sub_fetch_list_mark_hdr(url, mark, headers, out_body, out_len, out_http_status, progress, ud, NULL,
+    firc_sub_fetch_route_t route = {.mark = mark};
+    return firc_sub_fetch_list_mark_hdr(url, &route, headers, out_body, out_len, out_http_status, progress, ud, NULL,
                                         NULL, NULL, 0);
 }
 
-firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, uint32_t mark, const char *const *headers,
-                                        char **out_body, size_t *out_len, int *out_http_status,
-                                        firc_sub_fetch_progress_fn progress, void *ud,
+firc_err_t firc_sub_fetch_list_mark_hdr(const char *url, const firc_sub_fetch_route_t *route,
+                                        const char *const *headers, char **out_body, size_t *out_len,
+                                        int *out_http_status, firc_sub_fetch_progress_fn progress, void *ud,
                                         firc_sub_fetch_header_fn on_header, void *header_ud, char *errbuf,
                                         size_t errbuf_cap) {
     long status = 0;
-    firc_sub_fetch_route_t route = {.mark = mark};
-    firc_err_t err = fetch(url, &route, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
+    firc_err_t err = fetch(url, route, headers, FIRC_SUB_FETCH_MAX_BODY_BYTES, out_body, out_len, progress, ud, &status,
                            errbuf, errbuf_cap, on_header, header_ud);
     if (out_http_status != NULL) { *out_http_status = (int)status; }
     return err;

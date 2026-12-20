@@ -110,6 +110,7 @@ struct daemon {
     firc_fakeip_t *pool;
     firc_nl_watcher_t *watcher;
     firc_ct_t *ct;
+    firc_ct_t *via_ct;
     firc_setnl_t *sets;
     firc_stable_fields_t fields;
     /* Debounced interface refresh; more than 8 distinct names falls back to refreshing every group. */
@@ -218,6 +219,75 @@ static void ktcp_tunnels(const uint16_t ports[FIRC_KTCP_DEVICES],
 static void fetch_routes(bool present, void *ud)
 {
     firc_app_set_local_wanted(ud, present);
+}
+
+static void via_routes(void *ud, const firc_tun_route_t *v, size_t n)
+{
+    firc_app_via_route_t *out = n > 0 ? calloc(n, sizeof *out) : NULL;
+    if (n > 0 && out == NULL) {
+        FIRC_WARN("tunnels: the fetch routes' DNS is not updated: out of memory");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        snprintf(out[i].target, sizeof out[i].target, "%s", v[i].target);
+        out[i].mark = v[i].mark;
+        out[i].up = v[i].up;
+        out[i].v6 = v[i].v6;
+    }
+    firc_app_set_via_routes(ud, out, n);
+    free(out);
+}
+
+static bool via_resolve(void *ud, const char *target, uint32_t mark, firc_cancel_t *cancel, const char *host,
+                        char *addrs, size_t cap)
+{
+    return firc_app_resolve_via_route(ud, target, mark, cancel, host, addrs, cap);
+}
+
+static void via_forgot(void *ud)
+{
+    firc_tunrun_forgot(ud);
+}
+
+static void via_forget(void *ud, uint32_t mark, firc_tunrun_forgot_t *done)
+{
+    struct daemon *d = ud;
+    firc_doh_forget_mark_then(d->doh, mark | FIRC_MARK_HANDLED, via_forgot, done);
+}
+
+static bool via_flows(void *ud, firc_tunrun_flows_t *out)
+{
+    struct daemon *d = ud;
+    firc_ct_fields_t n;
+    firc_app_local_saved(d->app, &out->saved4, &out->saved6);
+    if (firc_ct_count_handled_fields(d->via_ct, &n) != FIRC_OK) {
+        return false;
+    }
+    _Static_assert(sizeof(out->n) == sizeof(n.n), "one count per mark field");
+    memcpy(out->n, n.n, sizeof(out->n));
+    return true;
+}
+
+static void via_local(void *ud, bool *v4, bool *v6)
+{
+    firc_app_local_saved(ud, v4, v6);
+}
+
+static void via_forget_all(void *ud, const uint32_t *marks, size_t n)
+{
+    struct daemon *d = ud;
+    uint32_t *marked = calloc(n, sizeof *marked);
+    if (marked == NULL) {
+        FIRC_WARN("tunnels: out of memory, the fetch routes go before their DoH connections close");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        marked[i] = marks[i] | FIRC_MARK_HANDLED;
+    }
+    if (!firc_doh_forget_marks_wait(d->doh, marked, n, 2000)) {
+        FIRC_WARN("tunnels: the DoH connections of the fetch routes did not close in time");
+    }
+    free(marked);
 }
 
 static const firc_ktcp_image_t *ktcp_image(void *ud)
@@ -365,7 +435,11 @@ static void daemon_teardown(struct daemon *d)
     if (d->tunrun != NULL) {
         firc_tunrun_set_ktcp(d->tunrun, NULL);
         firc_tunrun_set_fetch_routes(d->tunrun, NULL, NULL);
+        firc_tunrun_set_via_listener(d->tunrun, NULL, NULL);
+        firc_tunrun_set_local_saved(d->tunrun, NULL, NULL);
     }
+    if (d->tunsubs != NULL) { firc_tunsubs_set_resolver(d->tunsubs, NULL, NULL); }
+    firc_app_set_via_routes(d->app, NULL, 0);
     firc_app_set_ifaces(d->app, NULL);
     firc_ifcheck_free(d->ifcheck);
     d->ifcheck = NULL;
@@ -389,6 +463,8 @@ static void daemon_teardown(struct daemon *d)
     firc_tunrun_stop(d->tunrun, 5000);
     firc_tunrun_free(d->tunrun);
     d->tunrun = NULL;
+    firc_ct_close(d->via_ct);
+    d->via_ct = NULL;
     if (d->cf_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->cf_timer);
         d->cf_timer = 0;
@@ -1812,6 +1888,17 @@ int main(int argc, char **argv)
         const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready};
         firc_tunrun_set_ktcp(d.tunrun, &hooks);
         firc_tunrun_set_fetch_routes(d.tunrun, fetch_routes, d.app);
+        const firc_tunrun_via_forget_t forget = {via_forget, via_forget_all, &d};
+        firc_tunrun_set_via_forget(d.tunrun, &forget);
+        firc_tunrun_set_local_saved(d.tunrun, via_local, d.app);
+        firc_tunrun_set_via_listener(d.tunrun, via_routes, d.app);
+        d.via_ct = firc_ct_open();
+        if (d.via_ct != NULL) {
+            firc_tunrun_set_via_flows(d.tunrun, via_flows, &d);
+        } else {
+            FIRC_WARN("tunnels: conntrack is not available, a retired fetch route is held 10 minutes");
+        }
+        if (d.tunsubs != NULL) { firc_tunsubs_set_resolver(d.tunsubs, via_resolve, d.app); }
         firc_tunrun_set_ktcp_usable(d.tunrun, d.ipt4 != NULL && firc_ipt_has(d.ipt4, "REDIRECT") &&
                                                       firc_ipt_has(d.ipt4, "addrtype"));
         const firc_app_ktcp_sink_t sink = {ktcp_pushed, ktcp_close, d.tunrun};

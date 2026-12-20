@@ -328,6 +328,7 @@ static harness_t *harness_start(void) {
     add_redirect(h, "/to_target", 302, "/target");
     add_redirect_to(h, "/to_other_host", "http://other.firc.invalid:18100/list");
     add_redirect_to(h, "/to_dotted_host", "http://other.firc.invalid.:18100/list");
+    add_redirect_to(h, "/to_other_host_hdr", "http://other.firc.invalid:18100/hdr2");
     add_redirect(h, "/redirect_accept", 302, "/accept");
 
     add_redirect(h, "/redirect301", 301, "/list");
@@ -643,7 +644,6 @@ TEST every_fetch_names_firc_and_its_version(void) {
     PASS();
 }
 
-/* Catches: the caller's User-Agent or X-HWID line not sent, curl's agent sent instead of the caller's, "User-Agent:" not removing it, or a rule list sent anything but the agent. */
 TEST a_proxy_in_the_environment_is_never_used(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -653,8 +653,9 @@ TEST a_proxy_in_the_environment_is_never_used(void) {
     char *body = NULL;
     size_t len = 0;
     char why[256] = "";
-    firc_err_t err = firc_sub_fetch_list_mark_hdr(url_for("/list"), 0, NULL, &body, &len, NULL, NULL, NULL, NULL, NULL,
-                                                  why, sizeof why);
+    firc_sub_fetch_route_t route = {0};
+    firc_err_t err = firc_sub_fetch_list_mark_hdr(url_for("/list"), &route, NULL, &body, &len, NULL, NULL, NULL, NULL,
+                                                  NULL, why, sizeof why);
     unsetenv("http_proxy");
     unsetenv("HTTPS_PROXY");
     unsetenv("ALL_PROXY");
@@ -1131,6 +1132,91 @@ TEST a_dotted_host_never_reaches_an_address_the_resolver_did_not_give(void) {
     PASS();
 }
 
+static const char *pins_past_the_guard(char *buf, size_t cap) {
+    size_t at = 0;
+    for (int i = 0; i < 32; i++) { at += (size_t)snprintf(buf + at, cap - at, "127.0.0.3,"); }
+    snprintf(buf + at, cap - at, "127.0.0.1");
+    return buf;
+}
+
+static firc_err_t fetch_past_the_guard(const char *dns, char *err_text, size_t cap) {
+    char answer[400];
+    host_log_t l = {.answer = pins_past_the_guard(answer, sizeof answer)};
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l, .dns = dns, .errbuf = err_text,
+                               .errbuf_cap = cap};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/counted", TEST_PORT);
+    return firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+}
+
+TEST a_pin_left_by_a_labelled_resolve_names_the_routes_dns(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    g_hits_counted = 0;
+    char route_text[128] = "", group_text[128] = "";
+    firc_err_t route = fetch_past_the_guard("the route's DNS", route_text, sizeof route_text);
+    firc_err_t group = fetch_past_the_guard(NULL, group_text, sizeof group_text);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_IO, route);
+    ASSERT_EQ(FIRC_ERR_IO, group);
+    ASSERT_EQ(0, g_hits_counted);
+    ASSERT_STR_EQ("the connection left the addresses the route's DNS gave", route_text);
+    ASSERT_STR_EQ("the connection left the addresses the group's DNS gave", group_text);
+    PASS();
+}
+
+TEST a_resolver_labelled_the_route_says_the_routes_dns_did_not_resolve(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    g_hits_counted = 0;
+    host_log_t l = {.refuse = "first.firc.invalid"};
+    char err_text[128] = "";
+    firc_sub_fetch_opts_t o = {.resolve_host = log_host, .resolve_ud = &l, .dns = "the route's DNS",
+                               .errbuf = err_text, .errbuf_cap = sizeof(err_text)};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/counted", TEST_PORT);
+    firc_err_t err = firc_sub_fetch_to(url, &o, discard, NULL, NULL);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, err);
+    ASSERT_EQ(0, g_hits_counted);
+    ASSERT_STR_EQ("the route's DNS did not resolve first.firc.invalid", err_text);
+    PASS();
+}
+
+TEST a_header_fetch_through_a_resolver_pins_its_hops_and_sends_its_headers(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    host_log_t l = {0};
+    firc_sub_fetch_route_t route = {.resolve_host = log_host, .resolve_ud = &l, .dns = "the route's DNS"};
+    const char *const set[] = {"X-HWID: 6e58d9776d738a31", NULL};
+    char url[96];
+    snprintf(url, sizeof(url), "http://first.firc.invalid:%d/to_other_host_hdr", TEST_PORT);
+    char *body = NULL;
+    size_t len = 0;
+    int status = 0;
+    char why[128] = "";
+    firc_err_t ok = firc_sub_fetch_list_mark_hdr(url, &route, set, &body, &len, &status, NULL, NULL, NULL, NULL, why,
+                                                 sizeof why);
+    host_log_t refused = {.refuse = "other.firc.invalid"};
+    route.resolve_ud = &refused;
+    char *none = NULL;
+    char why2[128] = "";
+    firc_err_t bad = firc_sub_fetch_list_mark_hdr(url, &route, set, &none, &len, NULL, NULL, NULL, NULL, NULL, why2,
+                                                  sizeof why2);
+    harness_stop(h);
+    ASSERTm(why, ok == FIRC_OK);
+    ASSERT_EQ(200, status);
+    ASSERT_STR_EQ("6e58d9776d738a31|-|-", body);
+    free(body);
+    ASSERT_EQ(2, l.n);
+    ASSERT_STR_EQ("first.firc.invalid", l.hosts[0]);
+    ASSERT_STR_EQ("other.firc.invalid", l.hosts[1]);
+    ASSERT_EQ(FIRC_ERR_UPSTREAM, bad);
+    ASSERT_EQ(NULL, none);
+    ASSERT_STR_EQ("the route's DNS did not resolve other.firc.invalid", why2);
+    PASS();
+}
+
 static bool slow_host(void *ud, const char *host, char *addrs, size_t cap) {
     (void)ud;
     (void)host;
@@ -1465,6 +1551,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pin_of_several_addresses_with_a_bracketed_v6_one_is_taken);
     RUN_TEST(a_host_ending_in_a_dot_is_resolved_without_it_and_pinned);
     RUN_TEST(a_dotted_host_never_reaches_an_address_the_resolver_did_not_give);
+    RUN_TEST(a_pin_left_by_a_labelled_resolve_names_the_routes_dns);
+    RUN_TEST(a_resolver_labelled_the_route_says_the_routes_dns_did_not_resolve);
+    RUN_TEST(a_header_fetch_through_a_resolver_pins_its_hops_and_sends_its_headers);
     RUN_TEST(the_resolve_counts_against_the_whole_fetch_timeout);
     RUN_TEST(a_resolved_fetch_ignores_the_environments_proxy);
     RUN_TEST(a_url_whose_authority_is_missing_is_refused);

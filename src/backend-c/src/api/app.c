@@ -279,6 +279,8 @@ struct firc_app {
     firc_app_host_resolve_fn host_resolve;
     void *host_resolve_ud;
     unsigned resolve_budget_ms;
+    struct via_entry *via;
+    size_t n_via;
     bool dns_down;
     firc_app_ifaces_t ifaces;
     firc_app_dnsstats_fn dnsstats;
@@ -299,6 +301,7 @@ struct firc_app {
     bool redir_off, redir_staged;
     bool mss_off[2], mss_staged[2], mss_refused_said, refused_v6;
     bool local_off[2], local_staged[2], local_refused_said, local_wanted;
+    atomic_bool local_saved[2];
     const char *refused_table;
     firc_ip_t reject_base[2]; /* the pool prefixes, for the FORWARD barrier */
     uint8_t reject_len[2];
@@ -1231,6 +1234,131 @@ static uint32_t group_mark(const firc_ruleset_t *rs) {
                                                                                                 : 0;
 }
 
+typedef struct via_entry {
+    char target[22];
+    uint32_t mark;
+    bool up;
+    bool v6;
+    firc_id_t id;
+    char said[160];
+} via_entry_t;
+
+static const char k_via_iface[] = "iface:";
+
+static bool via_is_iface(const char *target) { return strncmp(target, k_via_iface, sizeof k_via_iface - 1) == 0; }
+
+static firc_id_t via_id_of(uint32_t v) {
+    return (firc_id_t){{(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}};
+}
+
+static bool via_id_held(const firc_app_t *app, firc_id_t id, const via_entry_t *v, size_t n, size_t self) {
+    if (firc_app_find_group_by_id(app, id) != NULL) { return true; }
+    for (size_t i = 0; i < n; i++) {
+        if (i != self && firc_id_equal(v[i].id, id)) { return true; }
+    }
+    for (size_t i = 0; v != app->via && i < app->n_via; i++) {
+        if (firc_id_equal(app->via[i].id, id)) { return true; }
+    }
+    return false;
+}
+
+static firc_id_t via_id_pick(const firc_app_t *app, const via_entry_t *v, size_t n, size_t self) {
+    for (uint32_t k = 0xffffffffu; k != 0; k--) {
+        firc_id_t id = via_id_of(k);
+        if (!via_id_held(app, id, v, n, self)) { return id; }
+    }
+    return via_id_of(0);
+}
+
+static via_entry_t *via_find(firc_app_t *app, const char *target) {
+    for (size_t i = 0; i < app->n_via; i++) {
+        if (strcmp(app->via[i].target, target) == 0) { return &app->via[i]; }
+    }
+    return NULL;
+}
+
+static void via_repick(firc_app_t *app) {
+    for (size_t i = 0; i < app->n_via; i++) {
+        via_entry_t *e = &app->via[i];
+        if (firc_app_find_group_by_id(app, e->id) == NULL) { continue; }
+        firc_id_t old = e->id;
+        e->id = via_id_pick(app, app->via, app->n_via, i);
+        if (app->proxy != NULL) { firc_dnsproxy_forget_group(app->proxy, old); }
+    }
+}
+
+static void via_say(firc_app_t *app) {
+    const firc_resolve_table_t *t = firc_resolve_router_table(app->router);
+    for (size_t i = 0; i < app->n_via; i++) {
+        via_entry_t *e = &app->via[i];
+        const firc_resolve_route_t *rt = e->mark != 0 ? firc_resolve_table_find(t, e->id) : NULL;
+        char line[sizeof e->said];
+        if (rt == NULL) {
+            line[0] = '\0';
+        } else if (rt->n_servers == 0) {
+            snprintf(line, sizeof line, "tunnels: fetch route through %s has no resolver", e->target);
+        } else if (rt->source == FIRC_RESOLVE_SOURCE_FIRMWARE) {
+            snprintf(line, sizeof line, "tunnels: fetch route through %s resolves through the firmware's resolvers for %s",
+                     e->target, rt->iface);
+        } else {
+            snprintf(line, sizeof line, "tunnels: fetch route through %s resolves through the DoH default", e->target);
+        }
+        if (strcmp(line, e->said) == 0) { continue; }
+        memcpy(e->said, line, sizeof e->said);
+        if (line[0] != '\0') { FIRC_INFO("%s", line); }
+    }
+}
+
+static bool via_same(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
+    if (n != app->n_via) { return false; }
+    for (size_t i = 0; i < n; i++) {
+        const via_entry_t *was = via_find(app, v[i].target);
+        if (was == NULL || was->mark != v[i].mark || was->v6 != v[i].v6) { return false; }
+    }
+    return true;
+}
+
+static void via_came_up(firc_app_t *app, const via_entry_t *was, const firc_app_via_route_t *now) {
+    if (!was->up && now->up && now->mark != 0 && was->mark == now->mark && app->doh != NULL) {
+        firc_doh_forget_mark(app->doh, now->mark | FIRC_MARK_HANDLED);
+    }
+}
+
+void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
+    if (app == NULL || (n > 0 && v == NULL)) { return; }
+    if (via_same(app, v, n)) {
+        for (size_t i = 0; i < n; i++) {
+            via_entry_t *was = via_find(app, v[i].target);
+            via_came_up(app, was, &v[i]);
+            was->up = v[i].up;
+        }
+        return;
+    }
+    via_entry_t *now = n > 0 ? calloc(n, sizeof(*now)) : NULL;
+    if (n > 0 && now == NULL) {
+        FIRC_WARN("tunnels: the fetch routes' DNS is not updated: out of memory");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const via_entry_t *was = via_find(app, v[i].target);
+        snprintf(now[i].target, sizeof now[i].target, "%s", v[i].target);
+        now[i].mark = v[i].mark;
+        now[i].up = v[i].up;
+        now[i].v6 = v[i].v6;
+        if (was == NULL) { continue; }
+        now[i].id = was->id;
+        memcpy(now[i].said, was->said, sizeof now[i].said);
+        via_came_up(app, was, &v[i]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (via_find(app, now[i].target) == NULL) { now[i].id = via_id_pick(app, now, n, i); }
+    }
+    free(app->via);
+    app->via = now;
+    app->n_via = n;
+    firc_app_republish_resolve_routes(app);
+}
+
 static void forget_stale_marks(firc_app_t *app, const firc_resolve_table_t *prev, const firc_id_t *stale,
                                size_t n_stale) {
     if (app->doh == NULL && app->dot == NULL) { return; }
@@ -1319,10 +1447,13 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
     if (app->svc_listener != NULL) { app->svc_listener(app->svc_listener_ud); }
     cf_reconcile(app);
     if (app->router == NULL) { return; }
+    via_repick(app);
     size_t n = app->n_rulesets;
-    firc_resolve_input_t *in = n ? calloc(n, sizeof(*in)) : NULL;
-    firc_resolver_addr_t (*fw)[FIRC_RESOLVE_MAX_SERVERS] = n ? calloc(n, sizeof(*fw)) : NULL;
-    if (n != 0 && (in == NULL || fw == NULL)) {
+    size_t total = n;
+    for (size_t i = 0; i < app->n_via; i++) { total += app->via[i].mark != 0 ? 1u : 0u; }
+    firc_resolve_input_t *in = calloc(total + 1, sizeof(*in));
+    firc_resolver_addr_t (*fw)[FIRC_RESOLVE_MAX_SERVERS] = calloc(total + 1, sizeof(*fw));
+    if (in == NULL || fw == NULL) {
         free(in);
         free(fw);
         FIRC_WARN("failed to rebuild the group resolver routes: out of memory");
@@ -1351,10 +1482,31 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         in[i].dot_keep = app->dot != NULL ? dot_keep : NULL;
         in[i].dot_intern_ud = app->dot;
     }
+    size_t k = n;
+    for (size_t i = 0; i < app->n_via; i++) {
+        const via_entry_t *e = &app->via[i];
+        if (e->mark == 0) { continue; }
+        bool on_iface = via_is_iface(e->target);
+        const char *dev = on_iface ? e->target + sizeof k_via_iface - 1 : e->target;
+        in[k].fetch_id = e->id;
+        in[k].fetch_target = e->target;
+        in[k].iface = dev;
+        in[k].mark = e->mark | FIRC_MARK_HANDLED;
+        in[k].v6_route = e->v6;
+        in[k].firmware = fw[k];
+        if (on_iface) {
+            in[k].n_firmware = firc_kn_resolvers_for(app->resolvers, dev, fw[k], FIRC_RESOLVE_MAX_SERVERS);
+            in[k].n_firmware = firc_resolve_drop_pool(fw[k], in[k].n_firmware, app->pool);
+        }
+        in[k].intern = app->doh != NULL ? doh_intern : NULL;
+        in[k].keep = app->doh != NULL ? doh_keep : NULL;
+        in[k].intern_ud = app->doh;
+        k++;
+    }
     firc_resolve_table_t t;
     firc_doh_intern_begin(app->doh);
     firc_dot_intern_begin(app->dot);
-    firc_err_t err = firc_resolve_table_build(in, n, firc_resolve_router_table(app->router), &t);
+    firc_err_t err = firc_resolve_table_build(in, k, firc_resolve_router_table(app->router), &t);
     free(in);
     free(fw);
     if (err == FIRC_OK) {
@@ -1365,7 +1517,6 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err));
         return;
     }
-    /* computed before the publish frees the old table; on OOM nothing is closed, sockets just stay on the old route */
     const firc_resolve_table_t *prev = firc_resolve_router_table(app->router);
     size_t n_prev = prev != NULL ? prev->n : 0;
     firc_id_t *stale = n_prev ? calloc(2 * n_prev, sizeof(*stale)) : NULL;
@@ -1380,6 +1531,7 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         firc_dnsproxy_forget_group(app->proxy, stale[n_prev + i]);
     }
     free(stale);
+    via_say(app);
 }
 
 const firc_fakeip_t *firc_app_pool(const firc_app_t *app) {
@@ -1541,6 +1693,7 @@ void firc_app_destroy(firc_app_t *app) {
     firc_cftable_free(app->cf);
     app->cf = NULL;
     free(app->cf_groups);
+    free(app->via);
     app->cf_groups = NULL;
     app->n_cf_groups = 0;
     if (app->retry_timer != 0) { (void)firc_loop_del_timer(app->loop, app->retry_timer); }
@@ -2871,6 +3024,8 @@ typedef struct route_ask {
     uint32_t mark;
     bool resolve;
     int pending;
+    char via[22];
+    uint32_t via_mark;
     char host[256];
     char v4[512];
     char v6[640];
@@ -2972,8 +3127,37 @@ static void host_lookup(route_ask_t *a, const firc_dnsproxy_route_t *rt, uint16_
     if (firc_dnsproxy_lookup(a->app->proxy, rt, a->host, qtype, on_host_answer, a) != FIRC_OK) { a->pending--; }
 }
 
+static void via_resolve_start(route_ask_t *a) {
+    firc_app_t *app = a->app;
+    const via_entry_t *e = via_find(app, a->via);
+    if (e == NULL || app->proxy == NULL || app->router == NULL) {
+        FIRC_DEBUG("tunnels: fetch route through %s: %s not resolved: the route is gone", a->via, a->host);
+        route_ask_finish(a, 0);
+        return;
+    }
+    firc_dnsproxy_route_t rt;
+    if (!firc_resolve_router_group_route(app->router, e->id, &rt) || rt.servfail) {
+        FIRC_INFO("tunnels: fetch route through %s: %s not resolved: the route has no resolver", a->via, a->host);
+        route_ask_finish(a, 0);
+        return;
+    }
+    if (rt.mark != a->via_mark) {
+        FIRC_DEBUG("tunnels: fetch route through %s: %s not resolved: the route's mark moved", a->via, a->host);
+        route_ask_finish(a, 0);
+        return;
+    }
+    a->pending = 1;
+    host_lookup(a, &rt, FIRC_DNS_TYPE_A);
+    if (firc_resolve_router_carries_v6(app->router, e->id)) { host_lookup(a, &rt, FIRC_DNS_TYPE_AAAA); }
+    on_host_answer(a, NULL);
+}
+
 static void host_resolve_start(route_ask_t *a) {
     firc_app_t *app = a->app;
+    if (a->via[0] != '\0') {
+        via_resolve_start(a);
+        return;
+    }
     if (app->host_resolve != NULL) {
         route_ask_finish(a, app->host_resolve(app->host_resolve_ud, a->id, a->host, a->v4, sizeof a->v4));
         return;
@@ -3024,7 +3208,8 @@ static uint64_t ask_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel) {
+static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, const char *via,
+                             uint32_t via_mark) {
     if (app == NULL || app->loop == NULL) { return NULL; }
     route_ask_t *a = calloc(1, sizeof(*a));
     if (a == NULL) { return NULL; }
@@ -3043,6 +3228,10 @@ static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, fi
     if (host != NULL) {
         a->resolve = true;
         snprintf(a->host, sizeof a->host, "%s", host);
+    }
+    if (via != NULL) {
+        snprintf(a->via, sizeof a->via, "%s", via);
+        a->via_mark = via_mark;
     }
     if (firc_loop_post_with_drop(app->loop, on_route_ask, a, on_route_drop) != FIRC_OK) {
         a->refs = 1;
@@ -3074,7 +3263,7 @@ static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, fi
 }
 
 static bool fetch_route_ask(void *ud, firc_id_t id, firc_cancel_t *cancel, uint32_t *mark) {
-    route_ask_t *a = loop_ask(ud, id, NULL, cancel);
+    route_ask_t *a = loop_ask(ud, id, NULL, cancel, NULL, 0);
     *mark = 0;
     if (a == NULL) { return false; }
     pthread_mutex_lock(&a->mu);
@@ -3084,11 +3273,7 @@ static bool fetch_route_ask(void *ud, firc_id_t id, firc_cancel_t *cancel, uint3
     return *mark != 0;
 }
 
-bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, char *addrs,
-                                size_t cap) {
-    if (cap > 0) { addrs[0] = '\0'; }
-    if (host == NULL || cap == 0) { return false; }
-    route_ask_t *a = loop_ask(app, id, host, cancel);
+static bool ask_addrs(route_ask_t *a, char *addrs, size_t cap) {
     if (a == NULL) { return false; }
     pthread_mutex_lock(&a->mu);
     bool ok = a->mark != 0;
@@ -3099,6 +3284,20 @@ bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host,
     pthread_mutex_unlock(&a->mu);
     route_ask_unref(a);
     return ok && addrs[0] != '\0';
+}
+
+bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, char *addrs,
+                                size_t cap) {
+    if (cap > 0) { addrs[0] = '\0'; }
+    if (host == NULL || cap == 0) { return false; }
+    return ask_addrs(loop_ask(app, id, host, cancel, NULL, 0), addrs, cap);
+}
+
+bool firc_app_resolve_via_route(firc_app_t *app, const char *target, uint32_t mark, firc_cancel_t *cancel,
+                                const char *host, char *addrs, size_t cap) {
+    if (cap > 0) { addrs[0] = '\0'; }
+    if (host == NULL || target == NULL || target[0] == '\0' || cap == 0) { return false; }
+    return ask_addrs(loop_ask(app, (firc_id_t){{0}}, host, cancel, target, mark), addrs, cap);
 }
 
 static bool fetch_resolve_ask(void *ud, firc_id_t id, firc_cancel_t *cancel, const char *host, char *addrs,
@@ -6155,7 +6354,12 @@ static firc_err_t firc_app_rebuild_netfilter_locked(firc_app_t *app, firc_cancel
     clock_gettime(CLOCK_MONOTONIC, &pass_t0);
     uint64_t gen = pass_snapshot_begin(app);
     bool set_gone = false;
-    if (err == FIRC_OK) { err = rebuild_leaving_out(app, cancel, full, &set_gone); }
+    if (err == FIRC_OK) {
+        err = rebuild_leaving_out(app, cancel, full, &set_gone);
+        for (size_t f = 0; f < 2 && err != FIRC_ERR_CANCELED && err != FIRC_ERR_AGAIN; f++) {
+            atomic_store(&app->local_saved[f], err == FIRC_OK && app->local_staged[f]);
+        }
+    }
     if (err == FIRC_OK) { sets_sweep(app); }
     if (set_gone) { sets_forget_gone(app); }
     bool sets_failed = sets_failing(app);
@@ -6433,6 +6637,11 @@ void firc_app_set_local_wanted(firc_app_t *app, bool wanted) {
     app->local_wanted = wanted;
     app_request_more_locked(app);
     app_nf_leave(app);
+}
+
+void firc_app_local_saved(const firc_app_t *app, bool *v4, bool *v6) {
+    *v4 = app != NULL && atomic_load(&app->local_saved[0]);
+    *v6 = app != NULL && atomic_load(&app->local_saved[1]);
 }
 
 void firc_app_set_ktcp_sink(firc_app_t *app, const firc_app_ktcp_sink_t *sink) {

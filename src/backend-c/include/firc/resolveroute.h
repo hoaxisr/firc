@@ -27,7 +27,7 @@ typedef struct firc_resolve_route {
     char group_name[64];
     char iface[16];
     bool blackhole;
-    uint32_t mark; /* 0: not in the kernel */
+    uint32_t mark;
     bool v6;
     bool ktcp;
     firc_resolve_source_t source;
@@ -40,6 +40,7 @@ typedef struct firc_resolve_route {
     bool no_fallback;
     bool doh_dropped;
     bool dot_dropped;
+    bool fetch;
     uint64_t gen;
 } firc_resolve_route_t;
 
@@ -47,6 +48,8 @@ bool firc_resolve_route_usable(const firc_resolve_route_t *r);
 
 typedef struct firc_resolve_input {
     const firc_group_t *group;
+    firc_id_t fetch_id;
+    const char *fetch_target;
     const char *iface;
     uint32_t mark;
     bool blackhole;

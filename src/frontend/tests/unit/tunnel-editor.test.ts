@@ -731,6 +731,27 @@ describe("subscription errors", () => {
       "the server answered: pay $& or $' or $$ now",
     );
   });
+
+  it("names the host the route's DNS did not resolve", () => {
+    const tr = (k: string) =>
+      k === "the route's DNS did not resolve {host}" ? "DNS маршрута не разрешил {host}" : k;
+    assert.strictEqual(
+      subscriptionError("the route's DNS did not resolve sub.$&.example", tr),
+      "DNS маршрута не разрешил sub.$&.example",
+    );
+    assert.strictEqual(
+      subscriptionError("the group's DNS did not resolve sub.example", tr),
+      "the group's DNS did not resolve sub.example",
+    );
+  });
+
+  it("says the connection left the addresses the route's DNS gave", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    assert.strictEqual(
+      subscriptionError("the connection left the addresses the route's DNS gave", tr),
+      "соединение ушло с адресов, которые дал DNS маршрута",
+    );
+  });
 });
 
 describe("segments kernel TCP skips", () => {
@@ -1002,6 +1023,10 @@ describe("the route a subscription is fetched through", () => {
       ],
       ["the route through b is not set up", "маршрут через tunvless1 не настроен"],
       ["the route mark could not be set", "не удалось задать метку маршрута"],
+      [
+        "the local connection mark is not written yet",
+        "локальная метка соединений ещё не записана",
+      ],
     ];
     for (const [daemon, shown] of cases) {
       assert.strictEqual(subscriptionError(daemon, tr, name), shown);

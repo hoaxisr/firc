@@ -7,6 +7,7 @@ import {
   type IfaceItem,
 } from "../../data/iface-choices";
 import type { Tunnel, TunnelNodeCheck, TunnelProbeRow, TunnelUplink } from "../../types";
+import { dnsReason } from "../../utils/dns-reason";
 import { intervalLabel } from "../groups/intervals";
 
 type T = (key: string) => string;
@@ -617,6 +618,11 @@ export function subscriptionError(
     return t("the server answered: {s}").replace("{s}", () => error.slice(ANSWERED.length));
   }
   if (error === "the route mark could not be set") return t("the route mark could not be set");
+  if (error === "the local connection mark is not written yet") {
+    return t("the local connection mark is not written yet");
+  }
+  const dns = dnsReason(error, t);
+  if (dns !== undefined) return dns;
   for (const [pattern, text, iface] of ROUTE_REASONS) {
     const m = pattern.exec(error);
     if (!m) continue;

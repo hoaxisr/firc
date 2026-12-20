@@ -173,6 +173,8 @@ runs)
             sleep "${l#sleep }" &
             wait $!
             [ "$3" = "${FAKE_STUBBORN_DEV:-}" ] || trap - TERM ;;
+        'hold '*)
+            while [ ! -e "${l#hold }" ]; do sleep 0.05; done ;;
         'exit '*) exit "${l#exit }" ;;
         *) printf '%s\n' "$l" ;;
         esac
