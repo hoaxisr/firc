@@ -20,6 +20,8 @@
 #include <time.h>
 #include <strings.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -31,6 +33,8 @@
 #include "svcget.h"
 #include "sublink.h"
 #include "reality.h"
+#include "fmlink.h"
+#include "xconn.h"
 
 int vless_connect(const struct vless_node *node, struct transport *conn, int timeout_s) {
     struct tr_node tn, td;
@@ -456,28 +460,62 @@ const char *vless_strerror(int rc) {
     }
 }
 
+#define VSVC_PEND_INIT (VLESS_MIN_RECV_CAP + 512u)
+#define VSVC_PEND_MAX  (4u * 1024u * 1024u)
+#define VSVC_GRPC_MAX  (H2_MIN_READ_CAP + 7u)
+#define VSVC_UP_WRITE  8192u
+
 struct vsvc {
     struct transport c;
     struct vision vis;
     int64_t until;
-    int vision, sent, est, rejected;
+    svc_stop_fn stop;
+    void *stop_u;
+    int vision, is_reality, sent, est, rejected;
+    int rx_eof, rx_err, snd_tmo_s;
     unsigned char uuid[16];
     unsigned char head[2 + 255];
-    size_t head_n, off, n;
+    size_t head_n, off, n, pend_cap;
+    unsigned char *pend;
     char host[256];
     uint16_t port;
     const char *flow;
     unsigned char out[512 + 2 * VISION_BUF + 2 * TLS13_MAX_REC];
     unsigned char rx[VLESS_MIN_RECV_CAP];
-    unsigned char pend[VLESS_MIN_RECV_CAP + 2 + 255];
 };
 
-static int vsvc_take(struct vsvc *s, const unsigned char *b, size_t n) {
-    if (!s->vision) {
-        memcpy(s->pend + s->n, b, n);
-        s->n += n;
-        return 0;
+static int vsvc_pend_push(struct vsvc *s, const unsigned char *b, size_t n) {
+    if (!n) return 0;
+    if (n > VSVC_PEND_MAX) return -1;
+    if (s->off == s->n) s->off = s->n = 0;
+    if (s->off > 0 && (s->n > VSVC_PEND_MAX - n || s->n + n > s->pend_cap)) {
+        memmove(s->pend, s->pend + s->off, s->n - s->off);
+        s->n -= s->off;
+        s->off = 0;
     }
+    if (s->n > VSVC_PEND_MAX - n) return -1;
+    size_t need = s->n + n;
+    if (need > s->pend_cap) {
+        size_t cap = s->pend_cap ? s->pend_cap : VSVC_PEND_INIT;
+        while (cap < need) {
+            if (cap >= VSVC_PEND_MAX) {
+                cap = VSVC_PEND_MAX;
+                break;
+            }
+            cap = cap > VSVC_PEND_MAX / 2 ? VSVC_PEND_MAX : cap * 2;
+        }
+        unsigned char *p = realloc(s->pend, cap);
+        if (!p) return -1;
+        s->pend = p;
+        s->pend_cap = cap;
+    }
+    memcpy(s->pend + s->n, b, n);
+    s->n += n;
+    return 0;
+}
+
+static int vsvc_take(struct vsvc *s, const unsigned char *b, size_t n) {
+    if (!s->vision) return vsvc_pend_push(s, b, n);
     while (n) {
         size_t used = 0, pl_n = 0;
         const unsigned char *pl = NULL;
@@ -485,8 +523,7 @@ static int vsvc_take(struct vsvc *s, const unsigned char *b, size_t n) {
         if (!used && !pl_n) break;
         if (pl_n) {
             if (vision_filtering(&s->vis) && !s->vis.recv_direct) vision_filter(&s->vis, pl, pl_n);
-            memcpy(s->pend + s->n, pl, pl_n);
-            s->n += pl_n;
+            if (vsvc_pend_push(s, pl, pl_n)) return -1;
         }
         b += used;
         n -= used;
@@ -505,6 +542,7 @@ static int vsvc_feed(struct vsvc *s, const unsigned char *b, size_t n) {
     if (pr == VLESS_EAGAIN) return 0;
     if (pr != 0) {
         s->rejected = 1;
+        ck_set(s->is_reality ? CK_DECOY : CK_OTHER, NULL);
         return -1;
     }
     s->est = 1;
@@ -512,22 +550,103 @@ static int vsvc_feed(struct vsvc *s, const unsigned char *b, size_t n) {
     return take < n ? vsvc_take(s, b + take, n - take) : 0;
 }
 
+static int vsvc_stopped(const struct vsvc *s) {
+    return s->stop && s->stop(s->stop_u);
+}
+
+static int vsvc_clean_eof(const struct vsvc *s, int rc) {
+    if (s->c.fr == &tr_grpc) return rc == H2_ERESET && s->c.h2.done && !s->c.h2.why[0];
+    if (s->c.fr == &tr_xhttp) {
+        const struct xs *xs = s->c.xh.mode == XH_STREAM_ONE ? &s->c.xh.f.one : &s->c.xh.f.down;
+        return rc == H2_ERESET && !xs_failed(xs);
+    }
+    return rc == TR_ECLOSED;
+}
+
+static void vsvc_set_rcvtimeo(int fd, int64_t ms) {
+    if (fd < 0) return;
+    if (ms < 1) ms = 1;
+    if (ms > 200) ms = 200;
+    struct timeval tv = { .tv_sec = (time_t)(ms / 1000), .tv_usec = (suseconds_t)(ms % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
+static int vsvc_xconn_wait(struct xconn *xc, int64_t left) {
+    if (!xc || xc->state != XC_LIVE || xc->link.fd < 0) return -1;
+    if ((!xc->link.plain && tls13_has_record(&xc->link.tls)) || fm_pending(xc->link.tls.fm)) {
+        if (xconn_io(xc, EPOLLIN, (uint64_t)now_ms())) return -1;
+        return 0;
+    }
+    short ev = POLLIN | (xconn_wants_out(xc) ? POLLOUT : 0);
+    struct pollfd p = { .fd = xc->link.fd, .events = ev, .revents = 0 };
+    int wait_ms = left < 200 ? (int)(left > 0 ? left : 1) : 200;
+    int pr = poll(&p, 1, wait_ms);
+    if (pr < 0) return errno == EINTR ? 0 : -1;
+    if (pr == 0) return 0;
+    uint32_t xev = 0;
+    if (p.revents & POLLIN) xev |= EPOLLIN;
+    if (p.revents & POLLOUT) xev |= EPOLLOUT;
+    if (p.revents & POLLERR) xev |= EPOLLERR;
+    if (p.revents & POLLHUP) xev |= EPOLLHUP;
+    return xconn_io(xc, xev, (uint64_t)now_ms()) ? -1 : 0;
+}
+
 static long vsvc_rd(void *u, unsigned char *b, size_t cap) {
     struct vsvc *s = u;
+    if (vsvc_stopped(s)) return SVC_ECANCEL;
     while (s->off == s->n) {
+        if (s->rx_err) return -1;
+        if (s->rx_eof) return 0;
         s->off = s->n = 0;
+        if (vsvc_stopped(s)) return SVC_ECANCEL;
         int64_t left = s->until - now_ms();
-        if (left <= 0) return -2;
-        struct timeval rtv = { .tv_sec = (time_t)(left / 1000), .tv_usec = (suseconds_t)(left % 1000) * 1000 };
-        setsockopt(transport_fd(&s->c), SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
+        if (left <= 0) return SVC_ETIMEOUT;
+        if (s->c.fr != &tr_xhttp) {
+            int fd = transport_fd(&s->c);
+            if (!transport_has_data(&s->c)) {
+                struct pollfd pw = { .fd = fd, .events = POLLIN, .revents = 0 };
+                int pr = poll(&pw, 1, left < 200 ? (int)left : 200);
+                if (pr < 0 && errno != EINTR) return -1;
+                if (pr <= 0) continue;
+            }
+            vsvc_set_rcvtimeo(fd, s->until - now_ms());
+        }
         size_t got = 0;
+        errno = 0;
         int rc = transport_read(&s->c, s->rx, sizeof s->rx, &got);
-        if (got && vsvc_feed(s, s->rx, got)) return -1;
-        if (rc) return rc == TR_ECLOSED ? 0 : now_ms() >= s->until ? -2 : -1;
+        int err = errno;
+        if (got && vsvc_feed(s, s->rx, got)) {
+            s->rx_err = TR_EIO;
+            return -1;
+        }
+        if (rc) {
+            if (rc == TR_EIO && s->c.fr != &tr_xhttp &&
+                (s->c.link.plain || s->c.link.rx_direct) &&
+                (err == EAGAIN || err == EWOULDBLOCK) && !vsvc_stopped(s) && now_ms() < s->until)
+                continue;
+            if (vsvc_clean_eof(s, rc)) {
+                s->rx_eof = 1;
+                if (s->off < s->n) break;
+                return 0;
+            }
+            s->rx_err = rc;
+            if (vsvc_stopped(s)) return SVC_ECANCEL;
+            return now_ms() >= s->until ? SVC_ETIMEOUT : -1;
+        }
         if (got) continue;
-        if (now_ms() >= s->until) return -2;
-        struct pollfd pw = { .fd = transport_fd(&s->c), .events = POLLIN, .revents = 0 };
-        poll(&pw, 1, 200);
+        if (vsvc_stopped(s)) return SVC_ECANCEL;
+        left = s->until - now_ms();
+        if (left <= 0) return SVC_ETIMEOUT;
+        if (s->c.fr == &tr_xhttp) {
+            struct xconn *rd = s->c.xh.mode != XH_STREAM_ONE && s->c.xh.priv[1] ? s->c.xh.priv[1] : s->c.xh.priv[0];
+            if (vsvc_xconn_wait(rd, left)) {
+                if (transport_has_data(&s->c)) continue;
+                return -1;
+            }
+        } else if (!transport_has_data(&s->c)) {
+            struct pollfd pw = { .fd = transport_fd(&s->c), .events = POLLIN, .revents = 0 };
+            poll(&pw, 1, left < 200 ? (int)left : 200);
+        }
     }
     size_t k = s->n - s->off < cap ? s->n - s->off : cap;
     memcpy(b, s->pend + s->off, k);
@@ -537,65 +656,199 @@ static long vsvc_rd(void *u, unsigned char *b, size_t cap) {
 
 static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
     struct vsvc *s = u;
-    if (now_ms() >= s->until) return -2;
-    if (n > TLS13_MAX_REC + 5) n = TLS13_MAX_REC + 5;
+    if (vsvc_stopped(s)) return SVC_ECANCEL;
+    if (s->rx_err || s->rx_eof) return -1;
+    if (now_ms() >= s->until) return SVC_ETIMEOUT;
+    if (!n) return 0;
     size_t len = 0;
     if (!s->sent) {
         unsigned char ip[16];
-        int lit = inet_pton(AF_INET, s->host, ip) == 1;
-        len = lit ? vless_build_request(s->uuid, VLESS_CMD_TCP, NULL, ip, 4, s->port, s->flow, s->out, 512)
-                  : vless_build_request(s->uuid, VLESS_CMD_TCP, s->host, NULL, 0, s->port, s->flow, s->out, 512);
+        int ip_len = inet_pton(AF_INET, s->host, ip) == 1 ? 4
+                   : inet_pton(AF_INET6, s->host, ip) == 1 ? 16 : 0;
+        len = ip_len ? vless_build_request(s->uuid, VLESS_CMD_TCP, NULL, ip, ip_len, s->port, s->flow, s->out, 512)
+                     : vless_build_request(s->uuid, VLESS_CMD_TCP, s->host, NULL, 0, s->port, s->flow, s->out, 512);
         if (!len) return -1;
     }
-    size_t fn = 0;
-    int wr = VISION_PLAIN;
-    if (s->vision && (s->vis.is_padding || vision_filtering(&s->vis)))
-        wr = vision_wrap(&s->vis, b, n, 0, s->out + len, sizeof s->out - len, &fn);
-    if (wr == VISION_EFIT) return -1;
-    if (wr == VISION_PLAIN) {
-        memcpy(s->out + len, b, n);
-        fn = n;
+    int is_grpc = s->c.fr == &tr_grpc;
+    int is_xhttp = s->c.fr == &tr_xhttp;
+    size_t chunk = n < TLS13_MAX_REC + 5 ? n : TLS13_MAX_REC + 5;
+    if (is_grpc) {
+        size_t max_in = s->vision ? VSVC_UP_WRITE : (VSVC_GRPC_MAX > len ? VSVC_GRPC_MAX - len : 0);
+        if (!max_in) return -1;
+        if (chunk > max_in) chunk = max_in;
     }
-    if (transport_write(&s->c, s->out, len + fn)) return -1;
-    s->sent = 1;
-    return (long)n;
+    for (;;) {
+        if (vsvc_stopped(s)) return SVC_ECANCEL;
+        if (s->rx_err || s->rx_eof) return -1;
+        int64_t left = s->until - now_ms();
+        if (left <= 0) return SVC_ETIMEOUT;
+        long room = -1;
+        if (!s->vision) {
+            room = transport_room(&s->c);
+            if (room > 0) {
+                long avail = room - (long)len;
+                if (avail > 0 && chunk > (size_t)avail) chunk = (size_t)avail;
+            }
+        }
+        if (is_xhttp) {
+            s->c.xh.stop = s->stop;
+            s->c.xh.stop_u = s->stop_u;
+            s->c.xh.until_ms = (uint64_t)s->until;
+            s->c.xh.wait_ms = left < 60000 ? (int)left : 60000;
+        } else {
+            int rem_s = left > 1000 ? (int)((left + 999) / 1000) : 1;
+            if (!s->snd_tmo_s || rem_s < s->snd_tmo_s) {
+                struct timeval stv = { .tv_sec = rem_s, .tv_usec = 0 };
+                setsockopt(transport_fd(&s->c), SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
+                s->snd_tmo_s = rem_s;
+            }
+        }
+        struct vision saved = s->vis;
+        size_t fn = 0;
+        size_t wrap_cap = sizeof s->out - len;
+        if (is_grpc && VSVC_GRPC_MAX - len < wrap_cap) wrap_cap = VSVC_GRPC_MAX - len;
+        int wr = VISION_PLAIN;
+        if (s->vision && (s->vis.is_padding || vision_filtering(&s->vis)))
+            wr = vision_wrap(&s->vis, b, chunk, transport_can_tx_direct(&s->c), s->out + len, wrap_cap, &fn);
+        if (wr == VISION_EFIT) return -1;
+        if (wr == VISION_PLAIN) {
+            if (chunk > wrap_cap) return -1;
+            memcpy(s->out + len, b, chunk);
+            fn = chunk;
+        }
+        int rc = transport_write(&s->c, s->out, len + fn);
+        if (rc == 0) {
+            if (s->vis.tx_switch) {
+                transport_tx_direct(&s->c);
+                s->vis.tx_switch = 0;
+            }
+            s->sent = 1;
+            return (long)chunk;
+        }
+        if (rc != H2_EWINDOW) {
+            if (vsvc_stopped(s)) return SVC_ECANCEL;
+            return now_ms() >= s->until ? SVC_ETIMEOUT : -1;
+        }
+        s->vis = saved;
+        if (is_xhttp) {
+            struct xconn *xc = s->c.xh.priv[0];
+            if (!xc || xc->state != XC_LIVE || xc->link.fd < 0) return -1;
+            if (s->c.xh.mode == XH_PACKET_UP && !xhttp_packet_wait_needed(&s->c) &&
+                !s->vision && room > (long)len && chunk > 1) {
+                chunk /= 2;
+                continue;
+            }
+            if (vsvc_xconn_wait(xc, left)) return -1;
+            continue;
+        }
+        if (is_grpc) {
+            int fd = transport_fd(&s->c);
+            if (!transport_has_data(&s->c)) {
+                struct pollfd pw = { .fd = fd, .events = POLLIN, .revents = 0 };
+                int pr = poll(&pw, 1, left < 200 ? (int)left : 200);
+                if (pr < 0 && errno != EINTR) return -1;
+                if (pr <= 0) continue;
+            }
+            vsvc_set_rcvtimeo(fd, s->until - now_ms());
+            size_t got = 0;
+            errno = 0;
+            int rrc = transport_read(&s->c, s->rx, sizeof s->rx, &got);
+            int err = errno;
+            if (got && vsvc_feed(s, s->rx, got)) {
+                s->rx_err = TR_EIO;
+                return -1;
+            }
+            if (rrc) {
+                if (rrc == TR_EIO && (s->c.link.plain || s->c.link.rx_direct) &&
+                    (err == EAGAIN || err == EWOULDBLOCK) && !vsvc_stopped(s) && now_ms() < s->until)
+                    continue;
+                if (vsvc_clean_eof(s, rrc)) {
+                    s->rx_eof = 1;
+                    return -1;
+                }
+                s->rx_err = rrc;
+                if (vsvc_stopped(s)) return SVC_ECANCEL;
+                if (now_ms() >= s->until) return SVC_ETIMEOUT;
+                return -1;
+            }
+            continue;
+        }
+        return -1;
+    }
 }
 
 static void vsvc_close(void *u) {
     struct vsvc *s = u;
     transport_close(&s->c);
+    free(s->pend);
     free(s);
 }
 
 static int vsvc_failed(void *u) { return ((struct vsvc *)u)->rejected; }
 
-int vless_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
-                   char *why, size_t why_n) {
+int vless_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
+                      svc_stop_fn stop, void *stop_u, int *hs_ms, struct svc_stream *out, char *why, size_t why_n) {
+    if (hs_ms) *hs_ms = -1;
+    if (why_n) why[0] = 0;
+    if (stop && stop(stop_u)) {
+        snprintf(why, why_n, "canceled");
+        return SVC_ECANCEL;
+    }
+    int64_t t0 = now_ms();
+    int64_t left_ms = (int64_t)dl_ms - t0;
+    if (left_ms <= 0) {
+        snprintf(why, why_n, "no answer in time");
+        ck_set(CK_TCP_TIMEOUT, NULL);
+        return SVC_ETIMEOUT;
+    }
     struct vsvc *s = calloc(1, sizeof *s);
     if (!s) {
         snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
         return -1;
     }
     if (vless_uuid_parse(n->uuid, s->uuid) != 0) {
         free(s);
         snprintf(why, why_n, "bad UUID");
+        ck_set(CK_BAD_LINK, "uuid");
         return -1;
     }
-    s->until = probe_until(timeout_s);
-    int rc = vless_connect(n, &s->c, timeout_s > 0 ? timeout_s : 8);
+    s->until = (int64_t)dl_ms;
+    s->stop = stop;
+    s->stop_u = stop_u;
+    int tmo_s = left_ms > 1000 ? (int)((left_ms + 999) / 1000) : 1;
+    int rc = vless_connect(n, &s->c, tmo_s);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
+        set_tr(rc, n);
         free(s);
         return -1;
+    }
+    if (hs_ms) {
+        int dt = (int)(now_ms() - t0);
+        *hs_ms = dt > 0 ? dt : 1;
     }
     snprintf(s->host, sizeof s->host, "%s", host);
     s->port = port;
     s->flow = n->flow;
     s->vision = n->flow[0] != 0;
+    s->is_reality = !strcmp(n->security, "reality");
     if (s->vision) vision_init(&s->vis, s->uuid);
     out->io = (struct tls13_io){ .rd = vsvc_rd, .wr = vsvc_wr, .u = s };
     out->close = vsvc_close;
     out->node_failed = vsvc_failed;
     out->u = s;
+    out->stop = stop;
+    out->stop_u = stop_u;
     return 0;
+}
+
+int vless_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
+                   char *why, size_t why_n) {
+    struct ck keep;
+    ck_get(&keep);
+    uint64_t dl_ms = (uint64_t)probe_until(timeout_s);
+    int rc = vless_svc_open_ex(n, host, port, dl_ms, NULL, NULL, NULL, out, why, why_n);
+    ck_set(keep.code, keep.arg);
+    return rc ? -1 : 0;
 }

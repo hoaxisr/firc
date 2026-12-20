@@ -211,6 +211,9 @@ struct xh_state {
     struct xconn *priv[2];
     int err;
     int wait_ms;
+    int (*stop)(void *u);
+    void *stop_u;
+    uint64_t until_ms;
     uint64_t seq;              /* packet-up chunk number, from 0 */
     struct xh_side main_side, down_side;
     char sid[136];
@@ -467,6 +470,7 @@ int xh_post_flush(struct transport *t);
 int xh_post_feed(struct transport *t);
 int xh_get_open(struct transport *t, struct xconn *x);
 void xh_posts_drop(struct transport *t);
+int xhttp_packet_wait_needed(const struct transport *t);
 
 /* ---- ws and httpupgrade: the shared Upgrade request (trupgrade.c) and frames (trws.c) ------ */
 

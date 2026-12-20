@@ -512,15 +512,29 @@ static const struct xs *x_rd(const struct transport *t) {
 
 static struct xconn *x_rdconn(const struct transport *t) {
     const struct xs *s = x_rd(t);
-    return s->x ? s->x : t->xh.priv[0];
+    return s && s->x ? s->x : t->xh.priv[0];
 }
 
 static int out_wait(struct transport *t, struct xconn *x) {
     if (x->shared) return x->state == XC_DEAD ? x->rc : 0;
     while (xconn_wants_out(x)) {
+        int wait_ms = t->xh.wait_ms;
+        int sliced = t->xh.stop || t->xh.until_ms;
+        if (sliced) {
+            if (t->xh.stop && t->xh.stop(t->xh.stop_u)) return TR_EIO;
+            if (t->xh.until_ms) {
+                uint64_t now = tr_mono_ms();
+                if (now >= t->xh.until_ms) return TR_EIO;
+                uint64_t left = t->xh.until_ms - now;
+                wait_ms = left < 200 ? (int)left : 200;
+            } else {
+                wait_ms = wait_ms > 0 && wait_ms < 200 ? wait_ms : 200;
+            }
+        }
         struct pollfd p = { .fd = x->link.fd, .events = POLLOUT };
-        int pr = poll(&p, 1, t->xh.wait_ms);
+        int pr = poll(&p, 1, wait_ms);
         if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0 && sliced) continue;
         if (pr <= 0) {
             xconn_fail(x, TR_EIO);
             return TR_EIO;
@@ -701,6 +715,11 @@ static long packet_slots(const struct transport *t) {
     if (!f->shared || !m) return s;
     long free_n = (long)h2m_cap(&m->h2) - (long)h2m_open_n(&m->h2);
     return free_n < s ? (free_n > 0 ? free_n : 0) : s;
+}
+
+int xhttp_packet_wait_needed(const struct transport *t) {
+    if (!t || t->fr != &tr_xhttp || t->xh.mode != XH_PACKET_UP) return 0;
+    return data_meta(&t->xh.main_side.opts) || packet_slots(t) == 0;
 }
 
 static long packet_room(const struct transport *t) {
