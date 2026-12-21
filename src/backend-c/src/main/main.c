@@ -57,6 +57,7 @@
 /* Folds a reconnect's burst into one pass; short enough that a gateway change lands before a held answer expires. */
 #define FIRC_IFACE_REFRESH_DELAY_MS 200
 #include "firc/paths.h"
+#include "firc/disabled_flag.h"
 #include "firc/port_remap.h"
 #include "firc/rtnl.h"
 #include "firc/rulesnap.h"
@@ -1304,10 +1305,15 @@ int main(int argc, char **argv)
         }
     }
 
+    const firc_disabled_snapshot_t disabled_at_start = firc_disabled_snapshot_read();
     if (purge) {
         FIRC_INFO("purging firc's state, version=%s", FIRC_VERSION);
     } else {
         FIRC_INFO("starting firc daemon (C) version=%s", FIRC_VERSION);
+        if (disabled_at_start.disabled) {
+            FIRC_INFO("disabled flag %s is present: self-update and self-restart are disabled for this run",
+                      firc_disabled_path());
+        }
     }
 
     /* libcurl: call once, before any thread performs a transfer. */
@@ -1977,6 +1983,7 @@ int main(int argc, char **argv)
         .app = d.app,
         .config_path = config_path,
         .config_version = FIRC_VERSION,
+        .self_restart_disabled = disabled_at_start.disabled,
         .tunnels = firc_tunrun_config(d.tunrun),
         .dnsproxy = d.proxy,
         .iface_event = on_iface_event,
@@ -2009,30 +2016,32 @@ int main(int argc, char **argv)
     firc_update_api_ctx_t update_ctx = {
         .sys = &system_ctx,
     };
-    const char *update_dir = getenv("FIRC_UPDATE_DIR");
-    firc_update_deps_t update_deps = {
-        .loop = d.loop,
-        .dir = update_dir != NULL && update_dir[0] != 0 ? update_dir : FIRC_UPDATE_DIR,
-        .api_url = FIRC_UPDATE_API_URL,
-        .download_prefix = FIRC_UPDATE_DOWNLOAD_PREFIX,
-        .version = FIRC_VERSION,
-        .revision = FIRC_REVISION,
-        .target = FIRC_TARGET,
-        .sh = FIRC_SH_BIN,
-        .opkg = FIRC_OPKG_BIN,
-        .init = FIRC_INIT_SCRIPT,
-        .checked = firc_update_api_checked,
-        .ud = &update_ctx,
-    };
-    d.update = firc_update_new(&update_deps);
-    if (d.update == NULL) { FIRC_WARN("update: the checker could not be created; running without it"); }
-    update_ctx.update = d.update;
-    system_ctx.update = d.update;
     d.update_ctx = &update_ctx;
-    if (d.update != NULL && firc_loop_add_timer(d.loop, FIRC_UPDATE_FIRST_CHECK_MS, FIRC_UPDATE_CHECK_INTERVAL_MS,
-                                                on_update_timer, &d, &d.update_timer) != FIRC_OK) {
-        FIRC_WARN("update: the daily check could not be scheduled; checks run only on request");
-        d.update_timer = 0;
+    if (!disabled_at_start.disabled) {
+        const char *update_dir = getenv("FIRC_UPDATE_DIR");
+        firc_update_deps_t update_deps = {
+            .loop = d.loop,
+            .dir = update_dir != NULL && update_dir[0] != 0 ? update_dir : FIRC_UPDATE_DIR,
+            .api_url = FIRC_UPDATE_API_URL,
+            .download_prefix = FIRC_UPDATE_DOWNLOAD_PREFIX,
+            .version = FIRC_VERSION,
+            .revision = FIRC_REVISION,
+            .target = FIRC_TARGET,
+            .sh = FIRC_SH_BIN,
+            .opkg = FIRC_OPKG_BIN,
+            .init = FIRC_INIT_SCRIPT,
+            .checked = firc_update_api_checked,
+            .ud = &update_ctx,
+        };
+        d.update = firc_update_new(&update_deps);
+        if (d.update == NULL) { FIRC_WARN("update: the checker could not be created; running without it"); }
+        update_ctx.update = d.update;
+        system_ctx.update = d.update;
+        if (d.update != NULL && firc_loop_add_timer(d.loop, FIRC_UPDATE_FIRST_CHECK_MS, FIRC_UPDATE_CHECK_INTERVAL_MS,
+                                                    on_update_timer, &d, &d.update_timer) != FIRC_OK) {
+            FIRC_WARN("update: the daily check could not be scheduled; checks run only on request");
+            d.update_timer = 0;
+        }
     }
 
     if (firc_httpd_create(d.loop, &d.http_unix) != FIRC_OK) {

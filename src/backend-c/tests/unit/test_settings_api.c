@@ -938,6 +938,23 @@ TEST restart_answers_202_then_runs_the_script(void) {
     PASS();
 }
 
+/* Catches: restart through the TCP API spawning S99 when the disabled flag was present at startup. */
+TEST restart_is_refused_when_disabled_flag_was_present_at_start(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    char script[160], marker[160];
+    stand_in(h, script, sizeof(script), RECORDER);
+    snprintf(marker, sizeof(marker), "%s/restarted", h->dir);
+    h->ctx.self_restart_disabled = true;
+    cJSON *out = NULL;
+    ASSERT_EQ(403, do_request("POST", "/api/v1/system/restart", NULL, &out));
+    ASSERT_STR_EQ("self-restart is disabled by the package's disabled flag", item(out, "error")->valuestring);
+    cJSON_Delete(out);
+    ASSERT(slurp(marker) == NULL);
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: a second restart starting a second script while the first is stopping the daemon. */
 TEST a_second_restart_is_refused_while_one_is_under_way(void) {
     harness_t *h = harness_start();
@@ -1309,6 +1326,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_idle_window_is_not_a_setting);
     RUN_TEST(numeric_settings_round_trip_whole_through_the_api_and_the_file);
     RUN_TEST(restart_answers_202_then_runs_the_script);
+    RUN_TEST(restart_is_refused_when_disabled_flag_was_present_at_start);
     RUN_TEST(a_second_restart_is_refused_while_one_is_under_way);
     RUN_TEST(a_restart_that_could_not_start_can_be_asked_again);
     RUN_TEST(a_restart_that_did_not_stop_the_daemon_lapses);

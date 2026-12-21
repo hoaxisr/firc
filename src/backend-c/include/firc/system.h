@@ -22,6 +22,7 @@ typedef struct firc_system_ctx {
     const char *config_path; /* NULL makes a save a no-op write (still 200) */
     const char *config_version;
     const char *init_script; /* NULL is FIRC_INIT_SCRIPT; a test gives a stand-in */
+    bool self_restart_disabled; /* set at startup from the package's disabled flag */
     int64_t restart_started_ms; /* monotonic ms a restart was asked for, 0 if none; loop thread only */
     int64_t restart_timeout_ms; /* 0 takes FIRC_RESTART_TIMEOUT_MS; a test shortens it */
     uint16_t web_port; /* the WebUI's listening port, 0 if none */

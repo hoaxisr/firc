@@ -960,6 +960,20 @@ static bool restart_ran(const daemon_t *d) {
     return access(path, F_OK) == 0;
 }
 
+/* Catches: restart through the Unix API spawning S99 when the disabled flag was present at startup. */
+TEST restart_is_refused_on_unix_when_disabled_flag_was_present_at_start(void) {
+    static daemon_t d;
+    ASSERT(daemon_up(&d, g_api, "0.1.3", FIRC_TARGET, 1));
+    d.sys.self_restart_disabled = true;
+    cJSON *b = NULL;
+    ASSERT_EQ(403, request(&d, "POST", "/api/v1/system/restart", &b));
+    ASSERT(error_is(b, "self-restart is disabled by the package's disabled flag"));
+    cJSON_Delete(b);
+    sleep_ms(100);
+    ASSERT_FALSE(restart_ran(&d));
+    PASS();
+}
+
 /* Catches a restart let through while the package downloads or is checked, racing the hand-off to opkg. */
 TEST a_restart_is_refused_during_the_download_and_the_check(void) {
     static daemon_t d;
@@ -1097,6 +1111,7 @@ SUITE(update_api) {
     RUN_TEST(an_install_answers_202_and_the_status_moves_to_installing);
     RUN_TEST(each_refusal_has_its_status);
     RUN_TEST(an_install_is_refused_while_a_restart_is_under_way);
+    RUN_TEST(restart_is_refused_on_unix_when_disabled_flag_was_present_at_start);
     RUN_TEST(a_restart_is_refused_during_the_download_and_the_check);
     RUN_TEST(a_new_daemon_reports_an_install_it_did_not_start);
     RUN_TEST(an_interrupted_install_is_reported);

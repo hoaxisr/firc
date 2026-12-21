@@ -3792,7 +3792,11 @@ paths:
         update is downloaded, checked or installed (opkg restarts the daemon
         itself). If the
         script did not start or did not stop the daemon, the journal says so
-        and the request can be repeated.
+        and the request can be repeated. If the package's disabled flag
+        (`/opt/etc/firc/disabled`) was present when the daemon started, it never
+        self-restarts: the route answers 403 and starts nothing, through both
+        the Unix API and the WebUI. Creating or removing the flag while the
+        daemon runs does not change this until the next start.
       produces:
       - application/json
       responses:
@@ -3800,6 +3804,12 @@ paths:
           description: Accepted
           schema:
             $ref: '#/definitions/types.RestartRes'
+        "403":
+          description: >-
+            Forbidden -- the package's disabled flag was present when the
+            daemon started, so self-restart is disabled for this run
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
         "409":
           description: >-
             Conflict -- a restart is already in progress, or an update is
@@ -3822,6 +3832,11 @@ paths:
         last check for a newer release on GitHub. Asks nothing of GitHub:
         the check is the one held since the last POST
         /system/update/check or daily check, and is gone after a restart.
+        If the package's disabled flag (`/opt/etc/firc/disabled`) was present
+        when the daemon started, it creates no updater, worker or daily-check
+        timer; every /system/update* route answers 503 for that run. Creating
+        or removing the flag while the daemon runs takes effect only after the
+        next start.
       produces:
       - application/json
       responses:

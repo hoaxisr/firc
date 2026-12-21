@@ -530,6 +530,11 @@ bool firc_system_restart_under_way(firc_system_ctx_t *ctx) {
 static void handle_restart(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     (void)req;
     firc_system_ctx_t *ctx = ud;
+    if (ctx->self_restart_disabled) {
+        firc_http_res_write_error(res, 403,
+            "self-restart is disabled by the package's disabled flag");
+        return;
+    }
     if (ctx->update != NULL && firc_update_busy(ctx->update)) {
         firc_http_res_write_error(res, 409, "an update is being installed");
         return;
