@@ -3008,6 +3008,31 @@ TEST a_rule_edit_is_checked_the_way_every_other_path_is(void) {
     PASS();
 }
 
+TEST a_list_rule_edit_with_a_strategy_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(add_two_rule_group(h));
+    char first[16];
+    ASSERT(nth_rule_id(TWO, 0, first, sizeof(first)));
+    char patch[192];
+    snprintf(patch, sizeof(patch), "{\"rules\":[{\"id\":\"%s\",\"enable\":false,\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+             first);
+    cJSON *out = NULL;
+    int code = do_request("PATCH", TWO_RULES, patch, &out);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s", jstr(out, "error") != NULL ? jstr(out, "error") : "(none)");
+    cJSON_Delete(out);
+    out = NULL;
+    ASSERT_EQ(200, do_request("GET", TWO_RULES, NULL, &out));
+    bool untouched = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(jobj(out, "rules"), 0), "enable"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    ASSERT_EQ_FMT(400, code, "%d");
+    ASSERT_STR_EQ("a list rule has no strategy", msg);
+    ASSERT(untouched);
+    PASS();
+}
+
 /* Catches: an edit kept only in memory, or overrides written for rules nobody edited. */
 TEST patching_a_rule_writes_an_override(void) {
     harness_t *h = harness_start();
@@ -4927,6 +4952,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_rule_edit_body_is_all_or_nothing);
     RUN_TEST(a_rule_edit_is_checked_the_way_every_other_path_is);
     RUN_TEST(patching_a_rule_writes_an_override);
+    RUN_TEST(a_list_rule_edit_with_a_strategy_is_refused);
     RUN_TEST(a_second_edit_keeps_the_first);
     RUN_TEST(setting_the_type_back_to_the_guess_removes_the_override);
     RUN_TEST(agreeing_with_the_guess_leaves_the_rule_alone);

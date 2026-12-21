@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ctlmap.h"
+#include "ctlframe.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -12,7 +13,6 @@
 #define SLOTS (1u << 17)
 #define MAP_MAX 65536
 #define ASK_MAX 256
-#define CMD_LINES 4096
 #define CLOSE_MAX 16384
 #define CM_V6_CAP 4096
 
@@ -33,7 +33,7 @@ static struct {
     struct pfx close[CLOSE_MAX];
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = -1 };
 
-static struct pend g_buf[CMD_LINES];
+static struct pend g_buf[CTLFRAME_LINES];
 
 static uint32_t mask_of(int len) { return len ? htonl(~0u << (32 - len)) : 0; }
 
@@ -213,27 +213,23 @@ static int parse_close(const char *l, struct pend *p) {
     return 0;
 }
 
+struct gctx {
+    int (*parse)(const char *, struct pend *);
+    size_t n;
+};
+
+static int take_line(const char *l, void *ud) {
+    struct gctx *c = ud;
+    if (c->parse(l, &g_buf[c->n]) != 0) return -1;
+    c->n++;
+    return 0;
+}
+
 static int gather(FILE *in, char **line, size_t *cap, const char *what,
                   int (*parse)(const char *, struct pend *), size_t *bad) {
-    size_t n = 0, lineno = 0;
-    *bad = 0;
-    int ended = 0;
-    ssize_t len;
-    while ((len = getline(line, cap, in)) > 0) {
-        while (len > 0 && ((*line)[len - 1] == '\n' || (*line)[len - 1] == '\r')) (*line)[--len] = 0;
-        if (len == 0) { ended = 1; break; }
-        if (++lineno > CMD_LINES) continue;
-        if (parse(*line, &g_buf[n]) != 0) (*bad)++;
-        else n++;
-    }
-    if (!ended) {
-        fprintf(stderr, LOG_W "stdin closed in the middle of a %s command — it is dropped\n", what);
-        return -1;
-    }
-    if (lineno > CMD_LINES)
-        fprintf(stderr, LOG_W "a %s command over %d lines — the lines after that are left out\n",
-                what, CMD_LINES);
-    return (int)n;
+    struct gctx c = { parse, 0 };
+    if (ctlframe_read(in, line, cap, what, take_line, &c, bad) != 0) return -1;
+    return (int)c.n;
 }
 
 static void said_bad(const char *what, size_t bad) {

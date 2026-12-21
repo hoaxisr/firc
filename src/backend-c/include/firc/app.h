@@ -39,6 +39,7 @@
 #include "firc/keenetic_resolvers.h"
 #include "firc/keenetic_rci.h"
 #include "firc/ktcp.h"
+#include "firc/tpins.h"
 #include "firc/xtables.h"
 
 typedef struct firc_app firc_app_t;
@@ -241,6 +242,7 @@ firc_err_t firc_app_sync_group(firc_app_t *app, firc_ruleset_t *rs);
  * arrays from the call on. Saves groups.yaml beside save_path on success; *unsaved: only the save failed. */
 firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next, const char *save_path,
                                    const char *version, bool *unsaved);
+void firc_app_drop_hand_rules(const firc_ruleset_t *rs, firc_group_t *next);
 
 /* disables, frees and removes every group */
 void firc_app_clear_groups(firc_app_t *app);
@@ -399,6 +401,7 @@ typedef struct {
     void (*pushed)(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next, void *ud);
     int (*close)(uint8_t dev, const firc_nf_prefix_t *p, size_t n, void *ud);
     void *ud;
+    void (*pins)(uint8_t dev, const firc_ktcp_cmds_t *c, void *ud);
 } firc_app_ktcp_sink_t;
 
 /* Hands every completed pass's image to sink before its held answers are released, and a withdrawn tunnel group's
@@ -416,6 +419,16 @@ void firc_app_ktcp_closed(firc_app_t *app, uint8_t dev);
 void firc_app_ktcp_ready(firc_app_t *app, uint8_t dev);
 
 void firc_app_ktcp_due_for_test(firc_app_t *app); /* test seam: what the wait timer does when it fires */
+
+const firc_pin_table_t *firc_app_pin_table(const firc_app_t *app, uint8_t dev);
+
+size_t firc_app_pin_walked_for_test(const firc_app_t *app);
+size_t firc_app_clash_visits_for_test(void);
+void firc_app_set_finders_calloc_for_test(void *(*fn)(size_t n, size_t size));
+
+void firc_app_pin_issued(firc_app_t *app, firc_id_t group_id, const char *qname);
+const char *firc_app_pin_clash(const firc_app_t *app, const firc_group_t *g, const firc_rule_t *r, char *buf,
+                               size_t len);
 
 /* The image of the last completed pass, sorted by (dev, fake). Loop thread. */
 const firc_ktcp_image_t *firc_app_ktcp_image(const firc_app_t *app);

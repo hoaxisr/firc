@@ -128,8 +128,58 @@ typedef struct cf_group {
     uint64_t tag;
 } cf_group_t;
 
+typedef struct {
+    firc_id_t group;
+    firc_id_t rule;
+    bool has_rule;
+    char id[FIRC_PIN_ID_CAP];
+} clash_side_t;
+
+typedef struct {
+    char *name;
+    clash_side_t *sides;
+    size_t n;
+    uint8_t dev;
+    bool quic;
+    bool resolved;
+} pin_clash_t;
+
+typedef struct {
+    pin_clash_t *v;
+    size_t n, cap;
+    size_t unresolved;
+} clash_list_t;
+
+typedef struct {
+    firc_id_t group;
+    firc_id_t rule;
+    size_t clash;
+    size_t side;
+} clash_key_t;
+
+typedef struct {
+    clash_key_t *keys;
+    size_t n;
+    bool stale;
+} clash_index_t;
+
 struct firc_app {
     firc_lograte_t said_snapshot;
+    firc_lograte_t said_pins;
+    firc_lograte_t said_clash;
+    firc_pin_table_t pins[FIRC_KTCP_DEVICES];
+    size_t pin_walked;
+    bool pins_current;
+    char **pin_gone;
+    size_t n_pin_gone, cap_pin_gone;
+    clash_list_t clashes;
+    clash_list_t *clash_into;
+    clash_index_t *clash_idx;
+    firc_pin_group_t *pin_groups_v;
+    char (*pin_groups_ids)[FIRC_ID_STR_LEN];
+    size_t pin_groups_cap;
+    firc_ruleset_snapshot_t *pins_seen;
+    bool pins_redo;
     bool owed_full_sweep; /* a failed-to-report full pass asked for one more; cleared by the next landed report */
     firc_config_t *cfg;
     firc_app_config_t saved; /* what firc.conf holds; cfg->app is what the daemon RUNS, read at run time */
@@ -1788,21 +1838,47 @@ void firc_app_group_resolver(const firc_app_t *app, const firc_group_t *g, firc_
     }
 }
 
+static void pins_rebuild(firc_app_t *app);
+static void clash_list_free(clash_list_t *l);
+static void clashes_settle(firc_app_t *app, bool prune, bool all);
+static void pin_issued(void *ud, firc_id_t group_id, const char *qname);
+static void pin_gone(void *ud, const char *qname, const char *group_id);
+static void pins_gone_done(void *ud);
+
 static bool group_in_view(const firc_group_t *g, void *ud) {
     return firc_ruleset_in_view(firc_app_find_group_by_id(ud, g->id));
 }
 
-/* the DNS-matching snapshot alone; a capture reads this same snapshot fresh from the pipeline, no second holder */
+static bool on_desync(const firc_group_snapshot_t *g, void *ud) {
+    const firc_app_t *app = ud;
+    const firc_ruleset_t *rs = firc_app_find_group_by_id(app, g->id);
+    int dev = rs != NULL ? group_tunnel(app, rs) : -1;
+    return dev >= 0 && app->desync[dev];
+}
+
 static firc_err_t republish_dns_matching_only(firc_app_t *app) {
-    /* while running, the view is the groups actually in it (a failed enable is left out); before, the config is the view */
     firc_ruleset_snapshot_t *snap = app->running ? firc_ruleset_snapshot_build_where(app->cfg, group_in_view, app)
                                                  : firc_ruleset_snapshot_build(app->cfg);
     if (snap == NULL) { return FIRC_ERR_NOMEM; }
     app->snapshots_built++;
-    if (app->pipeline != NULL) {
-        firc_dns_pipeline_set_snapshot(app->pipeline, snap);
-    } else {
+    if (app->pipeline == NULL) {
         firc_ruleset_snapshot_free(snap);
+        return FIRC_OK;
+    }
+    bool pinned = firc_ruleset_snapshot_pinned(snap);
+    firc_ruleset_snapshot_t *seen = pinned ? firc_ruleset_snapshot_pins_copy(snap, on_desync, app) : NULL;
+    bool lost = pinned && seen == NULL;
+    bool repin = app->pins_redo || lost ||
+                 ((firc_ruleset_snapshot_pinned(app->pins_seen) || pinned) &&
+                  !firc_ruleset_snapshot_pins_same(app->pins_seen, seen));
+    firc_ruleset_snapshot_free(app->pins_seen);
+    app->pins_seen = seen;
+    app->pins_redo = lost;
+    firc_dns_pipeline_set_snapshot(app->pipeline, snap);
+    if (repin) {
+        pins_rebuild(app);
+    } else {
+        clashes_settle(app, true, true);
     }
     return FIRC_OK;
 }
@@ -1848,6 +1924,10 @@ firc_app_t *firc_app_create(const firc_app_deps_t *deps) {
     pthread_mutex_init(&app->snap_mu, NULL);
     pthread_mutex_init(&app->sync_mu, NULL);
     app->pipeline = deps->pipeline;
+    app->clash_idx = calloc(1, sizeof(*app->clash_idx));
+    if (app->pipeline != NULL) { firc_dns_pipeline_set_issued_fn(app->pipeline, pin_issued, app); }
+    const firc_fakeip_drop_hook_t drop_hook = {pin_gone, pins_gone_done, app};
+    firc_fakeip_set_drop_hook(app->pool, &drop_hook);
     app->config_path = deps->config_path;
     app->config_version = deps->config_version;
     app->lists_cache_dir = deps->lists_cache_dir;
@@ -1965,6 +2045,17 @@ void firc_app_destroy(firc_app_t *app) {
     free(app->retired);
     firc_ktcp_image_free(&app->pass_image);
     firc_ktcp_image_free(&app->last_image);
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { firc_pin_table_free(&app->pins[d]); }
+    if (app->pipeline != NULL) { firc_dns_pipeline_set_issued_fn(app->pipeline, NULL, NULL); }
+    firc_fakeip_set_drop_hook(app->pool, NULL);
+    for (size_t i = 0; i < app->n_pin_gone; i++) { free(app->pin_gone[i]); }
+    free(app->pin_gone);
+    clash_list_free(&app->clashes);
+    if (app->clash_idx != NULL) { free(app->clash_idx->keys); }
+    free(app->clash_idx);
+    free(app->pin_groups_v);
+    free(app->pin_groups_ids);
+    firc_ruleset_snapshot_free(app->pins_seen);
     pthread_mutex_destroy(&app->snap_mu);
     pthread_mutex_destroy(&app->sync_mu);
     firc_app_config_clear(&app->saved);
@@ -2294,7 +2385,13 @@ static bool hand_rules_refused(const firc_group_t *g, const firc_group_t *next) 
     const char *field = NULL;
     size_t idx = SIZE_MAX;
     return (firc_group_is_dns(g) && firc_group_dns_check(&probe, &field) != NULL) ||
-           firc_group_hosts_check(&probe, &field, &idx) != NULL;
+           firc_group_hosts_check(&probe, &field, &idx) != NULL ||
+           firc_group_strategy_check(&probe, &field, &idx) != NULL;
+}
+
+void firc_app_drop_hand_rules(const firc_ruleset_t *rs, firc_group_t *next) {
+    const firc_group_t *g = firc_ruleset_group(rs);
+    free_rules_not_in(next->rules, next->n_rules, g->rules, g->n_rules, true);
 }
 
 firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next, const char *save_path,
@@ -2302,7 +2399,7 @@ firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_gro
     *unsaved = false;
     firc_group_t *g = firc_ruleset_group_mut(rs);
     if (rules_listed_twice(next->rules, next->n_rules) || hand_rules_refused(g, next)) {
-        free_rules_not_in(next->rules, next->n_rules, g->rules, g->n_rules, true);
+        firc_app_drop_hand_rules(rs, next);
         return FIRC_ERR_INVAL;
     }
     firc_rule_t **old = g->rules;
@@ -6316,7 +6413,7 @@ static bool queued_redirected(const firc_app_t *app, uint32_t value, firc_id_t o
     return false;
 }
 
-static firc_err_t move_group_locked(firc_app_t *app, firc_id_t id, size_t to, bool blocked) {
+static firc_err_t move_group_locked(firc_app_t *app, firc_id_t id, size_t to, bool blocked, bool *moved) {
     firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
     if (rs == NULL || !firc_ruleset_routed(rs)) { return FIRC_ERR_NOENT; }
     const firc_group_t *g = firc_ruleset_group(rs);
@@ -6334,6 +6431,7 @@ static firc_err_t move_group_locked(firc_app_t *app, firc_id_t id, size_t to, bo
     char was[FIRC_IFACE_NAME_CAP];
     snprintf(was, sizeof(was), "%s", firc_ruleset_active_iface(rs));
     firc_err_t err = firc_ruleset_set_active(rs, to, blocked);
+    *moved = from != to;
     if (from != to) {
         char who[FIRC_ID_STR_LEN];
         firc_id_format(g->id, who);
@@ -6357,9 +6455,11 @@ static firc_err_t move_group_locked(firc_app_t *app, firc_id_t id, size_t to, bo
 }
 
 firc_err_t firc_app_move_group(firc_app_t *app, firc_id_t id, size_t to, bool blocked) {
+    bool moved = false;
     app_nf_enter(app);
-    firc_err_t err = move_group_locked(app, id, to, blocked);
+    firc_err_t err = move_group_locked(app, id, to, blocked, &moved);
     app_nf_leave(app);
+    if (moved) { pins_rebuild(app); }
     return err;
 }
 
@@ -6882,10 +6982,529 @@ void firc_app_pass_committed(firc_app_t *app, uint64_t gen) {
     if (app->proxy) { firc_dnsproxy_release(app->proxy, answer_ready, app); }
 }
 
+static size_t g_clash_visits;
+
+size_t firc_app_clash_visits_for_test(void) { return g_clash_visits; }
+
+static bool clash_live(const firc_app_t *app, const pin_clash_t *c) {
+    const firc_pin_row_t *row = firc_pin_table_find(&app->pins[c->dev], c->name);
+    return row != NULL && strcmp(c->quic ? row->quic : row->tcp, "!") == 0;
+}
+
+static void clash_free(pin_clash_t *c) {
+    free(c->name);
+    free(c->sides);
+}
+
+static void clash_list_free(clash_list_t *l) {
+    for (size_t i = 0; i < l->n; i++) { clash_free(&l->v[i]); }
+    free(l->v);
+    *l = (clash_list_t){0};
+}
+
+static void clash_index_dirty(firc_app_t *app) {
+    if (app->clash_idx != NULL) { app->clash_idx->stale = true; }
+}
+
+static void clashes_prune(firc_app_t *app) {
+    size_t w = 0;
+    for (size_t i = 0; i < app->clashes.n; i++) {
+        g_clash_visits++;
+        if (!clash_live(app, &app->clashes.v[i])) {
+            if (!app->clashes.v[i].resolved) { app->clashes.unresolved--; }
+            clash_free(&app->clashes.v[i]);
+            clash_index_dirty(app);
+            continue;
+        }
+        app->clashes.v[w++] = app->clashes.v[i];
+    }
+    app->clashes.n = w;
+}
+
+static int clash_cmp(const pin_clash_t *c, uint8_t dev, const char *name, bool quic) {
+    if (c->dev != dev) { return c->dev < dev ? -1 : 1; }
+    int k = strcmp(c->name, name);
+    if (k != 0) { return k; }
+    return c->quic == quic ? 0 : c->quic ? 1 : -1;
+}
+
+static size_t clash_at(const clash_list_t *l, uint8_t dev, const char *name, bool quic) {
+    size_t lo = 0, hi = l->n;
+    while (lo < hi) {
+        g_clash_visits++;
+        size_t mid = lo + (hi - lo) / 2;
+        if (clash_cmp(&l->v[mid], dev, name, quic) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static bool clash_sides_same(const pin_clash_t *c, const firc_pin_side_t *sides, size_t n) {
+    if (c->n != n) { return false; }
+    for (size_t i = 0; i < n; i++) {
+        if (!firc_id_equal(c->sides[i].group, sides[i].gs->id) || strcmp(c->sides[i].id, sides[i].id) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool clash_room(clash_list_t *l) {
+    if (l->n < l->cap) { return true; }
+    size_t cap = l->cap != 0 ? l->cap * 2 : 16;
+    pin_clash_t *v = realloc(l->v, cap * sizeof(*v));
+    if (v == NULL) { return false; }
+    l->v = v;
+    l->cap = cap;
+    return true;
+}
+
+static void clash_note(firc_app_t *app, uint8_t dev, const char *name, const firc_pin_side_t *sides, size_t n,
+                       bool quic) {
+    clash_list_t *into = app->clash_into != NULL ? app->clash_into : &app->clashes;
+    size_t at = clash_at(into, dev, name, quic);
+    bool had = at < into->n && clash_cmp(&into->v[at], dev, name, quic) == 0;
+    if (had && clash_sides_same(&into->v[at], sides, n)) { return; }
+    pin_clash_t c = {strdup(name), calloc(n, sizeof(clash_side_t)), n, dev, quic, false};
+    if (c.name == NULL || c.sides == NULL || (!had && !clash_room(into))) {
+        clash_free(&c);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        clash_side_t *side = &c.sides[i];
+        side->group = sides[i].gs->id;
+        snprintf(side->id, sizeof side->id, "%s", sides[i].id);
+    }
+    if (had) {
+        if (into->v[at].resolved) { into->unresolved++; }
+        clash_free(&into->v[at]);
+    } else {
+        memmove(&into->v[at + 1], &into->v[at], (into->n - at) * sizeof(*into->v));
+        into->n++;
+        into->unresolved++;
+    }
+    into->v[at] = c;
+    if (into == &app->clashes) { clash_index_dirty(app); }
+}
+
+static int key_cmp(const clash_key_t *x, const clash_key_t *y) {
+    int c = memcmp(x->group.b, y->group.b, sizeof x->group.b);
+    if (c == 0) { c = memcmp(x->rule.b, y->rule.b, sizeof x->rule.b); }
+    if (c == 0) { c = x->clash < y->clash ? -1 : x->clash > y->clash; }
+    return c;
+}
+
+static int key_qcmp(const void *a, const void *b) { return key_cmp(a, b); }
+
+static bool clash_keys_build(const firc_app_t *app) {
+    clash_index_t *idx = app->clash_idx;
+    if (idx == NULL) { return false; }
+    if (!idx->stale) { return true; }
+    size_t n = 0;
+    for (size_t i = 0; i < app->clashes.n; i++) {
+        for (size_t k = 0; k < app->clashes.v[i].n; k++) { n += app->clashes.v[i].sides[k].has_rule ? 1 : 0; }
+    }
+    clash_key_t *keys = n > 0 ? malloc(n * sizeof(*keys)) : NULL;
+    if (n > 0 && keys == NULL) { return false; }
+    size_t w = 0;
+    for (size_t i = 0; i < app->clashes.n; i++) {
+        const pin_clash_t *c = &app->clashes.v[i];
+        for (size_t k = 0; k < c->n; k++) {
+            if (c->sides[k].has_rule) { keys[w++] = (clash_key_t){c->sides[k].group, c->sides[k].rule, i, k}; }
+        }
+    }
+    if (n > 1) { qsort(keys, n, sizeof(*keys), key_qcmp); }
+    free(idx->keys);
+    idx->keys = keys;
+    idx->n = n;
+    idx->stale = false;
+    return true;
+}
+
+static const char *group_name_of(const firc_app_t *app, firc_id_t id) {
+    const firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
+    const char *name = rs != NULL ? firc_ruleset_group(rs)->name : NULL;
+    return name != NULL ? name : "";
+}
+
+static size_t clash_side_of(const pin_clash_t *c, const firc_group_t *g, const firc_rule_t *r) {
+    for (size_t k = 0; k < c->n; k++) {
+        const clash_side_t *s = &c->sides[k];
+        if (s->has_rule && firc_id_equal(s->group, g->id) && firc_id_equal(s->rule, r->id)) { return k; }
+    }
+    return c->n;
+}
+
+static const char *clash_say(const firc_app_t *app, const pin_clash_t *c, size_t k, char *buf, size_t len) {
+    if (k == c->n || !clash_live(app, c)) { return NULL; }
+    size_t o = 0;
+    while (o < c->n && strcmp(c->sides[o].id, c->sides[k].id) == 0) { o++; }
+    if (o == c->n) { return NULL; }
+    size_t lo = k < o ? k : o, hi = k < o ? o : k;
+    snprintf(buf, len, "name %s is pinned differently by groups %s and %s on %s", c->name,
+             group_name_of(app, c->sides[lo].group), group_name_of(app, c->sides[hi].group), app->tun_names[c->dev]);
+    return buf;
+}
+
+static size_t key_at(const clash_index_t *idx, const clash_key_t *want) {
+    size_t lo = 0, hi = idx->n;
+    while (lo < hi) {
+        g_clash_visits++;
+        size_t mid = lo + (hi - lo) / 2;
+        if (key_cmp(&idx->keys[mid], want) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+const char *firc_app_pin_clash(const firc_app_t *app, const firc_group_t *g, const firc_rule_t *r, char *buf,
+                               size_t len) {
+    if (app == NULL || g == NULL || r == NULL) { return NULL; }
+    if (!clash_keys_build(app)) {
+        for (size_t i = 0; i < app->clashes.n; i++) {
+            const pin_clash_t *c = &app->clashes.v[i];
+            const char *said = clash_say(app, c, clash_side_of(c, g, r), buf, len);
+            if (said != NULL) { return said; }
+        }
+        return NULL;
+    }
+    const clash_index_t *idx = app->clash_idx;
+    const clash_key_t want = {g->id, r->id, 0, 0};
+    for (size_t i = key_at(idx, &want); i < idx->n; i++) {
+        const clash_key_t *k = &idx->keys[i];
+        if (!firc_id_equal(k->group, g->id) || !firc_id_equal(k->rule, r->id)) { break; }
+        g_clash_visits++;
+        const char *said = clash_say(app, &app->clashes.v[k->clash], k->side, buf, len);
+        if (said != NULL) { return said; }
+    }
+    return NULL;
+}
+
+static void pin_conflict(void *ud, uint8_t dev, const char *name, const firc_pin_side_t *sides, size_t n, bool quic) {
+    firc_app_t *app = ud;
+    clash_note(app, dev, name, sides, n, quic);
+    const firc_pin_row_t *was = firc_pin_table_find(&app->pins[dev], name);
+    if (was != NULL && strcmp(quic ? was->quic : was->tcp, "!") == 0) { return; }
+    size_t o = 1;
+    while (o + 1 < n && strcmp(sides[o].id, sides[0].id) == 0) { o++; }
+    firc_lograte_say(&app->said_clash, 60000, FIRC_LOG_WARN, NULL,
+                     "name %s is pinned differently by groups %s and %s on %s; its %s fails closed", name,
+                     sides[0].gs->name, sides[o].gs->name, app->tun_names[dev], quic ? "quic" : "tcp");
+}
+
+static const firc_group_snapshot_t *snapshot_group(const firc_ruleset_snapshot_t *snap, firc_id_t id) {
+    for (size_t i = 0; i < snap->n_groups; i++) {
+        if (snap->groups[i] != NULL && firc_id_equal(snap->groups[i]->id, id)) { return snap->groups[i]; }
+    }
+    return NULL;
+}
+
+typedef struct {
+    firc_id_t group;
+    firc_rule_finder_t f;
+} side_finder_t;
+
+typedef struct {
+    side_finder_t *v;
+    size_t n, cap;
+} side_finders_t;
+
+static firc_rule_finder_t *finder_for(const firc_app_t *app, const firc_ruleset_snapshot_t *snap, side_finders_t *fs,
+                                      firc_id_t id) {
+    for (size_t i = 0; i < fs->n; i++) {
+        if (firc_id_equal(fs->v[i].group, id)) { return &fs->v[i].f; }
+    }
+    const firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
+    const firc_group_snapshot_t *gs = snap != NULL ? snapshot_group(snap, id) : NULL;
+    if ((rs == NULL && gs == NULL) || fs->n == fs->cap) { return NULL; }
+    side_finder_t *e = &fs->v[fs->n++];
+    e->group = id;
+    firc_rule_finder_init(&e->f, rs != NULL ? firc_ruleset_group(rs) : NULL, gs);
+    return &e->f;
+}
+
+static void *(*g_finders_calloc)(size_t n, size_t size) = calloc;
+
+void firc_app_set_finders_calloc_for_test(void *(*fn)(size_t n, size_t size)) {
+    g_finders_calloc = fn != NULL ? fn : calloc;
+}
+
+static void clash_resolve_one(firc_app_t *app, const firc_ruleset_snapshot_t *snap, side_finders_t *fs,
+                              pin_clash_t *c) {
+    for (size_t k = 0; k < c->n; k++) {
+        firc_rule_finder_t *f = finder_for(app, snap, fs, c->sides[k].group);
+        const firc_id_t *rule = f != NULL ? firc_rule_finder_first(f, c->name) : NULL;
+        c->sides[k].has_rule = rule != NULL;
+        if (rule != NULL) { c->sides[k].rule = *rule; }
+    }
+    if (!c->resolved) { app->clashes.unresolved--; }
+    c->resolved = true;
+    clash_index_dirty(app);
+}
+
+static bool finders_get(const firc_app_t *app, side_finders_t *fs) {
+    if (fs->v != NULL) { return true; }
+    fs->v = g_finders_calloc(app->n_rulesets, sizeof(side_finder_t));
+    fs->n = 0;
+    fs->cap = app->n_rulesets;
+    return fs->v != NULL;
+}
+
+static void finders_put(side_finders_t *fs) {
+    for (size_t i = 0; i < fs->n; i++) { firc_rule_finder_free(&fs->v[i].f); }
+    free(fs->v);
+}
+
+static void clashes_resolve(firc_app_t *app, bool all) {
+    if (app->clashes.n == 0 || (!all && app->clashes.unresolved == 0)) { return; }
+    side_finders_t fs = {0};
+    if (!finders_get(app, &fs)) { return; }
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(app);
+    for (size_t i = 0; i < app->clashes.n; i++) {
+        g_clash_visits++;
+        pin_clash_t *c = &app->clashes.v[i];
+        if (all || !c->resolved) { clash_resolve_one(app, snap, &fs, c); }
+    }
+    finders_put(&fs);
+}
+
+static void clashes_settle(firc_app_t *app, bool prune, bool all) {
+    if (prune) { clashes_prune(app); }
+    clashes_resolve(app, all);
+}
+
+static void clash_drop_at(firc_app_t *app, size_t at) {
+    clash_list_t *l = &app->clashes;
+    if (!l->v[at].resolved) { l->unresolved--; }
+    clash_free(&l->v[at]);
+    memmove(&l->v[at], &l->v[at + 1], (l->n - at - 1) * sizeof(*l->v));
+    l->n--;
+    clash_index_dirty(app);
+}
+
+static void clashes_settle_names(firc_app_t *app, uint8_t dev, const char *const *names, size_t n, bool prune) {
+    if (!prune && app->clashes.unresolved == 0) { return; }
+    side_finders_t fs = {0};
+    bool no_finders = false;
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(app);
+    for (size_t i = 0; i < n && app->clashes.n > 0; i++) {
+        for (int q = 0; q < 2; q++) {
+            size_t at = clash_at(&app->clashes, dev, names[i], q == 1);
+            if (at == app->clashes.n || clash_cmp(&app->clashes.v[at], dev, names[i], q == 1) != 0) { continue; }
+            pin_clash_t *c = &app->clashes.v[at];
+            if (prune && !clash_live(app, c)) {
+                clash_drop_at(app, at);
+                continue;
+            }
+            if (c->resolved || no_finders) { continue; }
+            no_finders = !finders_get(app, &fs);
+            if (!no_finders) { clash_resolve_one(app, snap, &fs, c); }
+        }
+    }
+    finders_put(&fs);
+    if (!no_finders) { clashes_resolve(app, false); }
+}
+
+typedef struct {
+    firc_pin_group_t *v;
+    char (*ids)[FIRC_ID_STR_LEN];
+    size_t n;
+    bool pinned;
+} pin_groups_t;
+
+static firc_err_t pin_groups(firc_app_t *app, pin_groups_t *out) {
+    *out = (pin_groups_t){0};
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(app);
+    if (!firc_ruleset_snapshot_pinned(snap) || app->n_rulesets == 0) { return FIRC_OK; }
+    if (app->n_rulesets > app->pin_groups_cap) {
+        firc_pin_group_t *v = realloc(app->pin_groups_v, app->n_rulesets * sizeof(*v));
+        if (v == NULL) { return FIRC_ERR_NOMEM; }
+        app->pin_groups_v = v;
+        char (*ids)[FIRC_ID_STR_LEN] = realloc(app->pin_groups_ids, app->n_rulesets * sizeof(*ids));
+        if (ids == NULL) { return FIRC_ERR_NOMEM; }
+        app->pin_groups_ids = ids;
+        app->pin_groups_cap = app->n_rulesets;
+    }
+    out->v = app->pin_groups_v;
+    out->ids = app->pin_groups_ids;
+    for (size_t i = 0; i < app->n_rulesets; i++) {
+        const firc_ruleset_t *rs = app->rulesets[i];
+        int dev = group_tunnel(app, rs);
+        if (!firc_ruleset_in_view(rs) || dev < 0 || !app->desync[dev]) { continue; }
+        const firc_group_snapshot_t *gs = snapshot_group(snap, firc_ruleset_group(rs)->id);
+        if (gs == NULL) { continue; }
+        firc_id_format(gs->id, out->ids[out->n]);
+        out->v[out->n] = (firc_pin_group_t){gs, out->ids[out->n], (uint8_t)dev};
+        out->pinned = out->pinned || gs->n_pins > 0;
+        out->n++;
+    }
+    return FIRC_OK;
+}
+
+static void pins_push(firc_app_t *app, firc_pin_table_t *next, bool pushed[FIRC_KTCP_DEVICES]) {
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) {
+        if (app->pins[d].n == 0 && next[d].n == 0) {
+            firc_pin_table_free(&next[d]);
+            continue;
+        }
+        firc_ktcp_cmds_t c = {0};
+        if (firc_pins_diff(&app->pins[d], &next[d], &c) != FIRC_OK) {
+            app->pins_current = false;
+            firc_lograte_say(&app->said_pins, 60000, FIRC_LOG_WARN, NULL,
+                             "no memory for the pinned names of %s; it keeps its last table", app->tun_names[d]);
+            firc_ktcp_cmds_free(&c);
+            firc_pin_table_free(&next[d]);
+            continue;
+        }
+        firc_pin_table_free(&app->pins[d]);
+        app->pins[d] = next[d];
+        pushed[d] = true;
+        if (c.n_cmds > 0 && app->ktcp_sink.pins != NULL) { app->ktcp_sink.pins((uint8_t)d, &c, app->ktcp_sink.ud); }
+        firc_ktcp_cmds_free(&c);
+    }
+}
+
+static void pins_say_rebuilt(const firc_app_t *app, const bool pushed[FIRC_KTCP_DEVICES]) {
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) {
+        if (!pushed[d]) { continue; }
+        size_t clashes = 0;
+        for (size_t i = 0; i < app->clashes.n; i++) { clashes += app->clashes.v[i].dev == d ? 1 : 0; }
+        FIRC_DEBUG("%s pins rebuilt, rows: %zu, clashes: %zu", app->tun_names[d], app->pins[d].n, clashes);
+    }
+}
+
+static bool pins_paused(firc_app_t *app) {
+    if (app->pipeline == NULL || firc_dns_pipeline_snapshot(app->pipeline) != NULL) { return false; }
+    app->pins_redo = true;
+    return true;
+}
+
+static void pins_rebuild(firc_app_t *app) {
+    if (pins_paused(app)) { return; }
+    pin_groups_t g;
+    firc_err_t err = pin_groups(app, &g);
+    firc_pin_table_t *next = err == FIRC_OK ? calloc(FIRC_KTCP_DEVICES, sizeof(*next)) : NULL;
+    if (err == FIRC_OK && next == NULL) { err = FIRC_ERR_NOMEM; }
+    clash_list_t fresh = {0};
+    app->clash_into = &fresh;
+    if (err == FIRC_OK && g.pinned) {
+        size_t walked = 0;
+        err = firc_pins_build(app->pool, g.v, g.n, next, pin_conflict, app, &walked);
+        app->pin_walked += walked;
+    }
+    app->clash_into = NULL;
+    if (err != FIRC_OK) {
+        clash_list_free(&fresh);
+        app->pins_current = false;
+        firc_lograte_say(&app->said_pins, 60000, FIRC_LOG_WARN, NULL,
+                         "no memory for the pinned names; every desync tunnel keeps its last table");
+    } else {
+        bool pushed[FIRC_KTCP_DEVICES] = {false};
+        pins_push(app, next, pushed);
+        clash_list_free(&app->clashes);
+        app->clashes = fresh;
+        clash_index_dirty(app);
+        clashes_settle(app, true, false);
+        pins_say_rebuilt(app, pushed);
+    }
+    free(next);
+}
+
+const firc_pin_table_t *firc_app_pin_table(const firc_app_t *app, uint8_t dev) {
+    return app != NULL && dev < FIRC_KTCP_DEVICES ? &app->pins[dev] : NULL;
+}
+
+size_t firc_app_pin_walked_for_test(const firc_app_t *app) { return app->pin_walked; }
+
+static firc_err_t pins_patch_dev(firc_app_t *app, const pin_groups_t *g, uint8_t dev, const char *const *names,
+                                 size_t n) {
+    firc_ktcp_cmds_t c = {0};
+    firc_err_t err = firc_pins_patch(app->pool, g->v, g->n, dev, names, n, &app->pins[dev], pin_conflict, app, &c);
+    clashes_settle_names(app, dev, names, n, err != FIRC_OK || c.n_cmds > 0);
+    if (err == FIRC_OK && c.n_cmds > 0) {
+        size_t lines = 0;
+        for (size_t i = 0; i < c.n_cmds; i++) { lines += c.counts[i]; }
+        FIRC_DEBUG("%s pins patched, lines: %zu", app->tun_names[dev], lines);
+        if (app->ktcp_sink.pins != NULL) { app->ktcp_sink.pins(dev, &c, app->ktcp_sink.ud); }
+    }
+    firc_ktcp_cmds_free(&c);
+    return err;
+}
+
+static void pins_patch_failed(firc_app_t *app) {
+    app->pins_current = false;
+    firc_lograte_say(&app->said_pins, 60000, FIRC_LOG_WARN, NULL,
+                     "no memory for the pinned names; they wait for the next pool change");
+}
+
+void firc_app_pin_issued(firc_app_t *app, firc_id_t group_id, const char *qname) {
+    if (app == NULL || qname == NULL || pins_paused(app)) { return; }
+    pin_groups_t g;
+    firc_err_t err = pin_groups(app, &g);
+    size_t i = 0;
+    while (err == FIRC_OK && i < g.n && !firc_id_equal(g.v[i].gs->id, group_id)) { i++; }
+    if (err == FIRC_OK && g.pinned && i < g.n) {
+        const char *one[] = {qname};
+        err = pins_patch_dev(app, &g, g.v[i].dev, one, 1);
+    }
+    if (err != FIRC_OK) { pins_patch_failed(app); }
+}
+
+static void pin_gone(void *ud, const char *qname, const char *group_id) {
+    (void)group_id;
+    firc_app_t *app = ud;
+    bool held = false;
+    for (int d = 0; d < FIRC_KTCP_DEVICES && !held; d++) { held = firc_pin_table_find(&app->pins[d], qname) != NULL; }
+    if (!held) { return; }
+    if (app->n_pin_gone == app->cap_pin_gone) {
+        size_t cap = app->cap_pin_gone != 0 ? app->cap_pin_gone * 2 : 16;
+        char **grown = realloc(app->pin_gone, cap * sizeof(*grown));
+        if (grown == NULL) {
+            pins_patch_failed(app);
+            return;
+        }
+        app->pin_gone = grown;
+        app->cap_pin_gone = cap;
+    }
+    char *copy = strdup(qname);
+    if (copy == NULL) {
+        pins_patch_failed(app);
+        return;
+    }
+    app->pin_gone[app->n_pin_gone++] = copy;
+}
+
+static void pins_gone_done(void *ud) {
+    firc_app_t *app = ud;
+    if (app->n_pin_gone == 0) { return; }
+    pin_groups_t g;
+    firc_err_t err = pins_paused(app) ? FIRC_OK : pin_groups(app, &g);
+    for (int d = 0; err == FIRC_OK && !app->pins_redo && d < FIRC_KTCP_DEVICES; d++) {
+        if (app->pins[d].n > 0) {
+            err = pins_patch_dev(app, &g, (uint8_t)d, (const char *const *)app->pin_gone, app->n_pin_gone);
+        }
+    }
+    for (size_t i = 0; i < app->n_pin_gone; i++) { free(app->pin_gone[i]); }
+    app->n_pin_gone = 0;
+    if (err != FIRC_OK) { pins_patch_failed(app); }
+}
+
+static void pin_issued(void *ud, firc_id_t group_id, const char *qname) { firc_app_pin_issued(ud, group_id, qname); }
+
 void firc_app_pool_changed(firc_app_t *app) {
     if (app == NULL) { return; }
+    if (!app->pins_current) {
+        app->pins_current = true;
+        pins_rebuild(app);
+    }
     firc_err_t err = firc_app_refresh_pool_snapshot(app);
-    if (err != FIRC_OK) { /* the old snapshot stays current; the next change retries the refresh */
+    if (err != FIRC_OK) {
         firc_lograte_say(&app->said_snapshot, 60000, FIRC_LOG_WARN, NULL, "failed to snapshot the address pool: %s",
                          firc_err_str(err));
     }
@@ -6960,6 +7579,8 @@ void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICE
          memcmp(app->tun_names, names, sizeof(app->tun_names)) == 0)) {
         return;
     }
+    bool pins_moved = memcmp(app->desync, desync, sizeof(app->desync)) != 0 ||
+                      memcmp(app->tun_names, names, sizeof(app->tun_names)) != 0;
     app_nf_enter(app);
     memcpy(app->ktcp_ports, ports, sizeof(app->ktcp_ports));
     memcpy(app->desync, desync, sizeof(app->desync));
@@ -6967,6 +7588,7 @@ void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICE
     app_request_more_locked(app);
     firc_app_republish_resolve_routes(app);
     app_nf_leave(app);
+    if (pins_moved) { pins_rebuild(app); }
 }
 
 void firc_app_set_local_wanted(firc_app_t *app, bool wanted) {

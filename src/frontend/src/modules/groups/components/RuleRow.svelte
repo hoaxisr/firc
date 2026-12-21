@@ -5,7 +5,9 @@
   function askTunnelsOnce() {
     if (tunnelsAsked) return;
     tunnelsAsked = true;
-    void loadTunnelDevices();
+    void loadTunnelDevices().then(() => {
+      if (!tunnelDevices.loaded) tunnelsAsked = false;
+    });
   }
 
   function askOnce() {

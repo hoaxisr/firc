@@ -23,6 +23,7 @@
 #include "../src/desync/dsyquic.h"
 #include "../src/desync/dsymem.h"
 #include "../src/desync/dsygolden.h"
+#include "../src/desync/dsystrat.h"
 #include "sockmark.h"
 
 struct ext {
@@ -1064,6 +1065,69 @@ static void bounded_play_gives_up_after_1s(void) {
           WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
 }
 
+static int row_of(struct dsy_mem *m, const char *name, struct dsy_top *out) {
+    struct dsy_top t[8];
+    size_t n = dsymem_recent(m, t, 8, wall_s());
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(t[i].host, name) == 0) {
+            *out = t[i];
+            return 1;
+        }
+    return 0;
+}
+
+static int user_slot_child(void) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
+    if (lo_up() != 0) return 77;
+    alarm(20);
+    char dir[] = "/tmp/dsylearnXXXXXX";
+    char path[300];
+    if (!mkdtemp(dir)) return 3;
+    snprintf(path, sizeof path, "%s/seven", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return 3;
+    fputs("--lua-desync=multisplit:pos=7", f);
+    fclose(f);
+    int loaded = dsystrat_load_dir(dir);
+    unlink(path);
+    rmdir(dir);
+    if (loaded != 1) return 4;
+    int s;
+    uint16_t port = start_listener(&s);
+    gate(1);
+    struct dsy_mem *m = dsymem_new(64);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 62, 1, 5, "ok", wall_s(), 0);
+    if (dsylearn_start(m, 0) != 0) return 5;
+    if (dsylearn_submit(DSY_TCP, "us.test", LO, port, mono_ms()) != 1) return 6;
+    struct dsy_top t;
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < 100 && !(row_of(m, "us.test", &t) && t.wins == 2); i++) sleep_ms(50);
+    dsylearn_stop();
+    dsymem_free(m);
+    stop_listener(s);
+    if (t.id != 62) return 7;
+    if (t.wins != 2) return 8;
+    return 0;
+}
+
+static void learner_plays_a_user_slot(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int rc = user_slot_child();
+        fflush(stdout);
+        _exit(rc);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+        printf("%-62s skipped (no user namespace)\n", "user_slot:");
+        return;
+    }
+    check("user_slot: the sweep plays slot 62 first and it wins again", 0,
+          WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
+}
+
 int main(void) {
     tls_probe_has_no_psk_no_early_data_no_ticket();
     two_probes_differ_in_random_and_keys();
@@ -1096,5 +1160,6 @@ int main(void) {
     changes_overflow_sets_a_flag_the_take_clears();
     card_rows_after_overflow_add_the_recent_rows();
     card_takes_learner_changes_before_memory();
+    learner_plays_a_user_slot();
     return unit_done("dsylearnmatch");
 }

@@ -23,12 +23,14 @@ typedef struct firc_rule {
     char *type;
     char *rule;
     bool enable;
-    char *proto; /* subnet/subnet6 only; NULL/"" = any protocol */
-    char *ports; /* NULL/"" = all ports */
+    char *proto;
+    char *ports;
     char *comment;
     char *autolist;
     bool autolist_by_domain;
     char *answer;
+    char *strategy_tcp;
+    char *strategy_quic;
 } firc_rule_t;
 
 /* Which client devices a group applies to; empty = every device. */
@@ -103,6 +105,9 @@ bool firc_group_no_fallback(const firc_group_t *g);
 bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
 const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx);
+bool firc_strategy_named(const char *id);
+bool firc_rule_has_strategy(const firc_rule_t *r);
+const char *firc_group_strategy_check(const firc_group_t *g, const char **field, size_t *rule_idx);
 const char *firc_group_via_check(const firc_group_t *g);
 /* "null", "nxdomain" or "refused". */
 const char *firc_block_answer_name(firc_block_answer_t a);

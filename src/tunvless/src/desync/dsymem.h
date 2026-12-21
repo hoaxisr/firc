@@ -4,7 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DSY_MEM_MAX 46
+#include "dsyuser.h"
+
+#define DSY_MEM_MAX (1 + DSY_BUILTIN_N + DSY_USER_MAX)
 #define DSYMEM_MAX_CONCURRENT 2
 #define DSYMEM_TTL_S (24 * 3600)
 
@@ -45,6 +47,7 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
                  uint64_t now_s);
 int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, double *score, uint64_t now_s);
 size_t dsymem_count(struct dsy_mem *m);
+void dsymem_set_idents(struct dsy_mem *m, const uint64_t *ident, int n);
 int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s);
 int dsymem_save_due(struct dsy_mem *m, const char *path, uint64_t now_monotonic_s, uint64_t now_wall_s,
                     int force);

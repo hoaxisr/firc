@@ -1695,8 +1695,9 @@ TEST preview_on_desync_409(void)
 
 #define DSY_LIVE "tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n  - id: a\n    device: tunvless1\n    sources:\n      - id: 0000000a\n        link: \"" LINK_A "\"\n"
 #define DSY_EVENTS                                                                                      \
-    "{\"type\":\"dsy\",\"key\":\"one.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000001,\"keys\":40}\n" \
-    "{\"type\":\"dsy\",\"key\":\"two.example\",\"id\":45,\"wins\":9,\"losses\":0,\"at\":1700000002,\"keys\":41}"
+    "{\"type\":\"dsy\",\"key\":\"three.test\",\"id\":\"user:my-cut\",\"wins\":2,\"losses\":0,\"at\":1700000000,\"keys\":39}\n" \
+    "{\"type\":\"dsy\",\"key\":\"one.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000001,\"keys\":40}\n" \
+    "{\"type\":\"dsy\",\"key\":\"two.example\",\"id\":\"golden:45\",\"wins\":9,\"losses\":0,\"at\":1700000002,\"keys\":41}"
 
 static bool wait_desync_keys(const char *id, int want, int ms)
 {
@@ -1739,9 +1740,11 @@ TEST desync_snapshot_200(void)
     ASSERT(wait_desync_keys("d", 41, 3000));
     cJSON *ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
-    ASSERT(same_json(ans, "{\"keys\":[{\"key\":\"two.example\",\"id\":45,\"wins\":9,\"losses\":0,\"at\":1700000002,"
+    ASSERT(same_json(ans, "{\"keys\":[{\"key\":\"two.example\",\"strategy\":\"golden:45\",\"wins\":9,\"losses\":0,\"at\":1700000002,"
                           "\"proto\":\"tcp\",\"closed\":false},"
-                          "{\"key\":\"one.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000001,"
+                          "{\"key\":\"one.example\",\"strategy\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000001,"
+                          "\"proto\":\"tcp\",\"closed\":false},"
+                          "{\"key\":\"three.test\",\"strategy\":\"user:my-cut\",\"wins\":2,\"losses\":0,\"at\":1700000000,"
                           "\"proto\":\"tcp\",\"closed\":false}]}"));
     cJSON_Delete(ans);
     unsetenv("FAKE_EVENTS");
@@ -1805,12 +1808,12 @@ TEST snapshot_carries_proto_and_closed(void)
     long fresh = (long)time(NULL) - 60;
     char ev[1024];
     snprintf(ev, sizeof ev,
-             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":4,\"wins\":2,\"losses\":1,\"at\":1700000001,\"keys\":3}\n"
-             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\","
+             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"golden:4\",\"wins\":2,\"losses\":1,\"at\":1700000001,\"keys\":3}\n"
+             "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\","
              "\"closed\":true,\"keys\":3}\n"
-             "{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\","
+             "{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\","
              "\"closed\":true,\"keys\":4}\n"
-             "{\"type\":\"dsy\",\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\","
+             "{\"type\":\"dsy\",\"key\":\"o.example\",\"id\":\"quic:2\",\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\","
              "\"keys\":77}",
              fresh);
     setenv("FAKE_MODE", "desync", 1);
@@ -1822,10 +1825,10 @@ TEST snapshot_carries_proto_and_closed(void)
     char want[1024];
     snprintf(want, sizeof want,
              "{\"keys\":["
-             "{\"key\":\"o.example\",\"id\":2,\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\",\"closed\":false},"
-             "{\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\",\"closed\":true},"
-             "{\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\",\"closed\":false},"
-             "{\"key\":\"q.example\",\"id\":4,\"wins\":2,\"losses\":1,\"at\":1700000001,\"proto\":\"tcp\",\"closed\":false}]}",
+             "{\"key\":\"o.example\",\"strategy\":\"quic:2\",\"wins\":5,\"losses\":0,\"at\":1700000003,\"proto\":\"quic\",\"closed\":false},"
+             "{\"key\":\"f.example\",\"strategy\":\"none\",\"wins\":0,\"losses\":25,\"at\":%ld,\"proto\":\"quic\",\"closed\":true},"
+             "{\"key\":\"q.example\",\"strategy\":\"none\",\"wins\":0,\"losses\":25,\"at\":1700000002,\"proto\":\"quic\",\"closed\":false},"
+             "{\"key\":\"q.example\",\"strategy\":\"golden:4\",\"wins\":2,\"losses\":1,\"at\":1700000001,\"proto\":\"tcp\",\"closed\":false}]}",
              fresh);
     ASSERT(same_json(ans, want));
     cJSON_Delete(ans);
@@ -1837,11 +1840,11 @@ TEST desync_snapshot_reports_via_rows(void)
 {
     setenv("FAKE_MODE", "desync", 1);
     setenv("FAKE_EVENTS",
-           "{\"type\":\"dsy\",\"key\":\"p.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":1700000001,\"keys\":5}\n"
-           "{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":3,\"wins\":2,\"losses\":1,\"at\":1700000002,\"via\":\"desync\",\"keys\":5}\n"
-           "{\"type\":\"dsy\",\"key\":\"l.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":1700000003,\"via\":\"fallback\","
+           "{\"type\":\"dsy\",\"key\":\"p.example\",\"id\":\"golden:2\",\"wins\":1,\"losses\":0,\"at\":1700000001,\"keys\":5}\n"
+           "{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":1,\"at\":1700000002,\"via\":\"desync\",\"keys\":5}\n"
+           "{\"type\":\"dsy\",\"key\":\"l.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":1700000003,\"via\":\"fallback\","
            "\"learning\":true,\"keys\":5}\n"
-           "{\"type\":\"dsy\",\"key\":\"r.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":1700000004,\"via\":\"fallback\","
+           "{\"type\":\"dsy\",\"key\":\"r.example\",\"id\":\"golden:4\",\"wins\":0,\"losses\":46,\"at\":1700000004,\"via\":\"fallback\","
            "\"retryAt\":1700001804,\"keys\":66}",
            1);
     ASSERT(hx_start(DSY_LIVE, 0) != NULL);
@@ -1849,13 +1852,13 @@ TEST desync_snapshot_reports_via_rows(void)
     cJSON *ans = NULL;
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
     ASSERT(same_json(ans, "{\"keys\":["
-                          "{\"key\":\"r.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":1700000004,\"proto\":\"tcp\","
+                          "{\"key\":\"r.example\",\"strategy\":\"golden:4\",\"wins\":0,\"losses\":46,\"at\":1700000004,\"proto\":\"tcp\","
                           "\"closed\":false,\"via\":\"fallback\",\"learning\":false,\"retryAt\":1700001804},"
-                          "{\"key\":\"l.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":1700000003,\"proto\":\"tcp\","
+                          "{\"key\":\"l.example\",\"strategy\":\"none\",\"wins\":0,\"losses\":0,\"at\":1700000003,\"proto\":\"tcp\","
                           "\"closed\":false,\"via\":\"fallback\",\"learning\":true,\"retryAt\":0},"
-                          "{\"key\":\"d.example\",\"id\":3,\"wins\":2,\"losses\":1,\"at\":1700000002,\"proto\":\"tcp\","
+                          "{\"key\":\"d.example\",\"strategy\":\"golden:3\",\"wins\":2,\"losses\":1,\"at\":1700000002,\"proto\":\"tcp\","
                           "\"closed\":false,\"via\":\"desync\",\"learning\":false,\"retryAt\":0},"
-                          "{\"key\":\"p.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":1700000001,\"proto\":\"tcp\","
+                          "{\"key\":\"p.example\",\"strategy\":\"golden:2\",\"wins\":1,\"losses\":0,\"at\":1700000001,\"proto\":\"tcp\","
                           "\"closed\":false}]}"));
     cJSON_Delete(ans);
     unsetenv("FAKE_EVENTS");

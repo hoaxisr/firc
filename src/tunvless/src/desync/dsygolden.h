@@ -1,6 +1,11 @@
 #ifndef STEER_DSYGOLDEN_H
 #define STEER_DSYGOLDEN_H
+#include <stddef.h>
 #include <stdint.h>
+
+#define DSY_GOLDEN_N 45
+#define DSY_SILVER_N 16
+#define DSY_BUILTIN_N (DSY_GOLDEN_N + DSY_SILVER_N)
 
 enum dsy_kind { DSY_FAKE = 1, DSY_MULTISPLIT, DSY_MULTIDISORDER, DSY_HOSTFAKESPLIT };
 
@@ -23,5 +28,8 @@ struct dsy_profile {
 };
 
 int dsy_golden(int number, struct dsy_profile *p);
+int dsy_parse_stage(const char *arg, const char *init, struct dsy_stage *s);
+size_t dsy_stage_canon(const struct dsy_stage *s, char *out, size_t cap);
+uint64_t dsy_profile_ident(const struct dsy_profile *p);
 
 #endif

@@ -13,6 +13,14 @@ static void group_snapshot_free(firc_group_snapshot_t *g)
     firc_matcher_free(g->matcher);
     firc_devsel_free(g->devices);
     firc_hosts_table_free(g->answers);
+    for (size_t i = 0; i < g->n_pins; i++) {
+        firc_rule_matcher_free(g->pins[i].m);
+        free(g->pins[i].type);
+        free(g->pins[i].text);
+        free(g->pins[i].tcp);
+        free(g->pins[i].quic);
+    }
+    free(g->pins);
     free(g);
 }
 
@@ -89,6 +97,53 @@ static answers_mode_t answers_mode(const firc_group_t *g)
     return ANSWERS_ROUTED;
 }
 
+static bool pin_rule_name(const firc_rule_t *r)
+{
+    return r->enable && r->type != NULL && strcmp(r->type, FIRC_RULE_SUBNET) != 0 &&
+           strcmp(r->type, FIRC_RULE_SUBNET6) != 0;
+}
+
+static bool rule_pinned(const firc_rule_t *r)
+{
+    return pin_rule_name(r) && (firc_strategy_named(r->strategy_tcp) || firc_strategy_named(r->strategy_quic));
+}
+
+static char *pin_copy(const char *id, bool *ok)
+{
+    if (!firc_strategy_named(id)) { return NULL; }
+    char *c = strdup(id);
+    *ok = *ok && c != NULL;
+    return c;
+}
+
+static firc_err_t pins_add(firc_group_snapshot_t *gs, const firc_group_t *g)
+{
+    bool any = false;
+    size_t n = 0;
+    for (size_t j = 0; j < g->n_rules; j++) {
+        any = any || rule_pinned(g->rules[j]);
+        n += pin_rule_name(g->rules[j]) ? 1 : 0;
+    }
+    if (!any) { return FIRC_OK; }
+    gs->pins = calloc(n, sizeof(*gs->pins));
+    if (gs->pins == NULL) { return FIRC_ERR_NOMEM; }
+    for (size_t j = 0; j < g->n_rules; j++) {
+        const firc_rule_t *r = g->rules[j];
+        if (!pin_rule_name(r)) { continue; }
+        firc_pin_rule_t *p = &gs->pins[gs->n_pins++];
+        bool ok = true;
+        p->rule = r->id;
+        p->m = firc_rule_matcher_new(r->type, r->rule != NULL ? r->rule : "");
+        p->type = strdup(r->type);
+        p->text = strdup(r->rule != NULL ? r->rule : "");
+        ok = p->type != NULL && p->text != NULL;
+        p->tcp = pin_copy(r->strategy_tcp, &ok);
+        p->quic = pin_copy(r->strategy_quic, &ok);
+        if (p->m == NULL || !ok) { return FIRC_ERR_NOMEM; }
+    }
+    return FIRC_OK;
+}
+
 static void entry_end(entry_build_t *b, firc_ruleset_snapshot_t *snap, firc_err_t err)
 {
     if (err != FIRC_OK) {
@@ -112,7 +167,7 @@ static firc_err_t append_group(firc_ruleset_snapshot_t *snap, const firc_group_t
         const firc_rule_t *r = g->rules[j];
         err = entry_add_rule(&b, mode, r->type, r->rule, r->answer, r->enable, false);
     }
-    /* list text is borrowed from the arena; a list free/replace must release the snapshot first */
+    if (err == FIRC_OK) { err = pins_add(b.gs, g); }
     for (size_t k = 0; err == FIRC_OK && k < g->n_lists; k++) {
         const firc_sub_rules_t *lr = &g->lists[k]->rules;
         for (size_t j = 0; err == FIRC_OK && j < lr->n; j++) {
@@ -122,6 +177,153 @@ static firc_err_t append_group(firc_ruleset_snapshot_t *snap, const firc_group_t
     }
     entry_end(&b, snap, err);
     return err;
+}
+
+bool firc_group_snapshot_pin(const firc_group_snapshot_t *g, const char *qname, const char **tcp,
+                             const char **quic)
+{
+    for (size_t i = 0; g != NULL && qname != NULL && i < g->n_pins; i++) {
+        const firc_pin_rule_t *p = &g->pins[i];
+        if (!firc_rule_matcher_match(p->m, qname)) { continue; }
+        *tcp = p->tcp;
+        *quic = p->quic;
+        return p->tcp != NULL || p->quic != NULL;
+    }
+    return false;
+}
+
+void firc_rule_finder_init(firc_rule_finder_t *f, const firc_group_t *g, const firc_group_snapshot_t *gs)
+{
+    *f = (firc_rule_finder_t){g, gs != NULL && gs->n_pins > 0 ? gs : NULL, NULL, 0};
+}
+
+const firc_id_t *firc_rule_finder_first(firc_rule_finder_t *f, const char *name)
+{
+    if (f->gs != NULL) {
+        for (size_t i = 0; i < f->gs->n_pins; i++) {
+            if (firc_rule_matcher_match(f->gs->pins[i].m, name)) { return &f->gs->pins[i].rule; }
+        }
+        return NULL;
+    }
+    if (f->g == NULL || f->g->n_rules == 0) { return NULL; }
+    if (f->m == NULL) { f->m = calloc(f->g->n_rules, sizeof(*f->m)); }
+    if (f->m == NULL) { return NULL; }
+    for (size_t i = 0; i < f->g->n_rules; i++) {
+        const firc_rule_t *r = f->g->rules[i];
+        if (!pin_rule_name(r)) { continue; }
+        if (i >= f->built) {
+            f->m[i] = firc_rule_matcher_new(r->type, r->rule != NULL ? r->rule : "");
+            f->built = i + 1;
+        }
+        if (f->m[i] != NULL && firc_rule_matcher_match(f->m[i], name)) { return &r->id; }
+    }
+    return NULL;
+}
+
+void firc_rule_finder_free(firc_rule_finder_t *f)
+{
+    for (size_t i = 0; f->m != NULL && i < f->built; i++) { firc_rule_matcher_free(f->m[i]); }
+    free(f->m);
+    f->m = NULL;
+    f->built = 0;
+}
+
+static bool text_same(const char *a, const char *b)
+{
+    return a == b || (a != NULL && b != NULL && strcmp(a, b) == 0);
+}
+
+static bool group_pins_same(const firc_group_snapshot_t *a, const firc_group_snapshot_t *b)
+{
+    if (!firc_id_equal(a->id, b->id) || a->n_pins != b->n_pins) { return false; }
+    for (size_t i = 0; i < a->n_pins; i++) {
+        const firc_pin_rule_t *p = &a->pins[i], *q = &b->pins[i];
+        if (!text_same(p->type, q->type) || !text_same(p->text, q->text) || !text_same(p->tcp, q->tcp) ||
+            !text_same(p->quic, q->quic)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool firc_ruleset_snapshot_pins_same(const firc_ruleset_snapshot_t *a, const firc_ruleset_snapshot_t *b)
+{
+    size_t na = a != NULL ? a->n_groups : 0, nb = b != NULL ? b->n_groups : 0;
+    if (na != nb) { return false; }
+    for (size_t i = 0; i < na; i++) {
+        if (a->groups[i] == NULL || b->groups[i] == NULL) {
+            if (a->groups[i] != b->groups[i]) { return false; }
+            continue;
+        }
+        if (!group_pins_same(a->groups[i], b->groups[i])) { return false; }
+    }
+    return true;
+}
+
+static char *dup_or_null(const char *s, bool *ok)
+{
+    if (s == NULL) { return NULL; }
+    char *c = strdup(s);
+    *ok = *ok && c != NULL;
+    return c;
+}
+
+static firc_group_snapshot_t *group_pins_copy(const firc_group_snapshot_t *g)
+{
+    firc_group_snapshot_t *c = calloc(1, sizeof(*c));
+    if (c == NULL) { return NULL; }
+    c->id = g->id;
+    c->block = -1;
+    if (g->n_pins == 0) { return c; }
+    c->pins = calloc(g->n_pins, sizeof(*c->pins));
+    bool ok = c->pins != NULL;
+    for (size_t i = 0; ok && i < g->n_pins; i++) {
+        const firc_pin_rule_t *p = &g->pins[i];
+        firc_pin_rule_t *q = &c->pins[c->n_pins++];
+        q->rule = p->rule;
+        q->type = dup_or_null(p->type, &ok);
+        q->text = dup_or_null(p->text, &ok);
+        q->tcp = dup_or_null(p->tcp, &ok);
+        q->quic = dup_or_null(p->quic, &ok);
+    }
+    if (!ok) {
+        group_snapshot_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+firc_ruleset_snapshot_t *firc_ruleset_snapshot_pins_copy(const firc_ruleset_snapshot_t *snap, firc_pins_keep_fn keep,
+                                                         void *ud)
+{
+    firc_ruleset_snapshot_t *c = calloc(1, sizeof(*c));
+    if (c == NULL) { return NULL; }
+    c->refs = 1;
+    if (snap == NULL || snap->n_groups == 0) { return c; }
+    c->groups = calloc(snap->n_groups, sizeof(*c->groups));
+    if (c->groups == NULL) {
+        free(c);
+        return NULL;
+    }
+    for (size_t i = 0; i < snap->n_groups; i++) {
+        const firc_group_snapshot_t *g = snap->groups[i];
+        if (g == NULL || (g->n_pins == 0 && !keep(g, ud))) { continue; }
+        c->groups[c->n_groups] = group_pins_copy(g);
+        if (c->groups[c->n_groups] == NULL) {
+            firc_ruleset_snapshot_free(c);
+            return NULL;
+        }
+        c->n_groups++;
+    }
+    return c;
+}
+
+bool firc_ruleset_snapshot_pinned(const firc_ruleset_snapshot_t *snap)
+{
+    for (size_t i = 0; snap != NULL && i < snap->n_groups; i++) {
+        if (snap->groups[i] != NULL && snap->groups[i]->n_pins > 0) { return true; }
+    }
+    return false;
 }
 
 const firc_group_snapshot_t *firc_ruleset_snapshot_owner(const firc_ruleset_snapshot_t *snap, const char *name,

@@ -52,6 +52,231 @@ static firc_group_t *shared_group(firc_config_t *cfg, uint8_t id, const char *na
     return g;
 }
 
+static firc_rule_t *pin_rule(uint8_t id, const char *type, const char *text, const char *tcp, const char *quic,
+                             bool enable)
+{
+    firc_rule_t *r = make_rule((firc_id_t){{9, id, 0, 0}}, type, text, enable);
+    if (tcp != NULL) { r->strategy_tcp = strdup(tcp); }
+    if (quic != NULL) { r->strategy_quic = strdup(quic); }
+    return r;
+}
+
+static const firc_group_snapshot_t *only_group(firc_config_t *cfg, firc_group_t *g, firc_ruleset_snapshot_t **snap)
+{
+    firc_config_add_group(cfg, g);
+    *snap = firc_ruleset_snapshot_build(cfg);
+    return *snap != NULL && (*snap)->n_groups == 1 ? (*snap)->groups[0] : NULL;
+}
+
+TEST an_unpinned_rule_above_a_pinned_one_exempts_its_names(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "domain", "www.example.com", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(2, "namespace", "example.com", "golden:3", NULL, true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    ASSERT(firc_ruleset_snapshot_pinned(snap));
+    const char *tcp = "x", *quic = "x";
+    ASSERT_FALSE(firc_group_snapshot_pin(gs, "www.example.com", &tcp, &quic));
+    ASSERT(firc_group_snapshot_pin(gs, "a.example.com", &tcp, &quic));
+    ASSERT_STR_EQ("golden:3", tcp);
+    ASSERT_EQ(NULL, quic);
+    ASSERT_FALSE(firc_group_snapshot_pin(gs, "other.test", &tcp, &quic));
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+static bool id_is(const firc_id_t *got, uint8_t a, uint8_t b)
+{
+    return got != NULL && firc_id_equal(*got, (firc_id_t){{a, b, 0, 0}});
+}
+
+TEST the_finder_names_the_first_enabled_name_rule_that_takes_a_name(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "subnet", "10.0.0.0/8", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(2, "domain", "x.test", NULL, NULL, false));
+    firc_group_add_rule(g, pin_rule(3, "namespace", "test", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(4, "domain", "x.test", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(5, "regex", "^r[0-9]+\\.other$", NULL, NULL, true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    ASSERT_EQ_FMT((size_t)0, gs->n_pins, "%zu");
+    firc_rule_finder_t f;
+    firc_rule_finder_init(&f, g, gs);
+    ASSERT(id_is(firc_rule_finder_first(&f, "x.test"), 9, 3));
+    ASSERT(id_is(firc_rule_finder_first(&f, "y.test"), 9, 3));
+    ASSERT(id_is(firc_rule_finder_first(&f, "r12.other"), 9, 5));
+    ASSERT_EQ(NULL, firc_rule_finder_first(&f, "x.other"));
+    firc_rule_finder_free(&f);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST the_finder_reads_a_pinned_group_from_its_snapshot(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "domain", "www.example.com", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(2, "namespace", "example.com", "golden:3", NULL, true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    firc_rule_finder_t f;
+    firc_rule_finder_init(&f, NULL, gs);
+    ASSERT(id_is(firc_rule_finder_first(&f, "www.example.com"), 9, 1));
+    ASSERT(id_is(firc_rule_finder_first(&f, "a.example.com"), 9, 2));
+    ASSERT_EQ(NULL, firc_rule_finder_first(&f, "other.test"));
+    firc_rule_finder_free(&f);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_pinned_rule_above_an_unpinned_one_takes_every_name(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(2, "namespace", "example.com", "golden:3", NULL, true));
+    firc_group_add_rule(g, pin_rule(1, "domain", "www.example.com", NULL, NULL, true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    const char *tcp = NULL, *quic = NULL;
+    ASSERT(firc_group_snapshot_pin(gs, "www.example.com", &tcp, &quic));
+    ASSERT_STR_EQ("golden:3", tcp);
+    tcp = NULL;
+    ASSERT(firc_group_snapshot_pin(gs, "a.example.com", &tcp, &quic));
+    ASSERT_STR_EQ("golden:3", tcp);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_list_rule_neither_decides_nor_exempts(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(2, "domain", "example.com", NULL, "quic:2", true));
+    test_group_set_list(g);
+    firc_strset(&g->lists[0]->url, "https://lists.test/l.txt");
+    firc_sub_rules_push(&g->lists[0]->rules, "example.com", FIRC_RULE_NAMESPACE, true, (firc_id_t){{9, 9, 0, 0}});
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    const char *tcp = "x", *quic = NULL;
+    ASSERT(firc_group_snapshot_pin(gs, "example.com", &tcp, &quic));
+    ASSERT_EQ(NULL, tcp);
+    ASSERT_STR_EQ("quic:2", quic);
+    ASSERT(firc_matcher_match(gs->matcher, "b.example.com"));
+    ASSERT_FALSE(firc_group_snapshot_pin(gs, "b.example.com", &tcp, &quic));
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST a_disabled_pinned_rule_decides_nothing(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "domain", "x.test", "golden:3", NULL, false));
+    firc_group_add_rule(g, pin_rule(2, "namespace", "x.test", NULL, "quic:2", true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    const char *tcp = "x", *quic = NULL;
+    ASSERT(firc_group_snapshot_pin(gs, "x.test", &tcp, &quic));
+    ASSERT_EQ(NULL, tcp);
+    ASSERT_STR_EQ("quic:2", quic);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+
+    firc_config_t off = make_cfg();
+    firc_group_t *h = make_group((firc_id_t){{2, 0, 0, 0}}, "h", true);
+    firc_group_add_rule(h, pin_rule(3, "domain", "x.test", "golden:3", NULL, false));
+    firc_group_add_rule(h, pin_rule(4, "domain", "y.test", NULL, NULL, true));
+    const firc_group_snapshot_t *hs = only_group(&off, h, &snap);
+    ASSERT(hs != NULL);
+    ASSERT_FALSE(firc_ruleset_snapshot_pinned(snap));
+    ASSERT_FALSE(firc_group_snapshot_pin(hs, "x.test", &tcp, &quic));
+    ASSERT_EQ_FMT((size_t)0, hs->n_pins, "%zu");
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&off);
+    PASS();
+}
+
+typedef struct {
+    const char *exempt;
+    const char *type;
+    const char *tcp;
+    const char *quic;
+    const char *plain;
+    bool extra;
+} pins_shape_t;
+
+static firc_ruleset_snapshot_t *shaped(pins_shape_t s, firc_config_t *cfg)
+{
+    *cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "domain", s.exempt, NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(2, s.type, "example.com", s.tcp, s.quic, true));
+    firc_config_add_group(cfg, g);
+    firc_group_t *h = make_group((firc_id_t){{2, 0, 0, 0}}, "h", true);
+    firc_group_add_rule(h, make_rule((firc_id_t){{2, 1, 0, 0}}, "namespace", s.plain, true));
+    firc_config_add_group(cfg, h);
+    if (s.extra) { firc_config_add_group(cfg, make_group((firc_id_t){{3, 0, 0, 0}}, "x", true)); }
+    return firc_ruleset_snapshot_build(cfg);
+}
+
+static bool same_as_base(pins_shape_t s)
+{
+    static const pins_shape_t base = {"www.example.com", "namespace", "golden:3", "quic:1", "plain.test", false};
+    firc_config_t ca, cb;
+    firc_ruleset_snapshot_t *a = shaped(base, &ca);
+    firc_ruleset_snapshot_t *b = shaped(s, &cb);
+    bool same = a != NULL && b != NULL && firc_ruleset_snapshot_pins_same(a, b);
+    firc_ruleset_snapshot_free(a);
+    firc_ruleset_snapshot_free(b);
+    firc_config_clear(&ca);
+    firc_config_clear(&cb);
+    return same;
+}
+
+TEST pins_compare_on_what_decides_a_name_and_nothing_else(void)
+{
+    ASSERT(same_as_base((pins_shape_t){"www.example.com", "namespace", "golden:3", "quic:1", "plain.test", false}));
+    ASSERT(same_as_base((pins_shape_t){"www.example.com", "namespace", "golden:3", "quic:1", "other.test", false}));
+    ASSERT_FALSE(same_as_base((pins_shape_t){"m.example.com", "namespace", "golden:3", "quic:1", "plain.test", false}));
+    ASSERT_FALSE(same_as_base((pins_shape_t){"www.example.com", "domain", "golden:3", "quic:1", "plain.test", false}));
+    ASSERT_FALSE(same_as_base((pins_shape_t){"www.example.com", "namespace", "golden:4", "quic:1", "plain.test", false}));
+    ASSERT_FALSE(same_as_base((pins_shape_t){"www.example.com", "namespace", "golden:3", NULL, "plain.test", false}));
+    ASSERT_FALSE(same_as_base((pins_shape_t){"www.example.com", "namespace", "golden:3", "quic:1", "plain.test", true}));
+    ASSERT(firc_ruleset_snapshot_pins_same(NULL, NULL));
+    PASS();
+}
+
+TEST an_empty_strategy_text_is_no_pin(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "domain", "x.test", "", "", true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    ASSERT_FALSE(firc_ruleset_snapshot_pinned(snap));
+    const char *tcp = NULL, *quic = NULL;
+    ASSERT_FALSE(firc_group_snapshot_pin(gs, "x.test", &tcp, &quic));
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 /* Catches: the boot wait for the device map kept when no enabled group selects devices, or skipped when one does. */
 TEST only_an_enabled_group_with_a_selector_needs_the_device_map(void)
 {
@@ -1169,5 +1394,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_routing_group_without_fallback_is_no_fallback);
     RUN_TEST(a_tunnel_off_group_is_never_no_fallback);
     RUN_TEST(a_block_hosts_or_blackhole_group_is_never_no_fallback);
+    RUN_TEST(an_unpinned_rule_above_a_pinned_one_exempts_its_names);
+    RUN_TEST(the_finder_names_the_first_enabled_name_rule_that_takes_a_name);
+    RUN_TEST(the_finder_reads_a_pinned_group_from_its_snapshot);
+    RUN_TEST(a_pinned_rule_above_an_unpinned_one_takes_every_name);
+    RUN_TEST(a_list_rule_neither_decides_nor_exempts);
+    RUN_TEST(a_disabled_pinned_rule_decides_nothing);
+    RUN_TEST(an_empty_strategy_text_is_no_pin);
+    RUN_TEST(pins_compare_on_what_decides_a_name_and_nothing_else);
     GREATEST_MAIN_END();
 }

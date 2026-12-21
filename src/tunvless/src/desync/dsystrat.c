@@ -1,0 +1,83 @@
+#include "dsystrat.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "dsyqgold.h"
+
+#define USER_BASE (1 + DSY_BUILTIN_N)
+
+static struct dsy_user g_user[DSY_USER_MAX];
+static char g_name[DSY_USER_MAX][33];
+static int g_n;
+
+int dsystrat_load_dir(const char *dir) {
+    g_n = 0;
+    if (!dir) return 0;
+    size_t n = dsy_user_scan(dir, g_name, g_user, DSY_USER_MAX);
+    if (n == (size_t)-1) return -1;
+    g_n = (int)n;
+    return g_n;
+}
+
+int dsystrat_tcp_count(void) { return USER_BASE + g_n; }
+
+int dsystrat_tcp(int slot, struct dsy_profile *out) {
+    if (slot < 0 || slot >= USER_BASE + g_n || !out) return -1;
+    if (slot == 0) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    if (slot < USER_BASE) return dsy_golden(slot, out);
+    *out = g_user[slot - USER_BASE].prof;
+    return 0;
+}
+
+int dsystrat_id(enum dsy_proto p, int slot, char *out, size_t cap) {
+    int n;
+    if (!out || slot < 0) return -1;
+    if (slot == 0)
+        n = snprintf(out, cap, "none");
+    else if (p == DSY_QUIC)
+        n = slot <= DSY_QCAT_MAX ? snprintf(out, cap, "quic:%d", slot) : -1;
+    else if (slot <= DSY_GOLDEN_N)
+        n = snprintf(out, cap, "golden:%d", slot);
+    else if (slot < USER_BASE)
+        n = snprintf(out, cap, "silver:%d", slot - DSY_GOLDEN_N);
+    else if (slot < USER_BASE + g_n)
+        n = snprintf(out, cap, "user:%s", g_name[slot - USER_BASE]);
+    else
+        n = -1;
+    return n >= 0 && (size_t)n < cap ? 0 : -1;
+}
+
+static int number_in(const char *s, int max) {
+    int v = 0;
+    if (*s < '1' || *s > '9') return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + (*s - '0');
+        if (v > max) return -1;
+    }
+    return v;
+}
+
+int dsystrat_find(enum dsy_proto p, const char *id) {
+    int v;
+    if (!id) return -1;
+    if (strcmp(id, "none") == 0) return 0;
+    if (p == DSY_QUIC) return strncmp(id, "quic:", 5) == 0 ? number_in(id + 5, DSY_QCAT_MAX) : -1;
+    if (strncmp(id, "golden:", 7) == 0) return number_in(id + 7, DSY_GOLDEN_N);
+    if (strncmp(id, "silver:", 7) == 0) return (v = number_in(id + 7, DSY_SILVER_N)) < 0 ? -1 : DSY_GOLDEN_N + v;
+    if (strncmp(id, "user:", 5) != 0) return -1;
+    for (int i = 0; i < g_n; i++)
+        if (strcmp(g_name[i], id + 5) == 0) return USER_BASE + i;
+    return -1;
+}
+
+uint64_t dsystrat_ident(int slot) {
+    struct dsy_profile g;
+    if (slot >= USER_BASE && slot < USER_BASE + g_n) return g_user[slot - USER_BASE].ident;
+    if (slot < 1 || slot >= USER_BASE || dsy_golden(slot, &g) != 0) return 0;
+    return dsy_profile_ident(&g);
+}

@@ -1745,8 +1745,20 @@ definitions:
       rule:
         example: example.com
         type: string
+      strategy:
+        $ref: '#/definitions/types.RuleStrategy'
       type:
         example: domain
+        type: string
+    type: object
+  types.RuleStrategy:
+    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:16` or `user:<name>`; `quic` is `none` or `quic:1`..`quic:24`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
+    properties:
+      quic:
+        example: quic:2
+        type: string
+      tcp:
+        example: golden:3
         type: string
     type: object
   types.RuleRes:
@@ -1784,6 +1796,12 @@ definitions:
       rule:
         example: example.com
         type: string
+      strategy:
+        $ref: '#/definitions/types.RuleStrategy'
+      strategyError:
+        description: 'Read-only, present only on a pinned rule whose pin cannot play now: `strategy <id> does not exist` or `no desync tunnel in the group''s interfaces`.'
+        example: strategy user:gone does not exist
+        type: string
       type:
         example: domain
         type: string
@@ -1796,7 +1814,7 @@ definitions:
         type: array
     type: object
   types.SubRuleReq:
-    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule`, `proto`, `ports` or `answer` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern is 400 with the rule''s name.'
+    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule`, `proto`, `ports`, `answer` or `strategy` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern is 400 with the rule''s name.'
     properties:
       enable:
         example: false
@@ -2710,6 +2728,59 @@ definitions:
           $ref: '#/definitions/types.TunnelProbeRow'
         type: array
     type: object
+  types.StrategiesRes:
+    properties:
+      strategies:
+        items:
+          $ref: '#/definitions/types.StrategyRow'
+        type: array
+    type: object
+  types.StrategyAddReq:
+    properties:
+      name:
+        description: '1 to 32 of a-z 0-9 _ -, starting with a letter or digit'
+        example: mine
+        type: string
+      text:
+        example: '--lua-desync=multisplit:pos=1,midsld'
+        type: string
+    required:
+    - name
+    - text
+    type: object
+  types.StrategyAddRes:
+    properties:
+      id:
+        example: user:mine
+        type: string
+    type: object
+  types.StrategyRow:
+    properties:
+      error:
+        description: 'Only on a user file that cannot be used: why'
+        type: string
+      id:
+        description: 'none, golden:<n>, silver:<n>, quic:<n> or user:<name>; empty for a file whose name breaks the rule'
+        example: golden:1
+        type: string
+      kind:
+        enum:
+        - none
+        - golden
+        - silver
+        - user
+        - quic
+        type: string
+      name:
+        description: 'The file name of a user strategy; empty for a built-in'
+        type: string
+      note:
+        description: 'Only on a user file: what of the pasted text was ignored'
+        type: string
+      text:
+        description: 'The stages of a built-in in canonical form, one per line; a user file as stored; empty for none and quic'
+        type: string
+    type: object
   types.DesyncMemoryGroup:
     properties:
       id:
@@ -2743,10 +2814,6 @@ definitions:
         description: 'QUIC only: every QUIC strategy failed, the name goes over TCP until the memory expires; false once at is more than 24 hours past'
         example: false
         type: boolean
-      id:
-        description: 'Leading strategy, 0 to 45 for tcp, 0 to 24 for quic; with wins 0 the most tried one'
-        example: 7
-        type: integer
       key:
         example: example.org
         type: string
@@ -2767,6 +2834,10 @@ definitions:
         description: 'Only with via: Unix seconds when the learner may try the name again after finding no strategy; 0 when it does not wait'
         example: 0
         type: integer
+      strategy:
+        description: 'Leading strategy: none, golden:<1..45>, silver:<1..16> or user:<name> for tcp; none or quic:<1..24> for quic; with wins 0 the most tried one'
+        example: golden:7
+        type: string
       via:
         description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback'
         enum:
@@ -4863,6 +4934,97 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Clear a desync tunnel''s learned strategies'
+      tags:
+      - tunnels
+  /api/v1/strategies:
+    get:
+      description: 'Lists the desync strategies: none, golden:<1..45>, silver:<1..16> and quic:<1..24> in that order, then one row per file in the strategies directory in name order, a file that cannot be used with its reason'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategiesRes'
+        "500":
+          description: 'Internal Server Error -- the strategies directory cannot be read (the system error, e.g. "Not a directory")'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'List desync strategies'
+      tags:
+      - tunnels
+    post:
+      consumes:
+      - application/json
+      description: 'Stores a user strategy pasted as zapret2 options and restarts every running desync tunnel'
+      parameters:
+      - description: 'Name and text'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.StrategyAddReq'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/types.StrategyAddRes'
+        "400":
+          description: 'Bad Request -- the name breaks the naming rule, the text is over 16384 bytes, or a stage the engine cannot run (the parameter named)'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- the name is taken, the same strategy exists ("same strategy as golden:1"), or 32 user strategies are stored'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- the file cannot be written (the system error), or no memory for the answer (nothing stored)'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Add a user strategy'
+      tags:
+      - tunnels
+  /api/v1/strategies/{name}:
+    delete:
+      description: 'Removes a user strategy file and restarts every running desync tunnel; refused while a group''s rule is pinned to it'
+      parameters:
+      - description: 'File name of the strategy'
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "400":
+          description: 'Bad Request -- not a strategy file name, or not a regular file'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- no strategy with that name'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- rules are pinned to it ("strategy x is pinned by groups a, b", in config order)'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- the file cannot be removed (the system error)'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Delete a user strategy'
       tags:
       - tunnels
 securityDefinitions:

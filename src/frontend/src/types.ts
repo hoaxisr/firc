@@ -272,7 +272,7 @@ export type DesyncGroup = { id: string; name: string; keys: string[] };
 
 export type DesyncKey = {
   key: string;
-  id: number;
+  strategy: string;
   wins: number;
   losses: number;
   at: number;

@@ -18,11 +18,13 @@
 #include "dsycat.h"
 #include "dsydsm.h"
 #include "dsygolden.h"
+#include "dsystrat.h"
 #include "dsyhello.h"
 #include "dsyflow.h"
 #include "dsyquic.h"
 #include "dsyqplay.h"
 #include "dsylearn.h"
+#include "dsypin.h"
 #include "../control.h"
 #include "sockmark.h"
 
@@ -41,7 +43,7 @@
 
 enum dsy_phase { PH_HOLD, PH_PASS, PH_PLAYED, PH_RELAY, PH_SEAL, PH_DEAD, PH_WAIT, PH_REFUSE };
 enum dsy_replay { RP_NONE, RP_PLAY, RP_PASS, RP_DIAL, RP_FALL };
-enum dsy_path { DP_RACE, DP_LEARNED, DP_FALLBACK };
+enum dsy_path { DP_RACE, DP_LEARNED, DP_FALLBACK, DP_PINNED };
 
 struct dsy_quic {
     uint8_t held[DSYQ_HELD_MAX][UDP_DGRAM_MAX];
@@ -71,6 +73,7 @@ struct dsy_sess {
     uint8_t dfb;
     uint32_t fb_gen;
     uint8_t path;
+    uint8_t pinned;
     uint8_t udp;
     uint16_t port;
     int sock_ttl;
@@ -201,16 +204,19 @@ static const char *dsy_safe_host(const char *sni, char *host, size_t cap) {
     return i ? host : "(no name)";
 }
 
-static void dsy_log_line(const char *sni, enum dsy_proto p, uint8_t id, const char *verdict, const char *reason,
-                         uint64_t latency_ms) {
-    char host[256];
-    fprintf(stderr, "tunvless[debug]: desync %s: %sstrategy %u %s (%s) in %llu ms\n",
-            dsy_safe_host(sni, host, sizeof host), p == DSY_QUIC ? "quic " : "", id, verdict, reason,
+static void dsy_log_line(const char *sni, const char *how, enum dsy_proto p, int slot, const char *verdict,
+                         const char *reason, uint64_t latency_ms) {
+    char host[256], id[48] = "?";
+    dsystrat_id(p, slot, id, sizeof id);
+    fprintf(stderr, "tunvless[debug]: desync %s: %s%sstrategy %s %s (%s) in %llu ms\n",
+            dsy_safe_host(sni, host, sizeof host), how, p == DSY_QUIC ? "quic " : "", id, verdict, reason,
             (unsigned long long)latency_ms);
 }
 
 static void dsy_log_attempt(const struct dsy_sess *s, const char *verdict, const char *reason, uint64_t latency_ms) {
-    dsy_log_line(s->cat.sni, s->cat.proto, dsy_cur_id(s), verdict, reason, latency_ms);
+    int pinned = s->path == DP_PINNED;
+    dsy_log_line(s->cat.sni, pinned ? "pinned " : "", s->cat.proto, pinned ? s->cat.order[0] : dsy_cur_id(s), verdict,
+                 reason, latency_ms);
 }
 
 static void dsy_log_dial(const char *sni, const char *why, uint64_t ms) {
@@ -278,16 +284,24 @@ static int dsy_to_fallback(struct dsy_sess *s) {
     return SEND_REDIAL;
 }
 
+static int dsy_qshut(struct dsy_sess *s) {
+    free(s->q);
+    s->q = NULL;
+    s->phase = PH_REFUSE;
+    s->replay = RP_NONE;
+    s->deferred = 1;
+    return SEND_REDIAL;
+}
+
 static int dsy_fallback_lost(struct dsy_sess *s, const char *reason) {
     dsy_log_fallback(s, "loss", reason);
     dsy_drop_fd(s);
-    if (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s())) {
-        free(s->q);
-        s->q = NULL;
-        s->phase = PH_REFUSE;
-        s->replay = RP_NONE;
-        s->deferred = 1;
-        return SEND_REDIAL;
+    if (s->pinned || (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s()))) {
+        if (!s->udp) {
+            s->phase = PH_DEAD;
+            return SEND_FATAL;
+        }
+        return dsy_qshut(s);
     }
     dsy_enter_race(s);
     s->replay = RP_PLAY;
@@ -427,6 +441,10 @@ static int dsy_play_current(struct dsy_sess *s) {
         int e = errno;
         dsy_set_nonblock(s->fd);
         if (rc == -2 || rc == DSY_ENOTS || (rc == -1 && e == EMSGSIZE)) {
+            if (s->path == DP_PINNED) {
+                dsy_cat_fail(s, "play");
+                return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
+            }
             s->cat.cur++;
             continue;
         }
@@ -443,6 +461,7 @@ static int dsy_play_current(struct dsy_sess *s) {
 }
 
 static int dsy_after_loss(struct dsy_sess *s, enum dsy_ev ev) {
+    if (s->path == DP_PINNED) return dsy_fallback_up() ? dsy_to_fallback(s) : dsy_retry_or_fail(s, DSY_ACT_FAIL_RESET);
     if (s->path == DP_LEARNED) {
         if (dsy_fallback_up()) return dsy_to_fallback(s);
         s->path = DP_RACE;
@@ -463,6 +482,8 @@ static int dsy_fallback_send(struct dsy_sess *s, uint64_t t0) {
 static int dsy_qpass(struct dsy_sess *s);
 static int dsy_qplay(struct dsy_sess *s);
 static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0);
+static int dsy_play_pinned(struct dsy_sess *s, const char *sni, uint8_t slot);
+static int dsy_qafter_loss(struct dsy_sess *s);
 
 static void dsy_dial_loss(const char *sni, int rc, uint64_t lat) {
     const char *why = dsycat_dial_reason(rc);
@@ -470,7 +491,7 @@ static void dsy_dial_loss(const char *sni, int rc, uint64_t lat) {
         dsy_log_dial(sni, NULL, lat);
         return;
     }
-    dsy_log_line(sni, DSY_TCP, 0, "loss", why, lat);
+    dsy_log_line(sni, "", DSY_TCP, 0, "loss", why, lat);
     dsymem_record_host(g_mem, DSY_TCP, sni, 0, 0, (uint32_t)lat, why, dsy_now_s());
 }
 
@@ -486,7 +507,18 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
         if (dr != 0) {
             if (how == RP_FALL) {
                 s->arm_ms = t0;
-                dsy_fallback_lost(s, "connect");
+                if (dsy_fallback_lost(s, "connect") != SEND_REDIAL) return dr;
+                continue;
+            }
+            if (s->path == DP_PINNED) {
+                const char *why = dsycat_dial_reason(dr);
+                dsy_log_attempt(s, "loss", why ? why : "local", dsy_now_ms() - t0);
+                if (dsy_fallback_up()) {
+                    dsy_to_fallback(s);
+                    continue;
+                }
+                if (!s->udp) return dr;
+                dsy_qshut(s);
                 continue;
             }
             if (s->udp) {
@@ -524,6 +556,13 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
     }
 }
 
+static int dsy_pin(enum dsy_proto p, const char *sni, uint8_t *slot) {
+    uint8_t tcp, quic;
+    if (dsypin_count() == 0 || !dsypin_lookup(sni, &tcp, &quic)) return 0;
+    *slot = p == DSY_QUIC ? quic : tcp;
+    return *slot != DSYPIN_AUTO;
+}
+
 static void dsy_connect_failed(const void *ctx, void *sess, int cfd, int rc) {
     (void)ctx;
     struct dsy_sess *s = sess;
@@ -535,6 +574,8 @@ static void dsy_connect_failed(const void *ctx, void *sess, int cfd, int rc) {
     char sni[256];
     dsy_sni(&h, s->flight, sni, sizeof sni);
     for (char *p = sni; *p; p++) *p = (char)tolower((unsigned char)*p);
+    uint8_t slot;
+    if (dsy_pin(DSY_TCP, sni, &slot)) return;
     dsy_dial_loss(sni, rc, s->dial_ms ? dsy_now_ms() - s->dial_ms : 0);
 }
 
@@ -577,6 +618,7 @@ static void dsy_clear(void *sess) {
     s->deferred = 0;
     s->dfb = 0;
     s->path = DP_RACE;
+    s->pinned = 0;
     s->udp = 0;
     s->q = NULL;
     s->phase = PH_HOLD;
@@ -623,6 +665,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->dfb = (uint8_t)(g_fallback_mark && !k->v6 && (!udp || s->q));
     s->deferred = s->dfb;
     s->path = DP_RACE;
+    s->pinned = 0;
     s->fsm.st = k->v6 ? DSY_PASS : DSY_HOLD;
     s->fsm.attempts_left = 1;
     s->hold_due_ms = dsy_now_ms() + DSY_HELLO_TIMEOUT_MS;
@@ -707,6 +750,10 @@ static int dsy_qplay(struct dsy_sess *s) {
         struct dsy_qprofile pr;
         if (!dsycat_qnext(&s->cat, &pr)) {
             free(plan);
+            if (s->path == DP_PINNED) {
+                if (s->cat.tried == 0) dsy_log_attempt(s, "loss", "play", 0);
+                return dsy_qafter_loss(s);
+            }
             if (s->cat.tried == 0) return dsy_qpass(s);
             dsy_qdone(s);
             return SEND_OK;
@@ -750,12 +797,16 @@ static int dsy_qsettle(struct dsy_sess *s, uint8_t how) {
     return SEND_OK;
 }
 
-static int dsy_qrefuse(struct dsy_sess *s, const char *sni) {
-    char host[256];
-    fprintf(stderr, "tunvless[debug]: desync %s: quic closed, refused\n", dsy_safe_host(sni, host, sizeof host));
+static int dsy_qdeny(struct dsy_sess *s) {
     dsy_qdone(s);
     s->phase = PH_DEAD;
     return SEND_REFUSE;
+}
+
+static int dsy_qrefuse(struct dsy_sess *s, const char *sni) {
+    char host[256];
+    fprintf(stderr, "tunvless[debug]: desync %s: quic closed, refused\n", dsy_safe_host(sni, host, sizeof host));
+    return dsy_qdeny(s);
 }
 
 static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0) {
@@ -799,6 +850,12 @@ static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
 }
 
 static int dsy_qafter_loss(struct dsy_sess *s) {
+    if (s->path == DP_PINNED) {
+        if (dsy_fallback_up()) return dsy_to_fallback(s);
+        dsy_qdone(s);
+        s->phase = PH_REFUSE;
+        return SEND_OK;
+    }
     if (s->path == DP_LEARNED) {
         if (dsy_fallback_up()) return dsy_to_fallback(s);
         s->path = DP_RACE;
@@ -813,6 +870,8 @@ static int dsy_qdecide(struct dsy_sess *s) {
         return s->deferred ? dsy_qsettle(s, RP_PASS) : dsy_qpass(s);
     char sni[256];
     dsy_sni(&h, q->cr.buf, sni, sizeof sni);
+    uint8_t slot;
+    if (dsy_pin(DSY_QUIC, sni, &slot)) return dsy_play_pinned(s, sni, slot);
     if (s->dfb) return dsy_qchoose(s, sni);
     if (dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s())) return dsy_qrefuse(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_QUIC, sni, dsy_now_s());
@@ -897,7 +956,7 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
         }
         if (s->path == DP_FALLBACK) {
             uint8_t id;
-            if (__atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST) != s->fb_gen ||
+            if (s->pinned || __atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST) != s->fb_gen ||
                 dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id)) {
                 *next_ms = -2;
                 return dsy_fallback_lost(s, "silent");
@@ -963,6 +1022,14 @@ static size_t dsy_dgram_frame(const void *ctx, const void *sess, const unsigned 
     return n;
 }
 
+static int dsy_play_or_defer(struct dsy_sess *s) {
+    if (s->deferred) {
+        s->replay = RP_PLAY;
+        return SEND_REDIAL_TAKEN;
+    }
+    return dsy_play_current(s);
+}
+
 static int dsy_choose(struct dsy_sess *s, const char *sni) {
     memset(&s->cat, 0, sizeof s->cat);
     snprintf(s->cat.sni, sizeof s->cat.sni, "%s", sni);
@@ -981,16 +1048,34 @@ static int dsy_choose(struct dsy_sess *s, const char *sni) {
         s->fsm.attempts_left = s->cat.attempts;
         s->path = DP_LEARNED;
     }
-    if (s->deferred) {
-        s->replay = RP_PLAY;
-        return SEND_REDIAL_TAKEN;
+    return dsy_play_or_defer(s);
+}
+
+static int dsy_play_pinned(struct dsy_sess *s, const char *sni, uint8_t slot) {
+    s->pinned = 1;
+    if (slot == DSYPIN_LOST || slot == DSYPIN_CLASH) {
+        char host[256];
+        const char *end = s->udp ? "refused" : "reset";
+        if (slot == DSYPIN_CLASH)
+            fprintf(stderr, "tunvless[debug]: desync %s: pinned differently by two groups, %s\n",
+                    dsy_safe_host(sni, host, sizeof host), end);
+        else
+            fprintf(stderr, "tunvless[debug]: desync %s: pinned %s strategy is not loaded, %s\n",
+                    dsy_safe_host(sni, host, sizeof host), s->udp ? "quic" : "tcp", end);
+        return s->udp ? dsy_qdeny(s) : dsy_retry_or_fail(s, DSY_ACT_FAIL_RESET);
     }
-    return dsy_play_current(s);
+    dsycat_pin(&s->cat, s->udp ? DSY_QUIC : DSY_TCP, sni, slot);
+    s->path = DP_PINNED;
+    s->fsm.attempts_left = 1;
+    if (!s->udp) return dsy_play_or_defer(s);
+    return s->deferred ? dsy_qsettle(s, RP_PLAY) : dsy_qplay(s);
 }
 
 static int dsy_run_play(struct dsy_sess *s, const struct dsy_hello *h) {
     char sni[256];
     dsy_sni(h, s->flight, sni, sizeof sni);
+    uint8_t slot;
+    if (dsy_pin(DSY_TCP, sni, &slot)) return dsy_play_pinned(s, sni, slot);
     if (s->dfb) return dsy_choose(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_TCP, sni, dsy_now_s());
     s->cat_active = 1;
@@ -1098,7 +1183,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         if (fr < 0) {
             *next_ms = -2;
             if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "send");
-            if (s->phase == PH_PLAYED && s->path == DP_LEARNED) {
+            if (s->phase == PH_PLAYED && (s->path == DP_LEARNED || s->path == DP_PINNED)) {
                 dsy_cat_fail(s, "play");
                 return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
             }
@@ -1160,7 +1245,9 @@ static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
             dsylearn_via((enum dsy_proto)t->proto, t->host, dsy_now_ms(), &learning, &retry_at);
         }
     }
-    ctl_emit_dsy(t->host, t->id, t->wins, t->losses, t->at, t->proto == DSY_QUIC, closed, via, learning, retry_at,
+    char sid[48];
+    if (dsystrat_id((enum dsy_proto)t->proto, t->id, sid, sizeof sid) != 0) return;
+    ctl_emit_dsy(t->host, sid, t->wins, t->losses, t->at, t->proto == DSY_QUIC, closed, via, learning, retry_at,
                  keys);
 }
 
@@ -1207,6 +1294,7 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
                 s->phase = PH_RELAY;
             } else if (act == DSY_ACT_SEAL_PASS) {
                 dsy_cat_fail(s, "alert");
+                if (s->path == DP_PINNED) return dsy_after_loss(s, DSY_EV_SRV_ALERT) == SEND_REDIAL ? SEND_REDIAL : -1;
                 s->phase = PH_SEAL;
             }
         } else if (s->phase == PH_HOLD) {
@@ -1341,14 +1429,28 @@ void desync_tunnel_stop(void) {
 }
 
 int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback_mark, const char *mem_path,
-                      stack_ready_fn ready, void *arg) {
+                      const char *strategies, stack_ready_fn ready, void *arg) {
+    int keep_file = 0;
+    if (dsystrat_load_dir(strategies) < 0) {
+        if (errno == ENOMEM) {
+            fprintf(stderr, "tunvless[error]: desync strategies not loaded: out of memory\n");
+            return 1;
+        }
+        fprintf(stderr, "tunvless[warn]: desync strategies not read from %s: %s; the memory file is left as it is\n",
+                strategies, strerror(errno));
+        keep_file = 1;
+    }
     g_mark = mark;
     g_fallback_mark = fallback_mark;
     g_mem = dsymem_new(DSY_MEM_ENTRIES);
     if (!g_mem) return 1;
+    uint64_t ident[DSY_MEM_MAX];
+    int nident = dsystrat_tcp_count();
+    for (int i = 0; i < nident; i++) ident[i] = dsystrat_ident(i);
+    dsymem_set_idents(g_mem, ident, nident);
     g_mem_path[0] = 0;
     if (mem_path && *mem_path) {
-        snprintf(g_mem_path, sizeof g_mem_path, "%s", mem_path);
+        if (!keep_file) snprintf(g_mem_path, sizeof g_mem_path, "%s", mem_path);
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         dsymem_load(g_mem, mem_path, (uint64_t)ts.tv_sec);

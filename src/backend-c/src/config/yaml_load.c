@@ -539,6 +539,17 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
     return chk;
 }
 
+static firc_err_t load_strategy(yaml_document_t *doc, node_t *n, firc_rule_t *r)
+{
+    firc_err_t err = FIRC_OK;
+    if (n == NULL || node_is_null(n)) { return FIRC_OK; }
+    if (n->type != YAML_MAPPING_NODE) { return FIRC_ERR_INVAL; }
+    GET_OR_FAIL(get_string(map_get(doc, n, "tcp"), &r->strategy_tcp, &err));
+    GET_OR_FAIL(get_string(map_get(doc, n, "quic"), &r->strategy_quic, &err));
+    if (!firc_rule_has_strategy(r)) { err = firc_strset(&r->strategy_tcp, ""); }
+    return err;
+}
+
 static firc_err_t load_rule(yaml_document_t *doc, node_t *n, firc_rule_t *r)
 {
     firc_err_t err = FIRC_OK;
@@ -554,6 +565,7 @@ static firc_err_t load_rule(yaml_document_t *doc, node_t *n, firc_rule_t *r)
     GET_OR_FAIL(get_string(map_get(doc, n, "comment"), &r->comment, &err));
     GET_OR_FAIL(get_string(map_get(doc, n, "autolist"), &r->autolist, &err));
     GET_OR_FAIL(get_string(map_get(doc, n, "answer"), &r->answer, &err));
+    if ((err = load_strategy(doc, map_get(doc, n, "strategy"), r)) != FIRC_OK) { return err; }
     if (r->autolist != NULL && !firc_autolist_exclude_ok(r->autolist)) {
         free(r->autolist);
         r->autolist = NULL;
@@ -666,11 +678,12 @@ static firc_err_t check_dns_group(const firc_group_t *g)
     return FIRC_ERR_INVAL;
 }
 
-static firc_err_t check_hosts_group(const firc_group_t *g)
+static firc_err_t check_group_rules(const firc_group_t *g)
 {
     const char *field = NULL;
     size_t idx = SIZE_MAX;
     const char *why = firc_group_hosts_check(g, &field, &idx);
+    if (why == NULL) { why = firc_group_strategy_check(g, &field, &idx); }
     if (why == NULL) { return FIRC_OK; }
     const char *name = g->name != NULL ? g->name : "";
     if (idx == SIZE_MAX) {
@@ -980,7 +993,7 @@ static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
     }
 
     err = check_dns_group(g);
-    if (err == FIRC_OK) { err = check_hosts_group(g); }
+    if (err == FIRC_OK) { err = check_group_rules(g); }
     if (err != FIRC_OK) {
         return err;
     }

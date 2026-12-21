@@ -6,8 +6,24 @@ import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/Tun
 const AT = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
 
 const ROWS = [
-  { key: "youtube.com", id: 7, wins: 14, losses: 1, at: AT - 3600, proto: "tcp", closed: false },
-  { key: "discord.com", id: 0, wins: 5, losses: 0, at: AT - 600, proto: "tcp", closed: false },
+  {
+    key: "youtube.com",
+    strategy: "golden:7",
+    wins: 14,
+    losses: 1,
+    at: AT - 3600,
+    proto: "tcp",
+    closed: false,
+  },
+  {
+    key: "discord.com",
+    strategy: "none",
+    wins: 5,
+    losses: 0,
+    at: AT - 600,
+    proto: "tcp",
+    closed: false,
+  },
 ];
 
 const desyncTunnel = (id: string, device: string, extra: Record<string, unknown> = {}) =>
@@ -124,9 +140,9 @@ test.describe("Desync tunnels", () => {
     await expect(tunnels.card("f").locator("[data-desync-keys]")).toHaveText("0 names remembered");
   });
 
-  const row = (key: string, id: number, wins: number, losses: number, extra = {}) => ({
+  const row = (key: string, strategy: string, wins: number, losses: number, extra = {}) => ({
     key,
-    id,
+    strategy,
     wins,
     losses,
     at: AT - 60,
@@ -147,8 +163,8 @@ test.describe("Desync tunnels", () => {
 
   test("card shows QUIC and TCP rows of one name", async ({ page }) => {
     const rows = await openRows(page, [
-      row("youtube.com", 3, 6, 2, { proto: "quic" }),
-      row("youtube.com", 7, 14, 1),
+      row("youtube.com", "quic:3", 6, 2, { proto: "quic" }),
+      row("youtube.com", "golden:7", 14, 1),
     ]);
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(0)).toHaveAttribute("data-desync-proto", "quic");
@@ -165,13 +181,13 @@ test.describe("Desync tunnels", () => {
     await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
     await page.setViewportSize({ width: 360, height: 740 });
     const list = [
-      row("scontent-fallback.cdninstagram.com", 0, 12345, 67890, {
+      row("scontent-fallback.cdninstagram.com", "none", 12345, 67890, {
         proto: "quic",
         via: "fallback",
         learning: true,
       }),
-      row("i.instagram.com", 0, 2, 0, { via: "fallback", learning: true }),
-      row("test-gateway.instagram.com", 0, 4, 31),
+      row("i.instagram.com", "none", 2, 0, { via: "fallback", learning: true }),
+      row("test-gateway.instagram.com", "none", 4, 31),
     ];
     await stubDaemon(page, {
       tunnels: [desyncTunnel("d", "tunvless0")],
@@ -209,9 +225,9 @@ test.describe("Desync tunnels", () => {
       states: [state("d", "tunvless0", { desyncKeys: 3 })],
     });
     const seen = await memory(page, [
-      row("youtube.com", 7, 14, 1),
-      row("discord.com", 0, 0, 25, { via: "fallback", learning: true }),
-      row("old.example", 2, 1, 0),
+      row("youtube.com", "golden:7", 14, 1),
+      row("discord.com", "none", 0, 25, { via: "fallback", learning: true }),
+      row("old.example", "golden:2", 1, 0),
     ]);
     seen.groups = [
       { id: "000000a1", name: "YouTube", keys: ["youtube.com"] },
@@ -231,7 +247,7 @@ test.describe("Desync tunnels", () => {
     await expect(second.locator("[data-desync-verdict]")).toHaveText("learning, via fallback");
     await first.locator(".group-toggle").click();
     await expect(first.locator("[data-desync-row]")).toHaveCount(0);
-    seen.rows[1] = row("discord.com", 4, 1, 0);
+    seen.rows[1] = row("discord.com", "golden:4", 1, 0);
     await expect(second.locator("[data-desync-verdict]")).toHaveText("Golden #4");
     await expect(first.locator(".group-toggle")).toHaveAttribute("aria-expanded", "false");
     await other.locator(".group-toggle").click();
@@ -240,9 +256,9 @@ test.describe("Desync tunnels", () => {
 
   test("strategy memory sorts by a column and flips on a second click", async ({ page }) => {
     const rows = await openRows(page, [
-      row("b.example", 7, 5, 0),
-      row("c.example", 2, 9, 1),
-      row("a.example", 3, 1, 4),
+      row("b.example", "golden:7", 5, 0),
+      row("c.example", "golden:2", 9, 1),
+      row("a.example", "golden:3", 1, 4),
     ]);
     const memorySection = page.locator("[data-desync-memory]");
     const worked = memorySection.getByRole("button", { name: "Worked", exact: true });
@@ -261,7 +277,7 @@ test.describe("Desync tunnels", () => {
 
   test("closed row says via TCP", async ({ page }) => {
     const rows = await openRows(page, [
-      row("rutracker.org", 0, 0, 25, { proto: "quic", closed: true }),
+      row("rutracker.org", "none", 0, 25, { proto: "quic", closed: true }),
     ]);
     await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("closed, via TCP");
     await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveClass(/\boff\b/);
@@ -271,9 +287,9 @@ test.describe("Desync tunnels", () => {
 
   test("row without a win says did not open", async ({ page }) => {
     const rows = await openRows(page, [
-      row("a.example", 30, 0, 4),
-      row("b.example", 0, 0, 2),
-      row("c.example", 0, 3, 0),
+      row("a.example", "golden:30", 0, 4),
+      row("b.example", "none", 0, 2),
+      row("c.example", "none", 3, 0),
     ]);
     await expect(rows.nth(0).locator("[data-desync-verdict]")).toHaveText("did not open");
     await expect(rows.nth(1).locator("[data-desync-verdict]")).toHaveText("did not open");
@@ -307,7 +323,15 @@ test.describe("Desync tunnels", () => {
     const before = seen.gets;
     seen.rows = [
       ...ROWS,
-      { key: "instagram.com", id: 45, wins: 1, losses: 2, at: AT, proto: "tcp", closed: false },
+      {
+        key: "instagram.com",
+        strategy: "golden:45",
+        wins: 1,
+        losses: 2,
+        at: AT,
+        proto: "tcp",
+        closed: false,
+      },
     ];
     await page.clock.runFor(2100);
     await expect(rows).toHaveCount(3);
@@ -892,7 +916,7 @@ test.describe("Desync hints in the group dialog", () => {
 test.describe("Desync fallback", () => {
   const fallbackRow = (key: string, extra: Record<string, unknown> = {}) => ({
     key,
-    id: 0,
+    strategy: "none",
     wins: 0,
     losses: 0,
     at: AT - 60,
@@ -964,7 +988,13 @@ test.describe("Desync fallback", () => {
       "learning",
     );
     seen.rows = [
-      fallbackRow("a.example", { via: "desync", learning: false, id: 7, wins: 1, at: AT }),
+      fallbackRow("a.example", {
+        via: "desync",
+        learning: false,
+        strategy: "golden:7",
+        wins: 1,
+        at: AT,
+      }),
     ];
     await page.clock.runFor(2100);
     await expect(verdict).toHaveText("Golden #7");
@@ -981,7 +1011,15 @@ test.describe("Desync fallback", () => {
     });
     await memory(page, [
       fallbackRow("a.example", { learning: false, retryAt: AT + 4321 }),
-      { key: "b.example", id: 0, wins: 0, losses: 2, at: AT - 60, proto: "tcp", closed: false },
+      {
+        key: "b.example",
+        strategy: "none",
+        wins: 0,
+        losses: 2,
+        at: AT - 60,
+        proto: "tcp",
+        closed: false,
+      },
     ]);
     const tunnels = await open(page, "d");
     const rows = tunnels.card("d").locator("[data-desync-row]");

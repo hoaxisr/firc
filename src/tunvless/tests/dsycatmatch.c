@@ -1,9 +1,11 @@
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "unit.h"
 #include "../src/desync/dsycat.h"
+#include "../src/desync/dsystrat.h"
 
 static void next_walks_ranked_order(void) {
     struct dsy_mem *m = dsymem_new(0);
@@ -166,7 +168,7 @@ static void verdict_advances_and_feeds_memory(void) {
     struct dsy_cat c;
     struct dsy_profile p;
     dsycat_begin(&c, m, DSY_TCP, "v.example.com", 0);
-    check("n", DSY_MEM_MAX, c.n);
+    check("n", 62, c.n);
     check("next 0", 1, dsycat_next(&c, &p));
     check("p0", 0, p.number);
     dsycat_verdict(&c, 0, 0, "reset", 1000);
@@ -285,6 +287,119 @@ static void verdict_records_a_live_loser(void) {
     dsymem_free(m);
 }
 
+static void put(const char *dir, const char *name, const char *text) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static int once_each(const uint8_t *order, int n, int top) {
+    int seen[DSY_MEM_MAX] = {0};
+    if (n != top + 1) return 0;
+    for (int i = 0; i < n; i++) {
+        if (order[i] > top || seen[order[i]]) return 0;
+        seen[order[i]] = 1;
+    }
+    return 1;
+}
+
+static void user_slots_join_the_tcp_order_only(void) {
+    char dir[] = "/tmp/dsycatXXXXXX";
+    char cmd[300];
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    put(dir, "one", "--lua-desync=multisplit:pos=7");
+    put(dir, "two", "--lua-desync=multisplit:pos=1,9");
+    check("users: two loaded", 2, dsystrat_load_dir(dir));
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_cat c;
+    struct dsy_profile p;
+    dsycat_begin(&c, m, DSY_TCP, "u.example.com", 0);
+    check("users: the tcp order holds 0..63 once each", 1, once_each(c.order, c.n, 63));
+    dsycat_end(&c);
+    dsycat_begin(&c, m, DSY_QUIC, "u.example.com", 0);
+    check("users: the quic order holds 0..24 once each", 1, once_each(c.order, c.n, 24));
+    dsycat_end(&c);
+    dsymem_record(m, DSY_TCP, "u.example.com", 63, 1, 10, "ok", 100);
+    dsycat_begin(&c, m, DSY_TCP, "u.example.com", 100);
+    check("users: a win on slot 63 ranks it first", 63, c.order[0]);
+    check("users: slot 63 plays its profile", 1, dsycat_next(&c, &p));
+    check_str("users: slot 63 cuts at 1 and 9", "1,9", p.stage[0].pos);
+    dsycat_end(&c);
+    snprintf(cmd, sizeof cmd, "%s/one", dir);
+    unlink(cmd);
+    check("users: a reload keeps one", 1, dsystrat_load_dir(dir));
+    dsycat_begin(&c, m, DSY_TCP, "u.example.com", 100);
+    int has63 = 0;
+    for (int i = 0; i < c.n; i++) has63 += c.order[i] == 63;
+    check("users: after the reload the order has no slot 63", 0, has63);
+    check("users: after the reload the order holds 0..62 once each", 1, once_each(c.order, c.n, 62));
+    dsycat_end(&c);
+    uint8_t order[DSY_MEM_MAX];
+    int n = dsymem_sweep(m, DSY_TCP, "u.example.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 100);
+    has63 = 0;
+    for (int i = 0; i < n; i++) has63 += order[i] == 63;
+    check("users: after the reload the sweep has no slot 63", 0, has63);
+    check("users: after the reload the sweep holds 0..62", 63, n);
+    uint8_t id = 0;
+    check("users: after the reload slot 63 is not learned", 0, dsymem_learned(m, DSY_TCP, "u.example.com", 100, &id));
+    dsymem_free(m);
+    dsystrat_load_dir(NULL);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd) != 0) check("cleanup", 0, -1);
+}
+
+static void losses_on_a_removed_user_slot_do_not_count(void) {
+    char dir[] = "/tmp/dsycatXXXXXX";
+    char cmd[300];
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    put(dir, "one", "--lua-desync=multisplit:pos=7");
+    put(dir, "two", "--lua-desync=multisplit:pos=1,9");
+    check("losses: two loaded", 2, dsystrat_load_dir(dir));
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "wan1");
+    for (int i = 0; i < 3; i++) dsymem_record(m, DSY_TCP, "l.example.com", 63, 0, 0, "reset", 100);
+    dsymem_record(m, DSY_TCP, "l.example.com", 5, 0, 0, "reset", 100);
+    struct dsy_top t[4];
+    check("losses: one row before", 1, (long)dsymem_recent(m, t, 4, 100));
+    check("losses: before the reload the most tried is 63", 63, t[0].id);
+    check("losses: before the reload four losses", 4, (long)t[0].losses);
+    snprintf(cmd, sizeof cmd, "%s/one", dir);
+    unlink(cmd);
+    check("losses: a reload keeps one", 1, dsystrat_load_dir(dir));
+    check("losses: one row after", 1, (long)dsymem_recent(m, t, 4, 100));
+    check("losses: after the reload the most tried is 5", 5, t[0].id);
+    check("losses: after the reload only slot 5's loss counts", 1, (long)t[0].losses);
+    dsymem_free(m);
+    dsystrat_load_dir(NULL);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd) != 0) check("cleanup", 0, -1);
+}
+
+static void a_pin_plays_one_slot_and_records_nothing(void) {
+    struct dsy_cat c;
+    struct dsy_profile p, want;
+    dsycat_pin(&c, DSY_TCP, "x.test", 7);
+    check("pin holds no memory", 1, c.mem == NULL);
+    check("pin holds no probe slot", 0, c.probe);
+    check("pin plays", 1, dsycat_next(&c, &p));
+    check("golden 7 exists", 0, dsystrat_tcp(7, &want));
+    check("pin plays golden 7", 7, p.number);
+    check("pin plays golden 7's stages", want.nstages, p.nstages);
+    c.tried++;
+    dsycat_verdict(&c, 0, 0, "rst", 100);
+    check("pin has no second slot", 0, dsycat_next(&c, &p));
+    dsycat_end(&c);
+}
+
 int main(void) {
     next_walks_ranked_order();
     none_is_recorded_and_competes();
@@ -296,5 +411,8 @@ int main(void) {
     dial_reason_counts_only_network_errors();
     front_moves_learned_id_first_keeps_rest_order();
     verdict_records_a_live_loser();
+    user_slots_join_the_tcp_order_only();
+    losses_on_a_removed_user_slot_do_not_count();
+    a_pin_plays_one_slot_and_records_nothing();
     return unit_done("dsycatmatch");
 }

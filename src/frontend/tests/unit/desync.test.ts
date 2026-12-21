@@ -43,23 +43,30 @@ const { loadTunnelDevices, tunnelDevices } = await import("../../src/data/tunnel
 const t = (key: string) => key;
 
 describe("desync tunnel data", () => {
-  it("strategyLabel(0) is none and strategyLabel(7) is Golden #7", () => {
-    assert.strictEqual(strategyLabel(0, t), "none");
-    assert.strictEqual(strategyLabel(7, t), "Golden #7");
-    assert.strictEqual(strategyLabel(45, t), "Golden #45");
+  it("strategyLabel names every kind of strategy id", () => {
+    assert.strictEqual(strategyLabel("none", t), "none");
+    assert.strictEqual(strategyLabel("golden:7", t), "Golden #7");
+    assert.strictEqual(strategyLabel("golden:45", t), "Golden #45");
+    assert.strictEqual(strategyLabel("silver:1", t), "Silver #1");
+    assert.strictEqual(strategyLabel("silver:16", t), "Silver #16");
+    assert.strictEqual(strategyLabel("quic:24", t), "QUIC #24");
+    assert.strictEqual(strategyLabel("user:my-cut", t), "my-cut");
+    assert.strictEqual(strategyLabel("bronze:2", t), "bronze:2");
   });
 
-  it("strategyLabel goes through the translation for the none word and the Golden word", () => {
-    const tr = (key: string) =>
-      key === "none" ? "нет" : key === "Golden #{n}" ? "Golden №{n}" : key;
-    assert.strictEqual(strategyLabel(0, tr), "нет");
-    assert.strictEqual(strategyLabel(12, tr), "Golden №12");
+  it("strategyLabel goes through the translation", () => {
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    assert.strictEqual(strategyLabel("none", tr), "нет");
+    assert.strictEqual(strategyLabel("golden:12", tr), "Golden №12");
+    assert.strictEqual(strategyLabel("silver:3", tr), "Silver №3");
+    assert.strictEqual(strategyLabel("quic:4", tr), "QUIC №4");
+    assert.strictEqual(strategyLabel("user:my-cut", tr), "my-cut");
   });
 
   it("labels quic and closed rows", () => {
     const row = (extra: Record<string, unknown>) => ({
       key: "a.example",
-      id: 9,
+      strategy: "golden:9",
       wins: 3,
       losses: 1,
       at: 1,
@@ -68,27 +75,34 @@ describe("desync tunnel data", () => {
       ...extra,
     });
     assert.strictEqual(rowVerdict(row({}), t), "Golden #9");
-    assert.strictEqual(rowVerdict(row({ proto: "quic" }), t), "QUIC #9");
-    assert.strictEqual(rowVerdict(row({ proto: "quic", id: 0 }), t), "none");
-    assert.strictEqual(rowVerdict(row({ id: 0 }), t), "none");
+    assert.strictEqual(rowVerdict(row({ proto: "quic", strategy: "quic:9" }), t), "QUIC #9");
+    assert.strictEqual(rowVerdict(row({ proto: "quic", strategy: "none" }), t), "none");
+    assert.strictEqual(rowVerdict(row({ strategy: "none" }), t), "none");
     assert.strictEqual(rowVerdict(row({ wins: 0 }), t), "did not open");
-    assert.strictEqual(rowVerdict(row({ wins: 0, id: 0 }), t), "did not open");
+    assert.strictEqual(rowVerdict(row({ wins: 0, strategy: "none" }), t), "did not open");
     assert.strictEqual(rowVerdict(row({ proto: "quic", wins: 0 }), t), "did not open");
     assert.strictEqual(
-      rowVerdict(row({ proto: "quic", id: 0, wins: 0, losses: 25, closed: true }), t),
+      rowVerdict(row({ proto: "quic", strategy: "none", wins: 0, losses: 25, closed: true }), t),
       "closed, via TCP",
     );
     const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
-    assert.strictEqual(rowVerdict(row({ proto: "quic", id: 4 }), tr), "QUIC №4");
+    assert.strictEqual(rowVerdict(row({ proto: "quic", strategy: "quic:4" }), tr), "QUIC №4");
     assert.strictEqual(rowVerdict(row({ wins: 0 }), tr), "не открылся");
     assert.strictEqual(
-      rowVerdict(row({ proto: "quic", id: 0, wins: 0, losses: 25, closed: true }), tr),
+      rowVerdict(row({ proto: "quic", strategy: "none", wins: 0, losses: 25, closed: true }), tr),
       "закрыт, через TCP",
     );
   });
 
   it("every desync word has a Russian text", () => {
-    for (const key of ["none", "Golden #{n}", "QUIC #{n}", "did not open", "closed, via TCP"]) {
+    for (const key of [
+      "none",
+      "Golden #{n}",
+      "Silver #{n}",
+      "QUIC #{n}",
+      "did not open",
+      "closed, via TCP",
+    ]) {
       assert.ok((ru as Record<string, string>)[key], key);
     }
   });
@@ -97,7 +111,7 @@ describe("desync tunnel data", () => {
     const row = (key: string, proto: "tcp" | "quic" = "tcp") => ({
       key,
       proto,
-      id: 0,
+      strategy: "none",
       wins: 0,
       losses: 0,
       at: 1,
@@ -209,7 +223,7 @@ describe("the desync memory in the store", () => {
     }) as any;
 
   it("loadDesync keeps the rows of the tunnel it asked for", async () => {
-    const rows = [{ key: "youtube.com", id: 7, wins: 3, losses: 1, at: 1790000000 }];
+    const rows = [{ key: "youtube.com", strategy: "golden:7", wins: 3, losses: 1, at: 1790000000 }];
     const asked: string[] = [];
     (globalThis as any).fetch = async (input: string) => {
       asked.push(String(input));
@@ -225,7 +239,7 @@ describe("the desync memory in the store", () => {
   it("clearDesync empties the rows when the daemon answers 204", async () => {
     (globalThis as any).fetch = answer(204, null);
     const store = new TunnelsStore();
-    store.desyncRows["tunnel1"] = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    store.desyncRows["tunnel1"] = [{ key: "a", strategy: "golden:1", wins: 1, losses: 0, at: 1 }];
     assert.strictEqual(await store.clearDesync("tunnel1"), true);
     assert.deepStrictEqual(store.desyncRows["tunnel1"], []);
   });
@@ -233,7 +247,7 @@ describe("the desync memory in the store", () => {
   it("clearDesync keeps the rows when the tunnel is not live", async () => {
     (globalThis as any).fetch = answer(503, { error: "the tunnel has no process to clear" });
     const store = new TunnelsStore();
-    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    const rows = [{ key: "a", strategy: "golden:1", wins: 1, losses: 0, at: 1 }];
     store.desyncRows["tunnel1"] = rows;
     assert.strictEqual(await store.clearDesync("tunnel1"), false);
     assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
@@ -292,7 +306,7 @@ describe("the desync memory in the store", () => {
   });
 
   it("a failed poll keeps the rows and marks them stale until the next success", async () => {
-    const rows = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+    const rows = [{ key: "a", strategy: "golden:1", wins: 1, losses: 0, at: 1 }];
     const store = new TunnelsStore();
     (globalThis as any).fetch = answer(200, { keys: rows });
     await store.loadDesync("tunnel1");
@@ -309,7 +323,7 @@ describe("the desync memory in the store", () => {
   it("a 404 or 409 poll empties the rows", async () => {
     for (const status of [404, 409]) {
       const store = new TunnelsStore();
-      store.desyncRows["tunnel1"] = [{ key: "a", id: 1, wins: 1, losses: 0, at: 1 }];
+      store.desyncRows["tunnel1"] = [{ key: "a", strategy: "golden:1", wins: 1, losses: 0, at: 1 }];
       (globalThis as any).fetch = answer(status, { error: "x" });
       await store.loadDesync("tunnel1");
       assert.deepStrictEqual(store.desyncRows["tunnel1"], [], String(status));
@@ -386,7 +400,7 @@ describe("the desync fallback", () => {
   it("row_verdict_fallback_learning_and_no_strategy", () => {
     const row = (extra: Record<string, unknown>) => ({
       key: "a.example",
-      id: 0,
+      strategy: "none",
       wins: 0,
       losses: 0,
       at: 1,
@@ -402,8 +416,12 @@ describe("the desync fallback", () => {
       rowVerdict(row({ via: "fallback", learning: false, retryAt: 1790000000 }), t),
       "no strategy",
     );
-    assert.strictEqual(rowVerdict(row({ via: "desync", id: 7, wins: 2 }), t), "Golden #7");
-    assert.strictEqual(rowVerdict(row({ id: 7, wins: 2 }), t), "Golden #7");
+    assert.strictEqual(
+      rowVerdict(row({ via: "desync", strategy: "golden:7", wins: 2 }), t),
+      "Golden #7",
+    );
+    assert.strictEqual(rowVerdict(row({ strategy: "user:seven", wins: 2 }), t), "seven");
+    assert.strictEqual(rowVerdict(row({ strategy: "golden:7", wins: 2 }), t), "Golden #7");
     assert.strictEqual(rowVerdict(row({ wins: 0 }), t), "did not open");
   });
 

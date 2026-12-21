@@ -20,7 +20,7 @@
 #include "firc/listen.h"
 #include "firc/log.h"
 
-#define FIRC_HTTPD_MAX_ROUTES 64
+#define FIRC_HTTPD_MAX_ROUTES 128
 #define FIRC_HTTPD_MAX_REQ_HEADERS 32
 #define FIRC_HTTPD_MAX_RES_HEADERS 8
 #define FIRC_HTTPD_MAX_QUERY 16
@@ -82,6 +82,7 @@ struct firc_httpd {
     char unix_path[256];
     route_t routes[FIRC_HTTPD_MAX_ROUTES];
     size_t n_routes;
+    bool route_failed;
     firc_http_middleware_fn middleware;
     void *middleware_ud;
     firc_http_handler_fn not_found;
@@ -307,9 +308,14 @@ void firc_http_res_after_sent(firc_http_res_t *res, void (*fn)(void *ud), void *
     res->after_sent_ud = ud;
 }
 
+bool firc_httpd_routes_ok(const firc_httpd_t *h) { return !h->route_failed; }
+
 firc_err_t firc_httpd_route(firc_httpd_t *h, const char *method, const char *pattern,
                         firc_http_handler_fn fn, void *ud) {
-    if (h->n_routes >= FIRC_HTTPD_MAX_ROUTES) { return FIRC_ERR_LIMIT; }
+    if (h->n_routes >= FIRC_HTTPD_MAX_ROUTES) {
+        h->route_failed = true;
+        return FIRC_ERR_LIMIT;
+    }
     route_t *r = &h->routes[h->n_routes++];
     snprintf(r->method, sizeof(r->method), "%s", method);
     snprintf(r->pattern, sizeof(r->pattern), "%s", pattern);

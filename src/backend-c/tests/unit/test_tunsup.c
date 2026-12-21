@@ -437,6 +437,7 @@ static void teardown(void *ud)
     }
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
+    unsetenv("FIRC_STRATEGIES_DIR");
     env_teardown();
     tmpdirs_sweep();
 }
@@ -698,7 +699,8 @@ TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
-                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n",
+                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
+                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n",
                   buf);
     rec_close(&r);
     ASSERT(no_children());
@@ -836,7 +838,8 @@ TEST a_desync_tunnel_is_spawned_with_its_memory_file(void)
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
-                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n",
+                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
+                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n",
                   buf);
     rec_close(&r);
     ASSERT(no_children());
@@ -2894,6 +2897,53 @@ TEST an_unanswered_map_restarts_the_child_after_10_s(void)
     read_file(g_log, log, sizeof log);
     ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless did not take the address map in 10 s, restarting\n"));
     ASSERT_EQ(0, count_of(log, "did not take the node list"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static const char k_one_pin[] = "pins\na.test tcp=golden:3\n\n";
+
+static void one_pin_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    size_t one = 1;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_PINS, k_one_pin, sizeof k_one_pin - 1, &one, 1);
+}
+
+TEST an_unanswered_pin_table_restarts_the_child_after_10_s(void)
+{
+    env_setup("ktcp");
+    setenv("FAKE_NOACK", "1", 1);
+    log_to_file();
+    char *l1[] = {"vless://u@h1:1#x"};
+    two_lists(l1, 1, l1, 1);
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 50);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    firc_loop_add_timer(r.loop, 10, 0, one_pin_cb, &r, NULL);
+    run_ms(&r, 350);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    char buf[512];
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(1, count_starts(buf, "tunvless0"));
+    unsetenv("FAKE_NOACK");
+    run_ms(&r, 900);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(2, count_starts(buf, "tunvless0"));
+    ASSERT(run_until_ready(&r, 2000));
+    firc_loop_add_timer(r.loop, 10, 0, one_pin_cb, &r, NULL);
+    run_ms(&r, 900);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(2, count_starts(buf, "tunvless0"));
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(1, count_of(log, "WRN tunvless0: tunvless did not take the pin table in 10 s, restarting\n"));
     ASSERT(no_children());
     env_teardown();
     PASS();
@@ -5523,10 +5573,14 @@ static char g_dsy_ev[8192];
 static void dsy_line(int i, int id, unsigned wins, unsigned losses, long at)
 {
     size_t off = strlen(g_dsy_ev);
+    char sid[16] = "none";
+    if (id > 0) {
+        snprintf(sid, sizeof sid, "golden:%d", id);
+    }
     snprintf(g_dsy_ev + off, sizeof g_dsy_ev - off,
-             "%s{\"type\":\"dsy\",\"key\":\"k%d.example\",\"id\":%d,\"wins\":%u,\"losses\":%u,\"at\":%ld,"
+             "%s{\"type\":\"dsy\",\"key\":\"k%d.example\",\"id\":\"%s\",\"wins\":%u,\"losses\":%u,\"at\":%ld,"
              "\"keys\":99}",
-             off > 0 ? "\n" : "", i, id, wins, losses, at);
+             off > 0 ? "\n" : "", i, sid, wins, losses, at);
 }
 
 static void dsy_raw(const char *line)
@@ -5586,11 +5640,11 @@ TEST snapshot_keeps_last_32(void)
     static firc_dsy_entry_t e[40];
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
     ASSERT_STR_EQ("k1.example", e[31].key);
-    ASSERT_EQ(1, e[31].id);
+    ASSERT_STR_EQ("golden:1", e[31].strategy);
     ASSERT_EQ(1u, e[31].wins);
     ASSERT_EQ(1001, e[31].at);
     ASSERT_STR_EQ("k32.example", e[0].key);
-    ASSERT_EQ(32, e[0].id);
+    ASSERT_STR_EQ("golden:32", e[0].strategy);
     ASSERT_EQ(32u, e[0].wins);
     ASSERT_EQ(1u, e[0].losses);
     ASSERT_EQ(1032, e[0].at);
@@ -5630,7 +5684,7 @@ TEST snapshot_update_moves_the_key_to_the_end(void)
     ASSERT_EQ(2, firc_tunsup_desync_snapshot(r0.s, "a", two, 4, DSY_NOW));
     ASSERT_STR_EQ("k1.example", two[1].key);
     ASSERT_STR_EQ("k0.example", two[0].key);
-    ASSERT_EQ(9, two[0].id);
+    ASSERT_STR_EQ("golden:9", two[0].strategy);
     ASSERT_EQ(50u, two[0].wins);
     ASSERT_EQ(3u, two[0].losses);
     ASSERT_EQ(2000, two[0].at);
@@ -5663,7 +5717,7 @@ TEST snapshot_update_moves_the_key_to_the_end(void)
     ASSERT_EQ(1, k0);
     ASSERT_STR_EQ("k2.example", e[31].key);
     ASSERT_STR_EQ("k0.example", e[1].key);
-    ASSERT_EQ(9, e[1].id);
+    ASSERT_STR_EQ("golden:9", e[1].strategy);
     ASSERT_EQ(50u, e[1].wins);
     ASSERT_EQ(3u, e[1].losses);
     ASSERT_EQ(2000, e[1].at);
@@ -5678,10 +5732,10 @@ TEST dsy_table_keeps_tcp_and_quic_rows(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":3,\"wins\":4,\"losses\":1,\"at\":100,\"keys\":2}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":5,\"wins\":1,\"losses\":0,\"at\":200,\"proto\":\"quic\",\"keys\":2}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"k1.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":250,\"keys\":3}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":\"golden:3\",\"wins\":4,\"losses\":1,\"at\":100,\"keys\":2}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":\"quic:5\",\"wins\":1,\"losses\":0,\"at\":200,\"proto\":\"quic\",\"keys\":2}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"k1.example\",\"id\":\"golden:2\",\"wins\":1,\"losses\":0,\"at\":250,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"k0.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -5695,7 +5749,7 @@ TEST dsy_table_keeps_tcp_and_quic_rows(void)
     ASSERT_STR_EQ("k0.example", e[0].key);
     ASSERT(e[0].quic);
     ASSERT(e[0].closed);
-    ASSERT_EQ(0, e[0].id);
+    ASSERT_STR_EQ("none", e[0].strategy);
     ASSERT_EQ(0u, e[0].wins);
     ASSERT_EQ(25u, e[0].losses);
     ASSERT_EQ(300, e[0].at);
@@ -5704,7 +5758,7 @@ TEST dsy_table_keeps_tcp_and_quic_rows(void)
     ASSERT_STR_EQ("k0.example", e[2].key);
     ASSERT_FALSE(e[2].quic);
     ASSERT_FALSE(e[2].closed);
-    ASSERT_EQ(3, e[2].id);
+    ASSERT_STR_EQ("golden:3", e[2].strategy);
     ASSERT_EQ(4u, e[2].wins);
     ASSERT_EQ(1u, e[2].losses);
     ASSERT_EQ(100, e[2].at);
@@ -5718,10 +5772,10 @@ TEST a_fallback_row_is_never_none(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":0,\"wins\":3,\"losses\":0,\"at\":50,\"via\":\"desync\",\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":100,\"via\":\"fallback\",\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":200,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":5,\"wins\":1,\"losses\":0,\"at\":300,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":\"none\",\"wins\":3,\"losses\":0,\"at\":50,\"via\":\"desync\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":\"none\",\"wins\":2,\"losses\":0,\"at\":100,\"via\":\"fallback\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":200,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":\"golden:5\",\"wins\":1,\"losses\":0,\"at\":300,\"keys\":4}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t0;
     firc_tunnels_t set0;
@@ -5745,8 +5799,8 @@ TEST a_fallback_row_is_never_none(void)
     for (int i = 0; i < 32; i++) {
         dsy_line(i, 1, 1, 0, 100);
     }
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"none.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":150,\"keys\":99}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"fb.example\",\"id\":0,\"wins\":1,\"losses\":0,\"at\":200,\"via\":\"fallback\",\"keys\":99}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"none.example\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":150,\"keys\":99}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"fb.example\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":200,\"via\":\"fallback\",\"keys\":99}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -5773,10 +5827,10 @@ TEST snapshot_keeps_via_and_retry_at(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"w.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":100,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":200,\"via\":\"desync\",\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"y.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":300,\"via\":\"fallback\",\"learning\":true,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"z.example\",\"id\":4,\"wins\":0,\"losses\":46,\"at\":400,\"proto\":\"quic\",\"closed\":true,"
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"w.example\",\"id\":\"golden:2\",\"wins\":1,\"losses\":0,\"at\":100,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":200,\"via\":\"desync\",\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"y.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":300,\"via\":\"fallback\",\"learning\":true,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"z.example\",\"id\":\"quic:4\",\"wins\":0,\"losses\":46,\"at\":400,\"proto\":\"quic\",\"closed\":true,"
             "\"via\":\"fallback\",\"retryAt\":1800001234,\"keys\":4}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
@@ -5814,9 +5868,9 @@ TEST snapshot_opens_a_closed_row_a_day_old(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"old.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"boot.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":0,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"late.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":200000,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"old.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"boot.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":0,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"late.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":200000,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -5873,10 +5927,10 @@ TEST snapshot_lists_failing_id0_rows_by_age(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":5,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":3,\"losses\":0,\"at\":2,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":0,\"wins\":0,\"losses\":2,\"at\":3,\"keys\":4}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":4,\"proto\":\"quic\","
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"d.example\",\"id\":\"golden:5\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":3,\"losses\":0,\"at\":2,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":\"none\",\"wins\":0,\"losses\":2,\"at\":3,\"keys\":4}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":4,\"proto\":\"quic\","
             "\"closed\":true,\"keys\":4}");
     static rec_t r;
     dsy_run(&r, 4, "c.example");
@@ -5896,8 +5950,8 @@ TEST full_table_evicts_a_none_row_before_a_failing_one(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":0,\"wins\":0,\"losses\":2,\"at\":1,\"keys\":40}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"n.example\",\"id\":0,\"wins\":3,\"losses\":0,\"at\":2,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":\"none\",\"wins\":0,\"losses\":2,\"at\":1,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"n.example\",\"id\":\"none\",\"wins\":3,\"losses\":0,\"at\":2,\"keys\":40}");
     for (int i = 2; i < 32; i++) {
         dsy_line(i, 1, 1, 0, 10 + i);
     }
@@ -5924,9 +5978,9 @@ TEST full_table_keeps_a_closed_quic_row(void)
     for (int i = 0; i < 32; i++) {
         dsy_line(i, 1, 1, 0, 10 + i);
     }
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":50,\"proto\":\"quic\","
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"c.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":50,\"proto\":\"quic\","
             "\"closed\":true,\"keys\":40}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"n.example\",\"id\":0,\"wins\":3,\"losses\":0,\"at\":51,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"n.example\",\"id\":\"none\",\"wins\":3,\"losses\":0,\"at\":51,\"keys\":40}");
     dsy_line(40, 2, 1, 0, 100);
     static rec_t r;
     dsy_run(&r, 32, "k40.example");
@@ -5953,14 +6007,14 @@ TEST full_table_keeps_a_failing_nonzero_id_row(void)
     for (int i = 0; i < 32; i++) {
         dsy_line(i, 1, 1, 0, 10 + i);
     }
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":7,\"wins\":0,\"losses\":3,\"at\":50,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"f.example\",\"id\":\"golden:7\",\"wins\":0,\"losses\":3,\"at\":50,\"keys\":40}");
     static rec_t r;
     dsy_run(&r, 32, "f.example");
     static firc_dsy_entry_t e[40];
     size_t n = firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW);
     ASSERT_EQ(32, n);
     ASSERT_STR_EQ("f.example", e[0].key);
-    ASSERT_EQ(7, e[0].id);
+    ASSERT_STR_EQ("golden:7", e[0].strategy);
     ASSERT_EQ(0u, e[0].wins);
     ASSERT_EQ(3u, e[0].losses);
     ASSERT_FALSE(dsy_has(e, n, "k0.example"));
@@ -5987,6 +6041,10 @@ TEST real_tunvless_runs_a_desync_slot(void)
     snprintf(cache, sizeof cache, "%s/cache", g_dir);
     ASSERT_EQ(0, mkdir(cache, 0700));
     setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
+    char strat[96];
+    snprintf(strat, sizeof strat, "%s/strategies", g_dir);
+    ASSERT_EQ(0, mkdir(strat, 0755));
+    setenv("FIRC_STRATEGIES_DIR", strat, 1);
     snprintf(cmd, sizeof cmd, REAL_DSYMEMPRE " %s/a.desync dsd.test 7", cache);
     ASSERT_EQ(0, system(cmd));
     firc_tunnel_t t;
@@ -6004,7 +6062,7 @@ TEST real_tunvless_runs_a_desync_slot(void)
     firc_dsy_entry_t e[4];
     ASSERT_EQ(1, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
     ASSERT_STR_EQ("dsd.test", e[0].key);
-    ASSERT_EQ(7, e[0].id);
+    ASSERT_STR_EQ("golden:7", e[0].strategy);
     ASSERT_EQ(1u, e[0].wins);
     ASSERT_EQ(0u, e[0].losses);
     ASSERT_EQ(1, firc_tunsup_desync_count(r.s, "a"));
@@ -6026,8 +6084,8 @@ TEST desync_count_is_the_childs_key_count(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":40}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":2,\"wins\":1,\"losses\":0,\"at\":2,\"keys\":41}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"b.example\",\"id\":\"golden:2\",\"wins\":1,\"losses\":0,\"at\":2,\"keys\":41}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -6043,7 +6101,7 @@ TEST desync_count_is_the_childs_key_count(void)
 
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":40}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":40}");
     dsy_raw("{\"type\":\"dsy\",\"reset\":true,\"keys\":3}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     desync_one(&t, &set);
@@ -6083,7 +6141,7 @@ TEST full_table_evicts_a_none_row_first(void)
     ASSERT_STR_EQ("k31.example", e[1].key);
     ASSERT_STR_EQ("k0.example", e[30].key);
     ASSERT_STR_EQ("k7.example", e[31].key);
-    ASSERT_EQ(0, e[31].id);
+    ASSERT_STR_EQ("none", e[31].strategy);
     memset(e, 0, sizeof e);
     ASSERT_EQ(2, firc_tunsup_desync_snapshot(r.s, "a", e, 2, DSY_NOW));
     ASSERT_STR_EQ("k31.example", e[1].key);
@@ -6114,7 +6172,7 @@ TEST full_table_of_named_rows_drops_a_new_none_row(void)
     ASSERT_EQ(32, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
     for (int i = 0; i < 32; i++) {
         ASSERT(strcmp(e[i].key, "k32.example") != 0);
-        ASSERT(e[i].id != 0);
+        ASSERT(strcmp(e[i].strategy, "none") != 0);
     }
     ASSERT_STR_EQ("k1.example", e[0].key);
     ASSERT_EQ(2u, e[0].wins);
@@ -6153,7 +6211,7 @@ TEST reset_and_exit_drop_table(void)
     env_setup("runs");
     setenv("FAKE_RUN_1",
            "{\"type\":\"ready\",\"dev\":\"tunvless4\"}\n"
-           "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
+           "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
            "sleep 0.5\nexit 1",
            1);
     setenv("FAKE_RUN_2", "sleep 30", 1);
@@ -6301,7 +6359,8 @@ TEST a_desync_tunnel_with_a_fallback_carries_its_mark(void)
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-mem\n"
-                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-fallback-mark\n0x20000\n",
+                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-strategies\n" FIRC_STRATEGIES_DIR "\n"
+                  "--desync-fallback-mark\n0x20000\n",
                   buf);
     ASSERT(firc_tunsup_holds_dfb(r.s, "d", 0x20000));
     ASSERT_FALSE(firc_tunsup_holds_dfb(r.s, "d", 0x30000));
@@ -6382,7 +6441,7 @@ TEST dsy_events_on_a_nodes_slot_keep_no_table(void)
 {
     env_setup("nodes");
     setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}\n"
-                          "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
+                          "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
                           "{\"type\":\"node_up\",\"node\":\"A\"}", 1);
     char *links[] = {"vless://u@h1:1#x"};
     firc_tunnel_t t;
@@ -6636,6 +6695,7 @@ int main(int argc, char **argv)
     RUN_TEST(map_acks_do_not_consume_nodes_acks);
     RUN_TEST(a_short_map_ack_is_flagged_as_drift);
     RUN_TEST(an_unanswered_map_restarts_the_child_after_10_s);
+    RUN_TEST(an_unanswered_pin_table_restarts_the_child_after_10_s);
     RUN_TEST(a_command_before_ready_is_refused);
     RUN_TEST(inbounds_command_reaches_the_child);
     RUN_TEST(wake_command_is_the_verb_the_links_and_the_empty_line);

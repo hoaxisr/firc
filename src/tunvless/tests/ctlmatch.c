@@ -21,15 +21,16 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
-static void dsy_tcp(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, true, NULL, false, 0, 12); }
-static void dsy_quic(void) { ctl_emit_dsy("a.example", 0, 2, 0, 5, true, false, NULL, false, 0, 1); }
-static void dsy_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 5, true, true, NULL, false, 0, 1); }
-static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", 7, 3, 1, 1700000000, false, false, NULL, true, 1700001800, 12); }
-static void dsy_via_desync(void) { ctl_emit_dsy("a.example", 7, 3, 1, 9, false, false, "desync", true, 1700001800, 2); }
-static void dsy_via_learning(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", true, 1700001800, 2); }
-static void dsy_via_retry(void) { ctl_emit_dsy("a.example", 3, 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
-static void dsy_via_plain(void) { ctl_emit_dsy("a.example", 0, 0, 0, 9, false, false, "fallback", false, 0, 2); }
-static void dsy_via_closed(void) { ctl_emit_dsy("a.example", 0, 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
+static void dsy_tcp(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, false, true, NULL, false, 0, 12); }
+static void dsy_user(void) { ctl_emit_dsy("a.example", "user:my-cut", 1, 0, 5, false, false, NULL, false, 0, 1); }
+static void dsy_quic(void) { ctl_emit_dsy("a.example", "none", 2, 0, 5, true, false, NULL, false, 0, 1); }
+static void dsy_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 5, true, true, NULL, false, 0, 1); }
+static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, false, false, NULL, true, 1700001800, 12); }
+static void dsy_via_desync(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 9, false, false, "desync", true, 1700001800, 2); }
+static void dsy_via_learning(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, false, false, "fallback", true, 1700001800, 2); }
+static void dsy_via_retry(void) { ctl_emit_dsy("a.example", "golden:3", 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
+static void dsy_via_plain(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, false, false, "fallback", false, 0, 2); }
+static void dsy_via_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
 static void svc_ok(void) { ctl_emit_svc("https://a.example/p?q=\"x\"", 1); }
 static void svc_bad(void) { ctl_emit_svc("http://b.example:8080/", 0); }
 static struct ck g_k;
@@ -63,16 +64,12 @@ static void capture(char *out, size_t cap, void (*f)(void)) {
 
 int main(void) {
     char b[64];
-    /* catches: a quote or backslash in a node name breaking the JSON line */
     check("fits", 1, ctl_json_str(b, sizeof b, "a\"b\\c") > 0);
     check_str("quote and backslash escaped", "\"a\\\"b\\\\c\"", b);
-    /* catches: a newline in a name splitting one event into two lines */
     ctl_json_str(b, sizeof b, "x\ny\x01");
     check_str("control bytes escaped", "\"x\\u000ay\\u0001\"", b);
-    /* catches: an overlong name written past the buffer */
     char big[200]; memset(big, 'n', sizeof big - 1); big[sizeof big - 1] = 0;
     check("refused when it does not fit", 0, (long)ctl_json_str(b, sizeof b, big));
-    /* catches: eight long names with a quote overflowing the line and the event being dropped */
     char nm[8][101];
     const char *names[8];
     for (int i = 0; i < 8; i++) {
@@ -102,12 +99,10 @@ int main(void) {
         found += strstr(line, key) != NULL;
     }
     check("all eight names present", 8, found);
-    /* catches: the index list cut off when the names fill the line */
     check("all eight indexes present", 1, strstr(line, "],\"index\":[0,1,2,3,4,5,6,1234567],") != NULL);
     check("all eight v6 flags present", 1,
           strstr(line, ",\"v6\":[true,true,true,true,true,true,true,true]}\n") != NULL);
     char ev[512];
-    /* catches: a node event without the node's index */
     check_str("svc line passing, url escaped",
               "{\"type\":\"svc\",\"url\":\"https://a.example/p?q=\\\"x\\\"\",\"ok\":true}\n",
               (capture(ev, sizeof ev, svc_ok), ev));
@@ -139,48 +134,46 @@ int main(void) {
         check_str("refused why of 400 bytes cut to 254 on a letter boundary", want,
                   (capture(got, sizeof got, refused_long), got));
     }
-    /* catches: a full pin table with no event fircd can act on */
     check_str("pins full", "{\"type\":\"pins_full\"}\n", (capture(ev, sizeof ev, full), ev));
-    /* catches: a ready without the port fircd stages the redirect for, or a port 0 left out */
     check_str("ready with port 0", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":0}\n",
               (capture(ev, sizeof ev, ready0), ev));
-    /* catches: a device name put into the ready line unescaped */
     check_str("ready escapes the device", "{\"type\":\"ready\",\"dev\":\"t\\\"v\\\\0\",\"tcpPort\":1}\n",
               (capture(ev, sizeof ev, ready_odd), ev));
     check_str("ready with a port", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600}\n",
               (capture(ev, sizeof ev, ready3600), ev));
-    /* catches: a map, close or miss event fircd cannot parse */
     check_str("map ack", "{\"type\":\"map\",\"count\":3}\n", (capture(ev, sizeof ev, map3), ev));
     check_str("close ack", "{\"type\":\"close\",\"count\":2}\n", (capture(ev, sizeof ev, close2), ev));
     check_str("miss", "{\"type\":\"miss\",\"fake\":\"198.18.0.1\"}\n", (capture(ev, sizeof ev, miss1), ev));
-    /* catches: a bytes event with a signed or 64-bit printf (wrong text at the top of the range) or a missing key */
     check_str("bytes event", "{\"type\":\"bytes\",\"rx\":4294967295,\"tx\":0}\n", (capture(ev, sizeof ev, bytes_max), ev));
     check_str("dsy tcp row has no proto or closed",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
               (capture(ev, sizeof ev, dsy_tcp), ev));
+    check_str("dsy user row carries the string id",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"user:my-cut\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}\n",
+              (capture(ev, sizeof ev, dsy_user), ev));
     check_str("dsy quic row says quic",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":2,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"keys\":1}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":2,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_quic), ev));
     check_str("dsy closed quic row says closed",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_closed), ev));
     check_str("dsy_line_without_via_is_unchanged",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
               (capture(ev, sizeof ev, dsy_novia_learning), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: desync carries neither",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":7,\"wins\":3,\"losses\":1,\"at\":9,\"via\":\"desync\",\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":9,\"via\":\"desync\",\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_desync), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: learning wins over retryAt",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_learning), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: retryAt",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":3,\"wins\":0,\"losses\":46,\"at\":9,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:3\",\"wins\":0,\"losses\":46,\"at\":9,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_retry), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: fallback alone",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_plain), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_closed), ev));
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
@@ -249,7 +242,6 @@ int main(void) {
     check_str("check ok keeps a non-empty why",
               "{\"type\":\"check\",\"node\":\"B\",\"index\":0,\"ok\":true,\"handshake_ms\":7,\"first_byte_ms\":-1,\"why\":\"u failed (x), 1.1.1.1 answered\"}\n",
               (capture(ev, sizeof ev, check_note), ev));
-    /* catches: a descriptor inherited from fircd's parent kept open by a tunnel for its lifetime */
     int high = dup2(0, 200);
     int many = 0;
     for (int i = 0; i < 300; i++) many += dup(0) >= 0;

@@ -3272,6 +3272,167 @@ TEST an_answer_round_trips_through_yaml(void)
     PASS();
 }
 
+TEST a_strategy_round_trips_through_yaml(void)
+{
+    static const char doc[] = "groups:\n  - id: 0000d001\n    name: S\n    interface: tunvless1\n    rules:\n"
+                              "      - id: 0000d101\n        rule: a.com\n        type: domain\n        enable: true\n"
+                              "        strategy:\n          tcp: golden:3\n          quic: quic:2\n"
+                              "      - id: 0000d102\n        rule: b.com\n        type: namespace\n        enable: true\n"
+                              "        strategy: {quic: quic:24}\n"
+                              "      - id: 0000d103\n        rule: c.com\n        type: domain\n        enable: true\n";
+    static const char want_both[] = "    enable: true\n    strategy:\n      tcp: golden:3\n      quic: quic:2\n";
+    static const char want_quic[] = "    enable: true\n    strategy:\n      quic: quic:24\n";
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
+    ASSERT_STR_EQ("golden:3", cfg.groups[0]->rules[0]->strategy_tcp);
+    ASSERT_STR_EQ("quic:2", cfg.groups[0]->rules[0]->strategy_quic);
+    ASSERT_EQ(NULL, cfg.groups[0]->rules[1]->strategy_tcp);
+    ASSERT_STR_EQ("quic:24", cfg.groups[0]->rules[1]->strategy_quic);
+    ASSERT_EQ(NULL, cfg.groups[0]->rules[2]->strategy_tcp);
+    ASSERT_EQ(NULL, cfg.groups[0]->rules[2]->strategy_quic);
+    char *out = save_groups(&cfg);
+    ASSERT(out != NULL);
+    ASSERT(strstr(out, want_both) != NULL);
+    ASSERT(strstr(out, want_quic) != NULL);
+    ASSERT_EQ(2u, (unsigned)count_of(out, "strategy:"));
+    ASSERT_EQ(1u, (unsigned)count_of(out, "tcp:"));
+    firc_config_t back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, load_str(&back, out));
+    ASSERT_STR_EQ("golden:3", back.groups[0]->rules[0]->strategy_tcp);
+    ASSERT_STR_EQ("quic:2", back.groups[0]->rules[0]->strategy_quic);
+    ASSERT_STR_EQ("quic:24", back.groups[0]->rules[1]->strategy_quic);
+    ASSERT_EQ(NULL, back.groups[0]->rules[2]->strategy_quic);
+    firc_rule_t *dup = NULL;
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(back.groups[0]->rules[0], &dup));
+    ASSERT_STR_EQ("golden:3", dup->strategy_tcp);
+    ASSERT_STR_EQ("quic:2", dup->strategy_quic);
+    ASSERT(dup->strategy_tcp != back.groups[0]->rules[0]->strategy_tcp);
+    ASSERT(dup->strategy_quic != back.groups[0]->rules[0]->strategy_quic);
+    firc_rule_free(dup);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+static firc_err_t load_strategy_rule(const char *iface, const char *type, const char *rule, const char *strategy,
+                                     char *log, size_t cap)
+{
+    char doc[640];
+    snprintf(doc, sizeof(doc),
+             "groups:\n  - id: 0000d002\n    name: S\n    interface: %s\n    rules:\n"
+             "      - id: 0000d104\n        rule: x.com\n        type: domain\n        enable: true\n%s"
+             "      - id: 0000d105\n        rule: %s\n        type: %s\n        enable: true\n"
+             "%s        strategy: %s\n",
+             iface, strcmp(iface, "hosts") == 0 ? "        answer: 10.8.0.6\n" : "", rule, type,
+             strcmp(iface, "hosts") == 0 ? "        answer: 10.8.0.5\n" : "", strategy);
+    firc_config_t cfg;
+    if (firc_config_init_defaults(&cfg) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    firc_err_t err = load_str_logged(&cfg, doc, log, cap);
+    firc_config_clear(&cfg);
+    return err;
+}
+
+TEST a_bad_strategy_fails_the_load_naming_the_rule(void)
+{
+    static const struct {
+        const char *iface, *type, *rule, *strategy, *line;
+    } bad[] = {
+        {"tunvless1", "subnet", "10.0.0.0/8", "{tcp: golden:3}",
+         "config: group \"S\", rule 2: type: a subnet rule has no strategy"},
+        {"tunvless1", "subnet6", "2001:db8::/32", "{quic: quic:1}",
+         "config: group \"S\", rule 2: type: a subnet rule has no strategy"},
+        {"tunvless1", "domain", "y.com", "{}", "config: group \"S\", rule 2: strategy: a strategy names tcp, quic or both"},
+        {"tunvless1", "domain", "y.com", "{tcp: '', quic: ''}",
+         "config: group \"S\", rule 2: strategy: a strategy names tcp, quic or both"},
+        {"tunvless1", "domain", "y.com", "{tcp: golden:46}", "config: group \"S\", rule 2: strategy.tcp: not a tcp strategy id"},
+        {"tunvless1", "domain", "y.com", "{tcp: user:Bad}", "config: group \"S\", rule 2: strategy.tcp: not a tcp strategy id"},
+        {"tunvless1", "domain", "y.com", "{tcp: quic:1}", "config: group \"S\", rule 2: strategy.tcp: not a tcp strategy id"},
+        {"tunvless1", "domain", "y.com", "{quic: golden:1}",
+         "config: group \"S\", rule 2: strategy.quic: not a quic strategy id"},
+        {"tunvless1", "domain", "y.com", "{tcp: golden:3, quic: quic:25}",
+         "config: group \"S\", rule 2: strategy.quic: not a quic strategy id"},
+        {"hosts", "domain", "y.com", "{tcp: golden:3}",
+         "config: group \"S\", rule 2: strategy: strategy is not for a rule of a group whose interface is block, dns, "
+         "hosts or blackhole"},
+        {"block", "domain", "y.com", "{tcp: golden:3}",
+         "config: group \"S\", rule 2: strategy: strategy is not for a rule of a group whose interface is block, dns, "
+         "hosts or blackhole"},
+        {"blackhole", "domain", "y.com", "{tcp: golden:3}",
+         "config: group \"S\", rule 2: strategy: strategy is not for a rule of a group whose interface is block, dns, "
+         "hosts or blackhole"},
+        {"tunvless1", "domain", "y.com", "golden:3", NULL},
+        {"tunvless1", "domain", "y.com", "{tcp: [golden:3]}", NULL},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char log[1024];
+        ASSERT_EQm(bad[i].strategy, FIRC_ERR_INVAL,
+                   load_strategy_rule(bad[i].iface, bad[i].type, bad[i].rule, bad[i].strategy, log, sizeof(log)));
+        if (bad[i].line != NULL && strstr(log, bad[i].line) == NULL) {
+            fprintf(stderr, "want: %s\ngot: %s\n", bad[i].line, log);
+            FAILm(bad[i].strategy);
+        }
+    }
+    PASS();
+}
+
+TEST a_strategy_load_checks_the_shape_only(void)
+{
+    static const char *const good[] = {"{tcp: silver:16}", "{tcp: user:gone}", "{tcp: none, quic: none}",
+                                       "{tcp: golden:45}", "{quic: quic:24}"};
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        char log[1024];
+        ASSERT_EQm(good[i], FIRC_OK, load_strategy_rule("eth3", "domain", "y.com", good[i], log, sizeof(log)));
+    }
+    PASS();
+}
+
+TEST the_strategy_check_names_the_rule_and_field(void)
+{
+    firc_group_t *g = firc_group_new();
+    ASSERT(g != NULL);
+    const char *const names[] = {"tunvless1"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
+    firc_rule_t *a = firc_rule_new();
+    firc_rule_t *b = firc_rule_new();
+    ASSERT(a != NULL && b != NULL);
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "a.com"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "wildcard"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "*.b.com"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:2"));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, b));
+    const char *field = "x";
+    size_t idx = 7;
+    ASSERT_EQ(NULL, firc_group_strategy_check(g, &field, &idx));
+    ASSERT_EQ(NULL, field);
+    ASSERT_EQ(SIZE_MAX, idx);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_tcp, "silver:17"));
+    ASSERT_STR_EQ("not a tcp strategy id", firc_group_strategy_check(g, &field, &idx));
+    ASSERT_STR_EQ("strategy.tcp", field);
+    ASSERT_EQ(1u, (unsigned)idx);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_tcp, "user:ok-1"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:0"));
+    ASSERT_STR_EQ("not a quic strategy id", firc_group_strategy_check(g, &field, &idx));
+    ASSERT_STR_EQ("strategy.quic", field);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "subnet"));
+    ASSERT_STR_EQ("a subnet rule has no strategy", firc_group_strategy_check(g, &field, &idx));
+    ASSERT_STR_EQ("type", field);
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "regex"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:1"));
+    const char *const dns[] = {"dns"};
+    ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, dns, 1));
+    ASSERT_STR_EQ("strategy is not for a rule of a group whose interface is block, dns, hosts or blackhole",
+                  firc_group_strategy_check(g, &field, &idx));
+    ASSERT_STR_EQ("strategy", field);
+    ASSERT_EQ(1u, (unsigned)idx);
+    firc_group_free(g);
+    PASS();
+}
+
 static firc_group_list_t *mk_list(uint8_t id, const char *url)
 {
     firc_group_list_t *l = firc_group_list_new();
@@ -3472,6 +3633,10 @@ int main(int argc, char **argv)
     RUN_TEST(a_subnet_rule_in_a_hosts_group_is_refused);
     RUN_TEST(cloudflare_on_a_hosts_group_fails_the_load);
     RUN_TEST(an_answer_round_trips_through_yaml);
+    RUN_TEST(a_strategy_round_trips_through_yaml);
+    RUN_TEST(a_bad_strategy_fails_the_load_naming_the_rule);
+    RUN_TEST(a_strategy_load_checks_the_shape_only);
+    RUN_TEST(the_strategy_check_names_the_rule_and_field);
     RUN_TEST(overrides_round_trip);
     RUN_TEST(an_override_with_a_full_key_round_trips);
     RUN_TEST(an_override_key_is_folded_like_the_rule_it_names);

@@ -34,6 +34,7 @@
 #include "fake_conntrack.h"
 #include "fake_rtnl.h"
 #include "firc/fakeip.h"
+#include "firc/tpins.h"
 #include <net/if.h>
 #include "test_group_lists_util.h"
 
@@ -948,6 +949,350 @@ TEST a_flush_that_cannot_be_queued_closes_at_once(void) {
     PASS();
 }
 
+static firc_pin_row_t oom_row(const char *name, const char *tcp) {
+    firc_pin_row_t r = {(char *)name, "", ""};
+    snprintf(r.tcp, sizeof r.tcp, "%s", tcp);
+    return r;
+}
+
+TEST a_pin_build_or_diff_that_ran_out_of_memory_leaves_its_output(void) {
+    firc_fakeip_cfg_t pc = {0};
+    pc.v4.base.len = 4; pc.v4.base.b[0] = 198; pc.v4.base.b[1] = 18;
+    pc.v4.pool_cidr = 15; pc.v4.chunk_cidr = 24;
+    pc.v6.base.len = 16; pc.v6.base.b[0] = 0xfd; pc.v6.base.b[1] = 0x37;
+    pc.v6.pool_cidr = 48; pc.v6.chunk_cidr = 64;
+    pc.max_names = 64; pc.idle_secs = 86400; pc.clamp_secs = 300;
+    firc_fakeip_t *pool = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&pc, &pool));
+    firc_ip_t v4, v6;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "a.test", "01010101", 1000, &v4, &v6));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "b.test", "01010101", 1000, &v4, &v6));
+    firc_config_t cfg;
+    firc_config_init_defaults(&cfg);
+    firc_group_t *g = firc_group_new();
+    g->id = (firc_id_t){{1, 1, 1, 1}};
+    g->name = strdup("t");
+    g->iface = strdup("tunvless1");
+    g->enable = true;
+    firc_rule_t *r = oom_rule(FIRC_RULE_NAMESPACE, "test");
+    r->strategy_tcp = strdup("golden:3");
+    firc_group_add_rule(g, r);
+    firc_config_add_group(&cfg, g);
+    firc_ruleset_snapshot_t *snap = firc_ruleset_snapshot_build(&cfg);
+    ASSERT(snap != NULL);
+    firc_pin_group_t groups[1] = {{snap->groups[0], "01010101", 1}};
+    static firc_pin_table_t out[FIRC_KTCP_DEVICES];
+    static firc_pin_row_t sentinel_row;
+    const firc_pin_table_t sentinel = {&sentinel_row, 7, 0};
+    long failed = 0;
+    for (long at = 0;; at++) {
+        for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { out[d] = sentinel; }
+        arm(at);
+        firc_err_t err = firc_pins_build(pool, groups, 1, out, NULL, NULL, NULL);
+        long seen = intercepted();
+        disarm();
+        ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen > 0);
+        if (err != FIRC_OK) {
+            failed++;
+            for (int d = 0; d < FIRC_KTCP_DEVICES; d++) {
+                ASSERT(out[d].v == sentinel.v && out[d].n == sentinel.n);
+            }
+            continue;
+        }
+        ASSERT_EQ_FMT((size_t)2, out[1].n, "%zu");
+        ASSERT_STR_EQ("a.test", out[1].v[0].name);
+        ASSERT_EQ_FMT((size_t)0, out[0].n, "%zu");
+        for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { firc_pin_table_free(&out[d]); }
+        ASSERT(seen <= at);
+        break;
+    }
+    ASSERT(failed >= 4);
+
+    firc_pin_row_t o[] = {oom_row("a.test", "golden:1"), oom_row("x.test", "golden:1")};
+    static char names[300][16];
+    static firc_pin_row_t n[300];
+    for (size_t i = 0; i < 300; i++) {
+        snprintf(names[i], sizeof names[i], "n%03zu.test", i);
+        n[i] = oom_row(names[i], "golden:2");
+    }
+    firc_pin_table_t old = {o, 2, 0}, next = {n, 300, 0};
+    for (int all = 0; all < 2; all++) {
+        failed = 0;
+        for (long at = 0;; at++) {
+            firc_ktcp_cmds_t c = {0};
+            firc_pin_table_t one = {o, 1, 0};
+            ASSERT_EQ(FIRC_OK, firc_pins_all(&one, &c));
+            static char before[16384];
+            snprintf(before, sizeof before, "%s", c.text);
+            size_t len = c.len, n_cmds = c.n_cmds;
+            arm(at);
+            firc_err_t err = all ? firc_pins_all(&next, &c) : firc_pins_diff(&old, &next, &c);
+            long seen = intercepted();
+            disarm();
+            if (err != FIRC_OK) {
+                failed++;
+                ASSERT_EQ_FMT(len, c.len, "%zu");
+                ASSERT_EQ_FMT(n_cmds, c.n_cmds, "%zu");
+                ASSERT_STR_EQ(before, c.text);
+            } else {
+                ASSERT_EQ_FMT((size_t)2, c.n_cmds, "%zu");
+            }
+            firc_ktcp_cmds_free(&c);
+            if (seen <= at) { break; }
+        }
+        ASSERT(failed >= 1);
+    }
+    failed = 0;
+    static firc_pin_table_t base[FIRC_KTCP_DEVICES];
+    ASSERT_EQ(FIRC_OK, firc_pins_build(pool, groups, 1, base, NULL, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "c.test", "01010101", 1000, &v4, &v6));
+    for (long at = 0;; at++) {
+        static firc_pin_table_t t[FIRC_KTCP_DEVICES];
+        t[1].v = malloc(base[1].n * sizeof(*t[1].v));
+        ASSERT(t[1].v != NULL);
+        for (size_t i = 0; i < base[1].n; i++) {
+            t[1].v[i] = base[1].v[i];
+            t[1].v[i].name = strdup(base[1].v[i].name);
+        }
+        t[1].n = base[1].n;
+        firc_ktcp_cmds_t c = {0};
+        firc_pin_table_t one = {o, 1, 0};
+        ASSERT_EQ(FIRC_OK, firc_pins_all(&one, &c));
+        size_t len = c.len, n_cmds = c.n_cmds;
+        arm(at);
+        const char *c_name[] = {"c.test"};
+        firc_err_t err = firc_pins_patch(pool, groups, 1, 1, c_name, 1, &t[1], NULL, NULL, &c);
+        long seen = intercepted();
+        disarm();
+        if (err != FIRC_OK) {
+            failed++;
+            ASSERT_EQ_FMT((size_t)2, t[1].n, "%zu");
+            ASSERT_EQ_FMT(len, c.len, "%zu");
+            ASSERT_EQ_FMT(n_cmds, c.n_cmds, "%zu");
+        } else {
+            ASSERT_EQ_FMT((size_t)3, t[1].n, "%zu");
+            ASSERT_STR_EQ("c.test", t[1].v[2].name);
+        }
+        firc_ktcp_cmds_free(&c);
+        for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { firc_pin_table_free(&t[d]); }
+        if (seen <= at) { break; }
+    }
+    ASSERT(failed >= 3);
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { firc_pin_table_free(&base[d]); }
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    firc_fakeip_free(pool);
+    PASS();
+}
+
+typedef struct {
+    int calls;
+    char text[256];
+} oom_pins_t;
+
+static void oom_pins(uint8_t dev, const firc_ktcp_cmds_t *c, void *ud) {
+    (void)dev;
+    oom_pins_t *r = ud;
+    r->calls++;
+    snprintf(r->text, sizeof r->text, "%s", c->text);
+}
+
+TEST an_answer_with_many_desync_groups_allocates_nothing(void) {
+    firc_fakeip_cfg_t pc = {0};
+    pc.v4.base.len = 4; pc.v4.base.b[0] = 198; pc.v4.base.b[1] = 18;
+    pc.v4.pool_cidr = 15; pc.v4.chunk_cidr = 24;
+    pc.v6.base.len = 16; pc.v6.base.b[0] = 0xfd; pc.v6.base.b[1] = 0x37;
+    pc.v6.pool_cidr = 48; pc.v6.chunk_cidr = 64;
+    pc.max_names = 64; pc.idle_secs = 86400; pc.clamp_secs = 300;
+    firc_config_t cfg;
+    firc_config_init_defaults(&cfg);
+    firc_fakeip_t *pool = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&pc, &pool));
+    firc_dns_pipeline_t *pipe = firc_dns_pipeline_create();
+    ASSERT(pipe != NULL);
+    firc_rtnl_t *rtnl = NULL;
+    firc_ct_t *ct = NULL;
+    fake_rtnl_t *kernel = fake_rtnl_start(&rtnl);
+    fake_ct_t *ctk = fake_ct_start(&ct);
+    ASSERT(kernel != NULL && ctk != NULL);
+    firc_app_deps_t deps = {.cfg = &cfg, .rtnl = rtnl, .ct = ct, .pool = pool, .pipeline = pipe};
+    firc_app_t *app = firc_app_create(&deps);
+    ASSERT(app != NULL);
+    firc_app_set_running(app, true);
+    oom_pins_t rec = {0};
+    firc_app_ktcp_sink_t sink = {.ud = &rec, .pins = oom_pins};
+    firc_app_set_ktcp_sink(app, &sink);
+    static const uint16_t ports[FIRC_KTCP_DEVICES] = {0};
+    static const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {[1] = "tunvless1"};
+    static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true};
+    firc_app_set_tunnels(app, ports, names, desync);
+    for (uint8_t i = 1; i <= 17; i++) {
+        firc_group_t *g = firc_group_new();
+        g->id = (firc_id_t){{i, i, i, i}};
+        char label[16];
+        snprintf(label, sizeof label, "g%u", (unsigned)i);
+        g->name = strdup(label);
+        g->iface = strdup("tunvless1");
+        g->enable = true;
+        snprintf(label, sizeof label, "g%u.test", (unsigned)i);
+        firc_rule_t *r = oom_rule(FIRC_RULE_NAMESPACE, label);
+        if (i == 1) { r->strategy_tcp = strdup("golden:3"); }
+        firc_group_add_rule(g, r);
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(app, g));
+    }
+    const firc_id_t g1 = {{1, 1, 1, 1}};
+    firc_ip_t v4 = {{0}, 0};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "a.g1.test", "01010101", 1000, &v4, NULL));
+    firc_app_pin_issued(app, g1, "a.g1.test");
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_STR_EQ("pins\na.g1.test tcp=golden:3\n\n", rec.text);
+    arm(1000000);
+    firc_app_pin_issued(app, g1, "a.g1.test");
+    long seen = intercepted();
+    disarm();
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_EQ_FMT(0L, seen, "%ld");
+    firc_app_set_ktcp_sink(app, NULL);
+    firc_app_destroy(app);
+    firc_ct_close(ct);
+    fake_ct_stop(ctk);
+    firc_rtnl_close(rtnl);
+    fake_rtnl_stop(kernel);
+    firc_dns_pipeline_destroy(pipe);
+    firc_fakeip_free(pool);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
+TEST pinned_names_that_ran_out_of_memory_keep_the_last_table(void) {
+    firc_fakeip_cfg_t pc = {0};
+    pc.v4.base.len = 4; pc.v4.base.b[0] = 198; pc.v4.base.b[1] = 18;
+    pc.v4.pool_cidr = 15; pc.v4.chunk_cidr = 24;
+    pc.v6.base.len = 16; pc.v6.base.b[0] = 0xfd; pc.v6.base.b[1] = 0x37;
+    pc.v6.pool_cidr = 48; pc.v6.chunk_cidr = 64;
+    pc.max_names = 64; pc.idle_secs = 86400; pc.clamp_secs = 300;
+    long kept = 0, kept_patch = 0, kept_rebuild = 0;
+    const firc_id_t g_id = {{1, 1, 1, 1}};
+    for (long at = 0;; at++) {
+        firc_config_t cfg;
+        firc_config_init_defaults(&cfg);
+        firc_fakeip_t *pool = NULL;
+        ASSERT_EQ(FIRC_OK, firc_fakeip_new(&pc, &pool));
+        firc_dns_pipeline_t *pipe = firc_dns_pipeline_create();
+        ASSERT(pipe != NULL);
+        firc_fake_ipt_t *fake[2] = {firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4), firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6)};
+        firc_ipt_t *ipt[2] = {firc_ipt_new(firc_fake_ipt_as_xt(fake[0]), "FIRC_"),
+                              firc_ipt_new(firc_fake_ipt_as_xt(fake[1]), "FIRC_")};
+        firc_netfilter_register_base_chains(ipt[0], ipt[1]);
+        firc_rtnl_t *rtnl = NULL;
+        firc_ct_t *ct = NULL;
+        fake_rtnl_t *kernel = fake_rtnl_start(&rtnl);
+        fake_ct_t *ctk = fake_ct_start(&ct);
+        ASSERT(kernel != NULL && ctk != NULL);
+        fake_rtnl_set_link_flags(kernel, 0x1 | 0x10);
+        firc_app_deps_t deps = {.cfg = &cfg, .ipt4 = ipt[0], .ipt6 = ipt[1], .rtnl = rtnl, .ct = ct, .pool = pool,
+                                .pipeline = pipe};
+        firc_app_t *app = firc_app_create(&deps);
+        ASSERT(app != NULL);
+        firc_app_set_running(app, true);
+        oom_pins_t rec = {0};
+        firc_app_ktcp_sink_t sink = {.ud = &rec, .pins = oom_pins};
+        firc_app_set_ktcp_sink(app, &sink);
+        static const uint16_t ports[FIRC_KTCP_DEVICES] = {0};
+        static const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {[1] = "tunvless1"};
+        static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true};
+        firc_app_set_tunnels(app, ports, names, desync);
+        firc_group_t *g = firc_group_new();
+        g->id = g_id;
+        g->name = strdup("t");
+        g->iface = strdup("tunvless1");
+        g->enable = true;
+        firc_rule_t *r = oom_rule(FIRC_RULE_NAMESPACE, "test");
+        r->strategy_tcp = strdup("golden:3");
+        firc_group_add_rule(g, r);
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(app, g));
+        firc_ip_t v4 = {{0}, 0};
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "a.test", "01010101", 100000, &v4, NULL));
+        firc_app_pin_issued(app, g_id, "a.test");
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "c.test", "01010101", 1000, &v4, NULL));
+        firc_app_pin_issued(app, g_id, "c.test");
+        firc_app_pool_changed(app);
+        ASSERT_EQ(2, rec.calls);
+        FILE *said = tmpfile();
+        ASSERT(said != NULL);
+        firc_log_set_fd(fileno(said));
+        firc_log_set_output_floor(FIRC_LOG_WARN);
+        arm(at);
+        firc_fakeip_reclaim(pool, 1000 + 86400);
+        long seen = intercepted();
+        disarm();
+        firc_log_set_output_floor(FIRC_LOG_ERROR);
+        firc_log_set_fd(1);
+        char log_text[1024] = {0};
+        rewind(said);
+        size_t got = fread(log_text, 1, sizeof log_text - 1, said);
+        fclose(said);
+        bool warned = got > 0 && strstr(log_text, "no memory for the pinned names") != NULL;
+        ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen > 0);
+        if (firc_app_pin_table(app, 1)->n == 2) {
+            kept++;
+            ASSERT(warned);
+            ASSERT_EQ(2, rec.calls);
+            firc_app_pool_changed(app);
+        }
+        ASSERT_EQ(3, rec.calls);
+        ASSERT_STR_EQ("pins\nc.test -\n\n", rec.text);
+        ASSERT_EQ_FMT((size_t)1, firc_app_pin_table(app, 1)->n, "%zu");
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(pool, "b.test", "01010101", 100000, &v4, NULL));
+        arm(at);
+        firc_app_pin_issued(app, g_id, "b.test");
+        long seen_patch = intercepted();
+        disarm();
+        ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_patch > 0);
+        const firc_pin_table_t *t = firc_app_pin_table(app, 1);
+        if (t->n == 1) {
+            kept_patch++;
+            ASSERT_STR_EQ("a.test", t->v[0].name);
+            ASSERT_EQ(3, rec.calls);
+            firc_app_pool_changed(app);
+        }
+        ASSERT_EQ_FMT((size_t)2, t->n, "%zu");
+        ASSERT_EQ(4, rec.calls);
+        ASSERT_STR_EQ("pins\nb.test tcp=golden:3\n\n", rec.text);
+        static const bool plain[FIRC_KTCP_DEVICES] = {false};
+        arm(at);
+        firc_app_set_tunnels(app, ports, names, plain);
+        long seen_rebuild = intercepted();
+        disarm();
+        ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_rebuild > 0);
+        if (firc_app_pin_table(app, 1)->n == 2) {
+            kept_rebuild++;
+            ASSERT_EQ(4, rec.calls);
+            firc_app_pool_changed(app);
+        }
+        ASSERT_EQ(5, rec.calls);
+        ASSERT_STR_EQ("pins\na.test -\nb.test -\n\n", rec.text);
+        ASSERT_EQ_FMT((size_t)0, firc_app_pin_table(app, 1)->n, "%zu");
+        bool done = seen <= at && seen_patch <= at && seen_rebuild <= at;
+        firc_app_set_ktcp_sink(app, NULL);
+        firc_app_destroy(app);
+        firc_ct_close(ct);
+        fake_ct_stop(ctk);
+        firc_rtnl_close(rtnl);
+        fake_rtnl_stop(kernel);
+        firc_ipt_free(ipt[0]);
+        firc_ipt_free(ipt[1]);
+        firc_dns_pipeline_destroy(pipe);
+        firc_fakeip_free(pool);
+        firc_config_clear(&cfg);
+        if (done || at > 20000) { break; }
+    }
+    ASSERT(kept >= 4);
+    ASSERT(kept_patch >= 3);
+    ASSERT(kept_rebuild >= 1);
+    PASS();
+}
+
 /* catches: a failed copy reported as OK, a half copy handed out, or *out written on failure */
 TEST a_rule_copy_that_ran_out_of_memory_hands_out_nothing(void) {
     firc_rule_t *r = firc_rule_new();
@@ -1465,6 +1810,9 @@ int main(int argc, char **argv) {
     RUN_TEST(text_parse_preserves_body_without_a_full_copy);
     RUN_TEST(an_allocation_failure_is_never_reported_as_a_bad_line);
     RUN_TEST(a_rule_copy_that_ran_out_of_memory_hands_out_nothing);
+    RUN_TEST(a_pin_build_or_diff_that_ran_out_of_memory_leaves_its_output);
+    RUN_TEST(pinned_names_that_ran_out_of_memory_keep_the_last_table);
+    RUN_TEST(an_answer_with_many_desync_groups_allocates_nothing);
     RUN_TEST(taking_subnets_keeps_both_families_on_allocation_failure);
     RUN_TEST(an_override_is_never_dropped_because_memory_ran_out);
     RUN_TEST(a_snapshot_never_outlives_the_list_it_borrows);

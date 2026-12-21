@@ -64,6 +64,7 @@
 #include "firc/rulesnap.h"
 #include "firc/ruleset.h"
 #include "firc/staticfiles.h"
+#include "firc/api_routes.h"
 #include "firc/sub_fetch.h"
 #include "firc/subhdr.h"
 #include "firc/capture.h"
@@ -320,6 +321,16 @@ static void ktcp_ready(uint8_t dev, void *ud)
 static int ktcp_close(uint8_t dev, const firc_nf_prefix_t *p, size_t n, void *ud)
 {
     return firc_tunrun_close(ud, dev, p, n);
+}
+
+static const firc_pin_table_t *ktcp_pins(uint8_t dev, void *ud)
+{
+    return firc_app_pin_table(ud, dev);
+}
+
+static void pins_pushed(uint8_t dev, const firc_ktcp_cmds_t *c, void *ud)
+{
+    firc_tunrun_pins_pushed(ud, dev, c);
 }
 
 static size_t iw_n_groups(void *ud) { return firc_app_user_group_count(((struct daemon *)ud)->app); }
@@ -1929,7 +1940,8 @@ int main(int argc, char **argv)
         if (firc_fakeip_pool_prefix(d.pool, FIRC_FAM_V4, &pool4, &pool4_len)) {
             firc_tunrun_set_tcp_pool(d.tunrun, pool4.b, pool4_len);
         }
-        const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready};
+        const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready,
+                                          ktcp_pins};
         firc_tunrun_set_ktcp(d.tunrun, &hooks);
         firc_tunrun_set_fetch_routes(d.tunrun, fetch_routes, d.app);
         const firc_tunrun_via_forget_t forget = {via_forget, via_forget_all, &d};
@@ -1948,7 +1960,7 @@ int main(int argc, char **argv)
         if (d.tunsubs != NULL) { firc_tunsubs_set_resolver(d.tunsubs, via_resolve, d.app); }
         firc_tunrun_set_ktcp_usable(d.tunrun, d.ipt4 != NULL && firc_ipt_has(d.ipt4, "REDIRECT") &&
                                                       firc_ipt_has(d.ipt4, "addrtype"));
-        const firc_app_ktcp_sink_t sink = {ktcp_pushed, ktcp_close, d.tunrun};
+        const firc_app_ktcp_sink_t sink = {ktcp_pushed, ktcp_close, d.tunrun, pins_pushed};
         firc_app_set_ktcp_sink(d.app, &sink);
         firc_opkgtun_io_t io;
         firc_opkgtun_rci_io(&d.opkg_rci, FIRC_KN_RCI_BASE_URL, FIRC_OPKGTUN_INTENT_PATH, &io);
@@ -2012,7 +2024,7 @@ int main(int argc, char **argv)
 
     firc_groups_ctx_t groups_ctx = {
         .app = d.app,
-        .run = d.tunrun,
+        .tunrun = d.tunrun,
         .config_path = config_path,
         .config_version = FIRC_VERSION,
         .via_idle = d.tunrun != NULL ? via_idle : NULL,
@@ -2089,14 +2101,13 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
-    firc_system_register_routes(d.http_unix, &system_ctx);
-    firc_groups_register_routes(d.http_unix, &groups_ctx);
-    firc_tunnels_register_routes(d.http_unix, &tunnels_ctx);
-    /* Capture routes on both sockets: a browser cannot reach the Unix socket. */
-    firc_capture_register_routes(d.http_unix, &capture_ctx);
-    firc_update_register_routes(d.http_unix, &update_ctx);
-    firc_httpd_route(d.http_unix, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx);
-    firc_httpd_route(d.http_unix, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx);
+    const firc_api_ctxs_t api_ctxs = {&system_ctx, &groups_ctx, &tunnels_ctx, &capture_ctx, &update_ctx, &auth_ctx};
+    if (!firc_api_register_routes(d.http_unix, &api_ctxs)) {
+        FIRC_ERROR("the Unix socket API could not register every route");
+        daemon_teardown(&d);
+        firc_config_clear(&cfg);
+        return 1;
+    }
     err = firc_httpd_listen_unix(d.http_unix, FIRC_SOCK_PATH);
     if (err != FIRC_OK) {
         FIRC_ERROR("failed to listen on Unix socket %s: %s", FIRC_SOCK_PATH, firc_err_str(err));
@@ -2114,13 +2125,12 @@ int main(int argc, char **argv)
             firc_config_clear(&cfg);
             return 1;
         }
-        firc_system_register_routes(d.http_tcp, &system_ctx);
-        firc_groups_register_routes(d.http_tcp, &groups_ctx);
-        firc_tunnels_register_routes(d.http_tcp, &tunnels_ctx);
-        firc_capture_register_routes(d.http_tcp, &capture_ctx);
-        firc_update_register_routes(d.http_tcp, &update_ctx);
-        firc_httpd_route(d.http_tcp, "GET", "/api/v1/auth", firc_auth_status_handler, &auth_ctx);
-        firc_httpd_route(d.http_tcp, "POST", "/api/v1/auth", firc_auth_login_handler, &auth_ctx);
+        if (!firc_api_register_routes(d.http_tcp, &api_ctxs)) {
+            FIRC_ERROR("the HTTP API could not register every route");
+            daemon_teardown(&d);
+            firc_config_clear(&cfg);
+            return 1;
+        }
         firc_httpd_set_middleware(d.http_tcp, firc_auth_middleware, &auth_ctx);
         firc_httpd_set_not_found(d.http_tcp, firc_static_handler, &static_ctx);
         uint16_t web_ports[FIRC_WEB_PORTS_MAX];

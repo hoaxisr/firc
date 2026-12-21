@@ -12,6 +12,7 @@
 #include "firc/loop.h"
 #include "firc/mark.h"
 #include "firc/opkgtun.h"
+#include "firc/tpins.h"
 #include "firc/rtnl.h"
 #include "firc/tunnels.h"
 #include "firc/tunnodes.h"
@@ -93,11 +94,15 @@ bool firc_tunrun_device_down(const firc_tunrun_t *t, const char *device);
    is when that status began. */
 bool firc_tunrun_device_starting(const firc_tunrun_t *t, const char *device, int64_t *since_ms);
 
+bool firc_tunrun_is_desync_device(const firc_tunrun_t *t, const char *device);
+
 /* The running configuration; valid until the next apply. */
 const firc_tunnels_t *firc_tunrun_config(const firc_tunrun_t *t);
 
 /* Restarts the child of tunnel id even when nothing changed; FIRC_ERR_NOENT unknown, FIRC_ERR_STATE no child. */
 firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);
+
+size_t firc_tunrun_restart_desync(firc_tunrun_t *t);
 
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap);
 size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id);
@@ -163,6 +168,7 @@ typedef struct firc_tunrun_ktcp {
     void *ud;
     void (*closed)(uint8_t dev, void *ud);
     void (*ready)(uint8_t dev, void *ud);
+    const firc_pin_table_t *(*pins)(uint8_t dev, void *ud);
 } firc_tunrun_ktcp_t;
 
 /* Takes a copy of k and calls its tunnels() with the ports and the configured devices, by N, at once and on every
@@ -200,6 +206,12 @@ void firc_tunrun_set_fetch_routes(firc_tunrun_t *t, firc_tunrun_fetch_routes_fn 
 
 /* Sends each ready tunvless with a port the lines of its device that changed from prev to next (both sorted). */
 void firc_tunrun_map_pushed(firc_tunrun_t *t, const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next);
+
+void firc_tunrun_pins_pushed(firc_tunrun_t *t, uint8_t dev, const firc_ktcp_cmds_t *c);
+
+bool firc_tunrun_pin_lost(const firc_tunrun_t *t, const char *device, const char *id, bool quic);
+
+void firc_tunrun_pin_lost_for_test(firc_tunrun_t *t, const char *device, const char *id, bool quic);
 
 /* Passes base/len as --tcp-pool to kernel-TCP tunnels from their next start; len 0 passes none. */
 void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t len);

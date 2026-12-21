@@ -191,7 +191,7 @@ def is_probe(hs):
     return b"h2" in alpn(hs)
 
 
-def wire_verdict(name, rule, cport, need):
+def wire_verdict(name, rule, cport, need, data=b""):
     end = time.time() + 2
     while True:
         with seg_lock:
@@ -201,11 +201,14 @@ def wire_verdict(name, rule, cport, need):
         time.sleep(0.01)
     if rule == "sni-dpi":
         return "rst" if any(name.encode() in b for _r, b in got) else "answer"
+    if rule.startswith("cut:"):
+        n = int(rule.split(":", 1)[1])
+        return "answer" if any(r == 0 and b == data[:n] for r, b in got) else "rst"
     fake = rule.split(":", 1)[1].encode()
     return "answer" if any(r > 100000 and fake in b for r, b in got) else "rst"
 
 
-def verdict(name, src, hs=b"", cport=0, need=0):
+def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
     rule = rules.get(name)
     if rule is not None and rule.startswith("fb-delay:"):
         return "delay" if src == exempt else "answer"
@@ -217,8 +220,8 @@ def verdict(name, src, hs=b"", cport=0, need=0):
         return "answer"
     if rule == "probe-only":
         return "answer" if is_probe(hs) else "rst"
-    if rule == "sni-dpi" or rule.startswith("fakeseq:"):
-        return wire_verdict(name, rule, cport, need)
+    if rule == "sni-dpi" or rule.startswith("fakeseq:") or rule.startswith("cut:"):
+        return wire_verdict(name, rule, cport, need, data)
     if rule.startswith("wan-delay:"):
         return "delay"
     with seg_lock:
@@ -468,7 +471,7 @@ def srv(c):
         name, hs, data = "", b"", b""
     if os.environ.get("DSY_DUMP"):
         print("HELLO %s %s" % (src, data.hex()), flush=True)
-    v = verdict(name, src, hs, cport, hello_end(data))
+    v = verdict(name, src, hs, cport, hello_end(data), data)
     print("NAME %s from %s %s" % (name, src, v), flush=True)
     if v == "rst":
         reset(c)
@@ -535,7 +538,7 @@ def handle(c, n):
 
 
 def main():
-    wire = any(r == "sni-dpi" or r.startswith("fakeseq:") for r in rules.values())
+    wire = any(r == "sni-dpi" or r.startswith("fakeseq:") or r.startswith("cut:") for r in rules.values())
     if mode in ("dpi", "rstcap") or (mode == "srv" and wire):
         threading.Thread(target=capture, daemon=True).start()
         time.sleep(0.2)

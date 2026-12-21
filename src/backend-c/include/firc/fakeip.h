@@ -108,6 +108,16 @@ void firc_fakeip_clear_real(firc_fakeip_t *f, const char *qname, const char *gro
 /* Pool generation, advanced on every kernel-relevant change; compare before/after a call. */
 uint64_t firc_fakeip_gen(const firc_fakeip_t *f);
 
+typedef struct {
+    void (*gone)(void *ud, const char *qname, const char *group_id);
+    void (*done)(void *ud);
+    void *ud;
+} firc_fakeip_drop_hook_t;
+
+void firc_fakeip_set_drop_hook(firc_fakeip_t *f, const firc_fakeip_drop_hook_t *hook);
+
+bool firc_fakeip_holds(const firc_fakeip_t *f, const char *qname, const char *group_id);
+
 /* Marks generation gen committed; never moves backwards. Loop thread only (firc_loop_post). */
 void firc_fakeip_mark_committed(firc_fakeip_t *f, uint64_t gen);
 

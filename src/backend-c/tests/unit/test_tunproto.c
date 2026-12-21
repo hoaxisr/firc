@@ -247,6 +247,40 @@ TEST parse_nodes_ack_and_pins_full(void)
     PASS();
 }
 
+TEST parse_pins_ack_and_pinlost(void)
+{
+    firc_tev_t e = parse("{\"type\":\"pins\",\"count\":4096}");
+    ASSERT_EQ(FIRC_TEV_PINS, e.kind);
+    ASSERT_EQ(4096, e.count);
+    ASSERT_EQ(FIRC_TEV_PINS, parse("{\"type\":\"pins\",\"count\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pins\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pins\",\"count\":-1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pins\",\"count\":1.5}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pins\",\"count\":\"3\"}").kind);
+    e = parse("{\"type\":\"pinlost\",\"id\":\"user:gone\",\"proto\":\"tcp\"}");
+    ASSERT_EQ(FIRC_TEV_PINLOST, e.kind);
+    ASSERT_STR_EQ("user:gone", e.pin_id);
+    ASSERT_FALSE(e.pin_quic);
+    e = parse("{\"type\":\"pinlost\",\"id\":\"quic:3\",\"proto\":\"quic\"}");
+    ASSERT_EQ(FIRC_TEV_PINLOST, e.kind);
+    ASSERT_STR_EQ("quic:3", e.pin_id);
+    ASSERT(e.pin_quic);
+    e = parse("{\"type\":\"pinlost\",\"id\":\"user:abcdefghijklmnopqrstuvwxyz012345\",\"proto\":\"tcp\"}");
+    ASSERT_EQ(FIRC_TEV_PINLOST, e.kind);
+    ASSERT_STR_EQ("user:abcdefghijklmnopqrstuvwxyz012345", e.pin_id);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"user:gone\",\"proto\":\"udp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"user:gone\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"proto\":\"tcp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":7,\"proto\":\"tcp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"quic:3\",\"proto\":\"tcp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"golden:3\",\"proto\":\"quic\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"golden:99\",\"proto\":\"tcp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"pinlost\",\"id\":\"user:Bad\",\"proto\":\"tcp\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD,
+              parse("{\"type\":\"pinlost\",\"id\":\"user:abcdefghijklmnopqrstuvwxyz0123456\",\"proto\":\"tcp\"}").kind);
+    PASS();
+}
+
 TEST a_refused_line_carries_its_number_code_and_why(void)
 {
     firc_tev_t e = parse("{\"type\":\"refused\",\"line\":2,\"code\":\"unusable\",\"why\":\"transport kcp is not supported\"}");
@@ -521,19 +555,19 @@ TEST inbounds_ack_has_count(void)
 
 TEST tunproto_parses_dsy(void)
 {
-    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"www.example.com\",\"id\":45,\"wins\":7,\"losses\":2,\"at\":1764806400,\"keys\":12}");
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"www.example.com\",\"id\":\"golden:45\",\"wins\":7,\"losses\":2,\"at\":1764806400,\"keys\":12}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_FALSE(e.dsy_reset);
     ASSERT_STR_EQ("www.example.com", e.key);
-    ASSERT_EQ(45, e.dsy_id);
+    ASSERT_STR_EQ("golden:45", e.dsy_strategy);
     ASSERT_EQ(7u, e.wins);
     ASSERT_EQ(2u, e.losses);
     ASSERT_EQ(1764806400, e.at);
     ASSERT_EQ(12u, e.dsy_keys);
-    e = parse("{\"type\":\"dsy\",\"key\":\"a-0.b\",\"id\":0,\"wins\":0,\"losses\":4294967295,\"at\":0,\"keys\":4294967295}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"a-0.b\",\"id\":\"none\",\"wins\":0,\"losses\":4294967295,\"at\":0,\"keys\":4294967295}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_STR_EQ("a-0.b", e.key);
-    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_STR_EQ("none", e.dsy_strategy);
     ASSERT_EQ(0u, e.wins);
     ASSERT_EQ(4294967295u, e.losses);
     ASSERT_EQ(0, e.at);
@@ -542,40 +576,107 @@ TEST tunproto_parses_dsy(void)
     char key[254];
     memset(key, 'a', 253);
     key[253] = 0;
-    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
+    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
     e = parse(line);
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_STR_EQ(key, e.key);
     PASS();
 }
 
+TEST dsy_user_name_ok_follows_the_name_rule(void)
+{
+    ASSERT(firc_dsy_user_name_ok("a"));
+    ASSERT(firc_dsy_user_name_ok("0"));
+    ASSERT(firc_dsy_user_name_ok("a-"));
+    ASSERT(firc_dsy_user_name_ok("a_b-9"));
+    ASSERT(firc_dsy_user_name_ok("abcdefghijklmnopqrstuvwxyz012345"));
+    ASSERT_FALSE(firc_dsy_user_name_ok(NULL));
+    ASSERT_FALSE(firc_dsy_user_name_ok(""));
+    ASSERT_FALSE(firc_dsy_user_name_ok("abcdefghijklmnopqrstuvwxyz0123456"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("-a"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("_a"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("Ab"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("a b"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("a.b"));
+    ASSERT_FALSE(firc_dsy_user_name_ok("\xd0\xb0"));
+    PASS();
+}
+
+TEST parse_dsy_reads_string_ids(void)
+{
+    static const struct {
+        const char *id;
+        const char *proto;
+    } good[] = {
+        {"none", "tcp"},          {"golden:1", "tcp"},  {"golden:45", "tcp"}, {"silver:1", "tcp"},
+        {"silver:16", "tcp"},     {"user:x", "tcp"},    {"user:a0_-z", "tcp"},
+        {"user:abcdefghijklmnopqrstuvwxyz012345", "tcp"},
+        {"none", "quic"},         {"quic:1", "quic"},   {"quic:3", "quic"},   {"quic:24", "quic"},
+    };
+    char line[400];
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        snprintf(line, sizeof line,
+                 "{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":\"%s\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"%s\","
+                 "\"keys\":1}",
+                 good[i].id, good[i].proto);
+        firc_tev_t e = parse(line);
+        ASSERT_EQ_FMTm(line, FIRC_TEV_DSY, e.kind, "%d");
+        ASSERT_STR_EQm(line, good[i].id, e.dsy_strategy);
+    }
+    static const struct {
+        const char *id;
+        const char *proto;
+    } bad[] = {
+        {"golden:0", "tcp"},  {"golden:46", "tcp"}, {"golden:01", "tcp"}, {"golden:+1", "tcp"},
+        {"golden:", "tcp"},   {"golden:1x", "tcp"}, {"silver:0", "tcp"},  {"silver:17", "tcp"},
+        {"user:", "tcp"},     {"user:Ab", "tcp"},   {"user:-a", "tcp"},   {"user:a.b", "tcp"},
+        {"user:abcdefghijklmnopqrstuvwxyz0123456", "tcp"},
+        {"quic:3", "tcp"},    {"Golden:1", "tcp"},  {"bronze:1", "tcp"},  {"", "tcp"},
+        {"golden:99999999999", "tcp"},
+        {"quic:0", "quic"},   {"quic:25", "quic"},  {"quic:03", "quic"},  {"golden:1", "quic"},
+        {"user:x", "quic"},   {"silver:1", "quic"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        snprintf(line, sizeof line,
+                 "{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":\"%s\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"%s\","
+                 "\"keys\":1}",
+                 bad[i].id, bad[i].proto);
+        ASSERT_EQ_FMTm(line, FIRC_TEV_BAD, parse(line).kind, "%d");
+    }
+    ASSERT_EQ(FIRC_TEV_BAD,
+              parse("{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":7,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD,
+              parse("{\"type\":\"dsy\",\"key\":\"s.example\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}").kind);
+    PASS();
+}
+
 TEST parse_dsy_reads_proto_and_closed(void)
 {
-    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_STR_EQ("q.example", e.key);
-    ASSERT_EQ(0, e.dsy_id);
+    ASSERT_STR_EQ("none", e.dsy_strategy);
     ASSERT_EQ(0u, e.wins);
     ASSERT_EQ(25u, e.losses);
     ASSERT(e.dsy_quic);
     ASSERT(e.dsy_closed);
-    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"quic\",\"closed\":false,\"keys\":3}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"quic:3\",\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"quic\",\"closed\":false,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT(e.dsy_quic);
     ASSERT_FALSE(e.dsy_closed);
-    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"tcp\",\"keys\":3}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"proto\":\"tcp\",\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_FALSE(e.dsy_quic);
     static const char *const bad[] = {
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"udp\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"QUIC\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":null,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"closed\":true,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"tcp\",\"closed\":true,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":\"true\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"udp\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"QUIC\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":null,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"closed\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"tcp\",\"closed\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"quic:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"quic:1\",\"wins\":1,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"closed\":\"true\",\"keys\":1}",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         e = parse(bad[i]);
@@ -588,41 +689,41 @@ TEST parse_dsy_reads_proto_and_closed(void)
 
 TEST parse_dsy_reads_via_learning_retry_at(void)
 {
-    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":3,\"wins\":2,\"losses\":0,\"at\":9,\"via\":\"desync\",\"keys\":3}");
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"via\":\"desync\",\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_EQ(FIRC_DSY_VIA_DESYNC, e.dsy_via);
     ASSERT_FALSE(e.dsy_learning);
     ASSERT_EQ(0, e.retry_at);
-    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":3}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
     ASSERT(e.dsy_learning);
     ASSERT_EQ(0, e.retry_at);
-    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,"
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,"
               "\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
     ASSERT_FALSE(e.dsy_learning);
     ASSERT_EQ(4294967295LL, e.retry_at);
     ASSERT(e.dsy_closed);
-    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":0,\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":false,\"keys\":3}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":false,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
     ASSERT_FALSE(e.dsy_learning);
-    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
+    e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"golden:5\",\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_EQ(FIRC_DSY_VIA_NONE, e.dsy_via);
     static const char *const bad[] = {
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"wan\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"Desync\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":null,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":\"true\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":-1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":4294967296,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":1.5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":\"9\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"wan\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"Desync\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":null,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"learning\":\"true\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":-1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":4294967296,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":1.5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"fallback\",\"retryAt\":\"9\",\"keys\":1}",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         e = parse(bad[i]);
@@ -634,11 +735,11 @@ TEST parse_dsy_reads_via_learning_retry_at(void)
 TEST parse_dsy_refuses_learning_without_fallback(void)
 {
     static const char *const bad[] = {
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"learning\":true,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"retryAt\":9,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"learning\":true,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"retryAt\":9,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"learning\":false,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"learning\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"retryAt\":9,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"learning\":true,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"via\":\"desync\",\"retryAt\":9,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"learning\":false,\"keys\":1}",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         firc_tev_t e = parse(bad[i]);
@@ -649,7 +750,7 @@ TEST parse_dsy_refuses_learning_without_fallback(void)
 
 TEST parse_dsy_defaults_tcp_open(void)
 {
-    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"t.example\",\"id\":5,\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"t.example\",\"id\":\"golden:5\",\"wins\":2,\"losses\":1,\"at\":9,\"keys\":3}");
     ASSERT_EQ(FIRC_TEV_DSY, e.kind);
     ASSERT_FALSE(e.dsy_quic);
     ASSERT_FALSE(e.dsy_closed);
@@ -678,35 +779,35 @@ TEST tunproto_rejects_bad_dsy(void)
 {
     static const char *const bad[] = {
         "{\"type\":\"dsy\"}",
-        "{\"type\":\"dsy\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":5,\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":5,\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
         "{\"type\":\"dsy\",\"key\":\"a\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":46,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:46\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
         "{\"type\":\"dsy\",\"key\":\"a\",\"id\":-1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1.5,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":-1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":4294967296,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0.5,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":-1,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":\"5\",\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"A.example\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\\\"b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\\u0001b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\\nb\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"caf\xc3\xa9\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a_b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a:b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\\u0000B\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":-1}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1.5}",
-        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":4294967296}",
-        "{\"type\":\"dsy\",\"key\":\"a\\u0000b\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\".5,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":-1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":4294967296,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0.5,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":-1,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":\"5\",\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"A.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\\"b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0001b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\nb\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"caf\xc3\xa9\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a_b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a:b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0000B\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":-1}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1.5}",
+        "{\"type\":\"dsy\",\"key\":\"a\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":4294967296}",
+        "{\"type\":\"dsy\",\"key\":\"a\\u0000b\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         firc_tev_t e = parse(bad[i]);
@@ -717,7 +818,7 @@ TEST tunproto_rejects_bad_dsy(void)
     char key[255];
     memset(key, 'a', 254);
     key[254] = 0;
-    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":1,\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
+    snprintf(line, sizeof line, "{\"type\":\"dsy\",\"key\":\"%s\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}", key);
     ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
     PASS();
 }
@@ -986,6 +1087,7 @@ int main(int argc, char **argv)
     RUN_TEST(nine_active_names_is_bad_eight_ok);
     RUN_TEST(embedded_nul_does_not_read_past_len);
     RUN_TEST(parse_nodes_ack_and_pins_full);
+    RUN_TEST(parse_pins_ack_and_pinlost);
     RUN_TEST(a_refused_line_carries_its_number_code_and_why);
     RUN_TEST(a_refused_line_needs_a_line_from_one_a_code_and_a_why);
     RUN_TEST(a_bad_refusal_code_is_other);
@@ -1014,6 +1116,8 @@ int main(int argc, char **argv)
     RUN_TEST(inbounds_ack_has_count);
     RUN_TEST(miss_needs_a_dotted_quad_fake);
     RUN_TEST(tunproto_parses_dsy);
+    RUN_TEST(dsy_user_name_ok_follows_the_name_rule);
+    RUN_TEST(parse_dsy_reads_string_ids);
     RUN_TEST(tunproto_parses_dsy_reset);
     RUN_TEST(parse_dsy_reads_proto_and_closed);
     RUN_TEST(parse_dsy_defaults_tcp_open);

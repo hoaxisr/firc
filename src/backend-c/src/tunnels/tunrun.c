@@ -173,6 +173,12 @@ typedef struct {
     bool over;
 } svc_t;
 
+typedef struct {
+    uint8_t dev;
+    bool quic;
+    char id[FIRC_DSY_STRATEGY_MAX + 1];
+} pinlost_t;
+
 struct firc_tunrun {
     firc_loop_t *loop;
     firc_rtnl_t *r;
@@ -237,6 +243,10 @@ struct firc_tunrun {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     bool desync[FIRC_KTCP_DEVICES];
     uint8_t drifts[FIRC_KTCP_DEVICES];
+    uint8_t pin_drifts[FIRC_KTCP_DEVICES];
+    bool pin_owed[FIRC_KTCP_DEVICES];
+    pinlost_t *lost;
+    size_t n_lost;
     uint64_t kb_rx[FIRC_KTCP_DEVICES], kb_tx[FIRC_KTCP_DEVICES];
     bool ktcp_unusable;
     int watch_timer;
@@ -623,6 +633,70 @@ static void map_drift(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, const
                   ev->count, ev->expect);
 }
 
+static void send_pinall(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev)
+{
+    static const firc_pin_table_t none = {0};
+    const firc_pin_table_t *pt = t->has_k && t->k.pins != NULL ? t->k.pins((uint8_t)dev, t->k.ud) : NULL;
+    firc_ktcp_cmds_t c = {0};
+    if (firc_pins_all(pt != NULL ? pt : &none, &c) == FIRC_OK) {
+        t->pin_owed[dev] = send_cmds(t, tun, FIRC_TUN_CMD_PINS, &c) == 0;
+    } else {
+        t->pin_owed[dev] = true;
+        firc_log_from(FIRC_LOG_WARN, tun->device, "out of memory, the pin table is not sent");
+    }
+    firc_ktcp_cmds_free(&c);
+}
+
+static void pins_drift(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, const firc_tev_t *ev)
+{
+    if (t->pin_drifts[dev] >= 2) {
+        return;
+    }
+    if (++t->pin_drifts[dev] == 1) {
+        send_pinall(t, tun, dev);
+        return;
+    }
+    firc_log_from(FIRC_LOG_WARN, tun->device, "tunvless took %d of %d pin lines, its pin table is no longer resent",
+                  ev->count, ev->expect);
+}
+
+static void lost_clear(firc_tunrun_t *t, int dev)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < t->n_lost; i++) {
+        if (t->lost[i].dev != dev) {
+            t->lost[k++] = t->lost[i];
+        }
+    }
+    t->n_lost = k;
+}
+
+static bool lost_has(const firc_tunrun_t *t, int dev, const char *id, bool quic)
+{
+    for (size_t i = 0; i < t->n_lost; i++) {
+        if (t->lost[i].dev == dev && t->lost[i].quic == quic && strcmp(t->lost[i].id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void lost_add(firc_tunrun_t *t, int dev, const char *id, bool quic)
+{
+    if (dev < 0 || dev >= FIRC_KTCP_DEVICES || lost_has(t, dev, id, quic)) {
+        return;
+    }
+    pinlost_t *v = realloc(t->lost, (t->n_lost + 1) * sizeof *v);
+    if (v == NULL) {
+        return;
+    }
+    t->lost = v;
+    pinlost_t *e = &v[t->n_lost++];
+    e->dev = (uint8_t)dev;
+    e->quic = quic;
+    snprintf(e->id, sizeof e->id, "%s", id);
+}
+
 static void answer_miss(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, const uint8_t fake[4])
 {
     firc_ip_t real = {{0}, 0};
@@ -651,10 +725,13 @@ static void add_bytes(firc_tunrun_t *t, int n, uint32_t rx, uint32_t tx)
 
 static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev)
 {
+    ssize_t i = find(&t->cur, st->id);
     if (ev == NULL) {
+        if (i >= 0 && !firc_tunsup_ready(t->sup, st->id)) {
+            lost_clear(t, firc_tunnel_index(&t->cur.t[i]));
+        }
         return;
     }
-    ssize_t i = find(&t->cur, st->id);
     if (ev->kind == FIRC_TEV_BYTES) {
         if (i >= 0) {
             add_bytes(t, firc_tunnel_index(&t->cur.t[i]), ev->rx, ev->tx);
@@ -671,7 +748,24 @@ static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_
         if (t->k.ready != NULL) {
             t->k.ready((uint8_t)dev, t->k.ud);
         }
+        if (tun->desync) {
+            t->pin_drifts[dev] = 0;
+            lost_clear(t, dev);
+            send_pinall(t, tun, dev);
+        }
         ready_port(t, tun, dev, ev->tcp_port);
+        break;
+    case FIRC_TEV_PINS:
+        if (ev->drift && tun->desync) {
+            pins_drift(t, tun, dev, ev);
+        }
+        break;
+    case FIRC_TEV_PINLOST:
+        if (tun->desync) {
+            firc_log_from(FIRC_LOG_WARN, tun->device, "strategy %s is not loaded, rules pinned to it fail closed",
+                          ev->pin_id);
+            lost_add(t, dev, ev->pin_id, ev->pin_quic);
+        }
         break;
     case FIRC_TEV_MAP:
         if (ev->drift && t->ports[dev] != 0) {
@@ -2561,6 +2655,9 @@ static void sync_tunnels(firc_tunrun_t *t)
     memcpy(t->names, names, sizeof names);
     memcpy(t->desync, desync, sizeof desync);
     for (int dev = 0; dev < FIRC_KTCP_DEVICES; dev++) {
+        if (!desync[dev]) {
+            lost_clear(t, dev);
+        }
         bool kept = false;
         for (size_t i = 0; i < t->cur.n && t->ports[dev] != 0 && !kept; i++) {
             kept = firc_tunnel_tcp_port(&t->cur.t[i]) == t->ports[dev];
@@ -3065,6 +3162,12 @@ size_t firc_tunrun_states(const firc_tunrun_t *t, firc_tun_state_t *out, size_t 
     return t->cur.n;
 }
 
+bool firc_tunrun_is_desync_device(const firc_tunrun_t *t, const char *device)
+{
+    const firc_tunnel_t *tun = t != NULL ? firc_tunnels_by_device(&t->cur, device) : NULL;
+    return tun != NULL && tun->desync;
+}
+
 bool firc_tunrun_device_down(const firc_tunrun_t *t, const char *device)
 {
     if (device == NULL) {
@@ -3114,6 +3217,19 @@ firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id)
     }
     firc_err_t err = firc_tunsup_restart(t->sup, id);
     return err == FIRC_ERR_NOENT ? FIRC_ERR_STATE : err;
+}
+
+size_t firc_tunrun_restart_desync(firc_tunrun_t *t)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (tun->desync && firc_tunsup_has_child(t->sup, tun->id) &&
+            firc_tunsup_restart(t->sup, tun->id) == FIRC_OK) {
+            n++;
+        }
+    }
+    return n;
 }
 
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap)
@@ -3398,6 +3514,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
         }
     }
     free(t->svc);
+    free(t->lost);
     free(t);
 }
 
@@ -3511,6 +3628,36 @@ void firc_tunrun_map_pushed(firc_tunrun_t *t, const firc_ktcp_image_t *prev, con
         firc_ktcp_cmds_free(&p->per[dev]);
     }
     free(p);
+}
+
+void firc_tunrun_pins_pushed(firc_tunrun_t *t, uint8_t dev, const firc_ktcp_cmds_t *c)
+{
+    for (size_t i = 0; !t->stopped && i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (tun->desync && firc_tunnel_index(tun) == dev && firc_tunsup_ready(t->sup, tun->id)) {
+            if (t->pin_owed[dev] || send_cmds(t, tun, FIRC_TUN_CMD_PINS, c) == 0) {
+                send_pinall(t, tun, dev);
+            }
+            return;
+        }
+    }
+}
+
+static int device_index(const firc_tunrun_t *t, const char *device)
+{
+    const firc_tunnel_t *tun = t != NULL ? firc_tunnels_by_device(&t->cur, device) : NULL;
+    return tun != NULL ? firc_tunnel_index(tun) : -1;
+}
+
+bool firc_tunrun_pin_lost(const firc_tunrun_t *t, const char *device, const char *id, bool quic)
+{
+    int dev = device_index(t, device);
+    return dev >= 0 && id != NULL && lost_has(t, dev, id, quic);
+}
+
+void firc_tunrun_pin_lost_for_test(firc_tunrun_t *t, const char *device, const char *id, bool quic)
+{
+    lost_add(t, device_index(t, device), id, quic);
 }
 
 void firc_tunrun_set_ktcp_usable(firc_tunrun_t *t, bool usable)

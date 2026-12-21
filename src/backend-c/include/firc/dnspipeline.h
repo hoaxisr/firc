@@ -32,6 +32,9 @@ void firc_dns_pipeline_set_v6_fn(firc_dns_pipeline_t *p, firc_dns_v6_fn fn, void
 typedef bool (*firc_dns_cross_fn)(void *ud, firc_id_t group_id);
 void firc_dns_pipeline_set_cross_fn(firc_dns_pipeline_t *p, firc_dns_cross_fn fn, void *ud);
 
+typedef void (*firc_dns_issued_fn)(void *ud, firc_id_t group_id, const char *qname);
+void firc_dns_pipeline_set_issued_fn(firc_dns_pipeline_t *p, firc_dns_issued_fn fn, void *ud);
+
 typedef void (*firc_dns_unmatched_fn)(void *ud, const firc_ip_t *client, const char *name, const firc_ip_t *reals,
                                       size_t n_reals);
 void firc_dns_pipeline_set_unmatched_fn(firc_dns_pipeline_t *p, firc_dns_unmatched_fn fn, void *ud);

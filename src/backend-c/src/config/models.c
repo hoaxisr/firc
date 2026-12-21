@@ -10,6 +10,7 @@
 #include "firc/ifacename.h"
 #include "firc/ipset_to_link.h"
 #include "firc/resolver_addr.h"
+#include "firc/tunproto.h"
 #include "firc/utf8.h"
 
 firc_err_t firc_strset(char **dst, const char *src)
@@ -43,6 +44,8 @@ void firc_rule_free(firc_rule_t *r)
     free(r->comment);
     free(r->autolist);
     free(r->answer);
+    free(r->strategy_tcp);
+    free(r->strategy_quic);
     free(r);
 }
 
@@ -266,6 +269,8 @@ firc_err_t firc_rule_dup(const firc_rule_t *r, firc_rule_t **out)
     if (err == FIRC_OK) { err = firc_strset(&d->comment, r->comment); }
     if (err == FIRC_OK) { err = firc_strset(&d->autolist, r->autolist); }
     if (err == FIRC_OK) { err = firc_strset(&d->answer, r->answer); }
+    if (err == FIRC_OK) { err = firc_strset(&d->strategy_tcp, r->strategy_tcp); }
+    if (err == FIRC_OK) { err = firc_strset(&d->strategy_quic, r->strategy_quic); }
     if (err != FIRC_OK) {
         firc_rule_free(d);
         return err;
@@ -996,6 +1001,43 @@ const char *firc_group_hosts_check(const firc_group_t *g, const char **field, si
         firc_hosts_value_t v;
         const char *why = NULL;
         if (!firc_hosts_value_parse(r->answer, &v, &why)) { return why; }
+    }
+    *field = NULL;
+    *rule_idx = SIZE_MAX;
+    return NULL;
+}
+
+bool firc_strategy_named(const char *id)
+{
+    return id != NULL && id[0] != '\0';
+}
+
+bool firc_rule_has_strategy(const firc_rule_t *r)
+{
+    return r->strategy_tcp != NULL || r->strategy_quic != NULL;
+}
+
+const char *firc_group_strategy_check(const firc_group_t *g, const char **field, size_t *rule_idx)
+{
+    bool routes = !firc_group_is_block(g) && !firc_group_is_dns(g) && !firc_group_is_hosts(g) &&
+                  !firc_group_is_blackhole(g);
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const firc_rule_t *r = g->rules[i];
+        if (!firc_rule_has_strategy(r)) { continue; }
+        *rule_idx = i;
+        *field = "type";
+        if (rule_is_subnet(r)) { return "a subnet rule has no strategy"; }
+        *field = "strategy";
+        if (!routes) {
+            return "strategy is not for a rule of a group whose interface is block, dns, hosts or blackhole";
+        }
+        bool tcp = firc_strategy_named(r->strategy_tcp);
+        bool quic = firc_strategy_named(r->strategy_quic);
+        if (!tcp && !quic) { return "a strategy names tcp, quic or both"; }
+        *field = "strategy.tcp";
+        if (tcp && !firc_dsy_strategy_ok(r->strategy_tcp, false)) { return "not a tcp strategy id"; }
+        *field = "strategy.quic";
+        if (quic && !firc_dsy_strategy_ok(r->strategy_quic, true)) { return "not a quic strategy id"; }
     }
     *field = NULL;
     *rule_idx = SIZE_MAX;

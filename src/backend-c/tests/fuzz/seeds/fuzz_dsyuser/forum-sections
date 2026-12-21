@@ -1,0 +1,1 @@
+--filter-udp=443 --payload=quic_initial --lua-desync=fake:blob=fake_default_tls:repeats=6 --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld

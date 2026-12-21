@@ -847,6 +847,47 @@ TEST no_fake_v6_where_v6_cannot_be_routed(void) {
     PASS();
 }
 
+typedef struct {
+    int calls;
+    firc_id_t group;
+    char name[64];
+    bool held;
+    firc_fakeip_t *pool;
+} issued_rec_t;
+
+static void note_issued(void *ud, firc_id_t group_id, const char *qname) {
+    issued_rec_t *r = ud;
+    r->calls++;
+    r->group = group_id;
+    snprintf(r->name, sizeof r->name, "%s", qname);
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(group_id, gid);
+    r->held = firc_fakeip_holds(r->pool, qname, gid);
+}
+
+TEST an_issued_name_is_told_once_it_is_held(void) {
+    rw_fixture_t f;
+    rw_up(&f, 1);
+    issued_rec_t rec = {.pool = f.pool};
+    firc_dns_pipeline_set_issued_fn(f.p, note_issued, &rec);
+    firc_dns_msg_t *msg = chain_answer();
+    ASSERT_EQ((int)FIRC_DNS_HOLD, (int)firc_dns_pipeline_handle_message(f.p, msg, 1000, NULL, NULL));
+    firc_dns_msg_free(msg);
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_STR_EQ("shop.example.com", rec.name);
+    ASSERT(firc_id_equal(f.cfg.groups[0]->id, rec.group));
+    ASSERT(rec.held);
+    uint8_t buf[512];
+    static const char *www[] = {"www", "example", "com"};
+    size_t len = build_response(buf, www, 3, NULL, 0);
+    ASSERT_EQ(FIRC_OK, firc_dns_msg_parse(buf, len, &msg));
+    (void)firc_dns_pipeline_handle_message(f.p, msg, 1000, NULL, NULL);
+    firc_dns_msg_free(msg);
+    ASSERT_EQ(1, rec.calls);
+    rw_down(&f);
+    PASS();
+}
+
 static bool kids_policy(const char *policy, const firc_ip_t *client, void *ud) {
     (*(int *)ud)++;
     return strcmp(policy, "Kids") == 0 && client->len == 4 && client->b[3] == 42;
@@ -3722,6 +3763,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_group_applies_only_to_the_devices_it_names);
     RUN_TEST(an_https_question_for_a_matched_name_is_emptied);
     RUN_TEST(no_fake_v6_where_v6_cannot_be_routed);
+    RUN_TEST(an_issued_name_is_told_once_it_is_held);
     RUN_TEST(an_aaaa_question_where_v6_cannot_be_routed_is_nodata_not_dropped);
     RUN_TEST(an_owner_whose_table_routes_no_v6_answers_nodata_and_its_neighbour_a_fake);
     RUN_TEST(the_chains_real_address_is_recorded_and_a_change_asks_for_a_commit);

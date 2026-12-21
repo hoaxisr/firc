@@ -1,6 +1,7 @@
 #include "firc/groups.h"
 #include "firc/match.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,6 +19,7 @@
 #include "firc/resolver_addr.h"
 #include "firc/settings.h"
 #include "firc/sub_fetch.h"
+#include "firc/tstrat.h"
 
 #include "groups_internal.h"
 
@@ -31,6 +33,36 @@ static const char *get_opt_string(const cJSON *obj, const char *key, bool *bad) 
 
 static const char why_not_strings[] = "proto and ports are strings";
 static const char why_answer_not_string[] = "answer is a string";
+static const char why_strategy_shape[] = "strategy is an object of tcp and quic strings";
+
+static const char *why_field(const char *why) {
+    if (why == why_answer_not_string) { return "answer"; }
+    return why == why_strategy_shape ? "strategy" : NULL;
+}
+
+static bool strategy_id_ok(const cJSON *st, const char *key) {
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(st, key);
+    return j == NULL || cJSON_IsNull(j) || cJSON_IsString(j);
+}
+
+static const char *strategy_why(const cJSON *req) {
+    const cJSON *st = cJSON_GetObjectItemCaseSensitive(req, "strategy");
+    if (st == NULL || cJSON_IsNull(st)) { return NULL; }
+    if (!cJSON_IsObject(st) || !strategy_id_ok(st, "tcp") || !strategy_id_ok(st, "quic")) { return why_strategy_shape; }
+    return NULL;
+}
+
+static firc_err_t strategy_from_req(firc_rule_t *rule, const cJSON *req) {
+    const cJSON *st = cJSON_GetObjectItemCaseSensitive(req, "strategy");
+    if (st == NULL || cJSON_IsNull(st)) { return FIRC_OK; }
+    const cJSON *tcp = cJSON_GetObjectItemCaseSensitive(st, "tcp");
+    const cJSON *quic = cJSON_GetObjectItemCaseSensitive(st, "quic");
+    firc_err_t err = FIRC_OK;
+    if (cJSON_IsString(tcp)) { err = firc_strset(&rule->strategy_tcp, tcp->valuestring); }
+    if (err == FIRC_OK && cJSON_IsString(quic)) { err = firc_strset(&rule->strategy_quic, quic->valuestring); }
+    if (err == FIRC_OK && !firc_rule_has_strategy(rule)) { err = firc_strset(&rule->strategy_tcp, ""); }
+    return err;
+}
 
 static const char *comment_from_req(const cJSON *req, const char **why) {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(req, "comment");
@@ -234,7 +266,6 @@ static const char *locate_rule(char *buf, size_t len, const char *group_name, co
     return buf;
 }
 
-/* why (a static string) is set only when the rule is refused as unusable; the caller turns that into a 400 */
 static firc_err_t fill_rule_fields(firc_rule_t *rule, const cJSON *req, const char **why) {
     if (why != NULL) { *why = NULL; }
     if (firc_strset(&rule->type, get_string(req, "type")) != FIRC_OK) { return FIRC_ERR_NOMEM; }
@@ -254,6 +285,12 @@ static firc_err_t fill_rule_fields(firc_rule_t *rule, const cJSON *req, const ch
         return FIRC_ERR_INVAL;
     }
     if (firc_strset(&rule->answer, answer[0] != '\0' ? answer : NULL) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    const char *shape_why = strategy_why(req);
+    if (shape_why != NULL) {
+        if (why != NULL) { *why = shape_why; }
+        return FIRC_ERR_INVAL;
+    }
+    if (strategy_from_req(rule, req) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     if (!firc_rule_spec_is_usable(rule->type, rule->rule, rule->proto, rule->ports, why)) {
         return FIRC_ERR_INVAL;
     }
@@ -266,7 +303,7 @@ static firc_err_t fill_rule_fields(firc_rule_t *rule, const cJSON *req, const ch
         if (why != NULL) { *why = comment_why; }
         return FIRC_ERR_INVAL;
     }
-    cJSON *enable_j = cJSON_GetObjectItemCaseSensitive(req, "enable"); /* absent/wrong-type/null all read as false */
+    cJSON *enable_j = cJSON_GetObjectItemCaseSensitive(req, "enable");
     rule->enable = cJSON_IsBool(enable_j) && cJSON_IsTrue(enable_j);
     return FIRC_OK;
 }
@@ -526,10 +563,11 @@ static void write_group_error(firc_http_res_t *res, const char *msg, const char 
 
 static void write_rule_refusal(firc_http_res_t *res, const char *msg, const char *why, size_t idx,
                                const firc_group_t *group) {
-    char field[32], id[FIRC_ID_STR_LEN];
-    snprintf(field, sizeof(field), "rules[%zu].answer", idx);
+    char field[48], id[FIRC_ID_STR_LEN];
+    const char *name = why_field(why);
+    snprintf(field, sizeof(field), "rules[%zu].%s", idx, name != NULL ? name : "");
     firc_id_format(group->id, id);
-    write_group_error(res, msg, why == why_answer_not_string ? field : NULL, id);
+    write_group_error(res, msg, name != NULL ? field : NULL, id);
 }
 
 static firc_err_t ifaces_from_req(const cJSON *req, firc_group_t *group, const char **err_msg, const char **err_field,
@@ -582,18 +620,75 @@ static cJSON *ifaces_json(const firc_group_t *g) {
     return a;
 }
 
-static const char *hosts_refusal(const firc_group_t *g, char *buf, size_t len, const char **field) {
+static bool has_desync_iface(const firc_tunrun_t *tunrun, const firc_group_t *g) {
+    for (size_t i = 0; i < firc_group_n_ifaces(g); i++) {
+        if (firc_tunrun_is_desync_device(tunrun, firc_group_iface_at(g, i))) { return true; }
+    }
+    return false;
+}
+
+static const firc_rule_t *stored_rule(const firc_group_t *stored, firc_id_t id) {
+    for (size_t i = 0; stored != NULL && i < stored->n_rules; i++) {
+        if (firc_id_equal(stored->rules[i]->id, id)) { return stored->rules[i]; }
+    }
+    return NULL;
+}
+
+typedef bool (*resolves_fn)(void *ud, const char *id, bool quic);
+
+static const char *missing_pin(const firc_rule_t *r, resolves_fn resolves, void *ud, char *msg, size_t len) {
+    const char *const ids[2] = {r->strategy_tcp, r->strategy_quic};
+    for (size_t p = 0; p < 2; p++) {
+        if (firc_strategy_named(ids[p]) && !resolves(ud, ids[p], p == 1)) {
+            snprintf(msg, len, "strategy %.48s does not exist", ids[p]);
+            return msg;
+        }
+    }
+    return NULL;
+}
+
+static bool strat_resolves(void *ud, const char *id, bool quic) {
+    int *fail = ud;
+    bool found = false;
+    int err = firc_strat_resolve(firc_strat_dir(), id, quic, &found);
+    if (err != 0) { *fail = err; }
+    return err != 0 || found;
+}
+
+static const char *pin_refusal(const firc_groups_ctx_t *ctx, const firc_group_t *g, const firc_group_t *stored,
+                               char *field, size_t flen, char *msg, size_t mlen, int *fail) {
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const firc_rule_t *r = g->rules[i];
+        if (!firc_rule_has_strategy(r)) { continue; }
+        const firc_rule_t *old = stored_rule(stored, r->id);
+        if (old != NULL && same_text(old->strategy_tcp, r->strategy_tcp) &&
+            same_text(old->strategy_quic, r->strategy_quic)) {
+            continue;
+        }
+        snprintf(field, flen, "rules[%zu].strategy", i);
+        if (!has_desync_iface(ctx->tunrun, g)) { return "a strategy needs a desync tunnel in the group's interfaces"; }
+        const char *why = missing_pin(r, strat_resolves, fail, msg, mlen);
+        if (why != NULL || *fail != 0) { return why; }
+    }
+    return NULL;
+}
+
+static const char *model_refusal(const firc_group_t *g, char *field, size_t flen) {
+    const char *name = NULL;
     size_t idx = SIZE_MAX;
-    const char *why = firc_group_hosts_check(g, field, &idx);
-    if (why != NULL && idx != SIZE_MAX) {
-        snprintf(buf, len, "rules[%zu].%s", idx, *field);
-        *field = buf;
+    const char *why = firc_group_hosts_check(g, &name, &idx);
+    if (why == NULL) { why = firc_group_strategy_check(g, &name, &idx); }
+    if (why == NULL) { return NULL; }
+    if (idx == SIZE_MAX) {
+        snprintf(field, flen, "%s", name);
+    } else {
+        snprintf(field, flen, "rules[%zu].%s", idx, name);
     }
     return why;
 }
 
 static const firc_tunnels_t *ctx_tunnels(const firc_groups_ctx_t *ctx) {
-    return ctx->run != NULL ? firc_tunrun_config(ctx->run) : NULL;
+    return ctx->tunrun != NULL ? firc_tunrun_config(ctx->tunrun) : NULL;
 }
 
 static const char *fetch_route_refusal(const firc_group_t *g, const char *gname, const firc_tunnels_t *ts,
@@ -615,10 +710,11 @@ static const char *fetch_route_refusal(const firc_group_t *g, const char *gname,
     return NULL;
 }
 
-static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t **out,
-                               const char **err_msg, const char **err_field, char *err_group,
-                               const firc_fakeip_t *pool, const firc_tunnels_t *ts, char *msgbuf,
-                               size_t msgbuf_len) {
+static firc_err_t group_from_req(const firc_groups_ctx_t *ctx, const cJSON *req, const firc_group_t *existing,
+                                 firc_group_t **out, const char **err_msg, const char **err_field, char *err_group,
+                                 char *msgbuf, size_t msgbuf_len) {
+    const firc_fakeip_t *pool = firc_app_pool(ctx->app);
+    const firc_tunnels_t *ts = ctx_tunnels(ctx);
     firc_id_t req_id;
     bool has_req_id;
     if (parse_optional_id(req, "id", &req_id, &has_req_id) != FIRC_OK) {
@@ -649,7 +745,7 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     get_optional_bool(req, "enable", &enable_val, &enable_present);
     group->enable = enable_present ? enable_val : true;
 
-    if (existing != NULL || has_req_id) { /* "" when the id is fresh and random (see write_group_error) */
+    if (existing != NULL || has_req_id) {
         firc_id_format(group->id, err_group);
     } else {
         err_group[0] = '\0';
@@ -710,16 +806,15 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
             firc_rule_t *r = NULL;
             err = rule_from_req(rule_j, &baseline, existing, &r, &rule_why);
             if (err == FIRC_ERR_INVAL && rule_why != NULL) {
-                /* falls back to existing->name when the PUT left "name" out, which is the one the operator is looking at */
                 const char *gname = (group->name != NULL && group->name[0] != '\0')
                                         ? group->name
                                         : (existing != NULL ? existing->name : NULL);
                 *err_msg = locate_rule(msgbuf, msgbuf_len, gname, get_string(rule_j, "type"),
                                        get_string(rule_j, "rule"), i, rule_why);
-                if (rule_why == why_answer_not_string) {
-                    static _Thread_local char answer_field[32];
-                    snprintf(answer_field, sizeof(answer_field), "rules[%d].answer", i);
-                    *err_field = answer_field;
+                if (why_field(rule_why) != NULL) {
+                    static _Thread_local char shape_field[48];
+                    snprintf(shape_field, sizeof(shape_field), "rules[%d].%s", i, why_field(rule_why));
+                    *err_field = shape_field;
                 }
                 firc_id_set_free(&baseline.ids);
                 firc_group_free(group);
@@ -735,7 +830,6 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
         }
         firc_id_set_free(&baseline.ids);
     } else if (existing) {
-        /* this returns an independent object, so existing's rules are deep-copied rather than aliased */
         for (size_t i = 0; i < existing->n_rules; i++) {
             firc_rule_t *r = NULL;
             firc_err_t e = firc_rule_dup(existing->rules[i], &r);
@@ -746,9 +840,21 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
             }
         }
     }
+    static _Thread_local char rules_field[48];
     const char *dns_field = NULL;
     const char *dns_why = firc_group_dns_check(group, &dns_field);
-    if (dns_why == NULL) { dns_why = hosts_refusal(group, msgbuf, msgbuf_len, &dns_field); }
+    if (dns_why == NULL) {
+        dns_field = rules_field;
+        dns_why = model_refusal(group, rules_field, sizeof(rules_field));
+    }
+    int strat_fail = 0;
+    if (dns_why == NULL) {
+        dns_why = pin_refusal(ctx, group, existing, rules_field, sizeof(rules_field), msgbuf, msgbuf_len, &strat_fail);
+    }
+    if (strat_fail != 0) {
+        firc_group_free(group);
+        return strat_fail == ENOMEM ? FIRC_ERR_NOMEM : FIRC_ERR_IO;
+    }
     if (dns_why != NULL) {
         *err_msg = dns_why;
         *err_field = dns_field;
@@ -759,7 +865,58 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
     return FIRC_OK;
 }
 
-static cJSON *rule_to_json(const firc_rule_t *r) {
+void firc_pin_view_free(firc_pin_view_t *v) {
+    free(v->users);
+    v->users = NULL;
+}
+
+static bool view_resolves(void *ud, const char *id, bool quic) {
+    firc_pin_view_t *v = ud;
+    bool user = strncmp(id, "user:", 5) == 0;
+    if (!v->scanned && user) {
+        v->scanned = true;
+        v->scan_err = firc_strat_users(firc_strat_dir(), &v->users, &v->n_users);
+    }
+    return (user && v->scan_err != 0) || firc_strat_known(id, quic, v->users, v->n_users);
+}
+
+static const char *lost_pin(const firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r, char *buf,
+                            size_t len) {
+    const char *const ids[2] = {r->strategy_tcp, r->strategy_quic};
+    for (size_t i = 0; i < firc_group_n_ifaces(g); i++) {
+        const char *dev = firc_group_iface_at(g, i);
+        for (size_t p = 0; p < 2; p++) {
+            if (firc_strategy_named(ids[p]) && firc_tunrun_pin_lost(v->tunrun, dev, ids[p], p == 1)) {
+                snprintf(buf, len, "strategy %.48s is not loaded in %.15s", ids[p], dev);
+                return buf;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const char *pin_error(firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r, char *buf, size_t len) {
+    if (!firc_rule_has_strategy(r)) { return firc_app_pin_clash(v->app, g, r, buf, len); }
+    if (!has_desync_iface(v->tunrun, g)) { return "no desync tunnel in the group's interfaces"; }
+    const char *why = missing_pin(r, view_resolves, v, buf, len);
+    if (why == NULL) { why = firc_app_pin_clash(v->app, g, r, buf, len); }
+    return why != NULL ? why : lost_pin(v, g, r, buf, len);
+}
+
+static void add_strategy(cJSON *obj, firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r) {
+    bool tcp = firc_strategy_named(r->strategy_tcp);
+    bool quic = firc_strategy_named(r->strategy_quic);
+    if (tcp || quic) {
+        cJSON *st = cJSON_AddObjectToObject(obj, "strategy");
+        if (tcp) { cJSON_AddStringToObject(st, "tcp", r->strategy_tcp); }
+        if (quic) { cJSON_AddStringToObject(st, "quic", r->strategy_quic); }
+    }
+    char buf[640];
+    const char *why = pin_error(v, g, r, buf, sizeof(buf));
+    if (why != NULL) { cJSON_AddStringToObject(obj, "strategyError", why); }
+}
+
+static cJSON *rule_to_json(firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r) {
     char id_buf[FIRC_ID_STR_LEN];
     firc_id_format(r->id, id_buf);
     cJSON *obj = cJSON_CreateObject();
@@ -767,7 +924,6 @@ static cJSON *rule_to_json(const firc_rule_t *r) {
     cJSON_AddStringToObject(obj, "type", r->type ? r->type : "");
     cJSON_AddStringToObject(obj, "rule", r->rule ? r->rule : "");
     cJSON_AddBoolToObject(obj, "enable", r->enable);
-    /* only when set, so an unset rule has neither key */
     if (r->proto != NULL && *r->proto != '\0') { cJSON_AddStringToObject(obj, "proto", r->proto); }
     if (r->ports != NULL && *r->ports != '\0') { cJSON_AddStringToObject(obj, "ports", r->ports); }
     if (r->comment != NULL && *r->comment != '\0') { cJSON_AddStringToObject(obj, "comment", r->comment); }
@@ -776,18 +932,19 @@ static cJSON *rule_to_json(const firc_rule_t *r) {
         if (r->autolist_by_domain) { cJSON_AddTrueToObject(obj, "autolistByDomain"); }
     }
     if (r->answer != NULL && *r->answer != '\0') { cJSON_AddStringToObject(obj, "answer", r->answer); }
+    add_strategy(obj, v, g, r);
     return obj;
 }
 
-static cJSON *rules_to_json_array(firc_rule_t **rules, size_t n) {
+static cJSON *rules_to_json_array(firc_pin_view_t *v, const firc_group_t *g) {
     cJSON *arr = cJSON_CreateArray();
-    for (size_t i = 0; i < n; i++) { cJSON_AddItemToArray(arr, rule_to_json(rules[i])); }
+    for (size_t i = 0; i < g->n_rules; i++) { cJSON_AddItemToArray(arr, rule_to_json(v, g, g->rules[i])); }
     return arr;
 }
 
-static cJSON *wrap_rules(firc_rule_t **rules, size_t n) {
+static cJSON *wrap_rules(firc_pin_view_t *v, const firc_group_t *g) {
     cJSON *out = cJSON_CreateObject();
-    cJSON_AddItemToObject(out, "rules", rules_to_json_array(rules, n));
+    cJSON_AddItemToObject(out, "rules", rules_to_json_array(v, g));
     return out;
 }
 
@@ -866,8 +1023,7 @@ static bool add_iface_states(firc_app_t *app, const firc_group_t *g, cJSON *obj)
     return true;
 }
 
-/* fails whole (NULL) rather than coming back with devices or list silently missing; app nullable omits resolver */
-cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_rules) {
+cJSON *firc_groups_group_json(firc_app_t *app, firc_pin_view_t *pins, const firc_group_t *g) {
     char id_buf[FIRC_ID_STR_LEN];
     firc_id_format(g->id, id_buf);
     cJSON *obj = cJSON_CreateObject();
@@ -949,8 +1105,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_
         cJSON_AddNumberToObject(health, "since",
                                 hl->resting ? (double)(info.wall_s - (int64_t)(hl->since_ago_ms / 1000u)) : 0);
     }
-    /* "rules" key omitted otherwise */
-    if (with_rules) { cJSON_AddItemToObject(obj, "rules", rules_to_json_array(g->rules, g->n_rules)); }
+    if (pins != NULL) { cJSON_AddItemToObject(obj, "rules", rules_to_json_array(pins, g)); }
     cJSON *lists = cJSON_AddArrayToObject(obj, "lists");
     if (lists == NULL) {
         cJSON_Delete(obj);
@@ -982,20 +1137,32 @@ static bool hand_rules_set(firc_groups_ctx_t *ctx, firc_ruleset_t *rs, firc_grou
                            firc_http_res_t *res) {
     bool unsaved = false;
     const char *path = firc_http_req_query_is_true(req, "save") ? ctx->config_path : NULL;
-    firc_group_t probe = *firc_ruleset_group(rs);
+    const firc_group_t *cur = firc_ruleset_group(rs);
+    firc_group_t probe = *cur;
     probe.rules = next->rules;
     probe.n_rules = next->n_rules;
-    char fieldbuf[48];
-    const char *hosts_field = NULL;
-    const char *hosts_why = hosts_refusal(&probe, fieldbuf, sizeof(fieldbuf), &hosts_field);
+    char fieldbuf[48], msgbuf[96], id[FIRC_ID_STR_LEN];
+    firc_id_format(cur->id, id);
+    const char *why = model_refusal(&probe, fieldbuf, sizeof(fieldbuf));
+    int strat_fail = 0;
+    const char *pin_why = why == NULL ? pin_refusal(ctx, &probe, cur, fieldbuf, sizeof(fieldbuf), msgbuf,
+                                                    sizeof(msgbuf), &strat_fail)
+                                      : NULL;
+    if (strat_fail != 0) {
+        firc_app_drop_hand_rules(rs, next);
+        firc_http_res_write_error(res, 500, firc_err_str(strat_fail == ENOMEM ? FIRC_ERR_NOMEM : FIRC_ERR_IO));
+        return false;
+    }
+    if (pin_why != NULL) {
+        firc_app_drop_hand_rules(rs, next);
+        write_group_error(res, pin_why, fieldbuf, id);
+        return false;
+    }
     firc_err_t err = firc_app_set_hand_rules(ctx->app, rs, next, path, ctx->config_version, &unsaved);
     if (err == FIRC_OK) { return true; }
     if (!unsaved) {
-        const firc_group_t *cur = firc_ruleset_group(rs);
-        char id[FIRC_ID_STR_LEN];
-        firc_id_format(cur->id, id);
-        if (err == FIRC_ERR_INVAL && hosts_why != NULL) {
-            write_group_error(res, hosts_why, hosts_field, id);
+        if (err == FIRC_ERR_INVAL && why != NULL) {
+            write_group_error(res, why, fieldbuf, id);
             return false;
         }
         if (err == FIRC_ERR_INVAL && firc_group_is_dns(cur)) {
@@ -1049,20 +1216,23 @@ static bool resolve_rule(firc_ruleset_t *rs, firc_http_req_t *req, firc_http_res
 
 static void handle_get_groups(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_groups_ctx_t *ctx = ud;
-    bool with_rules = firc_http_req_query_is_true(req, "with_rules");
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_pin_view_t *with_rules = firc_http_req_query_is_true(req, "with_rules") ? &pins : NULL;
     cJSON *out = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(out, "groups");
     size_t n = firc_app_user_group_count(ctx->app);
     for (size_t i = 0; i < n; i++) {
         const firc_group_t *g = firc_ruleset_group(firc_app_user_group_at(ctx->app, i));
-        cJSON *gj = firc_groups_group_json(ctx->app, g, with_rules);
+        cJSON *gj = firc_groups_group_json(ctx->app, with_rules, g);
         if (gj == NULL) {
+            firc_pin_view_free(&pins);
             cJSON_Delete(out);
             firc_http_res_write_error(res, 500, "out of memory");
             return;
         }
         cJSON_AddItemToArray(arr, gj);
     }
+    firc_pin_view_free(&pins);
     firc_http_res_write_json(res, 200, out);
 }
 
@@ -1080,7 +1250,6 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
         return;
     }
 
-    /* parsed against the CURRENT groups first; the swap below disables and replaces them under one lock acquisition */
     int n_req = cJSON_GetArraySize(groups_j);
     firc_group_t **new_groups = n_req > 0 ? calloc((size_t)n_req, sizeof(*new_groups)) : NULL;
     if (n_req > 0 && !new_groups) {
@@ -1101,8 +1270,8 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
         const char *err_field = NULL;
         char err_group[FIRC_ID_STR_LEN] = "";
         char msgbuf[FIRC_RULE_WHERE_MAX];
-        firc_err_t err = group_from_req(group_req, existing, &new_groups[i], &err_msg, &err_field, err_group,
-                                        firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
+        firc_err_t err = group_from_req(ctx, group_req, existing, &new_groups[i], &err_msg, &err_field, err_group,
+                                        msgbuf, sizeof(msgbuf));
         if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
             cJSON_Delete(json);
             for (int j = 0; j < i; j++) { firc_group_free(new_groups[j]); }
@@ -1120,25 +1289,27 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
     }
     cJSON_Delete(json);
 
-    /* built AFTER the swap, from the live groups: the swap is what moves a carried list's arena in */
     firc_err_t err = firc_app_replace_groups(ctx->app, new_groups, (size_t)n_req);
     if (err != FIRC_OK) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;
     }
     if (!firc_groups_maybe_save(ctx, req, res)) { return; }
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
     cJSON *out = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(out, "groups");
     size_t n_live = firc_app_user_group_count(ctx->app);
     for (size_t i = 0; i < n_live; i++) {
-        cJSON *gj = firc_groups_group_json(ctx->app, firc_ruleset_group(firc_app_user_group_at(ctx->app, i)), true);
+        cJSON *gj = firc_groups_group_json(ctx->app, &pins, firc_ruleset_group(firc_app_user_group_at(ctx->app, i)));
         if (gj == NULL) {
+            firc_pin_view_free(&pins);
             cJSON_Delete(out);
             firc_http_res_write_error(res, 500, "out of memory");
             return;
         }
         cJSON_AddItemToArray(arr, gj);
     }
+    firc_pin_view_free(&pins);
     firc_http_res_write_json(res, 200, out);
 }
 
@@ -1154,8 +1325,7 @@ static void handle_create_group(firc_http_req_t *req, firc_http_res_t *res, void
     const char *err_field = NULL;
     char err_group[FIRC_ID_STR_LEN] = "";
     char msgbuf[FIRC_RULE_WHERE_MAX];
-    firc_err_t err = group_from_req(json, NULL, &group, &err_msg, &err_field, err_group,
-                                    firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
+    firc_err_t err = group_from_req(ctx, json, NULL, &group, &err_msg, &err_field, err_group, msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
     if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
@@ -1167,22 +1337,26 @@ static void handle_create_group(firc_http_req_t *req, firc_http_res_t *res, void
     }
 
     char why[FIRC_APP_WHY_MAX] = "";
-    err = firc_app_add_group_why(ctx->app, group, why, sizeof(why)); /* always takes ownership */
+    err = firc_app_add_group_why(ctx->app, group, why, sizeof(why));
     if (err != FIRC_OK) {
-        int status = err == FIRC_ERR_EXIST ? 409 : 500; /* a group that did not come up says which step failed */
+        int status = err == FIRC_ERR_EXIST ? 409 : 500;
         firc_http_res_write_error(res, status, why[0] != '\0' ? why : firc_err_str(err));
         return;
     }
     if (!firc_groups_maybe_save(ctx, req, res)) { return; }
-    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, group, true)); /* still valid: no free on success */
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, &pins, group));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_get_group(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
     firc_groups_ctx_t *ctx = ud;
     firc_ruleset_t *rs;
     if (!firc_groups_resolve(ctx, req, res, &rs)) { return; }
-    bool with_rules = firc_http_req_query_is_true(req, "with_rules");
-    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, firc_ruleset_group(rs), with_rules));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_pin_view_t *with_rules = firc_http_req_query_is_true(req, "with_rules") ? &pins : NULL;
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, with_rules, firc_ruleset_group(rs)));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1202,8 +1376,7 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
     const char *err_field = NULL;
     char err_group[FIRC_ID_STR_LEN] = "";
     char msgbuf[FIRC_RULE_WHERE_MAX];
-    firc_err_t err = group_from_req(json, live, &built, &err_msg, &err_field, err_group,
-                                    firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
+    firc_err_t err = group_from_req(ctx, json, live, &built, &err_msg, &err_field, err_group, msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
     if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
@@ -1214,14 +1387,16 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
         return;
     }
 
-    err = firc_app_update_group(ctx->app, live->id, built); /* takes built either way; live keeps its address */
+    err = firc_app_update_group(ctx->app, live->id, built);
     if (err != FIRC_OK) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;
     }
 
     if (!firc_groups_maybe_save(ctx, req, res)) { return; }
-    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, live, true));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, &pins, live));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_put_icon(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1249,7 +1424,7 @@ static void handle_put_icon(firc_http_req_t *req, firc_http_res_t *res, void *ud
     free(live->icon);
     live->icon = copy;
     if (!firc_groups_maybe_save(ctx, req, res)) { return; }
-    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, live, false));
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, NULL, live));
 }
 
 static void handle_delete_group(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1290,7 +1465,7 @@ static void handle_move_up(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;
     }
-    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, g, false));
+    firc_http_res_write_json(res, 200, firc_groups_group_json(ctx->app, NULL, g));
 }
 
 static void handle_get_rules(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1298,7 +1473,9 @@ static void handle_get_rules(firc_http_req_t *req, firc_http_res_t *res, void *u
     firc_ruleset_t *rs;
     if (!firc_groups_resolve(ctx, req, res, &rs)) { return; }
     const firc_group_t *g = firc_ruleset_group(rs);
-    firc_http_res_write_json(res, 200, wrap_rules(g->rules, g->n_rules));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, wrap_rules(&pins, g));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_put_rules(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1341,12 +1518,12 @@ static void handle_put_rules(firc_http_req_t *req, firc_http_res_t *res, void *u
             for (size_t j = 0; j < built.n_rules; j++) { firc_rule_free(built.rules[j]); }
             free(built.rules);
             if (err == FIRC_ERR_INVAL && why != NULL) {
-                char msgbuf[FIRC_RULE_WHERE_MAX]; /* built before json is freed: the pattern points into it */
+                char msgbuf[FIRC_RULE_WHERE_MAX];
                 const char *msg = locate_rule(msgbuf, sizeof(msgbuf), group->name,
                                               get_string(rule_j, "type"),
                                               get_string(rule_j, "rule"), i, why);
                 cJSON_Delete(json);
-                firc_http_res_write_error(res, 400, msg);
+                write_rule_refusal(res, msg, why, (size_t)i, group);
                 return;
             }
             cJSON_Delete(json);
@@ -1364,7 +1541,9 @@ static void handle_put_rules(firc_http_req_t *req, firc_http_res_t *res, void *u
     cJSON_Delete(json);
 
     if (!hand_rules_set(ctx, rs, &built, req, res)) { return; }
-    firc_http_res_write_json(res, 200, wrap_rules(group->rules, group->n_rules));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, wrap_rules(&pins, group));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_create_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1406,7 +1585,9 @@ static void handle_create_rule(firc_http_req_t *req, firc_http_res_t *res, void 
         return;
     }
     if (!hand_rules_set(ctx, rs, &next, req, res)) { return; }
-    firc_http_res_write_json(res, 200, rule_to_json(rule));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, rule_to_json(&pins, group, rule));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_get_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1415,7 +1596,10 @@ static void handle_get_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
     if (!firc_groups_resolve(ctx, req, res, &rs)) { return; }
     size_t idx;
     if (!resolve_rule(rs, req, res, &idx)) { return; }
-    firc_http_res_write_json(res, 200, rule_to_json(firc_ruleset_group(rs)->rules[idx]));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    const firc_group_t *g = firc_ruleset_group(rs);
+    firc_http_res_write_json(res, 200, rule_to_json(&pins, g, g->rules[idx]));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -1430,9 +1614,7 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
         firc_http_res_write_error(res, 400, "failed to parse request");
         return;
     }
-    /* the rule's identity always stays the path-resolved one; the body's own "id" is never read */
     firc_rule_t *rule = firc_ruleset_group_mut(rs)->rules[idx];
-    /* checked before a single field is written: a refusal partway would leave the rule half-replaced */
     const char *why = NULL;
     bool bad = false;
     const char *proto = get_opt_string(json, "proto", &bad);
@@ -1440,6 +1622,10 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
     if (bad) { why = why_not_strings; }
     (void)get_opt_string(json, "answer", &bad);
     if (bad && why == NULL) { why = why_answer_not_string; }
+    if (why == NULL && strategy_why(json) != NULL) {
+        why = why_strategy_shape;
+        bad = true;
+    }
     bool refused = bad || !firc_rule_spec_is_usable(get_string(json, "type"), get_string(json, "rule"), proto, ports, &why);
     if (!refused) {
         (void)comment_from_req(json, &why);
@@ -1465,7 +1651,7 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
     firc_group_t next = {0};
     if (err == FIRC_OK) { err = firc_group_rules_with(firc_ruleset_group(rs), idx, fresh, NULL, &next); }
     if (err != FIRC_OK) { firc_rule_free(fresh); }
-    if (err == FIRC_ERR_INVAL) { /* unreachable while the pre-check above stands */
+    if (err == FIRC_ERR_INVAL) {
         firc_http_res_write_error(res, 400, why != NULL ? why : "the rule is unusable");
         return;
     }
@@ -1474,7 +1660,9 @@ static void handle_put_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud
         return;
     }
     if (!hand_rules_set(ctx, rs, &next, req, res)) { return; }
-    firc_http_res_write_json(res, 200, rule_to_json(fresh));
+    firc_pin_view_t pins = {.app = ctx->app, .tunrun = ctx->tunrun};
+    firc_http_res_write_json(res, 200, rule_to_json(&pins, firc_ruleset_group(rs), fresh));
+    firc_pin_view_free(&pins);
 }
 
 static void handle_delete_rule(firc_http_req_t *req, firc_http_res_t *res, void *ud) {

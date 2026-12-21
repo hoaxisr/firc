@@ -36,7 +36,7 @@ typedef struct {
     uint8_t gw[16];
     bool multipath;
 } fake_route_t;
-#define FAKE_RTNL_MAX_ROUTES 32
+#define FAKE_RTNL_MAX_ROUTES 64
 
 typedef struct {
     int family;

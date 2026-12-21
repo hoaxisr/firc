@@ -101,12 +101,10 @@ typedef enum {
     FIRC_TUN_CMD_WAKE,
     FIRC_TUN_CMD_EPOCH,
     FIRC_TUN_CMD_CLEAR,
-    FIRC_TUN_CMD_FALLBACK
+    FIRC_TUN_CMD_FALLBACK,
+    FIRC_TUN_CMD_PINS
 } firc_tun_cmd_t;
 
-/* Queues text for tunnel id's ready child, written at once when nothing is pending; expect holds the ack
-   count of each MAP command (checked), ignored for CLOSE. INBOUNDS and WAKE take the lines only: the verb
-   and the closing empty line are added. FIRC_ERR_STATE when no ready child holds stdin. */
 firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t kind, const char *text, size_t len,
                                const size_t *expect, size_t n_expect);
 
@@ -145,7 +143,7 @@ uint64_t firc_tunsup_updated(const firc_tunsup_t *s, const char *id);
 
 typedef struct {
     char key[FIRC_DSY_KEY_MAX + 1];
-    int id;
+    char strategy[FIRC_DSY_STRATEGY_MAX + 1];
     uint32_t wins, losses;
     int64_t at;
     bool quic;
@@ -161,6 +159,7 @@ size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
 
 void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud);
 
+void firc_tunsup_set_realloc_for_test(void *(*fn)(void *p, size_t n));
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms); /* test seam: length of a backoff second */
 
 #endif

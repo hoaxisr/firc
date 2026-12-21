@@ -326,6 +326,67 @@ TEST a_name_in_a_second_group_costs_a_second_mapping(void) {
     PASS();
 }
 
+typedef struct {
+    firc_fakeip_t *f;
+    char gone[512];
+    int done;
+    bool held_at_gone;
+} drop_rec_t;
+
+static void rec_gone(void *ud, const char *qname, const char *group_id) {
+    drop_rec_t *r = ud;
+    size_t n = strlen(r->gone);
+    snprintf(r->gone + n, sizeof r->gone - n, "%s/%s;", qname, group_id);
+    r->held_at_gone = r->held_at_gone || firc_fakeip_holds(r->f, qname, group_id);
+}
+
+static void rec_done(void *ud) { ((drop_rec_t *)ud)->done++; }
+
+TEST holds_and_the_drop_hook_follow_the_mappings_a_name_has(void) {
+    firc_fakeip_cfg_t c = base_cfg();
+    firc_fakeip_t *f = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &f));
+    drop_rec_t rec = {.f = f};
+    const firc_fakeip_drop_hook_t hook = {rec_gone, rec_done, &rec};
+    firc_fakeip_set_drop_hook(f, &hook);
+    firc_ip_t v4 = {{0}, 0};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.example.com", "g1", T0, &v4, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.example.com", "g2", T0 + DAY - 10, &v4, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "b.example.com", "g3", T0, &v4, NULL));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "c.example.com", "g2", T0 + DAY - 10, &v4, NULL));
+    ASSERT(firc_fakeip_holds(f, "A.example.com", "g1"));
+    ASSERT(firc_fakeip_holds(f, "a.example.com", "g2"));
+    ASSERT_FALSE(firc_fakeip_holds(f, "a.example.com", "g3"));
+    ASSERT_FALSE(firc_fakeip_holds(f, "d.example.com", "g1"));
+    firc_fakeip_reclaim(f, T0 + 10);
+    ASSERT_STR_EQ("", rec.gone);
+    ASSERT_EQ(0, rec.done);
+    firc_fakeip_reclaim(f, T0 + DAY);
+    ASSERT_FALSE(firc_fakeip_holds(f, "a.example.com", "g1"));
+    ASSERT(firc_fakeip_holds(f, "a.example.com", "g2"));
+    ASSERT(strstr(rec.gone, "a.example.com/g1;") != NULL);
+    ASSERT(strstr(rec.gone, "b.example.com/g3;") != NULL);
+    ASSERT_EQ_FMT((size_t)34, strlen(rec.gone), "%zu");
+    ASSERT_EQ(1, rec.done);
+    rec.gone[0] = '\0';
+    firc_fakeip_drop_group(f, "g2", T0 + DAY);
+    ASSERT_FALSE(firc_fakeip_holds(f, "a.example.com", "g2"));
+    ASSERT(strstr(rec.gone, "a.example.com/g2;") != NULL);
+    ASSERT(strstr(rec.gone, "c.example.com/g2;") != NULL);
+    ASSERT_EQ_FMT((size_t)34, strlen(rec.gone), "%zu");
+    ASSERT_EQ(2, rec.done);
+    ASSERT_FALSE(rec.held_at_gone);
+    firc_fakeip_drop_group(f, "g9", T0 + DAY);
+    ASSERT_EQ(2, rec.done);
+    firc_fakeip_set_drop_hook(f, NULL);
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "e.example.com", "g1", T0, &v4, NULL));
+    firc_fakeip_reclaim(f, T0 + 3 * DAY);
+    ASSERT_EQ(2, rec.done);
+    ASSERT_FALSE(firc_fakeip_holds(NULL, "a.example.com", "g2"));
+    firc_fakeip_free(f);
+    PASS();
+}
+
 /* Catches: one group's ask keeping the name's other mapping alive, or the sweep taking both. */
 TEST an_idle_mapping_is_reclaimed_while_the_other_groups_stays(void) {
     firc_fakeip_cfg_t c = base_cfg();
@@ -3211,6 +3272,7 @@ int main(int argc, char **argv) {
     RUN_TEST(one_name_holds_one_mapping_per_group);
     RUN_TEST(a_name_in_a_second_group_costs_a_second_mapping);
     RUN_TEST(an_idle_mapping_is_reclaimed_while_the_other_groups_stays);
+    RUN_TEST(holds_and_the_drop_hook_follow_the_mappings_a_name_has);
     RUN_TEST(a_name_parked_in_one_group_gets_nothing_of_it_in_another);
     RUN_TEST(each_groups_mapping_of_one_name_keeps_its_own_real_and_commit);
     RUN_TEST(a_parked_address_is_not_offered_to_a_different_name);

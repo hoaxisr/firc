@@ -9,6 +9,7 @@
 #include "firc/groups.h"
 #include "firc/id.h"
 #include "firc/log.h"
+#include "firc/tstrat.h"
 
 /* *out_present false if absent/null; FIRC_ERR_INVAL if present but not an 8 hex char string */
 static inline firc_err_t parse_optional_id(const cJSON *obj, const char *key, firc_id_t *out,
@@ -53,8 +54,18 @@ static inline cJSON *parse_body_json(firc_http_req_t *req) {
 bool firc_groups_resolve(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res,
                          firc_ruleset_t **out);
 
-/* a group's record; NULL on OOM (fails whole); app nullable, omits the read-only resolver block */
-cJSON *firc_groups_group_json(firc_app_t *app, const firc_group_t *g, bool with_rules);
+typedef struct firc_pin_view {
+    const firc_app_t *app;
+    const firc_tunrun_t *tunrun;
+    firc_strat_name_t *users;
+    size_t n_users;
+    bool scanned;
+    int scan_err;
+} firc_pin_view_t;
+
+void firc_pin_view_free(firc_pin_view_t *v);
+
+cJSON *firc_groups_group_json(firc_app_t *app, firc_pin_view_t *pins, const firc_group_t *g);
 
 cJSON *firc_groups_list_json(const firc_group_list_t *l, bool hosts);
 size_t firc_groups_unanswered(const firc_sub_rules_t *rs);

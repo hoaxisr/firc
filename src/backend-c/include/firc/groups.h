@@ -13,7 +13,7 @@ typedef struct list_catalog list_catalog_t;
 
 typedef struct firc_groups_ctx {
     firc_app_t *app;
-    const firc_tunrun_t *run;
+    const firc_tunrun_t *tunrun;
     const char *config_path;
     const char *config_version;
     list_subscriber_t *subscribers;

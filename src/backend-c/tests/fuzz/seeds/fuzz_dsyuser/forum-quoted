@@ -1,0 +1,4 @@
+nfqws2 --qnum=200 --fwmark=0x40000000 \
+--lua-init="public_tls_pattern=assert(tls_mod(fake_default_tls,'sni=x.com'),'e')" \
+"--lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000:repeats=1" \
+--hostlist=/opt/zapret2/list.txt --lua-desync=multisplit:pos=1,midsld

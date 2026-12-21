@@ -77,3 +77,48 @@ export function pinText(pin: RuleStrategy | undefined, t: T): string {
     .map((proto) => `${proto.toUpperCase()}: ${strategyLabel(pin![proto]!, t)}`);
   return parts.length ? parts.join(" · ") : t("Strategy: auto");
 }
+
+export type StrategyGroups = {
+  golden: StrategyRow[];
+  silver: StrategyRow[];
+  quic: StrategyRow[];
+  own: StrategyRow[];
+};
+
+const numberOf = (row: StrategyRow) => Number(row.id.split(":")[1]);
+
+export function strategyGroups(rows: readonly StrategyRow[]): StrategyGroups {
+  const of = (kind: StrategyRow["kind"]) => rows.filter((row) => row.kind === kind);
+  const numbered = (kind: StrategyRow["kind"]) =>
+    of(kind).sort((a, b) => numberOf(a) - numberOf(b));
+  return {
+    golden: numbered("golden"),
+    silver: numbered("silver"),
+    quic: numbered("quic"),
+    own: of("user"),
+  };
+}
+
+export function refusalText(message: string): string {
+  try {
+    const body = JSON.parse(message) as { error?: unknown };
+    if (typeof body.error === "string" && body.error) return body.error;
+  } catch {}
+  return message;
+}
+
+const PINNED = /^strategy (\S+) is pinned by groups (.+)$/;
+const EXISTS = /^a strategy already exists: (.+)$/;
+
+export function strategyReason(message: string, t: T): string {
+  const text = refusalText(message);
+  const pinned = PINNED.exec(text);
+  if (pinned) {
+    return t("strategy {name} is pinned by groups {groups}")
+      .replace("{name}", () => pinned[1])
+      .replace("{groups}", () => pinned[2]);
+  }
+  const exists = EXISTS.exec(text);
+  if (exists) return t("a strategy already exists: {name}").replace("{name}", () => exists[1]);
+  return text;
+}

@@ -24,6 +24,8 @@ struct firc_dns_pipeline {
     void *v6_ud;
     firc_dns_cross_fn cross_fn;
     void *cross_ud;
+    firc_dns_issued_fn issued_fn;
+    void *issued_ud;
     firc_devsel_policy_fn policy_fn;
     firc_devsel_device_fn device_fn;
     void *policy_ud;
@@ -92,6 +94,12 @@ void firc_dns_pipeline_set_v6_fn(firc_dns_pipeline_t *p, firc_dns_v6_fn fn, void
 {
     p->v6_fn = fn;
     p->v6_ud = ud;
+}
+
+void firc_dns_pipeline_set_issued_fn(firc_dns_pipeline_t *p, firc_dns_issued_fn fn, void *ud)
+{
+    p->issued_fn = fn;
+    p->issued_ud = ud;
 }
 
 void firc_dns_pipeline_set_cross_fn(firc_dns_pipeline_t *p, firc_dns_cross_fn fn, void *ud)
@@ -333,7 +341,6 @@ static firc_dns_verdict_t answer_fakes(firc_dns_pipeline_t *p, firc_dns_msg_t *m
         firc_lograte_say(&p->said_refused, 60000, FIRC_LOG_WARN, NULL, "pool refused to issue for %s: caller bug", qname);
         return FIRC_DNS_DROP; /* never the real answer in place of a rewrite */
     }
-    /* LIMIT/NOMEM answer with the blackhole, never the real address. */
 
     if (ev != NULL) {
         size_t k = r->n < FIRC_EVENT_REALS ? r->n : FIRC_EVENT_REALS;
@@ -341,6 +348,7 @@ static firc_dns_verdict_t answer_fakes(firc_dns_pipeline_t *p, firc_dns_msg_t *m
         ev->u.dns.n_reals = (uint8_t)k;
     }
     if (issue == FIRC_OK && cross) { firc_fakeip_clear_real(p->pool, qname, group_id, 4); }
+    if (issue == FIRC_OK && p->issued_fn != NULL) { p->issued_fn(p->issued_ud, owner->id, qname); }
     const bool v6_routed = cross || p->v6_fn == NULL || p->v6_fn(p->v6_ud, owner->id);
     firc_ip_t fakes4[FIRC_FAKEIP_MAX_ENTRIES], fakes6[FIRC_FAKEIP_MAX_ENTRIES];
     size_t n4 = 0, n6 = 0;

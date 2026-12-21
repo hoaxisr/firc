@@ -2,6 +2,7 @@
 #include <string.h>
 #include "unit.h"
 #include "../src/desync/dsygolden.h"
+#include "../src/desync/dsyuser.h"
 
 static struct dsy_profile get(int n) {
     struct dsy_profile p;
@@ -10,7 +11,7 @@ static struct dsy_profile get(int n) {
     return p;
 }
 
-static void only_profiles_1_to_45_exist(void) {
+static void golden_rows_1_to_45_and_range_ends_at_61(void) {
     struct dsy_profile p;
     int ok = 1, fam = 1;
     for (int n = 1; n <= 45; n++) {
@@ -21,7 +22,7 @@ static void only_profiles_1_to_45_exist(void) {
     check("1..45 compile with their number", 1, ok);
     check("1..45 carry a family in 1..5", 1, fam);
     check("0 refused", -1, dsy_golden(0, &p));
-    check("46 refused", -1, dsy_golden(46, &p));
+    check("62 refused", -1, dsy_golden(62, &p));
     check("-1 refused", -1, dsy_golden(-1, &p));
 }
 
@@ -191,8 +192,82 @@ static void stage_counts_follow_families(void) {
     check("only hostfakesplit rows have one stage", 0, bad);
 }
 
+#define MAXRU "public_tls_pattern=assert(tls_mod(fake_default_tls,'sni=max.ru'),'experimental TLS SNI failed')"
+#define GOOG "public_tls_pattern=assert(tls_mod(fake_default_tls,'sni=dl.google.com'),'experimental TLS SNI failed')"
+#define MS1 "--lua-desync=multisplit:pos=1,midsld"
+#define MS7 "--lua-desync=multisplit:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+
+static const struct {
+    const char *stage0, *stage1, *init;
+} silver[16] = {
+    {"--lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000:repeats=1", MS1, MAXRU},
+    {"--lua-desync=multisplit:blob=public_tls_pattern:tcp_seq=1000000:pos=2:nodrop:repeats=1", MS1, GOOG},
+    {"--lua-desync=hostfakesplit:host=9e1ca.test:tcp_ts=-1000:repeats=1", NULL, NULL},
+    {"--lua-desync=fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_ts=-1000:repeats=1", MS1, NULL},
+    {"--lua-desync=fake:blob=public_tls_pattern:tcp_seq=1000000:repeats=1", MS1, MAXRU},
+    {"--lua-desync=multisplit:blob=public_tls_pattern:tcp_seq=1000000:pos=2:nodrop:repeats=1", MS7, GOOG},
+    {"--lua-desync=hostfakesplit:host=google.com:tcp_seq=1000000:repeats=1", NULL, NULL},
+    {"--lua-desync=fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_ts=-1000:repeats=1", MS7, NULL},
+    {"--lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000:repeats=1", MS7, MAXRU},
+    {"--lua-desync=multisplit:blob=public_tls_pattern:tcp_ts=-1000:pos=2:nodrop:repeats=1", MS1, MAXRU},
+    {"--lua-desync=hostfakesplit:host=9e1ca.test:tcp_seq=1000000:repeats=1", NULL, NULL},
+    {"--lua-desync=fake:blob=reasm_data:tls_mod=sni=google.com:tcp_seq=1000000:repeats=1", MS1, NULL},
+    {"--lua-desync=fake:blob=public_tls_pattern:tcp_seq=1000000:repeats=1", MS7, MAXRU},
+    {"--lua-desync=multisplit:blob=public_tls_pattern:tcp_seq=1000000:pos=2:nodrop:repeats=1", MS1, MAXRU},
+    {"--lua-desync=hostfakesplit:host=9e1ca.test:tcp_md5:repeats=1", NULL, NULL},
+    {"--lua-desync=fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_seq=1000000:repeats=1", MS1, NULL},
+};
+static const int silver_family[16] = {6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10};
+
+static void silver_rows_are_the_chosen_numbers(void) {
+    int bad = 0, fam = 0, stages = 0;
+    for (int i = 0; i < 16; i++) {
+        struct dsy_profile p, want;
+        char a[512], b[512];
+        memset(&want, 0, sizeof want);
+        if (dsy_parse_stage(silver[i].stage0, silver[i].init, &want.stage[0])) bad++;
+        want.nstages = 1;
+        if (silver[i].stage1) {
+            if (dsy_parse_stage(silver[i].stage1, silver[i].init, &want.stage[1])) bad++;
+            want.nstages = 2;
+        }
+        if (dsy_golden(46 + i, &p) != 0 || p.number != 46 + i) {
+            bad++;
+            continue;
+        }
+        if (p.family != silver_family[i]) fam++;
+        if (p.nstages != want.nstages) stages++;
+        for (int k = 0; k < want.nstages && k < p.nstages; k++) {
+            dsy_stage_canon(&want.stage[k], a, sizeof a);
+            dsy_stage_canon(&p.stage[k], b, sizeof b);
+            if (strcmp(a, b)) bad++;
+        }
+    }
+    check("silver rows 46..61 equal the chosen catalogue rows", 0, bad);
+    check("silver rows follow families 6 7 9 10 in turn", 0, fam);
+    check("silver rows carry their stage counts", 0, stages);
+    check("silver count", 16, DSY_SILVER_N);
+    check("builtin count", 61, DSY_BUILTIN_N);
+}
+
+static void silver_rows_are_sane_and_unlike_golden(void) {
+    uint64_t id[DSY_BUILTIN_N];
+    int insane = 0, same = 0;
+    for (int n = 1; n <= DSY_BUILTIN_N; n++) {
+        struct dsy_profile p;
+        char why[160];
+        if (dsy_golden(n, &p) || dsy_profile_sane(&p, why, sizeof why)) insane++;
+        id[n - 1] = dsy_profile_ident(&p);
+    }
+    for (int i = 0; i < DSY_BUILTIN_N; i++)
+        for (int j = i + 1; j < DSY_BUILTIN_N; j++)
+            if (id[i] == id[j]) same++;
+    check("every built-in row is sane", 0, insane);
+    check("no two built-in rows share an ident", 0, same);
+}
+
 int main(void) {
-    only_profiles_1_to_45_exist();
+    golden_rows_1_to_45_and_range_ends_at_61();
     profile_1();
     profile_2_and_3_positions();
     profile_4_to_11_initializer_sni();
@@ -205,5 +280,7 @@ int main(void) {
     profile_33_and_45();
     families_follow_ranges();
     stage_counts_follow_families();
+    silver_rows_are_the_chosen_numbers();
+    silver_rows_are_sane_and_unlike_golden();
     return unit_done("dsygoldenmatch");
 }

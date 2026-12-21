@@ -296,6 +296,16 @@ push_map() {
     done
 }
 
+push_pins() {
+    before="$(grep -c '"type":"pins"' "$EV" 2>/dev/null)"
+    printf '%s\n%s\n\n' "${2:-pinall}" "$1" >&7
+    i=0
+    while [ $i -lt 30 ] && [ "$(grep -c '"type":"pins"' "$EV" 2>/dev/null)" -le "$before" ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
 case_fallback_verb_reaches_the_dialer() {
     start_tun "$tmp/verb.bin" 4660 --desync-fallback-mark $DFB
     start_peer srv
@@ -543,7 +553,7 @@ case_unnamed_flows_with_fallback_pass_on_the_wan() {
     check "unnamed_flows_with_fallback_pass_on_the_wan: seven WAN connections" 7 "$(cnt viawan)"
     check "unnamed_flows_with_fallback_pass_on_the_wan: nothing by the fallback" 0 "$(cnt viadfb)"
     check "unnamed_flows_with_fallback_pass_on_the_wan: nothing played or recorded" 0 \
-        "$(grep -c 'strategy [0-9]* \(win\|loss\)' "$LOG")"
+        "$(grep -c 'strategy [a-z0-9:_-]* \(win\|loss\)' "$LOG")"
     ip netns exec dsd-s iptables -F INPUT
 }
 
@@ -583,13 +593,13 @@ case_wan_connect_failure_under_deferred_dial_is_recorded_on_the_host() {
         "$(in_window "$r" RESET 7.0 12.0)"
     i=0
     while [ $i -lt 20 ] && [ -z "$(dsy_of www.dead.example)" ]; do sleep 0.2; i=$((i + 1)); done
-    ms="$(sed -n 's/^tunvless\[debug\]: desync www\.dead\.example: strategy 0 loss (timeout) in \([0-9]*\) ms$/\1/p' "$LOG" | tail -n 1)"
-    check "wan_connect_failure_under_deferred_dial_is_recorded_on_the_host: strategy 0 loss (timeout) after the connect wait" yes \
+    ms="$(sed -n 's/^tunvless\[debug\]: desync www\.dead\.example: strategy none loss (timeout) in \([0-9]*\) ms$/\1/p' "$LOG" | tail -n 1)"
+    check "wan_connect_failure_under_deferred_dial_is_recorded_on_the_host: strategy none loss (timeout) after the connect wait" yes \
         "$([ -n "$ms" ] && [ "$ms" -ge 7000 ] && echo yes || echo "no ($ms)")"
     check "wan_connect_failure_under_deferred_dial_is_recorded_on_the_host: logged once, not as a retry dial" "1 0" \
-        "$(grep -c 'desync www\.dead\.example: strategy 0 loss (timeout)' "$LOG") $(grep -c ': dial failed (' "$LOG")"
+        "$(grep -c 'desync www\.dead\.example: strategy none loss (timeout)' "$LOG") $(grep -c ': dial failed (' "$LOG")"
     check "wan_connect_failure_under_deferred_dial_is_recorded_on_the_host: the card lists the host, wins 0, losses 1" \
-        '"id":0,"wins":0,"losses":1' "$(dsy_last www.dead.example)"
+        '"id":"none","wins":0,"losses":1' "$(dsy_last www.dead.example)"
     check "wan_connect_failure_under_deferred_dial_is_recorded_on_the_host: no parent entry" 0 \
         "$(dsy_of dead.example | grep -c .)"
     stop_tun
@@ -688,8 +698,8 @@ case_late_hello_dial_failure_counts_its_own_dial() {
     push_map "198.18.0.8 10.78.0.3"
     ip netns exec dsd-c timeout 30 python3 -I -c "$LATE_DPI" 198.18.0.8 late.example 0.7 >/dev/null 2>&1
     i=0
-    while [ $i -lt 20 ] && ! grep -q 'desync late\.example: strategy 0 loss' "$LOG"; do sleep 0.2; i=$((i + 1)); done
-    ms="$(sed -n 's/^tunvless\[debug\]: desync late\.example: strategy 0 loss (connect) in \([0-9]*\) ms$/\1/p' "$LOG" | tail -n 1)"
+    while [ $i -lt 20 ] && ! grep -q 'desync late\.example: strategy none loss' "$LOG"; do sleep 0.2; i=$((i + 1)); done
+    ms="$(sed -n 's/^tunvless\[debug\]: desync late\.example: strategy none loss (connect) in \([0-9]*\) ms$/\1/p' "$LOG" | tail -n 1)"
     check "late_hello_dial_failure_counts_its_own_dial: the loss counts the 3 s dial, not the 700 ms wait before it" yes \
         "$([ -n "$ms" ] && [ "$ms" -ge 3000 ] && [ "$ms" -le 3050 ] && echo yes || echo "no ($ms)")"
     stop_tun
@@ -750,8 +760,8 @@ fallback_up() {
     printf 'fallback up\n' >&7
     push_map "198.18.0.7 $SRV"
 }
-strategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: strategy \([0-9]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
-learner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner strategy \([0-9]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+strategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+learner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
 oneline() { tr '\n' ' ' | sed 's/ $//'; }
 wait_for() {
     i=0
@@ -790,7 +800,7 @@ case_unlearned_name_goes_by_the_fallback() {
         "$(client fresh.test)"
     wait_lines 'fresh\.test' 1 5
     stop_tun
-    check "unlearned_name_goes_by_the_fallback: the only WAN SYN is the learner's plain dial" "1 0 win (ok)" \
+    check "unlearned_name_goes_by_the_fallback: the only WAN SYN is the learner's plain dial" "1 none win (ok)" \
         "$(scount wansyn) $(learner_of 'fresh\.test' | oneline)"
     check "unlearned_name_goes_by_the_fallback: one fallback SYN" 1 "$(scount dfbsyn)"
     check "unlearned_name_goes_by_the_fallback: only the learner's win is recorded" "1 1" "$(DUMP "$tmp/ul.bin" fresh.test sum)"
@@ -939,7 +949,7 @@ case_mid_flow_down_keeps_the_fallback_flow() {
     check "mid_flow_down_keeps_the_fallback_flow: the reply still comes by the fallback, with no extra delay" yes \
         "$(reply_is "$(cat "$tmp/mid1")" "srv:slow.test from $DFB_SRC" 1.5 2.3)"
     stop_tun
-    check "mid_flow_down_keeps_the_fallback_flow: the only WAN SYN is the learner's" "1 0 win (ok)" \
+    check "mid_flow_down_keeps_the_fallback_flow: the only WAN SYN is the learner's" "1 none win (ok)" \
         "$(scount wansyn) $(learner_of 'slow\.test' | oneline)"
     ip netns exec dsd-s iptables -F INPUT
 }
@@ -955,7 +965,7 @@ case_learned_name_plays_its_strategy_on_the_wan() {
     start_peer srv
     check "learned_name_plays_its_strategy_on_the_wan: a learned name replies from the WAN" \
         "srv:learn.test from $WAN_SRC" "$(client learn.test)"
-    check "learned_name_plays_its_strategy_on_the_wan: its learned id wins first" "6 win (ok)" \
+    check "learned_name_plays_its_strategy_on_the_wan: its learned id wins first" "golden:6 win (ok)" \
         "$(strategies_of learn.test | head -n 1)"
     check "learned_name_plays_its_strategy_on_the_wan: no fallback SYN" "0 1" "$(scount dfbsyn) $(scount wansyn)"
     check "learned_name_plays_its_strategy_on_the_wan: a seeded but unlearned name goes by the fallback" \
@@ -965,7 +975,7 @@ case_learned_name_plays_its_strategy_on_the_wan() {
         "$(scount dfbsyn) $(scount wansyn)"
     check "learned_name_plays_its_strategy_on_the_wan: a learned id ranked below a seeded one replies from the WAN" \
         "srv:front.test from $WAN_SRC" "$(client front.test)"
-    check "learned_name_plays_its_strategy_on_the_wan: the learned id is played first" "6 win (ok)" \
+    check "learned_name_plays_its_strategy_on_the_wan: the learned id is played first" "golden:6 win (ok)" \
         "$(strategies_of front.test | head -n 1)"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
@@ -982,11 +992,11 @@ case_learned_loss_goes_to_the_fallback() {
     DSY_PROBE=""
     check "learned_loss_goes_to_the_fallback: the reply comes by the fallback within 1.5 s" yes \
         "$(reply_is "$(reply 198.18.0.5 443 lost.test)" "srv:lost.test from $DFB_SRC" 0 1.5)"
-    check "learned_loss_goes_to_the_fallback: the learned id lost on the WAN" "6 loss (rst)" \
+    check "learned_loss_goes_to_the_fallback: the learned id lost on the WAN" "golden:6 loss (rst)" \
         "$(strategies_of lost.test | tr '\n' ' ' | sed 's/ $//')"
     wait_lines 'lost\.test' 1 5
     stop_tun
-    check "learned_loss_goes_to_the_fallback: the re-learn dials the lost id first and wins" "6 win (ok)" \
+    check "learned_loss_goes_to_the_fallback: the re-learn dials the lost id first and wins" "golden:6 win (ok)" \
         "$(learner_of 'lost\.test' | oneline)"
     check "learned_loss_goes_to_the_fallback: one WAN, one learner and one fallback SYN" "2 1" "$(scount wansyn) $(scount dfbsyn)"
     check "learned_loss_goes_to_the_fallback: the loss and the re-learn are recorded on the learned id only" "6 2 3" \
@@ -1004,7 +1014,7 @@ case_learned_loss_with_fallback_down_continues_the_race() {
     check "learned_loss_with_fallback_down_continues_the_race: the race replies from the WAN after the silent trial" yes \
         "$(reply_is "$(reply 198.18.0.5 443 cont.test)" "srv:cont.test from $WAN_SRC" 5.0 5.3)"
     check "learned_loss_with_fallback_down_continues_the_race: the learned id first, then the next ranked id" \
-        "6 loss (deadline) 1 win (ok)" "$(strategies_of cont.test | tr '\n' ' ' | sed 's/ $//')"
+        "golden:6 loss (deadline) golden:1 win (ok)" "$(strategies_of cont.test | tr '\n' ' ' | sed 's/ $//')"
     wait_lines 'cont\.test' 1 5
     stop_tun
     check "learned_loss_with_fallback_down_continues_the_race: two live WAN SYNs and the re-learn's, none by the fallback" "3 0" \
@@ -1025,7 +1035,7 @@ case_fallback_connect_failure_records_nothing() {
     check "fallback_connect_failure_records_nothing: the fallback was refused once" 1 "$(scount dfbsyn)"
     check "fallback_connect_failure_records_nothing: only the race's and the learner's wins are recorded" "2 2" \
         "$(DUMP "$tmp/cf.bin" nofb.test sum)"
-    check "fallback_connect_failure_records_nothing: no loss is logged" 0 "$(grep -c 'nofb\.test: strategy [0-9]* loss' "$LOG")"
+    check "fallback_connect_failure_records_nothing: no loss is logged" 0 "$(grep -c 'nofb\.test: strategy [a-z0-9:_-]* loss' "$LOG")"
     ip netns exec dsd-s iptables -F INPUT
 }
 
@@ -1058,7 +1068,7 @@ case_learned_connect_failure_goes_to_the_fallback() {
     start_peer srv
     check "learned_connect_failure_goes_to_the_fallback: the reply comes by the fallback within 1 s" yes \
         "$(reply_is "$(reply 198.18.0.5 443 refwan.test)" "srv:refwan.test from $DFB_SRC" 0 1.0)"
-    check "learned_connect_failure_goes_to_the_fallback: the refused dial is logged as a connect loss" "0 loss (connect)" \
+    check "learned_connect_failure_goes_to_the_fallback: the refused dial is logged as a connect loss" "none loss (connect)" \
         "$(strategies_of refwan.test | tr '\n' ' ' | sed 's/ $//')"
     stop_tun
     check "learned_connect_failure_goes_to_the_fallback: one WAN and one fallback SYN" "1 1" "$(scount wansyn) $(scount dfbsyn)"
@@ -1154,7 +1164,7 @@ case_late_hello_race_dial_failure_is_recorded() {
     wait $b1 2>/dev/null
     check "late_hello_race_dial_failure_is_recorded: the client is reset after the silent fallback" yes \
         "$(reply_is "$(cat "$tmp/lrd1")" RESET 5.0 5.3)"
-    check "late_hello_race_dial_failure_is_recorded: the refused race dial is a connect loss" "0 loss (connect)" \
+    check "late_hello_race_dial_failure_is_recorded: the refused race dial is a connect loss" "none loss (connect)" \
         "$(strategies_of lrd.test | tr '\n' ' ' | sed 's/ $//')"
     stop_tun
     check "late_hello_race_dial_failure_is_recorded: the learner's earlier win and the loss are saved on the host" "1 2" \
@@ -1172,12 +1182,12 @@ case_learner_learns_an_open_name_on_one_plain_dial() {
         "srv:open.test from $DFB_SRC" "$(client open.test)"
     wait_lines 'open\.test' 1 5
     sleep 0.3
-    check "learner_learns_an_open_name_on_one_plain_dial: the learner wins on a plain dial" "0 win (ok)" \
+    check "learner_learns_an_open_name_on_one_plain_dial: the learner wins on a plain dial" "none win (ok)" \
         "$(learner_of 'open\.test' | oneline)"
     check "learner_learns_an_open_name_on_one_plain_dial: one learner SYN" 1 "$(scount wansyn)"
     check "learner_learns_an_open_name_on_one_plain_dial: the next flow goes by the WAN" \
         "srv:open.test from $WAN_SRC" "$(client open.test)"
-    check "learner_learns_an_open_name_on_one_plain_dial: it plays the learned plain id" "0 win (ok)" \
+    check "learner_learns_an_open_name_on_one_plain_dial: it plays the learned plain id" "none win (ok)" \
         "$(strategies_of 'open\.test' | oneline)"
     stop_tun
     check "learner_learns_an_open_name_on_one_plain_dial: two WAN SYNs, one fallback SYN" "2 1" \
@@ -1195,11 +1205,11 @@ case_learner_learns_a_blocked_name() {
         "srv:blocked.test from $DFB_SRC" "$(client blocked.test)"
     wait_lines 'blocked\.test' 2 10
     sleep 0.3
-    check "learner_learns_a_blocked_name: plain loses, the first split wins" "0 loss (rst) 1 win (ok)" \
+    check "learner_learns_a_blocked_name: plain loses, the first split wins" "none loss (rst) golden:1 win (ok)" \
         "$(learner_of 'blocked\.test' | oneline)"
     check "learner_learns_a_blocked_name: the next flow goes by the WAN" \
         "srv:blocked.test from $WAN_SRC" "$(client blocked.test)"
-    check "learner_learns_a_blocked_name: it plays the learned id first" "1 win (ok)" \
+    check "learner_learns_a_blocked_name: it plays the learned id first" "golden:1 win (ok)" \
         "$(strategies_of 'blocked\.test' | oneline)"
     stop_tun
     check "learner_learns_a_blocked_name: two learner SYNs and one live" 3 "$(scount wansyn)"
@@ -1222,7 +1232,7 @@ case_learner_syns_carry_the_uplink_mark() {
     check "learner_syns_carry_the_uplink_mark: the flow goes by the fallback" "srv:mark.test from $DFB_SRC" "$(client mark.test)"
     wait_lines 'mark\.test' 1 5
     stop_tun
-    check "learner_syns_carry_the_uplink_mark: the learner won" "0 win (ok)" "$(learner_of 'mark\.test' | oneline)"
+    check "learner_syns_carry_the_uplink_mark: the learner won" "none win (ok)" "$(learner_of 'mark\.test' | oneline)"
     check "learner_syns_carry_the_uplink_mark: the learner SYN carries the uplink mark on the bound device" 1 "$(mcount lsyn)"
     check "learner_syns_carry_the_uplink_mark: the live SYN carries the dfb mark" 1 "$(mcount dsyn)"
     check "learner_syns_carry_the_uplink_mark: no SYN without either mark" 0 "$(mcount osyn)"
@@ -1239,14 +1249,14 @@ case_no_24h_trap() {
     start_peer srv "trap.test=fakeseq:open.spotify.com"
     check "no_24h_trap: the learned id loses live and the flow ends on the fallback" yes \
         "$(reply_is "$(reply 198.18.0.5 443 trap.test)" "srv:trap.test from $DFB_SRC" 0 1.5)"
-    check "no_24h_trap: the live loss is the learned id" "6 loss (rst)" "$(strategies_of 'trap\.test' | oneline)"
+    check "no_24h_trap: the live loss is the learned id" "golden:6 loss (rst)" "$(strategies_of 'trap\.test' | oneline)"
     check "no_24h_trap: the loss queues a re-learn" 1 "$(grep -c 'desync trap\.test: learner queued' "$LOG")"
-    wait_for "$LOG" 'desync trap\.test: learner strategy 9 win' 20
+    wait_for "$LOG" 'desync trap\.test: learner strategy golden:9 win' 20
     check "no_24h_trap: the sweep dials the lost id first, then plain, then the untried ids up to the opening one" \
-        "6 loss (rst) 0 loss (rst) 1 loss (rst) 2 loss (rst) 3 loss (rst) 4 loss (rst) 5 loss (rst) 7 loss (rst) 8 loss (rst) 9 win (ok)" \
+        "golden:6 loss (rst) none loss (rst) golden:1 loss (rst) golden:2 loss (rst) golden:3 loss (rst) golden:4 loss (rst) golden:5 loss (rst) golden:7 loss (rst) golden:8 loss (rst) golden:9 win (ok)" \
         "$(learner_of 'trap\.test' | oneline)"
     check "no_24h_trap: the next flow plays the new id on the WAN" "srv:trap.test from $WAN_SRC" "$(client trap.test)"
-    check "no_24h_trap: the new id wins first" "9 win (ok)" "$(strategies_of 'trap\.test' | sed -n 2p)"
+    check "no_24h_trap: the new id wins first" "golden:9 win (ok)" "$(strategies_of 'trap\.test' | sed -n 2p)"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
 }
@@ -1261,14 +1271,14 @@ case_probe_wins_client_loses_twice() {
     check "probe_wins_client_loses_twice: the first live loss ends on the fallback" "srv:twice.test from $DFB_SRC" \
         "$(client twice.test)"
     wait_lines 'twice\.test' 1 5
-    check "probe_wins_client_loses_twice: the first sweep dials the lost id first and it wins" "6 win (ok)" \
+    check "probe_wins_client_loses_twice: the first sweep dials the lost id first and it wins" "golden:6 win (ok)" \
         "$(learner_of 'twice\.test' | oneline)"
     check "probe_wins_client_loses_twice: the second live loss ends on the fallback" "srv:twice.test from $DFB_SRC" \
         "$(client twice.test)"
     wait_lines 'twice\.test' 2 5
-    check "probe_wins_client_loses_twice: both live flows played the learned id" "6 loss (rst) 6 loss (rst)" \
+    check "probe_wins_client_loses_twice: both live flows played the learned id" "golden:6 loss (rst) golden:6 loss (rst)" \
         "$(strategies_of 'twice\.test' | oneline)"
-    check "probe_wins_client_loses_twice: the second sweep does not dial it first" "0 win (ok)" \
+    check "probe_wins_client_loses_twice: the second sweep does not dial it first" "none win (ok)" \
         "$(learner_of 'twice\.test' | sed -n 2p)"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
@@ -1283,9 +1293,9 @@ case_empty_sweep_backs_off_30_min() {
     check "empty_sweep_backs_off_30_min: the flow goes by the fallback" "srv:empty.test from $DFB_SRC" "$(client empty.test)"
     wait_for "$LOG" 'desync empty\.test: learner found nothing' 40
     check "empty_sweep_backs_off_30_min: no id is skipped" 0 \
-        "$(grep -c 'desync empty\.test: learner strategy [0-9]* skipped' "$LOG")"
-    check "empty_sweep_backs_off_30_min: all 46 ids are dialed" 46 "$(scount wansyn)"
-    check "empty_sweep_backs_off_30_min: every dial is a loss" 46 \
+        "$(grep -c 'desync empty\.test: learner strategy [a-z0-9:_-]* skipped' "$LOG")"
+    check "empty_sweep_backs_off_30_min: all 62 ids are dialed" 62 "$(scount wansyn)"
+    check "empty_sweep_backs_off_30_min: every dial is a loss" 62 \
         "$(learner_of 'empty\.test' | grep -c ' loss (rst)$')"
     check "empty_sweep_backs_off_30_min: no win" 0 "$(learner_of 'empty\.test' | grep -c win)"
     check "empty_sweep_backs_off_30_min: the next sweep waits 1800 s" 1 \
@@ -1385,7 +1395,7 @@ case_stop_joins_within_1s() {
     i=0
     while [ $i -lt 25 ] && [ "$(scount wansyn)" -lt 3 ]; do sleep 0.2; i=$((i + 1)); done
     sleep 0.5
-    check "stop_joins_within_1s: the learner waits on its third dial" "3 0 loss (rst) 1 loss (rst)" \
+    check "stop_joins_within_1s: the learner waits on its third dial" "3 none loss (rst) golden:1 loss (rst)" \
         "$(scount wansyn) $(learner_of 'stop\.test' | oneline)"
     t0="$(date +%s%N)"
     kill -TERM "$TP"
@@ -1413,9 +1423,9 @@ dropped_case() {
     sleep 0.3
     printf '%s\n' "$verb" >&7
     esc="$(printf '%s' "$name" | sed 's/\./\\./g')"
-    wait_for "$LOG" "desync $esc: learner strategy 0 dropped" 5
+    wait_for "$LOG" "desync $esc: learner strategy none dropped" 5
     check "$what: the answer that came after it is dropped" 1 \
-        "$(grep -c "desync $esc: learner strategy 0 dropped: the memory changed\$" "$LOG")"
+        "$(grep -c "desync $esc: learner strategy none dropped: the memory changed\$" "$LOG")"
     check "$what: nothing is learned from it" "" "$(learner_of "$esc" | oneline)"
     check "$what: no backoff follows" 0 "$(grep -c "desync $esc: learner found nothing" "$LOG")"
     check "$what: the next flow still goes by the fallback" "srv:$name from $DFB_SRC" "$(client "$name")"
@@ -1467,7 +1477,7 @@ case_probe_carries_no_client_bytes() {
     wait_lines 'psk\.test' 1 5
     sleep 0.3
     stop_tun
-    check "probe_carries_no_client_bytes: the learner won with its own hello" "0 win (ok)" "$(learner_of 'psk\.test' | oneline)"
+    check "probe_carries_no_client_bytes: the learner won with its own hello" "none win (ok)" "$(learner_of 'psk\.test' | oneline)"
     check "probe_carries_no_client_bytes: the capture checks out" ok "$(python3 -I -c '
 import struct, sys
 fb, wan = sys.argv[2], sys.argv[3]
@@ -1596,8 +1606,8 @@ qpath_off() {
     ip netns exec dsd-r ip route flush table 100
     ip netns exec dsd-s iptables -F INPUT
 }
-qstrategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: quic strategy \([0-9]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
-qlearner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner quic strategy \([0-9]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+qstrategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: quic strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+qlearner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner quic strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
 wait_qlines() {
     i=0
     while [ $i -lt $(($3 * 5)) ] && [ "$(qlearner_of "$1" | wc -l)" -lt "$2" ]; do sleep 0.2; i=$((i + 1)); done
@@ -1652,10 +1662,10 @@ case_quic_unlearned_goes_by_the_fallback_and_stays() {
     check "quic_unlearned_goes_by_the_fallback_and_stays: no live strategy was played" 0 "$(qstrategies_of 'qu\.test' | wc -l)"
     wait_qlines 'qu\.test' 1 5
     check "quic_unlearned_goes_by_the_fallback_and_stays: the learner won with its own Initials on one plain dial" \
-        "0 win (ok)" "$(qlearner_of 'qu\.test' | oneline)"
+        "none win (ok)" "$(qlearner_of 'qu\.test' | oneline)"
     check "quic_unlearned_goes_by_the_fallback_and_stays: the learned name's next flow goes by the WAN" \
         "REPLY srv:qu.test from $WAN_SRC" "$(qline "$(qc send="$tmp/qu2.hex" recv=3)" 1)"
-    check "quic_unlearned_goes_by_the_fallback_and_stays: with its learned id" "0 win (ok)" \
+    check "quic_unlearned_goes_by_the_fallback_and_stays: with its learned id" "none win (ok)" \
         "$(qstrategies_of 'qu\.test' | oneline)"
     check "quic_unlearned_goes_by_the_fallback_and_stays: the client's first flow never reached the WAN" 0 \
         "$(seen_from $WAN_SRC "$(qhash "$tmp/qu.hex")")"
@@ -1730,7 +1740,7 @@ case_quic_failed_fallback_returns_to_the_race() {
     check "quic_failed_fallback_returns_to_the_race: at once" yes "$(qtime "$out" 1 0 0.2)"
     check "quic_failed_fallback_returns_to_the_race: the dial is logged as the fallback's loss" 1 \
         "$(grep -c 'desync qf\.test: fallback loss (connect)' "$LOG")"
-    check "quic_failed_fallback_returns_to_the_race: the race played id 0" "0 win (ok)" "$(qstrategies_of 'qf\.test' | oneline)"
+    check "quic_failed_fallback_returns_to_the_race: the race played id 0" "none win (ok)" "$(qstrategies_of 'qf\.test' | oneline)"
     ip netns exec dsd-s iptables -A INPUT -s $DFB_SRC -p udp -j REJECT --reject-with icmp-port-unreachable
     out="$(qc send="$tmp/qi.hex" recv=3)"
     check "quic_failed_fallback_returns_to_the_race: a refusing fallback answers from the WAN" \
@@ -1752,7 +1762,7 @@ case_quic_fallback_down_unlearned_is_plain_desync() {
     start_qpeer
     check "quic_fallback_down_unlearned_is_plain_desync: the answer comes from the WAN" "REPLY srv:qp.test from $WAN_SRC" \
         "$(qline "$(qc send="$tmp/qp.hex" recv=3)" 1)"
-    check "quic_fallback_down_unlearned_is_plain_desync: by the race's first id" "0 win (ok)" \
+    check "quic_fallback_down_unlearned_is_plain_desync: by the race's first id" "none win (ok)" \
         "$(qstrategies_of 'qp\.test' | oneline)"
     check "quic_fallback_down_unlearned_is_plain_desync: nothing is queued for the learner" 0 \
         "$(grep -c 'desync qp\.test: learner queued' "$LOG")"
@@ -1772,14 +1782,14 @@ case_quic_client_token_is_learned() {
     check "quic_client_token_is_learned: the tokened flow goes by the fallback" "REPLY srv:qt.test from $DFB_SRC" \
         "$(qline "$(qc send="$tmp/qt.hex" recv=3)" 1)"
     wait_qlines 'qt\.test' 1 5
-    check "quic_client_token_is_learned: the learner learns the name" "0 win (ok)" "$(qlearner_of 'qt\.test' | oneline)"
+    check "quic_client_token_is_learned: the learner learns the name" "none win (ok)" "$(qlearner_of 'qt\.test' | oneline)"
     check "quic_client_token_is_learned: the client's token reached the fallback" 1 \
         "$(grep -c "^TOKEN [0-9]* tok=18 src=$DFB_SRC\$" "$tmp/qpeer.out")"
     check "quic_client_token_is_learned: the learner's Initials carry no token" "1 1" \
         "$(grep -c '^PROBE ' "$tmp/qpeer.out") $(grep -c '^PROBE [0-9]* tok=0 len=1200$' "$tmp/qpeer.out")"
     check "quic_client_token_is_learned: the next tokened flow plays the learned id on the WAN" \
         "REPLY srv:qt.test from $WAN_SRC" "$(qline "$(qc send="$tmp/qt.hex" recv=3)" 1)"
-    check "quic_client_token_is_learned: and wins" "0 win (ok)" "$(qstrategies_of 'qt\.test' | oneline)"
+    check "quic_client_token_is_learned: and wins" "none win (ok)" "$(qstrategies_of 'qt\.test' | oneline)"
     stop_tun
     qpath_off
 }
@@ -1799,10 +1809,10 @@ case_quic_learned_loss_goes_to_the_fallback() {
     check "quic_learned_loss_goes_to_the_fallback: the answer comes by the fallback" "REPLY srv:ql.test from $DFB_SRC" \
         "$(qline "$out" 1)"
     check "quic_learned_loss_goes_to_the_fallback: after one 250 ms window" yes "$(qtime "$out" 1 0.24 0.45)"
-    check "quic_learned_loss_goes_to_the_fallback: the learned id is played first and loses" "11 loss (silent)" \
+    check "quic_learned_loss_goes_to_the_fallback: the learned id is played first and loses" "quic:11 loss (silent)" \
         "$(qstrategies_of 'ql\.test' | oneline)"
     wait_qlines 'ql\.test' 1 5
-    check "quic_learned_loss_goes_to_the_fallback: the re-learn tries the lost id first and wins" "11 win (ok)" \
+    check "quic_learned_loss_goes_to_the_fallback: the re-learn tries the lost id first and wins" "quic:11 win (ok)" \
         "$(qlearner_of 'ql\.test' | oneline)"
     check "quic_learned_loss_goes_to_the_fallback: the probe played id 11, its Initials grown by 64" 1 \
         "$(grep -c '^PROBE [0-9]* tok=0 len=1264$' "$tmp/qpeer.out")"
@@ -1827,7 +1837,7 @@ case_quic_learned_loss_with_fallback_down_continues_the_race() {
     check "quic_learned_loss_with_fallback_down_continues_the_race: after one 250 ms window" yes \
         "$(qtime "$out" 1 0.24 0.45)"
     check "quic_learned_loss_with_fallback_down_continues_the_race: the learned id lost, the next id won" \
-        "11 loss (silent) 1 win (ok)" "$(qstrategies_of 'qd\.test' | oneline)"
+        "quic:11 loss (silent) quic:1 win (ok)" "$(qstrategies_of 'qd\.test' | oneline)"
     check "quic_learned_loss_with_fallback_down_continues_the_race: nothing went to the fallback" 0 "$(seen_all $DFB_SRC)"
     stop_tun
     qpath_off
@@ -1889,7 +1899,7 @@ case_quic_junk_reply_is_not_a_win() {
     stop_tun
     check "quic_junk_reply_is_not_a_win: the probe got text and a wrongly keyed Initial" yes \
         "$([ "$(grep -c '^JUNK' "$tmp/qpeer.out")" -ge 1 ] && echo yes || echo no)"
-    check "quic_junk_reply_is_not_a_win: the learner waited the trial out and lost" "0 loss (silent)" \
+    check "quic_junk_reply_is_not_a_win: the learner waited the trial out and lost" "none loss (silent)" \
         "$(qlearner_of 'qj\.test' | head -n 1)"
     check "quic_junk_reply_is_not_a_win: nothing won" 0 "$(qlearner_of 'qj\.test' | grep -c win)"
     qpath_off
@@ -1909,14 +1919,14 @@ case_quic_open_name_with_udp_less_fallback_stays_open() {
     out="$(qc send="$tmp/qo.hex" recv=6.5)"
     out2="$(qc send="$tmp/qo2.hex" recv=3)"
     wait "$CAP" 2>/dev/null
-    check "quic_open_name_with_udp_less_fallback_stays_open: the learner learned the name" "0 win (ok)" \
+    check "quic_open_name_with_udp_less_fallback_stays_open: the learner learned the name" "none win (ok)" \
         "$(qlearner_of 'qo\.test' | oneline)"
     check "quic_open_name_with_udp_less_fallback_stays_open: the silent trial hands the flow to the race" \
         "REPLY srv:qo.test from $WAN_SRC" "$(qline "$out" 1)"
     check "quic_open_name_with_udp_less_fallback_stays_open: at 5 s" yes "$(qtime "$out" 1 4.9 5.6)"
     check "quic_open_name_with_udp_less_fallback_stays_open: a new flow of the name wins from the WAN" \
         "REPLY srv:qo.test from $WAN_SRC" "$(qline "$out2" 1)"
-    check "quic_open_name_with_udp_less_fallback_stays_open: both by the learned id" "0 win (ok) 0 win (ok)" \
+    check "quic_open_name_with_udp_less_fallback_stays_open: both by the learned id" "none win (ok) none win (ok)" \
         "$(qstrategies_of 'qo\.test' | oneline)"
     check "quic_open_name_with_udp_less_fallback_stays_open: no ICMP" 0 "$(grep -vc READY "$tmp/qo.cap")"
     check "quic_open_name_with_udp_less_fallback_stays_open: the name is never closed" 0 \
@@ -2001,7 +2011,7 @@ case_quic_learned_extra_attempt_with_fallback_down() {
     check "quic_learned_extra_attempt_with_fallback_down: the fourth play answers from the WAN" \
         "REPLY srv:qx.test from $WAN_SRC" "$(qline "$out" 1)"
     check "quic_learned_extra_attempt_with_fallback_down: the learned id and three race ids" \
-        "11 loss (silent) 1 loss (silent) 0 loss (silent) 2 win (ok)" "$(qstrategies_of 'qx\.test' | oneline)"
+        "quic:11 loss (silent) quic:1 loss (silent) none loss (silent) quic:2 win (ok)" "$(qstrategies_of 'qx\.test' | oneline)"
     stop_tun
     qpath_off
 }
@@ -2019,9 +2029,9 @@ case_quic_learner_sweeps_25_ids() {
     check "quic_learner_sweeps_25_ids: the flow goes by the fallback" "REPLY srv:qz.test from $DFB_SRC" \
         "$(qline "$(qc send="$tmp/qz.hex" recv=3)" 1)"
     wait_qlines 'qz\.test' 26 15
-    check "quic_learner_sweeps_25_ids: ids 0 to 24, each refused by ICMP" "$(seq 0 24 | sed 's/$/ loss (icmp)/' | sort | oneline)" \
+    check "quic_learner_sweeps_25_ids: ids 0 to 24, each refused by ICMP" "$({ echo none; seq 1 24 | sed 's/^/quic:/'; } | sed 's/$/ loss (icmp)/' | sort | oneline)" \
         "$(qlearner_of 'qz\.test' | sort | oneline)"
-    check "quic_learner_sweeps_25_ids: nothing skipped" 0 "$(grep -c 'desync qz\.test: learner quic strategy [0-9]* skipped' "$LOG")"
+    check "quic_learner_sweeps_25_ids: nothing skipped" 0 "$(grep -c 'desync qz\.test: learner quic strategy [a-z0-9:_-]* skipped' "$LOG")"
     stop_tun
     qpath_off
 }
@@ -2093,7 +2103,7 @@ case_card_rows_learning_then_desync() {
     check "card_rows_learning_then_desync: the flow goes by the fallback" "srv:card.test from $DFB_SRC" "$(client card.test)"
     wait_for "$EV" '"key":"card.test".*"learning":true' 3
     check "card_rows_learning_then_desync: the queued name is shown learning before any verdict" \
-        '"id":0,"wins":0,"losses":0,"via":"fallback","learning":true' \
+        '"id":"none","wins":0,"losses":0,"via":"fallback","learning":true' \
         "$(dsy_of card.test | head -n 1 | sed 's/^{"type":"dsy","key":"card.test",//; s/,"at":[0-9]*//; s/,"keys":[0-9]*}$//')"
     ip netns exec dsd-s iptables -F INPUT
     wait_for "$EV" '"key":"card.test".*"via":"desync"' 15
@@ -2120,15 +2130,15 @@ case_card_row_retry_at_after_empty_sweep() {
     wait_for "$EV" '"key":"retry.test".*"retryAt"' 3
     last="$(dsy_of retry.test | tail -n 1)"
     at="$(printf '%s\n' "$last" | sed -n 's/.*"retryAt":\([0-9]*\),"keys":[0-9]*}$/\1/p')"
-    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 46 losses" 1 \
-        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":46,"at":[0-9]*,"via":"fallback","retryAt":')"
+    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 62 losses" 1 \
+        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":62,"at":[0-9]*,"via":"fallback","retryAt":')"
     check "card_row_retry_at_after_empty_sweep: retryAt is 1800 s ahead" yes \
         "$([ -n "$at" ] && [ "$at" -ge $((now + 1795)) ] && [ "$at" -le $((now + 1805)) ] && echo yes || echo "no: $at vs $now")"
     n="$(dsy_of retry.test | wc -l)"
     printf 'fallback down\n' >&7
     dsy_more retry.test "$n"
     check "card_row_retry_at_after_empty_sweep: with the fallback down the row has no via" \
-        '"id":0,"wins":0,"losses":46' "$(dsy_last retry.test | sed 's/"id":[0-9]*,/"id":0,/')"
+        '"id":"none","wins":0,"losses":62' "$(dsy_last retry.test | sed 's/"id":"[a-z0-9:_-]*",/"id":"none",/')"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
 }
@@ -2139,7 +2149,7 @@ case_no_via_without_fallback() {
     start_peer srv
     check "no_via_without_fallback: the flow goes by the WAN" "srv:novia.test from $WAN_SRC" "$(client novia.test)"
     wait_for "$EV" '"key":"novia.test"' 3
-    check "no_via_without_fallback: the row is today's" '"id":0,"wins":1,"losses":0' "$(dsy_last novia.test)"
+    check "no_via_without_fallback: the row is today's" '"id":"none","wins":1,"losses":0' "$(dsy_last novia.test)"
     check "no_via_without_fallback: no line names a via" 0 "$(grep -c '"via"' "$EV")"
     stop_tun
 }
@@ -2168,6 +2178,228 @@ case_closed_name_follows_the_fallback_edge() {
     check "closed_name_follows_the_fallback_edge: after a down verb it shows closed again" 1 \
         "$(dsy_of ce.test | tail -n 1 | grep -c '"proto":"quic","closed":true,"keys"')"
     stop_tun
+}
+
+case_pinned_loss_goes_to_the_fallback() {
+    rm -f "$tmp/pl.bin"
+    syn_counters
+    start_tun "$tmp/pl.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "pin.test=rst-all"
+    push_pins 'pin.test tcp=golden:1'
+    check "pinned_loss_goes_to_the_fallback: the reply comes by the fallback within 1.5 s" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 pin.test)" "srv:pin.test from $DFB_SRC" 0 1.5)"
+    check "pinned_loss_goes_to_the_fallback: the pinned strategy lost once on the WAN" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: pinned strategy golden:1 loss \(rst\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_loss_goes_to_the_fallback: then the fallback won" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: fallback win \(ok\) in [0-9]+ ms$' "$LOG")"
+    sleep 1
+    stop_tun
+    check "pinned_loss_goes_to_the_fallback: the learner never queued the name" 0 \
+        "$(grep -c 'desync pin\.test: learner queued' "$LOG")"
+    check "pinned_loss_goes_to_the_fallback: one WAN and one fallback SYN" "1 1" "$(scount wansyn) $(scount dfbsyn)"
+    check "pinned_loss_goes_to_the_fallback: nothing is saved for the name" 0 "$(DUMP "$tmp/pl.bin" pin.test total)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_pinned_fallback_loss_fails() {
+    rm -f "$tmp/pf.bin"
+    syn_counters
+    fb_silent
+    start_tun "$tmp/pf.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "pin.test=rst-all"
+    push_pins 'pin.test tcp=golden:1'
+    check "pinned_fallback_loss_fails: the client is reset after the 5 s fallback trial" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 pin.test)" RESET 5.0 6.5)"
+    check "pinned_fallback_loss_fails: the fallback loss is logged" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: fallback loss \(deadline\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_fallback_loss_fails: no strategy is raced after it" 0 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: strategy [a-z0-9:_-]+' "$LOG")"
+    sleep 0.5
+    stop_tun
+    check "pinned_fallback_loss_fails: one WAN and one fallback SYN" "1 1" "$(scount wansyn) $(scount dfbsyn)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_unloaded_pin_dials_nothing_with_a_fallback() {
+    rm -f "$tmp/pu.bin"
+    syn_counters
+    start_tun "$tmp/pu.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    push_pins 'gone.test tcp=user:gone'
+    check "unloaded_pin_dials_nothing_with_a_fallback: the client is reset within 1 s" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 gone.test)" RESET 0 1.0)"
+    sleep 0.5
+    stop_tun
+    check "unloaded_pin_dials_nothing_with_a_fallback: no connection at the WAN peer or the fallback" 0 "$(accepts)"
+    check "unloaded_pin_dials_nothing_with_a_fallback: no SYN at all" "0 0" "$(scount wansyn) $(scount dfbsyn)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_a_pin_two_groups_differ_on_dials_nothing_with_a_fallback() {
+    rm -f "$tmp/pc.bin"
+    syn_counters
+    start_tun "$tmp/pc.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    push_pins 'clash.test tcp=!'
+    check "a_pin_two_groups_differ_on_dials_nothing_with_a_fallback: the client is reset within 1 s" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 clash.test)" RESET 0 1.0)"
+    sleep 0.5
+    stop_tun
+    check "a_pin_two_groups_differ_on_dials_nothing_with_a_fallback: no connection at the WAN peer or the fallback" 0 \
+        "$(accepts)"
+    check "a_pin_two_groups_differ_on_dials_nothing_with_a_fallback: no SYN at all" "0 0" \
+        "$(scount wansyn) $(scount dfbsyn)"
+    check "a_pin_two_groups_differ_on_dials_nothing_with_a_fallback: the reset names the clash" 1 \
+        "$(grep -cxF 'tunvless[debug]: desync clash.test: pinned differently by two groups, reset' "$LOG")"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_pinned_wan_connect_failure_under_deferred_dial() {
+    ip netns exec dsd-s iptables -F INPUT
+    ip netns exec dsd-s iptables -A INPUT -s $WAN_SRC -d $SRV -p tcp --syn -j DROP || skip "iptables drop"
+    rm -f "$tmp/pdead.bin"
+    start_tun "$tmp/pdead.bin" 4660 --desync-fallback-mark $DFB
+    fallback_down
+    start_peer srv
+    push_pins 'www.dead.example tcp=golden:1'
+    r="$(timed 198.18.0.5 www.dead.example)"
+    check "pinned_wan_connect_failure_under_deferred_dial: the client is reset after the connect wait" yes \
+        "$(in_window "$r" RESET 7.0 12.0)"
+    check "pinned_wan_connect_failure_under_deferred_dial: one pinned timeout loss" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync www\.dead\.example: pinned strategy golden:1 loss \(timeout\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_wan_connect_failure_under_deferred_dial: no strategy none loss" 0 \
+        "$(grep -c 'desync www\.dead\.example: strategy none loss' "$LOG")"
+    stop_tun
+    check "pinned_wan_connect_failure_under_deferred_dial: nothing is saved for the name" "0 0" \
+        "$(DUMP "$tmp/pdead.bin" www.dead.example sum)"
+    rm -f "$tmp/pdead2.bin"
+    start_tun "$tmp/pdead2.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    push_pins 'www.dead.example tcp=golden:1'
+    check "pinned_wan_connect_failure_under_deferred_dial: with the fallback up the reply comes by it after the connect wait" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 www.dead.example)" "srv:www.dead.example from $DFB_SRC" 7.0 12.5)"
+    check "pinned_wan_connect_failure_under_deferred_dial: with the fallback up one pinned timeout loss" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync www\.dead\.example: pinned strategy golden:1 loss \(timeout\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_wan_connect_failure_under_deferred_dial: then the fallback won" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync www\.dead\.example: fallback win \(ok\) in [0-9]+ ms$' "$LOG")"
+    stop_tun
+    check "pinned_wan_connect_failure_under_deferred_dial: with the fallback up nothing is saved" "0 0" \
+        "$(DUMP "$tmp/pdead2.bin" www.dead.example sum)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_pinned_quic_loss_goes_to_the_fallback() {
+    quic_ready || return 0
+    rm -f "$tmp/pqf.bin"
+    qgen qn.test "$tmp/qn.hex"
+    start_tun "$tmp/pqf.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    start_qpeer "qn.test=silent-all"
+    push_pins 'qn.test quic=none'
+    out="$(qc send="$tmp/qn.hex" recv=3)"
+    check "pinned_quic_loss_goes_to_the_fallback: the answer comes by the fallback" "REPLY srv:qn.test from $DFB_SRC" \
+        "$(qline "$out" 1)"
+    check "pinned_quic_loss_goes_to_the_fallback: after the one 250 ms window" yes "$(qtime "$out" 1 0.2 1.0)"
+    check "pinned_quic_loss_goes_to_the_fallback: the pinned strategy lost once on the WAN" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync qn\.test: pinned quic strategy none loss \(silent\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_quic_loss_goes_to_the_fallback: then the fallback won" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync qn\.test: fallback win \(ok\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_quic_loss_goes_to_the_fallback: the client's Initial reached the WAN once" 1 \
+        "$(seen_from $WAN_SRC "$(qhash "$tmp/qn.hex")")"
+    sleep 1
+    stop_tun
+    check "pinned_quic_loss_goes_to_the_fallback: the learner never queued the name" 0 \
+        "$(grep -c 'desync qn\.test: learner queued' "$LOG")"
+    check "pinned_quic_loss_goes_to_the_fallback: no strategy line" 0 "$(qstrategies_of 'qn\.test' | wc -l)"
+    check "pinned_quic_loss_goes_to_the_fallback: nothing is saved for the name" 0 "$(DUMP --quic "$tmp/pqf.bin" qn.test total)"
+    qpath_off
+}
+
+case_pinned_quic_fallback_silent_writes_no_memory() {
+    quic_ready || return 0
+    rm -f "$tmp/pqs.bin"
+    qgen qn.test "$tmp/qn.hex"
+    qgen qn.test "$tmp/qn2.hex" 2222222222222222
+    start_tun "$tmp/pqs.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    ip netns exec dsd-s iptables -A INPUT -s $DFB_SRC -p udp -j DROP
+    start_qpeer "qn.test=silent-all"
+    push_pins 'qn.test quic=none'
+    out="$(qc send="$tmp/qn.hex" sleep=6 send="$tmp/qn.hex" recv=1.0)"
+    check "pinned_quic_fallback_silent_writes_no_memory: after the silent fallback the next datagram is refused" REFUSED \
+        "$(qline "$out" 1)"
+    check "pinned_quic_fallback_silent_writes_no_memory: the fallback silence is logged once" 1 \
+        "$(grep -c 'desync qn\.test: fallback loss (silent)' "$LOG")"
+    check "pinned_quic_fallback_silent_writes_no_memory: no strategy is raced after it" 0 "$(qstrategies_of 'qn\.test' | wc -l)"
+    push_pins 'qn.test -' pins
+    out2="$(qc send="$tmp/qn2.hex" recv=1.0)"
+    check "pinned_quic_fallback_silent_writes_no_memory: the unpinned name's next flow is not refused at once" TIMEOUT \
+        "$(qline "$out2" 1)"
+    stop_tun
+    qpath_off
+}
+
+case_pinned_quic_wan_dial_failure_goes_to_the_fallback() {
+    quic_ready || return 0
+    rm -f "$tmp/pqd.bin"
+    qgen qd.test "$tmp/qd.hex"
+    qgen qd.test "$tmp/qd2.hex" 2222222222222222
+    start_tun "$tmp/pqd.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    start_qpeer
+    push_pins 'qd.test quic=quic:1'
+    ip netns exec dsd-r ip route add unreachable $SRV/32
+    out="$(qc send="$tmp/qd.hex" recv=3)"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: the answer comes by the fallback" \
+        "REPLY srv:qd.test from $DFB_SRC" "$(qline "$out" 1)"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: the dial is the pinned strategy's loss" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync qd\.test: pinned quic strategy quic:1 loss \(connect\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: then the fallback won" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync qd\.test: fallback win \(ok\) in [0-9]+ ms$' "$LOG")"
+    fallback_down
+    out2="$(qc send="$tmp/qd2.hex" recv=1 send="$tmp/qd2.hex" recv=1)"
+    ip netns exec dsd-r ip route del unreachable $SRV/32
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: with the fallback down the first burst gets nothing" TIMEOUT \
+        "$(qline "$out2" 1)"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: with the fallback down the next datagram is refused" REFUSED \
+        "$(qline "$out2" 2)"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: with the fallback down a second pinned loss" 2 \
+        "$(grep -cE '^tunvless\[debug\]: desync qd\.test: pinned quic strategy quic:1 loss \(connect\) in [0-9]+ ms$' "$LOG")"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: no strategy line" 0 "$(qstrategies_of 'qd\.test' | wc -l)"
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: the WAN source sent nothing" 0 "$(seen_all $WAN_SRC)"
+    stop_tun
+    check "pinned_quic_wan_dial_failure_goes_to_the_fallback: nothing is saved for the name" 0 \
+        "$(DUMP --quic "$tmp/pqd.bin" qd.test total)"
+    qpath_off
+}
+
+case_unloaded_quic_pin_dials_nothing_with_a_fallback() {
+    quic_ready || return 0
+    rm -f "$tmp/pqu.bin"
+    qgen qu9.test "$tmp/qu9.hex"
+    start_tun "$tmp/pqu.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    start_qpeer
+    push_pins 'qu9.test quic=quic:99'
+    out="$(qc send="$tmp/qu9.hex" recv=1)"
+    check "unloaded_quic_pin_dials_nothing_with_a_fallback: the client is refused" REFUSED "$(qline "$out" 1)"
+    check "unloaded_quic_pin_dials_nothing_with_a_fallback: at once" yes "$(qtime "$out" 1 0 0.1)"
+    sleep 0.3
+    check "unloaded_quic_pin_dials_nothing_with_a_fallback: no datagram at the WAN peer or by the fallback" "0 0" \
+        "$(seen_all $WAN_SRC) $(seen_all $DFB_SRC)"
+    check "unloaded_quic_pin_dials_nothing_with_a_fallback: the refusal is logged once" 1 \
+        "$(grep -cxF 'tunvless[debug]: desync qu9.test: pinned quic strategy is not loaded, refused' "$LOG")"
+    stop_tun
+    qpath_off
 }
 
 CASES="option_refused_without_desync_and_zero off_is_inert plain_marks_unchanged stand_peer_modes stand_fallback_route"
@@ -2201,6 +2433,11 @@ CASES="$CASES quic_learner_sweeps_25_ids quic_closed_name_with_failed_fallback_d
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
 CASES="$CASES card_rows_learning_then_desync card_row_retry_at_after_empty_sweep no_via_without_fallback"
 CASES="$CASES closed_name_follows_the_fallback_edge"
+CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unloaded_pin_dials_nothing_with_a_fallback"
+CASES="$CASES a_pin_two_groups_differ_on_dials_nothing_with_a_fallback"
+CASES="$CASES pinned_wan_connect_failure_under_deferred_dial"
+CASES="$CASES pinned_quic_loss_goes_to_the_fallback pinned_quic_fallback_silent_writes_no_memory"
+CASES="$CASES pinned_quic_wan_dial_failure_goes_to_the_fallback unloaded_quic_pin_dials_nothing_with_a_fallback"
 for c in ${CASE:-$CASES}; do
     case " $CASES " in
     *" $c "*) "case_$c" ;;

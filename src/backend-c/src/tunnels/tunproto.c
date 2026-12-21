@@ -240,6 +240,51 @@ static bool parse_via(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool number_in(const char *s, unsigned max)
+{
+    unsigned v = 0;
+    if (*s < '1' || *s > '9')
+        return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false;
+        v = v * 10 + (unsigned)(*s - '0');
+        if (v > max)
+            return false;
+    }
+    return true;
+}
+
+bool firc_dsy_user_name_ok(const char *s)
+{
+    if (s == NULL)
+        return false;
+    size_t n = strlen(s);
+    if (n < 1 || n > 32)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '_' || c == '-'))))
+            return false;
+    }
+    return true;
+}
+
+bool firc_dsy_strategy_ok(const char *id, bool quic)
+{
+    if (id == NULL)
+        return false;
+    if (strcmp(id, "none") == 0)
+        return true;
+    if (quic)
+        return strncmp(id, "quic:", 5) == 0 && number_in(id + 5, FIRC_DSY_QUIC_N);
+    if (strncmp(id, "golden:", 7) == 0)
+        return number_in(id + 7, 45);
+    if (strncmp(id, "silver:", 7) == 0)
+        return number_in(id + 7, 16);
+    return strncmp(id, "user:", 5) == 0 && firc_dsy_user_name_ok(id + 5);
+}
+
 static bool parse_dsy(const cJSON *root, firc_tev_t *out)
 {
     if (!u32_of(cJSON_GetObjectItemCaseSensitive(root, "keys"), &out->dsy_keys)) {
@@ -250,10 +295,10 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
         out->dsy_reset = cJSON_IsTrue(reset);
         return out->dsy_reset;
     }
-    uint32_t id = 0;
     uint32_t at = 0;
-    if (!host_key(root, out->key) || !u32_of(cJSON_GetObjectItemCaseSensitive(root, "id"), &id) ||
-        id > FIRC_DSY_ID_MAX || !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    if (!host_key(root, out->key) || !cJSON_IsString(id) || id->valuestring == NULL ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "losses"), &out->losses) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at))
         return false;
@@ -272,9 +317,9 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
             return false;
         out->dsy_closed = cJSON_IsTrue(closed);
     }
-    if (!parse_via(root, out))
+    if (!parse_via(root, out) || !firc_dsy_strategy_ok(id->valuestring, out->dsy_quic))
         return false;
-    out->dsy_id = (int)id;
+    snprintf(out->dsy_strategy, sizeof out->dsy_strategy, "%s", id->valuestring);
     out->at = at;
     return true;
 }
@@ -360,6 +405,21 @@ static bool parse_svc(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool parse_pinlost(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(root, "proto");
+    if (!cJSON_IsString(id) || id->valuestring == NULL || !cJSON_IsString(p) || p->valuestring == NULL)
+        return false;
+    bool quic = strcmp(p->valuestring, "quic") == 0;
+    if ((!quic && strcmp(p->valuestring, "tcp") != 0) || strlen(id->valuestring) > FIRC_DSY_STRATEGY_MAX ||
+        !firc_dsy_strategy_ok(id->valuestring, quic))
+        return false;
+    snprintf(out->pin_id, sizeof out->pin_id, "%s", id->valuestring);
+    out->pin_quic = quic;
+    return true;
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -426,6 +486,14 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
         out->kind = FIRC_TEV_DSY;
         return parse_dsy(root, out);
     }
+    if (strcmp(type, "pins") == 0) {
+        out->kind = FIRC_TEV_PINS;
+        return whole_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
+    }
+    if (strcmp(type, "pinlost") == 0) {
+        out->kind = FIRC_TEV_PINLOST;
+        return parse_pinlost(root, out);
+    }
     if (strcmp(type, "pins_full") == 0) {
         out->kind = FIRC_TEV_PINS_FULL;
         return true;
@@ -480,7 +548,8 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
               parse_fields(root, type->valuestring, out) &&
-              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC) || !escaped_nul(line, len));
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST) ||
+               !escaped_nul(line, len));
     cJSON_Delete(root);
     if (!ok) {
         memset(out, 0, sizeof(*out));

@@ -140,6 +140,7 @@ struct firc_fakeip {
     bool dirty; /* changed since the last save */
     firc_fakeip_chunk_hook on_chunk;
     void *on_chunk_ud;
+    firc_fakeip_drop_hook_t on_drop;
     bool chunk_taken; /* by the issue in progress: the hook is owed */
 };
 
@@ -504,6 +505,19 @@ static bool chunk_remember(firc_fakeip_t *f, family_t *fam, group_fam_t *gf, con
     return true;
 }
 
+void firc_fakeip_set_drop_hook(firc_fakeip_t *f, const firc_fakeip_drop_hook_t *hook) {
+    if (f == NULL) { return; }
+    f->on_drop = hook != NULL ? *hook : (firc_fakeip_drop_hook_t){0};
+}
+
+static void drop_said(const firc_fakeip_t *f, const mapping_t *m) {
+    if (f->on_drop.gone != NULL) { f->on_drop.gone(f->on_drop.ud, m->qname, m->owner->id); }
+}
+
+static void drops_done(const firc_fakeip_t *f, size_t dropped) {
+    if (dropped > 0 && f->on_drop.done != NULL) { f->on_drop.done(f->on_drop.ud); }
+}
+
 uint64_t firc_fakeip_gen(const firc_fakeip_t *f) {
     return f == NULL ? 0 : f->gen;
 }
@@ -685,6 +699,11 @@ static mapping_t *mapping_find(firc_fakeip_t *f, const char *qname, const char *
         if (name_eq(m->qname, qname) && strcmp(m->owner->id, group_id) == 0) { return m; }
     }
     return NULL;
+}
+
+bool firc_fakeip_holds(const firc_fakeip_t *f, const char *qname, const char *group_id) {
+    return f != NULL && qname != NULL && group_id != NULL &&
+           mapping_find((firc_fakeip_t *)f, qname, group_id) != NULL;
 }
 
 const char *firc_fakeip_name_of(const firc_fakeip_t *f, const firc_ip_t *addr) {
@@ -1121,11 +1140,11 @@ static bool chunk_free_take(family_t *fam, group_fam_t *gf, firc_ip_t *out) {
 
 void firc_fakeip_reclaim(firc_fakeip_t *f, int64_t now) {
     if (f == NULL) { return; }
+    size_t dropped = 0;
     for (size_t i = 0; i < MAP_BUCKETS; i++) {
         mapping_t **pp = &f->buckets[i];
         while (*pp != NULL) {
             mapping_t *m = *pp;
-            /* idle_secs, not the quarantine window — a different quantity on purpose. */
             if (now - m->last_seen < f->idle_secs) {
                 pp = &m->next;
                 continue;
@@ -1137,12 +1156,15 @@ void firc_fakeip_reclaim(firc_fakeip_t *f, int64_t now) {
             }
             *pp = m->next;
             rindex_del(f, m);
+            drop_said(f, m);
+            dropped++;
             free(m->qname);
             free(m);
             f->n_names--;
             f->dirty = true;
         }
     }
+    drops_done(f, dropped);
 
     /* Expired parks freed here, not lazily on allocation, or a quiet pool never frees anything. */
     for (group_t *g = f->groups; g != NULL; g = g->next) {
@@ -1188,7 +1210,7 @@ void firc_fakeip_drop_group(firc_fakeip_t *f, const char *group_id, int64_t now)
     if (*gp == NULL) { return; }
     group_t *g = *gp;
 
-    /* Routed by nothing now: drop names and give capacity back; addresses go with the chunks below. */
+    size_t dropped = 0;
     for (size_t i = 0; i < MAP_BUCKETS; i++) {
         mapping_t **pp = &f->buckets[i];
         while (*pp != NULL) {
@@ -1199,6 +1221,8 @@ void firc_fakeip_drop_group(firc_fakeip_t *f, const char *group_id, int64_t now)
             }
             *pp = m->next;
             rindex_del(f, m);
+            drop_said(f, m);
+            dropped++;
             free(m->qname);
             free(m);
             f->n_names--;
@@ -1215,6 +1239,7 @@ void firc_fakeip_drop_group(firc_fakeip_t *f, const char *group_id, int64_t now)
     *gp = g->next;
     group_free(f, g);
     f->dirty = true;
+    drops_done(f, dropped);
 }
 
 /* ---- snapshots: so the committer thread never touches a mapping the DNS path may free. ---- */

@@ -22,7 +22,7 @@ ip link set lo up 2>/dev/null
 
 tmp="$(mktemp -d)"
 pass=0 fail=0
-PP="" TP=""
+PP="" TP="" TUN_EXTRA=""
 cleanup() {
     exec 7>&- 2>/dev/null
     [ -n "$TP" ] && kill "$TP" 2>/dev/null
@@ -96,6 +96,16 @@ push_map() {
     done
 }
 
+push_pins() {
+    before="$(grep -c '"type":"pins"' "$EV" 2>/dev/null)"
+    printf 'pinall\n%s\n\n' "$1" >&7
+    i=0
+    while [ $i -lt 30 ] && [ "$(grep -c '"type":"pins"' "$EV" 2>/dev/null)" -le "$before" ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
 stop_tun() {
     [ -n "$TP" ] && { kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null; TP=""; }
 }
@@ -104,7 +114,7 @@ start_tun() {
     [ -n "$TP" ] && { kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null; TP=""; }
     : >"$EV"
     ip netns exec dsd-r "$BIN" --desync --desync-mem "$1" --control -d dsd0 -m "${2:-4660}" \
-        --tcp-port 3600 --tcp-pool 198.18.0.0/15 <"$tmp/in" >"$EV" 2>>"$tmp/tun.log" &
+        --tcp-port 3600 --tcp-pool 198.18.0.0/15 $TUN_EXTRA <"$tmp/in" >"$EV" 2>>"$tmp/tun.log" &
     TP=$!
     wait_in "$EV" '"ready"'
     ip netns exec dsd-r ip route replace 198.18.0.0/15 dev dsd0 2>/dev/null
@@ -594,7 +604,7 @@ wait_count() {
     i=0
     while [ $i -lt 40 ] && [ "$(eval "$1")" -lt "$2" ]; do sleep 0.2; i=$((i + 1)); done
 }
-DSY_RE='^{"type":"dsy","key":"[a-z0-9.-]*","id":[0-9]*,"wins":[0-9]*,"losses":[0-9]*,"at":[0-9]*,"keys":[0-9]*}$'
+DSY_RE='^{"type":"dsy","key":"[a-z0-9.-]*","id":"[a-z0-9:_-]*","wins":[0-9]*,"losses":[0-9]*,"at":[0-9]*,"keys":[0-9]*}$'
 
 rm -f "$tmp/mems.bin"
 start_tun "$tmp/mems.bin"
@@ -639,13 +649,17 @@ stop_tun
 DSY_AT=$(($(date +%s) + 1000000)) "$PRE" "$tmp/memf.bin" dsd.test 7 || skip "preload memf"
 INO0="$(stat -c %i "$tmp/memf.bin")"
 start_tun "$tmp/memf.bin"
-check "boot_clock_keeps_memory: stamps ahead of the clock are dumped" '"id":7,"wins":1,"losses":0' "$(dsy_last dsd.test)"
+check "boot_clock_keeps_memory: stamps ahead of the clock are dumped" '"id":"golden:7","wins":1,"losses":0' "$(dsy_last dsd.test)"
 check "boot_clock_keeps_memory: the file is not rewritten at start" "$INO0" "$(stat -c %i "$tmp/memf.bin")"
 stop_tun
 check "boot_clock_keeps_memory: the stop keeps the entries" 2 "$(DUMP "$tmp/memf.bin" x entries)"
 
 "$PRE" "$tmp/memk.bin" other.test 3 || skip "preload memk"
 "$PRE" "$tmp/memk.bin" dsd.test 7 || skip "preload memk"
+"$PRE" "$tmp/memsv.bin" dsd.test 46 || skip "preload memsv"
+"$PRE" "$tmp/memsv.bin" dsd.test 7 || skip "preload memsv"
+check "preload_keeps_a_silver_row: a second preload keeps the first one's Silver row" 2 \
+    "$(DUMP "$tmp/memsv.bin" dsd.test total)"
 start_tun "$tmp/memk.bin"
 check "keys_counts_every_name: the dump counts both names" "2 2" "$(dsy_keys other.test) $(dsy_keys dsd.test)"
 start_peer dpi
@@ -657,7 +671,7 @@ stop_tun
 
 "$PRE" "$tmp/memt.bin" dsd.test 0:f 0:f 0:f 7 8 || skip "preload memt"
 start_tun "$tmp/memt.bin"
-check "dsy_trailing_change_flushed: the preload dumps its top" '"id":7,"wins":1,"losses":0' "$(dsy_last dsd.test)"
+check "dsy_trailing_change_flushed: the preload dumps its top" '"id":"golden:7","wins":1,"losses":0' "$(dsy_last dsd.test)"
 start_peer rst2echo
 check "dsy_trailing_change_flushed: a flow opens on its third attempt" OK \
     "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_POST" 2>&1 | tail -n 1)"
@@ -668,7 +682,7 @@ TN="$(dsy_n dsd.test)"
 stop_tun
 TTOP="$(DUMP "$tmp/memt.bin" dsd.test top)"
 check "dsy_trailing_change_flushed: the top moved past both preloaded ids" yes \
-    "$(case "$TTOP" in '"id":7,'*|'"id":8,'*|none) echo no;; *) echo yes;; esac)"
+    "$(case "$TTOP" in '"id":"golden:7",'*|'"id":"golden:8",'*|none) echo no;; *) echo yes;; esac)"
 check "dsy_trailing_change_flushed: the last line is the final top" "$TTOP" "$TLAST"
 check "dsy_trailing_change_flushed: the dump plus one to three switch lines" yes \
     "$([ "${TN:-0}" -ge 2 ] && [ "${TN:-0}" -le 4 ] && echo yes || echo no)"
@@ -709,9 +723,9 @@ sleep 1
 check "reset_after_new_epoch: the same token is no reset" 1 "$(resets)"
 check "epoch_logged: the same token is logged at debug" 1 "$(grep -cxF 'tunvless[debug]: desync epoch: route token eth3 unchanged' "$tmp/tun.log")"
 check "attempt_logged: the pass-through attempt is logged as a loss" yes \
-    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy 0 loss \([a-z]+\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
+    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy none loss \([a-z]+\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
 check "attempt_logged: the winning attempt is logged with its strategy" yes \
-    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy [1-9][0-9]* win \(ok\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
+    "$(grep -qE '^tunvless\[debug\]: desync dsd\.test: strategy (golden|silver):[1-9][0-9]* win \(ok\) in [0-9]+ ms$' "$tmp/tun.log" && echo yes || echo no)"
 printf 'epoch toolongtoken0123\nepoch\nepoch a b\n' >&7
 sleep 1
 check "reset_after_new_epoch: malformed tokens are ignored" 1 "$(resets)"
@@ -1070,7 +1084,7 @@ qtun "$tmp/mq1.bin"
 qpeer
 check "quic_plain_server_wins_on_none: the client gets the server's answer" "REPLY srv:q.test from 10.78.0.1" \
     "$(qrun "$tmp/q.hex" 3 | tail -n 1)"
-check "quic_plain_server_wins_on_none: the first attempt is logged as a win on none" 1 "$(qlog 'q\.test' 0 win)"
+check "quic_plain_server_wins_on_none: the first attempt is logged as a win on none" 1 "$(qlog 'q\.test' none win)"
 stop_tun
 check "quic_plain_server_wins_on_none: the memory records one QUIC win on id 0" "0 1 1" "$(DUMP --quic "$tmp/mq1.bin" q.test win)"
 check "quic_plain_server_wins_on_none: nothing is recorded for TCP" 0 "$(DUMP "$tmp/mq1.bin" q.test total)"
@@ -1083,21 +1097,21 @@ qpeer --quic-dpi q.test
 check "quic_dpi_opens_with_a_fake_row: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
 check "quic_dpi_opens_with_a_fake_row: the plain Initial was dropped by the DPI" yes \
     "$(grep -q '^DROP' "$tmp/peer.out" && echo yes || echo no)"
-check "quic_dpi_opens_with_a_fake_row: the silent attempt is logged as a loss" 1 "$(qlog 'q\.test' 0 loss)"
+check "quic_dpi_opens_with_a_fake_row: the silent attempt is logged as a loss" 1 "$(qlog 'q\.test' none loss)"
 QF="$(qfakes)"
 check "quic_dpi_opens_with_a_fake_row: TTL-3 fakes reached the server host" yes "$([ "${QF:-0}" -gt 0 ] && echo yes || echo no)"
 check "quic_dpi_opens_with_a_fake_row: the fakes and the Initials carry the process mark" yes \
     "$(m="$(mcount qmark)"; [ "${m:-0}" -ge 3 ] && echo yes || echo no)"
 check "quic_dpi_opens_with_a_fake_row: nothing leaves unmarked" 0 "$(mcount qumark)"
-L2="$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
-W2="$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
+L2="$(grep -c 'quic strategy [a-z0-9:_-]* loss' "$tmp/tun.log")"
+W2="$(grep -c 'quic strategy [a-z0-9:_-]* win' "$tmp/tun.log")"
 check "quic_second_flow_uses_memory_first_attempt: a second flow opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
-check "quic_second_flow_uses_memory_first_attempt: no loss before its win" "$L2" "$(grep -c 'quic strategy [0-9]* loss' "$tmp/tun.log")"
-check "quic_second_flow_uses_memory_first_attempt: one more win" "$((W2 + 1))" "$(grep -c 'quic strategy [0-9]* win' "$tmp/tun.log")"
+check "quic_second_flow_uses_memory_first_attempt: no loss before its win" "$L2" "$(grep -c 'quic strategy [a-z0-9:_-]* loss' "$tmp/tun.log")"
+check "quic_second_flow_uses_memory_first_attempt: one more win" "$((W2 + 1))" "$(grep -c 'quic strategy [a-z0-9:_-]* win' "$tmp/tun.log")"
 stop_tun
 QTOP="$(DUMP --quic "$tmp/mq2.bin" q.test top)"
 check "quic_dpi_opens_with_a_fake_row: the memory's QUIC top is a row with a generated fake" yes \
-    "$(case "$QTOP" in '"id":'[1-7]',"wins":2,'*|'"id":2'[0-2]',"wins":2,'*) echo yes;; *) echo "no $QTOP";; esac)"
+    "$(case "$QTOP" in '"id":"quic:'[1-7]'","wins":2,'*|'"id":"quic:2'[0-2]'","wins":2,'*) echo yes;; *) echo "no $QTOP";; esac)"
 
 rm -f "$tmp/mq3.bin"
 qtun "$tmp/mq3.bin"
@@ -1166,7 +1180,7 @@ stop_tun
 check "quic_exhausted_flow_passes_without_icmp: the client gets silence, not a refusal" "TIMEOUT TIMEOUT" \
     "$(echo "$QO" | grep -v '^SENT' | tr '\n' ' ' | sed 's/ $//')"
 check "quic_exhausted_flow_passes_without_icmp: no ICMP to the client" 0 "$(grep -vc READY "$tmp/qicmp2.cap")"
-check "quic_exhausted_flow_passes_without_icmp: every attempt was silent" 3 "$(qlog 'ex\.test' '[0-9]+' loss silent)"
+check "quic_exhausted_flow_passes_without_icmp: every attempt was silent" 3 "$(qlog 'ex\.test' '[a-z0-9:_-]+' loss silent)"
 check "quic_window_is_250ms: consecutive attempts reach the server 0.2-0.38 s apart" "yes yes" \
     "$(grep '^INIT' "$tmp/peer.out" | sed 's/.* t=//' | awk 'NR>1{d=$1-p; printf "%s%s", (NR>2?" ":""), (d>=0.2 && d<=0.38) ? "yes" : "no " d} {p=$1}')"
 check "quic_exhausted_flow_passes_without_icmp: the later datagram reaches the server as is" \
@@ -1245,9 +1259,122 @@ qtun "$tmp/mq13.bin"
 qpeer --icmp-once
 check "quic_icmp_in_window_moves_on: the flow opens on the next row" "REPLY srv:ic.test from 10.78.0.1" "$(qrun "$tmp/ic.hex" 3 | tail -n 1)"
 check "quic_icmp_in_window_moves_on: the server sent its unreachable" 1 "$(grep -c '^ICMP' "$tmp/peer.out")"
-check "quic_icmp_in_window_moves_on: the refused attempt is a loss with reason icmp" 1 "$(qlog 'ic\.test' 0 loss icmp)"
+check "quic_icmp_in_window_moves_on: the refused attempt is a loss with reason icmp" 1 "$(qlog 'ic\.test' none loss icmp)"
 stop_tun
 check "quic_icmp_in_window_moves_on: one loss then one win" "1 2" "$(DUMP --quic "$tmp/mq13.bin" ic.test sum)"
+
+qplog() { grep -cE "^tunvless\[debug\]: desync $1: pinned quic strategy $2 $3 \($4\) in [0-9]+ ms\$" "$tmp/tun.log"; }
+qanswers() { echo "$1" | grep -v '^SENT' | tr '\n' ' ' | sed 's/ $//'; }
+peer_lines() { printf '%s %s %s' "$(grep -c '^INIT' "$tmp/peer.out")" "$(grep -c '^DROP' "$tmp/peer.out")" "$(grep -c '^RAW' "$tmp/peer.out")"; }
+
+rm -f "$tmp/mqp1.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp1.bin"
+qpeer --quic-dpi q.test
+push_pins 'q.test quic=quic:1'
+check "pinned_quic_plays_once_and_records_nothing: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" \
+    "$(qrun "$tmp/q.hex" 3 | tail -n 1)"
+check "pinned_quic_plays_once_and_records_nothing: one pinned win is logged" 1 "$(qplog 'q\.test' quic:1 win ok)"
+check "pinned_quic_plays_once_and_records_nothing: no strategy line" 0 "$(qlog 'q\.test' '[a-z0-9:_-]+' '[a-z]+')"
+check "pinned_quic_plays_once_and_records_nothing: one real Initial reached the server, none dropped" "1 0" \
+    "$(grep -c '^INIT' "$tmp/peer.out") $(grep -c '^DROP' "$tmp/peer.out")"
+sleep 1.5
+check "pinned_quic_plays_once_and_records_nothing: no card row" 0 "$(dsy_n q.test)"
+stop_tun
+check "pinned_quic_plays_once_and_records_nothing: nothing is saved for the name" 0 "$(DUMP --quic "$tmp/mqp1.bin" q.test total)"
+
+rm -f "$tmp/mqp2.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp2.bin"
+qpeer --quic-dpi q.test
+push_pins 'q.test quic=none'
+QO="$(qrun "$tmp/q.hex" 1.5 443 later-datagram-after-pinned-loss)"
+check "pinned_quic_none_loses_and_refuses: silence, then the next datagram is refused" "TIMEOUT REFUSED" "$(qanswers "$QO")"
+check "pinned_quic_none_loses_and_refuses: one pinned silent loss is logged" 1 "$(qplog 'q\.test' none loss silent)"
+check "pinned_quic_none_loses_and_refuses: no strategy line" 0 "$(qlog 'q\.test' '[a-z0-9:_-]+' '[a-z]+')"
+check "pinned_quic_none_loses_and_refuses: one plain Initial dropped by the DPI and nothing more" "1 1 0" "$(peer_lines)"
+stop_tun
+check "pinned_quic_none_loses_and_refuses: nothing is saved for the name" 0 "$(DUMP --quic "$tmp/mqp2.bin" q.test total)"
+
+rm -f "$tmp/mqp3.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp3.bin"
+qpeer
+push_pins 'q.test quic=quic:99'
+check "unloaded_quic_pin_refuses_at_once: the client is refused within 100 ms" REFUSED "$(qrun "$tmp/q.hex" 0.1 | tail -n 1)"
+sleep 0.3
+check "unloaded_quic_pin_refuses_at_once: the server host sees no datagram" 0 "$(grep -c '^SEEN' "$tmp/peer.out")"
+check "unloaded_quic_pin_refuses_at_once: one pinlost event" 1 \
+    "$(grep -cxF '{"type":"pinlost","id":"quic:99","proto":"quic"}' "$EV")"
+check "unloaded_quic_pin_refuses_at_once: the refusal is logged once" 1 \
+    "$(grep -cxF 'tunvless[debug]: desync q.test: pinned quic strategy is not loaded, refused' "$tmp/tun.log")"
+stop_tun
+
+rm -f "$tmp/mqpc.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqpc.bin"
+qpeer
+push_pins 'q.test quic=!'
+check "a_quic_pin_two_groups_differ_on_refuses_at_once: the client is refused within 100 ms" REFUSED \
+    "$(qrun "$tmp/q.hex" 0.1 | tail -n 1)"
+sleep 0.3
+check "a_quic_pin_two_groups_differ_on_refuses_at_once: the server host sees no datagram" 0 "$(grep -c '^SEEN' "$tmp/peer.out")"
+check "a_quic_pin_two_groups_differ_on_refuses_at_once: no pinlost event" 0 "$(grep -c '"pinlost"' "$EV")"
+check "a_quic_pin_two_groups_differ_on_refuses_at_once: the refusal names the clash" 1 \
+    "$(grep -cxF 'tunvless[debug]: desync q.test: pinned differently by two groups, refused' "$tmp/tun.log")"
+check "a_quic_pin_two_groups_differ_on_refuses_at_once: and not a strategy that is not loaded" 0 \
+    "$(grep -c 'is not loaded' "$tmp/tun.log")"
+stop_tun
+
+rm -f "$tmp/mqp4.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp4.bin"
+qpeer --quic-dpi q.test
+push_pins 'q.test tcp=golden:1'
+check "a_tcp_only_pin_leaves_quic_auto: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" \
+    "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "a_tcp_only_pin_leaves_quic_auto: the race lost on none first" 1 "$(qlog 'q\.test' none loss)"
+check "a_tcp_only_pin_leaves_quic_auto: then won on another row" 1 "$(qlog 'q\.test' '[a-z0-9:_-]+' win)"
+check "a_tcp_only_pin_leaves_quic_auto: no pinned line" 0 "$(grep -c 'pinned' "$tmp/tun.log")"
+stop_tun
+QTOP="$(DUMP --quic "$tmp/mqp4.bin" q.test top)"
+check "a_tcp_only_pin_leaves_quic_auto: the memory's QUIC row names a generated fake row" yes \
+    "$(case "$QTOP" in '"id":"quic:'[1-7]'","wins":1,'*|'"id":"quic:2'[0-2]'","wins":1,'*) echo yes;; *) echo "no $QTOP";; esac)"
+
+rm -f "$tmp/mqp5.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp5.bin"
+qpeer
+push_pins 'q.test quic=quic:1'
+ip netns exec dsd-r iptables -A OUTPUT -d 10.78.0.2 -p udp --dport 443 -j DROP
+QO="$(qrun "$tmp/q.hex" 1 443 later-datagram-after-pinned-play-failure)"
+ip netns exec dsd-r iptables -D OUTPUT -d 10.78.0.2 -p udp --dport 443 -j DROP
+check "a_pinned_quic_play_that_cannot_send_refuses: silence, then the next datagram is refused" "TIMEOUT REFUSED" \
+    "$(qanswers "$QO")"
+check "a_pinned_quic_play_that_cannot_send_refuses: one pinned play loss is logged" 1 "$(qplog 'q\.test' quic:1 loss play)"
+check "a_pinned_quic_play_that_cannot_send_refuses: no strategy line" 0 "$(qlog 'q\.test' '[a-z0-9:_-]+' '[a-z]+')"
+stop_tun
+python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import quicinit as q
+hs = q.client_hello("odd.test")
+frame = b"\x06" + q.varint(0) + q.varint(len(hs)) + hs + b"\x1c\x00\x00\x00"
+print(q.seal(q.V1, q.DCID, q.SCID, b"", 0, frame, 1200).hex())
+' "$HERE" >"$tmp/odd.hex"
+rm -f "$tmp/mqp6.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqp6.bin"
+qpeer
+push_pins 'odd.test quic=quic:13'
+QO="$(qrun "$tmp/odd.hex" 1 443 later-datagram-after-unbuildable-play)"
+check "a_pinned_quic_profile_that_cannot_be_built_refuses: silence, then the next datagram is refused" "TIMEOUT REFUSED" \
+    "$(qanswers "$QO")"
+check "a_pinned_quic_profile_that_cannot_be_built_refuses: one pinned play loss is logged" 1 \
+    "$(qplog 'odd\.test' quic:13 loss play)"
+check "a_pinned_quic_profile_that_cannot_be_built_refuses: the server host sees no datagram" 0 \
+    "$(grep -c '^SEEN' "$tmp/peer.out")"
+stop_tun
 ip netns exec dsd-r iptables -t nat -D PREROUTING -i vr1 -d 198.18.0.5 -p udp -j DNAT --to-destination 10.78.0.2
 
 ip netns exec dsd-r iptables -A OUTPUT -o dsd0 -p udp -m mark --mark 4660 -j DROP
@@ -1431,9 +1558,9 @@ KL0="$(wc -l <"$tmp/tun.log")"
 check "tcp_blackholed_host_is_listed: the client is reset after the connect timeout" RESET \
     "$(ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_TO" 198.18.0.8 Dead.Example 2>&1 | tail -n 1)"
 wait_count 'dsy_n dead.example' 1
-check "tcp_blackholed_host_is_listed: the card lists the host, wins 0, losses 1" '"id":0,"wins":0,"losses":1' \
+check "tcp_blackholed_host_is_listed: the card lists the host, wins 0, losses 1" '"id":"none","wins":0,"losses":1' \
     "$(dsy_last dead.example)"
-KMS="$(lossms 'dead\.example' 0 timeout)"
+KMS="$(lossms 'dead\.example' none timeout)"
 check "tcp_blackholed_host_is_listed: the loss is logged as a timeout after the connect wait" yes \
     "$([ -n "$KMS" ] && [ "$KMS" -ge 7000 ] && echo yes || echo "no ($KMS)")"
 check "tcp_blackholed_host_is_listed: a first dial is not logged as a retry dial" 0 \
@@ -1441,8 +1568,8 @@ check "tcp_blackholed_host_is_listed: a first dial is not logged as a retry dial
 ip netns exec dsd-s iptables -F DSYK
 check "tcp_blackholed_host_is_listed: a new host after it opens" OPEN \
     "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_TO" 198.18.0.5 fresh.example 2>&1 | tail -n 1)"
-check "tcp_blackholed_host_is_listed: a new host still tries strategy 0 first" 0 \
-    "$(sed -n 's/^tunvless\[debug\]: desync fresh\.example: strategy \([0-9]*\) .*/\1/p' "$tmp/tun.log" | head -n 1)"
+check "tcp_blackholed_host_is_listed: a new host still tries strategy none first" none \
+    "$(sed -n 's/^tunvless\[debug\]: desync fresh\.example: strategy \([a-z0-9:_-]*\) .*/\1/p' "$tmp/tun.log" | head -n 1)"
 stop_tun
 check "tcp_blackholed_host_is_listed: the loss is saved" "0 1" "$(DUMP "$tmp/memk.bin" dead.example sum)"
 ip netns exec dsd-s iptables -F DSYK
@@ -1464,7 +1591,7 @@ RMS="$(sed -n 's/^tunvless\[debug\]: desync retry\.example: dial failed (timeout
 check "tcp_retry_dial_failure_charges_no_strategy: the retry's dial is logged as a timeout of its own length" yes \
     "$([ -n "$RMS" ] && [ "$RMS" -ge 7000 ] && [ "$RMS" -lt 10000 ] && echo yes || echo "no ($RMS)")"
 check "tcp_retry_dial_failure_charges_no_strategy: the dial failure charges no strategy" 0 \
-    "$(grep -cE '^tunvless\[debug\]: desync retry\.example: strategy [0-9]+ loss \((timeout|connect)\)' "$tmp/tun.log")"
+    "$(grep -cE '^tunvless\[debug\]: desync retry\.example: strategy [a-z0-9:_-]+ loss \((timeout|connect)\)' "$tmp/tun.log")"
 stop_tun
 check "tcp_retry_dial_failure_charges_no_strategy: only the triggering loss is saved" "0 1" \
     "$(DUMP "$tmp/memr.bin" retry.example sum)"
@@ -1538,6 +1665,201 @@ WR="$(ip netns exec dsd-c timeout 45 python3 -I -c "$CLIENT_SLOW_RACE" turn.test
 check "win_after_one_silent_trial_within_5_3s: the second id opens between 5.0 and 5.3 s" yes \
     "$(python3 -I -c 'import sys; a = sys.argv[1].split(); print("yes" if len(a) == 2 and a[0] == "OPEN" and 5.0 <= float(a[1]) <= 5.3 else "no (%s)" % sys.argv[1])' "$WR")"
 check "win_after_one_silent_trial_within_5_3s: two upstream connections" 2 "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+stop_tun
+
+CLIENT_SRV='
+import socket, ssl, sys
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+for i in range(int(sys.argv[2])):
+    try:
+        s = socket.create_connection(("198.18.0.5", 443), 10)
+        t = ctx.wrap_socket(s, server_hostname=sys.argv[1])
+        t.settimeout(10)
+        line = t.recv(64).decode(errors="replace").strip()
+        t.close()
+    except Exception as e:
+        line = "ERR %s" % type(e).__name__
+    if line.startswith("srv:"):
+        print("%s after %d" % (line, i + 1))
+        sys.exit(0)
+print("NONE %s" % line)
+'
+rm -f "$tmp/memu.bin"
+mkdir -p "$tmp/strategies"
+printf '%s\n' '--lua-desync=multisplit:pos=7' >"$tmp/strategies/seven"
+TUN_EXTRA="--desync-strategies $tmp/strategies"
+start_tun "$tmp/memu.bin"
+TUN_EXTRA=""
+DSY_NAMES=cut7.test=cut:7
+export DSY_NAMES
+start_peer srv
+unset DSY_NAMES
+UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" cut7.test 40 2>&1 | tail -n 1)"
+check "auto_reaches_a_user_slot: repeated connects end opened" "srv:cut7.test from 10.78.0.1" "${UR% after *}"
+sleep 2.5
+check "auto_reaches_a_user_slot: the row names the user strategy as the winner" '"id":"user:seven","wins":1,"losses":0' \
+    "$(dsy_last cut7.test)"
+check "auto_reaches_a_user_slot: no built-in won" 0 "$(dsy_of cut7.test | grep -v '"id":"user:seven"' | grep -c '"wins":[1-9]')"
+check "auto_reaches_a_user_slot: the journal names the winner by its id" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync cut7\.test: strategy user:seven win \(ok\) in [0-9]+ ms$' "$tmp/tun.log")"
+ULAST="$(dsy_last cut7.test)"
+stop_tun
+check "auto_reaches_a_user_slot: the saved top names the user strategy as the card does" "$ULAST" \
+    "$(DUMP --users seven "$tmp/memu.bin" cut7.test top)"
+printf '%s\n' '--lua-desync=multisplit:pos=5' >"$tmp/strategies/aaa"
+TUN_EXTRA="--desync-strategies $tmp/strategies"
+start_tun "$tmp/memu.bin"
+TUN_EXTRA=""
+stop_tun
+check "user_row_follows_its_strategy: a strategy sorted before it moves the remembered row with it" "$ULAST" \
+    "$(DUMP --users aaa,seven "$tmp/memu.bin" cut7.test top)"
+cp "$tmp/memu.bin" "$tmp/memk.bin"
+TUN_EXTRA="--desync-strategies $tmp/strategies/seven"
+start_tun "$tmp/memu.bin"
+TUN_EXTRA=""
+stop_tun
+check "unreadable_strategies_keep_the_memory: the reason is logged once" 1 \
+    "$(grep -cxF "tunvless[warn]: desync strategies not read from $tmp/strategies/seven: Not a directory; the memory file is left as it is" "$tmp/tun.log")"
+check "unreadable_strategies_keep_the_memory: the file is not rewritten" same \
+    "$(cmp -s "$tmp/memu.bin" "$tmp/memk.bin" && echo same || echo changed)"
+check "unreadable_strategies_keep_the_memory: the user row is still there" "$ULAST" \
+    "$(DUMP --users aaa,seven "$tmp/memu.bin" cut7.test top)"
+
+rm -f "$tmp/strategies/aaa"
+pin_tun() {
+    rm -f "$1"
+    : >"$tmp/tun.log"
+    TUN_EXTRA="--desync-strategies $tmp/strategies"
+    start_tun "$1"
+    TUN_EXTRA=""
+    DSY_NAMES="$2"
+    export DSY_NAMES
+    start_peer srv
+    unset DSY_NAMES
+}
+srv_once() { ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" "$1" 1 2>&1 | tail -n 1; }
+accepts() { grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null; }
+pinned_lines() { grep -cE "^tunvless\[debug\]: desync $1: pinned strategy $2 \([a-z]+\) in [0-9]+ ms\$" "$tmp/tun.log"; }
+auto_lines() { grep -cE "^tunvless\[debug\]: desync $1: strategy [a-z0-9:_-]+ (win|loss)" "$tmp/tun.log"; }
+
+pin_tun "$tmp/memp.bin" "cut7.test=cut:7,Cut7.Test=cut:7"
+push_pins 'cut7.test tcp=user:seven'
+check "pinned_user_strategy_opens_once: the first connect opens" "srv:cut7.test from 10.78.0.1 after 1" "$(srv_once cut7.test)"
+check "pinned_user_strategy_opens_once: one upstream connection" 1 "$(accepts)"
+check "pinned_user_strategy_opens_once: one pinned win is logged" 1 "$(pinned_lines 'cut7\.test' 'user:seven win')"
+check "pinned_user_strategy_opens_once: no strategy line" 0 "$(auto_lines 'cut7\.test')"
+check "a_mixed_case_sni_takes_the_pin: the first connect opens" "srv:Cut7.Test from 10.78.0.1 after 1" "$(srv_once Cut7.Test)"
+check "a_mixed_case_sni_takes_the_pin: one pinned win is logged under the name as sent" 1 \
+    "$(pinned_lines 'Cut7\.Test' 'user:seven win')"
+sleep 1.5
+check "pinned_user_strategy_opens_once: no card row" 0 "$(dsy_n cut7.test)"
+stop_tun
+check "pinned_user_strategy_opens_once: nothing is saved for the name" 0 "$(DUMP --users seven "$tmp/memp.bin" cut7.test total)"
+
+pin_tun "$tmp/memq.bin" ""
+check "a_mixed_case_sni_without_pins_is_auto_as_before: the first connect opens" "srv:Cut7.Test from 10.78.0.1 after 1" \
+    "$(srv_once Cut7.Test)"
+sleep 1.5
+check "a_mixed_case_sni_without_pins_is_auto_as_before: the row is keyed in lower case" 1 "$(dsy_n cut7.test)"
+stop_tun
+check "a_mixed_case_sni_without_pins_is_auto_as_before: the win on none is saved under the lower-case name" "0 1 1" \
+    "$(DUMP "$tmp/memq.bin" cut7.test win)"
+
+pin_tun "$tmp/memg.bin" "cut7.test=cut:7"
+push_pins 'cut7.test tcp=golden:1'
+check "pinned_loss_without_fallback_resets_after_one_try: the client fails" "NONE ERR" \
+    "$(srv_once cut7.test | cut -d' ' -f1-2)"
+sleep 0.5
+check "pinned_loss_without_fallback_resets_after_one_try: one upstream connection" 1 "$(accepts)"
+check "pinned_loss_without_fallback_resets_after_one_try: one pinned loss is logged" 1 "$(pinned_lines 'cut7\.test' 'golden:1 loss')"
+check "pinned_loss_without_fallback_resets_after_one_try: no strategy line" 0 "$(auto_lines 'cut7\.test')"
+start_peer alert
+check "a_pinned_alert_resets_instead_of_passing_the_alert: the client is reset" "NONE ERR ConnectionResetError" \
+    "$(srv_once cut7.test)"
+check "a_pinned_alert_resets_instead_of_passing_the_alert: one pinned alert loss is logged" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync cut7\.test: pinned strategy golden:1 loss \(alert\) in [0-9]+ ms$' "$tmp/tun.log")"
+stop_tun
+
+pin_tun "$tmp/meml.bin" "cut7.test=cut:7"
+push_pins 'cut7.test tcp=user:gone'
+ip netns exec dsd-s iptables -A INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 61:65535 -m comment --comment cdata
+cdata() { ip netns exec dsd-s iptables -L INPUT -nvx 2>/dev/null | awk 'index($0, "cdata"){print $1; exit}'; }
+LR="$(ip netns exec dsd-c timeout 45 python3 -I -c "$CLIENT_SLOW_RACE" cut7.test 2>&1 | tail -n 1)"
+check "unloaded_pin_resets_the_client: the client is reset within 1 s" yes "$(in_window "$LR" 0 1.0)"
+sleep 0.5
+check "unloaded_pin_resets_the_client: one upstream connection, dialled before the hello" 1 "$(accepts)"
+check "unloaded_pin_resets_the_client: the upstream gets no client byte" 0 "$(cdata)"
+check "unloaded_pin_resets_the_client: one pinlost event" 1 \
+    "$(grep -cxF '{"type":"pinlost","id":"user:gone","proto":"tcp"}' "$EV")"
+check "unloaded_pin_resets_the_client: the reset is logged once" 1 \
+    "$(grep -cxF 'tunvless[debug]: desync cut7.test: pinned tcp strategy is not loaded, reset' "$tmp/tun.log")"
+check "unloaded_pin_resets_the_client: an unpinned name on the same stand opens" "srv:ctl.test from 10.78.0.1 after 1" \
+    "$(srv_once ctl.test)"
+check "unloaded_pin_resets_the_client: the counter sees the unpinned name's bytes" yes \
+    "$([ "$(cdata)" -gt 0 ] && echo yes || echo no)"
+ip netns exec dsd-s iptables -D INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 61:65535 -m comment --comment cdata
+stop_tun
+
+pin_tun "$tmp/memc.bin" "cut7.test=cut:7"
+push_pins 'cut7.test tcp=!'
+check "a_tcp_pin_two_groups_differ_on_resets_the_client: the applied table is logged" 1 \
+    "$(grep -cxF 'tunvless[debug]: pinall applied, rows: 1' "$tmp/tun.log")"
+check "a_tcp_pin_two_groups_differ_on_resets_the_client: the client fails" "NONE ERR" \
+    "$(srv_once cut7.test | cut -d' ' -f1-2)"
+sleep 0.5
+check "a_tcp_pin_two_groups_differ_on_resets_the_client: no pinlost event" 0 "$(grep -c '"pinlost"' "$EV")"
+check "a_tcp_pin_two_groups_differ_on_resets_the_client: the reset names the clash" 1 \
+    "$(grep -cxF 'tunvless[debug]: desync cut7.test: pinned differently by two groups, reset' "$tmp/tun.log")"
+check "a_tcp_pin_two_groups_differ_on_resets_the_client: and not a strategy that is not loaded" 0 \
+    "$(grep -c 'is not loaded' "$tmp/tun.log")"
+stop_tun
+
+pin_tun "$tmp/memt.bin" ""
+push_pins 'nots.test tcp=golden:1'
+ip netns exec dsd-s sysctl -qw net.ipv4.tcp_timestamps=0
+ip netns exec dsd-s iptables -A INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 61:65535 -m comment --comment cdata
+check "a_pinned_strategy_that_cannot_run_resets: the client fails" "NONE ERR" "$(srv_once nots.test | cut -d' ' -f1-2)"
+sleep 0.5
+check "a_pinned_strategy_that_cannot_run_resets: one pinned play loss is logged" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync nots\.test: pinned strategy golden:1 loss \(play\) in [0-9]+ ms$' "$tmp/tun.log")"
+check "a_pinned_strategy_that_cannot_run_resets: the hello is not passed on" 0 "$(cdata)"
+check "a_pinned_strategy_that_cannot_run_resets: one upstream connection" 1 "$(accepts)"
+ip netns exec dsd-s iptables -D INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 61:65535 -m comment --comment cdata
+ip netns exec dsd-s sysctl -qw net.ipv4.tcp_timestamps=1
+stop_tun
+
+pin_tun "$tmp/memo.bin" "cut7.test=cut:7"
+push_pins 'cut7.test quic=quic:1'
+UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" cut7.test 40 2>&1 | tail -n 1)"
+check "a_quic_only_pin_leaves_tcp_auto: repeated connects end opened" "srv:cut7.test from 10.78.0.1" "${UR% after *}"
+sleep 2.5
+check "a_quic_only_pin_leaves_tcp_auto: the row names the user strategy as the winner" '"id":"user:seven","wins":1,"losses":0' \
+    "$(dsy_last cut7.test)"
+stop_tun
+
+pin_tun "$tmp/memf.bin" "cut7.test=cut:7"
+push_pins 'cut7.test tcp=user:seven'
+kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
+check "a_pinned_name_whose_dial_fails_leaves_no_row: the client fails" "NONE ERR" "$(srv_once cut7.test | cut -d' ' -f1-2)"
+stop_tun
+check "a_pinned_name_whose_dial_fails_leaves_no_row: nothing is saved for the name" 0 \
+    "$(DUMP --users seven "$tmp/memf.bin" cut7.test total)"
+pin_tun "$tmp/memf2.bin" "cut7.test=cut:7"
+kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
+check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins the client fails too" "NONE ERR" \
+    "$(srv_once cut7.test | cut -d' ' -f1-2)"
+stop_tun
+check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins one connect loss is saved on none" "0 0 1" \
+    "$(DUMP --users seven "$tmp/memf2.bin" cut7.test win)"
+
+pin_tun "$tmp/memn.bin" "other.test=cut:7"
+push_pins 'cut7.test tcp=user:seven'
+UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" other.test 40 2>&1 | tail -n 1)"
+check "another_name_still_learns: repeated connects end opened" "srv:other.test from 10.78.0.1" "${UR% after *}"
+sleep 2.5
+check "another_name_still_learns: the name has a row" yes "$([ "$(dsy_n other.test)" -ge 1 ] && echo yes || echo no)"
 stop_tun
 
 echo "desync-dial: $pass passed, $fail failed"

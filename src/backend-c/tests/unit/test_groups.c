@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,8 @@ typedef struct harness {
     firc_rtnl_t *rtnl;
     fake_ct_t *ctk;
     firc_ct_t *ct;
-    firc_tunrun_t *run;
+    firc_tunrun_t *tunrun;
+    sem_t tunrun_freed;
 } harness_t;
 
 static void *loop_thread(void *ud) {
@@ -92,6 +94,27 @@ static bool no_wan(const char *const *link, size_t n, bool *wan, void *ud) {
     (void)ud;
     for (size_t i = 0; i < n; i++) { wan[i] = false; }
     return true;
+}
+
+typedef struct {
+    harness_t *h;
+    const char *yaml;
+    bool ok;
+    sem_t done;
+} harness_tunnels_t;
+
+static void harness_tunnels_cb(firc_loop_t *loop, void *ud) {
+    harness_tunnels_t *c = ud;
+    static const char *const link[] = {"lo"};
+    const firc_tunrun_lan_t lan = {link, 1, no_wan, NULL};
+    c->h->tunrun = firc_tunrun_new(loop, c->h->rtnl, 4300u, "tests/unit/fixtures/fake_tunvless.sh", &lan);
+    c->h->ctx.tunrun = c->h->tunrun;
+    firc_tunnels_t ts = {0};
+    firc_tun_err_t te = {0};
+    c->ok = c->h->tunrun != NULL && firc_tunnels_load_buffer(&ts, c->yaml, strlen(c->yaml), &te) == FIRC_OK;
+    if (c->ok) { (void)firc_tunrun_apply(c->h->tunrun, &ts); }
+    firc_tunnels_free(&ts);
+    sem_post(&c->done);
 }
 
 static harness_t *harness_start_full(bool kernels, const char *tunnels) {
@@ -132,33 +155,41 @@ static harness_t *harness_start_full(bool kernels, const char *tunnels) {
     h->ctx.app = h->app;
     h->ctx.config_path = NULL;
     h->ctx.config_version = NULL;
-    if (tunnels != NULL) {
-        static const char *const link[] = {"lo"};
-        const firc_tunrun_lan_t lan = {link, 1, no_wan, NULL};
-        h->run = firc_tunrun_new(h->loop, h->rtnl, 4300u, "tests/unit/fixtures/fake_tunvless.sh", &lan);
-        firc_tunnels_t ts = {0};
-        firc_tun_err_t te = {0};
-        if (h->run == NULL || firc_tunnels_load_buffer(&ts, tunnels, strlen(tunnels), &te) != FIRC_OK) { return NULL; }
-        (void)firc_tunrun_apply(h->run, &ts);
-        firc_tunnels_free(&ts);
-        h->ctx.run = h->run;
-    }
-
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
     firc_groups_register_routes(h->tcp, &h->ctx);
     if (firc_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != FIRC_OK) { return NULL; }
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     live_harness = h;
+    if (tunnels != NULL) {
+        harness_tunnels_t c = {.h = h, .yaml = tunnels};
+        if (sem_init(&c.done, 0, 0) != 0 || firc_loop_post(h->loop, harness_tunnels_cb, &c) != FIRC_OK) { return NULL; }
+        sem_wait(&c.done);
+        sem_destroy(&c.done);
+        if (!c.ok) { return NULL; }
+    }
     return h;
+}
+
+static void tunrun_free_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    harness_t *h = ud;
+    firc_tunrun_free(h->tunrun);
+    h->tunrun = NULL;
+    h->ctx.tunrun = NULL;
+    sem_post(&h->tunrun_freed);
 }
 
 static void harness_stop(harness_t *h) {
     if (h == live_harness) { live_harness = NULL; }
+    if (h->tunrun != NULL && sem_init(&h->tunrun_freed, 0, 0) == 0) {
+        if (firc_loop_post(h->loop, tunrun_free_cb, h) == FIRC_OK) { sem_wait(&h->tunrun_freed); }
+        sem_destroy(&h->tunrun_freed);
+    }
     firc_loop_stop(h->loop);
     pthread_join(h->thread, NULL);
     firc_httpd_destroy(h->tcp);
-    if (h->run != NULL) { firc_tunrun_free(h->run); }
+    unsetenv("FIRC_STRATEGIES_DIR");
     firc_app_destroy(h->app);
     firc_dnsproxy_destroy(h->proxy);
     firc_doh_free(h->doh);
@@ -2540,6 +2571,522 @@ TEST a_routing_rule_answer_is_saved_and_read_back(void) {
     PASS();
 }
 
+#define DSY_TUNNELS "tunnels:\n  - id: d\n    device: tunvless1\n    desync: true\n    enable: false\n"
+
+typedef struct {
+    harness_t *h;
+    const char *yaml;
+    bool ok;
+    sem_t done;
+} tun_call_t;
+
+static void tunnels_apply_cb(firc_loop_t *loop, void *ud) {
+    tun_call_t *c = ud;
+    if (c->h->tunrun == NULL) {
+        c->h->tunrun = firc_tunrun_new(loop, NULL, 4200u, "/nonexistent/tunvless", NULL);
+        c->h->ctx.tunrun = c->h->tunrun;
+    }
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    c->ok = c->h->tunrun != NULL &&
+            (c->yaml == NULL || firc_tunnels_load_buffer(&t, c->yaml, strlen(c->yaml), &e) == FIRC_OK) &&
+            firc_tunrun_apply(c->h->tunrun, &t) == FIRC_OK;
+    firc_tunnels_free(&t);
+    sem_post(&c->done);
+}
+
+static bool set_tunnels(harness_t *h, const char *yaml) {
+    tun_call_t c = {.h = h, .yaml = yaml};
+    if (sem_init(&c.done, 0, 0) != 0) { return false; }
+    if (firc_loop_post(h->loop, tunnels_apply_cb, &c) != FIRC_OK) {
+        sem_destroy(&c.done);
+        return false;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 10;
+    bool ok = sem_timedwait(&c.done, &ts) == 0 && c.ok;
+    sem_destroy(&c.done);
+    return ok;
+}
+
+static char strat_dir[64];
+
+static bool strat_file_add(const char *name, const char *text) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s", strat_dir, name);
+    FILE *f = fopen(path, "w");
+    if (f == NULL) { return false; }
+    fputs(text, f);
+    return fclose(f) == 0;
+}
+
+static void strat_file_remove(const char *name) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s", strat_dir, name);
+    unlink(path);
+}
+
+static harness_t *harness_desync(bool kernels) {
+    snprintf(strat_dir, sizeof(strat_dir), "/tmp/firc-groups-strat-XXXXXX");
+    if (tmpdirs_make(strat_dir) == NULL) { return NULL; }
+    setenv("FIRC_STRATEGIES_DIR", strat_dir, 1);
+    harness_t *h = harness_start_with_kernels(kernels);
+    if (h == NULL) {
+        unsetenv("FIRC_STRATEGIES_DIR");
+        return NULL;
+    }
+    if (!set_tunnels(h, DSY_TUNNELS) || !strat_file_add("ok", "--lua-desync=multisplit:pos=1,99\n") ||
+        !strat_file_add("gone", "--lua-desync=multisplit:pos=1,98\n")) {
+        harness_stop(h);
+        return NULL;
+    }
+    return h;
+}
+
+static harness_t *harness_start_desync(void) { return harness_desync(false); }
+
+static cJSON *rule_at(cJSON *obj, int i) {
+    return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(obj, "rules"), i);
+}
+
+static const char *strategy_of(cJSON *rule, const char *proto) {
+    return jstr(cJSON_GetObjectItemCaseSensitive(rule, "strategy"), proto);
+}
+
+TEST a_pin_on_a_desync_group_is_saved_and_read_back(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d01\",\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,"
+                              "\"strategy\":{\"tcp\":\"golden:3\",\"quic\":\"quic:2\"}},"
+                              "{\"rule\":\"b.com\",\"type\":\"namespace\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}},"
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true}]}",
+                              &out));
+    ASSERT_STR_EQ("golden:3", or_none(strategy_of(rule_at(out, 0), "tcp")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d01?with_rules=true", NULL, &out));
+    ASSERT_STR_EQ("golden:3", or_none(strategy_of(rule_at(out, 0), "tcp")));
+    ASSERT_STR_EQ("quic:2", or_none(strategy_of(rule_at(out, 0), "quic")));
+    ASSERT_STR_EQ("user:ok", or_none(strategy_of(rule_at(out, 1), "tcp")));
+    ASSERT_EQ(NULL, strategy_of(rule_at(out, 1), "quic"));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 2), "strategy"));
+    for (int i = 0; i < 3; i++) { ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, i), "strategyError")); }
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d02\",\"name\":\"l\",\"interface\":[\"eth3\",\"tunvless1\"],\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"none\"}}]}",
+                              &out));
+    ASSERT_STR_EQ("none", or_none(strategy_of(rule_at(out, 0), "quic")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct {
+    harness_t *h;
+    sem_t done;
+} lost_call_t;
+
+static void pin_lost_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    lost_call_t *c = ud;
+    firc_tunrun_pin_lost_for_test(c->h->tunrun, "tunvless1", "user:gone", false);
+    sem_post(&c->done);
+}
+
+static bool report_lost(harness_t *h) {
+    lost_call_t c = {.h = h};
+    if (sem_init(&c.done, 0, 0) != 0) { return false; }
+    bool ok = firc_loop_post(h->loop, pin_lost_cb, &c) == FIRC_OK && sem_wait(&c.done) == 0;
+    sem_destroy(&c.done);
+    return ok;
+}
+
+TEST a_rule_pinned_to_a_strategy_tunvless_lost_names_it(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d03\",\"name\":\"d\",\"interface\":[\"eth3\",\"tunvless1\"],\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:gone\"}},"
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"quic:2\"}},"
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}]}",
+                              &out));
+    cJSON_Delete(out);
+    ASSERT(report_lost(h));
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d03?with_rules=true", NULL, &out));
+    ASSERT_STR_EQ("strategy user:gone is not loaded in tunvless1",
+                  or_none(jstr(rule_at(out, 0), "strategyError")));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 1), "strategyError"));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 2), "strategyError"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct {
+    harness_t *h;
+    bool ok;
+    sem_t done;
+} clash_call_t;
+
+static void clash_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    clash_call_t *c = ud;
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[1], sizeof names[1], "tunvless1");
+    flags[1] = true;
+    firc_app_set_tunnels(c->h->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    static const char *const ids[] = {"0a1b2d05", "0a1b2d06"};
+    c->ok = true;
+    for (size_t i = 0; i < 2; i++) {
+        firc_ip_t fake = {{0}, 0};
+        firc_id_t id;
+        c->ok = c->ok && firc_id_parse(ids[i], &id) == FIRC_OK &&
+                firc_fakeip_get(c->h->pool, "x.com", ids[i], (int64_t)time(NULL), &fake, NULL) == FIRC_OK;
+        if (c->ok) { firc_app_pin_issued(c->h->app, id, "x.com"); }
+    }
+    sem_post(&c->done);
+}
+
+static bool make_clash(harness_t *h) {
+    clash_call_t c = {.h = h};
+    if (sem_init(&c.done, 0, 0) != 0) { return false; }
+    bool ok = firc_loop_post(h->loop, clash_cb, &c) == FIRC_OK && sem_wait(&c.done) == 0 && c.ok;
+    sem_destroy(&c.done);
+    return ok;
+}
+
+TEST each_rule_of_a_pin_clash_names_the_clash(void) {
+    harness_t *h = harness_desync(true);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d05\",\"name\":\"first\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"y.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}},"
+                              "{\"rule\":\"x.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+                              &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d06\",\"name\":\"second\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"com\",\"type\":\"namespace\",\"enable\":true}]}",
+                              &out));
+    cJSON_Delete(out);
+    ASSERT(make_clash(h));
+    static const char clash[] = "name x.com is pinned differently by groups first and second on tunvless1";
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d05?with_rules=true", NULL, &out));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategyError"));
+    ASSERT_STR_EQ(clash, or_none(jstr(rule_at(out, 1), "strategyError")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d06?with_rules=true", NULL, &out));
+    ASSERT_STR_EQ(clash, or_none(jstr(rule_at(out, 0), "strategyError")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_new_pin_needs_a_desync_tunnel_and_a_strategy_that_exists(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"e\",\"interface\":\"eth3\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true},"
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+                              &out));
+    ASSERT_STR_EQ("a strategy needs a desync tunnel in the group's interfaces", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,"
+                              "\"strategy\":{\"tcp\":\"golden:3\",\"quic\":\"quic:1\"}},"
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:nope\"}}]}",
+                              &out));
+    ASSERT_STR_EQ("strategy user:nope does not exist", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups", NULL, &out));
+    ASSERT_EQm("a refused group is never stored", 0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "groups")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_bad_strategy_shape_names_its_rule_through_the_api(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    static const struct {
+        const char *rule, *error, *field;
+    } bad[] = {
+        {"{\"rule\":\"10.0.0.0/8\",\"type\":\"subnet\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}",
+         "a subnet rule has no strategy", "rules[0].type"},
+        {"{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{}}", "a strategy names tcp, quic or both",
+         "rules[0].strategy"},
+        {"{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:46\"}}",
+         "not a tcp strategy id", "rules[0].strategy.tcp"},
+        {"{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"golden:1\"}}",
+         "not a quic strategy id", "rules[0].strategy.quic"},
+        {"{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":\"golden:3\"}", NULL, "rules[0].strategy"},
+        {"{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":3}}", NULL, "rules[0].strategy"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char body[512];
+        snprintf(body, sizeof(body), "{\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":[%s]}", bad[i].rule);
+        cJSON *out = NULL;
+        ASSERT_EQm(bad[i].field, 400, do_request("POST", "/api/v1/groups", body, &out));
+        if (bad[i].error != NULL) { ASSERT_STR_EQm(bad[i].field, bad[i].error, or_none(jstr(out, "error"))); }
+        ASSERT_STR_EQm(bad[i].rule, bad[i].field, or_none(jstr(out, "field")));
+        cJSON_Delete(out);
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"h\",\"interface\":\"hosts\",\"rules\":[{\"rule\":\"a.lan\",\"type\":\"domain\","
+                              "\"enable\":true,\"answer\":\"10.0.0.1\",\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+                              &out));
+    ASSERT_STR_EQ("strategy is not for a rule of a group whose interface is block, dns, hosts or blackhole",
+                  or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+static bool first_rule_id(const char *gid, char *out_id, size_t cap) {
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/groups/%s/rules", gid);
+    cJSON *out = NULL;
+    if (do_request("GET", path, NULL, &out) != 200) {
+        cJSON_Delete(out);
+        return false;
+    }
+    const char *id = jstr(rule_at(out, 0), "id");
+    if (id != NULL) { snprintf(out_id, cap, "%s", id); }
+    cJSON_Delete(out);
+    return id != NULL;
+}
+
+TEST an_unchanged_pin_is_saved_whatever_it_now_meets(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d11\",\"name\":\"u\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:gone\"}}]}",
+                              &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d12\",\"name\":\"g\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+                              &out));
+    cJSON_Delete(out);
+    char rid_u[16], rid_g[16], body[384];
+    ASSERT(first_rule_id("0a1b2d11", rid_u, sizeof(rid_u)));
+    ASSERT(first_rule_id("0a1b2d12", rid_g, sizeof(rid_g)));
+    strat_file_remove("gone");
+    snprintf(body, sizeof(body),
+             "{\"name\":\"u2\",\"interface\":\"tunvless1\",\"rules\":[{\"id\":\"%s\",\"rule\":\"a.com\",\"type\":\"domain\","
+             "\"enable\":false,\"strategy\":{\"tcp\":\"user:gone\"}}]}",
+             rid_u);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2d11", body, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d11/rules", NULL, &out));
+    ASSERT_STR_EQ("strategy user:gone does not exist", or_none(jstr(rule_at(out, 0), "strategyError")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d12?with_rules=true", NULL, &out));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategyError"));
+    cJSON_Delete(out);
+    snprintf(body, sizeof(body),
+             "{\"name\":\"u3\",\"interface\":\"tunvless1\",\"rules\":[{\"id\":\"%s\",\"rule\":\"a.com\",\"type\":\"domain\","
+             "\"enable\":true,\"strategy\":{\"tcp\":\"user:gone\",\"quic\":\"quic:1\"}}]}",
+             rid_u);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d11", body, &out));
+    ASSERT_STR_EQ("strategy user:gone does not exist", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+
+    ASSERT(set_tunnels(h, NULL));
+    snprintf(body, sizeof(body),
+             "{\"rules\":[{\"id\":\"%s\",\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,"
+             "\"strategy\":{\"tcp\":\"golden:3\"}},{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true}]}",
+             rid_g);
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2d12/rules", body, &out));
+    ASSERT_STR_EQ("no desync tunnel in the group's interfaces", or_none(jstr(rule_at(out, 0), "strategyError")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups?with_rules=true", NULL, &out));
+    cJSON *groups = cJSON_GetObjectItemCaseSensitive(out, "groups");
+    ASSERT_STR_EQ("no desync tunnel in the group's interfaces",
+                  or_none(jstr(rule_at(cJSON_GetArrayItem(groups, 1), 0), "strategyError")));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(cJSON_GetArrayItem(groups, 1), 1), "strategyError"));
+    cJSON_Delete(out);
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/groups/0a1b2d12/rules/%s", rid_g);
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_STR_EQ("no desync tunnel in the group's interfaces", or_none(jstr(out, "strategyError")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST every_rule_handler_refuses_a_new_pin_without_a_desync_tunnel(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    static const char want[] = "a strategy needs a desync tunnel in the group's interfaces";
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d21\",\"name\":\"e\",\"interface\":\"eth3\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true}]}",
+                              &out));
+    cJSON_Delete(out);
+    char rid[16], body[384], path[96];
+    ASSERT(first_rule_id("0a1b2d21", rid, sizeof(rid)));
+    snprintf(path, sizeof(path), "/api/v1/groups/0a1b2d21/rules/%s", rid);
+
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups",
+                              "{\"groups\":[{\"id\":\"0a1b2d21\",\"name\":\"e\",\"interface\":\"eth3\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}]}]}",
+                              &out));
+    ASSERT_STR_EQ(want, or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+
+    snprintf(body, sizeof(body),
+             "{\"name\":\"e\",\"interface\":\"eth3\",\"rules\":[{\"id\":\"%s\",\"rule\":\"a.com\",\"type\":\"domain\","
+             "\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}]}",
+             rid);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d21", body, &out));
+    ASSERT_STR_EQ(want, or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+
+    snprintf(body, sizeof(body),
+             "{\"rules\":[{\"id\":\"%s\",\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true},"
+             "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"quic:3\"}}]}",
+             rid);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d21/rules", body, &out));
+    ASSERT_STR_EQ(want, or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2d21", or_none(jstr(out, "group")));
+    cJSON_Delete(out);
+
+    snprintf(body, sizeof(body),
+             "{\"rules\":[{\"id\":\"%s\",\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true},"
+             "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":\"golden:3\"}]}",
+             rid);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d21/rules", body, &out));
+    ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("0a1b2d21", or_none(jstr(out, "group")));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2d21/rules",
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"none\"}}",
+                              &out));
+    ASSERT_STR_EQ(want, or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(400, do_request("PUT", path,
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:3\"}}",
+                              &out));
+    ASSERT_STR_EQ(want, or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d21/rules", NULL, &out));
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategy"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_strategies_dir_that_cannot_be_read_hides_no_pin_and_refuses_a_new_one(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d41\",\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}]}",
+                              &out));
+    cJSON_Delete(out);
+    char file[96];
+    snprintf(file, sizeof(file), "%s/ok", strat_dir);
+    setenv("FIRC_STRATEGIES_DIR", file, 1);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d41?with_rules=true", NULL, &out));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategyError"));
+    cJSON_Delete(out);
+    ASSERT_EQ(500, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"n\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}]}",
+                              &out));
+    ASSERT_STR_EQ("i/o error", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(500, do_request("POST", "/api/v1/groups/0a1b2d41/rules",
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}",
+                              &out));
+    ASSERT_STR_EQ("i/o error", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d41/rules", NULL, &out));
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
+    cJSON_Delete(out);
+    setenv("FIRC_STRATEGIES_DIR", strat_dir, 1);
+    harness_stop(h);
+    PASS();
+}
+
+TEST every_rule_handler_takes_a_pin_on_a_desync_group(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d31\",\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":["
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true}]}",
+                              &out));
+    cJSON_Delete(out);
+    char rid[16], path[96];
+    ASSERT(first_rule_id("0a1b2d31", rid, sizeof(rid)));
+    snprintf(path, sizeof(path), "/api/v1/groups/0a1b2d31/rules/%s", rid);
+    ASSERT_EQ(200, do_request("PUT", path,
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"silver:16\"}}",
+                              &out));
+    ASSERT_STR_EQ("silver:16", or_none(strategy_of(out, "tcp")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups/0a1b2d31/rules",
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"quic:24\"}}",
+                              &out));
+    ASSERT_STR_EQ("quic:24", or_none(strategy_of(out, "quic")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", path, NULL, &out));
+    ASSERT_STR_EQ("silver:16", or_none(strategy_of(out, "tcp")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", path,
+                              "{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"golden:99\"}}",
+                              &out));
+    ASSERT_STR_EQ("not a tcp strategy id", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].strategy.tcp", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2d31/rules",
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"quic\":\"\"}}",
+                              &out));
+    ASSERT_STR_EQ("a strategy names tcp, quic or both", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[2].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2d31/rules",
+                              "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":[]}", &out));
+    ASSERT_STR_EQ("rules[2].strategy", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d31/rules", NULL, &out));
+    ASSERT_EQ(2, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
+    ASSERT_STR_EQ("silver:16", or_none(strategy_of(rule_at(out, 0), "tcp")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_numeric_answer_is_400_with_field_answer(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -4231,6 +4778,15 @@ int main(int argc, char **argv) {
     RUN_TEST(a_rule_answer_is_saved_and_read_back);
     RUN_TEST(a_bad_answer_names_its_rule);
     RUN_TEST(a_routing_rule_answer_is_saved_and_read_back);
+    RUN_TEST(a_pin_on_a_desync_group_is_saved_and_read_back);
+    RUN_TEST(a_rule_pinned_to_a_strategy_tunvless_lost_names_it);
+    RUN_TEST(a_new_pin_needs_a_desync_tunnel_and_a_strategy_that_exists);
+    RUN_TEST(a_strategies_dir_that_cannot_be_read_hides_no_pin_and_refuses_a_new_one);
+    RUN_TEST(each_rule_of_a_pin_clash_names_the_clash);
+    RUN_TEST(a_bad_strategy_shape_names_its_rule_through_the_api);
+    RUN_TEST(an_unchanged_pin_is_saved_whatever_it_now_meets);
+    RUN_TEST(every_rule_handler_refuses_a_new_pin_without_a_desync_tunnel);
+    RUN_TEST(every_rule_handler_takes_a_pin_on_a_desync_group);
     RUN_TEST(a_numeric_answer_is_400_with_field_answer);
     RUN_TEST(a_single_rule_post_with_an_answer_to_a_routing_group_is_saved);
     RUN_TEST(cloudflare_is_refused_on_a_hosts_group);

@@ -6,17 +6,19 @@ import sys
 def parse(path):
     with open(path, "rb") as f:
         b = f.read()
-    if len(b) < 15 or b[:4] != b"DSYM":
+    if len(b) < 16 or b[:4] != b"DSYM":
         return None, [], ""
     o = 4
     (version,) = struct.unpack_from("<H", b, o)
     o += 2
-    if version != 3:
+    if version != 4:
         return None, [], ""
     (tl,) = struct.unpack_from("<B", b, o)
     o += 1
     token = b[o:o + tl].decode()
     o += tl
+    (ni,) = struct.unpack_from("<B", b, o)
+    o += 1 + 9 * ni
     (cnt,) = struct.unpack_from("<I", b, o)
     o += 4
     entries = []
@@ -58,6 +60,23 @@ def host_slots(path, sni, route=None, proto="tcp"):
     return {}
 
 
+def strategy(proto, sid, users):
+    if sid == 0:
+        return "none"
+    if proto == "quic":
+        return "quic:%d" % sid
+    if sid <= 45:
+        return "golden:%d" % sid
+    if sid <= 61:
+        return "silver:%d" % (sid - 45)
+    return "user:%s" % users[sid - 62]
+
+
+def bounded(slots, proto, users):
+    last = 24 if proto == "quic" else 61 + len(users)
+    return {sid: v for sid, v in slots.items() if sid <= last}
+
+
 def top(slots):
     best = None
     for sid in sorted(slots):
@@ -81,6 +100,11 @@ def main():
     if "--quic" in args:
         args.remove("--quic")
         proto = "quic"
+    users = []
+    if "--users" in args:
+        i = args.index("--users")
+        users = [u for u in args[i + 1].split(",") if u]
+        del args[i:i + 2]
     path, sni, what = args[0], args[1], args[2]
     if what == "entries":
         version, entries, _token = parse(path)
@@ -91,12 +115,13 @@ def main():
         return
     slots = host_slots(path, sni, args[3] if len(args) > 3 else None, proto)
     if what == "top":
+        slots = bounded(slots, proto, users)
         t = top(slots)
         if t is None:
             print("none")
         else:
             lost = t[3] - t[2] if t[2] else sum(v[1] for v in slots.values())
-            print('"id":%d,"wins":%d,"losses":%d' % (t[1], t[2], lost))
+            print('"id":"%s","wins":%d,"losses":%d' % (strategy(proto, t[1], users), t[2], lost))
         return
     if what == "total":
         print(len(slots))

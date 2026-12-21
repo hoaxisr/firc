@@ -22,6 +22,7 @@
 #include "dsygolden.h"
 #include "dsylprobe.h"
 #include "dsyqplay.h"
+#include "dsystrat.h"
 #include "sockmark.h"
 #include "tstack.h"
 
@@ -196,11 +197,17 @@ static const char *safe_host(const char *name, char *out, size_t cap) {
     return out;
 }
 
+static const char *slot_id(enum dsy_proto p, uint8_t slot, char *out, size_t cap) {
+    snprintf(out, cap, "?");
+    dsystrat_id(p, slot, out, cap);
+    return out;
+}
+
 static void log_verdict(const struct dsyl_job *j, uint8_t id, const char *verdict, const char *reason, uint64_t ms) {
-    char h[DSYMEM_HOST_MAX + 1];
-    fprintf(stderr, "tunvless[debug]: desync %s: learner %sstrategy %u %s (%s) in %llu ms\n",
-            safe_host(j->name, h, sizeof h), j->proto == DSY_QUIC ? "quic " : "", id, verdict, reason,
-            (unsigned long long)ms);
+    char h[DSYMEM_HOST_MAX + 1], sid[48];
+    fprintf(stderr, "tunvless[debug]: desync %s: learner %sstrategy %s %s (%s) in %llu ms\n",
+            safe_host(j->name, h, sizeof h), j->proto == DSY_QUIC ? "quic " : "", slot_id(j->proto, id, sid, sizeof sid),
+            verdict, reason, (unsigned long long)ms);
 }
 
 static int record_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id, int success,
@@ -389,8 +396,7 @@ static int bucket_wait(struct dsyl_state *l) {
 static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     uint8_t order[DSY_MEM_MAX];
     int quic = j->proto == DSY_QUIC;
-    int n = dsymem_sweep(l->mem, (enum dsy_proto)j->proto, j->name, quic ? DSY_QCAT_MAX : DSY_MEM_MAX - 1, order,
-                         DSY_MEM_MAX, wall_s());
+    int n = dsymem_sweep(l->mem, (enum dsy_proto)j->proto, j->name, DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s());
     uint8_t *hello = quic ? NULL : malloc(DSYL_HELLO_CAP);
     struct dsyl_qprobe *qb = quic ? malloc(sizeof *qb) : NULL;
     if (quic ? !qb : !hello) {
@@ -399,7 +405,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         return -1;
     }
     int fd = -1, cfail = 0, won = 0;
-    char h[DSYMEM_HOST_MAX + 1];
+    char h[DSYMEM_HOST_MAX + 1], sid[48];
     for (int i = 0; i < n && !stopping(l); i++) {
         uint8_t id = order[i];
         if (fd < 0) {
@@ -434,8 +440,8 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             const char *reason = "ok";
             int v = qplay(fd, qb, id);
             if (v == 1) {
-                fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %u skipped\n",
-                        safe_host(j->name, h, sizeof h), id);
+                fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %s skipped\n",
+                        safe_host(j->name, h, sizeof h), slot_id(DSY_QUIC, id, sid, sizeof sid));
                 close(fd);
                 fd = -1;
                 continue;
@@ -451,8 +457,8 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
             } else {
                 *stale = 1;
-                fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %u dropped: the memory changed\n",
-                        safe_host(j->name, h, sizeof h), id);
+                fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %s dropped: the memory changed\n",
+                        safe_host(j->name, h, sizeof h), slot_id(DSY_QUIC, id, sid, sizeof sid));
             }
             close(fd);
             fd = -1;
@@ -478,11 +484,11 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             if (sr) reason = "play";
         } else {
             struct dsy_profile prof;
-            if (dsy_golden(id, &prof) != 0) continue;
+            if (dsystrat_tcp(id, &prof) != 0) continue;
             int rc = dsyl_play_bounded(fd, l->mark, hello, hn, &prof);
             if (rc == -2 || rc == DSY_ENOTS || (rc == -1 && errno == EMSGSIZE)) {
-                fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %u skipped\n",
-                        safe_host(j->name, h, sizeof h), id);
+                fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
+                        safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
                 continue;
             }
             if (stopping(l)) break;
@@ -498,8 +504,8 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
         } else {
             *stale = 1;
-            fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %u dropped: the memory changed\n",
-                    safe_host(j->name, h, sizeof h), id);
+            fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s dropped: the memory changed\n",
+                    safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
         }
         close(fd);
         fd = -1;

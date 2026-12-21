@@ -21,6 +21,7 @@
 
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/tstrat.h"
 #include "firc/tunaddr.h"
 #include "firc/tunvless_name.h"
 #include "vlink.h"
@@ -114,6 +115,8 @@ typedef struct slot {
     size_t n_refused_h;
     size_t *map_want;
     size_t n_map_want;
+    size_t *pin_want;
+    size_t n_pin_want;
     bool gated;
     uint32_t gate_gen;
     bool starved;
@@ -303,6 +306,7 @@ static void release_io(slot_t *sl)
     sl->acks = 0;
     pend_drop(sl);
     sl->n_map_want = 0;
+    sl->n_pin_want = 0;
     sl->ready = false;
     sl->net_owed = false;
     sl->n_dsy = 0;
@@ -345,6 +349,7 @@ static void slot_free(slot_t *sl)
     free_src(sl->cfg.src, sl->cfg.n_src);
     free(sl->ix);
     free(sl->map_want);
+    free(sl->pin_want);
     free(sl);
 }
 
@@ -785,14 +790,14 @@ static void took(slot_t *sl, const firc_tev_t *ev)
     sl->n_refs = 0;
 }
 
-static void took_map(slot_t *sl, firc_tev_t *ev)
+static void took_count(size_t *want_q, size_t *n, firc_tev_t *ev)
 {
-    if (sl->n_map_want == 0) {
+    if (*n == 0) {
         return;
     }
-    size_t want = sl->map_want[0];
-    memmove(&sl->map_want[0], &sl->map_want[1], (sl->n_map_want - 1) * sizeof *sl->map_want);
-    sl->n_map_want--;
+    size_t want = want_q[0];
+    memmove(&want_q[0], &want_q[1], (*n - 1) * sizeof *want_q);
+    (*n)--;
     ev->expect = (int)want;
     ev->drift = ev->count < 0 || (size_t)ev->count != want;
 }
@@ -884,13 +889,13 @@ static void ack_cb(firc_loop_t *loop, void *ud)
     slot_t *sl = ud;
     sl->ack_timer = 0;
     firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "tunvless did not take the %s in %d s, restarting",
-                  sl->acks > 0 ? "node list" : "address map", ACK_S);
+                  sl->acks > 0 ? "node list" : sl->n_map_want > 0 ? "address map" : "pin table", ACK_S);
     restart_child(sl);
 }
 
 static void arm_ack(slot_t *sl)
 {
-    if (sl->ack_timer != 0 || (sl->acks == 0 && sl->n_map_want == 0) || !sl->ready || sl->terminating) {
+    if (sl->ack_timer != 0 || (sl->acks == 0 && sl->n_map_want == 0 && sl->n_pin_want == 0) || !sl->ready || sl->terminating) {
         return;
     }
     if (firc_loop_add_timer(sl->s->loop, (uint64_t)ACK_S * (uint64_t)sl->s->second_ms, 0, ack_cb, sl,
@@ -909,15 +914,15 @@ static size_t dsy_find(const slot_t *sl, const char *key, bool quic)
     return sl->n_dsy;
 }
 
-static bool dsy_none(uint8_t via, int id, uint32_t wins)
+static bool dsy_none(uint8_t via, const char *strategy, uint32_t wins)
 {
-    return via != FIRC_DSY_VIA_FALLBACK && id == 0 && wins > 0;
+    return via != FIRC_DSY_VIA_FALLBACK && strcmp(strategy, "none") == 0 && wins > 0;
 }
 
 static size_t dsy_oldest_none(const slot_t *sl)
 {
     for (size_t i = 0; i < sl->n_dsy; i++) {
-        if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins)) {
+        if (dsy_none(sl->dsy[i].via, sl->dsy[i].strategy, sl->dsy[i].wins)) {
             return i;
         }
     }
@@ -935,7 +940,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
         at = dsy_oldest_none(sl);
         if (at == sl->n_dsy) {
-            if (dsy_none(ev->dsy_via, ev->dsy_id, ev->wins)) {
+            if (dsy_none(ev->dsy_via, ev->dsy_strategy, ev->wins)) {
                 return;
             }
             at = 0;
@@ -947,7 +952,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     }
     firc_dsy_entry_t *e = &sl->dsy[sl->n_dsy++];
     memcpy(e->key, ev->key, sizeof e->key);
-    e->id = ev->dsy_id;
+    memcpy(e->strategy, ev->dsy_strategy, sizeof e->strategy);
     e->wins = ev->wins;
     e->losses = ev->losses;
     e->at = ev->at;
@@ -996,9 +1001,19 @@ static void on_out_line(const char *line, size_t len, void *ud)
         keep_ref(sl, &ev);
         return;
     case FIRC_TEV_MAP:
-        took_map(sl, &ev);
+        took_count(sl->map_want, &sl->n_map_want, &ev);
         drop_timer(sl->s, &sl->ack_timer);
         arm_ack(sl);
+        break;
+    case FIRC_TEV_PINS:
+        took_count(sl->pin_want, &sl->n_pin_want, &ev);
+        drop_timer(sl->s, &sl->ack_timer);
+        arm_ack(sl);
+        break;
+    case FIRC_TEV_PINLOST:
+        if (!sl->cfg.desync) {
+            return;
+        }
         break;
     case FIRC_TEV_SVC:
         if (sl->cfg.desync) {
@@ -1506,6 +1521,8 @@ static void spawn_past(slot_t *sl, bool open)
         argv[a++] = "--desync";
         argv[a++] = "--desync-mem";
         argv[a++] = mem;
+        argv[a++] = "--desync-strategies";
+        argv[a++] = firc_strat_dir();
         if (sl->dfb_mark != 0) {
             argv[a++] = "--desync-fallback-mark";
             argv[a++] = dfb_mark;
@@ -2068,6 +2085,13 @@ bool firc_tunsup_holds_dfb(const firc_tunsup_t *s, const char *id, uint32_t mark
     return false;
 }
 
+static void *(*g_realloc)(void *p, size_t n) = realloc;
+
+void firc_tunsup_set_realloc_for_test(void *(*fn)(void *p, size_t n))
+{
+    g_realloc = fn != NULL ? fn : realloc;
+}
+
 void firc_tunsup_set_second_ms_for_test(firc_tunsup_t *s, int ms)
 {
     s->second_ms = ms;
@@ -2350,12 +2374,15 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         text = verb_line;
         len = vn;
     }
-    if (kind == FIRC_TUN_CMD_MAP && n_expect > 0) {
-        size_t *grown = realloc(sl->map_want, (sl->n_map_want + n_expect) * sizeof *grown);
+    bool counted = (kind == FIRC_TUN_CMD_MAP || kind == FIRC_TUN_CMD_PINS) && n_expect > 0;
+    size_t **want_q = kind == FIRC_TUN_CMD_PINS ? &sl->pin_want : &sl->map_want;
+    size_t *n_want = kind == FIRC_TUN_CMD_PINS ? &sl->n_pin_want : &sl->n_map_want;
+    if (counted) {
+        size_t *grown = g_realloc(*want_q, (*n_want + n_expect) * sizeof *grown);
         if (grown == NULL) {
             return FIRC_ERR_NOMEM;
         }
-        sl->map_want = grown;
+        *want_q = grown;
     }
     uint64_t *ih = NULL;
     size_t in_n = 0;
@@ -2400,9 +2427,9 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         }
         return err;
     }
-    if (kind == FIRC_TUN_CMD_MAP && n_expect > 0) {
-        memcpy(&sl->map_want[sl->n_map_want], expect, n_expect * sizeof *expect);
-        sl->n_map_want += n_expect;
+    if (counted) {
+        memcpy(&(*want_q)[*n_want], expect, n_expect * sizeof *expect);
+        *n_want += n_expect;
         arm_ack(sl);
     }
     return FIRC_OK;
@@ -2423,7 +2450,7 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
     size_t n = 0;
     for (int none = 0; none < 2; none++) {
         for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
-            if (dsy_none(sl->dsy[i].via, sl->dsy[i].id, sl->dsy[i].wins) == (none == 1)) {
+            if (dsy_none(sl->dsy[i].via, sl->dsy[i].strategy, sl->dsy[i].wins) == (none == 1)) {
                 out[n] = sl->dsy[i];
                 if (out[n].at > 0 && now_s - out[n].at > 86400) {
                     out[n].closed = false;

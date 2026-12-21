@@ -17,6 +17,7 @@ struct dsy_cat {
 };
 
 void dsycat_begin(struct dsy_cat *c, struct dsy_mem *mem, enum dsy_proto proto, const char *sni, uint64_t now_s);
+void dsycat_pin(struct dsy_cat *c, enum dsy_proto proto, const char *sni, uint8_t slot);
 int dsycat_next(struct dsy_cat *c, struct dsy_profile *out);
 int dsycat_qnext(struct dsy_cat *c, struct dsy_qprofile *out);
 void dsycat_verdict(struct dsy_cat *c, int success, uint32_t latency_ms, const char *reason, uint64_t now_s);

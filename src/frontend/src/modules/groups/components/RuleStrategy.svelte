@@ -30,7 +30,7 @@
   let query = $state("");
 
   $effect(() => {
-    if (open) void loadStrategies();
+    if (open) void loadStrategies(true);
   });
 
   const tcp = $derived(rule.strategy?.tcp ?? AUTO);
@@ -84,7 +84,7 @@
           data-strategy-quic
         />
       </div>
-      {#if strategies.failed}
+      {#if strategies.failed && !strategies.loaded}
         <div class="load-error">
           <span class="bad">{t("Could not load strategies")}</span>
           <Button small onclick={() => void loadStrategies(true)}>{t("Try again")}</Button>

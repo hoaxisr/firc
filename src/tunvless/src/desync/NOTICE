@@ -1,6 +1,6 @@
 firc is released under the GNU General Public License version 3.
 
-The Golden profile rows come from igareck/anti-dpi-for-russia (GPL-3),
+The Golden and Silver profile rows come from igareck/anti-dpi-for-russia (GPL-3),
 revision fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf, linux/data/catalogue.json.
 
 The packet-stage algorithms and the default TLS template come from

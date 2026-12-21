@@ -1180,6 +1180,7 @@
   "No icons found": "Иконки не найдены",
   "Icons:": "Иконки:",
   "Golden #{n}": "Golden №{n}",
+  "Silver #{n}": "Silver №{n}",
   "QUIC #{n}": "QUIC №{n}",
   "did not open": "не открылся",
   "Other domains": "Другие домены",
@@ -1285,5 +1286,19 @@
   "TCP strategy": "Стратегия для TCP",
   "QUIC strategy": "Стратегия для QUIC",
   "Could not load strategies": "Не удалось загрузить стратегии",
-  "Try again": "Повторить"
+  "Try again": "Повторить",
+  "Desync strategies": "Стратегии десинка",
+  "Built-in strategies are fixed. Paste nfqws2 options to add your own; daemon options in the text are ignored.": "Встроенные стратегии менять нельзя. Вставьте параметры nfqws2, чтобы добавить свою; параметры демона в тексте игнорируются.",
+  "Golden": "Golden",
+  "Silver": "Silver",
+  "QUIC": "QUIC",
+  "Own": "Свои",
+  "No own strategies yet": "Своих стратегий пока нет",
+  "Strategy name": "Имя стратегии",
+  "Strategy text": "Текст стратегии",
+  "strategy {name} is pinned by groups {groups}": "Стратегия {name} закреплена за группами {groups}",
+  "a strategy already exists: {name}": "Стратегия уже есть: {name}",
+  "Delete strategy {name}?": "Удалить стратегию {name}?",
+  "The file is removed from the router and running desync tunnels restart.": "Файл будет удалён с роутера, а работающие туннели с десинком перезапустятся.",
+  "Adding a strategy restarts running desync tunnels.": "Добавление стратегии перезапускает работающие туннели с десинком."
 }

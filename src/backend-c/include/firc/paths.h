@@ -121,6 +121,9 @@
 #ifndef FIRC_CONFIG_PATH
 #define FIRC_CONFIG_PATH FIRC_APP_CONF_DIR "/firc.conf"
 #endif
+#ifndef FIRC_STRATEGIES_DIR
+#define FIRC_STRATEGIES_DIR FIRC_APP_CONF_DIR "/strategies"
+#endif
 #ifndef FIRC_TUNNELS_PATH
 #define FIRC_TUNNELS_PATH FIRC_APP_CONF_DIR "/tunnels.yaml"
 #endif

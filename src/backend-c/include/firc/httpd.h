@@ -51,6 +51,8 @@ firc_err_t firc_httpd_listen_unix(firc_httpd_t *h, const char *path);
 firc_err_t firc_httpd_route(firc_httpd_t *h, const char *method, const char *pattern,
                         firc_http_handler_fn fn, void *ud);
 
+bool firc_httpd_routes_ok(const firc_httpd_t *h);
+
 void firc_httpd_set_middleware(firc_httpd_t *h, firc_http_middleware_fn fn, void *ud);
 
 /* called when no route matches; unset means a plain 404 JSON error */

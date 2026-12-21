@@ -18,12 +18,15 @@ const IFACES = [
   { id: "tunvless1", name: "tunvless1", role: "tunnel" },
 ];
 
+let strategyFailures = 0;
+
 const STRATEGIES = [
   { id: "none", kind: "none", name: "", text: "" },
   ...[1, 2, 3, 10].map((n) => ({ id: `golden:${n}`, kind: "golden", name: "", text: "fake" })),
   ...[1, 2].map((n) => ({ id: `silver:${n}`, kind: "silver", name: "", text: "fake" })),
   ...[1, 2, 24].map((n) => ({ id: `quic:${n}`, kind: "quic", name: "", text: "" })),
   { id: "user:mine", kind: "user", name: "mine", text: "--lua-desync=multisplit:pos=1" },
+  { id: "", kind: "user", name: "Bad Name", text: "", error: "not a strategy name" },
 ];
 
 const group = (
@@ -55,8 +58,14 @@ const rule = (id: string, text: string, type = "domain", extra = {}) => ({
 
 type Refusal = { error: string; field: string; group: string } | null;
 
-async function setup(page: Page, groups: Record<string, unknown>[], refusal: Refusal = null) {
-  const daemon = { groups, puts: [] as any[], refusal };
+async function setup(
+  page: Page,
+  groups: Record<string, unknown>[],
+  refusal: Refusal = null,
+  tunnelFailures = 0,
+) {
+  strategyFailures = 0;
+  const daemon = { groups, puts: [] as any[], refusal, tunnelFailures };
   await signedIn(page);
   await page.route("**/interfaces", (route) => route.fulfill({ json: { interfaces: IFACES } }));
   await page.route("**/system/resolvers", (route) => route.fulfill({ json: { resolvers: [] } }));
@@ -65,17 +74,21 @@ async function setup(page: Page, groups: Record<string, unknown>[], refusal: Ref
   await page.route("**/system/netfilter", (route) => route.fulfill({ json: { ok: true } }));
   await page.route("**/system/config/save", (route) => route.fulfill({ json: {} }));
   await page.route(/\/tunnels(\?.*)?$/, (route) =>
-    route.fulfill({
-      json: {
-        tunnels: [
-          { id: "dsy", device: "tunvless1", desync: true, enable: true },
-          { id: "vl", device: "tunvless0", desync: false, enable: true },
-        ],
-      },
-    }),
+    daemon.tunnelFailures-- > 0
+      ? route.fulfill({ status: 500, json: { error: "down" } })
+      : route.fulfill({
+          json: {
+            tunnels: [
+              { id: "dsy", device: "tunvless1", desync: true, enable: true },
+              { id: "vl", device: "tunvless0", desync: false, enable: true },
+            ],
+          },
+        }),
   );
   await page.route(/\/strategies(\?.*)?$/, (route) =>
-    route.fulfill({ json: { strategies: STRATEGIES } }),
+    strategyFailures-- > 0
+      ? route.fulfill({ status: 500, json: { error: "down" } })
+      : route.fulfill({ json: { strategies: STRATEGIES } }),
   );
   await page.route(/\/groups\/[^/]+\/lists\/[^/]+\/rules(\?.*)?$/, (route) =>
     route.fulfill({
@@ -146,6 +159,45 @@ test.describe("A rule's desync strategy", () => {
     expect(daemon.puts[1].groups[0].rules[0].strategy).toEqual({ tcp: "none" });
   });
 
+  test("the picker lists a strategy added while the page was open once it is reopened", async ({
+    page,
+  }) => {
+    await setup(page, [DESYNC()]);
+    const row = ruleOf(page, 0, 0);
+    await row.locator("[data-rule-strategy]").click();
+    await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
+    await expect(page.locator('[data-select-item][data-value="user:late"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    STRATEGIES.push({ id: "user:late", kind: "user", name: "late", text: "--lua-desync=x" });
+    try {
+      await row.locator("[data-rule-strategy]").click();
+      await row.locator("[data-rule-strategy]").click();
+      await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
+      await expect(page.locator('[data-select-item][data-value="user:late"]')).toHaveCount(1);
+    } finally {
+      STRATEGIES.pop();
+    }
+  });
+
+  test("a failed refresh with rows loaded shows no load error and keeps the options", async ({
+    page,
+  }) => {
+    await setup(page, [DESYNC()]);
+    const row = ruleOf(page, 0, 0);
+    const loaded = page.waitForResponse((r) => /\/strategies(\?.*)?$/.test(r.url()));
+    await row.locator("[data-rule-strategy]").click();
+    expect((await loaded).status()).toBe(200);
+    await expect(row.locator("[data-strategy-tcp] [data-select-trigger]")).toBeEnabled();
+    await row.locator("[data-rule-strategy]").click();
+    strategyFailures = 1;
+    const refused = page.waitForResponse((r) => /\/strategies(\?.*)?$/.test(r.url()));
+    await row.locator("[data-rule-strategy]").click();
+    expect((await refused).status()).toBe(500);
+    await expect(row.locator("[data-rule-strategy-panel]")).toBeVisible();
+    await expect(row.getByText("Could not load strategies")).toHaveCount(0);
+    await expect(row.locator("[data-strategy-tcp] [data-select-trigger]")).toBeEnabled();
+  });
+
   test("the lists are in numeric order, QUIC holds only none and its rows, search narrows", async ({
     page,
   }) => {
@@ -167,7 +219,12 @@ test.describe("A rule's desync strategy", () => {
       "silver:1",
       "silver:2",
       "user:mine",
+      "file:Bad Name",
     ]);
+    await expect(page.locator('[data-select-item][data-value="file:Bad Name"]')).toHaveAttribute(
+      "data-disabled",
+      "",
+    );
     await expect(page.locator('[data-select-item][data-value="golden:10"]')).toContainText(
       "Golden #10",
     );
@@ -177,7 +234,7 @@ test.describe("A rule's desync strategy", () => {
     await page.keyboard.press("Escape");
     await row.locator("[data-strategy-search]").fill("silver");
     await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
-    expect(await shown()).toEqual(["silver:1", "silver:2"]);
+    expect(await shown()).toEqual(["auto", "none", "silver:1", "silver:2"]);
   });
 
   test("no picker on a subnet rule, a list rule, or a group with no desync tunnel", async ({
@@ -227,19 +284,81 @@ test.describe("A rule's desync strategy", () => {
     );
   });
 
+  test("a name pinned differently elsewhere and a pin the tunnel lacks show on their rules", async ({
+    page,
+  }) => {
+    await setup(page, [
+      group("0a000001", "Desync", "tunvless1", [
+        rule("0b000001", "a.example", "domain", {
+          strategyError:
+            "name a.example is pinned differently by groups Desync and Other on tunvless1",
+        }),
+        rule("0b000002", "b.example", "domain", {
+          strategy: { tcp: "user:mine" },
+          strategyError: "strategy user:mine is not loaded in tunvless1",
+        }),
+      ]),
+    ]);
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy]")).toHaveText("Strategy: auto");
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy-error]")).toHaveText(
+      "name a.example is pinned differently by groups Desync and Other on tunvless1",
+    );
+    await expect(ruleOf(page, 0, 1).locator("[data-rule-strategy-error]")).toHaveText(
+      "strategy user:mine is not loaded in tunvless1",
+    );
+  });
+
+  test("a pin stays reachable off a desync tunnel but never in a block group", async ({ page }) => {
+    await setup(page, [
+      group("0a000001", "Moved", "nwg0", [
+        rule("0b000001", "a.example", "domain", {
+          strategy: { tcp: "none" },
+          strategyError: "no desync tunnel in the group's interfaces",
+        }),
+      ]),
+      group(
+        "0a000002",
+        "Ads",
+        "block",
+        [rule("0b000002", "b.example", "domain", { strategy: { tcp: "none" } })],
+        { block: "null" },
+      ),
+    ]);
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy]")).toHaveText("TCP: none");
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy-error]")).toHaveText(
+      "no desync tunnel in the group's interfaces",
+    );
+    await expect(ruleOf(page, 1, 0)).toBeVisible();
+    await expect(ruleOf(page, 1, 0).locator("[data-rule-strategy]")).toHaveCount(0);
+  });
+
+  test("a failed tunnels fetch is asked again by the next rule row", async ({ page }) => {
+    const { daemon, groupsPage } = await setup(page, [DESYNC()], null, 1);
+    await expect.poll(() => daemon.tunnelFailures).toBe(0);
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy]")).toHaveCount(0);
+    await groupsPage.addRuleToGroup(0);
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy]")).toBeVisible();
+  });
+
   test("the daemon's refusal of a pin shows under that rule", async ({ page }) => {
-    const { groupsPage } = await setup(page, [DESYNC()], {
-      error: "strategy user:mine does not exist",
-      field: "rules[0].strategy",
-      group: "0a000001",
-    });
-    const row = ruleOf(page, 0, 0);
+    const { groupsPage } = await setup(
+      page,
+      [group("0a000002", "First", "tunvless1", [rule("0b000009", "c.example")]), DESYNC()],
+      {
+        error: "strategy user:mine does not exist",
+        field: "rules[0].strategy",
+        group: "0a000001",
+      },
+    );
+    await expect(ruleOf(page, 0, 0)).toBeVisible();
+    const row = ruleOf(page, 1, 0);
     await row.locator("[data-rule-strategy]").click();
     await pick(page, row, "tcp", "user:mine");
     await groupsPage.save();
     await expect(row.locator("[data-rule-strategy-refusal]")).toHaveText(
       "strategy user:mine does not exist",
     );
-    await expect(ruleOf(page, 0, 1).locator("[data-rule-strategy-refusal]")).toHaveCount(0);
+    await expect(ruleOf(page, 1, 1).locator("[data-rule-strategy-refusal]")).toHaveCount(0);
+    await expect(ruleOf(page, 0, 0).locator("[data-rule-strategy-refusal]")).toHaveCount(0);
   });
 });

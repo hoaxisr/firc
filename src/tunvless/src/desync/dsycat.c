@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "dsycat.h"
+#include "dsystrat.h"
 
 void dsycat_begin(struct dsy_cat *c, struct dsy_mem *mem, enum dsy_proto proto, const char *sni, uint64_t now_s) {
     memset(c, 0, sizeof *c);
@@ -12,25 +13,23 @@ void dsycat_begin(struct dsy_cat *c, struct dsy_mem *mem, enum dsy_proto proto, 
     for (char *p = c->sni; *p; p++) *p = (char)tolower((unsigned char)*p);
     c->n = dsymem_rank(mem, proto, c->sni, c->order, DSY_MEM_MAX, now_s);
     if (c->n < 0) c->n = 0;
-    if (proto == DSY_QUIC) {
-        int k = 0;
-        for (int i = 0; i < c->n; i++)
-            if (c->order[i] <= DSY_QCAT_MAX) c->order[k++] = c->order[i];
-        c->n = k;
-    }
     c->cur = 0;
     c->probe = dsymem_acquire(mem, proto, c->sni);
     c->attempts = c->probe ? DSYCAT_MAX_ATTEMPTS : 1;
 }
 
+void dsycat_pin(struct dsy_cat *c, enum dsy_proto proto, const char *sni, uint8_t slot) {
+    memset(c, 0, sizeof *c);
+    c->proto = proto;
+    snprintf(c->sni, sizeof c->sni, "%s", sni ? sni : "");
+    c->order[0] = slot;
+    c->n = 1;
+    c->attempts = 1;
+}
+
 int dsycat_next(struct dsy_cat *c, struct dsy_profile *out) {
     if (c->tried >= c->attempts || c->cur >= c->n) return 0;
-    int id = c->order[c->cur];
-    if (id == 0) {
-        memset(out, 0, sizeof *out);
-        return 1;
-    }
-    return dsy_golden(id, out) == 0 ? 1 : 0;
+    return dsystrat_tcp(c->order[c->cur], out) == 0 ? 1 : 0;
 }
 
 int dsycat_qnext(struct dsy_cat *c, struct dsy_qprofile *out) {

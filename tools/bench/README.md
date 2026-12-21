@@ -48,6 +48,10 @@ firc needs a figure from a script here.
   time, a foreign edit, time per packet. Run it on the router, as root; it
   leaves nothing behind.
 - `run_hello_positions.sh` — where a ClientHello lands in a packet.
+- `run_pin_bench.sh` (`pinbench.c`) — the pinned-name table at 20000 issued
+  names: a full rebuild, one name patched, and the names a sweep
+  reclaims or a group drop removes patched out, 1 and 8 pinned rules;
+  `ARCH=mipsel` cross-builds and runs it under qemu.
 - `run_nflog_family.sh` (`nflog_family.c`) — one NFLOG group, both
   families; runs in a user and network namespace.
 - `fakeip/quarantine_bench.c` — the pool's quarantine scan; build

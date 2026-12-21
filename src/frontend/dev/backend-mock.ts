@@ -231,7 +231,40 @@ if (!DATA.groups.some((g: any) => g.id === "d5d5d5d5")) {
         strategy: { tcp: "user:gone" },
       },
       { enable: true, id: "d5d5d503", rule: "rutracker.org", type: "namespace" },
+      {
+        enable: true,
+        id: "d5d5d505",
+        rule: "instagram.com",
+        type: "namespace",
+        strategy: { tcp: "user:fresh" },
+      },
       { enable: true, id: "d5d5d504", rule: "149.154.160.0/20", type: "subnet" },
+    ],
+  });
+}
+
+if (!DATA.groups.some((g: any) => g.id === "d6d6d6d6")) {
+  DATA.groups.push({
+    id: "d6d6d6d6",
+    name: "DPI 2",
+    interface: "tunvless2",
+    enable: true,
+    devices: { allow: ["mac:aa:00:00:00:00:03"], deny: [] },
+    rules: [
+      {
+        enable: true,
+        id: "d6d6d601",
+        rule: "rutracker.org",
+        type: "namespace",
+        strategy: { tcp: "golden:5" },
+      },
+      {
+        enable: true,
+        id: "d6d6d602",
+        rule: "discordapp.com",
+        type: "namespace",
+        strategy: { tcp: "user:discord-split" },
+      },
     ],
   });
 }
@@ -385,9 +418,18 @@ function liveOf(group: any, active: string): { live: boolean; liveReason?: strin
   return { live: true };
 }
 
-const STRATEGY_FILES: { name: string; text: string; note?: string; error?: string }[] = [
+const STRATEGY_FILES: {
+  name: string;
+  text: string;
+  note?: string;
+  error?: string;
+  nameless?: boolean;
+  unloaded?: boolean;
+}[] = [
   { name: "discord-split", text: "--lua-desync=multisplit:pos=1,midsld" },
-  { name: "broken", text: "--lua-desync=fake:tcp_ts=-1000", error: "fake needs a blob=" },
+  { name: "broken", text: "--lua-desync=fake:tcp_ts=-1000", error: "stage 1: fake without blob=" },
+  { name: "fresh", text: "--lua-desync=multidisorder:pos=2", unloaded: true },
+  { name: "Bad Name", text: "", nameless: true, error: "not a strategy name" },
 ];
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
@@ -409,7 +451,7 @@ function strategyRows() {
     })),
     ...range(24).map((n) => ({ id: `quic:${n}`, kind: "quic", name: "", text: "" })),
     ...STRATEGY_FILES.map((f) => ({
-      id: `user:${f.name}`,
+      id: f.nameless ? "" : `user:${f.name}`,
       kind: "user",
       name: f.name,
       text: f.text,
@@ -497,13 +539,37 @@ function strategyRefusal(group: any, existing: any) {
   return null;
 }
 
+function pinClash(group: any, rule: any): string | undefined {
+  const desync = TUNNELS.filter((tn) => tn.desync).map((tn) => tn.device);
+  const mine = pinOf(rule).join();
+  for (const device of listOf(group).filter((name: string) => desync.includes(name))) {
+    for (const other of DATA.groups) {
+      if (other.id === group.id || !listOf(other).includes(device)) continue;
+      const twin = (other.rules ?? []).find(
+        (r: any) => r.enable !== false && r.rule === rule.rule && pinOf(r).join() !== mine,
+      );
+      if (!twin) continue;
+      const at = (id: string) => DATA.groups.findIndex((g: any) => g.id === id);
+      const [a, b] = at(other.id) < at(group.id) ? [other, group] : [group, other];
+      return `name ${rule.rule} is pinned differently by groups ${a.name} and ${b.name} on ${device}`;
+    }
+  }
+  return undefined;
+}
+
 function strategyErrorOf(group: any, rule: any): string | undefined {
-  if (rule?.strategy === undefined) return undefined;
+  if (rule?.strategy === undefined) return pinClash(group, rule);
   if (!onDesync(group)) return "no desync tunnel in the group's interfaces";
   const [tcp, quic] = pinOf(rule);
   if (tcp && !strategyExists(tcp, false)) return `strategy ${tcp} does not exist`;
   if (quic && !strategyExists(quic, true)) return `strategy ${quic} does not exist`;
-  return undefined;
+  const clash = pinClash(group, rule);
+  if (clash) return clash;
+  const unloaded = STRATEGY_FILES.find((f) => f.unloaded && tcp === `user:${f.name}`);
+  const device = listOf(group).find((name: string) =>
+    TUNNELS.some((tn) => tn.desync && tn.device === name),
+  );
+  return unloaded ? `strategy ${tcp} is not loaded in ${device}` : undefined;
 }
 
 function rulesRes(group: any, rules: any[] | undefined) {
@@ -1779,10 +1845,18 @@ const desyncRows = (tn: any): any[] => {
   if (!DESYNC_MEMORY.has(tn.id)) {
     const at = Math.floor(Date.now() / 1000);
     DESYNC_MEMORY.set(tn.id, [
-      { key: "youtube.com", id: 3, wins: 6, losses: 2, at: at - 20, proto: "quic", closed: false },
+      {
+        key: "youtube.com",
+        strategy: "quic:3",
+        wins: 6,
+        losses: 2,
+        at: at - 20,
+        proto: "quic",
+        closed: false,
+      },
       {
         key: "instagram.com",
-        id: 45,
+        strategy: "golden:45",
         wins: 2,
         losses: 3,
         at: at - 30,
@@ -1791,7 +1865,7 @@ const desyncRows = (tn: any): any[] => {
       },
       {
         key: "rutracker.org",
-        id: 0,
+        strategy: "none",
         wins: 0,
         losses: 25,
         at: at - 120,
@@ -1800,27 +1874,43 @@ const desyncRows = (tn: any): any[] => {
       },
       {
         key: "rutracker.org",
-        id: 30,
+        strategy: "silver:3",
         wins: 0,
         losses: 4,
         at: at - 300,
         proto: "tcp",
         closed: false,
       },
-      { key: "discord.com", id: 22, wins: 5, losses: 0, at: at - 600, proto: "tcp", closed: false },
+      {
+        key: "discord.com",
+        strategy: "user:discord-split",
+        wins: 5,
+        losses: 0,
+        at: at - 600,
+        proto: "tcp",
+        closed: false,
+      },
       {
         key: "youtube.com",
-        id: 7,
+        strategy: "golden:7",
         wins: 14,
         losses: 1,
         at: at - 3600,
         proto: "tcp",
         closed: false,
       },
-      { key: "example.org", id: 0, wins: 3, losses: 0, at: at - 7200, proto: "tcp", closed: false },
+      {
+        key: "example.org",
+        strategy: "none",
+        wins: 3,
+        losses: 0,
+        at: at - 7200,
+        proto: "tcp",
+        closed: false,
+      },
       {
         key: "blocked.example",
-        id: 0,
+        strategy: "none",
         wins: 0,
         losses: 3,
         at: at - 40,
@@ -1969,6 +2059,100 @@ const tunnelState = (tn: any) => {
 app.get(`${API_BASE}/tunnels`, (c) => c.json({ tunnels: TUNNELS }));
 
 app.get(`${API_BASE}/strategies`, (c) => c.json({ strategies: strategyRows() }));
+
+const STRATEGY_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const STRATEGY_KINDS = ["fake", "multisplit", "multidisorder", "hostfakesplit"];
+const STRATEGY_USER_MAX = 32;
+const STRATEGY_TEXT_MAX = 16384;
+const STRATEGY_UNDERSTOOD = [
+  "--lua-desync=",
+  "--lua-init=",
+  "--new",
+  "--filter-tcp=",
+  "--filter-udp=",
+  "--filter-l7=",
+  "--payload=",
+  "--out-range=",
+];
+
+function strategyStages(text: string): string {
+  return text
+    .split(/\s+/)
+    .filter((tk) => tk.startsWith("--lua-desync="))
+    .map((tk) => tk.slice("--lua-desync=".length))
+    .join("\n");
+}
+
+function strategyParse(text: string): { why?: string; note?: string } {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const stages = tokens.filter((tk) => tk.startsWith("--lua-desync="));
+  if (stages.length === 0) return { why: "no --lua-desync=" };
+  if (stages.length > 2) return { why: `${stages.length} stages, at most 2` };
+  for (const [i, stage] of stages.entries()) {
+    const body = stage.slice("--lua-desync=".length);
+    const kind = body.split(":")[0];
+    if (!STRATEGY_KINDS.includes(kind)) {
+      return { why: `stage ${i + 1}: ${kind.slice(0, 60)} is not supported` };
+    }
+    if (kind === "fake" && !/(^|:)blob=/.test(body)) {
+      return { why: `stage ${i + 1}: fake without blob=` };
+    }
+  }
+  const notes = tokens
+    .filter((tk) => !STRATEGY_UNDERSTOOD.some((p) => tk.startsWith(p)))
+    .map((tk) =>
+      tk.startsWith("--hostlist") || tk.startsWith("--ipset")
+        ? `${tk.split("=")[0].slice(0, 48)}: applies to every name`
+        : `${tk.slice(0, 48)} ignored`,
+    );
+  return notes.length ? { note: notes.join("; ") } : {};
+}
+
+app.post(`${API_BASE}/strategies`, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.name !== "string" || typeof body?.text !== "string") {
+    return c.json({ error: "name and text must be strings" }, 400);
+  }
+  const { name, text } = body;
+  if (!STRATEGY_NAME.test(name)) {
+    return c.json({ error: "name must match ^[a-z0-9][a-z0-9_-]{0,31}$" }, 400);
+  }
+  if (text.length > STRATEGY_TEXT_MAX) {
+    return c.json({ error: `text over the limit of ${STRATEGY_TEXT_MAX} bytes` }, 400);
+  }
+  const parsed = strategyParse(text);
+  if (parsed.why) return c.json({ error: parsed.why }, 400);
+  if (STRATEGY_FILES.some((f) => f.name === name)) {
+    return c.json({ error: `a strategy already exists: ${name}` }, 409);
+  }
+  const stages = strategyStages(text);
+  const builtin = strategyRows().find(
+    (r) => (r.kind === "golden" || r.kind === "silver") && r.text === stages,
+  );
+  if (builtin) return c.json({ error: `same strategy as ${builtin.id}` }, 409);
+  const same = STRATEGY_FILES.find((f) => !f.error && strategyStages(f.text) === stages);
+  if (same) return c.json({ error: `same strategy as user:${same.name}` }, 409);
+  if (STRATEGY_FILES.filter((f) => !f.error).length >= STRATEGY_USER_MAX) {
+    return c.json({ error: `over the limit of ${STRATEGY_USER_MAX}` }, 409);
+  }
+  STRATEGY_FILES.push({ name, text, ...(parsed.note ? { note: parsed.note } : {}) });
+  return c.json({ id: `user:${name}` }, 201);
+});
+
+app.delete(`${API_BASE}/strategies/:name`, (c) => {
+  const name = c.req.param("name");
+  const pinning = DATA.groups.filter((g: any) =>
+    (g.rules ?? []).some((r: any) => r?.strategy?.tcp === `user:${name}`),
+  );
+  if (pinning.length > 0) {
+    const names = pinning.map((g: any) => g.name).join(", ");
+    return c.json({ error: `strategy ${name} is pinned by groups ${names}` }, 409);
+  }
+  const at = STRATEGY_FILES.findIndex((f) => f.name === name);
+  if (at < 0) return c.json({ error: `no strategy named ${name}` }, 404);
+  STRATEGY_FILES.splice(at, 1);
+  return c.body(null, 204);
+});
 
 app.put(`${API_BASE}/tunnels`, async (c) => {
   const body = await c.req.json();

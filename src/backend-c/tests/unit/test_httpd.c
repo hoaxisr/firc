@@ -1160,6 +1160,30 @@ TEST the_stream_buffer_keeps_room_for_its_own_terminator(void) {
     PASS();
 }
 
+static void route_noop(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    (void)req;
+    (void)res;
+    (void)ud;
+}
+
+TEST a_route_past_the_table_fails_and_marks_the_server(void) {
+    firc_loop_t *loop = NULL;
+    firc_httpd_t *h = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    ASSERT_EQ(FIRC_OK, firc_httpd_create(loop, &h));
+    ASSERT(firc_httpd_routes_ok(h));
+    size_t fit = 0;
+    while (fit < 4096 && firc_httpd_route(h, "GET", "/r", route_noop, NULL) == FIRC_OK) { fit++; }
+    bool ok = firc_httpd_routes_ok(h);
+    firc_err_t again = firc_httpd_route(h, "GET", "/r", route_noop, NULL);
+    firc_httpd_destroy(h);
+    firc_loop_destroy(loop);
+    ASSERT_EQ(128, fit);
+    ASSERT_FALSE(ok);
+    ASSERT_EQ(FIRC_ERR_LIMIT, again);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1196,5 +1220,6 @@ int main(int argc, char **argv) {
     RUN_TEST(after_sent_runs_when_the_client_leaves_first);
     RUN_TEST(after_sent_does_not_run_when_the_server_goes_away);
     RUN_TEST(an_answer_with_after_sent_closes_its_connection);
+    RUN_TEST(a_route_past_the_table_fails_and_marks_the_server);
     GREATEST_MAIN_END();
 }

@@ -166,6 +166,20 @@ static void on_fallback(int up) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static int g_names_all[8], g_names_n, g_names_acks[8], g_names_ack_n;
+
+static int on_names_cmd(FILE *in, char **line, size_t *cap, int all) {
+    ssize_t len;
+    while ((len = getline(line, cap, in)) > 0 && (*line)[0] != '\n') {}
+    if (g_names_n < 8) g_names_all[g_names_n] = all;
+    static const int ret[3] = { 3, 2, -1 };
+    return ret[g_names_n++ % 3];
+}
+
+static void on_names_ack(int count) {
+    if (g_names_ack_n < 8) g_names_acks[g_names_ack_n++] = count;
+}
+
 static int count_in(const char *hay, const char *needle) {
     int n = 0;
     for (const char *q = hay; (q = strstr(q, needle)) != NULL; q++) n++;
@@ -290,6 +304,42 @@ static int pub_is(int k, int n, const int *c) {
     return ok;
 }
 
+static void read_text(const char *text, char *err, size_t errcap) {
+    char path[] = "/tmp/ctlnodespins-XXXXXX";
+    int efd = mkstemp(path);
+    unlink(path);
+    int saved = dup(2);
+    dup2(efd, 2);
+    FILE *f = fmemopen((void *)text, strlen(text), "r");
+    ctln_read(f);
+    fclose(f);
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    ssize_t k = pread(efd, err, errcap - 1, 0);
+    err[k > 0 ? k : 0] = 0;
+    close(efd);
+}
+
+static void pins_verbs_reach_the_hook(void) {
+    static const char text[] = "pinall\na.test tcp=golden:1\n\nclear\npins\nb.test -\n\nclear\n";
+    char err[1024];
+    int clears = g_clear_n;
+    read_text(text, err, sizeof err);
+    check("pins_verbs_reach_the_hook: two calls", 2, g_names_n);
+    check("pins_verbs_reach_the_hook: pinall passes all", 1, g_names_all[0]);
+    check("pins_verbs_reach_the_hook: pins passes not all", 0, g_names_all[1]);
+    check("pins_verbs_reach_the_hook: two acks", 2, g_names_ack_n);
+    check("pins_verbs_reach_the_hook: first ack is the count", 3, g_names_acks[0]);
+    check("pins_verbs_reach_the_hook: second ack is the count", 2, g_names_acks[1]);
+    check("pins_verbs_reach_the_hook: nothing unknown", 0, count_in(err, "unknown command"));
+    check("pins_verbs_reach_the_hook: the verbs between still read", 2, g_clear_n - clears);
+    static const char cut[] = "pins\nb.test -\n";
+    read_text(cut, err, sizeof err);
+    check("pins_verbs_reach_the_hook: the cut command reached the hook", 3, g_names_n);
+    check("pins_verbs_reach_the_hook: no ack after a cut command", 2, g_names_ack_n);
+}
+
 int main(void) {
     g_resolve = fake_resolve;
     nodes_init(sizeof(struct vless_node));
@@ -298,7 +348,7 @@ int main(void) {
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
     ctlmap_init(htonl(0xc6120000u), 15);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -713,6 +763,7 @@ int main(void) {
     pthread_join(rt, NULL);
     /* catches: a wake cut by EOF applied as if complete */
     check("t_wake_cut_by_eof", wakes, g_wake_calls);
+    pins_verbs_reach_the_hook();
     {
         int q[2];
         if (pipe(q) != 0) return 2;

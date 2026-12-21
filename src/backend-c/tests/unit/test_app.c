@@ -6266,6 +6266,748 @@ static bool kernel_text_has(locked_app_t *l, firc_fake_ipt_t *fake, const char *
     return has;
 }
 
+typedef struct {
+    int calls;
+    int dev;
+    char text[512];
+    firc_app_t *app;
+    size_t table_n;
+} pin_rec_t;
+
+static void rec_pins(uint8_t dev, const firc_ktcp_cmds_t *c, void *ud) {
+    pin_rec_t *r = ud;
+    r->calls++;
+    r->dev = dev;
+    r->table_n = firc_app_pin_table(r->app, dev)->n;
+    snprintf(r->text, sizeof r->text, "%s", c->text != NULL ? c->text : "");
+}
+
+static bool pins_rig_up(locked_app_t *l, pin_rec_t *rec) {
+    if (!v6_rig_up(l)) { return false; }
+    memset(rec, 0, sizeof(*rec));
+    rec->app = l->app;
+    firc_app_ktcp_sink_t sink = {.ud = rec, .pins = rec_pins};
+    firc_app_set_ktcp_sink(l->app, &sink);
+    static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
+    bool flags[FIRC_KTCP_DEVICES] = {false};
+    snprintf(names[1], sizeof names[1], "tunvless1");
+    snprintf(names[2], sizeof names[2], "tunvless2");
+    flags[1] = true;
+    firc_app_set_tunnels(l->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    return true;
+}
+
+static firc_group_t *pin_group(uint8_t tag, const char *name, const char *rule, const char *tcp, const char *quic) {
+    firc_group_t *g = make_group(name, true);
+    g->id = tag_id(tag);
+    static const char *const entries[] = {"tunvless1", "tunvless2"};
+    firc_group_set_ifaces(g, entries, 2);
+    firc_rule_t *r = edit_rule(FIRC_RULE_NAMESPACE, rule);
+    if (tcp != NULL) { r->strategy_tcp = strdup(tcp); }
+    if (quic != NULL) { r->strategy_quic = strdup(quic); }
+    firc_group_add_rule(g, r);
+    return g;
+}
+
+static bool issue_told(locked_app_t *l, const char *name, uint8_t tag) {
+    firc_ip_t fake = {{0}, 0};
+    if (!issue_unwritten(l, name, tag, &fake)) { return false; }
+    firc_app_pin_issued(l->app, tag_id(tag), name);
+    return true;
+}
+
+TEST no_pin_on_a_desync_group_walks_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "cut7.test", NULL, NULL)));
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_walked_for_test(l.app), "%zu");
+    firc_group_t *off = pin_group(8, "eight", "cut8.test", "golden:3", NULL);
+    static const char *const vless[] = {"tunvless2"};
+    firc_group_set_ifaces(off, vless, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, off));
+    ASSERT(issue_told(&l, "cut8.test", 8));
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_walked_for_test(l.app), "%zu");
+    ASSERT_EQ(0, rec.calls);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_pool_change_walks_only_after_names_left_the_pool(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "test", "golden:3", NULL)));
+    firc_ip_t fake = {{0}, 0};
+    ASSERT(issue_unwritten(&l, "cut6.test", 7, &fake));
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_STR_EQ("pins\ncut6.test tcp=golden:3\n\n", rec.text);
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    ASSERT(walked > 0);
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=golden:3\n\n", rec.text);
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    firc_app_nf_enter(l.app);
+    firc_fakeip_reclaim(l.pool, (int64_t)time(NULL) + 400 * INT64_C(86400));
+    firc_app_nf_leave(l.app);
+    ASSERT_EQ(3, rec.calls);
+    ASSERT_STR_EQ("pins\ncut6.test -\ncut7.test -\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_table(l.app, 1)->n, "%zu");
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ(3, rec.calls);
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+static const char *or_null(const char *s) { return s != NULL ? s : "(null)"; }
+
+TEST a_dropped_group_settles_a_conflict_without_a_walk(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT(issue_told(&l, "y.test", 9));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    static const char clash[] = "name x.test is pinned differently by groups a and b on tunvless1";
+    char buf[512];
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    ASSERT_STR_EQ(clash, or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    ASSERT_STR_EQ(clash, or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    int calls = rec.calls;
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(tag_id(9), gid);
+    firc_app_nf_enter(l.app);
+    firc_fakeip_drop_group(l.pool, gid, (int64_t)time(NULL));
+    firc_app_nf_leave(l.app);
+    ASSERT_EQ(calls + 1, rec.calls);
+    ASSERT_STR_EQ("pins\nx.test tcp=golden:3\n\n", rec.text);
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    ASSERT_STR_EQ("golden:3", firc_pin_table_find(firc_app_pin_table(l.app, 1), "x.test")->tcp);
+    ASSERT_EQ(NULL, firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf));
+    locked_app_down(&l);
+    PASS();
+}
+
+static size_t a_answers_for(firc_dns_pipeline_t *pl, const char *const *labels, size_t n_labels) {
+    uint8_t b[160] = {0x42, 0x43, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0};
+    size_t p = 12;
+    for (size_t i = 0; i < n_labels; i++) {
+        size_t l = strlen(labels[i]);
+        b[p++] = (uint8_t)l;
+        memcpy(b + p, labels[i], l);
+        p += l;
+    }
+    const uint8_t tail[] = {0, 0, 1, 0, 1, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34};
+    memcpy(b + p, tail, sizeof(tail));
+    p += sizeof(tail);
+    firc_dns_msg_t *m = NULL;
+    if (firc_dns_msg_parse(b, p, &m) != FIRC_OK) { return 99; }
+    (void)firc_dns_pipeline_handle_message(pl, m, 1000, NULL, NULL);
+    size_t n = m->n_answers;
+    firc_dns_msg_free(m);
+    return n;
+}
+
+TEST an_answer_through_the_pipeline_sends_its_pinned_name(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "test", "user:seven", NULL)));
+    static const char *const name[] = {"cut7", "test"};
+    ASSERT_EQ_FMT((size_t)1, a_answers_for(l.pipeline, name, 2), "%zu");
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_EQ(1, rec.dev);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=user:seven\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)1, firc_app_pin_table(l.app, 1)->n, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_pinned_name_is_sent_and_withdrawn_when_its_group_moves(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "cut7.test", "user:seven", NULL)));
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_EQ(1, rec.dev);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=user:seven\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)1, firc_app_pin_table(l.app, 1)->n, "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, tag_id(7), 1, false));
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_EQ(1, rec.dev);
+    ASSERT_STR_EQ("pins\ncut7.test -\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)0, rec.table_n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_table(l.app, 1)->n, "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, tag_id(7), 0, false));
+    ASSERT_EQ(3, rec.calls);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=user:seven\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)1, rec.table_n, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_tunnel_that_stops_being_desync_withdraws_its_pins(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "cut7.test", "user:seven", NULL)));
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    ASSERT_EQ(1, rec.calls);
+    set_desync_dev(l.app, 1, "tunvless1", false);
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_STR_EQ("pins\ncut7.test -\n\n", rec.text);
+    set_desync_dev(l.app, 1, "tunvless1", true);
+    ASSERT_EQ(3, rec.calls);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=user:seven\n\n", rec.text);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST groups_pinning_one_name_differently_fail_that_proto_closed(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "x.test", NULL, NULL)));
+    uint64_t mark = journal_mark();
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT_EQ(1, rec.calls);
+    ASSERT_STR_EQ("pins\nx.test tcp=golden:3\n\n", rec.text);
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    static const char warn[] = "name x.test is pinned differently by groups a and b on tunvless1; its tcp fails closed";
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_WARN, warn), "%zu");
+    firc_app_pin_issued(l.app, tag_id(9), "x.test");
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_WARN, warn), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST clash_warnings_are_said_once_a_minute_with_a_count(void) {
+    g_rep_ms = 1000000;
+    firc_logrep_set_clock_for_test(rep_clock);
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    uint64_t mark = journal_mark();
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT(issue_told(&l, "y.test", 8));
+    ASSERT(issue_told(&l, "y.test", 9));
+    g_rep_ms += 60000;
+    ASSERT(issue_told(&l, "z.test", 8));
+    ASSERT(issue_told(&l, "z.test", 9));
+    firc_logrep_set_clock_for_test(NULL);
+    ASSERT_EQ_FMT((size_t)1,
+                  journal_count_at(mark, FIRC_LOG_WARN,
+                                   "name x.test is pinned differently by groups a and b on tunvless1; its tcp fails closed"),
+                  "%zu");
+    ASSERT_EQ_FMT((size_t)0, journal_count_at(mark, FIRC_LOG_WARN, "name y.test"), "%zu");
+    ASSERT_EQ_FMT((size_t)1,
+                  journal_count_at(mark, FIRC_LOG_WARN,
+                                   "name z.test is pinned differently by groups a and b on tunvless1; its tcp fails "
+                                   "closed (1 more since the last)"),
+                  "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+static firc_group_t *two_rule_group(uint8_t tag, const char *name, const char *first, const char *second) {
+    firc_group_t *g = pin_group(tag, name, first, NULL, NULL);
+    firc_rule_t *r = edit_rule(FIRC_RULE_NAMESPACE, second);
+    r->strategy_quic = strdup("quic:2");
+    firc_group_add_rule(g, r);
+    return g;
+}
+
+TEST an_unchanged_clashing_answer_looks_up_one_clash(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    char name[32];
+    for (size_t i = 0; i < 30; i++) {
+        snprintf(name, sizeof name, "n%02zu.test", i);
+        ASSERT(issue_told(&l, name, 8));
+        ASSERT(issue_told(&l, name, 9));
+    }
+    ASSERT_STR_EQ("pins\nn29.test tcp=!\n\n", rec.text);
+    int calls = rec.calls;
+    size_t visits = firc_app_clash_visits_for_test();
+    firc_app_pin_issued(l.app, tag_id(9), "n15.test");
+    firc_app_pin_issued(l.app, tag_id(8), "n00.test");
+    ASSERT_EQ(calls, rec.calls);
+    ASSERT(firc_app_clash_visits_for_test() - visits <= 10);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_rules_clash_is_found_without_a_scan(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(10, "c", "z.test", "golden:5", NULL)));
+    char name[32];
+    for (size_t i = 0; i < 30; i++) {
+        snprintf(name, sizeof name, "n%02zu.test", i);
+        ASSERT(issue_told(&l, name, 8));
+        ASSERT(issue_told(&l, name, 9));
+    }
+    ASSERT(issue_told(&l, "z.test", 8));
+    ASSERT(issue_told(&l, "z.test", 10));
+    ASSERT_STR_EQ("pins\nz.test tcp=!\n\n", rec.text);
+    const firc_group_t *gc = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(10)));
+    char buf[512];
+    size_t visits = firc_app_clash_visits_for_test();
+    ASSERT_STR_EQ("name z.test is pinned differently by groups a and c on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gc, gc->rules[0], buf, sizeof buf)));
+    ASSERT(firc_app_clash_visits_for_test() - visits <= 7);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_clash_read_after_an_earlier_one_ended_names_its_own_name(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "m.test", NULL, NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(10, "c", "a.test", NULL, NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(11, "d", "z.test", NULL, NULL)));
+    ASSERT(issue_told(&l, "a.test", 8));
+    ASSERT(issue_told(&l, "a.test", 10));
+    ASSERT(issue_told(&l, "m.test", 8));
+    ASSERT(issue_told(&l, "m.test", 9));
+    ASSERT(issue_told(&l, "z.test", 8));
+    ASSERT(issue_told(&l, "z.test", 11));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    const firc_group_t *gc = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(10)));
+    char buf[512];
+    ASSERT_STR_EQ("name a.test is pinned differently by groups a and c on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gc, gc->rules[0], buf, sizeof buf)));
+    ASSERT_STR_EQ("name m.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(tag_id(10), gid);
+    firc_app_nf_enter(l.app);
+    firc_fakeip_drop_group(l.pool, gid, (int64_t)time(NULL));
+    firc_app_nf_leave(l.app);
+    ASSERT_STR_EQ("pins\na.test tcp=golden:3\n\n", rec.text);
+    ASSERT_STR_EQ("name m.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_rebuild_with_only_unpinned_names_on_a_tunnel_sends_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    firc_group_t *g = pin_group(8, "a", "x.test", "golden:3", NULL);
+    firc_group_add_rule(g, edit_rule(FIRC_RULE_NAMESPACE, "y.test"));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, g));
+    firc_ip_t fake = {{0}, 0};
+    ASSERT(issue_unwritten(&l, "y.test", 8, &fake));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "z.test", NULL, NULL)));
+    ASSERT_EQ(0, rec.calls);
+    locked_app_down(&l);
+    PASS();
+}
+
+static bool one_pin_told(locked_app_t *l, pin_rec_t *rec) {
+    if (!pins_rig_up(l, rec) || firc_app_add_group(l->app, pin_group(8, "a", "test", "golden:3", NULL)) != FIRC_OK ||
+        !issue_told(l, "x.test", 8)) {
+        return false;
+    }
+    firc_app_pool_changed(l->app);
+    return rec->calls == 1 && strcmp(rec->text, "pins\nx.test tcp=golden:3\n\n") == 0;
+}
+
+TEST a_put_that_drops_the_last_pin_clears_the_table(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(8), pin_group(8, "a", "test", NULL, NULL)));
+    ASSERT_STR_EQ("pins\nx.test -\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_table(l.app, 1)->n, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_save_all_that_drops_the_last_pin_clears_the_table(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    firc_group_t **all = calloc(1, sizeof(*all));
+    ASSERT(all != NULL);
+    all[0] = pin_group(8, "a", "test", NULL, NULL);
+    ASSERT_EQ(FIRC_OK, firc_app_replace_groups(l.app, all, 1));
+    ASSERT_STR_EQ("pins\nx.test -\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)0, firc_app_pin_table(l.app, 1)->n, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST an_unchanged_put_of_a_pinned_group_walks_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    int calls = rec.calls;
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(8), pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(calls, rec.calls);
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_put_or_removal_of_an_unpinned_plain_group_walks_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(2, "a.example", NULL, NULL)));
+    int calls = rec.calls;
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(2), activation_group(2, "b.example", NULL, NULL)));
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(2)));
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    ASSERT_EQ(calls, rec.calls);
+    ASSERT_STR_EQ("golden:3", firc_pin_table_find(firc_app_pin_table(l.app, 1), "x.test")->tcp);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST removing_a_clashing_group_sends_the_pin_once(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    int calls = rec.calls;
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(9)));
+    ASSERT_EQ(calls + 1, rec.calls);
+    ASSERT_STR_EQ("pins\nx.test tcp=golden:3\n\n", rec.text);
+    ASSERT_STR_EQ("golden:3", firc_pin_table_find(firc_app_pin_table(l.app, 1), "x.test")->tcp);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_list_sync_of_a_plain_group_walks_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(one_pin_told(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", "https://x.example/l", "b.example")));
+    int calls = rec.calls;
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    firc_group_t *g = firc_ruleset_group_mut(firc_app_find_group_by_id(l.app, tag_id(1)));
+    firc_sub_event_t *ev = sync_event(l.app, 1, FIRC_SUB_EV_RESULT);
+    ASSERT(ev != NULL);
+    ev->seq = g->lists[0]->sync_seq;
+    ev->result = FIRC_SUB_RESULT_PARSED;
+    firc_sub_rules_init(&ev->rules);
+    firc_sub_rules_push(&ev->rules, "c.example", FIRC_RULE_NAMESPACE, true, test_random_id());
+    memset(ev->hash, 7, sizeof(ev->hash));
+    firc_app_on_sync_event(l.app, ev, 1000);
+    ASSERT_STR_EQ("c.example", firc_sub_rules_text(&g->lists[0]->rules, 0));
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    ASSERT_EQ(calls, rec.calls);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST pin_rebuilds_and_patches_say_a_debug_line(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    uint64_t mark = journal_mark();
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_DEBUG, "tunvless1 pins patched, lines: 1"), "%zu");
+    ASSERT(issue_told(&l, "y.test", 9));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_EQ_FMT((size_t)2, journal_count_at(mark, FIRC_LOG_DEBUG, "tunvless1 pins patched, lines: 1"), "%zu");
+    ASSERT_EQ_FMT((size_t)2, journal_count_at(mark, FIRC_LOG_DEBUG, "pins patched"), "%zu");
+    set_desync_dev(l.app, 1, "tunvless1", false);
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_DEBUG, "tunvless1 pins rebuilt, rows: 0, clashes: 0"),
+                  "%zu");
+    set_desync_dev(l.app, 1, "tunvless1", true);
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_DEBUG, "tunvless1 pins rebuilt, rows: 1, clashes: 1"),
+                  "%zu");
+    ASSERT_EQ_FMT((size_t)2, journal_count_at(mark, FIRC_LOG_DEBUG, "pins rebuilt"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_clash_names_the_first_rule_of_each_group_that_takes_the_name(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, two_rule_group(8, "a", "other.test", "x.test")));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, two_rule_group(9, "b", "test", "x.test")));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "y.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_STR_EQ("pins\nx.test quic=!\n\n", rec.text);
+    char buf[512];
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    ASSERT_EQ(NULL, firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[1], buf, sizeof buf)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    ASSERT_EQ(NULL, firc_app_pin_clash(l.app, gb, gb->rules[1], buf, sizeof buf));
+    ASSERT_EQ(NULL, firc_app_pin_clash(NULL, gb, gb->rules[0], buf, sizeof buf));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_rebuild_that_finds_two_clashes_names_both(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    firc_group_t *a = pin_group(8, "a", "x.test", "golden:3", NULL);
+    firc_rule_t *r = edit_rule(FIRC_RULE_NAMESPACE, "y.test");
+    r->strategy_tcp = strdup("golden:3");
+    firc_group_add_rule(a, r);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, a));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    firc_ip_t fake = {{0}, 0};
+    ASSERT(issue_unwritten(&l, "x.test", 8, &fake));
+    ASSERT(issue_unwritten(&l, "y.test", 8, &fake));
+    ASSERT(issue_unwritten(&l, "x.test", 9, &fake));
+    ASSERT(issue_unwritten(&l, "y.test", 9, &fake));
+    ASSERT_EQ(0, rec.calls);
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, tag_id(9), 1, false));
+    ASSERT_EQ(FIRC_OK, firc_app_move_group(l.app, tag_id(9), 0, false));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\ny.test tcp=!\n\n", rec.text);
+    char buf[512];
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    ASSERT_STR_EQ("name y.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[1], buf, sizeof buf)));
+    ASSERT(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf) != NULL);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST every_group_of_a_three_way_clash_names_it(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "x.test", NULL, NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(10, "c", "x.test", NULL, NULL)));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT(issue_told(&l, "x.test", 10));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    char buf[512];
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    const firc_group_t *gc = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(10)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and c on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gc, gc->rules[0], buf, sizeof buf)));
+    locked_app_down(&l);
+    PASS();
+}
+
+static void *failing_calloc(size_t n, size_t size) {
+    (void)n;
+    (void)size;
+    return NULL;
+}
+
+TEST a_clash_found_without_memory_for_its_finders_is_resolved_by_the_next_pass(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    firc_app_set_finders_calloc_for_test(failing_calloc);
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    firc_app_set_finders_calloc_for_test(NULL);
+    char buf[512];
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    ASSERT_EQ(NULL, firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf));
+    ASSERT(issue_told(&l, "z.test", 8));
+    ASSERT(issue_told(&l, "z.test", 9));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_deleted_rule_hands_its_clash_to_the_next_rule(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    firc_group_t *a = pin_group(8, "a", "x.test", "golden:3", NULL);
+    firc_rule_t *r = edit_rule(FIRC_RULE_NAMESPACE, "test");
+    r->strategy_tcp = strdup("golden:3");
+    firc_group_add_rule(a, r);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, a));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, tag_id(8));
+    firc_rule_t *kept = NULL;
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(firc_ruleset_group(rs)->rules[1], &kept));
+    firc_group_t next = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, kept));
+    bool unsaved = false;
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    ASSERT_EQ_FMT((size_t)1, ga->n_rules, "%zu");
+    char buf[512];
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST an_unpinned_group_s_edited_rule_takes_over_its_clash(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", NULL)));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "test", NULL, NULL)));
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_STR_EQ("pins\nx.test tcp=!\n\n", rec.text);
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, tag_id(9));
+    firc_group_t next = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edit_rule(FIRC_RULE_DOMAIN, "x.test")));
+    bool unsaved = false;
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    ASSERT_STR_EQ("x.test", gb->rules[0]->rule);
+    char buf[512];
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf)));
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    firc_group_t other = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&other, edit_rule(FIRC_RULE_DOMAIN, "y.test")));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &other, NULL, NULL, &unsaved));
+    gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
+    ASSERT_EQ(NULL, firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf));
+    const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
+    ASSERT_STR_EQ("name x.test is pinned differently by groups a and b on tunvless1",
+                  or_null(firc_app_pin_clash(l.app, ga, ga->rules[0], buf, sizeof buf)));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST groups_agreeing_on_tcp_and_not_on_quic_fail_quic_closed(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "a", "x.test", "golden:3", "quic:1")));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(9, "b", "x.test", "golden:3", NULL)));
+    uint64_t mark = journal_mark();
+    ASSERT(issue_told(&l, "x.test", 8));
+    ASSERT(issue_told(&l, "x.test", 9));
+    ASSERT_STR_EQ("pins\nx.test tcp=golden:3 quic=!\n\n", rec.text);
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_WARN,
+                                              "name x.test is pinned differently by groups a and b on tunvless1; "
+                                              "its quic fails closed"),
+                  "%zu");
+    ASSERT_EQ_FMT((size_t)0, journal_count_at(mark, FIRC_LOG_WARN, "its tcp fails closed"), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST an_edited_pin_is_sent_without_a_dns_query(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "cut7.test", "golden:3", NULL)));
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    ASSERT_STR_EQ("pins\ncut7.test tcp=golden:3\n\n", rec.text);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, tag_id(7));
+    ASSERT(rs != NULL);
+    firc_rule_t *edited = NULL;
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(firc_ruleset_group(rs)->rules[0], &edited));
+    free(edited->strategy_tcp);
+    edited->strategy_tcp = strdup("golden:4");
+    firc_group_t next = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edited));
+    bool unsaved = false;
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(2, rec.calls);
+    ASSERT_STR_EQ("pins\ncut7.test tcp=golden:4\n\n", rec.text);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST an_edit_that_leaves_every_pin_alone_walks_nothing(void) {
+    locked_app_t l;
+    pin_rec_t rec;
+    ASSERT(pins_rig_up(&l, &rec));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(7, "seven", "cut7.test", "golden:3", NULL)));
+    ASSERT(issue_told(&l, "cut7.test", 7));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, pin_group(8, "eight", "plain.test", NULL, NULL)));
+    size_t walked = firc_app_pin_walked_for_test(l.app);
+    ASSERT(walked > 0);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, tag_id(8));
+    ASSERT(rs != NULL);
+    firc_rule_t *edited = NULL;
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(firc_ruleset_group(rs)->rules[0], &edited));
+    firc_strset(&edited->rule, "other.test");
+    firc_group_t next = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edited));
+    bool unsaved = false;
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_STR_EQ("other.test", firc_ruleset_group(rs)->rules[0]->rule);
+    ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
+    rs = firc_app_find_group_by_id(l.app, tag_id(7));
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(firc_ruleset_group(rs)->rules[0], &edited));
+    free(edited->strategy_tcp);
+    edited->strategy_tcp = strdup("golden:4");
+    firc_group_t pinned = {0};
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(&pinned, edited));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &pinned, NULL, NULL, &unsaved));
+    ASSERT(firc_app_pin_walked_for_test(l.app) > walked);
+    locked_app_down(&l);
+    PASS();
+}
+
 static int group_in_v6(locked_app_t *l, uint8_t tag) {
     firc_app_nf_enter(l->app);
     int n = group_in_fake_of(l, l->fake6, tag_id(tag));
@@ -14666,5 +15408,33 @@ int main(int argc, char **argv) {
     RUN_TEST(a_dead_target_no_longer_among_the_candidates_is_dropped);
     RUN_TEST(a_dead_target_with_no_names_left_is_dropped);
     RUN_TEST(a_group_routed_again_under_its_entry_gets_its_target_back_at_once);
+    RUN_TEST(no_pin_on_a_desync_group_walks_nothing);
+    RUN_TEST(a_pool_change_walks_only_after_names_left_the_pool);
+    RUN_TEST(a_dropped_group_settles_a_conflict_without_a_walk);
+    RUN_TEST(an_answer_through_the_pipeline_sends_its_pinned_name);
+    RUN_TEST(a_pinned_name_is_sent_and_withdrawn_when_its_group_moves);
+    RUN_TEST(a_tunnel_that_stops_being_desync_withdraws_its_pins);
+    RUN_TEST(groups_pinning_one_name_differently_fail_that_proto_closed);
+    RUN_TEST(groups_agreeing_on_tcp_and_not_on_quic_fail_quic_closed);
+    RUN_TEST(clash_warnings_are_said_once_a_minute_with_a_count);
+    RUN_TEST(a_clash_names_the_first_rule_of_each_group_that_takes_the_name);
+    RUN_TEST(an_unchanged_clashing_answer_looks_up_one_clash);
+    RUN_TEST(a_rules_clash_is_found_without_a_scan);
+    RUN_TEST(a_clash_read_after_an_earlier_one_ended_names_its_own_name);
+    RUN_TEST(a_rebuild_with_only_unpinned_names_on_a_tunnel_sends_nothing);
+    RUN_TEST(a_put_that_drops_the_last_pin_clears_the_table);
+    RUN_TEST(a_save_all_that_drops_the_last_pin_clears_the_table);
+    RUN_TEST(an_unchanged_put_of_a_pinned_group_walks_nothing);
+    RUN_TEST(a_put_or_removal_of_an_unpinned_plain_group_walks_nothing);
+    RUN_TEST(a_list_sync_of_a_plain_group_walks_nothing);
+    RUN_TEST(removing_a_clashing_group_sends_the_pin_once);
+    RUN_TEST(pin_rebuilds_and_patches_say_a_debug_line);
+    RUN_TEST(a_rebuild_that_finds_two_clashes_names_both);
+    RUN_TEST(every_group_of_a_three_way_clash_names_it);
+    RUN_TEST(a_clash_found_without_memory_for_its_finders_is_resolved_by_the_next_pass);
+    RUN_TEST(a_deleted_rule_hands_its_clash_to_the_next_rule);
+    RUN_TEST(an_unpinned_group_s_edited_rule_takes_over_its_clash);
+    RUN_TEST(an_edited_pin_is_sent_without_a_dns_query);
+    RUN_TEST(an_edit_that_leaves_every_pin_alone_walks_nothing);
     GREATEST_MAIN_END();
 }

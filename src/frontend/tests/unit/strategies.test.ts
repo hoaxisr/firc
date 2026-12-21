@@ -4,8 +4,15 @@ import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 import ru from "../../src/locales/ru.json" with { type: "json" };
 import type { Group, StrategyRow } from "../../src/types";
 
-const { strategyOptions, searchOptions, pinWith, pinText } =
-  await import("../../src/modules/tunnels/strategies.ts");
+const {
+  strategyOptions,
+  searchOptions,
+  pinWith,
+  pinText,
+  strategyGroups,
+  refusalText,
+  strategyReason,
+} = await import("../../src/modules/tunnels/strategies.ts");
 const { toConfigPayload } = await import("../../src/modules/groups/groups-data.ts");
 
 const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
@@ -189,9 +196,19 @@ describe("the save shape", () => {
           type: "subnet",
           strategy: { tcp: "none" },
         },
+        {
+          id: "0b000004",
+          enable: true,
+          rule: "fd00::/8",
+          type: "subnet6",
+          strategy: { quic: "quic:1" },
+        },
       ]),
     ]).groups;
-    assert.strictEqual("strategy" in g.rules[0], false);
+    assert.deepStrictEqual(
+      g.rules.map((r: object) => "strategy" in r),
+      [false, false],
+    );
   });
 
   it("drops the pin in a group that answers or asks by itself", () => {
@@ -211,6 +228,79 @@ describe("the save shape", () => {
     assert.deepStrictEqual(
       sent.map((g) => "strategy" in g.rules[0]),
       [false, false, false, false],
+    );
+  });
+});
+
+describe("strategy groups", () => {
+  it("split the rows into golden, silver, quic and own, built-ins in numeric order, none left out", () => {
+    const groups = strategyGroups([
+      ...ROWS,
+      row("", "user", { name: "Bad Name", error: "not a strategy name" }),
+    ]);
+    assert.deepStrictEqual(
+      groups.golden.map((r) => r.id),
+      ["golden:1", "golden:2", "golden:10"],
+    );
+    assert.deepStrictEqual(
+      groups.silver.map((r) => r.id),
+      ["silver:3", "silver:10"],
+    );
+    assert.deepStrictEqual(
+      groups.quic.map((r) => r.id),
+      ["quic:2", "quic:12"],
+    );
+    assert.deepStrictEqual(
+      groups.own.map((r) => r.name),
+      ["zeta", "alpha", "Bad Name"],
+    );
+  });
+
+  it("give empty groups for no rows", () => {
+    assert.deepStrictEqual(strategyGroups([]), { golden: [], silver: [], quic: [], own: [] });
+  });
+});
+
+describe("refusal text", () => {
+  it("take the daemon's error from a JSON body", () => {
+    assert.strictEqual(
+      refusalText('{"error":"strategy a is pinned by groups X, Y"}'),
+      "strategy a is pinned by groups X, Y",
+    );
+  });
+
+  it("fall back to the raw message when it is not JSON or has no error", () => {
+    assert.strictEqual(refusalText("Bad Gateway"), "Bad Gateway");
+    assert.strictEqual(refusalText('{"x":1}'), '{"x":1}');
+    assert.strictEqual(refusalText('{"error":""}'), '{"error":""}');
+  });
+});
+
+describe("strategy reason", () => {
+  const pinned = '{"error":"strategy mine is pinned by groups Streaming, Games"}';
+
+  it("translate the pinned refusal with its name and groups", () => {
+    assert.strictEqual(
+      strategyReason(pinned, tr),
+      "Стратегия mine закреплена за группами Streaming, Games",
+    );
+    assert.strictEqual(
+      strategyReason(pinned, en),
+      "strategy mine is pinned by groups Streaming, Games",
+    );
+  });
+
+  it("translate the already-exists refusal", () => {
+    assert.strictEqual(
+      strategyReason('{"error":"a strategy already exists: mine"}', tr),
+      "Стратегия уже есть: mine",
+    );
+  });
+
+  it("leave an open-ended parser reason as sent", () => {
+    assert.strictEqual(
+      strategyReason('{"error":"stage 1: fake without blob="}', tr),
+      "stage 1: fake without blob=",
     );
   });
 });

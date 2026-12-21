@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "ctlframe.h"
 #include "ctlinb.h"
 #include "ctlmap.h"
 #include "ctlnodes.h"
@@ -392,6 +393,13 @@ void ctln_read(FILE *in) {
         } else if (!strcmp(line, "map") || !strcmp(line, "mapall")) {
             r = ctlmap_read_cmd(in, &line, &cap, line[3] == 'a');
             if (r >= 0 && g_cn.h.map_ack) g_cn.h.map_ack(r);
+        } else if (g_cn.h.names_cmd && (!strcmp(line, "pins") || !strcmp(line, "pinall"))) {
+            r = g_cn.h.names_cmd(in, &line, &cap, line[3] == 'a');
+            if (r >= 0 && g_cn.h.names_ack) g_cn.h.names_ack(r);
+        } else if (!g_cn.h.names_cmd && (!strcmp(line, "pins") || !strcmp(line, "pinall"))) {
+            fprintf(stderr, LOG_W "stdin: unknown command — ignored\n");
+            ctlframe_read(in, &line, &cap, "pins", NULL, NULL, NULL);
+            continue;
         } else if (!strcmp(line, "inbounds")) {
             r = ctlinb_read_cmd(in, &line, &cap);
         } else if (!strcmp(line, "wake")) {

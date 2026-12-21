@@ -20,7 +20,7 @@ OPT      ?= -O2
 CFLAGS   ?=
 # POSIX.1-2008 project-wide; only src/platform/ defines _GNU_SOURCE.
 TUNVLESS_DIR := ../tunvless
-TUNVLESS_HDR := -I$(TUNVLESS_DIR)/src/proto/vless
+TUNVLESS_HDR := -I$(TUNVLESS_DIR)/src/proto/vless -I$(TUNVLESS_DIR)/src/desync
 CFLAGS   += $(CSTD) $(OPT) $(WARNINGS) -Iinclude $(TUNVLESS_HDR) -MMD -MP \
             -D_POSIX_C_SOURCE=200809L \
             -DFIRC_VERSION=\"$(FIRC_VERSION)\" \
@@ -158,6 +158,8 @@ API_SRCS := \
     src/api/group_lists.c \
     src/api/list_catalog.c \
     src/api/tunnels.c \
+    src/api/strategies.c \
+    src/api/routes.c \
     src/api/update_api.c \
     src/crypto/jwt.c
 
@@ -166,6 +168,8 @@ TUNNELS_SRCS := \
     src/tunnels/tconfig.c \
     src/tunnels/inbound_check.c \
     src/tunnels/tunproto.c \
+    src/tunnels/tstrat.c \
+    src/tunnels/tpins.c \
     src/tunnels/ktcp.c \
     src/tunnels/tunaddr.c \
     src/tunnels/tunsup.c \
@@ -177,6 +181,14 @@ TUNNELS_SRCS := \
     src/tunnels/speedtest.c \
     src/tunnels/tunwatch.c
 
+TUNVLESS_DSY_SRCS := \
+    $(TUNVLESS_DIR)/src/desync/dsygolden.c \
+    $(TUNVLESS_DIR)/src/desync/dsyuser.c \
+    $(TUNVLESS_DIR)/src/desync/dsyplan.c \
+    $(TUNVLESS_DIR)/src/desync/dsyhello.c \
+    $(TUNVLESS_DIR)/src/desync/dsyblob.c \
+    $(TUNVLESS_DIR)/src/lib/osrand.c
+
 # The tunvless parser, built with tunvless's own flags; its own tests cover it.
 TUNVLESS_PARSER_SRCS := \
     $(TUNVLESS_DIR)/src/proto/vless/sub.c \
@@ -187,7 +199,8 @@ TUNVLESS_PARSER_SRCS := \
     $(TUNVLESS_DIR)/src/proto/vless/vlink.c \
     $(TUNVLESS_DIR)/src/proto/transport/trpath.c \
     $(TUNVLESS_DIR)/src/proto/transport/xhopts.c \
-    $(TUNVLESS_DIR)/src/proto/transport/fmask.c
+    $(TUNVLESS_DIR)/src/proto/transport/fmask.c \
+    $(TUNVLESS_DSY_SRCS)
 TUNVLESS_CFLAGS = -std=gnu11 $(OPT) -Wall -Wextra $(filter-out -Werror%,$(CFLAGS_EXTRA)) -MMD -MP \
     -I$(TUNVLESS_DIR)/src/lib -I$(TUNVLESS_DIR)/src/tunnel -I$(TUNVLESS_DIR)/src/proto/vless \
     -I$(TUNVLESS_DIR)/src/proto/transport -I$(TUNVLESS_DIR)/src/proto/tls \
@@ -347,6 +360,13 @@ $(BUILDDIR)/tests/test_tunaddr: tests/unit/test_tunaddr.c $(LIB_OBJS) $(TEST_SUP
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit -I$(TUNVLESS_DIR)/src/tunnel $(LDFLAGS) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(BUILDDIR)/tunvless/src/tunnel/ifcfg.o $(LDLIBS) $(DEP_LIBS)
 
+ALLOC_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup
+
+$(BUILDDIR)/tests/test_tpins: tests/unit/test_tpins.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(ALLOC_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
 APP_WRAP := -Wl,--wrap=firc_dnsproxy_close_group_pools,--wrap=firc_doh_forget_mark,--wrap=firc_dot_forget_mark,--wrap=firc_dnsproxy_forget_group,--wrap=if_nametoindex,--wrap=firc_loop_add_timer
 
 $(BUILDDIR)/tests/test_app: tests/unit/test_app.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
@@ -415,6 +435,13 @@ TUNNELS_API_WRAP := -Wl,--wrap=firc_tunrun_desync_clear,--wrap=firc_tunrun_fallb
 $(BUILDDIR)/tests/test_tunnels_api: tests/unit/test_tunnels_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TUNNELS_API_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+STRATEGIES_API_WRAP := -Wl,--wrap=firc_tunrun_restart_desync,--wrap=cJSON_CreateObject
+
+$(BUILDDIR)/tests/test_strategies_api: tests/unit/test_strategies_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(STRATEGIES_API_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 LISTCACHE_WRAP := -Wl,--wrap=malloc,--wrap=realloc,--wrap=read,--wrap=__read_chk,--wrap=statvfs
@@ -491,23 +518,29 @@ passbench: $(PASSBENCH)
 FUZZ_CC ?= clang
 FUZZ_RUNS ?= 100000
 
-$(BUILDDIR)/fuzz/fuzz_singbox $(BUILDDIR)/fuzz/fuzz_srs: $(BUILDDIR)/fuzz/%: tests/fuzz/%.c $(CORE_SRCS) $(CONFIG_SRCS)
+$(BUILDDIR)/fuzz/fuzz_singbox $(BUILDDIR)/fuzz/fuzz_srs: $(BUILDDIR)/fuzz/%: tests/fuzz/%.c $(CORE_SRCS) $(CONFIG_SRCS) \
+                                                     src/tunnels/tunproto.c
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
-	    -fsanitize=fuzzer,address,undefined -o $@ $< $(CORE_SRCS) $(CONFIG_SRCS) $(DEP_LIBS)
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(CORE_SRCS) $(CONFIG_SRCS) src/tunnels/tunproto.c $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c src/api/json.c $(CORE_SRCS) \
-                               $(CONFIG_SRCS)
+                               $(CONFIG_SRCS) src/tunnels/tunproto.c
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/update/release.c src/api/json.c $(CORE_SRCS) \
-	    $(CONFIG_SRCS) $(DEP_LIBS)
+	    $(CONFIG_SRCS) src/tunnels/tunproto.c $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_ttlink: tests/fuzz/fuzz_ttlink.c $(TUNVLESS_PARSER_SRCS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/lib -I$(TUNVLESS_DIR)/src/tunnel \
 	    -I$(TUNVLESS_DIR)/src/proto/vless -I$(TUNVLESS_DIR)/src/proto/transport -I$(TUNVLESS_DIR)/src/proto/tls \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_PARSER_SRCS)
+
+$(BUILDDIR)/fuzz/fuzz_dsyuser: tests/fuzz/fuzz_dsyuser.c $(TUNVLESS_DSY_SRCS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/desync \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DSY_SRCS)
 
 $(BUILDDIR)/fuzz/fuzz_hpack: tests/fuzz/fuzz_hpack.c $(TUNVLESS_DIR)/src/proto/tls/hpack.c
 	@mkdir -p $(dir $@)

@@ -88,7 +88,7 @@ answer() {
             done
             continue ;;
         esac
-        case "$l" in nodes | map | mapall | close | inbounds | wake) ;; *) continue ;; esac
+        case "$l" in nodes | map | mapall | close | inbounds | wake | pins | pinall) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0
         begin
@@ -105,6 +105,7 @@ answer() {
             nodes) ack nodes ;;
             inbounds) ack inbounds ;;
             close) printf '{"type":"close","count":%d}\n' "${FAKE_CLOSED:-$n}" ;;
+            pins | pinall) printf '{"type":"pins","count":%d}\n' "${FAKE_PINCOUNT:-$n}" ;;
             *) printf '{"type":"map","count":%d}\n' "${FAKE_MAPCOUNT:-$n}" ;;
             esac
         fi

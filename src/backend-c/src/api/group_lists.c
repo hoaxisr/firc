@@ -498,7 +498,7 @@ static void handle_patch_rules(firc_http_req_t *req, firc_http_res_t *res, void 
     size_t i = 0;
     const cJSON *e = NULL;
     cJSON_ArrayForEach(e, rules_j) {
-        if (i >= n) { break; } /* n is the array's size; said for the analyzer */
+        if (i >= n) { break; }
         bool has_id = false;
         if (parse_optional_id(e, "id", &edits[i].rule, &has_id) != FIRC_OK || !has_id) {
             bad = "each rule edit needs an id";
@@ -521,9 +521,13 @@ static void handle_patch_rules(firc_http_req_t *req, firc_http_res_t *res, void 
             bad = "a list rule's answer comes from its list and cannot be edited";
             break;
         }
+        if (cJSON_GetObjectItemCaseSensitive(e, "strategy") != NULL) {
+            bad = "a list rule has no strategy";
+            break;
+        }
         get_optional_bool(e, "enable", &edits[i].enable, &edits[i].has_enable);
         cJSON *type_j = cJSON_GetObjectItemCaseSensitive(e, "type");
-        edits[i].type = cJSON_IsString(type_j) ? type_j->valuestring : NULL; /* borrowed from json */
+        edits[i].type = cJSON_IsString(type_j) ? type_j->valuestring : NULL;
         i++;
     }
     if (bad != NULL) {
@@ -733,7 +737,6 @@ static void answer_request_sync(firc_groups_ctx_t *ctx, firc_http_res_t *res, fi
         return;
     }
     if (err == FIRC_ERR_STATE || err == FIRC_ERR_LIMIT) {
-        /* no worker, or the queue is full: a 202 would put the WebUI on a stream for a job that never runs */
         firc_http_res_write_error(res, 503, "sync unavailable");
         return;
     }
@@ -741,8 +744,7 @@ static void answer_request_sync(firc_groups_ctx_t *ctx, firc_http_res_t *res, fi
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;
     }
-    /* the job is accepted regardless; only the record below can still fail, answered as an error so the WebUI rereads it */
-    cJSON *record = firc_groups_group_json(ctx->app, g, false);
+    cJSON *record = firc_groups_group_json(ctx->app, NULL, g);
     if (record == NULL) {
         firc_http_res_write_error(res, 500, "out of memory");
         return;

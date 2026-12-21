@@ -1407,7 +1407,7 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
     for (size_t i = 0; ok && i < n; i++) {
         cJSON *e = cJSON_CreateObject();
         ok = e != NULL && cJSON_AddStringToObject(e, "key", rows[i].key) != NULL &&
-             cJSON_AddNumberToObject(e, "id", rows[i].id) != NULL &&
+             cJSON_AddStringToObject(e, "strategy", rows[i].strategy) != NULL &&
              cJSON_AddNumberToObject(e, "wins", (double)rows[i].wins) != NULL &&
              cJSON_AddNumberToObject(e, "losses", (double)rows[i].losses) != NULL &&
              cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&

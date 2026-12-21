@@ -46,6 +46,7 @@
 #include "ctlmap.h"
 #include "tstack.h"
 #include "dsydial.h"
+#include "dsypin.h"
 
 #ifndef TUNVLESS_VERSION
 #define TUNVLESS_VERSION "dev"
@@ -66,11 +67,12 @@ struct route { uint32_t dst; int prefix; };
 static struct {
     char **sources;
     int sources_n;
-    int *want;                  /* --node: candidates in order of preference */
+    int *want;
     size_t want_n, want_cap;
     int active, by, interval_s;
     int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
     const char *desync_mem;
+    const char *desync_strategies;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -135,6 +137,8 @@ static void usage(FILE *f) {
 "      --tcp-port P       accept redirected TCP on port P (0.0.0.0) inside the loop\n"
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
+"      --desync-strategies DIR\n"
+"                         with --desync, the user strategies to try after the built-in ones\n"
 "      --desync-fallback-mark N\n"
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
@@ -228,7 +232,7 @@ static void raise_nofile(void) {
 }
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
-       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM,
+       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_STRATEGIES,
        OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL };
 
 static int parse_args(int argc, char **argv) {
@@ -259,6 +263,7 @@ static int parse_args(int argc, char **argv) {
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
+        { "desync-strategies", required_argument, NULL, OPT_DESYNC_STRATEGIES },
         { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "version",  no_argument,       NULL, 'V' },
@@ -326,6 +331,7 @@ static int parse_args(int argc, char **argv) {
         case OPT_CONTROL: g.control = 1; break;
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
+        case OPT_DESYNC_STRATEGIES: g.desync_strategies = optarg; break;
         case OPT_DESYNC_FALLBACK_MARK:
             if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
             g.fallback_mark_set = 1;
@@ -352,6 +358,10 @@ static int parse_args(int argc, char **argv) {
     }
     if (g.fallback_mark_set && !g.desync) {
         fprintf(stderr, LOG_E "--desync-fallback-mark needs --desync\n");
+        return 2;
+    }
+    if (g.desync_strategies && !g.desync) {
+        fprintf(stderr, LOG_E "--desync-strategies needs --desync\n");
         return 2;
     }
     if (g.fallback_mark_set && !g.fallback_mark) {
@@ -984,6 +994,7 @@ static void ctl_start_map(void) {
     static const struct ctln_hooks h = {
         .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
         .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear, .fallback = desync_tunnel_fallback,
+        .names_cmd = dsypin_read_cmd, .names_ack = ctl_emit_pins,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1077,7 +1088,7 @@ static int run_desync(void) {
     g_stop_hook = desync_tunnel_stop;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
-    int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem, desync_ready, NULL);
+    int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem, g.desync_strategies, desync_ready, NULL);
     kept_remove();
     return rc;
 }

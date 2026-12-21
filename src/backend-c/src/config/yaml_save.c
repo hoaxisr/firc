@@ -165,7 +165,6 @@ static void emit_rule(emitter_ctx_t *ctx, const firc_rule_t *r)
     emit_string(ctx, r->rule != NULL ? r->rule : "");
     emit_plain(ctx, "enable");
     emit_bool(ctx, r->enable);
-    /* Only when set: a rule without them reads back unchanged. */
     if (r->proto != NULL && *r->proto != '\0') {
         emit_plain(ctx, "proto");
         emit_string(ctx, r->proto);
@@ -189,6 +188,21 @@ static void emit_rule(emitter_ctx_t *ctx, const firc_rule_t *r)
     if (r->answer != NULL && *r->answer != '\0') {
         emit_plain(ctx, "answer");
         emit_string(ctx, r->answer);
+    }
+    bool tcp = firc_strategy_named(r->strategy_tcp);
+    bool quic = firc_strategy_named(r->strategy_quic);
+    if (tcp || quic) {
+        emit_plain(ctx, "strategy");
+        map_start(ctx);
+        if (tcp) {
+            emit_plain(ctx, "tcp");
+            emit_string(ctx, r->strategy_tcp);
+        }
+        if (quic) {
+            emit_plain(ctx, "quic");
+            emit_string(ctx, r->strategy_quic);
+        }
+        map_end(ctx);
     }
     map_end(ctx);
 }

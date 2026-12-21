@@ -109,6 +109,15 @@ void ctl_emit_map(int count) { emit_count("map", count); }
 
 void ctl_emit_close(int count) { emit_count("close", count); }
 
+void ctl_emit_pins(int count) { emit_count("pins", count); }
+
+void ctl_emit_pinlost(const char *id, const char *proto) {
+    char v[300], l[1024];
+    ctl_json_str_trunc(v, sizeof v, id);
+    int n = snprintf(l, sizeof l, "{\"type\":\"pinlost\",\"id\":%s,\"proto\":\"%s\"}\n", v, proto);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
 void ctl_emit_miss(const char *fake) { emit1("miss", "fake", fake); }
 
 void ctl_emit_bytes(uint32_t rx, uint32_t tx) {
@@ -228,7 +237,7 @@ void ctl_emit_no_node(int retry_s) {
     emit(l, (size_t)n);
 }
 
-void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
+void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
                   const char *via, bool learning, uint64_t retry_at, size_t keys) {
     char k[300], l[600], v[64] = "";
     if (!ctl_json_str(k, sizeof k, host)) return;
@@ -240,7 +249,7 @@ void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses,
     else if (via)
         snprintf(v, sizeof v, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
     int n = snprintf(l, sizeof l,
-                     "{\"type\":\"dsy\",\"key\":%s,\"id\":%u,\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
+                     "{\"type\":\"dsy\",\"key\":%s,\"id\":\"%s\",\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
                      ",\"at\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
                      k, id, wins, losses, at, quic ? ",\"proto\":\"quic\"" : "",
                      quic && closed ? ",\"closed\":true" : "", v, keys);

@@ -12,6 +12,8 @@ void ctl_close_inherited_fds(void);
 void ctl_emit_ready(const char *dev, int tcp_port);
 void ctl_emit_map(int count);
 void ctl_emit_close(int count);
+void ctl_emit_pins(int count);
+void ctl_emit_pinlost(const char *id, const char *proto);
 void ctl_emit_miss(const char *fake);
 void ctl_emit_bytes(uint32_t rx, uint32_t tx);
 void ctl_emit_active(const char *const *names, const int *index, const int *v6, size_t n);
@@ -27,7 +29,7 @@ void ctl_emit_inbounds(const struct ctln_ack *a);
 void ctl_emit_pins_full(void);
 void ctl_emit_no_node(int retry_s);
 void ctl_emit_svc(const char *url, int ok);
-void ctl_emit_dsy(const char *host, unsigned id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
+void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
                   const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);
 

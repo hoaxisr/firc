@@ -19,6 +19,8 @@ struct ctln_hooks {
     void (*refused)(size_t line, const char *code, const char *why);
     int (*svc)(int interval_s, const char *const *urls, size_t n);
     void (*net)(void);
+    int (*names_cmd)(FILE *in, char **line, size_t *cap, int all);
+    void (*names_ack)(int count);
 };
 
 #define CTLN_REFUSED_MAX 4096

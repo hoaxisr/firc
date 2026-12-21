@@ -1,6 +1,7 @@
 import { fetchInterfaces, interfaces } from "../../data/interfaces.svelte";
 import { t } from "../../data/locale.svelte";
 import { settings } from "../settings/settings.svelte";
+import { loadStrategies } from "./strategies.svelte";
 
 import type {
   DesyncGroup,
@@ -436,15 +437,23 @@ export class TunnelsStore {
     if (!this.#active) return;
     if (document.visibilityState === "visible") {
       void this.pollState();
+      this.#refreshStrategies();
       this.#arm();
     } else {
       this.#disarm();
     }
   };
 
+  #refreshStrategies() {
+    if (this.data.some((tunnel) => tunnel.desync)) void loadStrategies(true);
+  }
+
   #arm() {
     this.#disarm();
-    this.#timer = setInterval(() => void this.pollState(), STATE_POLL_MS);
+    this.#timer = setInterval(() => {
+      void this.pollState();
+      this.#refreshStrategies();
+    }, STATE_POLL_MS);
     this.polling = true;
   }
 

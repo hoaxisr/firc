@@ -13,6 +13,7 @@
 
 #include "firc/regdomain.h"
 #include "dsyqgold.h"
+#include "dsystrat.h"
 
 #define SNI_MAX 253
 #define KEY_MAX 288
@@ -57,6 +58,8 @@ struct dsy_mem {
     size_t nbuckets;
     int *buckets;
     struct entry **ent;
+    uint64_t ident[DSY_MEM_MAX];
+    int nident;
     int max_conc;
     int total_active;
     struct { char sni[264]; int n; } act[DSYMEM_ACT_MAX];
@@ -244,10 +247,12 @@ static void add_host(struct entry *e, const char *hostkey) {
     if (e->nhosts < HOSTS_MAX) snprintf(e->hosts[e->nhosts++], HOSTKEY_MAX, "%s", hostkey);
 }
 
-static int top_of(const struct entry *e) {
+static int top_for(enum dsy_proto p) { return p == DSY_QUIC ? DSY_QCAT_MAX : dsystrat_tcp_count() - 1; }
+
+static int top_of(const struct entry *e, int top) {
     int best = -1;
     double bs = 0;
-    for (int k = 0; k < DSY_MEM_MAX; k++) {
+    for (int k = 0; k <= top; k++) {
         const struct slot *sl = &e->slot[k];
         if (sl->s == 0) continue;
         double sc = ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
@@ -270,8 +275,8 @@ static int host_ok(const char *h) {
 
 static int expired(const struct entry *e, uint64_t now_s);
 
-static int has_win(const struct entry *e, uint64_t now_s) {
-    return e && !expired(e, now_s) && top_of(e) >= 0;
+static int has_win(const struct entry *e, uint64_t now_s, int top) {
+    return e && !expired(e, now_s) && top_of(e, top) >= 0;
 }
 
 static void afresh(struct entry *e) {
@@ -298,9 +303,10 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
     if (!m || id >= DSY_MEM_MAX || normalize(sni, host) < 0) return;
     struct keys ks;
     int named = host_ok(host);
+    int top = top_for(p);
     pthread_mutex_lock(&m->mu);
     build_keys(m, p, host, &ks);
-    if (!success && levels > 1 && !has_win(find(m, ks.k[0], fnv(ks.k[0])), now_s)) levels = 1;
+    if (!success && levels > 1 && !has_win(find(m, ks.k[0], fnv(ks.k[0])), now_s, top)) levels = 1;
     if (levels < ks.n) ks.n = levels;
     struct entry *he = live ? get_or_add(m, ks.k[0], now_s, NULL, 0) : NULL;
     if (he) live_verdict(he, id, success, strcmp(he->slot[id].reason, "ok") == 0);
@@ -311,7 +317,7 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
         if (!e) continue;
         touched[nt++] = e;
         if (expired(e, now_s)) afresh(e);
-        int before = top_of(e);
+        int before = top_of(e, top);
         struct slot *sl = &e->slot[id];
         sl->n++;
         if (success) {
@@ -321,7 +327,7 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
         if (reason) snprintf(sl->reason, sizeof sl->reason, "%s", reason);
         if (now_s > e->updated) e->updated = now_s;
         add_host(e, ks.hostkey);
-        if (top_of(e) != before) e->switched = now_s;
+        if (top_of(e, top) != before) e->switched = now_s;
         if (i == 0 && named) e->pending = 1;
         if (i == 0 && success) e->fb_silent = 0;
     }
@@ -377,16 +383,16 @@ static const struct entry *host_entry(struct dsy_mem *m, const struct keys *ks, 
     return e && !expired(e, now_s) ? e : NULL;
 }
 
-static int rank_locked(struct dsy_mem *m, const struct keys *ks, uint8_t *all, uint64_t now_s) {
+static int rank_locked(struct dsy_mem *m, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
     int lost[DSY_MEM_MAX] = {0};
     const struct entry *he = ks ? host_entry(m, ks, now_s) : NULL;
-    for (int id = 0; id < DSY_MEM_MAX; id++) {
+    for (int id = 0; id <= top; id++) {
         w[id] = ks ? weight(m, ks, id, now_s) : 0.5;
         lost[id] = he && he->slot[id].n > 0 && he->slot[id].s == 0;
     }
     int n = 0;
-    for (int id = 0; id < DSY_MEM_MAX; id++) {
+    for (int id = 0; id <= top; id++) {
         int j = n++;
         while (j > 0 && (lost[all[j - 1]] > lost[id] || (lost[all[j - 1]] == lost[id] && w[all[j - 1]] < w[id]))) {
             all[j] = all[j - 1];
@@ -405,7 +411,7 @@ int dsymem_rank(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *o
     uint8_t all[DSY_MEM_MAX];
     pthread_mutex_lock(&m->mu);
     if (have) build_keys(m, p, host, &ks);
-    int n = rank_locked(m, have ? &ks : NULL, all, now_s);
+    int n = rank_locked(m, have ? &ks : NULL, all, top_for(p), now_s);
     pthread_mutex_unlock(&m->mu);
     if (n > cap) n = cap;
     memcpy(order, all, (size_t)n);
@@ -419,7 +425,7 @@ static double host_score(const struct slot *sl) {
 int dsymem_learned(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s, uint8_t *id) {
     char host[SNI_MAX + 1];
     if (!m || !id || normalize(sni, host) < 0) return 0;
-    int top = p == DSY_QUIC ? DSY_QCAT_MAX : DSY_MEM_MAX - 1;
+    int top = top_for(p);
     struct keys ks;
     int best = -1;
     double bs = 0;
@@ -445,14 +451,15 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
                  uint64_t now_s) {
     char host[SNI_MAX + 1];
     if (!m || !order || cap <= 0 || ncat < 0 || normalize(sni, host) < 0) return 0;
-    if (ncat >= DSY_MEM_MAX) ncat = DSY_MEM_MAX - 1;
+    int top = top_for(p);
+    if (ncat > top) ncat = top;
     struct keys ks;
     uint8_t ranked[DSY_MEM_MAX], all[DSY_MEM_MAX];
     struct slot sl[DSY_MEM_MAX];
     int lead = -1, demoted = -1;
     pthread_mutex_lock(&m->mu);
     build_keys(m, p, host, &ks);
-    rank_locked(m, &ks, ranked, now_s);
+    int nr = rank_locked(m, &ks, ranked, top, now_s);
     const struct entry *e = host_entry(m, &ks, now_s);
     if (e) {
         memcpy(sl, e->slot, sizeof sl);
@@ -488,13 +495,13 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
         all[n++] = 0;
         placed[0] = 1;
     }
-    for (int i = 0; i < DSY_MEM_MAX; i++) {
+    for (int i = 0; i < nr; i++) {
         int id = ranked[i];
         if (placed[id] || sl[id].n != 0) continue;
         all[n++] = (uint8_t)id;
         placed[id] = 1;
     }
-    for (int i = 0; i < DSY_MEM_MAX; i++)
+    for (int i = 0; i < nr; i++)
         if (!placed[ranked[i]]) all[n++] = ranked[i];
     int k = 0;
     for (int i = 0; i < n && k < cap; i++)
@@ -503,7 +510,8 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
 }
 
 #define FILE_MAGIC "DSYM"
-#define FILE_VERSION 3
+#define FILE_VERSION 4
+#define NAMED_FIRST (DSY_GOLDEN_N + 1)
 #define FILE_MAX (32u << 20)
 #define SAVE_INTERVAL_S 600
 
@@ -581,6 +589,11 @@ static void encode(struct dsy_mem *m, struct wbuf *w) {
     size_t tl = strlen(m->token);
     wu8(w, (uint32_t)tl);
     wput(w, m->token, tl);
+    wu8(w, m->nident > NAMED_FIRST ? (uint32_t)(m->nident - NAMED_FIRST) : 0);
+    for (int k = NAMED_FIRST; k < m->nident; k++) {
+        wu8(w, (uint32_t)k);
+        wu64(w, m->ident[k]);
+    }
     wu32(w, cnt);
     for (size_t i = 0; i < m->count; i++) {
         const struct entry *e = m->ent[i];
@@ -714,6 +727,14 @@ int dsymem_save_due(struct dsy_mem *m, const char *path, uint64_t now_monotonic_
     return rc < 0 ? -1 : 0;
 }
 
+void dsymem_set_idents(struct dsy_mem *m, const uint64_t *ident, int n) {
+    if (!m || !ident) return;
+    pthread_mutex_lock(&m->mu);
+    memcpy(m->ident, ident, (size_t)n * sizeof *ident);
+    m->nident = n;
+    pthread_mutex_unlock(&m->mu);
+}
+
 struct rbuf {
     const uint8_t *p;
     const uint8_t *end;
@@ -759,8 +780,16 @@ static int rstr(struct rbuf *r, size_t len, size_t cap, char *out) {
     return 0;
 }
 
+static int current_slot(const struct dsy_mem *m, const uint8_t *named, const uint64_t *fid, uint32_t id) {
+    if (id < NAMED_FIRST) return (int)id;
+    if (!named[id]) return -1;
+    for (int k = NAMED_FIRST; k < m->nident; k++)
+        if (m->ident[k] == fid[id]) return k;
+    return -1;
+}
+
 static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s, int *dropped) {
-    if (n < 15 || memcmp(p, FILE_MAGIC, 4) != 0) return -1;
+    if (n < 16 || memcmp(p, FILE_MAGIC, 4) != 0) return -1;
     struct rbuf c = {p + n - 4, p + n, 0};
     if (crc32(p, n - 4) != ru32(&c)) return -1;
     struct rbuf r = {p + 4, p + n - 4, 0};
@@ -771,6 +800,16 @@ static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s,
     if (!tok || memchr(tok, 0, tl)) return -1;
     memcpy(t->token, tok, tl);
     t->token[tl] = 0;
+    uint8_t named[DSY_MEM_MAX] = {0};
+    uint64_t fid[DSY_MEM_MAX] = {0};
+    uint32_t ni = ru8(&r);
+    for (uint32_t i = 0; i < ni; i++) {
+        uint32_t k = ru8(&r);
+        uint64_t v = ru64(&r);
+        if (r.bad || k < NAMED_FIRST || k >= DSY_MEM_MAX || named[k]) return -1;
+        named[k] = 1;
+        fid[k] = v;
+    }
     uint32_t cnt = ru32(&r);
     if (r.bad || cnt > t->max) return -1;
     for (uint32_t i = 0; i < cnt; i++) {
@@ -790,6 +829,8 @@ static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s,
         if (r.bad || ns > DSY_MEM_MAX) return -1;
         struct slot sl[DSY_MEM_MAX];
         uint8_t seen[DSY_MEM_MAX] = {0};
+        int quic = strncmp(key, "quic|", 5) == 0;
+        int kept = 0;
         memset(sl, 0, sizeof sl);
         for (uint32_t k = 0; k < ns; k++) {
             uint32_t id = ru8(&r);
@@ -802,12 +843,17 @@ static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s,
             const uint8_t *rs = rtake(&r, rl);
             if (!rs || memchr(rs, 0, rl)) return -1;
             seen[id] = 1;
-            sl[id].s = s;
-            sl[id].n = nn;
-            sl[id].ewma = (double)ew / 1000.0;
-            memcpy(sl[id].reason, rs, rl);
+            int to = quic ? (int)id : current_slot(t, named, fid, id);
+            if (to < 0) continue;
+            if (sl[to].n) return -1;
+            sl[to].s = s;
+            sl[to].n = nn;
+            sl[to].ewma = (double)ew / 1000.0;
+            memcpy(sl[to].reason, rs, rl);
+            kept++;
         }
         if (find(t, key, fnv(key))) return -1;
+        if (!kept) continue;
         if (updated <= now_s && now_s - updated > DSYMEM_TTL_S) {
             *dropped = 1;
             continue;
@@ -862,6 +908,10 @@ int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s) {
     if (!m || !path || !*path) return -1;
     struct dsy_mem *t = dsymem_new(m->max);
     if (!t) return -1;
+    pthread_mutex_lock(&m->mu);
+    memcpy(t->ident, m->ident, sizeof t->ident);
+    t->nident = m->nident;
+    pthread_mutex_unlock(&m->mu);
     uint8_t *buf = NULL;
     size_t n = 0;
     int changed = 1;
@@ -1011,15 +1061,15 @@ void dsymem_release(struct dsy_mem *m, enum dsy_proto p, const char *raw) {
     pthread_mutex_unlock(&m->mu);
 }
 
-static uint32_t all_losses(const struct entry *e) {
+static uint32_t all_losses(const struct entry *e, int top) {
     uint64_t n = 0;
-    for (int k = 0; k < DSY_MEM_MAX; k++) n += e->slot[k].n;
+    for (int k = 0; k <= top; k++) n += e->slot[k].n;
     return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
-static int most_tried(const struct entry *e) {
+static int most_tried(const struct entry *e, int top) {
     int best = -1;
-    for (int k = 0; k < DSY_MEM_MAX; k++)
+    for (int k = 0; k <= top; k++)
         if (e->slot[k].n > 0 && (best < 0 || e->slot[k].n > e->slot[best].n)) best = k;
     return best;
 }
@@ -1034,14 +1084,15 @@ static int listed(const struct dsy_mem *m, const struct entry *e, struct dsy_top
     char host[DSYMEM_HOST_MAX + 1];
     memcpy(host, e->key + pl + 5, hl);
     host[hl] = 0;
-    int id = top_of(e);
-    if (id < 0) id = most_tried(e);
+    int top = top_for(p);
+    int id = top_of(e, top);
+    if (id < 0) id = most_tried(e, top);
     if (id < 0 || !host_ok(host)) return 0;
     if (out) {
         memcpy(out->host, host, hl + 1);
         out->id = (uint8_t)id;
         out->wins = e->slot[id].s;
-        out->losses = e->slot[id].s ? e->slot[id].n - e->slot[id].s : all_losses(e);
+        out->losses = e->slot[id].s ? e->slot[id].n - e->slot[id].s : all_losses(e, top);
         out->at = e->slot[id].s ? e->switched : e->updated;
         out->proto = (uint8_t)p;
         out->closed = p == DSY_QUIC && (e->fb_silent || closed_entry(e, DSY_QCAT_MAX, now_s));

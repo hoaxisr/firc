@@ -1,0 +1,203 @@
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "unit.h"
+#include "../src/desync/dsystrat.h"
+
+static void put(const char *dir, const char *name, const char *text) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static void drop(const char *dir) {
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd) != 0) check("cleanup", 0, -1);
+}
+
+static const char *id_of(enum dsy_proto p, int slot) {
+    static char out[64];
+    if (dsystrat_id(p, slot, out, sizeof out) != 0) return "<refused>";
+    return out;
+}
+
+static int two_users(char *dir) {
+    if (!mkdtemp(dir)) return -1;
+    put(dir, "beta-2", "--lua-desync=multisplit:pos=1,9");
+    put(dir, "alpha", "--lua-desync=multisplit:pos=7");
+    put(dir, "Upper", "--lua-desync=multisplit:pos=3");
+    put(dir, "broken", "--lua-desync=fakedsplit:pos=1");
+    return 0;
+}
+
+static void ids_of_every_kind(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    check("load two users", 2, dsystrat_load_dir(dir));
+    check("tcp count", 64, dsystrat_tcp_count());
+    check_str("tcp 0", "none", id_of(DSY_TCP, 0));
+    check_str("tcp 1", "golden:1", id_of(DSY_TCP, 1));
+    check_str("tcp 45", "golden:45", id_of(DSY_TCP, 45));
+    check_str("tcp 46", "silver:1", id_of(DSY_TCP, 46));
+    check_str("tcp 61", "silver:16", id_of(DSY_TCP, 61));
+    check_str("tcp 62", "user:alpha", id_of(DSY_TCP, 62));
+    check_str("tcp 63", "user:beta-2", id_of(DSY_TCP, 63));
+    check_str("tcp 64", "<refused>", id_of(DSY_TCP, 64));
+    check_str("tcp -1", "<refused>", id_of(DSY_TCP, -1));
+    check_str("quic 0", "none", id_of(DSY_QUIC, 0));
+    check_str("quic 1", "quic:1", id_of(DSY_QUIC, 1));
+    check_str("quic 24", "quic:24", id_of(DSY_QUIC, 24));
+    check_str("quic 25", "<refused>", id_of(DSY_QUIC, 25));
+    char small[9];
+    check("an id longer than the buffer is refused", -1, dsystrat_id(DSY_TCP, 45, small, sizeof small));
+    check("an id that fits exactly", 0, dsystrat_id(DSY_TCP, 9, small, sizeof small));
+    check_str("the exact fit", "golden:9", small);
+
+    check("find none", 0, dsystrat_find(DSY_TCP, "none"));
+    check("find golden:1", 1, dsystrat_find(DSY_TCP, "golden:1"));
+    check("find golden:45", 45, dsystrat_find(DSY_TCP, "golden:45"));
+    check("find silver:1", 46, dsystrat_find(DSY_TCP, "silver:1"));
+    check("find silver:16", 61, dsystrat_find(DSY_TCP, "silver:16"));
+    check("find user:alpha", 62, dsystrat_find(DSY_TCP, "user:alpha"));
+    check("find user:beta-2", 63, dsystrat_find(DSY_TCP, "user:beta-2"));
+    const char *bad_tcp[] = {"golden:0", "golden:46", "golden:01", "golden:+1", "golden:", "golden:1x",
+                             "silver:0", "silver:17", "user:gamma", "user:", "user:Upper", "user:broken",
+                             "Golden:1", "quic:1", "none ", "", "golden:4294967297"};
+    for (size_t i = 0; i < sizeof bad_tcp / sizeof bad_tcp[0]; i++) {
+        char what[80];
+        snprintf(what, sizeof what, "tcp refuses \"%s\"", bad_tcp[i]);
+        check(what, -1, dsystrat_find(DSY_TCP, bad_tcp[i]));
+    }
+    check("tcp refuses NULL", -1, dsystrat_find(DSY_TCP, NULL));
+    check("find quic none", 0, dsystrat_find(DSY_QUIC, "none"));
+    check("find quic:1", 1, dsystrat_find(DSY_QUIC, "quic:1"));
+    check("find quic:24", 24, dsystrat_find(DSY_QUIC, "quic:24"));
+    const char *bad_quic[] = {"quic:0", "quic:25", "quic:03", "golden:1", "user:alpha", "silver:1"};
+    for (size_t i = 0; i < sizeof bad_quic / sizeof bad_quic[0]; i++) {
+        char what[80];
+        snprintf(what, sizeof what, "quic refuses \"%s\"", bad_quic[i]);
+        check(what, -1, dsystrat_find(DSY_QUIC, bad_quic[i]));
+    }
+    drop(dir);
+}
+
+static void profiles_by_slot(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    dsystrat_load_dir(dir);
+    struct dsy_profile p, g;
+    memset(&p, 0x5a, sizeof p);
+    check("slot 0 plays", 0, dsystrat_tcp(0, &p));
+    check("slot 0 has no stage", 0, p.nstages);
+    check("slot 0 number", 0, p.number);
+    check("slot 46 plays", 0, dsystrat_tcp(46, &p));
+    dsy_golden(46, &g);
+    check_mem("slot 46 is Silver 1", &g, &p, sizeof g);
+    check("slot 62 plays", 0, dsystrat_tcp(62, &p));
+    check("slot 62 one stage", 1, p.nstages);
+    check("slot 62 multisplit", DSY_MULTISPLIT, p.stage[0].kind);
+    check_str("slot 62 cuts at 7", "7", p.stage[0].pos);
+    check("slot 63 plays", 0, dsystrat_tcp(63, &p));
+    check_str("slot 63 cuts at 1 and 9", "1,9", p.stage[0].pos);
+    check("slot 64 is refused", -1, dsystrat_tcp(64, &p));
+    check("slot -1 is refused", -1, dsystrat_tcp(-1, &p));
+    drop(dir);
+}
+
+static void a_reload_replaces_the_users(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    struct dsy_profile p;
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    dsystrat_load_dir(dir);
+    char path[300];
+    snprintf(path, sizeof path, "%s/alpha", dir);
+    unlink(path);
+    check("reload one user", 1, dsystrat_load_dir(dir));
+    check("reload tcp count", 63, dsystrat_tcp_count());
+    check_str("reload slot 62", "user:beta-2", id_of(DSY_TCP, 62));
+    check_str("reload slot 63 gone", "<refused>", id_of(DSY_TCP, 63));
+    check("reload slot 63 does not play", -1, dsystrat_tcp(63, &p));
+    check("reload find alpha", -1, dsystrat_find(DSY_TCP, "user:alpha"));
+    check("missing dir loads none", 0, dsystrat_load_dir("/nonexistent/dsystrat"));
+    check("missing dir tcp count", 62, dsystrat_tcp_count());
+    check("missing dir slot 62 does not play", -1, dsystrat_tcp(62, &p));
+    check("NULL dir loads none", 0, dsystrat_load_dir(NULL));
+    char file[300];
+    snprintf(file, sizeof file, "%s/beta-2", dir);
+    check("reload before a failed read", 1, dsystrat_load_dir(dir));
+    errno = 0;
+    check("a file in place of the dir is not read", -1, dsystrat_load_dir(file));
+    check("a file in place of the dir says why", ENOTDIR, errno);
+    check("a dir not read leaves the built-ins only", 62, dsystrat_tcp_count());
+    drop(dir);
+}
+
+static void at_most_32_users(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    char name[16], text[64];
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    for (int i = 0; i < 33; i++) {
+        snprintf(name, sizeof name, "s%02d", i);
+        snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 10 + i);
+        put(dir, name, text);
+    }
+    check("33 files load 32", 32, dsystrat_load_dir(dir));
+    check("tcp count is the memory size", DSY_MEM_MAX, dsystrat_tcp_count());
+    check("memory size", 94, DSY_MEM_MAX);
+    check_str("slot 93", "user:s31", id_of(DSY_TCP, 93));
+    check("find s32", -1, dsystrat_find(DSY_TCP, "user:s32"));
+    drop(dir);
+}
+
+static void idents(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    dsystrat_load_dir(dir);
+    struct dsy_user u;
+    struct dsy_profile g;
+    check("parse alpha", 0, dsy_user_parse("--lua-desync=multisplit:pos=7", &u));
+    check("user ident is its parse ident", 1, dsystrat_ident(62) == u.ident);
+    dsy_golden(1, &g);
+    check("golden ident", 1, dsystrat_ident(1) == dsy_profile_ident(&g));
+    dsy_golden(61, &g);
+    check("silver ident", 1, dsystrat_ident(61) == dsy_profile_ident(&g));
+    check("none has no ident", 1, dsystrat_ident(0) == 0);
+    check("past the users no ident", 1, dsystrat_ident(64) == 0);
+    int distinct = 1;
+    for (int a = 1; a < 64; a++)
+        for (int b = a + 1; b < 64; b++)
+            if (dsystrat_ident(a) == dsystrat_ident(b) || dsystrat_ident(a) == 0) distinct = 0;
+    check("every slot ident differs", 1, distinct);
+    drop(dir);
+}
+
+int main(void) {
+    ids_of_every_kind();
+    profiles_by_slot();
+    a_reload_replaces_the_users();
+    at_most_32_users();
+    idents();
+    return unit_done("dsystratmatch");
+}

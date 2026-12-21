@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "../src/desync/dsymem.h"
+#include "../src/desync/dsystrat.h"
 
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
@@ -14,6 +15,10 @@ int main(int argc, char **argv) {
     uint64_t now = at ? strtoull(at, NULL, 10) : (uint64_t)time(NULL);
     struct dsy_mem *m = dsymem_new(1024);
     if (!m) return 1;
+    uint64_t ident[DSY_MEM_MAX];
+    int nident = dsystrat_tcp_count();
+    for (int i = 0; i < nident; i++) ident[i] = dsystrat_ident(i);
+    dsymem_set_idents(m, ident, nident);
     dsymem_load(m, path, now);
     enum dsy_proto proto = DSY_TCP;
     int first = 3;
