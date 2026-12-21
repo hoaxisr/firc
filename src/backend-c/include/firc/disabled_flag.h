@@ -11,7 +11,9 @@ typedef struct firc_disabled_snapshot {
 
 /* Reads firc_disabled_path() once. A present entry, including a symlink, is
  * disabled; only ENOENT is enabled. Any other lstat error counts as disabled:
- * starting self-management when the operator may have disabled it is worse. */
+ * starting self-management when the operator may have disabled it is worse.
+ * S99firc uses shell -e, which follows symlinks, so a dangling symlink is
+ * disabled here but absent there. AWGM must create a regular marker file. */
 firc_disabled_snapshot_t firc_disabled_snapshot_read(void);
 
 #endif

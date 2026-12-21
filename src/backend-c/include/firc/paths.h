@@ -124,7 +124,8 @@
 #ifndef FIRC_TUNNELS_PATH
 #define FIRC_TUNNELS_PATH FIRC_APP_CONF_DIR "/tunnels.yaml"
 #endif
-/* Package disabled flag: S99firc does not start with it; a running fircd samples it once at startup. */
+/* Package disabled flag: S99firc uses its fixed path; opkg scripts honor FIRC_DISABLED.
+ * fircd reads it once at startup and disables self-update/self-restart for that run. */
 #ifndef FIRC_DISABLED_PATH
 #define FIRC_DISABLED_PATH FIRC_APP_CONF_DIR "/disabled"
 #endif
@@ -149,7 +150,8 @@ static inline const char *firc_hwid_path(void)
     return p != NULL && p[0] != 0 ? p : FIRC_HWID_PATH;
 }
 
-/* The package's disabled flag: FIRC_DISABLED from the environment when set, as S99firc and opkg scripts use. */
+/* The package's disabled flag: FIRC_DISABLED when set (opkg scripts and tests), else the fixed package path.
+ * S99firc always checks its fixed path and does not read this environment variable. */
 static inline const char *firc_disabled_path(void)
 {
     const char *p = getenv("FIRC_DISABLED");

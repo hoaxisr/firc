@@ -128,6 +128,11 @@ if ! sh "$DIR/run_disabled_flag_diff.sh"; then
     fail=1
 fi
 
+echo "== differential: a real daemon with the disabled flag"
+if ! sh "$DIR/run_disabled_daemon_diff.sh"; then
+    fail=1
+fi
+
 echo "== differential: HTTP API contract (vs golden)"
 if ! sh "$DIR/run_http_diff.sh"; then
     fail=1
