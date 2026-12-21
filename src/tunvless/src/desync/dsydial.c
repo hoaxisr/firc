@@ -60,6 +60,9 @@ struct dsy_sess {
     size_t out_end;
     size_t post_n;
     size_t post_off;
+    unsigned char *tail;
+    size_t tail_n;
+    size_t tail_off;
     uint8_t v6;
     uint8_t phase;
     uint8_t cat_active;
@@ -342,8 +345,41 @@ static int dsy_flush_post(struct dsy_sess *s) {
     return 0;
 }
 
+static void dsy_drop_tail(struct dsy_sess *s) {
+    free(s->tail);
+    s->tail = NULL;
+    s->tail_n = 0;
+    s->tail_off = 0;
+}
+
+static int dsy_flush_tail(struct dsy_sess *s) {
+    while (s->tail_off < s->tail_n) {
+        ssize_t w = send(s->fd, s->tail + s->tail_off, s->tail_n - s->tail_off, MSG_NOSIGNAL);
+        if (w > 0) {
+            s->tail_off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 1;
+        return -1;
+    }
+    dsy_drop_tail(s);
+    return 0;
+}
+
+static int dsy_keep_tail(struct dsy_sess *s, const unsigned char *d, size_t n) {
+    s->tail = malloc(n);
+    if (!s->tail) {
+        s->phase = PH_DEAD;
+        return SEND_FATAL;
+    }
+    memcpy(s->tail, d, n);
+    s->tail_n = n;
+    s->tail_off = 0;
+    return SEND_OK;
+}
+
 static int dsy_out_pending(const struct dsy_sess *s) {
-    return s->out_off < s->out_end || s->post_off < s->post_n;
+    return s->out_off < s->out_end || s->post_off < s->post_n || s->tail_off < s->tail_n;
 }
 
 static int dsy_passthru(struct dsy_sess *s) {
@@ -521,6 +557,7 @@ static void dsy_close(void *sess) {
     free(s->flight);
     s->flight = NULL;
     s->flight_n = 0;
+    dsy_drop_tail(s);
 }
 
 static void dsy_clear(void *sess) {
@@ -532,6 +569,9 @@ static void dsy_clear(void *sess) {
     s->out_end = 0;
     s->post_n = 0;
     s->post_off = 0;
+    s->tail = NULL;
+    s->tail_n = 0;
+    s->tail_off = 0;
     s->cat_active = 0;
     s->replay = RP_NONE;
     s->deferred = 0;
@@ -557,6 +597,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->flight = NULL;
     free(s->q);
     s->q = NULL;
+    dsy_drop_tail(s);
     s->udp = (uint8_t)(udp != 0);
     if (udp && !k->v6 && k->dport == 443) {
         s->q = malloc(sizeof *s->q);
@@ -987,7 +1028,8 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
         if (n == 0) return SEND_OK;
         ssize_t w = send(s->fd, d, n, MSG_NOSIGNAL);
         if (w == (ssize_t)n) return SEND_OK;
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return SEND_AGAIN;
+        if (w >= 0) return dsy_keep_tail(s, d + w, n - (size_t)w);
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return SEND_AGAIN;
         return SEND_FATAL;
     }
     if (n == 0 && s->deferred && !s->flight_n) {
@@ -995,10 +1037,9 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
         return SEND_REDIAL_TAKEN;
     }
     if (n == 0) return SEND_OK;
-    size_t room = DSY_FLIGHT_CAP - s->flight_n;
-    size_t take = n < room ? n : room;
-    memcpy(s->flight + s->flight_n, d, take);
-    s->flight_n += take;
+    if (n > DSY_FLIGHT_CAP - s->flight_n) return SEND_AGAIN;
+    memcpy(s->flight + s->flight_n, d, n);
+    s->flight_n += n;
     struct dsy_hello h;
     int r = dsy_hello_parse(s->flight, s->flight_n, &h);
     enum dsy_ev ev;
@@ -1029,6 +1070,7 @@ static int dsy_finish(const void *ctx, void *sess) {
     struct dsy_sess *s = sess;
     if (s->deferred && !s->flight_n) s->deferred = 0;
     if (s->phase == PH_HOLD || s->udp) return SEND_OK;
+    if (dsy_out_pending(s)) return SEND_AGAIN;
     return shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
 }
 
@@ -1078,6 +1120,16 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
             return SEND_OK;
         }
     }
+    if (s->tail_off < s->tail_n) {
+        int fr = dsy_flush_tail(s);
+        if (fr < 0) {
+            *next_ms = -2;
+            s->phase = PH_DEAD;
+            return SEND_FATAL;
+        }
+        *next_ms = 0;
+        return SEND_OK;
+    }
     if (s->phase == PH_PLAYED) {
         if (now_ms >= s->trial_due_ms) {
             *next_ms = -2;
@@ -1088,7 +1140,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         *next_ms = (int)(s->trial_due_ms - now_ms);
         return SEND_OK;
     }
-    *next_ms = -2;
+    *next_ms = s->phase == PH_DEAD ? -2 : -1;
     return SEND_OK;
 }
 
@@ -1168,6 +1220,7 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
         return 0;
     }
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    if (r == 0 && (s->phase == PH_PASS || s->phase == PH_RELAY)) return READ_CLOSED;
     if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "rst");
     if (s->phase == PH_PLAYED) {
         dsy_cat_fail(s, "rst");

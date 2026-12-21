@@ -199,6 +199,52 @@ start_peer greet
 check "passthrough_slow_hello (server speaks first) relays" OK \
     "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_SLOW" 2>&1 | tail -n 1)"
 
+CLIENT_SINK='
+import hashlib, socket, struct, sys
+s = socket.create_connection((sys.argv[1], 443), 20)
+msg = bytes(range(256)) * (int(sys.argv[2]) // 256)
+s.sendall(struct.pack("!Q", len(msg)) + msg)
+got = b""
+while True:
+    d = s.recv(4096)
+    if not d:
+        break
+    got += d
+want = ("%d %s\n" % (len(msg), hashlib.sha256(msg).hexdigest())).encode()
+print("OK" if got == want else "BAD %r" % got)
+'
+start_peer slowsink
+check "an upload to a server that reads slowly arrives whole" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_SINK" 198.18.0.5 8388608 2>&1 | tail -n 1)"
+CLIENT_HALF='
+import hashlib, socket, struct, threading
+bad = []
+def one(size):
+    try:
+        s = socket.create_connection(("198.18.0.5", 443), 20)
+        msg = bytes(range(256)) * (size // 256)
+        s.sendall(struct.pack("!Q", (1 << 64) - 1) + msg)
+        s.shutdown(socket.SHUT_WR)
+        got = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            got += d
+        if got != ("%d %s\n" % (len(msg), hashlib.sha256(msg).hexdigest())).encode():
+            bad.append(size)
+    except Exception:
+        bad.append(size)
+ts = [threading.Thread(target=one, args=(k * 4096,)) for k in range(1, 65)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+print("OK" if not bad else "BAD %d of 64" % len(bad))
+'
+check "half-closed uploads to a server that reads slowly get the whole answer" OK \
+    "$(ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_HALF" 2>&1 | tail -n 1)"
+
 check "no profile is recorded for the passthrough flows" 0 \
     "$(python3 -I "$HERE/dsymemdump.py" "$tmp/mem.bin" dsd.test total 2>/dev/null)"
 
@@ -816,6 +862,47 @@ tun_case() {
 }
 tun_case memtun 4660 tun_path_flow_desynced_and_learns
 tun_case memtun0 0 tun_path_mark0
+
+rm -f "$tmp/memsink.bin"
+start_tun "$tmp/memsink.bin"
+ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0
+ip netns exec dsd-r ip route replace 10.78.0.0/24 dev dsd0 table 100
+start_peer slowsink
+check "an upload through the TUN device to a server that reads slowly arrives whole" OK \
+    "$(ip netns exec dsd-c timeout 60 python3 -I -c "$CLIENT_SINK" 10.78.0.2 262144 2>&1 | tail -n 1)"
+stop_tun
+
+CLIENT_BIGHELD='
+import socket, time
+s = socket.create_connection(("10.78.0.2", 443), 10)
+head = b"\x16\x03\x01\x40\x00\x01\x00\x3f\xfc" + bytes(7991)
+rest = bytes((i * 7) & 255 for i in range(40000))
+s.sendall(head)
+time.sleep(0.3)
+s.sendall(rest)
+want = head + rest
+got = b""
+s.settimeout(5)
+try:
+    while len(got) < len(want):
+        d = s.recv(65536)
+        if not d:
+            break
+        got += d
+except Exception:
+    pass
+print("OK" if got == want else "BAD %d of %d" % (len(got), len(want)))
+'
+rm -f "$tmp/membig.bin"
+start_tun "$tmp/membig.bin"
+ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0
+ip netns exec dsd-r ip route replace 10.78.0.0/24 dev dsd0 table 100
+ip netns exec dsd-c ip route change 10.78.0.0/24 via 10.77.0.2 initcwnd 40
+start_peer plain
+check "a TUN batch past the held hello's buffer reaches the server whole" OK \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_BIGHELD" 2>&1 | tail -n 1)"
+ip netns exec dsd-c ip route change 10.78.0.0/24 via 10.77.0.2
+stop_tun
 
 : >"$tmp/tun.log"
 start_tun "$tmp/nodir/mem.bin"

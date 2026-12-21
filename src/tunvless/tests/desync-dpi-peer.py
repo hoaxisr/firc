@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import os
 import socket
 import ssl
@@ -333,6 +334,26 @@ def greet_plain(c):
         pass
 
 
+def slowsink(c):
+    time.sleep(1.0)
+    head = b""
+    while len(head) < 8:
+        d = c.recv(8 - len(head))
+        if not d:
+            return
+        head += d
+    want = struct.unpack("!Q", head)[0]
+    h, n = hashlib.sha256(), 0
+    while n < want:
+        d = c.recv(min(2048, want - n))
+        if not d:
+            break
+        h.update(d)
+        n += len(d)
+        time.sleep(0.0005)
+    c.sendall(("%d %s\n" % (n, h.hexdigest())).encode())
+
+
 def send_alert(c):
     try:
         c.recv(65536)
@@ -502,6 +523,8 @@ def handle(c, n):
             greet_plain(c)
         elif mode == "plain":
             echo_plain(c)
+        elif mode == "slowsink":
+            slowsink(c)
         else:
             echo_tls(c)
     finally:
@@ -519,6 +542,8 @@ def main():
     fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
     srv = socket.socket(fam, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if mode == "slowsink":
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     srv.bind((ip, port))
     srv.listen(16)
     print("READY", flush=True)
