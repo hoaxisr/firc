@@ -967,7 +967,6 @@ static bool restart_ran(const daemon_t *d) {
     return access(path, F_OK) == 0;
 }
 
-/* Catches: restart through the Unix API spawning S99 when the disabled flag was present at startup. */
 TEST restart_is_refused_on_unix_when_disabled_flag_was_present_at_start(void) {
     static daemon_t d;
     ASSERT(daemon_up_with_mode(&d, g_api, FIRC_UPDATE_DOWNLOAD_PREFIX, "0.1.3", FIRC_TARGET, 1, NULL, true));

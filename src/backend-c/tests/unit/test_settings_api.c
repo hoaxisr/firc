@@ -945,7 +945,6 @@ TEST restart_answers_202_then_runs_the_script(void) {
     PASS();
 }
 
-/* Catches: restart through the TCP API spawning S99 when the disabled flag was present at startup. */
 TEST restart_is_refused_when_disabled_flag_was_present_at_start(void) {
     harness_t *h = harness_start_tuned_mode(NULL, 0, "127.0.0.1", TEST_PORT, true, 0, true);
     ASSERT(h != NULL);

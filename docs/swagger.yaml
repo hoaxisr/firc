@@ -3792,11 +3792,8 @@ paths:
         update is downloaded, checked or installed (opkg restarts the daemon
         itself). If the
         script did not start or did not stop the daemon, the journal says so
-        and the request can be repeated. If the package's disabled flag
-        (`/opt/etc/firc/disabled`) was present when the daemon started, it never
-        self-restarts: the route answers 403 and starts nothing, through both
-        the Unix API and the WebUI. Creating or removing the flag while the
-        daemon runs does not change this until the next start.
+        and the request can be repeated. A daemon started while
+        `/opt/etc/firc/disabled` exists answers 403 and starts nothing.
       produces:
       - application/json
       responses:
@@ -3805,9 +3802,7 @@ paths:
           schema:
             $ref: '#/definitions/types.RestartRes'
         "403":
-          description: >-
-            Forbidden -- the package's disabled flag was present when the
-            daemon started, so self-restart is disabled for this run
+          description: Forbidden -- the daemon started with the disabled flag
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "409":
@@ -3832,13 +3827,8 @@ paths:
         last check for a newer release on GitHub. Asks nothing of GitHub:
         the check is the one held since the last POST
         /system/update/check or daily check, and is gone after a restart.
-        If the package's disabled flag (`/opt/etc/firc/disabled`) was present
-        when the daemon started, it creates no updater, worker or daily-check
-        timer; every /system/update* route answers 503 for that run. Creating
-        or removing the flag while the daemon runs takes effect only after the
-        next start. External managers must create a regular file (not a
-        symlink): S99firc's shell -e follows symlinks while the daemon's lstat
-        treats a dangling symlink as disabled.
+        A daemon started while `/opt/etc/firc/disabled` exists has no updater:
+        every /system/update* route answers 503.
       produces:
       - application/json
       responses:

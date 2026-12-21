@@ -1,8 +1,4 @@
 #!/bin/sh
-# Starts the real fircd with and without the package's disabled flag: the flag
-# present at startup must leave the updater uncreated and refuse self-restart,
-# and a later create/remove must not change the decision until the next start.
-# Needs root, iptables and /run/firc, like run_http_diff.sh.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_C_DIR="$(cd "$DIR/../.." && pwd)"

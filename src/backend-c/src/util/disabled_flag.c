@@ -5,12 +5,9 @@
 
 #include "firc/paths.h"
 
-firc_disabled_snapshot_t firc_disabled_snapshot_read(void)
+bool firc_disabled_flag_present(void)
 {
-    const firc_disabled_snapshot_t enabled = {.disabled = false};
-    const firc_disabled_snapshot_t disabled = {.disabled = true};
-    const char *path = firc_disabled_path();
     struct stat st;
-    if (lstat(path, &st) == 0) { return disabled; }
-    return errno == ENOENT ? enabled : disabled;
+    if (stat(firc_disabled_path(), &st) == 0) { return true; }
+    return errno != ENOENT;
 }
