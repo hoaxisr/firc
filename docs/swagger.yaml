@@ -999,6 +999,10 @@ definitions:
   types.GroupList:
     description: 'A list a group takes rules from in addition to its own. The rules themselves are not here -- they are read a page at a time through GET /api/v1/groups/{groupID}/lists/{listID}/rules.'
     properties:
+      fetchVia:
+        description: 'The route the list is downloaded through, always answered and required in a request. wan -- the router''s own route. group -- the group''s own route: its sockets carry the group''s mark, so the fetch leaves by the group''s active interface, and every host it connects to, redirects included, is resolved by the group''s DNS (A, plus AAAA when the group carries IPv6; within 5 s, never the system resolver); while the group is not routed the fetch fails ("the group''s interface is not up"), a host its DNS does not resolve fails it ("the group''s DNS did not resolve <host>"), a group that stops being routed mid-download cuts the transfer, and the list keeps its rules. A tunnel id -- through that firc tunnel (a disabled or desync one included). iface:<name> -- through an interface that is not a firc tunnel device. Exact and case-sensitive. Absent, not a string or none of these is 400 "fetchVia must be wan, group, a tunnel id or iface:<name>"; group on a group whose interface is block, dns or hosts is 400; a tunnel id no tunnel has is 400 "group "<name>" fetches a list through tunnel <id>, which is not there"; iface: naming a firc tunnel device is 400 "use the tunnel id, not its device"; each with field lists.fetchVia. A change re-queues the list''s fetch.'
+        example: wan
+        type: string
       id:
         description: 'The list''s id within its group, 8 hex characters. In a request it names the live list this item is: absent, the live list with the same url is meant (unless another item names that list''s id), else a new list with an id of its own; an id no live list has is a new list keeping that id. Not 8 hex is 400 "invalid list id".'
         example: 0a1b2c3d
@@ -1054,10 +1058,8 @@ definitions:
       url:
         example: https://example.com/list.txt
         type: string
-      viaGroup:
-        default: false
-        description: 'Download the list through the group''s own route: its sockets carry the group''s mark, so the fetch leaves by the group''s active interface, and every host it connects to, redirects included, is resolved by the group''s DNS (A, plus AAAA when the group carries IPv6; within 5 s, never the system resolver); while the group is not routed the fetch fails ("the group''s interface is not up"), a host its DNS does not resolve fails it ("the group''s DNS did not resolve <host>"), a group that stops being routed mid-download cuts the transfer, and the list keeps its rules. Answered only when true. Absent in a request is false; anything but a boolean is 400 with field lists.viaGroup; true on a group whose interface is block, dns or hosts is 400 with field lists.viaGroup. A change re-queues the list''s fetch.'
-        type: boolean
+    required:
+    - fetchVia
     type: object
   types.GroupReq:
     properties:
@@ -3387,7 +3389,11 @@ paths:
         name: url
         required: true
         type: string
-      - description: 'A group id: the list is downloaded through that group''s route and its host resolved by that group''s DNS, as a list with viaGroup is'
+      - description: 'The route to download through, as a list''s `fetchVia`: `wan` (the default), `group` (needs `group`), a tunnel id or `iface:<name>`. A tunnel or interface route is the one saved lists and subscriptions use: its host is resolved by the route''s DNS and the download holds the route until it ends. A route nothing saved uses yet is not set up, and the preview is refused with 409 instead of going by the WAN'
+        in: query
+        name: via
+        type: string
+      - description: 'With `via=group` only, and required there: the group id; the list is downloaded through that group''s route and its host resolved by that group''s DNS, as a list with fetchVia group is'
         in: query
         name: group
         type: string
@@ -3403,11 +3409,15 @@ paths:
           schema:
             $ref: '#/definitions/types.SubPreviewRes'
         "400":
-          description: 'Bad Request -- no `url`, `invalid group id`, or a `group` whose interface is block, dns or hosts (it downloads no list through itself); `hosts=true` only changes the count in the answer and never refuses'
+          description: 'Bad Request -- no `url`, a `via` that is not a fetchVia value, `group is required for fetchVia group`, `group is only for fetchVia group`, `invalid group id`, or a `group` whose interface is block, dns or hosts (it downloads no list through itself); `hosts=true` only changes the count in the answer and never refuses'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "404":
           description: 'Not Found -- `group not exist`'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- `save to check through this route`: the tunnel or interface in `via` has no route yet, because nothing saved downloads through it (nothing was fetched)'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":
@@ -3415,11 +3425,11 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "502":
-          description: 'Bad Gateway -- the list did not download, `the group''s interface is not up`, or `the group''s DNS did not resolve <host>` (nothing was fetched)'
+          description: 'Bad Gateway -- the list did not download, `the group''s interface is not up`, the reason a tunnel or interface route is not up, `the group''s DNS did not resolve <host>` or `the route''s DNS did not resolve <host>` (nothing was fetched)'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "503":
-          description: 'Service Unavailable -- two previews are already running (`too many list previews at once`)'
+          description: 'Service Unavailable -- two previews are already running (`too many list previews at once`), or the daemon is stopping and takes no tunnel or interface preview (`fetch routes are closing`)'
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Preview a list by URL'
@@ -4516,7 +4526,7 @@ paths:
           schema:
             $ref: '#/definitions/types.TunnelsRes'
         "400":
-          description: Bad Request
+          description: 'Bad Request -- a field of the set is refused (field and tunnel name it); or, with field tunnels and tunnel null, the set drops a tunnel a group''s list fetches through ("group <name> fetches a list through tunnel <id>") or gives a tunnel the device a group''s list names as iface:<device> ("group <name> fetches a list through interface <device>, which becomes tunnel <id>''s device: use the tunnel id")'
           schema:
             $ref: '#/definitions/types.TunnelErrorRes'
         "500":

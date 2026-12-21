@@ -4807,7 +4807,7 @@ static int record_fetch_mark(int fd, int level, int name, const void *val, sockl
     return setsockopt(fd, level, name, val, len);
 }
 
-TEST a_via_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
+TEST a_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
     locked_app_t l;
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
@@ -4829,7 +4829,7 @@ TEST a_via_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, "http://127.0.0.1:1/v");
     ASSERT(list != NULL);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
@@ -5284,11 +5284,11 @@ static bool group_change_between_route_and_fetch(bool disable, int *accepted, ch
     sem_init(&k.done, 0, 0);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     if (disable) {
         k.edit = activation_group(1, "a.example", NULL, NULL);
         firc_group_list_t *kl = test_group_add_list_at(k.edit, url);
-        kl->via_group = true;
+        snprintf(kl->fetch_via, sizeof kl->fetch_via, "group");
         kl->id = list->id;
         k.edit->enable = false;
     }
@@ -5351,7 +5351,7 @@ TEST a_group_turned_off_mid_download_cuts_its_list_transfer(void) {
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
     ASSERT(list != NULL);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     firc_id_t list_id = list->id;
     ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
     pthread_t th;
@@ -5361,7 +5361,7 @@ TEST a_group_turned_off_mid_download_cuts_its_list_transfer(void) {
     sleep_ms(100);
     firc_group_t *off = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *off_list = test_group_add_list_at(off, url);
-    off_list->via_group = true;
+    snprintf(off_list->fetch_via, sizeof off_list->fetch_via, "group");
     off_list->id = list_id;
     off->enable = false;
     group_edit_t e = {.app = l.app, .g = off};
@@ -5414,7 +5414,7 @@ static bool stalled_up(stalled_rig_t *r, bool via) {
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, r->url);
-    list->via_group = via;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "%s", via ? "group" : "wan");
     r->list_id = list->id;
     firc_id_t gid = {{1, 1, 1, 1}};
     if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
@@ -5548,7 +5548,7 @@ TEST a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again(voi
     snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     list->has_body_hash = true;
     list->interval = 86400;
     list_probe_t p = {.app = l.app, .list_id = list->id};
@@ -5674,7 +5674,7 @@ static bool late_up(late_rig_t *r) {
     snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     list->interval = 86400;
     list->failed_fetches = 1;
     if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
@@ -5757,7 +5757,7 @@ static void list_set_on_loop(firc_loop_t *loop, void *ud) {
     list_set_t *p = ud;
     firc_group_list_t *l = firc_ruleset_group(firc_app_find_group_by_id(p->app, (firc_id_t){{1, 1, 1, 1}}))->lists[p->at];
     if (p->error != NULL) {
-        l->via_group = p->via;
+        snprintf(l->fetch_via, sizeof l->fetch_via, "%s", p->via ? "group" : "wan");
         l->sync_state = FIRC_SUB_SYNC_ERROR;
         snprintf(l->sync_error, sizeof l->sync_error, "%s", p->error);
     }
@@ -5779,7 +5779,7 @@ static void republish_and_settle(firc_loop_t *loop, firc_app_t *app) {
     sleep_ms(300);
 }
 
-TEST a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group(void) {
+TEST a_republish_requeues_only_a_not_up_group_list_of_a_routed_group(void) {
     locked_app_t l;
     firc_loop_t *loop = NULL;
     ASSERT(two_list_worker_up(&l, &loop, "http://127.0.0.1:1/a"));
@@ -5827,20 +5827,20 @@ TEST a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group(void) {
     PASS();
 }
 
-TEST turning_via_group_on_mid_download_queues_the_list_again(void) {
+TEST turning_fetch_via_group_on_mid_download_queues_the_list_again(void) {
     stalled_rig_t r;
     ASSERT(stalled_up(&r, false));
     firc_group_t *flip = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *flip_list = test_group_add_list_at(flip, r.url);
     flip_list->id = r.list_id;
-    flip_list->via_group = true;
+    snprintf(flip_list->fetch_via, sizeof flip_list->fetch_via, "group");
     group_edit_t e = {.app = r.l.app, .g = flip};
     while (firc_loop_post(r.loop, apply_group_edit, &e) != FIRC_OK) { sched_yield(); }
     sleep_ms(300);
     const firc_group_list_t *now = stalled_stop(&r);
     uint64_t seq = now->sync_seq;
     firc_sub_sync_state_t state = now->sync_state;
-    bool via = now->via_group;
+    bool via = strcmp(now->fetch_via, "group") == 0;
     stalled_down(&r);
     ASSERT(r.part);
     ASSERT(via);
@@ -8612,10 +8612,8 @@ static firc_err_t refresh_list_at(locked_app_t *l, size_t at, const char *const 
         firc_sub_rules_push(&ev->rules, want[i], FIRC_RULE_SUBNET, true, test_random_id());
     }
     memset(ev->hash, (int)n + 1, sizeof(ev->hash));
-    bool changed = false;
-    firc_err_t err = firc_app_apply_sync_result(l->app, ev, 1000, &changed);
-    firc_sub_event_free(ev);
-    return err;
+    firc_app_on_sync_event(l->app, ev, 1000);
+    return g->lists[at]->sync_state == FIRC_SUB_SYNC_ERROR ? FIRC_ERR_STATE : FIRC_OK;
 }
 
 static firc_err_t refresh_list(locked_app_t *l, const char *const *want, size_t n) {
@@ -14480,17 +14478,17 @@ int main(int argc, char **argv) {
     RUN_TEST(a_syncs_progress_does_not_interrupt_the_pass);
     RUN_TEST(a_lists_bookkeeping_does_not_interrupt_the_pass);
     RUN_TEST(request_sync_group_queues_every_list);
-    RUN_TEST(a_via_group_list_saved_into_a_live_group_fetches_on_its_mark);
+    RUN_TEST(a_group_list_saved_into_a_live_group_fetches_on_its_mark);
     RUN_TEST(a_group_turned_off_mid_download_cuts_its_list_transfer);
     RUN_TEST(a_group_turned_off_between_its_route_and_the_fetch_gets_no_connection);
     RUN_TEST(a_tunnel_going_down_mid_download_does_not_cut_the_list);
     RUN_TEST(a_group_turned_off_leaves_its_plain_list_download_alone);
-    RUN_TEST(turning_via_group_on_mid_download_queues_the_list_again);
+    RUN_TEST(turning_fetch_via_group_on_mid_download_queues_the_list_again);
     RUN_TEST(a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again);
     RUN_TEST(a_not_up_error_landing_after_the_group_is_back_is_fetched_again);
     RUN_TEST(a_second_outage_after_the_late_requeue_is_fetched_again);
     RUN_TEST(a_not_up_error_on_a_routed_group_is_requeued_only_once);
-    RUN_TEST(a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group);
+    RUN_TEST(a_republish_requeues_only_a_not_up_group_list_of_a_routed_group);
     RUN_TEST(a_routed_group_republished_between_its_route_and_the_fetch_still_fetches);
     RUN_TEST(request_sync_group_tries_every_list_before_its_error);
     RUN_TEST(in_view_routed_and_the_chain_name_say_what_the_kernel_has);

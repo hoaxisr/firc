@@ -10,7 +10,9 @@
 #include <curl/curl.h>
 
 #include "firc/bytebuf.h"
+#include "firc/fetchvia.h"
 #include "firc/json.h"
+#include "firc/mark.h"
 #include "firc/sub_fetch.h"
 #include "firc/sub_worker.h"
 #include "firc/subparse.h"
@@ -111,14 +113,16 @@ struct list_preview {
     pthread_t thread;
     char *url;
     uint32_t mark;
+    uint32_t field;
     firc_id_t group_id;
-    bool via;
+    firc_via_kind_t via;
+    char target[FIRC_FETCH_VIA_CAP];
     bool hosts;
-    firc_http_deferred_t *pending; /* loop thread only; NULL once released or on a failed defer */
+    firc_http_deferred_t *pending;
     firc_cancel_t *cancel;
     atomic_bool cut;
-    atomic_bool stopping; /* set only by the stop: the thread then gives up retrying a refused post */
-    bool posted; /* owned by the thread until posted, then the loop; read by the stop only after the join */
+    atomic_bool stopping;
+    bool posted;
     bool joined;
     int status;
     uint8_t *body;
@@ -159,7 +163,6 @@ static void preview_set(list_preview_t *p, int status, cJSON *obj) {
 
 static void preview_done(firc_loop_t *loop, void *ud);
 
-/* only reached after the stop took the preview off its list, joined the thread and dropped the answer */
 static void preview_drop(void *ud) {
     list_preview_t *p = ud;
     if (!p->joined) {
@@ -177,7 +180,10 @@ static bool preview_connect_ok(void *ud) {
 
 static bool preview_resolve(void *ud, const char *host, char *addrs, size_t cap) {
     list_preview_t *p = ud;
-    return firc_app_resolve_via_group(p->ctx->app, p->group_id, host, p->cancel, addrs, cap);
+    if (p->via == FIRC_VIA_GROUP) {
+        return firc_app_resolve_via_group(p->ctx->app, p->group_id, host, p->cancel, addrs, cap);
+    }
+    return firc_app_resolve_via_route(p->ctx->app, p->target, p->mark, p->cancel, host, addrs, cap);
 }
 
 static void *preview_thread(void *arg) {
@@ -187,11 +193,12 @@ static void *preview_thread(void *arg) {
     long status = 0;
     char errbuf[CURL_ERROR_SIZE] = "";
     firc_sub_fetch_route_t route = {.mark = p->mark};
-    if (p->via) {
+    if (p->via != FIRC_VIA_WAN) {
         route.resolve_host = preview_resolve;
         route.connect_ok = preview_connect_ok;
         route.resolve_ud = p;
     }
+    if (p->via == FIRC_VIA_TUNNEL || p->via == FIRC_VIA_IFACE) { route.dns = "the route's DNS"; }
     p->fetch_err = firc_sub_fetch_list_opts(p->url, FIRC_SUB_FETCH_MAX_BODY_BYTES, &body, &body_len,
                                             preview_progress, p, &status, errbuf, sizeof errbuf, &route);
     p->parse_err = FIRC_OK;
@@ -217,7 +224,6 @@ static void *preview_thread(void *arg) {
     }
     free(body);
 
-    /* nothing of p is touched after a post the loop took; a full queue is waited out, not given up on */
     p->posted = true;
     while (firc_loop_post_with_drop(p->loop, preview_done, p, preview_drop) != FIRC_OK) {
         if (atomic_load(&p->stopping)) {
@@ -235,17 +241,19 @@ static void preview_unlink(firc_groups_ctx_t *ctx, list_preview_t *p) {
         if (*link == p) {
             *link = p->next;
             ctx->n_previews--;
+            if (p->field != 0 && ctx->via_idle != NULL) { ctx->via_idle(ctx->via_idle_ud); }
             return;
         }
     }
 }
 
-/* loop thread; the join is short since the thread has already posted and is on its way out */
 static void preview_done(firc_loop_t *loop, void *ud) {
     (void)loop;
     list_preview_t *p = ud;
-    pthread_join(p->thread, NULL);
-    p->joined = true;
+    if (!p->joined) {
+        pthread_join(p->thread, NULL);
+        p->joined = true;
+    }
     preview_unlink(p->ctx, p);
     if (p->fetch_err != FIRC_OK && p->fetch_err != FIRC_ERR_CANCELED) {
         FIRC_WARN("failed to fetch a list to preview: %s", firc_err_str(p->fetch_err));
@@ -265,9 +273,21 @@ static void preview_client_left(void *ud) {
     firc_cancel_raise(p->cancel);
 }
 
-static bool preview_mark(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res, uint32_t *mark) {
+typedef struct preview_route {
+    firc_via_kind_t via;
+    const char *target;
+    firc_id_t group_id;
+    uint32_t mark;
+    uint32_t field;
+} preview_route_t;
+
+static bool preview_group_mark(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res,
+                               preview_route_t *r) {
     const char *group = firc_http_req_query(req, "group");
-    if (group == NULL) { return true; }
+    if (group == NULL) {
+        firc_http_res_write_error(res, 400, "group is required for fetchVia group");
+        return false;
+    }
     firc_id_t id;
     if (firc_id_parse(group, &id) != FIRC_OK) {
         firc_http_res_write_error(res, 400, "invalid group id");
@@ -283,11 +303,48 @@ static bool preview_mark(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http
         firc_http_res_write_error(res, 400, "a block, dns or hosts group downloads no list through itself");
         return false;
     }
-    if (!firc_app_group_fetch_mark(ctx->app, id, mark)) {
+    if (!firc_app_group_fetch_mark(ctx->app, id, &r->mark)) {
         firc_http_res_write_error(res, 502, FIRC_SUB_WHY_GROUP_DOWN);
         return false;
     }
+    r->group_id = id;
     return true;
+}
+
+static bool preview_target_mark(firc_groups_ctx_t *ctx, firc_http_res_t *res, preview_route_t *r) {
+    char why[128];
+    uint32_t field = 0;
+    if (!firc_app_via_route_of(ctx->app, r->target, &field, why, sizeof why)) {
+        firc_http_res_write_error(res, 409, "save to check through this route");
+        return false;
+    }
+    if (field == 0) {
+        firc_http_res_write_error(res, 502, why);
+        return false;
+    }
+    r->field = field;
+    r->mark = field | FIRC_MARK_HANDLED;
+    return true;
+}
+
+static bool preview_route(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res, preview_route_t *r) {
+    const char *via = firc_http_req_query(req, "via");
+    r->target = via != NULL ? via : "wan";
+    if (!firc_fetch_via_parse(r->target, &r->via)) {
+        firc_http_res_write_error(res, 400, "fetchVia must be wan, group, a tunnel id or iface:<name>");
+        return false;
+    }
+    if (r->via != FIRC_VIA_GROUP && firc_http_req_query(req, "group") != NULL) {
+        firc_http_res_write_error(res, 400, "group is only for fetchVia group");
+        return false;
+    }
+    if ((r->via == FIRC_VIA_TUNNEL || r->via == FIRC_VIA_IFACE) && ctx->targets_closed) {
+        firc_http_res_write_error(res, 503, "fetch routes are closing");
+        return false;
+    }
+    if (r->via == FIRC_VIA_GROUP) { return preview_group_mark(ctx, req, res, r); }
+    if (r->via == FIRC_VIA_WAN) { return true; }
+    return preview_target_mark(ctx, res, r);
 }
 
 static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
@@ -297,8 +354,8 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         firc_http_res_write_error(res, 400, "list url is required");
         return;
     }
-    uint32_t mark = 0;
-    if (!preview_mark(ctx, req, res, &mark)) { return; }
+    preview_route_t route = {0};
+    if (!preview_route(ctx, req, res, &route)) { return; }
     if (ctx->n_previews >= FIRC_LIST_PREVIEW_MAX) {
         firc_http_res_write_error(res, 503, "too many list previews at once");
         return;
@@ -314,10 +371,12 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         return;
     }
     p->ctx = ctx;
-    p->mark = mark;
-    p->via = mark != 0;
+    p->mark = route.mark;
+    p->field = route.field;
+    p->via = route.via;
+    p->group_id = route.group_id;
+    snprintf(p->target, sizeof p->target, "%s", route.target);
     p->hosts = firc_http_req_query_is_true(req, "hosts");
-    if (p->via) { (void)firc_id_parse(firc_http_req_query(req, "group"), &p->group_id); }
     p->loop = firc_http_res_loop(res);
 
     atomic_init(&p->stopping, false);
@@ -327,7 +386,6 @@ static void handle_preview(firc_http_req_t *req, firc_http_res_t *res, void *ud)
         firc_http_res_write_error(res, 500, "failed to start the preview");
         return;
     }
-    /* after the thread starts: its result posts to this loop, so it cannot arrive before pending is set */
     p->next = ctx->previews;
     ctx->previews = p;
     ctx->n_previews++;
@@ -613,29 +671,48 @@ static void handle_get_sync_events(firc_http_req_t *req, firc_http_res_t *res, v
 static void previews_route_changed(void *ud) {
     firc_groups_ctx_t *ctx = ud;
     for (list_preview_t *p = ctx->previews; p != NULL; p = p->next) {
-        if (p->via && !atomic_load(&p->cut) && !firc_app_group_still_routed(ctx->app, p->group_id, p->mark)) {
+        if (p->via == FIRC_VIA_GROUP && !atomic_load(&p->cut) &&
+            !firc_app_group_still_routed(ctx->app, p->group_id, p->mark)) {
             atomic_store(&p->cut, true);
             firc_cancel_raise(p->cancel);
         }
     }
 }
 
+static void preview_stop(firc_groups_ctx_t *ctx, list_preview_t *p) {
+    atomic_store(&p->stopping, true);
+    firc_cancel_raise(p->cancel);
+    pthread_join(p->thread, NULL);
+    p->joined = true;
+    preview_unlink(ctx, p);
+    firc_http_deferred_drop(p->pending);
+    p->pending = NULL;
+    if (!p->posted) { preview_free(p); }
+}
+
+bool firc_groups_preview_holds(const firc_groups_ctx_t *ctx, uint32_t mark) {
+    if (ctx == NULL || mark == 0) { return false; }
+    for (const list_preview_t *p = ctx->previews; p != NULL; p = p->next) {
+        if (p->field == mark) { return true; }
+    }
+    return false;
+}
+
+void firc_groups_cut_target_previews(firc_groups_ctx_t *ctx) {
+    if (ctx == NULL) { return; }
+    ctx->targets_closed = true;
+    list_preview_t *p = ctx->previews;
+    while (p != NULL) {
+        list_preview_t *next = p->next;
+        if (p->field != 0) { preview_stop(ctx, p); }
+        p = next;
+    }
+}
+
 void firc_groups_api_close_streams(firc_groups_ctx_t *ctx) {
     if (ctx == NULL) { return; }
     if (ctx->app != NULL) { firc_app_set_route_listener(ctx->app, NULL, NULL); }
-    /* previews first: each fetch is called off and joined so nothing posts to the loop afterward */
-    while (ctx->previews != NULL) {
-        list_preview_t *p = ctx->previews;
-        ctx->previews = p->next;
-        ctx->n_previews--;
-        atomic_store(&p->stopping, true);
-        firc_cancel_raise(p->cancel);
-        pthread_join(p->thread, NULL);
-        p->joined = true;
-        firc_http_deferred_drop(p->pending);
-        p->pending = NULL;
-        if (!p->posted) { preview_free(p); }
-    }
+    while (ctx->previews != NULL) { preview_stop(ctx, ctx->previews); }
     firc_list_catalog_close(ctx);
     while (ctx->subscribers != NULL) {
         list_subscriber_t *e = ctx->subscribers;

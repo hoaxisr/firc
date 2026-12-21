@@ -100,6 +100,7 @@ firc_resolve_router_t *firc_resolve_router_new(firc_dns_pipeline_t *pipeline);
 void firc_resolve_router_free(firc_resolve_router_t *r);
 /* Takes t->items and zeroes *t. Loop thread. */
 void firc_resolve_router_publish(firc_resolve_router_t *r, firc_resolve_table_t *t);
+void firc_resolve_router_drop_fetch(firc_resolve_router_t *r);
 const firc_resolve_table_t *firc_resolve_router_table(const firc_resolve_router_t *r);
 bool firc_resolve_router_route(const firc_resolve_router_t *r, firc_id_t id, firc_resolve_route_t *out);
 

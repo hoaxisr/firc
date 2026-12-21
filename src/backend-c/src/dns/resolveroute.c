@@ -395,6 +395,16 @@ void firc_resolve_router_publish(firc_resolve_router_t *r, firc_resolve_table_t 
     firc_resolve_table_free(&old);
 }
 
+void firc_resolve_router_drop_fetch(firc_resolve_router_t *r)
+{
+    if (r == NULL) { return; }
+    size_t k = 0;
+    for (size_t i = 0; i < r->table.n; i++) {
+        if (!r->table.items[i].fetch) { r->table.items[k++] = r->table.items[i]; }
+    }
+    r->table.n = k;
+}
+
 const firc_resolve_table_t *firc_resolve_router_table(const firc_resolve_router_t *r)
 {
     return r != NULL ? &r->table : NULL;

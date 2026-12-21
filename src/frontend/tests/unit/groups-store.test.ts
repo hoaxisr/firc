@@ -5,6 +5,7 @@ import {
   cloneGroupsWithNewIds,
   prependGroups,
   prependRules,
+  refusedListRows,
   restoreGroupRulesOrder,
   sortGroupRules,
   toConfigPayload,
@@ -139,10 +140,26 @@ describe("Groups data API", () => {
     assert.strictEqual(hosts.resolve.fallback, false);
   });
 
-  it("sends no viaGroup and no cloudflare for a group on block or dns", () => {
+  it("puts a refusal on the rows of the tunnel it names, else on the missing rows", () => {
+    const rows = [
+      { key: "a", fetchVia: "t9" },
+      { key: "b", fetchVia: "gone" },
+      { key: "c", fetchVia: "wan" },
+      { key: "d", fetchVia: "t9" },
+    ];
+    const missing = (row: { fetchVia: string }) => row.fetchVia === "gone";
+    const named = 'group "My VPN" fetches a list through tunnel t9, which is not there';
+    assert.deepStrictEqual(refusedListRows(named, rows, missing), ["a", "d"]);
+    assert.deepStrictEqual(refusedListRows(named.replace("t9", "t8"), rows, missing), ["b"]);
+    assert.deepStrictEqual(refusedListRows("use the tunnel id, not its device", rows, missing), [
+      "b",
+    ]);
+  });
+
+  it("turns a group route into the WAN and keeps a tunnel route on block or dns", () => {
     const lists = [
-      { id: "l1", url: "https://a.example/l", interval: 3600, viaGroup: true },
-      { id: "l2", url: "https://b.example/l", interval: 3600 },
+      { id: "l1", url: "https://a.example/l", interval: 3600, fetchVia: "group" },
+      { id: "l2", url: "https://b.example/l", interval: 3600, fetchVia: "tunnel1" },
     ];
     const on = (id: string, iface: string | string[]) =>
       ({ ...makeGroup(id, []), interface: iface, cloudflare: true, lists }) as unknown as Group;
@@ -154,13 +171,16 @@ describe("Groups data API", () => {
     for (const g of payload.groups.slice(0, 2) as any[]) {
       assert.strictEqual("cloudflare" in g, false);
       assert.deepStrictEqual(g.lists, [
-        { id: "l1", url: "https://a.example/l", interval: 3600 },
-        { id: "l2", url: "https://b.example/l", interval: 3600 },
+        { id: "l1", url: "https://a.example/l", interval: 3600, fetchVia: "wan" },
+        { id: "l2", url: "https://b.example/l", interval: 3600, fetchVia: "tunnel1" },
       ]);
     }
     const kept = payload.groups[2] as any;
     assert.strictEqual(kept.cloudflare, true);
-    assert.strictEqual(kept.lists[0].viaGroup, true);
-    assert.strictEqual(lists[0].viaGroup, true);
+    assert.deepStrictEqual(
+      kept.lists.map((l: any) => l.fetchVia),
+      ["group", "tunnel1"],
+    );
+    assert.strictEqual(lists[0].fetchVia, "group");
   });
 });

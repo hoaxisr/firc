@@ -42,6 +42,7 @@ void firc_sub_event_free(firc_sub_event_t *ev)
 typedef struct job_state {
     firc_cancel_t *cut;
     _Atomic uint32_t mark;
+    _Atomic bool targets_off;
 } job_state_t;
 
 typedef struct run_ctx {
@@ -51,6 +52,7 @@ typedef struct run_ctx {
     firc_sub_event_fn emit;
     void *ud;
     uint64_t last_ms;
+    uint32_t mark;
 } run_ctx_t;
 
 static uint64_t mono_ms(void)
@@ -91,15 +93,16 @@ static void post(run_ctx_t *c, firc_sub_event_t *ev)
     }
 }
 
+static bool job_cut(const run_ctx_t *c);
+
 static bool fetch_progress(void *ud, size_t bytes, size_t total)
 {
     run_ctx_t *c = ud;
     if (firc_cancel_raised(c->cancel)) {
-        return false; /* aborts the transfer: FIRC_ERR_CANCELED */
+        return false;
     }
-    if (c->st != NULL && firc_cancel_raised(c->st->cut)) { return false; }
+    if (job_cut(c)) { return false; }
     uint64_t now = mono_ms();
-    /* both ends are always reported; "0 of 0" is NOT the last callback (a stall would else flood events) */
     bool finished = total > 0 && bytes == total;
     if (!finished && now - c->last_ms < FIRC_SUB_FETCH_PROGRESS_MIN_MS) {
         return true;
@@ -107,7 +110,7 @@ static bool fetch_progress(void *ud, size_t bytes, size_t total)
     c->last_ms = now;
     firc_sub_event_t *ev = calloc(1, sizeof(*ev));
     if (ev == NULL) {
-        return true; /* a progress event nobody got is not a failed fetch */
+        return true;
     }
     ev->kind = FIRC_SUB_EV_PROGRESS;
     ev->stage = FIRC_SUB_STAGE_FETCH;
@@ -211,13 +214,21 @@ static cache_outcome_t cache_load(run_ctx_t *c, const char *dir, const char *key
     return CACHE_POSTED;
 }
 
-static bool job_cut(const run_ctx_t *c) { return c->st != NULL && firc_cancel_raised(c->st->cut); }
+static bool job_routed(const firc_sub_job_t *job) { return job->via != FIRC_VIA_WAN; }
+
+static bool job_on_target(const firc_sub_job_t *job) { return job->via == FIRC_VIA_TUNNEL || job->via == FIRC_VIA_IFACE; }
+
+static bool job_cut(const run_ctx_t *c)
+{
+    return c->st != NULL &&
+           (firc_cancel_raised(c->st->cut) || (job_on_target(c->job) && atomic_load(&c->st->targets_off)));
+}
 
 static bool job_resolve_host(void *ud, const char *host, char *addrs, size_t cap)
 {
     run_ctx_t *c = ud;
     if (job_cut(c)) { return false; }
-    return c->job->resolve(c->job->route_ud, c->job->group_id, c->st != NULL ? c->st->cut : c->cancel, host, addrs,
+    return c->job->resolve(c->job->route_ud, c->job, c->mark, c->st != NULL ? c->st->cut : c->cancel, host, addrs,
                            cap);
 }
 
@@ -232,11 +243,22 @@ void firc_sub_worker_set_routed_hook_for_test(void (*fn)(void *ud), void *ud)
     g_routed_hook_ud = ud;
 }
 
-static void job_down(run_ctx_t *c, firc_sub_event_t *res)
+static void job_down(run_ctx_t *c, firc_sub_event_t *res, const char *why)
 {
     res->result = FIRC_SUB_RESULT_ERROR;
     res->err = FIRC_ERR_STATE;
-    res->why = FIRC_SUB_WHY_GROUP_DOWN;
+    bool stopped = job_on_target(c->job) && job_cut(c);
+    res->route_refused = !stopped;
+    if (stopped) {
+        snprintf(res->why_text, sizeof res->why_text, "the fetch through %s was stopped", c->job->target);
+    } else if (why[0] != '\0') {
+        snprintf(res->why_text, sizeof res->why_text, "%s", why);
+    } else if (job_on_target(c->job)) {
+        snprintf(res->why_text, sizeof res->why_text, "the route through %s is not set up", c->job->target);
+    } else {
+        snprintf(res->why_text, sizeof res->why_text, "%s", FIRC_SUB_WHY_GROUP_DOWN);
+    }
+    res->why = res->why_text;
     post(c, res);
 }
 
@@ -248,7 +270,6 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     }
     run_ctx_t c = {.job = job, .st = js, .cancel = cancel, .emit = emit, .ud = ud, .last_ms = 0};
 
-    /* result allocated before STARTED is sent, so a STARTED is always followed by a RESULT (cancellation aside) */
     firc_sub_event_t *res = calloc(1, sizeof(*res));
     if (res == NULL) {
         return;
@@ -280,21 +301,25 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     }
 
     uint32_t mark = job->mark;
-    if (job->via_group && job->route != NULL && !job->route(job->route_ud, job->group_id, cancel, &mark)) {
+    char why[sizeof res->why_text] = "";
+    if (job_routed(job) && job->route != NULL && !job_cut(&c) &&
+        !job->route(job->route_ud, job, js != NULL ? js->cut : cancel, &mark, why, sizeof why)) {
         mark = 0;
     }
-    if ((job->via_group && mark == 0) || job_cut(&c)) {
-        job_down(&c, res);
+    if ((job_routed(job) && mark == 0) || job_cut(&c)) {
+        job_down(&c, res, why);
         return;
     }
-    if (job->via_group && g_routed_hook != NULL) { g_routed_hook(g_routed_hook_ud); }
+    if (job_routed(job) && g_routed_hook != NULL) { g_routed_hook(g_routed_hook_ud); }
     if (js != NULL) { atomic_store(&js->mark, mark); }
+    c.mark = mark;
     firc_sub_fetch_route_t route = {.mark = mark};
-    if (job->via_group) {
+    if (job_routed(job)) {
         route.connect_ok = job_connect_ok;
         route.resolve_ud = &c;
     }
-    if (job->via_group && job->resolve != NULL) { route.resolve_host = job_resolve_host; }
+    if (job_routed(job) && job->resolve != NULL) { route.resolve_host = job_resolve_host; }
+    if (job_on_target(job)) { route.dns = "the route's DNS"; }
     char *body = NULL;
     size_t len = 0;
     long status = 0;
@@ -303,7 +328,7 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
                                               &status, errbuf, sizeof errbuf, &route);
     if (ferr != FIRC_OK && job_cut(&c)) {
         free(body);
-        job_down(&c, res);
+        job_down(&c, res, "");
         return;
     }
     if (ferr == FIRC_ERR_CANCELED) {
@@ -316,7 +341,6 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     }
     if (ferr != FIRC_OK) {
         res->result = FIRC_SUB_RESULT_ERROR;
-        /* unflattened: INVAL is a url to fix, PROTO is a server answer (http_status says what), LIMIT/IO differ too */
         res->err = ferr;
         res->http_status = status;
         post(&c, res);
@@ -328,7 +352,6 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     firc_sha256_update(&h, (const uint8_t *)body, len);
     firc_sha256_final(&h, res->hash);
 
-    /* cheap hash test, off the loop: the same bytes are not parsed again */
     if (job->has_hash && memcmp(job->expected_hash, res->hash, sizeof(res->hash)) == 0) {
         if (cache_dir != NULL) {
             cache_store(job, cache_dir, ws, key, body, len, res->hash);
@@ -351,8 +374,8 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     }
     if (perr != FIRC_OK) {
         res->result = FIRC_SUB_RESULT_ERROR;
-        res->err = perr; /* NOMEM stays NOMEM: it is not a bad list */
-        res->why = st.why; /* set for FIRC_ERR_INVAL: an HTML page, or not a sing-box rule-set */
+        res->err = perr;
+        res->why = st.why;
         post(&c, res);
         return;
     }
@@ -557,8 +580,8 @@ static void *worker_main(void *arg)
         free(w->running.url);
         memset(&w->running, 0, sizeof(w->running));
         w->has_running = false;
+        pthread_cond_broadcast(&w->cv);
         if (w->has_follow_up) {
-            /* promoted to the front: it was asked for while this job ran and would already have had its turn */
             memmove(&w->waiting[1], &w->waiting[0], w->n_waiting * sizeof(w->waiting[0]));
             w->waiting[0] = w->follow_up;
             w->n_waiting++;
@@ -579,7 +602,7 @@ void firc_sub_worker_cut_group(firc_sub_worker_t *w, firc_id_t group_id)
 {
     if (w == NULL) { return; }
     pthread_mutex_lock(&w->mu);
-    if (w->has_running && w->running.via_group && firc_id_equal(w->running.group_id, group_id)) {
+    if (w->has_running && w->running.via == FIRC_VIA_GROUP && firc_id_equal(w->running.group_id, group_id)) {
         firc_cancel_raise(w->st.cut);
     }
     pthread_mutex_unlock(&w->mu);
@@ -589,13 +612,23 @@ bool firc_sub_worker_running_via(firc_sub_worker_t *w, firc_id_t *group_id, uint
 {
     if (w == NULL) { return false; }
     pthread_mutex_lock(&w->mu);
-    bool via = w->has_running && w->running.via_group;
+    bool via = w->has_running && w->running.via == FIRC_VIA_GROUP;
     if (via) {
         *group_id = w->running.group_id;
         *mark = atomic_load(&w->st.mark);
     }
     pthread_mutex_unlock(&w->mu);
     return via;
+}
+
+void firc_sub_worker_cut_targets(firc_sub_worker_t *w)
+{
+    if (w == NULL) { return; }
+    pthread_mutex_lock(&w->mu);
+    atomic_store(&w->st.targets_off, true);
+    if (w->has_running && job_on_target(&w->running)) { firc_cancel_raise(w->st.cut); }
+    while (w->started && w->has_running && job_on_target(&w->running)) { pthread_cond_wait(&w->cv, &w->mu); }
+    pthread_mutex_unlock(&w->mu);
 }
 
 firc_err_t firc_sub_worker_start(firc_sub_worker_t *w)

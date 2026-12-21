@@ -58,7 +58,8 @@ if (processObj) {
   });
 }
 const { GroupsStore } = await import("../../src/modules/groups/groups.svelte");
-const { syncProgressLabel, listErrorText } = await import("../../src/modules/groups/lists.svelte");
+const { syncProgressLabel, listErrorText, listRouteName } =
+  await import("../../src/modules/groups/lists.svelte");
 if (processObj) {
   if (originalProcessEnvDescriptor) {
     Object.defineProperty(processObj, "env", originalProcessEnvDescriptor);
@@ -1761,6 +1762,32 @@ describe("a list error", () => {
     assert.strictEqual(
       listErrorText("the group's DNS did not resolve a$&b.example"),
       "the group's DNS did not resolve a$&b.example",
+    );
+  });
+
+  it("says why a route held the list back, in Russian", async () => {
+    const ru = (await import("../../src/locales/ru.json", { with: { type: "json" } }))
+      .default as Record<string, string>;
+    const tr = (k: string) => ru[k] ?? k;
+    const cases: [string, string][] = [
+      ["save to check through this route", "сохраните, чтобы проверить через этот маршрут"],
+      ["fetch routes are closing", "маршруты загрузки закрываются"],
+      ["tunnel t9 is not up", "туннель t9 не поднят"],
+      ["the route through iface:wg0 is not set up", "маршрут через wg0 не настроен"],
+      ["the group's interface is not up", ru["the group's interface is not up"]],
+    ];
+    for (const [daemon, shown] of cases) assert.strictEqual(listErrorText(daemon, tr), shown);
+  });
+
+  it("names a route by the device the route select shows", () => {
+    const name = listRouteName([{ id: "a", device: "tunvless0" }], []);
+    assert.strictEqual(
+      listErrorText("tunnel a is not up", (k) => k, name),
+      "tunnel tunvless0 is not up",
+    );
+    assert.strictEqual(
+      listErrorText("the route through iface:wg0 is not set up", (k) => k, name),
+      "the route through wg0 is not set up",
     );
   });
 });

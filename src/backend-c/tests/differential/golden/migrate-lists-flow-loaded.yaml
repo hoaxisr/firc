@@ -7,5 +7,6 @@ groups:
   lists:
   - id: RANDOM
     url: https://example.com/flow.txt
+    fetchVia: wan
     interval: 3600
     overrides: []

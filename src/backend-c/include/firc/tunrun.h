@@ -171,6 +171,12 @@ void firc_tunrun_set_ktcp(firc_tunrun_t *t, const firc_tunrun_ktcp_t *k);
 
 typedef void (*firc_tunrun_via_fn)(void *ud, const firc_tun_route_t *v, size_t n);
 void firc_tunrun_set_via_listener(firc_tunrun_t *t, firc_tunrun_via_fn fn, void *ud);
+void firc_tunrun_set_list_targets(firc_tunrun_t *t, const char (*targets)[22], size_t n);
+typedef void (*firc_tunrun_list_again_fn)(void *ud, bool owed);
+void firc_tunrun_set_list_again(firc_tunrun_t *t, firc_tunrun_list_again_fn fn, void *ud);
+typedef bool (*firc_tunrun_via_busy_fn)(void *ud, uint32_t mark);
+void firc_tunrun_set_via_busy(firc_tunrun_t *t, firc_tunrun_via_busy_fn fn, void *ud);
+void firc_tunrun_via_idle(firc_tunrun_t *t);
 typedef struct firc_tunrun_flows {
     uint32_t n[FIRC_MARK_MAX_GROUPS + 1];
     bool saved4, saved6;
@@ -224,6 +230,7 @@ void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, u
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name));
 
 void firc_tunrun_set_realloc_for_test(void *(*fn)(void *p, size_t n));
+void firc_tunrun_set_calloc_for_test(void *(*fn)(size_t n, size_t size));
 
 void firc_tunrun_set_list_max_for_test(firc_tunrun_t *t, size_t bytes); /* test seam: tunvless's stdin limit */
 void firc_tunrun_set_via_hold_cap_for_test(firc_tunrun_t *t, int ms);

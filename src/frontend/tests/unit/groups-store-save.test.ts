@@ -208,7 +208,7 @@ describe("GroupsStore.saveChanges, with a list in the array", () => {
       assert.ok(putRequest, "expected a PUT to /groups?save=true");
       const sentGroup = (putRequest!.body as any).groups[0];
       assert.deepStrictEqual(sentGroup.lists, [
-        { id: LID, url: `https://example.com/${id}.txt`, interval: 86400 },
+        { id: LID, url: `https://example.com/${id}.txt`, interval: 86400, fetchVia: "wan" },
       ]);
       assert.strictEqual(
         (sentGroup.lists[0] as any).rulesTotal,
@@ -391,11 +391,11 @@ describe("GroupsStore.saveChanges, with a list in the array", () => {
       cachedAt: 0,
     });
   });
-  it("duplicating a list group keeps its viaGroup switch", () => {
+  it("duplicating a list group keeps its fetch route", () => {
     const store = new GroupsStore();
     const source = makeGroup("5a5e0021", true) as any;
-    source.lists[0].viaGroup = true;
-    assert.strictEqual(store.cloneGroupWithNewIds(source).lists[0].viaGroup, true);
+    source.lists[0].fetchVia = "tunnel1";
+    assert.strictEqual(store.cloneGroupWithNewIds(source).lists[0].fetchVia, "tunnel1");
   });
 });
 
@@ -598,7 +598,7 @@ describe("updateGroupFromDialog, the settings button on an existing group", () =
         interface: group.interface,
         devices: group.devices,
         lists: [
-          { id: LID, url: group.lists[0].url, interval: group.lists[0].interval, viaGroup: false },
+          { id: LID, url: group.lists[0].url, interval: group.lists[0].interval, fetchVia: "wan" },
         ],
         resolve: { tunnel: true, server: "" },
         check,
@@ -625,39 +625,63 @@ describe("updateGroupFromDialog, the settings button on an existing group", () =
     }
   });
 
-  it("a viaGroup flip dirties the list, reaches the PUT, and is absent once off", async () => {
+  it("a fetch route change dirties the list and every PUT carries the route", async () => {
     const id = "5a5e0020";
     const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
     try {
       const store = new GroupsStore();
       const group = makeGroup(id, true) as any;
       seed(store, [group]);
-      const dialog = (viaGroup: boolean) => ({
+      const dialog = (fetchVia: string) => ({
         name: group.name,
         interface: group.interface,
         devices: group.devices,
-        lists: [{ id: LID, url: group.lists[0].url, interval: group.lists[0].interval, viaGroup }],
+        lists: [{ id: LID, url: group.lists[0].url, interval: group.lists[0].interval, fetchVia }],
         resolve: { tunnel: true, server: "" },
       });
 
-      store.updateGroupFromDialog(0, dialog(false));
-      assert.strictEqual(store.canSave, false, "off on a plain list changes nothing");
+      store.updateGroupFromDialog(0, dialog("wan"));
+      assert.strictEqual(store.canSave, false, "the WAN on a list with no route is no change");
 
-      store.updateGroupFromDialog(0, dialog(true));
-      assert.strictEqual(store.canSave, true, "the flip must make Save reachable");
-      assert.strictEqual(store.data[0].lists[0].viaGroup, true);
+      store.updateGroupFromDialog(0, dialog("tunnel1"));
+      assert.strictEqual(store.canSave, true, "a new route must make Save reachable");
+      assert.strictEqual(store.data[0].lists[0].fetchVia, "tunnel1");
       await withWindowStub(() => store.saveChanges());
       const on = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
-      assert.strictEqual((on!.body as any).groups[0].lists[0].viaGroup, true);
+      assert.strictEqual((on!.body as any).groups[0].lists[0].fetchVia, "tunnel1");
       assert.strictEqual(store.canSave, false, "clean again once saved");
 
-      store.updateGroupFromDialog(0, dialog(false));
-      assert.strictEqual(store.canSave, true, "the flip back must make Save reachable");
+      store.updateGroupFromDialog(0, dialog("iface:wg0"));
+      assert.strictEqual(store.canSave, true, "a route to another target must make Save reachable");
+
+      store.updateGroupFromDialog(0, dialog("wan"));
+      assert.strictEqual(store.canSave, true, "the route back to the WAN must make Save reachable");
       await withWindowStub(() => store.saveChanges());
       const off = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
       assert.notStrictEqual(off, on);
-      assert.strictEqual("viaGroup" in (off!.body as any).groups[0].lists[0], false);
+      assert.strictEqual((off!.body as any).groups[0].lists[0].fetchVia, "wan");
       assert.strictEqual(store.canSave, false);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a list the daemon answered without a route is saved with the WAN", async () => {
+    const stub = installFetchStub({ "/groups?save=true": { status: "ok" } });
+    try {
+      const store = new GroupsStore();
+      const group = makeGroup("5a5e0022", true) as any;
+      seed(store, [group]);
+      store.updateGroupFromDialog(0, {
+        name: "renamed",
+        interface: group.interface,
+        devices: group.devices,
+        lists: [{ id: LID, url: group.lists[0].url, interval: group.lists[0].interval }],
+        resolve: { tunnel: true, server: "" },
+      } as any);
+      await withWindowStub(() => store.saveChanges());
+      const put = stub.requests.filter((r) => r.path === "/groups?save=true").at(-1);
+      assert.strictEqual((put!.body as any).groups[0].lists[0].fetchVia, "wan");
     } finally {
       stub.restore();
     }

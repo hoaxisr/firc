@@ -7,5 +7,6 @@ groups:
   lists:
   - id: 7a7a7a01
     url: https://example.com/two.srs
+    fetchVia: wan
     interval: 3600
     overrides: []

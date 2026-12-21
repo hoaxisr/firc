@@ -7,6 +7,7 @@
 
 #include "firc/cancel.h"
 #include "firc/err.h"
+#include "firc/fetchvia.h"
 #include "firc/hash.h"
 #include "firc/id.h"
 #include "firc/models.h"
@@ -15,17 +16,21 @@
 #define FIRC_SUB_WORKER_CAPACITY 4096
 
 #define FIRC_SUB_WHY_GROUP_DOWN "the group's interface is not up"
+#define FIRC_SUB_WHY_ROUTE_PENDING "the route has not come up since the start"
 
-typedef bool (*firc_sub_route_fn)(void *ud, firc_id_t group_id, firc_cancel_t *cancel, uint32_t *mark);
-typedef bool (*firc_sub_resolve_fn)(void *ud, firc_id_t group_id, firc_cancel_t *cancel, const char *host,
-                                    char *addrs, size_t cap);
+typedef struct firc_sub_job firc_sub_job_t;
+typedef bool (*firc_sub_route_fn)(void *ud, const firc_sub_job_t *job, firc_cancel_t *cancel, uint32_t *mark,
+                                  char *why, size_t why_cap);
+typedef bool (*firc_sub_resolve_fn)(void *ud, const firc_sub_job_t *job, uint32_t mark, firc_cancel_t *cancel,
+                                    const char *host, char *addrs, size_t cap);
 
-/* every field is a copy taken at enqueue time; url is owned by the job */
-typedef struct firc_sub_job {
+struct firc_sub_job {
     firc_id_t group_id;
     firc_id_t list_id;
     char *url;
-    bool via_group;
+    firc_via_kind_t via;
+    char target[FIRC_FETCH_VIA_CAP];
+    bool automatic;
     uint32_t mark;
     firc_sub_route_fn route;
     firc_sub_resolve_fn resolve;
@@ -34,7 +39,7 @@ typedef struct firc_sub_job {
     uint8_t expected_hash[FIRC_SHA256_DIGEST_LEN];
     uint64_t seq;
     bool cache_first;
-} firc_sub_job_t;
+};
 
 typedef enum firc_sub_event_kind {
     FIRC_SUB_EV_STARTED,  /* the worker took the job */
@@ -56,21 +61,20 @@ typedef struct firc_sub_event {
     firc_id_t list_id;
     uint64_t seq;
 
-    /* PROGRESS */
     firc_sub_stage_t stage;
-    size_t bytes, total; /* FETCH: `total` is 0 while the size is unknown */
-    size_t lines;        /* PARSE */
+    size_t bytes, total;
+    size_t lines;
 
-    /* RESULT */
     firc_sub_result_kind_t result;
-    firc_err_t err;      /* ERROR: unflattened fetch/parse error (INVAL/PROTO/LIMIT/IO/NOMEM); why gives detail */
-    long http_status;    /* ERROR from an answered fetch: the code; 0 if the transfer never got an answer */
-    uint8_t hash[FIRC_SHA256_DIGEST_LEN]; /* UNCHANGED and PARSED */
-    firc_sub_rules_t rules;               /* PARSED: moved to the receiver */
-    size_t dropped;                       /* PARSED: lines, or sing-box objects/values, nothing was made of */
-    size_t unconstrained;                 /* PARSED: names taken without their object's network/port */
-    const char *why; /* ERROR from the parse: static text, or NULL */
+    firc_err_t err;
+    long http_status;
+    uint8_t hash[FIRC_SHA256_DIGEST_LEN];
+    firc_sub_rules_t rules;
+    size_t dropped;
+    size_t unconstrained;
+    const char *why;
     char why_text[192];
+    bool route_refused;
     bool from_cache;
     int64_t cached_at;
     struct firc_sub_event *next;
@@ -107,6 +111,8 @@ firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job);
 void firc_sub_worker_cut_group(firc_sub_worker_t *w, firc_id_t group_id);
 
 bool firc_sub_worker_running_via(firc_sub_worker_t *w, firc_id_t *group_id, uint32_t *mark);
+
+void firc_sub_worker_cut_targets(firc_sub_worker_t *w);
 
 void firc_sub_worker_set_routed_hook_for_test(void (*fn)(void *ud), void *ud);
 

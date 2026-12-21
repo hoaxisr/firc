@@ -46,6 +46,11 @@ const NOW = () => Math.floor(Date.now() / 1000);
 const CALM = { window: 600, total: 0, fallbacks: 0, last: 0, reason: "", resting: false, since: 0 };
 const FLAKY: Record<string, any> = {};
 
+function fetchViaSyntaxOk(via: string) {
+  if (/^(wan|group)$/i.test(via)) return via === "wan" || via === "group";
+  return /^([A-Za-z0-9_-]{1,15}|iface:[^\s/]{1,15})$/.test(via);
+}
+
 function resolverOf(group: any, active: string) {
   const resolve = group.resolve ?? { tunnel: true, server: "" };
   const health = FLAKY[group.id] ?? CALM;
@@ -380,10 +385,10 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
 const isRunning = (list: any) => list.sync?.state === "queued" || list.sync?.state === "fetching";
 
 function listRes(list: any, hosts = false) {
-  const { rules, syncProgress: _syncProgress, sync, viaGroup, ...meta } = list;
+  const { rules, syncProgress: _syncProgress, sync, fetchVia, ...meta } = list;
   return {
     ...meta,
-    ...(viaGroup ? { viaGroup: true } : {}),
+    fetchVia: fetchVia ?? "wan",
     rulesTotal: rules?.length ?? 0,
     ...(hosts ? { unanswered: (rules ?? []).filter((r: any) => !r.answer).length } : {}),
     sync: { ...sync, progress: isRunning(list) ? syncStage(list) : null },
@@ -884,18 +889,39 @@ function applyListsFromReq(
     if (seenUrls.has(item.url)) {
       return { lists: existing?.lists, toSync: [], refusal: "duplicate list url" };
     }
-    if (item.viaGroup !== undefined && typeof item.viaGroup !== "boolean") {
-      return { lists: existing?.lists, toSync: [], refusal: "viaGroup must be true or false" };
+    const via = item.fetchVia;
+    if (typeof via !== "string" || !fetchViaSyntaxOk(via)) {
+      return {
+        lists: existing?.lists,
+        toSync: [],
+        refusal: "fetchVia must be wan, group, a tunnel id or iface:<name>",
+      };
     }
     const only =
       Array.isArray(body.interface) && body.interface.length === 1
         ? body.interface[0]
         : body.interface;
-    if (item.viaGroup === true && ["block", "dns", "hosts"].includes(only)) {
+    if (via === "group" && ["block", "dns", "hosts"].includes(only)) {
       return {
         lists: existing?.lists,
         toSync: [],
-        refusal: "viaGroup is not for a list of a group whose interface is block, dns or hosts",
+        refusal:
+          "fetchVia group is not for a list of a group whose interface is block, dns or hosts",
+      };
+    }
+    if (via.startsWith("iface:") && TUNNELS.some((tn: any) => tn.device === via.slice(6))) {
+      return { lists: existing?.lists, toSync: [], refusal: "use the tunnel id, not its device" };
+    }
+    if (
+      via !== "wan" &&
+      via !== "group" &&
+      !via.startsWith("iface:") &&
+      !TUNNELS.some((tn: any) => tn.id === via)
+    ) {
+      return {
+        lists: existing?.lists,
+        toSync: [],
+        refusal: `group "${body.name ?? ""}" fetches a list through tunnel ${via}, which is not there`,
       };
     }
     seenUrls.add(item.url);
@@ -916,12 +942,11 @@ function applyListsFromReq(
     const match = byId ?? byUrl;
     if (match) used.add(match);
     const interval = item.interval !== undefined ? item.interval : (match?.interval ?? 86400);
-    const viaGroup = item.viaGroup === true;
+    const fetchVia = item.fetchVia;
 
     if (match && match.url === item.url) {
-      const flipped = Boolean(match.viaGroup) !== viaGroup;
-      /* In place: a running sync writes its state onto this very object. */
-      Object.assign(match, { interval, viaGroup });
+      const flipped = (match.fetchVia ?? "wan") !== fetchVia;
+      Object.assign(match, { interval, fetchVia });
       if (flipped) {
         match.sync = { ...match.sync, state: "queued", error: "" };
         toSync.push(match);
@@ -934,7 +959,7 @@ function applyListsFromReq(
       url: item.url,
       savedUrl: match?.savedUrl ?? "",
       interval,
-      viaGroup,
+      fetchVia,
       lastUpdate: 0,
       sync: { state: "queued", error: "", lastCheck: match?.sync?.lastCheck ?? 0, cachedAt: 0 },
       syncProgress: null,
@@ -985,12 +1010,11 @@ app.put(`${API_BASE}/groups`, async (c) => {
     return c.json({ error: "random error" }, 500);
   }
 
-  /* Validated in a pass of its own: applyListsFromReq mutates lists in place. */
   for (const group of body?.groups ?? []) {
     const { refusal } = applyListsFromReq({ lists: [] }, group);
     if (refusal) {
-      const field = refusal.startsWith("viaGroup")
-        ? { field: "lists.viaGroup", group: group.id }
+      const field = /fetchVia|tunnel/.test(refusal)
+        ? { field: "lists.fetchVia", group: group.id }
         : {};
       return c.json({ error: refusal, ...field }, 400);
     }
@@ -1153,7 +1177,25 @@ app.get(`${API_BASE}/groups/list/catalog`, (c) => {
 app.get(`${API_BASE}/groups/list/preview`, (c) => {
   const url = c.req.query("url");
   if (!url) return c.json({ error: "list url is required" }, 400);
+  const via = c.req.query("via") ?? "wan";
+  if (!fetchViaSyntaxOk(via)) {
+    return c.json({ error: "fetchVia must be wan, group, a tunnel id or iface:<name>" }, 400);
+  }
   const groupId = c.req.query("group");
+  if (via === "group" && groupId === undefined) {
+    return c.json({ error: "group is required for fetchVia group" }, 400);
+  }
+  if (via !== "group" && groupId !== undefined) {
+    return c.json({ error: "group is only for fetchVia group" }, 400);
+  }
+  if (
+    via !== "wan" &&
+    via !== "group" &&
+    !DATA.groups.some((g: any) => (g.lists ?? []).some((l: any) => l.fetchVia === via)) &&
+    !TUNNELS.some((tn: any) => (tn.sources ?? []).some((src: any) => src.fetchVia === via))
+  ) {
+    return c.json({ error: "save to check through this route" }, 409);
+  }
   if (groupId !== undefined) {
     if (!/^[0-9a-f]{8}$/.test(groupId)) return c.json({ error: "invalid group id" }, 400);
     const group: any = DATA.groups.find((g: any) => g.id === groupId);
@@ -1498,6 +1540,27 @@ const tunnelRefusal = (tunnels: any[]) => {
             tunnel: tn.id,
           };
         }
+      }
+    }
+  }
+  for (const g of DATA.groups as any[]) {
+    for (const list of g.lists ?? []) {
+      const via = String(list.fetchVia ?? "wan");
+      const dev = via.startsWith("iface:") ? via.slice(6) : "";
+      const taker = dev ? tunnels.find((x: any) => x.device === dev) : undefined;
+      if (TUNNELS.some((x: any) => x.id === via) && !tunnels.some((x: any) => x.id === via)) {
+        return {
+          error: `group ${g.name} fetches a list through tunnel ${via}`,
+          field: "tunnels",
+          tunnel: null,
+        };
+      }
+      if (taker && !TUNNELS.some((x: any) => x.device === dev)) {
+        return {
+          error: `group ${g.name} fetches a list through interface ${dev}, which becomes tunnel ${taker.id}'s device: use the tunnel id`,
+          field: "tunnels",
+          tunnel: null,
+        };
       }
     }
   }

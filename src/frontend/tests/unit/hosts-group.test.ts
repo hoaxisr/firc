@@ -422,7 +422,7 @@ describe("a hosts group's save body", () => {
     );
   });
 
-  it("drops cloudflare and viaGroup on a hosts group", () => {
+  it("drops cloudflare and turns a group route into the WAN on a hosts group", () => {
     const [g] = toConfigPayload([
       group("hosts", [], {
         cloudflare: true,
@@ -431,7 +431,7 @@ describe("a hosts group's save body", () => {
             id: "0c000001",
             url: "https://example.com/hosts",
             interval: 86400,
-            viaGroup: true,
+            fetchVia: "group",
             lastUpdate: 0,
             rulesTotal: 0,
             sync: { state: "idle", error: "", lastCheck: 0, cachedAt: 0 },
@@ -440,7 +440,7 @@ describe("a hosts group's save body", () => {
       }),
     ]).groups;
     assert.strictEqual("cloudflare" in g, false);
-    assert.strictEqual("viaGroup" in g.lists[0], false);
+    assert.strictEqual(g.lists[0].fetchVia, "wan");
   });
 });
 

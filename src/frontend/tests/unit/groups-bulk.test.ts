@@ -64,7 +64,7 @@ if (processObj) {
     writable: true,
   });
 }
-const { GroupsStore } = await import("../../src/modules/groups/groups.svelte");
+const { GroupsStore, mergeOutside } = await import("../../src/modules/groups/groups.svelte");
 const { answer, confirmation } = await import("../../src/utils/confirm.svelte");
 if (processObj) {
   if (originalProcessEnvDescriptor) {
@@ -324,6 +324,65 @@ describe("GroupsStore bulk actions", () => {
     assert.strictEqual(store.canSave, true);
     assert.strictEqual(store.groupDirty(store.data[0]), true);
     assert.strictEqual(store.groupDirty(store.data[1]), false);
+  });
+
+  it("a move to a group that routes nothing sends its lists on the WAN and keeps them until saved", () => {
+    const routed = (id: string, iface: string) => ({
+      ...makeGroup(id, iface),
+      lists: [
+        {
+          id: `${id}0000001`.slice(0, 8),
+          url: `https://${id}.example/l`,
+          interval: 86400,
+          fetchVia: "group",
+        },
+        {
+          id: `${id}0000002`.slice(0, 8),
+          url: `https://${id}.example/m`,
+          interval: 86400,
+          fetchVia: "tunnel1",
+        },
+      ],
+    });
+    const sent = (store: InstanceType<typeof GroupsStore>, at: number) => {
+      const shot = JSON.parse(JSON.stringify(store.data));
+      return mergeOutside(shot, shot, shot)[at].lists?.map((l) => l.fetchVia);
+    };
+    for (const target of [["block"], ["dns"], ["hosts"]]) {
+      const store = seeded([routed("a", "wg0"), routed("b", "wg0")] as any);
+      store.toggleSelected("a");
+      store.setSelectedChain(target);
+      assert.deepStrictEqual(
+        store.data.map((g) => g.lists?.map((l) => l.fetchVia)),
+        [
+          ["group", "tunnel1"],
+          ["group", "tunnel1"],
+        ],
+      );
+      assert.deepStrictEqual(sent(store, 0), ["wan", "tunnel1"]);
+      assert.deepStrictEqual(sent(store, 1), ["group", "tunnel1"]);
+      assert.strictEqual(store.listMetaDirty("a"), true);
+      assert.strictEqual(store.listMetaDirty("b"), false);
+      store.setSelectedChain(["wg0"]);
+      assert.deepStrictEqual(
+        store.data[0].lists?.map((l) => l.fetchVia),
+        ["group", "tunnel1"],
+      );
+      assert.deepStrictEqual(sent(store, 0), ["group", "tunnel1"]);
+      assert.strictEqual(store.groupDirty(store.data[0]), false);
+    }
+    const card = seeded([routed("c", "wg0"), routed("d", "wg0")] as any);
+    card.setInterface(card.data[1], "dns");
+    assert.strictEqual(card.listMetaDirty("d"), true);
+    assert.deepStrictEqual(
+      card.data[1].lists?.map((l) => l.fetchVia),
+      ["group", "tunnel1"],
+    );
+    card.setInterface(card.data[1], "wg0");
+    assert.strictEqual(card.groupDirty(card.data[1]), false);
+    card.setInterface(card.data[0], ["block", "nwg0"]);
+    assert.deepStrictEqual(sent(card, 0), ["group", "tunnel1"]);
+    assert.strictEqual(card.listMetaDirty("c"), false);
   });
 
   // Catches a chain written to an unselected group, or a list of one written as a list.

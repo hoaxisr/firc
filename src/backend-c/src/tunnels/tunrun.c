@@ -189,6 +189,11 @@ struct firc_tunrun {
     size_t n_drains, cap_drains;
     via_t *via;
     size_t n_via;
+    char (*list_targets)[22];
+    size_t n_list_targets;
+    bool applied;
+    firc_tunrun_via_busy_fn via_busy;
+    void *via_busy_ud;
     firc_tunrun_fetch_routes_fn routes_fn;
     firc_tunrun_via_fn via_fn;
     void *via_ud;
@@ -206,6 +211,12 @@ struct firc_tunrun {
     int64_t flows_at;
     int flows_state;
     bool via_starved;
+    bool via_stale;
+    bool via_oom_said;
+    bool list_owed;
+    bool list_oom_said;
+    firc_tunrun_list_again_fn list_again;
+    void *list_again_ud;
     bool via_released;
     void *routes_ud;
     bool routes_said;
@@ -920,6 +931,7 @@ static void inbound_event(firc_tunrun_t *t, const firc_tun_state_t *st, const fi
 
 static char *(*g_indextoname)(unsigned index, char *name) = if_indextoname;
 static void *(*g_realloc)(void *p, size_t n) = realloc;
+static void *(*g_calloc)(size_t n, size_t size) = calloc;
 static bool own_device(const firc_tunrun_t *t, const char *iface);
 
 static const char *route_token(firc_tunrun_t *t, const firc_tunnel_t *tun, char name[IF_NAMESIZE])
@@ -1058,7 +1070,8 @@ static bool via_target_up(firc_tunrun_t *t, via_t *v, bool ifaces, const char **
         if (k >= 0) {
             *dev = t->cur.t[k].device;
         }
-        snprintf(v->why, sizeof v->why, "tunnel %s is not up", v->target);
+        snprintf(v->why, sizeof v->why, k >= 0 ? "tunnel %s is not up" : "tunnel %s is not on the router",
+                 v->target);
         return k >= 0 && tunnel_up(t, v->target);
     }
     *dev = v->target + 6;
@@ -1459,10 +1472,15 @@ static void release_via(firc_tunrun_t *t, size_t i)
     t->via_released = true;
 }
 
+static bool route_busy(const firc_tunrun_t *t, uint32_t mark)
+{
+    return firc_tunsubs_route_busy(t->subs, mark) || (t->via_busy != NULL && t->via_busy(t->via_busy_ud, mark));
+}
+
 static void linger(firc_tunrun_t *t, size_t i)
 {
     drain_t *d = &t->drains[i];
-    if (d->holding || d->forget != 0 || firc_tunsubs_route_busy(t->subs, d->u.mark)) {
+    if (d->holding || d->forget != 0 || route_busy(t, d->u.mark)) {
         return;
     }
     if (t->via_hold_cap_ms <= 0) {
@@ -1540,6 +1558,10 @@ static void lingered(firc_tunrun_t *t)
     for (size_t i = t->n_drains; i-- > 0;) {
         drain_t *d = &t->drains[i];
         if (!d->via || !d->holding) {
+            continue;
+        }
+        if (route_busy(t, d->u.mark)) {
+            d->hold_from = now;
             continue;
         }
         bool open = true;
@@ -1652,16 +1674,56 @@ static ssize_t via_at(const via_t *v, size_t n, const char *target)
     return -1;
 }
 
+static void via_take(firc_tunrun_t *t, via_t *nv, size_t *k, const char *via, bool *starved)
+{
+    if (via[0] == 0 || via_at(nv, *k, via) >= 0) {
+        return;
+    }
+    via_t *v = &nv[(*k)++];
+    ssize_t o = via_at(t->via, t->n_via, via);
+    if (o >= 0 && t->via[o].r.mark != 0) {
+        *v = t->via[o];
+        t->via[o].target[0] = 0;
+        return;
+    }
+    snprintf(v->target, sizeof v->target, "%s", via);
+    ssize_t dr = via_drain_of(t, via);
+    if (dr >= 0) {
+        v->r = t->drains[dr].u;
+        v->iface_up = t->drains[dr].iface_up;
+        v->warned = t->drains[dr].warned;
+        v->had6 = t->drains[dr].had6;
+        drop_drain(t, (size_t)dr);
+        return;
+    }
+    firc_err_t err = firc_tunnet_via_apply(t->r, t->start, &v->r);
+    if (err == FIRC_ERR_LIMIT) {
+        *starved = true;
+    }
+    if (err != FIRC_OK) {
+        if (v->r.mark != 0) {
+            remove_via(via, t->r, &v->r);
+        }
+        memset(&v->r, 0, sizeof v->r);
+        snprintf(v->why, sizeof v->why, "the route through %s could not be set up (%s)", via, firc_err_str(err));
+        FIRC_ERROR("tunnels: fetch route through %s not set up (%s)", via, firc_err_str(err));
+    }
+}
+
 static void via_apply(firc_tunrun_t *t)
 {
-    size_t cap = 0;
+    size_t cap = t->n_list_targets;
     for (size_t i = 0; i < t->cur.n; i++) {
         cap += t->cur.t[i].n_src;
     }
     via_t *nv = calloc(cap + 1, sizeof *nv);
     if (nv == NULL || !reserve_drains(t, t->n_via)) {
         free(nv);
-        FIRC_WARN("tunnels: out of memory, the fetch routes are not updated");
+        if (!t->via_oom_said) {
+            FIRC_WARN("tunnels: out of memory, the fetch routes are not updated");
+        }
+        t->via_oom_said = true;
+        t->via_stale = true;
         return;
     }
     size_t k = 0;
@@ -1670,43 +1732,13 @@ static void via_apply(firc_tunrun_t *t)
         const firc_tunnel_t *tun = &t->cur.t[i];
         for (size_t j = 0; tun->enable && t->ok[i] && j < tun->n_src; j++) {
             const firc_tun_src_t *src = &tun->src[j];
-            const char *via = src->sub.fetch_via;
-            if (src->kind != FIRC_TUN_SRC_SUB || src->sub.url == NULL || via[0] == 0 || via_at(nv, k, via) >= 0) {
-                continue;
+            if (src->kind == FIRC_TUN_SRC_SUB && src->sub.url != NULL) {
+                via_take(t, nv, &k, src->sub.fetch_via, &starved);
             }
-            ssize_t o = via_at(t->via, t->n_via, via);
-            if (o >= 0 && t->via[o].r.mark != 0) {
-                nv[k] = t->via[o];
-                t->via[o].target[0] = 0;
-                k++;
-                continue;
-            }
-            snprintf(nv[k].target, sizeof nv[k].target, "%s", via);
-            ssize_t dr = via_drain_of(t, via);
-            if (dr >= 0) {
-                nv[k].r = t->drains[dr].u;
-                nv[k].iface_up = t->drains[dr].iface_up;
-                nv[k].warned = t->drains[dr].warned;
-                nv[k].had6 = t->drains[dr].had6;
-                drop_drain(t, (size_t)dr);
-                k++;
-                continue;
-            }
-            firc_err_t err = firc_tunnet_via_apply(t->r, t->start, &nv[k].r);
-            if (err == FIRC_ERR_LIMIT) {
-                starved = true;
-            }
-            if (err != FIRC_OK) {
-                if (nv[k].r.mark != 0) {
-                    remove_via(via, t->r, &nv[k].r);
-                }
-                memset(&nv[k].r, 0, sizeof nv[k].r);
-                snprintf(nv[k].why, sizeof nv[k].why, "the route through %s could not be set up (%s)", via,
-                         firc_err_str(err));
-                FIRC_ERROR("tunnels: fetch route through %s not set up (%s)", via, firc_err_str(err));
-            }
-            k++;
         }
+    }
+    for (size_t i = 0; i < t->n_list_targets; i++) {
+        via_take(t, nv, &k, t->list_targets[i], &starved);
     }
     via_t *old = t->via;
     size_t n_old = t->n_via;
@@ -1720,6 +1752,8 @@ static void via_apply(firc_tunrun_t *t)
         }
     }
     free(old);
+    t->via_stale = false;
+    t->via_oom_said = false;
     say_fetch_routes(t);
 }
 
@@ -2106,6 +2140,14 @@ static void guard(firc_tunrun_t *t)
         box_take(t->box);
     }
     lingered(t);
+    if (t->list_again != NULL && !t->stopping && !t->stopped) {
+        bool owed = t->list_owed;
+        t->list_owed = false;
+        t->list_again(t->list_again_ud, owed);
+    }
+    if (t->via_stale && t->applied && !t->stopping && !t->stopped && !t->pushing) {
+        via_apply(t);
+    }
     if (!t->stopped && !t->stopping && !t->pushing && local_read(t) && t->n_via > 0) {
         via_publish(t);
     }
@@ -2796,6 +2838,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     sync_tunnels(t);
     free_unheld_fields(t);
     record_wants(t, planned, named, edited);
+    t->applied = true;
     via_apply(t);
     firc_err_t rc = push(t, true);
     firc_tunsubs_sweep(t->subs, &t->cur);
@@ -2832,12 +2875,13 @@ void firc_tunrun_set_router(firc_tunrun_t *t, const firc_tunrun_router_t *r)
 
 firc_err_t firc_tunrun_start(firc_tunrun_t *t, firc_tunnels_t *want)
 {
-    if (want == NULL) {
-        return FIRC_ERR_NOENT;
-    }
-    firc_err_t err = firc_tunrun_apply(t, want);
+    firc_err_t err = want != NULL ? firc_tunrun_apply(t, want) : FIRC_ERR_NOENT;
     if (err == FIRC_OK && t->has_router) {
         t->router.sweep(t->router.ud);
+    }
+    if (!t->applied && !t->stopping && !t->stopped) {
+        t->applied = true;
+        via_apply(t);
     }
     return err;
 }
@@ -3345,6 +3389,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free(t->waiting);
     free(t->drains);
     free(t->via);
+    free(t->list_targets);
     free_lan(t);
     for (size_t i = 0; i < t->n_svc; i++) {
         svc_t *e = &t->svc[i];
@@ -3533,6 +3578,17 @@ void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, u
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name))
 {
     g_indextoname = fn != NULL ? fn : if_indextoname;
+}
+
+void firc_tunrun_set_calloc_for_test(void *(*fn)(size_t n, size_t size))
+{
+    g_calloc = fn != NULL ? fn : calloc;
+}
+
+void firc_tunrun_set_list_again(firc_tunrun_t *t, firc_tunrun_list_again_fn fn, void *ud)
+{
+    t->list_again = fn;
+    t->list_again_ud = ud;
 }
 
 void firc_tunrun_set_realloc_for_test(void *(*fn)(void *p, size_t n))
@@ -3750,4 +3806,55 @@ void firc_tunrun_set_via_flows(firc_tunrun_t *t, firc_tunrun_flows_fn fn, void *
 {
     t->flows = fn;
     t->flows_ud = ud;
+}
+
+static bool same_list_targets(const firc_tunrun_t *t, const char (*targets)[22], size_t n)
+{
+    if (n != t->n_list_targets) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (strncmp(t->list_targets[i], targets[i], sizeof t->list_targets[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void firc_tunrun_set_list_targets(firc_tunrun_t *t, const char (*targets)[22], size_t n)
+{
+    if (!t->via_stale && same_list_targets(t, targets, n)) {
+        return;
+    }
+    char(*copy)[22] = n > 0 ? g_calloc(n, sizeof *copy) : NULL;
+    if (n > 0 && copy == NULL) {
+        if (!t->list_oom_said) {
+            FIRC_WARN("tunnels: out of memory, the fetch routes of the lists are not updated");
+        }
+        t->list_oom_said = true;
+        t->list_owed = true;
+        t->via_stale = true;
+        return;
+    }
+    t->list_oom_said = false;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(copy[i], sizeof copy[i], "%s", targets[i]);
+    }
+    free(t->list_targets);
+    t->list_targets = copy;
+    t->n_list_targets = n;
+    if (t->applied && !t->stopping && !t->stopped) {
+        via_apply(t);
+    }
+}
+
+void firc_tunrun_set_via_busy(firc_tunrun_t *t, firc_tunrun_via_busy_fn fn, void *ud)
+{
+    t->via_busy = fn;
+    t->via_busy_ud = ud;
+}
+
+void firc_tunrun_via_idle(firc_tunrun_t *t)
+{
+    via_done(t);
 }

@@ -140,8 +140,10 @@ test.describe("A group with several lists", () => {
       id: listId(1),
       url: "https://lists1.example/list.txt",
       interval: 21600,
+      fetchVia: "wan",
     });
     expect(lists[1].url).toBe("https://two.example/list.txt");
+    expect(lists[1].fetchVia).toBe("wan");
     expect(lists[1].interval).toBe(21600);
     expect(lists[1].id).toMatch(/^[0-9a-f]{8}$/);
     expect(lists[1].id).not.toBe(listId(1));

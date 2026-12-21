@@ -149,7 +149,15 @@ static void noop_fn(harness_t *h, void *arg) {
     (void)arg;
 }
 
-static harness_t *harness_start(void) {
+static _Atomic int g_hits_t;
+static list_ud_t g_list_t = {.body = "one.example\ntwo.example"};
+
+static void h_list_t(firc_http_req_t *req, firc_http_res_t *res, void *ud) {
+    atomic_fetch_add(&g_hits_t, 1);
+    h_list(req, res, ud);
+}
+
+static harness_t *harness_start_ex(const char *cache_dir, bool worker) {
     harness_t *h = calloc(1, sizeof(*h));
     firc_config_init_defaults(&h->cfg);
 
@@ -164,19 +172,23 @@ static harness_t *harness_start(void) {
     firc_httpd_route(h->srv, "GET", "/toggle", h_toggle, NULL);
     firc_httpd_route(h->srv, "GET", "/two0", h_status, &g_two[0]);
     firc_httpd_route(h->srv, "GET", "/two1", h_status, &g_two[1]);
+    firc_httpd_route(h->srv, "GET", "/t", h_list_t, &g_list_t);
     if (firc_httpd_listen_tcp(h->srv, "127.0.0.1", TEST_PORT) != FIRC_OK) { return NULL; }
     pthread_create(&h->thread, NULL, loop_thread, h);
 
     h->pipeline = firc_dns_pipeline_create();
     if (h->pipeline == NULL) { return NULL; }
     g_lists_wall_s = 0;
-    firc_app_deps_t deps = {.cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline, .wall_s = lists_wall_s};
+    firc_app_deps_t deps = {
+        .cfg = &h->cfg, .loop = h->loop, .pipeline = h->pipeline, .wall_s = lists_wall_s, .lists_cache_dir = cache_dir};
     h->app = firc_app_create(&deps);
     if (h->app == NULL) { return NULL; }
-    if (firc_app_start_list_worker(h->app) != FIRC_OK) { return NULL; }
+    if (worker && firc_app_start_list_worker(h->app) != FIRC_OK) { return NULL; }
     g_open_harness = h;
     return h;
 }
+
+static harness_t *harness_start(void) { return harness_start_ex(NULL, true); }
 
 static void harness_stop(harness_t *h) {
     if (g_open_harness == h) { g_open_harness = NULL; }
@@ -347,18 +359,6 @@ static void feed_event_fn(harness_t *h, void *arg) {
     firc_app_on_sync_event(h->app, f->ev, f->now);
 }
 
-typedef struct apply_call {
-    firc_sub_event_t *ev;
-    int64_t now;
-    bool changed;
-    firc_err_t err;
-} apply_call_t;
-
-static void apply_result_fn(harness_t *h, void *arg) {
-    apply_call_t *a = arg;
-    a->err = firc_app_apply_sync_result(h->app, a->ev, a->now, &a->changed);
-}
-
 /* An enabled group on eth0 with a list at `path` (NULL: no url). */
 static firc_group_t *make_list_group(const char *path) {
     firc_group_t *g = firc_group_new();
@@ -483,7 +483,7 @@ static bool run_every_path(harness_t *h, firc_id_t id, path_marks_t *pm) {
     return true;
 }
 
-TEST every_fetch_path_carries_the_group_mark_for_a_via_group_list_only(void) {
+TEST every_fetch_path_carries_the_group_mark_for_a_group_list_only(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     firc_app_set_fetch_mark_for_test(h->app, routed_mark, NULL);
@@ -491,7 +491,7 @@ TEST every_fetch_path_carries_the_group_mark_for_a_via_group_list_only(void) {
     firc_sub_fetch_set_setsockopt_for_test(record_mark);
     firc_group_t *via = make_list_group("/a");
     set_list_host(via, "list.firc.invalid", "/a");
-    via->lists[0]->via_group = true;
+    snprintf(via->lists[0]->fetch_via, sizeof via->lists[0]->fetch_via, "group");
     via->lists[0]->interval = 60;
     firc_group_t *plain = make_list_group("/b");
     set_list_host(plain, "localhost", "/b");
@@ -525,13 +525,13 @@ TEST every_fetch_path_carries_the_group_mark_for_a_via_group_list_only(void) {
     PASS();
 }
 
-TEST a_via_group_list_of_a_group_not_routed_fails_without_a_fetch(void) {
+TEST a_group_list_of_a_group_not_routed_fails_without_a_fetch(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     firc_sub_fetch_set_setsockopt_for_test(record_mark);
     reset_marks();
     firc_group_t *sub = make_list_group("/a");
-    sub->lists[0]->via_group = true;
+    snprintf(sub->lists[0]->fetch_via, sizeof sub->lists[0]->fetch_via, "group");
     firc_id_t id = sub->id;
     ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
     int hits_before = atomic_load(&g_hits_a);
@@ -576,7 +576,7 @@ TEST a_group_that_goes_down_before_the_fetch_starts_gets_no_fetch(void) {
     firc_app_set_fetch_mark_for_test(h->app, gated_mark, NULL);
     firc_sub_fetch_set_setsockopt_for_test(record_mark);
     firc_group_t *sub = make_list_group("/a");
-    sub->lists[0]->via_group = true;
+    snprintf(sub->lists[0]->fetch_via, sizeof sub->lists[0]->fetch_via, "group");
     firc_id_t id = sub->id;
     ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
     bool first_settled = wait_settled(h, id, 5000);
@@ -606,11 +606,11 @@ static firc_group_t *same_list_group(firc_id_t id, firc_id_t list_id, const char
     firc_group_t *g = make_list_group(path);
     g->id = id;
     g->lists[0]->id = list_id;
-    g->lists[0]->via_group = via;
+    snprintf(g->lists[0]->fetch_via, sizeof g->lists[0]->fetch_via, "%s", via ? "group" : "wan");
     return g;
 }
 
-TEST flipping_via_group_on_an_idle_list_fetches_it_again(void) {
+TEST flipping_fetch_via_to_group_on_an_idle_list_fetches_it_again(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     firc_app_set_fetch_mark_for_test(h->app, routed_mark, NULL);
@@ -1098,12 +1098,8 @@ TEST a_result_for_another_list_of_the_group_is_not_applied(void) {
     uint64_t seq0 = list_of(h, id, 0)->sync_seq;
     ASSERT(seq0 != list_of(h, id, 1)->sync_seq);
 
-    apply_call_t a = {.ev = parsed_event(id, list_at(h->app, id, 1), seq0, "x.example"), .now = 2000,
-                      .changed = true};
-    ASSERT(on_loop(h, apply_result_fn, &a));
-    ASSERT_EQ(FIRC_OK, a.err);
-    ASSERT_FALSE(a.changed);
-    firc_sub_event_free(a.ev);
+    feed_call_t a = {.ev = parsed_event(id, list_at(h->app, id, 1), seq0, "x.example"), .now = 2000};
+    ASSERT(on_loop(h, feed_event_fn, &a));
     ASSERT_STR_EQ("a.com", firc_sub_rules_text(&list_of(h, id, 0)->rules, 0));
     ASSERT_STR_EQ("b.com", firc_sub_rules_text(&list_of(h, id, 1)->rules, 0));
 
@@ -1137,7 +1133,6 @@ TEST a_result_for_a_deleted_list_is_dropped(void) {
     PASS();
 }
 
-/* Catches: an older sync's result overwriting a newer one. */
 TEST a_result_with_a_stale_seq_is_dropped(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -1153,12 +1148,8 @@ TEST a_result_with_a_stale_seq_is_dropped(void) {
     ASSERT_EQ(2u, before.rules_n);
     ASSERT(before.seq > 0);
 
-    apply_call_t a = {.ev = parsed_event(id, list0(h->app, id), before.seq - 1, "x.example"), .now = 2000,
-                      .changed = true};
-    ASSERT(on_loop(h, apply_result_fn, &a));
-    ASSERT_EQ(FIRC_OK, a.err);
-    ASSERT_FALSEm("a superseded result changes nothing", a.changed);
-    firc_sub_event_free(a.ev);
+    feed_call_t a = {.ev = parsed_event(id, list0(h->app, id), before.seq - 1, "x.example"), .now = 2000};
+    ASSERT(on_loop(h, feed_event_fn, &a));
 
     sub_view_t after = sub_view(h, id);
     ASSERT_EQ_FMTm("the list the newer job installed is still there", 2u,
@@ -1794,7 +1785,6 @@ typedef struct unchanged_after_put {
     firc_err_t replace_err;
     uint64_t carried_seq;
     bool hash_after_put;
-    firc_err_t apply_err;
     bool has_hash_after;
     firc_sub_sync_state_t state_after;
     size_t rules_after;
@@ -1822,9 +1812,7 @@ static void put_rules_then_unchanged_fn(harness_t *h, void *arg) {
     firc_sub_event_t *ev = event_new(FIRC_SUB_EV_RESULT, n->id, list0(h->app, n->id), seq);
     ev->result = FIRC_SUB_RESULT_UNCHANGED;
     memcpy(ev->hash, told, sizeof(ev->hash));
-    bool changed = false;
-    n->apply_err = firc_app_apply_sync_result(h->app, ev, 2000, &changed);
-    firc_sub_event_free(ev);
+    firc_app_on_sync_event(h->app, ev, 2000);
 
     cur = find_group(h->app, n->id);
     n->has_hash_after = cur->lists[0]->has_body_hash;
@@ -1850,7 +1838,6 @@ TEST an_unchanged_answer_to_a_list_the_daemon_no_longer_holds_is_parsed_again(vo
                   n.hash_after_put);
     ASSERTm("fixture: and the in-flight job's seq is still the list's, so its answer is taken",
             n.carried_seq > 0);
-    ASSERT_EQ(FIRC_OK, n.apply_err);
 
     ASSERT_FALSEm("the hash is NOT stored against rules no body produced", n.has_hash_after);
     ASSERT_EQm("a parse was asked for instead", FIRC_SUB_SYNC_QUEUED, n.state_after);
@@ -2687,6 +2674,1145 @@ TEST a_due_sweep_leaves_the_list_being_fetched_alone(void) {
     PASS();
 }
 
+#define TARGET_FIELD 0x00a50000u
+
+static _Atomic int g_idles;
+
+static void count_idle(void *ud) {
+    (void)ud;
+    atomic_fetch_add(&g_idles, 1);
+}
+
+typedef struct via_call {
+    firc_app_via_route_t v[2];
+    size_t n;
+} via_call_t;
+
+static void via_routes_fn(harness_t *h, void *arg) {
+    via_call_t *c = arg;
+    firc_app_set_via_routes(h->app, c->v, c->n);
+}
+
+static bool publish_route(harness_t *h, const char *target, bool up, const char *why) {
+    via_call_t c = {.n = target != NULL ? 1u : 0u};
+    if (target != NULL) {
+        snprintf(c.v[0].target, sizeof c.v[0].target, "%s", target);
+        c.v[0].mark = TARGET_FIELD;
+        c.v[0].up = up;
+        snprintf(c.v[0].why, sizeof c.v[0].why, "%s", why != NULL ? why : "");
+    }
+    return on_loop(h, via_routes_fn, &c);
+}
+
+typedef struct tun_call {
+    firc_tun_route_t r;
+} tun_call_t;
+
+static void tun_routes_fn(harness_t *h, void *arg) {
+    tun_call_t *c = arg;
+    firc_app_set_tun_routes(h->app, &c->r, 1);
+}
+
+typedef struct busy_call {
+    uint32_t mark;
+    bool busy;
+} busy_call_t;
+
+static void busy_fn(harness_t *h, void *arg) {
+    busy_call_t *b = arg;
+    b->busy = firc_app_via_busy(h->app, b->mark);
+}
+
+static bool busy_on(harness_t *h, uint32_t mark) {
+    busy_call_t b = {.mark = mark};
+    return on_loop(h, busy_fn, &b) && b.busy;
+}
+
+typedef struct route_of_call {
+    const char *target;
+    bool present;
+    uint32_t mark;
+    char why[96];
+} route_of_call_t;
+
+static void route_of_fn(harness_t *h, void *arg) {
+    route_of_call_t *c = arg;
+    c->present = firc_app_via_route_of(h->app, c->target, &c->mark, c->why, sizeof c->why);
+}
+
+static void idle_listener_fn(harness_t *h, void *arg) {
+    (void)arg;
+    firc_app_set_via_idle_listener(h->app, count_idle, NULL);
+}
+
+static void start_worker_fn(harness_t *h, void *arg) {
+    firc_err_t *err = arg;
+    *err = firc_app_start_list_worker(h->app);
+}
+
+typedef struct cut_call {
+    size_t results;
+    bool busy;
+    int idles;
+} cut_call_t;
+
+static void cut_targets_fn(harness_t *h, void *arg) {
+    cut_call_t *c = arg;
+    firc_app_cut_target_fetches(h->app);
+    firc_app_sync_event_counts_for_test(NULL, &c->results, NULL);
+    c->busy = firc_app_via_busy(h->app, TARGET_FIELD);
+    c->idles = atomic_load(&g_idles);
+}
+
+static void stop_worker_fn(harness_t *h, void *arg) {
+    cut_call_t *c = arg;
+    firc_app_stop_list_worker(h->app);
+    c->busy = firc_app_via_busy(h->app, TARGET_FIELD);
+    c->idles = atomic_load(&g_idles);
+}
+
+static firc_group_t *target_group(const char *url_path, const char *via) {
+    firc_group_t *g = make_list_group(url_path);
+    snprintf(g->lists[0]->fetch_via, sizeof g->lists[0]->fetch_via, "%s", via);
+    g->lists[0]->interval = 3600;
+    return g;
+}
+
+static bool wait_hits_t(int want, int ms) {
+    for (int waited = 0; waited < ms && atomic_load(&g_hits_t) < want; waited += 5) { sleep_ms(5); }
+    return atomic_load(&g_hits_t) >= want;
+}
+
+static bool wait_state(harness_t *h, firc_id_t id, firc_sub_sync_state_t want, int ms) {
+    for (int waited = 0; waited <= ms; waited += 5) {
+        if (sub_view(h, id).state == want) { return true; }
+        sleep_ms(5);
+    }
+    return false;
+}
+
+typedef struct gate_srv {
+    int fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int release;
+    _Atomic int sent_part;
+    _Atomic int accepts;
+} gate_srv_t;
+
+static void *gate_serve(void *ud) {
+    gate_srv_t *st = ud;
+    for (;;) {
+        int c = accept(st->fd, NULL, NULL);
+        if (c < 0) { return NULL; }
+        atomic_fetch_add(&st->accepts, 1);
+        char buf[2048];
+        size_t got = 0;
+        while (got < sizeof buf - 1) {
+            ssize_t n = recv(c, buf + got, sizeof buf - 1 - got, 0);
+            if (n <= 0) { break; }
+            got += (size_t)n;
+            buf[got] = '\0';
+            if (strstr(buf, "\r\n\r\n") != NULL) { break; }
+        }
+        static const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\none.example\n";
+        (void)send(c, head, sizeof head - 1, MSG_NOSIGNAL);
+        atomic_store(&st->sent_part, 1);
+        for (int i = 0; i < 1000 && !atomic_load(&st->release); i++) { sleep_ms(10); }
+        static const char rest[] = "two.example\n";
+        (void)send(c, rest, sizeof rest - 1, MSG_NOSIGNAL);
+        close(c);
+    }
+}
+
+static bool gate_start(gate_srv_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (st->fd < 0) { return false; }
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    if (bind(st->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(st->fd, 4) != 0 ||
+        getsockname(st->fd, (struct sockaddr *)&a, &al) != 0) {
+        close(st->fd);
+        return false;
+    }
+    st->port = ntohs(a.sin_port);
+    return pthread_create(&st->th, NULL, gate_serve, st) == 0;
+}
+
+static void gate_stop(gate_srv_t *st) {
+    atomic_store(&st->release, 1);
+    shutdown(st->fd, SHUT_RDWR);
+    pthread_join(st->th, NULL);
+    close(st->fd);
+}
+
+static firc_group_t *gate_group(const gate_srv_t *st, const char *via) {
+    firc_group_t *g = make_list_group(NULL);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/gate", (unsigned)st->port);
+    firc_strset(&g->lists[0]->url, url);
+    snprintf(g->lists[0]->fetch_via, sizeof g->lists[0]->fetch_via, "%s", via);
+    return g;
+}
+
+static bool request_manual(harness_t *h, firc_id_t id) {
+    request_call_t r = {.id = id};
+    return on_loop(h, request_sync_fn, &r) && r.err == FIRC_OK;
+}
+
+typedef struct mutate_call {
+    int op;
+    firc_id_t id;
+    firc_group_t *g;
+    firc_group_t **gs;
+    size_t n;
+    firc_err_t err;
+} mutate_call_t;
+
+static void mutate_fn(harness_t *h, void *arg) {
+    mutate_call_t *m = arg;
+    if (m->op == 0) {
+        m->err = firc_app_add_group(h->app, m->g);
+    } else if (m->op == 1) {
+        m->err = firc_app_update_group(h->app, m->id, m->g);
+    } else if (m->op == 2) {
+        m->err = firc_app_remove_group_by_id(h->app, m->id) ? FIRC_OK : FIRC_ERR_NOENT;
+    } else {
+        m->err = firc_app_replace_groups(h->app, m->gs, m->n);
+    }
+}
+
+static firc_err_t mutate(harness_t *h, mutate_call_t m) {
+    m.err = FIRC_ERR_STATE;
+    return on_loop(h, mutate_fn, &m) ? m.err : FIRC_ERR_STATE;
+}
+
+static void add_on_loop_fn(harness_t *h, void *arg) {
+    mutate_call_t *m = arg;
+    m->err = add_list_group(h->app, m->g);
+}
+
+static firc_err_t add_on_loop(harness_t *h, firc_group_t *g) {
+    mutate_call_t m = {.g = g, .err = FIRC_ERR_STATE};
+    return on_loop(h, add_on_loop_fn, &m) ? m.err : FIRC_ERR_STATE;
+}
+
+TEST a_list_through_a_tunnel_that_is_gone_fails_and_keeps_its_rules(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_group_t *g = target_group("/t?n=gone", "wan");
+    firc_id_t id = g->id, lid = g->lists[0]->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    ASSERT(wait_settled(h, id, 5000));
+    ASSERT_EQ(2u, sub_view(h, id).rules_n);
+    int hits = atomic_load(&g_hits_t);
+
+    tun_call_t tc = {.r = {.target = "tunnelX", .mark = TARGET_FIELD, .up = false,
+                           .why = "tunnel tunnelX is not on the router"}};
+    ASSERT(on_loop(h, tun_routes_fn, &tc));
+    firc_group_t *moved = same_list_group(id, lid, "/t?n=gone", false);
+    snprintf(moved->lists[0]->fetch_via, sizeof moved->lists[0]->fetch_via, "tunnelX");
+    moved->lists[0]->interval = 3600;
+    ASSERT_EQ(FIRC_OK, mutate(h, (mutate_call_t){.op = 1, .id = id, .g = moved}));
+    ASSERT(request_manual(h, id));
+    ASSERT(wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000));
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT_STR_EQ("tunnel tunnelX is not on the router", v.error);
+    ASSERT_EQ(2u, v.rules_n);
+    ASSERT_EQ(hits, atomic_load(&g_hits_t));
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct frames {
+    int calls;
+    int applying;
+    int ends;
+} frames_t;
+
+static frames_t g_frames;
+
+static void count_frames(void *ud, firc_id_t owner, const firc_group_list_t *list, bool end) {
+    (void)ud;
+    (void)owner;
+    if (list->sync_state != FIRC_SUB_SYNC_ERROR && !list->sync_progress.applying) { return; }
+    g_frames.calls++;
+    if (list->sync_progress.applying) { g_frames.applying++; }
+    if (end) { g_frames.ends++; }
+}
+
+static void frames_fn(harness_t *h, void *arg) {
+    if (arg != NULL) {
+        memset(&g_frames, 0, sizeof g_frames);
+        firc_app_set_sync_listener(h->app, count_frames, NULL);
+    } else {
+        firc_app_set_sync_listener(h->app, NULL, NULL);
+    }
+}
+
+static void read_frames_fn(harness_t *h, void *arg) {
+    (void)h;
+    *(frames_t *)arg = g_frames;
+}
+
+TEST a_target_list_at_start_reads_its_cache_and_waits_for_the_route(void) {
+    char dir[64];
+    snprintf(dir, sizeof dir, "/tmp/firc-listvia-XXXXXX");
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char cache[96];
+    snprintf(cache, sizeof cache, "%s/lists", dir);
+    ASSERT_EQ(0, mkdir(cache, 0700));
+    static const char body[] = "cached.example\n";
+    uint8_t hash[FIRC_SHA256_DIGEST_LEN];
+    firc_sha256((const uint8_t *)body, sizeof(body) - 1, hash);
+    char key[17];
+    firc_listcache_key(url_for("/t?n=start"), key);
+    ASSERT_EQ(FIRC_OK, firc_listcache_write(cache, key, (const uint8_t *)body, sizeof(body) - 1, hash));
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_hits_t, 0);
+
+    harness_t *h = harness_start_ex(cache, false);
+    ASSERT(h != NULL);
+    ASSERT(publish_route(h, NULL, false, NULL));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = target_group("/t?n=start", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    firc_err_t started = FIRC_ERR_STATE;
+    ASSERT(on_loop(h, start_worker_fn, &started));
+    ASSERT_EQ(FIRC_OK, started);
+    size_t results0 = 0;
+    firc_app_sync_event_counts_for_test(NULL, &results0, NULL);
+    sweep_call_t sweep = {.n = 1, .ids = {id}};
+    ASSERT(on_loop(h, frames_fn, h));
+    ASSERT(on_loop(h, request_missing_fn, &sweep));
+    ASSERT(wait_results(results0 + 2));
+    ASSERT(on_loop(h, noop_fn, NULL));
+    frames_t pending = {0};
+    ASSERT(on_loop(h, read_frames_fn, &pending));
+    ASSERT(on_loop(h, frames_fn, NULL));
+    sub_view_t waiting = sub_view(h, id);
+    bool warned = ring_says("t?n=start was not synced");
+    sweep_call_t due = {.n = 1, .ids = {id}, .now = (int64_t)time(NULL) + 1000000};
+    ASSERT(on_loop(h, request_due_fn, &due));
+    sub_view_t after_due = sub_view(h, id);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not on the router"));
+    sub_view_t moved = sub_view(h, id);
+    int early = atomic_load(&g_hits_t);
+
+    ASSERT(publish_route(h, "tunnel1", true, "tunnel tunnel1 is not up"));
+    bool fetched = wait_hits_t(1, 5000);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sub_view_t after = sub_view(h, id);
+    sleep_ms(100);
+    int hits = atomic_load(&g_hits_t);
+    harness_stop(h);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT_EQ(1u, waiting.rules_n);
+    ASSERT_STR_EQ("cached.example", waiting.rule[0]);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, waiting.state);
+    ASSERT_STR_EQ("tunnel tunnel1 is not up", waiting.error);
+    ASSERT_FALSE(warned);
+    ASSERT_EQ(1, pending.applying);
+    ASSERT_EQ(1, pending.ends);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, due.states[0]);
+    ASSERT_EQ(waiting.seq, after_due.seq);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, moved.state);
+    ASSERT_STR_EQ("tunnel tunnel1 is not on the router", moved.error);
+    ASSERT_EQ(0, early);
+    ASSERT(fetched);
+    ASSERT(settled);
+    ASSERT_EQ(2u, after.rules_n);
+    ASSERT_EQ(1, hits);
+    PASS();
+}
+
+typedef struct pending_feed {
+    firc_sub_event_t *ev;
+    frames_t frames;
+} pending_feed_t;
+
+static void feed_counted_fn(harness_t *h, void *arg) {
+    pending_feed_t *f = arg;
+    memset(&g_frames, 0, sizeof g_frames);
+    firc_app_set_sync_listener(h->app, count_frames, NULL);
+    firc_app_on_sync_event(h->app, f->ev, 1000);
+    firc_app_set_sync_listener(h->app, NULL, NULL);
+    f->frames = g_frames;
+}
+
+static firc_sub_event_t *refusal_event(harness_t *h, firc_id_t id, const char *why) {
+    firc_sub_event_t *ev = event_new(FIRC_SUB_EV_RESULT, id, list0(h->app, id), 0);
+    ev->result = FIRC_SUB_RESULT_ERROR;
+    ev->err = FIRC_ERR_STATE;
+    ev->route_refused = true;
+    snprintf(ev->why_text, sizeof ev->why_text, "%s", why);
+    ev->why = ev->why_text;
+    return ev;
+}
+
+TEST a_pending_result_on_a_route_now_up_fetches_without_an_error(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_hits_t, 0);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = target_group("/t?n=late-up", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    pending_feed_t f = {.ev = refusal_event(h, id, FIRC_SUB_WHY_ROUTE_PENDING)};
+    ASSERT(on_loop(h, feed_counted_fn, &f));
+    bool fetched = wait_hits_t(1, 5000);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+
+    ASSERT_EQ(0, f.frames.calls);
+    ASSERT(fetched);
+    ASSERT(settled);
+    ASSERT_EQ(2u, v.rules_n);
+    PASS();
+}
+
+typedef enum { TWEAK_DOWN_REQUEUED, TWEAK_NO_URL, TWEAK_DISABLE } tweak_t;
+
+typedef struct tweak_call {
+    firc_id_t id;
+    tweak_t what;
+} tweak_call_t;
+
+static void tweak_fn(harness_t *h, void *arg) {
+    tweak_call_t *c = arg;
+    firc_ruleset_t *rs = firc_app_find_group_by_id(h->app, c->id);
+    firc_group_t *g = firc_ruleset_group_mut(rs);
+    if (c->what == TWEAK_DOWN_REQUEUED) {
+        g->lists[0]->down_requeued = true;
+    } else if (c->what == TWEAK_NO_URL) {
+        (void)firc_strset(&g->lists[0]->url, "");
+    } else {
+        g->enable = false;
+    }
+    g->lists[0]->sync_state = FIRC_SUB_SYNC_FETCHING;
+}
+
+static bool pending_after(harness_t *h, tweak_t what, const char *path, pending_feed_t *f, firc_id_t *out) {
+    if (!publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up")) { return false; }
+    firc_group_t *g = target_group(path, "tunnel1");
+    firc_id_t id = g->id;
+    if (add_on_loop(h, g) != FIRC_OK) { return false; }
+    if (!publish_route(h, "tunnel1", true, "")) { return false; }
+    tweak_call_t c = {.id = id, .what = what};
+    if (!on_loop(h, tweak_fn, &c)) { return false; }
+    f->ev = refusal_event(h, id, FIRC_SUB_WHY_ROUTE_PENDING);
+    *out = id;
+    return on_loop(h, feed_counted_fn, f);
+}
+
+TEST a_pending_result_fetches_even_after_a_requeue_was_spent(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_hits_t, 0);
+    pending_feed_t f = {0};
+    firc_id_t id;
+    ASSERT(pending_after(h, TWEAK_DOWN_REQUEUED, "/t?n=spent", &f, &id));
+    bool fetched = wait_hits_t(1, 5000);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    ASSERT(fetched);
+    ASSERT(settled);
+    PASS();
+}
+
+TEST a_pending_result_whose_requeue_fails_says_so(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    pending_feed_t f = {0};
+    firc_id_t id;
+    ASSERT(pending_after(h, TWEAK_NO_URL, "/t?n=nourl", &f, &id));
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, v.state);
+    ASSERT_STR_EQ(firc_err_str(FIRC_ERR_INVAL), v.error);
+    ASSERT_EQ(1, f.frames.calls);
+    PASS();
+}
+
+TEST a_pending_result_of_a_disabled_group_is_not_fetched(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_hits_t, 0);
+    pending_feed_t f = {0};
+    firc_id_t id;
+    ASSERT(pending_after(h, TWEAK_DISABLE, "/t?n=off", &f, &id));
+    bool fetched = wait_hits_t(1, 300);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    ASSERT_FALSE(fetched);
+    ASSERT_EQ(FIRC_SUB_SYNC_IDLE, v.state);
+    PASS();
+}
+
+TEST a_route_refusal_waits_for_its_route_then_fetches(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_hits_t, 0);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = target_group("/t?n=direct", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    pending_feed_t f = {.ev = refusal_event(h, id, "tunnel tunnel1 is not up")};
+    ASSERT(on_loop(h, feed_counted_fn, &f));
+    sub_view_t waiting = sub_view(h, id);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    bool fetched = wait_hits_t(1, 5000);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    sub_view_t after = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, waiting.state);
+    ASSERT(fetched);
+    ASSERT(settled);
+    ASSERT_EQ(FIRC_SUB_SYNC_IDLE, after.state);
+    ASSERT_STR_EQ("", after.error);
+    PASS();
+}
+
+TEST a_route_flapping_during_its_requeued_fetch_fetches_once(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    ASSERT(publish_route(h, "tunnel1", true, "tunnel tunnel1 is not up"));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    bool sending = atomic_load(&st.sent_part) != 0;
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    ASSERT(publish_route(h, "tunnel1", true, "tunnel tunnel1 is not up"));
+    atomic_store(&st.release, 1);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sleep_ms(300);
+    ASSERT(on_loop(h, noop_fn, NULL));
+    int accepts = atomic_load(&st.accepts);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT(failed);
+    ASSERT(sending);
+    ASSERT(settled);
+    ASSERT_EQ(1, accepts);
+    PASS();
+}
+
+TEST a_manual_sync_on_a_down_route_says_why(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = target_group("/t?n=manual", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    int hits = atomic_load(&g_hits_t);
+    ASSERT(request_manual(h, id));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT(failed);
+    ASSERT_STR_EQ("tunnel tunnel1 is not up", v.error);
+    ASSERT_EQ(hits, atomic_load(&g_hits_t));
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_due_check_on_a_route_that_was_up_says_why(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = target_group("/t?n=due", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    int hits = atomic_load(&g_hits_t);
+    sweep_call_t sweep = {.n = 1, .ids = {id}, .now = (int64_t)time(NULL) + 1000000};
+    ASSERT(on_loop(h, request_due_fn, &sweep));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+
+    ASSERT_EQ(FIRC_SUB_SYNC_QUEUED, sweep.states[0]);
+    ASSERT(failed);
+    ASSERT_STR_EQ("tunnel tunnel1 is not up", v.error);
+    ASSERT_EQ(hits, atomic_load(&g_hits_t));
+    harness_stop(h);
+    PASS();
+}
+
+static sem_t g_hook_entered;
+static sem_t g_hook_release;
+
+static void hold_in_hook(void *ud) {
+    (void)ud;
+    sem_post(&g_hook_entered);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    (void)sem_timedwait(&g_hook_release, &ts);
+}
+
+static bool sem_wait_s(sem_t *s, int secs) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += secs;
+    return sem_timedwait(s, &ts) == 0;
+}
+
+TEST a_retire_between_the_answer_and_the_fetch_keeps_the_route(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_idles, 0);
+    ASSERT(on_loop(h, idle_listener_fn, NULL));
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = target_group("/t?n=retire", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    sem_init(&g_hook_entered, 0, 0);
+    sem_init(&g_hook_release, 0, 0);
+    firc_sub_worker_set_routed_hook_for_test(hold_in_hook, NULL);
+    ASSERT(request_manual(h, id));
+    bool entered = sem_wait_s(&g_hook_entered, 5);
+    bool held = busy_on(h, TARGET_FIELD);
+    bool retired = publish_route(h, NULL, false, NULL);
+    bool still = busy_on(h, TARGET_FIELD);
+    int idles_mid = atomic_load(&g_idles);
+    sem_post(&g_hook_release);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    bool after = busy_on(h, TARGET_FIELD);
+    int idles = atomic_load(&g_idles);
+    firc_sub_worker_set_routed_hook_for_test(NULL, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    sem_destroy(&g_hook_entered);
+    sem_destroy(&g_hook_release);
+
+    ASSERT(entered);
+    ASSERT(held);
+    ASSERT(retired);
+    ASSERT(still);
+    ASSERT_EQ(0, idles_mid);
+    ASSERT(settled);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(1, idles);
+    PASS();
+}
+
+TEST the_route_why_follows_a_republish(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(publish_route(h, "tunnel1", false, "the route through tunnel1 could not be written"));
+    route_of_call_t first = {.target = "tunnel1"};
+    ASSERT(on_loop(h, route_of_fn, &first));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    route_of_call_t second = {.target = "tunnel1"};
+    ASSERT(on_loop(h, route_of_fn, &second));
+    route_of_call_t gone = {.target = "tunnel2"};
+    ASSERT(on_loop(h, route_of_fn, &gone));
+    harness_stop(h);
+
+    ASSERT(first.present);
+    ASSERT_EQ(0u, first.mark);
+    ASSERT_STR_EQ("the route through tunnel1 could not be written", first.why);
+    ASSERT(second.present);
+    ASSERT_STR_EQ("tunnel tunnel1 is not up", second.why);
+    ASSERT_FALSE(gone.present);
+    ASSERT_STR_EQ("the route through tunnel2 is not set up", gone.why);
+    PASS();
+}
+
+TEST a_new_route_reason_reaches_an_open_stream(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(publish_route(h, "tunnel1", false, "the route through tunnel1 could not be written"));
+    firc_group_t *g = target_group("/t?n=why", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    int on = 1;
+    ASSERT(on_loop(h, frames_fn, &on));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    frames_t told;
+    ASSERT(on_loop(h, read_frames_fn, &told));
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    frames_t again;
+    ASSERT(on_loop(h, read_frames_fn, &again));
+    ASSERT(on_loop(h, frames_fn, NULL));
+    sub_view_t v = sub_view(h, id);
+    harness_stop(h);
+    ASSERT(failed);
+    ASSERT_EQ(1, told.calls);
+    ASSERT_EQ(1, again.calls);
+    ASSERT_STR_EQ("tunnel tunnel1 is not up", v.error);
+    PASS();
+}
+
+TEST the_socket_carries_the_handled_bit(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    reset_marks();
+    ASSERT(publish_route(h, "iface:PPPoE0", true, ""));
+    firc_group_t *g = target_group("/t?n=mark", "iface:PPPoE0");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    uint32_t seen = g_mark_seen;
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+
+    ASSERT(settled);
+    ASSERT_EQ_FMT(TARGET_FIELD | FIRC_MARK_HANDLED, seen, "0x%x");
+    PASS();
+}
+
+TEST teardown_ends_a_target_fetch_before_the_routes_go(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_idles, 0);
+    ASSERT(on_loop(h, idle_listener_fn, NULL));
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    bool held = busy_on(h, TARGET_FIELD);
+    size_t before = 0;
+    firc_app_sync_event_counts_for_test(NULL, &before, NULL);
+    cut_call_t c = {.busy = true};
+    ASSERT(on_loop(h, cut_targets_fn, &c));
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT(held);
+    ASSERT_EQ(before + 1, c.results);
+    ASSERT_FALSE(c.busy);
+    ASSERT_EQ(1, c.idles);
+    PASS();
+}
+
+TEST stopping_the_list_worker_releases_its_hold(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_idles, 0);
+    ASSERT(on_loop(h, idle_listener_fn, NULL));
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    bool held = busy_on(h, TARGET_FIELD);
+    cut_call_t c = {.busy = true};
+    ASSERT(on_loop(h, stop_worker_fn, &c));
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT(held);
+    ASSERT_FALSE(c.busy);
+    ASSERT_EQ(1, c.idles);
+    PASS();
+}
+
+TEST a_route_coming_up_requeues_its_failed_lists_once(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    int before = atomic_load(&st.accepts);
+    ASSERT(publish_route(h, "tunnel1", true, "tunnel tunnel1 is not up"));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    ASSERT(publish_route(h, "tunnel1", true, "the local connection mark is not written yet"));
+    ASSERT(publish_route(h, "tunnel1", true, "the local connection mark is not written yet"));
+    atomic_store(&st.release, 1);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sleep_ms(300);
+    ASSERT(on_loop(h, noop_fn, NULL));
+    sub_view_t v = sub_view(h, id);
+    int accepts = atomic_load(&st.accepts);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT(failed);
+    ASSERT_EQ(0, before);
+    ASSERT(settled);
+    ASSERT_EQ(FIRC_SUB_SYNC_IDLE, v.state);
+    ASSERT_EQ(2u, v.rules_n);
+    ASSERT_EQ(1, accepts);
+    PASS();
+}
+
+typedef struct targets_heard {
+    int calls;
+    size_t n;
+    char t[8][22];
+} targets_heard_t;
+
+static targets_heard_t g_heard;
+
+static void hear_targets(void *ud, const char (*targets)[22], size_t n) {
+    (void)ud;
+    g_heard.calls++;
+    g_heard.n = n;
+    for (size_t i = 0; i < n && i < 8; i++) { snprintf(g_heard.t[i], sizeof g_heard.t[i], "%s", targets[i]); }
+}
+
+static firc_group_t *via_group_of(const char *via) {
+    firc_group_t *g = make_list_group(NULL);
+    char url[96];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/t?n=%s", TEST_PORT, via);
+    firc_strset(&g->lists[0]->url, url);
+    snprintf(g->lists[0]->fetch_via, sizeof g->lists[0]->fetch_via, "%s", via);
+    g->enable = false;
+    return g;
+}
+
+static void listen_fn(harness_t *h, void *arg) {
+    firc_app_set_list_targets_listener(h->app, arg != NULL ? hear_targets : NULL, NULL);
+}
+
+static void snapshot_heard_fn(harness_t *h, void *arg) {
+    (void)h;
+    *(targets_heard_t *)arg = g_heard;
+}
+
+static targets_heard_t heard(harness_t *h) {
+    targets_heard_t t;
+    memset(&t, 0, sizeof t);
+    (void)on_loop(h, snapshot_heard_fn, &t);
+    return t;
+}
+
+TEST the_list_targets_listener_hears_distinct_targets_after_a_save(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    memset(&g_heard, 0, sizeof g_heard);
+    ASSERT(on_loop(h, listen_fn, h));
+    targets_heard_t first = heard(h);
+    firc_group_t **gs = calloc(5, sizeof(*gs));
+    ASSERT(gs != NULL);
+    gs[0] = via_group_of("tunnel1");
+    gs[1] = via_group_of("wan");
+    gs[2] = via_group_of("tunnel1");
+    gs[3] = via_group_of("iface:PPPoE0");
+    gs[4] = via_group_of("group");
+    firc_strset(&gs[1]->lists[0]->url, url_for("/t?n=w"));
+    firc_strset(&gs[2]->lists[0]->url, url_for("/t?n=t2"));
+    ASSERT_EQ(FIRC_OK, mutate(h, (mutate_call_t){.op = 3, .gs = gs, .n = 5}));
+    targets_heard_t saved = heard(h);
+    ASSERT(on_loop(h, listen_fn, NULL));
+    harness_stop(h);
+
+    ASSERT_EQ(1, first.calls);
+    ASSERT_EQ(0u, first.n);
+    ASSERT_EQ(2, saved.calls);
+    ASSERT_EQ(2u, saved.n);
+    ASSERT_STR_EQ("tunnel1", saved.t[0]);
+    ASSERT_STR_EQ("iface:PPPoE0", saved.t[1]);
+    PASS();
+}
+
+TEST every_group_change_tells_the_list_targets(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    memset(&g_heard, 0, sizeof g_heard);
+    ASSERT(on_loop(h, listen_fn, h));
+    firc_group_t *g = via_group_of("tunnel2");
+    firc_id_t id = g->id, lid = g->lists[0]->id;
+    ASSERT_EQ(FIRC_OK, mutate(h, (mutate_call_t){.op = 0, .g = g}));
+    targets_heard_t added = heard(h);
+    firc_group_t *moved = via_group_of("iface:Wireguard0");
+    moved->id = id;
+    moved->lists[0]->id = lid;
+    ASSERT_EQ(FIRC_OK, mutate(h, (mutate_call_t){.op = 1, .id = id, .g = moved}));
+    targets_heard_t updated = heard(h);
+    ASSERT_EQ(FIRC_OK, mutate(h, (mutate_call_t){.op = 2, .id = id}));
+    targets_heard_t removed = heard(h);
+    ASSERT(on_loop(h, listen_fn, NULL));
+    harness_stop(h);
+
+    ASSERT_EQ(2, added.calls);
+    ASSERT_EQ(1u, added.n);
+    ASSERT_STR_EQ("tunnel2", added.t[0]);
+    ASSERT_EQ(3, updated.calls);
+    ASSERT_EQ(1u, updated.n);
+    ASSERT_STR_EQ("iface:Wireguard0", updated.t[0]);
+    ASSERT_EQ(4, removed.calls);
+    ASSERT_EQ(0u, removed.n);
+    PASS();
+}
+
+TEST a_running_target_job_makes_its_mark_busy(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    atomic_store(&g_idles, 0);
+    ASSERT(on_loop(h, idle_listener_fn, NULL));
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    bool idle_before = busy_on(h, TARGET_FIELD);
+    ASSERT(request_manual(h, id));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    bool busy = busy_on(h, TARGET_FIELD);
+    bool other = busy_on(h, 0x00a60000u);
+    bool handled = busy_on(h, TARGET_FIELD | FIRC_MARK_HANDLED);
+    int idles_mid = atomic_load(&g_idles);
+    atomic_store(&st.release, 1);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    bool after = busy_on(h, TARGET_FIELD);
+    int idles = atomic_load(&g_idles);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT_FALSE(idle_before);
+    ASSERT(busy);
+    ASSERT_FALSE(other);
+    ASSERT_FALSE(handled);
+    ASSERT_EQ(0, idles_mid);
+    ASSERT(settled);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(1, idles);
+    PASS();
+}
+
+TEST a_route_going_down_does_not_cut_a_target_fetch(void) {
+    gate_srv_t st;
+    ASSERT(gate_start(&st));
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = gate_group(&st, "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(request_manual(h, id));
+    for (int i = 0; i < 300 && !atomic_load(&st.sent_part); i++) { sleep_ms(10); }
+    ASSERT(publish_route(h, "tunnel1", false, "tunnel tunnel1 is not up"));
+    ASSERT(publish_route(h, NULL, false, NULL));
+    sleep_ms(300);
+    atomic_store(&st.release, 1);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    gate_stop(&st);
+
+    ASSERT(settled);
+    ASSERT_EQ(2u, v.rules_n);
+    ASSERT_STR_EQ("", v.error);
+    PASS();
+}
+
+typedef struct late_call {
+    harness_t *h;
+    firc_id_t id;
+    firc_err_t err;
+    sem_t started;
+    sem_t done;
+    bool busy;
+    sem_t probed;
+} late_call_t;
+
+static void request_then_block_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    late_call_t *c = ud;
+    c->err = firc_app_request_sync(c->h->app, c->id, list0(c->h->app, c->id));
+    sem_post(&c->started);
+    sleep_ms(400);
+    sem_post(&c->done);
+}
+
+static void late_probe_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    late_call_t *c = ud;
+    c->busy = firc_app_via_busy(c->h->app, TARGET_FIELD);
+    sem_post(&c->probed);
+}
+
+TEST an_abandoned_route_ask_holds_nothing(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_app_set_resolve_budget_for_test(h->app, 100);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = target_group("/t?n=late", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    late_call_t c = {.h = h, .id = id, .busy = true};
+    sem_init(&c.started, 0, 0);
+    sem_init(&c.done, 0, 0);
+    sem_init(&c.probed, 0, 0);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(h->loop, request_then_block_cb, &c));
+    bool started = sem_wait_s(&c.started, 5);
+    sleep_ms(40);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(h->loop, late_probe_cb, &c));
+    bool done = sem_wait_s(&c.done, 5);
+    bool probed = sem_wait_s(&c.probed, 5);
+    bool settled = wait_state(h, id, FIRC_SUB_SYNC_IDLE, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    sem_destroy(&c.started);
+    sem_destroy(&c.done);
+    sem_destroy(&c.probed);
+
+    ASSERT(started && done && probed);
+    ASSERT_EQ(FIRC_OK, c.err);
+    ASSERT_FALSE(c.busy);
+    ASSERT(settled);
+    ASSERT_EQ(2u, v.rules_n);
+    PASS();
+}
+
+static void block_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    (void)ud;
+    sleep_ms(400);
+}
+
+static harness_t *g_block_h;
+static int g_refusals;
+
+static void block_after_refusal(void *ud, firc_id_t owner, const firc_group_list_t *list, bool end) {
+    (void)ud;
+    (void)owner;
+    (void)end;
+    if (list->sync_state != FIRC_SUB_SYNC_ERROR || list->sync_progress.applying) { return; }
+    if (++g_refusals == 1) { (void)firc_loop_post(g_block_h->loop, block_cb, NULL); }
+}
+
+static void refusal_listener_fn(harness_t *h, void *arg) {
+    (void)arg;
+    g_block_h = h;
+    g_refusals = 0;
+    firc_app_set_sync_listener(h->app, block_after_refusal, NULL);
+}
+
+static void read_refusals_fn(harness_t *h, void *arg) {
+    firc_app_set_sync_listener(h->app, NULL, NULL);
+    *(int *)arg = g_refusals;
+}
+
+TEST a_list_refused_twice_while_its_route_is_up_is_requeued_once(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_app_set_resolve_budget_for_test(h->app, 100);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = target_group("/t?n=twice", "tunnel1");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    ASSERT(on_loop(h, refusal_listener_fn, NULL));
+    int hits = atomic_load(&g_hits_t);
+    late_call_t c = {.h = h, .id = id};
+    sem_init(&c.started, 0, 0);
+    sem_init(&c.done, 0, 0);
+    ASSERT_EQ(FIRC_OK, firc_loop_post(h->loop, request_then_block_cb, &c));
+    bool started = sem_wait_s(&c.started, 5);
+    bool done = sem_wait_s(&c.done, 5);
+    sleep_ms(1500);
+    ASSERT(on_loop(h, noop_fn, NULL));
+    int refusals = 0;
+    ASSERT(on_loop(h, read_refusals_fn, &refusals));
+    sub_view_t v = sub_view(h, id);
+    bool busy = busy_on(h, TARGET_FIELD);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+    sem_destroy(&c.started);
+    sem_destroy(&c.done);
+
+    ASSERT(started && done);
+    ASSERT_EQ(2, refusals);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, v.state);
+    ASSERT_STR_EQ("the route through tunnel1 did not answer in time", v.error);
+    ASSERT_FALSE(busy);
+    ASSERT_EQ(hits, atomic_load(&g_hits_t));
+    PASS();
+}
+
+TEST a_target_list_resolves_through_its_route_not_the_group(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    firc_app_set_host_resolve_for_test(h->app, resolve_to_loopback, NULL);
+    atomic_store(&g_host_resolves, 0);
+    ASSERT(publish_route(h, "tunnel1", true, ""));
+    firc_group_t *g = target_group("/t", "tunnel1");
+    set_list_host(g, "list.firc.invalid", "/t");
+    firc_id_t id = g->id;
+    ASSERT_EQ(FIRC_OK, add_on_loop(h, g));
+    int hits = atomic_load(&g_hits_t);
+    ASSERT(request_manual(h, id));
+    bool failed = wait_state(h, id, FIRC_SUB_SYNC_ERROR, 5000);
+    sub_view_t v = sub_view(h, id);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    harness_stop(h);
+
+    ASSERT(failed);
+    ASSERT_STR_EQ("the route's DNS did not resolve list.firc.invalid", v.error);
+    ASSERT_EQ(0, atomic_load(&g_host_resolves));
+    ASSERT_EQ(hits, atomic_load(&g_hits_t));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2718,10 +3844,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_stop_ends_a_worker_waiting_on_a_full_loop_queue);
     RUN_TEST(a_due_sweep_leaves_the_list_being_fetched_alone);
     RUN_TEST(first_sync_fetches_and_marks_changed);
-    RUN_TEST(every_fetch_path_carries_the_group_mark_for_a_via_group_list_only);
+    RUN_TEST(every_fetch_path_carries_the_group_mark_for_a_group_list_only);
     RUN_TEST(a_group_that_goes_down_before_the_fetch_starts_gets_no_fetch);
-    RUN_TEST(a_via_group_list_of_a_group_not_routed_fails_without_a_fetch);
-    RUN_TEST(flipping_via_group_on_an_idle_list_fetches_it_again);
+    RUN_TEST(a_group_list_of_a_group_not_routed_fails_without_a_fetch);
+    RUN_TEST(flipping_fetch_via_to_group_on_an_idle_list_fetches_it_again);
     RUN_TEST(a_sync_applies_the_overrides_to_what_it_fetched);
     RUN_TEST(the_scheduled_sync_applies_the_overrides_too);
     RUN_TEST(a_daemon_that_has_not_checked_is_due);
@@ -2760,5 +3886,29 @@ int main(int argc, char **argv) {
     RUN_TEST(a_metadata_put_mid_sync_keeps_the_running_job);
     RUN_TEST(an_unchanged_answer_to_a_list_the_daemon_no_longer_holds_is_parsed_again);
     free(many);
+    RUN_TEST(a_list_through_a_tunnel_that_is_gone_fails_and_keeps_its_rules);
+    RUN_TEST(a_target_list_at_start_reads_its_cache_and_waits_for_the_route);
+    RUN_TEST(a_route_flapping_during_its_requeued_fetch_fetches_once);
+    RUN_TEST(a_pending_result_on_a_route_now_up_fetches_without_an_error);
+    RUN_TEST(a_route_refusal_waits_for_its_route_then_fetches);
+    RUN_TEST(a_pending_result_fetches_even_after_a_requeue_was_spent);
+    RUN_TEST(a_pending_result_whose_requeue_fails_says_so);
+    RUN_TEST(a_pending_result_of_a_disabled_group_is_not_fetched);
+    RUN_TEST(a_manual_sync_on_a_down_route_says_why);
+    RUN_TEST(a_due_check_on_a_route_that_was_up_says_why);
+    RUN_TEST(a_retire_between_the_answer_and_the_fetch_keeps_the_route);
+    RUN_TEST(the_route_why_follows_a_republish);
+    RUN_TEST(a_new_route_reason_reaches_an_open_stream);
+    RUN_TEST(the_socket_carries_the_handled_bit);
+    RUN_TEST(teardown_ends_a_target_fetch_before_the_routes_go);
+    RUN_TEST(stopping_the_list_worker_releases_its_hold);
+    RUN_TEST(a_route_coming_up_requeues_its_failed_lists_once);
+    RUN_TEST(the_list_targets_listener_hears_distinct_targets_after_a_save);
+    RUN_TEST(every_group_change_tells_the_list_targets);
+    RUN_TEST(a_running_target_job_makes_its_mark_busy);
+    RUN_TEST(a_route_going_down_does_not_cut_a_target_fetch);
+    RUN_TEST(an_abandoned_route_ask_holds_nothing);
+    RUN_TEST(a_list_refused_twice_while_its_route_is_up_is_requeued_once);
+    RUN_TEST(a_target_list_resolves_through_its_route_not_the_group);
     GREATEST_MAIN_END();
 }

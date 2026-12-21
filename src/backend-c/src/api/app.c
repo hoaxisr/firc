@@ -278,9 +278,24 @@ struct firc_app {
     void *svc_listener_ud;
     firc_app_host_resolve_fn host_resolve;
     void *host_resolve_ud;
+    firc_app_via_resolve_fn via_resolve;
+    void *via_resolve_ud;
     unsigned resolve_budget_ms;
     struct via_entry *via;
     size_t n_via;
+    struct {
+        bool on;
+        firc_id_t group_id;
+        firc_id_t list_id;
+        uint64_t seq;
+        uint32_t field;
+    } via_hold;
+    void (*via_idle)(void *ud);
+    void *via_idle_ud;
+    firc_app_list_targets_fn list_targets;
+    void *list_targets_ud;
+    bool list_targets_owed;
+    bool resolve_owed;
     bool dns_down;
     firc_app_ifaces_t ifaces;
     firc_app_dnsstats_fn dnsstats;
@@ -1238,9 +1253,11 @@ typedef struct via_entry {
     char target[22];
     uint32_t mark;
     bool up;
+    bool ever_up;
     bool v6;
     firc_id_t id;
     char said[160];
+    char why[96];
 } via_entry_t;
 
 static const char k_via_iface[] = "iface:";
@@ -1318,33 +1335,95 @@ static bool via_same(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
     return true;
 }
 
+static bool via_route_up(const firc_app_via_route_t *v) { return v->up && v->mark != 0; }
+
 static void via_came_up(firc_app_t *app, const via_entry_t *was, const firc_app_via_route_t *now) {
     if (!was->up && now->up && now->mark != 0 && was->mark == now->mark && app->doh != NULL) {
         firc_doh_forget_mark(app->doh, now->mark | FIRC_MARK_HANDLED);
     }
 }
 
-void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
-    if (app == NULL || (n > 0 && v == NULL)) { return; }
-    if (via_same(app, v, n)) {
-        for (size_t i = 0; i < n; i++) {
-            via_entry_t *was = via_find(app, v[i].target);
-            via_came_up(app, was, &v[i]);
-            was->up = v[i].up;
+static firc_err_t request_sync_as(firc_app_t *app, firc_id_t id, firc_id_t list_id, bool manual);
+
+static bool list_on_target(const firc_group_list_t *l, const char *target) {
+    firc_via_kind_t kind = FIRC_VIA_WAN;
+    return firc_fetch_via_parse(l->fetch_via, &kind) && (kind == FIRC_VIA_TUNNEL || kind == FIRC_VIA_IFACE) &&
+           (target == NULL || strcmp(l->fetch_via, target) == 0);
+}
+
+static void tell_list(firc_app_t *app, firc_id_t gid, const firc_group_list_t *l) {
+    if (app->sync_listener != NULL) { app->sync_listener(app->sync_listener_ud, gid, l, group_stream_ends(app, gid)); }
+}
+
+static void follow_route_why(firc_app_t *app) {
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        firc_group_t *g = app->cfg->groups[i];
+        for (size_t k = 0; k < g->n_lists; k++) {
+            firc_group_list_t *l = g->lists[k];
+            if (!l->route_wait || l->sync_state != FIRC_SUB_SYNC_ERROR || !list_on_target(l, NULL)) { continue; }
+            char why[sizeof l->sync_error];
+            uint32_t field = 0;
+            if ((firc_app_via_route_of(app, l->fetch_via, &field, why, sizeof why) && field != 0) ||
+                strcmp(why, l->sync_error) == 0) {
+                continue;
+            }
+            snprintf(l->sync_error, sizeof l->sync_error, "%s", why);
+            tell_list(app, g->id, l);
         }
-        return;
     }
+}
+
+static void requeue_target_lists(firc_app_t *app, const char *target) {
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        firc_group_t *g = app->cfg->groups[i];
+        for (size_t k = 0; k < g->n_lists; k++) {
+            firc_group_list_t *l = g->lists[k];
+            if (g->enable && l->route_wait && list_on_target(l, target) &&
+                request_sync_as(app, g->id, l->id, false) == FIRC_OK) {
+                l->route_wait = false;
+            }
+        }
+    }
+}
+
+static void via_drop(firc_app_t *app) {
+    FIRC_WARN("tunnels: the fetch routes are dropped: out of memory");
+    free(app->via);
+    app->via = NULL;
+    app->n_via = 0;
+    firc_app_republish_resolve_routes(app);
+    follow_route_why(app);
+}
+
+static void via_update_same(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        via_entry_t *was = via_find(app, v[i].target);
+        bool came_up = via_route_up(&v[i]) && (!was->up || was->mark == 0);
+        via_came_up(app, was, &v[i]);
+        was->up = v[i].up;
+        was->ever_up = was->ever_up || via_route_up(&v[i]);
+        snprintf(was->why, sizeof was->why, "%s", v[i].why);
+        if (came_up) { requeue_target_lists(app, v[i].target); }
+    }
+}
+
+static bool via_replace(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
+    bool *up = n > 0 ? calloc(n, sizeof(*up)) : NULL;
     via_entry_t *now = n > 0 ? calloc(n, sizeof(*now)) : NULL;
-    if (n > 0 && now == NULL) {
-        FIRC_WARN("tunnels: the fetch routes' DNS is not updated: out of memory");
-        return;
+    if (n > 0 && (up == NULL || now == NULL)) {
+        free(up);
+        free(now);
+        return false;
     }
     for (size_t i = 0; i < n; i++) {
         const via_entry_t *was = via_find(app, v[i].target);
+        up[i] = via_route_up(&v[i]) && (was == NULL || !was->up || was->mark == 0);
         snprintf(now[i].target, sizeof now[i].target, "%s", v[i].target);
         now[i].mark = v[i].mark;
         now[i].up = v[i].up;
+        now[i].ever_up = via_route_up(&v[i]) || (was != NULL && was->ever_up);
         now[i].v6 = v[i].v6;
+        snprintf(now[i].why, sizeof now[i].why, "%s", v[i].why);
         if (was == NULL) { continue; }
         now[i].id = was->id;
         memcpy(now[i].said, was->said, sizeof now[i].said);
@@ -1357,6 +1436,120 @@ void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, siz
     app->via = now;
     app->n_via = n;
     firc_app_republish_resolve_routes(app);
+    for (size_t i = 0; i < n; i++) {
+        if (up[i]) { requeue_target_lists(app, v[i].target); }
+    }
+    free(up);
+    return true;
+}
+
+void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, size_t n) {
+    if (app == NULL || (n > 0 && v == NULL)) { return; }
+    if (via_same(app, v, n)) {
+        via_update_same(app, v, n);
+    } else if (!via_replace(app, v, n)) {
+        via_drop(app);
+        return;
+    }
+    follow_route_why(app);
+}
+
+void firc_app_set_tun_routes(firc_app_t *app, const firc_tun_route_t *v, size_t n) {
+    if (app == NULL) { return; }
+    firc_app_via_route_t *out = n > 0 ? calloc(n, sizeof *out) : NULL;
+    if (n > 0 && out == NULL) {
+        via_drop(app);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        snprintf(out[i].target, sizeof out[i].target, "%s", v[i].target);
+        out[i].mark = v[i].mark;
+        out[i].up = v[i].up;
+        out[i].v6 = v[i].v6;
+        snprintf(out[i].why, sizeof out[i].why, "%s", v[i].why);
+    }
+    firc_app_set_via_routes(app, out, n);
+    free(out);
+}
+
+bool firc_app_via_route_of(firc_app_t *app, const char *target, uint32_t *mark, char *why, size_t cap) {
+    *mark = 0;
+    const via_entry_t *e = app != NULL && target != NULL ? via_find(app, target) : NULL;
+    if (e == NULL) {
+        snprintf(why, cap, "the route through %s is not set up", target != NULL ? target : "");
+        return false;
+    }
+    if (e->up && e->mark != 0) {
+        *mark = e->mark;
+        if (cap > 0) { why[0] = '\0'; }
+    } else if (e->why[0] != '\0') {
+        snprintf(why, cap, "%s", e->why);
+    } else {
+        snprintf(why, cap, "the route through %s is not set up", target);
+    }
+    return true;
+}
+
+bool firc_app_via_busy(firc_app_t *app, uint32_t mark) {
+    return app != NULL && mark != 0 && app->via_hold.on && app->via_hold.field == mark;
+}
+
+void firc_app_set_via_idle_listener(firc_app_t *app, void (*fn)(void *ud), void *ud) {
+    if (app == NULL) { return; }
+    app->via_idle = fn;
+    app->via_idle_ud = ud;
+}
+
+static void via_hold_drop(firc_app_t *app) {
+    if (!app->via_hold.on) { return; }
+    app->via_hold.on = false;
+    if (app->via_idle != NULL) { app->via_idle(app->via_idle_ud); }
+}
+
+static void tell_list_targets(firc_app_t *app) {
+    if (app == NULL || app->list_targets == NULL) { return; }
+    size_t cap = 0;
+    for (size_t i = 0; i < app->cfg->n_groups; i++) { cap += app->cfg->groups[i]->n_lists; }
+    if (cap == 0) {
+        app->list_targets_owed = false;
+        app->list_targets(app->list_targets_ud, NULL, 0);
+        return;
+    }
+    char (*t)[22] = calloc(cap, sizeof *t);
+    if (t == NULL) {
+        if (!app->list_targets_owed) {
+            FIRC_WARN("tunnels: out of memory, the fetch routes of the lists are not updated");
+        }
+        app->list_targets_owed = true;
+        return;
+    }
+    app->list_targets_owed = false;
+    size_t n = 0;
+    for (size_t i = 0; i < app->cfg->n_groups; i++) {
+        const firc_group_t *g = app->cfg->groups[i];
+        for (size_t k = 0; k < g->n_lists; k++) {
+            const firc_group_list_t *l = g->lists[k];
+            if (!list_on_target(l, NULL)) { continue; }
+            bool seen = false;
+            for (size_t j = 0; j < n && !seen; j++) { seen = strcmp(t[j], l->fetch_via) == 0; }
+            if (!seen) { snprintf(t[n++], sizeof t[0], "%s", l->fetch_via); }
+        }
+    }
+    app->list_targets(app->list_targets_ud, (const char (*)[22])t, n);
+    free(t);
+}
+
+void firc_app_retry_owed(firc_app_t *app, bool targets) {
+    if (app == NULL) { return; }
+    if (targets || app->list_targets_owed) { tell_list_targets(app); }
+    if (app->resolve_owed) { firc_app_republish_resolve_routes(app); }
+}
+
+void firc_app_set_list_targets_listener(firc_app_t *app, firc_app_list_targets_fn fn, void *ud) {
+    if (app == NULL) { return; }
+    app->list_targets = fn;
+    app->list_targets_ud = ud;
+    tell_list_targets(app);
 }
 
 static void forget_stale_marks(firc_app_t *app, const firc_resolve_table_t *prev, const firc_id_t *stale,
@@ -1423,9 +1616,10 @@ static void requeue_down_lists(firc_loop_t *loop, void *ud) {
         bool routed = via_still_routed(app, g->id, 0);
         for (size_t k = 0; k < g->n_lists; k++) {
             firc_group_list_t *l = g->lists[k];
+            if (strcmp(l->fetch_via, "group") != 0) { continue; }
             if (!routed) {
                 l->down_requeued = false;
-            } else if (l->via_group && l->sync_state == FIRC_SUB_SYNC_ERROR && strcmp(l->sync_error, FIRC_SUB_WHY_GROUP_DOWN) == 0) {
+            } else if (l->sync_state == FIRC_SUB_SYNC_ERROR && strcmp(l->sync_error, FIRC_SUB_WHY_GROUP_DOWN) == 0) {
                 (void)firc_app_request_sync_unlocked(app, g->id, l->id);
             }
         }
@@ -1439,6 +1633,19 @@ static void via_cut(firc_app_t *app) {
     uint32_t mark = 0;
     if (app->sub_worker == NULL || !firc_sub_worker_running_via(app->sub_worker, &id, &mark)) { return; }
     if (!via_still_routed(app, id, mark)) { firc_sub_worker_cut_group(app->sub_worker, id); }
+}
+
+static void drop_fetch_routes(firc_app_t *app) {
+    app->resolve_owed = true;
+    const firc_resolve_table_t *t = firc_resolve_router_table(app->router);
+    for (size_t i = 0; t != NULL && i < t->n; i++) {
+        const firc_resolve_route_t *rt = &t->items[i];
+        if (!rt->fetch) { continue; }
+        if (app->proxy != NULL) { firc_dnsproxy_forget_group(app->proxy, rt->group_id); }
+        if (rt->mark != 0 && app->doh != NULL) { firc_doh_forget_mark(app->doh, rt->mark); }
+        if (rt->mark != 0 && app->dot != NULL) { firc_dot_forget_mark(app->dot, rt->mark); }
+    }
+    firc_resolve_router_drop_fetch(app->router);
 }
 
 void firc_app_republish_resolve_routes(firc_app_t *app) {
@@ -1456,7 +1663,8 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
     if (in == NULL || fw == NULL) {
         free(in);
         free(fw);
-        FIRC_WARN("failed to rebuild the group resolver routes: out of memory");
+        if (!app->resolve_owed) { FIRC_WARN("failed to rebuild the group resolver routes: out of memory"); }
+        drop_fetch_routes(app);
         return;
     }
     for (size_t i = 0; i < n; i++) {
@@ -1514,7 +1722,8 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         firc_dot_intern_end(app->dot);
     }
     if (err != FIRC_OK) {
-        FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err));
+        if (!app->resolve_owed) { FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err)); }
+        drop_fetch_routes(app);
         return;
     }
     const firc_resolve_table_t *prev = firc_resolve_router_table(app->router);
@@ -1531,6 +1740,7 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         firc_dnsproxy_forget_group(app->proxy, stale[n_prev + i]);
     }
     free(stale);
+    app->resolve_owed = false;
     via_say(app);
 }
 
@@ -1841,6 +2051,7 @@ firc_err_t firc_app_add_group_why(firc_app_t *app, firc_group_t *group, char *wh
     app_nf_enter(app);
     firc_err_t r = firc_app_add_group_unlocked(app, group, true, why, why_len);
     app_nf_leave(app);
+    tell_list_targets(app);
     return r;
 }
 
@@ -1920,6 +2131,11 @@ bool firc_app_group_fetch_mark(const firc_app_t *app, firc_id_t id, uint32_t *ma
     }
     *mark = group_mark(rs);
     return *mark != 0;
+}
+
+void firc_app_set_via_resolve_for_test(firc_app_t *app, firc_app_via_resolve_fn fn, void *ud) {
+    app->via_resolve = fn;
+    app->via_resolve_ud = ud;
 }
 
 void firc_app_set_host_resolve_for_test(firc_app_t *app, firc_app_host_resolve_fn fn, void *ud) {
@@ -2150,15 +2366,15 @@ void firc_app_clear_groups(firc_app_t *app) {
     app_nf_enter(app);
     firc_app_clear_groups_unlocked(app);
     app_nf_leave(app);
+    tell_list_targets(app);
 }
 
-/* the same list under new metadata: moving the arena across avoids a refetch */
 static void carry_list(firc_group_list_t *nw, firc_group_list_t *old) {
-    /* sync_seq is carried for every same-url arrival, or a Save mid-sync strands the stream at "fetching" */
     nw->sync_state = old->sync_state;
     nw->sync_seq = old->sync_seq;
     nw->sync_progress = old->sync_progress;
     memcpy(nw->sync_error, old->sync_error, sizeof(nw->sync_error));
+    nw->route_wait = old->route_wait;
 
     firc_sub_rules_free(&nw->rules);
     firc_sub_rules_move(&nw->rules, &old->rules);
@@ -2167,7 +2383,7 @@ static void carry_list(firc_group_list_t *nw, firc_group_list_t *old) {
     nw->last_check = old->last_check;
     nw->failed_fetches = old->failed_fetches;
     nw->cached_at = old->cached_at;
-    nw->last_update = old->last_update; /* the daemon's, never a body's */
+    nw->last_update = old->last_update;
     firc_sub_apply_overrides(nw, &nw->rules);
 
     old->has_body_hash = false;
@@ -2195,16 +2411,15 @@ static void hand_over_lists(firc_app_t *app, firc_group_t *live, firc_group_t *a
         firc_group_list_t *a = firc_group_find_list(arrival, l->id);
         if (a != NULL && same_url(a, l)) {
             carry_list(a, l);
-            a->refetch = l->refetch || a->via_group != l->via_group;
+            a->refetch = l->refetch || strcmp(a->fetch_via, l->fetch_via) != 0;
             if (a->refetch) { a->last_check = 0; }
         }
     }
 }
 
 firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_t n) {
-    /* one acquisition for the whole swap, or a committer pass could land between clear() and add() */
     app_nf_enter(app);
-    size_t n_was = 0; /* who was routed before the swap; taken before anything moves, so an OOM here applies nothing */
+    size_t n_was = 0;
     firc_id_t *was = app->n_rulesets != 0 ? calloc(app->n_rulesets, sizeof(*was)) : NULL;
     if (app->n_rulesets != 0 && was == NULL) {
         app_nf_leave(app);
@@ -2215,9 +2430,8 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
     for (size_t i = 0; i < app->n_rulesets; i++) {
         if (firc_ruleset_routed(app->rulesets[i])) { was[n_was++] = firc_ruleset_group(app->rulesets[i])->id; }
     }
-    size_t n_narrowed = 0; /* groups the swap keeps with a narrower selector, read by id before it moves old selectors out */
+    size_t n_narrowed = 0;
     firc_id_t *narrowed = n != 0 ? calloc(n, sizeof(*narrowed)) : NULL;
-    /* each routed group's devices copy, to compare the Save's render with, by the same index as was */
     devices_before_t *was_dev = n_was != 0 ? calloc(n_was, sizeof(*was_dev)) : NULL;
     subnets_before_t *was_sub = n_was != 0 ? calloc(n_was, sizeof(*was_sub)) : NULL;
     if ((n != 0 && narrowed == NULL) || (n_was != 0 && (was_dev == NULL || was_sub == NULL))) {
@@ -2242,7 +2456,7 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
         was_dev[w] = devices_before(old);
         was_sub[w] = subnets_before(old);
     }
-    release_dns_snapshot(app); /* before the gate moves any arena or anything is freed: the snapshot borrows the lists */
+    release_dns_snapshot(app);
     for (size_t i = 0; i < n; i++) {
         for (size_t j = 0; j < app->cfg->n_groups; j++) {
             if (firc_id_equal(app->cfg->groups[j]->id, groups[i]->id)) {
@@ -2255,10 +2469,9 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
     firc_err_t err = FIRC_OK;
     size_t i = 0;
     for (; i < n; i++) {
-        err = firc_app_add_group_unlocked(app, groups[i], false, NULL, 0); /* takes ownership, even on failure */
+        err = firc_app_add_group_unlocked(app, groups[i], false, NULL, 0);
         if (err != FIRC_OK) { break; }
     }
-    /* every added group is activated regardless of the one before it; one that fails stays config-only, not-enabled */
     if (app->running) {
         for (size_t k = 0; k < app->n_rulesets; k++) {
             firc_ruleset_t *rs = app->rulesets[k];
@@ -2292,10 +2505,10 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
         firc_group_free(groups[j]);
     }
     republish_or_log(app);
-    /* a failed replace does not restore the old set: a group it could not add is gone with its list */
     firc_app_request_sync_missing_unlocked(app);
     app_nf_leave(app);
     free(groups);
+    tell_list_targets(app);
     return err;
 }
 
@@ -2342,29 +2555,29 @@ firc_err_t firc_app_update_group(firc_app_t *app, firc_id_t id, firc_group_t *bu
     firc_group_t *live = firc_ruleset_group_mut(rs);
     bool was_routed = firc_ruleset_routed(rs);
     bool to_poolless = !firc_group_without_pool(live) && firc_group_without_pool(built);
-    bool narrowed = was_routed && firc_devsel_spec_narrows(&live->devices, &built->devices); /* read before the move takes the old selector away */
+    bool narrowed = was_routed && firc_devsel_spec_narrows(&live->devices, &built->devices);
     devices_before_t before = devices_before(rs);
     subnets_before_t sub_before = subnets_before(rs);
     if (firc_ruleset_runtime_enabled(rs)) {
-        (void)app_group_down(app, rs); /* an rtnetlink error does not stop the update; the enable below deletes a stale rule before adding its own */
+        (void)app_group_down(app, rs);
     }
-    release_dns_snapshot(app); /* it borrows the list freed by the move */
+    release_dns_snapshot(app);
     group_move_into(app, live, built);
     if (to_poolless) { pool_drop_group_id(app, id); }
-    /* runs whenever the daemon runs, not only when it was before; the move stands whether this enable fails or not */
     if (app->running && app_group_up(app, rs, NULL, 0) == FIRC_OK) {
         hold_if_newly_routed(app, rs, was_routed);
         if (narrowed || (was_routed && devices_narrowed_since(rs, &before))) { note_narrowed(app, rs); }
     }
-    firc_app_request_sync_missing_unlocked(app); /* a new list, or a new url */
+    firc_app_request_sync_missing_unlocked(app);
     note_subnets_shrunk(app, rs, &sub_before);
     firc_nf_devices_clear(&before.dev);
-    firc_err_t snap_err = republish_dns_matching_only(app); /* after the enable: before it this group was not in the view */
+    firc_err_t snap_err = republish_dns_matching_only(app);
     if (snap_err != FIRC_OK) {
         FIRC_ERROR("failed to republish DNS-matching snapshot: %s", firc_err_str(snap_err));
     }
-    firc_app_republish_resolve_routes(app); /* after the enable: the mark is the kernel's now */
+    firc_app_republish_resolve_routes(app);
     app_nf_leave(app);
+    tell_list_targets(app);
     return FIRC_OK;
 }
 
@@ -2542,6 +2755,7 @@ void firc_app_remove_group_by_index(firc_app_t *app, size_t idx) {
     app_nf_enter(app);
     firc_app_remove_group_by_index_unlocked(app, idx);
     app_nf_leave(app);
+    tell_list_targets(app);
 }
 
 static bool firc_app_remove_group_by_id_unlocked(firc_app_t *app, firc_id_t id) {
@@ -2558,6 +2772,7 @@ bool firc_app_remove_group_by_id(firc_app_t *app, firc_id_t id) {
     app_nf_enter(app);
     bool r = firc_app_remove_group_by_id_unlocked(app, id);
     app_nf_leave(app);
+    tell_list_targets(app);
     return r;
 }
 
@@ -2660,6 +2875,11 @@ typedef struct sync_batch {
     bool republish;
 } sync_batch_t;
 
+static bool route_pending(const firc_sub_event_t *ev) {
+    return ev->result == FIRC_SUB_RESULT_ERROR && ev->route_refused && ev->why != NULL &&
+           strcmp(ev->why, FIRC_SUB_WHY_ROUTE_PENDING) == 0;
+}
+
 static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it, int64_t now_unix) {
     firc_sub_event_t *ev = it->ev;
     it->list = find_list(app, ev->group_id, ev->list_id, &it->name);
@@ -2676,7 +2896,14 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
         return;
     }
 
-    /* told BEFORE the work runs: what follows is the seconds somebody watches a progress bar for */
+    if (route_pending(ev)) {
+        char why[sizeof list->sync_error];
+        uint32_t field = 0;
+        if (!firc_app_via_route_of(app, list->fetch_via, &field, why, sizeof why) || field == 0) {
+            sync_set_error(list, FIRC_ERR_STATE, 0, why);
+        }
+        return;
+    }
     list->sync_progress.applying = true;
     if (app->sync_listener != NULL) {
         app->sync_listener(app->sync_listener_ud, ev->group_id, list, false);
@@ -2684,10 +2911,9 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
 
     switch (ev->result) {
     case FIRC_SUB_RESULT_ERROR:
-        /* set even on failure: firc_sub_is_due reads it with failed_fetches to pace the retry */
         sync_set_error(list, ev->err, ev->http_status, ev->why);
         list->last_check = (uint32_t)now_unix;
-        if (firc_group_list_untried(list)) { b->republish = true; } /* provisional clears only at the next republish */
+        if (firc_group_list_untried(list)) { b->republish = true; }
         if (list->failed_fetches < UINT8_MAX) { list->failed_fetches++; }
         if (list->cached_at != 0) {
             char when[32];
@@ -2706,7 +2932,6 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
         break;
 
     case FIRC_SUB_RESULT_UNCHANGED:
-        /* refused with no body hash: storing it would wrongly claim hand-given rules came from bytes */
         if (!list->has_body_hash) {
             FIRC_DEBUG("\"%s\": unchanged against a hash this list no longer holds; "
                        "re-requesting",
@@ -2714,7 +2939,7 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
             list->last_check = (uint32_t)now_unix;
             sync_set_idle(list);
             firc_err_t qerr = firc_app_request_sync_unlocked(app, ev->group_id, ev->list_id);
-            if (qerr != FIRC_OK) { /* not this sync's failure to report; firc_sub_is_due comes back to it at the interval */
+            if (qerr != FIRC_OK) {
                 FIRC_WARN("\"%s\": could not ask for the parse it needs: %s", name,
                           firc_err_str(qerr));
             }
@@ -2741,7 +2966,6 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
                       name, ev->unconstrained);
         }
         uint64_t t0 = sync_mono_ms();
-        /* carries the old arena's ids/types/enables across by rule text; the parser allocated fresh ids for everything */
         firc_err_t rerr = firc_sub_rules_inherit(&ev->rules, &list->rules);
         uint64_t t1 = sync_mono_ms();
         it->refresh_ms = t1 - t0;
@@ -2749,8 +2973,8 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
         bool same = false;
         firc_err_t cerr = rerr;
         if (rerr == FIRC_OK) {
-            firc_sub_apply_overrides(list, &ev->rules); /* before the comparison, or a changed override reads as "the list has not moved" */
-            cerr = firc_sub_same_rules_checked(&list->rules, &ev->rules, &same); /* could not tell is not a change: don't replace rules on an allocation failure */
+            firc_sub_apply_overrides(list, &ev->rules);
+            cerr = firc_sub_same_rules_checked(&list->rules, &ev->rules, &same);
         }
         it->compare_ms = sync_mono_ms() - t1;
         if (cerr != FIRC_OK) {
@@ -2773,17 +2997,17 @@ static void stage_sync_result(firc_app_t *app, sync_batch_t *b, sync_item_t *it,
             break;
         }
         it->first_load = !list->has_body_hash;
-        it->prev_rules = list->rules; /* kept aside for the rollback in the flush; the list holds the new ones from here */
+        it->prev_rules = list->rules;
         it->prev_last_check = list->last_check;
         it->prev_last_update = list->last_update;
-        list->rules = ev->rules; /* moved: the event owns nothing now */
+        list->rules = ev->rules;
         firc_sub_rules_init(&ev->rules);
         if (!ev->from_cache) {
             list->last_check = (uint32_t)now_unix;
             list->last_update = (uint32_t)now_unix;
         }
 
-        warn_unusable_list_lines(name, &list->rules); /* once per changed list, the one place that sees every line */
+        warn_unusable_list_lines(name, &list->rules);
         it->staged = true;
         it->changed = true;
         break;
@@ -2867,24 +3091,10 @@ static void finish_sync_item(const sync_item_t *it) {
     }
 }
 
-/* the lock is the caller's */
-static firc_err_t firc_app_apply_sync_result_unlocked(firc_app_t *app, firc_sub_event_t *ev,
-                                                      int64_t now_unix, bool *out_changed) {
-    sync_item_t it = {.ev = ev};
-    sync_batch_t b = {.items = &it, .n = 1};
-    stage_sync_result(app, &b, &it, now_unix);
-    flush_sync_batch(app, &b);
-    finish_sync_item(&it);
-    *out_changed = it.changed;
-    return it.err;
-}
+static void requeue_if_back(firc_app_t *app, const sync_item_t *it);
 
-firc_err_t firc_app_apply_sync_result(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix,
-                                      bool *out_changed) {
-    app_nf_enter(app);
-    firc_err_t r = firc_app_apply_sync_result_unlocked(app, ev, now_unix, out_changed);
-    app_nf_leave(app);
-    return r;
+static void settle_sync_item(firc_app_t *app, const sync_item_t *it) {
+    if (it->list != NULL) { requeue_if_back(app, it); }
 }
 
 static bool later_result_of_group(const sync_batch_t *b, size_t i) {
@@ -2896,15 +3106,50 @@ static bool later_result_of_group(const sync_batch_t *b, size_t i) {
     return false;
 }
 
+static bool waits_for_route(firc_app_t *app, const firc_group_list_t *l) {
+    if (!l->route_wait || !list_on_target(l, NULL)) { return false; }
+    const via_entry_t *e = via_find(app, l->fetch_via);
+    return e == NULL || !e->up || e->mark == 0;
+}
+
+static void requeue_target_if_back(firc_app_t *app, const sync_item_t *it) {
+    firc_group_list_t *l = it->list;
+    l->route_wait = it->ev->result == FIRC_SUB_RESULT_ERROR && it->ev->route_refused;
+    if (!l->route_wait) {
+        l->down_requeued = false;
+        return;
+    }
+    const firc_group_t *g = find_group(app, it->ev->group_id);
+    const via_entry_t *e = via_find(app, l->fetch_via);
+    bool back = g != NULL && g->enable && e != NULL && e->up && e->mark != 0;
+    bool stuck = route_pending(it->ev) && l->sync_state != FIRC_SUB_SYNC_ERROR;
+    if (stuck && !back) {
+        sync_set_idle(l);
+        tell_list(app, it->ev->group_id, l);
+        return;
+    }
+    if (!back || (l->down_requeued && !stuck)) { return; }
+    l->down_requeued = true;
+    firc_err_t err = firc_app_request_sync_unlocked(app, it->ev->group_id, l->id);
+    if (err != FIRC_OK && stuck) {
+        sync_set_error(l, err, 0, NULL);
+        tell_list(app, it->ev->group_id, l);
+    }
+}
+
 static void requeue_if_back(firc_app_t *app, const sync_item_t *it) {
     firc_group_list_t *l = it->list;
+    if (list_on_target(l, NULL)) {
+        requeue_target_if_back(app, it);
+        return;
+    }
     bool down = it->ev->result == FIRC_SUB_RESULT_ERROR && strcmp(l->sync_error, FIRC_SUB_WHY_GROUP_DOWN) == 0;
     if (!down) {
         l->down_requeued = false;
         return;
     }
     uint32_t mark = 0;
-    if (!l->via_group || l->down_requeued || !via_still_routed(app, it->ev->group_id, 0) || !firc_app_group_fetch_mark(app, it->ev->group_id, &mark)) {
+    if (strcmp(l->fetch_via, "group") != 0 || l->down_requeued || !via_still_routed(app, it->ev->group_id, 0) || !firc_app_group_fetch_mark(app, it->ev->group_id, &mark)) {
         return;
     }
     l->down_requeued = true;
@@ -2927,7 +3172,7 @@ static void apply_sync_batch(firc_app_t *app, sync_batch_t *b) {
                 app->sync_listener(app->sync_listener_ud, gid, it->list,
                                    !later_result_of_group(b, i) && group_stream_ends(app, gid));
             }
-            requeue_if_back(app, it);
+            settle_sync_item(app, it);
         }
         firc_sub_event_free(it->ev);
     }
@@ -2946,13 +3191,19 @@ static void apply_sync_events(firc_app_t *app, firc_sub_event_t *head, int64_t n
     size_t cap = b.items != NULL ? n_results : 1;
     if (b.items == NULL) { b.items = &one; }
 
+    bool idle = false;
     firc_sub_event_t *next = NULL;
     for (firc_sub_event_t *ev = head; ev != NULL; ev = next) {
         next = ev->next;
         ev->next = NULL;
+        if (ev->kind == FIRC_SUB_EV_RESULT && app->via_hold.on && ev->seq == app->via_hold.seq &&
+            firc_id_equal(ev->group_id, app->via_hold.group_id) && firc_id_equal(ev->list_id, app->via_hold.list_id)) {
+            app->via_hold.on = false;
+            idle = true;
+        }
         const char *name = NULL;
         firc_group_list_t *list = find_list(app, ev->group_id, ev->list_id, &name);
-        if (list == NULL) { /* deleted while the job ran; the worker could not have known */
+        if (list == NULL) {
             char idbuf[FIRC_ID_STR_LEN];
             firc_id_format(ev->group_id, idbuf);
             FIRC_DEBUG("sync event for %s, which is gone: dropped", idbuf);
@@ -2988,6 +3239,7 @@ static void apply_sync_events(firc_app_t *app, firc_sub_event_t *head, int64_t n
     }
     if (b.n > 0) { apply_sync_batch(app, &b); }
     if (b.items != &one) { free(b.items); }
+    if (idle && app->via_idle != NULL) { app->via_idle(app->via_idle_ud); }
 }
 
 void firc_app_on_sync_event(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix) {
@@ -3029,6 +3281,11 @@ typedef struct route_ask {
     char host[256];
     char v4[512];
     char v6[640];
+    bool hold;
+    firc_id_t list_id;
+    uint64_t seq;
+    bool automatic;
+    char why[96];
 } route_ask_t;
 
 static void route_ask_unref(route_ask_t *a) {
@@ -3041,8 +3298,26 @@ static void route_ask_unref(route_ask_t *a) {
     free(a);
 }
 
+static bool via_hold_take(firc_app_t *app, const route_ask_t *a, uint32_t field) {
+    if (app->via_hold.on) {
+        FIRC_WARN("tunnels: a list fetch through %s is refused: another one still holds a route", a->via);
+        return false;
+    }
+    app->via_hold.on = true;
+    app->via_hold.group_id = a->id;
+    app->via_hold.list_id = a->list_id;
+    app->via_hold.seq = a->seq;
+    app->via_hold.field = field;
+    return true;
+}
+
 static void route_ask_finish(route_ask_t *a, uint32_t mark) {
     pthread_mutex_lock(&a->mu);
+    if (a->hold && mark != 0) {
+        bool held = !a->abandoned && via_hold_take(a->app, a, mark);
+        mark = held ? mark | FIRC_MARK_HANDLED : 0;
+        if (!held) { snprintf(a->why, sizeof a->why, "the route through %s is held by another fetch", a->via); }
+    }
     a->mark = mark;
     a->done = true;
     pthread_cond_signal(&a->cv);
@@ -3129,6 +3404,10 @@ static void host_lookup(route_ask_t *a, const firc_dnsproxy_route_t *rt, uint16_
 
 static void via_resolve_start(route_ask_t *a) {
     firc_app_t *app = a->app;
+    if (app->via_resolve != NULL) {
+        route_ask_finish(a, app->via_resolve(app->via_resolve_ud, a->via, a->via_mark, a->host, a->v4, sizeof a->v4));
+        return;
+    }
     const via_entry_t *e = via_find(app, a->via);
     if (e == NULL || app->proxy == NULL || app->router == NULL) {
         FIRC_DEBUG("tunnels: fetch route through %s: %s not resolved: the route is gone", a->via, a->host);
@@ -3182,6 +3461,15 @@ static void host_resolve_start(route_ask_t *a) {
     on_host_answer(a, NULL);
 }
 
+static uint32_t target_answer(route_ask_t *a) {
+    uint32_t field = 0;
+    if (firc_app_via_route_of(a->app, a->via, &field, a->why, sizeof a->why) && field == 0 && a->automatic &&
+        !via_find(a->app, a->via)->ever_up) {
+        snprintf(a->why, sizeof a->why, "%s", FIRC_SUB_WHY_ROUTE_PENDING);
+    }
+    return field;
+}
+
 static void route_ask_answer(route_ask_t *a, bool ask) {
     pthread_mutex_lock(&a->mu);
     bool abandoned = a->abandoned;
@@ -3191,7 +3479,11 @@ static void route_ask_answer(route_ask_t *a, bool ask) {
         return;
     }
     uint32_t mark = 0;
-    if (ask && !abandoned) { (void)firc_app_group_fetch_mark(a->app, a->id, &mark); }
+    if (ask && a->hold) {
+        mark = target_answer(a);
+    } else if (ask && !abandoned) {
+        (void)firc_app_group_fetch_mark(a->app, a->id, &mark);
+    }
     route_ask_finish(a, mark);
 }
 
@@ -3209,7 +3501,7 @@ static uint64_t ask_now_ms(void) {
 }
 
 static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, const char *via,
-                             uint32_t via_mark) {
+                             uint32_t via_mark, const firc_sub_job_t *job) {
     if (app == NULL || app->loop == NULL) { return NULL; }
     route_ask_t *a = calloc(1, sizeof(*a));
     if (a == NULL) { return NULL; }
@@ -3232,6 +3524,12 @@ static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, fi
     if (via != NULL) {
         snprintf(a->via, sizeof a->via, "%s", via);
         a->via_mark = via_mark;
+    }
+    if (job != NULL) {
+        a->hold = true;
+        a->list_id = job->list_id;
+        a->seq = job->seq;
+        a->automatic = job->automatic;
     }
     if (firc_loop_post_with_drop(app->loop, on_route_ask, a, on_route_drop) != FIRC_OK) {
         a->refs = 1;
@@ -3262,12 +3560,19 @@ static route_ask_t *loop_ask(firc_app_t *app, firc_id_t id, const char *host, fi
     return a;
 }
 
-static bool fetch_route_ask(void *ud, firc_id_t id, firc_cancel_t *cancel, uint32_t *mark) {
-    route_ask_t *a = loop_ask(ud, id, NULL, cancel, NULL, 0);
+static bool fetch_route_ask(void *ud, const firc_sub_job_t *job, firc_cancel_t *cancel, uint32_t *mark, char *why,
+                            size_t why_cap) {
+    bool target = job->via == FIRC_VIA_TUNNEL || job->via == FIRC_VIA_IFACE;
+    route_ask_t *a = loop_ask(ud, job->group_id, NULL, cancel, target ? job->target : NULL, 0, target ? job : NULL);
     *mark = 0;
     if (a == NULL) { return false; }
     pthread_mutex_lock(&a->mu);
     *mark = a->mark;
+    if (a->abandoned && target) {
+        snprintf(why, why_cap, "the route through %s did not answer in time", job->target);
+    } else if (why_cap > 0) {
+        snprintf(why, why_cap, "%s", a->why);
+    }
     pthread_mutex_unlock(&a->mu);
     route_ask_unref(a);
     return *mark != 0;
@@ -3290,34 +3595,36 @@ bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host,
                                 size_t cap) {
     if (cap > 0) { addrs[0] = '\0'; }
     if (host == NULL || cap == 0) { return false; }
-    return ask_addrs(loop_ask(app, id, host, cancel, NULL, 0), addrs, cap);
+    return ask_addrs(loop_ask(app, id, host, cancel, NULL, 0, NULL), addrs, cap);
 }
 
 bool firc_app_resolve_via_route(firc_app_t *app, const char *target, uint32_t mark, firc_cancel_t *cancel,
                                 const char *host, char *addrs, size_t cap) {
     if (cap > 0) { addrs[0] = '\0'; }
     if (host == NULL || target == NULL || target[0] == '\0' || cap == 0) { return false; }
-    return ask_addrs(loop_ask(app, (firc_id_t){{0}}, host, cancel, target, mark), addrs, cap);
+    return ask_addrs(loop_ask(app, (firc_id_t){{0}}, host, cancel, target, mark, NULL), addrs, cap);
 }
 
-static bool fetch_resolve_ask(void *ud, firc_id_t id, firc_cancel_t *cancel, const char *host, char *addrs,
-                              size_t cap) {
-    return firc_app_resolve_via_group(ud, id, host, cancel, addrs, cap);
+static bool fetch_resolve_ask(void *ud, const firc_sub_job_t *job, uint32_t mark, firc_cancel_t *cancel,
+                              const char *host, char *addrs, size_t cap) {
+    if (job->via == FIRC_VIA_GROUP) { return firc_app_resolve_via_group(ud, job->group_id, host, cancel, addrs, cap); }
+    return firc_app_resolve_via_route(ud, job->target, mark, cancel, host, addrs, cap);
 }
 
 static void job_route(firc_app_t *app, firc_id_t id, const firc_group_list_t *l, firc_sub_job_t *job) {
-    job->via_group = l->via_group;
-    if (!l->via_group) { return; }
+    if (!firc_fetch_via_parse(l->fetch_via, &job->via)) { job->via = FIRC_VIA_TUNNEL; }
+    if (job->via == FIRC_VIA_WAN) { return; }
+    if (job->via != FIRC_VIA_GROUP) { snprintf(job->target, sizeof job->target, "%s", l->fetch_via); }
     job->resolve = fetch_resolve_ask;
     job->route_ud = app;
     if (app->loop != NULL) {
         job->route = fetch_route_ask;
         return;
     }
-    (void)firc_app_group_fetch_mark(app, id, &job->mark);
+    if (job->via == FIRC_VIA_GROUP) { (void)firc_app_group_fetch_mark(app, id, &job->mark); }
 }
 
-static firc_err_t firc_app_request_sync_unlocked(firc_app_t *app, firc_id_t id, firc_id_t list_id) {
+static firc_err_t request_sync_as(firc_app_t *app, firc_id_t id, firc_id_t list_id, bool manual) {
     if (app->sub_worker == NULL) { return FIRC_ERR_STATE; }
     firc_group_list_t *l = find_list(app, id, list_id, NULL);
     if (l == NULL) { return FIRC_ERR_NOENT; }
@@ -3329,13 +3636,14 @@ static firc_err_t firc_app_request_sync_unlocked(firc_app_t *app, firc_id_t id, 
     job.list_id = l->id;
     if (firc_strset(&job.url, l->url) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     job_route(app, id, l, &job);
+    job.automatic = !manual;
     job.has_hash = l->has_body_hash;
     job.cache_first = !l->has_body_hash;
     memcpy(job.expected_hash, l->body_hash, sizeof(job.expected_hash));
     job.seq = ++app->sync_seq_counter;
 
-    firc_err_t err = firc_sub_worker_enqueue(app->sub_worker, &job); /* takes job.url on every return, error ones included */
-    if (err != FIRC_OK) { return err; } /* FIRC_ERR_LIMIT: FIRC_SUB_WORKER_CAPACITY distinct (group, list) pairs already waiting; the list is left exactly as it was */
+    firc_err_t err = firc_sub_worker_enqueue(app->sub_worker, &job);
+    if (err != FIRC_OK) { return err; }
 
     l->sync_seq = job.seq;
     l->refetch = false;
@@ -3345,9 +3653,12 @@ static firc_err_t firc_app_request_sync_unlocked(firc_app_t *app, firc_id_t id, 
     return FIRC_OK;
 }
 
-/* this, the url change and the two sweeps below take no lock: they write only a list's own fields, no pass reads */
+static firc_err_t firc_app_request_sync_unlocked(firc_app_t *app, firc_id_t id, firc_id_t list_id) {
+    return request_sync_as(app, id, list_id, false);
+}
+
 firc_err_t firc_app_request_sync(firc_app_t *app, firc_id_t id, firc_id_t list_id) {
-    return firc_app_request_sync_unlocked(app, id, list_id);
+    return request_sync_as(app, id, list_id, true);
 }
 
 firc_err_t firc_app_request_sync_group(firc_app_t *app, firc_id_t id, size_t *queued) {
@@ -3355,7 +3666,7 @@ firc_err_t firc_app_request_sync_group(firc_app_t *app, firc_id_t id, size_t *qu
     firc_group_t *g = find_group(app, id);
     firc_err_t first = g == NULL || g->n_lists == 0 ? FIRC_ERR_NOENT : FIRC_OK;
     for (size_t i = 0; g != NULL && i < g->n_lists; i++) {
-        firc_err_t err = firc_app_request_sync_unlocked(app, id, g->lists[i]->id);
+        firc_err_t err = request_sync_as(app, id, g->lists[i]->id, true);
         if (err == FIRC_OK) { n++; }
         if (first == FIRC_OK) { first = err; }
     }
@@ -3430,7 +3741,7 @@ void firc_app_request_sync_due(firc_app_t *app, int64_t now_unix) {
     for (size_t i = 0; i < app->cfg->n_groups; i++) {
         firc_group_t *g = app->cfg->groups[i];
         for (size_t j = 0; j < g->n_lists; j++) {
-            if (!firc_sub_is_due(g->enable, g->lists[j], now_unix)) { continue; }
+            if (!firc_sub_is_due(g->enable, g->lists[j], now_unix) || waits_for_route(app, g->lists[j])) { continue; }
             if (g->lists[j]->sync_state == FIRC_SUB_SYNC_FETCHING) { continue; }
             firc_err_t err = firc_app_request_sync_unlocked(app, g->id, g->lists[j]->id);
             if (err != FIRC_OK) { log_request_failure(g->id, g->name != NULL ? g->name : "", g->lists[j], err); }
@@ -3544,10 +3855,17 @@ firc_err_t firc_app_start_list_worker(firc_app_t *app) {
     return FIRC_OK;
 }
 
+void firc_app_cut_target_fetches(firc_app_t *app) {
+    if (app == NULL) { return; }
+    firc_sub_worker_cut_targets(app->sub_worker);
+    via_hold_drop(app);
+}
+
 void firc_app_stop_list_worker(firc_app_t *app) {
     if (app == NULL || app->sub_worker == NULL) { return; }
-    firc_sub_worker_free(app->sub_worker); /* raises the cancel token, ends the transfer in flight, and joins */
+    firc_sub_worker_free(app->sub_worker);
     app->sub_worker = NULL;
+    via_hold_drop(app);
     pthread_mutex_lock(&app->sync_mu);
     firc_sub_event_t *head = app->sync_head;
     app->sync_head = NULL;

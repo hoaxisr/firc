@@ -747,7 +747,7 @@ static bool wait_settled(const char *id, int budget_ms) {
 static int create_stub_group(const char *path) {
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url(path));
     return do_request("POST", "/api/v1/groups", body, NULL);
 }
@@ -875,20 +875,19 @@ TEST a_put_without_lists_keeps_them_null_is_400_and_empty_removes(void) {
     PASS();
 }
 
-/* Catches: a list url that is not http or https with a host accepted instead of a 400. */
 TEST a_list_needs_a_supported_url(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     cJSON *out = NULL;
     ASSERT_EQ_FMTm("ftp is not supported", 400,
                    do_request("POST", "/api/v1/groups",
-                              "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"url\":\"ftp://x\"}]}",
+                              "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"fetchVia\":\"wan\",\"url\":\"ftp://x\"}]}",
                               &out),
                    "%d");
     cJSON_Delete(out);
     ASSERT_EQ_FMTm("an empty url", 400,
                    do_request("POST", "/api/v1/groups",
-                              "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"url\":\"\"}]}", &out),
+                              "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"fetchVia\":\"wan\",\"url\":\"\"}]}", &out),
                    "%d");
     cJSON_Delete(out);
     ASSERT_EQ_FMTm("a list that is not an object", 400,
@@ -900,7 +899,6 @@ TEST a_list_needs_a_supported_url(void) {
     PASS();
 }
 
-/* Catches: a new group's list left for the next tick instead of queued for its first sync at once. */
 TEST creating_a_group_with_a_list_answers_it_queued(void) {
     harness_t *h = harness_start_with_worker();
     ASSERT(h != NULL);
@@ -908,7 +906,7 @@ TEST creating_a_group_with_a_list_answers_it_queued(void) {
     ASSERT_EQ(200,
              do_request("POST", "/api/v1/groups",
                         "{\"name\":\"g\",\"interface\":\"lo\","
-                        "\"lists\":[{\"url\":\"http://127.0.0.1:1/list\"}]}",
+                        "\"lists\":[{\"fetchVia\":\"wan\",\"url\":\"http://127.0.0.1:1/list\"}]}",
                         &out));
     cJSON *list = list0_of(out);
     ASSERT(cJSON_IsObject(list));
@@ -938,7 +936,6 @@ TEST a_duplicate_group_id_is_409(void) {
     PASS();
 }
 
-/* Catches: lastUpdate or overrides read from a request body instead of carried from the live list. */
 TEST lastUpdate_in_a_body_is_ignored(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -960,7 +957,7 @@ TEST lastUpdate_in_a_body_is_ignored(void) {
     char body[320];
     snprintf(body, sizeof(body),
              "{\"name\":\"g\",\"interface\":\"lo\","
-             "\"lists\":[{\"id\":\"%s\",\"url\":\"http://127.0.0.1:1/y\",\"lastUpdate\":1,"
+             "\"lists\":[{\"id\":\"%s\",\"fetchVia\":\"wan\",\"url\":\"http://127.0.0.1:1/y\",\"lastUpdate\":1,"
              "\"overrides\":[{\"rule\":\"kept.example.com\",\"type\":\"domain\"}]}]}",
              lid);
     cJSON *out = NULL;
@@ -1033,13 +1030,12 @@ static const firc_group_list_t *live_list(harness_t *h, size_t i) {
     return g != NULL && i < g->n_lists ? g->lists[i] : NULL;
 }
 
-/* Catches: a url changed under the same id losing its overrides, or carrying the old rules, or touching list 0. */
 TEST a_new_url_under_the_same_id_keeps_its_overrides(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"url\":\"%s\"},{\"id\":\"" L1 "\",\"url\":\"%s\"}]",
+    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"id\":\"" L1 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]",
              AT("/a"), AT("/c"));
     cJSON *out = NULL;
     ASSERT_EQ(200, put_lists(lists, &out));
@@ -1061,14 +1057,13 @@ TEST a_new_url_under_the_same_id_keeps_its_overrides(void) {
     PASS();
 }
 
-/* Catches: items without ids taken as new lists, so a save of id-less lists refetches every one. */
 TEST a_put_of_lists_without_ids_keeps_their_arenas(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     const char *t0 = live_list(h, 0)->rules.text, *t1 = live_list(h, 1)->rules.text;
     cJSON *out = NULL;
-    ASSERT_EQ(200, put_lists("[{\"url\":\"" AT("/b") "\"},{\"url\":\"" AT("/a") "\"}]", &out));
+    ASSERT_EQ(200, put_lists("[{\"fetchVia\":\"wan\",\"url\":\"" AT("/b") "\"},{\"fetchVia\":\"wan\",\"url\":\"" AT("/a") "\"}]", &out));
     ASSERT_EQ(2, lists_n(out));
     cJSON *l0 = cJSON_GetArrayItem(jobj(out, "lists"), 0), *l1 = cJSON_GetArrayItem(jobj(out, "lists"), 1);
     ASSERT_STR_EQ(L1, jstr(l0, "id"));
@@ -1084,13 +1079,12 @@ TEST a_put_of_lists_without_ids_keeps_their_arenas(void) {
     PASS();
 }
 
-/* Catches: two items with one url accepted, or the refused PUT applied in part. */
 TEST a_duplicate_url_in_a_put_is_400(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"url\":\"%s\"},{\"url\":\"%s\"}]", AT("/n"), AT("/n"));
+    snprintf(lists, sizeof(lists), "[{\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"fetchVia\":\"wan\",\"url\":\"%s\"}]", AT("/n"), AT("/n"));
     cJSON *out = NULL;
     ASSERT_EQ(400, put_lists(lists, &out));
     ASSERT_STR_EQ("duplicate list url", jstr(out, "error"));
@@ -1103,13 +1097,12 @@ TEST a_duplicate_url_in_a_put_is_400(void) {
     PASS();
 }
 
-/* Catches: two items with one id accepted as one list. */
 TEST a_duplicate_id_in_a_put_is_400(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"url\":\"%s\"},{\"id\":\"" L0 "\",\"url\":\"%s\"}]",
+    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]",
              AT("/a"), AT("/z"));
     cJSON *out = NULL;
     ASSERT_EQ(400, put_lists(lists, &out));
@@ -1119,13 +1112,12 @@ TEST a_duplicate_id_in_a_put_is_400(void) {
     PASS();
 }
 
-/* Catches: an absent interval left 0 for a new list, or not taken from the list it pairs with by url. */
 TEST an_absent_interval_takes_the_paired_lists_then_86400(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"url\":\"%s\"},{\"url\":\"%s\"}]", AT("/a"), AT("/n"));
+    snprintf(lists, sizeof(lists), "[{\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"fetchVia\":\"wan\",\"url\":\"%s\"}]", AT("/a"), AT("/n"));
     cJSON *out = NULL;
     ASSERT_EQ(200, put_lists(lists, &out));
     ASSERT_EQ(2, lists_n(out));
@@ -1141,13 +1133,12 @@ TEST an_absent_interval_takes_the_paired_lists_then_86400(void) {
     PASS();
 }
 
-/* Catches: an item without an id pairing by url with a live list another item names by id. */
 TEST a_url_whose_list_is_named_by_another_item_is_a_new_list(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"url\":\"%s\"},{\"url\":\"%s\"}]", AT("/z"),
+    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"fetchVia\":\"wan\",\"url\":\"%s\"}]", AT("/z"),
              AT("/a"));
     cJSON *out = NULL;
     ASSERT_EQ(200, put_lists(lists, &out));
@@ -1161,13 +1152,12 @@ TEST a_url_whose_list_is_named_by_another_item_is_a_new_list(void) {
     PASS();
 }
 
-/* Catches: an unknown id replaced by a random one, or paired with the live list of its url. */
 TEST an_unknown_id_is_a_new_list_keeping_it(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     ASSERT(add_two_list_group(h));
     char lists[512];
-    snprintf(lists, sizeof(lists), "[{\"id\":\"c2c2c2c2\",\"url\":\"%s\"}]", AT("/a"));
+    snprintf(lists, sizeof(lists), "[{\"id\":\"c2c2c2c2\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]", AT("/a"));
     cJSON *out = NULL;
     ASSERT_EQ(200, put_lists(lists, &out));
     ASSERT_EQ(1, lists_n(out));
@@ -1180,7 +1170,6 @@ TEST an_unknown_id_is_a_new_list_keeping_it(void) {
     PASS();
 }
 
-/* Catches: a seventeenth list accepted, or refused as a server error. */
 TEST seventeen_lists_in_a_put_are_400(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -1188,7 +1177,7 @@ TEST seventeen_lists_in_a_put_are_400(void) {
     char lists[2048] = "[";
     for (int i = 0; i < 17; i++) {
         char item[96];
-        snprintf(item, sizeof(item), "%s{\"url\":\"http://127.0.0.1:1/l%d\"}", i != 0 ? "," : "", i);
+        snprintf(item, sizeof(item), "%s{\"fetchVia\":\"wan\",\"url\":\"http://127.0.0.1:1/l%d\"}", i != 0 ? "," : "", i);
         strcat(lists, item);
     }
     strcat(lists, "]");
@@ -1200,7 +1189,6 @@ TEST seventeen_lists_in_a_put_are_400(void) {
     PASS();
 }
 
-/* Catches: a list item that is not an object, or whose id is not 8 hex, accepted. */
 TEST a_list_item_must_be_an_object_with_a_valid_id(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -1209,7 +1197,7 @@ TEST a_list_item_must_be_an_object_with_a_valid_id(void) {
     ASSERT_EQ(400, put_lists("[\"http://127.0.0.1:1/a\"]", &out));
     ASSERT_STR_EQ("invalid list", jstr(out, "error"));
     cJSON_Delete(out);
-    ASSERT_EQ(400, put_lists("[{\"id\":\"xyz\",\"url\":\"http://127.0.0.1:1/a\"}]", &out));
+    ASSERT_EQ(400, put_lists("[{\"id\":\"xyz\",\"fetchVia\":\"wan\",\"url\":\"http://127.0.0.1:1/a\"}]", &out));
     ASSERT_STR_EQ("invalid list id", jstr(out, "error"));
     cJSON_Delete(out);
     harness_stop(h);
@@ -1388,9 +1376,11 @@ TEST the_preview_returns_the_parsed_rules(void) {
 static int g_preview_marks;
 static uint32_t g_preview_mark_seen;
 static bool g_preview_routed;
+static atomic_int g_preview_fd;
 
 static int record_preview_mark(int fd, int level, int name, const void *val, socklen_t len) {
     if (level == SOL_SOCKET && name == SO_MARK) {
+        atomic_store(&g_preview_fd, fd);
         memcpy(&g_preview_mark_seen, val, sizeof(g_preview_mark_seen));
         g_preview_marks++;
         return 0;
@@ -1437,7 +1427,7 @@ TEST the_preview_through_a_group_resolves_its_host_through_the_group(void) {
     g_preview_resolve_ok = true;
     g_preview_resolves = 0;
     char path[256];
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", named_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", named_url("/list"));
     int via = do_request("GET", path, NULL, NULL);
     int via_resolves = g_preview_resolves;
     g_preview_resolve_ok = false;
@@ -1487,7 +1477,7 @@ TEST a_preview_whose_group_stops_being_routed_is_cut(void) {
     g_preview_routed = true;
     gate_reset();
     preview_call_t c = {0};
-    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/gate"));
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", stub_url("/gate"));
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
     for (int i = 0; i < 300 && atomic_load(&g_gate_entered) == 0; i++) {
@@ -1524,7 +1514,7 @@ TEST the_preview_through_a_group_fetches_on_its_mark(void) {
     g_preview_marks = 0;
     g_preview_mark_seen = 0;
     char path[256];
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", stub_url("/list"));
     int via = do_request("GET", path, NULL, NULL);
     int via_marks = g_preview_marks;
     uint32_t via_seen = g_preview_mark_seen;
@@ -1550,7 +1540,7 @@ TEST the_preview_through_a_group_not_routed_fails_without_a_fetch(void) {
     g_preview_routed = false;
     g_preview_marks = 0;
     char path[256];
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", stub_url("/list"));
     cJSON *out = NULL;
     int status = do_request("GET", path, NULL, &out);
     firc_sub_fetch_set_setsockopt_for_test(NULL);
@@ -1570,13 +1560,13 @@ TEST the_preview_refuses_a_group_it_cannot_fetch_through(void) {
                               "{\"id\":\"0a1b2c3f\",\"name\":\"d\",\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"}}",
                               NULL));
     char path[256];
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3e", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3e", stub_url("/list"));
     ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3f", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3f", stub_url("/list"));
     ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0f0f0f0f", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0f0f0f0f", stub_url("/list"));
     ASSERT_EQ(404, do_request("GET", path, NULL, NULL));
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=nothex", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=nothex", stub_url("/list"));
     ASSERT_EQ(400, do_request("GET", path, NULL, NULL));
     harness_stop(h);
     PASS();
@@ -1587,7 +1577,7 @@ TEST the_preview_refuses_a_hosts_group(void) {
     ASSERT(h != NULL);
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c40\",\"name\":\"h\",\"interface\":\"hosts\"}", NULL));
     char path[256];
-    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c40", stub_url("/list"));
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c40", stub_url("/list"));
     cJSON *out = NULL;
     int status = do_request("GET", path, NULL, &out);
     ASSERT_EQ(400, status);
@@ -1785,6 +1775,430 @@ TEST a_preview_in_flight_at_shutdown_is_ended(void) {
     close(fd);
     ASSERT_EQ_FMTm("the client sees the connection end", (ssize_t)0, n, "%zd");
     ASSERT_LTm("the stop did not wait out the fetch", took, (int64_t)5000);
+    PASS();
+}
+
+static firc_app_via_route_t g_via_route;
+static size_t g_via_n;
+
+static void set_via_fn(void *ud) { firc_app_set_via_routes(ud, &g_via_route, g_via_n); }
+
+static bool via_route_set(harness_t *h, const char *target, uint32_t mark, bool up, const char *why) {
+    memset(&g_via_route, 0, sizeof g_via_route);
+    snprintf(g_via_route.target, sizeof g_via_route.target, "%s", target);
+    g_via_route.mark = mark;
+    g_via_route.up = up;
+    snprintf(g_via_route.why, sizeof g_via_route.why, "%s", why);
+    g_via_n = 1;
+    return on_loop(h, set_via_fn, h->app);
+}
+
+static atomic_int g_preview_idles;
+static atomic_bool g_idle_after_close;
+
+static void count_preview_idle(void *ud) {
+    (void)ud;
+    atomic_store(&g_idle_after_close, fcntl(atomic_load(&g_preview_fd), F_GETFD) == -1);
+    atomic_fetch_add(&g_preview_idles, 1);
+}
+
+typedef struct holds_probe {
+    harness_t *h;
+    bool bare;
+    bool other;
+    bool handled;
+} holds_probe_t;
+
+static void read_holds(void *arg) {
+    holds_probe_t *p = arg;
+    p->bare = firc_groups_preview_holds(&p->h->ctx, 0x00110000u);
+    p->other = firc_groups_preview_holds(&p->h->ctx, 0x00120000u);
+    p->handled = firc_groups_preview_holds(&p->h->ctx, 0x40110000u);
+}
+
+TEST a_preview_through_an_unsaved_target_answers_save_first(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_marks = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/list"));
+    cJSON *tun = NULL;
+    int tun_status = do_request("GET", path, NULL, &tun);
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=iface:eth3&url=%s", stub_url("/list"));
+    cJSON *ifc = NULL;
+    int ifc_status = do_request("GET", path, NULL, &ifc);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(409, tun_status);
+    ASSERT_STR_EQ("save to check through this route", jstr(tun, "error"));
+    ASSERT_EQ(409, ifc_status);
+    ASSERT_STR_EQ("save to check through this route", jstr(ifc, "error"));
+    ASSERT_EQ(0, g_preview_marks);
+    cJSON_Delete(tun);
+    cJSON_Delete(ifc);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_preview_through_a_down_route_answers_its_reason(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, false, "tunnel tunnel1 is not running"));
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_marks = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(502, status);
+    ASSERT_STR_EQ("tunnel tunnel1 is not running", jstr(out, "error"));
+    ASSERT_EQ(0, g_preview_marks);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_preview_through_an_up_route_fetches_on_its_mark(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "iface:eth3", 0x00110000u, true, ""));
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_marks = 0;
+    g_preview_mark_seen = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=iface:eth3&url=%s", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    int marks = g_preview_marks;
+    uint32_t seen = g_preview_mark_seen;
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(200, status);
+    ASSERT_EQ(2, cJSON_GetArraySize(jobj(out, "rules")));
+    ASSERT(marks >= 1);
+    ASSERT_EQ_FMT(0x40110000u, seen, "%x");
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+static char g_via_resolve_target[32];
+static uint32_t g_via_resolve_mark;
+static int g_via_resolves;
+
+static bool via_resolve_seam(void *ud, const char *target, uint32_t mark, const char *host, char *addrs, size_t cap) {
+    (void)ud;
+    g_via_resolves++;
+    snprintf(g_via_resolve_target, sizeof g_via_resolve_target, "%s", target);
+    g_via_resolve_mark = mark;
+    if (strcmp(host, "list.firc.invalid") != 0) { return false; }
+    snprintf(addrs, cap, "127.0.0.1");
+    return true;
+}
+
+TEST a_preview_through_a_route_resolves_its_host_on_the_route(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    firc_app_set_via_resolve_for_test(h->app, via_resolve_seam, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_via_resolves = 0;
+    g_via_resolve_target[0] = '\0';
+    g_via_resolve_mark = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", named_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(200, status);
+    ASSERT_EQ(2, cJSON_GetArraySize(jobj(out, "rules")));
+    ASSERT(g_via_resolves >= 1);
+    ASSERT_STR_EQ("tunnel1", g_via_resolve_target);
+    ASSERT_EQ_FMT(0x40110000u, g_via_resolve_mark, "%x");
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_target_preview_past_two_at_once_is_503_and_holds_nothing(void) {
+    gate_reset();
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    int a = preview_open("/gate");
+    int b = preview_open("/gate");
+    ASSERT(a >= 0 && b >= 0);
+    bool two = wait_previews(h, 2, 2000);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_marks = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    holds_probe_t during = {.h = h};
+    bool probed = on_loop(h, read_holds, &during);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    atomic_store(&g_gate_open, true);
+    char resp[8192];
+    (void)recv_response(a, resp, sizeof(resp));
+    (void)recv_response(b, resp, sizeof(resp));
+    close(a);
+    close(b);
+    ASSERT(two);
+    ASSERT(probed);
+    ASSERT_EQ(503, status);
+    ASSERT_STR_EQ("too many list previews at once", jstr(out, "error"));
+    ASSERT_FALSE(during.bare);
+    ASSERT_EQ(0, g_preview_marks);
+    cJSON_Delete(out);
+    ASSERT(wait_previews(h, 0, 3000));
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_preview_through_a_route_resolves_by_the_routes_dns(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    firc_app_set_host_resolve_for_test(h->app, preview_resolve, NULL);
+    g_preview_resolve_ok = true;
+    g_preview_resolves = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", named_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    ASSERT_EQ(502, status);
+    ASSERT_STR_EQ("the route's DNS did not resolve list.firc.invalid", jstr(out, "error"));
+    ASSERT_EQ(0, g_preview_resolves);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_preview_holding_a_mark_is_busy(void) {
+    gate_reset();
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    h->ctx.via_idle = count_preview_idle;
+    atomic_store(&g_preview_idles, 0);
+    holds_probe_t before = {.h = h};
+    ASSERT(on_loop(h, read_holds, &before));
+    preview_call_t c = {0};
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/gate"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
+    bool entered = wait_gate_entered(1, 3000);
+    holds_probe_t during = {.h = h};
+    bool probed = on_loop(h, read_holds, &during);
+    int idles_during = atomic_load(&g_preview_idles);
+    atomic_store(&g_gate_open, true);
+    pthread_join(th, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    bool ended = wait_previews(h, 0, 3000);
+    holds_probe_t after = {.h = h};
+    ASSERT(on_loop(h, read_holds, &after));
+    ASSERT(entered);
+    ASSERT(probed);
+    ASSERT_EQ(200, c.status);
+    ASSERT(ended);
+    ASSERT_FALSE(before.bare);
+    ASSERT(during.bare);
+    ASSERT_FALSE(during.other);
+    ASSERT_FALSE(during.handled);
+    ASSERT_EQ(0, idles_during);
+    ASSERT_FALSE(after.bare);
+    ASSERT_EQ(1, atomic_load(&g_preview_idles));
+    harness_stop(h);
+    PASS();
+}
+
+typedef struct group_holds {
+    harness_t *h;
+    bool bare;
+    bool handled;
+} group_holds_t;
+
+static void read_group_holds(void *arg) {
+    group_holds_t *p = arg;
+    p->bare = firc_groups_preview_holds(&p->h->ctx, 0x00060000u);
+    p->handled = firc_groups_preview_holds(&p->h->ctx, PREVIEW_MARK);
+}
+
+TEST a_group_preview_holds_no_route(void) {
+    gate_reset();
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    g_preview_routed = true;
+    h->ctx.via_idle = count_preview_idle;
+    atomic_store(&g_preview_idles, 0);
+    preview_call_t c = {0};
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", stub_url("/gate"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
+    bool entered = wait_gate_entered(1, 3000);
+    group_holds_t during = {.h = h};
+    bool probed = on_loop(h, read_group_holds, &during);
+    atomic_store(&g_gate_open, true);
+    pthread_join(th, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    bool ended = wait_previews(h, 0, 3000);
+    ASSERT(entered);
+    ASSERT(probed);
+    ASSERT(ended);
+    ASSERT_EQ(200, c.status);
+    ASSERT_FALSE(during.bare);
+    ASSERT_FALSE(during.handled);
+    ASSERT_EQ(0, atomic_load(&g_preview_idles));
+    harness_stop(h);
+    PASS();
+}
+
+static void cut_previews_fn(void *ud) { firc_groups_cut_target_previews(ud); }
+
+TEST the_cut_ends_a_target_preview_and_drops_its_hold(void) {
+    gate_reset();
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    h->ctx.via_idle = count_preview_idle;
+    atomic_store(&g_preview_idles, 0);
+    atomic_store(&g_idle_after_close, false);
+    atomic_store(&g_preview_fd, -1);
+    preview_call_t c = {0};
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/gate"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
+    bool entered = wait_gate_entered(1, 3000);
+    int64_t t0 = mono_ms();
+    bool cut = on_loop(h, cut_previews_fn, &h->ctx);
+    int64_t took = mono_ms() - t0;
+    holds_probe_t after = {.h = h};
+    bool probed = on_loop(h, read_holds, &after);
+    bool gone = wait_previews(h, 0, 100);
+    int idles = atomic_load(&g_preview_idles);
+    atomic_store(&g_gate_open, true);
+    pthread_join(th, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT(entered);
+    ASSERT(cut);
+    ASSERT(probed);
+    ASSERT(gone);
+    ASSERT_FALSE(after.bare);
+    ASSERT_EQ(1, idles);
+    ASSERT(atomic_load(&g_preview_fd) >= 0);
+    ASSERTm("the hold is dropped only after the fetch ended", atomic_load(&g_idle_after_close));
+    ASSERT_LTm("the cut did not wait out the fetch", took, (int64_t)3000);
+    ASSERT(c.status != 200);
+    ASSERT(on_loop(h, NULL, NULL));
+    ASSERT_EQ(1, atomic_load(&g_preview_idles));
+    harness_stop(h);
+    PASS();
+}
+
+TEST after_the_cut_no_target_preview_starts(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    ASSERT(on_loop(h, cut_previews_fn, &h->ctx));
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    g_preview_marks = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&url=%s", stub_url("/list"));
+    cJSON *out = NULL;
+    int target = do_request("GET", path, NULL, &out);
+    int target_marks = g_preview_marks;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=wan&url=%s", stub_url("/list"));
+    int wan = do_request("GET", path, NULL, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(503, target);
+    ASSERT_STR_EQ("fetch routes are closing", jstr(out, "error"));
+    ASSERT_EQ(0, target_marks);
+    ASSERT_EQ(200, wan);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST after_the_cut_a_stray_group_is_still_a_syntax_error(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    ASSERT(via_route_set(h, "tunnel1", 0x00110000u, true, ""));
+    ASSERT(on_loop(h, cut_previews_fn, &h->ctx));
+    char path[320];
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=tunnel1&group=01020304&url=%s", stub_url("/list"));
+    cJSON *out = NULL;
+    int status = do_request("GET", path, NULL, &out);
+    ASSERT_EQ(400, status);
+    ASSERT_STR_EQ("group is only for fetchVia group", jstr(out, "error"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_cut_leaves_a_group_preview_running(void) {
+    gate_reset();
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_fetch_set_setsockopt_for_test(record_preview_mark);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\"}", NULL));
+    firc_app_set_fetch_mark_for_test(h->app, preview_mark, NULL);
+    g_preview_routed = true;
+    preview_call_t c = {0};
+    snprintf(c.path, sizeof c.path, "/api/v1/groups/list/preview?via=group&url=%s&group=0a1b2c3d", stub_url("/gate"));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, preview_call, &c));
+    bool entered = wait_gate_entered(1, 3000);
+    bool cut = on_loop(h, cut_previews_fn, &h->ctx);
+    bool kept = wait_previews(h, 1, 100);
+    atomic_store(&g_gate_open, true);
+    pthread_join(th, NULL);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT(entered);
+    ASSERT(cut);
+    ASSERT(kept);
+    ASSERT_EQ(200, c.status);
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_preview_refuses_a_bad_via(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    char path[256];
+    cJSON *bad = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=Group&url=%s", stub_url("/list"));
+    int bad_status = do_request("GET", path, NULL, &bad);
+    cJSON *bare = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=group&url=%s", stub_url("/list"));
+    int bare_status = do_request("GET", path, NULL, &bare);
+    cJSON *stray = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?url=%s&group=0a1b2c3d", stub_url("/list"));
+    int stray_status = do_request("GET", path, NULL, &stray);
+    cJSON *wan = NULL;
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=wan&url=%s&group=0a1b2c3d", stub_url("/list"));
+    int wan_status = do_request("GET", path, NULL, &wan);
+    snprintf(path, sizeof(path), "/api/v1/groups/list/preview?via=wan&url=%s", stub_url("/list"));
+    int plain = do_request("GET", path, NULL, NULL);
+    ASSERT_EQ(400, bad_status);
+    ASSERT_STR_EQ("fetchVia must be wan, group, a tunnel id or iface:<name>", jstr(bad, "error"));
+    ASSERT_EQ(400, bare_status);
+    ASSERT_STR_EQ("group is required for fetchVia group", jstr(bare, "error"));
+    ASSERT_EQ(400, stray_status);
+    ASSERT_STR_EQ("group is only for fetchVia group", jstr(stray, "error"));
+    ASSERT_EQ(400, wan_status);
+    ASSERT_STR_EQ("group is only for fetchVia group", jstr(wan, "error"));
+    ASSERT_EQ(200, plain);
+    cJSON_Delete(bad);
+    cJSON_Delete(bare);
+    cJSON_Delete(stray);
+    cJSON_Delete(wan);
+    harness_stop(h);
     PASS();
 }
 
@@ -2412,7 +2826,7 @@ TEST a_rule_edit_does_not_carry_the_whole_list(void) {
 static int post_list_interval(const char *interval) {
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"name\":\"g\",\"lists\":[{\"url\":\"http://127.0.0.1:%d/list\",\"interval\":%s}]}", STUB_PORT, interval);
+             "{\"name\":\"g\",\"lists\":[{\"fetchVia\":\"wan\",\"url\":\"http://127.0.0.1:%d/list\",\"interval\":%s}]}", STUB_PORT, interval);
     cJSON *out = NULL;
     int status = do_request("POST", "/api/v1/groups", body, &out);
     if (status == 200) {
@@ -3249,7 +3663,7 @@ TEST a_url_change_without_save_leaves_the_groups_file_unchanged(void) {
     ASSERT(h != NULL);
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list"));
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
     ASSERT(wait_settled(GID, 5000));
@@ -3283,7 +3697,7 @@ TEST the_saved_url_survives_a_sync_and_moves_with_a_save(void) {
     ASSERT(h != NULL);
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list"));
     cJSON *out = NULL;
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups", body, &out));
@@ -3291,7 +3705,7 @@ TEST the_saved_url_survives_a_sync_and_moves_with_a_save(void) {
     cJSON_Delete(out);
     out = NULL;
     snprintf(body, sizeof(body),
-             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list"));
     ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID "?save=true", body, &out));
     ASSERT_STR_EQ(stub_url("/list"), saved_url_of(out));
@@ -3309,7 +3723,7 @@ TEST the_saved_url_survives_a_sync_and_moves_with_a_save(void) {
     out = NULL;
 
     snprintf(body, sizeof(body),
-             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list2"));
     ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID, body, &out));
     ASSERT_STR_EQm("a PUT without save keeps it", stub_url("/list"), saved_url_of(out));
@@ -3349,7 +3763,7 @@ TEST a_reload_marks_the_reloaded_urls_saved(void) {
     ASSERT(h != NULL);
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list"));
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
     ASSERT(wait_settled(GID, 5000));
@@ -3375,7 +3789,7 @@ TEST a_put_without_lists_keeps_the_saved_url(void) {
     ASSERT(h != NULL);
     char body[256];
     snprintf(body, sizeof(body),
-             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}",
+             "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              stub_url("/list"));
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true", body, NULL));
     ASSERT(wait_settled(GID, 5000));
@@ -3400,7 +3814,6 @@ static bool cache_file_of(const harness_t *h, const char *url, char *out, size_t
     return access(out, F_OK) == 0;
 }
 
-/* Catches: a deleted list's cached body left on flash after the save, or a kept list's file swept with it. */
 TEST a_saved_delete_of_a_list_removes_its_cached_body(void) {
     harness_t *h = harness_start_saving();
     ASSERT(h != NULL);
@@ -3409,7 +3822,7 @@ TEST a_saved_delete_of_a_list_removes_its_cached_body(void) {
     snprintf(list_url, sizeof(list_url), "%s", stub_url("/list"));
     snprintf(body, sizeof(body),
              "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0
-             "\",\"url\":\"%s\"},{\"id\":\"b0b0b0b0\",\"url\":\"%s\"}]}",
+             "\",\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"id\":\"b0b0b0b0\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              list_url, stub_url("/list2"));
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups", body, NULL));
     ASSERT(wait_settled(GID, 5000));
@@ -3418,7 +3831,7 @@ TEST a_saved_delete_of_a_list_removes_its_cached_body(void) {
     ASSERT(cache_file_of(h, stub_url("/list2"), gone, sizeof(gone)));
 
     snprintf(body, sizeof(body),
-             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"url\":\"%s\"}]}", list_url);
+             "{\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}", list_url);
     ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/" GID "?save=true", body, NULL));
     ASSERT(wait_settled(GID, 5000));
     ASSERTm("the deleted list's file is gone", access(gone, F_OK) != 0);
@@ -3871,7 +4284,7 @@ static int create_two_list_group(const char *path0, const char *path1) {
     snprintf(u1, sizeof(u1), "%s", stub_url(path1));
     snprintf(body, sizeof(body),
              "{\"id\":\"" GID "\",\"name\":\"g\",\"interface\":\"lo\",\"lists\":[{\"id\":\"" L0
-             "\",\"url\":\"%s\"},{\"id\":\"" L1 "\",\"url\":\"%s\"}]}",
+             "\",\"fetchVia\":\"wan\",\"url\":\"%s\"},{\"id\":\"" L1 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]}",
              u0, u1);
     return do_request("POST", "/api/v1/groups", body, NULL);
 }
@@ -4068,7 +4481,7 @@ TEST removing_a_list_mid_sync_keeps_the_stream_for_the_other(void) {
     ASSERT(fd >= 0);
     ASSERT(wait_gate_entered(1, 5000));
     char lists[256];
-    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"url\":\"%s\"}]", stub_url("/gate"));
+    snprintf(lists, sizeof(lists), "[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"%s\"}]", stub_url("/gate"));
     cJSON *out = NULL;
     ASSERT_EQ(200, put_lists(lists, &out));
     ASSERT_EQ(1, lists_n(out));
@@ -4290,7 +4703,7 @@ TEST a_group_put_keeps_an_override_answer(void) {
     ASSERT(add_on_loop(h, g));
 
     cJSON *out = NULL;
-    ASSERT_EQ(200, put_lists("[{\"id\":\"" L0 "\",\"url\":\"" AT("/a") "\"}]", &out));
+    ASSERT_EQ(200, put_lists("[{\"id\":\"" L0 "\",\"fetchVia\":\"wan\",\"url\":\"" AT("/a") "\"}]", &out));
     cJSON_Delete(out);
     ASSERTm("a put naming the list keeps it", live_override_has_answer(h));
 
@@ -4471,6 +4884,19 @@ int main(int argc, char **argv) {
     RUN_TEST(a_client_that_leaves_mid_preview_is_forgotten);
     RUN_TEST(previews_past_two_at_once_are_503);
     RUN_TEST(a_preview_in_flight_at_shutdown_is_ended);
+    RUN_TEST(a_preview_through_an_unsaved_target_answers_save_first);
+    RUN_TEST(a_preview_through_a_down_route_answers_its_reason);
+    RUN_TEST(a_preview_through_an_up_route_fetches_on_its_mark);
+    RUN_TEST(a_preview_through_a_route_resolves_its_host_on_the_route);
+    RUN_TEST(a_target_preview_past_two_at_once_is_503_and_holds_nothing);
+    RUN_TEST(a_preview_through_a_route_resolves_by_the_routes_dns);
+    RUN_TEST(a_preview_holding_a_mark_is_busy);
+    RUN_TEST(a_group_preview_holds_no_route);
+    RUN_TEST(the_cut_ends_a_target_preview_and_drops_its_hold);
+    RUN_TEST(after_the_cut_no_target_preview_starts);
+    RUN_TEST(after_the_cut_a_stray_group_is_still_a_syntax_error);
+    RUN_TEST(the_cut_leaves_a_group_preview_running);
+    RUN_TEST(the_preview_refuses_a_bad_via);
     RUN_TEST(catalog_is_fetched_once_and_cached);
     RUN_TEST(catalog_passes_its_providers_on);
     RUN_TEST(provider_catalog_is_fetched_beside_the_index_and_kept_apart);

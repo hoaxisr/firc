@@ -15,5 +15,6 @@ groups:
   lists:
   - id: RANDOM
     url: https://example.com/five.txt
+    fetchVia: wan
     interval: 86400
     overrides: []

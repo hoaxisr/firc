@@ -7,6 +7,7 @@
 #include <cjson/cJSON.h>
 
 #include "firc/events.h"
+#include "firc/fetchvia.h"
 #include "firc/id.h"
 #include "firc/ifacename.h"
 #include "firc/log.h"
@@ -43,7 +44,6 @@ static const char *comment_from_req(const cJSON *req, const char **why) {
     return item->valuestring;
 }
 
-/* absent lists keep the group's own, as an absent devices/rules does; NULL on OOM */
 static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
     firc_group_list_t *list = firc_group_list_new();
     if (list == NULL) { return NULL; }
@@ -56,7 +56,7 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
         return NULL;
     }
     list->id = src->id;
-    list->via_group = src->via_group;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "%s", src->fetch_via);
     list->interval = src->interval;
     list->last_update = src->last_update;
     for (size_t i = 0; i < src->n_overrides; i++) {
@@ -113,16 +113,18 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
         *err_msg = "invalid list";
         return FIRC_ERR_INVAL;
     }
-    const cJSON *via_j = cJSON_GetObjectItemCaseSensitive(list_j, "viaGroup");
-    if (via_j != NULL && !cJSON_IsBool(via_j)) {
-        *err_msg = "viaGroup must be true or false";
-        *err_field = "lists.viaGroup";
+    const cJSON *via_j = cJSON_GetObjectItemCaseSensitive(list_j, "fetchVia");
+    firc_via_kind_t kind;
+    if (!cJSON_IsString(via_j) || strlen(via_j->valuestring) >= FIRC_FETCH_VIA_CAP ||
+        !firc_fetch_via_parse(via_j->valuestring, &kind)) {
+        *err_msg = "fetchVia must be wan, group, a tunnel id or iface:<name>";
+        *err_field = "lists.fetchVia";
         return FIRC_ERR_INVAL;
     }
     const firc_group_list_t *paired = paired_live_list(existing, lists_j, id, url);
     firc_group_list_t *list = firc_group_list_new();
     if (list == NULL) { return FIRC_ERR_NOMEM; }
-    list->via_group = cJSON_IsTrue(via_j);
+    snprintf(list->fetch_via, sizeof list->fetch_via, "%s", via_j->valuestring);
     firc_err_t err = firc_strset(&list->url, url);
     if (paired != NULL) {
         list->id = paired->id;
@@ -590,11 +592,33 @@ static const char *hosts_refusal(const firc_group_t *g, char *buf, size_t len, c
     return why;
 }
 
-/* builds a brand-new, independent firc_group_t; existing supplies the id to validate against and baseline rules
- * for lenient nested rule-id reuse; the caller transplants the result onto the live group itself */
+static const firc_tunnels_t *ctx_tunnels(const firc_groups_ctx_t *ctx) {
+    return ctx->run != NULL ? firc_tunrun_config(ctx->run) : NULL;
+}
+
+static const char *fetch_route_refusal(const firc_group_t *g, const char *gname, const firc_tunnels_t *ts,
+                                       char *buf, size_t len) {
+    if (ts == NULL) { return NULL; }
+    for (size_t i = 0; i < g->n_lists; i++) {
+        const char *via = g->lists[i]->fetch_via;
+        firc_via_kind_t kind;
+        if (!firc_fetch_via_parse(via, &kind)) { continue; }
+        if (kind == FIRC_VIA_IFACE && firc_tunnels_by_device(ts, firc_fetch_via_iface(via)) != NULL) {
+            return "use the tunnel id, not its device";
+        }
+        if (kind == FIRC_VIA_TUNNEL && firc_tunnels_by_id(ts, via) == NULL) {
+            snprintf(buf, len, "group \"%.*s\" fetches a list through tunnel %s, which is not there",
+                     firc_utf8_clamp(gname, 60), gname, via);
+            return buf;
+        }
+    }
+    return NULL;
+}
+
 static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing, firc_group_t **out,
                                const char **err_msg, const char **err_field, char *err_group,
-                               const firc_fakeip_t *pool, char *msgbuf, size_t msgbuf_len) {
+                               const firc_fakeip_t *pool, const firc_tunnels_t *ts, char *msgbuf,
+                               size_t msgbuf_len) {
     firc_id_t req_id;
     bool has_req_id;
     if (parse_optional_id(req, "id", &req_id, &has_req_id) != FIRC_OK) {
@@ -650,9 +674,15 @@ static firc_err_t group_from_req(const cJSON *req, const firc_group_t *existing,
 
     err = lists_from_req(req, existing, group, err_msg, err_field);
     const char *via_why = err == FIRC_OK ? firc_group_via_check(group) : NULL;
+    if (err == FIRC_OK && via_why == NULL) {
+        const char *gname = group->name != NULL && group->name[0] != '\0' ? group->name
+                            : existing != NULL                             ? existing->name
+                                                                           : NULL;
+        via_why = fetch_route_refusal(group, gname != NULL ? gname : "", ts, msgbuf, msgbuf_len);
+    }
     if (via_why != NULL) {
         *err_msg = via_why;
-        *err_field = "lists.viaGroup";
+        *err_field = "lists.fetchVia";
         err = FIRC_ERR_INVAL;
     }
     if (err != FIRC_OK) {
@@ -781,7 +811,7 @@ cJSON *firc_groups_list_json(const firc_group_list_t *l, bool hosts) {
         cJSON_AddNumberToObject(obj, "interval", l->interval) == NULL ||
         cJSON_AddNumberToObject(obj, "lastUpdate", l->last_update) == NULL ||
         cJSON_AddNumberToObject(obj, "rulesTotal", (double)l->rules.n) == NULL ||
-        (l->via_group && cJSON_AddTrueToObject(obj, "viaGroup") == NULL) ||
+        cJSON_AddStringToObject(obj, "fetchVia", l->fetch_via) == NULL ||
         (hosts && cJSON_AddNumberToObject(obj, "unanswered", (double)firc_groups_unanswered(&l->rules)) == NULL)) {
         cJSON_Delete(obj);
         return NULL;
@@ -1072,8 +1102,8 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
         char err_group[FIRC_ID_STR_LEN] = "";
         char msgbuf[FIRC_RULE_WHERE_MAX];
         firc_err_t err = group_from_req(group_req, existing, &new_groups[i], &err_msg, &err_field, err_group,
-                                        firc_app_pool(ctx->app), msgbuf, sizeof(msgbuf));
-        if (err != FIRC_OK && err != FIRC_ERR_INVAL) { /* not the client's fault -- see handle_create_group */
+                                        firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
+        if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
             cJSON_Delete(json);
             for (int j = 0; j < i; j++) { firc_group_free(new_groups[j]); }
             free(new_groups);
@@ -1125,9 +1155,9 @@ static void handle_create_group(firc_http_req_t *req, firc_http_res_t *res, void
     char err_group[FIRC_ID_STR_LEN] = "";
     char msgbuf[FIRC_RULE_WHERE_MAX];
     firc_err_t err = group_from_req(json, NULL, &group, &err_msg, &err_field, err_group,
-                                    firc_app_pool(ctx->app), msgbuf, sizeof(msgbuf));
+                                    firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
-    if (err != FIRC_OK && err != FIRC_ERR_INVAL) { /* not the client's fault: a 400 would tell the operator to fix a body that was fine */
+    if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;
     }
@@ -1166,7 +1196,6 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
         return;
     }
 
-    /* built and validated before the group leaves the kernel: a 400 must leave it exactly as it was */
     firc_group_t *live = firc_ruleset_group_mut(rs);
     firc_group_t *built = NULL;
     const char *err_msg = "invalid group";
@@ -1174,7 +1203,7 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
     char err_group[FIRC_ID_STR_LEN] = "";
     char msgbuf[FIRC_RULE_WHERE_MAX];
     firc_err_t err = group_from_req(json, live, &built, &err_msg, &err_field, err_group,
-                                    firc_app_pool(ctx->app), msgbuf, sizeof(msgbuf));
+                                    firc_app_pool(ctx->app), ctx_tunnels(ctx), msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
     if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
         firc_http_res_write_error(res, 500, firc_err_str(err));

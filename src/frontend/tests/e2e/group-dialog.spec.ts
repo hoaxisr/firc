@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { signedIn } from "./pages/session";
 
@@ -250,6 +250,7 @@ test.describe("Group dialog: adding a group", () => {
         id: expect.stringMatching(/^[0-9a-f]{8}$/),
         url: "https://lists.example.net/youtube.lst",
         interval: 86400,
+        fetchVia: "wan",
       },
     ]);
   });
@@ -1011,10 +1012,10 @@ test.describe("Group dialog: where a new group goes", () => {
   });
 });
 
-test.describe("Group dialog: a list through the group's interface", () => {
-  const VIA = "Download through the group's interface";
+test.describe("Group dialog: a list's fetch route", () => {
+  const OLD_SWITCH = "Download through the group's interface";
   const LIST_URL = "https://example.com/list.txt";
-  const saved = (id: string, viaGroup?: boolean) => ({
+  const saved = (id: string, fetchVia = "wan") => ({
     id,
     name: "Social",
     interface: "eth0",
@@ -1027,16 +1028,16 @@ test.describe("Group dialog: a list through the group's interface", () => {
         id: "0b000001",
         url: LIST_URL,
         interval: 86400,
+        fetchVia,
         lastUpdate: 0,
         rulesTotal: 0,
         sync: { state: "idle", error: "", lastCheck: 0 },
-        ...(viaGroup ? { viaGroup } : {}),
       },
     ],
     live: true,
   });
 
-  async function setup(page: Page, groups: unknown[] = []) {
+  async function setup(page: Page, groups: unknown[] = [], refusal?: unknown) {
     await signedIn(page);
     await page.route("**/interfaces", (route) =>
       route.fulfill({
@@ -1044,6 +1045,11 @@ test.describe("Group dialog: a list through the group's interface", () => {
       }),
     );
     await page.route("**/system/resolvers", (route) => route.fulfill({ json: { resolvers: [] } }));
+    await page.route(/\/tunnels$/, (route) =>
+      route.fulfill({
+        json: { tunnels: [{ id: "tunnel1", device: "tunvless0", description: "Home" }] },
+      }),
+    );
     let live = groups;
     await page.route("**/groups?with_rules=true", (route) =>
       route.fulfill({ json: { groups: live } }),
@@ -1056,6 +1062,10 @@ test.describe("Group dialog: a list through the group's interface", () => {
       }
       const body = route.request().postDataJSON();
       puts.push(body);
+      if (refusal && puts.length === 1) {
+        await route.fulfill({ status: 400, json: refusal });
+        return;
+      }
       live = body.groups;
       await route.fulfill({ json: { groups: body.groups } });
     });
@@ -1064,95 +1074,112 @@ test.describe("Group dialog: a list through the group's interface", () => {
     return puts;
   }
 
-  test("the switch writes viaGroup and comes back on reopen", async ({ page }) => {
+  const routeSelect = (dialog: Locator) => dialog.locator(".via-select [data-select-trigger]");
+
+  async function previews(page: Page, answer?: (via: string) => { status: number; json: any }) {
+    const asked: [string | null, string | null][] = [];
+    await page.route("**/groups/list/preview?*", async (route) => {
+      const q = new URL(route.request().url()).searchParams;
+      asked.push([q.get("via"), q.get("group")]);
+      const reply = answer?.(q.get("via") ?? "") ?? { status: 200, json: { rules: [], total: 7 } };
+      await route.fulfill(reply);
+    });
+    return asked;
+  }
+
+  test("a tunnel picked for a list is sent as fetchVia and comes back on reopen", async ({
+    page,
+  }) => {
     const puts = await setup(page);
     await page.locator('[data-value="Add Group"] button').click();
     const dialog = page.getByRole("dialog");
     await dialog.locator("#gd-name").fill("Social");
     await dialog.locator("#gd-url").fill(LIST_URL);
     await dialog.getByRole("button", { name: "Add list", exact: true }).click();
-    const via = dialog.getByRole("switch", { name: VIA });
-    await expect(via).toHaveAttribute("aria-checked", "false");
-    await via.click();
+    await expect(dialog.getByRole("switch", { name: OLD_SWITCH })).toHaveCount(0);
+    await expect(routeSelect(dialog)).toContainText("WAN");
+    await routeSelect(dialog).click();
+    await expect(page.locator("[data-select-item]")).toHaveText([
+      "WAN",
+      "Its group",
+      /tunvless0/,
+      /eth0/,
+      /eth1/,
+    ]);
+    await page.locator('[data-select-item][data-value="tunnel1"]').click();
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     await page.locator("#save-changes").click();
     await expect.poll(() => puts.length).toBe(1);
-    expect(puts[0].groups[0].lists[0].viaGroup).toBe(true);
+    expect(puts[0].groups[0].lists[0].fetchVia).toBe("tunnel1");
 
     await page.getByRole("button", { name: "Group Settings" }).first().click();
-    await expect(page.getByRole("dialog").getByRole("switch", { name: VIA })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    await expect(routeSelect(page.getByRole("dialog"))).toContainText("tunvless0");
   });
 
-  test("a block or dns group offers no switch and sends no viaGroup", async ({ page }) => {
-    const puts = await setup(page, [saved("0a000001", true)]);
+  test("a block or dns group offers no group route and sends the WAN", async ({ page }) => {
+    const puts = await setup(page, [saved("0a000001", "group")]);
     await page.getByRole("button", { name: "Group Settings" }).first().click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog.getByRole("switch", { name: VIA })).toHaveAttribute("aria-checked", "true");
+    await expect(routeSelect(dialog)).toContainText("Its group");
     await dialog.locator(".interface-select [data-select-trigger]").click();
     await page.locator('[data-select-item][data-value="dns"]').click();
-    await expect(dialog.getByRole("switch", { name: VIA })).toHaveCount(0);
+    await expect(routeSelect(dialog)).toContainText("WAN");
+    await routeSelect(dialog).click();
+    await expect(page.locator('[data-select-item][data-value="group"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
     await dialog.locator(".interface-select [data-select-trigger]").click();
     await page.locator('[data-select-item][data-value="block"]').click();
-    await expect(dialog.getByRole("switch", { name: VIA })).toHaveCount(0);
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     await page.locator("#save-changes").click();
     await expect.poll(() => puts.length).toBe(1);
     expect(puts[0].groups[0].interface).toBe("block");
-    expect("viaGroup" in puts[0].groups[0].lists[0]).toBe(false);
+    expect(puts[0].groups[0].lists[0].fetchVia).toBe("wan");
   });
 
-  test("the preview goes through the group only while the switch is on", async ({ page }) => {
+  test("the preview goes through the group only while the group route is chosen", async ({
+    page,
+  }) => {
     await setup(page, [saved("0a000001")]);
-    const groups: (string | null)[] = [];
-    await page.route("**/groups/list/preview?*", async (route) => {
-      groups.push(new URL(route.request().url()).searchParams.get("group"));
-      await route.fulfill({ json: { rules: [], total: 7 } });
-    });
+    const asked = await previews(page);
     await page.getByRole("button", { name: "Group Settings" }).first().click();
     const dialog = page.getByRole("dialog");
     const previewButton = dialog.getByRole("button", { name: "Preview", exact: true });
     await previewButton.click();
     await expect(dialog.locator(".preview-counts")).toContainText("7");
-    await dialog.getByRole("switch", { name: VIA }).click();
+    await routeSelect(dialog).click();
+    await page.locator('[data-select-item][data-value="group"]').click();
     await expect(dialog.locator(".preview-counts")).toHaveCount(0);
     await previewButton.click();
     await expect(dialog.locator(".preview-counts")).toContainText("7");
-    expect(groups).toEqual([null, "0a000001"]);
+    expect(asked).toEqual([
+      ["wan", null],
+      ["group", "0a000001"],
+    ]);
   });
 
-  test("an unsaved group previews its list by the WAN and says so", async ({ page }) => {
+  test("an unsaved group previews its group route by the WAN and says so", async ({ page }) => {
     await setup(page);
-    const groups: (string | null)[] = [];
-    await page.route("**/groups/list/preview?*", async (route) => {
-      groups.push(new URL(route.request().url()).searchParams.get("group"));
-      await route.fulfill({ json: { rules: [], total: 7 } });
-    });
+    const asked = await previews(page);
     await page.locator('[data-value="Add Group"] button').click();
     const dialog = page.getByRole("dialog");
     await dialog.locator("#gd-name").fill("Social");
     await dialog.locator("#gd-url").fill(LIST_URL);
     await dialog.getByRole("button", { name: "Add list", exact: true }).click();
-    await dialog.getByRole("switch", { name: VIA }).click();
+    await routeSelect(dialog).click();
+    await page.locator('[data-select-item][data-value="group"]').click();
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(dialog.locator(".preview-counts")).toContainText("7");
     await expect(dialog.locator(".gd-preview-wan")).toHaveText(
       "Fetched by the WAN: the group's interface is used once the group is saved",
     );
-    expect(groups).toEqual([null]);
+    expect(asked).toEqual([["wan", null]]);
   });
 
   test("a draft interface change previews by the WAN until saved", async ({ page }) => {
-    await setup(page, [saved("0a000001", true)]);
-    const groups: (string | null)[] = [];
-    await page.route("**/groups/list/preview?*", async (route) => {
-      groups.push(new URL(route.request().url()).searchParams.get("group"));
-      await route.fulfill({ json: { rules: [], total: 7 } });
-    });
+    await setup(page, [saved("0a000001", "group")]);
+    const asked = await previews(page);
     await page.getByRole("button", { name: "Group Settings" }).first().click();
     const dialog = page.getByRole("dialog");
     const previewButton = dialog.getByRole("button", { name: "Preview", exact: true });
@@ -1164,14 +1191,119 @@ test.describe("Group dialog: a list through the group's interface", () => {
     await dialog.getByRole("button", { name: "Hide preview", exact: true }).click();
     await previewButton.click();
     await expect(dialog.locator(".gd-preview-wan")).toHaveCount(1);
-    expect(groups).toEqual(["0a000001", null]);
+    expect(asked).toEqual([
+      ["group", "0a000001"],
+      ["wan", null],
+    ]);
+  });
+
+  test("a route nothing saved uses yet asks to save first", async ({ page }) => {
+    await setup(page, [saved("0a000001")]);
+    const asked = await previews(page, (via) =>
+      via === "tunnel1"
+        ? { status: 409, json: { error: "save to check through this route" } }
+        : { status: 200, json: { rules: [], total: 7 } },
+    );
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await routeSelect(dialog).click();
+    await page.locator('[data-select-item][data-value="tunnel1"]').click();
+    await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(dialog.locator(".preview-error")).toHaveText("save to check through this route");
+    expect(asked).toEqual([["tunnel1", null]]);
+  });
+
+  test("a refusal is shown on the row of the tunnel it names until that row's route changes", async ({
+    page,
+  }) => {
+    const group = saved("0a000001", "gone");
+    group.lists.push({
+      ...group.lists[0],
+      id: "0b000002",
+      url: "https://example.com/b.txt",
+      fetchVia: "wan",
+    });
+    const puts = await setup(page, [group], {
+      error: 'group "Social" fetches a list through tunnel gone, which is not there',
+      field: "lists.fetchVia",
+      group: "0a000001",
+    });
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    let dialog = page.getByRole("dialog");
+    await expect(routeSelect(dialog).first()).toContainText("gone");
+    await expect(routeSelect(dialog).first()).toContainText("not on the router");
+    await dialog.locator("#gd-name").fill("Social 2");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => puts.length).toBe(1);
+    dialog = page.getByRole("dialog");
+    const rows = dialog.locator(".gd-list-row");
+    await expect(rows.nth(0).locator(".gd-list-refusal")).toHaveText(
+      "group «Social» fetches a list through tunnel gone, which is not there",
+    );
+    await expect(dialog.locator(".gd-list-refusal")).toHaveCount(1);
+    await routeSelect(dialog).nth(1).click();
+    await page.locator('[data-select-item][data-value="tunnel1"]').click();
+    await expect(rows.nth(0).locator(".gd-list-refusal")).toHaveCount(1);
+    await routeSelect(dialog).nth(0).click();
+    await page.locator('[data-select-item][data-value="wan"]').click();
+    await expect(dialog.locator(".gd-list-refusal")).toHaveCount(0);
+    await expect(routeSelect(dialog).first()).not.toContainText("not on the router");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    await expect.poll(() => puts.length).toBe(2);
+    expect(puts[1].groups[0].lists.map((l: any) => l.fetchVia)).toEqual(["wan", "tunnel1"]);
+  });
+
+  test("removing the only refused list takes the refusal away", async ({ page }) => {
+    const group = saved("0a000001", "gone");
+    group.lists.push({
+      ...group.lists[0],
+      id: "0b000002",
+      url: "https://example.com/b.txt",
+      fetchVia: "wan",
+    });
+    await setup(page, [group], {
+      error: 'group "Social" fetches a list through tunnel gone, which is not there',
+      field: "lists.fetchVia",
+      group: "0a000001",
+    });
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    let dialog = page.getByRole("dialog");
+    await dialog.locator("#gd-name").fill("Social 2");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator("#save-changes").click();
+    dialog = page.getByRole("dialog");
+    const rows = dialog.locator(".gd-list-row");
+    await expect(rows.nth(0).locator(".gd-list-refusal")).toHaveCount(1);
+    await rows.nth(0).getByRole("button", { name: "Remove list" }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(dialog.locator(".gd-list-refusal")).toHaveCount(0);
+  });
+
+  test("a saved tunnel route is not called gone while the tunnels are unknown", async ({
+    page,
+  }) => {
+    await setup(page, [saved("0a000001", "t9")]);
+    await page.route(/\/tunnels$/, (route) => route.fulfill({ status: 500, json: {} }));
+    await page.getByRole("button", { name: "Group Settings" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await expect(routeSelect(dialog)).toContainText("t9");
+    await expect(routeSelect(dialog)).not.toContainText("not on the router");
+    await routeSelect(dialog).click();
+    await expect(page.locator('[data-select-item][data-value="t9"]')).not.toContainText(
+      "not on the router",
+    );
   });
 
   test("a list whose group is down says so in Russian", async ({ page }) => {
     await page.addInitScript(() => {
       localStorage.setItem("locale", JSON.stringify({ value: "ru" }));
     });
-    const group = saved("0a000001", true);
+    const group = saved("0a000001", "group");
     group.lists[0].sync = {
       state: "error",
       error: "the group's interface is not up",
@@ -1187,7 +1319,7 @@ test.describe("Group dialog: a list through the group's interface", () => {
     await page.addInitScript(() => {
       localStorage.setItem("locale", JSON.stringify({ value: "ru" }));
     });
-    const group = saved("0a000001", true);
+    const group = saved("0a000001", "group");
     group.lists[0].sync = {
       state: "error",
       error: "the group's DNS did not resolve lists.example.org",

@@ -183,8 +183,8 @@ describe("the tunnel devices keep the desync flag", () => {
     });
     await loadTunnelDevices();
     assert.deepStrictEqual(tunnelDevices.list, [
-      { device: "tunvless0", desync: true },
-      { device: "tunvless1", desync: false },
+      { id: "a", device: "tunvless0", description: undefined, desync: true },
+      { id: "b", device: "tunvless1", description: undefined, desync: false },
     ]);
   });
 });

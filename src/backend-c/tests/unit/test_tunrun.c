@@ -194,6 +194,7 @@ static void teardown(void *ud)
     firc_rtnl_set_nametoindex_for_test(NULL);
     firc_tunrun_set_indextoname_for_test(NULL);
     firc_tunrun_set_realloc_for_test(NULL);
+    firc_tunrun_set_calloc_for_test(NULL);
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     g_watch_pid = 0;
     g_watch_pid2 = 0;
@@ -6789,6 +6790,501 @@ TEST a_draining_fetch_route_is_never_taken_for_an_uplink(void)
     PASS();
 }
 
+static void list_targets(fx_t *f, const char *a, const char *b)
+{
+    char t[2][22];
+    memset(t, 0, sizeof t);
+    size_t n = 0;
+    if (a != NULL) {
+        snprintf(t[n++], sizeof t[0], "%s", a);
+    }
+    if (b != NULL) {
+        snprintf(t[n++], sizeof t[0], "%s", b);
+    }
+    firc_tunrun_set_list_targets(f->run, (const char (*)[22])t, n);
+}
+
+static void list_up(fx_t *f)
+{
+    via_env(f);
+    memset(&g_heard, 0, sizeof g_heard);
+    subs_up(f);
+    firc_tunrun_set_via_listener(f->run, via_heard, &g_heard);
+}
+
+typedef struct {
+    uint32_t busy;
+    uint32_t asked;
+    int calls;
+} list_busy_t;
+
+static list_busy_t g_list_busy;
+
+static bool list_busy(void *ud, uint32_t mark)
+{
+    list_busy_t *b = ud;
+    b->calls++;
+    b->asked = mark;
+    return b->busy != 0 && b->busy == mark;
+}
+
+TEST a_list_target_gets_a_route_with_no_subscription(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    size_t before = via_rules(&f, RTM_NEWRULE);
+    size_t routes_before = fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_UNICAST);
+    list_targets(&f, "iface:eth3", NULL);
+    size_t after = via_rules(&f, RTM_NEWRULE);
+    size_t after6 = count(&f, RTM_NEWRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET6);
+    size_t holes = fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_BLACKHOLE);
+    size_t unreachable = fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_UNREACHABLE);
+    size_t defaults = fake_rtnl_count(f.kernel, RTM_NEWROUTE, RTN_UNICAST);
+    size_t eth3 = dfb_routes(&f, RTM_NEWROUTE, 7);
+    firc_tun_route_t r = heard_copy("iface:eth3");
+    size_t n = g_heard.n;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)0, routes_before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after, "%zu");
+    ASSERT_EQ_FMT((size_t)1, after6, "%zu");
+    ASSERT_EQ_FMT((size_t)1, holes, "%zu");
+    ASSERT_EQ_FMT((size_t)1, unreachable, "%zu");
+    ASSERT_EQ_FMT((size_t)1, defaults, "%zu");
+    ASSERT_EQ_FMT((size_t)1, eth3, "%zu");
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT_EQ_FMT(0x10000u, r.mark, "%#x");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_list_target_gets_a_route_when_tunnels_yaml_did_not_load(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    char cache[160];
+    snprintf(cache, sizeof cache, "%s/cache", f.dir);
+    (void)mkdir(cache, 0700);
+    char kept[200];
+    snprintf(kept, sizeof kept, "%s/0123456789abcdef", cache);
+    FILE *fp = fopen(kept, "w");
+    ASSERT(fp != NULL);
+    fputs("body", fp);
+    fclose(fp);
+    list_targets(&f, "iface:eth3", NULL);
+    size_t before = via_rules(&f, RTM_NEWRULE);
+    firc_err_t err = firc_tunrun_start(f.run, NULL);
+    size_t rules = via_rules(&f, RTM_NEWRULE);
+    firc_tun_route_t r = heard_copy("iface:eth3");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(err != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, rules, "%zu");
+    ASSERT_EQ_FMT(0x10000u, r.mark, "%#x");
+    ASSERT_EQ(0, access(kept, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_target_shared_by_a_list_and_a_subscription_is_one_route(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "iface:eth3"));
+    list_targets(&f, "iface:eth3", NULL);
+    size_t made = via_rules(&f, RTM_NEWRULE);
+    size_t heard_both = g_heard.n;
+    uint32_t mark = heard_copy("iface:eth3").mark;
+    apply_yaml(&f, "tunnels:\n" VIA_PLAIN("a", "2", "x"));
+    size_t kept = via_rules(&f, RTM_DELRULE);
+    size_t heard_list = g_heard.n;
+    uint32_t still = heard_copy("iface:eth3").mark;
+    list_targets(&f, NULL, NULL);
+    const size_t one = 1;
+    bool drained = run_until(&f, rules_deleted, &one, 3000);
+    size_t heard_none = g_heard.n;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)1, made, "%zu");
+    ASSERT_EQ_FMT((size_t)1, heard_both, "%zu");
+    ASSERT(mark != 0);
+    ASSERT_EQ_FMT((size_t)0, kept, "%zu");
+    ASSERT_EQ_FMT((size_t)1, heard_list, "%zu");
+    ASSERT_EQ_FMT(mark, still, "%#x");
+    ASSERT(drained);
+    ASSERT_EQ_FMT((size_t)0, heard_none, "%zu");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_list_target_on_a_disabled_tunnel_is_a_route_not_up(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels:\n" FB_VOFF("v", "1", "0000000a"));
+    list_targets(&f, "v", NULL);
+    firc_tun_route_t r = heard_copy("v");
+    size_t rules = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)1, rules, "%zu");
+    ASSERT(r.mark != 0);
+    ASSERT_FALSE(r.up);
+    ASSERT_STR_EQ("tunnel v is not up", r.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_list_target_naming_no_tunnel_is_a_route_not_up(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels:\n" FB_VOFF("v", "1", "0000000a"));
+    list_targets(&f, "tunnelX", "v");
+    firc_tun_route_t x = heard_copy("tunnelX");
+    firc_tun_route_t v = heard_copy("v");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(x.mark != 0);
+    ASSERT_FALSE(x.up);
+    ASSERT_STR_EQ("tunnel tunnelX is not on the router", x.why);
+    ASSERT_STR_EQ("tunnel v is not up", v.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_drain_held_by_a_list_job_is_not_released(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    memset(&g_list_busy, 0, sizeof g_list_busy);
+    firc_tunrun_set_via_busy(f.run, list_busy, &g_list_busy);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", NULL);
+    uint32_t mark = heard_copy("iface:eth3").mark;
+    g_list_busy.busy = mark;
+    list_targets(&f, NULL, NULL);
+    run_ms(&f, 100);
+    firc_tunrun_guard_for_test(f.run);
+    size_t busy = via_rules(&f, RTM_DELRULE);
+    uint32_t asked = g_list_busy.asked;
+    firc_tunrun_via_idle(f.run);
+    size_t busy_idle = via_rules(&f, RTM_DELRULE);
+    g_list_busy.busy = 0;
+    firc_tunrun_guard_for_test(f.run);
+    run_ms(&f, 100);
+    size_t no_idle = via_rules(&f, RTM_DELRULE);
+    firc_tunrun_via_idle(f.run);
+    size_t idle = via_rules(&f, RTM_DELRULE);
+    uint32_t gone = last_rule_gone(&f);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(mark != 0);
+    ASSERT_EQ_FMT(mark, asked, "%#x");
+    ASSERT_EQ_FMT((size_t)0, busy, "%zu");
+    ASSERT_EQ_FMT((size_t)0, busy_idle, "%zu");
+    ASSERT_EQ_FMT((size_t)0, no_idle, "%zu");
+    ASSERT_EQ_FMT((size_t)1, idle, "%zu");
+    ASSERT_EQ_FMT(mark, gone, "%#x");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_held_drain_is_not_released_past_the_cap_while_a_list_job_holds_it(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    memset(&g_list_busy, 0, sizeof g_list_busy);
+    firc_tunrun_set_via_busy(f.run, list_busy, &g_list_busy);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", NULL);
+    uint32_t m = 0, tb = 0;
+    ASSERT(last_rule_of(&f, &m, &tb));
+    list_targets(&f, NULL, NULL);
+    forgot_busy(&f, 0);
+    g_list_busy.busy = m;
+    tick_at(&f, 600001);
+    size_t capped_busy = via_rules(&f, RTM_DELRULE);
+    g_list_busy.busy = 0;
+    firc_tunrun_via_idle(f.run);
+    tick_at(&f, 5000);
+    size_t freed = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 594999);
+    size_t short_of_cap = via_rules(&f, RTM_DELRULE);
+    tick_at(&f, 1);
+    size_t capped = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT(m != 0);
+    ASSERT_EQ_FMT((size_t)0, capped_busy, "%zu");
+    ASSERT_EQ_FMT((size_t)0, freed, "%zu");
+    ASSERT_EQ_FMT((size_t)0, short_of_cap, "%zu");
+    ASSERT_EQ_FMT((size_t)1, capped, "%zu");
+    PASS();
+}
+
+TEST a_held_drain_freed_by_a_list_job_goes_once_its_flows_end(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    hold_up(&f);
+    memset(&g_list_busy, 0, sizeof g_list_busy);
+    firc_tunrun_set_via_busy(f.run, list_busy, &g_list_busy);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", NULL);
+    uint32_t m = 0, tb = 0;
+    ASSERT(last_rule_of(&f, &m, &tb));
+    list_targets(&f, NULL, NULL);
+    forgot_busy(&f, 0);
+    g_list_busy.busy = m;
+    tick_at(&f, 600001);
+    g_list_busy.busy = 0;
+    firc_tunrun_via_idle(f.run);
+    tick_at(&f, 5000);
+    size_t open = via_rules(&f, RTM_DELRULE);
+    g_flows.open = false;
+    tick_at(&f, 5000);
+    size_t closed = via_rules(&f, RTM_DELRULE);
+    forget_down(&f);
+    ASSERT_EQ_FMT((size_t)0, open, "%zu");
+    ASSERT_EQ_FMT((size_t)1, closed, "%zu");
+    PASS();
+}
+
+TEST a_list_target_set_whose_apply_failed_is_applied_when_set_again(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", NULL);
+    firc_tunrun_set_realloc_for_test(no_realloc);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    firc_tunrun_set_realloc_for_test(NULL);
+    size_t failed = via_rules(&f, RTM_NEWRULE);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    size_t again = via_rules(&f, RTM_NEWRULE);
+    size_t n = g_heard.n;
+    size_t written = fake_rtnl_messages(f.kernel, NULL, 0);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    size_t settled = fake_rtnl_messages(f.kernel, NULL, 0);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)1, failed, "%zu");
+    ASSERT_EQ_FMT((size_t)2, again, "%zu");
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ_FMT(written, settled, "%zu");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_list_target_set_whose_apply_failed_is_applied_by_the_guard(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", NULL);
+    firc_tunrun_set_realloc_for_test(no_realloc);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    firc_tunrun_set_realloc_for_test(NULL);
+    size_t failed = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_guard_for_test(f.run);
+    size_t guarded = via_rules(&f, RTM_NEWRULE);
+    size_t n = g_heard.n;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)1, failed, "%zu");
+    ASSERT_EQ_FMT((size_t)2, guarded, "%zu");
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    fx_down(&f);
+    PASS();
+}
+
+static void *no_alloc(size_t n, size_t size)
+{
+    (void)n;
+    (void)size;
+    return NULL;
+}
+
+typedef struct {
+    int calls;
+    int owed;
+} list_again_t;
+
+static list_again_t g_list_again;
+
+static void list_again(void *ud, bool owed)
+{
+    list_again_t *a = ud;
+    a->calls++;
+    if (owed) {
+        a->owed++;
+    }
+}
+
+TEST a_lasting_shortage_says_so_once_per_episode(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    char logp[256];
+    snprintf(logp, sizeof logp, "%s/log", f.dir);
+    int lfd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT(lfd >= 0);
+    list_targets(&f, "iface:eth3", NULL);
+    firc_log_set_fd(lfd);
+    firc_tunrun_set_realloc_for_test(no_realloc);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    for (int i = 0; i < 5; i++) {
+        firc_tunrun_guard_for_test(f.run);
+    }
+    firc_tunrun_set_realloc_for_test(NULL);
+    firc_tunrun_guard_for_test(f.run);
+    size_t healed = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_set_realloc_for_test(no_realloc);
+    list_targets(&f, "iface:eth3", NULL);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    firc_tunrun_guard_for_test(f.run);
+    firc_tunrun_set_realloc_for_test(NULL);
+    firc_log_set_fd(STDOUT_FILENO);
+    close(lfd);
+    static char log[8192];
+    slurp(logp, log, sizeof log);
+    unlink(logp);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_EQ_FMT((size_t)2, healed, "%zu");
+    ASSERT_EQ(2, said(log, "WRN tunnels: out of memory, the fetch routes are not updated\n"));
+    PASS();
+}
+
+TEST a_list_target_set_that_could_not_be_kept_is_asked_again(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    memset(&g_list_again, 0, sizeof g_list_again);
+    firc_tunrun_set_list_again(f.run, list_again, &g_list_again);
+    list_targets(&f, "iface:eth3", NULL);
+    firc_tunrun_guard_for_test(f.run);
+    int idle_owed = g_list_again.owed;
+    firc_tunrun_set_calloc_for_test(no_alloc);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    firc_tunrun_set_calloc_for_test(NULL);
+    firc_tunrun_guard_for_test(f.run);
+    int owed = g_list_again.owed;
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    size_t rules = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_guard_for_test(f.run);
+    int settled = g_list_again.owed;
+    firc_tunrun_set_list_again(f.run, NULL, NULL);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_EQ(0, idle_owed);
+    ASSERT_EQ(1, owed);
+    ASSERT_EQ_FMT((size_t)2, rules, "%zu");
+    ASSERT_EQ(1, settled);
+    PASS();
+}
+
+TEST a_list_target_copy_shortage_says_so_once_per_episode(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    char logp[256];
+    snprintf(logp, sizeof logp, "%s/log", f.dir);
+    int lfd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT(lfd >= 0);
+    firc_log_set_fd(lfd);
+    firc_tunrun_set_calloc_for_test(no_alloc);
+    list_targets(&f, "iface:eth3", NULL);
+    list_targets(&f, "iface:eth3", NULL);
+    list_targets(&f, "iface:eth3", NULL);
+    firc_tunrun_set_calloc_for_test(NULL);
+    list_targets(&f, "iface:eth3", NULL);
+    size_t healed = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_set_calloc_for_test(no_alloc);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    firc_tunrun_set_calloc_for_test(NULL);
+    firc_log_set_fd(STDOUT_FILENO);
+    close(lfd);
+    static char log[8192];
+    slurp(logp, log, sizeof log);
+    unlink(logp);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    ASSERT_EQ_FMT((size_t)1, healed, "%zu");
+    ASSERT_EQ(2, said(log, "WRN tunnels: out of memory, the fetch routes of the lists are not updated\n"));
+    PASS();
+}
+
+TEST list_targets_set_before_start_get_routes_at_start(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    list_targets(&f, "iface:eth3", "iface:ppp0");
+    size_t before = via_rules(&f, RTM_NEWRULE);
+    apply_yaml(&f, "tunnels: []\n");
+    size_t after = via_rules(&f, RTM_NEWRULE);
+    size_t n = g_heard.n;
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT_EQ_FMT((size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)2, after, "%zu");
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    fx_down(&f);
+    PASS();
+}
+
+TEST setting_the_same_list_targets_again_writes_nothing(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", "v");
+    size_t before = fake_rtnl_messages(f.kernel, NULL, 0);
+    int heard = g_heard.calls;
+    list_targets(&f, "iface:eth3", "v");
+    size_t after = fake_rtnl_messages(f.kernel, NULL, 0);
+    int heard_again = g_heard.calls;
+    list_targets(&f, "iface:eth3", NULL);
+    size_t changed = fake_rtnl_messages(f.kernel, NULL, 0);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(before > 0);
+    ASSERT_EQ_FMT(before, after, "%zu");
+    ASSERT_EQ(heard, heard_again);
+    ASSERT(changed > after);
+    fx_down(&f);
+    PASS();
+}
+
+TEST the_snapshot_carries_the_why_to_the_app(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    local_up(&f, true, true);
+    apply_yaml(&f, "tunnels: []\n");
+    list_targets(&f, "iface:eth3", "iface:eth5");
+    firc_tun_route_t up = heard_copy("iface:eth3");
+    firc_tun_route_t gone = heard_copy("iface:eth5");
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    ASSERT(up.up);
+    ASSERT_STR_EQ("", up.why);
+    ASSERT_FALSE(gone.up);
+    ASSERT_STR_EQ("interface eth5 is not on the router", gone.why);
+    fx_down(&f);
+    PASS();
+}
+
 SUITE(tunrun)
 {
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
@@ -6898,6 +7394,22 @@ SUITE(tunrun)
     RUN_TEST(a_target_coming_back_while_held_takes_its_held_route_again);
     RUN_TEST(a_target_refused_a_field_is_set_up_when_a_held_route_goes);
     RUN_TEST(stop_removes_a_held_via_route_at_once);
+    RUN_TEST(a_list_target_gets_a_route_with_no_subscription);
+    RUN_TEST(a_list_target_gets_a_route_when_tunnels_yaml_did_not_load);
+    RUN_TEST(a_target_shared_by_a_list_and_a_subscription_is_one_route);
+    RUN_TEST(a_list_target_on_a_disabled_tunnel_is_a_route_not_up);
+    RUN_TEST(a_list_target_naming_no_tunnel_is_a_route_not_up);
+    RUN_TEST(a_drain_held_by_a_list_job_is_not_released);
+    RUN_TEST(a_held_drain_is_not_released_past_the_cap_while_a_list_job_holds_it);
+    RUN_TEST(a_held_drain_freed_by_a_list_job_goes_once_its_flows_end);
+    RUN_TEST(a_list_target_set_whose_apply_failed_is_applied_when_set_again);
+    RUN_TEST(a_list_target_set_whose_apply_failed_is_applied_by_the_guard);
+    RUN_TEST(a_lasting_shortage_says_so_once_per_episode);
+    RUN_TEST(a_list_target_set_that_could_not_be_kept_is_asked_again);
+    RUN_TEST(a_list_target_copy_shortage_says_so_once_per_episode);
+    RUN_TEST(list_targets_set_before_start_get_routes_at_start);
+    RUN_TEST(setting_the_same_list_targets_again_writes_nothing);
+    RUN_TEST(the_snapshot_carries_the_why_to_the_app);
     RUN_TEST(at_stop_a_mark_both_drained_and_live_is_forgotten_once);
     RUN_TEST(a_busy_retired_route_waits_for_its_fetch_and_its_dns);
     RUN_TEST(a_fetch_done_alone_never_releases_a_route_whose_dns_is_open);

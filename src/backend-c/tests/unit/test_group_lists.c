@@ -452,21 +452,18 @@ TEST a_save_mid_sync_keeps_the_running_job(void) {
     PASS();
 }
 
-static size_t capture_apply(firc_app_t *app, firc_sub_event_t *ev, char *out, size_t cap,
-                            bool *out_changed) {
+static size_t capture_apply(firc_app_t *app, firc_sub_event_t *ev, char *out, size_t cap) {
     int fds[2];
     if (pipe(fds) != 0) { return (size_t)-1; }
     firc_log_set_output_floor(FIRC_LOG_INFO);
     firc_log_set_fd(fds[1]);
-    bool changed = false;
-    firc_app_apply_sync_result(app, ev, 1000, &changed);
+    firc_app_on_sync_event(app, ev, 1000);
     firc_log_set_fd(STDOUT_FILENO);
     close(fds[1]);
     ssize_t n = read(fds[0], out, cap - 1);
     close(fds[0]);
     if (n < 0) { n = 0; }
     out[(size_t)n] = '\0';
-    if (out_changed != NULL) { *out_changed = changed; }
     return (size_t)n;
 }
 
@@ -478,7 +475,6 @@ static int count_lines(const char *s) {
     return n;
 }
 
-/* Catches: unusable list lines unreported, reported per rule, with the wrong count or example, or reported again by the matcher. */
 TEST a_list_full_of_junk_says_it_once(void) {
     ASSERT(fixture_up_no_worker(&g_fx));
     firc_group_t *g = group_with_list(1, URL_A, 3600);
@@ -493,11 +489,8 @@ TEST a_list_full_of_junk_says_it_once(void) {
     firc_sub_rules_push(&ev->rules, "example.com", "namespace", true, test_random_id());
 
     char out[4096];
-    bool changed = false;
-    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out), &changed);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out));
     ASSERT(n != (size_t)-1);
-    ASSERTm("the apply actually ran (not dropped as gone)", changed);
     firc_group_t *cur = live(id_of(1));
     ASSERT(cur != NULL && cur->n_lists != 0);
     ASSERT_EQ_FMTm("every line installed, junk included -- only netfilter/the "
@@ -524,11 +517,8 @@ TEST a_clean_list_says_nothing(void) {
     firc_sub_rules_push(&ev->rules, "a.example.com", "domain", true, test_random_id());
 
     char out[4096];
-    bool changed = false;
-    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out), &changed);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out));
     ASSERT_EQ_FMTm("silence when there is nothing to say", (size_t)0, n, "%zu");
-    ASSERTm("the apply actually ran (not dropped as gone)", changed);
     firc_group_t *cur = live(id_of(1));
     ASSERT(cur != NULL && cur->n_lists != 0);
     ASSERT_EQ_FMTm("both clean lines installed", 2u, (unsigned)cur->lists[0]->rules.n, "%u");
@@ -538,7 +528,6 @@ TEST a_clean_list_says_nothing(void) {
     PASS();
 }
 
-/* Catches: a disabled unusable rule counted as a problem. */
 TEST a_disabled_junk_line_is_not_counted(void) {
     ASSERT(fixture_up_no_worker(&g_fx));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_fx.app, group_with_list(1, URL_A, 3600)));
@@ -547,11 +536,8 @@ TEST a_disabled_junk_line_is_not_counted(void) {
     firc_sub_rules_push(&ev->rules, "^[a-z", "regex", false, test_random_id());
 
     char out[4096];
-    bool changed = false;
-    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out), &changed);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out));
     ASSERT_EQ_FMTm("a rule the operator turned off is not junk", (size_t)0, n, "%zu");
-    ASSERTm("the apply actually ran (not dropped as gone)", changed);
     firc_group_t *cur = live(id_of(1));
     ASSERT(cur != NULL && cur->n_lists != 0);
     ASSERT_EQ_FMTm("the disabled line is still installed, just off", 1u,
@@ -563,7 +549,6 @@ TEST a_disabled_junk_line_is_not_counted(void) {
     PASS();
 }
 
-/* Catches: lines the parser dropped left unreported, or reported without the group's name. */
 TEST dropped_lines_are_said_with_the_group_s_name(void) {
     ASSERT(fixture_up_no_worker(&g_fx));
     firc_group_t *g = group_with_list(1, URL_A, 3600);
@@ -576,11 +561,9 @@ TEST dropped_lines_are_said_with_the_group_s_name(void) {
     ev->dropped = 2;
 
     char out[4096];
-    bool changed = false;
-    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out), &changed);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out));
     ASSERT(n != (size_t)-1);
-    ASSERTm("the apply actually ran", changed);
+    ASSERT_EQ_FMT(1u, (unsigned)live(id_of(1))->lists[0]->rules.n, "%u");
     ASSERT_EQ_FMT(1, count_lines(out), "%d");
     ASSERTm("the count", strstr(out, "2 entr(y/ies)") != NULL);
     ASSERTm("names the group", strstr(out, "\"adblock\"") != NULL);
@@ -591,7 +574,6 @@ TEST dropped_lines_are_said_with_the_group_s_name(void) {
     PASS();
 }
 
-/* Catches: a failed sync not logged, or logged without the group and the server's answer. */
 TEST a_failed_sync_is_said_with_the_group_s_name(void) {
     ASSERT(fixture_up_no_worker(&g_fx));
     firc_group_t *g = group_with_list(1, URL_A, 3600);
@@ -605,8 +587,7 @@ TEST a_failed_sync_is_said_with_the_group_s_name(void) {
     ev->http_status = 404;
 
     char out[4096];
-    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out), NULL);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_fx.app, ev, out, sizeof(out));
     ASSERT(n != (size_t)-1);
     ASSERT_EQ_FMT(1, count_lines(out), "%d");
     ASSERTm("names the group", strstr(out, "\"adblock\"") != NULL);
@@ -765,7 +746,6 @@ TEST a_sync_applies_the_overrides_to_what_it_fetched(void) {
     PASS();
 }
 
-/* Catches: a result from an older sync request applied after a newer one. */
 TEST a_result_with_a_stale_seq_is_dropped(void) {
     ASSERT(httpsync_up(&g_hsx));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_hsx.app, group_with_list(1, httpsync_url("/a"), 3600)));
@@ -781,11 +761,7 @@ TEST a_result_with_a_stale_seq_is_dropped(void) {
 
     firc_sub_event_t *ev = group_parsed_event(g_hsx.app, id_of(1), seq - 1);
     firc_sub_rules_push(&ev->rules, "x.example", "namespace", true, test_random_id());
-    bool applied_changed = true;
-    firc_err_t err = firc_app_apply_sync_result(g_hsx.app, ev, 2000, &applied_changed);
-    ASSERT_EQ(FIRC_OK, err);
-    ASSERT_FALSEm("a superseded result changes nothing", applied_changed);
-    firc_sub_event_free(ev);
+    firc_app_on_sync_event(g_hsx.app, ev, 2000);
 
     firc_group_t *after = live_in(g_hsx.app, id_of(1));
     ASSERT_EQ_FMTm("the list the newer job installed is still there", 2u,
@@ -994,10 +970,8 @@ TEST a_list_sync_resyncs_only_its_own_group(void) {
 
     firc_sub_event_t *ev = group_parsed_event(g_nfx.app, id_of(1), 0);
     firc_sub_rules_push(&ev->rules, "10.9.0.0/16", FIRC_RULE_SUBNET, true, test_random_id());
-    bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_nfx.app, ev, 1000, &changed));
-    ASSERTm("the KNOWN GAP this task closes: the result actually applied", changed);
-    firc_sub_event_free(ev);
+    firc_app_on_sync_event(g_nfx.app, ev, 1000);
+    ASSERT_EQ_FMT(1u, (unsigned)live_in(g_nfx.app, id_of(1))->lists[0]->rules.n, "%u");
 
     ASSERTm("the resync asked the committer for one more pass",
             nf_wait_passes(g_nfx.app, before + 1));
@@ -1020,7 +994,6 @@ TEST a_list_sync_resyncs_only_its_own_group(void) {
     PASS();
 }
 
-/* Catches: a list line the kernel refuses failing the pass or reaching the chain, or a resync without it keeping the group out. */
 TEST a_list_line_the_kernel_refuses_leaves_its_group_out_until_a_resync(void) {
     ASSERT(nf_fixture_up_no_committer(&g_nfx));
 
@@ -1040,10 +1013,8 @@ TEST a_list_line_the_kernel_refuses_leaves_its_group_out_until_a_resync(void) {
 
     firc_sub_event_t *ev1 = group_parsed_event(g_nfx.app, id_of(1), 0);
     firc_sub_rules_push(&ev1->rules, "10.1.0.0/16", FIRC_RULE_SUBNET, true, test_random_id());
-    bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_nfx.app, ev1, 1000, &changed));
-    ASSERT(changed);
-    firc_sub_event_free(ev1);
+    firc_app_on_sync_event(g_nfx.app, ev1, 1000);
+    ASSERT_EQ_FMT(1u, (unsigned)live_in(g_nfx.app, id_of(1))->lists[0]->rules.n, "%u");
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(g_nfx.app, NULL, false));
     char set1[96], whole[192];
     snprintf(set1, sizeof(set1), "%sS4", chain1);
@@ -1056,10 +1027,8 @@ TEST a_list_line_the_kernel_refuses_leaves_its_group_out_until_a_resync(void) {
     firc_sub_event_t *ev2 = group_parsed_event(g_nfx.app, id_of(1), 0);
     firc_sub_rules_push(&ev2->rules, "10.1.0.0/16", FIRC_RULE_SUBNET, true, test_random_id());
     firc_sub_rules_push(&ev2->rules, "0.0.0.0/0", FIRC_RULE_SUBNET, true, test_random_id());
-    changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_nfx.app, ev2, 2000, &changed));
-    ASSERT(changed);
-    firc_sub_event_free(ev2);
+    firc_app_on_sync_event(g_nfx.app, ev2, 2000);
+    ASSERT_EQ_FMT(2u, (unsigned)live_in(g_nfx.app, id_of(1))->lists[0]->rules.n, "%u");
     ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(g_nfx.app, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(g_nfx.app, NULL, false));
 
@@ -1071,10 +1040,8 @@ TEST a_list_line_the_kernel_refuses_leaves_its_group_out_until_a_resync(void) {
 
     firc_sub_event_t *ev3 = group_parsed_event(g_nfx.app, id_of(1), 0);
     firc_sub_rules_push(&ev3->rules, "10.1.0.0/16", FIRC_RULE_SUBNET, true, test_random_id());
-    changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_nfx.app, ev3, 3000, &changed));
-    ASSERT(changed);
-    firc_sub_event_free(ev3);
+    firc_app_on_sync_event(g_nfx.app, ev3, 3000);
+    ASSERT_EQ_FMT(1u, (unsigned)live_in(g_nfx.app, id_of(1))->lists[0]->rules.n, "%u");
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(g_nfx.app, NULL, false));
     ASSERT(nf_any_arg_equals(g_nfx.fake, "mangle", chain1, set1));
 
@@ -1082,7 +1049,6 @@ TEST a_list_line_the_kernel_refuses_leaves_its_group_out_until_a_resync(void) {
     PASS();
 }
 
-/* Catches: an unusable list subnet line warned on every resync instead of once per change. */
 TEST a_routed_group_warns_once_not_on_every_resync(void) {
     ASSERT(nf_fixture_up_no_committer(&g_nfx));
 
@@ -1102,11 +1068,9 @@ TEST a_routed_group_warns_once_not_on_every_resync(void) {
     firc_sub_rules_push(&ev->rules, "one.example", "namespace", true, test_random_id());
 
     char out[4096];
-    bool changed = false;
-    size_t n = capture_apply(g_nfx.app, ev, out, sizeof(out), &changed);
-    firc_sub_event_free(ev);
+    size_t n = capture_apply(g_nfx.app, ev, out, sizeof(out));
     ASSERT(n != (size_t)-1);
-    ASSERT(changed);
+    ASSERT_EQ_FMT(2u, (unsigned)live_in(g_nfx.app, id_of(1))->lists[0]->rules.n, "%u");
     ASSERT_EQ_FMTm("one WARN for the changed list", 1, count_lines(out), "%d");
     ASSERTm("names the one junk line", strstr(out, "1 line(s)") != NULL);
 
@@ -1130,17 +1094,14 @@ TEST a_routed_group_warns_once_not_on_every_resync(void) {
     PASS();
 }
 
-/* Catches: the body hash stored after the republish, leaving one more provisional snapshot. */
 TEST a_first_changed_sync_clears_provisional_at_once(void) {
     ASSERT(fixture_up_no_worker(&g_fx));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_fx.app, group_with_list(1, URL_A, 3600)));
 
     firc_sub_event_t *ev = group_parsed_event(g_fx.app, id_of(1), 0);
     firc_sub_rules_push(&ev->rules, "one.example", "namespace", true, test_random_id());
-    bool changed = false;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_fx.app, ev, 1000, &changed));
-    ASSERT(changed);
-    firc_sub_event_free(ev);
+    firc_app_on_sync_event(g_fx.app, ev, 1000);
+    ASSERT_EQ_FMT(1u, (unsigned)live(id_of(1))->lists[0]->rules.n, "%u");
 
     firc_ruleset_snapshot_t *snap = firc_dns_pipeline_snapshot(g_fx.pipeline);
     ASSERT(snap != NULL);
@@ -1209,9 +1170,8 @@ TEST a_first_failure_ends_the_provisional_snapshot(void) {
     ev->err = FIRC_ERR_UPSTREAM;
     ev->http_status = 500;
     firc_sub_rules_init(&ev->rules);
-    bool changed = false;
-    ASSERT_EQ(FIRC_ERR_UPSTREAM, firc_app_apply_sync_result(g_fx.app, ev, 1000, &changed));
-    firc_sub_event_free(ev);
+    firc_app_on_sync_event(g_fx.app, ev, 1000);
+    ASSERT_EQ(FIRC_SUB_SYNC_ERROR, live(id_of(1))->lists[1]->sync_state);
 
     snap = firc_dns_pipeline_snapshot(g_fx.pipeline);
     ASSERT(snap != NULL);
@@ -1348,7 +1308,6 @@ TEST removing_one_list_keeps_the_other(void) {
     PASS();
 }
 
-/* Catches: an edited url mid-sync leaving the stream open, or the old url's late result installed. */
 TEST a_url_edited_mid_sync_drops_the_old_result(void) {
     ASSERT(fixture_up(&g_fx));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_fx.app, two_lists(1, URL_A, URL_B)));
@@ -1372,10 +1331,7 @@ TEST a_url_edited_mid_sync_drops_the_old_result(void) {
 
     firc_sub_event_t *ev = list_parsed_event(id_of(1), list_id_of(1, 1), seq);
     ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&ev->rules, "x.example", "namespace", true, test_random_id()));
-    bool changed = true;
-    ASSERT_EQ(FIRC_OK, firc_app_apply_sync_result(g_fx.app, ev, 2000, &changed));
-    firc_sub_event_free(ev);
-    ASSERT_FALSE(changed);
+    firc_app_on_sync_event(g_fx.app, ev, 2000);
     g = live(id_of(1));
     ASSERT_EQ_FMT((size_t)0, g->lists[1]->rules.n, "%zu");
     ASSERT_EQ(FIRC_SUB_SYNC_QUEUED, g->lists[1]->sync_state);

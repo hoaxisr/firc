@@ -378,6 +378,75 @@ export function fetchViaOptions(
   return keepSaved(options, saved, t);
 }
 
+export function listFetchViaOptions(
+  routing: boolean,
+  saved: string | undefined,
+  tunnels: readonly { id: string; device: string; description?: string }[],
+  ifaces: IfaceItem[],
+  t: T,
+  tunnelsKnown = true,
+): UplinkOption[] {
+  const options: UplinkOption[] = [{ value: "wan", label: "WAN" }];
+  if (routing) options.push({ value: "group", label: t("Its group") });
+  for (const tunnel of tunnels) {
+    options.push({
+      value: tunnel.id,
+      label: tunnel.device || tunnel.id,
+      description: tunnel.description || undefined,
+    });
+  }
+  options.push(
+    ...ifaceTargets(
+      ifaces,
+      (i) =>
+        !isTunnelDevice(i.id, tunnels) &&
+        (tunnelsKnown || i.role !== "tunnel" || `iface:${i.id}` === saved),
+    ),
+  );
+  if (!tunnelsKnown && saved && !saved.startsWith("iface:") && saved !== "group") {
+    if (!options.some((o) => o.value === saved)) options.push({ value: saved, label: saved });
+  }
+  return keepSaved(options, saved, t);
+}
+
+const FETCH_VIA_REFUSALS: [RegExp, (t: T) => string][] = [
+  [
+    /^fetchVia must be wan, group, a tunnel id or iface:<name>$/,
+    (t) => t("fetchVia must be wan, group, a tunnel id or iface:<name>"),
+  ],
+  [
+    /^fetchVia group is not for a list of a group whose interface is block, dns or hosts$/,
+    (t) => t("fetchVia group is not for a list of a group whose interface is block, dns or hosts"),
+  ],
+  [/^use the tunnel id, not its device$/, (t) => t("use the tunnel id, not its device")],
+  [
+    /^group "(.*)" fetches a list through tunnel (\S+), which is not there$/s,
+    (t) => t("group «{g}» fetches a list through tunnel {x}, which is not there"),
+  ],
+  [
+    /^group (.*) fetches a list through interface (\S+), which becomes tunnel (\S+)'s device: use the tunnel id$/s,
+    (t) =>
+      t(
+        "group «{g}» fetches a list through interface {d}, which becomes tunnel {x}'s device: use the tunnel id",
+      ),
+  ],
+  [
+    /^group (.*) fetches a list through tunnel (\S+)$/s,
+    (t) => t("group «{g}» fetches a list through tunnel {x}"),
+  ],
+];
+
+export function fetchViaRefusal(error: string, t: T): string {
+  for (const [pattern, text] of FETCH_VIA_REFUSALS) {
+    const m = pattern.exec(error);
+    if (!m) continue;
+    const [g, a, b] = [m[1] ?? "", m[2] ?? "", m[3] ?? ""];
+    const slots: Record<string, string> = b ? { g, d: a, x: b } : { g, x: a };
+    return text(t).replace(/\{([gdx])\}/g, (_, slot: string) => slots[slot] ?? "");
+  }
+  return error;
+}
+
 const RUN_FIELDS = [
   "device",
   "enable",
@@ -583,6 +652,7 @@ const ANSWERED = "the server answered: ";
 
 const ROUTE_REASONS: [RegExp, (t: T) => string, boolean][] = [
   [/^tunnel (\S+) is not up$/, (t) => t("tunnel {name} is not up"), false],
+  [/^tunnel (\S+) is not on the router$/, (t) => t("tunnel {name} is not on the router"), false],
   [
     /^interface (\S+) is not on the router$/,
     (t) => t("interface {name} is not on the router"),

@@ -223,19 +223,28 @@ static void fetch_routes(bool present, void *ud)
 
 static void via_routes(void *ud, const firc_tun_route_t *v, size_t n)
 {
-    firc_app_via_route_t *out = n > 0 ? calloc(n, sizeof *out) : NULL;
-    if (n > 0 && out == NULL) {
-        FIRC_WARN("tunnels: the fetch routes' DNS is not updated: out of memory");
-        return;
-    }
-    for (size_t i = 0; i < n; i++) {
-        snprintf(out[i].target, sizeof out[i].target, "%s", v[i].target);
-        out[i].mark = v[i].mark;
-        out[i].up = v[i].up;
-        out[i].v6 = v[i].v6;
-    }
-    firc_app_set_via_routes(ud, out, n);
-    free(out);
+    firc_app_set_tun_routes(ud, v, n);
+}
+
+static void list_targets(void *ud, const char (*targets)[22], size_t n)
+{
+    firc_tunrun_set_list_targets(ud, targets, n);
+}
+
+static void list_again(void *ud, bool owed)
+{
+    firc_app_retry_owed(ud, owed);
+}
+
+static bool via_busy(void *ud, uint32_t mark)
+{
+    const struct daemon *d = ud;
+    return firc_app_via_busy(d->app, mark) || firc_groups_preview_holds(d->groups_ctx, mark);
+}
+
+static void via_idle(void *ud)
+{
+    firc_tunrun_via_idle(ud);
 }
 
 static bool via_resolve(void *ud, const char *target, uint32_t mark, firc_cancel_t *cancel, const char *host,
@@ -432,7 +441,14 @@ static void daemon_teardown(struct daemon *d)
     d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
+    firc_app_cut_target_fetches(d->app);
+    firc_groups_cut_target_previews(d->groups_ctx);
+    if (d->groups_ctx != NULL) { d->groups_ctx->via_idle = NULL; }
+    firc_app_set_via_idle_listener(d->app, NULL, NULL);
+    firc_app_set_list_targets_listener(d->app, NULL, NULL);
     if (d->tunrun != NULL) {
+        firc_tunrun_set_via_busy(d->tunrun, NULL, NULL);
+        firc_tunrun_set_list_again(d->tunrun, NULL, NULL);
         firc_tunrun_set_ktcp(d->tunrun, NULL);
         firc_tunrun_set_fetch_routes(d->tunrun, NULL, NULL);
         firc_tunrun_set_via_listener(d->tunrun, NULL, NULL);
@@ -473,12 +489,10 @@ static void daemon_teardown(struct daemon *d)
         (void)firc_loop_del_timer(d->loop, d->dns_retry_timer);
         d->dns_retry_timer = 0;
     }
-    /* Ordering only: delete before anything its callback reads is freed. */
     if (d->refresh_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->refresh_timer);
         d->refresh_timer = 0;
     }
-    /* Committer first: it drives the iptables engines from its own thread; stopping it aborts a write in flight. */
     firc_app_stop_netfilter_committer(d->app);
     if (d->update_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->update_timer);
@@ -487,10 +501,8 @@ static void daemon_teardown(struct daemon *d)
     firc_update_api_close(d->update_ctx);
     firc_update_free(d->update);
     d->update = NULL;
-    /* List worker next: it posts results onto a loop that is about to go. */
     firc_app_stop_list_worker(d->app);
 
-    /* After the worker has joined, before the servers go (httpd_destroy would drop the streams silently). */
     firc_groups_api_close_streams(d->groups_ctx);
     if (d->system_ctx != NULL) { firc_system_close(d->system_ctx); }
 
@@ -504,8 +516,6 @@ static void daemon_teardown(struct daemon *d)
     firc_setnl_free(d->sets);
     d->sets = NULL;
 
-    /* Pool-reject routes stay on a clean stop: clients keep fake answers up to the TTL clamp; a restart adopts them. */
-    /* Saved as exact only if the loop ran: a failed startup has nothing truer than the file. */
     if (d->started) { save_pool(d, true); }
     firc_fakeip_free(d->pool);
     d->pool = NULL;
@@ -543,7 +553,6 @@ static void daemon_teardown(struct daemon *d)
     d->rtnl = NULL;
     firc_loop_destroy(d->loop);
     d->loop = NULL;
-    /* last: the pool file is written and the chains are gone */
     firc_instance_unlock(d->lock_fd);
     d->lock_fd = -1;
 }
@@ -1892,6 +1901,10 @@ int main(int argc, char **argv)
         firc_tunrun_set_via_forget(d.tunrun, &forget);
         firc_tunrun_set_local_saved(d.tunrun, via_local, d.app);
         firc_tunrun_set_via_listener(d.tunrun, via_routes, d.app);
+        firc_tunrun_set_via_busy(d.tunrun, via_busy, &d);
+        firc_app_set_via_idle_listener(d.app, via_idle, d.tunrun);
+        firc_app_set_list_targets_listener(d.app, list_targets, d.tunrun);
+        firc_tunrun_set_list_again(d.tunrun, list_again, d.app);
         d.via_ct = firc_ct_open();
         if (d.via_ct != NULL) {
             firc_tunrun_set_via_flows(d.tunrun, via_flows, &d);
@@ -1965,8 +1978,11 @@ int main(int argc, char **argv)
 
     firc_groups_ctx_t groups_ctx = {
         .app = d.app,
+        .run = d.tunrun,
         .config_path = config_path,
         .config_version = FIRC_VERSION,
+        .via_idle = d.tunrun != NULL ? via_idle : NULL,
+        .via_idle_ud = d.tunrun,
     };
     firc_system_ctx_t system_ctx = {
         .app = d.app,
