@@ -226,16 +226,6 @@ static void via_routes(void *ud, const firc_tun_route_t *v, size_t n)
     firc_app_set_tun_routes(ud, v, n);
 }
 
-static void list_targets(void *ud, const char (*targets)[22], size_t n)
-{
-    firc_tunrun_set_list_targets(ud, targets, n);
-}
-
-static void list_again(void *ud, bool owed)
-{
-    firc_app_retry_owed(ud, owed);
-}
-
 static bool via_busy(void *ud, uint32_t mark)
 {
     const struct daemon *d = ud;
@@ -1903,8 +1893,7 @@ int main(int argc, char **argv)
         firc_tunrun_set_via_listener(d.tunrun, via_routes, d.app);
         firc_tunrun_set_via_busy(d.tunrun, via_busy, &d);
         firc_app_set_via_idle_listener(d.app, via_idle, d.tunrun);
-        firc_app_set_list_targets_listener(d.app, list_targets, d.tunrun);
-        firc_tunrun_set_list_again(d.tunrun, list_again, d.app);
+        firc_app_follow_tunrun(d.app, d.tunrun);
         d.via_ct = firc_ct_open();
         if (d.via_ct != NULL) {
             firc_tunrun_set_via_flows(d.tunrun, via_flows, &d);

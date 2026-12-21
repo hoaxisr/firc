@@ -18,6 +18,8 @@
 #include <unistd.h>
 
 #include "fake_rtnl.h"
+#include "test_group_lists_util.h"
+#include "firc/app.h"
 #include "firc/events.h"
 #include "firc/httpd.h"
 #include "firc/sub_fetch.h"
@@ -7192,6 +7194,42 @@ TEST a_list_target_set_that_could_not_be_kept_is_asked_again(void)
     PASS();
 }
 
+TEST an_app_following_the_runner_gets_its_list_targets_asked_again(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    list_up(&f);
+    apply_yaml(&f, "tunnels: []\n");
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    firc_app_deps_t deps = {.cfg = &cfg};
+    firc_app_t *app = firc_app_create(&deps);
+    ASSERT(app != NULL);
+    firc_group_t *g = firc_group_new();
+    g->id = (firc_id_t){{9, 9, 9, 9}};
+    ASSERT_EQ(FIRC_OK, firc_strset(&g->name, "g"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&g->iface, "eth0"));
+    firc_group_list_t *l = test_group_add_list_at(g, "https://x.example/l");
+    ASSERT(l != NULL);
+    snprintf(l->fetch_via, sizeof l->fetch_via, "%s", "iface:eth3");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(app, g));
+    firc_tunrun_set_calloc_for_test(no_alloc);
+    firc_app_follow_tunrun(app, f.run);
+    firc_tunrun_set_calloc_for_test(NULL);
+    size_t short_of_memory = via_rules(&f, RTM_NEWRULE);
+    firc_tunrun_guard_for_test(f.run);
+    size_t asked_again = via_rules(&f, RTM_NEWRULE);
+    firc_app_set_list_targets_listener(app, NULL, NULL);
+    firc_tunrun_set_list_again(f.run, NULL, NULL);
+    firc_tunrun_set_via_listener(f.run, NULL, NULL);
+    fx_down(&f);
+    firc_app_destroy(app);
+    firc_config_clear(&cfg);
+    ASSERT_EQ_FMT((size_t)0, short_of_memory, "%zu");
+    ASSERT_EQ_FMT((size_t)1, asked_again, "%zu");
+    PASS();
+}
+
 TEST a_list_target_copy_shortage_says_so_once_per_episode(void)
 {
     static fx_t f;
@@ -7407,6 +7445,7 @@ SUITE(tunrun)
     RUN_TEST(a_lasting_shortage_says_so_once_per_episode);
     RUN_TEST(a_list_target_set_that_could_not_be_kept_is_asked_again);
     RUN_TEST(a_list_target_copy_shortage_says_so_once_per_episode);
+    RUN_TEST(an_app_following_the_runner_gets_its_list_targets_asked_again);
     RUN_TEST(list_targets_set_before_start_get_routes_at_start);
     RUN_TEST(setting_the_same_list_targets_again_writes_nothing);
     RUN_TEST(the_snapshot_carries_the_why_to_the_app);

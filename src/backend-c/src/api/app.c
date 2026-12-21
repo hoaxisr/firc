@@ -1539,12 +1539,6 @@ static void tell_list_targets(firc_app_t *app) {
     free(t);
 }
 
-void firc_app_retry_owed(firc_app_t *app, bool targets) {
-    if (app == NULL) { return; }
-    if (targets || app->list_targets_owed) { tell_list_targets(app); }
-    if (app->resolve_owed) { firc_app_republish_resolve_routes(app); }
-}
-
 void firc_app_set_list_targets_listener(firc_app_t *app, firc_app_list_targets_fn fn, void *ud) {
     if (app == NULL) { return; }
     app->list_targets = fn;
@@ -1648,21 +1642,21 @@ static void drop_fetch_routes(firc_app_t *app) {
     firc_resolve_router_drop_fetch(app->router);
 }
 
-void firc_app_republish_resolve_routes(firc_app_t *app) {
-    if (app == NULL) { return; }
-    via_cut(app);
-    if (app->svc_listener != NULL) { app->svc_listener(app->svc_listener_ud); }
-    cf_reconcile(app);
+static void rebuild_resolve_routes(firc_app_t *app) {
     if (app->router == NULL) { return; }
     via_repick(app);
     size_t n = app->n_rulesets;
     size_t total = n;
     for (size_t i = 0; i < app->n_via; i++) { total += app->via[i].mark != 0 ? 1u : 0u; }
+    const firc_resolve_table_t *prev = firc_resolve_router_table(app->router);
+    size_t n_prev = prev != NULL ? prev->n : 0;
     firc_resolve_input_t *in = calloc(total + 1, sizeof(*in));
     firc_resolver_addr_t (*fw)[FIRC_RESOLVE_MAX_SERVERS] = calloc(total + 1, sizeof(*fw));
-    if (in == NULL || fw == NULL) {
+    firc_id_t *stale = calloc(2 * n_prev + 1, sizeof(*stale));
+    if (in == NULL || fw == NULL || stale == NULL) {
         free(in);
         free(fw);
+        free(stale);
         if (!app->resolve_owed) { FIRC_WARN("failed to rebuild the group resolver routes: out of memory"); }
         drop_fetch_routes(app);
         return;
@@ -1722,15 +1716,13 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
         firc_dot_intern_end(app->dot);
     }
     if (err != FIRC_OK) {
+        free(stale);
         if (!app->resolve_owed) { FIRC_WARN("failed to rebuild the group resolver routes: %s", firc_err_str(err)); }
         drop_fetch_routes(app);
         return;
     }
-    const firc_resolve_table_t *prev = firc_resolve_router_table(app->router);
-    size_t n_prev = prev != NULL ? prev->n : 0;
-    firc_id_t *stale = n_prev ? calloc(2 * n_prev, sizeof(*stale)) : NULL;
-    size_t n_stale = stale != NULL ? firc_resolve_table_stale(prev, &t, stale, n_prev) : 0;
-    size_t n_gone = stale != NULL ? firc_resolve_table_gone(prev, &t, stale + n_prev, n_prev) : 0;
+    size_t n_stale = n_prev > 0 ? firc_resolve_table_stale(prev, &t, stale, n_prev) : 0;
+    size_t n_gone = n_prev > 0 ? firc_resolve_table_gone(prev, &t, stale + n_prev, n_prev) : 0;
     forget_stale_marks(app, prev, stale, n_stale);
     firc_resolve_router_publish(app->router, &t);
     for (size_t i = 0; app->proxy != NULL && i < n_stale; i++) {
@@ -1742,6 +1734,34 @@ void firc_app_republish_resolve_routes(firc_app_t *app) {
     free(stale);
     app->resolve_owed = false;
     via_say(app);
+}
+
+void firc_app_republish_resolve_routes(firc_app_t *app) {
+    if (app == NULL) { return; }
+    via_cut(app);
+    if (app->svc_listener != NULL) { app->svc_listener(app->svc_listener_ud); }
+    cf_reconcile(app);
+    rebuild_resolve_routes(app);
+}
+
+void firc_app_retry_owed(firc_app_t *app, bool targets) {
+    if (app == NULL) { return; }
+    if (targets || app->list_targets_owed) { tell_list_targets(app); }
+    if (app->resolve_owed) { rebuild_resolve_routes(app); }
+}
+
+static void tell_tunrun_targets(void *ud, const char (*targets)[22], size_t n) {
+    firc_tunrun_set_list_targets(ud, targets, n);
+}
+
+static void retry_owed_hook(void *ud, bool owed) {
+    firc_app_retry_owed(ud, owed);
+}
+
+void firc_app_follow_tunrun(firc_app_t *app, firc_tunrun_t *t) {
+    if (app == NULL || t == NULL) { return; }
+    firc_app_set_list_targets_listener(app, tell_tunrun_targets, t);
+    firc_tunrun_set_list_again(t, retry_owed_hook, app);
 }
 
 const firc_fakeip_t *firc_app_pool(const firc_app_t *app) {

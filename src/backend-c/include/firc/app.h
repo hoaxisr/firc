@@ -23,6 +23,7 @@
 #include "firc/models.h"
 #include "firc/sub_worker.h"
 #include "firc/tunsubs.h"
+#include "firc/tunrun.h"
 #include "firc/tunnels.h"
 #include "firc/port_remap.h"
 #include "firc/ptr.h"
@@ -171,6 +172,7 @@ void firc_app_set_via_idle_listener(firc_app_t *app, void (*fn)(void *ud), void 
 typedef void (*firc_app_list_targets_fn)(void *ud, const char (*targets)[22], size_t n);
 void firc_app_set_list_targets_listener(firc_app_t *app, firc_app_list_targets_fn fn, void *ud);
 void firc_app_retry_owed(firc_app_t *app, bool targets);
+void firc_app_follow_tunrun(firc_app_t *app, firc_tunrun_t *t);
 void firc_app_cut_target_fetches(firc_app_t *app);
 bool firc_app_resolve_via_route(firc_app_t *app, const char *target, uint32_t mark, firc_cancel_t *cancel,
                                 const char *host, char *addrs, size_t cap);
