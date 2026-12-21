@@ -135,6 +135,7 @@ struct qc {
 
     ngtcp2_conn *conn;
     int cc;
+    unsigned bbr_profile;
     ngtcp2_crypto_conn_ref ref;
     void *ssl;
     void *ctx;
@@ -144,9 +145,10 @@ struct qc {
     size_t send_buf;
     size_t overhead;
     char alpn[256];
-    uint64_t max_data, max_stream_data, max_streams;
+    uint64_t max_data, max_stream_data, max_streams, max_data_win, max_stream_win;
     unsigned idle_ms;
     unsigned keepalive_ms;
+    int no_gso;
     unsigned idle_local_ms;
 
     struct qc_stab tab;
@@ -194,6 +196,9 @@ struct qc {
     unsigned hop_min_s, hop_max_s;
     size_t hop_n;
     struct port_range hop_ports[PORT_RANGES_MAX];
+    unsigned hop_ip_n;
+    struct hopip hop_ips[HOPIP_MAX];
+    uint8_t hop_cur_ip[16];
     uint32_t (*rand32)(void);
     uint64_t hop_due, hops, hop_fails, pre_end;
     uint16_t port;
@@ -1319,10 +1324,10 @@ static void sock_tune(struct qc *q, int fd, int family) {
     if (q->gro_on) (void)setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one);
 }
 
-static void sock_batch(struct qc *q, int no_batch) {
+static void sock_batch(struct qc *q, int no_batch, int no_gso) {
     int seg = 0;
     socklen_t sl = sizeof seg;
-    q->gso_ok = !no_batch && getsockopt(q->fd, SOL_UDP, UDP_SEGMENT, &seg, &sl) == 0;
+    q->gso_ok = !no_batch && !no_gso && getsockopt(q->fd, SOL_UDP, UDP_SEGMENT, &seg, &sl) == 0;
     int one = 1;
     q->gro_on = !no_batch && setsockopt(q->fd, SOL_UDP, UDP_GRO, &one, sizeof one) == 0;
 }
@@ -1432,7 +1437,7 @@ int qc_listen(const struct qc_srv_cfg *cfg, const struct qc_ops *ops, void *user
     q->fd = socket(q->local.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (q->fd < 0) goto fail;
     sock_tune(q, q->fd, q->local.ss_family);
-    sock_batch(q, cfg->no_batch);
+    sock_batch(q, cfg->no_batch, 0);
     q->follow = cfg->follow_peer;
     if (bind(q->fd, (struct sockaddr *)&q->local, q->local_len) != 0) goto fail;
     q->local_len = sizeof q->local;
@@ -1597,11 +1602,20 @@ static uint64_t hop_interval(struct qc *q) {
     return (uint64_t)(lo + q->rand32() % (hi - lo + 1)) * NGTCP2_SECONDS;
 }
 
-static int sock_connect(struct qc *q, int fd, uint16_t port) {
-    struct sockaddr_storage a = q->remote;
-    if (a.ss_family == AF_INET6) ((struct sockaddr_in6 *)&a)->sin6_port = htons(port);
-    else ((struct sockaddr_in *)&a)->sin_port = htons(port);
-    return connect(fd, (struct sockaddr *)&a, q->remote_len);
+static void ss_set_port(struct sockaddr_storage *a, uint16_t port) {
+    if (a->ss_family == AF_INET6) ((struct sockaddr_in6 *)a)->sin6_port = htons(port);
+    else ((struct sockaddr_in *)a)->sin_port = htons(port);
+}
+
+static void ss_get_ip(const struct sockaddr_storage *a, uint8_t ip[16]) {
+    memset(ip, 0, 16);
+    if (a->ss_family == AF_INET6) memcpy(ip, &((const struct sockaddr_in6 *)a)->sin6_addr, 16);
+    else memcpy(ip, &((const struct sockaddr_in *)a)->sin_addr, 4);
+}
+
+static void ss_set_ip(struct sockaddr_storage *a, const uint8_t ip[16]) {
+    if (a->ss_family == AF_INET6) memcpy(&((struct sockaddr_in6 *)a)->sin6_addr, ip, 16);
+    else memcpy(&((struct sockaddr_in *)a)->sin_addr, ip, 4);
 }
 
 static int sock_reuse(int fd) {
@@ -1609,19 +1623,25 @@ static int sock_reuse(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 }
 
-static int sock_new(struct qc *q, uint16_t port, int same_local) {
-    int fd = socket(q->remote.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+static int sock_new_at(struct qc *q, const struct sockaddr_storage *target, int same_local) {
+    int fd = socket(target->ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    sock_tune(q, fd, q->remote.ss_family);
+    sock_tune(q, fd, target->ss_family);
     if ((q->prepare && q->prepare(fd) != 0) ||
         (same_local && (sock_reuse(fd) != 0 || bind(fd, (struct sockaddr *)&q->local, q->local_len) != 0)) ||
-        sock_connect(q, fd, port) != 0) {
+        connect(fd, (const struct sockaddr *)target, q->remote_len) != 0) {
         int e = errno;
         close(fd);
         errno = e;
         return -1;
     }
     return fd;
+}
+
+static int sock_new(struct qc *q, uint16_t port, int same_local) {
+    struct sockaddr_storage a = q->remote;
+    ss_set_port(&a, port);
+    return sock_new_at(q, &a, same_local);
 }
 
 static void pre_close(struct qc *q) {
@@ -1658,13 +1678,24 @@ static void hop_done(struct qc *q) {
 
 static void hop(struct qc *q, uint64_t now) {
     q->hop_due = now + hop_interval(q);
-    uint16_t to = (q->hop_mode & QC_HOP_REMOTE) && q->hop_n ? port_pick(q->hop_ports, q->hop_n, q->rand32()) : q->port;
+    unsigned remote = q->hop_mode & QC_HOP_REMOTE;
+    uint16_t to = remote && q->hop_n ? port_pick(q->hop_ports, q->hop_n, q->rand32()) : q->port;
+    uint8_t next_ip[16];
+    memcpy(next_ip, q->hop_cur_ip, sizeof next_ip);
+    if (remote && q->hop_ip_n) {
+        const struct hopip *ip = &q->hop_ips[q->rand32() % q->hop_ip_n];
+        hopip_pick(ip, q->rand32, next_ip);
+    }
     int keep = q->hop_mode == QC_HOP_REMOTE;
-    if (keep && to == q->port) {
+    size_t ip_len = q->remote.ss_family == AF_INET6 ? 16 : 4;
+    struct sockaddr_storage target = q->remote;
+    ss_set_port(&target, to);
+    if (remote && q->hop_ip_n) ss_set_ip(&target, next_ip);
+    if (keep && to == q->port && !memcmp(next_ip, q->hop_cur_ip, ip_len)) {
         hop_done(q);
         return;
     }
-    int fd = sock_new(q, to, keep);
+    int fd = sock_new_at(q, &target, keep);
     struct epoll_event ev = { .events = EPOLLIN };
     if (fd >= 0 && epoll_ctl(q->ep, EPOLL_CTL_ADD, fd, &ev) != 0) {
         close(fd);
@@ -1679,6 +1710,7 @@ static void hop(struct qc *q, uint64_t now) {
     q->fd = fd;
     q->pre_end = now + hop_linger(q, q->hop_due - now);
     q->port = to;
+    memcpy(q->hop_cur_ip, next_ip, sizeof next_ip);
     hop_done(q);
 }
 
@@ -1692,8 +1724,19 @@ static int hop_setup(struct qc *q, const struct qc_cfg *cfg) {
     if (cfg->hop_n > PORT_RANGES_MAX) return -1;
     if ((cfg->hop_min_s || cfg->hop_max_s) && (cfg->hop_min_s < QC_HOP_FLOOR_S || cfg->hop_max_s < cfg->hop_min_s))
         return -1;
+    if (cfg->hop_ip_n > HOPIP_MAX) return -1;
+    unsigned ip_family = q->remote.ss_family == AF_INET6 ? 6 : 4, ips_vary = 0;
+    for (unsigned i = 0; i < cfg->hop_ip_n; i++) {
+        const struct hopip *ip = &cfg->hop_ips[i];
+        unsigned max = ip_family == 6 ? 128 : 32;
+        if (ip->family != ip_family || ip->bits > max) return -1;
+        if (ip->bits < max || cfg->hop_ip_n > 1) ips_vary = 1;
+    }
+    ss_get_ip(&q->remote, q->hop_cur_ip);
+    q->hop_ip_n = cfg->hop_ip_n;
+    memcpy(q->hop_ips, cfg->hop_ips, cfg->hop_ip_n * sizeof *cfg->hop_ips);
     unsigned mode = cfg->hop_mode & (QC_HOP_LOCAL | QC_HOP_REMOTE);
-    if (!(mode & QC_HOP_LOCAL) && (!(mode & QC_HOP_REMOTE) || total < 2)) return 0;
+    if (!(mode & QC_HOP_LOCAL) && (!(mode & QC_HOP_REMOTE) || (total < 2 && !ips_vary))) return 0;
     q->hop_mode = mode;
     q->hop_min_s = cfg->hop_min_s;
     q->hop_max_s = cfg->hop_max_s;
@@ -1928,16 +1971,15 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     if (!q) return cfg->filter && cfg->filter->overhead > QC_FILTER_PAD ? QC_EINVAL : QC_ENOMEM;
     int rc = QC_ESOCK;
     q->opened = now_ns();
-    if (hop_setup(q, cfg) != 0) { rc = QC_EINVAL; goto fail; }
-
     if (addr_parse(cfg->host, cfg->port, &q->remote, &q->remote_len) != 0) { rc = QC_EINVAL; goto fail; }
+    if (hop_setup(q, cfg) != 0) { rc = QC_EINVAL; goto fail; }
     q->prepare = cfg->prepare;
     q->fd = sock_new(q, cfg->port, 0);
     if (q->fd < 0) {
         if (errno == ENETUNREACH || errno == EHOSTUNREACH || errno == ENETDOWN) rc = QC_EUNREACH;
         goto fail;
     }
-    sock_batch(q, cfg->no_batch);
+    sock_batch(q, cfg->no_batch, cfg->no_gso);
     if (q->hop_mode == QC_HOP_REMOTE && sock_reuse(q->fd) != 0) goto fail;
     if (q->hop_mode) {
         struct epoll_event ev = { .events = EPOLLIN };
@@ -1971,6 +2013,7 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
                   cfg->max_data, cfg->max_stream_data, cfg->max_streams, cfg->max_data_win, cfg->max_stream_win,
                   cfg->no_pmtud, cfg->cc);
     q->cc = cfg->cc;
+    q->bbr_profile = cfg->bbr_profile;
     q->datagram_max = cfg->datagram_max;
     q->send_total = cfg->send_total ? cfg->send_total : QC_SEND_TOTAL;
     q->send_buf = cfg->send_buf && cfg->send_buf < q->send_total ? cfg->send_buf : q->send_total / 8;
@@ -1990,8 +2033,14 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     if (ngtcp2_conn_client_new(&q->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &g_client_cbs,
                                &st, &tp, NULL, q) != 0) { q->conn = NULL; rc = QC_EQUIC; goto fail; }
     ngtcp2_conn_set_tls_native_handle(q->conn, q->ssl);
-    (void)ngcc_initcwnd(q->conn, QC_INITCWND, st.initial_ts);
+    (void)ngcc_initcwnd(q->conn, QC_INITCWND, st.initial_ts, cfg->bbr_profile);
     (void)ngcc_bbr_blind(q->conn);
+    q->max_data = cfg->max_data;
+    q->max_stream_data = cfg->max_stream_data;
+    q->max_streams = cfg->max_streams;
+    q->max_data_win = cfg->max_data_win;
+    q->max_stream_win = cfg->max_stream_win;
+    q->no_gso = cfg->no_gso || cfg->no_batch;
     q->keepalive_ms = cfg->keepalive_ms;
     q->idle_local_ms = cfg->idle_ms ? cfg->idle_ms : 30000;
 
@@ -2095,6 +2144,10 @@ size_t qc_send_buf(const struct qc *q) { return q ? q->send_buf : 0; }
 uint64_t qc_hop_fails(const struct qc *q) { return q ? q->hop_fails : 0; }
 
 uint16_t qc_sock_port(const struct qc *q) { return q->hop_mode & QC_HOP_LOCAL ? fd_port(q->fd) : ss_port(&q->local); }
+int qc_hop_ip(const struct qc *q, char *buf, size_t n) {
+    if (!q || !q->conn || !buf || !n) return -1;
+    return inet_ntop(q->remote.ss_family == AF_INET6 ? AF_INET6 : AF_INET, q->hop_cur_ip, buf, (socklen_t)n) ? 0 : -1;
+}
 
 size_t qc_stream_unsent(const struct qc *q, int64_t sid) {
     const struct qc_stream *s = q ? stream_find(q, sid) : NULL;
@@ -2229,8 +2282,17 @@ void qc_stats_get(struct qc *q, struct qc_stats *st) {
     st->pay_rx = q->pay_rx;
     st->cc_sent = q->tally.sent;
     st->cc_lost = q->tally.lost;
+    st->rx_stream_window = q->max_stream_data;
+    st->rx_stream_ceiling = q->max_stream_win;
+    st->rx_conn_window = q->max_data;
+    st->rx_conn_ceiling = q->max_data_win;
+    st->idle_ms = q->idle_local_ms ? q->idle_local_ms : q->idle_ms ? q->idle_ms : 30000;
+    st->keepalive_ms = q->keepalive_ms;
+    st->no_gso = q->no_gso;
     if (!q->conn) return;
     st->pacing_bps = ngcc_pacing_bps(q->conn);
+    st->bbr_profile = (int)q->bbr_profile;
+    st->bbr_custom = ngcc_bbr_custom_installed(q->conn);
     st->bytes_acked = ngcc_delivered(q->conn);
     st->bbr_state = ngcc_bbr_state(q->conn, &st->bbr_bw);
     st->ack_q16 = ngcc_brutal_ack_q16(q->conn);

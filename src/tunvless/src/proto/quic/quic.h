@@ -6,6 +6,7 @@
 #include <sys/types.h>
 
 #include "portpick.h"
+#include "../hopip.h"
 
 #define QC_EINVAL    (-1)
 #define QC_ENOMEM    (-2)
@@ -75,12 +76,14 @@ struct qc_cfg {
     int (*prepare)(int fd);
     int prefer_chacha;
     int no_batch;
+    int no_gso;
     size_t datagram_max;
     unsigned idle_ms, keepalive_ms, handshake_ms;
     uint64_t max_data, max_stream_data, max_streams;
     uint64_t max_data_win, max_stream_win;
     int no_pmtud;
     int cc;
+    unsigned bbr_profile;
     size_t send_buf;
     size_t send_total;
     size_t brutal_span;
@@ -89,6 +92,8 @@ struct qc_cfg {
     unsigned hop_mode, hop_min_s, hop_max_s;
     size_t hop_n;
     struct port_range hop_ports[PORT_RANGES_MAX];
+    unsigned hop_ip_n;
+    struct hopip hop_ips[HOPIP_MAX];
     uint32_t (*rand32)(void);
 };
 
@@ -100,6 +105,7 @@ struct qc_stats {
     int gso, gro;
     unsigned rcvbuf, sndbuf;
     int cc;
+    int bbr_profile, bbr_custom;
     uint64_t pacing_bps;
     uint32_t ack_q16;
     int no_loss_comp;
@@ -108,6 +114,9 @@ struct qc_stats {
     uint64_t min_rtt_us, bytes_acked, pay_tx, pay_rx, bbr_bw;
     const char *bbr_state;
     uint64_t cc_sent, cc_lost;
+    uint64_t rx_stream_window, rx_stream_ceiling, rx_conn_window, rx_conn_ceiling;
+    unsigned idle_ms, keepalive_ms;
+    int no_gso;
 };
 
 struct qc_tls *qc_tls_new(int insecure, const uint8_t *ca_pem, size_t ca_pem_n, const char *ca_file);
@@ -156,6 +165,7 @@ void qc_stats_get(struct qc *q, struct qc_stats *st);
 void qc_wait_get(const struct qc *q, uint64_t now_ns, uint64_t ns[3]);
 uint64_t qc_hop_fails(const struct qc *q);
 uint16_t qc_sock_port(const struct qc *q);
+int qc_hop_ip(const struct qc *q, char *buf, size_t n);
 uint64_t qc_opened_ns(const struct qc *q);
 int qc_cc_brutal(struct qc *q, uint64_t bytes_per_s, int no_loss_comp);
 

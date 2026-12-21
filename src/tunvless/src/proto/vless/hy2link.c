@@ -80,6 +80,41 @@ const char *hy2_interval(const char *t, uint16_t *from, uint16_t *to) {
     return NULL;
 }
 
+const char *hy2_ips_intern(const struct hopip *ips, unsigned n) {
+    char text[HOPIP_MAX * 48 + 1], one[48];
+    size_t o = 0;
+    if (!n || n > HOPIP_MAX) return NULL;
+    text[0] = '\0';
+    for (unsigned i = 0; i < n; i++) {
+        if (hopip_text(&ips[i], one, sizeof one) != 0) return NULL;
+        size_t l = strlen(one);
+        if (o + (i ? 1 : 0) + l >= sizeof text) return NULL;
+        if (i) text[o++] = ',';
+        memcpy(text + o, one, l);
+        o += l;
+        text[o] = '\0';
+    }
+    return sl_intern(text, o);
+}
+
+int hy2_ips_load(const char *text, struct hopip *out, unsigned max, unsigned *n) {
+    *n = 0;
+    if (!text || !text[0]) return 0;
+    for (const char *p = text;;) {
+        const char *e = strchr(p, ',');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        char one[64];
+        if (!l || l >= sizeof one || *n >= max) return -1;
+        memcpy(one, p, l);
+        one[l] = '\0';
+        if (hopip_parse(one, &out[*n]) != 0) return -1;
+        (*n)++;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
 unsigned long hy2_digits(const char *v, size_t vlen, unsigned long max) {
     unsigned long x = 0;
     const char *p = v;
@@ -116,6 +151,7 @@ static void hy2_fm(struct vless_node *n, const char *json) {
         n->hop_mode = (uint8_t)(in.hop_mode | HY2_HOP_EXPLICIT);
         n->hop_from = in.hop_from;
         n->hop_to = in.hop_to;
+        if ((in.hop_mode & HY2_HOP_IPS) && in.hop_ip_n) n->hop_ips = hy2_ips_intern(in.hop_ips, in.hop_ip_n);
     }
     if (in.first) {
         memcpy(n->ports, in.ports, sizeof n->ports);
@@ -197,6 +233,13 @@ static int hy2_own(struct vless_node *n, const char *k, size_t klen, const char 
             else note(n, r > 0 ? "port list too long" : "mport: not a port list");
         } else if (!d) note(n, "mport: not a port list");
         free(d);
+    } else if (klen == 6 && !strncmp(k, "hopips", 6)) {
+        char *d = sl_param_dup(v, vlen);
+        struct hopip ips[HOPIP_MAX];
+        unsigned n_ip = 0;
+        if (!d || hy2_ips_load(d, ips, HOPIP_MAX, &n_ip) != 0) note(n, "hopips: not an address list");
+        else if (n_ip) n->hop_ips = hy2_ips_intern(ips, n_ip);
+        free(d);
     } else if (klen == 2 && !strncmp(k, "fm", 2)) {
         char *d = sl_param_dup(v, vlen);
         if (has_nul(v, vlen)) note(n, HY2_NUL);
@@ -225,7 +268,10 @@ int hy2_link_parse(const char *url, struct vless_node *n) {
     snprintf(n->security, sizeof n->security, "tls");
     n->uuid[0] = '\0';
     n->hop_mode &= (uint8_t)~HY2_HOP_EXPLICIT;
-    if (!(n->hop_mode & (HY2_HOP_REMOTE | HY2_HOP_ONCE))) n->hop_mode &= (uint8_t)~HY2_HOP_IPS;
+    if (!(n->hop_mode & (HY2_HOP_REMOTE | HY2_HOP_ONCE))) {
+        n->hop_mode &= (uint8_t)~HY2_HOP_IPS;
+        n->hop_ips = NULL;
+    }
     if (has_nul(secret, sn)) note(n, HY2_NUL);
     char *d = sn ? sl_param_dup(secret, sn) : NULL;
     if (d && strlen(d) > HY2_SECRET_MAX) note(n, HY2_LONG);
@@ -246,7 +292,8 @@ int hy2_node_usable(struct vless_node *n) {
         return 1;
     }
     if (n->skip_reason[0]) return 1;
-    if (n->auth == SL_FULL || n->obfs_pw == SL_FULL || n->qp == SL_FULL) return reject(n, "too many distinct keys");
+    if (n->auth == SL_FULL || n->obfs_pw == SL_FULL || n->qp == SL_FULL || n->hop_ips == SL_FULL)
+        return reject(n, "too many distinct keys");
     if (!n->auth || !n->auth[0]) return reject(n, "auth is empty");
     if (n->obfs[0] && strcmp(n->obfs, "salamander")) {
         char x[sizeof n->obfs];
@@ -333,6 +380,7 @@ void hy2_apply(struct vless_node *n, const struct hy2_in *h) {
     n->hop_from = h->hop_from;
     n->hop_to = h->hop_to;
     n->hop_mode = h->hop_mode;
+    if ((h->hop_mode & HY2_HOP_IPS) && h->hop_ip_n) n->hop_ips = hy2_ips_intern(h->hop_ips, h->hop_ip_n);
     n->up_mbps = h->up_mbps;
     n->down_mbps = h->down_mbps;
     if (h->qp && h->qp_n) n->qp = hy2_qp_intern(h->qp, h->qp_n);

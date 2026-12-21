@@ -15,6 +15,9 @@
 #include <sys/socket.h>
 
 #include "quic.h"
+
+#define NGCC_BBR_TUNE_N 10
+unsigned ngcc_bbr_tuning(unsigned profile, unsigned knob);
 #include "hoppair.h"
 #include "certgen.h"
 #include "scrypto.h"
@@ -194,6 +197,14 @@ static int kernel_takes_segment(void) {
     int v = 0;
     socklen_t l = sizeof v;
     int ok = fd >= 0 && __real_getsockopt(fd, SOL_UDP, UDP_SEGMENT, &v, &l) == 0;
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static int kernel_takes_gro(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int one = 1;
+    int ok = fd >= 0 && setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one) == 0;
     if (fd >= 0) close(fd);
     return ok;
 }
@@ -666,6 +677,36 @@ static void a_kernel_without_udp_segment_gets_plain_datagrams(void) {
     check("no UDP_SEGMENT: no send carried UDP_SEGMENT", 0, (long)g_seg_cmsgs);
     pair_free(&p);
     g_fail_seg_probe = 0;
+}
+
+static void disable_gso_sends_plain_datagrams_and_keeps_gro(void) {
+    struct pair p;
+    struct qc_cfg cc;
+    struct qc_srv_cfg sc;
+    int64_t sid = -1;
+    cli_cfg(&cc, "h3");
+    srv_cfg(&sc, "h3");
+    sc.no_batch = 1;
+    cc.no_gso = 1;
+    g_seg_cmsgs = 0;
+    check("disableGSO: pair opens", 0, pair_open(&p, &cc, &sc));
+    p.s.echo = 1;
+    p.s.consume_in_cb = 1;
+    p.c.consume_in_cb = 1;
+    check("disableGSO: handshake", 1, pump_until(&p, c_both_hs, NULL, 10000));
+    check("disableGSO: stream opens", 0, open_stream(&p, &sid));
+    out_static(&p.c, sid, g_pat, MIB, 1);
+    struct want w = { &p.c, sid, 0 };
+    check("disableGSO: echo stream closes", 1, pump_until(&p, c_closed_st, &w, 10000));
+    struct strm *s = strm_get(&p.c, sid);
+    check("disableGSO: 1 MiB back", MIB, (long)s->got);
+    check("disableGSO: intact", 0, (long)s->bad);
+    struct qc_stats a;
+    qc_stats_get(p.c.q, &a);
+    check("disableGSO: client GSO is off", 0, a.gso);
+    check("disableGSO: no send carried UDP_SEGMENT", 0, (long)g_seg_cmsgs);
+    check("disableGSO: GRO follows the kernel, not the flag", (!g_nb && kernel_takes_gro()) ? 1 : 0, a.gro);
+    pair_free(&p);
 }
 
 static void a_datagram_arrives_intact_and_an_oversized_one_is_refused(void) {
@@ -2427,6 +2468,112 @@ static void brutal_sizing_stops_at_the_small_budget(void) {
     pair_free(&p);
 }
 
+static void bbr_profiles_install_the_requested_controller(void) {
+    static const unsigned want[3][NGCC_BBR_TUNE_N] = {
+        { 277, 200, 7, 2, 15, 3, 3, 125, 125, 225 },
+        { 225, 175, 6, 1, 10, 2, 2, 130, 115, 200 },
+        { 300, 225, 8, 4, 25, 4, 4, 120, 135, 250 },
+    };
+    for (unsigned p = 0; p < 3; p++)
+        for (unsigned k = 0; k < NGCC_BBR_TUNE_N; k++) {
+            char nm[80];
+            snprintf(nm, sizeof nm, "bbr tuning: profile %u knob %u", p, k);
+            check(nm, want[p][k], ngcc_bbr_tuning(p, k));
+        }
+    for (unsigned p = 0; p < 3; p++) {
+        struct pair pr;
+        struct qc_cfg cc;
+        struct qc_srv_cfg sc;
+        struct qc_stats st;
+        char nm[80];
+        cli_cfg(&cc, "h3");
+        srv_cfg(&sc, "h3");
+        cc.bbr_profile = p;
+        snprintf(nm, sizeof nm, "bbr profile %u: pair opens", p);
+        check(nm, 0, pair_open(&pr, &cc, &sc));
+        qc_stats_get(pr.c.q, &st);
+        snprintf(nm, sizeof nm, "bbr profile %u: reported", p);
+        check(nm, (long)p, st.bbr_profile);
+        snprintf(nm, sizeof nm, "bbr profile %u: custom controller only when non-standard", p);
+        check(nm, p != 0 ? 1 : 0, st.bbr_custom);
+        snprintf(nm, sizeof nm, "bbr profile %u: controller is BBR with a state", p);
+        check(nm, 1, st.cc == QC_CC_BBR && st.bbr_state != NULL);
+        pair_free(&pr);
+    }
+}
+
+static void bbr_profiles_run_side_by_side_without_sharing_callbacks(void) {
+    enum { NPAIR = 5 };
+    static struct pair pr[NPAIR];
+    static struct qc_cfg cc[NPAIR];
+    static struct qc_srv_cfg sc[NPAIR];
+    static int64_t sid[NPAIR];
+    static const size_t want_bytes = 128 * 1024;
+    int done[NPAIR] = { 0, 0, 0, 0, 0 };
+    for (unsigned p = 0; p < NPAIR; p++) {
+        cli_cfg(&cc[p], "h3");
+        srv_cfg(&sc[p], "h3");
+        if (p < 3) cc[p].bbr_profile = p;
+        else if (p == 3) cc[p].cc = QC_CC_RENO;
+        char nm[100];
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u opens", p);
+        check(nm, 0, pair_open(&pr[p], &cc[p], &sc[p]));
+    }
+    for (unsigned p = 0; p < NPAIR; p++) {
+        struct qc_stats st;
+        char nm[100];
+        qc_stats_get(pr[p].c.q, &st);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u keeps its controller", p);
+        if (p < 3)
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_profile == (int)p && st.bbr_custom == (p != 0 ? 1 : 0) &&
+                            st.bbr_state != NULL);
+        else if (p == 3)
+            check(nm, 1, st.cc == QC_CC_RENO && st.bbr_custom == 0 && st.bbr_state == NULL);
+        else
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_state != NULL);
+        pr[p].s.echo = 1;
+        pr[p].s.consume_in_cb = 1;
+        pr[p].c.consume_in_cb = 1;
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u handshake", p);
+        check(nm, 1, pump_until(&pr[p], c_both_hs, NULL, 10000));
+        if (p == 4) {
+            check("controllers side by side: brutal installed after handshake", 0, qc_cc_brutal(pr[p].c.q, 1u << 20, 0));
+            qc_stats_get(pr[p].c.q, &st);
+            check("controllers side by side: pair 4 now runs brutal", 1,
+                  st.cc == QC_CC_BRUTAL && st.bbr_custom == 0 && st.bbr_state == NULL);
+        }
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u echo stream opens", p);
+        check(nm, 0, open_stream(&pr[p], &sid[p]));
+        out_static(&pr[p].c, sid[p], g_pat, want_bytes, 1);
+    }
+    uint64_t end = ms_now() + 15000ull * g_tx;
+    while (ms_now() < end && done[0] + done[1] + done[2] + done[3] + done[4] < NPAIR) {
+        for (unsigned p = 0; p < NPAIR; p++) {
+            if (done[p]) continue;
+            pass(&pr[p]);
+            struct strm *s = strm_get(&pr[p].c, sid[p]);
+            if (s && s->fin && s->got == want_bytes) done[p] = 1;
+        }
+    }
+    for (unsigned p = 0; p < NPAIR; p++) {
+        struct strm *s = strm_get(&pr[p].c, sid[p]);
+        struct qc_stats st;
+        char nm[100];
+        qc_stats_get(pr[p].c.q, &st);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u echo completes intact", p);
+        check(nm, 1, s && s->got == want_bytes && s->bad == 0 && s->fin);
+        snprintf(nm, sizeof nm, "controllers side by side: pair %u still owns its callbacks", p);
+        if (p < 3)
+            check(nm, 1, st.cc == QC_CC_BBR && st.bbr_profile == (int)p && st.bbr_custom == (p != 0 ? 1 : 0) &&
+                            st.bbr_state != NULL);
+        else if (p == 3)
+            check(nm, 1, st.cc == QC_CC_RENO && st.bbr_custom == 0 && st.bbr_state == NULL);
+        else
+            check(nm, 1, st.cc == QC_CC_BRUTAL && st.bbr_custom == 0 && st.bbr_state == NULL);
+    }
+    for (unsigned p = 0; p < NPAIR; p++) pair_free(&pr[p]);
+}
+
 static void first_window_round(const char *tag, int cc_algo, int no_pmtud, long want) {
     struct pair p;
     struct qc_cfg cc;
@@ -3015,6 +3162,12 @@ static uint32_t rand_3(void) { return 3; }
 static uint32_t rand_7(void) { return 7; }
 static uint32_t rand_25(void) { return 25; }
 
+static unsigned g_iphop_call;
+static uint32_t rand_iphop(void) {
+    static const uint32_t v[] = { 0, 0, 1, 0x02000000u, 0, 1, 0x03000000u, 0, 0, 0x01000000u };
+    return g_iphop_call < sizeof v / sizeof v[0] ? v[g_iphop_call++] : 0;
+}
+
 static const uint32_t g_rseq_v[] = { 0, 2, 2, 1, 1, 0, 0, 2, 2, 1, 1, 0, 0 };
 static unsigned g_rseq;
 static uint32_t rand_seq(void) {
@@ -3083,6 +3236,79 @@ static void a_remote_hop_keeps_the_local_port(void) {
     check("remote hop: hops 1", 1, (long)st.hops);
     check("remote hop: hop_fails 0", 0, (long)st.hop_fails);
     qc_free(q);
+}
+
+static void set_prefix(struct hopip *ip, unsigned a, unsigned b, unsigned c, unsigned d, uint8_t bits, uint8_t mask) {
+    memset(ip, 0, sizeof *ip);
+    ip->family = 4;
+    ip->bits = bits;
+    ip->addr[0] = (uint8_t)a;
+    ip->addr[1] = (uint8_t)b;
+    ip->addr[2] = (uint8_t)c;
+    ip->addr[3] = (uint8_t)(d | mask);
+}
+
+static void remote_ip_hops_move_the_connected_target(void) {
+    struct qc_cfg cc;
+    struct qc_stats st;
+    struct qc *q = NULL;
+    char ip[64];
+    cli_cfg(&cc, "h3");
+    cc.port = 40000;
+    cc.hop_mode = QC_HOP_REMOTE;
+    cc.hop_min_s = cc.hop_max_s = 3600;
+    set_prefix(&cc.hop_ips[0], 127, 0, 0, 128, 25, 0);
+    set_prefix(&cc.hop_ips[1], 127, 0, 1, 0, 24, 0);
+    cc.hop_ip_n = 2;
+    cc.rand32 = rand_iphop;
+    g_iphop_call = 0;
+    check("ip hop: qc_open", 0, qc_open(&cc, &g_ops, NULL, &q));
+    g_iphop_call = 1;
+    int ep = qc_fd(q);
+    check("ip hop: starts on the dialled address", 0, qc_hop_ip(q, ip, sizeof ip));
+    check_str("ip hop: dialled address is 127.0.0.1", "127.0.0.1", ip);
+    int fds = open_fds(), c0 = g_connects;
+    qc_hop_now(q);
+    qc_stats_get(q, &st);
+    check("ip hop: one connect", c0 + 1, g_connects);
+    (void)qc_hop_ip(q, ip, sizeof ip);
+    check_str("ip hop: first target uses the second prefix and random host bits", "127.0.1.2", ip);
+    check("ip hop: port is unchanged", 40000, (long)st.port);
+    check("ip hop: next socket opened and current moved", 1, st.hops == 1 && st.hop_fails == 0 && open_fds() == fds + 1);
+    check("ip hop: qc_fd is still the inner epoll", ep, qc_fd(q));
+    qc_hop_now(q);
+    (void)qc_hop_ip(q, ip, sizeof ip);
+    check_str("ip hop: second target keeps the prefix with another host", "127.0.1.3", ip);
+    qc_hop_now(q);
+    (void)qc_hop_ip(q, ip, sizeof ip);
+    check_str("ip hop: third target switches back with the /25 mask kept", "127.0.0.129", ip);
+    qc_stats_get(q, &st);
+    check("ip hop: three hops, no failure", 1, st.hops == 3 && st.hop_fails == 0);
+    qc_free(q);
+
+    cli_cfg(&cc, "h3");
+    cc.port = 40000;
+    cc.hop_mode = QC_HOP_REMOTE;
+    cc.hop_min_s = cc.hop_max_s = 3600;
+    set_prefix(&cc.hop_ips[0], 203, 0, 113, 7, 32, 0);
+    cc.hop_ip_n = 1;
+    cc.rand32 = rand_1;
+    check("ip hop fixed: qc_open", 0, qc_open(&cc, &g_ops, NULL, &q));
+    c0 = g_connects;
+    qc_hop_now(q);
+    qc_stats_get(q, &st);
+    check("ip hop fixed: no connect and no timer hop", 1, g_connects == c0 && st.hops == 0);
+    qc_free(q);
+
+    cli_cfg(&cc, "h3");
+    cc.host = "127.0.0.1";
+    cc.port = 40000;
+    cc.hop_mode = QC_HOP_REMOTE;
+    cc.hop_min_s = cc.hop_max_s = 3600;
+    set_prefix(&cc.hop_ips[0], 192, 0, 2, 0, 24, 0);
+    cc.hop_ips[0].family = 6;
+    cc.hop_ip_n = 1;
+    check("ip hop family mismatch: refused", QC_EINVAL, qc_open(&cc, &g_ops, NULL, &q));
 }
 
 static int c_hop_echo_got(struct pair *p, void *a) {
@@ -4374,12 +4600,15 @@ int main(void) {
     a_peer_close_names_its_reason();
     a_peer_reason_is_its_phrase_or_its_code();
     keepalive_can_be_switched_at_run_time();
+    bbr_profiles_install_the_requested_controller();
+    bbr_profiles_run_side_by_side_without_sharing_callbacks();
     keepalive_is_clamped_to_the_idle_and_floored();
     stop_and_reset_reach_the_peer_with_their_codes();
     room_coming_back_is_announced();
     the_preferred_suite_is_negotiated();
     connection_credit_of_a_dead_stream_comes_back();
     a_kernel_without_udp_segment_gets_plain_datagrams();
+    disable_gso_sends_plain_datagrams_and_keeps_gro();
     a_server_without_alpn_is_refused();
     a_refused_port_is_fatal_only_before_the_handshake();
     an_oversized_filter_overhead_is_refused();
@@ -4418,6 +4647,7 @@ int main(void) {
     a_full_send_buffer_is_counted_as_budget();
     a_slow_controller_is_counted_as_the_window();
     a_remote_hop_keeps_the_local_port();
+    remote_ip_hops_move_the_connected_target();
     ngtcp2_never_sees_a_remote_hop();
     a_failed_remote_hop_keeps_the_link();
     hops_are_timed();

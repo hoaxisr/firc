@@ -16,6 +16,7 @@ struct hy2_nodecfg {
     uint8_t pins[8 * 32];
     unsigned qp_ignored;
     unsigned qp_unparroted;
+    unsigned qp_capped;
 };
 
 struct hy2_budget {

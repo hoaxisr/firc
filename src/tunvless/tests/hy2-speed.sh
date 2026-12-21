@@ -30,7 +30,7 @@ EOF
 }
 
 ALL_CASES="cc-brutal-low cc-brutal-up cc-bbr-up cc-brutal-down cc-over-line cc-reno-up"
-REC_CASES="cc-hop-brutal cc-hop-bbr cc-fresh cc-shallow"; REC_RUNS=3
+REC_CASES="cc-hop-brutal cc-hop-bbr cc-fresh cc-shallow cc-bbr-std-up cc-bbr-cons-up cc-bbr-agg-up"; REC_RUNS=3
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 CASES="${*:-${CASES:-$ALL_CASES}}"
 
@@ -135,6 +135,8 @@ hy2-speed: rules, fixed before the run (no number in them came from a run of our
   its up runs is a finding. Its down runs are printed and not judged: that window belongs to the side that
   only acknowledges.
 - Reno: recorded only. Xray's Reno is known by the absence of its Brutal and BBR debug lines.
+- BBR profiles: cc-bbr-std-up, cc-bbr-cons-up and cc-bbr-agg-up compare our standard, conservative and
+  aggressive BBRv2 profiles with Xray's BBR at 0, 1 and 3 % loss. Recorded only, three runs each.
 RULES
 echo "hy2-speed: date $(date -u '+%Y-%m-%d %H:%M:%S UTC'), kernel $(uname -r), $(nproc) cores, load $(cut -d' ' -f1-3 /proc/loadavg), $(tc -V 2>&1 | head -1)"
 echo "hy2-speed: tree $(git rev-parse HEAD 2>/dev/null || echo unknown), changed: $(git status --short 2>/dev/null | tr '\n' ' ')"
@@ -464,11 +466,11 @@ cl_down() {
 }
 cnt() { grep -cF "$1" "$2" 2>/dev/null || true; }
 cc_ours() {
-    want="tunvless[info]: hysteria2 N: link ready on port $P, up $1"
+    want="tunvless[info]: hysteria2 N: link ready on port $P, up $1, stream window "
     got=$(grep -F 'link ready' "$CLOG" || true)
     echo "    ready line: ${got:-none}"
     [ -z "$HOPP" ] || got=$(printf '%s\n' "$got" | sed "s/ on port 200[0-9][0-9],/ on port $P,/")
-    [ "$got" = "$want" ] || { echo "    expected: $want"; return 1; }
+    case "$got" in "$want"*) ;; *) echo "    expected prefix: $want"; return 1 ;; esac
 }
 cc_xray() {
     b=$(cnt '[BrutalSender]' "$CLOG"); r=$(cnt '[BBRSender]' "$CLOG")
@@ -624,25 +626,25 @@ hop_srv() {
 }
 
 for CASE in $CASES; do
-    OURS_NODOWN=""; NODOWN_UP=""; SRV_CC=""; DIR=up; HOPP=""; COMPETE=""; FRESH=""; REC=""; LIM=1000; NRUNS=$RUNS
+    OQ=""; OURS_NODOWN=""; NODOWN_UP=""; SRV_CC=""; DIR=up; HOPP=""; COMPETE=""; FRESH=""; REC=""; LIM=1000; NRUNS=$RUNS
     case "$CASE" in
     # shows the rate is the node's, loss or not: a client on BBR there fills the line, one without compensation falls short at 15 %
     cc-brutal-low)
         LOSSES="0 3 15"; SQ='"brutalDown":"40 mbps"'; CQ='"brutalUp":"16 mbps"'
         OURS_UP="brutal 2097152 B/s, down asked nothing"; XCC=brutal
-        [ -z "$NV" ] || { OQ='"congestion":"bbr"'; OURS_UP="bbr, down asked nothing"; } ;;
+        [ -z "$NV" ] || { OQ='"congestion":"bbr"'; OURS_UP="bbr standard, down asked nothing"; } ;;
     # catches our Brutal sending at another rate than Xray's at the same node rate
     cc-brutal-up)
         LOSSES="0 1 3"; SQ='"brutalDown":"40 mbps"'; CQ='"brutalUp":"32 mbps"'
         OURS_UP="brutal 4194304 B/s, down asked nothing"; XCC=brutal ;;
     # shows whether the BBR that ignores loss keeps up with Xray's BBR under loss
     cc-bbr-up)
-        LOSSES="0 1 3"; SQ=""; CQ=""; OURS_UP="bbr, down asked nothing"; XCC=bbr ;;
+        LOSSES="0 1 3"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr ;;
     # catches the asked down rate not reaching the server or our receiving side holding it back
     cc-brutal-down)
         LOSSES="0 3"; DIR=down; SQ='"brutalUp":"40 mbps"'; CQ='"brutalDown":"32 mbps"'
-        OURS_UP="bbr, down asked 4194304 B/s"; XCC=bbr; SRV_CC=brutal
-        OURS_NODOWN=1; NODOWN_UP="bbr, down asked nothing" ;;
+        OURS_UP="bbr standard, down asked 4194304 B/s"; XCC=bbr; SRV_CC=brutal
+        OURS_NODOWN=1; NODOWN_UP="bbr standard, down asked nothing" ;;
     # catches a rate above the line costing us more goodput than it costs Xray
     cc-over-line)
         LOSSES="0"; SQ='"brutalDown":"80 mbps"'; CQ='"brutalUp":"80 mbps"'
@@ -656,13 +658,23 @@ for CASE in $CASES; do
         OURS_UP="brutal 4194304 B/s, down asked nothing"; XCC=brutal; HOPP=20000-20009; REC=1 ;;
     # records BBR on the same hopping node
     cc-hop-bbr)
-        LOSSES="0 1"; SQ=""; CQ=""; OURS_UP="bbr, down asked nothing"; XCC=bbr; HOPP=20000-20009; REC=1 ;;
+        LOSSES="0 1"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr; HOPP=20000-20009; REC=1 ;;
     # records how long a 64 KiB and a 1 MiB upload take, each on a link dialled for it
     cc-fresh)
-        LOSSES="0"; SQ=""; CQ=""; OURS_UP="bbr, down asked nothing"; XCC=bbr; FRESH=1; REC=1 ;;
+        LOSSES="0"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr; FRESH=1; REC=1 ;;
     # records BBR on a queue of 50 packets at 1 % loss beside one CUBIC flow on the same line, outside the tunnel
     cc-shallow)
-        LOSSES="1"; SQ=""; CQ=""; OURS_UP="bbr, down asked nothing"; XCC=bbr; COMPETE=1; LIM=50; REC=1 ;;
+        LOSSES="1"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr; COMPETE=1; LIM=50; REC=1 ;;
+    # records the three FIRC BBRv2 profiles beside Xray's own (standard) BBR
+    cc-bbr-std-up)
+        LOSSES="0 1 3"; SQ=""; CQ=""; OQ='"congestion":"bbr","bbrProfile":"standard"'
+        OURS_UP="bbr standard, down asked nothing"; XCC=bbr; REC=1 ;;
+    cc-bbr-cons-up)
+        LOSSES="0 1 3"; SQ=""; CQ=""; OQ='"congestion":"bbr","bbrProfile":"conservative"'
+        OURS_UP="bbr conservative, down asked nothing"; XCC=bbr; REC=1 ;;
+    cc-bbr-agg-up)
+        LOSSES="0 1 3"; SQ=""; CQ=""; OQ='"congestion":"bbr","bbrProfile":"aggressive"'
+        OURS_UP="bbr aggressive, down asked nothing"; XCC=bbr; REC=1 ;;
     esac
     [ -z "$REC" ] || NRUNS=$REC_RUNS
     [ -z "$HOPP" ] || hop_srv
@@ -671,7 +683,7 @@ for CASE in $CASES; do
         ip -n "$NSC" route replace "$TARGET/32" via "$S_IP"
         ip -n "$NSC" link set dev htc0 gso_max_segs 1
     fi
-    [ -n "$NV" ] || OQ=$CQ
+    if [ -n "$NV" ] || [ -z "$OQ" ]; then OQ=$CQ; fi
     echo "hy2-speed: case $CASE ($DIR)$( [ -z "$REC" ] || echo ", recorded only: $NRUNS runs, no rule")"
     srv_up "$SQ" || { echo "hy2-speed: the server of $CASE did not start: no verdict"; exit 3; }
     for LOSS in $LOSSES; do
@@ -799,6 +811,15 @@ for r in "cc-reno-up 1 ours" "cc-reno-up 1 xray" "cc-brutal-up 3 ours" "cc-bbr-u
     set -- $r; s=$(st "$1" "$2" "$3"); [ -n "$s" ] || continue
     set -- $r $s
     echo "    $1 $2 % $3: min / median / max $(mb "$4") / $(mb "$5") / $(mb "$6") MB/s$( [ "$1$3" = cc-reno-upxray ] && echo " (Xray's Reno known by the absence of its Brutal and BBR debug lines)")"
+done
+for c in cc-bbr-std-up cc-bbr-cons-up cc-bbr-agg-up; do
+    for l in 0 1 3; do
+        for k in ours xray; do
+            s=$(st "$c" "$l" "$k"); [ -n "$s" ] || continue
+            set -- $c $l $k $s
+            echo "    $1 $2 % $3 BBR profile cell: min / median / max $(mb "$4") / $(mb "$5") / $(mb "$6") MB/s"
+        done
+    done
 done
 
 med() { sort -n | awk '{ a[NR] = $1 } END { if (NR) printf "%s", (NR % 2 ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2) }'; }

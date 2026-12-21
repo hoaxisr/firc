@@ -102,6 +102,7 @@ struct vless_node {
     uint16_t hop_from, hop_to;
     uint8_t hop_mode;
     const char *qp;
+    const char *hop_ips;
     const char *tt_addrs, *tt_ca, *tt_crp, *tt_crk;
     uint16_t tt_ulen;
     uint8_t tt_prof, tt_name_set, tt_sni_set, tt_v6, tt_antidpi;

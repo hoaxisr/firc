@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "vless.h"
+#include "../hopip.h"
 
 extern const char HY2_BAD_QP[];
 
@@ -14,6 +15,9 @@ extern const char HY2_BAD_QP[];
 #define HY2_CC_BBR   1
 #define HY2_CC_RENO  2
 #define HY2_CC_FORCE 3
+#define HY2_BBR_STANDARD     0
+#define HY2_BBR_CONSERVATIVE 1
+#define HY2_BBR_AGGRESSIVE   2
 #define HY2_HOP_LOCAL  1u
 #define HY2_HOP_REMOTE 2u
 #define HY2_HOP_ONCE   4u
@@ -25,9 +29,10 @@ extern const char HY2_BAD_QP[];
 #define HY2_QP_IGN_GSO     8u
 #define HY2_QP_IGN_STREAMS 16u
 #define HY2_QP_IGN_SRESET  32u
+#define HY2_QP_IGN_UDPHOP  64u
 
 struct hy2_qp {
-    uint8_t cc, no_loss_comp, no_pmtud, no_parrot;
+    uint8_t cc, no_loss_comp, no_pmtud, no_parrot, no_gso, bbr_profile;
     uint64_t up_bps, down_bps;
     uint64_t init_stream_win, max_stream_win, init_conn_win, max_conn_win;
     unsigned idle_s, keepalive_s;
@@ -42,6 +47,8 @@ struct hy2_in {
     char why[96];
     uint16_t first, hop_from, hop_to;
     uint8_t hop_mode;
+    uint8_t hop_ip_n;
+    struct hopip hop_ips[HOPIP_MAX];
     uint32_t up_mbps, down_mbps;
     const char *qp;
     size_t qp_n;
@@ -61,6 +68,8 @@ int hy2_node_usable(struct vless_node *n);
 int hy2_qp_parse(const char *json, size_t n, struct hy2_qp *out, char *why, size_t why_n);
 void hy2_node_qp(const struct vless_node *n, struct hy2_qp *out);
 const char *hy2_interval(const char *t, uint16_t *from, uint16_t *to);
+const char *hy2_ips_intern(const struct hopip *ips, unsigned n);
+int hy2_ips_load(const char *text, struct hopip *out, unsigned max, unsigned *n);
 int hy2_ports_canon(const char *spec, size_t n, char *out, size_t cap, uint16_t *first);
 
 #endif

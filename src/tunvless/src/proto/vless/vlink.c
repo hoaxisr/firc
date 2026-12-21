@@ -272,6 +272,7 @@ static int hy2_link_build(const struct vless_node *n, struct wbuf *w0) {
         puts_(&w, "hopmode=");
         puts_(&w, t);
     }
+    if ((n->hop_mode & HY2_HOP_IPS) && n->hop_ips) param(&w, "hopips", n->hop_ips);
     if (n->up_mbps) {
         snprintf(num, sizeof num, "%u", n->up_mbps);
         param(&w, "upmbps", num);

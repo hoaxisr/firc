@@ -1463,7 +1463,9 @@ static char g_fail_store[8][128];
 static size_t g_fail_n;
 
 static const char *hy2_pick(const char *v, size_t n) {
-    if ((n == 4 && !memcmp(v, "FAIL", 4)) || (n && v[0] == '{' && strstr(v, "FAIL"))) return NULL;
+    if ((n == 4 && !memcmp(v, "FAIL", 4)) || (n && v[0] == '{' && strstr(v, "FAIL")) ||
+        (n >= 11 && !memcmp(v, "198.51.100.", 11)))
+        return NULL;
     for (size_t i = 0; i < g_fail_n; i++)
         if (strlen(g_fail_store[i]) == n && !memcmp(g_fail_store[i], v, n)) return g_fail_store[i];
     if (g_fail_n == 8 || n >= sizeof g_fail_store[0]) return NULL;
@@ -1649,6 +1651,8 @@ static void t_hy2_all(void) {
         { "hysteria2://FAIL@h.example:443/?sni=s", "too many distinct keys" },
         { "hysteria2://pw@h.example:443/?sni=s&obfs=salamander&obfs-password=FAIL", "too many distinct keys" },
         { "hysteria2://pw@h.example:443/?sni=s&qp=%7B%22FAIL%22%3A1%7D", "too many distinct keys" },
+        { "hysteria2://pw@h.example:20000-20010/?sni=s&hopmode=remote,ips&hopips=198.51.100.0%2F24",
+          "too many distinct keys" },
     };
     for (size_t i = 0; i < sizeof full / sizeof *full; i++) {
         g_fail_n = 0;
@@ -2455,8 +2459,10 @@ static void t_qp_all(void) {
     rc = qp_rc("{\"bbrProfile\":\"aggressive\",\"debug\":true,\"disableChromeParrot\":true,\"disableGSO\":true,"
                "\"maxIncomingStreams\":64,\"disableStatelessReset\":true}", &q, w, sizeof w);
     check_n("params_xrays_client_ignores_are_named: rc", 0, rc);
-    check_n("params_xrays_client_ignores_are_named: all", 59, (long)q.ignored);
+    check_n("params_xrays_client_ignores_are_named: all", 50, (long)q.ignored);
     check_n("params_xrays_client_ignores_are_named: no_parrot", 1, q.no_parrot);
+    check_n("params_xrays_client_ignores_are_named: gso is applied", 1, q.no_gso);
+    check_n("params_xrays_client_ignores_are_named: profile is aggressive", HY2_BBR_AGGRESSIVE, q.bbr_profile);
     rc = qp_rc("{\"bbrProfile\":\"\",\"debug\":false,\"maxIncomingStreams\":0}", &q, w, sizeof w);
     check_n("params_xrays_client_ignores_are_named: none rc", 0, rc);
     check_n("params_xrays_client_ignores_are_named: none", 0, (long)q.ignored);
@@ -2601,6 +2607,79 @@ static void t_qp_node(void) {
     rc = vless_parse_url("hysteria2://pw@h:443?qp=%7B%22a%22%3A1%7D%00junk", &ln);
     check_n("a_link_qp_with_a_nul_makes_no_node: rc", 1, rc);
     check("a_link_qp_with_a_nul_makes_no_node: why", "qp does not parse", ln.skip_reason);
+}
+
+static void t_legacy_udphop(void) {
+    struct {
+        const char *name, *settings, *ports, *why;
+        unsigned from, to;
+        uint8_t mode;
+        uint16_t port;
+    } row[] = {
+        { "range+range", "{\"ports\":\"20000-20010\",\"interval\":\"10-30\"}", "20000-20010", NULL, 10, 30, HY2_HOP_REMOTE, 20000 },
+        { "number interval", "{\"ports\":\"20000-20010\",\"interval\":20}", "20000-20010", NULL, 20, 20, HY2_HOP_REMOTE, 20000 },
+        { "string interval", "{\"ports\":\"20000-20010\",\"interval\":\"7\"}", "20000-20010", NULL, 7, 7, HY2_HOP_REMOTE, 20000 },
+        { "number port", "{\"ports\":443,\"interval\":\"7\"}", "", NULL, 7, 7, HY2_HOP_REMOTE, 443 },
+        { "reversed interval", "{\"ports\":\"20000-20010\",\"interval\":\"30-10\"}", "20000-20010", NULL, 10, 30, HY2_HOP_REMOTE, 20000 },
+        { "missing interval", "{\"ports\":\"20000-20010\"}", "20000-20010", NULL, 0, 0, HY2_HOP_REMOTE, 20000 },
+        { "spaced ports", "{\"ports\":\"20000-20010, 30000\",\"interval\":\"9\"}", "20000-20010,30000", NULL, 9, 9, HY2_HOP_REMOTE, 20000 },
+        { "bad port zero", "{\"ports\":\"0\"}", "", NULL, 0, 0, 0, 443 },
+        { "bad port text", "{\"ports\":\"abc\",\"interval\":9}", "", NULL, 0, 0, 0, 443 },
+        { "bad interval low", "{\"ports\":\"20000-20010\",\"interval\":4}", "", NULL, 0, 0, 0, 443 },
+        { "bad interval text", "{\"ports\":\"20000-20010\",\"interval\":\"9x\"}", "", NULL, 0, 0, 0, 443 },
+        { "not an object", "\"20000-20010\"", "", NULL, 0, 0, 0, 443 },
+    };
+    char b[200];
+    for (size_t i = 0; i < sizeof row / sizeof row[0]; i++) {
+        char js[1000];
+        snprintf(js, sizeof js, HXOK("{\"quicParams\":{\"udpHop\":%s}}"), row[i].settings);
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        size_t n = hs_parse(js, nodes, &st);
+        snprintf(b, sizeof b, "legacy udpHop %s", row[i].name);
+        if (row[i].why) {
+            check_n(b, 0, (long)n);
+            snprintf(b, sizeof b, "legacy udpHop %s: reason", row[i].name);
+            check(b, row[i].why, hs_reason(&st));
+            continue;
+        }
+        check_n(b, 1, (long)n);
+        snprintf(b, sizeof b, "legacy udpHop %s: ports", row[i].name);
+        check(b, row[i].ports, nodes[0].ports);
+        snprintf(b, sizeof b, "legacy udpHop %s: mode", row[i].name);
+        check_n(b, row[i].mode, nodes[0].hop_mode);
+        snprintf(b, sizeof b, "legacy udpHop %s: interval from", row[i].name);
+        check_n(b, row[i].from, nodes[0].hop_from);
+        snprintf(b, sizeof b, "legacy udpHop %s: interval to", row[i].name);
+        check_n(b, row[i].to, nodes[0].hop_to);
+        snprintf(b, sizeof b, "legacy udpHop %s: first port", row[i].name);
+        check_n(b, row[i].port, nodes[0].port);
+    }
+
+    static const char *const both[2] = {
+        "{\"quicParams\":{\"udpHop\":{\"ports\":\"10000-10010\",\"interval\":\"5-6\"}},"
+        "\"udp\":[{\"type\":\"udphop\",\"settings\":{\"mode\":\"intervalLocal\",\"remotePorts\":\"20000-20010\","
+        "\"interval\":\"9-10\"}}]}",
+        "{\"udp\":[{\"type\":\"udphop\",\"settings\":{\"mode\":\"intervalLocal\",\"remotePorts\":\"20000-20010\","
+        "\"interval\":\"9-10\"}}],\"quicParams\":{\"udpHop\":{\"ports\":\"10000-10010\",\"interval\":\"5-6\"}}}",
+    };
+    for (int i = 0; i < 2; i++) {
+        char js[1000];
+        snprintf(js, sizeof js, HXOK("%s"), both[i]);
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        size_t n = hs_parse(js, nodes, &st);
+        snprintf(b, sizeof b, "legacy udpHop vs udp mask order %d: one node", i);
+        check_n(b, 1, (long)n);
+        snprintf(b, sizeof b, "legacy udpHop vs udp mask order %d: mode", i);
+        check_n(b, HY2_HOP_LOCAL, nodes[0].hop_mode);
+        snprintf(b, sizeof b, "legacy udpHop vs udp mask order %d: ports", i);
+        check(b, "", nodes[0].ports);
+        snprintf(b, sizeof b, "legacy udpHop vs udp mask order %d: interval", i);
+        check_n(b, 9, nodes[0].hop_from);
+        snprintf(b, sizeof b, "legacy udpHop vs udp mask order %d: port", i);
+        check_n(b, 443, nodes[0].port);
+    }
 }
 
 static void t_hy2_sub_all(void) {
@@ -3938,6 +4017,7 @@ int main(void) {
     t_tt_links();
     t_hy2_sub_all();
     t_qp_all();
+    t_legacy_udphop();
     t_qp_node();
 
     printf("\n%d checks passed", g_pass);

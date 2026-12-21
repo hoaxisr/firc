@@ -569,10 +569,20 @@ static void xray_alpn(struct sj *j, struct sl_dl *d) {
 }
 
 
+struct hx_hop {
+    char ports[HY2_PORTS_CAP];
+    uint16_t first, from, to;
+    uint8_t mode, set, ip_n;
+    struct hopip ips[HOPIP_MAX];
+};
+
 struct hx {
     struct hy2_in in;
+    struct hx_hop modern, legacy;
     unsigned long sver, hver;
 };
+
+static int legacy_hop_read(const char *p, struct hx_hop *lg);
 
 static int hx_str(struct sj *j, char *buf, size_t cap, int *nul) {
     sj_ws(j);
@@ -787,9 +797,10 @@ static int qp_build(struct qp_vals *v, struct hy2_qp *out, char *why, size_t why
     if (qp_str_fail(v, QP_PROFILE, why, why_n, "unknown bbr profile")) return -1;
     qp_lower(v->str[QP_PROFILE]);
     const char *prof = v->str[QP_PROFILE];
-    if (*prof && strcmp(prof, "conservative") && strcmp(prof, "standard") && strcmp(prof, "aggressive"))
-        return bps_fail(why, why_n, "%s", "unknown bbr profile");
-    if (*prof) out->ignored |= HY2_QP_IGN_PROFILE;
+    if (!*prof || !strcmp(prof, "standard")) out->bbr_profile = HY2_BBR_STANDARD;
+    else if (!strcmp(prof, "conservative")) out->bbr_profile = HY2_BBR_CONSERVATIVE;
+    else if (!strcmp(prof, "aggressive")) out->bbr_profile = HY2_BBR_AGGRESSIVE;
+    else return bps_fail(why, why_n, "%s", "unknown bbr profile");
     if (qp_str_fail(v, QP_UP, why, why_n, NULL)) return -1;
     if (xray_bps(v->str[QP_UP], &out->up_bps, why, why_n)) return -1;
     if (qp_str_fail(v, QP_DOWN, why, why_n, NULL)) return -1;
@@ -830,7 +841,7 @@ static int qp_build(struct qp_vals *v, struct hy2_qp *out, char *why, size_t why
     out->no_pmtud = (uint8_t)v->b[QP_PMTUD - QP_DEBUG];
     if (v->b[0]) out->ignored |= HY2_QP_IGN_DEBUG;
     out->no_parrot = (uint8_t)v->b[QP_PARROT - QP_DEBUG];
-    if (v->b[QP_GSO - QP_DEBUG]) out->ignored |= HY2_QP_IGN_GSO;
+    out->no_gso = (uint8_t)v->b[QP_GSO - QP_DEBUG];
     if (v->i[2]) out->ignored |= HY2_QP_IGN_STREAMS;
     if (v->b[QP_SRESET - QP_DEBUG]) out->ignored |= HY2_QP_IGN_SRESET;
     return 0;
@@ -861,7 +872,10 @@ int hy2_qp_parse(const char *json, size_t n, struct hy2_qp *out, char *why, size
         return -1;
     }
     if (why_n && why[0]) return -1;
-    return qp_build(&v, out, why, why_n);
+    if (qp_build(&v, out, why, why_n)) return -1;
+    struct hx_hop lg;
+    if (legacy_hop_read(buf, &lg)) out->ignored |= HY2_QP_IGN_UDPHOP;
+    return 0;
 }
 
 static void hx_quic(struct sj *j, struct hx *h) {
@@ -877,6 +891,7 @@ static void hx_quic(struct sj *j, struct hx *h) {
     h->in.down_mbps = hy2_mbps(q.down_bps);
     h->in.qp = b;
     h->in.qp_n = (size_t)(j->p - b);
+    (void)legacy_hop_read(b, &h->legacy);
 }
 
 static void hx_salamander(struct sj *j, struct hx *h) {
@@ -895,51 +910,37 @@ static void hx_salamander(struct sj *j, struct hx *h) {
     hy2_in_secret(&h->in, h->in.obfs_pw, pw, strlen(pw), nul);
 }
 
-static int hx_ip_ok(const char *s) {
-    char a[48];
-    const char *sl = strchr(s, '/');
-    size_t l = sl ? (size_t)(sl - s) : strlen(s);
-    unsigned char buf[16];
-    if (l >= sizeof a) return 0;
-    memcpy(a, s, l);
-    a[l] = '\0';
-    int v6 = strchr(a, ':') != NULL;
-    if (inet_pton(v6 ? AF_INET6 : AF_INET, a, buf) != 1) return 0;
-    if (!sl) return 1;
-    const char *d = sl + 1;
-    size_t dl = strlen(d);
-    if (!dl || dl > 3 || (dl > 1 && d[0] == '0')) return 0;
-    for (size_t i = 0; i < dl; i++)
-        if (d[i] < '0' || d[i] > '9') return 0;
-    return atoi(d) <= (v6 ? 128 : 32);
-}
-
-static int hx_ips(struct sj *j, struct hy2_in *in) {
+static int hx_ips(struct sj *j, struct hy2_in *in, struct hx_hop *hop) {
     static const char notlist[] = "remoteIPs is not a list of addresses";
-    int f = 1, n = 0;
+    int f = 1;
+    hop->ip_n = 0;
     sj_ws(j);
     if (!strncmp(j->p, "null", 4)) { j->p += 4; return 0; }
     if (*j->p != '[') { sj_skip(j); hy2_in_fail(in, notlist); return 0; }
     while (sj_arr_next(j, &f) == 0) {
         char e[64];
+        struct hopip ip;
         sj_ws(j);
         if (*j->p != '"' || sj_str(j, e, sizeof e)) {
             sj_skip(j);
             hy2_in_fail(in, notlist);
-        } else if (!hx_ip_ok(e)) {
+        } else if (hopip_parse(e, &ip) != 0) {
             char why[96];
             size_t o = (size_t)snprintf(why, sizeof why, "invalid ip ");
             for (size_t i = 0; e[i] && o + 1 < sizeof why; i++)
                 why[o++] = (unsigned char)e[i] < 0x20 || e[i] == 0x7f ? '?' : e[i];
             why[o] = '\0';
             hy2_in_fail(in, why);
+        } else if (hop->ip_n < HOPIP_MAX) {
+            hop->ips[hop->ip_n++] = ip;
+        } else {
+            hy2_in_fail(in, "too many remoteIPs");
         }
-        n++;
     }
-    return n > 0;
+    return hop->ip_n > 0;
 }
-
-static void hx_udphop(struct sj *j, struct hx *h) {
+static void hx_udphop(struct sj *j, struct hx *h, struct hx_hop *hop) {
+    memset(hop, 0, sizeof *hop);
     int f = 1;
     char k[32], mode[48], iv[24] = "", ports[1024] = "";
     int have_mode = 0, bad_ports = 0, bad_iv = 0, nul = 0, long_ports = 0, ips = 0;
@@ -947,7 +948,7 @@ static void hx_udphop(struct sj *j, struct hx *h) {
     while (sj_obj_key(j, &f, k, sizeof k) == 0) {
         if (!strcasecmp(k, "mode")) have_mode = hx_str(j, mode, sizeof mode, &nul) == 0;
         else if (!strcasecmp(k, "interval")) bad_iv = hx_tok(j, iv, sizeof iv) != 0;
-        else if (!strcasecmp(k, "remoteIPs")) ips = hx_ips(j, &h->in);
+        else if (!strcasecmp(k, "remoteIPs")) ips = hx_ips(j, &h->in, hop);
         else if (!strcasecmp(k, "remotePorts")) {
             char raw[sizeof ports];
             bad_ports = hx_tok(j, raw, sizeof raw) != 0;
@@ -998,13 +999,75 @@ static void hx_udphop(struct sj *j, struct hx *h) {
     memset(&t, 0, sizeof t);
     if (!long_ports) hy2_in_ports(&t, ports, strlen(ports), "remotePorts");
     if (t.why[0] && (hops || strcmp(t.why, "port list too long"))) { hy2_in_fail(&h->in, t.why); return; }
-    if (hops) {
-        memcpy(h->in.ports, t.ports, sizeof t.ports);
-        h->in.first = t.first;
-    }
-    h->in.hop_mode = (uint8_t)(mb | (hops && ips ? HY2_HOP_IPS : 0u));
     const char *iw = bad_iv ? "interval is not a number or range" : hy2_interval(iv, &h->in.hop_from, &h->in.hop_to);
-    if (iw) hy2_in_fail(&h->in, iw);
+    if (iw) { hy2_in_fail(&h->in, iw); return; }
+    hop->mode = (uint8_t)(mb | (hops && ips ? HY2_HOP_IPS : 0u));
+    hop->from = h->in.hop_from;
+    hop->to = h->in.hop_to;
+    if (hops) {
+        memcpy(hop->ports, t.ports, sizeof t.ports);
+        hop->first = t.first;
+    }
+    if (!hops) hop->ip_n = 0;
+    hop->set = 1;
+}
+
+static int legacy_hop_read(const char *p, struct hx_hop *lg) {
+    struct sj j = { p };
+    int f = 1, bad = 0;
+    char k[32];
+    memset(lg, 0, sizeof *lg);
+    while (sj_obj_key(&j, &f, k, sizeof k) == 0) {
+        if (strcasecmp(k, "udpHop")) { sj_skip(&j); continue; }
+        sj_ws(&j);
+        lg->set = 0;
+        bad = 0;
+        if (!strncmp(j.p, "null", 4)) { j.p += 4; continue; }
+        if (*j.p != '{') { sj_skip(&j); bad = 1; continue; }
+        int fo = 1, bad_ports = 0, bad_iv = 0, long_ports = 0;
+        char hk[32], raw[HY2_PORTS_CAP] = "", ports[HY2_PORTS_CAP] = "", iv[24] = "";
+        while (sj_obj_key(&j, &fo, hk, sizeof hk) == 0) {
+            sj_ws(&j);
+            if (!strcasecmp(hk, "ports")) {
+                if (!strncmp(j.p, "null", 4)) { j.p += 4; raw[0] = ports[0] = '\0'; bad_ports = long_ports = 0; continue; }
+                bad_ports = hx_tok(&j, raw, sizeof raw) != 0;
+                ports[0] = '\0';
+                long_ports = !bad_ports && strlen(raw) + 1 >= sizeof raw;
+                size_t o = 0;
+                for (const char *q = raw; !bad_ports && *q; ) {
+                    const char *e = strchr(q, ','), *ie = e ? e : q + strlen(q), *ib = q;
+                    while (ib < ie && (*ib == ' ' || *ib == '\t' || *ib == '\n' || *ib == '\r' || *ib == '\v' || *ib == '\f')) ib++;
+                    while (ie > ib && (ie[-1] == ' ' || ie[-1] == '\t' || ie[-1] == '\n' || ie[-1] == '\r' || ie[-1] == '\v' || ie[-1] == '\f')) ie--;
+                    if (ie > ib && o + (size_t)(ie - ib) + 2 < sizeof ports) {
+                        if (o) ports[o++] = ',';
+                        memcpy(ports + o, ib, (size_t)(ie - ib));
+                        o += (size_t)(ie - ib);
+                    }
+                    if (!e) break;
+                    q = e + 1;
+                }
+                ports[o] = '\0';
+            } else if (!strcasecmp(hk, "interval")) {
+                if (!strncmp(j.p, "null", 4)) { j.p += 4; iv[0] = '\0'; bad_iv = 0; }
+                else bad_iv = hx_tok(&j, iv, sizeof iv) != 0;
+            } else sj_skip(&j);
+        }
+        if (bad_ports || long_ports) { bad = 1; continue; }
+        struct hy2_in t;
+        memset(&t, 0, sizeof t);
+        hy2_in_ports(&t, ports, strlen(ports), "udpHop ports");
+        if (t.why[0]) { bad = 1; continue; }
+        uint16_t from = 0, to = 0;
+        if (bad_iv || hy2_interval(iv, &from, &to)) { bad = 1; continue; }
+        if (!t.first) continue;
+        memcpy(lg->ports, t.ports, sizeof t.ports);
+        lg->first = t.first;
+        lg->mode = HY2_HOP_REMOTE;
+        lg->from = from;
+        lg->to = to;
+        lg->set = 1;
+    }
+    return bad ? -1 : 0;
 }
 
 static void hx_udp(struct sj *j, struct hx *h) {
@@ -1030,7 +1093,7 @@ static void hx_udp(struct sj *j, struct hx *h) {
             else hx_salamander(&s, h);
         } else if (!strcasecmp(type, "udphop")) {
             if (hop++) hy2_in_fail(&h->in, "finalmask udp udphop twice is not supported");
-            else hx_udphop(&s, h);
+            else hx_udphop(&s, h, &h->modern);
         } else {
             char why[96], t[24];
             snprintf(why, sizeof why, "finalmask udp %s is not supported", shown(type, t, sizeof t));
@@ -1050,10 +1113,23 @@ static void hx_finalmask(const char *p, struct hx *h) {
     }
 }
 
+static void hx_hops_done(struct hx *h) {
+    const struct hx_hop *hop = h->modern.set ? &h->modern : h->legacy.set ? &h->legacy : NULL;
+    if (!hop) return;
+    memcpy(h->in.ports, hop->ports, sizeof hop->ports);
+    h->in.first = hop->first;
+    h->in.hop_mode = hop->mode;
+    h->in.hop_from = hop->from;
+    h->in.hop_to = hop->to;
+    h->in.hop_ip_n = (hop->mode & HY2_HOP_IPS) ? hop->ip_n : 0;
+    if (h->in.hop_ip_n) memcpy(h->in.hop_ips, hop->ips, h->in.hop_ip_n * sizeof hop->ips[0]);
+}
+
 void hy2_in_finalmask(const char *json, struct hy2_in *in) {
     struct hx h;
     memset(&h, 0, sizeof h);
     hx_finalmask(json, &h);
+    hx_hops_done(&h);
     *in = h.in;
 }
 
@@ -1603,6 +1679,7 @@ static int xray_outbound(struct sj *j, struct vless_node *n) {
         snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria needs network hysteria");
     else if (strcmp(n->security, "tls"))
         snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria needs security tls");
+    hx_hops_done(&h);
     hy2_apply(n, &h.in);
     return 1;
 }

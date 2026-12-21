@@ -18,6 +18,8 @@ int tcg_issue(struct tcg_key *subj, const char *cn, const char *org, int is_ca,
               unsigned char *der, size_t cap, size_t *der_n);
 int tcg_issue_ip4(struct tcg_key *subj, const char *cn, const unsigned char ip4[4], struct tcg_key *ikey,
                   const unsigned char *issuer_der, size_t issuer_n, unsigned char *der, size_t cap, size_t *der_n);
+int tcg_issue_ip6(struct tcg_key *subj, const char *cn, const unsigned char ip6[16], struct tcg_key *ikey,
+                  const unsigned char *issuer_der, size_t issuer_n, unsigned char *der, size_t cap, size_t *der_n);
 int tcg_der_to_pem(const unsigned char *der, size_t n, char *pem, size_t cap);
 /* ECDSA signature over a ready SHA-256 digest, DER (r, s). */
 int tcg_sign_sha256(struct tcg_key *k, const unsigned char digest[32],

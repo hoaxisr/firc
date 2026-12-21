@@ -49,7 +49,7 @@ struct link {
     struct qc_stats st;
     struct hy2loss loss;
     uint64_t wait[3];
-    unsigned ign, unparroted;
+    unsigned ign, unparroted, capped;
     uint16_t port;
     struct hy2_sess *head, *tail;
     struct tslot *tab;
@@ -377,32 +377,80 @@ static void loss_say(const struct link *l, uint64_t now) {
             (unsigned long long)l->loss.run_sent);
 }
 
+static const char *bbr_profile_name(unsigned p) {
+    return p == HY2_BBR_CONSERVATIVE ? "conservative" : p == HY2_BBR_AGGRESSIVE ? "aggressive" : "standard";
+}
+
+static void put_hop(char *b, size_t n, size_t *k, const struct vless_node *nd) {
+    unsigned mode = nd->hop_mode & (HY2_HOP_LOCAL | HY2_HOP_REMOTE | HY2_HOP_ONCE | HY2_HOP_IPS);
+    if (!mode) return;
+    static const struct { unsigned bit; const char *name; } words[] = {
+        { HY2_HOP_LOCAL, "local" }, { HY2_HOP_REMOTE, "remote" }, { HY2_HOP_ONCE, "once" }, { HY2_HOP_IPS, "ips" },
+    };
+    put(b, n, k, ", hop ");
+    int first = 1;
+    for (unsigned i = 0; i < sizeof words / sizeof words[0]; i++)
+        if (mode & words[i].bit) {
+            put(b, n, k, "%s%s", first ? "" : "+", words[i].name);
+            first = 0;
+        }
+    if ((mode & (HY2_HOP_REMOTE | HY2_HOP_ONCE)) && nd->ports[0]) put(b, n, k, " ports %s", nd->ports);
+    if ((mode & HY2_HOP_IPS) && nd->hop_ips) {
+        struct hopip ips[HOPIP_MAX];
+        unsigned cnt = 0;
+        if (hy2_ips_load(nd->hop_ips, ips, HOPIP_MAX, &cnt) == 0) put(b, n, k, " %u prefixes", cnt);
+    }
+    if ((mode & (HY2_HOP_LOCAL | HY2_HOP_REMOTE)) && (nd->hop_from || nd->hop_to)) {
+        if (nd->hop_from == nd->hop_to) put(b, n, k, " every %u s", (unsigned)nd->hop_from);
+        else put(b, n, k, " every %u-%u s", (unsigned)nd->hop_from, (unsigned)nd->hop_to);
+    }
+}
+
 static void ready_say(const struct link *l) {
     static const char *const keys[] = { "bbrProfile", "debug", "initStreamReceiveWindow", "maxStreamReceiveWindow",
                                         "initConnectionReceiveWindow", "maxConnectionReceiveWindow", "maxIdleTimeout",
-                                        "disableGSO", "maxIncomingStreams", "disableStatelessReset" };
+                                        "disableGSO", "maxIncomingStreams", "disableStatelessReset", "udpHop" };
     const struct vless_node *n = l->node;
     char nm[sizeof n->name], b[640];
     size_t k = 0;
     const char *sep = ", not applied: ";
     uint64_t tx;
     int cc = hy2c_cc(l->c, &tx);
+    struct qc_stats st;
+    hy2c_stats(l->c, &st);
     put(b, sizeof b, &k, "hysteria2 %s: link ready", clean(n->name, nm, sizeof nm));
     size_t cut_from = k;
     put(b, sizeof b, &k, " on port %u", (unsigned)l->port);
     size_t cut_to = k;
     put(b, sizeof b, &k, ", up ");
     if (cc == QC_CC_BRUTAL) put(b, sizeof b, &k, "brutal %llu B/s", (unsigned long long)tx);
-    else put(b, sizeof b, &k, "%s", cc == QC_CC_RENO ? "reno" : "bbr");
+    else if (cc == QC_CC_RENO) put(b, sizeof b, &k, "reno");
+    else put(b, sizeof b, &k, "bbr %s", bbr_profile_name(st.bbr_profile));
     if (l->rx_asked) put(b, sizeof b, &k, ", down asked %llu B/s", (unsigned long long)l->rx_asked);
     else put(b, sizeof b, &k, ", down asked nothing");
+    put(b, sizeof b, &k, ", stream window %llu..%llu, connection %llu..%llu, idle %u s, ",
+        (unsigned long long)st.rx_stream_window, (unsigned long long)st.rx_stream_ceiling,
+        (unsigned long long)st.rx_conn_window, (unsigned long long)st.rx_conn_ceiling, st.idle_ms / 1000u);
+    if (st.keepalive_ms) put(b, sizeof b, &k, "keepalive %u s", st.keepalive_ms / 1000u);
+    else put(b, sizeof b, &k, "keepalive off");
+    put(b, sizeof b, &k, ", GSO %s", st.no_gso ? "off" : "on");
+    put_hop(b, sizeof b, &k, n);
     unsigned m = (l->ign & 3u) | l->unparroted << 2 | (l->ign >> 3) << 7;
     for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++)
         if (m & 1u << i) {
             put(b, sizeof b, &k, "%s%s", sep, keys[i]);
             sep = ", ";
         }
-    if (n->hop_mode & HY2_HOP_IPS) put(b, sizeof b, &k, "%sremoteIPs", sep);
+    if (l->capped) {
+        static const char *const cap_keys[] = { "initStreamReceiveWindow", "maxStreamReceiveWindow",
+                                                "initConnectionReceiveWindow", "maxConnectionReceiveWindow" };
+        sep = ", capped: ";
+        for (unsigned i = 0; i < 4; i++)
+            if (l->capped & 1u << i) {
+                put(b, sizeof b, &k, "%s%s", sep, cap_keys[i]);
+                sep = ", ";
+            }
+    }
     if (said_new(n, 0, b, cut_from, cut_to)) fprintf(stderr, "tunvless[info]: %s\n", b);
 }
 
@@ -441,6 +489,7 @@ static void stats_say(struct link *l, uint64_t now) {
     if (s->bbr_state)
         put(b, sizeof b, &k, " bbr %s bw %llu pace %llu", s->bbr_state, (unsigned long long)s->bbr_bw,
             (unsigned long long)s->pacing_bps);
+    if (s->cc == QC_CC_BBR) put(b, sizeof b, &k, " profile %s", bbr_profile_name((unsigned)s->bbr_profile));
     fprintf(stderr, "tunvless[debug]: %s\n", b);
 }
 
@@ -619,7 +668,8 @@ static int link_open(const struct vless_node *n, const struct xc_ref *ref, struc
     unsigned i = 0;
     while (i < MUX_HY2_LINKS && g_t->l[i].state != L_FREE) i++;
     if (i == MUX_HY2_LINKS) return HY2_ELINKS;
-    if (!is_ip(n->host) && transport_pin_count(n->host) <= 0) {
+    int hop_ips = (n->hop_mode & HY2_HOP_IPS) && (n->hop_mode & (HY2_HOP_REMOTE | HY2_HOP_ONCE)) && n->hop_ips && n->hop_ips[0];
+    if (!is_ip(n->host) && !hop_ips && transport_pin_count(n->host) <= 0) {
         s->why_rc = HY2_EDIAL;
         snprintf(s->why, sizeof s->why, "no pinned address for %s", n->host);
         return HY2_EDIAL;
@@ -653,6 +703,7 @@ static int link_open(const struct vless_node *n, const struct xc_ref *ref, struc
     l->rx_asked = cfg.c.rx_bps;
     l->ign = cfg.qp_ignored;
     l->unparroted = cfg.qp_unparroted;
+    l->capped = cfg.qp_capped;
     l->ref = ref ? *ref : (struct xc_ref){ n, -1, 0 };
     l->started = g_t->now;
     l->state = L_DIAL;
@@ -1116,6 +1167,13 @@ int hy2d_link_dead(const struct hy2_sess *s) {
     const struct link *l = link_of(s);
     return l && l->state == L_DEAD;
 }
+void hy2d_said_reset(void) {
+    pthread_mutex_lock(&g_said_mu);
+    memset(g_said, 0, sizeof g_said);
+    g_said_rr = 0;
+    pthread_mutex_unlock(&g_said_mu);
+}
+
 void hy2d_loss_said_reset(void) {
     memset(g_loss_said, 0, sizeof g_loss_said);
     g_loss_rr = 0;

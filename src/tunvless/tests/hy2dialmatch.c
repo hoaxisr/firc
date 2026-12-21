@@ -702,6 +702,7 @@ static void a_silence_cut_is_reported_as_a_failed_dial(void) {
     uint16_t port = peer_start(0, 0);
     struct vless_node n;
     node_make(&n, "127.0.0.1", port);
+    n.qp = "{\"keepAlivePeriod\":10}";
     check("silence cut: flow ready", 0, ready_flow(1, &n, "10.0.0.95", 80, 0));
     g_sk[1].auto_rd = 1;
     check("silence cut: 100 bytes go", SEND_OK, fl_send(1, g_pat, 100));
@@ -772,7 +773,17 @@ static unsigned err_lines(const char *e, const char *line, int whole) {
 
 static unsigned g_ready_mode;
 
+static void gso_expect_env(char *line) {
+    if (!g_nb) return;
+    char *p = strstr(line, "GSO on");
+    if (!p) return;
+    size_t tail = strlen(p + 6) + 1;
+    memmove(p + 7, p + 6, tail);
+    memcpy(p, "GSO off", 7);
+}
+
 static void ready_line_round(const char *name, const char *shown, const char *qp, const char *rx, const char *want_tail) {
+    hy2d_said_reset();
     begin();
     uint16_t port = peer_start(0, 0);
     if (rx) {
@@ -786,6 +797,7 @@ static void ready_line_round(const char *name, const char *shown, const char *qp
     n.hop_mode = (uint8_t)g_ready_mode;
     char b[400], want[400];
     snprintf(want, sizeof want, "tunvless[info]: hysteria2 %s: link ready on port %u, %s", shown, port, want_tail);
+    gso_expect_env(want);
     err_open();
     int rc = ready_flow(1, &n, "10.0.0.1", 80, 0);
     const char *e = err_close();
@@ -798,29 +810,40 @@ static void ready_line_round(const char *name, const char *shown, const char *qp
     end();
 }
 
+#define R_WIN_DEFAULT "stream window 6291456..8388608, connection 15728640..20971520, idle 30 s, keepalive 10 s"
+#define R_BBR_DEFAULT "up bbr standard, down asked nothing, " R_WIN_DEFAULT ", GSO on"
+
 static void a_ready_link_says_how_it_sends(void) {
     ready_line_round("N1", "N1", "{\"brutalUp\":\"100 mbps\",\"brutalDown\":\"50 mbps\",\"disableGSO\":true}", "10000000",
-                     "up brutal 10000000 B/s, down asked 6553600 B/s, not applied: disableGSO");
+                     "up brutal 10000000 B/s, down asked 6553600 B/s, " R_WIN_DEFAULT ", GSO off");
     ready_line_round("N1", "N1", "{\"initConnectionReceiveWindow\":1048576}", NULL,
-                     "up bbr, down asked nothing, not applied: initConnectionReceiveWindow");
+                     R_BBR_DEFAULT ", not applied: initConnectionReceiveWindow");
     ready_line_round("N1", "N1", "{\"maxStreamReceiveWindow\":1048576}", NULL,
-                     "up bbr, down asked nothing, not applied: maxStreamReceiveWindow");
-    ready_line_round("N1", "N1", NULL, NULL, "up bbr, down asked nothing");
-    ready_line_round("a\nb", "a b", NULL, NULL, "up bbr, down asked nothing");
-    ready_line_round("N1", "N1", "{\"congestion\":\"reno\",\"brutalDown\":\"40 mbps\"}", NULL, "up reno, down asked 5242880 B/s");
+                     "up bbr standard, down asked nothing, stream window 6291456..6291456, connection 15728640..20971520, "
+                     "idle 30 s, keepalive 10 s, GSO on, not applied: maxStreamReceiveWindow");
+    ready_line_round("N1", "N1", NULL, NULL, R_BBR_DEFAULT);
+    ready_line_round("N1", "N1", "{\"disableChromeParrot\":true,\"maxIdleTimeout\":60,\"keepAlivePeriod\":25}", NULL,
+                     "up bbr standard, down asked nothing, stream window 8388608..8388608, connection 20971520..20971520, "
+                     "idle 60 s, keepalive 25 s, GSO on");
+    ready_line_round("a\nb", "a b", NULL, NULL, R_BBR_DEFAULT);
+    ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"abc\"}}", NULL, R_BBR_DEFAULT ", not applied: udpHop");
+    ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"20000-20010\",\"interval\":9}}", NULL, R_BBR_DEFAULT);
+    ready_line_round("N1", "N1", "{\"congestion\":\"reno\",\"brutalDown\":\"40 mbps\"}", NULL,
+                     "up reno, down asked 5242880 B/s, " R_WIN_DEFAULT ", GSO on");
     ready_line_round("N1", "N1",
                      "{\"maxConnectionReceiveWindow\":67108864,\"debug\":true,\"maxIdleTimeout\":60,"
                      "\"initStreamReceiveWindow\":1048576,\"maxIncomingStreams\":64,\"bbrProfile\":\"aggressive\","
                      "\"disableStatelessReset\":true,\"disableGSO\":true}",
                      NULL,
-                     "up bbr, down asked nothing, not applied: bbrProfile, debug, initStreamReceiveWindow, "
-                     "maxConnectionReceiveWindow, maxIdleTimeout, disableGSO, maxIncomingStreams, disableStatelessReset");
+                     "up bbr aggressive, down asked nothing, " R_WIN_DEFAULT ", GSO off, not applied: debug, "
+                     "initStreamReceiveWindow, maxIdleTimeout, maxIncomingStreams, disableStatelessReset, "
+                     "capped: maxConnectionReceiveWindow");
     g_ready_mode = HY2_HOP_REMOTE | HY2_HOP_IPS;
-    ready_line_round("N1", "N1", NULL, NULL, "up bbr, down asked nothing, not applied: remoteIPs");
+    ready_line_round("N1", "N1", NULL, NULL, R_BBR_DEFAULT ", hop remote+ips");
     ready_line_round("N1", "N1", "{\"disableGSO\":true,\"bbrProfile\":\"aggressive\"}", NULL,
-                     "up bbr, down asked nothing, not applied: bbrProfile, disableGSO, remoteIPs");
+                     "up bbr aggressive, down asked nothing, " R_WIN_DEFAULT ", GSO off, hop remote+ips");
     g_ready_mode = HY2_HOP_REMOTE;
-    ready_line_round("N1", "N1", NULL, NULL, "up bbr, down asked nothing");
+    ready_line_round("N1", "N1", NULL, NULL, R_BBR_DEFAULT ", hop remote");
     g_ready_mode = 0;
     begin();
     uint16_t port = peer_start(0, 0);
@@ -835,9 +858,15 @@ static void a_ready_link_says_how_it_sends(void) {
     g_script_n = 0;
     uint32_t (*saved)(void) = g_hy2_rand;
     g_hy2_rand = script_rand;
-    char want[200], want2[200];
-    snprintf(want, sizeof want, "tunvless[info]: hysteria2 N2: link ready on port %u, up bbr, down asked nothing", port);
-    snprintf(want2, sizeof want2, "tunvless[info]: hysteria2 N2: link ready on port %u, up bbr, down asked nothing", other);
+    char want[400], want2[400];
+    snprintf(want, sizeof want, "tunvless[info]: hysteria2 N2: link ready on port %u, %s", port, R_BBR_DEFAULT);
+    size_t wl = strlen(want);
+    snprintf(want + wl, sizeof want - wl, ", hop local+remote ports %u,%u", port, other);
+    snprintf(want2, sizeof want2, "tunvless[info]: hysteria2 N2: link ready on port %u, %s", other, R_BBR_DEFAULT);
+    wl = strlen(want2);
+    snprintf(want2 + wl, sizeof want2 - wl, ", hop local+remote ports %u,%u", port, other);
+    gso_expect_env(want);
+    gso_expect_env(want2);
     err_open();
     int r1 = ready_flow(1, &n, "10.0.0.1", 80, 0);
     unsigned li = last_link();
@@ -866,6 +895,7 @@ static void a_cut_link_is_named_once(void) {
     struct vless_node n;
     node_make(&n, "127.0.0.1", port);
     snprintf(n.name, sizeof n.name, "N1");
+    n.qp = "{\"keepAlivePeriod\":10}";
     err_open();
     int r = ready_flow(1, &n, "10.0.0.95", 80, 0);
     g_sk[1].auto_rd = 1;
@@ -1045,8 +1075,9 @@ static void stats_round(const char *name, const char *shown, const char *qp, con
                      (unsigned long long)(after.bytes_acked - before.bytes_acked),
                      (unsigned long long)(after.bytes_recv - before.bytes_recv));
     if (!strcmp(cc, "bbr"))
-        snprintf(want + k, sizeof want - (size_t)k, " bbr %s bw %llu pace %llu", after.bbr_state ? after.bbr_state : "",
-                 (unsigned long long)after.bbr_bw, (unsigned long long)after.pacing_bps);
+        snprintf(want + k, sizeof want - (size_t)k, " bbr %s bw %llu pace %llu profile standard",
+                 after.bbr_state ? after.bbr_state : "", (unsigned long long)after.bbr_bw,
+                 (unsigned long long)after.pacing_bps);
     snprintf(b, sizeof b, "stats %s: the third second's line holds that second only", cc);
     check(b, 1, err_lines(e, want, 1));
     snprintf(b, sizeof b, "stats %s: its sent bytes cover the 3000 sent", cc);
@@ -1315,6 +1346,24 @@ static void a_hopping_link_charges_its_fds_until_freed(void) {
     end();
 }
 
+static void mixed_remote_ips_fall_back_to_the_next_family(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    n.hop_mode = HY2_HOP_REMOTE | HY2_HOP_IPS;
+    n.hop_ips = "2001:db8::/120,127.0.0.1/32";
+    g_prep = 0;
+    g_prep_fail_at = 1;
+    int r1 = ready_flow(1, &n, "10.0.0.10", 80, 0);
+    g_prep_fail_at = 0;
+    int r2 = ready_flow(2, &n, "10.0.0.11", 80, 0);
+    check("remoteIPs fallback: the IPv6 candidate fails to open", 1, r1 != 0);
+    check("remoteIPs fallback: the next dial becomes ready on IPv4", 0, r2);
+    check("remoteIPs fallback: both candidates were prepared", 1, g_prep >= 2);
+    end();
+}
+
 static void a_hopping_link_prepares_a_socket_per_hop(void) {
     uint32_t (*saved)(void) = g_hy2_rand;
     g_hy2_rand = script_rand;
@@ -1535,6 +1584,7 @@ static void a_slow_client_holds_the_stream_window(void) {
     g_p[0].send_bytes = 4 * MIB;
     struct vless_node n;
     node_make(&n, "127.0.0.1", port);
+    n.qp = "{\"disableChromeParrot\":true,\"initStreamReceiveWindow\":2097152,\"maxStreamReceiveWindow\":2097152}";
     check("slow client: flow ready", 0, ready_flow(1, &n, "10.0.0.6", 80, 0));
     check("slow client: stream opens", SEND_OK, fl_send(1, NULL, 0));
     check("slow client: the window fills", 1, PUMP_UNTIL(hy2d_rx_held(&g_s[1]) >= HELD_FULL));
@@ -1873,6 +1923,7 @@ static void one_full_stream_window_does_not_stop_another_flow(void) {
     uint16_t port = peer_start(0, 0);
     struct vless_node n;
     node_make(&n, "127.0.0.1", port);
+    n.qp = "{\"disableChromeParrot\":true,\"initStreamReceiveWindow\":2097152,\"maxStreamReceiveWindow\":2097152}";
     check("two flows: A ready", 0, ready_flow(1, &n, "10.0.0.30", 80, 0));
     check("two flows: A opens", SEND_OK, fl_send(1, NULL, 0));
     check("two flows: the peer answered A", 1, PUMP_UNTIL(peer_st(0, "10.0.0.30:80") && peer_st(0, "10.0.0.30:80")->responded));
@@ -1893,6 +1944,7 @@ static void four_stopped_readers_do_not_stop_a_fifth_flow(void) {
     uint16_t port = peer_start(0, 0);
     struct vless_node n;
     node_make(&n, "127.0.0.1", port);
+    n.qp = "{\"disableChromeParrot\":true,\"initStreamReceiveWindow\":2097152,\"maxStreamReceiveWindow\":2097152}";
     const char *ip[4] = { "10.0.0.32", "10.0.0.33", "10.0.0.34", "10.0.0.36" };
     for (int i = 0; i < 4; i++) {
         char a[32];
@@ -2400,6 +2452,7 @@ int main(void) {
     a_dead_link_is_freed_outside_callbacks_and_redialed();
     one_prepared_socket_per_link();
     a_hopping_link_charges_its_fds_until_freed();
+    mixed_remote_ips_fall_back_to_the_next_family();
     a_hopping_link_prepares_a_socket_per_hop();
     a_failed_hop_is_said_once();
     a_silence_cut_is_reported_as_a_failed_dial();
