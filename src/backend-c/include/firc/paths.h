@@ -124,6 +124,9 @@
 #ifndef FIRC_TUNNELS_PATH
 #define FIRC_TUNNELS_PATH FIRC_APP_CONF_DIR "/tunnels.yaml"
 #endif
+#ifndef FIRC_DISABLED_PATH
+#define FIRC_DISABLED_PATH FIRC_APP_CONF_DIR "/disabled"
+#endif
 #ifndef FIRC_FIELDS_STATE_PATH
 #define FIRC_FIELDS_STATE_PATH FIRC_APP_RUN_DIR "/fields.state"
 #endif
@@ -143,6 +146,12 @@ static inline const char *firc_hwid_path(void)
 {
     const char *p = getenv("FIRC_HWID_PATH");
     return p != NULL && p[0] != 0 ? p : FIRC_HWID_PATH;
+}
+
+static inline const char *firc_disabled_path(void)
+{
+    const char *p = getenv("FIRC_DISABLED");
+    return p != NULL && p[0] != 0 ? p : FIRC_DISABLED_PATH;
 }
 
 #endif

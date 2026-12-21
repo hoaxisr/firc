@@ -27,7 +27,7 @@ typedef struct firc_resolve_route {
     char group_name[64];
     char iface[16];
     bool blackhole;
-    uint32_t mark; /* 0: not in the kernel */
+    uint32_t mark;
     bool v6;
     bool ktcp;
     firc_resolve_source_t source;
@@ -40,6 +40,7 @@ typedef struct firc_resolve_route {
     bool no_fallback;
     bool doh_dropped;
     bool dot_dropped;
+    bool fetch;
     uint64_t gen;
 } firc_resolve_route_t;
 
@@ -47,6 +48,8 @@ bool firc_resolve_route_usable(const firc_resolve_route_t *r);
 
 typedef struct firc_resolve_input {
     const firc_group_t *group;
+    firc_id_t fetch_id;
+    const char *fetch_target;
     const char *iface;
     uint32_t mark;
     bool blackhole;
@@ -97,6 +100,7 @@ firc_resolve_router_t *firc_resolve_router_new(firc_dns_pipeline_t *pipeline);
 void firc_resolve_router_free(firc_resolve_router_t *r);
 /* Takes t->items and zeroes *t. Loop thread. */
 void firc_resolve_router_publish(firc_resolve_router_t *r, firc_resolve_table_t *t);
+void firc_resolve_router_drop_fetch(firc_resolve_router_t *r);
 const firc_resolve_table_t *firc_resolve_router_table(const firc_resolve_router_t *r);
 bool firc_resolve_router_route(const firc_resolve_router_t *r, firc_id_t id, firc_resolve_route_t *out);
 

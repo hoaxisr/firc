@@ -36,6 +36,7 @@
 #include "firc/tunnels.h"
 #include "firc/tunnels_api.h"
 #include "firc/tunrun.h"
+#include "firc/utf8.h"
 #include "firc/tunsubs.h"
 #include "firc/version.h"
 
@@ -2461,6 +2462,119 @@ TEST a_put_dropping_a_fetch_target_is_refused_naming_the_source(void)
     PASS();
 }
 
+#define LIST_TUNS                                                                                   \
+    "tunnels:\n  - id: a\n    device: tunvless1\n    enable: false\n"                               \
+    "  - id: b\n    device: tunvless2\n    enable: false\n"
+
+static void add_fetching_group(hx_t *h, const char *name, const char *via)
+{
+    firc_group_t *g = firc_group_new();
+    g->id = test_random_id();
+    g->enable = false;
+    (void)firc_strset(&g->name, name);
+    (void)firc_strset(&g->iface, "eth0");
+    firc_group_list_t *l = firc_group_list_new();
+    l->id = test_random_id();
+    (void)firc_strset(&l->url, "https://a.example/list");
+    snprintf(l->fetch_via, sizeof l->fetch_via, "%s", via);
+    (void)firc_group_add_list(g, l);
+    (void)firc_app_add_group(h->app, g);
+}
+
+#define EURO_NAME "x" "\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac"
+
+static void add_long_named_group(hx_t *h)
+{
+    add_fetching_group(h, EURO_NAME, "b");
+}
+
+static void add_iface_groups(hx_t *h)
+{
+    add_fetching_group(h, "held-dev", "iface:tunvless2");
+    add_fetching_group(h, "by-dev", "iface:tunvless5");
+    add_fetching_group(h, "by-eth", "iface:eth9");
+}
+
+static void add_list_groups(hx_t *h)
+{
+    add_fetching_group(h, "lister", "b");
+    add_fetching_group(h, "by-group", "group");
+    add_fetching_group(h, "by-iface", "iface:eth9");
+    add_fetching_group(h, "stale", "zz");
+}
+
+TEST a_put_dropping_a_tunnel_a_list_fetches_through_is_refused(void)
+{
+    ASSERT(hx_start(LIST_TUNS, 0) != NULL);
+    on_loop(g_hx, add_list_groups);
+    char before[4096], after[4096];
+    ASSERT(slurp(g_hx->path, before, sizeof before) > 0);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"a\",\"device\":\"tunvless1\",\"enable\":false}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"group lister fetches a list through tunnel b\",\"field\":\"tunnels\","
+                          "\"tunnel\":null}"));
+    cJSON_Delete(ans);
+    slurp(g_hx->path, after, sizeof after);
+    ASSERT_STR_EQ(before, after);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT_EQ(2, cJSON_GetArraySize(at(ans, "tunnels")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST a_put_keeping_it_is_accepted(void)
+{
+    ASSERT(hx_start(LIST_TUNS, 0) != NULL);
+    on_loop(g_hx, add_list_groups);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, put_field_error("{\"id\":\"b\",\"device\":\"tunvless2\",\"enable\":false}", &ans));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT_EQ(1, cJSON_GetArraySize(at(ans, "tunnels")));
+    ASSERT_STR_EQ("b", cJSON_GetStringValue(at(cJSON_GetArrayItem(at(ans, "tunnels"), 0), "id")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST a_refusal_clamps_a_long_group_name_on_a_character(void)
+{
+    ASSERT(hx_start(LIST_TUNS, 0) != NULL);
+    on_loop(g_hx, add_long_named_group);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"a\",\"device\":\"tunvless1\",\"enable\":false}", &ans));
+    const char *why = cJSON_GetStringValue(at(ans, "error"));
+    ASSERT(why != NULL);
+    ASSERT(firc_utf8_valid(why));
+    ASSERT_STR_EQ("group x" "\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac" " fetches a list through tunnel b",
+                  why);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST a_put_giving_a_tunnel_the_device_a_list_names_is_refused(void)
+{
+    ASSERT(hx_start(LIST_TUNS, 0) != NULL);
+    on_loop(g_hx, add_iface_groups);
+    char before[4096], after[4096];
+    ASSERT(slurp(g_hx->path, before, sizeof before) > 0);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"a\",\"device\":\"tunvless1\",\"enable\":false},"
+                                   "{\"id\":\"b\",\"device\":\"tunvless2\",\"enable\":false},"
+                                   "{\"id\":\"c\",\"device\":\"tunvless5\",\"enable\":false}",
+                                   &ans));
+    ASSERT(same_json(ans, "{\"error\":\"group by-dev fetches a list through interface tunvless5, which becomes "
+                          "tunnel c's device: use the tunnel id\",\"field\":\"tunnels\",\"tunnel\":null}"));
+    cJSON_Delete(ans);
+    slurp(g_hx->path, after, sizeof after);
+    ASSERT_STR_EQ(before, after);
+    ASSERT_EQ(200, put_field_error("{\"id\":\"a\",\"device\":\"tunvless1\",\"enable\":false},"
+                                   "{\"id\":\"b\",\"device\":\"tunvless2\",\"enable\":false},"
+                                   "{\"id\":\"c\",\"device\":\"tunvless6\",\"enable\":false}",
+                                   &ans));
+    cJSON_Delete(ans);
+    PASS();
+}
+
 TEST the_state_names_why_a_fetch_route_is_down(void)
 {
     ASSERT(hx_start(VIA_TUN, 0) != NULL);
@@ -3154,6 +3268,10 @@ SUITE(tunnels_api)
     RUN_TEST(a_put_fetch_via_reaches_the_file);
     RUN_TEST(a_fetch_via_of_the_wrong_type_is_refused_with_its_field);
     RUN_TEST(a_put_dropping_a_fetch_target_is_refused_naming_the_source);
+    RUN_TEST(a_put_dropping_a_tunnel_a_list_fetches_through_is_refused);
+    RUN_TEST(a_put_keeping_it_is_accepted);
+    RUN_TEST(a_refusal_clamps_a_long_group_name_on_a_character);
+    RUN_TEST(a_put_giving_a_tunnel_the_device_a_list_names_is_refused);
     RUN_TEST(the_state_names_why_a_fetch_route_is_down);
     RUN_TEST(put_inbound_round_trips);
     RUN_TEST(put_inbound_not_in_link_refused);

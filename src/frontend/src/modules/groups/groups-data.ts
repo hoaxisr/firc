@@ -59,7 +59,7 @@ export function cloneGroupWithNewIds(group: Group): Group {
       id: randomId(),
       url: list.url,
       interval: list.interval,
-      ...(list.viaGroup ? { viaGroup: true } : {}),
+      fetchVia: list.fetchVia,
       lastUpdate: 0,
       rulesTotal: 0,
       sync: syncIdle(),
@@ -202,20 +202,39 @@ function onlyIface(iface: string | string[], name: string) {
   return iface === name || (Array.isArray(iface) && iface.length === 1 && iface[0] === name);
 }
 
+export function fetchesNothingThroughItself(iface: string | string[]) {
+  return [BLOCK, DNS, HOSTS].some((name) => onlyIface(iface, name));
+}
+
+export function effectiveFetchVia(iface: string | string[], list: { fetchVia?: string }) {
+  const via = list.fetchVia ?? "wan";
+  return via === "group" && fetchesNothingThroughItself(iface) ? "wan" : via;
+}
+
 export function withoutStaleRouting<
   T extends {
     interface: string | string[];
     cloudflare?: boolean;
-    lists?: { viaGroup?: boolean }[];
+    lists?: { fetchVia?: string }[];
   },
 >(group: T): T {
-  if ([BLOCK, DNS, HOSTS].every((name) => !onlyIface(group.interface, name))) return group;
+  if (!fetchesNothingThroughItself(group.interface)) return group;
   const { cloudflare: _cloudflare, lists, ...rest } = group;
   if (lists === undefined) return rest as T;
   return {
     ...rest,
-    lists: lists.map(({ viaGroup: _viaGroup, ...list }) => list),
+    lists: lists.map((list) => (list.fetchVia === "group" ? { ...list, fetchVia: "wan" } : list)),
   } as T;
+}
+
+export function refusedListRows<R extends { key: string; fetchVia: string }>(
+  error: string,
+  rows: R[],
+  missing: (row: R) => boolean,
+): string[] {
+  const named = /^group ".*" fetches a list through tunnel (\S+), which is not there$/s.exec(error);
+  const hit = named ? rows.filter((row) => row.fetchVia === named[1]) : [];
+  return (hit.length > 0 ? hit : rows.filter(missing)).map((row) => row.key);
 }
 
 export function withoutStaleAnswers<
@@ -239,7 +258,7 @@ export function withoutStale<
     block?: unknown;
     resolve?: object;
     cloudflare?: boolean;
-    lists?: { viaGroup?: boolean }[];
+    lists?: { fetchVia?: string }[];
     rules?: { answer?: string; type?: string }[];
   },
 >(group: T): T {

@@ -1,6 +1,7 @@
 #include "firc/models.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -404,11 +405,11 @@ bool firc_group_list_untried(const firc_group_list_t *l) { return !l->has_body_h
 
 firc_group_list_t *firc_group_list_new(void)
 {
-    /* calloc: zero is "nothing has happened yet" for sync state, error text, and progress */
     firc_group_list_t *l = calloc(1, sizeof(firc_group_list_t));
     if (l == NULL) {
         return NULL;
     }
+    snprintf(l->fetch_via, sizeof l->fetch_via, "wan");
     if (firc_strset(&l->url, "") != FIRC_OK) {
         free(l);
         return NULL;
@@ -1023,7 +1024,9 @@ const char *firc_group_via_check(const firc_group_t *g)
 {
     if (!firc_group_without_pool(g)) { return NULL; }
     for (size_t i = 0; i < g->n_lists; i++) {
-        if (g->lists[i]->via_group) { return "viaGroup is not for a list of a group whose interface is block, dns or hosts"; }
+        if (strcmp(g->lists[i]->fetch_via, "group") == 0) {
+            return "fetchVia group is not for a list of a group whose interface is block, dns or hosts";
+        }
     }
     return NULL;
 }

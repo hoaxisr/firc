@@ -450,9 +450,9 @@ test.describe("Group bulk actions", () => {
     await expect(bar(page).getByRole("status")).toHaveText("2 groups selected");
   });
 
-  test("a bulk Block by DNS over a group with a viaGroup list saves", async ({ page }) => {
+  test("a bulk Block by DNS over a group with a group-routed list saves", async ({ page }) => {
     const daemon = await setup(page, {
-      Unavailable: { cloudflare: true, lists: [{ ...LIST, viaGroup: true }] },
+      Unavailable: { cloudflare: true, lists: [{ ...LIST, fetchVia: "group" }] },
     });
     await page.route("**/system/interfaces", (route) =>
       route.fulfill({
@@ -471,7 +471,7 @@ test.describe("Group bulk actions", () => {
     const sent = daemon.puts[0].groups.find((g: any) => g.name === "Unavailable");
     expect(sent.interface).toBe("block");
     expect("cloudflare" in sent).toBe(false);
-    expect(sent.lists.map((l: any) => "viaGroup" in l)).toEqual([false]);
+    expect(sent.lists.map((l: any) => l.fetchVia)).toEqual(["wan"]);
   });
 
   // Catches a circle that closes the menu, numbers out of order, or a chain missing a selected group.
@@ -1202,7 +1202,9 @@ test.describe("Group bulk actions", () => {
     await expect.poll(() => daemon.puts.length).toBe(1);
     const sent = daemon.puts[0].groups;
     expect(sent.map((g: any) => g.name)).toEqual(["Speedtest", "Unavailable", "Work"]);
-    expect(sent[1].lists).toEqual([{ id: LIST.id, url: LIST.url, interval: LIST.interval }]);
+    expect(sent[1].lists).toEqual([
+      { id: LIST.id, url: LIST.url, interval: LIST.interval, fetchVia: "wan" },
+    ]);
     expect(sent.filter((g: any) => g.name !== "Unavailable").map((g: any) => g.lists)).toEqual([
       [],
       [],

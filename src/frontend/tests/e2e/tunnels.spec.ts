@@ -471,6 +471,30 @@ test.describe("Tunnels page", () => {
     await expect(page.locator(".tunnels-page > [role=alert]")).toHaveCount(0);
   });
 
+  test("a refusal for a list's fetch route is shown on the page, translated", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0"), tunnel("b", "tunvless1")],
+      states: [state("a", "tunvless0"), state("b", "tunvless1")],
+    });
+    daemon.putAnswer = (_body, route) =>
+      route.fulfill({
+        status: 400,
+        json: {
+          error: "group My VPN fetches a list through tunnel b",
+          field: "tunnels",
+          tunnel: null,
+        },
+      });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    await tunnels.card("a").getByLabel("Active nodes").fill("2");
+    await tunnels.save.click();
+    await expect(page.locator(".tunnels-page > [role=alert]")).toHaveText(
+      "group «My VPN» fetches a list through tunnel b",
+    );
+  });
+
   // Catches the restart note naming every tunnel, or a node or subscription interval edit counting as a restart.
   test("the restart note names the tunnel whose run changed, not a node or interval edit", async ({
     page,

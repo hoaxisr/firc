@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 #include "firc/fakeip.h"
+#include "firc/fetchvia.h"
 #include "firc/hostsval.h"
 #include "firc/regdomain.h"
 #include "firc/resolver_addr.h"
@@ -680,7 +681,6 @@ static firc_err_t check_hosts_group(const firc_group_t *g)
     return FIRC_ERR_INVAL;
 }
 
-/* url is required: a list with nothing to fetch is refused at load, naming the group */
 static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_list_t *l,
                                   const char *group_name)
 {
@@ -691,7 +691,18 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
                    group_name != NULL ? group_name : "");
         return FIRC_ERR_INVAL;
     }
-    GET_OR_FAIL(get_bool(map_get(doc, n, "viaGroup"), &l->via_group, &err));
+    node_t *via = map_get(doc, n, "fetchVia");
+    if (via != NULL && !node_is_null(via)) {
+        firc_via_kind_t kind;
+        bool text = via->type == YAML_SCALAR_NODE &&
+                    (!scalar_is_plain(via) || firc_yaml_resolve_plain(scalar_text(via)).kind == FIRC_SCALAR_STR);
+        if (!text || strlen(scalar_text(via)) >= sizeof l->fetch_via || !firc_fetch_via_parse(scalar_text(via), &kind)) {
+            FIRC_ERROR("config: group \"%s\": a list's fetchVia must be wan, group, a tunnel id or iface:<name>",
+                       group_name != NULL ? group_name : "");
+            return FIRC_ERR_INVAL;
+        }
+        snprintf(l->fetch_via, sizeof l->fetch_via, "%s", scalar_text(via));
+    }
     uint64_t v;
     getter_res_t r = get_uint64(map_get(doc, n, "interval"), UINT32_MAX, &v, &err);
     if (r == GET_ERR) {
@@ -701,7 +712,6 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
         l->interval = (uint32_t)v;
     }
 
-    /* keyed by the rule's text, the type the list gave it, and its proto/ports */
     node_t *ovr = map_get(doc, n, "overrides");
     if (ovr != NULL && !node_is_null(ovr)) {
         if (ovr->type != YAML_SEQUENCE_NODE) {
@@ -759,7 +769,6 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
             }
             if (type != NULL && type[0] != '\0') {
                 const char *why = NULL;
-                /* the spec check, not the bare one: a type must also fit the key's own proto/ports */
                 if (!firc_rule_spec_is_usable(type, text != NULL ? text : "", proto, ports, &why)) {
                     if (why == firc_rule_why_nomem) {
                         free(text);
@@ -778,7 +787,6 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
                     type = NULL;
                 }
             }
-            /* folded unless it looks like a regex (metacharacter or saved list_type: regex) */
             bool key_is_regex = list_type != NULL && strcmp(list_type, FIRC_RULE_REGEX) == 0;
             if (text != NULL && !key_is_regex && strpbrk(text, "\\^$()[]{}|+") == NULL) {
                 firc_rule_fold_name(text);

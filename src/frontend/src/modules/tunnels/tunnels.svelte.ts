@@ -17,7 +17,7 @@ import type {
 import { overlay, toast } from "../../utils/events";
 import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
-import { deviceProblem, restartingDevices } from "./tunnel-editor";
+import { deviceProblem, fetchViaRefusal, restartingDevices } from "./tunnel-editor";
 import {
   defaultDesyncTunnel,
   defaultTunnel,
@@ -301,7 +301,8 @@ export class TunnelsStore {
       void fetchInterfaces();
       void this.pollState();
     } catch (error) {
-      this.fieldError = fieldRefusal(error);
+      const refusal = fieldRefusal(error);
+      this.fieldError = refusal && { ...refusal, error: fetchViaRefusal(refusal.error, t) };
       if (savedNotApplied(error)) await this.load();
     } finally {
       overlay.hide();

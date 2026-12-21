@@ -61,6 +61,8 @@ void firc_autolist_classify(const firc_sub_fetch_info_t *info, uint32_t bytes, b
 bool firc_autolist_wan_check(const firc_autolist_check_opts_t *o, _Atomic bool *stop, bool *unreachable, char *said,
                              size_t said_cap);
 
+bool firc_autolist_alive(const firc_ip_t *ip, uint16_t port, const char *iface, int timeout_ms);
+
 /* Fetches https://host/ through o and judges it into out. */
 void firc_autolist_probe_once(const char *host, const firc_autolist_check_opts_t *o, _Atomic bool *stop,
                               firc_autolist_result_t *out);

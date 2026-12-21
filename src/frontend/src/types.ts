@@ -91,7 +91,7 @@ export const GroupListSchema = object({
   url: fallback(string(), ""),
   savedUrl: optional(string()),
   interval: fallback(optional(number()), 86400),
-  viaGroup: optional(boolean()),
+  fetchVia: fallback(string(), "wan"),
   lastUpdate: fallback(optional(number()), 0),
   rulesTotal: fallback(number(), 0),
   unanswered: fallback(optional(number()), undefined),

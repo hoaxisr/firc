@@ -62,8 +62,9 @@ static firc_dns_verdict_t pass_hook(firc_dns_msg_t *msg, const firc_ip_t *client
 }
 
 /* A harness whose DNS proxy listens on `dns_addr`:`dns_port` (NULL keeps [::]:3553) and whose WebUI asks for `web_port` first. */
-static harness_t *harness_start_tuned(const char *dns_addr, uint16_t dns_port, const char *web_addr,
-                                      uint16_t web_port, bool conf_writable, firc_duration_t query_timeout) {
+static harness_t *harness_start_tuned_mode(const char *dns_addr, uint16_t dns_port, const char *web_addr,
+                                           uint16_t web_port, bool conf_writable, firc_duration_t query_timeout,
+                                           bool self_restart_disabled) {
     harness_t *h = calloc(1, sizeof(*h));
     if (h == NULL) { return NULL; }
     firc_log_set_output_floor(FIRC_LOG_INFO);
@@ -93,6 +94,7 @@ static harness_t *harness_start_tuned(const char *dns_addr, uint16_t dns_port, c
     h->ctx.app = h->app;
     h->ctx.config_path = conf_writable ? h->conf : "/nonexistent/firc.conf";
     h->ctx.config_version = "0.7.0";
+    h->ctx.self_restart_disabled = self_restart_disabled;
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
     firc_system_register_routes(h->tcp, &h->ctx);
     const uint16_t ports[] = {web_port, TEST_PORT};
@@ -100,6 +102,11 @@ static harness_t *harness_start_tuned(const char *dns_addr, uint16_t dns_port, c
     if (firc_system_listen_web(&h->ctx, h->tcp, ports, n_ports) != FIRC_OK) { return NULL; }
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
+}
+
+static harness_t *harness_start_tuned(const char *dns_addr, uint16_t dns_port, const char *web_addr,
+                                      uint16_t web_port, bool conf_writable, firc_duration_t query_timeout) {
+    return harness_start_tuned_mode(dns_addr, dns_port, web_addr, web_port, conf_writable, query_timeout, false);
 }
 
 static harness_t *harness_start_full(const char *dns_addr, uint16_t dns_port, const char *web_addr,
@@ -938,6 +945,21 @@ TEST restart_answers_202_then_runs_the_script(void) {
     PASS();
 }
 
+TEST restart_is_refused_when_disabled_flag_was_present_at_start(void) {
+    harness_t *h = harness_start_tuned_mode(NULL, 0, "127.0.0.1", TEST_PORT, true, 0, true);
+    ASSERT(h != NULL);
+    char script[160], marker[160];
+    stand_in(h, script, sizeof(script), RECORDER);
+    snprintf(marker, sizeof(marker), "%s/restarted", h->dir);
+    cJSON *out = NULL;
+    ASSERT_EQ(403, do_request("POST", "/api/v1/system/restart", NULL, &out));
+    ASSERT_STR_EQ("self-restart is disabled by the package's disabled flag", item(out, "error")->valuestring);
+    cJSON_Delete(out);
+    ASSERT(slurp(marker) == NULL);
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: a second restart starting a second script while the first is stopping the daemon. */
 TEST a_second_restart_is_refused_while_one_is_under_way(void) {
     harness_t *h = harness_start();
@@ -1309,6 +1331,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_idle_window_is_not_a_setting);
     RUN_TEST(numeric_settings_round_trip_whole_through_the_api_and_the_file);
     RUN_TEST(restart_answers_202_then_runs_the_script);
+    RUN_TEST(restart_is_refused_when_disabled_flag_was_present_at_start);
     RUN_TEST(a_second_restart_is_refused_while_one_is_under_way);
     RUN_TEST(a_restart_that_could_not_start_can_be_asked_again);
     RUN_TEST(a_restart_that_did_not_stop_the_daemon_lapses);

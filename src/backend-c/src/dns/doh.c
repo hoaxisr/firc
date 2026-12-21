@@ -53,6 +53,8 @@ typedef struct cmd {
     uint64_t ticket;
     const char *url;
     uint32_t mark;
+    firc_doh_forgot_fn forgot;
+    void *forgot_ud;
     uint64_t deadline_ms;
     uint64_t cap_ms;
     uint8_t id[2];
@@ -68,6 +70,13 @@ typedef struct share {
     size_t users;
     bool retired;
 } share_t;
+
+typedef struct waiter {
+    struct waiter *next;
+    uint32_t mark;
+    firc_doh_forgot_fn fn;
+    void *ud;
+} waiter_t;
 
 typedef struct xfer {
     struct xfer *next, *prev;
@@ -102,6 +111,7 @@ struct firc_doh {
     bool stop;
     xfer_t *xfers;
     share_t *shares;
+    waiter_t *waiters;
     result_t *pend;
     result_t **pend_tail;
 };
@@ -245,6 +255,31 @@ static void report(firc_doh_t *d, xfer_t *x, const uint8_t *data, size_t len, fi
     report_cmd(d, x->cmd, data, len, st);
 }
 
+static bool mark_held(const firc_doh_t *d, uint32_t mark)
+{
+    for (const share_t *s = d->shares; s != NULL; s = s->next) {
+        if (s->mark == mark) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void waiters_fire(firc_doh_t *d)
+{
+    waiter_t **p = &d->waiters;
+    while (*p != NULL) {
+        waiter_t *w = *p;
+        if (mark_held(d, w->mark)) {
+            p = &w->next;
+            continue;
+        }
+        *p = w->next;
+        w->fn(w->ud);
+        free(w);
+    }
+}
+
 static void share_destroy(firc_doh_t *d, share_t *s)
 {
     for (share_t **p = &d->shares; *p != NULL; p = &(*p)->next) {
@@ -256,6 +291,21 @@ static void share_destroy(firc_doh_t *d, share_t *s)
     curl_share_cleanup(s->sh);
     free(s->url);
     free(s);
+    waiters_fire(d);
+}
+
+static void forgot_wait(firc_doh_t *d, const cmd_t *c)
+{
+    if (c->forgot == NULL) {
+        return;
+    }
+    waiter_t *w = mark_held(d, c->mark) ? calloc(1, sizeof *w) : NULL;
+    if (w == NULL) {
+        c->forgot(c->forgot_ud);
+        return;
+    }
+    *w = (waiter_t){.next = d->waiters, .mark = c->mark, .fn = c->forgot, .ud = c->forgot_ud};
+    d->waiters = w;
 }
 
 static share_t *share_for(firc_doh_t *d, uint32_t mark, const char *url)
@@ -464,6 +514,21 @@ static int expire(firc_doh_t *d, uint64_t now)
     return (int)wait;
 }
 
+static void end_mark(firc_doh_t *d, uint32_t mark)
+{
+    xfer_t *x = d->xfers;
+    while (x != NULL) {
+        xfer_t *next = x->next;
+        if (x->cmd->mark == mark) {
+            if (!x->reported) {
+                report(d, x, NULL, 0, FIRC_DOH_FAILED);
+            }
+            xfer_free(d, x);
+        }
+        x = next;
+    }
+}
+
 static void apply(firc_doh_t *d, cmd_t *c, uint64_t now)
 {
     while (c != NULL) {
@@ -471,6 +536,10 @@ static void apply(firc_doh_t *d, cmd_t *c, uint64_t now)
         c->next = NULL;
         if (c->kind != CMD_QUERY) {
             retire(d, c);
+            if (c->kind == CMD_FORGET && c->forgot != NULL) {
+                end_mark(d, c->mark);
+            }
+            forgot_wait(d, c);
             cmd_free(c);
         } else if (!start_xfer(d, c, now)) {
             firc_log(FIRC_LOG_WARN, "doh: out of memory, a DoH query failed");
@@ -496,11 +565,12 @@ static void *worker_main(void *ud)
     for (;;) {
         pthread_mutex_lock(&d->mu);
         bool stop = d->stop;
-        cmd_t *c = d->head;
-        d->head = d->tail = NULL;
+        cmd_t *c = stop ? NULL : d->head;
+        if (!stop) {
+            d->head = d->tail = NULL;
+        }
         pthread_mutex_unlock(&d->mu);
         if (stop) {
-            free_cmds(c);
             return NULL;
         }
         apply(d, c, now_ms());
@@ -595,6 +665,9 @@ void firc_doh_free(firc_doh_t *d)
     }
     while (d->shares != NULL) {
         share_destroy(d, d->shares);
+    }
+    for (cmd_t *c = d->head; c != NULL; c = c->next) {
+        forgot_wait(d, c);
     }
     while (d->pend != NULL) {
         result_t *r = d->pend;
@@ -771,19 +844,99 @@ void firc_doh_cancel(firc_doh_t *d, uint64_t ticket)
     }
 }
 
-void firc_doh_forget_mark(firc_doh_t *d, uint32_t mark)
+void firc_doh_forget_mark_then(firc_doh_t *d, uint32_t mark, firc_doh_forgot_fn fn, void *ud)
 {
-    if (d == NULL) {
+    if (d == NULL || (!d->started && fn != NULL)) {
+        if (fn != NULL) {
+            fn(ud);
+        }
         return;
     }
     cmd_t *c = calloc(1, sizeof *c);
     if (c == NULL) {
         firc_log(FIRC_LOG_WARN, "doh: out of memory, mark %u keeps its DoH connections", (unsigned)mark);
+        if (fn != NULL) {
+            fn(ud);
+        }
         return;
     }
     c->kind = CMD_FORGET;
     c->mark = mark;
+    c->forgot = fn;
+    c->forgot_ud = ud;
     enqueue(d, c);
+}
+
+void firc_doh_forget_mark(firc_doh_t *d, uint32_t mark) { firc_doh_forget_mark_then(d, mark, NULL, NULL); }
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    size_t pending;
+    size_t refs;
+} forget_wait_t;
+
+static void forget_wait_unref(forget_wait_t *w)
+{
+    pthread_mutex_lock(&w->mu);
+    bool last = --w->refs == 0;
+    pthread_mutex_unlock(&w->mu);
+    if (last) {
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mu);
+        free(w);
+    }
+}
+
+static void forget_wait_done(void *ud)
+{
+    forget_wait_t *w = ud;
+    pthread_mutex_lock(&w->mu);
+    if (--w->pending == 0) {
+        pthread_cond_broadcast(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mu);
+    forget_wait_unref(w);
+}
+
+bool firc_doh_forget_marks_wait(firc_doh_t *d, const uint32_t *marks, size_t n, int timeout_ms)
+{
+    if (n == 0) {
+        return true;
+    }
+    forget_wait_t *w = calloc(1, sizeof *w);
+    if (w == NULL) {
+        for (size_t i = 0; i < n; i++) {
+            firc_doh_forget_mark(d, marks[i]);
+        }
+        return false;
+    }
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_cond_init(&w->cv, &ca);
+    pthread_condattr_destroy(&ca);
+    w->pending = n;
+    w->refs = n + 1;
+    for (size_t i = 0; i < n; i++) {
+        firc_doh_forget_mark_then(d, marks[i], forget_wait_done, w);
+    }
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&w->mu);
+    while (w->pending > 0 && pthread_cond_timedwait(&w->cv, &w->mu, &until) == 0) {
+    }
+    bool done = w->pending == 0;
+    pthread_mutex_unlock(&w->mu);
+    forget_wait_unref(w);
+    return done;
 }
 
 static firc_err_t ops_query(void *ud, uint16_t url_id, uint32_t mark, const uint8_t *query, size_t len,

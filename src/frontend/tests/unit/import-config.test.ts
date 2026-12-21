@@ -64,7 +64,9 @@ const VIA = JSON.stringify({
       enable: true,
       rules: [],
       lists: [
-        { id: "0a0a0a0a", url: "https://example.com/r.txt", interval: 86400, viaGroup: true },
+        { id: "0a0a0a0a", url: "https://example.com/r.txt", interval: 86400, fetchVia: "group" },
+        { id: "0a0a0a0b", url: "https://example.com/t.txt", interval: 86400, fetchVia: "tunnel1" },
+        { id: "0a0a0a0c", url: "https://example.com/o.txt", interval: 86400, viaGroup: true },
       ],
     },
     {
@@ -75,22 +77,26 @@ const VIA = JSON.stringify({
       enable: true,
       rules: [],
       lists: [
-        { id: "0b0b0b0b", url: "https://example.com/b.txt", interval: 86400, viaGroup: true },
+        { id: "0b0b0b0b", url: "https://example.com/b.txt", interval: 86400, fetchVia: "group" },
       ],
     },
   ],
 });
 
-describe("a list's viaGroup across an export and a restore", () => {
-  it("stays on a routed group's list and leaves a block group's", () => {
+describe("a list's fetch route across an export and a restore", () => {
+  it("keeps a routed group's route and gives the WAN to a block group's and an old switch", () => {
     const exported = JSON.stringify(toConfigPayload(groupsFromFile("config.firc", VIA)));
     const restored = groupsFromFile("config.firc", exported);
     deepStrictEqual(
-      restored.map((g) => [g.name, g.lists?.[0]?.viaGroup]),
+      restored.map((g) => [g.name, g.lists?.map((l) => l.fetchVia)]),
       [
-        ["Routed", true],
-        ["Blocked", undefined],
+        ["Routed", ["group", "tunnel1", "wan"]],
+        ["Blocked", ["wan"]],
       ],
+    );
+    deepStrictEqual(
+      restored.flatMap((g) => g.lists ?? []).filter((l) => "viaGroup" in l),
+      [],
     );
   });
 });

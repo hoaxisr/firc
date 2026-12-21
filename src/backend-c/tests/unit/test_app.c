@@ -2672,6 +2672,7 @@ TEST a_held_answer_waits_only_for_the_families_it_carries(void) {
 typedef struct {
     int fd;
     uint16_t port;
+    uint16_t tcp_port;
     _Atomic int received;
     _Atomic int stop;
     _Atomic int delay_ms;
@@ -2711,6 +2712,11 @@ static void *resolver_stub_serve(void *arg) {
         const uint8_t *body = shape == 1 ? stray : shape == 2 ? chain : rr;
         size_t blen = shape == 1 ? sizeof stray : shape == 2 ? sizeof chain : sizeof rr;
         if (shape != 0) { a[7] = (uint8_t)(shape == 2 ? 3 : 2); }
+        if (shape == 3) {
+            a[2] |= 0x02;
+            a[7] = 0;
+            blen = 0;
+        }
         memcpy(a + qd_end, body, blen);
         sendto(s->fd, a, qd_end + blen, 0, (struct sockaddr *)&from, fl);
     }
@@ -2782,11 +2788,20 @@ static int unmarked_set_mark(void *ud, int fd, uint32_t mark) {
     return 0;
 }
 
+static _Atomic uint32_t g_stub_dst4;
+static _Atomic int g_stub_dst_port;
+
 static int connect_to_stub(void *ud, int fd, const struct sockaddr *sa, socklen_t len) {
-    (void)sa;
-    (void)len;
+    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)(const void *)sa;
+        atomic_store(&g_stub_dst4, ntohl(in->sin_addr.s_addr));
+        atomic_store(&g_stub_dst_port, ntohs(in->sin_port));
+    }
     const resolver_stub_t *s = ud;
-    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(s->port),
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    bool stream = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM;
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(stream && s->tcp_port != 0 ? s->tcp_port : s->port),
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     return connect(fd, (const struct sockaddr *)&to, sizeof(to));
 }
@@ -4792,7 +4807,7 @@ static int record_fetch_mark(int fd, int level, int name, const void *val, sockl
     return setsockopt(fd, level, name, val, len);
 }
 
-TEST a_via_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
+TEST a_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
     locked_app_t l;
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
@@ -4814,7 +4829,7 @@ TEST a_via_group_list_saved_into_a_live_group_fetches_on_its_mark(void) {
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, "http://127.0.0.1:1/v");
     ASSERT(list != NULL);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, NULL, drain_loop, loop));
@@ -4939,13 +4954,18 @@ typedef struct {
     bool ok;
     long took_ms;
     firc_cancel_t *cancel;
+    const char *via;
+    uint32_t via_mark;
 } lookup_call_t;
 
 static void *lookup_call(void *ud) {
     lookup_call_t *c = ud;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    c->ok = firc_app_resolve_via_group(c->r->l.app, c->id, "list.example.com", c->cancel, c->addrs, sizeof c->addrs);
+    c->ok = c->via != NULL ? firc_app_resolve_via_route(c->r->l.app, c->via, c->via_mark, c->cancel, "list.example.com",
+                                                        c->addrs, sizeof c->addrs)
+                           : firc_app_resolve_via_group(c->r->l.app, c->id, "list.example.com", c->cancel, c->addrs,
+                                                        sizeof c->addrs);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     c->took_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
     while (firc_loop_post(c->r->loop, stop_the_loop, NULL) != FIRC_OK) { sched_yield(); }
@@ -5264,11 +5284,11 @@ static bool group_change_between_route_and_fetch(bool disable, int *accepted, ch
     sem_init(&k.done, 0, 0);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     if (disable) {
         k.edit = activation_group(1, "a.example", NULL, NULL);
         firc_group_list_t *kl = test_group_add_list_at(k.edit, url);
-        kl->via_group = true;
+        snprintf(kl->fetch_via, sizeof kl->fetch_via, "group");
         kl->id = list->id;
         k.edit->enable = false;
     }
@@ -5331,7 +5351,7 @@ TEST a_group_turned_off_mid_download_cuts_its_list_transfer(void) {
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
     ASSERT(list != NULL);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     firc_id_t list_id = list->id;
     ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, gid, g));
     pthread_t th;
@@ -5341,7 +5361,7 @@ TEST a_group_turned_off_mid_download_cuts_its_list_transfer(void) {
     sleep_ms(100);
     firc_group_t *off = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *off_list = test_group_add_list_at(off, url);
-    off_list->via_group = true;
+    snprintf(off_list->fetch_via, sizeof off_list->fetch_via, "group");
     off_list->id = list_id;
     off->enable = false;
     group_edit_t e = {.app = l.app, .g = off};
@@ -5394,7 +5414,7 @@ static bool stalled_up(stalled_rig_t *r, bool via) {
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, r->url);
-    list->via_group = via;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "%s", via ? "group" : "wan");
     r->list_id = list->id;
     firc_id_t gid = {{1, 1, 1, 1}};
     if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
@@ -5528,7 +5548,7 @@ TEST a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again(voi
     snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     list->has_body_hash = true;
     list->interval = 86400;
     list_probe_t p = {.app = l.app, .list_id = list->id};
@@ -5654,7 +5674,7 @@ static bool late_up(late_rig_t *r) {
     snprintf(url, sizeof url, "http://127.0.0.1:%u/stall", (unsigned)r->st.port);
     firc_group_t *g = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *list = test_group_add_list_at(g, url);
-    list->via_group = true;
+    snprintf(list->fetch_via, sizeof list->fetch_via, "group");
     list->interval = 86400;
     list->failed_fetches = 1;
     if (firc_app_update_group(r->l.app, gid, g) != FIRC_OK) { return false; }
@@ -5737,7 +5757,7 @@ static void list_set_on_loop(firc_loop_t *loop, void *ud) {
     list_set_t *p = ud;
     firc_group_list_t *l = firc_ruleset_group(firc_app_find_group_by_id(p->app, (firc_id_t){{1, 1, 1, 1}}))->lists[p->at];
     if (p->error != NULL) {
-        l->via_group = p->via;
+        snprintf(l->fetch_via, sizeof l->fetch_via, "%s", p->via ? "group" : "wan");
         l->sync_state = FIRC_SUB_SYNC_ERROR;
         snprintf(l->sync_error, sizeof l->sync_error, "%s", p->error);
     }
@@ -5759,7 +5779,7 @@ static void republish_and_settle(firc_loop_t *loop, firc_app_t *app) {
     sleep_ms(300);
 }
 
-TEST a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group(void) {
+TEST a_republish_requeues_only_a_not_up_group_list_of_a_routed_group(void) {
     locked_app_t l;
     firc_loop_t *loop = NULL;
     ASSERT(two_list_worker_up(&l, &loop, "http://127.0.0.1:1/a"));
@@ -5807,20 +5827,20 @@ TEST a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group(void) {
     PASS();
 }
 
-TEST turning_via_group_on_mid_download_queues_the_list_again(void) {
+TEST turning_fetch_via_group_on_mid_download_queues_the_list_again(void) {
     stalled_rig_t r;
     ASSERT(stalled_up(&r, false));
     firc_group_t *flip = activation_group(1, "a.example", NULL, NULL);
     firc_group_list_t *flip_list = test_group_add_list_at(flip, r.url);
     flip_list->id = r.list_id;
-    flip_list->via_group = true;
+    snprintf(flip_list->fetch_via, sizeof flip_list->fetch_via, "group");
     group_edit_t e = {.app = r.l.app, .g = flip};
     while (firc_loop_post(r.loop, apply_group_edit, &e) != FIRC_OK) { sched_yield(); }
     sleep_ms(300);
     const firc_group_list_t *now = stalled_stop(&r);
     uint64_t seq = now->sync_seq;
     firc_sub_sync_state_t state = now->sync_state;
-    bool via = now->via_group;
+    bool via = strcmp(now->fetch_via, "group") == 0;
     stalled_down(&r);
     ASSERT(r.part);
     ASSERT(via);
@@ -7778,6 +7798,637 @@ TEST group_check_change_no_flush(void) {
     PASS();
 }
 
+#define VIA_FIELD 0x00a50000u
+#define VIA_MARK (VIA_FIELD | FIRC_MARK_HANDLED)
+#define VIA_DOH1 "https://1.1.1.1/dns-query"
+#define VIA_DOH2 "https://8.8.8.8/dns-query"
+
+typedef struct {
+    _Atomic int asks;
+    _Atomic uint32_t mark;
+    _Atomic int fail;
+    _Atomic int silent;
+    _Atomic int saw_doh1;
+    _Atomic int saw_doh2;
+    firc_doh_t *real;
+    firc_loop_t *loop;
+    uint64_t next;
+    uint64_t cancelled[16];
+    size_t n_cancelled;
+} fake_doh_t;
+
+static fake_doh_t g_fdoh;
+
+typedef struct {
+    firc_doh_done_fn fn;
+    void *ud;
+    uint64_t ticket;
+    bool fail;
+    uint8_t resp[512];
+    size_t len;
+} fdoh_post_t;
+
+static void fdoh_deliver(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    fdoh_post_t *p = ud;
+    bool cancelled = false;
+    for (size_t i = 0; i < g_fdoh.n_cancelled; i++) { cancelled = cancelled || g_fdoh.cancelled[i] == p->ticket; }
+    if (!cancelled) { p->fn(p->ud, p->fail ? NULL : p->resp, p->fail ? 0 : p->len, p->fail ? FIRC_DOH_FAILED : FIRC_DOH_OK); }
+    free(p);
+}
+
+static void fdoh_drop(void *ud) { free(ud); }
+
+static size_t answer_a(const uint8_t *q, size_t qlen, const uint8_t ip[4], uint8_t *a, size_t cap) {
+    size_t qd_end = 12;
+    while (qd_end < qlen && q[qd_end] != 0) { qd_end += 1u + q[qd_end]; }
+    qd_end += 5;
+    if (qd_end > qlen || qd_end + 16 > cap) { return 0; }
+    memcpy(a, q, qd_end);
+    a[2] = 0x81;
+    a[3] = 0x80;
+    a[6] = 0;
+    a[7] = 1;
+    memset(a + 8, 0, 4);
+    const uint8_t rr[] = {0xc0, 0x0c, 0, FIRC_DNS_TYPE_A, 0, 1, 0, 0, 0x01, 0x2c, 0, 4, ip[0], ip[1], ip[2], ip[3]};
+    memcpy(a + qd_end, rr, sizeof rr);
+    return qd_end + sizeof rr;
+}
+
+static firc_err_t fake_doh_query(void *ud, uint16_t url_id, uint32_t mark, const uint8_t *query, size_t len,
+                                 uint32_t timeout_ms, firc_doh_done_fn fn, void *fn_ud, uint64_t *ticket) {
+    (void)timeout_ms;
+    fake_doh_t *f = ud;
+    atomic_fetch_add(&f->asks, 1);
+    atomic_store(&f->mark, mark);
+    const char *url = f->real != NULL ? firc_doh_url(f->real, url_id) : NULL;
+    if (url != NULL && strcmp(url, VIA_DOH1) == 0) { atomic_store(&f->saw_doh1, 1); }
+    if (url != NULL && strcmp(url, VIA_DOH2) == 0) { atomic_store(&f->saw_doh2, 1); }
+    *ticket = ++f->next;
+    if (atomic_load(&f->silent)) { return FIRC_OK; }
+    fdoh_post_t *p = calloc(1, sizeof(*p));
+    if (p == NULL) { return FIRC_ERR_NOMEM; }
+    static const uint8_t ip[4] = {203, 0, 113, 9};
+    p->fn = fn;
+    p->ud = fn_ud;
+    p->ticket = *ticket;
+    p->fail = atomic_load(&f->fail) != 0;
+    p->len = answer_a(query, len, ip, p->resp, sizeof p->resp);
+    if (firc_loop_post_with_drop(f->loop, fdoh_deliver, p, fdoh_drop) != FIRC_OK) {
+        free(p);
+        return FIRC_ERR_NOMEM;
+    }
+    return FIRC_OK;
+}
+
+static void fake_doh_cancel(void *ud, uint64_t ticket) {
+    fake_doh_t *f = ud;
+    if (f->n_cancelled < 16) { f->cancelled[f->n_cancelled++] = ticket; }
+}
+
+static firc_kn_resolvers_t *resolvers_for(const char *iface, const char *a, const char *b) {
+    firc_kn_iface_resolvers_t *items = calloc(1, sizeof(*items));
+    if (items == NULL) { return NULL; }
+    snprintf(items[0].iface, sizeof(items[0].iface), "%s", iface);
+    (void)firc_resolver_addr_parse(a, &items[0].servers[0]);
+    items[0].n = 1;
+    if (b != NULL) {
+        (void)firc_resolver_addr_parse(b, &items[0].servers[1]);
+        items[0].n = 2;
+    }
+    firc_kn_resolver_map_t m = {.items = items, .n = 1};
+    firc_kn_resolvers_t *r = firc_kn_resolvers_start(NULL, 30, NULL, NULL);
+    if (r == NULL) {
+        free(items);
+        return NULL;
+    }
+    firc_kn_resolvers_swap(r, &m);
+    return r;
+}
+
+static bool via_rig_up(lookup_rig_t *r, firc_doh_t *doh, firc_kn_resolvers_t *resolvers) {
+    g_app_doh = doh;
+    g_app_resolvers = resolvers;
+    if (!lookup_rig_up(r, false)) { return false; }
+    firc_dnsproxy_set_route_mark(r->proxy, firc_resolve_router_mark, r->l.router);
+    memset(&g_fdoh, 0, sizeof(g_fdoh));
+    g_fdoh.real = doh;
+    g_fdoh.loop = r->loop;
+    firc_doh_ops_t ops = {.query = fake_doh_query, .cancel = fake_doh_cancel, .ud = &g_fdoh};
+    firc_dnsproxy_set_doh(r->proxy, ops);
+    atomic_store(&g_stub_dst4, 0);
+    atomic_store(&g_stub_dst_port, 0);
+    return true;
+}
+
+static void via_set(firc_app_t *app, const char *target, uint32_t field, bool up, bool v6) {
+    firc_app_via_route_t v = {.mark = field, .up = up, .v6 = v6};
+    snprintf(v.target, sizeof v.target, "%s", target);
+    firc_app_set_via_routes(app, &v, 1);
+}
+
+static bool fetch_route_of(firc_resolve_router_t *router, const char *target, firc_resolve_route_t *out) {
+    const firc_resolve_table_t *t = firc_resolve_router_table(router);
+    for (size_t i = 0; t != NULL && i < t->n; i++) {
+        if (t->items[i].fetch && strcmp(t->items[i].group_name, target) == 0) {
+            *out = t->items[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static firc_id_t id_of(uint32_t v) {
+    return (firc_id_t){{(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}};
+}
+
+TEST a_fetch_host_through_an_interface_is_asked_of_its_firmware_resolver_on_the_routes_mark(void) {
+    firc_kn_resolvers_t *res = resolvers_for("wg0", "9.9.9.9", NULL);
+    ASSERT(res != NULL);
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, doh, res));
+    via_set(r.l.app, "iface:wg0", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    uint64_t since = journal_mark();
+    lookup_call_t c = {.r = &r, .via = "iface:wg0", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    uint32_t seen = atomic_load(&g_lookup_marks.last);
+    int marked = atomic_load(&g_lookup_marks.marked);
+    uint32_t dst = atomic_load(&g_stub_dst4);
+    int port = atomic_load(&g_stub_dst_port);
+    size_t events = dns_events_named(since, "list.example.com");
+    lookup_rig_down(&r);
+    firc_doh_free(doh);
+    firc_kn_resolvers_stop(res);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("93.184.216.34", c.addrs);
+    ASSERT_EQ(1, asked);
+    ASSERT_EQ(1, marked);
+    ASSERT_EQ_FMT(VIA_MARK, seen, "0x%x");
+    ASSERT_EQ_FMT(0x09090909u, dst, "0x%x");
+    ASSERT_EQ(53, port);
+    ASSERT_EQ(0, atomic_load(&g_fdoh.asks));
+    ASSERT_EQ((size_t)0, events);
+    PASS();
+}
+
+TEST a_fetch_host_through_a_tunnel_asks_the_doh_default_on_the_routes_mark(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, doh, NULL));
+    via_set(r.l.app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .via = "tun1", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    firc_doh_free(doh);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("203.0.113.9", c.addrs);
+    ASSERT_EQ(0, asked);
+    ASSERT(atomic_load(&g_fdoh.asks) >= 1);
+    ASSERT(atomic_load(&g_fdoh.saw_doh1) || atomic_load(&g_fdoh.saw_doh2));
+    ASSERT_EQ_FMT(VIA_MARK, atomic_load(&g_fdoh.mark), "0x%x");
+    PASS();
+}
+
+TEST a_failing_route_resolver_never_reaches_the_common_upstream(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, doh, NULL));
+    atomic_store(&g_fdoh.fail, 1);
+    via_set(r.l.app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .via = "tun1", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    firc_doh_free(doh);
+    ASSERT_FALSE(c.ok);
+    ASSERT_STR_EQ("", c.addrs);
+    ASSERT(atomic_load(&g_fdoh.asks) >= 1);
+    ASSERT_EQ(0, asked);
+    PASS();
+}
+
+typedef struct {
+    int lfd;
+    pthread_t th;
+    _Atomic int served;
+} tcp_a_stub_t;
+
+static void *tcp_a_serve(void *arg) {
+    tcp_a_stub_t *s = arg;
+    int c = accept(s->lfd, NULL, NULL);
+    if (c < 0) { return NULL; }
+    struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hdr[2], q[512], a[600];
+    size_t qlen = 0;
+    if (recv(c, hdr, 2, MSG_WAITALL) == 2) { qlen = ((size_t)hdr[0] << 8) | hdr[1]; }
+    if (qlen > 12 && qlen <= sizeof q && recv(c, q, qlen, MSG_WAITALL) == (ssize_t)qlen) {
+        static const uint8_t ip[4] = {203, 0, 113, 77};
+        size_t alen = answer_a(q, qlen, ip, a + 2, sizeof a - 2);
+        a[0] = (uint8_t)(alen >> 8);
+        a[1] = (uint8_t)alen;
+        (void)send(c, a, alen + 2, MSG_NOSIGNAL);
+        atomic_fetch_add(&s->served, 1);
+    }
+    close(c);
+    return NULL;
+}
+
+TEST a_truncated_fetch_answer_is_asked_again_over_tcp_on_the_route(void) {
+    firc_kn_resolvers_t *res = resolvers_for("wg0", "9.9.9.9", NULL);
+    ASSERT(res != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, NULL, res));
+    atomic_store(&r.stub.shape, 3);
+    tcp_a_stub_t t = {0};
+    t.lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t sl = sizeof sa;
+    ASSERT(t.lfd >= 0 && bind(t.lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(t.lfd, 1) == 0 &&
+           getsockname(t.lfd, (struct sockaddr *)&sa, &sl) == 0);
+    r.stub.tcp_port = ntohs(sa.sin_port);
+    ASSERT_EQ(0, pthread_create(&t.th, NULL, tcp_a_serve, &t));
+    via_set(r.l.app, "iface:wg0", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .via = "iface:wg0", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &c));
+    int asked = atomic_load(&r.stub.received);
+    int marked = atomic_load(&g_lookup_marks.marked);
+    uint32_t seen = atomic_load(&g_lookup_marks.last);
+    uint32_t dst = atomic_load(&g_stub_dst4);
+    int port = atomic_load(&g_stub_dst_port);
+    lookup_rig_down(&r);
+    shutdown(t.lfd, SHUT_RDWR);
+    pthread_join(t.th, NULL);
+    close(t.lfd);
+    firc_kn_resolvers_stop(res);
+    ASSERT(c.ok);
+    ASSERT_STR_EQ("203.0.113.77", c.addrs);
+    ASSERT_EQ(1, asked);
+    ASSERT_EQ(1, atomic_load(&t.served));
+    ASSERT_EQ(2, marked);
+    ASSERT_EQ_FMT(VIA_MARK, seen, "0x%x");
+    ASSERT_EQ_FMT(0x09090909u, dst, "0x%x");
+    ASSERT_EQ(53, port);
+    PASS();
+}
+
+TEST a_resolve_with_a_mark_the_route_no_longer_holds_asks_no_one(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, doh, NULL));
+    via_set(r.l.app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t held = {.r = &r, .via = "tun1", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &held));
+    int asks = atomic_load(&g_fdoh.asks);
+    lookup_call_t c = {.r = &r, .via = "tun1", .via_mark = 0x00a60000u | FIRC_MARK_HANDLED};
+    ASSERT(lookup_run(&r, &c));
+    lookup_call_t gone = {.r = &r, .via = "tun9", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &gone));
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    firc_doh_free(doh);
+    ASSERT(held.ok);
+    ASSERT(asks >= 1);
+    ASSERT_FALSE(c.ok);
+    ASSERT_FALSE(gone.ok);
+    ASSERT_EQ(0, asked);
+    ASSERT_EQ(asks, atomic_load(&g_fdoh.asks));
+    PASS();
+}
+
+static int via_rig_queries(bool v6) {
+    firc_kn_resolvers_t *res = resolvers_for("wg0", "9.9.9.9", NULL);
+    if (res == NULL) { return -1; }
+    lookup_rig_t r;
+    if (!via_rig_up(&r, NULL, res)) { return -1; }
+    via_set(r.l.app, "iface:wg0", VIA_FIELD, true, v6);
+    if (firc_dnsproxy_start(r.proxy) != FIRC_OK) { return -1; }
+    lookup_call_t c = {.r = &r, .via = "iface:wg0", .via_mark = VIA_MARK};
+    bool ran = lookup_run(&r, &c);
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    firc_kn_resolvers_stop(res);
+    return ran && c.ok ? asked : -1;
+}
+
+TEST a_fetch_route_asks_aaaa_only_when_it_carries_v6(void) {
+    ASSERT_EQ(1, via_rig_queries(false));
+    ASSERT_EQ(2, via_rig_queries(true));
+    PASS();
+}
+
+static void *raise_soon(void *ud) {
+    sleep_ms(200);
+    firc_cancel_raise(ud);
+    return NULL;
+}
+
+TEST a_raised_cancel_ends_a_fetch_resolve_wait(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, doh, NULL));
+    atomic_store(&g_fdoh.silent, 1);
+    via_set(r.l.app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    firc_cancel_t *cancel = firc_cancel_new();
+    ASSERT(cancel != NULL);
+    lookup_call_t c = {.r = &r, .via = "tun1", .via_mark = VIA_MARK, .cancel = cancel};
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, raise_soon, cancel));
+    ASSERT(lookup_run(&r, &c));
+    pthread_join(th, NULL);
+    lookup_rig_down(&r);
+    firc_doh_free(doh);
+    firc_cancel_free(cancel);
+    ASSERT_FALSE(c.ok);
+    ASSERT(c.took_ms >= 150);
+    ASSERT_LT(c.took_ms, 1500L);
+    PASS();
+}
+
+TEST a_fetch_routes_pool_resolver_is_dropped_and_a_tunnel_takes_no_firmware(void) {
+    firc_kn_iface_resolvers_t *items = calloc(2, sizeof(*items));
+    ASSERT(items != NULL);
+    snprintf(items[0].iface, sizeof(items[0].iface), "%s", "wg0");
+    ASSERT_EQ(FIRC_RESOLVER_ADDR_OK, firc_resolver_addr_parse("198.18.0.53", &items[0].servers[0]));
+    ASSERT_EQ(FIRC_RESOLVER_ADDR_OK, firc_resolver_addr_parse("9.9.9.9", &items[0].servers[1]));
+    items[0].n = 2;
+    snprintf(items[1].iface, sizeof(items[1].iface), "%s", "tun1");
+    ASSERT_EQ(FIRC_RESOLVER_ADDR_OK, firc_resolver_addr_parse("8.8.4.4", &items[1].servers[0]));
+    items[1].n = 1;
+    firc_kn_resolver_map_t m = {.items = items, .n = 2};
+    firc_kn_resolvers_t *res = firc_kn_resolvers_start(NULL, 30, NULL, NULL);
+    ASSERT(res != NULL);
+    firc_kn_resolvers_swap(res, &m);
+    g_app_resolvers = res;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_via_route_t v[2] = {{.target = "iface:wg0", .mark = VIA_FIELD, .up = true},
+                                 {.target = "tun1", .mark = 0x00a60000u, .up = true}};
+    firc_app_set_via_routes(l.app, v, 2);
+    firc_resolve_route_t wg, tun;
+    bool have_wg = fetch_route_of(l.router, "iface:wg0", &wg);
+    bool have_tun = fetch_route_of(l.router, "tun1", &tun);
+    locked_app_down(&l);
+    firc_kn_resolvers_stop(res);
+    ASSERT(have_wg);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_FIRMWARE, wg.source);
+    ASSERT_EQ((size_t)1, wg.n_servers);
+    ASSERT_EQ(9, wg.servers[0].ip.b[0]);
+    ASSERT_EQ_FMT(VIA_MARK, wg.mark, "0x%x");
+    ASSERT_STR_EQ("wg0", wg.iface);
+    ASSERT(have_tun);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, tun.source);
+    ASSERT_EQ_FMT(0x00a60000u | FIRC_MARK_HANDLED, tun.mark, "0x%x");
+    PASS();
+}
+
+static enum greatest_test_res dropped_route_body(locked_app_t *l, firc_doh_t *doh) {
+    g_forgot.n = 0;
+    via_set(l->app, "tun1", VIA_FIELD, true, false);
+    firc_resolve_route_t rt;
+    ASSERT(fetch_route_of(l->router, "tun1", &rt));
+    ASSERT_EQ((size_t)2, rt.n_servers);
+    uint16_t u1 = rt.url_ids[0], u2 = rt.url_ids[1];
+    ASSERT(u1 != 0 && u2 != 0);
+    ASSERT_STR_EQ(VIA_DOH1, firc_doh_url(doh, u1));
+    ASSERT_STR_EQ(VIA_DOH2, firc_doh_url(doh, u2));
+    size_t forgot = forgot_mark_count(VIA_MARK);
+    firc_app_set_via_routes(l->app, NULL, 0);
+    firc_resolve_route_t none;
+    ASSERT_FALSE(fetch_route_of(l->router, "tun1", &none));
+    ASSERT_FALSE(firc_resolve_router_route(l->router, rt.group_id, &none));
+    ASSERT_EQ(NULL, firc_doh_url(doh, u1));
+    ASSERT_EQ(NULL, firc_doh_url(doh, u2));
+    ASSERT_EQ_FMT(forgot + 1, forgot_mark_count(VIA_MARK), "%zu");
+    ASSERT_EQ((size_t)1, id_log_count(&g_forgot, rt.group_id));
+    PASS();
+}
+
+TEST a_dropped_fetch_route_leaves_the_table_and_frees_its_doh_urls(void) {
+    g_app_proxy = PROXY_SENTINEL;
+    return with_doh_app(dropped_route_body);
+}
+
+TEST a_fetch_route_never_takes_a_groups_id(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(0xff, "a.example", NULL, NULL)));
+    firc_app_via_route_t v[2] = {{.target = "tun1", .mark = VIA_FIELD, .up = true},
+                                 {.target = "tun2", .mark = 0x00a60000u, .up = true}};
+    firc_app_set_via_routes(l.app, v, 2);
+    firc_resolve_route_t a, b, g;
+    bool have_a = fetch_route_of(l.router, "tun1", &a);
+    bool have_b = fetch_route_of(l.router, "tun2", &b);
+    bool have_g = firc_resolve_router_route(l.router, id_of(0xffffffffu), &g);
+    locked_app_down(&l);
+    ASSERT(have_a && have_b && have_g);
+    ASSERT_FALSE(g.fetch);
+    ASSERT(firc_id_equal(id_of(0xfffffffeu), a.group_id));
+    ASSERT(firc_id_equal(id_of(0xfffffffdu), b.group_id));
+    PASS();
+}
+
+TEST a_group_added_under_a_fetch_routes_id_moves_the_fetch_route_and_forgets_its_state(void) {
+    g_app_proxy = PROXY_SENTINEL;
+    g_forgot.n = 0;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_set_running(l.app, true);
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    firc_resolve_route_t before, after, g;
+    bool had = fetch_route_of(l.router, "tun1", &before);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(0xff, "a.example", NULL, NULL)));
+    bool has = fetch_route_of(l.router, "tun1", &after);
+    bool have_g = firc_resolve_router_route(l.router, id_of(0xffffffffu), &g);
+    size_t forgot = id_log_count(&g_forgot, id_of(0xffffffffu));
+    locked_app_down(&l);
+    ASSERT(had && has && have_g);
+    ASSERT(firc_id_equal(id_of(0xffffffffu), before.group_id));
+    ASSERT(firc_id_equal(id_of(0xfffffffeu), after.group_id));
+    ASSERT_FALSE(g.fetch);
+    ASSERT_EQ((size_t)1, forgot);
+    PASS();
+}
+
+TEST an_unchanged_route_list_does_not_republish(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    g_svc_listened = 0;
+    firc_app_set_svc_listener(l.app, svc_listened, NULL);
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    int first = g_svc_listened;
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    via_set(l.app, "tun1", VIA_FIELD, false, false);
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    int same = g_svc_listened;
+    via_set(l.app, "tun1", VIA_FIELD, true, true);
+    int v6 = g_svc_listened;
+    via_set(l.app, "tun1", 0x00a60000u, true, true);
+    int mark = g_svc_listened;
+    firc_app_set_svc_listener(l.app, NULL, NULL);
+    locked_app_down(&l);
+    ASSERT_EQ(1, first);
+    ASSERT_EQ(1, same);
+    ASSERT_EQ(2, v6);
+    ASSERT_EQ(3, mark);
+    PASS();
+}
+
+static enum greatest_test_res came_up_body(locked_app_t *l, firc_doh_t *doh) {
+    (void)doh;
+    size_t at = forgot_mark_count(VIA_MARK);
+    via_set(l->app, "tun1", VIA_FIELD, false, false);
+    ASSERT_EQ_FMT(at, forgot_mark_count(VIA_MARK), "%zu");
+    via_set(l->app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ_FMTm("down to up forgets", at + 1, forgot_mark_count(VIA_MARK), "%zu");
+    via_set(l->app, "tun1", VIA_FIELD, true, false);
+    ASSERT_EQ_FMTm("up to up keeps", at + 1, forgot_mark_count(VIA_MARK), "%zu");
+    via_set(l->app, "tun1", VIA_FIELD, false, false);
+    ASSERT_EQ_FMTm("up to down keeps", at + 1, forgot_mark_count(VIA_MARK), "%zu");
+    PASS();
+}
+
+TEST a_route_coming_up_forgets_its_doh_connections(void) { return with_doh_app(came_up_body); }
+
+TEST a_fetch_route_change_is_said_once(void) {
+    firc_kn_resolvers_t *res = resolvers_for("wg0", "9.9.9.9", NULL);
+    ASSERT(res != NULL);
+    g_app_resolvers = res;
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    uint64_t since = journal_mark();
+    firc_app_via_route_t v[2] = {{.target = "tun1", .mark = VIA_FIELD, .up = true},
+                                 {.target = "iface:wg0", .mark = 0x00a60000u, .up = true}};
+    firc_app_set_via_routes(l.app, v, 2);
+    firc_app_republish_resolve_routes(l.app);
+    size_t tun = journal_count_at(since, FIRC_LOG_INFO, "tunnels: fetch route through tun1 resolves through the DoH default");
+    size_t wg = journal_count_at(since, FIRC_LOG_INFO,
+                                 "tunnels: fetch route through iface:wg0 resolves through the firmware's resolvers for wg0");
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    firc_kn_resolvers_stop(res);
+    ASSERT_EQ((size_t)1, tun);
+    ASSERT_EQ((size_t)1, wg);
+    PASS();
+}
+
+TEST an_unchanged_route_list_never_interrupts_the_committer(void) {
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    uint64_t before = firc_app_nf_enters_for_test(l.app);
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    via_set(l.app, "tun1", VIA_FIELD, false, false);
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    uint64_t after = firc_app_nf_enters_for_test(l.app);
+    locked_app_down(&l);
+    ASSERT_EQ_FMT((unsigned long long)before, (unsigned long long)after, "%llu");
+    PASS();
+}
+
+TEST a_target_replacing_another_takes_a_new_id_and_forgets_the_old(void) {
+    g_app_proxy = PROXY_SENTINEL;
+    memset(&g_forgot, 0, sizeof g_forgot);
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    firc_resolve_route_t old, now, none;
+    bool had = fetch_route_of(l.router, "tun1", &old);
+    via_set(l.app, "tun2", 0x00a60000u, true, false);
+    bool has = fetch_route_of(l.router, "tun2", &now);
+    bool kept = fetch_route_of(l.router, "tun1", &none);
+    size_t forgot = id_log_count(&g_forgot, old.group_id);
+    locked_app_down(&l);
+    ASSERT(had && has);
+    ASSERT_FALSE(kept);
+    ASSERT_FALSE(firc_id_equal(old.group_id, now.group_id));
+    ASSERT(firc_id_equal(id_of(0xfffffffeu), now.group_id));
+    ASSERT_EQ((size_t)1, forgot);
+    PASS();
+}
+
+TEST a_kept_target_keeps_its_id_and_route_when_another_joins(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    firc_resolve_route_t before, after;
+    bool had = fetch_route_of(l.router, "tun1", &before);
+    firc_app_via_route_t v[2] = {{.target = "tun1", .mark = VIA_FIELD, .up = true},
+                                 {.target = "tun2", .mark = 0x00a60000u, .up = true}};
+    firc_app_set_via_routes(l.app, v, 2);
+    bool has = fetch_route_of(l.router, "tun1", &after);
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    ASSERT(had && has);
+    ASSERT(firc_id_equal(before.group_id, after.group_id));
+    ASSERT_EQ(before.gen, after.gen);
+    ASSERT_EQ((size_t)2, after.n_servers);
+    PASS();
+}
+
+TEST a_kept_targets_resolver_is_not_said_again_when_another_joins(void) {
+    firc_doh_t *doh = firc_doh_new(NULL);
+    ASSERT(doh != NULL);
+    g_app_doh = doh;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    uint64_t since = journal_mark();
+    via_set(l.app, "tun1", VIA_FIELD, true, false);
+    firc_app_via_route_t v[2] = {{.target = "tun1", .mark = VIA_FIELD, .up = true},
+                                 {.target = "tun2", .mark = 0x00a60000u, .up = true}};
+    firc_app_set_via_routes(l.app, v, 2);
+    size_t tun1 = journal_count_at(since, FIRC_LOG_INFO, "tunnels: fetch route through tun1 resolves through the DoH default");
+    size_t tun2 = journal_count_at(since, FIRC_LOG_INFO, "tunnels: fetch route through tun2 resolves through the DoH default");
+    locked_app_down(&l);
+    firc_doh_free(doh);
+    ASSERT_EQ((size_t)1, tun1);
+    ASSERT_EQ((size_t)1, tun2);
+    PASS();
+}
+
+TEST a_route_with_no_resolver_says_so_and_resolves_nothing(void) {
+    lookup_rig_t r;
+    ASSERT(via_rig_up(&r, NULL, NULL));
+    uint64_t since = journal_mark();
+    via_set(r.l.app, "iface:wg0", VIA_FIELD, true, false);
+    size_t said = journal_count_at(since, FIRC_LOG_INFO, "tunnels: fetch route through iface:wg0 has no resolver");
+    ASSERT_EQ(FIRC_OK, firc_dnsproxy_start(r.proxy));
+    lookup_call_t c = {.r = &r, .via = "iface:wg0", .via_mark = VIA_MARK};
+    ASSERT(lookup_run(&r, &c));
+    size_t told = journal_count_at(
+        since, FIRC_LOG_INFO,
+        "tunnels: fetch route through iface:wg0: list.example.com not resolved: the route has no resolver");
+    int asked = atomic_load(&r.stub.received);
+    lookup_rig_down(&r);
+    ASSERT_EQ((size_t)1, said);
+    ASSERT_FALSE(c.ok);
+    ASSERT_STR_EQ("", c.addrs);
+    ASSERT_EQ((size_t)1, told);
+    ASSERT_EQ(0, asked);
+    PASS();
+}
+
 /* Catches: deleting an unrouted group queueing a flush or holding back its mark field. */
 TEST deleting_a_group_that_never_came_up_holds_nothing(void) {
     locked_app_t l;
@@ -7961,10 +8612,8 @@ static firc_err_t refresh_list_at(locked_app_t *l, size_t at, const char *const 
         firc_sub_rules_push(&ev->rules, want[i], FIRC_RULE_SUBNET, true, test_random_id());
     }
     memset(ev->hash, (int)n + 1, sizeof(ev->hash));
-    bool changed = false;
-    firc_err_t err = firc_app_apply_sync_result(l->app, ev, 1000, &changed);
-    firc_sub_event_free(ev);
-    return err;
+    firc_app_on_sync_event(l->app, ev, 1000);
+    return g->lists[at]->sync_state == FIRC_SUB_SYNC_ERROR ? FIRC_ERR_STATE : FIRC_OK;
 }
 
 static firc_err_t refresh_list(locked_app_t *l, const char *const *want, size_t n) {
@@ -9908,6 +10557,87 @@ TEST the_local_mark_keep_stays_while_a_fetch_route_wants_it(void) {
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT(local_keep_is(&l, l.fake, false));
     ASSERT(local_keep_is(&l, l.fake6, false));
+    mss_down(&l);
+    PASS();
+}
+
+static void tables_rewritten(locked_app_t *l) {
+    firc_app_nf_enter(l->app);
+    firc_fake_ipt_reset(l->fake);
+    firc_app_nf_leave(l->app);
+}
+
+static bool local_saved_is(locked_app_t *l, bool want4, bool want6) {
+    bool v4 = !want4, v6 = !want6;
+    firc_app_local_saved(l->app, &v4, &v6);
+    return v4 == want4 && v6 == want6;
+}
+
+TEST the_local_mark_is_saved_only_while_a_pass_has_written_it(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    ASSERT(local_saved_is(&l, false, false));
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT(local_saved_is(&l, false, false));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_saved_is(&l, true, true));
+    firc_app_set_local_wanted(l.app, false);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_saved_is(&l, false, false));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_local_mark_refused_for_ipv6_is_not_saved_for_ipv6(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_saved_is(&l, true, false));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(local_saved_is(&l, true, false));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_local_mark_is_not_saved_for_a_family_with_no_engine(void) {
+    g_app_no_v6 = true;
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_saved_is(&l, true, false));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_failed_pass_leaves_the_local_mark_unsaved_until_one_writes_it(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_saved_is(&l, true, true));
+    tables_rewritten(&l);
+    firc_fake_ipt_fail_next_write(l.fake, FIRC_ERR_IO);
+    ASSERT(firc_app_rebuild_netfilter_kind(l.app, NULL, true) != FIRC_OK);
+    ASSERT(local_saved_is(&l, false, false));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(local_saved_is(&l, true, true));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_pass_cut_short_keeps_what_was_known_of_the_local_mark(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    firc_app_set_local_wanted(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    tables_rewritten(&l);
+    firc_fake_ipt_fail_next_write(l.fake, FIRC_ERR_AGAIN);
+    firc_err_t cut = firc_app_rebuild_netfilter_kind(l.app, NULL, true);
+    ASSERT_EQ_FMT((int)FIRC_ERR_AGAIN, (int)cut, "%d");
+    ASSERT(local_saved_is(&l, true, true));
     mss_down(&l);
     PASS();
 }
@@ -13683,6 +14413,11 @@ int main(int argc, char **argv) {
     RUN_TEST(the_local_mark_keep_stays_while_a_fetch_route_wants_it);
     RUN_TEST(only_a_changed_local_want_asks_for_a_pass);
     RUN_TEST(a_refused_local_mark_keep_for_a_fetch_route_costs_only_itself);
+    RUN_TEST(the_local_mark_is_saved_only_while_a_pass_has_written_it);
+    RUN_TEST(a_local_mark_refused_for_ipv6_is_not_saved_for_ipv6);
+    RUN_TEST(a_local_mark_is_not_saved_for_a_family_with_no_engine);
+    RUN_TEST(a_failed_pass_leaves_the_local_mark_unsaved_until_one_writes_it);
+    RUN_TEST(a_pass_cut_short_keeps_what_was_known_of_the_local_mark);
     RUN_TEST(the_clamp_names_the_configured_device);
     RUN_TEST(a_name_change_restages_the_clamp);
     RUN_TEST(a_refused_v6_clamp_keeps_the_v4_clamp_and_redir);
@@ -13743,17 +14478,17 @@ int main(int argc, char **argv) {
     RUN_TEST(a_syncs_progress_does_not_interrupt_the_pass);
     RUN_TEST(a_lists_bookkeeping_does_not_interrupt_the_pass);
     RUN_TEST(request_sync_group_queues_every_list);
-    RUN_TEST(a_via_group_list_saved_into_a_live_group_fetches_on_its_mark);
+    RUN_TEST(a_group_list_saved_into_a_live_group_fetches_on_its_mark);
     RUN_TEST(a_group_turned_off_mid_download_cuts_its_list_transfer);
     RUN_TEST(a_group_turned_off_between_its_route_and_the_fetch_gets_no_connection);
     RUN_TEST(a_tunnel_going_down_mid_download_does_not_cut_the_list);
     RUN_TEST(a_group_turned_off_leaves_its_plain_list_download_alone);
-    RUN_TEST(turning_via_group_on_mid_download_queues_the_list_again);
+    RUN_TEST(turning_fetch_via_group_on_mid_download_queues_the_list_again);
     RUN_TEST(a_list_failed_on_a_down_group_is_fetched_when_the_group_is_routed_again);
     RUN_TEST(a_not_up_error_landing_after_the_group_is_back_is_fetched_again);
     RUN_TEST(a_second_outage_after_the_late_requeue_is_fetched_again);
     RUN_TEST(a_not_up_error_on_a_routed_group_is_requeued_only_once);
-    RUN_TEST(a_republish_requeues_only_a_not_up_via_group_list_of_a_routed_group);
+    RUN_TEST(a_republish_requeues_only_a_not_up_group_list_of_a_routed_group);
     RUN_TEST(a_routed_group_republished_between_its_route_and_the_fetch_still_fetches);
     RUN_TEST(request_sync_group_tries_every_list_before_its_error);
     RUN_TEST(in_view_routed_and_the_chain_name_say_what_the_kernel_has);
@@ -13781,6 +14516,25 @@ int main(int argc, char **argv) {
     RUN_TEST(an_interface_change_undone_before_the_pass_flushes_nothing);
     RUN_TEST(app_svc_urls_dedup_order_cap);
     RUN_TEST(group_check_change_no_flush);
+    RUN_TEST(a_fetch_host_through_an_interface_is_asked_of_its_firmware_resolver_on_the_routes_mark);
+    RUN_TEST(a_fetch_host_through_a_tunnel_asks_the_doh_default_on_the_routes_mark);
+    RUN_TEST(a_failing_route_resolver_never_reaches_the_common_upstream);
+    RUN_TEST(a_truncated_fetch_answer_is_asked_again_over_tcp_on_the_route);
+    RUN_TEST(a_resolve_with_a_mark_the_route_no_longer_holds_asks_no_one);
+    RUN_TEST(a_fetch_route_asks_aaaa_only_when_it_carries_v6);
+    RUN_TEST(a_raised_cancel_ends_a_fetch_resolve_wait);
+    RUN_TEST(a_fetch_routes_pool_resolver_is_dropped_and_a_tunnel_takes_no_firmware);
+    RUN_TEST(a_dropped_fetch_route_leaves_the_table_and_frees_its_doh_urls);
+    RUN_TEST(a_fetch_route_never_takes_a_groups_id);
+    RUN_TEST(a_group_added_under_a_fetch_routes_id_moves_the_fetch_route_and_forgets_its_state);
+    RUN_TEST(an_unchanged_route_list_does_not_republish);
+    RUN_TEST(a_route_coming_up_forgets_its_doh_connections);
+    RUN_TEST(a_fetch_route_change_is_said_once);
+    RUN_TEST(an_unchanged_route_list_never_interrupts_the_committer);
+    RUN_TEST(a_target_replacing_another_takes_a_new_id_and_forgets_the_old);
+    RUN_TEST(a_kept_target_keeps_its_id_and_route_when_another_joins);
+    RUN_TEST(a_kept_targets_resolver_is_not_said_again_when_another_joins);
+    RUN_TEST(a_route_with_no_resolver_says_so_and_resolves_nothing);
     RUN_TEST(deleting_a_group_that_never_came_up_holds_nothing);
     RUN_TEST(a_rule_edit_that_comes_back_keeps_its_flows_after_the_pass);
     RUN_TEST(a_rule_edit_whose_re_enable_fails_flushes_its_flows_after_the_pass);

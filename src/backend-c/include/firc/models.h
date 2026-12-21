@@ -7,6 +7,7 @@
 
 #include "firc/duration.h"
 #include "firc/err.h"
+#include "firc/fetchvia.h"
 #include "firc/hash.h"
 #include "firc/id.h"
 
@@ -185,18 +186,17 @@ typedef enum firc_sub_sync_state {
 /* "idle", "queued", "fetching", "error" -- what the API answers with. */
 const char *firc_sub_sync_state_name(firc_sub_sync_state_t s);
 
-/* A group's list: what it's fetched from, what was changed, and (runtime only) the sync state. */
 typedef struct firc_group_list {
     firc_id_t id;
     char *url;
     char *saved_url;
-    bool via_group;
+    char fetch_via[FIRC_FETCH_VIA_CAP];
     bool refetch;
     bool down_requeued;
+    bool route_wait;
     uint32_t interval;
     uint32_t last_update;
-    uint32_t last_check; /* runtime only, never serialized */
-    /* SHA-256 of the last accepted body, so an unchanged fetch is not reparsed; runtime only */
+    uint32_t last_check;
     uint8_t body_hash[FIRC_SHA256_DIGEST_LEN];
     bool has_body_hash;
     uint8_t failed_fetches;
@@ -205,18 +205,17 @@ typedef struct firc_group_list {
     firc_sub_override_t **overrides;
     size_t n_overrides;
 
-    /* loop thread only; sync_seq is the latest enqueued job's seq, any other is stale and dropped */
     firc_sub_sync_state_t sync_state;
     char sync_error[256];
     uint64_t sync_seq;
     struct {
         firc_sub_stage_t stage;
         size_t bytes, total, lines;
-        bool applying; /* the loop's own half: refresh, compare, rebuild */
+        bool applying;
     } sync_progress;
 } firc_group_list_t;
 
-firc_group_list_t *firc_group_list_new(void); /* url = "" */
+firc_group_list_t *firc_group_list_new(void);
 void firc_group_list_free(firc_group_list_t *l);
 
 typedef struct firc_app_config {

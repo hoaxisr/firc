@@ -10,11 +10,13 @@ import {
   deviceProblem,
   excludedLast,
   fetchViaOptions,
+  fetchViaRefusal,
   formatRate,
   keepHidden,
   latencyOf,
   linkName,
   linkProblem,
+  listFetchViaOptions,
   middleEllipsis,
   orderAfterDrop,
   orderByLatency,
@@ -731,6 +733,27 @@ describe("subscription errors", () => {
       "the server answered: pay $& or $' or $$ now",
     );
   });
+
+  it("names the host the route's DNS did not resolve", () => {
+    const tr = (k: string) =>
+      k === "the route's DNS did not resolve {host}" ? "DNS маршрута не разрешил {host}" : k;
+    assert.strictEqual(
+      subscriptionError("the route's DNS did not resolve sub.$&.example", tr),
+      "DNS маршрута не разрешил sub.$&.example",
+    );
+    assert.strictEqual(
+      subscriptionError("the group's DNS did not resolve sub.example", tr),
+      "the group's DNS did not resolve sub.example",
+    );
+  });
+
+  it("says the connection left the addresses the route's DNS gave", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    assert.strictEqual(
+      subscriptionError("the connection left the addresses the route's DNS gave", tr),
+      "соединение ушло с адресов, которые дал DNS маршрута",
+    );
+  });
 });
 
 describe("segments kernel TCP skips", () => {
@@ -990,6 +1013,7 @@ describe("the route a subscription is fetched through", () => {
     const name = (v: string) => (v === "b" ? "tunvless1" : v === "iface:eth9" ? "Ethernet 9" : v);
     const cases: [string, string][] = [
       ["tunnel b is not up", "туннель tunvless1 не поднят"],
+      ["tunnel gone is not on the router", "туннеля gone нет на роутере"],
       ["interface eth9 is not on the router", "интерфейса Ethernet 9 нет на роутере"],
       ["interface eth9 is down", "интерфейс Ethernet 9 отключён"],
       [
@@ -1002,6 +1026,10 @@ describe("the route a subscription is fetched through", () => {
       ],
       ["the route through b is not set up", "маршрут через tunvless1 не настроен"],
       ["the route mark could not be set", "не удалось задать метку маршрута"],
+      [
+        "the local connection mark is not written yet",
+        "локальная метка соединений ещё не записана",
+      ],
     ];
     for (const [daemon, shown] of cases) {
       assert.strictEqual(subscriptionError(daemon, tr, name), shown);
@@ -1034,5 +1062,135 @@ describe("the route a subscription is fetched through", () => {
       subscriptionError("the route through b could not be set up ($& $')", t),
       "the route through b could not be set up ($& $')",
     );
+  });
+});
+
+describe("the route a group's list is fetched through", () => {
+  const iface = (id: string, role = "wan") => ({ id, role }) as IfaceItem;
+  const vpn = tn("a", "tunvless0", { description: "Home" });
+  const desync = tn("d", "tunvless1", { desync: true });
+  const off = tn("w", "tunvless2", { enable: false });
+  const ifaces = [
+    iface("ppp0"),
+    iface("tunvless2", "tunnel"),
+    iface("blackhole", "other"),
+    iface("wg0", "tunnel"),
+  ];
+
+  it("offers_wan_then_the_group_then_every_tunnel_then_the_router_interfaces", () => {
+    const options = listFetchViaOptions(true, "wan", [vpn, desync, off], ifaces, t);
+    assert.deepStrictEqual(
+      options.map((o) => [o.value, o.label]),
+      [
+        ["wan", "WAN"],
+        ["group", "Its group"],
+        ["a", "tunvless0"],
+        ["d", "tunvless1"],
+        ["w", "tunvless2"],
+        ["iface:ppp0", "ppp0"],
+        ["iface:wg0", "wg0"],
+      ],
+    );
+    assert.strictEqual(options.find((o) => o.value === "a")?.description, "Home");
+    assert.ok(options.every((o) => !o.missing));
+  });
+
+  it("names_the_group_route_without_a_second_through_in_russian", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    const group = listFetchViaOptions(true, "wan", [], [], tr).find((o) => o.value === "group");
+    assert.strictEqual(`${tr("Fetch through:")} ${group?.label}`, "Загружать через: свою группу");
+  });
+
+  it("offers_no_group_route_to_a_group_that_routes_nothing", () => {
+    const options = listFetchViaOptions(false, "wan", [vpn], [iface("ppp0")], t);
+    assert.deepStrictEqual(
+      options.map((o) => o.value),
+      ["wan", "a", "iface:ppp0"],
+    );
+  });
+
+  it("keeps_a_saved_target_that_is_gone_or_names_a_tunnel_device_once_and_marked", () => {
+    const gone = listFetchViaOptions(true, "old", [vpn], [], t);
+    assert.deepStrictEqual(
+      gone.map((o) => [o.value, Boolean(o.missing)]),
+      [
+        ["wan", false],
+        ["group", false],
+        ["a", false],
+        ["old", true],
+      ],
+    );
+    assert.strictEqual(gone[3].tag, "not on the router");
+    const device = listFetchViaOptions(true, "iface:tunvless2", [off], ifaces, t);
+    assert.deepStrictEqual(
+      device.filter((o) => o.missing).map((o) => [o.value, o.label]),
+      [["iface:tunvless2", "tunvless2"]],
+    );
+    const kept = listFetchViaOptions(true, "w", [vpn, off], [], t);
+    assert.strictEqual(kept.filter((o) => o.value === "w").length, 1);
+    assert.ok(kept.every((o) => !o.missing));
+  });
+
+  it("offers_no_tunnel_role_interface_before_the_tunnels_are_known", () => {
+    const unknown = listFetchViaOptions(true, "wan", [], ifaces, t, false);
+    assert.deepStrictEqual(
+      unknown.map((o) => o.value),
+      ["wan", "group", "iface:ppp0"],
+    );
+    const saved = listFetchViaOptions(true, "iface:wg0", [], ifaces, t, false);
+    assert.deepStrictEqual(
+      saved.map((o) => [o.value, Boolean(o.missing)]),
+      [
+        ["wan", false],
+        ["group", false],
+        ["iface:ppp0", false],
+        ["iface:wg0", false],
+      ],
+    );
+  });
+
+  it("marks_no_tunnel_shaped_route_missing_before_the_tunnels_are_known", () => {
+    const unknown = listFetchViaOptions(true, "t9", [], [iface("eth3")], t, false);
+    const kept = unknown.filter((o) => o.value === "t9");
+    assert.strictEqual(kept.length, 1);
+    assert.ok(!kept[0].missing);
+    assert.strictEqual(kept[0].tag, undefined);
+    const lost = listFetchViaOptions(true, "iface:eth9", [], [iface("eth3")], t, false);
+    assert.strictEqual(lost.find((o) => o.value === "iface:eth9")?.missing, true);
+    assert.strictEqual(
+      listFetchViaOptions(true, "t9", [], [], t).find((o) => o.value === "t9")?.missing,
+      true,
+    );
+  });
+
+  it("translates_every_refusal_of_a_list_route", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    const cases: [string, string][] = [
+      [
+        "fetchVia must be wan, group, a tunnel id or iface:<name>",
+        "маршрут загрузки списка: wan, group, id туннеля или iface:<имя>",
+      ],
+      [
+        'group "My VPN" fetches a list through tunnel t9, which is not there',
+        "группа «My VPN» загружает список через туннель t9, которого нет",
+      ],
+      ["use the tunnel id, not its device", "укажите id туннеля, а не его устройство"],
+      [
+        "group My VPN fetches a list through tunnel t9",
+        "группа «My VPN» загружает список через туннель t9",
+      ],
+      [
+        "group My VPN fetches a list through interface tunvless3, which becomes tunnel t9's device: use the tunnel id",
+        "группа «My VPN» загружает список через интерфейс tunvless3, который становится устройством туннеля t9: укажите id туннеля",
+      ],
+      [
+        "fetchVia group is not for a list of a group whose interface is block, dns or hosts",
+        "группа с интерфейсом block, dns или hosts не загружает списки через себя",
+      ],
+    ];
+    for (const [daemon, shown] of cases) {
+      assert.strictEqual(fetchViaRefusal(daemon, tr), shown);
+    }
+    assert.strictEqual(fetchViaRefusal("something else", tr), "something else");
   });
 });

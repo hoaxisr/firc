@@ -7,5 +7,6 @@ groups:
   lists:
   - id: RANDOM
     url: https://example.com/crlf.txt
+    fetchVia: wan
     interval: 86400
     overrides: []

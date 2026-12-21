@@ -468,6 +468,81 @@ TEST a_probe_without_a_wan_url_says_so(void) {
     PASS();
 }
 
+static const firc_ip_t k_loopback = {{127, 0, 0, 1}, 4};
+
+static uint16_t loopback_port(int *fd, bool listening) {
+    *fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t sl = sizeof(sa);
+    if (*fd < 0 || bind(*fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        getsockname(*fd, (struct sockaddr *)&sa, &sl) != 0 || (listening && listen(*fd, 4) != 0)) {
+        return 0;
+    }
+    return ntohs(sa.sin_port);
+}
+
+TEST an_address_that_accepts_on_the_other_port_is_alive(void) {
+    int fd;
+    uint16_t port = loopback_port(&fd, true);
+    ASSERT(port != 0);
+    ASSERT(firc_autolist_alive(&k_loopback, port, NULL, 1000));
+    close(fd);
+    PASS();
+}
+
+TEST an_address_that_refuses_the_other_port_is_alive(void) {
+    int fd;
+    uint16_t port = loopback_port(&fd, false);
+    ASSERT(port != 0);
+    close(fd);
+    ASSERT(firc_autolist_alive(&k_loopback, port, NULL, 1000));
+    PASS();
+}
+
+TEST an_address_silent_on_the_other_port_is_not_alive_after_the_timeout(void) {
+    if (!connect_stays_pending()) { SKIPm("the network completes or refuses connects to 192.0.2.1"); }
+    firc_ip_t silent = {{192, 0, 2, 1}, 4};
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ASSERT_FALSE(firc_autolist_alive(&silent, 80, NULL, 300));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    ASSERT(ms >= 250 && ms < 1000);
+    PASS();
+}
+
+TEST an_alive_check_through_a_missing_interface_is_not_alive(void) {
+    int fd;
+    uint16_t port = loopback_port(&fd, true);
+    ASSERT(port != 0);
+    ASSERT_FALSE(firc_autolist_alive(&k_loopback, port, "nosuchdev0", 1000));
+    close(fd);
+    PASS();
+}
+
+TEST an_alive_check_of_an_empty_address_is_not_alive(void) {
+    firc_ip_t none = {{0}, 0};
+    ASSERT_FALSE(firc_autolist_alive(&none, 80, NULL, 100));
+    ASSERT_FALSE(firc_autolist_alive(NULL, 80, NULL, 100));
+    PASS();
+}
+
+TEST an_ipv6_address_that_refuses_is_alive(void) {
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 sa = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    socklen_t sl = sizeof(sa);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (fd >= 0) { close(fd); }
+        SKIPm("no IPv6 loopback");
+    }
+    ASSERT_EQ(0, getsockname(fd, (struct sockaddr *)&sa, &sl));
+    close(fd);
+    firc_ip_t six = {{0}, 16};
+    six.b[15] = 1;
+    ASSERT(firc_autolist_alive(&six, ntohs(sa.sin6_port), NULL, 1000));
+    PASS();
+}
+
 typedef struct {
     int fd;
     const uint8_t *addr;
@@ -604,6 +679,12 @@ int main(int argc, char **argv) {
     RUN_TEST(a_long_said_is_cut_not_overrun);
     RUN_TEST(a_probe_that_ran_the_wan_check_says_its_outcome);
     RUN_TEST(a_probe_without_a_wan_url_says_so);
+    RUN_TEST(an_address_that_accepts_on_the_other_port_is_alive);
+    RUN_TEST(an_address_that_refuses_the_other_port_is_alive);
+    RUN_TEST(an_address_silent_on_the_other_port_is_not_alive_after_the_timeout);
+    RUN_TEST(an_alive_check_through_a_missing_interface_is_not_alive);
+    RUN_TEST(an_alive_check_of_an_empty_address_is_not_alive);
+    RUN_TEST(an_ipv6_address_that_refuses_is_alive);
     RUN_TEST(a_name_resolved_to_a_lan_host_is_not_probed);
     RUN_TEST(local_literals_are_not_probed);
     RUN_TEST(an_address_in_the_configured_pool_is_not_probed);

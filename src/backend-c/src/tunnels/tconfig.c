@@ -16,6 +16,7 @@
 
 #include "firc/atomic_write.h"
 #include "firc/duration.h"
+#include "firc/fetchvia.h"
 #include "firc/ifacename.h"
 #include "firc/log.h"
 #include "firc/hash.h"
@@ -119,31 +120,9 @@ static bool copy_str(const node_t *n, char *dst, size_t cap)
     return true;
 }
 
-static bool id_ok(const char *s)
-{
-    if (s[0] == '\0') {
-        return false;
-    }
-    for (; *s != '\0'; s++) {
-        unsigned char ch = (unsigned char)*s;
-        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-                  ch == '_' || ch == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool route_ref_ok(const char *s)
-{
-    return s[0] == '\0' || (id_ok(s) && strlen(s) < sizeof ((firc_tunnel_t *)NULL)->id) ||
-           (strncmp(s, "iface:", 6) == 0 && firc_is_interface_name(s + 6));
-}
-
 static bool key_echoable(const char *k)
 {
-    return strlen(k) <= 32 && id_ok(k);
+    return strlen(k) <= 32 && firc_tunnel_id_ok(k);
 }
 
 static firc_err_t bad_key(ctx_t *c, const node_t *k, size_t ti, const char *section, const char *why)
@@ -345,7 +324,7 @@ static firc_err_t parse_sub(ctx_t *c, node_t *m, size_t ti, size_t i, firc_tun_s
                 return r;
             }
         } else if (strcmp(text(k), "fetchVia") == 0) {
-            if (!copy_str(v, sub->fetch_via, sizeof sub->fetch_via) || !route_ref_ok(sub->fetch_via)) {
+            if (!copy_str(v, sub->fetch_via, sizeof sub->fetch_via) || !firc_route_ref_ok(sub->fetch_via)) {
                 return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu]%s.fetchVia", ti, section);
             }
         } else {
@@ -666,12 +645,13 @@ static firc_err_t parse_uplink(ctx_t *c, node_t *v, size_t ti, firc_tunnel_t *t)
         return fail(c, "auto, iface:<name> or tunnel:<id>", "tunnels[%zu].uplink", ti);
     }
     t->uplink_ref[0] = '\0';
+    const char *dev = firc_fetch_via_iface(buf);
     if (strcmp(buf, "auto") == 0) {
         t->uplink = FIRC_UPLINK_AUTO;
-    } else if (strncmp(buf, "iface:", 6) == 0 && firc_is_interface_name(buf + 6)) {
+    } else if (dev != NULL && firc_is_interface_name(dev)) {
         t->uplink = FIRC_UPLINK_IFACE;
-        strcpy(t->uplink_ref, buf + 6);
-    } else if (strncmp(buf, "tunnel:", 7) == 0 && id_ok(buf + 7) && strlen(buf + 7) < sizeof t->id) {
+        strcpy(t->uplink_ref, dev);
+    } else if (strncmp(buf, "tunnel:", 7) == 0 && firc_tunnel_id_ok(buf + 7) && strlen(buf + 7) < sizeof t->id) {
         t->uplink = FIRC_UPLINK_TUNNEL;
         strcpy(t->uplink_ref, buf + 7);
     } else {
@@ -736,8 +716,11 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
         const char *key = text(k);
         firc_err_t r = FIRC_OK;
         if (strcmp(key, "id") == 0) {
-            if (!copy_str(v, t->id, sizeof t->id) || !id_ok(t->id)) {
+            if (!copy_str(v, t->id, sizeof t->id) || !firc_tunnel_id_ok(t->id)) {
                 return fail(c, "letters, digits, - and _, under 16 bytes", "tunnels[%zu].id", ti);
+            }
+            if (firc_tunnel_id_reserved(t->id)) {
+                return fail(c, "wan and group are reserved", "tunnels[%zu].id", ti);
             }
             have_id = true;
         } else if (strcmp(key, "device") == 0) {
@@ -786,7 +769,7 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             }
         } else if (strcmp(key, "desyncFallback") == 0) {
             char buf[sizeof t->desync_fallback];
-            if (!copy_str(v, buf, sizeof buf) || !route_ref_ok(buf)) {
+            if (!copy_str(v, buf, sizeof buf) || !firc_route_ref_ok(buf)) {
                 return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu].desyncFallback", ti);
             }
             strcpy(t->desync_fallback, buf);
@@ -834,7 +817,7 @@ static const char *device_problem(const char *d)
     return "must start with tunvless or opkgtun";
 }
 
-static const firc_tunnel_t *find_id(const firc_tunnels_t *ts, const char *id)
+const firc_tunnel_t *firc_tunnels_by_id(const firc_tunnels_t *ts, const char *id)
 {
     for (size_t i = 0; i < ts->n; i++) {
         if (strcmp(ts->t[i].id, id) == 0) {
@@ -900,16 +883,17 @@ static firc_err_t validate_fallback(ctx_t *c, const firc_tunnels_t *ts, size_t i
     if (!t->desync) {
         return fail(c, "only a desync tunnel has a fallback", "tunnels[%zu].desyncFallback", i);
     }
-    if (strncmp(fb, "iface:", 6) == 0) {
-        if (firc_tunnels_by_device(ts, fb + 6) != NULL) {
+    const char *fb_dev = firc_fetch_via_iface(fb);
+    if (fb_dev != NULL) {
+        if (firc_tunnels_by_device(ts, fb_dev) != NULL) {
             return fail(c, "use the tunnel id, not its device", "tunnels[%zu].desyncFallback", i);
         }
-        if (t->uplink == FIRC_UPLINK_IFACE && strcmp(t->uplink_ref, fb + 6) == 0) {
+        if (t->uplink == FIRC_UPLINK_IFACE && strcmp(t->uplink_ref, fb_dev) == 0) {
             return fail(c, "the fallback cannot be the tunnel's own uplink", "tunnels[%zu].desyncFallback", i);
         }
         return FIRC_OK;
     }
-    const firc_tunnel_t *target = find_id(ts, fb);
+    const firc_tunnel_t *target = firc_tunnels_by_id(ts, fb);
     if (target == NULL) {
         char why[96];
         snprintf(why, sizeof why, "tunnel %s is the fallback of desync tunnel %s", fb, t->id);
@@ -930,12 +914,12 @@ static firc_err_t validate_fetch_via(ctx_t *c, const firc_tunnels_t *ts, size_t 
         if (t->src[k].kind != FIRC_TUN_SRC_SUB || via[0] == '\0') {
             continue;
         }
-        if (strncmp(via, "iface:", 6) == 0) {
-            if (firc_tunnels_by_device(ts, via + 6) != NULL) {
+        if (firc_fetch_via_iface(via) != NULL) {
+            if (firc_tunnels_by_device(ts, firc_fetch_via_iface(via)) != NULL) {
                 return fail(c, "use the tunnel id, not its device", "tunnels[%zu].sources[%zu].subscription.fetchVia", i,
                             k);
             }
-        } else if (find_id(ts, via) == NULL) {
+        } else if (firc_tunnels_by_id(ts, via) == NULL) {
             char why[160];
             snprintf(why, sizeof why, "subscription %s of tunnel %s fetches through tunnel %s", sub->name, t->id, via);
             return fail(c, why, "tunnels[%zu].sources[%zu].subscription.fetchVia", i, k);
@@ -995,7 +979,7 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
             if (strcmp(t->uplink_ref, t->id) == 0) {
                 return fail(c, "a tunnel cannot use itself as its uplink", "tunnels[%zu].uplink", i);
             }
-            const firc_tunnel_t *cur = find_id(ts, t->uplink_ref);
+            const firc_tunnel_t *cur = firc_tunnels_by_id(ts, t->uplink_ref);
             if (cur == NULL) {
                 return fail(c, "no tunnel with this id", "tunnels[%zu].uplink", i);
             }
@@ -1013,7 +997,7 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
                     }
                     break;
                 }
-                cur = find_id(ts, cur->uplink_ref);
+                cur = firc_tunnels_by_id(ts, cur->uplink_ref);
             }
         }
         if (t->active < 1 || t->active > FIRC_TUN_MAX_ACTIVE) {

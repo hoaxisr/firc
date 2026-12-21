@@ -91,7 +91,14 @@ TEST the_rules_go_in_a_chain_of_their_own(void) {
                   "-i br0 -m conntrack --ctstate NEW ! --ctorigdst 198.18.0.0/15 "
                   "-m mark ! --mark 0x40000000/0x40000000 "
                   "-m limit --limit 500/sec --limit-burst 500 "
-                  "-j NFLOG --nflog-group 12 --nflog-threshold 1",
+                  "-j NFLOG --nflog-group 12 --nflog-threshold 1\n"
+                  "-i br0 -p tcp -m conntrack ! --ctorigdst 198.18.0.0/15 "
+                  "-m mark ! --mark 0x40000000/0x40000000 "
+                  "-m tcp --dport 443 --tcp-flags SYN,ACK ACK "
+                  "-m length --length 100:65535 "
+                  "-m connbytes --connbytes 0:255 --connbytes-mode bytes --connbytes-dir reply "
+                  "-m limit --limit 500/sec --limit-burst 500 "
+                  "-j NFLOG --nflog-group 13 --nflog-threshold 1",
                   buf);
 
     ASSERT(joined(fake, "mangle", "FORWARD", buf, sizeof(buf)));
@@ -144,7 +151,7 @@ TEST a_chain_left_unstaged_goes_away(void) {
     PASS();
 }
 
-TEST each_family_and_interface_gets_its_seven(void) {
+TEST each_family_and_interface_gets_its_eight(void) {
     firc_fakeip_t *pool = make_pool();
     ASSERT(pool != NULL);
     firc_fake_ipt_t *fake = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
@@ -157,7 +164,7 @@ TEST each_family_and_interface_gets_its_seven(void) {
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0;
     ASSERT(firc_fake_ipt_get_rules(fake, "mangle", AL_CHAIN, &rules, &n));
-    ASSERT_EQ(14u, (unsigned)n);
+    ASSERT_EQ(16u, (unsigned)n);
     char buf[8192];
     ASSERT(joined(fake, "mangle", AL_CHAIN, buf, sizeof(buf)));
     ASSERTm("the v6 hello is searched for past the longer header", strstr(buf, "--from 60 --to 104") != NULL);
@@ -214,10 +221,10 @@ static bool build_br0(built_t *b) {
 TEST reset_rule_counts_only_before_server_data(void) {
     built_t b;
     ASSERT(build_br0(&b));
-    ASSERT_EQ(14u, (unsigned)b.n);
+    ASSERT_EQ(16u, (unsigned)b.n);
     ASSERT(strstr(b.line[1], "--tcp-flags RST RST") != NULL);
     ASSERT(strstr(b.line[1], "--connbytes 0:255 --connbytes-dir reply --connbytes-mode bytes") != NULL);
-    ASSERT(strstr(b.line[8], "--connbytes 0:255 --connbytes-dir reply --connbytes-mode bytes") != NULL);
+    ASSERT(strstr(b.line[9], "--connbytes 0:255 --connbytes-dir reply --connbytes-mode bytes") != NULL);
     PASS();
 }
 
@@ -239,7 +246,7 @@ TEST fin_rule_is_client_side(void) {
     ASSERT_STR_EQ("-i br0 -m conntrack ! --ctorigdst fd37::/48 -m mark ! --mark 0x40000000/0x40000000 "
                   "-p tcp --dport 443 --tcp-flags FIN FIN -m limit --limit 500/sec --limit-burst 500 "
                   "-j NFLOG --nflog-group 9 --nflog-threshold 1",
-                  b.line[10]);
+                  b.line[11]);
     PASS();
 }
 
@@ -253,7 +260,7 @@ TEST client_rst_rule_needs_ack(void) {
     ASSERT_STR_EQ("-i br0 -m conntrack ! --ctorigdst fd37::/48 -m mark ! --mark 0x40000000/0x40000000 "
                   "-p tcp --dport 443 --tcp-flags RST,ACK RST,ACK -m limit --limit 500/sec --limit-burst 500 "
                   "-j NFLOG --nflog-group 10 --nflog-threshold 1",
-                  b.line[11]);
+                  b.line[12]);
     PASS();
 }
 
@@ -269,7 +276,7 @@ TEST syn_rule_is_client_side_any_position(void) {
                   "-p tcp --dport 443 --tcp-flags SYN,ACK SYN "
                   "-m connbytes --connbytes 1: --connbytes-dir original --connbytes-mode packets "
                   "-m limit --limit 500/sec --limit-burst 500 -j NFLOG --nflog-group 11 --nflog-threshold 1",
-                  b.line[12]);
+                  b.line[13]);
     PASS();
 }
 
@@ -285,14 +292,27 @@ TEST the_chain_logs_every_new_flow_to_group_12(void) {
                   "-m mark ! --mark 0x40000000/0x40000000 "
                   "-m limit --limit 500/sec --limit-burst 500 "
                   "-j NFLOG --nflog-group 12 --nflog-threshold 1",
-                  b.line[13]);
+                  b.line[14]);
+    PASS();
+}
+
+TEST the_segment_rule_logs_client_data_before_server_data_to_group_13(void) {
+    built_t b;
+    ASSERT(build_br0(&b));
+    ASSERT_STR_EQ("-i br0 -m conntrack ! --ctorigdst 198.18.0.0/15 -m mark ! --mark 0x40000000/0x40000000 "
+                  "-p tcp --dport 443 --tcp-flags SYN,ACK ACK -m length --length 100: "
+                  "-m connbytes --connbytes 0:255 --connbytes-dir reply --connbytes-mode bytes "
+                  "-m limit --limit 500/sec --limit-burst 500 -j NFLOG --nflog-group 13 --nflog-threshold 1",
+                  b.line[7]);
+    ASSERT(strstr(b.line[15], "! --ctorigdst fd37::/48") != NULL);
+    ASSERT(strstr(b.line[15], "--nflog-group 13 ") != NULL);
     PASS();
 }
 
 TEST encoder_takes_every_autolist_rule(void) {
     built_t b;
     ASSERT(build_br0(&b));
-    ASSERT_EQ(14u, (unsigned)b.n);
+    ASSERT_EQ(16u, (unsigned)b.n);
     for (size_t i = 0; i < b.n; i++) {
         firc_ipt_proto_t fam = b.family[i] == FIRC_FAM_V6 ? FIRC_IPT_PROTO_IPV6 : FIRC_IPT_PROTO_IPV4;
         firc_ipt_rule_t *r = firc_test_rule(b.line[i]);
@@ -314,7 +334,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_rules_go_in_a_chain_of_their_own);
     RUN_TEST(the_preflight_leaves_nothing_behind);
     RUN_TEST(a_chain_left_unstaged_goes_away);
-    RUN_TEST(each_family_and_interface_gets_its_seven);
+    RUN_TEST(each_family_and_interface_gets_its_eight);
     RUN_TEST(a_bad_interface_registers_nothing);
     RUN_TEST(reset_rule_counts_only_before_server_data);
     RUN_TEST(answered_rule_is_early_band);
@@ -322,6 +342,7 @@ int main(int argc, char **argv) {
     RUN_TEST(client_rst_rule_needs_ack);
     RUN_TEST(syn_rule_is_client_side_any_position);
     RUN_TEST(the_chain_logs_every_new_flow_to_group_12);
+    RUN_TEST(the_segment_rule_logs_client_data_before_server_data_to_group_13);
     RUN_TEST(encoder_takes_every_autolist_rule);
     GREATEST_MAIN_END();
 }

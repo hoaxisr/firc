@@ -14,10 +14,13 @@ typedef struct {
     bool finned;
     bool syn;
     bool domain_named;
+    bool tail_seen;
     uint8_t sent;
+    uint8_t resent;
     uint32_t hash;
     uint32_t seq;
     uint32_t ack0;
+    uint32_t tail_last;
     int64_t seen;
     int64_t hello_at;
     int64_t syn_at;
@@ -932,6 +935,8 @@ static void flow_name(firc_autolist_t *a, flow_t *f, const char *sni, int64_t no
     f->host_serial = f->host >= 0 ? a->hosts[f->host].serial : 0;
 }
 
+static uint32_t resends(const flow_t *f) { return (uint32_t)f->sent - 1u + f->resent; }
+
 bool firc_autolist_hello(firc_autolist_t *a, const firc_autolist_flow_t *key, uint32_t seq, uint32_t ack,
                          const char *sni, int64_t now, firc_autolist_failure_t *out) {
     if (a == NULL || key == NULL) { return false; }
@@ -941,7 +946,7 @@ bool firc_autolist_hello(firc_autolist_t *a, const firc_autolist_flow_t *key, ui
         f->seen = now;
         if (f->judged) { return false; }
         if (f->sent < UINT8_MAX) { f->sent++; }
-        if ((uint32_t)f->sent - 1u < a->p.retrans_threshold) { return false; }
+        if (resends(f) < a->p.retrans_threshold) { return false; }
         return fail(a, f, FIRC_AUTOLIST_RETRANS, now, out);
     }
 
@@ -1012,6 +1017,28 @@ bool firc_autolist_reply(firc_autolist_t *a, const firc_autolist_flow_t *key, bo
     domain_t *d = h != NULL ? domain_find(a, h->name, false, now) : flow_named_domain(a, f, false, now);
     if (d != NULL) { d->fails.n = 0; }
     return false;
+}
+
+bool firc_autolist_segment(firc_autolist_t *a, const firc_autolist_flow_t *key, uint32_t seq, int64_t now,
+                          firc_autolist_failure_t *out) {
+    if (a == NULL || key == NULL) { return false; }
+    flow_t *f = flow_find(a, key, flow_hash(key), now);
+    if (f == NULL || f->syn || f->judged || seq == f->seq || seq - f->seq >= FIRC_AUTOLIST_HELLO_SPAN) { return false; }
+    f->seen = now;
+    if (f->tail_seen && (int32_t)(seq - f->tail_last) <= 0) { f->resent++; }
+    f->tail_seen = true;
+    f->tail_last = seq;
+    if (resends(f) < a->p.retrans_threshold) { return false; }
+    return fail(a, f, FIRC_AUTOLIST_RETRANS, now, out);
+}
+
+bool firc_autolist_unanswered_close(firc_autolist_t *a, const firc_autolist_flow_t *key, uint32_t ack, int64_t now,
+                                    firc_autolist_failure_t *out) {
+    if (a == NULL || key == NULL) { return false; }
+    flow_t *f = flow_find(a, key, flow_hash(key), now);
+    if (f == NULL || f->syn || f->judged || ack != f->ack0) { return false; }
+    if (now - f->hello_at < FIRC_AUTOLIST_SILENT_SECS) { return false; }
+    return fail(a, f, FIRC_AUTOLIST_RETRANS, now, out);
 }
 
 bool firc_autolist_fin(firc_autolist_t *a, const firc_autolist_flow_t *key, uint32_t ack, int64_t now,

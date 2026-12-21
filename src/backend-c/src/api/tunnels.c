@@ -8,12 +8,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "firc/fetchvia.h"
 #include "firc/inbound_check.h"
 #include "firc/json.h"
 #include "firc/log.h"
 #include "firc/paths.h"
 #include "firc/ruleset.h"
 #include "firc/settings.h"
+#include "firc/utf8.h"
 #include "groups_internal.h"
 
 #define PROBE_TIMEOUT_S 3
@@ -737,6 +739,36 @@ static void prune_held(firc_tunnels_ctx_t *ctx, firc_tunnels_t *set)
     }
 }
 
+static const char *list_route_refusal(firc_tunnels_ctx_t *ctx, const firc_tunnels_t *set, char *buf, size_t len)
+{
+    const firc_tunnels_t *cur = firc_tunrun_config(ctx->run);
+    size_t n = firc_app_user_group_count(ctx->app);
+    for (size_t i = 0; i < n; i++) {
+        const firc_group_t *g = firc_ruleset_group(firc_app_user_group_at(ctx->app, i));
+        for (size_t k = 0; g != NULL && k < g->n_lists; k++) {
+            const char *via = g->lists[k]->fetch_via;
+            const char *gname = g->name != NULL ? g->name : "";
+            int gn = firc_utf8_clamp(gname, 60);
+            firc_via_kind_t kind;
+            if (!firc_fetch_via_parse(via, &kind)) {
+                continue;
+            }
+            if (kind == FIRC_VIA_TUNNEL && firc_tunnels_by_id(cur, via) != NULL && firc_tunnels_by_id(set, via) == NULL) {
+                snprintf(buf, len, "group %.*s fetches a list through tunnel %s", gn, gname, via);
+                return buf;
+            }
+            const char *dev = firc_fetch_via_iface(via);
+            const firc_tunnel_t *taker = dev != NULL ? firc_tunnels_by_device(set, dev) : NULL;
+            if (taker != NULL && firc_tunnels_by_device(cur, dev) == NULL) {
+                snprintf(buf, len, "group %.*s fetches a list through interface %s, which becomes tunnel %s's device: use the tunnel id",
+                         gn, gname, dev, taker->id);
+                return buf;
+            }
+        }
+    }
+    return NULL;
+}
+
 static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -766,6 +798,13 @@ static void handle_put(firc_http_req_t *req, firc_http_res_t *res, void *ud)
             firc_tunnels_free(&set);
         }
         write_load_error(res, err, &le);
+        return;
+    }
+    char why[256];
+    const char *dropped = ctx->app != NULL ? list_route_refusal(ctx, &set, why, sizeof why) : NULL;
+    if (dropped != NULL) {
+        firc_tunnels_free(&set);
+        write_tun_error(res, 400, dropped, "tunnels", NULL);
         return;
     }
     prune_held(ctx, &set);

@@ -57,6 +57,7 @@
 /* Folds a reconnect's burst into one pass; short enough that a gateway change lands before a held answer expires. */
 #define FIRC_IFACE_REFRESH_DELAY_MS 200
 #include "firc/paths.h"
+#include "firc/disabled_flag.h"
 #include "firc/port_remap.h"
 #include "firc/rtnl.h"
 #include "firc/rulesnap.h"
@@ -110,6 +111,7 @@ struct daemon {
     firc_fakeip_t *pool;
     firc_nl_watcher_t *watcher;
     firc_ct_t *ct;
+    firc_ct_t *via_ct;
     firc_setnl_t *sets;
     firc_stable_fields_t fields;
     /* Debounced interface refresh; more than 8 distinct names falls back to refreshing every group. */
@@ -218,6 +220,74 @@ static void ktcp_tunnels(const uint16_t ports[FIRC_KTCP_DEVICES],
 static void fetch_routes(bool present, void *ud)
 {
     firc_app_set_local_wanted(ud, present);
+}
+
+static void via_routes(void *ud, const firc_tun_route_t *v, size_t n)
+{
+    firc_app_set_tun_routes(ud, v, n);
+}
+
+static bool via_busy(void *ud, uint32_t mark)
+{
+    const struct daemon *d = ud;
+    return firc_app_via_busy(d->app, mark) || firc_groups_preview_holds(d->groups_ctx, mark);
+}
+
+static void via_idle(void *ud)
+{
+    firc_tunrun_via_idle(ud);
+}
+
+static bool via_resolve(void *ud, const char *target, uint32_t mark, firc_cancel_t *cancel, const char *host,
+                        char *addrs, size_t cap)
+{
+    return firc_app_resolve_via_route(ud, target, mark, cancel, host, addrs, cap);
+}
+
+static void via_forgot(void *ud)
+{
+    firc_tunrun_forgot(ud);
+}
+
+static void via_forget(void *ud, uint32_t mark, firc_tunrun_forgot_t *done)
+{
+    struct daemon *d = ud;
+    firc_doh_forget_mark_then(d->doh, mark | FIRC_MARK_HANDLED, via_forgot, done);
+}
+
+static bool via_flows(void *ud, firc_tunrun_flows_t *out)
+{
+    struct daemon *d = ud;
+    firc_ct_fields_t n;
+    firc_app_local_saved(d->app, &out->saved4, &out->saved6);
+    if (firc_ct_count_handled_fields(d->via_ct, &n) != FIRC_OK) {
+        return false;
+    }
+    _Static_assert(sizeof(out->n) == sizeof(n.n), "one count per mark field");
+    memcpy(out->n, n.n, sizeof(out->n));
+    return true;
+}
+
+static void via_local(void *ud, bool *v4, bool *v6)
+{
+    firc_app_local_saved(ud, v4, v6);
+}
+
+static void via_forget_all(void *ud, const uint32_t *marks, size_t n)
+{
+    struct daemon *d = ud;
+    uint32_t *marked = calloc(n, sizeof *marked);
+    if (marked == NULL) {
+        FIRC_WARN("tunnels: out of memory, the fetch routes go before their DoH connections close");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        marked[i] = marks[i] | FIRC_MARK_HANDLED;
+    }
+    if (!firc_doh_forget_marks_wait(d->doh, marked, n, 2000)) {
+        FIRC_WARN("tunnels: the DoH connections of the fetch routes did not close in time");
+    }
+    free(marked);
 }
 
 static const firc_ktcp_image_t *ktcp_image(void *ud)
@@ -362,10 +432,21 @@ static void daemon_teardown(struct daemon *d)
     d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
+    firc_app_cut_target_fetches(d->app);
+    firc_groups_cut_target_previews(d->groups_ctx);
+    if (d->groups_ctx != NULL) { d->groups_ctx->via_idle = NULL; }
+    firc_app_set_via_idle_listener(d->app, NULL, NULL);
+    firc_app_set_list_targets_listener(d->app, NULL, NULL);
     if (d->tunrun != NULL) {
+        firc_tunrun_set_via_busy(d->tunrun, NULL, NULL);
+        firc_tunrun_set_list_again(d->tunrun, NULL, NULL);
         firc_tunrun_set_ktcp(d->tunrun, NULL);
         firc_tunrun_set_fetch_routes(d->tunrun, NULL, NULL);
+        firc_tunrun_set_via_listener(d->tunrun, NULL, NULL);
+        firc_tunrun_set_local_saved(d->tunrun, NULL, NULL);
     }
+    if (d->tunsubs != NULL) { firc_tunsubs_set_resolver(d->tunsubs, NULL, NULL); }
+    firc_app_set_via_routes(d->app, NULL, 0);
     firc_app_set_ifaces(d->app, NULL);
     firc_ifcheck_free(d->ifcheck);
     d->ifcheck = NULL;
@@ -389,6 +470,8 @@ static void daemon_teardown(struct daemon *d)
     firc_tunrun_stop(d->tunrun, 5000);
     firc_tunrun_free(d->tunrun);
     d->tunrun = NULL;
+    firc_ct_close(d->via_ct);
+    d->via_ct = NULL;
     if (d->cf_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->cf_timer);
         d->cf_timer = 0;
@@ -397,12 +480,10 @@ static void daemon_teardown(struct daemon *d)
         (void)firc_loop_del_timer(d->loop, d->dns_retry_timer);
         d->dns_retry_timer = 0;
     }
-    /* Ordering only: delete before anything its callback reads is freed. */
     if (d->refresh_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->refresh_timer);
         d->refresh_timer = 0;
     }
-    /* Committer first: it drives the iptables engines from its own thread; stopping it aborts a write in flight. */
     firc_app_stop_netfilter_committer(d->app);
     if (d->update_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->update_timer);
@@ -411,10 +492,8 @@ static void daemon_teardown(struct daemon *d)
     firc_update_api_close(d->update_ctx);
     firc_update_free(d->update);
     d->update = NULL;
-    /* List worker next: it posts results onto a loop that is about to go. */
     firc_app_stop_list_worker(d->app);
 
-    /* After the worker has joined, before the servers go (httpd_destroy would drop the streams silently). */
     firc_groups_api_close_streams(d->groups_ctx);
     if (d->system_ctx != NULL) { firc_system_close(d->system_ctx); }
 
@@ -428,8 +507,6 @@ static void daemon_teardown(struct daemon *d)
     firc_setnl_free(d->sets);
     d->sets = NULL;
 
-    /* Pool-reject routes stay on a clean stop: clients keep fake answers up to the TTL clamp; a restart adopts them. */
-    /* Saved as exact only if the loop ran: a failed startup has nothing truer than the file. */
     if (d->started) { save_pool(d, true); }
     firc_fakeip_free(d->pool);
     d->pool = NULL;
@@ -467,7 +544,6 @@ static void daemon_teardown(struct daemon *d)
     d->rtnl = NULL;
     firc_loop_destroy(d->loop);
     d->loop = NULL;
-    /* last: the pool file is written and the chains are gone */
     firc_instance_unlock(d->lock_fd);
     d->lock_fd = -1;
 }
@@ -1229,10 +1305,15 @@ int main(int argc, char **argv)
         }
     }
 
+    const bool disabled_at_start = firc_disabled_flag_present();
     if (purge) {
         FIRC_INFO("purging firc's state, version=%s", FIRC_VERSION);
     } else {
         FIRC_INFO("starting firc daemon (C) version=%s", FIRC_VERSION);
+        if (disabled_at_start) {
+            FIRC_INFO("disabled flag %s is present: self-update and self-restart are disabled for this run",
+                      firc_disabled_path());
+        }
     }
 
     /* libcurl: call once, before any thread performs a transfer. */
@@ -1812,6 +1893,20 @@ int main(int argc, char **argv)
         const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready};
         firc_tunrun_set_ktcp(d.tunrun, &hooks);
         firc_tunrun_set_fetch_routes(d.tunrun, fetch_routes, d.app);
+        const firc_tunrun_via_forget_t forget = {via_forget, via_forget_all, &d};
+        firc_tunrun_set_via_forget(d.tunrun, &forget);
+        firc_tunrun_set_local_saved(d.tunrun, via_local, d.app);
+        firc_tunrun_set_via_listener(d.tunrun, via_routes, d.app);
+        firc_tunrun_set_via_busy(d.tunrun, via_busy, &d);
+        firc_app_set_via_idle_listener(d.app, via_idle, d.tunrun);
+        firc_app_follow_tunrun(d.app, d.tunrun);
+        d.via_ct = firc_ct_open();
+        if (d.via_ct != NULL) {
+            firc_tunrun_set_via_flows(d.tunrun, via_flows, &d);
+        } else {
+            FIRC_WARN("tunnels: conntrack is not available, a retired fetch route is held 10 minutes");
+        }
+        if (d.tunsubs != NULL) { firc_tunsubs_set_resolver(d.tunsubs, via_resolve, d.app); }
         firc_tunrun_set_ktcp_usable(d.tunrun, d.ipt4 != NULL && firc_ipt_has(d.ipt4, "REDIRECT") &&
                                                       firc_ipt_has(d.ipt4, "addrtype"));
         const firc_app_ktcp_sink_t sink = {ktcp_pushed, ktcp_close, d.tunrun};
@@ -1878,13 +1973,17 @@ int main(int argc, char **argv)
 
     firc_groups_ctx_t groups_ctx = {
         .app = d.app,
+        .run = d.tunrun,
         .config_path = config_path,
         .config_version = FIRC_VERSION,
+        .via_idle = d.tunrun != NULL ? via_idle : NULL,
+        .via_idle_ud = d.tunrun,
     };
     firc_system_ctx_t system_ctx = {
         .app = d.app,
         .config_path = config_path,
         .config_version = FIRC_VERSION,
+        .self_restart_disabled = disabled_at_start,
         .tunnels = firc_tunrun_config(d.tunrun),
         .dnsproxy = d.proxy,
         .iface_event = on_iface_event,
@@ -1917,30 +2016,32 @@ int main(int argc, char **argv)
     firc_update_api_ctx_t update_ctx = {
         .sys = &system_ctx,
     };
-    const char *update_dir = getenv("FIRC_UPDATE_DIR");
-    firc_update_deps_t update_deps = {
-        .loop = d.loop,
-        .dir = update_dir != NULL && update_dir[0] != 0 ? update_dir : FIRC_UPDATE_DIR,
-        .api_url = FIRC_UPDATE_API_URL,
-        .download_prefix = FIRC_UPDATE_DOWNLOAD_PREFIX,
-        .version = FIRC_VERSION,
-        .revision = FIRC_REVISION,
-        .target = FIRC_TARGET,
-        .sh = FIRC_SH_BIN,
-        .opkg = FIRC_OPKG_BIN,
-        .init = FIRC_INIT_SCRIPT,
-        .checked = firc_update_api_checked,
-        .ud = &update_ctx,
-    };
-    d.update = firc_update_new(&update_deps);
-    if (d.update == NULL) { FIRC_WARN("update: the checker could not be created; running without it"); }
-    update_ctx.update = d.update;
-    system_ctx.update = d.update;
     d.update_ctx = &update_ctx;
-    if (d.update != NULL && firc_loop_add_timer(d.loop, FIRC_UPDATE_FIRST_CHECK_MS, FIRC_UPDATE_CHECK_INTERVAL_MS,
-                                                on_update_timer, &d, &d.update_timer) != FIRC_OK) {
-        FIRC_WARN("update: the daily check could not be scheduled; checks run only on request");
-        d.update_timer = 0;
+    if (!disabled_at_start) {
+        const char *update_dir = getenv("FIRC_UPDATE_DIR");
+        firc_update_deps_t update_deps = {
+            .loop = d.loop,
+            .dir = update_dir != NULL && update_dir[0] != 0 ? update_dir : FIRC_UPDATE_DIR,
+            .api_url = FIRC_UPDATE_API_URL,
+            .download_prefix = FIRC_UPDATE_DOWNLOAD_PREFIX,
+            .version = FIRC_VERSION,
+            .revision = FIRC_REVISION,
+            .target = FIRC_TARGET,
+            .sh = FIRC_SH_BIN,
+            .opkg = FIRC_OPKG_BIN,
+            .init = FIRC_INIT_SCRIPT,
+            .checked = firc_update_api_checked,
+            .ud = &update_ctx,
+        };
+        d.update = firc_update_new(&update_deps);
+        if (d.update == NULL) { FIRC_WARN("update: the checker could not be created; running without it"); }
+        update_ctx.update = d.update;
+        system_ctx.update = d.update;
+        if (d.update != NULL && firc_loop_add_timer(d.loop, FIRC_UPDATE_FIRST_CHECK_MS, FIRC_UPDATE_CHECK_INTERVAL_MS,
+                                                    on_update_timer, &d, &d.update_timer) != FIRC_OK) {
+            FIRC_WARN("update: the daily check could not be scheduled; checks run only on request");
+            d.update_timer = 0;
+        }
     }
 
     if (firc_httpd_create(d.loop, &d.http_unix) != FIRC_OK) {

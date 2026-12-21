@@ -99,5 +99,6 @@ groups:
   lists:
   - id: 7a7a7a01
     url: https://example.com/list.txt
+    fetchVia: wan
     interval: 86400
     overrides: []

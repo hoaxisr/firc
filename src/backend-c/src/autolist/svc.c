@@ -12,7 +12,7 @@
 #include "firc/log.h"
 #include "firc/tappacket.h"
 
-#define READERS 7
+#define READERS 8
 
 struct firc_autolist_svc;
 
@@ -92,6 +92,14 @@ static void on_reply(firc_autolist_svc_t *s, bool rst, const uint8_t *pkt, size_
     if (firc_autolist_reply(s->judge, &key, rst, now, &f)) { failed(s, &f); }
 }
 
+static void on_segment(firc_autolist_svc_t *s, const uint8_t *pkt, size_t len, int64_t now) {
+    firc_tap_packet_t p;
+    if (!firc_tap_packet_parse(pkt, len, &p)) { return; }
+    firc_autolist_flow_t key = {p.src, p.dst, p.src_port, p.dst_port};
+    firc_autolist_failure_t f;
+    if (firc_autolist_segment(s->judge, &key, p.seq, now, &f)) { failed(s, &f); }
+}
+
 static void nominated(firc_autolist_svc_t *s, const firc_autolist_nomination_t *n) {
     char client[INET6_ADDRSTRLEN];
     addr_text(&n->client, client, sizeof(client));
@@ -110,6 +118,11 @@ static void on_close(firc_autolist_svc_t *s, uint8_t flags, const uint8_t *pkt, 
     if (!firc_tap_packet_parse(pkt, len, &p)) { return; }
     if ((p.flags & flags) != flags) { return; }
     firc_autolist_flow_t key = {p.src, p.dst, p.src_port, p.dst_port};
+    firc_autolist_failure_t f;
+    if (firc_autolist_unanswered_close(s->judge, &key, p.ack, now, &f)) {
+        failed(s, &f);
+        return;
+    }
     firc_autolist_nomination_t n;
     if (firc_autolist_fin(s->judge, &key, p.ack, now, &n)) { nominated(s, &n); }
 }
@@ -161,6 +174,8 @@ void firc_autolist_svc_packet(firc_autolist_svc_t *s, int which, const uint8_t *
         on_syn(s, pkt, len, now);
     } else if (which == 6) {
         on_new(s, pkt, len, now);
+    } else if (which == 7) {
+        on_segment(s, pkt, len, now);
     }
 }
 
@@ -226,10 +241,10 @@ firc_autolist_svc_t *firc_autolist_svc_start(const firc_autolist_deps_t *deps, f
     static const uint16_t groups[READERS] = {FIRC_AUTOLIST_GROUP_HELLO,     FIRC_AUTOLIST_GROUP_RESET,
                                              FIRC_AUTOLIST_GROUP_ANSWERED,  FIRC_AUTOLIST_GROUP_FIN,
                                              FIRC_AUTOLIST_GROUP_CLOSE_RST, FIRC_AUTOLIST_GROUP_SYN,
-                                             FIRC_AUTOLIST_GROUP_NEW};
+                                             FIRC_AUTOLIST_GROUP_NEW,       FIRC_AUTOLIST_GROUP_SEGMENT};
     static const uint16_t ranges[READERS] = {FIRC_TAP_COPY_RANGE, FIRC_TAP_HEAD_RANGE, FIRC_TAP_HEAD_RANGE,
                                              FIRC_TAP_HEAD_RANGE, FIRC_TAP_HEAD_RANGE, FIRC_TAP_HEAD_RANGE,
-                                             FIRC_TAP_HEAD_RANGE};
+                                             FIRC_TAP_HEAD_RANGE, FIRC_TAP_HEAD_RANGE};
     for (int w = 0; w < READERS; w++) {
         reader_t *r = &s->readers[w];
         r->svc = s;

@@ -9,6 +9,7 @@
 #include "firc/loop.h"
 #include "firc/subhdr.h"
 #include "firc/subinfo.h"
+#include "firc/cancel.h"
 #include "firc/tunnels.h"
 #include "firc/tunnodes.h"
 
@@ -27,6 +28,7 @@ typedef struct {
     char target[22];
     uint32_t mark;
     bool up;
+    bool v6;
     char why[96];
 } firc_tun_route_t;
 
@@ -63,6 +65,10 @@ void firc_tunsubs_set_defaults(firc_tunsubs_t *s, const firc_subhdr_set_t *defau
 const firc_subhdr_set_t *firc_tunsubs_defaults(const firc_tunsubs_t *s);
 
 void firc_tunsubs_set_routes(firc_tunsubs_t *s, const firc_tun_route_t *v, size_t n);
+
+typedef bool (*firc_tunsubs_resolve_fn)(void *ud, const char *target, uint32_t mark, firc_cancel_t *cancel,
+                                        const char *host, char *addrs, size_t cap);
+void firc_tunsubs_set_resolver(firc_tunsubs_t *s, firc_tunsubs_resolve_fn fn, void *ud);
 
 bool firc_tunsubs_route_busy(firc_tunsubs_t *s, uint32_t mark);
 

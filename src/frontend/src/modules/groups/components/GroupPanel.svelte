@@ -607,7 +607,7 @@
   {#snippet ifaceStack()}
     <div class="iface-stack" class:block={isBlock}>
       <IfacePicker
-        bind:value={group.interface}
+        bind:value={() => group.interface, (v) => store.setInterface(group, v)}
         live={store.liveOf(group.id)}
         unsaved={ifaceUnsaved}
         closed="active"

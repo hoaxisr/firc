@@ -45,6 +45,9 @@ firc_err_t firc_doh_query(firc_doh_t *d, uint16_t url_id, uint32_t mark, const u
                           uint32_t timeout_ms, firc_doh_done_fn fn, void *ud, uint64_t *ticket);
 void firc_doh_cancel(firc_doh_t *d, uint64_t ticket);
 void firc_doh_forget_mark(firc_doh_t *d, uint32_t mark);
+typedef void (*firc_doh_forgot_fn)(void *ud);
+void firc_doh_forget_mark_then(firc_doh_t *d, uint32_t mark, firc_doh_forgot_fn fn, void *ud);
+bool firc_doh_forget_marks_wait(firc_doh_t *d, const uint32_t *marks, size_t n, int timeout_ms);
 
 firc_doh_ops_t firc_doh_ops(firc_doh_t *d);
 

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "firc/err.h"
+#include "firc/fetchvia.h"
 #include "firc/ktcp.h"
 #include "firc/subhdr.h"
 
@@ -49,7 +50,7 @@ typedef struct {
 } firc_tun_inbound_t;
 
 typedef struct {
-    char id[16];
+    char id[FIRC_TUNNEL_ID_CAP];
     char device[16];
     char description[FIRC_TUN_DESCRIPTION_MAX + 1];
     bool enable;
@@ -114,8 +115,8 @@ int firc_tunnel_index(const firc_tunnel_t *t);
 /* Fills names[N] with the device of ts's tunnel N and "" for every N no tunnel has; NULL ts names none. */
 void firc_tunnels_names(const firc_tunnels_t *ts, char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP]);
 
-/* The tunnel of ts whose device is exactly dev; NULL when none is, or ts or dev is NULL. */
 const firc_tunnel_t *firc_tunnels_by_device(const firc_tunnels_t *ts, const char *dev);
+const firc_tunnel_t *firc_tunnels_by_id(const firc_tunnels_t *ts, const char *id);
 
 /* FIRC_TUNNEL_TCP_PORT_BASE plus the device number of t when t is enabled, with kernelTcp or desync, else 0. */
 uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t);

@@ -51,6 +51,7 @@ XTABLES_SRCS := \
 # No external library dependencies.
 CORE_SRCS := \
     src/util/err.c \
+    src/util/disabled_flag.c \
     src/util/atomic_write.c \
     src/util/queue.c \
     src/util/bytebuf.c \
@@ -98,6 +99,7 @@ CONFIG_SRCS := \
     src/config/duration.c \
     src/config/id.c \
     src/config/models.c \
+    src/config/fetchvia.c \
     src/config/settings.c \
     src/config/resolve_check.c \
     src/config/yaml_scalar.c \
@@ -332,7 +334,7 @@ $(BUILDDIR)/tests/support/%.o: tests/unit/%.c
 	$(CC) $(CFLAGS) -Itests/unit -c -o $@ $<
 
 # Its own rule: sanitize passes LDFLAGS on the command line, which overrides a target-specific LDFLAGS.
-OOM_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=if_nametoindex
+OOM_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=if_nametoindex,--wrap=firc_doh_forget_mark,--wrap=firc_dot_forget_mark
 
 $(BUILDDIR)/tests/test_oom: tests/unit/test_oom.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)

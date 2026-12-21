@@ -674,8 +674,22 @@ void firc_dnsproxy_close_group_pools(firc_dnsproxy_t *p, firc_id_t group_id)
     firc_anscache_drop_group(p->cache, group_id);
 }
 
+static void exchange_finish(exchange_t *ex, bool pool_upstream);
+
+static exchange_t *own_exchange(exchange_t *head, bool lookups, firc_id_t group_id)
+{
+    for (exchange_t *ex = head; ex != NULL; ex = lookups ? ex->lookup_next : ex->prefetch_next) {
+        if (id_same(ex->route.group_id, group_id)) { return ex; }
+    }
+    return NULL;
+}
+
 void firc_dnsproxy_forget_group(firc_dnsproxy_t *p, firc_id_t group_id)
 {
+    for (exchange_t *ex; (ex = own_exchange(p->lookup_head, true, group_id)) != NULL;) { exchange_finish(ex, false); }
+    for (exchange_t *ex; (ex = own_exchange(p->prefetch_head, false, group_id)) != NULL;) {
+        exchange_finish(ex, false);
+    }
     for (size_t i = 0; i < p->n_tpools;) {
         if (id_same(p->tpools[i].id, group_id)) {
             pool_clear(&p->tpools[i].pool);

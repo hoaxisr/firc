@@ -2268,6 +2268,234 @@ TEST a_group_whose_doh_servers_found_no_room_says_so(void)
     PASS();
 }
 
+static firc_id_t fetch_id(void)
+{
+    firc_id_t id;
+    memset(&id, 0xff, sizeof(id));
+    return id;
+}
+
+static char kept_urls[8][FIRC_RESOLVER_URL_MAX + 1];
+static size_t n_kept;
+static size_t n_interned;
+
+static void fake_keep(void *ud, const char *url)
+{
+    (void)ud;
+    if (n_kept < 8) { snprintf(kept_urls[n_kept], sizeof(kept_urls[n_kept]), "%s", url); }
+    n_kept++;
+}
+
+static uint16_t counting_intern(void *ud, const char *url)
+{
+    n_interned++;
+    return fake_intern(ud, url);
+}
+
+static firc_resolve_input_t fetch_input(const firc_resolver_addr_t *fw, size_t n_fw)
+{
+    n_kept = 0;
+    n_interned = 0;
+    memset(kept_urls, 0, sizeof(kept_urls));
+    intern_reset(DESYNC_DOH1, DESYNC_DOH2);
+    return (firc_resolve_input_t){.fetch_id = fetch_id(), .fetch_target = "tun1", .iface = "tun1", .mark = MARK1,
+                                  .firmware = fw, .n_firmware = n_fw, .intern = counting_intern, .keep = fake_keep};
+}
+
+static size_t build_logged(const firc_resolve_input_t *in, size_t n, firc_resolve_table_t *t, char *out, size_t cap)
+{
+    int fds[2];
+    if (pipe(fds) != 0) { return 0; }
+    firc_log_set_output_floor(FIRC_LOG_INFO);
+    firc_log_set_fd(fds[1]);
+    firc_err_t err = firc_resolve_table_build(in, n, NULL, t);
+    firc_log_set_fd(STDOUT_FILENO);
+    close(fds[1]);
+    ssize_t got = read(fds[0], out, cap - 1);
+    close(fds[0]);
+    if (got < 0) { got = 0; }
+    out[got] = '\0';
+    return err == FIRC_OK ? (size_t)got : 0;
+}
+
+TEST a_fetch_route_without_firmware_resolvers_asks_the_doh_default_on_its_mark(void)
+{
+    firc_resolve_input_t in = fetch_input(NULL, 0);
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)1, t.n);
+    const firc_resolve_route_t *r = &t.items[0];
+    ASSERT(r->fetch);
+    ASSERT(firc_id_equal(fetch_id(), r->group_id));
+    ASSERT_EQ(MARK1, r->mark);
+    ASSERT(r->no_fallback);
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, r->source);
+    ASSERT_EQ((size_t)2, r->n_servers);
+    ASSERT(r->servers[0].doh);
+    ASSERT_STR_EQ(DESYNC_DOH1, r->urls[0]);
+    ASSERT_STR_EQ(DESYNC_DOH2, r->urls[1]);
+    ASSERT_EQ((uint16_t)1, r->url_ids[0]);
+    ASSERT_EQ((uint16_t)2, r->url_ids[1]);
+    ASSERT(firc_resolve_route_usable(r));
+    firc_resolve_table_free(&t);
+    PASS();
+}
+
+TEST a_fetch_route_of_an_interface_asks_its_firmware_resolvers_and_no_doh(void)
+{
+    firc_resolver_addr_t fw[1] = {addr("9.9.9.9")};
+    firc_resolve_input_t in = fetch_input(fw, 1);
+    in.fetch_target = "iface:wg0";
+    in.iface = "wg0";
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    const firc_resolve_route_t *r = &t.items[0];
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_FIRMWARE, r->source);
+    ASSERT_EQ((size_t)1, r->n_servers);
+    ASSERT_FALSE(r->servers[0].doh);
+    ASSERT_EQ(9, r->servers[0].ip.b[0]);
+    ASSERT_EQ((uint16_t)0, r->url_ids[0]);
+    ASSERT_EQ((size_t)0, n_interned);
+    ASSERT_EQ((size_t)0, n_kept);
+    ASSERT_STR_EQ("wg0", r->iface);
+    ASSERT(r->no_fallback);
+    firc_resolve_table_free(&t);
+    PASS();
+}
+
+TEST a_fetch_routes_v6_firmware_resolver_needs_a_v6_route(void)
+{
+    firc_resolver_addr_t fw[2] = {addr("2001:db8::53"), addr("9.9.9.9")};
+    firc_resolve_input_t in = fetch_input(fw, 2);
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)1, t.items[0].n_servers);
+    ASSERT_EQ((uint8_t)4, t.items[0].servers[0].ip.len);
+    ASSERT_FALSE(t.items[0].v6);
+    firc_resolve_table_free(&t);
+    in.v6_route = true;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)2, t.items[0].n_servers);
+    ASSERT_EQ((uint8_t)4, t.items[0].servers[0].ip.len);
+    ASSERT_EQ((uint8_t)16, t.items[0].servers[1].ip.len);
+    ASSERT(t.items[0].v6);
+    firc_resolve_table_free(&t);
+    PASS();
+}
+
+TEST a_fetch_route_whose_firmware_leaves_no_server_takes_the_doh_default(void)
+{
+    firc_resolver_addr_t fw[1] = {addr("2001:db8::53")};
+    firc_resolve_input_t in = fetch_input(fw, 1);
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ(FIRC_RESOLVE_SOURCE_DESYNC_DEFAULT, t.items[0].source);
+    ASSERT_EQ((size_t)2, t.items[0].n_servers);
+    ASSERT_STR_EQ(DESYNC_DOH1, t.items[0].urls[0]);
+    firc_resolve_table_free(&t);
+    PASS();
+}
+
+TEST a_fetch_routes_doh_urls_are_kept_in_the_keep_pass(void)
+{
+    firc_resolve_input_t in = fetch_input(NULL, 0);
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    ASSERT_EQ((size_t)2, n_kept);
+    ASSERT_STR_EQ(DESYNC_DOH1, kept_urls[0]);
+    ASSERT_STR_EQ(DESYNC_DOH2, kept_urls[1]);
+    ASSERT_EQ((size_t)2, n_interned);
+    firc_resolve_table_free(&t);
+    PASS();
+}
+
+TEST a_fetch_route_is_handed_out_by_its_id_without_fallback(void)
+{
+    firc_resolve_router_t *router = firc_resolve_router_new(NULL);
+    ASSERT(router != NULL);
+    firc_resolve_input_t in = fetch_input(NULL, 0);
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &t));
+    uint64_t gen = t.items[0].gen;
+    firc_resolve_router_publish(router, &t);
+    firc_dnsproxy_route_t out;
+    ASSERT(firc_resolve_router_group_route(router, fetch_id(), &out));
+    ASSERT_FALSE(out.servfail);
+    ASSERT(out.no_fallback);
+    ASSERT_EQ(MARK1, out.mark);
+    ASSERT_EQ(gen, out.gen);
+    ASSERT_EQ((size_t)2, out.n_servers);
+    ASSERT_EQ((uint16_t)1, out.url_ids[0]);
+    ASSERT_EQ((uint16_t)2, out.url_ids[1]);
+    ASSERT(firc_id_equal(fetch_id(), out.group_id));
+    uint32_t mark = 0;
+    ASSERT(firc_resolve_router_mark(router, fetch_id(), &mark));
+    ASSERT_EQ(MARK1, mark);
+    firc_resolve_router_free(router);
+    PASS();
+}
+
+TEST a_fetch_route_without_a_doh_client_is_servfail(void)
+{
+    firc_resolve_router_t *router = firc_resolve_router_new(NULL);
+    ASSERT(router != NULL);
+    firc_resolve_input_t in = fetch_input(NULL, 0);
+    in.intern = NULL;
+    in.keep = NULL;
+    firc_resolve_table_t t = {0};
+    char log[1024];
+    build_logged(&in, 1, &t, log, sizeof(log));
+    ASSERT_EQ((size_t)1, t.n);
+    ASSERT_EQ((size_t)0, t.items[0].n_servers);
+    ASSERTm(log, strstr(log, "tunnels: fetch route through tun1: DoH server " DESYNC_DOH1
+                             " dropped, no room or no DoH client") != NULL);
+    ASSERTm(log, strstr(log, "group \"") == NULL);
+    firc_resolve_router_publish(router, &t);
+    firc_dnsproxy_route_t out;
+    ASSERT(firc_resolve_router_group_route(router, fetch_id(), &out));
+    ASSERT(out.servfail);
+    ASSERT_EQ((size_t)0, out.n_servers);
+    firc_resolve_router_free(router);
+    PASS();
+}
+
+TEST a_fetch_route_keeps_its_gen_until_its_mark_changes(void)
+{
+    firc_resolve_input_t in = fetch_input(NULL, 0);
+    firc_resolve_table_t a = {0}, b = {0}, c = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, NULL, &a));
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &a, &b));
+    ASSERT_EQ(a.items[0].gen, b.items[0].gen);
+    in.mark = 0x40020000u;
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(&in, 1, &b, &c));
+    ASSERT(c.items[0].gen > b.items[0].gen);
+    ASSERT_EQ(0x40020000u, c.items[0].mark);
+    firc_resolve_table_free(&a);
+    firc_resolve_table_free(&b);
+    firc_resolve_table_free(&c);
+    PASS();
+}
+
+TEST a_published_fetch_route_logs_no_group_line(void)
+{
+    firc_resolve_router_t *router = firc_resolve_router_new(NULL);
+    ASSERT(router != NULL);
+    firc_group_t *g = group("nl", "nwg0", 1);
+    firc_resolver_addr_t fw[1] = {addr("9.9.9.9")};
+    firc_resolve_input_t in[2] = {{.group = g, .mark = MARK1, .firmware = fw, .n_firmware = 1},
+                                  fetch_input(NULL, 0)};
+    firc_resolve_table_t t = {0};
+    ASSERT_EQ(FIRC_OK, firc_resolve_table_build(in, 2, NULL, &t));
+    char log[2048];
+    publish_logged(router, &t, log, sizeof(log));
+    ASSERTm(log, strstr(log, "group \"nl\" resolves through nwg0: 9.9.9.9") != NULL);
+    ASSERTm(log, strstr(log, "group \"\"") == NULL);
+    ASSERTm(log, strstr(log, "tun1") == NULL);
+    firc_resolve_router_free(router);
+    firc_group_free(g);
+    PASS();
+}
+
 typedef struct {
     firc_config_t cfg;
     firc_dns_pipeline_t *pl;
@@ -2527,6 +2755,15 @@ int main(int argc, char **argv)
     RUN_TEST(the_desync_default_needs_the_tunnel_flag_and_a_route);
     RUN_TEST(a_desync_default_refused_by_the_doh_client_says_so);
     RUN_TEST(a_group_whose_doh_servers_found_no_room_says_so);
+    RUN_TEST(a_fetch_route_without_firmware_resolvers_asks_the_doh_default_on_its_mark);
+    RUN_TEST(a_fetch_route_of_an_interface_asks_its_firmware_resolvers_and_no_doh);
+    RUN_TEST(a_fetch_routes_v6_firmware_resolver_needs_a_v6_route);
+    RUN_TEST(a_fetch_route_whose_firmware_leaves_no_server_takes_the_doh_default);
+    RUN_TEST(a_fetch_routes_doh_urls_are_kept_in_the_keep_pass);
+    RUN_TEST(a_fetch_route_is_handed_out_by_its_id_without_fallback);
+    RUN_TEST(a_fetch_route_without_a_doh_client_is_servfail);
+    RUN_TEST(a_fetch_route_keeps_its_gen_until_its_mark_changes);
+    RUN_TEST(a_published_fetch_route_logs_no_group_line);
     RUN_TEST(a_fallback_flip_alone_is_a_new_generation);
     RUN_TEST(the_router_mark_is_the_published_routes_whatever_its_generation);
     RUN_TEST(without_a_v6_route_a_v6_literal_drops_and_the_doh_stays);

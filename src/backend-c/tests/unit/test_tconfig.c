@@ -251,6 +251,21 @@ TEST a_tunvless_suffix_that_is_not_a_small_number_is_refused(void) {
     PASS();
 }
 
+TEST a_tunnel_named_wan_or_group_refuses_the_file(void) {
+    ASSERT(refused_one("wan", "tunvless0", "auto", "1", "site", LINK, "tunnels[0].id", "wan and group are reserved"));
+    ASSERT(refused_one("group", "tunvless0", "auto", "1", "site", LINK, "tunnels[0].id", "wan and group are reserved"));
+    ASSERT(refused_one("Wan", "tunvless0", "auto", "1", "site", LINK, "tunnels[0].id", "wan and group are reserved"));
+    ASSERT(refused_one("GROUP", "tunvless0", "auto", "1", "site", LINK, "tunnels[0].id", "wan and group are reserved"));
+    char doc[2048] = "tunnels:\n";
+    tun_text(doc + strlen(doc), sizeof doc - strlen(doc), "wan0", "tunvless0", "auto", "1", "site", LINK);
+    tun_text(doc + strlen(doc), sizeof doc - strlen(doc), "groups", "tunvless1", "auto", "1", "site", LINK);
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    ASSERT_EQm(e.why, FIRC_OK, firc_tunnels_load_buffer(&t, doc, strlen(doc), &e));
+    firc_tunnels_free(&t);
+    PASS();
+}
+
 /* catches: a tunnel routed through itself */
 TEST an_uplink_through_itself_is_refused(void) {
     ASSERT(refused_one("3f9a1c2b", "tunvless0", "tunnel:3f9a1c2b", "1", "site", LINK, "tunnels[0].uplink", "itself"));
@@ -1912,6 +1927,7 @@ int main(int argc, char **argv) {
     RUN_TEST(an_opkgtun_device_shares_the_tunvless_numbers);
     RUN_TEST(a_device_outside_tunvless_is_refused);
     RUN_TEST(a_tunvless_suffix_that_is_not_a_small_number_is_refused);
+    RUN_TEST(a_tunnel_named_wan_or_group_refuses_the_file);
     RUN_TEST(an_uplink_through_itself_is_refused);
     RUN_TEST(an_uplink_cycle_is_refused);
     RUN_TEST(an_uplink_to_an_unknown_tunnel_is_refused);

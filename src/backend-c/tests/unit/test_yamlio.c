@@ -2369,7 +2369,7 @@ TEST lists_round_trip_three(void)
     PASS();
 }
 
-TEST via_group_round_trips_and_is_written_only_when_true(void)
+TEST fetch_via_round_trips_and_is_always_written(void)
 {
     firc_config_t cfg;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
@@ -2377,83 +2377,108 @@ TEST via_group_round_trips_and_is_written_only_when_true(void)
                                 "    lists:\n"
                                 "      - id: 0a0a0a01\n"
                                 "        url: 'https://a.example/a.txt'\n"
-                                "        viaGroup: true\n"
+                                "        fetchVia: group\n"
                                 "      - id: 0b0b0b02\n"
                                 "        url: 'https://b.example/b.txt'\n"
-                                "        viaGroup: false\n"
+                                "        fetchVia: tunnel1\n"
                                 "      - id: 0c0c0c03\n"
-                                "        url: 'https://c.example/c.txt'\n"));
-    ASSERT(cfg.groups[0]->lists[0]->via_group);
-    ASSERT_FALSE(cfg.groups[0]->lists[1]->via_group);
-    ASSERT_FALSE(cfg.groups[0]->lists[2]->via_group);
+                                "        url: 'https://c.example/c.txt'\n"
+                                "        fetchVia: iface:PPPoE0\n"
+                                "      - id: 0d0d0d04\n"
+                                "        url: 'https://d.example/d.txt'\n"
+                                "      - id: 0e0e0e05\n"
+                                "        url: 'https://e.example/e.txt'\n"
+                                "        fetchVia: '12345678'\n"));
+    static const char *const want[] = {"group", "tunnel1", "iface:PPPoE0", "wan", "12345678"};
+    for (size_t i = 0; i < 5; i++) { ASSERT_STR_EQ(want[i], cfg.groups[0]->lists[i]->fetch_via); }
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
-    const char *first = strstr(out, "viaGroup: true\n");
-    ASSERTm(out, first != NULL);
-    ASSERTm(out, strstr(first + 1, "viaGroup") == NULL);
-    ASSERTm(out, strstr(out, "viaGroup") == first);
+    const char *d = strstr(out, "https://d.example/d.txt");
+    ASSERTm(out, d != NULL);
+    ASSERTm(out, strstr(d, "fetchVia: wan\n") != NULL);
+    ASSERTm(out, strstr(out, "fetchVia: group\n") != NULL);
+    ASSERTm(out, strstr(out, "fetchVia: tunnel1\n") != NULL);
+    ASSERTm(out, strstr(out, "fetchVia: iface:PPPoE0\n") != NULL);
+    ASSERTm(out, strstr(out, "fetchVia: \"12345678\"\n") != NULL);
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
-    ASSERT(back.groups[0]->lists[0]->via_group);
-    ASSERT_FALSE(back.groups[0]->lists[1]->via_group);
-    ASSERT_FALSE(back.groups[0]->lists[2]->via_group);
+    for (size_t i = 0; i < 5; i++) { ASSERT_STR_EQ(want[i], back.groups[0]->lists[i]->fetch_via); }
     free(out);
     firc_config_clear(&back);
     firc_config_clear(&cfg);
     PASS();
 }
 
-TEST via_group_on_a_block_or_dns_group_refuses_the_file(void)
+TEST fetch_via_group_on_a_block_dns_or_hosts_group_refuses_the_file(void)
 {
-    static const char *const heads[] = {
-        "groups:\n  - id: 0000af01\n    name: B\n    interface: block\n",
-        "groups:\n  - id: 0000af02\n    name: D\n    interface: dns\n    resolve:\n      server: 9.9.9.9\n",
+    static const struct {
+        const char *head, *name;
+    } groups[] = {
+        {"groups:\n  - id: 0000af01\n    name: B\n    interface: block\n", "\"B\""},
+        {"groups:\n  - id: 0000af02\n    name: D\n    interface: dns\n    resolve:\n      server: 9.9.9.9\n", "\"D\""},
+        {"groups:\n  - id: 0000b201\n    name: H\n    interface: hosts\n", "\"H\""},
     };
-    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+    static const char *const fine[] = {"wan", "tunnel1", "iface:PPPoE0"};
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
         char doc[512];
         firc_config_t cfg;
-        snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        viaGroup: false\n",
-                 heads[i]);
+        for (size_t j = 0; j < sizeof(fine) / sizeof(fine[0]); j++) {
+            snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        fetchVia: '%s'\n",
+                     groups[i].head, fine[j]);
+            ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+            ASSERT_EQm(doc, FIRC_OK, load_str(&cfg, doc));
+            firc_config_clear(&cfg);
+        }
+        snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        fetchVia: group\n",
+                 groups[i].head);
+        char log[2048];
         ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-        ASSERT_EQm(heads[i], FIRC_OK, load_str(&cfg, doc));
-        firc_config_clear(&cfg);
-        snprintf(doc, sizeof(doc), "%s    lists:\n      - url: https://a.example/list\n        viaGroup: true\n",
-                 heads[i]);
-        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-        ASSERT_EQm(heads[i], FIRC_ERR_INVAL, load_str(&cfg, doc));
+        ASSERT_EQm(doc, FIRC_ERR_INVAL, load_str_logged(&cfg, doc, log, sizeof(log)));
+        ASSERTm(log, strstr(log, groups[i].name) != NULL);
+        ASSERTm(log, strstr(log, "fetchVia group is not for a list of a group whose interface is block, dns or hosts") != NULL);
         firc_config_clear(&cfg);
     }
     PASS();
 }
 
-TEST via_group_on_a_hosts_group_refuses_the_file(void)
+TEST a_bad_fetch_via_refuses_the_file(void)
 {
-    static const char head[] = "groups:\n  - id: 0000b201\n    name: H\n    interface: hosts\n"
-                               "    lists:\n      - url: https://a.example/hosts\n        viaGroup: ";
-    char doc[256];
+    static const char *const bad[] = {"WAN", "''", "7", "[wan]"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char doc[512];
+        snprintf(doc, sizeof(doc), LISTS_HEAD "    lists:\n      - url: 'https://a.example/a.txt'\n        fetchVia: %s\n",
+                 bad[i]);
+        firc_config_t cfg;
+        char log[2048];
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQm(bad[i], FIRC_ERR_INVAL, load_str_logged(&cfg, doc, log, sizeof(log)));
+        ASSERTm(log, strstr(log, "group \"ads\": a list's fetchVia must be wan, group, a tunnel id or iface:<name>") != NULL);
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
+TEST a_list_naming_an_unknown_tunnel_loads(void)
+{
     firc_config_t cfg;
-    snprintf(doc, sizeof(doc), "%sfalse\n", head);
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-    ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
-    firc_config_clear(&cfg);
-    snprintf(doc, sizeof(doc), "%strue\n", head);
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, doc));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, LISTS_HEAD
+                                "    lists:\n"
+                                "      - url: 'https://a.example/a.txt'\n"
+                                "        fetchVia: tunnelX\n"));
+    ASSERT_STR_EQ("tunnelX", cfg.groups[0]->lists[0]->fetch_via);
     firc_config_clear(&cfg);
     PASS();
 }
 
-TEST a_via_group_that_is_not_a_bool_refuses_the_file(void)
+TEST a_new_list_is_wan(void)
 {
-    firc_config_t cfg;
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&cfg, LISTS_HEAD
-                                       "    lists:\n"
-                                       "      - url: 'https://a.example/a.txt'\n"
-                                       "        viaGroup: nwg0\n"));
-    firc_config_clear(&cfg);
+    firc_group_list_t *l = firc_group_list_new();
+    ASSERT(l != NULL);
+    ASSERT_STR_EQ("wan", l->fetch_via);
+    firc_group_list_free(l);
     PASS();
 }
 
@@ -3482,10 +3507,11 @@ int main(int argc, char **argv)
     RUN_TEST(a_group_list_without_a_url_fails_the_load);
     RUN_TEST(a_null_lists_is_no_lists);
     RUN_TEST(lists_round_trip_three);
-    RUN_TEST(via_group_round_trips_and_is_written_only_when_true);
-    RUN_TEST(via_group_on_a_block_or_dns_group_refuses_the_file);
-    RUN_TEST(via_group_on_a_hosts_group_refuses_the_file);
-    RUN_TEST(a_via_group_that_is_not_a_bool_refuses_the_file);
+    RUN_TEST(fetch_via_round_trips_and_is_always_written);
+    RUN_TEST(fetch_via_group_on_a_block_dns_or_hosts_group_refuses_the_file);
+    RUN_TEST(a_bad_fetch_via_refuses_the_file);
+    RUN_TEST(a_list_naming_an_unknown_tunnel_loads);
+    RUN_TEST(a_new_list_is_wan);
     RUN_TEST(a_list_without_an_id_gets_one);
     RUN_TEST(seventeen_lists_refuse_the_file);
     RUN_TEST(a_duplicate_list_url_refuses_the_file);

@@ -37,6 +37,7 @@ typedef struct srv {
     _Atomic int accepts;
     _Atomic int closes;
     _Atomic int replies;
+    _Atomic int asked;
     _Atomic bool h2;
     _Atomic int swallow;
     int status;
@@ -162,6 +163,7 @@ static void h2_serve(srv_t *s, int fd)
         if (type > 1 || (flags & 1) == 0) {
             continue;
         }
+        atomic_fetch_add(&s->asked, 1);
         if (atomic_load(&s->swallow) > 0) {
             atomic_fetch_sub(&s->swallow, 1);
             continue;
@@ -369,6 +371,8 @@ static bool both_called(void *ud)
 }
 
 static bool accepted(void *ud) { return atomic_load(&((srv_t *)ud)->accepts) >= 1; }
+
+static bool asked(void *ud) { return atomic_load(&((srv_t *)ud)->asked) >= 1; }
 
 static bool replied_once(void *ud) { return atomic_load(&((srv_t *)ud)->replies) >= 1; }
 
@@ -809,12 +813,281 @@ TEST a_forgotten_mark_drops_every_server_of_it(void)
     PASS();
 }
 
+typedef struct {
+    srv_t *s;
+    _Atomic int calls;
+    _Atomic int replies_at_call;
+    _Atomic bool on_worker;
+    _Atomic int open_at_call;
+    pthread_t caller;
+} forgot_t;
+
+static int conns_open(srv_t *s)
+{
+    int open = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < s->n_conns; i++) {
+        struct pollfd pfd = {.fd = s->conns[i].fd, .events = POLLRDHUP};
+        if (poll(&pfd, 1, 0) == 0) {
+            open++;
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return open;
+}
+
+static void on_forgot(void *ud)
+{
+    forgot_t *f = ud;
+    atomic_store(&f->replies_at_call, f->s != NULL ? atomic_load(&f->s->replies) : -1);
+    atomic_store(&f->open_at_call, f->s != NULL ? conns_open(f->s) : -1);
+    atomic_store(&f->on_worker, !pthread_equal(pthread_self(), f->caller));
+    atomic_fetch_add(&f->calls, 1);
+}
+
+static bool forgot(void *ud) { return atomic_load(&((forgot_t *)ud)->calls) > 0; }
+
+static long ms_since(const struct timespec *t0)
+{
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0->tv_sec) * 1000 + (t1.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+TEST a_forget_ends_the_transfer_on_its_mark_and_completes_at_once(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 1500, 0));
+    got_t a = {0};
+    forgot_t f = {.s = &e.s, .caller = pthread_self()};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT(run_until(e.loop, accepted, &e.s, 3000));
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    firc_doh_forget_mark_then(e.d, 7, on_forgot, &f);
+    ASSERT(run_until(e.loop, forgot, &f, 5000));
+    long ms = ms_since(&t0);
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT(run_until(e.loop, closed_once, &e.s, 3000));
+    ASSERT_EQ(1, atomic_load(&f.calls));
+    ASSERT_EQ(0, atomic_load(&f.replies_at_call));
+    ASSERT(atomic_load(&f.on_worker));
+    ASSERT_LT(ms, 1000L);
+    ASSERT_EQ(FIRC_DOH_FAILED, a.st);
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+TEST a_completed_forget_has_closed_the_idle_connection_of_its_mark(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    got_t a = {0};
+    forgot_t f = {.s = &e.s, .caller = pthread_self()};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 2000, &a, NULL));
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT(a.ok);
+    ASSERT_EQ(1, conns_open(&e.s));
+    firc_doh_forget_mark_then(e.d, 7, on_forgot, &f);
+    ASSERT(run_until(e.loop, forgot, &f, 5000));
+    ASSERT_EQ(0, atomic_load(&f.open_at_call));
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+TEST a_plain_forget_closes_the_idle_connection_of_its_mark(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    got_t a = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 2000, &a, NULL));
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT(a.ok);
+    firc_doh_forget_mark(e.d, 7);
+    ASSERT(run_until(e.loop, closed_once, &e.s, 3000));
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+TEST a_forget_with_nothing_on_its_mark_completes_at_once(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 600, 0));
+    got_t a = {0};
+    forgot_t f = {.s = &e.s, .caller = pthread_self()};
+    ASSERT_EQ(FIRC_OK, ask(&e, 8, 3000, &a, NULL));
+    ASSERT(run_until(e.loop, accepted, &e.s, 3000));
+    firc_doh_forget_mark_then(e.d, 7, on_forgot, &f);
+    ASSERT(run_until(e.loop, forgot, &f, 5000));
+    ASSERT_EQ(0, atomic_load(&f.replies_at_call));
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    ASSERT(a.ok);
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+TEST a_forget_on_a_client_not_started_completes_in_the_call(void)
+{
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    firc_doh_t *d = firc_doh_new(loop);
+    ASSERT(d != NULL);
+    forgot_t f = {.caller = pthread_self()};
+    firc_doh_forget_mark_then(d, 7, on_forgot, &f);
+    int calls = atomic_load(&f.calls);
+    firc_doh_free(d);
+    firc_doh_forget_mark_then(NULL, 7, on_forgot, &f);
+    int null_calls = atomic_load(&f.calls) - calls;
+    firc_loop_destroy(loop);
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(1, null_calls);
+    PASS();
+}
+
+TEST a_forget_wait_ends_each_marks_transfer_within_one_deadline(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 1500, 0));
+    got_t a = {0}, b = {0}, c = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT_EQ(FIRC_OK, ask(&e, 9, 3000, &b, NULL));
+    ASSERT_EQ(FIRC_OK, ask(&e, 8, 3000, &c, NULL));
+    for (int i = 0; i < 300 && atomic_load(&e.s.accepts) < 3; i++) {
+        nap_ms(10);
+    }
+    const uint32_t marks[2] = {7, 9};
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool done = firc_doh_forget_marks_wait(e.d, marks, 2, 3000);
+    long ms = ms_since(&t0);
+    pair_t p = {&a, &b};
+    ASSERT(run_until(e.loop, both_called, &p, 5000));
+    ASSERT(run_until(e.loop, called, &c, 5000));
+    ASSERT(done);
+    ASSERT_LT(ms, 1000L);
+    ASSERT_EQ(FIRC_DOH_FAILED, a.st);
+    ASSERT_EQ(FIRC_DOH_FAILED, b.st);
+    ASSERT(c.ok);
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
+}
+
+static _Atomic int g_stalled;
+static _Atomic int g_unstall;
+
+static int stall_mark(int fd, int level, int name, const void *val, socklen_t len)
+{
+    if (level != SOL_SOCKET || name != SO_MARK) {
+        return setsockopt(fd, level, name, val, len);
+    }
+    atomic_store(&g_stalled, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&g_unstall); i++) {
+        nap_ms(5);
+    }
+    return 0;
+}
+
+static void stall_reset(void)
+{
+    atomic_store(&g_stalled, 0);
+    atomic_store(&g_unstall, 0);
+    firc_sub_fetch_set_setsockopt_for_test(stall_mark);
+}
+
+static bool stalled(void)
+{
+    for (int i = 0; i < 300 && !atomic_load(&g_stalled); i++) {
+        nap_ms(10);
+    }
+    return atomic_load(&g_stalled) != 0;
+}
+
+static void *unstall_soon(void *ud)
+{
+    (void)ud;
+    nap_ms(100);
+    atomic_store(&g_unstall, 1);
+    return NULL;
+}
+
+TEST a_forget_wait_gives_up_at_its_deadline(void)
+{
+    stall_reset();
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    got_t a = {0};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT(stalled());
+    const uint32_t mark = 7;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool done = firc_doh_forget_marks_wait(e.d, &mark, 1, 200);
+    long ms = ms_since(&t0);
+    atomic_store(&g_unstall, 1);
+    ASSERT(run_until(e.loop, called, &a, 5000));
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_FALSE(done);
+    ASSERT(ms >= 150 && ms < 1000);
+    PASS();
+}
+
+TEST a_forget_queued_when_the_client_stops_completes_at_free(void)
+{
+    stall_reset();
+    env_t e;
+    ASSERT(env_up(&e, 200, "application/dns-message", 0, 0));
+    got_t a = {0};
+    forgot_t f = {.caller = pthread_self()};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT(stalled());
+    firc_doh_forget_mark_then(e.d, 9, on_forgot, &f);
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, unstall_soon, NULL));
+    firc_doh_free(e.d);
+    pthread_join(th, NULL);
+    int calls = atomic_load(&f.calls);
+    firc_loop_destroy(e.loop);
+    srv_stop(&e.s);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    ASSERT_EQ(1, calls);
+    PASS();
+}
+
 static bool h2_up(env_t *e)
 {
     bool up = env_up(e, 200, "application/dns-message", 0, 0);
     atomic_store(&g_h2c, true);
     atomic_store(&e->s.h2, true);
     return up;
+}
+
+TEST a_completed_forget_has_closed_the_h2_connection_its_transfer_was_on(void)
+{
+    firc_sub_fetch_set_setsockopt_for_test(record_mark);
+    env_t e;
+    ASSERT(h2_up(&e));
+    atomic_store(&e.s.delay_ms, 1500);
+    got_t a = {0};
+    forgot_t f = {.s = &e.s, .caller = pthread_self()};
+    ASSERT_EQ(FIRC_OK, ask(&e, 7, 3000, &a, NULL));
+    ASSERT(run_until(e.loop, asked, &e.s, 3000));
+    firc_doh_forget_mark_then(e.d, 7, on_forgot, &f);
+    ASSERT(run_until(e.loop, forgot, &f, 5000));
+    ASSERT_EQ(0, atomic_load(&f.open_at_call));
+    env_down(&e);
+    firc_sub_fetch_set_setsockopt_for_test(NULL);
+    PASS();
 }
 
 TEST a_silent_connection_is_left_after_a_timeout(void)
@@ -1213,6 +1486,15 @@ SUITE(doh)
     RUN_TEST(a_mark_forgotten_mid_transfer_drops_its_share_after);
     RUN_TEST(a_share_retired_mid_transfer_closes_its_connection_after);
     RUN_TEST(a_forgotten_mark_drops_every_server_of_it);
+    RUN_TEST(a_forget_ends_the_transfer_on_its_mark_and_completes_at_once);
+    RUN_TEST(a_completed_forget_has_closed_the_idle_connection_of_its_mark);
+    RUN_TEST(a_plain_forget_closes_the_idle_connection_of_its_mark);
+    RUN_TEST(a_completed_forget_has_closed_the_h2_connection_its_transfer_was_on);
+    RUN_TEST(a_forget_with_nothing_on_its_mark_completes_at_once);
+    RUN_TEST(a_forget_on_a_client_not_started_completes_in_the_call);
+    RUN_TEST(a_forget_wait_ends_each_marks_transfer_within_one_deadline);
+    RUN_TEST(a_forget_wait_gives_up_at_its_deadline);
+    RUN_TEST(a_forget_queued_when_the_client_stops_completes_at_free);
     RUN_TEST(a_silent_connection_is_left_after_a_timeout);
     RUN_TEST(a_timeout_leaves_another_server_its_connection);
     RUN_TEST(a_query_beside_a_timed_out_one_is_still_answered);

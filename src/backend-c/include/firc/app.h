@@ -22,6 +22,8 @@
 #include "firc/iptables.h"
 #include "firc/models.h"
 #include "firc/sub_worker.h"
+#include "firc/tunsubs.h"
+#include "firc/tunrun.h"
 #include "firc/tunnels.h"
 #include "firc/port_remap.h"
 #include "firc/ptr.h"
@@ -155,8 +157,30 @@ void firc_app_set_fetch_mark_for_test(firc_app_t *app, firc_app_fetch_mark_fn fn
 #define FIRC_APP_RESOLVE_BUDGET_MS 5000
 bool firc_app_resolve_via_group(firc_app_t *app, firc_id_t id, const char *host, firc_cancel_t *cancel, char *addrs,
                                 size_t cap);
+typedef struct firc_app_via_route {
+    char target[22];
+    uint32_t mark;
+    bool up;
+    bool v6;
+    char why[96];
+} firc_app_via_route_t;
+void firc_app_set_via_routes(firc_app_t *app, const firc_app_via_route_t *v, size_t n);
+void firc_app_set_tun_routes(firc_app_t *app, const firc_tun_route_t *v, size_t n);
+bool firc_app_via_route_of(firc_app_t *app, const char *target, uint32_t *mark, char *why, size_t cap);
+bool firc_app_via_busy(firc_app_t *app, uint32_t mark);
+void firc_app_set_via_idle_listener(firc_app_t *app, void (*fn)(void *ud), void *ud);
+typedef void (*firc_app_list_targets_fn)(void *ud, const char (*targets)[22], size_t n);
+void firc_app_set_list_targets_listener(firc_app_t *app, firc_app_list_targets_fn fn, void *ud);
+void firc_app_retry_owed(firc_app_t *app, bool targets);
+void firc_app_follow_tunrun(firc_app_t *app, firc_tunrun_t *t);
+void firc_app_cut_target_fetches(firc_app_t *app);
+bool firc_app_resolve_via_route(firc_app_t *app, const char *target, uint32_t mark, firc_cancel_t *cancel,
+                                const char *host, char *addrs, size_t cap);
 typedef bool (*firc_app_host_resolve_fn)(void *ud, firc_id_t id, const char *host, char *addrs, size_t cap);
 void firc_app_set_host_resolve_for_test(firc_app_t *app, firc_app_host_resolve_fn fn, void *ud);
+typedef bool (*firc_app_via_resolve_fn)(void *ud, const char *target, uint32_t mark, const char *host, char *addrs,
+                                        size_t cap);
+void firc_app_set_via_resolve_for_test(firc_app_t *app, firc_app_via_resolve_fn fn, void *ud);
 void firc_app_set_resolve_budget_for_test(firc_app_t *app, unsigned ms);
 bool firc_app_group_still_routed(firc_app_t *app, firc_id_t id, uint32_t mark);
 typedef void (*firc_app_route_listener_fn)(void *ud);
@@ -296,12 +320,6 @@ void firc_app_request_sync_due(firc_app_t *app, int64_t now_unix);
  * The worker's events reach the loop as a batch through the same path: one resync per group, one snapshot */
 void firc_app_on_sync_event(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix);
 
-/* the apply half of a sync under the lock: inherit ids, apply overrides, compare, and on a real change swap the
- * arena, resync, republish. Does not free ev. Stale seq is FIRC_OK, *out_changed false; gone group/list is
- * FIRC_ERR_NOENT; an ERROR result returns the worker's own error. */
-firc_err_t firc_app_apply_sync_result(firc_app_t *app, firc_sub_event_t *ev, int64_t now_unix,
-                                      bool *out_changed);
-
 /* told after every sync event for owner; done means the job finished; list must not be kept past the call */
 typedef void (*firc_app_sync_listener_fn)(void *ud, firc_id_t owner, const firc_group_list_t *list,
                                           bool done);
@@ -389,6 +407,7 @@ typedef struct {
 void firc_app_set_ktcp_sink(firc_app_t *app, const firc_app_ktcp_sink_t *sink);
 
 void firc_app_set_local_wanted(firc_app_t *app, bool wanted);
+void firc_app_local_saved(const firc_app_t *app, bool *v4, bool *v6);
 
 /* the tunvless of dev acked one close command: the oldest flush waiting on that device's acks counts it. Loop thread. */
 void firc_app_ktcp_closed(firc_app_t *app, uint8_t dev);

@@ -32,6 +32,8 @@
 #include "firc/resolveroute.h"
 #include "firc/rtnl.h"
 #include "firc/sub_worker.h"
+#include "firc/tunnels.h"
+#include "firc/tunrun.h"
 #include "test_group_lists_util.h"
 
 typedef struct harness {
@@ -52,6 +54,7 @@ typedef struct harness {
     firc_rtnl_t *rtnl;
     fake_ct_t *ctk;
     firc_ct_t *ct;
+    firc_tunrun_t *run;
 } harness_t;
 
 static void *loop_thread(void *ud) {
@@ -79,10 +82,19 @@ static firc_dns_verdict_t pass_hook(firc_dns_msg_t *msg, const firc_ip_t *client
     return FIRC_DNS_PASS;
 }
 
-static harness_t *harness_start_with_kernels(bool kernels);
-static harness_t *harness_start(void) { return harness_start_with_kernels(false); }
+static harness_t *harness_start_full(bool kernels, const char *tunnels);
+static harness_t *harness_start(void) { return harness_start_full(false, NULL); }
+static harness_t *harness_start_with_kernels(bool kernels) { return harness_start_full(kernels, NULL); }
+static harness_t *harness_start_with_tunnels(const char *doc) { return harness_start_full(true, doc); }
 
-static harness_t *harness_start_with_kernels(bool kernels) {
+static bool no_wan(const char *const *link, size_t n, bool *wan, void *ud) {
+    (void)link;
+    (void)ud;
+    for (size_t i = 0; i < n; i++) { wan[i] = false; }
+    return true;
+}
+
+static harness_t *harness_start_full(bool kernels, const char *tunnels) {
     harness_t *h = calloc(1, sizeof(*h));
     firc_config_init_defaults(&h->cfg);
     h->pipeline = firc_dns_pipeline_create();
@@ -120,6 +132,17 @@ static harness_t *harness_start_with_kernels(bool kernels) {
     h->ctx.app = h->app;
     h->ctx.config_path = NULL;
     h->ctx.config_version = NULL;
+    if (tunnels != NULL) {
+        static const char *const link[] = {"lo"};
+        const firc_tunrun_lan_t lan = {link, 1, no_wan, NULL};
+        h->run = firc_tunrun_new(h->loop, h->rtnl, 4300u, "tests/unit/fixtures/fake_tunvless.sh", &lan);
+        firc_tunnels_t ts = {0};
+        firc_tun_err_t te = {0};
+        if (h->run == NULL || firc_tunnels_load_buffer(&ts, tunnels, strlen(tunnels), &te) != FIRC_OK) { return NULL; }
+        (void)firc_tunrun_apply(h->run, &ts);
+        firc_tunnels_free(&ts);
+        h->ctx.run = h->run;
+    }
 
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
     firc_groups_register_routes(h->tcp, &h->ctx);
@@ -135,6 +158,7 @@ static void harness_stop(harness_t *h) {
     firc_loop_stop(h->loop);
     pthread_join(h->thread, NULL);
     firc_httpd_destroy(h->tcp);
+    if (h->run != NULL) { firc_tunrun_free(h->run); }
     firc_app_destroy(h->app);
     firc_dnsproxy_destroy(h->proxy);
     firc_doh_free(h->doh);
@@ -266,117 +290,308 @@ static cJSON *list_at(cJSON *group, int index) {
     return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(group, "lists"), index);
 }
 
-static const char *via_group_of(cJSON *group, int index) {
-    cJSON *v = cJSON_GetObjectItemCaseSensitive(list_at(group, index), "viaGroup");
-    return v == NULL ? "absent" : cJSON_IsTrue(v) ? "true" : cJSON_IsFalse(v) ? "false" : "other";
+static const char *fetch_via_of(cJSON *group, int index) {
+    return or_none(jstr(list_at(group, index), "fetchVia"));
 }
 
-TEST via_group_round_trips_through_group_crud(void) {
+#define BAD_FETCH_VIA "fetchVia must be wan, group, a tunnel id or iface:<name>"
+#define TUNS                                                                                                 \
+    "tunnels:\n  - id: t1\n    device: tunvless3\n    enable: false\n    sources:\n      - id: 0000000a\n"   \
+    "        link: \"vless://00000000-0000-4000-8000-000000000001@a.example.invalid:443?security=none#A\"\n" \
+    "  - id: d\n    device: tunvless0\n    desync: true\n"
+
+TEST fetch_via_round_trips_through_group_crud(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     cJSON *out = NULL;
     const char *path = "/api/v1/groups/0a1b2c3d";
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
                               "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
-                              "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"viaGroup\":true},"
-                              "{\"url\":\"https://b.example/list\",\"viaGroup\":false},"
-                              "{\"url\":\"https://c.example/list\"}]}",
+                              "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"fetchVia\":\"group\"},"
+                              "{\"url\":\"https://b.example/list\",\"fetchVia\":\"wan\"},"
+                              "{\"url\":\"https://c.example/list\",\"fetchVia\":\"iface:eth9\"},"
+                              "{\"url\":\"https://d.example/list\",\"fetchVia\":\"tunnel1\"}]}",
                               &out));
-    ASSERT_STR_EQ("true", via_group_of(out, 0));
-    ASSERT_STR_EQ("absent", via_group_of(out, 1));
-    ASSERT_STR_EQ("absent", via_group_of(out, 2));
+    ASSERT_STR_EQ("group", fetch_via_of(out, 0));
+    ASSERT_STR_EQ("wan", fetch_via_of(out, 1));
+    ASSERT_STR_EQ("iface:eth9", fetch_via_of(out, 2));
+    ASSERT_STR_EQ("tunnel1", fetch_via_of(out, 3));
+    ASSERT(cJSON_GetObjectItemCaseSensitive(list_at(out, 0), "viaGroup") == NULL);
     cJSON_Delete(out);
 
     ASSERT_EQ(200, do_request("PUT", path, "{\"name\":\"renamed\"}", &out));
-    ASSERT_STR_EQ("true", via_group_of(out, 0));
+    ASSERT_STR_EQ("group", fetch_via_of(out, 0));
+    ASSERT_STR_EQ("tunnel1", fetch_via_of(out, 3));
     cJSON_Delete(out);
 
     ASSERT_EQ(200, do_request("GET", path, NULL, &out));
-    ASSERT_STR_EQ("true", via_group_of(out, 0));
+    ASSERT_STR_EQ("group", fetch_via_of(out, 0));
+    ASSERT_STR_EQ("wan", fetch_via_of(out, 1));
+    ASSERT_STR_EQ("iface:eth9", fetch_via_of(out, 2));
     cJSON_Delete(out);
 
-    ASSERT_EQ(200, do_request("PUT", path, "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\"}]}",
+    ASSERT_EQ(200, do_request("PUT", path,
+                              "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"fetchVia\":\"wan\"}]}",
                               &out));
-    ASSERT_STR_EQ("absent", via_group_of(out, 0));
+    ASSERT_STR_EQ("wan", fetch_via_of(out, 0));
     cJSON_Delete(out);
     harness_stop(h);
     PASS();
 }
 
-TEST via_group_is_refused_on_a_block_or_dns_group(void) {
+TEST a_list_without_fetch_via_is_refused(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static const char *const items[] = {
+        "{\"url\":\"https://a.example/list\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":true}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":null}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"WAN\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"Group\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"iface:\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"a b\"}",
+        "{\"url\":\"https://a.example/list\",\"fetchVia\":\"abcdefghijklmnop\"}",
+    };
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        char body[512];
+        cJSON *out = NULL;
+        snprintf(body, sizeof(body), "{\"name\":\"g\",\"interface\":\"eth0\",\"lists\":[%s]}", items[i]);
+        ASSERT_EQm(items[i], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQm(items[i], "lists.fetchVia", or_none(jstr(out, "field")));
+        ASSERT_STR_EQm(items[i], BAD_FETCH_VIA, or_none(jstr(out, "error")));
+        cJSON_Delete(out);
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"fetchVia\":\"group\"}]}",
+                              NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d",
+                              "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\"}]}", &out));
+    ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
+    ASSERT_STR_EQ("group", fetch_via_of(out, 0));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_list_through_an_unknown_tunnel_is_refused(void) {
+    harness_t *h = harness_start_with_tunnels(TUNS);
+    ASSERT(h != NULL);
+    static const char *const refused[][2] = {
+        {"t2", "group \"g\" fetches a list through tunnel t2, which is not there"},
+        {"T1", "group \"g\" fetches a list through tunnel T1, which is not there"},
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        char body[512];
+        cJSON *out = NULL;
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                 "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"%s\"}]}",
+                 refused[i][0]);
+        ASSERT_EQm(refused[i][0], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+        ASSERT_STR_EQ(refused[i][1], or_none(jstr(out, "error")));
+        cJSON_Delete(out);
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups",
+                              "{\"groups\":[{\"name\":\"k\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"t2\"}]}]}",
+                              &out));
+    ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("group \"k\" fetches a list through tunnel t2, which is not there", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"t1\"},"
+                              "{\"url\":\"https://b.example/list\",\"fetchVia\":\"d\"}]}",
+                              &out));
+    ASSERT_STR_EQ("t1", fetch_via_of(out, 0));
+    ASSERT_STR_EQ("d", fetch_via_of(out, 1));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_put_of_one_group_through_an_unknown_tunnel_is_refused_naming_the_live_group(void) {
+    harness_t *h = harness_start_with_tunnels(TUNS);
+    ASSERT(h != NULL);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"live\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"t1\"}]}",
+                              NULL));
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d",
+                              "{\"name\":\"next\",\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"t2\"}]}",
+                              &out));
+    ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("group \"next\" fetches a list through tunnel t2, which is not there", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d",
+                              "{\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"t2\"}]}", &out));
+    ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ("group \"live\" fetches a list through tunnel t2, which is not there", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
+    ASSERT_STR_EQ("live", or_none(jstr(out, "name")));
+    ASSERT_STR_EQ("t1", fetch_via_of(out, 0));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_list_through_a_tunnel_device_is_refused(void) {
+    harness_t *h = harness_start_with_tunnels(TUNS);
+    ASSERT(h != NULL);
+    static const char *const devices[] = {"iface:tunvless3", "iface:tunvless0"};
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        char body[512];
+        cJSON *out = NULL;
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                 "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"%s\"}]}",
+                 devices[i]);
+        ASSERT_EQm(devices[i], 400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+        ASSERT_STR_EQ("use the tunnel id, not its device", or_none(jstr(out, "error")));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"iface:tunvless7\"},"
+                              "{\"url\":\"https://b.example/list\",\"fetchVia\":\"iface:eth9\"}]}",
+                              NULL));
+    harness_stop(h);
+    PASS();
+}
+
+TEST changing_fetch_via_refetches_the_list(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    const char *path = "/api/v1/groups/0a1b2c3d";
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"fetchVia\":\"wan\"}]}",
+                              NULL));
+    firc_id_t id;
+    ASSERT_EQ(FIRC_OK, firc_id_parse("0a1b2c3d", &id));
+    firc_group_list_t *l = firc_ruleset_group_mut(firc_app_find_group_by_id(h->app, id))->lists[0];
+    l->has_body_hash = true;
+    l->last_check = 500;
+    ASSERT_EQ(200, do_request("PUT", path,
+                              "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\",\"fetchVia\":\"wan\"}]}",
+                              NULL));
+    l = firc_ruleset_group_mut(firc_app_find_group_by_id(h->app, id))->lists[0];
+    ASSERT_FALSE(l->refetch);
+    ASSERT_EQ_FMT(500u, (unsigned)l->last_check, "%u");
+    ASSERT_EQ(200, do_request("PUT", path,
+                              "{\"lists\":[{\"id\":\"00000001\",\"url\":\"https://a.example/list\","
+                              "\"fetchVia\":\"iface:eth9\"}]}",
+                              NULL));
+    l = firc_ruleset_group_mut(firc_app_find_group_by_id(h->app, id))->lists[0];
+    ASSERT(l->refetch);
+    ASSERT_EQ_FMT(0u, (unsigned)l->last_check, "%u");
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_put_without_lists_keeps_each_lists_route(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3e\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"wan\"},{\"url\":\"https://b.example/list\",\"fetchVia\":\"wan\"}]}",
+                              &out));
+    cJSON_Delete(out);
+    firc_id_t id;
+    ASSERT_EQ(FIRC_OK, firc_id_parse("0a1b2c3e", &id));
+    firc_ruleset_t *rs = firc_app_find_group_by_id(h->app, id);
+    ASSERT(rs != NULL);
+    ASSERT_STR_EQ("wan", firc_ruleset_group(rs)->lists[0]->fetch_via);
+    snprintf(firc_ruleset_group(rs)->lists[0]->fetch_via, FIRC_FETCH_VIA_CAP, "tunnel1");
+    snprintf(firc_ruleset_group(rs)->lists[1]->fetch_via, FIRC_FETCH_VIA_CAP, "iface:PPPoE0");
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c3e", "{\"name\":\"renamed\"}", &out));
+    cJSON_Delete(out);
+    rs = firc_app_find_group_by_id(h->app, id);
+    ASSERT(rs != NULL);
+    ASSERT_STR_EQ("renamed", firc_ruleset_group(rs)->name);
+    ASSERT_STR_EQ("tunnel1", firc_ruleset_group(rs)->lists[0]->fetch_via);
+    ASSERT_STR_EQ("iface:PPPoE0", firc_ruleset_group(rs)->lists[1]->fetch_via);
+    harness_stop(h);
+    PASS();
+}
+
+#define GROUP_VIA_WHY "fetchVia group is not for a list of a group whose interface is block, dns or hosts"
+
+TEST fetch_via_group_is_refused_on_a_block_dns_or_hosts_group(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
     static const char *const heads[] = {
         "\"interface\":\"block\"",
         "\"interface\":\"dns\",\"resolve\":{\"server\":\"9.9.9.9\"}",
+        "\"interface\":\"hosts\"",
     };
     for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
         char body[512];
         cJSON *out = NULL;
         snprintf(body, sizeof(body),
-                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":true}]}", heads[i]);
+                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"group\"}]}", heads[i]);
         ASSERT_EQm(heads[i], 400, do_request("POST", "/api/v1/groups", body, &out));
-        ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+        ASSERT_STR_EQm(heads[i], "lists.fetchVia", or_none(jstr(out, "field")));
+        ASSERT_STR_EQm(heads[i], GROUP_VIA_WHY, or_none(jstr(out, "error")));
         cJSON_Delete(out);
         snprintf(body, sizeof(body),
-                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":false}]}", heads[i]);
+                 "{\"name\":\"g\",%s,\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"wan\"}]}", heads[i]);
         ASSERT_EQm(heads[i], 200, do_request("POST", "/api/v1/groups", body, NULL));
     }
     harness_stop(h);
     PASS();
 }
 
-TEST a_move_to_block_keeping_a_via_group_list_is_refused(void) {
+static char *read_text(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (f == NULL) { return NULL; }
+    char *buf = calloc(1, 16384);
+    if (buf != NULL) { buf[fread(buf, 1, 16383, f)] = '\0'; }
+    fclose(f);
+    return buf;
+}
+
+TEST a_move_to_block_keeping_a_group_list_is_refused(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
+    char dir[] = "/tmp/firc-via-XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char conf[64], yaml[80];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
+    h->ctx.config_path = conf;
     cJSON *out = NULL;
-    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true",
                               "{\"id\":\"0a1b2c3d\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
-                              "\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":true}]}",
+                              "\"lists\":[{\"url\":\"https://a.example/list\",\"fetchVia\":\"group\"}]}",
                               NULL));
-    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d", "{\"interface\":\"block\"}", &out));
-    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
+    char *before = read_text(yaml);
+    ASSERT(before != NULL);
+    ASSERTm(before, strstr(before, "fetchVia: group\n") != NULL);
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c3d?save=true", "{\"interface\":\"block\"}", &out));
+    ASSERT_STR_EQ("lists.fetchVia", or_none(jstr(out, "field")));
+    ASSERT_STR_EQ(GROUP_VIA_WHY, or_none(jstr(out, "error")));
     cJSON_Delete(out);
-    harness_stop(h);
-    PASS();
-}
-
-TEST via_group_is_refused_on_a_hosts_group(void) {
-    harness_t *h = harness_start();
-    ASSERT(h != NULL);
-    cJSON *out = NULL;
-    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
-                              "{\"name\":\"h\",\"interface\":\"hosts\","
-                              "\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":true}]}",
-                              &out));
-    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
-    ASSERT(strstr(or_none(jstr(out, "error")), "hosts") != NULL);
+    char *after = read_text(yaml);
+    ASSERT(after != NULL);
+    ASSERT_STR_EQ(before, after);
+    free(before);
+    free(after);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d", NULL, &out));
+    ASSERT_STR_EQ("eth0", or_none(jstr(out, "interface")));
     cJSON_Delete(out);
-    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
-                              "{\"id\":\"0a1b2c61\",\"name\":\"g\",\"interface\":\"eth0\",\"enable\":false,"
-                              "\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":true}]}",
-                              NULL));
-    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2c61", "{\"interface\":\"hosts\"}", &out));
-    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
-    cJSON_Delete(out);
-    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2c61",
-                              "{\"interface\":\"hosts\",\"lists\":[{\"url\":\"https://a.example/hosts\",\"viaGroup\":false}]}",
-                              &out));
-    cJSON_Delete(out);
-    harness_stop(h);
-    PASS();
-}
-
-TEST a_via_group_that_is_not_a_bool_is_refused(void) {
-    harness_t *h = harness_start();
-    ASSERT(h != NULL);
-    cJSON *out = NULL;
-    ASSERT_EQ(400, do_request("POST", "/api/v1/groups",
-                              "{\"name\":\"g\",\"interface\":\"eth0\","
-                              "\"lists\":[{\"url\":\"https://a.example/list\",\"viaGroup\":\"yes\"}]}",
-                              &out));
-    ASSERT_STR_EQ("lists.viaGroup", or_none(jstr(out, "field")));
-    cJSON_Delete(out);
+    h->ctx.config_path = NULL;
     harness_stop(h);
     PASS();
 }
@@ -3603,7 +3818,6 @@ TEST every_rule_route_rolls_back_on_a_failed_sync(void) {
     PASS();
 }
 
-/* catches: a list keeping the rules of a sync whose resync failed */
 TEST a_failed_resync_gives_a_list_its_old_rules_back(void) {
     harness_t *h = harness_start_with_kernels(true);
     ASSERT(h != NULL);
@@ -3632,12 +3846,9 @@ TEST a_failed_resync_gives_a_list_its_old_rules_back(void) {
     ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&ev->rules, "new.example", "namespace", true, rid));
 
     g_sync_fails = 1;
-    bool changed = false;
-    firc_err_t err = firc_app_apply_sync_result(h->app, ev, 1000, &changed);
+    firc_app_on_sync_event(h->app, ev, 1000);
     g_sync_fails = 0;
-    firc_sub_event_free(ev);
-    ASSERT_EQ(FIRC_ERR_NOMEM, err);
-    ASSERT(changed);
+    ASSERT_STR_EQ(firc_err_str(FIRC_ERR_NOMEM), l->sync_error);
     ASSERT_EQ_FMT((size_t)1, l->rules.n, "%zu");
     ASSERT_STR_EQ("old.example", firc_sub_rules_text(&l->rules, 0));
     ASSERT_EQ_FMT(500u, (unsigned)l->last_update, "%u");
@@ -3928,11 +4139,15 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(stop_live_harness, NULL);
     RUN_TEST(get_groups_starts_empty);
-    RUN_TEST(via_group_round_trips_through_group_crud);
-    RUN_TEST(via_group_is_refused_on_a_block_or_dns_group);
-    RUN_TEST(via_group_is_refused_on_a_hosts_group);
-    RUN_TEST(a_move_to_block_keeping_a_via_group_list_is_refused);
-    RUN_TEST(a_via_group_that_is_not_a_bool_is_refused);
+    RUN_TEST(fetch_via_round_trips_through_group_crud);
+    RUN_TEST(a_list_without_fetch_via_is_refused);
+    RUN_TEST(a_list_through_an_unknown_tunnel_is_refused);
+    RUN_TEST(a_put_of_one_group_through_an_unknown_tunnel_is_refused_naming_the_live_group);
+    RUN_TEST(a_list_through_a_tunnel_device_is_refused);
+    RUN_TEST(changing_fetch_via_refetches_the_list);
+    RUN_TEST(a_put_without_lists_keeps_each_lists_route);
+    RUN_TEST(fetch_via_group_is_refused_on_a_block_dns_or_hosts_group);
+    RUN_TEST(a_move_to_block_keeping_a_group_list_is_refused);
     RUN_TEST(the_api_takes_and_answers_an_interface_list);
     RUN_TEST(a_put_moves_a_live_group_between_list_lengths_both_ways);
     RUN_TEST(the_api_refuses_a_bad_interface_list_naming_the_field);

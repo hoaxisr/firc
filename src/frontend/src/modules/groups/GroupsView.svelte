@@ -149,7 +149,11 @@
 
   $effect(() => {
     const fe = store.groupFieldError;
-    if (!fe || groupDialog.open || !(fe.field.startsWith("resolve") || fe.field === "check"))
+    if (
+      !fe ||
+      groupDialog.open ||
+      !(fe.field.startsWith("resolve") || fe.field === "check" || fe.field === "lists.fetchVia")
+    )
       return;
     const idx = store.data.findIndex((g) => g.id === fe.group);
     if (idx >= 0) openGroupSettings(idx);
@@ -612,6 +616,12 @@
   groupDialog.groupIndex !== null &&
   store.data[groupDialog.groupIndex]?.id === store.groupFieldError.group &&
   store.groupFieldError.field === "check"
+    ? store.groupFieldError.error
+    : null}
+  listsError={store.groupFieldError &&
+  groupDialog.groupIndex !== null &&
+  store.data[groupDialog.groupIndex]?.id === store.groupFieldError.group &&
+  store.groupFieldError.field === "lists.fetchVia"
     ? store.groupFieldError.error
     : null}
   live={groupDialog.mode === "edit" && groupDialog.groupIndex !== null

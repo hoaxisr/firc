@@ -31,25 +31,32 @@ describe("the tunnel devices the LAN picker hides", () => {
     calls = 0;
   });
 
-  // Catches a failed fetch read as "no tunnels", which would offer a configured tunnel as a LAN after it was known.
   it("keeps the last known devices when a load fails, and loads again on the next call", async () => {
     answers = [() => ({ __status: 500 })];
     await loadTunnelDevices();
     assert.deepStrictEqual(tunnelDevices.list, []);
-    answers = [() => ({ tunnels: [{ id: "t0", device: "tunvless0" }] })];
+    assert.strictEqual(tunnelDevices.loaded, false);
+    answers = [() => ({ tunnels: [{ id: "t0", device: "tunvless0", description: "Home" }] })];
     await loadTunnelDevices();
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0", desync: false }]);
+    assert.strictEqual(tunnelDevices.loaded, true);
+    assert.deepStrictEqual(tunnelDevices.list, [
+      { id: "t0", device: "tunvless0", description: "Home", desync: false },
+    ]);
     answers = [() => ({ __status: 500 })];
     await loadTunnelDevices();
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "tunvless0", desync: false }]);
+    assert.deepStrictEqual(tunnelDevices.list, [
+      { id: "t0", device: "tunvless0", description: "Home", desync: false },
+    ]);
+    assert.strictEqual(tunnelDevices.loaded, true);
     assert.strictEqual(calls, 3);
   });
 
-  // Catches every picker on the page sending its own request.
   it("asks once for loads that overlap", async () => {
     answers = [() => ({ tunnels: [{ id: "t1", device: "opkgtun1" }] })];
     await Promise.all([loadTunnelDevices(), loadTunnelDevices()]);
     assert.strictEqual(calls, 1);
-    assert.deepStrictEqual(tunnelDevices.list, [{ device: "opkgtun1", desync: false }]);
+    assert.deepStrictEqual(tunnelDevices.list, [
+      { id: "t1", device: "opkgtun1", description: undefined, desync: false },
+    ]);
   });
 });

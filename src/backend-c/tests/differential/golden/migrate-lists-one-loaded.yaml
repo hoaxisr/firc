@@ -7,6 +7,7 @@ groups:
   lists:
   - id: RANDOM
     url: https://example.com/one.txt
+    fetchVia: wan
     interval: 86400
     overrides:
     - rule: off.example

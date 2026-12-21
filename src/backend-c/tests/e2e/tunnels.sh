@@ -33,7 +33,7 @@ check() {
 }
 cleanup() {
     [ -n "${FP:-}" ] && kill "$FP" 2>/dev/null && wait "$FP" 2>/dev/null
-    for p in ${SRV_A:-} ${SRV_B:-} ${WEB:-} ${VWEB:-} ${VTFN:-} ${STUB:-} ${SQ:-} ${LOC:-} ${KS:-}; do kill "$p" 2>/dev/null; done
+    for p in ${SRV_A:-} ${SRV_B:-} ${WEB:-} ${VWEB:-} ${VTFN:-} ${VDOH:-} ${DECOY:-} ${HSTUB:-} ${STUB:-} ${SQ:-} ${LOC:-} ${KS:-}; do kill "$p" 2>/dev/null; done
     for ns in $N ${X:-} ${Y:-}; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null
         ip netns del "$ns" 2>/dev/null
@@ -421,6 +421,91 @@ check "no tunvless process is left after the subscription case" "" "$(ours)"
 
 Y=tfv
 VGW=10.81.0.1 VME=10.81.0.2 VS=10.82.0.1
+cat > "$W/doh.py" <<'EOF'
+import http.server, socket, ssl, struct, sys
+answer, log, cert = sys.argv[1], sys.argv[2], sys.argv[3]
+def qname(m):
+    i, parts = 12, []
+    while m[i]:
+        parts.append(m[i + 1:i + 1 + m[i]].decode())
+        i += 1 + m[i]
+    return ".".join(parts).lower(), i + 5
+def reply(m):
+    name, end = qname(m)
+    qtype = struct.unpack("!H", m[end - 4:end - 2])[0]
+    hit = name == "sub.via.test" and qtype == 1
+    head = m[:2] + struct.pack("!HHHHH", 0x8180 if name == "sub.via.test" else 0x8183, 1, 1 if hit else 0, 0, 0)
+    body = m[12:end]
+    if hit:
+        body += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(answer)
+    return name, qtype, head + body
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def note(self, what):
+        with open(log, "a") as f:
+            f.write("%s %s\n" % (self.client_address[0], what))
+    def do_GET(self):
+        self.note("GET " + self.path)
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_POST(self):
+        m = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        name, qtype, out = reply(m)
+        self.note("%s %d" % (name, qtype))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/dns-message")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("0.0.0.0", 443), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert + ".crt", cert + ".key")
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print("Serving DoH", flush=True)
+srv.serve_forever()
+EOF
+cat > "$W/stub.py" <<'EOF'
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 53))
+print("Serving DNS", flush=True)
+while True:
+    m, peer = s.recvfrom(4096)
+    i, parts = 12, []
+    while i < len(m) and m[i]:
+        parts.append(m[i + 1:i + 1 + m[i]].decode(errors="replace"))
+        i += 1 + m[i]
+    with open(sys.argv[1], "a") as f:
+        f.write(".".join(parts).lower() + "\n")
+    s.sendto(m[:2] + struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0) + m[12:i + 5], peer)
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=doh.e2e.test \
+    -addext "subjectAltName=IP:1.1.1.1,IP:8.8.8.8" -addext "basicConstraints=critical,CA:TRUE" \
+    -keyout "$W/doh.key" -out "$W/doh.crt" >/dev/null 2>&1
+BUNDLE=$(readlink -m "$(curl-config --ca 2>/dev/null)")
+if [ ! -f "$BUNDLE" ]; then
+    echo "fetch route DNS e2e cannot run: curl-config --ca names no CA bundle file ($BUNDLE)"
+    echo "tunnels e2e: $pass ok, $fail fail"
+    exit 1
+fi
+mount --bind "$W/doh.crt" "$BUNDLE"
+RESOLV=$(readlink -m /etc/resolv.conf)
+mkdir -p "$(dirname "$RESOLV")"
+[ -e "$RESOLV" ] || : > "$RESOLV"
+echo "nameserver 127.0.0.1" > "$W/resolv.conf"
+mount --bind "$W/resolv.conf" "$RESOLV"
+: > "$W/stub.log"
+: > "$W/doh-via.log"
+: > "$W/doh-decoy.log"
+python3 "$W/stub.py" "$W/stub.log" > "$W/stub.out" 2>&1 &
+HSTUB=$!
+NX ip addr add 1.1.1.1/32 dev lo
+NX ip addr add 8.8.8.8/32 dev lo
+NX python3 "$W/doh.py" 192.0.2.66 "$W/doh-decoy.log" "$W/doh" > "$W/decoy.out" 2>&1 &
+DECOY=$!
 ip netns add $Y
 ip link add w0 type veth peer name w1 netns $Y
 ip addr add $VME/24 dev w0
@@ -436,10 +521,21 @@ ip netns exec $Y ip addr add $VS/32 dev lo
 ip netns exec $Y ip route add default via $VME dev w1
 ip netns exec $Y python3 "$W/sub.py" $VS "$W/www" > "$W/via.log" 2>&1 &
 VWEB=$!
+ip netns exec $Y ip addr add 1.1.1.1/32 dev lo
+ip netns exec $Y ip addr add 8.8.8.8/32 dev lo
+ip netns exec $Y python3 "$W/doh.py" $VS "$W/doh-via.log" "$W/doh" > "$W/vdoh.out" 2>&1 &
+VDOH=$!
 i=0
-while [ $i -lt 25 ] && ! { grep -q "Serving HTTP" "$W/via.log" && grep -q "Serving HTTP" "$W/vtfn.log"; } 2>/dev/null; do
+while [ $i -lt 25 ] && ! { grep -q "Serving HTTP" "$W/via.log" && grep -q "Serving HTTP" "$W/vtfn.log" &&
+    grep -q "Serving DoH" "$W/vdoh.out" && grep -q "Serving DoH" "$W/decoy.out" &&
+    grep -q "Serving DNS" "$W/stub.out"; } 2>/dev/null; do
     sleep 0.2; i=$((i + 1))
 done
+check "an unmarked https request to the DoH default lands on the decoy, trusted" "204 1 0" \
+    "$(curl -s -o /dev/null -w '%{http_code}' https://1.1.1.1/probe) $(grep -c 'GET /probe' "$W/doh-decoy.log") \
+$(grep -c 'GET /probe' "$W/doh-via.log")"
+getent hosts probe.via.test >/dev/null
+check "the system resolver asks the host stub" 1 "$(grep -c '^probe.via.test$' "$W/stub.log" | awk '{ print ($1 >= 1) }')"
 check "the uplink side reaches its own copy of the provider" 1 \
     "$(curl -s -o /dev/null -w '%{http_code}' "http://$VS:8088/sub?token=probe" | grep -c 200)"
 check "that probe landed on the uplink side only" "1 0" \
@@ -459,7 +555,7 @@ tunnels:
     enable: true
     uplink: iface:v0
     sources:
-      - subscription: { name: P, url: "http://$VS:8088/sub?token=v1a", interval: 10m, fetchVia: "iface:w0" }
+      - subscription: { name: P, url: "http://sub.via.test:8088/sub?token=v1a", interval: 10m, fetchVia: "iface:w0" }
     active: 1
     interval: 5s
     advanced: { timeout: 3s }
@@ -471,6 +567,11 @@ check "a subscription fetched through its fetchVia interface reaches its first n
 check "the provider behind the fetchVia interface was asked once, the uplink's never" "1 0" \
     "$(asked "$W/via.log") $(asked "$W/vtfn.log")"
 check "the fetch came from the fetchVia interface's address" "$VME " "$(asker)"
+check "the host was resolved by the DoH default through the fetchVia interface" "1 $VME " \
+    "$(grep -c ' sub.via.test 1$' "$W/doh-via.log" | awk '{ print ($1 >= 1) }') \
+$(grep ' sub.via.test ' "$W/doh-via.log" | awk '{ print $1 }' | sort -u | tr '\n' ' ')"
+check "neither the decoy nor the system resolver ever saw the host" "0 0" \
+    "$(grep -c 'sub.via.test' "$W/doh-decoy.log") $(grep -c 'sub.via.test' "$W/stub.log")"
 check "the uplink and the fetch route each have a rule at 48" 2 "$(rule48 | wc -l)"
 VPID=$(tpid tunvless4)
 ip link set w0 down
@@ -490,7 +591,14 @@ wait "$FP"
 FP=
 check "no tunvless process is left after the fetchVia case" "" "$(ours)"
 check "the fetch route is gone with the daemon" 0 "$(rule48 | wc -l)"
-kill "$VWEB" "$VTFN"; wait "$VWEB" "$VTFN" 2>/dev/null; VWEB= VTFN=
+check "neither the decoy nor the system resolver saw the host by the end" "0 0" \
+    "$(grep -c 'sub.via.test' "$W/doh-decoy.log") $(grep -c 'sub.via.test' "$W/stub.log")"
+kill "$VWEB" "$VTFN" "$VDOH" "$DECOY" "$HSTUB"
+wait "$VWEB" "$VTFN" "$VDOH" "$DECOY" "$HSTUB" 2>/dev/null
+VWEB= VTFN= VDOH= DECOY= HSTUB=
+umount "$BUNDLE" "$RESOLV"
+NX ip addr del 1.1.1.1/32 dev lo
+NX ip addr del 8.8.8.8/32 dev lo
 NX ip addr del $VS/32 dev lo
 ip netns del $Y
 Y=

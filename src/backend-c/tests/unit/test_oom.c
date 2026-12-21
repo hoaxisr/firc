@@ -77,6 +77,30 @@ char *__wrap_strdup(const char *s) {
     return s == g_forbid_strdup || should_fail() ? NULL : __real_strdup(s);
 }
 
+void __wrap_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark);
+void __wrap_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark);
+extern void __real_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark);
+extern void __real_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark);
+
+static uint32_t g_doh_forgot, g_dot_forgot;
+static int g_n_doh_forgot, g_n_dot_forgot;
+static uint32_t g_watch_mark;
+static bool g_watch_doh, g_watch_dot;
+
+void __wrap_firc_doh_forget_mark(firc_doh_t *d, uint32_t mark) {
+    g_watch_doh = g_watch_doh || mark == g_watch_mark;
+    g_doh_forgot = mark;
+    g_n_doh_forgot++;
+    __real_firc_doh_forget_mark(d, mark);
+}
+
+void __wrap_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark) {
+    g_watch_dot = g_watch_dot || mark == g_watch_mark;
+    g_dot_forgot = mark;
+    g_n_dot_forgot++;
+    __real_firc_dot_forget_mark(d, mark);
+}
+
 static void arm(long at) {
     g_seen = 0;
     g_fail_after = false;
@@ -1097,6 +1121,341 @@ TEST adding_many_wildcards_reallocates_logarithmically(void) {
     PASS();
 }
 
+static uint32_t via_mark_of(firc_app_t *app, const char *target) {
+    uint32_t mark = 0;
+    char why[128];
+    (void)firc_app_via_route_of(app, target, &mark, why, sizeof why);
+    return mark;
+}
+
+static void via_one(firc_app_via_route_t *v, const char *target, uint32_t mark, bool up) {
+    memset(v, 0, sizeof *v);
+    snprintf(v->target, sizeof v->target, "%s", target);
+    v->mark = mark;
+    v->up = up;
+}
+
+TEST a_fetch_route_that_cannot_be_recorded_hands_out_no_stale_mark(void) {
+    long seen_any = 0;
+    for (int shape = 0; shape < 3; shape++) {
+        for (long at = 0; at < 50; at++) {
+            firc_config_t cfg;
+            if (firc_config_init_defaults(&cfg) != FIRC_OK) { continue; }
+            firc_app_deps_t deps = {.cfg = &cfg};
+            firc_app_t *app = firc_app_create(&deps);
+            ASSERT(app != NULL);
+            firc_app_via_route_t was;
+            via_one(&was, "iface:Wireguard0", 0x110000u, true);
+            firc_app_set_via_routes(app, &was, 1);
+            ASSERT_EQ(0x110000u, via_mark_of(app, "iface:Wireguard0"));
+
+            firc_app_via_route_t now;
+            via_one(&now, "iface:Wireguard0", shape == 0 ? 0x110000u : 0x220000u, shape != 0);
+            arm(at);
+            if (shape == 2) {
+                firc_tun_route_t tr = {.mark = now.mark, .up = now.up};
+                snprintf(tr.target, sizeof tr.target, "%s", now.target);
+                firc_app_set_tun_routes(app, &tr, 1);
+            } else {
+                firc_app_set_via_routes(app, &now, 1);
+            }
+            long seen = intercepted();
+            disarm();
+            if (seen > 0) { seen_any++; }
+            uint32_t mark = via_mark_of(app, "iface:Wireguard0");
+            firc_app_destroy(app);
+            firc_config_clear(&cfg);
+            if (shape == 0) { ASSERT_EQ_FMT(0u, mark, "%u"); }
+            ASSERT(mark != 0x110000u);
+            if (seen == 0 && at > 0) { break; }
+        }
+    }
+    ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_any > 0);
+    PASS();
+}
+
+static bool fetch_entry_with(const firc_resolve_router_t *r, uint32_t mark) {
+    const firc_resolve_table_t *t = firc_resolve_router_table(r);
+    for (size_t i = 0; t != NULL && i < t->n; i++) {
+        if (t->items[i].fetch && t->items[i].mark == mark) { return true; }
+    }
+    return false;
+}
+
+TEST a_dropped_fetch_route_forgets_its_marks_and_comes_back_after_the_shortage(void) {
+    const uint32_t mark = 0x110000u | FIRC_MARK_HANDLED;
+    long dropped = 0;
+    for (long at = 0; at < 60; at++) {
+        firc_config_t cfg;
+        if (firc_config_init_defaults(&cfg) != FIRC_OK) { continue; }
+        firc_dns_pipeline_t *p = firc_dns_pipeline_create();
+        firc_resolve_router_t *router = firc_resolve_router_new(p);
+        firc_doh_t *doh = firc_doh_new(NULL);
+        firc_dot_t *dot = firc_dot_new(NULL);
+        ASSERT(router != NULL && doh != NULL && dot != NULL);
+        firc_app_deps_t deps = {.cfg = &cfg, .pipeline = p, .router = router, .doh = doh, .dot = dot};
+        firc_app_t *app = firc_app_create(&deps);
+        ASSERT(app != NULL);
+        firc_app_via_route_t was;
+        via_one(&was, "tun1", 0x110000u, true);
+        firc_app_set_via_routes(app, &was, 1);
+        ASSERT(fetch_entry_with(router, mark));
+        g_n_doh_forgot = g_n_dot_forgot = 0;
+        g_doh_forgot = g_dot_forgot = 0;
+        arm_from(at);
+        firc_app_republish_resolve_routes(app);
+        disarm();
+        bool kept = fetch_entry_with(router, mark);
+        int doh_n = g_n_doh_forgot, dot_n = g_n_dot_forgot;
+        uint32_t doh_m = g_doh_forgot, dot_m = g_dot_forgot;
+        firc_app_retry_owed(app, false);
+        bool back = fetch_entry_with(router, mark);
+        firc_app_destroy(app);
+        firc_dot_free(dot);
+        firc_doh_free(doh);
+        firc_resolve_router_free(router);
+        firc_dns_pipeline_destroy(p);
+        firc_config_clear(&cfg);
+        ASSERT(back);
+        if (kept) { continue; }
+        dropped++;
+        ASSERT_EQ(1, doh_n);
+        ASSERT_EQ(1, dot_n);
+        ASSERT_EQ_FMT(mark, doh_m, "%#x");
+        ASSERT_EQ_FMT(mark, dot_m, "%#x");
+    }
+    ASSERTm("no allocation failure dropped the route -- the test proves nothing", dropped > 0);
+    PASS();
+}
+
+TEST a_fetch_route_that_cannot_be_republished_leaves_no_resolver_entry(void) {
+    long seen_any = 0;
+    for (long at = 0; at < 60; at++) {
+        firc_config_t cfg;
+        if (firc_config_init_defaults(&cfg) != FIRC_OK) { continue; }
+        firc_dns_pipeline_t *p = firc_dns_pipeline_create();
+        firc_resolve_router_t *router = firc_resolve_router_new(p);
+        ASSERT(router != NULL);
+        firc_app_deps_t deps = {.cfg = &cfg, .pipeline = p, .router = router};
+        firc_app_t *app = firc_app_create(&deps);
+        ASSERT(app != NULL);
+        firc_app_via_route_t was;
+        via_one(&was, "tun1", 0x110000u, true);
+        firc_app_set_via_routes(app, &was, 1);
+        ASSERT(fetch_entry_with(router, 0x110000u | FIRC_MARK_HANDLED));
+        firc_app_via_route_t now;
+        via_one(&now, "tun1", 0x220000u, true);
+        arm_from(at);
+        firc_app_set_via_routes(app, &now, 1);
+        long seen = intercepted();
+        disarm();
+        if (seen > 0) { seen_any++; }
+        bool stale = fetch_entry_with(router, 0x110000u | FIRC_MARK_HANDLED);
+        firc_app_destroy(app);
+        firc_resolve_router_free(router);
+        firc_dns_pipeline_destroy(p);
+        firc_config_clear(&cfg);
+        ASSERT_FALSE(stale);
+        if (seen == 0 && at > 0) { break; }
+    }
+    ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_any > 0);
+    PASS();
+}
+
+typedef struct resolver_rig {
+    firc_config_t cfg;
+    firc_dns_pipeline_t *p;
+    firc_resolve_router_t *router;
+    firc_doh_t *doh;
+    firc_dot_t *dot;
+    firc_app_t *app;
+} resolver_rig_t;
+
+static bool rig_up(resolver_rig_t *r, uint32_t mark) {
+    memset(r, 0, sizeof *r);
+    if (firc_config_init_defaults(&r->cfg) != FIRC_OK) { return false; }
+    r->p = firc_dns_pipeline_create();
+    r->router = firc_resolve_router_new(r->p);
+    r->doh = firc_doh_new(NULL);
+    r->dot = firc_dot_new(NULL);
+    if (r->router == NULL || r->doh == NULL || r->dot == NULL) { return false; }
+    firc_app_deps_t deps = {.cfg = &r->cfg, .pipeline = r->p, .router = r->router, .doh = r->doh, .dot = r->dot};
+    r->app = firc_app_create(&deps);
+    if (r->app == NULL) { return false; }
+    firc_app_via_route_t v;
+    via_one(&v, "tun1", mark, true);
+    firc_app_set_via_routes(r->app, &v, 1);
+    return true;
+}
+
+static void rig_down(resolver_rig_t *r) {
+    firc_app_destroy(r->app);
+    firc_dot_free(r->dot);
+    firc_doh_free(r->doh);
+    firc_resolve_router_free(r->router);
+    firc_dns_pipeline_destroy(r->p);
+    firc_config_clear(&r->cfg);
+}
+
+static int g_svc_calls, g_route_calls;
+
+static void count_svc(void *ud) {
+    (void)ud;
+    g_svc_calls++;
+}
+
+static void count_route(void *ud) {
+    (void)ud;
+    g_route_calls++;
+}
+
+static int log_count(int fd, const char *needle) {
+    char log[16384];
+    ssize_t got = read(fd, log, sizeof log - 1);
+    log[got > 0 ? got : 0] = '\0';
+    int n = 0;
+    for (const char *at = log; (at = strstr(at, needle)) != NULL; at++) { n++; }
+    return n;
+}
+
+TEST a_lasting_resolver_shortage_retries_only_the_rebuild_and_says_so_once(void) {
+    const char *said = "failed to rebuild the group resolver routes";
+    long episodes = 0;
+    for (long at = 0; at < 80; at++) {
+        resolver_rig_t r;
+        ASSERT(rig_up(&r, 0x110000u));
+        firc_app_set_svc_listener(r.app, count_svc, NULL);
+        firc_app_set_route_listener(r.app, count_route, NULL);
+        int fds[2];
+        ASSERT_EQ(0, pipe(fds));
+        firc_log_set_output_floor(FIRC_LOG_WARN);
+        firc_log_set_fd(fds[1]);
+        g_svc_calls = g_route_calls = 0;
+        arm_from(0);
+        firc_app_republish_resolve_routes(r.app);
+        disarm();
+        for (int tick = 0; tick < 4; tick++) {
+            arm(at);
+            firc_app_retry_owed(r.app, false);
+            disarm();
+        }
+        bool dropped = !fetch_entry_with(r.router, 0x110000u | FIRC_MARK_HANDLED);
+        int svc = g_svc_calls, route = g_route_calls;
+        firc_app_retry_owed(r.app, false);
+        bool back = fetch_entry_with(r.router, 0x110000u | FIRC_MARK_HANDLED);
+        arm_from(0);
+        firc_app_republish_resolve_routes(r.app);
+        disarm();
+        firc_app_retry_owed(r.app, false);
+        firc_log_set_fd(STDOUT_FILENO);
+        firc_log_set_output_floor(FIRC_LOG_ERROR);
+        close(fds[1]);
+        int warned = log_count(fds[0], said);
+        close(fds[0]);
+        rig_down(&r);
+        ASSERT(back);
+        if (!dropped) { continue; }
+        episodes++;
+        ASSERT_EQ(1, svc);
+        ASSERT_EQ(1, route);
+        ASSERT_EQ(2, warned);
+    }
+    ASSERTm("no shortage dropped the route -- the test proves nothing", episodes > 0);
+    PASS();
+}
+
+TEST a_resolver_shortage_never_leaves_a_retired_mark_unforgotten(void) {
+    const uint32_t old_mark = 0x110000u | FIRC_MARK_HANDLED;
+    long seen_any = 0;
+    for (long at = 0; at < 80; at++) {
+        resolver_rig_t r;
+        ASSERT(rig_up(&r, 0x110000u));
+        ASSERT(fetch_entry_with(r.router, old_mark));
+        firc_app_via_route_t now;
+        via_one(&now, "tun1", 0x220000u, true);
+        g_watch_mark = old_mark;
+        g_watch_doh = g_watch_dot = false;
+        arm(at);
+        firc_app_set_via_routes(r.app, &now, 1);
+        long seen = intercepted();
+        disarm();
+        firc_app_retry_owed(r.app, false);
+        bool doh = g_watch_doh, dot = g_watch_dot;
+        bool stale = fetch_entry_with(r.router, old_mark);
+        g_watch_mark = 0;
+        rig_down(&r);
+        if (seen > at) { seen_any++; }
+        ASSERT_FALSE(stale);
+        ASSERT(doh);
+        ASSERT(dot);
+        if (seen <= at) { break; }
+    }
+    ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_any > 0);
+    PASS();
+}
+
+static int g_told_targets;
+
+static void count_targets(void *ud, const char (*targets)[22], size_t n) {
+    (void)ud;
+    (void)targets;
+    (void)n;
+    g_told_targets++;
+}
+
+TEST a_list_target_tell_that_ran_out_of_memory_is_told_again(void) {
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    firc_app_deps_t deps = {.cfg = &cfg};
+    firc_app_t *app = firc_app_create(&deps);
+    ASSERT(app != NULL);
+    firc_group_t *g = firc_group_new();
+    g->id = (firc_id_t){{7, 7, 7, 7}};
+    ASSERT_EQ(FIRC_OK, firc_strset(&g->name, "g"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&g->iface, "eth0"));
+    firc_group_list_t *l = test_group_add_list_at(g, "https://x.example/l");
+    ASSERT(l != NULL);
+    snprintf(l->fetch_via, sizeof l->fetch_via, "%s", "tun1");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(app, g));
+    g_told_targets = 0;
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    firc_log_set_output_floor(FIRC_LOG_WARN);
+    firc_log_set_fd(fds[1]);
+    arm_from(0);
+    firc_app_set_list_targets_listener(app, count_targets, NULL);
+    firc_app_retry_owed(app, false);
+    disarm();
+    int failed = g_told_targets;
+    firc_app_retry_owed(app, false);
+    int owed = g_told_targets;
+    firc_app_retry_owed(app, false);
+    int settled = g_told_targets;
+    arm_from(0);
+    firc_app_retry_owed(app, true);
+    disarm();
+    firc_app_retry_owed(app, false);
+    firc_log_set_fd(STDOUT_FILENO);
+    firc_log_set_output_floor(FIRC_LOG_ERROR);
+    close(fds[1]);
+    char log[4096];
+    ssize_t got = read(fds[0], log, sizeof log - 1);
+    close(fds[0]);
+    log[got > 0 ? got : 0] = '\0';
+    int warned = 0;
+    for (const char *at = log; (at = strstr(at, "the fetch routes of the lists are not updated")) != NULL; at++) {
+        warned++;
+    }
+    firc_app_set_list_targets_listener(app, NULL, NULL);
+    firc_app_destroy(app);
+    firc_config_clear(&cfg);
+    ASSERT_EQ(0, failed);
+    ASSERT_EQ(1, owed);
+    ASSERT_EQ(1, settled);
+    ASSERT_EQ(2, warned);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1122,5 +1481,11 @@ int main(int argc, char **argv) {
     RUN_TEST(a_flush_that_cannot_be_queued_closes_at_once);
     RUN_TEST(adding_many_wildcards_reallocates_logarithmically);
     RUN_TEST(an_answer_that_cannot_be_held_is_servfail_never_the_name_asked);
+    RUN_TEST(a_fetch_route_that_cannot_be_recorded_hands_out_no_stale_mark);
+    RUN_TEST(a_fetch_route_that_cannot_be_republished_leaves_no_resolver_entry);
+    RUN_TEST(a_dropped_fetch_route_forgets_its_marks_and_comes_back_after_the_shortage);
+    RUN_TEST(a_list_target_tell_that_ran_out_of_memory_is_told_again);
+    RUN_TEST(a_lasting_resolver_shortage_retries_only_the_rebuild_and_says_so_once);
+    RUN_TEST(a_resolver_shortage_never_leaves_a_retired_mark_unforgotten);
     GREATEST_MAIN_END();
 }
