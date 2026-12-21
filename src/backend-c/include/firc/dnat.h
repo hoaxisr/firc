@@ -14,6 +14,7 @@ typedef bool (*firc_dnat_routed_fn)(const char *group_id, void *ud);
  * nat/PREROUTING must already be a patch chain (firc_netfilter_register_base_chains), else FIRC_ERR_STATE. */
 firc_err_t firc_dnat_build_rules(firc_ipt_t *ipt, const char *chain_prefix,
                                  const firc_fakeip_snapshot_t *snap,
-                                 firc_dnat_routed_fn routed, void *routed_ud);
+                                 firc_dnat_routed_fn routed, void *routed_ud, bool same);
+size_t firc_dnat_walks_for_test(void);
 
 #endif /* FIRC_DNAT_H */

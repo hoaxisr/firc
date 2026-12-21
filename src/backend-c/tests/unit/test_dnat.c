@@ -86,7 +86,7 @@ TEST a_resolved_mapping_becomes_one_host_rule(void) {
     {
         firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
         ASSERT(snap_ != NULL);
-        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL));
+        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL, false));
         ASSERT_EQ(FIRC_OK, mark_group(ipt, snap_, "g1", 1));
         firc_fakeip_snapshot_free(snap_);
     }
@@ -120,7 +120,7 @@ TEST an_unresolved_mapping_contributes_no_rule(void) {
     {
         firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
         ASSERT(snap_ != NULL);
-        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL));
+        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL, false));
         ASSERT_EQ(FIRC_OK, mark_group(ipt, snap_, "g1", 1));
         firc_fakeip_snapshot_free(snap_);
     }
@@ -156,7 +156,7 @@ TEST each_family_gets_only_its_own_rules(void) {
     {
         firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
         ASSERT(snap_ != NULL);
-        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(i4, "FIRC_", snap_, NULL, NULL));
+        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(i4, "FIRC_", snap_, NULL, NULL, false));
         ASSERT_EQ(FIRC_OK, mark_group(i4, snap_, "g1", 1));
         firc_fakeip_snapshot_free(snap_);
     }
@@ -168,7 +168,7 @@ TEST each_family_gets_only_its_own_rules(void) {
     {
         firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
         ASSERT(snap_ != NULL);
-        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(i6, "FIRC_", snap_, NULL, NULL));
+        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(i6, "FIRC_", snap_, NULL, NULL, false));
         ASSERT_EQ(FIRC_OK, mark_group(i6, snap_, "g1", 1));
         firc_fakeip_snapshot_free(snap_);
     }
@@ -226,7 +226,7 @@ TEST every_resolved_mapping_gets_its_own_rule(void) {
     {
         firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
         ASSERT(snap_ != NULL);
-        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL));
+        ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL, false));
         ASSERT_EQ(FIRC_OK, mark_group(ipt, snap_, "g1", 1));
         firc_fakeip_snapshot_free(snap_);
     }
@@ -265,7 +265,7 @@ TEST a_reclaimed_pair_keeps_its_rule_beside_the_other_groups_pair(void) {
     firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(f), "FIRC_");
     firc_netfilter_register_base_chains(ipt, NULL);
     firc_fakeip_snapshot_t *snap_ = firc_fakeip_snapshot_take(pool);
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap_, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap_, "g1", 1));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap_, "g2", 2));
     firc_fakeip_snapshot_free(snap_);
@@ -288,7 +288,7 @@ TEST without_a_pool_only_the_chain_is_staged(void) {
     firc_fake_ipt_t *f = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
     firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(f), "FIRC_");
     firc_netfilter_register_base_chains(ipt, NULL);
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", NULL, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", NULL, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
 
     ASSERT(firc_fake_ipt_chain_exists(f, "nat", "FIRC_DNAT"));
@@ -325,7 +325,7 @@ TEST every_entry_of_a_name_gets_its_own_rule_and_a_v6_only_entry_none(void) {
     firc_netfilter_register_base_chains(ipt, NULL);
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
     ASSERT(snap != NULL);
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap, "g1", 1));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
     ASSERT_EQ_FMTm("three v4 reals, three rules; the entries holding only a v6 real have none",
@@ -365,7 +365,7 @@ TEST only_a_routed_groups_mappings_are_rewritten(void) {
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
     ASSERT(snap != NULL);
 
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, only_g1, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, only_g1, NULL, false));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap, "g1", 1));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
     const char *want1[] = {"-d", d1, "-m", "mark", "--mark", "0x40000000/0x40000000", "-j", "DNAT", "--to-destination", "93.184.216.34"};
@@ -377,7 +377,7 @@ TEST only_a_routed_groups_mappings_are_rewritten(void) {
     ASSERTm("the guarded jump is there either way", has_rule(f, "nat", "PREROUTING", jump, 4));
 
     ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt, NULL));
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap, "g1", 1));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap, "g2", 2));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
@@ -403,7 +403,7 @@ TEST the_dnat_jump_joins_what_others_staged_in_prerouting(void) {
     ASSERT_EQ(FIRC_OK, firc_ipt_insert(ipt, "nat", "PREROUTING", 1, other, 2));
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
     ASSERT(snap != NULL);
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
     static const char *jump[] = {"-d", "198.18.0.0/15", "-j", "FIRC_DNAT"};
     ASSERT(has_rule(f, "nat", "PREROUTING", jump, 4));
@@ -423,7 +423,7 @@ TEST dnat_without_the_base_chain_is_refused(void) {
     firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(f), "FIRC_");
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
     ASSERT(snap != NULL);
-    ASSERT_EQ(FIRC_ERR_STATE, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL));
+    ASSERT_EQ(FIRC_ERR_STATE, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL, false));
     firc_fakeip_snapshot_free(snap);
     firc_ipt_free(ipt);
     firc_fakeip_free(pool);
@@ -459,7 +459,7 @@ TEST a_wiped_mangle_leaves_only_conditional_dnat(void) {
     firc_netfilter_register_base_chains(ipt, NULL);
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
     ASSERT(snap != NULL);
-    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_dnat_build_rules(ipt, "FIRC_", snap, NULL, NULL, false));
     ASSERT_EQ(FIRC_OK, mark_group(ipt, snap, "g1", 1));
     firc_fakeip_snapshot_free(snap);
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
@@ -535,7 +535,7 @@ static firc_fake_ipt_t *commit_pool(firc_fakeip_t *pool, firc_ipt_proto_t proto,
     firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(f), "FIRC_");
     firc_netfilter_register_base_chains(ipt, NULL);
     firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
-    if (snap == NULL || firc_dnat_build_rules(ipt, "FIRC_", snap, routed, NULL) != FIRC_OK ||
+    if (snap == NULL || firc_dnat_build_rules(ipt, "FIRC_", snap, routed, NULL, false) != FIRC_OK ||
         mark_group(ipt, snap, "g1", 1) != FIRC_OK || mark_group(ipt, snap, "g2", 2) != FIRC_OK ||
         firc_ipt_commit(ipt) != FIRC_OK) {
         firc_ipt_free(ipt);

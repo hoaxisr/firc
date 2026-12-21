@@ -21,6 +21,7 @@
 #include "fake_xtables.h"
 
 #include "firc/app.h"
+#include "firc/dnat.h"
 #include "firc/events.h"
 #include "firc/fakeip.h"
 #include "firc/log.h"
@@ -1642,6 +1643,126 @@ TEST a_tunnel_group_with_a_port_gets_its_redirect(void) {
     PASS();
 }
 
+static size_t g_pushes, g_pushed_pairs;
+
+static void count_push(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next, void *ud) {
+    (void)prev;
+    (void)ud;
+    g_pushes++;
+    g_pushed_pairs = next->n;
+}
+
+static void sink_on(tun_rig_t *r) {
+    static const firc_app_ktcp_sink_t sink = {.pushed = count_push};
+    g_pushes = g_pushed_pairs = 0;
+    firc_app_set_ktcp_sink(r->app, &sink);
+}
+
+TEST a_pass_over_the_same_pool_and_groups_walks_no_addresses(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
+    ASSERT(tun_rig_up(&r));
+    sink_on(&r);
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", NULL, &f1));
+    set_port(&r, 3, 3603);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)1, g_pushed_pairs, "%zu");
+    size_t walks = firc_dnat_walks_for_test(), pushes = g_pushes;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT(walks, firc_dnat_walks_for_test(), "%zu");
+    ASSERT_EQ_FMT(pushes, g_pushes, "%zu");
+    ASSERT(dnat_of(&r, &f1));
+    ASSERT_EQ_FMT((size_t)1, firc_app_ktcp_image(r.app)->n, "%zu");
+
+    ASSERT(add_tun_group(&r, 2, "tunvless3", "b.example", NULL, &f2));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT(dnat_of(&r, &f1) && dnat_of(&r, &f2));
+    ASSERT_EQ_FMT((size_t)2, g_pushed_pairs, "%zu");
+    tun_rig_down(&r);
+    PASS();
+}
+
+TEST a_moved_address_of_the_same_group_is_written_and_pushed(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0};
+    ASSERT(tun_rig_up(&r));
+    sink_on(&r);
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", NULL, &f1));
+    set_port(&r, 3, 3603);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(tag_id(1), gid);
+    const firc_ip_t moved = {{93, 184, 216, 77}, 4};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_set_real(r.pool, "a.example", gid, &moved));
+    ASSERT_EQ(FIRC_OK, firc_app_refresh_pool_snapshot(r.app));
+    size_t pushes = g_pushes;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    static const char *want[] = {"-d", "198.18.0.1/32", "-m", "mark", "--mark", "0x40000000/0x40000000",
+                                 "-j", "DNAT", "--to-destination", "93.184.216.77"};
+    ASSERT_EQ_FMT((size_t)1, count_rule(r.fake, "nat", "FIRC_DNAT", want, 10), "%zu");
+    ASSERT_EQ_FMT(pushes + 1, g_pushes, "%zu");
+    ASSERT_EQ(77, firc_app_ktcp_image(r.app)->v[0].real[3]);
+    tun_rig_down(&r);
+    PASS();
+}
+
+TEST a_group_leaving_over_the_same_pool_takes_its_addresses_along(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
+    ASSERT(tun_rig_up(&r));
+    sink_on(&r);
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", NULL, &f1));
+    ASSERT(add_tun_group(&r, 2, "tunvless3", "b.example", NULL, &f2));
+    set_port(&r, 3, 3603);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(dnat_of(&r, &f1) && dnat_of(&r, &f2));
+    firc_ruleset_set_pass(firc_app_find_group_by_id(r.app, tag_id(2)), FIRC_RULESET_PASS_LEFT_OUT);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT(dnat_of(&r, &f1));
+    ASSERT_FALSE(dnat_of(&r, &f2));
+    ASSERT_EQ_FMT((size_t)1, g_pushed_pairs, "%zu");
+    tun_rig_down(&r);
+    PASS();
+}
+
+TEST a_tunnel_device_change_over_the_same_pool_moves_its_pairs(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0};
+    ASSERT(tun_rig_up(&r));
+    sink_on(&r);
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", NULL, &f1));
+    set_port(&r, 3, 3603);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)1, g_pushed_pairs, "%zu");
+    set_port(&r, 3, 0);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT_EQ_FMT((size_t)0, g_pushed_pairs, "%zu");
+    set_port(&r, 3, 3603);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT_EQ_FMT((size_t)1, g_pushed_pairs, "%zu");
+    tun_rig_down(&r);
+    PASS();
+}
+
+TEST a_refused_pass_walks_the_addresses_again(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
+    ASSERT(tun_rig_up(&r));
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", NULL, &f1));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(add_tun_group(&r, 2, "tunvless3", "b.example", NULL, &f2));
+    firc_cancel_t *cancel = firc_cancel_new();
+    firc_cancel_raise(cancel);
+    ASSERT_EQ(FIRC_ERR_CANCELED, firc_app_rebuild_netfilter_kind(r.app, cancel, false));
+    firc_cancel_free(cancel);
+    ASSERT_FALSE(dnat_of(&r, &f2));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
+    ASSERT(dnat_of(&r, &f1) && dnat_of(&r, &f2));
+    tun_rig_down(&r);
+    PASS();
+}
+
 /* Catches: TCP blackholed while the port is unknown: a REDIRECT staged with no port, or the DNAT dropped. */
 TEST no_port_no_redirect_and_dnat_stays(void) {
     tun_rig_t r;
@@ -2208,6 +2329,11 @@ int main(int argc, char **argv) {
     RUN_TEST(the_start_clean_retries_a_lost_race);
     RUN_TEST(the_start_clean_does_not_retry_a_refusal);
     RUN_TEST(a_tunnel_group_with_a_port_gets_its_redirect);
+    RUN_TEST(a_pass_over_the_same_pool_and_groups_walks_no_addresses);
+    RUN_TEST(a_moved_address_of_the_same_group_is_written_and_pushed);
+    RUN_TEST(a_group_leaving_over_the_same_pool_takes_its_addresses_along);
+    RUN_TEST(a_tunnel_device_change_over_the_same_pool_moves_its_pairs);
+    RUN_TEST(a_refused_pass_walks_the_addresses_again);
     RUN_TEST(no_port_no_redirect_and_dnat_stays);
     RUN_TEST(a_left_out_group_gets_no_redirect);
     RUN_TEST(a_missing_redirect_target_keeps_nat_written);

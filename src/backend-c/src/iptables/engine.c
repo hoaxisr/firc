@@ -20,6 +20,7 @@ static const char *const k_builtin[N_TABLES][6] = {
 typedef struct reg {
     char *chain;
     bool patch;
+    bool borrowed;
     firc_xt_block_t block;
     firc_xt_patch_op_t *ops;
     size_t n_ops, cap_ops;
@@ -72,7 +73,7 @@ static void block_start(const firc_ipt_t *ipt, firc_xt_block_t *b) {
 
 static void reg_clear(reg_t *r) {
     free(r->chain);
-    firc_xt_block_free(&r->block);
+    if (!r->borrowed) { firc_xt_block_free(&r->block); }
     for (size_t i = 0; i < r->n_ops; i++) { firc_ipt_rule_free(r->ops[i].rule); }
     free(r->ops);
     memset(r, 0, sizeof(*r));
@@ -125,6 +126,17 @@ static reg_t *find_reg(const regs_t *t, const char *chain) {
     return NULL;
 }
 
+static void written_drop(firc_ipt_t *ipt, int ti) {
+    regs_t *staged = &ipt->staged[ti], *written = &ipt->written[ti];
+    for (size_t i = 0; i < staged->n; i++) {
+        reg_t *w = staged->v[i].borrowed ? find_reg(written, staged->v[i].chain) : NULL;
+        if (w == NULL) { continue; }
+        w->borrowed = true;
+        staged->v[i].borrowed = false;
+    }
+    regs_clear(written);
+}
+
 static firc_err_t register_chain(firc_ipt_t *ipt, const char *table, const char *chain, bool patch) {
     int ti = table_index(table);
     if (ipt == NULL || ti < 0 || chain == NULL) { return FIRC_ERR_INVAL; }
@@ -163,6 +175,17 @@ firc_err_t firc_ipt_register_chain_patch(firc_ipt_t *ipt, const char *table, con
 }
 firc_err_t firc_ipt_register_chain_override(firc_ipt_t *ipt, const char *table, const char *chain) {
     return register_chain(ipt, table, chain, false);
+}
+
+bool firc_ipt_stage_written(firc_ipt_t *ipt, const char *table, const char *chain) {
+    int ti = table_index(table);
+    if (ipt == NULL || ti < 0 || chain == NULL) { return false; }
+    const reg_t *w = find_reg(&ipt->written[ti], chain);
+    if (w == NULL || w->patch || register_chain(ipt, table, chain, false) != FIRC_OK) { return false; }
+    reg_t *r = find_reg(&ipt->staged[ti], chain);
+    r->block = w->block;
+    r->borrowed = true;
+    return true;
 }
 
 static void say_refused(firc_ipt_t *ipt, const char *table, const char *chain, const firc_ipt_rule_t *rule) {
@@ -207,7 +230,7 @@ static firc_err_t rule_op(firc_ipt_t *ipt, const char *table, const char *chain,
                           const char *const *args, size_t n_args) {
     int ti = table_index(table);
     reg_t *r = ipt == NULL || ti < 0 || chain == NULL ? NULL : find_reg(&ipt->staged[ti], chain);
-    if (r == NULL) { return FIRC_ERR_STATE; }
+    if (r == NULL || r->borrowed) { return FIRC_ERR_STATE; }
     firc_ipt_rule_t *rule = firc_ipt_rule_new(args, n_args);
     if (rule == NULL) { return FIRC_ERR_NOMEM; }
     firc_err_t err;
@@ -242,13 +265,14 @@ firc_err_t firc_ipt_append_dnat(firc_ipt_t *ipt, const char *table, const char *
                                 const uint8_t *real) {
     int ti = table_index(table);
     reg_t *r = ipt == NULL || ti < 0 || chain == NULL ? NULL : find_reg(&ipt->staged[ti], chain);
-    if (r == NULL) { return FIRC_ERR_STATE; }
+    if (r == NULL || r->borrowed) { return FIRC_ERR_STATE; }
     if (r->patch) { return FIRC_ERR_INVAL; }
     return firc_xt_block_add_dnat(&r->block, ipt->fam, fake, real);
 }
 
 static bool reg_equal(const reg_t *a, const reg_t *b) {
     if (strcmp(a->chain, b->chain) != 0 || a->patch != b->patch) { return false; }
+    if (a->borrowed) { return true; }
     if (!a->patch) { return firc_xt_block_equal(&a->block, &b->block); }
     if (a->n_ops != b->n_ops) { return false; }
     for (size_t i = 0; i < a->n_ops; i++) {
@@ -575,7 +599,7 @@ static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
     for (int t = 0; t < N_TABLES; t++) {
         if (ipt->known[t] && !firc_xt_shape_is(ipt->xt, k_tables[t], &ipt->shape[t])) {
             FIRC_DEBUG("x_tables %s %s: changed since firc wrote it, read again", fam_name(ipt), k_tables[t]);
-            regs_clear(&ipt->written[t]);
+            written_drop(ipt, t);
             ipt->known[t] = false;
         }
     }
@@ -608,7 +632,7 @@ static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
             ipt->refused_table = k_tables[t];
             break;
         }
-        regs_clear(&ipt->written[t]);
+        written_drop(ipt, t);
         if (steps[s].part) {
             ipt->written[t] = part;
             memset(&part, 0, sizeof(part));

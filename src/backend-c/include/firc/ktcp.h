@@ -15,6 +15,7 @@
 #define FIRC_KTCP_CMD_LINES 4096
 
 typedef struct {
+    uint32_t seq;
     uint8_t dev;
     uint8_t fake[4];
     uint8_t real[16];

@@ -56,7 +56,7 @@ static firc_err_t stage(firc_ipt_t *const ipt[2], const firc_fakeip_t *pool, con
             if (!firc_mark_for_field(g + 1u, &mark)) { return FIRC_ERR_INVAL; }
             err = firc_ipset_to_link_build_rules(ipt[f], chain, "nwg1", mark, g + 1u, snap, gid);
         }
-        if (err == FIRC_OK) { err = firc_dnat_build_rules(ipt[f], "FIRC_", snap, NULL, NULL); }
+        if (err == FIRC_OK) { err = firc_dnat_build_rules(ipt[f], "FIRC_", snap, NULL, NULL, false); }
     }
     (void)pool;
     return err;
@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     firc_log_set_fd(STDERR_FILENO);
-    firc_log_set_level(FIRC_LOG_DEBUG);
+    firc_log_set_output_floor(FIRC_LOG_DEBUG);
     firc_fakeip_cfg_t c;
     memset(&c, 0, sizeof(c));
     c.v4.base.len = 4;

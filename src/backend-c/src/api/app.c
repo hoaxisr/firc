@@ -163,6 +163,12 @@ typedef struct {
     bool stale;
 } clash_index_t;
 
+typedef struct staged_from {
+    uint64_t snap_no;
+    void *ids;
+    size_t len;
+} staged_from_t;
+
 struct firc_app {
     firc_lograte_t said_snapshot;
     firc_lograte_t said_pins;
@@ -205,10 +211,11 @@ struct firc_app {
     firc_dnsproxy_t *proxy;             /* borrowed, nullable */
     firc_doh_t *doh;
     firc_dot_t *dot;
-    /* a pass copies pool_snap into pass_snap at its start, so a mid-pass refresh never changes its view */
     pthread_mutex_t snap_mu;
     firc_fakeip_snapshot_t *pool_snap;      /* owned */
-    const firc_fakeip_snapshot_t *pass_snap; /* what the running pass reads */
+    const firc_fakeip_snapshot_t *pass_snap;
+    uint64_t pool_snap_no, pass_snap_no;
+    staged_from_t dnat_from, image_from, image_next;
     firc_fakeip_snapshot_t **retired;
     size_t n_retired;
     firc_dns_pipeline_t *pipeline;
@@ -357,6 +364,7 @@ struct firc_app {
     bool desync[FIRC_KTCP_DEVICES];
     char tun_names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     firc_ktcp_image_t pass_image;
+    bool pass_image_same;
     firc_ktcp_image_t last_image;
     firc_xt_acl_t acl_cached, pass_skip, last_skip;
     bool acl_known, acl_fail_said, acl_all_said;
@@ -406,12 +414,14 @@ firc_err_t firc_app_refresh_pool_snapshot(firc_app_t *app) {
     pthread_mutex_lock(&app->snap_mu);
     firc_fakeip_snapshot_t *old = app->pool_snap;
     app->pool_snap = fresh;
+    app->pool_snap_no++;
     bool in_use = old != NULL && old == app->pass_snap;
     if (in_use) {
         firc_fakeip_snapshot_t **grown =
             realloc(app->retired, (app->n_retired + 1) * sizeof(*grown));
-        if (grown == NULL) { /* can't remember it: keep the old one current and drop the fresh copy */
+        if (grown == NULL) {
             app->pool_snap = old;
+            app->pool_snap_no--;
             pthread_mutex_unlock(&app->snap_mu);
             firc_fakeip_snapshot_free(fresh);
             return FIRC_ERR_NOMEM;
@@ -440,6 +450,7 @@ const firc_fakeip_snapshot_t *firc_app_rules_snapshot(firc_app_t *app) {
 static uint64_t pass_snapshot_begin(firc_app_t *app) {
     pthread_mutex_lock(&app->snap_mu);
     app->pass_snap = app->pool_snap;
+    app->pass_snap_no = app->pool_snap_no;
     uint64_t gen = firc_fakeip_snapshot_gen(app->pass_snap);
     pthread_mutex_unlock(&app->snap_mu);
     return gen;
@@ -2043,6 +2054,9 @@ void firc_app_destroy(firc_app_t *app) {
     app->pool_snap = NULL;
     for (size_t i = 0; i < app->n_retired; i++) { firc_fakeip_snapshot_free(app->retired[i]); }
     free(app->retired);
+    free(app->dnat_from.ids);
+    free(app->image_from.ids);
+    free(app->image_next.ids);
     firc_ktcp_image_free(&app->pass_image);
     firc_ktcp_image_free(&app->last_image);
     for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { firc_pin_table_free(&app->pins[d]); }
@@ -4429,6 +4443,16 @@ static bool routed_has(const char *group_id, void *ud) {
     return r->n != 0 && bsearch(group_id, r->ids, r->n, sizeof(*r->ids), routed_id_cmp) != NULL;
 }
 
+static bool from_same(const staged_from_t *f, uint64_t snap_no, const void *ids, size_t len) {
+    return f->ids != NULL && f->snap_no == snap_no && f->len == len &&
+           (len == 0 || memcmp(f->ids, ids, len) == 0);
+}
+
+static void from_set(staged_from_t *f, uint64_t snap_no, void *ids, size_t len) {
+    free(f->ids);
+    *f = (staged_from_t){snap_no, ids, len};
+}
+
 static bool staged_in_pass(const firc_ruleset_t *rs, const firc_ruleset_t *skip) {
     return rs != skip && firc_ruleset_pass(rs) != FIRC_RULESET_PASS_LEFT_OUT && firc_ruleset_routed(rs);
 }
@@ -4445,18 +4469,12 @@ typedef struct {
     firc_err_t err;
 } image_walk_t;
 
-static int redir_id_cmp(const void *a, const void *b) {
-    return strcmp(((const redir_id_t *)a)->id, ((const redir_id_t *)b)->id);
-}
-
 static void image_add(void *ud, const char *group_id, const firc_ip_t *fake, const firc_ip_t *real) {
     image_walk_t *w = ud;
     if (w->err != FIRC_OK || group_id == NULL || fake == NULL || fake->len != 4 || real == NULL) {
         return;
     }
-    redir_id_t key = {.dev = 0};
-    snprintf(key.id, sizeof(key.id), "%s", group_id);
-    const redir_id_t *hit = bsearch(&key, w->ids, w->n, sizeof(*w->ids), redir_id_cmp);
+    const redir_id_t *hit = bsearch(group_id, w->ids, w->n, sizeof(*w->ids), routed_id_cmp);
     if (hit == NULL) { return; }
     if (w->app->pass_image.n >= FIRC_KTCP_MAP_MAX) {
         if (!w->app->ktcp_cap_said) {
@@ -4476,6 +4494,8 @@ static void image_pair(void *ud, const char *group_id, unsigned family, const fi
 
 static firc_err_t stage_redir(firc_app_t *app, const firc_ruleset_t *skip, const char *prefix, bool full) {
     firc_ktcp_image_free(&app->pass_image);
+    app->pass_image_same = false;
+    from_set(&app->image_next, 0, NULL, 0);
     app->pass_off = FIRC_KTCP_OFF_NONE;
     if (app->ipt4 == NULL) { return FIRC_OK; }
     firc_redir_group_t *groups = NULL;
@@ -4555,12 +4575,17 @@ static firc_err_t stage_redir(firc_app_t *app, const firc_ruleset_t *skip, const
     firc_err_t err = firc_redir_build_rules(app->ipt4, prefix, groups, n, (const char (*)[16])app->pass_skip.iface,
                                             app->pass_skip.n);
     if (err == FIRC_OK && n > 0 && app->pass_snap != NULL) {
-        qsort(ids, n, sizeof(*ids), redir_id_cmp);
-        image_walk_t w = {.app = app, .ids = ids, .n = n, .err = FIRC_OK};
-        firc_fakeip_snapshot_walk(app->pass_snap, image_pair, &w);
-        firc_fakeip_snapshot_cross_walk(app->pass_snap, image_add, &w);
-        err = w.err;
-        firc_ktcp_image_sort(&app->pass_image);
+        qsort(ids, n, sizeof(*ids), routed_id_cmp);
+        app->pass_image_same = from_same(&app->image_from, app->pass_snap_no, ids, n * sizeof(*ids));
+        if (!app->pass_image_same) {
+            image_walk_t w = {.app = app, .ids = ids, .n = n, .err = FIRC_OK};
+            firc_fakeip_snapshot_walk(app->pass_snap, image_pair, &w);
+            firc_fakeip_snapshot_cross_walk(app->pass_snap, image_add, &w);
+            err = w.err;
+            firc_ktcp_image_sort(&app->pass_image);
+        }
+        from_set(&app->image_next, app->pass_snap_no, ids, n * sizeof(*ids));
+        ids = NULL;
     }
     free(groups);
     free(ids);
@@ -4950,7 +4975,6 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
     err = firc_app_stage_pool_reject(app);
     if (err != FIRC_OK) { return err; }
 
-    /* every mapping from this pass's snapshot, routed groups only; a non-routed group dies on the unreachable route */
     const char *prefix = app->cfg->app.netfilter.iptables.chain_prefix;
     routed_ids_t routed = {NULL, 0};
     if (app->n_rulesets != 0) {
@@ -4963,37 +4987,46 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
         }
     }
     if (routed.n > 1) { qsort(routed.ids, routed.n, sizeof(*routed.ids), routed_id_cmp); }
+    size_t routed_len = routed.n * sizeof(*routed.ids);
+    bool same = from_same(&app->dnat_from, app->pass_snap_no, routed.ids, routed_len);
+    from_set(&app->dnat_from, 0, NULL, 0);
     if (app->ipt4 && app->pass_snap) {
-        err = firc_dnat_build_rules(app->ipt4, prefix, app->pass_snap, routed_has, &routed);
+        err = firc_dnat_build_rules(app->ipt4, prefix, app->pass_snap, routed_has, &routed, same);
     }
     if (err == FIRC_OK && app->ipt6 && app->pass_snap) {
-        err = firc_dnat_build_rules(app->ipt6, prefix, app->pass_snap, routed_has, &routed);
+        err = firc_dnat_build_rules(app->ipt6, prefix, app->pass_snap, routed_has, &routed, same);
     }
-    free(routed.ids);
-    if (err != FIRC_OK) { return err; }
+    if (err != FIRC_OK) { goto out; }
     err = stage_redir(app, skip, prefix, full);
-    if (err != FIRC_OK) { return err; }
+    if (err != FIRC_OK) { goto out; }
     err = stage_mss(app, skip, prefix);
-    if (err != FIRC_OK) { return err; }
+    if (err != FIRC_OK) { goto out; }
     err = stage_localmark(app, skip, prefix);
-    if (err != FIRC_OK) { return err; }
+    if (err != FIRC_OK) { goto out; }
 
-    if (firc_cancel_raised(cancel)) { return FIRC_ERR_CANCELED; }
+    if (firc_cancel_raised(cancel)) {
+        err = FIRC_ERR_CANCELED;
+        goto out;
+    }
 
     if (app->ipt4) {
         err = full ? firc_ipt_commit_full(app->ipt4) : firc_ipt_commit(app->ipt4);
         *refusal = firc_ipt_refusal(app->ipt4);
         app->refused_table = firc_ipt_refused_table(app->ipt4);
-        if (err != FIRC_OK) { return err; }
+        if (err != FIRC_OK) { goto out; }
     }
     if (app->ipt6) {
         err = full ? firc_ipt_commit_full(app->ipt6) : firc_ipt_commit(app->ipt6);
         *refusal = firc_ipt_refusal(app->ipt6);
         app->refused_table = firc_ipt_refused_table(app->ipt6);
         app->refused_v6 = true;
-        if (err != FIRC_OK) { return err; }
+        if (err != FIRC_OK) { goto out; }
     }
+    from_set(&app->dnat_from, app->pass_snap_no, routed.ids, routed_len);
     return FIRC_OK;
+out:
+    free(routed.ids);
+    return err;
 }
 
 static void say_pass_group(bool out, const firc_ruleset_t *rs) {
@@ -6869,6 +6902,7 @@ typedef struct committed_report {
     bool full;
     uint64_t ticket;
     firc_ktcp_image_t image;
+    bool image_same;
     firc_xt_acl_t skip;
     firc_ktcp_off_t off;
     bool sets_failed;
@@ -6898,9 +6932,8 @@ static void drop_report(void *ud) {
 static void on_committed_posted(firc_loop_t *loop, void *ud) {
     (void)loop;
     committed_report_t *r = ud;
-    r->app->owed_full_sweep = false; /* a report landed, so whatever was owed is paid; the next failure is a new one */
-    /* map first, so a released answer finds its pair sent; answers before the sweep, which blocks on netlink */
-    push_image(r->app, &r->image);
+    r->app->owed_full_sweep = false;
+    if (!r->image_same) { push_image(r->app, &r->image); }
     take_skip(r->app, &r->skip, r->off);
     firc_app_pass_committed(r->app, r->gen);
     if (r->full) { sweep_fail_open_flows(r->app); }
@@ -6911,12 +6944,19 @@ static void on_committed_posted(firc_loop_t *loop, void *ud) {
     drop_report(r);
 }
 
+static void image_landed(firc_app_t *app, bool landed) {
+    from_set(&app->image_from, 0, NULL, 0);
+    if (!landed) { return; }
+    app->image_from = app->image_next;
+    app->image_next = (staged_from_t){0};
+}
+
 static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, firc_ktcp_image_t *image,
                              const firc_xt_acl_t *skip, firc_ktcp_off_t off, bool sets_failed) {
     if (app->loop == NULL) {
-        /* no loop: the committer thread itself writes loop objects (pool, conntrack handle), all under nf_mu */
         if (app->nf_mu_ready) { pthread_mutex_lock(&app->nf_mu); }
-        push_image(app, image);
+        if (!app->pass_image_same) { push_image(app, image); }
+        image_landed(app, true);
         take_skip(app, skip, off);
         firc_app_pass_committed(app, gen);
         if (full) { sweep_fail_open_flows(app); }
@@ -6932,14 +6972,15 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
         r->full = full;
         r->ticket = ticket;
         r->image = *image;
+        r->image_same = app->pass_image_same;
         memset(image, 0, sizeof(*image));
         r->skip = *skip;
         r->off = off;
         r->sets_failed = sets_failed;
     }
-    if (r == NULL ||
-        firc_loop_post_with_drop(app->loop, on_committed_posted, r, drop_report) != FIRC_OK) {
-        /* nothing would report or schedule another pass, leaving every answer waiting out its deadline */
+    bool posted = r != NULL && firc_loop_post_with_drop(app->loop, on_committed_posted, r, drop_report) == FIRC_OK;
+    image_landed(app, posted);
+    if (!posted) {
         firc_ktcp_image_free(image);
         drop_report(r);
         if (full) {

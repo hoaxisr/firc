@@ -515,6 +515,168 @@ TEST a_nat_staging_over_marks_gone_unheard_is_refused(void) {
     PASS();
 }
 
+static firc_err_t pass_kept(firc_ipt_t *ipt, bool *kept, const char *post) {
+    (void)firc_ipt_register_chain_patch(ipt, "filter", "FORWARD");
+    (void)firc_ipt_register_chain_patch(ipt, "mangle", "PREROUTING");
+    (void)firc_ipt_register_chain_patch(ipt, "nat", "PREROUTING");
+    (void)firc_ipt_register_chain_patch(ipt, "nat", "POSTROUTING");
+    (void)add(ipt, "nat", "PREROUTING", "-d 198.18.0.0/15 -j FIRC_DNAT");
+    *kept = firc_ipt_stage_written(ipt, "nat", "FIRC_DNAT");
+    (void)firc_ipt_register_chain_override(ipt, "mangle", "FIRC_g1");
+    (void)add(ipt, "mangle", "FIRC_g1", "-d 198.18.0.0/24 -j MARK --set-xmark 0x40010000/0x40ff0000");
+    (void)add(ipt, "mangle", "PREROUTING", "-j FIRC_g1");
+    if (post != NULL) { (void)add(ipt, "nat", "POSTROUTING", post); }
+    return firc_ipt_commit(ipt);
+}
+
+static size_t lines_of(firc_fake_ipt_t *f, const char *table, const char *start) {
+    char *text = firc_fake_ipt_print(f, table);
+    size_t n = 0;
+    for (const char *at = text; at != NULL && (at = strstr(at, start)) != NULL; at++) { n++; }
+    free(text);
+    return n;
+}
+
+TEST a_chain_staged_as_written_is_skipped_with_its_table(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    ASSERT_EQ_FMT(FIRC_OK, pass(ipt, true, false), "%d");
+    char *before = order_of(f);
+    for (int i = 0; i < 3; i++) {
+        bool kept = false;
+        ASSERT_EQ_FMT(FIRC_OK, pass_kept(ipt, &kept, NULL), "%d");
+        ASSERT(kept);
+    }
+    char *after = order_of(f);
+    ASSERT_STR_EQ("", after + strlen(before));
+    ASSERT(has(f, "nat", A_DNAT));
+    free(before);
+    free(after);
+    firc_ipt_free(ipt);
+    PASS();
+}
+
+TEST a_chain_staged_as_written_survives_a_write_of_its_table(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    ASSERT_EQ_FMT(FIRC_OK, pass(ipt, true, false), "%d");
+    static const char *const post[] = {"-o nwg1 -j MASQUERADE", "-o nwg2 -j MASQUERADE"};
+    for (int i = 0; i < 2; i++) {
+        char *before = order_of(f), line[64];
+        bool kept = false;
+        ASSERT_EQ_FMT(FIRC_OK, pass_kept(ipt, &kept, post[i]), "%d");
+        ASSERT(kept);
+        char *after = order_of(f);
+        ASSERT_STR_EQ("nat\n", after + strlen(before));
+        snprintf(line, sizeof(line), "-A POSTROUTING %s", post[i]);
+        ASSERT(has(f, "nat", line));
+        ASSERT(has(f, "nat", A_DNAT));
+        ASSERT_EQ_FMT((size_t)1, lines_of(f, "nat", "-A FIRC_DNAT "), "%zu");
+        free(before);
+        free(after);
+    }
+    firc_ipt_free(ipt);
+    PASS();
+}
+
+TEST a_chain_staged_as_written_comes_back_after_an_unheard_rewrite(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    snap_t s;
+    ASSERT(take(f, "nat", &s));
+    ASSERT_EQ_FMT(FIRC_OK, pass(ipt, true, false), "%d");
+    ASSERT(firmware_rewrites(f, "nat", &s));
+    ASSERT_FALSE(has(f, "nat", A_DNAT));
+    bool kept = false;
+    ASSERT_EQ_FMT(FIRC_OK, pass_kept(ipt, &kept, NULL), "%d");
+    ASSERT(kept);
+    ASSERT(has(f, "nat", A_DNAT));
+    firc_ipt_free(ipt);
+    PASS();
+}
+
+TEST a_canceled_commit_keeps_the_written_chain_for_the_next(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    ASSERT_EQ_FMT(FIRC_OK, pass(ipt, true, false), "%d");
+    firc_cancel_t *cancel = firc_cancel_new();
+    firc_cancel_raise(cancel);
+    firc_ipt_set_cancel(ipt, cancel);
+    bool kept = false;
+    ASSERT_EQ_FMT(FIRC_ERR_CANCELED, pass_kept(ipt, &kept, "-o nwg1 -j MASQUERADE"), "%d");
+    ASSERT(kept);
+    firc_ipt_set_cancel(ipt, NULL);
+    kept = false;
+    ASSERT_EQ_FMT(FIRC_OK, pass_kept(ipt, &kept, "-o nwg1 -j MASQUERADE"), "%d");
+    ASSERT(kept);
+    ASSERT(has(f, "nat", A_DNAT));
+    firc_ipt_free(ipt);
+    firc_cancel_free(cancel);
+    PASS();
+}
+
+TEST a_chain_never_written_is_not_staged_as_written(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    ASSERT_FALSE(firc_ipt_stage_written(ipt, "nat", "FIRC_DNAT"));
+    ASSERT_EQ_FMT(FIRC_OK, pass(ipt, true, false), "%d");
+    ASSERT_FALSE(firc_ipt_stage_written(ipt, "nat", "FIRC_OTHER"));
+    ASSERT_FALSE(firc_ipt_stage_written(ipt, "nat", "PREROUTING"));
+    ASSERT(firc_ipt_stage_written(ipt, "nat", "FIRC_DNAT"));
+    const uint8_t fake[4] = {198, 18, 0, 6}, real[4] = {93, 184, 216, 40};
+    ASSERT_EQ_FMT(FIRC_ERR_STATE, firc_ipt_append_dnat(ipt, "nat", "FIRC_DNAT", fake, real), "%d");
+    ASSERT_EQ_FMT(FIRC_ERR_STATE, add(ipt, "nat", "FIRC_DNAT", "-j DROP"), "%d");
+    firc_ipt_free(ipt);
+    PASS();
+}
+
+static void second_chain(firc_ipt_t *ipt, unsigned g) {
+    char chain[16], jump[24], line[128];
+    snprintf(chain, sizeof(chain), "FIRC_g%u", g);
+    snprintf(jump, sizeof(jump), "-j FIRC_g%u", g);
+    snprintf(line, sizeof(line), "-d 198.18.%u.0/24 -j MARK --set-xmark 0x400%u0000/0x40ff0000", g - 1u, g);
+    (void)firc_ipt_register_chain_override(ipt, "mangle", chain);
+    (void)add(ipt, "mangle", chain, line);
+    (void)add(ipt, "mangle", "PREROUTING", jump);
+    const uint8_t fake[4] = {198, 18, (uint8_t)(g - 1u), 5}, real[4] = {93, 184, 216, (uint8_t)(30u + g)};
+    (void)firc_ipt_register_chain_override(ipt, "nat", "FIRC_MORE");
+    (void)add(ipt, "nat", "PREROUTING", "-d 198.18.0.0/15 -j FIRC_MORE");
+    (void)firc_ipt_append_dnat(ipt, "nat", "FIRC_MORE", fake, real);
+}
+
+TEST a_chain_staged_as_written_goes_into_both_nat_writes(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    base(ipt);
+    group(ipt, 1);
+    second_chain(ipt, 2);
+    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
+    char *before = order_of(f);
+    (void)firc_ipt_register_chain_patch(ipt, "filter", "FORWARD");
+    (void)firc_ipt_register_chain_patch(ipt, "mangle", "PREROUTING");
+    (void)firc_ipt_register_chain_patch(ipt, "nat", "PREROUTING");
+    (void)firc_ipt_register_chain_patch(ipt, "nat", "POSTROUTING");
+    (void)add(ipt, "nat", "PREROUTING", "-d 198.18.0.0/15 -j FIRC_DNAT");
+    ASSERT(firc_ipt_stage_written(ipt, "nat", "FIRC_DNAT"));
+    (void)firc_ipt_register_chain_override(ipt, "mangle", "FIRC_g1");
+    (void)add(ipt, "mangle", "FIRC_g1", "-d 198.18.0.0/24 -j MARK --set-xmark 0x40010000/0x40ff0000");
+    (void)add(ipt, "mangle", "PREROUTING", "-j FIRC_g1");
+    second_chain(ipt, 3);
+    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
+    char *after = order_of(f);
+    ASSERT_STR_EQ("nat\nmangle\nnat\n", after + strlen(before));
+    ASSERT(has(f, "nat", A_DNAT));
+    ASSERT_EQ_FMT((size_t)1, lines_of(f, "nat", "-A FIRC_MORE "), "%zu");
+    bool kept = false;
+    ASSERT_EQ_FMT(FIRC_OK, pass_kept(ipt, &kept, NULL), "%d");
+    ASSERT(kept);
+    ASSERT(has(f, "nat", A_DNAT));
+    free(before);
+    free(after);
+    firc_ipt_free(ipt);
+    PASS();
+}
+
 /* Catches: an unchanged staging skipped although the table it matches was rewritten unheard (the barrier, a group's marks, its DNAT stay gone). */
 TEST a_table_rewritten_unheard_is_written_again(void) {
     static const char *const tables[] = {"filter", "mangle", "nat"};
@@ -604,6 +766,12 @@ int main(int argc, char **argv) {
     RUN_TEST(a_mangle_rewritten_unheard_is_written_again_before_a_new_rewrite);
     RUN_TEST(a_nat_staging_over_marks_gone_unheard_is_refused);
     RUN_TEST(a_table_rewritten_unheard_is_written_again);
+    RUN_TEST(a_chain_staged_as_written_is_skipped_with_its_table);
+    RUN_TEST(a_chain_staged_as_written_survives_a_write_of_its_table);
+    RUN_TEST(a_chain_staged_as_written_comes_back_after_an_unheard_rewrite);
+    RUN_TEST(a_canceled_commit_keeps_the_written_chain_for_the_next);
+    RUN_TEST(a_chain_never_written_is_not_staged_as_written);
+    RUN_TEST(a_chain_staged_as_written_goes_into_both_nat_writes);
     RUN_TEST(an_untouched_table_stays_skipped);
     RUN_TEST(a_nat_rewritten_unheard_is_written_before_a_withdraw);
     GREATEST_MAIN_END();

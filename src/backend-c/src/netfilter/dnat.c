@@ -27,10 +27,10 @@ static void emit_mapping(void *ud, const char *group_id, unsigned family, const 
     emit_ctx_t *e = ud;
     (void)family;
     if (e->err != FIRC_OK || fake == NULL || fake->len != e->want_len) { return; }
-    if (e->routed != NULL && (group_id == NULL || !e->routed(group_id, e->routed_ud))) { return; }
     if (real == NULL || real->len != e->want_len) { return; }
     bool covered = kind == FIRC_FAKEIP_KIND_CF && firc_cf_contains(real);
     if (covered != e->covered_pass) { return; }
+    if (e->routed != NULL && (group_id == NULL || !e->routed(group_id, e->routed_ud))) { return; }
     e->err = firc_ipt_append_dnat(e->ipt, "nat", e->chain, fake->b, real->b);
 }
 
@@ -54,9 +54,13 @@ static void emit_range(void *ud, const char *group_id, unsigned family, const fi
     if (e->err == FIRC_OK) { e->err = firc_ipt_append(e->ipt, "nat", e->chain, udp, 14); }
 }
 
+static size_t g_walks;
+
+size_t firc_dnat_walks_for_test(void) { return g_walks; }
+
 firc_err_t firc_dnat_build_rules(firc_ipt_t *ipt, const char *chain_prefix,
                                  const firc_fakeip_snapshot_t *snap,
-                                 firc_dnat_routed_fn routed, void *routed_ud) {
+                                 firc_dnat_routed_fn routed, void *routed_ud, bool same) {
     if (ipt == NULL || chain_prefix == NULL) { return FIRC_ERR_INVAL; }
 
     char chain[128];
@@ -65,15 +69,14 @@ firc_err_t firc_dnat_build_rules(firc_ipt_t *ipt, const char *chain_prefix,
         return FIRC_ERR_INVAL;
     }
 
-    /* Override, not patch: a pass emits the whole chain, and patching it is quadratic. */
-    firc_err_t err = firc_ipt_register_chain_override(ipt, "nat", chain);
+    bool kept = same && firc_ipt_stage_written(ipt, "nat", chain);
+    firc_err_t err = kept ? FIRC_OK : firc_ipt_register_chain_override(ipt, "nat", chain);
     if (err != FIRC_OK) { return err; }
 
     bool v6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
     unsigned family = v6 ? FIRC_FAM_V6 : FIRC_FAM_V4;
     uint8_t want_len = v6 ? 16 : 4;
 
-    /* Without a pool the chain is staged empty for a later pass to fill. */
     if (snap != NULL) {
         firc_ip_t base;
         uint8_t prefix = 0;
@@ -88,6 +91,8 @@ firc_err_t firc_dnat_build_rules(firc_ipt_t *ipt, const char *chain_prefix,
             if (err != FIRC_OK) { return err; }
         }
 
+        if (kept) { return FIRC_OK; }
+        g_walks++;
         emit_ctx_t e = {.ipt = ipt, .chain = chain, .want_len = want_len, .err = FIRC_OK,
                         .family = family, .snap = snap, .routed = routed, .routed_ud = routed_ud};
         firc_fakeip_snapshot_walk_kind(snap, emit_mapping, &e);

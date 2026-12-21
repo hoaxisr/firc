@@ -14,7 +14,8 @@ firc_err_t firc_ktcp_image_add(firc_ktcp_image_t *im, uint8_t dev, const uint8_t
         im->v = v;
         im->cap = cap;
     }
-    firc_ktcp_pair_t *p = &im->v[im->n++];
+    firc_ktcp_pair_t *p = &im->v[im->n];
+    p->seq = (uint32_t)im->n++;
     p->dev = dev;
     memcpy(p->fake, fake, 4);
     memset(p->real, 0, sizeof(p->real));
@@ -29,106 +30,18 @@ static int key_cmp(const firc_ktcp_pair_t *a, const firc_ktcp_pair_t *b)
     return memcmp(a->fake, b->fake, 4);
 }
 
-static void swap(firc_ktcp_pair_t *v, size_t i, size_t j)
+static int order_cmp(const void *a, const void *b)
 {
-    firc_ktcp_pair_t t = v[i];
-    v[i] = v[j];
-    v[j] = t;
-}
-
-static void swap_range(firc_ktcp_pair_t *v, size_t a, size_t b, size_t n)
-{
-    for (size_t i = 0; i < n; i++) { swap(v, a + i, b + i); }
-}
-
-static void rotate(firc_ktcp_pair_t *v, size_t a, size_t m, size_t b)
-{
-    size_t i = m - a, j = b - m;
-    while (i != j) {
-        if (i > j) {
-            swap_range(v, m - i, m, j);
-            i -= j;
-        } else {
-            swap_range(v, m - i, m + j - i, i);
-            j -= i;
-        }
-    }
-    swap_range(v, m - i, m, i);
-}
-
-static void insertion_sort(firc_ktcp_pair_t *v, size_t a, size_t b)
-{
-    for (size_t i = a + 1; i < b; i++) {
-        for (size_t j = i; j > a && key_cmp(&v[j], &v[j - 1]) < 0; j--) { swap(v, j, j - 1); }
-    }
-}
-
-static void sym_merge(firc_ktcp_pair_t *v, size_t a, size_t m, size_t b)
-{
-    if (m - a == 1) {
-        size_t i = m, j = b;
-        while (i < j) {
-            size_t h = i + (j - i) / 2;
-            if (key_cmp(&v[h], &v[a]) < 0) {
-                i = h + 1;
-            } else {
-                j = h;
-            }
-        }
-        for (size_t k = a; k + 1 < i; k++) { swap(v, k, k + 1); }
-        return;
-    }
-    if (b - m == 1) {
-        size_t i = a, j = m;
-        while (i < j) {
-            size_t h = i + (j - i) / 2;
-            if (key_cmp(&v[m], &v[h]) >= 0) {
-                i = h + 1;
-            } else {
-                j = h;
-            }
-        }
-        for (size_t k = m; k > i; k--) { swap(v, k, k - 1); }
-        return;
-    }
-    size_t mid = a + (b - a) / 2, n = mid + m, start, r;
-    if (m > mid) {
-        start = n - b;
-        r = mid;
-    } else {
-        start = a;
-        r = m;
-    }
-    size_t p = n - 1;
-    while (start < r) {
-        size_t c = start + (r - start) / 2;
-        if (key_cmp(&v[p - c], &v[c]) >= 0) {
-            start = c + 1;
-        } else {
-            r = c;
-        }
-    }
-    size_t end = n - start;
-    if (start < m && m < end) { rotate(v, start, m, end); }
-    if (a < start && start < mid) { sym_merge(v, a, start, mid); }
-    if (mid < end && end < b) { sym_merge(v, mid, end, b); }
-}
-
-static void stable_sort(firc_ktcp_pair_t *v, size_t n)
-{
-    size_t block = 20, a = 0, b = block;
-    for (; b <= n; a = b, b += block) { insertion_sort(v, a, b); }
-    insertion_sort(v, a, n);
-    for (; block < n; block *= 2) {
-        for (a = 0, b = 2 * block; b <= n; a = b, b += 2 * block) { sym_merge(v, a, a + block, b); }
-        if (a + block < n) { sym_merge(v, a, a + block, n); }
-    }
+    const firc_ktcp_pair_t *x = a, *y = b;
+    int c = key_cmp(x, y);
+    if (c != 0) { return c; }
+    return x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
 void firc_ktcp_image_sort(firc_ktcp_image_t *im)
 {
     if (im->n < 2) { return; }
-    stable_sort(im->v, im->n);
+    qsort(im->v, im->n, sizeof(*im->v), order_cmp);
     size_t w = 0;
     for (size_t i = 0; i < im->n; i++) {
         if (i + 1 < im->n && key_cmp(&im->v[i], &im->v[i + 1]) == 0) { continue; }

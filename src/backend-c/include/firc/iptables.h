@@ -55,6 +55,8 @@ void firc_ipt_take_report(firc_ipt_t *ipt, char *out, size_t cap);
 firc_err_t firc_ipt_register_chain_patch(firc_ipt_t *ipt, const char *table, const char *chain);
 firc_err_t firc_ipt_register_chain_override(firc_ipt_t *ipt, const char *table, const char *chain);
 
+bool firc_ipt_stage_written(firc_ipt_t *ipt, const char *table, const char *chain);
+
 /* FIRC_ERR_STATE for an unregistered chain; FIRC_ERR_INVAL, said once, for a rule outside what firc writes. */
 firc_err_t firc_ipt_append(firc_ipt_t *ipt, const char *table, const char *chain, const char *const *args, size_t n_args);
 /* Patches only. */
