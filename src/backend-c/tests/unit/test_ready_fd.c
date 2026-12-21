@@ -49,7 +49,6 @@ TEST init_owns_descriptor_with_cloexec_and_nonblocking(void)
     ASSERT_EQ(-1, ready.fd);
     ASSERT_EQ(-1, fcntl(p[1], F_GETFD));
     ASSERT_EQ(EBADF, errno);
-    /* A second close is a no-op, and signalling a closed channel is an explicit error. */
     firc_ready_fd_close(&ready);
     ASSERT_EQ(FIRC_ERR_CLOSED, firc_ready_fd_signal(&ready));
     close(p[0]);
@@ -66,7 +65,6 @@ TEST init_rejects_standard_closed_and_read_only_descriptors(void)
 
     int p[2];
     ASSERT_EQ(0, pipe(p));
-    /* Read-only end: rejected and closed because init already took ownership. */
     ASSERT_EQ(FIRC_ERR_INVAL, firc_ready_fd_init(&ready, p[0]));
     ASSERT_EQ(-1, ready.fd);
     ASSERT_EQ(-1, fcntl(p[0], F_GETFD));

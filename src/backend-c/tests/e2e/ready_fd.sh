@@ -135,7 +135,6 @@ def kill_leftover(proc):
         proc.wait()
 
 
-# Success: one byte '1', then EOF, and only then the daemon serves its API.
 proc, ready_fd = spawn()
 try:
     data = read_until_eof(ready_fd, 30)
@@ -147,7 +146,6 @@ finally:
     os.close(ready_fd)
     kill_leftover(proc)
 
-# Fatal startup error before readiness: fd closes without a byte and the process exits non-zero.
 proc, ready_fd = spawn(config="/etc/firc/bad.conf")
 try:
     data = read_until_eof(ready_fd, 30)
@@ -158,7 +156,6 @@ finally:
     os.close(ready_fd)
     kill_leftover(proc)
 
-# A closed read end produces EPIPE: the daemon must survive (no SIGPIPE death) and keep serving.
 proc, ready_fd = spawn()
 os.close(ready_fd)
 try:
@@ -169,7 +166,6 @@ try:
 finally:
     kill_leftover(proc)
 
-# CLI validation: malformed or closed descriptors and the one-shot --purge are rejected with exit 2.
 for bad in ("abc", "999999"):
     result = subprocess.run(
         [FIRCD, "--config", CONFIG, "--ready-fd", bad],
