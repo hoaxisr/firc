@@ -309,6 +309,7 @@ jobs:
           sh tests/e2e/autolist.sh
           sh tests/e2e/dnsbusy.sh
           sh tests/e2e/linkaddr.sh
+          sh tests/e2e/ready_fd.sh
           sh tests/routing/run_uplink_routing.sh
 
       - name: Sanitizers (ASan+UBSan)

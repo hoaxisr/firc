@@ -52,6 +52,7 @@ XTABLES_SRCS := \
 CORE_SRCS := \
     src/util/err.c \
     src/util/disabled_flag.c \
+    src/util/ready_fd.c \
     src/util/atomic_write.c \
     src/util/queue.c \
     src/util/bytebuf.c \

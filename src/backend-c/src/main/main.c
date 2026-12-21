@@ -58,6 +58,7 @@
 #define FIRC_IFACE_REFRESH_DELAY_MS 200
 #include "firc/paths.h"
 #include "firc/disabled_flag.h"
+#include "firc/ready_fd.h"
 #include "firc/port_remap.h"
 #include "firc/rtnl.h"
 #include "firc/rulesnap.h"
@@ -139,6 +140,7 @@ struct daemon {
     /* Not owned by daemon_teardown: borrowed so the SIGHUP handler can reach them. */
     firc_config_t *cfg;
     const char *config_path;
+    firc_ready_fd_t *ready;
     /* Not owned: open list-sync streams hang off it and teardown ends them before the servers go. */
     firc_groups_ctx_t *groups_ctx;
     firc_system_ctx_t *system_ctx;
@@ -429,6 +431,10 @@ static void svc_groups_changed(void *ud) {
 
 static void daemon_teardown(struct daemon *d)
 {
+    if (d->ready != NULL) {
+        firc_ready_fd_close(d->ready);
+        d->ready = NULL;
+    }
     d->tearing_down = true;
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
@@ -1272,6 +1278,12 @@ static bool dot_bootstrap(void *ud, const char *host, firc_dot_resolve_done_fn d
     return true;
 }
 
+static void print_usage(void)
+{
+    fprintf(stderr, "usage: fircd [--config <path>] [--output-floor <level>] [--ready-fd <fd>] [--purge] | "
+                    "--version\n");
+}
+
 int main(int argc, char **argv)
 {
     /* init pipes stdout into logger: a dead reader must cost a dropped line, not the daemon. */
@@ -1286,6 +1298,8 @@ int main(int argc, char **argv)
     bool purge = false;
     const char *config_path = FIRC_CONFIG_PATH;
     firc_log_level_t out_floor = FIRC_LOG_DEBUG;
+    firc_ready_fd_t ready_fd = {.fd = -1};
+    bool ready_seen = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {
             puts(FIRC_VERSION_LINE);
@@ -1298,11 +1312,35 @@ int main(int argc, char **argv)
                    firc_log_level_parse(argv[i + 1], &out_floor)) {
             firc_log_set_output_floor(out_floor);
             i++;
+        } else if (strcmp(argv[i], "--ready-fd") == 0) {
+            if (ready_seen || i + 1 >= argc) {
+                firc_ready_fd_close(&ready_fd);
+                print_usage();
+                return 2;
+            }
+            const char *arg = argv[++i];
+            int fd = -1;
+            if (firc_ready_fd_parse(arg, &fd) != FIRC_OK) {
+                fprintf(stderr, "fircd: --ready-fd %s: expected a decimal descriptor\n", arg);
+                print_usage();
+                return 2;
+            }
+            firc_err_t ready_err = firc_ready_fd_init(&ready_fd, fd);
+            if (ready_err != FIRC_OK) {
+                fprintf(stderr, "fircd: --ready-fd %s: %s\n", arg, firc_err_str(ready_err));
+                print_usage();
+                return 2;
+            }
+            ready_seen = true;
         } else {
-            fprintf(stderr, "usage: fircd [--config <path>] [--output-floor <level>] [--purge] | "
-                            "--version\n");
+            print_usage();
             return 2;
         }
+    }
+    if (ready_fd.fd >= 0 && purge) {
+        firc_ready_fd_close(&ready_fd);
+        print_usage();
+        return 2;
     }
 
     const bool disabled_at_start = firc_disabled_flag_present();
@@ -1355,6 +1393,7 @@ int main(int argc, char **argv)
     struct daemon d = {0};
     d.cfg = &cfg;
     d.config_path = config_path;
+    d.ready = &ready_fd;
     d.lock_fd = -1;
 
     /* Recreate the conf dir if removed: the ULA prefix is written into it on first start. */
@@ -2151,6 +2190,12 @@ int main(int argc, char **argv)
 
     FIRC_INFO("service started");
     d.started = true;
+    if (ready_fd.fd >= 0) {
+        firc_err_t ready_err = firc_ready_fd_signal(&ready_fd);
+        if (ready_err != FIRC_OK) {
+            FIRC_WARN("readiness was not reported: %s", firc_err_str(ready_err));
+        }
+    }
     err = firc_loop_run(d.loop);
     if (err != FIRC_OK) {
         FIRC_ERROR("event loop failed: %s", firc_err_str(err));
