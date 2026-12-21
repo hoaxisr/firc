@@ -1278,5 +1278,12 @@
   "needs an address, then names": "нужны адрес и имена после него",
   "not a domain name, address or pattern": "не домен, не адрес и не шаблон",
   "a sink address cannot be the answer of a routing group": "адрес-заглушка не может быть ответом группы с маршрутом",
-  "not an address or a name": "не адрес и не имя"
+  "not an address or a name": "не адрес и не имя",
+  "Strategy: auto": "Стратегия: авто",
+  "Desync strategy": "Стратегия десинка",
+  "Search strategies": "Поиск стратегии",
+  "TCP strategy": "Стратегия для TCP",
+  "QUIC strategy": "Стратегия для QUIC",
+  "Could not load strategies": "Не удалось загрузить стратегии",
+  "Try again": "Повторить"
 }

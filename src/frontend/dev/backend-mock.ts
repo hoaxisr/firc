@@ -24,6 +24,7 @@ const INTERFACES: Interfaces = {
     { id: "wg0", name: "WireGuard Interface", role: "tunnel" },
     { id: "opkgtun10", name: "sing-box", role: "tunnel" },
     { id: "tunvless0", role: "tunnel" },
+    { id: "tunvless2", role: "tunnel" },
     { id: "opkgtun2", role: "tunnel" },
     { id: "ppp0", name: "Broadband connection", ndmsName: "PPPoE0", role: "wan" },
     { id: "eth3", ndmsName: "GigabitEthernet1", role: "wan" },
@@ -207,6 +208,34 @@ if (!DATA.groups.some((g: any) => g.id === "a1b2c3d4")) {
   });
 }
 
+if (!DATA.groups.some((g: any) => g.id === "d5d5d5d5")) {
+  DATA.groups.push({
+    id: "d5d5d5d5",
+    name: "DPI",
+    interface: "tunvless2",
+    enable: true,
+    devices: { allow: [], deny: [] },
+    rules: [
+      {
+        enable: true,
+        id: "d5d5d501",
+        rule: "youtube.com",
+        type: "namespace",
+        strategy: { tcp: "golden:3", quic: "quic:2" },
+      },
+      {
+        enable: true,
+        id: "d5d5d502",
+        rule: "discord.com",
+        type: "domain",
+        strategy: { tcp: "user:gone" },
+      },
+      { enable: true, id: "d5d5d503", rule: "rutracker.org", type: "namespace" },
+      { enable: true, id: "d5d5d504", rule: "149.154.160.0/20", type: "subnet" },
+    ],
+  });
+}
+
 if (!DATA.groups.some((g: any) => g.id === "ad5ad5ad")) {
   DATA.groups.push({
     id: "ad5ad5ad",
@@ -356,6 +385,135 @@ function liveOf(group: any, active: string): { live: boolean; liveReason?: strin
   return { live: true };
 }
 
+const STRATEGY_FILES: { name: string; text: string; note?: string; error?: string }[] = [
+  { name: "discord-split", text: "--lua-desync=multisplit:pos=1,midsld" },
+  { name: "broken", text: "--lua-desync=fake:tcp_ts=-1000", error: "fake needs a blob=" },
+];
+
+const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+function strategyRows() {
+  return [
+    { id: "none", kind: "none", name: "", text: "" },
+    ...range(45).map((n) => ({
+      id: `golden:${n}`,
+      kind: "golden",
+      name: "",
+      text: `multisplit:pos=${n}`,
+    })),
+    ...range(16).map((n) => ({
+      id: `silver:${n}`,
+      kind: "silver",
+      name: "",
+      text: `fake:blob=fake_default_tls:tcp_ts=-1000\nmultisplit:pos=${n}`,
+    })),
+    ...range(24).map((n) => ({ id: `quic:${n}`, kind: "quic", name: "", text: "" })),
+    ...STRATEGY_FILES.map((f) => ({
+      id: `user:${f.name}`,
+      kind: "user",
+      name: f.name,
+      text: f.text,
+      ...(f.note ? { note: f.note } : {}),
+      ...(f.error ? { error: f.error } : {}),
+    })),
+  ];
+}
+
+const TCP_STRATEGY =
+  /^(none|golden:([1-9]|[1-3]\d|4[0-5])|silver:([1-9]|1[0-6])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
+const QUIC_STRATEGY = /^(none|quic:([1-9]|1\d|2[0-4]))$/;
+
+function strategyExists(id: string, quic: boolean) {
+  return strategyRows().some(
+    (r) => r.id === id && !("error" in r) && (r.kind === "none" || (r.kind === "quic") === quic),
+  );
+}
+
+function onDesync(group: any) {
+  const desync = new Set(TUNNELS.filter((tn) => tn.desync).map((tn) => tn.device));
+  return listOf(group).some((name: string) => desync.has(name));
+}
+
+function pinOf(rule: any): [string, string] {
+  return [rule?.strategy?.tcp || "", rule?.strategy?.quic || ""];
+}
+
+function strategyRefusal(group: any, existing: any) {
+  const iface = listOf(group);
+  const routes = !(iface.length === 1 && ["block", "dns", "hosts", "blackhole"].includes(iface[0]));
+  const rules: any[] = group?.rules ?? [];
+  const refuse = (i: number, field: string, error: string) => ({
+    error,
+    field: `rules[${i}].${field}`,
+    group: group.id,
+  });
+  for (const [i, rule] of rules.entries()) {
+    const st = rule?.strategy;
+    if (st === undefined) continue;
+    if (
+      st === null ||
+      typeof st !== "object" ||
+      Array.isArray(st) ||
+      ["tcp", "quic"].some((k) => st[k] !== undefined && typeof st[k] !== "string")
+    ) {
+      return refuse(i, "strategy", "strategy is an object of tcp and quic strings");
+    }
+  }
+  for (const [i, rule] of rules.entries()) {
+    if (rule?.strategy === undefined) continue;
+    const [tcp, quic] = pinOf(rule);
+    if (rule.type === "subnet" || rule.type === "subnet6") {
+      return refuse(i, "type", "a subnet rule has no strategy");
+    }
+    if (!routes) {
+      return refuse(
+        i,
+        "strategy",
+        "strategy is not for a rule of a group whose interface is block, dns, hosts or blackhole",
+      );
+    }
+    if (!tcp && !quic) return refuse(i, "strategy", "a strategy names tcp, quic or both");
+    if (tcp && !TCP_STRATEGY.test(tcp)) return refuse(i, "strategy.tcp", "not a tcp strategy id");
+    if (quic && !QUIC_STRATEGY.test(quic)) {
+      return refuse(i, "strategy.quic", "not a quic strategy id");
+    }
+  }
+  for (const [i, rule] of rules.entries()) {
+    if (rule?.strategy === undefined) continue;
+    const [tcp, quic] = pinOf(rule);
+    const old = (existing?.rules ?? []).find((r: any) => r.id === rule.id);
+    if (old?.strategy !== undefined && pinOf(old).join() === [tcp, quic].join()) continue;
+    if (!onDesync(group)) {
+      return refuse(i, "strategy", "a strategy needs a desync tunnel in the group's interfaces");
+    }
+    for (const [id, q] of [
+      [tcp, false],
+      [quic, true],
+    ] as const) {
+      if (id && !strategyExists(id, q))
+        return refuse(i, "strategy", `strategy ${id} does not exist`);
+    }
+  }
+  return null;
+}
+
+function strategyErrorOf(group: any, rule: any): string | undefined {
+  if (rule?.strategy === undefined) return undefined;
+  if (!onDesync(group)) return "no desync tunnel in the group's interfaces";
+  const [tcp, quic] = pinOf(rule);
+  if (tcp && !strategyExists(tcp, false)) return `strategy ${tcp} does not exist`;
+  if (quic && !strategyExists(quic, true)) return `strategy ${quic} does not exist`;
+  return undefined;
+}
+
+function rulesRes(group: any, rules: any[] | undefined) {
+  return rules?.map((rule: any) => {
+    const { strategyError: _old, ...rest } = rule;
+    const why = strategyErrorOf(group, rule);
+    return why ? { ...rest, strategyError: why } : rest;
+  });
+}
+
 function groupRes({ lists, rules: handRules, block, ...group }: any, withRules = false) {
   const isDns = group.interface === "dns";
   const baseResolve = group.resolve ?? { tunnel: true, server: "" };
@@ -367,7 +525,9 @@ function groupRes({ lists, rules: handRules, block, ...group }: any, withRules =
     cloudflare: !["block", "dns", "hosts"].includes(group.interface) && group.cloudflare === true,
     ...(group.interface === "block" ? { block: block ?? "null" } : {}),
   };
-  const out: any = withRules ? { ...withResolve, rules: handRules } : { ...withResolve };
+  const out: any = withRules
+    ? { ...withResolve, rules: rulesRes(group, handRules) }
+    : { ...withResolve };
   const names = listOf(withResolve);
   out.active = activeOf(withResolve, ACTIVE[group.id]);
   out.resolver = resolverOf(withResolve, out.active);
@@ -982,6 +1142,11 @@ app.put(`${API_BASE}/groups`, async (c) => {
     }
     const hosts = hostsRefusal(group);
     if (hosts) return c.json(hosts, 400);
+    const pin = strategyRefusal(
+      group,
+      DATA.groups.find((g: any) => g.id === group.id),
+    );
+    if (pin) return c.json(pin, 400);
   }
 
   for (const group of body?.groups ?? []) {
@@ -1424,6 +1589,26 @@ let TUNNELS: any[] = [
     advanced: { ca: "", insecure: false, timeout: 8, kernelTcp: false, fingerprint: "" },
     inbounds: [],
   },
+  {
+    id: "dpi",
+    device: "tunvless2",
+    description: "",
+    enable: true,
+    desync: true,
+    routerPolicies: false,
+    active: 1,
+    by: "connection",
+    interval: 60,
+    silence: 20,
+    failback: true,
+    filter: "",
+    order: [],
+    exclude: [],
+    sources: [],
+    uplink: { kind: "auto", ref: "" },
+    advanced: { ca: "", insecure: false, timeout: 8, kernelTcp: false, fingerprint: "" },
+    inbounds: [],
+  },
 ];
 
 const TUNNEL_STATUS_CYCLE = ["up", "up", "up", "no_node", "backoff", "starting"];
@@ -1782,6 +1967,8 @@ const tunnelState = (tn: any) => {
 };
 
 app.get(`${API_BASE}/tunnels`, (c) => c.json({ tunnels: TUNNELS }));
+
+app.get(`${API_BASE}/strategies`, (c) => c.json({ strategies: strategyRows() }));
 
 app.put(`${API_BASE}/tunnels`, async (c) => {
   const body = await c.req.json();

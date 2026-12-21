@@ -40,6 +40,12 @@ export function configFrom(value: unknown): Config {
   return parse(ConfigSchema, value);
 }
 
+export const RuleStrategySchema = object({
+  tcp: optional(string()),
+  quic: optional(string()),
+});
+export type RuleStrategy = InferOutput<typeof RuleStrategySchema>;
+
 export const RuleSchema = object({
   enable: fallback(boolean(), true),
   /* A function, not a value: a value would give every record the same id. */
@@ -52,8 +58,21 @@ export const RuleSchema = object({
   comment: fallback(optional(string()), undefined),
   autolist: fallback(optional(string()), undefined),
   autolistByDomain: fallback(optional(boolean()), undefined),
+  strategy: fallback(optional(RuleStrategySchema), undefined),
+  strategyError: fallback(optional(string()), undefined),
 });
 export type Rule = InferOutput<typeof RuleSchema>;
+
+export type StrategyRow = {
+  id: string;
+  kind: "none" | "golden" | "silver" | "user" | "quic";
+  name: string;
+  text: string;
+  note?: string;
+  error?: string;
+};
+
+export type StrategiesRes = { strategies: StrategyRow[] };
 
 export function ruleTakesPorts(type: string): boolean {
   return type === "subnet" || type === "subnet6";

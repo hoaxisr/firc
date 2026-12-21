@@ -1,5 +1,12 @@
 <script module lang="ts">
   let asked = false;
+  let tunnelsAsked = false;
+
+  function askTunnelsOnce() {
+    if (tunnelsAsked) return;
+    tunnelsAsked = true;
+    void loadTunnelDevices();
+  }
 
   function askOnce() {
     if (asked) return;
@@ -19,6 +26,7 @@
   import { autolist } from "../../../data/autolist.svelte";
   import { fetchHosts, hosts } from "../../../data/hosts.svelte";
   import { locale, t } from "../../../data/locale.svelte";
+  import { loadTunnelDevices, tunnelDevices } from "../../../data/tunnel-devices.svelte";
   import {
     GROUPS_STORE_CONTEXT,
     patternIsInvalid,
@@ -28,6 +36,7 @@
   } from "../groups.svelte";
   import RuleComment from "./RuleComment.svelte";
   import RulePorts from "./RulePorts.svelte";
+  import RuleStrategy from "./RuleStrategy.svelte";
 
   import { Delete, Grip, TriangleAlert } from "../../../components/ui/icons";
   import { answerMode } from "../../../data/iface-choices";
@@ -41,6 +50,8 @@
     VALIDATOP_MAP,
   } from "../../../utils/rule-validators";
   import { deviceNames, namedHosts } from "../../logs/journal";
+  import { pinText } from "../../tunnels/strategies";
+  import { ifaceList } from "../iface-list";
 
   type Props = {
     rule: Rule;
@@ -112,6 +123,33 @@
         ),
   );
   let answerFocused = $state(false);
+
+  const namesRule = $derived(["domain", "namespace", "wildcard", "regex"].includes(rule.type));
+  const onDesync = $derived.by(() => {
+    const group = store.data[group_index];
+    if (!group) return false;
+    const desync = new Set(tunnelDevices.list.filter((d) => d.desync).map((d) => d.device));
+    return ifaceList(group).some((id) => desync.has(id));
+  });
+  const showsStrategy = $derived(
+    namesRule && mode === "routed" && (onDesync || rule.strategy !== undefined),
+  );
+  const strategyRefusal = $derived.by(() => {
+    const refused = store.groupFieldError;
+    if (!refused || refused.group !== group_id) return "";
+    const field = `rules[${rule_index}].strategy`;
+    return refused.field === field || refused.field.startsWith(`${field}.`) ? refused.error : "";
+  });
+  let strategyOpen = $state(false);
+
+  $effect(() => {
+    if (namesRule && mode === "routed") askTunnelsOnce();
+  });
+
+  function strategyChanged() {
+    if (strategyRefusal) store.groupFieldError = null;
+    store.markDataRevision();
+  }
 
   function setAnswer(value: string) {
     rule.answer = value === "" ? undefined : value;
@@ -323,6 +361,19 @@
             {/if}
           </span>
         {/if}
+        {#if showsStrategy}
+          <button
+            type="button"
+            class="strategy-chip"
+            class:pinned={rule.strategy !== undefined}
+            class:bad={Boolean(rule.strategyError || strategyRefusal)}
+            title={t("Desync strategy")}
+            aria-expanded={strategyOpen}
+            aria-controls={`strategy-${rule_id}`}
+            onclick={() => (strategyOpen = !strategyOpen)}
+            data-rule-strategy>{pinText(rule.strategy, t)}</button
+          >
+        {/if}
         {#if autoRule}
           <Tooltip value={autoTip}>
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -370,6 +421,15 @@
         </Button>
       </Tooltip>
     </div>
+    {#if showsStrategy && (strategyOpen || rule.strategyError || strategyRefusal)}
+      <RuleStrategy
+        bind:rule
+        open={strategyOpen}
+        id={`strategy-${rule_id}`}
+        refusal={strategyRefusal}
+        onchange={strategyChanged}
+      />
+    {/if}
   </div>
 </div>
 
@@ -451,6 +511,39 @@
 
   .pattern-fields.with-answer > .search-highlight-field {
     flex: 0 1 19rem;
+  }
+
+  .strategy-chip {
+    flex: none;
+    margin-left: auto;
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0.05rem 0.45rem;
+    border: 1px solid var(--bg-light-extra);
+    border-radius: 0.4rem;
+    font-size: 0.75rem;
+    font-family: var(--font);
+    color: var(--text-2);
+    background: transparent;
+    cursor: pointer;
+  }
+  .strategy-chip.pinned {
+    color: var(--accent);
+    border-color: color-mix(in oklab, var(--accent) 40%, transparent);
+    background: color-mix(in oklab, var(--accent) 12%, transparent);
+  }
+  .strategy-chip.bad {
+    color: var(--red);
+    border-color: color-mix(in oklab, var(--red) 50%, transparent);
+    background: color-mix(in oklab, var(--red) 10%, transparent);
+  }
+  .strategy-chip:not(.pinned):not(.bad):hover {
+    color: var(--text);
+  }
+  .strategy-chip:focus-visible {
+    outline: 1px solid var(--accent);
   }
 
   .answer-arrow {

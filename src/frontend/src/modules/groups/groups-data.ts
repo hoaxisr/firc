@@ -1,4 +1,4 @@
-import { BLOCK, DNS, HOSTS, takesAnswers } from "../../data/iface-choices";
+import { answerMode, BLOCK, DNS, HOSTS, takesAnswers } from "../../data/iface-choices";
 import {
   configFrom,
   DEFAULT_RESOLVE,
@@ -252,6 +252,26 @@ export function withoutStaleAnswers<
   };
 }
 
+export function withoutStaleStrategies<
+  T extends {
+    interface: string | string[];
+    rules?: { strategy?: object; strategyError?: string; type?: string }[];
+  },
+>(group: T): T {
+  if (group.rules === undefined) return group;
+  const keeps = answerMode(group) === "routed";
+  return {
+    ...group,
+    rules: group.rules.map((rule) => {
+      if (rule.strategy === undefined && rule.strategyError === undefined) return rule;
+      const { strategy, strategyError: _error, ...rest } = rule;
+      return strategy !== undefined && keeps && !ruleTakesPorts(rule.type ?? "")
+        ? { ...rest, strategy }
+        : rest;
+    }),
+  };
+}
+
 export function withoutStale<
   T extends {
     interface: string | string[];
@@ -259,10 +279,12 @@ export function withoutStale<
     resolve?: object;
     cloudflare?: boolean;
     lists?: { fetchVia?: string }[];
-    rules?: { answer?: string; type?: string }[];
+    rules?: { answer?: string; type?: string; strategy?: object; strategyError?: string }[];
   },
 >(group: T): T {
-  return withoutStaleAnswers(withoutStaleRouting(withoutStaleFallback(withoutStaleBlock(group))));
+  return withoutStaleStrategies(
+    withoutStaleAnswers(withoutStaleRouting(withoutStaleFallback(withoutStaleBlock(group)))),
+  );
 }
 
 export function toConfigPayload(groups: Group[]) {
