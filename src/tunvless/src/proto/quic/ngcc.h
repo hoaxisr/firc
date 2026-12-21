@@ -18,8 +18,6 @@ enum {
 struct ngcc_tally {
     uint64_t sent, lost;
     uint8_t bbr_profile;
-    /* Per-connection original BBR callbacks wrapped by ngcc_bbr_blind(). Global pointers let a
-     * newly opened connection replace the callbacks used by every older connection. */
     ngtcp2_cc_on_pkt_lost bbr_lost;
     ngtcp2_cc_on_ack_recv bbr_ack;
     ngtcp2_cc_on_pkt_sent bbr_sent;

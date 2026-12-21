@@ -686,7 +686,7 @@ static void disable_gso_sends_plain_datagrams_and_keeps_gro(void) {
     int64_t sid = -1;
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
-    sc.no_batch = 1; /* keep the echo side from emitting UDP_SEGMENT, so every cmsg seen is the client's */
+    sc.no_batch = 1;
     cc.no_gso = 1;
     g_seg_cmsgs = 0;
     check("disableGSO: pair opens", 0, pair_open(&p, &cc, &sc));
@@ -2519,8 +2519,6 @@ static void bbr_profiles_run_side_by_side_without_sharing_callbacks(void) {
         snprintf(nm, sizeof nm, "controllers side by side: pair %u opens", p);
         check(nm, 0, pair_open(&pr[p], &cc[p], &sc[p]));
     }
-    /* Every connection was opened before the first handshake packet: a global wrapper table
-     * would already point at the last BBR profile's callbacks for the first connection. */
     for (unsigned p = 0; p < NPAIR; p++) {
         struct qc_stats st;
         char nm[100];
@@ -3166,7 +3164,6 @@ static uint32_t rand_25(void) { return 25; }
 
 static unsigned g_iphop_call;
 static uint32_t rand_iphop(void) {
-    /* Each hop spends one draw on its interval, one on the prefix, one on the host bits. */
     static const uint32_t v[] = { 0, 0, 1, 0x02000000u, 0, 1, 0x03000000u, 0, 0, 0x01000000u };
     return g_iphop_call < sizeof v / sizeof v[0] ? v[g_iphop_call++] : 0;
 }
@@ -3266,7 +3263,7 @@ static void remote_ip_hops_move_the_connected_target(void) {
     cc.rand32 = rand_iphop;
     g_iphop_call = 0;
     check("ip hop: qc_open", 0, qc_open(&cc, &g_ops, NULL, &q));
-    g_iphop_call = 1; /* hop_setup has armed the first timer; start at the first hop's picks */
+    g_iphop_call = 1;
     int ep = qc_fd(q);
     check("ip hop: starts on the dialled address", 0, qc_hop_ip(q, ip, sizeof ip));
     check_str("ip hop: dialled address is 127.0.0.1", "127.0.0.1", ip);
@@ -3289,7 +3286,6 @@ static void remote_ip_hops_move_the_connected_target(void) {
     check("ip hop: three hops, no failure", 1, st.hops == 3 && st.hop_fails == 0);
     qc_free(q);
 
-    /* One full-length prefix has no host bits to vary and no port list: no timer is armed. */
     cli_cfg(&cc, "h3");
     cc.port = 40000;
     cc.hop_mode = QC_HOP_REMOTE;
@@ -3304,7 +3300,6 @@ static void remote_ip_hops_move_the_connected_target(void) {
     check("ip hop fixed: no connect and no timer hop", 1, g_connects == c0 && st.hops == 0);
     qc_free(q);
 
-    /* A prefix of the other family is refused before any socket is opened. */
     cli_cfg(&cc, "h3");
     cc.host = "127.0.0.1";
     cc.port = 40000;

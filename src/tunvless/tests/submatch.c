@@ -1463,7 +1463,9 @@ static char g_fail_store[8][128];
 static size_t g_fail_n;
 
 static const char *hy2_pick(const char *v, size_t n) {
-    if ((n == 4 && !memcmp(v, "FAIL", 4)) || (n && v[0] == '{' && strstr(v, "FAIL"))) return NULL;
+    if ((n == 4 && !memcmp(v, "FAIL", 4)) || (n && v[0] == '{' && strstr(v, "FAIL")) ||
+        (n >= 11 && !memcmp(v, "198.51.100.", 11)))
+        return NULL;
     for (size_t i = 0; i < g_fail_n; i++)
         if (strlen(g_fail_store[i]) == n && !memcmp(g_fail_store[i], v, n)) return g_fail_store[i];
     if (g_fail_n == 8 || n >= sizeof g_fail_store[0]) return NULL;
@@ -1649,6 +1651,8 @@ static void t_hy2_all(void) {
         { "hysteria2://FAIL@h.example:443/?sni=s", "too many distinct keys" },
         { "hysteria2://pw@h.example:443/?sni=s&obfs=salamander&obfs-password=FAIL", "too many distinct keys" },
         { "hysteria2://pw@h.example:443/?sni=s&qp=%7B%22FAIL%22%3A1%7D", "too many distinct keys" },
+        { "hysteria2://pw@h.example:20000-20010/?sni=s&hopmode=remote,ips&hopips=198.51.100.0%2F24",
+          "too many distinct keys" },
     };
     for (size_t i = 0; i < sizeof full / sizeof *full; i++) {
         g_fail_n = 0;
@@ -2619,9 +2623,11 @@ static void t_legacy_udphop(void) {
         { "reversed interval", "{\"ports\":\"20000-20010\",\"interval\":\"30-10\"}", "20000-20010", NULL, 10, 30, HY2_HOP_REMOTE, 20000 },
         { "missing interval", "{\"ports\":\"20000-20010\"}", "20000-20010", NULL, 0, 0, HY2_HOP_REMOTE, 20000 },
         { "spaced ports", "{\"ports\":\"20000-20010, 30000\",\"interval\":\"9\"}", "20000-20010,30000", NULL, 9, 9, HY2_HOP_REMOTE, 20000 },
-        { "bad port zero", "{\"ports\":\"0\"}", "", "udpHop ports: not a port list", 0, 0, 0, 0 },
-        { "bad interval low", "{\"ports\":\"20000-20010\",\"interval\":4}", "", "interval must be at least 5", 0, 0, 0, 0 },
-        { "not an object", "\"20000-20010\"", "", "quicParams udpHop is not an object", 0, 0, 0, 0 },
+        { "bad port zero", "{\"ports\":\"0\"}", "", NULL, 0, 0, 0, 443 },
+        { "bad port text", "{\"ports\":\"abc\",\"interval\":9}", "", NULL, 0, 0, 0, 443 },
+        { "bad interval low", "{\"ports\":\"20000-20010\",\"interval\":4}", "", NULL, 0, 0, 0, 443 },
+        { "bad interval text", "{\"ports\":\"20000-20010\",\"interval\":\"9x\"}", "", NULL, 0, 0, 0, 443 },
+        { "not an object", "\"20000-20010\"", "", NULL, 0, 0, 0, 443 },
     };
     char b[200];
     for (size_t i = 0; i < sizeof row / sizeof row[0]; i++) {
@@ -2650,7 +2656,6 @@ static void t_legacy_udphop(void) {
         check_n(b, row[i].port, nodes[0].port);
     }
 
-    /* Both formats present: the modern udp mask wins whatever the JSON key order. */
     static const char *const both[2] = {
         "{\"quicParams\":{\"udpHop\":{\"ports\":\"10000-10010\",\"interval\":\"5-6\"}},"
         "\"udp\":[{\"type\":\"udphop\",\"settings\":{\"mode\":\"intervalLocal\",\"remotePorts\":\"20000-20010\","

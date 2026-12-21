@@ -35,11 +35,6 @@
 #include "ngtcp2_conn_stat.h"
 #include "ngtcp2_pcg.h"
 
-/* Adapted from ngtcp2 1.26.0 lib/ngtcp2_bbr.c (MIT).  The stock controller has fixed
- * gains; these three FIRC profiles expose the BBRv2 gains and thresholds as runtime knobs.
- * standard (0) keeps the stock numbers, conservative (1) backs off sooner and probes less,
- * aggressive (2) tolerates more loss and probes harder.  The code stays in FIRC so the
- * fetched ngtcp2 tarball is never patched. */
 enum {
   BBR_TUNE_STARTUP_GAIN, BBR_TUNE_CWND_GAIN, BBR_TUNE_BETA, BBR_TUNE_LOSS_THRESH,
   BBR_TUNE_HEADROOM, BBR_TUNE_MAX_DRAIN, BBR_TUNE_FULL_BW_COUNT, BBR_TUNE_FULL_BW_GROWTH,
@@ -326,7 +321,6 @@ static void bbr_on_init(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
   bbr->min_rtt =
     cstat->first_rtt_sample_ts == UINT64_MAX ? UINT64_MAX : cstat->smoothed_rtt;
   bbr->min_rtt_stamp = initial_ts;
-  /* remark: Use UINT64_MAX instead of 0 for consistency. */
   bbr->probe_rtt_done_stamp = UINT64_MAX;
   bbr->probe_rtt_round_done = 0;
   bbr->prior_cwnd = 0;
@@ -344,7 +338,6 @@ static void bbr_on_init(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
 
   cstat->send_quantum = cstat->max_tx_udp_payload_size * 10;
 
-  /* Missing in documentation */
   bbr->loss_round_start = 0;
   bbr->loss_round_delivered = UINT64_MAX;
 

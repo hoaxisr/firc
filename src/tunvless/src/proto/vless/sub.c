@@ -582,7 +582,7 @@ struct hx {
     unsigned long sver, hver;
 };
 
-static void hx_legacy_hop(const char *p, size_t n, struct hx *h);
+static int legacy_hop_read(const char *p, struct hx_hop *lg);
 
 static int hx_str(struct sj *j, char *buf, size_t cap, int *nul) {
     sj_ws(j);
@@ -872,7 +872,10 @@ int hy2_qp_parse(const char *json, size_t n, struct hy2_qp *out, char *why, size
         return -1;
     }
     if (why_n && why[0]) return -1;
-    return qp_build(&v, out, why, why_n);
+    if (qp_build(&v, out, why, why_n)) return -1;
+    struct hx_hop lg;
+    if (legacy_hop_read(buf, &lg)) out->ignored |= HY2_QP_IGN_UDPHOP;
+    return 0;
 }
 
 static void hx_quic(struct sj *j, struct hx *h) {
@@ -888,7 +891,7 @@ static void hx_quic(struct sj *j, struct hx *h) {
     h->in.down_mbps = hy2_mbps(q.down_bps);
     h->in.qp = b;
     h->in.qp_n = (size_t)(j->p - b);
-    hx_legacy_hop(b, h->in.qp_n, h);
+    (void)legacy_hop_read(b, &h->legacy);
 }
 
 static void hx_salamander(struct sj *j, struct hx *h) {
@@ -1009,21 +1012,18 @@ static void hx_udphop(struct sj *j, struct hx *h, struct hx_hop *hop) {
     hop->set = 1;
 }
 
-/* Before finalmask.udp existed, Xray kept the port hop inside quicParams.udpHop:
- *   "udpHop": {"ports": "20000-30000", "interval": "10-30"}
- * Both fields accept a scalar or a string (ports may be a PortList; interval an Int32Range).
- * The old client followed the server's ports, so it maps to interval-remote hopping. */
-static void hx_legacy_hop(const char *p, size_t n, struct hx *h) {
-    (void)n;
+static int legacy_hop_read(const char *p, struct hx_hop *lg) {
     struct sj j = { p };
-    int f = 1;
+    int f = 1, bad = 0;
     char k[32];
+    memset(lg, 0, sizeof *lg);
     while (sj_obj_key(&j, &f, k, sizeof k) == 0) {
         if (strcasecmp(k, "udpHop")) { sj_skip(&j); continue; }
         sj_ws(&j);
-        h->legacy.set = 0;
+        lg->set = 0;
+        bad = 0;
         if (!strncmp(j.p, "null", 4)) { j.p += 4; continue; }
-        if (*j.p != '{') { sj_skip(&j); hy2_in_fail(&h->in, "quicParams udpHop is not an object"); continue; }
+        if (*j.p != '{') { sj_skip(&j); bad = 1; continue; }
         int fo = 1, bad_ports = 0, bad_iv = 0, long_ports = 0;
         char hk[32], raw[HY2_PORTS_CAP] = "", ports[HY2_PORTS_CAP] = "", iv[24] = "";
         while (sj_obj_key(&j, &fo, hk, sizeof hk) == 0) {
@@ -1052,23 +1052,22 @@ static void hx_legacy_hop(const char *p, size_t n, struct hx *h) {
                 else bad_iv = hx_tok(&j, iv, sizeof iv) != 0;
             } else sj_skip(&j);
         }
-        if (bad_ports) { hy2_in_fail(&h->in, "udpHop ports: not a port list"); continue; }
-        if (long_ports) { hy2_in_fail(&h->in, "port list too long"); continue; }
+        if (bad_ports || long_ports) { bad = 1; continue; }
         struct hy2_in t;
         memset(&t, 0, sizeof t);
         hy2_in_ports(&t, ports, strlen(ports), "udpHop ports");
-        if (t.why[0]) { hy2_in_fail(&h->in, t.why); continue; }
+        if (t.why[0]) { bad = 1; continue; }
         uint16_t from = 0, to = 0;
-        const char *iw = bad_iv ? "interval is not a number or range" : hy2_interval(iv, &from, &to);
-        if (iw) { hy2_in_fail(&h->in, iw); continue; }
+        if (bad_iv || hy2_interval(iv, &from, &to)) { bad = 1; continue; }
         if (!t.first) continue;
-        memcpy(h->legacy.ports, t.ports, sizeof t.ports);
-        h->legacy.first = t.first;
-        h->legacy.mode = HY2_HOP_REMOTE;
-        h->legacy.from = from;
-        h->legacy.to = to;
-        h->legacy.set = 1;
+        memcpy(lg->ports, t.ports, sizeof t.ports);
+        lg->first = t.first;
+        lg->mode = HY2_HOP_REMOTE;
+        lg->from = from;
+        lg->to = to;
+        lg->set = 1;
     }
+    return bad ? -1 : 0;
 }
 
 static void hx_udp(struct sj *j, struct hx *h) {
@@ -1114,7 +1113,6 @@ static void hx_finalmask(const char *p, struct hx *h) {
     }
 }
 
-/* The new finalmask.udp udphop wins over legacy quicParams.udpHop, regardless of key order. */
 static void hx_hops_done(struct hx *h) {
     const struct hx_hop *hop = h->modern.set ? &h->modern : h->legacy.set ? &h->legacy : NULL;
     if (!hop) return;

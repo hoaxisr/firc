@@ -409,7 +409,7 @@ static void put_hop(char *b, size_t n, size_t *k, const struct vless_node *nd) {
 static void ready_say(const struct link *l) {
     static const char *const keys[] = { "bbrProfile", "debug", "initStreamReceiveWindow", "maxStreamReceiveWindow",
                                         "initConnectionReceiveWindow", "maxConnectionReceiveWindow", "maxIdleTimeout",
-                                        "disableGSO", "maxIncomingStreams", "disableStatelessReset" };
+                                        "disableGSO", "maxIncomingStreams", "disableStatelessReset", "udpHop" };
     const struct vless_node *n = l->node;
     char nm[sizeof n->name], b[640];
     size_t k = 0;

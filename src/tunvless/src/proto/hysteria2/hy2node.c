@@ -56,10 +56,6 @@ static int pins_parse(const char *s, uint8_t *out, size_t *n) {
     return -1;
 }
 
-/* Xray's client fills the four flow-control windows before handing them to quic-go; ChromeParrot
- * then replaces both initial windows (6 MiB stream, 15 MiB connection), while the ceilings stay
- * max(the requested value or Xray's default, the Chrome initial window).  FIRC keeps its own 8/20
- * MiB ceilings for router memory, so clipping is reported instead of silently changing a request. */
 static void win_resolve(int parrot, uint64_t dflt_init, uint64_t chrome_init, uint64_t dflt_max, uint64_t cap,
                         uint64_t init, uint64_t max, unsigned bit, unsigned *unparroted, unsigned *capped,
                         uint64_t *start, uint64_t *ceil) {
@@ -197,8 +193,6 @@ int hy2_nodecfg(const struct vless_node *n, unsigned addr_i, struct hy2_nodecfg 
     q->port = dial_port(n);
     q->sni = out->sni[0] ? out->sni : NULL;
     q->verify_name = n->vcn;
-    /* An IP node without SNI or verifyPeerCertByName is checked against the node address the
-     * user configured, not against an address picked from remoteIPs for this connection. */
     if ((!q->verify_name || !q->verify_name[0]) && !out->sni[0] && !named) q->verify_name = n->host;
     q->no_batch = hy2_no_batch;
     q->send_total = g_hy2_budget.send_total;
@@ -211,6 +205,7 @@ int hy2_nodecfg(const struct vless_node *n, unsigned addr_i, struct hy2_nodecfg 
     hop_fill(n, q, family);
     q->tls = hy2_tls();
     q->handshake_ms = 8000;
+    q->keepalive_ms = 10000;
     struct hy2_qp qp;
     hy2_node_qp(n, &qp);
     unsigned unparroted = 0, capped = 0;

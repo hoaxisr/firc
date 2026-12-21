@@ -1,5 +1,3 @@
-/* IPv4/IPv6 prefixes for UDP hopping (finalmask.udp udphop remoteIPs).
- * Prefixes are kept in network byte order so picking a host address is the same on every target. */
 #ifndef TUNVLESS_HOPIP_H
 #define TUNVLESS_HOPIP_H
 
@@ -48,7 +46,6 @@ static inline int hopip_addr_text(const struct hopip *p, char *buf, size_t cap) 
     return inet_ntop(p->family == 6 ? AF_INET6 : AF_INET, p->addr, buf, (socklen_t)cap) ? 0 : -1;
 }
 
-/* Canonical prefix text: a full-length prefix has no "/bits", as netip.Prefix.String() writes it. */
 static inline int hopip_text(const struct hopip *p, char *buf, size_t cap) {
     if (hopip_addr_text(p, buf, cap) != 0) return -1;
     unsigned max = p->family == 6 ? 128 : 32;
@@ -59,7 +56,6 @@ static inline int hopip_text(const struct hopip *p, char *buf, size_t cap) {
     return 0;
 }
 
-/* A random address in the prefix, network bits untouched, host bits drawn from rand32. */
 static inline void hopip_pick(const struct hopip *p, uint32_t (*rand32)(void), uint8_t out[16]) {
     size_t len = p->family == 6 ? 16 : 4;
     memset(out, 0, 16);

@@ -773,7 +773,6 @@ static unsigned err_lines(const char *e, const char *line, int whole) {
 
 static unsigned g_ready_mode;
 
-/* QC_TEST_NO_BATCH=1 turns the ready line's GSO policy off in the qemu CI jobs. */
 static void gso_expect_env(char *line) {
     if (!g_nb) return;
     char *p = strstr(line, "GSO on");
@@ -784,7 +783,7 @@ static void gso_expect_env(char *line) {
 }
 
 static void ready_line_round(const char *name, const char *shown, const char *qp, const char *rx, const char *want_tail) {
-    hy2d_said_reset(); /* independent rounds reuse the stack address of the node */
+    hy2d_said_reset();
     begin();
     uint16_t port = peer_start(0, 0);
     if (rx) {
@@ -811,7 +810,7 @@ static void ready_line_round(const char *name, const char *shown, const char *qp
     end();
 }
 
-#define R_WIN_DEFAULT "stream window 6291456..8388608, connection 15728640..20971520, idle 30 s, keepalive off"
+#define R_WIN_DEFAULT "stream window 6291456..8388608, connection 15728640..20971520, idle 30 s, keepalive 10 s"
 #define R_BBR_DEFAULT "up bbr standard, down asked nothing, " R_WIN_DEFAULT ", GSO on"
 
 static void a_ready_link_says_how_it_sends(void) {
@@ -821,9 +820,14 @@ static void a_ready_link_says_how_it_sends(void) {
                      R_BBR_DEFAULT ", not applied: initConnectionReceiveWindow");
     ready_line_round("N1", "N1", "{\"maxStreamReceiveWindow\":1048576}", NULL,
                      "up bbr standard, down asked nothing, stream window 6291456..6291456, connection 15728640..20971520, "
-                     "idle 30 s, keepalive off, GSO on, not applied: maxStreamReceiveWindow");
+                     "idle 30 s, keepalive 10 s, GSO on, not applied: maxStreamReceiveWindow");
     ready_line_round("N1", "N1", NULL, NULL, R_BBR_DEFAULT);
+    ready_line_round("N1", "N1", "{\"disableChromeParrot\":true,\"maxIdleTimeout\":60,\"keepAlivePeriod\":25}", NULL,
+                     "up bbr standard, down asked nothing, stream window 8388608..8388608, connection 20971520..20971520, "
+                     "idle 60 s, keepalive 25 s, GSO on");
     ready_line_round("a\nb", "a b", NULL, NULL, R_BBR_DEFAULT);
+    ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"abc\"}}", NULL, R_BBR_DEFAULT ", not applied: udpHop");
+    ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"20000-20010\",\"interval\":9}}", NULL, R_BBR_DEFAULT);
     ready_line_round("N1", "N1", "{\"congestion\":\"reno\",\"brutalDown\":\"40 mbps\"}", NULL,
                      "up reno, down asked 5242880 B/s, " R_WIN_DEFAULT ", GSO on");
     ready_line_round("N1", "N1",
@@ -1350,7 +1354,7 @@ static void mixed_remote_ips_fall_back_to_the_next_family(void) {
     n.hop_mode = HY2_HOP_REMOTE | HY2_HOP_IPS;
     n.hop_ips = "2001:db8::/120,127.0.0.1/32";
     g_prep = 0;
-    g_prep_fail_at = 1; /* IPv6 candidate cannot open its socket */
+    g_prep_fail_at = 1;
     int r1 = ready_flow(1, &n, "10.0.0.10", 80, 0);
     g_prep_fail_at = 0;
     int r2 = ready_flow(2, &n, "10.0.0.11", 80, 0);

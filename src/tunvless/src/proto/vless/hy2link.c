@@ -292,7 +292,8 @@ int hy2_node_usable(struct vless_node *n) {
         return 1;
     }
     if (n->skip_reason[0]) return 1;
-    if (n->auth == SL_FULL || n->obfs_pw == SL_FULL || n->qp == SL_FULL) return reject(n, "too many distinct keys");
+    if (n->auth == SL_FULL || n->obfs_pw == SL_FULL || n->qp == SL_FULL || n->hop_ips == SL_FULL)
+        return reject(n, "too many distinct keys");
     if (!n->auth || !n->auth[0]) return reject(n, "auth is empty");
     if (n->obfs[0] && strcmp(n->obfs, "salamander")) {
         char x[sizeof n->obfs];

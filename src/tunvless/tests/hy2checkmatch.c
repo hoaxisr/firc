@@ -43,7 +43,7 @@ static unsigned g_tx = 1;
 static uint8_t g_pat[4096];
 static unsigned char g_ca[2048], g_leaf[2048], g_leaf_ip[2048], g_leaf_ip6[2048], g_key[512];
 static size_t g_ca_n, g_leaf_n, g_leaf_ip_n, g_leaf_ip6_n, g_key_n;
-static int g_srv_cert_mode; /* 0 = node.test, 1 = IP 127.0.0.1, 2 = IP 2001:db8::2 */
+static int g_srv_cert_mode;
 static char g_ca_pem[4096];
 static char g_roots[64];
 
@@ -1294,7 +1294,7 @@ static void idle_and_keepalive_follow_quic_params(void) {
     static struct hy2_nodecfg cfg;
     check("idle: no qp, node config", 1, hy2_nodecfg(&n, 0, &cfg));
     check("idle: no qp, idle left to the default", 0, (long)cfg.c.qc.idle_ms);
-    check("idle: no qp, keep-alive off", 0, (long)cfg.c.qc.keepalive_ms);
+    check("idle: no qp, keep-alive 10 s", 10000, (long)cfg.c.qc.keepalive_ms);
     n.qp = "{" NP "\"maxIdleTimeout\":4,\"keepAlivePeriod\":60}";
     check("idle: qp, node config", 1, hy2_nodecfg(&n, 0, &cfg));
     check("idle: qp, idle 4 s", 4000, (long)cfg.c.qc.idle_ms);
@@ -1317,25 +1317,6 @@ static void idle_and_keepalive_follow_quic_params(void) {
     check("idle: closed as a link error", QC_CLOSE_ERROR, r.o.reason);
     check_str("idle: said as a silent node", "the node stopped answering", r.o.why);
     check("idle: after 3900 ms and within 6000 x g_tx", 1, el >= 3900 && el <= 6000 * (long)g_tx);
-    hy2c_free(r.c);
-    srv_free(&g_srv);
-
-    /* No keepAlivePeriod: the default is off, so silence must close the link at the idle timeout. */
-    port = srv_start(&g_srv, "127.0.0.1", 0);
-    node_make(&n, "127.0.0.1", port);
-    n.qp = "{" NP "\"maxIdleTimeout\":4}";
-    check("idle off: node config", 1, hy2_nodecfg(&n, 0, &cfg));
-    check("idle off: keep-alive is off", 0, (long)cfg.c.qc.keepalive_ms);
-    memset(&r, 0, sizeof r);
-    check("idle off: session opens", 0, hy2c_open(&cfg.c, &g_iops, &r.o, &r.c));
-    if (r.c) (void)hy2_run(r.c, ns_now() + 14000000000ull * g_tx, idle_step, &r, &st);
-    srv_end(&g_srv);
-    el = r.o.closed ? (long)(r.o.closed_ms - r.o.drop_ms) : -1;
-    printf("     closed %d, reason %d, why %s, %ld ms after the drop (no keep-alive)\n", r.o.closed, r.o.reason,
-           r.o.why, el);
-    check("idle off: a stream was open when the peer went quiet", 1, r.o.dropped);
-    check("idle off: the link closed", 1, r.o.closed);
-    check("idle off: within 6000 x g_tx", 1, el >= 3900 && el <= 6000 * (long)g_tx);
     hy2c_free(r.c);
     srv_free(&g_srv);
 }
@@ -1594,7 +1575,6 @@ static void an_ip_node_verifies_its_configured_ip_not_the_hop_target(void) {
     hy2c_free(c);
     srv_free(&g_srv);
 
-    /* An explicit SNI still decides the name; the hop target never does. */
     n.sni[0] = '\0';
     snprintf(n.sni, sizeof n.sni, "node.test");
     check("ip node hop verify: explicit SNI node config", 1, hy2_nodecfg(&n, 0, &cfg));

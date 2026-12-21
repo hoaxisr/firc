@@ -15,7 +15,6 @@ extern const char HY2_BAD_QP[];
 #define HY2_CC_BBR   1
 #define HY2_CC_RENO  2
 #define HY2_CC_FORCE 3
-/* Same numbers as NGCC_BBR_* in ngcc.h. */
 #define HY2_BBR_STANDARD     0
 #define HY2_BBR_CONSERVATIVE 1
 #define HY2_BBR_AGGRESSIVE   2
@@ -30,6 +29,7 @@ extern const char HY2_BAD_QP[];
 #define HY2_QP_IGN_GSO     8u
 #define HY2_QP_IGN_STREAMS 16u
 #define HY2_QP_IGN_SRESET  32u
+#define HY2_QP_IGN_UDPHOP  64u
 
 struct hy2_qp {
     uint8_t cc, no_loss_comp, no_pmtud, no_parrot, no_gso, bbr_profile;

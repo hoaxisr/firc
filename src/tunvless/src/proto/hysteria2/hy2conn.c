@@ -888,7 +888,10 @@ int hy2c_ready(const struct hy2c *c) { return c && c->state == ST_READY; }
 
 int hy2c_closed(const struct hy2c *c) { return !c || c->state == ST_DEAD; }
 
-void hy2c_stats(struct hy2c *c, struct qc_stats *st) { qc_stats_get(c->q, st); }
+void hy2c_stats(struct hy2c *c, struct qc_stats *st) {
+    qc_stats_get(c->q, st);
+    st->keepalive_ms = c->ka_ms;
+}
 
 int hy2c_fail_ck(const struct hy2c *c, struct ck *out) {
     if (!c->fail) return 0;

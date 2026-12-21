@@ -2286,7 +2286,7 @@ void qc_stats_get(struct qc *q, struct qc_stats *st) {
     st->rx_stream_ceiling = q->max_stream_win;
     st->rx_conn_window = q->max_data;
     st->rx_conn_ceiling = q->max_data_win;
-    st->idle_ms = q->idle_ms ? q->idle_ms : 30000;
+    st->idle_ms = q->idle_local_ms ? q->idle_local_ms : q->idle_ms ? q->idle_ms : 30000;
     st->keepalive_ms = q->keepalive_ms;
     st->no_gso = q->no_gso;
     if (!q->conn) return;
