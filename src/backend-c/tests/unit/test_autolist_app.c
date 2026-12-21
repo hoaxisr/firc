@@ -44,11 +44,11 @@ typedef struct {
     pthread_t th;
 } rig_t;
 
-static fake_nflog_t *g_kernel[7];
+static fake_nflog_t *g_kernel[8];
 
 static firc_nflog_t *fake_open(uint16_t group, uint16_t copy_range) {
     int w = group - FIRC_AUTOLIST_GROUP_HELLO;
-    if (w < 0 || w > 6) { return NULL; }
+    if (w < 0 || w > 7) { return NULL; }
     fake_nflog_stop(g_kernel[w]);
     int fd = -1;
     g_kernel[w] = fake_nflog_start(&fd);
@@ -57,7 +57,7 @@ static firc_nflog_t *fake_open(uint16_t group, uint16_t copy_range) {
 }
 
 static void kernels_stop(void) {
-    for (int w = 0; w < 7; w++) {
+    for (int w = 0; w < 8; w++) {
         fake_nflog_stop(g_kernel[w]);
         g_kernel[w] = NULL;
     }

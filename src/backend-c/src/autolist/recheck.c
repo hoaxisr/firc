@@ -1,13 +1,20 @@
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) */
+
 #include "firc/autolistcheck.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <curl/curl.h>
 
@@ -47,6 +54,8 @@ typedef struct {
 #define WAN_NAME_CAP 64
 #define WAN_ERR_SHOWN 96
 #define WAN_SAID_CAP 192
+#define ALIVE_PORT 80
+#define ALIVE_TIMEOUT_MS 1000
 #define WAN_SEP " \xc2\xb7 "
 
 void firc_autolist_classify(const firc_sub_fetch_info_t *info, uint32_t bytes, bool stalled, bool complete,
@@ -245,6 +254,45 @@ static void with_wan(char *error, size_t cap, const char *said) {
     snprintf(error, cap, "%.*s" WAN_SEP "%s", keep, base, said);
 }
 
+bool firc_autolist_alive(const firc_ip_t *ip, uint16_t port, const char *iface, int timeout_ms) {
+    if (ip == NULL || (ip->len != 4 && ip->len != 16)) { return false; }
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (ip->len == 4) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)&ss;
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons(port);
+        memcpy(&sa->sin_addr, ip->b, 4);
+        sl = sizeof(*sa);
+    } else {
+        struct sockaddr_in6 *sa = (struct sockaddr_in6 *)&ss;
+        sa->sin6_family = AF_INET6;
+        sa->sin6_port = htons(port);
+        memcpy(&sa->sin6_addr, ip->b, 16);
+        sl = sizeof(*sa);
+    }
+    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) { return false; }
+    bool alive = false;
+    if (iface != NULL && iface[0] != '\0' &&
+        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface)) != 0) {
+        close(fd);
+        return false;
+    }
+    int rc = connect(fd, (struct sockaddr *)&ss, sl);
+    if (rc == 0 || errno == ECONNREFUSED) {
+        alive = true;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pf = {.fd = fd, .events = POLLOUT};
+        int err = 0;
+        socklen_t el = sizeof(err);
+        alive = poll(&pf, 1, timeout_ms) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 &&
+                (err == 0 || err == ECONNREFUSED);
+    }
+    close(fd);
+    return alive;
+}
+
 void firc_autolist_probe_once(const char *host, const firc_autolist_check_opts_t *o, _Atomic bool *stop,
                               firc_autolist_result_t *out) {
     char url[FIRC_AUTOLIST_NAME_MAX + 16], addr[64] = "", pin[FIRC_AUTOLIST_NAME_MAX + 80];
@@ -293,7 +341,9 @@ void firc_autolist_probe_once(const char *host, const firc_autolist_check_opts_t
     uint32_t bytes = got > UINT32_MAX ? UINT32_MAX : (uint32_t)got;
     bool complete = status > 0 && !p.capped && !p.stalled && err != FIRC_ERR_IO && err != FIRC_ERR_CANCELED;
     bool wan_ok = false, wan_unreachable = false;
-    if (!info.connected && info.timed_out) {
+    if (!info.connected && info.timed_out && firc_autolist_alive(&pinned, ALIVE_PORT, fo.interface, ALIVE_TIMEOUT_MS)) {
+        say(wan_said, sizeof(wan_said), "%d: answered", ALIVE_PORT);
+    } else if (!info.connected && info.timed_out) {
         wan_ok = firc_autolist_wan_check(o, stop, &wan_unreachable, wan_said, sizeof(wan_said));
         if (stop != NULL && atomic_load(stop)) {
             snprintf(out->error, sizeof(out->error), "stopped");

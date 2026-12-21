@@ -202,7 +202,7 @@ uplink() {
     NS "$2" ip addr add "$4/24" dev p0
     NS "$2" ip link set p0 up
     NS "$2" ip route add default via "$3"
-    for a in $(seq 1 16); do NS "$2" ip addr add "198.51.100.$a/32" dev lo; done
+    for a in $(seq 1 17); do NS "$2" ip addr add "198.51.100.$a/32" dev lo; done
     NS "$2" python3 "$W/al.py" serve "$2" "$W/cert" "$W/key" > "$W/srv-$2.log" 2>&1 &
 }
 uplink wan alw 10.73.0.2 10.73.0.1
@@ -215,8 +215,10 @@ ip addr add 10.70.0.1/24 dev lan
 ip link set lan up
 NS alc ip link set lo up
 NS alc ip addr add 10.70.0.2/24 dev c0
+NS alc ip link set dev c0 gso_max_segs 1
 NS alc ip link set c0 up
 NS alc ip route add default via 10.70.0.1
+NS alc ip route add 198.51.100.17/32 via 10.70.0.1 mtu lock 296
 
 dpi() { NS alw $IPT "$@" || echo "DPI rule refused: $*"; }
 dpi -A INPUT -p tcp --dport 443 -m string --algo bm --string drop.test -j DROP
@@ -225,13 +227,17 @@ dpi -A INPUT -p tcp --dport 443 -m string --algo bm --string hold.test -j DROP
 dpi -A INPUT -p tcp --dport 443 -m string --algo bm --string many.test -j DROP
 dpi -A OUTPUT -s 198.51.100.10 -p tcp --sport 443 -m connbytes --connbytes 6144: --connbytes-dir reply --connbytes-mode bytes -j DROP
 dpi -A OUTPUT -s 198.51.100.4 -p tcp --sport 443 -m connbytes --connbytes 16384: --connbytes-dir reply --connbytes-mode bytes -j DROP
+dpi -A INPUT -d 198.51.100.17 -p tcp --dport 443 -m connbytes --connbytes 4: --connbytes-dir original --connbytes-mode packets -j DROP
+dpi -A INPUT -d 198.51.100.14 -p tcp --dport 80 -j REJECT --reject-with tcp-reset
+dpi -A INPUT -d 198.51.100.12 -p tcp --dport 80 -j REJECT --reject-with icmp-host-unreachable
+dpi -A OUTPUT -s 198.51.100.16 -p tcp --sport 443 -m connbytes --connbytes 2: --connbytes-dir reply --connbytes-mode packets -m length --length 53:65535 -j DROP
 dpi -A INPUT -d 198.51.100.8 -p tcp --dport 443 -m connbytes --connbytes 2000: --connbytes-dir reply --connbytes-mode bytes -j REJECT --reject-with tcp-reset
 
 python3 "$W/al.py" dns 15353 www.ok.test=198.51.100.1 www.drop.test=198.51.100.2 www.rst.test=198.51.100.3 \
     www.freeze.test=198.51.100.4 www.frost.test=198.51.100.4 www.cut.test=198.51.100.5 a.many.test=198.51.100.6 \
     b.many.test=198.51.100.7 www.late.test=198.51.100.8 www.hold.test=198.51.100.9 \
     www.small.test=198.51.100.10 c.many.test=198.51.100.11 www.syn.test=198.51.100.12 www.nowan.test=198.51.100.13 \
-    gen.check.test=198.51.100.15 &
+    www.alive.test=198.51.100.14 gen.check.test=198.51.100.15 www.quiet.test=198.51.100.16 www.split.test=198.51.100.17 &
 DNS=$!
 
 mkdir -p /etc/firc
@@ -323,8 +329,8 @@ hooked() { $IPT -t mangle -S FORWARD | grep -c -- '-j FIRC_AUTO'; }
 nflogs() { $IPT -t mangle -S FIRC_AUTO 2>/dev/null | grep -c NFLOG; }
 wait_for 5 1 hooked
 check "its chain hangs off mangle/FORWARD" 1 "$(hooked)"
-wait_for 5 7 nflogs
-check "its seven rules are in the kernel" 7 "$(nflogs)"
+wait_for 5 8 nflogs
+check "its eight rules are in the kernel" 8 "$(nflogs)"
 
 check "a probe on request is accepted" 202 "$(probe www.frost.test)"
 check "a second request waits its turn" 202 "$(probe www.ok.test)"
@@ -469,8 +475,15 @@ wait_for 3 "many.test:namespace:host:on" many
 check "three hosts failing once each list their domain" "many.test:namespace:host:on" "$(many)"
 check "and the rule keeps that it was listed by its domain" True "$(python3 "$W/al.py" bydomain "$W/g.json" many.test)"
 
+times3 www.split.test /
+check "a site whose ClientHello loses every segment after the first does not answer" "000 000 000 " "$(cat "$W/c.www.split.test")"
+check "the resent later segments add its domain" "split.test:namespace:www.split.test:on" "$(added split.test)"
+times3 www.quiet.test /
+check "a site that acknowledges the ClientHello and stays silent does not answer" "000 000 000 " "$(cat "$W/c.www.quiet.test")"
+check "three connections closed with nothing back add its domain" "quiet.test:namespace:www.quiet.test:on" "$(added quiet.test)"
+
 nocon() {
-    dpi -I INPUT 1 -d "$2" -p tcp --syn -j DROP
+    dpi -I INPUT 1 -d "$2" -p tcp ${4:+--dport "$4"} --syn -j DROP
     check "a probe of $1 is accepted before its clients fail" 202 "$(probe "www.$1")"
     for i in 1 2 3; do fetch "www.$1" / & J="$J $!"; done > /dev/null
     wait $J
@@ -487,7 +500,11 @@ check "with the WAN check failing the probe says unknown and nothing is proposed
 check "and its result says what the WAN check got" 1 \
     "$(al res www.nowan.test error | grep -c ' · wan gen.check.test: .')"
 dpi -D INPUT -d 198.51.100.15 -p tcp --syn -j DROP
-nocon syn.test 198.51.100.12 blocked
+nocon alive.test 198.51.100.14 unknown 443
+check "with the address resetting port 80 the probe says unknown and asks no WAN check" "unknown::" \
+    "$(al res www.alive.test verdict)::$(al cand alive.test)$(added alive.test)"
+check "and its result says port 80 answered" 1 "$(al res www.alive.test error | grep -c ' · 80: answered$')"
+nocon syn.test 198.51.100.12 blocked 443
 check "with the WAN check passing the probe confirms the unanswered SYN" blocked:no-connect "$(al res www.syn.test)"
 check "and its result says the WAN check answered 204" 1 "$(al res www.syn.test error | grep -c ' · wan gen.check.test: 204$')"
 check "and adds its domain" "syn.test:namespace:www.syn.test:on" "$(added syn.test)"

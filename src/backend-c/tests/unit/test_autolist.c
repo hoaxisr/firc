@@ -441,6 +441,276 @@ TEST a_fin_sent_again_is_one_note(void) {
     PASS();
 }
 
+static firc_autolist_flow_t split_hello(firc_autolist_t *a, uint16_t port, uint32_t seq, int64_t at) {
+    firc_autolist_flow_t f = flow(10, port);
+    firc_autolist_failure_t out;
+    firc_autolist_hint(a, &f.client, "split.test", &f.server, 1, at);
+    (void)firc_autolist_hello(a, &f, seq, 1000, "", at, &out);
+    return f;
+}
+
+static int segments(firc_autolist_t *a, const firc_autolist_flow_t *f, uint32_t seq, int times, int64_t at,
+                    firc_autolist_failure_t *out) {
+    for (int i = 0; i < times; i++) {
+        if (firc_autolist_segment(a, f, seq, at + i, out)) { return i + 1; }
+    }
+    return 0;
+}
+
+TEST a_later_hello_segment_sent_three_times_again_is_no_answer(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_EQ(4, segments(a, &f, 8448, 6, 100, &out));
+    ASSERT_STR_EQ("split.test", out.host);
+    ASSERT_EQ(FIRC_AUTOLIST_RETRANS, out.why);
+    ASSERT_EQ(1u, out.fails);
+    ASSERTm("one verdict per connection", !firc_autolist_segment(a, &f, 8448, 110, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST later_segments_sent_once_each_are_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    for (uint32_t seq = 8448; seq < 8448 + 10 * 1448; seq += 1448) {
+        ASSERT_FALSE(firc_autolist_segment(a, &f, seq, 101, &out));
+    }
+    ASSERT_EQ(0u, firc_autolist_failures_day(a, 101));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST any_earlier_segment_again_counts_as_a_resend(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 8448, 100, &out));
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 9896, 100, &out));
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 9896, 101, &out));
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 8448, 102, &out));
+    ASSERT(firc_autolist_segment(a, &f, 8448, 103, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST one_round_resending_several_later_segments_counts_once(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    const uint32_t seqs[] = {8448, 9896, 11344};
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 3; i++) {
+            ASSERT_FALSE(firc_autolist_segment(a, &f, seqs[i], 100 + round, &out));
+        }
+    }
+    ASSERT(firc_autolist_segment(a, &f, 8448, 104, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST segments_alone_keep_the_flow_past_its_lifetime(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    int64_t at = 100;
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 8448, at, &out));
+    for (int i = 0; i < 2; i++) {
+        at += FIRC_AUTOLIST_FLOW_SECS - 1;
+        ASSERT_FALSE(firc_autolist_segment(a, &f, 8448, at, &out));
+    }
+    at += FIRC_AUTOLIST_FLOW_SECS - 1;
+    ASSERT(firc_autolist_segment(a, &f, 8448, at, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST resends_of_the_hello_and_of_its_later_segment_add_up(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_FALSE(firc_autolist_hello(a, &f, 7000, 1000, "", 101, &out));
+    ASSERT_EQ(3, segments(a, &f, 8448, 3, 102, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_later_segment_resent_then_the_hello_resent_add_up(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_EQ(0, segments(a, &f, 8448, 3, 101, &out));
+    ASSERT(firc_autolist_hello(a, &f, 7000, 1000, "", 105, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_segment_at_the_hello_s_own_sequence_is_left_to_the_hello(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_EQ(0, segments(a, &f, 7000, 6, 100, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST segments_outside_the_hello_s_first_64_kb_are_ignored(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 7000, 100);
+    ASSERT_EQ(0, segments(a, &f, 7000 + 65536, 6, 100, &out));
+    ASSERT_EQ(0, segments(a, &f, 6999, 6, 100, &out));
+    ASSERT_EQ(4, segments(a, &f, 7000 + 65535, 6, 100, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST later_segments_wrap_mod_2_32(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = split_hello(a, 50001, 0xfffffa00u, 100);
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 0xfffffa00u + 1448u, 100, &out));
+    ASSERT_FALSE(firc_autolist_segment(a, &f, 0xfffffa00u + 2896u, 100, &out));
+    ASSERT_EQ(3, segments(a, &f, 0xfffffa00u + 1448u, 3, 101, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST segments_of_an_unknown_answered_or_syn_only_flow_are_ignored(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_nomination_t nom;
+    firc_autolist_flow_t unknown = flow(10, 50001);
+    ASSERT_EQ(0, segments(a, &unknown, 8448, 6, 100, &out));
+    firc_autolist_flow_t answered = split_hello(a, 50002, 7000, 100);
+    ASSERT_FALSE(firc_autolist_reply(a, &answered, false, 101, &out));
+    ASSERT_EQ(0, segments(a, &answered, 8448, 6, 102, &out));
+    firc_autolist_flow_t syn_only = flow(10, 50003);
+    ASSERT_FALSE(firc_autolist_syn(a, &syn_only, 6999, 100, &nom));
+    ASSERT_EQ(0, segments(a, &syn_only, 8448, 6, 100, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+static bool silent(firc_autolist_t *a, uint16_t port, uint32_t close_ack, int64_t at, int64_t held,
+                   firc_autolist_failure_t *out) {
+    firc_autolist_flow_t f = flow(10, port);
+    firc_autolist_hint(a, &f.client, "quiet.test", &f.server, 1, at);
+    (void)firc_autolist_hello(a, &f, 7, 1000, "quiet.test", at, out);
+    return firc_autolist_unanswered_close(a, &f, close_ack, at + held, out);
+}
+
+TEST a_close_with_nothing_back_three_seconds_after_the_hello_is_no_answer(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    ASSERT(silent(a, 50001, 1000, 100, 3, &out));
+    ASSERT_STR_EQ("quiet.test", out.host);
+    ASSERT_EQ(FIRC_AUTOLIST_RETRANS, out.why);
+    ASSERT_EQ(1u, out.fails);
+    ASSERT_FALSE(out.bypass);
+    ASSERT_EQ(1u, firc_autolist_failures_day(a, 103));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_close_with_nothing_back_within_two_seconds_is_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    ASSERT_FALSE(silent(a, 50001, 1000, 100, 2, &out));
+    ASSERT_EQ(0u, firc_autolist_failures_day(a, 102));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_close_after_one_byte_back_is_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    ASSERT_FALSE(silent(a, 50001, 1001, 100, 30, &out));
+    ASSERT_FALSE(silent(a, 50002, 999, 100, 30, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST three_unanswered_closes_list_the_host(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    ASSERT(silent(a, 50001, 1000, 100, 5, &out));
+    ASSERT_FALSE(out.listed);
+    ASSERT(silent(a, 50002, 1000, 101, 5, &out));
+    ASSERT(silent(a, 50003, 1000, 102, 5, &out));
+    ASSERT(out.listed);
+    ASSERT_EQ(3u, out.fails);
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST an_unanswered_close_after_a_retransmission_failure_counts_once(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = flow(10, 50001);
+    ASSERT(hello_times(a, &f, "blocked.example", 4, 100, &out));
+    ASSERT_FALSE(firc_autolist_unanswered_close(a, &f, 0, 110, &out));
+    ASSERT_EQ(1u, firc_autolist_failures_day(a, 110));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST an_answered_flow_s_close_is_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = flow(10, 50001);
+    firc_autolist_hint(a, &f.client, "quiet.test", &f.server, 1, 100);
+    (void)firc_autolist_hello(a, &f, 7, 1000, "quiet.test", 100, &out);
+    ASSERT_FALSE(firc_autolist_reply(a, &f, false, 101, &out));
+    ASSERT_FALSE(firc_autolist_unanswered_close(a, &f, 1000, 110, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST an_unanswered_close_is_judged_once(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = flow(10, 50001);
+    ASSERT(silent(a, 50001, 1000, 100, 5, &out));
+    ASSERT_FALSE(firc_autolist_unanswered_close(a, &f, 1000, 106, &out));
+    ASSERT_EQ(1u, firc_autolist_failures_day(a, 106));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_close_of_a_flow_that_only_sent_syns_is_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_nomination_t nom;
+    firc_autolist_flow_t f = flow(10, 50001);
+    firc_autolist_hint(a, &f.client, "quiet.test", &f.server, 1, 100);
+    ASSERT_FALSE(firc_autolist_syn(a, &f, 6, 100, &nom));
+    ASSERT_FALSE(firc_autolist_unanswered_close(a, &f, 0, 110, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_close_never_seen_is_no_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = flow(10, 50001);
+    ASSERT_FALSE(firc_autolist_unanswered_close(a, &f, 0, 110, &out));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST a_bypass_flow_s_unanswered_close_is_a_bypass_failure(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    firc_autolist_failure_t out;
+    firc_autolist_flow_t f = flow(10, 50001);
+    (void)firc_autolist_hello(a, &f, 7, 1000, "quiet.test", 100, &out);
+    ASSERT(firc_autolist_unanswered_close(a, &f, 1000, 105, &out));
+    ASSERT(out.bypass);
+    firc_autolist_free(a);
+    PASS();
+}
+
 static firc_autolist_flow_t flow_at(uint16_t client_port, uint8_t server_last) {
     firc_autolist_flow_t f = flow(10, client_port);
     f.server.b[2] = 114;
@@ -1647,6 +1917,27 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(a_hello_sent_once_is_no_failure);
+    RUN_TEST(a_later_hello_segment_sent_three_times_again_is_no_answer);
+    RUN_TEST(later_segments_sent_once_each_are_no_failure);
+    RUN_TEST(any_earlier_segment_again_counts_as_a_resend);
+    RUN_TEST(one_round_resending_several_later_segments_counts_once);
+    RUN_TEST(segments_alone_keep_the_flow_past_its_lifetime);
+    RUN_TEST(resends_of_the_hello_and_of_its_later_segment_add_up);
+    RUN_TEST(a_later_segment_resent_then_the_hello_resent_add_up);
+    RUN_TEST(a_segment_at_the_hello_s_own_sequence_is_left_to_the_hello);
+    RUN_TEST(segments_outside_the_hello_s_first_64_kb_are_ignored);
+    RUN_TEST(later_segments_wrap_mod_2_32);
+    RUN_TEST(segments_of_an_unknown_answered_or_syn_only_flow_are_ignored);
+    RUN_TEST(a_close_with_nothing_back_three_seconds_after_the_hello_is_no_answer);
+    RUN_TEST(a_close_with_nothing_back_within_two_seconds_is_no_failure);
+    RUN_TEST(a_close_after_one_byte_back_is_no_failure);
+    RUN_TEST(three_unanswered_closes_list_the_host);
+    RUN_TEST(an_unanswered_close_after_a_retransmission_failure_counts_once);
+    RUN_TEST(an_answered_flow_s_close_is_no_failure);
+    RUN_TEST(an_unanswered_close_is_judged_once);
+    RUN_TEST(a_close_of_a_flow_that_only_sent_syns_is_no_failure);
+    RUN_TEST(a_close_never_seen_is_no_failure);
+    RUN_TEST(a_bypass_flow_s_unanswered_close_is_a_bypass_failure);
     RUN_TEST(three_sendings_again_make_a_failure_once);
     RUN_TEST(three_failed_connections_list_the_host);
     RUN_TEST(failures_too_far_apart_start_over);

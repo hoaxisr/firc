@@ -6,13 +6,13 @@
 #include "firc/autolistrules.h"
 #include "firc/autolistsvc.h"
 
-static fake_nflog_t *kernels[7];
-static uint16_t bound_group[7];
-static uint16_t bound_range[7];
+static fake_nflog_t *kernels[8];
+static uint16_t bound_group[8];
+static uint16_t bound_range[8];
 static int opened;
 
 static firc_nflog_t *open_fake(uint16_t group, uint16_t copy_range) {
-    if (opened >= 7) { return NULL; }
+    if (opened >= 8) { return NULL; }
     int fd = -1;
     kernels[opened] = fake_nflog_start(&fd);
     if (kernels[opened] == NULL) { return NULL; }
@@ -155,6 +155,19 @@ static bool fin(firc_autolist_svc_t *s, uint16_t client_port, uint32_t ack) {
     put_ack(pkt, ack);
     pkt[33] = 0x11;
     return push(s, 3, pkt, len);
+}
+
+static bool segment(firc_autolist_svc_t *s, uint16_t client_port, uint32_t seq) {
+    uint8_t data[200], pkt[260];
+    memset(data, 0x5a, sizeof(data));
+    size_t len = fake_nflog_packet(pkt, CLIENT, SERVER, 443, data, sizeof(data));
+    set_ports(pkt, client_port, 443);
+    pkt[24] = (uint8_t)(seq >> 24);
+    pkt[25] = (uint8_t)(seq >> 16);
+    pkt[26] = (uint8_t)(seq >> 8);
+    pkt[27] = (uint8_t)seq;
+    put_ack(pkt, 1000);
+    return push(s, 7, pkt, len);
 }
 
 static bool client_close(firc_autolist_svc_t *s, int which, uint16_t client_port, uint32_t ack, uint8_t flags) {
@@ -335,11 +348,11 @@ TEST the_svc_passes_bypasses_and_hints_to_the_judge(void) {
     PASS();
 }
 
-TEST svc_binds_seven_groups(void) {
+TEST svc_binds_eight_groups(void) {
     seen_t seen;
     firc_autolist_svc_t *s = start(&seen);
     ASSERT(s != NULL);
-    ASSERT_EQ(7, opened);
+    ASSERT_EQ(8, opened);
     ASSERT_EQ(6, bound_group[0]);
     ASSERT_EQ(7, bound_group[1]);
     ASSERT_EQ(8, bound_group[2]);
@@ -347,6 +360,7 @@ TEST svc_binds_seven_groups(void) {
     ASSERT_EQ(10, bound_group[4]);
     ASSERT_EQ(11, bound_group[5]);
     ASSERT_EQ(12, bound_group[6]);
+    ASSERT_EQ(13, bound_group[7]);
     ASSERT_EQ(FIRC_TAP_COPY_RANGE, bound_range[0]);
     ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[1]);
     ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[2]);
@@ -354,6 +368,7 @@ TEST svc_binds_seven_groups(void) {
     ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[4]);
     ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[5]);
     ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[6]);
+    ASSERT_EQ(FIRC_TAP_HEAD_RANGE, bound_range[7]);
     stop(s);
     PASS();
 }
@@ -514,6 +529,53 @@ TEST two_stalled_fins_nominate(void) {
     ASSERT_EQ(1, seen.nominated);
     ASSERT_STR_EQ("freeze.example.com", seen.nom.host);
     ASSERT_EQ(16384u, seen.nom.received);
+    ASSERT_EQ(0, seen.listed);
+    stop(s);
+    PASS();
+}
+
+TEST closes_with_nothing_back_list_the_host(void) {
+    seen_t seen;
+    firc_autolist_svc_t *s = start(&seen);
+    ASSERT(s != NULL);
+    ASSERT(hello(s, 50001, "quiet.example.com"));
+    ASSERT(hello(s, 50002, "quiet.example.com"));
+    clock_now += 3;
+    ASSERT(fin(s, 50001, 1000));
+    ASSERT_EQ(0, seen.listed);
+    ASSERT(client_close(s, 4, 50002, 1000, 0x14));
+    ASSERT_EQ(1, seen.listed);
+    ASSERT_STR_EQ("quiet.example.com", seen.host);
+    ASSERT_EQ(0, seen.nominated);
+    stop(s);
+    PASS();
+}
+
+TEST a_later_hello_segment_resent_lists_the_host(void) {
+    seen_t seen;
+    firc_autolist_svc_t *s = start(&seen);
+    ASSERT(s != NULL);
+    for (uint16_t port = 50001; port <= 50002; port++) {
+        ASSERT(hello(s, port, "split.example.com"));
+        ASSERT(segment(s, port, 7 + 1448));
+        ASSERT(segment(s, port, 7 + 1448));
+    }
+    ASSERT_EQ(1, seen.listed);
+    ASSERT_STR_EQ("split.example.com", seen.host);
+    ASSERT_EQ(0, seen.nominated);
+    stop(s);
+    PASS();
+}
+
+TEST later_hello_segments_sent_once_list_nothing(void) {
+    seen_t seen;
+    firc_autolist_svc_t *s = start(&seen);
+    ASSERT(s != NULL);
+    for (uint16_t port = 50001; port <= 50002; port++) {
+        ASSERT(hello(s, port, "split.example.com"));
+        ASSERT(segment(s, port, 7 + 1448));
+        ASSERT(segment(s, port, 7 + 2896));
+    }
     ASSERT_EQ(0, seen.listed);
     stop(s);
     PASS();
@@ -712,7 +774,7 @@ GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
-    RUN_TEST(svc_binds_seven_groups);
+    RUN_TEST(svc_binds_eight_groups);
     RUN_TEST(a_new_udp_flow_reaches_the_flow_callback);
     RUN_TEST(a_new_tcp_flow_reaches_the_flow_callback);
     RUN_TEST(a_hello_reaches_the_flow_callback_with_its_sni);
@@ -731,7 +793,10 @@ int main(int argc, char **argv) {
     RUN_TEST(ambiguous_syns_are_counted_for_the_day);
     RUN_TEST(a_client_that_never_asked_goes_to_bypassed);
     RUN_TEST(two_stalled_fins_nominate);
+    RUN_TEST(a_later_hello_segment_resent_lists_the_host);
+    RUN_TEST(later_hello_segments_sent_once_list_nothing);
     RUN_TEST(resets_on_two_connections_list_the_host);
+    RUN_TEST(closes_with_nothing_back_list_the_host);
     RUN_TEST(a_hello_sent_again_is_a_failure);
     RUN_TEST(a_working_reply_keeps_the_host_off);
     RUN_TEST(a_packet_on_the_reset_socket_without_rst_is_nothing);

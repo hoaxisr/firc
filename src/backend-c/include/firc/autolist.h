@@ -20,6 +20,8 @@
 #define FIRC_AUTOLIST_FAIL_SECS 60
 #define FIRC_AUTOLIST_RETRANS_THRESHOLD 3
 #define FIRC_AUTOLIST_SYN_SPAN_SECS 2
+#define FIRC_AUTOLIST_SILENT_SECS 3
+#define FIRC_AUTOLIST_HELLO_SPAN 65536u
 
 #define FIRC_AUTOLIST_STALL_MIN_BYTES 8192
 #define FIRC_AUTOLIST_STALL_MAX_BYTES 32768
@@ -120,6 +122,12 @@ bool firc_autolist_hello(firc_autolist_t *a, const firc_autolist_flow_t *f, uint
 
 bool firc_autolist_reply(firc_autolist_t *a, const firc_autolist_flow_t *f, bool rst, int64_t now,
                          firc_autolist_failure_t *out);
+
+bool firc_autolist_segment(firc_autolist_t *a, const firc_autolist_flow_t *f, uint32_t seq, int64_t now,
+                          firc_autolist_failure_t *out);
+
+bool firc_autolist_unanswered_close(firc_autolist_t *a, const firc_autolist_flow_t *f, uint32_t ack, int64_t now,
+                                    firc_autolist_failure_t *out);
 
 bool firc_autolist_fin(firc_autolist_t *a, const firc_autolist_flow_t *f, uint32_t ack, int64_t now,
                        firc_autolist_nomination_t *out);
