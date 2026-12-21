@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #define SVP_HOST "svc.example"
+#define SVP_TLS_HYBRID 2
 
 struct svp {
     int fd, peer, tls, accepted;

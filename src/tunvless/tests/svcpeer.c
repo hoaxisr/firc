@@ -100,6 +100,8 @@ static void *serve_tls(struct svp *s) {
     if (!(ssl = wolfSSL_new(ctx))) goto out;
     wolfSSL_SetIOReadCtx(ssl, &s->fd);
     wolfSSL_SetIOWriteCtx(ssl, &s->fd);
+    int hybrid[] = { WOLFSSL_X25519MLKEM768 };
+    if (s->tls == SVP_TLS_HYBRID && wolfSSL_set_groups(ssl, hybrid, 1) != WOLFSSL_SUCCESS) goto out;
     char offer[] = "h2,http/1.1";
     if (wolfSSL_UseALPN(ssl, offer, (unsigned)strlen(offer), WOLFSSL_ALPN_CONTINUE_ON_MISMATCH) != WOLFSSL_SUCCESS)
         goto out;

@@ -67,6 +67,7 @@ static int tls_get(const struct vless_node *n, const struct svc_url *u, const st
         snprintf(why, why_n, "cannot build the ClientHello");
         goto out;
     }
+    if (s->rst.pq) auth.mlkem_dk = s->rst.mlkem_dk;
     if (put_all(io, s->hello, hello_n)) {
         snprintf(why, why_n, "the ClientHello was not sent");
         goto out;

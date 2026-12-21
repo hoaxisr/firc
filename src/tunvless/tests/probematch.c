@@ -596,11 +596,14 @@ static void check_sub(const char *what, const char *want, const char *got) {
     printf("     want substring: %s\n     got:            %s\n", want, got);
 }
 
+static const char *g_svc_fp;
+
 static int run_svc(const char *url, const char *flow, const enum act *plan, int tls, const char *answer, int timeout_s,
                    int *status, char *why, size_t wn, long *ms) {
     struct vless_node n;
     node_plain(&n);
     if (flow) snprintf(n.flow, sizeof n.flow, "%s", flow);
+    if (g_svc_fp) snprintf(n.fp, sizeof n.fp, "%s", g_svc_fp);
     struct svc_url u;
     char e[128];
     if (probe_url_parse(url, &u.t, u.host, u.path, e, sizeof e) != 0) return -999;
@@ -663,6 +666,18 @@ static void vless_svc_https_200_passes(void) {
     check("vless svc https 200: TLS accepted", 1, g_svp.accepted);
     check("vless svc https 200: the GET inside TLS", 1, !strncmp(g_svp.req, "GET /p?q=1 HTTP/1.1\r\n", 21));
     check("vless svc https 200: a server preferring h2 gets http/1.1, the only offer", 1, !strcmp(g_svp.alpn, "http/1.1"));
+}
+
+static void vless_svc_https_firefox_hybrid_key_share_passes(void) {
+    static const enum act p[] = { A_SVC, A_END };
+    char why[256];
+    int st;
+    long ms;
+    g_svc_fp = "firefox";
+    int rc = run_svc("https://" SVP_HOST "/", NULL, p, SVP_TLS_HYBRID, "HTTP/1.1 200 OK\r\n\r\n", 3, &st, why, sizeof why, &ms);
+    g_svc_fp = NULL;
+    check("vless svc https firefox, server picks X25519MLKEM768: passes", 1, rc);
+    check("vless svc https firefox, server picks X25519MLKEM768: the status", 200, st);
 }
 
 static void vless_svc_https_wrong_name_fails(void) {
@@ -767,6 +782,7 @@ static void svc_cases(void) {
     vless_svc_http_403_fails();
     vless_svc_http_204_passes();
     vless_svc_https_200_passes();
+    vless_svc_https_firefox_hybrid_key_share_passes();
     vless_svc_https_wrong_name_fails();
     vless_svc_timeout_fails_with_zero_status();
     vless_svc_eof_fails_with_zero_status();

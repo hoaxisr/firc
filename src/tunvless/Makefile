@@ -430,7 +430,7 @@ $(T)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c $(TUN
 
 $(TW_LIB): $(WOLFSSL_SRC)/wolfssl/wolfcrypt/settings.h build/wolfssl/user_settings.h build/wolfssl/build.sh FORCE
 	@CC="$(CC)" AR="$(AR)" CFLAGS="-O2 -g" \
-		STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT -DSTEER_WOLFSSL_SERVER" \
+		STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT -DSTEER_WOLFSSL_SERVER -DWOLFSSL_PQC_HYBRIDS -DWOLFSSL_KEY_SHARE_DEFAULT_GROUP=WOLFSSL_ECC_X25519" \
 		sh build/wolfssl/build.sh $(WOLFSSL_SRC) $@
 
 $(T)/scrypto.o: $(CRYPTO_SRC) src/lib/scrypto.h src/lib/blake3.h $(TW_LIB)
