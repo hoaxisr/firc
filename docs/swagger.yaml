@@ -3792,7 +3792,8 @@ paths:
         update is downloaded, checked or installed (opkg restarts the daemon
         itself). If the
         script did not start or did not stop the daemon, the journal says so
-        and the request can be repeated.
+        and the request can be repeated. A daemon started while
+        `/opt/etc/firc/disabled` exists answers 403 and starts nothing.
       produces:
       - application/json
       responses:
@@ -3800,6 +3801,10 @@ paths:
           description: Accepted
           schema:
             $ref: '#/definitions/types.RestartRes'
+        "403":
+          description: Forbidden -- the daemon started with the disabled flag
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
         "409":
           description: >-
             Conflict -- a restart is already in progress, or an update is
@@ -3822,6 +3827,8 @@ paths:
         last check for a newer release on GitHub. Asks nothing of GitHub:
         the check is the one held since the last POST
         /system/update/check or daily check, and is gone after a restart.
+        A daemon started while `/opt/etc/firc/disabled` exists has no updater:
+        every /system/update* route answers 503.
       produces:
       - application/json
       responses:

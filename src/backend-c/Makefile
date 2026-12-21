@@ -51,6 +51,7 @@ XTABLES_SRCS := \
 # No external library dependencies.
 CORE_SRCS := \
     src/util/err.c \
+    src/util/disabled_flag.c \
     src/util/atomic_write.c \
     src/util/queue.c \
     src/util/bytebuf.c \
