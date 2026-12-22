@@ -127,6 +127,7 @@ NETFILTER_SRCS := \
     src/netfilter/ipset_to_link.c \
     src/netfilter/port_remap.c \
     src/netfilter/cleaner.c \
+    src/netfilter/last_run.c \
     src/netfilter/purge.c \
     src/netfilter/conntrack.c \
     src/netfilter/setnl.c \

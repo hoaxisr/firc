@@ -176,23 +176,24 @@ for bad in ("abc", "999999"):
     )
     assert result.returncode == 2, f"--ready-fd {bad}: expected exit 2, got {result.returncode}"
 
-read_end, write_end = os.pipe()
-try:
-    proc = subprocess.Popen(
-        [FIRCD, "--purge", "--ready-fd", str(write_end)],
-        pass_fds=(write_end,),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    os.close(write_end)
-    write_end = -1
-    assert read_until_eof(read_end, 30) == b"", "--purge must not report readiness"
-    assert proc.wait(timeout=30) == 2, "--purge with --ready-fd expected exit 2"
-finally:
-    if write_end >= 0:
+for mode in ("--purge", "--release"):
+    read_end, write_end = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [FIRCD, mode, "--ready-fd", str(write_end)],
+            pass_fds=(write_end,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         os.close(write_end)
-    os.close(read_end)
+        write_end = -1
+        assert read_until_eof(read_end, 30) == b"", f"{mode} must not report readiness"
+        assert proc.wait(timeout=30) == 2, f"{mode} with --ready-fd expected exit 2"
+    finally:
+        if write_end >= 0:
+            os.close(write_end)
+        os.close(read_end)
 
 print("ready_fd e2e: ok")
 PY

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "fake_conntrack.h"
 #include "fake_iptables.h"
 #include "fake_rtnl.h"
 #include "fake_setnl.h"
@@ -23,6 +24,7 @@ typedef struct {
     firc_ipt_t *ipt4, *ipt6;
     fake_rtnl_t *kernel;
     firc_rtnl_t *rtnl;
+    bool copied;
     char dir[64];
     char pool[128], tmp[128], sock[128], lock[128], fields[128], fields_tmp[136];
 } fx_t;
@@ -124,7 +126,7 @@ TEST nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched(void) {
     ASSERT(up(&f));
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep));
 
     static const char *jump[] = {"-j", "FIRC_POOLREJECT"};
     static const char *foreign[] = {"-i", "eth0", "-j", "ACCEPT"};
@@ -187,7 +189,7 @@ TEST a_raced_iptables_write_is_retried(void) {
     firc_fake_ipt_fail_at_commit(f.fake4, 1, FIRC_ERR_AGAIN);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep));
     ASSERT(rep.iptables_ok);
     ASSERT_EQ_FMTm("the raced write was tried again", (size_t)2, firc_fake_ipt_writes(f.fake4), "%zu");
     ASSERT_FALSE(firc_fake_ipt_chain_exists(f.fake4, "filter", "FIRC_POOLREJECT"));
@@ -202,9 +204,9 @@ TEST a_route_the_kernel_will_not_delete_is_reported_not_hidden(void) {
     fake_rtnl_fail_next_of(f.kernel, RTM_DELROUTE, EPERM);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep) != FIRC_OK);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep) != FIRC_OK);
     ASSERT(rep.iptables_ok);
-    ASSERT_EQ_FMTm("the rules went first, untouched by the refusal", (size_t)2, rep.rules_removed, "%zu");
+    ASSERT_EQ_FMTm("the rules went anyway, untouched by the refusal", (size_t)2, rep.rules_removed, "%zu");
     ASSERT_FALSEm("a route of ours is still there, and the report says so", rep.routes_ok);
     struct stat st;
     ASSERTm("the files went anyway", stat(f.pool, &st) != 0 && stat(f.dir, &st) != 0);
@@ -219,7 +221,7 @@ TEST every_step_runs_whatever_the_earlier_ones_did(void) {
     for (int i = 0; i < 3; i++) { firc_fake_ipt_fail_next_write(f.fake4, FIRC_ERR_IO); }
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_ERR_IO, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_ERR_IO, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep));
     ASSERT_FALSE(rep.iptables_ok);
     ASSERT_EQ_FMT((size_t)6, rep.routes_removed, "%zu");
     ASSERT_EQ_FMT((size_t)2, rep.rules_removed, "%zu");
@@ -236,7 +238,7 @@ TEST a_route_still_there_after_a_tolerated_delete_is_reported(void) {
     fake_rtnl_fail_next_of(f.kernel, RTM_DELROUTE, ESRCH);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ_FMT(FIRC_ERR_STATE, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep), "%d");
+    ASSERT_EQ_FMT(FIRC_ERR_STATE, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep), "%d");
     ASSERT_FALSE(rep.routes_ok);
     ASSERT_EQ_FMTm("a delete the kernel found nothing for is not counted", (size_t)5, rep.routes_removed, "%zu");
     down(&f);
@@ -250,7 +252,7 @@ TEST a_rule_the_kernel_will_not_delete_fails_the_purge(void) {
     fake_rtnl_fail_next_of(f.kernel, RTM_DELRULE, EPERM);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep) != FIRC_OK);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep) != FIRC_OK);
     ASSERTm("the routes were still taken", rep.routes_ok);
     down(&f);
     PASS();
@@ -273,7 +275,7 @@ TEST a_file_that_cannot_be_removed_fails_the_purge(void) {
     p.sock = kept;
     unlink(f.sock);
     firc_purge_report_t rep;
-    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep) != FIRC_OK);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep) != FIRC_OK);
     struct stat st;
     ASSERTm("the run dir itself went", stat(f.dir, &st) != 0);
     chmod(keep_dir, 0700);
@@ -287,7 +289,7 @@ TEST without_netlink_the_chains_still_go(void) {
     ASSERT(up(&f));
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT(firc_purge(f.ipt4, f.ipt6, NULL, NULL, "FIRC_", &p, &rep) != FIRC_OK);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, NULL, NULL, NULL, "FIRC_", NULL, &p, &rep) != FIRC_OK);
     ASSERT(rep.iptables_ok);
     ASSERT_FALSE(rep.routes_ok);
     ASSERT_FALSE(firc_fake_ipt_chain_exists(f.fake6, "filter", "FIRC_POOLREJECT"));
@@ -312,7 +314,7 @@ TEST the_refused_table_dumps_go_with_the_purge(void) {
     }
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    (void)firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, "FIRC_", &p, &rep);
+    (void)firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep);
     struct stat st;
     for (int i = 0; i < 6; i++) {
         ASSERT(stat(path[i], &st) != 0 && errno == ENOENT);
@@ -330,10 +332,275 @@ TEST without_an_ipv6_engine_the_ipv4_tables_still_go(void) {
     f.ipt6 = NULL;
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, NULL, f.rtnl, NULL, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, NULL, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep));
     ASSERT(rep.iptables_ok);
     ASSERT_FALSE(firc_fake_ipt_chain_exists(f.fake4, "nat", "FIRC_old"));
     ASSERT_FALSE(firc_fake_ipt_chain_exists(f.fake4, "filter", "FIRC_POOLREJECT"));
+    down(&f);
+    PASS();
+}
+
+static const uint8_t k_lan4[4] = {192, 168, 1, 10};
+static const uint8_t k_lan6[16] = {0xfd, 0x11};
+static const uint8_t k_far4[4][4] = {{203, 0, 113, 1}, {203, 0, 113, 2}, {203, 0, 113, 3}, {203, 0, 113, 4}};
+static const uint8_t k_far6[16] = {0x20, 0x01, 0x0d, 0xb8, 1};
+
+static fake_ct_t *live_flows(firc_ct_t **ct) {
+    fake_ct_t *k = fake_ct_start(ct);
+    if (k == NULL) { return NULL; }
+    fake_ct_add(k, AF_INET, k_lan4, k_pool4, k_far4[0], FIRC_MARK_HANDLED | firc_mark_group_value(3));
+    fake_ct_add(k, AF_INET6, k_lan6, k_pool6, k_far6, FIRC_MARK_HANDLED | firc_mark_group_value(3));
+    fake_ct_add(k, AF_INET, k_lan4, k_far4[1], k_far4[1], FIRC_MARK_HANDLED);
+    fake_ct_add(k, AF_INET, k_lan4, k_far4[2], k_far4[2], 0);
+    fake_ct_add(k, AF_INET, k_lan4, k_far4[3], k_far4[3], FIRC_MARK_HANDLED | 0x0ffffaaau);
+    return k;
+}
+
+TEST the_flows_of_ours_go_and_the_others_stay(void) {
+    const bool release[2] = {false, true};
+    for (int i = 0; i < 2; i++) {
+        fx_t f;
+        ASSERT(up(&f));
+        firc_ct_t *ct = NULL;
+        fake_ct_t *k = live_flows(&ct);
+        ASSERT(k != NULL);
+        firc_purge_paths_t p = paths_of(&f);
+        firc_purge_report_t rep;
+        ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, ct, "FIRC_", NULL, release[i] ? NULL : &p, &rep));
+        ASSERT_EQ_FMT((size_t)2, rep.flows, "%zu");
+        ASSERT(fake_ct_deleted(k, k_far4[0], 4));
+        ASSERT(fake_ct_deleted(k, k_far6, 16));
+        ASSERT_EQ_FMT((size_t)3, fake_ct_remaining(k), "%zu");
+        firc_ct_close(ct);
+        fake_ct_stop(k);
+        down(&f);
+    }
+    PASS();
+}
+
+static fake_ct_t *many_flows(firc_ct_t **ct, size_t many) {
+    fake_ct_t *k = fake_ct_start(ct);
+    for (size_t i = 0; k != NULL && i < many; i++) {
+        const uint8_t far[4] = {203, 0, (uint8_t)(i >> 8), (uint8_t)i};
+        fake_ct_add(k, AF_INET, k_lan4, far, far, FIRC_MARK_HANDLED | firc_mark_group_value(3));
+    }
+    return k;
+}
+
+TEST more_flows_than_one_pass_holds_all_go(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const size_t many = 4200;
+    firc_ct_t *ct = NULL;
+    fake_ct_t *k = many_flows(&ct, many);
+    ASSERT(k != NULL);
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, ct, "FIRC_", NULL, NULL, &rep));
+    ASSERT_EQ_FMT(many, rep.flows, "%zu");
+    ASSERT_EQ_FMT((size_t)0, fake_ct_remaining(k), "%zu");
+    firc_ct_close(ct);
+    fake_ct_stop(k);
+    down(&f);
+    PASS();
+}
+
+TEST with_the_chains_still_there_the_flows_get_one_pass(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    for (int i = 0; i < 3; i++) { firc_fake_ipt_fail_next_write(f.fake4, FIRC_ERR_IO); }
+    firc_ct_t *ct = NULL;
+    fake_ct_t *k = many_flows(&ct, 4200);
+    ASSERT(k != NULL);
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_ERR_IO, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, ct, "FIRC_", NULL, NULL, &rep));
+    ASSERT(fake_ct_remaining(k) > 0);
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(k), "%zu");
+    firc_ct_close(ct);
+    fake_ct_stop(k);
+    down(&f);
+    PASS();
+}
+
+TEST a_flow_the_kernel_will_not_delete_fails_the_release_and_stops_nothing(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_ct_t *ct = NULL;
+    fake_ct_t *k = live_flows(&ct);
+    ASSERT(k != NULL);
+    fake_ct_fail_next_delete(k, EPERM);
+    firc_purge_report_t rep;
+    ASSERT_EQ_FMT(firc_err_from_errno(EPERM), firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, ct, "FIRC_", NULL, NULL, &rep), "%d");
+    ASSERT_EQ_FMT((size_t)1, rep.flows, "%zu");
+    ASSERT_EQ_FMT((size_t)2, rep.rules_removed, "%zu");
+    ASSERT_EQ_FMT((size_t)6, rep.routes_removed, "%zu");
+    firc_ct_close(ct);
+    fake_ct_stop(k);
+    down(&f);
+    PASS();
+}
+
+static void copy_the_pool_route(const fake_rtnl_msg_t *m, void *ud) {
+    fx_t *f = ud;
+    if (m->type != RTM_DELROUTE || m->table != RT_TABLE_MAIN || m->family != AF_INET || f->copied) { return; }
+    f->copied = true;
+    fake_rtnl_add_route(f->kernel, AF_INET, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 4096);
+}
+
+TEST a_copy_made_during_the_purge_goes_too(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_on_record(f.kernel, copy_the_pool_route, &f);
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep));
+    ASSERT(f.copied);
+    ASSERT_EQ_FMT((size_t)7, rep.routes_removed, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_copy_that_would_not_go_is_found_by_the_next_purge(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_route(f.kernel, AF_INET, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 4096);
+    fake_rtnl_fail_next_of(f.kernel, RTM_DELROUTE, EPERM);
+    firc_purge_report_t rep;
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep) != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)4, rep.routes_removed, "%zu");
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep));
+    ASSERT_EQ_FMT((size_t)3, rep.routes_removed, "%zu");
+    down(&f);
+    PASS();
+}
+
+static void two_copies(const fx_t *f, uint32_t table) {
+    fake_rtnl_add_route(f->kernel, AF_INET, table, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 4096);
+    fake_rtnl_add_route(f->kernel, AF_INET6, table, RTN_UNREACHABLE, RTPROT_BOOT, k_pool6, 48, 4096);
+}
+
+TEST a_copy_written_after_a_release_is_found_by_the_next(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_last_run_t last = {0};
+    firc_last_run_add(&last, FIRC_LAST_RUN_PREFIX, "FIRC_");
+    firc_last_run_add(&last, FIRC_LAST_RUN_POOL, "198.18.0.0/15");
+    firc_last_run_add(&last, FIRC_LAST_RUN_POOL, "no address");
+    firc_last_run_add(&last, FIRC_LAST_RUN_POOL, "fd37:9a00::/48");
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", &last, NULL, &rep));
+    two_copies(&f, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_other4, 15, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 7);
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", &last, NULL, &rep));
+    ASSERT_EQ_FMT((size_t)2, rep.routes_removed, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST the_last_run_file_goes_only_with_a_clean_kernel(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    char last[128];
+    snprintf(last, sizeof(last), "%s/last-run", f.dir);
+    FILE *fp = fopen(last, "w");
+    ASSERT(fp != NULL);
+    fclose(fp);
+    firc_purge_paths_t p = paths_of(&f);
+    p.last_run_file = last;
+    fake_rtnl_fail_next_of(f.kernel, RTM_DELROUTE, EPERM);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, NULL) != FIRC_OK);
+    ASSERT_EQ(0, access(last, F_OK));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, NULL));
+    ASSERT(access(last, F_OK) != 0);
+    down(&f);
+    PASS();
+}
+
+TEST a_killed_daemon_s_group_routes_are_counted(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x20000, FIRC_MARK_GROUP_MASK, 1000, FIRC_RULE_PRIORITY);
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep));
+    ASSERT_EQ_FMT((size_t)3, rep.rules_removed, "%zu");
+    ASSERT_EQ_FMT((size_t)6, rep.routes_removed, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST the_firmware_s_copies_of_the_pool_route_go_too(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_route(f.kernel, AF_INET, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 4096);
+    fake_rtnl_scope_last_route(f.kernel, RT_SCOPE_LINK);
+    fake_rtnl_add_route(f.kernel, AF_INET6, 4096, RTN_UNREACHABLE, RTPROT_BOOT, k_pool6, 48, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4098, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 7);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4098, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 16, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4098, RTN_UNREACHABLE, RTPROT_BOOT, k_other4, 15, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4100, RTN_UNREACHABLE, RTPROT_STATIC, k_pool4, 15, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4100, RTN_UNICAST, RTPROT_BOOT, k_pool4, 15, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNREACHABLE, RTPROT_BOOT, k_pool4, 15, 4096);
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep));
+    ASSERT_EQ_FMT((size_t)8, rep.routes_removed, "%zu");
+    fake_rtnl_msg_t m[32];
+    size_t n = fake_rtnl_messages(f.kernel, m, 32), v4 = 0, v6 = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (m[i].type != RTM_DELROUTE || m[i].protocol == FIRC_RTPROT) { continue; }
+        ASSERT_EQ_FMT(4096u, m[i].table, "%u");
+        ASSERT_EQ_FMT((unsigned)RTN_UNREACHABLE, (unsigned)m[i].rtm_type, "%u");
+        if (m[i].family == AF_INET) { v4++; } else { v6++; }
+    }
+    ASSERT_EQ_FMT((size_t)1, v4, "%zu");
+    ASSERT_EQ_FMT((size_t)1, v6, "%zu");
+    down(&f);
+    PASS();
+}
+
+typedef struct {
+    firc_fake_ipt_t *ipt;
+    bool chains;
+    int seen;
+} order_t;
+
+static void chains_at_flush(void *ud) {
+    order_t *o = ud;
+    o->seen++;
+    o->chains = o->chains || firc_fake_ipt_chain_exists(o->ipt, "nat", "FIRC_old");
+}
+
+TEST the_chains_are_gone_before_the_flows(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_ct_t *ct = NULL;
+    fake_ct_t *k = live_flows(&ct);
+    ASSERT(k != NULL);
+    order_t o = {f.fake4, false, 0};
+    fake_ct_on_dump(k, chains_at_flush, &o);
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, ct, "FIRC_", NULL, NULL, NULL));
+    ASSERT(o.seen > 0);
+    ASSERT_FALSE(o.chains);
+    firc_ct_close(ct);
+    fake_ct_stop(k);
+    down(&f);
+    PASS();
+}
+
+TEST a_release_takes_the_kernel_state_and_leaves_the_files(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_purge_report_t rep;
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, &rep));
+    firc_fake_ipt_t *fakes[2] = {f.fake4, f.fake6};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_FALSE(firc_fake_ipt_chain_exists(fakes[i], "nat", "FIRC_old"));
+        ASSERT_FALSE(firc_fake_ipt_chain_exists(fakes[i], "filter", "FIRC_POOLREJECT"));
+    }
+    ASSERT_EQ_FMT((size_t)2, rep.rules_removed, "%zu");
+    ASSERT_EQ_FMT((size_t)6, rep.routes_removed, "%zu");
+    ASSERT_FALSE(rep.run_dir_removed);
+    const char *files[6] = {f.pool, f.tmp, f.sock, f.lock, f.fields, f.fields_tmp};
+    struct stat st;
+    for (int i = 0; i < 6; i++) { ASSERT_EQm(files[i], 0, stat(files[i], &st)); }
     down(&f);
     PASS();
 }
@@ -370,7 +637,7 @@ TEST purge_destroys_the_sets_and_counts_them(void) {
     ASSERT(k != NULL);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, NULL, "FIRC_", NULL, &p, &rep));
     ASSERT_EQ_FMT((size_t)2, rep.sets, "%zu");
     ASSERT_FALSE(fake_setnl_has(k, "FIRC_deadbeefS4"));
     ASSERT_FALSE(fake_setnl_has(k, "FIRC_deadbeefT6"));
@@ -390,7 +657,7 @@ TEST purge_with_a_busy_set_exits_nonzero(void) {
     fake_setnl_reference(k, "FIRC_deadbeefS4", true);
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, "FIRC_", &p, &rep) != FIRC_OK);
+    ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, NULL, "FIRC_", NULL, &p, &rep) != FIRC_OK);
     ASSERT(rep.iptables_ok);
     ASSERT(fake_setnl_has(k, "FIRC_deadbeefS4"));
     ASSERT_FALSE(fake_setnl_has(k, "FIRC_deadbeefT6"));
@@ -412,7 +679,7 @@ TEST a_kernel_without_ip_set_has_no_sets_to_sweep(void) {
     ASSERT_EQ_FMT((size_t)0, destroyed, "%zu");
     firc_purge_paths_t p = paths_of(&f);
     firc_purge_report_t rep;
-    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, "FIRC_", &p, &rep));
+    ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, sets, NULL, "FIRC_", NULL, &p, &rep));
     firc_setnl_free(sets);
     fake_setnl_stop(k);
     down(&f);
@@ -783,6 +1050,18 @@ int main(int argc, char **argv) {
     RUN_TEST(without_netlink_the_chains_still_go);
     RUN_TEST(the_refused_table_dumps_go_with_the_purge);
     RUN_TEST(without_an_ipv6_engine_the_ipv4_tables_still_go);
+    RUN_TEST(the_flows_of_ours_go_and_the_others_stay);
+    RUN_TEST(more_flows_than_one_pass_holds_all_go);
+    RUN_TEST(with_the_chains_still_there_the_flows_get_one_pass);
+    RUN_TEST(a_flow_the_kernel_will_not_delete_fails_the_release_and_stops_nothing);
+    RUN_TEST(the_chains_are_gone_before_the_flows);
+    RUN_TEST(a_release_takes_the_kernel_state_and_leaves_the_files);
+    RUN_TEST(the_firmware_s_copies_of_the_pool_route_go_too);
+    RUN_TEST(a_copy_made_during_the_purge_goes_too);
+    RUN_TEST(a_copy_written_after_a_release_is_found_by_the_next);
+    RUN_TEST(the_last_run_file_goes_only_with_a_clean_kernel);
+    RUN_TEST(a_copy_that_would_not_go_is_found_by_the_next_purge);
+    RUN_TEST(a_killed_daemon_s_group_routes_are_counted);
     RUN_TEST(the_sweep_helper_with_an_empty_keep_takes_every_set_of_ours);
     RUN_TEST(purge_destroys_the_sets_and_counts_them);
     RUN_TEST(purge_with_a_busy_set_exits_nonzero);

@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1205,6 +1206,53 @@ static firc_ipt_t *open_engine(firc_ipt_proto_t fam, bool purge, const char *pre
     return ipt;
 }
 
+static firc_err_t clean_prefix(firc_setnl_t *sets, const char *old)
+{
+    FIRC_INFO("an earlier run used the chain prefix %s: its chains are removed", old);
+    bool no_family = false;
+    firc_ipt_t *v4 = open_engine(FIRC_IPT_PROTO_IPV4, true, old, &no_family);
+    firc_ipt_t *v6 = open_engine(FIRC_IPT_PROTO_IPV6, true, old, &no_family);
+    firc_err_t err = firc_netfilter_clean_retrying(v4, v6, NULL);
+    if (err == FIRC_OK && (v4 == NULL || (v6 == NULL && !no_family))) { err = FIRC_ERR_IO; }
+    firc_ipt_free(v4);
+    firc_ipt_free(v6);
+    firc_err_t e = firc_purge_sets(sets, old, NULL);
+    return err != FIRC_OK ? err : e;
+}
+
+static firc_err_t clean_other_prefixes(firc_setnl_t *sets, const char *now, firc_last_run_t *last)
+{
+    firc_err_t first = firc_last_run_load(FIRC_LAST_RUN_PATH, last);
+    if (first != FIRC_OK) { FIRC_WARN("%s not read: %s", FIRC_LAST_RUN_PATH, firc_err_str(first)); }
+    for (size_t i = 0; i < last->n;) {
+        const char *old = firc_last_run_value(last, i, FIRC_LAST_RUN_PREFIX);
+        if (old == NULL || strcmp(old, now) == 0) {
+            i++;
+            continue;
+        }
+        firc_err_t err = clean_prefix(sets, old);
+        if (err == FIRC_OK) {
+            firc_last_run_drop(last, i);
+            continue;
+        }
+        FIRC_WARN("not everything under the chain prefix %s was removed: %s", old, firc_err_str(err));
+        if (first == FIRC_OK) { first = err; }
+        i++;
+    }
+    return first;
+}
+
+static void add_pool_to_last_run(void *ud, int family, uint32_t table, uint32_t metric, const firc_ip_t *base,
+                                 uint8_t prefix)
+{
+    (void)table;
+    (void)metric;
+    char addr[INET6_ADDRSTRLEN], cidr[INET6_ADDRSTRLEN + 5];
+    if (inet_ntop(family, base->b, addr, sizeof(addr)) == NULL) { return; }
+    snprintf(cidr, sizeof(cidr), "%s/%u", addr, prefix);
+    firc_last_run_add(ud, FIRC_LAST_RUN_POOL, cidr);
+}
+
 static firc_setnl_t *open_sets(void)
 {
     firc_setnl_t *s = NULL;
@@ -1291,8 +1339,8 @@ static bool dot_bootstrap(void *ud, const char *host, firc_dot_resolve_done_fn d
 
 static void print_usage(void)
 {
-    fprintf(stderr, "usage: fircd [--config <path>] [--output-floor <level>] [--ready-fd <fd>] [--purge] | "
-                    "--version\n");
+    fprintf(stderr, "usage: fircd [--config <path>] [--output-floor <level>] [--ready-fd <fd>] "
+                    "[--purge | --release] | --version\n");
 }
 
 int main(int argc, char **argv)
@@ -1307,6 +1355,7 @@ int main(int argc, char **argv)
     firc_log_nonblocking();
     /* --purge takes the lock like a start; an unknown argument prints usage and exits 2. */
     bool purge = false;
+    bool release = false;
     const char *config_path = FIRC_CONFIG_PATH;
     firc_log_level_t out_floor = FIRC_LOG_DEBUG;
     firc_ready_fd_t ready_fd = {.fd = -1};
@@ -1317,6 +1366,8 @@ int main(int argc, char **argv)
             return 0;
         } else if (strcmp(argv[i], "--purge") == 0) {
             purge = true;
+        } else if (strcmp(argv[i], "--release") == 0) {
+            release = true;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             config_path = argv[++i];
         } else if (strcmp(argv[i], "--output-floor") == 0 && i + 1 < argc &&
@@ -1348,15 +1399,18 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (ready_fd.fd >= 0 && purge) {
+    if ((purge && release) || (ready_fd.fd >= 0 && (purge || release))) {
         firc_ready_fd_close(&ready_fd);
         print_usage();
         return 2;
     }
+    const bool sweep = purge || release;
 
     const bool disabled_at_start = firc_disabled_flag_present();
     if (purge) {
         FIRC_INFO("purging firc's state, version=%s", FIRC_VERSION);
+    } else if (release) {
+        FIRC_INFO("releasing firc's netfilter state, version=%s", FIRC_VERSION);
     } else {
         FIRC_INFO("starting firc daemon (C) version=%s", FIRC_VERSION);
         if (disabled_at_start) {
@@ -1379,9 +1433,9 @@ int main(int argc, char **argv)
     char failed_path[4096];
     firc_err_t err =
         load_config_pair(&cfg, config_path, false, failed_path, sizeof(failed_path));
-    if (err != FIRC_OK && err != FIRC_ERR_NOENT && purge) {
+    if (err != FIRC_OK && err != FIRC_ERR_NOENT && sweep) {
         /* the config may be the corrupt thing being removed: purge goes on with the defaults */
-        FIRC_WARN("purge: config %s not loaded (%s); using the defaults", failed_path,
+        FIRC_WARN("%s: config %s not loaded (%s); using the defaults", purge ? "purge" : "release", failed_path,
                   firc_err_str(err));
         firc_config_clear(&cfg);
         err = firc_config_init_defaults(&cfg);
@@ -1395,7 +1449,7 @@ int main(int argc, char **argv)
     (void)firc_event_boot();
 
     /* Before any thread exists (refresher, committer, curl): an unblocked thread takes the signal's default action. */
-    if (!purge && firc_loop_block_signals(&set) != FIRC_OK) {
+    if (!sweep && firc_loop_block_signals(&set) != FIRC_OK) {
         FIRC_ERROR("failed to block signals");
         firc_config_clear(&cfg);
         return 1;
@@ -1408,12 +1462,12 @@ int main(int argc, char **argv)
     d.lock_fd = -1;
 
     /* Recreate the conf dir if removed: the ULA prefix is written into it on first start. */
-    if (mkdir(FIRC_APP_CONF_DIR, 0755) == 0) {
+    if (!sweep && mkdir(FIRC_APP_CONF_DIR, 0755) == 0) {
         /* chmod after mkdir: the umask masks mkdir's mode. */
         (void)chmod(FIRC_APP_CONF_DIR, 0755);
         FIRC_WARN("%s did not exist and was created: firc's configuration is not there",
                   FIRC_APP_CONF_DIR);
-    } else if (errno != EEXIST) {
+    } else if (!sweep && errno != EEXIST) {
         FIRC_WARN("cannot create %s: %s", FIRC_APP_CONF_DIR, strerror(errno));
     }
 
@@ -1462,6 +1516,11 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
+    if (err != FIRC_OK && release) {
+        FIRC_ERROR("cannot take %s (%s): nothing was released", FIRC_INSTANCE_LOCK_PATH, firc_err_str(err));
+        firc_config_clear(&cfg);
+        return 1;
+    }
     if (err != FIRC_OK) {
         /* No lock file and no way to make one: run unlocked rather than not at all. */
         FIRC_WARN("cannot take %s (%s); running without the instance lock", FIRC_INSTANCE_LOCK_PATH,
@@ -1496,19 +1555,19 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (!cfg.app.netfilter.disable_ipv4 || purge) {
+    if (!cfg.app.netfilter.disable_ipv4 || sweep) {
         bool no_family = false;
-        d.ipt4 = open_engine(FIRC_IPT_PROTO_IPV4, purge, cfg.app.netfilter.iptables.chain_prefix, &no_family);
+        d.ipt4 = open_engine(FIRC_IPT_PROTO_IPV4, sweep, cfg.app.netfilter.iptables.chain_prefix, &no_family);
         if (!d.ipt4) {
             daemon_teardown(&d);
             firc_config_clear(&cfg);
             return 1;
         }
     }
-    if (!cfg.app.netfilter.disable_ipv6 || purge) {
+    if (!cfg.app.netfilter.disable_ipv6 || sweep) {
         bool no_family = false;
-        d.ipt6 = open_engine(FIRC_IPT_PROTO_IPV6, purge, cfg.app.netfilter.iptables.chain_prefix, &no_family);
-        if (!d.ipt6 && !(purge && no_family)) {
+        d.ipt6 = open_engine(FIRC_IPT_PROTO_IPV6, sweep, cfg.app.netfilter.iptables.chain_prefix, &no_family);
+        if (!d.ipt6 && !(sweep && no_family)) {
             daemon_teardown(&d);
             firc_config_clear(&cfg);
             return 1;
@@ -1525,16 +1584,21 @@ int main(int argc, char **argv)
 
     d.sets = open_sets();
 
-    if (purge) {
+    if (sweep) {
         d.rtnl = firc_rtnl_open();
-        if (d.rtnl == NULL) { FIRC_WARN("purge: rtnetlink not available"); }
+        if (d.rtnl == NULL) { FIRC_WARN("rtnetlink not available"); }
+        d.ct = firc_ct_open();
+        firc_last_run_t last;
+        firc_err_t other = clean_other_prefixes(d.sets, cfg.app.netfilter.iptables.chain_prefix, &last);
         firc_purge_paths_t paths = {.pool_file = FIRC_POOL_STATE_PATH, .fields_file = FIRC_FIELDS_STATE_PATH,
+                                    .last_run_file = other == FIRC_OK ? FIRC_LAST_RUN_PATH : NULL,
                                     .sock = FIRC_SOCK_PATH, .lock = FIRC_INSTANCE_LOCK_PATH, .run_dir = FIRC_APP_RUN_DIR};
         firc_purge_report_t report;
-        err = firc_purge(d.ipt4, d.ipt6, d.rtnl, d.sets, cfg.app.netfilter.iptables.chain_prefix, &paths, &report);
+        err = firc_purge(d.ipt4, d.ipt6, d.rtnl, d.sets, d.ct, cfg.app.netfilter.iptables.chain_prefix, &last,
+                         purge ? &paths : NULL, &report);
         daemon_teardown(&d);
         firc_config_clear(&cfg);
-        return err == FIRC_OK ? 0 : 1;
+        return err == FIRC_OK && other == FIRC_OK ? 0 : 1;
     }
 
     firc_fakeip_cfg_t pool_cfg;
@@ -1577,6 +1641,13 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    const char *prefix = cfg.app.netfilter.iptables.chain_prefix;
+    firc_last_run_t last;
+    (void)clean_other_prefixes(d.sets, prefix, &last);
+    firc_last_run_add(&last, FIRC_LAST_RUN_PREFIX, prefix);
+    firc_pool_reject_plan(d.pool, RT_TABLE_MAIN, FIRC_POOL_REJECT_METRIC_MAIN, add_pool_to_last_run, &last);
+    err = firc_last_run_save(FIRC_LAST_RUN_PATH, &last);
+    if (err != FIRC_OK) { FIRC_WARN("%s not written: %s", FIRC_LAST_RUN_PATH, firc_err_str(err)); }
     err = firc_netfilter_clean_retrying(d.ipt4, d.ipt6, d.pool);
     if (err != FIRC_OK) {
         FIRC_ERROR("failed to clear iptables: %s", firc_err_str(err));
@@ -1584,7 +1655,7 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
-    (void)firc_purge_sets(d.sets, cfg.app.netfilter.iptables.chain_prefix, NULL);
+    (void)firc_purge_sets(d.sets, prefix, NULL);
     /* Without conntrack every flush is a no-op, not an error. */
     d.ct = firc_ct_open();
     if (d.ct == NULL) {

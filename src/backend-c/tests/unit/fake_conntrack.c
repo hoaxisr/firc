@@ -54,6 +54,8 @@ struct fake_ct {
     size_t dump_padding;
     uint32_t next_id;
     bool recreate_on_delete;
+    void (*on_dump)(void *ud);
+    void *on_dump_ud;
 };
 
 static size_t addr_len(int family) { return family == AF_INET ? 4u : 16u; }
@@ -212,7 +214,10 @@ static void answer(struct fake_ct *f, const struct nlmsghdr *req) {
         f->dumps++;
         bool silent = f->silent;
         int delay = f->dump_delay_ms;
+        void (*on_dump)(void *ud) = f->on_dump;
+        void *on_dump_ud = f->on_dump_ud;
         pthread_mutex_unlock(&f->mu);
+        if (on_dump != NULL) { on_dump(on_dump_ud); }
         if (delay > 0) {
             struct timespec ts = {.tv_sec = delay / 1000, .tv_nsec = (long)(delay % 1000) * 1000000L};
             nanosleep(&ts, NULL);
@@ -442,6 +447,13 @@ void fake_ct_fail_next_delete(fake_ct_t *f, int err) {
 void fake_ct_never_answer_deletes(fake_ct_t *f) {
     pthread_mutex_lock(&f->mu);
     f->silent_deletes = true;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_on_dump(fake_ct_t *f, void (*fn)(void *ud), void *ud) {
+    pthread_mutex_lock(&f->mu);
+    f->on_dump = fn;
+    f->on_dump_ud = ud;
     pthread_mutex_unlock(&f->mu);
 }
 

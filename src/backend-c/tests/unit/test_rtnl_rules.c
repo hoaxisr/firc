@@ -154,7 +154,7 @@ TEST an_untagged_reject_route_at_the_pool_prefix_is_restamped(void) {
     }
     ASSERT_EQ_FMTm("one tagged replace was sent", (size_t)1, replaced, "%zu");
     size_t removed = 0, left = 0;
-    ASSERT_EQ(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left));
+    ASSERT_EQ(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left));
     ASSERT_EQ_FMTm("...and a purge now finds it", (size_t)1, removed, "%zu");
     down(&f);
     PASS();
@@ -184,8 +184,8 @@ TEST a_dump_abandoned_on_a_bad_message_is_read_to_its_end(void) {
     fake_rtnl_short_error_in_dump(f.kernel);
     size_t removed = 0, left = 0;
     ASSERT_EQ_FMTm("a message too short to be the error it claims to be", FIRC_ERR_PROTO,
-                   firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
-    ASSERT_EQ_FMTm("the next dump runs", FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
+                   firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
+    ASSERT_EQ_FMTm("the next dump runs", FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
     ASSERT_EQ_FMT((size_t)2, removed, "%zu");
     down(&f);
     PASS();
@@ -214,7 +214,7 @@ TEST a_purge_takes_its_own_v6_route_not_the_operators_at_the_same_key(void) {
     fake_rtnl_route_via(f.kernel, 5, their_gw, 16);
     fake_rtnl_add_route(f.kernel, AF_INET6, RT_TABLE_MAIN, RTN_UNREACHABLE, FIRC_RTPROT, pool, 32, 4096);
     size_t removed = 0, left = 0;
-    ASSERT_EQ_FMT(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
+    ASSERT_EQ_FMT(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
     ASSERT_EQ_FMT((size_t)1, removed, "%zu");
     ASSERT_EQ_FMTm("nothing of ours is left", (size_t)0, left, "%zu");
     ASSERT_EQ_FMTm("the operator's route survived the purge", FIRC_ERR_EXIST,
@@ -228,7 +228,7 @@ TEST a_purge_takes_its_own_v6_route_not_the_operators_at_the_same_key(void) {
     fake_rtnl_route_via(f.kernel, 5, our_gw, 16);
     removed = 0;
     left = 0;
-    ASSERT_EQ_FMT(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
+    ASSERT_EQ_FMT(FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
     ASSERT_EQ_FMT((size_t)1, removed, "%zu");
     ASSERT_EQ_FMTm("ours went, not the operator's route ahead of it on the same device", (size_t)0, left, "%zu");
     down(&f);
@@ -259,9 +259,9 @@ TEST an_abandoned_dump_is_read_to_its_end_so_the_next_dump_can_start(void) {
     fake_rtnl_add_route(f.kernel, AF_INET, 200, RTN_UNREACHABLE, FIRC_RTPROT, pool, 15, 5);
     fake_rtnl_set_dump_reply_padding(f.kernel, 12000);
     size_t removed = 0, left = 0;
-    ASSERT_EQ_FMT(FIRC_ERR_LIMIT, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
+    ASSERT_EQ_FMT(FIRC_ERR_LIMIT, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
     fake_rtnl_set_dump_reply_padding(f.kernel, 0);
-    ASSERT_EQ_FMTm("the next dump runs", FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, &removed, &left), "%d");
+    ASSERT_EQ_FMTm("the next dump runs", FIRC_OK, firc_rtnl_purge_tagged_routes(f.rtnl, NULL, 0, &removed, &left), "%d");
     ASSERT_EQ_FMT((size_t)3, removed, "%zu");
     down(&f);
     PASS();

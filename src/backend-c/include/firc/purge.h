@@ -4,8 +4,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "firc/conntrack.h"
 #include "firc/err.h"
 #include "firc/iptables.h"
+#include "firc/last_run.h"
 #include "firc/opkgtun.h"
 #include "firc/rtnl.h"
 #include "firc/setnl.h"
@@ -13,6 +15,7 @@
 typedef struct {
     const char *pool_file;
     const char *fields_file;
+    const char *last_run_file;
     const char *sock;
     const char *lock;
     const char *run_dir;
@@ -24,12 +27,16 @@ typedef struct {
     size_t rules_removed;
     size_t routes_removed;
     size_t sets;
+    size_t flows;
     bool run_dir_removed;
 } firc_purge_report_t;
 
-/* `fircd --purge`: runs every step even after a failure, returns the first error. Args nullable. */
+/* `fircd --purge`, and `fircd --release` with paths NULL: runs every step even after a failure, returns the first
+   error. The pools in last tell the firmware's copies once main's routes are gone; last_run_file goes only when
+   every kernel step succeeded. Args nullable. */
 firc_err_t firc_purge(firc_ipt_t *ipt4, firc_ipt_t *ipt6, firc_rtnl_t *rtnl, firc_setnl_t *sets,
-                      const char *chain_prefix, const firc_purge_paths_t *paths, firc_purge_report_t *report);
+                      firc_ct_t *ct, const char *chain_prefix, const firc_last_run_t *last,
+                      const firc_purge_paths_t *paths, firc_purge_report_t *report);
 
 typedef struct {
     firc_err_t (*lock)(const char *path, int *fd);

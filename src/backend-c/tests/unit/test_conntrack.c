@@ -232,6 +232,21 @@ TEST a_flow_whose_group_kept_its_field_stays(void) {
     PASS();
 }
 
+TEST a_firmware_policy_mark_is_no_stale_field(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {203, 0, 113, 7}, ours[4] = {203, 0, 113, 8};
+    const uint8_t pool4[4] = {198, 18, 0, 0};
+    fake_ct_add(f.kernel, AF_INET, src, dst, dst, FIRC_MARK_HANDLED | 0x0ffffaaau);
+    fake_ct_add(f.kernel, AF_INET, src, ours, ours, FIRC_MARK_HANDLED | 0x0f05faaau);
+    size_t deleted = 0;
+    ASSERT_EQ(FIRC_OK, firc_ct_flush_stale_group_marks(f.ct, pool4, 15, NULL, 0, NULL, 0, FIRC_MARK_GROUP_MASK, &deleted));
+    ASSERT_EQ_FMT((size_t)1, deleted, "%zu");
+    ASSERT(fake_ct_deleted(f.kernel, ours, 4));
+    down(&f);
+    PASS();
+}
+
 /* Catches: a flow kept although its group now holds another field and another group steers it. */
 TEST a_flow_whose_group_now_holds_another_field_goes(void) {
     fx_t f;
@@ -1293,6 +1308,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_delete_names_the_entry_the_dump_found_not_the_tuple);
     RUN_TEST(a_flow_whose_group_kept_its_field_stays);
     RUN_TEST(a_flow_whose_group_now_holds_another_field_goes);
+    RUN_TEST(a_firmware_policy_mark_is_no_stale_field);
     RUN_TEST(a_flow_whose_group_is_gone_goes);
     RUN_TEST(a_mark_firc_did_not_write_is_left_alone);
     RUN_TEST(a_fake_address_no_live_chunk_covers_goes);

@@ -34,6 +34,7 @@ void fake_ct_never_answer_dumps(fake_ct_t *f);
 void fake_ct_never_answer_deletes(fake_ct_t *f);
 
 size_t fake_ct_dumps(fake_ct_t *f);
+void fake_ct_on_dump(fake_ct_t *f, void (*fn)(void *ud), void *ud);
 
 bool fake_ct_dump_filtered_on_mark(fake_ct_t *f, uint32_t *value, uint32_t *mask);
 

@@ -365,7 +365,7 @@ static bool wanted(const struct nlmsghdr *h, scan_t *s, ct_hit_t *out) {
     }
     if (s->mode == SCAN_BY_MARK &&
         (!have_mark || (mark & s->mark_mask) != (s->mark_value & s->mark_mask) ||
-         (s->field_mask != 0 && (mark & s->field_mask) == 0))) {
+         (s->field_mask != 0 && ((mark & s->field_mask) == 0 || firc_mark_is_firmware(mark))))) {
         return false;
     }
     if (orig == NULL) { return false; }
@@ -382,7 +382,7 @@ static bool wanted(const struct nlmsghdr *h, scan_t *s, ct_hit_t *out) {
         if (!have_mark || field == 0) { return false; }
         if (s->only_field != 0 && field != s->only_field) { return false; }
         /* No handled bit: not ours. This keeps firmware policy marks out; the converse does not hold. */
-        if ((mark & FIRC_MARK_HANDLED) == 0) { return false; }
+        if ((mark & FIRC_MARK_HANDLED) == 0 || firc_mark_is_firmware(mark)) { return false; }
         uint8_t orig_dst[16] = {0};
         if (!tuple_dst(orig, family, orig_dst)) { return false; }
         const char *why = "stale";

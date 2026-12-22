@@ -8,6 +8,7 @@
 #include <linux/netlink.h>
 
 #include "firc/err.h"
+#include "firc/fakeip_addr.h"
 
 typedef struct firc_rtnl firc_rtnl_t;
 
@@ -126,7 +127,15 @@ void firc_rtnl_fields_now(const firc_rtnl_t *r, firc_rtnl_fields_fn fn, void *ud
 /* Removes ip rules a previous instance left (firc's mask at firc's priority); call at startup. */
 firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed);
 
-/* Removes every route carrying FIRC_RTPROT; *left is what a second dump still shows. */
-firc_err_t firc_rtnl_purge_tagged_routes(firc_rtnl_t *r, size_t *removed, size_t *left);
+typedef struct {
+    firc_ip_t base;
+    uint8_t prefix_len;
+    uint32_t metric;
+} firc_rtnl_pool_t;
+
+/* Removes every route carrying FIRC_RTPROT and the firmware's copies, in its policy tables, of main's unreachable
+ * ones and of pools; *left is what carries FIRC_RTPROT in a second dump. */
+firc_err_t firc_rtnl_purge_tagged_routes(firc_rtnl_t *r, const firc_rtnl_pool_t *pools, size_t n_pools,
+                                         size_t *removed, size_t *left);
 
 #endif /* FIRC_RTNL_H */

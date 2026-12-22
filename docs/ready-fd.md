@@ -13,7 +13,7 @@ fircd --config /opt/etc/firc/firc.conf --ready-fd 7
 - `--ready-fd <fd>` takes a plain decimal descriptor number. The descriptor must
   already be open and writable and must be at least 3; stdin/stdout/stderr are
   not accepted. A malformed value, a closed or read-only descriptor, a duplicate
-  option, or combining the option with `--purge` is a usage error: `fircd`
+  option, or combining the option with `--purge` or `--release` is a usage error: `fircd`
   prints usage and exits with status 2 before starting any subsystem.
 - The descriptor is parsed before configuration, threads, sockets, or child
   processes are created. `fircd` sets `FD_CLOEXEC` on it immediately, so

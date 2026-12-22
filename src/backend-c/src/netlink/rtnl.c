@@ -988,6 +988,20 @@ static void routes_begin(void *ud, bool retry) {
     }
 }
 
+static void push_route(routes_ctx_t *ctx, const seen_route_t *o) {
+    if (ctx->n == ctx->cap) {
+        size_t cap = ctx->cap ? ctx->cap * 2 : 16;
+        seen_route_t *v = realloc(ctx->v, cap * sizeof(*v));
+        if (v == NULL) {
+            ctx->oom = true;
+            return;
+        }
+        ctx->v = v;
+        ctx->cap = cap;
+    }
+    ctx->v[ctx->n++] = *o;
+}
+
 static void routes_scan_cb(const struct nlmsghdr *h, void *ud) {
     routes_ctx_t *ctx = ud;
     if (h->nlmsg_type != RTM_NEWROUTE || !payload_at_least(h, sizeof(struct rtmsg))) { return; }
@@ -1022,17 +1036,7 @@ static void routes_scan_cb(const struct nlmsghdr *h, void *ud) {
             o.gw_len = (uint8_t)addr_len;
         }
     }
-    if (ctx->n == ctx->cap) {
-        size_t cap = ctx->cap ? ctx->cap * 2 : 16;
-        seen_route_t *v = realloc(ctx->v, cap * sizeof(*v));
-        if (v == NULL) {
-            ctx->oom = true;
-            return;
-        }
-        ctx->v = v;
-        ctx->cap = cap;
-    }
-    ctx->v[ctx->n++] = o;
+    push_route(ctx, &o);
 }
 
 static firc_err_t dump_routes(firc_rtnl_t *r, routes_ctx_t *ctx) {
@@ -1052,6 +1056,7 @@ static firc_err_t del_seen_route(firc_rtnl_t *r, const seen_route_t *o, bool *de
     struct rtmsg *rtm = mnl_nlmsg_get_payload(nlh);
     rtm->rtm_dst_len = o->dst_len;
     rtm->rtm_scope = o->scope; /* IPv4 matches the scope on a delete: as dumped, or nothing matches */
+    rtm->rtm_protocol = o->protocol;
     if (o->table >= 256) { mnl_attr_put_u32(nlh, RTA_TABLE, o->table); }
     mnl_attr_put_u32(nlh, RTA_PRIORITY, o->priority);
     if (o->dst_len != 0) { mnl_attr_put(nlh, RTA_DST, o->family == AF_INET ? 4 : 16, o->dst); }
@@ -1090,35 +1095,85 @@ static firc_err_t flush_stale_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, con
     return err;
 }
 
-firc_err_t firc_rtnl_purge_tagged_routes(firc_rtnl_t *r, size_t *removed, size_t *left) {
+static bool is_pool_route(const seen_route_t *o) {
+    return o->protocol == FIRC_RTPROT && o->rtm_type == RTN_UNREACHABLE && o->table == RT_TABLE_MAIN;
+}
+
+static bool copies_a_pool_route(const routes_ctx_t *pools, const seen_route_t *c) {
+    if (c->protocol != RTPROT_BOOT || c->rtm_type != RTN_UNREACHABLE || c->table == RT_TABLE_MAIN) { return false; }
+    for (size_t i = 0; i < pools->n; i++) {
+        const seen_route_t *o = &pools->v[i];
+        if (o->family == c->family && o->priority == c->priority && o->dst_len == c->dst_len &&
+            memcmp(o->dst, c->dst, sizeof(o->dst)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef enum { PURGE_COPIES, PURGE_POOL, PURGE_TAGGED } purge_what_t;
+
+static firc_err_t purge_routes(firc_rtnl_t *r, const routes_ctx_t *seen, const routes_ctx_t *pools, purge_what_t what,
+                               size_t *removed) {
+    firc_err_t err = FIRC_OK;
+    for (size_t i = 0; i < seen->n; i++) {
+        const seen_route_t *o = &seen->v[i];
+        bool pool = is_pool_route(o);
+        bool take = what == PURGE_COPIES ? copies_a_pool_route(pools, o)
+                    : what == PURGE_POOL ? pool
+                                         : o->protocol == FIRC_RTPROT && !pool;
+        if (!take) { continue; }
+        bool deleted = false;
+        firc_err_t e = del_seen_route(r, o, &deleted);
+        if (e != FIRC_OK) {
+            err = e;
+        } else if (deleted) {
+            (*removed)++;
+        }
+    }
+    return err;
+}
+
+firc_err_t firc_rtnl_purge_tagged_routes(firc_rtnl_t *r, const firc_rtnl_pool_t *pools, size_t n_pools,
+                                         size_t *removed, size_t *left) {
+    size_t gone = 0, stay = 0;
     if (removed != NULL) { *removed = 0; }
     if (left != NULL) { *left = 0; }
     if (r == NULL) { return FIRC_ERR_INVAL; }
-    routes_ctx_t ctx = {0};
-    firc_err_t err = dump_routes(r, &ctx);
+    routes_ctx_t ours = {0}, known = {0};
+    for (size_t i = 0; i < n_pools; i++) {
+        seen_route_t o = {.family = pools[i].base.len == 4 ? AF_INET : AF_INET6, .priority = pools[i].metric,
+                          .dst_len = pools[i].prefix_len};
+        memcpy(o.dst, pools[i].base.b, pools[i].base.len);
+        push_route(&known, &o);
+    }
+    firc_err_t err = dump_routes(r, &ours);
+    for (size_t i = 0; i < ours.n; i++) {
+        if (is_pool_route(&ours.v[i])) { push_route(&known, &ours.v[i]); }
+    }
+    if (err == FIRC_OK && known.oom) { err = FIRC_ERR_NOMEM; }
     if (err == FIRC_OK) {
-        for (size_t i = 0; i < ctx.n; i++) {
-            if (ctx.v[i].protocol != FIRC_RTPROT) { continue; }
-            bool deleted = false;
-            firc_err_t e = del_seen_route(r, &ctx.v[i], &deleted);
-            if (e != FIRC_OK) {
-                err = e;
-            } else if (deleted && removed != NULL) {
-                (*removed)++;
-            }
-        }
+        firc_err_t copies = purge_routes(r, &ours, &known, PURGE_COPIES, &gone);
+        err = purge_routes(r, &ours, &known, PURGE_TAGGED, &gone);
+        firc_err_t pool = copies == FIRC_OK ? purge_routes(r, &ours, &known, PURGE_POOL, &gone) : copies;
+        if (err == FIRC_OK) { err = pool; }
     }
-    free(ctx.v);
-    routes_ctx_t after = {0};
-    firc_err_t e = dump_routes(r, &after);
-    if (e == FIRC_OK) {
-        for (size_t i = 0; i < after.n; i++) {
-            if (after.v[i].protocol == FIRC_RTPROT && left != NULL) { (*left)++; }
-        }
-    } else if (err == FIRC_OK) {
-        err = e;
-    }
-    free(after.v);
+    size_t late;
+    do {
+        late = 0;
+        stay = 0;
+        routes_ctx_t after = {0};
+        firc_err_t e = dump_routes(r, &after);
+        if (e == FIRC_OK && err == FIRC_OK) { e = purge_routes(r, &after, &known, PURGE_COPIES, &late); }
+        if (err == FIRC_OK) { err = e; }
+        for (size_t i = 0; i < after.n; i++) { stay += after.v[i].protocol == FIRC_RTPROT; }
+        free(after.v);
+        gone += late;
+    } while (late > 0);
+    free(ours.v);
+    free(known.v);
+    if (removed != NULL) { *removed = gone; }
+    if (left != NULL) { *left = stay; }
     return err;
 }
 

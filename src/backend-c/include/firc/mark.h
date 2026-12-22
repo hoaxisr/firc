@@ -14,6 +14,14 @@
 /* Policy marks are matched under this, ignoring firc's own bits. */
 #define FIRC_MARK_POLICY_MASK (~FIRC_MARK_WRITE_MASK & 0xffffffffu)
 
+/* A Keenetic policy mark: its bits fill the group field, and zapret adds the handled bit to it. */
+#define FIRC_MARK_FIRMWARE 0x0ffffa00u
+#define FIRC_MARK_FIRMWARE_MASK 0x0fffff00u
+
+static inline bool firc_mark_is_firmware(uint32_t mark) {
+    return (mark & FIRC_MARK_FIRMWARE_MASK) == FIRC_MARK_FIRMWARE;
+}
+
 /* A group's devices chain is `<prefix><id>` + this. */
 #define FIRC_DEVICES_CHAIN_SUFFIX "D"
 

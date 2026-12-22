@@ -601,7 +601,7 @@ TEST a_route_dump_read_again_starts_from_scratch(void) {
     for (uint32_t seq = 6; seq <= 8; seq++) { send_done(sv[1], seq, 0x0002, 0); }
 
     size_t removed = 0, left = 0;
-    ASSERT_EQ(FIRC_OK, firc_rtnl_purge_tagged_routes(r, &removed, &left));
+    ASSERT_EQ(FIRC_OK, firc_rtnl_purge_tagged_routes(r, NULL, 0, &removed, &left));
     ASSERT_EQ_FMTm("the first family's route kept, the second's read once", (size_t)2, removed, "%zu");
     firc_rtnl_close(r);
     close(sv[1]);
