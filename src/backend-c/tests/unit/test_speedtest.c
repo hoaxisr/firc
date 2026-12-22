@@ -141,6 +141,11 @@ static pid_t first_pid(const char *path)
     return (pid_t)atoi(buf);
 }
 
+static bool children_up(void)
+{
+    return downloading() && first_pid(g_fx.tv_pid) > 0 && first_pid(g_fx.ip_pids) > 0;
+}
+
 static bool gone(pid_t pid)
 {
     return pid > 0 && kill(pid, 0) != 0 && errno == ESRCH;
@@ -355,7 +360,7 @@ TEST a_cancel_stops_every_child_and_keeps_nothing(void)
     firc_speedtest_set_times_for_test(g_fx.st, 3000, 3000, 10, 200);
     firc_st_job_t j = job();
     ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
-    run_until(5000, downloading);
+    run_until(5000, children_up);
     ASSERT(downloading());
     firc_speedtest_cancel(g_fx.st);
     ASSERT_EQ(FIRC_ST_FINISHING, phase());
@@ -671,7 +676,7 @@ TEST free_kills_and_reaps_every_child(void)
     setenv("FAKE_IPERF_MODE", "hang", 1);
     firc_st_job_t j = job();
     ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
-    run_until(5000, downloading);
+    run_until(5000, children_up);
     pid_t tv = first_pid(g_fx.tv_pid);
     pid_t ip = first_pid(g_fx.ip_pids);
     ASSERT(tv > 0 && ip > 0);

@@ -915,13 +915,12 @@ TEST a_port_another_socket_holds_is_named_with_its_reason(void) {
 
 /* Catches: a busy port not flagged busy, its holder or socket type lost, or a later start that cannot recover. */
 TEST a_busy_port_is_held_by_someone_until_it_is_freed(void) {
+    uint16_t port = 0, spare = 0;
+    ASSERT(free_ports(&port, &spare));
     int held = socket(AF_INET, SOCK_DGRAM, 0);
     ASSERT(held >= 0);
-    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    socklen_t len = sizeof(sa);
-    ASSERT_EQ(0, bind(held, (struct sockaddr *)&sa, len));
-    ASSERT_EQ(0, getsockname(held, (struct sockaddr *)&sa, &len));
-    uint16_t port = ntohs(sa.sin_port);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    ASSERT_EQ(0, bind(held, (struct sockaddr *)&sa, sizeof(sa)));
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
     firc_dnsproxy_t *p = proxy_on(loop, "127.0.0.1", port);
@@ -974,14 +973,13 @@ TEST an_address_not_on_the_router_is_not_busy(void) {
 
 /* Catches: a TCP listener that cannot open leaving the UDP one open, or its failure described as UDP. */
 TEST a_tcp_port_held_closes_the_udp_listener_and_names_tcp(void) {
+    uint16_t port = 0, spare = 0;
+    ASSERT(free_ports(&port, &spare));
     int held = socket(AF_INET, SOCK_STREAM, 0);
     ASSERT(held >= 0);
-    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    socklen_t len = sizeof(sa);
-    ASSERT_EQ(0, bind(held, (struct sockaddr *)&sa, len));
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    ASSERT_EQ(0, bind(held, (struct sockaddr *)&sa, sizeof(sa)));
     ASSERT_EQ(0, listen(held, 1));
-    ASSERT_EQ(0, getsockname(held, (struct sockaddr *)&sa, &len));
-    uint16_t port = ntohs(sa.sin_port);
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
     firc_dnsproxy_t *p = proxy_on(loop, "127.0.0.1", port);
