@@ -419,11 +419,140 @@ static void refusals_name_the_token(void) {
     check("NULL text refused", -1, dsy_user_parse(NULL, &u));
 }
 
+static void what_zapret2_reads_otherwise_is_refused(void) {
+    refused("unknown marker", "--lua-desync=multisplit:pos=1,hostname", "pos=1,hostname");
+    refused("sni is no marker", "--lua-desync=multisplit:pos=1,sni", "pos=1,sni");
+    refused("sld marker", "--lua-desync=multisplit:pos=1,sld", "pos=1,sld");
+    refused("endsld marker", "--lua-desync=multisplit:pos=1,endsld+1", "pos=1,endsld+1");
+    refused("empty marker", "--lua-desync=multisplit:pos=1,", "pos=1,");
+    refused("marker without a number", "--lua-desync=multisplit:pos=1,host+", "pos=1,host+");
+    refused("marker over 16 bits", "--lua-desync=multisplit:pos=1,32768", "pos=1,32768");
+    refused("tls_mod list", "--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=a.com,rnd:tcp_md5 --lua-desync=multisplit:pos=1",
+            "tls_mod=sni=a.com,rnd");
+    refused("tls_mod sni variable", "--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=%x:tcp_md5 --lua-desync=multisplit:pos=1",
+            "tls_mod=sni=%x");
+    refused("init tls_mod list", "\"--lua-init=public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com,rnd')\" "
+            "--lua-desync=fake:blob=public_tls_pattern:tcp_md5 --lua-desync=multisplit:pos=1", "public_tls_pattern");
+    refused("init of another name", "\"--lua-init=other=tls_mod(fake_default_tls,'sni=a.com')\" "
+            "--lua-desync=fake:blob=public_tls_pattern:tcp_md5 --lua-desync=multisplit:pos=1", "public_tls_pattern");
+    refused("hostfakesplit of a decoy", "--lua-desync=hostfakesplit:blob=fake_default_tls:tcp_md5", "blob=fake_default_tls");
+    refused("hello dropped and never sent", "--lua-desync=multisplit:blob=fake_default_tls:tcp_md5:pos=2", "nodrop");
+}
+
+static void markers_zapret2_knows_are_accepted(void) {
+    static const char *const pos[] = {"host", "endhost-1", "midsld+1", "sniext+1", "extlen", "1,method+2", "-1", "1,-32768", "+3"};
+    for (size_t i = 0; i < sizeof pos / sizeof *pos; i++) {
+        struct dsy_user u;
+        char text[80];
+        snprintf(text, sizeof text, "--lua-desync=multisplit:pos=%s", pos[i]);
+        check(text, 0, parse(text, &u));
+    }
+}
+
+static void stage_name_wins_over_the_init_name(void) {
+    struct dsy_user u;
+    check("init and stage names", 0,
+          parse("\"--lua-init=public_tls_pattern=tls_mod(fake_default_tls,'sni=init.com')\" "
+                "--lua-desync=fake:blob=public_tls_pattern:tls_mod=sni=stage.com:tcp_md5 --lua-desync=multisplit:pos=1", &u));
+    check_str("the stage's name is the last one written", "stage.com", u.prof.stage[0].sni);
+    check("init name, stage without the right to one", 0,
+          parse("\"--lua-init=public_tls_pattern=tls_mod(fake_default_tls,'sni=init.com')\" "
+                "--lua-desync=multisplit:blob=public_tls_pattern:tls_mod=sni=stage.com:tcp_md5:pos=2:nodrop --lua-desync=multisplit:pos=1", &u));
+    check_str("the init name stays", "init.com", u.prof.stage[0].sni);
+}
+
+static void an_init_is_read_as_one_assignment(void) {
+    static const char stage[] = "--lua-desync=fake:blob=public_tls_pattern:tcp_md5 --lua-desync=multisplit:pos=1";
+    static const struct {
+        const char *init, *sni, *why;
+    } row[] = {
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com,rnd')\"", NULL, "--lua-init form"},
+        {"--lua-init=\"public_tls_pattern=fake_default_tls;other=tls_mod(fake_default_tls,'sni=x.com')\"", NULL, "--lua-init form"},
+        {"--lua-init=\"if public_tls_pattern==nil then public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com') end\"", "a.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com') assert(#public_tls_pattern==677)\"", "a.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com')\" --lua-init=public_tls_pattern_2=1", "a.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com')\" --lua-init=my_public_tls_pattern=1", "a.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com')\" "
+         "--lua-init=\"public_tls_pattern=tls_mod(public_tls_pattern,'rnd')\"", NULL, "--lua-init form"},
+        {"--lua-init=\"public_tls_pattern=tls_mod(tls_mod(fake_default_tls,'sni=a.com'),'rnd')\"", NULL, "--lua-init form"},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com',x)\"", NULL, "--lua-init form"},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com')..x\"", NULL, "--lua-init form"},
+        {"--lua-init=\"public_tls_pattern = assert( tls_mod(fake_default_tls,'sni=a.com'),'e')\"", "a.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=a.com')\" "
+         "--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni=b.com')\"", "b.com", NULL},
+        {"--lua-init=\"public_tls_pattern=tls_mod(fake_default_tls,'sni="
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')\"", NULL, "over 63 characters"},
+        {"--lua-init=\"other=1\"", NULL, "without a --lua-init"},
+        {"", NULL, "without a --lua-init"},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        struct dsy_user u;
+        char text[400];
+        snprintf(text, sizeof text, "%s %s", row[i].init, stage);
+        check(row[i].init, row[i].sni ? 0 : -1, parse(text, &u));
+        if (row[i].sni) check_str("init name", row[i].sni, u.prof.stage[0].sni);
+        else check_has("init reason", row[i].why, u.why);
+    }
+}
+
+static void a_name_too_long_is_called_so(void) {
+#define N32 "abcdefghijklmnopqrstuvwxyz012345"
+    struct dsy_user u;
+    check("tls_mod name of 63", 0,
+          parse("--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=" N32 "abcdefghijklmnopqrstuvwxyz01234:tcp_md5 --lua-desync=multisplit:pos=1", &u));
+    check("its length", 63, (long)strlen(u.prof.stage[0].sni));
+    refused("tls_mod name of 64", "--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=" N32 N32 ":tcp_md5 --lua-desync=multisplit:pos=1",
+            "over 63 characters");
+    refused("host of 32", "--lua-desync=hostfakesplit:host=" N32 ":tcp_md5", "over 31 characters");
+#undef N32
+}
+
+static void a_decoy_not_older_is_refused(void) {
+    static const char *const bad[] = {"5", "-1", "1", "2147483647"};
+    struct dsy_user u;
+    char text[160];
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        snprintf(text, sizeof text, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=%s --lua-desync=multisplit:pos=1", bad[i]);
+        refused(text, text, "is not older");
+    }
+    refused("hostfakesplit", "--lua-desync=hostfakesplit:tcp_ts=-1", "tcp_ts=-1 is not older");
+    check("two ticks older", 0, parse("--lua-desync=fake:blob=fake_default_tls:tcp_ts=-2 --lua-desync=multisplit:pos=1", &u));
+    check("newer with a digest", 0, parse("--lua-desync=fake:blob=fake_default_tls:tcp_ts=5:tcp_md5 --lua-desync=multisplit:pos=1", &u));
+    check("newer with a sequence", 0,
+          parse("--lua-desync=fake:blob=fake_default_tls:tcp_ts=5:tcp_seq=1000000 --lua-desync=multisplit:pos=1", &u));
+}
+
+static void a_long_payload_list_is_read_whole(void) {
+    refused("empty at the end of a long list",
+            "--payload=http_req,http_reply,quic_initial,stun,discord_ip_discovery,empty --lua-desync=multisplit:pos=2",
+            "--payload=http_req");
+    refused("no empty in it",
+            "--payload=http_req,http_reply,quic_initial,stun,discord_ip_discovery,wireguard_initiation --lua-desync=multisplit:pos=2",
+            "no tls section");
+    refused("a cut word is no empty",
+            "--payload=http_req,http_reply,quic_initial,stun,dht,empty_ack --lua-desync=multisplit:pos=2",
+            "no tls section");
+}
+
+static void own_flow_stages(void) {
+    struct dsy_user u;
+    refused("payload empty", "--payload=empty --lua-desync=multisplit:pos=2 --payload=all --lua-desync=multisplit:pos=1",
+            "stage 1: --payload=empty is not supported");
+    refused("payload empty alone", "--payload=http_req,empty --lua-desync=multisplit:pos=2", "--payload=http_req,empty");
+    check("empty beside the hello", 0, parse("--payload=empty,tls_client_hello --lua-desync=multisplit:pos=2", &u));
+    check("empty in a udp section", 0,
+          parse("--filter-udp=443 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", &u));
+    check("empty in a port 80 section", 0,
+          parse("--filter-tcp=80 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", &u));
+    check("empty after the section taken", 0,
+          parse("--lua-desync=multisplit:pos=1 --new --payload=empty --lua-desync=multisplit:pos=2", &u));
+}
+
 static void numeric_position_cuts_any_longer_hello(void) {
     struct dsy_user u;
     check("pos 1000 accepted", 0, parse("--lua-desync=multisplit:pos=1000", &u));
     check_str("pos 1000 kept", "1000", u.prof.stage[0].pos);
-    check("pos 99999 accepted", 0, parse("--lua-desync=multidisorder:pos=midsld+9999,99999", &u));
+    check("pos 32767 accepted", 0, parse("--lua-desync=multidisorder:pos=midsld+9999,32767", &u));
     check("pos 0 alone refused", -1, parse("--lua-desync=multisplit:pos=0", &u));
     check("pos 000 alone refused", -1, parse("--lua-desync=multisplit:pos=000", &u));
 }
@@ -709,6 +838,14 @@ int main(void) {
     refusals_name_the_token();
     blob_names_served_are_pinned();
     numeric_position_cuts_any_longer_hello();
+    what_zapret2_reads_otherwise_is_refused();
+    markers_zapret2_knows_are_accepted();
+    stage_name_wins_over_the_init_name();
+    an_init_is_read_as_one_assignment();
+    a_name_too_long_is_called_so();
+    a_decoy_not_older_is_refused();
+    a_long_payload_list_is_read_whole();
+    own_flow_stages();
     allocation_failure_is_reported();
     names();
     scan_takes_the_first_32_valid();

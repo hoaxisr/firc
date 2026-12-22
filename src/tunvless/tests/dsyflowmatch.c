@@ -1,0 +1,330 @@
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include "unit.h"
+#include "dsy-hello.h"
+#include "../src/desync/dsyflow.h"
+#include "../src/desync/dsyhello.h"
+#include "../src/desync/dsyplan.h"
+#include "../src/desync/dsyuser.h"
+#include "../src/lib/osrand.h"
+
+#ifndef TCP_REPAIR
+#define TCP_REPAIR 19
+#endif
+#ifndef TCP_REPAIR_WINDOW
+#define TCP_REPAIR_WINDOW 29
+#endif
+
+#define FD 5
+#define RAW 77
+#define FRAMES 64
+
+static struct {
+    int calls, fail_at, fail_errno, fail_frame, frame_errno, half;
+    int repair, raw_open, frames, queued, plain;
+    int ts, wscale, no_window, rand_byte;
+    uint32_t mss, rcv_wnd, rcv_wup, rcv_nxt;
+    uint16_t window[FRAMES], id[FRAMES];
+} k;
+
+static int refused(void) {
+    if (++k.calls != k.fail_at) return 0;
+    errno = k.fail_errno;
+    return 1;
+}
+
+int os_rand_seed(unsigned char *out, unsigned int n) {
+    memset(out, k.rand_byte, n);
+    return 0;
+}
+
+int __wrap_setsockopt(int fd, int level, int opt, const void *v, socklen_t n) {
+    (void)fd;
+    (void)n;
+    if (refused()) return -1;
+    if (level != IPPROTO_TCP || opt != TCP_REPAIR) return 0;
+    if (*(const int *)v == -1) {
+        errno = EINVAL;
+        return -1;
+    }
+    k.repair = *(const int *)v;
+    return 0;
+}
+
+int __wrap_getsockopt(int fd, int level, int opt, void *v, socklen_t *n) {
+    (void)fd;
+    if (refused()) return -1;
+    if (level == IPPROTO_TCP && opt == TCP_INFO) {
+        struct tcp_info *t = v;
+        t->tcpi_options = (uint8_t)k.ts;
+        t->tcpi_snd_mss = k.mss;
+        t->tcpi_rcv_wscale = (uint8_t)(k.wscale & 15);
+    } else if (level == IPPROTO_TCP && opt == TCP_REPAIR_WINDOW) {
+        struct tcp_repair_window w = {.rcv_wnd = k.rcv_wnd, .rcv_wup = k.rcv_wup};
+        if (k.no_window || k.repair != 1 || *n != sizeof w) {
+            errno = ENOPROTOOPT;
+            return -1;
+        }
+        memcpy(v, &w, sizeof w);
+    } else {
+        *(uint32_t *)v = level == IPPROTO_IP ? 64 : k.rcv_nxt;
+    }
+    return 0;
+}
+
+int __wrap___setsockopt64(int fd, int level, int opt, const void *v, socklen_t n) {
+    return __wrap_setsockopt(fd, level, opt, v, n);
+}
+
+int __wrap___getsockopt64(int fd, int level, int opt, void *v, socklen_t *n) {
+    return __wrap_getsockopt(fd, level, opt, v, n);
+}
+
+int __wrap_getsockname(int fd, struct sockaddr *a, socklen_t *n) {
+    (void)fd;
+    if (refused()) return -1;
+    memset(a, 0, *n);
+    return 0;
+}
+
+int __wrap_getpeername(int fd, struct sockaddr *a, socklen_t *n) { return __wrap_getsockname(fd, a, n); }
+
+int __wrap_socket(int a, int b, int c) {
+    (void)a;
+    (void)b;
+    (void)c;
+    if (refused()) return -1;
+    k.raw_open++;
+    return RAW;
+}
+
+int __wrap_close(int fd) {
+    if (fd == RAW) k.raw_open--;
+    errno = 0;
+    return 0;
+}
+
+ssize_t __wrap_sendto(int fd, const void *b, size_t n, int f, const struct sockaddr *a, socklen_t l) {
+    const uint8_t *p = b;
+    (void)fd;
+    (void)f;
+    (void)a;
+    (void)l;
+    if (refused()) return -1;
+    if (k.frames + 1 == k.fail_frame) {
+        errno = k.frame_errno;
+        return -1;
+    }
+    if (k.frames < FRAMES) {
+        k.id[k.frames] = (uint16_t)(p[4] << 8 | p[5]);
+        k.window[k.frames] = (uint16_t)(p[34] << 8 | p[35]);
+    }
+    k.frames++;
+    return (ssize_t)n;
+}
+
+ssize_t __wrap_write(int fd, const void *b, size_t n) {
+    (void)fd;
+    (void)b;
+    if (refused()) return -1;
+    if (k.half) n /= 2;
+    *(k.repair ? &k.queued : &k.plain) += (int)n;
+    return (ssize_t)n;
+}
+
+static uint8_t flight[20000];
+static size_t flight_n;
+
+static void reset(void) {
+    memset(&k, 0, sizeof k);
+    k.ts = 1;
+    k.mss = 1448;
+    k.rand_byte = 0x41;
+    k.wscale = 7;
+    k.rcv_wnd = 64256;
+    memcpy(flight, dsy_hello_rutracker, sizeof dsy_hello_rutracker);
+    flight_n = sizeof dsy_hello_rutracker;
+}
+
+static struct dsy_profile parsed(const char *text) {
+    struct dsy_user u;
+    if (dsy_user_parse(text, &u)) check_str(text, "", u.why);
+    return u.prof;
+}
+
+static int play(const char *text) {
+    struct dsy_profile p = parsed(text);
+    errno = 0;
+    return dsy_play(FD, 7, flight, flight_n, &p);
+}
+
+static void grow_hello(size_t pad, int name_last) {
+    static const size_t ext = 100;
+    size_t sni = name_last ? 22 : 0, rest = 155 - sni, n = ext;
+    memcpy(flight, dsy_hello_rutracker, ext);
+    memcpy(flight + n, dsy_hello_rutracker + ext + sni, rest);
+    n += rest;
+    flight[n++] = 0xfe;
+    flight[n++] = 0x0d;
+    flight[n++] = (uint8_t)(pad >> 8);
+    flight[n++] = (uint8_t)pad;
+    memset(flight + n, 0x55, pad);
+    n += pad;
+    memcpy(flight + n, dsy_hello_rutracker + ext, sni);
+    n += sni;
+    flight[3] = (uint8_t)((n - 5) >> 8);
+    flight[4] = (uint8_t)(n - 5);
+    flight[7] = (uint8_t)((n - 9) >> 8);
+    flight[8] = (uint8_t)(n - 9);
+    flight[98] = (uint8_t)((n - ext) >> 8);
+    flight[99] = (uint8_t)(n - ext);
+    flight_n = n;
+}
+
+static void two_records(size_t at) {
+    size_t body = sizeof dsy_hello_rutracker - 5;
+    memmove(flight + 10 + at, flight + 5 + at, body - at);
+    memcpy(flight + 5 + at, flight, 3);
+    flight[3] = 0;
+    flight[4] = (uint8_t)at;
+    flight[8 + at] = 0;
+    flight[9 + at] = (uint8_t)(body - at);
+    flight_n += 5;
+}
+
+static const char split1[] = "--lua-desync=multisplit:pos=1";
+static const char hostfake[] = "--lua-desync=hostfakesplit:tcp_md5";
+static const char own_name[] = "--lua-desync=fake:blob=reasm_data:tls_mod=sni=a.io:tcp_md5 --lua-desync=multisplit:pos=1";
+static const char overlap[] = "--lua-desync=multidisorder:pos=midsld:seqovl=255";
+
+static void nothing_left(const char *w) {
+    check(w, 0, k.frames + k.queued + k.plain + k.raw_open + k.repair);
+}
+
+static void an_impossible_plan_is_a_skip(void) {
+    const char *w = "an_impossible_plan_is_a_skip";
+    reset();
+    two_records(60);
+    check("an_impossible_plan_is_a_skip: a new name in two records", DSY_ESKIP, play(own_name));
+    nothing_left(w);
+    reset();
+    two_records(60);
+    check("an_impossible_plan_is_a_skip: two records alone play", 0, play(split1));
+    reset();
+    grow_hello(8192, 0);
+    check("an_impossible_plan_is_a_skip: over 8192 bytes", DSY_ESKIP, play(split1));
+    nothing_left(w);
+    reset();
+    grow_hello(7000, 0);
+    check("an_impossible_plan_is_a_skip: over the buffer", DSY_ESKIP, play(own_name));
+    nothing_left(w);
+    reset();
+    k.mss = 20;
+    check("an_impossible_plan_is_a_skip: no room for the option", DSY_ESKIP, play(hostfake));
+    nothing_left(w);
+    check("skips are told from failures", 1,
+          dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS));
+    check("a failure and a play are no skips", 0, dsy_play_skipped(-1) || dsy_play_skipped(0));
+}
+
+static void taken_zeros_skip_the_flow(void) {
+    const char *w = "taken_zeros_skip_the_flow";
+    reset();
+    grow_hello(1451, 1);
+    check("taken_zeros_skip_the_flow: the hello", 1710, (long)flight_n);
+    check(w, DSY_ENOHOST, play(overlap));
+    nothing_left(w);
+    reset();
+    check("taken_zeros_skip_the_flow: a short hello plays", 0, play(overlap));
+}
+
+static void a_loss_is_never_a_skip(void) {
+    static const char *const text[] = {
+        "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=2 --lua-desync=multisplit:pos=1,midsld",
+        "--lua-desync=hostfakesplit:tcp_md5:nodrop",
+    };
+    static const int errnos[] = {EPERM, EMSGSIZE};
+    int skips = 0, late = 0, leaks = 0, lost = 0, steps = 0, first = 0;
+    for (int s = 0; s < 2; s++)
+        for (int e = 0; e < 2; e++)
+            for (int at = 1;; at++) {
+                reset();
+                memset(flight + flight_n, 0x17, 40);
+                flight_n += 40;
+                k.fail_at = at;
+                k.fail_errno = errnos[e];
+                int rc = play(text[s]), er = errno, touched = k.frames || k.queued || k.plain;
+                if (k.calls < at) break;
+                steps++;
+                skips += dsy_play_skipped(rc) != 0;
+                first += rc == DSY_ESKIP && !touched;
+                late += touched && rc && (dsy_play_skipped(rc) || er == EMSGSIZE);
+                lost += touched && rc == -1;
+                leaks += k.raw_open != 0;
+            }
+    check("a_loss_is_never_a_skip: steps failed", 1, steps > 60);
+    check("a_loss_is_never_a_skip: failures after a frame or the hello", 1, lost > 10);
+    check("a_loss_is_never_a_skip: none of them a skip or EMSGSIZE", 0, late);
+    check("a_loss_is_never_a_skip: the very first frame too long is", 2, first);
+    check("a_loss_is_never_a_skip: and nothing else", 2, skips);
+    check("a_loss_is_never_a_skip: descriptors left", 0, leaks);
+    reset();
+    k.fail_frame = 2;
+    k.frame_errno = EMSGSIZE;
+    check("a_loss_is_never_a_skip: the second frame too long", -1, play(split1));
+    check("a_loss_is_never_a_skip: its errno", EIO, errno);
+    reset();
+    k.half = 1;
+    check("a_loss_is_never_a_skip: half of the hello queued", -1, play(split1));
+    check("a_loss_is_never_a_skip: half, errno", ETIMEDOUT, errno);
+}
+
+static long window_with(uint32_t wnd, uint32_t wup, uint32_t nxt, int wscale) {
+    reset();
+    k.rcv_wnd = wnd;
+    k.rcv_wup = wup;
+    k.rcv_nxt = nxt;
+    k.wscale = wscale;
+    play(split1);
+    return k.frames == 2 && k.window[0] == k.window[1] ? k.window[0] : -1;
+}
+
+static void frames_carry_the_window_of_the_socket(void) {
+    check("frames_carry_the_window_of_the_socket: 64256 >> 7", 502, window_with(64256, 0, 0, 7));
+    check("frames_carry_the_window_of_the_socket: 200000 rounds up", 1563, window_with(200000, 0, 0, 7));
+    check("frames_carry_the_window_of_the_socket: no scaling", 14600, window_with(14600, 0, 0, 0));
+    check("frames_carry_the_window_of_the_socket: 65535 is the most", 65535, window_with(4000000, 0, 0, 2));
+    check("frames_carry_the_window_of_the_socket: less what came", 484, window_with(64256, 1000, 3304, 7));
+    check("frames_carry_the_window_of_the_socket: more came than was open", 0, window_with(1000, 0, 2000, 7));
+    reset();
+    k.no_window = 1;
+    k.rcv_wnd = 200000;
+    check("frames_carry_the_window_of_the_socket: old kernel plays", 0, play(split1));
+    check("frames_carry_the_window_of_the_socket: old kernel, 502", 502, k.window[0]);
+}
+
+static void ids_start_random_and_never_zero(void) {
+    reset();
+    play(split1);
+    check("ids_start_random_and_never_zero: the random bytes", 0x4141, k.id[0]);
+    check("ids_start_random_and_never_zero: the next frame", 0x4142, k.id[1]);
+    reset();
+    k.rand_byte = 0;
+    play(split1);
+    check("ids_start_random_and_never_zero: zero", 1, k.id[0]);
+}
+
+int main(void) {
+    an_impossible_plan_is_a_skip();
+    taken_zeros_skip_the_flow();
+    a_loss_is_never_a_skip();
+    frames_carry_the_window_of_the_socket();
+    ids_start_random_and_never_zero();
+    return unit_done("dsyflowmatch");
+}

@@ -292,11 +292,8 @@ int dsyl_play_bounded(int fd, uint32_t mark, const uint8_t *hello, size_t n, con
     struct timeval tv = {.tv_sec = 1};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    errno = 0;
     int rc = dsy_play(fd, mark, hello, n, prof);
-    int e = errno;
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    errno = e;
     return rc;
 }
 
@@ -486,7 +483,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             struct dsy_profile prof;
             if (dsystrat_tcp(id, &prof) != 0) continue;
             int rc = dsyl_play_bounded(fd, l->mark, hello, hn, &prof);
-            if (rc == -2 || rc == DSY_ENOTS || (rc == -1 && errno == EMSGSIZE)) {
+            if (dsy_play_skipped(rc)) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
                         safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
                 continue;

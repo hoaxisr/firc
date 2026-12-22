@@ -11,21 +11,21 @@
 struct mods {
     int32_t seq, ts;
     uint8_t md5;
-    int repeats;
+    uint16_t repeats;
 };
 
 static int emit(struct dsy_plan *o, size_t at, size_t len, uint32_t off, int fake, const struct mods *m) {
-    for (int r = 0; r < m->repeats; r++) {
-        if (o->n >= 64) return -1;
-        struct dsy_pkt *k = &o->pkt[o->n++];
-        k->off = off;
-        k->len = (uint16_t)len;
-        k->data = (uint16_t)at;
-        k->fake = (uint8_t)fake;
-        k->seq_delta = m->seq;
-        k->ts_delta = m->ts;
-        k->md5 = m->md5;
-    }
+    if (o->n >= 64) return -1;
+    o->pkt[o->n++] = (struct dsy_pkt){
+        .off = off,
+        .len = (uint16_t)len,
+        .data = (uint16_t)at,
+        .fake = (uint8_t)fake,
+        .seq_delta = m->seq,
+        .ts_delta = m->ts,
+        .md5 = m->md5,
+        .rep = m->repeats,
+    };
     return 0;
 }
 
@@ -41,10 +41,11 @@ static int stash(struct dsy_plan *o, size_t zeros, const uint8_t *src, size_t n,
 static int piece(struct dsy_plan *o, const uint8_t *d, size_t d_at, size_t start, size_t end, size_t zeros, int fake,
                  const struct mods *m) {
     size_t at;
-    if (end - start + zeros == 0) return 0;
     if (zeros == 0 && d_at != NO_AT) at = d_at + start;
     else if (stash(o, zeros, d + start, end - start, &at)) return -1;
-    return emit(o, at, end - start + zeros, (uint32_t)start - (uint32_t)zeros, fake, m);
+    if (emit(o, at, end - start + zeros, (uint32_t)start - (uint32_t)zeros, fake, m)) return -1;
+    o->pkt[o->n - 1].ovl = (uint16_t)zeros;
+    return 0;
 }
 
 static int in_header(const uint8_t *d, size_t dn, size_t i) {
@@ -160,7 +161,10 @@ static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct d
             return -1;
         }
         if (r) return r;
-        if (handled && !s->nodrop) break;
+        if (handled && !s->nodrop) {
+            o->dropped = 1;
+            break;
+        }
     }
     return 0;
 }
@@ -168,10 +172,29 @@ static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct d
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out) {
     out->n = 0;
     out->used = 0;
+    out->dropped = 0;
     int r = plan(h, p, out);
     if (r) {
         out->n = 0;
         out->used = 0;
     }
-    return r;
+    return r == -1 ? DSY_ESKIP : r;
+}
+
+int dsy_plan_covered_at(const struct dsy_plan *p, const struct dsy_hello *h) {
+    uint8_t seen[8192];
+    size_t left = h->end;
+    if (h->end > sizeof seen) return -1;
+    memset(seen, 0, h->end);
+    for (int i = 0; i < p->n; i++) {
+        const struct dsy_pkt *k = &p->pkt[i];
+        if (k->fake) continue;
+        for (uint32_t j = 0; j < k->len; j++) {
+            uint32_t pos = k->off + j;
+            if (pos >= h->end || seen[pos] || p->buf[k->data + j] != h->b[pos]) continue;
+            seen[pos] = 1;
+            if (--left == 0) return i;
+        }
+    }
+    return -1;
 }

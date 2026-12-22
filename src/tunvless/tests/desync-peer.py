@@ -73,6 +73,8 @@ def capture(iface, client_ip, stop, segs, isn):
                 "rel": rel,
                 "len": len(payload),
                 "ts": ts,
+                "id": struct.unpack("!H", ip[4:6])[0],
+                "win": struct.unpack("!H", tcp[14:16])[0],
                 "md5": md5,
                 "head": payload[:4].hex(),
             }

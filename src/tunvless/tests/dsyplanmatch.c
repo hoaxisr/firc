@@ -236,17 +236,19 @@ static void repeats_in_place(void) {
     m.repeats = 2;
     p = two(f, m, 2);
     check("repeats builds", 0, dsy_plan_build(&h, &p, &pl));
-    check("repeats packets", 7, pl.n);
-    for (int i = 0; i < 3; i++) pkt_is("repeats fake", i, &pl, 0, F, 1, 0, 0, 0);
-    pkt_is("repeats", 3, &pl, 0, 113, 0, 0, 0, 0);
-    pkt_is("repeats", 4, &pl, 0, 113, 0, 0, 0, 0);
-    pkt_is("repeats", 5, &pl, 113, 142, 0, 0, 0, 0);
-    pkt_is("repeats", 6, &pl, 113, 142, 0, 0, 0, 0);
-    for (int i = 3; i < 7; i++) real_bytes("repeats", i, &pl, dsy_hello_rutracker);
+    check("repeats packets", 3, pl.n);
+    pkt_is("repeats", 0, &pl, 0, F, 1, 0, 0, 0);
+    pkt_is("repeats", 1, &pl, 0, 113, 0, 0, 0, 0);
+    pkt_is("repeats", 2, &pl, 113, 142, 0, 0, 0, 0);
+    check("the fake goes three times", 3, pl.pkt[0].rep);
+    check("the first part goes twice", 2, pl.pkt[1].rep);
+    check("the second part goes twice", 2, pl.pkt[2].rep);
+    for (int i = 1; i < 3; i++) real_bytes("repeats", i, &pl, dsy_hello_rutracker);
     f.repeats = 0;
     p = two(f, m, 1);
     check("repeats 0 builds", 0, dsy_plan_build(&h, &p, &pl));
-    check("repeats 0 sends once", 1, pl.n);
+    check("repeats 0 packets", 1, pl.n);
+    check("repeats 0 sends once", 1, pl.pkt[0].rep);
 }
 
 static void hostfakesplit_repeats_fakes_only(void) {
@@ -260,14 +262,13 @@ static void hostfakesplit_repeats_fakes_only(void) {
     s.tcp_seq = 7;
     p = two(s, s, 1);
     check("hfs repeats builds", 0, dsy_plan_build(&h, &p, &pl));
-    check("hfs repeats packets", 7, pl.n);
+    check("hfs repeats packets", 5, pl.n);
     pkt_is("hfs repeats", 0, &pl, 0, 109, 0, 0, 0, 0);
     pkt_is("hfs repeats", 1, &pl, 109, 13, 1, 7, 0, 1);
-    pkt_is("hfs repeats", 2, &pl, 109, 13, 1, 7, 0, 1);
-    pkt_is("hfs repeats", 3, &pl, 109, 13, 0, 0, 0, 0);
-    pkt_is("hfs repeats", 4, &pl, 109, 13, 1, 7, 0, 1);
-    pkt_is("hfs repeats", 5, &pl, 109, 13, 1, 7, 0, 1);
-    pkt_is("hfs repeats", 6, &pl, 122, 133, 0, 0, 0, 0);
+    pkt_is("hfs repeats", 2, &pl, 109, 13, 0, 0, 0, 0);
+    pkt_is("hfs repeats", 3, &pl, 109, 13, 1, 7, 0, 1);
+    pkt_is("hfs repeats", 4, &pl, 122, 133, 0, 0, 0, 0);
+    for (int i = 0; i < 5; i++) check("hfs repeats its fakes only", i == 1 || i == 3 ? 2 : 1, pl.pkt[i].rep);
 }
 
 static void multisplit_real_carries_stage_fooling(void) {
@@ -452,7 +453,7 @@ static void buffer_bound(void) {
     check("two copies of 4096 fill buf", 8192, (long)pl.used);
     real_bytes("fit", 2, &pl, fit);
     check("4097 parses", 1, dsy_hello_parse(over, 4097, &h));
-    check("two copies of 4097 refused", -1, dsy_plan_build(&h, &p, &pl));
+    check("two copies of 4097 refused", DSY_ESKIP, dsy_plan_build(&h, &p, &pl));
     check("two copies of 4097 refused leaves buf empty", 0, (long)pl.used);
     free(fit);
     free(over);
@@ -460,17 +461,20 @@ static void buffer_bound(void) {
 
 static void packet_bound(void) {
     struct dsy_hello h = fixture();
-    struct dsy_stage m = stage(DSY_MULTISPLIT, "", "1,2,3");
+    struct dsy_stage m = stage(DSY_MULTISPLIT, "fake_default_tls", ""), last;
     struct dsy_profile p;
     static struct dsy_plan pl;
-    m.repeats = 16;
-    p = two(m, m, 1);
+    size_t used = 0;
+    for (int i = 1; i < 32; i++) used += (size_t)snprintf(m.pos + used, sizeof m.pos - used, i > 1 ? ",%d" : "%d", i);
+    m.nodrop = 1;
+    last = m;
+    p = two(m, last, 2);
     check("64 packets fit", 0, dsy_plan_build(&h, &p, &pl));
     check("64 packets", 64, pl.n);
-    snprintf(m.pos, sizeof m.pos, "1,2,3,4");
-    p = two(m, m, 1);
-    check("80 packets refused", -1, dsy_plan_build(&h, &p, &pl));
-    check("80 packets refused leaves no packets", 0, pl.n);
+    snprintf(last.pos + used, sizeof last.pos - used, ",32");
+    p = two(m, last, 2);
+    check("65 packets refused", DSY_ESKIP, dsy_plan_build(&h, &p, &pl));
+    check("65 packets refused leaves no packets", 0, pl.n);
 }
 
 static uint64_t mono_ms(void) {

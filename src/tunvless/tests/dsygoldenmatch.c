@@ -266,6 +266,28 @@ static void silver_rows_are_sane_and_unlike_golden(void) {
     check("no two built-in rows share an ident", 0, same);
 }
 
+static void built_in_idents_stay(void) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int n = 1; n <= DSY_BUILTIN_N; n++) {
+        struct dsy_profile p = get(n);
+        uint64_t id = dsy_profile_ident(&p);
+        for (int k = 0; k < 8; k++) h = (h ^ (uint8_t)(id >> (8 * k))) * 0x100000001b3ULL;
+    }
+    check("the 61 idents are the released ones", 1, h == 0x668055bf1c8f2144ULL);
+}
+
+static void a_number_over_the_range_is_refused(void) {
+    static const char *const v[] = {"2147483648", "-2147483648", "-2147483649", "99999999999", "-99999999999", "99999999999999"};
+    struct dsy_stage s;
+    char arg[80];
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+        snprintf(arg, sizeof arg, "--lua-desync=fake:blob=fake_default_tls:tcp_seq=%s", v[i]);
+        check(arg, -1, dsy_parse_stage(arg, NULL, &s));
+    }
+    check("the last one in range", 0, dsy_parse_stage("--lua-desync=fake:blob=fake_default_tls:tcp_seq=2147483647", NULL, &s));
+    check("its value", 2147483647, s.tcp_seq);
+}
+
 int main(void) {
     golden_rows_1_to_45_and_range_ends_at_61();
     profile_1();
@@ -282,5 +304,7 @@ int main(void) {
     stage_counts_follow_families();
     silver_rows_are_the_chosen_numbers();
     silver_rows_are_sane_and_unlike_golden();
+    built_in_idents_stay();
+    a_number_over_the_range_is_refused();
     return unit_done("dsygoldenmatch");
 }

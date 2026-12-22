@@ -13,6 +13,18 @@ File: linux/data/catalogue.json
 Author: igareck. Distributed under GNU GPL version 3, as is this repository.
 The repository root LICENSE contains the applicable license terms.
 
+The strategy lines and packets in tests/dsy-vectors.txt are not part of the
+programs. The packets were recorded from bol-van/zapret2 v1.0.9
+(7ed891086e276c9b749825d4d4b4d4e23180a593). The strategy lines come from:
+- the Golden and Silver rows above (GPL-3);
+- the stock configuration and the blockcheck2 tests of bol-van/zapret2 (MIT,
+  below);
+- the strategy generator of zemidala/nfqws2-ui, revision
+  7c36a57bd489181acf12c20bda561c37b71886f2 (MIT, Copyright (c) 2026 zemidala,
+  the same terms as below);
+- the catalogue of zemidala/nfqws2-strategies, revision
+  52899adb36322d0910116da807030c97428b23f4 (published without a license file).
+
 Packet-stage algorithms and the default TLS template are ported from
 bol-van/zapret2 (nfq2/protocol.c, nfq2/params.c and lua/zapret-antidpi.lua).
 The upstream Zapret2 license follows.

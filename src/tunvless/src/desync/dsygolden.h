@@ -28,6 +28,8 @@ struct dsy_profile {
 };
 
 int dsy_golden(int number, struct dsy_profile *p);
+enum { DSY_INIT_NONE = -1, DSY_INIT_FORM = -2, DSY_INIT_LONG = -3 };
+int dsy_init_sni(const char *init, char *sni, size_t cap);
 int dsy_parse_stage(const char *arg, const char *init, struct dsy_stage *s);
 size_t dsy_stage_canon(const struct dsy_stage *s, char *out, size_t cap);
 uint64_t dsy_profile_ident(const struct dsy_profile *p);

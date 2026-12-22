@@ -11,21 +11,22 @@
 
 #include "dsy-hello.h"
 #include "../src/desync/dsyflow.h"
-#include "../src/desync/dsygolden.h"
+#include "../src/desync/dsyuser.h"
 
-static size_t build_long(uint8_t *out, size_t cap) {
-    size_t base = sizeof dsy_hello_rutracker;
-    size_t pad = 1541;
+static size_t build_long(uint8_t *out, size_t cap, size_t pad, int name_last) {
+    size_t base = sizeof dsy_hello_rutracker, exts = 100, sni = 22;
     size_t total = base + 4 + pad;
     if (total > cap) return 0;
-    memcpy(out, dsy_hello_rutracker, base);
-    size_t o = base;
+    memcpy(out, dsy_hello_rutracker, name_last ? exts : base);
+    if (name_last) memcpy(out + exts, dsy_hello_rutracker + exts + sni, base - exts - sni);
+    size_t o = name_last ? base - sni : base;
     out[o++] = 0x00;
     out[o++] = 0x15;
     out[o++] = (uint8_t)(pad >> 8);
     out[o++] = (uint8_t)(pad & 0xff);
-    memset(out + o, 0, pad);
+    memset(out + o, name_last ? 0x61 : 0, pad);
     o += pad;
+    if (name_last) memcpy(out + o, dsy_hello_rutracker + exts, sni);
     size_t rec = total - 5;
     out[3] = (uint8_t)(rec >> 8);
     out[4] = (uint8_t)(rec & 0xff);
@@ -36,12 +37,12 @@ static size_t build_long(uint8_t *out, size_t cap) {
     uint16_t ev = (uint16_t)(((out[98] << 8) | out[99]) + 4 + pad);
     out[98] = (uint8_t)(ev >> 8);
     out[99] = (uint8_t)(ev & 0xff);
-    return o;
+    return total;
 }
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: dsyplay <ip> <port> <profile> <long 0|1> [mark]\n");
+        fprintf(stderr, "usage: dsyplay <ip> <port> <profile|--lua-desync=...> <hello 0 plain|1 long|2 long, name last> [mark]\n");
         return 2;
     }
     const char *ip = argv[1];
@@ -52,7 +53,15 @@ int main(int argc, char **argv) {
 
     struct dsy_profile p;
     memset(&p, 0, sizeof p);
-    if (number != 0 && dsy_golden(number, &p) != 0) {
+    if (strncmp(argv[3], "--", 2) == 0) {
+        struct dsy_user u;
+        if (dsy_user_parse(argv[3], &u) != 0) {
+            fprintf(stderr, "%s\n", u.why);
+            return 2;
+        }
+        p = u.prof;
+        number = -1;
+    } else if (number != 0 && dsy_golden(number, &p) != 0) {
         fprintf(stderr, "bad profile %d\n", number);
         return 2;
     }
@@ -61,7 +70,7 @@ int main(int argc, char **argv) {
     const uint8_t *flight = dsy_hello_rutracker;
     size_t n = sizeof dsy_hello_rutracker;
     if (lng) {
-        n = build_long(longbuf, sizeof longbuf);
+        n = build_long(longbuf, sizeof longbuf, lng == 2 ? 1451 : 1541, lng == 2);
         if (!n) return 2;
         flight = longbuf;
     }

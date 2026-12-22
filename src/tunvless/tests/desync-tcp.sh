@@ -50,6 +50,7 @@ setup() {
     ip netns exec dsy-s ip link set vs up
     ip netns exec dsy-s ip link set lo up
     ip netns exec dsy-c sysctl -qw net.ipv4.tcp_timestamps=1
+    ip netns exec dsy-c sysctl -qw net.ipv4.tcp_rmem="4096 50001 6291456"
     ip netns exec dsy-s sysctl -qw net.ipv4.tcp_timestamps="$sts"
 }
 
@@ -99,6 +100,9 @@ segs = d["segs"]
 pays = [s for s in segs]
 def fail(m):
     print(m); sys.exit(0)
+def frames(n):
+    ids = [s["id"] for s in segs[:n]]
+    if 0 in ids or any(b != a % 65535 + 1 for a, b in zip(ids, ids[1:])): fail("ids %r" % ids)
 if kind == "profile1":
     if rc != "0": fail("rc=%s want 0" % rc)
     if len(pays) < 4: fail("segs=%d want>=4 %r" % (len(pays), pays))
@@ -107,6 +111,7 @@ if kind == "profile1":
     if not (a["rel"] == 0 and a["len"] == 1): fail("seg1 %r" % a)
     if not (b["rel"] == 1 and b["len"] == 112): fail("seg2 %r" % b)
     if not (c["rel"] == 113 and c["len"] == 142): fail("seg3 %r" % c)
+    frames(4)
     T = a["ts"]
     if T is None or f["ts"] is None: fail("ts missing")
     if (f["ts"] - T) & 0xffffffff != (-1000) & 0xffffffff: fail("fake ts %d real %d" % (f["ts"], T))
@@ -132,10 +137,29 @@ elif kind == "md5nots":
     if d["app_hex"] != fhex: fail("app mismatch")
 elif kind == "long":
     if rc != "0": fail("rc=%s" % rc)
-    big = [s["len"] for s in segs if s["len"] > 920]
-    if big: fail("oversized %r" % big)
+    biggest = max(s["len"] for s in segs)
+    if biggest != 1000 - 40 - 12: fail("largest segment %d" % biggest)
     flight = open(flightf, "rb").read().hex()
     if d["app_hex"] != flight: fail("app %d != flight %d" % (d["app_len"], len(flight)//2))
+elif kind in ("decoynodrop", "realnodrop"):
+    if rc != "0": fail("rc=%s" % rc)
+    total = 680 if kind == "decoynodrop" else 255
+    shift = -1000 if kind == "decoynodrop" else 0
+    want = [(0, 1), (1, total - 1), (0, 255)]
+    got = [(s["rel"], s["len"]) for s in segs[:3]]
+    if got != want: fail("segments %r want %r" % (got, want))
+    frames(2)
+    wins = [s["win"] for s in segs[:3]]
+    if len(set(wins)) != 1 or wins[0] == 502: fail("windows %r, the kernel sends the last one" % wins)
+    late = [(s["ts"] - segs[2]["ts"] + 2**31) % 2**32 - 2**31 for s in segs[:2]]
+    if any(not shift - 50 <= t <= shift for t in late): fail("ts %r" % late)
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
+elif kind == "overlap":
+    flight = open(flightf, "rb").read()
+    app = bytes.fromhex(d["app_hex"])
+    if app and app != flight: fail("the server reads a damaged hello, name %r" % app[-13:])
+    if rc != "-2" or segs: fail("rc=%s want -2, %d segments" % (rc, len(segs)))
 print("OK")
 '
 
@@ -146,6 +170,12 @@ run p21 21 0 1 255 1500;    assert p21 profile21
 run enots 1 0 0 255 1500;   assert enots enots
 run md5nots 23 0 0 255 1500; assert md5nots md5nots
 run long 1 1 1 1800 1000;   assert long long
+run decoynodrop --lua-desync=multisplit:blob=fake_default_tls:tcp_ts=-1000:pos=1:nodrop 0 1 255 1500
+assert decoynodrop decoynodrop
+run realnodrop --lua-desync=multisplit:pos=1:nodrop 0 1 255 1500
+assert realnodrop realnodrop
+run overlap --lua-desync=multidisorder:pos=midsld:seqovl=255 2 1 1710 1500
+assert overlap overlap
 
 echo "desync-tcp: $pass passed, $fail failed"
 [ "$fail" = 0 ] && echo "desync-tcp: all checks passed"

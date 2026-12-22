@@ -7,6 +7,8 @@
 
 #define DSY_ENOTS (-3)
 
+static inline int dsy_play_skipped(int rc) { return rc < -1; }
+
 int dsy_play(int fd, uint32_t mark, const uint8_t *flight, size_t n, const struct dsy_profile *p);
 
 #endif

@@ -19,6 +19,7 @@ static const char lua_desync[] = "--lua-desync=";
 struct section {
     int udp, tcp, tcphit, l7, l7tls;
     int seen, nst;
+    char own[96];
     char *st[2];
     char sn[320];
     size_t sn_len;
@@ -26,7 +27,7 @@ struct section {
 
 struct ctx {
     int number;
-    int plskip;
+    int plskip, plempty;
     char pl[49];
     struct section cur;
     int taken, taken_n, any_stage;
@@ -98,16 +99,22 @@ static void stage_notes_flush(struct ctx *c) {
     }
 }
 
-static void section_end(struct ctx *c) {
+static int section_end(struct ctx *c) {
     struct section *s = &c->cur;
+    int other = c->taken || (s->tcp && !s->tcphit) || (s->l7 && !s->l7tls);
     if (!s->seen) {
         section_free(s);
-        return;
+        return 0;
+    }
+    if (s->own[0] && !other && (s->tcp || !s->udp)) {
+        say(c->why, c->why_cap, "%s", s->own);
+        section_free(s);
+        return -1;
     }
     if (s->udp && !s->tcp) {
         note_add(c, "udp section skipped");
-    } else if (!s->nst || c->taken || (s->tcp && !s->tcphit) || (s->l7 && !s->l7tls)) {
-        if (!c->taken && !(s->tcp && !s->tcphit) && !(s->l7 && !s->l7tls)) stage_notes_flush(c);
+    } else if (!s->nst || other) {
+        if (!other) stage_notes_flush(c);
         note_add(c, "section %d skipped", c->number);
     } else {
         stage_notes_flush(c);
@@ -118,6 +125,7 @@ static void section_end(struct ctx *c) {
         s->st[0] = s->st[1] = NULL;
     }
     section_free(s);
+    return 0;
 }
 
 static int init_add(struct ctx *c, const char *v) {
@@ -174,7 +182,7 @@ static int token(struct ctx *c, const char *t) {
     const char *v = eq ? eq + 1 : "";
     int klen = eq ? (int)(eq - t) : (int)strlen(t);
     if (!strcmp(t, "--new")) {
-        section_end(c);
+        if (section_end(c)) return -1;
         c->number++;
         c->plskip = 0;
         return 0;
@@ -184,6 +192,8 @@ static int token(struct ctx *c, const char *t) {
         c->cur.seen++;
         if (c->plskip) {
             stage_note_save(c);
+            if (c->plempty && !c->cur.own[0])
+                say(c->cur.own, sizeof c->cur.own, "stage %d: --payload=%s is not supported", c->cur.seen, c->pl);
             return 0;
         }
         if (c->cur.nst < 2) {
@@ -209,6 +219,7 @@ static int token(struct ctx *c, const char *t) {
         c->cur.l7 = 1;
         if (list_has(v, "tls")) c->cur.l7tls = 1;
     } else if (starts(t, "--payload=")) {
+        c->plempty = list_has(v, "empty");
         c->plskip = !list_has(v, "tls_client_hello") && !list_has(v, "all") && !list_has(v, "known");
         snprintf(c->pl, sizeof c->pl, "%s", v);
     } else if (starts(t, "--out-range=")) {
@@ -299,6 +310,23 @@ static char *clean(const char *text) {
     return out;
 }
 
+static void param_reason(const char *arg, size_t n, const char *init, int number, char *why, size_t cap) {
+    char sni[sizeof ((struct dsy_stage *)0)->sni];
+    if (n == 23 && !memcmp(arg, "blob=public_tls_pattern", 23)) {
+        int r = dsy_init_sni(init, sni, sizeof sni);
+        const char *what = r == DSY_INIT_LONG   ? "the sni of --lua-init is over 63 characters"
+                           : r == DSY_INIT_FORM ? "this --lua-init form of public_tls_pattern is not supported"
+                                                : "blob=public_tls_pattern without a --lua-init that sets it";
+        say(why, cap, "stage %d: %s", number, what);
+    } else if (n > 75 && !memcmp(arg, "tls_mod=sni=", 12)) {
+        say(why, cap, "stage %d: the sni of tls_mod= is over 63 characters", number);
+    } else if (n > 36 && !memcmp(arg, "host=", 5)) {
+        say(why, cap, "stage %d: host= is over 31 characters", number);
+    } else {
+        say(why, cap, "stage %d: %.*s is not supported", number, n > 60 ? 60 : (int)n, arg);
+    }
+}
+
 static int culprit(const char *st, const char *init, int number, char *why, size_t cap) {
     const char *body = st + sizeof lua_desync - 1;
     const char *colon = strchr(body, ':');
@@ -328,10 +356,7 @@ static int culprit(const char *st, const char *init, int number, char *why, size
         memcpy(probe + at, p, plen + 1);
         probe[at + plen + 1] = 0;
         if (dsy_parse_stage(probe, init, &s)) {
-            if (plen == 23 && !memcmp(p + 1, "blob=public_tls_pattern", 23))
-                say(why, cap, "stage %d: blob=public_tls_pattern without a --lua-init tls_mod sni", number);
-            else
-                say(why, cap, "stage %d: %.*s is not supported", number, plen > 60 ? 60 : (int)plen, p + 1);
+            param_reason(p + 1, plen, init, number, why, cap);
             free(probe);
             return -1;
         }
@@ -411,8 +436,8 @@ int dsy_user_parse(const char *text, struct dsy_user *out) {
     c.why = out->why;
     c.why_cap = sizeof out->why;
     r = tokenize(&c, txt, strlen(txt));
+    if (!r) r = section_end(&c);
     if (!r) {
-        section_end(&c);
         if (!c.taken) {
             say(out->why, sizeof out->why, c.any_stage ? "no tls section" : "no %s", lua_desync);
             r = -1;
@@ -448,7 +473,7 @@ static int numeric_pos(const char *pos) {
 static int plan_cuts(const struct dsy_profile *p, char *why, size_t cap) {
     struct dsy_hello h;
     struct dsy_plan *plan;
-    int real = 0, r;
+    int real = 0, lost, r;
     if (dsy_hello_parse(dsy_fake_default_tls, dsy_fake_default_tls_len, &h) != 1) {
         say(why, cap, "out of memory");
         return -2;
@@ -460,9 +485,14 @@ static int plan_cuts(const struct dsy_profile *p, char *why, size_t cap) {
     }
     r = dsy_plan_build(&h, p, plan);
     for (int i = 0; !r && i < plan->n; i++) real += !plan->pkt[i].fake;
+    lost = !r && plan->dropped && dsy_plan_covered_at(plan, &h) < 0;
     free(plan);
     if (r) {
         say(why, cap, "no plan on the reference hello");
+        return -1;
+    }
+    if (lost) {
+        say(why, cap, "the hello is dropped and never sent: a decoy split needs nodrop");
         return -1;
     }
     if (real >= 2) return 0;
@@ -500,8 +530,16 @@ int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap) {
             say(why, cap, "stage %d: fake without blob=", i + 1);
             return -1;
         }
+        if (s->kind == DSY_HOSTFAKESPLIT && !strcmp(s->blob, "fake_default_tls")) {
+            say(why, cap, "stage %d: blob=fake_default_tls would reach the server as data", i + 1);
+            return -1;
+        }
         if (decoy && !s->tcp_ts && !s->tcp_seq && !s->tcp_md5) {
             say(why, cap, "stage %d: decoy without tcp_ts, tcp_seq or tcp_md5", i + 1);
+            return -1;
+        }
+        if (decoy && s->tcp_ts > -2 && !s->tcp_seq && !s->tcp_md5) {
+            say(why, cap, "stage %d: tcp_ts=%ld is not older than the real segments", i + 1, (long)s->tcp_ts);
             return -1;
         }
         if (!decoy && (s->tcp_ts || s->tcp_seq || s->tcp_md5)) {

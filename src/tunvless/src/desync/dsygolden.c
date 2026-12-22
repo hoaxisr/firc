@@ -1,5 +1,6 @@
 #include "dsygolden.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,21 +89,62 @@ static int num(const char *s, size_t n, long lo, long hi, long *out) {
     if (n == 0 || n >= sizeof buf) return -1;
     memcpy(buf, s, n);
     buf[n] = 0;
+    errno = 0;
     *out = strtol(buf, &end, 10);
-    if (*end || *out < lo || *out > hi) return -1;
+    if (errno || *end || *out < lo || *out > hi) return -1;
     return 0;
 }
 
-static int init_sni(const char *init, char *sni, size_t cap) {
-    static const char tag[] = "tls_mod(fake_default_tls,'sni=";
-    const char *a, *b;
-    if (!init) return -1;
-    a = strstr(init, tag);
-    if (!a) return -1;
-    a += sizeof tag - 1;
-    b = strchr(a, '\'');
-    if (!b) return -1;
-    return put(sni, cap, a, (size_t)(b - a));
+static int put_sni(char *sni, size_t cap, const char *s, size_t n) {
+    if (n == 0 || *s == '%' || memchr(s, ',', n)) return -1;
+    return put(sni, cap, s, n);
+}
+
+static int in_word(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+int dsy_init_sni(const char *init, char *sni, size_t cap) {
+    static const char name[] = "public_tls_pattern", tag[] = "tls_mod(fake_default_tls,'sni=";
+    int found = DSY_INIT_NONE;
+    for (const char *p = init; p && (p = strstr(p, name));) {
+        int part = p > init && in_word(p[-1]);
+        size_t n;
+        p += sizeof name - 1;
+        p += strspn(p, " ");
+        if (part || *p != '=' || p[1] == '=') continue;
+        p++;
+        p += strspn(p, " ");
+        if (!strncmp(p, "assert(", 7)) {
+            p += 7;
+            p += strspn(p, " ");
+        }
+        if (strncmp(p, tag, sizeof tag - 1)) return DSY_INIT_FORM;
+        p += sizeof tag - 1;
+        n = strcspn(p, "'\n");
+        if (p[n] != '\'' || p[n + 1] != ')' || p[n + 2] == '.') return DSY_INIT_FORM;
+        if (n >= cap) return DSY_INIT_LONG;
+        if (put_sni(sni, cap, p, n)) return DSY_INIT_FORM;
+        found = 0;
+    }
+    return found;
+}
+
+static int pos_ok(const char *list) {
+    static const char *const names[] = {"host", "endhost", "midsld", "sniext", "extlen", "method"};
+    for (;; list++) {
+        size_t n = strcspn(list, ","), name = strcspn(list, "+-0123456789,");
+        size_t i = 0;
+        long v;
+        while (name && i < sizeof names / sizeof *names && (strlen(names[i]) != name || memcmp(names[i], list, name))) i++;
+        if (i == sizeof names / sizeof *names) return 0;
+        if (name == 0 || name < n) {
+            if (name && list[name] != '+' && list[name] != '-') return 0;
+            if (num(list + name, n - name, -32768, 32767, &v)) return 0;
+        }
+        list += n;
+        if (!*list) return 1;
+    }
 }
 
 int dsy_parse_stage(const char *arg, const char *init, struct dsy_stage *s) {
@@ -136,9 +178,9 @@ int dsy_parse_stage(const char *arg, const char *init, struct dsy_stage *s) {
             } else if (put(s->blob, sizeof s->blob, eq + 1, vlen)) return -1;
         } else if (klen == 7 && !memcmp(p, "tls_mod", 7) && eq) {
             if (vlen < 5 || memcmp(eq + 1, "sni=", 4)) return -1;
-            if (put(s->sni, sizeof s->sni, eq + 5, vlen - 4)) return -1;
+            if (put_sni(s->sni, sizeof s->sni, eq + 5, vlen - 4)) return -1;
         } else if (klen == 3 && !memcmp(p, "pos", 3) && eq) {
-            if (put(s->pos, sizeof s->pos, eq + 1, vlen)) return -1;
+            if (put(s->pos, sizeof s->pos, eq + 1, vlen) || !pos_ok(s->pos)) return -1;
         } else if (klen == 4 && !memcmp(p, "host", 4) && eq) {
             if (put(s->host, sizeof s->host, eq + 1, vlen)) return -1;
         } else if (klen == 6 && !memcmp(p, "tcp_ts", 6) && eq) {
@@ -163,7 +205,12 @@ int dsy_parse_stage(const char *arg, const char *init, struct dsy_stage *s) {
         p = *end ? end + 1 : end;
     }
     if (first) return -1;
-    if (use_init && init_sni(init, s->sni, sizeof s->sni)) return -1;
+    if (s->kind != DSY_FAKE) s->sni[0] = 0;
+    if (use_init) {
+        char sni[sizeof s->sni] = "";
+        if (dsy_init_sni(init, sni, sizeof sni)) return -1;
+        if (!s->sni[0]) memcpy(s->sni, sni, sizeof sni);
+    }
     return 0;
 }
 

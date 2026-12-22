@@ -436,11 +436,9 @@ static int dsy_play_current(struct dsy_sess *s) {
             return SEND_OK;
         }
         dsy_set_block(s->fd);
-        errno = 0;
         int rc = dsy_play(s->fd, g_mark, s->flight, s->flight_n, &prof);
-        int e = errno;
         dsy_set_nonblock(s->fd);
-        if (rc == -2 || rc == DSY_ENOTS || (rc == -1 && e == EMSGSIZE)) {
+        if (dsy_play_skipped(rc)) {
             if (s->path == DP_PINNED) {
                 dsy_cat_fail(s, "play");
                 return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
