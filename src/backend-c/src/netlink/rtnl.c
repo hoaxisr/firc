@@ -918,7 +918,7 @@ static void stale_begin(void *ud, bool retry) {
     }
 }
 
-static firc_err_t flush_tunnel_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, const bool *gone);
+static firc_err_t flush_stale_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, const bool *gone);
 
 firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed) {
     if (removed != NULL) { *removed = 0; }
@@ -939,7 +939,7 @@ firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed) {
         if (gone == NULL) { err = FIRC_ERR_NOMEM; }
     }
     if (err == FIRC_OK) {
-        bool any_tunnel = false;
+        bool any_table = false;
         for (size_t i = 0; i < ctx.n; i++) {
             const stale_rule_t *sr = &ctx.v[i];
             firc_err_t e = firc_rtnl_rule_del(r, sr->family, sr->mark, sr->mask, sr->table,
@@ -949,11 +949,11 @@ firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed) {
                 continue;
             }
             gone[i] = true;
-            any_tunnel = any_tunnel || sr->priority == FIRC_RULE_PRIORITY_TUNNEL;
+            any_table = any_table || sr->priority != FIRC_RULE_PRIORITY_REPLY;
             if (removed != NULL) { (*removed)++; }
         }
-        if (any_tunnel) {
-            firc_err_t e = flush_tunnel_tables(r, &ctx, gone);
+        if (any_table) {
+            firc_err_t e = flush_stale_tables(r, &ctx, gone);
             if (err == FIRC_OK) { err = e; }
         }
     }
@@ -1068,7 +1068,7 @@ static firc_err_t del_seen_route(firc_rtnl_t *r, const seen_route_t *o, bool *de
     return firc_err_from_errno(code);
 }
 
-static firc_err_t flush_tunnel_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, const bool *gone) {
+static firc_err_t flush_stale_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, const bool *gone) {
     routes_ctx_t routes = {0};
     firc_err_t err = dump_routes(r, &routes);
     size_t n = err == FIRC_OK ? routes.n : 0;
@@ -1078,7 +1078,7 @@ static firc_err_t flush_tunnel_tables(firc_rtnl_t *r, const stale_ctx_t *ctx, co
         bool stale = false;
         for (size_t j = 0; j < ctx->n && !stale; j++) {
             const stale_rule_t *sr = &ctx->v[j];
-            stale = gone[j] && sr->priority == FIRC_RULE_PRIORITY_TUNNEL && sr->family == o->family &&
+            stale = gone[j] && sr->priority != FIRC_RULE_PRIORITY_REPLY && sr->family == o->family &&
                     sr->table == o->table;
         }
         if (!stale) { continue; }

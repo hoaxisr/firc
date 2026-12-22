@@ -318,6 +318,11 @@ TEST a_stale_rule_read_from_a_dump_is_deleted_with_the_values_it_carried(void) {
     wb_t ack3 = {0};
     wb_ack(&ack3, 3, 0);
     ASSERT(wb_send(sv[1], &ack3));
+    for (uint32_t seq = 4; seq <= 5; seq++) {
+        wb_t end = {0};
+        wb_done(&end, seq);
+        ASSERT(wb_send(sv[1], &end));
+    }
 
     size_t removed = 0;
     ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(r, &removed));
@@ -552,11 +557,10 @@ TEST a_dump_whose_end_is_marked_torn_is_read_again_from_scratch(void) {
     send_stale_rule(sv[1], 2);
     send_done(sv[1], 2, 0x0002, 0);
     send_done(sv[1], 3, 0x0002, 0);
-    for (uint32_t seq = 4; seq <= 6; seq++) {
-        wb_t ack = {0};
-        wb_ack(&ack, seq, 0);
-        ASSERT(wb_send(sv[1], &ack));
-    }
+    wb_t ack = {0};
+    wb_ack(&ack, 4, 0);
+    ASSERT(wb_send(sv[1], &ack));
+    for (uint32_t seq = 5; seq <= 6; seq++) { send_done(sv[1], seq, 0x0002, 0); }
 
     size_t removed = 0;
     ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(r, &removed));

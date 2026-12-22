@@ -509,20 +509,41 @@ TEST the_start_sweep_flushes_a_left_v6_tunnel_table(void) {
     PASS();
 }
 
-/* catches: the sweep flushing the table of a group rule, whose routes the group still owns */
-TEST the_start_sweep_leaves_group_tables_alone(void) {
+TEST the_start_sweep_flushes_a_left_group_table(void) {
     fx_t f;
     ASSERT(up(&f, IFF_UP));
-    const uint8_t any[4] = {0, 0, 0, 0};
-    fake_rtnl_add_rule(f.kernel, AF_INET, 0x30000, FIRC_MARK_GROUP_MASK, 4300, FIRC_RULE_PRIORITY);
-    fake_rtnl_add_rule(f.kernel, AF_INET, 0x40000, FIRC_MARK_GROUP_MASK, 4301, FIRC_RULE_PRIORITY_TUNNEL);
-    fake_rtnl_add_route(f.kernel, AF_INET, 4300, RTN_BLACKHOLE, FIRC_RTPROT, any, 0, 20);
-    fake_rtnl_add_route(f.kernel, AF_INET, 4301, RTN_BLACKHOLE, FIRC_RTPROT, any, 0, 20);
+    const uint8_t any[16] = {0};
+    const uint8_t ten[4] = {10, 0, 0, 0};
+    const int fams[2] = {AF_INET, AF_INET6};
+    for (int i = 0; i < 2; i++) {
+        fake_rtnl_add_rule(f.kernel, fams[i], 0x30000, FIRC_MARK_GROUP_MASK, 4300, FIRC_RULE_PRIORITY);
+        fake_rtnl_add_route(f.kernel, fams[i], 4300, RTN_BLACKHOLE, FIRC_RTPROT, any, 0, 20);
+    }
+    fake_rtnl_add_route(f.kernel, AF_INET, 4300, RTN_UNICAST, RTPROT_STATIC, ten, 8, 7);
     size_t removed = 0;
     ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(f.rtnl, &removed));
     ASSERT_EQ_FMT((size_t)2, removed, "%zu");
-    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, 0, 4301, 20, 0, AF_INET), "%zu");
-    ASSERT_EQ_FMT((size_t)0, count(&f, RTM_DELROUTE, 0, 4300, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_BLACKHOLE, 4300, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_BLACKHOLE, 4300, 20, 0, AF_INET6), "%zu");
+    ASSERT_EQ_FMT((size_t)2, fake_rtnl_count(f.kernel, RTM_DELROUTE, 0), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST the_start_sweep_keeps_main_behind_a_reply_rule(void) {
+    fx_t f;
+    ASSERT(up(&f, IFF_UP));
+    const uint8_t any[4] = {0, 0, 0, 0};
+    const uint8_t pool[4] = {198, 18, 0, 0};
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x30000, FIRC_MARK_GROUP_MASK, RT_TABLE_MAIN, FIRC_RULE_PRIORITY_REPLY);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x30000, FIRC_MARK_GROUP_MASK, 4300, FIRC_RULE_PRIORITY);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNREACHABLE, FIRC_RTPROT, pool, 15, 4096);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4300, RTN_BLACKHOLE, FIRC_RTPROT, any, 0, 20);
+    size_t removed = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(f.rtnl, &removed));
+    ASSERT_EQ_FMT((size_t)2, removed, "%zu");
+    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELROUTE, RTN_BLACKHOLE, 4300, 20, 0, AF_INET), "%zu");
+    ASSERT_EQ_FMT((size_t)1, fake_rtnl_count(f.kernel, RTM_DELROUTE, 0), "%zu");
     down(&f);
     PASS();
 }
@@ -799,7 +820,8 @@ SUITE(tunnet) {
     RUN_TEST(the_start_sweep_removes_a_left_tunnel_rule);
     RUN_TEST(the_start_sweep_flushes_a_left_tunnel_table);
     RUN_TEST(the_start_sweep_flushes_a_left_v6_tunnel_table);
-    RUN_TEST(the_start_sweep_leaves_group_tables_alone);
+    RUN_TEST(the_start_sweep_flushes_a_left_group_table);
+    RUN_TEST(the_start_sweep_keeps_main_behind_a_reply_rule);
     RUN_TEST(dfb_apply_writes_rule_and_blackhole_and_no_default);
     RUN_TEST(dfb_route_moves_the_default_and_null_removes_it);
     RUN_TEST(dfb_and_tun_owners_get_different_fields);
