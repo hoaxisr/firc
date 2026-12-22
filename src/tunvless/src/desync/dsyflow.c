@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -76,6 +77,12 @@ static int snapshot(int fd, uint32_t *snd, uint32_t *rcv, uint32_t *open) {
     return rc;
 }
 
+uint32_t dsy_clock(int fd) {
+    int v = 0;
+    socklen_t l = sizeof v;
+    return getsockopt(fd, IPPROTO_TCP, TCP_TIMESTAMP, &v, &l) < 0 ? 0 : (uint32_t)v;
+}
+
 static uint16_t header_window(uint32_t open, unsigned int scale) {
     if (open == NO_WINDOW) return 502;
     uint64_t v = ((uint64_t)open + (1u << scale) - 1) >> scale;
@@ -112,6 +119,7 @@ static int write_all(int fd, const uint8_t *b, size_t n) {
 
 struct wire {
     int fd, raw, sent;
+    uint32_t connected;
     struct sockaddr_in dst;
     const uint8_t *flight;
     size_t end, queued;
@@ -129,78 +137,85 @@ static int put_hello(void *ctx) {
     return queue_hello(w->fd, w->flight, w->end, &w->queued) < 0 || w->queued < w->end ? -1 : 0;
 }
 
-int dsy_play(int fd, uint32_t mark, const uint8_t *flight, size_t n,
-             const struct dsy_profile *p) {
-    struct dsy_hello h;
-    if (dsy_hello_parse(flight, n, &h) != 1) return -2;
-    if (h.end > 8192) return DSY_ESKIP;
-
-    struct dsy_plan plan;
-    int pr = dsy_plan_build(&h, p, &plan);
-    if (pr != 0) return pr;
-
+static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_plan *plan, const struct dsy_hello *h) {
     uint32_t snd = 0, rcv = 0, open = NO_WINDOW;
-    if (snapshot(fd, &snd, &rcv, &open) < 0) return -1;
+    if (snapshot(w->fd, &snd, &rcv, &open) < 0) return -1;
 
     struct tcp_info ti;
     socklen_t til = sizeof ti;
     memset(&ti, 0, sizeof ti);
-    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &til) < 0) return -1;
+    if (getsockopt(w->fd, IPPROTO_TCP, TCP_INFO, &ti, &til) < 0) return -1;
     int ts_ok = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
 
     uint32_t tsval = 0;
     if (ts_ok) {
         int v = 0;
         socklen_t vl = sizeof v;
-        if (getsockopt(fd, IPPROTO_TCP, TCP_TIMESTAMP, &v, &vl) < 0) return -1;
+        if (getsockopt(w->fd, IPPROTO_TCP, TCP_TIMESTAMP, &v, &vl) < 0) return -1;
         tsval = (uint32_t)v;
     }
 
     struct sockaddr_in src;
-    struct wire w = {.fd = fd, .flight = flight, .end = h.end};
     socklen_t sl = sizeof src;
-    if (getsockname(fd, (struct sockaddr *)&src, &sl) < 0) return -1;
-    sl = sizeof w.dst;
-    if (getpeername(fd, (struct sockaddr *)&w.dst, &sl) < 0) return -1;
+    if (getsockname(w->fd, (struct sockaddr *)&src, &sl) < 0) return -1;
+    sl = sizeof w->dst;
+    if (getpeername(w->fd, (struct sockaddr *)&w->dst, &sl) < 0) return -1;
 
     int ttl = 0;
     socklen_t tl = sizeof ttl;
-    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &tl) < 0 || ttl <= 0) ttl = 64;
+    if (getsockopt(w->fd, IPPROTO_IP, IP_TTL, &ttl, &tl) < 0 || ttl <= 0) ttl = 64;
 
     if (!ts_ok)
-        for (int i = 0; i < plan.n; i++)
-            if (plan.pkt[i].ts_delta != 0) return DSY_ENOTS;
+        for (int i = 0; i < plan->n; i++)
+            if (plan->pkt[i].ts_delta != 0) return DSY_ENOTS;
 
     struct dsy_tuple t;
     memset(&t, 0, sizeof t);
     t.saddr = src.sin_addr.s_addr;
-    t.daddr = w.dst.sin_addr.s_addr;
+    t.daddr = w->dst.sin_addr.s_addr;
     t.sport = src.sin_port;
-    t.dport = w.dst.sin_port;
+    t.dport = w->dst.sin_port;
     t.snd_nxt = snd;
     t.rcv_nxt = rcv;
     t.tsval = tsval;
     t.ts_ok = (uint8_t)ts_ok;
+    t.waited = tsval - w->connected;
     t.ttl = (uint8_t)ttl;
     t.snd_mss = ti.tcpi_snd_mss;
+    t.snd_cwnd = ti.tcpi_snd_cwnd;
     t.window = header_window(open, ti.tcpi_rcv_wscale);
     t.id = first_id();
 
-    w.raw = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
-    if (w.raw < 0) return -1;
-    if (mark != 0 && setsockopt(w.raw, SOL_SOCKET, SO_MARK, &mark, sizeof mark) < 0) {
-        close(w.raw);
+    w->raw = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (w->raw < 0) return -1;
+    if (mark != 0 && setsockopt(w->raw, SOL_SOCKET, SO_MARK, &mark, sizeof mark) < 0) {
+        close(w->raw);
         return -1;
     }
-    const struct dsy_sink to = {put_wire, put_hello, &w};
-    int rc = dsy_emit(&t, &plan, &h, &to);
-    if (rc == 0 && w.queued < n) rc = write_all(fd, flight + w.queued, n - w.queued);
+    const struct dsy_sink to = {put_wire, put_hello, w};
+    int rc = dsy_emit(&t, plan, h, &to);
+    if (rc == 0 && w->queued < n) rc = write_all(w->fd, w->flight + w->queued, n - w->queued);
     int e = errno;
-    close(w.raw);
+    close(w->raw);
     if (rc == -1 && e == EMSGSIZE) {
-        if (!w.sent && !w.queued) return DSY_ESKIP;
+        if (!w->sent && !w->queued) return DSY_ESKIP;
         e = EIO;
     }
+    errno = e;
+    return rc;
+}
+
+int dsy_play(int fd, uint32_t mark, uint32_t connected, const uint8_t *flight, size_t n, const struct dsy_profile *p) {
+    struct dsy_hello h;
+    if (dsy_hello_parse(flight, n, &h) != 1) return DSY_ENOHOST;
+    if (h.end > DSY_HELLO_MAX) return DSY_ESKIP;
+    struct dsy_plan *plan = malloc(sizeof *plan);
+    if (!plan) return DSY_ESKIP;
+    struct wire w = {.fd = fd, .connected = connected, .flight = flight, .end = h.end};
+    int rc = dsy_plan_build(&h, p, plan);
+    if (rc == 0) rc = send_plan(&w, mark, n, plan, &h);
+    int e = errno;
+    free(plan);
     errno = e;
     return rc;
 }

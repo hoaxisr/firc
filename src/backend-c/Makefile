@@ -183,11 +183,13 @@ TUNNELS_SRCS := \
     src/tunnels/tunwatch.c
 
 TUNVLESS_DSY_SRCS := \
+    $(TUNVLESS_DIR)/src/desync/dsystage.c \
     $(TUNVLESS_DIR)/src/desync/dsygolden.c \
     $(TUNVLESS_DIR)/src/desync/dsyuser.c \
     $(TUNVLESS_DIR)/src/desync/dsyplan.c \
     $(TUNVLESS_DIR)/src/desync/dsyhello.c \
     $(TUNVLESS_DIR)/src/desync/dsyblob.c \
+    $(TUNVLESS_DIR)/src/desync/dsyblobs.c \
     $(TUNVLESS_DIR)/src/lib/osrand.c
 
 # The tunvless parser, built with tunvless's own flags; its own tests cover it.
@@ -543,6 +545,11 @@ $(BUILDDIR)/fuzz/fuzz_dsyuser: tests/fuzz/fuzz_dsyuser.c $(TUNVLESS_DSY_SRCS)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/desync \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DSY_SRCS)
 
+$(BUILDDIR)/fuzz/fuzz_dsytlsmod: tests/fuzz/fuzz_dsytlsmod.c $(TUNVLESS_DSY_SRCS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/desync \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DSY_SRCS)
+
 $(BUILDDIR)/fuzz/fuzz_hpack: tests/fuzz/fuzz_hpack.c $(TUNVLESS_DIR)/src/proto/tls/hpack.c
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/proto/tls \
@@ -567,7 +574,7 @@ fuzz: $(FUZZ_BINS)
 	    [ -d tests/fuzz/seeds/$$name ] && \
 	        cp -n tests/fuzz/seeds/$$name/* tests/fuzz/corpus/$$name/ 2>/dev/null || true; \
 	    log=$$(mktemp); \
-	    case $$name in fuzz_fmask) max_len=6000 ;; *) max_len=1600 ;; esac; \
+	    case $$name in fuzz_fmask) max_len=6000 ;; fuzz_dsyuser) max_len=16384 ;; *) max_len=1600 ;; esac; \
 	    if $$f -runs=$(FUZZ_RUNS) -max_len=$$max_len \
 	        tests/fuzz/corpus/$$name >"$$log" 2>&1; then \
 	        tail -3 "$$log"; rm -f "$$log"; \

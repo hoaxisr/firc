@@ -1,0 +1,1 @@
+--lua-desync=fakedsplit:pos=host+1,midsld:pattern=stun:nofake1:tcp_md5:seqovl=3 --lua-desync=hostfakesplit:midhost=midsld:disorder_after:nofake2:tcp_seq=-3000 --lua-desync=tcpseg:pos=0,-1:repeats=2 --lua-desync=fakeddisorder:pos=2:seqovl=1:tcp_ts=-9 --lua-desync=drop

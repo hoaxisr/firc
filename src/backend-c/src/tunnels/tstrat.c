@@ -43,17 +43,11 @@ static void say_errno(char *why, size_t cap, int err)
 
 static char *profile_text(const struct dsy_profile *p)
 {
-    char buf[1100];
-    size_t len = 0;
-    buf[0] = 0;
-    for (int i = 0; i < p->nstages && i < 2; i++) {
-        size_t n;
-        if (i)
-            buf[len++] = '\n';
-        n = dsy_stage_canon(&p->stage[i], buf + len, sizeof buf - len);
-        len += n;
-    }
-    return strdup(buf);
+    size_t cap = dsy_profile_canon(p, NULL, 0) + 1;
+    char *text = malloc(cap);
+    if (text != NULL)
+        dsy_profile_canon(p, text, cap);
+    return text;
 }
 
 static int put_builtin(firc_strat_t *r, const char *id, int kind, const struct dsy_profile *p)

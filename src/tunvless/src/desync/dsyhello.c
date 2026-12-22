@@ -7,6 +7,28 @@
 
 static size_t be16(const uint8_t *p) { return ((size_t)p[0] << 8) | p[1]; }
 
+void dsy_hello_host(struct dsy_hello *h, const uint8_t *b, const uint16_t *wire, size_t s, size_t n) {
+#define AT(i) (wire ? wire[i] : (i))
+    size_t ld = 0, ps = s;
+    int dots = 0;
+    for (size_t i = s; i < s + n; i++) {
+        if (b[AT(i)] != '.') continue;
+        if (dots) ps = ld + 1;
+        ld = i;
+        dots++;
+    }
+    h->has_host = 1;
+    h->host = AT(s);
+    h->host_end = AT(s + n - 1) + 1;
+    if (dots) {
+        size_t len = ld - ps;
+        h->sld = AT(ps);
+        h->endsld = AT(ld - 1) + 1;
+        h->mid = AT(ps + len / 2 + (len == 1));
+    }
+#undef AT
+}
+
 static int hello_walk(const uint8_t *b, const uint16_t *wire, size_t need, struct dsy_hello *h) {
 #define HS(i) b[wire[i]]
     size_t p = 39;
@@ -29,22 +51,8 @@ static int hello_walk(const uint8_t *b, const uint16_t *wire, size_t need, struc
         if (type == 0 && !h->has_host && elen >= 5 && HS(q + 2) == 0) {
             size_t nl = (size_t)HS(q + 3) << 8 | HS(q + 4);
             if (nl > 0 && 5 + nl <= elen) {
-                size_t s = q + 5, ld = 0, ps = s;
-                int dots = 0;
-                for (size_t i = s; i < s + nl; i++) {
-                    if (HS(i) != '.') continue;
-                    if (dots) ps = ld + 1;
-                    ld = i;
-                    dots++;
-                }
-                h->has_host = 1;
                 h->sniext = wire[q];
-                h->host = wire[s];
-                h->host_end = (size_t)wire[s + nl - 1] + 1;
-                if (dots) {
-                    size_t plen = ld - ps;
-                    h->mid = wire[ps + plen / 2 + (plen == 1)];
-                }
+                dsy_hello_host(h, b, wire, q + 5, nl);
             }
         }
         p += 4 + elen;
@@ -143,7 +151,9 @@ int dsy_pos(const struct dsy_hello *h, const char *token, size_t *out) {
     else if ((l == 3 && memcmp(token, "sni", 3) == 0) || (l == 4 && memcmp(token, "host", 4) == 0)) base = (long)h->host;
     else if (l == 7 && memcmp(token, "endhost", 7) == 0) base = (long)h->host_end;
     else if (l == 6 && memcmp(token, "sniext", 6) == 0) base = (long)h->sniext;
+    else if (l == 3 && memcmp(token, "sld", 3) == 0) base = (long)h->sld;
     else if (l == 6 && memcmp(token, "midsld", 6) == 0) base = (long)h->mid;
+    else if (l == 6 && memcmp(token, "endsld", 6) == 0) base = (long)h->endsld;
     else return 0;
     if (base == 0) return 0;
     base += delta;

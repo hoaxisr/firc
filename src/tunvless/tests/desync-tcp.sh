@@ -44,7 +44,9 @@ setup() {
     ip link set vc netns dsy-c
     ip link set vs netns dsy-s
     ip netns exec dsy-c ip addr add 10.77.0.1/24 dev vc
+    [ -z "$UPLOAD" ] || ip netns exec dsy-c ip link set vc gso_max_segs 1
     ip netns exec dsy-c ip link set vc up
+    [ -z "$INITCWND" ] || ip netns exec dsy-c ip route change 10.77.0.0/24 dev vc initcwnd "$INITCWND"
     ip netns exec dsy-c ip link set lo up
     ip netns exec dsy-s ip addr add 10.77.0.2/24 dev vs
     ip netns exec dsy-s ip link set vs up
@@ -54,16 +56,22 @@ setup() {
     ip netns exec dsy-s sysctl -qw net.ipv4.tcp_timestamps="$sts"
 }
 
+LOSE=""
+UPLOAD=""
+INITCWND=""
+WAIT_MS=0
 run() {
     name="$1"; prof="$2"; lng="$3"; sts="$4"; expect="$5"; mtu="$6"
     setup "$mtu" "$sts"
+    [ -z "$LOSE" ] || ip netns exec dsy-s iptables -A INPUT -i vs -p tcp -m length --length "$LOSE" \
+        -m limit --limit 1/hour --limit-burst 1 -j DROP || skip "iptables limit"
     js="$tmp/$name.json"
     ip netns exec dsy-s python3 -I "$HERE/desync-peer.py" vs 10.77.0.2 443 10.77.0.1 "$expect" "$js" \
         >"$tmp/$name.peer" 2>"$tmp/$name.peererr" &
     PP=$!
     i=0
     while [ $i -lt 40 ]; do grep -q READY "$tmp/$name.peer" 2>/dev/null && break; i=$((i + 1)); sleep 0.1; done
-    DSY_FLIGHT_OUT="$tmp/$name.flight" ip netns exec dsy-c "$DRIVER" 10.77.0.2 443 "$prof" "$lng" \
+    DSY_WAIT_MS="$WAIT_MS" DSY_UPLOAD="$UPLOAD" DSY_FLIGHT_OUT="$tmp/$name.flight" ip netns exec dsy-c "$DRIVER" 10.77.0.2 443 "$prof" "$lng" \
         >"$tmp/$name.drv" 2>"$tmp/$name.drverr"
     wait "$PP" 2>/dev/null; PP=""
     rc="$(sed -n 's/^rc=//p' "$tmp/$name.drv")"
@@ -132,6 +140,10 @@ elif kind == "profile21":
 elif kind == "enots":
     if rc != "-3": fail("rc=%s want -3" % rc)
     if len(segs) != 0: fail("payload captured %r" % segs)
+elif kind in ("skipped", "late"):
+    want = "-4" if kind == "skipped" else "-6"
+    if rc != want: fail("rc=%s want %s" % (rc, want))
+    if len(segs) != 0: fail("payload captured %r" % segs)
 elif kind == "md5nots":
     if rc != "0": fail("rc=%s" % rc)
     if d["app_hex"] != fhex: fail("app mismatch")
@@ -141,6 +153,24 @@ elif kind == "long":
     if biggest != 1000 - 40 - 12: fail("largest segment %d" % biggest)
     flight = open(flightf, "rb").read().hex()
     if d["app_hex"] != flight: fail("app %d != flight %d" % (d["app_len"], len(flight)//2))
+elif kind in ("p14", "fakeonly"):
+    if rc != "0": fail("rc=%s" % rc)
+    want = [(0, 2), (2, 678), (0, 1), (1, 112), (113, 142)] if kind == "p14" else [(0, 680), (0, 255)]
+    decoys = 2 if kind == "p14" else 1
+    got = [(s["rel"], s["len"]) for s in segs]
+    if got != want: fail("segments %r want %r" % (got, want))
+    late = [(s["ts"] - segs[decoys]["ts"] + 2**31) % 2**32 - 2**31 for s in segs]
+    if any(not -1050 <= t <= -1000 for t in late[:decoys]): fail("decoy ts %r" % late)
+    if any(not 0 <= t <= 50 for t in late[decoys:]): fail("real ts %r" % late)
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
+elif kind == "lost":
+    if rc != "0": fail("rc=%s" % rc)
+    got = [(s["rel"], s["len"]) for s in segs]
+    if got[:3] != [(0, 1), (1, 112), (113, 142)]: fail("segments %r" % got)
+    if not any(r == 0 for r, n in got[3:]): fail("no retransmission %r" % got)
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
 elif kind in ("decoynodrop", "realnodrop"):
     if rc != "0": fail("rc=%s" % rc)
     total = 680 if kind == "decoynodrop" else 255
@@ -155,11 +185,28 @@ elif kind in ("decoynodrop", "realnodrop"):
     if any(not shift - 50 <= t <= shift for t in late): fail("ts %r" % late)
     if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
     if reply != "5": fail("reply=%s want 5" % reply)
+elif kind == "shape":
+    if rc != "0": fail("rc=%s" % rc)
+    if any(s["rel"] == 0 and s["len"] == 255 for s in segs) and len(segs) > 1: fail("the plain hello went out as well %r" % segs)
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
+elif kind == "upload":
+    if rc != "0": fail("rc=%s" % rc)
+    flight, app = open(flightf, "rb").read(), bytes.fromhex(d["app_hex"])
+    if not any(s["rel"] >= 10000 and s["len"] == 680 for s in segs[:1]): fail("no decoy ahead %r" % segs[:1])
+    if app != flight: fail("%d bytes read, wrong at %r" % (len(app), [i for i, (a, b) in enumerate(zip(app, flight)) if a != b][:1]))
+elif kind == "zeroid":
+    if rc != "0": fail("rc=%s" % rc)
+    if [s["id"] for s in segs[:3]] != [0, 0, 0]: fail("ids %r" % [s["id"] for s in segs])
+    if d["app_hex"] != fhex: fail("app mismatch")
+elif kind == "push":
+    if rc != "0": fail("rc=%s" % rc)
+    if [s["push"] for s in segs[:4]] != [0, 0, 0, 0]: fail("push %r" % [s["push"] for s in segs])
 elif kind == "overlap":
     flight = open(flightf, "rb").read()
     app = bytes.fromhex(d["app_hex"])
     if app and app != flight: fail("the server reads a damaged hello, name %r" % app[-13:])
-    if rc != "-2" or segs: fail("rc=%s want -2, %d segments" % (rc, len(segs)))
+    if rc != "-5" or segs: fail("rc=%s want -5, %d segments" % (rc, len(segs)))
 print("OK")
 '
 
@@ -174,6 +221,53 @@ run decoynodrop --lua-desync=multisplit:blob=fake_default_tls:tcp_ts=-1000:pos=1
 assert decoynodrop decoynodrop
 run realnodrop --lua-desync=multisplit:pos=1:nodrop 0 1 255 1500
 assert realnodrop realnodrop
+run nodrop_then_split_does_not_write_the_hello_twice 14 0 1 255 1500
+assert nodrop_then_split_does_not_write_the_hello_twice p14
+run fake_only_sends_the_fake_then_the_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 0 1 255 1500
+assert fake_only_sends_the_fake_then_the_hello fakeonly
+D=--lua-desync=
+nth=0
+for shape in fakedsplit:pos=midsld:pattern=fake_default_tls:tcp_ts=-1000:repeats=2 \
+    fakeddisorder:pos=midsld:seqovl=midsld-1:seqovl_pattern=fake_default_tls:tcp_ts=-1000 \
+    hostfakesplit:midhost=midsld:disorder_after:tcp_ts=-1000 \
+    multidisorder:pos=1,midsld:seqovl=sniext:seqovl_pattern=0x4142 \
+    multidisorder:pos=midsld:seqovl=midsld-1:seqovl_pattern=0x4142 \
+    multisplit:pos=2:seqovl=681:seqovl_pattern=fake_default_tls:tcp_ts_up \
+    "tcpseg:pos=0,-1:seqovl=1 ${D}drop"; do
+    nth=$((nth + 1))
+    run "shape$nth" "$D$shape" 0 1 255 1500
+    assert "shape$nth" shape
+done
+if command -v iptables >/dev/null 2>&1; then
+    LOSE=53
+    run lost_first_segment_comes_back_plain --lua-desync=multisplit:pos=1,midsld 0 1 255 1500
+    LOSE=""
+    assert lost_first_segment_comes_back_plain lost
+fi
+run push --lua-desync=multisplit:pos=1,midsld:repeats=2 1 1 1800 1500
+assert push push
+UPLOAD=120000
+for at in 1000000 10000:tcp_md5; do
+    run "upload_past_a_decoy_at_$at" "--lua-desync=fake:blob=fake_default_tls:tcp_seq=$at ${D}multisplit:pos=1" 0 1 120255 1500
+    assert "upload_past_a_decoy_at_$at" upload
+done
+UPLOAD=""
+run zero_id_stays_zero --lua-desync=multisplit:pos=1,midsld:ip_id=zero 0 1 255 1500
+assert zero_id_stays_zero zeroid
+WAIT_MS=500
+run a_decoy_older_than_the_connect_is_sent 1 0 1 255 1500
+assert a_decoy_older_than_the_connect_is_sent profile1
+WAIT_MS=1500
+run a_decoy_newer_than_the_connect_is_not_sent 1 0 1 255 1500
+assert a_decoy_newer_than_the_connect_is_not_sent late
+WAIT_MS=0
+INITCWND=1
+run nodrop_past_the_first_window_is_not_sent --lua-desync=multisplit:pos=1:nodrop 1 1 1800 1000
+assert nodrop_past_the_first_window_is_not_sent skipped
+INITCWND=2
+run nodrop_inside_the_first_window_is_sent --lua-desync=multisplit:pos=1:nodrop 1 1 1800 1000
+assert nodrop_inside_the_first_window_is_sent long
+INITCWND=""
 run overlap --lua-desync=multidisorder:pos=midsld:seqovl=255 2 1 1710 1500
 assert overlap overlap
 

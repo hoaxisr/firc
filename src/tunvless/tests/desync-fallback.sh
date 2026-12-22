@@ -2202,6 +2202,37 @@ case_pinned_loss_goes_to_the_fallback() {
     ip netns exec dsd-s iptables -F INPUT
 }
 
+case_a_pin_survives_a_late_hello_with_a_fallback() {
+    rm -f "$tmp/ph.bin"
+    syn_counters
+    start_tun "$tmp/ph.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    push_pins 'pin.test tcp=golden:1'
+    check "a_pin_survives_a_late_hello_with_a_fallback: the reply comes by the WAN" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 pin.test 1.6)" "srv:pin.test from $WAN_SRC" 0 1.5)"
+    check "a_pin_survives_a_late_hello_with_a_fallback: one pinned win" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: pinned strategy golden:1 win \(ok\) in [0-9]+ ms$' "$LOG")"
+    stop_tun
+    check "a_pin_survives_a_late_hello_with_a_fallback: the dial for a silent client, the second one, none to the fallback" "2 0" \
+        "$(scount wansyn) $(scount dfbsyn)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
+case_a_late_pin_dials_again_on_the_tun_path() {
+    rm -f "$tmp/pt.bin"
+    start_tun "$tmp/pt.bin" 4660
+    push_pins 'pin.test tcp=golden:1'
+    tun_path_on
+    check "a_late_pin_dials_again_on_the_tun_path: the reply comes" yes \
+        "$(reply_is "$(reply $SRV 8443 pin.test 1.6)" "srv:pin.test from $WAN_SRC" 0 1.5)"
+    check "a_late_pin_dials_again_on_the_tun_path: a second connection" 2 "$(grep -c ACCEPT "$tmp/p2.out")"
+    check "a_late_pin_dials_again_on_the_tun_path: one pinned win" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync pin\.test: pinned strategy golden:1 win \(ok\) in [0-9]+ ms$' "$LOG")"
+    tun_path_off
+    stop_tun
+}
+
 case_pinned_fallback_loss_fails() {
     rm -f "$tmp/pf.bin"
     syn_counters
@@ -2433,6 +2464,7 @@ CASES="$CASES quic_learner_sweeps_25_ids quic_closed_name_with_failed_fallback_d
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
 CASES="$CASES card_rows_learning_then_desync card_row_retry_at_after_empty_sweep no_via_without_fallback"
 CASES="$CASES closed_name_follows_the_fallback_edge"
+CASES="$CASES a_pin_survives_a_late_hello_with_a_fallback a_late_pin_dials_again_on_the_tun_path"
 CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unloaded_pin_dials_nothing_with_a_fallback"
 CASES="$CASES a_pin_two_groups_differ_on_dials_nothing_with_a_fallback"
 CASES="$CASES pinned_wan_connect_failure_under_deferred_dial"

@@ -14,6 +14,7 @@ struct dsy_user {
     struct dsy_profile prof;
     char note[256];
     char why[160];
+    char need[DSY_BLOB_NAME];
     uint64_t ident;
 };
 

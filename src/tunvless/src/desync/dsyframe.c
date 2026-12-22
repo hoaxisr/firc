@@ -9,7 +9,8 @@
 #define TCPH 20
 #define TS_OPT 12
 #define MD5_OPT 20
-#define MSS_MAX 1460
+#define ACK 0x10
+#define PSH 0x08
 
 static void put16(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -57,15 +58,15 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
     put32(tcp + 4, t->snd_nxt + p->off + rel + (uint32_t)p->seq_delta);
     put32(tcp + 8, t->rcv_nxt);
     tcp[12] = (uint8_t)(((TCPH + optlen) / 4) << 4);
-    tcp[13] = 0x18;
+    tcp[13] = t->flags;
     put16(tcp + 14, t->window);
 
     if (t->ts_ok) {
-        o[0] = 1;
-        o[1] = 1;
-        o[2] = 8;
-        o[3] = 10;
-        put32(o + 4, t->tsval + (uint32_t)p->ts_delta);
+        uint8_t *ts = o + (p->ts_up ? 0 : 2), *nop = o + (p->ts_up ? 10 : 0);
+        ts[0] = 8;
+        ts[1] = 10;
+        put32(ts + 2, t->tsval + (uint32_t)p->ts_delta);
+        nop[0] = nop[1] = 1;
         o += TS_OPT;
     }
     if (p->md5) {
@@ -81,61 +82,57 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
     return total;
 }
 
-uint16_t dsy_seg(uint32_t snd_mss, const struct dsy_pkt *p) {
-    uint32_t opts = p->md5 ? MD5_OPT : 0, mss = snd_mss < MSS_MAX ? snd_mss : MSS_MAX;
-    return (uint16_t)(mss > opts ? mss - opts : 0);
+struct ids {
+    uint16_t first, next[2];
+};
+
+static int next_id(struct ids *s, enum dsy_ip_id mode, uint16_t *id) {
+    uint8_t r[2];
+    *id = 0;
+    if (mode == DSY_ID_ZERO) return 0;
+    *id = s->first;
+    if (mode == DSY_ID_NONE) return 0;
+    if (mode == DSY_ID_RND) {
+        if (os_rand_seed(r, sizeof r)) return -1;
+        *id = (uint16_t)(r[0] << 8 | r[1]);
+        if (!*id) *id = 1;
+        return 0;
+    }
+    uint16_t *next = &s->next[mode == DSY_ID_CONN];
+    if (*next) *id = *next;
+    *next = *id == 0xffff ? 1 : (uint16_t)(*id + 1);
+    return 0;
 }
 
-static int emit_pkt(struct dsy_tuple *t, const struct dsy_plan *pl, const struct dsy_pkt *p, const struct dsy_sink *to) {
+static int emit_pkt(struct dsy_tuple *t, struct ids *ids, const struct dsy_plan *pl, const struct dsy_pkt *p, const struct dsy_sink *to) {
     uint8_t frame[1600];
     uint16_t seg = dsy_seg(t->snd_mss, p);
     uint32_t rel = 0;
     do {
         uint16_t len = (uint16_t)(p->len - rel < seg ? p->len - rel : seg);
-        size_t n = dsy_frame(t, p, pl->buf + p->data + rel, len, rel, frame, sizeof frame);
+        size_t n = next_id(ids, p->ip_id, &t->id) ? 0 : dsy_frame(t, p, pl->buf + p->data + rel, len, rel, frame, sizeof frame);
         if (n == 0) {
             errno = EIO;
             return -1;
         }
         for (int r = 0; r < p->rep; r++)
             if (to->frame(to->ctx, frame, n)) return -1;
-        t->id = t->id == 0xffff ? 1 : (uint16_t)(t->id + 1);
         rel += seg;
     } while (rel < p->len);
     return 0;
 }
 
-static int overlap_taken(const struct dsy_plan *pl, int i, uint32_t snd_mss) {
-    const struct dsy_pkt *z = &pl->pkt[i];
-    if (z->ovl == 0 || z->fake) return 0;
-    for (int j = i + 1; j < pl->n; j++) {
-        const struct dsy_pkt *k = &pl->pkt[j];
-        uint32_t seg = dsy_seg(snd_mss, k), rel = 0;
-        if (k->fake) continue;
-        do {
-            rel = rel + seg < k->len ? rel + seg : k->len;
-            if (k->off + rel - z->off < z->ovl) return 1;
-        } while (rel < k->len);
-    }
-    return 0;
-}
-
-static int unplayable(const struct dsy_plan *pl, uint32_t snd_mss) {
-    for (int i = 0; i < pl->n; i++)
-        if (dsy_seg(snd_mss, &pl->pkt[i]) == 0) return DSY_ESKIP;
-    for (int i = 0; i < pl->n; i++)
-        if (overlap_taken(pl, i, snd_mss)) return DSY_ENOHOST;
-    return 0;
-}
-
 int dsy_emit(const struct dsy_tuple *t, const struct dsy_plan *pl, const struct dsy_hello *h, const struct dsy_sink *to) {
     struct dsy_tuple at = *t;
-    int covered = pl->dropped ? dsy_plan_covered_at(pl, h) : -1;
-    int skip = unplayable(pl, t->snd_mss);
-    if (skip) return skip;
+    struct ids ids = {.first = t->id};
+    struct dsy_delivery got;
+    int rc = dsy_plan_deliver(pl, h, t->snd_mss, t->waited, &got);
+    if (rc) return !dsy_plan_deliver(pl, h, t->snd_mss, 0, &got) ? DSY_ELATE : rc;
+    if (!pl->dropped && got.reach > (uint64_t)t->snd_cwnd * t->snd_mss) return DSY_ESKIP;
+    at.flags = h->end > t->snd_mss ? ACK : ACK | PSH;
     for (int i = 0; i < pl->n; i++) {
-        if (i == covered && to->hello(to->ctx)) return -1;
-        if (emit_pkt(&at, pl, &pl->pkt[i], to)) return -1;
+        if (pl->dropped && i == got.whole && to->hello(to->ctx)) return -1;
+        if (emit_pkt(&at, &ids, pl, &pl->pkt[i], to)) return -1;
     }
     return 0;
 }

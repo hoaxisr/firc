@@ -9,6 +9,7 @@
 
 static inline int dsy_play_skipped(int rc) { return rc < -1; }
 
-int dsy_play(int fd, uint32_t mark, const uint8_t *flight, size_t n, const struct dsy_profile *p);
+uint32_t dsy_clock(int fd);
+int dsy_play(int fd, uint32_t mark, uint32_t connected, const uint8_t *flight, size_t n, const struct dsy_profile *p);
 
 #endif

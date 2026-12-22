@@ -89,7 +89,7 @@ static size_t build_hello(const char *sni, uint8_t *out, size_t cap) {
     struct dsy_hello h;
     if (dsy_hello_parse(dsy_hello_rutracker, sizeof dsy_hello_rutracker, &h) != 1) return 0;
     size_t n = 0;
-    if (dsy_blob(&h, "reasm_data", sni, out, cap, &n) != 0) return 0;
+    if (dsy_blob(&h, "reasm_data", sni, 0, out, cap, &n) != 0) return 0;
     os_rand_seed(out + 11, 32);
     struct dsy_hello hh;
     if (dsy_hello_parse(out, n, &hh) == 1) randomize_keyshare(out, &hh);
@@ -140,7 +140,7 @@ static void run(const char *ip, const char *sni, int number) {
             o += (size_t)k;
         }
     } else {
-        rc = dsy_play(fd, 0, flight, n, &p);
+        rc = dsy_play(fd, 0, dsy_clock(fd), flight, n, &p);
         werr = errno;
     }
     if (rc == DSY_ENOTS) { printf("profile %d: enots\n", number); close(fd); return; }
@@ -630,7 +630,7 @@ static int play_engine(struct trial *t, const uint8_t *hello, size_t n) {
         return -1;
     }
     g_raw += need;
-    int rc = dsy_play(t->fd, 0, hello, n, &p);
+    int rc = dsy_play(t->fd, 0, dsy_clock(t->fd), hello, n, &p);
     if (rc < 0 && rc != -1) errno = EPROTO;
     return rc < 0 ? -1 : 0;
 }

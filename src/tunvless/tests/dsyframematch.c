@@ -18,8 +18,10 @@ static struct dsy_tuple tuple(void) {
     t.tsval = 1000;
     t.ts_ok = 1;
     t.ttl = 64;
+    t.flags = 0x18;
     t.window = 0x0201;
     t.id = 0x1234;
+    t.snd_cwnd = 10;
     return t;
 }
 
@@ -169,6 +171,27 @@ static void no_ts_no_option(void) {
     verify("no_ts", out, n);
 }
 
+static void ts_up_moves_the_option(void) {
+    struct dsy_tuple t = tuple();
+    struct dsy_pkt p;
+    memset(&p, 0, sizeof p);
+    p.len = 3;
+    p.ts_delta = -1000;
+    p.ts_up = 1;
+    uint8_t out[128];
+    size_t n = dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+    check("ts_up keeps the length", 55, (long)n);
+    check_hex("ts_up_moves_the_option", "080a00000000000000000101", out + 40, 12);
+    verify("ts_up", out, n);
+    p.md5 = 1;
+    n = dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+    check_hex("ts_up ahead of md5", "080a000000000000000001011312", out + 40, 14);
+    verify("ts_up ahead of md5", out, n);
+    t.ts_ok = 0;
+    p.md5 = 0;
+    check("ts_up without a timestamp", 43, (long)dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out));
+}
+
 static void header_fields(void) {
     struct dsy_tuple t = tuple();
     t.ttl = 7;
@@ -241,9 +264,9 @@ static void ids_count_segments_past_zero(void) {
     struct dsy_sink to = {keep_id, no_hello, &got};
     memset(&pl, 0, sizeof pl);
     pl.n = 2;
-    pl.pkt[0] = (struct dsy_pkt){.len = 250, .rep = 2};
-    pl.pkt[1] = (struct dsy_pkt){.len = 101, .rep = 1};
-    t.snd_mss = 100;
+    pl.pkt[0] = (struct dsy_pkt){.len = 250, .rep = 2, .md5 = 1};
+    pl.pkt[1] = (struct dsy_pkt){.len = 101, .rep = 1, .md5 = 1};
+    t.snd_mss = 120;
     t.id = 0xfffe;
     check("ids_count_segments_past_zero", 0, dsy_emit(&t, &pl, &h, &to));
     check("ids_count_segments_past_zero: frames", 8, got.n);
@@ -251,16 +274,70 @@ static void ids_count_segments_past_zero(void) {
     check("ids_count_segments_past_zero: the caller's tuple stays", 0xfffe, t.id);
 }
 
-static int emit_after_zeros(uint16_t end, uint8_t fake, uint32_t mss, int zeros_last) {
+static void ids_of_every_mode(void) {
     static struct dsy_plan pl;
+    static const uint8_t mode[] = {DSY_ID_SEQ, DSY_ID_NONE, DSY_ID_SEQ, DSY_ID_CONN, DSY_ID_ZERO, DSY_ID_CONN, DSY_ID_SEQ, DSY_ID_RND, DSY_ID_RND, DSY_ID_SEQ};
+    static const int want[] = {500, 500, 501, 500, 0, 501, 502, -1, -1, 503};
     struct dsy_tuple t = tuple();
     struct dsy_hello h = {0};
     struct ids got = {0};
     struct dsy_sink to = {keep_id, no_hello, &got};
     memset(&pl, 0, sizeof pl);
+    pl.n = 10;
+    for (int i = 0; i < 10; i++) pl.pkt[i] = (struct dsy_pkt){.len = 1, .rep = 1, .md5 = 1, .ip_id = mode[i]};
+    t.snd_mss = 100;
+    t.id = 500;
+    check("ids_of_every_mode", 0, dsy_emit(&t, &pl, &h, &to));
+    check("ids_of_every_mode: frames", 10, got.n);
+    for (int i = 0; i < 10; i++)
+        if (want[i] >= 0) check("ids_of_every_mode: id", want[i], got.v[i]);
+    check("ids_of_every_mode: random ids are not zero and differ", 1, got.v[7] && got.v[8] && got.v[7] != got.v[8]);
+}
+
+struct flags {
+    int n;
+    uint8_t v[8];
+};
+
+static int keep_flags(void *ctx, const uint8_t *b, size_t n) {
+    struct flags *s = ctx;
+    (void)n;
+    if (s->n < 8) s->v[s->n++] = b[33];
+    return 0;
+}
+
+static void push_only_with_a_hello_of_one_segment(void) {
+    static struct dsy_plan pl;
+    static uint8_t hello[300];
+    struct dsy_tuple t = tuple();
+    struct dsy_hello h = {.b = hello, .n = 300, .end = 300};
+    struct flags got = {0};
+    struct dsy_sink to = {keep_flags, no_hello, &got};
+    memset(&pl, 0, sizeof pl);
+    pl.n = 1;
+    pl.pkt[0] = (struct dsy_pkt){.len = 10, .rep = 2, .md5 = 1};
+    t.snd_mss = 300;
+    check("push_only_with_a_hello_of_one_segment", 0, dsy_emit(&t, &pl, &h, &to));
+    t.snd_mss = 299;
+    check("push_only_with_a_hello_of_one_segment: two segments", 0, dsy_emit(&t, &pl, &h, &to));
+    check("push_only_with_a_hello_of_one_segment: frames", 4, got.n);
+    check_hex("push_only_with_a_hello_of_one_segment: flags", "18181010", got.v, 4);
+}
+
+static int emit_after_zeros(uint16_t end, uint8_t md5, uint32_t mss, int zeros_last) {
+    static struct dsy_plan pl;
+    static uint8_t hello[300];
+    struct dsy_tuple t = tuple();
+    struct dsy_hello h = {.b = hello, .n = 300, .end = 300};
+    struct ids got = {0};
+    struct dsy_sink to = {keep_id, no_hello, &got};
+    memset(hello, 'h', sizeof hello);
+    memset(&pl, 0, sizeof pl);
+    memset(pl.buf, 'h', 1000);
+    memset(pl.buf + 500, 0, 10);
     pl.n = 2;
-    pl.pkt[zeros_last] = (struct dsy_pkt){.off = 100, .len = 50, .ovl = 10, .rep = 1};
-    pl.pkt[!zeros_last] = (struct dsy_pkt){.len = end, .fake = fake, .rep = 1};
+    pl.pkt[zeros_last] = (struct dsy_pkt){.off = 100, .len = 50, .data = 500, .rep = 1};
+    pl.pkt[!zeros_last] = (struct dsy_pkt){.len = end, .md5 = md5, .rep = 1};
     t.snd_mss = mss;
     int rc = dsy_emit(&t, &pl, &h, &to);
     return rc && got.n ? 99 : rc;
@@ -268,17 +345,20 @@ static int emit_after_zeros(uint16_t end, uint8_t fake, uint32_t mss, int zeros_
 
 static void zeros_a_segment_ends_in_are_taken(void) {
     check("zeros_a_segment_ends_in_are_taken: ends before them", 0, emit_after_zeros(99, 0, 1000, 0));
-    check("zeros_a_segment_ends_in_are_taken: ends where they start", DSY_ENOHOST, emit_after_zeros(100, 0, 1000, 0));
-    check("zeros_a_segment_ends_in_are_taken: one short of their end", DSY_ENOHOST, emit_after_zeros(109, 0, 1000, 0));
+    check("zeros_a_segment_ends_in_are_taken: ends where they start", DSY_ESPOILED, emit_after_zeros(100, 0, 1000, 0));
+    check("zeros_a_segment_ends_in_are_taken: one short of their end", DSY_ESPOILED, emit_after_zeros(109, 0, 1000, 0));
     check("zeros_a_segment_ends_in_are_taken: covers them", 0, emit_after_zeros(110, 0, 1000, 0));
-    check("zeros_a_segment_ends_in_are_taken: its first segment ends there", DSY_ENOHOST, emit_after_zeros(200, 0, 105, 0));
+    check("zeros_a_segment_ends_in_are_taken: its first segment ends there", DSY_ESPOILED, emit_after_zeros(200, 0, 105, 0));
     check("zeros_a_segment_ends_in_are_taken: a decoy does not count", 0, emit_after_zeros(105, 1, 1000, 0));
-    check("zeros_a_segment_ends_in_are_taken: nor a piece before them", 0, emit_after_zeros(105, 0, 1000, 1));
+    check("zeros_a_segment_ends_in_are_taken: a piece before them ends inside", DSY_ESPOILED, emit_after_zeros(105, 0, 1000, 1));
+    check("zeros_a_segment_ends_in_are_taken: a piece before them covers them", 0, emit_after_zeros(110, 0, 1000, 1));
 }
 
 int main(void) {
     zeros_a_segment_ends_in_are_taken();
     ids_count_segments_past_zero();
+    ids_of_every_mode();
+    push_only_with_a_hello_of_one_segment();
     plain_frame_hex();
     ts_delta_and_seq_delta_apply();
     ts_delta_positive();
@@ -287,6 +367,7 @@ int main(void) {
     md5_option_present();
     md5_without_ts();
     no_ts_no_option();
+    ts_up_moves_the_option();
     header_fields();
     cap_too_small();
     checksum_verifies();

@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "unit.h"
+#include "dsy-stage.h"
 #include "../src/desync/dsygolden.h"
 #include "../src/desync/dsyuser.h"
 
@@ -42,7 +43,7 @@ static void profile_1(void) {
     check_str("p1 s1 blob", "", p.stage[1].blob);
     check("p1 s1 ts", 0, p.stage[1].tcp_ts);
     check("p1 s1 nodrop", 0, p.stage[1].nodrop);
-    check("p1 s1 seqovl", 0, p.stage[1].seqovl);
+    check_str("p1 s1 seqovl", "", p.stage[1].seqovl);
     check("p1 s1 repeats", 0, p.stage[1].repeats);
 }
 
@@ -121,8 +122,8 @@ static void profile_21(void) {
     check("p21 s0 kind", DSY_FAKE, p.stage[0].kind);
     check("p21 s1 kind", DSY_MULTIDISORDER, p.stage[1].kind);
     check_str("p21 s1 pos", "2,midsld", p.stage[1].pos);
-    check("p21 s1 seqovl", 1, p.stage[1].seqovl);
-    check("p21 s0 seqovl", 0, p.stage[0].seqovl);
+    check_str("p21 s1 seqovl", "1", p.stage[1].seqovl);
+    check_str("p21 s0 seqovl", "", p.stage[0].seqovl);
 }
 
 static void profile_22_to_32_hostfakesplit(void) {
@@ -225,10 +226,10 @@ static void silver_rows_are_the_chosen_numbers(void) {
         struct dsy_profile p, want;
         char a[512], b[512];
         memset(&want, 0, sizeof want);
-        if (dsy_parse_stage(silver[i].stage0, silver[i].init, &want.stage[0])) bad++;
+        if (dsy_test_stage(silver[i].stage0, silver[i].init, &want.stage[0])) bad++;
         want.nstages = 1;
         if (silver[i].stage1) {
-            if (dsy_parse_stage(silver[i].stage1, silver[i].init, &want.stage[1])) bad++;
+            if (dsy_test_stage(silver[i].stage1, silver[i].init, &want.stage[1])) bad++;
             want.nstages = 2;
         }
         if (dsy_golden(46 + i, &p) != 0 || p.number != 46 + i) {
@@ -266,14 +267,56 @@ static void silver_rows_are_sane_and_unlike_golden(void) {
     check("no two built-in rows share an ident", 0, same);
 }
 
-static void built_in_idents_stay(void) {
-    uint64_t h = 0xcbf29ce484222325ULL;
+static void on_disk_idents_of_built_ins(void) {
+    static const uint64_t want[DSY_BUILTIN_N] = {
+        0x0cf22beba9820a78ULL, 0xab99bfa38ec3672bULL, 0x2de129a3c48dacccULL, 0x7e05412ee2ea475aULL,
+        0xbf081405c059cfaeULL, 0x1bc2501195bb8105ULL, 0x66476d85b8d2275fULL, 0xabf47ac8df883767ULL,
+        0xd9e92f04063e64fcULL, 0x6d16b429575cc5c8ULL, 0x0e688ee5e22511d5ULL, 0x75dfae50864b566dULL,
+        0x67949fcb777c65fdULL, 0xd97251fc2c04a4a3ULL, 0xba00766f56800d62ULL, 0xb627b79b95eb7b63ULL,
+        0xad00eb021c4cdc31ULL, 0x41b7c9aaf345fc62ULL, 0x0a15f4d7d2524496ULL, 0x6e1e771a701d9d69ULL,
+        0xfe60f69d9f4c7702ULL, 0x538021e9a852c0e2ULL, 0x25ec25385f18343bULL, 0x5e2cf8774c99aa42ULL,
+        0xc88fac1468c05d3aULL, 0xe058079e1b7c5723ULL, 0x5eb23293ff703eadULL, 0xe36820c292e964f3ULL,
+        0x1a5c2fda968c87bcULL, 0x2dd8ea7b16e3abcdULL, 0xfc0f14b27410c61cULL, 0xe32fb59366d64cc2ULL,
+        0xff86a8a0f46f5ad4ULL, 0x8699e5bd9ee53720ULL, 0xb2a9037743e8afd6ULL, 0x8604082854896472ULL,
+        0x01b1819c47b40088ULL, 0xbd043b195fd1429cULL, 0xc90d1f86e0237f3aULL, 0xa06821766504238eULL,
+        0x36b633caa4fa2c2cULL, 0x70ba275c3023669aULL, 0x1c07bcbd0a5ac758ULL, 0xc1d627b927d4300bULL,
+        0x0873d5ad5091076eULL, 0x94149a4a2af1a74dULL, 0x7d817ba95c636e72ULL, 0x6d7e67e35d5decf9ULL,
+        0x97a6cf747398dfb1ULL, 0x98c7014aba3938aaULL, 0x9861e0ba908f46e6ULL, 0x7a0ce25d6beac955ULL,
+        0xc9fd41736c0920d9ULL, 0x338e935ce45da15dULL, 0xe096721dae75d81cULL, 0x79a306ff43a4ba86ULL,
+        0x0b2e1d574f423a7fULL, 0x78666863b35894feULL, 0xcc622cd63e6acc23ULL, 0xc45207316e7a6340ULL,
+        0x4b8be7853d8afe56ULL,
+    };
+    int bad = 0;
     for (int n = 1; n <= DSY_BUILTIN_N; n++) {
         struct dsy_profile p = get(n);
-        uint64_t id = dsy_profile_ident(&p);
-        for (int k = 0; k < 8; k++) h = (h ^ (uint8_t)(id >> (8 * k))) * 0x100000001b3ULL;
+        bad += dsy_profile_ident(&p) != want[n - 1];
     }
-    check("the 61 idents are the released ones", 1, h == 0x668055bf1c8f2144ULL);
+    check("on_disk_idents_of_built_ins", 0, bad);
+}
+
+static void repeats_reach_260(void) {
+    struct dsy_stage s;
+    check("260 repeats parse", 0, dsy_test_stage("--lua-desync=fake:blob=fake_default_tls:repeats=260", NULL, &s));
+    check("260 repeats are kept whole", 260, s.repeats);
+    check("261 repeats are refused", -1, dsy_test_stage("--lua-desync=fake:blob=fake_default_tls:repeats=261", NULL, &s));
+}
+
+static void third_stage_changes_the_ident(void) {
+    struct dsy_profile p = get(1), q;
+    char text[1200];
+    size_t n;
+    q = p;
+    q.nstages = 3;
+    dsy_test_stage("--lua-desync=multisplit:pos=7", NULL, &q.stage[2]);
+    check("third_stage_changes_the_ident", 0, dsy_profile_ident(&p) == dsy_profile_ident(&q));
+    p = q;
+    dsy_test_stage("--lua-desync=multisplit:pos=8", NULL, &q.stage[2]);
+    check("third_stage_changes_the_ident: its value too", 0, dsy_profile_ident(&p) == dsy_profile_ident(&q));
+    n = dsy_profile_canon(&q, text, sizeof text);
+    check("profile_text_shows_every_stage: length", (long)strlen(text), (long)n);
+    check("profile_text_shows_every_stage: the last one", 1,
+          strstr(text, "\nmultisplit:blob=:sni=:pos=8:host=:tcp_seq=0:tcp_ts=0:tcp_md5=0:nodrop=0:seqovl=0:repeats=1") != NULL);
+    check("profile_text_shows_every_stage: the length without a buffer", (long)n, (long)dsy_profile_canon(&q, NULL, 0));
 }
 
 static void a_number_over_the_range_is_refused(void) {
@@ -282,9 +325,9 @@ static void a_number_over_the_range_is_refused(void) {
     char arg[80];
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
         snprintf(arg, sizeof arg, "--lua-desync=fake:blob=fake_default_tls:tcp_seq=%s", v[i]);
-        check(arg, -1, dsy_parse_stage(arg, NULL, &s));
+        check(arg, -1, dsy_test_stage(arg, NULL, &s));
     }
-    check("the last one in range", 0, dsy_parse_stage("--lua-desync=fake:blob=fake_default_tls:tcp_seq=2147483647", NULL, &s));
+    check("the last one in range", 0, dsy_test_stage("--lua-desync=fake:blob=fake_default_tls:tcp_seq=2147483647", NULL, &s));
     check("its value", 2147483647, s.tcp_seq);
 }
 
@@ -304,7 +347,9 @@ int main(void) {
     stage_counts_follow_families();
     silver_rows_are_the_chosen_numbers();
     silver_rows_are_sane_and_unlike_golden();
-    built_in_idents_stay();
+    on_disk_idents_of_built_ins();
+    repeats_reach_260();
+    third_stage_changes_the_ident();
     a_number_over_the_range_is_refused();
     return unit_done("dsygoldenmatch");
 }

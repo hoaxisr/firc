@@ -21,6 +21,10 @@
 #define TCP_REPAIR_WINDOW 29
 #endif
 
+#ifndef TCP_TIMESTAMP
+#define TCP_TIMESTAMP 24
+#endif
+
 #define FD 5
 #define RAW 77
 #define FRAMES 64
@@ -29,7 +33,7 @@ static struct {
     int calls, fail_at, fail_errno, fail_frame, frame_errno, half;
     int repair, raw_open, frames, queued, plain;
     int ts, wscale, no_window, rand_byte;
-    uint32_t mss, rcv_wnd, rcv_wup, rcv_nxt;
+    uint32_t mss, cwnd, now, connected, rcv_wnd, rcv_wup, rcv_nxt;
     uint16_t window[FRAMES], id[FRAMES];
 } k;
 
@@ -64,6 +68,7 @@ int __wrap_getsockopt(int fd, int level, int opt, void *v, socklen_t *n) {
         struct tcp_info *t = v;
         t->tcpi_options = (uint8_t)k.ts;
         t->tcpi_snd_mss = k.mss;
+        t->tcpi_snd_cwnd = k.cwnd;
         t->tcpi_rcv_wscale = (uint8_t)(k.wscale & 15);
     } else if (level == IPPROTO_TCP && opt == TCP_REPAIR_WINDOW) {
         struct tcp_repair_window w = {.rcv_wnd = k.rcv_wnd, .rcv_wup = k.rcv_wup};
@@ -72,6 +77,8 @@ int __wrap_getsockopt(int fd, int level, int opt, void *v, socklen_t *n) {
             return -1;
         }
         memcpy(v, &w, sizeof w);
+    } else if (level == IPPROTO_TCP && opt == TCP_TIMESTAMP) {
+        *(uint32_t *)v = k.repair ? 0 : k.now;
     } else {
         *(uint32_t *)v = level == IPPROTO_IP ? 64 : k.rcv_nxt;
     }
@@ -145,6 +152,8 @@ static void reset(void) {
     memset(&k, 0, sizeof k);
     k.ts = 1;
     k.mss = 1448;
+    k.cwnd = 10;
+    k.now = k.connected = 70000;
     k.rand_byte = 0x41;
     k.wscale = 7;
     k.rcv_wnd = 64256;
@@ -161,7 +170,7 @@ static struct dsy_profile parsed(const char *text) {
 static int play(const char *text) {
     struct dsy_profile p = parsed(text);
     errno = 0;
-    return dsy_play(FD, 7, flight, flight_n, &p);
+    return dsy_play(FD, 7, k.connected, flight, flight_n, &p);
 }
 
 static void grow_hello(size_t pad, int name_last) {
@@ -201,6 +210,9 @@ static void two_records(size_t at) {
 static const char split1[] = "--lua-desync=multisplit:pos=1";
 static const char hostfake[] = "--lua-desync=hostfakesplit:tcp_md5";
 static const char own_name[] = "--lua-desync=fake:blob=reasm_data:tls_mod=sni=a.io:tcp_md5 --lua-desync=multisplit:pos=1";
+#define COPY "--lua-desync=fake:blob=reasm_data:tcp_md5 "
+static const char five_copies[] = COPY COPY COPY COPY COPY "--lua-desync=multisplit:pos=1";
+#undef COPY
 static const char overlap[] = "--lua-desync=multidisorder:pos=midsld:seqovl=255";
 
 static void nothing_left(const char *w) {
@@ -211,25 +223,21 @@ static void an_impossible_plan_is_a_skip(void) {
     const char *w = "an_impossible_plan_is_a_skip";
     reset();
     two_records(60);
-    check("an_impossible_plan_is_a_skip: a new name in two records", DSY_ESKIP, play(own_name));
-    nothing_left(w);
-    reset();
-    two_records(60);
-    check("an_impossible_plan_is_a_skip: two records alone play", 0, play(split1));
+    check("an_impossible_plan_is_a_skip: two records play", 0, play(own_name));
     reset();
     grow_hello(8192, 0);
     check("an_impossible_plan_is_a_skip: over 8192 bytes", DSY_ESKIP, play(split1));
     nothing_left(w);
     reset();
     grow_hello(7000, 0);
-    check("an_impossible_plan_is_a_skip: over the buffer", DSY_ESKIP, play(own_name));
+    check("an_impossible_plan_is_a_skip: over the buffer", DSY_ESKIP, play(five_copies));
     nothing_left(w);
     reset();
     k.mss = 20;
     check("an_impossible_plan_is_a_skip: no room for the option", DSY_ESKIP, play(hostfake));
     nothing_left(w);
     check("skips are told from failures", 1,
-          dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS));
+          dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ESPOILED) && dsy_play_skipped(DSY_ELATE) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS));
     check("a failure and a play are no skips", 0, dsy_play_skipped(-1) || dsy_play_skipped(0));
 }
 
@@ -238,8 +246,11 @@ static void taken_zeros_skip_the_flow(void) {
     reset();
     grow_hello(1451, 1);
     check("taken_zeros_skip_the_flow: the hello", 1710, (long)flight_n);
-    check(w, DSY_ENOHOST, play(overlap));
+    check(w, DSY_ESPOILED, play(overlap));
     nothing_left(w);
+    k.connected = 5000;
+    k.now = 90000;
+    check("taken_zeros_skip_the_flow: a fresh connection is no better", DSY_ESPOILED, play(overlap));
     reset();
     check("taken_zeros_skip_the_flow: a short hello plays", 0, play(overlap));
 }
@@ -285,6 +296,55 @@ static void a_loss_is_never_a_skip(void) {
     check("a_loss_is_never_a_skip: half, errno", ETIMEDOUT, errno);
 }
 
+static int play_later(const char *text, uint32_t connected, uint32_t now) {
+    reset();
+    k.connected = connected;
+    k.now = now;
+    int rc = play(text);
+    if (rc) nothing_left(text);
+    return rc;
+}
+
+static void a_decoy_newer_than_the_connect_is_skipped(void) {
+#define OLD "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000"
+#define CUT " --lua-desync=multisplit:pos=1"
+    check("a_decoy_newer_than_the_connect_is_skipped: older than it", 0, play_later(OLD CUT, 5000, 5998));
+    check("a_decoy_newer_than_the_connect_is_skipped", DSY_ELATE, play_later(OLD CUT, 5000, 5999));
+    check("a_decoy_newer_than_the_connect_is_skipped: a clock past zero", 0, play_later(OLD CUT, 0xfffffff0u, 0x10));
+    check("a_decoy_newer_than_the_connect_is_skipped: a digest as well", 0, play_later(OLD ":tcp_md5" CUT, 5000, 90000));
+    check("a_decoy_newer_than_the_connect_is_skipped: the hello has started", 0, play_later("--lua-desync=tcpseg:pos=0,0 " OLD CUT, 5000, 90000));
+    check("a_decoy_newer_than_the_connect_is_skipped: no decoy", 0, play_later(split1, 5000, 90000));
+#undef OLD
+#undef CUT
+    reset();
+    check("dsy_clock", 70000, dsy_clock(FD));
+    k.fail_at = k.calls + 1;
+    check("dsy_clock: no answer", 0, dsy_clock(FD));
+}
+
+static int play_in_window(const char *text, uint32_t cwnd) {
+    reset();
+    grow_hello(7741, 0);
+    k.mss = 536;
+    k.cwnd = cwnd;
+    int rc = play(text);
+    if (rc) nothing_left(text);
+    return rc;
+}
+
+static void a_hello_the_kernel_cannot_send_yet_is_not_sent_ahead(void) {
+    reset();
+    grow_hello(7741, 0);
+    check("a_hello_the_kernel_cannot_send_yet: its size", 8000, (long)flight_n);
+    check("a_hello_the_kernel_cannot_send_yet_is_not_sent_ahead", DSY_ESKIP, play_in_window("--lua-desync=multisplit:pos=1:nodrop", 14));
+    check("a_hello_the_kernel_cannot_send_yet: 15 segments hold it", 0, play_in_window("--lua-desync=multisplit:pos=1:nodrop", 15));
+    check("a_hello_the_kernel_cannot_send_yet: out of order", DSY_ESKIP, play_in_window("--lua-desync=multidisorder:pos=1:nodrop", 14));
+    check("a_hello_the_kernel_cannot_send_yet: a part within it", 0, play_in_window("--lua-desync=tcpseg:pos=0,7503", 14));
+    check("a_hello_the_kernel_cannot_send_yet: a part past it", DSY_ESKIP, play_in_window("--lua-desync=tcpseg:pos=0,7504", 14));
+    check("a_hello_the_kernel_cannot_send_yet: the kernel counts it as sent", 0, play_in_window(split1, 1));
+    check("a_hello_the_kernel_cannot_send_yet: decoys alone", 0, play_in_window("--lua-desync=fake:blob=reasm_data:tcp_md5", 1));
+}
+
 static long window_with(uint32_t wnd, uint32_t wup, uint32_t nxt, int wscale) {
     reset();
     k.rcv_wnd = wnd;
@@ -321,6 +381,8 @@ static void ids_start_random_and_never_zero(void) {
 }
 
 int main(void) {
+    a_decoy_newer_than_the_connect_is_skipped();
+    a_hello_the_kernel_cannot_send_yet_is_not_sent_ahead();
     an_impossible_plan_is_a_skip();
     taken_zeros_skip_the_flow();
     a_loss_is_never_a_skip();

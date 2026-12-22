@@ -14,31 +14,73 @@
 #include "dsyhello.h"
 #include "dsyplan.h"
 
-static const char lua_desync[] = "--lua-desync=";
+#define REFERENCE_MSS 1448
+#define REFERENCE_MIN 250
+#define REFERENCE_MAX 1800
 
 struct section {
-    int udp, tcp, tcphit, l7, l7tls;
-    int seen, nst;
+    int seen, tcp, tcphit, udp, other, ipv4, ipv6, l7, l7tls, idle;
+    const char *import;
     char own[96];
-    char *st[2];
-    char sn[320];
-    size_t sn_len;
+};
+
+struct name {
+    const char *s;
+    size_t n;
+    char takes;
+};
+
+struct item {
+    const char *text;
+    int at;
+};
+
+struct items {
+    struct item *v;
+    size_t n;
+};
+
+struct range {
+    char from, to;
+    unsigned long first, last;
+    int below;
 };
 
 struct ctx {
+    char *words;
+    const char *want;
+    int rest;
     int number;
-    int plskip, plempty;
-    char pl[49];
+    const char *payload, *range;
+    int plskip, plempty, rgskip, rgearly;
     struct section cur;
-    int taken, taken_n, any_stage;
-    char *st[2];
-    char *init;
-    size_t init_len;
-    char *note;
-    size_t note_cap;
-    char *why;
-    size_t why_cap;
+    size_t said, unsaid, taken_n;
+    int taken, any_stage;
+    struct items stages, inits;
+    struct dsy_defs defs;
+    struct dsy_notes notes;
+    struct dsy_say say;
 };
+
+static const char known[] =
+    "debug?dry-run!intercept?interpreter!fuzz=version!comment?qnum=bind-fix4!bind-fix6!daemon!chdir?pidfile=user=uid="
+    "ctrack-timeouts=ctrack-disable?payload-disable?server?ipcache-lifetime=ipcache-hostname?fastpath-workaround=reasm-disable?"
+    "fwmark=writable?blob=lua-init=lua-gc=hostlist=hostlist-domains=hostlist-exclude=hostlist-exclude-domains=hostlist-auto="
+    "hostlist-auto-fail-threshold=hostlist-auto-fail-time=hostlist-auto-retrans-threshold=hostlist-auto-retrans-maxseq="
+    "hostlist-auto-retrans-reset?hostlist-auto-incoming-maxseq=hostlist-auto-udp-in=hostlist-auto-udp-out=hostlist-auto-debug="
+    "new?skip!name=template?import=cookie=filter-l3=filter-tcp=filter-udp=filter-icmp=filter-ipp=filter-l7=filter-ssid="
+    "filter-ssid-neg?filter-applist=filter-applist-neg?filter-app-status=filter-mark=ipset=ipset-ip=ipset-exclude="
+    "ipset-exclude-ip=payload=in-range=out-range=lua-desync=";
+static const char elsewhere[] =
+    "port=sockarg=wf-iface=wf-l3=wf-tcp-in=wf-tcp-out=wf-udp-in=wf-udp-out=wf-tcp-empty?wf-icmp-in=wf-icmp-out=wf-ipp-in="
+    "wf-ipp-out=wf-raw=wf-raw-part=wf-raw-filter=wf-filter-lan=wf-filter-loopback=wf-priority=wf-save=wf-dup-check?"
+    "ssid-filter=ssid-filter-neg?nlm-filter=nlm-filter-neg?nlm-list?applist=";
+static const char protocols[] = "all,unknown,known,http,tls,dtls,quic,wireguard,dht,discord,stun,xmpp,dns,mtproto,bt,utp_bt";
+static const char payloads[] =
+    "all,unknown,empty,known,ipv4,ipv6,icmp,http_req,http_reply,tls_client_hello,tls_server_hello,dtls_client_hello,"
+    "dtls_server_hello,quic_initial,wireguard_initiation,wireguard_response,wireguard_cookie,wireguard_keepalive,wireguard_data,"
+    "dht,discord_ip_discovery,stun,xmpp_stream,xmpp_starttls,xmpp_proceed,xmpp_features,dns_query,dns_response,"
+    "mtproto_initial,bt_handshake,utp_bt_handshake";
 
 static void say(char *buf, size_t cap, const char *fmt, ...) {
     va_list ap;
@@ -48,94 +90,37 @@ static void say(char *buf, size_t cap, const char *fmt, ...) {
     va_end(ap);
 }
 
-static void note_add(struct ctx *c, const char *fmt, ...) {
-    char line[96];
-    size_t have = strlen(c->note), sep = have ? 2 : 0, n;
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
-    n = strlen(line);
-    if (have + sep + n >= c->note_cap) return;
-    if (sep) memcpy(c->note + have, "; ", 2);
-    memcpy(c->note + have + sep, line, n + 1);
-}
-
-static int starts(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
-
-static int list_has(const char *list, const char *name) {
-    size_t n = strlen(name);
-    while (*list) {
-        const char *end = strchr(list, ',');
-        size_t len = end ? (size_t)(end - list) : strlen(list);
-        if (len == n && !memcmp(list, name, n)) return 1;
-        if (!end) break;
-        list = end + 1;
-    }
-    return 0;
-}
-
-static void stage_note_save(struct ctx *c) {
-    struct section *s = &c->cur;
-    char line[96];
-    int n = snprintf(line, sizeof line, "stage %d skipped: payload %s", s->seen, c->pl);
-    if (n < 0 || (size_t)n >= sizeof line || s->sn_len + (size_t)n + 1 > sizeof s->sn) return;
-    memcpy(s->sn + s->sn_len, line, (size_t)n + 1);
-    s->sn_len += (size_t)n + 1;
-}
-
-static void section_free(struct section *s) {
-    free(s->st[0]);
-    free(s->st[1]);
-    memset(s, 0, sizeof *s);
-}
-
-static void stage_notes_flush(struct ctx *c) {
-    struct section *s = &c->cur;
-    char *line = s->sn;
-    while (line < s->sn + s->sn_len) {
-        note_add(c, "%s", line);
-        line += strlen(line) + 1;
-    }
-}
-
-static int section_end(struct ctx *c) {
-    struct section *s = &c->cur;
-    int other = c->taken || (s->tcp && !s->tcphit) || (s->l7 && !s->l7tls);
-    if (!s->seen) {
-        section_free(s);
-        return 0;
-    }
-    if (s->own[0] && !other && (s->tcp || !s->udp)) {
-        say(c->why, c->why_cap, "%s", s->own);
-        section_free(s);
-        return -1;
-    }
-    if (s->udp && !s->tcp) {
-        note_add(c, "udp section skipped");
-    } else if (!s->nst || other) {
-        if (!other) stage_notes_flush(c);
-        note_add(c, "section %d skipped", c->number);
-    } else {
-        stage_notes_flush(c);
-        c->taken = 1;
-        c->taken_n = s->nst;
-        c->st[0] = s->st[0];
-        c->st[1] = s->st[1];
-        s->st[0] = s->st[1] = NULL;
-    }
-    section_free(s);
-    return 0;
-}
-
-static int init_add(struct ctx *c, const char *v) {
-    size_t n = strlen(v);
-    char *grown = realloc(c->init, c->init_len + n + 2);
+static int push(struct items *l, const char *text, int at) {
+    struct item *grown = realloc(l->v, (l->n + 1) * sizeof *grown);
     if (!grown) return -2;
-    c->init = grown;
-    if (c->init_len) c->init[c->init_len++] = '\n';
-    memcpy(c->init + c->init_len, v, n + 1);
-    c->init_len += n;
+    l->v = grown;
+    l->v[l->n++] = (struct item){text, at};
+    return 0;
+}
+
+static int section_end(struct ctx *c, int last) {
+    struct section *s = &c->cur;
+    int other = c->taken || s->idle || (s->ipv6 && !s->ipv4) || (s->l7 && !s->l7tls) || (s->tcp ? !s->tcphit : s->udp || s->other);
+    if (!other && s->import) return dsy_refuse(&c->say, "--import=%.60s is not supported", s->import);
+    if (!other && s->own[0]) return dsy_refuse(&c->say, "%s", s->own);
+    if (other) {
+        c->notes.len[0] = c->said;
+        c->notes.lost[0] = c->unsaid;
+    }
+    if (s->seen && s->udp && !s->tcp) {
+        dsy_note(&c->say, 1, "udp section skipped");
+    } else if (s->seen && other) {
+        dsy_note(&c->say, 1, "section %d skipped", c->number);
+    } else if (!other && !c->stages.n && !(last && !c->any_stage)) {
+        return dsy_refuse(&c->say, "section %d takes the tls traffic and changes nothing in the hello", c->number);
+    } else if (s->seen) {
+        c->taken = 1;
+        c->taken_n = c->stages.n;
+    }
+    c->stages.n = c->taken_n;
+    c->said = c->notes.len[0];
+    c->unsaid = c->notes.lost[0];
+    memset(s, 0, sizeof *s);
     return 0;
 }
 
@@ -177,70 +162,201 @@ static int tcp_holds_443(const char *v) {
     return hit;
 }
 
-static int token(struct ctx *c, const char *t) {
-    const char *eq = strchr(t, '=');
-    const char *v = eq ? eq + 1 : "";
-    int klen = eq ? (int)(eq - t) : (int)strlen(t);
-    if (!strcmp(t, "--new")) {
-        if (section_end(c)) return -1;
-        c->number++;
-        c->plskip = 0;
-        return 0;
+static int names(struct ctx *c, const char *option, const char *list, const char *known) {
+    for (;;) {
+        size_t n = strcspn(list, ",");
+        if (!n) return dsy_refuse(&c->say, "--%s: an empty name", option);
+        if (!dsy_list_has(known, list, n)) return dsy_refuse(&c->say, "--%s: unknown name %.*s", option, n > 60 ? 60 : (int)n, list);
+        if (!list[n] || (n == 3 && !memcmp(list, "all", 3))) return 0;
+        list += n + 1;
     }
-    if (starts(t, lua_desync)) {
-        c->any_stage = 1;
-        c->cur.seen++;
-        if (c->plskip) {
-            stage_note_save(c);
-            if (c->plempty && !c->cur.own[0])
-                say(c->cur.own, sizeof c->cur.own, "stage %d: --payload=%s is not supported", c->cur.seen, c->pl);
-            return 0;
-        }
-        if (c->cur.nst < 2) {
-            size_t n = strlen(t) + 1;
-            c->cur.st[c->cur.nst] = malloc(n);
-            if (!c->cur.st[c->cur.nst]) return -2;
-            memcpy(c->cur.st[c->cur.nst], t, n);
-        }
-        c->cur.nst++;
-        return 0;
-    }
-    if (starts(t, "--lua-init=")) return init_add(c, v);
-    if (starts(t, "--filter-tcp=")) {
-        int holds = tcp_holds_443(v);
-        if (holds < 0) {
-            say(c->why, c->why_cap, "%.64s: not a port list", t);
-            return -1;
-        }
-        c->cur.tcp = 1;
-        if (holds) c->cur.tcphit = 1;
-    } else if (starts(t, "--filter-udp=")) c->cur.udp = 1;
-    else if (starts(t, "--filter-l7=")) {
-        c->cur.l7 = 1;
-        if (list_has(v, "tls")) c->cur.l7tls = 1;
-    } else if (starts(t, "--payload=")) {
-        c->plempty = list_has(v, "empty");
-        c->plskip = !list_has(v, "tls_client_hello") && !list_has(v, "all") && !list_has(v, "known");
-        snprintf(c->pl, sizeof c->pl, "%s", v);
-    } else if (starts(t, "--out-range=")) {
-        return 0;
-    } else if (starts(t, "--hostlist") || starts(t, "--ipset")) {
-        note_add(c, "%.*s: applies to every name", klen > 48 ? 48 : klen, t);
-    } else if (starts(t, "--")) {
-        note_add(c, "%.*s ignored", klen > 48 ? 48 : klen, t);
-    } else {
-        note_add(c, "%.48s ignored", t);
-    }
+}
+
+static int bound(const char *p, char *mode, unsigned long *v) {
+    *mode = *p;
+    *v = 0;
+    if (*p == 'a' || *p == 'x') return 0;
+    if (!*p || !strchr("ndspb", *p) || p[1] < '0' || p[1] > '9') return -1;
+    *v = strtoul(p + 1, NULL, 10);
     return 0;
+}
+
+static int range_read(const char *p, struct range *r) {
+    *r = (struct range){.from = 'a', .to = 'a'};
+    if (*p != '-' && *p != '<') {
+        const char *sign = strchr(p, '-');
+        if (bound(p, &r->from, &r->first)) return -1;
+        if (r->from == 'x') return 0;
+        if (!sign) sign = strchr(p, '<');
+        if (!sign) return r->from == 'a' ? 0 : -1;
+        p = sign;
+    }
+    r->below = *p == '<';
+    return p[1] ? bound(p + 1, &r->to, &r->last) : 0;
+}
+
+static int range_holds(const struct range *r, const char *packet) {
+    static const char modes[] = "ndspb";
+    static const struct {
+        const char *packet;
+        unsigned long low[5], high[5];
+    } first[] = {{"syn", {1, 0, 0, 0, 0}, {1, 0, 0, 0, 0}},
+                 {"ack", {2, 0, 1, 1, 0}, {2, 0, 1, 1, 0}},
+                 {"hello", {3, 1, 1, REFERENCE_MIN + 1, REFERENCE_MIN}, {3, 1, 1, REFERENCE_MSS + 1, REFERENCE_MSS}}};
+    int i = 0;
+    while (strcmp(first[i].packet, packet)) i++;
+    if (r->from == 'x' || r->to == 'x') return 0;
+    if (r->from != 'a' && first[i].high[strchr(modes, r->from) - modes] < r->first) return 0;
+    return r->to == 'a' || first[i].low[strchr(modes, r->to) - modes] + (unsigned long)r->below <= r->last;
+}
+
+static int out_range(struct ctx *c, const char *v) {
+    struct range r;
+    if (range_read(v, &r)) return dsy_refuse(&c->say, "--out-range=%.60s: not a packet range", v);
+    c->range = v;
+    c->rgskip = !range_holds(&r, "hello");
+    c->rgearly = range_holds(&r, "syn") || range_holds(&r, "ack");
+    if (!c->rgskip && strcmp(v, "a")) dsy_note(&c->say, 0, "--out-range=%.40s: only the hello is changed", v);
+    return 0;
+}
+
+static void section_start(struct ctx *c) {
+    c->number++;
+    c->plskip = c->rgskip = 0;
+    c->plempty = 1;
+}
+
+static int stage(struct ctx *c, const char *call) {
+    struct section *s = &c->cur;
+    const char *option = c->plskip ? "payload" : "out-range", *v = c->plskip ? c->payload : c->range;
+    c->any_stage = 1;
+    s->seen++;
+    if (!c->plskip && !c->rgskip) return push(&c->stages, call, s->seen);
+    if (c->plempty && (c->rgskip ? c->rgearly : c->plskip) && !s->own[0])
+        say(s->own, sizeof s->own, "stage %d: --%s=%.60s is not supported", s->seen, option, v);
+    dsy_note(&c->say, 0, c->plskip ? "stage %d skipped: payload %.48s" : "stage %d skipped: --out-range=%.40s", s->seen, v);
+    return 0;
+}
+
+static int find(const char *list, const char *typed, size_t n, struct name *out) {
+    int found = 0;
+    for (const char *p = list; *p;) {
+        size_t len = strcspn(p, "=?!");
+        if (len >= n && !memcmp(p, typed, n)) {
+            *out = (struct name){p, len, p[len]};
+            if (len == n) return 1;
+            found++;
+        }
+        p += len + 1;
+    }
+    return found;
+}
+
+static int option_name(const char *typed, struct name *out) {
+    const char *name = typed + 1 + (typed[1] == '-');
+    size_t n = strcspn(name, "= \t\n\v\f");
+    int found = find(known, name, n, out);
+    if (found) return found;
+    return find(elsewhere, name, n, out) && out->n == n;
+}
+
+static int option(struct ctx *c, const char *typed, const struct name *o, const char *v) {
+    struct section *s = &c->cur;
+    int shown = (int)strcspn(typed, "=");
+    if (shown > 48) shown = 48;
+#define IS(word) (o->n == sizeof word - 1 && !memcmp(o->s, word, o->n))
+    if (IS("new")) {
+        int r = section_end(c, 0);
+        section_start(c);
+        return r;
+    }
+    if (IS("skip") || IS("template")) s->idle = 1;
+    else if (IS("import")) s->import = v;
+    else if (IS("lua-desync")) return stage(c, v);
+    else if (IS("lua-init")) return push(&c->inits, v, 0);
+    else if (IS("blob")) return dsy_define_blob(&c->defs, v, &c->say);
+    else if (IS("out-range")) return out_range(c, v);
+    else if (IS("filter-tcp")) {
+        int holds = tcp_holds_443(v);
+        if (holds < 0) return dsy_refuse(&c->say, "--filter-tcp=%.51s: not a port list", v);
+        s->tcp = 1;
+        s->tcphit |= holds;
+    } else if (IS("filter-udp")) s->udp = 1;
+    else if (IS("filter-icmp") || IS("filter-ipp")) s->other = 1;
+    else if (IS("filter-l3")) {
+        s->ipv4 |= dsy_list_has(v, "ipv4", 4);
+        s->ipv6 = 1;
+        return names(c, "filter-l3", v, "ipv4,ipv6");
+    } else if (IS("filter-l7")) {
+        s->l7 = 1;
+        s->l7tls = dsy_list_has(v, "all", 3) || dsy_list_has(v, "known", 5) || dsy_list_has(v, "tls", 3);
+        return names(c, "filter-l7", v, protocols);
+    } else if (IS("payload")) {
+        if (*v == '~') return dsy_refuse(&c->say, "--payload=%.50s: nfqws2 takes ~ only in a stage's own payload=", v);
+        c->payload = v;
+        c->plskip = !dsy_payload_is_hello(v, &c->plempty);
+        return names(c, "payload", v, payloads);
+    } else if (!strncmp(o->s, "hostlist", 8) || !strncmp(o->s, "ipset", 5)) {
+        dsy_note(&c->say, 0, "%.*s: applies to every name", shown, typed);
+    } else {
+        dsy_note(&c->say, 1, "%.*s ignored", shown, typed);
+    }
+#undef IS
+    return 0;
+}
+
+static int token(struct ctx *c, const char *t) {
+    const char *typed = c->want ? c->want : t, *v = c->want ? t : strchr(t, '=');
+    struct name o;
+    int found;
+    if (c->rest) return 0;
+    if (c->want) {
+        c->want = NULL;
+        option_name(typed, &o);
+        return option(c, typed, &o, v);
+    }
+    if (*t != '-' || !t[1]) {
+        dsy_note(&c->say, 1, "%.48s ignored", t);
+        return 0;
+    }
+    if (!strcmp(t, "--")) {
+        c->rest = 1;
+        dsy_note(&c->say, 1, "everything after -- ignored");
+        return 0;
+    }
+    found = option_name(t, &o);
+    if (found != 1) return dsy_refuse(&c->say, "%.48s: %s", t, found ? "the start of several options" : "not an option of nfqws2");
+    if (v && o.takes == '!') return dsy_refuse(&c->say, "%.60s takes no value", t);
+    if (!v && o.takes == '=') {
+        c->want = t;
+        return 0;
+    }
+    return option(c, t, &o, v ? v + 1 : NULL);
 }
 
 static int is_space(char ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f'; }
 
+static int option_starts(const char *s, int lua) {
+    struct name o;
+    return s[0] == '-' && ((s[1] == '-' && !lua) || option_name(s, &o) == 1);
+}
+
 static int split(struct ctx *c, char *s) {
-    char *save = NULL;
-    for (char *t = strtok_r(s, " \t\n\v\f", &save); t; t = strtok_r(NULL, " \t\n\v\f", &save)) {
-        int r = token(c, t);
+    while (*s) {
+        const char *typed = c->want ? c->want : s;
+        char *end = s, *next;
+        struct name o;
+        int r, whole, lua = *typed == '-' && option_name(typed, &o) == 1 && o.n == 8 && !memcmp(o.s, "lua-init", 8);
+        do {
+            while (*end && !is_space(*end)) end++;
+            whole = memchr(s, '=', (size_t)(end - s)) != NULL;
+            next = end;
+            while (is_space(*next)) next++;
+        } while (whole && *next && !option_starts(next, lua) && (end = next));
+        *end = 0;
+        r = *s ? token(c, s) : 0;
         if (r) return r;
+        s = next;
     }
     return 0;
 }
@@ -250,6 +366,7 @@ static int tokenize(struct ctx *c, const char *in, size_t n) {
     size_t i = 0;
     int r = 0;
     if (!tok) return -2;
+    c->words = tok;
     while (i < n && !r) {
         size_t k = 0, closed = 0;
         char q = 0, first;
@@ -268,7 +385,8 @@ static int tokenize(struct ctx *c, const char *in, size_t n) {
                     }
                     continue;
                 }
-                if (is_space(ch)) spaced = 1;
+                if (is_space(ch) && in[i] == '-') spaced = 1;
+                if (q == '"' && ch == '\\' && in[i] && strchr("\"\\$`", in[i])) ch = in[i++];
                 tok[k++] = ch;
             } else if (ch == '"' || ch == '\'') {
                 q = ch;
@@ -277,16 +395,16 @@ static int tokenize(struct ctx *c, const char *in, size_t n) {
             }
         }
         if (q) {
-            say(c->why, c->why_cap, "unclosed %s quote", q == '"' ? "double" : "single");
-            r = -1;
+            r = dsy_refuse(&c->say, "unclosed %s quote", q == '"' ? "double" : "single");
             break;
         }
         tok[k] = 0;
         if (!k) continue;
-        if (spaced && (first == '"' || first == '\'') && closed == i) r = split(c, tok);
+        if (spaced && !c->want && (first == '"' || first == '\'') && closed == i) r = split(c, tok);
         else r = token(c, tok);
+        tok += k + 1;
     }
-    free(tok);
+    if (!r && c->want) r = dsy_refuse(&c->say, "%.60s needs a value", c->want);
     return r;
 }
 
@@ -310,156 +428,6 @@ static char *clean(const char *text) {
     return out;
 }
 
-static void param_reason(const char *arg, size_t n, const char *init, int number, char *why, size_t cap) {
-    char sni[sizeof ((struct dsy_stage *)0)->sni];
-    if (n == 23 && !memcmp(arg, "blob=public_tls_pattern", 23)) {
-        int r = dsy_init_sni(init, sni, sizeof sni);
-        const char *what = r == DSY_INIT_LONG   ? "the sni of --lua-init is over 63 characters"
-                           : r == DSY_INIT_FORM ? "this --lua-init form of public_tls_pattern is not supported"
-                                                : "blob=public_tls_pattern without a --lua-init that sets it";
-        say(why, cap, "stage %d: %s", number, what);
-    } else if (n > 75 && !memcmp(arg, "tls_mod=sni=", 12)) {
-        say(why, cap, "stage %d: the sni of tls_mod= is over 63 characters", number);
-    } else if (n > 36 && !memcmp(arg, "host=", 5)) {
-        say(why, cap, "stage %d: host= is over 31 characters", number);
-    } else {
-        say(why, cap, "stage %d: %.*s is not supported", number, n > 60 ? 60 : (int)n, arg);
-    }
-}
-
-static int culprit(const char *st, const char *init, int number, char *why, size_t cap) {
-    const char *body = st + sizeof lua_desync - 1;
-    const char *colon = strchr(body, ':');
-    size_t klen = colon ? (size_t)(colon - body) : strlen(body);
-    char *probe = malloc(strlen(st) + 1);
-    struct dsy_stage s;
-    if (!probe) {
-        say(why, cap, "out of memory");
-        return -2;
-    }
-    memcpy(probe, st, sizeof lua_desync - 1 + klen);
-    probe[sizeof lua_desync - 1 + klen] = 0;
-    if (dsy_parse_stage(probe, init, &s)) {
-        say(why, cap, "stage %d: %.*s is not supported", number, klen > 60 ? 60 : (int)klen, body);
-        free(probe);
-        return -1;
-    }
-    for (const char *p = colon; p; p = strchr(p + 1, ':')) {
-        const char *end = strchr(p + 1, ':');
-        size_t plen = end ? (size_t)(end - p - 1) : strlen(p + 1);
-        size_t at = sizeof lua_desync - 1 + klen;
-        if (!plen) {
-            say(why, cap, "stage %d: empty parameter", number);
-            free(probe);
-            return -1;
-        }
-        memcpy(probe + at, p, plen + 1);
-        probe[at + plen + 1] = 0;
-        if (dsy_parse_stage(probe, init, &s)) {
-            param_reason(p + 1, plen, init, number, why, cap);
-            free(probe);
-            return -1;
-        }
-    }
-    say(why, cap, "stage %d refused", number);
-    free(probe);
-    return -1;
-}
-
-static const char *twice(const char *st, size_t *klen) {
-    const char *body = st + sizeof lua_desync - 1;
-    for (const char *p = strchr(body, ':'); p; p = strchr(p + 1, ':')) {
-        size_t n = strcspn(p + 1, "=:");
-        if (!n) continue;
-        for (const char *q = strchr(body, ':'); q != p; q = strchr(q + 1, ':'))
-            if (strcspn(q + 1, "=:") == n && !memcmp(q + 1, p + 1, n)) {
-                *klen = n;
-                return p + 1;
-            }
-    }
-    return NULL;
-}
-
-static const char *param(const char *st, const char *key) {
-    size_t n = strlen(key);
-    for (const char *p = strchr(st, ':'); p; p = strchr(p + 1, ':'))
-        if (!strncmp(p + 1, key, n)) return p + 1;
-    return NULL;
-}
-
-static int stages(struct ctx *c, struct dsy_profile *p) {
-    memset(p, 0, sizeof *p);
-    if (c->taken_n > 2) {
-        say(c->why, c->why_cap, "%d stages, at most 2", c->taken_n);
-        return -1;
-    }
-    for (int i = 0; i < c->taken_n; i++) {
-        const char *rep;
-        size_t klen;
-        if ((rep = twice(c->st[i], &klen))) {
-            say(c->why, c->why_cap, "stage %d: %.*s given twice", i + 1, klen > 40 ? 40 : (int)klen, rep);
-            return -1;
-        }
-        if (dsy_parse_stage(c->st[i], c->init, &p->stage[i])) return culprit(c->st[i], c->init, i + 1, c->why, c->why_cap);
-        rep = param(c->st[i], "repeats=");
-        if (rep && !p->stage[i].repeats) {
-            const char *end = strchr(rep, ':');
-            int len = end ? (int)(end - rep) : (int)strlen(rep);
-            say(c->why, c->why_cap, "stage %d: %.*s out of 1..16", i + 1, len > 40 ? 40 : len, rep);
-            return -1;
-        }
-    }
-    p->nstages = (uint8_t)c->taken_n;
-    return dsy_profile_sane(p, c->why, c->why_cap);
-}
-
-int dsy_user_parse(const char *text, struct dsy_user *out) {
-    struct ctx c;
-    struct dsy_profile p;
-    char *txt;
-    int r;
-    if (!out) return -1;
-    memset(out, 0, sizeof *out);
-    if (!text) {
-        say(out->why, sizeof out->why, "no %s", lua_desync);
-        return -1;
-    }
-    txt = clean(text);
-    if (!txt) {
-        say(out->why, sizeof out->why, "out of memory");
-        return -2;
-    }
-    memset(&c, 0, sizeof c);
-    c.number = 1;
-    c.note = out->note;
-    c.note_cap = sizeof out->note;
-    c.why = out->why;
-    c.why_cap = sizeof out->why;
-    r = tokenize(&c, txt, strlen(txt));
-    if (!r) r = section_end(&c);
-    if (!r) {
-        if (!c.taken) {
-            say(out->why, sizeof out->why, c.any_stage ? "no tls section" : "no %s", lua_desync);
-            r = -1;
-        } else {
-            r = stages(&c, &p);
-        }
-    }
-    if (r == -2) say(out->why, sizeof out->why, "out of memory");
-    if (!r) {
-        out->prof = p;
-        out->ident = dsy_profile_ident(&p);
-    }
-    section_free(&c.cur);
-    free(c.st[0]);
-    free(c.st[1]);
-    free(c.init);
-    free(txt);
-    return r;
-}
-
-static int dropping(const struct dsy_stage *s) { return s->kind != DSY_FAKE && !s->nodrop; }
-
 static int numeric_pos(const char *pos) {
     while (*pos) {
         size_t n = strcspn(pos, ","), digits = strspn(pos, "0123456789"), lead = strspn(pos, "0");
@@ -470,93 +438,218 @@ static int numeric_pos(const char *pos) {
     return 0;
 }
 
-static int plan_cuts(const struct dsy_profile *p, char *why, size_t cap) {
+struct reference {
+    uint8_t b[REFERENCE_MAX];
     struct dsy_hello h;
-    struct dsy_plan *plan;
-    int real = 0, lost, r;
-    if (dsy_hello_parse(dsy_fake_default_tls, dsy_fake_default_tls_len, &h) != 1) {
-        say(why, cap, "out of memory");
-        return -2;
+    struct dsy_profile p;
+    struct dsy_plan plan;
+};
+
+static void wr16(uint8_t *p, size_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static int reference_hello(struct reference *r, size_t n) {
+    enum { RANDOM = 11, EXTENSIONS = 114, AFTER_NAME = 142 };
+    size_t whole = sizeof dsy_fake_default_tls;
+    memset(r->b, 0xa5, n);
+    memcpy(r->b, dsy_fake_default_tls, n == whole ? n : AFTER_NAME);
+    memset(r->b + RANDOM, 0xa5, 32);
+    if (n != whole) {
+        wr16(r->b + 3, n - 5);
+        wr16(r->b + 7, n - 9);
+        wr16(r->b + EXTENSIONS, n - EXTENSIONS - 2);
+        wr16(r->b + AFTER_NAME, 21);
+        wr16(r->b + AFTER_NAME + 2, n - AFTER_NAME - 4);
     }
-    plan = malloc(sizeof *plan);
-    if (!plan) {
-        say(why, cap, "out of memory");
-        return -2;
+    return dsy_hello_parse(r->b, n, &r->h) == 1;
+}
+
+static const uint16_t reference_sizes[] = {sizeof dsy_fake_default_tls, REFERENCE_MIN, REFERENCE_MAX};
+#define REFERENCES (sizeof reference_sizes / sizeof *reference_sizes)
+
+static int out_of_memory(const struct dsy_say *to) {
+    dsy_refuse(to, "out of memory");
+    return -2;
+}
+
+static int refuse_kept(const struct dsy_profile *p, int stage, const struct dsy_say *to) {
+    struct reference *r = malloc(sizeof *r);
+    long seq = p->stage[stage].tcp_seq, instead = -seq;
+    int parsed = 1;
+    if (!r) return out_of_memory(to);
+    r->p = *p;
+    r->p.stage[stage].tcp_seq = (int32_t)-seq;
+    for (size_t i = 0; parsed && i < REFERENCES; i++) {
+        struct dsy_delivery got = {0};
+        parsed = reference_hello(r, reference_sizes[i]);
+        if (!parsed || dsy_plan_build(&r->h, &r->p, &r->plan)) continue;
+        dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 0, &got);
+        if (got.skip == DSY_SKIP_SPOILED && got.stage <= stage + 1) instead = -10000;
     }
-    r = dsy_plan_build(&h, p, plan);
-    for (int i = 0; !r && i < plan->n; i++) real += !plan->pkt[i].fake;
-    lost = !r && plan->dropped && dsy_plan_covered_at(plan, &h) < 0;
-    free(plan);
-    if (r) {
-        say(why, cap, "no plan on the reference hello");
-        return -1;
+    free(r);
+    if (!parsed) return out_of_memory(to);
+    return dsy_refuse(to, "tcp_seq=%ld: the server keeps the decoy, an upload past %ld bytes is corrupted; use tcp_seq=%ld", seq, seq,
+                      instead);
+}
+
+static int refuse_break(const struct dsy_profile *p, const int *at, const struct dsy_delivery *got, size_t end,
+                        struct dsy_say *to) {
+    const struct dsy_stage *s = p->stage;
+    int split = 0;
+    switch (got->skip) {
+    case DSY_SKIP_SEGMENTS: return dsy_refuse(to, "more than %d segments for one hello", DSY_PKTS_MAX);
+    case DSY_SKIP_BUFFER: return dsy_refuse(to, "more than %d KB of decoys for one hello", DSY_BUF / 1024);
+    case DSY_SKIP_FRAMES:
+        return dsy_refuse(to, "more than %d packets or %d KB for one hello", DSY_FRAMES_MAX, DSY_BYTES_MAX / 1024);
+    case DSY_SKIP_LOST:
+        for (int i = 0; i < p->nstages; i++) split |= s[i].blob[0] && !s[i].nodrop && s[i].kind != DSY_FAKE && s[i].kind != DSY_TCPSEG;
+        return dsy_refuse(to, "the hello is dropped and never sent%s", split ? ": a decoy split needs nodrop" : "");
+    default: break;
     }
-    if (lost) {
-        say(why, cap, "the hello is dropped and never sent: a decoy split needs nodrop");
-        return -1;
-    }
-    if (real >= 2) return 0;
-    for (int i = 0; i < p->nstages; i++)
-        if ((p->stage[i].kind == DSY_MULTISPLIT || p->stage[i].kind == DSY_MULTIDISORDER) && numeric_pos(p->stage[i].pos))
-            return 0;
-    for (int i = p->nstages - 1; i >= 0; i--) {
+    s += got->stage - 1;
+    to->stage = at[got->stage - 1];
+    if (s->blob[0] && (s->tcp_ts || s->tcp_seq || s->tcp_md5) &&
+        (s->kind == DSY_HOSTFAKESPLIT || s->kind == DSY_FAKEDSPLIT || s->kind == DSY_FAKEDDISORDER))
+        return dsy_refuse(to, "blob=%.40s would reach the server as data", s->blob);
+    if (got->bare && !s->blob[0] && s->seqovl[0]) return dsy_refuse(to, "seqovl=%s: its fill would reach the server as data", s->seqovl);
+    if (s->tcp_ts > 1) return dsy_refuse(to, "tcp_ts=%ld is newer than the hello, the server drops what comes after it", (long)s->tcp_ts);
+    if (s->tcp_seq > 0) return refuse_kept(p, got->stage - 1, to);
+    if (s->tcp_seq < 0) return dsy_refuse(to, "tcp_seq=%ld: the end of the decoy would reach the server as data", (long)s->tcp_seq);
+    return dsy_refuse(to, "a decoy %s the hello needs tcp_ts, tcp_seq or tcp_md5", got->at < end ? "ahead of" : "longer than");
+}
+
+static int refuse_nothing(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
+    for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
-        if (s->kind == DSY_MULTISPLIT || s->kind == DSY_MULTIDISORDER) {
-            say(why, cap, "pos=%.60s: no cut on the reference hello", s->pos);
-            return -1;
-        }
+        to->stage = at[i];
+        if (s->kind == DSY_HOSTFAKESPLIT) return dsy_refuse(to, "blob=%.40s has no host name to split at", s->blob);
     }
-    say(why, cap, "no cut on the reference hello");
-    return -1;
+    to->stage = 0;
+    return dsy_refuse(to, "pos=%.60s: no cut on the reference hello", p->stage[0].pos);
+}
+
+static int changes_the_hello(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
+    struct reference *r = malloc(sizeof *r);
+    struct dsy_delivery got = {.skip = DSY_SKIP_SYSTEM}, first = {0};
+    size_t end = 0;
+    int acts = 0;
+    for (size_t i = 0; r && !acts && i < REFERENCES; i++) {
+        int rc;
+        got.skip = DSY_SKIP_SYSTEM;
+        if (!reference_hello(r, reference_sizes[i])) break;
+        rc = dsy_plan_build(&r->h, p, &r->plan);
+        if (rc) got = (struct dsy_delivery){.skip = r->plan.skip};
+        else rc = dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 0, &got);
+        if (got.skip == DSY_SKIP_SYSTEM) break;
+        acts = !rc && r->plan.n;
+        if (!rc || end) continue;
+        first = got;
+        end = reference_sizes[i];
+    }
+    free(r);
+    if (got.skip == DSY_SKIP_SYSTEM) return out_of_memory(to);
+    if (acts) return 0;
+    if (end) return refuse_break(p, at, &first, end, to);
+    for (int i = 0; i < p->nstages; i++)
+        if (numeric_pos(p->stage[i].pos)) return 0;
+    return refuse_nothing(p, at, to);
+}
+
+static int sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
+    if (!p || p->nstages < 1 || p->nstages > DSY_STAGES)
+        return dsy_refuse(to, "%d stages, 1 to %d expected", p ? p->nstages : 0, DSY_STAGES);
+    for (int i = 0; i < p->nstages; i++) {
+        const struct dsy_stage *s = &p->stage[i];
+        to->stage = at[i];
+        if (s->kind < DSY_FAKE || s->kind > DSY_DROP) return dsy_refuse(to, "unknown kind");
+        if (s->kind == DSY_FAKE && !s->blob[0]) return dsy_refuse(to, "fake without blob=");
+        if ((s->kind == DSY_MULTISPLIT || s->kind == DSY_MULTIDISORDER) && !s->blob[0] &&
+            (s->tcp_ts || s->tcp_seq || s->tcp_md5))
+            return dsy_refuse(to, "%s would hit the real segments",
+                              s->tcp_ts ? "tcp_ts" : s->tcp_seq ? "tcp_seq" : "tcp_md5");
+        if (s->tcp_ts > -2 && s->tcp_ts && !s->tcp_seq && !s->tcp_md5)
+            return dsy_refuse(to, "tcp_ts=%ld is not older than the real segments", (long)s->tcp_ts);
+        if (s->tcp_seq > 0 && s->tcp_seq < DSY_SERVER_WINDOW && s->tcp_ts > -2 && !s->tcp_md5) return refuse_kept(p, i, to);
+    }
+    to->stage = 0;
+    return changes_the_hello(p, at, to);
 }
 
 int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap) {
-    if (!p || p->nstages < 1 || p->nstages > 2) {
-        say(why, cap, "%d stages, 1 or 2 expected", p ? p->nstages : 0);
+    static const int at[DSY_STAGES] = {1, 2, 3, 4, 5, 6, 7, 8};
+    struct dsy_say to = {.why = why, .why_cap = cap};
+    return sane(p, at, &to);
+}
+
+static int stages(struct ctx *c, struct dsy_profile *p) {
+    int at[DSY_STAGES], n = 0, r;
+    memset(p, 0, sizeof *p);
+    for (size_t i = 0; i < c->inits.n; i++) {
+        r = dsy_define_lua(&c->defs, c->inits.v[i].text, 0, &c->say);
+        if (r) return r;
+    }
+    for (size_t i = 0; i < c->taken_n; i++) {
+        struct dsy_stage one;
+        c->say.stage = c->stages.v[i].at;
+        r = dsy_parse_stage(&c->defs, c->stages.v[i].text, &one, &c->say);
+        if (r < 0) return r;
+        if (r) continue;
+        if (n < DSY_STAGES) {
+            p->stage[n] = one;
+            at[n] = c->say.stage;
+        }
+        n++;
+    }
+    c->say.stage = 0;
+    if (!n) return dsy_refuse(&c->say, "no stage acts on the tls hello");
+    if (n > DSY_STAGES) return dsy_refuse(&c->say, "%d stages, at most %d", n, DSY_STAGES);
+    p->nstages = (uint8_t)n;
+    return sane(p, at, &c->say);
+}
+
+int dsy_user_parse(const char *text, struct dsy_user *out) {
+    struct ctx c;
+    struct dsy_profile p;
+    char *txt;
+    int r;
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (!text) {
+        say(out->why, sizeof out->why, "no --lua-desync=");
         return -1;
     }
-    for (int i = 0; i < p->nstages; i++) {
-        const struct dsy_stage *s = &p->stage[i];
-        int decoy = s->kind == DSY_FAKE || s->kind == DSY_HOSTFAKESPLIT || s->blob[0];
-        if (s->kind < DSY_FAKE || s->kind > DSY_HOSTFAKESPLIT) {
-            say(why, cap, "stage %d: unknown kind", i + 1);
-            return -1;
-        }
-        if (s->blob[0] && strcmp(s->blob, "fake_default_tls") && strcmp(s->blob, "reasm_data")) {
-            say(why, cap, "stage %d: blob=%.24s is not served", i + 1, s->blob);
-            return -1;
-        }
-        if (s->kind == DSY_FAKE && !s->blob[0]) {
-            say(why, cap, "stage %d: fake without blob=", i + 1);
-            return -1;
-        }
-        if (s->kind == DSY_HOSTFAKESPLIT && !strcmp(s->blob, "fake_default_tls")) {
-            say(why, cap, "stage %d: blob=fake_default_tls would reach the server as data", i + 1);
-            return -1;
-        }
-        if (decoy && !s->tcp_ts && !s->tcp_seq && !s->tcp_md5) {
-            say(why, cap, "stage %d: decoy without tcp_ts, tcp_seq or tcp_md5", i + 1);
-            return -1;
-        }
-        if (decoy && s->tcp_ts > -2 && !s->tcp_seq && !s->tcp_md5) {
-            say(why, cap, "stage %d: tcp_ts=%ld is not older than the real segments", i + 1, (long)s->tcp_ts);
-            return -1;
-        }
-        if (!decoy && (s->tcp_ts || s->tcp_seq || s->tcp_md5)) {
-            say(why, cap, "stage %d: %s would hit the real segments", i + 1,
-                s->tcp_ts ? "tcp_ts" : s->tcp_seq ? "tcp_seq" : "tcp_md5");
-            return -1;
-        }
-        if (s->repeats > 16) {
-            say(why, cap, "stage %d: repeats=%u out of 1..16", i + 1, (unsigned)s->repeats);
-            return -1;
-        }
-        if (i && dropping(&p->stage[i - 1])) {
-            say(why, cap, "stage %d after a dropping stage", i + 1);
-            return -1;
+    txt = clean(text);
+    if (!txt) {
+        say(out->why, sizeof out->why, "out of memory");
+        return -2;
+    }
+    memset(&c, 0, sizeof c);
+    section_start(&c);
+    c.say = (struct dsy_say){0, out->why, out->need, sizeof out->why, sizeof out->need, &c.notes};
+    r = tokenize(&c, txt, strlen(txt));
+    if (!r) r = section_end(&c, 1);
+    if (!r) {
+        if (!c.taken) {
+            say(out->why, sizeof out->why, "%s", c.any_stage ? "no tls section" : "no --lua-desync=");
+            r = -1;
+        } else {
+            r = stages(&c, &p);
         }
     }
-    return plan_cuts(p, why, cap);
+    if (r == -2) say(out->why, sizeof out->why, "out of memory");
+    if (!r) {
+        out->prof = p;
+        out->ident = dsy_profile_ident(&p);
+    }
+    dsy_notes_join(&c.notes, out->note, sizeof out->note);
+    free(c.stages.v);
+    free(c.inits.v);
+    free(c.defs.v);
+    free(c.words);
+    free(txt);
+    return r;
 }
 
 int dsy_user_name_ok(const char *name) {
@@ -702,12 +795,13 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
         struct dsy_user u;
         if (n) qsort(all, n, sizeof *all, by_name);
         for (int k = 1; k <= DSY_BUILTIN_N; k++)
-            if (!dsy_golden(k, &g)) {
-                bnum[nb] = g.number;
+            if (dsy_golden(k, &g)) {
+                oom = 1;
+            } else {
+                bnum[nb++] = g.number;
                 seen[nseen++] = dsy_profile_ident(&g);
-                nb++;
             }
-        for (size_t i = 0; i < n && (files || out < cap); i++) {
+        for (size_t i = 0; !oom && i < n && (files || out < cap); i++) {
             size_t j = 0;
             char why[160] = "", *text = NULL;
             int r = load(dirfd(d), all[i], &u, why, sizeof why, files ? &text : NULL);

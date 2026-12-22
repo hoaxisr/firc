@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "firc/tstrat.h"
+#include "../../../tunvless/src/desync/dsyuser.h"
 
 #define G1 "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld"
 #define OK_A "--lua-desync=multisplit:pos=1,99"
@@ -242,6 +243,16 @@ TEST text_of_exactly_16384_bytes_is_accepted_and_one_more_is_not(void)
     ASSERT_EQ(201, firc_strat_add(dir, "x", big, why, sizeof why));
     ASSERT_EQ(1, nfiles());
     free(big);
+    PASS();
+}
+
+TEST ident_of_shipped_blobs_is_the_one_tunvless_keeps(void)
+{
+    struct dsy_user u;
+    ASSERT_EQ(0, dsy_user_parse("--lua-desync=fake:blob=tls_clienthello_vk_com:tls_mod=rnd,dupsid:tcp_md5"
+                                " --lua-desync=multisplit:pos=1:seqovl=#stun:seqovl_pattern=stun:tcp_ts_up",
+                                &u));
+    ASSERT(u.ident == 0xcdfab5676e66d214ULL);
     PASS();
 }
 
@@ -602,6 +613,7 @@ int main(int argc, char **argv)
     RUN_TEST(bad_name_does_not_create_outside_file);
     RUN_TEST(name_of_32_chars_is_accepted_and_33_is_not);
     RUN_TEST(text_of_exactly_16384_bytes_is_accepted_and_one_more_is_not);
+    RUN_TEST(ident_of_shipped_blobs_is_the_one_tunvless_keeps);
     RUN_TEST(parse_refusal_names_the_parameter);
     RUN_TEST(duplicate_of_golden_is_409_naming_it);
     RUN_TEST(duplicate_of_silver_is_409_naming_it);

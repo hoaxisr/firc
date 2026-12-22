@@ -18,9 +18,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     free(text);
     if (rc != 0 && rc != -1 && rc != -2) { abort(); }
     if (!terminated(u.note, sizeof u.note) || !terminated(u.why, sizeof u.why)) { abort(); }
+    if (!terminated(u.need, sizeof u.need) || (u.need[0] && rc != -1)) { abort(); }
     if (rc < 0 && (!u.why[0] || u.prof.nstages)) { abort(); }
     if (rc == 0) {
-        if (u.why[0] || u.prof.nstages < 1 || u.prof.nstages > 2) { abort(); }
+        if (u.why[0] || u.prof.nstages < 1 || u.prof.nstages > DSY_STAGES) { abort(); }
         if (u.ident != dsy_profile_ident(&u.prof)) { abort(); }
         if (dsy_profile_sane(&u.prof, why, sizeof why) != 0) { abort(); }
     }

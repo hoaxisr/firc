@@ -33,7 +33,7 @@ static int two_users(char *dir) {
     put(dir, "beta-2", "--lua-desync=multisplit:pos=1,9");
     put(dir, "alpha", "--lua-desync=multisplit:pos=7");
     put(dir, "Upper", "--lua-desync=multisplit:pos=3");
-    put(dir, "broken", "--lua-desync=fakedsplit:pos=1");
+    put(dir, "broken", "--lua-desync=oob:urp=1");
     return 0;
 }
 

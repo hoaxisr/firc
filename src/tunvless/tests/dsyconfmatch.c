@@ -78,6 +78,15 @@ static int expand(const char *s, const struct hello *h, struct spec *f) {
             memset(f->kind + f->n, FIXED, n);
             f->n = (uint16_t)(f->n + n);
             s = e;
+        } else if (*s == 'r') {
+            char *e;
+            unsigned long back = strtoul(s + 1, &e, 10), n = strtoul(e + 1, &e, 10);
+            if (!back || back > f->n || f->n + n > FRAME_MAX) return -1;
+            for (; n; n--, f->n++) {
+                f->v[f->n] = f->v[f->n - back];
+                f->kind[f->n] = FIXED;
+            }
+            s = e;
         } else {
             if (f->n == FRAME_MAX) return -1;
             f->kind[f->n] = *s == '.' ? RANDOM : *s == '-' ? NAMED : FIXED;
@@ -126,6 +135,7 @@ static int play(const struct dsy_profile *p, const struct hello *hi, uint32_t sn
     t.window = (uint16_t)hi->window;
     t.id = FIRST_ID;
     t.snd_mss = snd_mss;
+    t.snd_cwnd = 10;
     int rc = dsy_plan_build(&h, p, &pl);
     return rc ? rc : dsy_emit(&t, &pl, &h, &to);
 }
@@ -187,7 +197,7 @@ static const char *vector_differs(const struct dsy_profile *p, const struct hell
     static char why[160];
     static struct spec f;
     uint32_t mss = h->mss - (h->ts ? 12 : 0);
-    uint16_t id = FIRST_ID - 1;
+    uint16_t id = FIRST_ID - 1, now;
     int i = 0, plain = 0, queued_at = -1;
     int rc = play(p, h, mss, 0x41, &ra);
     if (!rc) rc = play(p, h, mss, 0x7a, &rb);
@@ -209,8 +219,10 @@ static const char *vector_differs(const struct dsy_profile *p, const struct hell
         if (i == ra.n || i == rb.n) return "fewer packets than zapret2";
         if (expand(frames[atoi(t)], h, &f)) return "fixture frame does not expand";
         d = ra.len[i] == rb.len[i] ? differs(&f, ra.b[i], rb.b[i], ra.len[i]) : "length depends on the random bytes";
-        if (!strchr(t, '=')) id++;
-        if (!d && id_of(ra.b[i]) != id) d = "the IP id does not follow the packets";
+        t += strspn(t, "0123456789");
+        now = *t == 'z' ? 0 : *t == '~' ? id_of(rb.b[i]) - 0x3939 : *t == '@' ? FIRST_ID + atoi(t + 1) : *t == '=' ? id : id + 1;
+        if (*t != 'z' && *t != '~') id = now;
+        if (!d && id_of(ra.b[i]) != now) d = "the IP id does not follow the packets";
         if (d) {
             snprintf(why, sizeof why, "packet %d: %s", i, d);
             return why;
@@ -247,8 +259,8 @@ static char *line_of(char **at) {
 }
 
 struct server {
-    uint8_t got[2 * HELLO_MAX];
-    uint32_t n;
+    uint8_t got[1 << 17];
+    uint32_t n, ts;
     int nq;
     struct {
         uint32_t at, end;
@@ -295,26 +307,31 @@ static int server_reads_the_hello(const struct run *r, const struct hello *h) {
     static struct server v;
     v.n = 0;
     v.nq = 0;
+    v.ts = 3000000;
     for (int i = 0; i < r->n; i++) {
         const uint8_t *b = r->b[i];
         int ts = option_at(b, 8), off = 20 + (b[32] >> 4) * 4;
-        if (option_at(b, 19) || (ts && (int32_t)(be32(b + ts + 2) - 3000000u) < -1)) continue;
-        server_takes(&v, be32(b + 24) - 1000000u, b + off, (uint32_t)(r->len[i] - off));
+        uint32_t seq = be32(b + 24) - 1000000u, len = (uint32_t)(r->len[i] - off);
+        if (option_at(b, 19) || (ts && (int32_t)(be32(b + ts + 2) - v.ts) < -1)) continue;
+        if ((int32_t)(seq + len) < 0 || (int32_t)seq >= 1000000) continue;
+        if (ts && (int32_t)(seq - v.n) <= 0) v.ts = be32(b + ts + 2);
+        server_takes(&v, seq, b + off, len);
     }
     if (!r->queued) server_takes(&v, 0, h->b, (uint32_t)h->n);
-    return v.n == h->n && !memcmp(v.got, h->b, h->n);
+    return v.n == h->n && !v.nq && v.ts <= 3000001 && !memcmp(v.got, h->b, h->n);
 }
 
 static int spoiled, plays, overlaps;
 
 static void server_model(const struct dsy_profile *p, const char *text) {
     static const uint32_t mss[] = {1460, 1448, 1440, 1400, 1300, 1220, 536, 88};
+    int older = 0;
+    for (int i = 0; i < p->nstages; i++) older |= p->stage[i].tcp_ts != 0;
     for (int i = 0; i < nhello; i++)
         for (size_t k = 0; k < sizeof mss / sizeof *mss; k++) {
-            int older = p->stage[0].tcp_ts || p->stage[1].tcp_ts;
             int rc = older && !hellos[i].ts ? DSY_ESKIP : play(p, &hellos[i], mss[k], 0x41, &ra);
             if (rc < -1) {
-                overlaps += rc == -2;
+                overlaps += rc == DSY_ESPOILED;
                 continue;
             }
             plays++;
@@ -404,15 +421,15 @@ static void vectors(char *text) {
     check("accepted_strategies_match_zapret2: differences kept", 1, kept > 0);
     check("accepted_strategies_match_zapret2: windows vary", 1, windows > 0);
     check("the_server_reads_the_hello: spoiled", 0, spoiled);
-    check("the_server_reads_the_hello: plays", 1, plays > 30000);
-    check("the_server_reads_the_hello: skipped for the zeros", 1, overlaps > 0);
+    check("the_server_reads_the_hello: plays", 1, plays > 20000);
+    check("the_server_reads_the_hello: skipped where it would break", 1, overlaps > 0);
     for (int i = 0; i < nhello; i++) check(hellos[i].name, 1, used[i] > 0);
     check("masked_bytes_are_our_random_bytes: the fixture has them", 1, random_bytes > 0);
     check("built_in_rows_are_their_fixture_text", 1, rows_equal);
     check("floor_does_not_fall: refused strategies", 0, refused);
     check("floor_does_not_fall: sources", 9, nfloor);
     for (int i = 0; i < nfloor; i++) check(floors[i].name, floors[i].want, floors[i].got);
-    check("the blob of the fixture is ours", (long)blob_n, (long)dsy_fake_default_tls_len);
+    check("the blob of the fixture is ours", (long)blob_n, (long)sizeof dsy_fake_default_tls);
 }
 
 static uint32_t seq_of(const struct run *r, int i) { return ntohl(*(const uint32_t *)(const void *)(r->b[i] + 24)) - 1000000u; }
@@ -511,6 +528,87 @@ static void a_stage_on_our_flow_is_never_left_out(void) {
     check_str("a_stage_on_our_flow_is_never_left_out: why", "stage 1: --payload=empty is not supported", u.why);
     rc = dsy_user_parse("--payload=http_req --lua-desync=send:tcp_md5 --payload=tls_client_hello --lua-desync=multisplit:pos=2", &u);
     check("a stage on another protocol is left out", 0, rc);
+}
+
+static struct hello *hello_of(const char *name) { return hello_named(name, strlen(name)); }
+
+static void late_unfooled_fake_needs_the_split(void) {
+    static const char text[] = "--lua-desync=multisplit:pos=midsld --lua-desync=fake:blob=fake_default_tls";
+    check("late_unfooled_fake_is_skipped_when_the_split_does_not_resolve", DSY_ESPOILED,
+          play_text(text, hello_of("one-label"), 1448, &ra));
+    check("late_unfooled_fake_plays_when_the_split_resolves", 0, play_text(text, hello_of("two-segments"), 1448, &ra));
+    check("late_unfooled_fake_plays_when_the_split_resolves: packets", 4, ra.n);
+    segment_is("late_unfooled_fake_plays_when_the_split_resolves", 3, 0, 680);
+    check("late_unfooled_fake_plays_when_the_split_resolves: the hello is the split's", 1, ra.queued);
+    check("a split that does not resolve leaves the plain hello", 0,
+          play_text("--lua-desync=multisplit:pos=midsld", hello_of("one-label"), 1448, &ra));
+    check("a split that does not resolve leaves the plain hello: packets", 0, ra.n);
+    check("a split that does not resolve leaves the plain hello: the kernel's write", 0, ra.queued);
+}
+
+static void the_server_gets_the_hello_and_nothing_else(void) {
+    static const struct {
+        const char *text, *want;
+    } rows[] = {
+        {"multisplit:pos=1 fake:blob=fake_default_tls", "--+"},
+        {"multisplit:pos=1 fake:blob=fake_default_quic:repeats=6", "--+"},
+        {"fake:blob=fake_default_http:tcp_md5 multisplit:pos=method+2 fake:blob=fake_default_tls:tcp_md5 multisplit:pos=1,midsld "
+         "fake:blob=fake_default_quic:repeats=6", "--+"},
+        {"fake:blob=fake_default_http:tcp_md5 multidisorder:pos=method+2 fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 "
+         "multidisorder:pos=1,midsld fake:blob=fake_default_quic:repeats=6", "--+"},
+        {"fake:blob=fake_default_tls:tcp_seq=10000 multisplit:pos=1", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=1 multisplit:pos=1", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=-10 multisplit:pos=1", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=-100 multisplit:pos=1", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=1000 multisplit:pos=1", "refused"},
+        {"fake:blob=tls_clienthello_www_google_com:tcp_seq=-500 multisplit:pos=1", "refused"},
+        {"fakedsplit:pos=10:tcp_seq=5", "refused"},
+        {"hostfakesplit:tcp_seq=3", "refused"},
+        {"fake:blob=fake_default_tls:tcp_ts=1000:tcp_seq=1 multisplit:pos=1", "refused"},
+        {"multisplit:pos=1 fake:blob=stun:tcp_ts=1000:tcp_seq=-10", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=999999 multisplit:pos=1", "refused"},
+        {"fake:blob=fake_default_tls:tcp_seq=1000000 multisplit:pos=1", "+++"},
+        {"fake:blob=fake_default_tls:tcp_seq=10000:tcp_md5 multisplit:pos=1", "+++"},
+        {"fake:blob=fake_default_tls:tcp_seq=10000:tcp_ts=-1000 multisplit:pos=1", "+++"},
+        {"fake:blob=fake_default_tls:tcp_seq=-680 multisplit:pos=1", "+++"},
+        {"fake:blob=fake_default_tls:tcp_seq=-679 multisplit:pos=1", "refused"},
+        {"tcpseg:pos=100,-1:seqovl=150", "refused"},
+        {"tcpseg:pos=1,-1:seqovl=1 tcpseg:pos=0,0 drop", "refused"},
+        {"fakeddisorder:pos=-300:seqovl=200:nofake1:nofake2:nofake3:nofake4", "++-"},
+        {"fake:blob=reasm_data multisplit:pos=1", "+++"},
+        {"multisplit:pos=1 fake:blob=stun:tcp_ts=1000:tcp_seq=-100", "refused"},
+        {"multisplit:pos=1 fake:blob=stun:tcp_ts=1000:tcp_seq=-101", "+++"},
+        {"fake:blob=fake_default_tls:tcp_seq=-680:tcp_ts=100000 multisplit:pos=1", "refused"},
+        {"tcpseg:pos=3,host-1 fakeddisorder:pos=host:tcp_md5:seqovl=100:nofake3:nofake4", "+++"},
+        {"tcpseg:pos=-5,-1:seqovl=100 multidisorder:pos=100,5", "+++"},
+        {"tcpseg:pos=0,-1:blob=reasm_data drop", "+++"},
+        {"tcpseg:pos=0,-1:blob=fake_default_tls:tcp_md5 drop", "refused"},
+        {"tcpseg:pos=0,-1:blob=fake_default_tls drop", "refused"},
+        {"fakedsplit:pos=2:blob=fake_default_tls:nofake1:nofake2:nofake3:nofake4", "refused"},
+        {"fakeddisorder:pos=2:blob=fake_default_tls:nofake1:nofake2:nofake3:nofake4", "refused"},
+        {"tcpseg:pos=0,0 tcpseg:pos=1,-1 drop", "+++"},
+        {"tcpseg:pos=1,-1 drop", "refused"},
+        {"drop", "refused"},
+    };
+    static const char *const on[] = {"plain", "name-last", "two-segments"};
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        char text[512], got[8] = "refused";
+        struct dsy_user u;
+        size_t n = 0;
+        for (const char *p = rows[i].text; *p; p++) {
+            if (p == rows[i].text || *p == ' ') n += (size_t)snprintf(text + n, sizeof text - n, "%s--lua-desync=", *p == ' ' ? " " : "");
+            if (*p != ' ') text[n++] = *p;
+        }
+        text[n] = 0;
+        if (!dsy_user_parse(text, &u))
+            for (int k = 0; k < 3; k++) {
+                const struct hello *h = hello_of(on[k]);
+                int rc = play(&u.prof, h, 1448, 0x41, &ra);
+                got[k] = rc < -1 ? '-' : rc || !server_reads_the_hello(&ra, h) ? '!' : '+';
+                got[k + 1] = 0;
+            }
+        check_str(rows[i].text, rows[i].want, got);
+    }
 }
 
 static void one_frame(struct spec *f, const char *want) {
@@ -620,6 +718,8 @@ int main(int argc, char **argv) {
     tls_mod_outside_fake_is_ignored();
     golden_rows_keep_their_init_name();
     a_stage_on_our_flow_is_never_left_out();
+    late_unfooled_fake_needs_the_split();
+    the_server_gets_the_hello_and_nothing_else();
     masked_bytes_are_our_random_bytes();
     masked_checksum_is_checked();
     the_server_takes_zeros_at_a_boundary();

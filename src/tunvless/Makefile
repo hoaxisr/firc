@@ -47,7 +47,7 @@ LIB_SRC       := src/lib/atomicfile.c src/lib/osrand.c src/lib/tscratch.c src/li
 REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
 # The one file that sees wolfSSL headers: built with the library's own flags.
 CRYPTO_SRC    := src/lib/scrypto.c
-DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsypin.c src/desync/dsyblob.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
+DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsypin.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
 SRC           := src/main.c src/opts.c src/ctlnodes.c src/ctlinb.c src/tunnel/urlcheck.c src/tunnel/bwtest.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(REGDOMAIN_SRC)
 HDR           := $(wildcard src/*/*.h src/proto/*/*.h)
 
@@ -176,7 +176,9 @@ TW_FLAGS  = $(shell cat $(TW_LIB).cflags 2>/dev/null)
 
 SCRATCH_SRC := src/lib/tscratch.c
 
-DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsyplan.c src/desync/dsyframe.c src/desync/dsyflow.c
+DESYNC_TESTS := dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsysilverlist dsystratmatch dsyplanmatch dsymemmatch dsycatmatch dsyframematch dsyflowmatch dsyconfmatch dsyplay dsymempre dsylearnmatch
+$(DESYNC_TESTS:%=$(T)/%): $(wildcard src/desync/*.h)
+DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsyplan.c src/desync/dsyframe.c src/desync/dsyflow.c
 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
@@ -554,7 +556,7 @@ $(T)/scryptomatch: tests/scryptomatch.c tests/scrypto-pki.h tests/scrypto-pq.h $
 $(T)/qinitmatch: tests/qinitmatch.c tests/qinit-rfc.h tests/unit.h src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyquic.h src/desync/dsyhello.c src/desync/dsyhello.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/qinitmatch.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyhello.c $(T_CRYPTO)
 
-DSYQ_SRC := src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsyqgold.c src/desync/dsyqplay.c
+DSYQ_SRC := src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsyqgold.c src/desync/dsyqplay.c
 $(T)/dsyqplaymatch: tests/dsyqplaymatch.c tests/unit.h $(DSYQ_SRC) src/desync/dsyquic.h src/desync/dsyhello.h src/desync/dsyblob.h src/desync/dsyqgold.h src/desync/dsyqplay.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/dsyqplaymatch.c $(DSYQ_SRC) $(T_CRYPTO)
 

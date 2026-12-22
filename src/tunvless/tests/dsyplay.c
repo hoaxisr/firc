@@ -75,10 +75,16 @@ int main(int argc, char **argv) {
         flight = longbuf;
     }
 
+    static uint8_t more[131072];
+    const char *upload = getenv("DSY_UPLOAD");
+    size_t more_n = upload ? (size_t)atoi(upload) : 0;
+    if (more_n > sizeof more) return 2;
+    for (size_t i = 0; i < more_n; i++) more[i] = (uint8_t)(i ^ i >> 8);
+
     const char *dump = getenv("DSY_FLIGHT_OUT");
     if (dump) {
         FILE *df = fopen(dump, "wb");
-        if (df) { fwrite(flight, 1, n, df); fclose(df); }
+        if (df) { fwrite(flight, 1, n, df); fwrite(more, 1, more_n, df); fclose(df); }
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -96,6 +102,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    uint32_t connected = dsy_clock(fd);
+    const char *wait = getenv("DSY_WAIT_MS");
+    if (wait) usleep((useconds_t)atoi(wait) * 1000);
+
     int rc;
     if (number == 0) {
         size_t off = 0;
@@ -106,8 +116,14 @@ int main(int argc, char **argv) {
             off += (size_t)k;
         }
     } else {
-        rc = dsy_play(fd, mark, flight, n, &p);
+        rc = dsy_play(fd, mark, connected, flight, n, &p);
     }
+    if (rc == 0)
+        for (size_t off = 0; off < more_n;) {
+            ssize_t k = write(fd, more + off, more_n - off);
+            if (k <= 0) break;
+            off += (size_t)k;
+        }
     printf("rc=%d\n", rc);
     fflush(stdout);
 

@@ -1672,6 +1672,8 @@ import socket, ssl, sys
 ctx = ssl.create_default_context()
 ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
+if len(sys.argv) > 3:
+    ctx.set_alpn_protocols(["%040d" % i for i in range(int(sys.argv[3]))])
 for i in range(int(sys.argv[2])):
     try:
         s = socket.create_connection(("198.18.0.5", 443), 10)
@@ -1689,6 +1691,7 @@ print("NONE %s" % line)
 rm -f "$tmp/memu.bin"
 mkdir -p "$tmp/strategies"
 printf '%s\n' '--lua-desync=multisplit:pos=7' >"$tmp/strategies/seven"
+printf '%s\n' '--lua-desync=multisplit:pos=1:repeats=150' >"$tmp/strategies/big"
 TUN_EXTRA="--desync-strategies $tmp/strategies"
 start_tun "$tmp/memu.bin"
 TUN_EXTRA=""
@@ -1696,7 +1699,7 @@ DSY_NAMES=cut7.test=cut:7
 export DSY_NAMES
 start_peer srv
 unset DSY_NAMES
-UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" cut7.test 40 2>&1 | tail -n 1)"
+UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" cut7.test 40 30 2>&1 | tail -n 1)"
 check "auto_reaches_a_user_slot: repeated connects end opened" "srv:cut7.test from 10.78.0.1" "${UR% after *}"
 sleep 2.5
 check "auto_reaches_a_user_slot: the row names the user strategy as the winner" '"id":"user:seven","wins":1,"losses":0' \
@@ -1704,17 +1707,18 @@ check "auto_reaches_a_user_slot: the row names the user strategy as the winner" 
 check "auto_reaches_a_user_slot: no built-in won" 0 "$(dsy_of cut7.test | grep -v '"id":"user:seven"' | grep -c '"wins":[1-9]')"
 check "auto_reaches_a_user_slot: the journal names the winner by its id" 1 \
     "$(grep -cE '^tunvless\[debug\]: desync cut7\.test: strategy user:seven win \(ok\) in [0-9]+ ms$' "$tmp/tun.log")"
+check "overflow_is_a_skip_not_a_loss: a strategy over the packet cap leaves no line" 0 "$(grep -c 'user:big' "$tmp/tun.log")"
 ULAST="$(dsy_last cut7.test)"
 stop_tun
 check "auto_reaches_a_user_slot: the saved top names the user strategy as the card does" "$ULAST" \
-    "$(DUMP --users seven "$tmp/memu.bin" cut7.test top)"
+    "$(DUMP --users big,seven "$tmp/memu.bin" cut7.test top)"
 printf '%s\n' '--lua-desync=multisplit:pos=5' >"$tmp/strategies/aaa"
 TUN_EXTRA="--desync-strategies $tmp/strategies"
 start_tun "$tmp/memu.bin"
 TUN_EXTRA=""
 stop_tun
 check "user_row_follows_its_strategy: a strategy sorted before it moves the remembered row with it" "$ULAST" \
-    "$(DUMP --users aaa,seven "$tmp/memu.bin" cut7.test top)"
+    "$(DUMP --users aaa,big,seven "$tmp/memu.bin" cut7.test top)"
 cp "$tmp/memu.bin" "$tmp/memk.bin"
 TUN_EXTRA="--desync-strategies $tmp/strategies/seven"
 start_tun "$tmp/memu.bin"
@@ -1725,9 +1729,9 @@ check "unreadable_strategies_keep_the_memory: the reason is logged once" 1 \
 check "unreadable_strategies_keep_the_memory: the file is not rewritten" same \
     "$(cmp -s "$tmp/memu.bin" "$tmp/memk.bin" && echo same || echo changed)"
 check "unreadable_strategies_keep_the_memory: the user row is still there" "$ULAST" \
-    "$(DUMP --users aaa,seven "$tmp/memu.bin" cut7.test top)"
+    "$(DUMP --users aaa,big,seven "$tmp/memu.bin" cut7.test top)"
 
-rm -f "$tmp/strategies/aaa"
+rm -f "$tmp/strategies/aaa" "$tmp/strategies/big"
 pin_tun() {
     rm -f "$1"
     : >"$tmp/tun.log"
@@ -1853,6 +1857,68 @@ check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins the client fai
 stop_tun
 check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins one connect loss is saved on none" "0 0 1" \
     "$(DUMP --users seven "$tmp/memf2.bin" cut7.test win)"
+
+CLIENT_LATE='
+import socket, ssl, sys, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 10)
+time.sleep(float(sys.argv[2]))
+s.settimeout(20)
+try:
+    t = ctx.wrap_socket(s, server_hostname=sys.argv[1])
+    print(t.recv(256).decode().strip())
+except Exception as e:
+    print("ERR %s" % type(e).__name__)
+'
+srv_late() { ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_LATE" "$1" "$2" 2>&1 | tail -n 1; }
+
+pin_tun "$tmp/memv.bin" ""
+push_pins 'late.test tcp=golden:1'
+for w in 1.6 5; do
+    check "a_pin_survives_a_late_hello: $w s after the connect" "srv:late.test from 10.78.0.1" "$(srv_late late.test $w)"
+done
+sleep 0.5
+check "a_pin_survives_a_late_hello: a second connection each time" 4 "$(accepts)"
+check "a_pin_survives_a_late_hello: two pinned wins" 2 "$(pinned_lines 'late\.test' 'golden:1 win')"
+check "a_pin_survives_a_late_hello: no loss" 0 "$(grep -c 'desync late\.test: .*loss' "$tmp/tun.log")"
+check "a_pin_survives_a_late_hello: at once, on one connection" "srv:late.test from 10.78.0.1 5" \
+    "$(srv_late late.test 0) $(accepts)"
+ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_LATE" late.test 2.5 >"$tmp/late.out" 2>&1 &
+APID=$!
+wait_in "$tmp/peer.out" "ACCEPT 6"
+ip netns exec dsd-r iptables -A OUTPUT -d 10.78.0.2 -p tcp --syn -j REJECT --reject-with tcp-reset
+wait "$APID"
+ip netns exec dsd-r iptables -D OUTPUT -d 10.78.0.2 -p tcp --syn -j REJECT --reject-with tcp-reset
+check "a_late_pin_whose_second_dial_fails: the client fails" ERR "$(cut -d' ' -f1 "$tmp/late.out")"
+check "a_late_pin_whose_second_dial_fails: it is a failed dial" 1 "$(pinned_lines 'late\.test' 'golden:1 loss')"
+check "a_late_pin_whose_second_dial_fails: not a failed play" 0 "$(grep -c 'golden:1 loss (play)' "$tmp/tun.log")"
+stop_tun
+check "a_pin_survives_a_late_hello: nothing is saved for the name" 0 "$(DUMP "$tmp/memv.bin" late.test total)"
+
+rm -f "$tmp/memw.bin"
+"$PRE" "$tmp/memw.bin" late.test 1:w || skip "preload memw"
+: >"$tmp/tun.log"
+start_tun "$tmp/memw.bin"
+start_peer srv
+check "a_learned_strategy_survives_a_late_hello: it opens" "srv:late.test from 10.78.0.1" "$(srv_late late.test 1.6)"
+sleep 0.5
+check "a_learned_strategy_survives_a_late_hello: on a second connection" 2 "$(accepts)"
+check "a_learned_strategy_survives_a_late_hello: the learned one wins" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync late\.test: strategy golden:1 win \(ok\) in [0-9]+ ms$' "$tmp/tun.log")"
+check "a_learned_strategy_survives_a_late_hello: nothing else is played" 1 "$(auto_lines 'late\.test')"
+stop_tun
+rm -f "$tmp/memz.bin"
+"$PRE" "$tmp/memz.bin" late.test 1 0:f || skip "preload memz"
+: >"$tmp/tun.log"
+start_tun "$tmp/memz.bin"
+start_peer srv
+check "a_race_goes_on_past_a_late_strategy: it opens" "srv:late.test from 10.78.0.1" "$(srv_late late.test 1.6)"
+sleep 0.5
+check "a_race_goes_on_past_a_late_strategy: on the same connection" 1 "$(accepts)"
+check "a_race_goes_on_past_a_late_strategy: another strategy wins" 1 "$(auto_lines 'late\.test' | grep -v golden:1)"
+stop_tun
 
 pin_tun "$tmp/memn.bin" "other.test=cut:7"
 push_pins 'cut7.test tcp=user:seven'

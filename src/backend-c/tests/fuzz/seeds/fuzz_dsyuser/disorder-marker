@@ -1,0 +1,1 @@
+--lua-desync=fake:blob=0x00000000:tcp_ts=-1000:repeats=2 --lua-desync=multidisorder:pos=midsld:seqovl=midsld-1:seqovl_pattern=z

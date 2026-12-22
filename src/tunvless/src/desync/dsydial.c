@@ -21,6 +21,7 @@
 #include "dsystrat.h"
 #include "dsyhello.h"
 #include "dsyflow.h"
+#include "dsyplan.h"
 #include "dsyquic.h"
 #include "dsyqplay.h"
 #include "dsylearn.h"
@@ -74,9 +75,11 @@ struct dsy_sess {
     uint32_t fb_gen;
     uint8_t path;
     uint8_t pinned;
+    uint8_t redialed;
     uint8_t udp;
     uint16_t port;
     int sock_ttl;
+    uint32_t connected;
     struct dsy_quic *q;
     unsigned char addr[16];
     struct dsy_fsm fsm;
@@ -183,6 +186,7 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
     }
     dsy_set_nonblock(fd);
     s->fd = fd;
+    if (!s->udp) s->connected = dsy_clock(fd);
     if (s->udp && !s->v6) {
         socklen_t sl = sizeof s->sock_ttl;
         if (getsockopt(fd, IPPROTO_IP, IP_TTL, &s->sock_ttl, &sl) != 0) s->sock_ttl = 64;
@@ -416,6 +420,11 @@ static void dsy_arm(struct dsy_sess *s) {
     s->fsm.st = DSY_PLAYED;
 }
 
+static int dsy_must_play(struct dsy_sess *s) {
+    uint8_t id;
+    return s->path == DP_PINNED || (dsymem_learned(g_mem, DSY_TCP, s->cat.sni, dsy_now_s(), &id) && id == dsy_cur_id(s));
+}
+
 static int dsy_play_current(struct dsy_sess *s) {
     for (;;) {
         struct dsy_profile prof;
@@ -436,8 +445,12 @@ static int dsy_play_current(struct dsy_sess *s) {
             return SEND_OK;
         }
         dsy_set_block(s->fd);
-        int rc = dsy_play(s->fd, g_mark, s->flight, s->flight_n, &prof);
+        int rc = dsy_play(s->fd, g_mark, s->connected, s->flight, s->flight_n, &prof);
         dsy_set_nonblock(s->fd);
+        if (rc == DSY_ELATE && !s->redialed && dsy_must_play(s)) {
+            s->redialed = 1;
+            return dsy_retry_or_fail(s, DSY_ACT_RETRY);
+        }
         if (dsy_play_skipped(rc)) {
             if (s->path == DP_PINNED) {
                 dsy_cat_fail(s, "play");
@@ -580,6 +593,7 @@ static void dsy_connect_failed(const void *ctx, void *sess, int cfd, int rc) {
 static void dsy_take(void *dst, void *src) {
     struct dsy_sess *d = dst, *s = src;
     d->fd = s->fd;
+    d->connected = s->connected;
     s->fd = -1;
 }
 
@@ -617,6 +631,7 @@ static void dsy_clear(void *sess) {
     s->dfb = 0;
     s->path = DP_RACE;
     s->pinned = 0;
+    s->redialed = 0;
     s->udp = 0;
     s->q = NULL;
     s->phase = PH_HOLD;
@@ -664,6 +679,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->deferred = s->dfb;
     s->path = DP_RACE;
     s->pinned = 0;
+    s->redialed = 0;
     s->fsm.st = k->v6 ? DSY_PASS : DSY_HOLD;
     s->fsm.attempts_left = 1;
     s->hold_due_ms = dsy_now_ms() + DSY_HELLO_TIMEOUT_MS;
@@ -1139,7 +1155,8 @@ static int dsy_send(const void *ctx, void *sess, const struct flow_key *k, int u
     case DSY_ACT_HOLD:
         return SEND_OK;
     case DSY_ACT_PLAY:
-        return dsy_run_play(s, &h);
+        r = dsy_run_play(s, &h);
+        return r == SEND_REDIAL ? SEND_REDIAL_TAKEN : r;
     case DSY_ACT_PASSTHRU:
         return s->deferred ? dsy_defer_pass(s) : dsy_passthru(s);
     default:

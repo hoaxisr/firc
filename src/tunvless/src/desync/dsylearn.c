@@ -287,12 +287,12 @@ static int send_all(struct dsyl_state *l, int fd, const uint8_t *p, size_t n) {
     return 0;
 }
 
-int dsyl_play_bounded(int fd, uint32_t mark, const uint8_t *hello, size_t n, const struct dsy_profile *prof) {
+int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *hello, size_t n, const struct dsy_profile *prof) {
     int fl = fcntl(fd, F_GETFL, 0);
     struct timeval tv = {.tv_sec = 1};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    int rc = dsy_play(fd, mark, hello, n, prof);
+    int rc = dsy_play(fd, mark, connected, hello, n, prof);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     return rc;
 }
@@ -402,6 +402,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         return -1;
     }
     int fd = -1, cfail = 0, won = 0;
+    uint32_t connected = 0;
     char h[DSYMEM_HOST_MAX + 1], sid[48];
     for (int i = 0; i < n && !stopping(l); i++) {
         uint8_t id = order[i];
@@ -427,6 +428,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 continue;
             }
             cfail = 0;
+            if (!quic) connected = dsy_clock(fd);
         }
         if (quic) {
             if (dsyl_quic_initials(j->name, &qb->qi, qb->init, qb->init_n) != 0) {
@@ -482,7 +484,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         } else {
             struct dsy_profile prof;
             if (dsystrat_tcp(id, &prof) != 0) continue;
-            int rc = dsyl_play_bounded(fd, l->mark, hello, hn, &prof);
+            int rc = dsyl_play_bounded(fd, l->mark, connected, hello, hn, &prof);
             if (dsy_play_skipped(rc)) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
                         safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));

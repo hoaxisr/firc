@@ -137,6 +137,27 @@ static void dotless_host_leaves_midsld_unresolved(void) {
     check("sni value", 109, (long)o);
 }
 
+static long at(const struct dsy_hello *h, const char *token) {
+    size_t o;
+    return dsy_pos(h, token, &o) ? (long)o : -1;
+}
+
+static void sld_endsld_markers(void) {
+    uint8_t b[255];
+    struct dsy_hello h;
+    dsy_hello_parse(dsy_hello_rutracker, 255, &h);
+    check("rutracker.org sld", 109, at(&h, "sld"));
+    check("rutracker.org endsld", 118, at(&h, "endsld"));
+    dsy_hello_parse(b, with_host(b, "a.b.co.uk"), &h);
+    check("a.b.co.uk sld", 109 + 4, at(&h, "sld"));
+    check("a.b.co.uk midsld", 109 + 5, at(&h, "midsld"));
+    check("a.b.co.uk endsld", 109 + 6, at(&h, "endsld"));
+    check("a.b.co.uk endsld-1", 109 + 5, at(&h, "endsld-1"));
+    dsy_hello_parse(b, with_host(b, "localhost"), &h);
+    check("localhost sld", -1, at(&h, "sld"));
+    check("localhost endsld", -1, at(&h, "endsld"));
+}
+
 static void completing_record_must_be_whole(void) {
     uint8_t b[255];
     struct dsy_hello h;
@@ -191,6 +212,7 @@ int main(void) {
     two_records_map_to_wire();
     one_char_label_shifts_midsld();
     dotless_host_leaves_midsld_unresolved();
+    sld_endsld_markers();
     completing_record_must_be_whole();
     malformed_lengths_are_rejected();
     wire_offsets_past_16_bits_are_rejected();

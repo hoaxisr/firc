@@ -13,6 +13,14 @@ File: linux/data/catalogue.json
 Author: igareck. Distributed under GNU GPL version 3, as is this repository.
 The repository root LICENSE contains the applicable license terms.
 
+The packets in dsyblobs.c that a strategy may name as a blob come from:
+- bol-van/zapret2 v1.0.9, revision 7ed891086e276c9b749825d4d4b4d4e23180a593
+  (MIT, below): the files tls_*, quic_*, http_*, zero_*, stun and discord* of
+  files/fake, and the three built-in defaults fake_default_tls,
+  fake_default_http and fake_default_quic;
+- nfqws/nfqws2-keenetic, revision 65bf522639ab2bf7e295cdbac47b59177ba92805
+  (MIT, Copyright (c) 2026 nfqws, the same terms as below): etc/nfqws2/blobs.
+
 The strategy lines and packets in tests/dsy-vectors.txt are not part of the
 programs. The packets were recorded from bol-van/zapret2 v1.0.9
 (7ed891086e276c9b749825d4d4b4d4e23180a593). The strategy lines come from:
