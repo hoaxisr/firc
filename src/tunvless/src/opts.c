@@ -13,6 +13,8 @@ void opts_defaults(struct opts *g) {
     g->timeout_s = 8;
     g->select = POOL_SELECT_ORDER;
     g->tolerance_ms = POOL_TOLERANCE_MS;
+    g->interrupt = POOL_INT_DEAD;
+    g->bw = POOL_BW_DEFAULTS;
     g->tc.dev = "tunvless0";
     g->tc.prefix = 32;
 }
@@ -37,11 +39,37 @@ static int fail(char *why, size_t n, const char *msg) {
     return 2;
 }
 
+static int finish_bw(struct opts *g, char *why, size_t n) {
+    char w[128];
+    if (g->bw_any_set && !g->bw_url_raw) return fail(why, n, "--bw-* options need --bw-url");
+    if (!g->bw_url_raw) return 0;
+    if (urlcheck_parse(g->bw_url_raw, &g->bw_url, w, sizeof w) != 0) {
+        snprintf(why, n, "--bw-url: %s", w);
+        return 2;
+    }
+    if (g->select_set && g->select == POOL_SELECT_ORDER)
+        return fail(why, n, "--bw-url does not combine with --select order");
+    g->select = POOL_SELECT_LATENCY;
+    g->bw.enabled = 1;
+    if (!g->bw_sel_iv_set && g->bw.selected_interval_s > g->bw.interval_s)
+        g->bw.selected_interval_s = g->bw.interval_s;
+    if (g->bw.strategy == POOL_BW_QUALIFY) {
+        if (!g->bw_min_set) g->bw.min_mbps = 50;
+        else if (g->bw.min_mbps < 1) return fail(why, n, "--bw-min-mbps with qualify must be at least 1");
+    }
+    if (g->bw.selected_interval_s > g->bw.interval_s)
+        return fail(why, n, "--bw-selected-interval must be at most --bw-interval");
+    if (g->bw.budget_mib < g->bw.sample_mib)
+        return fail(why, n, "--bw-budget-mib must be at least --bw-sample-mib");
+    return 0;
+}
+
 int opts_finish(struct opts *g, char *why, size_t n) {
     if (g->fallback_mark_set && !g->desync) return fail(why, n, "--desync-fallback-mark needs --desync");
     if (g->desync_strategies && !g->desync) return fail(why, n, "--desync-strategies needs --desync");
     if (g->fallback_mark_set && !g->fallback_mark) return fail(why, n, "--desync-fallback-mark must not be 0");
     if (g->check_status_set && !g->check_urls_n) return fail(why, n, "--check-status needs --check-url");
+    if (finish_bw(g, why, n)) return 2;
     if (g->select == POOL_SELECT_LATENCY) {
         if (!g->timeout_set) g->timeout_s = POOL_LAT_TIMEOUT_S;
         else if (g->timeout_s > 60) return fail(why, n, "--timeout with --select latency must be 1..60");
@@ -86,7 +114,7 @@ int opts_finish(struct opts *g, char *why, size_t n) {
         if (g->args_n || g->want_n || g->list || g->probe) return fail(why, n, "--desync takes no nodes");
         if (g->check_urls_n > 0 || g->check_status_set || g->select == POOL_SELECT_LATENCY ||
             g->selected_check_interval_s != 0 || g->tolerance_ms != POOL_TOLERANCE_MS ||
-            g->idle_timeout_set || probe_url())
+            g->idle_timeout_set || g->bw_any_set || g->interrupt_set || probe_url())
             return fail(why, n, "--desync has no nodes to check: selection and check options do not apply");
     } else if (g->control) {
         if (g->args_n) return fail(why, n, "--control takes nodes on stdin, not as arguments");

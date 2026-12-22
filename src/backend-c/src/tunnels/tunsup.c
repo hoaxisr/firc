@@ -163,7 +163,7 @@ struct firc_tunsup {
 };
 
 static void spawn(slot_t *sl);
-static bool device_busy(const slot_t *sl);
+static bool must_wait(const slot_t *sl);
 
 static void ungate(slot_t *sl)
 {
@@ -232,15 +232,19 @@ static firc_err_t copy_cfg(firc_tunnel_t *dst, const firc_tunnel_t *src)
     for (size_t i = 0; i < src->n_check_urls && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
         urls[i] = dup_or_null(src->check_urls[i], &ok);
     }
+    char *bw_url = dup_or_null(src->bw.url, &ok);
     if (!ok) {
+        free(bw_url);
         free_check_urls(urls, src->n_check_urls);
         free_src(v, src->n_src);
         return FIRC_ERR_NOMEM;
     }
     free_src(dst->src, dst->n_src);
     free_check_urls(dst->check_urls, dst->n_check_urls);
+    free(dst->bw.url);
     *dst = *src;
     dst->src = v;
+    dst->bw.url = bw_url;
     dst->n_check_urls = src->n_check_urls < FIRC_TUN_MAX_CHECK_URLS ? src->n_check_urls : FIRC_TUN_MAX_CHECK_URLS;
     memset(dst->check_urls, 0, sizeof dst->check_urls);
     memcpy(dst->check_urls, urls, sizeof urls);
@@ -370,6 +374,8 @@ static void slot_free(slot_t *sl)
     drop_timer(sl->s, &sl->restart_timer);
     free_src(sl->cfg.src, sl->cfg.n_src);
     free_check_urls(sl->cfg.check_urls, sl->cfg.n_check_urls);
+    free(sl->cfg.bw.url);
+    sl->cfg.bw.url = NULL;
     free(sl->ix);
     free(sl->map_want);
     free(sl->pin_want);
@@ -482,7 +488,7 @@ static void handle_exit(slot_t *sl, int code)
     exit_one(sl, code);
     for (size_t i = 0; i < s->n; i++) {
         slot_t *o = s->v[i];
-        if (o->deferred && o->pid <= 0 && !o->gone && o->cfg.enable && !device_busy(o)) {
+        if (o->deferred && o->pid <= 0 && !o->gone && o->cfg.enable && !must_wait(o)) {
             spawn(o);
         }
     }
@@ -993,7 +999,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
                             ev.kind == FIRC_TEV_NODE_UP || ev.kind == FIRC_TEV_NODE_DOWN || ev.kind == FIRC_TEV_CHECK ||
-                            ev.kind == FIRC_TEV_SVC)) {
+                            ev.kind == FIRC_TEV_SVC || ev.kind == FIRC_TEV_BW || ev.kind == FIRC_TEV_BW_NODE)) {
         return;
     }
     switch (ev.kind) {
@@ -1042,6 +1048,13 @@ static void on_out_line(const char *line, size_t len, void *ud)
         if (sl->cfg.desync) {
             return;
         }
+        break;
+    case FIRC_TEV_BW:
+    case FIRC_TEV_BW_NODE:
+        if (sl->cfg.desync) {
+            return;
+        }
+        ev.pos = pos_of(sl, ev.index);
         break;
     case FIRC_TEV_CLOSE:
     case FIRC_TEV_MISS:
@@ -1400,12 +1413,13 @@ static int start_child(firc_tunsup_t *s, const char *const argv[], pid_t *pid, i
     return 0;
 }
 
-static bool device_busy(const slot_t *sl)
+static bool must_wait(const slot_t *sl)
 {
     const firc_tunsup_t *s = sl->s;
     for (size_t i = 0; i < s->n; i++) {
         const slot_t *o = s->v[i];
-        if (o != sl && o->pid > 0 && firc_tundev_name_index(o->run_dev) == firc_tunnel_index(&sl->cfg)) {
+        if (o != sl && o->pid > 0 && (firc_tundev_name_index(o->run_dev) == firc_tunnel_index(&sl->cfg) ||
+                                      strcmp(o->cfg.id, sl->cfg.id) == 0)) {
             return true;
         }
     }
@@ -1417,9 +1431,9 @@ static void spawn_past(slot_t *sl, bool open)
     firc_tunsup_t *s = sl->s;
     const firc_tunnel_t *t = &sl->cfg;
     sl->net_owed = false;
-    sl->deferred = device_busy(sl);
+    sl->deferred = must_wait(sl);
     if (sl->deferred) {
-        firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous holder of the device to exit");
+        firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous process to exit");
         sl->st.why[0] = 0;
         sl->st.n_active = 0;
         set_status(sl, FIRC_TUN_ST_STARTING);
@@ -1471,18 +1485,28 @@ static void spawn_past(slot_t *sl, bool open)
     char sel_iv[16];
     char tolerance[16];
     char idle_tmo[16];
+    char bw_min[16];
+    char bw_tol[16];
+    char bw_iv[16];
+    char bw_tmo[16];
+    char bw_mib[16];
+    char bw_day[16];
+    char bw_conf[16];
+    char bw_sel_iv[16];
     char mark[16];
     char dfb_mark[16];
     char tcp_port[8];
     char tcp_pool[24];
+    char uplink[sizeof t->uplink_ref + 8];
     char mem[PATH_MAX];
-    if (t->desync) {
-        if (!firc_tunnel_desync_path(t->id, mem, sizeof mem)) {
-            firc_log_from(FIRC_LOG_ERROR, t->device, "the desync memory path is too long, not started");
-            sl->st.n_active = 0;
-            set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
-            return;
-        }
+    bool bw = !t->desync && t->bw.url != NULL && t->bw.url[0] != '\0';
+    if ((t->desync && !firc_tunnel_desync_path(t->id, mem, sizeof mem)) ||
+        (bw && !firc_tunnel_bw_path(t->id, mem, sizeof mem))) {
+        firc_log_from(FIRC_LOG_ERROR, t->device, "the %s memory path is too long, not started",
+                      bw ? "bandwidth" : "desync");
+        sl->st.n_active = 0;
+        set_status(sl, FIRC_TUN_ST_BAD_CONFIG);
+        return;
     }
     snprintf(tcp_port, sizeof tcp_port, "%u", (unsigned)firc_tunnel_tcp_port(t));
     snprintf(tcp_pool, sizeof tcp_pool, "%u.%u.%u.%u/%u", s->tcp_pool[0], s->tcp_pool[1], s->tcp_pool[2],
@@ -1494,9 +1518,20 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(sel_iv, sizeof sel_iv, "%d", t->selected_check_interval_s);
     snprintf(tolerance, sizeof tolerance, "%d", t->tolerance_ms);
     snprintf(idle_tmo, sizeof idle_tmo, "%d", t->idle_timeout_s);
+    snprintf(bw_min, sizeof bw_min, "%d", t->bw.min_mbps);
+    snprintf(bw_tol, sizeof bw_tol, "%d", t->bw.speed_tolerance);
+    snprintf(bw_iv, sizeof bw_iv, "%d", t->bw.interval_s);
+    snprintf(bw_tmo, sizeof bw_tmo, "%d", t->bw.timeout_s);
+    snprintf(bw_mib, sizeof bw_mib, "%d", t->bw.sample_mib);
+    snprintf(bw_day, sizeof bw_day, "%d", t->bw.budget_mib);
+    snprintf(bw_conf, sizeof bw_conf, "%d", t->bw.confirmations);
+    snprintf(bw_sel_iv, sizeof bw_sel_iv, "%d", t->bw.selected_interval_s);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)sl->mark);
     snprintf(dfb_mark, sizeof dfb_mark, "0x%x", (unsigned)sl->dfb_mark);
-    const char *argv[80];
+    snprintf(uplink, sizeof uplink, "%s%s",
+             t->uplink == FIRC_UPLINK_IFACE ? "iface:" : t->uplink == FIRC_UPLINK_TUNNEL ? "tunnel:" : "auto",
+             t->uplink_ref);
+    const char *argv[96];
     size_t a = 0;
     argv[a++] = s->binary;
     argv[a++] = "--control";
@@ -1531,6 +1566,26 @@ static void spawn_past(slot_t *sl, bool open)
         if (t->idle_timeout_set) {
             argv[a++] = "--idle-timeout";
             argv[a++] = idle_tmo;
+        }
+        if (t->interrupt[0] != '\0' && strcmp(t->interrupt, "dead") != 0) {
+            argv[a++] = "--interrupt";
+            argv[a++] = t->interrupt;
+        }
+        if (bw) {
+            const char *const pairs[][2] = {
+                {"--bw-url", t->bw.url},          {"--bw-strategy", t->bw.strategy},
+                {"--bw-min-mbps", bw_min},        {"--bw-speed-tolerance", bw_tol},
+                {"--bw-interval", bw_iv},         {"--bw-timeout", bw_tmo},
+                {"--bw-sample-mib", bw_mib},      {"--bw-budget-mib", bw_day},
+                {"--bw-confirmations", bw_conf},  {"--bw-selected-interval", bw_sel_iv},
+                {t->bw.adaptive ? "--bw-adaptive" : NULL, NULL},
+                {"--bw-mem", mem},                {"--bw-uplink", uplink},
+            };
+            for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+                for (size_t k = 0; k < 2 && pairs[i][k] != NULL; k++) {
+                    argv[a++] = pairs[i][k];
+                }
+            }
         }
         argv[a++] = "-t";
         argv[a++] = timeout;
@@ -1587,6 +1642,7 @@ static void spawn_past(slot_t *sl, bool open)
             argv[a++] = dfb_mark;
         }
     }
+    assert(a < sizeof argv / sizeof argv[0]);
     argv[a] = NULL;
 
     sl->st.n_active = 0;

@@ -63,6 +63,9 @@ typedef struct rec {
     const firc_tunnels_t *next2;
     int down_pos[16];
     int n_down;
+    int bw_pos[8];
+    int n_bw;
+    int n_bw_state;
     int check_pos[8];
     bool check_ok[8];
     int check_hs[8];
@@ -271,6 +274,10 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
         r->n_nup += ev->kind == FIRC_TEV_NODE_UP ? 1 : 0;
         if (ev->kind == FIRC_TEV_NODE_DOWN && r->n_down < 16) {
             r->down_pos[r->n_down++] = ev->pos;
+        }
+        r->n_bw_state += ev->kind == FIRC_TEV_BW ? 1 : 0;
+        if (ev->kind == FIRC_TEV_BW_NODE && r->n_bw < 8) {
+            r->bw_pos[r->n_bw++] = ev->pos;
         }
         if (ev->kind == FIRC_TEV_CHECK && r->n_check < 8) {
             r->check_pos[r->n_check] = ev->pos;
@@ -2127,6 +2134,63 @@ TEST check_events_before_ready_reach_the_list_positions(void)
     ASSERT_STR_EQ("refused", r.check_why[1]);
     ASSERT_EQ(-1, r.check_pos[2]);
     ASSERT_EQ(1, r.n_ready);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_bw_node_event_maps_its_index_to_the_sent_position(void)
+{
+    env_setup("early");
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"bw_node\",\"index\":1,\"node\":\"y\",\"mbps\":9.5,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":0}\n"
+           "{\"type\":\"bw_node\",\"index\":9,\"node\":\"q\",\"mbps\":9.5,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":0}",
+           1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT_EQ(2, r.n_bw);
+    ASSERT_EQ(2, r.bw_pos[0]);
+    ASSERT_EQ(-1, r.bw_pos[1]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST bandwidth_events_of_a_terminating_child_are_dropped(void)
+{
+    env_setup("runs");
+    setenv("FAKE_STUBBORN_DEV", "tunvless0", 1);
+    setenv("FAKE_RUN_1",
+           "{\"type\":\"ready\",\"dev\":\"tunvless0\"}\n"
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":1}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":1,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":0}\n"
+           "sleep 1\n"
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":2}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":2,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":0}\n"
+           "exit 0",
+           1);
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 400);
+    ASSERT_EQ(1, r.n_bw_state);
+    ASSERT_EQ(1, r.n_bw);
+    t.enable = false;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 1500);
+    ASSERT_EQ(FIRC_TUN_ST_OFF, state_of(r.s, "a").status);
+    ASSERT_EQ(1, r.n_bw_state);
+    ASSERT_EQ(1, r.n_bw);
     rec_close(&r);
     ASSERT(no_children());
     env_teardown();
@@ -6683,6 +6747,240 @@ TEST tunsup_order_idle_zero_and_latency_defaults_argv(void)
     PASS();
 }
 
+static firc_tun_bw_t bw_defaults(const char *url)
+{
+    return (firc_tun_bw_t){.url = strdup(url), .strategy = "throughput", .speed_tolerance = 20, .interval_s = 21600,
+                           .timeout_s = 10, .sample_mib = 8, .budget_mib = 256, .confirmations = 2,
+                           .selected_interval_s = 600};
+}
+
+TEST tunsup_bw_and_interrupt_argv_and_events(void)
+{
+    env_setup("nodes");
+    log_to_file();
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"active\",\"nodes\":[\"x\"]}\n"
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":0}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":120.5,\"bytes\":4194304,\"admitted\":true,\"why\":\"\",\"age\":0}",
+           1);
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.tolerance_ms = 50;
+    strcpy(t.interrupt, "degraded");
+    t.bw.url = strdup("http://cdn.test/probe.bin");
+    strcpy(t.bw.strategy, "qualify");
+    t.bw.min_mbps = 75;
+    t.bw.min_set = true;
+    t.bw.speed_tolerance = 15;
+    t.bw.interval_s = 3600;
+    t.bw.timeout_s = 12;
+    t.bw.sample_mib = 16;
+    t.bw.budget_mib = 512;
+    t.bw.confirmations = 3;
+    t.bw.adaptive = true;
+    t.bw.selected_interval_s = 300;
+    t.bw.sel_iv_set = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[1024];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n--interrupt\ndegraded\n"
+                  "--bw-url\nhttp://cdn.test/probe.bin\n--bw-strategy\nqualify\n"
+                  "--bw-min-mbps\n75\n--bw-speed-tolerance\n15\n--bw-interval\n3600\n"
+                  "--bw-timeout\n12\n--bw-sample-mib\n16\n--bw-budget-mib\n512\n--bw-confirmations\n3\n"
+                  "--bw-selected-interval\n300\n--bw-adaptive\n"
+                  "--bw-mem\n" FIRC_TUNNELS_CACHE_DIR "/a.bw\n--bw-uplink\nauto\n-t\n5\n",
+                  buf);
+    free(t.bw.url);
+    t.bw.url = NULL;
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT(strstr(log, "unreadable event") == NULL);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_bandwidth_tunnel_gets_every_value_its_memory_and_its_uplink(void)
+{
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.tolerance_ms = 50;
+    strcpy(t.interrupt, "dead");
+    t.uplink = FIRC_UPLINK_IFACE;
+    strcpy(t.uplink_ref, "wg0");
+    t.bw = bw_defaults("https://cdn.test/p.bin");
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[1024];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
+                  "--silence\n10\n--select\nlatency\n--bw-url\nhttps://cdn.test/p.bin\n"
+                  "--bw-strategy\nthroughput\n--bw-min-mbps\n0\n--bw-speed-tolerance\n20\n"
+                  "--bw-interval\n21600\n--bw-timeout\n10\n--bw-sample-mib\n8\n--bw-budget-mib\n256\n"
+                  "--bw-confirmations\n2\n--bw-selected-interval\n600\n"
+                  "--bw-mem\n" FIRC_TUNNELS_CACHE_DIR "/a.bw\n--bw-uplink\niface:wg0\n-t\n5\n",
+                  buf);
+    free(t.bw.url);
+    t.bw.url = NULL;
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_bandwidth_memory_path_that_does_not_fit_starts_nothing(void)
+{
+    env_setup("ok");
+    static char dir[PATH_MAX + 1];
+    memset(dir, 'x', PATH_MAX);
+    dir[0] = '/';
+    setenv("FIRC_TUNNELS_CACHE_DIR", dir, 1);
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    t.bw = bw_defaults("https://cdn.test/p.bin");
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_TUN_ST_BAD_CONFIG, state_of(r.s, "a").status);
+    char buf[64];
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_STR_EQ("", buf);
+    free(t.bw.url);
+    rec_close(&r);
+    unsetenv("FIRC_TUNNELS_CACHE_DIR");
+    env_teardown();
+    PASS();
+}
+
+TEST the_longest_argv_fits(void)
+{
+    env_setup("ok");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    strcpy(t.select, "latency");
+    t.selected_check_interval_s = 15;
+    t.tolerance_ms = 80;
+    t.failback = true;
+    t.idle_timeout_set = true;
+    strcpy(t.interrupt, "degraded");
+    t.bw = bw_defaults("https://cdn.test/p.bin");
+    t.bw.adaptive = true;
+    t.insecure = true;
+    strcpy(t.ca, "/opt/ca.pem");
+    strcpy(t.fingerprint, "firefox");
+    t.kernel_tcp = true;
+    char *urls[FIRC_TUN_MAX_CHECK_URLS];
+    for (size_t i = 0; i < FIRC_TUN_MAX_CHECK_URLS; i++) {
+        urls[i] = "http://check.test/";
+        t.check_urls[i] = urls[i];
+    }
+    t.n_check_urls = FIRC_TUN_MAX_CHECK_URLS;
+    strcpy(t.check_status, "200-299");
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    uint32_t mark = 0x10000;
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_tcp_pool(r.s, (const uint8_t[4]){198, 18, 0, 0}, 15);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, &mark, NULL));
+    run_ms(&r, 700);
+    char buf[4096];
+    read_file(g_argv, buf, sizeof buf);
+    size_t n = 0;
+    for (const char *p = buf; *p != 0; p++) {
+        n += *p == '\n';
+    }
+    ASSERT_EQ_FMT((size_t)80, n, "%zu");
+    ASSERT(strstr(buf, "--check-status\n200-299\n") != NULL);
+    free(t.bw.url);
+    t.bw.url = NULL;
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_restart_spawns_after_the_old_child_is_reaped(void)
+{
+    env_setup("stubborn");
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t was, now;
+    tun_init(&was, "a", 0, links, 1);
+    tun_init(&now, "a", 1, links, 1);
+    firc_tunnels_t set = {.t = &was, .n = 1};
+    firc_tunnels_t none = {0};
+    firc_tunnels_t again = {.t = &now, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 200);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &none, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &again, NULL, NULL));
+    run_ms(&r, 500);
+    char buf[512];
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(0, count_starts(buf, "tunvless1"));
+    run_ms(&r, 1200);
+    read_file(g_starts, buf, sizeof buf);
+    ASSERT_EQ(1, count_starts(buf, "tunvless1"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_desync_tunnel_drops_bandwidth_events_quietly(void)
+{
+    static rec_t r;
+    env_setup("desync");
+    log_to_file();
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":0}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"x\",\"mbps\":12.0,\"bytes\":1048576,\"admitted\":false,\"why\":\"\",\"age\":0}",
+           1);
+    firc_tunnel_t d;
+    memset(&d, 0, sizeof d);
+    strcpy(d.id, "d");
+    strcpy(d.device, "tunvless0");
+    d.enable = true;
+    d.desync = true;
+    firc_tunnels_t dset = {.t = &d, .n = 1};
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &dset, NULL, NULL));
+    run_ms(&r, 700);
+    ASSERT_EQ(1, r.n_ready);
+    ASSERT_EQ(0, r.n_bw_state);
+    ASSERT_EQ(0, r.n_bw);
+    rec_close(&r);
+    log_done();
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT(strstr(log, "unreadable event") == NULL);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -6762,6 +7060,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_child_that_closed_stdin_is_restarted_for_new_nodes);
     RUN_TEST(a_full_pin_table_restarts_the_child_once);
     RUN_TEST(check_events_before_ready_reach_the_list_positions);
+    RUN_TEST(a_bw_node_event_maps_its_index_to_the_sent_position);
+    RUN_TEST(bandwidth_events_of_a_terminating_child_are_dropped);
     RUN_TEST(indexes_name_positions_in_the_list_last_sent);
     RUN_TEST(an_empty_active_list_means_no_live_node);
     RUN_TEST(a_node_table_past_its_cap_restarts_instead);
@@ -6874,5 +7174,11 @@ int main(int argc, char **argv)
     RUN_TEST(tunsup_svc_refuses_a_desync_tunnel_and_bad_sets);
     RUN_TEST(tunsup_latency_multi_url_and_idle_argv);
     RUN_TEST(tunsup_order_idle_zero_and_latency_defaults_argv);
+    RUN_TEST(tunsup_bw_and_interrupt_argv_and_events);
+    RUN_TEST(a_bandwidth_tunnel_gets_every_value_its_memory_and_its_uplink);
+    RUN_TEST(a_bandwidth_memory_path_that_does_not_fit_starts_nothing);
+    RUN_TEST(the_longest_argv_fits);
+    RUN_TEST(a_restart_spawns_after_the_old_child_is_reaped);
+    RUN_TEST(a_desync_tunnel_drops_bandwidth_events_quietly);
     GREATEST_MAIN_END();
 }

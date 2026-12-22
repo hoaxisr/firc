@@ -52,6 +52,8 @@ typedef enum {
     FIRC_TEV_SVC,
     FIRC_TEV_PINS,
     FIRC_TEV_PINLOST,
+    FIRC_TEV_BW,
+    FIRC_TEV_BW_NODE,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -103,6 +105,13 @@ typedef struct {
     bool svc_ok;
     char pin_id[FIRC_DSY_STRATEGY_MAX + 1];
     bool pin_quic;
+    bool bw_running;
+    char bw_mode[16];
+    double bw_mbps;
+    uint64_t bw_bytes;
+    bool bw_admitted;
+    uint32_t bw_age_s;
+    uint64_t bw_spent;
 } firc_tev_t;
 
 void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);

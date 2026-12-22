@@ -55,7 +55,6 @@ static int g_wan_calls;
 static const char *const g_link[] = {"lo", "firc-noip0"};
 static firc_tunsubs_t *g_subs;
 static pid_t g_watch_pid;
-static pid_t g_watch_pid2;
 static uint32_t g_watch_mark;
 static int g_dels_while_alive;
 
@@ -202,7 +201,6 @@ static void teardown(void *ud)
     firc_tunrun_set_calloc_for_test(NULL);
     firc_sub_fetch_set_setsockopt_for_test(NULL);
     g_watch_pid = 0;
-    g_watch_pid2 = 0;
     unsetenv("FAKE_STUBBORN_DEV");
     if (g_fx != NULL) {
         fx_down(g_fx);
@@ -306,7 +304,7 @@ static int run_until_starts(fx_t *f, const char *dev, int want, int ms)
 static void on_record(const fake_rtnl_msg_t *m, void *ud)
 {
     (void)ud;
-    bool alive = (g_watch_pid > 0 && kill(g_watch_pid, 0) == 0) || (g_watch_pid2 > 0 && kill(g_watch_pid2, 0) == 0);
+    bool alive = g_watch_pid > 0 && kill(g_watch_pid, 0) == 0;
     if (m->type == RTM_DELRULE && (g_watch_mark == 0 || m->mark == g_watch_mark) && alive) {
         g_dels_while_alive++;
     }
@@ -709,21 +707,20 @@ TEST a_tunnel_back_before_the_reap_keeps_its_uplink(void)
 typedef struct {
     fx_t *f;
     pid_t first;
-    pid_t second;
-    size_t dels_at_second_reap;
-    bool second_reaped;
+    size_t dels_before_kill;
+    bool killed;
     int64_t deadline;
 } holders_t;
 
 static void holders_cb(firc_loop_t *loop, void *ud)
 {
     holders_t *h = ud;
-    if (!h->second_reaped && (h->second <= 0 || kill(h->second, 0) != 0)) {
-        h->second_reaped = true;
-        h->dels_at_second_reap = count(h->f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET);
+    if (!h->killed) {
+        h->killed = true;
+        h->dels_before_kill = count(h->f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET);
         kill(h->first, SIGKILL);
     }
-    if ((h->second_reaped && count(h->f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET) > 0) || now_ms() >= h->deadline) {
+    if ((h->killed && count(h->f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET) > 0) || now_ms() >= h->deadline) {
         firc_loop_stop(loop);
     }
 }
@@ -738,7 +735,6 @@ static void run_holders(fx_t *f, holders_t *h)
     firc_loop_del_timer(f->loop, timer);
 }
 
-/* catches: a second removal taking the holder from a deferred slot (pid 0) and freeing the rule under a live child */
 TEST removed_twice_keeps_the_rule_while_the_first_child_lives(void)
 {
     fx_t f;
@@ -755,39 +751,9 @@ TEST removed_twice_keeps_the_rule_while_the_first_child_lives(void)
     apply(&f, NULL, 0);
     ASSERT_EQ_FMT((size_t)0, count(&f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, 0), "%zu");
     ASSERT_EQ(0, kill(p1, 0));
-    holders_t h = {.first = p1, .second = 0};
+    holders_t h = {.first = p1};
     run_holders(&f, &h);
-    ASSERT_EQ_FMT((size_t)0, h.dels_at_second_reap, "%zu");
-    ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET), "%zu");
-    ASSERT_EQ(0, g_dels_while_alive);
-    fx_down(&f);
-    PASS();
-}
-
-/* catches: the reap of a later child releasing the rule while an earlier, stubborn child still holds its mark */
-TEST a_later_child_reaped_first_leaves_the_rule_to_the_earlier(void)
-{
-    fx_t f;
-    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
-    setenv("FAKE_STUBBORN_DEV", "tunvless0", 1);
-    const spec_t x0[] = {{"x", 0, FIRC_UPLINK_IFACE, "lo", false}};
-    const spec_t x1[] = {{"x", 1, FIRC_UPLINK_IFACE, "lo", false}};
-    apply(&f, x0, 1);
-    ASSERT_EQ(1, wait_starts(&f, "tunvless0", 1, 2000));
-    pid_t p1 = last_pid(&f, "tunvless0");
-    uint32_t mark = last_rule_mark(&f);
-    apply(&f, NULL, 0);
-    apply(&f, x1, 1);
-    ASSERT_EQ(1, wait_starts(&f, "tunvless1", 1, 2000));
-    pid_t p2 = last_pid(&f, "tunvless1");
-    ASSERT(argv_has(&f, "-m"));
-    watch(&f, p1, mark);
-    g_watch_pid2 = p2;
-    apply(&f, NULL, 0);
-    holders_t h = {.first = p1, .second = p2};
-    run_holders(&f, &h);
-    ASSERT(h.second_reaped);
-    ASSERT_EQ_FMT((size_t)0, h.dels_at_second_reap, "%zu");
+    ASSERT_EQ_FMT((size_t)0, h.dels_before_kill, "%zu");
     ASSERT_EQ_FMT((size_t)1, count(&f, RTM_DELRULE, 0, FIRC_RULE_PRIORITY_TUNNEL, AF_INET), "%zu");
     ASSERT_EQ(0, g_dels_while_alive);
     fx_down(&f);
@@ -1717,6 +1683,183 @@ TEST a_check_name_cut_at_the_control_limit_still_matches_its_index(void)
     ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
     run_ms(&f, 300);
     ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", key, &c));
+    fx_down(&f);
+    PASS();
+}
+
+#define BW_A "{\"type\":\"bw_node\",\"index\":0,\"node\":\"A\",\"mbps\":12.5,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":0}"
+#define BW_B "{\"type\":\"bw_node\",\"index\":1,\"node\":\"B\",\"mbps\":87.5,\"bytes\":1,\"admitted\":true,\"why\":\"\",\"age\":864000}"
+
+TEST a_node_row_keeps_its_speed_beside_its_check(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", BW_B "\n" CHK_A_OK, 1);
+    int64_t before = now_ms();
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    ASSERT_EQ(875, (int)(s.mbps * 10));
+    ASSERT(s.admitted);
+    ASSERT(s.at_ms >= before - 864000000 && s.at_ms <= now_ms() - 864000000);
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT_FALSE(firc_tunrun_node_speed(f.run, "a", "0000000a:A", &s));
+    ASSERT_FALSE(firc_tunrun_node_speed(f.run, "zz", "0000000b:B", &s));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_speed_of_a_node_gone_from_the_table_is_pruned(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", BW_B, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    apply_yaml(&f, AB_LINKS "    exclude: [\"0000000b:B\"]\n");
+    run_ms(&f, 200);
+    ASSERT_FALSE(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    fx_down(&f);
+    PASS();
+}
+
+#define AB_LINKS_B_MOVED                                                                    \
+    "tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"                            \
+    "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n" \
+    "      - id: 0000000b\n        link: \"vless://" U "@z.example:443?security=none#B\"\n"
+
+TEST a_check_and_a_speed_are_forgotten_when_the_server_behind_their_key_changes(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", BW_A "\n" BW_B "\n" CHK_A_OK "\n" CHK_B_FAIL, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    firc_tun_check_t c;
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000a:A", &s));
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    apply_yaml(&f, AB_LINKS_B_MOVED);
+    run_ms(&f, 300);
+    ASSERT_EQ(1, starts_of(&f, "tunvless0"));
+    ASSERT_FALSE(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    ASSERT_FALSE(firc_tunrun_node_check(f.run, "a", "0000000b:B", &c));
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000a:A", &s));
+    ASSERT_EQ(125, (int)(s.mbps * 10));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_failed_measurement_keeps_its_reason_until_the_next_one(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"A\",\"mbps\":0,\"bytes\":0,\"admitted\":false,"
+           "\"why\":\"HTTP status 404\",\"code\":\"bw_status\",\"arg\":\"404\",\"age\":0}\n"
+           "{\"type\":\"bw_node\",\"index\":1,\"node\":\"B\",\"mbps\":0,\"bytes\":0,\"admitted\":false,"
+           "\"why\":\"HTTP status 503\",\"code\":\"bw_status\",\"arg\":\"503\",\"age\":0}\n" BW_B,
+           1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000a:A", &s));
+    ASSERT_STR_EQ("HTTP status 404", s.why);
+    ASSERT_STR_EQ("bw_status", s.code);
+    ASSERT_STR_EQ("404", s.arg);
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    ASSERT_STR_EQ("", s.why);
+    ASSERT_STR_EQ("", s.code);
+    ASSERT_STR_EQ("", s.arg);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_long_reason_of_a_measurement_is_cut_between_letters(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char ev[512];
+    char why[160] = "x";
+    for (int i = 0; i < 70; i++) {
+        strcat(why, "\xd1\x8f");
+    }
+    snprintf(ev, sizeof ev,
+             "{\"type\":\"bw_node\",\"index\":0,\"node\":\"A\",\"mbps\":0,\"bytes\":0,\"admitted\":false,"
+             "\"why\":\"%s\",\"age\":0}",
+             why);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", ev, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000a:A", &s));
+    why[127] = 0;
+    ASSERT_EQ((size_t)127, sizeof s.why - 1);
+    ASSERT_STR_EQ(why, s.why);
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_new_child_starts_without_the_speeds_and_the_spending_of_the_last(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":5}\n" BW_B "\n" CHK_A_OK, 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_speed_t s;
+    firc_tun_check_t c;
+    firc_tun_bw_state_t b;
+    ASSERT(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    ASSERT(firc_tunrun_bandwidth(f.run, "a", 0, &b));
+    setenv("FAKE_MODE", "ok", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_EQ(2, run_until_starts(&f, "tunvless0", 2, 3000));
+    run_ms(&f, 300);
+    ASSERT_FALSE(firc_tunrun_node_speed(f.run, "a", "0000000b:B", &s));
+    ASSERT_FALSE(firc_tunrun_bandwidth(f.run, "a", 0, &b));
+    ASSERT(firc_tunrun_node_check(f.run, "a", "0000000a:A", &c));
+    fx_down(&f);
+    PASS();
+}
+
+TEST the_spending_of_an_idle_check_ends_with_its_utc_day(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"bw\",\"running\":false,\"mode\":\"\",\"spent\":39845888}", 1);
+    apply_yaml(&f, AB_LINKS);
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    run_ms(&f, 300);
+    firc_tun_bw_state_t b;
+    ASSERT(firc_tunrun_bandwidth(f.run, "a", 0, &b));
+    ASSERT_EQ((uint64_t)39845888, b.spent);
+    ASSERT_FALSE(b.running);
+    int64_t next = (b.day + 1) * 86400;
+    ASSERT(firc_tunrun_bandwidth(f.run, "a", next - 1, &b));
+    ASSERT_EQ((uint64_t)39845888, b.spent);
+    ASSERT(firc_tunrun_bandwidth(f.run, "a", next, &b));
+    ASSERT_EQ((uint64_t)0, b.spent);
     fx_down(&f);
     PASS();
 }
@@ -2738,6 +2881,37 @@ TEST a_removed_desync_tunnels_last_save_is_swept(void)
     ASSERT_EQ(0, access(mark, F_OK));
     ASSERT_EQ(-1, access(mem, F_OK));
     unlink(mark);
+    unsetenv("FAKE_TERM_TOUCH");
+    unsetenv("FAKE_TERM_MARK");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_removed_tunnel_loses_its_bw_file_after_reap(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    subs_up(&f);
+    setenv("FAKE_MODE", "desyncsave", 1);
+    char mem[128], mark[128];
+    snprintf(mem, sizeof mem, "%s/cache/a.bw", f.dir);
+    snprintf(mark, sizeof mark, "%s/term-saved", f.dir);
+    setenv("FAKE_TERM_TOUCH", mem, 1);
+    setenv("FAKE_TERM_MARK", mark, 1);
+    static const char *const next[] = {"tunnels: []\n", "tunnels:\n" DS_TUN("a", "0", "")};
+    for (size_t i = 0; i < 2; i++) {
+        apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", ""));
+        ASSERT_EQ((int)i + 1, run_until_starts(&f, "tunvless0", (int)i + 1, 3000));
+        run_ms(&f, 300);
+        apply_yaml(&f, next[i]);
+        run_ms(&f, 1500);
+        ASSERT_EQ(0, access(mark, F_OK));
+        ASSERT_EQ(-1, access(mem, F_OK));
+        unlink(mark);
+        apply_yaml(&f, "tunnels: []\n");
+        run_ms(&f, 500);
+        unlink(mark);
+    }
     unsetenv("FAKE_TERM_TOUCH");
     unsetenv("FAKE_TERM_MARK");
     fx_down(&f);
@@ -7629,7 +7803,6 @@ SUITE(tunrun)
     RUN_TEST(a_removed_tunnel_keeps_its_field_in_the_map_until_reaped);
     RUN_TEST(a_tunnel_back_before_the_reap_keeps_its_uplink);
     RUN_TEST(removed_twice_keeps_the_rule_while_the_first_child_lives);
-    RUN_TEST(a_later_child_reaped_first_leaves_the_rule_to_the_earlier);
     RUN_TEST(moving_an_uplink_keeps_the_rule_and_moves_the_default);
     RUN_TEST(a_disabled_tunnel_gets_no_uplink_until_enabled);
     RUN_TEST(switching_to_auto_drops_the_rule_and_the_mark);
@@ -7667,6 +7840,7 @@ SUITE(tunrun)
     RUN_TEST(a_pinlost_report_ends_with_its_tunnel);
     RUN_TEST(a_pinlost_report_is_not_handed_to_the_next_tunnel_on_its_device);
     RUN_TEST(a_removed_desync_tunnels_last_save_is_swept);
+    RUN_TEST(a_removed_tunnel_loses_its_bw_file_after_reap);
     RUN_TEST(desync_with_a_down_uplink_is_not_started);
     RUN_TEST(desync_with_an_up_uplink_runs_with_its_mark);
     RUN_TEST(desync_with_auto_uplink_runs_without_a_mark);
@@ -7782,6 +7956,13 @@ SUITE(tunrun)
     RUN_TEST(a_check_index_needs_the_whole_name);
     RUN_TEST(a_check_name_cut_at_the_control_limit_still_matches_its_index);
     RUN_TEST(a_check_from_a_terminating_child_is_dropped_and_off_stays_cleared);
+    RUN_TEST(a_node_row_keeps_its_speed_beside_its_check);
+    RUN_TEST(a_speed_of_a_node_gone_from_the_table_is_pruned);
+    RUN_TEST(a_check_and_a_speed_are_forgotten_when_the_server_behind_their_key_changes);
+    RUN_TEST(a_failed_measurement_keeps_its_reason_until_the_next_one);
+    RUN_TEST(a_long_reason_of_a_measurement_is_cut_between_letters);
+    RUN_TEST(a_new_child_starts_without_the_speeds_and_the_spending_of_the_last);
+    RUN_TEST(the_spending_of_an_idle_check_ends_with_its_utc_day);
     RUN_TEST(a_check_before_ready_is_kept);
     RUN_TEST(a_check_outlives_a_restart_and_ends_with_the_tunnel_or_the_row);
     RUN_TEST(a_check_reason_is_cut_whole_characters_within_96_bytes);

@@ -41,6 +41,12 @@ static const char *const NAMES[CK_N] = {
     [CK_VENC] = "venc",
     [CK_QUIC] = "quic",
     [CK_LOCAL] = "local",
+    [CK_BW_STATUS] = "bw_status",
+    [CK_BW_LIMITED] = "bw_limited",
+    [CK_BW_NO_ANSWER] = "bw_no_answer",
+    [CK_BW_INCOMPLETE] = "bw_incomplete",
+    [CK_BW_FAILED] = "bw_failed",
+    [CK_BW_TLS] = "bw_tls",
 };
 
 static __thread struct ck g_slot;

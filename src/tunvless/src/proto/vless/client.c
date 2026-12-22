@@ -677,6 +677,11 @@ static void vsvc_close(void *u) {
     free(s);
 }
 
+static size_t vsvc_unread(void *u) {
+    struct vsvc *s = u;
+    return s->n - s->off + tls13_buffered(&s->c.link.tls) + svc_fd_unread(transport_fd(&s->c));
+}
+
 static int vsvc_failed(void *u) { return ((struct vsvc *)u)->rejected; }
 
 int vless_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
@@ -731,6 +736,7 @@ int vless_svc_open_ex(const struct vless_node *n, const char *host, uint16_t por
     out->io = (struct tls13_io){ .rd = vsvc_rd, .wr = vsvc_wr, .u = s };
     out->close = vsvc_close;
     out->node_failed = vsvc_failed;
+    out->unread = vsvc_unread;
     out->u = s;
     out->stop = stop;
     out->stop_u = stop_u;

@@ -143,6 +143,27 @@ typedef struct {
 
 bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out);
 
+typedef struct {
+    double mbps;
+    bool admitted;
+    int64_t at_ms;
+    char why[128];
+    char code[24];
+    char arg[64];
+} firc_tun_speed_t;
+
+bool firc_tunrun_node_speed(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_speed_t *out);
+
+typedef struct {
+    bool have;
+    bool running;
+    char mode[16];
+    uint64_t spent;
+    int64_t day;
+} firc_tun_bw_state_t;
+
+bool firc_tunrun_bandwidth(const firc_tunrun_t *t, const char *id, int64_t wall_s, firc_tun_bw_state_t *out);
+
 /* False when id is not configured; mark is its uplink mark (0 for auto), held while a child runs with it. */
 bool firc_tunrun_mark_of(const firc_tunrun_t *t, const char *id, uint32_t *mark, bool *held);
 

@@ -26,6 +26,7 @@ static const char *const NAMES[] = {
     "vless_no_data", "hy2_no_answer", "hy2_auth", "hy2_auth_timeout", "quic_closed", "tt_auth",
     "tt_connect_timeout", "target_unreachable", "target_no_data", "check_url", "check_url_not_http",
     "check_url_no_tls", "closed", "bad_link", "unproven", "tls", "h2", "finalmask", "venc", "quic", "local",
+    "bw_status", "bw_limited", "bw_no_answer", "bw_incomplete", "bw_failed", "bw_tls",
 };
 
 static struct vless_node g_reality, g_tls;
@@ -42,8 +43,8 @@ static void row(const char *what, int rc, const struct vless_node *n, const char
 }
 
 static void names_follow_the_table(void) {
-    check("37 names", 37, (long)(sizeof NAMES / sizeof NAMES[0]));
-    check("CK_N is 37", 37, CK_N);
+    check("43 names", 43, (long)(sizeof NAMES / sizeof NAMES[0]));
+    check("CK_N is 43", 43, CK_N);
     for (int i = 0; i < CK_N; i++) {
         char w[64];
         snprintf(w, sizeof w, "name %d", i);

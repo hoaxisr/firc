@@ -1186,6 +1186,11 @@ static int tsvc_failed(void *u) {
     return t->x->state != XC_LIVE && t->x->rc != 0;
 }
 
+static size_t tsvc_unread(void *u) {
+    const struct tsvc *t = u;
+    return (size_t)t->x->held_n + tls13_buffered(&t->x->link.tls) + svc_fd_unread(t->x->link.fd);
+}
+
 int tt_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
                    svc_stop_fn stop, void *stop_u, int *hs_ms, struct svc_stream *out, char *why, size_t why_n) {
     if (hs_ms) *hs_ms = -1;
@@ -1254,6 +1259,7 @@ int tt_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, 
     out->io = (struct tls13_io){ .rd = tsvc_rd, .wr = tsvc_wr, .u = t };
     out->close = tsvc_close;
     out->node_failed = tsvc_failed;
+    out->unread = tsvc_unread;
     out->u = t;
     out->stop = stop;
     out->stop_u = stop_u;

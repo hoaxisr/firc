@@ -995,11 +995,11 @@ static bool is_key_name(const char *name)
     return n == 16;
 }
 
-static bool desync_kept(const firc_tunnels_t *all, const char *id, size_t len)
+static bool memory_kept(const firc_tunnels_t *all, bool desync, const char *id, size_t len)
 {
     for (size_t i = 0; i < all->n; i++) {
         const firc_tunnel_t *tun = &all->t[i];
-        if (tun->desync && strlen(tun->id) == len && strncmp(tun->id, id, len) == 0) {
+        if (tun->desync == desync && strlen(tun->id) == len && strncmp(tun->id, id, len) == 0) {
             return true;
         }
     }
@@ -1017,19 +1017,15 @@ static bool pid_alive(const char *digits)
     return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
-static bool desync_stale(const firc_tunnels_t *all, const char *name)
+static bool memory_stale(const firc_tunnels_t *all, bool desync, const char *ext, const char *name)
 {
-    static const char mark[] = ".desync.tmp.";
+    char mark[16];
+    size_t n = strlen(name), nm = (size_t)snprintf(mark, sizeof mark, "%s.tmp.", ext), ne = strlen(ext);
     const char *tmp = strstr(name, mark);
     if (tmp != NULL) {
-        return tmp == name || !pid_alive(tmp + sizeof mark - 1);
+        return tmp == name || !pid_alive(tmp + nm);
     }
-    size_t n = strlen(name);
-    static const char ext[] = ".desync";
-    if (n <= sizeof ext - 1 || strcmp(name + n - (sizeof ext - 1), ext) != 0) {
-        return false;
-    }
-    return !desync_kept(all, name, n - (sizeof ext - 1));
+    return n >= ne && strcmp(name + n - ne, ext) == 0 && !memory_kept(all, desync, name, n - ne);
 }
 
 static bool key_kept(const firc_tunnels_t *all, const char *name)
@@ -1061,7 +1057,7 @@ void firc_tunsubs_sweep(firc_tunsubs_t *s, const firc_tunnels_t *all)
     }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (desync_stale(all, de->d_name)) {
+        if (memory_stale(all, true, ".desync", de->d_name) || memory_stale(all, false, ".bw", de->d_name)) {
             char dpath[sizeof s->dir + sizeof de->d_name + 1];
             snprintf(dpath, sizeof dpath, "%s/%s", s->dir, de->d_name);
             if (unlink(dpath) == 0) {

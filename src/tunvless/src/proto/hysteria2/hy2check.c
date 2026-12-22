@@ -515,6 +515,8 @@ static void hsvc_close(void *u) {
 
 static int hsvc_failed(void *u) { return ((struct hsvc *)u)->p.closed; }
 
+static size_t hsvc_unread(void *u) { return ((struct hsvc *)u)->p.q_bytes; }
+
 int hy2_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
                     svc_stop_fn stop, void *stop_u, int *hs_ms, struct svc_stream *out, char *why, size_t why_n) {
     if (hs_ms) *hs_ms = -1;
@@ -583,6 +585,7 @@ int hy2_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port,
     out->io = (struct tls13_io){ .rd = hsvc_rd, .wr = hsvc_wr, .u = h };
     out->close = hsvc_close;
     out->node_failed = hsvc_failed;
+    out->unread = hsvc_unread;
     out->u = h;
     out->stop = stop;
     out->stop_u = stop_u;

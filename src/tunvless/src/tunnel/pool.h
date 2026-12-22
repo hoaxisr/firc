@@ -26,6 +26,49 @@ enum pool_select {
 
 int pool_select_parse(const char *s);
 
+enum pool_bw_strategy {
+    POOL_BW_THROUGHPUT = 0,
+    POOL_BW_QUALIFY = 1,
+};
+
+enum pool_interrupt {
+    POOL_INT_DEAD = 0,
+    POOL_INT_OFF = 1,
+    POOL_INT_DEGRADED = 2,
+    POOL_INT_ALL = 3,
+};
+
+struct pool_bw_cfg {
+    int enabled;
+    int strategy;
+    int min_mbps;
+    int speed_tolerance;
+    int interval_s;
+    int timeout_s;
+    int sample_mib;
+    int confirmations;
+    int adaptive;
+    int selected_interval_s;
+    int budget_mib;
+    const char *mem_path;
+};
+
+#define POOL_BW_DEFAULTS (struct pool_bw_cfg){                                                         \
+    .speed_tolerance = 20, .interval_s = 21600, .timeout_s = 10, .sample_mib = 8, .confirmations = 2, \
+    .selected_interval_s = 600, .budget_mib = 256 }
+
+struct pool_bw_sample {
+    double mbps;
+    uint64_t bytes;
+    uint64_t took;
+    int rate_limited;
+    char why[128];
+    struct ck ck;
+};
+
+int pool_bw_strategy_parse(const char *s);
+int pool_interrupt_parse(const char *s);
+
 #define POOL_KINDS 3
 
 struct svc_url;
@@ -38,6 +81,8 @@ struct pool_proto {
     int (*probe6)(const void *node, int timeout_s, char *why, size_t why_n);
     int (*reach)(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
     int (*svc)(const void *node, const struct svc_url *u, int timeout_s, int *status, char *why, size_t why_n);
+    int (*bw)(const void *node, const struct pool_bw_cfg *cfg, int (*stop)(void *), void *ud,
+              struct pool_bw_sample *out);
     const char *(*name)(const void *node);
 };
 
@@ -69,6 +114,9 @@ struct pool_cfg {
     int idle_timeout_s;
     int silence_s;
     int failback;
+    struct pool_bw_cfg bw;
+    uint64_t (*bw_key)(int i);
+    int interrupt;
     const int *init_lat;
     int (*v6_changed)(int on);
 };

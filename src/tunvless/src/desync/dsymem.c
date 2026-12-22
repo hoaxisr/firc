@@ -2,16 +2,13 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <libgen.h>
-#include <unistd.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 
 #include "firc/regdomain.h"
+#include "atomicfile.h"
 #include "dsyqgold.h"
 #include "dsystrat.h"
 
@@ -515,15 +512,6 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
 #define FILE_MAX (32u << 20)
 #define SAVE_INTERVAL_S 600
 
-static uint32_t crc32(const uint8_t *p, size_t n) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++) {
-        c ^= p[i];
-        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-    }
-    return ~c;
-}
-
 struct wbuf {
     uint8_t *p;
     size_t n, cap;
@@ -627,46 +615,7 @@ static void encode(struct dsy_mem *m, struct wbuf *w) {
             wput(w, sl->reason, rl);
         }
     }
-    wu32(w, crc32(w->p, w->n));
-}
-
-static int write_all(int fd, const uint8_t *p, size_t n) {
-    while (n) {
-        ssize_t r = write(fd, p, n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        p += r;
-        n -= (size_t)r;
-    }
-    return 0;
-}
-
-static int write_atomic(const char *path, const uint8_t *p, size_t n) {
-    char tmp[4096];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld.%ld", path, (long)getpid(),
-                 (long)syscall(SYS_gettid)) >= (int)sizeof tmp)
-        return -1;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    if (write_all(fd, p, n) < 0 || fsync(fd) < 0) {
-        close(fd);
-        unlink(tmp);
-        return -1;
-    }
-    if (close(fd) < 0 || rename(tmp, path) < 0) {
-        unlink(tmp);
-        return -1;
-    }
-    char dir[4096];
-    snprintf(dir, sizeof dir, "%s", path);
-    int dfd = open(dirname(dir), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        fsync(dfd);
-        close(dfd);
-    }
-    return 0;
+    wu32(w, atomicfile_crc32(w->p, w->n));
 }
 
 static void drop_expired(struct dsy_mem *m, uint64_t now_s) {
@@ -712,7 +661,7 @@ int dsymem_save_due(struct dsy_mem *m, const char *path, uint64_t now_monotonic_
     unsigned gen_at = m->dirty_gen;
     encode(m, &w);
     pthread_mutex_unlock(&m->mu);
-    int rc = w.err ? -1 : write_atomic(path, w.p, w.n);
+    int rc = w.err ? -1 : atomicfile_write(path, w.p, w.n);
     int err = w.err ? ENOMEM : errno;
     free(w.p);
     if (rc == 0) {
@@ -791,7 +740,7 @@ static int current_slot(const struct dsy_mem *m, const uint8_t *named, const uin
 static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s, int *dropped) {
     if (n < 16 || memcmp(p, FILE_MAGIC, 4) != 0) return -1;
     struct rbuf c = {p + n - 4, p + n, 0};
-    if (crc32(p, n - 4) != ru32(&c)) return -1;
+    if (atomicfile_crc32(p, n - 4) != ru32(&c)) return -1;
     struct rbuf r = {p + 4, p + n - 4, 0};
     if (ru16(&r) != FILE_VERSION) return -1;
     uint32_t tl = ru8(&r);
@@ -868,42 +817,6 @@ static int decode(struct dsy_mem *t, const uint8_t *p, size_t n, uint64_t now_s,
     return r.p == r.end ? 0 : -1;
 }
 
-static int slurp(const char *path, uint8_t **out, size_t *n) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    uint8_t *b = NULL;
-    size_t len = 0, cap = 0;
-    for (;;) {
-        if (len == cap) {
-            cap = cap ? cap * 2 : 8192;
-            if (cap > FILE_MAX) {
-                free(b);
-                fclose(f);
-                return -1;
-            }
-            uint8_t *q = realloc(b, cap);
-            if (!q) {
-                free(b);
-                fclose(f);
-                return -1;
-            }
-            b = q;
-        }
-        size_t r = fread(b + len, 1, cap - len, f);
-        len += r;
-        if (r == 0) break;
-    }
-    int bad = ferror(f);
-    fclose(f);
-    if (bad) {
-        free(b);
-        return -1;
-    }
-    *out = b;
-    *n = len;
-    return 0;
-}
-
 int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s) {
     if (!m || !path || !*path) return -1;
     struct dsy_mem *t = dsymem_new(m->max);
@@ -915,7 +828,7 @@ int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s) {
     uint8_t *buf = NULL;
     size_t n = 0;
     int changed = 1;
-    if (slurp(path, &buf, &n) == 0) {
+    if (atomicfile_read(path, FILE_MAX, &buf, &n) == 0) {
         int dropped = 0;
         if (decode(t, buf, n, now_s, &dropped) < 0) {
             struct dsy_mem *z = dsymem_new(m->max);

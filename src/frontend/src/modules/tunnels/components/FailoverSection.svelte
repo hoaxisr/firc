@@ -11,11 +11,12 @@
   import type { TunnelsStore } from "../tunnels.svelte";
   import AdvancedSection from "./AdvancedSection.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
+  import SpeedSection from "./SpeedSection.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
   import { ChevronRight, GroupCollapse, GroupExpand } from "../../../components/ui/icons";
   import type { Tunnel } from "../../../types";
-  import { selectOrder } from "../tunnel-editor";
+  import { selectLatency, selectOrder } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
@@ -42,19 +43,21 @@
     { value: "site", label: t("by site") },
     { value: "site-client", label: t("by site and device") },
   ]);
+  const hasBw = $derived(tunnel.bandwidth !== undefined);
   const selectOptions = $derived([
-    { value: "order", label: t("By order") },
+    { value: "order", label: t("By order"), disabled: hasBw },
     { value: "latency", label: t("By latency") },
+  ]);
+  const interruptOptions = $derived([
+    { value: "dead", label: t("On failure") },
+    { value: "degraded", label: t("On failure or slowdown") },
+    { value: "off", label: t("Never") },
+    { value: "all", label: t("Always") },
   ]);
   const refusal = $derived(store.refusalFor(tunnel.id));
   function setSelect(v: string) {
-    if (v === "latency") {
-      tunnel.select = "latency";
-      tunnel.failback = false;
-      if (tunnel.advanced.timeout === 8) tunnel.advanced.timeout = 5;
-    } else {
-      selectOrder(tunnel);
-    }
+    if (v === "latency") selectLatency(tunnel);
+    else if (!hasBw) selectOrder(tunnel);
   }
   const tunnels = $derived(plain(store.data as Tunnel[]));
 </script>
@@ -155,6 +158,9 @@
         <div class="hint">
           {t("Order keeps the list priority; latency picks the fastest stable node")}
         </div>
+        {#if hasBw}
+          <div class="hint">{t("By order is unavailable while choosing by speed is on")}</div>
+        {/if}
         {#if refusal?.field === "select"}
           <div class="hint bad">{refusal.error}</div>
         {/if}
@@ -166,6 +172,27 @@
             options={selectOptions}
             selected={tunnel.select ?? "order"}
             onValueChange={setSelect}
+          />
+        </span>
+      </div>
+    </div>
+    <div class="row">
+      <div class="label">
+        <div class="name">{t("Connection reset")}</div>
+        <div class="hint">
+          {t("When existing client connections are reset after switching nodes")}
+        </div>
+        {#if refusal?.field === "interrupt"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
+      </div>
+      <div class="controls">
+        <span class="field">
+          <Select
+            ariaLabel={t("Connection reset")}
+            options={interruptOptions}
+            selected={tunnel.interrupt ?? "dead"}
+            onValueChange={(v: string) => (tunnel.interrupt = v as Tunnel["interrupt"])}
           />
         </span>
       </div>
@@ -216,8 +243,12 @@
   {/if}
 </section>
 
+<section class="sec">
+  <SpeedSection {store} bind:tunnel />
+</section>
+
 <style>
-  .sec-h {
+  .sec :global(.sec-h) {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -274,6 +305,9 @@
   }
   .sec :global(input.invalid) {
     border-color: var(--danger);
+  }
+  .sec :global(input.invalid:focus-visible) {
+    outline: 2px solid var(--danger);
   }
   .sp {
     flex: 1;

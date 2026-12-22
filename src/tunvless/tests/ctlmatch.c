@@ -62,6 +62,17 @@ static void capture(char *out, size_t cap, void (*f)(void)) {
     out[n > 0 ? n : 0] = 0;
 }
 
+#include <limits.h>
+#include <math.h>
+static void bw_state_on(void) { ctl_emit_bw(1, "full", 268435456); }
+static void bw_state_off(void) { ctl_emit_bw(0, "", 0); }
+static void bw_node_ok(void) { ctl_emit_bw_node(2, "N\"1", 123.45, 2097152, 1, "", &g_k, 0); }
+static void bw_node_nan(void) { ctl_emit_bw_node(0, "X", (double)NAN, 0, 0, "HTTP status 429", &g_k, 7200); }
+static void bw_node_no_ck(void) { ctl_emit_bw_node(0, "X", 0, 0, 0, "failed", NULL, 1); }
+static void bw_node_big(void) {
+    ctl_emit_bw_node(INT_MIN, g_node, 1e9, UINT64_MAX, 0, g_why, &g_k, UINT64_MAX);
+}
+
 int main(void) {
     char b[64];
     check("fits", 1, ctl_json_str(b, sizeof b, "a\"b\\c") > 0);
@@ -252,5 +263,32 @@ int main(void) {
     for (int fd = 3; fd < 1024; fd++) left += fcntl(fd, F_GETFD) != -1;
     check("no fd above 2 left", 0, left);
     check("stdio kept", 1, fcntl(0, F_GETFD) != -1 && fcntl(1, F_GETFD) != -1 && fcntl(2, F_GETFD) != -1);
+    check_str("bw running event", "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":268435456}\n",
+              (capture(ev, sizeof ev, bw_state_on), ev));
+    check_str("bw idle event", "{\"type\":\"bw\",\"running\":false,\"mode\":\"\",\"spent\":0}\n",
+              (capture(ev, sizeof ev, bw_state_off), ev));
+    ck_fill(&g_k, CK_BW_LIMITED, "429");
+    check_str("bw_node event", "{\"type\":\"bw_node\",\"index\":2,\"node\":\"N\\\"1\",\"mbps\":123.5,\"bytes\":2097152,\"admitted\":true,\"why\":\"\",\"age\":0}\n",
+              (capture(ev, sizeof ev, bw_node_ok), ev));
+    check_str("bw_node sanitizes non-finite mbps", "{\"type\":\"bw_node\",\"index\":0,\"node\":\"X\",\"mbps\":0.0,\"bytes\":0,\"admitted\":false,\"why\":\"HTTP status 429\",\"code\":\"bw_limited\",\"arg\":\"429\",\"age\":7200}\n",
+              (capture(ev, sizeof ev, bw_node_nan), ev));
+    check_str("bw_node failed without a ck is other", "{\"type\":\"bw_node\",\"index\":0,\"node\":\"X\",\"mbps\":0.0,\"bytes\":0,\"admitted\":false,\"why\":\"failed\",\"code\":\"other\",\"age\":1}\n",
+              (capture(ev, sizeof ev, bw_node_no_ck), ev));
+    ck_fill(&g_k, CK_BW_INCOMPLETE, NULL);
+    check("bw_node failed without an arg has no arg key", 1,
+          (capture(ev, sizeof ev, bw_node_nan), strstr(ev, ",\"code\":\"bw_incomplete\",\"age\":7200}\n")) != NULL);
+    {
+        char q63[64], big[2048], want[160] = ",\"code\":\"tt_connect_timeout\",\"arg\":\"";
+        memset(q63, '"', 63);
+        q63[63] = 0;
+        ck_fill(&g_k, CK_TT_CONNECT_TIMEOUT, q63);
+        capture(big, sizeof big, bw_node_big);
+        size_t bl = strlen(big);
+        for (int i = 0; i < 48; i++) strcat(want, "\\\"");
+        strcat(want, "\",\"age\":");
+        check("worst bw_node line: one line under 1024 bytes", 1,
+              bl > 0 && bl < 1024 && big[bl - 1] == '\n' && memchr(big, '\n', bl - 1) == NULL);
+        check("worst bw_node line: the arg is cut as in a check", 1, strstr(big, want) != NULL);
+    }
     return unit_done("ctlmatch");
 }

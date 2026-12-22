@@ -40,6 +40,12 @@ enum ck_code {
     CK_VENC,
     CK_QUIC,
     CK_LOCAL,
+    CK_BW_STATUS,
+    CK_BW_LIMITED,
+    CK_BW_NO_ANSWER,
+    CK_BW_INCOMPLETE,
+    CK_BW_FAILED,
+    CK_BW_TLS,
     CK_N
 };
 

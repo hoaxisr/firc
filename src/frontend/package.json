@@ -17,7 +17,7 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "check:i18n": "python3 tools/check-i18n.py",
-    "test:unit": "deno test --allow-scripts=npm:esbuild --no-check --unstable-sloppy-imports --ignore=tests/e2e tests/"
+    "test:unit": "deno test --allow-read=../tunvless/src/lib/ckcode.c --allow-scripts=npm:esbuild --no-check --unstable-sloppy-imports --ignore=tests/e2e tests/"
   },
   "devDependencies": {
     "@playwright/test": "1.60.0",

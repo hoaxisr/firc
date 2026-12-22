@@ -78,6 +78,8 @@ int nodes_add(const void *node, const char *key) {
 
 int nodes_count(void) { return __atomic_load_n(&g_ns.n, __ATOMIC_ACQUIRE); }
 
+const char *nodes_key(int i) { return g_ns.keys[i / NODES_CHUNK][i % NODES_CHUNK].key; }
+
 const void *node_at(int i) {
     return g_ns.chunk[i / NODES_CHUNK] + (size_t)(i % NODES_CHUNK) * g_ns.size;
 }

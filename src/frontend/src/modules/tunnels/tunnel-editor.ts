@@ -6,7 +6,13 @@ import {
   splitDevice,
   type IfaceItem,
 } from "../../data/iface-choices";
-import type { Tunnel, TunnelNodeCheck, TunnelProbeRow, TunnelUplink } from "../../types";
+import type {
+  Tunnel,
+  TunnelNodeCheck,
+  TunnelNodeSpeed,
+  TunnelProbeRow,
+  TunnelUplink,
+} from "../../types";
 import { dnsReason } from "../../utils/dns-reason";
 import { intervalLabel } from "../groups/intervals";
 
@@ -38,6 +44,13 @@ export function selectOrder(tunnel: Tunnel): void {
   tunnel.selectedCheckInterval = 0;
   tunnel.tolerance = 50;
   delete tunnel.idleTimeout;
+}
+
+export function selectLatency(tunnel: Tunnel): void {
+  if (tunnel.select === "latency") return;
+  tunnel.select = "latency";
+  tunnel.failback = false;
+  if (tunnel.advanced.timeout === 8) tunnel.advanced.timeout = 5;
 }
 
 export function orderAfterDrop(
@@ -140,6 +153,16 @@ function preciseText(code: string, t: T): string | null {
       return t("the check passes but connections do not open ({n} in a row)");
     case "probe_timeout":
       return t("the check did not finish in time");
+    case "bw_status":
+      return t("the file server answered {n}");
+    case "bw_limited":
+      return t("the file server limits downloads (429)");
+    case "bw_no_answer":
+      return t("the file server did not answer");
+    case "bw_incomplete":
+      return t("the download broke off or gave less than 1 MiB");
+    case "bw_failed":
+      return t("the reason was not kept");
     default:
       return null;
   }
@@ -159,6 +182,8 @@ function technicalLead(code: string, t: T): string | null {
       return t("QUIC error");
     case "local":
       return t("error on the router");
+    case "bw_tls":
+      return t("file server");
     default:
       return null;
   }
@@ -465,6 +490,8 @@ const RUN_FIELDS = [
   "silence",
   "failback",
   "select",
+  "interrupt",
+  "bandwidth",
   "checkUrls",
   "checkStatus",
   "selectedCheckInterval",
@@ -613,6 +640,46 @@ export function formatRate(bytesPerS: number, t: T): string {
   return bits >= 1e6
     ? t("{n} Mbit/s").replace("{n}", () => oneDecimal(bits / 1e6))
     : t("{n} Kbit/s").replace("{n}", () => oneDecimal(bits / 1e3));
+}
+
+export type NodeSpeedView = {
+  main: string;
+  reason: string;
+  sub: string;
+  tip: string;
+  tone: "" | "none" | "low" | "fail";
+};
+
+export function nodeSpeedView(
+  speed: TunnelNodeSpeed | undefined,
+  sinceAnswer: number,
+  { waits, minimum }: { waits: boolean; minimum: number },
+  t: T,
+): NodeSpeedView {
+  if (!speed) {
+    return {
+      main: waits ? t("not yet") : "—",
+      reason: "",
+      sub: "",
+      tip: waits ? t("The router has not measured this node yet") : "",
+      tone: "none",
+    };
+  }
+  const ago = agoText(speed.ageS + Math.max(0, sinceAnswer), 0, t);
+  const why = speed.why ?? "";
+  const reason = why && reasonText(speed.code, speed.arg, why, t);
+  const tip = reason !== why ? why : "";
+  const sub = t("measured {ago} ago").replace("{ago}", () => ago);
+  if (speed.mbps <= 0) return { main: t("failed"), reason, sub, tip, tone: "fail" };
+  const main = `${mbpsText(speed.mbps)} ${t("Mbit/s")}`;
+  if (speed.mbps >= minimum) return { main, reason, sub, tip, tone: "" };
+  const low = t("Below the set minimum of {n} Mbit/s").replace("{n}", String(minimum));
+  return { main, reason: reason ? `${low}\n${reason}` : low, sub, tip, tone: "low" };
+}
+
+export function mbpsText(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return v < 10 ? v.toFixed(1) : String(Math.round(v));
 }
 
 export function agoText(now: number, since: number, t: T): string {

@@ -552,13 +552,13 @@ TEST get_answers_every_tunnel_in_the_agreed_shape(void)
                      "\"interval\":3600}],"
                      "\"filter\":\"^(A|B)$\",\"filterNot\":\"^X\",\"order\":[\"0000000b:B\"],\"exclude\":[\"0000000b:C\"],\"inbounds\":[],"
                      "\"active\":2,\"by\":\"site\",\"interval\":30,\"silence\":10,\"failback\":true,"
-                     "\"select\":\"order\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
+                     "\"select\":\"order\",\"interrupt\":\"dead\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
                      "\"advanced\":{\"timeout\":5,\"insecure\":true,\"ca\":\"/etc/ca.pem\",\"fingerprint\":\"\",\"kernelTcp\":false}},"
                      "{\"id\":\"b\",\"device\":\"tunvless1\",\"description\":\"\",\"enable\":false,\"routerPolicies\":false,"
                      "\"uplink\":{\"kind\":\"iface\",\"ref\":\"eth9\"},\"sources\":[],"
                      "\"filter\":\"\",\"filterNot\":\"\",\"order\":[],\"exclude\":[],\"inbounds\":[],"
                      "\"active\":1,\"by\":\"connection\",\"interval\":60,\"silence\":20,\"failback\":true,"
-                     "\"select\":\"order\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
+                     "\"select\":\"order\",\"interrupt\":\"dead\",\"checkUrls\":[],\"checkStatus\":\"\",\"selectedCheckInterval\":0,\"tolerance\":50,\"desync\":false,"
                      "\"advanced\":{\"timeout\":8,\"insecure\":false,\"ca\":\"\",\"fingerprint\":\"\",\"kernelTcp\":false}}]}"));
     cJSON_Delete(ans);
     PASS();
@@ -1617,6 +1617,112 @@ TEST put_latency_multi_url_and_idle_round_trip(void)
     ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
     ASSERT(saved.t[0].idle_timeout_set && saved.t[0].idle_timeout_s == 0);
     firc_tunnels_free(&saved);
+    PASS();
+}
+
+TEST put_bandwidth_and_interrupt_round_trip(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, put_field_error(
+        "{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"bandwidth\":{\"minMbps\":\"fast\"}}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a number\",\"field\":\"bandwidth.minMbps\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, put_field_error(
+        "{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"select\":\"order\","
+        "\"bandwidth\":{\"url\":\"http://cdn.test/f\"}}", &ans));
+    ASSERT_STR_EQ("bandwidth", at(ans, "field")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, put_field_error(
+        "{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,"
+        "\"bandwidth\":{\"url\":\"http://cdn.test/f\",\"budgetMiB\":\"all\"}}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a number\",\"field\":\"bandwidth.budgetMiB\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    const char *body = "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,"
+                       "\"interrupt\":\"degraded\",\"bandwidth\":{\"url\":\"https://cdn.test/probe.bin\","
+                       "\"strategy\":\"throughput\",\"speedTolerance\":15,\"interval\":3600,"
+                       "\"timeout\":12,\"sampleMiB\":16,\"budgetMiB\":512,\"confirmations\":3,\"adaptive\":true}}]}";
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels", body, &ans));
+    const cJSON *ta = tunnel_named(ans, "a");
+    ASSERT_STR_EQ("latency", at(ta, "select")->valuestring);
+    ASSERT_STR_EQ("degraded", at(ta, "interrupt")->valuestring);
+    const cJSON *bw = at(ta, "bandwidth");
+    ASSERT_STR_EQ("https://cdn.test/probe.bin", at(bw, "url")->valuestring);
+    ASSERT_STR_EQ("throughput", at(bw, "strategy")->valuestring);
+    ASSERT_EQ(NULL, at(bw, "minMbps"));
+    ASSERT_EQ(NULL, at(bw, "selectedInterval"));
+    ASSERT_EQ(15, at(bw, "speedTolerance")->valueint);
+    ASSERT_EQ(3600, at(bw, "interval")->valueint);
+    ASSERT_EQ(12, at(bw, "timeout")->valueint);
+    ASSERT_EQ(16, at(bw, "sampleMiB")->valueint);
+    ASSERT_EQ(512, at(bw, "budgetMiB")->valueint);
+    ASSERT_EQ(3, at(bw, "confirmations")->valueint);
+    ASSERT(cJSON_IsTrue(at(bw, "adaptive")));
+    cJSON_Delete(ans);
+
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+        "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,"
+        "\"bandwidth\":{\"url\":\"http://cdn.test/f\",\"minMbps\":0,\"selectedInterval\":300}}]}", &ans));
+    bw = at(tunnel_named(ans, "a"), "bandwidth");
+    ASSERT_EQ(0, at(bw, "minMbps")->valueint);
+    ASSERT_EQ(300, at(bw, "selectedInterval")->valueint);
+    cJSON_Delete(ans);
+    firc_tunnels_t saved = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&saved, g_hx->path, NULL));
+    ASSERT(saved.t[0].bw.min_set && saved.t[0].bw.min_mbps == 0);
+    ASSERT(saved.t[0].bw.sel_iv_set && saved.t[0].bw.selected_interval_s == 300);
+    firc_tunnels_free(&saved);
+
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+        "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"bandwidth\":{\"url\":\"\"}}]}", &ans));
+    ASSERT_EQ(NULL, at(tunnel_named(ans, "a"), "bandwidth"));
+    ASSERT_STR_EQ("dead", at(tunnel_named(ans, "a"), "interrupt")->valuestring);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST a_node_row_answers_its_speed_and_the_tunnel_its_budget(void)
+{
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS",
+           "{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\n"
+           "{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":40370176}\n"
+           "{\"type\":\"bw_node\",\"index\":0,\"node\":\"A\",\"mbps\":87.5,\"bytes\":8388608,\"admitted\":true,\"why\":\"\",\"age\":864000}\n"
+           "{\"type\":\"bw_node\",\"index\":1,\"node\":\"B\",\"mbps\":0,\"bytes\":0,\"admitted\":false,\"why\":\"HTTP status 429\",\"code\":\"bw_limited\",\"arg\":\"429\",\"age\":1}",
+           1);
+    ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    active: 1\n"
+                    "    bandwidth: { url: \"http://cdn.test/f\", budgetMiB: 512 }\n    sources:\n"
+                    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+                    "      - id: 0000000b\n        link: \"" LINK_B "\"\n"
+                    "      - id: 0000000c\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n",
+                    0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    sleep_ms(200);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    const cJSON *t = tunnel_named(ans, "a");
+    ASSERT(same_json(at(t, "bandwidth"), "{\"running\":true,\"mode\":\"full\",\"spentMiB\":39,\"budgetMiB\":512}"));
+    const cJSON *nodes = at(t, "nodes");
+    const cJSON *s = at(cJSON_GetArrayItem(nodes, 0), "speed");
+    ASSERT(s != NULL);
+    ASSERT_EQ(875, (int)(at(s, "mbps")->valuedouble * 10));
+    ASSERT(cJSON_IsTrue(at(s, "admitted")));
+    ASSERT(at(s, "ageS")->valuedouble >= 864000 && at(s, "ageS")->valuedouble < 864010);
+    double now = (double)time(NULL);
+    ASSERT(at(s, "measuredAt")->valuedouble > now - 864010 && at(s, "measuredAt")->valuedouble <= now - 864000);
+    ASSERT_EQ(NULL, at(s, "why"));
+    ASSERT_EQ(NULL, at(s, "code"));
+    ASSERT_EQ(NULL, at(s, "arg"));
+    s = at(cJSON_GetArrayItem(nodes, 1), "speed");
+    ASSERT(s != NULL);
+    ASSERT(at(s, "why") != NULL);
+    ASSERT_STR_EQ("HTTP status 429", at(s, "why")->valuestring);
+    ASSERT(at(s, "code") != NULL && at(s, "arg") != NULL);
+    ASSERT_STR_EQ("bw_limited", at(s, "code")->valuestring);
+    ASSERT_STR_EQ("429", at(s, "arg")->valuestring);
+    ASSERT_EQ(NULL, at(cJSON_GetArrayItem(nodes, 2), "speed"));
+    cJSON_Delete(ans);
+    unsetenv("FAKE_EVENTS");
     PASS();
 }
 
@@ -3293,6 +3399,8 @@ SUITE(tunnels_api)
     RUN_TEST(get_put_get_keeps_kernel_tcp);
     RUN_TEST(put_failback_round_trips_and_must_be_a_bool);
     RUN_TEST(put_latency_multi_url_and_idle_round_trip);
+    RUN_TEST(put_bandwidth_and_interrupt_round_trip);
+    RUN_TEST(a_node_row_answers_its_speed_and_the_tunnel_its_budget);
     RUN_TEST(put_desync_tunnel_roundtrips);
     RUN_TEST(put_desync_fallback_roundtrips);
     RUN_TEST(put_deleting_a_fallback_target_400_names_both);

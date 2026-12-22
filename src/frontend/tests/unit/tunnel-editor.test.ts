@@ -18,6 +18,7 @@ import {
   linkProblem,
   listFetchViaOptions,
   middleEllipsis,
+  nodeSpeedView,
   orderAfterDrop,
   orderByLatency,
   parseUplink,
@@ -42,7 +43,7 @@ import type { Tunnel } from "../../src/types.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
 installSvelteRunesMocks();
-const { freeDevice, normalizeTunnel, plain } =
+const { freeDevice, normalizeBandwidth, normalizeTunnel, plain } =
   await import("../../src/modules/tunnels/tunnels-data.ts");
 
 const t = (key: string) => key;
@@ -905,47 +906,13 @@ describe("the reason of a failed check", () => {
     }
   });
 
-  it("has a Russian text for every code but other", () => {
-    const codes = [
-      "dns",
-      "tcp_refused",
-      "tcp_unreachable",
-      "tcp_timeout",
-      "tls_timeout",
-      "tls_closed",
-      "cert_chain",
-      "cert_pin",
-      "decoy",
-      "upgrade_status",
-      "upgrade_timeout",
-      "upgrade",
-      "h2_refused",
-      "h2_status",
-      "venc_keys",
-      "vless_no_data",
-      "hy2_no_answer",
-      "hy2_auth",
-      "hy2_auth_timeout",
-      "quic_closed",
-      "tt_auth",
-      "tt_connect_timeout",
-      "target_unreachable",
-      "target_no_data",
-      "check_url",
-      "check_url_not_http",
-      "check_url_no_tls",
-      "closed",
-      "bad_link",
-      "unproven",
-      "probe_timeout",
-      "tls",
-      "h2",
-      "finalmask",
-      "venc",
-      "quic",
-      "local",
-    ];
-    assert.strictEqual(codes.length, 37);
+  it("has a Russian and an English text for every code of tunvless but other", async () => {
+    const source = await Deno.readTextFile("../tunvless/src/lib/ckcode.c");
+    const named = [...source.matchAll(/^ *\[CK_\w+\] = "(\w+)",$/gm)].map((found) => found[1]);
+    const codes = [...named.filter((code) => code !== "other"), "probe_timeout"];
+    assert.ok(
+      named.includes("other") && named.includes("tcp_refused") && named.includes("bw_failed"),
+    );
     const strict = (k: string) => {
       const v = (ru as Record<string, string>)[k];
       if (v === undefined) throw new Error(`no Russian text for ${k}`);
@@ -956,6 +923,7 @@ describe("the reason of a failed check", () => {
       const text = reasonText(code, "7", "WHY", strict);
       assert.notStrictEqual(text, "WHY", code);
       assert.ok(!text.includes("{n}"), code);
+      assert.notStrictEqual(reasonText(code, "7", "WHY", t), "WHY", code);
       seen.add(text);
     }
     assert.strictEqual(seen.size, codes.length);
@@ -1243,6 +1211,70 @@ describe("node selection normalization and plain payload", () => {
     assert.strictEqual("checkStatus" in out[1], false);
     assert.strictEqual("idleTimeout" in out[1], false);
   });
+
+  it("normalizes interrupt and bandwidth while preserving zero minMbps and omitting nulls", () => {
+    const def = normalizeTunnel(tn("a", "tunvless0"));
+    assert.strictEqual(def.interrupt, "dead");
+    assert.strictEqual("bandwidth" in def, false);
+
+    const bw = normalizeTunnel(
+      tn("a", "tunvless0", {
+        select: "latency",
+        interrupt: "degraded",
+        bandwidth: {
+          url: "  http://cdn.test/probe.bin  ",
+          strategy: "throughput",
+          minMbps: 0,
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          budgetMiB: 256,
+          adaptive: true,
+        },
+      }),
+    );
+    assert.strictEqual(bw.interrupt, "degraded");
+    assert.strictEqual(bw.bandwidth?.url, "http://cdn.test/probe.bin");
+    assert.strictEqual(bw.bandwidth?.minMbps, 0);
+    assert.strictEqual("selectedInterval" in (bw.bandwidth ?? {}), false);
+    assert.strictEqual(JSON.stringify(plain([bw])), JSON.stringify([bw]));
+
+    const cleared = plain([
+      tn("a", "tunvless0", {
+        bandwidth: {
+          url: "   ",
+          strategy: "qualify",
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          budgetMiB: 256,
+          adaptive: false,
+        },
+      }),
+      tn("b", "tunvless1", {
+        bandwidth: {
+          url: "https://cdn.test/p",
+          strategy: "throughput",
+          minMbps: null as unknown as undefined,
+          speedTolerance: 20,
+          interval: 21600,
+          timeout: 10,
+          sampleMiB: 32,
+          confirmations: 2,
+          budgetMiB: 256,
+          adaptive: true,
+          selectedInterval: null as unknown as undefined,
+        },
+      }),
+    ]);
+    assert.strictEqual("bandwidth" in cleared[0], false);
+    assert.strictEqual("minMbps" in (cleared[1].bandwidth ?? {}), false);
+    assert.strictEqual("selectedInterval" in (cleared[1].bandwidth ?? {}), false);
+  });
 });
 
 describe("switching node selection back to order", () => {
@@ -1271,5 +1303,121 @@ describe("switching node selection back to order", () => {
     const tunnel = latency(12);
     selectOrder(tunnel);
     assert.strictEqual(tunnel.advanced.timeout, 12);
+  });
+
+  it("fills the bandwidth defaults of the daemon from a lone URL", () => {
+    assert.deepStrictEqual(normalizeBandwidth({ url: " http://cdn.test/f " }), {
+      url: "http://cdn.test/f",
+      strategy: "throughput",
+      speedTolerance: 20,
+      interval: 21600,
+      timeout: 10,
+      sampleMiB: 8,
+      confirmations: 2,
+      budgetMiB: 256,
+      adaptive: false,
+    });
+  });
+
+  it("carries the bandwidth budget from the daemon and back", () => {
+    const got = normalizeTunnel(
+      tn("a", "tunvless0", {
+        bandwidth: { ...normalizeBandwidth({ url: "http://cdn.test/f" })!, budgetMiB: 512 },
+      }),
+    );
+    assert.strictEqual(got.bandwidth?.budgetMiB, 512);
+    assert.strictEqual(plain([got])[0].bandwidth?.budgetMiB, 512);
+  });
+});
+
+describe("nodeSpeedView", () => {
+  const t = (key: string) => key;
+  const inRussian = (key: string) => (ru as Record<string, string>)[key] ?? key;
+  const at = (mbps: number, why?: string, ageS = 118) => ({
+    mbps,
+    admitted: mbps > 0,
+    ageS,
+    measuredAt: 1,
+    ...(why === undefined ? {} : { why }),
+  });
+  const due = { waits: true, minimum: 0 };
+
+  it("shows whole Mbit/s and ages the result between two answers", () => {
+    assert.deepStrictEqual(nodeSpeedView(at(87.4), 2, due, t), {
+      main: "87 Mbit/s",
+      reason: "",
+      sub: "measured 2 min ago",
+      tip: "",
+      tone: "",
+    });
+  });
+
+  it("says a node waits for its measurement only while one is coming", () => {
+    const blank = { reason: "", sub: "", tone: "none" };
+    assert.deepStrictEqual(nodeSpeedView(undefined, 5, due, t), {
+      ...blank,
+      main: "not yet",
+      tip: "The router has not measured this node yet",
+    });
+    assert.deepStrictEqual(nodeSpeedView(undefined, 5, { ...due, waits: false }, t), {
+      ...blank,
+      main: "—",
+      tip: "",
+    });
+  });
+
+  it("names the minimum a slow node missed, and none when none is set", () => {
+    const v = nodeSpeedView(at(6.3), 0, { ...due, minimum: 50 }, t);
+    assert.strictEqual(v.main, "6.3 Mbit/s");
+    assert.strictEqual(v.tone, "low");
+    assert.strictEqual(v.reason, "Below the set minimum of 50 Mbit/s");
+    const ru50 = nodeSpeedView(at(6.3), 0, { ...due, minimum: 50 }, inRussian);
+    assert.strictEqual(ru50.reason, "Ниже заданного минимума 50 Мбит/с");
+    assert.strictEqual(nodeSpeedView(at(50), 0, { ...due, minimum: 50 }, t).reason, "");
+    assert.strictEqual(nodeSpeedView(at(6.3), 0, due, t).tone, "");
+  });
+
+  it("gives a failed measurement its reason, not a speed of zero", () => {
+    const speed = { ...at(0, "HTTP status 404"), code: "bw_status", arg: "404" };
+    assert.deepStrictEqual(nodeSpeedView(speed, 0, { ...due, minimum: 50 }, t), {
+      main: "failed",
+      reason: "the file server answered 404",
+      sub: "measured 1 min ago",
+      tip: "HTTP status 404",
+      tone: "fail",
+    });
+  });
+
+  it("keeps the last speed beside the reason while the file server answers 429", () => {
+    const speed = { ...at(87.4, "HTTP status 429"), code: "bw_limited", arg: "429" };
+    const v = nodeSpeedView(speed, 0, due, t);
+    assert.strictEqual(v.main, "87 Mbit/s");
+    assert.strictEqual(v.reason, "the file server limits downloads (429)");
+    assert.strictEqual(v.sub, "measured 1 min ago");
+  });
+
+  it("words a reason by its code alone, a code of the latency check as that check does", () => {
+    const rows: [string, string | undefined, string][] = [
+      ["bw_no_answer", undefined, "сервер файла не ответил"],
+      ["bw_incomplete", undefined, "скачивание оборвалось или дало меньше 1 МиБ"],
+      ["bw_failed", undefined, "причина не сохранилась"],
+      ["bw_tls", undefined, "сервер файла: WHY"],
+      ["upgrade_status", "404", reasonText("upgrade_status", "404", "WHY", inRussian)],
+      ["local", undefined, reasonText("local", undefined, "WHY", inRussian)],
+      ["other", undefined, "WHY"],
+      ["from_the_future", "7", "WHY"],
+    ];
+    for (const [code, arg, want] of rows) {
+      const v = nodeSpeedView({ ...at(0, "WHY"), code, arg }, 0, due, inRussian);
+      assert.strictEqual(v.reason, want, code);
+      assert.strictEqual(v.tip, want === "WHY" ? "" : "WHY", code);
+    }
+  });
+
+  it("dates a success and a failure in the same words", () => {
+    for (const mbps of [87.4, 0]) {
+      assert.strictEqual(nodeSpeedView(at(mbps), 0, due, t).sub, "measured 1 min ago");
+      assert.strictEqual(nodeSpeedView(at(mbps), 0, due, inRussian).sub, "замер 1 мин назад");
+    }
   });
 });

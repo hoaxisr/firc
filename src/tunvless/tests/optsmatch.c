@@ -128,6 +128,147 @@ static void desync_strategies_with_desync_is_accepted(void) {
     check("kept", 0, strcmp(o.desync_strategies, "/opt/etc/firc/strategies"));
 }
 
+static int run_bw(struct opts *o, const char *url, char *why, size_t n) {
+    o->bw_url_raw = url;
+    if (url) o->bw_any_set = 1;
+    o->args_n = 1;
+    return opts_finish(o, why, n);
+}
+
+static const char bw_url[] = "http://speed.example/file";
+
+static void a_bandwidth_url_selects_latency_and_fills_the_defaults(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    check("finish", 0, run_bw(&o, bw_url, why, sizeof why));
+    check("select", POOL_SELECT_LATENCY, o.select);
+    check("timeout", POOL_LAT_TIMEOUT_S, o.timeout_s);
+    check("enabled", 1, o.bw.enabled);
+    check("strategy", POOL_BW_THROUGHPUT, o.bw.strategy);
+    check("min", 0, o.bw.min_mbps);
+    check("tolerance", 20, o.bw.speed_tolerance);
+    check("interval", 21600, o.bw.interval_s);
+    check("sample timeout", 10, o.bw.timeout_s);
+    check("sample", 8, o.bw.sample_mib);
+    check("budget", 256, o.bw.budget_mib);
+    check("confirmations", 2, o.bw.confirmations);
+    check("selected interval", 600, o.bw.selected_interval_s);
+    check("host", 0, strcmp(o.bw_url.host, "speed.example"));
+}
+
+static void without_a_bandwidth_url_order_and_interrupt_dead_stay(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    check("finish", 0, run_bw(&o, NULL, why, sizeof why));
+    check("select", POOL_SELECT_ORDER, o.select);
+    check("bandwidth off", 0, o.bw.enabled);
+    check("interrupt", POOL_INT_DEAD, o.interrupt);
+}
+
+static void a_bandwidth_option_without_its_url_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.bw_any_set = 1;
+    check("exit 2", 2, run_bw(&o, NULL, why, sizeof why));
+    check("message", 0, strcmp(why, "--bw-* options need --bw-url"));
+}
+
+static void a_bad_bandwidth_url_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    check("exit 2", 2, run_bw(&o, "ftp://speed.example/", why, sizeof why));
+    check("message", 0, strncmp(why, "--bw-url: ", 10));
+}
+
+static void a_bandwidth_url_with_explicit_order_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.select_set = 1;
+    check("exit 2", 2, run_bw(&o, bw_url, why, sizeof why));
+    check("message", 0, strcmp(why, "--bw-url does not combine with --select order"));
+}
+
+static void qualify_defaults_to_50_mbps_and_refuses_zero(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.bw.strategy = POOL_BW_QUALIFY;
+    check("finish", 0, run_bw(&o, bw_url, why, sizeof why));
+    check("default", 50, o.bw.min_mbps);
+    opts_defaults(&o);
+    o.bw.strategy = POOL_BW_QUALIFY;
+    o.bw_min_set = 1;
+    check("exit 2", 2, run_bw(&o, bw_url, why, sizeof why));
+    check("message", 0, strcmp(why, "--bw-min-mbps with qualify must be at least 1"));
+}
+
+static void a_selected_interval_above_the_sweep_interval_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.bw.interval_s = 900;
+    o.bw.selected_interval_s = 900;
+    o.bw_sel_iv_set = 1;
+    check("equal", 0, run_bw(&o, bw_url, why, sizeof why));
+    opts_defaults(&o);
+    o.bw.interval_s = 900;
+    o.bw.selected_interval_s = 901;
+    o.bw_sel_iv_set = 1;
+    check("exit 2", 2, run_bw(&o, bw_url, why, sizeof why));
+    check("message", 0, strcmp(why, "--bw-selected-interval must be at most --bw-interval"));
+}
+
+static void an_unset_selected_interval_follows_a_short_sweep_interval(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.bw.interval_s = 300;
+    o.bw.adaptive = 1;
+    check("finish", 0, run_bw(&o, bw_url, why, sizeof why));
+    check("selected interval", 300, o.bw.selected_interval_s);
+    opts_defaults(&o);
+    o.bw.interval_s = 300;
+    o.bw.adaptive = 1;
+    o.bw_sel_iv_set = 1;
+    check("the same value given by hand is refused", 2, run_bw(&o, bw_url, why, sizeof why));
+}
+
+static void a_budget_below_one_sample_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.bw.sample_mib = 64;
+    o.bw.budget_mib = 64;
+    check("equal", 0, run_bw(&o, bw_url, why, sizeof why));
+    opts_defaults(&o);
+    o.bw.sample_mib = 64;
+    o.bw.budget_mib = 63;
+    check("exit 2", 2, run_bw(&o, bw_url, why, sizeof why));
+    check("message", 0, strcmp(why, "--bw-budget-mib must be at least --bw-sample-mib"));
+}
+
+static void desync_refuses_bandwidth_and_interrupt_options(void) {
+    static const char msg[] = "--desync has no nodes to check: selection and check options do not apply";
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.desync = 1;
+    o.bw_url_raw = bw_url;
+    o.bw_any_set = 1;
+    check("bandwidth exit 2", 2, opts_finish(&o, why, sizeof why));
+    check("bandwidth message", 0, strcmp(why, msg));
+    opts_defaults(&o);
+    o.desync = 1;
+    o.interrupt_set = 1;
+    check("interrupt exit 2", 2, opts_finish(&o, why, sizeof why));
+    check("interrupt message", 0, strcmp(why, msg));
+}
+
 int main(void) {
     two_check_urls_without_status_accept_only_2xx();
     an_explicit_status_overrides_the_default();
@@ -138,5 +279,15 @@ int main(void) {
     order_does_not_ask_the_pool_for_an_idle_timeout();
     desync_strategies_without_desync_is_refused();
     desync_strategies_with_desync_is_accepted();
+    a_bandwidth_url_selects_latency_and_fills_the_defaults();
+    without_a_bandwidth_url_order_and_interrupt_dead_stay();
+    a_bandwidth_option_without_its_url_is_refused();
+    a_bad_bandwidth_url_is_refused();
+    a_bandwidth_url_with_explicit_order_is_refused();
+    qualify_defaults_to_50_mbps_and_refuses_zero();
+    a_selected_interval_above_the_sweep_interval_is_refused();
+    an_unset_selected_interval_follows_a_short_sweep_interval();
+    a_budget_below_one_sample_is_refused();
+    desync_refuses_bandwidth_and_interrupt_options();
     return unit_done("optsmatch");
 }

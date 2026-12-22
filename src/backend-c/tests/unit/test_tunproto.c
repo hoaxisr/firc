@@ -983,6 +983,26 @@ TEST a_bad_check_code_is_other_and_a_bad_arg_absent(void)
     PASS();
 }
 
+TEST a_failed_measurement_carries_its_code_and_arg_as_a_check_does(void)
+{
+#define BW_NODE "{\"type\":\"bw_node\",\"node\":\"n\",\"mbps\":0,\"bytes\":0,\"admitted\":false,\"age\":0,"
+    firc_tev_t e = parse(BW_NODE "\"why\":\"HTTP status 404\",\"code\":\"bw_status\",\"arg\":\"404\"}");
+    ASSERT_EQ(FIRC_TEV_BW_NODE, e.kind);
+    ASSERT_STR_EQ("HTTP status 404", e.why);
+    ASSERT_STR_EQ("bw_status", e.code);
+    ASSERT_STR_EQ("404", e.arg);
+    e = parse(BW_NODE "\"why\":\"\"}");
+    ASSERT_EQ(FIRC_TEV_BW_NODE, e.kind);
+    ASSERT_STR_EQ("", e.code);
+    ASSERT_STR_EQ("", e.arg);
+    e = parse(BW_NODE "\"why\":\"w\",\"code\":\"Bad Code\",\"arg\":7}");
+    ASSERT_EQ(FIRC_TEV_BW_NODE, e.kind);
+    ASSERT_STR_EQ("other", e.code);
+    ASSERT_STR_EQ("", e.arg);
+#undef BW_NODE
+    PASS();
+}
+
 TEST a_long_check_arg_is_cut_on_a_letter(void)
 {
     char line[512], arg[200] = "";
@@ -1065,6 +1085,51 @@ TEST tunproto_svc_url_past_its_buffer_is_bad(void)
     PASS();
 }
 
+TEST tunproto_bw_events(void)
+{
+    firc_tev_t e = parse("{\"type\":\"bw\",\"running\":true,\"mode\":\"recovery\",\"spent\":268435456}");
+    ASSERT_EQ(FIRC_TEV_BW, e.kind);
+    ASSERT(e.bw_running);
+    ASSERT_STR_EQ("recovery", e.bw_mode);
+    ASSERT_EQ((uint64_t)268435456, e.bw_spent);
+    e = parse("{\"type\":\"bw\",\"running\":false,\"mode\":\"\",\"spent\":0}");
+    ASSERT_EQ(FIRC_TEV_BW, e.kind);
+    ASSERT_FALSE(e.bw_running);
+    ASSERT_STR_EQ("", e.bw_mode);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":\"yes\",\"mode\":\"full\",\"spent\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":true,\"spent\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":true,\"mode\":\"0123456789abcdef\",\"spent\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":true,\"mode\":\"a\\u0000b\"}").kind);
+
+    e = parse("{\"type\":\"bw_node\",\"index\":3,\"node\":\"NL-1\",\"mbps\":123.5,\"bytes\":4194304,\"admitted\":true,\"why\":\"\",\"age\":4294967295}");
+    ASSERT_EQ(FIRC_TEV_BW_NODE, e.kind);
+    ASSERT_EQ(3, e.index);
+    ASSERT_STR_EQ("NL-1", e.node);
+    ASSERT(e.bw_mbps > 123.4 && e.bw_mbps < 123.6);
+    ASSERT_EQ((uint64_t)4194304, e.bw_bytes);
+    ASSERT_EQ(4294967295u, e.bw_age_s);
+    ASSERT(e.bw_admitted);
+    ASSERT_STR_EQ("", e.why);
+    e = parse("{\"type\":\"bw_node\",\"node\":\"DE-1\",\"mbps\":0,\"bytes\":0,\"admitted\":false,\"why\":\"HTTP 429\",\"age\":0}");
+    ASSERT_EQ(FIRC_TEV_BW_NODE, e.kind);
+    ASSERT_EQ(-1, e.index);
+    ASSERT_STR_EQ("HTTP 429", e.why);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":-1,\"bytes\":0,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":1000000001,\"bytes\":0,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":-1,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":1000000000000001,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":1.5,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":0,\"admitted\":1,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":0,\"admitted\":false,\"why\":null,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\\u0000B\",\"mbps\":10,\"bytes\":0,\"admitted\":false,\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":0,\"admitted\":false,\"why\":\"x\\u0000y\",\"age\":0}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":true,\"mode\":\"full\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw\",\"running\":true,\"mode\":\"full\",\"spent\":-1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":0,\"admitted\":false}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"bw_node\",\"node\":\"A\",\"mbps\":10,\"bytes\":0,\"admitted\":false,\"age\":4294967296}").kind);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1097,10 +1162,12 @@ int main(int argc, char **argv)
     RUN_TEST(a_failed_check_keeps_its_reason_and_unmeasured_timings);
     RUN_TEST(a_failed_check_carries_its_code_and_arg);
     RUN_TEST(a_bad_check_code_is_other_and_a_bad_arg_absent);
+    RUN_TEST(a_failed_measurement_carries_its_code_and_arg_as_a_check_does);
     RUN_TEST(a_long_check_arg_is_cut_on_a_letter);
     RUN_TEST(a_check_without_timings_or_index_reads_them_unset);
     RUN_TEST(tunproto_svc_event);
     RUN_TEST(tunproto_svc_url_past_its_buffer_is_bad);
+    RUN_TEST(tunproto_bw_events);
     RUN_TEST(a_malformed_check_is_bad);
     RUN_TEST(active_v6_flags_stay_aligned_with_the_names);
     RUN_TEST(a_v6_array_of_another_length_is_ignored_whole);

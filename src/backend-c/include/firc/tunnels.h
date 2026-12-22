@@ -52,6 +52,22 @@ typedef struct {
 } firc_tun_inbound_t;
 
 typedef struct {
+    char *url;
+    char strategy[12];
+    int min_mbps;
+    bool min_set;
+    int speed_tolerance;
+    int interval_s;
+    int timeout_s;
+    int sample_mib;
+    int budget_mib;
+    int confirmations;
+    bool adaptive;
+    int selected_interval_s;
+    bool sel_iv_set;
+} firc_tun_bw_t;
+
+typedef struct {
     char id[FIRC_TUNNEL_ID_CAP];
     char device[16];
     char description[FIRC_TUN_DESCRIPTION_MAX + 1];
@@ -72,6 +88,8 @@ typedef struct {
     int interval_s, silence_s, timeout_s;
     bool timeout_set;
     char select[16];
+    char interrupt[12];
+    firc_tun_bw_t bw;
     char *check_urls[FIRC_TUN_MAX_CHECK_URLS];
     size_t n_check_urls;
     char check_status[64];
@@ -134,6 +152,7 @@ uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t);
 
 const char *firc_tunnels_cache_dir(void);
 bool firc_tunnel_desync_path(const char *id, char *out, size_t cap);
+bool firc_tunnel_bw_path(const char *id, char *out, size_t cap);
 
 /* True when a and b give tunvless the same nodes: source kinds, links and URLs in order. */
 bool firc_tunnel_same_nodes(const firc_tunnel_t *a, const firc_tunnel_t *b);

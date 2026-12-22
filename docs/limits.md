@@ -92,6 +92,36 @@ baseline and the baseline plus four times the margin. A node's score is the mean
 check, plus twice the mean absolute deviation.
 Moves in latency mode go one per pool step, each after one IPv6 check of the new node (`PL_TIMEOUT6_S`, 4 s).
 
+### Bandwidth check
+
+Set by a tunnel's `bandwidth.url`; it needs latency mode (`tconfig.c`, `pool_bw.c`, `bwtest.c`).
+
+| what | where | value | when it is reached |
+|---|---|---|---|
+| download sample | `sampleMiB` | 8 MiB (1 to 256) | the download stops there; a shorter one counts from 1 MiB |
+| download time | `timeout` | 10 s (1 to 60 s) | with 1 MiB or more received the speed so far counts, with less the check fails |
+| daily budget | `budgetMiB` | 256 MiB (8 to 16 384, at least one sample) | every byte received counts, headers and broken downloads too; no check starts that may go over it until the next UTC day |
+| full sweep | `interval` | 21 600 s (300 to 86 400 s), or longer: a day times the answering nodes, divided by the samples the budget holds | a node is measured again when its result is this old; a node without a result goes first, and a result is dropped after two of these intervals |
+| active node recheck | `selectedInterval`, only with `adaptive` | 600 s, or `interval` when that is shorter (60 s to `interval`); or longer: a day times the active nodes, divided by a quarter of the samples | the active nodes are measured again; the sweep leaves this quarter to them, and a budget below 4 samples has no rechecks |
+| check under user load | `pool_bw.c` `BW_BUSY_MIN` | an eighth of the bytes the check got, at least 128 KiB | a slower or failed check with more user traffic than this leaves the old result while that is valid, but its bytes count |
+| checks to drop an active node | `confirmations` | 2 (1 to 5) | the node changes state after this many bad results in a row; one check decides for any other node |
+| kept results | `<id>.bw`, `bwmem.h` `BWMEM_MAX` | 512 nodes, 10 778 bytes | the oldest result is forgotten; a file that cannot be read stops the checks until the next UTC day |
+| writes of that file | `pool_bw.c` `BW_AHEAD_SHARE` | one per 1/32 of the budget and one per run of checks | at the defaults about 60 a day at most, with 1 MiB samples and the largest budget about 3500 |
+| speed corridor, `throughput` | `speedTolerance` | 20 % (1 to 100) | a slower node ranks after every node in the corridor |
+| minimum speed | `minMbps` | `throughput`: none (0 to 10 000 Mbps); `qualify`: 50 Mbps (1 to 10 000) | a slower node is not accepted |
+
+### Connection resets
+
+`interrupt` says which open connections are reset when a slot changes its node; `dead` is the default.
+
+| the slot's old node | `off` | `dead` | `degraded` | `all` |
+|---|---|---|---|---|
+| answers, a better one took its place | kept | kept | kept | reset |
+| lost its speed, or has 2 failed or very slow checks in the window and a stable node replaced it | kept | kept | TCP and QUIC reset | reset |
+| fails a group's check URL | kept | TCP and QUIC reset | TCP and QUIC reset | reset |
+| does not answer | kept | reset | reset | reset |
+| left the list | kept | kept | kept | reset |
+
 ## Subnet rules
 
 | what | where | value | when it is reached |

@@ -2,7 +2,9 @@
 #define STEER_SVCGET_H
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 
+#include "ckcode.h"
 #include "svcurl.h"
 #include "tls13.h"
 
@@ -15,10 +17,17 @@ struct svc_stream {
     struct tls13_io io;
     void (*close)(void *u);
     int (*node_failed)(void *u);
+    size_t (*unread)(void *u);
     void *u;
     svc_stop_fn stop;
     void *stop_u;
+    enum ck_code far;
 };
+
+static inline size_t svc_fd_unread(int fd) {
+    int n = 0;
+    return fd >= 0 && ioctl(fd, FIONREAD, &n) == 0 && n > 0 ? (size_t)n : 0;
+}
 
 typedef int (*svc_open_fn)(const struct vless_node *n, const char *host, uint16_t port, int timeout_s,
                            struct svc_stream *out, char *why, size_t why_n);

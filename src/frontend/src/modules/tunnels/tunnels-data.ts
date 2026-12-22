@@ -1,5 +1,5 @@
 import { splitDevice } from "../../data/iface-choices";
-import type { Tunnel, TunnelSource } from "../../types";
+import type { Tunnel, TunnelBandwidth, TunnelSource } from "../../types";
 import { HttpError } from "../../utils/fetcher";
 import { randomId } from "../../utils/random-id";
 
@@ -25,11 +25,88 @@ export function withKey(tunnel: Tunnel): ClientTunnel {
   return { ...tunnel, key: randomId() };
 }
 
+export function normalizeBandwidth(
+  raw: Partial<TunnelBandwidth> | undefined,
+): TunnelBandwidth | undefined {
+  const url = raw?.url?.trim() ?? "";
+  return url ? bandwidthWith(url, raw) : undefined;
+}
+
+export function bandwidthWith(
+  url: string,
+  raw: Partial<TunnelBandwidth> | undefined,
+): TunnelBandwidth {
+  return {
+    url,
+    strategy: raw?.strategy === "qualify" ? "qualify" : "throughput",
+    ...(raw?.minMbps != null ? { minMbps: raw.minMbps } : {}),
+    speedTolerance: raw?.speedTolerance ?? 20,
+    interval: raw?.interval ?? 21600,
+    timeout: raw?.timeout ?? 10,
+    sampleMiB: raw?.sampleMiB ?? 8,
+    confirmations: raw?.confirmations ?? 2,
+    budgetMiB: raw?.budgetMiB ?? 256,
+    adaptive: raw?.adaptive ?? false,
+    ...(raw?.selectedInterval != null ? { selectedInterval: raw.selectedInterval } : {}),
+  };
+}
+
+function plainBandwidth(raw: TunnelBandwidth | undefined): TunnelBandwidth | undefined {
+  const url = raw?.url?.trim() ?? "";
+  if (!url || !raw) return undefined;
+  return {
+    url,
+    strategy: raw.strategy,
+    ...(raw.minMbps != null ? { minMbps: raw.minMbps } : {}),
+    speedTolerance: raw.speedTolerance,
+    interval: raw.interval,
+    timeout: raw.timeout,
+    sampleMiB: raw.sampleMiB,
+    confirmations: raw.confirmations,
+    budgetMiB: raw.budgetMiB,
+    adaptive: raw.adaptive,
+    ...(raw.selectedInterval != null ? { selectedInterval: raw.selectedInterval } : {}),
+  };
+}
+
 export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
   return tunnels.map((tn) => {
-    const { key: _key, ...rest } = tn as ClientTunnel;
+    const {
+      key: _key,
+      id,
+      device,
+      description,
+      enable,
+      routerPolicies,
+      active,
+      by,
+      interval,
+      silence,
+      failback,
+      select,
+      interrupt,
+      bandwidth,
+      ...rest
+    } = tn as ClientTunnel;
     const urls = (rest.checkUrls ?? []).map((u) => u.trim()).filter(Boolean);
-    const out: Tunnel = { ...rest, checkUrls: urls };
+    const bw = plainBandwidth(bandwidth);
+    const out: Tunnel = {
+      id,
+      device,
+      description,
+      enable,
+      routerPolicies,
+      active,
+      by,
+      interval,
+      silence,
+      failback,
+      ...(select !== undefined ? { select } : {}),
+      ...(interrupt !== undefined ? { interrupt } : {}),
+      ...(bw ? { bandwidth: bw } : {}),
+      ...rest,
+      checkUrls: urls,
+    };
     if (urls.length > 0 && rest.checkStatus) {
       out.checkStatus = rest.checkStatus;
     } else {
@@ -46,6 +123,7 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
 
 export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
   const checkUrls = (raw.checkUrls ?? []).map((u) => u.trim()).filter(Boolean);
+  const bandwidth = normalizeBandwidth(raw.bandwidth);
   return {
     id: raw.id ?? "",
     device: raw.device ?? "",
@@ -58,6 +136,8 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     silence: raw.silence ?? 20,
     failback: raw.failback ?? true,
     select: raw.select ?? "order",
+    interrupt: raw.interrupt ?? "dead",
+    ...(bandwidth ? { bandwidth } : {}),
     checkUrls,
     ...(checkUrls.length > 0 && raw.checkStatus ? { checkStatus: raw.checkStatus } : {}),
     selectedCheckInterval: raw.selectedCheckInterval ?? 0,

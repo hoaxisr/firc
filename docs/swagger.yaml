@@ -2094,6 +2094,67 @@ definitions:
         example: ""
         type: string
     type: object
+  types.TunnelBandwidth:
+    description: 'Optional background HTTP(S) Range GET bandwidth check for automatic node selection (separate from manual iperf3 speed tests). Requires select=latency; omitted when disabled'
+    properties:
+      adaptive:
+        default: false
+        description: 'Recheck active nodes on selectedInterval and recover on speed drop'
+        example: true
+        type: boolean
+      budgetMiB:
+        default: 256
+        description: 'MiB every bandwidth check of this tunnel may download per UTC day, 8..16384 and at least sampleMiB. The checks run less often than interval and selectedInterval when the budget asks for it'
+        example: 256
+        type: integer
+      confirmations:
+        default: 2
+        description: 'Consecutive bad probes before an active node is demoted, 1..5'
+        example: 2
+        type: integer
+      interval:
+        default: 21600
+        description: 'Full bandwidth sweep interval in seconds, 300..86400'
+        example: 21600
+        type: integer
+      minMbps:
+        description: 'Minimum speed in Mbps (0..10000; 0 disables floor in throughput mode, qualify requires >= 1 and defaults to 50 when omitted)'
+        example: 50
+        type: integer
+      sampleMiB:
+        default: 8
+        description: 'Maximum MiB downloaded per node probe, 1..256'
+        example: 8
+        type: integer
+      selectedInterval:
+        description: 'Active-node recheck period in seconds when adaptive is enabled, 60..interval (when omitted, 600 or interval if that is shorter)'
+        example: 600
+        type: integer
+      speedTolerance:
+        default: 20
+        description: 'Throughput corridor percent around the fastest node, 1..100'
+        example: 20
+        type: integer
+      strategy:
+        default: throughput
+        description: 'Ranking strategy: throughput (rank inside speed corridor by latency) or qualify (minimum Mbps threshold)'
+        enum:
+        - throughput
+        - qualify
+        example: throughput
+        type: string
+      timeout:
+        default: 10
+        description: 'Per-node download timeout in seconds, 1..60'
+        example: 10
+        type: integer
+      url:
+        description: 'http:// or https:// download URL (max 512 bytes, ASCII, no whitespace, credentials, or #fragment)'
+        example: http://cdn.example.com/probe.bin
+        type: string
+    required:
+    - url
+    type: object
   types.Tunnel:
     properties:
       active:
@@ -2102,6 +2163,8 @@ definitions:
         type: integer
       advanced:
         $ref: '#/definitions/types.TunnelAdvanced'
+      bandwidth:
+        $ref: '#/definitions/types.TunnelBandwidth'
       by:
         description: 'How flows spread over the active nodes'
         enum:
@@ -2171,6 +2234,16 @@ definitions:
         items:
           $ref: '#/definitions/types.TunnelInbound'
         type: array
+      interrupt:
+        default: dead
+        description: 'Connection reset policy on node switch: off, dead (default), degraded (also drops TCP and QUIC on bandwidth-degraded or severely unstable live nodes while keeping plain UDP), or all'
+        enum:
+        - off
+        - dead
+        - degraded
+        - all
+        example: dead
+        type: string
       interval:
         description: 'Seconds between checks of the active nodes, 5..86400'
         example: 60
@@ -2306,8 +2379,78 @@ definitions:
         example: "403"
         type: string
     type: object
+  types.TunnelNodeSpeed:
+    description: 'The last speed the background bandwidth check measured through the node'
+    properties:
+      mbps:
+        description: 'Megabits per second; 0 when the check failed'
+        example: 87.4
+        type: number
+      admitted:
+        description: 'The node reached the tunnel''s minimum speed; false when the check failed'
+        example: true
+        type: boolean
+      measuredAt:
+        description: 'Unix seconds of the measurement on the router''s wall clock; judge the age by ageS'
+        example: 1765200000
+        type: integer
+      ageS:
+        description: 'Seconds since the measurement; it survives a restart of the tunnel and of the router'
+        example: 5400
+        type: integer
+      why:
+        description: >-
+          Present when not empty: why the last attempt failed; mbps above 0 beside it is the
+          speed of the attempt before, kept while the file server answers 429
+        example: HTTP status 429
+        type: string
+      code:
+        description: >-
+          Present only beside why: why the measurement failed. bw_status (the file server
+          answered another status), bw_limited (it answered 429), bw_no_answer (it did not
+          answer in time or closed the connection), bw_tls (its certificate or its TLS failed,
+          the why says how), bw_incomplete (the download broke off or gave too little),
+          bw_failed (the check before a restart failed, the reason was not kept), or a code of
+          types.TunnelNodeCheck: the node could not be reached or refused, or local.
+          other means the why says it, as does a code the client does not know.
+        example: bw_limited
+        type: string
+      arg:
+        description: 'Present only when the code has one: the HTTP status, or what the code of a node check names'
+        example: "429"
+        type: string
+    type: object
+  types.TunnelBandwidthState:
+    description: 'The background bandwidth check of the tunnel now'
+    properties:
+      running:
+        description: 'Nodes are being measured now'
+        example: false
+        type: boolean
+      mode:
+        description: 'What is measured: every node that is due (full), the active ones (selected), or replacements for a slow one (recovery); empty when not running'
+        enum:
+        - ""
+        - full
+        - selected
+        - recovery
+        example: ""
+        type: string
+      spentMiB:
+        description: 'MiB the checks downloaded this UTC day, as of the last run'
+        example: 38
+        type: integer
+      budgetMiB:
+        description: 'MiB they may download in a UTC day (bandwidth.budgetMiB)'
+        example: 256
+        type: integer
+    type: object
   types.TunnelNodeState:
     properties:
+      speed:
+        allOf:
+        - $ref: '#/definitions/types.TunnelNodeSpeed'
+        description: 'Absent when the bandwidth check is off or has not measured the node'
       check:
         allOf:
         - $ref: '#/definitions/types.TunnelNodeCheck'
@@ -2393,6 +2536,10 @@ definitions:
     type: object
   types.TunnelState:
     properties:
+      bandwidth:
+        allOf:
+        - $ref: '#/definitions/types.TunnelBandwidthState'
+        description: 'Absent when the bandwidth check is off or the tunnel has not reported yet'
       active:
         description: 'Names of the nodes carrying traffic'
         items:

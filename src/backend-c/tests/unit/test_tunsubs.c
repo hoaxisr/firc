@@ -1054,6 +1054,56 @@ TEST the_sweep_keeps_subscription_caches_beside_desync_files(void)
     PASS();
 }
 
+TEST the_sweep_leaves_the_lock_the_measurements_share(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s")));
+    char lock[160], gone[160];
+    snprintf(lock, sizeof lock, "%s/bw.lock", f.cache);
+    snprintf(gone, sizeof gone, "%s/gone.bw", f.cache);
+    ASSERT(write_padded(lock, 0));
+    ASSERT(write_padded(gone, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    ASSERT_EQ(0, access(lock, F_OK));
+    ASSERT_EQ(-1, access(gone, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
+TEST the_sweep_keeps_bw_files_of_configured_tunnels_only(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f));
+    ASSERT(load(&f, TUN("t0", "0", URL, "0s") DESYNC_TUN("d", "1")));
+    static const char *const kept[] = {"t0.bw", "gone.bw.bak"};
+    static const char *const gone[] = {"gone.bw", "d.bw", "t0.bw.tmp.notapid.1", ".bw"};
+    char path[160];
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", f.cache, kept[i]);
+        ASSERT(write_padded(path, 40));
+    }
+    for (size_t i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, "%s/%s", f.cache, gone[i]);
+        ASSERT(write_padded(path, 40));
+    }
+    char live[160];
+    snprintf(live, sizeof live, "%s/t0.bw.tmp.%ld.77", f.cache, (long)getpid());
+    ASSERT(write_padded(live, 40));
+    firc_tunsubs_sweep(f.subs, &f.cfg);
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", f.cache, kept[i]);
+        ASSERT_EQm(kept[i], 0, access(path, F_OK));
+    }
+    for (size_t i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, "%s/%s", f.cache, gone[i]);
+        ASSERT_EQm(gone[i], -1, access(path, F_OK));
+    }
+    ASSERT_EQ(0, access(live, F_OK));
+    fx_down(&f);
+    PASS();
+}
+
 /* catches: a disabled tunnel's body dropped from memory, fetched, handed to the running build, or held under another uplink */
 TEST a_disabled_tunnel_keeps_its_body_unfetched_for_display(void)
 {
@@ -3141,6 +3191,8 @@ SUITE(tunsubs)
     RUN_TEST(sweep_keeps_tmp_of_live_pid);
     RUN_TEST(sweep_removes_tmp_of_dead_pid);
     RUN_TEST(the_sweep_keeps_subscription_caches_beside_desync_files);
+    RUN_TEST(the_sweep_leaves_the_lock_the_measurements_share);
+    RUN_TEST(the_sweep_keeps_bw_files_of_configured_tunnels_only);
     RUN_TEST(one_mark_fetches_once_for_two_tunnels);
     RUN_TEST(a_disabled_tunnel_keeps_its_body_unfetched_for_display);
     RUN_TEST(the_shortest_interval_wins_and_zero_is_by_hand);

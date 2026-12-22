@@ -1956,6 +1956,22 @@ const mockCheck = (tn: any, k: number, status: string) => {
   }
 };
 
+const mockSpeed = (tn: any, k: number, status: string) => {
+  if (!tn.bandwidth?.url || !tn.enable || status === "off" || k % 5 === 4) return {};
+  const ageS = 340 + k * 4100;
+  const mbps = [87.4, 212.6, 6.3, 0][k % 5];
+  const least = tn.bandwidth.minMbps ?? (tn.bandwidth.strategy === "qualify" ? 50 : 0);
+  return {
+    speed: {
+      mbps,
+      admitted: mbps > 0 && mbps >= least,
+      measuredAt: Math.floor(Date.now() / 1000) - ageS,
+      ageS,
+      ...(mbps === 0 ? { why: "HTTP status 404", code: "bw_status", arg: "404" } : {}),
+    },
+  };
+};
+
 const fallbackUp = (tn: any) => {
   const target = String(tn.desyncFallback ?? "");
   if (target === "") return false;
@@ -1999,6 +2015,7 @@ const tunnelState = (tn: any) => {
           : "reserve",
     since: 0,
     check: mockCheck(tn, k, status),
+    ...mockSpeed(tn, k, status),
   }));
   const first = nodes[0];
   if (TUNNELS[0]?.id === tn.id && first?.state === "active") first.v6 = true;
@@ -2019,6 +2036,16 @@ const tunnelState = (tn: any) => {
     ...(tn.desync ? { desyncKeys: desyncRows(tn).length } : {}),
     ...(tn.desync && tn.desyncFallback
       ? { fallback: { target: tn.desyncFallback, up: fallbackUp(tn) } }
+      : {}),
+    ...(tn.bandwidth?.url && status === "up"
+      ? {
+          bandwidth: {
+            running: true,
+            mode: "full",
+            spentMiB: 38,
+            budgetMiB: tn.bandwidth.budgetMiB ?? 256,
+          },
+        }
       : {}),
     active: nodes.filter((n: any) => n.state === "active").map((n: any) => n.name),
     groups: [],
@@ -2169,6 +2196,8 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
       tn.silence,
       tn.failback,
       tn.select ?? "order",
+      tn.interrupt ?? "dead",
+      tn.bandwidth,
       tn.checkUrls ?? [],
       tn.checkStatus ?? "",
       tn.selectedCheckInterval ?? 0,

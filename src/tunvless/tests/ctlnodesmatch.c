@@ -273,6 +273,7 @@ static void cmd(const char *const *hosts, int n) {
     put(buf);
 }
 
+
 static int idx_of(const char *host) {
     char l[256];
     link_of(l, sizeof l, host, host);
@@ -338,6 +339,14 @@ static void pins_verbs_reach_the_hook(void) {
     read_text(cut, err, sizeof err);
     check("pins_verbs_reach_the_hook: the cut command reached the hook", 3, g_names_n);
     check("pins_verbs_reach_the_hook: no ack after a cut command", 2, g_names_ack_n);
+}
+
+static void t_ctlnodes_treats_bwtest_as_unknown(void) {
+    char err[1024];
+    int clears = g_clear_n;
+    read_text("bwtest\nclear\n", err, sizeof err);
+    check("ctlnodes_treats_bwtest_as_unknown: refused once", 1, count_in(err, "unknown command"));
+    check("ctlnodes_treats_bwtest_as_unknown: the next command still runs", 1, g_clear_n - clears);
 }
 
 int main(void) {
@@ -761,9 +770,9 @@ int main(void) {
     put(wbuf);
     close(g_wfd);
     pthread_join(rt, NULL);
-    /* catches: a wake cut by EOF applied as if complete */
     check("t_wake_cut_by_eof", wakes, g_wake_calls);
     pins_verbs_reach_the_hook();
+    t_ctlnodes_treats_bwtest_as_unknown();
     {
         int q[2];
         if (pipe(q) != 0) return 2;

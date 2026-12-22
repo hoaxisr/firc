@@ -3331,7 +3331,8 @@ static pthread_cond_t g_tcp_ready = PTHREAD_COND_INITIALIZER;
 static int g_tcp_n = 1, g_tcp_cap, g_tcp_cursor;
 static int g_tcp_main_efd = -1;
 static int g_tcp_shutdown;
-static uint64_t g_tcp_rx, g_tcp_tx;
+static uint64_t g_tcp_rx, g_tcp_tx, g_sock_bytes;
+static const char *g_dev, *g_sysfs_net = "/sys/class/net";
 static struct {
     uint32_t base[CLOSE_BATCH];
     uint8_t len[CLOSE_BATCH];
@@ -4089,12 +4090,38 @@ static void miss_report(uint64_t now) {
     g_miss.since = now;
 }
 
+static void sock_bytes_add(uint64_t n) {
+    pthread_mutex_lock(&g_tcp_mu);
+    g_sock_bytes += n;
+    pthread_mutex_unlock(&g_tcp_mu);
+}
+
+static uint64_t dev_bytes(const char *stat) {
+    char path[128];
+    unsigned long long v = 0;
+    if (!g_dev) return 0;
+    snprintf(path, sizeof path, "%s/%s/statistics/%s", g_sysfs_net, g_dev, stat);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    if (fscanf(f, "%llu", &v) != 1) v = 0;
+    fclose(f);
+    return v;
+}
+
+uint64_t stack_user_bytes(void) {
+    pthread_mutex_lock(&g_tcp_mu);
+    uint64_t n = g_sock_bytes;
+    pthread_mutex_unlock(&g_tcp_mu);
+    return n + dev_bytes("rx_bytes") + dev_bytes("tx_bytes");
+}
+
 static void tcp_bytes_publish(uint64_t now) {
     uint32_t rx, tx;
     if (!kb_take(&g_kb, now, &rx, &tx)) return;
     pthread_mutex_lock(&g_tcp_mu);
     g_tcp_rx += rx;
     g_tcp_tx += tx;
+    g_sock_bytes += (uint64_t)rx + tx;
     pthread_mutex_unlock(&g_tcp_mu);
 }
 
@@ -4102,6 +4129,7 @@ static void bytes_report(uint64_t now) {
     uint32_t rx = 0, tx = 0;
     uint64_t before = g_kb.at;
     int took = kb_take(&g_kb, now, &rx, &tx);
+    if (took) sock_bytes_add((uint64_t)rx + tx);
     if (g_tcp_n == 1) {
         if (took) ctl_emit_bytes(rx, tx);
     } else if (took || g_kb.at != before) {
@@ -4118,7 +4146,10 @@ static void bytes_report(uint64_t now) {
         }
     }
     for (int i = 0; i < IB_MAX; i++)
-        if (g_ib[i].used && kb_take(&g_ib[i].kb, now, &rx, &tx)) ctl_emit_ibytes(g_ib[i].cfg.port, rx, tx);
+        if (g_ib[i].used && kb_take(&g_ib[i].kb, now, &rx, &tx)) {
+            sock_bytes_add((uint64_t)rx + tx);
+            ctl_emit_ibytes(g_ib[i].cfg.port, rx, tx);
+        }
 }
 
 static void sock_take(const struct tun_dev *tun, int fd, const struct sockaddr_in *pa) {
@@ -5029,7 +5060,7 @@ static void stack_setup(const struct dialer *d) {
 }
 
 int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn ready, void *arg) {
-    const char *dev = tc->dev;
+    const char *dev = g_dev = tc->dev;
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     g_stats = getenv("STEER_TUN_STATS") != NULL;
     g_splice_enabled = splice_wanted(getenv("STEER_VISION_SPLICE"), tc->tcp_port);

@@ -158,6 +158,14 @@ static void ck_if_other(enum ck_code code, const char *arg) {
     if (cur.code == CK_OTHER) ck_set(code, arg);
 }
 
+static void far_failed(struct svc_stream *out, enum ck_code code, const char *arg, enum ck_code far) {
+    struct ck cur;
+    ck_get(&cur);
+    if (cur.code != CK_OTHER) return;
+    ck_set(code, arg);
+    out->far = far;
+}
+
 static int is_ip_literal(const char *host) {
     unsigned char buf[16];
     return inet_pton(AF_INET, host, buf) == 1 || inet_pton(AF_INET6, host, buf) == 1;
@@ -254,6 +262,12 @@ static int tls_wrap_failed(void *u) {
     return s->base.node_failed && s->base.node_failed(s->base.u);
 }
 
+static size_t tls_wrap_unread(void *u) {
+    struct svc_tls_wrap *s = u;
+    size_t n = s->buf_n - s->buf_off + tls13_buffered(&s->t);
+    return n + (s->base.unread ? s->base.unread(s->base.u) : 0);
+}
+
 int svc_open_url_with(svc_open_ex_fn open, const struct vless_node *n, const char *host, uint16_t port, int https,
                       uint64_t dl_ms, svc_stop_fn stop, void *stop_u, struct svc_stream *out,
                       int *hs_ms, uint64_t *after_open_ms, char *why, size_t why_n) {
@@ -309,10 +323,10 @@ int svc_open_url_with(svc_open_ex_fn open, const struct vless_node *n, const cha
         if (rc == SVC_ECANCEL) snprintf(why, why_n, "canceled");
         else if (rc == SVC_ETIMEOUT) {
             snprintf(why, why_n, "timeout sending ClientHello");
-            ck_if_other(CK_TLS_TIMEOUT, NULL);
+            far_failed(out, CK_TLS_TIMEOUT, NULL, CK_BW_NO_ANSWER);
         } else {
             snprintf(why, why_n, "the ClientHello was not sent");
-            ck_if_other(CK_TLS_CLOSED, NULL);
+            far_failed(out, CK_TLS_CLOSED, NULL, CK_BW_NO_ANSWER);
         }
         goto fail;
     }
@@ -325,32 +339,33 @@ int svc_open_url_with(svc_open_ex_fn open, const struct vless_node *n, const cha
         }
         if (rc == TLS13_ETIMEOUT) {
             snprintf(why, why_n, "TLS handshake timeout");
-            ck_if_other(CK_TLS_TIMEOUT, NULL);
+            far_failed(out, CK_TLS_TIMEOUT, NULL, CK_BW_NO_ANSWER);
             rc = SVC_ETIMEOUT;
             goto fail;
         }
         if (rc == TLS13_ECERT) {
             snprintf(why, why_n, "TLS with %s failed: %s", host, tls13_verify_reason());
-            ck_if_other(CK_CERT_CHAIN, tls13_verify_reason());
+            far_failed(out, CK_CERT_CHAIN, tls13_verify_reason(), CK_BW_TLS);
         } else if (rc == TLS13_ECLOSED) {
             snprintf(why, why_n, "TLS with %s closed", host);
-            ck_if_other(CK_TLS_CLOSED, NULL);
+            far_failed(out, CK_TLS_CLOSED, NULL, CK_BW_NO_ANSWER);
         } else {
             snprintf(why, why_n, "TLS with %s failed (%d)", host, rc);
-            ck_if_other(CK_TLS, NULL);
+            far_failed(out, CK_TLS, NULL, rc == TLS13_EIO ? CK_BW_NO_ANSWER : CK_BW_TLS);
         }
         rc = -1;
         goto fail;
     }
     if (s->t.alpn[0] && strcmp(s->t.alpn, "http/1.1")) {
         snprintf(why, why_n, "the server chose %s", s->t.alpn);
-        ck_if_other(CK_CHECK_URL_NO_TLS, NULL);
+        far_failed(out, CK_CHECK_URL_NO_TLS, NULL, CK_BW_TLS);
         rc = -1;
         goto fail;
     }
     out->io = (struct tls13_io){ .rd = tls_wrap_rd, .wr = tls_wrap_wr, .u = s };
     out->close = tls_wrap_close;
     out->node_failed = tls_wrap_failed;
+    out->unread = tls_wrap_unread;
     out->u = s;
     out->stop = stop;
     out->stop_u = stop_u;

@@ -245,6 +245,20 @@ export type TunnelInboundState = {
   txBps: number;
 };
 
+export type TunnelBandwidth = {
+  url: string;
+  strategy: "throughput" | "qualify";
+  minMbps?: number;
+  speedTolerance: number;
+  interval: number;
+  timeout: number;
+  sampleMiB: number;
+  confirmations: number;
+  budgetMiB: number;
+  adaptive: boolean;
+  selectedInterval?: number;
+};
+
 export type Tunnel = {
   id: string;
   device: string;
@@ -257,6 +271,8 @@ export type Tunnel = {
   silence: number;
   failback: boolean;
   select?: "order" | "latency";
+  interrupt?: "off" | "dead" | "degraded" | "all";
+  bandwidth?: TunnelBandwidth;
   checkUrls?: string[];
   checkStatus?: string;
   selectedCheckInterval?: number;
@@ -355,6 +371,12 @@ export type NodeFailCode =
   | "venc"
   | "quic"
   | "local"
+  | "bw_status"
+  | "bw_limited"
+  | "bw_no_answer"
+  | "bw_incomplete"
+  | "bw_failed"
+  | "bw_tls"
   | "other";
 
 export type TunnelNodeCheck = {
@@ -368,6 +390,23 @@ export type TunnelNodeCheck = {
   arg?: string;
 };
 
+export type TunnelNodeSpeed = {
+  mbps: number;
+  admitted: boolean;
+  measuredAt: number;
+  ageS: number;
+  why?: string;
+  code?: NodeFailCode | string;
+  arg?: string;
+};
+
+export type TunnelBandwidthState = {
+  running: boolean;
+  mode: string;
+  spentMiB: number;
+  budgetMiB: number;
+};
+
 export type TunnelNodeState = {
   key: string;
   name: string;
@@ -377,6 +416,7 @@ export type TunnelNodeState = {
   skipReason?: string;
   check?: TunnelNodeCheck | null;
   v6?: boolean;
+  speed?: TunnelNodeSpeed;
 };
 
 export type TunnelSubUsage = {
@@ -410,6 +450,7 @@ export type TunnelState = {
   active: string[];
   groups: string[];
   nodes: TunnelNodeState[];
+  bandwidth?: TunnelBandwidthState;
   subscriptions: TunnelSubState[];
   rxBps: number;
   txBps: number;

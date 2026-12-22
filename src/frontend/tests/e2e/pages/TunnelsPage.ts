@@ -283,6 +283,16 @@ export class TunnelsPage {
     await this.stillAfterAnimation(id);
   }
 
+  async speedMode(id: string, label: string) {
+    await this.card(id).getByRole("button", { name: "Choose by speed" }).click();
+    await this.page.locator("[data-select-item]").filter({ hasText: label }).click();
+  }
+
+  async fineTuning(id: string) {
+    await this.card(id).getByRole("button", { name: "Fine tuning" }).click();
+    await this.stillAfterAnimation(id);
+  }
+
   async stillAfterAnimation(id: string) {
     await this.card(id).evaluate(async (el) => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

@@ -128,7 +128,10 @@ typedef struct {
 
 typedef struct {
     char key[FIRC_TUN_KEY_MAX + 1];
+    bool checked;
+    bool measured;
     firc_tun_check_t c;
+    firc_tun_speed_t s;
 } chk_t;
 
 typedef struct {
@@ -153,6 +156,7 @@ typedef struct {
     keys_t acts;
     keys_t v6s;
     checks_t checks;
+    firc_tun_bw_state_t bw;
     firc_tunwatch_t watch;
     firc_logrep_t no_node;
     ib_t ib[FIRC_TUN_MAX_INBOUNDS];
@@ -389,43 +393,50 @@ static void key_del_from(void *k, const char *key)
     key_del(k, key);
 }
 
-typedef struct {
-    checks_t *k;
-    const firc_tev_t *ev;
-    int64_t at;
-} check_put_t;
-
-static void check_put(void *ud, const char *key)
+static chk_t *check_find(const checks_t *k, const char *key)
 {
-    check_put_t *p = ud;
-    checks_t *k = p->k;
-    chk_t *e = NULL;
-    for (size_t i = 0; i < k->n && e == NULL; i++) {
+    for (size_t i = 0; i < k->n; i++) {
         if (strcmp(k->v[i].key, key) == 0) {
-            e = &k->v[i];
+            return &k->v[i];
         }
     }
-    if (e == NULL) {
-        if (k->n >= FIRC_TUN_MAX_NODES) {
-            return;
-        }
-        chk_t *g = realloc(k->v, (k->n + 1) * sizeof *g);
-        if (g == NULL) {
-            return;
-        }
-        k->v = g;
-        e = &g[k->n++];
-        snprintf(e->key, sizeof e->key, "%s", key);
+    return NULL;
+}
+
+static chk_t *check_add(checks_t *k, const char *key)
+{
+    chk_t *e = check_find(k, key);
+    if (e != NULL || k->n >= FIRC_TUN_MAX_NODES) {
+        return e;
     }
-    e->c.ok = p->ev->check_ok;
-    e->c.hs_ms = p->ev->hs_ms;
-    e->c.ttfb_ms = p->ev->ttfb_ms;
-    e->c.at_ms = p->at;
-    int n = firc_utf8_clamp(p->ev->why, (int)sizeof e->c.why - 1);
-    memcpy(e->c.why, p->ev->why, (size_t)n);
-    e->c.why[n] = 0;
-    snprintf(e->c.code, sizeof e->c.code, "%s", e->c.ok ? "" : p->ev->code);
-    snprintf(e->c.arg, sizeof e->c.arg, "%s", e->c.ok ? "" : p->ev->arg);
+    chk_t *g = realloc(k->v, (k->n + 1) * sizeof *g);
+    if (g == NULL) {
+        return NULL;
+    }
+    k->v = g;
+    e = &g[k->n++];
+    memset(e, 0, sizeof *e);
+    snprintf(e->key, sizeof e->key, "%s", key);
+    return e;
+}
+
+static void copy_why(char *out, size_t cap, const char *why)
+{
+    int n = firc_utf8_clamp(why, (int)cap - 1);
+    memcpy(out, why, (size_t)n);
+    out[n] = 0;
+}
+
+static void check_put(chk_t *e, const firc_tev_t *ev, int64_t at)
+{
+    e->checked = true;
+    e->c.ok = ev->check_ok;
+    e->c.hs_ms = ev->hs_ms;
+    e->c.ttfb_ms = ev->ttfb_ms;
+    e->c.at_ms = at;
+    copy_why(e->c.why, sizeof e->c.why, ev->why);
+    snprintf(e->c.code, sizeof e->c.code, "%s", e->c.ok ? "" : ev->code);
+    snprintf(e->c.arg, sizeof e->c.arg, "%s", e->c.ok ? "" : ev->arg);
 }
 
 static void each_key(const sent_t *x, int pos, const char *name, void (*fn)(void *, const char *), void *ud)
@@ -467,14 +478,33 @@ static const char *check_row(const sent_t *x, int pos, const char *name)
     return one;
 }
 
-static bool sent_key(const sent_t *x, const char *key)
+static const char *sent_link(const sent_t *x, const char *key)
 {
     for (size_t p = 0; p < x->n && x->row_of != NULL; p++) {
         if (strcmp(x->rows.v[x->row_of[p]].key, key) == 0) {
-            return true;
+            return x->src[p].link;
         }
     }
-    return false;
+    return NULL;
+}
+
+static bool sent_key(const sent_t *x, const char *key)
+{
+    return sent_link(x, key) != NULL;
+}
+
+static void forget_moved_checks(checks_t *k, const sent_t *was, const sent_t *now)
+{
+    for (size_t i = 0; i < k->n;) {
+        const char *a = sent_link(was, k->v[i].key);
+        const char *b = sent_link(now, k->v[i].key);
+        if (a != NULL && b != NULL && strcmp(a, b) == 0) {
+            i++;
+        } else {
+            memmove(&k->v[i], &k->v[i + 1], (k->n - i - 1) * sizeof *k->v);
+            k->n--;
+        }
+    }
 }
 
 static void prune(keys_t *k, const sent_t *x)
@@ -484,18 +514,6 @@ static void prune(keys_t *k, const sent_t *x)
             i++;
         } else {
             key_del_at(k, i);
-        }
-    }
-}
-
-static void prune_checks(checks_t *k, const sent_t *x)
-{
-    for (size_t i = 0; i < k->n;) {
-        if (sent_key(x, k->v[i].key)) {
-            i++;
-        } else {
-            memmove(&k->v[i], &k->v[i + 1], (k->n - i - 1) * sizeof *k->v);
-            k->n--;
         }
     }
 }
@@ -517,6 +535,12 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
         if (st->status == FIRC_TUN_ST_OFF) {
             x->checks.n = 0;
         }
+        for (size_t k = 0; st->status == FIRC_TUN_ST_STARTING && k < x->checks.n; k++) {
+            x->checks.v[k].measured = false;
+        }
+        if (st->status != FIRC_TUN_ST_UP && st->status != FIRC_TUN_ST_NO_NODE) {
+            memset(&x->bw, 0, sizeof x->bw);
+        }
         return;
     }
     switch (ev->kind) {
@@ -526,14 +550,28 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
     case FIRC_TEV_NODE_UP:
         each_key(sent, ev->pos, ev->node, key_del_from, &x->downs);
         break;
-    case FIRC_TEV_CHECK: {
+    case FIRC_TEV_CHECK:
+    case FIRC_TEV_BW_NODE: {
         const char *key = check_row(sent, ev->pos, ev->node);
-        if (key != NULL) {
-            check_put_t p = {&x->checks, ev, mono_ms()};
-            check_put(&p, key);
+        chk_t *e = key != NULL ? check_add(&x->checks, key) : NULL;
+        if (e != NULL && ev->kind == FIRC_TEV_CHECK) {
+            check_put(e, ev, mono_ms());
+        } else if (e != NULL) {
+            e->measured = true;
+            e->s.mbps = ev->bw_mbps;
+            e->s.admitted = ev->bw_admitted;
+            e->s.at_ms = mono_ms() - (int64_t)ev->bw_age_s * 1000;
+            copy_why(e->s.why, sizeof e->s.why, ev->why);
+            snprintf(e->s.code, sizeof e->s.code, "%s", ev->code);
+            snprintf(e->s.arg, sizeof e->s.arg, "%s", ev->arg);
         }
         break;
     }
+    case FIRC_TEV_BW:
+        x->bw = (firc_tun_bw_state_t){
+            .have = true, .running = ev->bw_running, .spent = ev->bw_spent, .day = (int64_t)time(NULL) / 86400};
+        snprintf(x->bw.mode, sizeof x->bw.mode, "%s", ev->bw_mode);
+        break;
     case FIRC_TEV_ACTIVE:
         x->acts.n = 0;
         x->v6s.n = 0;
@@ -1889,13 +1927,10 @@ static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
 {
     (void)pid;
     firc_tunrun_t *t = ud;
-    ssize_t c = find(&t->cur, id);
-    if (c < 0 || !t->cur.t[c].desync) {
-        firc_tunsubs_sweep(t->subs, &t->cur);
-    }
+    firc_tunsubs_sweep(t->subs, &t->cur);
     for (int k = 0; k < 2; k++) {
         ssize_t d = find_drain(t, id, k == 1);
-        if (d >= 0 && !held(t, id, t->drains[d].u.mark, k == 1)) {
+        if (d >= 0) {
             release(t, (size_t)d);
         }
     }
@@ -2579,12 +2614,12 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
         if (err != FIRC_OK) {
             firc_log_from(FIRC_LOG_ERROR, tun->device, "node list not built: %s", firc_err_str(err));
         } else {
+            forget_moved_checks(&t->ext[i].checks, &t->sent[i], &fresh);
             free_one_sent(&t->sent[i]);
             t->sent[i] = fresh;
             prune(&t->ext[i].downs, &t->sent[i]);
             prune(&t->ext[i].acts, &t->sent[i]);
             prune(&t->ext[i].v6s, &t->sent[i]);
-            prune_checks(&t->ext[i].checks, &t->sent[i]);
         }
         if (tun->enable && !tun->desync && t->sent[i].n == 0) {
             if (!t->waiting[i]) {
@@ -3337,17 +3372,36 @@ bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char 
 bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out)
 {
     ssize_t i = find(&t->cur, id);
-    if (i < 0 || t->ext == NULL) {
+    const chk_t *e = i >= 0 && t->ext != NULL ? check_find(&t->ext[i].checks, key) : NULL;
+    if (e == NULL || !e->checked) {
         return false;
     }
-    const checks_t *k = &t->ext[i].checks;
-    for (size_t j = 0; j < k->n; j++) {
-        if (strcmp(k->v[j].key, key) == 0) {
-            *out = k->v[j].c;
-            return true;
-        }
+    *out = e->c;
+    return true;
+}
+
+bool firc_tunrun_node_speed(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_speed_t *out)
+{
+    ssize_t i = find(&t->cur, id);
+    const chk_t *e = i >= 0 && t->ext != NULL ? check_find(&t->ext[i].checks, key) : NULL;
+    if (e == NULL || !e->measured) {
+        return false;
     }
-    return false;
+    *out = e->s;
+    return true;
+}
+
+bool firc_tunrun_bandwidth(const firc_tunrun_t *t, const char *id, int64_t wall_s, firc_tun_bw_state_t *out)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || t->ext == NULL || !t->ext[i].bw.have) {
+        return false;
+    }
+    *out = t->ext[i].bw;
+    if (!out->running && wall_s / 86400 > out->day) {
+        out->spent = 0;
+    }
+    return true;
 }
 
 bool firc_tunrun_node_v6(const firc_tunrun_t *t, const char *id, const char *key)

@@ -349,7 +349,7 @@ bool firc_tun_code_ok(const char *s)
     return true;
 }
 
-static void check_code(const cJSON *root, firc_tev_t *out)
+static bool parse_reason(const cJSON *root, firc_tev_t *out)
 {
     const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
     if (c != NULL)
@@ -362,18 +362,18 @@ static void check_code(const cJSON *root, firc_tev_t *out)
         memcpy(out->arg, a->valuestring, (size_t)n);
         out->arg[n] = 0;
     }
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
+    return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
 }
 
 static bool parse_check(const cJSON *root, firc_tev_t *out)
 {
     const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
-    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "why");
     if (!copy_str(root, "node", out->node, sizeof(out->node)) || !cJSON_IsBool(ok) || !opt_index(root, &out->index) ||
         !opt_ms(root, "handshake_ms", &out->hs_ms) || !opt_ms(root, "first_byte_ms", &out->ttfb_ms))
         return false;
     out->check_ok = cJSON_IsTrue(ok);
-    check_code(root, out);
-    return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
+    return parse_reason(root, out);
 }
 
 static bool parse_refused(const cJSON *root, firc_tev_t *out)
@@ -420,6 +420,45 @@ static bool parse_pinlost(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
+static bool whole(const cJSON *v, double max, uint64_t *out)
+{
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= 0) || v->valuedouble > max ||
+        v->valuedouble != (double)(uint64_t)v->valuedouble)
+        return false;
+    *out = (uint64_t)v->valuedouble;
+    return true;
+}
+
+static bool parse_bw(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *run = cJSON_GetObjectItemCaseSensitive(root, "running");
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+    if (!cJSON_IsBool(run) || !cJSON_IsString(mode) || !mode->valuestring)
+        return false;
+    size_t n = strlen(mode->valuestring);
+    if (n >= sizeof(out->bw_mode))
+        return false;
+    memcpy(out->bw_mode, mode->valuestring, n + 1);
+    out->bw_running = cJSON_IsTrue(run);
+    return whole(cJSON_GetObjectItemCaseSensitive(root, "spent"), 1e15, &out->bw_spent);
+}
+
+static bool parse_bw_node(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *mbps = cJSON_GetObjectItemCaseSensitive(root, "mbps");
+    const cJSON *adm = cJSON_GetObjectItemCaseSensitive(root, "admitted");
+    uint64_t age = 0;
+    if (!opt_index(root, &out->index) || !copy_str(root, "node", out->node, sizeof(out->node)) ||
+        !cJSON_IsNumber(mbps) || !(mbps->valuedouble >= 0) || mbps->valuedouble > 1e9 ||
+        !whole(cJSON_GetObjectItemCaseSensitive(root, "bytes"), 1e15, &out->bw_bytes) ||
+        !whole(cJSON_GetObjectItemCaseSensitive(root, "age"), UINT32_MAX, &age) || !cJSON_IsBool(adm))
+        return false;
+    out->bw_mbps = mbps->valuedouble;
+    out->bw_age_s = (uint32_t)age;
+    out->bw_admitted = cJSON_IsTrue(adm);
+    return parse_reason(root, out);
+}
+
 static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
@@ -446,6 +485,14 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     if (strcmp(type, "svc") == 0) {
         out->kind = FIRC_TEV_SVC;
         return parse_svc(root, out);
+    }
+    if (strcmp(type, "bw") == 0) {
+        out->kind = FIRC_TEV_BW;
+        return parse_bw(root, out);
+    }
+    if (strcmp(type, "bw_node") == 0) {
+        out->kind = FIRC_TEV_BW_NODE;
+        return parse_bw_node(root, out);
     }
     if (strcmp(type, "nodes") == 0) {
         out->kind = FIRC_TEV_NODES;
@@ -548,7 +595,8 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
               parse_fields(root, type->valuestring, out) &&
-              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST) ||
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST &&
+                out->kind != FIRC_TEV_BW && out->kind != FIRC_TEV_BW_NODE) ||
                !escaped_nul(line, len));
     cJSON_Delete(root);
     if (!ok) {

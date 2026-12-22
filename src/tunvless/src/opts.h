@@ -28,7 +28,13 @@ struct opts {
     int fallback_mark_set;
     uint32_t table;
     int silence_s, timeout_s, timeout_set, failback;
-    int select, selected_check_interval_s, tolerance_ms, idle_timeout_s, idle_timeout_set;
+    int select, select_set, selected_check_interval_s, tolerance_ms, idle_timeout_s, idle_timeout_set;
+    const char *bw_url_raw;
+    struct url_parts bw_url;
+    struct pool_bw_cfg bw;
+    const char *bw_uplink;
+    int bw_min_set, bw_sel_iv_set, bw_any_set;
+    int interrupt, interrupt_set;
     const char *check_urls_raw[URLCHECK_MAX_URLS];
     struct url_parts check_urls[URLCHECK_MAX_URLS];
     size_t check_urls_n;

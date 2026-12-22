@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 
 import { answerConfirm } from "./pages/confirm";
 import { state, stubDaemon, tunnel, TunnelsPage } from "./pages/TunnelsPage";
@@ -1313,5 +1313,537 @@ test.describe("Node selection", () => {
     await tunnels.expand("b");
     await tunnels.more("b");
     await expect(tunnels.card("b").getByLabel("Idle pause")).toHaveAttribute("placeholder", "1800");
+  });
+
+  test("switching speed selection on takes node selection by latency and saves the settings", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await card.getByRole("button", { name: "Connection reset" }).click();
+    await page.locator('[data-select-item][data-value="degraded"]').click();
+    await expect(card.getByLabel("Test file")).toHaveCount(0);
+    await expect(card.getByText("Turning it on switches node selection")).toBeVisible();
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await expect(card.getByText("Turning it on switches node selection")).toHaveCount(0);
+    await card.getByLabel("Test file").fill("http://cdn.test/probe.bin");
+    await expect(card.getByRole("button", { name: "Node selection" })).toContainText("By latency");
+    await expect(card.getByRole("switch", { name: "Return to the first nodes" })).toHaveCount(0);
+    await expect(
+      card.getByText("By order is unavailable while choosing by speed is on"),
+    ).toBeVisible();
+    await card.getByRole("button", { name: "Node selection" }).click();
+    await expect(page.locator('[data-select-item][data-value="order"]')).toHaveAttribute(
+      "data-disabled",
+      "",
+    );
+    await page.keyboard.press("Escape");
+    await tunnels.more("a");
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("5");
+    await expect(card.getByLabel("Ignore a difference up to")).toHaveCount(0);
+    await tunnels.fineTuning("a");
+    await expect(card.getByLabel("Ignore a difference up to")).toBeVisible();
+    await expect(card.getByLabel("Minimum speed")).toHaveCount(0);
+    await tunnels.speedMode("a", "Only nodes above a minimum");
+    await expect(card.getByLabel("Ignore a difference up to")).toHaveCount(0);
+    await expect(card.getByLabel("Avoid nodes slower than")).toHaveCount(0);
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("50");
+    await card.getByRole("switch", { name: "Watch the node in use" }).click();
+    await expect(card.getByLabel("Measure the node in use every")).toBeVisible();
+    const before1 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before1);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.select).toBe("latency");
+    expect(put.interrupt).toBe("degraded");
+    expect(put.bandwidth.url).toBe("http://cdn.test/probe.bin");
+    expect(put.bandwidth.strategy).toBe("qualify");
+    expect(put.bandwidth.minMbps).toBe(50);
+    expect(put.bandwidth.adaptive).toBe(true);
+    expect("selectedInterval" in put.bandwidth).toBe(false);
+
+    await tunnels.speedMode("a", "Turned off");
+    await expect(card.getByRole("button", { name: "Node selection" })).toContainText("By latency");
+    await expect(card.getByLabel("Daily traffic limit")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    expect("bandwidth" in daemon.puts[1].tunnels[0]).toBe(false);
+    expect(daemon.puts[1].tunnels[0].select).toBe("latency");
+  });
+
+  test("speed selection keeps a custom timeout and flags a bad period of the node in use", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [
+        tunnel("a", "tunvless0", {
+          sources: [SUB, LINK],
+          advanced: { ca: "", insecure: false, timeout: 12, kernelTcp: false, fingerprint: "" },
+        }),
+      ],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await card.getByLabel("Test file").fill("http://cdn.test/p.bin");
+    await tunnels.more("a");
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("12");
+    await tunnels.fineTuning("a");
+    await card.getByLabel("Avoid nodes slower than").fill("0");
+    await card.getByLabel("Measure all nodes again every").fill("300");
+    await card.getByRole("switch", { name: "Watch the node in use" }).click();
+    await expect(card.getByLabel("Measure the node in use every")).toHaveAttribute(
+      "aria-invalid",
+      "false",
+    );
+    await expect(card.getByLabel("Measure the node in use every")).toHaveAttribute(
+      "placeholder",
+      "10800",
+    );
+    await card.getByLabel("Measure the node in use every").fill("400");
+    await expect(card.getByLabel("Measure the node in use every")).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
+    await card.getByLabel("Measure the node in use every").fill("300");
+    await expect(card.getByLabel("Measure the node in use every")).toHaveAttribute(
+      "aria-invalid",
+      "false",
+    );
+    const before1 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before1);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    expect(daemon.puts[0].tunnels[0].bandwidth.minMbps).toBe(0);
+    expect(daemon.puts[0].tunnels[0].bandwidth.selectedInterval).toBe(300);
+
+    await tunnels.speedMode("a", "Only nodes above a minimum");
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("50");
+    await card.getByLabel("Minimum speed").fill("");
+    const before2 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before2);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    expect("minMbps" in daemon.puts[1].tunnels[0].bandwidth).toBe(false);
+
+    await card.getByRole("switch", { name: "Watch the node in use" }).click();
+    await expect(card.getByLabel("Measure the node in use every")).toHaveCount(0);
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(3);
+    expect(daemon.puts[2].tunnels[0].bandwidth.adaptive).toBe(false);
+    expect("selectedInterval" in daemon.puts[2].tunnels[0].bandwidth).toBe(false);
+  });
+
+  test("the daily limit is saved and marked when below one measurement", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK], select: "latency" })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await card.getByLabel("Test file").fill("http://cdn.test/p.bin");
+    const limit = card.getByLabel("Daily traffic limit");
+    await expect(limit).toHaveValue("256");
+    await expect(card.getByTestId("speed-spend")).toHaveCount(0);
+    await tunnels.fineTuning("a");
+    await expect(card.getByLabel("Traffic per measurement")).toHaveValue("8");
+    await card.getByLabel("Traffic per measurement").fill("64");
+    await limit.fill("63");
+    await expect(limit).toHaveAttribute("aria-invalid", "true");
+    await limit.fill("64");
+    await expect(limit).toHaveAttribute("aria-invalid", "false");
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    expect(daemon.puts[0].tunnels[0].bandwidth.budgetMiB).toBe(64);
+  });
+
+  test.describe("the spend of the day", () => {
+    test.use({ timezoneId: "Europe/Moscow" });
+
+    test("the block shows the spend, a running measurement and a used up limit", async ({
+      page,
+    }) => {
+      const bandwidth = { url: "http://cdn.test/p.bin", strategy: "throughput" };
+      const at = (spentMiB: number, running: boolean) => [
+        state("a", "tunvless0", {
+          bandwidth: { running, mode: running ? "full" : "", spentMiB, budgetMiB: 256 },
+        }),
+      ];
+      const daemon = await stubDaemon(page, {
+        tunnels: [tunnel("a", "tunvless0", { sources: [SUB], select: "latency", bandwidth })],
+        states: at(0, false),
+      });
+      const tunnels = new TunnelsPage(page);
+      await tunnels.open();
+      await tunnels.expand("a");
+      const spend = tunnels.card("a").getByTestId("speed-spend");
+      const bar = spend.getByRole("progressbar");
+      await expect(spend).toContainText("Nothing measured yet");
+      daemon.states = at(64, true);
+      await expect(spend).toContainText("Today: 64 of 256 MiB");
+      await expect(spend).toContainText("Measuring now");
+      await expect(bar).toHaveAttribute("aria-valuenow", "25");
+      daemon.states = at(240, false);
+      await expect(spend).toContainText("Today: 240 of 256 MiB");
+      await expect(spend).toContainText("Nothing measured yet");
+      daemon.states = at(250, false);
+      await expect(spend).toContainText("The limit is used up, measuring goes on at 03:00");
+      await expect(spend).not.toContainText("Measuring now");
+    });
+  });
+
+  test("speed selection without a test file is not saved and says why at the field", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await tunnels.save.click();
+    const file = card.locator(".row").filter({ has: page.getByLabel("Test file") });
+    await expect(file).toContainText("Enter the address of a test file");
+    await expect(card.getByLabel("Test file")).toHaveAttribute("aria-invalid", "true");
+    expect(daemon.puts).toHaveLength(0);
+    await expect(card.getByRole("button", { name: "Fine tuning" })).toBeVisible();
+    await expect(card.getByLabel("Traffic per measurement")).toHaveCount(0);
+  });
+
+  test("each mode keeps its own minimum speed while the card is open", async ({ page }) => {
+    const bandwidth = { url: "http://cdn.test/p.bin", strategy: "throughput", minMbps: 30 };
+    await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB], select: "latency", bandwidth })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.fineTuning("a");
+    await expect(card.getByLabel("Avoid nodes slower than")).toHaveValue("30");
+    await tunnels.speedMode("a", "Only nodes above a minimum");
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("30");
+    await card.getByLabel("Minimum speed").fill("80");
+    await tunnels.speedMode("a", "Turned off");
+    await expect(card.getByLabel("Test file")).toHaveCount(0);
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await expect(card.getByLabel("Test file")).toHaveValue("http://cdn.test/p.bin");
+    await expect(card.getByLabel("Avoid nodes slower than")).toHaveValue("30");
+    await expect(tunnels.save).toHaveClass(/inactive/);
+  });
+
+  test("a refusal of a folded speed setting opens the fold and stands at its field", async ({
+    page,
+  }) => {
+    const bandwidth = { url: "http://cdn.test/p.bin", strategy: "throughput" };
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB], select: "latency", bandwidth })],
+      states: [state("a", "tunvless0")],
+    });
+    daemon.putAnswer = (_body, route) =>
+      route.fulfill({
+        status: 400,
+        json: {
+          error: "whole seconds, 1s..60s",
+          field: "bandwidth.timeout",
+          tunnel: "a",
+        },
+      });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    const field = card.getByLabel("Longest single measurement");
+    await expect(field).toHaveCount(0);
+    await card.getByLabel("Daily traffic limit").fill("300");
+    await tunnels.save.click();
+    await expect(field).toBeVisible();
+    await expect(
+      card.locator(".row").filter({ has: page.getByLabel("Longest single measurement") }),
+    ).toContainText("whole seconds, 1s..60s");
+    await tunnels.fineTuning("a");
+    await expect(field).toHaveCount(0);
+  });
+
+  const BW = {
+    url: "http://cdn.test/p.bin",
+    strategy: "throughput",
+    minMbps: 10,
+    speedTolerance: 30,
+    interval: 7200,
+    timeout: 5,
+    sampleMiB: 2,
+    confirmations: 3,
+    budgetMiB: 32,
+    adaptive: true,
+    selectedInterval: 1200,
+  };
+  const bySpeed = (bandwidth: object, extra = {}) =>
+    tunnel("a", "tunvless0", {
+      sources: [SUB],
+      select: "latency",
+      failback: false,
+      bandwidth,
+      ...extra,
+    });
+
+  test("retyping the test file keeps every other speed setting", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [bySpeed(BW)],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const file = tunnels.card("a").getByLabel("Test file");
+    await file.fill("");
+    await file.pressSequentially("http://cdn.test/b.bin");
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    expect(daemon.puts[0].tunnels[0].bandwidth).toEqual({ ...BW, url: "http://cdn.test/b.bin" });
+  });
+
+  test("a letter typed into the test file and deleted leaves nothing to save", async ({ page }) => {
+    const advanced = {
+      ca: "",
+      insecure: false,
+      timeout: 8,
+      kernelTcp: false,
+      fingerprint: "",
+    };
+    await stubDaemon(page, {
+      tunnels: [bySpeed(BW, { failback: true, advanced })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    await tunnels.card("a").getByLabel("Test file").pressSequentially("x");
+    await expect(tunnels.save).not.toHaveClass(/inactive/);
+    await page.keyboard.press("Backspace");
+    await expect(tunnels.save).toHaveClass(/inactive/);
+  });
+
+  test("an emptied speed setting is marked and takes its old value back", async ({ page }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [bySpeed(BW)],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.fineTuning("a");
+    for (const [label, value] of [
+      ["Daily traffic limit", "32"],
+      ["Ignore a difference up to", "30"],
+      ["Measure all nodes again every", "7200"],
+      ["Longest single measurement", "5"],
+      ["Traffic per measurement", "2"],
+      ["Slow results before leaving a node", "3"],
+    ]) {
+      const field = card.getByLabel(label);
+      await field.fill("");
+      await expect(field).toHaveAttribute("aria-invalid", "true");
+      const edge = await field.evaluate((el) => {
+        const { outlineStyle, outlineColor, borderColor } = getComputedStyle(el);
+        return { outlineStyle, outlineColor, borderColor };
+      });
+      expect(edge.outlineStyle).toBe("solid");
+      expect(edge.outlineColor).toBe(edge.borderColor);
+      await expect(tunnels.save).toHaveClass(/inactive/);
+      await field.blur();
+      await expect(field).toHaveValue(value);
+      await expect(field).toHaveAttribute("aria-invalid", "false");
+    }
+    await card.getByLabel("Avoid nodes slower than").fill("");
+    await card.getByLabel("Measure the node in use every").fill("");
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    const { minMbps: _min, selectedInterval: _watch, ...rest } = BW;
+    expect(daemon.puts[0].tunnels[0].bandwidth).toEqual(rest);
+  });
+
+  test("a look at the minimum mode leaves no minimum behind", async ({ page }) => {
+    const { minMbps: _min, ...bandwidth } = BW;
+    await stubDaemon(page, {
+      tunnels: [bySpeed(bandwidth)],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await tunnels.speedMode("a", "Only nodes above a minimum");
+    await expect(card.getByLabel("Minimum speed")).toHaveValue("50");
+    await tunnels.speedMode("a", "Prefer faster nodes");
+    await tunnels.fineTuning("a");
+    await expect(card.getByLabel("Avoid nodes slower than")).toHaveValue("");
+    await expect(tunnels.save).toHaveClass(/inactive/);
+  });
+
+  test("the block tells what the daily limit allows", async ({ page }) => {
+    const { selectedInterval: _watch, ...bandwidth } = { ...BW, sampleMiB: 8, budgetMiB: 256 };
+    await stubDaemon(page, {
+      tunnels: [bySpeed(bandwidth, { exclude: ["0000000a:C"] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    const rowOf = (label: string) => card.locator(".row").filter({ has: page.getByLabel(label) });
+    const limit = rowOf("Daily traffic limit");
+    await expect(limit).toContainText("Each tunnel has its own");
+    await expect(limit).toContainText("Nodes: 2. Measuring them all spends about 16 MiB");
+    await tunnels.fineTuning("a");
+    const watch = rowOf("Measure the node in use every");
+    await expect(watch).toContainText("Empty: 3 h");
+    await expect(card.getByLabel("Measure the node in use every")).toHaveAttribute(
+      "placeholder",
+      "10800",
+    );
+    await expect(watch).not.toContainText("With this daily limit");
+    await card.getByLabel("Measure the node in use every").fill("600");
+    await expect(watch).toContainText("With this daily limit it comes to once every 3 h");
+    const every = rowOf("Measure all nodes again every");
+    await expect(every).not.toContainText("With this daily limit");
+    await card.getByLabel("Measure all nodes again every").fill("3600");
+    await expect(every).toContainText("With this daily limit it comes to once every 2 h");
+    const idle = "Has no effect while the daily limit covers fewer than 4 measurements";
+    await expect(card.getByText(idle)).toHaveCount(0);
+    await card.getByLabel("Daily traffic limit").fill("31");
+    await expect(rowOf("Watch the node in use")).toContainText(idle);
+    await expect(watch).not.toContainText("Empty");
+    await card.getByLabel("Daily traffic limit").fill("8");
+    await expect(limit).toContainText("Nodes: 2, measurements a day within the limit: 1.");
+  });
+
+  test("a desync tunnel offers no speed selection", async ({ page }) => {
+    await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { desync: true, sources: [] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    const card = tunnels.card("a");
+    await card.getByRole("button", { name: "Expand", exact: true }).click();
+    await expect(card.getByText("TCP through the kernel")).toBeVisible();
+    await expect(card.getByText("Choose by speed")).toHaveCount(0);
+  });
+
+  const LONG = "Германия-1 Франкфурт [FAST] premium x10";
+  const measured = (name: string, extra = {}) => ({
+    key: `0000000a:${name}`,
+    name,
+    source: "Provider",
+    state: "reserve",
+    since: 0,
+    check: { ok: true, handshakeMs: 230, firstByteMs: 1400, at: 1, ageS: 5 },
+    ...extra,
+  });
+  const speed = (mbps: number, reason = {}) => ({
+    speed: { mbps, admitted: mbps >= 50, measuredAt: 1, ageS: 7300, ...reason },
+  });
+
+  const HOST = "speedtest.provider.example";
+  const CERT = "the certificate does not match the name";
+
+  for (const width of [1280, 1000, 981, 980, 768, 710, 360]) {
+    test(`the measured speed of a node fits its row at ${width} px and only with speed selection`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      const nodes = [
+        measured(LONG, speed(1187.4)),
+        measured("B", speed(0, { why: "incomplete download", code: "bw_incomplete" })),
+        measured("C"),
+        measured("D", speed(6.3)),
+        measured("E", speed(0, { why: `TLS with ${HOST} failed: ${CERT}`, code: "bw_tls" })),
+      ];
+      const bandwidth = { url: "http://cdn.test/p.bin", strategy: "qualify" };
+      await stubDaemon(page, {
+        nodes: nodes.map(({ key, name, source }) => ({ key, name, source })),
+        tunnels: [
+          tunnel("a", "tunvless0", { sources: [SUB, LINK], select: "latency", bandwidth }),
+          tunnel("b", "tunvless1", { sources: [SUB, LINK] }),
+        ],
+        states: [state("a", "tunvless0", { nodes }), state("b", "tunvless1", { nodes })],
+      });
+      const tunnels = new TunnelsPage(page);
+      if (width < 700) await tunnels.openOnPhone();
+      else await tunnels.open();
+      await tunnels.expand("a");
+      const card = tunnels.card("a");
+      const cells = card.getByTestId("auto-speed");
+      await expect(cells).toHaveText([
+        /^\s*1187 Mbit\/s\s*measured 2 h ago$/,
+        /^\s*failed\s*the download broke off or gave less than 1 MiB\s*measured 2 h ago$/,
+        /^\s*not yet\s*$/,
+        /^\s*6\.3 Mbit\/s\s*Below the set minimum of 50 Mbit\/s\s*measured 2 h ago$/,
+        /^\s*failed\s*file server: TLS with speedtest\.provider\.example failed: the certificate does not match the name\s*measured 2 h ago$/,
+      ]);
+      const label = (cell: Locator) =>
+        cell.evaluate((el) => getComputedStyle(el, "::before").content);
+      const own = width > 980 ? "none" : '"Auto-measured"';
+      expect(await label(cells.first())).toBe(own);
+      expect(await label(card.getByTestId("hand-speed").first())).toBe(
+        width > 980 ? "none" : '"By hand ↓/↑"',
+      );
+      await expect(card.locator(".table .head").getByText("By hand ↓/↑")).toHaveCount(
+        width > 980 ? 1 : 0,
+      );
+      const name = await tunnels.nodeRows("a").first().locator(".nm").boundingBox();
+      expect(name!.width).toBeGreaterThan(110);
+      for (const el of await card.locator(".node > div").all()) {
+        const [inner, outer] = await el.evaluate((d) => [d.scrollWidth, d.clientWidth]);
+        expect(inner).toBeLessThanOrEqual(outer);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+        width,
+      );
+      await tunnels.expand("b");
+      await expect(tunnels.nodeRows("b")).toHaveCount(5);
+      await expect(tunnels.card("b").getByTestId("auto-speed")).toHaveCount(0);
+      await expect(tunnels.card("b").locator(".table .head")).toHaveCount(width > 700 ? 1 : 0);
+    });
+  }
+
+  test("a node promises a measurement only while its tunnel is up and it is not excluded", async ({
+    page,
+  }) => {
+    const nodes = [measured("A"), measured("B")];
+    const daemon = await stubDaemon(page, {
+      nodes: nodes.map(({ key, name, source }) => ({ key, name, source })),
+      tunnels: [bySpeed(BW, { exclude: ["0000000a:B"] })],
+      states: [state("a", "tunvless0", { nodes })],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const cells = tunnels.card("a").getByTestId("auto-speed");
+    await expect(cells).toHaveText(["not yet", "—"]);
+    daemon.states = [state("a", "tunvless0", { status: "off", nodes })];
+    await expect(cells).toHaveText(["—", "—"]);
   });
 });

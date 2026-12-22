@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
 
   import Button from "../../../components/ui/Button.svelte";
   import Tooltip from "../../../components/ui/Tooltip.svelte";
@@ -22,6 +23,7 @@
   import { toast } from "../../../utils/events";
   import { HttpError } from "../../../utils/fetcher";
   import { inboundPortsByNode } from "../inbounds";
+  import { minimumOf } from "../speed-choice";
   import {
     excludedLast,
     keepHidden,
@@ -56,6 +58,11 @@
     (live?.subscriptions ?? []).map((s) => `${s.name}:${s.lastOk}`).join("|"),
   );
   const ports = $derived(inboundPortsByNode(tunnel));
+  const autoSpeed = $derived(Boolean(tunnel.bandwidth?.url?.trim()));
+  const minimum = $derived(minimumOf(store.savedOf(tunnel.id)?.bandwidth));
+  const phone = new MediaQuery("max-width: 700px");
+  const tight = new MediaQuery("max-width: 980px");
+  const stacked = $derived(autoSpeed ? tight.current : phone.current);
   const rows = $derived(uniqueByKey(preview?.nodes ?? []));
   const visible = $derived(rows.map((r) => r.key));
   const canSink = $derived(
@@ -360,19 +367,26 @@
 
     {#if rows.length > 0}
       <div class="table" role="list">
-        <div class="head" aria-hidden="true">
-          <span></span>
-          <span>{t("Node")}</span>
-          <span>{t("Source")}</span>
-          <span>{t("State")}</span>
-          <span class="r">{t("Latency")}</span>
-          <span
-            class="r"
-            title={`${t("Mbit/s, measured with iperf3")}\n${t("Over the TUN path, not kernel TCP")}`}
-            >{t("Speed ↓/↑")}</span
-          >
-          <span class="r">{t("Enabled")}</span>
-        </div>
+        {#if !stacked}
+          <div class="head" class:bw={autoSpeed} aria-hidden="true">
+            <span></span>
+            <span>{t("Node")}</span>
+            <span>{t("Source")}</span>
+            <span>{t("State")}</span>
+            <span class="r">{t("Latency")}</span>
+            {#if autoSpeed}
+              <span class="r" title={t("The router measures it by itself to choose nodes by speed")}
+                >{t("Auto-measured")}</span
+              >
+            {/if}
+            <span
+              class="r"
+              title={`${t("Mbit/s, measured with iperf3")}\n${t("Over the TUN path, not kernel TCP")}`}
+              >{autoSpeed ? t("By hand ↓/↑") : t("Speed ↓/↑")}</span
+            >
+            <span class="r">{t("Enabled")}</span>
+          </div>
+        {/if}
         {#each rows as row (row.key)}
           <NodeRow
             {row}
@@ -389,6 +403,10 @@
             onCancelMeasure={() => void speedtest.cancel()}
             {now}
             {stateAge}
+            {autoSpeed}
+            {stacked}
+            up={live?.status === "up"}
+            {minimum}
             ports={ports.get(row.key) ?? []}
             onToggle={() => (tunnel.exclude = toggleExclude(tunnel.exclude, row.key))}
             onDrop={drop}
@@ -508,6 +526,11 @@
     color: var(--text-2);
     font-size: 0.85rem;
   }
+  .head.bw {
+    grid-template-columns:
+      1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 14.5rem 9rem
+      7rem 4rem;
+  }
   .r {
     text-align: right;
   }
@@ -521,9 +544,6 @@
     .row {
       grid-template-columns: 1fr;
       gap: 8px;
-    }
-    .head {
-      display: none;
     }
     .tools {
       display: contents;

@@ -142,18 +142,21 @@ void ctl_emit_node_down(const char *node, int index, const char *why) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
+static void put_ck(char *k, size_t cap, const struct ck *ck) {
+    char c[100];
+    int o = snprintf(k, cap, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
+    if (ck && ck->arg[0] && ctl_json_str_trunc(c, sizeof c, ck->arg))
+        snprintf(k + o, cap - (size_t)o, ",\"arg\":%s", c);
+}
+
 void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
-    char a[300], b[300], w[310] = "", c[100], k[140] = "", l[1024];
+    char a[300], b[300], w[310] = "", k[140] = "", l[1024];
     ctl_json_str_trunc(a, sizeof a, node);
     if (!ok || (why && why[0])) {
         ctl_json_str_trunc(b, sizeof b, why ? why : "");
         snprintf(w, sizeof w, ",\"why\":%s", b);
     }
-    if (!ok) {
-        int o = snprintf(k, sizeof k, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
-        if (ck && ck->arg[0] && ctl_json_str_trunc(c, sizeof c, ck->arg))
-            snprintf(k + o, sizeof k - (size_t)o, ",\"arg\":%s", c);
-    }
+    if (!ok) put_ck(k, sizeof k, ck);
     int n = snprintf(l, sizeof l,
                      "{\"type\":\"check\",\"node\":%s,\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,"
                      "\"first_byte_ms\":%d%s%s}\n",
@@ -259,5 +262,27 @@ void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t loss
 void ctl_emit_dsy_reset(size_t keys) {
     char l[64];
     int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"reset\":true,\"keys\":%zu}\n", keys);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_bw(int running, const char *mode, uint64_t spent) {
+    char m[64], l[160];
+    ctl_json_str_trunc(m, sizeof m, mode ? mode : "");
+    int n = snprintf(l, sizeof l, "{\"type\":\"bw\",\"running\":%s,\"mode\":%s,\"spent\":%" PRIu64 "}\n",
+                     running ? "true" : "false", m, spent);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_bw_node(int index, const char *node, double mbps, uint64_t bytes, int admitted, const char *why,
+                      const struct ck *ck, uint64_t age_s) {
+    char a[300], b[300], k[140] = "", l[1024];
+    ctl_json_str_trunc(a, sizeof a, node ? node : "");
+    ctl_json_str_trunc(b, sizeof b, why ? why : "");
+    if (why && why[0]) put_ck(k, sizeof k, ck);
+    double safe = __builtin_isfinite(mbps) ? mbps : 0.0;
+    int n = snprintf(l, sizeof l,
+                     "{\"type\":\"bw_node\",\"index\":%d,\"node\":%s,\"mbps\":%.1f,"
+                     "\"bytes\":%" PRIu64 ",\"admitted\":%s,\"why\":%s%s,\"age\":%" PRIu64 "}\n",
+                     index, a, safe, bytes, admitted ? "true" : "false", b, k, age_s);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }

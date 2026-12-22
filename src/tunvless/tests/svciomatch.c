@@ -208,6 +208,7 @@ static int write_all_io(const struct tls13_io *io, const unsigned char *b, size_
 
 struct vsrv {
     int lfd, reject, saw_v6, stop;
+    size_t extra;
     uint16_t port;
     pthread_t th;
 };
@@ -230,6 +231,9 @@ static void *vsrv_main(void *arg) {
                 unsigned char hdr[2] = { 0, 0 };
                 (void)fd_write_all(fd, hdr, 2);
                 (void)fd_write_all(fd, (const unsigned char *)"OK", 2);
+                unsigned char more[512];
+                memset(more, 'm', sizeof more);
+                for (size_t left = s->extra; left; left -= sizeof more) (void)fd_write_all(fd, more, sizeof more);
             }
         }
         close(fd);
@@ -288,6 +292,34 @@ static void t_vless_tcp_and_codes(void) {
     ck_get(&ck);
     check("vless bad uuid rc", -1, rc);
     check("vless bad uuid ck", CK_BAD_LINK, ck.code);
+}
+
+static void t_a_vless_stream_counts_what_it_received_and_nobody_read(void) {
+    struct vsrv s;
+    memset(&s, 0, sizeof s);
+    s.extra = 200u * 512u;
+    s.lfd = listen_loopback(&s.port);
+    pthread_create(&s.th, NULL, vsrv_main, &s);
+    struct vless_node n;
+    init_vless_node(&n, s.port, "tcp", NULL);
+    struct svc_stream st;
+    memset(&st, 0, sizeof st);
+    char why[128];
+    int rc = vless_svc_open_ex(&n, "127.0.0.1", 80, t_now_ms() + 3000 * g_tx, NULL, NULL, NULL, &st, why, sizeof why);
+    check("vless unread: open", 0, rc);
+    (void)st.io.wr(st.io.u, (const unsigned char *)"PING", 4);
+    unsigned char buf[1];
+    check("vless unread: one byte read", 1, (int)st.io.rd(st.io.u, buf, sizeof buf));
+    size_t want = 1 + s.extra, got = 0;
+    for (int i = 0; i < 300 && got != want; i++) {
+        usleep(10000);
+        got = st.unread(st.u);
+    }
+    check("vless unread: the rest, in our buffer and in the socket", (long)want, (long)got);
+    st.close(st.u);
+    __atomic_store_n(&s.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(s.th, NULL);
+    close(s.lfd);
 }
 
 struct grpc_srv {
@@ -684,8 +716,9 @@ static void t_hy2_3mib_and_cancel(void) {
     check("hy2 hs >= 1", 1, hs >= 1);
     check("hy2 wr req", 4, (int)st.io.wr(st.io.u, (const unsigned char *)"GET ", 4));
     unsigned char buf[32768];
-    size_t got = 0;
-    int bad = 0;
+    size_t got = (size_t)st.io.rd(st.io.u, buf, 1);
+    check("hy2 unread counts the rest of the datagram", 1, got == 1 && st.unread(st.u) >= 500);
+    int bad = buf[0] != g_pat[0];
     long r;
     while ((r = st.io.rd(st.io.u, buf, sizeof buf)) > 0) {
         for (long i = 0; i < r; i++)
@@ -911,7 +944,9 @@ static void t_tt_cases(void) {
         unsigned char buf[16];
         if (rc == 0) {
             if (mode == 0) {
-                check("tt clean rd", 2, (int)st.io.rd(st.io.u, buf, sizeof buf));
+                check("tt first byte", 1, (int)st.io.rd(st.io.u, buf, 1));
+                check("tt unread counts the second", 1, st.unread(st.u) >= 1);
+                check("tt clean rd", 1, (int)st.io.rd(st.io.u, buf + 1, sizeof buf - 1));
                 check("tt clean data", 0, memcmp(buf, "TT", 2));
                 check("tt clean eof", 0, (int)st.io.rd(st.io.u, buf, sizeof buf));
             } else if (mode == 1) {
@@ -1175,6 +1210,10 @@ static void t_tls13_wrap_and_urlcheck(void) {
         unsigned char buf[256];
         size_t got = 0;
         long r;
+        if (mode == 0) {
+            got = (size_t)st.io.rd(st.io.u, buf, 1);
+            check("tls unread counts the rest of the record", 1, got == 1 && st.unread(st.u) >= 37);
+        }
         while ((r = st.io.rd(st.io.u, buf + got, sizeof buf - got)) > 0) got += (size_t)r;
         if (mode == 0) check("tls ENOTIFY clean eof", 0, (int)r);
         else if (mode == 1) check("tls boundary EOF clean", 0, (int)r);
@@ -1545,6 +1584,7 @@ int main(void) {
     g_nb = getenv("QC_TEST_NO_BATCH") != NULL;
     if (fixture_init() != 0) return 1;
     t_vless_tcp_and_codes();
+    t_a_vless_stream_counts_what_it_received_and_nobody_read();
     t_vless_grpc_cases();
     t_vless_vision_ewindow();
     t_vless_xhttp_split();

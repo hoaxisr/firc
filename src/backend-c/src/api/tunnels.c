@@ -191,12 +191,33 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddNumberToObject(o, "silence", t->silence_s) != NULL &&
          cJSON_AddBoolToObject(o, "failback", t->failback) != NULL &&
          cJSON_AddStringToObject(o, "select", t->select) != NULL &&
+         cJSON_AddStringToObject(o, "interrupt", t->interrupt) != NULL &&
          put_item(o, "checkUrls", strings_json(t->check_urls, t->n_check_urls)) &&
          cJSON_AddStringToObject(o, "checkStatus", t->check_status) != NULL &&
          cJSON_AddNumberToObject(o, "selectedCheckInterval", t->selected_check_interval_s) != NULL &&
          cJSON_AddNumberToObject(o, "tolerance", t->tolerance_ms) != NULL &&
          (!t->idle_timeout_set || cJSON_AddNumberToObject(o, "idleTimeout", t->idle_timeout_s) != NULL) &&
          cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
+    if (ok && t->bw.url != NULL && t->bw.url[0] != '\0') {
+        cJSON *bw = cJSON_CreateObject();
+        bool bok = bw != NULL && cJSON_AddStringToObject(bw, "url", t->bw.url) != NULL &&
+                   cJSON_AddStringToObject(bw, "strategy", t->bw.strategy) != NULL &&
+                   (!t->bw.min_set || cJSON_AddNumberToObject(bw, "minMbps", t->bw.min_mbps) != NULL) &&
+                   cJSON_AddNumberToObject(bw, "speedTolerance", t->bw.speed_tolerance) != NULL &&
+                   cJSON_AddNumberToObject(bw, "interval", t->bw.interval_s) != NULL &&
+                   cJSON_AddNumberToObject(bw, "timeout", t->bw.timeout_s) != NULL &&
+                   cJSON_AddNumberToObject(bw, "sampleMiB", t->bw.sample_mib) != NULL &&
+                   cJSON_AddNumberToObject(bw, "budgetMiB", t->bw.budget_mib) != NULL &&
+                   cJSON_AddNumberToObject(bw, "confirmations", t->bw.confirmations) != NULL &&
+                   cJSON_AddBoolToObject(bw, "adaptive", t->bw.adaptive) != NULL &&
+                   (!t->bw.sel_iv_set || cJSON_AddNumberToObject(bw, "selectedInterval", t->bw.selected_interval_s) != NULL);
+        if (bok) {
+            ok = put_item(o, "bandwidth", bw);
+        } else {
+            cJSON_Delete(bw);
+            ok = false;
+        }
+    }
     if (ok && t->desync_fallback[0] != '\0') {
         ok = cJSON_AddStringToObject(o, "desyncFallback", t->desync_fallback) != NULL;
     }
@@ -403,6 +424,29 @@ static cJSON *shape_inbounds(const cJSON *v)
     return a;
 }
 
+static cJSON *shape_bandwidth(const cJSON *v)
+{
+    if (!cJSON_IsObject(v)) {
+        return cJSON_Duplicate(v, true);
+    }
+    cJSON *o = cJSON_CreateObject();
+    const cJSON *it;
+    cJSON_ArrayForEach(it, v)
+    {
+        if (o == NULL || cJSON_IsNull(it)) {
+            continue;
+        }
+        bool is_dur = strcmp(it->string, "interval") == 0 || strcmp(it->string, "timeout") == 0 ||
+                      strcmp(it->string, "selectedInterval") == 0;
+        cJSON *x = is_dur ? secs_value(it) : cJSON_Duplicate(it, true);
+        if (!add_shaped(o, it->string, x)) {
+            cJSON_Delete(o);
+            return NULL;
+        }
+    }
+    return o;
+}
+
 static cJSON *shape_tunnel(const cJSON *v)
 {
     if (!cJSON_IsObject(v)) {
@@ -424,6 +468,8 @@ static cJSON *shape_tunnel(const cJSON *v)
         } else if (strcmp(k, "interval") == 0 || strcmp(k, "silence") == 0 ||
                    strcmp(k, "selectedCheckInterval") == 0 || strcmp(k, "idleTimeout") == 0) {
             x = secs_value(it);
+        } else if (strcmp(k, "bandwidth") == 0) {
+            x = shape_bandwidth(it);
         } else if (strcmp(k, "advanced") == 0) {
             x = shape_advanced(it);
         } else if (strcmp(k, "inbounds") == 0) {
@@ -490,9 +536,14 @@ static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
     {"sources", T_ARR}, {"filter", T_STR},  {"filterNot", T_STR}, {"order", T_ARR},    {"exclude", T_ARR},
     {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL},
-    {"select", T_STR}, {"checkUrls", T_ARR}, {"checkStatus", T_STR}, {"selectedCheckInterval", T_NUM},
+    {"select", T_STR}, {"interrupt", T_STR}, {"bandwidth", T_OBJ}, {"checkUrls", T_ARR}, {"checkStatus", T_STR}, {"selectedCheckInterval", T_NUM},
     {"tolerance", T_NUM}, {"idleTimeout", T_NUM}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
+};
+static const jkey_t BW_KEYS[] = {
+    {"url", T_STR}, {"strategy", T_STR}, {"minMbps", T_NUM}, {"speedTolerance", T_NUM}, {"interval", T_NUM},
+    {"timeout", T_NUM}, {"sampleMiB", T_NUM}, {"budgetMiB", T_NUM}, {"confirmations", T_NUM},
+    {"adaptive", T_BOOL}, {"selectedInterval", T_NUM},
 };
 static const jkey_t INBOUND_KEYS[] = {
     {"port", T_NUM}, {"listen", T_STR}, {"node", T_STR}, {"user", T_STR}, {"password", T_STR}};
@@ -588,8 +639,10 @@ static bool tunnel_typed(const cJSON *t, load_err_t *le)
         return false;
     }
     const cJSON *up = cJSON_GetObjectItemCaseSensitive(t, "uplink");
+    const cJSON *bw = cJSON_GetObjectItemCaseSensitive(t, "bandwidth");
     const cJSON *adv = cJSON_GetObjectItemCaseSensitive(t, "advanced");
     if ((cJSON_IsObject(up) && !keys_typed(up, UPLINK_KEYS, sizeof UPLINK_KEYS / sizeof UPLINK_KEYS[0], "uplink.", le)) ||
+        (cJSON_IsObject(bw) && !keys_typed(bw, BW_KEYS, sizeof BW_KEYS / sizeof BW_KEYS[0], "bandwidth.", le)) ||
         (cJSON_IsObject(adv) && !keys_typed(adv, ADVANCED_KEYS, sizeof ADVANCED_KEYS / sizeof ADVANCED_KEYS[0], "advanced.", le)) ||
         !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "order"), "order", le) ||
         !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "exclude"), "exclude", le) ||
@@ -1002,6 +1055,43 @@ static cJSON *check_json(firc_tunnels_ctx_t *ctx, const char *id, const char *ke
     return o;
 }
 
+static bool put_speed(cJSON *o, firc_tunnels_ctx_t *ctx, const char *id, const char *key)
+{
+    firc_tun_speed_t s;
+    if (!firc_tunrun_node_speed(ctx->run, id, key, &s)) {
+        return true;
+    }
+    int64_t age_s = (mono_ms() - s.at_ms) / 1000;
+    cJSON *x = cJSON_CreateObject();
+    if (x == NULL || cJSON_AddNumberToObject(x, "mbps", s.mbps) == NULL ||
+        cJSON_AddBoolToObject(x, "admitted", s.admitted) == NULL ||
+        cJSON_AddNumberToObject(x, "measuredAt", (double)((int64_t)time(NULL) - age_s)) == NULL ||
+        cJSON_AddNumberToObject(x, "ageS", (double)age_s) == NULL ||
+        (s.why[0] != 0 && cJSON_AddStringToObject(x, "why", s.why) == NULL) ||
+        !add_code(x, s.why[0] == 0, s.code, s.arg)) {
+        cJSON_Delete(x);
+        return false;
+    }
+    return put_item(o, "speed", x);
+}
+
+static bool put_bandwidth(cJSON *o, firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t)
+{
+    firc_tun_bw_state_t b;
+    if (t->bw.url == NULL || !firc_tunrun_bandwidth(ctx->run, t->id, (int64_t)time(NULL), &b)) {
+        return true;
+    }
+    cJSON *x = cJSON_CreateObject();
+    if (x == NULL || cJSON_AddBoolToObject(x, "running", b.running) == NULL ||
+        cJSON_AddStringToObject(x, "mode", b.mode) == NULL ||
+        cJSON_AddNumberToObject(x, "spentMiB", (double)((b.spent + (1u << 19)) >> 20)) == NULL ||
+        cJSON_AddNumberToObject(x, "budgetMiB", t->bw.budget_mib) == NULL) {
+        cJSON_Delete(x);
+        return false;
+    }
+    return put_item(o, "bandwidth", x);
+}
+
 static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *st, const firc_tun_node_t *row)
 {
     const char *state = "reserve";
@@ -1026,7 +1116,7 @@ static cJSON *node_state_json(firc_tunnels_ctx_t *ctx, const firc_tun_state_t *s
         cJSON_AddStringToObject(o, "state", state) == NULL ||
         cJSON_AddNumberToObject(o, "since", (double)wall_s_of(since)) == NULL ||
         cJSON_AddStringToObject(o, "skipReason", skip) == NULL ||
-        !cJSON_AddItemToObject(o, "check", check_json(ctx, st->id, row->key)) ||
+        !cJSON_AddItemToObject(o, "check", check_json(ctx, st->id, row->key)) || !put_speed(o, ctx, st->id, row->key) ||
         (v6 && cJSON_AddTrueToObject(o, "v6") == NULL)) {
         cJSON_Delete(o);
         return NULL;
@@ -1240,7 +1330,7 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
     ok = ok && cJSON_AddStringToObject(o, "id", t->id) != NULL &&
          cJSON_AddStringToObject(o, "device", t->device) != NULL && cJSON_AddBoolToObject(o, "enable", t->enable) != NULL &&
          cJSON_AddStringToObject(o, "status", status_name(st->status)) != NULL &&
-         cJSON_AddStringToObject(o, "why", st->why) != NULL && put_router(o, ctx, t);
+         cJSON_AddStringToObject(o, "why", st->why) != NULL && put_router(o, ctx, t) && put_bandwidth(o, ctx, t);
     if (ok && t->desync) {
         ok = cJSON_AddNumberToObject(o, "desyncKeys", (double)firc_tunrun_desync_count(ctx->run, t->id)) != NULL;
     }

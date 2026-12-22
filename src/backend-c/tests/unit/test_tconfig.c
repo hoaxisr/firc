@@ -2051,6 +2051,226 @@ TEST node_selection_fields_affect_argv(void) {
     PASS();
 }
 
+TEST bandwidth_and_interrupt_round_trip(void) {
+    static const char doc[] =
+        "tunnels:\n"
+        "  - id: bw1\n"
+        "    device: tunvless0\n"
+        "    interrupt: degraded\n"
+        "    bandwidth:\n"
+        "      url: \"https://cdn.test/probe.bin\"\n"
+        "    sources:\n"
+        "      - link: \"vless://u@h:443#a\"\n";
+    firc_tunnels_t ts = {0};
+    firc_tun_err_t err = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, doc, strlen(doc), &err));
+    ASSERT_STR_EQ("latency", ts.t[0].select);
+    ASSERT_FALSE(ts.t[0].failback);
+    ASSERT_EQ(5, ts.t[0].timeout_s);
+    ASSERT_EQ(1800, ts.t[0].idle_timeout_s);
+    ASSERT_STR_EQ("degraded", ts.t[0].interrupt);
+    ASSERT_STR_EQ("https://cdn.test/probe.bin", ts.t[0].bw.url);
+    ASSERT_STR_EQ("throughput", ts.t[0].bw.strategy);
+    ASSERT_FALSE(ts.t[0].bw.min_set);
+    ASSERT_EQ(0, ts.t[0].bw.min_mbps);
+    ASSERT_EQ(20, ts.t[0].bw.speed_tolerance);
+    ASSERT_EQ(21600, ts.t[0].bw.interval_s);
+    ASSERT_EQ(10, ts.t[0].bw.timeout_s);
+    ASSERT_EQ(8, ts.t[0].bw.sample_mib);
+    ASSERT_EQ(2, ts.t[0].bw.confirmations);
+    ASSERT_FALSE(ts.t[0].bw.adaptive);
+    ASSERT_FALSE(ts.t[0].bw.sel_iv_set);
+    ASSERT_EQ(600, ts.t[0].bw.selected_interval_s);
+
+    char p[] = "/tmp/tconfig-bw-XXXXXX";
+    int fd = tmpdirs_mkstemp(p);
+    ASSERT(fd >= 0);
+    close(fd);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&ts, p));
+    firc_tunnels_t back = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&back, p, &err));
+    ASSERT(firc_tunnel_same_argv(&ts.t[0], &back.t[0]));
+    ASSERT_STR_EQ("degraded", back.t[0].interrupt);
+    ASSERT_STR_EQ("https://cdn.test/probe.bin", back.t[0].bw.url);
+    ASSERT_FALSE(back.t[0].bw.min_set);
+    ASSERT_FALSE(back.t[0].bw.sel_iv_set);
+    firc_tunnels_free(&ts);
+    firc_tunnels_free(&back);
+
+    static const char qdoc[] =
+        "tunnels:\n"
+        "  - id: bw2\n"
+        "    device: tunvless1\n"
+        "    interrupt: all\n"
+        "    bandwidth:\n"
+        "      url: \"http://cdn.test/file\"\n"
+        "      strategy: qualify\n"
+        "      speedTolerance: 15\n"
+        "      interval: 1h\n"
+        "      timeout: 15s\n"
+        "      sampleMiB: 8\n"
+        "      confirmations: 3\n"
+        "      adaptive: true\n"
+        "      selectedInterval: 5m\n"
+        "    sources:\n"
+        "      - link: \"vless://u@h:443#a\"\n";
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, qdoc, strlen(qdoc), &err));
+    ASSERT_STR_EQ("qualify", ts.t[0].bw.strategy);
+    ASSERT_FALSE(ts.t[0].bw.min_set);
+    ASSERT_EQ(50, ts.t[0].bw.min_mbps);
+    ASSERT_EQ(15, ts.t[0].bw.speed_tolerance);
+    ASSERT_EQ(3600, ts.t[0].bw.interval_s);
+    ASSERT_EQ(15, ts.t[0].bw.timeout_s);
+    ASSERT_EQ(8, ts.t[0].bw.sample_mib);
+    ASSERT_EQ(3, ts.t[0].bw.confirmations);
+    ASSERT(ts.t[0].bw.adaptive);
+    ASSERT(ts.t[0].bw.sel_iv_set);
+    ASSERT_EQ(300, ts.t[0].bw.selected_interval_s);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_save_file(&ts, p));
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_file(&back, p, &err));
+    ASSERT(firc_tunnel_same_argv(&ts.t[0], &back.t[0]));
+    firc_tunnels_free(&ts);
+    firc_tunnels_free(&back);
+
+    static const char bare[] =
+        "tunnels:\n"
+        "  - id: b0\n"
+        "    device: tunvless0\n"
+        "    bandwidth: { url: \"\" }\n"
+        "    sources:\n"
+        "      - link: \"vless://u@h:443#a\"\n";
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, bare, strlen(bare), &err));
+    ASSERT_STR_EQ("dead", ts.t[0].interrupt);
+    ASSERT_EQ(NULL, ts.t[0].bw.url);
+    ASSERT_STR_EQ("order", ts.t[0].select);
+    char saved[4096];
+    ASSERT(saved_text(&ts, saved, sizeof saved));
+    ASSERT(strstr(saved, "interrupt:") == NULL);
+    ASSERT(strstr(saved, "bandwidth:") == NULL);
+    firc_tunnels_free(&ts);
+    PASS();
+}
+
+TEST bandwidth_and_interrupt_validation_and_argv(void) {
+    ASSERT(with_extra("    interrupt: bogus\n", "tunnels[0].interrupt", "off, dead, degraded or all"));
+    ASSERT(with_extra("    bandwidth: { strategy: qualify }\n", "tunnels[0].bandwidth", "requires url"));
+    ASSERT(with_extra("    bandwidth: { url: \"\", minMbps: 50 }\n", "tunnels[0].bandwidth", "requires url"));
+    ASSERT(with_extra("    bandwidth: { url: \"ftp://cdn.test/f\" }\n", "tunnels[0].bandwidth.url", "http:// or https://"));
+    ASSERT(with_extra("    select: order\n    bandwidth: { url: \"http://cdn.test/f\" }\n",
+                      "tunnels[0].bandwidth", "select: order"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", failback: true }\n",
+                      "tunnels[0].bandwidth.failback", "unknown key"));
+    ASSERT(with_extra("    failback: true\n    bandwidth: { url: \"http://cdn.test/f\" }\n",
+                      "tunnels[0].failback", "select: latency"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", strategy: fast }\n",
+                      "tunnels[0].bandwidth.strategy", "throughput or qualify"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", strategy: qualify, minMbps: 0 }\n",
+                      "tunnels[0].bandwidth.minMbps", "1..10000"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", minMbps: 10001 }\n",
+                      "tunnels[0].bandwidth.minMbps", "0..10000"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", speedTolerance: 0 }\n",
+                      "tunnels[0].bandwidth.speedTolerance", "1..100"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", speedTolerance: 101 }\n",
+                      "tunnels[0].bandwidth.speedTolerance", "1..100"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", interval: 299s }\n",
+                      "tunnels[0].bandwidth.interval", "5m..24h"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", timeout: 61s }\n",
+                      "tunnels[0].bandwidth.timeout", "1s..60s"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", sampleMiB: 257 }\n",
+                      "tunnels[0].bandwidth.sampleMiB", "1..256"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", confirmations: 6 }\n",
+                      "tunnels[0].bandwidth.confirmations", "1..5"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", interval: 5m, selectedInterval: 6m }\n",
+                      "tunnels[0].bandwidth.selectedInterval", "bandwidth.interval"));
+    ASSERT(loads_extra("    bandwidth: { url: \"http://cdn.test/f\", interval: 5m, adaptive: false }\n"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\" }\n    advanced: { timeout: 61s }\n",
+                      "tunnels[0].advanced.timeout", "1s..60s"));
+    ASSERT(loads_extra("    bandwidth: { url: \"http://cdn.test/f\" }\n    interval: 1h\n"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\" }\n    interval: 1h\n    idleTimeout: 30m\n",
+                      "tunnels[0].idleTimeout", "at least interval"));
+    {
+        static const char dbw[] = DESYNC_DOC "    bandwidth: { url: \"\" }\n";
+        firc_tunnels_t dt = {0};
+        firc_tun_err_t de = {0};
+        ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&dt, dbw, strlen(dbw), &de));
+        ASSERT_EQ(NULL, dt.t[0].bw.url);
+        firc_tunnels_free(&dt);
+    }
+    ASSERT(refused(DESYNC_DOC "    interrupt: off\n", "tunnels[0].interrupt", "no node selection"));
+    ASSERT(refused(DESYNC_DOC "    bandwidth: { url: \"http://cdn.test/f\" }\n",
+                   "tunnels[0].bandwidth", "no node selection"));
+
+    static const char base[] =
+        "tunnels:\n  - id: x1\n    device: tunvless0\n    interrupt: dead\n"
+        "    bandwidth:\n      url: \"http://cdn.test/a\"\n      strategy: throughput\n"
+        "      speedTolerance: 20\n      interval: 6h\n      timeout: 10s\n"
+        "      sampleMiB: 32\n      confirmations: 2\n      adaptive: false\n"
+        "    sources:\n      - link: \"vless://u@h:443#a\"\n";
+    ASSERT_EQ(2, same_after_in(base, "interrupt: dead", "interrupt: degraded"));
+    ASSERT_EQ(2, same_after_in(base, "http://cdn.test/a", "http://cdn.test/b"));
+    ASSERT_EQ(2, same_after_in(base, "strategy: throughput", "strategy: qualify"));
+    ASSERT_EQ(2, same_after_in(base, "interval: 6h", "interval: 3h"));
+    ASSERT_EQ(2, same_after_in(base, "timeout: 10s", "timeout: 15s"));
+    ASSERT_EQ(2, same_after_in(base, "speedTolerance: 20", "speedTolerance: 25"));
+    ASSERT_EQ(2, same_after_in(base, "sampleMiB: 32", "sampleMiB: 8"));
+    ASSERT_EQ(2, same_after_in(base, "confirmations: 2", "confirmations: 3"));
+    ASSERT_EQ(2, same_after_in(base, "adaptive: false", "adaptive: true"));
+    ASSERT_EQ(2, same_after_in(base, "adaptive: false", "adaptive: false\n      minMbps: 0"));
+    ASSERT_EQ(2, same_after_in(base, "adaptive: false", "adaptive: false\n      selectedInterval: 10m"));
+    static const char base_opt[] =
+        "tunnels:\n  - id: x1\n    device: tunvless0\n    interrupt: dead\n"
+        "    bandwidth:\n      url: \"http://cdn.test/a\"\n      minMbps: 0\n      selectedInterval: 10m\n"
+        "    sources:\n      - link: \"vless://u@h:443#a\"\n";
+    ASSERT_EQ(2, same_after_in(base_opt, "minMbps: 0", "minMbps: 1"));
+    ASSERT_EQ(2, same_after_in(base_opt, "selectedInterval: 10m", "selectedInterval: 5m"));
+    ASSERT_EQ(3, same_after_in(base, "adaptive: false", "adaptive: false"));
+    PASS();
+}
+
+#define BW_ONLY(keys) "tunnels:\n  - id: b\n    device: tunvless0\n    bandwidth: { url: \"http://cdn.test/f\"" keys " }\n" \
+                      "    sources:\n      - link: \"vless://u@h:443#a\"\n"
+
+TEST bandwidth_budget_defaults_to_256_and_refuses_below_the_sample(void) {
+    firc_tunnels_t ts = {0};
+    firc_tun_err_t err = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, BW_ONLY(""), strlen(BW_ONLY("")), &err));
+    ASSERT_EQ(8, ts.t[0].bw.sample_mib);
+    ASSERT_EQ(256, ts.t[0].bw.budget_mib);
+    firc_tunnels_free(&ts);
+    static const char own[] = BW_ONLY(", sampleMiB: 64, budgetMiB: 64");
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, own, strlen(own), &err));
+    char saved[4096];
+    ASSERT(saved_text(&ts, saved, sizeof saved));
+    ASSERT(strstr(saved, "budgetMiB: 64") != NULL);
+    firc_tunnels_free(&ts);
+    ASSERT(loads_extra("    bandwidth: { url: \"http://cdn.test/f\", budgetMiB: 8 }\n"));
+    ASSERT(loads_extra("    bandwidth: { url: \"http://cdn.test/f\", budgetMiB: 16384 }\n"));
+    ASSERT(loads_extra("    bandwidth: { url: \"http://cdn.test/f\", sampleMiB: 256 }\n"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", budgetMiB: 7 }\n",
+                      "tunnels[0].bandwidth.budgetMiB", "8..16384"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", budgetMiB: 16385 }\n",
+                      "tunnels[0].bandwidth.budgetMiB", "8..16384"));
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", sampleMiB: 64, budgetMiB: 63 }\n",
+                      "tunnels[0].bandwidth.budgetMiB", "bandwidth.sampleMiB"));
+    ASSERT(with_extra("    bandwidth: { budgetMiB: 64 }\n", "tunnels[0].bandwidth", "requires url"));
+    static const char base[] = BW_ONLY(", budgetMiB: 256");
+    ASSERT_EQ(2, same_after_in(base, "budgetMiB: 256", "budgetMiB: 512"));
+    PASS();
+}
+
+TEST an_unset_selected_interval_follows_a_short_sweep_interval(void) {
+    firc_tunnels_t ts = {0};
+    firc_tun_err_t err = {0};
+    static const char doc[] = BW_ONLY(", interval: 5m, adaptive: true");
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&ts, doc, strlen(doc), &err));
+    ASSERT_EQ(300, ts.t[0].bw.selected_interval_s);
+    ASSERT_FALSE(ts.t[0].bw.sel_iv_set);
+    firc_tunnels_free(&ts);
+    ASSERT(with_extra("    bandwidth: { url: \"http://cdn.test/f\", interval: 5m, adaptive: true, selectedInterval: 10m }\n",
+                      "tunnels[0].bandwidth.selectedInterval", "bandwidth.interval"));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2196,5 +2416,9 @@ int main(int argc, char **argv) {
     RUN_TEST(latency_with_a_long_interval_derives_idle_from_it);
     RUN_TEST(an_explicit_idle_below_interval_names_idle_timeout);
     RUN_TEST(node_selection_fields_affect_argv);
+    RUN_TEST(bandwidth_and_interrupt_round_trip);
+    RUN_TEST(bandwidth_and_interrupt_validation_and_argv);
+    RUN_TEST(bandwidth_budget_defaults_to_256_and_refuses_below_the_sample);
+    RUN_TEST(an_unset_selected_interval_follows_a_short_sweep_interval);
     GREATEST_MAIN_END();
 }

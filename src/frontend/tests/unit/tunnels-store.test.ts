@@ -24,6 +24,7 @@ Object.defineProperty(globalThis, "localStorage", {
 const { TunnelsStore } = await import("../../src/modules/tunnels/tunnels.svelte");
 const { fieldRefusal, normalizeSource, probeRefusal } =
   await import("../../src/modules/tunnels/tunnels-data");
+const { withStrategy } = await import("../../src/modules/tunnels/speed-choice");
 const { HttpError } = await import("../../src/utils/fetcher");
 
 type Handler = unknown | ((init?: any) => unknown);
@@ -922,5 +923,61 @@ describe("TunnelsStore subscription headers", () => {
     await store.load();
     store.data[0].idleTimeout = 0;
     assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].interrupt = "degraded";
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].bandwidth = {
+      url: "http://cdn.test/probe.bin",
+      strategy: "throughput",
+      speedTolerance: 20,
+      interval: 21600,
+      timeout: 10,
+      sampleMiB: 32,
+      confirmations: 2,
+      budgetMiB: 256,
+      adaptive: false,
+    };
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    const savedBw = {
+      url: "http://cdn.test/probe.bin",
+      strategy: "throughput" as const,
+      speedTolerance: 20,
+      interval: 21600,
+      timeout: 10,
+      sampleMiB: 32,
+      confirmations: 2,
+      budgetMiB: 256,
+      adaptive: false,
+    };
+    stub({ "/tunnels": { tunnels: [tunnel("a", { select: "latency", bandwidth: savedBw })] } });
+    await store.load();
+    assert.deepStrictEqual(store.restarting, []);
+    store.data[0].bandwidth!.interval = 3600;
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    store.data[0].bandwidth!.interval = 21600;
+    assert.deepStrictEqual(store.restarting, []);
+    store.data[0].bandwidth!.adaptive = true;
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+  });
+
+  it("refuses to save speed selection without a test file and sends nothing", async () => {
+    let puts = 0;
+    stub({ "/tunnels": { tunnels: [tunnel("a")] } });
+    const store = new TunnelsStore();
+    await store.load();
+    const inner = globalThis.fetch;
+    globalThis.fetch = ((input: any, init?: any) => {
+      if (init?.method === "PUT") puts++;
+      return inner(input, init);
+    }) as typeof fetch;
+    store.data[0].bandwidth = withStrategy(undefined, "throughput", undefined);
+    assert.strictEqual(store.canSave, true);
+    await store.saveChanges();
+    assert.strictEqual(puts, 0);
+    assert.strictEqual(store.refusalFor("a")?.field, "bandwidth.url");
+    store.data[0].bandwidth!.url = "http://cdn.test/a";
+    await store.saveChanges();
+    assert.strictEqual(puts, 1);
   });
 });
