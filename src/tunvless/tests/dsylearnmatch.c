@@ -112,26 +112,35 @@ static void two_probes_differ_in_random_and_keys(void) {
 
 static void tls_verdict_reads_serverhello_alert_and_short(void) {
     const char *r = "";
-    static const uint8_t sh[] = {0x16, 0x03, 0x03, 0x00, 0x7a, 0x02, 0x00};
+    uint8_t hello[80] = {0x16, 0x03, 0x01, 0x00, 0x4b, 0x01, 0x00, 0x00, 0x47, 0x03, 0x03};
+    uint8_t sh[80] = {0x16, 0x03, 0x03, 0x00, 0x4b, 0x02, 0x00, 0x00, 0x47, 0x03, 0x03};
     static const uint8_t al[] = {0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28};
     static const uint8_t ee[] = {0x16, 0x03, 0x03, 0x00, 0x7a, 0x08, 0x00};
     static const uint8_t ht[] = {'H', 'T', 'T', 'P', '/', '1'};
     static const uint8_t v2[] = {0x16, 0x02, 0x03, 0x00, 0x7a, 0x02};
-    check("tls_verdict: a ServerHello wins", 1, dsyl_tls_verdict(sh, sizeof sh, &r));
-    check("tls_verdict: six bytes of a ServerHello win", 1, dsyl_tls_verdict(sh, 6, &r));
-    check("tls_verdict: five bytes need more", 0, dsyl_tls_verdict(sh, 5, &r));
-    check("tls_verdict: nothing needs more", 0, dsyl_tls_verdict(sh, 0, &r));
+    hello[43] = sh[43] = 32;
+    memset(hello + 44, 0x5a, 32);
+    memset(sh + 44, 0x5a, 32);
+    sh[76] = 0x13;
+    check("tls_verdict: a ServerHello wins", 1, dsyl_tls_verdict(hello, sizeof hello, sh, sizeof sh, &r));
+    check("tls_verdict: six bytes of a ServerHello need more", 0, dsyl_tls_verdict(hello, sizeof hello, sh, 6, &r));
+    check("tls_verdict: five bytes need more", 0, dsyl_tls_verdict(hello, sizeof hello, sh, 5, &r));
+    check("tls_verdict: nothing needs more", 0, dsyl_tls_verdict(hello, sizeof hello, sh, 0, &r));
     r = "";
-    check("tls_verdict: an alert loses", -1, dsyl_tls_verdict(al, sizeof al, &r));
+    sh[50] ^= 1;
+    check("tls_verdict: an answer to the decoy loses", -1, dsyl_tls_verdict(hello, sizeof hello, sh, sizeof sh, &r));
+    check_str("tls_verdict: an answer to the decoy names it", "decoy", r);
+    r = "";
+    check("tls_verdict: an alert loses", -1, dsyl_tls_verdict(hello, sizeof hello, al, sizeof al, &r));
     check_str("tls_verdict: an alert names alert", "alert", r);
     r = "";
-    check("tls_verdict: another handshake message loses", -1, dsyl_tls_verdict(ee, sizeof ee, &r));
+    check("tls_verdict: another handshake message loses", -1, dsyl_tls_verdict(hello, sizeof hello, ee, sizeof ee, &r));
     check_str("tls_verdict: another handshake message is bad", "bad", r);
     r = "";
-    check("tls_verdict: plain text loses", -1, dsyl_tls_verdict(ht, sizeof ht, &r));
+    check("tls_verdict: plain text loses", -1, dsyl_tls_verdict(hello, sizeof hello, ht, sizeof ht, &r));
     check_str("tls_verdict: plain text is bad", "bad", r);
     r = "";
-    check("tls_verdict: a wrong major version loses", -1, dsyl_tls_verdict(v2, sizeof v2, &r));
+    check("tls_verdict: a wrong major version loses", -1, dsyl_tls_verdict(hello, sizeof hello, v2, sizeof v2, &r));
     check_str("tls_verdict: a wrong major version is bad", "bad", r);
 }
 
@@ -611,7 +620,9 @@ static void *answer(void *arg) {
     pthread_cond_broadcast(&g_gcv);
     while (!g_gate_open) pthread_cond_wait(&g_gcv, &g_gmu);
     pthread_mutex_unlock(&g_gmu);
-    static const uint8_t sh[] = {0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00};
+    uint8_t sh[80] = {0x16, 0x03, 0x03, 0x00, 0x4b, 0x02, 0x00, 0x00, 0x47, 0x03, 0x03};
+    memcpy(sh + 43, buf + 43, 33);
+    sh[76] = 0x13;
     send(c, sh, sizeof sh, MSG_NOSIGNAL);
     sleep_ms(100);
     close(c);

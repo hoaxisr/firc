@@ -409,8 +409,6 @@ static void refusals_name_the_token(void) {
     refused("tcp_md5 twice", "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_md5 --lua-desync=multisplit:pos=1",
             "tcp_md5 given twice");
     refused("early_unfooled_fake_is_refused", "--lua-desync=fake:blob=fake_default_tls --lua-desync=multisplit:pos=1", "stage 1: ");
-    refused("tcp_ack_alone_is_refused", "--lua-desync=fake:blob=fake_default_tls:tcp_ack=-66000 --lua-desync=multisplit:pos=1",
-            "tcp_ack=-66000");
     refused("strategy_that_does_nothing_is_refused", "--lua-desync=multisplit:pos=method+2", "pos=method+2");
     refused("empty", "", "--lua-desync=");
     refused("blank", " \r\n\t", "--lua-desync=");
@@ -822,9 +820,156 @@ static void stage_payload_argument_and_negation(void) {
 
 static void what_is_read_but_not_run_is_refused_by_name(void) {
     refused("tcp_nop_del_is_refused_by_name", "--lua-desync=fake:blob=stun:tcp_md5:tcp_nop_del" SPLIT, "stage 1: tcp_nop_del is not supported");
-    refused("tcp_flags_set", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT " --lua-desync=multisplit:pos=2:tcp_flags_set=FIN", "stage 3: tcp_flags_set=FIN is not supported");
-    refused("badsum", "--lua-desync=fake:blob=stun:badsum" SPLIT, "stage 1: badsum is not supported");
-    refused("ip_ttl", "--lua-desync=fake:blob=stun:ip_ttl=4" SPLIT, "stage 1: ip_ttl=4 is not supported");
+    refused("tcp_flags_set", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT " --lua-desync=multisplit:pos=2:tcp_flags_set=FIN", "stage 3: tcp_flags_set would hit the real segments");
+}
+
+#define DECOY "--lua-desync=fake:blob=fake_default_tls:"
+
+static void odd_options_are_read(void) {
+    static const struct {
+        const char *arg;
+        struct dsy_odd want;
+        const char *canon, *note;
+    } row[] = {
+        {"badsum", {.badsum = 1}, ":badsum", "badsum: some large sites take the decoy for data"},
+        {"badsum=0", {.badsum = 1}, ":badsum", "badsum: some large sites take the decoy for data"},
+        {"tcp_ack=-66000", {.ack = -66000}, ":tcp_ack=-66000", ""},
+        {"tcp_ack=+5", {.ack = 5}, ":tcp_ack=5", ""},
+        {"tcp_flags_unset=ACK", {.unset = 0x10}, ":tcp_flags_unset=16", ""},
+        {"tcp_flags_set=SYN", {.set = 2}, ":tcp_flags_set=2", "tcp_flags_set=SYN: some large sites reset the connection"},
+        {"tcp_flags_set=syn,Fin,,push,urg,ece,cwr:tcp_flags_unset=psh,rst", {.set = 0xeb, .unset = 0x0c},
+         ":tcp_flags_set=235:tcp_flags_unset=12", "tcp_flags_set=SYN: some large sites reset the connection"},
+        {"ip_ttl=4", {.ttl = 4}, ":ip_ttl=4", "ip_ttl=4: only for a server farther away than that"},
+        {"ip_ttl=4:tcp_md5", {.ttl = 4}, ":ip_ttl=4", ""},
+        {"ip_ttl=255:tcp_md5", {.ttl = 255}, ":ip_ttl=255", ""},
+        {"tcp_ack=-1:tcp_flags_set=PSH:tcp_md5", {.ack = -1, .set = 8}, ":tcp_ack=-1:tcp_flags_set=8", ""},
+        {"ip_ttl=4:badsum", {.badsum = 1, .ttl = 4}, ":badsum:ip_ttl=4",
+         "badsum: some large sites take the decoy for data; ip_ttl=4: only for a server farther away than that"},
+        {"ip_ttl=4:tcp_seq=1000000", {.ttl = 4}, ":ip_ttl=4", ""},
+        {"badsum:tcp_ts=-600000", {.badsum = 1}, ":badsum", ""},
+        {"badsum:tcp_md5", {.badsum = 1}, ":badsum", ""},
+        {"badsum:tcp_ack=-66000", {.badsum = 1, .ack = -66000}, ":badsum:tcp_ack=-66000", ""},
+        {"badsum:tcp_seq=1000000", {.badsum = 1}, ":badsum", ""},
+        {"ip_ttl=70:badsum", {.badsum = 1, .ttl = 70}, ":badsum:ip_ttl=70", "badsum: some large sites take the decoy for data"},
+        {"ip_ttl=63:badsum", {.badsum = 1, .ttl = 63}, ":badsum:ip_ttl=63",
+         "badsum: some large sites take the decoy for data; ip_ttl=63: only for a server farther away than that"},
+        {"tcp_seq=5000:tcp_ack=-66000", {.ack = -66000}, ":tcp_ack=-66000", ""},
+        {"tcp_ts=-1:tcp_flags_unset=ACK", {.unset = 0x10}, ":tcp_flags_unset=16", ""},
+        {"tcp_ts=100000:tcp_flags_unset=ACK:tcp_flags_set=SYN", {.set = 2, .unset = 0x10}, ":tcp_flags_set=2:tcp_flags_unset=16",
+         "tcp_flags_set=SYN: some large sites reset the connection"},
+        {"tcp_md5:tcp_flags_set=URG", {.set = 0x20}, ":tcp_flags_set=32", ""},
+    };
+    uint64_t id[sizeof row / sizeof *row];
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        char text[300], canon[600], w[120];
+        const struct dsy_odd *got;
+        int same = 0;
+        struct dsy_user u;
+        snprintf(text, sizeof text, DECOY "%s" SPLIT, row[i].arg);
+        u = parsed(row[i].arg, text);
+        got = &u.prof.stage[0].odd;
+        snprintf(w, sizeof w, "%s: its fields", row[i].arg);
+        check(w, 1, got->ack == row[i].want.ack && got->badsum == row[i].want.badsum && got->set == row[i].want.set &&
+              got->unset == row[i].want.unset && got->ttl == row[i].want.ttl);
+        snprintf(w, sizeof w, "%s: its note", row[i].arg);
+        check_str(w, row[i].note, u.note);
+        dsy_stage_canon(&u.prof.stage[0], canon, sizeof canon);
+        snprintf(w, sizeof w, "%s: its text", row[i].arg);
+        check_has(w, row[i].canon, canon);
+        id[i] = u.ident;
+        for (size_t j = 0; j < i; j++) same += id[j] == id[i];
+        snprintf(w, sizeof w, "%s: another identity", row[i].arg);
+        check(w, i == 1, same);
+    }
+}
+
+static void odd_options_that_do_not_help_are_refused(void) {
+    static const struct {
+        const char *arg, *why;
+    } row[] = {
+        {"tcp_ack=-65536", "stage 1: tcp_ack=-65536: so small a step back is valid and the server reads the decoy; use tcp_ack=-66000:tcp_ts_up"},
+        {"tcp_ack", "stage 1: tcp_ack needs a number"},
+        {"tcp_ack=x", "stage 1: tcp_ack=x is not supported"},
+        {"tcp_ack=2147483648", "stage 1: tcp_ack=2147483648 is not supported"},
+        {"ip_ttl=64", "stage 1: ip_ttl=64 reaches the server, which would read the decoy"},
+        {"ip_ttl=0", "stage 1: ip_ttl=0 out of 1..255"},
+        {"ip_ttl=256", "stage 1: ip_ttl=256 out of 1..255"},
+        {"ip_ttl", "stage 1: ip_ttl out of 1..255"},
+        {"tcp_flags_set=0x02", "stage 1: tcp_flags_set=0x02: 0x02 is not a flag, one of FIN SYN RST PSH ACK URG ECE CWR"},
+        {"tcp_flags_unset=ACK,X", "stage 1: tcp_flags_unset=ACK,X: X is not a flag"},
+        {"tcp_flags_unset=AC", "AC is not a flag"},
+        {"tcp_flags_unset=ACKS", "ACKS is not a flag"},
+        {"tcp_flags_set=RST:tcp_md5", "stage 1: tcp_flags_set=RST: a router on the way would close the connection"},
+        {"tcp_flags_set=SYN,RST", "tcp_flags_set=RST: a router on the way would close the connection"},
+        {"tcp_flags_set=FIN:tcp_md5", "stage 1: tcp_flags_set=FIN: a router on the way would close the connection"},
+        {"tcp_flags_set=ACK,FIN:tcp_flags_unset=ACK:tcp_md5", "tcp_flags_set=FIN: a router on the way would close the connection"},
+        {"tcp_flags_set=PSH,ECE", "stage 1: a decoy ahead of the hello needs tcp_ts, tcp_seq or tcp_md5"},
+        {"tcp_flags_set", "stage 1: a decoy ahead of the hello needs tcp_ts, tcp_seq or tcp_md5"},
+        {"tcp_ack=0", "stage 1: a decoy ahead of the hello needs tcp_ts, tcp_seq or tcp_md5"},
+        {"badsum:tcp_seq=5000", "stage 1: tcp_seq=5000: the server keeps the decoy, an upload past 5000 bytes is corrupted; use tcp_seq=-5000"},
+        {"badsum:tcp_seq=500", "stage 1: tcp_seq=500: the server keeps the decoy, an upload past 500 bytes is corrupted; use tcp_seq=-10000"},
+        {"ip_ttl=4:tcp_seq=500", "stage 1: tcp_seq=500: the server keeps the decoy, an upload past 500 bytes is corrupted; use tcp_seq=-10000"},
+        {"tcp_seq=680:tcp_ts=-1", "stage 1: tcp_seq=680: the server keeps the decoy"},
+        {"ip_ttl=4:tcp_seq=5000", "stage 1: tcp_seq=5000: the server keeps the decoy"},
+        {"badsum:badsum", "stage 1: badsum given twice"},
+        {"tcp_ts=1:tcp_flags_unset=ACK", "stage 1: tcp_ts=1 is not older than the real segments"},
+        {"tcp_ts=100000:tcp_flags_unset=ACK", "stage 1: tcp_ts=100000 is not older than the real segments"},
+        {"tcp_flags_set=URG", "stage 1: tcp_flags_set=URG: the server reads the decoy without a byte; add tcp_ts, tcp_seq or tcp_md5"},
+        {"tcp_nop_del:badsum", "stage 1: tcp_nop_del is not supported"},
+    };
+    struct dsy_user u;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        char text[300];
+        snprintf(text, sizeof text, DECOY "%s" SPLIT, row[i].arg);
+        refused(row[i].arg, text, row[i].why);
+    }
+    refused("tcp_ack after a part of the hello", "--lua-desync=hostfakesplit:tcp_ack=-66000",
+            "stage 1: tcp_ack=-66000 after a part of the hello: the server may read the decoy; add tcp_ts_up");
+    parsed("tcp_ack after a part of the hello, the timestamp moved", "--lua-desync=hostfakesplit:tcp_ack=-66000:tcp_ts_up");
+    u = parsed("badsum with a tcp_ack the server may take", "--lua-desync=hostfakesplit:badsum:ip_ttl=4:tcp_ack=-66000");
+    check_str("badsum with a tcp_ack the server may take: note",
+              "badsum: some large sites take the decoy for data; ip_ttl=4: only for a server farther away than that", u.note);
+    u = parsed("badsum with a tcp_ack the server drops", "--lua-desync=hostfakesplit:badsum:ip_ttl=4:tcp_ack=-66000:tcp_ts_up");
+    check_str("badsum with a tcp_ack the server drops: note", "", u.note);
+    parsed("tcp_ack ahead of every part", "--lua-desync=fakeddisorder:pos=midsld:tcp_ack=-66000");
+    refused("tcp_ack between the parts", "--lua-desync=fakedsplit:pos=midsld:tcp_ack=-66000", "add tcp_ts_up");
+    refused("a fill beside a decoy the server reads", "--lua-desync=fakedsplit:pos=5:seqovl=4:tcp_ack=-1", "stage 1: tcp_ack=-1: so small");
+    refused("a decoy blob of odd pieces", "--lua-desync=hostfakesplit:blob=fake_default_tls:badsum", "stage 1: blob=fake_default_tls would reach");
+    refused("a copy of the hello with an old tcp_ack", "--lua-desync=fake:blob=reasm_data:tcp_ack=-1 --lua-desync=fake:blob=0x616263",
+            "stage 1: tcp_ack=-1: so small");
+    refused("a piece of the hello with an old tcp_ack", "--lua-desync=tcpseg:pos=0,-1:tcp_ack=-1 --lua-desync=fake:blob=0x616263",
+            "stage 1: tcp_ack=-1: so small");
+    refused("a copy of the hello with URG", "--lua-desync=fake:blob=reasm_data:tcp_flags_set=URG,ACK", "stage 1: tcp_flags_set=URG: the server");
+    refused("a split copy of the hello with URG", "--lua-desync=multisplit:blob=reasm_data:pos=host+1:tcp_flags_set=URG",
+            "stage 1: tcp_flags_set=URG: the server");
+    u = parsed("badsum in the second stage", "--lua-desync=fake:blob=fake_default_tls:tcp_md5 " DECOY "badsum" SPLIT);
+    check_str("badsum in the second stage: note", "badsum: some large sites take the decoy for data", u.note);
+    parse("--lua-desync=hostfakesplit:blob=fake_default_tls:badsum", &u);
+    check_str("a refused strategy carries no note of its decoy", "", u.note);
+    parsed("FIN without ACK", DECOY "tcp_flags_set=FIN:tcp_flags_unset=ACK" SPLIT);
+}
+
+static void odd_fields_on_real_segments_are_refused(void) {
+    static const char *const args[] = {"badsum", "tcp_ack=5", "tcp_flags_set=SYN", "tcp_flags_unset=ACK", "ip_ttl=4"};
+    for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
+        char text[200], why[120];
+        snprintf(text, sizeof text, "--lua-desync=%s:pos=1:%s", i & 1 ? "multidisorder" : "multisplit", args[i]);
+        snprintf(why, sizeof why, "stage 1: %.*s would hit the real segments", (int)strcspn(args[i], "="), args[i]);
+        refused(args[i], text, why);
+    }
+    refused("a dropped hello of odd pieces", "--lua-desync=tcpseg:pos=0,-1:badsum --lua-desync=drop", "the hello is dropped and never sent");
+}
+
+static void odd_fields_of_a_piece_are_read(void) {
+    struct dsy_user u = parsed("odd fields of a piece", "--lua-desync=tcpseg:pos=0,midsld:tcp_ack=-66000:badsum:tcp_flags_set=PSH:"
+                               "tcp_flags_unset=URG:ip_ttl=4" SPLIT);
+    const struct dsy_odd *got = &u.prof.stage[0].odd;
+    check("odd fields of a piece: kind", DSY_TCPSEG, u.prof.stage[0].kind);
+    check("odd fields of a piece: tcp_ack", -66000, got->ack);
+    check("odd fields of a piece: badsum", 1, got->badsum);
+    check("odd fields of a piece: tcp_flags_set", 8, got->set);
+    check("odd fields of a piece: tcp_flags_unset", 0x20, got->unset);
+    check("odd fields of a piece: ip_ttl", 4, got->ttl);
 }
 
 static void an_argument_nobody_reads_is_noted(void) {
@@ -1101,7 +1246,7 @@ static void only_stages_that_act_are_counted(void) {
 
 static void a_refusal_counts_the_stages_as_written(void) {
     refused("a skipped payload before it", "--payload=http_req --lua-desync=multisplit:pos=5 --payload=tls_client_hello --lua-desync=multisplit:pos=1 "
-            "--lua-desync=fake:blob=stun:tcp_flags_unset=ACK", "stage 3: tcp_flags_unset=ACK is not supported");
+            "--lua-desync=fake:blob=stun:fool=x", "stage 3: fool=x is not supported");
     refused("a stage skipped by its own payload", "--lua-desync=fake:blob=stun:tcp_md5:payload=http_req --lua-desync=fake:blob=fake_default_tls" SPLIT,
             "stage 2: a decoy ahead of the hello");
     refused("a missing optional blob before it", "--lua-desync=fake:blob=nofile:optional --lua-desync=fake:blob=stun:tcp_ts=-1" SPLIT,
@@ -1610,6 +1755,10 @@ int main(void) {
     free_lua_is_refused_by_name();
     stage_payload_argument_and_negation();
     what_is_read_but_not_run_is_refused_by_name();
+    odd_options_are_read();
+    odd_options_that_do_not_help_are_refused();
+    odd_fields_on_real_segments_are_refused();
+    odd_fields_of_a_piece_are_read();
     an_argument_nobody_reads_is_noted();
     drop_without_coverage_is_refused();
     split_shapes_are_read();

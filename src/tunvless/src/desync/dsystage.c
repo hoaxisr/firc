@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "dsyblob.h"
 
@@ -44,6 +45,11 @@ enum key {
     K_TS_UP,
     K_IP_ID,
     K_IP_ID_CONN,
+    K_TCP_ACK,
+    K_FLAGS_SET,
+    K_FLAGS_UNSET,
+    K_BADSUM,
+    K_IP_TTL,
     K_PAYLOAD,
     K_DIR,
 };
@@ -80,12 +86,12 @@ static const struct {
     {"nofake2", FAKED | BIT(DSY_HOSTFAKESPLIT), K_NOFAKE2},
     {"nofake3", FAKED, K_NOFAKE3},
     {"nofake4", FAKED, K_NOFAKE4},
-    {"tcp_ack", SENDERS, K_REFUSED},
-    {"tcp_flags_set", SENDERS, K_REFUSED},
-    {"tcp_flags_unset", SENDERS, K_REFUSED},
+    {"tcp_ack", SENDERS, K_TCP_ACK},
+    {"tcp_flags_set", SENDERS, K_FLAGS_SET},
+    {"tcp_flags_unset", SENDERS, K_FLAGS_UNSET},
     {"tcp_nop_del", SENDERS, K_REFUSED},
-    {"badsum", SENDERS, K_REFUSED},
-    {"ip_ttl", SENDERS, K_REFUSED},
+    {"badsum", SENDERS, K_BADSUM},
+    {"ip_ttl", SENDERS, K_IP_TTL},
     {"ip_autottl", SENDERS, K_REFUSED},
     {"fool", SENDERS, K_REFUSED},
     {"ipfrag", SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT)), K_REFUSED},
@@ -619,6 +625,26 @@ static int set_ip_id(struct dsy_stage *s, const struct arg *a, const struct dsy_
     return not_supported(to, a);
 }
 
+static const struct {
+    const char *name;
+    uint8_t bit;
+} flags[] = {{"FIN", DSY_FIN}, {"SYN", DSY_SYN}, {"RST", DSY_RST}, {"PSH", DSY_PSH}, {"PUSH", DSY_PSH},
+             {"ACK", DSY_ACK}, {"URG", DSY_URG}, {"ECE", DSY_ECE}, {"CWR", DSY_CWR}};
+
+static int set_flags(const struct arg *a, uint8_t *out, const struct dsy_say *to) {
+    for (const char *p = a->v, *end = a->v + a->n; p < end;) {
+        size_t n = 0, i = 0;
+        while (p + n < end && p[n] != ',') n++;
+        while (i < sizeof flags / sizeof *flags && (strlen(flags[i].name) != n || strncasecmp(p, flags[i].name, n))) i++;
+        if (n && i == sizeof flags / sizeof *flags)
+            return dsy_refuse(to, "%.*s: %.*s is not a flag, one of FIN SYN RST PSH ACK URG ECE CWR", a->len > 48 ? 48 : (int)a->len, a->key,
+                              n > 16 ? 16 : (int)n, p);
+        if (n) *out |= flags[i].bit;
+        p += n + 1;
+    }
+    return 0;
+}
+
 static int payload_arg(const struct arg *a, const struct dsy_say *to) {
     char list[64];
     int own;
@@ -670,6 +696,14 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
     case K_TCP_MD5:
         if (a->n) return not_supported(to, a);
         s->tcp_md5 = 1;
+        break;
+    case K_TCP_ACK: return set_number(a, &s->odd.ack, to);
+    case K_FLAGS_SET: return set_flags(a, &s->odd.set, to);
+    case K_FLAGS_UNSET: return set_flags(a, &s->odd.unset, to);
+    case K_BADSUM: s->odd.badsum = 1; break;
+    case K_IP_TTL:
+        if (num(a->v, a->n, 1, 255, &v)) return dsy_refuse(to, "%.*s out of 1..255", a->len > 40 ? 40 : (int)a->len, a->key);
+        s->odd.ttl = (uint8_t)v;
         break;
     case K_PAYLOAD: return payload_arg(a, to);
     case K_DIR:
@@ -861,6 +895,11 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
     if (s->ip_id == DSY_ID_CONN) add_text(k, ":ip_id_conn", "");
     else if (s->ip_id) add_text(k, ":ip_id=", ip_ids[s->ip_id]);
     if (s->nofake) add_num(k, ":nofake=", s->nofake);
+    if (s->odd.badsum) add_text(k, ":badsum", "");
+    if (s->odd.ack) add_num(k, ":tcp_ack=", s->odd.ack);
+    if (s->odd.set) add_num(k, ":tcp_flags_set=", s->odd.set);
+    if (s->odd.unset) add_num(k, ":tcp_flags_unset=", s->odd.unset);
+    if (s->odd.ttl) add_num(k, ":ip_ttl=", s->odd.ttl);
 }
 
 static int drawn(const struct dsy_profile *p, int i) {

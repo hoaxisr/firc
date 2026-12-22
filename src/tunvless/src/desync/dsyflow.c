@@ -54,6 +54,16 @@ static int set_int(int fd, int opt, int v) {
     return setsockopt(fd, IPPROTO_TCP, opt, &v, sizeof v);
 }
 
+int dsy_repair_off(int fd) {
+    if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF_NO_WP) == 0) return 0;
+    int ttl = 0, hop = 1;
+    socklen_t l = sizeof ttl;
+    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &l) < 0 || setsockopt(fd, IPPROTO_IP, IP_TTL, &hop, sizeof hop) < 0) return -1;
+    int rc = set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF);
+    if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) return -1;
+    return rc;
+}
+
 static int snapshot(int fd, uint32_t *snd, uint32_t *rcv, uint32_t *open) {
     if (set_int(fd, TCP_REPAIR, TCP_REPAIR_ON) < 0) return -1;
     int rc = 0;
@@ -72,9 +82,7 @@ static int snapshot(int fd, uint32_t *snd, uint32_t *rcv, uint32_t *open) {
         uint32_t taken = *rcv - w.rcv_wup;
         *open = taken < w.rcv_wnd ? w.rcv_wnd - taken : 0;
     }
-    if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF_NO_WP) < 0)
-        if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF) < 0) rc = -1;
-    return rc;
+    return dsy_repair_off(fd) < 0 ? -1 : rc;
 }
 
 uint32_t dsy_clock(int fd) {
@@ -104,8 +112,7 @@ static int queue_hello(int fd, const uint8_t *b, size_t len, size_t *queued) {
         if (k >= 0 && (size_t)k < len) errno = ETIMEDOUT;
     }
     int e = errno;
-    if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF_NO_WP) < 0)
-        if (set_int(fd, TCP_REPAIR, TCP_REPAIR_OFF) < 0) return -1;
+    if (dsy_repair_off(fd) < 0) return -1;
     errno = e;
     return 0;
 }

@@ -481,11 +481,12 @@ static int refuse_kept(const struct dsy_profile *p, int stage, const struct dsy_
     if (!r) return out_of_memory(to);
     r->p = *p;
     r->p.stage[stage].tcp_seq = (int32_t)-seq;
+    r->p.stage[stage].odd.badsum = r->p.stage[stage].odd.ttl = 0;
     for (size_t i = 0; parsed && i < REFERENCES; i++) {
         struct dsy_delivery got = {0};
         parsed = reference_hello(r, reference_sizes[i]);
         if (!parsed || dsy_plan_build(&r->h, &r->p, &r->plan)) continue;
-        dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 0, &got);
+        dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 1, 0, &got);
         if (got.skip == DSY_SKIP_SPOILED && got.stage <= stage + 1) instead = -10000;
     }
     free(r);
@@ -510,13 +511,21 @@ static int refuse_break(const struct dsy_profile *p, const int *at, const struct
     }
     s += got->stage - 1;
     to->stage = at[got->stage - 1];
-    if (s->blob[0] && (s->tcp_ts || s->tcp_seq || s->tcp_md5) &&
+    if (s->blob[0] && (s->tcp_ts || s->tcp_seq || s->tcp_md5 || dsy_odd_name(&s->odd)) &&
         (s->kind == DSY_HOSTFAKESPLIT || s->kind == DSY_FAKEDSPLIT || s->kind == DSY_FAKEDDISORDER))
         return dsy_refuse(to, "blob=%.40s would reach the server as data", s->blob);
     if (got->bare && !s->blob[0] && s->seqovl[0]) return dsy_refuse(to, "seqovl=%s: its fill would reach the server as data", s->seqovl);
     if (s->tcp_ts > 1) return dsy_refuse(to, "tcp_ts=%ld is newer than the hello, the server drops what comes after it", (long)s->tcp_ts);
     if (s->tcp_seq > 0) return refuse_kept(p, got->stage - 1, to);
     if (s->tcp_seq < 0) return dsy_refuse(to, "tcp_seq=%ld: the end of the decoy would reach the server as data", (long)s->tcp_seq);
+    if (dsy_odd_dropped(&(struct dsy_odd){.ack = s->odd.ack}))
+        return dsy_refuse(to, "tcp_ack=%ld after a part of the hello: the server may read the decoy; add tcp_ts_up", (long)s->odd.ack);
+    if (s->odd.ack)
+        return dsy_refuse(to, "tcp_ack=%ld: so small a step back is valid and the server reads the decoy; use tcp_ack=-66000:tcp_ts_up",
+                          (long)s->odd.ack);
+    if (s->odd.ttl) return dsy_refuse(to, "ip_ttl=%d reaches the server, which would read the decoy", s->odd.ttl);
+    if (s->odd.set & DSY_URG)
+        return dsy_refuse(to, "tcp_flags_set=URG: the server reads the decoy without a byte; add tcp_ts, tcp_seq or tcp_md5");
     return dsy_refuse(to, "a decoy %s the hello needs tcp_ts, tcp_seq or tcp_md5", got->at < end ? "ahead of" : "longer than");
 }
 
@@ -541,7 +550,7 @@ static int changes_the_hello(const struct dsy_profile *p, const int *at, struct 
         if (!reference_hello(r, reference_sizes[i])) break;
         rc = dsy_plan_build(&r->h, p, &r->plan);
         if (rc) got = (struct dsy_delivery){.skip = r->plan.skip};
-        else rc = dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 0, &got);
+        else rc = dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 1, 0, &got);
         if (got.skip == DSY_SKIP_SYSTEM) break;
         acts = !rc && r->plan.n;
         if (!rc || end) continue;
@@ -557,24 +566,58 @@ static int changes_the_hello(const struct dsy_profile *p, const int *at, struct 
     return refuse_nothing(p, at, to);
 }
 
+static int dropped_by_all(const struct dsy_stage *s) {
+    struct dsy_odd o = s->odd;
+    o.badsum = o.ttl = 0;
+    return s->tcp_ts < -1 || s->tcp_md5 || dsy_odd_dropped(&o);
+}
+
+static int has_other_protection(const struct dsy_profile *p, int stage, const int *at) {
+    struct dsy_say quiet = {0};
+    struct dsy_profile q = *p;
+    q.stage[stage].odd.badsum = q.stage[stage].odd.ttl = 0;
+    return !changes_the_hello(&q, at, &quiet);
+}
+
+static void warn(const struct dsy_profile *p, const int *at, const struct dsy_say *to) {
+    for (int i = 0; i < p->nstages; i++) {
+        const struct dsy_stage *s = &p->stage[i];
+        int alone = (s->odd.badsum || s->odd.ttl) && !has_other_protection(p, i, at);
+        if (alone && s->odd.badsum) dsy_note(to, 0, "badsum: some large sites take the decoy for data");
+        if (s->odd.set & DSY_SYN) dsy_note(to, 0, "tcp_flags_set=SYN: some large sites reset the connection");
+        if (alone && dsy_odd_dropped(&(struct dsy_odd){.ttl = s->odd.ttl}))
+            dsy_note(to, 0, "ip_ttl=%d: only for a server farther away than that", s->odd.ttl);
+    }
+}
+
 static int sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
+    int r;
     if (!p || p->nstages < 1 || p->nstages > DSY_STAGES)
         return dsy_refuse(to, "%d stages, 1 to %d expected", p ? p->nstages : 0, DSY_STAGES);
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
+        struct dsy_odd odd;
+        int fin;
         to->stage = at[i];
         if (s->kind < DSY_FAKE || s->kind > DSY_DROP) return dsy_refuse(to, "unknown kind");
         if (s->kind == DSY_FAKE && !s->blob[0]) return dsy_refuse(to, "fake without blob=");
         if ((s->kind == DSY_MULTISPLIT || s->kind == DSY_MULTIDISORDER) && !s->blob[0] &&
-            (s->tcp_ts || s->tcp_seq || s->tcp_md5))
+            (s->tcp_ts || s->tcp_seq || s->tcp_md5 || dsy_odd_name(&s->odd)))
             return dsy_refuse(to, "%s would hit the real segments",
-                              s->tcp_ts ? "tcp_ts" : s->tcp_seq ? "tcp_seq" : "tcp_md5");
-        if (s->tcp_ts > -2 && s->tcp_ts && !s->tcp_seq && !s->tcp_md5)
+                              s->tcp_ts ? "tcp_ts" : s->tcp_seq ? "tcp_seq" : s->tcp_md5 ? "tcp_md5" : dsy_odd_name(&s->odd));
+        fin = s->odd.set & DSY_FIN && !(s->odd.set & DSY_SYN) && (s->odd.set & DSY_ACK || !(s->odd.unset & DSY_ACK));
+        if (fin || s->odd.set & DSY_RST)
+            return dsy_refuse(to, "tcp_flags_set=%s: a router on the way would close the connection", fin ? "FIN" : "RST");
+        odd = s->odd;
+        if (s->tcp_ts > 0) odd.unset = 0;
+        if (s->tcp_ts > -2 && s->tcp_ts && !s->tcp_seq && !s->tcp_md5 && !dsy_odd_dropped(&odd))
             return dsy_refuse(to, "tcp_ts=%ld is not older than the real segments", (long)s->tcp_ts);
-        if (s->tcp_seq > 0 && s->tcp_seq < DSY_SERVER_WINDOW && s->tcp_ts > -2 && !s->tcp_md5) return refuse_kept(p, i, to);
+        if (s->tcp_seq > 0 && s->tcp_seq < DSY_SERVER_WINDOW && !dropped_by_all(s)) return refuse_kept(p, i, to);
     }
     to->stage = 0;
-    return changes_the_hello(p, at, to);
+    r = changes_the_hello(p, at, to);
+    if (!r) warn(p, at, to);
+    return r;
 }
 
 int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap) {

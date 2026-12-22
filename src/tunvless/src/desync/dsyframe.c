@@ -9,8 +9,6 @@
 #define TCPH 20
 #define TS_OPT 12
 #define MD5_OPT 20
-#define ACK 0x10
-#define PSH 0x08
 
 static void put16(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -47,7 +45,7 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
     put16(ip + 2, (uint32_t)total);
     put16(ip + 4, t->id);
     put16(ip + 6, 0x4000);
-    ip[8] = t->ttl;
+    ip[8] = p->odd.ttl ? p->odd.ttl : t->ttl;
     ip[9] = 6;
     memcpy(ip + 12, &t->saddr, 4);
     memcpy(ip + 16, &t->daddr, 4);
@@ -56,9 +54,9 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
     memcpy(tcp, &t->sport, 2);
     memcpy(tcp + 2, &t->dport, 2);
     put32(tcp + 4, t->snd_nxt + p->off + rel + (uint32_t)p->seq_delta);
-    put32(tcp + 8, t->rcv_nxt);
+    put32(tcp + 8, t->rcv_nxt + (uint32_t)p->odd.ack);
     tcp[12] = (uint8_t)(((TCPH + optlen) / 4) << 4);
-    tcp[13] = t->flags;
+    tcp[13] = (uint8_t)((t->flags & ~p->odd.unset) | (rel ? p->odd.set & ~DSY_URG : p->odd.set));
     put16(tcp + 14, t->window);
 
     if (t->ts_ok) {
@@ -78,7 +76,13 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
 
     size_t tl = total - IPH;
     uint32_t ph = sum16(ip + 12, 8, 0) + 6 + (uint32_t)tl;
-    put16(tcp + 16, finish(sum16(tcp, tl, ph)));
+    uint32_t sum = finish(sum16(tcp, tl, ph));
+    if (p->odd.badsum) {
+        uint8_t r[2] = {0};
+        os_rand_seed(r, sizeof r);
+        sum ^= 1 + (uint32_t)(r[0] << 8 | r[1]) % 0xfffe;
+    }
+    put16(tcp + 16, sum);
     return total;
 }
 
@@ -126,10 +130,10 @@ int dsy_emit(const struct dsy_tuple *t, const struct dsy_plan *pl, const struct 
     struct dsy_tuple at = *t;
     struct ids ids = {.first = t->id};
     struct dsy_delivery got;
-    int rc = dsy_plan_deliver(pl, h, t->snd_mss, t->waited, &got);
-    if (rc) return !dsy_plan_deliver(pl, h, t->snd_mss, 0, &got) ? DSY_ELATE : rc;
+    int rc = dsy_plan_deliver(pl, h, t->snd_mss, t->ts_ok, t->waited, &got);
+    if (rc) return !dsy_plan_deliver(pl, h, t->snd_mss, t->ts_ok, 0, &got) ? DSY_ELATE : rc;
     if (!pl->dropped && got.reach > (uint64_t)t->snd_cwnd * t->snd_mss) return DSY_ESKIP;
-    at.flags = h->end > t->snd_mss ? ACK : ACK | PSH;
+    at.flags = h->end > t->snd_mss ? DSY_ACK : DSY_ACK | DSY_PSH;
     for (int i = 0; i < pl->n; i++) {
         if (pl->dropped && i == got.whole && to->hello(to->ctx)) return -1;
         if (emit_pkt(&at, &ids, pl, &pl->pkt[i], to)) return -1;

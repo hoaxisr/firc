@@ -35,6 +35,8 @@
 #define DSY_HELLO_TIMEOUT_MS 10000
 #define DSY_TRIAL_MS 5000
 #define DSY_FLOW_DEADLINE_MS 10000
+#define DSY_KEEP_S 5
+#define DSY_KEEP_PROBES 127
 #define DSY_SNAPSHOT_KEYS 32
 #define DSY_TICK_KEYS 64
 #define DSY_CARD_ROWS (DSY_TICK_KEYS + DSYL_BACKOFF_NAMES + DSYL_RECENT)
@@ -66,6 +68,8 @@ struct dsy_sess {
     unsigned char *tail;
     size_t tail_n;
     size_t tail_off;
+    uint8_t answer[DSY_ANSWER_MAX];
+    uint8_t answer_n;
     uint8_t v6;
     uint8_t phase;
     uint8_t cat_active;
@@ -186,6 +190,7 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
     }
     dsy_set_nonblock(fd);
     s->fd = fd;
+    s->answer_n = 0;
     if (!s->udp) s->connected = dsy_clock(fd);
     if (s->udp && !s->v6) {
         socklen_t sl = sizeof s->sock_ttl;
@@ -425,6 +430,16 @@ static int dsy_must_play(struct dsy_sess *s) {
     return s->path == DP_PINNED || (dsymem_learned(g_mem, DSY_TCP, s->cat.sni, dsy_now_s(), &id) && id == dsy_cur_id(s));
 }
 
+static void dsy_keep_awake(int fd, const struct dsy_profile *p) {
+    int on = 1, gap = DSY_KEEP_S, probes = DSY_KEEP_PROBES, odd = 0;
+    for (int i = 0; i < p->nstages; i++) odd |= p->stage[i].odd.ack;
+    if (!odd) return;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &gap, sizeof gap);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &gap, sizeof gap);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof probes);
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+}
+
 static int dsy_play_current(struct dsy_sess *s) {
     for (;;) {
         struct dsy_profile prof;
@@ -463,6 +478,7 @@ static int dsy_play_current(struct dsy_sess *s) {
         if (rc == 0) {
             s->out_off = s->flight_n;
             s->out_end = s->flight_n;
+            dsy_keep_awake(s->fd, &prof);
             dsy_arm(s);
             return SEND_OK;
         }
@@ -1288,19 +1304,39 @@ static void dsy_tick(uint64_t now_ms) {
     if (g_mem_path[0]) dsymem_save_due(g_mem, g_mem_path, now_ms / 1000, dsy_now_s(), 0);
 }
 
+static int dsy_decoy_loss(struct dsy_sess *s) {
+    dsy_cat_fail(s, "decoy");
+    return dsy_after_loss(s, DSY_EV_READ_ERR) == SEND_REDIAL ? SEND_REDIAL : -1;
+}
+
 static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data,
                     size_t *got) {
     struct dsy_sess *s = sess;
     *data = buf;
     *got = 0;
     if (s->udp) return dsy_uread(s, buf, cap, got);
-    ssize_t r = recv(s->fd, buf, cap, 0);
+    size_t held = s->answer_n;
+    memcpy(buf, s->answer, held);
+    if (held && s->phase == PH_RELAY) {
+        s->answer_n = 0;
+        *got = held;
+        return 0;
+    }
+    ssize_t r = recv(s->fd, buf + held, cap - held, 0);
     if (r > 0) {
+        size_t n = held + (size_t)r;
         if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) {
             dsy_log_fallback(s, "win", "ok");
             s->phase = PH_RELAY;
             s->fsm.st = DSY_DONE;
         } else if (s->phase == PH_PLAYED) {
+            int ours = dsy_hello_answered(s->flight, s->flight_n, buf, n);
+            if (ours < 0) return dsy_decoy_loss(s);
+            if (ours == 0 && n < sizeof s->answer) {
+                memcpy(s->answer, buf, n);
+                s->answer_n = (uint8_t)n;
+                return 0;
+            }
             enum dsy_ev ev = buf[0] == 0x15 ? DSY_EV_SRV_ALERT : DSY_EV_SRV_DATA;
             uint32_t lat = (uint32_t)(dsy_now_ms() - s->arm_ms);
             enum dsy_act act = dsy_fsm_step(&s->fsm, ev);
@@ -1319,7 +1355,8 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
             s->phase = PH_PASS;
             if (dsy_flush_out(s) < 0) return -1;
         }
-        *got = (size_t)r;
+        s->answer_n = 0;
+        *got = n;
         return 0;
     }
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;

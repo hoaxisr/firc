@@ -36,6 +36,7 @@ struct dsy_pkt {
     uint8_t stage;
     int32_t seq_delta, ts_delta;
     uint8_t md5, ts_up, ip_id;
+    struct dsy_odd odd;
     uint16_t rep;
 };
 
@@ -57,8 +58,10 @@ struct dsy_delivery {
     uint32_t at, reach;
 };
 
+const char *dsy_odd_name(const struct dsy_odd *o);
+int dsy_odd_dropped(const struct dsy_odd *o);
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out);
 uint16_t dsy_seg(uint32_t snd_mss, const struct dsy_pkt *p);
-int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, uint32_t waited, struct dsy_delivery *out);
+int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, int ts_ok, uint32_t waited, struct dsy_delivery *out);
 
 #endif

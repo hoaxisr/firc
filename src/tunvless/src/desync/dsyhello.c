@@ -103,6 +103,35 @@ int dsy_hello_parse(const uint8_t *b, size_t n, struct dsy_hello *h) {
     return r;
 }
 
+static size_t handshake_head(const uint8_t *b, size_t n, uint8_t *out, size_t cap) {
+    size_t got = 0;
+    for (size_t p = 0; got < cap && p + 5 < n && b[p] == 0x16;) {
+        size_t len = be16(b + p + 3), take = n - p - 5 < len ? n - p - 5 : len;
+        if (take > cap - got) take = cap - got;
+        memcpy(out + got, b + p + 5, take);
+        got += take;
+        p += 5 + len;
+    }
+    return got;
+}
+
+int dsy_hello_answered(const uint8_t *hello, size_t hn, const uint8_t *answer, size_t n) {
+    enum { SID = 39, TLS13 = 0x13 };
+    uint8_t ours[SID + 32], his[SID + 32 + 1];
+    size_t got, len;
+    if (n && answer[0] != 0x16) return 1;
+    got = handshake_head(answer, n, his, sizeof his);
+    if (got && his[0] != 0x02) return 1;
+    if (got < SID) return 0;
+    len = his[SID - 1];
+    if (len > 32) return 1;
+    if (got <= SID + len) return 0;
+    if (his[SID + len] != TLS13) return 1;
+    got = handshake_head(hello, hn, ours, sizeof ours);
+    if (got < SID || got < (size_t)SID + ours[SID - 1]) return 1;
+    return ours[SID - 1] == len && !memcmp(ours + SID, his + SID, len) ? 1 : -1;
+}
+
 int dsy_hello_parse_hs(const uint8_t *hs, size_t n, struct dsy_hello *out) {
     memset(out, 0, sizeof *out);
     out->b = hs;

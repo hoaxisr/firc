@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../lib/scrypto.h"
+#include "dsyhello.h"
 #include "reality.h"
 
 int dsyl_tls_hello(const char *sni, uint8_t *out, size_t cap, size_t *out_len) {
@@ -23,9 +24,12 @@ int dsyl_tls_hello(const char *sni, uint8_t *out, size_t cap, size_t *out_len) {
     return rc == 0 ? 0 : -1;
 }
 
-int dsyl_tls_verdict(const uint8_t *p, size_t n, const char **reason) {
+int dsyl_tls_verdict(const uint8_t *hello, size_t hn, const uint8_t *p, size_t n, const char **reason) {
     if (n < 6) return 0;
-    if (p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02) return 1;
+    if (p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02) {
+        *reason = "decoy";
+        return dsy_hello_answered(hello, hn, p, n);
+    }
     *reason = p[0] == 0x15 ? "alert" : "bad";
     return -1;
 }

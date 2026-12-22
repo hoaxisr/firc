@@ -22,6 +22,13 @@ enum dsy_kind {
 
 enum dsy_ip_id { DSY_ID_SEQ, DSY_ID_CONN, DSY_ID_NONE, DSY_ID_RND, DSY_ID_ZERO };
 
+enum { DSY_FIN = 1, DSY_SYN = 2, DSY_RST = 4, DSY_PSH = 8, DSY_ACK = 16, DSY_URG = 32, DSY_ECE = 64, DSY_CWR = 128 };
+
+struct dsy_odd {
+    int32_t ack;
+    uint8_t badsum, set, unset, ttl;
+};
+
 struct dsy_stage {
     enum dsy_kind kind;
     char blob[DSY_BLOB_NAME];
@@ -36,6 +43,7 @@ struct dsy_stage {
     char midhost[32];
     char disorder_after[32];
     int32_t tcp_seq, tcp_ts;
+    struct dsy_odd odd;
     uint16_t repeats;
     uint8_t mods, pattern_mods, fill_mods;
     uint8_t share, pattern_share, fill_share;

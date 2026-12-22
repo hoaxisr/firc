@@ -232,6 +232,14 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
         return "rst"
     if rule.startswith("silent-first:"):
         return "silent" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule.startswith("decoy-first:"):
+        return "decoy" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule.startswith("cut-first:"):
+        return "half" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule in ("half", "halves"):
+        return rule
+    if rule.startswith("as:"):
+        return rule
     if rule.startswith("rst-then-silent:"):
         return "rst" if n <= int(rule.split(":", 1)[1]) else "silent"
     return "answer"
@@ -463,6 +471,74 @@ def rstgate(c):
     reset(c)
 
 
+RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+
+def server_hello(sid):
+    body = b"\x03\x03" + os.urandom(32) + b"\x20" + sid + b"\x13\x01\x00\x00\x06\x00\x2b\x00\x02\x03\x04"
+    return b"\x16\x03\x03" + struct.pack("!H", 4 + len(body)) + b"\x02" + struct.pack("!I", len(body))[1:] + body
+
+
+def answer_in_halves(c, whole):
+    hello = server_hello(c.recv(65536)[44:76])
+    print("SENT %s" % (hello if whole else hello[:40]).hex(), flush=True)
+    c.sendall(hello[:40])
+    time.sleep(1)
+    if whole:
+        c.sendall(hello[40:])
+    c.shutdown(socket.SHUT_WR)
+    time.sleep(3)
+
+
+def answer_a_decoy(c):
+    hello = server_hello(os.urandom(32))
+    c.recv(65536)
+    c.sendall(hello[:50])
+    time.sleep(0.2)
+    c.sendall(hello[50:])
+    time.sleep(3)
+
+
+def answer_as(c, kind, greeting):
+    own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    own.load_cert_chain(cert, key)
+    if kind.startswith("tls12"):
+        own.maximum_version = ssl.TLSVersion.TLSv1_2
+    if kind == "tls12-id":
+        own.options |= ssl.OP_NO_TICKET
+    if kind == "retry":
+        own.set_ecdh_curve("secp384r1")
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+    t = own.wrap_bio(i, o, server_side=True)
+    told = False
+    for act in t.do_handshake, lambda: t.write(greeting), lambda: t.read(16):
+        while True:
+            try:
+                act()
+                want = False
+            except ssl.SSLWantReadError:
+                want = True
+            out = o.read()
+            if out and not told:
+                told = True
+                print("SH %d %02x %s" % (out[43], out[44 + out[43]], "retry" if out[11:43] == RETRY else "hello"), flush=True)
+                if kind == "slow":
+                    for k in 20, 40:
+                        c.sendall(out[:k])
+                        time.sleep(0.4)
+                        out = out[k:]
+                if kind == "crumbs":
+                    end = 5 + struct.unpack("!H", out[3:5])[0]
+                    out = b"".join(b"\x16\x03\x03\x00\x01" + out[k:k + 1] for k in range(5, end)) + out[end:]
+            c.sendall(out)
+            if not want:
+                break
+            data = c.recv(65536)
+            if not data:
+                return
+            i.write(data)
+
+
 def srv(c):
     src, cport = c.getpeername()[0], c.getpeername()[1]
     try:
@@ -481,6 +557,18 @@ def srv(c):
         try:
             while c.recv(65536):
                 pass
+        except Exception:
+            pass
+        return
+    if v == "decoy":
+        answer_a_decoy(c)
+        return
+    if v in ("half", "halves"):
+        answer_in_halves(c, v == "halves")
+        return
+    if v.startswith("as:"):
+        try:
+            answer_as(c, v[3:], ("srv:%s from %s\n" % (name, src)).encode())
         except Exception:
             pass
         return

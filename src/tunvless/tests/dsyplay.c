@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +13,20 @@
 #include "dsy-hello.h"
 #include "../src/desync/dsyflow.h"
 #include "../src/desync/dsyuser.h"
+
+#ifndef TCP_REPAIR
+#define TCP_REPAIR 19
+#endif
+
+int __real_setsockopt(int fd, int level, int opt, const void *v, socklen_t n);
+
+int __wrap_setsockopt(int fd, int level, int opt, const void *v, socklen_t n) {
+    if (level == IPPROTO_TCP && opt == TCP_REPAIR && *(const int *)v == -1 && getenv("DSY_OLD_KERNEL")) {
+        errno = EINVAL;
+        return -1;
+    }
+    return __real_setsockopt(fd, level, opt, v, n);
+}
 
 static size_t build_long(uint8_t *out, size_t cap, size_t pad, int name_last) {
     size_t base = sizeof dsy_hello_rutracker, exts = 100, sni = 22;
@@ -103,6 +118,9 @@ int main(int argc, char **argv) {
     }
 
     uint32_t connected = dsy_clock(fd);
+    int ttl = 57;
+    socklen_t ttl_n = sizeof ttl;
+    if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) return 1;
     const char *wait = getenv("DSY_WAIT_MS");
     if (wait) usleep((useconds_t)atoi(wait) * 1000);
 
@@ -118,6 +136,8 @@ int main(int argc, char **argv) {
     } else {
         rc = dsy_play(fd, mark, connected, flight, n, &p);
     }
+    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &ttl_n) < 0) return 1;
+    printf("ttl=%d\n", ttl);
     if (rc == 0)
         for (size_t off = 0; off < more_n;) {
             ssize_t k = write(fd, more + off, more_n - off);

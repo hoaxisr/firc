@@ -60,6 +60,7 @@ LOSE=""
 UPLOAD=""
 INITCWND=""
 WAIT_MS=0
+OLD_KERNEL=
 run() {
     name="$1"; prof="$2"; lng="$3"; sts="$4"; expect="$5"; mtu="$6"
     setup "$mtu" "$sts"
@@ -71,12 +72,13 @@ run() {
     PP=$!
     i=0
     while [ $i -lt 40 ]; do grep -q READY "$tmp/$name.peer" 2>/dev/null && break; i=$((i + 1)); sleep 0.1; done
-    DSY_WAIT_MS="$WAIT_MS" DSY_UPLOAD="$UPLOAD" DSY_FLIGHT_OUT="$tmp/$name.flight" ip netns exec dsy-c "$DRIVER" 10.77.0.2 443 "$prof" "$lng" \
+    env ${OLD_KERNEL:+DSY_OLD_KERNEL=1} DSY_WAIT_MS="$WAIT_MS" DSY_UPLOAD="$UPLOAD" DSY_FLIGHT_OUT="$tmp/$name.flight" ip netns exec dsy-c "$DRIVER" 10.77.0.2 443 "$prof" "$lng" \
         >"$tmp/$name.drv" 2>"$tmp/$name.drverr"
     wait "$PP" 2>/dev/null; PP=""
     rc="$(sed -n 's/^rc=//p' "$tmp/$name.drv")"
     echo "$rc" >"$tmp/$name.rc"
     sed -n 's/^reply=//p' "$tmp/$name.drv" >"$tmp/$name.reply"
+    sed -n 's/^ttl=//p' "$tmp/$name.drv" >"$tmp/$name.ttl"
 }
 
 fixture_hex() {
@@ -93,7 +95,7 @@ FHEX="$(fixture_hex)"
 
 assert() {
     name="$1"; kind="$2"
-    r="$(python3 -I -c "$CHECK" "$tmp/$name.json" "$tmp/$name.rc" "$tmp/$name.flight" "$FHEX" "$kind" "$tmp/$name.reply" 2>&1)"
+    r="$(python3 -I -c "$CHECK" "$tmp/$name.json" "$tmp/$name.rc" "$tmp/$name.flight" "$FHEX" "$kind" "$tmp/$name.reply" "$tmp/$name.ttl" 2>&1)"
     if [ "$r" = "OK" ]; then check "$name" pass; else check "$name" fail "$r"; fi
 }
 
@@ -103,11 +105,13 @@ js, rcf, flightf, fhex = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 kind = sys.argv[5]
 reply = open(sys.argv[6]).read().strip()
 rc = open(rcf).read().strip()
+ttl = open(sys.argv[7]).read().strip()
 d = json.load(open(js))
 segs = d["segs"]
 pays = [s for s in segs]
 def fail(m):
     print(m); sys.exit(0)
+if ttl != "57": fail("the socket is left with a TTL of %s, it had 57" % ttl)
 def frames(n):
     ids = [s["id"] for s in segs[:n]]
     if 0 in ids or any(b != a % 65535 + 1 for a, b in zip(ids, ids[1:])): fail("ids %r" % ids)
@@ -190,11 +194,24 @@ elif kind == "shape":
     if any(s["rel"] == 0 and s["len"] == 255 for s in segs) and len(segs) > 1: fail("the plain hello went out as well %r" % segs)
     if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
     if reply != "5": fail("reply=%s want 5" % reply)
+elif kind == "odd":
+    if rc != "0": fail("rc=%s" % rc)
+    if [(s["rel"], s["len"]) for s in segs[:3]] != [(0, 680), (0, 1), (1, 254)]: fail("segments %r" % segs)
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
 elif kind == "upload":
     if rc != "0": fail("rc=%s" % rc)
     flight, app = open(flightf, "rb").read(), bytes.fromhex(d["app_hex"])
     if not any(s["rel"] >= 10000 and s["len"] == 680 for s in segs[:1]): fail("no decoy ahead %r" % segs[:1])
     if app != flight: fail("%d bytes read, wrong at %r" % (len(app), [i for i, (a, b) in enumerate(zip(app, flight)) if a != b][:1]))
+elif kind == "unseen":
+    if rc != "0": fail("rc=%s" % rc)
+    if [(s["rel"], s["len"]) for s in segs[:3]] != [(0, 680), (0, 1), (1, 254)]: fail("segments %r" % segs)
+    probes = [e for e in d["empty"] if e["rel"] == 2**32 - 1]
+    if [e["after"] for e in probes] != [0, 2]: fail("the kernel was to send two window probes: %r" % d["empty"])
+    if any(e["ttl"] != 1 for e in probes + d["empty"][1:] if e in probes or e["after"] == 0): fail("empty ACKs a DPI sees: %r" % d["empty"])
+    if d["app_hex"] != fhex: fail("app %d != fixture" % d["app_len"])
+    if reply != "5": fail("reply=%s want 5" % reply)
 elif kind == "zeroid":
     if rc != "0": fail("rc=%s" % rc)
     if [s["id"] for s in segs[:3]] != [0, 0, 0]: fail("ids %r" % [s["id"] for s in segs])
@@ -238,6 +255,20 @@ for shape in fakedsplit:pos=midsld:pattern=fake_default_tls:tcp_ts=-1000:repeats
     run "shape$nth" "$D$shape" 0 1 255 1500
     assert "shape$nth" shape
 done
+nth=0
+for odd in badsum tcp_ack=-66000 tcp_ack=1 tcp_flags_set=SYN tcp_flags_unset=ACK tcp_flags_set=SYN,FIN:tcp_flags_unset=ACK \
+    tcp_flags_set=PSH,URG:badsum; do
+    for sts in 1 0; do
+        nth=$((nth + 1))
+        run "real_flow_survives_each_kind_$nth" "${D}fake:blob=fake_default_tls:$odd ${D}multisplit:pos=1" 0 $sts 255 1500
+        assert "real_flow_survives_each_kind_$nth" odd
+    done
+    for shape in hostfakesplit:midhost=midsld fakedsplit:pos=midsld:pattern=fake_default_tls fakeddisorder:pos=midsld:pattern=fake_default_tls; do
+        nth=$((nth + 1))
+        run "real_flow_survives_each_kind_$nth" "$D$shape:tcp_ts_up:$odd" 0 1 255 1500
+        assert "real_flow_survives_each_kind_$nth" shape
+    done
+done
 if command -v iptables >/dev/null 2>&1; then
     LOSE=53
     run lost_first_segment_comes_back_plain --lua-desync=multisplit:pos=1,midsld 0 1 255 1500
@@ -246,6 +277,10 @@ if command -v iptables >/dev/null 2>&1; then
 fi
 run push --lua-desync=multisplit:pos=1,midsld:repeats=2 1 1 1800 1500
 assert push push
+OLD_KERNEL=1
+run no_empty_ack_passes_the_first_hop "${D}fake:blob=fake_default_tls:tcp_ts=-1000 ${D}multisplit:pos=1" 0 1 255 1500
+OLD_KERNEL=
+assert no_empty_ack_passes_the_first_hop unseen
 UPLOAD=120000
 for at in 1000000 10000:tcp_md5; do
     run "upload_past_a_decoy_at_$at" "--lua-desync=fake:blob=fake_default_tls:tcp_seq=$at ${D}multisplit:pos=1" 0 1 120255 1500

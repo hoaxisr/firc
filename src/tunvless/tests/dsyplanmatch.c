@@ -189,7 +189,7 @@ static struct dsy_delivery got;
 static int build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *pl) {
     int rc = dsy_plan_build(h, p, pl);
     memset(&got, 0, sizeof got);
-    return rc ? rc : dsy_plan_deliver(pl, h, 1448, 0, &got);
+    return rc ? rc : dsy_plan_deliver(pl, h, 1448, 1, 0, &got);
 }
 
 static uint8_t hostless[233];
@@ -683,7 +683,7 @@ static void packet_bound(void) {
 static int fits(const struct dsy_plan *pl, uint32_t mss) {
     static const uint8_t b[1] = {0};
     const struct dsy_hello h = {.b = b};
-    return dsy_plan_deliver(pl, &h, mss, 0, &got) != DSY_ESKIP;
+    return dsy_plan_deliver(pl, &h, mss, 1, 0, &got) != DSY_ESKIP;
 }
 
 struct piece {
@@ -709,7 +709,7 @@ static const char *taken(const struct piece *p, int n, int dropped, uint32_t mss
                                           .data = (uint16_t)used, .md5 = p[i].md5, .rep = 1, .stage = (uint8_t)(i + 1)};
         used += p[i].len;
     }
-    dsy_plan_deliver(&pl, &h, mss, waited, &got);
+    dsy_plan_deliver(&pl, &h, mss, 1, waited, &got);
     if (got.skip) snprintf(out, sizeof out, "%s by %d%s at %d", skips[got.skip], got.stage, got.bare ? " bare" : "", (int)got.at);
     else snprintf(out, sizeof out, "plays, %d bytes", (int)got.reach);
     return out;
@@ -754,6 +754,118 @@ static void what_the_server_reads(void) {
     };
     for (size_t i = 0; i < sizeof row / sizeof *row; i++)
         check_str(row[i].what, row[i].want, taken(row[i].p, row[i].n, row[i].dropped, row[i].mss, row[i].waited));
+}
+
+static const char *odd_taken(int before, int ts_ok, char byte, struct dsy_pkt k) {
+    static struct dsy_plan pl;
+    static uint8_t hello[1000];
+    const struct dsy_hello h = {.b = hello, .n = sizeof hello, .end = sizeof hello};
+    memset(hello, 'h', sizeof hello);
+    memset(&pl, 0, sizeof pl);
+    memset(pl.buf, 'h', 1000);
+    memset(pl.buf + 1000, 'x', 100);
+    if (before) pl.pkt[pl.n++] = (struct dsy_pkt){.len = 100, .rep = 1};
+    k.off += (uint32_t)before;
+    k.len = 100;
+    k.data = byte == 'h' ? 0 : 1000;
+    k.rep = 1;
+    pl.pkt[pl.n++] = k;
+    dsy_plan_deliver(&pl, &h, 1448, ts_ok, 0, &got);
+    return got.skip == DSY_SKIP_SPOILED ? "read" : got.skip ? "?" : "dropped";
+}
+
+static void which_odd_frames_the_server_drops(void) {
+    enum { FIN = 1, SYN = 2, PSH = 8, ACK = 16, URG = 32 };
+    static const struct {
+        const char *what;
+        struct dsy_pkt k;
+        const char *first, *later, *no_ts;
+    } row[] = {
+        {"a plain decoy", {0}, "read", "read", "read"},
+        {"a wrong checksum", {.odd = {.badsum = 1}}, "dropped", "dropped", "dropped"},
+        {"SYN", {.odd = {.set = SYN}}, "dropped", "dropped", "dropped"},
+        {"SYN without ACK", {.odd = {.set = SYN, .unset = ACK}}, "dropped", "dropped", "dropped"},
+        {"no ACK", {.odd = {.unset = ACK}}, "dropped", "dropped", "dropped"},
+        {"ACK taken away and given back", {.odd = {.set = ACK, .unset = ACK}}, "read", "read", "read"},
+        {"SYN taken away and given", {.odd = {.set = SYN, .unset = SYN}}, "dropped", "dropped", "dropped"},
+        {"SYN taken away", {.odd = {.unset = SYN}}, "read", "read", "read"},
+        {"no PSH, URG", {.odd = {.set = URG, .unset = PSH}}, "read", "read", "read"},
+        {"FIN", {.odd = {.set = FIN}}, "read", "read", "read"},
+        {"63 hops", {.odd = {.ttl = 63}}, "dropped", "dropped", "dropped"},
+        {"64 hops", {.odd = {.ttl = 64}}, "read", "read", "read"},
+        {"an ACK of what was not sent", {.odd = {.ack = 1}}, "dropped", "dropped", "dropped"},
+        {"an ACK one byte old", {.odd = {.ack = -1}}, "read", "read", "read"},
+        {"an ACK 65536 old", {.odd = {.ack = -65536}, .ts_up = 1}, "read", "read", "read"},
+        {"an ACK 65537 old", {.odd = {.ack = -65537}, .ts_up = 1}, "dropped", "dropped", "read"},
+        {"an ACK 65537 old, timestamps in their usual place", {.odd = {.ack = -65537}}, "dropped", "read", "read"},
+        {"the same, next to a digest", {.odd = {.ack = -65537}, .md5 = 1}, "dropped", "dropped", "dropped"},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        char w[120];
+        snprintf(w, sizeof w, "%s: ahead of the hello", row[i].what);
+        check_str(w, row[i].first, odd_taken(0, 1, 'x', row[i].k));
+        snprintf(w, sizeof w, "%s: after a part of it", row[i].what);
+        check_str(w, row[i].later, odd_taken(100, 1, 'x', row[i].k));
+        snprintf(w, sizeof w, "%s: after a part of it, no timestamps", row[i].what);
+        check_str(w, row[i].no_ts, odd_taken(100, 0, 'x', row[i].k));
+    }
+    check_str("an ACK 65537 old ahead of the hello, no timestamps", "dropped", odd_taken(0, 0, 'x', (struct dsy_pkt){.odd = {.ack = -65537}}));
+    check("an odd decoy is not a bare piece", 0, (odd_taken(0, 1, 'x', (struct dsy_pkt){.odd = {.ack = -1}}), got.bare));
+}
+
+static void odd_frames_of_the_same_bytes(void) {
+    enum { SYN = 2, PSH = 8, ACK = 16, URG = 32 };
+    static const struct {
+        const char *what, *want;
+        int before;
+        char byte;
+        struct dsy_pkt k;
+    } row[] = {
+        {"PSH and the hello's own bytes", "dropped", 0, 'h', {.odd = {.set = PSH}}},
+        {"an ACK one byte old: some servers take it, some do not", "read", 0, 'h', {.odd = {.ack = -1}}},
+        {"an ACK 65536 old, the same", "read", 100, 'h', {.odd = {.ack = -65536}, .ts_up = 1}},
+        {"an ACK one byte old ahead of its place", "read", 0, 'h', {.off = 50, .odd = {.ack = -1}}},
+        {"an ACK one byte old over what is read already", "dropped", 100, 'x', {.off = (uint32_t)-100, .odd = {.ack = -1}}},
+        {"an ACK one byte old past what is read already", "read", 100, 'h', {.off = (uint32_t)-99, .odd = {.ack = -1}}},
+        {"an ACK 65537 old next to what is read", "read", 100, 'h', {.odd = {.ack = -65537}}},
+        {"the same with a newer timestamp", "read", 100, 'h', {.ts_delta = 100000, .odd = {.ack = -65537}}},
+        {"an ACK 65537 old that starts inside what is read", "dropped", 100, 'x', {.off = (uint32_t)-50, .odd = {.ack = -65537}}},
+        {"an ACK 65537 old past a gap", "dropped", 100, 'x', {.off = 50, .odd = {.ack = -65537}}},
+        {"URG takes a byte out", "read", 0, 'h', {.odd = {.set = URG}}},
+        {"URG and ACK", "read", 100, 'h', {.odd = {.set = URG | ACK, .unset = URG}}},
+        {"URG taken away", "dropped", 0, 'h', {.odd = {.unset = URG}}},
+        {"URG next to a digest", "dropped", 0, 'x', {.odd = {.set = URG}, .md5 = 1}},
+        {"URG next to SYN", "dropped", 0, 'x', {.odd = {.set = URG | SYN}}},
+        {"URG far ahead of the window", "dropped", 0, 'x', {.seq_delta = 1000000, .odd = {.set = URG}}},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++)
+        check_str(row[i].what, row[i].want, odd_taken(row[i].before, 1, row[i].byte, row[i].k));
+}
+
+static void odd_fields_are_only_on_decoys(void) {
+    static const char *const text[] = {"hostfakesplit:midhost=midsld:disorder_after:", "fakedsplit:pos=midsld:", "fakeddisorder:pos=midsld:seqovl=1:"};
+    static const int decoys[] = {2, 4, 4}, real[] = {5, 2, 2};
+    struct dsy_hello h = fixture();
+    static struct dsy_plan pl;
+    for (int i = 0; i < 3; i++) {
+        char line[200];
+        struct dsy_user u;
+        int odd = 0, plain = 0, spread = 0;
+        snprintf(line, sizeof line, "--lua-desync=%sbadsum:tcp_ack=-66000:tcp_flags_set=SYN,ECE:tcp_flags_unset=ACK,PSH:ip_ttl=7", text[i]);
+        check(text[i], 0, dsy_user_parse(line, &u));
+        dsy_plan_build(&h, &u.prof, &pl);
+        for (int k = 0; k < pl.n; k++) {
+            const struct dsy_odd *o = &pl.pkt[k].odd;
+            int all = o->badsum && o->ack == -66000 && o->set == 0x42 && o->unset == 0x18 && o->ttl == 7;
+            int none = !o->badsum && !o->ack && !o->set && !o->unset && !o->ttl;
+            odd += all;
+            plain += none;
+            spread += !all && !none;
+        }
+        check("odd_fields_are_only_on_decoys: decoys", decoys[i], odd);
+        check("odd_fields_are_only_on_decoys: real pieces", real[i], plain);
+        check("odd_fields_are_only_on_decoys: half of them", 0, spread);
+    }
 }
 
 static void frames_over_the_cap_are_skipped(void) {
@@ -962,6 +1074,9 @@ int main(void) {
     buffer_bound();
     packet_bound();
     what_the_server_reads();
+    which_odd_frames_the_server_drops();
+    odd_frames_of_the_same_bytes();
+    odd_fields_are_only_on_decoys();
     frames_over_the_cap_are_skipped();
     heaviest_strategy_on_an_8192_byte_hello();
     stalled_play_gives_up_after_one_send_timeout();

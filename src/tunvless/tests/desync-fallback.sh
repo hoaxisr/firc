@@ -2433,6 +2433,237 @@ case_unloaded_quic_pin_dials_nothing_with_a_fallback() {
     qpath_off
 }
 
+SHAPED='
+import socket, ssl, sys
+name, how = sys.argv[1], sys.argv[2]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+if how == "noid":
+    ctx.options &= ~ssl.OP_ENABLE_MIDDLEBOX_COMPAT
+s = socket.create_connection(("198.18.0.5", 443), 10)
+i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+t = ctx.wrap_bio(i, o, server_hostname=name)
+sid = None
+for act in t.do_handshake, lambda: t.read(256):
+    while True:
+        try:
+            got = act()
+            more = False
+        except ssl.SSLWantReadError:
+            more = True
+        out = o.read()
+        if sid is None:
+            sid = out[43]
+        s.sendall(out)
+        if not more:
+            break
+        d = s.recv(65536)
+        if not d:
+            sys.exit("%d CLOSED" % sid)
+        i.write(d)
+print("%d %s" % (sid, got.decode().strip()))
+'
+shaped() { ip netns exec dsd-c timeout 30 python3 -I -c "$SHAPED" "$1" "${2:-id}" 2>&1 | tail -n 1; }
+
+case_an_answer_to_the_decoy_is_a_loss() {
+    rm -f "$tmp/ad.bin"
+    start_tun "$tmp/ad.bin" 4660
+    start_peer srv "decoy.test=decoy-first:1"
+    check "an_answer_to_the_decoy_is_a_loss: the client gets the server's own answer" "srv:decoy.test from $WAN_SRC" \
+        "$(client decoy.test)"
+    check "an_answer_to_the_decoy_is_a_loss: the answer to the decoy is a loss, the next strategy wins" \
+        "none loss (decoy) win (ok)" "$(strategies_of decoy.test | oneline | sed 's/ [a-z]*:[0-9]* win/ win/')"
+    check "an_answer_to_the_decoy_is_a_loss: two connections" 2 "$(accepts)"
+    stop_tun
+    check "an_answer_to_the_decoy_is_a_loss: the memory holds one loss and one win" "1 2" \
+        "$(DUMP "$tmp/ad.bin" decoy.test sum)"
+}
+
+case_an_answer_to_the_decoy_moves_a_learned_name_to_the_fallback() {
+    rm -f "$tmp/al.bin"
+    "$PRE" "$tmp/al.bin" decoy.test 6:w || skip "preload al"
+    start_tun "$tmp/al.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "decoy.test=decoy-first:2"
+    check "an_answer_to_the_decoy_moves_a_learned_name_to_the_fallback: the reply comes by the fallback" \
+        "srv:decoy.test from $DFB_SRC" "$(client decoy.test)"
+    check "an_answer_to_the_decoy_moves_a_learned_name_to_the_fallback: the learned strategy lost" "golden:6 loss (decoy)" \
+        "$(strategies_of decoy.test | oneline)"
+    wait_lines 'decoy\.test' 2 8
+    stop_tun
+    check "an_answer_to_the_decoy_moves_a_learned_name_to_the_fallback: the learner loses it too and wins with the next" \
+        "golden:6 loss (decoy) win (ok)" "$(learner_of 'decoy\.test' | oneline | sed 's/ [a-z]*:*[0-9]* win/ win/')"
+}
+
+case_an_answer_to_the_decoy_fails_a_pin() {
+    rm -f "$tmp/ap.bin"
+    start_tun "$tmp/ap.bin" 4660
+    start_peer srv "decoy.test=decoy-first:9"
+    push_pins 'decoy.test tcp=golden:1'
+    check "an_answer_to_the_decoy_fails_a_pin: the client is reset and gets nothing of the answer" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 decoy.test)" RESET 0 1.5)"
+    check "an_answer_to_the_decoy_fails_a_pin: the pinned strategy lost" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync decoy\.test: pinned strategy golden:1 loss \(decoy\) in [0-9]+ ms$' "$LOG")"
+    stop_tun
+}
+
+case_an_answer_to_our_hello_is_a_win() {
+    rm -f "$tmp/ao.bin"
+    start_tun "$tmp/ao.bin" 4660
+    start_peer srv "plain.test=as:tls13,noid.test=as:tls13,ticket.test=as:tls12,newid.test=as:tls12-id,noid12.test=as:tls12-id,\
+retry.test=as:retry,slow.test=as:slow,crumbs.test=as:crumbs,crumbs2.test=as:crumbs,\
+left.test=as:slow,right.test=as:slow"
+    for c in "plain.test id 32 32 13 hello" "noid.test noid 0 0 13 hello" "ticket.test id 32 0 c0 hello" \
+        "newid.test id 32 32 c0 hello" "noid12.test noid 0 32 c0 hello" "retry.test id 32 32 13 retry" "slow.test id 32 32 13 hello" \
+        "crumbs.test id 32 32 13 hello"; do
+        set -- $c
+        n="$(grep -c '^SH' "$tmp/peer.out")"
+        check "an_answer_to_our_hello_is_a_win: $1 opens" "$3 srv:$1 from $WAN_SRC" "$(shaped "$1" "$2")"
+        check "an_answer_to_our_hello_is_a_win: $1 got the answer meant here" "SH $4 $5 $6" \
+            "$(grep '^SH' "$tmp/peer.out" | tail -n +$((n + 1)) | oneline)"
+        check "an_answer_to_our_hello_is_a_win: $1 wins on the first strategy" "none win (ok)" "$(strategies_of "$1" | oneline)"
+    done
+    export STEER_KERNEL_TCP_WORKERS=1
+    start_tun "$tmp/ao.bin" 4660
+    unset STEER_KERNEL_TCP_WORKERS
+    shaped left.test > "$tmp/left.out" &
+    shaped right.test > "$tmp/right.out"
+    wait $!
+    check "an_answer_to_our_hello_is_a_win: two slow answers at once in one worker do not mix" \
+        "32 srv:left.test from $WAN_SRC 32 srv:right.test from $WAN_SRC" "$(cat "$tmp/left.out" "$tmp/right.out" | oneline)"
+    start_tun "$tmp/ao.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    check "an_answer_to_our_hello_is_a_win: the name in crumbs goes by the fallback" "32 srv:crumbs2.test from $DFB_SRC" \
+        "$(shaped crumbs2.test)"
+    wait_lines 'crumbs2\.test' 1 8
+    check "an_answer_to_our_hello_is_a_win: the learner takes an answer in crumbs" "none win (ok)" \
+        "$(learner_of 'crumbs2\.test' | oneline)"
+    stop_tun
+}
+
+UPLOADING='
+import socket, ssl, sys, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+t = ctx.wrap_bio(i, o, server_hostname=sys.argv[1])
+try:
+    t.do_handshake()
+except ssl.SSLWantReadError:
+    pass
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.sendall(o.read())
+time.sleep(0.5)
+s.sendall(bytes(int(sys.argv[2])))
+s.settimeout(8)
+got = b""
+try:
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        got += d
+except OSError as e:
+    print(type(e).__name__)
+print("SENT " + got.hex())
+'
+
+case_a_held_answer_reaches_a_client_that_uploads() {
+    rm -f "$tmp/hu.bin"
+    start_tun "$tmp/hu.bin" 4660
+    start_peer srv "small.test=halves,large.test=halves,end.test=half"
+    for c in "small.test 100 87" "large.test 17000 87" "end.test 17000 40"; do
+        set -- $c
+        got="$(ip netns exec dsd-c timeout 30 python3 -I -c "$UPLOADING" "$1" "$2" 2>&1 | oneline)"
+        check "a_held_answer_reaches_a_client_that_uploads: $1 sends $3 bytes" $((5 + 2 * $3)) "$(grep '^SENT' "$tmp/peer.out" | tail -n 1 | tr -d '\n' | wc -c)"
+        check "a_held_answer_reaches_a_client_that_uploads: $1 gives the client every byte" "$(grep '^SENT' "$tmp/peer.out" | tail -n 1)" "$got"
+    done
+    stop_tun
+}
+
+KEPT='
+import ctypes, os, socket, sys
+pid, host = int(sys.argv[1]), sys.argv[2]
+libc = ctypes.CDLL(None, use_errno=True)
+p = os.pidfd_open(pid)
+for f in sorted(map(int, os.listdir("/proc/%d/fd" % pid))):
+    if not os.readlink("/proc/%d/fd/%d" % (pid, f)).startswith("socket:"):
+        continue
+    n = libc.syscall(438, p, f, 0)
+    if n < 0:
+        sys.exit("pidfd_getfd: " + os.strerror(ctypes.get_errno()))
+    s = socket.socket(fileno=n)
+    try:
+        if s.getpeername()[0] != host:
+            continue
+    except OSError:
+        continue
+    t = socket.IPPROTO_TCP
+    print(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), *[s.getsockopt(t, o) for o in
+          (socket.TCP_KEEPIDLE, socket.TCP_KEEPINTVL, socket.TCP_KEEPCNT)] if s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) else "")
+'
+IDLE='
+import socket, ssl, sys, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("198.18.0.5", 443), 10), server_hostname=sys.argv[1])
+t.settimeout(5)
+t.recv(256)
+print("OPEN", flush=True)
+time.sleep(9)
+t.sendall(b"again")
+print(t.recv(16).decode())
+'
+idle_flow() {
+    ip netns exec dsd-c timeout 30 python3 -I -c "$IDLE" "$1" >"$tmp/idle.out" 2>&1 &
+    IP=$!
+    wait_in "$tmp/idle.out" OPEN
+    sleep 0.5
+    check "$2: the options of its socket" "$3" "$(ip netns exec dsd-r python3 -I -c "$KEPT" "$TP" $SRV 2>&1)"
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --dport 443 --tcp-flags ALL ACK -m comment --comment probe
+    sleep 7
+    check "$2: packets to the server in 7 idle seconds" "$4" "$(scount probe)"
+    ip netns exec dsd-s iptables -D INPUT 1
+    wait $IP
+    check "$2: the flow goes on" "OPEN again" "$(oneline <"$tmp/idle.out")"
+}
+
+case_only_an_old_acknowledgment_keeps_the_flow_awake() {
+    mkdir -p "$tmp/keep"
+    printf '%s\n' --lua-desync=fake:blob=fake_default_tls:tcp_ack=-66000 --lua-desync=multisplit:pos=1 >"$tmp/keep/first"
+    printf '%s\n' --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=fake:blob=fake_default_tls:tcp_ack=-66000 \
+        --lua-desync=multisplit:pos=1 >"$tmp/keep/second"
+    printf '%s\n' --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1 >"$tmp/keep/digest"
+    pins='first.test tcp=user:first
+second.test tcp=user:second
+digest.test tcp=user:digest'
+    start_peer srv
+    for how in "dialled first" "dialled after the hello"; do
+        set -- --desync-strategies "$tmp/keep"
+        [ "$how" = "dialled first" ] || set -- "$@" --desync-fallback-mark $DFB
+        start_tun "$tmp/keep.bin" 4660 "$@"
+        push_pins "$pins"
+        idle_flow first.test "an_old_acknowledgment_keeps_the_flow_awake, $how" "1 5 5 127" 1
+        idle_flow digest.test "a_digest_does_not_keep_the_flow_awake, $how" 0 0
+    done
+    idle_flow second.test "an_old_acknowledgment_in_the_second_stage" "1 5 5 127" 1
+    stop_tun
+}
+
+case_an_answer_cut_short_is_a_loss() {
+    rm -f "$tmp/cs.bin"
+    start_tun "$tmp/cs.bin" 4660
+    start_peer srv "cut.test=cut-first:1"
+    check "an_answer_cut_short_is_a_loss: the client gets the server's own answer" "srv:cut.test from $WAN_SRC" "$(client cut.test)"
+    check "an_answer_cut_short_is_a_loss: a close after a part of the answer is a loss, the next strategy wins" \
+        "none loss (rst) win (ok)" "$(strategies_of cut.test | oneline | sed 's/ [a-z]*:[0-9]* win/ win/')"
+    check "an_answer_cut_short_is_a_loss: two connections" 2 "$(accepts)"
+    stop_tun
+}
+
 CASES="option_refused_without_desync_and_zero off_is_inert plain_marks_unchanged stand_peer_modes stand_fallback_route"
 CASES="$CASES wan_flow_names_the_wan_source fallback_verb_reaches_the_dialer"
 CASES="$CASES fallback_down_resetting_dpi_is_plain_desync fallback_down_race_gets_three_silent_trials"
@@ -2469,6 +2700,10 @@ CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unload
 CASES="$CASES a_pin_two_groups_differ_on_dials_nothing_with_a_fallback"
 CASES="$CASES pinned_wan_connect_failure_under_deferred_dial"
 CASES="$CASES pinned_quic_loss_goes_to_the_fallback pinned_quic_fallback_silent_writes_no_memory"
+CASES="$CASES an_answer_to_the_decoy_is_a_loss an_answer_to_the_decoy_moves_a_learned_name_to_the_fallback"
+CASES="$CASES an_answer_to_the_decoy_fails_a_pin an_answer_to_our_hello_is_a_win"
+CASES="$CASES a_held_answer_reaches_a_client_that_uploads an_answer_cut_short_is_a_loss"
+CASES="$CASES only_an_old_acknowledgment_keeps_the_flow_awake"
 CASES="$CASES pinned_quic_wan_dial_failure_goes_to_the_fallback unloaded_quic_pin_dials_nothing_with_a_fallback"
 for c in ${CASE:-$CASES}; do
     case " $CASES " in

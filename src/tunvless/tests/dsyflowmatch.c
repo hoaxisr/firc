@@ -28,11 +28,12 @@
 #define FD 5
 #define RAW 77
 #define FRAMES 64
+#define OWN_TTL 57
 
 static struct {
     int calls, fail_at, fail_errno, fail_frame, frame_errno, half;
     int repair, raw_open, frames, queued, plain;
-    int ts, wscale, no_window, rand_byte;
+    int ts, wscale, no_window, rand_byte, ttl, probes, seen, no_probe;
     uint32_t mss, cwnd, now, connected, rcv_wnd, rcv_wup, rcv_nxt;
     uint16_t window[FRAMES], id[FRAMES];
 } k;
@@ -52,12 +53,17 @@ int __wrap_setsockopt(int fd, int level, int opt, const void *v, socklen_t n) {
     (void)fd;
     (void)n;
     if (refused()) return -1;
+    if (level == IPPROTO_IP && opt == IP_TTL) k.ttl = *(const int *)v;
     if (level != IPPROTO_TCP || opt != TCP_REPAIR) return 0;
-    if (*(const int *)v == -1) {
+    if (*(const int *)v == -1 && !k.no_probe) {
         errno = EINVAL;
         return -1;
     }
-    k.repair = *(const int *)v;
+    k.repair = *(const int *)v == 1;
+    if (*(const int *)v == 0) {
+        k.probes++;
+        k.seen += k.ttl > 1;
+    }
     return 0;
 }
 
@@ -80,7 +86,7 @@ int __wrap_getsockopt(int fd, int level, int opt, void *v, socklen_t *n) {
     } else if (level == IPPROTO_TCP && opt == TCP_TIMESTAMP) {
         *(uint32_t *)v = k.repair ? 0 : k.now;
     } else {
-        *(uint32_t *)v = level == IPPROTO_IP ? 64 : k.rcv_nxt;
+        *(uint32_t *)v = level == IPPROTO_IP ? (uint32_t)k.ttl : k.rcv_nxt;
     }
     return 0;
 }
@@ -151,6 +157,7 @@ static size_t flight_n;
 static void reset(void) {
     memset(&k, 0, sizeof k);
     k.ts = 1;
+    k.ttl = OWN_TTL;
     k.mss = 1448;
     k.cwnd = 10;
     k.now = k.connected = 70000;
@@ -261,7 +268,7 @@ static void a_loss_is_never_a_skip(void) {
         "--lua-desync=hostfakesplit:tcp_md5:nodrop",
     };
     static const int errnos[] = {EPERM, EMSGSIZE};
-    int skips = 0, late = 0, leaks = 0, lost = 0, steps = 0, first = 0;
+    int skips = 0, late = 0, leaks = 0, lost = 0, steps = 0, first = 0, seen = 0, short_lived = 0;
     for (int s = 0; s < 2; s++)
         for (int e = 0; e < 2; e++)
             for (int at = 1;; at++) {
@@ -278,6 +285,8 @@ static void a_loss_is_never_a_skip(void) {
                 late += touched && rc && (dsy_play_skipped(rc) || er == EMSGSIZE);
                 lost += touched && rc == -1;
                 leaks += k.raw_open != 0;
+                seen += k.seen;
+                short_lived += rc != -1 && k.ttl != OWN_TTL;
             }
     check("a_loss_is_never_a_skip: steps failed", 1, steps > 60);
     check("a_loss_is_never_a_skip: failures after a frame or the hello", 1, lost > 10);
@@ -285,6 +294,8 @@ static void a_loss_is_never_a_skip(void) {
     check("a_loss_is_never_a_skip: the very first frame too long is", 2, first);
     check("a_loss_is_never_a_skip: and nothing else", 2, skips);
     check("a_loss_is_never_a_skip: descriptors left", 0, leaks);
+    check("a_loss_is_never_a_skip: window probes seen past the first hop", 0, seen);
+    check("a_loss_is_never_a_skip: flows that go on with a TTL of 1", 0, short_lived);
     reset();
     k.fail_frame = 2;
     k.frame_errno = EMSGSIZE;
@@ -345,6 +356,22 @@ static void a_hello_the_kernel_cannot_send_yet_is_not_sent_ahead(void) {
     check("a_hello_the_kernel_cannot_send_yet: decoys alone", 0, play_in_window("--lua-desync=fake:blob=reasm_data:tcp_md5", 1));
 }
 
+static void the_window_probe_of_an_old_kernel_dies_at_the_first_hop(void) {
+#define NAME "the_window_probe_of_an_old_kernel_dies_at_the_first_hop"
+    reset();
+    check(NAME ": plays", 0, play(split1));
+    check(NAME ": probes sent", 2, k.probes);
+    check(NAME ": with a TTL above 1", 0, k.seen);
+    check(NAME ": the TTL of the flow is back", OWN_TTL, k.ttl);
+    check(NAME ": out of repair mode", 0, k.repair);
+    reset();
+    k.no_probe = 1;
+    check(NAME ": a newer kernel plays", 0, play(split1));
+    check(NAME ": a newer kernel sends none", 0, k.probes);
+    check(NAME ": a newer kernel is out of repair mode", 0, k.repair);
+#undef NAME
+}
+
 static long window_with(uint32_t wnd, uint32_t wup, uint32_t nxt, int wscale) {
     reset();
     k.rcv_wnd = wnd;
@@ -387,6 +414,7 @@ int main(void) {
     taken_zeros_skip_the_flow();
     a_loss_is_never_a_skip();
     frames_carry_the_window_of_the_socket();
+    the_window_probe_of_an_old_kernel_dies_at_the_first_hop();
     ids_start_random_and_never_zero();
     return unit_done("dsyflowmatch");
 }

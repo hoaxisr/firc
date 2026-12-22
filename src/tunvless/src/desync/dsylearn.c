@@ -20,6 +20,7 @@
 #include "dsycat.h"
 #include "dsyflow.h"
 #include "dsygolden.h"
+#include "dsyhello.h"
 #include "dsylprobe.h"
 #include "dsyqplay.h"
 #include "dsystrat.h"
@@ -297,16 +298,17 @@ int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *
     return rc;
 }
 
-static int reply(struct dsyl_state *l, int fd, const char **reason) {
-    uint8_t buf[6];
+static int reply(struct dsyl_state *l, int fd, const uint8_t *hello, size_t hn, const char **reason) {
+    uint8_t buf[DSY_ANSWER_MAX];
     size_t got = 0;
     uint64_t due = mono_ms() + DSYL_TRIAL_MS;
     for (;;) {
         ssize_t r = recv(fd, buf + got, sizeof buf - got, 0);
         if (r > 0) {
             got += (size_t)r;
-            int v = dsyl_tls_verdict(buf, got, reason);
+            int v = dsyl_tls_verdict(hello, hn, buf, got, reason);
             if (v != 0) return v;
+            if (got == sizeof buf) return 1;
             continue;
         }
         if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -495,7 +497,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             if (rc) reason = "play";
         }
         if (v == 0) {
-            v = reply(l, fd, &reason);
+            v = reply(l, fd, hello, hn, &reason);
             if (v == -2) break;
         }
         uint32_t lat = (uint32_t)(mono_ms() - t0);

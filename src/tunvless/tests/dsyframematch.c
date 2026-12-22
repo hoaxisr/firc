@@ -210,6 +210,47 @@ static void header_fields(void) {
     check("ack", 0x0a0b0c0d, (long)rd32(out + 28));
 }
 
+static void odd_header_fields(void) {
+    struct dsy_tuple t = tuple();
+    struct dsy_pkt p = {.len = 3, .odd = {.ack = -66000, .ttl = 9}};
+    uint8_t out[128];
+    size_t n = dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+    check("odd_header_fields: length", 55, (long)n);
+    check("odd_header_fields: ack", 0x0a0b0c0d - 66000, (long)rd32(out + 28));
+    check("odd_header_fields: ttl", 9, out[8]);
+    check("odd_header_fields: flags stay", 0x18, out[33]);
+    verify("odd_header_fields:", out, n);
+    t.rcv_nxt = 5;
+    dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+    check("odd_header_fields: ack wraps", (long)(5u - 66000u), (long)rd32(out + 28));
+}
+
+static void unset_runs_before_set(void) {
+    static const struct {
+        uint8_t set, unset, want;
+    } row[] = {{0x02, 0, 0x1a}, {0, 0x10, 0x08}, {0x02, 0x02, 0x1a}, {0x10, 0x18, 0x10}, {0xc1, 0x18, 0xc1}, {0, 0x02, 0x18}};
+    struct dsy_tuple t = tuple();
+    uint8_t out[128];
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        struct dsy_pkt p = {.len = 3, .odd = {.set = row[i].set, .unset = row[i].unset}};
+        size_t n = dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+        check("unset_runs_before_set", row[i].want, out[33]);
+        verify("unset_runs_before_set:", out, n);
+    }
+}
+
+static void urg_is_on_the_first_segment_only(void) {
+    struct dsy_tuple t = tuple();
+    struct dsy_pkt p = {.len = 6, .odd = {.set = 0x22}};
+    uint8_t out[128];
+    size_t n = dsy_frame(&t, &p, (const uint8_t *)"abc", 3, 0, out, sizeof out);
+    check("urg_is_on_the_first_segment_only: the first", 0x3a, out[33]);
+    verify("urg_is_on_the_first_segment_only: the first:", out, n);
+    n = dsy_frame(&t, &p, (const uint8_t *)"def", 3, 3, out, sizeof out);
+    check("urg_is_on_the_first_segment_only: the second", 0x1a, out[33]);
+    verify("urg_is_on_the_first_segment_only: the second:", out, n);
+}
+
 static void cap_too_small(void) {
     struct dsy_tuple t = tuple();
     struct dsy_pkt p;
@@ -354,7 +395,35 @@ static void zeros_a_segment_ends_in_are_taken(void) {
     check("zeros_a_segment_ends_in_are_taken: a piece before them covers them", 0, emit_after_zeros(110, 0, 1000, 1));
 }
 
+static int emit_late(int ts_ok) {
+    static struct dsy_plan pl;
+    static uint8_t hello[300];
+    struct dsy_tuple t = tuple();
+    struct dsy_hello h = {.b = hello, .n = 300, .end = 300};
+    struct ids got = {0};
+    struct dsy_sink to = {keep_id, no_hello, &got};
+    memset(hello, 'h', sizeof hello);
+    memset(&pl, 0, sizeof pl);
+    memset(pl.buf, 'h', 300);
+    memset(pl.buf + 300, 'x', 100);
+    pl.n = 3;
+    pl.pkt[0] = (struct dsy_pkt){.len = 100, .data = 300, .rep = 1, .ts_delta = -1000};
+    pl.pkt[1] = (struct dsy_pkt){.len = 100, .rep = 1};
+    pl.pkt[2] = (struct dsy_pkt){.off = 100, .len = 100, .data = 300, .rep = 1, .ts_up = 1, .odd = {.ack = -66000}};
+    t.snd_mss = 1448;
+    t.ts_ok = ts_ok;
+    t.waited = 900000;
+    return dsy_emit(&t, &pl, &h, &to);
+}
+
+static void a_late_plan_is_judged_with_the_same_timestamps(void) {
+    check("a_late_plan_is_judged_with_the_same_timestamps: a new dial helps", DSY_ELATE, emit_late(1));
+    check("a_late_plan_is_judged_with_the_same_timestamps: nothing helps", DSY_ESPOILED, emit_late(0));
+}
+
 int main(void) {
+    a_late_plan_is_judged_with_the_same_timestamps();
+    urg_is_on_the_first_segment_only();
     zeros_a_segment_ends_in_are_taken();
     ids_count_segments_past_zero();
     ids_of_every_mode();
@@ -369,6 +438,8 @@ int main(void) {
     no_ts_no_option();
     ts_up_moves_the_option();
     header_fields();
+    odd_header_fields();
+    unset_runs_before_set();
     cap_too_small();
     checksum_verifies();
     return unit_done("dsyframematch");

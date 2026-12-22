@@ -31,7 +31,7 @@ def parse_tcp_options(opt):
     return ts, md5
 
 
-def capture(iface, client_ip, stop, segs, isn):
+def capture(iface, client_ip, stop, segs, isn, empty):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
     s.bind((iface, 0))
     s.settimeout(0.3)
@@ -60,14 +60,15 @@ def capture(iface, client_ip, stop, segs, isn):
         flags = tcp[13]
         opt = tcp[20:doff]
         payload = tcp[doff:]
-        if flags & 0x02:
+        if flags & 0x02 and not payload:
             isn[0] = seq
             continue
-        if len(payload) == 0:
-            continue
-        ts, md5 = parse_tcp_options(opt)
         base = isn[0]
         rel = None if base is None else (seq - base - 1) & 0xFFFFFFFF
+        if len(payload) == 0:
+            empty.append({"rel": rel, "ttl": ip[8], "after": len(segs)})
+            continue
+        ts, md5 = parse_tcp_options(opt)
         segs.append(
             {
                 "rel": rel,
@@ -125,11 +126,12 @@ def main():
     out = sys.argv[6]
 
     segs = []
+    empty = []
     app = []
     isn = [None]
     stop = threading.Event()
     ready = threading.Event()
-    ct = threading.Thread(target=capture, args=(iface, client_ip, stop, segs, isn))
+    ct = threading.Thread(target=capture, args=(iface, client_ip, stop, segs, isn, empty))
     ct.start()
     time.sleep(0.2)
     st = threading.Thread(target=serve, args=(listen_ip, port, expect, app, ready))
@@ -146,6 +148,7 @@ def main():
         "app_len": len(appbytes),
         "app_hex": appbytes.hex(),
         "segs": segs,
+        "empty": empty,
     }
     with open(out, "w") as f:
         json.dump(result, f)

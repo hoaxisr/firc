@@ -10,11 +10,14 @@
 #define MD5_OPT 20
 #define NO_AT ((size_t)-1)
 #define TS_SLACK 1
+#define ACK_WINDOW 65536
+#define HOPS 64
 
 struct mods {
     int32_t seq, ts;
     uint8_t md5, ts_up, ip_id, stage;
     uint16_t repeats;
+    struct dsy_odd odd;
 };
 
 static int give_up(struct dsy_plan *o, enum dsy_skip why) {
@@ -35,6 +38,7 @@ static int emit(struct dsy_plan *o, size_t at, size_t len, uint32_t off, const s
         .ts_up = m->ts_up,
         .ip_id = m->ip_id,
         .rep = m->repeats,
+        .odd = m->odd,
     };
     return 0;
 }
@@ -222,7 +226,7 @@ static int range(struct dsy_plan *o, const struct dsy_stage *s, const struct dsy
 static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *o) {
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
-        struct mods m = {s->tcp_seq, s->tcp_ts, s->tcp_md5, s->ts_up, s->ip_id, (uint8_t)(i + 1), s->repeats ? s->repeats : 1};
+        struct mods m = {s->tcp_seq, s->tcp_ts, s->tcp_md5, s->ts_up, s->ip_id, (uint8_t)(i + 1), s->repeats ? s->repeats : 1, s->odd};
         struct dsy_hello dh = *h;
         const uint8_t *d = h->b;
         size_t dn = h->end, d_at = NO_AT;
@@ -296,7 +300,7 @@ struct server {
     const struct dsy_pkt *by;
     int64_t next, end, bad, seen, reach;
     uint32_t snd_mss;
-    int nheld;
+    int ts_ok, nheld;
     struct {
         uint16_t rel;
         uint8_t pkt;
@@ -337,16 +341,26 @@ static int reads_held(struct server *v) {
     }
 }
 
+const char *dsy_odd_name(const struct dsy_odd *o) {
+    return o->badsum ? "badsum" : o->ack ? "tcp_ack" : o->set ? "tcp_flags_set" : o->unset ? "tcp_flags_unset" : o->ttl ? "ip_ttl" : NULL;
+}
+
+int dsy_odd_dropped(const struct dsy_odd *o) {
+    return o->badsum || o->set & DSY_SYN || (o->unset & ~o->set & DSY_ACK) || (o->ttl && o->ttl < HOPS) || o->ack > 0 || o->ack < -ACK_WINDOW;
+}
+
 static int takes_packet(struct server *v, const struct dsy_pkt *k, const uint8_t *b) {
     int64_t start = (int64_t)(int32_t)k->off + k->seq_delta;
     uint32_t seg = dsy_seg(v->snd_mss, k);
-    int newer = k->ts_delta > TS_SLACK;
-    if (k->md5 || v->seen - k->ts_delta > TS_SLACK) return 0;
+    int newer = k->ts_delta > TS_SLACK, old_ack = k->odd.ack < -ACK_WINDOW, checked = k->ts_up && v->ts_ok;
+    struct dsy_odd odd = k->odd;
+    if (old_ack) odd.ack = 0;
+    if (k->md5 || dsy_odd_dropped(&odd) || v->seen - k->ts_delta > TS_SLACK) return 0;
     for (uint32_t rel = 0; rel < k->len; rel += seg) {
         int64_t from = start + rel, to = from + (k->len - rel < seg ? k->len - rel : seg), bad;
-        if (to < 0 || from >= DSY_SERVER_WINDOW) continue;
+        if (to < 0 || from >= DSY_SERVER_WINDOW || (old_ack && (checked || !from || from != v->next))) continue;
         bad = first_wrong(v, from, b + rel, to);
-        if (newer || to > v->end) return spoiled(v, k, bad < 0 ? to : bad);
+        if (newer || to > v->end || k->odd.set & DSY_URG || (k->odd.ack < 0 && to > v->next)) return spoiled(v, k, bad < 0 ? to : bad);
         if (to > v->reach) v->reach = to;
         if (from > v->next) {
             v->held[v->nheld].rel = (uint16_t)rel;
@@ -361,8 +375,8 @@ static int takes_packet(struct server *v, const struct dsy_pkt *k, const uint8_t
     return 0;
 }
 
-int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, uint32_t waited, struct dsy_delivery *out) {
-    struct server v = {.p = p, .h = h, .end = (int64_t)h->end, .snd_mss = snd_mss, .seen = -(int64_t)waited};
+int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, int ts_ok, uint32_t waited, struct dsy_delivery *out) {
+    struct server v = {.p = p, .h = h, .end = (int64_t)h->end, .snd_mss = snd_mss, .ts_ok = ts_ok, .seen = -(int64_t)waited};
     const struct dsy_pkt own = {.len = (uint16_t)h->end};
     *out = (struct dsy_delivery){.whole = -1};
     if (h->end > DSY_HELLO_MAX) return DSY_ESKIP;
@@ -380,7 +394,7 @@ int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32
     if (!out->skip && v.next < v.end) out->skip = DSY_SKIP_LOST;
     if (v.by) {
         out->stage = v.by->stage;
-        out->bare = !v.by->seq_delta && !v.by->ts_delta;
+        out->bare = !v.by->seq_delta && !v.by->ts_delta && !dsy_odd_name(&v.by->odd);
     }
     out->at = (uint32_t)v.bad;
     return out->skip ? DSY_ESPOILED : 0;

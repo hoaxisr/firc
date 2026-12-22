@@ -28,6 +28,7 @@
 #include "../src/desync/dsygolden.h"
 #include "../src/desync/dsyhello.h"
 #include "../src/desync/dsyplan.h"
+#include "../src/desync/dsyuser.h"
 #include "../src/lib/osrand.h"
 #include "../src/proto/tls/reality.h"
 #include "../src/proto/tls/roots.h"
@@ -54,6 +55,7 @@
 #endif
 
 #define DSY_ROWS 61
+#define USER_ROW 1000
 #define HARD_RAW 700
 #define HARD_CONN 700
 #define PORT_SPAN 1000
@@ -213,6 +215,7 @@ static const struct kind kinds[] = {
     {.name = "seq", .family = K_ODD, .seq_delta = 1000000},
     {.name = "mss", .family = K_MSS},
     {.name = "row", .family = K_ENGINE},
+    {.name = "user", .family = K_ENGINE},
     {.name = "hs-synmd5", .family = K_HS, .syn = 1, .md5 = 1},
     {.name = "hs-syndata", .family = K_HS, .syn = 1, .syndata = 1},
     {.name = "hs-noack", .family = K_HS, .hide = 1},
@@ -230,6 +233,7 @@ static int g_wscale = -1;
 static int g_hops = -1;
 static struct in_addr g_hops_ip;
 static const char *g_decoy = "www.iana.org";
+static struct dsy_user g_user;
 static struct frame_log g_frames[MAX_FRAMES];
 
 static void on_signal(int s) {
@@ -385,7 +389,7 @@ static int repair_on(struct trial *t) {
 
 static int repair_off(struct trial *t) {
     if (!t->in_repair) return 0;
-    if (set_tcp(t->fd, TCP_REPAIR, -1) < 0 && set_tcp(t->fd, TCP_REPAIR, 0) < 0) return -1;
+    if (dsy_repair_off(t->fd) < 0) return -1;
     t->in_repair = 0;
     return 0;
 }
@@ -611,7 +615,7 @@ static int count_nothing(void *ctx) {
 
 static int engine_frames(const uint8_t *hello, size_t n, const struct dsy_profile *p, const struct trial *t) {
     struct dsy_hello h;
-    struct dsy_tuple to = {.ts_ok = (uint8_t)t->ts_ok, .snd_mss = t->ti.tcpi_snd_mss};
+    struct dsy_tuple to = {.ts_ok = (uint8_t)t->ts_ok, .snd_mss = t->ti.tcpi_snd_mss, .snd_cwnd = t->ti.tcpi_snd_cwnd};
     struct dsy_plan *plan = malloc(sizeof *plan);
     int c = 0;
     const struct dsy_sink sink = {count_frame, count_nothing, &c};
@@ -623,7 +627,8 @@ static int engine_frames(const uint8_t *hello, size_t n, const struct dsy_profil
 static int play_engine(struct trial *t, const uint8_t *hello, size_t n) {
     struct dsy_profile p;
     memset(&p, 0, sizeof p);
-    if (dsy_golden(t->row, &p) != 0) return -1;
+    if (t->row == USER_ROW) p = g_user.prof;
+    else if (dsy_golden(t->row, &p) != 0) return -1;
     int need = engine_frames(hello, n, &p, t);
     if (need < 0 || g_raw + need > g_max_raw || !allowed(t->dst.sin_addr)) {
         errno = EDQUOT;
@@ -923,6 +928,7 @@ static void par_trial(struct trial *t, int n) {
 
 static const struct kind *find_kind(const char *name, int *row) {
     int used = 0;
+    if (!strcmp(name, "user")) *row = USER_ROW;
     if (sscanf(name, "row%d%n", row, &used) == 1 && !name[used]) return *row >= 0 && *row <= DSY_ROWS ? find_kind("row", row) : NULL;
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++)
         if (!strcmp(kinds[i].name, name)) return &kinds[i];
@@ -961,6 +967,10 @@ static int plan(void) {
         }
         const struct kind *k = find_kind(kind, &base.row);
         int special = !strcmp(kind, "hops") || !strcmp(kind, "frag8") || !strcmp(kind, "frag88") || !strcmp(kind, "par");
+        if (base.row == USER_ROW && !g_user.prof.nstages) {
+            fprintf(stderr, "dsyprobe: kind user needs --user\n");
+            return 2;
+        }
         if (!k && !special) {
             fprintf(stderr, "dsyprobe: unknown kind %s\n", kind);
             return 2;
@@ -1067,11 +1077,26 @@ static int number(const char *s, int hi) {
     return *s && !*e && v >= 0 && v <= hi ? (int)v : -1;
 }
 
+static int read_user(const char *path) {
+    char text[DSY_USER_TEXT_MAX + 1];
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        return -1;
+    }
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    if (!dsy_user_parse(text, &g_user)) return 0;
+    fprintf(stderr, "refused: %s\n", g_user.why);
+    return 1;
+}
+
 static int bench(int argc, char **argv) {
     static const char usage[] =
-        "usage: dsyprobe plan --to <ipv4>... --max-raw <n> --max-conn <n> [--pause ms] [--deadline s] [--sport lo] [--ca pem] [--decoy name] < plan\n"
+        "usage: dsyprobe plan --to <ipv4>... --max-raw <n> --max-conn <n> [--pause ms] [--deadline s] [--sport lo] [--ca pem] [--decoy name] [--user file] < plan\n"
         "       dsyprobe capture <iface> <file> --to <ipv4>... [--sport lo] [--deadline s]\n"
-        "plan lines: <kind> <ipv4> <port> <sni> <count>, kind row0..row61: a built-in row, 0 for none\n";
+        "plan lines: <kind> <ipv4> <port> <sni> <count>, kind row0..row61: a built-in row, 0 for none, kind user: the strategy in the file of --user\n";
     int cap = !strcmp(argv[1], "capture"), i = cap ? 4 : 2, bad = argc < i;
     g_max_raw = g_max_conn = -1;
     for (; !bad && i < argc; i += 2) {
@@ -1084,6 +1109,10 @@ static int bench(int argc, char **argv) {
         else if (!strcmp(a, "--sport")) bad = (g_port_lo = number(v, 65535 - PORT_SPAN)) < 1024;
         else if (!strcmp(a, "--ca")) tls_set_cert_roots(v);
         else if (!strcmp(a, "--decoy")) g_decoy = v;
+        else if (!strcmp(a, "--user")) {
+            int rc = read_user(v);
+            if (rc) return rc < 0 ? 2 : 6;
+        }
         else bad = 1;
     }
     if (bad || !g_nto || (!cap && (g_max_raw < 0 || g_max_conn < 0))) {

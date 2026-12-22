@@ -400,7 +400,7 @@ $(T)/dsyconfmatch: tests/dsyconfmatch.c src/desync/dsyframe.h src/desync/dsyplan
 
 $(T)/dsyplay: tests/dsyplay.c tests/dsy-hello.h src/desync/dsyflow.h $(DESYNC_SRC) src/lib/osrand.c
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -o $@ tests/dsyplay.c $(DESYNC_SRC) src/lib/osrand.c
+	$(CC) $(T_CFLAGS) -Wl,--wrap=setsockopt -o $@ tests/dsyplay.c $(DESYNC_SRC) src/lib/osrand.c
 
 DSYPROBE_SRC := $(DESYNC_SRC) src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/roots.c $(FMLINK_SRC) $(SCRATCH_SRC)
 $(T)/dsyprobe: tests/dsyprobe.c tests/dsy-hello.h $(DSYPROBE_SRC) $(O)/scrypto.o $(O)/certzip.o $(HDR)

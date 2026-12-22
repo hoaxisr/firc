@@ -21,6 +21,7 @@ enum kind { FIXED, RANDOM, NAMED };
 
 struct spec {
     uint16_t n;
+    int bad_sum;
     uint8_t v[FRAME_MAX], kind[FRAME_MAX];
 };
 
@@ -39,7 +40,7 @@ struct run {
     uint8_t b[RUN_MAX][FRAME_MAX];
 };
 
-static int fill;
+static int fill, two_bytes = -1;
 static struct hello hellos[16];
 static int nhello;
 static uint8_t blob[2048];
@@ -50,6 +51,11 @@ static struct run ra, rb;
 
 int os_rand_seed(unsigned char *out, unsigned int n) {
     static uint32_t x = 1;
+    if (two_bytes >= 0 && n == 2) {
+        out[0] = (unsigned char)(two_bytes >> 8);
+        out[1] = (unsigned char)two_bytes;
+        return 0;
+    }
     for (unsigned i = 0; i < n; i++) {
         x = x * 1103515245u + 12345u;
         out[i] = (unsigned char)(fill == VARIED ? x >> 16 : (uint32_t)fill);
@@ -67,6 +73,8 @@ static size_t unhex(const char *s, uint8_t *out, size_t cap) {
 
 static int expand(const char *s, const struct hello *h, struct spec *f) {
     f->n = 0;
+    f->bad_sum = *s == '!';
+    s += 2 * f->bad_sum;
     while (*s > ' ') {
         if (*s == 'h' || *s == 't') {
             const uint8_t *src = *s == 'h' ? h->b : blob;
@@ -174,6 +182,10 @@ static uint32_t be32(const uint8_t *b) { return (uint32_t)b[0] << 24 | (uint32_t
 
 static uint16_t id_of(const uint8_t *f) { return (uint16_t)(f[4] << 8 | f[5]); }
 
+static int tcp_sum_holds(const uint8_t *f, size_t n) {
+    return sums_to_ffff(sum16(f + 12, 8, 0) + 6 + (uint32_t)(n - 20) + sum16(f + 20, n - 20, 0));
+}
+
 static const char *differs(const struct spec *want, const uint8_t *a, const uint8_t *b, size_t n) {
     static char why[80];
     if (want->n != n) {
@@ -189,7 +201,7 @@ static const char *differs(const struct spec *want, const uint8_t *a, const uint
     }
     if (option_at(a, 8) && be32(a + option_at(a, 8) + 6)) return "TSecr is not zero";
     if (!sums_to_ffff(sum16(a, 20, 0))) return "IP checksum is wrong";
-    if (!sums_to_ffff(sum16(a + 12, 8, 0) + 6 + (uint32_t)(n - 20) + sum16(a + 20, n - 20, 0))) return "TCP checksum is wrong";
+    if (tcp_sum_holds(a, n) == want->bad_sum) return want->bad_sum ? "TCP checksum is right" : "TCP checksum is wrong";
     return NULL;
 }
 
@@ -303,6 +315,13 @@ static void server_takes(struct server *v, uint32_t at, const uint8_t *b, uint32
     v->nq -= i;
 }
 
+static int is_dropped(const uint8_t *b, size_t n, uint32_t at, uint32_t next) {
+    enum { SYN = 2, ACK = 16 };
+    int32_t ack = (int32_t)(be32(b + 28) - 2000000u);
+    int fast = at == next && next && (option_at(b, 8) == 42 || !option_at(b, 8));
+    return option_at(b, 19) || b[33] & SYN || !(b[33] & ACK) || b[8] < 64 || ack > 0 || (ack < -65536 && !fast) || !tcp_sum_holds(b, n);
+}
+
 static int server_reads_the_hello(const struct run *r, const struct hello *h) {
     static struct server v;
     v.n = 0;
@@ -312,7 +331,7 @@ static int server_reads_the_hello(const struct run *r, const struct hello *h) {
         const uint8_t *b = r->b[i];
         int ts = option_at(b, 8), off = 20 + (b[32] >> 4) * 4;
         uint32_t seq = be32(b + 24) - 1000000u, len = (uint32_t)(r->len[i] - off);
-        if (option_at(b, 19) || (ts && (int32_t)(be32(b + ts + 2) - v.ts) < -1)) continue;
+        if (is_dropped(b, r->len[i], seq, v.n) || (ts && (int32_t)(be32(b + ts + 2) - v.ts) < -1)) continue;
         if ((int32_t)(seq + len) < 0 || (int32_t)seq >= 1000000) continue;
         if (ts && (int32_t)(seq - v.n) <= 0) v.ts = be32(b + ts + 2);
         server_takes(&v, seq, b + off, len);
@@ -530,6 +549,40 @@ static void a_stage_on_our_flow_is_never_left_out(void) {
     check("a stage on another protocol is left out", 0, rc);
 }
 
+static void badsum_is_never_valid(void) {
+    static const uint32_t good[] = {0x0000, 0x0001, 0xfffe, 0x8000};
+    const struct dsy_tuple t = {.ttl = 64, .flags = 0x18, .window = 502, .snd_nxt = 7, .rcv_nxt = 9};
+    struct dsy_pkt p = {.len = 2};
+    for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
+        uint8_t payload[2] = {0}, f[64];
+        uint32_t sum;
+        int valid = 0, seen = 0, kinds = 0;
+        static uint8_t used[65536];
+        size_t n;
+        memset(used, 0, sizeof used);
+        p.odd.badsum = 0;
+        dsy_frame(&t, &p, payload, 2, 0, f, sizeof f);
+        sum = (uint32_t)(f[36] << 8 | f[37]) + (0xffff ^ good[i]);
+        sum = (sum & 0xffff) + (sum >> 16);
+        payload[0] = (uint8_t)(sum >> 8);
+        payload[1] = (uint8_t)sum;
+        n = dsy_frame(&t, &p, payload, 2, 0, f, sizeof f);
+        check("badsum_is_never_valid: the good sum", good[i], (long)(f[36] << 8 | f[37]));
+        check("badsum_is_never_valid: it holds", 1, tcp_sum_holds(f, n));
+        p.odd.badsum = 1;
+        for (two_bytes = 0; two_bytes < 65536; two_bytes++) {
+            dsy_frame(&t, &p, payload, 2, 0, f, sizeof f);
+            valid += tcp_sum_holds(f, n);
+            seen += sums_to_ffff(sum16(f, 20, 0));
+            kinds += !used[f[36] << 8 | f[37]]++;
+        }
+        two_bytes = -1;
+        check("badsum_is_never_valid", 0, valid);
+        check("badsum_is_never_valid: every wrong sum is drawn", 65534, kinds);
+        check("badsum_leaves_the_ip_header_valid", 65536, seen);
+    }
+}
+
 static struct hello *hello_of(const char *name) { return hello_named(name, strlen(name)); }
 
 static void late_unfooled_fake_needs_the_split(void) {
@@ -718,6 +771,7 @@ int main(int argc, char **argv) {
     tls_mod_outside_fake_is_ignored();
     golden_rows_keep_their_init_name();
     a_stage_on_our_flow_is_never_left_out();
+    badsum_is_never_valid();
     late_unfooled_fake_needs_the_split();
     the_server_gets_the_hello_and_nothing_else();
     masked_bytes_are_our_random_bytes();

@@ -297,7 +297,7 @@ static void t_vless_tcp_and_codes(void) {
 static void t_a_vless_stream_counts_what_it_received_and_nobody_read(void) {
     struct vsrv s;
     memset(&s, 0, sizeof s);
-    s.extra = 200u * 512u;
+    s.extra = 40u * 512u;
     s.lfd = listen_loopback(&s.port);
     pthread_create(&s.th, NULL, vsrv_main, &s);
     struct vless_node n;

@@ -203,6 +203,104 @@ static void wire_offsets_past_16_bits_are_rejected(void) {
     check("same records short of the limit need more", 0, dsy_hello_parse(b, 10900 * 6, &h));
 }
 
+enum { TLS13 = 0x1301, TLS12 = 0xc02f };
+
+static uint8_t answer[128];
+
+static size_t server_hello(int cipher, const uint8_t *sid, size_t sid_n) {
+    size_t n = 5 + 4 + 2 + 32 + 1 + sid_n + 2 + 1;
+    memset(answer, 0x5a, sizeof answer);
+    memcpy(answer, "\x16\x03\x03\x00", 4);
+    answer[4] = (uint8_t)(n - 5);
+    memcpy(answer + 5, "\x02\x00\x00", 3);
+    answer[8] = (uint8_t)(n - 9);
+    memcpy(answer + 9, "\x03\x03", 2);
+    answer[43] = (uint8_t)sid_n;
+    if (sid_n <= 32) memcpy(answer + 44, sid, sid_n);
+    put16(answer, 44 + sid_n, (size_t)cipher);
+    return n;
+}
+
+static int answered(int cipher, const uint8_t *sid, size_t sid_n) {
+    return dsy_hello_answered(dsy_hello_rutracker, 255, answer, server_hello(cipher, sid, sid_n));
+}
+
+static size_t without_session_id(uint8_t *out) {
+    memcpy(out, dsy_hello_rutracker, 43);
+    out[43] = 0;
+    memcpy(out + 44, dsy_hello_rutracker + 76, 255 - 76);
+    put16(out, 3, 218);
+    put16(out, 7, 214);
+    return 255 - 32;
+}
+
+static void an_answer_to_our_hello_is_told_by_the_session_id(void) {
+    static const uint8_t retry[32] = {0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+                                      0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c};
+    const uint8_t *ours = dsy_hello_rutracker + 44;
+    uint8_t other[33], bare[255], two[260];
+    struct dsy_hello h;
+    size_t n;
+    check("the fixture has a session id of 32 bytes", 32, dsy_hello_rutracker[43]);
+    memset(other, 0x33, sizeof other);
+    check("our id echoed is an answer to us", 1, answered(TLS13, ours, 32));
+    check("the id of a decoy is not", -1, answered(TLS13, other, 32));
+    memcpy(other, ours, 31);
+    check("an id wrong in its last byte is not ours", -1, answered(TLS13, other, 32));
+    check("a part of our id is not our id", -1, answered(TLS13, ours, 31));
+    check("an empty echo of a full id is not ours", -1, answered(TLS13, ours, 0));
+    check("tls 1.2 with an empty id decides nothing", 1, answered(TLS12, ours, 0));
+    check("tls 1.2 with a new id decides nothing", 1, answered(TLS12, other, 32));
+    check("an id over 32 bytes decides nothing", 1, answered(TLS13, other, 33));
+
+    n = server_hello(TLS13, ours, 32);
+    memcpy(answer + 11, retry, 32);
+    check("a hello retry request to us", 1, dsy_hello_answered(dsy_hello_rutracker, 255, answer, n));
+    answer[44] ^= 1;
+    check("a hello retry request to a decoy", -1, dsy_hello_answered(dsy_hello_rutracker, 255, answer, n));
+
+    n = without_session_id(bare);
+    check("the hello without a session id parses", 1, dsy_hello_parse(bare, n, &h));
+    check("no id echoed as none", 1, dsy_hello_answered(bare, n, answer, server_hello(TLS13, other, 0)));
+    check("an id where we sent none is a decoy's", -1, dsy_hello_answered(bare, n, answer, server_hello(TLS13, other, 32)));
+    check("tls 1.2 gives a new id where we sent none", 1, dsy_hello_answered(bare, n, answer, server_hello(TLS12, other, 32)));
+
+    memcpy(two, dsy_hello_rutracker, 50);
+    put16(two, 3, 45);
+    memcpy(two + 50, "\x16\x03\x01", 3);
+    put16(two, 53, 205);
+    memcpy(two + 55, dsy_hello_rutracker + 50, 205);
+    check("our hello in two records cut in the id", 1, dsy_hello_parse(two, 260, &h));
+    check("its id is read over both records", 1, dsy_hello_answered(two, 260, answer, server_hello(TLS13, ours, 32)));
+    check("a decoy's id against it", -1, dsy_hello_answered(two, 260, answer, server_hello(TLS13, other, 32)));
+    check("our hello cut inside its id decides nothing", 1,
+          dsy_hello_answered(dsy_hello_rutracker, 60, answer, server_hello(TLS13, other, 32)));
+    check("a hello we do not know decides nothing", 1, dsy_hello_answered(two, 0, answer, server_hello(TLS13, other, 32)));
+}
+
+static void half_an_answer_waits_for_the_rest(void) {
+    static const uint8_t alert[] = {0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}, done[] = {0x16, 0x03, 0x03, 0x00, 0x04, 0x0e};
+    uint8_t other[32], two[133];
+    int early = 0;
+    memset(other, 0x33, sizeof other);
+    server_hello(TLS13, other, 32);
+    for (size_t n = 0; n < 77; n++) early += dsy_hello_answered(dsy_hello_rutracker, 255, answer, n) != 0;
+    check("no prefix ahead of the cipher decides", 0, early);
+    check("the cipher decides", -1, dsy_hello_answered(dsy_hello_rutracker, 255, answer, 77));
+    memcpy(two, answer, 5);
+    put16(two, 3, 1);
+    two[5] = answer[5];
+    memcpy(two + 6, answer, 5);
+    put16(two, 9, 73);
+    memcpy(two + 11, answer + 6, 73);
+    check("a ServerHello in two records", -1, dsy_hello_answered(dsy_hello_rutracker, 255, two, 84));
+    check("its first record alone waits", 0, dsy_hello_answered(dsy_hello_rutracker, 255, two, 6));
+    two[6] = 0x15;
+    check("a record of another kind is not a part of it", 0, dsy_hello_answered(dsy_hello_rutracker, 255, two, 84));
+    check("an alert is not judged here", 1, dsy_hello_answered(dsy_hello_rutracker, 255, alert, sizeof alert));
+    check("another handshake message is not judged here", 1, dsy_hello_answered(dsy_hello_rutracker, 255, done, sizeof done));
+}
+
 int main(void) {
     fixture_parses_complete();
     every_prefix_needs_more();
@@ -216,5 +314,7 @@ int main(void) {
     completing_record_must_be_whole();
     malformed_lengths_are_rejected();
     wire_offsets_past_16_bits_are_rejected();
+    an_answer_to_our_hello_is_told_by_the_session_id();
+    half_an_answer_waits_for_the_rest();
     return unit_done("dsyhellomatch");
 }
