@@ -256,6 +256,12 @@ export type Tunnel = {
   interval: number;
   silence: number;
   failback: boolean;
+  select?: "order" | "latency";
+  checkUrls?: string[];
+  checkStatus?: string;
+  selectedCheckInterval?: number;
+  tolerance?: number;
+  idleTimeout?: number;
   desync: boolean;
   desyncFallback?: string;
   filter: string;

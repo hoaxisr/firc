@@ -200,6 +200,14 @@ static char *dup_or_null(const char *s, bool *ok)
     return d;
 }
 
+static void free_check_urls(char *v[FIRC_TUN_MAX_CHECK_URLS], size_t n)
+{
+    for (size_t i = 0; i < n && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
+        free(v[i]);
+        v[i] = NULL;
+    }
+}
+
 static firc_err_t copy_cfg(firc_tunnel_t *dst, const firc_tunnel_t *src)
 {
     firc_tun_src_t *v = NULL;
@@ -219,9 +227,23 @@ static firc_err_t copy_cfg(firc_tunnel_t *dst, const firc_tunnel_t *src)
             return FIRC_ERR_NOMEM;
         }
     }
+    char *urls[FIRC_TUN_MAX_CHECK_URLS] = {0};
+    bool ok = true;
+    for (size_t i = 0; i < src->n_check_urls && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
+        urls[i] = dup_or_null(src->check_urls[i], &ok);
+    }
+    if (!ok) {
+        free_check_urls(urls, src->n_check_urls);
+        free_src(v, src->n_src);
+        return FIRC_ERR_NOMEM;
+    }
     free_src(dst->src, dst->n_src);
+    free_check_urls(dst->check_urls, dst->n_check_urls);
     *dst = *src;
     dst->src = v;
+    dst->n_check_urls = src->n_check_urls < FIRC_TUN_MAX_CHECK_URLS ? src->n_check_urls : FIRC_TUN_MAX_CHECK_URLS;
+    memset(dst->check_urls, 0, sizeof dst->check_urls);
+    memcpy(dst->check_urls, urls, sizeof urls);
     dst->filter = NULL;
     dst->filter_not = NULL;
     dst->order = NULL;
@@ -347,6 +369,7 @@ static void slot_free(slot_t *sl)
     release_io(sl);
     drop_timer(sl->s, &sl->restart_timer);
     free_src(sl->cfg.src, sl->cfg.n_src);
+    free_check_urls(sl->cfg.check_urls, sl->cfg.n_check_urls);
     free(sl->ix);
     free(sl->map_want);
     free(sl->pin_want);
@@ -1445,6 +1468,9 @@ static void spawn_past(slot_t *sl, bool open)
     char interval[16];
     char silence[16];
     char timeout[16];
+    char sel_iv[16];
+    char tolerance[16];
+    char idle_tmo[16];
     char mark[16];
     char dfb_mark[16];
     char tcp_port[8];
@@ -1465,9 +1491,12 @@ static void spawn_past(slot_t *sl, bool open)
     snprintf(interval, sizeof interval, "%d", t->interval_s);
     snprintf(silence, sizeof silence, "%d", t->silence_s);
     snprintf(timeout, sizeof timeout, "%d", t->timeout_s);
+    snprintf(sel_iv, sizeof sel_iv, "%d", t->selected_check_interval_s);
+    snprintf(tolerance, sizeof tolerance, "%d", t->tolerance_ms);
+    snprintf(idle_tmo, sizeof idle_tmo, "%d", t->idle_timeout_s);
     snprintf(mark, sizeof mark, "0x%x", (unsigned)sl->mark);
     snprintf(dfb_mark, sizeof dfb_mark, "0x%x", (unsigned)sl->dfb_mark);
-    const char *argv[32];
+    const char *argv[80];
     size_t a = 0;
     argv[a++] = s->binary;
     argv[a++] = "--control";
@@ -1486,6 +1515,22 @@ static void spawn_past(slot_t *sl, bool open)
         argv[a++] = silence;
         if (t->failback) {
             argv[a++] = "--failback";
+        }
+        if (strcmp(t->select, "latency") == 0) {
+            argv[a++] = "--select";
+            argv[a++] = "latency";
+            if (t->selected_check_interval_s > 0) {
+                argv[a++] = "--selected-check-interval";
+                argv[a++] = sel_iv;
+            }
+            if (t->tolerance_ms != 50) {
+                argv[a++] = "--tolerance";
+                argv[a++] = tolerance;
+            }
+        }
+        if (t->idle_timeout_set) {
+            argv[a++] = "--idle-timeout";
+            argv[a++] = idle_tmo;
         }
         argv[a++] = "-t";
         argv[a++] = timeout;
@@ -1513,9 +1558,23 @@ static void spawn_past(slot_t *sl, bool open)
             argv[a++] = tcp_pool;
         }
     }
-    if (!t->desync && s->check_url != NULL) {
-        argv[a++] = "--check-url";
-        argv[a++] = s->check_url;
+    if (!t->desync) {
+        bool emitted = false;
+        for (size_t i = 0; i < t->n_check_urls && i < FIRC_TUN_MAX_CHECK_URLS; i++) {
+            if (t->check_urls[i] == NULL || t->check_urls[i][0] == '\0') {
+                continue;
+            }
+            argv[a++] = "--check-url";
+            argv[a++] = t->check_urls[i];
+            emitted = true;
+        }
+        if (emitted && t->check_status[0] != '\0') {
+            argv[a++] = "--check-status";
+            argv[a++] = t->check_status;
+        } else if (!emitted && s->check_url != NULL) {
+            argv[a++] = "--check-url";
+            argv[a++] = s->check_url;
+        }
     }
     if (t->desync) {
         argv[a++] = "--desync";
@@ -2240,7 +2299,7 @@ void firc_tunsup_set_check_url(firc_tunsup_t *s, const char *url)
     s->check_url = copy;
     for (size_t i = 0; i < s->n; i++) {
         slot_t *sl = s->v[i];
-        if (s->stopped || sl->gone || sl->cfg.desync || sl->pid <= 0 || sl->terminating) {
+        if (s->stopped || sl->gone || sl->cfg.desync || sl->cfg.n_check_urls > 0 || sl->pid <= 0 || sl->terminating) {
             continue;
         }
         firc_log_from(FIRC_LOG_INFO, sl->cfg.device, "the check URL changed, restarting");

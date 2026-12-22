@@ -211,7 +211,10 @@ struct xh_state {
     struct xconn *priv[2];
     int err;
     int wait_ms;
-    uint64_t seq;              /* packet-up chunk number, from 0 */
+    int (*stop)(void *u);
+    void *stop_u;
+    uint64_t until_ms;
+    uint64_t seq;
     struct xh_side main_side, down_side;
     char sid[136];
     size_t worst_base;

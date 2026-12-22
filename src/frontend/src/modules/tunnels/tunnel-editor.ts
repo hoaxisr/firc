@@ -31,6 +31,15 @@ export const UPLINK_MORE = "__more__";
 
 export type NodeDnD = { scope: string; key: string; edge?: "before" | "after" };
 
+export function selectOrder(tunnel: Tunnel): void {
+  tunnel.select = "order";
+  tunnel.failback = true;
+  if (tunnel.advanced.timeout === 5) tunnel.advanced.timeout = 8;
+  tunnel.selectedCheckInterval = 0;
+  tunnel.tolerance = 50;
+  delete tunnel.idleTimeout;
+}
+
 export function orderAfterDrop(
   visible: string[],
   moved: string,
@@ -455,6 +464,12 @@ const RUN_FIELDS = [
   "interval",
   "silence",
   "failback",
+  "select",
+  "checkUrls",
+  "checkStatus",
+  "selectedCheckInterval",
+  "tolerance",
+  "idleTimeout",
   "uplink",
   "advanced",
 ] as const;

@@ -909,4 +909,18 @@ describe("TunnelsStore subscription headers", () => {
     assert.strictEqual(store.dirty, false);
     assert.strictEqual("fetchVia" in normalizeSource({ ...sub, fetchVia: "" } as any), false);
   });
+
+  it("marks latency selection, check URLs, and idleTimeout as restart fields", async () => {
+    stub({ "/tunnels": { tunnels: [tunnel("a")] } });
+    const store = new TunnelsStore();
+    await store.load();
+    store.data[0].select = "latency";
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].checkUrls = ["https://a.test/"];
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+    await store.load();
+    store.data[0].idleTimeout = 0;
+    assert.deepStrictEqual(store.restarting, ["tunvless0"]);
+  });
 });

@@ -3,6 +3,7 @@
 #ifndef TUNVLESS_POOL_H
 #define TUNVLESS_POOL_H
 #include <stddef.h>
+#include "ckcode.h"
 #include "dialer.h"
 #include "stack.h"
 
@@ -18,7 +19,13 @@ enum pool_by {
 int pool_by_parse(const char *s);
 const char *pool_by_name(int by);
 
-/* What the pool needs from the protocol. The dialer's ctx is a node. */
+enum pool_select {
+    POOL_SELECT_ORDER = 0,
+    POOL_SELECT_LATENCY = 1,
+};
+
+int pool_select_parse(const char *s);
+
 #define POOL_KINDS 3
 
 struct svc_url;
@@ -27,7 +34,6 @@ struct pool_proto {
     const struct dialer_ops *ops;
     const struct dialer_ops *alt[POOL_KINDS - 1];
     unsigned (*kind)(const void *node);
-    /* The same check that chose the node at startup: 0 — alive, otherwise why says what failed. */
     int (*probe)(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb);
     int (*probe6)(const void *node, int timeout_s, char *why, size_t why_n);
     int (*reach)(const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
@@ -39,21 +45,32 @@ struct pool_proto {
 #define POOL_SILENCE_S  20
 #define POOL_WALK       8
 #define POOL_WALK_DOWN  16
-#define POOL_REACH_MS   3000
+#define POOL_REACH_MS       3000
+#define POOL_TOLERANCE_MS   50
+#define POOL_IDLE_TIMEOUT_S 1800
+#define POOL_LAT_TIMEOUT_S  5
+#define POOL_LAT_JOBS       4
+#define POOL_LAT_JOBS_MAX   64
 
 struct pool_cfg {
     const struct pool_proto *proto;
     const void *(*node)(int i);
-    const int *sel;         /* candidates (node indexes) in order of preference */
+    const int *sel;
     size_t sel_n;
-    int first;              /* the node chosen at startup */
-    int checked;            /* first was probed at startup; otherwise it is probed at once */
-    int active;             /* how many nodes to keep active, at least 1 */
-    int by;                 /* enum pool_by */
-    int interval_s;         /* health check period of each active node */
-    int silence_s;          /* stall threshold on live connections (struct dialer), 0 — none */
+    int first;
+    int checked;
+    int active;
+    int by;
+    int select;
+    int probe_timeout_s;
+    int interval_s;
+    int selected_check_interval_s;
+    int tolerance_ms;
+    int idle_timeout_s;
+    int silence_s;
     int failback;
-    int (*v6_changed)(int on);   /* nonzero — not applied, called again at the next publish while on */
+    const int *init_lat;
+    int (*v6_changed)(int on);
 };
 
 /* Run the tunnel tc over the pool: the stack with the pool's dialer, health checks once the device
@@ -74,6 +91,20 @@ int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, i
 int pool_ref_stale(const struct xc_ref *r);
 
 int pool_svc_changed(int interval_s);
+
+int pool_idle_default(int select, int interval_s);
+
+struct pool_lat_res {
+    int ok, hs, ttfb, fell;
+    char why[256];
+    struct ck ck;
+};
+
+typedef void (*pool_lat_check_fn)(void *u, size_t k, struct pool_lat_res *r);
+typedef void (*pool_lat_done_fn)(void *u, size_t k, const struct pool_lat_res *r);
+
+void pool_lat_start(int *lat, size_t n, int active, size_t jobs, pool_lat_check_fn check, pool_lat_done_fn done,
+                    void *u);
 
 int pool_reach_some(const struct pool_proto *p, const void *const *nodes, size_t n, int timeout_ms, char *ok, int *err);
 

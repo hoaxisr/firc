@@ -287,7 +287,10 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
 
     size_t r = 0;
     int rc = h->io.read(h->io.ctx, rec + avail, sizeof s->rec - avail, &r);
-    if (rc) return rc;
+    if (rc) {
+        h->pend_n = avail;
+        return rc;
+    }
     avail += r;
 
     size_t p = 0;

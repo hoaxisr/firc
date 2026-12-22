@@ -2142,6 +2142,7 @@ static void conn_raw_drive(struct conn *c, unsigned dir, size_t budget) {
                                  c->raw & RAW_NODE_NB ? -1 : c->fd, g_now_ns / 1000000,
                                  budget, g_ls->sock, &moved);
     if (moved.total) {
+        if (g_dl && g_dl->ops->activity) g_dl->ops->activity(g_dl->ctx);
         kb_add(c, rx ? moved.total : 0, rx ? 0 : moved.total);
         c->last = g_now_s;
         if (rx) g_rx_total += moved.total;

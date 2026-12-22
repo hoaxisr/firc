@@ -68,6 +68,30 @@ Applies to both the HTTP port and the Unix socket.
 
 One iperf3 test at a time (`speedtest.c`): 20 s for the node's own tunnel to come up, 25 s per direction, iperf3's output capped at 256 KiB, the last 32 results kept in memory only.
 
+## Node selection
+
+How `tunvless` checks a tunnel's nodes (`urlcheck.c`, `pool.c`, `pool_qual.c`). Order mode is the default; latency mode is `select: latency`.
+
+| what | where | value | when it is reached |
+|---|---|---|---|
+| check URLs of a tunnel | `checkUrls`, `FIRC_TUN_MAX_CHECK_URLS` in `tunnels.h`, `URLCHECK_MAX_URLS` in `urlcheck.h` | 8, up to 512 bytes each | the save is refused |
+| accepted HTTP codes | `checkStatus`, `tconfig.c` | `*`, or up to 16 codes and ranges in under 64 bytes; unset: 200-299 | the save is refused |
+| one check URL, no `checkStatus` | `opts.c` | a domain or IPv4 host, up to 256 bytes | checked as the global check URL is: http passes only on 204, https on any TLS answer; a longer URL or an `[IPv6]` host takes the multi-URL rules |
+| one node check | `timeout`, `urlcheck.c` | 5 s in latency mode (1 to 60 s), 8 s in order mode | the check fails, however many URLs it has; one deadline covers every URL, and the first failing URL stops the rest; a first TLS hello with no answer is sent once more in a short form with a fresh timeout, so such a check can take twice as long |
+| URLs asked at once in one check | `URLCHECK_PAR`, `urlcheck.h` | 4 | the rest wait their turn inside the same deadline |
+| a multi-URL request | `urlcheck.c` | `HEAD`, no redirect followed | a code outside the accepted ones fails the URL; the check's delay is the slowest URL's |
+| reserve checks per round, latency mode | `PL_LAT_ROUND_MAX`, `PL_LAT_ROUND_DEAD`, `pool.c` | 8, of them at most 2 nodes that do not answer; one of the 8 is kept for such a node when its retry is due | the rest wait for the next round; the next round starts one interval after this one ends |
+| age of a measurement a move may use | `pool.c` | (interval + the last round's length) × max(2, ceil(live / 8) + 1); 7 in place of 8 while a reserve node does not answer | an older node is measured again before it can take a slot; a network change makes every measurement old |
+| startup checks at once, latency mode | `POOL_LAT_JOBS`, `pool.h` | 4 | a finished check makes room for the next node; the tunnel starts as soon as `active` nodes passed, the results of the checks still running are dropped, and the first rounds measure the rest |
+| quality window | `PL_QUAL_WIN`, `PL_QUAL_DEMOTE`, `pool_qual.h` | the last 6 checks of each node | older checks drop out; 2 bad checks in the window make the node unstable; a window of 2 or more checks with none bad makes it stable again |
+| switch margin | `tolerance`, `pool.c` | 50 ms (0 to 10 000) | a reserve node takes a slot only when it is faster by more than this; when both are unstable, by more than half the reserve's score |
+| idle pause | `idleTimeout`, `pool_idle_default` in `pool.c` | latency mode: the larger of 1 800 s and the interval; order mode: off | background checks stop until traffic returns; 0 turns the pause off, any other value is at least the interval |
+
+A check is bad when it fails, takes half the timeout or more, or takes at least the larger of three times the node's
+baseline and the baseline plus four times the margin. A node's score is the mean of its window without the worst
+check, plus twice the mean absolute deviation.
+Moves in latency mode go one per pool step, each after one IPv6 check of the new node (`PL_TIMEOUT6_S`, 4 s).
+
 ## Subnet rules
 
 | what | where | value | when it is reached |

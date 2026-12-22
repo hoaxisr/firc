@@ -2038,7 +2038,7 @@ definitions:
         example: false
         type: boolean
       timeout:
-        description: 'Probe timeout in seconds, 1..600 (default 8)'
+        description: 'Probe timeout in seconds, 1..600 (default 8; 1..60, default 5 with select=latency)'
         example: 8
         type: integer
     type: object
@@ -2110,6 +2110,15 @@ definitions:
         - site-client
         example: connection
         type: string
+      checkStatus:
+        description: 'Accepted HTTP status codes for checkUrls (*, 100..599, or ranges separated by , or /); requires checkUrls; when unset, a single URL is checked like the global check URL (http: 204 only, https: any TLS answer) and several URLs accept 200-299'
+        example: 200-299
+        type: string
+      checkUrls:
+        description: 'Custom http:// or https:// check URLs (up to 8, max 512 bytes each, no spaces/credentials/#fragment); replaces the global check URL'
+        items:
+          type: string
+        type: array
       description:
         description: 'Free text shown next to the device, up to 63 bytes of UTF-8, no control characters; empty for none'
         example: PRAW-1
@@ -2138,7 +2147,7 @@ definitions:
           type: string
         type: array
       failback:
-        description: 'Move a slot back to a higher node of the order once that node answers again, default true'
+        description: 'Move a slot back to a higher node of the order once that node answers again; default true in order mode, default false and cannot be true with select=latency'
         example: true
         type: boolean
       filter:
@@ -2153,6 +2162,10 @@ definitions:
         description: 'Letters, digits, - and _, under 16 bytes, unique'
         example: main
         type: string
+      idleTimeout:
+        description: 'Optional seconds without traffic before pausing background checks, 0..86400; an explicit value is 0 (off) or >= interval; omitted: 0 for order, max(1800, interval) for latency'
+        example: 1800
+        type: integer
       inbounds:
         description: 'Local SOCKS5 and HTTP CONNECT listeners bound to one node each, at most 16; always present'
         items:
@@ -2177,9 +2190,24 @@ definitions:
           so a flip restarts nothing. Default false'
         example: false
         type: boolean
+      select:
+        description: 'Node selection strategy: order (default) or latency'
+        enum:
+        - order
+        - latency
+        example: order
+        type: string
+      selectedCheckInterval:
+        description: 'With select=latency only: seconds between checks of active nodes, 1..interval-1; 0 checks them every interval'
+        example: 0
+        type: integer
       silence:
         description: 'Seconds of silence before a node is checked, 0..3600'
         example: 20
+        type: integer
+      tolerance:
+        description: 'With select=latency only: switch margin in ms (0..10000, default 50)'
+        example: 50
         type: integer
       sources:
         items:

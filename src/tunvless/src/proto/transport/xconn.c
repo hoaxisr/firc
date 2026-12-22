@@ -1501,6 +1501,23 @@ static int room_open(const struct xs *s) {
     return e && !e->ended && !e->local_end && e->h2slot != XC_NONE && h2m_room(&s->x->h2, e->h2slot) > 0;
 }
 
+int xconn_wait_io(struct xconn *x, int wait_ms) {
+    if (!x || x->state != XC_LIVE || x->link.fd < 0) return -1;
+    if (buffered(x)) return xconn_io(x, EPOLLIN, tr_mono_ms()) ? -1 : 0;
+    struct pollfd p = { .fd = x->link.fd, .events = (short)(POLLIN | (xconn_wants_out(x) ? POLLOUT : 0)) };
+    int gap = xconn_due(x, tr_mono_ms());
+    if (gap > 0 && gap < wait_ms) wait_ms = gap;
+    int pr = poll(&p, 1, wait_ms > 0 ? wait_ms : 1);
+    if (pr < 0) return errno == EINTR ? 0 : -1;
+    if (pr == 0) return 0;
+    uint32_t ev = 0;
+    if (p.revents & POLLIN) ev |= EPOLLIN;
+    if (p.revents & POLLOUT) ev |= EPOLLOUT;
+    if (p.revents & POLLERR) ev |= EPOLLERR;
+    if (p.revents & POLLHUP) ev |= EPOLLHUP;
+    return xconn_io(x, ev, tr_mono_ms()) ? -1 : 0;
+}
+
 int xs_wait(const struct xs *s, int timeout_ms) {
     if (!ent(s)) return 1;
     struct xconn *x = s->x;

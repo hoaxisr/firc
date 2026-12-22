@@ -187,6 +187,9 @@ void firc_tunnels_free(firc_tunnels_t *t)
             free(x->exclude[j]);
         }
         free(x->exclude);
+        for (size_t j = 0; j < x->n_check_urls; j++) {
+            free(x->check_urls[j]);
+        }
     }
     free(t->t);
     memset(t, 0, sizeof *t);
@@ -203,6 +206,184 @@ static bool hex8_ok(const char *s)
         }
     }
     return true;
+}
+
+static bool check_url_ok(const char *raw)
+{
+    if (raw == NULL || raw[0] == '\0' || strlen(raw) > FIRC_TUN_URL_MAX) {
+        return false;
+    }
+    for (const unsigned char *c = (const unsigned char *)raw; *c != '\0'; c++) {
+        if (*c <= 0x20 || *c >= 0x7f || *c == '#') {
+            return false;
+        }
+    }
+    const char *p = NULL;
+    if (strncasecmp(raw, "https://", 8) == 0) {
+        p = raw + 8;
+    } else if (strncasecmp(raw, "http://", 7) == 0) {
+        p = raw + 7;
+    } else {
+        return false;
+    }
+    const char *auth_end = p;
+    while (*auth_end != '\0' && *auth_end != '/' && *auth_end != '?') {
+        if (*auth_end == '@') {
+            return false;
+        }
+        auth_end++;
+    }
+    if (auth_end == p) {
+        return false;
+    }
+    const char *host_start = p;
+    const char *host_end = auth_end;
+    const char *port_str = NULL;
+    if (*p == '[') {
+        const char *rb = memchr(p + 1, ']', (size_t)(auth_end - (p + 1)));
+        if (rb == NULL || rb == p + 1) {
+            return false;
+        }
+        host_start = p + 1;
+        host_end = rb;
+        if (rb + 1 < auth_end) {
+            if (rb[1] != ':') {
+                return false;
+            }
+            port_str = rb + 2;
+        }
+    } else {
+        const char *col = memchr(p, ':', (size_t)(auth_end - p));
+        if (col != NULL) {
+            host_end = col;
+            port_str = col + 1;
+        }
+    }
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0 || hlen >= 256) {
+        return false;
+    }
+    if (*p == '[') {
+        char host[256];
+        unsigned char ip6[16];
+        memcpy(host, host_start, hlen);
+        host[hlen] = '\0';
+        if (inet_pton(AF_INET6, host, ip6) != 1) {
+            return false;
+        }
+    } else {
+        for (const char *q = host_start; q < host_end; q++) {
+            unsigned char c = (unsigned char)*q;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '-' || c == '_')) {
+                return false;
+            }
+        }
+    }
+    if (port_str != NULL) {
+        size_t plen = (size_t)(auth_end - port_str);
+        if (plen == 0 || plen > 5) {
+            return false;
+        }
+        unsigned long pv = 0;
+        for (const char *q = port_str; q < auth_end; q++) {
+            if (*q < '0' || *q > '9') {
+                return false;
+            }
+            pv = pv * 10 + (unsigned long)(*q - '0');
+            if (pv > 65535) {
+                return false;
+            }
+        }
+        if (pv == 0) {
+            return false;
+        }
+    }
+    if (*auth_end == '?') {
+        return 1 + strlen(auth_end) < 512;
+    }
+    return strlen(auth_end) < 512;
+}
+
+static bool status_code_ok(const char *s, size_t n, int *out)
+{
+    if (n != 3) {
+        return false;
+    }
+    int v = 0;
+    for (size_t i = 0; i < 3; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v < 100 || v > 599) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool check_status_ok(const char *s)
+{
+    if (s == NULL || s[0] == '\0' || strlen(s) >= 64) {
+        return false;
+    }
+    if (strcmp(s, "*") == 0) {
+        return true;
+    }
+    size_t ranges = 0;
+    const char *p = s;
+    while (*p != '\0') {
+        const char *sep = p;
+        while (*sep != '\0' && *sep != '/' && *sep != ',') {
+            sep++;
+        }
+        size_t len = (size_t)(sep - p);
+        if (len == 0 || ++ranges > 16) {
+            return false;
+        }
+        const char *dash = memchr(p, '-', len);
+        int lo = 0;
+        int hi = 0;
+        if (dash != NULL) {
+            if (!status_code_ok(p, (size_t)(dash - p), &lo) ||
+                !status_code_ok(dash + 1, len - (size_t)(dash - p) - 1, &hi) || lo > hi) {
+                return false;
+            }
+        } else if (!status_code_ok(p, len, &lo)) {
+            return false;
+        }
+        if (*sep != '\0' && sep[1] == '\0') {
+            return false;
+        }
+        p = *sep != '\0' ? sep + 1 : sep;
+    }
+    return ranges > 0;
+}
+
+static firc_err_t parse_check_urls(ctx_t *c, node_t *seq, size_t ti, firc_tunnel_t *t)
+{
+    if (seq->type != YAML_SEQUENCE_NODE) {
+        return fail(c, "must be a list of URLs", "tunnels[%zu].checkUrls", ti);
+    }
+    size_t n = seq_len(seq);
+    if (n > FIRC_TUN_MAX_CHECK_URLS) {
+        return fail(c, "at most 8 URLs", "tunnels[%zu].checkUrls", ti);
+    }
+    for (size_t i = 0; i < n; i++) {
+        node_t *v = at(c, seq->data.sequence.items.start[i]);
+        if (!is_scalar(v) || !check_url_ok(text(v))) {
+            return fail(c, "an http:// or https:// URL without spaces, credentials or fragment, up to 512 bytes",
+                        "tunnels[%zu].checkUrls[%zu]", ti, i);
+        }
+        t->check_urls[i] = strdup(text(v));
+        if (t->check_urls[i] == NULL) {
+            return FIRC_ERR_NOMEM;
+        }
+        t->n_check_urls = i + 1;
+    }
+    return FIRC_OK;
 }
 
 static bool url_ok(const char *s)
@@ -401,7 +582,7 @@ static void derived_id(const firc_tun_src_t *src, unsigned k, char id[9])
     const char *kind = src->kind == FIRC_TUN_SRC_LINK ? "link" : "sub";
     const char *text = src->kind == FIRC_TUN_SRC_LINK ? src->link : src->sub.url;
     firc_sha256_update(&h, (const uint8_t *)kind, strlen(kind) + 1);
-    firc_sha256_update(&h, (const uint8_t *)text, strlen(text));
+    firc_sha256_update(&h, (const uint8_t *)text, strlen(text)); // NOLINT(clang-analyzer-core.NonNullParamChecker)
     if (k > 0) {
         char n[16];
         int l = snprintf(n, sizeof n, "%u", k);
@@ -613,6 +794,7 @@ static firc_err_t parse_advanced(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *
             if (!parse_secs(v, &t->timeout_s, 1, 600)) {
                 return fail(c, "whole seconds, 1s..600s", "tunnels[%zu].advanced.timeout", ti);
             }
+            t->timeout_set = true;
         } else if (strcmp(text(k), "insecure") == 0) {
             if (!parse_bool(v, &t->insecure)) {
                 return fail(c, "must be true or false", "tunnels[%zu].advanced.insecure", ti);
@@ -671,6 +853,8 @@ static void tunnel_defaults(firc_tunnel_t *t)
     t->silence_s = 20;
     t->failback = true;
     t->timeout_s = 8;
+    strcpy(t->select, "order");
+    t->tolerance_ms = 50;
 }
 
 static bool key_has_source(const firc_tunnel_t *t, const char *key)
@@ -704,6 +888,7 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
         return fail(c, "must be a mapping", "tunnels[%zu]", ti);
     }
     bool have_id = false;
+    bool failback_set = false;
     for (yaml_node_pair_t *p = m->data.mapping.pairs.start; p < m->data.mapping.pairs.top; p++) {
         node_t *k = at(c, p->key);
         node_t *v = at(c, p->value);
@@ -763,6 +948,31 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!parse_bool(v, &t->failback)) {
                 return fail(c, "must be true or false", "tunnels[%zu].failback", ti);
             }
+            failback_set = true;
+        } else if (strcmp(key, "select") == 0) {
+            if (!copy_str(v, t->select, sizeof t->select)) {
+                return fail(c, "order or latency", "tunnels[%zu].select", ti);
+            }
+        } else if (strcmp(key, "checkUrls") == 0) {
+            r = parse_check_urls(c, v, ti, t);
+        } else if (strcmp(key, "checkStatus") == 0) {
+            if (!copy_str(v, t->check_status, sizeof t->check_status) ||
+                (t->check_status[0] != '\0' && !check_status_ok(t->check_status))) {
+                return fail(c, "*, 100..599, or ranges separated by ',' or '/'", "tunnels[%zu].checkStatus", ti);
+            }
+        } else if (strcmp(key, "selectedCheckInterval") == 0) {
+            if (!parse_secs(v, &t->selected_check_interval_s, 0, 86400)) {
+                return fail(c, "0s or whole seconds, 1s..24h", "tunnels[%zu].selectedCheckInterval", ti);
+            }
+        } else if (strcmp(key, "tolerance") == 0) {
+            if (!parse_int(v, &t->tolerance_ms) || t->tolerance_ms < 0 || t->tolerance_ms > 10000) {
+                return fail(c, "an integer 0..10000", "tunnels[%zu].tolerance", ti);
+            }
+        } else if (strcmp(key, "idleTimeout") == 0) {
+            if (!parse_secs(v, &t->idle_timeout_s, 0, 86400)) {
+                return fail(c, "0s or whole seconds, 1s..24h", "tunnels[%zu].idleTimeout", ti);
+            }
+            t->idle_timeout_set = true;
         } else if (strcmp(key, "desync") == 0) {
             if (!parse_bool(v, &t->desync)) {
                 return fail(c, "must be true or false", "tunnels[%zu].desync", ti);
@@ -794,6 +1004,60 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
     }
     if (!have_id) {
         return fail(c, "required", "tunnels[%zu].id", ti);
+    }
+    if (strcmp(t->select, "order") != 0 && strcmp(t->select, "latency") != 0) {
+        return fail(c, "order or latency", "tunnels[%zu].select", ti);
+    }
+    if (t->desync) {
+        if (strcmp(t->select, "order") != 0) {
+            return fail(c, "a desync tunnel has no node selection", "tunnels[%zu].select", ti);
+        }
+        if (t->n_check_urls > 0) {
+            return fail(c, "a desync tunnel has no node checks", "tunnels[%zu].checkUrls", ti);
+        }
+        if (t->check_status[0] != '\0') {
+            return fail(c, "a desync tunnel has no node checks", "tunnels[%zu].checkStatus", ti);
+        }
+        if (t->selected_check_interval_s != 0) {
+            return fail(c, "a desync tunnel has no node selection", "tunnels[%zu].selectedCheckInterval", ti);
+        }
+        if (t->tolerance_ms != 50) {
+            return fail(c, "a desync tunnel has no node selection", "tunnels[%zu].tolerance", ti);
+        }
+        if (t->idle_timeout_set) {
+            return fail(c, "a desync tunnel has no node checks", "tunnels[%zu].idleTimeout", ti);
+        }
+    }
+    if (t->check_status[0] != '\0' && t->n_check_urls == 0) {
+        return fail(c, "requires checkUrls", "tunnels[%zu].checkStatus", ti);
+    }
+    if (strcmp(t->select, "latency") == 0) {
+        if (!failback_set) {
+            t->failback = false;
+        } else if (t->failback) {
+            return fail(c, "cannot be true with select: latency", "tunnels[%zu].failback", ti);
+        }
+        if (!t->timeout_set) {
+            t->timeout_s = 5;
+        } else if (t->timeout_s > 60) {
+            return fail(c, "whole seconds, 1s..60s with select: latency", "tunnels[%zu].advanced.timeout", ti);
+        }
+        if (!t->idle_timeout_set) {
+            t->idle_timeout_s = t->interval_s > 1800 ? t->interval_s : 1800;
+        }
+        if (t->selected_check_interval_s >= t->interval_s) {
+            return fail(c, "must be less than interval", "tunnels[%zu].selectedCheckInterval", ti);
+        }
+    } else {
+        if (t->selected_check_interval_s != 0) {
+            return fail(c, "requires select: latency", "tunnels[%zu].selectedCheckInterval", ti);
+        }
+        if (t->tolerance_ms != 50) {
+            return fail(c, "requires select: latency", "tunnels[%zu].tolerance", ti);
+        }
+    }
+    if (t->idle_timeout_s > 0 && t->idle_timeout_s < t->interval_s) {
+        return fail(c, "0s or at least interval", "tunnels[%zu].idleTimeout", ti);
     }
     drop_orphan_keys(t, t->order, &t->n_order);
     drop_orphan_keys(t, t->exclude, &t->n_exclude);
@@ -1333,6 +1597,23 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     kv_secs(e, "interval", t->interval_s);
     kv_secs(e, "silence", t->silence_s);
     kv(e, "failback", t->failback ? "true" : "false", false);
+    if (strcmp(t->select, "order") != 0) {
+        kv(e, "select", t->select, true);
+    }
+    emit_keys(e, "checkUrls", t->check_urls, t->n_check_urls);
+    if (t->check_status[0] != '\0') {
+        kv(e, "checkStatus", t->check_status, true);
+    }
+    if (t->selected_check_interval_s != 0) {
+        kv_secs(e, "selectedCheckInterval", t->selected_check_interval_s);
+    }
+    if (t->tolerance_ms != 50) {
+        snprintf(b, sizeof b, "%d", t->tolerance_ms);
+        kv(e, "tolerance", b, false);
+    }
+    if (t->idle_timeout_set) {
+        kv_secs(e, "idleTimeout", t->idle_timeout_s);
+    }
     kv(e, "desync", t->desync ? "true" : "false", false);
     if (t->desync_fallback[0] != '\0') {
         kv(e, "desyncFallback", t->desync_fallback, true);
@@ -1419,8 +1700,19 @@ static bool str_eq(const char *a, const char *b)
 
 static bool same_node_args(const firc_tunnel_t *a, const firc_tunnel_t *b)
 {
+    if (a->n_check_urls != b->n_check_urls) {
+        return false;
+    }
+    for (size_t i = 0; i < a->n_check_urls; i++) {
+        if (!str_eq(a->check_urls[i], b->check_urls[i])) {
+            return false;
+        }
+    }
     return a->active == b->active && strcmp(a->by, b->by) == 0 && a->interval_s == b->interval_s &&
            a->silence_s == b->silence_s && a->failback == b->failback && a->timeout_s == b->timeout_s &&
+           strcmp(a->select, b->select) == 0 && strcmp(a->check_status, b->check_status) == 0 &&
+           a->selected_check_interval_s == b->selected_check_interval_s && a->tolerance_ms == b->tolerance_ms &&
+           a->idle_timeout_set == b->idle_timeout_set && a->idle_timeout_s == b->idle_timeout_s &&
            a->insecure == b->insecure && strcmp(a->ca, b->ca) == 0 && strcmp(a->fingerprint, b->fingerprint) == 0;
 }
 

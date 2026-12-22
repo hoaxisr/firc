@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <poll.h>
 #include <string.h>
 #include <time.h>
 
@@ -11,14 +12,25 @@
 #include "client.h"
 #include "svcget.h"
 
+#define HSVC_CHUNK 16384u
+#define HSVC_Q_MAX (4u * 1024u * 1024u)
+
+struct hsvc_chunk {
+    struct hsvc_chunk *next;
+    size_t off, n;
+    uint8_t d[HSVC_CHUNK];
+};
+
 struct pr {
     struct hy2c *c;
     const struct probe_target *tg;
     const char *fp;
-    int ready, closed, open, ended, refused, got, over;
+    int ready, closed, open, ended, end_how, refused, got, over, use_q;
     uint8_t rx[16];
     uint8_t *buf;
     size_t buf_n, buf_off, buf_cap;
+    struct hsvc_chunk *qh, *qt;
+    size_t q_bytes;
     size_t rx_n;
     int64_t sid;
     uint64_t t_ready, t_sent, t_byte;
@@ -44,10 +56,42 @@ static void p_ready(void *u, uint64_t rx, int udp) {
 
 static void p_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct pr *p = u;
-    (void)fin;
-    if (!p->open || sid != p->sid || !n) return;
+    if (!p->open || sid != p->sid) return;
+    if (fin && !p->ended) {
+        p->ended = 1;
+        p->end_how = HY2C_END_CLEAN;
+    }
+    if (!n) return;
     if (!p->got) p->t_byte = now_ns();
     p->got = 1;
+    if (p->use_q) {
+        if (n > HSVC_Q_MAX || p->q_bytes > HSVC_Q_MAX - n) {
+            p->over = 1;
+            return;
+        }
+        while (n) {
+            if (!p->qt || p->qt->n == HSVC_CHUNK) {
+                struct hsvc_chunk *ch = malloc(sizeof *ch);
+                if (!ch) {
+                    p->over = 1;
+                    return;
+                }
+                ch->next = NULL;
+                ch->off = ch->n = 0;
+                if (p->qt) p->qt->next = ch;
+                else p->qh = ch;
+                p->qt = ch;
+            }
+            size_t room = HSVC_CHUNK - p->qt->n;
+            size_t k = n < room ? n : room;
+            memcpy(p->qt->d + p->qt->n, d, k);
+            p->qt->n += k;
+            p->q_bytes += k;
+            d += k;
+            n -= k;
+        }
+        return;
+    }
     if (p->buf) {
         if (n > p->buf_cap - p->buf_n) {
             p->over = 1;
@@ -75,8 +119,11 @@ static void p_refused(void *u, int64_t sid, const char *msg) {
 
 static void p_sclose(void *u, int64_t sid, int how) {
     struct pr *p = u;
-    (void)how;
-    if (p->open && sid == p->sid) p->ended = 1;
+    if (p->open && sid == p->sid) {
+        if (p->ended && p->end_how == HY2C_END_CLEAN && how == HY2C_END_LINK) return;
+        p->ended = 1;
+        p->end_how = how;
+    }
 }
 
 static void p_udp(void *u, uint32_t s, const char *a, size_t an, const uint8_t *d, size_t n) {
@@ -197,9 +244,36 @@ static int hy2_builtin(void *u, char *why, size_t why_n, size_t *which) {
                    f->ttfb_ms, which);
 }
 
-static int up(const struct vless_node *n, int timeout_s, uint64_t end, struct pr *p, struct hy2_nodecfg *cfg,
-              char *why, size_t why_n) {
+#define HY2_RUN_CANCEL (-100)
+
+static int hy2_wait_stop(struct hy2c *c, uint64_t end, int (*step)(void *), void *u,
+                         svc_stop_fn stop, void *stop_u) {
+    for (;;) {
+        if (stop && stop(stop_u)) return HY2_RUN_CANCEL;
+        if (step(u)) return 1;
+        uint64_t now = now_ns();
+        if (now >= end) return HY2_RUN_TIMEOUT;
+        if (hy2c_closed(c)) return HY2_RUN_CLOSED;
+        uint64_t left_ms = (end - now + 999999u) / 1000000u;
+        int wait_ms = left_ms < 200 ? (int)left_ms : 200;
+        int ht = hy2c_timeout_ms(c);
+        if (ht >= 0 && ht < wait_ms) wait_ms = ht;
+        struct pollfd pf = { .fd = hy2c_fd(c), .events = POLLIN, .revents = 0 };
+        int pr = poll(&pf, 1, wait_ms);
+        if (pr < 0 && errno != EINTR) return QC_ESOCK;
+        if (pr > 0 && (pf.revents & (POLLIN | POLLERR | POLLHUP))) hy2c_on_readable(c);
+        if (hy2c_deadline_ns(c) <= now_ns()) hy2c_on_timer(c);
+        hy2c_flush(c);
+    }
+}
+
+static int up_ex(const struct vless_node *n, int timeout_s, uint64_t end, struct pr *p, struct hy2_nodecfg *cfg,
+                 svc_stop_fn stop, void *stop_u, char *why, size_t why_n) {
     for (unsigned i = 0;; i++) {
+        if (stop && stop(stop_u)) {
+            snprintf(why, why_n, "canceled");
+            return HY2_RUN_CANCEL;
+        }
         int count = hy2_nodecfg(n, i, cfg);
         if (count < 0) {
             if (count == HY2_ENOADDR) {
@@ -221,12 +295,31 @@ static int up(const struct vless_node *n, int timeout_s, uint64_t end, struct pr
         uint64_t hear = now_ns() + (uint64_t)HY2_ANSWER_MS * 1000000u;
         int rc = hy2c_open(&cfg->c, &g_ops, p, &p->c);
         if (rc == 0) {
-            rc = hy2_run(p->c, hear < end ? hear : end, ready_step, p, NULL);
+            uint64_t lim = hear < end ? hear : end;
+            rc = stop ? hy2_wait_stop(p->c, lim, ready_step, p, stop, stop_u)
+                      : hy2_run(p->c, lim, ready_step, p, NULL);
+            if (rc == HY2_RUN_CANCEL) {
+                hy2c_close(p->c);
+                hy2c_free(p->c);
+                p->c = NULL;
+                snprintf(why, why_n, "canceled");
+                return HY2_RUN_CANCEL;
+            }
             int silent = rc == HY2_RUN_TIMEOUT && !heard(p->c);
             if (silent && n->ports[0])
                 snprintf(p->why, sizeof p->why, "no answer from %s on port %u", cfg->ip, (unsigned)cfg->c.qc.port);
             else if (silent) snprintf(p->why, sizeof p->why, "no answer from %s", cfg->ip);
-            else if (rc == HY2_RUN_TIMEOUT) rc = hy2_run(p->c, end, ready_step, p, NULL);
+            else if (rc == HY2_RUN_TIMEOUT) {
+                rc = stop ? hy2_wait_stop(p->c, end, ready_step, p, stop, stop_u)
+                          : hy2_run(p->c, end, ready_step, p, NULL);
+                if (rc == HY2_RUN_CANCEL) {
+                    hy2c_close(p->c);
+                    hy2c_free(p->c);
+                    p->c = NULL;
+                    snprintf(why, why_n, "canceled");
+                    return HY2_RUN_CANCEL;
+                }
+            }
             if (silent) ck_fill_int(&p->ck, CK_HY2_NO_ANSWER, cfg->c.qc.port);
             else if (p->closed) closed_ck(p);
             if (rc == QC_ESOCK) {
@@ -258,6 +351,11 @@ static int up(const struct vless_node *n, int timeout_s, uint64_t end, struct pr
             return rc ? rc : HY2_RUN_TIMEOUT;
         }
     }
+}
+
+static int up(const struct vless_node *n, int timeout_s, uint64_t end, struct pr *p, struct hy2_nodecfg *cfg,
+              char *why, size_t why_n) {
+    return up_ex(n, timeout_s, end, p, cfg, NULL, NULL, why, why_n);
 }
 
 static int probe(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *handshake_ms, int *ttfb_ms,
@@ -298,7 +396,8 @@ struct hsvc {
     struct probe_target tg;
     char host[256];
     uint64_t end;
-    uint8_t buf[65536];
+    svc_stop_fn stop;
+    void *stop_u;
 };
 
 static int open_step(void *u) {
@@ -312,7 +411,7 @@ static int open_step(void *u) {
 
 static int rx_step(void *u) {
     struct pr *p = u;
-    return p->buf_n > p->buf_off || p->ended || p->refused || p->closed || p->over;
+    return p->q_bytes > 0 || p->ended || p->refused || p->closed || p->over;
 }
 
 static int tx_step(void *u) {
@@ -320,45 +419,95 @@ static int tx_step(void *u) {
     return hy2c_tcp_room(p->c, p->sid) > 0 || p->ended || p->refused || p->closed;
 }
 
+static void hsvc_set_err_ck(struct pr *p) {
+    if (p->closed) {
+        closed_ck(p);
+        ck_set(p->ck.code, p->ck.arg);
+    } else if (p->refused) {
+        ck_set(CK_TARGET_UNREACHABLE, p->msg);
+    }
+}
+
 static long hsvc_rd(void *u, unsigned char *b, size_t cap) {
     struct hsvc *h = u;
     struct pr *p = &h->p;
+    int wr = 1;
     if (!rx_step(p)) {
-        if (now_ns() >= h->end) return -2;
-        hy2_run(p->c, h->end, rx_step, p, NULL);
+        if (h->stop && h->stop(h->stop_u)) return SVC_ECANCEL;
+        if (now_ns() >= h->end) return SVC_ETIMEOUT;
+        wr = hy2_wait_stop(p->c, h->end, rx_step, p, h->stop, h->stop_u);
+        if (wr == HY2_RUN_CANCEL) return SVC_ECANCEL;
     }
-    if (p->buf_off < p->buf_n) {
-        size_t k = p->buf_n - p->buf_off < cap ? p->buf_n - p->buf_off : cap;
-        memcpy(b, p->buf + p->buf_off, k);
-        p->buf_off += k;
-        if (p->buf_off == p->buf_n) p->buf_off = p->buf_n = 0;
+    if (p->qh) {
+        struct hsvc_chunk *ch = p->qh;
+        size_t avail = ch->n - ch->off;
+        size_t k = avail < cap ? avail : cap;
+        memcpy(b, ch->d + ch->off, k);
+        ch->off += k;
+        p->q_bytes -= k;
+        if (ch->off == ch->n) {
+            p->qh = ch->next;
+            if (!p->qh) p->qt = NULL;
+            free(ch);
+        }
         hy2c_tcp_consumed(p->c, p->sid, k);
         return (long)k;
     }
-    if (p->over || p->refused || p->closed) return -1;
-    if (p->ended) return 0;
-    return -2;
+    if (h->stop && !p->over && !p->refused && p->ended && p->end_how == HY2C_END_CLEAN) return 0;
+    if (p->over || p->refused || p->closed) {
+        hsvc_set_err_ck(p);
+        return -1;
+    }
+    if (p->ended) return h->stop ? -1 : 0;
+    if (wr == QC_ESOCK || wr == HY2_RUN_CLOSED) return -1;
+    if (h->stop && h->stop(h->stop_u)) return SVC_ECANCEL;
+    return SVC_ETIMEOUT;
 }
 
 static long hsvc_wr(void *u, const unsigned char *b, size_t n) {
     struct hsvc *h = u;
     struct pr *p = &h->p;
+    if (!n) return 0;
     for (;;) {
-        if (p->closed || p->refused || p->ended) return -1;
-        if (now_ns() >= h->end) return -2;
+        if (h->stop && h->stop(h->stop_u)) return SVC_ECANCEL;
+        if (p->closed || p->refused || p->ended) {
+            hsvc_set_err_ck(p);
+            return -1;
+        }
+        if (now_ns() >= h->end) return SVC_ETIMEOUT;
         ssize_t w = hy2c_tcp_send(p->c, p->sid, b, n);
         if (w > 0) {
             hy2c_flush(p->c);
             return (long)w;
         }
-        if (w < 0 && w != QC_EAGAIN) return -1;
-        if (hy2_run(p->c, h->end, tx_step, p, NULL) == HY2_RUN_TIMEOUT) return -2;
+        if (w < 0 && w != QC_EAGAIN) {
+            hsvc_set_err_ck(p);
+            return -1;
+        }
+        int wr = hy2_wait_stop(p->c, h->end, tx_step, p, h->stop, h->stop_u);
+        if (wr == HY2_RUN_CANCEL) return SVC_ECANCEL;
+        if (wr == HY2_RUN_TIMEOUT) return SVC_ETIMEOUT;
+        if (wr == QC_ESOCK || wr == HY2_RUN_CLOSED) {
+            hsvc_set_err_ck(p);
+            return -1;
+        }
     }
+}
+
+static void hsvc_free_q(struct pr *p) {
+    while (p->qh) {
+        struct hsvc_chunk *nx = p->qh->next;
+        free(p->qh);
+        p->qh = nx;
+    }
+    p->qt = NULL;
+    p->q_bytes = 0;
 }
 
 static void hsvc_close(void *u) {
     struct hsvc *h = u;
     if (h->p.open && !h->p.ended && !h->p.closed) hy2c_tcp_close(h->p.c, h->p.sid);
+    hsvc_free_q(&h->p);
     hy2c_close(h->p.c);
     hy2c_free(h->p.c);
     free(h);
@@ -366,41 +515,86 @@ static void hsvc_close(void *u) {
 
 static int hsvc_failed(void *u) { return ((struct hsvc *)u)->p.closed; }
 
-int hy2_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
-                 char *why, size_t why_n) {
+int hy2_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
+                    svc_stop_fn stop, void *stop_u, int *hs_ms, struct svc_stream *out, char *why, size_t why_n) {
+    if (hs_ms) *hs_ms = -1;
+    if (why_n) why[0] = 0;
+    if (stop && stop(stop_u)) {
+        snprintf(why, why_n, "canceled");
+        return SVC_ECANCEL;
+    }
+    uint64_t t0 = now_ns();
+    uint64_t now_m = t0 / 1000000u;
+    if (now_m >= dl_ms) {
+        snprintf(why, why_n, "no answer in time");
+        ck_set(CK_HY2_AUTH_TIMEOUT, NULL);
+        return SVC_ETIMEOUT;
+    }
+    uint64_t rem_ms = dl_ms - now_m;
+    int tmo_s = rem_ms > 1000 ? (int)((rem_ms + 999) / 1000) : 1;
     struct hsvc *h = calloc(1, sizeof *h);
     if (!h) {
         snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
         return -1;
     }
-    struct ck keep;
-    ck_get(&keep);
-    h->end = now_ns() + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000000000u;
-    int rc = up(n, timeout_s, h->end, &h->p, &h->cfg, why, why_n);
-    ck_set(keep.code, keep.arg);
+    h->end = dl_ms * 1000000u;
+    h->stop = stop;
+    h->stop_u = stop_u;
+    int rc = up_ex(n, tmo_s, h->end, &h->p, &h->cfg, stop, stop_u, why, why_n);
     if (rc) {
         free(h);
-        return -1;
+        return rc == HY2_RUN_CANCEL ? SVC_ECANCEL : rc == HY2_RUN_TIMEOUT ? SVC_ETIMEOUT : -1;
+    }
+    if (hs_ms) {
+        int dt = ms_of(h->p.t_ready > t0 ? h->p.t_ready - t0 : 0);
+        *hs_ms = dt > 0 ? dt : 1;
     }
     struct pr *p = &h->p;
     snprintf(h->host, sizeof h->host, "%s", host);
     h->tg.host = h->host;
     h->tg.port = port;
     p->tg = &h->tg;
-    p->buf = h->buf;
-    p->buf_cap = sizeof h->buf;
+    p->use_q = 1;
     int r = open_step(p);
-    if (r == 0) r = hy2_run(p->c, h->end, open_step, p, NULL);
+    if (r == 0) {
+        int wr = hy2_wait_stop(p->c, h->end, open_step, p, stop, stop_u);
+        r = wr == 1 ? (p->open ? 1 : 2) : wr;
+    }
     if (r != 1) {
-        snprintf(why, why_n, "%s", p->closed ? p->why : "the node opened no stream");
+        if (r == HY2_RUN_CANCEL) {
+            snprintf(why, why_n, "canceled");
+        } else if (p->closed) {
+            snprintf(why, why_n, "%s", p->why);
+            closed_ck(p);
+            ck_set(p->ck.code, p->ck.arg);
+        } else if (p->refused) {
+            snprintf(why, why_n, "%s refused: %s", host, p->msg[0] ? p->msg : "no reason given");
+            ck_set(CK_TARGET_UNREACHABLE, p->msg);
+        } else {
+            snprintf(why, why_n, "the node opened no stream");
+            ck_set(CK_TARGET_NO_DATA, NULL);
+        }
         hy2c_close(p->c);
         hy2c_free(p->c);
         free(h);
-        return -1;
+        return r == HY2_RUN_CANCEL ? SVC_ECANCEL : r == HY2_RUN_TIMEOUT ? SVC_ETIMEOUT : -1;
     }
     out->io = (struct tls13_io){ .rd = hsvc_rd, .wr = hsvc_wr, .u = h };
     out->close = hsvc_close;
     out->node_failed = hsvc_failed;
     out->u = h;
+    out->stop = stop;
+    out->stop_u = stop_u;
     return 0;
+}
+
+int hy2_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
+                 char *why, size_t why_n) {
+    struct ck keep;
+    ck_get(&keep);
+    uint64_t dl_ms = now_ns() / 1000000u + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000u;
+    int rc = hy2_svc_open_ex(n, host, port, dl_ms, NULL, NULL, NULL, out, why, why_n);
+    ck_set(keep.code, keep.arg);
+    return rc ? -1 : 0;
 }

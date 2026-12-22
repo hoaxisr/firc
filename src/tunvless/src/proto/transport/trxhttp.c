@@ -518,9 +518,17 @@ static struct xconn *x_rdconn(const struct transport *t) {
 static int out_wait(struct transport *t, struct xconn *x) {
     if (x->shared) return x->state == XC_DEAD ? x->rc : 0;
     while (xconn_wants_out(x)) {
+        int wait_ms = t->xh.wait_ms;
+        if (t->xh.until_ms) {
+            if (t->xh.stop && t->xh.stop(t->xh.stop_u)) return TR_EIO;
+            uint64_t now = tr_mono_ms();
+            if (now >= t->xh.until_ms) return TR_EIO;
+            wait_ms = t->xh.until_ms - now < 200 ? (int)(t->xh.until_ms - now) : 200;
+        }
         struct pollfd p = { .fd = x->link.fd, .events = POLLOUT };
-        int pr = poll(&p, 1, t->xh.wait_ms);
+        int pr = poll(&p, 1, wait_ms);
         if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0 && t->xh.until_ms) continue;
         if (pr <= 0) {
             xconn_fail(x, TR_EIO);
             return TR_EIO;

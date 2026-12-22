@@ -1065,11 +1065,12 @@ static int tt_builtin(void *u, char *why, size_t why_n, size_t *which) {
                      sizeof PROBE_TARGETS / sizeof PROBE_TARGETS[0], which, &ours);
 }
 
-int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+static int tt_probe_timed_ex(const struct vless_node *n, int timeout_s, char *why, size_t why_n,
+                             int *hs, int *ttfb, int skip_alive) {
     if (hs) *hs = -1;
     if (ttfb) *ttfb = -1;
     if (why_n) why[0] = 0;
-    if (alive_fresh(n)) {
+    if (!skip_alive && alive_fresh(n)) {
         snprintf(why, why_n, "ok, a live session passed its check");
         return 0;
     }
@@ -1081,6 +1082,14 @@ int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t 
     if (!tg[0].url) return rc;
     struct tfb f = { n, until, hs, ttfb };
     return probe_fallback(rc, ours, why, why_n, tt_builtin, &f);
+}
+
+int tt_probe_timed(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_timed_ex(n, timeout_s, why, why_n, hs, ttfb, 0);
+}
+
+int tt_probe_live(const struct vless_node *n, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
+    return tt_probe_timed_ex(n, timeout_s, why, why_n, hs, ttfb, 1);
 }
 
 int tt_probe6(const struct vless_node *n, int timeout_s, char *why, size_t why_n) {
@@ -1127,6 +1136,8 @@ struct tsvc {
     struct xconn *x;
     struct tt_sess s;
     uint64_t end;
+    svc_stop_fn stop;
+    void *stop_u;
 };
 
 static long tsvc_rd(void *u, unsigned char *b, size_t cap) {
@@ -1136,16 +1147,31 @@ static long tsvc_rd(void *u, unsigned char *b, size_t cap) {
         int rc = xs_read(&t->s.s, b, cap, &got);
         if (got) return (long)got;
         if (rc) return xs_failed(&t->s.s) ? -1 : 0;
+        if (t->stop && t->stop(t->stop_u)) return SVC_ECANCEL;
         uint64_t now = tr_mono_ms();
-        if (now >= t->end) return -2;
+        if (now >= t->end) return SVC_ETIMEOUT;
         xs_wait(&t->s.s, t->end - now < 200 ? (int)(t->end - now) : 200);
     }
 }
 
 static long tsvc_wr(void *u, const unsigned char *b, size_t n) {
     struct tsvc *t = u;
-    if (tr_mono_ms() >= t->end) return -2;
-    return xs_send(&t->s.s, b, n, 0) ? -1 : (long)n;
+    if (!n) return 0;
+    for (;;) {
+        if (t->stop && t->stop(t->stop_u)) return SVC_ECANCEL;
+        uint64_t now = tr_mono_ms();
+        if (now >= t->end) return SVC_ETIMEOUT;
+        if (!t->x || t->x->state != XC_LIVE) return -1;
+        if (xs_end(&t->s.s)) return -1;
+        long room = xs_room(&t->s.s);
+        if (room > 0) {
+            size_t chunk = n < (size_t)room ? n : (size_t)room;
+            int rc = xs_send(&t->s.s, b, chunk, 0);
+            if (rc == 0) return (long)chunk;
+            if (rc != H2_EWINDOW) return -1;
+        }
+        if (xconn_wait_io(t->x, t->end - now < 200 ? (int)(t->end - now) : 200)) return -1;
+    }
 }
 
 static void tsvc_close(void *u) {
@@ -1160,40 +1186,87 @@ static int tsvc_failed(void *u) {
     return t->x->state != XC_LIVE && t->x->rc != 0;
 }
 
-int tt_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
-                char *why, size_t why_n) {
+int tt_svc_open_ex(const struct vless_node *n, const char *host, uint16_t port, uint64_t dl_ms,
+                   svc_stop_fn stop, void *stop_u, int *hs_ms, struct svc_stream *out, char *why, size_t why_n) {
+    if (hs_ms) *hs_ms = -1;
+    if (why_n) why[0] = 0;
+    if (stop && stop(stop_u)) {
+        snprintf(why, why_n, "canceled");
+        return SVC_ECANCEL;
+    }
+    uint64_t t0 = tr_mono_ms();
+    if (t0 >= dl_ms) {
+        snprintf(why, why_n, "no answer in time");
+        ck_set(CK_TT_CONNECT_TIMEOUT, NULL);
+        return SVC_ETIMEOUT;
+    }
     struct tsvc *t = calloc(1, sizeof *t);
     struct tr_node tn;
     sl_tr_node(n, &tn);
     if (!t || !(t->x = xconn_new_conf(&tn, -1, 0, &TT_H2))) {
         free(t);
         snprintf(why, why_n, "out of memory");
+        ck_set(CK_LOCAL, NULL);
         return -1;
     }
-    t->end = probe_until(timeout_s);
-    int rc = xconn_dial(t->x, timeout_s > 0 ? timeout_s : 8);
+    t->end = dl_ms;
+    t->stop = stop;
+    t->stop_u = stop_u;
+    uint64_t left = dl_ms - t0;
+    int tmo_s = left > 1000 ? (int)((left + 999) / 1000) : 1;
+    int rc = xconn_dial(t->x, tmo_s);
     if (!rc) {
+        if (hs_ms) {
+            int dt = (int)(tr_mono_ms() - t0);
+            *hs_ms = dt > 0 ? dt : 1;
+        }
         t->s.port = port;
         snprintf(t->s.host, sizeof t->s.host, "%s", host);
         rc = stream_open(t->x, n, &t->s);
     }
     if (rc) {
         snprintf(why, why_n, "%s", d_strerror(rc));
+        d_ck(&t->s, rc, n);
         tsvc_close(t);
         return -1;
     }
-    while (!xs_status(&t->s.s) && !xs_failed(&t->s.s) && tr_mono_ms() < t->end) xs_wait(&t->s.s, 200);
+    while (!xs_status(&t->s.s) && !xs_failed(&t->s.s) && tr_mono_ms() < t->end) {
+        if (stop && stop(stop_u)) {
+            snprintf(why, why_n, "canceled");
+            tsvc_close(t);
+            return SVC_ECANCEL;
+        }
+        xs_wait(&t->s.s, 200);
+    }
     int st = xs_status(&t->s.s);
     if (st != 200) {
+        t->s.st = S_STREAM;
+        int failed = xs_failed(&t->s.s);
+        int drc = st == 407 ? TT_EAUTH : st ? H2_ESTATUS : failed ? (t->x->rc ? t->x->rc : H2_ERESET) : TT_ETIME;
         int ours = st && st != 407;
         if (st) snprintf(why, why_n, "the node answered CONNECT with %d", st);
-        else snprintf(why, why_n, "%s", xs_failed(&t->s.s) ? "the node reset the CONNECT" : "no CONNECT answer in time");
+        else snprintf(why, why_n, "%s", failed ? "the node reset the CONNECT" : "no CONNECT answer in time");
+        d_ck(&t->s, drc, n);
         tsvc_close(t);
-        return ours || (!st && !xs_failed(&t->s.s)) ? 1 : -1;
+        if (ours) return 1;
+        return !st && !failed ? SVC_ETIMEOUT : -1;
     }
     out->io = (struct tls13_io){ .rd = tsvc_rd, .wr = tsvc_wr, .u = t };
     out->close = tsvc_close;
     out->node_failed = tsvc_failed;
     out->u = t;
+    out->stop = stop;
+    out->stop_u = stop_u;
     return 0;
+}
+
+int tt_svc_open(const struct vless_node *n, const char *host, uint16_t port, int timeout_s, struct svc_stream *out,
+                char *why, size_t why_n) {
+    struct ck keep;
+    ck_get(&keep);
+    uint64_t dl_ms = probe_until(timeout_s);
+    int rc = tt_svc_open_ex(n, host, port, dl_ms, NULL, NULL, NULL, out, why, why_n);
+    ck_set(keep.code, keep.arg);
+    if (rc == 1 || rc == SVC_ETIMEOUT) return 1;
+    return rc ? -1 : 0;
 }

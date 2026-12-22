@@ -1231,3 +1231,87 @@ test.describe("The route a subscription is fetched through", () => {
     expect(daemon.puts).toHaveLength(0);
   });
 });
+
+test.describe("Node selection", () => {
+  test("switching node selection updates failback, timeout, and custom check URLs", async ({
+    page,
+  }) => {
+    const daemon = await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0", { sources: [SUB, LINK] })],
+      states: [state("a", "tunvless0")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    const card = tunnels.card("a");
+    await expect(card.getByRole("switch", { name: "Return to the first nodes" })).toBeVisible();
+    await card.getByRole("button", { name: "Node selection" }).click();
+    await page.locator('[data-select-item][data-value="latency"]').click();
+    await expect(card.getByRole("switch", { name: "Return to the first nodes" })).toHaveCount(0);
+    await tunnels.more("a");
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("5");
+    await expect(card.getByLabel("Active node check")).toBeVisible();
+    await expect(card.getByLabel("Accepted HTTP codes")).toHaveCount(0);
+    const urls = card.getByLabel("Custom check URLs");
+    await urls.fill("https://a.test/\nhttp://b.test/204");
+    await expect(card.getByLabel("Accepted HTTP codes")).toBeVisible();
+    await card.getByLabel("Accepted HTTP codes").fill("200-299");
+    const before1 = daemon.interfaceFetches;
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(1);
+    await expect.poll(() => daemon.interfaceFetches).toBeGreaterThan(before1);
+    await expect(tunnels.save).toHaveClass(/inactive/);
+    const put = daemon.puts[0].tunnels[0];
+    expect(put.select).toBe("latency");
+    expect(put.failback).toBe(false);
+    expect(put.advanced.timeout).toBe(5);
+    expect(put.checkUrls).toEqual(["https://a.test/", "http://b.test/204"]);
+    expect(put.checkStatus).toBe("200-299");
+    expect("idleTimeout" in put).toBe(false);
+
+    await card.getByRole("button", { name: "Node selection" }).click();
+    await page.locator('[data-select-item][data-value="order"]').click();
+    await expect(card.getByLabel("Connect timeout")).toHaveValue("8");
+    await expect(card.getByLabel("Active node check")).toHaveCount(0);
+    await expect(card.getByRole("switch", { name: "Return to the first nodes" })).toBeChecked();
+    await card.getByLabel("Idle pause").fill("0");
+    await tunnels.save.click();
+    await expect.poll(() => daemon.puts.length).toBe(2);
+    expect(daemon.puts[1].tunnels[0].select).toBe("order");
+    expect(daemon.puts[1].tunnels[0].selectedCheckInterval).toBe(0);
+    expect(daemon.puts[1].tunnels[0].tolerance).toBe(50);
+    expect(daemon.puts[1].tunnels[0].failback).toBe(true);
+    expect(daemon.puts[1].tunnels[0].advanced.timeout).toBe(8);
+    expect(daemon.puts[1].tunnels[0].idleTimeout).toBe(0);
+  });
+
+  test("the idle pause placeholder shows the daemon's default for a long interval", async ({
+    page,
+  }) => {
+    await stubDaemon(page, {
+      tunnels: [
+        tunnel("a", "tunvless0", {
+          sources: [SUB, LINK],
+          select: "latency",
+          interval: 3600,
+          failback: false,
+        }),
+        tunnel("b", "tunvless1", {
+          sources: [SUB, LINK],
+          select: "latency",
+          interval: 60,
+          failback: false,
+        }),
+      ],
+      states: [state("a", "tunvless0"), state("b", "tunvless1")],
+    });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.expand("a");
+    await tunnels.more("a");
+    await expect(tunnels.card("a").getByLabel("Idle pause")).toHaveAttribute("placeholder", "3600");
+    await tunnels.expand("b");
+    await tunnels.more("b");
+    await expect(tunnels.card("b").getByLabel("Idle pause")).toHaveAttribute("placeholder", "1800");
+  });
+});

@@ -4061,6 +4061,32 @@ static void t_xconn_gap_read_flush(void) {
     close(pfd);
 }
 
+static void t_xconn_wait_gap(void) {
+    int pfd;
+    struct xconn *x = gap_dial(&FMT_GAP, &pfd);
+    if (!x) {
+        check("wait gap: dial", 0, 1);
+        return;
+    }
+    struct xs u;
+    uint64_t t0 = gap_ms();
+    check("wait gap: POST opened", 0, xs_open(x, &RQ_POST, 2, &u));
+    check("wait gap: 250 B sent", 0, xs_send(&u, g_big, 250, 1));
+    int last = -1, bad = 0;
+    uint64_t body_at = 0;
+    while (!bad && !body_at && gap_ms() < t0 + 2000) {
+        bad = xconn_wait_io(x, 200);
+        gap_drain(pfd);
+        if (gap_body(u.sid, &last) == 250) body_at = gap_ms();
+    }
+    check("wait gap: the link stays up", 0, bad);
+    check("wait gap: the body not before its gaps", 1, body_at >= t0 + 60);
+    check("wait gap: the body before one whole slice", 1, body_at && body_at < t0 + 200);
+    xs_close(&u);
+    xconn_free(x);
+    close(pfd);
+}
+
 /* catches: a zero-length gap piece refused, or a layer that emits nothing leaving its bytes counted */
 static void t_xconn_gap_empty(void) {
     int pfd;
@@ -6122,6 +6148,34 @@ static void t_ttd_check(void) {
     ttd_done(&t);
 }
 
+static int lfd_pending(int lfd) {
+    struct pollfd p = { .fd = lfd, .events = POLLIN };
+    if (poll(&p, 1, 0) <= 0) return 0;
+    int fd = accept(lfd, NULL, NULL);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+static void t_a_live_probe_of_a_fresh_tt_node_dials(void) {
+    struct ttd t;
+    ttd_node(&t);
+    ttd_flow(&t, 1, NULL);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, ST200, 1);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    ttd_turn(&t);
+    char why[128];
+    check("tt live probe: the plain probe answers from the session", 0,
+          tt_probe_timed(&t.n, 1, why, sizeof why, NULL, NULL));
+    check("tt live probe: the plain probe dialed nothing", 0, lfd_pending(t.lfd));
+    (void)tt_probe_live(&t.n, 1, why, sizeof why, NULL, NULL);
+    check("tt live probe: the live probe dialed the node", 1, lfd_pending(t.lfd));
+    ttd_done(&t);
+}
+
 static void t_ttd_fatal_all(void) {
     struct ttd t;
     ttd_node(&t);
@@ -6230,6 +6284,7 @@ int main(void) {
     t_ttd_backoff();
     t_ttd_ping();
     t_ttd_check();
+    t_a_live_probe_of_a_fresh_tt_node_dials();
     t_seal_is_write();
     t_ramp_small_records();
     t_ramp_one_write();
@@ -6330,6 +6385,7 @@ int main(void) {
     t_xconn_gap();
     t_xconn_gap_read_flush();
     t_xconn_gap_empty();
+    t_xconn_wait_gap();
     t_xconn_gap_shared();
     t_transport_due();
     t_xconn_piece_cost();

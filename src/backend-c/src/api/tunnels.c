@@ -190,6 +190,12 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddNumberToObject(o, "interval", t->interval_s) != NULL &&
          cJSON_AddNumberToObject(o, "silence", t->silence_s) != NULL &&
          cJSON_AddBoolToObject(o, "failback", t->failback) != NULL &&
+         cJSON_AddStringToObject(o, "select", t->select) != NULL &&
+         put_item(o, "checkUrls", strings_json(t->check_urls, t->n_check_urls)) &&
+         cJSON_AddStringToObject(o, "checkStatus", t->check_status) != NULL &&
+         cJSON_AddNumberToObject(o, "selectedCheckInterval", t->selected_check_interval_s) != NULL &&
+         cJSON_AddNumberToObject(o, "tolerance", t->tolerance_ms) != NULL &&
+         (!t->idle_timeout_set || cJSON_AddNumberToObject(o, "idleTimeout", t->idle_timeout_s) != NULL) &&
          cJSON_AddBoolToObject(o, "desync", t->desync) != NULL;
     if (ok && t->desync_fallback[0] != '\0') {
         ok = cJSON_AddStringToObject(o, "desyncFallback", t->desync_fallback) != NULL;
@@ -415,7 +421,8 @@ static cJSON *shape_tunnel(const cJSON *v)
             x = shape_uplink(it);
         } else if (strcmp(k, "sources") == 0) {
             x = shape_sources(it);
-        } else if (strcmp(k, "interval") == 0 || strcmp(k, "silence") == 0) {
+        } else if (strcmp(k, "interval") == 0 || strcmp(k, "silence") == 0 ||
+                   strcmp(k, "selectedCheckInterval") == 0 || strcmp(k, "idleTimeout") == 0) {
             x = secs_value(it);
         } else if (strcmp(k, "advanced") == 0) {
             x = shape_advanced(it);
@@ -482,7 +489,9 @@ typedef struct {
 static const jkey_t TUNNEL_KEYS[] = {
     {"id", T_STR},     {"device", T_STR},  {"enable", T_BOOL},  {"uplink", T_OBJ},
     {"sources", T_ARR}, {"filter", T_STR},  {"filterNot", T_STR}, {"order", T_ARR},    {"exclude", T_ARR},
-    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
+    {"active", T_NUM}, {"by", T_STR},      {"interval", T_NUM}, {"silence", T_NUM}, {"failback", T_BOOL},
+    {"select", T_STR}, {"checkUrls", T_ARR}, {"checkStatus", T_STR}, {"selectedCheckInterval", T_NUM},
+    {"tolerance", T_NUM}, {"idleTimeout", T_NUM}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
 };
 static const jkey_t INBOUND_KEYS[] = {
@@ -580,10 +589,11 @@ static bool tunnel_typed(const cJSON *t, load_err_t *le)
     }
     const cJSON *up = cJSON_GetObjectItemCaseSensitive(t, "uplink");
     const cJSON *adv = cJSON_GetObjectItemCaseSensitive(t, "advanced");
-    if ((cJSON_IsObject(up) && !keys_typed(up, UPLINK_KEYS, 2, "uplink.", le)) ||
-        (cJSON_IsObject(adv) && !keys_typed(adv, ADVANCED_KEYS, 5, "advanced.", le)) ||
+    if ((cJSON_IsObject(up) && !keys_typed(up, UPLINK_KEYS, sizeof UPLINK_KEYS / sizeof UPLINK_KEYS[0], "uplink.", le)) ||
+        (cJSON_IsObject(adv) && !keys_typed(adv, ADVANCED_KEYS, sizeof ADVANCED_KEYS / sizeof ADVANCED_KEYS[0], "advanced.", le)) ||
         !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "order"), "order", le) ||
-        !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "exclude"), "exclude", le)) {
+        !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "exclude"), "exclude", le) ||
+        !strings_typed(cJSON_GetObjectItemCaseSensitive(t, "checkUrls"), "checkUrls", le)) {
         return false;
     }
     int ib = 0;
@@ -1940,7 +1950,10 @@ static void start_probe(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const fir
                               .insecure = t->insecure,
                               .ca = t->ca,
                               .fingerprint = t->fingerprint,
-                              .check_url = check_url(ctx),
+                              .check_url = t->n_check_urls == 0 ? check_url(ctx) : NULL,
+                              .check_urls = t->n_check_urls > 0 ? t->check_urls : NULL,
+                              .n_check_urls = t->n_check_urls,
+                              .check_status = t->check_status,
                               .timeout_s = PROBE_TIMEOUT_S,
                               .jobs = PROBE_JOBS,
                               .kill_after_ms = firc_tunprobe_deadline_ms(c->n, PROBE_JOBS)};

@@ -15,6 +15,7 @@
 
   import { ChevronRight, GroupCollapse, GroupExpand } from "../../../components/ui/icons";
   import type { Tunnel } from "../../../types";
+  import { selectOrder } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
@@ -41,6 +42,20 @@
     { value: "site", label: t("by site") },
     { value: "site-client", label: t("by site and device") },
   ]);
+  const selectOptions = $derived([
+    { value: "order", label: t("By order") },
+    { value: "latency", label: t("By latency") },
+  ]);
+  const refusal = $derived(store.refusalFor(tunnel.id));
+  function setSelect(v: string) {
+    if (v === "latency") {
+      tunnel.select = "latency";
+      tunnel.failback = false;
+      if (tunnel.advanced.timeout === 8) tunnel.advanced.timeout = 5;
+    } else {
+      selectOrder(tunnel);
+    }
+  }
   const tunnels = $derived(plain(store.data as Tunnel[]));
 </script>
 
@@ -136,15 +151,38 @@
     </div>
     <div class="row">
       <div class="label">
-        <div class="name">{t("Return to the first nodes")}</div>
+        <div class="name">{t("Node selection")}</div>
         <div class="hint">
-          {t("When a node higher in the list answers again, new connections go through it")}
+          {t("Order keeps the list priority; latency picks the fastest stable node")}
         </div>
+        {#if refusal?.field === "select"}
+          <div class="hint bad">{refusal.error}</div>
+        {/if}
       </div>
       <div class="controls">
-        <Switch aria-label={t("Return to the first nodes")} bind:checked={tunnel.failback} />
+        <span class="field">
+          <Select
+            ariaLabel={t("Node selection")}
+            options={selectOptions}
+            selected={tunnel.select ?? "order"}
+            onValueChange={setSelect}
+          />
+        </span>
       </div>
     </div>
+    {#if tunnel.select !== "latency"}
+      <div class="row">
+        <div class="label">
+          <div class="name">{t("Return to the first nodes")}</div>
+          <div class="hint">
+            {t("When a node higher in the list answers again, new connections go through it")}
+          </div>
+        </div>
+        <div class="controls">
+          <Switch aria-label={t("Return to the first nodes")} bind:checked={tunnel.failback} />
+        </div>
+      </div>
+    {/if}
 
     <div class="row">
       <div class="label">
@@ -161,9 +199,9 @@
     <Collapsible.Root bind:open={more}>
       <Collapsible.Trigger class="more">
         {#if more}<GroupCollapse size={15} />{:else}<ChevronRight size={15} />{/if}
-        {t("More: connect timeout, certificate check, TCP through the kernel, own CA")}{helloNote
-          ? `, ${helloNote}`
-          : ""}
+        {t(
+          "More: connect timeout, check URLs, idle pause, certificate check, TCP through the kernel, own CA",
+        )}{helloNote ? `, ${helloNote}` : ""}
       </Collapsible.Trigger>
       <Collapsible.Content forceMount>
         {#snippet child({ props, open })}
@@ -217,7 +255,8 @@
   .sec :global(.unit) {
     color: var(--text-2);
   }
-  .sec :global(input) {
+  .sec :global(input),
+  .sec :global(textarea) {
     width: 7rem;
     padding: 6px 10px;
     border-radius: 8px;
@@ -226,8 +265,12 @@
     color: var(--text);
     font: inherit;
   }
-  .sec :global(input.wide) {
+  .sec :global(input.wide),
+  .sec :global(textarea.wide) {
     width: 14rem;
+  }
+  .sec :global(textarea.wide) {
+    resize: vertical;
   }
   .sec :global(input.invalid) {
     border-color: var(--danger);

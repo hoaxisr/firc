@@ -28,11 +28,24 @@ export function withKey(tunnel: Tunnel): ClientTunnel {
 export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
   return tunnels.map((tn) => {
     const { key: _key, ...rest } = tn as ClientTunnel;
-    return rest;
+    const urls = (rest.checkUrls ?? []).map((u) => u.trim()).filter(Boolean);
+    const out: Tunnel = { ...rest, checkUrls: urls };
+    if (urls.length > 0 && rest.checkStatus) {
+      out.checkStatus = rest.checkStatus;
+    } else {
+      delete out.checkStatus;
+    }
+    if (rest.idleTimeout != null) {
+      out.idleTimeout = rest.idleTimeout;
+    } else {
+      delete out.idleTimeout;
+    }
+    return out;
   });
 }
 
 export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
+  const checkUrls = (raw.checkUrls ?? []).map((u) => u.trim()).filter(Boolean);
   return {
     id: raw.id ?? "",
     device: raw.device ?? "",
@@ -44,6 +57,12 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     interval: raw.interval ?? 60,
     silence: raw.silence ?? 20,
     failback: raw.failback ?? true,
+    select: raw.select ?? "order",
+    checkUrls,
+    ...(checkUrls.length > 0 && raw.checkStatus ? { checkStatus: raw.checkStatus } : {}),
+    selectedCheckInterval: raw.selectedCheckInterval ?? 0,
+    tolerance: raw.tolerance ?? 50,
+    ...(raw.idleTimeout != null ? { idleTimeout: raw.idleTimeout } : {}),
     desync: raw.desync ?? false,
     ...(raw.desyncFallback ? { desyncFallback: raw.desyncFallback } : {}),
     filter: raw.filter ?? "",

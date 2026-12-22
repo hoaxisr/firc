@@ -114,6 +114,7 @@ int  xconn_dial2(struct xconn *a, struct xconn *b, int timeout_s);
 int  xconn_start(struct xconn *x);
 int  xconn_adopt(struct xconn *x, uint64_t now_ms);
 int  xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms);
+int  xconn_wait_io(struct xconn *x, int wait_ms);
 int  xconn_flush(struct xconn *x);
 int  xconn_due(struct xconn *x, uint64_t now_ms);
 int  xconn_wants_out(const struct xconn *x);

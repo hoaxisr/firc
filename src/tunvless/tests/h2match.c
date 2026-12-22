@@ -695,7 +695,48 @@ static void t_list_size_go(void) {
     check("list size go: empty POST body, 1018 + 47 + 51", 1116, (int)h2w_list_size(&r, 1));
 }
 
+struct step_io {
+    struct fake_io base;
+    const unsigned char *part[3];
+    size_t part_n[3];
+    int at;
+};
+
+static int step_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
+    struct step_io *io = ctx;
+    *got = 0;
+    if (io->at >= 3) return 0;
+    int i = io->at++;
+    if (!io->part[i]) return H2_EIO;
+    size_t k = io->part_n[i] < cap ? io->part_n[i] : cap;
+    memcpy(d, io->part[i], k);
+    *got = k;
+    return 0;
+}
+
+static void t_h2_read_error_keeps_the_partial_record(void) {
+    static const unsigned char fr[13] = { 0, 0, 4, FR_DATA, 0, 0, 0, 0, 1, 'a', 'b', 'c', 'd' };
+    struct h2 h;
+    struct step_io io;
+    memset(&io, 0, sizeof io);
+    struct h2_io ops = { &io, fake_write, step_read };
+    h2_start(&h, &ops, "example.org", "/x", "application/grpc", NULL);
+    io.part[0] = fr;
+    io.part_n[0] = 5;
+    io.part[2] = fr + 5;
+    io.part_n[2] = sizeof fr - 5;
+    unsigned char out[H2_MIN_READ_CAP];
+    size_t got = 7;
+    check("partial header then read error: first read gives nothing", 0, h2_read(&h, out, sizeof out, &got));
+    check("partial header then read error: nothing delivered", 0, (int)got);
+    check("partial header then read error: the error", H2_EIO, h2_read(&h, out, sizeof out, &got));
+    check("partial header then read error: the frame completes", 0, h2_read(&h, out, sizeof out, &got));
+    check("partial header then read error: its 4 body bytes", 4, (int)got);
+    check("partial header then read error: abcd", 0, got == 4 ? memcmp(out, "abcd", 4) : -1);
+}
+
 int main(void) {
+    t_h2_read_error_keeps_the_partial_record();
     t_go_fields_look();
     t_go_cookie_split();
     t_go_fields_dropped();
