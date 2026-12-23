@@ -173,6 +173,9 @@ struct dialer_ops {
     int  (*fd)(const void *sess);
     /* Whether the session holds data already read, which epoll will not report. */
     int  (*has_data)(const void *sess);
+    /* The next read consumes a complete buffered record without moving
+     * data. Both deliveries yield at most one borrowed slice each. */
+    int (*pair_ready)(const void *ctx, const void *sess, const unsigned char *data, size_t n);
     unsigned (*raw_ready)(const void *ctx, const void *sess);
 
     /* ---- the client's flow ---- */
