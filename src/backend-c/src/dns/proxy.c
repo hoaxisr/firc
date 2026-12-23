@@ -871,6 +871,12 @@ static void udp_reply(firc_dnsproxy_t *p, exchange_t *ex, const uint8_t *data,
 static void exchange_send(exchange_t *ex, const uint8_t *out, size_t out_len)
 {
     firc_dnsproxy_t *p = ex->p;
+    uint8_t filled[FIRC_DNS_EMPTY_MAX];
+    size_t n = firc_dns_fill_empty(out, out_len, filled);
+    if (n > 0) {
+        out = filled;
+        out_len = n;
+    }
     if (ex->is_tcp) {
         ex->out = malloc(out_len + 2);
         if (ex->out == NULL) {
@@ -2036,6 +2042,10 @@ typedef enum request_disp {
 
 static request_disp_t reply_local(firc_dnsproxy_t *p, exchange_t *ex, uint8_t *resp, size_t rlen)
 {
+    uint8_t filled[FIRC_DNS_EMPTY_MAX];
+    size_t n = firc_dns_fill_empty(resp, rlen, filled);
+    const uint8_t *out = n > 0 ? filled : resp;
+    if (n > 0) { rlen = n; }
     if (ex->is_tcp) {
         ex->out = malloc(rlen + 2);
         if (ex->out == NULL) {
@@ -2044,13 +2054,13 @@ static request_disp_t reply_local(firc_dnsproxy_t *p, exchange_t *ex, uint8_t *r
         }
         ex->out[0] = (uint8_t)(rlen >> 8);
         ex->out[1] = (uint8_t)rlen;
-        memcpy(ex->out + 2, resp, rlen);
+        memcpy(ex->out + 2, out, rlen);
         ex->out_len = rlen + 2;
         free(resp);
         firc_loop_mod_fd(p->loop, ex->client_fd, EPOLLOUT);
         return REQ_REPLIED_ASYNC;
     }
-    udp_reply(p, ex, resp, rlen);
+    udp_reply(p, ex, out, rlen);
     free(resp);
     return REQ_DROP; /* UDP reply is synchronous; free ex */
 }
@@ -2355,7 +2365,10 @@ static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *
                                uint16_t qtype, bool tcp, bool keep_aaaa, firc_dnsproxy_lookup_fn done, void *ud,
                                exchange_t *client)
 {
-    size_t len = FIRC_DNS_HEADER_LEN + wlen + 4u;
+    static const uint8_t opt[11] = {0, 0, FIRC_DNS_TYPE_OPT, FIRC_DNS_EDNS_SIZE >> 8, FIRC_DNS_EDNS_SIZE & 0xff};
+    bool grouped = rt != NULL && rt->n_servers > 0 && (rt->mark != 0 || rt->dns_only);
+    size_t opt_len = grouped ? 0 : sizeof(opt);
+    size_t len = FIRC_DNS_HEADER_LEN + wlen + 4u + opt_len;
     exchange_t *ex = calloc(1, sizeof(*ex));
     uint8_t *req = ex != NULL ? calloc(1, len) : NULL;
     if (req == NULL) {
@@ -2367,10 +2380,12 @@ static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *
     req[1] = (uint8_t)id;
     req[2] = 0x01;
     req[5] = 1;
+    req[11] = opt_len > 0;
     memcpy(req + FIRC_DNS_HEADER_LEN, wire, wlen);
     req[FIRC_DNS_HEADER_LEN + wlen] = (uint8_t)(qtype >> 8);
     req[FIRC_DNS_HEADER_LEN + wlen + 1] = (uint8_t)qtype;
     req[FIRC_DNS_HEADER_LEN + wlen + 3] = FIRC_DNS_CLASS_IN;
+    memcpy(req + len - opt_len, opt, opt_len);
     firc_dns_msg_t *msg = NULL;
     if (firc_dns_msg_parse(req, len, &msg) != FIRC_OK) {
         free(req);

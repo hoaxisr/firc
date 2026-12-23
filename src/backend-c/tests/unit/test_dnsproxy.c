@@ -1885,6 +1885,27 @@ TEST a_hosts_name_never_reaches_an_upstream(void) {
     PASS();
 }
 
+static bool only_an_uncached_soa(const firc_dns_msg_t *m) {
+    return m != NULL && (m->flags & 0x000fu) == 0 && m->n_answers == 0 && m->n_additional == 0 &&
+           m->n_authority == 1 && m->authority[0].rtype == FIRC_DNS_TYPE_SOA && m->authority[0].ttl == 0 &&
+           m->authority[0].rdata_len == 22 && memcmp(m->authority[0].rdata + 18, "\0\0\0", 4) == 0;
+}
+
+TEST an_empty_local_answer_carries_an_soa(void) {
+    tunnel_setup(0);
+    g_troute.take = false;
+    live_t lv;
+    ASSERT(live_start(&lv));
+    firc_dnsproxy_set_drop_https(lv.proxy, true);
+    for (int tcp = 0; tcp < 2; tcp++) {
+        firc_dns_msg_t *m = hosts_ask(lv.proxy_port, 0x6910, 'a', FIRC_DNS_TYPE_HTTPS, tcp);
+        ASSERT(only_an_uncached_soa(m));
+        firc_dns_msg_free(m);
+    }
+    live_stop(&lv);
+    PASS();
+}
+
 TEST an_https_query_for_an_unowned_name_is_cut(void) {
     tunnel_setup(0);
     g_troute.take = false;
@@ -2083,6 +2104,7 @@ typedef struct {
     pthread_mutex_t mu;
     char qname[256];
     uint16_t qtype;
+    _Atomic int edns;
 } hup_t;
 
 static size_t hup_build(hup_t *s, const uint8_t *q, size_t n, uint8_t *a) {
@@ -2098,6 +2120,7 @@ static size_t hup_build(hup_t *s, const uint8_t *q, size_t n, uint8_t *a) {
         pthread_mutex_lock(&s->mu);
         if (firc_dns_name_to_string(q + 12, qd_end - 16, s->qname, sizeof(s->qname), NULL) != FIRC_OK) { s->qname[0] = 0; }
         s->qtype = (uint16_t)qt;
+        atomic_store(&s->edns, n == qd_end + 11 && q[11] == 1 && memcmp(q + qd_end, "\0\0\x29\x04\xd0\0\0\0\0\0", 11) == 0);
         pthread_mutex_unlock(&s->mu);
         atomic_fetch_add(&s->received, 1);
         while (atomic_load(&s->hold) && !atomic_load(&s->stop)) {
@@ -2285,6 +2308,7 @@ TEST a_cname_target_is_asked_of_the_common_upstream(void) {
     firc_dns_msg_free(m);
     ASSERT_EQ(1, atomic_load(&c.up.received));
     ASSERT(hup_saw(&c.up, "target.example.", FIRC_DNS_TYPE_A));
+    ASSERT_EQ(1, atomic_load(&c.up.edns));
     ASSERT_EQ(1, atomic_load(&g_answered_calls));
     ASSERT_EQ((int)FIRC_DNS_HOSTS, atomic_load(&g_answered_why));
     ASSERT_EQ((int)FIRC_DNS_RESOLVER_UPSTREAM, atomic_load(&g_answered_resolver));
@@ -2294,6 +2318,19 @@ TEST a_cname_target_is_asked_of_the_common_upstream(void) {
     ASSERT_EQ(7, g_tallies[0].owner);
     ASSERT_EQ(0, atomic_load(&g_live_hook_calls));
     ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
+    cnamefx_down(&c);
+    PASS();
+}
+
+TEST an_empty_upstream_answer_reaches_the_client_with_an_soa(void) {
+    cnamefx_t c;
+    ASSERT(cnamefx_up(&c));
+    for (int tcp = 0; tcp < 2; tcp++) {
+        firc_dns_msg_t *m = hosts_ask(c.lv.proxy_port, 0x6911, 'z', 16, tcp);
+        ASSERT(hup_saw(&c.up, "z.example.com.", 16));
+        ASSERT(only_an_uncached_soa(m));
+        firc_dns_msg_free(m);
+    }
     cnamefx_down(&c);
     PASS();
 }
@@ -2311,6 +2348,7 @@ TEST a_hosts_lookup_retries_over_tcp_on_tc(void) {
     firc_dns_msg_free(m);
     ASSERT_EQ(1, atomic_load(&c.up.tcp_received));
     ASSERT_EQ(2, atomic_load(&c.up.received));
+    ASSERT_EQ(1, atomic_load(&c.up.edns));
     ASSERT_EQ(1, atomic_load(&g_answered_calls));
     ASSERT_EQ(3, atomic_load(&g_answered_n));
     ASSERT_EQ((uint64_t)0, inflight_settled(c.lv.proxy, 0));
@@ -7528,6 +7566,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_device_the_block_group_does_not_admit_is_answered_by_the_upstream);
     RUN_TEST(a_hosts_name_never_reaches_an_upstream);
     RUN_TEST(a_hosts_name_over_tcp_is_answered_too);
+    RUN_TEST(an_empty_local_answer_carries_an_soa);
+    RUN_TEST(an_empty_upstream_answer_reaches_the_client_with_an_soa);
     RUN_TEST(an_https_query_for_an_unowned_name_is_cut);
     RUN_TEST(an_https_query_of_a_dns_group_is_cut);
     RUN_TEST(an_https_query_with_another_opcode_is_not_cut);

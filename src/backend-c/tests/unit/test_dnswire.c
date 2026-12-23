@@ -1034,6 +1034,41 @@ TEST the_root_is_not_a_routing_key(void)
 }
 
 /* Catches: a routing key not folded to lower case, so mixed-case queries match nothing. */
+static const uint8_t EMPTY_REPLY[] = {0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 2, 'i', 'o', 0, 0, 28, 0, 1};
+
+TEST an_answer_with_nothing_in_it_gets_an_soa(void)
+{
+    static const uint8_t want[] = {0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 1, 0, 0, 1, 'a', 2, 'i', 'o', 0, 0, 28, 0, 1,
+                                   0xc0, 12, 0, 6, 0, 1, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 1, 0, 0, 0x0e, 0x10,
+                                   0, 0, 0x02, 0x58, 0, 1, 0x51, 0x80, 0, 0, 0, 0};
+    uint8_t out[FIRC_DNS_EMPTY_MAX];
+    ASSERT_EQ(sizeof(want), firc_dns_fill_empty(EMPTY_REPLY, sizeof(EMPTY_REPLY), out));
+    ASSERT_MEM_EQ(want, out, sizeof(want));
+    uint8_t longest[12 + 255 + 4] = {[5] = 1};
+    for (size_t i = 0; i < 4; i++) { longest[12 + 64 * i] = i < 3 ? 63 : 61; }
+    ASSERT_EQ(sizeof(longest) + 34, firc_dns_fill_empty(longest, sizeof(longest), out));
+    ASSERT_EQ((size_t)FIRC_DNS_EMPTY_MAX, sizeof(longest) + 34);
+    PASS();
+}
+
+TEST an_answer_that_says_something_is_not_filled(void)
+{
+    static const struct {
+        size_t at;
+        uint8_t is;
+    } said[] = {{2, 0x83}, {2, 0xa1}, {3, 0x82}, {3, 0x83}, {5, 0}, {5, 2}, {7, 1}, {9, 1}, {11, 1}, {12, 0xc0}, {12, 63}, {12, 2}};
+    uint8_t out[FIRC_DNS_EMPTY_MAX], msg[sizeof(EMPTY_REPLY)], big[12 + 256 + 4] = {[5] = 1};
+    for (size_t i = 0; i < sizeof(said) / sizeof(*said); i++) {
+        memcpy(msg, EMPTY_REPLY, sizeof(msg));
+        msg[said[i].at] = said[i].is;
+        ASSERT_EQ(0u, firc_dns_fill_empty(msg, sizeof(msg), out));
+    }
+    for (size_t n = 0; n < sizeof(EMPTY_REPLY); n++) { ASSERT_EQ(0u, firc_dns_fill_empty(EMPTY_REPLY, n, out)); }
+    for (size_t i = 0; i < 4; i++) { big[12 + 64 * i] = i < 3 ? 63 : 62; }
+    ASSERT_EQ(0u, firc_dns_fill_empty(big, sizeof(big), out));
+    PASS();
+}
+
 TEST the_routing_key_is_case_folded(void)
 {
     static const struct {
@@ -1174,6 +1209,8 @@ int main(int argc, char **argv)
     RUN_TEST(the_queried_name_is_taken_from_the_question);
     RUN_TEST(a_message_with_no_question_has_no_queried_name);
     RUN_TEST(the_root_is_not_a_routing_key);
+    RUN_TEST(an_answer_with_nothing_in_it_gets_an_soa);
+    RUN_TEST(an_answer_that_says_something_is_not_filled);
     RUN_TEST(the_routing_key_is_case_folded);
     RUN_TEST(a_buffer_exactly_the_size_of_the_name_is_refused);
     RUN_TEST(a_name_needing_escapes_is_not_a_routing_key);

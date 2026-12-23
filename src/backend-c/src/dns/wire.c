@@ -906,3 +906,24 @@ firc_err_t firc_dns_make_hosts_response(const firc_dns_msg_t *query, const firc_
     m.n_additional = edns ? 1 : 0;
     return firc_dns_msg_pack(&m, out, out_len);
 }
+
+size_t firc_dns_fill_empty(const uint8_t *msg, size_t len, uint8_t out[FIRC_DNS_EMPTY_MAX])
+{
+    static const uint8_t one_question[8] = {0, 1};
+    static const uint8_t soa[34] = {0xc0, FIRC_DNS_HEADER_LEN, 0, FIRC_DNS_TYPE_SOA, 0, FIRC_DNS_CLASS_IN,
+                                    [11] = 22, [17] = 1, [20] = 0x0e, 0x10, [24] = 2, 0x58, [27] = 1, 0x51, 0x80};
+    size_t end = FIRC_DNS_HEADER_LEN;
+    if (len < end + 5 || len > FIRC_DNS_EMPTY_MAX - sizeof(soa) || (msg[2] & 0x7a) != 0 || (msg[3] & 0x0f) != 0 ||
+        memcmp(msg + 4, one_question, sizeof(one_question)) != 0) {
+        return 0;
+    }
+    while (end < len && msg[end] != 0) {
+        if (msg[end] > 63) { return 0; }
+        end += msg[end] + 1u;
+    }
+    if (end + 5 != len) { return 0; }
+    memcpy(out, msg, len);
+    out[9] = 1;
+    memcpy(out + len, soa, sizeof(soa));
+    return len + sizeof(soa);
+}

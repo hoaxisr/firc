@@ -87,6 +87,9 @@ uint16_t firc_dns_msg_udp_payload_size(const firc_dns_msg_t *msg);
 /* Sets TC and drops every record but an OPT. */
 void firc_dns_msg_truncate(firc_dns_msg_t *msg);
 
+#define FIRC_DNS_EMPTY_MAX (FIRC_DNS_HEADER_LEN + FIRC_DNS_MAX_NAME + 4 + 34)
+size_t firc_dns_fill_empty(const uint8_t *msg, size_t len, uint8_t out[FIRC_DNS_EMPTY_MAX]);
+
 /* The question's name, lower-cased, no trailing dot. False for no question,
  * the root, an escaped name, or one that does not fit `out`. */
 bool firc_dns_msg_queried_name(const firc_dns_msg_t *msg, char *out, size_t out_len);
