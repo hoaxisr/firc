@@ -36,6 +36,8 @@ static struct {
     int ts, wscale, no_window, rand_byte, ttl, probes, seen, no_probe, state, write_errno;
     uint32_t mss, cwnd, now, connected, rcv_wnd, rcv_wup, rcv_nxt;
     uint16_t window[FRAMES], id[FRAMES];
+    uint32_t tsecr, echoed[FRAMES];
+    uint8_t in, hop[FRAMES];
 } k;
 
 static int refused(void) {
@@ -137,6 +139,8 @@ ssize_t __wrap_sendto(int fd, const void *b, size_t n, int f, const struct socka
     }
     if (k.frames < FRAMES) {
         k.id[k.frames] = (uint16_t)(p[4] << 8 | p[5]);
+        k.hop[k.frames] = p[8];
+        k.echoed[k.frames] = (uint32_t)p[48] << 24 | (uint32_t)p[49] << 16 | (uint32_t)p[50] << 8 | p[51];
         k.window[k.frames] = (uint16_t)(p[34] << 8 | p[35]);
     }
     k.frames++;
@@ -183,7 +187,7 @@ static struct dsy_profile parsed(const char *text) {
 static int play(const char *text) {
     struct dsy_profile p = parsed(text);
     errno = 0;
-    return dsy_play(FD, 7, k.connected, flight, flight_n, &p);
+    return dsy_play(FD, 7, &(struct dsy_dialed){k.connected, k.tsecr, k.in}, flight, flight_n, &p);
 }
 
 static void grow_hello(size_t pad, int name_last) {
@@ -250,7 +254,8 @@ static void an_impossible_plan_is_a_skip(void) {
     check("an_impossible_plan_is_a_skip: no room for the option", DSY_ESKIP, play(hostfake));
     nothing_left(w);
     check("skips are told from failures", 1,
-          dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ESPOILED) && dsy_play_skipped(DSY_ELATE) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS));
+          dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ESPOILED) && dsy_play_skipped(DSY_ELATE) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS) &&
+              dsy_play_skipped(DSY_ENOTTL));
     check("a failure and a play are no skips", 0, dsy_play_skipped(-1) || dsy_play_skipped(DSY_ELOCAL) || dsy_play_skipped(0));
 }
 
@@ -453,7 +458,87 @@ static void ids_start_random_and_never_zero(void) {
     check("ids_start_random_and_never_zero: zero", 1, k.id[0]);
 }
 
+#define AUTO "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20"
+
+static int hops_away(uint8_t in, const char *text) {
+    reset();
+    k.in = in;
+    return play(text);
+}
+
+static void the_decoy_dies_two_hops_before_the_server(void) {
+#define NAME "the_decoy_dies_two_hops_before_the_server"
+    static const struct {
+        uint8_t in, ttl;
+    } far[] = {{56, 6}, {59, 3}, {120, 6}, {240, 13}, {34, 20}};
+    for (size_t i = 0; i < sizeof far / sizeof *far; i++) {
+        check(NAME, 0, hops_away(far[i].in, AUTO " --lua-desync=multisplit:pos=1"));
+        check(NAME ": the decoy", far[i].ttl, k.hop[0]);
+        check(NAME ": a part of the hello", OWN_TTL, k.hop[1]);
+        check(NAME ": the last one", OWN_TTL, k.hop[k.frames - 1]);
+    }
+    check(NAME ": before a guess of its own", 0, hops_away(56, AUTO ":ip_ttl=4 --lua-desync=multisplit:pos=1"));
+    check(NAME ": the guess is not used", 6, k.hop[0]);
+#undef NAME
+}
+
+static void no_ttl_falls_back_to_ip_ttl(void) {
+    static const uint8_t in[] = {0, 20, 90, 200, 62};
+    for (size_t i = 0; i < sizeof in; i++) {
+        check("no_ttl_falls_back_to_ip_ttl", 0, hops_away(in[i], AUTO ":ip_ttl=4 --lua-desync=multisplit:pos=1"));
+        check("no_ttl_falls_back_to_ip_ttl: the decoy", 4, k.hop[0]);
+    }
+}
+
+static void no_ttl_and_no_ip_ttl_skips(void) {
+#define NAME "no_ttl_and_no_ip_ttl_skips"
+    static const uint8_t in[] = {0, 20, 90, 200, 62, 61};
+    for (size_t i = 0; i < sizeof in; i++) {
+        check(NAME, DSY_ENOTTL, hops_away(in[i], AUTO " --lua-desync=multisplit:pos=1"));
+        nothing_left(NAME);
+    }
+    check(NAME ": one of two decoys is enough", DSY_ENOTTL,
+          hops_away(0, "--lua-desync=fake:blob=fake_default_tls:tcp_md5 " AUTO " --lua-desync=multisplit:pos=1"));
+    for (int far = 0; far < 2; far++) {
+        reset();
+        k.in = far ? 56 : 0;
+        grow_hello(1451, 1);
+        check(far ? NAME ": with a ttl it plays" : NAME ": nor does one behind the hello go as far", far ? 0 : DSY_ENOTTL,
+              play("--lua-desync=multisplit:pos=1 " AUTO));
+        if (!far) nothing_left(NAME);
+    }
+    check(NAME ": a part of the hello may", 0, hops_away(0, "--lua-desync=tcpseg:pos=0,-1:ip_autottl=5,3-20 --lua-desync=drop"));
+    check(NAME ": an ip_ttl that reaches the server does not help", DSY_ENOTTL,
+          hops_away(61, AUTO ":ip_ttl=64 --lua-desync=multisplit:pos=1"));
+    check(NAME ": unless something else drops it", 0, hops_away(0, AUTO ":badsum --lua-desync=multisplit:pos=1"));
+    check(NAME ": it goes as far as the hello", OWN_TTL, k.hop[0]);
+    reset();
+    k.in = 56;
+    grow_hello(1451, 1);
+    check(NAME ": other spoiled plans keep their name", DSY_ESPOILED, play(overlap));
+#undef NAME
+}
+
+static void tsecr_is_the_servers(void) {
+    int right = 0;
+    reset();
+    k.in = 56;
+    k.tsecr = 0x01020304;
+    check("tsecr_is_the_servers", 0, play(AUTO ":tcp_md5 --lua-desync=multisplit:pos=1"));
+    for (int i = 1; i < k.frames; i++) right += k.echoed[i] == 0x01020304;
+    check("tsecr_is_the_servers: each frame", 1, k.frames > 2 && right == k.frames - 1);
+    check("tsecr_is_the_servers: beside an MD5 option", 0x01020304, k.echoed[0]);
+    reset();
+    k.tsecr = 0x01020304;
+    play("--lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1");
+    check("tsecr_is_the_servers: a strategy without ip_autottl plays as alone", 0, k.echoed[1]);
+}
+
 int main(void) {
+    the_decoy_dies_two_hops_before_the_server();
+    no_ttl_falls_back_to_ip_ttl();
+    no_ttl_and_no_ip_ttl_skips();
+    tsecr_is_the_servers();
     a_decoy_newer_than_the_connect_is_skipped();
     a_hello_the_kernel_cannot_send_yet_is_not_sent_ahead();
     an_impossible_plan_is_a_skip();

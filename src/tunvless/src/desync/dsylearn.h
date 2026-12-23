@@ -56,7 +56,8 @@ struct dsyl_queue {
 
 int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j);
 
-int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *hello, size_t n, const struct dsy_profile *prof);
+struct dsy_dialed;
+int dsyl_play_bounded(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *hello, size_t n, const struct dsy_profile *prof);
 
 int dsylearn_start(struct dsy_mem *mem, uint32_t mark);
 void dsylearn_stop(void);

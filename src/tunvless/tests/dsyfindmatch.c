@@ -109,10 +109,10 @@ static void total_is_what_next_gives(void) {
 static void count_is_the_floor(void) {
     walk(DSYF_QUICK);
     printf("     quick: %zu texts, %zu families\n", g_n, families());
-    check("count_is_the_floor: quick", 1, g_n >= 227);
+    check("count_is_the_floor: quick", 1, g_n >= 328);
     walk(DSYF_FULL);
     printf("     full: %zu texts, %zu families\n", g_n, families());
-    check("count_is_the_floor: full", 1, g_n >= 2446);
+    check("count_is_the_floor: full", 1, g_n >= 3042);
 }
 
 static void no_text_is_over_900_bytes(void) {
@@ -136,6 +136,7 @@ static void ttl_numbers_are_one_family(void) {
     static const char *const others[] = {
         D "fake:blob=fake_default_tls:tcp_md5 " D "multisplit:pos=2",
         D "fake:blob=0x00000000:ip_ttl=3 " D "multisplit:pos=2",
+        D "fake:blob=fake_default_tls:ip_autottl=-2,3-20 " D "multisplit:pos=2",
         D "fake:blob=fake_default_tls:ip_ttl=3 " D "multidisorder:pos=2",
         D "multisplit:pos=2",
         D "fakedsplit:pos=2:ip_ttl=3",
@@ -164,6 +165,7 @@ static void other_numbers_are_one_family_too(void) {
 #define NAME "other_numbers_are_one_family_too"
     static const char *const pair[][2] = {
         {D "tcpseg:pos=0,1:ip_id=rnd:repeats=20", D "tcpseg:pos=0,midsld:ip_id=rnd:repeats=100"},
+        {D "fake:blob=fake_default_tls:ip_autottl=-1,3-20 " D "multisplit:pos=2", D "fake:blob=fake_default_tls:ip_autottl=-5,3-20 " D "multisplit:pos=1"},
         {D "fake:blob=fake_default_tls:tcp_seq=-3000", D "fake:blob=fake_default_tls:tcp_seq=1000000"},
         {D "multidisorder:pos=sniext+1:seqovl=sniext", D "multidisorder:pos=midsld:seqovl=midsld-1"},
     };
@@ -545,6 +547,30 @@ static void control_lost_twice_is_turned(void) {
 #undef NAME
 }
 
+static enum dsy_try_end never_fits(const struct play *p, uint32_t *ms) {
+    (void)ms;
+    return p->row ? DSY_TRY_UNFIT : DSY_TRY_LOST;
+}
+
+static void strategies_unfit_for_the_path_do_not_end_the_search(void) {
+#define NAME "strategies_unfit_for_the_path_do_not_end_the_search"
+    start(DSYF_QUICK, NULL, 0);
+    check(NAME, DSYF_NONE, hunt(never_fits, 0));
+    check(NAME ": each is over after one try", 3 + total(DSYF_QUICK), g_plays);
+#undef NAME
+}
+
+static enum dsy_try_end control_never_fits(const struct play *p, uint32_t *ms) {
+    if (g_best_n >= 3 && !strcmp(p->what, g_best)) return DSY_TRY_UNFIT;
+    return two_win_and_control(p, ms);
+}
+
+static void a_control_that_never_fits_ends_the_search(void) {
+    control_world(0);
+    start(DSYF_FULL, NULL, 0);
+    check("a_control_that_never_fits_ends_the_search", DSYF_UNSENT, hunt(control_never_fits, 0));
+}
+
 static enum dsy_try_end control_does_not_connect(const struct play *p, uint32_t *ms) {
     if (g_best_n >= 3 && !strcmp(p->what, g_best) && g_tick++ < 5) return DSY_TRY_NOCONN;
     return two_win_and_control(p, ms);
@@ -784,6 +810,8 @@ int main(void) {
     control_without_a_clean_find_is_not_run();
     control_failing_once_then_winning_goes_on();
     control_lost_twice_is_turned();
+    strategies_unfit_for_the_path_do_not_end_the_search();
+    a_control_that_never_fits_ends_the_search();
     a_control_without_a_connection_is_repeated();
     a_control_that_did_nothing_forgets_no_loss();
     ten_controls_in_a_row_that_cannot_be_sent_are_unsent();

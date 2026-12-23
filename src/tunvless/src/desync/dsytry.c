@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 
+#include "dsyflow.h"
 #include "dsyhello.h"
 #include "dsylprobe.h"
 #include "dsyuser.h"
@@ -39,7 +40,7 @@ int dsyt_wait(int stop_fd, int fd, short ev, int ms) {
     }
 }
 
-int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int *fd_out) {
+int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl, struct dsy_dialed *at, int *fd_out) {
     *fd_out = -1;
     int fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno ? errno : EMFILE;
@@ -54,27 +55,25 @@ int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int *f
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     memcpy(&a.sin_addr, addr, 4);
-    int err = 0;
+    int err = 0, raw = read_ttl && !udp ? dsyttl_open(tr_sock_prepare, addr, port) : -1;
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
         err = errno;
         if (err == EINPROGRESS) {
             int w = dsyt_wait(stop_fd, fd, POLLOUT, DSYT_TRIAL_MS);
-            if (w < 0) {
-                close(fd);
-                return EINTR;
-            }
-            if (w == 0) {
-                err = ETIMEDOUT;
+            if (w <= 0) {
+                err = w ? EINTR : ETIMEDOUT;
             } else {
                 socklen_t sl = sizeof err;
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &sl) != 0) err = errno;
             }
         }
     }
+    if (!udp) dsyttl_read(raw, fd, at);
     if (err) {
         close(fd);
         return err;
     }
+    if (!udp) at->connected = dsy_clock(fd);
     *fd_out = fd;
     return 0;
 }

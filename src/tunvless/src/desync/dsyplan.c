@@ -341,11 +341,15 @@ static int reads_held(struct server *v) {
 }
 
 const char *dsy_odd_name(const struct dsy_odd *o) {
-    return o->badsum ? "badsum" : o->ack ? "tcp_ack" : o->set ? "tcp_flags_set" : o->unset ? "tcp_flags_unset" : o->ttl ? "ip_ttl" : NULL;
+    const char *ttl = o->ttl ? "ip_ttl" : o->min ? "ip_autottl" : NULL;
+    return o->badsum ? "badsum" : o->ack ? "tcp_ack" : o->set ? "tcp_flags_set" : o->unset ? "tcp_flags_unset" : ttl;
 }
 
+int dsy_pkt_bare(const struct dsy_pkt *k) { return !k->seq_delta && !k->ts_delta && !k->md5 && !dsy_odd_name(&k->odd); }
+
 int dsy_odd_dropped(const struct dsy_odd *o) {
-    return o->badsum || o->set & DSY_SYN || (o->unset & ~o->set & DSY_ACK) || (o->ttl && o->ttl < HOPS) || o->ack > 0 || o->ack < -ACK_WINDOW;
+    int dies = o->min ? o->delta < 0 : o->ttl && o->ttl < HOPS;
+    return o->badsum || o->set & DSY_SYN || (o->unset & ~o->set & DSY_ACK) || dies || o->ack > 0 || o->ack < -ACK_WINDOW;
 }
 
 static int takes_packet(struct server *v, const struct dsy_pkt *k, const uint8_t *b) {
@@ -393,7 +397,7 @@ int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32
     if (!out->skip && v.next < v.end) out->skip = DSY_SKIP_LOST;
     if (v.by) {
         out->stage = v.by->stage;
-        out->bare = !v.by->seq_delta && !v.by->ts_delta && !dsy_odd_name(&v.by->odd);
+        out->bare = dsy_pkt_bare(v.by);
     }
     out->at = (uint32_t)v.bad;
     return out->skip ? DSY_ESPOILED : 0;

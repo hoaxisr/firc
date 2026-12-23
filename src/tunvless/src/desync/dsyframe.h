@@ -8,7 +8,7 @@
 struct dsy_tuple {
     uint32_t saddr, daddr;
     uint16_t sport, dport;
-    uint32_t snd_nxt, rcv_nxt, tsval;
+    uint32_t snd_nxt, rcv_nxt, tsval, tsecr;
     uint8_t ts_ok, ttl, flags;
     uint32_t snd_mss, snd_cwnd, waited;
     uint16_t window, id;

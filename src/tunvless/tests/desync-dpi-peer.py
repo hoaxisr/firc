@@ -659,6 +659,8 @@ def main():
     if mode == "slowsink":
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     srv.bind((ip, port))
+    if os.environ.get("DSY_TTL"):
+        srv.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, int(os.environ["DSY_TTL"]))
     srv.listen(16)
     print("READY", flush=True)
     n = 0

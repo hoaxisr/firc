@@ -902,7 +902,7 @@ struct painted {
 
 static void *play_on_stack(void *arg) {
     struct painted *t = arg;
-    t->rc = dsy_play(-1, 0, 0, t->hello, t->hn, &t->p);
+    t->rc = dsy_play(-1, 0, &(struct dsy_dialed){0}, t->hello, t->hn, &t->p);
     t->err = errno;
     return NULL;
 }
@@ -931,11 +931,11 @@ static void heaviest_strategy_on_an_8192_byte_hello(void) {
     check("heaviest_strategy_on_an_8192_byte_hello: planned, then the bad socket", -1, t.rc);
     check("heaviest_strategy_on_an_8192_byte_hello: errno", EBADF, t.err);
     check("heaviest_strategy_on_an_8192_byte_hello: under 24 KB of stack", 1, t.n - low < 24 * 1024);
-    check("a hello over 8192 bytes is a skip", DSY_ESKIP, dsy_play(-1, 0, 0, over, 8193, &t.p));
+    check("a hello over 8192 bytes is a skip", DSY_ESKIP, dsy_play(-1, 0, &(struct dsy_dialed){0}, over, 8193, &t.p));
     t.p.nstages = 5;
     t.p.stage[3] = f;
     t.p.stage[4] = m;
-    check("overflow_is_a_skip_not_a_loss", DSY_ESKIP, dsy_play(-1, 0, 0, big, 8192, &t.p));
+    check("overflow_is_a_skip_not_a_loss", DSY_ESKIP, dsy_play(-1, 0, &(struct dsy_dialed){0}, big, 8192, &t.p));
     check("overflow_is_a_skip_not_a_loss: the callers' test", 1, dsy_play_skipped(DSY_ESKIP));
     check("overflow_is_a_skip_not_a_loss: a failure is none", 0, dsy_play_skipped(-1));
     check("overflow_is_a_skip_not_a_loss: a play is none", 0, dsy_play_skipped(0));
@@ -1018,7 +1018,7 @@ static int stalled_play_child(void) {
     struct dsy_hello h;
     if (dsy_hello_parse(hello, hn, &h) != 1) return 4;
     uint64_t t0 = mono_ms();
-    int rc = dsy_play(c, 0, dsy_clock(c), hello, hn, &p);
+    int rc = dsy_play(c, 0, &(struct dsy_dialed){.connected = dsy_clock(c)}, hello, hn, &p);
     int e = errno;
     uint64_t took = mono_ms() - t0;
     printf("     stalled play: rc %d after %llu ms\n", rc, (unsigned long long)took);

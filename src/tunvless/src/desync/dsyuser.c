@@ -817,6 +817,8 @@ static int out_of_memory(const struct dsy_say *to) {
     return -2;
 }
 
+static void lift_doubtful(struct dsy_odd *o) { o->badsum = o->ttl = o->min = 0; }
+
 static int refuse_kept(const struct dsy_profile *p, int stage, const struct dsy_say *to) {
     struct reference *r = malloc(sizeof *r);
     long seq = p->stage[stage].tcp_seq, instead = -seq;
@@ -824,7 +826,7 @@ static int refuse_kept(const struct dsy_profile *p, int stage, const struct dsy_
     if (!r) return out_of_memory(to);
     r->p = *p;
     r->p.stage[stage].tcp_seq = (int32_t)-seq;
-    r->p.stage[stage].odd.badsum = r->p.stage[stage].odd.ttl = 0;
+    lift_doubtful(&r->p.stage[stage].odd);
     for (size_t i = 0; parsed && i < REFERENCES; i++) {
         struct dsy_delivery got = {0};
         parsed = reference_hello(r, reference_sizes[i]);
@@ -880,6 +882,10 @@ static int refuse_break(const struct dsy_profile *p, const int *at, const struct
             DSY_NO_BREAKS, dsy_about(to, "tcp_ack=%ld", (long)s->odd.ack),
             "tcp_ack=%ld: so small a step back is valid and the server reads the decoy; use tcp_ack=-66000:tcp_ts_up",
             (long)s->odd.ack);
+    if (s->odd.min)
+        return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "ip_autottl=%d,%d-%d", s->odd.delta, s->odd.min, s->odd.max),
+                          "ip_autottl=%d,%d-%d reaches the server, which would read the decoy; the first number must be below 0",
+                          s->odd.delta, s->odd.min, s->odd.max);
     if (s->odd.ttl)
         return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "ip_ttl=%d", s->odd.ttl),
                           "ip_ttl=%d reaches the server, which would read the decoy", s->odd.ttl);
@@ -943,7 +949,7 @@ static int changes_the_hello(const struct dsy_profile *p, const int *at, struct 
 
 static int dropped_by_all(const struct dsy_stage *s) {
     struct dsy_odd o = s->odd;
-    o.badsum = o.ttl = 0;
+    lift_doubtful(&o);
     return s->tcp_ts < -1 || s->tcp_md5 || dsy_odd_dropped(&o);
 }
 
@@ -955,7 +961,7 @@ static int out_of_window(const struct dsy_stage *s) {
 int dsy_decoy_may_arrive(const struct dsy_profile *p) {
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
-        if ((s->odd.badsum || s->odd.ttl) && !dropped_by_all(s) && !out_of_window(s)) return 1;
+        if ((s->odd.badsum || s->odd.ttl || s->odd.min) && !dropped_by_all(s) && !out_of_window(s)) return 1;
     }
     return 0;
 }

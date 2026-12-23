@@ -181,6 +181,7 @@ static uint64_t family_hash(const struct dsy_profile *p) {
         s->tcp_ts = s->tcp_ts != 0;
         s->odd.ack = s->odd.ack != 0;
         s->odd.ttl = s->odd.ttl != 0;
+        if (s->odd.min) s->odd.delta = -1;
     }
     return dsy_profile_ident(&f);
 }
@@ -358,8 +359,8 @@ static void count_unsent(struct dsyf_hunt *h) {
 
 static void control_done(struct dsyf_hunt *h, uint64_t now, enum dsy_try_end end) {
     free_slot(h, 0);
-    if (end == DSY_TRY_UNSENT) count_unsent(h);
-    if (end == DSY_TRY_NOCONN || end == DSY_TRY_UNSENT) return;
+    if (end == DSY_TRY_UNSENT || end == DSY_TRY_UNFIT) count_unsent(h);
+    if (end == DSY_TRY_NOCONN || end == DSY_TRY_UNSENT || end == DSY_TRY_UNFIT) return;
     if (end != DSY_TRY_LOST) {
         h->control = 0;
         h->losses = h->control_lost = 0;
@@ -421,7 +422,7 @@ int dsyf_hunt_done(struct dsyf_hunt *h, uint64_t now_ms, size_t row, enum dsy_tr
     }
     h->losses += end == DSY_TRY_LOST;
     if (state == DSYC_RUN) return 0;
-    if (state == DSYC_UNSENT) count_unsent(h);
+    if (state == DSYC_UNSENT && end != DSY_TRY_UNFIT) count_unsent(h);
     h->ended++;
     found = is_find(h, s, opened, tried, find);
     free_slot(h, row - 1);

@@ -304,7 +304,22 @@ static void strategy_that_cannot_be_read_is_an_error(void) {
     files_drop(dir);
 }
 
+static void no_socket_without_autottl(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    if (!mkdtemp(dir)) return;
+    put(dir, "a", "--lua-desync=fake:blob=stun:ip_ttl=4 --lua-desync=multisplit:pos=1");
+    dsystrat_load_dir(dir);
+    check("no_socket_without_autottl", 0, dsystrat_reads_ttl());
+    put(dir, "b", "--lua-desync=multisplit:pos=1 --lua-desync=fake:blob=stun:ip_autottl=-2,3-20");
+    dsystrat_load_dir(dir);
+    check("no_socket_without_autottl: one of two wants it", 1, dsystrat_reads_ttl());
+    drop(dir);
+    dsystrat_load_dir(dir);
+    check("no_socket_without_autottl: a reload forgets it", 0, dsystrat_reads_ttl());
+}
+
 int main(void) {
+    no_socket_without_autottl();
     ids_of_every_kind();
     profiles_by_slot();
     a_reload_replaces_the_users();

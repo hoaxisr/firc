@@ -1615,8 +1615,15 @@ check "tcp_retry_dial_failure_charges_no_strategy: only the triggering loss is s
     "$(DUMP "$tmp/memr.bin" retry.example sum)"
 ip netns exec dsd-s iptables -F DSYK
 
+mkdir -p "$tmp/guess"
+printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7' >"$tmp/guess/guess"
+for extra in "--desync-strategies $tmp/guess" ""; do
+note="${extra:+, a ttl is read}"
+: >"$tmp/tun.log"
 rm -f "$tmp/memq.bin" "$tmp/gate"
+TUN_EXTRA="$extra"
 start_tun "$tmp/memq.bin"
+TUN_EXTRA=""
 push_map "198.18.0.8 10.78.0.3"
 start_peer rstgate 10.78.0.3
 ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_TO" 198.18.0.8 slot.example >"$tmp/q.out" 2>&1 &
@@ -1625,10 +1632,11 @@ wait_in "$tmp/peer.out" DATA
 ip netns exec dsd-s iptables -A DSYK -p tcp --syn -j REJECT --reject-with tcp-reset
 touch "$tmp/gate"
 wait "$RPID"
-check "tcp_retry_refused_charges_no_strategy: the client is reset" RESET "$(tail -n 1 "$tmp/q.out")"
-check "tcp_retry_refused_charges_no_strategy: the refused dial is logged as a connect failure" 1 \
+check "tcp_retry_refused_charges_no_strategy$note: the client is reset" RESET "$(tail -n 1 "$tmp/q.out")"
+check "tcp_retry_refused_charges_no_strategy$note: the refused dial is logged as a connect failure" 1 \
     "$(grep -cE '^tunvless\[debug\]: desync slot\.example: dial failed \(connect\) in [0-9]+ ms$' "$tmp/tun.log")"
 ip netns exec dsd-s iptables -F DSYK
+done
 start_peer rstall 10.78.0.3
 cpids=""
 for i in 1 2 3; do
@@ -1731,7 +1739,7 @@ check "auto_reaches_a_user_slot: the row names the user strategy as the winner" 
 check "auto_reaches_a_user_slot: no built-in won" 0 "$(dsy_of cut7.test | grep -v '"id":"user:seven"' | grep -c '"wins":[1-9]')"
 check "auto_reaches_a_user_slot: the journal names the winner by its id" 1 \
     "$(grep -cE '^tunvless\[debug\]: desync cut7\.test: strategy user:seven win \(ok\) in [0-9]+ ms$' "$tmp/tun.log")"
-check "overflow_is_a_skip_not_a_loss: a strategy over the packet cap leaves no line" 0 "$(grep -c 'user:big' "$tmp/tun.log")"
+check "overflow_is_a_skip_not_a_loss: a strategy over the packet cap has no result" 0 "$(grep -cE 'user:big (win|loss)' "$tmp/tun.log")"
 ULAST="$(dsy_last cut7.test)"
 stop_tun
 cp "$tmp/memu.bin" "$tmp/memo.bin"
@@ -2040,6 +2048,39 @@ sleep 0.5
 check "a_race_goes_on_past_a_late_strategy: on the same connection" 1 "$(accepts)"
 check "a_race_goes_on_past_a_late_strategy: another strategy wins" 1 "$(auto_lines 'late\.test' | grep -v golden:1)"
 stop_tun
+
+printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7' >"$tmp/strategies/guess"
+rm -f "$tmp/strategies/seven"
+ip netns exec dsd-s iptables -I INPUT -p tcp --dport 443 -m ttl --ttl-eq 6 -m comment --comment died -j DROP
+died() { ip netns exec dsd-s iptables -L INPUT -nvx | awk 'index($0, "died") { print $1; exit }'; }
+for ttl in 56 64; do
+    rm -f "$tmp/memy.bin"
+    "$PRE" "$tmp/memy.bin" hops$ttl.test 0:f || skip "preload hops$ttl.test"
+    : >"$tmp/tun.log"
+    TUN_EXTRA="--desync-strategies $tmp/strategies"
+    start_tun "$tmp/memy.bin"
+    TUN_EXTRA=""
+    DSY_NAMES="$(for n in 1 2 3 4 5 6; do printf 'near%s.test=sni-dpi,' $n; done | sed 's/,$//')" DSY_TTL=$ttl start_peer srv
+    ip netns exec dsd-s iptables -Z INPUT
+    check "the_distance_to_the_server: $ttl, it opens" "srv:hops$ttl.test from 10.78.0.1" "$(srv_late hops$ttl.test 0)"
+    sleep 0.5
+    check "the_distance_to_the_server: $ttl, on one connection" 1 "$(accepts)"
+    if [ $ttl = 56 ]; then
+        check "the_distance_to_the_server: the decoy dies two hops before a far one" "user:guess win 1" \
+            "$(sed -nE 's/^tunvless\[debug\]: desync hops56\.test: strategy ([^ ]+ (win|loss)).*/\1/p' "$tmp/tun.log") $(died)"
+    else
+        check "the_distance_to_the_server: another strategy goes to a near one" "golden:1 win 0" \
+            "$(sed -nE 's/^tunvless\[debug\]: desync hops64\.test: strategy ([^ ]+ (win|loss)).*/\1/p' "$tmp/tun.log") $(died)"
+        for n in 1 2 3 4 5 6; do srv_late near$n.test 0 >/dev/null; done
+        sleep 0.5
+        check "a_strategy_unfit_five_times_no_longer_leads: the plain hello goes first on four new names" 4 \
+            "$(grep -cE '^tunvless\[debug\]: desync near[1-6]\.test: strategy none loss' "$tmp/tun.log")"
+    fi
+    stop_tun
+done
+ip netns exec dsd-s iptables -D INPUT 1
+rm -f "$tmp/strategies/guess"
+printf '%s\n' '--lua-desync=multisplit:pos=7' >"$tmp/strategies/seven"
 
 pin_tun "$tmp/memn.bin" "other.test=cut:7"
 push_pins 'cut7.test tcp=user:seven'

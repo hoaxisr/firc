@@ -30,7 +30,7 @@
 
 #define OK_A "--lua-desync=multisplit:pos=1,99"
 #define ONE(name, text) "{\"strategies\":[{\"name\":\"" name "\",\"text\":\"" text "\"}]}"
-#define BAD_AUTOTTL "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2"
+#define BAD_ARG "--lua-desync=fake:blob=fake_default_tls:tcp_nop_del"
 
 typedef struct {
     firc_loop_t *loop;
@@ -502,8 +502,8 @@ TEST a_strategy_the_engine_cannot_run_is_refused_by_name(void)
 {
     ASSERT(sx_start(NULL) != NULL);
     cJSON *ans = NULL;
-    ASSERT_EQ(400, call("POST", "/api/v1/strategies", ONE("ttl", BAD_AUTOTTL), &ans));
-    ASSERT(strstr(str_at(ans, "error"), "ip_autottl") != NULL);
+    ASSERT_EQ(400, call("POST", "/api/v1/strategies", ONE("ttl", BAD_ARG), &ans));
+    ASSERT(strstr(str_at(ans, "error"), "tcp_nop_del") != NULL);
     cJSON_Delete(ans);
     ASSERT_FALSE(strat_exists(g_sx, "ttl"));
     ASSERT_EQ(0, restarts());
@@ -564,7 +564,7 @@ TEST parse_saves_nothing(void)
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("POST", "/api/v1/strategies/parse",
                         "{\"text\":\"--hostlist=a.txt --lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5"
-                        " --lua-desync=multisplit:pos=2 --new " BAD_AUTOTTL " --new --filter-udp=443 " OK_A "\"}",
+                        " --lua-desync=multisplit:pos=2 --new " BAD_ARG " --new --filter-udp=443 " OK_A "\"}",
                         &ans));
     ASSERT(answer_is(
         ans,
@@ -572,8 +572,8 @@ TEST parse_saves_nothing(void)
         "\"--hostlist=a.txt --lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multisplit:pos=2\","
         "\"parts\":[{\"kind\":\"fake\",\"arg\":\"vk.com\"},{\"kind\":\"split\",\"arg\":\"2\"}],"
         "\"notes\":[{\"code\":\"every_name\",\"arg\":\"--hostlist\"}]},"
-        "{\"n\":2,\"state\":\"refused\",\"name\":\"strategy-2\",\"text\":\"" BAD_AUTOTTL "\",\"parts\":[],"
-        "\"error\":\"stage 1: ip_autottl=-2 is not supported\",\"code\":\"argument\",\"arg\":\"ip_autottl\"},"
+        "{\"n\":2,\"state\":\"refused\",\"name\":\"strategy-2\",\"text\":\"" BAD_ARG "\",\"parts\":[],"
+        "\"error\":\"stage 1: tcp_nop_del is not supported\",\"code\":\"argument\",\"arg\":\"tcp_nop_del\"},"
         "{\"n\":3,\"state\":\"quic\",\"name\":\"strategy-3\",\"text\":\"--filter-udp=443 " OK_A "\",\"parts\":[],"
         "\"error\":\"for quic, which firc does not take yet\",\"code\":\"quic_later\",\"arg\":\"\"}],\"free\":32}"));
     ASSERT_EQ(-1, access(g_sx->strat, F_OK));
@@ -720,8 +720,8 @@ TEST every_store_refusal_has_a_code(void)
     } t[] = {
         {ONE("Bad", OK_A), 400,
          "{\"error\":\"name must match ^[a-z0-9][a-z0-9_-]{0,31}$\",\"code\":\"name\",\"arg\":\"Bad\",\"name\":\"Bad\"}"},
-        {ONE("x", BAD_AUTOTTL), 400,
-         "{\"error\":\"stage 1: ip_autottl=-2 is not supported\",\"code\":\"argument\",\"arg\":\"ip_autottl\",\"name\":\"x\"}"},
+        {ONE("x", BAD_ARG), 400,
+         "{\"error\":\"stage 1: tcp_nop_del is not supported\",\"code\":\"argument\",\"arg\":\"tcp_nop_del\",\"name\":\"x\"}"},
         {ONE("mine", "--lua-desync=multisplit:pos=1,98"), 409,
          "{\"error\":\"a strategy already exists: mine\",\"code\":\"taken\",\"arg\":\"mine\",\"name\":\"mine\"}"},
         {"{\"strategies\":[{\"name\":\"y\",\"text\":\"--lua-desync=multisplit:pos=1,98\"},{\"name\":\"x\",\"text\":\"" OK_A
@@ -787,7 +787,7 @@ TEST list_has_parts_groups_and_stats(void)
     static const firc_dsy_own_t own[] = {{"user:keeper", 9, 9, NULL, 0}, {"user:keep", 4, 3, names, 2}};
     ASSERT(sx_start(pins) != NULL);
     strat_file(g_sx, "free", "--lua-desync=multisplit:pos=1,97");
-    strat_file(g_sx, "ttl", BAD_AUTOTTL);
+    strat_file(g_sx, "ttl", BAD_ARG);
     strat_file(g_sx, "Bad", OK_A);
     set_own(0, own, 2);
     cJSON *ans = NULL;
@@ -804,7 +804,7 @@ TEST list_has_parts_groups_and_stats(void)
     ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(row_by_id(ans, "user:free"), "groups"));
     ASSERT(part_is(row_by_id(ans, "user:free"), "stats", "{\"tried\":0,\"won\":0,\"names\":[]}"));
     ASSERT_STR_EQ("argument", str_at(row_by_id(ans, "user:ttl"), "code"));
-    ASSERT_STR_EQ("ip_autottl", str_at(row_by_id(ans, "user:ttl"), "arg"));
+    ASSERT_STR_EQ("tcp_nop_del", str_at(row_by_id(ans, "user:ttl"), "arg"));
     ASSERT(part_is(row_by_id(ans, "user:ttl"), "parts", "[]"));
     const cJSON *bad = row_by_id(ans, "");
     ASSERT_STR_EQ("name", str_at(bad, "code"));
@@ -1046,7 +1046,7 @@ TEST without_the_tunnels_files_are_only_listed(void)
 TEST delete_of_a_strategy_that_never_played_restarts_nothing(void)
 {
     ASSERT(sx_start(NULL) != NULL);
-    strat_file(g_sx, "ttl", BAD_AUTOTTL);
+    strat_file(g_sx, "ttl", BAD_ARG);
     strat_file(g_sx, "mine", OK_A);
     ASSERT_EQ(204, call("DELETE", "/api/v1/strategies/ttl", NULL, NULL));
     ASSERT_FALSE(strat_exists(g_sx, "ttl"));

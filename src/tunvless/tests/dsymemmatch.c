@@ -2307,16 +2307,16 @@ static void a_skipped_user_slot_no_longer_leads(void) {
     uint8_t order[DSY_MEM_MAX];
     dsymem_epoch_token(m, "wan1");
     feed(m, "won.org", 7, 1, 0, 100);
-    dsymem_skipped(m, 62, 100);
+    dsymem_skipped(m, 62, 0, 100);
     check_rank("skipped: the other own strategy still leads", m, "new.org", (uint8_t[]){0, 63, 7, 1, 2}, 5, 100);
-    dsymem_skipped(m, 63, 100);
+    dsymem_skipped(m, 63, 0, 100);
     check_rank("skipped: with none left the global winner leads", m, "new.org", (uint8_t[]){7, 0, 1, 2}, 4, 100);
     dsymem_sweep(m, DSY_TCP, "new.org", 93, order, DSY_MEM_MAX, 100);
     check_mem("skipped: the learner tries the global winner before them", ((uint8_t[]){0, 7, 1, 2}), order, 4);
     dsymem_owns(m, 62, 1, &o, 100);
     check("skipped: it is not a try", 0, (long)(o.tried + o.won));
-    dsymem_skipped(m, 62, 50);
-    dsymem_skipped(m, 7, 100);
+    dsymem_skipped(m, 62, 0, 50);
+    dsymem_skipped(m, 7, 0, 100);
     feed(m, "won.org", 7, 1, 0, 80000);
     check_rank("skipped: for a day", m, "new.org", (uint8_t[]){7, 0, 1, 2}, 4, 100 + 86400);
     check_rank("skipped: not longer", m, "new.org", (uint8_t[]){0, 62, 63, 7, 1}, 5, 100 + 86401);
@@ -2326,6 +2326,24 @@ static void a_skipped_user_slot_no_longer_leads(void) {
     users(0);
 }
 
+static void a_user_slot_unfit_five_times_in_a_row_no_longer_leads(void) {
+#define NAME "a_user_slot_unfit_five_times_in_a_row_no_longer_leads"
+    struct dsy_mem *m = dsymem_new(0);
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 62, 1, 100);
+    check(NAME ": four are not enough", 1, dsymem_own_leads(m, "new.org", 62, 100));
+    dsymem_skipped(m, 62, 1, 100);
+    check(NAME ": the fifth is", 0, dsymem_own_leads(m, "new.org", 62, 100));
+    check(NAME ": the other one leads on", 1, dsymem_own_leads(m, "new.org", 63, 100));
+    check(NAME ": again after a day", 1, dsymem_own_leads(m, "new.org", 62, 100 + 86401));
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 62, 1, 100 + 86401);
+    check(NAME ": the count starts afresh", 1, dsymem_own_leads(m, "new.org", 62, 100 + 86401));
+    feed(m, "dead.org", 62, 0, 0, 100 + 86401);
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 62, 1, 100 + 2 * 86401 + 1);
+    check(NAME ": and after a try", 1, dsymem_own_leads(m, "new.org", 62, 100 + 2 * 86401 + 1));
+    dsymem_free(m);
+#undef NAME
+}
+
 static void own_leads_until_a_result_or_a_skip(void) {
     struct dsy_mem *m = dsymem_new(0);
     check("own leads: nothing known", 1, dsymem_own_leads(m, "new.org", 62, 100));
@@ -2333,7 +2351,7 @@ static void own_leads_until_a_result_or_a_skip(void) {
     check("own leads: not for a flow without a name", 0, dsymem_own_leads(m, "", 62, 100));
     feed(m, "dead.org", 62, 0, 0, 100);
     check("own leads: not after a result", 0, dsymem_own_leads(m, "new.org", 62, 100));
-    dsymem_skipped(m, 63, 100);
+    dsymem_skipped(m, 63, 0, 100);
     check("own leads: not after a skip", 0, dsymem_own_leads(m, "new.org", 63, 100));
     check("own leads: again after a day", 1, dsymem_own_leads(m, "new.org", 63, 100 + 86401));
     dsymem_free(m);
@@ -2606,6 +2624,7 @@ int main(void) {
     name_that_has_a_winner_keeps_it_first();
     user_slot_with_any_result_is_ranked_by_score();
     a_skipped_user_slot_no_longer_leads();
+    a_user_slot_unfit_five_times_in_a_row_no_longer_leads();
     own_leads_until_a_result_or_a_skip();
     a_user_slot_is_untried_again_when_its_results_are_gone();
     won_counts_a_win_that_no_longer_leads();

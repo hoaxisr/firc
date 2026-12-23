@@ -3116,7 +3116,7 @@ definitions:
     properties:
       arg:
         description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
-        example: ip_autottl
+        example: tcp_nop_del
         type: string
       code:
         description: 'Absent when the error alone says all. incoming to io are about the text, no_doh and no_uplink are about a check, the rest about the store'
@@ -3154,7 +3154,7 @@ definitions:
         type: string
       error:
         description: 'The same in English'
-        example: 'stage 1: ip_autottl=-2 is not supported'
+        example: 'stage 1: tcp_nop_del is not supported'
         type: string
       name:
         description: 'Only when one strategy of an add is refused: its name'

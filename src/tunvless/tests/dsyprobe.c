@@ -142,7 +142,7 @@ static void run(const char *ip, const char *sni, int number) {
             o += (size_t)k;
         }
     } else {
-        rc = dsy_play(fd, 0, dsy_clock(fd), flight, n, &p);
+        rc = dsy_play(fd, 0, &(struct dsy_dialed){.connected = dsy_clock(fd)}, flight, n, &p);
         werr = errno;
     }
     if (rc == DSY_ENOTS) { printf("profile %d: enots\n", number); close(fd); return; }
@@ -635,7 +635,7 @@ static int play_engine(struct trial *t, const uint8_t *hello, size_t n) {
         return -1;
     }
     g_raw += need;
-    int rc = dsy_play(t->fd, 0, dsy_clock(t->fd), hello, n, &p);
+    int rc = dsy_play(t->fd, 0, &(struct dsy_dialed){.connected = dsy_clock(t->fd)}, hello, n, &p);
     if (rc < 0 && rc != -1) errno = EPROTO;
     return rc < 0 ? -1 : 0;
 }

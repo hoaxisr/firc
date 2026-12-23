@@ -83,7 +83,7 @@ struct dsy_sess {
     uint8_t udp;
     uint16_t port;
     int sock_ttl;
-    uint32_t connected;
+    struct dsy_dialed at;
     struct dsy_quic *q;
     unsigned char addr[16];
     struct dsy_fsm fsm;
@@ -183,7 +183,11 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
         a.sin_family = AF_INET;
         a.sin_port = htons(s->port);
         memcpy(&a.sin_addr, s->addr, 4);
+        int raw = !s->udp && !fallback_mark && dsystrat_reads_ttl() ? dsyttl_open(tr_sock_prepare, s->addr, s->port) : -1;
         rc = connect(fd, (struct sockaddr *)&a, sizeof a);
+        int e = errno;
+        dsyttl_read(raw, fd, &s->at);
+        errno = e;
     }
     if (rc != 0) {
         int err = errno ? errno : ETIMEDOUT;
@@ -194,7 +198,7 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
     dsy_set_nonblock(fd);
     s->fd = fd;
     s->answer_n = 0;
-    if (!s->udp) s->connected = dsy_clock(fd);
+    if (!s->udp) s->at.connected = dsy_clock(fd);
     if (s->udp && !s->v6) {
         socklen_t sl = sizeof s->sock_ttl;
         if (getsockopt(fd, IPPROTO_IP, IP_TTL, &s->sock_ttl, &sl) != 0) s->sock_ttl = 64;
@@ -444,6 +448,13 @@ static void dsy_keep_awake(int fd, const struct dsy_profile *p) {
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
 }
 
+static void dsy_log_skip(const struct dsy_sess *s, uint8_t id, int rc) {
+    char host[256], name[48] = "?", why[48] = "";
+    dsystrat_id(DSY_TCP, id, name, sizeof name);
+    if (rc == DSY_ENOTTL) snprintf(why, sizeof why, ", the server answered with ttl %u", s->at.ttl);
+    fprintf(stderr, "tunvless[debug]: desync %s: strategy %s skipped%s\n", dsy_safe_host(s->cat.sni, host, sizeof host), name, why);
+}
+
 static int dsy_play_current(struct dsy_sess *s) {
     s->fsm.st = DSY_PLAYED;
     for (;;) {
@@ -465,7 +476,7 @@ static int dsy_play_current(struct dsy_sess *s) {
             return SEND_OK;
         }
         dsy_set_block(s->fd);
-        int rc = dsy_play(s->fd, g_mark, s->connected, s->flight, s->flight_n, &prof);
+        int rc = dsy_play(s->fd, g_mark, &s->at, s->flight, s->flight_n, &prof);
         dsy_set_nonblock(s->fd);
         if (rc == DSY_ELATE && !s->redialed && dsy_must_play(s)) {
             s->redialed = 1;
@@ -476,7 +487,9 @@ static int dsy_play_current(struct dsy_sess *s) {
                 dsy_cat_fail(s, "play");
                 return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
             }
-            dsymem_skipped(g_mem, id, dsy_now_s());
+            dsy_log_skip(s, id, rc);
+            dsymem_skipped(g_mem, id, rc == DSY_ENOTTL, dsy_now_s());
+            if (s->path == DP_LEARNED && dsy_fallback_up()) return dsy_to_fallback(s);
             s->cat.cur++;
             continue;
         }
@@ -615,7 +628,7 @@ static void dsy_connect_failed(const void *ctx, void *sess, int cfd, int rc) {
 static void dsy_take(void *dst, void *src) {
     struct dsy_sess *d = dst, *s = src;
     d->fd = s->fd;
-    d->connected = s->connected;
+    d->at = s->at;
     s->fd = -1;
 }
 

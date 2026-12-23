@@ -64,6 +64,7 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
         ts[0] = 8;
         ts[1] = 10;
         put32(ts + 2, t->tsval + (uint32_t)p->ts_delta);
+        put32(ts + 6, t->tsecr);
         nop[0] = nop[1] = 1;
         o += TS_OPT;
     }

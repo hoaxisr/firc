@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "dsyqgold.h"
+#include "dsyttl.h"
 
 #define USER_BASE (1 + DSY_BUILTIN_N)
 
@@ -17,6 +18,12 @@ int dsystrat_load_dir(const char *dir) {
     if (n == (size_t)-1) return -1;
     g_n = (int)n;
     return g_n;
+}
+
+int dsystrat_reads_ttl(void) {
+    for (int i = 0; i < g_n; i++)
+        if (dsyttl_wanted(&g_user[i].prof)) return 1;
+    return 0;
 }
 
 int dsystrat_tcp_count(void) { return USER_BASE + g_n; }

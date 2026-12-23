@@ -126,7 +126,8 @@ static int write_all(int fd, const uint8_t *b, size_t n) {
 
 struct wire {
     int fd, raw, sent;
-    uint32_t connected;
+    uint32_t tsecr;
+    const struct dsy_dialed *at;
     struct sockaddr_in dst;
     const uint8_t *flight;
     size_t end, queued;
@@ -186,7 +187,8 @@ static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_p
     t.rcv_nxt = rcv;
     t.tsval = tsval;
     t.ts_ok = (uint8_t)ts_ok;
-    t.waited = tsval - w->connected;
+    t.tsecr = w->tsecr;
+    t.waited = tsval - w->at->connected;
     t.ttl = (uint8_t)ttl;
     t.snd_mss = ti.tcpi_snd_mss;
     t.snd_cwnd = ti.tcpi_snd_cwnd;
@@ -222,15 +224,19 @@ static int failed_here(int fd) {
     return up && e != EAGAIN && e != ETIMEDOUT;
 }
 
-int dsy_play(int fd, uint32_t mark, uint32_t connected, const uint8_t *flight, size_t n, const struct dsy_profile *p) {
+int dsy_play(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *flight, size_t n, const struct dsy_profile *p) {
     struct dsy_hello h;
     if (dsy_hello_parse(flight, n, &h) != 1) return DSY_ENOHOST;
     if (h.end > DSY_HELLO_MAX) return DSY_ESKIP;
     struct dsy_plan *plan = malloc(sizeof *plan);
     if (!plan) return DSY_ESKIP;
-    struct wire w = {.fd = fd, .connected = connected, .flight = flight, .end = h.end};
-    int rc = dsy_plan_build(&h, p, plan);
-    if (rc == 0) rc = send_plan(&w, mark, n, plan, &h);
+    struct wire w = {.fd = fd, .at = at, .tsecr = dsyttl_wanted(p) ? at->tsecr : 0, .flight = flight, .end = h.end};
+    int rc = dsy_plan_build(&h, p, plan), unknown = 0;
+    if (rc == 0) {
+        unknown = dsyttl_settle(plan, &h, at->ttl);
+        rc = unknown < 0 ? DSY_ENOTTL : send_plan(&w, mark, n, plan, &h);
+    }
+    if (rc == DSY_ESPOILED && unknown) rc = DSY_ENOTTL;
     if (rc == -1 && failed_here(fd)) rc = DSY_ELOCAL;
     int e = errno;
     free(plan);

@@ -167,6 +167,22 @@ for h in old retry crumbs slow; do
 done
 
 start_peer "quiet.test=silent-all,rutracker.org=sni-dpi"
+AUTO="--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 $SPLIT"
+{ echo "site rutracker.org 104.21.32.39"; line 1 "$AUTO"; line 2 "$AUTO --lua-desync=multisplit:pos=2"
+    line 3 "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20:tcp_md5 $SPLIT"; echo end; } >"$tmp/in"
+start_check
+check "a_near_site_gets_no_guessed_ttl" "cell 1 rutracker.org unsent 0 0
+cell 2 rutracker.org unsent 0 0
+cell 3 rutracker.org end 3 3" "$(grep '^cell' "$tmp/out" | sort | grep 'unsent\|end')"
+DSY_TTL=56 start_peer "quiet.test=silent-all,rutracker.org=sni-dpi"
+ip netns exec dck-s iptables -I INPUT -p tcp --dport 443 -m ttl --ttl-eq 6 -m comment --comment died -j DROP
+line 1 "$AUTO" | { echo "site rutracker.org 104.21.32.39"; cat; echo end; } >"$tmp/in"
+start_check
+check "a_decoy_dies_two_hops_before_the_site" "cell 1 rutracker.org end 3 3" "$(grep '^cell 1 ' "$tmp/out" | tail -n 1)"
+check "a_decoy_dies_two_hops_before_the_site: one each time" 3 "$(count dck-s INPUT died)"
+ip netns exec dck-s iptables -D INPUT 1
+start_peer "quiet.test=silent-all,rutracker.org=sni-dpi"
+
 { echo "site quiet.test 10.76.0.2"; line 1 "$SPLIT"; echo end; } >"$tmp/in"
 for sig in TERM INT HUP; do
     start_behind

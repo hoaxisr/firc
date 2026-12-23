@@ -11,6 +11,7 @@
 #define DSY_ESKIP (-4)
 #define DSY_ESPOILED (-5)
 #define DSY_ELATE (-6)
+#define DSY_ENOTTL (-8)
 
 #define DSY_HELLO_MAX 8192
 #define DSY_PKTS_MAX 64
@@ -59,6 +60,7 @@ struct dsy_delivery {
 };
 
 const char *dsy_odd_name(const struct dsy_odd *o);
+int dsy_pkt_bare(const struct dsy_pkt *k);
 int dsy_odd_dropped(const struct dsy_odd *o);
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out);
 uint16_t dsy_seg(uint32_t snd_mss, const struct dsy_pkt *p);

@@ -205,9 +205,9 @@ static int record_if_current(struct dsyl_state *l, const struct dsyl_job *j, uin
     return cur;
 }
 
-static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id) {
+static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id, int unfit) {
     pthread_mutex_lock(&l->mu);
-    if (j->gen == l->gen) dsymem_skipped(l->mem, id, wall_s());
+    if (j->gen == l->gen) dsymem_skipped(l->mem, id, unfit, wall_s());
     pthread_mutex_unlock(&l->mu);
 }
 
@@ -218,12 +218,12 @@ static int is_stale(struct dsyl_state *l, const struct dsyl_job *j) {
     return stale;
 }
 
-int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *hello, size_t n, const struct dsy_profile *prof) {
+int dsyl_play_bounded(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *hello, size_t n, const struct dsy_profile *prof) {
     int fl = fcntl(fd, F_GETFL, 0);
     struct timeval tv = {.tv_sec = 1};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    int rc = dsy_play(fd, mark, connected, hello, n, prof);
+    int rc = dsy_play(fd, mark, at, hello, n, prof);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     return rc;
 }
@@ -297,7 +297,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         return -1;
     }
     int fd = -1, cfail = 0, won = 0;
-    uint32_t connected = 0;
+    struct dsy_dialed at = {0};
     char h[DSYMEM_HOST_MAX + 1], sid[48];
     for (int i = 0; i < n && !stopping(l); i++) {
         uint8_t id = order[i];
@@ -308,7 +308,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 break;
             }
             uint64_t t0 = dsyt_now_ms();
-            int err = dsyt_dial(l->efd, quic, j->addr, j->port, &fd);
+            int err = dsyt_dial(l->efd, quic, j->addr, j->port, dsystrat_reads_ttl(), &at, &fd);
             if (err == EINTR) break;
             if (err) {
                 const char *why = dsycat_dial_reason(err);
@@ -323,7 +323,6 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 continue;
             }
             cfail = 0;
-            if (!quic) connected = dsy_clock(fd);
         }
         if (quic) {
             if (dsyl_quic_initials(j->name, &qb->qi, qb->init, qb->init_n) != 0) {
@@ -378,11 +377,11 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             if (sr) reason = "play";
         } else {
             if (dsystrat_tcp(id, &prof) != 0) continue;
-            int rc = dsyl_play_bounded(fd, l->mark, connected, hello->b, hello->n, &prof);
+            int rc = dsyl_play_bounded(fd, l->mark, &at, hello->b, hello->n, &prof);
             if (dsy_play_skipped(rc)) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
                         safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
-                skipped_if_current(l, j, id);
+                skipped_if_current(l, j, id, rc == DSY_ENOTTL);
                 continue;
             }
             if (stopping(l)) break;

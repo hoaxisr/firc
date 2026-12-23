@@ -17,7 +17,7 @@
 #define G1 "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld"
 #define OK_A "--lua-desync=multisplit:pos=1,99"
 #define OK_B "--lua-desync=multisplit:pos=1,98"
-#define BAD_AUTOTTL "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20:tcp_ts=-1000"
+#define BAD_ARG "--lua-desync=fake:blob=fake_default_tls:tcp_nop_del:tcp_ts=-1000"
 
 static char root[64];
 static char dir[96];
@@ -366,8 +366,8 @@ TEST ident_of_shipped_blobs_is_the_one_tunvless_keeps(void)
 TEST parse_refusal_names_the_parameter(void)
 {
     char why[160] = "";
-    ASSERT_EQ(400, add(dir, "x", BAD_AUTOTTL, why, sizeof why));
-    ASSERT(strstr(why, "ip_autottl"));
+    ASSERT_EQ(400, add(dir, "x", BAD_ARG, why, sizeof why));
+    ASSERT(strstr(why, "tcp_nop_del"));
     ASSERT_EQ(0, nfiles());
     PASS();
 }
@@ -451,7 +451,7 @@ TEST thirty_third_is_409(void)
 TEST hand_copied_files_are_listed_with_their_own_error_and_text(void)
 {
     put("good", OK_A);
-    put("broken", BAD_AUTOTTL);
+    put("broken", BAD_ARG);
     put("Upper", OK_B);
     put("dupg", G1);
     ASSERT_EQ(86 + 4, list());
@@ -462,8 +462,8 @@ TEST hand_copied_files_are_listed_with_their_own_error_and_text(void)
     ASSERT(g && b && d && up);
     ASSERT(!g->error[0]);
     ASSERT_STR_EQ(OK_A, g->text);
-    ASSERT(strstr(b->error, "ip_autottl"));
-    ASSERT_STR_EQ(BAD_AUTOTTL, b->text);
+    ASSERT(strstr(b->error, "tcp_nop_del"));
+    ASSERT_STR_EQ(BAD_ARG, b->text);
     ASSERT(strstr(d->error, "golden:1"));
     ASSERT_STR_EQ(G1, d->text);
     ASSERT_STR_EQ("", up->id);
@@ -616,7 +616,7 @@ TEST resolve_accepts_valid_ids_only(void)
 {
     char why[160];
     ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
-    put("bad", BAD_AUTOTTL);
+    put("bad", BAD_ARG);
     ASSERT(resolves(dir, "golden:1", false));
     ASSERT(resolves(dir, "silver:16", false));
     ASSERT(resolves(dir, "user:x", false));
@@ -640,7 +640,7 @@ TEST users_lists_the_valid_names_and_known_reads_them(void)
     char why[160];
     ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     ASSERT_EQ(201, add(dir, "a1", OK_B, why, sizeof why));
-    put("bad", BAD_AUTOTTL);
+    put("bad", BAD_ARG);
     size_t n = 9;
     firc_strat_name_t *users = NULL;
     ASSERT_EQ(0, firc_strat_users(dir, &users, &n));
@@ -758,10 +758,10 @@ TEST refused_strategy_is_not_blamed_on_another_ones_read_error(void)
     char why[160], path[256];
     bool found = true;
     struct dsy_user_files read = {0};
-    put("bad", BAD_AUTOTTL);
+    put("bad", BAD_ARG);
     put("plain", OK_A);
     put("same", G1);
-    put("zbad", BAD_AUTOTTL);
+    put("zbad", BAD_ARG);
     put("x", WITH_FILE);
     put_blob("own.bin", "abc");
     snprintf(path, sizeof path, "%s/own.bin", blobs);
@@ -774,7 +774,7 @@ TEST refused_strategy_is_not_blamed_on_another_ones_read_error(void)
     ASSERT_FALSE(found);
     ASSERT_EQ(0, firc_strat_resolve(dir, "user:same", false, &found));
     ASSERT_FALSE(found);
-    ASSERT_EQ(400, add(dir, "y", BAD_AUTOTTL, why, sizeof why));
+    ASSERT_EQ(400, add(dir, "y", BAD_ARG, why, sizeof why));
     ASSERT_EQ(ENOTDIR, firc_strat_resolve(path, "user:bad", false, &found));
     ASSERT_EQ(ENOMEM, firc_strat_fault(dir, "user:plain", ENOMEM, &read));
     ASSERT_EQ(0, firc_strat_fault(dir, "user:bad", ENOMEM, &read));
@@ -896,7 +896,7 @@ TEST a_delete_tells_whether_something_plays_differently(void)
     char why[160];
     put("a", OK_A);
     put("b", "--payload=tls_client_hello " OK_A);
-    put("c", BAD_AUTOTTL);
+    put("c", BAD_ARG);
     ASSERT_EQ(204, del(dir, "c", why, sizeof why));
     ASSERT_FALSE(g_changed);
     ASSERT_EQ(204, del(dir, "b", why, sizeof why));
@@ -957,7 +957,7 @@ TEST free_slots_too_few_is_room_with_the_count(void)
                                   {"c", "--lua-desync=multisplit:pos=1,97"},
                                   {"d", "--lua-desync=multisplit:pos=1,96"}};
     fill(0, 30);
-    put("broken", BAD_AUTOTTL);
+    put("broken", BAD_ARG);
     put("Upper", "--lua-desync=multisplit:pos=1,95");
     ASSERT_EQ(409, firc_strat_add_all(dir, v, 4, &no));
     ASSERT_STR_EQ("room", no.code);
@@ -999,7 +999,7 @@ TEST every_refusal_of_an_add_has_its_code(void)
         const char *code, *arg;
     } t[] = {
         {"Bad", OK_A, 400, "name", "Bad"},
-        {"x", BAD_AUTOTTL, 400, "argument", "ip_autottl"},
+        {"x", BAD_ARG, 400, "argument", "tcp_nop_del"},
         {"x", "hello", 400, "no_tls", ""},
         {"x", OK_A " --new " OK_B, 400, "several", "2"},
         {"x", "--blob=x:@/a/own.bin --lua-desync=fake:blob=x", 400, "file", "own.bin"},
@@ -1059,7 +1059,7 @@ TEST rows_tell_their_parts_and_their_refusal(void)
     memset(name, 'b', 200);
     name[200] = 0;
     put("two", "--lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multidisorder:pos=2,midsld");
-    put("ttl", BAD_AUTOTTL);
+    put("ttl", BAD_ARG);
     put(name, OK_A);
     ASSERT_EQ(86 + 3, list());
     const firc_strat_t *r = find("user:two");
@@ -1072,7 +1072,7 @@ TEST rows_tell_their_parts_and_their_refusal(void)
     r = find("user:ttl");
     ASSERT_EQ(0u, (unsigned)r->n_parts);
     ASSERT_STR_EQ("argument", r->code);
-    ASSERT_STR_EQ("ip_autottl", r->arg);
+    ASSERT_STR_EQ("tcp_nop_del", r->arg);
     ASSERT_STR_EQ("name", by_name(name)->code);
     ASSERT_STR_EQ(name, by_name(name)->arg);
     r = find("golden:1");
@@ -1096,7 +1096,7 @@ static int split(const char *text)
 TEST proposed_names_take_the_first_free_numbers(void)
 {
     put("strategy-1", OK_A);
-    put("strategy-3", BAD_AUTOTTL);
+    put("strategy-3", BAD_ARG);
     ASSERT_EQ(200, split("--lua-desync=multisplit:pos=1,71 --new --lua-desync=oob --new --lua-desync=multisplit:pos=1,72"));
     ASSERT_EQ(3u, (unsigned)found.n);
     ASSERT_STR_EQ("strategy-2", found.about[0].name);
@@ -1200,7 +1200,7 @@ TEST unchanged_directories_are_read_once(void)
     firc_strat_name_t *users = NULL;
     bool known = false;
     put("a", WITH_FILE);
-    put("b", BAD_AUTOTTL);
+    put("b", BAD_ARG);
     put_blob("own.bin", "abc");
     g_later = 10;
     for (int i = 0; i < 2; i++) {

@@ -30,7 +30,8 @@ enum { DSY_FIN = 1, DSY_SYN = 2, DSY_RST = 4, DSY_PSH = 8, DSY_ACK = 16, DSY_URG
 
 struct dsy_odd {
     int32_t ack;
-    uint8_t badsum, set, unset, ttl;
+    int16_t delta;
+    uint8_t badsum, set, unset, ttl, min, max;
 };
 
 struct dsy_stage {

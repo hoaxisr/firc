@@ -418,6 +418,8 @@ static void no_proof_and_a_decoy_that_may_arrive_loses(void) {
     } t[] = {
         {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4", 0},
         {"--lua-desync=fake:blob=fake_default_tls:badsum", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20:tcp_md5", 1},
         {"--lua-desync=hostfakesplit:ip_ttl=4", 0},
         {"--lua-desync=multisplit:pos=2 --lua-desync=fake:blob=fake_default_tls:ip_ttl=4", 0},
         {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4:tcp_md5", 1},
@@ -960,8 +962,11 @@ static int learned(struct dsy_mem *m, const char *name) {
     return dsymem_learned(m, DSY_TCP, name, wall_s(), &id);
 }
 
+static int g_listener_ttl = 64;
+
 static uint16_t start_listener(int *sfd) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(s, IPPROTO_IP, IP_TTL, &g_listener_ttl, sizeof g_listener_ttl);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     bind(s, (struct sockaddr *)&a, sizeof a);
     socklen_t l = sizeof a;
@@ -1349,7 +1354,7 @@ static int bounded_play_child(void) {
     struct dsy_profile prof;
     if (dsy_golden(1, &prof) != 0) return 5;
     uint64_t t0 = mono_ms();
-    int rc = dsyl_play_bounded(c, 0, dsy_clock(c), hello.b, hello.n, &prof);
+    int rc = dsyl_play_bounded(c, 0, &(struct dsy_dialed){.connected = dsy_clock(c)}, hello.b, hello.n, &prof);
     uint64_t took = mono_ms() - t0;
     printf("     bounded play: rc %d after %llu ms\n", rc, (unsigned long long)took);
     if (rc != -1) return 6;
@@ -1507,7 +1512,7 @@ static void skipped_strategy_reuses_the_connection(void) {
     in_a_child("skipped_strategy_reuses_the_connection", skipped_strategy_child);
 }
 
-static int skipped_lead_child(const char *text, int last, int wins) {
+static int lead_after_a_sweep(const char *text, int last, int wins, int leads) {
     int rc = load_alone(text);
     if (rc) return rc;
     int s;
@@ -1525,10 +1530,20 @@ static int skipped_lead_child(const char *text, int last, int wins) {
     for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == last && (int)t.wins == wins); i++) sleep_ms(50);
     dsylearn_stop();
     dsymem_rank(m, DSY_TCP, "new.test", order, DSY_MEM_MAX, wall_s());
+    int still = dsymem_own_leads(m, "new.test", 62, wall_s());
     dsymem_free(m);
     stop_listener(s);
     if (t.id != last || (int)t.wins != wins) return 7;
-    return order[0] == last ? 0 : 8;
+    return order[0] != (leads ? 0 : last) ? 8 : still != leads ? 9 : 0;
+}
+
+static int skipped_lead_child(const char *text, int last, int wins) { return lead_after_a_sweep(text, last, wins, 0); }
+
+static int unfit_lead_child(const char *text, int last, int wins) { return lead_after_a_sweep(text, last, wins, 1); }
+
+static int far_lead_child(const char *text, int last, int wins) {
+    g_listener_ttl = 56;
+    return lead_after_a_sweep(text, last, wins, 0);
 }
 
 static void user_slot(const char *what, int (*child)(const char *, int, int), const char *text, int last, int wins) {
@@ -1555,6 +1570,8 @@ static void learner_plays_a_user_slot(void) {
     user_slot("user_slot: a strategy skipped for this hello records no loss", user_slot_child, "--lua-desync=multidisorder:pos=-1:seqovl=600", 0, 1);
     user_slot("user_slot: a win without a proof is a loss when the decoy may arrive", unproven_child, "--lua-desync=fake:blob=fake_default_tls:badsum --lua-desync=multisplit:pos=7", 0, 1);
     user_slot("user_slot: a strategy the sweep skipped no longer leads", skipped_lead_child, "--lua-desync=multisplit:pos=1:repeats=150", 1, 1);
+    user_slot("user_slot: a strategy unfit for a near server still leads elsewhere", unfit_lead_child, "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7", 1, 1);
+    user_slot("learner_and_flow_open_the_same_socket: a far server gets its try", far_lead_child, "--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7", 1, 1);
 }
 
 static void the_learner_takes_no_answer_to_a_decoy(void) {

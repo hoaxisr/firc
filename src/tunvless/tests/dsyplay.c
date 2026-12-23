@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    uint32_t connected = dsy_clock(fd);
+    struct dsy_dialed at = {.connected = dsy_clock(fd)};
     int ttl = 57;
     socklen_t ttl_n = sizeof ttl;
     if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) return 1;
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
             off += (size_t)k;
         }
     } else {
-        rc = dsy_play(fd, mark, connected, flight, n, &p);
+        rc = dsy_play(fd, mark, &at, flight, n, &p);
     }
     if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &ttl_n) < 0) return 1;
     printf("ttl=%d\n", ttl);

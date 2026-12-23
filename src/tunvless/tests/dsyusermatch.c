@@ -437,7 +437,7 @@ static void tcp_filter_must_hold_443(void) {
 }
 
 static void refusals_name_the_token(void) {
-    refused("ip_autottl", "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:ip_autottl=-2", "ip_autottl=-2");
+    refused("tcp_nop_del", "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:tcp_nop_del", "tcp_nop_del");
     refused("oob", "--lua-desync=oob:urp=midsld:tcp_ts=-1000", "stage 1: oob is not supported");
     refused("fake without fooling", "--lua-desync=fake:blob=fake_default_tls:repeats=1 --lua-desync=multisplit:pos=1", "tcp_ts");
     refused("hostfakesplit without fooling", "--lua-desync=hostfakesplit:host=a.com", "tcp_ts");
@@ -1109,6 +1109,12 @@ static void odd_options_are_read(void) {
         {"tcp_ts=100000:tcp_flags_unset=ACK:tcp_flags_set=SYN", {.set = 2, .unset = 0x10}, ":tcp_flags_set=2:tcp_flags_unset=16",
          "syn"},
         {"tcp_md5:tcp_flags_set=URG", {.set = 0x20}, ":tcp_flags_set=32", ""},
+        {"ip_autottl=-2,3-20", {.delta = -2, .min = 3, .max = 20}, ":ip_autottl=-2,3-20", ""},
+        {"ip_autottl=-1,3-20", {.delta = -1, .min = 3, .max = 20}, ":ip_autottl=-1,3-20", ""},
+        {"ip_autottl=-2,5-5:ip_ttl=4", {.delta = -2, .min = 5, .max = 5, .ttl = 4}, ":ip_ttl=4:ip_autottl=-2,5-5", ""},
+        {"ip_autottl=-2,3-20:badsum", {.delta = -2, .min = 3, .max = 20, .badsum = 1}, ":badsum:ip_autottl=-2,3-20", ""},
+        {"ip_autottl=+5,3-255:tcp_md5", {.delta = 5, .min = 3, .max = 255}, ":ip_autottl=5,3-255", ""},
+        {"ip_autottl=-255,1-1", {.delta = -255, .min = 1, .max = 1}, ":ip_autottl=-255,1-1", ""},
     };
     uint64_t id[sizeof row / sizeof *row];
     for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
@@ -1121,7 +1127,8 @@ static void odd_options_are_read(void) {
         got = &u.prof.stage[0].odd;
         snprintf(w, sizeof w, "%s: its fields", row[i].arg);
         check(w, 1, got->ack == row[i].want.ack && got->badsum == row[i].want.badsum && got->set == row[i].want.set &&
-              got->unset == row[i].want.unset && got->ttl == row[i].want.ttl);
+              got->unset == row[i].want.unset && got->ttl == row[i].want.ttl && got->delta == row[i].want.delta &&
+              got->min == row[i].want.min && got->max == row[i].want.max);
         snprintf(w, sizeof w, "%s: its note", row[i].arg);
         check_str(w, row[i].note, said(&u));
         dsy_stage_canon(&u.prof.stage[0], canon, sizeof canon);
@@ -1146,6 +1153,20 @@ static void odd_options_that_do_not_help_are_refused(void) {
         {"ip_ttl=0", "stage 1: ip_ttl=0 out of 1..255"},
         {"ip_ttl=256", "stage 1: ip_ttl=256 out of 1..255"},
         {"ip_ttl", "stage 1: ip_ttl out of 1..255"},
+        {"ip_autottl=0,3-20", "stage 1: ip_autottl=0,3-20 reaches the server, which would read the decoy; the first number must be below 0"},
+        {"ip_autottl=2,3-20:ip_ttl=4", "stage 1: ip_autottl=2,3-20 reaches the server"},
+        {"ip_autottl=-2,3-20:tcp_seq=500", "stage 1: tcp_seq=500: the server keeps the decoy, an upload past 500 bytes is corrupted; use tcp_seq=-10000"},
+        {"ip_autottl", "stage 1: ip_autottl: takes delta,min-max as in -2,3-20"},
+        {"ip_autottl=-2", "stage 1: ip_autottl=-2: takes delta,min-max as in -2,3-20"},
+        {"ip_autottl=-2,3", "stage 1: ip_autottl=-2,3: takes delta,min-max"},
+        {"ip_autottl=-2,20-3", "stage 1: ip_autottl=-2,20-3: takes delta,min-max"},
+        {"ip_autottl=-2,0-20", "stage 1: ip_autottl=-2,0-20: takes delta,min-max"},
+        {"ip_autottl=-2,+3-20", "stage 1: ip_autottl=-2,+3-20: takes delta,min-max"},
+        {"ip_autottl=-2,3-+20", "stage 1: ip_autottl=-2,3-+20: takes delta,min-max"},
+        {"ip_autottl=-2,3-256", "stage 1: ip_autottl=-2,3-256: takes delta,min-max"},
+        {"ip_autottl=-256,3-20", "stage 1: ip_autottl=-256,3-20: takes delta,min-max"},
+        {"ip_autottl=,3-20", "stage 1: ip_autottl=,3-20: takes delta,min-max"},
+        {"ip_autottl=-2,3-20x", "stage 1: ip_autottl=-2,3-20x: takes delta,min-max"},
         {"tcp_flags_set=0x02", "stage 1: tcp_flags_set=0x02: 0x02 is not a flag, one of FIN SYN RST PSH ACK URG ECE CWR"},
         {"tcp_flags_unset=ACK,X", "stage 1: tcp_flags_unset=ACK,X: X is not a flag"},
         {"tcp_flags_unset=AC", "AC is not a flag"},
@@ -1201,7 +1222,7 @@ static void odd_options_that_do_not_help_are_refused(void) {
 }
 
 static void odd_fields_on_real_segments_are_refused(void) {
-    static const char *const args[] = {"badsum", "tcp_ack=5", "tcp_flags_set=SYN", "tcp_flags_unset=ACK", "ip_ttl=4"};
+    static const char *const args[] = {"badsum", "tcp_ack=5", "tcp_flags_set=SYN", "tcp_flags_unset=ACK", "ip_ttl=4", "ip_autottl=-2,3-20"};
     for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
         char text[200], why[120];
         snprintf(text, sizeof text, "--lua-desync=%s:pos=1:%s", i & 1 ? "multidisorder" : "multisplit", args[i]);
@@ -2537,7 +2558,7 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=oob:urp=midsld" SPLIT, "function", "oob"},
         {"--lua-desync=" SPLIT, "function", "--lua-desync="},
         {"--lua-desync=luaexec:code=desync.x=1" SPLIT, "function", "luaexec"},
-        {"--lua-desync=fake:blob=stun:tcp_md5:ip_autottl=-2,3-20" SPLIT, "argument", "ip_autottl"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:tcp_nop_del" SPLIT, "argument", "tcp_nop_del"},
         {"--lua-desync=fake:blob=stun:fool=my_fool" SPLIT, "argument", "fool"},
         {"--lua-desync=fake:blob=stun:ipfrag" SPLIT, "argument", "ipfrag"},
         {"--payloads=x" SPLIT, "argument", "--payloads"},
@@ -2553,6 +2574,8 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=fake:blob=stun:tcp_md5:tcp_flags_set=RST" SPLIT, "breaks", "tcp_flags_set=RST"},
         {"--lua-desync=fake:blob=stun:tcp_ts=5" SPLIT, "breaks", "tcp_ts=5"},
         {"--lua-desync=fake:blob=stun:ip_ttl=64" SPLIT, "breaks", "ip_ttl=64"},
+        {"--lua-desync=fake:blob=stun:ip_autottl=+1,3-20" SPLIT, "breaks", "ip_autottl=1,3-20"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:ip_autottl=-2" SPLIT, "value", "ip_autottl=-2"},
         {"--lua-desync=fake:blob=stun:tcp_ack=5:tcp_flags_set=PSH --lua-desync=multisplit:pos=1:badsum", "breaks", "badsum"},
         {"--lua-desync=drop", "breaks", "drop"},
         {"--lua-desync=multisplit:blob=stun:pos=2:tcp_md5", "breaks", "nodrop"},

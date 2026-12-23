@@ -1004,6 +1004,24 @@ case_learned_loss_goes_to_the_fallback() {
     ip netns exec dsd-s iptables -F INPUT
 }
 
+case_learned_strategy_without_a_ttl_goes_to_the_fallback() {
+    rm -f "$tmp/ln.bin"
+    mkdir -p "$tmp/guess"
+    printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7' >"$tmp/guess/guess"
+    DSY_STRATEGIES="$tmp/guess" "$PRE" "$tmp/ln.bin" near.test 62:w || skip "preload ln"
+    syn_counters
+    start_tun "$tmp/ln.bin" 4660 --desync-strategies "$tmp/guess" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    check "learned_strategy_without_a_ttl_goes_to_the_fallback: the reply comes by it" "srv:near.test from $DFB_SRC" "$(client near.test)"
+    stop_tun
+    check "learned_strategy_without_a_ttl_goes_to_the_fallback: the journal says why" 1 \
+        "$(grep -cxF 'tunvless[debug]: desync near.test: strategy user:guess skipped, the server answered with ttl 64' "$LOG")"
+    check "learned_strategy_without_a_ttl_goes_to_the_fallback: nothing else is played" "" "$(strategies_of near.test)"
+    check "learned_strategy_without_a_ttl_goes_to_the_fallback: one WAN and one fallback SYN" "1 1" "$(scount wansyn) $(scount dfbsyn)"
+    ip netns exec dsd-s iptables -F INPUT
+}
+
 case_learned_loss_with_fallback_down_continues_the_race() {
     rm -f "$tmp/lc.bin"
     "$PRE" "$tmp/lc.bin" cont.test 1 1 1 6:w || skip "preload lc"
@@ -2692,6 +2710,7 @@ CASES="$CASES silent_fallback_returns_to_the_race_on_one_connection refused_fall
 CASES="$CASES reset_fallback_returns_to_the_race budget_across_paths budget_exhausted_resets_by_20s"
 CASES="$CASES fallback_flows_hold_no_race_slot mid_flow_down_keeps_the_fallback_flow"
 CASES="$CASES learned_name_plays_its_strategy_on_the_wan learned_loss_goes_to_the_fallback"
+CASES="$CASES learned_strategy_without_a_ttl_goes_to_the_fallback"
 CASES="$CASES learned_loss_with_fallback_down_continues_the_race fallback_connect_failure_records_nothing"
 CASES="$CASES late_hello_unlearned_goes_by_the_fallback learned_connect_failure_goes_to_the_fallback"
 CASES="$CASES slow_fallback_connect_counts_against_its_trial learned_losses_onto_the_fallback_hold_no_race_slot"

@@ -81,13 +81,13 @@ int dsyc_plan_next(struct dsyc_plan *p, size_t *row, size_t *site) {
 
 void dsyc_plan_done(struct dsyc_plan *p, size_t row, size_t site, enum dsy_try_end end) {
     struct cell *c = &p->cell[row * p->sites + site];
-    int unsent = end == DSY_TRY_UNSENT && row && !c->won;
+    int held = end == DSY_TRY_UNSENT || end == DSY_TRY_UNFIT, unsent = held && row && !c->won;
     c->live--;
     p->live--;
     c->won += end == DSY_TRY_WON;
     c->tried += end == DSY_TRY_WON || end == DSY_TRY_LOST;
     c->unsent |= unsent;
-    c->noconn += end == DSY_TRY_NOCONN || (end == DSY_TRY_UNSENT && !unsent);
+    c->noconn += end == DSY_TRY_NOCONN || (held && !unsent);
 }
 
 enum dsyc_state dsyc_plan_state(const struct dsyc_plan *p, size_t row, size_t site, unsigned *opened, unsigned *tried) {
@@ -103,20 +103,21 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
                              const struct dsy_profile *prof, uint32_t *ms) {
     enum dsy_try_end end = DSY_TRY_UNSENT;
     struct dsyl_hello *hello = malloc(sizeof *hello);
+    struct dsy_dialed at = {0};
     int fd = -1;
     *ms = 0;
     if (hello && dsyl_tls_hello(host, hello) == 0) {
-        int err = dsyt_dial(stop_fd, 0, addr, port, &fd);
+        int err = dsyt_dial(stop_fd, 0, addr, port, prof && dsyttl_wanted(prof), &at, &fd);
         if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
     }
     if (fd >= 0) {
-        uint32_t connected = dsy_clock(fd);
         uint64_t t0 = dsyt_now_ms();
         const char *reason;
-        int rc = prof ? dsyl_play_bounded(fd, mark, connected, hello->b, hello->n, prof)
+        int rc = prof ? dsyl_play_bounded(fd, mark, &at, hello->b, hello->n, prof)
                       : dsyt_send_all(stop_fd, fd, hello->b, hello->n);
         int unsent = prof && (rc == DSY_ELOCAL || dsy_play_skipped(rc));
         if (rc == 0) rc = dsyt_reply(stop_fd, fd, hello, prof, &reason);
+        if (rc == DSY_ENOTTL) end = DSY_TRY_UNFIT;
         if (!unsent) end = rc == 1 ? DSY_TRY_WON : rc == -2 ? DSY_TRY_STOPPED : DSY_TRY_LOST;
         *ms = (uint32_t)(dsyt_now_ms() - t0);
         close(fd);

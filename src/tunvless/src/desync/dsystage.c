@@ -49,6 +49,7 @@ enum key {
     K_FLAGS_UNSET,
     K_BADSUM,
     K_IP_TTL,
+    K_AUTOTTL,
     K_PAYLOAD,
     K_DIR,
     K_TAG,
@@ -92,7 +93,7 @@ static const struct {
     {"tcp_nop_del", SENDERS, K_REFUSED},
     {"badsum", SENDERS, K_BADSUM},
     {"ip_ttl", SENDERS, K_IP_TTL},
-    {"ip_autottl", SENDERS, K_REFUSED},
+    {"ip_autottl", SENDERS, K_AUTOTTL},
     {"fool", SENDERS, K_REFUSED},
     {"ipfrag", SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT)), K_REFUSED},
     {"strategy", ANY, K_TAG},
@@ -708,6 +709,19 @@ static const struct {
 } flags[] = {{"FIN", DSY_FIN}, {"SYN", DSY_SYN}, {"RST", DSY_RST}, {"PSH", DSY_PSH}, {"PUSH", DSY_PSH},
              {"ACK", DSY_ACK}, {"URG", DSY_URG}, {"ECE", DSY_ECE}, {"CWR", DSY_CWR}};
 
+static int set_autottl(struct dsy_stage *s, const struct arg *a, const struct dsy_say *to) {
+    const char *end = a->v + a->n, *min = a->n ? memchr(a->v, ',', a->n) : NULL;
+    const char *max = min ? memchr(min + 1, '-', (size_t)(end - min - 1)) : NULL;
+    long delta, lo, hi;
+    if (!max || min[1] == '+' || max[1] == '+' || num(a->v, (size_t)(min - a->v), -255, 255, &delta) || num(min + 1, (size_t)(max - min - 1), 1, 255, &lo) ||
+        num(max + 1, (size_t)(end - max - 1), lo, 255, &hi))
+        return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s: takes delta,min-max as in -2,3-20", a->len > 60 ? 60 : (int)a->len, a->key);
+    s->odd.delta = (int16_t)delta;
+    s->odd.min = (uint8_t)lo;
+    s->odd.max = (uint8_t)hi;
+    return 0;
+}
+
 static int set_flags(const struct arg *a, uint8_t *out, const struct dsy_say *to) {
     for (const char *p = a->v, *end = a->v + a->n; p < end;) {
         size_t n = 0, i = 0;
@@ -787,6 +801,7 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
             return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s out of 1..255", a->len > 40 ? 40 : (int)a->len, a->key);
         s->odd.ttl = (uint8_t)v;
         break;
+    case K_AUTOTTL: return set_autottl(s, a, to);
     case K_PAYLOAD: return payload_arg(a, to);
     case K_DIR: break;
     }
@@ -1053,6 +1068,11 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
     if (s->odd.set) add_num(k, ":tcp_flags_set=", s->odd.set);
     if (s->odd.unset) add_num(k, ":tcp_flags_unset=", s->odd.unset);
     if (s->odd.ttl) add_num(k, ":ip_ttl=", s->odd.ttl);
+    if (s->odd.min) {
+        char v[24];
+        snprintf(v, sizeof v, "%d,%d-%d", s->odd.delta, s->odd.min, s->odd.max);
+        add_text(k, ":ip_autottl=", v);
+    }
 }
 
 static int drawn(const struct dsy_profile *p, int i) {

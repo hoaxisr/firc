@@ -9,6 +9,7 @@
 #include "../src/desync/dsyframe.h"
 #include "../src/desync/dsyhello.h"
 #include "../src/desync/dsyplan.h"
+#include "../src/desync/dsyttl.h"
 #include "../src/desync/dsyuser.h"
 #include "../src/lib/osrand.h"
 
@@ -139,6 +140,7 @@ static int play(const struct dsy_profile *p, const struct hello *hi, uint32_t sn
     t.snd_nxt = 1000000;
     t.rcv_nxt = 2000000;
     t.tsval = 3000000;
+    t.tsecr = 5000000;
     t.ts_ok = (uint8_t)hi->ts;
     t.ttl = 64;
     t.window = (uint16_t)hi->window;
@@ -146,6 +148,7 @@ static int play(const struct dsy_profile *p, const struct hello *hi, uint32_t sn
     t.snd_mss = snd_mss;
     t.snd_cwnd = 10;
     int rc = dsy_plan_build(&h, p, &pl);
+    if (!rc) dsyttl_settle(&pl, &h, 56);
     return rc ? rc : dsy_emit(&t, &pl, &h, &to);
 }
 
@@ -174,9 +177,8 @@ static int option_at(const uint8_t *f, int kind) {
     return 0;
 }
 
-static int named_at(const uint8_t *f, int i) {
-    int ts = option_at(f, 8);
-    return i == 4 || i == 5 || i == 10 || i == 11 || i == 36 || i == 37 || (ts && i >= ts + 6 && i < ts + 10);
+static int named_at(int i) {
+    return i == 4 || i == 5 || i == 10 || i == 11 || i == 36 || i == 37;
 }
 
 static uint32_t be32(const uint8_t *b) { return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
@@ -194,13 +196,12 @@ static const char *differs(const struct spec *want, const uint8_t *a, const uint
         return why;
     }
     for (size_t i = 0; i < n; i++) {
-        int kind = named_at(a, (int)i) ? NAMED : a[i] == b[i] ? FIXED : RANDOM;
+        int kind = named_at((int)i) ? NAMED : a[i] == b[i] ? FIXED : RANDOM;
         if (kind == want->kind[i] && (kind != FIXED || a[i] == want->v[i])) continue;
         snprintf(why, sizeof why, "byte %zu: kind %d value %02x, zapret2 has kind %d value %02x", i, kind, a[i],
                  want->kind[i], want->v[i]);
         return why;
     }
-    if (option_at(a, 8) && be32(a + option_at(a, 8) + 6)) return "TSecr is not zero";
     if (!sums_to_ffff(sum16(a, 20, 0))) return "IP checksum is wrong";
     if (tcp_sum_holds(a, n) == want->bad_sum) return want->bad_sum ? "TCP checksum is right" : "TCP checksum is wrong";
     return NULL;
@@ -679,7 +680,7 @@ static void one_frame(struct spec *f, const char *want) {
     play(&u.prof, &hellos[0], 1448, 0x7a, &rb);
     f->n = ra.len[1];
     for (int i = 0; i < f->n; i++) {
-        f->kind[i] = (uint8_t)(named_at(ra.b[1], i) ? NAMED : (i >= 54 && i < 70) || (i >= 72 && i != 81) ? RANDOM : FIXED);
+        f->kind[i] = (uint8_t)(named_at(i) ? NAMED : (i >= 54 && i < 70) || (i >= 72 && i != 81) ? RANDOM : FIXED);
         f->v[i] = f->kind[i] == FIXED ? ra.b[1][i] : 0;
     }
     check(want, 1, differs(f, ra.b[1], rb.b[1], f->n) == NULL);

@@ -52,7 +52,7 @@ int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_
 int dsymem_rank(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *order, int cap, uint64_t now_s);
 void dsymem_record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                    uint32_t latency_ms, const char *reason, uint64_t now_s);
-void dsymem_skipped(struct dsy_mem *m, uint8_t id, uint64_t now_s);
+void dsymem_skipped(struct dsy_mem *m, uint8_t id, int unfit, uint64_t now_s);
 int dsymem_own_leads(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s);
 void dsymem_record_host(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                         uint32_t latency_ms, const char *reason, uint64_t now_s);

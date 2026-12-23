@@ -7,7 +7,7 @@
 
 #define DSYC_SITE_LIVE 2
 
-enum dsy_try_end { DSY_TRY_WON, DSY_TRY_LOST, DSY_TRY_NOCONN, DSY_TRY_UNSENT, DSY_TRY_STOPPED };
+enum dsy_try_end { DSY_TRY_WON, DSY_TRY_LOST, DSY_TRY_NOCONN, DSY_TRY_UNSENT, DSY_TRY_UNFIT, DSY_TRY_STOPPED };
 
 enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
                              const struct dsy_profile *prof, uint32_t *ms);

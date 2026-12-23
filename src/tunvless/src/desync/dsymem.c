@@ -43,6 +43,8 @@ struct entry {
 
 #define DSYMEM_ACT_MAX 64
 
+#define UNFIT_MAX 5
+
 struct dsy_mem {
     pthread_mutex_t mu;
     pthread_mutex_t save_mu;
@@ -59,6 +61,7 @@ struct dsy_mem {
     uint64_t ident[DSY_MEM_MAX];
     int nident;
     uint64_t own_at[DSY_USER_MAX];
+    uint8_t unfit[DSY_USER_MAX];
     int max_conc;
     int total_active;
     struct { char sni[264]; int n; } act[DSYMEM_ACT_MAX];
@@ -142,6 +145,7 @@ void dsymem_clear(struct dsy_mem *m) {
     }
     m->count = 0;
     memset(m->own_at, 0, sizeof m->own_at);
+    memset(m->unfit, 0, sizeof m->unfit);
     for (size_t i = 0; i < m->nbuckets; i++) m->buckets[i] = -1;
     m->dirty = 1;
     m->dirty_gen++;
@@ -208,6 +212,7 @@ static size_t current_route(const struct dsy_mem *m, const struct entry *e);
 
 static void own_rescan(struct dsy_mem *m) {
     memset(m->own_at, 0, sizeof m->own_at);
+    memset(m->unfit, 0, sizeof m->unfit);
     for (size_t i = 0; i < m->count; i++) {
         const struct entry *e = m->ent[i];
         if (!current_route(m, e)) continue;
@@ -310,13 +315,15 @@ static void live_verdict(struct entry *e, uint8_t id, int success, int was_ok) {
 }
 
 static void own_seen(struct dsy_mem *m, uint8_t id, uint64_t now_s) {
-    if (id >= OWN_FIRST && now_s > m->own_at[id - OWN_FIRST]) m->own_at[id - OWN_FIRST] = now_s;
+    if (id < OWN_FIRST) return;
+    m->unfit[id - OWN_FIRST] = 0;
+    if (now_s > m->own_at[id - OWN_FIRST]) m->own_at[id - OWN_FIRST] = now_s;
 }
 
-void dsymem_skipped(struct dsy_mem *m, uint8_t id, uint64_t now_s) {
-    if (!m || id >= DSY_MEM_MAX) return;
+void dsymem_skipped(struct dsy_mem *m, uint8_t id, int unfit, uint64_t now_s) {
+    if (!m || id < OWN_FIRST || id >= DSY_MEM_MAX) return;
     pthread_mutex_lock(&m->mu);
-    own_seen(m, id, now_s);
+    if (!unfit || ++m->unfit[id - OWN_FIRST] >= UNFIT_MAX) own_seen(m, id, now_s);
     pthread_mutex_unlock(&m->mu);
 }
 
