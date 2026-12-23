@@ -14,7 +14,7 @@ const PASTE = `--filter-tcp=443 --filter-l7=tls --hostlist=/opt/etc/nfqws2/user.
 --new
 --in-range=-s1 --lua-desync=multisplit:pos=2
 --new
---filter-udp=443 --lua-desync=fake:blob=fake_default_quic
+--filter-udp=443 --lua-desync=multisplit:pos=1
 --new
 --lua-desync=hostfakesplit:host=google.com:tcp_ts=-1000`;
 
@@ -63,7 +63,7 @@ test.describe("The dialog that adds strategies", () => {
     await expect(ui.candidate(4)).toContainText("Нужен файл tls_sochi.bin");
     await expect(ui.candidate(5)).toContainText("Стратегия №5");
     await expect(ui.candidate(5)).toContainText("Меняет входящие пакеты. firc так не умеет");
-    await expect(ui.candidate(6)).toContainText("Для QUIC, появится позже");
+    await expect(ui.candidate(6)).toContainText("Для QUIC multisplit ничего не делает");
     await expect(ui.candidate(7)).toContainText("Такая же уже есть: Golden №5");
     for (const n of [1, 2, 3]) await expect(ui.tick(n)).toBeChecked();
     for (const n of [4, 5, 6, 7]) {
@@ -496,6 +496,71 @@ test.describe("The dialog that adds strategies", () => {
     await expect(add).toHaveAttribute("aria-disabled", "false");
   });
 
+  const QUIC =
+    "--filter-udp=443 --lua-desync=fake:blob=fake_default_quic:repeats=6 --lua-desync=udplen:increment=8";
+
+  test("a QUIC strategy is marked, checked against its own row and added", async ({ page }) => {
+    const ui = await setup(page, { locale: "ru" });
+    await paste(ui, `${cuts(1)} --new ${QUIC}`);
+    const badge = (n: number) => ui.candidate(n).locator("[data-quic]");
+    await expect(badge(1)).toHaveCount(0);
+    await expect(badge(2)).toHaveText("QUIC");
+    await expect(ui.candidate(2)).toContainText(
+      "поддельное приветствие, 6 раз, пакет длиннее на 8 байт",
+    );
+    await ui.dialog.getByLabel("Ещё сайт").fill("example.com");
+    await ui.dialog.getByLabel("Ещё сайт").press("Enter");
+    await ui.main.click();
+    await finish(ui, "Проверить снова");
+    await expect(ui.base).toHaveCount(2);
+    await expect(ui.base.nth(0).locator("td.c")).toHaveText([
+      "закрыт",
+      "закрыт",
+      "открывается и так",
+    ]);
+    await expect(ui.base.nth(0).locator("[data-quic]")).toHaveCount(0);
+    await expect(ui.base.nth(1).locator("[data-quic]")).toHaveCount(1);
+    await expect(ui.base.nth(1).locator("td.c")).toHaveText([
+      "закрыт или без HTTP/3",
+      "закрыт или без HTTP/3",
+      "без HTTP/3",
+    ]);
+    await expect(cellsOf(ui, 2)).toHaveText(["3 из 3", "не открыла", "–"]);
+    await ui.candidate(2).locator("input.name").fill("udp");
+    await calm(page);
+    await addButton(ui).click();
+    await expect(ui.section.locator('[data-strategy-row="user:udp"] [data-quic]')).toHaveCount(1);
+    await expect(
+      ui.section.locator('[data-strategy-row="user:strategy-1"] [data-quic]'),
+    ).toHaveCount(0);
+  });
+
+  test("a paste of QUIC only has no row for HTTPS", async ({ page }) => {
+    const ui = await setup(page);
+    await paste(ui, QUIC);
+    await ui.main.click();
+    await finish(ui);
+    await expect(ui.base).toHaveCount(1);
+    await expect(ui.base).toHaveAttribute("data-check-baseline", "quic");
+  });
+
+  test("more QUIC ticks than its places say how many to take away", async ({ page }) => {
+    const udp = (n: number) => `--filter-udp=443 --lua-desync=udplen:increment=${n}`;
+    const own = Array.from({ length: 7 }, (_, i) => ({ name: `q-${i}`, text: udp(20 + i) }));
+    const ui = await setup(page, { locale: "ru", own });
+    await paste(ui, [udp(1), udp(2), udp(3), cuts(1)].join(" --new "));
+    await expect(ui.dialog.locator("[data-too-many]")).toHaveCount(0);
+    await expect(ui.dialog.locator("[data-too-many-quic]")).toHaveText(
+      "Своих стратегий для QUIC может быть не больше 8, свободно 1. Снимите 2 галочки",
+    );
+    await expect(addButton(ui)).toHaveAttribute("aria-disabled", "true");
+    for (const n of [1, 2]) await ui.candidate(n).locator("label").first().click();
+    await expect(ui.dialog.locator("[data-too-many-quic]")).toHaveCount(0);
+    await addButton(ui).click();
+    await expect(ui.dialog).toHaveCount(0);
+    expect(ui.asked("POST", "/strategies")[0].body.strategies).toHaveLength(2);
+  });
+
   test("more ticks than free places say how many to take away", async ({ page }) => {
     const own = Array.from({ length: 30 }, (_, i) => ({
       name: `own-${i}`,
@@ -810,11 +875,14 @@ test.describe("The dialog that adds strategies", () => {
       ui.daemon.shown = {
         ...ui.daemon.shown,
         state,
-        sites: ["youtube.com", "rutracker.org"].map((host) => ({ host, ...cell("closed", 0, 3) })),
+        sites: ["youtube.com", "rutracker.org"].map((host) => ({
+          host,
+          tcp: cell("closed", 0, 3),
+        })),
         rows: [
-          { n: 1, cells: [cell("end", 3, 3), wait] },
-          { n: 2, cells: [cell("noconn", 0, 1), wait] },
-          { n: 3, cells: [wait, wait] },
+          { n: 1, proto: "tcp", cells: [cell("end", 3, 3), wait] },
+          { n: 2, proto: "tcp", cells: [cell("noconn", 0, 1), wait] },
+          { n: 3, proto: "tcp", cells: [wait, wait] },
         ],
       };
       await expect(ui.summary).toHaveText(text);
@@ -957,7 +1025,7 @@ test.describe("The dialog that adds strategies", () => {
         state = "stopped";
         return { status: 204 };
       }
-      const site = { host: "rutracker.org", state: "closed", opened: 0, tried: 3 };
+      const site = { host: "rutracker.org", tcp: { state: "closed", opened: 0, tried: 3 } };
       return {
         status: 200,
         body: {

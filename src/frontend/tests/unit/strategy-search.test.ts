@@ -84,7 +84,7 @@ const view = (extra: Json = {}): Json => ({
   done: 120,
   total: 270,
   leftS: 300,
-  sites: [{ host: "a.ru", state: "closed", opened: 0, tried: 3 }],
+  sites: [{ host: "a.ru", tcp: { state: "closed", opened: 0, tried: 3 } }],
   pick: [],
   rows: [],
   ...extra,
@@ -235,7 +235,9 @@ describe("the search for strategies", () => {
     const search = await opened();
     search.site = " https://Rutracker.org/forum ";
     search.set = "full";
-    answers["GET /strategy-check"] = view({ sites: [{ host: "rutracker.org", state: "wait" }] });
+    answers["GET /strategy-check"] = view({
+      sites: [{ host: "rutracker.org", tcp: { state: "wait" } }],
+    });
     await search.start();
     assert.deepStrictEqual(asked("POST", "/strategy-check")[0].body, {
       sites: ["rutracker.org"],

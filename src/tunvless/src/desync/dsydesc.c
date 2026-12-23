@@ -98,14 +98,47 @@ static void add_stage(struct parts *to, const struct dsy_stage *s) {
         break;
     case DSY_TCPSEG: add_text(to, "raw", "tcpseg"); break;
     case DSY_DROP: add_text(to, "raw", "drop"); break;
+    default: break;
     }
     if (cuts && overlaps(s, &h)) add_text(to, "overlap", s->seqovl);
     free(b);
 }
 
+static void add_number(struct parts *to, const char *kind, int v) {
+    char n[16];
+    snprintf(n, sizeof n, "%d", v);
+    add_text(to, kind, n);
+}
+
+static void add_udp_stage(struct parts *to, const struct dsy_stage *s) {
+    if (s->kind == DSY_FAKE) {
+        uint8_t *b = malloc(DSY_BLOB_MAX);
+        struct dsy_hello h = hello_of(s, b);
+        add_fake(to, s, &h);
+        free(b);
+    }
+    if (s->kind == DSY_UDPLEN) add_number(to, "pad", s->grow);
+    if (s->kind == DSY_SEND && !s->frag) add_text(to, "raw", "send");
+    if (s->frag) add_number(to, s->frag_disorder ? "fragback" : "frag", s->frag);
+    if (s->repeats > 1) add_number(to, "times", s->repeats);
+    if (s->kind == DSY_DROP) add_text(to, "raw", "drop");
+}
+
+static int fragments_all(const struct dsy_profile *p) {
+    int cut = 0, dropped = 0;
+    for (int i = 0; i < p->nstages; i++) {
+        cut |= p->stage[i].kind == DSY_SEND && p->stage[i].frag;
+        dropped |= p->stage[i].kind == DSY_DROP;
+    }
+    return cut && dropped;
+}
+
 int dsy_describe(const struct dsy_profile *p, struct dsy_part *out, size_t cap) {
     struct parts to = {out, cap, 0};
-    for (int i = 0; i < p->nstages; i++) add_stage(&to, &p->stage[i]);
+    int cut = p->proto == DSY_QUIC && fragments_all(p);
+    for (int i = 0; i < p->nstages; i++)
+        if (p->proto == DSY_TCP) add_stage(&to, &p->stage[i]);
+        else if (!cut || p->stage[i].kind != DSY_DROP) add_udp_stage(&to, &p->stage[i]);
     return (int)to.n;
 }
 

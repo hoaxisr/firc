@@ -117,7 +117,7 @@ static void state(const char *what, size_t k, enum dsy_cand_state want, const ch
 }
 
 static void shape(const char *what, const struct dsy_user *u, const char *want) {
-    static const char *const kinds[] = {"?", "fake", "multisplit", "multidisorder", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "drop"};
+    static const char *const kinds[] = {"?", "fake", "multisplit", "multidisorder", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "drop", "send", "udplen"};
     char got[600] = "";
     size_t k = 0;
     for (int i = 0; i < u->prof.nstages; i++) {
@@ -217,7 +217,11 @@ static void forum_paste_gives_a_quic_and_a_tls_candidate(void) {
                "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld",
                2))
         return;
-    state("forum paste", 0, DSY_CAND_QUIC, "quic_later", "");
+    state("forum paste", 0, DSY_CAND_OK, "", "");
+    check("forum paste: the first is for quic", DSY_QUIC, cand[0].u.prof.proto);
+    shape("forum paste: quic stages", &cand[0].u, "fake fake_default_tls");
+    check("forum paste: quic repeats", 6, cand[0].u.prof.stage[0].repeats);
+    check("forum paste: the second is for tls", DSY_TCP, cand[1].u.prof.proto);
     state("forum paste", 1, DSY_CAND_OK, "", "");
     shape("forum paste: stages", &cand[1].u, "fake fake_default_tls; multisplit 1,midsld");
     check("forum s0 ts", -1000, cand[1].u.prof.stage[0].tcp_ts);
@@ -327,8 +331,8 @@ static void the_protocol_filter_is_read(void) {
     check("l7 list with tls taken", 0, parse("--filter-l7=http,tls --lua-desync=multisplit:pos=6", &u));
     check_str("l7 list pos", "6", u.prof.stage[0].pos);
     check("l7 tlsx is not tls", -1, parse("--filter-l7=tlsx --lua-desync=multisplit:pos=6", &u));
-    check("udp only refused", -1, parse("--filter-udp=443 --lua-desync=fake:blob=fake_default_tls:repeats=6", &u));
-    check_str("udp only code", "quic_later", u.code);
+    check("udp only taken", 0, parse("--filter-udp=443 --lua-desync=fake:blob=fake_default_tls:repeats=6", &u));
+    check("udp only is for quic", DSY_QUIC, u.prof.proto);
 }
 
 static void payload_filters_the_stages_after_it(void) {
@@ -663,7 +667,7 @@ static void a_long_payload_list_is_read_whole(void) {
             "--payload=http_req");
     refused("no empty in it",
             "--payload=http_req,http_reply,quic_initial,stun,discord_ip_discovery,wireguard_initiation --lua-desync=multisplit:pos=2",
-            "for quic");
+            "no stage acts on the tls hello");
     refused("a cut word is no empty",
             "--payload=http_req,http_reply,quic_initial,stun,dht,empty_ack --lua-desync=multisplit:pos=2",
             "unknown name empty_ack");
@@ -1388,8 +1392,8 @@ static void a_section_for_other_traffic_is_no_tls_strategy(void) {
                  {"--filter-l7=http", DSY_CAND_REFUSED, "http", "--filter-l7=http"},
                  {"--filter-l7=unknown", DSY_CAND_REFUSED, "no_tls", "--filter-l7=unknown"},
                  {"--filter-l7=tls --filter-l7=http", DSY_CAND_REFUSED, "http", "--filter-l7=http"},
-                 {"--filter-udp=443", DSY_CAND_QUIC, "quic_later", ""},
-                 {"--filter-l7=quic", DSY_CAND_QUIC, "quic_later", ""},
+                 {"--filter-udp=443", DSY_CAND_REFUSED, "no_quic", "multisplit"},
+                 {"--filter-l7=quic", DSY_CAND_REFUSED, "no_quic", "multisplit"},
                  {"--filter-udp=443 --filter-l7=stun", DSY_CAND_REFUSED, "argument", "--filter-udp=443"},
                  {"--filter-udp 5000", DSY_CAND_REFUSED, "argument", "--filter-udp=5000"},
                  {"--filter-icmp=8", DSY_CAND_REFUSED, "argument", "--filter-icmp=8"},
@@ -2469,7 +2473,7 @@ static void conf_quotes_and_backslashes(void) {
         check_u64("conf_quotes_and_backslashes", want, u.ident);
     }
     if (holds("each conf value is a section of its own", "A=\"--filter-udp=443 --lua-desync=fake:blob=stun\"\nB=\"--payload\"\nC=\"--lua-desync=multisplit:pos=3\"", 2)) {
-        state("each conf value is a section of its own", 0, DSY_CAND_QUIC, "quic_later", "");
+        shape("each conf value is a section of its own: quic", &cand[0].u, "fake stun");
         shape("each conf value is a section of its own", &cand[1].u, "multisplit 3");
     }
 }
@@ -2525,6 +2529,221 @@ static void nothing_to_split(void) {
     if (holds("nfqws1_is_named beside nfqws2", "--lua-desync=multisplit:pos=1 --new --dpi-desync=fake", 2)) state("nfqws1_is_named", 1, DSY_CAND_REFUSED, "nfqws1", "--dpi-desync");
 }
 
+#define UDP "--filter-udp=443 --lua-desync="
+
+static void quic_section_gives_a_quic_strategy(void) {
+    static const char stock[] =
+        "NFQWS_ARGS_QUIC=\"--filter-udp=443 --filter-l7=quic,discord,stun,wireguard,dht --blob=quic_initial:@/opt/etc/nfqws2/blobs/quic_initial.bin "
+        "--payload=stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2 --payload=all "
+        "--in-range=a --lua-desync=circular:fails=2:time=300:udp_out=4:udp_in=1:nld=2 --in-range=x --payload=quic_initial "
+        "--lua-desync=fake:blob=quic_initial:repeats=11:strategy=1 --lua-desync=send:ipfrag:ipfrag_pos_udp=88:dir=out:strategy=2 "
+        "--lua-desync=drop:strategy=2\"";
+    if (!holds("quic_section_gives_a_quic_strategy", stock, 2)) return;
+    for (size_t i = 0; i < 2; i++) {
+        state("quic_section_gives_a_quic_strategy", i, DSY_CAND_OK, "", "");
+        check("quic_section_gives_a_quic_strategy: protocol", DSY_QUIC, cand[i].u.prof.proto);
+        check("quic_section_gives_a_quic_strategy: the stun stage is named", 1, strstr(said(&cand[i].u), "stun,discord_ip_discovery") != NULL);
+    }
+    shape("quic_section_gives_a_quic_strategy: 1", &cand[0].u, "fake quic_initial");
+    shape("quic_section_gives_a_quic_strategy: 2", &cand[1].u, "send ; drop ");
+    check("quic_section_gives_a_quic_strategy: the cut", 88, cand[1].u.prof.stage[0].frag);
+}
+
+static void stages_alone_tell_their_protocol(void) {
+    static const struct { const char *text; int proto; } row[] = {
+        {"--payload=quic_initial --lua-desync=fake:blob=stun", DSY_QUIC},
+        {"--lua-desync=fake:blob=fake_default_quic:repeats=6", DSY_QUIC},
+        {"--lua-desync=fake:blob=quic_initial --lua-desync=udplen:increment=2", DSY_QUIC},
+        {"--lua-desync=udplen:increment=8", DSY_QUIC},
+        {"--lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop", DSY_QUIC},
+        {"--lua-desync=fake:blob=stun:payload=quic_initial", DSY_QUIC},
+        {"--lua-desync=fake:blob=fake_default_quic:tcp_md5 --lua-desync=multisplit:pos=1", DSY_TCP},
+        {"--filter-tcp=443 --lua-desync=fake:blob=fake_default_quic:tcp_md5" SPLIT, DSY_TCP},
+        {"--payload=tls_client_hello,quic_initial --lua-desync=multisplit:pos=1", DSY_TCP},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) check(row[i].text, row[i].proto, parsed(row[i].text, row[i].text).prof.proto);
+}
+
+static void unfooled_quic_fake_is_accepted(void) {
+    struct dsy_user u = parsed("unfooled_quic_fake_is_accepted", UDP "fake:blob=fake_default_tls");
+    shape("unfooled_quic_fake_is_accepted", &u, "fake fake_default_tls");
+    check_str("unfooled_quic_fake_is_accepted: no note", "", said(&u));
+}
+
+static void autottl_before_an_answer_is_a_note(void) {
+    struct dsy_user u = parsed("autottl_before_an_answer_is_a_note", UDP "fake:blob=stun:repeats=6:ip_autottl=-2,3-20"),
+                    plain = parsed("the same without it", UDP "fake:blob=stun:repeats=6");
+    check_str("autottl_before_an_answer_is_a_note", "full_ttl ip_autottl=-2,3-20", said(&u));
+    check("autottl_before_an_answer_is_a_note: no ttl", 0, u.prof.stage[0].odd.ttl);
+    check_u64("autottl_before_an_answer_is_a_note: the same strategy", plain.ident, u.ident);
+}
+
+static void udplen_min_max_and_negative(void) {
+    struct dsy_stage s = parsed("udplen defaults", UDP "udplen").prof.stage[0];
+    check("udplen grows by 2", 2, s.grow);
+    s = parsed("udplen in full", UDP "udplen:increment=16:min=100:max=1300:pattern=0x0102:pattern_offset=1").prof.stage[0];
+    check("udplen increment", 16, s.grow);
+    check("udplen min", 100, s.min);
+    check("udplen max", 1300, s.max);
+    check("udplen offset", 1, s.skip);
+    check_str("udplen pattern", "0x0102", s.fill);
+    s = parsed("udplen shrinks what is no hello", UDP "udplen:increment=-8:max=500 --lua-desync=fake:blob=stun").prof.stage[0];
+    check("udplen negative", -8, s.grow);
+    refused("udplen shrinks the hello", UDP "udplen:increment=-8", "udplen cuts the first packet");
+    refused("udplen shrinks one size of a hello", UDP "udplen:increment=-8:min=1232:max=1232 --lua-desync=fake:blob=stun", "udplen cuts the first packet");
+    refused("udplen changes no hello", UDP "udplen:increment=8:max=500", "changes nothing in the first packet");
+    refused("udplen by nothing", UDP "udplen:increment=0", "changes nothing in the first packet");
+    refused("udplen over a datagram", UDP "udplen:increment=1473", "increment=1473");
+    parsed("udplen of the shortest hello", UDP "udplen:increment=8:max=1200");
+}
+
+static void what_no_quic_hello_survives_is_refused(void) {
+    refused("quic: dropped", UDP "fake:blob=stun --lua-desync=drop", "the first packet is dropped and never sent");
+    refused("quic: a real packet that dies", UDP "send:ip_ttl=3 --lua-desync=drop", "ip_ttl=3: the first packet does not reach the server");
+    refused("quic: a cut that is no multiple of 8", UDP "send:ipfrag:ipfrag_pos_udp=12 --lua-desync=drop", "ipfrag_pos_udp=12");
+    refused("quic: a cut at 0", UDP "send:ipfrag:ipfrag_pos_udp=0 --lua-desync=drop", "ipfrag_pos_udp=0");
+    refused("quic: a wrong checksum", UDP "fake:blob=stun:badsum", "badsum");
+    refused("quic: another way to cut", UDP "send:ipfrag=mine --lua-desync=drop", "ipfrag=mine");
+    refused("quic: a decoy over a datagram", UDP "fake:blob=reasm_data", "blob=reasm_data");
+    refused("quic: too many copies", UDP "fake:blob=stun:repeats=260 --lua-desync=fake:blob=stun:repeats=260", "more than 300 packets");
+    check_str("quic: a tls function is left out", "no_effect multisplit", said(&(struct dsy_user[]){parsed("quic: beside a decoy", UDP "multisplit:pos=1 --lua-desync=fake:blob=stun")}[0]));
+}
+
+static void a_quic_decoy_takes_nothing_from_a_tls_hello(void) {
+    static const char *const live = "--filter-udp=443 \"--lua-desync=luaexec:code=desync.x=tls_mod(fake_default_tls,'%s',desync.reasm_data)\" --lua-desync=%s";
+    static const struct {
+        const char *mods, *stage, *said;
+        uint8_t left;
+    } row[] = {{"dupsid", "fake:blob=x", "no_effect dupsid", 0},
+               {"padencap", "fake:blob=x", "no_effect padencap", 0},
+               {"rnd,dupsid,padencap", "fake:blob=x", "no_effect dupsid; no_effect padencap", DSY_RND},
+               {"padencap", "udplen:increment=8:pattern=x", "no_effect padencap", 0}};
+    struct dsy_user u;
+    char text[300];
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        snprintf(text, sizeof text, live, row[i].mods, row[i].stage);
+        u = parsed(text, text);
+        check_str(row[i].mods, row[i].said, said(&u));
+        check(row[i].mods, row[i].left, u.prof.stage[0].mods | u.prof.stage[0].fill_mods);
+        check("split", 0, split(text));
+        check("split state", DSY_CAND_OK, cand[0].state);
+    }
+    u = parsed("tls_mod of the stage", UDP "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=vk.com");
+    check("tls_mod of the stage", DSY_RND, u.prof.stage[0].mods);
+    check_str("tls_mod of the stage: the name", "vk.com", u.prof.stage[0].sni);
+}
+
+static void out_range_of_a_quic_stage(void) {
+    static const char *const always[] = {"a", "-n4", "-d10", "<n5", "n1-", "d1-d8", "-b5888", "b1200-", "-s0", "-p0"},
+                             *const some[] = {"-n1", "<n2", "n2-", "n4-", "-b5887", "b1201-", "-b1200", "n2-n3"},
+                             *const never[] = {"x", "-x", "n5-", "<n1", "b5889-", "-b1199", "s1-", "<s0"};
+    uint64_t plain = parsed("no range", UDP "fake:blob=stun --lua-desync=udplen:increment=8").ident;
+    char text[200], note[60];
+    for (size_t i = 0; i < sizeof always / sizeof *always; i++) {
+        struct dsy_user u;
+        snprintf(text, sizeof text, "--filter-udp=443 --lua-desync=fake:blob=stun --out-range=%s --lua-desync=udplen:increment=8", always[i]);
+        u = parsed(text, text);
+        check_u64(text, plain, u.ident);
+        snprintf(note, sizeof note, "first_only %s", always[i]);
+        check_str(text, i ? note : "", said(&u));
+    }
+    for (size_t i = 0; i < sizeof some / sizeof *some; i++) {
+        struct dsy_user u;
+        snprintf(text, sizeof text, "--filter-udp=443 --lua-desync=fake:blob=stun --out-range=%s --lua-desync=udplen:increment=8", some[i]);
+        u = parsed(text, text);
+        check(text, 1, u.ident != plain);
+        check(text, 1, u.prof.stage[1].out.from != 0);
+        check_str(text, "", said(&u));
+    }
+    check("two ranges are two strategies", 1,
+          parsed("-n1", "--filter-udp=443 --out-range=-n1 --lua-desync=udplen:increment=8").ident !=
+              parsed("-n2", "--filter-udp=443 --out-range=-n2 --lua-desync=udplen:increment=8").ident);
+    for (size_t i = 0; i < sizeof never / sizeof *never; i++) {
+        snprintf(text, sizeof text, "--filter-udp=443 --out-range=%s --lua-desync=udplen:increment=8", never[i]);
+        if (!holds(text, text, 1)) continue;
+        snprintf(note, sizeof note, "--out-range=%s", never[i]);
+        state(text, 0, DSY_CAND_REFUSED, "no_quic", note);
+    }
+    refused("the second datagram dropped", "--filter-udp=443 --lua-desync=fake:blob=stun --out-range=n2- --lua-desync=drop", "the first packet is dropped");
+    refused("the second datagram cut", "--filter-udp=443 --lua-desync=fake:blob=stun --out-range=n2- --lua-desync=udplen:increment=-8", "udplen cuts the first packet");
+}
+
+static void send_has_no_payload_of_its_own(void) {
+    struct dsy_user u = parsed("send_has_no_payload_of_its_own", UDP "send:ipfrag:payload=tls_client_hello --lua-desync=drop");
+    shape("send_has_no_payload_of_its_own", &u, "send ; drop ");
+    check_str("send_has_no_payload_of_its_own: note", "no_effect payload", said(&u));
+    check("send_has_no_payload_of_its_own: no filter either", DSY_QUIC,
+          parsed("without a filter", "--payload=quic_initial --lua-desync=send:ipfrag:payload=tls_client_hello --lua-desync=drop").prof.proto);
+}
+
+static void a_refused_quic_section_says_why(void) {
+    static const struct { const char *text, *code, *arg; } row[] = {
+        {UDP "fake:blob=stun:strategy=99", "number", "strategy=99"},
+        {UDP "circular --lua-desync=fake:blob=stun:strategy=2", "gap", "1"},
+        {UDP "circular --lua-desync=fake:blob=stun", "gap", "1"},
+        {UDP "learn --lua-desync=fake:blob=stun", "gap", "1"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:strategy=99" SPLIT, "number", "strategy=99"},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        if (!holds(row[i].text, row[i].text, 1)) continue;
+        state(row[i].text, 0, DSY_CAND_REFUSED, row[i].code, row[i].arg);
+        check(row[i].text, i < 4 ? DSY_QUIC : DSY_TCP, cand[0].u.prof.proto);
+    }
+}
+
+static void a_refused_text_keeps_its_protocol(void) {
+    static const struct { const char *text; int proto; } row[] = {
+        {"--filter-udp=443 --filter-l7=quic --nosuch --lua-desync=fake:blob=stun", DSY_QUIC},
+        {"--nosuch --filter-udp=443 --lua-desync=fake:blob=stun", DSY_QUIC},
+        {"--filter-udp=443 --blob=a:0xzz --lua-desync=fake:blob=a", DSY_QUIC},
+        {"--filter-udp=443 --payload=~quic_initial --lua-desync=fake:blob=stun", DSY_QUIC},
+        {"--filter-udp=443 --filter-l3=ipv6 --lua-desync=fake:blob=stun", DSY_QUIC},
+        {"--payload=quic_initial --lua-desync=fake:blob=stun:strategy=99", DSY_QUIC},
+        {"--filter-udp=443 --lua-desync=fake:blob=stun --new --filter-udp=443 --lua-desync=udplen:increment=8", DSY_QUIC},
+        {"--filter-udp=443 --lua-desync=fake:blob=stun --new --lua-desync=multisplit:pos=1", DSY_TCP},
+        {"--filter-tcp=443 --nosuch --lua-desync=multisplit:pos=1", DSY_TCP},
+        {"--nosuch --lua-desync=multisplit:pos=1", DSY_TCP},
+        {"--filter-l3=ipv6 --lua-desync=multisplit:pos=1", DSY_TCP},
+    };
+    struct dsy_user u;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        check(row[i].text, -1, parse(row[i].text, &u));
+        check(row[i].text, row[i].proto, u.prof.proto);
+        if (split(row[i].text) || ncand != 1) continue;
+        check(row[i].text, DSY_CAND_REFUSED, cand[0].state);
+        check(row[i].text, row[i].proto, cand[0].u.prof.proto);
+    }
+}
+
+static void a_plan_over_the_store_names_the_store(void) {
+    static const uint8_t big[8192] = {1};
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "one.bin", big, sizeof big);
+    dsy_files_from(dir);
+    parsed("one long pattern", UDP "udplen:increment=8:pattern=one.bin");
+    parsed("two long patterns", UDP "udplen:increment=1:pattern=one.bin --lua-desync=udplen:increment=1:pattern=one.bin");
+    refused("three long patterns", UDP "udplen:increment=1:pattern=one.bin --lua-desync=udplen:increment=1:pattern=one.bin --lua-desync=udplen:increment=1:pattern=one.bin",
+            "more than 32 KB of decoys and padding");
+    files_drop(dir);
+    dsy_files_from(NULL);
+    parsed("40 copies of a datagram", UDP "send:repeats=40");
+    refused("100 copies of a datagram", UDP "send:repeats=100", "more than 300 packets or 128 KB for one datagram");
+}
+
+static void quic_and_tls_strategies_never_are_the_same(void) {
+    char why[160] = "";
+    struct dsy_user own = parsed("a quic decoy", UDP "fake:blob=stun");
+    check("a quic strategy is judged by the rules of its protocol", 0, dsy_profile_sane(&own.prof, why, sizeof why));
+    check_str("with nothing to say", "", why);
+    check("a decoy alone for quic is not the one for tls", 1,
+          parsed("for quic", UDP "drop:payload=http_req --lua-desync=fake:blob=stun:repeats=2").ident != parsed("for tls", "--lua-desync=fake:blob=stun:tcp_md5:repeats=2" SPLIT).ident);
+    check("a cut elsewhere is another strategy", 1,
+          parsed("cut at 8", UDP "send:ipfrag --lua-desync=drop").ident != parsed("cut at 16", UDP "send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop").ident);
+    check_u64("the default cut is the same as 8", parsed("cut at none", UDP "send:ipfrag --lua-desync=drop").ident,
+              parsed("cut at 8", UDP "send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop").ident);
+}
+
 static void ports_of_a_section(void) {
     if (holds("port_8443_is_taken_with_a_note", "--filter-tcp=8443,2053 --lua-desync=multisplit:pos=1", 1)) {
         state("port_8443_is_taken_with_a_note", 0, DSY_CAND_OK, "", "");
@@ -2533,9 +2752,10 @@ static void ports_of_a_section(void) {
     if (holds("port_80_is_http", "--filter-tcp=80 --lua-desync=multisplit:pos=1", 1)) state("port_80_is_http", 0, DSY_CAND_REFUSED, "http", "--filter-tcp=80");
     check_str("443 among others needs no note", "", noted("--filter-tcp=8443,443 --lua-desync=multisplit:pos=1"));
     if (holds("udp_443_section_is_quic", "--filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=quic_initial:repeats=11", 1))
-        state("udp_443_section_is_quic", 0, DSY_CAND_QUIC, "quic_later", "");
+        shape("udp_443_section_is_quic", &cand[0].u, "fake quic_initial");
     if (holds("udp_443_rotation", "--filter-udp=443 --lua-desync=circular --lua-desync=fake:blob=stun:strategy=1 --lua-desync=send:ipfrag:strategy=2 --lua-desync=drop:strategy=2", 2)) {
-        state("udp_443_rotation", 1, DSY_CAND_QUIC, "quic_later", "");
+        state("udp_443_rotation", 1, DSY_CAND_OK, "", "");
+        shape("udp_443_rotation", &cand[1].u, "send ; drop ");
         check_str("udp_443_rotation: text", "--filter-udp=443 --lua-desync=send:ipfrag:strategy=2 --lua-desync=drop:strategy=2", cand[1].text);
     }
     if (holds("udp_stun_is_refused", "--filter-udp=3478 --filter-l7=stun --lua-desync=fake:blob=stun", 1))
@@ -2583,7 +2803,7 @@ static void every_code_names_its_token(void) {
         {"--payload=tls_server_hello --lua-desync=multisplit:pos=1", "no_tls", "--payload=tls_server_hello"},
         {"--lua-desync=multisplit:pos=1:payload=stun", "no_tls", "payload=stun"},
         {"--out-range=x --lua-desync=multisplit:pos=1", "no_tls", "--out-range=x"},
-        {"--payload=quic_initial --lua-desync=fake:blob=stun", "quic_later", "--payload=quic_initial"},
+        {"--filter-udp=443 --payload=tls_client_hello --lua-desync=fake:blob=stun", "no_quic", "--payload=tls_client_hello"},
         {"--payload=http_req --lua-desync=fake:blob=stun", "http", "--payload=http_req"},
         {"--lua-desync=fake:blob=stun:payload=http_req", "http", "payload=http_req"},
         {"--lua-desync=circular --lua-desync=multisplit:strategy=2", "gap", "1"},
@@ -2601,11 +2821,11 @@ static void every_code_names_its_token(void) {
         {"\"--lua-desync=luaexec:code=desync.x=tls_mod(fake_default_tls,'rnd'):code=desync.y=tls_mod(fake_default_tls,'rnd')\"" SPLIT, "value", "code"},
         {"--lua-desync=multisplit:pos=1:repeats=151", "other", ""},
     };
-    static const char *const all[] = {"incoming", "handshake", "function", "argument", "file",   "nfqws1", "breaks",   "no_tls", "quic_later",
+    static const char *const all[] = {"incoming", "handshake", "function", "argument", "file",   "nfqws1", "breaks",   "no_tls", "no_quic",
                                       "http",     "gap",       "number",   "stages",   "hex_long", "value",  "text_long", "other", "same", "several"};
     size_t used = 0;
     for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
-        enum dsy_cand_state want = !strcmp(row[i].code, "file") ? DSY_CAND_FILE : !strcmp(row[i].code, "quic_later") ? DSY_CAND_QUIC : DSY_CAND_REFUSED;
+        enum dsy_cand_state want = !strcmp(row[i].code, "file") ? DSY_CAND_FILE : DSY_CAND_REFUSED;
         struct dsy_user u;
         if (holds(row[i].text, row[i].text, 1)) state(row[i].text, 0, want, row[i].code, row[i].arg);
         check(row[i].text, -1, parse(row[i].text, &u));
@@ -2635,17 +2855,17 @@ static void one_stage_refuses_its_candidate_alone(void) {
     state("one_stage_refuses_its_candidate_alone", 2, DSY_CAND_OK, "", "");
 }
 
-static void a_bad_definition_refuses_every_tls_candidate(void) {
-    if (!holds("a_bad_definition_refuses_every_tls_candidate",
+static void a_bad_definition_refuses_every_candidate(void) {
+    if (!holds("a_bad_definition_refuses_every_candidate",
                "--blob=a:0x0 --blob=b:0x00 --blob=c:0xz --lua-desync=multisplit:pos=1 --new --filter-udp=443 --lua-desync=fake:blob=stun --new "
                "--lua-desync=fake:blob=b:tcp_md5" SPLIT,
                3))
         return;
-    state("a_bad_definition_refuses_every_tls_candidate", 0, DSY_CAND_REFUSED, "value", "0x0");
-    state("a_bad_definition_refuses_every_tls_candidate", 1, DSY_CAND_QUIC, "quic_later", "");
-    state("a_bad_definition_refuses_every_tls_candidate", 2, DSY_CAND_REFUSED, "value", "0x0");
-    check_str("a_bad_definition_refuses_every_tls_candidate: it is in the text", "--blob=a:0x0 --lua-desync=multisplit:pos=1", cand[0].text);
-    check_str("a_bad_definition_refuses_every_tls_candidate: so are those after it",
+    state("a_bad_definition_refuses_every_candidate", 0, DSY_CAND_REFUSED, "value", "0x0");
+    state("a_bad_definition_refuses_every_candidate", 1, DSY_CAND_REFUSED, "value", "0x0");
+    state("a_bad_definition_refuses_every_candidate", 2, DSY_CAND_REFUSED, "value", "0x0");
+    check_str("a_bad_definition_refuses_every_candidate: it is in the text", "--blob=a:0x0 --lua-desync=multisplit:pos=1", cand[0].text);
+    check_str("a_bad_definition_refuses_every_candidate: so are those after it",
               "--blob=a:0x0 --blob=b:0x00 --lua-desync=fake:blob=b:tcp_md5" SPLIT, cand[2].text);
 }
 
@@ -2993,7 +3213,7 @@ static void other_ways_to_set_a_variable(void) {
 
 static void quic_behind_both_port_filters(void) {
     if (holds("quic_behind_both_port_filters", "--filter-tcp=443 --filter-udp=443 --filter-l7=quic --lua-desync=fake:blob=stun", 1))
-        state("quic_behind_both_port_filters", 0, DSY_CAND_QUIC, "quic_later", "");
+        state("quic_behind_both_port_filters", 0, DSY_CAND_OK, "", "");
     if (holds("tls and quic behind both", "--filter-tcp=443 --filter-udp=443 --filter-l7=tls,quic --lua-desync=multisplit:pos=1", 1))
         state("tls and quic behind both", 0, DSY_CAND_OK, "", "");
     if (holds("quic of another udp port", "--filter-tcp=443 --filter-udp=50000 --filter-l7=quic --lua-desync=fake:blob=stun", 1))
@@ -3013,7 +3233,7 @@ static void an_apostrophe_in_a_comment_opens_nothing(void) {
 
 static void every_state_keeps_to_16_kb(void) {
     static const char *const stages[] = {"--lua-desync=multisplit:pos=1", "--lua-desync=fake:blob=my:tcp_md5", "--filter-udp=443 --lua-desync=fake:blob=stun"};
-    static const enum dsy_cand_state want[] = {DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_QUIC};
+    static const enum dsy_cand_state want[] = {DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_OK};
     static char text[2 * DSY_USER_TEXT_MAX];
     for (size_t i = 0; i < 3; i++) {
         size_t n = print(text, "%s --hostlist-domains=", stages[i]);
@@ -3311,11 +3531,24 @@ int main(void) {
     crlf_nbsp_and_long_dash();
     an_open_quote_refuses_the_paste();
     nothing_to_split();
+    quic_section_gives_a_quic_strategy();
+    stages_alone_tell_their_protocol();
+    unfooled_quic_fake_is_accepted();
+    autottl_before_an_answer_is_a_note();
+    udplen_min_max_and_negative();
+    what_no_quic_hello_survives_is_refused();
+    a_quic_decoy_takes_nothing_from_a_tls_hello();
+    out_range_of_a_quic_stage();
+    send_has_no_payload_of_its_own();
+    a_refused_quic_section_says_why();
+    a_refused_text_keeps_its_protocol();
+    a_plan_over_the_store_names_the_store();
+    quic_and_tls_strategies_never_are_the_same();
     ports_of_a_section();
     every_code_names_its_token();
     a_stage_that_never_sees_an_answer_is_no_incoming();
     one_stage_refuses_its_candidate_alone();
-    a_bad_definition_refuses_every_tls_candidate();
+    a_bad_definition_refuses_every_candidate();
     equal_candidate_is_same();
     several_are_refused_as_one_strategy();
     candidate_129_is_an_error();

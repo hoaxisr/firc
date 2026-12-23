@@ -971,19 +971,26 @@ static void two_rows_of_one_ident_rejected(void) {
     unlink(tpath);
 }
 
-static void quic_rows_ignore_the_idents(void) {
+static void quic_rows_follow_their_ident(void) {
     tmp_path();
     struct dsy_mem *m = dsymem_new(0);
     set_ids(m, 64, SV, U1, U2);
-    feed(m, "q.com", 46, 1, 0, 10);
-    qfeed(m, "q.com", 46, 1, 10);
+    qfeed(m, "q.com", 3, 0, 10);
+    qfeed(m, "q.com", 62, 1, 10);
     check("saved", 0, dsymem_save_due(m, tpath, 0, 20, 1));
     dsymem_free(m);
-    struct dsy_mem *r = load_as(64, SV + 1, U1, U2);
-    checkf("tcp row of a changed ident dropped", 0.5, score(r, "q.com", 46));
+    struct dsy_mem *r = load_as(64, SV, U2, U1);
     double sc = -1;
-    dsymem_peek(r, DSY_QUIC, "q.com", 46, &sc, 20);
-    checkf("quic row at the same id kept", 2.0 / 3, sc);
+    dsymem_peek(r, DSY_QUIC, "q.com", 3, &sc, 20);
+    checkf("the built-in quic row stays", 1.0 / 3, sc);
+    dsymem_peek(r, DSY_QUIC, "q.com", 63, &sc, 20);
+    checkf("the own quic row moved with its file", 2.0 / 3, sc);
+    dsymem_peek(r, DSY_QUIC, "q.com", 62, &sc, 20);
+    checkf("and left its old slot", 0.5, sc);
+    dsymem_free(r);
+    r = load_as(64, SV, U1 + 100, U2);
+    dsymem_peek(r, DSY_QUIC, "q.com", 62, &sc, 20);
+    checkf("a changed file starts anew", 0.5, sc);
     dsymem_free(r);
     unlink(tpath);
 }
@@ -1416,9 +1423,9 @@ static void an_expired_win_does_not_share_losses(void) {
 static void an_expired_closed_host_starts_afresh(void) {
     struct dsy_mem *m = dsymem_new(0);
     for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "shut.example", id, 0, 100);
-    check("closed before expiry", 1, dsymem_closed(m, "shut.example", DSY_QCAT_MAX, 100));
+    check("closed before expiry", 1, dsymem_closed(m, "shut.example", 100));
     qfeed(m, "shut.example", 3, 0, 101 + DSYMEM_TTL_S);
-    check("one new loss does not close it again", 0, dsymem_closed(m, "shut.example", DSY_QCAT_MAX, 101 + DSYMEM_TTL_S));
+    check("one new loss does not close it again", 0, dsymem_closed(m, "shut.example", 101 + DSYMEM_TTL_S));
     struct dsy_top t[2];
     memset(t, 0xff, sizeof t);
     check("listed", 1, (long)dsymem_recent(m, t, 2, 101 + DSYMEM_TTL_S));
@@ -1594,36 +1601,32 @@ static void quic_probe_slots_are_their_own(void) {
 static void closed_when_every_quic_id_failed(void) {
     struct dsy_mem *m = dsymem_new(0);
     for (int id = 0; id < DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
-    check("id 24 untried: open", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 100));
+    check("id 24 untried: open", 0, dsymem_closed(m, "c.example", 100));
     qfeed(m, "c.example", DSY_QCAT_MAX, 0, 100);
-    check("every id failed: closed", 1, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 100));
-    check("case folded", 1, dsymem_closed(m, "C.Example", DSY_QCAT_MAX, 100));
+    check("every id failed: closed", 1, dsymem_closed(m, "c.example", 100));
+    check("case folded", 1, dsymem_closed(m, "C.Example", 100));
     for (int id = 1; id <= DSY_QCAT_MAX; id++) qfeed(m, "z.example", id, 0, 100);
-    check("id 0 untried: open", 0, dsymem_closed(m, "z.example", DSY_QCAT_MAX, 100));
+    check("id 0 untried: open", 0, dsymem_closed(m, "z.example", 100));
     for (int id = 0; id <= DSY_QCAT_MAX; id++) feed(m, "t.example", id, 0, 0, 100);
-    check("tcp losses never close", 0, dsymem_closed(m, "t.example", DSY_QCAT_MAX, 100));
+    check("tcp losses never close", 0, dsymem_closed(m, "t.example", 100));
     struct dsy_top t[8];
     size_t n = dsymem_recent(m, t, 8, 100);
     int tcp_closed = -1;
     for (size_t i = 0; i < n; i++)
         if (strcmp(t[i].host, "t.example") == 0) tcp_closed = t[i].closed;
     check("a tcp row with every id lost is not closed", 0, tcp_closed);
-    check("unknown host open", 0, dsymem_closed(m, "u.example", DSY_QCAT_MAX, 100));
-    for (int id = 0; id < DSY_MEM_MAX; id++) qfeed(m, "w.example", id, 0, 100);
-    check("every slot failed: closed over the whole table", 1, dsymem_closed(m, "w.example", DSY_MEM_MAX - 1, 100));
-    check("ncat past the table is refused", 0, dsymem_closed(m, "w.example", DSY_MEM_MAX, 100));
-    check("negative ncat is refused", 0, dsymem_closed(m, "w.example", -1, 100));
+    check("unknown host open", 0, dsymem_closed(m, "u.example", 100));
     qfeed(m, "c.example", 7, 1, 101);
-    check("one win reopens", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 101));
+    check("one win reopens", 0, dsymem_closed(m, "c.example", 101));
     dsymem_free(m);
 }
 
 static void closed_expires_by_real_clock(void) {
     struct dsy_mem *m = dsymem_new(0);
     for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "e.example", id, 0, 100);
-    check("closed at the TTL", 1, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 100 + DSYMEM_TTL_S));
-    check("open past the TTL", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 101 + DSYMEM_TTL_S));
-    check("closed with a clock behind the stamp", 1, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 50));
+    check("closed at the TTL", 1, dsymem_closed(m, "e.example", 100 + DSYMEM_TTL_S));
+    check("open past the TTL", 0, dsymem_closed(m, "e.example", 101 + DSYMEM_TTL_S));
+    check("closed with a clock behind the stamp", 1, dsymem_closed(m, "e.example", 50));
     dsymem_free(m);
 }
 
@@ -1936,12 +1939,10 @@ static void sweep_quic_has_25_ids(void) {
         snprintf(sni, sizeof sni, "h%d.net", i);
         qfeed(m, sni, 7, 1, 10);
     }
-    qfeed(m, "q.com", 30, 1, 10);
-    qfeed(m, "q.com", 30, 1, 10);
     qfeed(m, "q.com", 3, 1, 10);
     uint8_t id = 99;
     check("quic learned", 1, dsymem_learned(m, DSY_QUIC, "q.com", 10, &id));
-    check("quic learned id within the quic catalogue", 3, id);
+    check("quic learned id", 3, id);
     uint8_t want[DSY_MEM_MAX];
     int n = 0;
     want[n++] = 3;
@@ -2057,37 +2058,37 @@ static void clear_and_afresh_forget_last_loser(void) {
 static void fb_silent_closes_until_a_win_epoch_or_clear(void) {
     struct dsy_mem *m = dsymem_new(0);
     dsymem_epoch_token(m, "a");
-    check("open before", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 100));
+    check("open before", 0, dsymem_closed(m, "s.example", 100));
     dsymem_fb_silent(m, "S.Example", 100);
-    check("closed by the flag", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 100));
-    check("another name stays open", 0, dsymem_closed(m, "www.s.example", DSY_QCAT_MAX, 100));
+    check("closed by the flag", 1, dsymem_closed(m, "s.example", 100));
+    check("another name stays open", 0, dsymem_closed(m, "www.s.example", 100));
     check("a slotless entry is not listed", 0, (int)dsymem_keys(m, 100));
     qfeed(m, "s.example", 3, 0, 101);
-    check("a quic loss keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    check("a quic loss keeps it", 1, dsymem_closed(m, "s.example", 101));
     feed(m, "s.example", 0, 1, 5, 101);
-    check("a tcp win keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    check("a tcp win keeps it", 1, dsymem_closed(m, "s.example", 101));
     dsymem_record_learn(m, DSY_QUIC, "s.example", 4, 0, 0, "silent", 101, 1);
-    check("a learner loss keeps it", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 101));
+    check("a learner loss keeps it", 1, dsymem_closed(m, "s.example", 101));
     qfeed(m, "s.example", 3, 1, 102);
-    check("a live quic win lifts it", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 102));
+    check("a live quic win lifts it", 0, dsymem_closed(m, "s.example", 102));
     dsymem_fb_silent(m, "s.example", 103);
-    check("closed again", 1, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 103));
+    check("closed again", 1, dsymem_closed(m, "s.example", 103));
     dsymem_record_learn(m, DSY_QUIC, "s.example", 5, 1, 0, "ok", 103, 0);
-    check("a learner quic win lifts it", 0, dsymem_closed(m, "s.example", DSY_QCAT_MAX, 103));
+    check("a learner quic win lifts it", 0, dsymem_closed(m, "s.example", 103));
     dsymem_fb_silent(m, "e.example", 104);
     dsymem_epoch_token(m, "b");
-    check("hidden by the new route", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 104));
+    check("hidden by the new route", 0, dsymem_closed(m, "e.example", 104));
     dsymem_epoch_token(m, "a");
-    check("an epoch change lifts it for good", 0, dsymem_closed(m, "e.example", DSY_QCAT_MAX, 104));
+    check("an epoch change lifts it for good", 0, dsymem_closed(m, "e.example", 104));
     dsymem_fb_silent(m, "c.example", 105);
     dsymem_clear(m);
-    check("a clear lifts it", 0, dsymem_closed(m, "c.example", DSY_QCAT_MAX, 105));
+    check("a clear lifts it", 0, dsymem_closed(m, "c.example", 105));
     dsymem_fb_silent(m, "r1.example", 106);
     qfeed(m, "r2.example", 2, 0, 106);
     dsymem_fb_silent(m, "r2.example", 106);
     dsymem_fb_silent_reset(m);
-    check("a reset lifts the first", 0, dsymem_closed(m, "r1.example", DSY_QCAT_MAX, 106));
-    check("a reset lifts the second", 0, dsymem_closed(m, "r2.example", DSY_QCAT_MAX, 106));
+    check("a reset lifts the first", 0, dsymem_closed(m, "r1.example", 106));
+    check("a reset lifts the second", 0, dsymem_closed(m, "r2.example", 106));
     check("the second keeps its slots", 1, (int)dsymem_keys(m, 106));
     dsymem_free(m);
 }
@@ -2098,8 +2099,8 @@ static void fb_silent_is_not_saved(void) {
     qfeed(m, "kept.example", 2, 0, 100);
     dsymem_fb_silent(m, "kept.example", 100);
     dsymem_fb_silent(m, "bare.example", 100);
-    check("both closed", 2, dsymem_closed(m, "kept.example", DSY_QCAT_MAX, 100) +
-                               dsymem_closed(m, "bare.example", DSY_QCAT_MAX, 100));
+    check("both closed", 2, dsymem_closed(m, "kept.example", 100) +
+                               dsymem_closed(m, "bare.example", 100));
     check("only the entry with slots is listed", 1, (int)dsymem_keys(m, 100));
     tmp_path();
     check("saved", 0, dsymem_save_due(m, tpath, 0, 100, 1));
@@ -2107,8 +2108,8 @@ static void fb_silent_is_not_saved(void) {
     m = dsymem_new(0);
     check("loaded", 0, dsymem_load(m, tpath, 100));
     check("one entry came back", 1, (int)dsymem_count(m));
-    check("its flag did not", 0, dsymem_closed(m, "kept.example", DSY_QCAT_MAX, 100));
-    check("the bare name is open", 0, dsymem_closed(m, "bare.example", DSY_QCAT_MAX, 100));
+    check("its flag did not", 0, dsymem_closed(m, "kept.example", 100));
+    check("the bare name is open", 0, dsymem_closed(m, "bare.example", 100));
     dsymem_free(m);
     unlink(tpath);
 }
@@ -2206,13 +2207,14 @@ static void fb_silent_never_evicts(void) {
     dsymem_fb_silent(m, "b.example", 200);
     check("the learned name is kept", 1, dsymem_learned(m, DSY_QUIC, "a.example", 200, &id));
     check("with its id", 3, id);
-    check("the new name got no room", 0, dsymem_closed(m, "b.example", DSY_QCAT_MAX, 200));
+    check("the new name got no room", 0, dsymem_closed(m, "b.example", 200));
     dsymem_fb_silent(m, "a.example", 201);
-    check("a held name still takes the flag", 1, dsymem_closed(m, "a.example", DSY_QCAT_MAX, 201));
+    check("a held name still takes the flag", 1, dsymem_closed(m, "a.example", 201));
     dsymem_free(m);
 }
 
-static void users(int n) {
+static void own_files(int tls, int quic) {
+    int n = tls + quic;
     char dir[] = "/tmp/dsymemXXXXXX";
     char path[64];
     dsystrat_load_dir(NULL);
@@ -2224,16 +2226,38 @@ static void users(int n) {
     for (int pass = 0; pass < 2; pass++) {
         if (pass) check("own strategies loaded", n, dsystrat_load_dir(dir));
         for (int i = 0; i < n; i++) {
-            snprintf(path, sizeof path, "%s/u%02d", dir, i);
+            snprintf(path, sizeof path, "%s/%c%02d", dir, i < tls ? 'u' : 'v', i);
             FILE *f = pass ? NULL : fopen(path, "w");
             if (f) {
-                fprintf(f, "--lua-desync=multisplit:pos=%d", 7 + i);
+                fprintf(f, i < tls ? "--lua-desync=multisplit:pos=%d" : "--filter-udp=443 --lua-desync=udplen:increment=%d", 7 + i);
                 fclose(f);
             }
             if (pass) unlink(path);
         }
     }
     rmdir(dir);
+}
+
+static void users(int n) { own_files(n, 0); }
+
+static void name_closes_after_every_quic_id_failed(void) {
+    for (int own = 0; own <= 8; own += 8) {
+        own_files(2, own);
+        struct dsy_mem *m = dsymem_new(0);
+        uint8_t order[DSY_MEM_MAX];
+        int n = dsymem_rank(m, DSY_QUIC, "all.example", order, DSY_MEM_MAX, 100), foreign = 0;
+        check("quic closing: every quic slot is ranked", 25 + own, n);
+        for (int i = 0; i < n; i++) foreign += order[i] > DSY_QCAT_MAX && order[i] < 64;
+        check("quic closing: no tls slot is ranked", 0, foreign);
+        if (own) check_mem("quic closing: the untried own ones go behind the plain hello", ((uint8_t[]){0, 64, 65}), order, 3);
+        for (int i = 0; i + 1 < n; i++) qfeed(m, "all.example", order[i], 0, 100);
+        check("quic closing: one left", 0, dsymem_closed(m, "all.example", 100));
+        qfeed(m, "all.example", order[n - 1], 0, 100);
+        check("quic closing: none left", 1, dsymem_closed(m, "all.example", 100));
+        check("quic closing: tls ranks no quic slot", 64, dsymem_rank(m, DSY_TCP, "all.example", order, DSY_MEM_MAX, 100));
+        dsymem_free(m);
+    }
+    own_files(0, 0);
 }
 
 static void check_rank(const char *what, struct dsy_mem *m, const char *sni, const uint8_t *want, int n, uint64_t t) {
@@ -2326,6 +2350,31 @@ static void a_skipped_user_slot_no_longer_leads(void) {
     users(0);
 }
 
+static void a_quic_strategy_that_never_plays_keeps_no_name_open(void) {
+#define NAME "a_quic_strategy_that_never_plays_keeps_no_name_open"
+    own_files(1, 2);
+    struct dsy_mem *m = dsymem_new(0);
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
+    qfeed(m, "c.example", 63, 0, 100);
+    check(NAME ": one untried", 0, dsymem_closed(m, "c.example", 100));
+    dsymem_skipped(m, 64, 1, 100);
+    check(NAME ": it cannot be played", 1, dsymem_closed(m, "c.example", 100));
+    for (int i = 0; i < 300; i++) {
+        dsymem_skipped(m, 64, 1, 100);
+        if (!dsymem_closed(m, "c.example", 100)) check(NAME ": however often it is skipped", -1, i);
+    }
+    qfeed(m, "other.example", 64, 0, 100);
+    check(NAME ": it was played on another name, so it can be here", 0, dsymem_closed(m, "c.example", 100));
+    dsymem_skipped(m, 64, 1, 100);
+    dsymem_clear(m);
+    for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
+    qfeed(m, "c.example", 63, 0, 100);
+    check(NAME ": forgotten with the memory", 0, dsymem_closed(m, "c.example", 100));
+    dsymem_free(m);
+    own_files(0, 0);
+#undef NAME
+}
+
 static void a_user_slot_unfit_five_times_in_a_row_no_longer_leads(void) {
 #define NAME "a_user_slot_unfit_five_times_in_a_row_no_longer_leads"
     struct dsy_mem *m = dsymem_new(0);
@@ -2413,7 +2462,7 @@ static void won_counts_a_win_that_no_longer_leads(void) {
     feed(m, "c.com", 7, 1, 0, 14);
     feed(m, "d.com", 62, 1, 0, 15);
     feed(m, "e.com", 63, 1, 0, 16);
-    qfeed(m, "q.com", 3, 1, 17);
+    qfeed(m, "q.com", 64, 1, 17);
     dsymem_owns(m, 62, 1, &o, 20);
     check("own stats: tried on three names", 3, (long)o.tried);
     check("own stats: won on two", 2, (long)o.won);
@@ -2428,8 +2477,9 @@ static void won_counts_a_win_that_no_longer_leads(void) {
     check("own stats: both at once, the first", 3, (long)two[0].tried);
     check("own stats: both at once, the second", 1, (long)two[1].tried);
     check_str("own stats: both at once, its name", "e.com", two[1].names[0]);
-    dsymem_owns(m, 3, 1, &o, 20);
-    check("own stats: a quic win is not a tcp one", 0, (long)o.tried);
+    dsymem_owns(m, 64, 1, &o, 20);
+    check("own stats: a quic strategy counts too", 1, (long)o.won);
+    check_str("own stats: its name", "q.com", o.names[0]);
     dsymem_clear(m);
     dsymem_owns(m, 62, 1, &o, 20);
     check("own stats: nothing after a clear", 0, (long)(o.tried + o.won) + o.nnames);
@@ -2565,7 +2615,7 @@ int main(void) {
     a_changed_silver_ident_drops_its_row();
     a_row_of_an_unnamed_slot_is_dropped();
     two_rows_of_one_ident_rejected();
-    quic_rows_ignore_the_idents();
+    quic_rows_follow_their_ident();
     a_v3_file_loads_empty_and_is_rewritten_as_v4();
     every_record_marks_pending();
     recent_lists_newest_oldest_first();
@@ -2589,6 +2639,7 @@ int main(void) {
     host_winner_with_losses_stays_in_the_first_tier();
     quic_probe_slots_are_their_own();
     closed_when_every_quic_id_failed();
+    name_closes_after_every_quic_id_failed();
     closed_expires_by_real_clock();
     host_without_win_is_listed_with_losses();
     closed_quic_host_is_listed_closed();
@@ -2625,6 +2676,7 @@ int main(void) {
     user_slot_with_any_result_is_ranked_by_score();
     a_skipped_user_slot_no_longer_leads();
     a_user_slot_unfit_five_times_in_a_row_no_longer_leads();
+    a_quic_strategy_that_never_plays_keeps_no_name_open();
     own_leads_until_a_result_or_a_skip();
     a_user_slot_is_untried_again_when_its_results_are_gone();
     won_counts_a_win_that_no_longer_leads();

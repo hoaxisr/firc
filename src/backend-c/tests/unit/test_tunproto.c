@@ -612,6 +612,7 @@ TEST parse_dsy_reads_string_ids(void)
         {"silver:16", "tcp"},     {"user:x", "tcp"},    {"user:a0_-z", "tcp"},
         {"user:abcdefghijklmnopqrstuvwxyz012345", "tcp"},
         {"none", "quic"},         {"quic:1", "quic"},   {"quic:3", "quic"},   {"quic:24", "quic"},
+        {"user:x", "quic"},
     };
     char line[400];
     for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
@@ -634,7 +635,7 @@ TEST parse_dsy_reads_string_ids(void)
         {"quic:3", "tcp"},    {"Golden:1", "tcp"},  {"bronze:1", "tcp"},  {"", "tcp"},
         {"golden:99999999999", "tcp"},
         {"quic:0", "quic"},   {"quic:25", "quic"},  {"quic:03", "quic"},  {"golden:1", "quic"},
-        {"user:x", "quic"},   {"silver:1", "quic"},
+        {"user:X", "quic"},   {"silver:1", "quic"},
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         snprintf(line, sizeof line,

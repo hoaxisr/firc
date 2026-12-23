@@ -165,9 +165,11 @@ static bool add_reason(cJSON *o, const char *error, const char *code, const char
 static bool pins(const firc_group_t *g, const char *name)
 {
     for (size_t i = 0; i < g->n_rules; i++) {
-        const char *tcp = g->rules[i]->strategy_tcp;
-        if (tcp != NULL && strncmp(tcp, "user:", 5) == 0 && strcmp(tcp + 5, name) == 0) {
-            return true;
+        const char *const ids[2] = {g->rules[i]->strategy_tcp, g->rules[i]->strategy_quic};
+        for (size_t p = 0; p < 2; p++) {
+            if (ids[p] != NULL && strncmp(ids[p], "user:", 5) == 0 && strcmp(ids[p] + 5, name) == 0) {
+                return true;
+            }
         }
     }
     return false;
@@ -238,6 +240,11 @@ static bool add_stats(cJSON *o, const firc_tunrun_own_t *tun, size_t n_tun, cons
     return true;
 }
 
+static bool add_proto(cJSON *o, bool quic)
+{
+    return cJSON_AddStringToObject(o, "proto", quic ? "quic" : "tcp") != NULL;
+}
+
 static bool add_row(cJSON *a, const firc_strat_t *r, const firc_app_t *app, const firc_tunrun_own_t *tun, size_t n_tun)
 {
     bool own = r->kind == FIRC_STRAT_USER && r->id[0] != 0;
@@ -245,6 +252,7 @@ static bool add_row(cJSON *a, const firc_strat_t *r, const firc_app_t *app, cons
     return o != NULL && cJSON_AddStringToObject(o, "id", r->id) != NULL &&
            cJSON_AddStringToObject(o, "name", r->name) != NULL &&
            cJSON_AddStringToObject(o, "kind", kinds[r->kind]) != NULL &&
+           (r->kind != FIRC_STRAT_USER || add_proto(o, r->quic)) &&
            cJSON_AddStringToObject(o, "text", r->text) != NULL && add_parts(o, r->parts, r->n_parts) &&
            add_notes(o, r->notes) && add_reason(o, r->error, r->code, r->arg) &&
            (!own || (add_groups(o, app, r->name) && add_stats(o, tun, n_tun, r->id)));
@@ -283,7 +291,7 @@ static void handle_list(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 static const char *state_of(const struct dsy_cand *c, const firc_strat_about_t *about)
 {
     static const char *const states[] = {
-        [DSY_CAND_OK] = "ok", [DSY_CAND_FILE] = "file", [DSY_CAND_REFUSED] = "refused", [DSY_CAND_QUIC] = "quic"};
+        [DSY_CAND_OK] = "ok", [DSY_CAND_FILE] = "file", [DSY_CAND_REFUSED] = "refused"};
     return about->same[0] != 0 ? "known" : states[c->state];
 }
 
@@ -293,7 +301,7 @@ static bool add_found(cJSON *a, const struct dsy_cand *c, const firc_strat_about
     int n = dsy_describe(&c->u.prof, parts, DSY_PARTS_MAX);
     cJSON *o = add_object(a);
     if (o == NULL || cJSON_AddNumberToObject(o, "n", c->number) == NULL ||
-        cJSON_AddStringToObject(o, "state", state_of(c, about)) == NULL ||
+        cJSON_AddStringToObject(o, "state", state_of(c, about)) == NULL || !add_proto(o, c->u.prof.proto == DSY_QUIC) ||
         cJSON_AddStringToObject(o, "name", about->name) == NULL || cJSON_AddStringToObject(o, "text", c->text) == NULL ||
         !add_parts(o, parts, (size_t)n) || !add_notes(o, c->u.notes) ||
         !add_reason(o, c->u.why, c->u.code, c->u.arg) ||
@@ -331,7 +339,8 @@ static void handle_parse(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     }
     cJSON *o = cJSON_CreateObject();
     cJSON *a = cJSON_AddArrayToObject(o, "found");
-    bool ok = a != NULL && cJSON_AddNumberToObject(o, "free", (double)found.free) != NULL;
+    bool ok = a != NULL && cJSON_AddNumberToObject(o, "free", (double)found.free) != NULL &&
+              cJSON_AddNumberToObject(o, "freeQuic", (double)found.free_quic) != NULL;
     for (size_t i = 0; ok && i < found.n; i++) {
         ok = add_found(a, &found.v[i], &found.about[i]);
     }

@@ -11,6 +11,7 @@ const {
   resultText,
   estimateText,
   leftText,
+  untickQuicText,
   untickText,
   otherText,
   otherKind,
@@ -26,12 +27,14 @@ const tr = (key: string) => {
 };
 const en = (key: string) => key.replace(" (2-4)", "");
 
-const site = (state: string, host = "a.ru") => ({ host, state, opened: 0, tried: 3 }) as any;
+const base = (state: string) => ({ state, opened: 0, tried: 3 }) as any;
+const site = (state: string, host = "a.ru") => ({ host, tcp: base(state) }) as any;
+const quic = (state: string, host = "a.ru") => ({ host, quic: base(state) }) as any;
 const cell = (state: string, opened = 0, tried = 0) => ({ state, opened, tried }) as any;
 
 describe("the words of the strategy check", () => {
   it("a cell says how often it opened, or why there is no number", () => {
-    const closed = site("closed");
+    const closed = base("closed");
     const said = (c: any, running = false) => {
       const { tone, text } = cellView(c, closed, running, tr);
       return [tone, text];
@@ -59,7 +62,10 @@ describe("the words of the strategy check", () => {
 
   it("a strategy that was not applied names both reasons, and only when a cell says so", () => {
     const said = (cells: any[], t = tr) =>
-      unsentText({ sites: [site("closed"), site("open")], rows: [{ n: 1, cells }] } as any, t);
+      unsentText(
+        { sites: [site("closed"), site("open")], rows: [{ n: 1, proto: "tcp", cells }] } as any,
+        t,
+      );
     assert.strictEqual(
       said([cell("unsent"), cell("wait")]),
       "Не применилась: стратегия не подходит этому сайту или пути до него, либо роутер не смог отправить пакеты",
@@ -68,30 +74,47 @@ describe("the words of the strategy check", () => {
       said([cell("unsent"), cell("wait")], en),
       "Not applied: the strategy does not fit this site or the path to it, or the router could not send the packets",
     );
-    assert.strictEqual(cellView(cell("unsent"), site("closed"), false, en).text, "not applied");
+    assert.strictEqual(cellView(cell("unsent"), base("closed"), false, en).text, "not applied");
     assert.strictEqual(said([cell("noconn"), cell("wait")]), "");
     assert.strictEqual(said([cell("unsent", 2, 2), cell("wait")]), "");
     assert.strictEqual(said([cell("end", 0, 1), cell("unsent")]), "");
     assert.strictEqual(unsentText(null, tr), "");
+    const mixed = { host: "a.ru", tcp: base("open"), quic: base("closed") };
+    const rows = [{ n: 1, proto: "quic", cells: [cell("unsent")] }];
+    assert.notStrictEqual(unsentText({ sites: [mixed], rows } as any, tr), "");
+    assert.strictEqual(
+      unsentText({ sites: [mixed], rows: [{ ...rows[0], proto: "tcp" }] } as any, tr),
+      "",
+    );
   });
 
   it("a cell of a site that is not checked holds a dash, whatever the check does", () => {
     for (const state of ["open", "silent", "no_address", "no_dns"]) {
       for (const running of [true, false]) {
-        assert.strictEqual(cellView(cell("wait"), site(state), running, tr).text, "–", state);
+        assert.strictEqual(cellView(cell("wait"), base(state), running, tr).text, "–", state);
       }
     }
   });
 
   it("the row without a strategy says how each site behaves", () => {
-    const said = (state: string, running = true) => siteView(site(state), running, tr).text;
+    const said = (state: string, running = true) => siteView(site(state), "tcp", running, tr).text;
     assert.strictEqual(said("closed"), "закрыт");
     assert.strictEqual(said("open"), "открывается и так");
     assert.strictEqual(said("silent"), "не отвечает");
+    assert.strictEqual(said("unsent"), "роутер не смог отправить");
     assert.strictEqual(said("no_address"), "адрес не найден");
     assert.strictEqual(said("no_dns"), "DNS не ответил");
     assert.strictEqual(said("wait"), "проверяется");
     assert.strictEqual(said("wait", false), "не проверен");
+  });
+
+  it("over QUIC a site that stays closed may just have no HTTP/3", () => {
+    const said = (state: string) => siteView(quic(state), "quic", true, tr).text;
+    assert.strictEqual(said("closed"), "закрыт или без HTTP/3");
+    assert.strictEqual(said("silent"), "без HTTP/3");
+    assert.strictEqual(said("open"), "открывается и так");
+    assert.strictEqual(said("no_address"), "адрес не найден");
+    assert.strictEqual(said("wait"), "проверяется");
   });
 
   it("what was found is counted with the right Russian endings", () => {
@@ -134,6 +157,22 @@ describe("the words of the strategy check", () => {
     assert.strictEqual(result({ total: 1 }), "Стратегия не подошла");
   });
 
+  it("when nothing works over QUIC the site may just have no HTTP/3", () => {
+    const sites = [{ ...site("closed"), ...quic("closed") }];
+    const why = "Возможно, у сайта просто нет HTTP/3";
+    assert.strictEqual(result({ sites }), `Не подошла ни одна из 3. ${why}`);
+    assert.strictEqual(result({ sites, total: 1 }), `Стратегия не подошла. ${why}`);
+    assert.strictEqual(
+      result({ sites, judged: 1 }),
+      `Не подошла ни одна из 1, ещё 2 проверить не удалось. ${why}`,
+    );
+    assert.strictEqual(result({ sites, works: 1 }), "Работает 1 из 3");
+    assert.strictEqual(
+      result({ sites: [{ ...site("closed"), ...quic("silent") }] }),
+      "Не подошла ни одна из 3",
+    );
+  });
+
   it("only strategies with a verdict are counted, and the rest is named", () => {
     assert.strictEqual(
       result({ judged: 1 }),
@@ -165,6 +204,9 @@ describe("the words of the strategy check", () => {
     const none = "Проверить не получилось, причины в таблице";
     assert.strictEqual(result({ sites: [site("open"), site("silent")], judged: 0 }), none);
     assert.strictEqual(result({ judged: 0 }), none);
+    const mixed = { ...site("open"), ...quic("silent") };
+    assert.strictEqual(result({ sites: [mixed], judged: 0 }), none);
+    assert.match(result({ sites: [{ ...mixed, ...quic("open") }], judged: 0 }), /^a\.ru открыв/);
   });
 
   it("a check that did not end by itself says so and how many were tried", () => {
@@ -210,6 +252,18 @@ describe("the words of the strategy check", () => {
     assert.strictEqual(
       untickText(2, 1, en, "en"),
       "At most 32 own strategies can be kept, free places: 1. Take away 2 ticks",
+    );
+  });
+
+  it("too many ticks for QUIC say so apart", () => {
+    const said = (over: number, free: number) => untickQuicText(over, free, tr, "ru");
+    const lead = "Своих стратегий для QUIC может быть не больше 8, свободно";
+    assert.strictEqual(said(1, 7), `${lead} 7. Снимите 1 галочку`);
+    assert.strictEqual(said(2, 0), `${lead} 0. Снимите 2 галочки`);
+    assert.strictEqual(said(5, 1), `${lead} 1. Снимите 5 галочек`);
+    assert.strictEqual(
+      untickQuicText(2, 1, en, "en"),
+      "At most 8 own strategies can be for QUIC, free places: 1. Take away 2 ticks",
     );
   });
 
@@ -267,6 +321,10 @@ describe("the words of the strategy check", () => {
     assert.strictEqual(
       said(1, { end: "unsent" }),
       "Роутер не смог отправить десять стратегий подряд. Проверено 120 из 270, найдено 1",
+    );
+    assert.strictEqual(
+      said(0, { end: "unsent", sites: [site("unsent")] }),
+      "Роутер не смог ничего отправить этому сайту",
     );
     assert.strictEqual(
       said(0, { end: "silent" }),

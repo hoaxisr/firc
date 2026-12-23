@@ -358,6 +358,7 @@ static int list_files(firc_strat_t *out, size_t cap, size_t *n, const firc_strat
         firc_strat_t *r = &out[(*n)++];
         memset(r, 0, sizeof *r);
         r->kind = FIRC_STRAT_USER;
+        r->quic = f->proto == DSY_QUIC;
         snprintf(r->name, sizeof r->name, "%s", f->name);
         snprintf(r->error, sizeof r->error, "%s", f->why);
         snprintf(r->code, sizeof r->code, "%s", f->code);
@@ -432,6 +433,14 @@ static void tell_file(const struct dsy_profile *p, firc_strat_about_t *a)
     }
 }
 
+static size_t quic_of(const firc_strat_store_t *s)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < s->n; i++)
+        n += s->users[i].prof.proto == DSY_QUIC;
+    return n;
+}
+
 static int parse_all(const firc_strat_store_t *s, const char *text, firc_strat_found_t *out, firc_strat_no_t *no)
 {
     uint64_t built[DSY_BUILTIN_N];
@@ -449,6 +458,9 @@ static int parse_all(const firc_strat_store_t *s, const char *text, firc_strat_f
     }
     builtin_idents(built);
     out->free = DSY_USER_MAX - s->n;
+    out->free_quic = DSY_USER_QUIC_MAX - quic_of(s);
+    if (out->free_quic > out->free)
+        out->free_quic = out->free;
     for (size_t i = 0; i < out->n; i++) {
         firc_strat_about_t *a = &out->about[i];
         propose_name(s, &k, a->name, sizeof a->name);
@@ -501,7 +513,7 @@ void firc_strat_found_free(firc_strat_found_t *f)
 }
 
 static int judge(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N], const firc_strat_new_t *v, size_t at,
-                 uint64_t *idents, firc_strat_no_t *no)
+                 uint64_t *idents, size_t *quic, firc_strat_no_t *no)
 {
     struct dsy_user u;
     char same[40];
@@ -530,6 +542,7 @@ static int judge(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N
     if (twin)
         return firc_strat_refuse(no, 409, DSY_NO_SAME, same, "same strategy as %s", same);
     idents[at] = u.ident;
+    *quic += u.prof.proto == DSY_QUIC;
     return 201;
 }
 
@@ -543,9 +556,15 @@ static int judge_all(const firc_strat_store_t *s, const firc_strat_new_t *v, siz
         return firc_strat_refuse(no, 409, DSY_NO_ROOM, over, "%s over the limit of %d", over, DSY_USER_MAX);
     }
     builtin_idents(built);
+    size_t quic = 0, had = quic_of(s);
     for (size_t i = 0; rc == 201 && i < n; i++)
-        rc = judge(s, built, v, i, idents, no);
-    return rc;
+        rc = judge(s, built, v, i, idents, &quic, no);
+    if (rc != 201 || quic == 0 || had + quic <= DSY_USER_QUIC_MAX)
+        return rc;
+    char over[24];
+    snprintf(over, sizeof over, "%zu", had + quic - DSY_USER_QUIC_MAX);
+    no->at = n;
+    return firc_strat_refuse(no, 409, DSY_NO_QUIC_ROOM, over, "%s over the limit of %d for quic", over, DSY_USER_QUIC_MAX);
 }
 
 static int write_all(int fd, const uint8_t *s, size_t len)
@@ -691,7 +710,7 @@ int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_str
     return firc_strat_refuse(no, 404, (struct dsy_code){""}, "", "no strategy named %s", name);
 }
 
-int firc_strat_users(const char *dir, firc_strat_name_t **out, size_t *n)
+int firc_strat_users(const char *dir, firc_strat_own_t **out, size_t *n)
 {
     const firc_strat_store_t *s;
     *out = NULL;
@@ -705,7 +724,10 @@ int firc_strat_users(const char *dir, firc_strat_name_t **out, size_t *n)
     if (s->n > 0) {
         *out = malloc(s->n * sizeof **out);
         if (*out != NULL) {
-            memcpy(*out, s->names, s->n * sizeof **out);
+            for (size_t i = 0; i < s->n; i++) {
+                memcpy((*out)[i].name, s->names[i], sizeof s->names[i]);
+                (*out)[i].quic = s->users[i].prof.proto == DSY_QUIC;
+            }
             *n = s->n;
         } else {
             err = ENOMEM;
@@ -715,15 +737,15 @@ int firc_strat_users(const char *dir, firc_strat_name_t **out, size_t *n)
     return err;
 }
 
-bool firc_strat_known(const char *id, bool quic, firc_strat_name_t *users, size_t n)
+bool firc_strat_known(const char *id, bool quic, const firc_strat_own_t *users, size_t n)
 {
     if (!firc_dsy_strategy_ok(id, quic))
         return false;
     if (strncmp(id, "user:", 5) != 0)
         return true;
     for (size_t i = 0; i < n; i++)
-        if (strcmp(users[i], id + 5) == 0)
-            return true;
+        if (strcmp(users[i].name, id + 5) == 0)
+            return users[i].quic == quic;
     return false;
 }
 
@@ -738,14 +760,14 @@ int firc_strat_fault(const char *dir, const char *id, int err, struct dsy_user_f
     }
     for (size_t i = 0; i < rows->n; i++)
         if (strcmp(rows->v[i].name, id + 5) == 0)
-            return rows->v[i].index >= 0 ? err : rows->v[i].err;
+            return rows->v[i].index < 0 ? rows->v[i].err : err == ENOMEM ? err : 0;
     return rows->err == ENOENT ? 0 : rows->err;
 }
 
 int firc_strat_resolve(const char *dir, const char *id, bool quic, bool *found)
 {
     size_t n = 0;
-    firc_strat_name_t *users = NULL;
+    firc_strat_own_t *users = NULL;
     int err = firc_dsy_strategy_ok(id, quic) && strncmp(id, "user:", 5) == 0 ? firc_strat_users(dir, &users, &n) : 0;
     *found = firc_strat_known(id, quic, users, n);
     free(users);

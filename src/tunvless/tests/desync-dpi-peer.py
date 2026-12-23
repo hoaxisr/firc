@@ -75,6 +75,9 @@ def udp_main(args):
         frames = qi.crypto_frames(o["plain"])
         if ttl < 4:
             print("FAKE %d len=%d ttl=%d h=%s t=%.6f" % (addr[1], len(data), ttl, h, t), flush=True)
+            if mode == "answers-fakes":
+                s.sendto(qi.server_initial(o["version"], o["dcid"], o["scid"], bytes(8), qi.server_hello_plain()), addr)
+                print("FAKED %d" % addr[1], flush=True)
             continue
         print("INIT %d len=%d ttl=%d frames=%d h=%s t=%.6f" % (addr[1], len(data), ttl, len(frames), h, t), flush=True)
         buf = crypto.setdefault(addr, {})
@@ -111,7 +114,7 @@ def udp_main(args):
         if dpi_sni is not None and sni == dpi_sni and not (addr in bad and t - bad[addr] <= 0.1):
             print("DROP %d sni=%s" % (addr[1], sni), flush=True)
             continue
-        if mode == "silent":
+        if mode in ("silent", "answers-fakes"):
             continue
         if mode == "icmp-once" and addr not in refused:
             refused.add(addr)
@@ -119,7 +122,7 @@ def udp_main(args):
             print("ICMP %d sni=%s" % (addr[1], sni), flush=True)
             continue
         if mode == "retry":
-            reply = b"\xf0" + struct.pack(">I", qi.V1) + b"\x08" + bytes(8) + b"\x08" + bytes(8) + b"retry-token" + bytes(16)
+            reply = b"\xf0" + struct.pack(">I", qi.V1) + bytes([len(o["scid"])]) + o["scid"] + b"\x08" + bytes(8) + b"retry-token" + bytes(16)
         else:
             reply = ("srv:%s from %s" % (sni, addr[0])).encode()
         s.sendto(reply, addr)

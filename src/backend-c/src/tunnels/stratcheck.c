@@ -34,8 +34,8 @@
 
 const char *const firc_sc_state_names[FIRC_SC_STATE_N] = {"idle", "running", "done", "stopped",
                                                            "timeout", "failed", "uplink_changed"};
-const char *const firc_sc_site_names[FIRC_SC_SITE_N] = {"wait", "closed", "open", "silent", "no_address",
-                                                          "no_dns"};
+const char *const firc_sc_site_names[FIRC_SC_SITE_N] = {"wait", "closed", "open", "silent", "unsent",
+                                                          "no_address", "no_dns"};
 const char *const firc_sc_cell_names[FIRC_SC_CELL_N] = {"wait", "run", "end", "unsent", "noconn"};
 const char *const firc_sc_end_names[FIRC_SC_END_N] = {"none", "enough", "turned", "silent", "unsent"};
 
@@ -97,9 +97,9 @@ static int64_t worst_ms(size_t attempts, size_t sites)
     return (int64_t)(attempts * ATTEMPT_MS / players);
 }
 
-int64_t firc_stratcheck_deadline_ms(size_t sites, size_t strategies)
+int64_t firc_stratcheck_deadline_ms(size_t sites, size_t rows)
 {
-    int64_t ms = worst_ms(sites * TRIES * (1 + strategies), sites) + SPARE_MS;
+    int64_t ms = worst_ms(sites * TRIES * rows, sites) + SPARE_MS;
     return ms < LONGEST_MS ? ms : LONGEST_MS;
 }
 
@@ -335,14 +335,14 @@ static void on_line(const char *line, size_t len, void *ud)
         return;
     }
     char host[254], state[16];
-    int n = 0, at = -1;
+    int n = 0, at = -1, skip = c->v.plays[1] && line[0] == 'q';
     unsigned opened = 0, tried = 0;
     if (!c->v.find && strcmp(line, "done") == 0) {
         c->said_done = true;
         return;
     }
     bool cell = sscanf(line, "cell %d %253s %15s %u %u%n", &n, host, state, &opened, &tried, &at) == 5;
-    if (!cell && sscanf(line, "site %253s %15s %u %u%n", host, state, &opened, &tried, &at) != 4) {
+    if (!cell && sscanf(line + skip, "site %253s %15s %u %u%n", host, state, &opened, &tried, &at) != 4) {
         return;
     }
     size_t s = 0, r = 0;
@@ -352,13 +352,13 @@ static void on_line(const char *line, size_t len, void *ud)
     while (cell && r < c->v.n_rows && c->v.row[r].n != n) {
         r++;
     }
-    if (at != (int)len || s == c->v.n_sites || (cell && r == c->v.n_rows)) {
+    if (at + skip != (int)len || s == c->v.n_sites || (cell && r == c->v.n_rows)) {
         return;
     }
     if (cell) {
         take(&c->v.row[r].cell[s], find_name(firc_sc_cell_names, FIRC_SC_CELL_RUN, FIRC_SC_CELL_N, state), opened, tried);
     } else {
-        take(&c->v.site[s].base, find_name(firc_sc_site_names, 0, FIRC_SC_SITE_NO_ADDRESS, state), opened, tried);
+        take(&c->v.site[s].base[skip], find_name(firc_sc_site_names, 0, FIRC_SC_SITE_NO_ADDRESS, state), opened, tried);
     }
 }
 
@@ -415,7 +415,7 @@ static bool fill_input(firc_stratcheck_t *c)
     }
     for (size_t i = 0; i < c->v.n_sites; i++) {
         const uint8_t *a = c->v.site[i].addr;
-        if (c->v.site[i].base.state == FIRC_SC_SITE_WAIT) {
+        if (c->v.site[i].base[0].state == FIRC_SC_SITE_WAIT) {
             o += (size_t)snprintf(b + o, cap - o, "site %s %u.%u.%u.%u\n", c->v.site[i].host, a[0], a[1], a[2], a[3]);
         }
     }
@@ -452,7 +452,7 @@ static bool play(firc_stratcheck_t *c, size_t sites)
         return false;
     }
     c->started = now_ms();
-    int64_t ms = c->v.find ? firc_stratcheck_find_deadline_ms(0) : firc_stratcheck_deadline_ms(sites, c->v.n_rows);
+    int64_t ms = c->v.find ? firc_stratcheck_find_deadline_ms(0) : firc_stratcheck_deadline_ms(sites, c->v.n_rows + c->v.plays[0] + c->v.plays[1]);
     return firc_loop_add_fd(c->loop, c->out_fd, EPOLLIN, out_cb, c) == FIRC_OK &&
            firc_loop_add_fd(c->loop, c->in_fd, EPOLLOUT, in_cb, c) == FIRC_OK &&
            set_deadline(c, ms);
@@ -487,7 +487,7 @@ static void play_when_asked(firc_stratcheck_t *c)
         if (c->ask[i].live) {
             return;
         }
-        sites += c->v.site[i].base.state == FIRC_SC_SITE_WAIT;
+        sites += c->v.site[i].base[0].state == FIRC_SC_SITE_WAIT;
     }
     if (sites > 0 && c->pid > 0) {
         return;
@@ -530,6 +530,12 @@ static answer_t read_answer(const firc_stratcheck_t *c, const uint8_t *resp, siz
 
 static void on_answer(void *ud, const uint8_t *resp, size_t len, firc_doh_status_t st);
 
+static void skip_site(firc_sc_site_t *site, firc_sc_site_state_t why)
+{
+    site->base[0].state = why;
+    site->base[1].state = why;
+}
+
 static void ask(ask_t *a)
 {
     firc_stratcheck_t *c = a->c;
@@ -549,7 +555,7 @@ static void ask(ask_t *a)
         }
         a->why = "could not be asked";
     }
-    site->base.state = FIRC_SC_SITE_NO_DNS;
+    skip_site(site, FIRC_SC_SITE_NO_DNS);
     if (c->warned_id != c->v.id) {
         c->warned_id = c->v.id;
         FIRC_WARN("strategy check: no resolver answered for %s: %s", site->host, a->why);
@@ -568,7 +574,7 @@ static void on_answer(void *ud, const uint8_t *resp, size_t len, firc_doh_status
         a->resolver++;
         ask(a);
     } else if (got == ANSWER_NONE) {
-        site->base.state = FIRC_SC_SITE_NO_ADDRESS;
+        skip_site(site, FIRC_SC_SITE_NO_ADDRESS);
     }
     play_when_asked(c);
 }
@@ -641,6 +647,8 @@ firc_err_t firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratcheck_opt
     c->v.n_rows = n;
     for (size_t i = 0; i < n; i++) {
         c->v.row[i].n = strategies[i].n;
+        c->v.row[i].quic = strategies[i].quic;
+        c->v.plays[strategies[i].quic] = true;
     }
     ask_all(c, sites, n_sites);
     return FIRC_OK;
@@ -659,6 +667,7 @@ firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts
     begin(c, o, texts, strlen(texts));
     *id = c->v.id;
     c->v.find = true;
+    c->v.plays[0] = true;
     drop_finds(c);
     c->finds.id = c->v.id;
     name_site(c->finds.site, site);
@@ -713,13 +722,15 @@ const firc_stratcheck_view_t *firc_stratcheck_view(firc_stratcheck_t *c)
     unsigned left = 0;
     v->done = 0;
     for (size_t s = 0; s < v->n_sites; s++) {
-        const firc_sc_cell_t *base = &v->site[s].base;
-        v->done += base->played;
-        left += base->state == FIRC_SC_SITE_WAIT ? left_of(base, true) : 0;
+        const firc_sc_cell_t *base = v->site[s].base;
+        for (int q = 0; q < 2; q++) {
+            v->done += base[q].played;
+            left += v->plays[q] && base[q].state == FIRC_SC_SITE_WAIT ? left_of(&base[q], true) : 0;
+        }
         for (size_t r = 0; r < v->n_rows; r++) {
             const firc_sc_cell_t *cell = &v->row[r].cell[s];
             v->done += cell->played;
-            if (base->state <= FIRC_SC_SITE_CLOSED && cell->state <= FIRC_SC_CELL_RUN) {
+            if (base[v->row[r].quic].state <= FIRC_SC_SITE_CLOSED && cell->state <= FIRC_SC_CELL_RUN) {
                 left += left_of(cell, cell->opened > 0);
             }
         }

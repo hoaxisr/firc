@@ -22,6 +22,7 @@ typedef struct {
     char error[160];
     char code[24];
     char arg[256];
+    bool quic;
 } firc_strat_t;
 
 typedef struct {
@@ -39,6 +40,11 @@ typedef struct {
     struct dsy_user *users;
     size_t n;
 } firc_strat_store_t;
+
+typedef struct {
+    firc_strat_name_t name;
+    bool quic;
+} firc_strat_own_t;
 
 typedef struct {
     firc_strat_name_t names[DSY_USER_MAX];
@@ -62,7 +68,7 @@ typedef struct {
     struct dsy_cand *v;
     firc_strat_about_t *about;
     size_t n;
-    size_t free;
+    size_t free, free_quic;
 } firc_strat_found_t;
 
 #define FIRC_STRAT_PATH 4096
@@ -94,7 +100,7 @@ int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_str
 int firc_strat_fault(const char *dir, const char *id, int err, struct dsy_user_files *rows);
 int firc_strat_resolve(const char *dir, const char *id, bool quic, bool *found);
 
-int firc_strat_users(const char *dir, firc_strat_name_t **out, size_t *n);
-bool firc_strat_known(const char *id, bool quic, firc_strat_name_t *users, size_t n);
+int firc_strat_users(const char *dir, firc_strat_own_t **out, size_t *n);
+bool firc_strat_known(const char *id, bool quic, const firc_strat_own_t *users, size_t n);
 
 #endif

@@ -5,6 +5,7 @@
 #include "../src/desync/dsyquic.h"
 #include "../src/desync/dsyhello.h"
 #include "../src/desync/dsyqgold.h"
+#include "../src/desync/dsyqhdr.h"
 #include "../src/desync/dsyqplay.h"
 
 static const uint8_t my_dcid[8] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87};
@@ -112,7 +113,7 @@ static void open_frames(const struct dsy_qinit *q, const uint8_t *d, size_t n, s
     size_t pl = 0;
     struct dsy_qinit dq;
     memset(o, 0, sizeof *o);
-    if (dsyq_parse(d, n, &dq) != 0 || memcmp(dq.key, q->key, sizeof dq.key) != 0) return;
+    if (dsyq_parse(d, n, &dq) != 0 || (q && memcmp(dq.key, q->key, sizeof dq.key) != 0)) return;
     if (dsyq_open(&dq, d, n, plain, sizeof plain, &pl, &o->pn) != 0) return;
     o->ok = 1;
     size_t p = 0;
@@ -256,8 +257,8 @@ static void sni_fake_opens_to_decoy_name(void) {
     check("sni nd 2", 2, pl->nd);
     check("sni fake ttl 3", 3, pl->d[0].ttl);
     check("sni fake is padded to the real length", (long)na, (long)pl->d[0].n);
-    open_frames(&q, pl->d[0].p, pl->d[0].n, o);
-    check("sni fake opens with the real keys", 1, o->ok);
+    open_frames(NULL, pl->d[0].p, pl->d[0].n, o);
+    check("sni fake opens", 1, o->ok);
     check("sni fake has the real pn", 7, (long)o->pn);
     size_t want_len = ch_len - strlen(host) + 14;
     size_t ftotal = 0;
@@ -548,6 +549,51 @@ static void range_one_fakes_only_the_first_datagram(void) {
     free(pl);
 }
 
+static size_t dgram_with_scid(uint8_t *out, const uint8_t *scid, uint8_t scid_len) {
+    struct dsy_qinit q;
+    uint8_t plain[4096];
+    size_t n = 0;
+    dsyq_client_keys(&q, DSYQ_V1, my_dcid, sizeof my_dcid, scid, scid_len);
+    dsyq_seal(&q, 0, plain, crypto_into(plain, 0, ch, ch_len), 1200, out, 4096, &n);
+    return n;
+}
+
+static void a_reply_to_the_sni_fake_is_not_for_the_client(void) {
+    static const uint8_t zero[8] = {0};
+    uint8_t a[4096];
+    const uint8_t *held[1] = {a};
+    struct dsy_qplan *pl = malloc(sizeof *pl);
+    for (int k = 0; k < 2; k++) {
+        uint8_t len = k ? 0 : sizeof my_scid;
+        size_t na = dgram_with_scid(a, my_scid, len);
+        struct dsy_qinit real, f[2];
+        check("client initial parses", 0, dsyq_parse(a, na, &real));
+        check("row 9 plans", 0, plan_row(9, held, &na, 1, 1500, pl));
+        for (int i = 0; i < 2; i++) check("fake parses", 0, dsyq_parse(pl->d[i].p, pl->d[i].n, &f[i]));
+        check("fake has a destination id of the same length", real.dcid_len, f[0].dcid_len);
+        check("fake destination id is its own", 1, memcmp(f[0].dcid, real.dcid, real.dcid_len) != 0);
+        check("fake source id length", k ? 8 : 5, f[0].scid_len);
+        check("fake source id is its own", 1, memcmp(f[0].scid, my_scid, 5) != 0 && memcmp(f[0].scid, zero, 5) != 0);
+        check("repeats share the ids", 1, !memcmp(f[0].dcid, f[1].dcid, f[0].dcid_len) && !memcmp(f[0].scid, f[1].scid, f[0].scid_len));
+        check("row 9 plans again", 0, plan_row(9, held, &na, 1, 1500, pl));
+        check("fake of the next play parses", 0, dsyq_parse(pl->d[0].p, pl->d[0].n, &f[1]));
+        check("the next play has other ids", 1, memcmp(f[0].dcid, f[1].dcid, f[0].dcid_len) != 0);
+        uint8_t r[64] = {0xc0, 0, 0, 0, 1};
+        r[5] = f[0].scid_len;
+        memcpy(r + 6, f[0].scid, f[0].scid_len);
+        check("reply to the fake is not for the client", 0, dsyq_is_for(&real, r, sizeof r));
+        r[5] = real.scid_len;
+        memcpy(r + 6, real.scid, real.scid_len);
+        check("reply to the client is", 1, dsyq_is_for(&real, r, sizeof r));
+        check("a reply cut in its id is not", real.scid_len == 0, dsyq_is_for(&real, r, 6 + real.scid_len - (real.scid_len > 0)));
+        check("a long header with the client's id is heard only when there is an id", !k, dsyq_heard(&real, r, sizeof r));
+        r[0] = 0x40;
+        check("a short header is not heard", 0, dsyq_heard(&real, r, sizeof r));
+        check("an empty datagram is not", 0, dsyq_is_for(&real, r, 0));
+    }
+    free(pl);
+}
+
 static void sni_fake_carries_a_longer_decoy_whole(void) {
     static uint8_t sch[4096];
     const char *keep = host;
@@ -563,7 +609,7 @@ static void sni_fake_carries_a_longer_decoy_whole(void) {
     struct dsy_qplan *pl = malloc(sizeof *pl);
     struct opened *o = malloc(sizeof *o);
     check("short host plans", 0, plan_row(8, held, &na, 1, 1500, pl));
-    open_frames(&q, pl->d[0].p, pl->d[0].n, o);
+    open_frames(NULL, pl->d[0].p, pl->d[0].n, o);
     check("short host fake opens", 1, o->ok);
     size_t want = sl - 6 + 14, total = 0;
     for (int k = 0; k < o->nf; k++) total += o->len[k];
@@ -585,7 +631,7 @@ static void sni_fake_follows_the_host_datagram(void) {
     struct opened *o = malloc(sizeof *o);
     check("host datagram plans", 0, plan_row(8, held, hn, 2, 1500, pl));
     check("host datagram nd 3", 3, pl->nd);
-    open_frames(&q, pl->d[0].p, pl->d[0].n, o);
+    open_frames(NULL, pl->d[0].p, pl->d[0].n, o);
     check("host datagram fake opens", 1, o->ok);
     check("host datagram fake has pn 1", 1, (long)o->pn);
     check("host datagram fake length", 1250, (long)pl->d[0].n);
@@ -621,7 +667,7 @@ static void sni_fake_stays_inside_a_host_datagram_without_the_end(void) {
     struct dsy_qplan *pl = malloc(sizeof *pl);
     struct opened *o = malloc(sizeof *o);
     check("head host plans", 0, plan_row(8, held, hn, 2, 1500, pl));
-    open_frames(&q, pl->d[0].p, pl->d[0].n, o);
+    open_frames(NULL, pl->d[0].p, pl->d[0].n, o);
     size_t total = 0, far = 0;
     for (int k = 0; k < o->nf; k++) {
         total += o->len[k];
@@ -736,6 +782,7 @@ int main(void) {
     rewrite_over_the_mtu_is_refused();
     ping_survives_rewrite();
     range_one_fakes_only_the_first_datagram();
+    a_reply_to_the_sni_fake_is_not_for_the_client();
     sni_fake_carries_a_longer_decoy_whole();
     sni_fake_follows_the_host_datagram();
     sni_last_moves_the_frame_that_starts_at_host();

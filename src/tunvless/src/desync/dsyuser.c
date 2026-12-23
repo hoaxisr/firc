@@ -13,6 +13,7 @@
 #include "dsyblob.h"
 #include "dsyhello.h"
 #include "dsyplan.h"
+#include "dsyudp.h"
 
 #define REFERENCE_MSS 1448
 #define REFERENCE_MIN 250
@@ -69,13 +70,13 @@ struct stage {
     size_t def[DSY_STAGE_DEFS];
     int number, ndef;
     uint32_t params;
-    uint8_t rotation, hello, own, ranged, early;
+    uint8_t rotation, hello, own, ranged, early, quic, late;
 };
 
 struct section {
-    size_t first, last, st, nst, rot, line;
+    size_t first, last, st, nst, rot, qrot, line;
     const struct opt *tcp, *udp, *proto, *l3, *l7, *old;
-    int ports, uports, ipv4, tls, http, quic, idle, verdict, whole;
+    int ports, uports, ipv4, tls, http, quic, idle, verdict, whole, side;
     uint64_t numbers;
 };
 
@@ -115,12 +116,6 @@ struct name {
     const char *s;
     size_t n;
     char takes;
-};
-
-struct range {
-    char from, to;
-    unsigned long first, last;
-    int below;
 };
 
 static const char known[] =
@@ -472,17 +467,19 @@ static int names(const struct opt *o, const char *option, const char *all, const
     }
 }
 
-static int bound(const char *p, char *mode, unsigned long *v) {
+static int bound(const char *p, char *mode, uint32_t *v) {
+    unsigned long read;
     *mode = *p;
     *v = 0;
     if (*p == 'a' || *p == 'x') return 0;
     if (!*p || !strchr("ndspb", *p) || p[1] < '0' || p[1] > '9') return -1;
-    *v = strtoul(p + 1, NULL, 10);
+    read = strtoul(p + 1, NULL, 10);
+    *v = read > UINT32_MAX ? UINT32_MAX : (uint32_t)read;
     return 0;
 }
 
-static int range_read(const char *p, struct range *r) {
-    *r = (struct range){.from = 'a', .to = 'a'};
+static int range_read(const char *p, struct dsy_range *r) {
+    *r = (struct dsy_range){.from = 'a', .to = 'a'};
     if (*p != '-' && *p != '<') {
         const char *sign = strchr(p, '-');
         if (bound(p, &r->from, &r->first)) return -1;
@@ -495,7 +492,7 @@ static int range_read(const char *p, struct range *r) {
     return p[1] ? bound(p + 1, &r->to, &r->last) : 0;
 }
 
-static int range_holds(const struct range *r, const char *packet) {
+static int range_holds(const struct dsy_range *r, const char *packet) {
     static const char modes[] = "ndspb";
     static const struct {
         const char *packet;
@@ -508,6 +505,16 @@ static int range_holds(const struct range *r, const char *packet) {
     if (r->from == 'x' || r->to == 'x') return 0;
     if (r->from != 'a' && first[i].high[strchr(modes, r->from) - modes] < r->first) return 0;
     return r->to == 'a' || first[i].low[strchr(modes, r->to) - modes] + (unsigned long)r->below <= r->last;
+}
+
+static int meets_datagrams(const struct dsy_range *r, int every) {
+    enum { LEAST = 1200 };
+    int met = 0;
+    for (int i = 0; i < DSYQ_HELD_MAX; i++) {
+        uint32_t low = LEAST * ((uint32_t)i + 1), high = DSY_UDP_MSS * ((uint32_t)i + 1);
+        met += dsy_udp_in_range(r, i, every ? high : low, every ? low : high);
+    }
+    return every ? met == DSYQ_HELD_MAX : met > 0;
 }
 
 static int is_rotation(const char *call) {
@@ -569,13 +576,13 @@ static int is_list(const struct paste *c, size_t first, size_t last, int excerpt
 }
 
 static int survey(struct paste *c, size_t first, struct section *s) {
-    struct stage now = {.hello = 1, .own = 1};
+    struct stage now = {.hello = 1, .own = 1, .quic = 1};
     int answers = 1;
     size_t i = first;
-    *s = (struct section){.first = first, .st = c->nst, .rot = SIZE_MAX};
+    *s = (struct section){.first = first, .st = c->nst, .rot = SIZE_MAX, .qrot = SIZE_MAX};
     for (; i < c->nopt && !ends_a_section(c, i, first); i++) {
         const struct opt *o = &c->opt[i];
-        struct range range;
+        struct dsy_range range;
         int own;
         switch (o->kind) {
         case O_IDLE: s->idle = 1; break;
@@ -584,7 +591,8 @@ static int survey(struct paste *c, size_t first, struct section *s) {
             break;
         case O_PAYLOAD:
             now.payload = o;
-            now.hello = (uint8_t)dsy_payload_is_hello(o->v, &own);
+            now.quic = (uint8_t)dsy_payload_is_hello(DSY_QUIC, o->v, &own);
+            now.hello = (uint8_t)dsy_payload_is_hello(DSY_TCP, o->v, &own);
             now.own = (uint8_t)own;
             answers = holds_answers(o->v);
             break;
@@ -592,6 +600,7 @@ static int survey(struct paste *c, size_t first, struct section *s) {
             now.out = o;
             if (range_read(o->v, &range)) break;
             now.ranged = !range_holds(&range, "hello");
+            now.late = !meets_datagrams(&range, 0);
             now.early = range_holds(&range, "syn") || range_holds(&range, "ack");
             break;
         case O_IN:
@@ -607,6 +616,7 @@ static int survey(struct paste *c, size_t first, struct section *s) {
             c->st[c->nst].rotation = (uint8_t)is_rotation(o->v);
             if (!answers || !now.in || !dsy_stage_takes_answers(o->v)) c->st[c->nst].in = NULL;
             if (c->st[c->nst].rotation && s->rot == SIZE_MAX && now.hello && !now.ranged) s->rot = c->nst;
+            if (c->st[c->nst].rotation && s->qrot == SIZE_MAX && now.quic && !now.late) s->qrot = c->nst;
             c->nst++;
             break;
         default: break;
@@ -618,7 +628,7 @@ static int survey(struct paste *c, size_t first, struct section *s) {
 }
 
 static int read_option(struct section *s, const struct opt *o, const struct dsy_say *to) {
-    struct range r;
+    struct dsy_range r;
     int got;
     switch (o->kind) {
     case O_UNKNOWN: return dsy_refuse(DSY_NO_ARGUMENT, about_name(to, o), "%.48s: not an option of nfqws2", o->typed);
@@ -664,21 +674,52 @@ static int refuse_nfqws1(const struct opt *o, const struct dsy_say *to) {
     return dsy_refuse(DSY_NO_NFQWS1, about_name(to, o), "%.40s: an nfqws1 strategy, nfqws2 takes --lua-desync=", o->typed);
 }
 
-static int refuse_quic(const struct dsy_say *to) { return dsy_refuse(DSY_NO_QUIC, to, "for quic, which firc does not take yet"); }
+static int plays_quic(const struct paste *c, const struct section *s) {
+    int hello = 0, quic = 0, udp = 0, tcp = 0;
+    if (s->udp && s->uports & PORT_443 && s->l7 && s->quic && !s->tls) return 1;
+    if (s->tcp || s->proto) return 0;
+    if (s->udp) return s->uports & PORT_443 && (!s->l7 || s->quic);
+    if (s->l7) return s->quic && !s->tls;
+    for (size_t i = s->st; i < s->nst; i++) {
+        const struct stage *st = &c->st[i];
+        const char *v;
+        char own[64];
+        size_t n;
+        int is_hello = st->hello, is_quic = st->quic, unused, proto = st->rotation ? 0 : dsy_call_proto(st->o->v);
+        if (strncmp(st->o->v, "send:", 5) && dsy_stage_arg(st->o->v, "payload", &v, &n) && n < sizeof own) {
+            memcpy(own, v, n);
+            own[n] = 0;
+            is_hello &= dsy_payload_is_hello(DSY_TCP, own, &unused);
+            is_quic &= dsy_payload_is_hello(DSY_QUIC, own, &unused);
+        }
+        hello |= is_hello;
+        quic |= is_quic;
+        udp |= proto > 0;
+        tcp |= proto < 0;
+    }
+    return quic && (hello ? udp && !tcp : udp || !tcp);
+}
+
+static void take_quic(struct paste *c, struct section *s) {
+    for (size_t i = s->st; i < s->nst; i++) {
+        c->st[i].hello = c->st[i].quic;
+        c->st[i].ranged = c->st[i].late;
+        c->st[i].own = c->st[i].early = 0;
+    }
+    s->rot = s->qrot;
+}
 
 static int judge(const struct paste *c, struct section *s, const struct dsy_say *to) {
+    const struct dsy_say quiet = {0};
     const struct opt *o;
-    int udp;
+    int bad = 0;
+    for (size_t i = s->first; i < s->last; i++) bad |= read_option(s, &c->opt[i], bad || s->old ? &quiet : to) != 0;
+    if (!s->side) s->side = plays_quic(c, s) ? 1 : -1;
     if (s->old) return refuse_nfqws1(s->old, to);
-    for (size_t i = s->first; i < s->last; i++)
-        if (read_option(s, &c->opt[i], to)) return -1;
+    if (bad) return -1;
     if (s->l3 && !s->ipv4)
         return dsy_refuse(DSY_NO_ARGUMENT, about(to, s->l3), "for ipv6 alone, firc plays strategies over ipv4");
-    udp = s->udp && s->uports & PORT_443;
-    if (s->l7 && !s->tls && s->quic ? udp || (!s->tcp && !s->udp && !s->proto) : udp && !s->tcp && (!s->l7 || s->quic)) {
-        refuse_quic(to);
-        return 1;
-    }
+    if (s->side > 0) return 1;
     o = s->tcp ? NULL : s->udp ? s->udp : s->proto;
     if (o) return dsy_refuse(DSY_NO_ARGUMENT, about(to, o), "for other traffic than tls");
     if (s->l7 && !s->tls)
@@ -749,6 +790,7 @@ static int find_jobs(struct paste *c) {
         if (s.idle && s.nst > s.st) dsy_note(&skipped, DSY_NOTE_SECTION_SKIPPED, "%d", number);
         if (!s.idle && (s.nst > s.st || s.old)) {
             s.verdict = judge(c, &s, &quiet);
+            if (s.verdict > 0) take_quic(c, &s);
             if (s.verdict >= 0 && group(c, &s, &quiet)) s.verdict = -1;
             if (s.verdict < 0 || !s.numbers) add_job(c, s.verdict < 0 ? -1 : 0);
             for (int no = 1; s.verdict >= 0 && no <= 64; no++)
@@ -1027,10 +1069,59 @@ static int sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) 
     return r;
 }
 
+static int udp_sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
+    size_t sizes[4 + 2 * DSY_STAGES] = {1200, 1250, 1350, DSY_UDP_MSS}, nsizes = 4;
+    static const uint8_t datagram[DSY_UDP_MSS] = {0xc3};
+    static const uint8_t *const held[DSYQ_HELD_MAX] = {datagram, datagram, datagram, datagram};
+    struct dsy_qplan *plan = malloc(sizeof *plan);
+    uint8_t *blob = malloc(DSY_BLOB_MAX);
+    int changed = 0, rc = plan && blob ? 0 : out_of_memory(to);
+    for (int i = 0; !rc && i < p->nstages; i++) {
+        const struct dsy_stage *s = &p->stage[i];
+        size_t n = 0;
+        to->stage = at[i];
+        if (s->min > 1200 && s->min < DSY_UDP_MSS) sizes[nsizes++] = s->min;
+        if (s->max > 1200 && s->max < DSY_UDP_MSS) sizes[nsizes++] = s->max;
+        if (s->kind != DSY_FAKE) continue;
+        if (!s->blob[0]) rc = dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob="), "fake without blob=");
+        else if (dsy_blob(NULL, s->blob, s->sni, s->mods, blob, DSY_BLOB_MAX, &n) || !n || n > DSY_UDP_MSS)
+            rc = dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob=%.80s", s->blob), "blob=%.60s: %zu bytes, one datagram takes 1 to %d",
+                            s->blob, n, DSY_UDP_MSS);
+    }
+    to->stage = 0;
+    for (size_t k = 0; !rc && k < nsizes; k++) {
+        const size_t held_n[DSYQ_HELD_MAX] = {sizes[k], sizes[k], sizes[k], sizes[k]};
+        int whole = 0, near = 0, cut = 0, all = (1 << DSYQ_HELD_MAX) - 1;
+        int r = dsy_udp_plan(p, held, held_n, DSYQ_HELD_MAX, 64, DSY_UDP_MSS + 28, plan);
+        if (r == DSY_UDP_NOROOM)
+            rc = dsy_refuse(DSY_NO_OTHER, to, "more than %zu KB of decoys and padding for one hello", sizeof plan->store / 1024);
+        else if (r)
+            rc = dsy_refuse(DSY_NO_OTHER, to, "more than %d packets or %d KB for one datagram", DSY_FRAMES_MAX, DSY_BYTES_MAX / 1024);
+        if (rc) break;
+        for (int i = 0; i < plan->nd; i++) {
+            const struct dsy_qdgram *d = &plan->d[i];
+            int lost = dsy_odd_dropped(&(struct dsy_odd){.ttl = d->ttl == 64 ? 0 : d->ttl});
+            if (d->real == DSYQ_WHOLE && !lost) whole |= 1 << d->of;
+            cut |= d->real == DSYQ_CUT;
+            if (d->real == DSYQ_WHOLE && lost) near = d->ttl;
+            changed |= d->real != DSYQ_WHOLE || d->rep > 1 || d->frag || d->n != sizes[k] || d->ttl != 64;
+        }
+        changed |= plan->nd != DSYQ_HELD_MAX;
+        if (whole == all) continue;
+        if (near) rc = dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "ip_ttl=%d", near), "ip_ttl=%d: the first packet does not reach the server", near);
+        else if (cut) rc = dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "increment"), "udplen cuts the first packet, the server cannot read it");
+        else rc = dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "drop"), "the first packet is dropped and never sent");
+    }
+    if (!rc && !changed) rc = dsy_refuse(DSY_NO_VALUE, to, "changes nothing in the first packet");
+    free(blob);
+    free(plan);
+    return rc;
+}
+
 int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap) {
     static const int at[DSY_STAGES] = {1, 2, 3, 4, 5, 6, 7, 8};
     struct dsy_say to = {.why = why, .why_cap = cap};
-    return sane(p, at, &to);
+    return p && p->proto == DSY_QUIC ? udp_sane(p, at, &to) : sane(p, at, &to);
 }
 
 static int belongs(const struct paste *c, const struct section *s, size_t i, int which) {
@@ -1040,7 +1131,7 @@ static int belongs(const struct paste *c, const struct section *s, size_t i, int
     return !which || !no || no == which;
 }
 
-static int nothing_acts(const struct opt *left, const struct dsy_say *to) {
+static int nothing_acts(enum dsy_proto proto, const struct opt *left, const struct dsy_say *to) {
     char own[64] = "";
     const char *list = own, *v;
     size_t n;
@@ -1048,7 +1139,8 @@ static int nothing_acts(const struct opt *left, const struct dsy_say *to) {
     if (left && left->kind == O_STAGE && dsy_stage_arg(left->v, "payload", &v, &n) && n < sizeof own) memcpy(own, v, n);
     if (*own) dsy_about(to, "payload=%s", own);
     else if (left && left->kind != O_STAGE) about(to, left);
-    if (dsy_list_has(list, "quic_initial", 12)) return refuse_quic(to);
+    else if (left && proto == DSY_QUIC) dsy_about(to, "%.*s", (int)strcspn(left->v, ":"), left->v);
+    if (proto == DSY_QUIC) return dsy_refuse(DSY_NO_QUIC, to, "no stage acts on the quic initial");
     return dsy_refuse(dsy_list_has(list, "http_req", 8) ? DSY_NO_HTTP : DSY_NO_TLS, to, "no stage acts on the tls hello");
 }
 
@@ -1065,7 +1157,7 @@ static void note_section(const struct paste *c, const struct section *s, const s
     for (size_t i = s->first; i < s->last; i++) {
         const struct opt *o = &c->opt[i];
         int shown = (int)strcspn(o->typed, "=");
-        struct range range;
+        struct dsy_range range;
         switch (o->kind) {
         case O_WORD: dsy_note(to, DSY_NOTE_IGNORED, "%s", o->typed); break;
         case O_REST: dsy_note(to, DSY_NOTE_REST_IGNORED, "%s", ""); break;
@@ -1073,7 +1165,7 @@ static void note_section(const struct paste *c, const struct section *s, const s
         case O_LIST: dsy_note(to, DSY_NOTE_EVERY_NAME, "%.*s", shown, o->typed); break;
         case O_OUT:
             range_read(o->v, &range);
-            if (strcmp(o->v, "a") && range_holds(&range, "hello"))
+            if (strcmp(o->v, "a") && (s->verdict > 0 ? meets_datagrams(&range, 1) : range_holds(&range, "hello")))
                 dsy_note(to, DSY_NOTE_FIRST_ONLY, "%s", o->v);
             break;
         case O_IN:
@@ -1099,6 +1191,7 @@ static int plays(const struct paste *c, const struct section *s, size_t i, int w
 
 static int play(struct paste *c, const struct section *s, int which, struct dsy_say *to, struct dsy_profile *p) {
     const struct opt *left = NULL;
+    enum dsy_proto proto = s->verdict > 0 ? DSY_QUIC : DSY_TCP;
     int at[DSY_STAGES], n = 0, count = 0;
     for (size_t i = s->st; i < s->nst; i++) {
         const struct stage *st = &c->st[i];
@@ -1118,33 +1211,41 @@ static int play(struct paste *c, const struct section *s, int which, struct dsy_
             if (!left) left = why;
             continue;
         }
-        r = dsy_parse_stage(&c->defs, st->o->v, &one, to);
+        r = dsy_parse_stage(&c->defs, proto, st->o->v, &one, to);
         if (r < 0) return r;
         if (r) {
             if (!left) left = st->o;
             continue;
         }
         if (n == DSY_STAGES) return too_many(to);
+        if (proto == DSY_QUIC && st->out) {
+            struct dsy_range range;
+            range_read(st->out->v, &range);
+            if (!meets_datagrams(&range, 1)) one.out = range;
+        }
         p->stage[n] = one;
         at[n++] = count;
     }
     to->stage = 0;
-    if (!n) return nothing_acts(left, to);
+    if (!n) return nothing_acts(proto, left, to);
     p->nstages = (uint8_t)n;
-    return sane(p, at, to);
+    p->proto = (uint8_t)proto;
+    return proto == DSY_QUIC ? udp_sane(p, at, to) : sane(p, at, to);
 }
 
 static struct dsy_say into(struct dsy_user *u, struct dsy_notes *notes) {
     return (struct dsy_say){0, u->why, u->code, u->arg, sizeof u->why, sizeof u->code, sizeof u->arg, notes};
 }
 
+static uint8_t proto_of(const struct section *s) { return s->side > 0 ? DSY_QUIC : DSY_TCP; }
+
 static int build(struct paste *c, const struct job *job, struct dsy_user *u) {
     struct section *s = &c->sec[job->sec];
     struct dsy_notes notes = c->now.notes;
     struct dsy_say to = into(u, &notes);
     int r;
-    if (s->verdict > 0) return refuse_quic(&to);
-    if (s->verdict < 0) return judge(c, s, &to) ? -1 : group(c, s, &to);
+    u->prof.proto = proto_of(s);
+    if (s->verdict < 0) return judge(c, s, &to) < 0 ? -1 : group(c, s, &to);
     if (c->now.no.code[0]) {
         memcpy(u->code, c->now.no.code, sizeof u->code);
         memcpy(u->arg, c->now.no.arg, sizeof u->arg);
@@ -1159,7 +1260,7 @@ static int build(struct paste *c, const struct job *job, struct dsy_user *u) {
     notes = c->of_section;
     r = play(c, s, job->which, &to, &u->prof);
     c->defs.n = c->now.ndefs;
-    if (r) memset(&u->prof, 0, sizeof u->prof);
+    if (r) u->prof = (struct dsy_profile){.proto = proto_of(s)};
     else u->ident = dsy_profile_ident(&u->prof);
     dsy_notes_tell(&notes, u->notes);
     return r;
@@ -1299,7 +1400,7 @@ static int count_params(struct paste *c, const struct dsy_say *to) {
         size_t all = 0;
         if (r) return r;
         for (size_t k = s->st; !again && k < s->nst; k++) c->st[k].ndef = dsy_stage_uses(&c->defs, c->st[k].o->v, c->st[k].def);
-        for (size_t k = s->st; !s->verdict && k < s->nst; k++)
+        for (size_t k = s->st; s->verdict >= 0 && k < s->nst; k++)
             if (plays(c, s, k, c->job[i].which)) all += c->st[k].params + (size_t)c->st[k].ndef * (c->defs.n / 16);
         if (spend(c, all, to)) return -1;
     }
@@ -1362,6 +1463,9 @@ int dsy_user_parse(const char *text, struct dsy_user *out) {
     memset(out, 0, sizeof *out);
     to = into(out, NULL);
     r = read_paste(&c, text, &to);
+    out->prof.proto = r ? DSY_TCP : DSY_QUIC;
+    for (size_t i = 0; !r && i < c.nsec; i++)
+        if (c.sec[i].side < 0) out->prof.proto = DSY_TCP;
     if (!r && strlen(c.text) > DSY_USER_TEXT_MAX) r = refuse_text(&to);
     if (!r && c.njob > 1)
         r = dsy_refuse(DSY_NO_SEVERAL, dsy_about(&to, "%zu", c.njob), "holds %zu strategies, add it in the WebUI", c.njob);
@@ -1376,6 +1480,7 @@ static int candidate(struct paste *c, size_t k, struct dsy_cand *all) {
     size_t size, typed = strlen(c->text);
     int alone = c->njob == 1 && typed <= DSY_USER_TEXT_MAX, r;
     memset(v, 0, sizeof *v);
+    v->u.prof.proto = proto_of(&c->sec[job->sec]);
     r = enter(c, job->sec, &to);
     if (r) return r;
     size = choose(c, job);
@@ -1383,15 +1488,13 @@ static int candidate(struct paste *c, size_t k, struct dsy_cand *all) {
     r = !alone && size > DSY_USER_TEXT_MAX ? refuse_text(&to) : build(c, job, &v->u);
     if (r == -2) return r;
     if (r)
-        v->state = !strcmp(v->u.code, DSY_NO_FILE.name)   ? DSY_CAND_FILE
-                   : !strcmp(v->u.code, DSY_NO_QUIC.name) ? DSY_CAND_QUIC
-                                                          : DSY_CAND_REFUSED;
+        v->state = !strcmp(v->u.code, DSY_NO_FILE.name) ? DSY_CAND_FILE : DSY_CAND_REFUSED;
     for (size_t i = 0; !r && i < k; i++)
         if (all[i].u.ident == v->u.ident) {
             r = dsy_refuse(DSY_NO_SAME, dsy_about(&to, "%d", all[i].number), "same strategy as number %d of this text",
                            all[i].number);
             v->state = DSY_CAND_REFUSED;
-            memset(&v->u.prof, 0, sizeof v->u.prof);
+            v->u.prof = (struct dsy_profile){.proto = v->u.prof.proto};
             v->u.ident = 0;
         }
     if (alone && (v->state != DSY_CAND_REFUSED || typed <= REFUSED_TEXT_MAX)) {
@@ -1547,6 +1650,7 @@ static int file_push(struct dsy_user_files *f, size_t *room, const char *name, c
         memcpy(e->code, u->code, sizeof e->code);
         memcpy(e->arg, u->arg, sizeof e->arg);
     }
+    e->proto = u->prof.proto;
     e->text = text;
     e->index = index;
     e->err = err;
@@ -1562,7 +1666,7 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
     uint64_t *seen = NULL;
     int bnum[DSY_BUILTIN_N];
     size_t nb = 0;
-    size_t n = 0, room = 0, nseen = 0, out = 0, frooms = 0, late = 0;
+    size_t n = 0, room = 0, nseen = 0, out = 0, frooms = 0, late = 0, quic = 0;
     int oom = 0, err = 0;
     if (files) {
         files->v = NULL;
@@ -1629,6 +1733,9 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
                     r = dsy_refuse(DSY_NO_SAME, dsy_about(&to, "%s", same), "same strategy as %s", same);
                 } else if (out >= cap) {
                     r = dsy_refuse(DSY_NO_ROOM, dsy_about(&to, "%zu", ++late), DSY_USER_LIMIT_FMT, (int)cap);
+                } else if (u.prof.proto == DSY_QUIC && ++quic > DSY_USER_QUIC_MAX) {
+                    r = dsy_refuse(DSY_NO_QUIC_ROOM, dsy_about(&to, "%zu", quic - DSY_USER_QUIC_MAX), DSY_USER_LIMIT_FMT " for quic",
+                                   DSY_USER_QUIC_MAX);
                 }
             }
             if (!r) {

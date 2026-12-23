@@ -42,7 +42,20 @@ const STRATEGIES = [
       { kind: "split", arg: "sni+1,endhost-1" },
     ],
   })),
-  { id: "user:mine", kind: "user", name: "mine", text: "--lua-desync=multisplit:pos=1" },
+  {
+    id: "user:mine",
+    kind: "user",
+    proto: "tcp",
+    name: "mine",
+    text: "--lua-desync=multisplit:pos=1",
+  },
+  {
+    id: "user:udp",
+    kind: "user",
+    proto: "quic",
+    name: "udp",
+    text: "--filter-udp=443 --lua-desync=udplen",
+  },
   {
     id: "",
     kind: "user",
@@ -223,7 +236,7 @@ test.describe("A rule's desync strategy", () => {
     await expect(row.locator("[data-strategy-tcp] [data-select-trigger]")).toBeEnabled();
   });
 
-  test("the lists are in numeric order, QUIC holds only none and its rows, search narrows", async ({
+  test("the lists are in numeric order, QUIC holds only what is for it, search narrows", async ({
     page,
   }) => {
     await setup(page, [DESYNC()]);
@@ -258,7 +271,7 @@ test.describe("A rule's desync strategy", () => {
     );
     await page.keyboard.press("Escape");
     await row.locator("[data-strategy-quic] [data-select-trigger]").click();
-    expect(await shown()).toEqual(["auto", "none", "quic:1", "quic:2", "quic:24"]);
+    expect(await shown()).toEqual(["auto", "none", "quic:1", "quic:2", "quic:24", "user:udp"]);
     await page.keyboard.press("Escape");
     await row.locator("[data-strategy-search]").fill("silver");
     await row.locator("[data-strategy-tcp] [data-select-trigger]").click();

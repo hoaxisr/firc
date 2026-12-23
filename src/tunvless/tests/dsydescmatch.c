@@ -8,6 +8,7 @@
 #include "../src/desync/dsyuser.h"
 
 #define HELLO "--filter-tcp=443 --payload=tls_client_hello "
+#define QHELLO "--filter-udp=443 --payload=quic_initial "
 #define GOOGLE "--blob=tls_google:@/opt/etc/nfqws2/tls_clienthello_www_google_com.bin "
 
 static struct dsy_part part[DSY_PARTS_MAX];
@@ -203,6 +204,18 @@ static void every_quic_row_says_what_it_does(void) {
     }
 }
 
+static void user_quic_strategy_says_what_it_does(void) {
+    check_str("junk several times and a longer packet", "fake() times(6) pad(8)",
+              words(QHELLO "--lua-desync=fake:blob=stun:repeats=6 --lua-desync=udplen:increment=8"));
+    check_str("a packet cut shorter", "raw(send) pad(-3)",
+              words(QHELLO "--lua-desync=send --lua-desync=udplen:increment=-3"));
+    check_str("the drop after the fragments is not told", "frag(88)",
+              words(QHELLO "--lua-desync=send:ipfrag:ipfrag_pos_udp=88 --lua-desync=drop"));
+    check_str("fragments cut at 8 unless told, the last one first", "fragback(8)",
+              words(QHELLO "--lua-desync=send:ipfrag:ipfrag_disorder --lua-desync=drop"));
+    check_str("a whole copy sent twice", "raw(send) times(2)", words(QHELLO "--lua-desync=send:repeats=2"));
+}
+
 static void longest_position_list_is_whole(void) {
     static const char list[] = "sniext+10000,sniext+10001,sniext+10002,sniext+10003,sniext+10004,sniext+10005,sniext+10006,host";
     char text[256], want[128];
@@ -305,6 +318,7 @@ int main(void) {
     parts_follow_stage_order();
     every_golden_and_silver_row_has_a_part_other_than_raw();
     every_quic_row_says_what_it_does();
+    user_quic_strategy_says_what_it_does();
     longest_position_list_is_whole();
     no_more_parts_than_asked_for();
     eight_stages_of_three_parts_fit();

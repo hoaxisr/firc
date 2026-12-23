@@ -13,6 +13,7 @@
 #include "dsyflow.h"
 #include "dsyhello.h"
 #include "dsylprobe.h"
+#include "dsyudp.h"
 #include "dsyuser.h"
 #include "sockmark.h"
 #include "tls13.h"
@@ -189,4 +190,39 @@ int dsyt_reply(int stop_fd, int fd, const struct dsyl_hello *h, const struct dsy
     if (!played || !dsy_decoy_may_arrive(played)) return 1;
     *reason = "unproven";
     return -1;
+}
+
+int dsyt_qplay(int fd, uint32_t mark, struct dsyt_qprobe *b, int slot, const struct dsy_profile *own) {
+    int ttl = 64, mtu = 0;
+    socklen_t sl = sizeof ttl;
+    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &sl) != 0) ttl = 64;
+    sl = sizeof mtu;
+    if (getsockopt(fd, IPPROTO_IP, IP_MTU, &mtu, &sl) != 0 || mtu <= 0) mtu = 1500;
+    const uint8_t *held[2] = {b->init[0], b->init[1]};
+    if (own ? dsy_udp_plan(own, held, b->init_n, 2, ttl, mtu, &b->plan)
+            : dsyq_slot_plan(slot, held, b->init_n, 2, ttl, mtu, &b->plan))
+        return 1;
+    return dsy_udp_send(fd, mark, &b->plan, ttl) ? -1 : 0;
+}
+
+int dsyt_qreply(int stop_fd, int fd, struct dsyt_qprobe *b, const char **reason) {
+    uint64_t due = dsyt_now_ms() + DSYT_TRIAL_MS;
+    for (;;) {
+        ssize_t r = recv(fd, b->rx, sizeof b->rx, 0);
+        if (r >= 0) {
+            if (dsyq_server_answer(&b->qi, b->rx, (size_t)r)) return 1;
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            *reason = "icmp";
+            return -1;
+        }
+        uint64_t now = dsyt_now_ms();
+        int w = now >= due ? 0 : dsyt_wait(stop_fd, fd, POLLIN, (int)(due - now));
+        if (w < 0) return -2;
+        if (w == 0) {
+            *reason = "silent";
+            return -1;
+        }
+    }
 }

@@ -25,6 +25,7 @@ export abstract class StrategyPicks {
   protected edits = 0;
 
   abstract get free(): number;
+  abstract get freeQuic(): number;
   abstract get idle(): boolean;
   abstract get chosen(): StrategyFound[];
   protected abstract recount(): Promise<void>;
@@ -33,8 +34,17 @@ export abstract class StrategyPicks {
     return Math.max(0, this.chosen.length - this.free);
   }
 
+  get overQuic(): number {
+    const { length } = this.chosen.filter((c) => c.proto === "quic");
+    return Math.max(0, length - this.freeQuic);
+  }
+
+  get fits(): boolean {
+    return this.over === 0 && this.overQuic === 0;
+  }
+
   get canAdd(): boolean {
-    return this.idle && this.chosen.length > 0 && this.over === 0 && this.nameProblems().size === 0;
+    return this.idle && this.chosen.length > 0 && this.fits && this.nameProblems().size === 0;
   }
 
   nameOf(c: StrategyFound): string {
@@ -82,7 +92,7 @@ export abstract class StrategyPicks {
     } catch (error) {
       const { name, code } = refusalOf(error);
       await this.recount();
-      if (code === "room" && this.over > 0) return null;
+      if (/^(quic_)?room$/.test(code ?? "") && !this.fits) return null;
       const n = edits === this.edits ? list.find((c) => c.name === name)?.n : 0;
       this.failure = { n: n ?? 0, error, file: false };
       return null;

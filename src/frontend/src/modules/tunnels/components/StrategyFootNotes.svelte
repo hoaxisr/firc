@@ -3,7 +3,7 @@
   import { fileFailure, strategyFailure } from "../strategies.svelte";
   import type { StrategyPicks } from "../strategy-picks.svelte";
 
-  import { untickText } from "../strategy-check-text";
+  import { untickQuicText, untickText } from "../strategy-check-text";
 
   let {
     id,
@@ -34,6 +34,11 @@
   {#if picks.over > 0 && !running}
     <div class="warn" role="status" data-too-many>
       {untickText(picks.over, picks.free, t, locale.current)}
+    </div>
+  {/if}
+  {#if picks.overQuic > 0 && !running}
+    <div class="warn" role="status" data-too-many-quic>
+      {untickQuicText(picks.overQuic, picks.freeQuic, t, locale.current)}
     </div>
   {/if}
   {#if silent}

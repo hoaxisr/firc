@@ -28,6 +28,7 @@
 #include "firc/tunnels_api.h"
 #include "firc/tunrun.h"
 
+#define QUIC_A "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6"
 #define OK_A "--lua-desync=multisplit:pos=1,99"
 #define ONE(name, text) "{\"strategies\":[{\"name\":\"" name "\",\"text\":\"" text "\"}]}"
 #define BAD_ARG "--lua-desync=fake:blob=fake_default_tls:tcp_nop_del"
@@ -159,7 +160,8 @@ firc_err_t __wrap_firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratch
         at += (size_t)snprintf(g_asked + at, sizeof g_asked - at, "%s\n", sites[i]);
     }
     for (size_t i = 0; i < n; i++) {
-        at += (size_t)snprintf(g_asked + at, sizeof g_asked - at, "%d %s\n", strategies[i].n, strategies[i].text);
+        at += (size_t)snprintf(g_asked + at, sizeof g_asked - at, "%d%s %s\n", strategies[i].n,
+                               strategies[i].quic ? " quic" : "", strategies[i].text);
     }
     firc_stratcheck_opts_t local = local_opts(o);
     return __real_firc_stratcheck_start(c, &local, sites, n_sites, strategies, n, id);
@@ -488,6 +490,8 @@ TEST a_user_file_follows_the_built_ins_with_its_pasted_text(void)
     ASSERT_STR_EQ("user:mine", str_at(mine, "id"));
     ASSERT_STR_EQ("mine", str_at(mine, "name"));
     ASSERT_STR_EQ("user", str_at(mine, "kind"));
+    ASSERT_STR_EQ("tcp", str_at(mine, "proto"));
+    ASSERT_EQ(NULL, str_at(cJSON_GetArrayItem(rows, 85), "proto"));
     ASSERT_STR_EQ("nfqws2 --qnum=200 " OK_A "\r\n", str_at(mine, "text"));
     char *notes = cJSON_PrintUnformatted(cJSON_GetObjectItemCaseSensitive(mine, "notes"));
     ASSERT_STR_EQ("[{\"code\":\"ignored\",\"arg\":\"nfqws2\"},{\"code\":\"ignored\",\"arg\":\"--qnum\"}]", notes);
@@ -542,6 +546,26 @@ static void pins(sx_t *s)
     strat_file(s, "keeper", "--lua-desync=multisplit:pos=1,98");
 }
 
+static void quic_pin(sx_t *s)
+{
+    const char *const none[] = {NULL};
+    pin_group(s, "delta", none, 1);
+    strat_file(s, "keep", QUIC_A);
+    const firc_group_t *g = firc_ruleset_group(firc_app_user_group_at(s->app, 0));
+    (void)firc_strset(&g->rules[0]->strategy_quic, "user:keep");
+}
+
+TEST deleting_a_strategy_pinned_for_quic_is_refused(void)
+{
+    ASSERT(sx_start(quic_pin) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, call("DELETE", "/api/v1/strategies/keep", NULL, &ans));
+    ASSERT_STR_EQ("strategy keep is pinned by groups delta", str_at(ans, "error"));
+    cJSON_Delete(ans);
+    ASSERT(strat_exists(g_sx, "keep"));
+    PASS();
+}
+
 TEST deleting_a_pinned_strategy_names_its_groups_and_keeps_it(void)
 {
     ASSERT(sx_start(pins) != NULL);
@@ -568,14 +592,14 @@ TEST parse_saves_nothing(void)
                         &ans));
     ASSERT(answer_is(
         ans,
-        "{\"found\":[{\"n\":1,\"state\":\"ok\",\"name\":\"strategy-1\",\"text\":"
+        "{\"found\":[{\"n\":1,\"state\":\"ok\",\"proto\":\"tcp\",\"name\":\"strategy-1\",\"text\":"
         "\"--hostlist=a.txt --lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multisplit:pos=2\","
         "\"parts\":[{\"kind\":\"fake\",\"arg\":\"vk.com\"},{\"kind\":\"split\",\"arg\":\"2\"}],"
         "\"notes\":[{\"code\":\"every_name\",\"arg\":\"--hostlist\"}]},"
-        "{\"n\":2,\"state\":\"refused\",\"name\":\"strategy-2\",\"text\":\"" BAD_ARG "\",\"parts\":[],"
+        "{\"n\":2,\"state\":\"refused\",\"proto\":\"tcp\",\"name\":\"strategy-2\",\"text\":\"" BAD_ARG "\",\"parts\":[],"
         "\"error\":\"stage 1: tcp_nop_del is not supported\",\"code\":\"argument\",\"arg\":\"tcp_nop_del\"},"
-        "{\"n\":3,\"state\":\"quic\",\"name\":\"strategy-3\",\"text\":\"--filter-udp=443 " OK_A "\",\"parts\":[],"
-        "\"error\":\"for quic, which firc does not take yet\",\"code\":\"quic_later\",\"arg\":\"\"}],\"free\":32}"));
+        "{\"n\":3,\"state\":\"refused\",\"proto\":\"quic\",\"name\":\"strategy-3\",\"text\":\"--filter-udp=443 " OK_A "\",\"parts\":[],"
+        "\"notes\":[{\"code\":\"no_effect\",\"arg\":\"multisplit\"}],\"error\":\"no stage acts on the quic initial\",\"code\":\"no_quic\",\"arg\":\"multisplit\"}],\"free\":32,\"freeQuic\":8}"));
     ASSERT_EQ(-1, access(g_sx->strat, F_OK));
     ASSERT_EQ(-1, access(g_sx->blobs, F_OK));
     ASSERT_EQ(0, restarts());
@@ -693,6 +717,30 @@ TEST a_body_of_another_shape_is_400_value(void)
     }
     ASSERT_FALSE(strat_exists(g_sx, "a"));
     ASSERT_EQ(0, restarts());
+    PASS();
+}
+
+TEST a_quic_file_is_listed_as_quic(void)
+{
+    ASSERT(sx_start(NULL) != NULL);
+    strat_file(g_sx, "q", QUIC_A);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call("GET", "/api/v1/strategies", NULL, &ans));
+    const cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(ans, "strategies"), 86);
+    ASSERT_STR_EQ("user:q", str_at(row, "id"));
+    ASSERT_STR_EQ("user", str_at(row, "kind"));
+    ASSERT_STR_EQ("quic", str_at(row, "proto"));
+    ASSERT_EQ(NULL, str_at(row, "error"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call("POST", "/api/v1/strategies/parse", "{\"text\":\"" QUIC_A " --new " OK_A "\"}", &ans));
+    ASSERT_EQ(7, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "freeQuic")));
+    ASSERT_EQ(31, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "free")));
+    const cJSON *found = cJSON_GetObjectItemCaseSensitive(ans, "found");
+    ASSERT_STR_EQ("quic", str_at(cJSON_GetArrayItem(found, 0), "proto"));
+    ASSERT_STR_EQ("known", str_at(cJSON_GetArrayItem(found, 0), "state"));
+    ASSERT_STR_EQ("tcp", str_at(cJSON_GetArrayItem(found, 1), "proto"));
+    ASSERT_STR_EQ("ok", str_at(cJSON_GetArrayItem(found, 1), "state"));
+    cJSON_Delete(ans);
     PASS();
 }
 
@@ -1146,16 +1194,36 @@ TEST a_check_gets_the_picked_texts_and_the_sites(void)
     char want[512];
     snprintf(want, sizeof want,
              "{\"id\":%u,\"state\":\"running\",\"mode\":\"check\",\"done\":0,\"total\":10,\"leftS\":13,\"sites\":["
-             "{\"host\":\"youtube.com\",\"state\":\"wait\",\"opened\":0,\"tried\":0},"
-             "{\"host\":\"rutracker.org\",\"state\":\"wait\",\"opened\":0,\"tried\":0}],\"pick\":[3,1],\"rows\":["
-             "{\"n\":3,\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},{\"state\":\"wait\",\"opened\":0,\"tried\":0}]},"
-             "{\"n\":1,\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},{\"state\":\"wait\",\"opened\":0,\"tried\":0}]}]}",
+             "{\"host\":\"youtube.com\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}},"
+             "{\"host\":\"rutracker.org\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}],\"pick\":[3,1],\"rows\":["
+             "{\"n\":3,\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},{\"state\":\"wait\",\"opened\":0,\"tried\":0}]},"
+             "{\"n\":1,\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},{\"state\":\"wait\",\"opened\":0,\"tried\":0}]}]}",
              id);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
     ASSERT(answer_is(ans, want));
     ASSERT(access(g_sx->strat, F_OK) != 0);
     ASSERT_EQ(0, restarts());
+    PASS();
+}
+
+TEST a_check_of_both_kinds_tells_a_baseline_for_each(void)
+{
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check(ASK("[\"a.test\"]", OK_A " --new " QUIC_A, "[1,2]"), &id));
+    ASSERT(strstr(g_asked, "a.test\n1 --") != NULL);
+    ASSERT(strstr(g_asked, "\n2 quic --") != NULL);
+    ASSERT(check_says("sites", "[{\"host\":\"a.test\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0},"
+                               "\"quic\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}]"));
+    ASSERT(check_says("rows", "[{\"n\":1,\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0}]},"
+                              "{\"n\":2,\"proto\":\"quic\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0}]}]"));
+    ASSERT_EQ(204, call("DELETE", CHECK, NULL, NULL));
+    char path[64];
+    snprintf(path, sizeof path, CHECK "?id=%u", id);
+    ASSERT_EQ(204, call("DELETE", path, NULL, NULL));
+    ASSERT_EQ(202, start_check(ASK("[\"a.test\"]", QUIC_A, "[1]"), &id));
+    ASSERT(check_says("sites", "[{\"host\":\"a.test\",\"quic\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}]"));
     PASS();
 }
 
@@ -1180,14 +1248,15 @@ TEST a_check_knows_the_pool_of_the_daemon(void)
 TEST the_answer_names_every_state(void)
 {
     static firc_stratcheck_view_t v = {.id = 7, .state = FIRC_SC_DONE, .done = 12, .total = 40, .left_s = 30,
-                                       .n_sites = 5, .n_rows = 1};
+                                       .n_sites = 5, .n_rows = 1, .plays = {true, true}};
     static const char *const hosts[] = {"a.b", "b.b", "c.b", "d.b", "e.b"};
     for (int i = 0; i < 5; i++) {
         snprintf(v.site[i].host, sizeof v.site[i].host, "%s", hosts[i]);
-        v.site[i].base.state = (uint8_t)i;
+        v.site[i].base[0].state = (uint8_t)i;
+        v.site[i].base[1].state = (uint8_t)(i + 2);
         v.row[0].cell[i].state = (uint8_t)i;
     }
-    v.site[1].base.tried = 3;
+    v.site[1].base[0].tried = 3;
     v.row[0].n = 3;
     v.row[0].cell[2].opened = 2;
     v.row[0].cell[2].tried = 3;
@@ -1198,18 +1267,24 @@ TEST the_answer_names_every_state(void)
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
     ASSERT(answer_is(ans, "{\"id\":7,\"state\":\"done\",\"mode\":\"check\",\"done\":12,\"total\":40,\"leftS\":30,\"sites\":["
-                          "{\"host\":\"a.b\",\"state\":\"wait\",\"opened\":0,\"tried\":0},"
-                          "{\"host\":\"b.b\",\"state\":\"closed\",\"opened\":0,\"tried\":3},"
-                          "{\"host\":\"c.b\",\"state\":\"open\",\"opened\":0,\"tried\":0},"
-                          "{\"host\":\"d.b\",\"state\":\"silent\",\"opened\":0,\"tried\":0},"
-                          "{\"host\":\"e.b\",\"state\":\"no_address\",\"opened\":0,\"tried\":0}],\"pick\":[3],"
-                          "\"rows\":[{\"n\":3,\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},"
+                          "{\"host\":\"a.b\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}"
+                          ",\"quic\":{\"state\":\"open\",\"opened\":0,\"tried\":0}},"
+                          "{\"host\":\"b.b\",\"tcp\":{\"state\":\"closed\",\"opened\":0,\"tried\":3}"
+                          ",\"quic\":{\"state\":\"silent\",\"opened\":0,\"tried\":0}},"
+                          "{\"host\":\"c.b\",\"tcp\":{\"state\":\"open\",\"opened\":0,\"tried\":0}"
+                          ",\"quic\":{\"state\":\"unsent\",\"opened\":0,\"tried\":0}},"
+                          "{\"host\":\"d.b\",\"tcp\":{\"state\":\"silent\",\"opened\":0,\"tried\":0}"
+                          ",\"quic\":{\"state\":\"no_address\",\"opened\":0,\"tried\":0}},"
+                          "{\"host\":\"e.b\",\"tcp\":{\"state\":\"unsent\",\"opened\":0,\"tried\":0}"
+                          ",\"quic\":{\"state\":\"no_dns\",\"opened\":0,\"tried\":0}}],\"pick\":[3],"
+                          "\"rows\":[{\"n\":3,\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0},"
                           "{\"state\":\"run\",\"opened\":0,\"tried\":0},{\"state\":\"end\",\"opened\":2,\"tried\":3},"
                           "{\"state\":\"unsent\",\"opened\":0,\"tried\":0},"
                           "{\"state\":\"noconn\",\"opened\":0,\"tried\":0}]}]}"));
-    v.site[4].base.state = FIRC_SC_SITE_NO_DNS;
+    v.site[4].base[0].state = FIRC_SC_SITE_NO_DNS;
     ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
-    ASSERT_STR_EQ("no_dns", str_at(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(ans, "sites"), 4), "state"));
+    const cJSON *last = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(ans, "sites"), 4);
+    ASSERT_STR_EQ("no_dns", str_at(cJSON_GetObjectItemCaseSensitive(last, "tcp"), "state"));
     cJSON_Delete(ans);
     static const char *const names[] = {"\"idle\"", "\"running\"", "\"done\"", "\"stopped\"", "\"timeout\"", "\"failed\"",
                                         "\"uplink_changed\""};
@@ -1232,7 +1307,7 @@ TEST a_search_gets_the_site_and_the_set(void)
     char want[256];
     snprintf(want, sizeof want,
              "{\"id\":%u,\"state\":\"running\",\"mode\":\"find\",\"found\":0,\"done\":0,\"total\":0,\"leftS\":0,\"sites\":["
-             "{\"host\":\"youtube.com\",\"state\":\"wait\",\"opened\":0,\"tried\":0}],\"pick\":[],\"rows\":[]}",
+             "{\"host\":\"youtube.com\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}],\"pick\":[],\"rows\":[]}",
              id);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
@@ -1391,7 +1466,8 @@ TEST known_may_be_picked_and_refused_may_not(void)
         {THREE, "[2]", "function", "nosuch"},
         {THREE, "[1,2]", "function", "nosuch"},
         {THREE, "[4]", "value", "pick"},
-        {"--filter-udp=443 --filter-l7=quic --lua-desync=fake:blob=fake_default_quic", "[1]", "quic_later", NULL},
+        {"--filter-udp=443 --filter-l7=quic --lua-desync=fake:blob=fake_default_quic", "[2]", "value", "pick"},
+        {"--filter-udp=443 --filter-l7=quic --lua-desync=multisplit:pos=1", "[1]", "no_quic", "multisplit"},
         {"--lua-desync=fake:blob=gone.bin:tcp_md5 --lua-desync=multisplit:pos=2", "[1]", "file", "gone.bin"},
         {"hello", "[1]", "no_tls", NULL},
     };
@@ -1541,7 +1617,7 @@ TEST a_search_tells_that_no_resolver_answered(void)
     char want[256];
     snprintf(want, sizeof want,
              "{\"id\":%u,\"state\":\"done\",\"mode\":\"find\",\"end\":\"none\",\"found\":0,\"done\":0,\"total\":0,\"leftS\":0,"
-             "\"sites\":[{\"host\":\"a.test\",\"state\":\"no_dns\",\"opened\":0,\"tried\":0}],\"pick\":[],\"rows\":[]}",
+             "\"sites\":[{\"host\":\"a.test\",\"tcp\":{\"state\":\"no_dns\",\"opened\":0,\"tried\":0}}],\"pick\":[],\"rows\":[]}",
              id);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
@@ -1668,6 +1744,7 @@ SUITE(strategies_api)
     RUN_TEST(a_user_file_follows_the_built_ins_with_its_pasted_text);
     RUN_TEST(a_strategy_the_engine_cannot_run_is_refused_by_name);
     RUN_TEST(an_add_and_a_delete_each_restart_the_desync_tunnels);
+    RUN_TEST(deleting_a_strategy_pinned_for_quic_is_refused);
     RUN_TEST(deleting_a_pinned_strategy_names_its_groups_and_keeps_it);
     RUN_TEST(a_directory_that_is_a_file_lists_nothing_and_says_why);
     RUN_TEST(an_add_that_cannot_build_its_answer_stores_nothing);
@@ -1678,6 +1755,7 @@ SUITE(strategies_api)
     RUN_TEST(parse_of_empty_text_is_400);
     RUN_TEST(a_zero_byte_in_a_text_is_refused);
     RUN_TEST(a_body_of_another_shape_is_400_value);
+    RUN_TEST(a_quic_file_is_listed_as_quic);
     RUN_TEST(add_restarts_once);
     RUN_TEST(every_store_refusal_has_a_code);
     RUN_TEST(add_over_512k_is_text_long);
@@ -1695,6 +1773,7 @@ SUITE(strategies_api)
     RUN_TEST(without_the_tunnels_files_are_only_listed);
     RUN_TEST(no_check_yet_is_idle);
     RUN_TEST(a_check_gets_the_picked_texts_and_the_sites);
+    RUN_TEST(a_check_of_both_kinds_tells_a_baseline_for_each);
     RUN_TEST(a_check_knows_the_pool_of_the_daemon);
     RUN_TEST(the_answer_names_every_state);
     RUN_TEST(a_search_gets_the_site_and_the_set);

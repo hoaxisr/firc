@@ -100,6 +100,18 @@ describe("strategy options", () => {
     );
   });
 
+  it("offer an own strategy only where it can play", () => {
+    const rows = [
+      row("user:tls", "user", { proto: "tcp" }),
+      row("user:udp", "user", { proto: "quic" }),
+      row("quic:3", "quic"),
+    ];
+    const offered = (proto: "tcp" | "quic") =>
+      strategyOptions(rows, proto, "auto", en, "en").map((o) => o.value);
+    assert.deepStrictEqual(offered("tcp"), ["auto", "user:tls"]);
+    assert.deepStrictEqual(offered("quic"), ["auto", "quic:3", "user:udp"]);
+  });
+
   it("put every golden before any silver whatever the answer order", () => {
     const rows = [row("silver:1", "silver"), row("golden:45", "golden"), row("golden:9", "golden")];
     assert.deepStrictEqual(
@@ -352,6 +364,7 @@ describe("the notes of a strategy", () => {
     ["syn", "", /drop the connection/, /обрывают/],
     ["badsum", "", /fake data for real/, /поддельные данные за настоящие/],
     ["ttl", "4", /hops/, /узлов сети/],
+    ["full_ttl", "ip_autottl=-2,3-20", /is not known there/, /расстояние до сайта/],
     ["more", "12", /^and 12 more$/, /^и ещё 12$/],
   ];
 
@@ -484,6 +497,20 @@ describe("a strategy in words", () => {
       ["times", "5", "5 раз", "5 times"],
       ["pad", "64", "пакет длиннее на 64 байта", "the packet is 64 bytes longer"],
       ["pad", "256", "пакет длиннее на 256 байт", "the packet is 256 bytes longer"],
+      ["pad", "-3", "пакет короче на 3 байта", "the packet is 3 bytes shorter"],
+      ["pad", "-8", "пакет короче на 8 байт", "the packet is 8 bytes shorter"],
+      [
+        "frag",
+        "88",
+        "двумя IP-фрагментами, разрез после байта 88",
+        "in two IP fragments, cut after byte 88",
+      ],
+      [
+        "fragback",
+        "8",
+        "двумя IP-фрагментами, разрез после байта 8, второй идёт первым",
+        "in two IP fragments, cut after byte 8, the second one first",
+      ],
       ["reverse", "", "куски в обратном порядке", "the pieces in reverse order"],
       ["hostlast", "", "кусок с именем сайта последним", "the piece with the site name goes last"],
     ]) {
@@ -538,7 +565,7 @@ describe("the reason of a refusal", () => {
     ["nfqws1", "", "Это стратегия nfqws1. Нужна для nfqws2, с параметром --lua-desync"],
     ["breaks", "ip_ttl=64", "Соединения перестали бы открываться (ip_ttl=64)"],
     ["no_tls", "", "Здесь нет стратегии для сайтов по HTTPS"],
-    ["quic_later", "", "Для QUIC, появится позже"],
+    ["no_quic", "multisplit", "Для QUIC multisplit ничего не делает"],
     [
       "no_uplink",
       "tunvless1",
@@ -566,6 +593,7 @@ describe("the reason of a refusal", () => {
     ["taken", "mine", "Имя mine уже занято"],
     ["same", "golden:3", "Такая же уже есть: Golden №3"],
     ["room", "2", "Можно хранить не больше 32 своих стратегий, лишних: 2"],
+    ["quic_room", "1", "Своих стратегий для QUIC может быть не больше 8, лишних: 1"],
     ["used", "one, two", "Сначала удалите стратегии, которым нужен этот файл: one, two"],
     ["shipped", "zero_256", "Файл zero_256 входит в firc, заменить его нельзя"],
     ["size", "9000", "Размер файла должен быть от 1 до 8192 байт"],
@@ -582,8 +610,8 @@ describe("the reason of a refusal", () => {
 
   it("no code of the daemon's closed set is missing here", () => {
     const closed =
-      "incoming handshake function argument file nfqws1 breaks no_tls quic_later no_doh no_uplink http gap number " +
-      "stages hex_long value text_long several other name taken same room used shipped size files_full io running";
+      "incoming handshake function argument file nfqws1 breaks no_tls no_quic no_doh no_uplink http gap number " +
+      "stages hex_long value text_long several other name taken same room quic_room used shipped size files_full io running";
     assert.deepStrictEqual([...new Set(RU.map(([code]) => code))].sort(), closed.split(" ").sort());
   });
 

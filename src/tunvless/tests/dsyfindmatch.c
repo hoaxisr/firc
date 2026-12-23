@@ -745,6 +745,17 @@ static void a_site_that_never_connects_is_silent_at_once(void) {
     check("a_site_that_never_connects_is_silent_at_once: three attempts", 3, g_plays);
 }
 
+static enum dsy_try_end never_sent(const struct play *p, uint32_t *ms) {
+    (void)ms;
+    return p->nth == 2 ? DSY_TRY_UNSENT : DSY_TRY_NOCONN;
+}
+
+static void a_site_nothing_can_be_sent_to_is_unsent_at_once(void) {
+    start(DSYF_QUICK, NULL, 0);
+    check("a_site_nothing_can_be_sent_to_is_unsent_at_once", DSYF_UNSENT, hunt(never_sent, 0));
+    check("a_site_nothing_can_be_sent_to_is_unsent_at_once: three attempts", 3, g_plays);
+}
+
 static void set_run_out_is_none(void) {
     long n = total(DSYF_FULL);
     for (int side = 0; side < 2; side++) {
@@ -822,6 +833,7 @@ int main(void) {
     a_bad_connection_is_not_a_loss();
     open_site_ends_it_before_the_first_strategy();
     a_site_that_never_connects_is_silent_at_once();
+    a_site_nothing_can_be_sent_to_is_unsent_at_once();
     set_run_out_is_none();
     ten_unsent_in_a_row_is_unsent();
     one_that_cannot_be_sent_is_skipped_and_counted();

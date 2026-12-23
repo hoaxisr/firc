@@ -36,6 +36,7 @@ export class StrategySearch extends StrategyRun {
   site = $state.raw(remembered(SITE_KEY) || FIRST_SITE);
   set = $state.raw<StrategySet>("quick");
   finds = $state.raw<StrategyFindsRes>(NO_FINDS);
+  readonly freeQuic = 0;
   #front = $state.raw<SearchWatch>("off");
   #open = $state.raw<number[]>([]);
   #added = $state.raw(false);
@@ -68,6 +69,7 @@ export class StrategySearch extends StrategyRun {
       const same = find.same || saved.get(find.text);
       return {
         ...find,
+        proto: "tcp",
         n: this.#numbers.get(find.text)!,
         state: same ? "known" : "ok",
         same,

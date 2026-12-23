@@ -1752,7 +1752,7 @@ definitions:
         type: string
     type: object
   types.RuleStrategy:
-    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:16` or `user:<name>`; `quic` is `none` or `quic:1`..`quic:24`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
+    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:16` or `user:<name>`; `quic` is `none`, `quic:1`..`quic:24` or `user:<name>`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`) or a user strategy of the other protocol (`strategy <id> is not for quic` / `is not for tcp`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
     properties:
       quic:
         example: quic:2
@@ -1799,7 +1799,7 @@ definitions:
       strategy:
         $ref: '#/definitions/types.RuleStrategy'
       strategyError:
-        description: 'Read-only, present only on a pinned rule whose pin cannot play now: `strategy <id> does not exist`, `could not read strategy <id>: <system error>` or `no desync tunnel in the group''s interfaces`.'
+        description: 'Read-only, present only on a pinned rule whose pin cannot play now: `strategy <id> does not exist`, `strategy <id> is not for quic`, `strategy <id> is not for tcp`, `could not read strategy <id>: <system error>` or `no desync tunnel in the group''s interfaces`.'
         example: strategy user:gone does not exist
         type: string
       type:
@@ -3022,20 +3022,29 @@ definitions:
         type: integer
     type: object
   types.StrategyCheckSite:
+    description: 'The site without any strategy: tcp when a TLS strategy or a search is played, quic when a QUIC strategy is'
     properties:
       host:
         example: rutracker.org
         type: string
+      quic:
+        $ref: '#/definitions/types.StrategyCheckBase'
+      tcp:
+        $ref: '#/definitions/types.StrategyCheckBase'
+    type: object
+  types.StrategyCheckBase:
+    properties:
       opened:
         description: 'Attempts without any strategy that got a server answer'
         type: integer
       state:
-        description: 'What the site does without a strategy. wait: not known yet; closed: it does not open, strategies are checked on it; open: it opens by itself; silent: it takes no connection; no_address: it has no public IPv4 address; no_dns: no resolver answered. All but wait and closed get no strategy, their cells stay wait'
+        description: 'What the site does without a strategy. wait: not known yet; closed: it does not open, strategies are checked on it, over QUIC a site without HTTP/3 looks the same; open: it opens by itself; silent: it takes no connection, over QUIC its port is closed; unsent: the router could not send to it; no_address: it has no public IPv4 address; no_dns: no resolver answered. All but wait and closed get no strategy, their cells stay wait'
         enum:
         - wait
         - closed
         - open
         - silent
+        - unsent
         - no_address
         - no_dns
         type: string
@@ -3053,6 +3062,11 @@ definitions:
       n:
         description: 'The number of the strategy'
         type: integer
+      proto:
+        enum:
+        - tcp
+        - quic
+        type: string
     type: object
   types.StrategyCheckRes:
     properties:
@@ -3060,7 +3074,7 @@ definitions:
         description: 'Attempts made; of a search, strategies played to their end'
         type: integer
       end:
-        description: 'Only on a search that is done. none: the set ran out, or the site opens by itself or has no address, see its state; enough: finds in 10 families, equal ones not counted; turned: the best find stopped opening the site, twice; silent: the site takes no connection, from the start or ten times in a row; unsent: the router could not send ten strategies in a row'
+        description: 'Only on a search that is done. none: the set ran out, or the site opens by itself or has no address, see its state; enough: finds in 10 families, equal ones not counted; turned: the best find stopped opening the site, twice; silent: the site takes no connection, from the start or ten times in a row; unsent: the router could not send to the site, from the start or ten strategies in a row'
         enum:
         - none
         - enough
@@ -3115,7 +3129,7 @@ definitions:
   types.StrategyErrorRes:
     properties:
       arg:
-        description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
+        description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room and quic_room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
         example: tcp_nop_del
         type: string
       code:
@@ -3129,7 +3143,7 @@ definitions:
         - nfqws1
         - breaks
         - no_tls
-        - quic_later
+        - no_quic
         - http
         - gap
         - number
@@ -3144,6 +3158,7 @@ definitions:
         - taken
         - same
         - room
+        - quic_room
         - used
         - shipped
         - size
@@ -3235,17 +3250,22 @@ definitions:
         items:
           $ref: '#/definitions/types.StrategyPart'
         type: array
+      proto:
+        description: 'What it is for: TLS over TCP or QUIC'
+        enum:
+        - tcp
+        - quic
+        type: string
       same:
         description: 'Only on known: the id of the equal strategy'
         example: golden:3
         type: string
       state:
-        description: 'ok can be saved; known equals a built-in or a saved one; file names a file the router does not have (arg); quic is for QUIC; refused cannot be played'
+        description: 'ok can be saved; known equals a built-in or a saved one; file names a file the router does not have (arg); refused cannot be played'
         enum:
         - ok
         - known
         - file
-        - quic
         - refused
         type: string
       text:
@@ -3321,11 +3341,14 @@ definitions:
       free:
         description: 'How many more strategies can be saved'
         type: integer
+      freeQuic:
+        description: 'How many of them may be for QUIC'
+        type: integer
     type: object
   types.StrategyPart:
     properties:
       arg:
-        description: 'fake: the site the decoy names, empty when it names none; split, disorder, fakedsplit, fakeddisorder: the positions as zapret2 writes them; raw: the zapret2 function. On QUIC rows: noise: R,P, R junk packets before each of the first P; times: how many times the fake is sent; pad: bytes added to the packet; reaches (the junk gets to the site), reverse (the pieces go in reverse order) and hostlast (the piece with the site name goes last) have none'
+        description: 'fake: the site the decoy names, empty when it names none; split, disorder, fakedsplit, fakeddisorder: the positions as zapret2 writes them; raw: the zapret2 function. On QUIC strategies: noise: R,P, R junk packets before each of the first P; times: how many times the fake is sent; pad: bytes added to the packet, below 0 cut off it; frag, fragback: the byte of the UDP packet an IP fragment ends at, fragback sends the second fragment first; reaches (the junk gets to the site), reverse (the pieces go in reverse order) and hostlast (the piece with the site name goes last) have none'
         example: 1,midsld
         type: string
       kind:
@@ -3342,6 +3365,8 @@ definitions:
         - reaches
         - times
         - pad
+        - frag
+        - fragback
         - reverse
         - hostlast
         type: string
@@ -3391,6 +3416,7 @@ definitions:
         - syn
         - badsum
         - ttl
+        - full_ttl
         - more
         example: ignored
         type: string
@@ -3401,7 +3427,7 @@ definitions:
         description: 'Only with code, as in StrategyErrorRes; for name the whole file name'
         type: string
       code:
-        description: 'Only on a user file that cannot be used, as in StrategyErrorRes; room: past the limit of 32, arg is its place past it'
+        description: 'Only on a user file that cannot be used, as in StrategyErrorRes; room: past the limit of 32, arg is its place past it; quic_room: past the limit of 8 for QUIC, the same'
         type: string
       error:
         description: 'Only on a user file that cannot be used: why'
@@ -3437,6 +3463,12 @@ definitions:
         items:
           $ref: '#/definitions/types.StrategyPart'
         type: array
+      proto:
+        description: 'Only on a user strategy: TLS over TCP or QUIC; tcp too for a file that says neither'
+        enum:
+        - tcp
+        - quic
+        type: string
       stats:
         description: 'Only on a user file with an id'
         allOf:
@@ -3499,7 +3531,7 @@ definitions:
         example: 0
         type: integer
       strategy:
-        description: 'Leading strategy: none, golden:<1..45>, silver:<1..16> or user:<name> for tcp; none or quic:<1..24> for quic; with wins 0 the most tried one'
+        description: 'Leading strategy: none, golden:<1..45>, silver:<1..16> or user:<name> for tcp; none, quic:<1..24> or user:<name> for quic; with wins 0 the most tried one'
         example: golden:7
         type: string
       via:
@@ -5640,7 +5672,7 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "409":
-          description: 'Conflict -- a name is taken, on the router or earlier in the request (taken), the same strategy exists there (same), or there would be more than 32 (room)'
+          description: 'Conflict -- a name is taken, on the router or earlier in the request (taken), the same strategy exists there (same), or there would be more than 32 (room) or more than 8 for QUIC (quic_room)'
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "500":

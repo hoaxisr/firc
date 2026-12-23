@@ -66,6 +66,7 @@ const refuse = (status: number, body: Json) => ({ __status: status, body });
 const found = (n: number, extra: Json = {}): Json => ({
   n,
   state: "ok",
+  proto: "tcp",
   name: `strategy-${n}`,
   text: `--lua-desync=multisplit:pos=${n}`,
   parts: [{ kind: "split", arg: String(n) }],
@@ -74,12 +75,21 @@ const found = (n: number, extra: Json = {}): Json => ({
 
 const site = (host: string, state = "closed", opened = 0, tried = 3) => ({
   host,
-  state,
-  opened,
-  tried,
+  tcp: { state, opened, tried },
+});
+
+const both = (host: string, tcp: string, quic: string) => ({
+  host,
+  tcp: { state: tcp, opened: 0, tried: 3 },
+  quic: { state: quic, opened: 0, tried: 3 },
 });
 
 const cell = (opened: number, tried = opened ? 3 : 1, state = "end") => ({ state, opened, tried });
+
+const withProto = (view: Json): Json => ({
+  ...view,
+  rows: view.rows.map((row: Json) => ({ proto: "tcp", ...row })),
+});
 
 const run = (extra: Json = {}): Json => ({
   id: 7,
@@ -118,7 +128,7 @@ describe("the paste dialog's state", () => {
     calls = [];
     strategies.rows = [];
     answers = {
-      "POST /strategies/parse": { found: [found(1), found(2), found(3)], free: 29 },
+      "POST /strategies/parse": { found: [found(1), found(2), found(3)], free: 29, freeQuic: 8 },
       "POST /strategy-check": { id: 7 },
       "GET /strategy-check": IDLE,
       "DELETE /strategy-check": null,
@@ -136,7 +146,7 @@ describe("the paste dialog's state", () => {
         ? answers[key](init.body && JSON.parse(init.body))
         : answers[key]);
       const status = answer?.__status ?? (answer === null ? 204 : 200);
-      const json = answer?.__status ? answer.body : answer;
+      const json = answer?.__status ? answer.body : answer?.rows ? withProto(answer) : answer;
       return {
         ok: status < 300,
         status,
@@ -201,16 +211,16 @@ describe("the paste dialog's state", () => {
     await clock.pass(400);
     imp.setText("new");
     await clock.pass(400);
-    held[1]({ found: [found(1, { name: "newer" })], free: 5 });
+    held[1]({ found: [found(1, { name: "newer" })], free: 5, freeQuic: 8 });
     await settle();
-    held[0]({ found: [found(1, { name: "older" })], free: 9 });
+    held[0]({ found: [found(1, { name: "older" })], free: 9, freeQuic: 8 });
     await settle();
     assert.deepStrictEqual([imp.found[0].name, imp.free], ["newer", 5]);
 
     imp.setText("one");
     await clock.pass(400);
     imp.setText("two");
-    held[2]({ found: [found(1, { name: "late" })], free: 1 });
+    held[2]({ found: [found(1, { name: "late" })], free: 1, freeQuic: 8 });
     await settle();
     assert.deepStrictEqual([imp.found[0].name, imp.parsing], ["newer", true]);
   });
@@ -312,12 +322,13 @@ describe("the paste dialog's state", () => {
       found: [
         found(1),
         found(2, { state: "refused", code: "http" }),
-        found(3, { state: "quic", code: "quic_later" }),
+        found(3, { state: "refused", proto: "quic", code: "no_quic" }),
         found(4, { state: "known", same: "golden:3" }),
         found(5, { state: "file", code: "file", arg: "x.bin" }),
         found(6),
       ],
       free: 32,
+      freeQuic: 8,
     };
     const imp = await pasted();
     assert.deepStrictEqual(ticks(imp), [1, 6]);
@@ -532,7 +543,11 @@ describe("the paste dialog's state", () => {
 
   it("an upload goes under the wanted name, stops the check and makes the strategy usable", async () => {
     const needy = found(2, { state: "file", code: "file", arg: "x.bin" });
-    answers["POST /strategies/parse"] = { found: [found(1), needy, found(3)], free: 9 };
+    answers["POST /strategies/parse"] = {
+      found: [found(1), needy, found(3)],
+      free: 9,
+      freeQuic: 8,
+    };
     answers["PUT /strategy-files/x.bin"] = null;
     const imp = await pasted();
     imp.toggle(3);
@@ -542,6 +557,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = {
       found: [found(1), found(2, { file: { name: "x.bin", at: 5 } }), found(3)],
       free: 9,
+      freeQuic: 8,
     };
     await imp.upload(2, new Blob([new Uint8Array([1])]));
     await settle();
@@ -556,13 +572,14 @@ describe("the paste dialog's state", () => {
 
   it("a missing optional file is uploaded under its name and the paste is read again", async () => {
     const poor = found(1, { notes: [{ code: "skip_blob", arg: "x.bin" }] });
-    answers["POST /strategies/parse"] = { found: [poor], free: 9 };
+    answers["POST /strategies/parse"] = { found: [poor], free: 9, freeQuic: 8 };
     answers["PUT /strategy-files/x.bin"] = null;
     const imp = await pasted();
     assert.deepStrictEqual(ticks(imp), [1]);
     answers["POST /strategies/parse"] = {
       found: [found(1, { file: { name: "x.bin", at: 5 } })],
       free: 9,
+      freeQuic: 8,
     };
     await imp.upload(1, new Blob([new Uint8Array([1])]));
     assert.strictEqual(asked("PUT", "/strategy-files/x.bin").length, 1);
@@ -574,6 +591,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = {
       found: [found(1, { file: { name: "x.bin", at: 5 } }), found(2), found(3)],
       free: 9,
+      freeQuic: 8,
     };
     answers["PUT /strategy-files/x.bin"] = refuse(409, { error: "in use", code: "used", arg: "a" });
     const imp = await checked();
@@ -605,6 +623,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = {
       found: [found(9), found(3), found(2)].map((c, i) => ({ ...c, n: i + 1 })),
       free: 29,
+      freeQuic: 8,
     };
     imp.setText("again");
     await clock.pass(400);
@@ -617,7 +636,11 @@ describe("the paste dialog's state", () => {
 
   it("a refused repeat of the same text does not take the name and the tick from the first", async () => {
     const twin = found(2, { text: found(1).text, state: "refused", code: "same", arg: "1" });
-    answers["POST /strategies/parse"] = { found: [found(1), twin, found(3)], free: 29 };
+    answers["POST /strategies/parse"] = {
+      found: [found(1), twin, found(3)],
+      free: 29,
+      freeQuic: 8,
+    };
     const imp = await pasted();
     imp.rename(1, "mine");
     imp.toggle(1);
@@ -1008,7 +1031,11 @@ describe("the paste dialog's state", () => {
     imp.rename(2, "mine");
     imp.toggle(3);
     answers["POST /strategies"] = () => {
-      answers["POST /strategies/parse"] = { found: [found(1), found(2), found(3)], free: 1 };
+      answers["POST /strategies/parse"] = {
+        found: [found(1), found(2), found(3)],
+        free: 1,
+        freeQuic: 8,
+      };
       return refuse(409, { error: "full", code: "room", arg: "1" });
     };
     assert.strictEqual(await imp.add(), null);
@@ -1021,6 +1048,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = {
       found: [found(1), found(2), found(3, { state: "known", same: "user:x" })],
       free: 0,
+      freeQuic: 8,
     };
     await imp.refresh();
     assert.deepStrictEqual([imp.free, imp.found[2].state, imp.parsing], [0, "known", false]);
@@ -1031,6 +1059,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = {
       found: [1, 2, 3].map((n) => found(n, { name: `strategy-${n + 1}` })),
       free: 5,
+      freeQuic: 8,
     };
     await imp.refresh();
     assert.deepStrictEqual(
@@ -1045,10 +1074,10 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies/parse"] = () => new Promise((resolve) => (late = resolve));
     const counted = imp.refresh();
     await settle();
-    answers["POST /strategies/parse"] = { found: [found(9, { n: 1 })], free: 4 };
+    answers["POST /strategies/parse"] = { found: [found(9, { n: 1 })], free: 4, freeQuic: 8 };
     imp.setText("newer");
     await clock.pass(400);
-    late({ found: [found(1)], free: 30 });
+    late({ found: [found(1)], free: 30, freeQuic: 8 });
     await counted;
     assert.deepStrictEqual([imp.found[0].name, imp.free], ["strategy-9", 4]);
   });
@@ -1059,7 +1088,7 @@ describe("the paste dialog's state", () => {
     answers["POST /strategies"] = () => new Promise((resolve) => (answer = resolve));
     const adding = imp.add();
     await settle();
-    answers["POST /strategies/parse"] = { found: [found(9, { n: 1 })], free: 29 };
+    answers["POST /strategies/parse"] = { found: [found(9, { n: 1 })], free: 29, freeQuic: 8 };
     imp.setText("another");
     await clock.pass(400);
     answer(refuse(409, { error: "x", code: "taken", arg: "strategy-1", name: "strategy-1" }));
@@ -1068,7 +1097,7 @@ describe("the paste dialog's state", () => {
 
     answers["PUT /strategy-files/x.bin"] = () => new Promise((resolve) => (answer = resolve));
     const file = { file: { name: "x.bin", at: 5 } };
-    answers["POST /strategies/parse"] = { found: [found(1, file)], free: 29 };
+    answers["POST /strategies/parse"] = { found: [found(1, file)], free: 29, freeQuic: 8 };
     imp.setText("with a file");
     await clock.pass(400);
     const sent = imp.upload(1, new Blob([new Uint8Array([1])]));
@@ -1082,7 +1111,11 @@ describe("the paste dialog's state", () => {
   });
 
   it("more ticks than free places block the add and say how many to untick", async () => {
-    answers["POST /strategies/parse"] = { found: [1, 2, 3, 4].map((n) => found(n)), free: 2 };
+    answers["POST /strategies/parse"] = {
+      found: [1, 2, 3, 4].map((n) => found(n)),
+      free: 2,
+      freeQuic: 8,
+    };
     const imp = await pasted();
     assert.deepStrictEqual([imp.over, imp.canAdd], [2, false]);
     assert.strictEqual(await imp.add(), null);
@@ -1091,6 +1124,105 @@ describe("the paste dialog's state", () => {
     assert.deepStrictEqual([imp.over, imp.canAdd], [1, false]);
     imp.toggle(2);
     assert.deepStrictEqual([imp.over, imp.canAdd], [0, true]);
+  });
+
+  it("a check of both kinds waits for a base of each, a check of one kind only for its own", async () => {
+    answers["POST /strategies/parse"] = {
+      found: [found(1), found(2, { proto: "quic" })],
+      free: 9,
+      freeQuic: 8,
+    };
+    const imp = await pasted();
+    await imp.start();
+    const wait = { state: "wait", opened: 0, tried: 0 };
+    assert.deepStrictEqual(imp.check!.sites[1], { host: "rutracker.org", tcp: wait, quic: wait });
+    assert.deepStrictEqual(
+      imp.check!.rows.map((r) => [r.n, r.proto]),
+      [
+        [1, "tcp"],
+        [2, "quic"],
+      ],
+    );
+    assert.strictEqual(imp.check!.total, 16);
+
+    const only = await pasted();
+    only.toggle(1);
+    await only.start();
+    assert.deepStrictEqual(only.check!.sites[0], { host: "youtube.com", quic: wait });
+    assert.strictEqual(only.check!.total, 8);
+  });
+
+  it("each strategy is judged against the site as its own kind found it", async () => {
+    answers["POST /strategies/parse"] = {
+      found: [found(1), found(2, { proto: "quic" }), found(3, { proto: "quic" })],
+      free: 9,
+      freeQuic: 8,
+    };
+    const view = run({
+      state: "done",
+      sites: [both("a.ru", "open", "closed"), both("b.ru", "closed", "silent")],
+      rows: [
+        { n: 1, cells: [cell(0, 0, "wait"), cell(0)] },
+        { n: 2, proto: "quic", cells: [cell(3), cell(0, 0, "wait")] },
+        { n: 3, proto: "quic", cells: [cell(0), cell(0, 0, "wait")] },
+      ],
+    });
+    const imp = await checked(view);
+    assert.deepStrictEqual(ticks(imp), [2]);
+    assert.deepStrictEqual([imp.works, imp.judged, imp.ready], [1, 3, 3]);
+    assert.strictEqual(imp.everyOpen, false);
+  });
+
+  it("a win of one kind takes no tick from an unjudged strategy of the other", async () => {
+    answers["POST /strategies/parse"] = {
+      found: [found(1), found(2), found(3, { proto: "quic" })],
+      free: 9,
+      freeQuic: 8,
+    };
+    const ended = (quic: string) =>
+      run({
+        state: "done",
+        sites: [both("a.ru", "closed", quic)],
+        rows: [
+          { n: 1, cells: [cell(3)] },
+          { n: 2, cells: [cell(0, 0, "noconn")] },
+          { n: 3, proto: "quic", cells: [cell(0, 0, "wait")] },
+        ],
+      });
+    assert.deepStrictEqual(ticks(await checked(ended("silent"))), [1, 3]);
+  });
+
+  it("a site is open only when it opens in every kind that was checked", async () => {
+    const state = (sites: Json[]) => checked(run({ state: "done", sites }));
+    assert.strictEqual((await state([both("a.ru", "open", "open")])).everyOpen, true);
+    assert.strictEqual((await state([both("a.ru", "open", "closed")])).everyOpen, false);
+    assert.strictEqual((await state([both("a.ru", "closed", "open")])).everyOpen, false);
+  });
+
+  it("more QUIC ticks than its places block the add, those for sites do not count", async () => {
+    answers["POST /strategies/parse"] = {
+      found: [found(1), found(2, { proto: "quic" }), found(3, { proto: "quic" })],
+      free: 9,
+      freeQuic: 1,
+    };
+    const imp = await pasted();
+    assert.deepStrictEqual([imp.over, imp.overQuic, imp.canAdd], [0, 1, false]);
+    imp.toggle(1);
+    assert.deepStrictEqual([imp.overQuic, imp.canAdd], [1, false]);
+    imp.toggle(3);
+    assert.deepStrictEqual([imp.overQuic, imp.canAdd], [0, true]);
+  });
+
+  it("an add refused for QUIC room counts its free places again", async () => {
+    const list = [found(1), found(2, { proto: "quic" })];
+    answers["POST /strategies/parse"] = { found: list, free: 9, freeQuic: 1 };
+    const imp = await pasted();
+    answers["POST /strategies"] = () => {
+      answers["POST /strategies/parse"] = { found: list, free: 8, freeQuic: 0 };
+      return refuse(409, { error: "full", code: "quic_room", arg: "1" });
+    };
+    assert.strictEqual(await imp.add(), null);
+    assert.deepStrictEqual([imp.freeQuic, imp.overQuic, imp.failure], [0, 1, null]);
   });
 
   it("a name of a wrong form, a saved one and two equal ones are marked and block the add", async () => {
@@ -1183,9 +1315,14 @@ describe("the paste dialog's state", () => {
   });
 
   it("the estimate is five seconds an attempt, two at once to a site and four in all", () => {
-    assert.strictEqual(estimateS(3, 1), 15);
-    assert.strictEqual(estimateS(3, 2), 15);
-    assert.strictEqual(estimateS(105, 2), 270);
-    assert.strictEqual(estimateS(105, 5), 675);
+    assert.strictEqual(estimateS(3, 0, 1), 15);
+    assert.strictEqual(estimateS(3, 0, 2), 15);
+    assert.strictEqual(estimateS(105, 0, 2), 270);
+    assert.strictEqual(estimateS(105, 0, 5), 675);
+    assert.strictEqual(estimateS(0, 3, 1), 15);
+    assert.strictEqual(estimateS(3, 3, 1), 15);
+    assert.strictEqual(estimateS(5, 1, 2), 30);
+    assert.strictEqual(estimateS(30, 0, 1), 85);
+    assert.strictEqual(estimateS(30, 1, 1), 85);
   });
 });

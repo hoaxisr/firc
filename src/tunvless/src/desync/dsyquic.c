@@ -220,13 +220,8 @@ int dsyq_client_keys(struct dsy_qinit *q, uint32_t version, const uint8_t *dcid,
     return 0;
 }
 
-static int to_probe(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
-    size_t dl = d[5];
-    return dl == probe->scid_len && n - 6 >= dl && memcmp(d + 6, probe->scid, dl) == 0;
-}
-
 static int vn_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
-    if (!to_probe(probe, d, n)) return 0;
+    if (!dsyq_is_for(probe, d, n)) return 0;
     size_t p = 6 + (size_t)d[5];
     if (p >= n) return 0;
     size_t sl = d[p++];
@@ -287,11 +282,11 @@ static int serverhello_at_zero(const uint8_t *d, size_t n) {
     return 0;
 }
 
-int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) {
+static int answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n, int hello) {
     if (n < 7 || !(d[0] & 0x80)) return 0;
     uint32_t version = rd32(d + 1);
     if (version == 0) return vn_answer(probe, d, n);
-    if (version != probe->version || !to_probe(probe, d, n)) return 0;
+    if (version != probe->version || !dsyq_is_for(probe, d, n)) return 0;
     unsigned type = (d[0] >> 4) & 3;
     if (type == (version == DSYQ_V2 ? 0u : 3u)) return retry_answer(probe, d, n);
     struct dsy_qinit k;
@@ -303,7 +298,7 @@ int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n
     int r = 0;
     size_t off = 0;
     while (!r && n - off >= 7 && (d[off] & 0x80) && rd32(d + off + 1) == version &&
-           ((d[off] >> 4) & 3) == (unsigned)dsyq_initial_type(version) && to_probe(probe, d + off, n - off)) {
+           ((d[off] >> 4) & 3) == (unsigned)dsyq_initial_type(version) && dsyq_is_for(probe, d + off, n - off)) {
         struct dsy_qinit s;
         if (dsyq_hdr(d + off, n - off, &s) != 0) break;
         memcpy(s.key, k.key, sizeof s.key);
@@ -313,7 +308,7 @@ int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n
         if (plain == NULL) break;
         size_t pl = 0;
         uint64_t pn = 0;
-        r = dsyq_open(&s, d + off, n - off, plain, s.pkt_len, &pl, &pn) == 0 && serverhello_at_zero(plain, pl);
+        r = dsyq_open(&s, d + off, n - off, plain, s.pkt_len, &pl, &pn) == 0 && (!hello || serverhello_at_zero(plain, pl));
         free(plain);
         off += s.pkt_len;
         sc_wipe(&s, sizeof s);
@@ -321,3 +316,13 @@ int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n
     sc_wipe(&k, sizeof k);
     return r;
 }
+
+int dsyq_heard(const struct dsy_qinit *client, const uint8_t *d, size_t n) {
+    if (n < 7 || !(d[0] & 0x80) || !dsyq_is_for(client, d, n)) return 0;
+    if (client->scid_len) return 1;
+    struct dsy_qinit c = *client;
+    if (rd32(d + 1)) c.version = rd32(d + 1);
+    return answer(&c, d, n, 0);
+}
+
+int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n) { return answer(probe, d, n, 1); }

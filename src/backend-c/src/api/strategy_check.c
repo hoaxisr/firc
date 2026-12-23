@@ -98,7 +98,7 @@ static bool take_picked(const asked_t *a, const firc_strat_found_t *found, firc_
             write_refusal(res, 400, c->u.why, c->u.code, c->u.arg, NULL);
             return false;
         }
-        out[i] = (firc_sc_strategy_t){c->number, c->text};
+        out[i] = (firc_sc_strategy_t){c->number, c->text, c->u.prof.proto == DSY_QUIC};
     }
     return true;
 }
@@ -248,6 +248,8 @@ static bool add_score(cJSON *o, const char *state, const firc_sc_cell_t *c)
            cJSON_AddNumberToObject(o, "tried", c->tried) != NULL;
 }
 
+static const char *const protos[] = {"tcp", "quic"};
+
 static bool add_view(cJSON *o, const firc_stratcheck_view_t *v)
 {
     if (cJSON_AddNumberToObject(o, "id", v->id) == NULL ||
@@ -269,9 +271,14 @@ static bool add_view(cJSON *o, const firc_stratcheck_view_t *v)
     for (size_t i = 0; i < v->n_sites; i++) {
         const firc_sc_site_t *s = &v->site[i];
         cJSON *one = add_object(sites);
-        if (one == NULL || cJSON_AddStringToObject(one, "host", s->host) == NULL ||
-            !add_score(one, firc_sc_site_names[s->base.state], &s->base)) {
+        if (one == NULL || cJSON_AddStringToObject(one, "host", s->host) == NULL) {
             return false;
+        }
+        for (int q = 0; q < 2; q++) {
+            cJSON *base = v->plays[q] ? cJSON_AddObjectToObject(one, protos[q]) : NULL;
+            if (v->plays[q] && (base == NULL || !add_score(base, firc_sc_site_names[s->base[q].state], &s->base[q]))) {
+                return false;
+            }
         }
     }
     for (size_t r = 0; r < v->n_rows; r++) {
@@ -281,7 +288,8 @@ static bool add_view(cJSON *o, const firc_stratcheck_view_t *v)
             return false;
         }
         cJSON *row = add_object(rows);
-        cJSON *cells = row != NULL && cJSON_AddNumberToObject(row, "n", v->row[r].n) != NULL
+        cJSON *cells = row != NULL && cJSON_AddNumberToObject(row, "n", v->row[r].n) != NULL &&
+                               cJSON_AddStringToObject(row, "proto", protos[v->row[r].quic]) != NULL
                            ? cJSON_AddArrayToObject(row, "cells")
                            : NULL;
         for (size_t i = 0; i < v->n_sites; i++) {

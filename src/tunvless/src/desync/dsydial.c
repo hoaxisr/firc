@@ -22,8 +22,10 @@
 #include "dsyhello.h"
 #include "dsyflow.h"
 #include "dsyplan.h"
+#include "dsyqhdr.h"
 #include "dsyquic.h"
 #include "dsyqplay.h"
+#include "dsyudp.h"
 #include "dsylearn.h"
 #include "dsypin.h"
 #include "../control.h"
@@ -312,7 +314,7 @@ static int dsy_qshut(struct dsy_sess *s) {
 static int dsy_fallback_lost(struct dsy_sess *s, const char *reason) {
     dsy_log_fallback(s, "loss", reason);
     dsy_drop_fd(s);
-    if (s->pinned || (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s()))) {
+    if (s->pinned || (s->udp && s->q && dsymem_closed(g_mem, s->cat.sni, dsy_now_s()))) {
         if (!s->udp) {
             s->phase = PH_DEAD;
             return SEND_FATAL;
@@ -754,25 +756,11 @@ static int dsy_qpass(struct dsy_sess *s) {
     return rc == SEND_FATAL ? SEND_FATAL : SEND_OK;
 }
 
-static int dsy_set_ttl(int fd, int ttl) { return setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl); }
-
 static int dsy_qsend(struct dsy_sess *s, const struct dsy_qplan *plan) {
-    int cur = s->sock_ttl, err = 0;
-    for (int i = 0; i < plan->nd && !err; i++) {
-        int ttl = plan->d[i].ttl;
-        if (ttl != cur) {
-            if (dsy_set_ttl(s->fd, ttl) != 0) {
-                err = 1;
-                break;
-            }
-            cur = ttl;
-        }
-        if (send(s->fd, plan->d[i].p, plan->d[i].n, MSG_NOSIGNAL) != (ssize_t)plan->d[i].n) err = 1;
-    }
-    if (cur != s->sock_ttl && dsy_set_ttl(s->fd, s->sock_ttl) != 0) return -2;
-    for (int i = 0; i < s->q->nheld && !err; i++)
-        if (!s->q->init[i] && dsy_usend_raw(s->fd, s->q->held[i], s->q->held_n[i]) == SEND_FATAL) err = 1;
-    return err ? -1 : 0;
+    int rc = dsy_udp_send(s->fd, g_mark, plan, s->sock_ttl);
+    for (int i = 0; i < s->q->nheld && !rc; i++)
+        if (!s->q->init[i] && dsy_usend_raw(s->fd, s->q->held[i], s->q->held_n[i]) == SEND_FATAL) rc = -1;
+    return rc;
 }
 
 static int dsy_mtu(int fd) {
@@ -796,8 +784,8 @@ static int dsy_qplay(struct dsy_sess *s) {
     if (!plan) return dsy_qpass(s);
     int mtu = dsy_mtu(s->fd);
     for (;;) {
-        struct dsy_qprofile pr;
-        if (!dsycat_qnext(&s->cat, &pr)) {
+        int slot;
+        if (!dsycat_qnext(&s->cat, &slot)) {
             free(plan);
             if (s->path == DP_PINNED) {
                 if (s->cat.tried == 0) dsy_log_attempt(s, "loss", "play", 0);
@@ -807,7 +795,8 @@ static int dsy_qplay(struct dsy_sess *s) {
             dsy_qdone(s);
             return SEND_OK;
         }
-        if (dsyq_plan(&pr, held, held_n, nh, s->sock_ttl, mtu, plan) != 0) {
+        if (dsyq_slot_plan(slot, held, held_n, nh, s->sock_ttl, mtu, plan) != 0) {
+            if (s->path != DP_PINNED) dsymem_skipped(g_mem, (uint8_t)slot, 1, dsy_now_s());
             s->cat.cur++;
             continue;
         }
@@ -879,7 +868,7 @@ static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
     uint8_t id;
     int learned = 0;
     if (dsymem_fb_silent_on(g_mem, s->cat.sni)) return dsy_qrefuse(s, sni);
-    if (dsymem_closed(g_mem, s->cat.sni, DSY_QCAT_MAX, dsy_now_s())) {
+    if (dsymem_closed(g_mem, s->cat.sni, dsy_now_s())) {
         if (!up) return dsy_qrefuse(s, sni);
     } else {
         learned = dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id);
@@ -922,7 +911,7 @@ static int dsy_qdecide(struct dsy_sess *s) {
     uint8_t slot;
     if (dsy_pin(DSY_QUIC, sni, &slot)) return dsy_play_pinned(s, sni, slot);
     if (s->dfb) return dsy_qchoose(s, sni);
-    if (dsymem_closed(g_mem, sni, DSY_QCAT_MAX, dsy_now_s())) return dsy_qrefuse(s, sni);
+    if (dsymem_closed(g_mem, sni, dsy_now_s())) return dsy_qrefuse(s, sni);
     dsycat_begin(&s->cat, g_mem, DSY_QUIC, sni, dsy_now_s());
     s->cat_active = 1;
     return dsy_qplay(s);
@@ -1034,6 +1023,11 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
     return SEND_OK;
 }
 
+static int dsy_qheard(const struct dsy_sess *s, const unsigned char *d, size_t n) {
+    struct dsy_qinit client;
+    return dsyq_hdr(s->q->held[0], s->q->held_n[0], &client) == 0 && dsyq_heard(&client, d, n);
+}
+
 static int dsy_uread(struct dsy_sess *s, unsigned char *buf, size_t cap, size_t *got) {
     ssize_t r = recv(s->fd, buf, cap, 0);
     if (s->phase == PH_REFUSE) {
@@ -1044,7 +1038,7 @@ static int dsy_uread(struct dsy_sess *s, unsigned char *buf, size_t cap, size_t 
         if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) {
             dsy_log_fallback(s, "win", "ok");
             dsy_qdone(s);
-        } else if (s->phase == PH_PLAYED) {
+        } else if (s->phase == PH_PLAYED && dsy_qheard(s, buf, (size_t)r)) {
             dsy_cat_win(s, (uint32_t)(dsy_now_ms() - s->arm_ms));
             dsy_qdone(s);
         }
@@ -1310,7 +1304,7 @@ static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
 static void dsy_emit_own(int afresh) {
     static struct dsy_own *own;
     static char (*last)[CTL_DSYOWN_LINE];
-    int first = 1 + DSY_BUILTIN_N, n = dsystrat_tcp_count() - first;
+    int first = 1 + DSY_BUILTIN_N, n = dsystrat_count() - first;
     if (n <= 0) return;
     g_own_ms = dsy_now_ms();
     if (!own) own = calloc((size_t)n, sizeof *own);
@@ -1320,7 +1314,7 @@ static void dsy_emit_own(int afresh) {
     for (int k = 0; k < n; k++) {
         char sid[48];
         if (afresh) last[k][0] = 0;
-        if (dsystrat_id(DSY_TCP, first + k, sid, sizeof sid) == 0) ctl_emit_dsyown(sid, &own[k], last[k]);
+        if (dsystrat_id(dsystrat_quic(first + k) ? DSY_QUIC : DSY_TCP, first + k, sid, sizeof sid) == 0) ctl_emit_dsyown(sid, &own[k], last[k]);
     }
     g_own_due = 0;
 }
@@ -1548,7 +1542,7 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
     g_mem = dsymem_new(DSY_MEM_ENTRIES);
     if (!g_mem) return 1;
     uint64_t ident[DSY_MEM_MAX];
-    int nident = dsystrat_tcp_count();
+    int nident = dsystrat_count();
     for (int i = 0; i < nident; i++) ident[i] = dsystrat_ident(i);
     dsymem_set_idents(g_mem, ident, nident);
     g_mem_path[0] = 0;

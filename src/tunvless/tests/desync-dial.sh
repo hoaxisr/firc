@@ -1026,6 +1026,7 @@ for src in sys.argv[2:]:
     ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, socket.inet_aton(src), socket.inet_aton("198.18.0.5"))
     s.sendto(ip + udp, ("198.18.0.5", 0))
 '
+own_of() { sed -n 's/^{"type":"dsyown","id":"user:'"$1"'",\(.*\)}$/\1/p' "$EV" 2>/dev/null; }
 if ! python3 -I -c 'import cryptography' 2>/dev/null; then
     if [ -n "${CI:-}" ]; then
         check "quic_cases_run_on_ci: python3 cryptography is installed for the QUIC and UDP cases" yes no
@@ -1078,7 +1079,7 @@ if later is not None:
 qpeer() {
     [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""; }
     rm -f "$tmp/peer.out"
-    ip netns exec dsd-s python3 -I "$HERE/desync-dpi-peer.py" --udp 10.78.0.2 443 "$@" >"$tmp/peer.out" 2>"$tmp/peer.err" &
+    ip netns exec dsd-s env DSY_QHELLO=1 python3 -I "$HERE/desync-dpi-peer.py" --udp 10.78.0.2 443 "$@" >"$tmp/peer.out" 2>"$tmp/peer.err" &
     PP=$!
     wait_in "$tmp/peer.out" READY
 }
@@ -1281,6 +1282,21 @@ check "quic_icmp_in_window_moves_on: the refused attempt is a loss with reason i
 stop_tun
 check "quic_icmp_in_window_moves_on: one loss then one win" "1 2" "$(DUMP --quic "$tmp/mq13.bin" ic.test sum)"
 
+rm -f "$tmp/mq14.bin"
+"$PRE" "$tmp/mq14.bin" ic.test quic 8 || skip "preload mq14"
+qtun "$tmp/mq14.bin"
+qpeer --answers-fakes
+: >"$tmp/tun.log"
+QO="$(qrun "$tmp/ic.hex" 2)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(qlog 'ic\.test' quic:8 loss)" = 1 ] && break
+    sleep 0.1
+done
+check "answer_to_a_quic_fake_is_no_win: the server answered the fake" yes "$(grep -q '^FAKED' "$tmp/peer.out" && echo yes || echo no)"
+check "answer_to_a_quic_fake_is_no_win: the row is a silent loss" "1 0" "$(qlog 'ic\.test' quic:8 loss silent) $(qlog 'ic\.test' quic:8 win)"
+check "answer_to_a_quic_fake_is_no_win: no row wins" 0 "$(qlog 'ic\.test' '[a-z0-9:_-]+' win)"
+stop_tun
+
 qplog() { grep -cE "^tunvless\[debug\]: desync $1: pinned quic strategy $2 $3 \($4\) in [0-9]+ ms\$" "$tmp/tun.log"; }
 qanswers() { echo "$1" | grep -v '^SENT' | tr '\n' ' ' | sed 's/ $//'; }
 peer_lines() { printf '%s %s %s' "$(grep -c '^INIT' "$tmp/peer.out")" "$(grep -c '^DROP' "$tmp/peer.out")" "$(grep -c '^RAW' "$tmp/peer.out")"; }
@@ -1392,6 +1408,94 @@ check "a_pinned_quic_profile_that_cannot_be_built_refuses: one pinned play loss 
     "$(qplog 'odd\.test' quic:13 loss play)"
 check "a_pinned_quic_profile_that_cannot_be_built_refuses: the server host sees no datagram" 0 \
     "$(grep -c '^SEEN' "$tmp/peer.out")"
+stop_tun
+mkdir -p "$tmp/quic"
+printf '%s\n' '--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6 --lua-desync=udplen:increment=8' >"$tmp/quic/decoy"
+printf '%s\n' '--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=88 --lua-desync=drop' >"$tmp/quic/pieces"
+printf '%s\n' '--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=88:ipfrag_disorder --lua-desync=drop' >"$tmp/quic/swapped"
+printf '%s\n' '--lua-desync=multisplit:pos=7' >"$tmp/quic/seven"
+FRAGCAP='
+import socket, struct, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+s.bind(("vs", 0))
+s.settimeout(3)
+got = []
+print("READY", flush=True)
+end = time.monotonic() + 5
+while len(got) < 2 and time.monotonic() < end:
+    try:
+        p = s.recv(2048)[14:]
+    except socket.timeout:
+        break
+    at = struct.unpack(">H", p[6:8])[0]
+    if p[9] == 17 and p[16:20] == socket.inet_aton("10.78.0.2") and at & 0x3fff:
+        got.append(str((at & 0x1fff) * 8))
+print(" ".join(got))
+'
+pieces_order() {
+    ip netns exec dsd-s python3 -I -c "$FRAGCAP" >"$tmp/frag.cap" &
+    FP=$!
+    wait_in "$tmp/frag.cap" READY
+    PIECES="$(qrun "$tmp/q.hex" 3 | tail -n 1)"
+    wait "$FP"
+}
+quic_tun() {
+    rm -f "$1"
+    : >"$tmp/tun.log"
+    TUN_EXTRA="--desync-strategies $tmp/quic"
+    qtun "$1"
+    TUN_EXTRA=""
+}
+quic_tun "$tmp/mqu1.bin"
+qpeer --quic-dpi q.test
+check "own_quic_strategy_opens_in_auto: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "own_quic_strategy_opens_in_auto: the plain hello lost, then an own one won" "1 1" \
+    "$(qlog 'q\.test' none loss) $(qlog 'q\.test' 'user:(decoy|pieces|swapped)' win)"
+check "own_quic_strategy_opens_in_auto: no tls strategy was tried" 0 "$(grep -c 'user:seven' "$tmp/tun.log")"
+sleep 2.5
+check "own_quic_strategy_opens_in_auto: its stats name the site" '"tried":1,"won":1,"names":["q.test"]' "$(own_of decoy | tail -n 1)"
+stop_tun
+
+quic_tun "$tmp/mqu2.bin"
+qpeer --quic-dpi q.test
+push_pins 'q.test quic=user:decoy'
+check "pinned_own_quic_strategy: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 3 | tail -n 1)"
+check "pinned_own_quic_strategy: one pinned win is logged" 1 "$(qplog 'q\.test' user:decoy win ok)"
+check "pinned_own_quic_strategy: six decoys as long as the blob, at a full ttl" 6 "$(grep -cE '^RAW [0-9]+ len=100 ttl=6[34] ' "$tmp/peer.out")"
+check "pinned_own_quic_strategy: one Initial, not dropped" "1 0" "$(grep -c '^INIT' "$tmp/peer.out") $(grep -c '^DROP' "$tmp/peer.out")"
+stop_tun
+
+quic_tun "$tmp/mqu3.bin"
+qpeer
+push_pins 'q.test quic=user:pieces'
+for m in 4660 0; do
+    ip netns exec dsd-r iptables -t mangle -I OUTPUT -d 10.78.0.2 -p udp -f -m mark --mark $m -m comment --comment "qtail$m"
+done
+pieces_order
+check "quic_hello_in_ip_fragments: the server puts it together and answers" "REPLY srv:q.test from 10.78.0.1" "$PIECES"
+check "quic_hello_in_ip_fragments: the first piece goes first" "0 88" "$(tail -n 1 "$tmp/frag.cap")"
+check "quic_hello_in_ip_fragments: one pinned win is logged" 1 "$(qplog 'q\.test' user:pieces win ok)"
+check "quic_hello_in_ip_fragments: the server saw the hello once" 1 "$(grep -c '^INIT' "$tmp/peer.out")"
+check "quic_hello_in_ip_fragments: one second fragment left, with the process mark" "1 0" "$(mcount qtail4660) $(mcount qtail0)"
+for m in 4660 0; do
+    ip netns exec dsd-r iptables -t mangle -D OUTPUT -d 10.78.0.2 -p udp -f -m mark --mark $m -m comment --comment "qtail$m"
+done
+stop_tun
+
+quic_tun "$tmp/mqu5.bin"
+qpeer
+push_pins 'q.test quic=user:swapped'
+pieces_order
+check "quic_pieces_in_the_other_order: the server puts them together and answers" "REPLY srv:q.test from 10.78.0.1" "$PIECES"
+check "quic_pieces_in_the_other_order: the second piece goes first" "88 0" "$(tail -n 1 "$tmp/frag.cap")"
+stop_tun
+
+quic_tun "$tmp/mqu4.bin"
+qpeer
+push_pins 'q.test quic=user:seven'
+check "quic_pin_of_a_tls_strategy_refuses_at_once: the client is refused" REFUSED "$(qrun "$tmp/q.hex" 0.1 | tail -n 1)"
+check "quic_pin_of_a_tls_strategy_refuses_at_once: one pinlost event" 1 \
+    "$(grep -cxF '{"type":"pinlost","id":"user:seven","proto":"quic"}' "$EV")"
 stop_tun
 ip netns exec dsd-r iptables -t nat -D PREROUTING -i vr1 -d 198.18.0.5 -p udp -j DNAT --to-destination 10.78.0.2
 
@@ -1721,7 +1825,6 @@ printf '%s\n' '--lua-desync=multisplit:pos=1:repeats=150' >"$tmp/strategies/big"
 TUN_EXTRA="--desync-strategies $tmp/strategies"
 start_tun "$tmp/memu.bin"
 TUN_EXTRA=""
-own_of() { sed -n 's/^{"type":"dsyown","id":"user:'"$1"'",\(.*\)}$/\1/p' "$EV" 2>/dev/null; }
 OWN0='"tried":0,"won":0,"names":[]'
 OWN1='"tried":1,"won":1,"names":["cut7.test"]'
 check "own_stats: every own strategy is reported at the start" "$OWN0 $OWN0" "$(own_of seven) $(own_of big)"

@@ -3,14 +3,13 @@ import type {
   StrategyFound,
   StrategyNote,
   StrategyPart,
+  StrategyProto,
   StrategyRow,
 } from "../../types";
 import { counted } from "../../utils/plural";
 import { strategyLabel } from "./desync";
 
 type T = (key: string) => string;
-
-export type StrategyProto = "tcp" | "quic";
 
 export type StrategyOption = {
   value: string;
@@ -27,7 +26,8 @@ const RANK: Record<string, number> = { none: 0, golden: 1, silver: 2, user: 3, q
 
 function offered(row: StrategyRow, proto: StrategyProto): boolean {
   if (row.kind === "none") return true;
-  return proto === "quic" ? row.kind === "quic" : row.kind !== "quic";
+  if (row.kind === "user") return (row.proto ?? "tcp") === proto;
+  return (row.kind === "quic") === (proto === "quic");
 }
 
 const byName = (a: string, b: string) =>
@@ -198,9 +198,22 @@ function partText({ kind, arg }: StrategyPart, t: T, locale: string): string {
       return counted(Number(arg), locale, many, t("{n} times (2-4)"), many);
     }
     case "pad": {
-      const many = t("the packet is {n} bytes longer");
-      return counted(Number(arg), locale, many, t("the packet is {n} bytes longer (2-4)"), many);
+      const bytes = Number(arg);
+      const many =
+        bytes < 0 ? t("the packet is {n} bytes shorter") : t("the packet is {n} bytes longer");
+      const few =
+        bytes < 0
+          ? t("the packet is {n} bytes shorter (2-4)")
+          : t("the packet is {n} bytes longer (2-4)");
+      return counted(Math.abs(bytes), locale, many, few, many);
     }
+    case "frag":
+      return t("in two IP fragments, cut after byte {n}").replace("{n}", () => arg);
+    case "fragback":
+      return t("in two IP fragments, cut after byte {n}, the second one first").replace(
+        "{n}",
+        () => arg,
+      );
     case "reverse":
       return t("the pieces in reverse order");
     case "hostlast":
@@ -272,7 +285,7 @@ export function noteText({ code, arg = "" }: StrategyNote, t: T): string {
     case "one_marker":
       return about(t("Of the places listed in {arg} only the first one counts"));
     case "no_effect":
-      return about(t("The parameter {arg} changes nothing here"));
+      return about(t("{arg} changes nothing here"));
     case "ignored":
       return about(t("{arg} is not used"));
     case "rest_ignored":
@@ -287,6 +300,8 @@ export function noteText({ code, arg = "" }: StrategyNote, t: T): string {
       return about(
         t("Only for sites at a distance of over {arg} network hops, nearer ones may not open"),
       );
+    case "full_ttl":
+      return about(t("{arg} is not used for QUIC: the distance to the site is not known there"));
     case "more":
       return t("and {n} more").replace("{n}", () => arg);
     default:
@@ -337,8 +352,8 @@ export function reasonText(
       );
     case "no_tls":
       return t("There is no strategy for HTTPS sites here");
-    case "quic_later":
-      return t("For QUIC, coming later");
+    case "no_quic":
+      return about(t("There is no strategy for QUIC here"), t("{arg} does nothing for QUIC"));
     case "no_uplink":
       return about(
         t("The route of the desync tunnel is not ready on the router yet. Try again in a moment"),
@@ -391,6 +406,11 @@ export function reasonText(
       return about(
         t("At most 32 own strategies can be kept"),
         t("At most 32 own strategies can be kept, too many by {arg}"),
+      );
+    case "quic_room":
+      return about(
+        t("At most 8 own strategies can be for QUIC"),
+        t("At most 8 own strategies can be for QUIC, too many by {arg}"),
       );
     case "used":
       return about(

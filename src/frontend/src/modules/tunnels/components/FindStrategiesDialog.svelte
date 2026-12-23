@@ -58,7 +58,7 @@
       count === 0 &&
       search.finds.set === "quick" &&
       search.check?.end === "none" &&
-      search.check.sites[0].state === "closed",
+      search.check.sites[0].tcp?.state === "closed",
   );
 
   const summary = $derived.by(() => {
@@ -91,7 +91,7 @@
       ];
     }
     if (count === 0) return [t("The running tunnel is not touched")];
-    return strategies.running && ticked.size > 0 && search.over === 0
+    return strategies.running && ticked.size > 0 && search.fits
       ? [t("After the add the tunnel restarts, connections open through it will drop")]
       : [];
   });
@@ -153,7 +153,7 @@
   const scoreOf = (c: Find) =>
     cellView(
       { state: "end", opened: c.opened, tried: c.tried },
-      { host: "", state: "closed", opened: 0, tried: 0 },
+      { state: "closed", opened: 0, tried: 0 },
       false,
       t,
     );

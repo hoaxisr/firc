@@ -53,3 +53,7 @@ int dsyq_is_initial(const uint8_t *d, size_t n) {
     struct dsy_qinit q;
     return dsyq_hdr(d, n, &q) == 0;
 }
+
+int dsyq_is_for(const struct dsy_qinit *client, const uint8_t *d, size_t n) {
+    return n >= 6 && d[5] == client->scid_len && n - 6 >= d[5] && memcmp(d + 6, client->scid, d[5]) == 0;
+}

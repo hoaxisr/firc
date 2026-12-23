@@ -13,6 +13,8 @@
 #define DSY_DEFS_FULL (-3)
 #define DSY_STAGE_DEFS 4
 
+enum dsy_proto { DSY_TCP = 0, DSY_QUIC = 1 };
+
 enum dsy_kind {
     DSY_FAKE = 1,
     DSY_MULTISPLIT,
@@ -22,6 +24,8 @@ enum dsy_kind {
     DSY_FAKEDDISORDER,
     DSY_TCPSEG,
     DSY_DROP,
+    DSY_SEND,
+    DSY_UDPLEN,
 };
 
 enum dsy_ip_id { DSY_ID_SEQ, DSY_ID_CONN, DSY_ID_NONE, DSY_ID_RND, DSY_ID_ZERO };
@@ -32,6 +36,12 @@ struct dsy_odd {
     int32_t ack;
     int16_t delta;
     uint8_t badsum, set, unset, ttl, min, max;
+};
+
+struct dsy_range {
+    char from, to;
+    uint8_t below;
+    uint32_t first, last;
 };
 
 struct dsy_stage {
@@ -53,11 +63,16 @@ struct dsy_stage {
     uint16_t share, pattern_share, fill_share;
     uint8_t mods, pattern_mods, fill_mods;
     uint8_t tcp_md5, ts_up, nodrop, nofake, ip_id;
+    uint8_t frag_disorder;
+    uint16_t frag, min, max, skip;
+    int16_t grow;
+    struct dsy_range out;
 };
 
 struct dsy_profile {
     int number;
     uint8_t family;
+    uint8_t proto;
     uint8_t nstages;
     struct dsy_stage stage[DSY_STAGES];
 };
@@ -124,6 +139,7 @@ struct dsy_note_code {
 #define DSY_NOTE_SYN ((struct dsy_note_code){"syn", 0})
 #define DSY_NOTE_BADSUM ((struct dsy_note_code){"badsum", 0})
 #define DSY_NOTE_TTL ((struct dsy_note_code){"ttl", 0})
+#define DSY_NOTE_FULL_TTL ((struct dsy_note_code){"full_ttl", 1})
 #define DSY_NOTE_MORE ((struct dsy_note_code){"more", 2})
 
 #define DSY_NO_INCOMING ((struct dsy_code){"incoming"})
@@ -135,8 +151,8 @@ struct dsy_note_code {
 #define DSY_NO_NFQWS1 ((struct dsy_code){"nfqws1"})
 #define DSY_NO_BREAKS ((struct dsy_code){"breaks"})
 #define DSY_NO_TLS ((struct dsy_code){"no_tls"})
-#define DSY_NO_QUIC ((struct dsy_code){"quic_later"})
 #define DSY_NO_HTTP ((struct dsy_code){"http"})
+#define DSY_NO_QUIC ((struct dsy_code){"no_quic"})
 #define DSY_NO_GAP ((struct dsy_code){"gap"})
 #define DSY_NO_NUMBER ((struct dsy_code){"number"})
 #define DSY_NO_STAGES ((struct dsy_code){"stages"})
@@ -147,6 +163,7 @@ struct dsy_note_code {
 #define DSY_NO_SEVERAL ((struct dsy_code){"several"})
 #define DSY_NO_NAME ((struct dsy_code){"name"})
 #define DSY_NO_ROOM ((struct dsy_code){"room"})
+#define DSY_NO_QUIC_ROOM ((struct dsy_code){"quic_room"})
 #define DSY_NO_OTHER ((struct dsy_code){"other"})
 
 int dsy_refuse(struct dsy_code code, const struct dsy_say *to, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -156,13 +173,14 @@ void dsy_notes_tell(const struct dsy_notes *notes, struct dsy_note out[DSY_NOTES
 int dsy_list_has(const char *list, const char *name, size_t n);
 int dsy_define_blob(struct dsy_defs *d, const char *value, const struct dsy_say *to);
 int dsy_define_lua(struct dsy_defs *d, const char *code, int live, const struct dsy_say *to);
-int dsy_payload_is_hello(const char *list, int *own);
+int dsy_payload_is_hello(enum dsy_proto proto, const char *list, int *own);
 int dsy_stage_arg(const char *call, const char *key, const char **v, size_t *n);
 int dsy_stage_takes_answers(const char *call);
 size_t dsy_def_find(const struct dsy_defs *d, const char *name, size_t n);
 int dsy_stage_uses(const struct dsy_defs *d, const char *call, size_t at[DSY_STAGE_DEFS]);
 void dsy_defs_close(struct dsy_defs *d);
-int dsy_parse_stage(struct dsy_defs *d, const char *call, struct dsy_stage *s, const struct dsy_say *to);
+int dsy_parse_stage(struct dsy_defs *d, enum dsy_proto proto, const char *call, struct dsy_stage *s, const struct dsy_say *to);
+int dsy_call_proto(const char *call);
 size_t dsy_stage_canon(const struct dsy_stage *s, char *out, size_t cap);
 size_t dsy_profile_canon(const struct dsy_profile *p, char *out, size_t cap);
 uint64_t dsy_profile_ident(const struct dsy_profile *p);

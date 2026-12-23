@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "dsystage.h"
 
 #include <errno.h>
@@ -18,6 +19,8 @@ enum {
     DROPPERS = SPLITS | BIT(DSY_HOSTFAKESPLIT),
     SENDERS = DROPPERS | BIT(DSY_TCPSEG) | BIT(DSY_FAKE),
     ANY = SENDERS | BIT(DSY_DROP),
+    UDP_SENDERS = BIT(DSY_FAKE) | BIT(DSY_SEND),
+    UDP_ANY = UDP_SENDERS | BIT(DSY_DROP) | BIT(DSY_UDPLEN),
 };
 
 enum key {
@@ -53,16 +56,26 @@ enum key {
     K_PAYLOAD,
     K_DIR,
     K_TAG,
+    K_FRAG,
+    K_FRAG_POS,
+    K_FRAG_DISORDER,
+    K_INCREMENT,
+    K_MIN,
+    K_MAX,
+    K_FILL_OFFSET,
 };
 
 static const char *const kinds[] = {"",           "fake",          "multisplit", "multidisorder", "hostfakesplit",
-                                    "fakedsplit", "fakeddisorder", "tcpseg",     "drop"};
+                                    "fakedsplit", "fakeddisorder", "tcpseg",     "drop",          "send",
+                                    "udplen"};
 
-static const struct {
+struct known {
     const char *name;
     unsigned kinds;
     enum key key;
-} keys[] = {
+};
+
+static const struct known keys[] = {
     {"blob", SENDERS, K_BLOB},
     {"optional", SENDERS, K_OPTIONAL},
     {"tls_mod", BIT(DSY_FAKE), K_TLS_MOD},
@@ -98,9 +111,33 @@ static const struct {
     {"ipfrag", SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT)), K_REFUSED},
     {"strategy", ANY, K_TAG},
     {"final", ANY, K_TAG},
+    {0},
 };
 
-#define KEYS (sizeof keys / sizeof *keys)
+static const struct known udp_keys[] = {
+    {"blob", BIT(DSY_FAKE), K_BLOB},
+    {"optional", BIT(DSY_FAKE), K_OPTIONAL},
+    {"tls_mod", BIT(DSY_FAKE), K_TLS_MOD},
+    {"repeats", UDP_SENDERS, K_REPEATS},
+    {"ip_ttl", UDP_SENDERS, K_IP_TTL},
+    {"ip_autottl", UDP_SENDERS, K_AUTOTTL},
+    {"badsum", UDP_SENDERS, K_REFUSED},
+    {"fool", UDP_SENDERS, K_REFUSED},
+    {"delay", BIT(DSY_SEND), K_REFUSED},
+    {"ipfrag", UDP_SENDERS, K_FRAG},
+    {"ipfrag_pos_udp", UDP_SENDERS, K_FRAG_POS},
+    {"ipfrag_disorder", UDP_SENDERS, K_FRAG_DISORDER},
+    {"increment", BIT(DSY_UDPLEN), K_INCREMENT},
+    {"min", BIT(DSY_UDPLEN), K_MIN},
+    {"max", BIT(DSY_UDPLEN), K_MAX},
+    {"pattern", BIT(DSY_UDPLEN), K_FILL},
+    {"pattern_offset", BIT(DSY_UDPLEN), K_FILL_OFFSET},
+    {"payload", UDP_ANY & ~BIT(DSY_SEND), K_PAYLOAD},
+    {"dir", UDP_ANY, K_DIR},
+    {"strategy", UDP_ANY, K_TAG},
+    {"final", UDP_ANY, K_TAG},
+    {0},
+};
 
 struct arg {
     const char *key, *v;
@@ -623,12 +660,12 @@ int dsy_list_has(const char *list, const char *name, size_t n) {
 
 static int listed(const char *list, const char *name) { return dsy_list_has(list, name, strlen(name)); }
 
-int dsy_payload_is_hello(const char *list, int *own) {
+int dsy_payload_is_hello(enum dsy_proto proto, const char *list, int *own) {
     int neg = *list == '~', all, hello;
     list += neg;
     all = listed(list, "all");
-    hello = neg != (all || listed(list, "tls_client_hello") || listed(list, "known"));
-    *own = neg != (all || listed(list, "empty"));
+    hello = neg != (all || listed(list, proto == DSY_QUIC ? "quic_initial" : "tls_client_hello") || listed(list, "known"));
+    *own = proto == DSY_TCP && neg != (all || listed(list, "empty"));
     return hello;
 }
 
@@ -680,7 +717,8 @@ static int set_number(const struct arg *a, int32_t *out, const struct dsy_say *t
 
 struct later {
     struct arg blob, pattern, fill, mods;
-    int optional, conn;
+    int optional, conn, frag;
+    enum dsy_proto proto;
 };
 
 static int set_pos(struct dsy_stage *s, const struct arg *a, const struct dsy_say *to) {
@@ -736,18 +774,34 @@ static int set_flags(const struct arg *a, uint8_t *out, const struct dsy_say *to
     return 0;
 }
 
-static int payload_arg(const struct arg *a, const struct dsy_say *to) {
+static int payload_arg(enum dsy_proto proto, const struct arg *a, const struct dsy_say *to) {
     char list[64];
     int own;
     if (put(list, sizeof list, a->v, a->n)) return bad_value(to, a);
-    if (dsy_payload_is_hello(list, &own)) return 0;
+    if (dsy_payload_is_hello(proto, list, &own)) return 0;
     if (own) return dsy_refuse(DSY_NO_HANDSHAKE, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
     dsy_note(to, DSY_NOTE_SKIP_PAYLOAD, "%s", list);
     return 1;
 }
 
-static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, const struct arg *a, struct later *l,
+static int set_frag_pos(struct dsy_stage *s, const struct arg *a, const struct dsy_say *to) {
+    long v;
+    if (num(a->v, a->n, 8, 1472, &v) || v % 8)
+        return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s: takes a multiple of 8 from 8 to 1472", a->len > 60 ? 60 : (int)a->len, a->key);
+    s->frag = (uint16_t)v;
+    return 0;
+}
+
+static int set_size(const struct arg *a, long lowest, uint16_t *out, const struct dsy_say *to) {
+    long v;
+    if (num(a->v, a->n, lowest, UINT16_MAX, &v)) return bad_value(to, a);
+    *out = (uint16_t)v;
+    return 0;
+}
+
+static int set(const struct dsy_defs *d, struct dsy_stage *s, const struct known *known, const struct arg *a, struct later *l,
                const struct dsy_say *to) {
+    enum key key = known->key;
     long v;
     if (a->n && key != K_SEQOVL && (strchr("%#\\", a->v[0]) || (a->n > 1 && a->v[0] == '-' && a->v[1] == '#')))
         return bad_value(to, a);
@@ -802,8 +856,21 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
         s->odd.ttl = (uint8_t)v;
         break;
     case K_AUTOTTL: return set_autottl(s, a, to);
-    case K_PAYLOAD: return payload_arg(a, to);
+    case K_PAYLOAD: return payload_arg(l->proto, a, to);
     case K_DIR: break;
+    case K_FRAG:
+        if (a->n && !is(a->v, a->n, "ipfrag2")) return bad_value(to, a);
+        l->frag = 1;
+        break;
+    case K_FRAG_POS: return set_frag_pos(s, a, to);
+    case K_FRAG_DISORDER: s->frag_disorder = 1; break;
+    case K_INCREMENT:
+        if (num(a->v, a->n, -1472, 1472, &v)) return bad_value(to, a);
+        s->grow = (int16_t)v;
+        break;
+    case K_MIN: return set_size(a, 0, &s->min, to);
+    case K_MAX: return set_size(a, 1, &s->max, to);
+    case K_FILL_OFFSET: return set_size(a, 0, &s->skip, to);
     }
     return 0;
 }
@@ -927,15 +994,44 @@ static int refuse_function(const struct arg *a, const char *call, const struct d
     return dsy_refuse(code, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
 }
 
-int dsy_parse_stage(struct dsy_defs *d, const char *call, struct dsy_stage *s, const struct dsy_say *to) {
+int dsy_call_proto(const char *call) {
+    static const char *const grows[] = {"udplen", NULL}, *const either[] = {"fake", "send", "drop", "luaexec", NULL};
+    const char *v;
+    size_t n;
+    if (called(call, grows) || dsy_stage_arg(call, "ipfrag_pos_udp", &v, &n)) return 1;
+    if (!called(call, either) || strstr(call, ":tcp_") || strstr(call, ":badsum")) return -1;
+    return dsy_stage_arg(call, "blob", &v, &n) && memmem(v, n, "quic", 4) != NULL;
+}
+
+static void finish_udp(struct dsy_stage *s, const struct later *l, int grown, const struct dsy_say *to) {
+    if (s->kind == DSY_UDPLEN && !grown) s->grow = 2;
+    if (!s->repeats) s->repeats = 1;
+    if (!l->frag) s->frag = s->frag_disorder = 0;
+    else if (!s->frag) s->frag = 8;
+    if (!s->odd.min) return;
+    dsy_note(to, DSY_NOTE_FULL_TTL, "ip_autottl=%d,%d-%d", s->odd.delta, s->odd.min, s->odd.max);
+    s->odd.delta = 0;
+    s->odd.min = s->odd.max = 0;
+}
+
+static void leave_hello_mods(uint8_t *mods, const struct dsy_say *to) {
+    if (*mods & DSY_DUPSID) dsy_note(to, DSY_NOTE_NO_EFFECT, "dupsid");
+    if (*mods & DSY_PADENCAP) dsy_note(to, DSY_NOTE_NO_EFFECT, "padencap");
+    *mods &= (uint8_t)~(DSY_DUPSID | DSY_PADENCAP);
+}
+
+int dsy_parse_stage(struct dsy_defs *d, enum dsy_proto proto, const char *call, struct dsy_stage *s, const struct dsy_say *to) {
+    const struct known *known = proto == DSY_QUIC ? udp_keys : keys;
+    unsigned kinds_here = proto == DSY_QUIC ? (unsigned)UDP_ANY : (unsigned)ANY;
     const char *p, *dir;
     struct later l;
     struct arg a;
     uint64_t seen = 0;
     size_t dir_n;
-    int lua, r;
+    int lua, r, grown = 0;
     memset(s, 0, sizeof *s);
     memset(&l, 0, sizeof l);
+    l.proto = proto;
     if (strstr(call, "\\:")) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "\\:"), "\\: is not supported");
     p = next(call, &a);
     lua = is(a.key, a.len, "luaexec");
@@ -944,7 +1040,11 @@ int dsy_parse_stage(struct dsy_defs *d, const char *call, struct dsy_stage *s, c
     if (!a.len) return dsy_refuse(DSY_NO_FUNCTION, dsy_about(to, "--lua-desync="), "--lua-desync= names no function");
     if (dsy_stage_arg(call, "dir", &dir, &dir_n) && is(dir, dir_n, "in"))
         return dsy_refuse(DSY_NO_INCOMING, dsy_about(to, "dir=in"), "dir=in is not supported");
-    if (!s->kind && !lua) return refuse_function(&a, call, to);
+    if (proto == DSY_QUIC && s->kind && !(kinds_here & BIT(s->kind))) {
+        dsy_note(to, DSY_NOTE_NO_EFFECT, "%s", kinds[s->kind]);
+        return 1;
+    }
+    if (!(kinds_here & BIT(s->kind)) && !lua) return refuse_function(&a, call, to);
     while (*p && p[1]) {
         size_t i = 0;
         p = next(p + 1, &a);
@@ -960,21 +1060,28 @@ int dsy_parse_stage(struct dsy_defs *d, const char *call, struct dsy_stage *s, c
             if (r) return r;
             continue;
         }
-        while (i < KEYS && !is(a.key, a.klen, keys[i].name)) i++;
-        if (i == KEYS || !(keys[i].kinds & BIT(s->kind))) {
+        while (known[i].name && !is(a.key, a.klen, known[i].name)) i++;
+        if (!known[i].name || !(known[i].kinds & BIT(s->kind))) {
             dsy_note(to, DSY_NOTE_NO_EFFECT, "%.*s", (int)a.klen, a.key);
             continue;
         }
-        if (seen >> i & 1) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%s", keys[i].name), "%s given twice", keys[i].name);
+        if (seen >> i & 1) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%s", known[i].name), "%s given twice", known[i].name);
         seen |= UINT64_C(1) << i;
-        r = set(d, s, keys[i].key, &a, &l, to);
+        r = set(d, s, &known[i], &a, &l, to);
+        grown |= known[i].key == K_INCREMENT;
         if (r) return r;
     }
     if (lua) return 1;
     if (SPLITS & BIT(s->kind) && !s->pos[0]) memcpy(s->pos, "2", 2);
     if (s->kind == DSY_TCPSEG && !s->pos[0]) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "pos="), "tcpseg without pos=");
     if (l.conn && s->ip_id == DSY_ID_SEQ) s->ip_id = DSY_ID_CONN;
-    return resolve(d, s, &l, to);
+    if (proto == DSY_QUIC) finish_udp(s, &l, grown, to);
+    r = resolve(d, s, &l, to);
+    if (!r && proto == DSY_QUIC) {
+        leave_hello_mods(&s->mods, to);
+        leave_hello_mods(&s->fill_mods, to);
+    }
+    return r;
 }
 
 struct sink {
@@ -1073,6 +1180,18 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
         snprintf(v, sizeof v, "%d,%d-%d", s->odd.delta, s->odd.min, s->odd.max);
         add_text(k, ":ip_autottl=", v);
     }
+    if (s->frag) add_num(k, ":ipfrag_pos_udp=", s->frag);
+    if (s->frag_disorder) add_text(k, ":ipfrag_disorder", "");
+    if (s->grow) add_num(k, ":increment=", s->grow);
+    if (s->min) add_num(k, ":min=", s->min);
+    if (s->max) add_num(k, ":max=", s->max);
+    if (s->skip) add_num(k, ":pattern_offset=", s->skip);
+    if (s->out.from) {
+        char v[32];
+        snprintf(v, sizeof v, "%c%lu%c%c%lu", s->out.from, (unsigned long)s->out.first, s->out.below ? '<' : '-', s->out.to,
+                 (unsigned long)s->out.last);
+        add_text(k, ":out_range=", v);
+    }
 }
 
 static int drawn(const struct dsy_profile *p, int i) {
@@ -1094,6 +1213,7 @@ static void add_shared(struct sink *k, const struct dsy_profile *p) {
 
 static void add_profile(struct sink *k, const struct dsy_profile *p) {
     k->h = 0xcbf29ce484222325ULL;
+    if (p->proto == DSY_QUIC) add(k, "quic\n", 5);
     for (int i = 0; i < p->nstages; i++) {
         if (i) add(k, "\n", 1);
         add_stage(k, &p->stage[i]);

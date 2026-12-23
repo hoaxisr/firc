@@ -275,13 +275,13 @@ bool firc_dsy_strategy_ok(const char *id, bool quic)
         return false;
     if (strcmp(id, "none") == 0)
         return true;
+    if (strncmp(id, "user:", 5) == 0)
+        return firc_dsy_user_name_ok(id + 5);
     if (quic)
         return strncmp(id, "quic:", 5) == 0 && number_in(id + 5, FIRC_DSY_QUIC_N);
     if (strncmp(id, "golden:", 7) == 0)
         return number_in(id + 7, 45);
-    if (strncmp(id, "silver:", 7) == 0)
-        return number_in(id + 7, 16);
-    return strncmp(id, "user:", 5) == 0 && firc_dsy_user_name_ok(id + 5);
+    return strncmp(id, "silver:", 7) == 0 && number_in(id + 7, 16);
 }
 
 static bool parse_dsy(const cJSON *root, firc_tev_t *out)

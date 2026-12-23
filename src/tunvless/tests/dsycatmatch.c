@@ -5,6 +5,7 @@
 #include <string.h>
 #include "unit.h"
 #include "../src/desync/dsycat.h"
+#include "../src/desync/dsyqgold.h"
 #include "../src/desync/dsystrat.h"
 
 static void next_walks_ranked_order(void) {
@@ -73,31 +74,22 @@ static void none_is_recorded_and_competes(void) {
 static void quic_walks_only_its_catalogue(void) {
     struct dsy_mem *m = dsymem_new(0);
     struct dsy_cat c;
-    struct dsy_qprofile q, want;
     dsycat_begin(&c, m, DSY_QUIC, "q.example.com", 0);
     check("quic order holds its catalogue", DSY_QCAT_MAX + 1, c.n);
     int over = 0;
     for (int i = 0; i < c.n; i++) over += c.order[i] > DSY_QCAT_MAX;
     check("no tcp id in the quic order", 0, over);
-    memset(&q, 0xff, sizeof q);
-    check("qnext none", 1, dsycat_qnext(&c, &q));
-    check("none id", 0, q.id);
-    check("none fake", QF_NONE, q.fake);
-    check("none repeats", 0, q.repeats);
-    check("none resize", 0, q.resize);
-    check("none split", 0, q.split[0]);
-    check("none order", 0, q.order);
+    int slot = -1;
+    check("qnext none", 1, dsycat_qnext(&c, &slot));
+    check("none slot", 0, slot);
     dsycat_verdict(&c, 1, 3, "ok", 100);
-    memset(&q, 0, sizeof q);
-    check("qnext second", 1, dsycat_qnext(&c, &q));
-    dsy_qgolden(c.order[1], &want);
-    check("second is the catalogue row", 0, memcmp(&want, &q, sizeof q));
-    check("second id", 1, q.id);
+    check("qnext second", 1, dsycat_qnext(&c, &slot));
+    check("second slot", 1, slot);
     c.tried = c.attempts;
-    check("budget spent stops", 0, dsycat_qnext(&c, &q));
+    check("budget spent stops", 0, dsycat_qnext(&c, &slot));
     c.tried = 0;
     c.cur = c.n;
-    check("catalogue exhausted stops", 0, dsycat_qnext(&c, &q));
+    check("catalogue exhausted stops", 0, dsycat_qnext(&c, &slot));
     dsycat_end(&c);
     double sc = 0;
     dsymem_peek(m, DSY_QUIC, "q.example.com", 0, &sc, 100);
@@ -191,15 +183,15 @@ static void verdict_advances_and_feeds_memory(void) {
 
 static int quic_probe_flows_to_close(struct dsy_mem *m, const char *sni, uint64_t now_s, int cap) {
     struct dsy_cat c;
-    struct dsy_qprofile q;
+    int slot;
     for (int flows = 1; flows <= cap; flows++) {
         dsycat_begin(&c, m, DSY_QUIC, sni, now_s);
-        while (dsycat_qnext(&c, &q)) {
+        while (dsycat_qnext(&c, &slot)) {
             c.tried++;
             dsycat_verdict(&c, 0, 250, "silent", now_s);
         }
         dsycat_end(&c);
-        if (dsymem_closed(m, sni, DSY_QCAT_MAX, now_s)) return flows;
+        if (dsymem_closed(m, sni, now_s)) return flows;
     }
     return -1;
 }

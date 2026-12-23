@@ -69,9 +69,12 @@ export type StrategyNote = { code: string; arg: string };
 
 export type StrategyStats = { tried: number; won: number; names: string[] };
 
+export type StrategyProto = "tcp" | "quic";
+
 export type StrategyRow = {
   id: string;
   kind: "none" | "golden" | "silver" | "user" | "quic";
+  proto?: StrategyProto;
   name: string;
   text: string;
   notes?: StrategyNote[];
@@ -91,7 +94,8 @@ export type StrategyFilesRes = { files: StrategyFile[] };
 
 export type StrategyFound = {
   n: number;
-  state: "ok" | "file" | "refused" | "quic" | "known";
+  state: "ok" | "file" | "refused" | "known";
+  proto: StrategyProto;
   name: string;
   text: string;
   parts: StrategyPart[];
@@ -103,14 +107,17 @@ export type StrategyFound = {
   file?: { name: string; at: number };
 };
 
-export type StrategyParseRes = { found: StrategyFound[]; free: number };
+export type StrategyParseRes = { found: StrategyFound[]; free: number; freeQuic: number };
 
-export type StrategyCheckSite = {
-  host: string;
-  state: "wait" | "closed" | "open" | "silent" | "no_address" | "no_dns";
+export type StrategyCheckBase = {
+  state: "wait" | "closed" | "open" | "silent" | "unsent" | "no_address" | "no_dns";
   opened: number;
   tried: number;
 };
+
+export type StrategyCheckSite = { host: string } & Partial<
+  Record<StrategyProto, StrategyCheckBase>
+>;
 
 export type StrategyCheckCell = {
   state: "wait" | "run" | "end" | "unsent" | "noconn";
@@ -129,7 +136,7 @@ export type StrategyCheckRes = {
   leftS: number;
   sites: StrategyCheckSite[];
   pick: number[];
-  rows: { n: number; cells: StrategyCheckCell[] }[];
+  rows: { n: number; proto: StrategyProto; cells: StrategyCheckCell[] }[];
 };
 
 export type StrategySet = "quick" | "full";

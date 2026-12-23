@@ -1595,6 +1595,7 @@ for step in sys.argv[1:]:
                 out = "REPLY " + r.decode("latin-1")
                 break
         print("%.3f %s" % (time.monotonic() - t0, out), flush=True)
+time.sleep(0.1)
 '
 qc() { ip netns exec dsd-c timeout 30 python3 -I -c "$QC" "$@" 2>&1; }
 qline() { printf '%s\n' "$1" | sed -n "${2}p" | cut -d' ' -f2-; }

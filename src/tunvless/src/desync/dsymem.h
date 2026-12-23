@@ -18,8 +18,6 @@
 
 struct dsy_mem;
 
-enum dsy_proto { DSY_TCP = 0, DSY_QUIC = 1 };
-
 struct dsy_top {
     char host[DSYMEM_HOST_MAX + 1];
     uint8_t id;
@@ -69,7 +67,7 @@ int dsymem_save_due(struct dsy_mem *m, const char *path, uint64_t now_monotonic_
                     int force);
 int dsymem_acquire(struct dsy_mem *m, enum dsy_proto p, const char *sni);
 void dsymem_release(struct dsy_mem *m, enum dsy_proto p, const char *sni);
-bool dsymem_closed(struct dsy_mem *m, const char *sni, int ncat, uint64_t now_s);
+bool dsymem_closed(struct dsy_mem *m, const char *sni, uint64_t now_s);
 void dsymem_fb_silent(struct dsy_mem *m, const char *sni, uint64_t now_s);
 bool dsymem_fb_silent_on(struct dsy_mem *m, const char *sni);
 void dsymem_fb_silent_reset(struct dsy_mem *m);

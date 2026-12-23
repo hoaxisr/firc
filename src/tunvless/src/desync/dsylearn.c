@@ -20,7 +20,6 @@
 #include "dsyflow.h"
 #include "dsygolden.h"
 #include "dsylprobe.h"
-#include "dsyqplay.h"
 #include "dsystrat.h"
 #include "dsytry.h"
 #include "tstack.h"
@@ -228,69 +227,12 @@ int dsyl_play_bounded(int fd, uint32_t mark, const struct dsy_dialed *at, const 
     return rc;
 }
 
-struct dsyl_qprobe {
-    struct dsy_qinit qi;
-    uint8_t init[2][1200];
-    size_t init_n[2];
-    struct dsy_qplan plan;
-    uint8_t rx[2048];
-};
-
-static int qplay(int fd, struct dsyl_qprobe *b, uint8_t id) {
-    if (id == 0) {
-        for (int i = 0; i < 2; i++)
-            if (send(fd, b->init[i], b->init_n[i], MSG_NOSIGNAL) != (ssize_t)b->init_n[i]) return -1;
-        return 0;
-    }
-    struct dsy_qprofile pr;
-    if (dsy_qgolden(id, &pr) != 0) return 1;
-    int ttl = 64, mtu = 0;
-    socklen_t sl = sizeof ttl;
-    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &sl) != 0) ttl = 64;
-    sl = sizeof mtu;
-    if (getsockopt(fd, IPPROTO_IP, IP_MTU, &mtu, &sl) != 0 || mtu <= 0) mtu = 1500;
-    const uint8_t *held[2] = {b->init[0], b->init[1]};
-    if (dsyq_plan(&pr, held, b->init_n, 2, ttl, mtu, &b->plan) != 0) return 1;
-    int cur = ttl;
-    for (int i = 0; i < b->plan.nd; i++) {
-        int want = b->plan.d[i].ttl;
-        if (want != cur) {
-            if (setsockopt(fd, IPPROTO_IP, IP_TTL, &want, sizeof want) != 0) return -1;
-            cur = want;
-        }
-        if (send(fd, b->plan.d[i].p, b->plan.d[i].n, MSG_NOSIGNAL) != (ssize_t)b->plan.d[i].n) return -1;
-    }
-    return 0;
-}
-
-static int qreply(struct dsyl_state *l, int fd, struct dsyl_qprobe *b, const char **reason) {
-    uint64_t due = dsyt_now_ms() + DSYT_TRIAL_MS;
-    for (;;) {
-        ssize_t r = recv(fd, b->rx, sizeof b->rx, 0);
-        if (r >= 0) {
-            if (dsyq_server_answer(&b->qi, b->rx, (size_t)r)) return 1;
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            *reason = "icmp";
-            return -1;
-        }
-        uint64_t now = dsyt_now_ms();
-        int w = now >= due ? 0 : dsyt_wait(l->efd, fd, POLLIN, (int)(due - now));
-        if (w < 0) return -2;
-        if (w == 0) {
-            *reason = "silent";
-            return -1;
-        }
-    }
-}
-
 static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     uint8_t order[DSY_MEM_MAX];
     int quic = j->proto == DSY_QUIC;
     int n = dsymem_sweep(l->mem, (enum dsy_proto)j->proto, j->name, DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s());
     struct dsyl_hello *hello = quic ? NULL : malloc(sizeof *hello);
-    struct dsyl_qprobe *qb = quic ? malloc(sizeof *qb) : NULL;
+    struct dsyt_qprobe *qb = quic ? malloc(sizeof *qb) : NULL;
     if (quic ? !qb : !hello) {
         free(hello);
         free(qb);
@@ -331,16 +273,17 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             }
             uint64_t t0 = dsyt_now_ms();
             const char *reason = "ok";
-            int v = qplay(fd, qb, id);
+            int v = dsyt_qplay(fd, l->mark, qb, id, NULL);
             if (v == 1) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner quic strategy %s skipped\n",
                         safe_host(j->name, h, sizeof h), slot_id(DSY_QUIC, id, sid, sizeof sid));
+                skipped_if_current(l, j, id, 1);
                 close(fd);
                 fd = -1;
                 continue;
             }
             if (v == 0) {
-                v = qreply(l, fd, qb, &reason);
+                v = dsyt_qreply(l->efd, fd, qb, &reason);
                 if (v == -2) break;
             } else {
                 reason = "play";

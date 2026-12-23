@@ -87,8 +87,8 @@ int dsy_golden(int number, struct dsy_profile *p) {
     out.family = r->family;
     out.nstages = r->stage1 ? 2 : 1;
     rc = r->init ? dsy_define_lua(&defs, r->init, 0, &quiet) : 0;
-    if (!rc) rc = dsy_parse_stage(&defs, r->stage0, &out.stage[0], &quiet);
-    if (!rc && r->stage1) rc = dsy_parse_stage(&defs, r->stage1, &out.stage[1], &quiet);
+    if (!rc) rc = dsy_parse_stage(&defs, DSY_TCP, r->stage0, &out.stage[0], &quiet);
+    if (!rc && r->stage1) rc = dsy_parse_stage(&defs, DSY_TCP, r->stage1, &out.stage[1], &quiet);
     free(defs.v);
     if (rc) return -1;
     *p = out;

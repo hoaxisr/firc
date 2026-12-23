@@ -32,14 +32,10 @@ int dsycat_next(struct dsy_cat *c, struct dsy_profile *out) {
     return dsystrat_tcp(c->order[c->cur], out) == 0 ? 1 : 0;
 }
 
-int dsycat_qnext(struct dsy_cat *c, struct dsy_qprofile *out) {
+int dsycat_qnext(struct dsy_cat *c, int *slot) {
     if (c->tried >= c->attempts || c->cur >= c->n) return 0;
-    int id = c->order[c->cur];
-    if (id == 0) {
-        memset(out, 0, sizeof *out);
-        return 1;
-    }
-    return dsy_qgolden(id, out) == 0 ? 1 : 0;
+    *slot = c->order[c->cur];
+    return 1;
 }
 
 void dsycat_verdict(struct dsy_cat *c, int success, uint32_t latency_ms, const char *reason, uint64_t now_s) {

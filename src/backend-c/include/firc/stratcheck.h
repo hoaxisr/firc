@@ -33,6 +33,7 @@ typedef enum {
     FIRC_SC_SITE_CLOSED,
     FIRC_SC_SITE_OPEN,
     FIRC_SC_SITE_SILENT,
+    FIRC_SC_SITE_UNSENT,
     FIRC_SC_SITE_NO_ADDRESS,
     FIRC_SC_SITE_NO_DNS,
     FIRC_SC_SITE_N
@@ -63,18 +64,19 @@ typedef struct {
 typedef struct {
     char host[254];
     uint8_t addr[4];
-    firc_sc_cell_t base;
+    firc_sc_cell_t base[2];
 } firc_sc_site_t;
 
 typedef struct {
     int n;
+    bool quic;
     firc_sc_cell_t cell[FIRC_STRATCHECK_SITES];
 } firc_sc_row_t;
 
 typedef struct {
     uint32_t id;
     firc_sc_state_t state;
-    bool find;
+    bool find, plays[2];
     firc_sc_end_t end;
     unsigned found, done, total, left_s;
     size_t n_sites, n_rows;
@@ -101,6 +103,7 @@ typedef struct {
 typedef struct {
     int n;
     const char *text;
+    bool quic;
 } firc_sc_strategy_t;
 
 typedef struct {
@@ -132,7 +135,7 @@ firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts
 void firc_stratcheck_stop(firc_stratcheck_t *c, uint32_t id);
 const firc_stratcheck_view_t *firc_stratcheck_view(firc_stratcheck_t *c);
 const firc_sc_finds_t *firc_stratcheck_finds(const firc_stratcheck_t *c);
-int64_t firc_stratcheck_deadline_ms(size_t sites, size_t strategies);
+int64_t firc_stratcheck_deadline_ms(size_t sites, size_t rows);
 int64_t firc_stratcheck_find_deadline_ms(unsigned total);
 void firc_stratcheck_set_deadlines_for_test(firc_stratcheck_t *c, int64_t first_ms, int64_t counted_ms);
 

@@ -191,6 +191,7 @@ TUNVLESS_DSY_SRCS := \
     $(TUNVLESS_DIR)/src/desync/dsyuser.c \
     $(TUNVLESS_DIR)/src/desync/dsydesc.c \
     $(TUNVLESS_DIR)/src/desync/dsyqgold.c \
+    $(TUNVLESS_DIR)/src/desync/dsyudp.c \
     $(TUNVLESS_DIR)/src/desync/dsyplan.c \
     $(TUNVLESS_DIR)/src/desync/dsyhello.c \
     $(TUNVLESS_DIR)/src/desync/dsyblob.c \

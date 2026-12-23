@@ -479,12 +479,12 @@ const strategyRes = () =>
 
 const TCP_STRATEGY =
   /^(none|golden:([1-9]|[1-3]\d|4[0-5])|silver:([1-9]|1[0-6])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
-const QUIC_STRATEGY = /^(none|quic:([1-9]|1\d|2[0-4]))$/;
+const QUIC_STRATEGY = /^(none|quic:([1-9]|1\d|2[0-4])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
 
-function strategyExists(id: string, quic: boolean) {
-  return strategyRes().strategies.some(
-    (r) => r.id === id && !("error" in r) && (r.kind === "none" || (r.kind === "quic") === quic),
-  );
+function missingPin(id: string, proto: "tcp" | "quic"): string | undefined {
+  const row = strategyRes().strategies.find((r) => r.id === id && !("error" in r));
+  if (!row) return `strategy ${id} does not exist`;
+  return row.proto && row.proto !== proto ? `strategy ${id} is not for ${proto}` : undefined;
 }
 
 function onDesync(group: any) {
@@ -544,13 +544,8 @@ function strategyRefusal(group: any, existing: any) {
     if (!onDesync(group)) {
       return refuse(i, "strategy", "a strategy needs a desync tunnel in the group's interfaces");
     }
-    for (const [id, q] of [
-      [tcp, false],
-      [quic, true],
-    ] as const) {
-      if (id && !strategyExists(id, q))
-        return refuse(i, "strategy", `strategy ${id} does not exist`);
-    }
+    const missing = (tcp && missingPin(tcp, "tcp")) || (quic && missingPin(quic, "quic"));
+    if (missing) return refuse(i, "strategy", missing);
   }
   return null;
 }
@@ -577,15 +572,16 @@ function strategyErrorOf(group: any, rule: any): string | undefined {
   if (rule?.strategy === undefined) return pinClash(group, rule);
   if (!onDesync(group)) return "no desync tunnel in the group's interfaces";
   const [tcp, quic] = pinOf(rule);
-  if (tcp && !strategyExists(tcp, false)) return `strategy ${tcp} does not exist`;
-  if (quic && !strategyExists(quic, true)) return `strategy ${quic} does not exist`;
+  const missing = (tcp && missingPin(tcp, "tcp")) || (quic && missingPin(quic, "quic"));
+  if (missing) return missing;
   const clash = pinClash(group, rule);
   if (clash) return clash;
-  const unloaded = STRATEGIES.own.find((o) => o.unloaded && tcp === `user:${o.name}`);
+  const lost = STRATEGIES.own.filter((o) => o.unloaded).map((o) => `user:${o.name}`);
+  const unloaded = [tcp, quic].find((id) => id && lost.includes(id));
   const device = listOf(group).find((name: string) =>
     TUNNELS.some((tn) => tn.desync && tn.device === name),
   );
-  return unloaded ? `strategy ${tcp} is not loaded in ${device}` : undefined;
+  return unloaded ? `strategy ${unloaded} is not loaded in ${device}` : undefined;
 }
 
 function rulesRes(group: any, rules: any[] | undefined) {

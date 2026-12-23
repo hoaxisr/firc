@@ -33,7 +33,7 @@ describe("the mock's strategy routes", () => {
         [1, "ok", "", "", ""],
         [2, "file", "file", "tls_sochi.bin", ""],
         [3, "refused", "incoming", "--in-range", ""],
-        [4, "quic", "quic_later", "", ""],
+        [4, "ok", "", "", ""],
         [5, "known", "", "", "golden:5"],
       ],
     );
@@ -233,10 +233,45 @@ describe("the mock's strategy routes", () => {
     const own = Array.from({ length: 31 }, (_, i) => ({ name: `s-${i}`, text: text(100 + i) }));
     own.push({ name: "broken", text: "--lua-desync=fake:tcp_md5" }, { name: "Bad Name", text: "" });
     const s = new MockStrategies({ own, files: [], now: () => 1 });
-    assert.strictEqual((s.parse(text(5)).body as any).free, 1);
+    const { free, freeQuic } = s.parse(text(5)).body as any;
+    assert.deepStrictEqual([free, freeQuic], [1, 1]);
     assert.strictEqual(s.add([{ name: "last", text: text(5) }]).status, 201);
     const room = s.add([{ name: "over", text: text(6) }]).body as any;
     assert.deepStrictEqual([room.code, room.arg], ["room", "1"]);
+  });
+
+  it("a QUIC strategy has a limit, a base and pins of its own", () => {
+    const text = (n: number) => `--filter-udp=443 --lua-desync=udplen:increment=${n}`;
+    const own = Array.from({ length: 7 }, (_, i) => ({ name: `q-${i}`, text: text(10 + i) }));
+    const s = new MockStrategies({ own, files: [], now: () => 1 });
+    const read = s.parse(`${text(8)} --new --lua-desync=multisplit:pos=3`).body as any;
+    assert.deepStrictEqual(
+      [read.free, read.freeQuic, read.found.map((c: any) => c.proto)],
+      [25, 1, ["quic", "tcp"]],
+    );
+    const useless = s.parse("--filter-udp=443 --lua-desync=multisplit:pos=1").body as any;
+    assert.deepStrictEqual(
+      [useless.found[0].code, useless.found[0].arg],
+      ["no_quic", "multisplit"],
+    );
+    assert.strictEqual(s.add([{ name: "last", text: text(8) }]).status, 201);
+    const room = s.add([{ name: "over", text: text(9) }]).body as any;
+    assert.deepStrictEqual([room.code, room.arg], ["quic_room", "1"]);
+    assert.strictEqual(s.add([{ name: "tls", text: "--lua-desync=multisplit:pos=3" }]).status, 201);
+    const groups = [{ name: "G", rules: [{ strategy: { quic: "user:last" } }, {}] }];
+    const row = s.rows(groups, true).strategies.find((r) => r.id === "user:last");
+    assert.deepStrictEqual([row?.proto, row?.groups], ["quic", ["G"]]);
+    s.startCheck({ sites: ["example.com"], text: PASTE, pick: [1, 4] });
+    let last = s.pollCheck();
+    for (let i = 0; i < 20 && last.state === "running"; i++) last = s.pollCheck();
+    assert.deepStrictEqual(
+      [last.sites[0].tcp?.state, last.sites[0].quic?.state, last.done === last.total],
+      ["open", "silent", true],
+    );
+    assert.deepStrictEqual(
+      last.rows.map((r) => r.proto),
+      ["tcp", "quic"],
+    );
   });
 
   it("a row names the groups that pin it, and a pinned one is not removed", () => {
@@ -299,7 +334,7 @@ describe("the mock's strategy routes", () => {
     const first = s.pollCheck();
     assert.strictEqual(first.state, "running");
     assert.deepStrictEqual(
-      first.sites.map((x) => x.state),
+      first.sites.map((x) => x.tcp!.state),
       ["open", "wait"],
     );
     let last = first;
@@ -307,7 +342,7 @@ describe("the mock's strategy routes", () => {
     while (last.state === "running" && polls++ < 20) last = s.pollCheck();
     assert.strictEqual(last.state, "done");
     assert.deepStrictEqual(
-      last.sites.map((x) => [x.host, x.state]),
+      last.sites.map((x) => [x.host, x.tcp!.state]),
       [
         ["example.com", "open"],
         ["rutracker.org", "closed"],
@@ -370,7 +405,7 @@ describe("the mock's strategy routes", () => {
     for (let i = 0; i < 20 && last.state === "running"; i++) last = s.pollCheck();
     assert.strictEqual(last.mode, "check");
     assert.deepStrictEqual(
-      last.sites.map((x) => [x.state, x.opened, x.tried]),
+      last.sites.map((x) => [x.tcp!.state, x.tcp!.opened, x.tcp!.tried]),
       [
         ["closed", 0, 3],
         ["closed", 0, 3],
@@ -392,7 +427,7 @@ describe("the mock's strategy routes", () => {
     for (let i = 0; i < 20 && last.state === "running"; i++) last = s.pollCheck();
     assert.strictEqual(last.state, "uplink_changed");
     assert.deepStrictEqual(
-      last.sites.map((x) => [x.state, x.tried]),
+      last.sites.map((x) => [x.tcp!.state, x.tcp!.tried]),
       [
         ["no_dns", 0],
         ["closed", 3],
@@ -466,7 +501,7 @@ describe("the mock's strategy routes", () => {
     const s = store();
     const end = (host: string, find: string) => {
       const last = searched(s, host, find);
-      return [last.state, last.end, last.sites[0].state, s.finds().found.length > 0];
+      return [last.state, last.end, last.sites[0].tcp!.state, s.finds().found.length > 0];
     };
     assert.deepStrictEqual(end("a.ru", "quick"), ["done", "none", "closed", true]);
     assert.deepStrictEqual(end("a.ru", "full"), ["done", "enough", "closed", true]);

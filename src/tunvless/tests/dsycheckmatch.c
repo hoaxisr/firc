@@ -201,7 +201,7 @@ static void unsent_ends_the_cell_as_unsent(void) {
 
     start(1, 1);
     for (int i = 0; i < 3; i++) one(DSY_TRY_UNSENT);
-    check("unsent_ends_the_cell_as_unsent: without a strategy the site is silent", CELL(DSYC_NOCONN, 0, 0), cell(0, 0));
+    check("unsent_ends_the_cell_as_unsent: without a strategy too", CELL(DSYC_UNSENT, 0, 0), cell(0, 0));
 }
 
 static void unsent_after_a_win_is_repeated(void) {
@@ -268,6 +268,22 @@ static void total_counts_shrink_when_cells_end(void) {
     check("total_counts_shrink_when_cells_end: beside it", CELL(DSYC_END, 0, 1), cell(2, 0));
 }
 
+static void a_column_that_is_off_is_never_played(void) {
+#define NAME "a_column_that_is_off_is_never_played"
+    start(2, 2);
+    dsyc_plan_off(g_p, 1, 1);
+    dsyc_plan_off(g_p, 2, 0);
+    check(NAME ": two baselines and one cell of each", 8, play_out(always_lost));
+    check(NAME ": its own cell is played", CELL(DSYC_END, 0, 1), cell(1, 0));
+    start(1, 2);
+    dsyc_plan_off(g_p, 0, 1);
+    dsyc_plan_off(g_p, 1, 1);
+    check(NAME ": nor is a baseline nobody needs", 4, play_out(always_lost));
+    start(1, 10);
+    check(NAME ": ten columns fit", 40, play_out(always_lost));
+#undef NAME
+}
+
 static void names_go_into_a_hello_only_when_they_are_names(void) {
 #define NAME "names_go_into_a_hello_only_when_they_are_names"
     static const char *const good[] = {"youtube.com", "a", "xn--80ak6aa92e.com", "Rutracker.ORG", "1a.b-c.d"};
@@ -308,6 +324,7 @@ int main(void) {
     four_in_flight_at_most();
     a_stopped_attempt_counts_for_nothing();
     total_counts_shrink_when_cells_end();
+    a_column_that_is_off_is_never_played();
     names_go_into_a_hello_only_when_they_are_names();
     free(g_p);
     return unit_done("dsycheckmatch");

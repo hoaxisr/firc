@@ -26,10 +26,19 @@ int dsystrat_reads_ttl(void) {
     return 0;
 }
 
-int dsystrat_tcp_count(void) { return USER_BASE + g_n; }
+int dsystrat_count(void) { return USER_BASE + g_n; }
+
+int dsystrat_has(enum dsy_proto p, int slot) {
+    if (slot >= USER_BASE) return slot < USER_BASE + g_n && g_user[slot - USER_BASE].prof.proto == p;
+    return slot >= 0 && (p == DSY_TCP || slot <= DSY_QCAT_MAX);
+}
+
+const struct dsy_profile *dsystrat_quic(int slot) {
+    return slot >= USER_BASE && dsystrat_has(DSY_QUIC, slot) ? &g_user[slot - USER_BASE].prof : NULL;
+}
 
 int dsystrat_tcp(int slot, struct dsy_profile *out) {
-    if (slot < 0 || slot >= USER_BASE + g_n || !out) return -1;
+    if (!dsystrat_has(DSY_TCP, slot) || !out) return -1;
     if (slot == 0) {
         memset(out, 0, sizeof *out);
         return 0;
@@ -41,19 +50,17 @@ int dsystrat_tcp(int slot, struct dsy_profile *out) {
 
 int dsystrat_id(enum dsy_proto p, int slot, char *out, size_t cap) {
     int n;
-    if (!out || slot < 0) return -1;
+    if (!out || !dsystrat_has(p, slot)) return -1;
     if (slot == 0)
         n = snprintf(out, cap, "none");
+    else if (slot >= USER_BASE)
+        n = snprintf(out, cap, "user:%s", g_name[slot - USER_BASE]);
     else if (p == DSY_QUIC)
-        n = slot <= DSY_QCAT_MAX ? snprintf(out, cap, "quic:%d", slot) : -1;
+        n = snprintf(out, cap, "quic:%d", slot);
     else if (slot <= DSY_GOLDEN_N)
         n = snprintf(out, cap, "golden:%d", slot);
-    else if (slot < USER_BASE)
-        n = snprintf(out, cap, "silver:%d", slot - DSY_GOLDEN_N);
-    else if (slot < USER_BASE + g_n)
-        n = snprintf(out, cap, "user:%s", g_name[slot - USER_BASE]);
     else
-        n = -1;
+        n = snprintf(out, cap, "silver:%d", slot - DSY_GOLDEN_N);
     return n >= 0 && (size_t)n < cap ? 0 : -1;
 }
 
@@ -72,12 +79,14 @@ int dsystrat_find(enum dsy_proto p, const char *id) {
     int v;
     if (!id) return -1;
     if (strcmp(id, "none") == 0) return 0;
+    if (strncmp(id, "user:", 5) == 0) {
+        for (int i = 0; i < g_n; i++)
+            if (strcmp(g_name[i], id + 5) == 0) return dsystrat_has(p, USER_BASE + i) ? USER_BASE + i : -1;
+        return -1;
+    }
     if (p == DSY_QUIC) return strncmp(id, "quic:", 5) == 0 ? number_in(id + 5, DSY_QCAT_MAX) : -1;
     if (strncmp(id, "golden:", 7) == 0) return number_in(id + 7, DSY_GOLDEN_N);
     if (strncmp(id, "silver:", 7) == 0) return (v = number_in(id + 7, DSY_SILVER_N)) < 0 ? -1 : DSY_GOLDEN_N + v;
-    if (strncmp(id, "user:", 5) != 0) return -1;
-    for (int i = 0; i < g_n; i++)
-        if (strcmp(g_name[i], id + 5) == 0) return USER_BASE + i;
     return -1;
 }
 

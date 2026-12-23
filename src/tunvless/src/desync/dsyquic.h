@@ -30,6 +30,7 @@ int dsyq_open(const struct dsy_qinit *q, const uint8_t *d, size_t n, uint8_t *pl
 int dsyq_seal(const struct dsy_qinit *q, uint64_t pn, const uint8_t *plain, size_t plain_len, size_t pad_to, uint8_t *out, size_t cap, size_t *out_len);
 int dsyq_crypto_add(struct dsy_qcrypto *c, const uint8_t *plain, size_t n);
 int dsyq_client_keys(struct dsy_qinit *q, uint32_t version, const uint8_t *dcid, uint8_t dcid_len, const uint8_t *scid, uint8_t scid_len);
+int dsyq_heard(const struct dsy_qinit *client, const uint8_t *d, size_t n);
 int dsyq_server_answer(const struct dsy_qinit *probe, const uint8_t *d, size_t n);
 
 #endif

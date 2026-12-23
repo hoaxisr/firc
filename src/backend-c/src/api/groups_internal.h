@@ -57,7 +57,7 @@ bool firc_groups_resolve(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http
 typedef struct firc_pin_view {
     const firc_app_t *app;
     const firc_tunrun_t *tunrun;
-    firc_strat_name_t *users;
+    firc_strat_own_t *users;
     size_t n_users;
     bool scanned;
     int scan_err;

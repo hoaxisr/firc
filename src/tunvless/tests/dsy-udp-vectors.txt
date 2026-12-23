@@ -1,0 +1,195 @@
+# Packets of zapret2 v1.0.9 (7ed8910) for QUIC strategies; see src/desync/NOTICE.
+# HELD, strategy, packets: dTTL,LENGTH,FNV-1a 64 of the data, or fLENGTH,FNV-1a 64 of an IP fragment with id 101; *COPIES
+# HELD: one 1250, two 1200 1232, short 64; byte k of datagram i is 0xc3 + i + 7k + k / 256
+one	--lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=4	d64,620,140547c914cdf855*4 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=6	d64,620,140547c914cdf855*6 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=11	d64,620,140547c914cdf855*11 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=16	d64,620,140547c914cdf855*16 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_autottl=-2,3-20	d64,620,140547c914cdf855*6 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6	d64,16,88201fb960ff6465*6 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=udplen:increment=2	d64,1252,812bacee2858d6d8*1
+one	--lua-desync=udplen:increment=8	d64,1258,e9de44f3eb4ae618*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=6 --lua-desync=udplen:increment=2	d64,620,140547c914cdf855*6 d64,1252,812bacee2858d6d8*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=1	d64,620,140547c914cdf855*1 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=5	d64,620,140547c914cdf855*5 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=10	d64,620,140547c914cdf855*10 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20	d64,620,140547c914cdf855*20 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	f36,9e516a9c407cf7f8*1 f1262,f3851a3784d6361b*1
+one	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	f52,04f432c5252d5ad8*1 f1246,5efb83772aa7173b*1
+one	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	f84,72e486f05fa4b618*1 f1214,0331d808b48e225b*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	d64,620,140547c914cdf855*20 f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	d64,620,140547c914cdf855*20 f36,9e516a9c407cf7f8*1 f1262,f3851a3784d6361b*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	d64,620,140547c914cdf855*20 f52,04f432c5252d5ad8*1 f1246,5efb83772aa7173b*1
+one	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	d64,620,140547c914cdf855*20 f84,72e486f05fa4b618*1 f1214,0331d808b48e225b*1
+one	--payload=quic_initial --lua-desync=fake:blob=quic_initial:repeats=11	d64,1200,5356f91150fb2f63*11 d64,1250,c7558ff651eb9318*1
+one	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=88:dir=out --lua-desync=drop	f108,be09dca8cb560478*1 f1190,6f7b31f87318b261*1
+one	--lua-desync=fake:blob=stun:repeats=2:ip_ttl=5	d5,100,74f8e31bdbd81978*2 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic --lua-desync=fake:blob=0x0001:repeats=3	d64,620,140547c914cdf855*1 d64,2,08328707b4eb6e3a*3 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag	f28,36ca5d51e4601d5e*2 f640,d2b0c84ad3746947*2 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag:ipfrag_pos_udp=16:ipfrag_disorder	f632,fd59e7535a197f35*2 f36,1525d1a03a1d610e*2 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=0x0001:ipfrag:ipfrag_pos_udp=16	d64,2,08328707b4eb6e3a*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=send:repeats=2	d64,1250,c7558ff651eb9318*3
+one	--lua-desync=send:ipfrag --lua-desync=drop	f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--lua-desync=send:ipfrag:ipfrag_disorder:ipfrag_pos_udp=24:repeats=2 --lua-desync=drop	f1254,e306eb6d3bc633d1*2 f44,8345dae4b3dc2b78*2
+one	--lua-desync=send:ipfrag:ipfrag_pos_udp=72 --lua-desync=drop	f92,f7129bfab0f6f9d8*1 f1206,bfe9ea72e3cdaa55*1
+one	--lua-desync=send:ip_ttl=3	d3,1250,c7558ff651eb9318*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=send:ipfrag:ipfrag_pos_udp=1256 --lua-desync=drop	f1276,ada6bdb65b41850b*1 f22,a246354ece792cd5*1
+one	--lua-desync=udplen	d64,1252,812bacee2858d6d8*1
+one	--lua-desync=udplen:increment=7:pattern=0x010203	d64,1257,b14ba73d7257a43b*1
+one	--lua-desync=udplen:increment=7:pattern=0x010203:pattern_offset=2	d64,1257,20a8fd48cefd9031*1
+one	--lua-desync=udplen:increment=40:pattern=stun:pattern_offset=45	d64,1290,6c4754176e22fc50*1
+one	--lua-desync=udplen:increment=8:min=1232	d64,1258,e9de44f3eb4ae618*1
+one	--lua-desync=udplen:increment=8:max=1200	d64,1250,c7558ff651eb9318*1
+one	--lua-desync=udplen:increment=8:min=1201:max=1231 --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-3:min=60:max=100	d64,100,74f8e31bdbd81978*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-64:max=64	d64,100,74f8e31bdbd81978*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=udplen:increment=4 --lua-desync=send:ipfrag --lua-desync=drop	f28,6ec89766832fe57c*1 f1274,515a470113c4969d*1
+one	--lua-desync=send --lua-desync=udplen:increment=4 --lua-desync=fake:blob=stun	d64,1250,c7558ff651eb9318*1 d64,100,74f8e31bdbd81978*1 d64,1254,ae54409cea6bf098*1
+one	--blob=z:0x00ff --lua-desync=fake:blob=z:repeats=2	d64,2,0831c907b4ea2b60*2 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=missing:optional --lua-desync=udplen	d64,1252,812bacee2858d6d8*1
+one	--lua-desync=fake:blob=stun:payload=tls_client_hello --lua-desync=udplen	d64,1252,812bacee2858d6d8*1
+one	--lua-desync=send:ipfrag:payload=tls_client_hello --lua-desync=drop	f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com	d64,674,c442065e2f1b9ab0*1 d64,1250,c7558ff651eb9318*1
+one	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com,dupsid	d64,674,c442065e2f1b9ab0*1 d64,1250,c7558ff651eb9318*1
+one	--out-range=-n1 --lua-desync=udplen:increment=8	d64,1258,e9de44f3eb4ae618*1
+one	--out-range=-n1 --lua-desync=send:ipfrag --lua-desync=drop	f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--out-range=-d2 --lua-desync=send:ipfrag --lua-desync=drop	f28,9247536697877f58*1 f1270,edd178348f77dda5*1
+one	--out-range=<n2 --lua-desync=udplen:increment=8	d64,1258,e9de44f3eb4ae618*1
+one	--out-range=-d10 --lua-desync=fake:blob=stun:repeats=3 --lua-desync=udplen	d64,100,74f8e31bdbd81978*3 d64,1252,812bacee2858d6d8*1
+one	--out-range=n1<d2 --lua-desync=udplen:increment=8	d64,1258,e9de44f3eb4ae618*1
+one	--out-range=-b1240 --lua-desync=udplen:increment=8	d64,1250,c7558ff651eb9318*1
+one	--out-range=b1240- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1258,e9de44f3eb4ae618*1
+one	--out-range=n2- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1250,c7558ff651eb9318*1
+one	--out-range=n2- --lua-desync=udplen:increment=8:pattern=0x0102	d64,1250,c7558ff651eb9318*1
+one	--out-range=-s0 --lua-desync=udplen:increment=8	d64,1258,e9de44f3eb4ae618*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=4	d64,620,140547c914cdf855*4 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=6	d64,620,140547c914cdf855*6 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=11	d64,620,140547c914cdf855*11 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=16	d64,620,140547c914cdf855*16 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_autottl=-2,3-20	d64,620,140547c914cdf855*6 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6	d64,16,88201fb960ff6465*6 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=udplen:increment=2	d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1240,6ae2ef773e5c7805*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=6 --lua-desync=udplen:increment=2	d64,620,140547c914cdf855*6 d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=1	d64,620,140547c914cdf855*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=5	d64,620,140547c914cdf855*5 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=10	d64,620,140547c914cdf855*10 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20	d64,620,140547c914cdf855*20 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 f28,30aa6d66f1f108b0*1 f1252,43094cc5171b394c*1
+two	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	f36,7f8169ba151c2420*1 f1212,6e047182335779aa*1 f36,6070288c914a4b28*1 f1244,3b66da8a7b634892*1
+two	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	f52,68cb45be1ed03440*1 f1196,4524800dd0f74806*1 f52,83912f55b511fd18*1 f1228,a24cef4385cf88ee*1
+two	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	f84,0958d31f2b7473c0*1 f1164,402e87f5c6983b2e*1 f84,8c7dfea0024fa0b8*1 f1196,91e7c41defb2efe6*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	d64,620,140547c914cdf855*20 f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 f28,30aa6d66f1f108b0*1 f1252,43094cc5171b394c*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	d64,620,140547c914cdf855*20 f36,7f8169ba151c2420*1 f1212,6e047182335779aa*1 f36,6070288c914a4b28*1 f1244,3b66da8a7b634892*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	d64,620,140547c914cdf855*20 f52,68cb45be1ed03440*1 f1196,4524800dd0f74806*1 f52,83912f55b511fd18*1 f1228,a24cef4385cf88ee*1
+two	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	d64,620,140547c914cdf855*20 f84,0958d31f2b7473c0*1 f1164,402e87f5c6983b2e*1 f84,8c7dfea0024fa0b8*1 f1196,91e7c41defb2efe6*1
+two	--payload=quic_initial --lua-desync=fake:blob=quic_initial:repeats=11	d64,1200,5356f91150fb2f63*11 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=88:dir=out --lua-desync=drop	f108,d51c4c8ee02a1260*1 f1140,e72f58d3dc2fcdf7*1 f108,9141d733e8030480*1 f1172,3255619d89439764*1
+two	--lua-desync=fake:blob=stun:repeats=2:ip_ttl=5	d5,100,74f8e31bdbd81978*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic --lua-desync=fake:blob=0x0001:repeats=3	d64,620,140547c914cdf855*1 d64,2,08328707b4eb6e3a*3 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag	f28,36ca5d51e4601d5e*2 f640,d2b0c84ad3746947*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag:ipfrag_pos_udp=16:ipfrag_disorder	f632,fd59e7535a197f35*2 f36,1525d1a03a1d610e*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=0x0001:ipfrag:ipfrag_pos_udp=16	d64,2,08328707b4eb6e3a*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=send:repeats=2	d64,1200,4ebd6e6662df96a5*3 d64,1232,17aacadf8ed71965*3
+two	--lua-desync=send:ipfrag --lua-desync=drop	f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 f28,30aa6d66f1f108b0*1 f1252,43094cc5171b394c*1
+two	--lua-desync=send:ipfrag:ipfrag_disorder:ipfrag_pos_udp=24:repeats=2 --lua-desync=drop	f1204,c9c5a6b47240cb94*2 f44,7b58ddf7e5643e60*2 f1236,1deb964dbef7adf4*2 f44,77d5cb23fdf0cdc0*2
+two	--lua-desync=send:ipfrag:ipfrag_pos_udp=72 --lua-desync=drop	f92,be39788a2be9b580*1 f1156,34baf049c3e82ddc*1 f92,766593a210a6d9f0*1 f1188,d88efb947badf00c*1
+two	--lua-desync=send:ip_ttl=3	d3,1200,4ebd6e6662df96a5*1 d64,1200,4ebd6e6662df96a5*1 d3,1232,17aacadf8ed71965*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=send:ipfrag:ipfrag_pos_udp=1256 --lua-desync=drop	d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=udplen	d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--lua-desync=udplen:increment=7:pattern=0x010203	d64,1207,4df420400a9b763c*1 d64,1239,b664ead934d9d07c*1
+two	--lua-desync=udplen:increment=7:pattern=0x010203:pattern_offset=2	d64,1207,7bfdc1b1f3602a42*1 d64,1239,e46e8c4b1d9e8482*1
+two	--lua-desync=udplen:increment=40:pattern=stun:pattern_offset=45	d64,1240,f6298fe63c7708c9*1 d64,1272,b94afa73e23b6f89*1
+two	--lua-desync=udplen:increment=8:min=1232	d64,1200,4ebd6e6662df96a5*1 d64,1240,6ae2ef773e5c7805*1
+two	--lua-desync=udplen:increment=8:max=1200	d64,1208,b4e06d3476691d45*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=udplen:increment=8:min=1201:max=1231 --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-3:min=60:max=100	d64,100,74f8e31bdbd81978*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-64:max=64	d64,100,74f8e31bdbd81978*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=udplen:increment=4 --lua-desync=send:ipfrag --lua-desync=drop	f28,cc56916505837914*1 f1224,9131702f350bb1e4*1 f28,0c87f166dd0dc744*1 f1256,a6edab86c06a3af4*1
+two	--lua-desync=send --lua-desync=udplen:increment=4 --lua-desync=fake:blob=stun	d64,1200,4ebd6e6662df96a5*1 d64,100,74f8e31bdbd81978*1 d64,1204,df1ddea7d16e7f75*1 d64,1232,17aacadf8ed71965*1 d64,1236,726891be0e648e35*1
+two	--blob=z:0x00ff --lua-desync=fake:blob=z:repeats=2	d64,2,0831c907b4ea2b60*2 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=missing:optional --lua-desync=udplen	d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--lua-desync=fake:blob=stun:payload=tls_client_hello --lua-desync=udplen	d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--lua-desync=send:ipfrag:payload=tls_client_hello --lua-desync=drop	f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 f28,30aa6d66f1f108b0*1 f1252,43094cc5171b394c*1
+two	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com	d64,674,c442065e2f1b9ab0*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com,dupsid	d64,674,c442065e2f1b9ab0*1 d64,1200,4ebd6e6662df96a5*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=-n1 --lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=-n1 --lua-desync=send:ipfrag --lua-desync=drop	f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=-d2 --lua-desync=send:ipfrag --lua-desync=drop	f28,ed130d6517839180*1 f1220,aa3d4eee519dac5c*1 f28,30aa6d66f1f108b0*1 f1252,43094cc5171b394c*1
+two	--out-range=<n2 --lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=-d10 --lua-desync=fake:blob=stun:repeats=3 --lua-desync=udplen	d64,100,74f8e31bdbd81978*3 d64,1202,4bfcfbd145ad6f6d*1 d64,1234,d24b1524cec1a02d*1
+two	--out-range=n1<d2 --lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=-b1240 --lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1232,17aacadf8ed71965*1
+two	--out-range=b1240- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1200,4ebd6e6662df96a5*1 d64,1240,6ae2ef773e5c7805*1
+two	--out-range=n2- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,1200,4ebd6e6662df96a5*1 d64,1240,6ae2ef773e5c7805*1
+two	--out-range=n2- --lua-desync=udplen:increment=8:pattern=0x0102	d64,1200,4ebd6e6662df96a5*1 d64,1240,3ddcfc02734295ed*1
+two	--out-range=-s0 --lua-desync=udplen:increment=8	d64,1208,b4e06d3476691d45*1 d64,1240,6ae2ef773e5c7805*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=4	d64,620,140547c914cdf855*4 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=6	d64,620,140547c914cdf855*6 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=11	d64,620,140547c914cdf855*11 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=16	d64,620,140547c914cdf855*16 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_autottl=-2,3-20	d64,620,140547c914cdf855*6 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6	d64,16,88201fb960ff6465*6 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=udplen:increment=2	d64,66,8ad0c482ca1d066d*1
+short	--lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=6 --lua-desync=udplen:increment=2	d64,620,140547c914cdf855*6 d64,66,8ad0c482ca1d066d*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=1	d64,620,140547c914cdf855*1 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=2	d64,620,140547c914cdf855*2 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=5	d64,620,140547c914cdf855*5 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=10	d64,620,140547c914cdf855*10 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20	d64,620,140547c914cdf855*20 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	f36,c8ed7953fb6256f4*1 f76,9233d616830fe37d*1
+short	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	f52,dfe7cf7ac2b52414*1 f60,32069f66a724382d*1
+short	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	f84,ec4951795d0a03d4*1 f28,9ef5bf7104b90e2d*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=8 --lua-desync=drop	d64,620,140547c914cdf855*20 f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=16 --lua-desync=drop	d64,620,140547c914cdf855*20 f36,c8ed7953fb6256f4*1 f76,9233d616830fe37d*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=32 --lua-desync=drop	d64,620,140547c914cdf855*20 f52,dfe7cf7ac2b52414*1 f60,32069f66a724382d*1
+short	--payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=20 --lua-desync=send:ipfrag:ipfrag_pos_udp=64 --lua-desync=drop	d64,620,140547c914cdf855*20 f84,ec4951795d0a03d4*1 f28,9ef5bf7104b90e2d*1
+short	--payload=quic_initial --lua-desync=fake:blob=quic_initial:repeats=11	d64,1200,5356f91150fb2f63*11 d64,64,1c3bfc968ab455a5*1
+short	--payload=quic_initial --lua-desync=send:ipfrag:ipfrag_pos_udp=88:dir=out --lua-desync=drop	d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=stun:repeats=2:ip_ttl=5	d5,100,74f8e31bdbd81978*2 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic --lua-desync=fake:blob=0x0001:repeats=3	d64,620,140547c914cdf855*1 d64,2,08328707b4eb6e3a*3 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag	f28,36ca5d51e4601d5e*2 f640,d2b0c84ad3746947*2 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_quic:repeats=2:ipfrag:ipfrag_pos_udp=16:ipfrag_disorder	f632,fd59e7535a197f35*2 f36,1525d1a03a1d610e*2 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=0x0001:ipfrag:ipfrag_pos_udp=16	d64,2,08328707b4eb6e3a*1 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=send:repeats=2	d64,64,1c3bfc968ab455a5*3
+short	--lua-desync=send:ipfrag --lua-desync=drop	f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--lua-desync=send:ipfrag:ipfrag_disorder:ipfrag_pos_udp=24:repeats=2 --lua-desync=drop	f68,c41c988c68bc25a7*2 f44,b2d2773b5ad4edb4*2
+short	--lua-desync=send:ipfrag:ipfrag_pos_udp=72 --lua-desync=drop	d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=send:ip_ttl=3	d3,64,1c3bfc968ab455a5*1 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=send:ipfrag:ipfrag_pos_udp=1256 --lua-desync=drop	d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=udplen	d64,66,8ad0c482ca1d066d*1
+short	--lua-desync=udplen:increment=7:pattern=0x010203	d64,71,369a5ee70f48db3c*1
+short	--lua-desync=udplen:increment=7:pattern=0x010203:pattern_offset=2	d64,71,64a40058f80d8f42*1
+short	--lua-desync=udplen:increment=40:pattern=stun:pattern_offset=45	d64,104,e15e13b7f22927c9*1
+short	--lua-desync=udplen:increment=8:min=1232	d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=udplen:increment=8:max=1200	d64,72,b4c1e301690bbc45*1
+short	--lua-desync=udplen:increment=8:min=1201:max=1231 --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-3:min=60:max=100	d64,100,74f8e31bdbd81978*1 d64,61,8a24268482db894a*1
+short	--lua-desync=fake:blob=stun --lua-desync=udplen:increment=-64:max=64	d64,100,74f8e31bdbd81978*1 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=udplen:increment=4 --lua-desync=send:ipfrag --lua-desync=drop	f28,29707540c453b180*1 f88,5e135f8b77679f1b*1
+short	--lua-desync=send --lua-desync=udplen:increment=4 --lua-desync=fake:blob=stun	d64,64,1c3bfc968ab455a5*1 d64,100,74f8e31bdbd81978*1 d64,68,868b74642832ae75*1
+short	--blob=z:0x00ff --lua-desync=fake:blob=z:repeats=2	d64,2,0831c907b4ea2b60*2 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=missing:optional --lua-desync=udplen	d64,66,8ad0c482ca1d066d*1
+short	--lua-desync=fake:blob=stun:payload=tls_client_hello --lua-desync=udplen	d64,66,8ad0c482ca1d066d*1
+short	--lua-desync=send:ipfrag:payload=tls_client_hello --lua-desync=drop	f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com	d64,674,c442065e2f1b9ab0*1 d64,64,1c3bfc968ab455a5*1
+short	--lua-desync=fake:blob=fake_default_tls:tls_mod=sni=example.com,dupsid	d64,674,c442065e2f1b9ab0*1 d64,64,1c3bfc968ab455a5*1
+short	--out-range=-n1 --lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1
+short	--out-range=-n1 --lua-desync=send:ipfrag --lua-desync=drop	f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--out-range=-d2 --lua-desync=send:ipfrag --lua-desync=drop	f28,0569f140af88dd34*1 f84,9bf817f3c613940b*1
+short	--out-range=<n2 --lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1
+short	--out-range=-d10 --lua-desync=fake:blob=stun:repeats=3 --lua-desync=udplen	d64,100,74f8e31bdbd81978*3 d64,66,8ad0c482ca1d066d*1
+short	--out-range=n1<d2 --lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1
+short	--out-range=-b1240 --lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1
+short	--out-range=b1240- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,64,1c3bfc968ab455a5*1
+short	--out-range=n2- --lua-desync=udplen:increment=8 --out-range=a --lua-desync=fake:blob=stun	d64,100,74f8e31bdbd81978*1 d64,64,1c3bfc968ab455a5*1
+short	--out-range=n2- --lua-desync=udplen:increment=8:pattern=0x0102	d64,64,1c3bfc968ab455a5*1
+short	--out-range=-s0 --lua-desync=udplen:increment=8	d64,72,b4c1e301690bbc45*1

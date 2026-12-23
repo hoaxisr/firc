@@ -2811,6 +2811,24 @@ TEST a_new_pin_needs_a_desync_tunnel_and_a_strategy_that_exists(void) {
     ASSERT_STR_EQ("strategy user:nope does not exist", or_none(jstr(out, "error")));
     ASSERT_STR_EQ("rules[1].strategy", or_none(jstr(out, "field")));
     cJSON_Delete(out);
+    static const struct {
+        const char *text, *proto, *want;
+    } kinds[] = {
+        {"--lua-desync=multisplit:pos=1,99", "quic", "strategy user:kind is not for quic"},
+        {"--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6", "tcp", "strategy user:kind is not for tcp"},
+    };
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        char body[256];
+        ASSERT(strat_file_add("kind", kinds[i].text));
+        snprintf(body, sizeof body,
+                 "{\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":["
+                 "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"%s\":\"user:kind\"}}]}",
+                 kinds[i].proto);
+        ASSERT_EQ(400, do_request("POST", "/api/v1/groups", body, &out));
+        ASSERT_STR_EQ(kinds[i].want, or_none(jstr(out, "error")));
+        cJSON_Delete(out);
+    }
+    strat_file_remove("kind");
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups", NULL, &out));
     ASSERT_EQm("a refused group is never stored", 0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "groups")));
     cJSON_Delete(out);

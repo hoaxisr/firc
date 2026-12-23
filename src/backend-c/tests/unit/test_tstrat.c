@@ -635,6 +635,22 @@ TEST resolve_accepts_valid_ids_only(void)
     PASS();
 }
 
+#define QUIC_A "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6"
+
+TEST a_strategy_resolves_for_its_own_protocol_alone(void)
+{
+    put("q", QUIC_A);
+    put("t", OK_A);
+    ASSERT(resolves(dir, "user:q", true));
+    ASSERT(!resolves(dir, "user:q", false));
+    ASSERT(resolves(dir, "user:t", false));
+    ASSERT(!resolves(dir, "user:t", true));
+    ASSERT_EQ(86 + 2, list());
+    ASSERT(find("user:q")->quic);
+    ASSERT(!find("user:t")->quic);
+    PASS();
+}
+
 TEST users_lists_the_valid_names_and_known_reads_them(void)
 {
     char why[160];
@@ -642,12 +658,12 @@ TEST users_lists_the_valid_names_and_known_reads_them(void)
     ASSERT_EQ(201, add(dir, "a1", OK_B, why, sizeof why));
     put("bad", BAD_ARG);
     size_t n = 9;
-    firc_strat_name_t *users = NULL;
+    firc_strat_own_t *users = NULL;
     ASSERT_EQ(0, firc_strat_users(dir, &users, &n));
     ASSERT(users != NULL);
     ASSERT_EQ(2u, (unsigned)n);
-    ASSERT_STR_EQ("a1", users[0]);
-    ASSERT_STR_EQ("x", users[1]);
+    ASSERT_STR_EQ("a1", users[0].name);
+    ASSERT_STR_EQ("x", users[1].name);
     ASSERT(firc_strat_known("user:x", false, users, n));
     ASSERT(firc_strat_known("user:a1", false, users, n));
     ASSERT(!firc_strat_known("user:bad", false, users, n));
@@ -673,7 +689,7 @@ TEST users_of_a_dir_that_cannot_be_read_say_why(void)
     ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     snprintf(path, sizeof path, "%s/x", dir);
     size_t n = 9;
-    firc_strat_name_t *users = NULL;
+    firc_strat_own_t *users = NULL;
     ASSERT_EQ(ENOTDIR, firc_strat_users(path, &users, &n));
     ASSERT_EQ(NULL, users);
     ASSERT_EQ(0u, (unsigned)n);
@@ -728,7 +744,7 @@ TEST unreadable_files_directory_is_an_error_not_no_files(void)
     char why[160], path[256];
     size_t n = 0;
     bool found = true;
-    firc_strat_name_t *users = NULL;
+    firc_strat_own_t *users = NULL;
     put("x", WITH_FILE);
     put("plain", OK_A);
     put_blob("own.bin", "abc");
@@ -739,7 +755,7 @@ TEST unreadable_files_directory_is_an_error_not_no_files(void)
     ASSERT_STR_EQ("", find("user:plain")->error);
     ASSERT_EQ(ENOTDIR, firc_strat_users(dir, &users, &n));
     ASSERT_EQ(1u, (unsigned)n);
-    ASSERT_STR_EQ("plain", users[0]);
+    ASSERT_STR_EQ("plain", users[0].name);
     free(users);
     ASSERT_EQ(ENOTDIR, firc_strat_resolve(dir, "user:x", false, &found));
     ASSERT_FALSE(found);
@@ -777,6 +793,7 @@ TEST refused_strategy_is_not_blamed_on_another_ones_read_error(void)
     ASSERT_EQ(400, add(dir, "y", BAD_ARG, why, sizeof why));
     ASSERT_EQ(ENOTDIR, firc_strat_resolve(path, "user:bad", false, &found));
     ASSERT_EQ(ENOMEM, firc_strat_fault(dir, "user:plain", ENOMEM, &read));
+    ASSERT_EQ(0, firc_strat_fault(dir, "user:plain", EIO, &read));
     ASSERT_EQ(0, firc_strat_fault(dir, "user:bad", ENOMEM, &read));
     dsy_user_files_free(&read);
     ASSERT_EQ(0, firc_strat_fault("/nonexistent/tstrat", "user:bad", EIO, &read));
@@ -1093,6 +1110,40 @@ static int split(const char *text)
     return firc_strat_parse(dir, text, &found, &no);
 }
 
+TEST the_ninth_quic_strategy_has_no_room(void)
+{
+    char text[8][96], name[8][8], why[160];
+    firc_strat_new_t v[9];
+    for (int i = 0; i < 8; i++) {
+        snprintf(text[i], sizeof text[i], "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=%d", i + 1);
+        snprintf(name[i], sizeof name[i], "q%d", i);
+        v[i] = (firc_strat_new_t){name[i], text[i]};
+    }
+    v[8] = (firc_strat_new_t){"t", OK_A};
+    put("q", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=9");
+    ASSERT_EQ(409, firc_strat_add_all(dir, v, 9, &no));
+    ASSERT_STR_EQ("quic_room", no.code);
+    ASSERT_STR_EQ("1", no.arg);
+    ASSERT_STR_EQ("1 over the limit of 8 for quic", no.why);
+    ASSERT_EQ(9u, (unsigned)no.at);
+    ASSERT_EQ(1, nfiles());
+    ASSERT_EQ(201, firc_strat_add_all(dir, v + 1, 8, &no));
+    ASSERT_EQ(201, add(dir, "t2", OK_B, why, sizeof why));
+    ASSERT_EQ(200, split(OK_A));
+    ASSERT_EQ(0u, (unsigned)found.free_quic);
+    ASSERT_EQ(22u, (unsigned)found.free);
+    firc_strat_found_free(&found);
+    put("q90", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=10");
+    put("q91", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=11");
+    ASSERT_EQ(86 + 12, list());
+    ASSERT_STR_EQ("quic_room", find("user:q91")->code);
+    ASSERT_STR_EQ("2", find("user:q91")->arg);
+    ASSERT(find("user:q91")->quic);
+    ASSERT(!resolves(dir, "user:q91", true));
+    ASSERT_STR_EQ("", find("user:t2")->code);
+    PASS();
+}
+
 TEST proposed_names_take_the_first_free_numbers(void)
 {
     put("strategy-1", OK_A);
@@ -1197,7 +1248,7 @@ static int scans(void)
 TEST unchanged_directories_are_read_once(void)
 {
     size_t n = 0;
-    firc_strat_name_t *users = NULL;
+    firc_strat_own_t *users = NULL;
     bool known = false;
     put("a", WITH_FILE);
     put("b", BAD_ARG);
@@ -1313,6 +1364,30 @@ TEST a_fresh_change_is_read_again_until_it_is_old_enough(void)
     PASS();
 }
 
+TEST quic_places_are_never_more_than_all_places(void)
+{
+    fill(0, 31);
+    ASSERT_EQ(200, split(OK_A));
+    ASSERT_EQ(1u, (unsigned)found.free);
+    ASSERT_EQ(1u, (unsigned)found.free_quic);
+    firc_strat_found_free(&found);
+    PASS();
+}
+
+TEST a_refused_quic_file_is_still_for_quic(void)
+{
+    put("broken", "--filter-udp=443 --nosuch --lua-desync=fake:blob=stun");
+    put("two", "--filter-udp=443 --lua-desync=fake:blob=stun --new --filter-udp=443 --lua-desync=udplen:increment=8");
+    put("tls", "--nosuch --lua-desync=multisplit:pos=1");
+    ASSERT_EQ(86 + 3, list());
+    ASSERT_STR_EQ("argument", find("user:broken")->code);
+    ASSERT(find("user:broken")->quic);
+    ASSERT_STR_EQ("several", find("user:two")->code);
+    ASSERT(find("user:two")->quic);
+    ASSERT_FALSE(find("user:tls")->quic);
+    PASS();
+}
+
 TEST a_scan_with_a_read_error_is_not_kept(void)
 {
     char path[256];
@@ -1417,6 +1492,8 @@ int main(int argc, char **argv)
     RUN_TEST(removing_a_directory_with_a_valid_name_is_400);
     RUN_TEST(resolve_accepts_valid_ids_only);
     RUN_TEST(resolve_with_missing_dir_keeps_builtins);
+    RUN_TEST(a_strategy_resolves_for_its_own_protocol_alone);
+    RUN_TEST(the_ninth_quic_strategy_has_no_room);
     RUN_TEST(users_lists_the_valid_names_and_known_reads_them);
     RUN_TEST(users_of_a_dir_that_cannot_be_read_say_why);
     RUN_TEST(add_needs_the_file_a_strategy_names);
@@ -1450,6 +1527,8 @@ int main(int argc, char **argv)
     RUN_TEST(each_change_by_hand_is_seen);
     RUN_TEST(a_fresh_change_is_read_again_until_it_is_old_enough);
     RUN_TEST(files_that_live_only_during_a_scan_are_gone_at_the_next);
+    RUN_TEST(quic_places_are_never_more_than_all_places);
+    RUN_TEST(a_refused_quic_file_is_still_for_quic);
     RUN_TEST(a_scan_with_a_read_error_is_not_kept);
     RUN_TEST(a_crowd_of_files_is_not_kept);
     GREATEST_MAIN_END();

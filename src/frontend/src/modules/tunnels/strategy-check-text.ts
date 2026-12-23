@@ -1,4 +1,10 @@
-import type { StrategyCheckCell, StrategyCheckRes, StrategyCheckSite } from "../../types";
+import type {
+  StrategyCheckBase,
+  StrategyCheckCell,
+  StrategyCheckRes,
+  StrategyCheckSite,
+  StrategyProto,
+} from "../../types";
 import { counted } from "../../utils/plural";
 
 type T = (key: string) => string;
@@ -17,11 +23,11 @@ const share = (used: number, total: number, t: T) =>
 
 export function cellView(
   { state, opened, tried }: StrategyCheckCell,
-  site: StrategyCheckSite,
+  base: StrategyCheckBase | undefined,
   running: boolean,
   t: T,
 ): CellView {
-  if (site.state !== "closed" && site.state !== "wait") return { tone: "idle", text: DASH };
+  if (base?.state !== "closed" && base?.state !== "wait") return { tone: "idle", text: DASH };
   if (state === "unsent" && opened === 0) return { tone: "warn", text: t("not applied") };
   if (state === "noconn" && opened === 0) return { tone: "idle", text: t("not answering") };
   if (running && state === "wait") return { tone: "wait", text: t("waits for its check") };
@@ -34,10 +40,10 @@ export function cellView(
 }
 
 export function unsentText(check: StrategyCheckRes | null, t: T): string {
-  const some = check?.rows.some(({ cells }) =>
+  const some = check?.rows.some(({ proto, cells }) =>
     cells.some(
       (cell, i) =>
-        cell.state === "unsent" && cell.opened === 0 && check.sites[i]?.state === "closed",
+        cell.state === "unsent" && cell.opened === 0 && check.sites[i]?.[proto]?.state === "closed",
     ),
   );
   return some
@@ -47,12 +53,32 @@ export function unsentText(check: StrategyCheckRes | null, t: T): string {
     : "";
 }
 
-export function siteView({ state }: StrategyCheckSite, running: boolean, t: T): CellView {
+const PROTOS: StrategyProto[] = ["tcp", "quic"];
+
+export const basesOf = (sites: readonly StrategyCheckSite[]) =>
+  PROTOS.filter((proto) => sites.some((site) => site[proto]));
+
+export const everySiteOpens = (sites: readonly StrategyCheckSite[]) =>
+  sites.every((site) => PROTOS.every((proto) => (site[proto]?.state ?? "open") === "open"));
+
+export function siteView(
+  site: StrategyCheckSite,
+  proto: StrategyProto,
+  running: boolean,
+  t: T,
+): CellView {
+  const state = site[proto]?.state;
+  if (proto === "quic" && state === "silent") return { tone: "warn", text: t("no HTTP/3") };
+  if (proto === "quic" && state === "closed") {
+    return { tone: "idle", text: t("closed or no HTTP/3") };
+  }
   switch (state) {
     case "open":
       return { tone: "warn", text: t("opens anyway") };
     case "silent":
       return { tone: "warn", text: t("not answering") };
+    case "unsent":
+      return { tone: "warn", text: t("the router could not send") };
     case "no_address":
       return { tone: "warn", text: t("no address found") };
     case "no_dns":
@@ -120,7 +146,7 @@ export function resultText(o: CheckOutcome, t: T, locale: string): string {
     return `${head}. ${counted(o.works, locale, t("{n} works"), many, many)}`;
   }
   if (o.judged === 0) {
-    if (!o.sites.every((site) => site.state === "open")) {
+    if (!everySiteOpens(o.sites)) {
       return t("Nothing could be checked, the reasons are in the table");
     }
     return o.sites.length === 1
@@ -131,8 +157,11 @@ export function resultText(o: CheckOutcome, t: T, locale: string): string {
           "The chosen sites open without a strategy too. Choose another site, one that does not open",
         );
   }
+  const unsure = o.works === 0 && o.sites.some(({ quic }) => quic?.state === "closed");
+  const known = (text: string) =>
+    unsure ? `${text}. ${t("Over QUIC the site may just have no HTTP/3")}` : text;
   if (o.total === 1) {
-    return o.works > 0 ? t("The strategy works") : t("The strategy does not help");
+    return o.works > 0 ? t("The strategy works") : known(t("The strategy does not help"));
   }
   const many = t("{n} of {total} work");
   const head = (
@@ -141,8 +170,8 @@ export function resultText(o: CheckOutcome, t: T, locale: string): string {
       : counted(o.works, locale, t("{n} of {total} works"), many, many)
   ).replace("{total}", String(o.judged));
   const left = o.total - o.judged;
-  if (left === 0) return head;
-  return `${head}, ${t("{n} more could not be checked").replace("{n}", String(left))}`;
+  if (left === 0) return known(head);
+  return known(`${head}, ${t("{n} more could not be checked").replace("{n}", String(left))}`);
 }
 
 export function estimateText(seconds: number, t: T): string {
@@ -161,6 +190,16 @@ export function leftText(seconds: number, t: T): string {
     return t("About {n} s left").replace("{n}", String(Math.ceil(seconds / 10) * 10));
   }
   return t("About {n} min left").replace("{n}", String(Math.ceil(seconds / 60)));
+}
+
+export function untickQuicText(over: number, free: number, t: T, locale: string): string {
+  return counted(
+    over,
+    locale,
+    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} tick"),
+    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} ticks (2-4)"),
+    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} ticks"),
+  ).replace("{free}", String(free));
 }
 
 export function untickText(over: number, free: number, t: T, locale: string): string {
@@ -199,14 +238,18 @@ export const searchEnded = (check: StrategyCheckRes, found: number, t: T) =>
     t,
   );
 
-function searchEnd({ state, end }: StrategyCheckRes, t: T): string {
+function searchEnd({ state, end, sites }: StrategyCheckRes, t: T): string {
   if (state === "stopped") return t("The search was stopped");
   if (state === "timeout") return t("The search ran out of time");
   if (state === "uplink_changed") {
     return t("The search broke off: the desync tunnel was turned off or its uplink changed");
   }
   if (state !== "done") return t("The search broke off");
-  if (end === "unsent") return t("The router could not send ten strategies in a row");
+  if (end === "unsent") {
+    return sites[0].tcp?.state === "unsent"
+      ? t("The router could not send anything to this site")
+      : t("The router could not send ten strategies in a row");
+  }
   return end === "turned"
     ? t("The site stopped answering even to what worked before")
     : t("The site does not answer, connections to it do not open");
@@ -214,7 +257,8 @@ function searchEnd({ state, end }: StrategyCheckRes, t: T): string {
 
 export function searchResult(check: StrategyCheckRes, found: number, t: T): string {
   const { state, end, done, total } = check;
-  const { host, state: site } = check.sites[0];
+  const { host, tcp } = check.sites[0];
+  const site = tcp?.state;
   if (state === "done" && site === "open") {
     return t(
       "{site} opens without a strategy too. Choose another site, one that does not open",

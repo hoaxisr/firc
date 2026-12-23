@@ -349,8 +349,8 @@ static bool never_started(void)
     return access(p, F_OK) != 0;
 }
 
-static const firc_sc_strategy_t two[] = {{1, "--lua-desync=multisplit:pos=1,midsld"},
-                                         {3, "--lua-desync=multisplit:pos=1"}};
+static const firc_sc_strategy_t two[] = {{1, "--lua-desync=multisplit:pos=1,midsld", false},
+                                         {3, "--lua-desync=multisplit:pos=1", false}};
 
 static firc_err_t start(uint32_t *id, const char *a, const char *b)
 {
@@ -396,8 +396,8 @@ TEST the_transcript_ends_done_with_its_numbers(void)
     ASSERT_EQ(FIRC_SC_DONE, v->state);
     ASSERT_EQ(2, v->n_sites);
     ASSERT_STR_EQ("rutracker.org", v->site[0].host);
-    ASSERT(cell_is(&v->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3));
-    ASSERT(cell_is(&v->site[1].base, FIRC_SC_SITE_OPEN, 1, 3));
+    ASSERT(cell_is(&v->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&v->site[1].base[0], FIRC_SC_SITE_OPEN, 1, 3));
     ASSERT_EQ(2, v->n_rows);
     ASSERT_EQ(1, v->row[0].n);
     ASSERT_EQ(3, v->row[1].n);
@@ -414,6 +414,90 @@ TEST the_transcript_ends_done_with_its_numbers(void)
     want[fread(want, 1, sizeof want - 1, f)] = 0;
     fclose(f);
     ASSERT_STR_EQ(want, in);
+    PASS();
+}
+
+TEST each_kind_keeps_its_own_baseline(void)
+{
+    static const firc_sc_strategy_t both[] = {{1, "--lua-desync=multisplit:pos=1", false},
+                                              {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+    static const char *const sites[] = {"a.test", "b.test"};
+    say("echo 'site a.test open 1 1'\necho 'qsite a.test wait 0 1'\necho 'qsite a.test wait 0 2'\n"
+        "echo 'qsite a.test closed 0 3'\necho 'cell 2 a.test run 1 1'\necho 'qsite b.test silent 0 0'\nexit 1\n");
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 2, both, 2, &id));
+    ASSERT_EQ_FMT(16u, view()->total, "%u");
+    ASSERT(run_until(5000, ended));
+    const firc_stratcheck_view_t *v = view();
+    ASSERT(v->plays[0] && v->plays[1]);
+    ASSERT(!v->row[0].quic && v->row[1].quic);
+    ASSERT(cell_is(&v->site[0].base[0], FIRC_SC_SITE_OPEN, 1, 1));
+    ASSERT(cell_is(&v->site[0].base[1], FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&v->site[1].base[0], FIRC_SC_SITE_WAIT, 0, 0));
+    ASSERT(cell_is(&v->site[1].base[1], FIRC_SC_SITE_SILENT, 0, 0));
+    ASSERT(cell_is(&v->row[1].cell[0], FIRC_SC_CELL_RUN, 1, 1));
+    ASSERT_EQ_FMT(6u, v->done, "%u");
+    ASSERT_EQ_FMT(12u, v->total, "%u");
+    PASS();
+}
+
+TEST a_quic_check_waits_for_no_tls_baseline(void)
+{
+    static const firc_sc_strategy_t quic[] = {{2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+    static const char *const sites[] = {"a.test"};
+    say("echo 'qsite a.test closed 0 3'\necho 'cell 2 a.test end 0 1'\necho done\n");
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 1, quic, 1, &id));
+    ASSERT_EQ_FMT(4u, view()->total, "%u");
+    ASSERT(run_until(5000, ended));
+    ASSERT_EQ(FIRC_SC_DONE, view()->state);
+    ASSERT(!view()->plays[0]);
+    ASSERT_EQ_FMT(2u, view()->total, "%u");
+    PASS();
+}
+
+static const firc_sc_strategy_t of_both[] = {{1, "--lua-desync=multisplit:pos=1", false},
+                                             {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+
+TEST a_check_of_both_kinds_has_time_for_both_baselines(void)
+{
+    static const char *const sites[] = {"a.test"};
+    say(HOLD);
+    g_longest_once = 0;
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 1, of_both, 2, &id));
+    ASSERT(run_until(5000, first_child));
+    ASSERT_EQ_FMT(60000L, (long)g_longest_once, "%ld");
+    PASS();
+}
+
+TEST a_site_without_an_address_has_none_in_both_kinds(void)
+{
+    static const char *const sites[] = {"none.test"};
+    for (int dns = 0; dns < 2; dns++) {
+        int want = dns ? FIRC_SC_SITE_NO_DNS : FIRC_SC_SITE_NO_ADDRESS;
+        say(HOLD);
+        g_fx.d[0].status = g_fx.d[1].status = dns ? 500 : 200;
+        uint32_t id = 0;
+        ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 1, of_both, 2, &id));
+        ASSERT_EQ_FMT(8u, view()->total, "%u");
+        ASSERT(run_until(5000, ended));
+        ASSERT_EQ(want, view()->site[0].base[0].state);
+        ASSERT_EQ(want, view()->site[0].base[1].state);
+        ASSERT_EQ_FMT(0u, view()->total, "%u");
+    }
+    PASS();
+}
+
+TEST a_site_nothing_was_sent_to_is_unsent(void)
+{
+    static const char *const sites[] = {"a.test"};
+    say("echo 'qsite a.test unsent 0 0'\necho done\n");
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 1, of_both + 1, 1, &id));
+    ASSERT(run_until(5000, ended));
+    ASSERT_EQ(FIRC_SC_DONE, view()->state);
+    ASSERT_STR_EQ("unsent", firc_sc_site_names[view()->site[0].base[1].state]);
     PASS();
 }
 
@@ -454,7 +538,7 @@ TEST lines_that_do_not_fit_change_nothing(void)
     uint32_t id = 0;
     ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
     ASSERT(run_until(5000, ended));
-    ASSERT(cell_is(&view()->site[0].base, FIRC_SC_SITE_WAIT, 0, 0));
+    ASSERT(cell_is(&view()->site[0].base[0], FIRC_SC_SITE_WAIT, 0, 0));
     ASSERT(cell_is(&view()->row[0].cell[0], FIRC_SC_CELL_WAIT, 0, 0));
     ASSERT(cell_is(&view()->row[1].cell[0], FIRC_SC_CELL_WAIT, 0, 0));
     PASS();
@@ -512,7 +596,7 @@ TEST stop_keeps_the_rows_and_reaps_the_child(void)
     ASSERT(run_until(5000, row_one_opened));
     firc_stratcheck_stop(g_fx.c, id);
     ASSERT_EQ(FIRC_SC_STOPPED, view()->state);
-    ASSERT(cell_is(&view()->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&view()->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3));
     ASSERT(cell_is(&view()->row[0].cell[0], FIRC_SC_CELL_RUN, 1, 1));
     ASSERT_EQ(4u, view()->done);
     ASSERT_EQ(0u, view()->left_s);
@@ -623,8 +707,8 @@ TEST no_address_site_is_not_sent(void)
     ASSERT_EQ(FIRC_OK, start(&id, "none.test", "b.test"));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
-    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base.state);
-    ASSERT_EQ(FIRC_SC_SITE_CLOSED, view()->site[1].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base[0].state);
+    ASSERT_EQ(FIRC_SC_SITE_CLOSED, view()->site[1].base[0].state);
     char in[1024];
     slurp("stdin", in, sizeof in);
     ASSERT_EQ(NULL, strstr(in, "none.test"));
@@ -641,7 +725,7 @@ TEST a_check_without_any_address_is_done_without_a_child(void)
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
     ASSERT_EQ(0u, view()->total);
-    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[1].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[1].base[0].state);
     ASSERT(never_started());
     PASS();
 }
@@ -670,7 +754,7 @@ TEST an_address_no_site_has_is_no_address(void)
         uint32_t id = 0;
         ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
         ASSERT(run_until(5000, ended));
-        ASSERTm(bad[i], view()->site[0].base.state == FIRC_SC_SITE_NO_ADDRESS);
+        ASSERTm(bad[i], view()->site[0].base[0].state == FIRC_SC_SITE_NO_ADDRESS);
         ASSERT(never_started());
     }
     ASSERT_EQ(0, atomic_load(&g_fx.d[1].asked));
@@ -720,7 +804,7 @@ TEST a_name_that_does_not_exist_is_not_asked_twice(void)
     uint32_t id = 0;
     ASSERT_EQ(FIRC_OK, start(&id, "nosuch.test", NULL));
     ASSERT(run_until(5000, ended));
-    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base[0].state);
     ASSERT_EQ(1, atomic_load(&g_fx.d[0].asked));
     ASSERT_EQ(0, atomic_load(&g_fx.d[1].asked));
     PASS();
@@ -735,7 +819,7 @@ TEST both_resolvers_failing_is_no_dns(void)
     ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
-    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base[0].state);
     ASSERT_EQ(0u, view()->total);
     ASSERT_EQ(1, atomic_load(&g_fx.d[1].asked));
     PASS();
@@ -799,7 +883,7 @@ TEST a_missing_name_from_the_second_resolver_is_no_address(void)
     uint32_t id = 0;
     ASSERT_EQ(FIRC_OK, start(&id, "nosuch.test", NULL));
     ASSERT(run_until(5000, ended));
-    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base[0].state);
     ASSERT_EQ(1, atomic_load(&g_fx.d[1].asked));
     PASS();
 }
@@ -839,7 +923,7 @@ TEST a_full_url_table_counts_as_failed_resolvers(void)
     ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
     ASSERT(id != 0);
     ASSERT(run_until(1000, ended));
-    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base[0].state);
     char log[1024];
     ASSERT_EQ(1u, warned("a.test", NULL, log, sizeof log));
     ASSERTm(log, strstr(log, "a.test: could not be asked") != NULL);
@@ -865,7 +949,7 @@ TEST a_missing_binary_is_failed(void)
     ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_FAILED, view()->state);
-    ASSERT_EQ(FIRC_SC_SITE_WAIT, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_WAIT, view()->site[0].base[0].state);
     PASS();
 }
 
@@ -886,10 +970,10 @@ TEST deadline_is_timeout_with_the_rows_kept(void)
 
 TEST the_deadline_grows_with_the_attempts_up_to_half_an_hour(void)
 {
-    ASSERT_EQ_FMT(45000L, (long)firc_stratcheck_deadline_ms(1, 1), "%ld");
-    ASSERT_EQ_FMT(997500L, (long)firc_stratcheck_deadline_ms(1, 128), "%ld");
-    ASSERT_EQ_FMT(45000L, (long)firc_stratcheck_deadline_ms(2, 1), "%ld");
-    ASSERT_EQ_FMT(1800000L, (long)firc_stratcheck_deadline_ms(5, 128), "%ld");
+    ASSERT_EQ_FMT(45000L, (long)firc_stratcheck_deadline_ms(1, 2), "%ld");
+    ASSERT_EQ_FMT(997500L, (long)firc_stratcheck_deadline_ms(1, 129), "%ld");
+    ASSERT_EQ_FMT(45000L, (long)firc_stratcheck_deadline_ms(2, 2), "%ld");
+    ASSERT_EQ_FMT(1800000L, (long)firc_stratcheck_deadline_ms(5, 129), "%ld");
     PASS();
 }
 
@@ -974,7 +1058,7 @@ TEST a_check_gets_the_deadline_of_its_sites_and_strategies(void)
     const char *sites[] = {"a.test", "none.test", "b.test"};
     firc_sc_strategy_t ten[10];
     for (int i = 0; i < 10; i++) {
-        ten[i] = (firc_sc_strategy_t){i + 1, "--lua-desync=multisplit:pos=1"};
+        ten[i] = (firc_sc_strategy_t){.n = i + 1, .text = "--lua-desync=multisplit:pos=1"};
     }
     say(HOLD);
     g_longest_once = 0;
@@ -1000,7 +1084,7 @@ TEST a_second_check_takes_nothing_from_the_first(void)
         ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
         ASSERT(run_until(5000, ended));
         ASSERT_EQ(FIRC_SC_FAILED, view()->state);
-        ASSERT(cell_is(&view()->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3));
+        ASSERT(cell_is(&view()->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3));
     }
     PASS();
 }
@@ -1039,7 +1123,7 @@ TEST a_playing_check_holds_no_texts(void)
     memset(big, 'x', sizeof big - 1);
     firc_sc_strategy_t many[8];
     for (int i = 0; i < 8; i++) {
-        many[i] = (firc_sc_strategy_t){i + 1, big};
+        many[i] = (firc_sc_strategy_t){.n = i + 1, .text = big};
     }
     say(CLOSED_AND_ONE HOLD);
     const char *sites[] = {"a.test"};
@@ -1059,7 +1143,7 @@ TEST strategies_go_to_stdin_not_to_the_command_line(void)
     memcpy(big + 100, "\nsite evil.test 1.2.3.4\nend\n", 28);
     firc_sc_strategy_t many[8];
     for (int i = 0; i < 8; i++) {
-        many[i] = (firc_sc_strategy_t){i + 1, big};
+        many[i] = (firc_sc_strategy_t){.n = i + 1, .text = big};
     }
     say("echo done\n");
     const char *sites[] = {"a.test"};
@@ -1088,7 +1172,7 @@ TEST partial_lines_are_joined(void)
     ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
-    ASSERT(cell_is(&view()->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&view()->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3));
     ASSERT(cell_is(&view()->row[0].cell[0], FIRC_SC_CELL_END, 0, 1));
     PASS();
 }
@@ -1175,7 +1259,7 @@ static bool keeps_all(firc_sc_state_t state)
 {
     const firc_stratcheck_view_t *v = view();
     return v->state == state && v->done == 20 && v->total == 180 && v->found == 1 && finds()->n == 1 &&
-           cell_is(&v->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3);
+           cell_is(&v->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3);
 }
 
 static bool counted(void)
@@ -1310,7 +1394,7 @@ TEST a_search_for_a_site_without_an_address_ends_none(void)
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
     ASSERT_EQ(FIRC_SC_END_NONE, view()->end);
-    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_ADDRESS, view()->site[0].base[0].state);
     ASSERT(never_started());
     PASS();
 }
@@ -1549,7 +1633,7 @@ TEST a_search_no_resolver_answers_for_ends_no_dns(void)
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
     ASSERT_EQ(FIRC_SC_END_NONE, view()->end);
-    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base.state);
+    ASSERT_EQ(FIRC_SC_SITE_NO_DNS, view()->site[0].base[0].state);
     ASSERT(never_started());
     PASS();
 }
@@ -1728,7 +1812,7 @@ TEST real_tunvless_opens_one_and_fails_one(void)
     ASSERT(over);
     ASSERT_EQ(0, atomic_load(&g_fx.d[1].asked));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
-    ASSERT(cell_is(&view()->site[0].base, FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&view()->site[0].base[0], FIRC_SC_SITE_CLOSED, 0, 3));
     ASSERT(cell_is(&view()->row[0].cell[0], FIRC_SC_CELL_END, 3, 3));
     ASSERT(cell_is(&view()->row[1].cell[0], FIRC_SC_CELL_END, 0, 1));
     ASSERT_EQ(7u, view()->done);
@@ -1790,6 +1874,11 @@ int main(int argc, char **argv)
     GREATEST_SET_SETUP_CB(setup, NULL);
     GREATEST_SET_TEARDOWN_CB(teardown, NULL);
     RUN_TEST(the_transcript_ends_done_with_its_numbers);
+    RUN_TEST(each_kind_keeps_its_own_baseline);
+    RUN_TEST(a_quic_check_waits_for_no_tls_baseline);
+    RUN_TEST(a_check_of_both_kinds_has_time_for_both_baselines);
+    RUN_TEST(a_site_without_an_address_has_none_in_both_kinds);
+    RUN_TEST(a_site_nothing_was_sent_to_is_unsent);
     RUN_TEST(totals_follow_the_lines);
     RUN_TEST(lines_that_do_not_fit_change_nothing);
     RUN_TEST(time_left_follows_the_pace);

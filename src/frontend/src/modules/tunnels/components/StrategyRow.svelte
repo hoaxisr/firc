@@ -1,6 +1,7 @@
 <script lang="ts">
   import Button from "../../../components/ui/Button.svelte";
   import { locale, t } from "../../../data/locale.svelte";
+  import QuicBadge from "./QuicBadge.svelte";
   import StrategyNotes from "./StrategyNotes.svelte";
 
   import { ChevronRight } from "../../../components/ui/icons";
@@ -63,6 +64,7 @@
       onclick={() => (open = !open)}
     >
       <span class="name">{row.name}</span>
+      {#if row.proto === "quic"}<QuicBadge />{/if}
       <span class="chev" class:open><ChevronRight size={14} /></span>
     </button>
     <div class="told">

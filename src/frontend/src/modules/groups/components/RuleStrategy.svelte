@@ -4,14 +4,8 @@
   import { locale, t } from "../../../data/locale.svelte";
   import { loadStrategies, strategies } from "../../tunnels/strategies.svelte";
 
-  import type { Rule } from "../../../types";
-  import {
-    AUTO,
-    pinWith,
-    searchOptions,
-    strategyOptions,
-    type StrategyProto,
-  } from "../../tunnels/strategies";
+  import type { Rule, StrategyProto } from "../../../types";
+  import { AUTO, pinWith, searchOptions, strategyOptions } from "../../tunnels/strategies";
 
   let {
     rule = $bindable(),

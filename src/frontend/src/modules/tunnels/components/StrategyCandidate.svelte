@@ -1,6 +1,7 @@
 <script lang="ts">
   import { locale, t } from "../../../data/locale.svelte";
   import type { StrategyPicks } from "../strategy-picks.svelte";
+  import QuicBadge from "./QuicBadge.svelte";
   import StrategyNotes from "./StrategyNotes.svelte";
 
   import { ChevronRight } from "../../../components/ui/icons";
@@ -27,21 +28,26 @@
   const about = $derived(describe(c.parts, t, locale.current));
 </script>
 
-{#if named}
-  <input
-    class="name"
-    autocomplete="off"
-    autocapitalize="off"
-    spellcheck="false"
-    maxlength="64"
-    aria-label={t("Name of strategy #{n}").replace("{n}", String(c.n))}
-    aria-invalid={invalid || undefined}
-    aria-describedby={mark ? `${uid}-mark` : undefined}
-    value={picks.nameOf(c)}
-    oninput={(event) => picks.rename(c.n, event.currentTarget.value.trim())}
-  />
-{:else if title}
-  <div class="title">{title}</div>
+{#if named || title}
+  <div class="title">
+    {#if named}
+      <input
+        class="name"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        maxlength="64"
+        aria-label={t("Name of strategy #{n}").replace("{n}", String(c.n))}
+        aria-invalid={invalid || undefined}
+        aria-describedby={mark ? `${uid}-mark` : undefined}
+        value={picks.nameOf(c)}
+        oninput={(event) => picks.rename(c.n, event.currentTarget.value.trim())}
+      />
+    {:else}
+      {title}
+    {/if}
+    {#if c.proto === "quic"}<QuicBadge />{/if}
+  </div>
 {/if}
 {#if mark}
   <div class="mark" id="{uid}-mark" role="alert">{mark}</div>
@@ -61,10 +67,14 @@
 {/if}
 
 <style>
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .name {
-    display: block;
-    width: 100%;
-    max-width: 14rem;
+    flex: 0 1 14rem;
+    min-width: 0;
     box-sizing: border-box;
     margin: 0 0 1px -6px;
     padding: 1px 5px;

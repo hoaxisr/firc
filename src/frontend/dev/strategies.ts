@@ -1,5 +1,6 @@
 import type {
   StrategiesRes,
+  StrategyCheckBase,
   StrategyCheckCell,
   StrategyCheckRes,
   StrategyFile,
@@ -8,6 +9,7 @@ import type {
   StrategyFound,
   StrategyNote,
   StrategyPart,
+  StrategyProto,
   StrategyRow,
   StrategySet,
   StrategyStats,
@@ -21,10 +23,11 @@ export type MockOwn = {
 };
 
 type MockAnswer = { status: 200 | 201 | 202 | 204 | 400 | 404 | 409 | 503; body?: object };
-type PinningGroup = { name?: string; rules?: { strategy?: { tcp?: string } }[] };
+type PinningGroup = { name?: string; rules?: { strategy?: { tcp?: string; quic?: string } }[] };
 type Refusal = { code: string; arg: string; error: string };
 type Read = Partial<Refusal> & {
   state: StrategyFound["state"];
+  proto: StrategyProto;
   parts: StrategyPart[];
   notes?: StrategyNote[];
   ident: string;
@@ -39,6 +42,7 @@ const TEXT_MAX = 16384;
 const ADD_MAX = 512 * 1024;
 const SPLIT_MAX = 128;
 const OWN_MAX = 32;
+const OWN_QUIC_MAX = 8;
 const FILE_MAX = 8192;
 const NOTES_MAX = 8;
 
@@ -188,6 +192,8 @@ const no = (
   body: { error, code, arg, ...extra },
 });
 
+const waiting = (): StrategyCheckBase => ({ state: "wait", opened: 0, tried: 0 });
+
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 
 export class MockStrategies {
@@ -217,10 +223,16 @@ export class MockStrategies {
   #read(section: string): Read {
     const tokens = section.split(/\s+/).filter(Boolean);
     const stages = tokens.filter((tk) => tk.startsWith(TAG)).map((tk) => tk.slice(TAG.length));
-    const read: Read = { state: "ok", parts: [], ident: stages.join("\n"), uses: [] };
+    const proto: StrategyProto = tokens.some((tk) =>
+      /^--(filter-udp=443|filter-l7=quic|payload=quic_initial)$/.test(tk),
+    )
+      ? "quic"
+      : "tcp";
+    const ident = `${proto}\n${stages.join("\n")}`;
+    const read: Read = { state: "ok", proto, parts: [], ident, uses: [] };
     const refuse = (code: string, arg: string, error: string): Read => ({
       ...read,
-      state: code === "file" ? "file" : code === "quic_later" ? "quic" : "refused",
+      state: code === "file" ? "file" : "refused",
       code,
       arg,
       error,
@@ -229,8 +241,9 @@ export class MockStrategies {
       return refuse("nfqws1", "", "this is an nfqws1 strategy, nfqws2 needs --lua-desync");
     }
     if (stages.length === 0) return refuse("no_tls", "", "no --lua-desync=");
-    if (tokens.some((tk) => tk.startsWith("--filter-udp="))) {
-      return refuse("quic_later", "", "a strategy for QUIC");
+    const udp = tokens.find((tk) => tk.startsWith("--filter-udp="));
+    if (udp && udp !== "--filter-udp=443") {
+      return refuse("argument", udp, `${udp}: not a port of QUIC`);
     }
     if (tokens.includes("--filter-tcp=80")) return refuse("http", "", "a strategy for HTTP");
     const incoming = tokens.find((tk) => tk.startsWith("--in-range="));
@@ -253,6 +266,22 @@ export class MockStrategies {
       const args = new Map(list.map((a) => a.split(/=(.*)/s).slice(0, 2) as [string, string]));
       const cut = CUTS[kind];
       const optional = args.has("optional");
+      if (proto === "quic" && kind === "fake") {
+        read.parts.push(part("fake"));
+        if (args.has("repeats")) read.parts.push(part("times", args.get("repeats")));
+        const blob = args.get("blob") ?? "";
+        const file = aliases.get(blob) ?? blob;
+        if (!shipped(file)) read.uses.push(file);
+        continue;
+      }
+      if (proto === "quic") {
+        if (kind === "udplen") read.parts.push(part("pad", args.get("increment") ?? "2"));
+        if (kind === "send" && args.has("ipfrag")) {
+          const back = args.has("ipfrag_disorder");
+          read.parts.push(part(back ? "fragback" : "frag", args.get("ipfrag_pos_udp") ?? "8"));
+        }
+        continue;
+      }
       if (kind === "fake") {
         const blob = args.get("blob");
         if (!blob) return refuse("value", "blob=", `stage ${i + 1}: fake without blob=`);
@@ -293,6 +322,9 @@ export class MockStrategies {
     }
     const missing = read.uses.find(absent);
     if (missing) return refuse("file", missing, `needs the file ${missing}`);
+    if (read.parts.length === 0 && proto === "quic") {
+      return refuse("no_quic", stages[0].split(":")[0], "no stage acts on the quic initial");
+    }
     if (read.parts.length === 0) return refuse("no_tls", "", "no stage acts on the tls hello");
     const notes = this.#notes(tokens, without);
     return notes.length ? { ...read, notes } : read;
@@ -321,7 +353,7 @@ export class MockStrategies {
 
   #sameAs(ident: string): string | undefined {
     return (
-      BUILTIN.find((b) => b.stages.join("\n") === ident)?.id ??
+      BUILTIN.find((b) => `tcp\n${b.stages.join("\n")}` === ident)?.id ??
       this.own.filter((o) => this.#read(o.text).ident === ident).map((o) => `user:${o.name}`)[0]
     );
   }
@@ -374,8 +406,11 @@ export class MockStrategies {
     return { ...read, state: "refused", code: "several", arg: String(length), error };
   }
 
-  #usable(): number {
-    return this.own.filter((o) => NAME.test(o.name) && !this.#saved(o.text).code).length;
+  #usable(proto?: StrategyProto): number {
+    return this.own.filter((o) => {
+      const read = this.#saved(o.text);
+      return NAME.test(o.name) && !read.code && (!proto || read.proto === proto);
+    }).length;
   }
 
   parse(text: unknown): MockAnswer {
@@ -386,7 +421,9 @@ export class MockStrategies {
     if (found.length === 0) return no(400, "no_tls", "", "no --lua-desync=");
     if (found.length > SPLIT_MAX)
       return no(400, "text_long", String(SPLIT_MAX), "over 128 strategies");
-    return { status: 200, body: { found, free: OWN_MAX - this.#usable() } };
+    const free = OWN_MAX - this.#usable();
+    const freeQuic = Math.min(free, OWN_QUIC_MAX - this.#usable("quic"));
+    return { status: 200, body: { found, free, freeQuic } };
   }
 
   add(list: unknown): MockAnswer {
@@ -422,6 +459,12 @@ export class MockStrategies {
     }
     const over = this.#usable() + all.length - OWN_MAX;
     if (over > 0) return no(409, "room", String(over), `${over} over the limit of ${OWN_MAX}`);
+    const quic = all.filter(({ text }) => this.#read(text).proto === "quic").length;
+    const extra = quic && this.#usable("quic") + quic - OWN_QUIC_MAX;
+    if (extra > 0) {
+      const error = `${extra} over the limit of ${OWN_QUIC_MAX} for quic`;
+      return no(409, "quic_room", String(extra), error);
+    }
     this.own.push(...all.map(({ name, text }) => ({ name, text })));
     return { status: 201, body: { added: all.map(({ name }) => ({ id: `user:${name}` })) } };
   }
@@ -452,11 +495,17 @@ export class MockStrategies {
   }
 
   #ownRow(o: MockOwn, groups: PinningGroup[], running: boolean): StrategyRow {
-    const row = { id: `user:${o.name}`, kind: "user" as const, name: o.name, text: o.text };
+    const { code, arg, error, notes, parts, proto } = this.#saved(o.text);
+    const row = {
+      id: `user:${o.name}`,
+      kind: "user" as const,
+      proto,
+      name: o.name,
+      text: o.text,
+    };
     if (!NAME.test(o.name)) {
       return { ...row, id: "", text: "", error: "not a strategy name", code: "name", arg: o.name };
     }
-    const { code, arg, error, notes, parts } = this.#saved(o.text);
     const pinning = this.#pinning(o.name, groups);
     return {
       ...row,
@@ -470,7 +519,9 @@ export class MockStrategies {
 
   #pinning(name: string, groups: PinningGroup[]): string[] {
     return groups
-      .filter((g) => (g.rules ?? []).some((r) => r?.strategy?.tcp === `user:${name}`))
+      .filter((g) =>
+        (g.rules ?? []).some(({ strategy: pin }) => [pin?.tcp, pin?.quic].includes(`user:${name}`)),
+      )
       .map((g) => g.name ?? "");
   }
 
@@ -590,22 +641,30 @@ export class MockStrategies {
       if (!c) return no(400, "value", "pick", "the text has no strategy of this number");
       if (c.state !== "ok" && c.state !== "known") return no(400, c.code!, c.arg!, c.error!);
     }
+    const protoOf = (n: number) => found[n - 1].proto;
+    const kinds = (["tcp", "quic"] as const).filter((k) => pick.some((n) => protoOf(n) === k));
     const check: StrategyCheckRes = {
       id: (this.#check?.id ?? 0) + 1,
       state: "running",
       mode: "check",
       done: 0,
-      total: 3 * sites.length + pick.length * sites.length,
+      total: sites.length * (3 * kinds.length + pick.length),
       leftS: 0,
-      sites: sites.map((host) => ({ host, state: "wait", opened: 0, tried: 0 })),
+      sites: sites.map((host) => ({
+        host,
+        ...Object.fromEntries(kinds.map((k) => [k, waiting()])),
+      })),
       pick,
       rows: pick.map((n) => ({
         n,
+        proto: protoOf(n),
         cells: sites.map((): StrategyCheckCell => ({ state: "wait", opened: 0, tried: 0 })),
       })),
     };
     this.#check = check;
-    this.#plan = [...check.sites.keys()].map((i) => () => this.#baseline(check, i));
+    this.#plan = kinds.flatMap((k) =>
+      [...check.sites.keys()].map((i) => () => this.#baseline(check, i, k)),
+    );
     return { status: 202, body: { id: check.id } };
   }
 
@@ -619,7 +678,7 @@ export class MockStrategies {
       done: 0,
       total: 0,
       leftS: 0,
-      sites: [{ host: sites[0], state: "wait", opened: 0, tried: 0 }],
+      sites: [{ host: sites[0], tcp: waiting() }],
       pick: [],
       rows: [],
     };
@@ -631,8 +690,9 @@ export class MockStrategies {
     };
     const search = () => {
       check.total = SET_TOTAL[find];
-      this.#baseline(check, 0);
-      const { host, state } = check.sites[0];
+      this.#baseline(check, 0, "tcp");
+      const { host } = check.sites[0];
+      const { state } = check.sites[0].tcp!;
       if (state !== "closed") return finish(state === "silent" ? "silent" : "none");
       const coming = host === "none.example" && find === "quick" ? [] : FINDS;
       const due = find === "quick" ? coming.slice(0, QUICK_FINDS) : coming;
@@ -656,24 +716,29 @@ export class MockStrategies {
     this.#plan = [];
   }
 
-  #baseline(check: StrategyCheckRes, i: number) {
+  #baseline(check: StrategyCheckRes, i: number, proto: StrategyProto) {
     const site = check.sites[i];
+    const base = site[proto]!;
+    const rows = check.rows.filter((row) => row.proto === proto);
     if (site.host === "nowhere.example" || site.host === "nodns.example") {
-      site.state = site.host === "nodns.example" ? "no_dns" : "no_address";
+      base.state = site.host === "nodns.example" ? "no_dns" : "no_address";
       check.total -= 3;
     } else {
       check.done += 3;
       const answer = {
-        "example.com": { state: "open" as const, opened: 1, tried: 1 },
+        "example.com":
+          proto === "tcp"
+            ? { state: "open" as const, opened: 1, tried: 1 }
+            : { state: "silent" as const },
         "silent.example": { state: "silent" as const },
       }[site.host];
-      Object.assign(site, answer ?? { state: "closed", tried: 3 });
+      Object.assign(base, answer ?? { state: "closed", tried: 3 });
     }
-    if (site.state !== "closed") {
-      check.total -= check.pick.length;
+    if (base.state !== "closed") {
+      check.total -= rows.length;
       return;
     }
-    for (const row of check.rows) this.#plan.push(() => this.#attempt(check, row, i));
+    for (const row of rows) this.#plan.push(() => this.#attempt(check, row, i));
   }
 
   #attempt(check: StrategyCheckRes, row: StrategyCheckRes["rows"][number], i: number) {

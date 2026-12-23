@@ -313,6 +313,20 @@ static void a_new_name_moves_the_padding(void) {
     check("padding needs no more than four", 0, mod(dsy_hello_rutracker, 255, "", DSY_PADENCAP, out, 259, &n));
 }
 
+static void a_hello_cut_before_its_session_id_is_left_alone(void) {
+    static const uint8_t head[] = {0x16, 3, 1, 0, 8, 1, 0, 0, 4, 3, 3};
+    for (size_t size = sizeof head; size <= 43; size++) {
+        uint8_t *in = calloc(1, size), *out = malloc(size);
+        size_t n = 0;
+        if (!in || !out) abort();
+        memcpy(in, head, sizeof head);
+        check("a_hello_cut_before_its_session_id_is_left_alone", 0, mod(in, size, "", DSY_RND, out, size, &n));
+        check_mem("a_hello_cut_before_its_session_id_is_left_alone: bytes", in, out, size);
+        free(in);
+        free(out);
+    }
+}
+
 static void a_broken_hello_is_left_alone(void) {
     static const struct {
         const char *what;
@@ -848,6 +862,7 @@ int main(void) {
     dupsid_needs_equal_lengths();
     padencap_needs_padding_last();
     a_new_name_moves_the_padding();
+    a_hello_cut_before_its_session_id_is_left_alone();
     a_broken_hello_is_left_alone();
     a_hello_cut_in_its_session_id_is_left_alone();
     a_random_name_of_seven_letters_has_a_zone();

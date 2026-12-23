@@ -9,6 +9,7 @@
   import { fileFailure, ownRows, strategies, strategyFailure } from "../strategies.svelte";
   import { estimateS, StrategyImport } from "../strategy-check.svelte";
   import OtherCheck from "./OtherCheck.svelte";
+  import QuicBadge from "./QuicBadge.svelte";
   import StrategyCandidate from "./StrategyCandidate.svelte";
   import StrategyFootNotes from "./StrategyFootNotes.svelte";
 
@@ -18,6 +19,7 @@
   import { HttpError } from "../../../utils/fetcher";
   import { fileToUpload, missingFileNote, noteText, reasonText, shortDate } from "../strategies";
   import {
+    basesOf,
     cellView,
     estimateText,
     foundText,
@@ -56,8 +58,9 @@
   const rows = $derived(imp.ordered);
   const ticked = $derived(new Set(imp.chosen.map((c) => c.n)));
   const problems = $derived(imp.nameProblems());
-  const cells = $derived(new Map((imp.check?.rows ?? []).map((row) => [row.n, row.cells])));
+  const results = $derived(new Map((imp.check?.rows ?? []).map((row) => [row.n, row])));
   const hosts = $derived(imp.check?.sites ?? []);
+  const bases = $derived(basesOf(hosts));
   const column = $derived(hosts.length > 3 ? 88 : 112);
   const stacked = $derived(width > 0 && width < 300 + (hosts.length || imp.sites.length) * column);
   const usable = $derived(imp.usable.length);
@@ -106,10 +109,10 @@
     if (imp.found.length === 0) return [];
     const estimate =
       !imp.ended && imp.pick.length > 0 && imp.sites.length > 0
-        ? estimateText(estimateS(imp.pick.length, imp.sites.length), t)
+        ? estimateText(estimateS(imp.kinds.tcp, imp.kinds.quic, imp.sites.length), t)
         : "";
     const restart =
-      !saved && strategies.running && ticked.size > 0 && imp.over === 0
+      !saved && strategies.running && ticked.size > 0 && imp.fits
         ? t("After the add the tunnel restarts, connections open through it will drop")
         : "";
     return [unsentText(imp.check, t), estimate, restart];
@@ -365,22 +368,25 @@
             </tr>
           </thead>
           <tbody>
-            {#if hosts.length > 0}
-              <tr data-check-baseline>
+            {#each bases as proto (proto)}
+              <tr data-check-baseline={proto}>
                 {#if !saved}<td class="k"></td>{/if}
-                <td class="muted">{t("Without a strategy")}</td>
+                <td class="muted">
+                  {t("Without a strategy")}
+                  {#if proto === "quic"}<QuicBadge />{/if}
+                </td>
                 {#each hosts as host (host.host)}
-                  {@render verdict(siteView(host, imp.running, t), host.host)}
+                  {@render verdict(siteView(host, proto, imp.running, t), host.host)}
                 {/each}
               </tr>
-            {/if}
+            {/each}
             {#each rows as c (c.n)}
               {@const live = isLive(c)}
               {@const mark = markOf(c)}
               {@const hint = hintOf(c)}
               {@const wanted = saved ? "" : fileToUpload(c)}
               {@const replaces = c.state !== "file" && c.file?.name === wanted}
-              {@const own = cells.get(c.n)}
+              {@const own = results.get(c.n)}
               {@const title = titleOf(c)}
               <tr class:off={!live && !saved} data-candidate={c.n} data-state={c.state}>
                 {#if !saved}
@@ -429,7 +435,10 @@
                 </td>
                 {#each hosts as host, i (host.host)}
                   {#if own}
-                    {@render verdict(cellView(own[i], host, imp.running, t), host.host)}
+                    {@render verdict(
+                      cellView(own.cells[i], host[own.proto], imp.running, t),
+                      host.host,
+                    )}
                   {:else if !stacked}
                     <td class="c idle">–</td>
                   {/if}

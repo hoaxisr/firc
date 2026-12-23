@@ -798,6 +798,18 @@ static void server_initial_with_serverhello_is_an_answer(void) {
     check("sh_answer: padding and ping then serverhello is an answer", 1, dsyq_server_answer(&probe, pkt, n));
 }
 
+static void a_client_without_an_id_hears_only_its_own_server(void) {
+    static const uint8_t versions[] = {0x80, 0, 0, 0, 0, 0, 8, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, 0x0a, 0x1a, 0x2a, 0x3a};
+    static const uint8_t decoy[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    for (int own = 1; own >= 0; own--) {
+        struct dsy_qinit q;
+        check("no id: keys", 0, dsyq_client_keys(&q, DSYQ_V1, own ? rfc_dcid : decoy, 8, NULL, 0));
+        check("no id: a server initial", own, dsyq_heard(&q, rfc_server_initial, sizeof rfc_server_initial));
+        check("no id: a retry", own, dsyq_heard(&q, rfc_retry, sizeof rfc_retry));
+        check("no id: a version negotiation", own, dsyq_heard(&q, versions, sizeof versions));
+    }
+}
+
 static void server_initial_without_serverhello_is_not_a_win(void) {
     struct dsy_qinit probe, s;
     check("no_sh: probe keys", 0, dsyq_client_keys(&probe, DSYQ_V1, rfc_dcid, 8, probe_scid, 8));
@@ -1029,6 +1041,7 @@ int main(void) {
     token_survives_seal_and_parse();
     client_keys_match_rfc9001_a1();
     server_initial_with_serverhello_is_an_answer();
+    a_client_without_an_id_hears_only_its_own_server();
     server_initial_without_serverhello_is_not_a_win();
     retry_and_vn_to_the_scid_are_answers();
     junk_and_other_scid_are_not();

@@ -71,7 +71,7 @@ static void ids_of_every_kind(void) {
         return;
     }
     check("load two users", 2, dsystrat_load_dir(dir));
-    check("tcp count", 64, dsystrat_tcp_count());
+    check("strategies of both protocols", 64, dsystrat_count());
     check_str("tcp 0", "none", id_of(DSY_TCP, 0));
     check_str("tcp 1", "golden:1", id_of(DSY_TCP, 1));
     check_str("tcp 45", "golden:45", id_of(DSY_TCP, 45));
@@ -156,13 +156,13 @@ static void a_reload_replaces_the_users(void) {
     snprintf(path, sizeof path, "%s/alpha", dir);
     unlink(path);
     check("reload one user", 1, dsystrat_load_dir(dir));
-    check("reload tcp count", 63, dsystrat_tcp_count());
+    check("reload count", 63, dsystrat_count());
     check_str("reload slot 62", "user:beta-2", id_of(DSY_TCP, 62));
     check_str("reload slot 63 gone", "<refused>", id_of(DSY_TCP, 63));
     check("reload slot 63 does not play", -1, dsystrat_tcp(63, &p));
     check("reload find alpha", -1, dsystrat_find(DSY_TCP, "user:alpha"));
     check("missing dir loads none", 0, dsystrat_load_dir("/nonexistent/dsystrat"));
-    check("missing dir tcp count", 62, dsystrat_tcp_count());
+    check("missing dir count", 62, dsystrat_count());
     check("missing dir slot 62 does not play", -1, dsystrat_tcp(62, &p));
     check("NULL dir loads none", 0, dsystrat_load_dir(NULL));
     char file[300];
@@ -171,7 +171,48 @@ static void a_reload_replaces_the_users(void) {
     errno = 0;
     check("a file in place of the dir is not read", -1, dsystrat_load_dir(file));
     check("a file in place of the dir says why", ENOTDIR, errno);
-    check("a dir not read leaves the built-ins only", 62, dsystrat_tcp_count());
+    check("a dir not read leaves the built-ins only", 62, dsystrat_count());
+    drop(dir);
+}
+
+static void quic_files_are_quic_strategies(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    struct dsy_profile p;
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    put(dir, "better", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6");
+    check("quic files: three strategies", 3, dsystrat_load_dir(dir));
+    check_str("quic files: the id", "user:better", id_of(DSY_QUIC, 64));
+    check_str("quic files: no tls id", "<refused>", id_of(DSY_TCP, 64));
+    check_str("quic files: a tls file has no quic id", "<refused>", id_of(DSY_QUIC, 62));
+    check("quic files: found for quic", 64, dsystrat_find(DSY_QUIC, "user:better"));
+    check("quic files: not found for tls", -1, dsystrat_find(DSY_TCP, "user:better"));
+    check("quic files: a tls file is not found for quic", -1, dsystrat_find(DSY_QUIC, "user:alpha"));
+    check("quic files: nothing to play on tls", -1, dsystrat_tcp(64, &p));
+    check("quic files: the profile", 6, dsystrat_quic(64) ? dsystrat_quic(64)->stage[0].repeats : -1);
+    check("quic files: no profile of a tls file", 1, dsystrat_quic(62) == NULL && dsystrat_quic(24) == NULL && dsystrat_quic(65) == NULL);
+    drop(dir);
+}
+
+static void at_most_8_quic_files(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    char name[16], text[80];
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    for (int i = 0; i < 9; i++) {
+        snprintf(name, sizeof name, "q%02d", i);
+        snprintf(text, sizeof text, "--filter-udp=443 --lua-desync=udplen:increment=%d", 1 + i);
+        put(dir, name, text);
+    }
+    put(dir, "tls", "--lua-desync=multisplit:pos=1");
+    check("9 quic files and one of tls load 9", 9, dsystrat_load_dir(dir));
+    check("the eighth is in", 69, dsystrat_find(DSY_QUIC, "user:q07"));
+    check("the ninth is not", -1, dsystrat_find(DSY_QUIC, "user:q08"));
+    check("the tls one behind it is", 70, dsystrat_find(DSY_TCP, "user:tls"));
     drop(dir);
 }
 
@@ -188,7 +229,7 @@ static void at_most_32_users(void) {
         put(dir, name, text);
     }
     check("33 files load 32", 32, dsystrat_load_dir(dir));
-    check("tcp count is the memory size", DSY_MEM_MAX, dsystrat_tcp_count());
+    check("the count is the memory size", DSY_MEM_MAX, dsystrat_count());
     check("memory size", 94, DSY_MEM_MAX);
     check_str("slot 93", "user:s31", id_of(DSY_TCP, 93));
     check("find s32", -1, dsystrat_find(DSY_TCP, "user:s32"));
@@ -323,6 +364,8 @@ int main(void) {
     ids_of_every_kind();
     profiles_by_slot();
     a_reload_replaces_the_users();
+    quic_files_are_quic_strategies();
+    at_most_8_quic_files();
     at_most_32_users();
     idents();
     strategy_with_a_file_loads_when_the_file_is_there();

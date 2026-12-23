@@ -21,10 +21,11 @@ CLI=10.76.0.1
 RESET=10.76.0.3
 tmp="$(mktemp -d)"
 pass=0 fail=0
-PP="" CP=""
+PP="" CP="" QP=""
 cleanup() {
     [ -n "$CP" ] && kill -9 "$CP" 2>/dev/null
     [ -n "$PP" ] && kill -9 "$PP" 2>/dev/null
+    [ -n "$QP" ] && kill -9 "$QP" 2>/dev/null
     ip netns del dck-c 2>/dev/null
     ip netns del dck-s 2>/dev/null
     rm -rf "$tmp"
@@ -373,6 +374,41 @@ for o in "-b lo" "-d tun9" "-t 5" "-A 1" "--desync-mem x" "--tcp-port 3600" "--d
     check "no_other_option_goes_with_it: $o" "2 1" "$RC $(grep -cF -- '--desync-check takes --desync-blobs, --desync-strategies and --mark only' "$tmp/err")"
 done
 check "bad_input_plays_nothing: no connection" "$before" "$(accepted)"
+
+if python3 -I -c 'import cryptography' 2>/dev/null; then
+    start_peer "q.test=sni-dpi,free.test=answer"
+    ip netns exec dck-s env DSY_QHELLO=1 python3 -I "$HERE/desync-dpi-peer.py" --udp 10.76.0.2 443 --quic-dpi q.test >"$tmp/quic.out" 2>&1 &
+    QP=$!
+    i=0
+    while [ $i -lt 50 ] && ! grep -q READY "$tmp/quic.out"; do sleep 0.2; i=$((i + 1)); done
+    DECOY="--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6"
+    { echo "site q.test 10.76.0.2"; echo "site free.test 10.76.0.2"; echo "site shut.test $RESET"; line 1 "$DECOY"
+        line 2 "--payload=quic_initial --lua-desync=udplen:increment=8"; line 3 "$SPLIT"; echo end; } >"$tmp/in"
+    ip netns exec dck-c iptables -A OUTPUT -p udp --dport 443 -m mark ! --mark 0x70000 -m comment --comment plainudp
+    start_check -m 0x70000
+    last_of() { grep "^$1 " "$tmp/out" | tail -n 1; }
+    check "each_kind_has_its_own_baseline: q.test" "site q.test closed 0 3
+qsite q.test closed 0 3" "$(last_of 'site q.test'; last_of 'qsite q.test')"
+    check "each_kind_has_its_own_baseline: free.test" "site free.test open|qsite free.test open" \
+        "$(last_of 'site free.test' | cut -d' ' -f1-3)|$(last_of 'qsite free.test' | cut -d' ' -f1-3)"
+    check "a_port_without_quic_is_silent" "qsite shut.test silent 0 0" "$(last_of 'qsite shut.test')"
+    check "a_quic_strategy_opens_the_site" "cell 1 q.test end 3 3" "$(last_of 'cell 1 q.test')"
+    check "a_quic_strategy_that_changes_the_length_alone_loses" "cell 2 q.test end 0 1" "$(last_of 'cell 2 q.test')"
+    check "a_tls_strategy_is_not_played_over_quic" "cell 3 q.test end 3 3" "$(last_of 'cell 3 q.test')"
+    check "a_quic_strategy_is_not_played_over_tcp: cells" "q.test q.test q.test shut.test" \
+        "$(grep '^cell' "$tmp/out" | awk '{ print $2, $3 }' | sort -u | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ $//')"
+    check "a_quic_strategy_opens_the_site: every datagram carries the mark" 0 "$(count dck-c OUTPUT plainudp)"
+    before="$(accepted)"
+    { echo "site q.test 10.76.0.2"; line 1 "$DECOY"; echo end; } >"$tmp/in"
+    start_check
+    check "quic_alone_leaves_tcp_alone" "0 cell 1 q.test end 3 3 done" "$RC $(tail -n 2 "$tmp/out" | tr '\n' ' ' | sed 's/ $//')"
+    check "quic_alone_leaves_tcp_alone: no connection and no line" "$before 0" "$(accepted) $(grep -c '^site' "$tmp/out")"
+    kill "$QP" 2>/dev/null
+    wait "$QP" 2>/dev/null
+    QP=""
+elif [ -n "${CI:-}" ]; then
+    check "quic_cases_run_on_ci: python3 cryptography is installed for the QUIC cases" yes no
+fi
 
 check "no_file_is_written" "$WAS" "$(seen_files)"
 

@@ -7,6 +7,7 @@
 
 #define DSY_USER_TEXT_MAX 16384
 #define DSY_USER_MAX 32
+#define DSY_USER_QUIC_MAX 8
 #define DSY_PASTE_MAX 65536
 #define DSY_SPLIT_MAX 128
 #define DSY_USER_NAME_RULE "name must match ^[a-z0-9][a-z0-9_-]{0,31}$"
@@ -20,7 +21,7 @@ struct dsy_user {
     uint64_t ident;
 };
 
-enum dsy_cand_state { DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_REFUSED, DSY_CAND_QUIC };
+enum dsy_cand_state { DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_REFUSED };
 
 struct dsy_cand {
     struct dsy_user u;
@@ -42,6 +43,7 @@ struct dsy_user_file {
     char code[24], arg[96];
     int index, err;
     uint32_t uses;
+    uint8_t proto;
 };
 
 struct dsy_user_files {

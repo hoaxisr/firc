@@ -6,6 +6,8 @@
 #include "../lib/osrand.h"
 #include "dsyhello.h"
 #include "dsyquic.h"
+#include "dsystrat.h"
+#include "dsyudp.h"
 
 #define FRAMES_MAX 40
 #define PLAIN_MAX 4096
@@ -148,15 +150,15 @@ static int make_decoy(struct work *w) {
 static uint8_t *take(struct dsy_qplan *out, size_t *used, size_t n, uint8_t ttl) {
     if (out->nd >= (int)(sizeof out->d / sizeof out->d[0]) || n > sizeof out->store - *used) return NULL;
     uint8_t *p = out->store + *used;
-    out->d[out->nd++] = (struct dsy_qdgram){p, n, ttl};
+    out->d[out->nd++] = (struct dsy_qdgram){.p = p, .n = n, .rep = 1, .ttl = ttl};
     *used += n;
     return p;
 }
 
-static int seal_into(struct dsy_qplan *out, size_t *used, uint8_t ttl, const struct held *h, const uint8_t *plain,
-                     size_t pl, size_t pad_to, const uint8_t *tail, size_t tail_len, size_t limit, uint8_t *scratch) {
+static int seal_into(struct dsy_qplan *out, size_t *used, uint8_t ttl, const struct dsy_qinit *q, uint64_t pn,
+                     const uint8_t *plain, size_t pl, size_t pad_to, const uint8_t *tail, size_t tail_len, size_t limit, uint8_t *scratch) {
     size_t sn = 0;
-    if (dsyq_seal(&h->q, h->pn, plain, pl, pad_to, scratch, PLAIN_MAX, &sn) != 0) return -1;
+    if (dsyq_seal(q, pn, plain, pl, pad_to, scratch, PLAIN_MAX, &sn) != 0) return -1;
     if (sn + tail_len > limit) return -1;
     uint8_t *p = take(out, used, sn + tail_len, ttl);
     if (!p) return -1;
@@ -225,7 +227,18 @@ static int host_datagram(const struct work *w, int nheld) {
     return -1;
 }
 
-static int sni_fake(struct work *w, int j, size_t n, size_t mtu_cap, uint8_t ttl, struct dsy_qplan *out, size_t *used) {
+static int own_ids(const struct dsy_qinit *real, struct dsy_qinit *fake) {
+    uint8_t dcid[20], scid[20];
+    uint8_t sl = real->scid_len < 4 ? 8 : real->scid_len;
+    if (os_rand_seed(dcid, real->dcid_len) != 0 || os_rand_seed(scid, sl) != 0) return -1;
+    if (dsyq_client_keys(fake, real->version, dcid, real->dcid_len, scid, sl) != 0) return -1;
+    fake->token = real->token;
+    fake->token_len = real->token_len;
+    return 0;
+}
+
+static int sni_fake(struct work *w, int j, const struct dsy_qinit *ids, size_t n, size_t mtu_cap, uint8_t ttl,
+                    struct dsy_qplan *out, size_t *used) {
     struct held *h = &w->h[j];
     struct frame f[FRAMES_MAX + 1];
     int nf = 0;
@@ -242,16 +255,17 @@ static int sni_fake(struct work *w, int j, size_t n, size_t mtu_cap, uint8_t ttl
     size_t pl;
     if (encode(w->plain, NULL, 0, f, nf, &pl) != 0) return -1;
     size_t pad = n > 1200 ? n : 1200;
-    return seal_into(out, used, ttl, h, w->plain, pl, pad, w->plain, 0, pad > mtu_cap ? pad : mtu_cap, w->sealed);
+    return seal_into(out, used, ttl, ids, h->pn, w->plain, pl, pad, w->plain, 0, pad > mtu_cap ? pad : mtu_cap, w->sealed);
 }
 
 static int add_fakes(const struct dsy_qprofile *pr, struct work *w, const uint8_t *const *held, const size_t *held_n,
                      int nheld, int sock_ttl, size_t mtu_cap, struct dsy_qplan *out, size_t *used) {
     if (pr->fake == QF_SNI) {
         int j = host_datagram(w, nheld);
-        if (j < 0) return -1;
+        struct dsy_qinit ids;
+        if (j < 0 || own_ids(&w->h[j].q, &ids) != 0) return -1;
         for (int r = 0; r < pr->repeats; r++)
-            if (sni_fake(w, j, held_n[j], mtu_cap, 3, out, used) != 0) return -1;
+            if (sni_fake(w, j, &ids, held_n[j], mtu_cap, 3, out, used) != 0) return -1;
         return 0;
     }
     uint8_t ttl = pr->fake_ttl ? pr->fake_ttl : (uint8_t)sock_ttl;
@@ -314,7 +328,7 @@ int dsyq_plan(const struct dsy_qprofile *pr, const uint8_t *const *held, const s
         size_t whole = target > 1200 ? target : 1200;
         size_t limit = whole > mtu_cap ? whole : mtu_cap;
         if (encode(w->plain, h->other, h->other_len, f, nf, &pl) != 0 ||
-            seal_into(out, &used, real_ttl, h, w->plain, pl, whole - tail, held[j] + h->q.pkt_len, tail, limit,
+            seal_into(out, &used, real_ttl, &h->q, h->pn, w->plain, pl, whole - tail, held[j] + h->q.pkt_len, tail, limit,
                       w->sealed) != 0)
             goto done;
     }
@@ -323,4 +337,13 @@ done:
     free(w);
     if (rc != 0) out->nd = 0;
     return rc;
+}
+
+int dsyq_slot_plan(int slot, const uint8_t *const *held, const size_t *held_n, int nheld, int sock_ttl, int mtu,
+                   struct dsy_qplan *out) {
+    const struct dsy_profile *own = dsystrat_quic(slot);
+    struct dsy_qprofile row = {0};
+    if (own) return dsy_udp_plan(own, held, held_n, nheld, sock_ttl, mtu, out);
+    if (slot && dsy_qgolden(slot, &row) != 0) return -1;
+    return dsyq_plan(&row, held, held_n, nheld, sock_ttl, mtu, out);
 }

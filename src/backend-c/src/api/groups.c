@@ -643,7 +643,10 @@ static const char *missing_pin(const firc_rule_t *r, resolves_fn resolves, void 
         if (*fail != 0) {
             snprintf(msg, len, "could not read strategy %.48s: %s", ids[p], strerror(*fail));
         } else {
-            snprintf(msg, len, "strategy %.48s does not exist", ids[p]);
+            int ignored = 0;
+            bool other = strncmp(ids[p], "user:", 5) == 0 && resolves(ud, ids[p], p == 0, &ignored);
+            snprintf(msg, len, other ? "strategy %.48s is not for %s" : "strategy %.48s does not exist", ids[p],
+                     p == 1 ? "quic" : "tcp");
         }
         return msg;
     }

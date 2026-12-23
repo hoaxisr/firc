@@ -1,9 +1,17 @@
 import { uploadStrategyFile } from "./strategies.svelte";
 import { haltCheck, StrategyRun } from "./strategy-run.svelte";
 
-import type { StrategyCheckRes, StrategyFound, StrategyParseRes, StrategyRow } from "../../types";
+import type {
+  StrategyCheckBase,
+  StrategyCheckRes,
+  StrategyFound,
+  StrategyParseRes,
+  StrategyProto,
+  StrategyRow,
+} from "../../types";
 import { fetcher, HttpError } from "../../utils/fetcher";
 import { fileToUpload } from "./strategies";
+import { everySiteOpens } from "./strategy-check-text";
 
 export const SITES_MAX = 5;
 
@@ -30,8 +38,11 @@ export function hostOf(typed: string): string {
   }
 }
 
-export function estimateS(picked: number, sites: number): number {
-  return Math.ceil((sites * (3 + picked)) / Math.min(4, 2 * sites)) * ATTEMPT_S;
+export function estimateS(tcp: number, quic: number, sites: number): number {
+  const columns = sites * (Math.min(1, tcp) + Math.min(1, quic));
+  const attempts = 3 * columns + sites * (tcp + quic);
+  const longest = 3 + Math.max(tcp, quic);
+  return Math.ceil(Math.max(attempts / 4, longest / 2)) * ATTEMPT_S;
 }
 
 function rememberedSites(): string[] {
@@ -47,8 +58,8 @@ function rememberedSites(): string[] {
 
 function scoresOf(check: StrategyCheckRes | null): Map<number, Score> {
   const scores = new Map<number, Score>();
-  for (const { n, cells } of check?.rows ?? []) {
-    const closed = cells.filter((_, i) => check?.sites[i]?.state === "closed");
+  for (const { n, proto, cells } of check?.rows ?? []) {
+    const closed = cells.filter((_, i) => check?.sites[i]?.[proto]?.state === "closed");
     const opens = closed.filter((cell) => cell.opened >= OPENS).length;
     scores.set(n, {
       opens,
@@ -66,6 +77,7 @@ export class StrategyImport extends StrategyRun {
   sites = $state.raw<string[]>(rememberedSites());
   found = $state.raw<StrategyFound[]>([]);
   free = $state.raw(0);
+  freeQuic = $state.raw(0);
   parsing = $state.raw(false);
   parseError = $state.raw<unknown>(null);
   uploading = $state.raw(false);
@@ -80,9 +92,9 @@ export class StrategyImport extends StrategyRun {
     super();
     this.saved = saved;
     if (!saved) return;
-    const { name, text, notes, parts = [] } = saved;
+    const { name, text, notes, proto = "tcp", parts = [] } = saved;
     this.text = text;
-    this.found = [{ n: 1, state: "known", name, text, notes, parts }];
+    this.found = [{ n: 1, state: "known", proto, name, text, notes, parts }];
   }
 
   protected get asleep(): boolean {
@@ -94,7 +106,7 @@ export class StrategyImport extends StrategyRun {
   }
 
   get everyOpen(): boolean {
-    return this.ended && this.check!.sites.every((site) => site.state === "open");
+    return this.ended && everySiteOpens(this.check!.sites);
   }
 
   get usable(): StrategyFound[] {
@@ -116,10 +128,15 @@ export class StrategyImport extends StrategyRun {
   }
 
   get chosen(): StrategyFound[] {
-    const proven = this.works > 0;
+    const proven = this.#proven;
     return this.ordered.filter(
-      (c) => c.state === "ok" && (this.marks[c.n] ?? this.#auto(c.n, proven)),
+      (c) => c.state === "ok" && (this.marks[c.n] ?? this.#auto(c, proven)),
     );
+  }
+
+  get #proven(): Set<StrategyProto> {
+    const works = ({ n }: StrategyFound) => (this.#scores.get(n)?.opens ?? 0) > 0;
+    return new Set(this.ended ? this.found.filter(works).map((c) => c.proto) : []);
   }
 
   get works(): number {
@@ -136,9 +153,9 @@ export class StrategyImport extends StrategyRun {
 
   get ready(): number {
     const { rows = [], sites = [] } = this.check ?? {};
-    return rows.filter(({ cells }) =>
+    return rows.filter(({ proto, cells }) =>
       cells.every((cell, i) => {
-        const state = sites[i]?.state;
+        const state = sites[i]?.[proto]?.state;
         return state === "closed" ? !/^(wait|run)$/.test(cell.state) : state !== "wait";
       }),
     ).length;
@@ -150,6 +167,13 @@ export class StrategyImport extends StrategyRun {
     return chosen.length > 0 ? chosen : (this.check?.pick ?? []);
   }
 
+  get kinds(): { tcp: number; quic: number } {
+    const pick = new Set(this.pick);
+    const picked = this.found.filter((c) => pick.has(c.n));
+    const quic = picked.filter((c) => c.proto === "quic").length;
+    return { tcp: picked.length - quic, quic };
+  }
+
   get idle(): boolean {
     return !(this.parsing || this.busy || this.running || this.adding || this.uploading);
   }
@@ -158,11 +182,11 @@ export class StrategyImport extends StrategyRun {
     return this.idle && !this.other && this.sites.length > 0 && this.pick.length > 0;
   }
 
-  #auto(n: number, proven: boolean): boolean {
+  #auto({ n, proto }: StrategyFound, proven: Set<StrategyProto>): boolean {
     if (this.check && !this.check.pick.includes(n)) return false;
     const score = this.ended ? this.#scores.get(n) : undefined;
     if (score?.judged) return score.opens > 0;
-    return !proven;
+    return !proven.has(proto);
   }
 
   setText(text: string) {
@@ -175,7 +199,7 @@ export class StrategyImport extends StrategyRun {
     clearTimeout(this.#parseTimer);
     this.parsing = text.trim() !== "";
     if (this.parsing) this.#parseTimer = setTimeout(() => void this.parse(), PARSE_MS);
-    else this.#adopt([], 0);
+    else this.#adopt({ found: [], free: 0, freeQuic: 0 });
   }
 
   async parse(): Promise<void> {
@@ -188,12 +212,13 @@ export class StrategyImport extends StrategyRun {
         const body = { error: "too long", code: "text_long", arg: String(PASTE_MAX) };
         throw new HttpError(JSON.stringify(body), 400);
       }
-      const { found, free } = await this.#read();
-      if (asked === this.#parsed) this.#adopt(found, free);
+      const read = await this.#read();
+      if (asked === this.#parsed) this.#adopt(read);
     } catch (error) {
       if (asked !== this.#parsed) return;
       this.found = [];
       this.free = 0;
+      this.freeQuic = 0;
       this.parseError = error;
     } finally {
       if (asked === this.#parsed) this.parsing = false;
@@ -211,15 +236,15 @@ export class StrategyImport extends StrategyRun {
     if (this.saved || this.#closed || this.parsing || this.found.length === 0) return;
     const asked = ++this.#parsed;
     try {
-      const { found, free } = await this.#read();
+      const read = await this.#read();
       if (asked !== this.#parsed) return;
       const shown = new Map(this.found.map((c) => [c.n, c.name]));
-      const kept = found.map((c) => ({ ...c, name: shown.get(c.n) ?? c.name }));
-      this.#adopt(kept, free);
+      const found = read.found.map((c) => ({ ...c, name: shown.get(c.n) ?? c.name }));
+      this.#adopt({ ...read, found });
     } catch {}
   }
 
-  #adopt(found: StrategyFound[], free: number) {
+  #adopt({ found, free, freeQuic }: StrategyParseRes) {
     const old = new Map([...this.#listed].reverse().map((c) => [c.text, c.n]));
     const carried = <T>(from: Record<number, T>) => {
       const to: Record<number, T> = {};
@@ -234,6 +259,7 @@ export class StrategyImport extends StrategyRun {
     this.#listed = found;
     this.found = found;
     this.free = free;
+    this.freeQuic = freeQuic;
   }
 
   addSite(typed: string): "" | "bad" | "many" {
@@ -265,9 +291,9 @@ export class StrategyImport extends StrategyRun {
 
   toggleAll() {
     const want = this.chosen.length === 0;
-    const proven = this.works > 0;
+    const proven = this.#proven;
     const marks: Record<number, boolean> = {};
-    for (const { n } of this.usable) if (this.#auto(n, proven) !== want) marks[n] = want;
+    for (const c of this.usable) if (this.#auto(c, proven) !== want) marks[c.n] = want;
     this.marks = marks;
     this.failure = null;
   }
@@ -339,7 +365,8 @@ export class StrategyImport extends StrategyRun {
     const turn = ++this.turn;
     const current = () => turn === this.turn;
     this.outdate();
-    const { sites, text, pick } = this;
+    const { sites, text, pick, kinds } = this;
+    const protoOf = new Map(this.found.map((c) => [c.n, c.proto]));
     this.failure = null;
     return this.act(() =>
       this.#inLine(async () => {
@@ -347,17 +374,21 @@ export class StrategyImport extends StrategyRun {
         const id = await this.request({ sites, text, pick }, current);
         if (!current()) return void (id && (await haltCheck(id).catch(() => {})));
         if (!id) return;
+        const waiting = (): StrategyCheckBase => ({ state: "wait", opened: 0, tried: 0 });
+        const tcp = kinds.tcp > 0 && { tcp: waiting() };
+        const quic = kinds.quic > 0 && { quic: waiting() };
         this.show({
           id,
           state: "running",
           mode: "check",
           done: 0,
-          total: sites.length * (3 + pick.length),
+          total: sites.length * ((tcp ? 3 : 0) + (quic ? 3 : 0) + pick.length),
           leftS: 0,
-          sites: sites.map((host) => ({ host, state: "wait", opened: 0, tried: 0 })),
+          sites: sites.map((host) => ({ host, ...tcp, ...quic })),
           pick,
           rows: pick.map((n) => ({
             n,
+            proto: protoOf.get(n) ?? "tcp",
             cells: sites.map(() => ({ state: "wait", opened: 0, tried: 0 })),
           })),
         });

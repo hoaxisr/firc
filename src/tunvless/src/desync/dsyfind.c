@@ -409,6 +409,7 @@ int dsyf_hunt_done(struct dsyf_hunt *h, uint64_t now_ms, size_t row, enum dsy_tr
     state = dsyc_plan_state(h->plan, row, 0, &opened, &tried);
     h->deaf = end == DSY_TRY_NOCONN ? h->deaf + 1 : 0;
     if (h->deaf == DEAF_MAX || (!row && state == DSYC_NOCONN)) end_with(h, DSYF_SILENT);
+    if (!row && state == DSYC_UNSENT) end_with(h, DSYF_UNSENT);
     if (!row) return 0;
     if (end == DSY_TRY_WON || end == DSY_TRY_LOST) h->unsent = 0;
     if (h->control) {

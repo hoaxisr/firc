@@ -104,7 +104,7 @@ static int random_name(uint8_t *name, size_t n) {
 
 static int tls_mod(const struct dsy_hello *real, const char *sni, uint8_t mods, uint8_t *b, size_t cap, size_t *n) {
     size_t sni_len = strlen(sni), exts = 0, ext = 0, ext_len = 0, name = 0, name_len = 0, pad = 0, pad_len = 0;
-    if (!client_hello(b, *n) || 5 + rd16(b + 3) > *n || 9 + rd24(b + 6) > *n || *n < 44u + b[43]) return 0;
+    if (!client_hello(b, *n) || 5 + rd16(b + 3) > *n || 9 + rd24(b + 6) > *n || *n < 44 || *n < 44u + b[43]) return 0;
     if ((sni_len || mods & (DSY_RNDSNI | DSY_PADENCAP)) && !(exts = extensions_at(b, *n))) return 0;
     if (sni_len || mods & DSY_RNDSNI) {
         ext = extension(b, *n, 0, 0, &ext_len);
@@ -132,7 +132,7 @@ static int tls_mod(const struct dsy_hello *real, const char *sni, uint8_t mods, 
     }
     if (mods & DSY_RNDSNI && random_name(b + name, name_len)) return DSY_BLOB_SYSTEM;
     if (mods & DSY_RND && (os_rand_seed(b + 11, 32) || (b[43] && os_rand_seed(b + 44, b[43])))) return DSY_BLOB_SYSTEM;
-    if (mods & DSY_DUPSID && client_hello(real->b, real->end) && real->end >= 44u + b[43] && real->b[43] == b[43])
+    if (real && mods & DSY_DUPSID && client_hello(real->b, real->end) && real->end >= 44u + b[43] && real->b[43] == b[43])
         memcpy(b + 44, real->b + 44, b[43]);
     if (mods & DSY_PADENCAP) {
         if (!pad) {
@@ -301,5 +301,6 @@ int dsy_blob(const struct dsy_hello *real, const char *blob, const char *sni, ui
         memcpy(out, b->b, b->n);
         *n = b->n;
     }
+    if (!real) mods &= (uint8_t)~(DSY_DUPSID | DSY_PADENCAP);
     return sni[0] || mods ? tls_mod(real, sni, mods, out, cap, n) : 0;
 }

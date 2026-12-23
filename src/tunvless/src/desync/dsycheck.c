@@ -28,11 +28,12 @@
 #define PLAYERS 4
 #define PROGRESS_MS 1000
 #define SITES_MAX 5
+#define COLUMNS_MAX (2 * SITES_MAX)
 #define HOST_MAX 253
 #define PLAYER_STACK (128 * 1024)
 
 struct cell {
-    uint8_t won, tried, noconn, unsent, live;
+    uint8_t won, tried, noconn, unsent, held, off, live;
 };
 
 struct dsyc_plan {
@@ -53,8 +54,10 @@ void dsyc_plan_row(struct dsyc_plan *p, size_t row, int open) {
     for (size_t s = 0; s < p->sites; s++) p->cell[row * p->sites + s] = (struct cell){.unsent = !open};
 }
 
+void dsyc_plan_off(struct dsyc_plan *p, size_t row, size_t site) { p->cell[row * p->sites + site].off = 1; }
+
 static int over(const struct cell *c, size_t row) {
-    return c->unsent || c->noconn >= TRIES || c->tried >= TRIES || (row ? c->tried && !c->won : c->won);
+    return c->off || c->unsent || c->noconn >= TRIES || c->tried >= TRIES || (row ? c->tried && !c->won : c->won);
 }
 
 static int may_start(const struct dsyc_plan *p, size_t row, size_t site) {
@@ -65,7 +68,7 @@ static int may_start(const struct dsyc_plan *p, size_t row, size_t site) {
 }
 
 int dsyc_plan_next(struct dsyc_plan *p, size_t *row, size_t *site) {
-    uint8_t live[SITES_MAX] = {0};
+    uint8_t live[COLUMNS_MAX] = {0};
     for (size_t i = 0; i < p->rows * p->sites; i++) live[i % p->sites] += p->cell[i].live;
     for (size_t r = 0; p->live < PLAYERS && r < p->rows; r++)
         for (size_t s = 0; s < p->sites; s++) {
@@ -87,6 +90,7 @@ void dsyc_plan_done(struct dsyc_plan *p, size_t row, size_t site, enum dsy_try_e
     c->won += end == DSY_TRY_WON;
     c->tried += end == DSY_TRY_WON || end == DSY_TRY_LOST;
     c->unsent |= unsent;
+    c->held |= held;
     c->noconn += end == DSY_TRY_NOCONN || (held && !unsent);
 }
 
@@ -96,7 +100,8 @@ enum dsyc_state dsyc_plan_state(const struct dsyc_plan *p, size_t row, size_t si
     *tried = c->tried;
     if (c->live || !over(c, row)) return DSYC_RUN;
     if (c->unsent) return DSYC_UNSENT;
-    return c->noconn >= TRIES ? DSYC_NOCONN : DSYC_END;
+    if (c->noconn < TRIES) return DSYC_END;
+    return !row && c->held ? DSYC_UNSENT : DSYC_NOCONN;
 }
 
 enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
@@ -123,6 +128,32 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
         close(fd);
     }
     dsyl_hello_free(hello);
+    return end;
+}
+
+enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
+                              const struct dsy_profile *prof) {
+    enum dsy_try_end end = DSY_TRY_UNSENT;
+    struct dsyt_qprobe *b = malloc(sizeof *b);
+    struct dsy_dialed at = {0};
+    int fd = -1;
+    if (b && dsyl_quic_initials(host, &b->qi, b->init, b->init_n) == 0) {
+        int err = dsyt_dial(stop_fd, 1, addr, port, 0, &at, &fd);
+        if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
+    }
+    if (fd >= 0) {
+        const char *reason = "";
+        int sent = dsyt_qplay(fd, mark, b, 0, prof);
+        int closed = sent < 0 && errno == ECONNREFUSED;
+        if (sent == 0) {
+            int rc = dsyt_qreply(stop_fd, fd, b, &reason);
+            end = rc == 1 ? DSY_TRY_WON : rc == -2 ? DSY_TRY_STOPPED : DSY_TRY_LOST;
+            closed = end == DSY_TRY_LOST && strcmp(reason, "icmp") == 0;
+        }
+        if (closed) end = prof ? DSY_TRY_LOST : DSY_TRY_NOCONN;
+        close(fd);
+    }
+    free(b);
     return end;
 }
 
@@ -176,15 +207,16 @@ static int tell(int stop_fd, const char *line) {
 }
 
 static int tell_cell(const struct check *c, size_t row, size_t site) {
-    static const char *const base[] = {"wait", "closed", "silent", "silent"};
+    static const char *const base[] = {"wait", "closed", "unsent", "silent"};
     static const char *const cell[] = {"run", "end", "unsent", "noconn"};
     char line[HOST_MAX + 64];
     unsigned opened, tried;
     enum dsyc_state s = dsyc_plan_state(c->plan, row, site, &opened, &tried);
+    const char *host = c->site[site % c->sites].host;
     if (row)
-        snprintf(line, sizeof line, "cell %d %s %s %u %u\n", c->strategy[row - 1].number, c->site[site].host, cell[s], opened, tried);
+        snprintf(line, sizeof line, "cell %d %s %s %u %u\n", c->strategy[row - 1].number, host, cell[s], opened, tried);
     else
-        snprintf(line, sizeof line, "site %s %s %u %u\n", c->site[site].host, s == DSYC_END && opened ? "open" : base[s], opened, tried);
+        snprintf(line, sizeof line, "%s %s %s %u %u\n", site < c->sites ? "site" : "qsite", host, s == DSYC_END && opened ? "open" : base[s], opened, tried);
     return tell(c->stop_fd, line);
 }
 
@@ -201,9 +233,12 @@ static void *player(void *arg) {
         }
         pthread_mutex_unlock(&c->mu);
         enum dsy_try_end end = DSY_TRY_STOPPED;
-        if (dsyl_bucket_wait(c->stop_fd, &c->mu, &c->bucket) == 0)
-            end = dsy_try_tls(c->stop_fd, c->mark, c->site[site].host, c->site[site].addr, 443,
-                              row ? &c->strategy[row - 1].prof : NULL, &ms);
+        if (dsyl_bucket_wait(c->stop_fd, &c->mu, &c->bucket) == 0) {
+            const struct site *s = &c->site[site % c->sites];
+            const struct dsy_profile *prof = row ? &c->strategy[row - 1].prof : NULL;
+            end = site < c->sites ? dsy_try_tls(c->stop_fd, c->mark, s->host, s->addr, 443, prof, &ms)
+                                  : dsy_try_quic(c->stop_fd, c->mark, s->host, s->addr, 443, prof);
+        }
         pthread_mutex_lock(&c->mu);
         dsyc_plan_done(c->plan, row, site, end);
         if (end == DSY_TRY_STOPPED || tell_cell(c, row, site) != 0) c->stopped = 1;
@@ -418,7 +453,7 @@ static int open_hunt(struct check *c, const char *strategies) {
         return -1;
     }
     if (strategies) dsystrat_load_dir(strategies);
-    n = (size_t)dsystrat_tcp_count();
+    n = (size_t)dsystrat_count();
     c->known = malloc(n * sizeof *c->known);
     c->set = dsyf_open(c->find == 2 ? DSYF_FULL : DSYF_QUICK);
     c->plan = dsyc_plan_new(DSYC_SITE_LIVE, 1);
@@ -432,8 +467,17 @@ static int open_hunt(struct check *c, const char *strategies) {
 }
 
 static int open_plan(struct check *c) {
-    c->plan = dsyc_plan_new(c->strategies, c->sites);
-    return c->plan ? 0 : -1;
+    int none[] = {1, 1};
+    c->plan = dsyc_plan_new(c->strategies, 2 * c->sites);
+    if (!c->plan) return -1;
+    for (size_t i = 0; i < c->strategies; i++) {
+        size_t other = c->strategy[i].prof.proto == DSY_QUIC ? 0 : c->sites;
+        none[!other] = 0;
+        for (size_t s = 0; s < c->sites; s++) dsyc_plan_off(c->plan, i + 1, other + s);
+    }
+    for (size_t s = 0; s < 2 * c->sites; s++)
+        if (none[s >= c->sites]) dsyc_plan_off(c->plan, 0, s);
+    return 0;
 }
 
 int dsyc_run(const char *blobs, const char *strategies, uint32_t mark) {
