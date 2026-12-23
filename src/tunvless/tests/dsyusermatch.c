@@ -117,7 +117,7 @@ static void state(const char *what, size_t k, enum dsy_cand_state want, const ch
 }
 
 static void shape(const char *what, const struct dsy_user *u, const char *want) {
-    static const char *const kinds[] = {"?", "fake", "multisplit", "multidisorder", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "drop", "send", "udplen"};
+    static const char *const kinds[] = {"?", "fake", "multisplit", "multidisorder", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "drop", "send", "udplen", "syndata", "wssize", "oob", "pktmod"};
     char got[600] = "";
     size_t k = 0;
     for (int i = 0; i < u->prof.nstages; i++) {
@@ -442,7 +442,7 @@ static void tcp_filter_must_hold_443(void) {
 
 static void refusals_name_the_token(void) {
     refused("tcp_nop_del", "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:tcp_nop_del", "tcp_nop_del");
-    refused("oob", "--lua-desync=oob:urp=midsld:tcp_ts=-1000", "stage 1: oob is not supported");
+    refused("rst", "--lua-desync=rst:urp=midsld:tcp_ts=-1000", "stage 1: rst is not supported");
     refused("fake without fooling", "--lua-desync=fake:blob=fake_default_tls:repeats=1 --lua-desync=multisplit:pos=1", "tcp_ts");
     refused("hostfakesplit without fooling", "--lua-desync=hostfakesplit:host=a.com", "tcp_ts");
     refused("decoy multisplit without fooling", "--lua-desync=multisplit:blob=fake_default_tls:pos=2:nodrop --lua-desync=multisplit:pos=1", "tcp_ts");
@@ -717,7 +717,7 @@ static void allocation_failure_is_reported(void) {
     check_u64("parse without failures gives the expected ident", dsy_profile_ident(&g), u.ident);
     allocs = 0;
     fail_at = 0;
-    r = dsy_user_parse("--lua-desync=oob:urp=1", &u);
+    r = dsy_user_parse("--lua-desync=rst:urp=1", &u);
     fail_at = -1;
     check("a refusal under a failed allocation reports -2", -2, r);
     check_str("out of memory why", "out of memory", u.why);
@@ -1417,14 +1417,14 @@ static void a_section_for_other_traffic_is_no_tls_strategy(void) {
         shape("a section that holds tls over ipv4", &(struct dsy_user){.prof = parsed(ours[i], text).prof}, "multisplit 5");
     }
     for (size_t i = 0; i < sizeof idle / sizeof *idle; i++) {
-        snprintf(text, sizeof text, "%s --hostlist=/x --lua-desync=oob:urp=1 --new --lua-desync=multisplit:pos=2", idle[i]);
+        snprintf(text, sizeof text, "%s --hostlist=/x --lua-desync=rst:urp=1 --new --lua-desync=multisplit:pos=2", idle[i]);
         u = parsed(idle[i], text);
         shape("a section nfqws2 never runs is no candidate", &u, "multisplit 2");
         check_str("a section nfqws2 never runs is no candidate: note", "section_skipped 1", said(&u));
     }
-    if (holds("a section nfqws2 never runs beside two", "--skip --lua-desync=oob --new --lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", 2))
+    if (holds("a section nfqws2 never runs beside two", "--skip --lua-desync=rst --new --lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", 2))
         check_str("a section nfqws2 never runs beside two: note", "", said(&cand[1].u));
-    u = parsed("skip ends with its section", "--skip --lua-desync=oob:urp=1 --new --lua-desync=multisplit:pos=2 --new --skip --payload=empty --lua-desync=x");
+    u = parsed("skip ends with its section", "--skip --lua-desync=rst:urp=1 --new --lua-desync=multisplit:pos=2 --new --skip --payload=empty --lua-desync=x");
     shape("skip ends with its section: stages", &u, "multisplit 2");
     refused("import", "--template=t --lua-desync=multisplit:pos=5 --new --import=t", "--import=t is not supported");
     refused("import beside a stage", "--import t --lua-desync=multisplit:pos=2", "--import=t is not supported");
@@ -1921,7 +1921,7 @@ static void scan_takes_the_first_32_valid(void) {
     }
     for (int i = 33; i >= 0; i--) {
         snprintf(name, sizeof name, "s%02d", i);
-        if (i == 2) put(dir, name, "--lua-desync=oob:urp=1");
+        if (i == 2) put(dir, name, "--lua-desync=rst:urp=1");
         else if (i == 10) put(dir, name, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld");
         else {
             snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 10 + i);
@@ -2109,7 +2109,7 @@ static void scan_files_reports_every_verdict(void) {
         return;
     }
     put(dir, "a-ok", "--lua-desync=multisplit:pos=1,71");
-    put(dir, "b-bad", "--lua-desync=oob:urp=1");
+    put(dir, "b-bad", "--lua-desync=rst:urp=1");
     put(dir, "c-dupg", g1);
     put(dir, "d-dupu", "--lua-desync=multisplit:pos=1,71");
     put(dir, "e-ok", "--lua-desync=multisplit:pos=1,72");
@@ -2118,7 +2118,7 @@ static void scan_files_reports_every_verdict(void) {
     put(dir, "H", "--lua-desync=multisplit:pos=1,75");
     snprintf(path, sizeof path, "%s/n-zero", dir);
     {
-        static const char zero[] = "--lua-desync=multisplit:pos=1,78\0--lua-desync=oob";
+        static const char zero[] = "--lua-desync=multisplit:pos=1,78\0--lua-desync=rst";
         FILE *z = fopen(path, "w");
         if (z) {
             fwrite(zero, 1, sizeof zero - 1, z);
@@ -2140,8 +2140,8 @@ static void scan_files_reports_every_verdict(void) {
         check("row 1 valid index", 0, f.v[1].index);
         check_str("row 1 no reason", "", f.v[1].why);
         check("row 2 refused", -1, f.v[2].index);
-        check_str("row 2 reason", "stage 1: oob is not supported", f.v[2].why);
-        check_str("row 2 text kept", "--lua-desync=oob:urp=1", f.v[2].text);
+        check_str("row 2 reason", "stage 1: rst is not supported", f.v[2].why);
+        check_str("row 2 text kept", "--lua-desync=rst:urp=1", f.v[2].text);
         check_str("row 3 reason", "same strategy as golden:1", f.v[3].why);
         check_str("row 4 reason", "same strategy as user:a-ok", f.v[4].why);
         check("row 5 valid index", 1, f.v[5].index);
@@ -2153,7 +2153,7 @@ static void scan_files_reports_every_verdict(void) {
         check_str("row 9 name", "z-link", f.v[9].name);
         check_str("row 9 reason", "not a regular file", f.v[9].why);
         check("row 9 no text", 1, f.v[9].text == NULL);
-        static const char *const codes[][2] = {{"name", "H"},          {"", ""},     {"function", "oob"}, {"same", "golden:1"},
+        static const char *const codes[][2] = {{"name", "H"},          {"", ""},     {"function", "rst"}, {"same", "golden:1"},
                                                {"same", "user:a-ok"},  {"", ""},     {"", ""},            {"room", "1"},
                                                {"other", ""},          {"other", ""}};
         for (int i = 0; i < 10; i++) {
@@ -2328,7 +2328,7 @@ static void one_strategy_keeps_its_bytes(void) {
     if (!holds("one_strategy_keeps_its_bytes", text, 1)) return;
     state("one_strategy_keeps_its_bytes", 0, DSY_CAND_OK, "", "");
     check_str("one_strategy_keeps_its_bytes: text", text, cand[0].text);
-    if (holds("a refused one keeps them too", "  --lua-desync=oob:urp=1 # x\n", 1)) check_str("a refused one keeps them too: text", "  --lua-desync=oob:urp=1 # x\n", cand[0].text);
+    if (holds("a refused one keeps them too", "  --lua-desync=rst:urp=1 # x\n", 1)) check_str("a refused one keeps them too: text", "  --lua-desync=rst:urp=1 # x\n", cand[0].text);
 }
 
 static size_t same_after_a_cut(const char *what, const char *text) {
@@ -2441,7 +2441,7 @@ static void a_shared_blob_past_300_definitions_keeps_its_ident(void) {
 
 static void line_starting_with_hash_is_a_comment(void) {
     struct dsy_user u = parsed("line_starting_with_hash_is_a_comment",
-                               "# --lua-desync=oob \"\n--lua-desync=fake:blob=stun:tcp_md5 \\\n  \t# 'two\n--lua-desync=multisplit:pos=1 # --new --tail\n");
+                               "# --lua-desync=rst \"\n--lua-desync=fake:blob=stun:tcp_md5 \\\n  \t# 'two\n--lua-desync=multisplit:pos=1 # --new --tail\n");
     shape("line_starting_with_hash_is_a_comment: stages", &u, "fake stun; multisplit 1");
     u = parsed("a comment inside a quoted value", "ARGS=\"--lua-desync=fake:blob=stun:tcp_md5\n # it's \"x\"\n --lua-desync=multisplit:pos=1\"");
     shape("a comment inside a quoted value: stages", &u, "fake stun; multisplit 1");
@@ -2762,6 +2762,10 @@ static void ports_of_a_section(void) {
         state("udp_stun_is_refused", 0, DSY_CAND_REFUSED, "argument", "--filter-udp=3478");
 }
 
+#define ON_SYN "--payload=empty '--out-range=<s1' --lua-desync="
+#define ON_ACK "--payload=empty '--out-range=s1<d1' --lua-desync="
+#define THEN " --payload=all --out-range=a"
+
 static void every_code_names_its_token(void) {
     static const struct { const char *text, *code, *arg; } row[] = {
         {"--lua-desync=synack_split:mode=syn" SPLIT, "incoming", "synack_split"},
@@ -2769,18 +2773,32 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=drop:dir=in" SPLIT, "incoming", "dir=in"},
         {"--in-range=-s5556 --lua-desync=drop --in-range=x" SPLIT, "incoming", "--in-range=-s5556"},
         {"--in-range=a --payload=tls_server_hello --lua-desync=fake:blob=stun:dir=any --payload=all --in-range=x" SPLIT, "incoming", "--in-range=a"},
-        {"--lua-desync=syndata:blob=stun" SPLIT, "handshake", "syndata"},
-        {"--lua-desync=wssize:wsize=1:scale=6" SPLIT, "handshake", "wssize"},
         {"--lua-desync=synack" SPLIT, "handshake", "synack"},
         {"--payload=empty --lua-desync=fake:blob=stun --payload=all" SPLIT, "handshake", "--payload=empty"},
         {"--lua-desync=fake:blob=stun:payload=empty" SPLIT, "handshake", "payload=empty"},
         {"'--out-range=<s1' --lua-desync=fake:blob=stun --out-range=a" SPLIT, "handshake", "--out-range=<s1"},
-        {"--lua-desync=oob:urp=midsld" SPLIT, "function", "oob"},
+        {"--payload=empty --lua-desync=send:tcp_md5 --payload=all" SPLIT, "handshake", "--payload=empty"},
+        {"--payload=empty --lua-desync=pktmod:ip_ttl=1 --payload=all" SPLIT, "handshake", "--payload=empty"},
+        {"--payload=empty --lua-desync=wssize:wsize=1 --payload=all" SPLIT, "handshake", "--payload=empty"},
+        {"'--out-range=<s1' --lua-desync=oob --out-range=a" SPLIT, "handshake", "--out-range=<s1"},
+        {ON_ACK "syndata" THEN SPLIT, "handshake", "--out-range=s1<d1"},
+        {ON_ACK "send:tcp_md5" THEN SPLIT, "handshake", "--out-range=s1<d1"},
+        {ON_SYN "pktmod:ip_ttl=1" THEN SPLIT, "handshake", "--out-range=<s1"},
+        {ON_ACK "pktmod" THEN SPLIT, "handshake", "pktmod"},
+        {ON_ACK "pktmod:ip_ttl=1:tcp_md5" THEN SPLIT, "handshake", "pktmod"},
+        {ON_SYN "send:ip_autottl=-1,3-20" THEN SPLIT, "handshake", "ip_autottl"},
+        {"--lua-desync=send:tcp_md5" SPLIT, "function", "send"},
+        {"--lua-desync=syndata:repeats=21" SPLIT, "handshake", "repeats"},
+        {ON_SYN "send:tcp_md5:repeats=21" THEN SPLIT, "handshake", "repeats"},
+        {"--lua-desync=pktmod:ip_ttl=1" SPLIT, "function", "pktmod"},
         {"--lua-desync=" SPLIT, "function", "--lua-desync="},
         {"--lua-desync=luaexec:code=desync.x=1" SPLIT, "function", "luaexec"},
         {"--lua-desync=fake:blob=stun:tcp_md5:tcp_nop_del" SPLIT, "argument", "tcp_nop_del"},
         {"--lua-desync=fake:blob=stun:fool=my_fool" SPLIT, "argument", "fool"},
         {"--lua-desync=fake:blob=stun:ipfrag" SPLIT, "argument", "ipfrag"},
+        {ON_SYN "send:delay=5" THEN SPLIT, "argument", "delay"},
+        {"--lua-desync=wssize:wsize=1:forced_cutoff=tls_client_hello" SPLIT, "argument", "forced_cutoff"},
+        {"--lua-desync=syndata:ipfrag" SPLIT, "argument", "ipfrag"},
         {"--payloads=x" SPLIT, "argument", "--payloads"},
         {"--payl=x" SPLIT, "argument", "--payl"},
         {"--import=t" SPLIT, "argument", "--import"},
@@ -2797,6 +2815,13 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=fake:blob=stun:ip_autottl=+1,3-20" SPLIT, "breaks", "ip_autottl=1,3-20"},
         {"--lua-desync=fake:blob=stun:tcp_md5:ip_autottl=-2" SPLIT, "value", "ip_autottl=-2"},
         {"--lua-desync=fake:blob=stun:tcp_ack=5:tcp_flags_set=PSH --lua-desync=multisplit:pos=1:badsum", "breaks", "badsum"},
+        {ON_SYN "send:tcp_seq=5" THEN SPLIT, "breaks", "tcp_seq"},
+        {"--lua-desync=syndata:tcp_flags_set=RST" SPLIT, "breaks", "tcp_flags_set"},
+        {"--lua-desync=syndata:tcp_flags_unset=SYN" SPLIT, "breaks", "tcp_flags_unset"},
+        {"--lua-desync=syndata:tcp_ts=-1000" SPLIT, "breaks", "tcp_ts"},
+        {"--lua-desync=syndata:tcp_ack=1" SPLIT, "breaks", "tcp_ack"},
+        {"--lua-desync=oob:tcp_md5", "breaks", "tcp_md5"},
+        {"--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2:nodrop --lua-desync=oob", "breaks", "oob"},
         {"--lua-desync=drop", "breaks", "drop"},
         {"--lua-desync=multisplit:blob=stun:pos=2:tcp_md5", "breaks", "nodrop"},
         {"--lua-desync=tcpseg:pos=100,-1:seqovl=150", "breaks", "seqovl=150"},
@@ -2815,6 +2840,13 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=fake:blob=stun:tcp_md5:repeats=0" SPLIT, "value", "repeats=0"},
         {"--lua-desync=multisplit:pos=midsld+9999", "value", "pos=midsld+9999"},
         {"--lua-desync=fake:tcp_md5" SPLIT, "value", "blob="},
+        {"--lua-desync=wssize" SPLIT, "value", "wsize="},
+        {"--lua-desync=wssize:wsize=0" SPLIT, "value", "wsize=0"},
+        {"--lua-desync=wssize:wsize=1:scale=15" SPLIT, "value", "scale=15"},
+        {"--lua-desync=oob:char=ab", "value", "char=ab"},
+        {"--lua-desync=oob:byte=256", "value", "byte=256"},
+        {"--lua-desync=oob:urp=bb", "value", "urp=bb"},
+        {"--lua-desync=syndata:blob=tls_clienthello_vk_com_kyber" SPLIT, "value", "blob=tls_clienthello_vk_com_kyber"},
         {"--blob=x --lua-desync=multisplit:pos=1", "value", "--blob=x"},
         {"--in-range=q --lua-desync=multisplit:pos=1", "value", "--in-range=q"},
         {"--payload=what --lua-desync=multisplit:pos=1", "value", "--payload=what"},
@@ -2847,11 +2879,54 @@ static void a_stage_that_never_sees_an_answer_is_no_incoming(void) {
           "tcpseg 0,-1; drop ");
 }
 
+static void handshake_words_are_read(void) {
+    struct dsy_user u = parsed("syndata alone", "--lua-desync=syndata");
+    check_str("syndata brings sixteen zeros", "0x00000000000000000000000000000000", u.prof.stage[0].blob);
+    check("syndata alone is the only stage", 1, u.prof.nstages);
+    shape("syndata on the SYN alone", &(struct dsy_user){.prof = parsed("on the SYN", ON_SYN "syndata:blob=0x1603" THEN SPLIT).prof}, "syndata 0x1603; multisplit 1");
+    shape("syndata among empty packets", &(struct dsy_user){.prof = parsed("empty", "--payload=empty --lua-desync=syndata:blob=0x1603 --payload=all" SPLIT).prof},
+          "syndata 0x1603; multisplit 1");
+    u = parsed("wssize", "--lua-desync=wssize:wsize=1:scale=6" SPLIT);
+    check("wssize window", 1, u.prof.stage[0].wsize);
+    check("wssize scale", 6, u.prof.stage[0].scale);
+    check("wssize scale was given", 1, u.prof.stage[0].scaled);
+    u = parsed("wssize without a scale", "--lua-desync=wssize:wsize=1" SPLIT);
+    check("no scale was given", 0, u.prof.stage[0].scaled);
+    u = parsed("wssize without a window", "--lua-desync=wssize:scale=6" SPLIT);
+    check("no window", 0, u.prof.stage[0].wsize);
+    check("its scale", 6, u.prof.stage[0].scale);
+    check("syndata twenty times", 20, parsed("syndata", "--lua-desync=syndata:repeats=20" SPLIT).prof.stage[0].repeats);
+    check_u64("ip_id does nothing on syndata", parsed("plain", "--lua-desync=syndata" SPLIT).ident,
+              parsed("ip_id", "--lua-desync=syndata:ip_id=zero" SPLIT).ident);
+    check("ip_id counts on send", 1, parsed("plain", ON_SYN "send:tcp_md5" THEN SPLIT).ident != parsed("ip_id", ON_SYN "send:tcp_md5:ip_id=zero" THEN SPLIT).ident);
+    u = parsed("send", ON_SYN "send:tcp_md5:repeats=2" THEN SPLIT);
+    shape("a second SYN", &u, "send ; multisplit 1");
+    check("a second SYN twice", 2, u.prof.stage[0].repeats);
+    u = parsed("pktmod", ON_ACK "pktmod:ip_ttl=3" THEN SPLIT);
+    shape("the ACK", &u, "pktmod ; multisplit 1");
+    check("the ACK's ttl", 3, u.prof.stage[0].odd.ttl);
+    u = parsed("oob", "--in-range=-s1 --lua-desync=oob:urp=midsld:char=X:byte=7");
+    check_str("oob marker", "midsld", u.prof.stage[0].urp);
+    check("char stands over byte", 'X', u.prof.stage[0].oob);
+    u = parsed("oob alone", "--lua-desync=oob");
+    check_str("oob starts before the hello", "b", u.prof.stage[0].urp);
+    check_str("ip_id on syndata has a note", "no_effect ip_id", noted("--lua-desync=syndata:ip_id=zero" SPLIT));
+    check_str("ip_id_conn on pktmod has a note", "no_effect ip_id_conn", noted(ON_ACK "pktmod:ip_ttl=1:ip_id_conn" THEN SPLIT));
+    check_str("a hidden ACK needs no note", "", noted(ON_ACK "pktmod:ip_ttl=1" THEN SPLIT));
+    check("words of the handshake are in the identity", 1,
+          parsed("ttl 1", ON_ACK "pktmod:ip_ttl=1" THEN SPLIT).ident != parsed("ttl 2", ON_ACK "pktmod:ip_ttl=2" THEN SPLIT).ident &&
+              parsed("w 1", "--lua-desync=wssize:wsize=1").ident != parsed("w 2", "--lua-desync=wssize:wsize=2").ident &&
+              parsed("s none", "--lua-desync=wssize:wsize=1").ident != parsed("s 0", "--lua-desync=wssize:wsize=1:scale=0").ident &&
+              parsed("urp b", "--lua-desync=oob").ident != parsed("urp e", "--lua-desync=oob:urp=e").ident &&
+              parsed("byte 0", "--lua-desync=oob").ident != parsed("byte 1", "--lua-desync=oob:byte=1").ident);
+    check_u64("the default marker is the same as b", parsed("urp none", "--lua-desync=oob").ident, parsed("urp b", "--lua-desync=oob:urp=b").ident);
+}
+
 static void one_stage_refuses_its_candidate_alone(void) {
-    if (!holds("one_stage_refuses_its_candidate_alone", "--lua-desync=multisplit:pos=1 --new --lua-desync=wssize:wsize=1 --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=3", 3)) return;
+    if (!holds("one_stage_refuses_its_candidate_alone", "--lua-desync=multisplit:pos=1 --new --lua-desync=synack --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=3", 3)) return;
     state("one_stage_refuses_its_candidate_alone", 0, DSY_CAND_OK, "", "");
-    state("one_stage_refuses_its_candidate_alone", 1, DSY_CAND_REFUSED, "handshake", "wssize");
-    check_str("one_stage_refuses_its_candidate_alone: text", "--lua-desync=wssize:wsize=1 --lua-desync=multisplit:pos=2", cand[1].text);
+    state("one_stage_refuses_its_candidate_alone", 1, DSY_CAND_REFUSED, "handshake", "synack");
+    check_str("one_stage_refuses_its_candidate_alone: text", "--lua-desync=synack --lua-desync=multisplit:pos=2", cand[1].text);
     state("one_stage_refuses_its_candidate_alone", 2, DSY_CAND_OK, "", "");
 }
 
@@ -2871,7 +2946,7 @@ static void a_bad_definition_refuses_every_candidate(void) {
 
 static void equal_candidate_is_same(void) {
     if (!holds("equal_candidate_is_same",
-               "--lua-desync=multisplit:pos=1 --new --hostlist=/x --lua-desync=multisplit:pos=1 --new --lua-desync=oob --new --lua-desync=multisplit:pos=2 --new "
+               "--lua-desync=multisplit:pos=1 --new --hostlist=/x --lua-desync=multisplit:pos=1 --new --lua-desync=rst --new --lua-desync=multisplit:pos=2 --new "
                "--lua-desync=multisplit:pos=2:strategy=3",
                5))
         return;
@@ -2883,7 +2958,7 @@ static void equal_candidate_is_same(void) {
 
 static void several_are_refused_as_one_strategy(void) {
     struct dsy_user u;
-    refused("several_are_refused_as_one_strategy", "--lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2 --new --lua-desync=oob",
+    refused("several_are_refused_as_one_strategy", "--lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2 --new --lua-desync=rst",
             "holds 3 strategies, add it in the WebUI");
     parse("--lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", &u);
     check_str("several_are_refused_as_one_strategy: code", "several", u.code);
@@ -2948,7 +3023,7 @@ static void paste_over_64k_is_an_error(void) {
 static void split_under_a_failed_allocation(void) {
     static const char *const texts[] = {
         "--blob=a:0x0102 \"--lua-init=p=tls_mod(fake_default_tls,'rnd')\" --lua-desync=fake:blob=p:tcp_md5 --lua-desync=multidisorder:pos=1:seqovl=#a --new "
-        "A=\"--filter-udp=443 --lua-desync=fake:blob=stun\" --new --lua-desync=oob --new --lua-desync=multisplit:pos=2",
+        "A=\"--filter-udp=443 --lua-desync=fake:blob=stun\" --new --lua-desync=rst --new --lua-desync=multisplit:pos=2",
         "--lua-desync=multisplit:pos=2"};
     static const size_t want[] = {4, 1};
     static const long places[] = {12, 7};
@@ -3253,13 +3328,13 @@ static void every_state_keeps_to_16_kb(void) {
 }
 
 static void a_refused_text_is_cut_at_1_kb(void) {
-    static const char stage[] = "--lua-desync=oob:urp=1";
+    static const char stage[] = "--lua-desync=rst:urp=1";
     char text[3000], word[1100];
     size_t n = 0;
     for (int i = 0; i < 20; i++) n += print(text + n, "--hostlist=/%.*s ", 87, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     print(text + n, "%s --new --lua-desync=multisplit:pos=1", stage);
     if (holds("twenty words of 99 bytes", text, 2)) {
-        state("twenty words of 99 bytes", 0, DSY_CAND_REFUSED, "function", "oob");
+        state("twenty words of 99 bytes", 0, DSY_CAND_REFUSED, "function", "rst");
         check("a_refused_text_is_cut_at_1_kb: ten of them", 10 * 100 - 1, (long)strlen(cand[0].text));
         check("a_refused_text_is_cut_at_1_kb: the first ones", 0, strncmp(cand[0].text, text, 999));
     }
@@ -3547,6 +3622,7 @@ int main(void) {
     ports_of_a_section();
     every_code_names_its_token();
     a_stage_that_never_sees_an_answer_is_no_incoming();
+    handshake_words_are_read();
     one_stage_refuses_its_candidate_alone();
     a_bad_definition_refuses_every_candidate();
     equal_candidate_is_same();

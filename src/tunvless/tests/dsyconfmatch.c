@@ -550,10 +550,10 @@ static void golden_rows_keep_their_init_name(void) {
 
 static void a_stage_on_our_flow_is_never_left_out(void) {
     struct dsy_user u;
-    int rc = dsy_user_parse("--payload=empty --out-range=<s1 --lua-desync=send:tcp_md5 --payload=tls_client_hello "
+    int rc = dsy_user_parse("--payload=empty --lua-desync=send:tcp_md5 --payload=tls_client_hello "
                             "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=2", &u);
     check("a_stage_on_our_flow_is_never_left_out", -1, rc);
-    check_str("a_stage_on_our_flow_is_never_left_out: why", "stage 1: --payload=empty is not supported", u.why);
+    check_str("a_stage_on_our_flow_is_never_left_out: why", "stage 1: send with --payload=empty is not supported", u.why);
     rc = dsy_user_parse("--payload=http_req --lua-desync=send:tcp_md5 --payload=tls_client_hello --lua-desync=multisplit:pos=2", &u);
     check("a stage on another protocol is left out", 0, rc);
 }

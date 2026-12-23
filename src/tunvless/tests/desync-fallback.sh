@@ -10,7 +10,7 @@ PRE="${DSYMEMPRE:-$HERE/../out/tests/dsymempre}"
 [ -x "$PRE" ] || skip "no preload tool $PRE (make out/tests/dsymempre)"
 PRE="$(cd "$(dirname "$PRE")" && pwd)/$(basename "$PRE")"
 
-for t in ip python3 unshare mount iptables openssl; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
+for t in ip tc python3 unshare mount iptables openssl; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
 
 if [ "${DFB_INNER:-}" != 1 ]; then
     NS=-mn
@@ -1008,7 +1008,7 @@ case_learned_strategy_without_a_ttl_goes_to_the_fallback() {
     rm -f "$tmp/ln.bin"
     mkdir -p "$tmp/guess"
     printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7' >"$tmp/guess/guess"
-    DSY_STRATEGIES="$tmp/guess" "$PRE" "$tmp/ln.bin" near.test 62:w || skip "preload ln"
+    DSY_STRATEGIES="$tmp/guess" "$PRE" "$tmp/ln.bin" near.test 63:w || skip "preload ln"
     syn_counters
     start_tun "$tmp/ln.bin" 4660 --desync-strategies "$tmp/guess" --desync-fallback-mark $DFB
     fallback_up
@@ -1223,11 +1223,11 @@ case_learner_learns_a_blocked_name() {
         "srv:blocked.test from $DFB_SRC" "$(client blocked.test)"
     wait_lines 'blocked\.test' 2 10
     sleep 0.3
-    check "learner_learns_a_blocked_name: plain loses, the first split wins" "none loss (rst) golden:1 win (ok)" \
+    check "learner_learns_a_blocked_name: plain loses, the urgent byte wins" "none loss (rst) silver:17 win (ok)" \
         "$(learner_of 'blocked\.test' | oneline)"
     check "learner_learns_a_blocked_name: the next flow goes by the WAN" \
         "srv:blocked.test from $WAN_SRC" "$(client blocked.test)"
-    check "learner_learns_a_blocked_name: it plays the learned id first" "golden:1 win (ok)" \
+    check "learner_learns_a_blocked_name: it plays the learned id first" "silver:17 win (ok)" \
         "$(strategies_of 'blocked\.test' | oneline)"
     stop_tun
     check "learner_learns_a_blocked_name: two learner SYNs and one live" 3 "$(scount wansyn)"
@@ -1271,7 +1271,7 @@ case_no_24h_trap() {
     check "no_24h_trap: the loss queues a re-learn" 1 "$(grep -c 'desync trap\.test: learner queued' "$LOG")"
     wait_for "$LOG" 'desync trap\.test: learner strategy golden:9 win' 20
     check "no_24h_trap: the sweep dials the lost id first, then plain, then the untried ids up to the opening one" \
-        "golden:6 loss (rst) none loss (rst) golden:1 loss (rst) golden:2 loss (rst) golden:3 loss (rst) golden:4 loss (rst) golden:5 loss (rst) golden:7 loss (rst) golden:8 loss (rst) golden:9 win (ok)" \
+        "golden:6 loss (rst) none loss (rst) silver:17 loss (rst) golden:1 loss (rst) golden:2 loss (rst) golden:3 loss (rst) golden:4 loss (rst) golden:5 loss (rst) golden:7 loss (rst) golden:8 loss (rst) golden:9 win (ok)" \
         "$(learner_of 'trap\.test' | oneline)"
     check "no_24h_trap: the next flow plays the new id on the WAN" "srv:trap.test from $WAN_SRC" "$(client trap.test)"
     check "no_24h_trap: the new id wins first" "golden:9 win (ok)" "$(strategies_of 'trap\.test' | sed -n 2p)"
@@ -1312,8 +1312,8 @@ case_empty_sweep_backs_off_30_min() {
     wait_for "$LOG" 'desync empty\.test: learner found nothing' 40
     check "empty_sweep_backs_off_30_min: no id is skipped" 0 \
         "$(grep -c 'desync empty\.test: learner strategy [a-z0-9:_-]* skipped' "$LOG")"
-    check "empty_sweep_backs_off_30_min: all 62 ids are dialed" 62 "$(scount wansyn)"
-    check "empty_sweep_backs_off_30_min: every dial is a loss" 62 \
+    check "empty_sweep_backs_off_30_min: all 63 ids are dialed" 63 "$(scount wansyn)"
+    check "empty_sweep_backs_off_30_min: every dial is a loss" 63 \
         "$(learner_of 'empty\.test' | grep -c ' loss (rst)$')"
     check "empty_sweep_backs_off_30_min: no win" 0 "$(learner_of 'empty\.test' | grep -c win)"
     check "empty_sweep_backs_off_30_min: the next sweep waits 1800 s" 1 \
@@ -1413,7 +1413,7 @@ case_stop_joins_within_1s() {
     i=0
     while [ $i -lt 25 ] && [ "$(scount wansyn)" -lt 3 ]; do sleep 0.2; i=$((i + 1)); done
     sleep 0.5
-    check "stop_joins_within_1s: the learner waits on its third dial" "3 none loss (rst) golden:1 loss (rst)" \
+    check "stop_joins_within_1s: the learner waits on its third dial" "3 none loss (rst) silver:17 loss (rst)" \
         "$(scount wansyn) $(learner_of 'stop\.test' | oneline)"
     t0="$(date +%s%N)"
     kill -TERM "$TP"
@@ -2153,6 +2153,182 @@ case_the_learner_reports_own_strategies() {
     stop_tun
 }
 
+own_syn_on() {
+    mkdir -p "$tmp/syn"
+    printf '%s\n' '--lua-desync=syndata --payload=tls_client_hello --lua-desync=multisplit:pos=7' >"$tmp/syn/syn"
+    ip netns exec dsd-r sysctl -qw net.ipv4.tcp_timestamps=2 || skip "tcp_timestamps"
+    ip netns exec dsd-r tc qdisc add dev vr2 root netem delay 3ms || skip "netem"
+    ip netns exec dsd-s iptables -A INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m length --length 76 -m comment --comment ownsyn
+}
+own_syn_off() {
+    stop_tun
+    ip netns exec dsd-s iptables -F INPUT
+    ip netns exec dsd-r tc qdisc del dev vr2 root
+    ip netns exec dsd-r sysctl -qw net.ipv4.tcp_timestamps=1
+}
+
+case_the_race_dials_again_for_its_own_syn() {
+    rm -f "$tmp/sr.bin"
+    own_syn_on
+    start_tun "$tmp/sr.bin" 4660 --desync-strategies "$tmp/syn"
+    start_peer srv "own.test=cut:7"
+    for n in 1 2; do
+        check "the_race_dials_again_for_its_own_syn: flow $n opens" "srv:own.test from $WAN_SRC" "$(client own.test)"
+        check "the_race_dials_again_for_its_own_syn: flow $n, the early dial and its own" "$((n * 2)) $n" "$(accepts) $(scount ownsyn)"
+    done
+    check "the_race_dials_again_for_its_own_syn: nothing else is played" "none loss (rst) user:syn win (ok) user:syn win (ok)" \
+        "$(strategies_of 'own\.test' | oneline)"
+    own_syn_off
+}
+
+case_the_learner_opens_with_its_own_syn() {
+    rm -f "$tmp/sl.bin"
+    own_syn_on
+    start_tun "$tmp/sl.bin" 4660 --desync-strategies "$tmp/syn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:7"
+    check "the_learner_opens_with_its_own_syn: the flow goes by the fallback" "srv:own.test from $DFB_SRC" "$(client own.test)"
+    wait_for "$LOG" 'own\.test: learner strategy user:syn win' 20
+    check "the_learner_opens_with_its_own_syn: the plain hello, then the own strategy" "none loss (rst) user:syn win (ok)" \
+        "$(learner_of 'own\.test' | oneline)"
+    check "the_learner_opens_with_its_own_syn: one SYN of its own" 1 "$(scount ownsyn)"
+    check "the_learner_opens_with_its_own_syn: the next flow plays it on the WAN" "srv:own.test from $WAN_SRC" "$(client own.test)"
+    check "the_learner_opens_with_its_own_syn: with a SYN of its own" 2 "$(scount ownsyn)"
+    own_syn_off
+}
+
+case_a_pin_opens_with_its_own_syn() {
+    rm -f "$tmp/sp.bin"
+    own_syn_on
+    start_tun "$tmp/sp.bin" 4660 --desync-strategies "$tmp/syn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:7"
+    push_pins 'own.test tcp=user:syn'
+    check "a_pin_opens_with_its_own_syn: the first connect opens" "srv:own.test from $WAN_SRC" "$(client own.test)"
+    check "a_pin_opens_with_its_own_syn: one connection, one SYN of its own" "1 1" "$(accepts) $(scount ownsyn)"
+    own_syn_off
+}
+
+own_flow_dies() {
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m length --length 76 -j DROP
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m hashlimit --hashlimit-name own --hashlimit-mode srcip,srcport \
+        --hashlimit-above 1/hour --hashlimit-burst 1 -j DROP || skip "iptables hashlimit"
+}
+
+case_a_failed_handshake_is_a_loss_of_its_own() {
+    rm -f "$tmp/sf.bin"
+    own_syn_on
+    ip netns exec dsd-s iptables -A INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m length --length 60 \
+        -m statistic --mode nth --every 3 --packet 1 -j REJECT --reject-with tcp-reset || skip "iptables statistic"
+    ip netns exec dsd-s iptables -A INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m length --length 76 -j DROP
+    start_tun "$tmp/sf.bin" 4660 --desync-strategies "$tmp/syn"
+    start_peer srv "own.test=cut:1"
+    check "a_failed_handshake_is_a_loss_of_its_own: the flow opens without it" "srv:own.test from $WAN_SRC" "$(client own.test)"
+    check "a_failed_handshake_is_a_loss_of_its_own: the journal says why" 1 \
+        "$(grep -cxF 'tunvless[debug]: desync own.test: strategy user:syn skipped, its handshake failed: connect' "$LOG")"
+    check "a_failed_handshake_is_a_loss_of_its_own: the server answers without it, so it is a loss" \
+        "none loss (rst) user:syn loss (connect) silver:17 loss (rst) golden:1 win (ok)" "$(strategies_of 'own\.test' | oneline)"
+    own_syn_off
+}
+
+case_a_learned_handshake_that_stops_is_forgotten() {
+    rm -f "$tmp/sg.bin"
+    own_syn_on
+    start_tun "$tmp/sg.bin" 4660 --desync-strategies "$tmp/syn"
+    start_peer srv "own.test=cut:7"
+    client own.test >/dev/null
+    check "a_learned_handshake_that_stops_is_forgotten: learned" "none loss (rst) user:syn win (ok)" "$(strategies_of 'own\.test' | oneline)"
+    own_flow_dies
+    start_peer srv "own.test=cut:1,other.test=cut:1"
+    check "a_learned_handshake_that_stops_is_forgotten: the first flow opens after one wait of 3 s" yes \
+        "$(in_window "$(timed 198.18.0.5 own.test)" OPEN 3.0 4.0)"
+    check "a_learned_handshake_that_stops_is_forgotten: the next one does not wait" yes \
+        "$(in_window "$(timed 198.18.0.5 own.test)" OPEN 0 1.0)"
+    check "a_learned_handshake_that_stops_is_forgotten: another name does not wait" yes \
+        "$(in_window "$(timed 198.18.0.5 other.test)" OPEN 0 1.0)"
+    check "a_learned_handshake_that_stops_is_forgotten: one loss" 1 "$(strategies_of 'own\.test' | grep -cxF 'user:syn loss (connect)')"
+    own_syn_off
+}
+
+case_a_flow_waits_for_one_handshake() {
+    rm -f "$tmp/sk.bin"
+    own_syn_on
+    own_flow_dies
+    mkdir -p "$tmp/syn3"
+    for n in 1 2 3; do printf '%s\n' "--lua-desync=syndata --payload=tls_client_hello --lua-desync=multisplit:pos=$((n + 7))" >"$tmp/syn3/s$n"; done
+    start_tun "$tmp/sk.bin" 4660 --desync-strategies "$tmp/syn3"
+    start_peer srv "own.test=cut:1"
+    check "a_flow_waits_for_one_handshake: three strategies whose SYN is dropped cost 3 s" yes \
+        "$(in_window "$(timed 198.18.0.5 own.test)" OPEN 3.0 4.0)"
+    own_syn_off
+}
+
+case_a_learned_handshake_that_stops_goes_to_the_fallback() {
+    rm -f "$tmp/sh.bin"
+    own_syn_on
+    start_tun "$tmp/sh.bin" 4660 --desync-strategies "$tmp/syn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:7"
+    client own.test >/dev/null
+    wait_for "$LOG" 'own\.test: learner strategy user:syn win' 20
+    own_flow_dies
+    start_peer srv "own.test=rst-all"
+    check "a_learned_handshake_that_stops_goes_to_the_fallback: the first flow, after one wait of 3 s" yes \
+        "$(in_window "$(timed 198.18.0.7 own.test)" OPEN 3.0 4.0)"
+    wait_for "$LOG" 'own\.test: learner strategy user:syn loss (connect)' 20
+    check "a_learned_handshake_that_stops_goes_to_the_fallback: the next one does not wait" yes \
+        "$(in_window "$(timed 198.18.0.7 own.test)" OPEN 0 1.0)"
+    check "a_learned_handshake_that_stops_goes_to_the_fallback: the learner takes the loss" "0 1" \
+        "$(strategies_of 'own\.test' | grep -cxF 'user:syn loss (connect)') $(learner_of 'own\.test' | grep -cxF 'user:syn loss (connect)')"
+    own_syn_off
+}
+
+case_a_direct_path_that_is_down_costs_no_strategy() {
+    rm -f "$tmp/so.bin"
+    own_syn_on
+    start_tun "$tmp/so.bin" 4660 --desync-strategies "$tmp/syn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:7"
+    client own.test >/dev/null
+    wait_for "$LOG" 'own\.test: learner strategy user:syn win' 20
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    check "a_direct_path_that_is_down_costs_no_strategy: the flow goes by the fallback" "srv:own.test from $DFB_SRC" "$(client own.test)"
+    wait_for "$LOG" 'own\.test: learner found nothing' 40
+    ip netns exec dsd-s iptables -D INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    check "a_direct_path_that_is_down_costs_no_strategy: the next one opens with it" "srv:own.test from $WAN_SRC" "$(client own.test)"
+    check "a_direct_path_that_is_down_costs_no_strategy: no loss of its own" "user:syn win (ok)" "$(strategies_of 'own\.test' | oneline)"
+    own_syn_off
+}
+
+case_a_dead_server_costs_no_strategy() {
+    rm -f "$tmp/si.bin"
+    own_syn_on
+    start_tun "$tmp/si.bin" 4660 --desync-strategies "$tmp/syn"
+    start_peer srv "own.test=cut:7"
+    client own.test >/dev/null
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    client own.test >/dev/null
+    ip netns exec dsd-s iptables -D INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    check "a_dead_server_costs_no_strategy: the name still opens with it" "srv:own.test from $WAN_SRC" "$(client own.test)"
+    check "a_dead_server_costs_no_strategy: no loss of its own" "none loss (rst) user:syn win (ok) user:syn win (ok)" \
+        "$(strategies_of 'own\.test' | grep -v 'none loss (timeout)' | oneline)"
+    own_syn_off
+}
+
+case_the_learner_counts_a_failed_handshake() {
+    rm -f "$tmp/sj.bin"
+    own_syn_on
+    own_flow_dies
+    start_tun "$tmp/sj.bin" 4660 --desync-strategies "$tmp/syn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:1"
+    client own.test >/dev/null
+    wait_for "$LOG" 'own\.test: learner strategy [a-z]*:[a-z0-9]* win' 20
+    check "the_learner_counts_a_failed_handshake: a loss, then the next strategy wins" "none loss (rst) user:syn loss (connect) silver:17 loss (rst) golden:1 win (ok)" \
+        "$(learner_of 'own\.test' | oneline)"
+    own_syn_off
+}
+
 case_card_row_retry_at_after_empty_sweep() {
     rm -f "$tmp/ra.bin"
     start_tun "$tmp/ra.bin" 4660 --desync-fallback-mark $DFB
@@ -2165,15 +2341,15 @@ case_card_row_retry_at_after_empty_sweep() {
     wait_for "$EV" '"key":"retry.test".*"retryAt"' 3
     last="$(dsy_of retry.test | tail -n 1)"
     at="$(printf '%s\n' "$last" | sed -n 's/.*"retryAt":\([0-9]*\),"keys":[0-9]*}$/\1/p')"
-    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 62 losses" 1 \
-        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":62,"at":[0-9]*,"via":"fallback","retryAt":')"
+    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 63 losses" 1 \
+        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":63,"at":[0-9]*,"via":"fallback","retryAt":')"
     check "card_row_retry_at_after_empty_sweep: retryAt is 1800 s ahead" yes \
         "$([ -n "$at" ] && [ "$at" -ge $((now + 1795)) ] && [ "$at" -le $((now + 1805)) ] && echo yes || echo "no: $at vs $now")"
     n="$(dsy_of retry.test | wc -l)"
     printf 'fallback down\n' >&7
     dsy_more retry.test "$n"
     check "card_row_retry_at_after_empty_sweep: with the fallback down the row has no via" \
-        '"id":"none","wins":0,"losses":62' "$(dsy_last retry.test | sed 's/"id":"[a-z0-9:_-]*",/"id":"none",/')"
+        '"id":"none","wins":0,"losses":63' "$(dsy_last retry.test | sed 's/"id":"[a-z0-9:_-]*",/"id":"none",/')"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
 }
@@ -2731,6 +2907,10 @@ CASES="$CASES quic_learner_sweeps_25_ids quic_closed_name_with_failed_fallback_d
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
 CASES="$CASES card_rows_learning_then_desync the_learner_reports_own_strategies card_row_retry_at_after_empty_sweep no_via_without_fallback"
 CASES="$CASES closed_name_follows_the_fallback_edge"
+CASES="$CASES the_race_dials_again_for_its_own_syn the_learner_opens_with_its_own_syn a_pin_opens_with_its_own_syn"
+CASES="$CASES a_failed_handshake_is_a_loss_of_its_own a_learned_handshake_that_stops_is_forgotten"
+CASES="$CASES a_flow_waits_for_one_handshake"
+CASES="$CASES a_learned_handshake_that_stops_goes_to_the_fallback a_direct_path_that_is_down_costs_no_strategy a_dead_server_costs_no_strategy the_learner_counts_a_failed_handshake"
 CASES="$CASES a_pin_survives_a_late_hello_with_a_fallback a_late_pin_dials_again_on_the_tun_path"
 CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unloaded_pin_dials_nothing_with_a_fallback"
 CASES="$CASES a_pin_two_groups_differ_on_dials_nothing_with_a_fallback"

@@ -5,6 +5,7 @@
 
 #include "dsyqplay.h"
 #include "dsyquic.h"
+#include "dsywait.h"
 
 struct dsyl_hello;
 struct dsy_profile;
@@ -20,9 +21,8 @@ struct dsyt_qprobe {
     uint8_t rx[2048];
 };
 
-uint64_t dsyt_now_ms(void);
-int dsyt_wait(int stop_fd, int fd, short ev, int ms);
-int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl, struct dsy_dialed *at, int *fd_out);
+int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl,
+              const struct dsy_profile *prof, struct dsy_dialed *at, int *fd_out);
 int dsyt_send_all(int stop_fd, int fd, const uint8_t *p, size_t n);
 int dsyt_reply(int stop_fd, int fd, const struct dsyl_hello *h, const struct dsy_profile *played, const char **reason);
 int dsyt_qplay(int fd, uint32_t mark, struct dsyt_qprobe *b, int slot, const struct dsy_profile *own);

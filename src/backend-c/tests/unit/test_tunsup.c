@@ -6154,7 +6154,7 @@ TEST real_tunvless_runs_a_desync_slot(void)
     setenv("FIRC_STRATEGIES_DIR", strat, 1);
     snprintf(cmd, sizeof cmd, "echo --lua-desync=multisplit:pos=7 >%s/mine", strat);
     ASSERT_EQ(0, system(cmd));
-    snprintf(cmd, sizeof cmd, "DSY_STRATEGIES=%s " REAL_DSYMEMPRE " %s/a.desync dsd.test 62:f 7", strat, cache);
+    snprintf(cmd, sizeof cmd, "DSY_STRATEGIES=%s " REAL_DSYMEMPRE " %s/a.desync dsd.test 63:f 7", strat, cache);
     ASSERT_EQ(0, system(cmd));
     firc_tunnel_t t;
     firc_tunnels_t set;

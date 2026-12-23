@@ -12,6 +12,7 @@
 
 #include "dsy-hello.h"
 #include "../src/desync/dsyflow.h"
+#include "../src/desync/dsyhs.h"
 #include "../src/desync/dsyuser.h"
 
 #ifndef TCP_REPAIR
@@ -53,6 +54,11 @@ static size_t build_long(uint8_t *out, size_t cap, size_t pad, int name_last) {
     out[98] = (uint8_t)(ev >> 8);
     out[99] = (uint8_t)(ev & 0xff);
     return total;
+}
+
+static int as_it_is(int fd) {
+    (void)fd;
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -112,15 +118,19 @@ int main(int argc, char **argv) {
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     inet_pton(AF_INET, ip, &sa.sin_addr);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
-        printf("connect-fail %d\n", errno);
-        return 1;
-    }
-
-    struct dsy_dialed at = {.connected = dsy_clock(fd)};
+    struct dsy_dialed at = {0};
     int ttl = 57;
     socklen_t ttl_n = sizeof ttl;
     if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) return 1;
+    const char *dial = getenv("DSY_DIAL_MS");
+    int err = 0;
+    if (dsy_own_handshake(&p)) err = dsyhs_connect(-1, fd, &p, (const uint8_t *)&sa.sin_addr, (uint16_t)port, as_it_is, dial ? atoi(dial) : 5000, &at);
+    else if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) err = errno;
+    if (err) {
+        printf("connect-fail %d\n", err);
+        return 1;
+    }
+    at.connected = dsy_clock(fd);
     const char *wait = getenv("DSY_WAIT_MS");
     if (wait) usleep((useconds_t)atoi(wait) * 1000);
 
@@ -148,15 +158,15 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     if (rc == 0) {
+        const char *want = getenv("DSY_REPLY");
         struct pollfd pfd = {fd, POLLIN, 0};
-        int pr = poll(&pfd, 1, 6000);
-        if (pr > 0) {
-            uint8_t rbuf[64];
-            ssize_t r = read(fd, rbuf, sizeof rbuf);
-            printf("reply=%zd\n", r);
-        } else {
-            printf("reply=-1\n");
+        ssize_t got = -1, r = 1;
+        while (r > 0 && got < (want ? atoi(want) : 1) && poll(&pfd, 1, 6000) > 0) {
+            uint8_t rbuf[4096];
+            r = read(fd, rbuf, sizeof rbuf);
+            if (r >= 0) got = got < 0 ? r : got + r;
         }
+        printf("reply=%zd\n", got);
     }
     fflush(stdout);
     close(fd);

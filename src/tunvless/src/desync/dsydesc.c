@@ -85,7 +85,7 @@ static void add_stage(struct parts *to, const struct dsy_stage *s) {
     int bare = (s->nofake & HALF_FAKES) == HALF_FAKES, cuts = 1;
     uint8_t *b = s->blob[0] ? malloc(DSY_BLOB_MAX) : NULL;
     struct dsy_hello h = hello_of(s, b);
-    if (s->kind == DSY_FAKE || (s->blob[0] && !is_the_hello(s))) add_fake(to, s, &h);
+    if (s->kind == DSY_FAKE || (s->blob[0] && s->kind != DSY_SYNDATA && !is_the_hello(s))) add_fake(to, s, &h);
     switch (s->kind) {
     case DSY_FAKE: break;
     case DSY_MULTISPLIT: cuts = add_cuts(to, "split", s->pos); break;
@@ -98,6 +98,11 @@ static void add_stage(struct parts *to, const struct dsy_stage *s) {
         break;
     case DSY_TCPSEG: add_text(to, "raw", "tcpseg"); break;
     case DSY_DROP: add_text(to, "raw", "drop"); break;
+    case DSY_SYNDATA: add_text(to, "syndata", ""); break;
+    case DSY_SEND: add_text(to, "syncopy", ""); break;
+    case DSY_PKTMOD: add_text(to, "ackhide", ""); break;
+    case DSY_WSSIZE: add_text(to, "window", ""); break;
+    case DSY_OOB: add_text(to, "urgent", ""); break;
     default: break;
     }
     if (cuts && overlaps(s, &h)) add_text(to, "overlap", s->seqovl);

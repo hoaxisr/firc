@@ -2,6 +2,6 @@ site rutracker.org 104.21.32.39
 site youtube.com 142.251.152.4
 strategy 1 36
 --lua-desync=multisplit:pos=1,midsld
-strategy 3 29
---lua-desync=multisplit:pos=1
+strategy 3 32
+--lua-desync=multisplit:pos=host
 end

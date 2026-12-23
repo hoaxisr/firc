@@ -3380,7 +3380,7 @@ TEST a_bad_strategy_fails_the_load_naming_the_rule(void)
 
 TEST a_strategy_load_checks_the_shape_only(void)
 {
-    static const char *const good[] = {"{tcp: silver:16}", "{tcp: user:gone}", "{tcp: none, quic: none}",
+    static const char *const good[] = {"{tcp: silver:17}", "{tcp: user:gone}", "{tcp: none, quic: none}",
                                        "{tcp: golden:45}", "{quic: quic:24}"};
     for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
         char log[1024];
@@ -3410,7 +3410,7 @@ TEST the_strategy_check_names_the_rule_and_field(void)
     ASSERT_EQ(NULL, firc_group_strategy_check(g, &field, &idx));
     ASSERT_EQ(NULL, field);
     ASSERT_EQ(SIZE_MAX, idx);
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_tcp, "silver:17"));
+    ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_tcp, "silver:18"));
     ASSERT_STR_EQ("not a tcp strategy id", firc_group_strategy_check(g, &field, &idx));
     ASSERT_STR_EQ("strategy.tcp", field);
     ASSERT_EQ(1u, (unsigned)idx);

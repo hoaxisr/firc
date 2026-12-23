@@ -21,6 +21,7 @@
 #include "dsystrat.h"
 #include "dsyhello.h"
 #include "dsyflow.h"
+#include "dsyhs.h"
 #include "dsyplan.h"
 #include "dsyqhdr.h"
 #include "dsyquic.h"
@@ -82,6 +83,9 @@ struct dsy_sess {
     uint8_t path;
     uint8_t pinned;
     uint8_t redialed;
+    uint8_t opened;
+    uint8_t hs_failed;
+    uint8_t hs_off;
     uint8_t udp;
     uint16_t port;
     int sock_ttl;
@@ -150,7 +154,7 @@ static void dsy_sni(const struct dsy_hello *h, const unsigned char *flight, char
     out[len] = 0;
 }
 
-static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
+static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, const struct dsy_profile *opens) {
     int fam = s->v6 ? AF_INET6 : AF_INET;
     int fd = socket(fam, (s->udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno;
@@ -185,10 +189,12 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
         a.sin_family = AF_INET;
         a.sin_port = htons(s->port);
         memcpy(&a.sin_addr, s->addr, 4);
-        int raw = !s->udp && !fallback_mark && dsystrat_reads_ttl() ? dsyttl_open(tr_sock_prepare, s->addr, s->port) : -1;
-        rc = connect(fd, (struct sockaddr *)&a, sizeof a);
-        int e = errno;
-        dsyttl_read(raw, fd, &s->at);
+        int raw = !opens && !s->udp && !fallback_mark && dsystrat_reads_ttl() ? dsyttl_open(tr_sock_prepare, s->addr, s->port) : -1;
+        s->at = (struct dsy_dialed){0};
+        rc = opens ? dsyhs_connect(-1, fd, opens, s->addr, s->port, tr_sock_prepare, DSYHS_MS, &s->at)
+                   : connect(fd, (struct sockaddr *)&a, sizeof a);
+        int e = opens ? rc : errno;
+        if (!opens) dsyttl_read(raw, fd, &s->at);
         errno = e;
     }
     if (rc != 0) {
@@ -204,6 +210,15 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark) {
     if (s->udp && !s->v6) {
         socklen_t sl = sizeof s->sock_ttl;
         if (getsockopt(fd, IPPROTO_IP, IP_TTL, &s->sock_ttl, &sl) != 0) s->sock_ttl = 64;
+    }
+    return 0;
+}
+
+static uint8_t dsy_opens(struct dsy_sess *s, struct dsy_profile *p) {
+    for (; !s->udp && dsycat_next(&s->cat, p); s->cat.cur++) {
+        uint8_t id = s->cat.order[s->cat.cur];
+        if (!id || !dsy_own_handshake(p)) return 0;
+        if (!s->hs_off) return id;
     }
     return 0;
 }
@@ -247,6 +262,14 @@ static void dsy_relearn(struct dsy_sess *s) {
     uint8_t id;
     if (!dsymem_learned(g_mem, s->cat.proto, s->cat.sni, dsy_now_s(), &id))
         dsylearn_submit(s->cat.proto, s->cat.sni, s->addr, s->port, dsy_now_ms());
+}
+
+static void dsy_handshake_lost(struct dsy_sess *s) {
+    if (!s->hs_failed) return;
+    dsy_log_line(s->cat.sni, "", DSY_TCP, s->hs_failed, "loss", "connect", 0);
+    dsymem_record(g_mem, DSY_TCP, s->cat.sni, s->hs_failed, 0, 0, "connect", dsy_now_s());
+    s->hs_failed = 0;
+    dsy_relearn(s);
 }
 
 static void dsy_cat_fail(struct dsy_sess *s, const char *reason) {
@@ -454,6 +477,7 @@ static void dsy_log_skip(const struct dsy_sess *s, uint8_t id, int rc) {
     char host[256], name[48] = "?", why[48] = "";
     dsystrat_id(DSY_TCP, id, name, sizeof name);
     if (rc == DSY_ENOTTL) snprintf(why, sizeof why, ", the server answered with ttl %u", s->at.ttl);
+    else if (rc > 0) snprintf(why, sizeof why, ", its handshake failed: %.20s", dsycat_dial_reason(rc) ? dsycat_dial_reason(rc) : "local");
     fprintf(stderr, "tunvless[debug]: desync %s: strategy %s skipped%s\n", dsy_safe_host(s->cat.sni, host, sizeof host), name, why);
 }
 
@@ -461,6 +485,11 @@ static int dsy_play_current(struct dsy_sess *s) {
     s->fsm.st = DSY_PLAYED;
     for (;;) {
         struct dsy_profile prof;
+        if (dsy_opens(s, &prof) != s->opened) {
+            dsy_drop_fd(s);
+            s->replay = RP_PLAY;
+            return SEND_REDIAL;
+        }
         if (!dsycat_next(&s->cat, &prof)) {
             if (s->cat.tried == 0) return dsy_passthru(s);
             return dsy_retry_or_fail(s, dsy_step(s, DSY_EV_PLAY_FAIL));
@@ -551,7 +580,20 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
         if (s->deferred && !s->replay) return 0;
         if (!s->replay || s->deferred) s->dial_ms = t0;
         uint8_t how = s->replay;
-        int dr = how == RP_FALL ? dsy_dial(s, DSY_TRIAL_MS / 1000, g_fallback_mark) : dsy_dial(s, timeout_s, 0);
+        struct dsy_profile opens;
+        s->opened = how == RP_PLAY ? dsy_opens(s, &opens) : 0;
+        int dr = how == RP_FALL ? dsy_dial(s, DSY_TRIAL_MS / 1000, g_fallback_mark, NULL)
+                                : dsy_dial(s, timeout_s, 0, s->opened ? &opens : NULL);
+        if (dr != 0 && s->opened && s->path != DP_PINNED) {
+            dsy_log_skip(s, s->opened, dr);
+            if (dsycat_dial_reason(dr)) s->hs_failed = s->opened;
+            else dsymem_skipped(g_mem, s->opened, 1, dsy_now_s());
+            s->hs_off = 1;
+            if (s->path == DP_LEARNED && dsy_fallback_up()) dsy_to_fallback(s);
+            else if (s->path == DP_LEARNED) s->path = DP_RACE;
+            continue;
+        }
+        if (dr == 0 && how != RP_FALL && !s->opened) dsy_handshake_lost(s);
         if (dr != 0) {
             if (how == RP_FALL) {
                 s->arm_ms = t0;
@@ -669,6 +711,9 @@ static void dsy_clear(void *sess) {
     s->path = DP_RACE;
     s->pinned = 0;
     s->redialed = 0;
+    s->opened = 0;
+    s->hs_failed = 0;
+    s->hs_off = 0;
     s->udp = 0;
     s->q = NULL;
     s->phase = PH_HOLD;
@@ -717,6 +762,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->path = DP_RACE;
     s->pinned = 0;
     s->redialed = 0;
+    s->opened = 0;
     s->fsm.st = k->v6 ? DSY_PASS : DSY_HOLD;
     s->fsm.attempts_left = 1;
     s->hold_due_ms = dsy_now_ms() + DSY_HELLO_TIMEOUT_MS;
@@ -1362,6 +1408,7 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
         size_t n = held + (size_t)r;
         if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) {
             dsy_log_fallback(s, "win", "ok");
+            if (s->hs_failed) dsylearn_submit(DSY_TCP, s->cat.sni, s->addr, s->port, dsy_now_ms());
             s->phase = PH_RELAY;
             s->fsm.st = DSY_DONE;
         } else if (s->phase == PH_PLAYED) {

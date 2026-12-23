@@ -69,6 +69,14 @@ const SHIPPED: Record<string, string> = {
   zero_256: "",
 };
 
+const HANDSHAKE: Record<string, string> = {
+  syndata: "syndata",
+  send: "syncopy",
+  pktmod: "ackhide",
+  wssize: "window",
+  oob: "urgent",
+};
+
 const CUTS: Record<string, string> = {
   multisplit: "split",
   multidisorder: "disorder",
@@ -102,6 +110,7 @@ function goldenStages(n: number): string[] {
 }
 
 function silverStages(n: number): string[] {
+  if (n === 17) return ["oob:urp=midsld"];
   const site = SITES[Math.floor((n - 1) / 2)];
   return n % 2
     ? [`hostfakesplit:host=${site}:tcp_md5`]
@@ -114,7 +123,7 @@ const BUILTIN = [
     kind: "golden" as const,
     stages: goldenStages(n),
   })),
-  ...range(16).map((n) => ({
+  ...range(17).map((n) => ({
     id: `silver:${n}`,
     kind: "silver" as const,
     stages: silverStages(n),
@@ -310,7 +319,9 @@ export class MockStrategies {
         else read.uses.push(file);
       } else if (kind === "tcpseg" || kind === "drop") {
         read.parts.push({ kind: "raw", arg: kind });
-      } else if (kind === "syndata" || kind === "wssize") {
+      } else if (kind in HANDSHAKE) {
+        read.parts.push(part(HANDSHAKE[kind]));
+      } else if (kind === "synack") {
         return refuse("handshake", kind, `stage ${i + 1}: ${kind} acts on the handshake`);
       } else {
         return refuse("function", kind, `stage ${i + 1}: ${kind} is not supported`);

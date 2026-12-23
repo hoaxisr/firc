@@ -609,7 +609,7 @@ TEST parse_dsy_reads_string_ids(void)
         const char *proto;
     } good[] = {
         {"none", "tcp"},          {"golden:1", "tcp"},  {"golden:45", "tcp"}, {"silver:1", "tcp"},
-        {"silver:16", "tcp"},     {"user:x", "tcp"},    {"user:a0_-z", "tcp"},
+        {"silver:17", "tcp"},     {"user:x", "tcp"},    {"user:a0_-z", "tcp"},
         {"user:abcdefghijklmnopqrstuvwxyz012345", "tcp"},
         {"none", "quic"},         {"quic:1", "quic"},   {"quic:3", "quic"},   {"quic:24", "quic"},
         {"user:x", "quic"},
@@ -629,7 +629,7 @@ TEST parse_dsy_reads_string_ids(void)
         const char *proto;
     } bad[] = {
         {"golden:0", "tcp"},  {"golden:46", "tcp"}, {"golden:01", "tcp"}, {"golden:+1", "tcp"},
-        {"golden:", "tcp"},   {"golden:1x", "tcp"}, {"silver:0", "tcp"},  {"silver:17", "tcp"},
+        {"golden:", "tcp"},   {"golden:1x", "tcp"}, {"silver:0", "tcp"},  {"silver:18", "tcp"},
         {"user:", "tcp"},     {"user:Ab", "tcp"},   {"user:-a", "tcp"},   {"user:a.b", "tcp"},
         {"user:abcdefghijklmnopqrstuvwxyz0123456", "tcp"},
         {"quic:3", "tcp"},    {"Golden:1", "tcp"},  {"bronze:1", "tcp"},  {"", "tcp"},

@@ -218,6 +218,16 @@ function partText({ kind, arg }: StrategyPart, t: T, locale: string): string {
       return t("the pieces in reverse order");
     case "hostlast":
       return t("the piece with the site name goes last");
+    case "syndata":
+      return t("data in the first packet of the connection");
+    case "syncopy":
+      return t("a decoy copy of the first packet of the connection");
+    case "ackhide":
+      return t("the packet that confirms the connection is hidden");
+    case "window":
+      return t("the site answers in small pieces");
+    case "urgent":
+      return t("an extra urgent byte in the hello");
     case "raw":
       return arg;
     default:
@@ -331,8 +341,8 @@ export function reasonText(
       return t("Changes incoming packets. firc cannot do that");
     case "handshake":
       return about(
-        t("Changes how the connection is opened. firc cannot do that"),
-        t("Changes how the connection is opened ({arg}). firc cannot do that"),
+        t("Changes how the connection is opened in a way firc cannot do"),
+        t("Changes how the connection is opened in a way firc cannot do ({arg})"),
       );
     case "function":
       return about(

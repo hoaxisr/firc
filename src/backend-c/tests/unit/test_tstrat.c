@@ -57,6 +57,7 @@ static void setup_cb(void *ud)
 }
 
 static int g_links_left = -1, g_syncs_left = -1, g_dir_syncs, g_scans, g_later;
+static time_t g_stopped;
 static bool g_passing;
 static const char *g_copied_meanwhile;
 
@@ -67,6 +68,7 @@ static void teardown_cb(void *ud)
     nrows = 0;
     g_links_left = g_syncs_left = -1;
     g_dir_syncs = g_scans = g_later = 0;
+    g_stopped = 0;
     g_copied_meanwhile = NULL;
     g_passing = false;
     firc_strat_end();
@@ -138,6 +140,8 @@ size_t __wrap_dsy_user_scan_files(const char *d, char names[][33], struct dsy_us
 int __wrap_clock_gettime(clockid_t id, struct timespec *t)
 {
     int rc = __real_clock_gettime(id, t);
+    if (g_stopped != 0)
+        t->tv_sec = g_stopped;
     t->tv_sec += g_later;
     return rc;
 }
@@ -218,7 +222,7 @@ static const firc_strat_t *by_name(const char *name)
 
 TEST missing_dir_lists_builtins_only(void)
 {
-    ASSERT_EQ(1 + 45 + 16 + 24, list());
+    ASSERT_EQ(1 + 45 + 17 + 24, list());
     ASSERT_STR_EQ("none", rows[0].id);
     ASSERT_EQ(0, rows[0].kind);
     ASSERT_STR_EQ("golden:1", rows[1].id);
@@ -226,17 +230,18 @@ TEST missing_dir_lists_builtins_only(void)
     ASSERT_STR_EQ("golden:45", rows[45].id);
     ASSERT_STR_EQ("silver:1", rows[46].id);
     ASSERT_EQ(2, rows[46].kind);
-    ASSERT_STR_EQ("silver:16", rows[61].id);
-    ASSERT_STR_EQ("quic:1", rows[62].id);
-    ASSERT_EQ(4, rows[62].kind);
-    ASSERT_STR_EQ("quic:24", rows[85].id);
-    ASSERT_EQ(3, (int)rows[85].n_parts);
-    ASSERT_STR_EQ("fake", rows[85].parts[0].kind);
-    ASSERT_STR_EQ("www.google.com", rows[85].parts[0].arg);
-    ASSERT_STR_EQ("times", rows[85].parts[1].kind);
-    ASSERT_STR_EQ("2", rows[85].parts[1].arg);
-    ASSERT_STR_EQ("reverse", rows[85].parts[2].kind);
-    ASSERT_STR_EQ("", rows[85].text);
+    ASSERT_STR_EQ("silver:17", rows[62].id);
+    ASSERT_EQ(1, (int)rows[62].n_parts);
+    ASSERT_STR_EQ("quic:1", rows[63].id);
+    ASSERT_EQ(4, rows[63].kind);
+    ASSERT_STR_EQ("quic:24", rows[86].id);
+    ASSERT_EQ(3, (int)rows[86].n_parts);
+    ASSERT_STR_EQ("fake", rows[86].parts[0].kind);
+    ASSERT_STR_EQ("www.google.com", rows[86].parts[0].arg);
+    ASSERT_STR_EQ("times", rows[86].parts[1].kind);
+    ASSERT_STR_EQ("2", rows[86].parts[1].arg);
+    ASSERT_STR_EQ("reverse", rows[86].parts[2].kind);
+    ASSERT_STR_EQ("", rows[86].text);
     ASSERT_STR_EQ("fake:blob=fake_default_tls:sni=:pos=:host=:tcp_seq=0:tcp_ts=-1000:tcp_md5=0:nodrop=0:seqovl=0:repeats=1\n"
                   "multisplit:blob=:sni=:pos=1,midsld:host=:tcp_seq=0:tcp_ts=0:tcp_md5=0:nodrop=0:seqovl=0:repeats=1",
                   rows[1].text);
@@ -275,7 +280,7 @@ TEST add_list_remove_round_trip_keeps_the_pasted_text(void)
     char why[160];
     const char *paste = "# note\r\n  --lua-desync=multisplit:pos=1,99  \r\n";
     ASSERT_EQ(201, add(dir, "x", paste, why, sizeof why));
-    ASSERT_EQ(86 + 1, list());
+    ASSERT_EQ(87 + 1, list());
     const firc_strat_t *u = find("user:x");
     ASSERT(u);
     ASSERT_EQ(3, u->kind);
@@ -283,7 +288,7 @@ TEST add_list_remove_round_trip_keeps_the_pasted_text(void)
     ASSERT(!u->error[0]);
     ASSERT_STR_EQ(paste, u->text);
     ASSERT_EQ(204, del(dir, "x", why, sizeof why));
-    ASSERT_EQ(86, list());
+    ASSERT_EQ(87, list());
     ASSERT_EQ(404, del(dir, "x", why, sizeof why));
     PASS();
 }
@@ -428,7 +433,7 @@ TEST list_skips_dotfiles(void)
 {
     put(".x.tmp", "junk");
     put(".hidden", OK_A);
-    ASSERT_EQ(86, list());
+    ASSERT_EQ(87, list());
     PASS();
 }
 
@@ -454,7 +459,7 @@ TEST hand_copied_files_are_listed_with_their_own_error_and_text(void)
     put("broken", BAD_ARG);
     put("Upper", OK_B);
     put("dupg", G1);
-    ASSERT_EQ(86 + 4, list());
+    ASSERT_EQ(87 + 4, list());
     const firc_strat_t *g = find("user:good");
     const firc_strat_t *b = find("user:broken");
     const firc_strat_t *d = find("user:dupg");
@@ -478,7 +483,7 @@ TEST long_hand_copied_name_is_shown_whole_and_removable(void)
     memset(name, 'a', 200);
     name[200] = 0;
     put(name, OK_A);
-    ASSERT_EQ(86 + 1, list());
+    ASSERT_EQ(87 + 1, list());
     ASSERT(by_name(name));
     ASSERT_STR_EQ("", by_name(name)->id);
     ASSERT_EQ(204, del(dir, name, why, sizeof why));
@@ -504,7 +509,7 @@ TEST file_past_the_limit_carries_the_limit_reason(void)
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
         put(name, text);
     }
-    ASSERT_EQ(86 + 33, list());
+    ASSERT_EQ(87 + 33, list());
     ASSERT(!find("user:s31")->error[0]);
     ASSERT_STR_EQ("over the limit of 32", find("user:s32")->error);
     PASS();
@@ -520,7 +525,7 @@ TEST symlink_to_a_file_outside_is_an_error_row_never_followed(void)
     mkdir(dir, 0755);
     snprintf(path, sizeof path, "%s/link", dir);
     ASSERT_EQ(0, symlink(outside, path));
-    ASSERT_EQ(86 + 1, list());
+    ASSERT_EQ(87 + 1, list());
     ASSERT_STR_EQ("not a regular file", find("user:link")->error);
     ASSERT_STR_EQ("", find("user:link")->text);
     ASSERT(!resolves(dir, "user:link", false));
@@ -568,12 +573,12 @@ TEST list_with_too_small_a_cap_reports_instead_of_dropping_rows(void)
     size_t n = 0;
     put("a", OK_A);
     put("b", OK_B);
-    ASSERT_EQ(E2BIG, firc_strat_list(dir, rows, 87, &n));
+    ASSERT_EQ(E2BIG, firc_strat_list(dir, rows, 88, &n));
     ASSERT_EQ(0, n);
     ASSERT_EQ(E2BIG, firc_strat_list(dir, rows, 10, &n));
     ASSERT_EQ(0, n);
-    ASSERT_EQ(0, firc_strat_list(dir, rows, 88, &n));
-    ASSERT_EQ(88, n);
+    ASSERT_EQ(0, firc_strat_list(dir, rows, 89, &n));
+    ASSERT_EQ(89, n);
     nrows = n;
     PASS();
 }
@@ -618,12 +623,12 @@ TEST resolve_accepts_valid_ids_only(void)
     ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     put("bad", BAD_ARG);
     ASSERT(resolves(dir, "golden:1", false));
-    ASSERT(resolves(dir, "silver:16", false));
+    ASSERT(resolves(dir, "silver:17", false));
     ASSERT(resolves(dir, "user:x", false));
     ASSERT(resolves(dir, "quic:24", true));
     ASSERT(resolves(dir, "none", false));
     ASSERT(resolves(dir, "none", true));
-    ASSERT(!resolves(dir, "silver:17", false));
+    ASSERT(!resolves(dir, "silver:18", false));
     ASSERT(!resolves(dir, "golden:46", false));
     ASSERT(!resolves(dir, "quic:25", true));
     ASSERT(!resolves(dir, "quic:1", false));
@@ -645,7 +650,7 @@ TEST a_strategy_resolves_for_its_own_protocol_alone(void)
     ASSERT(!resolves(dir, "user:q", false));
     ASSERT(resolves(dir, "user:t", false));
     ASSERT(!resolves(dir, "user:t", true));
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
     ASSERT(find("user:q")->quic);
     ASSERT(!find("user:t")->quic);
     PASS();
@@ -750,7 +755,7 @@ TEST unreadable_files_directory_is_an_error_not_no_files(void)
     put_blob("own.bin", "abc");
     snprintf(path, sizeof path, "%s/own.bin", blobs);
     setenv("FIRC_STRATEGY_FILES_DIR", path, 1);
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
     ASSERT_STR_EQ("stage 1: could not read the file own.bin: Not a directory", find("user:x")->error);
     ASSERT_STR_EQ("", find("user:plain")->error);
     ASSERT_EQ(ENOTDIR, firc_strat_users(dir, &users, &n));
@@ -853,7 +858,7 @@ TEST all_or_nothing(void)
     ASSERT_EQ(1, nfiles());
     ASSERT_EQ(201, firc_strat_add_all(dir, v, 2, &no));
     ASSERT_EQ(3, nfiles());
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     ASSERT_STR_EQ(OK_A, find("user:a")->text);
     ASSERT_STR_EQ(OK_B, find("user:b")->text);
     PASS();
@@ -877,7 +882,7 @@ TEST write_error_removes_what_this_call_wrote(void)
     ASSERT_EQ(1u, (unsigned)no.at);
     ASSERT_EQ(1, nfiles());
     g_syncs_left = -1;
-    ASSERT_EQ(86 + 1, list());
+    ASSERT_EQ(87 + 1, list());
     ASSERT(find("user:old"));
     ASSERT_EQ(201, firc_strat_add_all(dir, v, 3, &no));
     PASS();
@@ -1062,7 +1067,7 @@ TEST a_cut_argument_ends_with_a_whole_letter(void)
 TEST file_copied_by_hand_with_two_strategies_says_use_the_webui(void)
 {
     put("two", OK_A "\n--new\n" OK_B);
-    ASSERT_EQ(86 + 1, list());
+    ASSERT_EQ(87 + 1, list());
     const firc_strat_t *r = find("user:two");
     ASSERT_STR_EQ("holds 2 strategies, add it in the WebUI", r->error);
     ASSERT_STR_EQ("several", r->code);
@@ -1078,7 +1083,7 @@ TEST rows_tell_their_parts_and_their_refusal(void)
     put("two", "--lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multidisorder:pos=2,midsld");
     put("ttl", BAD_ARG);
     put(name, OK_A);
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     const firc_strat_t *r = find("user:two");
     ASSERT_EQ(2u, (unsigned)r->n_parts);
     ASSERT_STR_EQ("fake", r->parts[0].kind);
@@ -1135,7 +1140,7 @@ TEST the_ninth_quic_strategy_has_no_room(void)
     firc_strat_found_free(&found);
     put("q90", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=10");
     put("q91", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=11");
-    ASSERT_EQ(86 + 12, list());
+    ASSERT_EQ(87 + 12, list());
     ASSERT_STR_EQ("quic_room", find("user:q91")->code);
     ASSERT_STR_EQ("2", find("user:q91")->arg);
     ASSERT(find("user:q91")->quic);
@@ -1148,7 +1153,7 @@ TEST proposed_names_take_the_first_free_numbers(void)
 {
     put("strategy-1", OK_A);
     put("strategy-3", BAD_ARG);
-    ASSERT_EQ(200, split("--lua-desync=multisplit:pos=1,71 --new --lua-desync=oob --new --lua-desync=multisplit:pos=1,72"));
+    ASSERT_EQ(200, split("--lua-desync=multisplit:pos=1,71 --new --lua-desync=rst --new --lua-desync=multisplit:pos=1,72"));
     ASSERT_EQ(3u, (unsigned)found.n);
     ASSERT_STR_EQ("strategy-2", found.about[0].name);
     ASSERT_STR_EQ("strategy-4", found.about[1].name);
@@ -1162,7 +1167,7 @@ TEST proposed_names_take_the_first_free_numbers(void)
 TEST parse_knows_the_built_in_and_the_saved_ones(void)
 {
     put("mine", OK_A);
-    ASSERT_EQ(200, split(G1 " --new " OK_A " --new " OK_B " --new " OK_A " --new --lua-desync=oob"));
+    ASSERT_EQ(200, split(G1 " --new " OK_A " --new " OK_B " --new " OK_A " --new --lua-desync=rst"));
     ASSERT_EQ(5u, (unsigned)found.n);
     ASSERT_STR_EQ("golden:1", found.about[0].same);
     ASSERT_STR_EQ("user:mine", found.about[1].same);
@@ -1255,7 +1260,7 @@ TEST unchanged_directories_are_read_once(void)
     put_blob("own.bin", "abc");
     g_later = 10;
     for (int i = 0; i < 2; i++) {
-        ASSERT_EQ(86 + 2, list());
+        ASSERT_EQ(87 + 2, list());
         ASSERT_STR_EQ(WITH_FILE, find("user:a")->text);
         ASSERT_EQ(2u, (unsigned)find("user:a")->n_parts);
         ASSERT_STR_EQ("argument", find("user:b")->code);
@@ -1271,7 +1276,7 @@ TEST unchanged_directories_are_read_once(void)
     }
     ASSERT_EQ(1, scans());
     firc_strat_end();
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
     ASSERT_EQ(1, scans());
     PASS();
 }
@@ -1284,8 +1289,8 @@ TEST each_change_by_hand_is_seen(void)
     put("f", WITH_FILE);
     mkdir(blobs, 0755);
     g_later = 10;
-    ASSERT_EQ(86 + 2, list());
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
+    ASSERT_EQ(87 + 2, list());
     ASSERT_EQ(1, scans());
     next_tick();
 
@@ -1299,13 +1304,13 @@ TEST each_change_by_hand_is_seen(void)
     ASSERT_STR_EQ("--lua-desync=multisplit:pos=1,71", find("user:a")->text);
 
     put("b", OK_B);
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     snprintf(to, sizeof to, "%s/z", dir);
     ASSERT_EQ(0, rename(path, to));
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     ASSERT(find("user:z"));
     ASSERT_EQ(0, unlink(to));
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
 
     put_blob("own.bin", "abc");
     list();
@@ -1323,7 +1328,7 @@ TEST each_change_by_hand_is_seen(void)
     nrows = 0;
     ASSERT_EQ(0, firc_strat_list(other, rows, 256, &n));
     nrows = n;
-    ASSERT_EQ(86u, (unsigned)n);
+    ASSERT_EQ(87u, (unsigned)n);
     PASS();
 }
 
@@ -1335,17 +1340,22 @@ TEST files_that_live_only_during_a_scan_are_gone_at_the_next(void)
     g_later = 10;
     next_tick();
     g_passing = true;
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     ASSERT_STR_EQ("", find("user:f")->code);
-    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(87 + 2, list());
     ASSERT_STR_EQ("file", find("user:f")->code);
     PASS();
 }
 
 TEST a_fresh_change_is_read_again_until_it_is_old_enough(void)
 {
+    char path[256];
+    struct stat st;
     put("a", OK_A);
     put_blob("own.bin", "abc");
+    snprintf(path, sizeof path, "%s/own.bin", blobs);
+    ASSERT_EQ(0, lstat(path, &st));
+    g_stopped = st.st_ctim.tv_sec;
     list();
     list();
     ASSERT_EQ(2, scans());
@@ -1357,7 +1367,7 @@ TEST a_fresh_change_is_read_again_until_it_is_old_enough(void)
     list();
     list();
     ASSERT_EQ(2, scans());
-    g_later = 5;
+    g_later = 3;
     list();
     list();
     ASSERT_EQ(1, scans());
@@ -1379,7 +1389,7 @@ TEST a_refused_quic_file_is_still_for_quic(void)
     put("broken", "--filter-udp=443 --nosuch --lua-desync=fake:blob=stun");
     put("two", "--filter-udp=443 --lua-desync=fake:blob=stun --new --filter-udp=443 --lua-desync=udplen:increment=8");
     put("tls", "--nosuch --lua-desync=multisplit:pos=1");
-    ASSERT_EQ(86 + 3, list());
+    ASSERT_EQ(87 + 3, list());
     ASSERT_STR_EQ("argument", find("user:broken")->code);
     ASSERT(find("user:broken")->quic);
     ASSERT_STR_EQ("several", find("user:two")->code);

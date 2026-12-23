@@ -26,6 +26,10 @@ enum dsy_kind {
     DSY_DROP,
     DSY_SEND,
     DSY_UDPLEN,
+    DSY_SYNDATA,
+    DSY_WSSIZE,
+    DSY_OOB,
+    DSY_PKTMOD,
 };
 
 enum dsy_ip_id { DSY_ID_SEQ, DSY_ID_CONN, DSY_ID_NONE, DSY_ID_RND, DSY_ID_ZERO };
@@ -66,6 +70,9 @@ struct dsy_stage {
     uint8_t frag_disorder;
     uint16_t frag, min, max, skip;
     int16_t grow;
+    uint16_t wsize;
+    uint8_t scale, scaled, oob;
+    char urp[32];
     struct dsy_range out;
 };
 

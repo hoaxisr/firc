@@ -57,6 +57,17 @@ static size_t families(void) {
     return n;
 }
 
+static const char *const urgent[] = {"--in-range=-s1 --lua-desync=oob:urp=midsld", "--in-range=-s1 --lua-desync=oob:urp=b"};
+
+static void the_urgent_byte_comes_first(void) {
+    for (int set = DSYF_QUICK; set <= DSYF_FULL; set++) {
+        walk((enum dsyf_set)set);
+        check_str("the_urgent_byte_comes_first", urgent[0], g_text[0]);
+        check_str("the_urgent_byte_comes_first: then its other place", urgent[1], g_text[1]);
+        check("the_urgent_byte_comes_first: the same family", 1, g_family[1] == g_family[0]);
+    }
+}
+
 static void raw_sets_equal_the_generators(void) {
     static const struct {
         const char *name;
@@ -70,6 +81,7 @@ static void raw_sets_equal_the_generators(void) {
         char text[DSYF_TEXT_MAX + 1];
         uint64_t sum = 0;
         long n = 0;
+        for (int k = 0; k < 2; k++) check_str(want[i].name, urgent[k], f && dsyf_raw_next(f, text, sizeof text) ? text : "");
         while (f && n < MAX_PLAYS && dsyf_raw_next(f, text, sizeof text)) {
             uint64_t h = 0xcbf29ce484222325;
             for (const char *p = text; *p; p++) h = (h ^ (uint8_t)*p) * 0x100000001b3;
@@ -87,7 +99,7 @@ static void raw_full_begins_with_quick(void) {
     char a[DSYF_TEXT_MAX + 1], b[DSYF_TEXT_MAX + 1];
     int same = 0;
     while (q && f && dsyf_raw_next(q, a, sizeof a) && dsyf_raw_next(f, b, sizeof b)) same += !strcmp(a, b);
-    check("raw_full_begins_with_quick", 380, same);
+    check("raw_full_begins_with_quick", 382, same);
     dsyf_close(q);
     dsyf_close(f);
 }
@@ -192,9 +204,9 @@ static int turns_fall(size_t from, size_t to) {
 
 static void families_are_walked_in_turn(void) {
     size_t quick = walk(DSYF_QUICK);
-    check("families_are_walked_in_turn: quick", 0, turns_fall(0, g_n));
+    check("families_are_walked_in_turn: quick", 0, turns_fall(2, g_n));
     walk(DSYF_FULL);
-    check("families_are_walked_in_turn: full begins with quick", 0, turns_fall(0, quick));
+    check("families_are_walked_in_turn: full begins with quick", 0, turns_fall(2, quick));
     check("families_are_walked_in_turn: then the rest", 0, turns_fall(quick, g_n));
     check("families_are_walked_in_turn: there is a rest", 1, quick > 100 && g_n > 2 * quick);
 }
@@ -673,6 +685,7 @@ static void the_first_end_stays(void) {
         check(NAME ": silent, not unsent", silent ? DSYF_SILENT : DSYF_UNSENT, dsyf_hunt_end(g_h));
 
         after_the_baseline();
+        check(NAME ": the family of the first one goes", 0, end_row(2, DSY_TRY_LOST, 1));
         check(NAME ": nine families", 0, end_row(1, DSY_TRY_WON, 27));
         check(NAME ": two of three", 0, end_row(2, DSY_TRY_WON, 2));
         if (silent) check(NAME ": ten without a connection", 0, end_row(1, DSY_TRY_NOCONN, 10));
@@ -802,6 +815,7 @@ static void one_that_cannot_be_sent_is_skipped_and_counted(void) {
 
 int main(void) {
     dsy_files_from(NULL);
+    the_urgent_byte_comes_first();
     raw_sets_equal_the_generators();
     raw_full_begins_with_quick();
     no_ident_comes_twice();

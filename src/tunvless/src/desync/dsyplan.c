@@ -16,7 +16,7 @@
 struct mods {
     int32_t seq, ts;
     uint8_t md5, ts_up, ip_id, stage;
-    uint16_t repeats;
+    uint16_t repeats, urgent;
     struct dsy_odd odd;
 };
 
@@ -39,6 +39,7 @@ static int emit(struct dsy_plan *o, size_t at, size_t len, uint32_t off, const s
         .ip_id = m->ip_id,
         .rep = m->repeats,
         .odd = m->odd,
+        .urgent = m->urgent,
     };
     return 0;
 }
@@ -222,14 +223,43 @@ static int range(struct dsy_plan *o, const struct dsy_stage *s, const struct dsy
     return piece(o, d, d_at, from, to + 1, &f, m);
 }
 
+static int with_urgent_byte(struct dsy_plan *o, const struct dsy_stage *s, const struct dsy_hello *h, struct mods *m) {
+    uint8_t *to = o->buf + o->used;
+    size_t at = 0;
+    m->urgent = 1;
+    if (!strcmp(s->urp, "e")) at = h->end;
+    else if (strcmp(s->urp, "b") && !dsy_pos(h, s->urp, &at)) return 0;
+    if (strcmp(s->urp, "b")) m->urgent = (uint16_t)(at + 2);
+    if (h->end + 1 > sizeof o->buf - o->used) return give_up(o, DSY_SKIP_BUFFER);
+    memcpy(to, h->b, at);
+    to[at] = s->oob;
+    memcpy(to + at + 1, h->b + at, h->end - at);
+    o->used += h->end + 1;
+    o->oob = (uint8_t)(o->n + 1);
+    return emit(o, (size_t)(to - o->buf), h->end + 1, 0, m);
+}
+
+int dsy_in_handshake(const struct dsy_stage *s) {
+    return s->kind == DSY_SYNDATA || s->kind == DSY_WSSIZE || s->kind == DSY_SEND || s->kind == DSY_PKTMOD;
+}
+
+int dsy_own_handshake(const struct dsy_profile *p) {
+    for (int i = 0; i < p->nstages; i++)
+        if (dsy_in_handshake(&p->stage[i])) return 1;
+    return 0;
+}
+
 static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *o) {
+    int narrow = 0;
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
-        struct mods m = {s->tcp_seq, s->tcp_ts, s->tcp_md5, s->ts_up, s->ip_id, (uint8_t)(i + 1), s->repeats ? s->repeats : 1, s->odd};
+        struct mods m = {s->tcp_seq, s->tcp_ts, s->tcp_md5, s->ts_up, s->ip_id, (uint8_t)(i + 1), s->repeats ? s->repeats : 1, 0, s->odd};
         struct dsy_hello dh = *h;
         const uint8_t *d = h->b;
         size_t dn = h->end, d_at = NO_AT;
         int handled = 0, r;
+        if (s->kind == DSY_WSSIZE && s->wsize) narrow = i + 1;
+        if (dsy_in_handshake(s)) continue;
         if (s->blob[0]) {
             if (blob(o, h, s->blob, s->sni, s->mods, s->share, &d_at, &dn)) return -1;
             d = o->buf + d_at;
@@ -253,6 +283,10 @@ static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct d
         case DSY_TCPSEG:
             r = range(o, s, h, &dh, d, dn, d_at, &m);
             break;
+        case DSY_OOB:
+            r = with_urgent_byte(o, s, h, &m);
+            handled = o->oob != 0;
+            break;
         case DSY_DROP:
             handled = 1;
             r = 0;
@@ -263,13 +297,18 @@ static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct d
         if (r) return r;
         if (handled && !s->nodrop) o->dropped = 1;
     }
+    if (narrow && !o->dropped) {
+        const struct mods own = {.stage = (uint8_t)narrow, .repeats = 1, .ip_id = DSY_ID_NONE};
+        o->dropped = 1;
+        return piece(o, h->b, NO_AT, 0, h->end, &none, &own);
+    }
     return 0;
 }
 
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out) {
     out->n = 0;
     out->used = 0;
-    out->dropped = out->skip = out->nshared = 0;
+    out->dropped = out->skip = out->nshared = out->oob = 0;
     if (plan(h, p, out) == 0) return 0;
     out->n = 0;
     out->used = 0;
@@ -359,6 +398,11 @@ static int takes_packet(struct server *v, const struct dsy_pkt *k, const uint8_t
     struct dsy_odd odd = k->odd;
     if (old_ack) odd.ack = 0;
     if (k->md5 || dsy_odd_dropped(&odd) || v->seen - k->ts_delta > TS_SLACK) return 0;
+    if (k->urgent) {
+        if (v->next || v->nheld) return spoiled(v, k, 0);
+        v->next = v->reach = v->end;
+        return 0;
+    }
     for (uint32_t rel = 0; rel < k->len; rel += seg) {
         int64_t from = start + rel, to = from + (k->len - rel < seg ? k->len - rel : seg), bad;
         if (to < 0 || from >= DSY_SERVER_WINDOW || (old_ack && (checked || !from || from != v->next))) continue;

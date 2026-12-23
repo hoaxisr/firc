@@ -13,7 +13,7 @@ static char g_lost[1024];
 int dsystrat_find(enum dsy_proto p, const char *id) {
     (void)p;
     if (!strcmp(id, "none")) return 0;
-    if (!strcmp(id, "user:seven")) return 62;
+    if (!strcmp(id, "user:seven")) return 63;
     int n;
     char tail;
     if (sscanf(id, "golden:%d%c", &n, &tail) == 1 || sscanf(id, "quic:%d%c", &n, &tail) == 1) return n;
@@ -60,7 +60,7 @@ static void a_line_is_found_by_exact_name(void) {
     int t, q;
     check("exact: one line taken", 1, feed("cut7.test tcp=user:seven quic=quic:1\n\n", 1));
     check("exact: found", 1, look("cut7.test", &t, &q));
-    check("exact: tcp slot", 62, t);
+    check("exact: tcp slot", 63, t);
     check("exact: quic slot", 1, q);
     check("exact: a subdomain is not found", 0, look("www.cut7.test", &t, &q));
     check("exact: a prefix is not found", 0, look("cut7.tes", &t, &q));

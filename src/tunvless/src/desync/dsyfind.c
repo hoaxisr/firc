@@ -18,10 +18,10 @@
 #define CONTROL_TRIES 3
 #define CONTROL_PAUSE_MS 30000
 
-enum { MADE_CUTS = 18, MADE_FAKES = 125, MADE_HOSTS = 300, MADE_FAKES_CUTS = 2250, MADE_FAKED = 400, MADE_ODD = 10, MADE_REPEATS = 8 };
+enum { URGENT = 2, MADE_CUTS = 18, MADE_FAKES = 125, MADE_HOSTS = 300, MADE_FAKES_CUTS = 2250, MADE_FAKED = 400, MADE_ODD = 10, MADE_REPEATS = 8 };
 enum {
     MADE_N = MADE_CUTS + MADE_FAKES + MADE_HOSTS + MADE_FAKES_CUTS + MADE_FAKED + MADE_ODD + MADE_REPEATS,
-    RAW_N = DSYF_CATALOGUE_N + MADE_N,
+    RAW_N = URGENT + DSYF_CATALOGUE_N + MADE_N,
 };
 
 static const char *const cutters[] = {"multisplit", "multidisorder"};
@@ -38,6 +38,7 @@ static const char *const fakes[] = {
     "fake:blob=fake_default_tls:$:tls_mod=rnd,dupsid,padencap",
 };
 static const char *const hosts[HOSTS] = {"", "midhost=midsld:", "nofake1:", "nofake2:", "nofake1:midhost=midsld:", "nofake2:midhost=midsld:"};
+static const char *const urgent[URGENT] = {"oob:urp=midsld", "oob:urp=b"};
 static const char *const odd[] = {
     "tcpseg:pos=0,-1:seqovl=1 drop",
     "multisplit:pos=10:seqovl=1",
@@ -89,6 +90,11 @@ static void fool_name(size_t i, char out[32]) {
 static int make_stages(size_t i, char *out, size_t cap, char fool[32]) {
     size_t f, v, p;
     fool[0] = 0;
+    if (i < URGENT) {
+        snprintf(out, cap, "%s", urgent[i]);
+        return 1;
+    }
+    i -= URGENT;
     if (i < DSYF_CATALOGUE_N) {
         snprintf(out, cap, "%s", dsyf_catalogue[i]);
         return 1;
@@ -145,7 +151,7 @@ static int make_stages(size_t i, char *out, size_t cap, char fool[32]) {
 static int make(size_t i, char *out, size_t cap) {
     char stages[DSYF_TEXT_MAX], fool[32];
     int quick = make_stages(i, stages, sizeof stages, fool);
-    size_t n = 0;
+    size_t n = i < URGENT ? (size_t)snprintf(out, cap, "--in-range=-s1 ") : 0;
     for (const char *p = stages; *p; p++) {
         char one[2] = {*p, 0};
         const char *add = *p == '$' ? fool : one;
@@ -174,7 +180,7 @@ static uint64_t family_hash(const struct dsy_profile *p) {
     struct dsy_profile f = *p;
     for (int i = 0; i < f.nstages; i++) {
         struct dsy_stage *s = &f.stage[i];
-        s->pos[0] = 0;
+        s->pos[0] = s->urp[0] = 0;
         if (strcmp(s->seqovl, "0")) snprintf(s->seqovl, sizeof s->seqovl, "%s", s->seqovl[0] ? "1" : "");
         s->repeats = 1;
         s->tcp_seq = s->tcp_seq != 0;
@@ -195,7 +201,9 @@ static size_t family_of(struct dsyf *f, uint64_t hash) {
 
 static int in_turn(const void *a, const void *b) {
     const struct item *x = a, *y = b;
-    return x->turn != y->turn ? (x->turn < y->turn ? -1 : 1) : (x->family > y->family) - (x->family < y->family);
+    if (x->turn != y->turn) return x->turn < y->turn ? -1 : 1;
+    if (x->family != y->family) return x->family < y->family ? -1 : 1;
+    return x->raw < y->raw ? -1 : 1;
 }
 
 static void sort_out(struct dsyf *f, uint64_t *idents, struct dsy_user *u) {
@@ -212,7 +220,7 @@ static void sort_out(struct dsyf *f, uint64_t *idents, struct dsy_user *u) {
         if (k < f->n) continue;
         idents[f->n] = u->ident;
         k = family_of(f, family_hash(&u->prof));
-        f->item[f->n++] = (struct item){(uint16_t)raw, f->family[k].turns++, (uint16_t)k};
+        f->item[f->n++] = (struct item){(uint16_t)raw, raw < URGENT ? 0 : f->family[k].turns++, (uint16_t)k};
         f->family[k].left++;
     }
     if (!part) part = f->n;

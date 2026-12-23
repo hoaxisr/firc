@@ -535,6 +535,7 @@ stop_tun
 ip netns exec dsd-s iptables -A INPUT -p tcp --dport 443 -m length --length 100:65535 -j REJECT --reject-with tcp-reset \
     || skip "iptables REJECT"
 rm -f "$tmp/memrej.bin"
+"$PRE" "$tmp/memrej.bin" dsd.test 62:f || skip "preload memrej"
 : >"$tmp/tun.log"
 start_tun "$tmp/memrej.bin"
 start_peer finclose
@@ -2172,7 +2173,7 @@ for ttl in 56 64; do
         check "the_distance_to_the_server: the decoy dies two hops before a far one" "user:guess win 1" \
             "$(sed -nE 's/^tunvless\[debug\]: desync hops56\.test: strategy ([^ ]+ (win|loss)).*/\1/p' "$tmp/tun.log") $(died)"
     else
-        check "the_distance_to_the_server: another strategy goes to a near one" "golden:1 win 0" \
+        check "the_distance_to_the_server: another strategy goes to a near one" "silver:17 win 0" \
             "$(sed -nE 's/^tunvless\[debug\]: desync hops64\.test: strategy ([^ ]+ (win|loss)).*/\1/p' "$tmp/tun.log") $(died)"
         for n in 1 2 3 4 5 6; do srv_late near$n.test 0 >/dev/null; done
         sleep 0.5

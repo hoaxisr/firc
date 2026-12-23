@@ -34,8 +34,42 @@ static uint16_t finish(uint32_t s) {
     return (uint16_t)~s;
 }
 
+static size_t syn_options(const struct dsy_tuple *t, int ts_up, uint8_t *o) {
+    uint8_t ts[TS_OPT - 2] = {8, 10};
+    size_t n = 0;
+    put32(ts + 2, t->tsval);
+    if (t->ts_ok && ts_up) {
+        memcpy(o, ts, sizeof ts);
+        n = sizeof ts;
+    }
+    o[n++] = 2;
+    o[n++] = 4;
+    put16(o + n, t->syn_mss);
+    n += 2;
+    if (t->ts_ok || t->sack) {
+        if (!t->ts_ok) o[n++] = 1, o[n++] = 1;
+        o[n++] = t->sack ? 4 : 1;
+        o[n++] = t->sack ? 2 : 1;
+    }
+    if (t->ts_ok && !ts_up) {
+        memcpy(o + n, ts, sizeof ts);
+        n += sizeof ts;
+    }
+    if (t->scaled) {
+        o[n++] = 1;
+        o[n++] = 3;
+        o[n++] = 3;
+        o[n++] = t->scale;
+    }
+    return n;
+}
+
 size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8_t *payload, uint16_t len, uint32_t rel, uint8_t *out, size_t cap) {
-    size_t optlen = (t->ts_ok ? TS_OPT : 0) + (p->md5 ? MD5_OPT : 0);
+    uint8_t syn[TS_OPT + 8];
+    struct dsy_tuple late = *t;
+    late.tsval += (uint32_t)p->ts_delta;
+    size_t own = t->syn_mss ? syn_options(&late, p->ts_up, syn) : t->ts_ok ? TS_OPT : 0;
+    size_t optlen = own + (p->md5 ? MD5_OPT : 0);
     size_t total = IPH + TCPH + optlen + len;
     if (cap < total) return 0;
     uint8_t *ip = out, *tcp = out + IPH, *o = tcp + TCPH;
@@ -59,7 +93,17 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
     tcp[13] = (uint8_t)((t->flags & ~p->odd.unset) | (rel ? p->odd.set & ~DSY_URG : p->odd.set));
     put16(tcp + 14, t->window);
 
-    if (t->ts_ok) {
+    if (p->urgent) {
+        uint32_t at = p->urgent - 1u;
+        if (at ? at > rel && at <= rel + len : !rel) {
+            tcp[13] |= DSY_URG;
+            put16(tcp + 18, at ? at - rel : 0);
+        }
+    }
+    if (t->syn_mss) {
+        memcpy(o, syn, own);
+        o += own;
+    } else if (t->ts_ok) {
         uint8_t *ts = o + (p->ts_up ? 0 : 2), *nop = o + (p->ts_up ? 10 : 0);
         ts[0] = 8;
         ts[1] = 10;
@@ -73,7 +117,7 @@ size_t dsy_frame(const struct dsy_tuple *t, const struct dsy_pkt *p, const uint8
         o[1] = 18;
         if (os_rand_seed(o + 2, 16) != 0) memset(o + 2, 0xa5, 16);
     }
-    memcpy(tcp + TCPH + optlen, payload, len);
+    if (len) memcpy(tcp + TCPH + optlen, payload, len);
 
     size_t tl = total - IPH;
     uint32_t ph = sum16(ip + 12, 8, 0) + 6 + (uint32_t)tl;

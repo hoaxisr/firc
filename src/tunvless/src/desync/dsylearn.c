@@ -19,6 +19,7 @@
 #include "dsycat.h"
 #include "dsyflow.h"
 #include "dsygolden.h"
+#include "dsyhs.h"
 #include "dsylprobe.h"
 #include "dsystrat.h"
 #include "dsytry.h"
@@ -210,6 +211,10 @@ static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, u
     pthread_mutex_unlock(&l->mu);
 }
 
+static void unopened(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id) {
+    if (record_if_current(l, j, id, 0, 0, "connect", 0)) log_verdict(j, id, "loss", "connect", 0);
+}
+
 static int is_stale(struct dsyl_state *l, const struct dsyl_job *j) {
     pthread_mutex_lock(&l->mu);
     int stale = j->gen != l->gen;
@@ -238,11 +243,20 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         free(qb);
         return -1;
     }
-    int fd = -1, cfail = 0, won = 0;
+    int fd = -1, cfail = 0, won = 0, opened = 0, answers = 0;
+    uint8_t unheard = 0;
     struct dsy_dialed at = {0};
     char h[DSYMEM_HOST_MAX + 1], sid[48];
     for (int i = 0; i < n && !stopping(l); i++) {
         uint8_t id = order[i];
+        struct dsy_profile prof;
+        if (!quic && id && dsystrat_tcp(id, &prof) != 0) continue;
+        int opens = !quic && id && dsy_own_handshake(&prof);
+        int ask = opens && unheard && !answers;
+        if (fd >= 0 && (opens || opened)) {
+            close(fd);
+            fd = -1;
+        }
         if (fd < 0) {
             if (dsyl_bucket_wait(l->efd, &l->mu, &l->bucket) < 0) break;
             if (is_stale(l, j)) {
@@ -250,21 +264,38 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 break;
             }
             uint64_t t0 = dsyt_now_ms();
-            int err = dsyt_dial(l->efd, quic, j->addr, j->port, dsystrat_reads_ttl(), &at, &fd);
+            int err = dsyt_dial(l->efd, quic, j->addr, j->port, dsystrat_reads_ttl(), opens && !ask ? &prof : NULL, &at, &fd);
+            opened = opens && !ask;
             if (err == EINTR) break;
             if (err) {
                 const char *why = dsycat_dial_reason(err);
                 fprintf(stderr, "tunvless[debug]: desync %s: learner dial failed (%s) in %llu ms\n",
                         safe_host(j->name, h, sizeof h), why ? why : "local", (unsigned long long)(dsyt_now_ms() - t0));
+                if (opened) {
+                    if (!why) skipped_if_current(l, j, id, 1);
+                    else if (answers) unopened(l, j, id);
+                    else unheard = id;
+                    continue;
+                }
                 if (!why) {
                     won = -1;
                     break;
                 }
                 record_if_current(l, j, 0, 0, (uint32_t)(dsyt_now_ms() - t0), why, 1);
                 if (++cfail == 2) break;
+                if (ask) i--;
                 continue;
             }
             cfail = 0;
+            answers |= !opened;
+            if (answers && unheard) {
+                unopened(l, j, unheard);
+                unheard = 0;
+            }
+            if (ask) {
+                i--;
+                continue;
+            }
         }
         if (quic) {
             if (dsyl_quic_initials(j->name, &qb->qi, qb->init, qb->init_n) != 0) {
@@ -311,7 +342,6 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         }
         uint64_t t0 = dsyt_now_ms();
         const char *reason = "ok";
-        struct dsy_profile prof;
         int v;
         if (id == 0) {
             int sr = dsyt_send_all(l->efd, fd, hello->b, hello->n);
@@ -319,7 +349,6 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             v = sr == 0 ? 0 : -1;
             if (sr) reason = "play";
         } else {
-            if (dsystrat_tcp(id, &prof) != 0) continue;
             int rc = dsyl_play_bounded(fd, l->mark, &at, hello->b, hello->n, &prof);
             if (dsy_play_skipped(rc)) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",

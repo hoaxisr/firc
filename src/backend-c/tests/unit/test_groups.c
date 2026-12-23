@@ -3074,7 +3074,7 @@ TEST a_pin_whose_file_cannot_be_read_is_not_a_lost_pin(void) {
     ASSERT_EQ(500, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
     ASSERT_STR_EQ("could not read strategy user:own: Not a directory", or_none(jstr(out, "error")));
     cJSON_Delete(out);
-    ASSERT(strat_file_add("bad", "--lua-desync=oob:urp=1\n"));
+    ASSERT(strat_file_add("bad", "--lua-desync=rst:urp=1\n"));
     snprintf(body, sizeof(body), pinned, "bad");
     ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
     ASSERT_STR_EQ("strategy user:bad does not exist", or_none(jstr(out, "error")));

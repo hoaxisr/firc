@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "dsyblob.h"
+#include "dsycat.h"
 #include "dsyfind.h"
 #include "dsyflow.h"
 #include "dsylearn.h"
@@ -112,8 +113,8 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
     int fd = -1;
     *ms = 0;
     if (hello && dsyl_tls_hello(host, hello) == 0) {
-        int err = dsyt_dial(stop_fd, 0, addr, port, prof && dsyttl_wanted(prof), &at, &fd);
-        if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
+        int err = dsyt_dial(stop_fd, 0, addr, port, prof && dsyttl_wanted(prof), prof, &at, &fd);
+        if (err) end = err == EINTR ? DSY_TRY_STOPPED : prof && dsy_own_handshake(prof) && dsycat_dial_reason(err) ? DSY_TRY_LOST : DSY_TRY_NOCONN;
     }
     if (fd >= 0) {
         uint64_t t0 = dsyt_now_ms();
@@ -138,7 +139,7 @@ enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, cons
     struct dsy_dialed at = {0};
     int fd = -1;
     if (b && dsyl_quic_initials(host, &b->qi, b->init, b->init_n) == 0) {
-        int err = dsyt_dial(stop_fd, 1, addr, port, 0, &at, &fd);
+        int err = dsyt_dial(stop_fd, 1, addr, port, 0, NULL, &at, &fd);
         if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
     }
     if (fd >= 0) {

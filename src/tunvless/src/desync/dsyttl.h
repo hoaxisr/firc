@@ -6,7 +6,8 @@
 
 struct dsy_dialed {
     uint32_t connected, tsecr;
-    uint8_t ttl;
+    uint8_t ttl, own_ttl, ack_ttl;
+    uint16_t window;
 };
 
 int dsyttl_wanted(const struct dsy_profile *p);

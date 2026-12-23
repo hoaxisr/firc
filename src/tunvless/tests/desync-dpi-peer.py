@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import hashlib
 import os
+import select
 import socket
 import ssl
 import struct
@@ -146,6 +147,7 @@ segs = {}
 isn = {}
 pays = {}
 signed = set()
+urgent = set()
 seg_lock = threading.Lock()
 stop = threading.Event()
 exempt = os.environ.get("DSY_EXEMPT", "")
@@ -159,6 +161,17 @@ def covered(got, need):
         for i in range(max(r, 0), min(r + len(b), need)):
             have[i] = 1
     return all(have)
+
+
+def heard(got, data):
+    out = []
+    for r, b in got:
+        at = r - (1 << 32) if r >> 31 else r
+        lo = max(at, 0)
+        piece = b[lo - at:len(data) - at]
+        if piece and piece == data[lo:lo + len(piece)]:
+            out.append((lo, piece))
+    return out
 
 
 def alpn(hs):
@@ -213,7 +226,8 @@ def wire_verdict(name, rule, cport, need, data=b""):
     while True:
         with seg_lock:
             got = list(pays.get(cport, ()))
-        if covered(got, need) or time.time() >= end:
+            odd = cport in urgent
+        if covered(got if odd else heard(got, data), need) or time.time() >= end:
             break
         time.sleep(0.01)
     if rule == "sni-dpi":
@@ -268,24 +282,51 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
     return "answer"
 
 
+def primed(c, data):
+    near, far = socket.socketpair()
+    far.sendall(data)
+
+    def pump(a, b):
+        try:
+            while True:
+                d = a.recv(65536)
+                if not d:
+                    break
+                b.sendall(d)
+        except Exception:
+            pass
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+    c.settimeout(None)
+    for a, b in (c, far), (far, c):
+        threading.Thread(target=pump, args=(a, b), daemon=True).start()
+    return near
+
+
 def peek_hello(c):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import quicinit
     c.settimeout(5)
     end = time.time() + 5
+    read = b""
     while time.time() < end:
-        data = c.recv(65536, socket.MSG_PEEK)
+        if read or select.select([], [], [c], 0)[2]:
+            read += c.recv(65536)
+        data = read or c.recv(65536, socket.MSG_PEEK)
         if not data or data[0] != 0x16:
-            return "", b"", data or b""
+            return "", b"", data or b"", read
         hs, p = b"", 0
         while p + 5 <= len(data) and data[p] == 0x16:
             ln = struct.unpack("!H", data[p + 3:p + 5])[0]
             hs += data[p + 5:p + 5 + ln]
             p += 5 + ln
         if len(hs) >= 4 and len(hs) >= 4 + int.from_bytes(hs[1:4], "big"):
-            return quicinit.hello_sni(hs) or "", hs, data
+            return quicinit.hello_sni(hs) or "", hs, data, read
         time.sleep(0.01)
-    return "", b"", b""
+    return "", b"", b"", read
 
 
 def hello_end(data):
@@ -326,11 +367,14 @@ def capture():
                 isn[sport] = seq
                 pays.pop(sport, None)
                 signed.discard(sport)
+                urgent.discard(sport)
         if len(tcp) - doff > 0:
             with seg_lock:
                 segs[sport] = segs.get(sport, 0) + 1
                 if 19 in tcp_options(tcp):
                     signed.add(sport)
+                if tcp[13] & 0x20:
+                    urgent.add(sport)
                 if sport in isn:
                     pays.setdefault(sport, []).append(((seq - isn[sport] - 1) & 0xFFFFFFFF, bytes(tcp[doff:])))
     s.close()
@@ -415,8 +459,8 @@ def dpi(c):
     cport = c.getpeername()[1]
     time.sleep(0.7)
     with seg_lock:
-        n = segs.get(cport, 0)
-    if n >= 2:
+        cut = segs.get(cport, 0) >= 2 or cport in urgent
+    if cut:
         echo_tls(c)
     else:
         reset(c)
@@ -476,8 +520,8 @@ def rstcap(c):
     cport = c.getpeername()[1]
     time.sleep(0.9)
     with seg_lock:
-        n = segs.get(cport, 0)
-    if n == 1:
+        plain = segs.get(cport, 0) == 1 and cport not in urgent
+    if plain:
         print("PLAIN1 %d" % cport, flush=True)
     reset(c)
 
@@ -568,9 +612,9 @@ def answer_as(c, kind, greeting):
 def srv(c):
     src, cport = c.getpeername()[0], c.getpeername()[1]
     try:
-        name, hs, data = peek_hello(c)
+        name, hs, data, read = peek_hello(c)
     except Exception:
-        name, hs, data = "", b"", b""
+        name, hs, data, read = "", b"", b"", b""
     if os.environ.get("DSY_DUMP"):
         print("HELLO %s %s" % (src, data.hex()), flush=True)
     v = verdict(name, src, hs, cport, hello_end(data), data)
@@ -586,6 +630,8 @@ def srv(c):
         except Exception:
             pass
         return
+    if read:
+        c = primed(c, read)
     if v == "decoy":
         answer_a_decoy(c)
         return

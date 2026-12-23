@@ -72,6 +72,7 @@ static const struct row rows[DSY_BUILTIN_N] = {
     {7, "multisplit:blob=public_tls_pattern:tcp_seq=1000000:pos=2:nodrop:repeats=1", "multisplit:pos=1,midsld", "public_tls_pattern=assert(tls_mod(fake_default_tls,'sni=max.ru'),'experimental TLS SNI failed')"},
     {9, "hostfakesplit:host=9e1ca.test:tcp_md5:repeats=1", NULL, NULL},
     {10, "fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_seq=1000000:repeats=1", "multisplit:pos=1,midsld", NULL},
+    {11, "oob:urp=midsld", NULL, NULL},
 };
 
 int dsy_golden(int number, struct dsy_profile *p) {

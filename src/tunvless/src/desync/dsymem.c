@@ -444,6 +444,8 @@ static const struct entry *host_entry(struct dsy_mem *m, const struct keys *ks, 
 
 enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_LOST };
 
+static int in_turn(int i) { return i == 1 ? DSY_BUILTIN_N : i > 1 && i <= DSY_BUILTIN_N ? i - 1 : i; }
+
 static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
     uint8_t tier[DSY_MEM_MAX];
@@ -464,7 +466,8 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
         else if (id == 0 && tier[id] == TIER_REST) tier[id] = TIER_PLAIN;
     }
     int n = 0;
-    for (int id = 0; id <= top; id++) {
+    for (int i = 0; i <= top; i++) {
+        int id = in_turn(i);
         if (!dsystrat_has(p, id)) continue;
         int j = n++;
         while (j > 0 && (tier[all[j - 1]] > tier[id] || (tier[all[j - 1]] == tier[id] && w[all[j - 1]] < w[id]))) {

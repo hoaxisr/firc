@@ -41,6 +41,10 @@ programs. The packets were recorded from bol-van/zapret2 v1.0.9
 - the catalogue of zemidala/nfqws2-strategies, revision
   52899adb36322d0910116da807030c97428b23f4 (published without a license file).
 
+The packets in tests/dsy-udp-vectors.txt and tests/dsy-hs-vectors.txt, not part
+of the programs either, were recorded from the same bol-van/zapret2; their
+strategy lines are our own.
+
 The sample configurations in tests/dsy-pastes.txt, two of them also among the
 fuzz seeds of src/backend-c/tests/fuzz, are not part of the programs. They come
 from:

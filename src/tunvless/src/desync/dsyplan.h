@@ -38,13 +38,13 @@ struct dsy_pkt {
     int32_t seq_delta, ts_delta;
     uint8_t md5, ts_up, ip_id;
     struct dsy_odd odd;
-    uint16_t rep;
+    uint16_t rep, urgent;
 };
 
 struct dsy_plan {
     struct dsy_pkt pkt[DSY_PKTS_MAX];
     int n;
-    uint8_t dropped, skip, nshared;
+    uint8_t dropped, skip, nshared, oob;
     struct {
         uint16_t share;
         uint16_t at, n;
@@ -62,6 +62,8 @@ struct dsy_delivery {
 const char *dsy_odd_name(const struct dsy_odd *o);
 int dsy_pkt_bare(const struct dsy_pkt *k);
 int dsy_odd_dropped(const struct dsy_odd *o);
+int dsy_in_handshake(const struct dsy_stage *s);
+int dsy_own_handshake(const struct dsy_profile *p);
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out);
 uint16_t dsy_seg(uint32_t snd_mss, const struct dsy_pkt *p);
 int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, int ts_ok, uint32_t waited, struct dsy_delivery *out);

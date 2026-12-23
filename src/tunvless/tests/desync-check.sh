@@ -184,6 +184,16 @@ check "a_decoy_dies_two_hops_before_the_site: one each time" 3 "$(count dck-s IN
 ip netns exec dck-s iptables -D INPUT 1
 start_peer "quiet.test=silent-all,rutracker.org=sni-dpi"
 
+ip netns exec dck-s iptables -I INPUT -p tcp --syn --dport 443 -m length --length 76 -j DROP
+ip netns exec dck-s iptables -I INPUT -p tcp --syn --dport 443 -m hashlimit --hashlimit-name own --hashlimit-mode srcip,srcport \
+    --hashlimit-above 1/hour --hashlimit-burst 1 -j DROP || skip "iptables hashlimit"
+{ echo "site rutracker.org 104.21.32.39"; line 1 "--lua-desync=syndata $SPLIT"; line 2 "$SPLIT"; echo end; } >"$tmp/in"
+start_check
+check "a_site_that_drops_our_syn_is_not_opened_by_it" "cell 1 rutracker.org end 0 1" "$(grep '^cell 1 ' "$tmp/out" | tail -n 1)"
+check "a_site_that_drops_our_syn_is_not_opened_by_it: it answers the next strategy" "cell 2 rutracker.org end" \
+    "$(grep '^cell 2 ' "$tmp/out" | tail -n 1 | cut -d' ' -f1-4)"
+for n in 1 2; do ip netns exec dck-s iptables -D INPUT 1; done
+
 { echo "site quiet.test 10.76.0.2"; line 1 "$SPLIT"; echo end; } >"$tmp/in"
 for sig in TERM INT HUP; do
     start_behind

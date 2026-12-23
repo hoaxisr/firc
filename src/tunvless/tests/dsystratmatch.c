@@ -60,7 +60,7 @@ static int two_users(char *dir) {
     put(dir, "beta-2", "--lua-desync=multisplit:pos=1,9");
     put(dir, "alpha", "--lua-desync=multisplit:pos=7");
     put(dir, "Upper", "--lua-desync=multisplit:pos=3");
-    put(dir, "broken", "--lua-desync=oob:urp=1");
+    put(dir, "broken", "--lua-desync=rst:urp=1");
     return 0;
 }
 
@@ -71,15 +71,16 @@ static void ids_of_every_kind(void) {
         return;
     }
     check("load two users", 2, dsystrat_load_dir(dir));
-    check("strategies of both protocols", 64, dsystrat_count());
+    check("strategies of both protocols", 65, dsystrat_count());
     check_str("tcp 0", "none", id_of(DSY_TCP, 0));
     check_str("tcp 1", "golden:1", id_of(DSY_TCP, 1));
     check_str("tcp 45", "golden:45", id_of(DSY_TCP, 45));
     check_str("tcp 46", "silver:1", id_of(DSY_TCP, 46));
     check_str("tcp 61", "silver:16", id_of(DSY_TCP, 61));
-    check_str("tcp 62", "user:alpha", id_of(DSY_TCP, 62));
-    check_str("tcp 63", "user:beta-2", id_of(DSY_TCP, 63));
-    check_str("tcp 64", "<refused>", id_of(DSY_TCP, 64));
+    check_str("tcp 62", "silver:17", id_of(DSY_TCP, 62));
+    check_str("tcp 63", "user:alpha", id_of(DSY_TCP, 63));
+    check_str("tcp 64", "user:beta-2", id_of(DSY_TCP, 64));
+    check_str("tcp 65", "<refused>", id_of(DSY_TCP, 65));
     check_str("tcp -1", "<refused>", id_of(DSY_TCP, -1));
     check_str("quic 0", "none", id_of(DSY_QUIC, 0));
     check_str("quic 1", "quic:1", id_of(DSY_QUIC, 1));
@@ -95,10 +96,11 @@ static void ids_of_every_kind(void) {
     check("find golden:45", 45, dsystrat_find(DSY_TCP, "golden:45"));
     check("find silver:1", 46, dsystrat_find(DSY_TCP, "silver:1"));
     check("find silver:16", 61, dsystrat_find(DSY_TCP, "silver:16"));
-    check("find user:alpha", 62, dsystrat_find(DSY_TCP, "user:alpha"));
-    check("find user:beta-2", 63, dsystrat_find(DSY_TCP, "user:beta-2"));
+    check("find silver:17", 62, dsystrat_find(DSY_TCP, "silver:17"));
+    check("find user:alpha", 63, dsystrat_find(DSY_TCP, "user:alpha"));
+    check("find user:beta-2", 64, dsystrat_find(DSY_TCP, "user:beta-2"));
     const char *bad_tcp[] = {"golden:0", "golden:46", "golden:01", "golden:+1", "golden:", "golden:1x",
-                             "silver:0", "silver:17", "user:gamma", "user:", "user:Upper", "user:broken",
+                             "silver:0", "silver:18", "user:gamma", "user:", "user:Upper", "user:broken",
                              "Golden:1", "quic:1", "none ", "", "golden:4294967297"};
     for (size_t i = 0; i < sizeof bad_tcp / sizeof bad_tcp[0]; i++) {
         char what[80];
@@ -133,13 +135,13 @@ static void profiles_by_slot(void) {
     check("slot 46 plays", 0, dsystrat_tcp(46, &p));
     dsy_golden(46, &g);
     check_mem("slot 46 is Silver 1", &g, &p, sizeof g);
-    check("slot 62 plays", 0, dsystrat_tcp(62, &p));
-    check("slot 62 one stage", 1, p.nstages);
-    check("slot 62 multisplit", DSY_MULTISPLIT, p.stage[0].kind);
-    check_str("slot 62 cuts at 7", "7", p.stage[0].pos);
     check("slot 63 plays", 0, dsystrat_tcp(63, &p));
-    check_str("slot 63 cuts at 1 and 9", "1,9", p.stage[0].pos);
-    check("slot 64 is refused", -1, dsystrat_tcp(64, &p));
+    check("slot 63 one stage", 1, p.nstages);
+    check("slot 63 multisplit", DSY_MULTISPLIT, p.stage[0].kind);
+    check_str("slot 63 cuts at 7", "7", p.stage[0].pos);
+    check("slot 64 plays", 0, dsystrat_tcp(64, &p));
+    check_str("slot 64 cuts at 1 and 9", "1,9", p.stage[0].pos);
+    check("slot 65 is refused", -1, dsystrat_tcp(65, &p));
     check("slot -1 is refused", -1, dsystrat_tcp(-1, &p));
     drop(dir);
 }
@@ -156,14 +158,14 @@ static void a_reload_replaces_the_users(void) {
     snprintf(path, sizeof path, "%s/alpha", dir);
     unlink(path);
     check("reload one user", 1, dsystrat_load_dir(dir));
-    check("reload count", 63, dsystrat_count());
-    check_str("reload slot 62", "user:beta-2", id_of(DSY_TCP, 62));
-    check_str("reload slot 63 gone", "<refused>", id_of(DSY_TCP, 63));
-    check("reload slot 63 does not play", -1, dsystrat_tcp(63, &p));
+    check("reload count", 64, dsystrat_count());
+    check_str("reload slot 63", "user:beta-2", id_of(DSY_TCP, 63));
+    check_str("reload slot 64 gone", "<refused>", id_of(DSY_TCP, 64));
+    check("reload slot 64 does not play", -1, dsystrat_tcp(64, &p));
     check("reload find alpha", -1, dsystrat_find(DSY_TCP, "user:alpha"));
     check("missing dir loads none", 0, dsystrat_load_dir("/nonexistent/dsystrat"));
-    check("missing dir count", 62, dsystrat_count());
-    check("missing dir slot 62 does not play", -1, dsystrat_tcp(62, &p));
+    check("missing dir count", 63, dsystrat_count());
+    check("missing dir slot 63 does not play", -1, dsystrat_tcp(63, &p));
     check("NULL dir loads none", 0, dsystrat_load_dir(NULL));
     char file[300];
     snprintf(file, sizeof file, "%s/beta-2", dir);
@@ -171,7 +173,7 @@ static void a_reload_replaces_the_users(void) {
     errno = 0;
     check("a file in place of the dir is not read", -1, dsystrat_load_dir(file));
     check("a file in place of the dir says why", ENOTDIR, errno);
-    check("a dir not read leaves the built-ins only", 62, dsystrat_count());
+    check("a dir not read leaves the built-ins only", 63, dsystrat_count());
     drop(dir);
 }
 
@@ -184,15 +186,15 @@ static void quic_files_are_quic_strategies(void) {
     }
     put(dir, "better", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6");
     check("quic files: three strategies", 3, dsystrat_load_dir(dir));
-    check_str("quic files: the id", "user:better", id_of(DSY_QUIC, 64));
-    check_str("quic files: no tls id", "<refused>", id_of(DSY_TCP, 64));
-    check_str("quic files: a tls file has no quic id", "<refused>", id_of(DSY_QUIC, 62));
-    check("quic files: found for quic", 64, dsystrat_find(DSY_QUIC, "user:better"));
+    check_str("quic files: the id", "user:better", id_of(DSY_QUIC, 65));
+    check_str("quic files: no tls id", "<refused>", id_of(DSY_TCP, 65));
+    check_str("quic files: a tls file has no quic id", "<refused>", id_of(DSY_QUIC, 63));
+    check("quic files: found for quic", 65, dsystrat_find(DSY_QUIC, "user:better"));
     check("quic files: not found for tls", -1, dsystrat_find(DSY_TCP, "user:better"));
     check("quic files: a tls file is not found for quic", -1, dsystrat_find(DSY_QUIC, "user:alpha"));
-    check("quic files: nothing to play on tls", -1, dsystrat_tcp(64, &p));
-    check("quic files: the profile", 6, dsystrat_quic(64) ? dsystrat_quic(64)->stage[0].repeats : -1);
-    check("quic files: no profile of a tls file", 1, dsystrat_quic(62) == NULL && dsystrat_quic(24) == NULL && dsystrat_quic(65) == NULL);
+    check("quic files: nothing to play on tls", -1, dsystrat_tcp(65, &p));
+    check("quic files: the profile", 6, dsystrat_quic(65) ? dsystrat_quic(65)->stage[0].repeats : -1);
+    check("quic files: no profile of a tls file", 1, dsystrat_quic(63) == NULL && dsystrat_quic(24) == NULL && dsystrat_quic(66) == NULL);
     drop(dir);
 }
 
@@ -210,9 +212,9 @@ static void at_most_8_quic_files(void) {
     }
     put(dir, "tls", "--lua-desync=multisplit:pos=1");
     check("9 quic files and one of tls load 9", 9, dsystrat_load_dir(dir));
-    check("the eighth is in", 69, dsystrat_find(DSY_QUIC, "user:q07"));
+    check("the eighth is in", 70, dsystrat_find(DSY_QUIC, "user:q07"));
     check("the ninth is not", -1, dsystrat_find(DSY_QUIC, "user:q08"));
-    check("the tls one behind it is", 70, dsystrat_find(DSY_TCP, "user:tls"));
+    check("the tls one behind it is", 71, dsystrat_find(DSY_TCP, "user:tls"));
     drop(dir);
 }
 
@@ -230,8 +232,8 @@ static void at_most_32_users(void) {
     }
     check("33 files load 32", 32, dsystrat_load_dir(dir));
     check("the count is the memory size", DSY_MEM_MAX, dsystrat_count());
-    check("memory size", 94, DSY_MEM_MAX);
-    check_str("slot 93", "user:s31", id_of(DSY_TCP, 93));
+    check("memory size", 95, DSY_MEM_MAX);
+    check_str("slot 94", "user:s31", id_of(DSY_TCP, 94));
     check("find s32", -1, dsystrat_find(DSY_TCP, "user:s32"));
     drop(dir);
 }
@@ -246,16 +248,16 @@ static void idents(void) {
     struct dsy_user u;
     struct dsy_profile g;
     check("parse alpha", 0, dsy_user_parse("--lua-desync=multisplit:pos=7", &u));
-    check("user ident is its parse ident", 1, dsystrat_ident(62) == u.ident);
+    check("user ident is its parse ident", 1, dsystrat_ident(63) == u.ident);
     dsy_golden(1, &g);
     check("golden ident", 1, dsystrat_ident(1) == dsy_profile_ident(&g));
     dsy_golden(61, &g);
     check("silver ident", 1, dsystrat_ident(61) == dsy_profile_ident(&g));
     check("none has no ident", 1, dsystrat_ident(0) == 0);
-    check("past the users no ident", 1, dsystrat_ident(64) == 0);
+    check("past the users no ident", 1, dsystrat_ident(65) == 0);
     int distinct = 1;
-    for (int a = 1; a < 64; a++)
-        for (int b = a + 1; b < 64; b++)
+    for (int a = 1; a < 65; a++)
+        for (int b = a + 1; b < 65; b++)
             if (dsystrat_ident(a) == dsystrat_ident(b) || dsystrat_ident(a) == 0) distinct = 0;
     check("every slot ident differs", 1, distinct);
     drop(dir);
@@ -273,9 +275,9 @@ static void strategy_with_a_file_loads_when_the_file_is_there(void) {
     files_put(files, "own.bin", "abc", 3);
     dsy_files_from(files);
     check("with the file", 2, dsystrat_load_dir(dir));
-    check("with the file: find", 62, dsystrat_find(DSY_TCP, "user:own"));
+    check("with the file: find", 63, dsystrat_find(DSY_TCP, "user:own"));
     check("parse", 0, dsy_user_parse("--lua-desync=fake:blob=0x616263:tcp_md5 --lua-desync=multisplit:pos=2", &u));
-    check("the identity is that of the bytes", 1, dsystrat_ident(62) == u.ident);
+    check("the identity is that of the bytes", 1, dsystrat_ident(63) == u.ident);
     dsy_files_from(NULL);
     files_drop(dir);
     files_drop(files);
@@ -296,11 +298,11 @@ static void unreadable_files_directory_is_an_error_not_no_files(void) {
     snprintf(file, sizeof file, "%s/own.bin", files);
     dsy_files_from(file);
     check("a file in place of the directory", ENOTDIR, load_errno(dir));
-    check("what can run is loaded", 62, dsystrat_find(DSY_TCP, "user:plain"));
+    check("what can run is loaded", 63, dsystrat_find(DSY_TCP, "user:plain"));
     check("what cannot be judged is not", -1, dsystrat_find(DSY_TCP, "user:own"));
     dsy_files_from(files);
     check("the directory", 0, load_errno(dir));
-    check("both are loaded", 63, dsystrat_find(DSY_TCP, "user:plain"));
+    check("both are loaded", 64, dsystrat_find(DSY_TCP, "user:plain"));
     unlink(file);
     dsy_files_from(files);
     check("a missing file is no error", 0, load_errno(dir));
@@ -318,7 +320,7 @@ static void strategy_that_cannot_be_read_is_an_error(void) {
     files_make(dir);
     put(dir, "plain", "--lua-desync=multisplit:pos=7");
     check("symlink", 0, symlink("plain", files_path(dir, "link")));
-    put(dir, "wrong", "--lua-desync=oob:urp=1");
+    put(dir, "wrong", "--lua-desync=rst:urp=1");
     check("a refused text and a symlink are none", 0, load_errno(dir));
     reads_fail = 1;
     check("a failed read", EIO, load_errno(dir));

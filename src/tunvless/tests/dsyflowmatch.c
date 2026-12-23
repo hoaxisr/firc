@@ -187,7 +187,7 @@ static struct dsy_profile parsed(const char *text) {
 static int play(const char *text) {
     struct dsy_profile p = parsed(text);
     errno = 0;
-    return dsy_play(FD, 7, &(struct dsy_dialed){k.connected, k.tsecr, k.in}, flight, flight_n, &p);
+    return dsy_play(FD, 7, &(struct dsy_dialed){.connected = k.connected, .tsecr = k.tsecr, .ttl = k.in}, flight, flight_n, &p);
 }
 
 static void grow_hello(size_t pad, int name_last) {

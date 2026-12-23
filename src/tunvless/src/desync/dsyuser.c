@@ -70,7 +70,7 @@ struct stage {
     size_t def[DSY_STAGE_DEFS];
     int number, ndef;
     uint32_t params;
-    uint8_t rotation, hello, own, ranged, early, quic, late;
+    uint8_t rotation, hello, own, ranged, syn, ack, quic, late;
 };
 
 struct section {
@@ -576,7 +576,7 @@ static int is_list(const struct paste *c, size_t first, size_t last, int excerpt
 }
 
 static int survey(struct paste *c, size_t first, struct section *s) {
-    struct stage now = {.hello = 1, .own = 1, .quic = 1};
+    struct stage now = {.hello = 1, .own = 1, .quic = 1, .syn = 1, .ack = 1};
     int answers = 1;
     size_t i = first;
     *s = (struct section){.first = first, .st = c->nst, .rot = SIZE_MAX, .qrot = SIZE_MAX};
@@ -601,7 +601,8 @@ static int survey(struct paste *c, size_t first, struct section *s) {
             if (range_read(o->v, &range)) break;
             now.ranged = !range_holds(&range, "hello");
             now.late = !meets_datagrams(&range, 0);
-            now.early = range_holds(&range, "syn") || range_holds(&range, "ack");
+            now.syn = (uint8_t)range_holds(&range, "syn");
+            now.ack = (uint8_t)range_holds(&range, "ack");
             break;
         case O_IN:
             range_read(o->v, &range);
@@ -704,7 +705,7 @@ static void take_quic(struct paste *c, struct section *s) {
     for (size_t i = s->st; i < s->nst; i++) {
         c->st[i].hello = c->st[i].quic;
         c->st[i].ranged = c->st[i].late;
-        c->st[i].own = c->st[i].early = 0;
+        c->st[i].own = c->st[i].syn = c->st[i].ack = 0;
     }
     s->rot = s->qrot;
 }
@@ -901,6 +902,8 @@ static int refuse_break(const struct dsy_profile *p, const int *at, const struct
     }
     s += got->stage - 1;
     to->stage = at[got->stage - 1];
+    if (s->kind == DSY_OOB)
+        return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "oob"), "oob sends the whole hello, a part of it was sent before");
     if (s->blob[0] && (s->tcp_ts || s->tcp_seq || s->tcp_md5 || dsy_odd_name(&s->odd)) &&
         (s->kind == DSY_HOSTFAKESPLIT || s->kind == DSY_FAKEDSPLIT || s->kind == DSY_FAKEDDISORDER))
         return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "blob=%.80s", s->blob), "blob=%.40s would reach the server as data",
@@ -975,7 +978,7 @@ static int changes_the_hello(const struct dsy_profile *p, const int *at, struct 
         if (rc) got = (struct dsy_delivery){.skip = r->plan.skip};
         else rc = dsy_plan_deliver(&r->plan, &r->h, REFERENCE_MSS, 1, 0, &got);
         if (got.skip == DSY_SKIP_SYSTEM) break;
-        acts = !rc && r->plan.n;
+        acts = !rc && (r->plan.n || dsy_own_handshake(&r->p));
         if (!rc || end) continue;
         first = got;
         end = reference_sizes[i];
@@ -1003,6 +1006,8 @@ static int out_of_window(const struct dsy_stage *s) {
 int dsy_decoy_may_arrive(const struct dsy_profile *p) {
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
+        if (s->kind == DSY_SYNDATA && strncmp(s->blob, "0x", 2)) return 1;
+        if (dsy_in_handshake(s)) continue;
         if ((s->odd.badsum || s->odd.ttl || s->odd.min) && !dropped_by_all(s) && !out_of_window(s)) return 1;
     }
     return 0;
@@ -1017,7 +1022,10 @@ static int has_other_protection(const struct dsy_profile *p, int stage, const in
 
 static void warn(const struct dsy_profile *p, const int *at, const struct dsy_say *to) {
     int badsum = 0, ttl = 0;
-    for (unsigned left = (1u << p->nstages) - 1; left;) {
+    unsigned left = (1u << p->nstages) - 1;
+    for (int i = 0; i < p->nstages; i++)
+        if (dsy_in_handshake(&p->stage[i])) left &= ~(1u << i);
+    while (left) {
         const struct dsy_stage *s;
         int far = -1, near;
         for (int i = 0; i < p->nstages; i++)
@@ -1035,6 +1043,29 @@ static void warn(const struct dsy_profile *p, const int *at, const struct dsy_sa
     if (ttl) dsy_note(to, DSY_NOTE_TTL, "%d", ttl);
 }
 
+static int fits_the_handshake(const struct dsy_stage *s, const struct dsy_say *to) {
+    enum { DATA_MAX = 1400, REPEATS_MAX = 20 };
+    const struct dsy_odd *o = &s->odd;
+    const char *hit = s->tcp_seq ? "tcp_seq" : s->tcp_ts && s->kind != DSY_PKTMOD ? "tcp_ts" : o->ack ? "tcp_ack" : o->set ? "tcp_flags_set" : o->unset ? "tcp_flags_unset" : NULL;
+    uint8_t *data;
+    size_t n = 0;
+    int rc;
+    if (s->kind == DSY_WSSIZE)
+        return s->wsize || s->scaled ? 0 : dsy_refuse(DSY_NO_VALUE, dsy_about(to, "wsize="), "wssize without wsize=");
+    if (s->kind == DSY_PKTMOD && (!o->ttl || hit || s->tcp_ts || s->tcp_md5 || s->ts_up || o->badsum || o->min))
+        return dsy_refuse(DSY_NO_HANDSHAKE, dsy_about(to, "pktmod"), "pktmod changes only the ip_ttl of the handshake's ACK");
+    if (o->min) return dsy_refuse(DSY_NO_HANDSHAKE, dsy_about(to, "ip_autottl"), "ip_autottl: the distance is not known before the first answer");
+    if (s->repeats > REPEATS_MAX) return dsy_refuse(DSY_NO_HANDSHAKE, dsy_about(to, "repeats"), "repeats=%u on the SYN, %d at most", s->repeats, REPEATS_MAX);
+    if (hit) return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "%s", hit), "%s on the SYN: the router would refuse the answer to it", hit);
+    if (s->kind != DSY_SYNDATA) return 0;
+    data = malloc(DSY_BLOB_MAX);
+    if (!data) return out_of_memory(to);
+    rc = dsy_blob(NULL, s->blob, s->sni, s->mods, data, DSY_BLOB_MAX, &n);
+    free(data);
+    if (!rc && n && n <= DATA_MAX) return 0;
+    return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob=%.80s", s->blob), "blob=%.60s: %zu bytes, one SYN takes 1 to %d", s->blob, n, DATA_MAX);
+}
+
 static int sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) {
     int r;
     if (!p || p->nstages < 1 || p->nstages > DSY_STAGES)
@@ -1045,9 +1076,14 @@ static int sane(const struct dsy_profile *p, const int *at, struct dsy_say *to) 
         struct dsy_odd odd;
         int fin;
         to->stage = at[i];
-        if (s->kind < DSY_FAKE || s->kind > DSY_DROP) return dsy_refuse(DSY_NO_FUNCTION, to, "unknown kind");
+        if (dsy_in_handshake(s)) {
+            r = fits_the_handshake(s, to);
+            if (r) return r;
+            continue;
+        }
+        if (s->kind < DSY_FAKE || (s->kind > DSY_DROP && s->kind != DSY_OOB)) return dsy_refuse(DSY_NO_FUNCTION, to, "unknown kind");
         if (s->kind == DSY_FAKE && !s->blob[0]) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob="), "fake without blob=");
-        if ((s->kind == DSY_MULTISPLIT || s->kind == DSY_MULTIDISORDER) && !s->blob[0] &&
+        if ((s->kind == DSY_MULTISPLIT || s->kind == DSY_MULTIDISORDER || s->kind == DSY_OOB) && !s->blob[0] &&
             (s->tcp_ts || s->tcp_seq || s->tcp_md5 || dsy_odd_name(&s->odd))) {
             const char *hit = s->tcp_ts ? "tcp_ts" : s->tcp_seq ? "tcp_seq" : s->tcp_md5 ? "tcp_md5" : dsy_odd_name(&s->odd);
             return dsy_refuse(DSY_NO_BREAKS, dsy_about(to, "%s", hit), "%s would hit the real segments", hit);
@@ -1189,6 +1225,20 @@ static int plays(const struct paste *c, const struct section *s, size_t i, int w
     return belongs(c, s, i, which) && !(c->st[i].rotation && (s->rot == SIZE_MAX || i <= s->rot));
 }
 
+static int opens(const struct stage *st, const struct dsy_say *to) {
+    static const char *const names[] = {"syndata", "wssize", "oob", "send", "pktmod"};
+    enum { SYNDATA, WSSIZE, OOB, SEND, PKTMOD, NONE };
+    int syn = st->own && st->syn, ack = st->own && st->ack, hello = st->hello && !st->ranged, i = 0, fits;
+    const char *call = st->o->v;
+    const struct opt *why = st->out ? st->out : st->payload;
+    while (i < NONE && (strlen(names[i]) != strcspn(call, ":") || strncmp(call, names[i], strlen(names[i])))) i++;
+    if (i == NONE || (!syn && !ack && !hello)) return 0;
+    if (hello && i >= SEND) return dsy_refuse(DSY_NO_FUNCTION, dsy_about(to, "%s", names[i]), "%s is not supported on the hello", names[i]);
+    fits = i == SYNDATA ? syn : i == SEND ? syn && !ack : i == PKTMOD ? ack && !syn : syn && ack && hello;
+    if (fits) return 1;
+    return dsy_refuse(DSY_NO_HANDSHAKE, about(to, why), "%s with %.60s is not supported", names[i], why->typed);
+}
+
 static int play(struct paste *c, const struct section *s, int which, struct dsy_say *to, struct dsy_profile *p) {
     const struct opt *left = NULL;
     enum dsy_proto proto = s->verdict > 0 ? DSY_QUIC : DSY_TCP;
@@ -1196,15 +1246,17 @@ static int play(struct paste *c, const struct section *s, int which, struct dsy_
     for (size_t i = s->st; i < s->nst; i++) {
         const struct stage *st = &c->st[i];
         struct dsy_stage one;
-        int r;
+        int r, opening;
         if (!plays(c, s, i, which)) continue;
         to->stage = ++count;
         if (count > STAGES_READ) return too_many(to);
         if (st->in)
             return dsy_refuse(DSY_NO_INCOMING, about(to, st->in), "--in-range=%.60s is not supported", st->in->v);
-        if (!st->hello || st->ranged) {
+        opening = proto == DSY_TCP ? opens(st, to) : 0;
+        if (opening < 0) return -1;
+        if (!opening && (!st->hello || st->ranged)) {
             const struct opt *why = st->hello ? st->out : st->payload;
-            if (st->own && (!st->ranged || st->early))
+            if (st->own && (!st->ranged || st->syn || st->ack))
                 return dsy_refuse(DSY_NO_HANDSHAKE, about(to, why), "--%s=%.60s is not supported",
                                   st->hello ? "out-range" : "payload", why->v);
             dsy_note(to, st->hello ? DSY_NOTE_SKIP_RANGE : DSY_NOTE_SKIP_PAYLOAD, "%s", why->v);

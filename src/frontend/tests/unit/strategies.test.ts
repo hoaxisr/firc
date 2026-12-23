@@ -513,6 +513,26 @@ describe("a strategy in words", () => {
       ],
       ["reverse", "", "куски в обратном порядке", "the pieces in reverse order"],
       ["hostlast", "", "кусок с именем сайта последним", "the piece with the site name goes last"],
+      [
+        "syndata",
+        "",
+        "данные в первом пакете соединения",
+        "data in the first packet of the connection",
+      ],
+      [
+        "syncopy",
+        "",
+        "поддельная копия первого пакета соединения",
+        "a decoy copy of the first packet of the connection",
+      ],
+      [
+        "ackhide",
+        "",
+        "пакет подтверждения соединения скрыт",
+        "the packet that confirms the connection is hidden",
+      ],
+      ["window", "", "сайт отвечает мелкими кусками", "the site answers in small pieces"],
+      ["urgent", "", "лишний срочный байт в запросе", "an extra urgent byte in the hello"],
     ]) {
       assert.strictEqual(ru1(kind, arg), russian);
       assert.strictEqual(en1(kind, arg), english);
@@ -558,7 +578,7 @@ describe("a strategy in words", () => {
 describe("the reason of a refusal", () => {
   const RU: [string, string, string][] = [
     ["incoming", "--in-range", "Меняет входящие пакеты. firc так не умеет"],
-    ["handshake", "syndata", "Меняет само установление соединения (syndata). firc так не умеет"],
+    ["handshake", "synack", "Меняет установление соединения так, как firc не умеет (synack)"],
     ["function", "luaexec", "Функция luaexec в firc не поддерживается"],
     ["argument", "ip_id=rnd", "Не подходит параметр ip_id=rnd"],
     ["file", "tls_sochi.bin", "Нужен файл tls_sochi.bin"],

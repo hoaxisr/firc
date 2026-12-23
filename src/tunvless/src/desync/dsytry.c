@@ -4,7 +4,6 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -12,6 +11,7 @@
 
 #include "dsyflow.h"
 #include "dsyhello.h"
+#include "dsyhs.h"
 #include "dsylprobe.h"
 #include "dsyudp.h"
 #include "dsyuser.h"
@@ -20,28 +20,8 @@
 
 enum { UNPROVEN = 2 };
 
-uint64_t dsyt_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
-int dsyt_wait(int stop_fd, int fd, short ev, int ms) {
-    struct pollfd p[2] = {{.fd = stop_fd, .events = POLLIN}, {.fd = fd, .events = ev}};
-    uint64_t due = dsyt_now_ms() + (uint64_t)(ms > 0 ? ms : 0);
-    for (;;) {
-        uint64_t now = dsyt_now_ms();
-        int left = now >= due ? 0 : (int)(due - now);
-        int r = poll(p, fd >= 0 ? 2 : 1, left);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) return 0;
-        if (p[0].revents) return -1;
-        if (r > 0 && fd >= 0 && p[1].revents) return 1;
-        if (left == 0) return 0;
-    }
-}
-
-int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl, struct dsy_dialed *at, int *fd_out) {
+int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl,
+              const struct dsy_profile *prof, struct dsy_dialed *at, int *fd_out) {
     *fd_out = -1;
     int fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno ? errno : EMFILE;
@@ -56,8 +36,11 @@ int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int re
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     memcpy(&a.sin_addr, addr, 4);
-    int err = 0, raw = read_ttl && !udp ? dsyttl_open(tr_sock_prepare, addr, port) : -1;
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+    int err = 0, own = prof && dsy_own_handshake(prof), raw = read_ttl && !udp && !own ? dsyttl_open(tr_sock_prepare, addr, port) : -1;
+    *at = (struct dsy_dialed){0};
+    if (own) {
+        err = dsyhs_connect(stop_fd, fd, prof, addr, port, tr_sock_prepare, DSYHS_MS, at);
+    } else if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
         err = errno;
         if (err == EINPROGRESS) {
             int w = dsyt_wait(stop_fd, fd, POLLOUT, DSYT_TRIAL_MS);
@@ -69,7 +52,7 @@ int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int re
             }
         }
     }
-    if (!udp) dsyttl_read(raw, fd, at);
+    if (!udp && !own) dsyttl_read(raw, fd, at);
     if (err) {
         close(fd);
         return err;

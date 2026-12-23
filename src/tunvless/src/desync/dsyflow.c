@@ -103,11 +103,15 @@ static uint16_t first_id(void) {
     return id ? id : 1;
 }
 
-static int queue_hello(int fd, const uint8_t *b, size_t len, size_t *queued) {
+static int queue_hello(int fd, const uint8_t *b, size_t len, size_t urgent, size_t *queued) {
     *queued = 0;
     if (set_int(fd, TCP_REPAIR, TCP_REPAIR_ON) < 0) return -1;
     if (set_int(fd, TCP_REPAIR_QUEUE, TCP_SEND_QUEUE) == 0) {
-        ssize_t k = write(fd, b, len);
+        ssize_t k = urgent ? send(fd, b, urgent, MSG_OOB | MSG_NOSIGNAL) : 0;
+        if (k == (ssize_t)urgent) {
+            ssize_t rest = write(fd, b + urgent, len - urgent);
+            k = rest < 0 ? -1 : k + rest;
+        }
         if (k > 0) *queued = (size_t)k;
         if (k >= 0 && (size_t)k < len) errno = ETIMEDOUT;
     }
@@ -130,6 +134,7 @@ struct wire {
     const struct dsy_dialed *at;
     struct sockaddr_in dst;
     const uint8_t *flight;
+    const struct dsy_plan *plan;
     size_t end, queued;
 };
 
@@ -142,7 +147,26 @@ static int put_wire(void *ctx, const uint8_t *frame, size_t n) {
 
 static int put_hello(void *ctx) {
     struct wire *w = ctx;
-    return queue_hello(w->fd, w->flight, w->end, &w->queued) < 0 || w->queued < w->end ? -1 : 0;
+    const struct dsy_pkt *k = w->plan->oob ? &w->plan->pkt[w->plan->oob - 1] : NULL;
+    size_t n = k ? k->len : w->end, urgent = !k ? 0 : k->urgent > 1 ? k->urgent - 1u : 1;
+    if (queue_hello(w->fd, k ? w->plan->buf + k->data : w->flight, n, urgent, &w->queued) < 0 || w->queued < n) return -1;
+    w->queued = w->end;
+    return 0;
+}
+
+static int put_ack(struct wire *w, const struct dsy_tuple *t) {
+    static const struct dsy_pkt bare = {.rep = 1};
+    struct dsy_tuple ack = *t;
+    uint8_t frame[80];
+    ack.flags = DSY_ACK;
+    ack.ttl = w->at->ack_ttl;
+    size_t n = dsy_frame(&ack, &bare, NULL, 0, 0, frame, sizeof frame);
+    return sendto(w->raw, frame, n, 0, (const struct sockaddr *)&w->dst, sizeof w->dst) < 0 ? -1 : 0;
+}
+
+static int show_again(const struct wire *w) {
+    int ttl = w->at->own_ttl;
+    return ttl ? setsockopt(w->fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) : 0;
 }
 
 static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_plan *plan, const struct dsy_hello *h) {
@@ -169,9 +193,9 @@ static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_p
     sl = sizeof w->dst;
     if (getpeername(w->fd, (struct sockaddr *)&w->dst, &sl) < 0) return -1;
 
-    int ttl = 0;
+    int ttl = w->at->own_ttl;
     socklen_t tl = sizeof ttl;
-    if (getsockopt(w->fd, IPPROTO_IP, IP_TTL, &ttl, &tl) < 0 || ttl <= 0) ttl = 64;
+    if (!ttl && (getsockopt(w->fd, IPPROTO_IP, IP_TTL, &ttl, &tl) < 0 || ttl <= 0)) ttl = 64;
 
     if (!ts_ok)
         for (int i = 0; i < plan->n; i++)
@@ -192,7 +216,7 @@ static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_p
     t.ttl = (uint8_t)ttl;
     t.snd_mss = ti.tcpi_snd_mss;
     t.snd_cwnd = ti.tcpi_snd_cwnd;
-    t.window = header_window(open, ti.tcpi_rcv_wscale);
+    t.window = w->at->window ? w->at->window : header_window(open, ti.tcpi_rcv_wscale);
     t.id = first_id();
 
     w->raw = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
@@ -202,7 +226,9 @@ static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_p
         return -1;
     }
     const struct dsy_sink to = {put_wire, put_hello, w};
-    int rc = dsy_emit(&t, plan, h, &to);
+    int rc = w->at->ack_ttl ? put_ack(w, &t) : 0;
+    if (rc == 0) rc = dsy_emit(&t, plan, h, &to);
+    if (rc == 0) rc = show_again(w);
     if (rc == 0 && w->queued < n) rc = write_all(w->fd, w->flight + w->queued, n - w->queued);
     int e = errno;
     close(w->raw);
@@ -230,7 +256,7 @@ int dsy_play(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *
     if (h.end > DSY_HELLO_MAX) return DSY_ESKIP;
     struct dsy_plan *plan = malloc(sizeof *plan);
     if (!plan) return DSY_ESKIP;
-    struct wire w = {.fd = fd, .at = at, .tsecr = dsyttl_wanted(p) ? at->tsecr : 0, .flight = flight, .end = h.end};
+    struct wire w = {.fd = fd, .at = at, .tsecr = dsyttl_wanted(p) || at->own_ttl ? at->tsecr : 0, .flight = flight, .plan = plan, .end = h.end};
     int rc = dsy_plan_build(&h, p, plan), unknown = 0;
     if (rc == 0) {
         unknown = dsyttl_settle(plan, &h, at->ttl);
@@ -240,6 +266,7 @@ int dsy_play(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *
     if (rc == -1 && failed_here(fd)) rc = DSY_ELOCAL;
     int e = errno;
     free(plan);
+    if (rc) show_again(&w);
     errno = e;
     return rc;
 }

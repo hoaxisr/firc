@@ -146,6 +146,18 @@ static void stage_without_a_word_is_raw(void) {
               words(HELLO "--lua-desync=tcpseg:pos=0,-1:seqovl=1 --lua-desync=drop"));
 }
 
+static void handshake_tricks_have_words(void) {
+    check_str("data in the SYN, whatever it is", "syndata() disorder(1)",
+              words("--lua-desync=syndata:blob=fake_default_tls --lua-desync=multidisorder:pos=1"));
+    check_str("a second SYN", "split(1) syncopy()",
+              words("--lua-desync=multisplit:pos=1 --payload=empty '--out-range=<s1' --lua-desync=send:tcp_md5"
+                    " --payload=all --out-range=a"));
+    check_str("the hidden ACK", "split(1) ackhide()",
+              words("--lua-desync=multisplit:pos=1 --payload=empty '--out-range=s1<d1' --lua-desync=pktmod:ip_ttl=1"));
+    check_str("the small window", "window()", words("--lua-desync=wssize:wsize=1:scale=6"));
+    check_str("the urgent byte", "urgent()", words("--lua-desync=oob"));
+}
+
 static void parts_follow_stage_order(void) {
     check_str("one after another", "fake(www.google.com) hostfake(ya.ru) disorder(2) overlap(1)",
               words(HELLO GOOGLE "--lua-desync=fake:blob=tls_google:tcp_md5 "
@@ -315,6 +327,7 @@ int main(void) {
     split_of_a_decoy_says_there_is_a_decoy();
     stage_with_every_fake_off_is_a_plain_cut();
     stage_without_a_word_is_raw();
+    handshake_tricks_have_words();
     parts_follow_stage_order();
     every_golden_and_silver_row_has_a_part_other_than_raw();
     every_quic_row_says_what_it_does();

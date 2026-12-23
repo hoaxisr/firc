@@ -350,7 +350,7 @@ static bool never_started(void)
 }
 
 static const firc_sc_strategy_t two[] = {{1, "--lua-desync=multisplit:pos=1,midsld", false},
-                                         {3, "--lua-desync=multisplit:pos=1", false}};
+                                         {3, "--lua-desync=multisplit:pos=host", false}};
 
 static firc_err_t start(uint32_t *id, const char *a, const char *b)
 {

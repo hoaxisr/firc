@@ -478,7 +478,7 @@ const strategyRes = () =>
   );
 
 const TCP_STRATEGY =
-  /^(none|golden:([1-9]|[1-3]\d|4[0-5])|silver:([1-9]|1[0-6])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
+  /^(none|golden:([1-9]|[1-3]\d|4[0-5])|silver:([1-9]|1[0-7])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
 const QUIC_STRATEGY = /^(none|quic:([1-9]|1\d|2[0-4])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
 
 function missingPin(id: string, proto: "tcp" | "quic"): string | undefined {

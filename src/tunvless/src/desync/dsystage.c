@@ -18,7 +18,11 @@ enum {
     CUTS = SPLITS | BIT(DSY_TCPSEG),
     DROPPERS = SPLITS | BIT(DSY_HOSTFAKESPLIT),
     SENDERS = DROPPERS | BIT(DSY_TCPSEG) | BIT(DSY_FAKE),
-    ANY = SENDERS | BIT(DSY_DROP),
+    ON_HELLO = SENDERS | BIT(DSY_DROP),
+    OPENERS = BIT(DSY_SYNDATA) | BIT(DSY_SEND),
+    FOOLED = SENDERS | OPENERS | BIT(DSY_OOB) | BIT(DSY_PKTMOD),
+    NUMBERED = SENDERS | BIT(DSY_SEND) | BIT(DSY_OOB),
+    ANY = ON_HELLO | OPENERS | BIT(DSY_WSSIZE) | BIT(DSY_OOB) | BIT(DSY_PKTMOD),
     UDP_SENDERS = BIT(DSY_FAKE) | BIT(DSY_SEND),
     UDP_ANY = UDP_SENDERS | BIT(DSY_DROP) | BIT(DSY_UDPLEN),
 };
@@ -63,11 +67,16 @@ enum key {
     K_MIN,
     K_MAX,
     K_FILL_OFFSET,
+    K_WSIZE,
+    K_SCALE,
+    K_URP,
+    K_CHAR,
+    K_BYTE,
 };
 
 static const char *const kinds[] = {"",           "fake",          "multisplit", "multidisorder", "hostfakesplit",
                                     "fakedsplit", "fakeddisorder", "tcpseg",     "drop",          "send",
-                                    "udplen"};
+                                    "udplen",     "syndata",       "wssize",     "oob",           "pktmod"};
 
 struct known {
     const char *name;
@@ -76,23 +85,23 @@ struct known {
 };
 
 static const struct known keys[] = {
-    {"blob", SENDERS, K_BLOB},
+    {"blob", SENDERS | BIT(DSY_SYNDATA), K_BLOB},
     {"optional", SENDERS, K_OPTIONAL},
-    {"tls_mod", BIT(DSY_FAKE), K_TLS_MOD},
+    {"tls_mod", BIT(DSY_FAKE) | BIT(DSY_SYNDATA), K_TLS_MOD},
     {"pos", CUTS, K_POS},
     {"host", BIT(DSY_HOSTFAKESPLIT), K_HOST},
     {"seqovl", CUTS, K_SEQOVL},
     {"seqovl_pattern", CUTS, K_PATTERN},
     {"pattern", FAKED, K_FILL},
     {"nodrop", DROPPERS, K_NODROP},
-    {"repeats", SENDERS, K_REPEATS},
-    {"tcp_ts", SENDERS, K_TCP_TS},
-    {"tcp_seq", SENDERS, K_TCP_SEQ},
-    {"tcp_md5", SENDERS, K_TCP_MD5},
-    {"tcp_ts_up", SENDERS, K_TS_UP},
-    {"ip_id", SENDERS, K_IP_ID},
-    {"ip_id_conn", SENDERS, K_IP_ID_CONN},
-    {"payload", ANY, K_PAYLOAD},
+    {"repeats", SENDERS | OPENERS | BIT(DSY_OOB), K_REPEATS},
+    {"tcp_ts", FOOLED, K_TCP_TS},
+    {"tcp_seq", FOOLED, K_TCP_SEQ},
+    {"tcp_md5", FOOLED, K_TCP_MD5},
+    {"tcp_ts_up", FOOLED, K_TS_UP},
+    {"ip_id", NUMBERED, K_IP_ID},
+    {"ip_id_conn", NUMBERED, K_IP_ID_CONN},
+    {"payload", ON_HELLO, K_PAYLOAD},
     {"dir", ANY, K_DIR},
     {"midhost", BIT(DSY_HOSTFAKESPLIT), K_MIDHOST},
     {"disorder_after", BIT(DSY_HOSTFAKESPLIT), K_DISORDER_AFTER},
@@ -100,15 +109,22 @@ static const struct known keys[] = {
     {"nofake2", FAKED | BIT(DSY_HOSTFAKESPLIT), K_NOFAKE2},
     {"nofake3", FAKED, K_NOFAKE3},
     {"nofake4", FAKED, K_NOFAKE4},
-    {"tcp_ack", SENDERS, K_TCP_ACK},
-    {"tcp_flags_set", SENDERS, K_FLAGS_SET},
-    {"tcp_flags_unset", SENDERS, K_FLAGS_UNSET},
-    {"tcp_nop_del", SENDERS, K_REFUSED},
-    {"badsum", SENDERS, K_BADSUM},
-    {"ip_ttl", SENDERS, K_IP_TTL},
-    {"ip_autottl", SENDERS, K_AUTOTTL},
-    {"fool", SENDERS, K_REFUSED},
-    {"ipfrag", SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT)), K_REFUSED},
+    {"tcp_ack", FOOLED, K_TCP_ACK},
+    {"tcp_flags_set", FOOLED, K_FLAGS_SET},
+    {"tcp_flags_unset", FOOLED, K_FLAGS_UNSET},
+    {"tcp_nop_del", FOOLED, K_REFUSED},
+    {"badsum", FOOLED, K_BADSUM},
+    {"ip_ttl", FOOLED, K_IP_TTL},
+    {"ip_autottl", FOOLED, K_AUTOTTL},
+    {"fool", FOOLED, K_REFUSED},
+    {"ipfrag", (SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT))) | OPENERS | BIT(DSY_OOB), K_REFUSED},
+    {"delay", BIT(DSY_SEND), K_REFUSED},
+    {"wsize", BIT(DSY_WSSIZE), K_WSIZE},
+    {"scale", BIT(DSY_WSSIZE), K_SCALE},
+    {"forced_cutoff", BIT(DSY_WSSIZE), K_REFUSED},
+    {"urp", BIT(DSY_OOB), K_URP},
+    {"char", BIT(DSY_OOB), K_CHAR},
+    {"byte", BIT(DSY_OOB), K_BYTE},
     {"strategy", ANY, K_TAG},
     {"final", ANY, K_TAG},
     {0},
@@ -717,7 +733,7 @@ static int set_number(const struct arg *a, int32_t *out, const struct dsy_say *t
 
 struct later {
     struct arg blob, pattern, fill, mods;
-    int optional, conn, frag;
+    int optional, conn, frag, letter;
     enum dsy_proto proto;
 };
 
@@ -871,6 +887,25 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, const struct known
     case K_MIN: return set_size(a, 0, &s->min, to);
     case K_MAX: return set_size(a, 1, &s->max, to);
     case K_FILL_OFFSET: return set_size(a, 0, &s->skip, to);
+    case K_WSIZE: return set_size(a, 1, &s->wsize, to);
+    case K_SCALE:
+        if (num(a->v, a->n, 0, 14, &v)) return bad_value(to, a);
+        s->scale = (uint8_t)v;
+        s->scaled = 1;
+        break;
+    case K_URP:
+        if (!is(a->v, a->n, "b") && !is(a->v, a->n, "e")) return one_marker(s->urp, sizeof s->urp, a, to);
+        put(s->urp, sizeof s->urp, a->v, a->n);
+        break;
+    case K_CHAR:
+        if (a->n != 1) return bad_value(to, a);
+        s->oob = (uint8_t)a->v[0];
+        l->letter = 1;
+        break;
+    case K_BYTE:
+        if (num(a->v, a->n, 0, 255, &v)) return bad_value(to, a);
+        if (!l->letter) s->oob = (uint8_t)v;
+        break;
     }
     return 0;
 }
@@ -988,8 +1023,7 @@ void dsy_defs_close(struct dsy_defs *d) {
 }
 
 static int refuse_function(const struct arg *a, const char *call, const struct dsy_say *to) {
-    static const char *const answers[] = {"synack_split", "wsize", NULL}, *const opening[] = {"syndata", "synack", "wssize",
-                                                                                              NULL};
+    static const char *const answers[] = {"synack_split", "wsize", NULL}, *const opening[] = {"synack", NULL};
     struct dsy_code code = called(call, answers) ? DSY_NO_INCOMING : called(call, opening) ? DSY_NO_HANDSHAKE : DSY_NO_FUNCTION;
     return dsy_refuse(code, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
 }
@@ -1076,8 +1110,10 @@ int dsy_parse_stage(struct dsy_defs *d, enum dsy_proto proto, const char *call, 
     if (s->kind == DSY_TCPSEG && !s->pos[0]) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "pos="), "tcpseg without pos=");
     if (l.conn && s->ip_id == DSY_ID_SEQ) s->ip_id = DSY_ID_CONN;
     if (proto == DSY_QUIC) finish_udp(s, &l, grown, to);
+    if (s->kind == DSY_OOB && !s->urp[0]) memcpy(s->urp, "b", 2);
+    if (s->kind == DSY_SYNDATA && !l.blob.key) memcpy(s->blob, "0x00000000000000000000000000000000", 35);
     r = resolve(d, s, &l, to);
-    if (!r && proto == DSY_QUIC) {
+    if (!r && (proto == DSY_QUIC || s->kind == DSY_SYNDATA)) {
         leave_hello_mods(&s->mods, to);
         leave_hello_mods(&s->fill_mods, to);
     }
@@ -1186,6 +1222,10 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
     if (s->min) add_num(k, ":min=", s->min);
     if (s->max) add_num(k, ":max=", s->max);
     if (s->skip) add_num(k, ":pattern_offset=", s->skip);
+    if (s->wsize) add_num(k, ":wsize=", s->wsize);
+    if (s->scaled) add_num(k, ":scale=", s->scale);
+    if (s->urp[0]) add_text(k, ":urp=", s->urp);
+    if (s->oob) add_num(k, ":byte=", s->oob);
     if (s->out.from) {
         char v[32];
         snprintf(v, sizeof v, "%c%lu%c%c%lu", s->out.from, (unsigned long)s->out.first, s->out.below ? '<' : '-', s->out.to,
