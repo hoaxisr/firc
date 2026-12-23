@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <linux/netfilter/ipset/ip_set.h>
@@ -4716,6 +4717,59 @@ TEST a_syncs_progress_does_not_interrupt_the_pass(void) {
     ASSERT_EQ_FMTm("the result did", (unsigned long long)(before + 1),
                    (unsigned long long)firc_app_nf_enters_for_test(l.app), "%llu");
     locked_app_down(&l);
+    PASS();
+}
+
+static size_t resident_bytes(void) {
+    unsigned long size = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f == NULL) { return 0; }
+    int n = fscanf(f, "%lu %lu", &size, &resident);
+    fclose(f);
+    return n == 2 ? (size_t)resident * (size_t)sysconf(_SC_PAGESIZE) : 0;
+}
+
+enum { FREED_BLOCKS = 256, FREED_BLOCK_BYTES = 64 * 1024 };
+
+static void leave_freed_blocks(void) {
+    static char *volatile block[FREED_BLOCKS];
+    for (size_t i = 0; i < FREED_BLOCKS; i++) {
+        block[i] = malloc(FREED_BLOCK_BYTES);
+        if (block[i] != NULL) { memset(block[i], 1, FREED_BLOCK_BYTES); }
+    }
+    for (size_t i = 0; i < FREED_BLOCKS; i++) { free(block[i]); }
+}
+
+TEST a_finished_sync_returns_freed_memory(void) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    SKIPm("a sanitizer's allocator keeps freed blocks");
+#endif
+    const size_t freed = (size_t)FREED_BLOCKS * FREED_BLOCK_BYTES;
+    locked_app_t l;
+    ASSERT(locked_app_up(&l));
+    firc_app_set_running(l.app, true);
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, activation_group(1, "a.example", "https://x.example/l", "b.example")));
+    firc_sub_event_t *progress = sync_event(l.app, 1, FIRC_SUB_EV_PROGRESS);
+    firc_sub_event_t *result = sync_event(l.app, 1, FIRC_SUB_EV_RESULT);
+    ASSERT(progress != NULL && result != NULL);
+    result->result = FIRC_SUB_RESULT_ERROR;
+    result->err = FIRC_ERR_IO;
+
+    mallopt(M_MMAP_THRESHOLD, 2 * FREED_BLOCK_BYTES);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    size_t before = resident_bytes();
+    leave_freed_blocks();
+    size_t held = resident_bytes();
+    firc_app_on_sync_event(l.app, progress, 1000);
+    size_t after_progress = resident_bytes();
+    firc_app_on_sync_event(l.app, result, 1000);
+    size_t after_result = resident_bytes();
+    mallopt(M_TRIM_THRESHOLD, 2 * FREED_BLOCK_BYTES);
+    locked_app_down(&l);
+
+    if (held < before + freed / 2) { SKIPm("the allocator does not keep freed blocks"); }
+    ASSERTm("progress leaves the heap alone", after_progress + freed / 4 > held);
+    ASSERTm("the result returns it", after_result + freed / 2 < held);
     PASS();
 }
 
@@ -15218,6 +15272,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_retry_that_holds_ends_the_run);
     RUN_TEST(a_new_group_rolled_out_leaves_no_retry_timer);
     RUN_TEST(a_syncs_progress_does_not_interrupt_the_pass);
+    RUN_TEST(a_finished_sync_returns_freed_memory);
     RUN_TEST(a_lists_bookkeeping_does_not_interrupt_the_pass);
     RUN_TEST(request_sync_group_queues_every_list);
     RUN_TEST(a_group_list_saved_into_a_live_group_fetches_on_its_mark);

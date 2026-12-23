@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <linux/if.h>
+#include <malloc.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <net/if.h>
@@ -3370,6 +3371,7 @@ static void apply_sync_events(firc_app_t *app, firc_sub_event_t *head, int64_t n
     }
     if (b.n > 0) { apply_sync_batch(app, &b); }
     if (b.items != &one) { free(b.items); }
+    if (n_results > 0) { malloc_trim(0); }
     if (idle && app->via_idle != NULL) { app->via_idle(app->via_idle_ud); }
 }
 
